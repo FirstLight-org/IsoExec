@@ -115,11 +115,31 @@ __global__ __launch_bounds__(DEC_THREADS) void gdn_decode_rec(Params p) {
   const int pos = si >= 0 ? p.st.pos(si, h)[r * VP] : 0;
   const int j = pos & (C - 1), B = j >> 4;
 
-  // `S^` of this warp's value tiles as A fragments, straight from the record image into registers. The
-  // row index does not depend on `pos`, so these are issued under the position load rather than after it.
-  // Four 32-bit words per (tile, k16 step): row m0 + g and m0 + g + 8, chunks 2ks and 2ks + 1 of the
-  // Tile image, at chunk position `c ^ (row & 7)` -- and (m0 + g + 8) & 7 == g, so both rows share the
-  // XOR pattern (`tile.cuh`).
+  // `S^` of this warp's value tiles as A fragments, straight from the record image into registers. Four
+  // 32-bit words per (tile, k16 step): row m0 + g and m0 + g + 8, chunks 2ks and 2ks + 1 of the Tile image,
+  // at chunk position `c ^ (row & 7)` -- and (m0 + g + 8) & 7 == g, so both rows share the XOR pattern
+  // (`tile.cuh`).
+  //
+  // IN THE ONE-CTA-PER-HEAD KERNEL (R = 1) THE STEP THAT CLOSES A CHUNK TAKES THEM FROM `S` ITSELF, and the
+  // other steps issue the image loads only once the position is back (the choice reads `j`). The record's
+  // contract is `sh == rn(S)`, and the fragment layout of `S^` is the accumulator layout of the boundary
+  // chain's seed -- the same eight (row pair, column pair) words a thread -- so the closing step rounds the
+  // seed words (`rn2`, the recipe's rn) instead of fetching the image. The operand bits are the same.
+  //
+  // This is an EXECUTION choice and it is here on a measurement, not on an argument. R = 1 is the kernel of
+  // a batch that fills the machine (three CTAs to an SM, every one waiting on memory). MEASURED at 16 heads
+  // and batch 64 / 128 / 256 / 512, all 64 rows of a chunk, against the kernel that issued the image loads
+  // under the position load: every step that does not close the chunk is 9-17% faster (batch 256: 74.2 ->
+  // 61.4 us at row 0, 97.3 -> 88.6 at row 62; chunk mean 88.8 -> 79.5) and the closing step 1% (233.5 ->
+  // 230.9). The closing step itself is bound by the state it moves -- it reads the fp32 `S` (64 KB a head)
+  // and writes `S` and its image (96 KB): 4096 heads closing together add 136-142 us for 0.66 GB -- and
+  // reading `S` twice did not make its second read cheaper (the step's surcharge over row 62 went from
+  // 136 to 142 us). What the gain is made of is NOT established: ordering the image loads after the
+  // position alone, with no closing branch, measured 5-6% (chunk mean 83.8), and ptxas reports no spill in
+  // any of the three builds. A split kernel (R >= 2) is the latency-bound small batch, where the ordering
+  // measured 5% SLOWER (batch 1, 6.31 -> 6.63 us a step): its code is the previous kernel's, instruction
+  // for instruction.
+  const bool close = R == 1 && si >= 0 && so >= 0 && j == C - 1;
   uint32_t sa[WT][8][4];
   {
     const bool have = si >= 0 && wact;
@@ -132,6 +152,21 @@ __global__ __launch_bounds__(DEC_THREADS) void gdn_decode_rec(Params p) {
     #pragma unroll
     for (int u = 0; u < WT; ++u) {
       const int row = v0 + 16 * (warp + DEC_WARPS * u) + gq;
+      if (have && close) {
+        const float *s0 = p.st.S(si, h) + int64_t(row) * D + 2 * tq;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+          const float2 a0 = *reinterpret_cast<const float2 *>(s0 + 16 * ks);
+          const float2 a1 = *reinterpret_cast<const float2 *>(s0 + 16 * ks + 8 * D);
+          const float2 b0 = *reinterpret_cast<const float2 *>(s0 + 16 * ks + 8);
+          const float2 b1 = *reinterpret_cast<const float2 *>(s0 + 16 * ks + 8 + 8 * D);
+          sa[u][ks][0] = rn2(a0.x, a0.y);
+          sa[u][ks][1] = rn2(a1.x, a1.y);
+          sa[u][ks][2] = rn2(b0.x, b0.y);
+          sa[u][ks][3] = rn2(b1.x, b1.y);
+        }
+        continue;
+      }
       const char *r0 = have ? reinterpret_cast<const char *>(p.st.sh(si, h)) + int64_t(row) * (D * 2)
                             : reinterpret_cast<const char *>(p.q);
       const char *r1 = r0 + (have ? 8 * (D * 2) : 0);
