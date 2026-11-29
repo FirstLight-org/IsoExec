@@ -58,12 +58,14 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/gemm.hpp",
    "upstream_sha256": "7cfdbdcf9fcc524bc715bc744f49f74b8fbab4b91e590cf7eeb3c0946d35770d",
-   "sha256": "9ce41195822784c720cda9af2dcc99e04b4a554574e071fd6a1eece13694a82b",
+   "sha256": "42c7a0a9c3e7309830222a745793ab61556ebf69ac4a665cfbf29724327c2fbc",
    "modified": true,
    "modifications": [
     "Add bf16_gemm_nt_leaves: SM100 deterministic BF16 GEMM whose K is cut into L equal leaves (each one ascending chain from +0, own FP32 accumulator), folded by the balanced adjacent-pair tree in the epilogue (IsoExec mm_sm100 leaf-tree program).",
     "Pruned to BF16: keep only bf16_gemm_nt (SM100 dispatch; the SM90 and cuBLASLt branches are removed, the latter was reached only outside deterministic mode) and bf16_gemm_nt_leaves; remove the FP8/FP4 GEMMs and aliases, the other BF16 layouts (nn/tn/tt) and M/K-grouped BF16 GEMMs, the cuBLASLt/NVFP4/batched syrk-symm bindings and their includes; early_return drops the FP8 output (sfd) parameter, unchanged for BF16/FP32 D. The earlier SM100 grouped FP32-output edit is gone with the grouped bindings.",
-    "Re-expose the upstream SM100 BF16 grouped GEMM bindings (m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous with check_k_grouped_args; SM90 branches removed) for the MoE trainer's forward, dgrad and wgrad (k-grouped with the psum layout reads the device group ends: no host counts, no per-layer host sync)."
+    "Re-expose the upstream SM100 BF16 grouped GEMM bindings (m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous with check_k_grouped_args; SM90 branches removed) for the MoE trainer's forward, dgrad and wgrad (k-grouped with the psum layout reads the device group ends: no host counts, no per-layer host sync).",
+    "IsoExec GLM FP8 block-scaled chain GEMM: binding fp8_ue8m0_gemm_nt (E4M3 operands, pre-packed UE8M0 scales, normal and m-grouped psum layouts, per-launch token alignment, segment count) on the restored SM100 FP8 launchers.",
+    "k_grouped_bf16_gemm_tn_contiguous: optional config_k passed to the launcher."
    ]
   },
   {
@@ -114,10 +116,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/heuristics/config.hpp",
    "upstream_sha256": "3e8173e4dd49a3dd3f7d305fa663741b16f32f7ff5c11efa702d09448bf3ca98",
-   "sha256": "9d44ee027984c71f77537fdda166cd63da68379ffdf38aec5b413ea3c4f78c1a",
+   "sha256": "212816c17fb0ff5ad5dd0726331f8a99afff8facbc4c5a4f3bcba0cf187bb8dc",
    "modified": true,
    "modifications": [
-    "GemmDesc.num_leaves (default 1) for the IsoExec leaf-tree GEMM."
+    "GemmDesc.num_leaves (default 1) for the IsoExec leaf-tree GEMM.",
+    "IsoExec FP8 segment tree: GemmDesc::fp8_segments (default 1)."
    ]
   },
   {
@@ -159,7 +162,7 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/heuristics/sm100.hpp",
    "upstream_sha256": "0d658df9eacacbc3648bde7c3ab895ca64eac2618ce8e98791926cee246da6eb",
-   "sha256": "6adfb341f189f50922e9ed5f7d62fae22af80d828ac3349e7e93fe2601a2df33",
+   "sha256": "dc841011dc05246a8d2b9ada747607436d7b373b7dcc78ff487c1f4250f3eabd",
    "modified": true,
    "modifications": [
     "Leaf-tree GEMMs: non-swapped layouts only, one accumulator per leaf must fit tensor memory.",
@@ -167,7 +170,8 @@
     "IsoExec leaf trees: an explicit block-N multiple steps by 16 (wave-filling widths such as 80); default candidates unchanged.",
     "IsoExec padded swap-AB tile: the 64-row swap candidate on explicit request (block-N multiple 64), 1-CTA; the B stage counted at 128 rows. The CD staging is counted at 128 columns too (the kernel's STORE_BLOCK_N).",
     "IsoExec register partials: leaf-tree filter with two TMEM slots, UMMA N <= 96, store halves of 16-column multiples; 384-thread launch config on request.",
-    "IsoExec register partials: block M 128 at every M (the register-partial store is one 128-row M wave)."
+    "IsoExec register partials: block M 128 at every M (the register-partial store is one 128-row M wave).",
+    "IsoExec FP8 segment tree (fp8_segments > 1): log2(S) + 1 accumulator slots and the SF columns must fit tensor memory without overlap; barrier bytes for up to four accumulator slots."
    ]
   },
   {
@@ -204,11 +208,12 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/sm100_bf16_gemm.hpp",
    "upstream_sha256": "930b3ab90e1a5b7d7618ab6781d65cc94c6a576587ab70b5001cf8ef4ac440a2",
-   "sha256": "c14415d0e14fd34615910c1197cada73a8b9fdbbf50c57983aba5940ceecdeb3",
+   "sha256": "dd8f615aa2d977f3f11da59845aba6059b2288ff0b6ddb6f0f65ca4cfa1f1b67",
    "modified": true,
    "modifications": [
     "Pass num_leaves as the BF16 GEMM kernel's kNumLeaves template argument.",
-    "IsoExec early launch: the kEarlyLaunch template argument (runtime mode, PDL launches of Normal / Batched GEMMs only)."
+    "IsoExec early launch: the kEarlyLaunch template argument (runtime mode, PDL launches of Normal / Batched GEMMs only).",
+    "sm100_bf16_k_grouped_gemm: optional config_k -- the launch configuration (tiles, stages) is chosen for a stated total K instead of the actual one (IsoExec GLM weight-gradient buckets)."
    ]
   },
   {
@@ -247,10 +252,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/python_api.cpp",
    "upstream_sha256": "d38bbae0b8850103b56e3a058c7098708b2e0390b7ba87172e6505d672bbf8ab",
-   "sha256": "bbc4ed259f419dc9f158a5fd0f7352ba66382c2993041fa3c6f30428f5af4260",
+   "sha256": "0096b032c26df55dcaa1c2f7640ebd6aca9cd9e1ac57a0bd321b2a6bfb3cd297",
    "modified": true,
    "modifications": [
-    "Pruned to BF16: register only the config, locality-domain, epilogue-class, einsum, GEMM, MegaMoE and MegaGate (IsoExec router program) APIs; the attention (MQA logits), hyperconnection, scaling-factor layout and MegaMHC registrations and includes are removed."
+    "Pruned to BF16: register only the config, locality-domain, epilogue-class, einsum, GEMM, MegaMoE and MegaGate (IsoExec router program) APIs; the attention (MQA logits), hyperconnection, scaling-factor layout and MegaMHC registrations and includes are removed.",
+    "Register the IsoExec GLM FP8 MoE bindings (apis/glm_moe.hpp)."
    ]
   },
   {
@@ -2109,7 +2115,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/__init__.py",
    "upstream_sha256": "2b57dde0bc7707eb1f98a9d499618f9e47605fb715a85d91d4fe6716aa9b941e",
-   "sha256": "9e8ce720708f72b18c673e68f0e9112d392036771076e3c40b8415c1cd860c2f",
+   "sha256": "eda0b01a6b98a6faa1a3e5bd01aaa9935ad794833d44a6c2fce9247e70227272",
    "modified": true,
    "modifications": [
     "Omit upstream testing/legacy imports; public runtime API and initialization retained.",
@@ -2119,7 +2125,10 @@
     "Export the three SM100 BF16 grouped GEMM bindings.",
     "IsoExec early launch: export set_early_launch / get_early_launch.",
     "IsoExec register partials: set/get_leaf_register_partials exported.",
-    "Export the IsoExec router program on the BF16 MegaGate (bf16_mega_gate_isoexec, get_mega_gate_isoexec_config)."
+    "Export the IsoExec router program on the BF16 MegaGate (bf16_mega_gate_isoexec, get_mega_gate_isoexec_config).",
+    "Export fp8_ue8m0_gemm_nt and the GLM FP8 MoE bindings (glm_fp8_quantize, glm_fp8_swiglu_quantize, glm_fp8_combine, glm_fp8_expert_rows).",
+    "Export glm_bf16_grouped_dgrad and glm_bf16_grouped_wgrad.",
+    "Export glm_bf16_wgrad_bucket and glm_bf16_wgrad_buckets."
    ]
   },
   {
@@ -2200,10 +2209,70 @@
     "A request run's context is the MAX of its tokens' context lengths (RequestInfo::from_q_token and the metadata kernel's cost pass), not the last token's: IsoExec's runs (rows with one sequence index) may end with padded rows of context 0 (CUDA-graph padding), which would otherwise leave the run's other rows unscored. The per-SM boundary pass reads only the run's token count. Schedule only: every key is still scored by the same per-key program.",
     "The block-table row of a run is indices[q_token_start] (IsoExec's row -> sequence map) instead of q_token_start: IsoExec's block table has one row per sequence, vLLM's one per token. Addressing only."
    ]
+  },
+  {
+   "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
+   "upstream_sha256": "cc9d1099e6ccca0e1adc5df0e931c60d53bd163ae57953dc0b8f8cfb8bdf8481",
+   "sha256": "690ed827fd1997e1943665e747f66a821feab063992be79f65fd592c2fa29a15",
+   "modified": true,
+   "modifications": [
+    "Restored from upstream for the GLM FP8 projection and MoE (the copy was pruned to BF16): only the normal and m-grouped contiguous launchers; the masked, k-grouped, batched and FP4 launchers are not vendored.",
+    "IsoExec segment tree: the launchers take the segment count (GemmDesc::fp8_segments) and pass it as the last template argument."
+   ]
+  },
+  {
+   "path": "include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh",
+   "source": "deep_gemm",
+   "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh",
+   "upstream_sha256": "f567031e4f6e2b86b0ee99560c3eaff0160623a82e01aff0559fbeb3c2ec17b4",
+   "sha256": "b77720d18301ec24822287a3ec0acfd3be337f969dbd40ad512d1818413c9c32",
+   "modified": true,
+   "modifications": [
+    "Restored from upstream for the GLM FP8 projection and MoE (the copy was pruned to BF16).",
+    "IsoExec segment tree (template argument kNumSegments, default 1 = upstream's program): K cut into equal segments, each one block-scaled UMMA chain in its own tensor-memory accumulator slot (log2(S) + 1 slots, deterministic slot bookkeeping shared by the UMMA warp and the epilogue), merged by the adjacent-pair FP32 tree in the epilogue before upstream's store; the UMMA warp runs upstream's K loop once per segment."
+   ]
+  },
+  {
+   "path": "csrc/apis/glm_moe.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/apis/locality_domain.hpp",
+   "upstream_sha256": "9ba4d8cd931a19094569c52daf67629bf201ee9c6e3b5ea5ef30cce025e7079f",
+   "sha256": "6d74295de438611cd9af29ff98a4cf91bed3ca8ddca843c344b3841d19b521c7",
+   "modified": true,
+   "modifications": [
+    "IsoExec file (GLM FP8 MoE: psum layout, activation quantizer, SwiGLU + quantizer and combine kernels, and the one-call expert program binding); only the JIT compile-and-launch pattern follows the named upstream file.",
+    "IsoExec GLM FP8 MoE backward: bindings glm_bf16_grouped_dgrad (upstream's m-grouped BF16 GEMM with its FP32 store) and glm_bf16_grouped_wgrad (upstream's k-grouped BF16 GEMM on the psum layout, FP32 output).",
+    "glm_bf16_grouped_wgrad accepts a BF16 output (the kernel's store rounds the FP32 root once).",
+    "glm_bf16_grouped_wgrad: launch configuration by bucket (glm_bf16_wgrad_bucket / glm_bf16_wgrad_buckets: mean rows per group on the ladder 128 * 2^j, j = 0..10)."
+   ]
+  },
+  {
+   "path": "csrc/jit_kernels/impls/sm100_glm_fp8_moe.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/jit_kernels/impls/sm100_locality_domain.hpp",
+   "upstream_sha256": "70994abac23fce62264d09621022680074351de477ce407d379bd097becc91c0",
+   "sha256": "68fd8e10cd4ca4aa0acb5b9735c8cfa02a55214e7e7c1afb6538e03592c8fdab",
+   "modified": true,
+   "modifications": [
+    "IsoExec file (GLM FP8 MoE: psum layout, activation quantizer, SwiGLU + quantizer and combine kernels, and the one-call expert program binding); only the JIT compile-and-launch pattern follows the named upstream file."
+   ]
+  },
+  {
+   "path": "include/deep_gemm/impls/sm100_glm_fp8_moe.cuh",
+   "source": "deep_gemm",
+   "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_locality_domain.cuh",
+   "upstream_sha256": "a94bd377d69954fa5f0f0046a9c90fc204ef68a8ac188e73b7ef37370c56ffef",
+   "sha256": "9ffb5d88b238497602c1652251badac159b212880126bea03861a19dc951738c",
+   "modified": true,
+   "modifications": [
+    "IsoExec file (GLM FP8 MoE: psum layout, activation quantizer, SwiGLU + quantizer and combine kernels, and the one-call expert program binding); only the JIT compile-and-launch pattern follows the named upstream file."
+   ]
   }
  ],
  "pruned_to_bf16": {
-  "rule": "IsoExec carries no FP8/FP4 material except the FP8 index-score kernel of the V4.1 cache program (port/CACHE-SPEC.md: FP8 index keys and queries): only what the BF16 model calls is vendored (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum bhr,hdr->bhd, the BF16 MegaMoE with its canonical specialization and SymmBuffer, the BF16 MegaGate as IsoExec's router program (bf16_mega_gate_isoexec), the locality-domain probe, the config setters) plus the SM100 FP8 MQA logits kernel headers, which attention/dsa_sm100 compiles ahead of time (no JIT host code). Removed upstream files are listed here with their pinned upstream identity.",
+  "rule": "IsoExec carries no FP8/FP4 material except the FP8 index-score kernel of the V4.1 cache program (port/CACHE-SPEC.md: FP8 index keys and queries): only what the BF16 model calls is vendored (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum bhr,hdr->bhd, the BF16 MegaMoE with its canonical specialization and SymmBuffer, the BF16 MegaGate as IsoExec's router program (bf16_mega_gate_isoexec), the locality-domain probe, the config setters) plus the SM100 FP8 MQA logits kernel headers, which attention/dsa_sm100 compiles ahead of time (no JIT host code). Removed upstream files are listed here with their pinned upstream identity. Exception (GLM-5.3 FP8): upstream's SM100 FP8 block-scaled GEMM (impls/sm100_fp8_fp4_gemm_1d1d.cuh and the normal / m-grouped contiguous launchers of its host file) is restored for the GLM FP8 projection and MoE; both files are listed under \"files\".",
   "removed": [
    {
     "path": "csrc/apis/attention.hpp",
@@ -2246,13 +2315,6 @@
     "upstream_path": "csrc/jit_kernels/impls/sm100_bmk_bnk_mn.hpp",
     "upstream_sha256": "02e180967718a6264b3d0ef7f0d6de5b70105ccbf438df47fe3d933ab86cf96e",
     "reason": "not called by the BF16 model: einsum bmk,bnk->mn (SM100)"
-   },
-   {
-    "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
-    "source": "deep_gemm",
-    "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
-    "upstream_sha256": "cc9d1099e6ccca0e1adc5df0e931c60d53bd163ae57953dc0b8f8cfb8bdf8481",
-    "reason": "FP8/FP4: SM100 FP8xFP4 GEMM family"
    },
    {
     "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",

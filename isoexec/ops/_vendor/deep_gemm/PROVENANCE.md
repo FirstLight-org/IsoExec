@@ -165,7 +165,8 @@ Upstream files changed locally (each listed with its edit in the manifest):
   entry point first gathers the group's setup counts and buffer sizes and, on a skew,
   raises `RendezvousSkewError` on every rank (the caller keeps the NCCL realization).
   The buffer, its handle and the single-rank path are otherwise upstream's.
-- The pruning edits listed in "Pruned to BF16".
+- The pruning edits listed in "Pruned to BF16" (the one FP8 GEMM of this copy is the restored block-scaled GEMM, see
+  "GLM FP8 projection and MoE" below).
 
 ## Pruned to BF16
 
@@ -205,7 +206,8 @@ Kept:
 
 Dropped because they are FP8/FP4:
 
-- The FP8xFP4 GEMMs on SM100 (`sm100_fp8_fp4_gemm_1d1d`) and FP8 GEMMs on SM90
+- The FP8xFP4 GEMMs on SM100 (`sm100_fp8_fp4_gemm_1d1d`; its normal and m-grouped contiguous launchers are restored
+  for GLM FP8, see the end of this file) and FP8 GEMMs on SM90
   (`sm90_fp8_gemm_1d1d`, `sm90_fp8_gemm_1d2d`) with every `fp8_*`/`fp4_*` GEMM
   binding and alias, and `fp8_einsum`.
 - The FP8xFP4 MegaMoE (`sm100_fp8_fp4_mega_moe`, `fp8_fp4_mega_moe` and its
@@ -334,3 +336,11 @@ requires. Nothing is imported from an installed `deep_gemm` or from vLLM's bundl
    `moe/router_sm100/tests/test_route_mega_cpu.py`, then the GPU batteries of `mm/deepgemm_sm100`,
    `moe/deepseek_v41_sm100` and `moe/router_sm100` (`test_route_mega_gpu.py`; bits equal to the previous copy and to
    `route()` on every gated shape).
+
+- GLM FP8 projection and MoE (IsoExec `mm/glm_fp8_sm100/ue8m0.py`, `moe/glm_checkpoint_sm100/ue8m0.py`): upstream's SM100
+  FP8 block-scaled GEMM (`impls/sm100_fp8_fp4_gemm_1d1d.cuh` and the normal / m-grouped contiguous launchers of its
+  host file) is restored from the pinned revision, with an IsoExec segment tree (`kNumSegments`, `GemmDesc::fp8_segments`;
+  one segment is upstream's program): each policy segment is one block-scaled UMMA chain in its own tensor-memory slot
+  and the segment roots are merged by the adjacent-pair FP32 tree in the epilogue. Binding `fp8_ue8m0_gemm_nt` takes
+  pre-packed UE8M0 scales. `impls/sm100_glm_fp8_moe.cuh`, its host file and `apis/glm_moe.hpp` are IsoExec files (the
+  expert program's small kernels and its one-call binding); they follow upstream's JIT launch pattern only.
