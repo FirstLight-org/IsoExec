@@ -73,7 +73,7 @@ def main():
         "generator.inference_engine.expert_parallel_size": 1,
         "generator.inference_engine.gpu_memory_utilization": 0.6,
         "generator.inference_engine.weight_sync_backend": "nccl",
-        "generator.inference_engine.enable_prefix_caching": False,
+        "generator.inference_engine.enable_prefix_caching": True,
         "generator.inference_engine.enforce_eager": False,
         "generator.inference_engine.max_num_batched_tokens": 8192,
         "generator.inference_engine.engine_init_kwargs": {

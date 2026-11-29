@@ -157,10 +157,24 @@ class DeepseekV41ForCausalLM(nn.Module):
     # ---------------------------------------------------------------------------------- engine (vLLM)
     @staticmethod
     def engine_settings() -> dict:
-        """vLLM settings of the native V4.1 cache layers (``engine.bind_row_caches``)."""
+        """vLLM settings of the native V4.1 cache layers (``engine.bind_row_caches``).
+
+        ``prefix_cache_retention_interval`` = one cache block: with prefix caching on, vLLM keeps the window
+        blocks of every block boundary hash-addressable, not only the tail a resend of the same prompt resumes
+        at. A request whose prompt shares a prefix with an earlier one under another decoder segment start
+        resumes below that start (``engine_ced``, "Prefix caching"), where vLLM's default keeps no window."""
         from .engine import BLOCK_SIZE, KV_CACHE_DTYPE
         return {"kv_cache_dtype": KV_CACHE_DTYPE, "block_size": BLOCK_SIZE, "enable_chunked_prefill": True,
-                "attention_backend": None}
+                "attention_backend": None, "prefix_cache_retention_interval": BLOCK_SIZE}
+
+    def engine_prefix_cache_key(self):
+        """What a cached block depends on besides its token prefix (``runtimes/vllm/prefix_keys``): the request's
+        decoder segment start, for the blocks that can hold decoder segment rows (``engine_ced.segment_block_key``).
+        With it in the block hashes a prefix-cache hit reuses only records that are a function of what was hashed."""
+        from .engine_ced import segment_block_key
+        window, mode = self.cfg.replay_window, self.ced_prefill
+        return lambda prompt_len, block_start, block_end: segment_block_key(prompt_len, block_end, window=window,
+                                                                            mode=mode)
 
     @staticmethod
     def engine_model_state_cls():

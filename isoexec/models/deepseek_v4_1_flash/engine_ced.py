@@ -20,8 +20,33 @@ Tests: ``test_ced_engine_cpu.py`` drives the CPU reference engine with these pla
 
 Not admitted under ``bounded_replay`` (named refusals, ``refuse_request``): prompt logprobs or prompt-token
 logprob requests (rows below ``s`` have no decoder state); returned routed experts (they would cover rows the
-decoder never ran). Multi-turn: each turn is a fresh request (prefix caching is refused), so it has its own
-segment; earlier turns' decoder windows go with their requests.
+decoder never ran). Multi-turn: each turn is a fresh request with its own segment; earlier turns' decoder
+windows go with their requests.
+
+Prefix caching. A cached block is reused by any request whose block hash matches, so every record in it must be a
+function of what the hash covers. Per state class (``program.ced_states``):
+
+* encoder window keys, the encoder FULL layers' compressed KV and index keys, and ``decoder.entry``'s global KV,
+  index keys and boundary window keys are written for every token from causal state: functions of the token
+  prefix (and the absolute position) only;
+* the window records of the decoder layers after the boundary exist only for positions ``>= s`` and, from the
+  second such layer on, depend on ``s`` (their inputs passed a window clamped at ``s``): functions of the token
+  prefix AND the segment start ``s = max(0, prompt_len - W)``;
+* the compressor's open group lives in the request's ring, not in a token-keyed block: a request that resumes at
+  ``p0`` reads it only for ``p0 % ratio != 0`` (``csrc/paged.cu``: ``rem = p0 % ratio``); hits end on vLLM's
+  scheduler block (the LCM of the cache block sizes, 128 tokens: a multiple of every ratio), so a hit never needs
+  it;
+* the Engram token history is the runner's own token ids of the request (prompt and outputs), not cached state.
+
+So the segment start joins the hash of every block that can hold a decoder-segment row (``segment_block_key``,
+declared by the model as ``engine_prefix_cache_key`` and applied by ``runtimes/vllm/prefix_keys``): a block ending
+at or below ``s`` holds prefix-pure records only and stays token-keyed; a block ending above ``s`` is shared only
+between requests with the same tokens and the same ``s``. Block hashes chain, so a request's hit ends at the first
+block whose key differs and the rest is recomputed (a partial hit): two samples of one prompt share everything, a
+next turn (longer prompt, larger ``s``) shares the earlier turn's blocks below that turn's segment start. With a
+hit of ``h`` tokens the plan below is unchanged (``num_computed = h``): decoder rows ``[max(s, h), end)``; the rows
+``[s, h)`` it skips are in blocks keyed by this ``s``, written by a request that ran exactly those rows. A miss is
+untouched: the key only decides which blocks match.
 
 Capture plan (FULL_DECODE_ONLY, then FULL_AND_PIECEWISE):
 * FULL_DECODE_ONLY: a decode-only step has ``plan.all_rows`` (every row is at ``>= prompt_len > s``), so the
@@ -74,6 +99,23 @@ def segment_starts(prompt_len: np.ndarray, window: int, mode: str) -> np.ndarray
     if mode == FULL_DECODER:
         return np.zeros_like(prompt_len)
     return np.maximum(prompt_len - window, 0)
+
+
+#: Tag of the segment key in a block's hash (``segment_block_key``).
+SEGMENT_KEY = "isoexec_v41_segment"
+
+
+def segment_block_key(prompt_len: int, block_end: int, *, window: int, mode: str) -> tuple | None:
+    """What, besides its token prefix, the records of the cache block ending at token ``block_end`` depend on, for
+    a request with ``prompt_len`` prompt tokens: the request's segment start when the block can hold a decoder
+    segment row (``block_end > s``), nothing (None) below it and in the ``full_decoder`` program (segment start 0
+    for every request)."""
+    if mode not in CED_PREFILL_MODES:
+        raise ValueError(f"unknown CED prefill program {mode!r}")
+    if mode == FULL_DECODER:
+        return None
+    start = max(int(prompt_len) - int(window), 0)
+    return (SEGMENT_KEY, start) if block_end > start else None
 
 
 def plan_step(prompt_len, num_computed, num_scheduled, *, window: int, mode: str) -> CedStepPlan:
@@ -160,5 +202,5 @@ def plan_from_runner(input_batch, req_states, *, window: int, mode: str) -> CedS
                      input_batch.num_scheduled_tokens[:n], window=window, mode=mode)
 
 
-__all__ = ["VLLM_WARMUP_PREFIXES", "CedStepPlan", "current_plan", "dummy_plan", "dummy_split", "is_dummy_batch", "plan_from_runner", "plan_step",
-           "publish_plan", "refuse_request", "segment_starts"]
+__all__ = ["SEGMENT_KEY", "VLLM_WARMUP_PREFIXES", "CedStepPlan", "current_plan", "dummy_plan", "dummy_split", "is_dummy_batch", "plan_from_runner", "plan_step",
+           "publish_plan", "refuse_request", "segment_block_key", "segment_starts"]

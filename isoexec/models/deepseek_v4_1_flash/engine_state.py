@@ -410,6 +410,10 @@ def model_state_class():
             self._max_len = vllm_config.model_config.max_model_len
             self._budget = rows[0].engine_state.score_budget if rows and rows[0].engine_state is not None else None
             self.graph_steps = 0
+            # requests not yet scheduled since they were added: the first step of one that resumes from cached
+            # blocks (a prefix-cache hit) must start on a whole cache block (``_check_resumed``)
+            self._fresh = np.zeros(self.max_num_reqs, dtype=bool)
+            self.resumed = {"requests": 0, "tokens": 0}
 
         def add_request(self, req_index, new_req_data):
             from .engine_ced import refuse_request
@@ -422,11 +426,34 @@ def model_state_class():
                                                               "enable_return_routed_experts", False)),
                            req_id=str(getattr(new_req_data, "req_id", "")))
             super().add_request(req_index, new_req_data)
+            self._fresh[req_index] = True
+
+        def _check_resumed(self, input_batch) -> None:
+            """A request whose first step starts above position 0 resumes from blocks another request wrote (a
+            prefix-cache hit, or vLLM's recompute of a preempted request from its own cached blocks). The blocks
+            hold no open compression group, so the start must be a whole cache block (a multiple of every ratio):
+            fail closed otherwise (host arrays only)."""
+            from .engine import BLOCK_SIZE
+            n = input_batch.num_reqs
+            idx = input_batch.idx_mapping_np[:n]
+            fresh = self._fresh[idx]
+            if not fresh.any():
+                return
+            start = np.asarray(input_batch.num_computed_tokens_np[:n])[fresh]
+            self._fresh[idx] = False
+            if (start % BLOCK_SIZE).any():
+                raise RuntimeError(f"a DeepSeek V4.1 request resumes from cached blocks at positions "
+                                   f"{start[start % BLOCK_SIZE != 0][:4].tolist()}, not on a {BLOCK_SIZE}-token block: "
+                                   "the open compression group of that prefix is not cached")
+            self.resumed["requests"] += int((start > 0).sum())
+            self.resumed["tokens"] += int(start.sum())
 
         def prepare_inputs(self, input_batch, req_states):
             """The step's decoder rows (``engine_ced.plan_from_runner``: host arrays only), published for the
             decoder components with the model inputs."""
-            from .engine_ced import plan_from_runner, publish_plan
+            from .engine_ced import is_dummy_batch, plan_from_runner, publish_plan
+            if not is_dummy_batch(input_batch):
+                self._check_resumed(input_batch)
             model_inputs = super().prepare_inputs(input_batch, req_states)
             publish_plan(plan_from_runner(input_batch, req_states, window=self.ced_window, mode=self.ced_prefill))
             return model_inputs

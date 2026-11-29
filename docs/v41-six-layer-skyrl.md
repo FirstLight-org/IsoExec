@@ -65,7 +65,7 @@ PY
 
 Set `CUDA_VISIBLE_DEVICES` to four GPUs allocated to this job. `RAY_ADDRESS=local` starts a local Ray instance. The existing recipe supplies the SkyRL model package, optimizer, GRPO loss and vLLM settings. The overrides below select the measured single-node run, including its 2 GiB KV cache, disk-backed FP32 Adam moments and unfrozen routed experts.
 
-The six-layer runs use chunked prefill with a 256-token scheduler budget and disable prefix caching. On this branch the SkyRL integration selects vLLM Model Runner V2 and enables breakable CUDA graphs. The FirstLight and native runs each captured 35 piecewise and 19 full graph sizes. The earlier IsoExec reference run used `FULL_DECODE_ONLY`. To reproduce that earlier mode, append `generator.inference_engine.engine_init_kwargs.compilation_config.cudagraph_mode=FULL_DECODE_ONLY` to `args` before validation and launch.
+The six-layer runs use chunked prefill with a 256-token scheduler budget. The recorded runs disabled prefix caching; the launcher now enables it (a cached block's hash carries the request's decoder segment start, so a hit reuses only state that equals a recomputation). To reproduce the recorded configuration, append `generator.inference_engine.enable_prefix_caching=false` to `args`. On this branch the SkyRL integration selects vLLM Model Runner V2 and enables breakable CUDA graphs. The FirstLight and native runs each captured 35 piecewise and 19 full graph sizes. The earlier IsoExec reference run used `FULL_DECODE_ONLY`. To reproduce that earlier mode, append `generator.inference_engine.engine_init_kwargs.compilation_config.cudagraph_mode=FULL_DECODE_ONLY` to `args` before validation and launch.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3

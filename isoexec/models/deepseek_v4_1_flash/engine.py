@@ -180,8 +180,13 @@ def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str) -> RowCache
     if cc.cache_dtype != KV_CACHE_DTYPE or cc.block_size != BLOCK_SIZE:
         raise ValueError(f"DeepSeek V4.1 engine caches need kv_cache_dtype={KV_CACHE_DTYPE!r} and block_size "
                          f"{BLOCK_SIZE} (engine_settings), got {cc.cache_dtype!r} / {cc.block_size}")
-    if cc.enable_prefix_caching:
-        raise ValueError("DeepSeek V4.1 engine caches are served without prefix caching")
+    if cc.enable_prefix_caching and any(r and (BLOCK_SIZE % r or BLOCK_SIZE % SWA_BLOCK) for r in cfg.compress_ratios):
+        # A prefix-cache hit ends on vLLM's scheduler block (the LCM of the cache block sizes, BLOCK_SIZE); it must
+        # be a multiple of every compression ratio, so that a request resumed from cached blocks never needs the
+        # open compression group, which is not in a token-keyed block (engine_ced, "Prefix caching"; the model
+        # state checks every resumed request's start, ``engine_state``)
+        raise ValueError(f"DeepSeek V4.1 prefix caching needs every compression ratio to divide the cache block "
+                         f"({BLOCK_SIZE} tokens), got ratios {sorted({r for r in cfg.compress_ratios if r})}")
     if not current_platform.is_device_capability_family(100):
         raise ValueError("the V4.1 cache records (FP8 window, FP4 compressed) are SM100 formats")
     pc = vllm_config.parallel_config
