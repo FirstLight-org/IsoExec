@@ -247,7 +247,7 @@ def test_body_binding_uses_component_facts_and_preserves_registered_state(monkey
 
     assert requests == {
         "body.embed.lookup": ("embed.lookup", {"inputs": {"tp": 1}}),
-        "body.layers.12.attn.mm": ("mm", {}),
+        "body.layers.12.attn.mm": ("mm", {"facts": {"out_features": 96}}),
         "body.layers.12.attn.qk_norm": ("norms.qk", {
             "inputs": {"eps": 2e-6}, "convention": "rms_zero_centered",
         }),
@@ -259,12 +259,12 @@ def test_body_binding_uses_component_facts_and_preserves_registered_state(monkey
         "body.layers.12.attn.gate": ("attention.gate", {
             "inputs": {"gate": "sigmoid"}, "facts": {"gate": "sigmoid"},
         }),
-        "body.layers.12.gdn.mm": ("mm", {}),
+        "body.layers.12.gdn.mm": ("mm", {"facts": {"out_features": 28}}),
         "body.layers.12.gdn.out_norm": ("norms.gated_out", {
             "inputs": {"eps": 3e-6}, "convention": "gated_rms_zero_centered",
             "facts": {"width": 4, "activation": "silu"},
         }),
-        "body.layers.12.mlp.mm": ("mm", {}),
+        "body.layers.12.mlp.mm": ("mm", {"facts": {"out_features": 16}}),
         "body.layers.12.mlp.act": ("mlp.act", {"facts": {"activation": "silu_mul"}}),
         "body.norm.norm": ("norms.rms.pre_attn", {
             "inputs": {"eps": 1e-6}, "convention": "rms_zero_centered", "facts": {"width": 4},

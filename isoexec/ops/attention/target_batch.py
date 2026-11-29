@@ -63,8 +63,12 @@ def schedule_record() -> dict[str, Any]:
     from isoexec.ops.attention.gqa_sm100 import spec as gqa_spec
     from isoexec.ops.attention.mla_sm100 import fwd as mla
     from isoexec.ops.attention.mla_sm100 import spec as mla_spec
+    from isoexec.ops.mm.mm_sm100 import segments as mm_segments
 
     return {
+        # the dense GEMM reads the same declaration (ops/mm/mm_sm100/segments.py): its specifications, its digest
+        # and the region widths this process's components bound
+        "mm_sm100": mm_segments.schedule_record(),
         "policy": schedule_policy.VERSION,
         "gqa_sm100": {
             "target_batch": gqa_spec.TARGET_BATCH,
