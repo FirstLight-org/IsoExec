@@ -1,4 +1,4 @@
-"""Row-parallel K reduction using fixed leaves and a balanced fp32 tree.
+"""Row-parallel K reduction: the schedule policy's segments, FP32 partial sums, the adjacent tree, one rounding.
 
 Placement callers and kernel factories own reduction settings. Native model
 interfaces receive parallelism semantics through ``pg_collection`` without also
@@ -21,6 +21,64 @@ if TYPE_CHECKING:
     from isoexec.ops.collectives.pik.plan import ReductionPlan
 
 
+#: The K reduction of a row-parallel site: the schedule policy's rule 3. The declared leaf count is the deployment's
+#: d_max (its largest tensor-parallel degree); each of the d_max shards of K is G segments from the registered
+#: specifications of the device generation's GEMM reducer (``ops/mm/mm_sm100/segments.schedule``,
+#: ``ops/mm/mm_sm90/segments.schedule``); FP32 partial sums, the adjacent tree inside a shard and then over the
+#: shards, ONE rounding at the root. There is no other recipe and no switch.
+RECIPE = "policy_segtree"
+
+
+def row_parallel_recipe() -> str:
+    return RECIPE
+
+
+def row_parallel_impl(scattered: bool = False) -> str:
+    return RECIPE + ("_rs" if scattered else "")
+
+
+def _reducer_segments():
+    """The GEMM reducer's schedule module on this device generation."""
+    from isoexec.ops._dispatch import current_arch
+
+    arch = current_arch()
+    if arch == "sm100":
+        from isoexec.ops.mm.mm_sm100 import segments
+    elif arch == "sm90":
+        from isoexec.ops.mm.mm_sm90 import segments
+    else:
+        raise ShardError(f"row-parallel: no GEMM reducer schedule on {arch!r}")
+    return segments
+
+
+def recipe_record(d_max: int) -> dict:
+    """What two parties compare: the recipe, the declared d_max and the GEMM schedule the shards are cut by."""
+    try:
+        digest = _reducer_segments().schedule_digest()
+    except ShardError:          # a host without a GEMM reducer (the plain-torch reference) cuts nothing
+        digest = None
+    return {"recipe": RECIPE, "d_max": int(d_max), "schedule_digest": digest}
+
+
+_POLICY_PLANS: dict = {}
+
+
+def site_plan(plan, k_full: int, out_features: int):
+    """The reduction plan of one row-parallel site: d_max (the declared leaf count) shards of the policy's G
+    segments each, FP32 leaves. A row-parallel weight's output width is not sharded, so the weight's own N is the
+    region width on every rank."""
+    key = (plan.num_leaves, int(k_full), int(out_features))
+    hit = _POLICY_PLANS.get(key)
+    if hit is None:
+        d_max = plan.num_leaves
+        try:
+            g = _reducer_segments().schedule(int(k_full), d_max, int(out_features)).G
+        except (ValueError, ShardError):    # a shard that is not whole reducer blocks (the plan's own validation
+            g = 1                           # speaks), or a host without a GEMM reducer: one segment per shard
+        hit = _POLICY_PLANS[key] = type(plan)(num_leaves=d_max * g, leaf_dtype=torch.float32)
+    return hit
+
+
 def _tree_domain(placement: Placement, what: str) -> None:
     """Require a power-of-two leaf count with whole leaves owned by each TP rank.
     Placement validates dtype; table validation separately checks agreement with the recorded plan."""
@@ -37,10 +95,8 @@ def _reduction_plan(placement: Placement):
     ensure_pik()
     from pik import ReductionPlan  # type: ignore
 
-    return ReductionPlan(
-        num_leaves=int(placement.leaves),
-        leaf_dtype=torch.bfloat16 if placement.leaf_dtype == "bf16" else torch.float32,
-    )
+    # The declared d_max; the recipe keeps FP32 partial sums whatever leaf dtype the placement names.
+    return ReductionPlan(num_leaves=int(placement.leaves), leaf_dtype=torch.float32)
 
 
 def make_row_parallel(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
@@ -68,6 +124,7 @@ def _make_row_parallel(
         from pik.linear import row_parallel_linear  # type: ignore
 
         k_full = int(w.shape[1]) * tp
+        plan = site_plan(plan, k_full, int(w.shape[0]))
         with torch.no_grad():
             return row_parallel_linear(
                 x, w, None, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
@@ -141,21 +198,21 @@ def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str, sp
     """
     from isoexec.ops._resolve import resolution
     from isoexec.ops.collectives.pik_bootstrap import ensure_pik
-    from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
+    from isoexec.ops.collectives.pik_tp_invariant import _num_leaves
 
     tp = tp_group.size()
-    leaves, dtype = _num_leaves(), _leaf_dtype()
+    leaves = _num_leaves()
     if tp > leaves or leaves % tp:
         raise ShardError(f"{site}: TP={tp} must divide leaves={leaves}")
-    plan = ensure_pik().ReductionPlan(num_leaves=leaves, leaf_dtype=dtype)
+    plan = ensure_pik().ReductionPlan(num_leaves=leaves, leaf_dtype=torch.float32)
     scattered = sp and tp > 1
     make = _make_row_parallel_rs if scattered else _make_row_parallel
     fn = make(tp=tp, rank=tp_group.rank(), group=tp_group, get_plan=lambda: plan)
     return resolution(
-        "collectives.row_parallel", "pik_tree_rs" if scattered else "pik_tree", fn,
+        "collectives.row_parallel", row_parallel_impl(scattered), fn,
         provider="ops.collectives", site=site,
-        inputs={"tp": tp, "leaves": plan.num_leaves,
-                "leaf_dtype": "bf16" if plan.leaf_dtype == torch.bfloat16 else "fp32"},
+        inputs={"tp": tp, "leaves": plan.num_leaves, "leaf_dtype": "fp32",
+                "schedule_digest": recipe_record(plan.num_leaves)["schedule_digest"]},
     )
 
 
@@ -184,6 +241,7 @@ def _make_row_parallel_rs(
         from pik.linear import row_parallel_linear_rs  # type: ignore
 
         k_full = int(w.shape[1]) * tp
+        plan = site_plan(plan, k_full, int(w.shape[0]))
         with torch.no_grad():
             return row_parallel_linear_rs(
                 x, w, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
@@ -236,26 +294,24 @@ def make_row_parallel_partial(placement: Placement) -> Callable[..., torch.Tenso
         return plan_box[0]
 
     def wire_dtype() -> torch.dtype:
-        plan = _plan()
-        # row_parallel_linear / ti_gemm: bf16 on the wire only when this rank's partial IS a leaf.
-        return torch.bfloat16 if (plan.bf16_leaves and plan.leaves_per_rank(tp) == 1) else torch.float32
+        return torch.float32        # a rank hands over the FP32 root of its shard, whatever its segment count
 
     def finish(part: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-        plan = _plan()
+        _plan()
         from pik.allreduce import tree_all_reduce  # type: ignore
 
-        full = tree_all_reduce(part, group=group)
-        if plan.bf16_leaves:
-            full = full.to(torch.bfloat16)
-        return full.to(out_dtype)
+        return tree_all_reduce(part, group=group).to(out_dtype)     # the one rounding, at the root
 
     def partial(x: torch.Tensor, w: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
-        plan = _plan()
+        base = _plan()  # bootstraps the vendored package before its children are imported
         from pik.gemm import ti_gemm  # type: ignore
 
         x = x.contiguous()
         lead, k_local = x.shape[:-1], x.shape[-1]
         k_full = int(w.shape[1]) * tp
+        plan = site_plan(base, k_full, int(w.shape[0]))
+        if out is None:
+            out = torch.empty((x.numel() // k_local, int(w.shape[0])), device=x.device, dtype=torch.float32)
         with torch.no_grad():
             part = ti_gemm(x.reshape(-1, k_local), w, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, out=out)
         return part.reshape(*lead, -1)

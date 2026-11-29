@@ -33,9 +33,9 @@ SP_SEAM_VERSION = 1
 
 #: Architectures with battery evidence. sm100: tests/collectives_multirank_battery_gpu.py at TP2 and TP4
 #: (every impl below, both directions, NCCL transport: sm100 does not admit P2P, see
-#: pik_tp_invariant.NCCL_ONLY_ARCHS) and tests/pik_blackwell_config_invariance_gpu.py
-#: (the leaf GEMM's autotune space). The tree and the byte movement are arch-independent, but the
-#: row-parallel leaf GEMMs are not, so bits are equal within one arch, not across archs.
+#: pik_tp_invariant.NCCL_ONLY_ARCHS). The tree and the byte movement are arch-independent, but the
+#: row-parallel segment GEMMs and their registered schedules are not, so bits are equal within one arch,
+#: not across archs.
 _ARCHS = frozenset({"sm90", "sm100"})
 #: The leaf-tree plan row-parallel implementations take from their caller. `leaves` is config
 #: (ISOEXEC_PIK_LEAVES on the bridge path, `Placement.leaves` on the unified one); `leaf_dtype` is
@@ -43,23 +43,15 @@ _ARCHS = frozenset({"sm90", "sm100"})
 _TREE_INPUTS = {"leaves": ANY, "leaf_dtype": OneOf("bf16", "fp32")}
 
 IMPLS: tuple[ImplSpec, ...] = (
-    # Declare all-reduce and SP reduce-scatter as equivalent layouts of the same fixed-tree result.
-    ImplSpec(
-        op="collectives.row_parallel",
-        impl_id="pik_tree",
-        version=1,
-        supported_archs=_ARCHS,
-        inputs=dict(_TREE_INPUTS),
-        twin_class="collectives.row_parallel.pik_tree",
-    ),
-    ImplSpec(
-        op="collectives.row_parallel",
-        impl_id="pik_tree_rs",
-        version=1,
-        supported_archs=_ARCHS,
-        inputs=dict(_TREE_INPUTS),
-        twin_class="collectives.row_parallel.pik_tree",
-    ),
+    # The schedule policy's recipe (``tp_tree.RECIPE``): d_max shards of the policy's G segments, FP32 partial sums,
+    # one rounding at the root. ``leaves`` is the declared d_max. All-reduce and SP reduce-scatter are equivalent
+    # layouts of the same root.
+    ImplSpec(op="collectives.row_parallel", impl_id="policy_segtree", version=1, supported_archs=_ARCHS,
+             inputs={"tp": ANY, "leaves": ANY, "leaf_dtype": OneOf("fp32"), "schedule_digest": ANY},
+             twin_class="collectives.row_parallel.policy_segtree"),
+    ImplSpec(op="collectives.row_parallel", impl_id="policy_segtree_rs", version=1, supported_archs=_ARCHS,
+             inputs={"tp": ANY, "leaves": ANY, "leaf_dtype": OneOf("fp32"), "schedule_digest": ANY},
+             twin_class="collectives.row_parallel.policy_segtree"),
     # Trainer tensor-parallel byte movements.
     ImplSpec(
         op="collectives.tp_copy",

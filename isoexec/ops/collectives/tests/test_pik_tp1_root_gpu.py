@@ -43,6 +43,8 @@ def _operands(m, k, n, seed):
 @pytest.mark.parametrize("leaf_dtype", [None, torch.bfloat16], ids=["fp32-leaves", "bf16-leaves"])
 @pytest.mark.parametrize("label,k,n", SHAPES)
 def test_tp1_root_is_the_rounded_fp32_root_for_every_schedule(label, k, n, leaf_dtype):
+    if leaf_dtype is torch.bfloat16 and torch.cuda.get_device_capability()[0] >= 10:
+        pytest.skip("bf16 leaves are not a Blackwell program: the row-parallel recipe keeps FP32 partial sums")
     from isoexec.ops.collectives.pik.gemm import _sched_candidates, ti_gemm
     from isoexec.ops.collectives.pik.linear import row_parallel_linear
     from isoexec.ops.collectives.pik.plan import ReductionPlan

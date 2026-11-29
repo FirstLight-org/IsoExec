@@ -277,7 +277,7 @@ def test_body_binding_uses_component_facts_and_preserves_registered_state(monkey
         module = body.get_submodule(site.removeprefix("body.").removesuffix(".row_parallel"))
         assert group is tp_group
         assert module.slots.resolved()["row_parallel"] is bound
-        assert bound.impl == "pik_tree" and bound.fn is must_not_execute
+        assert bound.impl == "policy_segtree" and bound.fn is must_not_execute
         tp_copy = module.slots.resolved()["tp_copy"]
         assert tp_copy.fn is no_movement
         assert tp_copy.inputs == {"tp": 1, "side": "engine", "sp": False}

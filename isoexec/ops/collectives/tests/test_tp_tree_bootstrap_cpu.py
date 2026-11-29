@@ -13,7 +13,7 @@ from isoexec.ops.collectives import tp_tree
 def test_first_call_bootstraps_before_importing_pik(monkeypatch, entry):
     initialized = False
     calls = []
-    plan = SimpleNamespace(bf16_leaves=False)
+    plan = SimpleNamespace(bf16_leaves=False, num_leaves=8)
 
     def initialize(placement):
         nonlocal initialized
@@ -58,4 +58,4 @@ def test_first_call_bootstraps_before_importing_pik(monkeypatch, entry):
     assert torch.equal(result, x)
     assert len(calls) == 1
     if entry in ("row", "rs", "partial"):
-        assert calls[0]["plan"] is plan
+        assert calls[0]["plan"].num_leaves == plan.num_leaves and calls[0]["plan"].leaf_dtype == torch.float32

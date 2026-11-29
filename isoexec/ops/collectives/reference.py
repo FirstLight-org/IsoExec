@@ -59,7 +59,7 @@ def ref_row_parallel(*, leaves: int, leaf_dtype: str = REF_LEAF_DTYPE, tp: int =
 
 def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
     """Build reference bindings from the caller's leaf plan or this family's defaults.
-    Reference IDs remain distinct from pik_tree because torch leaf GEMMs have different rounding."""
+    Reference IDs remain distinct from the kernel recipe because torch segment GEMMs round differently."""
     leaves = REF_LEAVES if plan.leaves is None else plan.leaves
     leaf_dtype = REF_LEAF_DTYPE if plan.leaf_dtype is None else plan.leaf_dtype
     return {

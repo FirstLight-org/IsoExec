@@ -220,8 +220,8 @@ class Seams:
         return BoundOp(op, impl, _declared_version(op, impl), PROVIDER, {"cp": cp}, fn)
 
     def row_parallel(self, *, inside_sp_gather: bool = False, deferred_root: bool = False) -> BoundOp:
-        """Build the fixed leaf-tree K reduction, including at TP=1. Each leaf rounds to
-        ``leaf_dtype``, the balanced tree folds in fp32, and the root rounds once.
+        """Build the row-parallel K reduction, including at TP=1: ``leaves`` (the declared d_max) shards of the
+        schedule policy's segments, FP32 partial sums, the adjacent tree, and the root rounds once.
 
         Sequence parallelism returns a reduce-scattered token chunk unless ``inside_sp_gather``
         requests the full stream. The explicit reference table uses its distinct
@@ -246,7 +246,8 @@ class Seams:
                 f"{site}.row_parallel: tp={tp} must divide leaves={g} (every rank owns whole leaves of the fixed tree)"
             )
         op = "collectives.row_parallel"
-        inputs = {"tp": tp, "leaves": g, "leaf_dtype": placement.leaf_dtype}
+        # The recipe keeps FP32 partial sums and rounds once at the root, whatever leaf dtype the placement names.
+        inputs = {"tp": tp, "leaves": g, "leaf_dtype": "fp32"}
         # The same fixed tree, scattered: this rank keeps its own token slice of the root.
         scattered = bool(placement.sp) and tp > 1 and not inside_sp_gather
         from isoexec.ops.table import REFERENCE_PROVIDER, OpTable, reference_binding
@@ -272,12 +273,16 @@ class Seams:
             from isoexec.ops.collectives.reference import ref_row_parallel
 
             ref_impl = reference_binding(op, site=f"{site}.row_parallel").impl
-            fn = ref_row_parallel(leaves=g, leaf_dtype=placement.leaf_dtype, tp=tp)
+            fn = ref_row_parallel(leaves=g, leaf_dtype="fp32", tp=tp)
             return BoundOp(op, ref_impl, None, REFERENCE_PROVIDER, inputs, fn)
         table.require_production(op, site=f"{site}.row_parallel")
         from isoexec.ops.collectives.tp_tree import make_row_parallel, make_row_parallel_partial, make_row_parallel_rs
 
-        impl = "pik_tree_rs" if scattered else "pik_tree"
+        from isoexec.ops.collectives.tp_tree import recipe_record, row_parallel_impl
+
+        impl = row_parallel_impl(scattered)
+        # the recipe's identity carries the GEMM schedule it cuts by
+        inputs = {**inputs, "schedule_digest": recipe_record(g)["schedule_digest"]}
         if deferred_root:
             fn = make_row_parallel_partial(placement)
         else:
