@@ -55,6 +55,9 @@ ENGINE_SETTING_DEFAULTS: Mapping[str, Any] = MappingProxyType({
     "enable_chunked_prefill": False,
     "kv_cache_dtype": None,
     "block_size": None,
+    # Which sliding-window blocks vLLM keeps hash-addressable for prefix-cache hits (vLLM's default keeps only
+    # the tail a resend of the same prompt resumes at); read only with prefix caching on.
+    "prefix_cache_retention_interval": None,
 })
 
 
@@ -161,13 +164,28 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
         kwargs["enable_chunked_prefill"] = True
     # Same rule for every graph (a dense one has no GDN state, but the verl driver deciding its
     # config cannot tell the two apart, and the attention path is the same split-exact one).
-    forced = gdn_state_engine_args(kwargs, hybrid=hybrid)
+    asked_prefix_caching = kwargs.get("enable_prefix_caching")
+    # (a model that owns its cache layers decides prefix caching below: the GDN gate is not asked about it)
+    forced = gdn_state_engine_args({**kwargs, "enable_prefix_caching": False} if declared else kwargs, hybrid=hybrid)
     if enable_chunked_prefill:
         forced.pop("enable_chunked_prefill", None)
     kwargs.update(forced)
     if declared:
-        # V4.1 owns its paged caches and the encodings passed to its attention backend.
-        kwargs["enable_prefix_caching"] = False
+        # A model that owns its paged caches (and the encodings passed to its attention backend) runs prefix
+        # caching only when it declares what its cached blocks depend on besides the token prefix
+        # (``prefix_keys``: the declared key joins every block hash, so a hit reuses only records that are a
+        # function of what was hashed). Then the caller's choice stands, and unset means on. A model without the
+        # declaration is refused by name and runs without prefix caching.
+        from .prefix_keys import prefix_caching_refusal
+
+        refusal = prefix_caching_refusal(meta, declared)
+        if refusal is None:
+            kwargs["enable_prefix_caching"] = True if asked_prefix_caching is None else bool(asked_prefix_caching)
+        else:
+            if asked_prefix_caching:
+                print(f"[ISOEXEC-VLLM] enable_prefix_caching: {asked_prefix_caching!r} -> False ({refusal})",
+                      flush=True)
+            kwargs["enable_prefix_caching"] = False
         for name, value in declared.items():
             if value is None:
                 kwargs.pop(name, None)
@@ -322,6 +340,12 @@ def register_plugin() -> None:
     from isoexec.runtimes.vllm.cpr_apc import install_scheduler_admission
 
     install_scheduler_admission()
+
+    # Prefix caching of a model that owns its cache layers: its declared block key joins vLLM's block hashes in
+    # the engine core (inert for every other model and without prefix caching).
+    from isoexec.runtimes.vllm.prefix_keys import install_block_hash_keys
+
+    install_block_hash_keys()
 
     # Publish readiness only after every installer succeeds; failed attempts retry.
     _PLUGIN_INSTALLED = True
