@@ -76,8 +76,6 @@ def _build(case: dict):
     os.environ["ISOEXEC_GDN_KERNEL"] = "cpr"
     os.environ["ISOEXEC_GDN_NATIVE_KERNELS"] = "1"
     os.environ["ISOEXEC_GDN_NATIVE_STATE"] = "0"
-    if case.get("budget_mb"):
-        os.environ["ISOEXEC_GDN_CPR_APC_MB"] = str(case["budget_mb"])
     from isoexec.runtimes.environment import resolved_environment
 
     os.environ.update(resolved_environment(MODEL))
@@ -109,6 +107,20 @@ def _generate(case: dict) -> dict:
     from isoexec.runtimes.vllm import cpr_apc
 
     llm = _build(case)
+    store = None
+    if "budget_entries" in case:
+        from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_APC_ON_STORE, cpr_apc_store
+
+        store = cpr_apc_store()
+        assert len(store) == 0
+        store.budget = sys.maxsize
+
+        def size_budget(key):
+            # The record format, number of layers and local head count determine one checkpoint's bytes.
+            store.budget = case["budget_entries"] * store.nbytes
+            CPR_APC_ON_STORE.remove(size_budget)
+
+        CPR_APC_ON_STORE.append(size_budget)
     wave1, wave2 = _requests(llm.get_tokenizer().vocab_size)
     params = SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True, logprobs=1)
     rows = [_row(o) for o in llm.generate([{"prompt_token_ids": p} for p in wave1], params, use_tqdm=False)]
@@ -128,6 +140,7 @@ def _generate(case: dict) -> dict:
     rows += [_row(o) for o in llm.generate([{"prompt_token_ids": p} for p in wave2], params, use_tqdm=False)]
     cfg = llm.llm_engine.vllm_config
     return {"rows": rows, "sched": dict(cpr_apc.SCHED_STATS), "sched_wave1": after_wave1,
+            "store": store.stats() if store is not None else None,
             "worker": dict(cpr_apc.WORKER_STATS), "async": bool(cfg.scheduler_config.async_scheduling),
             "block_size": int(cfg.cache_config.block_size)}
 
@@ -199,7 +212,8 @@ def test_evicted_checkpoints_are_recomputed_not_resumed():
 
 
 def test_store_eviction_under_a_small_budget_keeps_the_bits():
-    got = _run({**V2, "prefix": True, "budget_mb": 64})
+    got = _run({**V2, "prefix": True, "budget_entries": 4})
+    assert got["store"]["evictions"] > 0, got["store"]
     assert got["sched"]["admitted"] > 0, got["sched"]
     _same(_reference(1), got["rows"], "LRU-evicting store vs cold")
 
