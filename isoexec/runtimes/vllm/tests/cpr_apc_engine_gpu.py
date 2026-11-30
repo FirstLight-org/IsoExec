@@ -11,7 +11,7 @@ and sampled-logprob bits must equal the cold reference -- the same requests with
   the last block boundary), TP1 and TP2;
 * ``apc_chunked``: prefix caching with 512 batched tokens: prompts split into chunks, hits resume
   mid-prompt and continue with chunked prefill beside decodes, then decode -- against the reference that
-  prefilled each prompt in one step (V1, no chunking);
+  prefilled each prompt in one step on Model Runner V2 with chunking disabled;
 * ``apc_evicted``: between the waves every worker drops its checkpoints while vLLM keeps its prefix cache,
   so vLLM finds hits the workers cannot serve: the scheduler must truncate them to none and recompute;
 * ``apc_budget``: a store with room for a few checkpoints, so LRU eviction runs during the waves.
@@ -42,8 +42,8 @@ pytestmark = [
                        reason="set ISOEXEC_TEST_GDN_MODEL_PATH to a Qwen3.5/3.6 GDN checkpoint"),
 ]
 
-V1_ONE_PREFILL = {"runner": "v1", "cudagraph_mode": "FULL_DECODE_ONLY", "prefix": False, "chunked": False}
-V2 = {"runner": "v2", "cudagraph_mode": "FULL_AND_PIECEWISE", "async": True, "chunked": True}
+V2 = {"cudagraph_mode": "FULL_AND_PIECEWISE", "async": True, "chunked": True}
+COLD_ONE_PREFILL = {**V2, "prefix": False, "chunked": False}
 BASES, MAX_TOKENS = 12, 96
 
 
@@ -80,8 +80,7 @@ def _build(case: dict):
         os.environ["ISOEXEC_GDN_CPR_APC_MB"] = str(case["budget_mb"])
     from isoexec.runtimes.environment import resolved_environment
 
-    for k, v in resolved_environment(MODEL, model_runner=case["runner"]).items():
-        os.environ.setdefault(k, v)
+    os.environ.update(resolved_environment(MODEL))
     from vllm import LLM
 
     from isoexec.compiler.source import ModelSource
@@ -100,6 +99,7 @@ def _build(case: dict):
     llm = LLM(**kw)
     resolved = llm.llm_engine.vllm_config
     assert bool(resolved.cache_config.enable_prefix_caching) == bool(case["prefix"]), "prefix caching not as asked"
+    assert bool(resolved.scheduler_config.enable_chunked_prefill) == bool(case["chunked"]), "chunking not as asked"
     return llm
 
 
@@ -161,7 +161,7 @@ _REFERENCE: dict = {}
 
 def _reference(tp: int = 1) -> list:
     if tp not in _REFERENCE:
-        case = {**V1_ONE_PREFILL} if tp == 1 else {**V2, "prefix": False, "tp": tp}
+        case = COLD_ONE_PREFILL if tp == 1 else {**V2, "prefix": False, "tp": tp}
         _REFERENCE[tp] = _run(case)["rows"]
     return _REFERENCE[tp]
 
