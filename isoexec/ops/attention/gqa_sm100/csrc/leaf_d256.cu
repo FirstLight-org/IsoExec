@@ -243,16 +243,10 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
     //: round trip on the issue path of every KV tile.
     __shared__ int key_slots[MAX_KEY_SLOTS];
     __shared__ __align__(8) uint64_t loaded_q, loaded_k[KV], loaded_v[KV];
-    //: K and V arrive through `cp.async.bulk.tensor.cta_group::2`: BOTH CTAs' copies complete on
-    //: RANK 0's `loaded_k[slot]` / `loaded_v[slot]`, which rank 0's submitter arms for the pair's
-    //: bytes, and the MMA issuer (rank 0) waits those directly -- CUTLASS's PipelineTmaUmma and FA4's
-    //: D256 kernel. The per-tile path used to run through each CTA's publisher warp and a
-    //: cluster-scoped RELEASE arrival per K and per V tile; traced, that relay was the leaf's
-    //: steady-state period (0.65 us per release arrival, 0.5 us per `fence.proxy.async`, about
-    //: 1.9 of every 2.1 us), not the tensor pipe, the softmax or the memory system. Execution only.
-    //: The one tile that still takes the relay is a PARTIAL value tile (keys at or past
-    //: `seqused_k`, at most the last tile of a segment): its rows are zeroed through the generic
-    //: proxy, so it loads on the CTA-local `loaded_tail` and is released by `values_ready`.
+    // Both CTAs' K/V copies complete on rank 0's loaded_k / loaded_v barrier.
+    // Rank 0 arms it for the pair's bytes and waits before issuing the MMA.
+    // A partial V tile must zero rows beyond seqused_k. Its CTA-local load and
+    // generic-proxy writes are published separately through values_ready.
     __shared__ __align__(8) uint64_t query_ready, loaded_tail, values_ready;
     __shared__ __align__(8) uint64_t qk_done[KV], pv_done[KV];
     __shared__ __align__(8) uint64_t statistics_ready[KV];

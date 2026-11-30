@@ -419,17 +419,8 @@ def _sm100_cut(M: int, N: int, split: int) -> tuple[str, int]:
 
 
 def _sm100_root_plan(M: int, K: int, N: int, m_leaves: int):
-    """The launch of a rank that hands over the FP32 root of its one or two segments. Execution only: every
-    whole-tree publisher gives the same bits (compared with the launch this replaces on every row below).
-
-    MEASURED (B200, K = 14336 at d_max 8, one rank's shard: K / 8 in one segment, K / 4 in two; N = 1024 / 4096,
-    M = 64 .. 8192, every compiled whole-tree publisher): the 128 x 64 pair tile is the fastest publisher while
-    its launch needs at most two waves of the cluster slots, and the family rule's tile beyond that. The rule this
-    replaces took the stored-output tile of the call (M = 256, N = 4096, one segment: 10.4 us on the 256 x 128
-    twin of a tile without a publisher against 8.5), an on-chip 256 x 128 tree where the cut did not fit
-    (M = 512, N = 1024, two segments: 14.0 against 8.2), and for two segments a cut plus the tree-reduce launch,
-    which ran equal to one launch where it fit (7.3 / 7.5 / 7.9 against 7.5 / 7.5 / 7.6 us at M = 64 / 128 / 256,
-    N = 1024) and slower where the 128 x 64 groups did not (M = 256, N = 4096: 13.3 against 12.4).
+    """Select the kernel that publishes a rank's FP32 subtree root. A narrow CTA pair
+    publishes one or two segments in a single launch while it fits within two waves.
     """
     from isoexec.ops.mm.mm_sm100 import segments as seg
 
@@ -444,13 +435,8 @@ def _sm100_root_plan(M: int, K: int, N: int, m_leaves: int):
 
 
 def _sm100_tree_plan(M: int, K: int, N: int, m_leaves: int, *, cut: bool = True):
-    """fp32 leaves: every plan of the execution split gives the same bits; this picks the launch.
-
-    MEASURED (B200, K = 14336, N = 1024 / 4096, M = 64 .. 8192, best of every compiled plan per segment count):
-    one segment runs mm_sm100's own production plan; a tree is cut across CTA groups while the cut still fits one
-    wave (M = 256, N = 4096, two / four segments: 33.8 / 34.6 us as two groups of the 256 x 128 tile against 40);
-    otherwise up to four segments are one on-chip tree on the 256-row tiles, and eight are two groups of four
-    (M = 8192, N = 4096: 829 us; eight groups of one publish 1 GB of FP32 roots and take 1184).
+    """Select a launch for the fixed FP32 tree. Split across CTA groups when the cut
+    fits in one wave. Larger launches prefer an on-chip tree to limit root traffic.
     """
     from isoexec.ops.mm.mm_sm100 import segments as seg
 

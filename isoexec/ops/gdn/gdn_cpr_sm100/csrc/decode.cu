@@ -120,25 +120,10 @@ __global__ __launch_bounds__(DEC_THREADS) void gdn_decode_rec(Params p) {
   // at chunk position `c ^ (row & 7)` -- and (m0 + g + 8) & 7 == g, so both rows share the XOR pattern
   // (`tile.cuh`).
   //
-  // IN THE ONE-CTA-PER-HEAD KERNEL (R = 1) THE STEP THAT CLOSES A CHUNK TAKES THEM FROM `S` ITSELF, and the
-  // other steps issue the image loads only once the position is back (the choice reads `j`). The record's
-  // contract is `sh == rn(S)`, and the fragment layout of `S^` is the accumulator layout of the boundary
-  // chain's seed -- the same eight (row pair, column pair) words a thread -- so the closing step rounds the
-  // seed words (`rn2`, the recipe's rn) instead of fetching the image. The operand bits are the same.
-  //
-  // This is an EXECUTION choice and it is here on a measurement, not on an argument. R = 1 is the kernel of
-  // a batch that fills the machine (three CTAs to an SM, every one waiting on memory). MEASURED at 16 heads
-  // and batch 64 / 128 / 256 / 512, all 64 rows of a chunk, against the kernel that issued the image loads
-  // under the position load: every step that does not close the chunk is 9-17% faster (batch 256: 74.2 ->
-  // 61.4 us at row 0, 97.3 -> 88.6 at row 62; chunk mean 88.8 -> 79.5) and the closing step 1% (233.5 ->
-  // 230.9). The closing step itself is bound by the state it moves -- it reads the fp32 `S` (64 KB a head)
-  // and writes `S` and its image (96 KB): 4096 heads closing together add 136-142 us for 0.66 GB -- and
-  // reading `S` twice did not make its second read cheaper (the step's surcharge over row 62 went from
-  // 136 to 142 us). What the gain is made of is NOT established: ordering the image loads after the
-  // position alone, with no closing branch, measured 5-6% (chunk mean 83.8), and ptxas reports no spill in
-  // any of the three builds. A split kernel (R >= 2) is the latency-bound small batch, where the ordering
-  // measured 5% SLOWER (batch 1, 6.31 -> 6.63 us a step): its code is the previous kernel's, instruction
-  // for instruction.
+  // A one-CTA head reads the position before its state image. At a chunk boundary
+  // each thread already needs the FP32 seed. Rounding its words here reconstructs
+  // the stored image exactly (sh == rn(S)) and avoids a second read of the image.
+  // Split heads retain the latency-oriented image load.
   const bool close = R == 1 && si >= 0 && so >= 0 && j == C - 1;
   uint32_t sa[WT][8][4];
   {
