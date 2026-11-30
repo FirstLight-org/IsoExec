@@ -368,8 +368,8 @@ def kernel_lane_declaration(d: "Deployment | None" = None) -> dict:
 
 
 def projection_identity(g: GlmGeometry, d: Deployment) -> dict:
-    """The kernel lane's side of the identity: its declaration (always: admission reads its ``d_max``), and under
-    ``fp8_checkpoint`` the schedule hashes of the projection classes whose shape the geometry fixes (the divisible
+    """The model identity includes the FP8 kernel declaration and its maximum tensor-parallel degree. Under
+    ``fp8_checkpoint`` it also includes the schedule hashes of the projection classes whose shape the geometry fixes (the divisible
     attention output projection, a local projection) and the MoE expert program's segment counts."""
     out = {"declaration": kernel_lane_declaration(d)}
     if d.projection == "fp8_checkpoint":

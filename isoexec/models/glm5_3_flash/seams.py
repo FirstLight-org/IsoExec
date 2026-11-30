@@ -490,7 +490,7 @@ class _Release(torch.autograd.Function):
 
 
 class Fp8CheckpointProjections:
-    """The kernel lane's training contract with load-time checkpoint codes.
+    """FP8 training with checkpoint codes and updatable BF16 masters.
 
     The trainer holds BF16 masters. The forward on BOTH sides runs FP8 operands held per weight:
 

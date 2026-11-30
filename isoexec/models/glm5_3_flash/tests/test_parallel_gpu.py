@@ -752,7 +752,7 @@ def test_moe_input_gradient_under_ep_with_fewer_than_16_home_rows(world, tp, tok
     ranks at EP = TP with 12 - 13 home rows per rank. The output is the TP 1 / EP 1 bits and the gradient repeats
     bitwise and is the same on every rank, but dx differs from the EP 1 gradient in a few values by one BF16
     rounding (1 of 212,992 at tp 4 / 52 tokens, 3 of 421,888 at tp 8 / 103 tokens); with 25 or more home rows per
-    rank (every trainer cell below) it is the EP 1 bits. The kernel lane states dx as EP-invariant; this test
+    rank (every trainer cell below) it is the EP 1 bits. The FP8 kernel specifies that dx is EP-invariant. This test
     fails when the deviation is gone, so that the stand-in is removed with it."""
     _admit(budget.unit_cell("moe_small_rows", tp, rows=(3,), ep=tp, autograd=True, tokens=0))
     base = oracle(world, "bf16")

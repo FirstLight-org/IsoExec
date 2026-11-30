@@ -1,4 +1,4 @@
-"""Decision W on the host: an ENGINE holds no master of an FP8 tensor. Inventory per side, the loader on a tiny
+"""An engine retains only the operands of its FP8 tensors. Inventory per side, the loader on a tiny
 synthetic checkpoint (the engine registers and receives operands only; nothing is decoded for it), the weight
 stream's contents, the trainer's requantization and the engine's receive, the byte-equality check "engine operands
 == trainer operands after a sync" and the named refusal of every request to requantize on an engine.

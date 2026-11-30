@@ -338,7 +338,7 @@ def _fp8_tensors(model):
 
 
 def test_step_0_forward_runs_the_checkpoints_own_codes(world):
-    """Decision A, before any optimizer step: the operands of the forward are ``requantize(codes, scale)`` of the
+    """Before the first optimizer step, the forward operands are ``requantize(codes, scale)`` of the
     checkpoint's OWN codes and multipliers, read here from the safetensors files again -- byte for byte, every FP8
     tensor; and the MoE layer's forward is, bit for bit, the FP8 kernel's independently structured execution on
     the raw checkpoint tensors (``moe.reference_moe``: plain projection kernel per expert, unfused activation).
@@ -393,7 +393,7 @@ def test_step_0_forward_runs_the_checkpoints_own_codes(world):
 
 @pytest.mark.parametrize("latent_cache", ["bf16", "fp8"])
 def test_requantization_after_an_optimizer_step_trainer_equals_engine(world, latent_cache):
-    """Decision A across an optimizer step. Two copies of the model (a trainer's and an engine's), both on the
+    """Two copies of the model (a trainer's and an engine's), both on the
     checkpoint's own codes. The trainer takes one simulated optimizer step (a real backward on a SHORT batch, so
     that some experts receive no token; the update is a scaled gradient step on every master with a gradient) and
     calls the seam's refresh: a tensor whose master changed gets ``requantize_master`` of it, the others keep the

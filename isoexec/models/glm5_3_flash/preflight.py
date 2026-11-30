@@ -239,7 +239,7 @@ def check_prebuilt(rep, root: Path | None, labels=PREBUILT_LABELS, jit_required=
         rep.fail("PREBUILT_STALE", f"{len(problems)} problems, first: {problems[0]}")
         return
     rep.ok("PREBUILT", f"{len(labels)} extensions load from {root} (no compilation)")
-    # The kernel lane's FP8 projection / MoE kernels are DeepGEMM JIT kernels and Triton kernels: they are compiled
+    # The FP8 projection and MoE kernels are DeepGEMM JIT kernels and Triton kernels: they are compiled
     # at the first call of each signature, so the store must hold them (built by a --warm run of the deployment's
     # shapes on a GPU here). prebuilt.verify above already re-hashed every recorded artefact; an EMPTY record means
     # the cluster would compile.
@@ -501,7 +501,7 @@ def exchange_graph_estimate(geom, dep) -> dict:
     largest = max(ladder[-1] for ladder in ladders)
     graphs_per_layer = sum(len(ladder) for ladder in ladders)
     # the largest graph: the full capacity of the largest capture size, on a rank holding the most experts (the
-    # kernel lane's contiguous map) and the shared one
+    # FP8 kernel's contiguous ownership map) and the shared one
     home = -(-max(sizes) // ep)
     local = max(hi - lo for lo, hi in gcfg.expert_ownership(geom.n_routed_experts, ep)) + 1
     terms = exchange_pool_terms(ep, largest, home, local, layers, graphs_per_layer, len(sizes)) if layers else {"estimate": 0}

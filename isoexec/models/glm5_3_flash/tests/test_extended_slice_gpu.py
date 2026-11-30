@@ -70,7 +70,7 @@ def test_the_extended_slice_covers_what_the_four_layer_slice_lacks(world):
 
 
 def test_step_0_operands_are_the_checkpoints_own_codes(world):
-    """Decision A on the extended slice: every FP8 operand the forward reads is ``requantize(codes, scale)`` of the
+    """On the extended slice, every FP8 operand the forward reads is ``requantize(codes, scale)`` of the
     checkpoint's own tensors, read from the files again (released keys ``layers.{0, 1, 2, 3, 4, 7}``); the MoE of
     the KDA + MoE row and of the second sparse row == ``moe.reference_moe`` on the raw checkpoint tensors."""
     from isoexec.models.glm5_3_flash.layers import Checkpoint

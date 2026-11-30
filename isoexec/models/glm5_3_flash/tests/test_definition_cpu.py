@@ -660,7 +660,7 @@ def test_packed_rows_are_each_sequence_from_position_zero():
 
 
 def test_the_target_batch_is_the_shared_declarations_and_moves_no_schedule():
-    """One source for the target batch: the shared part of the deployment declaration (128). The kernel lane's
+    """One source for the target batch: the shared part of the deployment declaration (128). The FP8 kernel's
     declaration states it (not ``None``); the policy then has p, and with no shortest segment registered still gives
     G = 1: every projection schedule of the model keeps its segments (only the manifest hash, which covers the
     declaration, differs from the undeclared one); an engine and a trainer of one file state one digest."""
