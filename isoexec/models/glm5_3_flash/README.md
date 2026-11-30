@@ -19,7 +19,12 @@ digests depend on the shared declaration, including the latent-cache format and 
 All three use UE8M0-scaled FP8 checkpoint operands and BF16 latent records. CUDA graphs cover uniform
 one-token decode batches. Prefill uses the same absorbed attention expression. Within a rank, all MoE
 layers share one exchange graph pool. The memory check includes that pool and counts master weights only
-on trainer ranks. The eight-node placement is a deployment target pending a full cluster run.
+on trainer ranks. The eight-node placement is a deployment target pending a full cluster run. The GSM8K example
+keeps its slice defaults for every placement, including a 512-token prompt limit, 1,024 generated
+tokens, and disabled gradient checkpointing. Selecting the eight-node JSON does not load the
+native DAPO recipe. The prebuilt sweep uses `trainer_max_tokens` to size the kernel cache.
+The example uses sample-based microbatches, so its actual trainer row count also depends on
+sequence lengths and the number of samples in each microbatch.
 
 ## Run a slice
 
@@ -70,5 +75,5 @@ disable Ray log deduplication and include every trainer and engine rank. The dia
 TP slices and expert IDs, so differing engine and trainer shard boundaries are comparable.
 
 Gradient rounding can depend on batch or parallel placement. The engine retains separate buffers for model
-state indexed by vLLM block IDs. GLM prefix reuse, sequence parallelism, context parallelism and pipeline
-parallelism still require model support. The slice recipe disables prefix caching.
+state indexed by vLLM block IDs. GLM prefix reuse, sequence parallelism, context parallelism, pipeline parallelism, and the
+native recipe's selective attention and MoE recomputation still require model support. The slice recipe disables prefix caching.
