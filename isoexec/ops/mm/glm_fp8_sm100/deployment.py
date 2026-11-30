@@ -1,17 +1,22 @@
 """The deployment declaration of the GLM FP8 ops and the schedules the policy gives for it (one place).
 
-The planned production deployment: 8 nodes x 8 B200 on
+The planned production deployment (SkyRL ``run_dapo_glm5p3_flash_fullft_sync_8node.sh``): 8 nodes x 8 B200 on
 InfiniBand; the engine runs TP 8 inside a node (one engine per node, EP 8), the trainer TP 4 and EP up to 64 with
 exact routes. So the row-parallel projections (``mlp.down_proj``, ``self_attn.o_proj``) are declared ``d_max = 8``:
 eight equal K segments, one per rank at TP 8, two per rank at TP 4, merged by the adjacent-pair tree at every TP
 degree. Engine batching ``independent``. Segment lengths and
 counts come from the numerical-schedule policy (``isoexec/ops/schedule_policy.py``, version
-7.4, rule 3): no target batch is declared, so p is absent, G = 1 segment per shard, and a projection of K positions
-is ``d_max`` equal segments merged by the adjacent-pair tree -- at every TP degree that divides ``d_max``, also TP = 1.
+7.4, rule 3). The target batch is the SHARED deployment declaration's (``models/glm5_3_flash/config.Deployment``:
+128 concurrent requests per engine; ``shared_target_batch``, the one source of this policy input -- a model path
+that reads a deployment file passes that file's value, ``with_target_batch``). It gives p; no reducer of these ops
+registers a shortest segment (``min_segment`` absent), so G = 1 segment per shard whatever p is, and a projection of
+K positions is ``d_max`` equal segments merged by the adjacent-pair tree -- at every TP degree that divides
+``d_max``, also TP = 1. The target batch therefore changes no segment of a schedule; it is part of the declaration
+and so of every schedule's manifest hash.
 Routed and shared experts are local under EP (not K-sharded): one segment; nothing in their schedule depends on the
 EP degree or on the owner of an expert.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 
@@ -24,6 +29,13 @@ REDUCER = "mxchain32.e4m3_e4m3.ue8m0"
 BLOCK = 128
 
 
+def shared_target_batch():
+    """The target batch the shared deployment declaration states by default (concurrent requests per engine)."""
+    from isoexec.models.glm5_3_flash.config import Deployment as Shared
+
+    return Shared.__dataclass_fields__["target_batch"].default
+
+
 @dataclass(frozen=True)
 class Deployment:
     nodes: int = 8
@@ -33,7 +45,7 @@ class Deployment:
     d_max: int = 8                                   # largest TP degree of the divisible projections: engine TP 8, trainer TP 4
     divisible: tuple = ("mlp.down_proj", "self_attn.o_proj")     # dense MLP down and attention output projection
     batch: str = "independent"
-    target_batch: object = None                      # none declared: scheduled for throughput (p absent, G = 1)
+    target_batch: object = field(default_factory=shared_target_batch)   # the shared declaration's (None: none declared)
 
     @property
     def gpus(self):
@@ -82,7 +94,9 @@ def projection_schedule(deployment, name, n, k, *, d_max=None):
     if problem:
         raise ValueError(f"{name}: {problem}")
     rule = policy()
-    # p: workers free for the segments of one output; None without a declared target batch
+    # p: workers free for the segments of one output (None without a declared target batch; no occupancy is
+    # measured for these reducers, so a declared batch gives the policy's p = 1). No shortest segment is registered
+    # (min_segment None): G = 1 for every p.
     segments = rule.reduce(k // degree, b=BLOCK, min_segment=None, p=rule.workers(148, None) if deployment.target_batch else None)
     if segments.merge != "tree" or segments.G != 1 or segments.S != k // degree:
         raise ValueError("unexpected policy result for a declared-throughput projection")

@@ -1,0 +1,139 @@
+"""Engine-facing paged caches and steps for GLM-5.3 pooled sparse attention (README section 4).
+
+Layout: one block table per request (int32 ``[R, max_blocks]``, device tensor), ``PAGE = 64`` tokens per block (the
+page of vLLM's sparse-MLA backends). Every token-keyed cache shares it:
+
+* ``latent``  the attention operand: bf16 ``[blocks, 64, 512]`` or the V4.1 fp8 cache uint8 ``[blocks, 64, 528]``
+* ``k``, ``gate``  the indexer key (after its LayerNorm) and gate, bf16 ``[blocks, 64, 128]`` each
+* ``pooled``  the pooled keys, bf16 ``[blocks, 16, 128]`` (block b holds the pools of block b's 64 tokens)
+
+Every kernel reads and writes through the block table (address translation only), so each relation of the
+contiguous path holds bit for bit on the paged one. One step serves prefill chunks and decode rows alike:
+``write`` (the new tokens) -> ``update_pools`` -> ``select`` -> ``abs_attention``; block tables, positions and lengths
+are device tensors, so the step is CUDA-graph capturable. There is one attention program, hence no per-token state
+beyond the caches above.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from . import absorbed as ab
+from . import ops
+from .spec import D_IDX, D_LAT, POOL, TOPK
+
+PAGE = 64
+
+
+@dataclass
+class PagedCache:
+    latent: torch.Tensor
+    k: torch.Tensor
+    gate: torch.Tensor
+    pooled: torch.Tensor
+
+    @property
+    def fp8(self) -> bool:
+        return self.latent.dtype == torch.uint8
+
+    @property
+    def num_blocks(self) -> int:
+        return self.latent.shape[0]
+
+    def latent_rows(self):
+        """The latent cache as the leaf reads it: bf16 ``[blocks * 64, 512]`` or the fp8 records."""
+        return self.latent if self.fp8 else self.latent.view(-1, D_LAT)
+
+
+def allocate(num_blocks: int, *, fp8: bool = False, device="cuda") -> PagedCache:
+    lat = (torch.zeros((num_blocks, PAGE, ab.FP8_BYTES), dtype=torch.uint8, device=device) if fp8
+           else torch.zeros((num_blocks, PAGE, D_LAT), dtype=torch.bfloat16, device=device))
+    return PagedCache(lat,
+                      torch.zeros((num_blocks, PAGE, D_IDX), dtype=torch.bfloat16, device=device),
+                      torch.zeros((num_blocks, PAGE, D_IDX), dtype=torch.bfloat16, device=device),
+                      torch.zeros((num_blocks, PAGE // POOL, D_IDX), dtype=torch.bfloat16, device=device))
+
+
+def cache_rows(block_table: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """int64 cache rows of logical ``positions`` [R] for block-table rows ``block_table`` [R, max_blocks]."""
+    pos = positions.long()
+    blk = torch.gather(block_table.long(), 1, (pos // PAGE).unsqueeze(1)).squeeze(1)
+    return blk * PAGE + pos % PAGE
+
+
+def write(cache: PagedCache, block_table, positions, *, latent=None, k=None, gate=None):
+    """Append tokens: row r of each operand goes to logical position ``positions[r]`` of block-table row
+    ``block_table[r]``. The fp8 latent is quantized per token (the bytes do not depend on the batch). Capture-safe."""
+    rows = cache_rows(block_table, positions)
+    if latent is not None:
+        if cache.fp8:
+            cache.latent.view(-1, ab.FP8_BYTES).index_copy_(0, rows, ab.quantize_latent(latent))
+        else:
+            cache.latent.view(-1, D_LAT).index_copy_(0, rows, latent.to(torch.bfloat16))
+    if k is not None:
+        cache.k.view(-1, D_IDX).index_copy_(0, rows, k)
+    if gate is not None:
+        cache.gate.view(-1, D_IDX).index_copy_(0, rows, gate)
+
+
+def write_rows(cache: PagedCache, rows, latent, k, gate):
+    """Append one step's tokens at precomputed int64 cache ``rows``: the three copies of the bf16 latent and the
+    indexer key and gate in one launch (pure copies, the same bytes)."""
+    if cache.fp8:
+        raise ValueError("write_rows serves the bf16 latent cache")
+    ops._sel().write_rows(cache.latent.view(-1, D_LAT), cache.k.view(-1, D_IDX), cache.gate.view(-1, D_IDX), rows,
+                          latent.contiguous(), k.contiguous(), gate.contiguous())
+
+
+def update_pools(cache: PagedCache, ape, block_table, count, pool_from, *, pool_size=POOL):
+    """Pools ``[pool_from[r], count[r] // P)`` of row r into the paged pooled cache (the same per-pool program as
+    ``ops.pool_keys``). ``count`` = the row's key count (engine rows start at position 0)."""
+    zeros = torch.zeros_like(count, dtype=torch.int32)
+    ops._sel().pool_paged(cache.pooled, cache.k, cache.gate, ape.float().contiguous(), zeros,
+                          count.to(torch.int32).contiguous(), pool_from.to(torch.int32).contiguous(), int(pool_size),
+                          block_table, PAGE)
+
+
+def select(q_idx, w_idx, cache: PagedCache, block_table, kv_len, *, topk=TOPK, pool_size=POOL, first=None):
+    """``(table [R, Tq, S] logical positions, lists [R, Tq, KCAP] cache rows)``: the selector over the paged pooled
+    cache (query i of row r at ``kv_len[r] - Tq + i``) with the member lists from the top-k kernel. Capture-safe."""
+    r = q_idx.shape[0]
+    if first is None:       # a caller may share one zero vector across layers
+        first = torch.zeros(r, dtype=torch.int32, device=q_idx.device)
+    count = kv_len.to(torch.int32).contiguous()
+    tk = block_table.shape[1] * PAGE
+    with torch.no_grad():
+        scores = ops.pool_scores(q_idx, w_idx, cache.pooled, first, count, tk, pool_size, kv_len=count,
+                                 block_table=block_table, page=PAGE)
+        lists = torch.empty((r, q_idx.shape[1], ab.KCAP), dtype=torch.int32, device=q_idx.device)
+        table = ops.topk_table(scores, first, count, tk, pool_size, topk, lists, 0, count, block_table, PAGE)
+    return table, lists
+
+
+def abs_attention(q, cache: PagedCache, weight, lists):
+    """Attention rows over the paged latent: ``q`` [R, H, 256], ``lists`` [R, KCAP] from ``select``."""
+    return ab.glm_abs_decode(q.contiguous(), cache.latent_rows(), weight, lists.reshape(q.shape[0], ab.KCAP))
+
+
+def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx, w_idx, latent, k, gate, pool_from):
+    """One engine call for any mix of prefill-chunk rows and decode rows of many requests.
+
+    Row r is the token at logical position ``positions[r]`` of request ``req[r]`` (a request's rows ascending and
+    contiguous in the call); ``pool_from`` int32 [N]: pools of each request already in the cache. Appends the rows'
+    tokens, completes the pools, selects and attends. Returns ``out`` [R, H, 256]. Each row's bits are a function of
+    its own request's tokens only."""
+    bt_rows = block_tables.index_select(0, req.long())
+    write(cache, bt_rows, positions, latent=latent, k=k, gate=gate)
+    n = block_tables.shape[0]
+    count = torch.zeros(n, dtype=torch.int32, device=q.device)
+    count.scatter_reduce_(0, req.long(), (positions + 1).to(torch.int32), reduce="amax", include_self=True)
+    update_pools(cache, ape, block_tables, torch.where(count > 0, count, pool_from.to(torch.int32) * POOL), pool_from)
+    kv_len = (positions + 1).to(torch.int32)
+    _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len)
+    return abs_attention(q, cache, weight, lists[:, 0])
+
+
+__all__ = ["PAGE", "PagedCache", "abs_attention", "allocate", "cache_rows", "select", "step", "update_pools", "write",
+           "write_rows"]

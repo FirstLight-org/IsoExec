@@ -56,14 +56,80 @@ def gather_full(local: torch.Tensor, spec: LocalSpec, group) -> torch.Tensor:
     return assemble_full(dict(enumerate(shards)), spec, spec.tp)
 
 
-def gather_expert_stack(held: Sequence[torch.Tensor], group) -> torch.Tensor:
-    """All-gather each EP rank's contiguous held experts into one stack in global expert order."""
+def trainer_only(module: torch.nn.Module, logical_name: str) -> bool:
+    """Whether the registered tensor ``logical_name`` of ``module`` is held by the trainer alone and therefore not
+    part of a weight stream: its holder module names the role in ``trainer_only_roles`` (e.g. the BF16 master of
+    an FP8 tensor whose engines run the streamed operand bytes and register no master)."""
+    owner_path, _, role = logical_name.rpartition(".")
+    owner = module.get_submodule(owner_path) if owner_path else module
+    return role in getattr(owner, "trainer_only_roles", ())
+
+
+def gather_expert_stack(held: Sequence[torch.Tensor], group, *, ids: Sequence[int] | None = None,
+                        num_experts: int | None = None) -> torch.Tensor:
+    """All-gather each EP rank's held experts into one stack in global expert order.
+
+    Without ``ids``: every rank holds the same number of experts, a contiguous ascending range in rank order (one
+    gather orders them globally).
+
+    With ``ids`` (the GLOBAL expert id of each tensor of ``held``, in the same order) and ``num_experts``: the
+    ranks may hold different numbers of experts (an ownership map whose counts do not divide, e.g. 288 experts over
+    64 ranks: 5, 4, 5, 4, ...), in any order. Every rank states its ids; row ``e`` of the result is the tensor the
+    rank holding global expert ``e`` stated for it. An id held by no rank, by two ranks, or out of range refuses
+    by name: placement is by the stated global id, never by a rank's local index.
+    """
     import torch.distributed as dist
 
     local = torch.stack(held)
-    out = torch.empty((dist.get_world_size(group) * local.shape[0], *local.shape[1:]),
-                      dtype=local.dtype, device=local.device)
-    dist.all_gather_into_tensor(out, local.contiguous(), group=group)
+    world = dist.get_world_size(group)
+    if ids is None:
+        out = torch.empty((world * local.shape[0], *local.shape[1:]), dtype=local.dtype, device=local.device)
+        dist.all_gather_into_tensor(out, local.contiguous(), group=group)
+        return out
+    if num_experts is None:
+        raise ShardError("gather_expert_stack: global ids need the number of experts")
+    mine = torch.tensor([int(i) for i in ids], dtype=torch.int64, device=local.device)
+    if mine.numel() != local.shape[0]:
+        raise ShardError(f"gather_expert_stack: {local.shape[0]} held tensors for {mine.numel()} global ids")
+    counts = torch.empty(world, dtype=torch.int64, device=local.device)
+    dist.all_gather_into_tensor(counts, mine.new_tensor([mine.numel()]), group=group)
+    width = int(counts.max())
+    # every rank sends ``width`` slots: its experts, then padding (id -1, zeros)
+    padded_ids = torch.full((width,), -1, dtype=torch.int64, device=local.device)
+    padded_ids[: mine.numel()] = mine
+    all_ids = torch.empty(world * width, dtype=torch.int64, device=local.device)
+    dist.all_gather_into_tensor(all_ids, padded_ids, group=group)
+    slots = torch.empty((world * width, *local.shape[1:]), dtype=local.dtype, device=local.device)
+    if mine.numel() == width:
+        dist.all_gather_into_tensor(slots, local.contiguous(), group=group)
+    else:
+        padded = torch.zeros((width, *local.shape[1:]), dtype=local.dtype, device=local.device)
+        padded[: mine.numel()] = local
+        dist.all_gather_into_tensor(slots, padded, group=group)
+        del padded
+    del local
+    valid = (all_ids >= 0).nonzero().flatten()
+    stated = all_ids.index_select(0, valid)
+    seen = torch.zeros(num_experts + 1, dtype=torch.int64, device=stated.device)
+    seen.scatter_add_(0, stated.clamp(0, num_experts), torch.ones_like(stated))
+    if bool((stated >= num_experts).any()) or bool((seen[:num_experts] != 1).any()):
+        missing = (seen[:num_experts] == 0).nonzero().flatten().tolist()
+        twice = (seen[:num_experts] > 1).nonzero().flatten().tolist()
+        beyond = stated[stated >= num_experts].tolist()
+        raise ShardError(f"gather_expert_stack: the EP ranks' global expert ids are not one partition of "
+                         f"0..{num_experts - 1}: held by no rank {missing[:8]}, by several {twice[:8]}, out of "
+                         f"range {beyond[:8]}")
+    if bool((stated == torch.arange(num_experts, device=stated.device)).all()):
+        # ids ascend in rank order (a contiguous map): compact the slots in place, rank by rank (a rank's rows move
+        # to lower or equal rows, never onto rows not yet moved)
+        at = 0
+        for rank, count in enumerate(counts.tolist()):
+            if at != rank * width and count:
+                slots[at:at + count] = slots[rank * width:rank * width + count].clone()
+            at += count
+        return slots[:num_experts]
+    out = torch.empty((num_experts, *slots.shape[1:]), dtype=slots.dtype, device=slots.device)
+    out.index_copy_(0, stated, slots.index_select(0, valid))
     return out
 
 

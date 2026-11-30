@@ -35,10 +35,11 @@ SPLIT_MAX_ROWS_SHORT = 16       # lists of <= 2 tiles (window-only layers)
 #: plan from 32 rows (-2.0 / -3.3 us at C 4K / 45K). Execution only: never a bit (both plans compared in situ).
 SPLIT_MAX_ROWS_H32 = 24
 _SMS = 148
-#: The widest per-row list this leaf serves: V4.1's 128 window + 512 compressed slots. The single chain over a row's
-#: whole list is the declared program up to this width only; wider lists (GLM-class top-k) are the segmented leaf +
-#: merge program, a different numerical program, and are refused by name here.
-MAX_LIST_SLOTS = 640
+#: The widest per-row list this leaf serves. The tile reducer has no merge, so rule 1 of the numerical schedule folds a
+#: list of ANY length in blocks of 64 positions by one continued chain: the width is a capacity, not a different
+#: program. Declared capacities: V4.1's 128 window + 512 compressed slots (640) and GLM-5.3's selected-only list,
+#: 2048 + 3 slots in whole blocks = 2112 (33 blocks; glm_kpool_sm100/schedule.py derives it). Wider lists are refused by name.
+MAX_LIST_SLOTS = 2112
 #: The persistent plan runs from this many rows where it is admissible (``ISOEXEC_DUALRAIL_PLAN=persist`` / ``one`` force
 #: a plan). B200, fp8 window + compressed lists (attn lane runs/r10-2): decode B 64 / 128 / 256 one-CTA 24.9 / 26.7 /
 #: 52.1 us vs persistent 21.7 / 23.2 / 42.4 (H 64; H 8 23.9 / 24.5 / 47.3 vs 21.2 / 22.0 / 39.4); prefill T 1024-8192
@@ -91,8 +92,7 @@ def dualrail_attn(q, kv, lists, softmax_scale, *, sink=None, topk_length=None, e
     width = lists.shape[1] + (0 if extra_lists is None else extra_lists.shape[1])
     if width > MAX_LIST_SLOTS:
         raise ValueError(f"dual-rail leaf ({IMPL}): a row list of {width} slots exceeds the declared single-chain width "
-                         f"{MAX_LIST_SLOTS} (V4.1: 128 window + 512 compressed); wider lists need the segmented leaf + "
-                         f"merge program")
+                         f"{MAX_LIST_SLOTS} (GLM-5.3: 2048 selected + 3 tail slots in whole blocks)")
     out = torch.empty((r, h, 512), dtype=torch.bfloat16, device=q.device) if out is None else out
     lse = torch.empty((r, h), dtype=torch.float32, device=q.device) if lse is None else lse
     if r == 0:

@@ -72,15 +72,15 @@ def test_bf16_and_fp8_vs_float64(K, H):
             assert torch.equal(lb[4], s)
 
 
-@pytest.mark.parametrize("K,KE", [(704, 0), (2112, 0), (192, 512), (128, 576)])
+@pytest.mark.parametrize("K,KE", [(2176, 0), (4096, 0), (1664, 512), (128, 2048)])
 def test_wider_lists_refused_by_name(K, KE):
-    """The single-chain leaf is the declared program up to 640 slots per row (window + extra); wider is refused."""
+    """The single-chain leaf is declared up to 2112 slots per row (window + extra); wider is refused."""
     q, kv, lists, sink = _case(3, K, 64, seed=K)
     cache = inputs.quantize_v41(kv.view(-1, 64, 512))
     kw = {}
     if KE:
         kw = dict(extra_kv=cache, extra_lists=torch.full((3, KE), -1, dtype=torch.int32, device="cuda"))
-    with pytest.raises(ValueError, match="declared single-chain width 640"):
+    with pytest.raises(ValueError, match="declared single-chain width 2112"):
         dualrail_attn(q, cache, lists, SCALE, sink=sink, **kw)
 
 

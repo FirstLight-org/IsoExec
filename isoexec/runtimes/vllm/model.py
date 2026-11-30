@@ -235,12 +235,15 @@ class VllmModel(nn.Module):
         placement = (placement_from_groups(tp_group=tp_group, pp_group=pp_group, ep_group=ep_group)
                      if has_moe or bound else None)
         self._pruned_experts: frozenset[str] = frozenset()
-        if placement is not None and placement.ep.size > 1:
-            # Keep only this rank's experts before allocation; their global keys stay unchanged.
+        if placement is not None and (placement.ep.size > 1 or bound):
+            # Keep only this rank's experts before allocation; their global keys stay unchanged. Placement-bound
+            # components that declare ``NARROW_ALWAYS`` are asked at EP 1 too (tensors their side does not hold);
+            # whatever they remove is skipped by name at the load and in weight updates, like another rank's expert.
             before = {name for name, _ in self.body.named_parameters(remove_duplicate=False)}
-            for module in self.body.modules():
-                if isinstance(module, MoE):
-                    module.narrow_held(placement, site="body")
+            if placement.ep.size > 1:
+                for module in self.body.modules():
+                    if isinstance(module, MoE):
+                        module.narrow_held(placement, site="body")
             narrow_held_experts(self.body, placement)
             after = {name for name, _ in self.body.named_parameters(remove_duplicate=False)}
             self._pruned_experts = frozenset(before - after)

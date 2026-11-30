@@ -84,7 +84,7 @@ def digest_terms(tensors: Sequence[torch.Tensor]) -> list[tuple[int, int, int]]:
         ptr, n = w.data_ptr(), w.numel()
         for base in range(0, n, CHUNK_WORDS):
             rows.append((ptr + 2 * base, min(CHUNK_WORDS, n - base), base, k))
-    host = torch.tensor(rows, dtype=torch.int64).reshape(-1, 4).pin_memory()
+    host = torch.tensor(rows, dtype=torch.int64, device="cpu").reshape(-1, 4).pin_memory()
     chunks = host.to(dev, non_blocking=True)
     out = torch.empty(len(tensors), 3, dtype=torch.int64, device=dev)
     extension().run(chunks, out)

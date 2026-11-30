@@ -84,12 +84,14 @@ def engine_expert_group(tp_group: dist.ProcessGroup) -> dist.ProcessGroup:
 
 def narrow_held_experts(body: fx.GraphModule, placement: Placement | None) -> None:
     """Drop the experts other EP ranks own from placement-bound components before allocation, keeping global
-    expert names (``nn.MoE`` narrows itself in ``VllmModel``)."""
-    if placement is None or placement.ep.size == 1:
+    expert names (``nn.MoE`` narrows itself in ``VllmModel``). A component that declares ``NARROW_ALWAYS`` is asked
+    at every EP degree: besides other ranks' experts it drops tensors its side does not hold at all."""
+    if placement is None:
         return
     for site, module in list(executed_modules(body, prefix="body")):
         narrow = getattr(module, "narrow_held", None)
-        if isinstance(module, Component) and module.PLACEMENT_BOUND and callable(narrow):
+        if isinstance(module, Component) and module.PLACEMENT_BOUND and callable(narrow) and (
+                placement.ep.size > 1 or getattr(module, "NARROW_ALWAYS", False)):
             narrow(placement, site=site)
 
 

@@ -557,6 +557,8 @@ EXTENSIONS: tuple[tuple[str, str, str, tuple], ...] = (
       for sub in ("topk", "indexer", "mqa")),
     *((f"sparse_{sub}", "isoexec.ops.attention.sparse_sm100._extension", "extension", (sub,))
       for sub in ("attn", "prims", "bwd", "dualrail")),
+    *((f"glm_kpool_{sub}", "isoexec.ops.attention.glm_kpool_sm100._extension", "extension", (sub,))
+      for sub in ("selector", "abs")),
     ("gqa_sm100", "isoexec.ops.attention.gqa_sm100._extension", "extension", ()),
     ("mla_sm100", "isoexec.ops.attention.mla_sm100._extension", "extension", ()),
     ("rope_sm100", "isoexec.ops.attention.rope_sm100._extension", "extension", ()),

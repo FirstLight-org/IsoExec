@@ -17,8 +17,8 @@ and are not run (a step program: same bits, ``tests/test_domains_gpu.py``).
 
 Which LEAF runs is a recipe, chosen by name and never by shape:
 
-* ``leaf="dualrail"`` (``sm100_sparse_dualrail[_sink]_v1``): keys 512 wide (value = the key row), at most 640 list
-  positions in all, BF16 rows or the V4.1 FP8 records (window and selected may then be two caches);
+* ``leaf="dualrail"`` (``sm100_sparse_dualrail[_sink]_v1``): keys 512 wide (value = the key row), at most 2112 list
+  positions in all (V4.1: 640; GLM-5.3 selected-only: 2112), BF16 rows or the V4.1 FP8 records (window and selected may then be two caches);
 * ``leaf="segmented"`` (``sm100_sparse_segtree_v1`` / ``_v2`` with ``recipe=2``): the selected-only domain without a
   sink, lists of up to 2048 ascending positions, BF16 keys 512 wide or 576 wide with the value in the first 512
   (the V3.2 / GLM-5 layout), or the V4.1 FP8 cache through a block table (512 only).

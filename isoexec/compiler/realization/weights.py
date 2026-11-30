@@ -100,7 +100,11 @@ def _conversion_mapping(
     renamings, converters = [], []
     for transform in transforms:
         if isinstance(transform, WeightConverter):
-            if len(transform.source_patterns) != 1 and len(transform.target_patterns) != 1:
+            # One source or one target per converter (HF's rule), unless the converter itself declares
+            # ``many_to_many`` (a package's own WeightConverter subclass: several sources of ONE checkpoint tensor
+            # -- e.g. codes and their scales -- converted once into several registered tensors).
+            if (len(transform.source_patterns) != 1 and len(transform.target_patterns) != 1
+                    and not getattr(transform, "many_to_many", False)):
                 raise ValueError("Weight loading requires one source or one target pattern per converter")
             converters.append(transform)
         elif isinstance(transform, WeightRenaming):
@@ -224,7 +228,9 @@ def load_weights(
     names.
     A converter with several source patterns (many to one, e.g. checkpoint
     codes and their scales) converts once every source of one target arrived;
-    a target still missing a source when ``weights`` ends is an error.
+    a target still missing a source when ``weights`` ends is an error. A
+    converter that declares ``many_to_many`` may also have several targets
+    (the same sources converted once into several registered tensors).
     Copies completed before an error are not rolled back.
     """
     if tp_size > 1 and side not in ("trainer", "engine"):
