@@ -226,7 +226,7 @@ def _receive(world, engines, tp, ep, stream):
                     p = m.get_parameter(name)
                 except AttributeError:
                     # absent on this rank: an expert another EP rank holds, or the master of an FP8 tensor (an
-                    # engine registers none, decision W; a stream that still carried one is skipped by name)
+                    # engine registers none; a stream that still carried one is skipped by name)
                     assert ".experts." in name or name.endswith("_proj.weight"), name
                     skipped += 1
                     continue

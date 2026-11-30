@@ -612,7 +612,7 @@ def test_the_prebuilt_list_is_derived_from_the_declaration(tmp_path):
     assert one(node8, "glm_fp8_proj", n=1536, k=4096, dtype="float32", inference=True) == 8192               # gate / up
     assert one(node8, "glm_fp8_proj", n=3072, k=4096, dtype="float32", inference=False) == 8192
     assert sorted(dict(r)["inter"] for r in rows(node8, "triton_swiglu")) == [1536, 3072]
-    # held experts + the shared one: 36 + 1 on an engine rank at EP 8 (the shipped 8-node engine, decision V; all
+    # held experts + the shared one: 36 + 1 on an engine rank at EP 8 (the shipped 8-node engine; all
     # 288 + 1 at EP 1 under TP); 5 + 1 and 4 + 1 on a trainer rank at EP 64; 72 + 1 on an engine rank and on a
     # trainer rank of the four-card file
     import dataclasses

@@ -1,8 +1,4 @@
-"""The budget of the multiplexed test cells (``cell_budget``) against what is known from the runs on one B200
-(178 GiB): every cell of the four-layer slice that ran is admitted; on the extended slice the two engine cells that
-passed are admitted and the cell that exhausted the card -- engine TP 4 / EP 1 with the FP8 latent cache, the cause
-that exceeds the card memory -- is REFUSED, as is every cell with all experts on four or more logical ranks. Host only: the
-estimate reads the checkpoints' shard headers."""
+"""Host-side allocation estimates for the four-layer and extended GLM test placements on one B200."""
 from __future__ import annotations
 
 import os
@@ -21,8 +17,7 @@ needs_x6 = pytest.mark.skipif(X6 is None or not X6.is_dir(), reason="needs the e
 
 @needs_l4
 def test_every_cell_of_the_four_layer_slice_that_ran_is_admitted():
-    """All 6 engine, 4 captured-decode and 6 trainer cells, both latent caches, the fine-ladder cells and the unit
-    cells ran on GPU 5 (README "Checked on logical ranks multiplexed on one card")."""
+    """Cover engine, trainer and decode-graph placements for both latent formats."""
     cells = budget.all_cells()
     assert len(cells) == 2 * (6 + 4 + 6) + 3
     verdicts = [budget.verdict(cell, L4) for _, cell in cells]
@@ -41,7 +36,7 @@ def test_the_cell_that_exhausted_the_card_is_refused_and_the_two_that_passed_are
     for cell in passed:
         v = budget.verdict(cell, X6)
         assert v["fits"], v
-    fault = budget.engine_cell(4, 1, "fp8")                                                 # GPU_FAULT.md
+    fault = budget.engine_cell(4, 1, "fp8")
     assert fault.id == "engine-fp8-4-1"
     v = budget.verdict(fault, X6)
     assert not v["fits"] and v["reason"].startswith("GLM_CELL_OVER_BUDGET: cell engine-fp8-4-1 on glm53_x6_fp8")

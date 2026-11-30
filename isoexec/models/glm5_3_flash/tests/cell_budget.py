@@ -48,7 +48,7 @@ CELL_ENV = "ISOEXEC_GLM53_CELL"
 #: Fraction of one card a cell's estimate may take (the rest: allocator rounding, the kernels' own tables, CUDA
 #: context, what the estimate does not see).
 FRACTION_ENV, FRACTION = "ISOEXEC_GLM53_CELL_FRACTION", 0.85
-#: Bytes of the card (default: a B200 as ``torch`` reports it in ``GPU_FAULT.md``: 178.34 GiB).
+#: Bytes of the card (default: a B200: 178.34 GiB).
 CARD_ENV, CARD_BYTES = "ISOEXEC_GLM53_CARD_BYTES", int(178.34 * 2 ** 30)
 
 VOCAB = 154880
