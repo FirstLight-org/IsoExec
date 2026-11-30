@@ -601,17 +601,19 @@ class GlmLayer(_Member, Component):
         from collections import defaultdict
         from math import lcm
 
+        from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
+
         groups = defaultdict(list)
         trainer, engine = self.deployment.trainer, self.deployment.engine
         columns = lcm(trainer.tp, engine.tp)
-        owners = lcm(trainer.ep, engine.ep)
+        owners = contiguous_map(self.geom.n_routed_experts, lcm(trainer.ep, engine.ep)).owner
         tp = self.placement.tp
         prefix = self.checkpoint_prefix() + "."
         for name, tensor in sorted(self.operand_bytes().items()):
             relative = name.removeprefix(prefix)
             if relative.startswith("mlp.experts."):
                 expert = int(relative.split(".")[2])
-                owner = expert * owners // self.geom.n_routed_experts
+                owner = owners[expert]
                 groups[f"ep{owner}"].append((name, tensor))
             elif relative.startswith("mlp.shared_experts."):
                 groups["replicated"].append((name, tensor))
