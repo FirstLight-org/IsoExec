@@ -150,7 +150,7 @@ def _worker(rank: int, world: int, leaf_dtype: str, leaves: int, port: int, disa
         from pik.linear import row_parallel_linear
         from pik.plan import ReductionPlan
 
-        from isoexec.ops.collectives import tp_bytes
+        from isoexec.ops.collectives import tp_bytes, tp_tree
         from isoexec.ops.collectives.cp_gather import build_layout, make_cp_attention_core, make_cp_gather
         from isoexec.ops.collectives.tp_tree import make_row_parallel, make_row_parallel_partial, make_row_parallel_rs
         from isoexec.schema import Axis, Placement
@@ -193,9 +193,12 @@ def _worker(rank: int, world: int, leaf_dtype: str, leaves: int, port: int, disa
             w_full = _adversarial((n, k_full), 13 + k_full + n, dev, torch.bfloat16)
             w = w_full[:, rank * k_local : (rank + 1) * k_local].contiguous()
             x_mine = x_full[:, rank * k_local : (rank + 1) * k_local].contiguous()
-            ref_max = row_parallel_linear(x_full, w_full, plan=plan, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
+            # The recipe's plan for this site: the declared leaf count is d_max, FP32 partial sums whatever the leg's
+            # leaf dtype (which the byte-movement and backward legs below still take).
+            site = tp_tree.site_plan(plan, k_full, n)
+            ref_max = row_parallel_linear(x_full, w_full, plan=site, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
             for m in m_points:
-                ref = row_parallel_linear(x_full[:m], w_full, plan=plan, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
+                ref = row_parallel_linear(x_full[:m], w_full, plan=site, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
                 tag = f"{name}_m{m}"
                 check(f"tp1 batch-invariant {tag}", _same(ref, ref_max[:m]))
                 chunk = m // world

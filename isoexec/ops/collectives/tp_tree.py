@@ -37,6 +37,10 @@ def row_parallel_impl(scattered: bool = False) -> str:
     return RECIPE + ("_rs" if scattered else "")
 
 
+#: Set once the sm90 notice below has been printed in this process.
+_SM90_NOTICE: list = []
+
+
 def _reducer_segments():
     """The GEMM reducer's schedule module on this device generation."""
     from isoexec.ops._dispatch import current_arch
@@ -46,6 +50,14 @@ def _reducer_segments():
         from isoexec.ops.mm.mm_sm100 import segments
     elif arch == "sm90":
         from isoexec.ops.mm.mm_sm90 import segments
+
+        if not _SM90_NOTICE:
+            _SM90_NOTICE.append(True)
+            import sys
+
+            print("[ISOEXEC] SM90_ROW_PARALLEL_UNVERIFIED: the row-parallel recipe policy_segtree runs on sm90 with "
+                  "an unmeasured reducer (G = 1 per shard) and its bits have not been checked on an H100; they "
+                  "differ from the pik_tree bits earlier releases produced", file=sys.stderr, flush=True)
     else:
         raise ShardError(f"row-parallel: no GEMM reducer schedule on {arch!r}")
     return segments
