@@ -4,7 +4,7 @@
 Each leg spawns ``--tp`` NCCL ranks (one GPU each) and checks, bitwise:
 
 Forward (the contract: identical bits at every TP/CP size, batch, transport, rank arrival order, graph/eager)
-  * ``row_parallel`` ``pik_tree`` / ``pik_tree_rs`` (and the partial + finish split the shared expert uses):
+  * ``row_parallel`` ``policy_segtree`` / ``policy_segtree_rs`` (and the partial + finish split the shared expert uses):
     the TP=``tp`` result equals the single-GPU TP=1 statement of the same fixed-leaf tree on the same global
     operands, so TP2 and TP4 legs agree with each other through it. Shapes are the shipped models'
     row-parallel projections; every M is a row prefix of one global batch, so the TP=1 reference itself is
@@ -19,7 +19,7 @@ Backward (deterministic per layout; TP invariance of gradients is not part of th
   * ``tp_copy`` / ``seq_all_gather`` / ``all_gather`` / KV gather: the fixed tree over rank-ordered
     contributors, recomputed locally with ``pik.plan.combine_order`` in fp32 and rounded once.
   * ``sp_gather``: this rank's chunk, unchanged. ``sp_scatter``: the gathered bytes.
-  * ``cp_gather``: the two-contributor sum. ``row_parallel`` / ``pik_tree_rs``: repeat-stable.
+  * ``cp_gather``: the two-contributor sum. ``row_parallel`` / ``policy_segtree_rs``: repeat-stable.
 
 Legs: pik's P2P symmetric-memory transport (which must engage with zero fallbacks; skipped on an NCCL-only
 arch such as sm100, see ``pik_tp_invariant.NCCL_ONLY_ARCHS``), the NCCL transport, and NCCL algorithm /
@@ -150,7 +150,7 @@ def _worker(rank: int, world: int, leaf_dtype: str, leaves: int, port: int, disa
         from pik.linear import row_parallel_linear
         from pik.plan import ReductionPlan
 
-        from isoexec.ops.collectives import tp_bytes
+        from isoexec.ops.collectives import tp_bytes, tp_tree
         from isoexec.ops.collectives.cp_gather import build_layout, make_cp_attention_core, make_cp_gather
         from isoexec.ops.collectives.tp_tree import make_row_parallel, make_row_parallel_partial, make_row_parallel_rs
         from isoexec.schema import Axis, Placement
@@ -193,9 +193,12 @@ def _worker(rank: int, world: int, leaf_dtype: str, leaves: int, port: int, disa
             w_full = _adversarial((n, k_full), 13 + k_full + n, dev, torch.bfloat16)
             w = w_full[:, rank * k_local : (rank + 1) * k_local].contiguous()
             x_mine = x_full[:, rank * k_local : (rank + 1) * k_local].contiguous()
-            ref_max = row_parallel_linear(x_full, w_full, plan=plan, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
+            # The recipe's plan for this site: the declared leaf count is d_max, FP32 partial sums whatever the leg's
+            # leaf dtype (which the byte-movement and backward legs below still take).
+            site = tp_tree.site_plan(plan, k_full, n)
+            ref_max = row_parallel_linear(x_full, w_full, plan=site, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
             for m in m_points:
-                ref = row_parallel_linear(x_full[:m], w_full, plan=plan, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
+                ref = row_parallel_linear(x_full[:m], w_full, plan=site, tp_size=1, k_full=k_full, out_dtype=torch.bfloat16)
                 tag = f"{name}_m{m}"
                 check(f"tp1 batch-invariant {tag}", _same(ref, ref_max[:m]))
                 chunk = m // world
@@ -207,24 +210,24 @@ def _worker(rank: int, world: int, leaf_dtype: str, leaves: int, port: int, disa
                     y = row_parallel(x, w)
                     y_rs = row_parallel_rs(x, w)
                     y_split = partial.finish(partial(x, w))
-                    check(f"pik_tree == tp1 {tag} j{j}", _same(y, ref))
-                    check(f"pik_tree_rs == tp1 slice {tag} j{j}", _same(y_rs, ref[rank * chunk : (rank + 1) * chunk]))
+                    check(f"policy_segtree == tp1 {tag} j{j}", _same(y, ref))
+                    check(f"policy_segtree_rs == tp1 slice {tag} j{j}", _same(y_rs, ref[rank * chunk : (rank + 1) * chunk]))
                     check(f"partial+finish == tp1 {tag} j{j}", _same(y_split, ref))
                     first = first or (y, y_rs)
                     check(f"repeat {tag} j{j}", _same(y, first[0]) and _same(y_rs, first[1]))
             del x_full, w_full, ref_max, x_mine, w, ref, x, y, y_rs, y_split, first
             torch.cuda.empty_cache()
 
-        # row_parallel backward (local GEMMs; pik_tree_rs gathers dY bytes first): repeat-stable.
+        # row_parallel backward (local GEMMs; policy_segtree_rs gathers dY bytes first): repeat-stable.
         k_full, n = SHAPES["35b_o_proj"]
         k_local, m = k_full // world, 256
         w0 = _adversarial((n, k_local), 501 + rank, dev, torch.bfloat16)
         x0 = _adversarial((m, k_local), 502 + rank, dev, torch.bfloat16)
-        # pik_tree_rs's dY is this rank's row slice; its backward gathers every rank's slice in rank order.
+        # policy_segtree_rs's dY is this rank's row slice; its backward gathers every rank's slice in rank order.
         dy_rs = [_adversarial((m // world, n), 503 + r, dev, torch.bfloat16) for r in range(world)]
         dy_ar = _adversarial((m, n), 504 + rank, dev, torch.bfloat16)
-        for fn, dy, full, label in ((row_parallel, dy_ar, dy_ar, "pik_tree"),
-                                    (row_parallel_rs, dy_rs[rank], torch.cat(dy_rs), "pik_tree_rs")):
+        for fn, dy, full, label in ((row_parallel, dy_ar, dy_ar, "policy_segtree"),
+                                    (row_parallel_rs, dy_rs[rank], torch.cat(dy_rs), "policy_segtree_rs")):
             grads = []
             for _ in range(2):
                 x = x0.clone().requires_grad_()

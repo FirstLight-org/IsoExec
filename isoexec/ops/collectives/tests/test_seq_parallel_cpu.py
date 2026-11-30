@@ -136,7 +136,7 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
 
     # (6) row-parallel: reduce-scatter form == all-reduce form under reconstruction; same grads
     _install_fake_pik_linear(PA)
-    tp_tree._reduction_plan = lambda placement: object()  # the twins ignore the plan
+    tp_tree._reduction_plan = lambda placement: types.SimpleNamespace(num_leaves=8)  # the twins ignore the plan
     torch.manual_seed(7)  # identical on every rank: the replicated input stream and upstream grads
     xin = torch.randint(-3, 4, (T, K_LOCAL * world)).float()
     wfull = torch.randint(-2, 3, (N_OUT, K_LOCAL * world)).float()

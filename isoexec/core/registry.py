@@ -42,7 +42,7 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/moe/moe_sm90/tests/test_integration.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",
     ),
-    "collectives.row_parallel.pik_tree": (
+    "collectives.row_parallel.policy_segtree": (
         "isoexec/ops/collectives/tests/test_tree_reduce_scatter_cpu.py",
         "isoexec/ops/collectives/tests/test_seq_parallel_cpu.py",
     ),

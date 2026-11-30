@@ -159,8 +159,11 @@ def test_single_rank_row_parallel_binds_the_tree_on_sm100(monkeypatch, side):
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
     placement = F.placement(side=side)
     bound = Seams(placement, F.SITE).row_parallel()
-    assert (bound.op, bound.impl, bound.provider, bound.version) == ("collectives.row_parallel", "pik_tree", _seams.PROVIDER, 1)
-    assert bound.inputs == {"tp": 1, "leaves": 8, "leaf_dtype": placement.leaf_dtype}
+    assert (bound.op, bound.impl, bound.provider, bound.version) == ("collectives.row_parallel", "policy_segtree", _seams.PROVIDER, 1)
+    from isoexec.ops.collectives.tp_tree import recipe_record
+
+    assert bound.inputs == {"tp": 1, "leaves": 8, "leaf_dtype": "fp32",
+                            "schedule_digest": recipe_record(8)["schedule_digest"]}
 
 
 def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(on_accelerator):
@@ -171,7 +174,7 @@ def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(o
 
     placement = F.placement()
     live = Seams(placement, F.SITE).row_parallel()
-    assert (live.impl, live.provider) == ("pik_tree", _seams.PROVIDER)
+    assert (live.impl, live.provider) == ("policy_segtree", _seams.PROVIDER)
     assert live.version == 1
 
     monkey = _dispatch.ARCH
@@ -193,7 +196,7 @@ def test_the_sequence_parallel_form_of_the_tree_is_the_kernel_here_and_a_refusal
 
     placement = MF.placement(tp=2, sp=True)  # the SP degree lives on the mixture fixture's placement
     live = Seams(placement, F.SITE).row_parallel()
-    assert (live.impl, live.provider, live.version) == ("pik_tree_rs", _seams.PROVIDER, 1)
+    assert (live.impl, live.provider, live.version) == ("policy_segtree_rs", _seams.PROVIDER, 1)
 
     monkey = _dispatch.ARCH
     _dispatch.ARCH = NON_ACCELERATOR_ARCH

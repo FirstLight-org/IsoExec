@@ -116,11 +116,6 @@ BATTERIES: tuple[Battery, ...] = (
         timeout_s=3600,
     ),
     Battery(
-        "isoexec/ops/collectives/tests/pik_blackwell_config_invariance_gpu.py",
-        "every Blackwell autotune config of pik's leaf-partial kernel is bitwise-equal to the cuBLASLt "
-        "leaf at the shipped models' leaf widths (skips past the arch self-check off sm100).",
-    ),
-    Battery(
         "isoexec/ops/moe/router_sm100/tests/router_relations_gpu.py",
         "SM100 fused routers: select-only and fused tables equal the torch program bit for bit, invariant "
         "to batch, ownership point and graph replay; the backward equals its reference op for op.",

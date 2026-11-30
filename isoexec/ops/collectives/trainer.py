@@ -41,15 +41,20 @@ def _row_parallel_forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         row_parallel_linear,  # type: ignore  # vendored pik, registered by ensure_pik()
     )
 
+    from isoexec.ops.collectives.tp_tree import site_plan
+
+    k_full = int(w.shape[1])
     with torch.no_grad():
         return row_parallel_linear(
-            x, w, None, plan=_pik_plan(), tp_size=1, tp_rank=0, k_full=int(w.shape[1]), group=None, out_dtype=x.dtype
+            x, w, None, plan=site_plan(_pik_plan(), k_full, int(w.shape[0])), tp_size=1, tp_rank=0, k_full=k_full,
+            group=None, out_dtype=x.dtype
         )
 
 
 def row_parallel_trainer(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """``collectives.row_parallel`` at TP=1: ``pik.linear.row_parallel_linear`` with the trainer's
-    plan (G=8 bf16 leaves, fp32 tree, one bf16 root round), the reduction every non-expert row-parallel
+    declared d_max under the row-parallel recipe (``tp_tree.site_plan``: d_max shards of the policy's segments,
+    FP32 partial sums, one bf16 root round), the reduction every non-expert row-parallel
     site uses (attn o_proj, GDN out_proj, dense fc2, shared-expert fc2)."""
     x = x.contiguous()
     if x.requires_grad or w.requires_grad:

@@ -115,11 +115,16 @@ __global__ __launch_bounds__(DEC_THREADS) void gdn_decode_rec(Params p) {
   const int pos = si >= 0 ? p.st.pos(si, h)[r * VP] : 0;
   const int j = pos & (C - 1), B = j >> 4;
 
-  // `S^` of this warp's value tiles as A fragments, straight from the record image into registers. The
-  // row index does not depend on `pos`, so these are issued under the position load rather than after it.
-  // Four 32-bit words per (tile, k16 step): row m0 + g and m0 + g + 8, chunks 2ks and 2ks + 1 of the
-  // Tile image, at chunk position `c ^ (row & 7)` -- and (m0 + g + 8) & 7 == g, so both rows share the
-  // XOR pattern (`tile.cuh`).
+  // `S^` of this warp's value tiles as A fragments, straight from the record image into registers. Four
+  // 32-bit words per (tile, k16 step): row m0 + g and m0 + g + 8, chunks 2ks and 2ks + 1 of the Tile image,
+  // at chunk position `c ^ (row & 7)` -- and (m0 + g + 8) & 7 == g, so both rows share the XOR pattern
+  // (`tile.cuh`).
+  //
+  // A one-CTA head reads the position before its state image. At a chunk boundary
+  // each thread already needs the FP32 seed. Rounding its words here reconstructs
+  // the stored image exactly (sh == rn(S)) and avoids a second read of the image.
+  // Split heads retain the latency-oriented image load.
+  const bool close = R == 1 && si >= 0 && so >= 0 && j == C - 1;
   uint32_t sa[WT][8][4];
   {
     const bool have = si >= 0 && wact;
@@ -132,6 +137,21 @@ __global__ __launch_bounds__(DEC_THREADS) void gdn_decode_rec(Params p) {
     #pragma unroll
     for (int u = 0; u < WT; ++u) {
       const int row = v0 + 16 * (warp + DEC_WARPS * u) + gq;
+      if (have && close) {
+        const float *s0 = p.st.S(si, h) + int64_t(row) * D + 2 * tq;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+          const float2 a0 = *reinterpret_cast<const float2 *>(s0 + 16 * ks);
+          const float2 a1 = *reinterpret_cast<const float2 *>(s0 + 16 * ks + 8 * D);
+          const float2 b0 = *reinterpret_cast<const float2 *>(s0 + 16 * ks + 8);
+          const float2 b1 = *reinterpret_cast<const float2 *>(s0 + 16 * ks + 8 + 8 * D);
+          sa[u][ks][0] = rn2(a0.x, a0.y);
+          sa[u][ks][1] = rn2(a1.x, a1.y);
+          sa[u][ks][2] = rn2(b0.x, b0.y);
+          sa[u][ks][3] = rn2(b1.x, b1.y);
+        }
+        continue;
+      }
       const char *r0 = have ? reinterpret_cast<const char *>(p.st.sh(si, h)) + int64_t(row) * (D * 2)
                             : reinterpret_cast<const char *>(p.q);
       const char *r1 = r0 + (have ? 8 * (D * 2) : 0);

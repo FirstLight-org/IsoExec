@@ -18,10 +18,45 @@ from isoexec.ops import schedule_policy
 #: start per segment. A hardware fact: the constant is the kernel's ``mma16`` step.
 REDUCER_BLOCK = 16
 
-#: The reducer's published shortest segment min_segment. None: a tensor-core sum publishes no constant, so rule 3
-#: gives G = 1, one segment per shard. With None the rule reads no p, no occupancy, no max_segments, no smallest
-#: batch and no longest length.
-REDUCER_SHORTEST = None
+# --- the hardware specifications of the K-major tcgen05 reducer (rule 3 of the schedule policy; measured on B200) ---
+# One place. Every segment count and length is ``schedule_policy.reduce`` of these and of the two declarations a
+# deployment makes (its target batch and the region's output width); no table, nothing keyed on a weight.
+
+#: min_segment, the shortest segment worth a partial result of its own, in K terms. Measured on B200 (decode batch
+#: 64 and 128 on a 1024-wide weight, best compiled plan per segment count, K = 2048 .. 28672): a 2048-term segment
+#: pays (K = 8192 in four: 0.88 / 0.85 of the time in two), a 1024-term one runs equal (0.95-1.00), a 512-term one is
+#: slower (1.02-1.03). One CTA pair streams 1160 K terms per microsecond (768 terms in flight, 0.66 us per fetch),
+#: and a partial result costs a published root and its fold, 2.5-3.3 us.
+REDUCER_SHORTEST = 2048
+
+#: max_segments, the most partial results the kernel holds for one output: the FP32 accumulators of one output tile
+#: in the 512 tensor-memory columns at the 256 x 128 tile (``_MAX_SPC["wide"]``). Measured on B200 at M = 8192:
+#: two segments cost nothing (the 256 x 256 tile holds them); four take the 256 x 128 tile and cost 0-7 % against
+#: one over four weights in one sweep and 1.5-12 % on the 1024-wide weight in paired runs (the spread follows the
+#: device's power state); eight need a cut tree and cost 19-82 %.
+REDUCER_SEGMENT_CAP = 4
+
+#: The reducer's work item at a single-position call: one 128-row x 64-column output tile on one CTA pair.
+WORK_ITEM_ROWS, WORK_ITEM_COLS, WORK_ITEM_SMS = 128, 64, 2
+
+
+def occupancy(out_features: int, batch: int) -> int:
+    """SMs that one segment of every output of a single-position call occupies: one work item per 128 requests and
+    64 output columns of the REGION (the logical weight, never a rank's shard), an item being a CTA pair."""
+    if out_features < 1 or batch < 1:
+        raise ValueError(f"occupancy needs out_features >= 1 and batch >= 1 (got {out_features}, {batch})")
+    return (WORK_ITEM_SMS * -(-batch // WORK_ITEM_ROWS) * -(-out_features // WORK_ITEM_COLS))
+
+
+def _declared_target_batch():
+    from isoexec.ops.attention import target_batch
+
+    return target_batch.declared()
+
+
+#: The deployment's optional target batch (``ISOEXEC_TARGET_BATCH``, read once when the schedule is bound). ``None``
+#: declares none: p is absent and every K reduction is one segment per shard, the schedule for throughput.
+TARGET_BATCH: int | None = _declared_target_batch()
 
 #: Streaming multiprocessors of the deployment target (B200). A **deployment-fixed** axis for the PLANNER
 #: (tile choice, ownership); the schedule does not read it. A live device that disagrees is refused.
@@ -50,47 +85,76 @@ def decode_clusters(N: int) -> int:
     return (N + DECODE_TILE_N - 1) // DECODE_TILE_N
 
 
-def schedule(K: int, d_max: int = 1) -> schedule_policy.Segments:
+def schedule(K: int, d_max: int = 1, out_features: int | None = None) -> schedule_policy.Segments:
     """The policy's schedule of one shard of a K reduction whose k axis is divisible up to degree ``d_max``.
 
     ``d_max`` is 1 for a column-parallel or replicated weight (k is not sharded; a column shard and a packed
     projection hold the whole K, so they are the same program as the whole weight). For a row-parallel weight
     it is the deployment's declared largest tensor-parallel degree (``Placement.leaves`` /
     ``ISOEXEC_PIK_LEAVES``), and the shard is ``K / d_max``. A shard that is not whole blocks is refused.
+
+    ``out_features`` is the REGION's declared output width: the logical weight's, the same number on every rank
+    and for every call of the region, never the width of the tensor a call happens to hold. With it and a declared
+    target batch the policy has p = SMs // occupancy workers for the segments of one output and cuts the shard into
+    G = pow2floor(min(p, max_segments, n // min_segment)) segments. Without either, p is absent and G = 1.
     """
     if d_max < 1 or d_max & (d_max - 1):
         raise ValueError(f"d_max = {d_max} is not a power of two")
     if K < 1 or K % (REDUCER_BLOCK * d_max):
         raise ValueError(f"K = {K} is not {d_max} shard(s) of whole {REDUCER_BLOCK}-term blocks")
-    return schedule_policy.reduce(K // d_max, b=REDUCER_BLOCK, min_segment=REDUCER_SHORTEST)
+    occupied = None if (TARGET_BATCH is None or out_features is None) else occupancy(out_features, TARGET_BATCH)
+    return schedule_policy.reduce(K // d_max, b=REDUCER_BLOCK, min_segment=REDUCER_SHORTEST,
+                                  p=schedule_policy.workers(TARGET_SM_COUNT, occupied) if occupied else None,
+                                  max_segments=REDUCER_SEGMENT_CAP)
 
 
-def segment_count(K: int, dtype) -> int:
+def segment_count(K: int, dtype, out_features: int | None = None) -> int:
     """Segments of a K reduction that is not sharded along k: the policy's G at d_max = 1.
 
-    The weight's N is not an argument: every output column of every weight with this K is the same
-    program, whoever holds which columns and whatever it is packed with.
+    The width of the tensor a call holds is not an argument: every output column of a region is the same
+    program, whoever holds which columns. ``out_features`` is the region's declaration (:func:`schedule`).
     """
     if (dtype if isinstance(dtype, str) else _dtype_name(dtype)) != "bf16":
         raise ValueError(f"the sm100 mm recipe is bf16 only, not {dtype}")
-    return schedule(K).G
+    return schedule(K, 1, out_features).G
 
 
-def segment_k(K: int, dtype) -> int:
+def segment_k(K: int, dtype, out_features: int | None = None) -> int:
     """The segment length in K elements: the policy's S at d_max = 1."""
     segment_count(K, dtype)
-    return schedule(K).S
+    return schedule(K, 1, out_features).S
 
 
-def row_parallel_leaves(K: int, d_max: int) -> int:
+def row_parallel_leaves(K: int, d_max: int, out_features: int | None = None) -> int:
     """Leaves of the fixed tree of a row-parallel (k-sharded) projection: ``d_max`` shards of G segments."""
-    return d_max * schedule(K, d_max).G
+    return d_max * schedule(K, d_max, out_features).G
 
 
 def schedule_inputs() -> dict:
     """Every number the schedule reads, for the bind-time comparison between engine and trainer."""
     return {"policy": schedule_policy.VERSION, "rule": 3, "block": REDUCER_BLOCK,
-            "shortest": REDUCER_SHORTEST, "merge": "tree", "root": "bf16_rne"}
+            "shortest": REDUCER_SHORTEST, "max_segments": REDUCER_SEGMENT_CAP,
+            "work_item": [WORK_ITEM_ROWS, WORK_ITEM_COLS, WORK_ITEM_SMS], "sms": TARGET_SM_COUNT,
+            "target_batch": TARGET_BATCH, "merge": "tree", "root": "bf16_rne"}
+
+
+#: Region widths this process bound (``ops/mm/resolve.py``), for the record two parties compare.
+_BOUND_REGIONS: set[int] = set()
+
+
+def bind_region(out_features: int) -> None:
+    """Note that a component bound a GEMM region of this declared width in this process."""
+    _BOUND_REGIONS.add(int(out_features))
+
+
+def schedule_record() -> dict:
+    """What this process bound, as plain data: every number the K schedule reads, its digest, and for each region
+    width a component declared the segment count rule 3 gives a K of every multiple of ``min_segment`` up to
+    ``max_segments`` of them (so two records are equal exactly when the two processes cut every K alike)."""
+    return {"policy": schedule_policy.VERSION, "digest": schedule_digest(), "target_batch": TARGET_BATCH,
+            "min_segment": REDUCER_SHORTEST, "max_segments": REDUCER_SEGMENT_CAP,
+            "regions": {str(w): [schedule(REDUCER_SHORTEST * g, 1, w).G for g in range(1, REDUCER_SEGMENT_CAP + 1)]
+                        for w in sorted(_BOUND_REGIONS)}}
 
 
 def schedule_digest() -> str:
@@ -604,15 +668,55 @@ def _prefill_family(M: int, N: int, split: int, K: int | None = None) -> str:
     return _prefill_family_by_cost(M, N, split, K)
 
 
+#: Nanoseconds one CTA pair of a tile family spends per K16 step of a chain-bound launch. MEASURED (B200, M = 128,
+#: N = 1024, one segment, K = 256 .. 14336): `narrow` 13.8 (256-term stages, 768 terms in flight per fetch
+#: latency), `wide` 34.6 (64-term stages). Execution only: it ranks the two cut tiles below.
+_CUT_STEP_NS = {"narrow": 13.8, "wide": 34.6}
+
+
+def cut_for(M: int, N: int, split: int) -> tuple[str, int]:
+    """(tile family, CTA groups) of the launch that cuts the tree across CTA groups. Execution only.
+
+    For each of the two tiles that publish roots at every segment count (the 128 x 64 and the 256 x 128 pair), the
+    groups are the most (a power of two, at most ``split`` and 8) whose launch still fits the machine's cluster
+    slots in one wave; the tile whose pairs then run the shortest chain wins, and ``groups == 1`` means no cut.
+
+    MEASURED (B200, K = 14336 in four segments, N = 1024): a CTA pair that owns its whole tree runs its segments
+    back to back, so the launch is as long as one segment per pair times the segments (M = 128: 16.3 us, one
+    segment 16.2); four groups of pairs run them side by side (10.2 us, the combine launch included). Once the
+    groups of a tile no longer fit one wave the cut loses to the whole tree on that tile (M = 512, 128 x 64 tile:
+    25.0 against 20.0) and the larger tile's cut takes over (256 x 128 in four groups: 18.3).
+    """
+    slots = TARGET_SM_COUNT // 2
+    best = None
+    for fam in ("narrow", "wide"):
+        bm, bn, ctas = _TILE_GEOM[fam]
+        items = -(-M // (bm * ctas)) * -(-N // bn)
+        groups = 1
+        while groups * 2 <= min(split, 8) and groups * 2 * items <= slots:
+            groups *= 2
+        cost = (split // groups) * _CUT_STEP_NS[fam]
+        if best is None or cost < best[0]:
+            best = (cost, fam, groups)
+    return best[1], best[2]
+
+
 def plan_for(M: int, K: int, N: int, dtype, *, family: str | None = None,
              spc: int | None = None, a_rows: int | None = None,
-             mode: int | None = None) -> Plan:
-    """The execution plan for one call."""
-    split = segment_count(K, dtype)
+             mode: int | None = None, out_features: int | None = None) -> Plan:
+    """The execution plan for one call. ``out_features`` is the region's declaration (:func:`schedule`)."""
+    split = segment_count(K, dtype, out_features)
     if family is None and spc is None and a_rows is None and mode is None:
         tabled = _model_tile(M, K, N, split)
         if tabled is not None:
             return tabled
+        cut_family, groups = cut_for(M, N, split) if split > 1 else ("narrow", 1)
+        if groups > 1:
+            for rows in _a_rows_ladder(_a_rows_for(M)):
+                key = (cut_family, rows, split // groups, COMBINE)
+                if key in _CONFIGS:
+                    return Plan(config=_CONFIGS[key], segment_k=K // split, split=split,
+                                spc=split // groups, mode=COMBINE)
     decode = M <= DECODE_M_MAX
     if family:
         fam = family
@@ -664,9 +768,9 @@ def plan_for(M: int, K: int, N: int, dtype, *, family: str | None = None,
                      f"mode={mode}")
 
 
-def legal_plans(M: int, K: int, N: int, dtype) -> list[Plan]:
+def legal_plans(M: int, K: int, N: int, dtype, out_features: int | None = None) -> list[Plan]:
     """Every compiled plan that serves this shape under the policy's segment count."""
-    split = segment_count(K, dtype)
+    split = segment_count(K, dtype, out_features)
     return plans_at_split(M, K, N, split)
 
 
@@ -729,9 +833,9 @@ def root_plans(M: int, K: int, N: int, split: int) -> list[Plan]:
     return out
 
 
-def root_plan_for(M: int, K: int, N: int, dtype) -> Plan:
+def root_plan_for(M: int, K: int, N: int, dtype, out_features: int | None = None) -> Plan:
     """The production plan when it owns the whole tree per CTA, else a whole-tree fp32-root publisher."""
-    p = plan_for(M, K, N, dtype)
+    p = plan_for(M, K, N, dtype, out_features=out_features)
     if p.spc == p.split:
         return p
     fam = _KEY_OF[p.config][0]

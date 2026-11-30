@@ -48,7 +48,8 @@ def test_the_kernel_schedule_is_the_schedule_policy_on_every_deployed_shape():
     """Fails if a segment count or length the kernel runs differs from ``schedule_policy`` rule 3."""
     from isoexec.ops import schedule_policy as P
 
-    assert seg.REDUCER_BLOCK == 16 and seg.REDUCER_SHORTEST is None
+    assert seg.REDUCER_BLOCK == 16 and seg.REDUCER_SHORTEST == 2048 and seg.REDUCER_SEGMENT_CAP == 4
+    assert seg.TARGET_BATCH is None               # this suite runs with no declared target batch: p absent
     weights = _deployed_weights()
     assert len(weights) > 40
     for K, N in weights:
@@ -56,7 +57,7 @@ def test_the_kernel_schedule_is_the_schedule_policy_on_every_deployed_shape():
             with pytest.raises(ValueError):
                 seg.schedule(K)
             continue
-        want = P.reduce(K, b=16)                      # no published constant: G = 1, S = K
+        want = P.reduce(K, b=16)                      # no target batch, no region width: G = 1, S = K
         assert want.G == 1 and want.S == K and want.merge == "tree"
         assert seg.schedule(K) == want
         assert seg.segment_count(K, "bf16") == want.G
@@ -88,8 +89,9 @@ def test_a_row_parallel_weight_is_d_max_shards_of_the_policys_segments():
         seg.schedule(2056)            # not whole 16-term blocks
 
 
-def test_the_schedule_reads_only_K_and_d_max():
-    """S is a function of the contraction length and the declared degree, never of the weight's width."""
+def test_the_schedule_reads_only_K_d_max_and_the_declarations():
+    """S is a function of the contraction length, the declared degree, the region's declared width and the
+    deployment's target batch, never of the width of the tensor a call holds."""
     import ast
     import builtins
     import inspect
@@ -98,7 +100,9 @@ def test_the_schedule_reads_only_K_and_d_max():
     tree = ast.parse(textwrap.dedent(inspect.getsource(seg.schedule)))
     names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    allowed = {"K", "d_max", "REDUCER_BLOCK", "REDUCER_SHORTEST", "schedule_policy", "reduce", "Segments"}
+    allowed = {"K", "d_max", "REDUCER_BLOCK", "REDUCER_SHORTEST", "schedule_policy", "reduce", "Segments",
+               "out_features", "occupancy", "occupied", "workers", "TARGET_BATCH", "TARGET_SM_COUNT",
+               "REDUCER_SEGMENT_CAP"}
     extra = names - allowed - set(dir(builtins))
     assert not extra, f"schedule reads undeclared names: {sorted(extra)}"
     for fn in (seg.schedule, seg.segment_count, seg.segment_k, seg.row_parallel_leaves):
@@ -108,13 +112,52 @@ def test_the_schedule_reads_only_K_and_d_max():
 
 def test_the_schedule_digest_covers_everything_the_schedule_reads(monkeypatch):
     base = seg.schedule_digest()
-    assert seg.schedule_inputs() == {"policy": seg.schedule_policy.VERSION, "rule": 3, "block": 16, "shortest": None,
-                                     "merge": "tree", "root": "bf16_rne"}
-    monkeypatch.setattr(seg, "REDUCER_SHORTEST", 1024)
-    assert seg.schedule_digest() != base
-    monkeypatch.setattr(seg, "REDUCER_SHORTEST", None)
+    assert seg.schedule_inputs() == {"policy": seg.schedule_policy.VERSION, "rule": 3, "block": 16, "shortest": 2048,
+                                     "max_segments": 4, "work_item": [128, 64, 2], "sms": 148,
+                                     "target_batch": None, "merge": "tree", "root": "bf16_rne"}
+    for name, other in (("REDUCER_SHORTEST", 1024), ("REDUCER_SEGMENT_CAP", 2), ("TARGET_BATCH", 128)):
+        with monkeypatch.context() as m:
+            m.setattr(seg, name, other)
+            assert seg.schedule_digest() != base, name
     monkeypatch.setattr(seg.schedule_policy, "VERSION", "0")
     assert seg.schedule_digest() != base
+
+
+def test_a_declared_target_batch_and_region_width_cut_the_reduction_by_rule_3(monkeypatch):
+    """Fails if a declared deployment gets a segment count other than rule 3's on the registered specifications,
+    or if the width of the tensor a call holds (a column shard) moves it."""
+    from isoexec.ops import schedule_policy as P
+
+    assert seg.occupancy(1024, 128) == 32 and seg.occupancy(1024, 64) == 32 and seg.occupancy(1024, 256) == 64
+    assert seg.occupancy(4096, 128) == 128 and seg.occupancy(64, 1) == 2
+    for batch, width, K, G in ((128, 1024, 14336, 4), (64, 1024, 14336, 4), (256, 1024, 14336, 2),
+                               (512, 1024, 14336, 1), (128, 4096, 14336, 1), (128, 1024, 4096, 2),
+                               (128, 1024, 2048, 1), (128, 1024, 28672, 4), (1, 1024, 28672, 4),
+                               (128, 8192, 8192, 1), (128, 14336, 4096, 1)):
+        monkeypatch.setattr(seg, "TARGET_BATCH", batch)
+        p = P.workers(148, seg.occupancy(width, batch))
+        want = P.reduce(K, b=16, min_segment=2048, p=p, max_segments=4)
+        assert seg.schedule(K, 1, width) == want and want.G == G, (batch, width, K, want)
+        assert seg.schedule(K) == P.reduce(K, b=16)          # a call with no region width: one segment
+        for M in (1, 8, 64, 128, 256, 512, 4096):
+            for held in (width, width // 2, width // 4):      # the whole weight and its column shards
+                plan = seg.plan_for(M, K, held, "bf16", out_features=width)
+                assert (plan.split, plan.segment_k, plan.groups * plan.spc) == (G, K // G, G), (M, held, plan)
+    monkeypatch.setattr(seg, "TARGET_BATCH", 128)
+    for d_max in (1, 2, 4, 8):                                # row-parallel: d_max shards of the policy's segments
+        want = P.reduce(14336 // d_max, b=16, min_segment=2048, p=4, max_segments=4)
+        assert seg.schedule(14336, d_max, 1024) == want
+        assert seg.row_parallel_leaves(14336, d_max, 1024) == d_max * want.G == {1: 4, 2: 4, 4: 4, 8: 8}[d_max]
+    # the cut of a tree across CTA groups is execution: the most groups that still fit one wave of pair tiles
+    assert [seg.cut_for(M, 1024, 4) for M in (1, 128, 256, 512)] == [
+        ("narrow", 4), ("narrow", 4), ("narrow", 2), ("wide", 4)]
+    assert seg.cut_for(128, 4096, 4)[1] == 1 and seg.cut_for(128, 256, 4) == ("narrow", 4)
+    assert seg.cut_for(128, 1024, 1)[1] == 1 and seg.cut_for(4096, 1024, 4)[1] == 1
+    assert seg.plan_for(128, 14336, 1024, "bf16", out_features=1024).config == "narrow_s1_part"
+    assert seg.plan_for(512, 14336, 1024, "bf16", out_features=1024).config == "wide_s1_part"
+    assert seg.plan_for(4096, 14336, 1024, "bf16", out_features=1024).mode == seg.ONCHIP
+    monkeypatch.setattr(seg, "TARGET_BATCH", None)
+    assert seg.schedule(14336, 1, 1024).G == 1               # no target batch: scheduled for throughput
 
 
 def test_the_installed_schedule_policy_version():

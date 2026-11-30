@@ -68,6 +68,45 @@ def segment_count_by_policy(K: int, dtype_name: str = "bf16") -> int:
     return LEGAL_SPLITS[0]
 
 
+#: The reducer's exact block: one ``wgmma`` k16 step consumes 16 K terms, ascending k, fp32 accumulator.
+REDUCER_BLOCK = 16
+
+# --- the hardware specifications of the K-major wgmma reducer (rule 3 of the schedule policy) ---------------
+# NOT MEASURED on an H100 yet. The policy gives a reducer without specifications G = 1 (one segment per shard),
+# which is what every schedule below is until an H100 session registers them: min_segment (the shortest segment
+# worth a partial result of its own), max_segments (partial results the kernel holds for one output; the tree
+# kernels compile 1, 2, 4 and 8) and the occupancy behind p.
+REDUCER_SHORTEST: int | None = None
+REDUCER_SEGMENT_CAP: int | None = None
+
+
+def schedule(K: int, d_max: int = 1, out_features: int | None = None):
+    """The policy's schedule of one shard of a K reduction whose k axis is divisible up to degree ``d_max``
+    (``mm_sm100.segments.schedule`` states the arguments). With no registered specifications: G = 1."""
+    from isoexec.ops import schedule_policy
+
+    if d_max < 1 or d_max & (d_max - 1):
+        raise ValueError(f"d_max = {d_max} is not a power of two")
+    if K < 1 or K % (K_ALIGN * d_max):
+        raise ValueError(f"K = {K} is not {d_max} shard(s) of whole {K_ALIGN}-term rows")
+    return schedule_policy.reduce(K // d_max, b=1, min_segment=REDUCER_SHORTEST, p=None,
+                                  max_segments=REDUCER_SEGMENT_CAP)
+
+
+def schedule_inputs() -> dict:
+    """Every number the row-parallel schedule reads, for the bind-time comparison between engine and trainer."""
+    from isoexec.ops import schedule_policy
+
+    return {"policy": schedule_policy.VERSION, "rule": 3, "block": REDUCER_BLOCK, "shortest": REDUCER_SHORTEST,
+            "max_segments": REDUCER_SEGMENT_CAP, "merge": "tree", "root": "bf16_rne", "reducer": "sm90_wgmma"}
+
+
+def schedule_digest() -> str:
+    """Digest of :func:`schedule_inputs`; a peer whose digest differs runs another K schedule."""
+    payload = json.dumps(schedule_inputs(), separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+
 @lru_cache(None)
 def published_table() -> dict:
     """``segments.json`` as loaded, or an empty table when the file is absent."""

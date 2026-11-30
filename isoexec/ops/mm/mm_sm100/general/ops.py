@@ -8,7 +8,7 @@ import torch
 
 from isoexec.ops import schedule_policy
 
-from ..segments import REDUCER_BLOCK, REDUCER_SHORTEST
+from ..segments import REDUCER_BLOCK
 from ._extension import extension
 
 RECIPE_CHAIN = "sm100_tcgen05_chain_v1"
@@ -21,7 +21,10 @@ _SLOTS = 148
 #: The reducer's block for this kernel: one K atom of 64 (four ``tcgen05.mma`` of 16), the unit its segments
 #: are cut in (``REDUCER_BLOCK`` of ``mm_sm100/segments.py`` divides it).
 SEGMENT_BLOCK = 64
-assert SEGMENT_BLOCK % REDUCER_BLOCK == 0 and REDUCER_SHORTEST is None
+assert SEGMENT_BLOCK % REDUCER_BLOCK == 0
+#: The K-major x K-major chain step program of THIS kernel publishes no shortest segment: one segment. (The segtree
+#: leaf's own specification, ``segments.REDUCER_SHORTEST``, is that leaf's and is not read here.)
+CHAIN_SHORTEST = None
 #: Published min_segment and max_segments of the MN-major step program (an operand walked across its rows:
 #: the trainer's dgrad / wgrad): segments of at least 8192 terms, at most 16 of them. Measured on B200: with ONE
 #: segment instead, reductions of 16384-131072 terms took 1.05-1.13 of the time at the wide shapes and had 2-16
@@ -90,7 +93,7 @@ def schedule(K: int, a_mn: bool, b_mn: bool) -> schedule_policy.Segments:
     ``SEGMENT_MIN_K`` / ``MAX_SPLIT``: G = pow2floor(min(p, max_segments, K // min_segment)),
     S = 64 ceil(K / (64 G))."""
     if not (a_mn or b_mn):
-        return schedule_policy.reduce(K, b=SEGMENT_BLOCK, min_segment=REDUCER_SHORTEST)
+        return schedule_policy.reduce(K, b=SEGMENT_BLOCK, min_segment=CHAIN_SHORTEST)
     return schedule_policy.reduce(K, b=SEGMENT_BLOCK, min_segment=SEGMENT_MIN_K,
                                   p=schedule_policy.workers(_SLOTS, SEGMENT_OCCUPANCY), max_segments=MAX_SPLIT)
 
