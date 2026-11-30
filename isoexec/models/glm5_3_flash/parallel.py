@@ -1,0 +1,471 @@
+"""TP and EP transports of the hosted GLM-5.3 layers: ONE interface, two realizations each.
+
+    TP   ``gather(x)``  every rank's tensor in rank order (bytes; nothing is reduced in transit)
+         ``merge(root)`` the K-shard FP32 roots of a row-parallel projection merged in the declared fixed order
+                         (rank order, adjacent-pair tree: the FP8 kernel's ``ue8m0.tp_merge``)
+         ``sum(x)``      rank-ordered FP32 sum of per-rank partial gradients, one rounding (``collectives.ordered_sum``)
+         (``leaf_tree(root, tp)``: KDA's o_proj -- ``gather`` of the ranks' FP32 subtree roots, then the op's own tree)
+    EP   the transport of ``ops/moe/ep_fixed_order`` (``counts``, ``counts_device``, ``a2a``, ``sum``)
+
+* NCCL: ``DistTp`` / ``ep_fixed_order.DistComm`` over a ``torch.distributed`` group (what the runtimes hand over in
+  ``Placement.tp.group`` / ``.ep.group``).
+* multiplexed: ``SimTp`` / ``ep_fixed_order.SimComm`` -- logical ranks as threads of one process on one card, moving
+  the same tensors through shared slots between barriers (NCCL refuses several ranks on one physical GPU). A
+  ``Placement`` axis whose ``group`` already IS such a transport is used as it is.
+
+Token rows under EP (who is the home of a row):
+
+* with autograd (trainer): the TP ranks of a group hold the same ``T`` rows; TP rank ``r`` is the home of rows
+  ``[T r // tp, T (r + 1) // tp)`` (V4.1's canonical partition). The EP group spans TP groups and data-parallel
+  replicas, so an EP rank's rows are a contiguous slice of the concatenated batch in EP-rank order; counts differ
+  between ranks (a replica's microbatch is its own) and may be zero -- ``ep_moe_train`` sizes its exchange per step.
+* without autograd (engine; a trainer's no-grad forward): EP rank ``r`` of ``ep`` is the home of rows
+  ``[r C, (r + 1) C)`` with ``C = ceil(T / ep)``, zero rows appended so that EVERY rank enters the exchange with
+  exactly ``C`` rows (what the fixed-capacity exchange of captured graphs requires); the padding rows' outputs are
+  dropped.
+
+Completed rows travel back as bytes (``gather``); the backward of the split gathers the home ranks' dx the same way.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+
+# ------------------------------------------------------------------------------------------------- TP transports
+class DistTp:
+    """A TP group over ``torch.distributed`` (NCCL)."""
+
+    def __init__(self, group) -> None:
+        import torch.distributed as dist
+
+        self.group = group
+        self.rank, self.size = dist.get_rank(group), dist.get_world_size(group)
+
+    def gather(self, x):
+        import torch.distributed as dist
+
+        x = x.contiguous()
+        parts = [torch.empty_like(x) for _ in range(self.size)]
+        dist.all_gather(parts, x, group=self.group)
+        return parts
+
+    def merge(self, root):
+        from isoexec.ops.mm.glm_fp8_sm100.ue8m0 import tp_merge
+
+        return tp_merge(root, self.group)
+
+    def sum(self, x):
+        from isoexec.ops.collectives.ordered_sum import ordered_sum
+
+        return ordered_sum(x, self.group)
+
+
+class SimTp:
+    """A TP group multiplexed on one card: ``world`` is an ``ep_fixed_order.SimWorld`` of the group's size
+    (``comm``: the rank's exchange on it; default a plain ``SimComm``)."""
+
+    def __init__(self, world, rank: int, comm=None) -> None:
+        from isoexec.ops.moe.ep_fixed_order import SimComm
+
+        self._comm = SimComm(world, rank) if comm is None else comm
+        self.rank, self.size = rank, world.size
+
+    def gather(self, x):
+        x = x.contiguous()
+        return [part.clone() for part in self._comm._exchange([x] * self.size)]
+
+    def merge(self, root):
+        from isoexec.ops.mm.glm_fp8_sm100.ops import merge_partials
+
+        if root.dtype != torch.float32:
+            raise ValueError("K shards are merged in FP32")
+        return merge_partials(torch.stack(self.gather(root)))          # what ``tp_merge`` does after its all_gather
+
+    def sum(self, x):
+        from isoexec.ops.collectives.ordered_sum import sum_partials
+
+        return sum_partials(self.gather(x))
+
+
+class _Raw:
+    """Device memory at an address as CUDA array interface (unowned)."""
+
+    def __init__(self, pointer: int, nbytes: int) -> None:
+        self.__cuda_array_interface__ = {"shape": (nbytes,), "typestr": "|u1", "data": (pointer, False), "version": 2}
+
+
+def _raw_bytes(t):
+    """The bytes of ``t`` as a uint8 view that does NOT keep ``t``'s memory alive (the caller guarantees the
+    address stays valid while the view is used: a tensor of a captured graph at replay)."""
+    nbytes = t.numel() * t.element_size()
+    if not nbytes:
+        return torch.empty(0, dtype=torch.uint8, device=t.device)
+    return torch.as_tensor(_Raw(t.data_ptr(), nbytes), device=t.device)
+
+
+class Multiplex:
+    """Logical ranks of one or several groups as threads of ONE process on one card. One logical rank runs at a
+    time (it holds ``lock``, as if the kernels and their caches were entered by a process of its own) and yields
+    at a collective; an error on one rank breaks every barrier, so the others stop instead of waiting.
+
+        mux = Multiplex(); tpw, epw = mux.world(4), mux.world(4)
+        results = mux.run([lambda r=r: rank_body(mux.tp(tpw, r), mux.ep(epw, r)) for r in range(4)])
+    """
+
+    def __init__(self) -> None:
+        import threading
+
+        self.lock = threading.Lock()
+        self.worlds: list = []
+
+    def world(self, size: int):
+        from isoexec.ops.moe.ep_fixed_order import SimWorld
+
+        self.worlds.append(SimWorld(size))
+        return self.worlds[-1]
+
+    def ep(self, world, rank: int):
+        """The EP transport (``ep_fixed_order.SimComm``) of ``rank`` on ``world``."""
+        from isoexec.ops.moe.ep_fixed_order import SimComm
+
+        from . import graphs
+
+        mux = self
+
+        class Comm(SimComm):
+            def _exchange(self, parts):
+                # A collective of the multiplexed transport is a barrier between threads, not a kernel. Eagerly: the
+                # rank yields, the tensors pass through the world's slots. While a decode step is being captured
+                # (``graphs.Chain``) it is a host break of the chain: the segment ends before the rank yields (so
+                # no capture is open while another rank runs), and what arrives is COPIED, inside the barrier
+                # (every rank has finished its segment, none has resumed), into rows of this rank's own that the
+                # next segment captured -- a replay passes the same tensors (fixed addresses, refilled by the
+                # segment before) through the barrier and lands them at the same addresses.
+                world_, landing = self.world, []
+
+                def host():
+                    torch.cuda.synchronize()
+                    mux.lock.release()
+                    try:
+                        world_.slots[self.rank] = parts
+                        world_.barrier.wait()
+                        got = [world_.slots[src][self.rank] for src in range(self.size)]
+                        if captured:
+                            if not landing:
+                                landing.extend(torch.empty_like(t) for t in got)
+                            for mine, theirs in zip(landing, got):
+                                mine.copy_(theirs)
+                            torch.cuda.synchronize()
+                            got = landing
+                        world_.barrier.wait()
+                        return got
+                    finally:
+                        mux.lock.acquire()
+
+                captured = graphs.capturing()
+                if captured and not all(isinstance(p, torch.Tensor) for p in parts):
+                    raise RuntimeError("a captured step exchanges tensors only (counts are read in a host break)")
+                return graphs.cut(host)
+
+            def a2a(self, x, send_splits, recv_splits):
+                # Under a capture: the allocations of ``DistComm.a2a`` and nothing else. The receive buffer is
+                # allocated INSIDE the capture (from the capture's pool, like ``x.new_empty`` there) and neither it
+                # nor the send buffer is kept alive by the transport: the host break moves bytes between fixed
+                # ADDRESSES (non-owning views, as NCCL holds raw pointers), so both are the graph's temporaries --
+                # freed when the program drops them, reusable by what the same capture allocates later and by the
+                # next graph of the pool. (``_exchange`` above would keep a clone of the send buffer alive in the
+                # pool and a landing copy in ordinary memory for the life of the graph: memory of this multiplexed
+                # realization that a rank over NCCL does not have, per graph and never shared.)
+                if not graphs.capturing():
+                    return super().a2a(x, send_splits, recv_splits)
+                x = x.contiguous()
+                send, recv = [int(v) for v in send_splits], [int(v) for v in recv_splits]
+                out = x.new_empty((sum(recv),) + tuple(x.shape[1:]))
+                row = x[0].numel() * x.element_size() if x.shape[0] else 0
+                src, dst = _raw_bytes(x), _raw_bytes(out)
+                send_at = [row * sum(send[:i]) for i in range(len(send) + 1)]
+                recv_at = [row * sum(recv[:i]) for i in range(len(recv) + 1)]
+                world_, me = self.world, self.rank
+
+                def host():
+                    torch.cuda.synchronize()
+                    mux.lock.release()
+                    try:
+                        world_.slots[me] = (src, send_at)
+                        world_.barrier.wait()
+                        for peer in range(world_.size):       # inside the barrier: every rank's segment has ended
+                            theirs, at = world_.slots[peer]
+                            part = theirs[at[me]:at[me + 1]]
+                            if part.numel() != recv_at[peer + 1] - recv_at[peer]:
+                                raise RuntimeError(f"a2a: rank {peer} sends {part.numel()} bytes to rank {me}, which "
+                                                   f"expects {recv_at[peer + 1] - recv_at[peer]}")
+                            dst[recv_at[peer]:recv_at[peer + 1]].copy_(part)
+                        torch.cuda.synchronize()
+                        world_.barrier.wait()
+                    finally:
+                        mux.lock.acquire()
+
+                graphs.cut(host)
+                return out
+
+        return Comm(world, rank)
+
+    def tp(self, world, rank: int) -> SimTp:
+        return SimTp(world, rank, self.ep(world, rank))
+
+    def run(self, bodies):
+        """``bodies[i]()`` on thread i; returns their results in order."""
+        import threading
+
+        out, err = [None] * len(bodies), [None] * len(bodies)
+        device = torch.cuda.current_device() if torch.cuda.is_available() else None
+
+        def body(i):
+            self.lock.acquire()
+            try:
+                if device is not None:
+                    torch.cuda.set_device(device)
+                torch.autograd.set_multithreading_enabled(False)      # backward runs on this rank's thread
+                out[i] = bodies[i]()
+            except BaseException as exc:  # noqa: BLE001 -- re-raised below
+                err[i] = exc
+                from . import graphs
+
+                graphs.observe(exc, f"multiplexed rank {i} of {len(bodies)}")     # GLM_CAPTURE_AFTER_OOM from here on
+                for world in self.worlds:
+                    world.barrier.abort()
+            finally:
+                self.lock.release()
+
+        threads = [threading.Thread(target=body, args=(i,)) for i in range(len(bodies))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        first = [e for e in err if e is not None and not isinstance(e, threading.BrokenBarrierError)]
+        broken = [e for e in err if e is not None]
+        if first or broken:
+            raise (first or broken)[0]
+        return out
+
+
+_TRANSPORT = ("gather", "merge", "sum")
+_EP_TRANSPORT = ("a2a", "counts", "sum")
+_COMMS: dict = {}
+
+
+def tp_transport(axis) -> Any | None:
+    """The TP transport of a ``Placement`` axis: None at size 1; the axis' own group when it is a transport
+    (multiplexed); ``DistTp`` over a ``torch.distributed`` group."""
+    if axis is None or axis.size == 1:
+        return None
+    group = axis.group
+    if all(hasattr(group, name) for name in _TRANSPORT):
+        tp = group
+    else:
+        tp = DistTp(group)
+    if (tp.size, tp.rank) != (axis.size, axis.rank):
+        raise ValueError(f"TP transport rank {tp.rank} of {tp.size} for placement rank {axis.rank} of {axis.size}")
+    return tp
+
+
+def ep_transport(axis):
+    """The EP transport of a ``Placement`` axis: None at size 1; the axis' own group when it is a transport;
+    one ``ep_fixed_order.DistComm`` per ``torch.distributed`` group otherwise."""
+    if axis is None or axis.size == 1:
+        return None
+    group = axis.group
+    if all(hasattr(group, name) for name in _EP_TRANSPORT):
+        comm = group
+    else:
+        from isoexec.ops.moe.ep_fixed_order import DistComm
+
+        hit = _COMMS.get(id(group))
+        if hit is None or hit[0] is not group:
+            hit = _COMMS[id(group)] = (group, DistComm(group))
+        comm = hit[1]
+    if (comm.size, comm.rank) != (axis.size, axis.rank):
+        raise ValueError(f"EP transport rank {comm.rank} of {comm.size} for placement rank {axis.rank} of {axis.size}")
+    return comm
+
+
+@dataclass
+class EpGroup:
+    """One rank's expert parallelism: the FP8 kernel's ownership map (``ep.contiguous_map``: the ONLY map), this
+    rank's local experts in its order (owned global ids ascending, the shared expert's id last: computed at home)
+    and the transport."""
+    size: int
+    rank: int
+    emap: Any
+    comm: Any
+
+    @staticmethod
+    def of(experts: int, comm) -> "EpGroup | None":
+        if comm is None:
+            return None
+        from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
+
+        return EpGroup(comm.size, comm.rank, contiguous_map(experts, comm.size), comm)
+
+    @property
+    def local(self) -> tuple[int, ...]:
+        return tuple(self.emap.local_experts(self.rank))
+
+    @property
+    def owned(self) -> tuple[int, ...]:
+        return self.local[:-1]
+
+
+def owned_experts(experts: int, ep: int, rank: int) -> tuple[int, ...]:
+    """Global ids of the routed experts EP rank ``rank`` of ``ep`` holds (``ep.contiguous_map``)."""
+    from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
+
+    return tuple(e for e in contiguous_map(experts, ep).local_experts(rank) if e < experts)
+
+
+# ---------------------------------------------------------------------------------------- TP autograd pieces
+class _Merge(torch.autograd.Function):
+    """K-shard FP32 roots -> the complete FP32 root on every rank. Backward: every rank evaluates the same loss on
+    the same complete root, so the gradient of the sum with respect to this rank's addend is the incoming gradient
+    as it is (nothing crosses ranks)."""
+
+    @staticmethod
+    def forward(ctx, root, tp):
+        return tp.merge(root)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+def merge(root, tp):
+    """``tp.merge`` with the backward of a sum of per-rank addends."""
+    if torch.is_grad_enabled() and root.requires_grad:
+        return _Merge.apply(root, tp)
+    return tp.merge(root)
+
+
+class _Copy(torch.autograd.Function):
+    """A replicated activation entering per-rank consumers (this rank's attention heads): identity forward; backward
+    sums the ranks' partial gradients in rank order, so everything behind it gets the same complete gradient on
+    every rank."""
+
+    @staticmethod
+    def forward(ctx, x, tp):
+        ctx.tp = tp
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return ctx.tp.sum(grad), None
+
+
+def copy(x, tp):
+    if tp is None or not (torch.is_grad_enabled() and x.requires_grad):
+        return x
+    return _Copy.apply(x, tp)
+
+
+class _LeafTree(torch.autograd.Function):
+    """The ranks' FP32 subtree roots of KDA's row-parallel o_proj (``kda/glm_sm100/engine``: eight fixed leaves, a
+    rank holds ``8 / tp`` aligned ones) -> the BF16 layer output on every rank: the roots gathered in rank order
+    (bytes) and the SAME balanced adjacent-pair tree completed (``engine.tree_combine``), one rounding. Backward: as
+    ``_Merge`` -- the complete root is a sum of per-rank addends."""
+
+    @staticmethod
+    def forward(ctx, root, tp):
+        from isoexec.ops.kda.glm_sm100.engine import tree_combine
+
+        return tree_combine(tp.gather(root))
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.float(), None
+
+
+def leaf_tree(root, tp):
+    """KDA's o_proj over the TP group: this rank's FP32 subtree root -> the BF16 output (the TP 1 bits)."""
+    if root.dtype != torch.float32:
+        raise ValueError("KDA o_proj subtree roots are FP32")
+    if torch.is_grad_enabled() and root.requires_grad:
+        return _LeafTree.apply(root, tp)
+    from isoexec.ops.kda.glm_sm100.engine import tree_combine
+
+    return tree_combine(tp.gather(root))
+
+
+# -------------------------------------------------------------------------------------------- EP token rows
+def train_spans(tokens: int, world: int) -> list[tuple[int, int]]:
+    """Home rows of each TP rank under autograd: the canonical contiguous partition (ragged, possibly empty)."""
+    return [(tokens * r // world, tokens * (r + 1) // world) for r in range(world)]
+
+
+def engine_spans(tokens: int, world: int) -> tuple[list[tuple[int, int]], int]:
+    """Home rows of each rank without autograd, and the common entry count ``C = ceil(tokens / world)``."""
+    count = -(-tokens // world)
+    return [(min(tokens, r * count), min(tokens, (r + 1) * count)) for r in range(world)], count
+
+
+def _gather_rows(x, spans, tp, width=None):
+    """Every rank's home rows -> all rows in order (each rank sends ``width`` rows: its own, zero padded)."""
+    width = max(b - a for a, b in spans) if width is None else width
+    if x.shape[0] != width:
+        send = x.new_zeros((width, *x.shape[1:]))
+        send[:x.shape[0]].copy_(x)
+    else:
+        send = x
+    parts = tp.gather(send)
+    return torch.cat([p[:b - a] for p, (a, b) in zip(parts, spans)], 0)
+
+
+class _Scatter(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, spans, tp):
+        ctx.spans, ctx.tp = spans, tp
+        a, b = spans[tp.rank]
+        return x[a:b].contiguous()
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _gather_rows(grad, ctx.spans, ctx.tp), None, None
+
+
+class _Gather(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, spans, tp):
+        ctx.span = spans[tp.rank]
+        return _gather_rows(x, spans, tp)
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, b = ctx.span
+        return grad[a:b].contiguous(), None, None
+
+
+def train_home(x, tp):
+    """``(home rows of this rank, finish)``: ``finish(out_home)`` returns the completed rows of every rank in order.
+    ``tp`` None (TP 1): every row is at home here."""
+    if tp is None:
+        return x, lambda out: out
+    spans = train_spans(x.shape[0], tp.size)
+    return _Scatter.apply(x, spans, tp), lambda out: _Gather.apply(out, spans, tp)
+
+
+def engine_home(x, tp):
+    """As ``train_home`` without autograd, every rank entering with the same row count (zero rows appended)."""
+    if tp is None:
+        return x, lambda out: out
+    tokens = x.shape[0]
+    spans, count = engine_spans(tokens, tp.size)
+    a, b = spans[tp.rank]
+    home = x.new_zeros((count, *x.shape[1:]))
+    home[:b - a].copy_(x[a:b])
+    return home, lambda out: _gather_rows(out, spans, tp, width=count)
+
+
+__all__ = ["DistTp", "EpGroup", "Multiplex", "SimTp", "copy", "engine_home", "engine_spans", "ep_transport", "leaf_tree",
+           "merge", "owned_experts", "tp_transport", "train_home", "train_spans"]

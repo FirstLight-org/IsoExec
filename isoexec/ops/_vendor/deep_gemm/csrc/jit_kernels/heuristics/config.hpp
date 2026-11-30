@@ -29,6 +29,10 @@ struct GemmDesc {
     // folded by the balanced adjacent-pair tree in the epilogue
     int num_leaves = 1;
 
+    // IsoExec segment tree of the SM100 FP8 block-scaled GEMM (impls/sm100_fp8_fp4_gemm_1d1d.cuh): the number of
+    // equal K segments, each one UMMA chain, merged by the adjacent-pair FP32 tree. 1 = upstream's program.
+    int fp8_segments = 1;
+
     // Shape for heuristic generation
     int expected_m = 0, expected_n = 0, expected_k = 0, expected_num_groups = 0;
     int get_expected_m() const { return expected_m > 0 ? expected_m : m; }

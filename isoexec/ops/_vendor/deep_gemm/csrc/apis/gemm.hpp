@@ -5,6 +5,7 @@
 // IsoExec (pruned to BF16): only the SM100 BF16 GEMM family is vendored; the FP8/FP4, SM90 and cuBLASLt
 // implementations and their bindings are not part of this copy (see PROVENANCE.md, "Pruned to BF16").
 #include "../jit_kernels/impls/sm100_bf16_gemm.hpp"
+#include "../jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp"
 
 namespace deep_gemm::gemm {
 
@@ -200,7 +201,8 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
                                               const std::optional<torch::Tensor>& c,
                                               const std::string& compiled_dims,
                                               const bool& use_psum_layout,
-                                              const std::shared_ptr<EpilogueClass>& epilogue_class) {
+                                              const std::shared_ptr<EpilogueClass>& epilogue_class,
+                                              const std::optional<int>& config_k = std::nullopt) {
     // Shape checks
     const auto [num_groups, m, n] = get_shape<3>(d);
     const auto [sum_k_ , m_] = get_shape<2>(a);
@@ -227,9 +229,87 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
     if (arch_major == 10) {
         sm100_bf16_k_grouped_gemm(a, b, c, d, m, n, grouped_layout,
                                   cute::UMMA::Major::MN, cute::UMMA::Major::MN, compiled_dims, use_psum_layout,
-                                  resolve_epilogue_class(epilogue_class, c, d));
+                                  resolve_epilogue_class(epilogue_class, c, d), config_k);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
+    }
+}
+
+// IsoExec GLM FP8 block-scaled chain GEMM (upstream's SM100 FP8 kernel, impls/sm100_fp8_fp4_gemm_1d1d.cuh, with the
+// IsoExec segment tree): `d[M, N] = a[M, K] @ b[N, K].T` on E4M3 codes with UE8M0 scales shared by 128 K elements.
+// `sfa` / `sfb` are already in the kernel's layout: int32, four UE8M0 bytes (ascending K groups, little endian) per
+// element, MN-major and TMA-aligned -- element (row, j) at `j * align(rows, 4) + row`, i.e. a `[rows, ceil(K / 512)]`
+// tensor with strides `(1, align(rows, 4))`; `sfb` has one row per weight row (`[G, N, ceil(K / 512)]` with strides
+// `(ceil(K / 512) * align(N, 4), 1, align(N, 4))` when grouped). With `grouped_layout` (int32 [G], DeepGEMM's psum
+// layout: the end row of each group, every group starting at the aligned end of its predecessor): `b[G, N, K]`.
+// `num_segments` equal K segments are each one UMMA chain and are merged by the adjacent-pair FP32 tree.
+static void fp8_ue8m0_gemm_nt(const torch::Tensor& a, const torch::Tensor& sfa,
+                              const torch::Tensor& b, const torch::Tensor& sfb,
+                              const torch::Tensor& d,
+                              const int& num_segments,
+                              const std::optional<torch::Tensor>& grouped_layout,
+                              const int& m_alignment,
+                              const bool& ensure_zero_padding,
+                              const std::string& compiled_dims) {
+    const bool grouped = grouped_layout.has_value();
+    // The contiguous-layout alignment (the token tile) of this launch only; it selects tiles, never values
+    struct AlignmentScope {
+        int prev;
+        explicit AlignmentScope(const int& value): prev(heuristics_runtime->get_mk_alignment_for_contiguous_layout()) {
+            if (value > 0)
+                heuristics_runtime->set_mk_alignment_for_contiguous_layout(value);
+        }
+        ~AlignmentScope() { heuristics_runtime->set_mk_alignment_for_contiguous_layout(prev); }
+    } alignment_scope(grouped ? m_alignment : 0);
+    DG_HOST_ASSERT(m_alignment == 0 or (grouped and m_alignment % 16 == 0 and m_alignment <= 256));
+    check_major_type_cd(d);
+    const auto [m , k ] = get_shape<2>(a);
+    const auto [m_, n ] = get_shape<2>(d);
+    int num_groups = 1;
+    if (grouped) {
+        const auto [g, n_, k_] = get_shape<3>(b);
+        num_groups = g;
+        DG_HOST_ASSERT(n == n_ and k == k_ and g > 0);
+        const auto [layout_size] = get_shape<1>(grouped_layout.value());
+        DG_HOST_ASSERT(layout_size == g);
+        DG_HOST_ASSERT(grouped_layout->scalar_type() == torch::kInt and grouped_layout->is_contiguous());
+        DG_HOST_ASSERT(m % heuristics_runtime->get_mk_alignment_for_contiguous_layout() == 0);
+    } else {
+        const auto [n_, k_] = get_shape<2>(b);
+        DG_HOST_ASSERT(n == n_ and k == k_);
+    }
+    DG_HOST_ASSERT(m == m_);
+    DG_HOST_ASSERT(a.scalar_type() == torch::kFloat8_e4m3fn and b.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
+    DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous());
+    DG_HOST_ASSERT(k >= 128 and k % 128 == 0 and n > 0);
+    DG_HOST_ASSERT(num_segments == 1 or num_segments == 2 or num_segments == 4 or num_segments == 8);
+    DG_HOST_ASSERT(k % (128 * num_segments) == 0);
+    // Packed UE8M0 scales, MN-major and TMA-aligned
+    const int packed_k = ceil_div(k, 512);
+    DG_HOST_ASSERT(sfa.scalar_type() == torch::kInt and sfb.scalar_type() == torch::kInt);
+    DG_HOST_ASSERT(sfa.dim() == 2 and sfa.size(0) == m and sfa.size(1) == packed_k);
+    DG_HOST_ASSERT(sfa.stride(0) == 1 and sfa.stride(1) == align(m, 4));
+    if (grouped) {
+        DG_HOST_ASSERT(sfb.dim() == 3 and sfb.size(0) == num_groups and sfb.size(1) == n and sfb.size(2) == packed_k);
+        DG_HOST_ASSERT(sfb.stride(0) == packed_k * align(n, 4) and sfb.stride(1) == 1 and sfb.stride(2) == align(n, 4));
+    } else {
+        DG_HOST_ASSERT(sfb.dim() == 2 and sfb.size(0) == n and sfb.size(1) == packed_k);
+        DG_HOST_ASSERT(sfb.stride(0) == 1 and sfb.stride(1) == align(n, 4));
+    }
+    DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
+    if (m == 0)
+        return;
+    const auto epilogue_class = resolve_epilogue_class(nullptr, std::nullopt, d, std::nullopt);
+    if (grouped) {
+        sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(a, sfa, b, sfb, d, grouped_layout.value(), num_groups, m, n, k,
+                                                     128, 128, cute::UMMA::Major::K, cute::UMMA::Major::K,
+                                                     compiled_dims, true, ensure_zero_padding, std::nullopt,
+                                                     epilogue_class, num_segments);
+    } else {
+        sm100_fp8_fp4_gemm_1d1d(a, sfa, b, sfb, std::nullopt, d, m, n, k, 128, 128,
+                                cute::UMMA::Major::K, cute::UMMA::Major::K, compiled_dims, epilogue_class,
+                                num_segments);
     }
 }
 
@@ -243,6 +323,13 @@ static void register_apis(pybind11::module_& m) {
           py::arg("epilogue") = nullptr);
     m.def("bf16_gemm_nt_leaves", &bf16_gemm_nt_leaves,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("num_leaves"));
+    m.def("fp8_ue8m0_gemm_nt", &fp8_ue8m0_gemm_nt,
+          py::arg("a"), py::arg("sfa"), py::arg("b"), py::arg("sfb"), py::arg("d"),
+          py::arg("num_segments") = 1,
+          py::arg("grouped_layout") = std::nullopt,
+          py::arg("m_alignment") = 0,
+          py::arg("ensure_zero_padding") = true,
+          py::arg("compiled_dims") = "nk");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
           py::arg("compiled_dims") = "nk",
@@ -262,7 +349,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("c") = std::nullopt,
           py::arg("compiled_dims") = "mn",
           py::arg("use_psum_layout") = false,
-          py::arg("epilogue") = nullptr);
+          py::arg("epilogue") = nullptr,
+          py::arg("config_k") = std::nullopt);
 }
 
 } // namespace deep_gemm::gemm

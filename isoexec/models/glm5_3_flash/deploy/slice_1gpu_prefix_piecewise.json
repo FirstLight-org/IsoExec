@@ -1,0 +1,36 @@
+{
+  "name": "glm53-slice-1x1-b200-prefix-piecewise",
+  "nodes": 1,
+  "gpus_per_node": 1,
+  "engine": {
+    "count": 1,
+    "per_node": 1,
+    "tp": 1,
+    "ep": 1,
+    "dp": 1,
+    "sequence_parallel": false
+  },
+  "trainer": {
+    "tp": 1,
+    "ep": 1,
+    "etp": 1,
+    "dp": 1,
+    "sequence_parallel": false
+  },
+  "shared": {
+    "target_batch": 128,
+    "latent_cache": "bf16",
+    "pooled_keys": "bf16",
+    "projection": "fp8_checkpoint"
+  },
+  "prefix_caching": true,
+  "chunked_prefill": true,
+  "cuda_graphs": true,
+  "max_num_batched_tokens": 256,
+  "max_num_seqs": 16,
+  "rendezvous_timeout_s": 120,
+  "env": {
+    "NCCL_IB_DISABLE": "1"
+  },
+  "piecewise_graphs": true
+}

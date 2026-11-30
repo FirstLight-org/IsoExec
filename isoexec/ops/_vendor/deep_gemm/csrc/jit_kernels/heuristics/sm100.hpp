@@ -72,6 +72,10 @@ struct SM100ArchSpec {
                 if (desc.m <= 32) block_m_candidates = {32};
                 else if (desc.m <= 64) block_m_candidates = {64};
                 else block_m_candidates = {128};
+                // IsoExec register partials (two epilogue warpgroups) store one 128-row M wave
+                // (sm100_store_cd_leaf_regs asserts STORE_BLOCK_M == 128): block M 128 at every M
+                if (desc.num_leaves > 1 and heuristics_runtime->get_leaf_register_partials())
+                    block_m_candidates = {128};
 
                 // Small block size for small shape
                 if (16 % heuristics_runtime->get_block_n_multiple_of() == 0)
@@ -140,6 +144,13 @@ struct SM100ArchSpec {
                             const auto umma_n = swap_ab ? block_m : block_n;
                             if (umma_n + tmem_sf_cols > 512)
                                 continue;
+                            // IsoExec FP8 segment tree: log2(segments) + 1 accumulator slots and the SF columns
+                            // fit tensor memory without overlap
+                            if (desc.fp8_segments > 1) {
+                                const int slots = desc.fp8_segments == 2 ? 2 : desc.fp8_segments == 4 ? 3 : 4;
+                                if (umma_n * slots + tmem_sf_cols > 512)
+                                    continue;
+                            }
                             // IsoExec leaf trees (progressive fold): two leaf slots + log2(L / 2) partials must fit
                             // (two leaf slots only with the register partials, which hold the partials in registers;
                             // their store splits every store block in two halves)
@@ -244,7 +255,8 @@ struct SM100ArchSpec {
         // A/B-and-SF-transpose full, SF-TMA full, empty, and tensor memory full/empty/overlap barriers
         // NOTES: some shapes may only have 1 epilogue stage, but we still allocate space for 2 stages
         // NOTES: the last barrier is for tensor core utilization control
-        const int smem_barriers = kNumMaxStages * 8 * 3 + 2 * 8 * 3 + 8;
+        // (IsoExec FP8 segment tree: up to four accumulator slots, each with three barriers)
+        const int smem_barriers = kNumMaxStages * 8 * 3 + (desc.fp8_segments > 1 ? 4 : 2) * 8 * 3 + 8;
 
         // Tensor memory pointer
         const int smem_tmem_ptr = 4;

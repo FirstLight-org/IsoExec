@@ -96,6 +96,67 @@ def _call(row: dict, m: int, pool: dict, device):
                                   "num_split_k", "num_mma_ctas")}
         bias = torch.zeros(e, dtype=getattr(torch, row["bias"]), device=device) if row.get("bias") else None
         route_mega(zeros(m, h), zeros(e, h), expert_bias=bias, **kw)
+    elif kind == "glm_fp8_proj":
+        # GLM FP8 projection (mm/glm_fp8_sm100/ue8m0.py): the configuration depends on M
+        from isoexec.ops.mm.glm_fp8_sm100 import ue8m0
+        n, k = row["n"], row["k"]
+        weight = pool.get("weight")
+        if weight is None:
+            exps = torch.zeros((n // 128, k // 128), dtype=torch.uint8, device=device)
+            weight = pool["weight"] = ue8m0.Ue8m0Weight(torch.zeros((n, k), dtype=torch.float8_e4m3fn, device=device),
+                                                        exps, ue8m0.pack_weight_scales(exps))
+        a, sa = ue8m0.quantize(zeros(m, k))
+        out = torch.empty((m, n), dtype=getattr(torch, row["dtype"]), device=device)
+        ue8m0._dg().fp8_ue8m0_gemm_nt(a, sa, weight.codes, weight.scales, out, num_segments=row["segments"])
+    elif kind == "glm_fp8_moe":
+        # GLM FP8 expert program (moe/glm_checkpoint_sm100/ue8m0.py): M-independent; every token tile, once
+        if m > 1:
+            return
+        from isoexec.ops.mm.glm_fp8_sm100 import ue8m0
+        g, h, i = row["groups"], row["hidden"], row["inter"]
+        gu_e = torch.zeros((g, 2 * i // 128, h // 128), dtype=torch.uint8, device=device)
+        dn_e = torch.zeros((g, h // 128, i // 128), dtype=torch.uint8, device=device)
+        gu = torch.zeros((g, 2 * i, h), dtype=torch.float8_e4m3fn, device=device)
+        dn = torch.zeros((g, h, i), dtype=torch.float8_e4m3fn, device=device)
+        lids = (torch.arange(5, device=device) % g).long()
+        for alignment in (16, 32, 64, 128):
+            ue8m0._dg().glm_fp8_expert_rows(zeros(5, h), None, lids, gu, ue8m0.pack_weight_scales(gu_e), dn,
+                                            ue8m0.pack_weight_scales(dn_e), alignment, row["gate_segments"],
+                                            row["down_segments"], row["zero_padding"])
+    elif kind == "glm_fp8_moe_bwd":
+        # backward of the GLM FP8 expert program: the forward's grouped kernel at the backward tile, the m-grouped BF16
+        # dgrad (row-count independent) and the k-grouped BF16 wgrad, whose launch configuration is a function of a
+        # BUCKET on a fixed ladder (glm_bf16_wgrad_bucket): every ladder value is called here, for both gradient
+        # dtypes and both weight shapes, so the set built is exactly the set any row count can reach.
+        if m > 1:
+            return
+        from isoexec.ops.mm.glm_fp8_sm100 import ue8m0
+        from isoexec.ops.moe.glm_checkpoint_sm100 import ue8m0 as moe
+        g, h, i = row["groups"], row["hidden"], row["inter"]
+
+        def weight(n, k):
+            exps = torch.zeros((g, n // 128, k // 128), dtype=torch.uint8, device=device)
+            return ue8m0.Ue8m0Weight(torch.zeros((g, n, k), dtype=torch.float8_e4m3fn, device=device), exps,
+                                     ue8m0.pack_weight_scales(exps))
+        packed = moe.PackedExperts(tuple(range(g)), weight(2 * i, h), weight(h, i))
+        lids = (torch.arange(9, device=device) % g).long()
+        dg = ue8m0._dg()
+        layout = torch.full((g,), 128, dtype=torch.int32, device=device)
+        layout[0] = 5                                              # psum ends: five rows in group 0, the rest empty
+        for grad_dtype in (torch.float32, torch.bfloat16):         # FP32 masters / BF16 masters
+            moe.expert_rows_backward(zeros(9, h), lids, torch.zeros((9, h), device=device), packed, grad_dtype=grad_dtype)
+            for rows_m, rows_n in ((2 * i, h), (h, i)):            # d_gate_up [G, 2I, H], d_down [G, H, I]
+                out = torch.empty((g, rows_m, rows_n), dtype=grad_dtype, device=device)
+                for bucket in dg.glm_bf16_wgrad_buckets():
+                    dg.glm_bf16_grouped_wgrad(zeros(128, rows_m), zeros(128, rows_n), out, layout, bucket)
+                del out
+    elif kind == "glm_fp8_combine":
+        if m > 1:
+            return
+        from isoexec.ops.mm.glm_fp8_sm100 import ue8m0
+        rows = torch.zeros((1, row["slots"]), dtype=torch.int32, device=device)
+        ue8m0._dg().glm_fp8_combine(torch.zeros((1, row["width"]), device=device), rows,
+                                    torch.zeros((1, row["top_k"]), device=device))
     else:
         raise ValueError(f"unknown DeepGEMM signature kind {kind!r}")
 

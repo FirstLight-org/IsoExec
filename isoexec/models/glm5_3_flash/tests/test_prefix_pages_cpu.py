@@ -1,0 +1,67 @@
+"""Every complete 64-token prefix owns its KDA state and q/k/v window in one physical cache page."""
+
+import ctypes
+from types import SimpleNamespace
+
+import torch
+from isoexec.models.glm5_3_flash import prefix
+
+
+def test_uneven_chunks_and_forks_preserve_shared_page(monkeypatch):
+    from vllm.v1.worker import mamba_utils
+
+    def copy(src, dst, sizes):
+        for s, d, n in zip(src.tolist(), dst.tolist(), sizes.tolist()):
+            if n:
+                ctypes.memmove(d, s, n)
+
+    monkeypatch.setattr(mamba_utils, "batch_memcpy", copy)
+    raw = torch.full((9, 8), 211, dtype=torch.uint8)
+    pool = SimpleNamespace(
+        raw=raw,
+        zero_page=torch.zeros(8, dtype=torch.uint8),
+        tile_offsets=torch.tensor([0, 3, 6]),
+        tile_sizes=torch.tensor([3, 3, 2]),
+    )
+    table = torch.tensor([[2, 4, 6, 7], [2, 3, 5, 8]], dtype=torch.int32)
+
+    class Attention:
+        def engine_step(self, pool, x, cu, slots, prev, **kwargs):
+            out = x.clone()
+            for req, (a, b) in enumerate(zip(cu.tolist(), cu.tolist()[1:])):
+                state = pool.raw[slots[req]]
+                for row in range(a, b):
+                    state.add_(x[row, 0])
+                    out[row] = state[0]
+            return out
+
+    def run(xs, starts, bt):
+        cu = torch.tensor([0] + [len(x) for x in xs]).cumsum(0).int()
+        step = SimpleNamespace(graph=False, kda_table=bt, cu=cu, before=torch.tensor(starts), page_rounds=None)
+        return prefix.attention(Attention(), pool, torch.cat(xs)[:, None], step, 64).flatten()
+
+    x = torch.ones(139, dtype=torch.uint8)
+    assert torch.equal(run([x], [0], table[:1]), x.cumsum(0).byte())
+    # The scheduler may hand an as-yet unwritten shared page to a second request
+    # in the very dispatch that creates it for the first. Clear all old states.
+    raw.fill_(211)
+    branched = torch.full((11,), 2, dtype=torch.uint8)
+    simultaneous = run([x, branched], [0, 64], table)
+    assert torch.equal(simultaneous, torch.cat([x.cumsum(0).byte(), (64 + branched.cumsum(0)).byte()]))
+    assert raw[2, 0] == 64 and raw[4, 0] == 128 and raw[6, 0] == 139
+    a, b = torch.full((75,), 2, dtype=torch.uint8), torch.full((133,), 3, dtype=torch.uint8)
+    want = torch.cat([(64 + a.cumsum(0)).byte(), (64 + b.cumsum(0)).byte()])
+    got = run([a, b], [64, 64], table)
+    assert torch.equal(want, got) and raw[2].tolist() == [64] * 8
+    assert torch.equal(
+        run([torch.tensor([17], dtype=torch.uint8)], [139], table[:1]),
+        torch.tensor([(64 + 150 + 17) % 256], dtype=torch.uint8),
+    )
+
+
+def test_prefix_hash_is_token_and_weight_epoch_only():
+    from isoexec.models.glm5_3_flash.runtime import Glm5NextForConditionalGeneration
+    from isoexec.runtimes.vllm.prefix_keys import model_prefix_cache_key
+
+    key = model_prefix_cache_key(Glm5NextForConditionalGeneration)
+    assert all(key(prompt, 0, 64) is None for prompt in (64, 65, 399))

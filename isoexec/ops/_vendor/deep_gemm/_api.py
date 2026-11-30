@@ -40,6 +40,11 @@ from ._C import (
 from ._C import (
     # BF16 GEMMs
     bf16_gemm_nt, bf16_gemm_nt_leaves,
+    # GLM FP8 block-scaled chain GEMM (upstream's SM100 FP8 kernel with the IsoExec segment tree)
+    fp8_ue8m0_gemm_nt,
+    # GLM FP8 MoE: the expert program in one host call and its small kernels
+    glm_fp8_quantize, glm_fp8_swiglu_quantize, glm_fp8_combine, glm_fp8_expert_rows,
+    glm_bf16_grouped_dgrad, glm_bf16_grouped_wgrad, glm_bf16_wgrad_bucket, glm_bf16_wgrad_buckets,
     m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous,
     # Einsum kernels (``bhr,hdr->bhd``)
     einsum,

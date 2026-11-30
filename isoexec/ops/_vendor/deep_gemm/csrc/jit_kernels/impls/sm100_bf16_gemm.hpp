@@ -285,7 +285,8 @@ static void sm100_bf16_k_grouped_gemm(const torch::Tensor& a,
                                       const cute::UMMA::Major& major_a, const cute::UMMA::Major& major_b,
                                       const std::string& compiled_dims,
                                       const bool& use_psum_layout,
-                                      const std::shared_ptr<EpilogueClass>& epilogue_class) {
+                                      const std::shared_ptr<EpilogueClass>& epilogue_class,
+                                      const std::optional<int>& config_k = std::nullopt) {
     DG_HOST_ASSERT(major_a == cute::UMMA::Major::MN and major_b == cute::UMMA::Major::MN);
 
     const auto sum_k = static_cast<int>(a.size(0));
@@ -305,7 +306,14 @@ static void sm100_bf16_k_grouped_gemm(const torch::Tensor& a,
         // NOTES: expected_k is not used in SM100 get_best_config yet.
         .expected_m = m, .expected_n = n, .expected_k = expected_k, .expected_num_groups = num_groups
     };
-    const auto config = get_best_config<SM100ArchSpec>(desc);
+    // IsoExec: the launch configuration (tiles, stages: never a value) may be chosen for a stated total K instead of
+    // the actual one, so that a caller can quantize it and prebuild every configuration it can reach
+    auto config_desc = desc;
+    if (config_k.has_value()) {
+        config_desc.k = config_k.value();
+        config_desc.expected_k = ceil_div(config_k.value(), num_groups);
+    }
+    const auto config = get_best_config<SM100ArchSpec>(config_desc);
 
     // Create tensor descriptors
     const auto tensor_map_a = make_tma_a_desc(cute::UMMA::Major::MN, a, m, sum_k,

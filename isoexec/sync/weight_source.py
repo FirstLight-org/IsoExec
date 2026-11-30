@@ -14,7 +14,7 @@ from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 from isoexec.compiler.realization.tp import gather_weight, global_shape
 from isoexec.sync.pp_gather import broadcast_stage_stream, stage_schedule
 from isoexec.sync import identity
-from isoexec.sync.weights import gather_expert_stack
+from isoexec.sync.weights import gather_expert_stack, trainer_only
 from isoexec.nn import LMHead
 
 
@@ -54,6 +54,11 @@ class IsoExecWeightSource(WeightSource):
         for logical_name, parameter in self._module.named_parameters():
             # The final stage's PP-tied head replicates the first stage's embedding.
             if getattr(parameter, "shared", False):
+                continue
+            # A tensor only the trainer holds is not part of the stream: its holder module names the role in
+            # ``trainer_only_roles`` (e.g. the BF16 master of an FP8 tensor whose engines run the streamed
+            # operand bytes and register no master).
+            if trainer_only(self._module, logical_name):
                 continue
             name = ("head." + logical_name.removeprefix(prefix) if prefix and logical_name.startswith(prefix)
                     else "body." + logical_name)
@@ -125,9 +130,12 @@ class IsoExecWeightSource(WeightSource):
                 moe_path, role, index = source
                 if stack_role != (moe_path, role):
                     # Each EP rank holds a contiguous ascending expert range, so one gather orders them globally.
-                    held = _held_experts(self._module.get_submodule(moe_path))
+                    # A package whose holders are keyed by GLOBAL expert id states the ids: the stack is then
+                    # placed by id, and the ranks may hold different numbers of experts (uneven ownership).
+                    moe = self._module.get_submodule(moe_path)
+                    held = _held_experts(moe)
                     stack = gather_expert_stack([expert.get_parameter(role).detach() for expert in held],
-                                                self._groups.ep)
+                                                self._groups.ep, ids=_held_ids(moe), num_experts=moe.num_experts)
                     stack_role = (moe_path, role)
                 yield name, stack[index]
 
@@ -157,6 +165,13 @@ def _held_experts(moe: torch.nn.Module) -> list[torch.nn.Module]:
         experts = moe.get_submodule("experts")
         return [experts.get_submodule(str(index)) for index in held]
     return held
+
+
+def _held_ids(moe: torch.nn.Module) -> list[int] | None:
+    """The global ids of this rank's held experts when the package's holders are keyed by them (``held_experts()``
+    returns ints, the order of ``_held_experts``); None for holders that state modules (equal contiguous ranges)."""
+    held = list(moe.held_experts())
+    return [int(index) for index in held] if held and isinstance(held[0], int) else None
 
 
 __all__ = ["IsoExecWeightSource"]
