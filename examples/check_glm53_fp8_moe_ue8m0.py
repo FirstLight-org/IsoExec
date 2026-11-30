@@ -158,9 +158,9 @@ def main():
             del local
         if distributed:
             dist.barrier()
+            note(rank, "NCCL EP=2 done")
 
         if rank == 0:
-            note(rank, "NCCL EP=2 done")
             report["nccl_group_hosts"] = sorted(set(hosts))
             every = moe.PackedExperts.pack(expert, range(E + 1))
             y1 = moe.moe(x, router, bias, every, plan)
@@ -192,10 +192,10 @@ def main():
                 report["train_forward_vs_ep1"] = same(yt.detach(), y1, "training forward vs EP=1 forward")
                 (yt.float() * dout).sum().backward()
                 report["nccl_epN_train_forward_vs_ep1"] = same(torch.cat([p[0] for p in train]).cuda(), y1, "NCCL training forward")
-                dx4 = torch.cat([p[1] for p in train]).cuda()
-                if not torch.equal(dx4.view(torch.int32), x1.grad.view(torch.int32)):
+                distributed_dx = torch.cat([p[1] for p in train]).cuda()
+                if not torch.equal(distributed_dx.view(torch.int32), x1.grad.view(torch.int32)):
                     raise AssertionError("NCCL EP dx differs from single rank")
-                report["nccl_epN_train_dx_vs_ep1_fp32_words"] = dx4.numel()
+                report["nccl_epN_train_dx_vs_ep1_fp32_words"] = distributed_dx.numel()
                 owned = 0
                 for _, _, _, ids_local, gu_d, dn_d in train:
                     for i, e in enumerate(ids_local[:-1]):
