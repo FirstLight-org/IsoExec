@@ -1,0 +1,256 @@
+{
+  "model": "GLM-5.3-Flash",
+  "policy": "7.4",
+  "checkpoint_revision": "eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
+  "full_model_program_digest": "25def2ebe5a383c3",
+  "collective_preflight_digest": "82baad9f7188a3b1",
+  "fp8_scale_pairs_in_release": 37338,
+  "text_layer_fp8_sites": 36467,
+  "other_fp8_matrices": 871,
+  "quantized_projection_classes": [
+    {
+      "site": "mlp.down_proj",
+      "N": 4096,
+      "K": 12288,
+      "matrices": 3,
+      "S": 1536,
+      "max_tp": 8,
+      "engine_segments": 1,
+      "trainer_segments": 2,
+      "hash": "3ea86223d500a76b"
+    },
+    {
+      "site": "mlp.experts.*.down_proj",
+      "N": 4096,
+      "K": 2048,
+      "matrices": 12096,
+      "S": 2048,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "7efcd8c2a93b717e"
+    },
+    {
+      "site": "mlp.experts.*.gate_proj",
+      "N": 2048,
+      "K": 4096,
+      "matrices": 12096,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "4a707a66906adf21"
+    },
+    {
+      "site": "mlp.experts.*.up_proj",
+      "N": 2048,
+      "K": 4096,
+      "matrices": 12096,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "4a707a66906adf21"
+    },
+    {
+      "site": "mlp.gate_proj",
+      "N": 12288,
+      "K": 4096,
+      "matrices": 3,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "0de490a59144d4d4"
+    },
+    {
+      "site": "mlp.shared_experts.down_proj",
+      "N": 4096,
+      "K": 2048,
+      "matrices": 42,
+      "S": 2048,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "7efcd8c2a93b717e"
+    },
+    {
+      "site": "mlp.shared_experts.gate_proj",
+      "N": 2048,
+      "K": 4096,
+      "matrices": 42,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "4a707a66906adf21"
+    },
+    {
+      "site": "mlp.shared_experts.up_proj",
+      "N": 2048,
+      "K": 4096,
+      "matrices": 42,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "4a707a66906adf21"
+    },
+    {
+      "site": "mlp.up_proj",
+      "N": 12288,
+      "K": 4096,
+      "matrices": 3,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "0de490a59144d4d4"
+    },
+    {
+      "site": "self_attn.kv_a_proj_with_mqa",
+      "N": 512,
+      "K": 4096,
+      "matrices": 11,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "92186dd2ba476553"
+    },
+    {
+      "site": "self_attn.o_proj",
+      "N": 4096,
+      "K": 16384,
+      "matrices": 11,
+      "S": 2048,
+      "max_tp": 8,
+      "engine_segments": 1,
+      "trainer_segments": 2,
+      "hash": "ac2cb312e5cc84ae"
+    },
+    {
+      "site": "self_attn.q_a_proj",
+      "N": 1536,
+      "K": 4096,
+      "matrices": 11,
+      "S": 4096,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "f8dc1a5cf09235ea"
+    },
+    {
+      "site": "self_attn.q_b_proj",
+      "N": 16384,
+      "K": 1536,
+      "matrices": 11,
+      "S": 1536,
+      "max_tp": 1,
+      "engine_segments": 1,
+      "trainer_segments": 1,
+      "hash": "41b0c07cccbc7eae"
+    }
+  ],
+  "sparse_attention": {
+    "select": "sm100_glm_kpool_select_v2",
+    "abs": "sm100_glm_kpool_abs_v3",
+    "schedule": {
+      "policy": "7.4",
+      "pz": {
+        "S": 4,
+        "G": 1,
+        "merge": "tree",
+        "lanes": 1
+      },
+      "pk": {
+        "S": 4,
+        "G": 1,
+        "merge": "tree",
+        "lanes": 1
+      },
+      "idot": {
+        "S": 128,
+        "G": 1,
+        "merge": "tree",
+        "lanes": 1
+      },
+      "iscore": {
+        "S": 32,
+        "G": 1,
+        "merge": "tree",
+        "lanes": 8
+      },
+      "qa": {
+        "S": 256,
+        "G": 1,
+        "merge": "tree",
+        "lanes": 1
+      },
+      "sc": {
+        "S": 512,
+        "G": 1,
+        "merge": "tree",
+        "lanes": 2
+      },
+      "ol": {
+        "S": 64,
+        "G": null,
+        "merge": "continued",
+        "lanes": 1
+      },
+      "O": {
+        "S": 512,
+        "G": 1,
+        "merge": "tree",
+        "lanes": 1
+      },
+      "list_capacity": 2112
+    },
+    "program_tag": null
+  },
+  "kda": {
+    "manifest": {
+      "op": "kda.glm",
+      "policy": "7.4",
+      "reducer": "chunk_recurrence.kda",
+      "impl_id": "sm100_kda_v1",
+      "schedule": {
+        "split": "anchored(64)",
+        "combine": "continued"
+      },
+      "defines": [
+        "-DKDA_CL=64"
+      ],
+      "builds": [
+        {
+          "package": "glm_sm100",
+          "flags": [
+            "-O3",
+            "-gencode=arch=compute_100a,code=sm_100a",
+            "--expt-relaxed-constexpr",
+            "--ftz=false",
+            "--fmad=false",
+            "-DKDA_CL=64"
+          ],
+          "source_sha256": "6c361930f4d08f734650c479023be47e52343ea899016758e3722c0640943666"
+        }
+      ]
+    },
+    "manifest_hash": "3b6044617a06c885",
+    "recipe": 1,
+    "chunk": 64,
+    "o_proj_leaves": 8
+  },
+  "moe": {
+    "forward": "moe.glm_checkpoint_sm100.ue8m0",
+    "segments": [
+      1,
+      1
+    ],
+    "experts": "local",
+    "routing": "grouped",
+    "routed_scale": 2.5,
+    "top_k": 8
+  }
+}

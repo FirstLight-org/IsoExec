@@ -4,13 +4,19 @@ Full text model, 45 layers, 34 KDA layers, 11 sparse layers, 42 routed MoE layer
 
 [Raw per-shape timings in microseconds](glm53-flash-b200-kernel-times.csv) · [Four-node runbook](glm53-flash-four-node-gsm8k.md) · [Model program identity](../isoexec/models/glm5_3_flash/config.py) · [Policy implementation](../isoexec/ops/schedule_policy.py)
 
+## Checks on the release and branch
+
+The checkpoint header audit checked every one of the 37,338 E4M3 matrices against its local 128×128 scale-grid dimensions. Among the 45 executed text layers, 36,467 matrices fall into 13 named FP8 projection families. Each family was checked against the policy at the trainer and engine degrees; this verifies the shape lowering, not a GPU call per weight. The full-model program digest is `25def2ebe5a383c3`; the collective preflight's layer-subset digest over all 45 layers is `82baad9f7188a3b1`. They hash different structures. The host run passed 261 tests for the relevant reduction schedules, manifests, kernel constants, reference arithmetic and TP invariance. Existing subset GPU checks have the narrower scopes stated below.
+
+[Concrete shapes, K segment counts and generated sparse/KDA manifests](glm53-flash-schedule-audit.json)
+
 ## Which reductions the implementation runs
 
 | Model operation or fused stage | Numerical region and execution evidence | Direct native kernel timing available here |
 |---|---|---|
-| Token embedding, four-stream expansion | Embedding lookup and replication. No floating-point reduction on forward. Embedding weight gradients accumulate repeated IDs in packed order. | No separate matched vLLM time. |
-| mHC attention/FFN split, projection, sum of squares, Sinkhorn gates and collapse | Shared four-stream mHC implementation with a fixed 32-slice adjacent tree. Its constants and kernels have contract tests. No GLM-specific generated region for the entire split. | No separate matched vLLM time. |
-| mHC residual merge, final four-stream mean | Fixed mHC merge. Final mean adds streams left to right in FP32, divides by four and rounds. | No separate matched vLLM time. |
+| Token embedding, four-stream expansion | Embedding lookup and replication. No floating-point reduction on forward. Embedding weight gradients accumulate repeated IDs in packed order. | No separate matched vLLM 0.33 time. |
+| mHC attention/FFN split, projection, sum of squares, Sinkhorn gates and collapse | Shared four-stream mHC implementation with a fixed 32-slice adjacent tree. Its constants and kernels have contract tests. No GLM-specific generated region for the entire split. | No separate matched vLLM 0.33 time. |
+| mHC residual merge, final four-stream mean | Fixed mHC merge. Final mean adds streams left to right in FP32, divides by four and rounds. | No separate matched vLLM 0.33 time. |
 | Attention-input, FFN-input and final RMSNorm; sparse low-rank Q/KV RMSNorm | SM100 norm forward schedule uses rule 3 within the declared width, with per-reducer lanes. Check the runtime's norm binding and cast placement for the chosen site. | H=4096 norm variants have timings against other IsoExec variants. A stock vLLM timing at the same cast boundary is missing. |
 | Dense FFN gate/up/down, sparse Q-A/Q-B/KV-A/O projections, routed and shared expert gate/up/down | Block-FP8 UE8M0, rule 3 over K with 128-element scale blocks. Divisible dense down and sparse O have one segment per maximal shard at TP8, two per TP4 rank merged in an FP32 tree. Other unsharded K reductions get one segment. The compiled kernel receives the generated segment count. Dense/expert up share a shape with gate; the ledger labels the weight actually measured. | Eight projection sites at five M values vs vLLM DeepGEMM. Four further series measure local shards of two sites at TP4/TP8. Shared-expert and duplicate-shape sites lack independent timings. |
 | Input activation FP8 quantization, block exponents, clamped SwiGLU, output casts | Declared block grouping, saturation and rounding. SwiGLU is pointwise. FP8 dense/expert forwards compose these around the projection. | Included where specified in the MoE row. GEMM-only projection rows exclude quantization. |
@@ -64,3 +70,26 @@ Sparse attention block medians below include query absorption, attention and out
 The default KDA implementation's historical H64/B256 engine decode is 390.7 µs vs 402.8 µs in FLA 0.4.2. That comparison uses a different provider and degree from stock vLLM's four-node TP8 path. For the generated selector, 26,958,349 battery comparisons reported zero errors under the respective bitwise or tolerance checks. The four-layer end-to-end IsoExec run separately verified 0/512 sampled logprob mismatches on each of three steps. The performance and correctness denominators describe different experiments.
 
 The raw measurement files for these tables were `glm53-kernel/run/paper_timing_bc37ceae.json`, `glm53-kernel/run/paper_timing_shard.json` and `glm53-attn/logs/bench_{ours,native}1.json` in the experiment archive. The CSV carries the originating commit or file for each number. Before reporting four-node production kernel speed, match the actual vLLM backend, precision, local head/expert counts, batch size, sequence shape, warm-up and timed work. Per-stage medians need not add to the fused time.
+
+
+## Earlier whole-model vLLM decode profile
+
+This separate B200 experiment ran GLM-5.3-Flash with vLLM **0.30.0**, TP4/EP4, 1024-token prompts and steady graph decode. It predates this branch and its policy. The corrected v2 parser measures first GPU kernel of one decode iteration to first kernel of the next, averaged over the four ranks. Category times are exclusive GPU milliseconds per entire model iteration. They identify historical costs; multiple fused sites can share a category. The individual older parsed.json summaries used GPU annotation fragments and cannot supply a reliable one-to-one kernel latency.
+
+| Category | Native B64 ms | IsoExec B64 ms | Native B512 ms | IsoExec B512 ms |
+|---|---:|---:|---:|---:|
+| MoE dispatch / combine / EP comm | 0.149 | 1.823 | 0.222 | 3.192 |
+| GPU idle (period - busy) | 0.127 | 1.772 | 0.201 | 2.800 |
+| KDA recurrent / conv (GLM) | 0.958 | 1.474 | 7.116 | 9.029 |
+| MoE routing / gate | 0.180 | 0.641 | 0.404 | 1.056 |
+| MoE expert GEMM | 4.972 | 5.341 | 9.019 | 9.716 |
+| other (memcpy/memset/unmapped) | 0.105 | 0.345 | 0.186 | 0.774 |
+| TP reductions (AR/RS/AG, detreduce) | 1.065 | 1.281 | 2.366 | 3.596 |
+| DSA indexer + top-k | 0.038 | 0.232 | 0.042 | 0.340 |
+| sampling / logits | 0.037 | 0.038 | 0.154 | 0.139 |
+| attention / DSA sparse attn (+KV-cache ops) | 0.683 | 0.576 | 1.529 | 2.587 |
+| dense GEMM (qkv/o/shared/lm_head) | 2.326 | 1.764 | 3.719 | 2.865 |
+| norms / rope / act / quant / elementwise | 2.840 | 1.441 | 5.554 | 3.579 |
+| **Profiled decode period** | **13.510** | **16.715** | **30.471** | **39.644** |
+
+Unprofiled native/IsoExec periods were 13.429/16.454 ms at B64 and 30.152/39.128 ms at B512. Source: experiment archive `isoexec-bench/PROFILE.md`, corrected GLM/vLLM rows from `run-1793121655p`.
