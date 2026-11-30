@@ -30,6 +30,7 @@ import argparse
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,7 +198,9 @@ def main():
                     error = float((train[0][2].cuda().double() - rw1.grad.double()).norm() / rw1.grad.double().norm())
                     row["train_router_grad_rel_vs_ep1"] = error
                     row["train_router_grad_equal_on_all_ranks"] = all(torch.equal(p[2], train[0][2]) for p in train)
-                    if error > 1e-2 or not row["train_router_grad_equal_on_all_ranks"]:
+                    if not row["train_router_grad_equal_on_all_ranks"]:
+                        raise AssertionError("router gradients differ across ranks")
+                    if not math.isfinite(error) or error > 1e-2:
                         raise AssertionError("router gradient differs")
                     del gate_up, down
             del local

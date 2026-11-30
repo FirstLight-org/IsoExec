@@ -28,7 +28,7 @@ from . import ue8m0 as single
 
 def contiguous_map(experts, size, shared="home"):
     """Consecutive global expert ids per rank, as even as the counts allow (rank r owns
-    ``[floor(r E / size), floor((r + 1) E / size))``); the counts need not divide."""
+    ``[ceil(r E / size), ceil((r + 1) E / size))``); the counts need not divide."""
     return epf.ExpertMap([e * size // experts for e in range(experts)] + [-1 if shared == "home" else int(shared)],
                          size)
 

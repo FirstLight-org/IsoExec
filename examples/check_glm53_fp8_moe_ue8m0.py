@@ -23,6 +23,7 @@ import argparse
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -122,8 +123,9 @@ def main():
             dist.all_gather_object(parts, y.cpu())
             nccl[label] = torch.cat(parts)
             del local
-        note(rank, "NCCL EP=4 done")
-        # training hook over NCCL (EP = 4, contiguous placement): masters = the forward's dequantized operands
+        if distributed:
+            note(rank, f"NCCL EP={world} done")
+        # Training over NCCL with contiguous placement and the forward's dequantized operands as masters.
         train = None
         if distributed:
             emap = ep.contiguous_map(E, world)
@@ -204,7 +206,9 @@ def main():
                 r_err = float((train[0][2].cuda().double() - rw1.grad.double()).norm() / rw1.grad.double().norm())
                 report["nccl_epN_train_router_grad_rel_vs_ep1"] = r_err
                 report["nccl_epN_train_router_grad_equal_on_all_ranks"] = all(torch.equal(p[2], train[0][2]) for p in train)
-                if r_err > 1e-2:
+                if not report["nccl_epN_train_router_grad_equal_on_all_ranks"]:
+                    raise AssertionError("router gradients differ across ranks")
+                if not math.isfinite(r_err) or r_err > 1e-2:
                     raise AssertionError("router gradient differs from single rank")
                 del gate_up, down
             # logical ranks multiplexed on this GPU
