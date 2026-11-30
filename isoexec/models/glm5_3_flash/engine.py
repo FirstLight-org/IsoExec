@@ -1,6 +1,13 @@
 """vLLM engine binding of the GLM-5.3 layers: cache layers registered with vLLM, the per-step call and the private pools.
 
-What vLLM owns: the blocks. Every layer registers cache layers in vLLM's forward context, so vLLM sizes the pool,
+With automatic prefix caching, every layer instead registers a 64-token MLAAttentionSpec with identical
+page width, large enough for the local KDA record and convolution windows. A KDA layer aliases its
+assigned vLLM storage directly. Sparse caches retain their buffers indexed by the same block ids.
+Completed pages are immutable. A continuation transfers its preceding page's KDA state before the
+next page's first token. Under PIECEWISE, embedding and final normalization are captured, while
+decoder layers read the current request composition in eager breaks.
+
+Without automatic prefix caching, vLLM owns the blocks. Every layer registers cache layers in vLLM's forward context, so vLLM sizes the pool,
 allocates and frees block ids per request, builds block tables and per-step metadata, and preempts:
 
 * ``{layer}.sparse.cache`` (sparse layers): ``MLAAttentionSpec`` of ``BLOCK_SIZE = 64`` tokens per block (the page of
@@ -151,7 +158,7 @@ def backends():
 
 def cache_layer_classes():
     """``(SparseCacheLayer, KdaStateLayer)``: the vLLM cache-holding layers of this binding."""
-    if _CLASSES:
+    if "sparse" in _CLASSES:
         return _CLASSES["sparse"], _CLASSES["kda"]
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
@@ -253,7 +260,15 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
         raise ValueError("speculative decoding is not served by the GLM-5.3 layers")
     sparse_cls, kda_cls = cache_layer_classes()
     comp = vllm_config.compilation_config
-    if layer.is_kda:
+    paged = bool(getattr(cc, "enable_prefix_caching", False))
+    if paged:
+        # All cache layers use the same scheduler group and block ids. Size the
+        # physical pages for the largest record, including its convolution carry.
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        width = max(record_bytes(layer.geom, layer.deployment.latent_cache),
+                    -(-kda_state_bytes(layer.geom, tp) // BLOCK_SIZE))
+        cache = sparse_cls(f"{layer_prefix}.{'kda.state' if layer.is_kda else 'sparse.cache'}", width, cc, comp)
+    elif layer.is_kda:
         tp = 1 if layer.placement is None else layer.placement.tp.size
         cache = kda_cls(f"{layer_prefix}.kda.state", kda_state_bytes(layer.geom, tp),
                         record_bytes(layer.geom, layer.deployment.latent_cache), cc, comp)
@@ -273,7 +288,7 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
             if not graphs.chains_for_vllm():
                 raise ValueError(f"{layer_prefix}: decode graphs at EP > 1 need vLLM's Model Runner V2")
     return LayerState(cache, layer.is_kda, vllm_config.model_config.max_model_len, cc.block_size,
-                      extra={"context": comp.static_forward_context})
+                      extra={"context": comp.static_forward_context, "paged": paged})
 
 
 def graphs_enabled(vllm_config) -> bool:
@@ -344,9 +359,12 @@ class Step:
         self.block_table = None
         if sparse is not None:
             self.block_table = metadata[sparse.layer.prefix].block_table[:r].to(torch.int32).contiguous()
+        self.kda_table = None
+        self.page_rounds = None
         self.ring_block = None
         if ring is not None:
-            self.ring_block = metadata[ring.layer.prefix].block_table[:r, 0].to(torch.int32).contiguous()
+            self.kda_table = metadata[ring.layer.prefix].block_table[:r].to(torch.int32)
+            self.ring_block = self.kda_table[:, 0].contiguous()
 
 
 _TRACED: list = []
@@ -380,7 +398,8 @@ STEPS: dict = {"eager": 0, "graph_warmup": 0, "graph_capture": 0, "capture_sizes
 
 def _pool(layer, state: LayerState, device):
     blocks = state.layer.kv_cache.shape[0]
-    if state.pool is not None and state.extra.get("pool_blocks") != blocks:
+    cache_id = (blocks, state.layer.kv_cache.data_ptr())
+    if state.pool is not None and state.extra.get("pool_id") != cache_id:
         state.pool = None                    # vLLM bound another cache (its profiling pool, then the real one)
     if state.pool is None:
         if not blocks:
@@ -388,8 +407,12 @@ def _pool(layer, state: LayerState, device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(f"{state.layer.prefix}: the pools are allocated by the eager warm-up, not in a capture")
         body = layer.body()
-        state.pool = body.attn.allocate(blocks, device)
-        state.extra["pool_blocks"] = blocks
+        if state.kda and state.extra.get("paged"):
+            from .prefix import bind_pages
+            state.pool = bind_pages(state.layer.kv_cache, body.attn.heads)
+        else:
+            state.pool = body.attn.allocate(blocks, device)
+        state.extra["pool_id"] = cache_id
     return state.pool
 
 
@@ -419,7 +442,8 @@ def layer_step(layer, x, seq):
                   f"{len(STEPS['capture_sizes'])} sizes so far)", flush=True)
     if layer.is_kda:
         call = EngineCall(req=step.req, pos=step.pos, cu=step.cu, slots=step.ring_block, has_prev=step.has_prev,
-                          pool_from=None, block_tables=None, decode=step.graph,
+                          pool_from=None, block_tables=None, paged_step=step if state.extra.get("paged") else None,
+                          decode=step.graph,
                           null_slot=NULL_BLOCK if step.graph else -1, valid=step.valid)
     else:
         call = EngineCall(req=step.req, pos=step.pos, cu=step.cu, slots=step.slots_index, has_prev=step.has_prev,

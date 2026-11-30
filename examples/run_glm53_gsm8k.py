@@ -48,6 +48,16 @@ def main():
                          f"this run was given {args.gpus}")
     digest = gcfg.program_identity(geometry, deployment)["digest"]
     cudagraph_mode = "FULL_DECODE_ONLY" if deployment.cuda_graphs else "NONE"
+    compilation = {"mode": 0, "cudagraph_mode": cudagraph_mode}
+    if deployment.piecewise_graphs:
+        if not deployment.cuda_graphs:
+            raise SystemExit("piecewise_graphs requires cuda_graphs")
+        cudagraph_mode = "FULL_AND_PIECEWISE"
+        budget = deployment.max_num_batched_tokens
+        sizes = {1 << i for i in range(budget.bit_length())}
+        sizes.add(budget)
+        compilation.update(cudagraph_mode=cudagraph_mode, cudagraph_capture_sizes=sorted(sizes))
+        os.environ.update(VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1")
     print(f"[GLM53] deployment {deployment.name}: {deployment.nodes} x {deployment.gpus_per_node} GPUs; engine "
           f"{engine.count} x (tp {engine.tp}, ep {engine.ep}, dp {engine.dp}); trainer tp {trainer.tp}, ep {trainer.ep}, "
           f"etp {trainer.etp}, dp {trainer.dp}, sp {trainer.sequence_parallel}; engine cudagraph_mode {cudagraph_mode}; "
@@ -60,8 +70,8 @@ def main():
           else "routed experts trained (the recipe's set)") + "; engines hold no FP8 master (operands only)", flush=True)
     worker_env = {"ISOEXEC_GLM53_DEPLOYMENT": deployment_path, "ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS": freeze}
     for name in ("ISOEXEC_GLM53_PROFILE", "ISOEXEC_GLM53_OPERAND_DIGEST", "ISOEXEC_PREBUILT_DIR", "ISOEXEC_PREBUILT_ONLY",
-                 "OMP_NUM_THREADS",
-                 "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+                 "GLM_VLLM_EVENTS", "OMP_NUM_THREADS",
+                 "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VLLM_USE_V2_MODEL_RUNNER", "VLLM_USE_BREAKABLE_CUDAGRAPH"):
         if name in os.environ:
             worker_env[name] = os.environ[name]
     config = {
@@ -122,13 +132,13 @@ def main():
         "generator.inference_engine.expert_parallel_size": 1,
         "generator.inference_engine.gpu_memory_utilization": 0.6,
         "generator.inference_engine.weight_sync_backend": "nccl",
-        "generator.inference_engine.enable_prefix_caching": False,
+        "generator.inference_engine.enable_prefix_caching": deployment.prefix_caching,
         "generator.inference_engine.enforce_eager": not deployment.cuda_graphs,
         "generator.inference_engine.max_num_batched_tokens": deployment.max_num_batched_tokens,
         "generator.inference_engine.engine_init_kwargs": {
             "max_model_len": 2048, "max_num_seqs": deployment.max_num_seqs,     # the declaration's seats
             "enable_expert_parallel": engine.ep > 1, "enable_chunked_prefill": deployment.chunked_prefill,
-            "compilation_config": {"mode": 0, "cudagraph_mode": cudagraph_mode},
+            "compilation_config": compilation,
         },
         "generator.batched": True,
         "generator.max_turns": 1,

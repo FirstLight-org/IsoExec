@@ -204,6 +204,7 @@ class Deployment:
     prefix_caching: bool = True
     chunked_prefill: bool = True
     cuda_graphs: bool = True
+    piecewise_graphs: bool = False
     max_num_batched_tokens: int = 8192   #: engine: tokens of one step (the prefill chunk)
     max_num_seqs: int = 512              #: engine: seats (rows of a decode step; the recipe's 512)
     trainer_max_tokens: int = 8192       #: trainer: tokens of one microbatch (the rows of one launch)

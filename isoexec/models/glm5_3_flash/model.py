@@ -96,6 +96,7 @@ class EngineCall:
     decode: bool = False
     null_slot: int = -1
     valid: torch.Tensor | None = None
+    paged_step: object | None = None
 
 
 @dataclass

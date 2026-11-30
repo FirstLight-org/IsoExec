@@ -434,15 +434,13 @@ class GlmEmbed(_Member, Component):
         self.weight.requires_grad_(placement.side == "trainer")
 
     def forward(self, input_ids, seq=None):
-        from . import engine as glm_engine
         from .layers import embed
 
-        def impl(ids):
-            if not profile.ON:
-                return embed(self.weight, ids.reshape(-1).to(self.weight.device), self.geom.hc_mult)
-            with profile.scope(self.placement, None, "embedding"):
-                return embed(self.weight, ids.reshape(-1).to(self.weight.device), self.geom.hc_mult)
-        return glm_engine.run(self, impl, (input_ids,))
+        ids = input_ids.reshape(-1).to(self.weight.device)
+        if not profile.ON:
+            return embed(self.weight, ids, self.geom.hc_mult)
+        with profile.scope(self.placement, None, "embedding"):
+            return embed(self.weight, ids, self.geom.hc_mult)
 
     def abstract_output(self, input_ids, seq=None):
         g = self.geom
@@ -794,15 +792,12 @@ class GlmFinal(_Member, Component):
         self.weight.requires_grad_(placement.side == "trainer")
 
     def forward(self, x):
-        from . import engine as glm_engine
         from .layers import hyperhead, rms
 
-        def impl(streams):
-            if not profile.ON:
-                return rms(hyperhead(streams), self.weight, self.geom.rms_norm_eps)
-            with profile.scope(self.placement, None, "final"):
-                return rms(hyperhead(streams), self.weight, self.geom.rms_norm_eps)
-        return glm_engine.run(self, impl, (x,))
+        if not profile.ON:
+            return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
+        with profile.scope(self.placement, None, "final"):
+            return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
 
     def abstract_output(self, x):
         return torch.empty((x.shape[0], x.shape[-1]), dtype=torch.bfloat16, device=x.device)
@@ -842,6 +837,12 @@ class Glm5NextForConditionalGeneration(_Member, nn.Module):
         return self.head(self.norm(x))
 
     # ---- engine (vLLM)
+    @staticmethod
+    def engine_prefix_cache_key():
+        # Every state at a 64-token boundary is causal. The shared model-owned
+        # block-key hook also includes the version of the weights in the hash.
+        return lambda prompt_len, start, end: None
+
     @staticmethod
     def engine_settings() -> dict:
         from . import engine as glm_engine

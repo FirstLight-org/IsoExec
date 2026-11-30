@@ -440,7 +440,11 @@ class GlmBlock:
         decode = bool(call.decode)
 
         def attn(x):
-            if self.kda:
+            if self.kda and call.paged_step is not None:
+                from .engine import BLOCK_SIZE
+                from .prefix import attention
+                out = attention(self.attn, state, x, call.paged_step, BLOCK_SIZE)
+            elif self.kda:
                 out = self.attn.engine_step(state, x, call.cu, call.slots, call.has_prev,
                                             decode=True if decode else None, null_slot=call.null_slot)
             else:
