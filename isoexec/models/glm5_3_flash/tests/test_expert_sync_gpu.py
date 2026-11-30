@@ -32,7 +32,7 @@ from isoexec.core.arch import live_device_arch
 
 SLICE = Path(os.environ["ISOEXEC_GLM53_SLICE"]) if os.environ.get("ISOEXEC_GLM53_SLICE") else None
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or live_device_arch() != "sm100" or SLICE is None or not SLICE.is_dir(),
-                                reason="needs an SM100 GPU and the GLM-5.3 slice checkpoint")
+                                reason="needs an SM100 GPU and the GLM-5.3-Flash slice checkpoint")
 
 from isoexec.compiler.realization.tp import shard_parameter_shapes, slice_weight  # noqa: E402
 from isoexec.compiler.realization.weights import load_weights  # noqa: E402

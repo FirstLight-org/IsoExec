@@ -1,4 +1,4 @@
-"""Projection and MoE bindings for the GLM-5.3 model (
+"""Projection and MoE bindings for the GLM-5.3-Flash model (
 ``ops/mm/glm_fp8_sm100``, ``ops/moe/glm_checkpoint_sm100``). The model path calls only what is declared here.
 
     Projections.linear(x, weight, tp=None)        ``F.linear`` without a bias over the last axis

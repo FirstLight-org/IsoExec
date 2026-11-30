@@ -14,9 +14,10 @@ digests depend on the shared declaration, including the latent-cache format and 
 | --- | --- | --- |
 | `slice_1gpu.json` | TP 1, EP 1 | TP 1, EP 1 |
 | `slice_4gpu.json` | TP 4, EP 4 | TP 2, EP 4, DP 2 |
+| `node4x8_gsm8k.json` | One TP 8, EP 8 engine per node | TP 4, EP 32, DP 8 |
 | `node8x8.json` | One TP 8, EP 8 engine per node | TP 4, EP 64, DP 16 |
 
-All three use UE8M0-scaled FP8 checkpoint operands and BF16 latent records. CUDA graphs cover uniform
+These placements use UE8M0-scaled FP8 checkpoint operands and BF16 latent records. CUDA graphs cover uniform
 one-token decode batches. Prefill uses the same absorbed attention expression. Within a rank, all MoE
 layers share one exchange graph pool. The memory check includes that pool and counts master weights only
 on trainer ranks. The eight-node placement is a deployment target pending a full cluster run. The GSM8K example
@@ -35,7 +36,7 @@ from the release, preserving each selected tensor's bytes.
 ```bash
 python examples/prepare_glm53_slice.py --source "$RELEASE" --layers 0,1,2,3 --out "$CHECKPOINT"
 DEPLOY=isoexec/models/glm5_3_flash/deploy/slice_4gpu.json
-python examples/run_glm53_gsm8k.py --checkpoint "$CHECKPOINT" --data "$DATA" --deployment "$DEPLOY" --gpus 4 --validate-only
+python examples/run_glm53_flash_gsm8k.py --checkpoint "$CHECKPOINT" --data "$DATA" --deployment "$DEPLOY" --gpus 4 --validate-only
 ```
 
 For the six-layer slice select layers `0,1,2,3,4,7`. The single-GPU six-layer training check freezes
@@ -53,7 +54,7 @@ python -m isoexec.ops.prebuilt verify --dir "$STORE" --load
 export ISOEXEC_PREBUILT_ONLY=1
 python -m isoexec.models.glm5_3_flash.preflight --deployment "$DEPLOY" --checkpoint "$CHECKPOINT" --prebuilt "$STORE" --only
 torchrun --standalone --nproc-per-node=4 -m isoexec.models.glm5_3_flash.preflight --deployment "$DEPLOY" --checkpoint "$CHECKPOINT" --ranks --skip prebuilt
-python examples/run_glm53_gsm8k.py --checkpoint "$CHECKPOINT" --data "$DATA" --deployment "$DEPLOY" --gpus 4
+python examples/run_glm53_flash_gsm8k.py --checkpoint "$CHECKPOINT" --data "$DATA" --deployment "$DEPLOY" --gpus 4
 ```
 
 The launcher accepts SkyRL `key=value` overrides. In particular, adjust the optimizer offload destination,
@@ -75,5 +76,6 @@ disable Ray log deduplication and include every trainer and engine rank. The dia
 TP slices and expert IDs, so differing engine and trainer shard boundaries are comparable.
 
 Gradient rounding can depend on batch or parallel placement. The engine retains separate buffers for model
-state indexed by vLLM block IDs. GLM prefix reuse, sequence parallelism, context parallelism, pipeline parallelism, and the
-native recipe's selective attention and MoE recomputation still require model support. The slice recipe disables prefix caching.
+state indexed by vLLM block IDs. The Flash prefix/piecewise deployments publish immutable recurrent state at cache boundaries. The hosted trainer supports TP and EP. Sequence, context and pipeline parallelism and native selective recomputation fall outside this configuration.
+
+[Full-model four-node instructions](../../../docs/glm53-flash-four-node-gsm8k.md) · [Kernel timings and numerical schedules](../../../docs/glm53-flash-regions.md)

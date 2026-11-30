@@ -1,4 +1,4 @@
-"""CPU contract of the GLM-5.3 model package: the definition both runtimes build, its checkpoint mapping, capture,
+"""CPU contract of the GLM-5.3-Flash model package: the definition both runtimes build, its checkpoint mapping, capture,
 identity and admission. Fixtures: the released ``config.json`` and the four-layer slice's, each with the sorted key list
 of its checkpoint index."""
 import json

@@ -1,4 +1,4 @@
-"""Captured decode steps of the GLM-5.3 engine: a CHAIN of CUDA-graph segments with host breaks between them.
+"""Captured decode steps of the GLM-5.3-Flash engine: a CHAIN of CUDA-graph segments with host breaks between them.
 
 A decode step is one CUDA graph when nothing in it needs the host: TP 1 / EP 1 (the MoE is the grouped,
 host-sync-free ``moe.glm_checkpoint_sm100.ue8m0.moe``), and TP > 1 / EP 1 over NCCL. Two things need the host
@@ -548,7 +548,7 @@ def guard_vllm_capture() -> bool:
 
 
 def chains_for_vllm() -> bool:
-    """Make vLLM's Model Runner V2 capture its FULL graphs as ``Chain``s in THIS process (called by the GLM-5.3
+    """Make vLLM's Model Runner V2 capture its FULL graphs as ``Chain``s in THIS process (called by the GLM-5.3-Flash
     engine binding of a worker whose decode step has host breaks: EP > 1, or the debug switch; a worker process
     serves one model): during ``ModelCudaGraphManager.capture`` the name ``torch.cuda.CUDAGraph`` is ``Chain`` (vLLM
     constructs the graph it hands to ``torch.cuda.graph`` by that name and later calls only ``replay`` on it),

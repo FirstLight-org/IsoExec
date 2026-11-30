@@ -1,4 +1,4 @@
-"""TP > 1 and EP > 1 of the hosted GLM-5.3 layers on the released four-layer slice, LOGICAL RANKS MULTIPLEXED ON ONE CARD
+"""TP > 1 and EP > 1 of the hosted GLM-5.3-Flash layers on the released four-layer slice, LOGICAL RANKS MULTIPLEXED ON ONE CARD
 (``parallel.Multiplex``: one thread per rank, the multiplexed realization of the TP / EP transports; NCCL refuses
 several ranks on one physical GPU, so the NCCL realization is not exercised here).
 
@@ -32,7 +32,7 @@ from isoexec.core.arch import live_device_arch
 
 SLICE = Path(os.environ["ISOEXEC_GLM53_SLICE"]) if os.environ.get("ISOEXEC_GLM53_SLICE") else None
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or live_device_arch() != "sm100" or SLICE is None or not SLICE.is_dir(),
-                                reason="needs an SM100 device and the four-layer GLM-5.3 FP8 slice")
+                                reason="needs an SM100 device and the four-layer GLM-5.3-Flash FP8 slice")
 
 from isoexec.compiler.realization.tp import shard_parameter_shapes, slice_weight  # noqa: E402
 from isoexec.compiler.realization.weights import load_weights  # noqa: E402

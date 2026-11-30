@@ -1,4 +1,4 @@
-"""vLLM engine binding of the GLM-5.3 layers: cache layers registered with vLLM, the per-step call and the private pools.
+"""vLLM engine binding of the GLM-5.3-Flash layers: cache layers registered with vLLM, the per-step call and the private pools.
 
 With automatic prefix caching, every layer instead registers a 64-token MLAAttentionSpec with identical
 page width, large enough for the local KDA record and convolution windows. A KDA layer aliases its
@@ -124,7 +124,7 @@ def backends():
 
         @staticmethod
         def get_impl_cls():
-            raise RuntimeError("GLM-5.3 cache layers run no attention kernel of a vLLM backend")
+            raise RuntimeError("GLM-5.3-Flash cache layers run no attention kernel of a vLLM backend")
 
         @staticmethod
         def get_builder_cls():
@@ -177,7 +177,7 @@ def cache_layer_classes():
             self.kv_cache = kv_cache
 
         def forward(self):
-            raise RuntimeError("a GLM-5.3 cache layer holds block accounting only")
+            raise RuntimeError("a GLM-5.3-Flash cache layer holds block accounting only")
 
     class SparseCacheLayer(_Layer):
         """Token-paged blocks of one sparse layer."""
@@ -252,12 +252,12 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
 
     cc = vllm_config.cache_config
     if cc.block_size != BLOCK_SIZE or BLOCK_SIZE != PAGE:
-        raise ValueError(f"GLM-5.3 engine caches need block_size {BLOCK_SIZE} (engine_settings), got {cc.block_size}")
+        raise ValueError(f"GLM-5.3-Flash engine caches need block_size {BLOCK_SIZE} (engine_settings), got {cc.block_size}")
     pc = vllm_config.parallel_config
     if any(getattr(pc, key, 1) != 1 for key in ("prefill_context_parallel_size", "decode_context_parallel_size")):
-        raise ValueError("GLM-5.3 layers read the whole request context: engine context parallelism is refused")
+        raise ValueError("GLM-5.3-Flash layers read the whole request context: engine context parallelism is refused")
     if vllm_config.speculative_config is not None:
-        raise ValueError("speculative decoding is not served by the GLM-5.3 layers")
+        raise ValueError("speculative decoding is not served by the GLM-5.3-Flash layers")
     sparse_cls, kda_cls = cache_layer_classes()
     comp = vllm_config.compilation_config
     paged = bool(getattr(cc, "enable_prefix_caching", False))
@@ -335,7 +335,7 @@ class Step:
         self.valid = None
         if self.graph:
             if md.max_query_len != 1 or r != tokens:
-                raise RuntimeError(f"GLM-5.3 layers capture uniform one-token decode batches only (got {r} requests, "
+                raise RuntimeError(f"GLM-5.3-Flash layers capture uniform one-token decode batches only (got {r} requests, "
                                    f"{tokens} rows, max query length {md.max_query_len})")
             # vLLM pads a replay to the capture size: query_start_loc[requests:] = the scheduled row count, the
             # padding rows' block-table rows are zero (its null block), their positions are stale
@@ -381,7 +381,7 @@ def _step(state: LayerState, seq) -> Step | None:
     if metadata is None:
         return None
     if not isinstance(metadata, dict) or seq is None:
-        raise RuntimeError("GLM-5.3 layers need vLLM's per-layer attention metadata and the step positions")
+        raise RuntimeError("GLM-5.3-Flash layers need vLLM's per-layer attention metadata and the step positions")
     step = _CURRENT["step"]
     if step is None or step.key is not metadata:
         states = _STATES[id(state.extra["context"])]

@@ -1,0 +1,111 @@
+op,timed_scope,shape,baseline,isoexec_us,baseline_us,baseline_over_isoexec,source
+0.mlp.gate_proj,GEMM only; unsharded benchmark,M=64 N=12288 K=4096 segments=1,vLLM DeepGEMM FP8,21.84,24.67,1.13,bc37ceae
+0.mlp.gate_proj,GEMM only; unsharded benchmark,M=128 N=12288 K=4096 segments=1,vLLM DeepGEMM FP8,25.2,28.03,1.112,bc37ceae
+0.mlp.gate_proj,GEMM only; unsharded benchmark,M=256 N=12288 K=4096 segments=1,vLLM DeepGEMM FP8,33.63,36.93,1.098,bc37ceae
+0.mlp.gate_proj,GEMM only; unsharded benchmark,M=512 N=12288 K=4096 segments=1,vLLM DeepGEMM FP8,34.78,37.54,1.079,bc37ceae
+0.mlp.gate_proj,GEMM only; unsharded benchmark,M=8192 N=12288 K=4096 segments=1,vLLM DeepGEMM FP8,279.58,295.07,1.055,bc37ceae
+0.mlp.down_proj,GEMM only; unsharded benchmark,M=64 N=4096 K=12288 segments=4,vLLM DeepGEMM FP8,34.03,35.04,1.03,bc37ceae
+0.mlp.down_proj,GEMM only; unsharded benchmark,M=128 N=4096 K=12288 segments=4,vLLM DeepGEMM FP8,35.2,36.11,1.026,bc37ceae
+0.mlp.down_proj,GEMM only; unsharded benchmark,M=256 N=4096 K=12288 segments=4,vLLM DeepGEMM FP8,35.14,36.75,1.046,bc37ceae
+0.mlp.down_proj,GEMM only; unsharded benchmark,M=512 N=4096 K=12288 segments=4,vLLM DeepGEMM FP8,42.77,46.9,1.097,bc37ceae
+0.mlp.down_proj,GEMM only; unsharded benchmark,M=8192 N=4096 K=12288 segments=4,vLLM DeepGEMM FP8,298.5,273.68,0.917,bc37ceae
+3.mlp.experts.0.gate_proj,GEMM only; unsharded benchmark,M=64 N=2048 K=4096 segments=1,vLLM DeepGEMM FP8,31.12,34.88,1.121,bc37ceae
+3.mlp.experts.0.gate_proj,GEMM only; unsharded benchmark,M=128 N=2048 K=4096 segments=1,vLLM DeepGEMM FP8,26.58,32.69,1.23,bc37ceae
+3.mlp.experts.0.gate_proj,GEMM only; unsharded benchmark,M=256 N=2048 K=4096 segments=1,vLLM DeepGEMM FP8,23.1,27.36,1.184,bc37ceae
+3.mlp.experts.0.gate_proj,GEMM only; unsharded benchmark,M=512 N=2048 K=4096 segments=1,vLLM DeepGEMM FP8,22.19,24.69,1.113,bc37ceae
+3.mlp.experts.0.gate_proj,GEMM only; unsharded benchmark,M=8192 N=2048 K=4096 segments=1,vLLM DeepGEMM FP8,60.62,63.49,1.047,bc37ceae
+3.mlp.experts.0.down_proj,GEMM only; unsharded benchmark,M=64 N=4096 K=2048 segments=1,vLLM DeepGEMM FP8,19.71,21.98,1.115,bc37ceae
+3.mlp.experts.0.down_proj,GEMM only; unsharded benchmark,M=128 N=4096 K=2048 segments=1,vLLM DeepGEMM FP8,25.02,26.9,1.075,bc37ceae
+3.mlp.experts.0.down_proj,GEMM only; unsharded benchmark,M=256 N=4096 K=2048 segments=1,vLLM DeepGEMM FP8,24.53,30.26,1.234,bc37ceae
+3.mlp.experts.0.down_proj,GEMM only; unsharded benchmark,M=512 N=4096 K=2048 segments=1,vLLM DeepGEMM FP8,21.98,23.44,1.066,bc37ceae
+3.mlp.experts.0.down_proj,GEMM only; unsharded benchmark,M=8192 N=4096 K=2048 segments=1,vLLM DeepGEMM FP8,61.18,62.56,1.023,bc37ceae
+3.self_attn.kv_a_proj_with_mqa,GEMM only; unsharded benchmark,M=64 N=512 K=4096 segments=1,vLLM DeepGEMM FP8,19.74,22.83,1.157,bc37ceae
+3.self_attn.kv_a_proj_with_mqa,GEMM only; unsharded benchmark,M=128 N=512 K=4096 segments=1,vLLM DeepGEMM FP8,19.79,23.28,1.176,bc37ceae
+3.self_attn.kv_a_proj_with_mqa,GEMM only; unsharded benchmark,M=256 N=512 K=4096 segments=1,vLLM DeepGEMM FP8,19.25,23.12,1.201,bc37ceae
+3.self_attn.kv_a_proj_with_mqa,GEMM only; unsharded benchmark,M=512 N=512 K=4096 segments=1,vLLM DeepGEMM FP8,20.69,23.28,1.125,bc37ceae
+3.self_attn.kv_a_proj_with_mqa,GEMM only; unsharded benchmark,M=8192 N=512 K=4096 segments=1,vLLM DeepGEMM FP8,29.89,32.74,1.095,bc37ceae
+3.self_attn.q_a_proj,GEMM only; unsharded benchmark,M=64 N=1536 K=4096 segments=1,vLLM DeepGEMM FP8,20.35,23.12,1.136,bc37ceae
+3.self_attn.q_a_proj,GEMM only; unsharded benchmark,M=128 N=1536 K=4096 segments=1,vLLM DeepGEMM FP8,20.38,23.98,1.177,bc37ceae
+3.self_attn.q_a_proj,GEMM only; unsharded benchmark,M=256 N=1536 K=4096 segments=1,vLLM DeepGEMM FP8,20.98,23.74,1.132,bc37ceae
+3.self_attn.q_a_proj,GEMM only; unsharded benchmark,M=512 N=1536 K=4096 segments=1,vLLM DeepGEMM FP8,21.18,24.18,1.142,bc37ceae
+3.self_attn.q_a_proj,GEMM only; unsharded benchmark,M=8192 N=1536 K=4096 segments=1,vLLM DeepGEMM FP8,49.26,50.51,1.025,bc37ceae
+3.self_attn.q_b_proj,GEMM only; unsharded benchmark,M=64 N=16384 K=1536 segments=1,vLLM DeepGEMM FP8,20.43,22.8,1.116,bc37ceae
+3.self_attn.q_b_proj,GEMM only; unsharded benchmark,M=128 N=16384 K=1536 segments=1,vLLM DeepGEMM FP8,21.6,23.92,1.107,bc37ceae
+3.self_attn.q_b_proj,GEMM only; unsharded benchmark,M=256 N=16384 K=1536 segments=1,vLLM DeepGEMM FP8,28.67,35.78,1.248,bc37ceae
+3.self_attn.q_b_proj,GEMM only; unsharded benchmark,M=512 N=16384 K=1536 segments=1,vLLM DeepGEMM FP8,25.38,29.71,1.171,bc37ceae
+3.self_attn.q_b_proj,GEMM only; unsharded benchmark,M=8192 N=16384 K=1536 segments=1,vLLM DeepGEMM FP8,154.99,157.9,1.019,bc37ceae
+3.self_attn.o_proj,GEMM only; unsharded benchmark,M=64 N=4096 K=16384 segments=4,vLLM DeepGEMM FP8,38.62,36.67,0.95,bc37ceae
+3.self_attn.o_proj,GEMM only; unsharded benchmark,M=128 N=4096 K=16384 segments=4,vLLM DeepGEMM FP8,37.81,36.82,0.974,bc37ceae
+3.self_attn.o_proj,GEMM only; unsharded benchmark,M=256 N=4096 K=16384 segments=4,vLLM DeepGEMM FP8,38.4,36.66,0.955,bc37ceae
+3.self_attn.o_proj,GEMM only; unsharded benchmark,M=512 N=4096 K=16384 segments=4,vLLM DeepGEMM FP8,43.39,44.67,1.029,bc37ceae
+3.self_attn.o_proj,GEMM only; unsharded benchmark,M=8192 N=4096 K=16384 segments=4,vLLM DeepGEMM FP8,404.45,365.82,0.904,bc37ceae
+0.mlp.down_proj,local rank GEMM before TP merge,M=64 N=4096 K_local=1536 TP=8 segments=1,vLLM DeepGEMM FP8,25.01,29.76,1.19,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=128 N=4096 K_local=1536 TP=8 segments=1,vLLM DeepGEMM FP8,25.92,30.56,1.179,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=256 N=4096 K_local=1536 TP=8 segments=1,vLLM DeepGEMM FP8,19.55,23.14,1.184,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=512 N=4096 K_local=1536 TP=8 segments=1,vLLM DeepGEMM FP8,20.69,23.1,1.116,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=8192 N=4096 K_local=1536 TP=8 segments=1,vLLM DeepGEMM FP8,58.91,59.7,1.013,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=64 N=4096 K_local=3072 TP=4 segments=2,vLLM DeepGEMM FP8,20.51,22.16,1.08,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=128 N=4096 K_local=3072 TP=4 segments=2,vLLM DeepGEMM FP8,20.77,21.95,1.057,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=256 N=4096 K_local=3072 TP=4 segments=2,vLLM DeepGEMM FP8,21.52,22.29,1.036,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=512 N=4096 K_local=3072 TP=4 segments=2,vLLM DeepGEMM FP8,22.54,24.29,1.078,d9844c80
+0.mlp.down_proj,local rank GEMM before TP merge,M=8192 N=4096 K_local=3072 TP=4 segments=2,vLLM DeepGEMM FP8,93.22,85.41,0.916,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=64 N=4096 K_local=2048 TP=8 segments=1,vLLM DeepGEMM FP8,18.43,21.06,1.143,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=128 N=4096 K_local=2048 TP=8 segments=1,vLLM DeepGEMM FP8,18.74,21.36,1.14,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=256 N=4096 K_local=2048 TP=8 segments=1,vLLM DeepGEMM FP8,18.53,21.44,1.157,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=512 N=4096 K_local=2048 TP=8 segments=1,vLLM DeepGEMM FP8,21.57,23.87,1.107,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=8192 N=4096 K_local=2048 TP=8 segments=1,vLLM DeepGEMM FP8,66.02,67.9,1.028,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=64 N=4096 K_local=4096 TP=4 segments=2,vLLM DeepGEMM FP8,22.56,23.71,1.051,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=128 N=4096 K_local=4096 TP=4 segments=2,vLLM DeepGEMM FP8,22.53,23.95,1.063,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=256 N=4096 K_local=4096 TP=4 segments=2,vLLM DeepGEMM FP8,22.83,24.1,1.056,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=512 N=4096 K_local=4096 TP=4 segments=2,vLLM DeepGEMM FP8,24.62,26.16,1.063,d9844c80
+3.self_attn.o_proj,local rank GEMM before TP merge,M=8192 N=4096 K_local=4096 TP=4 segments=2,vLLM DeepGEMM FP8,108.62,103.9,0.957,d9844c80
+routed MoE,router and activation quantization included; shared expert omitted,M=64 EP=1 H=4096 E=288,FlashInfer TRTLLM block FP8,989.31,1071.22,1.083,bc37ceae
+routed MoE,router and activation quantization included; shared expert omitted,M=128 EP=1 H=4096 E=288,FlashInfer TRTLLM block FP8,1082.27,1137.23,1.051,bc37ceae
+routed MoE,router and activation quantization included; shared expert omitted,M=256 EP=1 H=4096 E=288,FlashInfer TRTLLM block FP8,1154.75,1262.9,1.094,bc37ceae
+routed MoE,router and activation quantization included; shared expert omitted,M=512 EP=1 H=4096 E=288,FlashInfer TRTLLM block FP8,1241.15,1716.11,1.383,bc37ceae
+routed MoE,router and activation quantization included; shared expert omitted,M=8192 EP=1 H=4096 E=288,FlashInfer TRTLLM block FP8,2860.64,5394.42,1.886,bc37ceae
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,prefill_T1024_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",37.0,42.2,1.1405,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,prefill_T1024_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",349.0,166.4,0.4768,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,prefill_T1024_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",36.1,42.3,1.1717,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,prefill_T1024_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",390.4,233.9,0.5991,bench_ours1 + bench_native1
+native q_cast,separate stage in native,prefill_T1024_fp8 H=64,vLLM sparse MLA query cast,,51.8,,bench_native1
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,prefill_T2048_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",56.3,56.8,1.0089,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,prefill_T2048_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",674.4,330.3,0.4898,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,prefill_T2048_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",52.9,57.6,1.0888,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,prefill_T2048_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",751.6,414.9,0.552,bench_ours1 + bench_native1
+native q_cast,separate stage in native,prefill_T2048_fp8 H=64,vLLM sparse MLA query cast,,89.1,,bench_native1
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,prefill_T4096_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",97.0,90.8,0.9361,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,prefill_T4096_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",1314.3,713.5,0.5429,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,prefill_T4096_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",86.3,91.3,1.0579,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,prefill_T4096_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",1469.2,953.4,0.6489,bench_ours1 + bench_native1
+native q_cast,separate stage in native,prefill_T4096_fp8 H=64,vLLM sparse MLA query cast,,161.8,,bench_native1
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,prefill_T8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",188.1,157.2,0.8357,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,prefill_T8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",2872.8,1495.4,0.5205,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,prefill_T8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",157.9,154.0,0.9753,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,prefill_T8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",2952.9,2047.5,0.6934,bench_ours1 + bench_native1
+native q_cast,separate stage in native,prefill_T8192_fp8 H=64,vLLM sparse MLA query cast,,308.3,,bench_native1
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,prefill_T16384_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",358.3,301.1,0.8404,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,prefill_T16384_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",5611.9,3076.1,0.5481,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,prefill_T16384_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",306.3,287.2,0.9376,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,prefill_T16384_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",5921.1,4644.5,0.7844,bench_ours1 + bench_native1
+native q_cast,separate stage in native,prefill_T16384_fp8 H=64,vLLM sparse MLA query cast,,601.8,,bench_native1
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,decode_B1_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",18.3,27.6,1.5082,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,decode_B1_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",53.4,136.6,2.5581,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,decode_B1_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",17.6,25.6,1.4545,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,decode_B1_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",68.8,150.7,2.1904,bench_ours1 + bench_native1
+native q_cast,separate stage in native,decode_B1_L8192_fp8 H=64,vLLM sparse MLA query cast,,27.4,,bench_native1
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,decode_B64_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",20.7,28.0,1.3527,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,decode_B64_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",83.7,129.7,1.5496,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,decode_B64_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",19.7,22.7,1.1523,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,decode_B64_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",91.3,162.6,1.7809,bench_ours1 + bench_native1
+native q_cast,separate stage in native,decode_B64_L8192_fp8 H=64,vLLM sparse MLA query cast,,26.9,,bench_native1
+absorbed attention q_gemm,FP8 latent benchmark; different record encodings,decode_B256_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, q_bmm",20.1,30.7,1.5274,bench_ours1 + bench_native1
+absorbed attention leaf,FP8 latent benchmark; different record encodings,decode_B256_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, kernel",130.6,151.2,1.1577,bench_ours1 + bench_native1
+absorbed attention out_gemm,FP8 latent benchmark; different record encodings,decode_B256_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, v_up_bmm",18.8,24.7,1.3138,bench_ours1 + bench_native1
+absorbed attention block,FP8 latent benchmark; different record encodings,decode_B256_L8192_fp8 H=64,"vLLM FLASHINFER_MLA_SPARSE path, block",149.7,205.1,1.3701,bench_ours1 + bench_native1
+native q_cast,separate stage in native,decode_B256_L8192_fp8 H=64,vLLM sparse MLA query cast,,29.2,,bench_native1
+pooled selector,IsoExec only,prefill_T1024_selector,,208.1,,,bench_ours1
+pooled selector,IsoExec only,prefill_T2048_selector,,239.3,,,bench_ours1
+pooled selector,IsoExec only,prefill_T4096_selector,,419.3,,,bench_ours1
+pooled selector,IsoExec only,prefill_T8192_selector,,911.7,,,bench_ours1
+pooled selector,IsoExec only,prefill_T16384_selector,,2459.4,,,bench_ours1

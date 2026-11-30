@@ -1,4 +1,4 @@
-"""Per-component time breakdown of the GLM-5.3 model path, behind ``ISOEXEC_GLM53_PROFILE=1``.
+"""Per-component time breakdown of the GLM-5.3-Flash model path, behind ``ISOEXEC_GLM53_PROFILE=1``.
 
 Off (the default): nothing is wrapped and no device synchronisation is added. On: the component functions below are
 wrapped once per process; every boundary synchronises the device, and the exclusive seconds of each component are

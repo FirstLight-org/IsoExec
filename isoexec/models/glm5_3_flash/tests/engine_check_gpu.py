@@ -1,4 +1,4 @@
-"""In-process vLLM engine of the GLM-5.3 slice vs the oracle (not collected by pytest: it builds a whole engine).
+"""In-process vLLM engine of the GLM-5.3-Flash slice vs the oracle (not collected by pytest: it builds a whole engine).
 
     python -m isoexec.models.glm5_3_flash.tests.engine_check_gpu [NONE|FULL_DECODE_ONLY]
     env: BATCHED (max_num_batched_tokens, default 4096; 256 splits the prompts into chunks beside decodes),

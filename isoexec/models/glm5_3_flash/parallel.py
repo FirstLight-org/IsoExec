@@ -1,4 +1,4 @@
-"""TP and EP transports of the hosted GLM-5.3 layers: ONE interface, two realizations each.
+"""TP and EP transports of the hosted GLM-5.3-Flash layers: ONE interface, two realizations each.
 
     TP   ``gather(x)``  every rank's tensor in rank order (bytes; nothing is reduced in transit)
          ``merge(root)`` the K-shard FP32 roots of a row-parallel projection merged in the declared fixed order

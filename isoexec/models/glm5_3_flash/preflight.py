@@ -1,4 +1,4 @@
-"""Preflight of a GLM-5.3 deployment: every check that can fail an expensive run, cheapest first, each with a NAMED
+"""Preflight of a GLM-5.3-Flash deployment: every check that can fail an expensive run, cheapest first, each with a NAMED
 refusal and a bounded wait. Nothing here loads weights onto a GPU or compiles a kernel.
 
     python -m isoexec.models.glm5_3_flash.preflight --deployment D.json --checkpoint CKPT --prebuilt DIR      (one process)
@@ -31,7 +31,7 @@ from pathlib import Path
 
 from . import config as gcfg
 
-#: prebuilt labels the GLM-5.3 path loads (ops/prebuilt.py::EXTENSIONS)
+#: prebuilt labels the GLM-5.3-Flash path loads (ops/prebuilt.py::EXTENSIONS)
 PREBUILT_LABELS = ("glm_kpool_selector", "glm_kpool_abs", "sparse_dualrail", "sparse_bwd", "kda_glm_sm100",
                    "kda_glm_rec_sm100", "kda_slot_reset_sm100", "conv_sm100", "norms_sm100", "mhc_sm100", "mm_sm100",
                    "mmgen_sm100", "router_sm100", "logprobs_sm100", "logprobs_sm100_v2", "detreduce_sm100",

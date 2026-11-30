@@ -1,4 +1,4 @@
-"""Read the ``[GLM53-OPERANDS]`` lines of a GLM-5.3 run (``ISOEXEC_GLM53_OPERAND_DIGEST=1``) and check that after
+"""Read the ``[GLM53-OPERANDS]`` lines of a GLM-5.3-Flash run (``ISOEXEC_GLM53_OPERAND_DIGEST=1``) and check that after
 every weight update the engine's forward reads the trainer's FP8 operand bytes.
 
     python examples/check_glm53_operands.py RUN/skyrl.log

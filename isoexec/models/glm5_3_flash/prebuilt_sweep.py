@@ -1,4 +1,4 @@
-"""The prebuilt kernels a GLM-5.3 deployment needs, DERIVED from its declaration, and the sweep that compiles them.
+"""The prebuilt kernels a GLM-5.3-Flash deployment needs, DERIVED from its declaration, and the sweep that compiles them.
 
     python -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment D.json [--deployment D2.json ...] \
         --config CKPT/config.json --dir STORE            list (CPU) what the declarations need and what STORE lacks

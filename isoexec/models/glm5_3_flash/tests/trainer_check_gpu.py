@@ -1,4 +1,4 @@
-"""The Megatron trainer binding of the GLM-5.3 slice at TP1 / EP1 vs the oracle (not collected by pytest: it builds
+"""The Megatron trainer binding of the GLM-5.3-Flash slice at TP1 / EP1 vs the oracle (not collected by pytest: it builds
 the whole trainer on one GPU).
 
     python -m isoexec.models.glm5_3_flash.tests.trainer_check_gpu

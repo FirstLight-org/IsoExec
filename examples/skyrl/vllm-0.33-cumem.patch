@@ -1,0 +1,66 @@
+--- a/csrc/cumem_allocator.cpp
++++ b/csrc/cumem_allocator.cpp
+@@ -9,0 +10,5 @@
++
++struct CudaAllocation {
++  CUmemGenericAllocationHandle handle;
++  bool released;
++};
+@@ -121 +126 @@
+-                    CUmemGenericAllocationHandle* p_memHandle) {
++                    CudaAllocation* allocation) {
+@@ -154 +159 @@
+-  CUresult ret = (CUresult)cuMemCreate(p_memHandle, size, &prop, 0);
++  CUresult ret = (CUresult)cuMemCreate(&allocation->handle, size, &prop, 0);
+@@ -161 +166 @@
+-      CUDA_CHECK(cuMemCreate(p_memHandle, size, &prop, 0));
++      CUDA_CHECK(cuMemCreate(&allocation->handle, size, &prop, 0));
+@@ -169 +174,2 @@
+-  CUDA_CHECK(cuMemMap(d_mem, size, 0, *p_memHandle, 0));
++  allocation->released = false;
++  CUDA_CHECK(cuMemMap(d_mem, size, 0, allocation->handle, 0));
+@@ -236 +242 @@
+-                       CUmemGenericAllocationHandle* p_memHandle) {
++                       CudaAllocation* allocation) {
+@@ -249,4 +255,5 @@
+-  CUDA_CHECK(cuMemRelease(*p_memHandle));
+-  if (error_code != 0) {
+-    return;
+-  }
++  CUDA_CHECK(cuMemRelease(allocation->handle));
++  if (error_code != 0) {
++    return;
++  }
++  allocation->released = true;
+@@ -373,4 +380,5 @@
+-  // allocate the CUmemGenericAllocationHandle
+-  CUmemGenericAllocationHandle* p_memHandle =
+-      (CUmemGenericAllocationHandle*)malloc(
+-          sizeof(CUmemGenericAllocationHandle));
++  auto* p_memHandle = (CudaAllocation*)malloc(sizeof(CudaAllocation));
++  if (p_memHandle == nullptr) {
++    CUDA_CHECK(cuMemAddressFree(d_mem, alignedSize));
++    return nullptr;
++  }
+@@ -567,3 +575,10 @@
+-  CUmemGenericAllocationHandle* p_memHandle =
+-      (CUmemGenericAllocationHandle*)recv_p_memHandle;
+-  unmap_and_release(device, size, d_mem, p_memHandle);
++  auto* p_memHandle = (CudaAllocation*)recv_p_memHandle;
++  // sleep() can release physical memory while the pool retains its VA.
++  // The callback's size is the aligned size of that reservation.
++  device = recv_device;
++  size = recv_size;
++  if (p_memHandle->released) {
++    ensure_context(device);
++  } else {
++    unmap_and_release(device, size, d_mem, p_memHandle);
++  }
+@@ -635,2 +650 @@
+-  CUmemGenericAllocationHandle* p_memHandle =
+-      (CUmemGenericAllocationHandle*)recv_p_memHandle;
++  auto* p_memHandle = (CudaAllocation*)recv_p_memHandle;
+@@ -756,2 +770 @@
+-  CUmemGenericAllocationHandle* p_memHandle =
+-      (CUmemGenericAllocationHandle*)recv_p_memHandle;
++  auto* p_memHandle = (CudaAllocation*)recv_p_memHandle;

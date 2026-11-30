@@ -28,7 +28,7 @@ from isoexec.core.arch import live_device_arch
 
 XSLICE = Path(os.environ["ISOEXEC_GLM53_XSLICE"]) if os.environ.get("ISOEXEC_GLM53_XSLICE") else None
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or live_device_arch() != "sm100" or XSLICE is None or not XSLICE.is_dir(),
-                                reason="needs an SM100 GPU and the extended GLM-5.3 slice checkpoint")
+                                reason="needs an SM100 GPU and the extended GLM-5.3-Flash slice checkpoint")
 
 from isoexec.models.glm5_3_flash import config as gcfg  # noqa: E402
 from isoexec.models.glm5_3_flash import seams  # noqa: E402

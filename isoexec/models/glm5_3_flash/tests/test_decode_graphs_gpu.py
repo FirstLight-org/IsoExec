@@ -26,7 +26,7 @@ from isoexec.core.arch import live_device_arch
 
 SLICE = Path(os.environ["ISOEXEC_GLM53_SLICE"]) if os.environ.get("ISOEXEC_GLM53_SLICE") else None
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or live_device_arch() != "sm100" or SLICE is None or not SLICE.is_dir(),
-                                reason="needs an SM100 device and the four-layer GLM-5.3 FP8 slice")
+                                reason="needs an SM100 device and the four-layer GLM-5.3-Flash FP8 slice")
 
 from isoexec.models.glm5_3_flash import config as gcfg  # noqa: E402
 from isoexec.models.glm5_3_flash import graphs, seams  # noqa: E402

@@ -33,9 +33,10 @@ compute_capabilities = ["9.0", "10.0"]
 # checkout needs SkyRL's isoexec config field and must carry this same uv.lock. SkyRL main at
 # 9cbb1bc0 (2026-11-20, #2784); its uv.lock is main's from 387bce8d (#2779): vLLM 0.33.0, torch
 # 2.14.0, megatron-core 0.21.0+ed9c2c8c1, Megatron-Bridge 0.8.0+7171584b.
-repository = "https://github.com/skyrl-project/SkyRL.git"
-branch = "main"
-revision = "9cbb1bc09f27746207e1b9278d0b032629665b20"
+# This fork adds the validated IsoExec hooks and disk optimizer fixes to the same lock.
+repository = "https://github.com/zanderjiang/SkyRL.git"
+branch = "integration/isoexec-b200-models"
+revision = "2a736b05d00627d31abec33c288bd5f68bbb32f2"
 lock_sha256 = "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
 # tinker: SkyRL's Tinker API server (examples/run_tinker_tiny.py).
 extras = ["megatron", "tinker"]
