@@ -229,6 +229,14 @@ class Attention(Component):
         }
 
 
+    @property
+    def region_out_features(self) -> int:
+        """The declared output width of this component's column-parallel GEMM region: the sum of the LOGICAL
+        output widths of the projections its ``mm`` site serves (q, k, v and the output gate when there is one), packed or not, on every rank and on trainer
+        and engine alike. It is what the schedule policy's occupancy reads (``ops/mm/mm_sm100/segments.schedule``);
+        a rank's shard and a pack's alias never enter it."""
+        return (self.heads * (2 if self.out_gate is not None else 1) + 2 * self.kv_heads) * self.head_dim
+
     def _place(self, placement: Placement) -> None:
         site = self.require_placed("_place")
         self.set_local_heads(placement.tp.size)
@@ -239,7 +247,7 @@ class Attention(Component):
         self.slots.kv_gather = seams.kv_gather(kv_heads=self.kv_heads)
 
         # Stateless arithmetic, through the family facades. Arch selection happens here.
-        mm = self.bind_op("mm", site=f"{site}.qkv_proj")
+        mm = self.bind_op("mm", site=f"{site}.qkv_proj", facts={"out_features": self.region_out_features})
         self.slots.mm = mm
         # Not a function of tp: the o_proj K-reduction is the placement's leaf plan at every degree.
         self.slots.row_parallel = seams.row_parallel()

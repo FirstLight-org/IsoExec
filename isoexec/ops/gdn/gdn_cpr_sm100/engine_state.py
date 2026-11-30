@@ -9,6 +9,7 @@ import torch
 from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as conv
 from isoexec.ops.gdn.gdn_cpr_sm100 import ops
 from isoexec.ops.gdn.gdn_cpr_sm100._extension import extension
+from isoexec.ops.gdn.shared import record_boundary
 from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_layer
 from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, _dev_idx, cpr_apc_enabled
 from isoexec.ops.gdn.shared.gdn_ops import gdn_kernel_mode, gdn_native_kernels_enabled
@@ -27,7 +28,7 @@ def _say(msg: str) -> None:
 
 
 def refuse_incompatible_flags() -> None:
-    """Require the CPR branch, in-kernel preparation, a private pool, and no APC store."""
+    """Require the CPR branch, in-kernel preparation, a private pool and chunked resume for prefix caching."""
     global _NOTED
     bad: list[str] = []
     mode = gdn_kernel_mode()
@@ -42,16 +43,16 @@ def refuse_incompatible_flags() -> None:
         bad.append("ISOEXEC_GDN_NATIVE_STATE=1: the pool is private (vLLM's mamba pages are a slot-id "
                    "source only); state in vLLM's pages is the recurrent core's, selected by "
                    "ISOEXEC_GDN_KERNEL=recurrent")
-    if cpr_apc_enabled():
-        bad.append("ISOEXEC_GDN_CPR_APC: no boundary-state store is published or adopted by this family, "
-                   "so a prefix-cache hit would resume state this pool never scanned")
+    if cpr_apc_enabled() and not chunked_prefill_enabled():
+        bad.append("ISOEXEC_GDN_CPR_APC requires ISOEXEC_GDN_CHUNKED_PREFILL=1 to resume the adopted boundary")
     if bad:
         raise RuntimeError("[isoexec-gdn] the selected GDN core is ops/gdn/gdn_cpr_sm100, and:\n  - "
                            + "\n  - ".join(bad))
     if not _NOTED:
         _NOTED = True
         _say("engine core = gdn.core:sm100_cpr_v1 (ops/gdn/gdn_cpr_sm100), in-kernel boundary resync; "
-             f"chunked-prefill resume {'ON' if chunked_prefill_enabled() else 'OFF (ISOEXEC_GDN_CHUNKED_PREFILL=0)'}")
+             f"chunked-prefill resume {'ON' if chunked_prefill_enabled() else 'OFF (ISOEXEC_GDN_CHUNKED_PREFILL=0)'}; "
+             f"prefix-cache boundary store {'ON' if cpr_apc_enabled() else 'OFF'}")
 
 
 def build_cpr_sm100_gdn(*, max_num_seqs: int, chunk_size: int, **kw) -> CprSm100GDN:
@@ -219,3 +220,23 @@ def _decode_rows(slots, pools):
     extension().decode_rows(slots, [p.slot2row for p in pools], rows, lanes, [p._clock for p in pools],
                             [p.last_used for p in pools])
     return list(zip(rows, lanes))
+
+
+def boundary_bytes() -> int:
+    """At a chunk boundary the SM100 record contains FP32 S and its swizzled BF16 operand image SH."""
+    layout = ops.record_layout()
+    if (layout["S"], layout["sh"], layout["kb"]) != (0, 4 * ops.D ** 2, 6 * ops.D ** 2):
+        raise RuntimeError("[isoexec-gdn] the SM100 record no longer starts with its FP32 S and BF16 SH planes")
+    return int(layout["kb"])
+
+
+def capture_boundaries(layers, rows, positions):
+    return record_boundary.capture(layers, rows, positions, boundary_bytes=boundary_bytes, chunk_size=ops.C)
+
+
+def install_boundaries(layers, rows, positions, checkpoints):
+    return record_boundary.install(layers, rows, positions, checkpoints, boundary_bytes=boundary_bytes, chunk_size=ops.C)
+
+
+CprSm100GDN.capture_boundaries = staticmethod(capture_boundaries)
+CprSm100GDN.install_boundaries = staticmethod(install_boundaries)

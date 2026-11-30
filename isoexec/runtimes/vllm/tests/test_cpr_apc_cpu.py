@@ -308,3 +308,99 @@ def test_worker_retires_its_store_when_the_scheduler_resets_the_prefix_cache(mon
     assert not reader.holds(key, new_epoch)
     cpr_apc.track_requests(SimpleNamespace(scheduled_new_reqs=(), finished_req_ids=("a",), preempted_req_ids=()))
     assert "a" not in cpr_apc.REQUEST_TOKENS
+
+
+def test_sm100_hit_republishes_after_row_reuse_and_expires_on_weight_epoch(monkeypatch):
+    from isoexec.ops.gdn.gdn_cpr_sm100 import engine_state as sm100
+
+    # Scaled record with each section offset in the same order as the SM100 extension.
+    monkeypatch.setattr(sm100.ops, "D", 2)
+    monkeypatch.setattr(sm100.ops, "record_layout", lambda: {**LAYOUT, "S": 0, "sh": 16})
+
+    class Pool(_Pool):
+        capture_boundaries = staticmethod(sm100.capture_boundaries)
+        install_boundaries = staticmethod(sm100.install_boundaries)
+
+        def __init__(self):
+            super().__init__()
+            self.records = sm100.ops.CprState(self.ssm_state)
+
+    layers = [Pool(), Pool()]
+    w = _worker()
+    w.store.budget = 120  # exactly one two-layer checkpoint
+    reader = cpr_apc.IndexReader("w-dp0", 1)
+    tokens = list(range(200))
+    for req in ("a", "b", "c"):
+        w.tokens[req] = np.array(tokens)
+    for index, layer in enumerate(layers):
+        row, = layer._assign_many([1])
+        layer.ssm_state[row].fill_(index + 1)
+        layer.conv_state[row].fill_(index + 4)
+    a = cs.cpr_apc_key(tokens, 64)
+    b = cs.cpr_apc_key(tokens, 128)
+    w.step(["a"], [64], [1], layers)
+    for layer in layers:
+        layer._free.append(layer._slot2row.pop(1))
+        layer.ssm_state[1].fill_(255)
+        layer.conv_state[1].fill_(-10)
+    w.step(["b"], [64], [2], layers)
+    for index, layer in enumerate(layers):
+        row = layer._slot2row[2]
+        assert torch.all(layer.ssm_state[row, :, :24] == index + 1)
+        assert torch.all(layer.ssm_state[row, :, 24:40] == 255)  # open rows never enter the checkpoint
+        assert torch.all(layer.records.pos[row] == 64) and layer._row_pos[row] == 64
+        assert torch.all(layer.conv_state[row] == index + 4)
+        layer.ssm_state[row, :, :24].fill_(index + 7)  # the subsequent chunk's boundary
+    w.step(["b"], [128], [2], layers)
+    assert not reader.holds(a, w.epoch) and reader.holds(b, w.epoch)
+    w.step(["c"], [128], [3], layers)
+    for index, layer in enumerate(layers):
+        row = layer._slot2row[3]
+        assert torch.all(layer.ssm_state[row, :, :24] == index + 7)
+        assert (layer.records.pos[row] == 128).all()
+    new_epoch = w.epoch_file.advance()
+    assert not reader.holds(b, new_epoch)
+    w.step([], [], [], layers)
+    assert b not in w.store and not reader.holds(b, new_epoch)
+    for layer in layers:
+        layer.ssm_state[layer._slot2row[3], :, :24].fill_(99)  # recomputation under new weights
+    w.step(["c"], [128], [3], layers)
+    assert reader.holds(b, new_epoch) and w.store.get(b)[1].eq(99).all()
+    with pytest.raises(ValueError, match="non-padding row"):
+        sm100.capture_boundaries(layers, [0], [64])
+    with pytest.raises(ValueError, match="multiples"):
+        sm100.capture_boundaries(layers, [1], [65])
+
+
+def test_batched_checkpoints_own_only_their_row_and_restore_in_requested_order():
+    from isoexec.ops.gdn.gdn_cpr_sm90.engine_state import capture_boundaries, install_boundaries
+
+    layers = [_Pool(), _Pool()]
+    for j, layer in enumerate(layers):
+        for row in [1, 2]:
+            layer.ssm_state[row].fill_(row + 2 * j)
+            layer.conv_state[row].fill_(row + 2 * j + 1)
+    checkpoints = capture_boundaries(layers, [1, 2], [64, 128])
+    for rec, win in checkpoints:
+        assert rec.untyped_storage().nbytes() == rec.numel() * rec.element_size()
+        assert win.untyped_storage().nbytes() == win.numel() * win.element_size()
+    install_boundaries(layers, [4, 3], [64, 128], checkpoints)
+    for layer in layers:
+        for src, dest, pos in [(1, 4, 64), (2, 3, 128)]:
+            assert torch.equal(layer.ssm_state[src, :, :24], layer.ssm_state[dest, :, :24])
+            assert torch.equal(layer.conv_state[src], layer.conv_state[dest])
+            assert layer.records.pos[dest].eq(pos).all() and layer._row_pos[dest] == pos
+
+
+def test_sm100_apc_requires_chunked_resume(monkeypatch):
+    from isoexec.ops.gdn.gdn_cpr_sm100 import refuse_incompatible_flags
+
+    monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
+    monkeypatch.setenv("ISOEXEC_GDN_NATIVE_KERNELS", "1")
+    monkeypatch.setenv("ISOEXEC_GDN_NATIVE_STATE", "0")
+    monkeypatch.setenv("ISOEXEC_GDN_CPR_APC", "shm")
+    monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "0")
+    with pytest.raises(RuntimeError, match="requires ISOEXEC_GDN_CHUNKED_PREFILL=1"):
+        refuse_incompatible_flags()
+    monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
+    refuse_incompatible_flags()

@@ -117,6 +117,7 @@ class GDN(Component):
         self.key_heads_local, self.value_heads_local = key_heads, value_heads
         self.key_dim_local, self.value_dim_local = self.key_dim, self.value_dim
 
+        self._region_out_features = 2 * self.key_dim + 2 * self.value_dim + 2 * value_heads
         dtype, kd, vd = torch_dtype(HELD_DTYPE), self.key_dim, self.value_dim
         shapes: tuple[tuple[str, tuple[int, ...]], ...] = (
             ("q", (kd, hidden)),
@@ -189,6 +190,14 @@ class GDN(Component):
             StateSpec("ssm", (hv, dk, dv), "fp32", "per_request", "align", shard=colv),
         )
 
+    @property
+    def region_out_features(self) -> int:
+        """The declared output width of this component's column-parallel GEMM region: the sum of the LOGICAL
+        output widths of the projections its ``mm`` site serves (q, k, v, z, beta and alpha), packed or not, on every rank and on trainer
+        and engine alike. It is what the schedule policy's occupancy reads (``ops/mm/mm_sm100/segments.schedule``);
+        a rank's shard and a pack's alias never enter it."""
+        return self._region_out_features
+
     def facts(self) -> Mapping[str, Any]:
         return {
             "kind": "gdn",
@@ -223,7 +232,7 @@ class GDN(Component):
         )
 
         # Stateless arithmetic, through the family facades. Arch selection happens here.
-        self.slots.mm = self.bind_op("mm", site=f"{site}.in_proj")
+        self.slots.mm = self.bind_op("mm", site=f"{site}.in_proj", facts={"out_features": self.region_out_features})
         self.slots.out_norm = self.bind_op(
             "norms.gated_out",
             site=f"{site}.out_norm",

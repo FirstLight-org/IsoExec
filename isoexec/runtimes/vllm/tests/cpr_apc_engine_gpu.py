@@ -11,7 +11,7 @@ and sampled-logprob bits must equal the cold reference -- the same requests with
   the last block boundary), TP1 and TP2;
 * ``apc_chunked``: prefix caching with 512 batched tokens: prompts split into chunks, hits resume
   mid-prompt and continue with chunked prefill beside decodes, then decode -- against the reference that
-  prefilled each prompt in one step (V1, no chunking);
+  prefilled each prompt in one step on Model Runner V2 with chunking disabled;
 * ``apc_evicted``: between the waves every worker drops its checkpoints while vLLM keeps its prefix cache,
   so vLLM finds hits the workers cannot serve: the scheduler must truncate them to none and recompute;
 * ``apc_budget``: a store with room for a few checkpoints, so LRU eviction runs during the waves.
@@ -42,8 +42,8 @@ pytestmark = [
                        reason="set ISOEXEC_TEST_GDN_MODEL_PATH to a Qwen3.5/3.6 GDN checkpoint"),
 ]
 
-V1_ONE_PREFILL = {"runner": "v1", "cudagraph_mode": "FULL_DECODE_ONLY", "prefix": False, "chunked": False}
-V2 = {"runner": "v2", "cudagraph_mode": "FULL_AND_PIECEWISE", "async": True, "chunked": True}
+V2 = {"cudagraph_mode": "FULL_AND_PIECEWISE", "async": True, "chunked": True}
+COLD_ONE_PREFILL = {**V2, "prefix": False, "chunked": False}
 BASES, MAX_TOKENS = 12, 96
 
 
@@ -76,12 +76,9 @@ def _build(case: dict):
     os.environ["ISOEXEC_GDN_KERNEL"] = "cpr"
     os.environ["ISOEXEC_GDN_NATIVE_KERNELS"] = "1"
     os.environ["ISOEXEC_GDN_NATIVE_STATE"] = "0"
-    if case.get("budget_mb"):
-        os.environ["ISOEXEC_GDN_CPR_APC_MB"] = str(case["budget_mb"])
     from isoexec.runtimes.environment import resolved_environment
 
-    for k, v in resolved_environment(MODEL, model_runner=case["runner"]).items():
-        os.environ.setdefault(k, v)
+    os.environ.update(resolved_environment(MODEL))
     from vllm import LLM
 
     from isoexec.compiler.source import ModelSource
@@ -100,6 +97,7 @@ def _build(case: dict):
     llm = LLM(**kw)
     resolved = llm.llm_engine.vllm_config
     assert bool(resolved.cache_config.enable_prefix_caching) == bool(case["prefix"]), "prefix caching not as asked"
+    assert bool(resolved.scheduler_config.enable_chunked_prefill) == bool(case["chunked"]), "chunking not as asked"
     return llm
 
 
@@ -109,6 +107,20 @@ def _generate(case: dict) -> dict:
     from isoexec.runtimes.vllm import cpr_apc
 
     llm = _build(case)
+    store = None
+    if "budget_entries" in case:
+        from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_APC_ON_STORE, cpr_apc_store
+
+        store = cpr_apc_store()
+        assert len(store) == 0
+        store.budget = sys.maxsize
+
+        def size_budget(key):
+            # The record format, number of layers and local head count determine one checkpoint's bytes.
+            store.budget = case["budget_entries"] * store.nbytes
+            CPR_APC_ON_STORE.remove(size_budget)
+
+        CPR_APC_ON_STORE.append(size_budget)
     wave1, wave2 = _requests(llm.get_tokenizer().vocab_size)
     params = SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True, logprobs=1)
     rows = [_row(o) for o in llm.generate([{"prompt_token_ids": p} for p in wave1], params, use_tqdm=False)]
@@ -128,6 +140,7 @@ def _generate(case: dict) -> dict:
     rows += [_row(o) for o in llm.generate([{"prompt_token_ids": p} for p in wave2], params, use_tqdm=False)]
     cfg = llm.llm_engine.vllm_config
     return {"rows": rows, "sched": dict(cpr_apc.SCHED_STATS), "sched_wave1": after_wave1,
+            "store": store.stats() if store is not None else None,
             "worker": dict(cpr_apc.WORKER_STATS), "async": bool(cfg.scheduler_config.async_scheduling),
             "block_size": int(cfg.cache_config.block_size)}
 
@@ -161,7 +174,7 @@ _REFERENCE: dict = {}
 
 def _reference(tp: int = 1) -> list:
     if tp not in _REFERENCE:
-        case = {**V1_ONE_PREFILL} if tp == 1 else {**V2, "prefix": False, "tp": tp}
+        case = COLD_ONE_PREFILL if tp == 1 else {**V2, "prefix": False, "tp": tp}
         _REFERENCE[tp] = _run(case)["rows"]
     return _REFERENCE[tp]
 
@@ -199,7 +212,8 @@ def test_evicted_checkpoints_are_recomputed_not_resumed():
 
 
 def test_store_eviction_under_a_small_budget_keeps_the_bits():
-    got = _run({**V2, "prefix": True, "budget_mb": 64})
+    got = _run({**V2, "prefix": True, "budget_entries": 4})
+    assert got["store"]["evictions"] > 0, got["store"]
     assert got["sched"]["admitted"] > 0, got["sched"]
     _same(_reference(1), got["rows"], "LRU-evicting store vs cold")
 

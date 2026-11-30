@@ -55,6 +55,13 @@ def declared() -> int | None:
     return parse(os.environ.get(FLAG))
 
 
+def _row_parallel_record() -> dict[str, Any]:
+    from isoexec.ops.collectives.pik_tp_invariant import _num_leaves
+    from isoexec.ops.collectives.tp_tree import recipe_record
+
+    return recipe_record(_num_leaves())
+
+
 def schedule_record() -> dict[str, Any]:
     """The attention schedules this process bound, as plain data: the policy version, the target batch and, per
     SM100 operator, its declarations and the segment span every call hands the kernel."""
@@ -63,8 +70,14 @@ def schedule_record() -> dict[str, Any]:
     from isoexec.ops.attention.gqa_sm100 import spec as gqa_spec
     from isoexec.ops.attention.mla_sm100 import fwd as mla
     from isoexec.ops.attention.mla_sm100 import spec as mla_spec
+    from isoexec.ops.mm.mm_sm100 import segments as mm_segments
 
     return {
+        # the dense GEMM reads the same declaration (ops/mm/mm_sm100/segments.py): its specifications, its digest
+        # and the region widths this process's components bound
+        "mm_sm100": mm_segments.schedule_record(),
+        # the row-parallel K reduction: which recipe, under which declared d_max (ops/collectives/tp_tree.py)
+        "row_parallel": _row_parallel_record(),
         "policy": schedule_policy.VERSION,
         "gqa_sm100": {
             "target_batch": gqa_spec.TARGET_BATCH,

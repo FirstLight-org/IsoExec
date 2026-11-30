@@ -155,7 +155,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
     elif isinstance(module, Embedding):
         module.slots.lookup = bind_vocab_parallel_embed(bind("lookup", inputs={"tp": tp}), tp_group=tp_group)
     elif isinstance(module, MLP):
-        bind("mm")
+        bind("mm", facts={"out_features": module.region_out_features})
         bind("act", facts={"activation": module.activation})
     elif isinstance(module, LMHead):
         module.tp_group = tp_group
@@ -167,7 +167,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
 
             module.slots.log_softmax = bind_seam(log_softmax, site=f"{site}.log_softmax", group=tp_group)
     elif isinstance(module, Attention):
-        bind("mm")
+        bind("mm", facts={"out_features": module.region_out_features})
         _bind_qk_rope(module, bind, grad_sum.fn)
         core = bind("core", inputs={"scale": module.scale, "head_dim": module.head_dim})
         if contiguous:
@@ -184,7 +184,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
         else:
             bind("gate", inputs={"gate": module.out_gate}, facts={"gate": module.out_gate})
     elif isinstance(module, GDN):
-        bind("mm")
+        bind("mm", facts={"out_features": module.region_out_features})
         out_norm = bind("out_norm", inputs={"eps": module.eps}, convention=module.out_norm_convention,
                         facts={"width": module.value_head_dim, "activation": module.output_activation})
         if tp > 1:

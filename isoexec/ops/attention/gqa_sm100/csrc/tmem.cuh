@@ -212,4 +212,17 @@ __device__ __forceinline__ void load_tile(const CUtensorMap& map, uint16_t* targ
                     "r"(shared_address(barrier)) : "memory");
 }
 
+//: The same copy from one CTA of a `cta_group::2` pair, completing on the PAIR LEADER's barrier:
+//: `pair_barrier` is the barrier's address in cluster rank 0 (`mapa`), the destination is this CTA's
+//: own shared memory. The form CUTLASS's `SM100_TMA_2SM_LOAD` issues (cute/arch/copy_sm100_tma.hpp).
+__device__ __forceinline__ void load_tile_pair(const CUtensorMap& map, uint16_t* target,
+                                               uint32_t pair_barrier, int feature_chunk,
+                                               int head, int token) {
+    asm volatile("cp.async.bulk.tensor.5d.cta_group::2.shared::cluster.global"
+                 ".mbarrier::complete_tx::bytes [%0],[%1,{%2,%3,%4,%5,%6}],[%7];"
+                 :: "r"(shared_address(target)), "l"(reinterpret_cast<uint64_t>(&map)),
+                    "r"(0), "r"(feature_chunk), "r"(head), "r"(token), "r"(0),
+                    "r"(pair_barrier) : "memory");
+}
+
 }  // namespace gqa_sm100

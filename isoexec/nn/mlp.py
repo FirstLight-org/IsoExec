@@ -73,6 +73,14 @@ class MLP(Component):
         #: ``ops/mm/packed_proj.attach``; ``None`` from the hook means "two separate GEMMs".
         self.packed_proj: Callable[[], torch.Tensor | None] | None = None
 
+    @property
+    def region_out_features(self) -> int:
+        """The declared output width of this component's column-parallel GEMM region: the sum of the LOGICAL
+        output widths of the projections its ``mm`` site serves (gate and up), packed or not, on every rank and on trainer
+        and engine alike. It is what the schedule policy's occupancy reads (``ops/mm/mm_sm100/segments.schedule``);
+        a rank's shard and a pack's alias never enter it."""
+        return 2 * self.intermediate
+
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         """Shard fc1 output rows and the fc2 contraction dimension. The intermediate width has no
         head granule.
@@ -96,7 +104,7 @@ class MLP(Component):
         seams = self.seams
         self.slots.tp_copy = seams.tp_copy()
         self.slots.row_parallel = seams.row_parallel()
-        self.slots.mm = self.bind_op("mm", site=f"{site}.fc1")
+        self.slots.mm = self.bind_op("mm", site=f"{site}.fc1", facts={"out_features": self.region_out_features})
         # The activation is identified by the resolved implementation and version.
         self.slots.act = self.bind_op("mlp.act", site=f"{site}.act", facts={"activation": self.activation})
 
