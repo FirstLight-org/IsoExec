@@ -635,13 +635,16 @@ def test_the_prebuilt_list_is_derived_from_the_declaration(tmp_path):
     assert rep.failed == ["PREBUILT_SWEEP_MISSING"]
     entries = {key: (ps.covered(m) if json.loads(key)["kind"] in ps.M_DEPENDENT else m) for key, m in need.items()}
     (tmp_path / ps.RECORD).write_text(json.dumps({"entries": entries}))
+    assert len(ps.missing(tmp_path, need)) == len(need)  # old records do not identify the compiler inputs
+    metadata = {"schema": 2, "grid": ps.GRID, "build": ps.build_identity()}
+    (tmp_path / ps.RECORD).write_text(json.dumps({**metadata, "entries": entries}))
     rep = preflight.Report()
     preflight.check_sweep(rep, tmp_path, geom, node8)
     assert rep.failed == [] and ps.missing(tmp_path, ps.signatures(geom, four))       # another placement: other kernels
     short = dict(entries)
     first = sorted(k for k in short if json.loads(k)["kind"] == "glm_fp8_proj")[0]
     short[first] = 2400                                                             # swept, but not far enough
-    (tmp_path / ps.RECORD).write_text(json.dumps({"entries": short}))
+    (tmp_path / ps.RECORD).write_text(json.dumps({**metadata, "entries": short}))
     assert ps.missing(tmp_path, need) == [(first, 8192, 2400)]
 
 

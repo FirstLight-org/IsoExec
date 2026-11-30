@@ -59,6 +59,9 @@ lacks a signature or covers fewer rows (``PREBUILT_SWEEP_MISSING``, naming the f
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
+from functools import lru_cache
 import json
 import os
 import sys
@@ -162,9 +165,28 @@ def grid(row: dict, m: int) -> list:
     return list(range(GRID, covered(m) + 1, GRID))
 
 
+@lru_cache(maxsize=1)
+def build_identity() -> dict:
+    """Identify the runtime and sources that select and compile this deployment's JIT kernels."""
+    from importlib.metadata import version
+
+    from isoexec.ops._vendor.deep_gemm._extension import source_digest
+    from isoexec.ops import prebuilt
+
+    ops = Path(prebuilt.__file__).parent
+    wrappers = ("mm/deepgemm_sm100/bf16.py", "mm/deepgemm_sm100/jit_warm.py",
+                "mm/glm_fp8_sm100/ue8m0.py", "moe/glm_checkpoint_sm100/ue8m0.py")
+    return {"deepgemm": source_digest(), "toolchain": prebuilt.toolchain(), "triton": version("triton"),
+            "wrappers": {name: hashlib.sha256((ops / name).read_bytes()).hexdigest() for name in wrappers}}
+
+
 def read_record(root: Path) -> dict:
     path = Path(root) / RECORD
-    return json.loads(path.read_text()) if path.is_file() else {"entries": {}}
+    if path.is_file():
+        state = json.loads(path.read_text())
+        if state.get("schema") == 2 and state.get("build") == build_identity() and state.get("grid") == GRID:
+            return state
+    return {"entries": {}}
 
 
 def missing(root: Path, need: dict) -> list:
@@ -203,7 +225,8 @@ def sweep(root: Path, need: dict, *, record: bool = True, log=print) -> dict:
     if record and state.get("num_sms", sms) != sms:
         raise ValueError(f"{root / RECORD} was swept on a device of {state['num_sms']} SMs; this one has {sms} "
                          f"(the SM count enters every layout)")
-    state.update(schema=1, grid=GRID, num_sms=sms, device=torch.cuda.get_device_name(device))
+    metadata = {"schema": 2, "build": build_identity(), "grid": GRID, "num_sms": sms,
+                "device": torch.cuda.get_device_name(device)}
     folder = root / "dg-jit" / "cache"
     done = {}
     for key, m in sorted(need.items()):
@@ -225,10 +248,16 @@ def sweep(root: Path, need: dict, *, record: bool = True, log=print) -> dict:
         added = (len(os.listdir(folder)) if folder.is_dir() else 0) - before
         done[key] = covered(m) if row["kind"] in M_DEPENDENT else m
         if record:
-            state["entries"][key] = max(state["entries"].get(key, 0), done[key])
-            tmp = root / (RECORD + ".tmp")
-            tmp.write_text(json.dumps(state, sort_keys=True, indent=0))
-            os.replace(tmp, root / RECORD)
+            with (root / (RECORD + ".lock")).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                state = read_record(root)
+                if state.get("num_sms", sms) != sms:
+                    raise ValueError(f"concurrent sweep used a different SM count in {root}")
+                state.update(metadata)
+                state["entries"][key] = max(state["entries"].get(key, 0), done[key])
+                tmp = root / (RECORD + ".tmp")
+                tmp.write_text(json.dumps(state, sort_keys=True, indent=0))
+                os.replace(tmp, root / RECORD)
         log(f"[glm53-sweep] {key}: {len(launches)} launches (M <= {done[key]}), {added} DeepGEMM kernels added, "
             f"{time.time() - t0:.1f} s", flush=True)
     return done
