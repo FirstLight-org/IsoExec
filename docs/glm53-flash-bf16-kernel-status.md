@@ -6,12 +6,23 @@ The serving measurements use weights from the official 45-layer BF16 release. Te
 
 | Operator and shape | IsoExec | Stock native | Time ratio | Scope |
 | --- | ---: | ---: | ---: | --- |
-| Layer 3 MoE, M128 decode, single B200 | 1,773.83 µs | 1,635.97 µs | 1.0843× | Captured grouped experts with an explicit 32-row tile and fused clamped SwiGLU. The five paired graph ratios ranged from 1.0831 to 1.0867. |
-| Layer 3 MoE, M256 prefill, single B200 | 1,921.38 µs | 1,771.52 µs | 1.0846× | Same candidate, captured on both arms. Five paired ratios ranged from 1.0840 to 1.0859. Eager medians were 1,959.80 and 1,874.40 µs with a paired range of 1.0349 to 1.2386. |
+| Layer 3 MoE, M128 decode, single B200 | 1,840.16 µs | 1,639.40 µs | 1.1225× | Same-process ablation on GPU 5, 12 paired graph rounds (1.1156–1.1263×). An earlier five-round run on GPU 1 gave 1.0843×. |
+| Layer 3 MoE, M256 prefill, single B200 | 1,929.23 µs | 1,775.76 µs | 1.0864× | Same-process ablation on GPU 4, 12 paired graph rounds (1.0835–1.0889×). An earlier five-round run gave 1.0846×. |
 | KDA prefill, 16 local heads, eight 128-token chunks | 158.14 µs | 81.76 µs | 1.934× | Local recurrence including gates and state write versus stock FlashKDA, nine clean rounds. Output-relative L2 of 0.00623, IsoExec repeatable. |
 | KDA ordinary decode, 16 local heads, 64 requests | 70.72 µs | 67.36 µs | 1.050× | Local recurrence versus stock vLLM recurrent KDA, nine clean rounds. Output-relative L2 of 0.00429. Closing a 64-token chunk needs separate timing. |
 
-The MoE measurements include routing and the shared expert. Both providers use released layer 3 weights, 288 routed experts, eight selections per token and seeded BF16 hidden rows. At M128 the previous graph had a host dispatch inside the MoE and took 2,367.84 µs versus 1,635.18 µs stock. With a captured grouped path, clamped activation and direct ordered fold, the original tile took 2,184.67 µs, the 32-row tile took 1,795.69 µs and fusing the FC1 activation brought it to 1,773.83 µs. All four runs used the same physical GPU in separate processes. The original-tile intermediate had paired ratios between 1.1614 and 1.3364. Its delta includes several changes. The sparse tile was selected explicitly for this comparison. The raw records include every timing round, build revisions and both input checks. [Whole-layer measurements](glm53-flash-bf16-moe-layer.jsonl)
+The MoE measurements include routing and the shared expert. Both providers use released layer 3 weights, 288 routed experts, eight selections per token and seeded BF16 hidden rows. The same-process ablation rotates all five versions and the stock native implementation on the same physical card. Each graph round averages five replays. The native arm uses the same FlashInfer tactic and native ATen settings across all stages of each shape.
+
+| Layer 3, CUDA graph, µs | M128 decode | M256 prefill |
+| --- | ---: | ---: |
+| Stock vLLM TRT-LLM BF16 | 1,639.40 | 1,775.76 |
+| Original grouped projection with host dispatch | 2,431.15 | 2,771.03 |
+| Same projection captured in one graph | 2,368.24 | 2,712.38 |
+| Fused activation and ordered combine, separate from the generic projections | 2,252.49 | 2,526.08 |
+| Sparse 32-row tile, activation still separate | 1,860.38 | 1,953.27 |
+| Sparse 32-row tile, activation in FC1 epilogue | 1,840.16 | 1,929.23 |
+
+Changing the sparse projection layout saved 392.11 µs at M128 and 572.81 µs at M256. This comparison changes the tile orientation and pipeline geometry together. Fusing FC1 with the clamped activation then saved 20.22 and 24.04 µs. The final eager medians were 1.0784× and 1.0464× native respectively. M128 exceeded the 10% graph overhead target on GPU 5. The earlier cross-process series on GPU 1 measured 2,367.84 µs against 1,635.18 µs stock for the original path and 1,773.83 µs against 1,635.97 µs for the final path. The ablation explicitly selects each projection layout. The measurements exclude inter-rank returns and the rest of the model. [Same-process rounds, numerical checks and binary hashes](glm53-flash-bf16-moe-ablation.jsonl) · [Earlier controls and cross-provider differences](glm53-flash-bf16-moe-layer.jsonl)
 
 Both M128 inputs and both M256 inputs match the independent IsoExec schedule word for word. At M128 the two providers selected the same expert sets for all 256 token rows across both inputs. Their output relative L2 was 0.00493. At M256 they differed on one of 512 token rows. That row accounted for 96.1% of the squared error in its input, yielding relative L2 of 0.02503 for that input and 0.00494 for the other. [Router and output comparisons](glm53-flash-bf16-moe-layer.jsonl)
 
