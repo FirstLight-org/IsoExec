@@ -302,7 +302,19 @@ def check_memory(rep, geom, dep, inv: dict, max_tokens_per_gpu: int, side: str =
     visible device's)."""
     caches = len(geom.sparse_layers) * max_tokens_per_gpu * (LATENT_BYTES[dep.latent_cache] + INDEX_BYTES) \
         if side == "engine" else 0
+    cache_kind = "sparse caches"
+    if side == "engine" and dep.prefix_caching and not geom.checkpoint_fp8:
+        from .engine import BLOCK_SIZE, prefix_record_bytes
+
+        pages = (max_tokens_per_gpu + BLOCK_SIZE - 1) // BLOCK_SIZE
+        caches = pages * BLOCK_SIZE * len(geom.layers) * prefix_record_bytes(geom, dep.engine.tp, dep.latent_cache)
+        cache_kind = "paged KDA and sparse caches"
     w = weight_bytes(inv, side, dep.projection)
+    if not geom.checkpoint_fp8 and side == "trainer":
+        # Published BF16 weights train with FP32 gradient accumulation in the four-node recipe.
+        # Treat FP32 or frozen checkpoint tensors as trainable BF16 here for an upper bound.
+        w["training"] = 2 * inv["other_bytes"]
+        w["total"] = w["other"] + w["training"]
     need = w["total"] + caches + graphs
     if free_total is None:
         import torch
@@ -313,11 +325,14 @@ def check_memory(rep, geom, dep, inv: dict, max_tokens_per_gpu: int, side: str =
         free_total = torch.cuda.mem_get_info()
     free, total = free_total
     per = fp8_bytes_per_parameter(side, dep.projection)
-    line = (f"{side}: {inv['fp8_params']} FP8 parameters x {per:.3f} B = {w['fp8'] / 2**30:.1f} GiB "
+    projection_detail = (f"{side}: {inv['fp8_params']} FP8 parameters x {per:.3f} B = {w['fp8'] / 2**30:.1f} GiB "
             f"({'registered operand in grouped storage' if side == 'engine' and dep.projection == 'fp8_checkpoint' else 'master + registered operand + operand storage'})"
-            f" + other tensors {w['other'] / 2**30:.1f} GiB"
-            + (f" + gradients and one MoE layer's backward operands {w['training'] / 2**30:.1f} GiB" if side == "trainer" else "")
-            + (f" + sparse caches {caches / 2**30:.2f} GiB ({max_tokens_per_gpu} cached tokens) + graph pools "
+            f" + other tensors {w['other'] / 2**30:.1f} GiB")
+    if not geom.checkpoint_fp8:
+        projection_detail = f"{side}: published BF16 release weights {w['other'] / 2**30:.1f} GiB"
+    line = (projection_detail
+            + (f" + gradient and backward storage {w['training'] / 2**30:.1f} GiB" if side == "trainer" else "")
+            + (f" + {cache_kind} {caches / 2**30:.2f} GiB ({max_tokens_per_gpu} cached tokens) + graph pools "
                f"{graphs / 2**30:.2f} GiB" if side == "engine" else "")
             + f" = {need / 2**30:.1f} GiB; free {free / 2**30:.1f} of {total / 2**30:.1f} GiB (activations"
             + (", optimizer state" if side == "trainer" else "") + " not counted)")
@@ -530,6 +545,13 @@ def check_engine_graphs(rep, geom, dep, weights: int = 0, card_bytes: int | None
         rep.ok("ENGINE_EP_GRAPHS", f"engine ep {e.ep}, cuda_graphs false: no captured graph (trainer ep "
                                    f"{dep.trainer.ep} captures none)")
         return 0
+    if not geom.checkpoint_fp8:
+        # Bf16CheckpointProjections.moe uses a host break. FP8 capacity-rung graphs are never allocated.
+        layers = sum(kind == "sparse" for kind in geom.mlp_layers)
+        steps = STEP_POOL_FIXED + STEP_POOL_BYTES_PER_SEAT_AND_MOE_LAYER * dep.max_num_seqs * layers
+        rep.ok("ENGINE_EP_GRAPHS", f"direct BF16 engine ep {e.ep}: host-side expert exchange, "
+                                   f"step-chain estimate {steps / 2**30:.2f} GiB; actual graph memory is measured at startup")
+        return steps
     est = exchange_graph_estimate(geom, dep)
     if e.ep == 1:
         rep.ok("ENGINE_EP_GRAPHS", f"engine ep 1, cuda_graphs true: no captured EP exchange graph; step chains "

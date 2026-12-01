@@ -729,3 +729,23 @@ def test_engine_dp_experts_across_hosts():
     estimate = exchange_graph_estimate(geom, spanning)
     bound = max(spanning.max_num_batched_tokens, max(capture_sizes(spanning.max_num_seqs)))
     assert estimate["largest_capacity"] == ((bound + 7) // 8) * geom.num_experts_per_tok
+
+
+def test_direct_bf16_preflight_counts_kda_prefix_pages_and_fp32_gradient_storage(capsys):
+    from dataclasses import replace
+    from isoexec.models.glm5_3_flash import preflight
+
+    geometry = replace(gcfg.geometry(raw("config.json")), checkpoint_fp8=False)
+    deployment = replace(gcfg.Deployment.load(DEPLOY / "node4x8_gsm8k.json"), projection="bf16_master")
+    inventory = {"other_bytes": 1024, "fp8_params": 0, "expert_params": {}}
+    report = preflight.Report()
+    available = (180 * 2**30, 180 * 2**30)
+    # One KDA page per 64 cached tokens per layer, including the sparse layers' physical padding.
+    for tokens in (2047, 2048):
+        assert preflight.check_memory(report, geometry, deployment, inventory, tokens,
+                                      free_total=available) == 1024 + 2_209_075_200
+    assert preflight.check_memory(report, geometry, deployment, inventory, 2048, "trainer",
+                                  free_total=available) == 3 * 1024
+    assert preflight.check_engine_graphs(report, geometry, deployment) > 0
+    assert not report.failed
+    assert "host-side expert exchange" in capsys.readouterr().out

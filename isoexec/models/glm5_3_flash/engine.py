@@ -249,6 +249,11 @@ def kda_state_bytes(geom, tp: int = 1) -> int:
     return hl * rec + cd * ck * 2
 
 
+def prefix_record_bytes(geom, tp, latent_cache):
+    """Bytes per token allocated in each layer's shared physical prefix page."""
+    return max(record_bytes(geom, latent_cache), -(-kda_state_bytes(geom, tp) // BLOCK_SIZE))
+
+
 def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
     """Register ``layer``'s cache layer under ``layer_prefix`` in vLLM's forward context."""
     from isoexec.ops.attention.glm_kpool_sm100.engine import PAGE
@@ -268,8 +273,7 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
         # All cache layers use the same scheduler group and block ids. Size the
         # physical pages for the largest record, including its convolution carry.
         tp = vllm_config.parallel_config.tensor_parallel_size
-        width = max(record_bytes(layer.geom, layer.deployment.latent_cache),
-                    -(-kda_state_bytes(layer.geom, tp) // BLOCK_SIZE))
+        width = prefix_record_bytes(layer.geom, tp, layer.deployment.latent_cache)
         cache = sparse_cls(f"{layer_prefix}.{'kda.state' if layer.is_kda else 'sparse.cache'}", width, cc, comp)
     elif layer.is_kda:
         tp = 1 if layer.placement is None else layer.placement.tp.size
