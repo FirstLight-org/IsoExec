@@ -6,6 +6,9 @@ The direct candidate starts a projection for each token and selected expert, wit
 
 | Direct implementation | Rows | Physical GPU | Direct candidate µs | Current persistent control µs | Stock vLLM TRT-LLM µs | Candidate / stock | Paired range |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Production dispatch with stream-scoped router warmup | 1 | 2 | 91.63 | 113.06 | 82.34 | 1.11293× | 1.104–1.125 |
+| Persistent fallback | 8 | 2 | 393.07 | 389.81 | 357.06 | 1.10087× | 1.092–1.105 |
+| Graph-private router and concurrent shared expert | 1 | 4 | 92.15 | 115.20 | 83.42 | 1.10464× | 1.089–1.120 |
 | Paired TMA, fused gate/up and activation | 1 | 5 | 98.34 | 111.46 | 82.86 | 1.18688× | 1.168–1.198 |
 | Down tiles complete the ordered fold | 1 | 5 | 92.22 | 111.47 | 82.72 | 1.11482× | 1.096–1.133 |
 | Paired TMA, concurrent shared expert | 1 | 3 | 92.48 | 110.40 | 82.96 | 1.11481× | 1.090–1.131 |
@@ -15,6 +18,7 @@ The direct candidate starts a projection for each token and selected expert, wit
 | Dependent projection and activation launches | 1 | 5 | 91.44 | 111.42 | 82.34 | 1.11045× | 1.094–1.122 |
 | 128-wide, three-stage paired TMA | 1 | 2 | 93.98 | 111.84 | 82.86 | 1.13418× | 1.120–1.154 |
 | Persistent fallback | 8 | 2 | 389.23 | 388.64 | 354.35 | 1.09842× | 1.095–1.102 |
+| Independent down activation row per tensor map | 1 | 2 | 91.29 | 112.44 | 83.13 | 1.09808× | 1.078–1.108 |
 | Weight and input TMA | 1 | 2 | 97.79 | 113.16 | 82.31 | 1.18806× | 1.170–1.221 |
 | Weight and input TMA | 8 | 2 | 398.56 | 390.49 | 356.14 | 1.11911× | 1.097–1.127 |
 | Specialized TMA and tensor-core warp groups | 1 | 5 | 103.37 | 110.66 | 82.38 | 1.25475× | 1.241–1.273 |
@@ -46,4 +50,13 @@ A separate router diagnostic rotates the expert dimension to tensor-core N and c
 At one token the frozen persistent graph measured 111.46 µs, the concurrent shared projection with dependent launches measured 90.5850 µs and stock measured 82.3314 µs on GPU 5. The median ratio of 1.1002487× exceeded the 1.10× target by 0.0205 µs. Its nine paired ratios ranged from 1.09363× to 1.10496×. In a separately qualified run, splitting the TMA producer and tensor-core consumer into specialized warp groups raised the full-layer ratio to 1.25475×. Its CUDA graph still matched every reference word.
 
 A separate 15-arm CUDA-event sweep changes only the FC1 or FC2 TMA box and pipeline depth with the ordered fold and joined shared expert. For the union of real selected weights, the three-stage 128 × 128 control measured 98.99 µs and the fastest modified arm measured 100.35 µs. Each arm matched an independent dense expert reference on both routed inputs. The diagnostic excludes the 288-expert bank and host dispatch.
+
+
+## Production capture and independent replays
+
+The per-stream router cache selected a two-kernel logit projection and selector on a new capture stream. The ordinary production binding on GPU 2 measured 91.635 µs against 82.337 µs for stock at one token (1.11293×), and 393.074 µs against 357.059 µs at eight tokens (1.10087×). With a three-dimensional activation tensor map that fetches only the current routed row, a separate nine-round GPU 2 comparison measured 91.285 µs against 83.132 µs (1.09808×); its paired ratios ranged from 1.07818× to 1.10786×.
+
+MegaGate now retains its reusable stream-local barrier for eager calls and allocates a small private barrier in each recorded graph. A warmed specialization can be recorded on a new stream. Two independent captured graphs each contain eight complete MegaGate kernels with real router weights and varying inputs. Both graphs were recorded on one stream and replayed on two others. On GPU 2, all 2,048 expert-ID and FP32 score words matched the independent fused router across 64 replays per graph in each connection setting. CUPTI showed 12 physically overlapping kernel pairs with one CUDA connection and 10 with eight connections. The raw measurements include all start and end timestamps.
+
+Issuing FC1 tiles from a single field together reduced the compact expert-bank median from 96.94 µs to 94.66 µs for 32 consecutive tiles. The raw sweep records 15 issue orders and the endpoint oracle. A full-layer stock comparison is required to qualify any ordering.
 
