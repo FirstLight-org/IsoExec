@@ -75,6 +75,13 @@ def o_proj_leaves(y: torch.Tensor, w_o: torch.Tensor, leaves: int, root_fp32: bo
         return LeafLinear.apply(y, w_o, leaves, root_fp32)
     T, KL = y.shape
     N = w_o.shape[0]
+    # The four- and eight-leaf epilogues retain more accumulator planes. At
+    # decode sizes the independent leaf GEMMs give those shapes more parallel work.
+    if T >= (64 if leaves <= 2 else 256):
+        from isoexec.ops.mm.deepgemm_sm100 import segtree
+        if segtree.serves(N, KL, leaves):
+            # One ascending chain per logical leaf, then the same adjacent FP32 tree in the epilogue.
+            return segtree.leaf_linear(y, w_o, leaves, out_dtype=torch.float32 if root_fp32 else torch.bfloat16)
     Kl = KL // leaves
     a3 = y.contiguous().view(T, leaves, Kl).permute(1, 0, 2)          # [leaves, T, Kl], K-major
     b3 = w_o.view(N, leaves, Kl).permute(1, 2, 0)                    # [leaves, Kl, N], K-major
