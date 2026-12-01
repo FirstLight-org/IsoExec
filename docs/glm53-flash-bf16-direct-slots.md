@@ -17,3 +17,15 @@ The first one-token candidate reduces the same-run persistent latency by 5.8%. I
 Separate GPU tests exercise 1, 3, 7, 8 and 15 tokens under declarations 37 and 211, selecting two and one FC1 K roots respectively. The original graph replayed with changed route IDs and updated weight values. A small identity-weight test covers signed zeros, subnormal scores and the activation clamp boundary.
 
 These measurements cover the isolated single-device BF16 inference layer. Every accepted row includes the source revision, real router agreements, per-round times, device identity, native tactic and individual graph kernel durations. [Raw measurements](glm53-flash-bf16-direct-slots.jsonl)
+
+## Hardware tile sweep
+
+This diagnostic times the expert projection graph with CUDA events. It loads the union of selected experts from two real routing tables into a compact bank, keeping all selected weights and contributions. Each configuration matched the independently scheduled expert roots for both inputs. The full-layer figures above load the complete 288-expert bank and include graph dispatch and the router.
+
+| Rows | GPU | Lowest measured tile N × K, stages | Expert graph µs | 128 × 64, 3 stages µs |
+| ---: | ---: | --- | ---: | ---: |
+| 1 | 3 | n128_k128_s3 | 79.64 | 83.52 |
+| 3 | 2 | n64_k128_s5 | 184.55 | 190.69 |
+| 8 | 2 | n128_k64_s3 | 377.97 | 377.97 |
+
+A separate router diagnostic rotates the expert dimension to tensor-core N and compares six TMA tiles with the existing single-launch MegaGate. It checks every FP32 logit, selected expert ID and FP32 score on two replayed inputs. At one token the fastest two-kernel candidate measured 16.46 µs and the existing MegaGate measured 14.42 µs. The normal serving comparison retains MegaGate.
