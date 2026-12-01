@@ -205,6 +205,24 @@ done
 "$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --checkpoint "$slice" --requests 64 --gsm-inputs "$inputs"
 ```
 
+### Production 4096-token prefill and 128-request decode budgets
+
+The official B200 rollout admits up to 4096 query tokens per scheduler step and 128 concurrent requests. On the staged combined attention implementation, one rank of official KDA layer 0 used the following times through its output projection. Prefill uses all 4096 queries across eight independent 512-token prompts. Decode uses two requests at each of the 64 chunk residues. Stock and IsoExec ran on the same card for each cell. [Round values and kernel profiles](glm53-flash-bf16-attention-native.jsonl)
+
+| Real operation | TP4 geometry H16, IsoExec / stock µs | TP8 geometry H8, IsoExec / stock µs |
+| --- | ---: | ---: |
+| 4096-token prefill, CUPTI sum | 706.24 / 401.82 | 416.41 / 234.62 |
+| 128-request decode, CUDA graph median | 121.67 / 84.61 | 87.33 / 53.31 |
+
+The prefill conv windows matched exactly and both output and state relative L2 stayed below 0.0064. The nine-round decode timings include all the rank-local KDA work, including updates to the intermediate record. Neither timed region includes TP transport or other model layers.
+
+```bash
+for h in 16 8; do
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$MODEL" --heads "$h" --phase prefill --batch 8 --tokens 512 --rounds 9 --profile
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$MODEL" --heads "$h" --phase decode --batch 128 --graph --rounds 9 --profile
+done
+```
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
@@ -215,6 +233,8 @@ Each entry is the median of nine uncontended, alternating eager CUDA-event inter
 | KDA group of input projections through F-B/G-B | 251.81 / 195.07 | 259.07 / 228.54 | All four BF16 results matched the stock merged-input and two up-projections on these operands. IsoExec used the explicit projections in this control. |
 | Full scored selector vs stock logical fill at C512 | 248.61 / 201.12 | 180.67 / 166.53 | All 64 or 1024 membership sets matched; the separate IsoExec check verified emitted physical order, ties and empty rows. |
 | Index K/gate write, pooled write and raw tail maintenance | 183.97 / 196.80 | 111.97 / 388.16 | Raw tail K/gate matched stock. The IsoExec pooled keys are BF16 and stock uses Hadamard transform, FP8 and FP32 scale. The latent append is a separate operation. |
+
+At B1×T512, H16, the trainer width-four convolution used 57.25 / 1479.39 µs in forward and 471.30 / 1590.78 µs in retained backward (IsoExec / FLA). These eager intervals include the three separately invoked stock Q/K/V convolutions. Forward relative L2 was 9.60e-6 and the input and weight gradient relative L2 values were 0.00123 and 0.00170.
 
 The H16 trainer KDA core at B1×T512 took 235.07 / 1341.57 µs (IsoExec / FLA) in forward and 832.80 / 1831.58 µs in retained backward. These are eager event intervals with the FLA `chunk_kda` binding, seeded BF16 activations and no projections, optimizer or collective. Forward output relative L2 was 0.00501. All repeated IsoExec output and gradient tensors passed the byte comparison. [Raw gradient errors by operand](glm53-flash-bf16-attention-native.jsonl)
 
