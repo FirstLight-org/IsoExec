@@ -21,7 +21,7 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
     from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateTokensResponse
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
-    from bench_glm53_bf16_skyrl_serving import wave
+    from bench_glm53_bf16_skyrl_serving import routed_backend, wave
 
     model = os.environ.get("ISOEXEC_GLM53_WIRE_CHECKPOINT")
     prepared = os.environ.get("ISOEXEC_GLM53_WIRE_INPUTS")
@@ -70,6 +70,11 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
     async def verify():
         handler = CpuGeneration()
         app = FastAPI()
+
+        @app.get("/health")
+        async def healthy():
+            return {"status": "ok"}
+
         app.include_router(router)
         app.state.serving_tokens = handler
         with socket.socket() as sock:
@@ -85,15 +90,16 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                         break
                     await asyncio.sleep(0.01)
                 assert server.started
-                async with RemoteInferenceClient(
-                    proxy_url=address,
-                    server_urls=[address],
-                    model_name=model,
-                    data_parallel_size=1,
-                    tokenizer=tokenizer,
-                ) as client:
-                    output = tmp_path / "samples.jsonl"
-                    record = await wave(client, rows, 4, 1024, model, output)
+                async with routed_backend(address, tmp_path, 60) as proxy_url:
+                    async with RemoteInferenceClient(
+                        proxy_url=proxy_url,
+                        server_urls=[address],
+                        model_name=model,
+                        data_parallel_size=1,
+                        tokenizer=tokenizer,
+                    ) as client:
+                        output = tmp_path / "samples.jsonl"
+                        record = await wave(client, rows, 4, 1024, model, output)
                 captures = handler.events
                 assert Counter(x[0] for x in captures) == Counter({tuple(row["ids"]): 4 for row in rows})
                 assert len(captures) == len(set(x[1] for x in captures)) == 128
@@ -110,7 +116,7 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                 print(
                     json.dumps(
                         dict(
-                            backend="loopback-vllm-route-fixture",
+                            backend="skyrl-rust-router-to-vllm-route-fixture",
                             requests=len(captures),
                             unique_request_ids=128,
                             source_prompts=32,

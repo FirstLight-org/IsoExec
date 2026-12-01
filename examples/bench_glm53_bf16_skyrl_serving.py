@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 from hashlib import sha256
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import socket
@@ -146,11 +148,75 @@ async def wave(client, rows, repeats, limit, model, output):
     )
 
 
-async def measure(url, model, rows, out, sizes, tokenizer):
+def free_local_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def start_router_worker(backend_url, port, log):
+    # The standalone routing process has no model or CUDA workers.
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    from skyrl.backends.skyrl_train.inference_servers.utils import build_router_args
+    from skyrl.backends.skyrl_train.inference_servers.vllm_router import _run_router_with_logging
+    from skyrl.train.config.config import InferenceEngineConfig
+
+    # SkyRL's existing launcher normally publishes the router on its Ray
+    # node's routable address. This single-host runner keeps both listeners
+    # on loopback and uses the exact same worker entrypoint and routing policy.
+    cfg = InferenceEngineConfig(
+        router_init_kwargs=dict(
+            host="127.0.0.1", port=port, prometheus_host="127.0.0.1", prometheus_port=free_local_port()
+        )
+    )
+    router_args = build_router_args(cfg, server_urls=[backend_url])
+    _run_router_with_logging(router_args, str(log))
+
+
+@asynccontextmanager
+async def routed_backend(backend_url, output_dir, timeout):
+    import aiohttp
+
+    port = free_local_port()
+    proxy_url = f"http://127.0.0.1:{port}"
+    process = multiprocessing.get_context("spawn").Process(
+        target=start_router_worker,
+        args=(backend_url, port, output_dir / "router.log"),
+        name="skyrl-vllm-router",
+        daemon=True,
+    )
+    process.start()
+    start = perf_counter()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as session:
+            while True:
+                if not process.is_alive():
+                    raise RuntimeError(f"SkyRL router exited with {process.exitcode}")
+                try:
+                    async with session.get(proxy_url + "/health") as response:
+                        if response.status == 200:
+                            break
+                except (aiohttp.ClientError, TimeoutError):
+                    pass
+                if perf_counter() - start > timeout:
+                    raise TimeoutError(f"SkyRL router did not advertise healthy within {timeout}s")
+                await asyncio.sleep(0.2)
+        yield proxy_url
+    finally:
+        if process.is_alive():
+            process.terminate()
+        await asyncio.to_thread(process.join, 5)
+        if process.is_alive():
+            process.kill()
+            await asyncio.to_thread(process.join)
+        process.close()
+
+
+async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer):
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import RemoteInferenceClient
 
     async with RemoteInferenceClient(
-        proxy_url=url, server_urls=[url], model_name=model, data_parallel_size=1, tokenizer=tokenizer
+        proxy_url=proxy_url, server_urls=[backend_url], model_name=model, data_parallel_size=1, tokenizer=tokenizer
     ) as client:
         warm = await wave(client, rows[64:96], 4, 32, model, out / "warmup-trajectories.jsonl")
         (out / "warmup.json").write_text(json.dumps(warm) + "\n")
@@ -186,9 +252,7 @@ async def run(args):
     if any(out.iterdir()):
         raise FileExistsError(f"serving result directory is not empty: {out}")
     if not args.port:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            args.port = sock.getsockname()[1]
+        args.port = free_local_port()
     url = f"http://127.0.0.1:{args.port}"
     cmd = [
         sys.executable,
@@ -208,7 +272,8 @@ async def run(args):
         checkpoint=str(args.checkpoint),
         checkpoint_index_sha256=RELEASE_INDEX,
         prompt_manifest_sha256=sha256(args.inputs.read_bytes()).hexdigest(),
-        endpoint=url,
+        server_endpoint=url,
+        router="SkyRL consistent_hash",
         engine_seed=42,
         request_seed=None,
         generate_path="/inference/v1/generate",
@@ -241,14 +306,27 @@ async def run(args):
                 if perf_counter() - start > args.health_timeout:
                     raise TimeoutError(f"SkyRL health timed out after {args.health_timeout}s")
                 await asyncio.sleep(1)
-        init = perf_counter() - start
         from isoexec.models.glm5_3_flash.serving_receipt import verify
 
         workers = [json.loads(path.read_bytes()) for path in sorted(workers_dir.glob("rank-*.json"))]
         (out / "worker-models.json").write_text(json.dumps(workers, indent=2) + "\n")
         resolved = json.loads((out / "resolved.json").read_bytes())
         verify(workers, args.arm, verify_model(args.checkpoint), resolved["devices"])
-        throughput = await measure(url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer)
+        async with routed_backend(url, out, args.health_timeout) as proxy_url:
+            init = perf_counter() - start
+            (out / "router.json").write_text(
+                json.dumps(
+                    dict(
+                        proxy_url=proxy_url,
+                        backend_url=url,
+                        policy="consistent_hash",
+                        workers=1,
+                        kind="SkyRL vllm-router",
+                    )
+                )
+                + "\n"
+            )
+            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer)
         (out / "rollout.json").write_text(
             json.dumps(dict(**meta, init_s=init, generated_tok_s=throughput, primary_rounds=2), indent=2) + "\n"
         )
