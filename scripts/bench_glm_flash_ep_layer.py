@@ -334,14 +334,17 @@ def run(args, cfg, device):
                 raise ValueError("need two disjoint sets of checkpoint activations of the measured shape")
             samples_from_corpus = (corpus[:tokens].to(device), corpus[-tokens:].to(device))
             x.copy_(samples_from_corpus[0])
+        forward_context = torch.inference_mode if args.inference_mode else nullcontext
         def ours():
             if bindings is not None:
                 bindings.isoexec()
-            return iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=phase == "decode")
+            with forward_context():
+                return iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=phase == "decode")
         def theirs():
             if bindings is not None:
                 bindings.native()
-            return native(x)
+            with forward_context():
+                return native(x)
         with set_forward_context(None, cfg, num_tokens=tokens):
             modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
             with autotune(cache=getattr(args, "native_tuning_cache", None), tuning_buckets=(tokens,), round_up=True):
@@ -466,7 +469,7 @@ def run(args, cfg, device):
                 ratio_key = "isoexec_over_native" if info.get("checkpoint_dtype") == "bf16" else "isoexec_over_trtllm"
                 print(json.dumps(dict(phase=phase, tokens=tokens, tp=tp.size, ep=ep.size, shared=True,
                                       transport=transport, graph_transport=graph_transport if phase == "decode" or capture_prefill else None,
-                                      graph_replay=phase == "decode", overlap=mode,
+                                      graph_replay=phase == "decode", overlap=mode, inference_mode=args.inference_mode,
                                       isoexec_graph_segments=(chain.segments if phase == "decode" else
                                                               prefill_chain.segments if capture_prefill else None),
                                       checks=checks, median_us=med, round_us=samples, clean_rounds=clean,
@@ -525,6 +528,8 @@ def main():
     parser.add_argument("--ffn-backward", action="store_true", help="include autograd dgrad and wgrad costs")
     parser.add_argument("--ffn-backward-only", action="store_true", help="verify forward and time only its backward")
     parser.add_argument("--native-tuning-cache", help="FlashInfer's persistent tactic JSON for this device, EP and shape")
+    parser.add_argument("--inference-mode", action="store_true",
+                        help="run both provider forwards under the vLLM inference context, including graph recording")
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
     parser.add_argument("--rl-events", type=Path, nargs="+",
                         help="use shapes observed in these rollout replay logs for decode and prefill")
