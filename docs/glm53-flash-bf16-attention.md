@@ -306,6 +306,8 @@ The live engine uses PyTorch inference mode, which enables early reads of stable
 | TP4 H16, B8 × 512-token prefill | 560.70 / 404.64 | 487.52 / 405.15 | 1.203× |
 | TP8 H8, B8 × 512-token prefill | 343.14 / 235.33 | 271.55 / 235.23 | 1.154× |
 
+For numerical agreement against stock vLLM in inference mode, the on-chip prefill's output/state relative L2 errors were 0.00630/0.00551 at H16 and 0.00613/0.00549 at H8. The convolution-state relative L2 error was zero in both cases. For exact policy agreement within IsoExec, the official-weight O tests compare every output bit to independently materialized ascending FP32 leaves followed by the declared adjacent-pair tree. Each 4096-row cell checked 33,554,432 FP32 outputs across two activation images. Full-weight reassembly separately validated the final BF16 outputs from all TP2/4/8 rank subtrees. [Native numerical and independent scheduled-tree receipts](glm53-flash-bf16-attention-native.jsonl)
+
 The four-layer official BF16 scheduler test at TP1 ran 64 unique GSM8K prompts and generated 2048 tokens. The combined hash of generated IDs and FP32 chosen logprobs was `fa7d2c65094ef2d5b11f15f40495859bc1afa75c631450a99e4b846cda8a6bc1`. Of 399 KDA O projections, exactly 12 had 256 rows and used the eight-leaf on-chip path. The other 387 used the original evaluator, including all 21 captures. The trace also records 354 packed KDA prefill calls, 42 fused decode calls, real piecewise replay, cold/warm/reset prefix cache and agreement with the independent teacher-forced trainer. [Scheduler receipt](glm53-flash-bf16-attention-native.jsonl)
 
 ```bash
@@ -324,6 +326,21 @@ The public SkyRL GSM8K preparation used dataset revision `740312add88f781978c065
 ```bash
 "$PY" examples/bench_glm53_bf16_rollout.py prepare --checkpoint "$BF16_MODEL" --parquet "$DATA_DIR/train.parquet" --output "$RUN_ROOT/gsm128.json" --count 128
 "$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --expect-kda-roots
+```
+
+### Equal-instrumentation GSM8K O projection comparison
+
+The four-layer official BF16 checkpoint ran 128 unique public GSM8K prompts per wave with the prefix cache reset, 1024 query tokens per step and 32 generated tokens per request. A single warmed TP1 vLLM engine, a single physical B200 and one common dispatch hook served both evaluators. The reference was the exact preceding KDA O function loaded from its verified checkout. Timed regions cover request submission, generation and collection of the 4096 tokens and selected FP32 logprobs. Two initial waves warmed the providers. Eight measured waves followed in AB/BA order. Each wave checked the same output hash, admitted per-request token counts, qualifying O launch sizes and zero cached GSM prompt tokens. Each measured interval checked the GPU process list before and after generation. [Wave times, launch schedule, output and source hashes](glm53-flash-bf16-attention-native.jsonl)
+
+| Source and B200 | Old / new median ms | Old / new mean ms | Median new / old | Four adjacent new / old ratios |
+| --- | ---: | ---: | ---: | --- |
+| O release, GPU 5 | 486.10 / 491.29 | 483.92 / 489.61 | 1.011× | 1.026×, 0.970×, 1.043×, 1.010× |
+
+In the O-release test, all ten waves used 60 qualifying O projections and had scheduler/launch-shape hash `59dae8e42d1b5d79d79d1bbfef41026eae3bff24a2b80aafb5d506b7ccab171f`. The large slowdown seen in an unmatched single wave did not recur. This diagnostic measures the change of O implementation in the four-layer IsoExec engine. The full-checkpoint stock-vs-IsoExec rollout and SkyRL training steps measure their own workloads.
+
+```bash
+git worktree add --detach "$RUN_ROOT/kda-o-control" 4c60e075
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --gsm-waves 10 --ablate-kda-root --o-control-tree "$RUN_ROOT/kda-o-control"
 ```
 
 ## Matched B200 serving stages and trainer selection
