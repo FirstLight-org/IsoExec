@@ -820,7 +820,7 @@ class Glm5NextForConditionalGeneration(_Member, nn.Module):
         super().__init__()
         self.config = hf_config
         geom = self.geom = geometry_of(hf_config)
-        self.deployment = deployment = gcfg.deployment_from_env() if deployment is None else deployment
+        self.deployment = deployment = gcfg.deployment_from_env(geom) if deployment is None else deployment
         gcfg.admit(geom, deployment)
         self.embed = GlmEmbed(geom, deployment, device=device)
         self.layers = nn.ModuleList(GlmLayer(geom, deployment, i, device=device) for i in range(len(geom.layers)))

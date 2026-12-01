@@ -272,6 +272,10 @@ def test_admission_names_every_refusal_and_admits_the_ced_cuts():
     cfg = ced_geometry(raw("config.json"))
     for tp in (1, 2, 4, 8):
         admission.admit(cfg, _placement(tp=tp, side="engine"), "m")
+    from dataclasses import replace
+
+    nested = replace(_placement(tp=2, ep=4, side="engine"), dp=Axis(2, 0, object()))
+    admission.admit(cfg, nested, "m")
     admission.admit(cfg, _placement(tp=8, ep=8, side="engine"), "m")
     admission.admit(cfg, _placement(tp=1, ep=8, side="engine"), "m")
     admission.admit(cfg, _placement(tp=1, ep=8, side="trainer"), "m")       # the recipe's trainer layout

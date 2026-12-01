@@ -55,18 +55,23 @@ def main():
             # The published BF16 index pins the shard layout and identifies the exact release.
             if sha256(index).hexdigest() != "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f":
                 parser.error("expected the zai-org/GLM-5.3-Flash-BF16 release index at f9fed3b")
-        elif not json.loads(index).get("weight_map") or any(
-                key.endswith("_scale_inv") for key in json.loads(index)["weight_map"]):
-            parser.error("expected a BF16 slice with its own weight index")
+        else:
+            names = json.loads(index)["weight_map"]
+            if not names or any(key.endswith("_scale_inv") for key in names):
+                parser.error("expected a BF16 slice with its own weight index")
     if any(not (data / filename).is_file() for filename in ("train.parquet", "validation.parquet")):
         parser.error("GSM8K requires both train.parquet and validation.parquet")
-    gcfg.admit(geometry, deployment)
+    if args.native:
+        gcfg.admit_engine(geometry, deployment)
+        gcfg.admit_trainer(geometry, deployment)
+    else:
+        gcfg.admit(geometry, deployment)
     engine, trainer = deployment.engine, deployment.trainer
     if args.gpus != deployment.gpus_per_node:
         raise SystemExit(f"deployment {deployment.name!r} declares {deployment.gpus_per_node} GPUs per node "
                          f"(engine: {engine.count} x tp {engine.tp}; trainer: tp {trainer.tp} x dp {trainer.dp}); "
                          f"this run was given {args.gpus}")
-    digest = gcfg.program_identity(geometry, deployment)["digest"]
+    program = "stock SkyRL/vLLM BF16" if args.native else f"IsoExec schedule {gcfg.program_identity(geometry, deployment)['digest']}"
     cudagraph_mode = "FULL_DECODE_ONLY" if deployment.cuda_graphs else "NONE"
     compilation = {"mode": 0, "cudagraph_mode": cudagraph_mode}
     if deployment.piecewise_graphs:
@@ -81,7 +86,7 @@ def main():
     print(f"[GLM-5.3-Flash] deployment {deployment.name}: {deployment.nodes} x {deployment.gpus_per_node} GPUs; engine "
           f"{engine.count} x (tp {engine.tp}, ep {engine.ep}, dp {engine.dp}); trainer tp {trainer.tp}, ep {trainer.ep}, "
           f"etp {trainer.etp}, dp {trainer.dp}, sp {trainer.tp > 1 if args.native else trainer.sequence_parallel}; engine cudagraph_mode {cudagraph_mode}; "
-          f"identity {digest} (shared part {deployment.shared()})", flush=True)
+          f"{program}", flush=True)
     freeze = os.environ.get("ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS", "0")
     # the run's audit states its trained set (a one-card run of the extended slice freezes the routed
     # experts -- three MoE layers with trained experts do not fit one card -- and must say so)

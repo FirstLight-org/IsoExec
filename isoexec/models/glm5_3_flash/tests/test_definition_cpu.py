@@ -134,6 +134,26 @@ def test_every_slice_checkpoint_key_lands_on_one_parameter():
     assert len(taps) == 9 and all(got[n][0][1] for n in taps)
 
 
+def test_bf16_release_maps_every_projection_directly(monkeypatch):
+    monkeypatch.delenv(gcfg.DEPLOYMENT_ENV, raising=False)
+    config = raw("slice_l4_config.json")
+    del config["quantization_config"]
+    keys = [key for key in raw("slice_l4_keys.json") if not key.endswith("_scale_inv")]
+    names, sources, skipped, unknown = _coverage(config, keys)
+    assert not skipped and not unknown and set(sources) == set(names)
+    reference = SOURCE.build_meta(config)
+    assert reference.deployment.projection == "bf16_master"
+    assert all(not layer.fp8_projections() for layer in reference.layers)
+    assert not any(name.endswith((".codes", ".exponents")) for name in names)
+    for key in ("layers.3.sparse.o_proj.weight", "layers.3.mlp.experts.0.gate_proj.weight"):
+        assert len(sources[key]) == 1 and not sources[key][0][1]
+        assert names[key].dtype == torch.bfloat16
+    assert not reference.layers[3].sparse.weights("sparse").o_proj.fp8
+    assert not reference.layers[3].mlp.experts["0"].weights("mlp").down.fp8
+    with pytest.raises(gcfg.GlmConfigError, match="GLM_CHECKPOINT_DTYPE"):
+        gcfg.admit(reference.geom, gcfg.Deployment(projection="fp8_checkpoint"))
+
+
 def test_every_released_checkpoint_key_lands_or_is_a_declared_tower():
     # the fixture keeps routed experts 0 and 287 of every layer (the full index has 76,108 keys)
     names, got, skipped, unknown = _coverage(raw("config.json"), raw("keys.json"))

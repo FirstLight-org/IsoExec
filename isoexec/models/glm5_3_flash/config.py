@@ -83,6 +83,11 @@ def geometry(raw: dict) -> GlmGeometry:
     """From a parsed ``config.json`` (the root or its ``text_config``)."""
     c = raw.get("text_config", raw)
     lin = c.get("linear_attn_config", {})
+    quantization = raw.get("quantization_config") or {}
+    if quantization and quantization.get("quant_method") != "fp8":
+        raise GlmConfigError("GLM_CHECKPOINT_DTYPE", f"unsupported quantization {quantization.get('quant_method')!r}")
+    # Text-only geometry from the older release omits the outer checkpoint metadata.
+    checkpoint_fp8 = bool(quantization) or "text_config" not in raw
     g = GlmGeometry(
         hidden=c["hidden_size"], layers=tuple(c["layer_types"]), heads=c["num_attention_heads"],
         q_lora_rank=c["q_lora_rank"], kv_lora_rank=c["kv_lora_rank"], qk_nope_head_dim=c["qk_nope_head_dim"],
@@ -96,7 +101,7 @@ def geometry(raw: dict) -> GlmGeometry:
         linear_conv_kernel=lin.get("short_conv_kernel_size", 4), swiglu_limit=c.get("swiglu_limit", 10.0),
         routed_scaling_factor=c.get("routed_scaling_factor", 2.5),
         intermediate_size=c.get("intermediate_size", 0), moe_intermediate_size=c.get("moe_intermediate_size", 0),
-        checkpoint_fp8=(raw.get("quantization_config") or {}).get("quant_method") == "fp8" if "text_config" in raw else True,
+        checkpoint_fp8=checkpoint_fp8,
         **_subset(raw.get("isoexec_subset"), len(c["layer_types"])))
     validate(g)
     return g
@@ -267,11 +272,13 @@ class Deployment:
 DEPLOYMENT_ENV = "ISOEXEC_GLM53_DEPLOYMENT"
 
 
-def deployment_from_env() -> Deployment:
+def deployment_from_env(geom: GlmGeometry | None = None) -> Deployment:
     import os
 
     path = os.environ.get(DEPLOYMENT_ENV, "").strip()
-    return Deployment.load(path) if path else Deployment()
+    if path:
+        return Deployment.load(path)
+    return Deployment(projection="bf16_master") if geom is not None and not geom.checkpoint_fp8 else Deployment()
 
 
 def expert_ownership(experts: int, ep: int) -> tuple[tuple[int, int], ...]:
@@ -351,6 +358,8 @@ def admit(g: GlmGeometry, d: Deployment) -> None:
         raise GlmConfigError("GLM_POOLED_KEYS", f"{d.pooled_keys!r}: only the bf16 pooled-key selector is implemented")
     if d.projection not in PROJECTIONS:
         raise GlmConfigError("GLM_PROJECTION", f"{d.projection!r}; one of {PROJECTIONS}")
+    if not g.checkpoint_fp8 and d.projection == "fp8_checkpoint":
+        raise GlmConfigError("GLM_CHECKPOINT_DTYPE", "FP8 projection requires an FP8 checkpoint; this release is BF16")
     if d.target_batch is not None and (type(d.target_batch) is not int or d.target_batch < 1):
         raise GlmConfigError("GLM_TARGET_BATCH", f"{d.target_batch!r}: concurrent requests per engine, or null")
     declared = kernel_lane_declaration()
