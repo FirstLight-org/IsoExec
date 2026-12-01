@@ -28,6 +28,8 @@ def check_hyperhead(device):
         dy = torch.randn((rows, width), generator=gen).to(device, torch.bfloat16)
         if rows:
             dy[0, 0] = -0.0
+        with torch.inference_mode():
+            serving = layers.hyperhead(x)
         y = layers.hyperhead(x)
         (gx,) = torch.autograd.grad(y, x, dy)
         ref = x.detach().float()[:, 0]
@@ -35,6 +37,7 @@ def check_hyperhead(device):
             ref = ref + x.detach().float()[:, slot]
         ref = (ref / count).bfloat16()
         dx = (dy.float() / count).bfloat16()[:, None].expand_as(x)
+        assert torch.equal(serving.view(torch.int16), ref.view(torch.int16))
         assert torch.equal(y.view(torch.int16), ref.view(torch.int16))
         assert torch.equal(gx.view(torch.int16), dx.view(torch.int16))
 

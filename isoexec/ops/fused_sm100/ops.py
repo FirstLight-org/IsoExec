@@ -50,15 +50,19 @@ def stream_mean_reference(streams):
     return (total / x.shape[1]).to(streams.dtype)
 
 
+def _stream_mean(streams):
+    if not streams.is_cuda:
+        return stream_mean_reference(streams)
+    out = streams.new_empty((streams.shape[0], streams.shape[2]))
+    extension().hyperhead_forward(streams.contiguous(), out)
+    return out
+
+
 class _Hyperhead(torch.autograd.Function):
     @staticmethod
     def forward(ctx, streams):
-        rows, ctx.streams, width = streams.shape
-        if not streams.is_cuda:
-            return stream_mean_reference(streams)
-        out = streams.new_empty((rows, width))
-        extension().hyperhead_forward(streams.contiguous(), out)
-        return out
+        ctx.streams = streams.shape[1]
+        return _stream_mean(streams)
 
     @staticmethod
     def backward(ctx, dy):
@@ -71,7 +75,9 @@ class _Hyperhead(torch.autograd.Function):
 
 def hyperhead(streams):
     """Stream-ordered FP32 mean, IEEE division and one rounding per output or input gradient."""
-    return _Hyperhead.apply(streams)
+    if torch.is_grad_enabled() and streams.requires_grad:
+        return _Hyperhead.apply(streams)
+    return _stream_mean(streams)
 
 
 def argmax_rows(x: torch.Tensor) -> torch.Tensor:

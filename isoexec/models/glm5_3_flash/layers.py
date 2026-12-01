@@ -139,11 +139,9 @@ def mhc_merge(streams, output, post, comb):
 def hyperhead(streams):
     """Mean over the stream axis before the final norm: FP32 left-to-right sum, IEEE division by the stream count, one
     rounding. The trainable CUDA entry uses the fused forward and its matching stream-wise adjoint."""
-    from isoexec.ops.fused_sm100.ops import hyperhead as fused, stream_mean_reference
+    from isoexec.ops.fused_sm100.ops import hyperhead as fused
 
-    if torch.is_grad_enabled() and streams.requires_grad:
-        return fused(streams)
-    return stream_mean_reference(streams)
+    return fused(streams)
 
 
 # ---------------------------------------------------------------------------------------------------- embedding
