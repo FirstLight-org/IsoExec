@@ -63,3 +63,8 @@ The four-node preflight also records one JSON rank map per actual launch. Run th
 ## Two-rank persistent BF16 expert returns
 
 Two B200 ranks exercised the GLM post-down MegaMoE implementation over NVLink. The test read the physical FP32 return buffer at each home rank, before scoring, and compared each selected expert and the shared expert to separately evaluated dense projections. The inputs used H4096, I2048, eight routed experts and top-2 selections. For 1, 3, 8, 32 and 128 global rows, the eager call and two graph replays with new routes and scores matched all **6,340,608** returned FP32 words and **4,227,072** replicated BF16 output words. This includes a rank with no home rows when the global batch is one. The test checks data type and arithmetic on a single NVLink domain. The released 288-expert layer and multi-host NCCL require their own measurements. [Per-rank word counts and source revision](glm53-flash-bf16-persistent-moe.jsonl)
+
+
+## Four physical B200s on one host
+
+The engine MoE test completed on device indices 0, 1, 2 and 3 with TP4/EP4. All four ranks passed the 288-expert H4096 released-geometry eager smoke at engine capacity 4,096. A second 64-expert H512 fixture checked eager output, CUDA graph row counts 1/7/128 and updates of two weight storages on each rank. The fixtures use reproducible operands. A native distributed timing pair and cross-host traffic still require separate measurements. [Rank receipts, source commit and log hashes](glm53-flash-bf16-persistent-moe.jsonl)
