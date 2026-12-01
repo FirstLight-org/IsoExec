@@ -38,6 +38,12 @@ A separate 32-rank Gloo run on the same one host used the full hidden width of 4
 
 At 128 rows, the TP4 CPU gather/tree took 18.72 ms and native SUM followed by a BF16 cast took 6.63 ms. All owner and return-slot checks passed at each routing density. The native and IsoExec three-exchange substeps use identical Gloo primitives, so the skewed case also measures the cost of a single heavily loaded recipient. The larger gap for the complete round trip includes rank-local packing, the address-marker computation and restoration. [Per-round results](glm53-flash-bf16-comm-gloo.jsonl)
 
+## Physical two-B200 NCCL controls
+
+Two distinct B200s on one host ran TP2/EP2 with hidden width 4,096. Five timed rounds report synchronized wall time on the slowest rank. The 128-row KDA output tree, starting from an already computed FP32 subtree on each rank, measured 107.45 µs versus 54.21 µs for stock SUM and the BF16 cast. The exact adjacent-rank tree passed for 1, 32 and 128 rows. A 1,048,576-element replicated FP32 gradient passed its rank-order check and took 498.52 µs versus 72.16 µs for stock SUM. At two ranks the current ordered-gradient dispatcher uses the chunked gather. The owner-sharded implementation starts at three ranks for sufficiently large tensors.
+
+In the 128-row EP test the deliberately empty first home rank left 127 tokens on the second. With spread routes, the two owners received 511 and 505 rows. The three already-packed IsoExec exchanges took 131.9 µs, versus 125.2 µs using the stock primitives. Under skew the ownership was 893 and 123 rows and the corresponding times were 170.0 and 149.7 µs. Planning, packing, exchanging, labeling the received rows and restoring them to the original token slots took 511.5 and 515.5 µs for the two inputs. All owner, slot and root checks passed. These controls isolate transport and restoration from the expert GEMMs. [Two-B200 individual rounds and checks](glm53-flash-bf16-comm-nccl-tp2.jsonl)
+
 ## Measure the production topology
 
 From the checkout and pinned environment, launch the same command on each allocated host with its own node rank. These shapes use hidden width 4096 and the 8,388,608 FP32 elements of a shared [2048,4096] projection gradient. Output includes per-rank host identities and GPU UUIDs, local home/owner token counts, parity checks, and every round on the actual NCCL groups.
