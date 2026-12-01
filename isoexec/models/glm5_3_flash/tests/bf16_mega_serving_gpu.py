@@ -22,7 +22,7 @@ def main():
     if world > 1:
         dist.init_process_group("nccl", device_id=device)
     try:
-        count, k, hidden, inter = (288, 8, 4096, 2048) if args.release_shape else (8, 2, 512, 256)
+        count, k, hidden, inter = (288, 8, 4096, 2048) if args.release_shape else (64, 4, 512, 256)
         ep = parallel.EpGroup.of(count, DistComm(dist.group.WORLD)) if world > 1 else None
         tp = parallel.DistTp(dist.group.WORLD) if world > 1 else None
         ids = ep.local if ep is not None else tuple(range(count + 1))
