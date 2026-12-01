@@ -26,18 +26,19 @@ template <> struct Cvt<__half> {
   __device__ static __half down(float v) { return __float2half_rn(v); }
 };
 
-// One thread owns one (row, h) output element (vector width 1 keeps the program obviously
-// independent of alignment; the loads are coalesced across h and memory-bound).
-template <typename T, int VEC>
+// For aligned vectors a CTA owns a hidden tile. Four-stream mappings expose every source stream
+// and the IEEE divisor at compile time. Each lane retains stream 0 through 3 in FP32 order.
+template <typename T, int VEC, int FixedStreams = 0>
 __global__ void __launch_bounds__(256) fwd_kernel(const T *__restrict__ x, T *__restrict__ y,
                                                   int64_t rows, int n, int64_t H) {
   const int64_t hv = H / VEC;
-  const int64_t total = rows * hv;
-  const float fn = (float)n;
-  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-       i += (int64_t)gridDim.x * blockDim.x) {
-    const int64_t r = i / hv, h = (i - r * hv) * VEC;
-    const T *src = x + (r * n) * H + h;
+  const int streams = FixedStreams ? FixedStreams : n;
+  const float fn = (float)streams;
+  const int64_t vector = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (vector >= hv) return;
+  const int64_t h = vector * VEC;
+  for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+    const T *src = x + (r * streams) * H + h;
     float acc[VEC];
     {
       alignas(16) T v[VEC];
@@ -45,7 +46,7 @@ __global__ void __launch_bounds__(256) fwd_kernel(const T *__restrict__ x, T *__
 #pragma unroll
       for (int e = 0; e < VEC; ++e) acc[e] = Cvt<T>::up(v[e]);
     }
-    for (int s = 1; s < n; ++s) {
+    for (int s = 1; s < streams; ++s) {
       alignas(16) T v[VEC];
       *reinterpret_cast<uint4 *>(v) = *reinterpret_cast<const uint4 *>(src + (int64_t)s * H);
 #pragma unroll
@@ -73,22 +74,23 @@ __global__ void __launch_bounds__(256) fwd_scalar(const T *__restrict__ x, T *__
   }
 }
 
-template <typename T, int VEC>
+template <typename T, int VEC, int FixedStreams = 0>
 __global__ void __launch_bounds__(256) bwd_kernel(const T *__restrict__ dy, T *__restrict__ dx,
                                                   int64_t rows, int n, int64_t H) {
   const int64_t hv = H / VEC;
-  const int64_t total = rows * hv;
-  const float fn = (float)n;
-  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-       i += (int64_t)gridDim.x * blockDim.x) {
-    const int64_t r = i / hv, h = (i - r * hv) * VEC;
+  const int streams = FixedStreams ? FixedStreams : n;
+  const float fn = (float)streams;
+  const int64_t vector = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (vector >= hv) return;
+  const int64_t h = vector * VEC;
+  for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
     alignas(16) T v[VEC];
     *reinterpret_cast<uint4 *>(v) = *reinterpret_cast<const uint4 *>(dy + r * H + h);
     alignas(16) T o[VEC];
 #pragma unroll
     for (int e = 0; e < VEC; ++e) o[e] = Cvt<T>::down(__fdiv_rn(Cvt<T>::up(v[e]), fn));
-    for (int s = 0; s < n; ++s)
-      *reinterpret_cast<uint4 *>(dx + (r * n + s) * H + h) = *reinterpret_cast<uint4 *>(o);
+    for (int s = 0; s < streams; ++s)
+      *reinterpret_cast<uint4 *>(dx + (r * streams + s) * H + h) = *reinterpret_cast<uint4 *>(o);
   }
 }
 
@@ -116,10 +118,16 @@ static void run_fwd(const at::Tensor &x, at::Tensor &y, int64_t rows, int n, int
   const T *xp = reinterpret_cast<const T *>(x.data_ptr());
   T *yp = reinterpret_cast<T *>(y.data_ptr());
   const bool aligned = (H % VEC == 0) && ((uintptr_t)xp % 16 == 0) && ((uintptr_t)yp % 16 == 0);
-  if (aligned)
-    fwd_kernel<T, VEC><<<blocks_for(rows * (H / VEC)), 256, 0, st>>>(xp, yp, rows, n, H);
-  else
+  if (aligned) {
+    const int threads = 128;
+    dim3 grid((H / VEC + threads - 1) / threads, rows < 65535 ? rows : 65535);
+    if (n == 4)
+      fwd_kernel<T, VEC, 4><<<grid, threads, 0, st>>>(xp, yp, rows, n, H);
+    else
+      fwd_kernel<T, VEC><<<grid, threads, 0, st>>>(xp, yp, rows, n, H);
+  } else {
     fwd_scalar<T><<<blocks_for(rows * H), 256, 0, st>>>(xp, yp, rows, n, H);
+  }
 }
 
 template <typename T, int VEC>
@@ -127,10 +135,16 @@ static void run_bwd(const at::Tensor &dy, at::Tensor &dx, int64_t rows, int n, i
   const T *gp = reinterpret_cast<const T *>(dy.data_ptr());
   T *xp = reinterpret_cast<T *>(dx.data_ptr());
   const bool aligned = (H % VEC == 0) && ((uintptr_t)gp % 16 == 0) && ((uintptr_t)xp % 16 == 0);
-  if (aligned)
-    bwd_kernel<T, VEC><<<blocks_for(rows * (H / VEC)), 256, 0, st>>>(gp, xp, rows, n, H);
-  else
+  if (aligned) {
+    const int threads = 128;
+    dim3 grid((H / VEC + threads - 1) / threads, rows < 65535 ? rows : 65535);
+    if (n == 4)
+      bwd_kernel<T, VEC, 4><<<grid, threads, 0, st>>>(gp, xp, rows, n, H);
+    else
+      bwd_kernel<T, VEC><<<grid, threads, 0, st>>>(gp, xp, rows, n, H);
+  } else {
     bwd_scalar<T><<<blocks_for(rows * H), 256, 0, st>>>(gp, xp, rows, n, H);
+  }
 }
 
 void forward_cuda(const at::Tensor &x, at::Tensor y) {
