@@ -75,6 +75,8 @@ def main():
     fused = torch.cat([w.q_a_proj.master, w.kv_a_proj_with_mqa.master])
     kw = torch.cat([w.wk.master, w.weights_proj.master])
     fp32score = w.weights_proj.master.T.contiguous().float()
+    native_norm_weight = w.k_norm_weight.float()
+    native_norm_bias = w.k_norm_bias.float()
     def stock(x, wt):
         return native(None, x, wt, None)
     def reference(x, weight):
@@ -96,7 +98,7 @@ def main():
             return F.layer_norm(key, (g.index_head_dim,), w.k_norm_weight,w.k_norm_bias,1e-6), iso.linear(x,w.weights_proj)
         def stock_index():
             key=stock(x,kw)[:, :g.index_head_dim]
-            return (_fused_indexer_k_norm(key, w.k_norm_weight.float(),w.k_norm_bias.float(),g.index_head_dim,1e-6),
+            return (_fused_indexer_k_norm(key, native_norm_weight,native_norm_bias,g.index_head_dim,1e-6),
                     torch.mm(x.float(),fp32score))
         cases={
             "qkv_a": ((x,), (lambda: (iso.linear(x,w.q_a_proj),iso.linear(x,w.kv_a_proj_with_mqa)),
