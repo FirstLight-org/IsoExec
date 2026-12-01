@@ -118,7 +118,7 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
     modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
 
     def stage(name, candidate, expected, *, control=None, label="vllm", captured=True, shared_check=None):
-        if args.ffn_backward_only and not name.endswith(".backward"):
+        if name in args.ffn_completed or (args.ffn_backward_only and not name.endswith(".backward")):
             return
         output = candidate()
         verified = exact(output, expected()) if shared_check is None else shared_check

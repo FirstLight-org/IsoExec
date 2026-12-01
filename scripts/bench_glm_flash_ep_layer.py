@@ -425,6 +425,8 @@ def main():
     parser.add_argument("--capture-prefill", action="store_true", help="also time and verify a capturable prefill arm")
     parser.add_argument("--ffn-components", action="store_true",
                         help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
+    parser.add_argument("--ffn-completed", nargs="*", default=[], metavar="STAGE",
+                        help="verified component stages carried forward by the per-shape supervisor")
     parser.add_argument("--ffn-backward", action="store_true", help="include autograd dgrad and wgrad costs")
     parser.add_argument("--ffn-backward-only", action="store_true", help="verify forward and time only its backward")
     parser.add_argument("--native-tuning-cache", help="FlashInfer's persistent tactic JSON for this device, EP and shape")
