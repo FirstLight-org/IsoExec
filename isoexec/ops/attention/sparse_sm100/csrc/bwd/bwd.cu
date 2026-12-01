@@ -119,13 +119,44 @@ __global__ void ranges_kernel(const int *__restrict__ idx, int64_t idx_stride, c
     ranges[i] = make_int2(lower_bound_valid(row, n, kb * KB), lower_bound_valid(row, n, (kb + 1) * KB));
 }
 
+// A CTA owns one complete key. Its lanes carry independent four-column accumulators
+// in registers across all query rows and slots, starting from the preceding chunk.
+constexpr int RB = 256;
+__global__ void reduce_one_key_kernel(const float *__restrict__ rows, const int2 *__restrict__ ranges,
+                                      float *__restrict__ acc, int C, int K, int D, int S) {
+    __shared__ int2 span[RB];
+    const int key = blockIdx.x;
+    const int column = threadIdx.x;
+    const int columns = D / 4;
+    float4 *out = reinterpret_cast<float4 *>(acc) + static_cast<int64_t>(key) * columns;
+    float4 value = column < columns ? out[column] : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 *src = reinterpret_cast<const float4 *>(rows);
+    for (int first = 0; first < C; first += RB) {
+        const int count = min(RB, C - first);
+        for (int i = threadIdx.x; i < count; i += blockDim.x)
+            span[i] = ranges[static_cast<int64_t>(first + i) * S + key];
+        __syncthreads();
+        if (column < columns) {
+            for (int i = 0; i < count; ++i) {
+                const int2 slots = span[i];
+                for (int slot = slots.x; slot < slots.y; ++slot) {
+                    const int64_t offset = (static_cast<int64_t>(first + i) * K + slot) * columns;
+                    const float4 x = __ldg(src + offset + column);
+                    value.x += x.x; value.y += x.y; value.z += x.z; value.w += x.w;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (column < columns) out[column] = value;
+}
+
 // rows: fp32 [C, K, D]; acc: fp32 [S, D] (read-modify-write, owned per key block).  ONE chain per key:
 // a thread owns one float4 column of the block's KB keys, starts from acc (the previous chunks' value) and
 // adds the chunk's sources in ascending (row, slot) order, then stores acc.  Over the call this is
 // dKV[j] = ((0 + c_1) + c_2) + ... over j's sources in ascending query row (slot order inside a row), so the
 // bits do not depend on the chunking or on other sequences' rows in the call (they never select j).
 // The CTA stages RB rows' slot ranges in SMEM cooperatively so the walk is not latency bound.  No atomics.
-constexpr int RB = 256;
 template<int KB>
 __global__ void reduce_kernel(const float *__restrict__ rows, const int *__restrict__ idx, int64_t idx_stride,
                               const int2 *__restrict__ ranges, float *__restrict__ acc, int C, int K, int D, int S, int nkb) {
@@ -221,15 +252,23 @@ void reduce(const torch::Tensor &rows, const torch::Tensor &idx, const c10::opti
     const int C = (int)rows.size(0), K = (int)rows.size(1), D = (int)rows.size(2), S = (int)acc.size(0);
     TORCH_CHECK(rows.is_contiguous() && acc.is_contiguous() && D % 4 == 0 && acc.size(1) == D && D / 4 <= 256);
     constexpr int KB = 8;
-    const int nkb = (S + KB - 1) / KB;
+    const bool single_key = S <= 2048;
+    const int keys_per_cta = single_key ? 1 : KB;
+    const int nkb = (S + keys_per_cta - 1) / keys_per_cta;
     auto ranges = torch::empty({(int64_t)C * nkb * 2}, idx.options());
     auto stream = c10::cuda::getCurrentCUDAStream();
     const int64_t n = (int64_t)C * nkb;
     ranges_kernel<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(idx.data_ptr<int>(), idx.stride(0),
-        topk_length ? topk_length->data_ptr<int>() : nullptr, (int)t0, C, K, nkb, KB,
+        topk_length ? topk_length->data_ptr<int>() : nullptr, (int)t0, C, K, nkb, keys_per_cta,
         reinterpret_cast<int2 *>(ranges.data_ptr<int>()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const int GT = ((D / 4 + 31) / 32) * 32;              // one thread per float4 column
+    if (single_key) {
+        reduce_one_key_kernel<<<S, GT, 0, stream>>>(rows.data_ptr<float>(),
+            reinterpret_cast<const int2 *>(ranges.data_ptr<int>()), acc.data_ptr<float>(), C, K, D, S);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
     const size_t smem = (size_t)KB * D * sizeof(float);
     cudaFuncSetAttribute(reduce_kernel<KB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     reduce_kernel<KB><<<nkb, GT, smem, stream>>>(
