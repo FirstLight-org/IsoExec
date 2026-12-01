@@ -281,7 +281,7 @@ def run(args, cfg, device):
             return native(x)
         with set_forward_context(None, cfg, num_tokens=tokens):
             modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
-            with autotune(tuning_buckets=(tokens,), round_up=True):
+            with autotune(cache=getattr(args, "native_tuning_cache", None), tuning_buckets=(tokens,), round_up=True):
                 theirs()
             ours()
             torch.cuda.synchronize()
@@ -427,6 +427,7 @@ def main():
                         help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
     parser.add_argument("--ffn-backward", action="store_true", help="include autograd dgrad and wgrad costs")
     parser.add_argument("--ffn-backward-only", action="store_true", help="verify forward and time only its backward")
+    parser.add_argument("--native-tuning-cache", help="FlashInfer's persistent tactic JSON for this device, EP and shape")
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
     parser.add_argument("--rl-events", type=Path, nargs="+",
                         help="use shapes observed in these rollout replay logs for decode and prefill")

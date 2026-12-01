@@ -100,7 +100,7 @@ def run_components(args, cfg, native, iso, w, info, measure, bindings):
         with set_forward_context(None, cfg, num_tokens=tokens):
             if not args.ffn_backward_only:
                 bindings.native()
-                with autotune(tuning_buckets=(tokens,), round_up=True):
+                with autotune(cache=args.native_tuning_cache, tuning_buckets=(tokens,), round_up=True):
                     native(x)
                 actual_native_kernels(native, x, info)
             bindings.isoexec()
