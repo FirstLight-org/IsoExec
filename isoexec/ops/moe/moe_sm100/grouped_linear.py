@@ -21,10 +21,14 @@ def grouped_leaves(width, k, paired, target_batch):
 
 def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts):
     """Sparse BF16 projections qualified with the declared logical K leaves on SM100."""
-    if capability == (10, 0) and target_batch == 128 and 0 < routes <= 8 * experts and (paired, width, k, leaves) in (
+    if capability != (10, 0) or target_batch != 128 or routes <= 0 or (paired, width, k, leaves) not in (
         (True, 2048, 4096, 2), (False, 4096, 2048, 1)
     ):
+        return 0
+    if routes <= 8 * experts:
         return 32
+    if routes <= 32 * experts:
+        return 64
     return 0
 
 

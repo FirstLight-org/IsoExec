@@ -222,7 +222,7 @@ def test_default_serving_dispatch(full_bank, monkeypatch):
     ref.grouped = False
     w = replace(full_bank, cache={})
     graphs_by_tokens = {}
-    for tokens, tile in ((128, 32), (256, 32), (1024, 0)):
+    for tokens, tile in ((128, 32), (256, 32), (1024, 64), (4096, 0)):
         x = torch.randn((tokens, 4096), device="cuda", dtype=torch.bfloat16)
         assert iso._grouped_for(x, w)
         assert not iso._grouped_for(x[:, :2048], w)
@@ -233,14 +233,14 @@ def test_default_serving_dispatch(full_bank, monkeypatch):
             y = iso.moe(x, w)
         assert graph.breaks == 0 and graph.segments == 1
         graphs_by_tokens[tokens] = (x, y, graph)
-    assert len(w.cache["grouped_bf16"]) == 2
+    assert len(w.cache["grouped_bf16"]) == 3
     original = w.experts[-1].down.master
     try:
         for update in (False, True):
             if update:
                 w.experts[-1].down.master = torch.zeros_like(original)
                 call(iso.refresh, [w])
-            for tokens in (1024, 128, 256):
+            for tokens in (1024, 128, 4096, 256):
                 x, y, graph = graphs_by_tokens[tokens]
                 x.copy_(torch.randn_like(x))
                 call(graph.replay)

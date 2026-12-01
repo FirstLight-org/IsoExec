@@ -37,7 +37,8 @@ def test_projection_geometry_and_schedule(paired, n, k, leaves, want):
     assert token_tile_for((10, 0), target_batch=128, routes=800, **kwargs) == want
     assert token_tile_for((9, 0), target_batch=128, routes=800, **kwargs) == 0
     assert token_tile_for((10, 0), target_batch=None, routes=800, **kwargs) == 0
-    assert token_tile_for((10, 0), target_batch=128, routes=801, **kwargs) == 0
+    assert token_tile_for((10, 0), target_batch=128, routes=801, **kwargs) == (64 if want else 0)
+    assert token_tile_for((10, 0), target_batch=128, routes=3201, **kwargs) == 0
 
 
 def test_generic_grouped_support_does_not_depend_on_tuned_projection_dimensions():
