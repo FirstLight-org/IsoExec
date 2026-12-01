@@ -141,15 +141,20 @@ def forward_routed(x, ids, scores, packed, ep=None, *, use_peers=True, direct=Fa
         handle.barrier(channel=1)
         return peer_combine(ptrs, rows, scores, x.shape[1], compact.row_capacity(dest.numel(), peer_groups, 16))
     roots, dest, rows = compact.experts(x, ids, packed, owner, local, ep.rank, ep.size)
+    return finish_roots(roots, dest, rows, scores, ep, region, prefill=prefill)
+
+
+def finish_roots(roots, dest, rows, scores, ep, region, *, prefill=False, glue="native"):
+    """Return unweighted expert rows in FP32 and fold in original slot order on replicated TP inputs."""
     if region is not None:
         buf, handle, ptrs = region
         # A graph can replay the same region on every iteration. Wait for all previous readers before reuse.
         handle.barrier(channel=0)
         pack_roots(roots, dest, out=buf[:dest.numel()])
         handle.barrier(channel=1)
-        return peer_combine(ptrs, rows, scores, x.shape[1])
+        return peer_combine(ptrs, rows, scores, roots.shape[1])
     ragged = False
     if prefill and not torch.cuda.is_current_stream_capturing():
         from isoexec.ops.collectives.node_local import one_host
         ragged = not one_host(ep.comm.group)
-    return nccl_combine(roots, dest, rows, scores, ep.comm.group, ep.size, ep.rank, ragged=ragged)
+    return nccl_combine(roots.float(), dest, rows, scores, ep.comm.group, ep.size, ep.rank, glue=glue, ragged=ragged)

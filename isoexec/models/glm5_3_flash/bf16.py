@@ -150,6 +150,22 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         return restore(self._exchange(home, w, ep))
 
     def moe(self, x, w, ep=None, tp=None, decode=False):
+        mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP")
+        if (self.grouped and not torch.is_grad_enabled() and ep is not None
+                and ep.rollout_token_limit is None and ep.emap.shared_home
+                and mode in ("replicated_decode", "replicated_direct", "replicated_nccl")):
+            from isoexec.ops.moe.glm_checkpoint_sm100 import replicated
+
+            if 0 < x.shape[0] <= replicated.MAX_TOKENS and parallel.colocated_tp_ep(tp, ep):
+                from .bf16_replicated import forward_routed
+
+                # A descriptor created inside capture would copy stale host-side TMA pointers at replay.
+                # The first, cold call runs outside capture, as does any pointer refresh after weight sync.
+                cached = w.cache.get("grouped_bf16")
+                if not graphs.capturing() or (cached is not None and cached[0] == self.target_batch):
+                    ids, scores = seams.route(x, w)
+                    return forward_routed(x, w, ep, self.target_batch, ids, scores,
+                                          use_peers=mode != "replicated_nccl")
         if graphs.capturing():
             from .grouped_bf16 import prepared
 
