@@ -62,10 +62,10 @@ def _header(path: Path) -> dict:
 #: Device bytes a side holds per FP8 PARAMETER of the checkpoint (one E4M3 code = 1 B in the file).
 #: ``fp8_checkpoint``: the trainer holds the BF16 master (2 B), the registered operand (1 B: the codes; what the
 #: weight stream carries) and the operand storage its kernels read (1 B: stable addresses for captured graphs, the
-#: MoE's packed stack); an ENGINE holds no master: registered operand + operand storage. ``bf16_master``: the
-#: master and the registered operand on both sides. On top, per parameter: the block exponents twice (2 / 16384 B)
+#: MoE's packed stack); an engine reads the registered bytes in their packed layout. ``bf16_master``: the
+#: master and the registered operand on both sides. On top, per parameter: one block exponent in the engine, two in the FP8 trainer
 #: and, under ``fp8_checkpoint``, the packed scale words of the storage (4 B per weight row and 512 columns).
-FP8_BYTES = {("trainer", "fp8_checkpoint"): 4, ("engine", "fp8_checkpoint"): 2,
+FP8_BYTES = {("trainer", "fp8_checkpoint"): 4, ("engine", "fp8_checkpoint"): 1,
              ("trainer", "bf16_master"): 3, ("engine", "bf16_master"): 3}
 FP8_SMALL = {"fp8_checkpoint": 2 / 16384 + 4 / 512, "bf16_master": 1 / 16384}
 #: The trainer's backward, per FP8 parameter it TRAINS: the BF16 gradient (2 B); and for the routed and shared
@@ -77,6 +77,8 @@ TRAINER_DEQUANTIZED_BYTES = 2
 
 def fp8_bytes_per_parameter(side: str, projection: str = "fp8_checkpoint") -> float:
     """Bytes of weights a side holds per FP8 parameter (``FP8_BYTES`` + the exponents and scale words)."""
+    if side == "engine" and projection == "fp8_checkpoint":
+        return FP8_BYTES[side, projection] + 1 / 16384 + 4 / 512
     return FP8_BYTES[side, projection] + FP8_SMALL[projection]
 
 
@@ -293,7 +295,7 @@ def check_fp8_keys(rep, root: Path, dep=None):
 
 def check_memory(rep, geom, dep, inv: dict, max_tokens_per_gpu: int, side: str = "engine", graphs: int = 0,
                  free_total: tuple | None = None):
-    """This rank's weights (``weight_bytes`` of its ``inventory``: an engine holds no FP8 master, 2 B per FP8
+    """This rank's weights (``weight_bytes`` of its ``inventory``: an engine reads the registered operand, 1 B per FP8
     parameter; the trainer 4 B, plus its gradients and one MoE layer's dequantized backward operands), the
     engine's sparse caches and its graph pools (``graphs``: the pooled exchange graphs and the step chains,
     ``exchange_graph_estimate``) against the card. ``free_total``: (free, total) bytes of the card (default: the
@@ -312,7 +314,7 @@ def check_memory(rep, geom, dep, inv: dict, max_tokens_per_gpu: int, side: str =
     free, total = free_total
     per = fp8_bytes_per_parameter(side, dep.projection)
     line = (f"{side}: {inv['fp8_params']} FP8 parameters x {per:.3f} B = {w['fp8'] / 2**30:.1f} GiB "
-            f"({'no masters: registered operand + operand storage' if side == 'engine' and dep.projection == 'fp8_checkpoint' else 'master + registered operand + operand storage'})"
+            f"({'registered operand in grouped storage' if side == 'engine' and dep.projection == 'fp8_checkpoint' else 'master + registered operand + operand storage'})"
             f" + other tensors {w['other'] / 2**30:.1f} GiB"
             + (f" + gradients and one MoE layer's backward operands {w['training'] / 2**30:.1f} GiB" if side == "trainer" else "")
             + (f" + sparse caches {caches / 2**30:.2f} GiB ({max_tokens_per_gpu} cached tokens) + graph pools "

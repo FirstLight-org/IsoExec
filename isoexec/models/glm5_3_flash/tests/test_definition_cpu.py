@@ -361,9 +361,9 @@ def test_preflight_passes_engine_ep_with_the_pooled_exchange_graphs_and_refuses_
     assert est["total"] == est["pool"] + est["steps"] and est["steps"] / 2 ** 30 < 10.5
     # a full-model engine rank at TP 8 / EP 8 without FP8 masters (the meta model's own inventory)
     weights = _engine_rank_weights(raw("config.json"), node8)
-    assert 70 * 2 ** 30 < weights < 90 * 2 ** 30
+    assert 35 * 2 ** 30 < weights < 50 * 2 ** 30
     cases = [(full, node8, None, weights, []),                                # shipped: EP 8, pooled -- must pass
-             (full, node8, 64 * 2 ** 30, weights, ["ENGINE_EP_GRAPHS_MEMORY"]),   # ... not on a 64 GiB card
+             (full, node8, 40 * 2 ** 30, weights, ["ENGINE_EP_GRAPHS_MEMORY"]),   # ... not on a 40 GiB card
              (part, node8, 8 * 2 ** 30, 0, []),                               # one MoE layer, no weights: 8 GiB do
              (part, node8, 1.5 * 2 ** 30, 0, ["ENGINE_EP_GRAPHS_MEMORY"]),    # ... 1.5 GiB do not (pool 0.5 + steps 0.96)
              (full, ep1, None, weights, []),                                  # EP 1 under TP: no exchange graph

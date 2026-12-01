@@ -215,21 +215,20 @@ def test_the_loader_gives_an_engine_the_released_operands_and_decodes_nothing_fo
 
 
 def test_bytes_per_fp8_parameter_per_side(sides):
-    """The preflight's byte model against the allocated tensors and the operand storage the bodies build: an
-    engine 2 B per FP8 parameter (registered operand + operand storage), the trainer 4 B (+ the BF16 master)."""
+    """Count physical storage once, including the raw engine parameters aliased by the kernel operands."""
     trainer, engine, _, _ = sides
     for m, side in ((trainer, "trainer"), (engine, "engine")):
-        params = sum(2 * p.codes.numel() for p in fp8_projections(m).values())
-        registered = sum(t.numel() * t.element_size() for p in fp8_projections(m).values() for t in p._parameters.values())
-        storage = 0
+        projections = fp8_projections(m).values()
+        params = sum(2 * p.codes.numel() for p in projections)
+        tensors = [t for p in projections for t in p.parameters()]
         for layer in m.layers:
             body = layer.body()
-            storage += sum(t.numel() * t.element_size()
-                           for t in body.p.operand_tensors(body.projection_weights()).values())
-        per = (registered + storage) / params
+            tensors.extend(body.p.operand_tensors(body.projection_weights()).values())
+        storages = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}
+        per = sum(storages.values()) / params
         want = preflight.fp8_bytes_per_parameter(side)
         assert abs(per - want) < 0.02 and int(per + 0.5) == preflight.FP8_BYTES[side, "fp8_checkpoint"], (side, per, want)
-    assert preflight.FP8_BYTES["engine", "fp8_checkpoint"] == 2 and preflight.FP8_BYTES["trainer", "fp8_checkpoint"] == 4
+    assert preflight.FP8_BYTES["engine", "fp8_checkpoint"] == 1 and preflight.FP8_BYTES["trainer", "fp8_checkpoint"] == 4
 
 
 # ---------------------------------------------------------------------- sync: trainer derives, engine receives
@@ -243,6 +242,28 @@ def _stream(trainer, engine):
             engine.get_parameter(name).copy_(p)
             sent += 1
     return sent
+
+
+def test_checkpoint_reload_preserves_engine_packed_addresses_and_refreshes_scales(ckpt):
+    from isoexec.ops.mm.glm_fp8_sm100.ue8m0 import pack_weight_scales
+
+    engine, _, _ = loaded("engine", ckpt)
+    layer = engine.layers[1]
+    layer.prepare_engine_execution()
+    body = layer.body()
+    packed = body.p.packed(body.w.ffn)
+    addresses = [t.data_ptr() for t in (packed.gate_up.codes, packed.gate_up.exponents, packed.gate_up.scales)]
+    for i, expert in enumerate(body.w.ffn.experts):
+        for projection, (codes, exponents) in zip((expert.gate, expert.up, expert.down),
+                                                  body.p._expert_slices(packed, i, expert.gate.shape[0])):
+            assert projection.operand[0].data_ptr() == codes.data_ptr()
+            assert projection.operand[1].data_ptr() == exponents.data_ptr()
+    with torch.no_grad():
+        runtime.raw_bytes(layer.mlp.experts["0"].gate_proj.exponents)[0, 0] ^= 1
+    layer.prepare_engine_execution()
+    assert packed is body.p.packed(body.w.ffn)
+    assert addresses == [t.data_ptr() for t in (packed.gate_up.codes, packed.gate_up.exponents, packed.gate_up.scales)]
+    assert torch.equal(packed.gate_up.scales, pack_weight_scales(packed.gate_up.exponents))
 
 
 def test_after_a_sync_the_engines_operands_are_the_trainers_byte_for_byte(ckpt):

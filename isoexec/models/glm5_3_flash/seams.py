@@ -540,8 +540,9 @@ class Fp8CheckpointProjections:
 
         if weight.operand is not None:
             codes, exponents = _registered(weight)
-            exponents = exponents.clone()
-            return ue8m0.Ue8m0Weight(codes.clone(), exponents, ue8m0.pack_weight_scales(exponents))
+            if weight.master is not None:
+                codes, exponents = codes.clone(), exponents.clone()
+            return ue8m0.Ue8m0Weight(codes, exponents, ue8m0.pack_weight_scales(exponents))
         if weight.codes is not None:
             return ue8m0.requantize(weight.codes, weight.scale)
         if weight.master is None:
@@ -626,6 +627,17 @@ class Fp8CheckpointProjections:
         w.cache["version"] = _expert_versions(w)
         return written, len(tensors) - written
 
+    @staticmethod
+    def _engine_pack(projections, shape):
+        """Place registered engine parameters into the exact layout the grouped GEMM reads."""
+        from isoexec.ops.mm.glm_fp8_sm100 import ue8m0
+        from isoexec.ops.moe.shared.packing import packed_slices
+
+        g, n, k = shape
+        codes = packed_slices([p.operand[0] for p in projections], (g, n, k // 2)).view(torch.float8_e4m3fn)
+        exponents = packed_slices([p.operand[1] for p in projections], (g, n // 128, k // 256)).view(torch.uint8)
+        return ue8m0.Ue8m0Weight(codes, exponents, ue8m0.pack_weight_scales(exponents))
+
     def _packed(self, w: MoeWeights):
         if "packed" not in w.cache:
             from isoexec.ops.mm.glm_fp8_sm100 import ue8m0
@@ -641,8 +653,14 @@ class Fp8CheckpointProjections:
                 torch.zeros((g, n // 128, k // 128), dtype=torch.uint8, device=dev),
                 ue8m0.pack_weight_scales(torch.zeros((g, n // 128, k // 128), dtype=torch.uint8, device=dev)))
             with _plain():
-                packed = moe.PackedExperts(w.ids, operand(2 * inter, hidden), operand(hidden, inter), segments)
-                self._fill_packed(w, packed, "first")
+                if w.experts[0].gate.master is None:
+                    gu = self._engine_pack([p for e in w.experts for p in (e.gate, e.up)], (g, 2 * inter, hidden))
+                    dn = self._engine_pack([e.down for e in w.experts], (g, hidden, inter))
+                    packed = moe.PackedExperts(w.ids, gu, dn, segments)
+                    w.cache["version"] = _expert_versions(w)
+                else:
+                    packed = moe.PackedExperts(w.ids, operand(2 * inter, hidden), operand(hidden, inter), segments)
+                    self._fill_packed(w, packed, "first")
             w.cache["packed"] = packed
         return w.cache["packed"]
 

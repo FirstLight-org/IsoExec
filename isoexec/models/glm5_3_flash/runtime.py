@@ -744,6 +744,14 @@ class GlmLayer(_Member, Component):
             raise PlacementError(f"{layer_prefix}: engine state binds an engine-placed layer")
         self.engine_state = glm_engine.bind_layer_state(self, vllm_config, layer_prefix)
 
+    def prepare_engine_execution(self) -> None:
+        """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture."""
+        if self.deployment.projection == "fp8_checkpoint":
+            already_prepared = self._body is not None
+            block = self.body()
+            if already_prepared:
+                block.refresh(derive=False)
+
     def zero_engine_caches(self) -> int:
         from . import engine as glm_engine
 
