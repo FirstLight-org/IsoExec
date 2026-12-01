@@ -56,3 +56,8 @@ From the checkout and pinned environment, launch the same command on each alloca
 ```
 
 The four-node preflight also records one JSON rank map per actual launch. Run the engine preflight on each host and the trainer preflight on all four. At EP32 the addressed exchange checks 4 KiB per source–destination pair in both directions, including 768 cross-host pairs. The engine maps contain one host and eight devices each. Actual training supplies the runtime actor placement, weight synchronization and step timings. [Four-node BF16 launch and rank receipts](glm53-flash-bf16-four-node.md)
+
+
+## Two-rank persistent BF16 expert returns
+
+Two B200 ranks exercised the GLM post-down MegaMoE implementation over NVLink. The test read the physical FP32 return buffer at each home rank, before scoring, and compared each selected expert and the shared expert to separately evaluated dense projections. The inputs used H4096, I2048, eight routed experts and top-2 selections. For 1, 3, 8, 32 and 128 global rows, the eager call and two graph replays with new routes and scores matched all **6,340,608** returned FP32 words and **4,227,072** replicated BF16 output words. This includes a rank with no home rows when the global batch is one. The test checks data type and arithmetic on a single NVLink domain. The released 288-expert layer and multi-host NCCL require their own measurements. [Per-rank word counts and source revision](glm53-flash-bf16-persistent-moe.jsonl)
