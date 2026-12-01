@@ -1,0 +1,96 @@
+"""Bind the released BF16 expert holders to schedule-driven persistent MegaMoE during engine preparation."""
+from dataclasses import dataclass
+
+import torch
+
+from isoexec.ops.collectives.node_local import group_agrees, symmetric_admission
+from isoexec.ops.moe.deepgemm_sm100.mega_ep import home_slice
+from isoexec.ops.moe.deepseek_v41_sm100 import mega
+from isoexec.ops.moe.shared.packing import packed_slices
+
+from . import parallel, seams
+
+
+def _parameters(weights):
+    for expert in weights.experts:
+        yield expert.gate.master
+        yield expert.up.master
+        yield expert.down.master
+
+
+@dataclass
+class BoundExperts:
+    weights: seams.MoeWeights
+    workspace: mega.Workspace
+    schedule: mega.ExpertSchedule
+    gate_up: torch.Tensor
+    down: torch.Tensor
+    router: torch.Tensor
+    bias: torch.Tensor
+
+    def refresh(self, live):
+        """Copy changed storages into every address held by a captured router or expert graph."""
+        w = self.weights
+        if (live.ids, live.top_k) != (w.ids, w.top_k):
+            raise ValueError("BF16 expert ownership or top-k changed across an engine weight update")
+        destinations = [self.router, self.bias]
+        for gu, down in zip(self.gate_up.unbind(), self.down.unbind(), strict=True):
+            destinations.extend((*gu.chunk(2), down))
+        sources = [live.router, live.bias, *_parameters(live)]
+        if any(s is None or s.dtype != d.dtype or s.shape != d.shape or s.device != d.device
+               for s, d in zip(sources, destinations, strict=True)):
+            raise ValueError("BF16 expert or router layout changed across an engine weight update")
+        buffers = {t.untyped_storage().data_ptr() for t in (self.router, self.bias, self.gate_up, self.down)}
+        copies = [(s, d) for s, d in zip(sources, destinations, strict=True) if s.data_ptr() != d.data_ptr()]
+        # Sources may themselves be slices in a captured bank when a loader reorders parameter views.
+        values = [s.detach().clone() if s.untyped_storage().data_ptr() in buffers else s.detach() for s, _ in copies]
+        with torch.no_grad():
+            for (source, dest), value in zip(copies, values, strict=True):
+                dest.copy_(value)
+                source.data = dest
+        w.router, w.bias, w.experts = live.router, live.bias, live.experts
+        return len(copies)
+
+    def __call__(self, x):
+        n = x.shape[0]
+        if not n:
+            return x
+        ws = self.workspace
+        lo, hi = home_slice(n, ws.world, ws.rank)
+        home = x[lo:hi]
+        ids, scores = seams.route(home, self.weights) if lo < hi else (None, None)
+        return mega.experts(ws, home, ids, scores, self.gate_up, self.down, limit=10.0,
+                            schedule=self.schedule, width=(n + ws.world - 1) // ws.world,
+                            out_rows=n if ws.world > 1 else None)
+
+
+def prepare(w, tp, ep, target_batch, max_tokens):
+    """All ranks agree on eligibility before any symmetric allocation; cross-host groups use ordered NCCL."""
+    if ep is not None and (ep.rollout_token_limit is not None or not parallel.colocated_tp_ep(tp, ep)):
+        return None
+    world = ep.size if ep is not None else 1
+    group = ep.comm.group if ep is not None else None
+    ref = w.experts[0].gate.master
+    intermediate, hidden = w.experts[0].gate.shape
+    schedule = None
+    if (ref is not None and ref.is_cuda and ref.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(ref.device) == (10, 0) and w.count % world == 0
+            and hidden % 256 == 0 and intermediate % 128 == 0):
+        try:
+            schedule = mega.ExpertSchedule.post_down(hidden, intermediate, target_batch)
+            if ep is not None:
+                mega.check_expert_map(ep.emap, world, ep.rank)
+        except ValueError:
+            schedule = None
+    if not group_agrees(group, schedule is not None):
+        return None
+    if group is not None and not symmetric_admission(group).symmetric:
+        return None
+    ws = mega.Workspace.prepare(group, ref.device, w.count, w.top_k, hidden, intermediate,
+                                rows_per_rank=(max_tokens + world - 1) // world, fp32_returns=world > 1)
+    banks = len(w.experts)
+    gu = packed_slices([p.master for e in w.experts for p in (e.gate, e.up)], (banks, 2 * intermediate, hidden))
+    down = packed_slices([e.down.master for e in w.experts], (banks, hidden, intermediate))
+    if (schedule, 10.0) not in ws.warm_schedules:
+        mega.warm(ws, gu, down, 10.0, schedule=schedule)
+    return BoundExperts(w, ws, schedule, gu, down, w.router.detach(), w.bias.detach())

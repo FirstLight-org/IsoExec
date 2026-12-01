@@ -159,6 +159,7 @@ class Workspace:
                                         num_shared_experts=1, mma_type=MMA_TYPE, fp32_returns=fp32_returns)
         self.cap = int(self.buffer.num_max_tokens_per_rank)
         self.compiled: set[tuple[int, ExpertSchedule, float]] = set()
+        self.warm_schedules = set()
         self.warmed = False
         self._block: dict[int, int] = {}
         for n in range(1, self.cap + 1):      # every per-rank row count a call can use: no host state in capture
@@ -314,6 +315,7 @@ def warm(ws: Workspace, gate_up, down, limit, shared=None, *, schedule=_ACTOR_SC
             if (ws.block_m(n), schedule, float(limit)) not in ws.compiled:
                 _call(ws, n, ws.buffer.x[:0], None, None, ops_w, limit, schedule)
     torch.cuda.synchronize(ws.device)
+    ws.warm_schedules.add((schedule, float(limit)))
     if schedule == _ACTOR_SCHEDULE:
         ws.warmed = True
 

@@ -719,6 +719,11 @@ class GlmLayer(_Member, Component):
         # the trainer derives (a tensor whose master was updated gets ``requantize_master`` of it, into the
         # registered operand that the weight stream carries); an engine runs what the update wrote and derives nothing
         derive = self.placement is None or self.placement.side != "engine"
+        block = self._body[0]
+        experts = getattr(block.p, "persistent", None)
+        if experts is not None:
+            # Resolve the live named Parameters at the transaction boundary, including replacement objects.
+            experts.refresh(self.mlp.weights(f"{self.checkpoint_prefix()}.mlp"))
         if profile.ON:
             with profile.scope(self.placement, self.index, "requantize"):
                 count = self._body[0].refresh(derive=derive)
@@ -751,6 +756,12 @@ class GlmLayer(_Member, Component):
             block = self.body()
             if already_prepared:
                 block.refresh(derive=False)
+
+        elif not self.is_dense and not self.geom.checkpoint_fp8:
+            block = self.body()
+            live = self.mlp.weights(f"{self.checkpoint_prefix()}.mlp") if block.p.persistent is not None else block.w.ffn
+            block.p.prepare_engine_experts(live, block.tp, block.ep,
+                                           max(self.deployment.max_num_batched_tokens, self.deployment.max_num_seqs))
 
     def zero_engine_caches(self) -> int:
         from . import engine as glm_engine

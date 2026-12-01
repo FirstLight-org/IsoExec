@@ -41,6 +41,16 @@ def host_identity() -> str:
     return f"{socket.gethostname()}/{boot}"
 
 
+def group_agrees(group, flag: bool) -> bool:
+    """``flag`` on EVERY rank of ``group`` (collective; a rank-local predicate in front of a collective setup)."""
+    import torch.distributed as dist
+    if group is None or not dist.is_initialized() or dist.get_world_size(group) == 1:
+        return bool(flag)
+    flags = [None] * dist.get_world_size(group)
+    dist.all_gather_object(flags, bool(flag), group=group)
+    return all(flags)
+
+
 def group_hosts(group) -> list[str]:
     """The host identity of every rank of ``group`` in rank order (collective; cached per group)."""
     import torch.distributed as dist

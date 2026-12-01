@@ -300,39 +300,15 @@ def run(args, cfg, device):
         run_components(args, cfg, native, iso, weights, info, measure, bindings)
         return
 
-    persistent = None
     if args.post_down_mega:
         if info["checkpoint_dtype"] != "bf16" or args.control_overlap:
-            raise ValueError("the post-down MegaMoE comparison requires a direct BF16 checkpoint and one candidate arm")
-        from isoexec.models.glm5_3_flash import seams
-        from isoexec.ops.moe.deepseek_v41_sm100 import mega
-        from isoexec.ops.moe.shared.packing import packed_slices
-
-        intermediate, hidden = weights.experts[0].gate.master.shape
-        banks = len(weights.experts)
-        gu = packed_slices([p.master for e in weights.experts for p in (e.gate, e.up)],
-                           (banks, 2 * intermediate, hidden))
-        down = packed_slices([e.down.master for e in weights.experts], (banks, hidden, intermediate))
-        from isoexec.ops.moe.deepgemm_sm100.mega_ep import home_slice
-
-        if ep.size > 1:
-            mega.check_expert_map(ep.emap, ep.size, ep.rank)
-        max_tokens = max(*args.decode, *args.prefill, 1)
-        workspace = mega.Workspace.prepare(ep.comm.group if ep.size > 1 else None, device, weights.count,
-                                           weights.top_k, hidden, intermediate,
-                                           rows_per_rank=(max_tokens + ep.size - 1) // ep.size,
-                                           fp32_returns=ep.size > 1)
-        schedule = mega.ExpertSchedule.post_down(hidden, intermediate, iso.target_batch)
-        info["post_down_mega"] = dict(gate_leaves=schedule.gate_segments, down_leaves=1,
-                                      rows_per_rank=workspace.cap)
-
-        def persistent(x):
-            n = x.shape[0]
-            lo, hi = home_slice(n, ep.size, ep.rank)
-            home = x[lo:hi]
-            ids, scores = seams.route(home, weights) if hi > lo else (None, None)
-            return mega.experts(workspace, home, ids, scores, gu, down, limit=10., schedule=schedule,
-                                width=(n + ep.size - 1) // ep.size, out_rows=n if ep.size > 1 else None)
+            raise ValueError("persistent expert comparison requires a BF16 checkpoint and one candidate arm")
+        iso.prepare_engine_experts(weights, engine_tp, engine_ep, max(*args.decode, *args.prefill, 1))
+        prepared = iso.persistent
+        if prepared is None:
+            raise ValueError("production engine did not admit the persistent expert implementation on this placement")
+        info["post_down_mega"] = dict(gate_leaves=prepared.schedule.gate_segments, down_leaves=1,
+                                      rows_per_rank=prepared.workspace.cap)
 
     def run_shape(phase, tokens):
         # Keep graph objects scoped to a single shape. Releasing an old graph within the next
@@ -348,8 +324,6 @@ def run(args, cfg, device):
         def ours():
             if bindings is not None:
                 bindings.isoexec()
-            if persistent is not None:
-                return persistent(x)
             return iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=phase == "decode")
         def theirs():
             if bindings is not None:
@@ -395,7 +369,7 @@ def run(args, cfg, device):
                 # Dynamic exact-size exchange in the serial implementation is the IsoExec reference.
                 # The direct-BF16 oracle executes every expert independently on the declared K tree.
                 bf16 = info.get("checkpoint_dtype") == "bf16"
-                reference = patch.object(iso, "grouped", False) if bf16 else nullcontext()
+                reference = patch.multiple(iso, grouped=False, persistent=None) if bf16 else nullcontext()
                 if bindings is not None:
                     bindings.isoexec()
                 with reference, patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
