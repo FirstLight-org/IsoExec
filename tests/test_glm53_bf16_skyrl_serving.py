@@ -110,7 +110,16 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                     ) as client:
                         output = tmp_path / "samples.jsonl"
                         record = await wave(client, rows, 4, 1024, model, output)
-                    captures = list(handler.events)
+                        captures = list(handler.events)
+                        for n in (2, 23, 95, 127):
+                            used = rows[:(n + 3) // 4]
+                            odd = await wave(client, used, 4, 10, model, tmp_path / f"partial-{n}.jsonl", offered=n)
+                            assert odd["requests"] == odd["generated"] == n
+                            assert odd["samples_per_prompt"] == [4] * (len(used) - 1) + [n - 4 * (len(used) - 1)]
+                            actual = [json.loads(line) for line in (tmp_path / odd["trajectories"]).read_text().splitlines()]
+                            expected = [(r["row"], rep) for r in used for rep in range(4)][:n]
+                            assert [(a["row"], a["repeat"]) for a in actual] == expected
+                    before_short = len(handler.events)
                     short_out = tmp_path / "qualification"
                     short_out.mkdir()
                     rate = await measure(proxy_url, address, model, all_rows, short_out, [], tokenizer, short=True)
@@ -118,7 +127,7 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                 qualification = [json.loads(s) for s in (short_out / "rounds.jsonl").read_text().splitlines()]
                 assert [(r["requests"], r["source_prompts"], r["max_output_tokens"]) for r in qualification] == [
                     (4, 2, 4), (4, 2, 4), (1, 1, 4)]
-                assert len(handler.events) - len(captures) == 13
+                assert len(handler.events) - before_short == 13
                 assert Counter(x[0] for x in captures) == Counter({tuple(row["ids"]): 4 for row in rows})
                 assert len(captures) == len(set(x[1] for x in captures)) == 128
                 assert handler.peak > 1 and record["requests"] == record["generated"] == 128

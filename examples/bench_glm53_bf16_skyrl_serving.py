@@ -142,8 +142,17 @@ def request_batch(rows, repeats, limit, model, version):
     ), [{"row": int(t.instance_id), "repeat": t.repetition_id} for t in expanded["trajectory_ids"]]
 
 
-async def wave(client, rows, repeats, limit, model, output):
+async def wave(client, rows, repeats, limit, model, output, *, offered=None):
     request, trajectories = request_batch(rows, repeats, limit, model, client.weight_version)
+    samples_per_prompt = repeats
+    if offered is not None:
+        if not (len(rows) - 1) * repeats < offered <= len(trajectories):
+            raise ValueError("offered requests must use every source prompt")
+        # SkyRL orders repetitions by prompt. Only the last prompt may have fewer samples.
+        if offered < len(trajectories):
+            trajectories = trajectories[:offered]
+            request["prompt_token_ids"] = request["prompt_token_ids"][:offered]
+            samples_per_prompt = [repeats] * (len(rows) - 1) + [offered - (len(rows) - 1) * repeats]
     begin = perf_counter()
     result = await client.generate(request, model=model)
     elapsed = perf_counter() - begin
@@ -174,7 +183,7 @@ async def wave(client, rows, repeats, limit, model, output):
         prompt_lengths=[len(r["ids"]) for r in rows],
         requests=len(ids),
         source_prompts=len(rows),
-        samples_per_prompt=repeats,
+        samples_per_prompt=samples_per_prompt,
         offered_concurrency=len(ids),
         max_output_tokens=limit,
         cache_salt=request["cache_salt"],
@@ -262,9 +271,10 @@ async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *,
             for size in (primary, 1, *sizes):
                 for r in range(1 if size == 1 else 2):
                     await client.reset_prefix_cache()
-                    prompts = rows[96:97] if size == 1 else rows[r * 32 : r * 32 + size // repeats]
+                    prompts = rows[96:97] if size == 1 else rows[r * 32 : r * 32 + (size + repeats - 1) // repeats]
                     rec = await wave(
-                        client, prompts, 1 if size == 1 else repeats, limit, model, out / f"bs{size}-r{r}-trajectories.jsonl"
+                        client, prompts, 1 if size == 1 else repeats, limit, model, out / f"bs{size}-r{r}-trajectories.jsonl",
+                        offered=size,
                     )
                     rec.update(round=r)
                     print(json.dumps(rec), file=f, flush=True)
@@ -282,8 +292,8 @@ async def run(args):
     raw = checkpoint_config(args.checkpoint, short)
     if short and args.batch_sizes:
         raise ValueError("the single-GPU qualification uses fixed BS4 and BS1")
-    if len(set(args.batch_sizes)) != len(args.batch_sizes):
-        raise ValueError("additional offered batch sizes must be unique")
+    if len(set(args.batch_sizes)) != len(args.batch_sizes) or any(not 1 < n < 128 for n in args.batch_sizes):
+        raise ValueError("additional offered batch sizes must be distinct integers from 2 to 127")
     rows = json.loads(args.inputs.read_bytes())["prompts"]
     if len(rows) != 100 or len({r["row"] for r in rows}) != 100 or any(not 0 < len(r["ids"]) <= 1024 for r in rows):
         raise ValueError("expected 100 distinct prepared GSM8K prompts of length 1..1024")
@@ -406,7 +416,7 @@ def main():
             p.add_argument("--skyrl-source", type=Path,
                            help="use this SkyRL checkout in the client, router, server and spawned workers")
             p.add_argument("--inputs", type=Path, required=True)
-            p.add_argument("--batch-sizes", type=int, choices=(4, 8, 16, 32, 64), nargs="*", default=[])
+            p.add_argument("--batch-sizes", type=int, nargs="*", default=[], metavar="REQUESTS")
             p.add_argument("--health-timeout", type=int, default=3600)
     args = ap.parse_args()
     if getattr(args, "skyrl_source", None):
