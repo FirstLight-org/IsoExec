@@ -70,9 +70,9 @@ def vllm_config(monkeypatch, tp_group):
     monkeypatch.setattr(_binding, "OpTable", lambda: SimpleNamespace(mode="reference", bind=bind))
     monkeypatch.setattr(_binding, "bind_row_parallel", row_parallel)
 
-    def allocate_on_cpu(module, *, device):
+    def allocate_on_cpu(module, *, device, parameter_banks=()):
         assert device == torch.device("cuda", 3)
-        allocate_tensors(module, device=torch.device("cpu"))
+        allocate_tensors(module, device=torch.device("cpu"), parameter_banks=parameter_banks)
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
     monkeypatch.setattr("isoexec.runtimes.vllm.model.allocate_tensors", allocate_on_cpu)
