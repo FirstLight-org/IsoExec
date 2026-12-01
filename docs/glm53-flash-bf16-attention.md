@@ -238,6 +238,19 @@ Each entry is the sum of active kernels for one warmed, uncontended CUPTI call p
 
 The same immutable staging checkout produced 2048 identical token IDs and selected FP32 logprob bit patterns across 64 GSM8K requests on the four-layer slice. The vLLM trace observed 354 packed KDA prefills, 42 fused KDA decodes including 21 captures, and 67 live-length sparse calls including seven captures. Warm-cache, cold-cache, reset and independent trainer oracles passed. Use the earlier packed-prefill and scheduler commands on this checkout. A full-checkpoint rollout and four-node training step cover the remaining deployment scopes.
 
+### In-place varlen convolution and continuation flags
+
+The prefill convolution reads the packed projection rows with their actual token pitch. The KDA plan and state kernel read the scheduler's continuation mask directly. A fresh request ignores the old contents of its physical slot. The kernel continues an existing request from its recorded position and writes its updated state to the destination slot.
+
+| Layer-0 rank and prefill size | Pitched convolution / stock µs | Pitched convolution plus continuation mask / stock µs |
+| --- | ---: | ---: |
+| TP4 H16, 8 × 128 | 191.87 / 135.55 | 188.16 / 135.33 |
+| TP8 H8, 8 × 128 | 141.86 / 95.32 | 137.22 / 95.01 |
+| TP4 H16, 8 × 512 | 562.20 / 402.69 | 560.90 / 401.57 |
+| TP8 H8, 8 × 512 | 343.90 / 234.91 | 342.65 / 235.36 |
+
+Times sum active CUDA kernels through the local output projection on the official BF16 weights. Each column uses its own warmed, clean stock FlashKDA control. The two experiments independently passed the 64-request four-layer GSM8K scheduler, cold/warm/reset APC and trainer oracle with the same 2048-token and chosen FP32-logprob hash. The convolution tests compare BF16 and FP32 taps, empty sequences, short halos and carried state. The slot tests compare mixed fresh, live and overwritten slots against the explicit sentinel representation. Use the official layer and scheduler commands above. [Raw profiles, commands and cache checks](glm53-flash-bf16-attention-native.jsonl)
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
@@ -252,6 +265,8 @@ Each entry is the median of nine uncontended, alternating eager CUDA-event inter
 At B1×T512, H16, the trainer width-four convolution used 57.25 / 1479.39 µs in forward and 471.30 / 1590.78 µs in retained backward (IsoExec / FLA). These eager intervals include the three separately invoked stock Q/K/V convolutions. Forward relative L2 was 9.60e-6 and the input and weight gradient relative L2 values were 0.00123 and 0.00170.
 
 The H16 trainer KDA core at B1×T512 took 235.07 / 1341.57 µs (IsoExec / FLA) in forward and 832.80 / 1831.58 µs in retained backward. These are eager event intervals with the FLA `chunk_kda` binding, seeded BF16 activations and no projections, optimizer or collective. Forward output relative L2 was 0.00501. All repeated IsoExec output and gradient tensors passed the byte comparison. [Raw gradient errors by operand](glm53-flash-bf16-attention-native.jsonl)
+
+At B1×T512 and H16, the trainer's absorbed sparse attention took 212.61 / 1679.62 µs in forward and 3116.48 / 1421.22 µs in retained backward. The control uses Megatron's `_unfused_absorbed_dsa_fn` with its query absorption and value-up projections. Forward relative L2 was 0.00354, and the query, latent and weight gradient relative L2 values were 0.00430, 0.00372 and 0.00388. Each number uses nine clean eager intervals with identical selected lists. The retained backward remains 2.19× stock for this shape. [Gradient tensors, repeats and native binding](glm53-flash-bf16-attention-native.jsonl)
 
 At B1×T512 the trainer selector took 151.17 µs versus 1384.54 µs for Megatron's `fused_qk_topk_kpool`. All 512 selected membership sets matched. The discrete selector has no LM-loss VJP. Each row in this table also checked repeated IsoExec bits. In the separate live-length experiment for official sparse layer 3 at H16, B64/C512, scored selection took 180.04 µs and direct selection plus live leaf lengths took 127.18 µs on graphs. The tested local layer ends before the O projection. That earlier accepted selector used the fixed table width. The qualified variable-length implementation below retains its member order. [Full checkpoint-layer comparison](glm53-flash-bf16-attention-native.jsonl)
 
