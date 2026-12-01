@@ -31,6 +31,9 @@ def _grouped_roots(x, plan, w, target_batch):
     # token order within each expert are preserved, including when a rank owns no active routes.
     src = plan.inverse.long() // plan.indices.shape[1]
     grouped = x.index_select(0, src)
+    if gate_up.token_tile and not torch.is_grad_enabled():
+        h = gate_up.forward(grouped, plan.grouped, clamped_swiglu=True)
+        return down(h, plan.grouped)
     gu = gate_up(grouped, plan.grouped)
     if torch.is_grad_enabled():
         h = seams.Bf16MasterProjections._swiglu(*gu.chunk(2, dim=1))

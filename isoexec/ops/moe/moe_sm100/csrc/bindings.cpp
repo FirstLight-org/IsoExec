@@ -16,7 +16,7 @@ void fc1_glu_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                   const at::Tensor &, const at::Tensor &, at::Tensor);
 at::Tensor projection_maps_cuda(const std::vector<at::Tensor> &, int64_t);
 void segmented_linear_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
-                           at::Tensor, int64_t, int64_t, int64_t);
+                           at::Tensor, int64_t, int64_t, int64_t, bool);
 void fc1_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
               const at::Tensor &, at::Tensor);
 void fc2_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
@@ -35,7 +35,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   namespace py = pybind11;
   m.def("projection_maps", &moe100::projection_maps_cuda, py::arg("weights"), py::arg("tile_width") = 64);
   m.def("segmented_linear", &moe100::segmented_linear_cuda, py::arg("x"), py::arg("maps"), py::arg("tiles"),
-        py::arg("total"), py::arg("out"), py::arg("segments"), py::arg("projection_width"), py::arg("token_tile") = 0);
+        py::arg("total"), py::arg("out"), py::arg("segments"), py::arg("projection_width"), py::arg("token_tile") = 0,
+        py::arg("clamped_gu") = false);
   m.def("fc1", &moe100::fc1_cuda);
   m.def("fc2", &moe100::fc2_cuda);
 }

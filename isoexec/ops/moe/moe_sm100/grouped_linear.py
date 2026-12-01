@@ -64,15 +64,18 @@ class ExpertLinear:
             return _Linear.apply(rows, plan, self, *self.weights)
         return self.forward(rows, plan)
 
-    def forward(self, rows: torch.Tensor, plan: GroupedPlan):
+    def forward(self, rows: torch.Tensor, plan: GroupedPlan, *, clamped_swiglu=False):
         if (rows.dtype != torch.bfloat16 or rows.device != self.maps.device or rows.ndim != 2
                 or rows.shape != (plan.rows, self.k) or not rows.is_contiguous() or plan.experts != self.experts
                 or plan.tiles.device != rows.device or plan.total.device != rows.device):
             raise ValueError("grouped projection operands disagree with the bound weights and row plan")
-        n = self.width * (2 if self.paired else 1)
+        if clamped_swiglu and (torch.is_grad_enabled() or not self.paired or not self.token_tile):
+            raise ValueError("the clamped fused projection needs a sparse token tile and inference mode")
+        n = self.width * (2 if self.paired and not clamped_swiglu else 1)
         out = rows.new_empty((plan.rows, n))
         if plan.rows:
-            extension().segmented_linear(rows, self.maps, plan.tiles, plan.total, out, self.leaves, self.width, self.token_tile)
+            extension().segmented_linear(rows, self.maps, plan.tiles, plan.total, out, self.leaves, self.width,
+                                         self.token_tile, clamped_swiglu)
         return out
 
 

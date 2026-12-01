@@ -243,10 +243,17 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
     def ref_fc2(inp):
         return torch.cat([ref.linear(inp[lo:hi], e.down) for e, lo, hi in nonempty])
     gu = routed_fc1()
-    h = swiglu(gu)
-    stage("routed.fc1_gate_up", routed_fc1, lambda: ref_fc1(group_x))
-    stage("routed.clamped_swiglu", lambda: swiglu(gu),
-          lambda: torch.cat([ref._swiglu(*gu[lo:hi].chunk(2, 1)) for _, lo, hi in nonempty]))
+    if gate_up.token_tile:
+        def routed_fc1_swiglu():
+            return gate_up.forward(group_x, plan.grouped, clamped_swiglu=True)
+        h = routed_fc1_swiglu()
+        stage("routed.fc1_gate_up_and_clamped_swiglu", routed_fc1_swiglu,
+              lambda: ref._swiglu(*ref_fc1(group_x).chunk(2, 1)))
+    else:
+        h = swiglu(gu)
+        stage("routed.fc1_gate_up", routed_fc1, lambda: ref_fc1(group_x))
+        stage("routed.clamped_swiglu", lambda: swiglu(gu),
+              lambda: torch.cat([ref._swiglu(*gu[lo:hi].chunk(2, 1)) for _, lo, hi in nonempty]))
     stage("routed.fc2", lambda: down(h, plan.grouped), lambda: ref_fc2(h))
     roots = down(h, plan.grouped)
     reference = ref._moe(x, w)

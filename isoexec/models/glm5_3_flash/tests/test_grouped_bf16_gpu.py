@@ -38,8 +38,8 @@ def test_sparse_token_tiles_smoke(monkeypatch):
     x = torch.ones((3, 256), device="cuda", dtype=torch.bfloat16)
     rows = call(ops.route, torch.tensor([[1], [0], [1]], device="cuda", dtype=torch.int32), 2)
     # The grouped row order is ids 0,1,1. Distinct halves/expert values expose a wrong descriptor index.
-    weights = [torch.full((256, 256), scalar, device="cuda", dtype=torch.bfloat16) for scalar in (1., -2., 3., -4.)]
-    want = torch.tensor([[256., -512.], [768., -1024.], [768., -1024.]], device="cuda",
+    weights = [torch.full((256, 256), scalar, device="cuda", dtype=torch.bfloat16) for scalar in (1./128, -1./64, -1./128, 1./64)]
+    want = torch.tensor([[2., -4.], [-2., 4.], [-2., 4.]], device="cuda",
                         dtype=torch.bfloat16).repeat_interleave(256, dim=-1)
     for tile in (16, 32, 64):
         monkeypatch.setenv("ISOEXEC_GROUPED_BF16_TOKEN_TILE", str(tile))
@@ -48,6 +48,9 @@ def test_sparse_token_tiles_smoke(monkeypatch):
             projection.leaves = leaves
             out = call(projection, x, rows.grouped)
             assert torch.equal(out.view(torch.int16), want.view(torch.int16))
+            activated = call(projection.forward, x, rows.grouped, clamped_swiglu=True)
+            reference = call(seams.Bf16MasterProjections._swiglu, *want.chunk(2, dim=1))
+            assert torch.equal(activated.view(torch.int16), reference.view(torch.int16))
 
 
 @torch.inference_mode()
