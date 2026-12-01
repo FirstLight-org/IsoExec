@@ -8,9 +8,10 @@ from isoexec.ops.moe.glm_checkpoint_sm100 import compact, replicated
 from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
 
 
-@pytest.mark.parametrize("tokens,world,skew", [(1, 4, True), (2, 4, True), (8, 1, False),
+@pytest.mark.parametrize("alignment", [1, 16])
+@pytest.mark.parametrize("tokens,world,skew", [(1, 32, True), (1, 4, True), (2, 4, True), (8, 1, False),
                                               (16, 2, False), (46, 4, False), (256, 4, False)])
-def test_unique_owner_root_bits(tokens, world, skew):
+def test_unique_owner_root_bits(tokens, world, skew, alignment):
     device = "cpu" if os.getenv("TRITON_INTERPRET") == "1" else "cuda"
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA or Triton interpreter required")
@@ -27,7 +28,7 @@ def test_unique_owner_root_bits(tokens, world, skew):
     for rank in range(world):
         owner, local = emap.tables(rank, device)
         groups = len(emap.local_experts(rank))
-        ends, src, dest, rows = compact.layout(ids, owner, local, rank, world, groups, 16)
+        ends, src, dest, rows = compact.layout(ids, owner, local, rank, world, groups, alignment)
         tok = torch.arange(tokens, device=device)
         owners = torch.cat((owner[ids.long()], (tok % world)[:, None]), dim=1)
         owns = owners == rank
@@ -43,7 +44,7 @@ def test_unique_owner_root_bits(tokens, world, skew):
             assigned = dest.view(tokens, -1)[owns & (lids == g)]
             assert torch.equal(assigned, torch.arange(start, start + assigned.numel(), device=device))
             assert ends[g] == start + assigned.numel()
-            start = (start + assigned.numel() + 15) // 16 * 16
+            start = (start + assigned.numel() + alignment - 1) // alignment * alignment
         roots = bits.new_zeros((src.numel(), width))
         roots[dest[dest >= 0].long()] = bits[dest >= 0]
         gathered.append(replicated.pack_roots(roots.view(torch.float32), dest).view(torch.int32))
