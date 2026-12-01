@@ -820,7 +820,8 @@ class Fp8CheckpointProjections:
         rows, k = home.shape[0], w.top_k
         # Every routing fits rows*k slots per peer, so this variant skips the host count exchange.
         # It keeps the exchange in the rank's shared graph pool and may transfer more padding.
-        ladder = ((rows * k,) if os.getenv("ISOEXEC_GLM53_EP_OVERLAP") == "dispatch_packed_full"
+        full = os.getenv("ISOEXEC_GLM53_EP_OVERLAP") in ("dispatch_packed_full", "replicated_decode", "replicated_direct", "replicated_nccl")
+        ladder = ((rows * k,) if full
                   else self.ladder(rows, k, ep.size))
         ids, scores = r.route_fused(home, w.router, routing=r.GROUPED, top_k=k, expert_bias=w.bias,
                                     routed_scale=ROUTED_SCALE)
@@ -921,13 +922,27 @@ class Fp8CheckpointProjections:
         grad = torch.is_grad_enabled() and (x.requires_grad or w.router.requires_grad or any(p.trained for p in tensors))
         packed, plan = self._packed(w), SimpleNamespace(top_k=w.top_k, experts=w.count)
         if not grad:
+            mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP")
+            fast = mode in ("replicated_decode", "replicated_direct", "replicated_nccl")
             if ep is None:
                 if decode and ep1_capacity_path():
                     return self._ep_decode(x, w, packed, plan, _one_rank_group(w.count))
                 # TP > 1: every TP rank holds every expert and the same rows -- each row is computed once, on its
                 # home rank, and the completed rows are gathered as bytes (row-invariant: the bits of the whole call)
                 home, finish = parallel.engine_home(x, tp)
+                if fast:
+                    from isoexec.ops.moe.glm_checkpoint_sm100 import replicated
+                    if 0 < home.shape[0] <= replicated.MAX_TOKENS:
+                        ids, scores = route(home, w)
+                        return finish(replicated.forward_routed(home, ids, scores, packed))
                 return finish(moe.moe(home.contiguous(), w.router, w.bias, packed, plan))
+            if fast:
+                from isoexec.ops.moe.glm_checkpoint_sm100 import replicated
+                if (0 < x.shape[0] <= replicated.MAX_TOKENS and ep.emap.shared_home
+                        and parallel.colocated_tp_ep(tp, ep)):
+                    ids, scores = route(x, w)
+                    return replicated.forward_routed(x, ids, scores, packed, ep, use_peers=mode != "replicated_nccl",
+                                                     direct=mode == "replicated_direct")
             home, finish = parallel.engine_home(x, tp)
             return finish((self._ep_decode if decode else self._ep_forward)(home, w, packed, plan, ep))
         _require_masters(tensors, "a forward with autograd (ep_moe_train needs the expert masters)")

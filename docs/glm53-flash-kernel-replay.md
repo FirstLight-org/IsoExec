@@ -173,3 +173,14 @@ export ISOEXEC_GLM53_EP_OVERLAP=dispatch_packed
 "$PY" -m torch.distributed.run --standalone --nproc-per-node=8 scripts/bench_glm_flash_ep_layer.py \
     "$FP8_MODEL" --decode 2 8 16 --prefill 64 256 --control-overlap dispatch_dense --rounds 8
 ```
+
+
+### Replicated-input FP8 expert experiments
+
+For inference with colocated TP and EP, `ISOEXEC_GLM53_EP_OVERLAP=replicated_decode` routes the replicated hidden rows locally. Each rank builds a stable, aligned layout of its own experts and evaluates the shared expert on one owner per token. Activation quantization runs on the live gate/up rows. The numerical program is the GLM checkpoint schedule, including UE8M0 scales, the BF16 rounding in SwiGLU, the unweighted FP32 down projection, and the ordered FP32 combine. This path covers decode and prefill batches up to 256 rows. At EP1 it uses the same local grouped layout.
+
+On an admitted single-host group the owner publishes FP32 roots to a symmetric buffer. The ordered combine reads the chosen expert's row directly. The experimental `replicated_direct` mode places the down projection's expert-major output in the symmetric buffer and derives each peer's row indices from the same replicated route table. Each region has a barrier before reuse and a barrier before remote reads. The `replicated_nccl` mode exercises the portable transport explicitly. Across hosts it sends FP32 roots to contiguous token homes using NCCL all-to-all, combines there, and gathers completed BF16 rows. Batches smaller than the group use a single gather of the FP32 roots.
+
+The layer benchmark accepts `--rl-events` with one or more rollout replay JSONL files. It uses the recorded capture size for FULL graphs and the scheduled row count when a PIECEWISE event omits the capture size. The benchmark generates fresh hidden states for correctness checks and uses real checkpoint weights. `--capture-prefill` adds paired graph measurements to the eager measurements. Hosted GLM prefill currently runs its decoder layer inside an eager break.
+
+For per-projection tuning, `scripts/tune_glm_flash_fp8_grouped.py` measures the gate/up and down GEMMs on a real shard. The grid varies cluster width, pipeline depth and the physical FP8 weight layout. The 128 by 128 packed layout permutes the checkpoint codes. Scales and reduction segments retain their original definitions. `--smoke-only` compares live FP32 roots before timing. Each result records the seed, shard, token count and per-round times. The tuning script's private packed weight copies are scoped to the benchmark.

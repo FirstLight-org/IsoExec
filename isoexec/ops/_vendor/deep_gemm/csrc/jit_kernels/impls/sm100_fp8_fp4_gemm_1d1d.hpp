@@ -35,6 +35,7 @@ public:
         CUtensorMap tensor_map_sfa;
         CUtensorMap tensor_map_sfb;
         CUtensorMap tensor_map_cd;
+        bool block_major_b = false;
     };
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
@@ -63,7 +64,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {},
         {},
-        {}
+        {}, {}
     >);
 }};
 )",
@@ -83,7 +84,7 @@ static void __instantiate_kernel() {{
         to_string(args.gemm_desc.gemm_type), args.gemm_desc.with_accumulation,
         a_dtype, b_dtype, to_string(args.gemm_desc.cd_dtype),
         args.epilogue_class->get_epilogue_operator_type(),
-        args.gemm_desc.fp8_segments), args.epilogue_class->compiler_options());
+        args.gemm_desc.fp8_segments, args.block_major_b), args.epilogue_class->compiler_options());
 
         // Launch
         jit->launch(
@@ -187,7 +188,8 @@ static void sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::Tensor& a,
                                                          const bool& ensure_zero_padding,
                                                          const std::optional<int>& expected_m_for_psum_layout,
                                                          const std::shared_ptr<EpilogueClass>& epilogue_class,
-                                                         const int& num_segments = 1) {
+                                                         const int& num_segments = 1,
+                                                         const int& cluster_ctas = 0, const int& pipeline_stages = 0) {
     const auto gemm_type = use_psum_layout ?
         GemmType::MGroupedContiguousWithPsumLayout : GemmType::MGroupedContiguous;
 
@@ -214,7 +216,21 @@ static void sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::Tensor& a,
         .expected_n = n, .expected_k = k,
         .expected_num_groups = expected_m_for_psum_layout.has_value() ? num_groups : 1
     };
-    const auto config = get_best_config<SM100ArchSpec>(desc);
+    auto config = get_best_config<SM100ArchSpec>(desc);
+    if (cluster_ctas != 0 and cluster_ctas != config.layout.cluster_n) {
+        DG_HOST_ASSERT(cluster_ctas == 1 or (cluster_ctas == 2 and desc.num_sms % 2 == 0 and
+                       ceil_div(n, config.layout.block_n) % 2 == 0));
+        config.layout.cluster_n = cluster_ctas;
+        config.storage_config = SM100ArchSpec::get_storage_config(desc, config.layout);
+        config.pipeline_config = SM100ArchSpec::get_pipeline_config(desc, config.layout, config.storage_config);
+        config.launch_config = SM100ArchSpec::get_launch_config(desc, config.layout);
+    }
+    if (pipeline_stages != 0) {
+        // The existing producer/consumer warps use this many barrier slots. Keep the full legal dynamic
+        // SMEM allocation; the smaller ring uses its prefix and preserves the single-resident persistent CTA.
+        DG_HOST_ASSERT(pipeline_stages >= 2 and pipeline_stages <= config.pipeline_config.num_stages);
+        config.pipeline_config.num_stages = pipeline_stages;
+    }
 
     // Create tensor descriptors
     const auto tensor_map_a = make_tma_a_desc(major_a, a, m, k,
@@ -222,11 +238,15 @@ static void sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::Tensor& a,
                                               config.layout.block_k,
                                               static_cast<int>(a.stride(get_non_contiguous_dim(major_a))), 1,
                                               config.storage_config.swizzle_a_mode, 0, false, not desc.is_mxf4_mma());
-    const auto tensor_map_b = make_tma_b_desc(major_b, b, n, k,
-                                              config.storage_config.load_block_n,
+    const bool block_major_b = b.dim() == 5;
+    if (block_major_b)
+        DG_HOST_ASSERT(major_b == cute::UMMA::Major::K and n % 128 == 0 and k % 128 == 0 and
+                       static_cast<int64_t>(n) * (k / 128) * num_groups <= INT32_MAX);
+    const auto tensor_map_b = make_tma_b_desc(major_b, b, block_major_b ? n * (k / 128) : n,
+                                              block_major_b ? 128 : k, config.storage_config.load_block_n,
                                               config.layout.block_k,
-                                              static_cast<int>(b.stride(get_non_contiguous_dim(major_b))), num_groups,
-                                              config.storage_config.swizzle_b_mode, 0, false, not desc.is_mxf4_mma());
+                                              block_major_b ? 128 : static_cast<int>(b.stride(get_non_contiguous_dim(major_b))),
+                                              num_groups, config.storage_config.swizzle_b_mode, 0, false, not desc.is_mxf4_mma());
     const auto tensor_map_cd = make_tma_cd_desc(d, m, n,
                                                 config.storage_config.store_block_m,
                                                 config.storage_config.store_block_n,
@@ -258,7 +278,8 @@ static void sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::Tensor& a,
         .tensor_map_b = tensor_map_b,
         .tensor_map_sfa = tensor_map_sfa,
         .tensor_map_sfb = tensor_map_sfb,
-        .tensor_map_cd = tensor_map_cd
+        .tensor_map_cd = tensor_map_cd,
+        .block_major_b = block_major_b
     });
 }
 

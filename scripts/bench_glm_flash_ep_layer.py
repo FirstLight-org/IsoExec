@@ -2,7 +2,9 @@
 import argparse
 import json
 import os
+import socket
 import statistics
+from collections import Counter
 from pathlib import Path
 from time import perf_counter
 from unittest.mock import patch
@@ -93,6 +95,24 @@ def load_layer(path, layer_index, cfg, ep, device):
     return native, iso, weights, info
 
 
+def replay_sizes(event_paths):
+    """Distinct observed replay shapes and frequencies, with full-graph padding and scheduled PIECEWISE rows."""
+    counts = {"decode": Counter(), "prefill": Counter()}
+    for path in event_paths:
+        with path.open() as events:
+            for line in events:
+                event = json.loads(line)
+                if event.get("event") != "replay" or event.get("mode") not in ("FULL", "PIECEWISE"):
+                    continue
+                phase = "decode" if event["mode"] == "FULL" else "prefill"
+                tokens = event.get("captured_tokens") or sum(event["requests"].values())
+                if tokens > 0:
+                    counts[phase][int(tokens)] += 1
+    if not any(counts.values()):
+        raise ValueError("the supplied rollout logs contain no FULL or PIECEWISE replay events")
+    return counts
+
+
 def measure(funcs, rounds, replays, modes):
     samples = {key: [] for key in funcs}
     clean = []
@@ -131,9 +151,13 @@ def measure(funcs, rounds, replays, modes):
 def run(args, cfg, device):
     tp = parallel.DistTp(get_tp_group().device_group)
     ep = parallel.EpGroup.of(cfg.model_config.hf_text_config.n_routed_experts, DistComm(get_ep_group().device_group))
-    if ep.size < 2:
-        raise ValueError("at least two B200s are required")
+    engine_ep = ep if ep.size > 1 else None
+    engine_tp = tp if tp.size > 1 else None
     native, iso, weights, info = load_layer(args.checkpoint, args.layer, cfg, ep, device)
+    ranks = [None] * ep.size
+    dist.all_gather_object(ranks, {"host": socket.gethostname(), "gpu": str(torch.cuda.get_device_properties(device).uuid)},
+                           group=ep.comm.group)
+    info.update(ranks=ranks, cuda=torch.version.cuda, torch_version=torch.__version__, layer=args.layer)
     if tp.rank == 0:
         print(json.dumps(info), flush=True)
     for phase, sizes in (("decode", args.decode), ("prefill", args.prefill)):
@@ -141,7 +165,7 @@ def run(args, cfg, device):
             generator = torch.Generator(device=device).manual_seed(790 + tokens)
             x = torch.randn(tokens, weights.router.shape[1], dtype=torch.bfloat16, device=device, generator=generator)
             def ours():
-                return iso.moe(x, weights, ep=ep, tp=tp, decode=phase == "decode")
+                return iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=phase == "decode")
             def theirs():
                 return native(x)
             with set_forward_context(None, cfg, num_tokens=tokens):
@@ -160,6 +184,10 @@ def run(args, cfg, device):
                     funcs = {"isoexec": chain.replay, "vllm": native_graph.replay}
                 else:
                     funcs = {"isoexec": ours, "vllm": theirs, "vllm_graph": native_graph.replay}
+                    if args.capture_prefill:
+                        with graphs.capture() as prefill_chain:
+                            iso_graph_out = ours()
+                        funcs["isoexec_graph"] = prefill_chain.replay
                 if args.control_overlap:
                     modes["isoexec_control"] = args.control_overlap
                     with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP=args.control_overlap):
@@ -175,7 +203,7 @@ def run(args, cfg, device):
                     x.copy_(torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator))
                     # Dynamic exact-size exchange in the serial implementation is the IsoExec reference.
                     with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
-                        ref = iso.moe(x, weights, ep=ep, tp=tp, decode=False)
+                        ref = iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=False)
                     native_ref = theirs()
                     if phase == "decode":
                         for fn in funcs.values():
@@ -183,6 +211,12 @@ def run(args, cfg, device):
                     else:
                         iso_out = ours()
                         native_graph.replay()
+                        if args.capture_prefill:
+                            prefill_chain.replay()
+                            graph_error = (iso_graph_out.view(torch.int16) != ref.view(torch.int16)).sum()
+                            dist.all_reduce(graph_error, op=dist.ReduceOp.MAX)
+                            if graph_error.item():
+                                raise RuntimeError("IsoExec prefill graph differs from ordered serial reference")
                     if args.control_overlap:
                         if phase != "decode":
                             with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP=args.control_overlap):
@@ -205,11 +239,25 @@ def run(args, cfg, device):
                                        native_relative_l2=rel.item()))
                 med, samples, clean = measure(funcs, args.rounds, args.replays, modes)
                 if tp.rank == 0:
+                    from isoexec.ops.moe.glm_checkpoint_sm100 import replicated
+                    mode = modes["isoexec"]
+                    transport = "local" if ep.size == 1 else "dispatch_and_return"
+                    if ep.size > 1 and mode.startswith("replicated") and tokens <= replicated.MAX_TOKENS:
+                        direct = mode == "replicated_direct"
+                        peers = (ep.emap.E + ep.size - 1) // ep.size + 1 if direct else 0
+                        key = (x.shape[1], weights.top_k, x.device, peers)
+                        region = getattr(ep.comm, "_glm_fp32_regions", {}).get(key)
+                        if mode != "replicated_nccl" and region is not None:
+                            transport = "symmetric_expert_rows" if direct else "symmetric_route_slots"
+                        else:
+                            transport = "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home"
                     print(json.dumps(dict(phase=phase, tokens=tokens, tp=tp.size, ep=ep.size, shared=True,
+                                          transport=transport,
                                           graph_replay=phase == "decode", overlap=os.environ["ISOEXEC_GLM53_EP_OVERLAP"],
                                           checks=checks, median_us=med, round_us=samples, clean_rounds=clean,
                                           replays_per_round=args.replays, control_overlap=args.control_overlap,
-                                          **info)), flush=True)
+                                          rl_replay_count=args.observed.get(phase, {}).get(tokens),
+                                          capture_prefill=args.capture_prefill, **info)), flush=True)
                 if args.profile:
                     torch.cuda.synchronize()
                     torch.cuda.cudart().cudaProfilerStart()
@@ -224,6 +272,16 @@ def run(args, cfg, device):
                                 torch.cuda.synchronize()
                     torch.cuda.cudart().cudaProfilerStop()
                     os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes["isoexec"]
+                # Drop this shape's graphs while capture is inactive. Rebinding a previous chain inside
+                # the next capture can destroy its CUDA graph and invalidate the capture being recorded.
+                funcs.clear()
+                del native_graph
+                if phase == "decode":
+                    del chain
+                    if args.control_overlap:
+                        del control_chain
+                elif args.capture_prefill:
+                    del prefill_chain
 
 
 def main():
@@ -235,8 +293,15 @@ def main():
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--replays", type=int, default=5)
     parser.add_argument("--control-overlap", help="interleave a second IsoExec mode using the same weights and inputs")
+    parser.add_argument("--capture-prefill", action="store_true", help="also time and verify a capturable prefill arm")
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
+    parser.add_argument("--rl-events", type=Path, nargs="+",
+                        help="use shapes observed in these rollout replay logs for decode and prefill")
     args = parser.parse_args()
+    args.observed = replay_sizes(args.rl_events) if args.rl_events else {}
+    if args.observed:
+        args.decode = sorted(args.observed["decode"])
+        args.prefill = sorted(args.observed["prefill"])
     os.environ.setdefault("ISOEXEC_GLM53_EP_OVERLAP", "dispatch_dense")
     size, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     device = torch.device("cuda", local)

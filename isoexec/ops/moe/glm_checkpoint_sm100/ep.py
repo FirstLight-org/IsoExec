@@ -38,7 +38,7 @@ def contiguous_map(experts, size, shared="home"):
 def _exchange_mode(comm, emap, mode):
     if mode is None:
         mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP", "serial")
-    if mode == "dispatch_packed_full":
+    if mode in ("dispatch_packed_full", "replicated_decode", "replicated_direct", "replicated_nccl"):
         mode = "dispatch_packed"  # the engine selects the full decode capacity before building the exchange
     if mode not in ("serial", "split", "dispatch", "return", "dispatch_dense", "dispatch_packed"):
         raise ValueError(f"unknown GLM EP overlap mode {mode!r}")

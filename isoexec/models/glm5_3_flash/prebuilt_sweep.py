@@ -135,7 +135,8 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
             emap = contiguous_map(experts, ep)
             group_sizes = {len(emap.local_experts(r)) for r in range(ep)}
             if side == "engine" and ep > 1:
-                if os.environ.get("ISOEXEC_GLM53_EP_OVERLAP") in ("dispatch_packed", "dispatch_packed_full"):
+                mode = os.environ.get("ISOEXEC_GLM53_EP_OVERLAP")
+                if mode in ("dispatch_packed", "dispatch_packed_full", "replicated_decode", "replicated_direct", "replicated_nccl"):
                     from isoexec.ops.moe.glm_checkpoint_sm100 import ep_pack
                     add({"kind": "triton_glm_ep_pack", "peers": ep, "hidden": hidden, "top_k": geom.num_experts_per_tok,
                          "home_rows": (rows + tp - 1) // tp, "decode_rows": (limits["decode_rows"] + tp - 1) // tp,
@@ -145,6 +146,16 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
                 for n, k in ((2 * inter, hidden), (hidden, inter)):
                     add({"kind": "glm_fp8_proj", "n": n, "k": k, "segments": 1,
                          "dtype": "float32", "inference": True}, rows)
+            if (side == "engine" and (tp == ep or ep == 1)
+                    and os.getenv("ISOEXEC_GLM53_EP_OVERLAP") in ("replicated_decode", "replicated_direct", "replicated_nccl")):
+                from isoexec.ops.moe.glm_checkpoint_sm100 import compact, replicated, ue8m0
+                digest = hashlib.sha256()
+                for module in (compact, replicated, ue8m0):
+                    digest.update(Path(module.__file__).read_bytes())
+                add({"kind": "triton_glm_replicated_decode", "peers": ep, "experts": experts, "hidden": hidden,
+                     "inter": geom.moe_intermediate_size, "top_k": geom.num_experts_per_tok,
+                     "tokens": min(replicated.MAX_TOKENS, rows),
+                     "direct": os.getenv("ISOEXEC_GLM53_EP_OVERLAP") == "replicated_direct", "source": digest.hexdigest()}, 1)
             for groups in sorted(group_sizes):
                 moe = {"groups": groups, "hidden": hidden, "inter": geom.moe_intermediate_size}
                 add({"kind": "glm_fp8_moe", **moe, "gate_segments": 1, "down_segments": 1, "zero_padding": False,
@@ -227,6 +238,44 @@ def _launch(row: dict, m: int, pool: dict, device) -> None:
                 if tokens <= row["decode_rows"]:
                     for capacity in capacity_ladder(tokens, k, peers):
                         pack(x, routed, owners, local, comm, capacity)
+        return
+    if row["kind"] == "triton_glm_replicated_decode":
+        from isoexec.ops.moe.glm_checkpoint_sm100 import compact, replicated
+        from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
+
+        emap = contiguous_map(row["experts"], row["peers"])
+        k, width, inter = row["top_k"], row["hidden"], row["inter"]
+        for rank in range(emap.size):
+            owner, local = emap.tables(rank, device)
+            groups = len(emap.local_experts(rank))
+            for tokens in range(1, row["tokens"] + 1):
+                ids = torch.zeros((tokens, k), dtype=torch.int32, device=device)
+                _, source, dest, rows = compact.layout(ids, owner, local, rank, emap.size, groups, 16)
+                gu = torch.zeros((source.numel(), 2 * inter), dtype=torch.float32, device=device)
+                compact.swiglu(gu, dest)
+                if emap.size > 1:
+                    roots = torch.zeros((source.numel(), width), dtype=torch.float32, device=device)
+                    wire = replicated.pack_roots(roots, dest)
+                    ptrs = torch.full((emap.size,), wire.data_ptr(), dtype=torch.int64, device=device)
+                    scores = torch.zeros((tokens, k), dtype=torch.float32, device=device)
+                    replicated.peer_combine(ptrs, rows, scores, width)
+                    if row["direct"]:
+                        peer_groups = -(-emap.E // emap.size) + 1
+                        _, _, _, direct_rows = compact.layout(ids, owner, local, rank, emap.size, groups, 16,
+                                                             peer_groups=peer_groups)
+                        span = compact.row_capacity(rows.numel(), peer_groups, 16)
+                        backing = roots.new_zeros((span, width))
+                        ptrs.fill_(backing.data_ptr())
+                        replicated.peer_combine(ptrs, direct_rows, scores, width, span)
+                    if tokens >= emap.size:
+                        per_home = -(-tokens // emap.size)
+                        first = min(rank * per_home, tokens)
+                        count = max(0, min(tokens - first, per_home)) * (k + 1)
+                        if count:
+                            home = dest.new_empty(count)
+                            replicated._return_indices[(-(-count // 256),)](
+                                rows, home, first * (k + 1), count, dest.numel(), per_home * (k + 1), 256)
+
         return
     if row["kind"] == "triton_swiglu":
         from isoexec.ops.moe.glm_checkpoint_sm100 import ue8m0 as moe

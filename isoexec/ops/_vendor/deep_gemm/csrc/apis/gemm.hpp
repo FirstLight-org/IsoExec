@@ -250,8 +250,11 @@ static void fp8_ue8m0_gemm_nt(const torch::Tensor& a, const torch::Tensor& sfa,
                               const std::optional<torch::Tensor>& grouped_layout,
                               const int& m_alignment,
                               const bool& ensure_zero_padding,
-                              const std::string& compiled_dims) {
+                              const std::string& compiled_dims,
+                              const int& cluster_ctas = 0, const int& pipeline_stages = 0) {
     const bool grouped = grouped_layout.has_value();
+    DG_HOST_ASSERT(cluster_ctas >= 0 and cluster_ctas <= 2 and pipeline_stages >= 0);
+    DG_HOST_ASSERT(grouped or (cluster_ctas == 0 and pipeline_stages == 0));
     // The contiguous-layout alignment (the token tile) of this launch only; it selects tiles, never values
     struct AlignmentScope {
         int prev;
@@ -267,9 +270,18 @@ static void fp8_ue8m0_gemm_nt(const torch::Tensor& a, const torch::Tensor& sfa,
     const auto [m_, n ] = get_shape<2>(d);
     int num_groups = 1;
     if (grouped) {
-        const auto [g, n_, k_] = get_shape<3>(b);
-        num_groups = g;
-        DG_HOST_ASSERT(n == n_ and k == k_ and g > 0);
+        if (b.dim() == 5) {
+            // Packed storage [expert, N/128, K/128, row-in-tile, col-in-tile].
+            const auto [g, nb, kb, tile_n, tile_k] = get_shape<5>(b);
+            DG_HOST_ASSERT(tile_n == 128 and tile_k == 128 and nb * 128 == n and kb * 128 == k);
+            num_groups = g;
+        } else {
+            const auto [g, n_, k_] = get_shape<3>(b);
+            DG_HOST_ASSERT(n == n_ and k == k_);
+            num_groups = g;
+        }
+        DG_HOST_ASSERT(num_groups > 0);
+        const auto g = num_groups;
         const auto [layout_size] = get_shape<1>(grouped_layout.value());
         DG_HOST_ASSERT(layout_size == g);
         DG_HOST_ASSERT(grouped_layout->scalar_type() == torch::kInt and grouped_layout->is_contiguous());
@@ -305,7 +317,7 @@ static void fp8_ue8m0_gemm_nt(const torch::Tensor& a, const torch::Tensor& sfa,
         sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(a, sfa, b, sfb, d, grouped_layout.value(), num_groups, m, n, k,
                                                      128, 128, cute::UMMA::Major::K, cute::UMMA::Major::K,
                                                      compiled_dims, true, ensure_zero_padding, std::nullopt,
-                                                     epilogue_class, num_segments);
+                                                     epilogue_class, num_segments, cluster_ctas, pipeline_stages);
     } else {
         sm100_fp8_fp4_gemm_1d1d(a, sfa, b, sfb, std::nullopt, d, m, n, k, 128, 128,
                                 cute::UMMA::Major::K, cute::UMMA::Major::K, compiled_dims, epilogue_class,
@@ -329,7 +341,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("grouped_layout") = std::nullopt,
           py::arg("m_alignment") = 0,
           py::arg("ensure_zero_padding") = true,
-          py::arg("compiled_dims") = "nk");
+          py::arg("compiled_dims") = "nk",
+          py::arg("cluster_ctas") = 0, py::arg("pipeline_stages") = 0);
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
           py::arg("compiled_dims") = "nk",

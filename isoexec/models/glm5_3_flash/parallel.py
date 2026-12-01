@@ -320,6 +320,15 @@ class EpGroup:
         return self.local[:-1]
 
 
+def colocated_tp_ep(tp, ep) -> bool:
+    """Whether every EP member has the same replicated TP inputs."""
+    import torch.distributed as dist
+    from isoexec.ops.moe.ep_fixed_order import DistComm
+
+    return (isinstance(tp, DistTp) and isinstance(ep.comm, DistComm) and tp.size == ep.size
+            and set(dist.get_process_group_ranks(tp.group)) == set(dist.get_process_group_ranks(ep.comm.group)))
+
+
 def owned_experts(experts: int, ep: int, rank: int) -> tuple[int, ...]:
     """Global ids of the routed experts EP rank ``rank`` of ``ep`` holds (``ep.contiguous_map``)."""
     from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
@@ -457,7 +466,7 @@ def train_home(x, tp):
 
 def engine_home(x, tp):
     """As ``train_home`` without autograd, every rank entering with the same row count (zero rows appended)."""
-    if tp is None:
+    if tp is None or tp.size == 1:
         return x, lambda out: out
     tokens = x.shape[0]
     spans, count = engine_spans(tokens, tp.size)

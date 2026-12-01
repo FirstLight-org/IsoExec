@@ -98,9 +98,12 @@ class PackedExperts:
 
 @triton.jit
 def _swiglu_quantize(GU, Codes, Scales, I: tl.constexpr, SF_STRIDE):
-    # ``glm_fp8_swiglu`` and the activation quantizer of the down projection, one row and four 128-channel groups
-    row = tl.program_id(0).to(tl.int64)
-    pack = tl.program_id(1)
+    _quantize_swiglu_row(GU, Codes, Scales, I, SF_STRIDE, tl.program_id(0).to(tl.int64), tl.program_id(1))
+
+
+@triton.jit
+def _quantize_swiglu_row(GU, Codes, Scales, I: tl.constexpr, SF_STRIDE, row, pack):
+    # GLM activation and the down-projection quantizer, one row and four 128-channel groups.
     groups: tl.constexpr = I // 128
     g = pack * 4 + tl.arange(0, 4)
     k = g[:, None] * 128 + tl.arange(0, 128)[None, :]
@@ -138,22 +141,33 @@ def _swiglu(GU, Out, I: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _read_root(Roots, row, cols, n, WIDTH: tl.constexpr, PEERS: tl.constexpr):
+    if PEERS:
+        base = tl.load(Roots + row // n).to(tl.pointer_type(tl.float32))
+        row = row % n
+    else:
+        base = Roots
+    return tl.load(base + row * WIDTH + cols, cols < WIDTH, 0.)
+
+
+@triton.jit
 def _combine(Roots, Rows, Weights, Out, WIDTH: tl.constexpr, TOPK: tl.constexpr, SLOTS: tl.constexpr,
-             BLOCK: tl.constexpr):
+             BLOCK: tl.constexpr, PEERS: tl.constexpr = False, PEER_SPAN: tl.constexpr = 0):
     # ``glm_fp8_expert_combine`` with the roots read in place through Rows [T, SLOTS] (routed slots in ascending
     # global expert id, then the shared expert's slot when SLOTS == TOPK + 1)
     tok = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    span = PEER_SPAN if PEER_SPAN else tl.num_programs(0) * SLOTS
     acc = tl.full((BLOCK,), 0., tl.float32)
     for slot in tl.static_range(TOPK):
         row = tl.load(Rows + tok * SLOTS + slot).to(tl.int64)
-        root = tl.load(Roots + row * WIDTH + col, col < WIDTH, 0.)
+        root = _read_root(Roots, row, col, span, WIDTH, PEERS)
         w = tl.load(Weights + tok * TOPK + slot)
         acc = acc + root * w
     shared = tl.full((BLOCK,), 0., tl.float32)
     if SLOTS > TOPK:
         row = tl.load(Rows + tok * SLOTS + TOPK).to(tl.int64)
-        shared = tl.load(Roots + row * WIDTH + col, col < WIDTH, 0.)
+        shared = _read_root(Roots, row, col, span, WIDTH, PEERS)
     tl.store(Out + tok * WIDTH + col, acc + shared, col < WIDTH)
 
 
