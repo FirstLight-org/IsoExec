@@ -195,6 +195,8 @@ These are summed active CUDA kernel times from two independently paired, warmed 
 
 The real four-layer vLLM scheduler observed 354 prefill calls per arm, up to 256 query rows, with the same packed decode binding in both arms. The 64 × 32 GSM8K wave took 2.177 s with explicit prefill and 2.219 s with packed prefill on physical GPU 4. These single-wave timings do not establish a rollout speedup. Each arm matched the 2048-token/FP32-logprob hash and the cold, warm, reset and trainer comparisons. Prefill ran eager in this trace; the scheduler independently verified piecewise graph replay for decode. [Exact commands, graph and scheduler output](glm53-flash-bf16-attention-native.jsonl)
 
+The combined staging revision `00ff7e2f` passed the same four-layer scheduler and independent trainer check with all three bindings enabled. It recorded 354 packed KDA prefill calls, 42 fused KDA decode calls (21 captures) and 67 sparse calls with live lengths (seven captures). The attention and model CPU suite passed 162 tests with two skips. The four-node release gate uses the full checkpoint and both providers. [Combined scheduler receipt](glm53-flash-bf16-attention-native.jsonl)
+
 ```bash
 for h in 16 8; do
   "$PY" scripts/bench_glm_flash_bf16_attention_kda_packed_prefill.py --checkpoint "$MODEL" --heads "$h" --batch 8 --tokens 128 --rounds 9 --profile
