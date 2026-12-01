@@ -47,7 +47,8 @@ def micro():
     print(f"GPU PAGE SMOKE PASS: KDA record and convolution window, {width} bytes; replays dynamic page transfer")
 
 
-def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None, kda_prefill=None):
+def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None,
+        kda_prefill=None, persistent_moe=False):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -132,6 +133,16 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             length_calls.append((mode, q.shape[0], torch.cuda.is_current_stream_capturing()))
             return original_decode(q, *args, **kwargs)
         absorbed.glm_abs_decode = traced_decode
+
+    expert_calls = []
+    if persistent_moe:
+        from isoexec.models.glm5_3_flash.bf16_mega import BoundExperts
+        expert_forward = BoundExperts.__call__
+        def trace_experts(bank, x):
+            expert_calls.append((x.shape[0], torch.cuda.is_current_stream_capturing(), bank.workspace.world,
+                                 bank.workspace.cap, bank.schedule.gate_segments))
+            return expert_forward(bank, x)
+        BoundExperts.__call__ = trace_experts
 
     prefill_calls = []
     if kda_prefill:
@@ -261,6 +272,11 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         assert any(cap for _, _, cap in length_calls)
         print("GLM_LEAF_LENGTH", json.dumps(dict(mode=length_mode, calls=len(length_calls),
               captures=sum(cap for _,_,cap in length_calls), rows=sorted({n for _,n,_ in length_calls}))), flush=True)
+    if persistent_moe:
+        assert expert_calls and {capture for _, capture, *_ in expert_calls} == {False, True}
+        assert {leaves for *_, leaves in expert_calls} == {2}
+        print("GLM_PERSISTENT_MOE", json.dumps(dict(calls=len(expert_calls), captures=sum(row[1] for row in expert_calls),
+              max_rows=max(row[0] for row in expert_calls), workspace=sorted({row[2:] for row in expert_calls}))), flush=True)
     capture_hook.remove()
     kernel_counts = [kernels_by_capture[key] for key in real_replays[start:]]
     print("GLM_PIECEWISE_KERNEL_NODES", kernel_counts, flush=True)

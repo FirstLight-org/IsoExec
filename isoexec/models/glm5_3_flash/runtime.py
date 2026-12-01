@@ -748,6 +748,8 @@ class GlmLayer(_Member, Component):
         if self.placement is None or self.placement.side != "engine":
             raise PlacementError(f"{layer_prefix}: engine state binds an engine-placed layer")
         self.engine_state = glm_engine.bind_layer_state(self, vllm_config, layer_prefix)
+        scheduler = vllm_config.scheduler_config
+        self.engine_token_capacity = max(scheduler.max_num_batched_tokens, scheduler.max_num_seqs)
 
     def prepare_engine_execution(self) -> None:
         """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture."""
@@ -760,8 +762,8 @@ class GlmLayer(_Member, Component):
         elif not self.is_dense and not self.geom.checkpoint_fp8:
             block = self.body()
             live = self.mlp.weights(f"{self.checkpoint_prefix()}.mlp") if block.p.persistent is not None else block.w.ffn
-            block.p.prepare_engine_experts(live, block.tp, block.ep,
-                                           max(self.deployment.max_num_batched_tokens, self.deployment.max_num_seqs))
+            capacity = getattr(self, "engine_token_capacity", self.deployment.max_num_batched_tokens)
+            block.p.prepare_engine_experts(live, block.tp, block.ep, capacity)
 
     def zero_engine_caches(self) -> int:
         from . import engine as glm_engine
