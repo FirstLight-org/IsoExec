@@ -214,7 +214,7 @@ class MoeWeights:
 def route_forward(x, router, bias, top_k, *, return_logits=False):
     from isoexec.ops.moe.router_sm100 import ops as r
 
-    return r.route_fused(x, router, routing=r.GROUPED, top_k=top_k, expert_bias=bias,
+    return r.route(x, router, routing=r.GROUPED, top_k=top_k, expert_bias=bias,
                          routed_scale=ROUTED_SCALE, return_logits=return_logits)
 
 

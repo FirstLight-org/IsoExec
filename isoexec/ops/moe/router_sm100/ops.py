@@ -159,30 +159,32 @@ MEGA_SKIP = (1024, 4096)
 _MEGA_WARM: set = set()
 
 
-def _mega_ok(x, router_w, kw) -> bool:
-    T, H = x.shape
-    if kw.get("return_logits") or not (0 < T) or (MEGA_SKIP[0] < T <= MEGA_SKIP[1]):
-        return False
-    if not (x.is_cuda and x.dtype == router_w.dtype == torch.bfloat16 and mega_serves(router_w.shape[0], H)):
-        return False
-    key = (torch.cuda.current_stream(x.device).cuda_stream, T)
-    if torch.cuda.is_current_stream_capturing():
-        # route_mega's first call per (stream, shape) compiles and creates the stream's barrier workspace: never inside
-        # a capture -- an unwarmed shape takes the two-launch path (the same bits)
-        return key in _MEGA_WARM
-    _MEGA_WARM.add(key)
-    return True
+def _mega_key(x, router_w, kw):
+    rows, hidden = x.shape
+    if not 0 < rows or MEGA_SKIP[0] < rows <= MEGA_SKIP[1]:
+        return None
+    if not (x.is_cuda and x.dtype == router_w.dtype == torch.bfloat16 and mega_serves(router_w.shape[0], hidden)):
+        return None
+    bias = kw.get("expert_bias")
+    return (x.device, torch.cuda.current_stream(x.device).cuda_stream, rows, hidden, router_w.shape[0],
+            kw["routing"], kw["top_k"], kw.get("num_shared", 0), kw.get("n_group", 1),
+            kw.get("topk_group", 1), kw.get("routed_scale", 1.), None if bias is None else bias.dtype,
+            kw.get("mask") is not None, kw.get("num_split_k", 0), kw.get("num_mma_ctas", 0))
 
 
-def route(x: torch.Tensor, router_w: torch.Tensor, **kw):
-    """The router (inference). ``route_mega`` (one launch) where it is the measured default (``MEGA_SKIP``); else up to
-    ``SEGTREE_ROWS`` rows the logits program's segments run as DeepGEMM segment GEMMs and the selection folds the tree;
-    otherwise (and for ``return_logits``) the fused kernel. Every path gives the same bits."""
-    if _mega_ok(x, router_w, kw):
-        return route_mega(x, router_w, **kw)
+def route(x: torch.Tensor, router_w: torch.Tensor, *, return_logits=False, **kw):
+    """Choose a warmed MegaGate, parallel segment roots or the fused router for the same logits schedule."""
+    if return_logits:
+        return route_fused(x, router_w, return_logits=True, **kw)
+    key = _mega_key(x, router_w, kw)
+    if key is not None and (key in _MEGA_WARM or not torch.cuda.is_current_stream_capturing()):
+        result = route_mega(x, router_w, **kw)
+        # A specialization is ready only after its JIT and stream-local barriers have been prepared.
+        _MEGA_WARM.add(key)
+        return result
     T, H = x.shape
     segments = declared_segments(H)
-    if (0 < T <= SEGTREE_ROWS and not kw.get("return_logits")
+    if (0 < T <= SEGTREE_ROWS
             and x.dtype == router_w.dtype == torch.bfloat16 and x.is_cuda):
         from isoexec.ops.mm.deepgemm_sm100 import segtree
         if segtree.serves(router_w.shape[0], H, segments):
