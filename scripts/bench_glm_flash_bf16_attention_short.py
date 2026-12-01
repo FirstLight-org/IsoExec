@@ -45,7 +45,12 @@ def check_members():
         elements += same(proposed, physical[:, 0])
         same(proposed, expected)
         # On ties the public score-ranked table resolves by ascending pool index.
-        logical_ref = slots[:, :logical.shape[-1]].masked_fill(slots[:, :logical.shape[-1]] >= count[:, None], -1).int()
+        complete = count[:, None] // 4 * 4
+        logical_ref = torch.full_like(logical[:, 0], -1)
+        full_slots = slots[:, :2048]
+        logical_ref[:, :2048] = full_slots.masked_fill(full_slots >= complete, -1)
+        tail = complete + torch.arange(3, device="cuda")
+        logical_ref[:, 2048:] = tail.masked_fill(tail >= count[:, None], -1)
         if mode == "ties":
             same(logical[:, 0], logical_ref)
         if mode == "random":
