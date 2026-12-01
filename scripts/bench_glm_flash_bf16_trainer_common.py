@@ -205,11 +205,14 @@ def build_case(site, arm, n, geom, ck, native, cfg, group):
             run = lambda: head(x.view(-1, 1, h), weight=w)[0].view(n, -1).float()
         else:
             from isoexec.nn import LMHead
+            from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
             from isoexec.schema import Axis, Placement
             one, axis = Axis(1, 0), Axis(world, rank, group)
             head = LMHead(vocab=v, hidden=h)
             head.weight = w = torch.nn.Parameter(w)
-            head.apply_placement(Placement(axis, one, one, one, axis, one, "trainer", 8, "fp32"), site="head")
+            leaf_dtype = "fp32" if _leaf_dtype() == torch.float32 else "bf16"
+            head.apply_placement(Placement(axis, one, one, one, axis, one, "trainer", _num_leaves(), leaf_dtype),
+                                 site="head")
             run = lambda: head(x)
         def oracle(y, grads):
             ix = torch.tensor([0, n - 1], device="cuda")
