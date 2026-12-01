@@ -14,6 +14,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from isoexec.models.glm5_3_flash import grouped_bf16, seams
 from isoexec.models.glm5_3_flash.layers import Checkpoint
 from isoexec.ops.moe.moe_sm100 import ops
+from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
 from isoexec.ops.moe.router_sm100 import ops as router
 from isoexec.ops.moe.router_sm100 import reference as router_ref
 
@@ -238,22 +239,20 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
     def ref_fc2(inp):
         return torch.cat([ref.linear(inp[lo:hi], e.down) for e, lo, hi in nonempty])
     gu = routed_fc1()
-    h = iso._swiglu(*gu.chunk(2, 1))
+    h = swiglu(gu)
     stage("routed.fc1_gate_up", routed_fc1, lambda: ref_fc1(group_x))
-    stage("routed.clamped_swiglu", lambda: iso._swiglu(*gu.chunk(2, 1)),
+    stage("routed.clamped_swiglu", lambda: swiglu(gu),
           lambda: torch.cat([ref._swiglu(*gu[lo:hi].chunk(2, 1)) for _, lo, hi in nonempty]))
     stage("routed.fc2", lambda: down(h, plan.grouped), lambda: ref_fc2(h))
     roots = down(h, plan.grouped)
-    def restore():
-        return roots.index_select(0, plan.restore.flatten().long()).reshape(len(x), -1, x.shape[1])
-    stage("routed.restore", restore, lambda: roots[ref_restore])
-    slots = restore()
     reference = ref._moe(x, w)
-    stage("routed.post_fc2_fp32_combine", lambda: ordered_fold(slots, scores), lambda: reference)
+    stage("routed.restore_and_post_fc2_fp32_combine",
+          lambda: fold_expert_roots(roots, plan.restore, scores, x.shape[1]), lambda: reference)
     result = exact(iso._moe(x, w), reference)
     print(json.dumps(dict(kind="ffn_component_correctness", moe_elements_equal=result, route_elements_equal=table_check,
                           max_rows_per_expert=max(hi-lo for _,lo,hi in nonempty),
-                          nonempty_experts=len(nonempty), fc1_G=gate_up.leaves, fc2_G=down.leaves, **tags)), flush=True)
+                          nonempty_experts=len(nonempty), fc1_G=gate_up.leaves, fc2_G=down.leaves,
+                          token_tile=gate_up.token_tile, **tags)), flush=True)
     if args.ffn_backward:
         stage_backward(stage, iso, ref, w, x, dense, plan, group_x, gu, h, logits, scores, kw)
 
