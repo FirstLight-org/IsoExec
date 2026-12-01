@@ -115,3 +115,26 @@ def test_null_decode_lanes_and_run_to_run():
     assert torch.equal(out[0], torch.zeros_like(out[0])) and torch.equal(out[2], torch.zeros_like(out[2]))
     changed = (st1.data != before).flatten(1).any(1).tolist()
     assert changed == [False, True, False, False, False]
+
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+def test_pitched_head_rows_match_dense_record_continuation(heads):
+    # Each Q/K/V has its own token pitch. Misaligned offsets and channel
+    # strides exercise the copy fallback; even the unused padding contains data.
+    hdim = heads * 128
+    rng = torch.Generator(device="cuda").manual_seed(471)
+    a, b = ops.KdaState(3, heads), ops.KdaState(3, heads)
+    slots = [1, 2]
+    for lens, odd in (([63, 1], False), ([2, 64], True), ([65, 63], False)):
+        ins = []
+        for n in (1, 2, 3):
+            pitch = (n + 1) * hdim + 16 * n
+            source = torch.randn(sum(lens), pitch, dtype=torch.bfloat16, device="cuda", generator=rng)
+            offset, step = (1, (2 if n == 2 else 1)) if odd else (8 * n, 1)
+            ins.append(source[:, offset:offset + step * hdim:step].view(sum(lens), heads, 128))
+        _, _, _, g, beta, cu, _ = make_inputs(lens, H=heads, state=False, seed=sum(lens))
+        dense = ops.prefill(*(x.contiguous() for x in ins), g, beta, cu, a, slots)
+        pitched = ops.prefill(*ins, g, beta, cu, b, slots)
+        assert torch.equal(dense.view(torch.int16), pitched.view(torch.int16))
+        assert torch.equal(a.data, b.data)
