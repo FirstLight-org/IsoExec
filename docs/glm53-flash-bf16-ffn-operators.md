@@ -60,3 +60,5 @@ At M128 the isolated backward checks used `1a8761a4`. The comparison checks fixe
 | routed.post_fc2_fp32_combine.backward | 1020.79 | 4,719,616 |
 
 Those historical M128 backward times have a numerical oracle and one timed implementation. The separate Megatron comparison times each complete FC1 or FC2 backward, including both input and named weight gradients. The measured EP32 workloads isolate one rank’s real checkpoint and routed rows on one GPU. The measured local gather and restoration do not time NCCL dispatch/return, cross-host communication, shared-expert gradients across ranks, or the full TP2/TP4 training step.
+
+[Loaded stock shared MLP and its isolated FC1, activation and FC2](glm53-flash-bf16-shared-expert.md)

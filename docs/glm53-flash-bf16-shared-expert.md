@@ -1,0 +1,14 @@
+# Released BF16 shared expert on one B200
+
+Each row uses the official layer 3 shared weights and captured prompt activations. The stock control is the separate shared MLP actually attached to vLLM’s Glm5NextMoE. The IsoExec control binds its named weights to the declared BF16 projections. The standalone gate and up are evaluated independently. The graph of the complete MLP includes both projections, the clamped SwiGLU and the down projection.
+
+| Rows | Operator | Physical GPU | IsoExec µs | Stock µs | Iso / stock | Stock relative L2 | Checked elements |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | Gate and up | 2 | 20.12 | 11.83 | 1.701× | 0.000106556 | 524,288 |
+| 128 | Clamped SwiGLU | 2 | 5.43 | 5.44 | 0.999× | 0.00207527 | 262,144 |
+| 128 | Down | 2 | 10.19 | 8.25 | 1.235× | 0 | 524,288 |
+| 128 | Complete shared MLP | 2 | 28.04 | 18.00 | 1.558× | 0.0023303 | 524,288 |
+
+Medians use nine clean same-process rounds, five graph replays per round, and the vLLM serving inference context. The checkpoint programs can have different floating-point schedules. Every candidate stage reproduced the declared IsoExec output bit for bit. The native relative L2 measures the independent stock output against that result.
+
+In the complete single-device persistent MoE, IsoExec schedules the shared expert with routed experts and applies the shared addition last. Stock can execute its separate shared module concurrently with the routed expert kernels. Use the full-layer row to evaluate that overlap. [Raw per-round measurements](glm53-flash-bf16-shared-expert.jsonl) · [Full-layer measurements](glm53-flash-bf16-kernel-status.md)
