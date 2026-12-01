@@ -6,6 +6,7 @@ The direct candidate starts a projection for each token and selected expert, wit
 
 | Direct implementation | Rows | Physical GPU | Direct candidate µs | Current persistent control µs | Stock vLLM TRT-LLM µs | Candidate / stock | Paired range |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Paired TMA, concurrent shared expert | 1 | 3 | 92.48 | 110.40 | 82.96 | 1.115× | 1.090–1.131 |
 | 128-wide, three-stage paired TMA | 1 | 2 | 93.98 | 111.84 | 82.86 | 1.134× | 1.120–1.154 |
 | Persistent fallback | 8 | 2 | 389.23 | 388.64 | 354.35 | 1.098× | 1.095–1.102 |
 | Weight TMA | 1 | 3 | 106.07 | 112.61 | 83.07 | 1.277× | 1.261–1.317 |
