@@ -233,6 +233,7 @@ def gate_norm(args):
     n = args.batch * args.tokens
     x, gate = (rand(n, args.heads, 128, grad=training) for _ in range(2))
     weight = rand(128, grad=training)
+    reset = None
     if training:
         from fla.modules import FusedRMSNormGated
 
@@ -246,10 +247,12 @@ def gate_norm(args):
         from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
 
         native_weight = weight
-        native = lambda: rms_norm_gated(x, gate, weight, None, "sigmoid", eps=1e-5)
+        native_x = x.clone()  # stock CUDA forward overwrites its input
+        reset = lambda: native_x.copy_(x)
+        native = lambda: rms_norm_gated(native_x, gate, weight, None, "sigmoid", eps=1e-5)
         binding = "vllm.kda.rms_norm_gated (FusedRMSNormGated.forward_cuda; excludes Inductor decomposition)"
     return Pair(lambda: gated_rms_norm(x, gate, weight, 1e-5), native, binding, (x, gate, weight),
-                native_variables=(x, gate, native_weight))
+                native_variables=(x, gate, native_weight), reset=reset)
 
 
 def input_projections(args):
