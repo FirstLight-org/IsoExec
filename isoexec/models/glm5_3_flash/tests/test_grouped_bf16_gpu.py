@@ -308,8 +308,9 @@ def test_grouped_wgrad_padded_and_unused(experts, leaves):
         assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
+@pytest.mark.parametrize("tma", [False, True])
 @torch.no_grad()
-def test_grouped_grad_smoke():
+def test_grouped_grad_smoke(tma):
     from isoexec.ops.moe.moe_sm100.grouped_dgrad import input_grad
     from isoexec.ops.moe.moe_sm100.grouped_wgrad import weight_grads
 
@@ -319,7 +320,7 @@ def test_grouped_grad_smoke():
     ws = [torch.full((128, 256), v, device="cuda", dtype=torch.bfloat16) for v in (1., 2., 4., 8., -2., 3.)]
     offsets = torch.tensor(bounds, device="cuda", dtype=torch.int32)
     plan = call(ops.make_plan, offsets, x.size(0))
-    dx = call(input_grad, dy, ws, bounds, 2, 128, offsets=offsets)
+    dx = call(input_grad, dy, ws, bounds, 2, 128, offsets=offsets, use_tma=tma)
     expected = torch.tensor((384., 128., 128.), device="cuda", dtype=torch.bfloat16)
     assert torch.equal(dx, expected[:, None].expand_as(dx))
     grads = call(weight_grads, x, dy, bounds, 2, 128, (True,) * 6, (None,) * 6, offsets=offsets, route_tiles=plan.tiles)
@@ -329,9 +330,9 @@ def test_grouped_grad_smoke():
 
 
 @pytest.mark.parametrize("profile,target_batch", [
-    ("small", 128), ("production", 128), ("dominant", 128),
+    ("small", 128), ("production", 128), ("dominant", 128), ("dominant_large", 128), ("dominant_large", 211),
     ("production", 37), ("production", 211), ("dominant", 79), ("dominant", 271),
-], ids=["small", "production", "dominant", "production-g2", "production-g1", "dominant-g2", "dominant-g1"])
+], ids=["small", "production", "dominant", "large-g2", "large-g1", "production-g2", "production-g1", "dominant-g2", "dominant-g1"])
 def test_owner_weight_update(experts, profile, target_batch, monkeypatch):
     """Compare three optimizer iterations on reused owner descriptors, including a storage replacement."""
     from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
@@ -351,33 +352,55 @@ def test_owner_weight_update(experts, profile, target_batch, monkeypatch):
                          torch.zeros(4, device="cuda"), trainable, 2)
     ref = Bf16CheckpointProjections(None, 8, target_batch)
     ref.grouped = False
-    repeats = {"small": 1, "production": 24, "dominant": 192}[profile]
+    repeats = {"small": 1, "production": 24, "dominant": 192, "dominant_large": 384}[profile]
     if target_batch != 128:
         repeats += 3
+    from isoexec.ops.moe.moe_sm100 import grouped_dgrad
+    tma_calls = []
+    tma_kernel = grouped_dgrad._tma
+
+    def record_tma(*args):
+        tma_calls.append(True)
+        return tma_kernel(*args)
+
+    monkeypatch.setattr(grouped_dgrad, "_tma", record_tma)
     selected = []
-    project = grouped_bf16.dominant_training_roots
+    project = grouped_bf16.scheduled_training_roots
 
     def record(*args):
         result = project(*args)
         selected.append(result is not None)
         return result
 
-    monkeypatch.setattr(grouped_bf16, "dominant_training_roots", record)
+    monkeypatch.setattr(grouped_bf16, "scheduled_training_roots", record)
     x = torch.randn((6 * repeats, 4096), device="cuda", dtype=torch.bfloat16).requires_grad_()
     dy = torch.randn_like(x, dtype=torch.float32) * .5
     routes = ((0, 2, 0, 0, 2, 2), (1, 3, 1, 3, 0, 3), (0, 2, 0, 0, 2, 2))
-    if profile == "dominant":
+    if profile.startswith("dominant"):
         routes = ((0, 2, 0, 0, 0, 0), (3, 3, 3, 1, 3, 3), (0, 2, 0, 0, 0, 0))
+    from isoexec.models.glm5_3_flash.bf16_training import owner_view
+    prior_maps = ()
     for step, route in enumerate(routes):
+        # Each train_moe receives new aliases from _Home, including overlapping pipeline microbatches.
+        aliases = [seams.MlpWeights(*(replace(p, master=p.master.view_as(p.master))
+                                    for p in (e.gate, e.up, e.down))) for e in trainable]
+        current = owner_view(w, aliases)
         ids = torch.tensor(route, device="cuda", dtype=torch.int32).repeat(repeats)
         weights = [p.master for e in trainable for p in (e.gate, e.up, e.down)]
         want = call(ref._owned_roots, x, ids, w)
         expected = call(torch.autograd.grad, want, (x, *weights), dy, allow_unused=True)
         if profile != "small":
-            assert binding._grouped_for(x, w) == (profile == "production")
-            got = call(binding._owned_roots, x, ids, w)
+            assert binding._grouped_for(x, w)
+            got = call(binding._owned_roots, x, ids, current)
         else:
-            got = call(grouped_bf16.owner_roots, x, ids, w, target_batch)
+            got = call(grouped_bf16.owner_roots, x, ids, current, 128)
+        maps = tuple(current.cache["training_projection_maps"].values())
+        assert len(maps) == 2
+        if step == 1:
+            assert all(old is new for old, new in zip(prior_maps, maps, strict=True))
+        if step == 2:
+            assert not any(old is new for old, new in zip(prior_maps, maps, strict=True))
+        prior_maps = maps
         grads = call(torch.autograd.grad, got, (x, *weights), dy, allow_unused=True)
         assert torch.equal(got.view(torch.int32), want.view(torch.int32))
         for actual, reference in zip(grads, expected):
@@ -389,7 +412,10 @@ def test_owner_weight_update(experts, profile, target_batch, monkeypatch):
             original_output = got.detach()
         if step == 2:
             assert not torch.equal(got, original_output)
-            assert selected == ([True] * 3 if profile == "dominant" else [])
+            assert selected == ([] if profile == "small" else [True] * 3)
+            assert len(tma_calls) == (3 if profile == "dominant_large" else 0)
+            if profile == "dominant_large":
+                assert all(d.base.grad_fn is None and not d.base.requires_grad for d in maps[0].input_gradient)
             break
         with torch.no_grad():
             for p, grad in zip(weights, grads[1:]):
@@ -489,7 +515,7 @@ def test_default_training_owner_dispatch(experts, monkeypatch, skewed):
     torch.manual_seed(1043)
     # Cross the padded wgrad's 128-row K boundary inside one expert. The other active
     # expert sees one row and the remaining named parameters must keep their unused gradients.
-    cases = ((217, [4096, 2048]), (639, [2048])) if skewed else ((8, []), (128, [4096, 2048]), (512, [2048]))
+    cases = ((217, [4096, 2048]), (639, [2048])) if skewed else ((8, []), (128, [4096, 2048]), (512, [4096, 2048]))
     for rows, expected_dx in cases:
         calls["dx"].clear()
         calls["dw"].clear()
@@ -553,3 +579,32 @@ def test_wgrad_pack_tails_and_strides():
         want = call(_reference_pack, rows, grads, bounds, active)
         for actual, expected in zip(got, want):
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_training_maps_preserve_overlapping_aliases_and_storage():
+    weight = torch.full((256, 256), .125, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    store = {}
+    def bind(w):
+        return ExpertLinear.bind((w,), paired=False, target_batch=128, map_store=store)
+    x = torch.ones((2, 256), dtype=weight.dtype, device=weight.device, requires_grad=True)
+    plan = call(ops.route, torch.zeros((2, 1), device=x.device, dtype=torch.int32), 1).grouped
+    first_alias, second_alias = weight.view_as(weight), weight.view_as(weight)
+    old = bind(first_alias)
+    y0 = call(old, x, plan)
+    second = bind(second_alias)
+    y1 = call(second, x, plan)
+    assert old.weights[0] is first_alias and second.weights[0] is second_alias
+    assert old.maps is second.maps
+    different = torch.full_like(weight, .25, requires_grad=True)
+    current = bind(different)
+    assert current.maps is not old.maps
+    y2 = call(current, x, plan)
+    for y, parameter, scale in ((y2, different, 64.), (y0, first_alias, 32.), (y1, second_alias, 32.)):
+        dx, dw = call(torch.autograd.grad, y, (x, parameter), torch.ones_like(y))
+        assert torch.equal(dx, torch.full_like(dx, scale))
+        assert torch.equal(dw, torch.full_like(dw, 2.))
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        other = bind(different)
+    torch.cuda.synchronize()
+    assert other.maps is not current.maps

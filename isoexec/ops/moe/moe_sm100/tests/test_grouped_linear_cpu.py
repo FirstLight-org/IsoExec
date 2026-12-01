@@ -35,18 +35,30 @@ def test_gradient_returns_to_original_expert_parameters(paired, leaves):
         else:
             assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
-@pytest.mark.parametrize("rows,eks,peak,expected", [
-    (1108, 10, 856, True), (4613, 10, 3555, True), (4613, 10, 2000, False),
-    (1024, 10, 1024, False), (5121, 10, 4999, False), (1108, 1, 1108, False),
-    (5000, 17, 4500, False), (1152, 5, 960, True), (1152, 5, 640, False)])
-def test_dominant_training_geometry(rows, eks, peak, expected):
-    from isoexec.ops.moe.moe_sm100.grouped_linear import actor_gradient_plan, dominant_owner, token_tile_for
+@pytest.mark.parametrize("counts", [
+    (), (0,0,0), (1,), (0,31,0), (15,16,0), (16,16), (73,0,21), (73,21,0),
+    (127,1,129), (257,511,0,32), (122,)*17, (4097,0,3,9), (129,)*37])
+def test_owner_tile_accounting_is_invariant_to_expert_order(counts):
+    from isoexec.ops.moe.moe_sm100.owner_layout import owner_tile, projection_layout, projection_waves
 
-    assert dominant_owner(rows,eks,peak) is expected
-    shape = dict(width=2048,k=4096,paired=True,leaves=2)
-    if expected:
-        assert actor_gradient_plan((10,0),**shape,rows=rows,experts=eks,target_batch=128,peak=peak) == (True,True)
-        assert token_tile_for((10,0),**shape,routes=rows,experts=eks,target_batch=128,peak=peak) == 128
-        for cap, nominal, leaves in (((9,0),128,2),((10,0),743,2),((10,0),128,1)):
-            assert actor_gradient_plan(cap,**{**shape,"leaves":leaves},rows=rows,experts=eks,
-                                       target_batch=nominal,peak=peak) == (False,False)
+    for sms in (64,148):
+        for width in (1536,4096,7168):
+            reverse=tuple(reversed(counts))
+            tile, wave = owner_tile(counts,width,sms)
+            assert tile in (32,64,128)
+            assert owner_tile(reverse,width,sms)==(tile,wave)
+            assert wave.separate >= wave.grouped
+            assert projection_layout(reverse,width,width,1,sms)==projection_layout(counts,width,width,1,sms)
+            assert projection_layout(reverse,width,width,2,sms)==projection_layout(counts,width,width,2,sms)
+            cost=[projection_waves(counts,m,width,sms).grouped * m for m in (32,64,128)]
+            assert tile*wave.grouped == min(cost)
+        if sum(i>0 for i in counts)<2:
+            assert not projection_layout(counts,4096,4096,2,sms).grouped
+
+
+def test_persistent_wave_counts_include_cluster_width_and_serial_token_subtiles():
+    from isoexec.ops.moe.moe_sm100.owner_layout import Waves, projection_waves
+    # One 128-row job contains four dependent 32-row iterates on the same CTA.
+    assert projection_waves((128,), 32, 256, 148) == Waves(4,4)
+    # Two CTA pairs can run one 512-column block each on four SMs.
+    assert projection_waves((128,128,128),128,512,4) == Waves(3,2)

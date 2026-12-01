@@ -3,9 +3,11 @@
 import argparse
 from dataclasses import replace
 import hashlib
+import importlib
 import importlib.util
 import json
 import subprocess
+import sys
 import os
 from pathlib import Path
 from statistics import median
@@ -285,6 +287,36 @@ def time_owner(args, bank, xs, splits, plan, bindings, cfg, incoming, local_ids,
         )
 
 
+class FrozenOwner:
+    """Load the selected checkout's entire owner implementation and switch it outside timed calls."""
+    names = ("isoexec.ops.moe.moe_sm100.grouped_linear", "isoexec.ops.moe.moe_sm100.grouped_dgrad",
+             "isoexec.models.glm5_3_flash.grouped_bf16", "isoexec.models.glm5_3_flash.bf16_training",
+             "isoexec.models.glm5_3_flash.bf16")
+
+    def __init__(self, root, placement):
+        self.current = {name: importlib.import_module(name) for name in self.names}
+        self.control = {}
+        self.commit = subprocess.check_output(["git","rev-parse","HEAD"], cwd=root, text=True).strip()
+        try:
+            for name in self.names:
+                filename = root / (name.replace(".", "/") + ".py")
+                spec = importlib.util.spec_from_file_location(name, filename)
+                module = importlib.util.module_from_spec(spec)
+                self.install({name: module})
+                spec.loader.exec_module(module)
+                self.control[name] = module
+            self.binding = module.Bf16CheckpointProjections(placement, 8, 128)
+        finally:
+            self.install(self.current)
+
+    @staticmethod
+    def install(modules):
+        for name, module in modules.items():
+            parent, child = name.rsplit(".",1)
+            sys.modules[name] = module
+            setattr(sys.modules[parent], child, module)
+
+
 def time_complete_owner(
     args,
     bank,
@@ -315,10 +347,12 @@ def time_complete_owner(
     routed = bank.experts[:-1]
     params = [p.master for e in routed for p in (e.gate, e.up, e.down)]
 
-    # This is the same boundary as train_moe after its all-to-all. The graph's parameter aliases
-    # are already live at that point, while each invocation begins with an empty descriptor cache.
-    def iso_forward(binding):
-        return binding._owned_roots(a, ids, replace(bank, cache={}))
+    from isoexec.models.glm5_3_flash.bf16_training import owner_view
+
+    # The dispatcher has already produced the named weight aliases at this boundary.
+    def iso_forward(binding, *, reuse=True):
+        local = owner_view(bank, bank.experts) if binding is trainer and reuse else replace(bank, cache={})
+        return binding._owned_roots(a, ids, local)
 
     bindings.native()
     pg = ProcessGroupCollection(ep=dist.group.WORLD, expt_tp=dist.group.WORLD, expt_gtp_remat=None)
@@ -341,7 +375,7 @@ def time_complete_owner(
     def native_forward():
         return native(sorted_rows, splits, unit)[0]
 
-    gen = torch.Generator(device=a.device).manual_seed(88023)
+    gen = torch.Generator(device=a.device).manual_seed(args.seed + 88023)
     dy = torch.randn(a.shape, device=a.device, dtype=a.dtype, generator=gen)
     sorted_dy = dy.index_select(0, order)
     dy_fp32 = dy.float()
@@ -394,16 +428,83 @@ def time_complete_owner(
     }
     if previous is not None:
         arms["previous"] = (bindings.isoexec, lambda: iso_forward(previous), iso_backward)
+    if args.previous_input_grad_root is not None:
+        from isoexec.ops.moe.moe_sm100 import grouped_dgrad
+
+        old = args.previous_input_grad_root / "isoexec/ops/moe/moe_sm100/grouped_dgrad.py"
+        spec = importlib.util.spec_from_file_location("isoexec.ops.moe.moe_sm100._previous_input_grad", old)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        current_kernel = grouped_dgrad.input_grad
+        def prior_gradient(*args, use_tma=False, map_record=None, **kwargs):
+            return module.input_grad(*args, **kwargs)
+        def install_kernel(kernel):
+            bindings.isoexec()
+            grouped_dgrad.input_grad = kernel
+        for kernel in (prior_gradient, current_kernel):
+            install_kernel(kernel)
+            checked = iso_backward(iso_forward(trainer))
+            install_kernel(prior_gradient)
+            expected_step = iso_backward(iso_forward(trainer))
+            if not all(word_equal(a,b) for a,b in zip(checked, expected_step, strict=True)):
+                raise AssertionError("TMA and the prior loaded input-gradient implementation disagree")
+        install_kernel(current_kernel)
+        arms["isoexec"] = (lambda: install_kernel(current_kernel), lambda: iso_forward(trainer), iso_backward)
+        arms["before_tma"] = (lambda: install_kernel(prior_gradient), lambda: iso_forward(trainer, reuse=False), iso_backward)
+        arms["before_maps"] = (lambda: install_kernel(current_kernel), lambda: iso_forward(trainer, reuse=False), iso_backward)
+        cached = iso_forward(trainer)
+        uncached = iso_forward(trainer, reuse=False)
+        if not word_equal(cached, uncached) or not all(
+                word_equal(x, y) for x, y in zip(iso_backward(cached), iso_backward(uncached), strict=True)):
+            raise AssertionError("the stable map owner differs from binding fresh maps on its named gradients")
+    if args.frozen_owner_root is not None:
+        one = Axis(1,0)
+        rank = Placement(one,one,one,one,one,one,"trainer",8,"fp32")
+        frozen = FrozenOwner(args.frozen_owner_root,rank)
+        def install_frozen():
+            bindings.isoexec()
+            frozen.install(frozen.control)
+        def install_current():
+            bindings.isoexec()
+            frozen.install(frozen.current)
+        def frozen_forward():
+            owner = frozen.control["isoexec.models.glm5_3_flash.bf16_training"]
+            local = (owner.owner_view(frozen_bank, frozen_bank.experts) if hasattr(owner,"owner_view")
+                     else replace(frozen_bank,cache={}))
+            return frozen.binding._owned_roots(a, ids, local)
+        frozen_bank = replace(bank, cache={})
+        install_frozen()
+        frozen_y = frozen_forward()
+        frozen_grads = iso_backward(frozen_y)
+        install_current()
+        current_y = iso_forward(trainer)
+        if not word_equal(frozen_y,current_y) or not all(word_equal(a,b) for a,b in
+                zip(frozen_grads, iso_backward(current_y), strict=True)):
+            raise AssertionError("the frozen owner and live owner disagree on outputs or named gradients")
+        # Hold the same inputs and named weights fixed, with a second, sparse signed cotangent.
+        # A zero row and unit/cancelling feature directions probe gradient accumulation separately.
+        check_gen = torch.Generator(device=a.device).manual_seed(310993 + args.seed)
+        sparse_dy = torch.randint(-1,2,a.shape,device=a.device,generator=check_gen,dtype=torch.int8).float()
+        sparse_dy[::7] = 0
+        expected_sparse = torch.autograd.grad(iso_forward(ref), (a,*params), sparse_dy, allow_unused=True)
+        current_sparse = torch.autograd.grad(iso_forward(trainer), (a,*params), sparse_dy, allow_unused=True)
+        if not all(word_equal(x,y) for x,y in zip(expected_sparse,current_sparse,strict=True)):
+            raise AssertionError("sparse signed cotangents changed a named gradient under the scheduled owner")
+        del expected_sparse, current_sparse, sparse_dy
+        arms["isoexec"] = (install_current, lambda: iso_forward(trainer), iso_backward)
+        arms["frozen"] = (install_frozen, frozen_forward, iso_backward)
+        arms["released"] = (install_current, lambda: iso_forward(released), iso_backward)
     use_dominant = []
-    if args.previous_owner_root is not None:
+    if args.previous_owner_root is not None or args.frozen_owner_root is not None:
         from unittest.mock import patch
-        original = grouped_bf16.dominant_training_roots
+        original = grouped_bf16.scheduled_training_roots
         def record(*values):
             result = original(*values)
             use_dominant.append(result is not None)
             return result
         bindings.isoexec()
-        with patch.object(grouped_bf16, "dominant_training_roots",record):
+        with patch.object(grouped_bf16, "scheduled_training_roots",record):
             iso_backward(iso_forward(trainer))
     med, raw, clean = measure_backward(arms, args.rounds, args.replays, include_forward=True)
     profiles = {}
@@ -433,7 +534,10 @@ def time_complete_owner(
                 native_dispatch=bindings.receipt(),
                 native_input="already expert-sorted",
                 isoexec_input="incoming order, new route and descriptor tables each call",
-                dominant_owner_selected=any(use_dominant),
+                owner_pool_selected=any(use_dominant),
+                frozen_control=frozen.commit if args.frozen_owner_root is not None else None,
+                fixture=args.route_layout, seed=args.seed,
+                sparse_cotangent_seed=310993+args.seed if args.frozen_owner_root else None,
                 forward_backward_profiles=profiles,
                 trainer_grouped_owner=use_grouped,
                 device=str(torch.cuda.get_device_properties(0).uuid),
@@ -458,6 +562,11 @@ def main():
     parser.add_argument("--ep", type=int, default=32)
     parser.add_argument("--owner", type=int, default=0)
     parser.add_argument("--gradient-ablation", action="store_true")
+    parser.add_argument("--previous-input-grad-root",type=Path,help="interleave the archived input-gradient implementation on the same scheduled owner")
+    parser.add_argument("--seed", type=int, default=0, help="independent activation, routing and cotangent seed")
+    parser.add_argument("--frozen-owner-root", type=Path, help="freeze all owner projection and gradient modules")
+    parser.add_argument("--route-layout", choices=("checkpoint","uniform","skew","cold","single"),default="checkpoint",
+                        help="checkpoint top-8, or a controlled local receive-row distribution for an isolated owner")
     parser.add_argument("--previous-owner-root",type=Path,help="interleave the prior production owner on this batch")
     parser.add_argument("--whole-owner-only", action="store_true", help="fresh live owner call versus stock TEGroupedMLP")
     parser.add_argument("--time-forward-backward", action="store_true", help="also interleave a full projection forward and backward")
@@ -490,7 +599,7 @@ def main():
             with torch.no_grad():
                 if args.activation_corpus is None:
                     x = torch.randn((args.tokens, hidden), device=gate.device, dtype=gate.dtype,
-                                    generator=torch.Generator(device=gate.device).manual_seed(790 + args.tokens))
+                                    generator=torch.Generator(device=gate.device).manual_seed(790 + args.tokens + args.seed))
                     args.activation_source = dict(source="seeded Gaussian hidden rows")
                 else:
                     from glm_flash_moe_activations import corpus_rows
@@ -501,17 +610,34 @@ def main():
                     x = corpus.narrow(0, args.activation_offset, args.tokens).to(gate.device)
                     args.activation_source = dict(meta, first_row=args.activation_offset, rows_used=len(x))
                 bindings.isoexec()
-                ids, _ = router.route_fused(
-                    x,
-                    gate,
-                    routing=router.GROUPED,
-                    top_k=8,
-                    expert_bias=bias,
-                    routed_scale=seams.ROUTED_SCALE,
-                )
-                args.rows_by_owner = torch.bincount(ids.long().reshape(-1) // local, minlength=args.ep).tolist()
-                tok, slot = ((ids >= first) & (ids < first + local)).nonzero(as_tuple=True)
-                local_ids = (ids[tok, slot] - first).reshape(-1, 1).int().contiguous()
+                if args.route_layout == "checkpoint":
+                    ids, _ = router.route_fused(
+                        x,
+                        gate,
+                        routing=router.GROUPED,
+                        top_k=8,
+                        expert_bias=bias,
+                        routed_scale=seams.ROUTED_SCALE,
+                    )
+                    args.rows_by_owner = torch.bincount(ids.long().reshape(-1) // local, minlength=args.ep).tolist()
+                    tok, slot = ((ids >= first) & (ids < first + local)).nonzero(as_tuple=True)
+                    local_ids = (ids[tok, slot] - first).reshape(-1, 1).int().contiguous()
+                else:
+                    if args.activation_corpus is not None:
+                        raise ValueError("controlled layouts use synthetic independent activations")
+                    gen = torch.Generator(device=gate.device).manual_seed(51741 + args.seed)
+                    tok = torch.arange(len(x), device=x.device)
+                    active = torch.randperm(local, device=x.device, generator=gen)
+                    lids = active[tok % local]
+                    if args.route_layout == "skew":
+                        lids = torch.where(torch.rand(len(x),device=x.device,generator=gen) < .68, active[0],lids)
+                    elif args.route_layout == "cold":
+                        lids = active[tok % min(2,local)]
+                    elif args.route_layout == "single":
+                        lids = active[0].expand(len(x))
+                    local_ids = lids[torch.randperm(len(x),device=x.device,generator=gen)].reshape(-1,1).int()
+                    args.rows_by_owner = [None] * args.ep
+                    args.rows_by_owner[args.owner] = len(x)
                 if not len(local_ids):
                     raise ValueError("the selected owner receives no expert rows at this token count")
                 rp = ops.route(local_ids, len(bank.experts))
