@@ -1,19 +1,20 @@
 # BF16 GLM kernel costs outside MoE and KDA
 
-The largest measured trainer backward excess is the absorbed sparse-attention adjoint at 512 packed tokens. The largest recurring serving excess with matching operator measurements is the mHC boundary. These rankings use signed microseconds and the number of mathematical sites in the released 45-layer text model. They describe one fixed-shape forward or backward on a representative rank. Buckets, sequence packing, prefill versus decode, tensor parallelism, graph dispatch and recomputation affect how often each shape occurs in an actual optimizer step. [All matched rows, source IDs, signed costs and counts](glm53-flash-bf16-kernel-cost.csv)
+At the TP4-equivalent head geometry (H16), the qualified causal sparse backward takes **131.10 µs more than native per site at T1536**. Its signed contribution at 11 identical sites is +1.44 ms per backward. At T512 the ordered key-owner path saves 303.94 µs per site (−3.34 ms for 11). These measurements exercise the rank-local sparse operator on one B200. Full distributed TP4 training remains unmeasured. For serving, the non-MoE/non-KDA operator with the largest established recurring excess is mHC at approximately +0.616 ms over 45 layers at M128. Its TP4 dense FFN counterpart still lacks a matched production measurement. Buckets, sequence packing, graph dispatch and recomputation determine how many calls at each size occur per optimizer step. [Matched scope, signed costs and counts](glm53-flash-bf16-kernel-cost.csv)
 
 ## Training
 
 | Isolated boundary | Geometry | Native / IsoExec µs | Excess per call µs | Occurrences | Site count × excess µs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Absorbed sparse attention, backward | H16, one 512-token sequence | 1,421.22 / 3,116.48 | +1,695.26 | 11 | +18,647.91 |
+| Causal absorbed sparse attention, backward | H16, one 1,536-token sequence | 3,596.93 / 3,728.03 | +131.10 | 11 | +1,442.15 |
 | Final four-stream mean, backward | M128, TP1 | 140.08 / 316.18 | +176.10 | 1 | +176.10 |
 | Final four-stream mean, backward | M512, TP1 | 136.82 / 290.93 | +154.12 | 1 | +154.12 |
 | Final RMSNorm, backward | M512, TP1 | 294.53 / 413.31 | +118.78 | 1 | +118.78 |
 | LM head, backward | M1536, TP1 | 2,923.77 / 2,973.61 | +49.84 | 1 | +49.84 |
 | LM head, backward | M512, TP1 | 1,302.43 / 1,323.73 | +21.30 | 1 | +21.30 |
+| Ordered absorbed sparse attention, backward | H16, one 512-token sequence | 1,460.54 / 1,156.61 | −303.94 | 11 | −3,343.30 |
 
-The sparse forward at the same H16/B1/T512 shape took 1,679.62 µs native and 212.61 µs IsoExec. Adding the two separately measured forward/backward medians gives approximately **+2.51 ms across 11 blocks**. The backward measurement retained the graph and covered query absorption, absorbed attention and value-up, with fixed selected members. The stock reference was the pinned Megatron absorbed path. The selector's forward is a separate measurement. [Attention measurements](glm53-flash-bf16-attention-native.jsonl)
+**Historical baseline.** The earlier T512 sparse backward took 3,116.48 versus 1,421.22 µs (+18.65 ms for 11 sites). The sparse forward at the same H16/B1/T512 shape took 1,679.62 µs native and 212.61 µs IsoExec. Adding the two separately measured forward/backward medians gives approximately **+2.51 ms across 11 blocks**. The backward measurement retained the graph and covered query absorption, absorbed attention and value-up, with fixed selected members. The stock reference was the pinned Megatron absorbed path. The selector's forward is a separate measurement. [Attention measurements](glm53-flash-bf16-attention-native.jsonl)
 
 Three subsequent same-B200 runs repeated that H16/B1/T512 backward on device 0, with nine clean rounds each. The published implementation measured 3,179.42 µs against native 1,590.02 µs (+17.48 ms across 11 sites). The bounded-member candidate `0af415ca` measured 1,856.22 µs against 1,593.15 µs (+2.89 ms across 11 sites). The packed candidate `79acb25f` measured 1,789.02 µs against 1,980.51 µs (−2.11 ms across 11 sites). The native control itself moved by 387.36 µs between the two candidate runs, while the candidates differed by 67.20 µs. Use the individual samples and both time columns when evaluating the candidates. [Fresh physical backward samples, provider identities and gradient errors](glm53-flash-bf16-kernel-cost-extra.jsonl)
 
