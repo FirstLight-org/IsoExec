@@ -49,18 +49,25 @@ def read(directory):
     tps = sum(r["generated"] for r in primary) / sum(r["seconds"] for r in primary)
     if not math.isclose(tps, summary["generated_tok_s"], rel_tol=1e-9):
         raise ValueError(f"primary throughput disagrees with per-wave records at {directory}")
-    return summary, cfg, rounds
+    bindings = [
+        dict(rank=w["rank"], model=w["model"], expert_providers=w["expert_providers"],
+             program_digest=w["program"]["digest"] if w["program"] is not None else None)
+        for w in sorted(workers, key=lambda w: w["rank"])
+    ]
+    return summary, cfg, rounds, bindings
 
 
 def compare(native_dir, isoexec_dir):
-    native, ncfg, nrows = read(native_dir)
-    iso, icfg, irows = read(isoexec_dir)
+    native, ncfg, nrows, nbindings = read(native_dir)
+    iso, icfg, irows, ibindings = read(isoexec_dir)
     if (native["arm"], iso["arm"]) != ("native", "isoexec"):
         raise ValueError("expected native followed by IsoExec")
     for key in ("isoexec_commit", "checkpoint_index_sha256", "prompt_manifest_sha256", "launcher",
                 "router", "generate_path", "engine_seed", "request_seed", "timed"):
         if native[key] != iso[key]:
             raise ValueError(f"serving arms differ in {key}")
+    if native.get("skyrl_commit") != iso.get("skyrl_commit"):
+        raise ValueError("serving arms differ in skyrl_commit")
     if ncfg != icfg or nrows.keys() != irows.keys():
         raise ValueError("arms differ in worker devices, engine settings or measured batch sizes")
 
@@ -83,7 +90,8 @@ def compare(native_dir, isoexec_dir):
         result["elapsed_ratio_iso_over_native"] = i["seconds"] / n["seconds"]
         result["throughput_ratio_iso_over_native"] = i["output_tok_s"] / n["output_tok_s"]
         results.append(result)
-    return dict(revision=native["isoexec_commit"], devices=ncfg["devices"], rows=results)
+    return dict(revision=native["isoexec_commit"], skyrl_commit=native.get("skyrl_commit"),
+                devices=ncfg["devices"], worker_bindings=dict(native=nbindings, isoexec=ibindings), rows=results)
 
 
 if __name__ == "__main__":

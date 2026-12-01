@@ -10,15 +10,15 @@ Prepare the 100-row GSM8K token manifest using `examples/bench_glm53_bf16_rollou
 
 ```bash
 bench=examples/bench_glm53_bf16_skyrl_serving.py
-"$RUNTIME/venv/bin/python" "$bench" run native --checkpoint "$MODEL_PATH" \
+"$RUNTIME/venv/bin/python" "$bench" run native --skyrl-source "$SKYRL" --checkpoint "$MODEL_PATH" \
   --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/native-serving" --batch-sizes 4 8 16 32 64
-"$RUNTIME/venv/bin/python" "$bench" run isoexec --checkpoint "$MODEL_PATH" \
+"$RUNTIME/venv/bin/python" "$bench" run isoexec --skyrl-source "$SKYRL" --checkpoint "$MODEL_PATH" \
   --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/isoexec-serving" --batch-sizes 4 8 16 32 64
 ```
 
 The warm-up uses a disjoint set of prompts and 32 output tokens. `rounds.jsonl` records two independent BS128 waves and BS1, followed by any optional batch sizes. EOS is respected up to 1,024 generated tokens. `rollout.json` reports total tokens divided by total seconds across the two primary waves. Per-trajectory files retain original row and repetition, sampled token IDs, logprobs and finish reason. JSON serialization occurs after the timed client call. Compare both elapsed time and generated tokens because completion lengths can differ. No GPU result is claimed by the host test.
 
-After both arms finish, compare their generated tokens per second and elapsed times by offered batch size. The comparison requires the same ordered GPU UUIDs, revision, request manifest, engine settings and trajectory inputs. It aggregates each size by dividing all generated tokens by total timed seconds.
+After both arms finish, compare their generated tokens per second and elapsed times by offered batch size. The comparison requires the same ordered GPU UUIDs, revision, request manifest, engine settings and trajectory inputs. It reports each rank’s loaded model class, expert provider counts and IsoExec program digest. It aggregates each size by dividing all generated tokens by total timed seconds.
 
 ```bash
 "$RUNTIME/venv/bin/python" examples/compare_glm53_bf16_serving.py \

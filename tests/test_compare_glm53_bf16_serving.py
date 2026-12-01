@@ -20,7 +20,8 @@ def fixture(directory, arm):
     save("rollout.json", dict(**summary, generated_tok_s=384 / sum(seconds)))
     save("resolved.json", dict(tp=4, ep=True, devices=devices,
                                logprobs_mode="raw_logprobs" if arm == "isoexec" else "processed_logprobs"))
-    save("worker-models.json", [dict(rank=r, gpu_uuid=devices[r], layers=list(range(45)),
+    save("worker-models.json", [dict(rank=r, gpu_uuid=devices[r], layers=list(range(45)), model=arm,
+         expert_providers={arm + ".experts": 42}, program={"digest": "policy"} if arm == "isoexec" else None,
          routed=list(range(3, 45)), tp_members=ranks, ep_members=ranks,
          package="isoexec.models.glm5_3_flash" if arm == "isoexec" else None) for r in ranks])
     with (directory / "rounds.jsonl").open("w") as f:
@@ -36,7 +37,10 @@ def fixture(directory, arm):
 
 def test_ratios_pool_actual_tokens_and_time(tmp_path):
     n, i = (fixture(tmp_path / arm, arm) for arm in ("native", "isoexec"))
-    result = compare(n, i)["rows"]
+    comparison = compare(n, i)
+    assert comparison["worker_bindings"]["isoexec"][3] == dict(
+        rank=3, model="isoexec", expert_providers={"isoexec.experts": 42}, program_digest="policy")
+    result = comparison["rows"]
     assert [r["offered_concurrency"] for r in result] == [1, 128]
     assert result[-1]["native"]["output_tok_s"] == 96
     assert result[-1]["isoexec"]["output_tok_s"] == 64
@@ -51,4 +55,13 @@ def test_different_input_wave_rejected(tmp_path):
     waves[-1]["row_indices"].reverse()
     path.write_text("".join(json.dumps(x) + "\n" for x in waves))
     with pytest.raises(ValueError, match="row_indices"):
+        compare(n, i)
+
+
+def test_different_skyrl_revision_rejected(tmp_path):
+    n, i = (fixture(tmp_path / arm, arm) for arm in ("native", "isoexec"))
+    for directory in (n, i):
+        path = directory / "rollout.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_bytes()), skyrl_commit=directory.name)))
+    with pytest.raises(ValueError, match="skyrl_commit"):
         compare(n, i)
