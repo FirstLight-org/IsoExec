@@ -439,3 +439,28 @@ def test_operand_audit_compares_the_same_bytes_across_tp_and_ep(tmp_path, monkey
     log = tmp_path / "operands.log"
     log.write_text("\n".join(reversed(capsys.readouterr().out.splitlines())))
     assert checker.main(str(log)) == int(corruption is not None)
+
+
+def test_bf16_engine_allocates_only_held_experts_in_the_execution_banks():
+    from isoexec.ops.moe.shared.packing import alias_slices
+
+    raw = tiny_config()
+    for cfg in (raw, raw["text_config"]):
+        cfg.pop("quantization_config", None)
+    geom = gcfg.geometry(raw)
+    assert not geom.checkpoint_fp8
+    d = gcfg.deployment_from_env(geom)
+    layer = runtime.GlmLayer(geom, d, 1)
+    layer.mlp.narrow({2, 3})
+    assert runtime.GlmLayer(geom, d, 0).engine_parameter_banks() == ()
+    before = tuple(tuple(p.shape for p in bank) for bank in layer.engine_parameter_banks())
+    allocate_tensors(layer, device=torch.device("cpu"), parameter_banks=layer.engine_parameter_banks())
+    gate_up, down = layer.engine_parameter_banks()
+    assert tuple(tuple(p.shape for p in bank) for bank in (gate_up, down)) == before
+    w = layer.mlp.weights("mlp")
+    assert tuple(w.ids) == (2, 3, 8)
+    assert all(p is value for p, value in zip(gate_up, (v.master for e in w.experts for v in (e.gate, e.up))))
+    assert all(p is e.down.master for p, e in zip(down, w.experts))
+    hidden, intermediate = geom.hidden, geom.moe_intermediate_size
+    assert alias_slices(gate_up, (3, 2 * intermediate, hidden)) is not None
+    assert alias_slices(down, (3, hidden, intermediate)) is not None

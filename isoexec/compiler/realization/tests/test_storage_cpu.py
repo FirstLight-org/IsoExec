@@ -93,3 +93,27 @@ def test_allocation_refuses_parameters_that_already_have_storage():
         allocate_tensors(target, device=torch.device("cpu"))
 
     assert target.linear.weight is parameter and torch.equal(parameter, before)
+
+
+def test_parameter_banks_keep_registered_order_ties_and_live_updates():
+    from isoexec.ops.moe.shared.packing import packed_slices
+
+    module = nn.Module()
+    for name in ("up", "down", "gate"):
+        module.register_parameter(name, nn.Parameter(torch.empty((3, 5), device="meta"),
+                                                     requires_grad=(name != "gate")))
+    module.tied = module.up
+    allocate_tensors(module, device=torch.device("cpu"),
+                     parameter_banks=([module.gate, module.up], [module.down]))
+    assert module.up is module.tied and not module.gate.requires_grad
+    with torch.no_grad():
+        module.gate.fill_(5)
+        module.up.fill_(7)
+        addresses = [p.data_ptr() for p in (module.gate, module.up)]
+        bank = packed_slices([module.gate, module.up], (2, 3, 5))
+        assert addresses == [v.data_ptr() for v in bank]
+        assert bank[1].data_ptr() == module.up.data_ptr()
+        bank[1].add_(1)
+        assert module.tied[0, 0].item() == 8
+        assert torch.equal(bank[0], torch.full_like(module.gate, 5))
+        assert module.down.untyped_storage().data_ptr() != bank.untyped_storage().data_ptr()

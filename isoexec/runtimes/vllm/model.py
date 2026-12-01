@@ -47,6 +47,7 @@ from ._binding import (
     engine_expert_group,
     finish_engine_load,
     has_placement_bound,
+    placement_bound,
     narrow_held_experts,
     placement_from_groups,
     refresh_derived_weights,
@@ -260,7 +261,9 @@ class VllmModel(nn.Module):
         host_resident = take_host_resident_buffers(self)
         device = torch.device("cuda", torch.cuda.current_device())
         lap("model_init.placement")
-        allocate_tensors(self, device=device)
+        banks = (bank for _, component in placement_bound(self.body)
+                 for bank in getattr(component, "engine_parameter_banks", lambda: ())())
+        allocate_tensors(self, device=device, parameter_banks=banks)
         lap("model_init.allocate")
         # One host copy per node: the host's lowest TP rank loads it, the others map it (collective).
         owners = {id(module): name for name, module in self.named_modules()}

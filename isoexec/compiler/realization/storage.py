@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
+
 import torch
 from torch import nn
 
 
-def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
+def allocate_tensors(module: nn.Module, *, device: torch.device,
+                     parameter_banks: Iterable[Sequence[nn.Parameter]] = ()) -> None:
     """Allocate registered parameters and buffers using their current shapes.
 
     Registered names sharing one tensor still share one physical tensor. Dtype,
@@ -23,11 +26,25 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
     Args:
         module: Module to allocate tensors.
         device: Device where the tensor is allocated.
+        parameter_banks: Disjoint groups of named parameters to allocate as adjacent slices, in group order.
     """
-    if any(not parameter.is_meta for parameter in module.parameters()):
+    registered = set(module.parameters())
+    if any(not parameter.is_meta for parameter in registered):
         raise ValueError("Tensor allocation requires meta parameters")
 
     allocated: dict[torch.Tensor, torch.Tensor] = {}
+    for bank in parameter_banks:
+        if not bank:
+            continue
+        dtype = bank[0].dtype
+        if any(p not in registered or p.dtype != dtype or not p.is_contiguous() for p in bank):
+            raise ValueError("Parameter bank requires contiguous registered parameters of a common dtype")
+        sizes = [p.numel() for p in bank]
+        flat = torch.empty(sum(sizes), dtype=dtype, device=device)
+        for parameter, view in zip(bank, flat.split(sizes), strict=True):
+            if parameter in allocated:
+                raise ValueError("A parameter cannot occupy two bank slices")
+            allocated[parameter] = nn.Parameter(view.view_as(parameter), requires_grad=parameter.requires_grad)
     for child in module.modules():
         for name, meta_param in child._parameters.items():
             if meta_param is None:

@@ -754,6 +754,14 @@ class GlmLayer(_Member, Component):
         # microbatches require separate scratch regions, and keep the normal grouped exchange.
         self.engine_overlaps_microbatches = vllm_config.parallel_config.use_ubatching
 
+    def engine_parameter_banks(self):
+        """Allocate the held expert projections directly in their persistent compute order."""
+        if self.is_dense or self.geom.checkpoint_fp8 or getattr(self, "engine_overlaps_microbatches", False):
+            return ()
+        experts = [self.mlp.experts[str(i)] for i in self.mlp.held_experts()] + [self.mlp.shared_experts]
+        gate_up = [proj.weight for expert in experts for proj in (expert.gate_proj, expert.up_proj)]
+        return gate_up, [expert.down_proj.weight for expert in experts]
+
     def prepare_engine_execution(self) -> None:
         """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture."""
         if self.deployment.projection == "fp8_checkpoint":
