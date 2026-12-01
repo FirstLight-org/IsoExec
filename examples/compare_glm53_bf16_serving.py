@@ -37,7 +37,7 @@ def read(directory):
         size, repeat = key = row["offered_concurrency"], row["round"]
         if key in rounds or repeat not in ((0,) if size == 1 else (0, 1)):
             raise ValueError(f"duplicate or unexpected wave {key} at {directory}")
-        if (len(row["lengths"]) != size or row["generated"] != sum(row["lengths"])
+        if (len(row["lengths"]) != size or row["generated"] <= 0 or row["generated"] != sum(row["lengths"])
                 or not math.isfinite(row["seconds"]) or row["seconds"] <= 0):
             raise ValueError(f"inconsistent wave counts at {directory} for {key}")
         declared = row["samples_per_prompt"]
@@ -95,14 +95,22 @@ def compare(native_dir, isoexec_dir):
         n, i = result["native"], result["isoexec"]
         result["elapsed_ratio_iso_over_native"] = i["seconds"] / n["seconds"]
         result["throughput_ratio_iso_over_native"] = i["output_tok_s"] / n["output_tok_s"]
+        result["time_per_token_ratio_iso_over_native"] = (i["seconds"] / i["generated"]) / (n["seconds"] / n["generated"])
         results.append(result)
+    primary = next(row for row in results if row["offered_concurrency"] == 128)
     return dict(revision=native["isoexec_commit"], skyrl_commit=native.get("skyrl_commit"),
-                devices=ncfg["devices"], worker_bindings=dict(native=nbindings, isoexec=ibindings), rows=results)
+                devices=ncfg["devices"], worker_bindings=dict(native=nbindings, isoexec=ibindings), rows=results,
+                primary_under_10_percent_overhead=primary["time_per_token_ratio_iso_over_native"] < 1.10)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
     parser.add_argument("isoexec", type=Path)
+    parser.add_argument("--require-under-10-percent", action="store_true",
+                        help="require pooled BS128 seconds per generated token to be strictly below 1.10x native")
     args = parser.parse_args()
-    print(json.dumps(compare(args.native, args.isoexec), indent=2))
+    comparison = compare(args.native, args.isoexec)
+    print(json.dumps(comparison, indent=2))
+    if args.require_under_10_percent and not comparison["primary_under_10_percent_overhead"]:
+        raise SystemExit(1)

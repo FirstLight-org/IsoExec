@@ -46,6 +46,20 @@ def test_ratios_pool_actual_tokens_and_time(tmp_path):
     assert result[-1]["isoexec"]["output_tok_s"] == 64
     assert result[-1]["elapsed_ratio_iso_over_native"] == 1.5
     assert result[-1]["throughput_ratio_iso_over_native"] == pytest.approx(2 / 3)
+    assert result[-1]["time_per_token_ratio_iso_over_native"] == 1.5
+    assert not comparison["primary_under_10_percent_overhead"]
+
+
+@pytest.mark.parametrize(("seconds", "accepted"), [(3.399, True), (3.4, False)])
+def test_strict_primary_time_per_token_boundary(tmp_path, seconds, accepted):
+    native, iso = (fixture(tmp_path / arm, arm) for arm in ("native", "isoexec"))
+    path = iso / "rounds.jsonl"
+    waves = [json.loads(line) for line in path.read_text().splitlines()]
+    next(row for row in waves if (row["offered_concurrency"], row["round"]) == (128, 1))["seconds"] = seconds
+    path.write_text("".join(json.dumps(row) + "\n" for row in waves))
+    summary = iso / "rollout.json"
+    summary.write_text(json.dumps(dict(json.loads(summary.read_bytes()), generated_tok_s=384 / (1 + seconds))))
+    assert compare(native, iso)["primary_under_10_percent_overhead"] is accepted
 
 
 def test_different_input_wave_rejected(tmp_path):
