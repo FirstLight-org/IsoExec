@@ -45,11 +45,11 @@ def main():
     if "Glm5NextForConditionalGeneration" not in raw_config.get("architectures", []):
         parser.error("this launcher supports GLM-5.3-Flash (Glm5NextForConditionalGeneration)")
     geometry = gcfg.geometry(raw_config)
-    if args.native:
+    if args.native or not geometry.checkpoint_fp8:
         from hashlib import sha256
 
         if raw_config.get("quantization_config") or raw_config["text_config"].get("dtype") != "bfloat16":
-            parser.error("--native requires the BF16 checkpoint")
+            parser.error("expected BF16 weights for this deployment")
         index = (args.checkpoint / "model.safetensors.index.json").read_bytes()
         if len(geometry.layers) == 45:
             # The published BF16 index pins the shard layout and identifies the exact release.
@@ -191,6 +191,9 @@ def main():
         config.update({"trainer.policy.megatron_config." + k: v for k, v in native_settings.items()})
         del config["isoexec"]
         config["trainer.extra_runtime_env_vars"] = {k: v for k, v in worker_env.items() if not k.startswith("ISOEXEC_")}
+        # A colocated Ray service may have been started by a previous IsoExec job.
+        os.environ["VLLM_ISOEXEC_REGISTERED"] = "0"
+        config["trainer.extra_runtime_env_vars"]["VLLM_ISOEXEC_REGISTERED"] = "0"
         config["trainer.policy.language_model_only"] = True
         config["generator.inference_engine.language_model_only"] = True
         config["generator.inference_engine.engine_init_kwargs"].update(kv_cache_dtype="bfloat16", prefix_match_unit=64)

@@ -2,6 +2,8 @@
 
 Run five GSM8K GRPO updates per arm on the full 45-layer text model from `zai-org/GLM-5.3-Flash`, release `eb9eb208eb0d988989d07a6a12d0fdeb5f52574a`. Its HF architecture is `Glm5NextForConditionalGeneration`. The ordinary GLM-5.3 checkpoint uses a different architecture. The native control runs stock SkyRL/Megatron/vLLM on the BF16 weights published by Z.ai at revision `f9fed3bbc82291073373d67452e9f25317ef7577`. IsoExec runs checkpoint FP8 projections with BF16 master weights. Both train the routed experts and use BF16 latent KV. The native indexer and IsoExec pooled-key formats differ.
 
+For the matched official BF16 training comparison with 128 prompts, four samples per prompt and a 1.10 step-time target, use the [four-node BF16 instructions](glm53-flash-bf16-four-node.md).
+
 ## Install on the allocation
 
 Use Linux x86-64, eight SM100 B200s per node, working IB/NCCL, libnuma, a CUDA 13 host toolkit with headers and driver stubs, an appropriate C++ compiler, uv, patch and Git. Run the following in clean directories. Select the same absolute checkout, runtime and data paths on every machine. Use private node-local runtime storage if the path is common to all nodes; perform a shared installation just once if the filesystem is shared. The example paths below are site variables. Set them to your allocation's mounts and export them on each node.

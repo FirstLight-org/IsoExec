@@ -43,10 +43,18 @@ def advances(old, self, scheduler_output, *args, **kwargs):
     return result
 
 
+@functools.lru_cache(maxsize=1)
+def observes_engine():
+    # TP workers replay the same scheduler output. Record each engine's real requests once.
+    from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+
+    return get_tensor_model_parallel_rank() == 0
+
+
 def run(old, self, scheduler_output, intermediate_tensors=None, dummy_run=False, *args, **kwargs):
     # The engine uses this same entrypoint while profiling. Its dummy runs must never count.
     real = None
-    if not dummy_run and not kwargs.get("is_profile", False) and scheduler_output.num_scheduled_tokens:
+    if not dummy_run and not kwargs.get("is_profile", False) and scheduler_output.num_scheduled_tokens and observes_engine():
         real = {key:int(value) for key,value in scheduler_output.num_scheduled_tokens.items()}
     token = _active.set(real)
     try:

@@ -1,48 +1,93 @@
 #!/usr/bin/env bash
-# Run on the Ray head after installing the same runtime on all four nodes.
+# Run on the Ray head. The default preserves the FP8 IsoExec / BF16 native control.
 set -euo pipefail
 mode=${1:?expected native or isoexec}
 shift
 case "$mode" in native|isoexec) ;; *) echo "expected native or isoexec" >&2; exit 2;; esac
+recipe=fp8-control
+validate=()
+for option in "$@"; do
+  case "$option" in
+    --bf16|--bf16-smoke)
+      [[ $recipe == fp8-control ]] || { echo "choose one BF16 workload" >&2; exit 2; }
+      recipe=${option#--};;
+    --validate-only) validate=(--validate-only);;
+    *) echo "unexpected argument $option" >&2; exit 2;;
+  esac
+done
 root=$(cd "$(dirname "$0")/../.." && pwd)
 : "${DATA_DIR:?GSM8K parquet directory}" "${RUN_ROOT:?new shared output directory per comparison}"
 : "${ADAM_ROOT:?absolute node-local or shared optimizer storage}" "${RUNTIME:?managed IsoExec runtime}"
 extra=()
-if [[ $mode == native ]]; then
+if [[ $mode == native || $recipe != fp8-control ]]; then
   checkpoint=${BF16_MODEL:?official BF16 release checkpoint}
-  extra+=(--native)
 else
   checkpoint=${FP8_MODEL:?official FP8 release checkpoint}
 fi
+if [[ $mode == native ]]; then extra+=(--native); fi
 for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME; do
   if [[ ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
-validate=()
-if [[ ${1:-} == --validate-only ]]; then validate+=(--validate-only); shift; fi
-if (($#)); then echo "unexpected argument $1" >&2; exit 2; fi
 dep="$root/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k.json"
+prompts=32
+samples=2
+response=64
+token_budget=1024
+cache=(generator.inference_engine.engine_init_kwargs.kv_cache_memory_bytes=2147483648)
+util=0.8
+if [[ $recipe != fp8-control ]]; then
+  dep="$root/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
+  # A 2 GiB slice cache can be smaller than a single full-model context.
+  # Both full BF16 engines size KV to their remaining memory at the same utilization.
+  util=0.88
+  cache=('generator.inference_engine.engine_init_kwargs.compilation_config.cudagraph_capture_sizes=[1,2,4,8,16,32,64,128,256]'
+         'generator.inference_engine.engine_init_kwargs.compilation_config.max_cudagraph_capture_size=256')
+  if [[ $recipe == bf16 ]]; then
+    prompts=128
+    samples=4
+    response=1024
+    token_budget=1536
+  fi
+fi
 run="$RUN_ROOT/$mode"
 if [[ ${#validate[@]} -eq 0 ]]; then
-  "$RUNTIME/venv/bin/python" - "$checkpoint" <<'PYCHK'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-cfg = json.loads((path / "config.json").read_text())
-if cfg.get("text_config", cfg).get("num_hidden_layers") != 45 or "Glm5NextForConditionalGeneration" not in cfg["architectures"]:
-    raise SystemExit(f"{path} requires full 45-layer GLM-5.3-Flash")
-index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
-if not index or any(not (path / shard).is_file() for shard in set(index.values())):
-    raise SystemExit(f"incomplete safetensors checkpoint at {path}")
-PYCHK
+  # Keep the resolved comparison inputs with each arm so the report can reject a mismatched pair.
   mkdir -p "$RUN_ROOT"
   mkdir "$run"
+  "$RUNTIME/venv/bin/python" - "$checkpoint" "$dep" "$DATA_DIR" "$recipe" "$run" "$prompts" "$samples" "$response" "$token_budget" "$root" <<'PYCHK'
+from hashlib import file_digest, sha256
+import json
+from pathlib import Path
+import sys
+
+model, deployment, data = map(Path, sys.argv[1:4])
+profile, run = sys.argv[4], Path(sys.argv[5])
+cfg = json.loads((model / "config.json").read_bytes())
+if cfg.get("text_config", cfg).get("num_hidden_layers") != 45 or "Glm5NextForConditionalGeneration" not in cfg["architectures"]:
+    raise SystemExit(f"{model} requires full 45-layer GLM-5.3-Flash")
+index = (model / "model.safetensors.index.json").read_bytes()
+names = json.loads(index)["weight_map"]
+if not names or any(not (model / shard).is_file() for shard in set(names.values())):
+    raise SystemExit(f"incomplete safetensors checkpoint at {model}")
+def digest(path):
+    with path.open("rb") as f:
+        return file_digest(f, "sha256").hexdigest()
+root = Path(sys.argv[10])
+settings = dict(seed=42, steps=5, max_prompt_length=512, train_batch_size=int(sys.argv[6]),
+                samples_per_prompt=int(sys.argv[7]), max_generate_length=int(sys.argv[8]),
+                max_tokens_per_microbatch=int(sys.argv[9]))
+manifest = dict(profile=profile, settings=settings, launcher_sha256=digest(root / "examples/skyrl/run_glm53_flash_4x8.sh"),
+                model_index_sha256=sha256(index).hexdigest(), model_config_sha256=digest(model / "config.json"),
+                deployment=json.loads(deployment.read_bytes()),
+                data_sha256={name: digest(data / name) for name in ("train.parquet", "validation.parquet")})
+(run / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+PYCHK
+  mkdir "$run/events"
 fi
 export PYTHONPATH="$root/examples/skyrl/glm53_flash_observer:$root${PYTHONPATH:+:$PYTHONPATH}"
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
-export SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log"
-export GLM_VLLM_EVENTS="$run/events"
+export SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log" GLM_VLLM_EVENTS="$run/events"
 export SKYRL_WORKER_NCCL_TIMEOUT_IN_S=5400
-if [[ ${#validate[@]} -eq 0 ]]; then mkdir "$GLM_VLLM_EVENTS"; fi
 export SKYRL_PYTHONPATH_EXPORT=1 SKYRL_LD_LIBRARY_PATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export RAY_ADDRESS=${RAY_ADDRESS:-auto} RAY_DEDUP_LOGS=0
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8} OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=${MKL_NUM_THREADS:-8}
@@ -55,12 +100,11 @@ export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=3600
 cmd=("$RUNTIME/venv/bin/python" -u "$root/examples/run_glm53_flash_gsm8k.py"
   --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" --gpus 8 "${extra[@]}" "${validate[@]}"
   trainer.seed=42 trainer.max_training_steps=5 trainer.eval_interval=-1 trainer.ckpt_interval=-1
-  trainer.train_batch_size=32 trainer.policy_mini_batch_size=32
+  trainer.train_batch_size="$prompts" trainer.policy_mini_batch_size="$prompts"
   trainer.micro_train_batch_size_per_gpu=1 trainer.micro_forward_batch_size_per_gpu=1
-  trainer.max_prompt_length=512 trainer.max_tokens_per_microbatch=1024 trainer.algorithm.use_entropy_loss=true
-  generator.n_samples_per_prompt=2 generator.sampling_params.max_generate_length=64
-  generator.inference_engine.gpu_memory_utilization=0.8
-  generator.inference_engine.engine_init_kwargs.kv_cache_memory_bytes=2147483648
+  trainer.max_prompt_length=512 trainer.max_tokens_per_microbatch="$token_budget" trainer.algorithm.use_entropy_loss=true
+  generator.n_samples_per_prompt="$samples" generator.sampling_params.max_generate_length="$response"
+  generator.inference_engine.gpu_memory_utilization="$util" "${cache[@]}"
   generator.inference_engine.engine_init_kwargs.cudagraph_metrics=true
   trainer.policy.megatron_config.optimizer_config_kwargs.optimizer_cpu_offload=false
   trainer.policy.megatron_config.optimizer_config_kwargs.optimizer_offload_fraction=0.0
