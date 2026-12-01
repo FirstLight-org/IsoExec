@@ -211,3 +211,36 @@ def test_persist_fused_rope_equals_one_cta(extra, H, ratio):
             finally:
                 os.environ.pop("ISOEXEC_DUALRAIL_PLAN", None)
         assert _bits(outs[0], outs[1]), (rq, ro, _ndiff(outs[0], outs[1]))
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+def test_bf16_persistent_variable_lengths_graph(heads, monkeypatch):
+    # 161 rows require CTA reuse on a B200. Every unused slot contains a
+    # valid physical address, so a missing length mask affects the answer.
+    from isoexec.ops.attention.sparse_sm100.dualrail import persist_admissible
+
+    rows, capacity, nkeys = 161, 2048, 4096
+    rng = torch.Generator(device="cuda").manual_seed(894)
+    q = torch.randn(rows, heads, 512, device="cuda", dtype=torch.bfloat16, generator=rng)
+    kv = torch.randn(nkeys, 512, device="cuda", dtype=torch.bfloat16, generator=rng)
+    indices = torch.randint(nkeys, (rows, capacity), dtype=torch.int32, device="cuda", generator=rng)
+    lengths = torch.tensor([0, 1, 2, 63, 64, 65, 127, 128, 129, 510, 1536, 2048],
+                           device="cuda", dtype=torch.int32).repeat(14)[:rows].contiguous()
+    positions = torch.arange(capacity, device="cuda")
+    assert persist_admissible(indices, lengths, False, False, bf16=True)
+
+    monkeypatch.setenv("ISOEXEC_DUALRAIL_PLAN", "persist")
+    def run():
+        return dualrail_attn(q, kv, indices, SCALE, topk_length=lengths)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = run()
+    monkeypatch.setenv("ISOEXEC_DUALRAIL_PLAN", "one")
+    for _ in range(4):
+        lengths.copy_(lengths.roll(1))
+        q.normal_(generator=rng)
+        graph.replay()
+        expected = dualrail_attn(q, kv, indices.masked_fill(positions >= lengths[:, None], -1), SCALE)
+        assert _bits(expected, output)
