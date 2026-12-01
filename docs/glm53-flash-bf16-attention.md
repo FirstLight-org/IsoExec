@@ -517,6 +517,45 @@ compare="$RUN_ROOT/kda-comparison/scripts"
 bash "$compare/bench_glm_flash_bf16_attention_row_counters.sh" "$RUN_ROOT/kda-close-row" "$GLM_BF16" "$RUN_ROOT/kda-reference" 127 127
 ~~~
 
+### Closing-state register lifetime and sharing the state operand
+
+At a chunk boundary the KDA schedule reconstructs the full FP32 state, multiplies each element by its row's decay, folds four successive K16 products into that seed and publishes the resulting state. The original device code passed 32 per-thread FP32 accumulators between two out-of-line helpers. The register-slab experiment (b0d336d8) reconstructs, folds and stores an independent 16-key × 32-value slab inside one helper. Each element keeps its original high/low/carry reconstruction, multiplication, K16 order and final BF16 rounding. The warp owns the slab's shared high words, and all prior consumers finish before it overwrites them. The persistent record, including its FP32 low and carry planes, keeps its original format. [KDA schedule and record](../isoexec/ops/kda/glm_sm100/README.md) · [CUDA source and graph controls](glm53-flash-bf16-attention-native.jsonl)
+
+A second experiment (c317ee00) places the independent w and qg operand rows in rows 0 and 8 of a single MMA. Both consume the same boundary-state tile, still execute all eight K16s and produce separate FP32 accumulators. Only the w product enters the rounded d row. The qg seed continues through its own ordered Mq × d chain. All four candidate builds below passed five GPU checks against the original CUDA source and the whole-sequence trainer, including all state-record bytes at each step, paused and null slots, FP32 initial and final states and graph replay with 79/167 slots. The separate stock comparison uses relative L2 for outputs and materialized state. [Frozen-source oracle and stock errors](glm53-flash-bf16-attention-native.jsonl)
+
+| Fixed history, each entry frozen / candidate / stock in µs | Register slab only | Paired MMA rows only |
+| --- | ---: | ---: |
+| H16/B79, all open row 1 | 77.86 / 79.90 / 71.65 | 75.78 / 75.78 / 71.68 |
+| H16/B79, mixed, seed 8191 | 110.62 / 110.62 / 71.68 | 112.61 / 108.58 / 71.68 |
+| H16/B79, all closing row 63 | 239.58 / 223.26 / 71.55 | 239.62 / 239.62 / 71.71 |
+| H8/B167, long mixed, seed 9301 | 98.30 / 100.35 / 67.58 | 98.27 / 98.27 / 69.60 |
+
+The compiled state kernel continued to use 80 registers and its per-thread stack fell from 128 to 8 bytes. The state-only Nsight Compute counters explain the register slab's gain on H16/B79 closing rows. Local-memory requests dropped from 5,177,344 read and 5,177,344 written 32-byte sectors to 80,896 read and 28,416 written. Those are L1/TEX sectors. Measured DRAM writes fell from 94,863,104 to 80,919,040 bytes. Shared-load wavefronts increased from 3,451,281 to 4,052,303 and executed warp instructions increased from 47,677,720 to 49,927,480. The profiled state kernel fell from 121.89 to 100.61 µs. For paired MMA rows on the mixed H16/B79 inputs, shared-load wavefronts fell from 1,382,006 to 1,069,210 and warp instructions from 10,840,216 to 9,880,440. Profiled state time rose from 30.30 to 31.17 µs. [Exact base-unit counters and report fingerprints](glm53-flash-bf16-attention-native.jsonl)
+
+Combining the register slab with the closing-row transpose (a4224285), then adding the paired MMA rows (7bf025a5), produced the following full-layer medians. Each cell lists the original frozen CUDA / the combination / stock vLLM in microseconds. Fixed cases include one cold replay. Continuous intervals advance all cache records eight times.
+
+| Local layer and history | Transpose + register slab | Transpose + register slab + paired rows |
+| --- | ---: | ---: |
+| H16/B79, fixed closing row | 239.62 / 186.37 / 71.68 | 241.63 / 186.40 / 71.68 |
+| H16/B79, fixed mixed rows | 110.59 / 102.40 / 71.68 | 108.70 / 100.38 / 71.65 |
+| H8/B167, fixed long mixed rows | 100.35 / 96.26 / 69.63 | 98.37 / 96.26 / 69.63 |
+| H16/B128, rolling | 116.10 / 112.84 / 84.39 | 116.46 / 111.09 / 84.46 |
+| H8/B128, rolling | 82.81 / 79.09 / 53.41 | 83.49 / 77.92 / 53.30 |
+| H16/B79, rolling | 90.88 / 88.52 / 67.80 | 90.27 / 86.89 / 68.18 |
+
+A separate direct comparison substituted the closing transpose for the frozen CUDA control. The table gives transpose alone / the combination / stock vLLM in microseconds. All three providers use the same nine intervals on the same GPU for each entry.
+
+| Local layer and history | Add register slab | Add register slab + paired rows |
+| --- | ---: | ---: |
+| H16/B128, rolling | 111.62 / 113.13 / 84.66 | 111.60 / 111.17 / 84.52 |
+| H8/B128, rolling | 78.21 / 79.29 / 52.90 | 79.32 / 78.82 / 53.11 |
+| H16/B79, rolling | 87.36 / 87.96 / 68.16 | 86.42 / 86.72 / 67.46 |
+| H16/B79, fixed closing row | 202.75 / 188.42 / 71.52 | 204.80 / 186.37 / 69.70 |
+
+The register slab reduces all-close latency, while its three continuously advancing medians exceed those of transpose alone. When both state changes are present, the direct rolling medians differ from transpose alone by −0.43, −0.50 and +0.30 µs. The evidence supports the register slab as a reduction in synchronized-boundary latency. The rolling controls leave its throughput effect unresolved once the paired rows are included. The measured scope covers the official layer 0 on a single B200 through its local O projection, with 16 or 8 local heads from TP4 or TP8 geometry. Multi-rank collectives and the remaining model layers are outside this scope.
+
+To rerun the combined qualification, use the source-control harness above, create a checkout for a4224285 or 7bf025a5, and run it as the current working directory. Set the control checkout to b50be861 for the direct comparisons. All three rolling cases use history seed 8191 and inclusive range 1–191. For physical state counters, append the state argument to the counter command. [Frozen controls, exact commands, compiler resource use and per-round timings](glm53-flash-bf16-attention-native.jsonl)
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
