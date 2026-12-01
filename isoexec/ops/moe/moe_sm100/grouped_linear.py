@@ -11,6 +11,7 @@ from isoexec.ops.mm.mm_sm100 import segments
 
 from ._extension import extension
 from .ops import GroupedPlan
+from .owner_layout import projection_layout
 
 
 def grouped_leaves(width, k, paired, target_batch):
@@ -23,16 +24,6 @@ def grouped_leaves(width, k, paired, target_batch):
 _QUALIFIED = {(True, 2048, 4096, 1), (True, 2048, 4096, 2), (False, 4096, 2048, 1)}
 
 
-def actor_workload(rows, experts):
-    return 2 <= experts <= 16 and 64 <= rows <= 1024 and 8 * experts <= rows <= 128 * experts
-
-
-def dominant_owner(rows, experts, peak):
-    """Local B200 projection eligibility for a batch dominated by one intact expert."""
-    return (2 <= experts <= 16 and 1024 < rows <= min(8192, 512 * experts) and
-            peak * 4 >= 3 * rows)
-
-
 @lru_cache(maxsize=256)
 def measured_actor_projection(capability, width, k, paired, leaves, target_batch):
     """Select by the actual matrix and reduction tree. Multiple deployment declarations may produce that tree."""
@@ -40,17 +31,7 @@ def measured_actor_projection(capability, width, k, paired, leaves, target_batch
             and grouped_leaves(width, k, paired, target_batch) == leaves)
 
 
-def actor_gradient_plan(capability, *, width, k, paired, leaves, rows, experts, target_batch, peak=0):
-    """Choose dX/dW for measured BF16 owner projections from the actual row and expert geometry."""
-    if (not measured_actor_projection(capability, width, k, paired, leaves, target_batch) or
-            not (actor_workload(rows, experts) or dominant_owner(rows, experts, peak))):
-        return False, False
-    # A dense down-projection owner amortizes separate input gradients. Both projections still
-    # benefit from grouped output gradients on the measured ETP1 trainer.
-    return paired or rows <= 48 * experts, True
-
-
-def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts, peak=0):
+def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts):
     """Sparse BF16 projections qualified with the declared logical K leaves on SM100."""
     if routes <= 0 or not measured_actor_projection(capability, width, k, paired, leaves, target_batch):
         return 0
@@ -58,9 +39,16 @@ def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes
         return 32
     if routes <= 16 * experts:
         return 64
-    if routes <= 128 * experts or dominant_owner(routes, experts, peak):
+    if routes <= 128 * experts:
         return 128
     return 0
+
+
+@dataclass
+class _TrainingMaps:
+    signature: tuple
+    forward: torch.Tensor
+    input_gradient: tuple | None = None
 
 
 @dataclass
@@ -76,9 +64,10 @@ class ExpertLinear:
     leaves: int
     token_tile: int
     target_batch: int | None
+    training_maps: _TrainingMaps | None = None
 
     @classmethod
-    def bind(cls, parameters, *, paired: bool, target_batch: int | None, token_tile=None):
+    def bind(cls, parameters, *, paired: bool, target_batch: int | None, token_tile=None, map_store=None):
         weights = tuple(parameters)
         projections = 2 if paired else 1
         if not weights or len(weights) % projections:
@@ -99,8 +88,22 @@ class ExpertLinear:
             token_tile = 0
         if width % 256:
             token_tile = 0
-        maps = extension().projection_maps(weights, 128 if token_tile else 64)
-        return cls(maps, weights, len(weights) // projections, width, k, paired, leaves, token_tile, target_batch)
+        box = 128 if token_tile else 64
+        record = None
+        if map_store is None:
+            maps = extension().projection_maps(weights, box)
+        else:
+            # Stream-local publication preserves the order of map upload and kernel consumption.
+            # The actual autograd edges remain the current microbatch's named weight aliases.
+            key = (first.device, torch.cuda.current_stream(first.device).cuda_stream, paired, box, width, k)
+            signature = tuple((w.data_ptr(), w.stride()) for w in weights)
+            record = map_store.get(key)
+            if record is None or record.signature != signature:
+                maps = extension().projection_maps(weights, box)
+                record = map_store[key] = _TrainingMaps(signature, maps)
+            maps = record.forward
+        return cls(maps, weights, len(weights) // projections, width, k, paired, leaves, token_tile, target_batch,
+                   record)
 
     def refresh(self, parameters):
         """Retarget descriptors at the same device address, including any graph already using that table."""
@@ -142,6 +145,9 @@ class _Linear(torch.autograd.Function):
         ctx.save_for_backward(rows, plan.offsets, plan.tiles, *weights)
         ctx.target_batch = getattr(projection, "target_batch", None)
         ctx.training_bounds = getattr(plan, "training_bounds", None)
+        ctx.training_maps = getattr(projection, "training_maps", None)
+        layouts = getattr(plan, "training_layouts", None)
+        ctx.work = layouts[0 if projection.paired else 1] if layouts else None
         ctx.width, ctx.fields, ctx.leaves = projection.width, 2 if projection.paired else 1, projection.leaves
         # Only the explicit segmented linear's backward uses Megatron's fused wgrad sink.
         ctx.sinks = [fusable(w) if ctx.leaves > 1 and w.requires_grad else None for w in weights]
@@ -154,18 +160,25 @@ class _Linear(torch.autograd.Function):
 
         rows, offsets, route_tiles, *weights = ctx.saved_tensors
         bounds = ctx.training_bounds if ctx.training_bounds is not None else offsets.tolist()
-        capability = torch.cuda.get_device_capability(rows.device) if rows.is_cuda else None
-        use_dx, use_dw = actor_gradient_plan(capability, width=ctx.width, k=rows.size(1), paired=ctx.fields==2,
-                                             leaves=ctx.leaves, rows=rows.size(0), experts=len(weights)//ctx.fields,
-                                             target_batch=ctx.target_batch,
-                                             peak=max(b - a for a, b in zip(bounds, bounds[1:])) if ctx.training_bounds else 0)
+        use_dx = use_dw = use_tma = False
+        work = ctx.work
+        if work is None and rows.is_cuda:
+            cap = torch.cuda.get_device_capability(rows.device)
+            fields, k = ctx.fields, rows.size(1)
+            if measured_actor_projection(cap, ctx.width, k, fields == 2, ctx.leaves, ctx.target_batch):
+                counts = tuple(end - start for start, end in zip(bounds, bounds[1:]))
+                sms = torch.cuda.get_device_properties(rows.device).multi_processor_count
+                work = projection_layout(counts, k, fields * ctx.width, fields, sms)
+        if work is not None and work.grouped:
+            use_dx, use_dw, use_tma = work.dx, True, work.dx_tma
         dx_override = os.environ.get("ISOEXEC_GROUPED_BF16_DGRAD")
         dw_override = os.environ.get("ISOEXEC_GROUPED_BF16_WGRAD")
         grouped_dx = None
         if (use_dx if dx_override is None else dx_override == "1") and ctx.needs_input_grad[0]:
             from .grouped_dgrad import input_grad
 
-            grouped_dx = input_grad(dy, weights, bounds, ctx.fields, ctx.width, offsets=offsets)
+            grouped_dx = input_grad(dy, weights, bounds, ctx.fields, ctx.width, offsets=offsets,
+                                    use_tma=use_tma, map_record=ctx.training_maps)
         dx = grouped_dx if grouped_dx is not None else (torch.empty_like(rows) if ctx.needs_input_grad[0] else None)
         grouped_dw = None
         if (use_dw if dw_override is None else dw_override == "1") and any(ctx.needs_input_grad[3:]):

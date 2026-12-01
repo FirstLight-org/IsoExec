@@ -102,25 +102,32 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         return super()._moe(x, w)
 
     def _owned_roots(self, rows, local_ids, w):
-        if self._grouped_for(rows, w):
+        if not self.auto_training and self._grouped_for(rows, w):
             from .grouped_bf16 import owner_roots
 
             return owner_roots(rows, local_ids, w, self.target_batch)
         if not rows.shape[0]:
             return rows.float()
-        ids, order = local_ids.reshape(-1).sort(stable=True)
-        unique, counts = torch.unique_consecutive(ids, return_counts=True)
-        grouped = rows.index_select(0, order)
-        active, sizes = unique.tolist(), counts.tolist()
-        if (self.auto_training and self.grouped and torch.is_grad_enabled() and rows.size(0) > 1024):
-            from .grouped_bf16 import dominant_training_roots
+        if self.auto_training and self._grouped_for(rows, w):
+            from isoexec.ops.moe.moe_sm100 import ops
+            from .grouped_bf16 import scheduled_training_roots
 
-            root = dominant_training_roots(grouped, active, sizes, w, self.target_batch)
+            route = ops.route(local_ids.reshape(-1, 1).int().contiguous(), len(w.experts))
+            order = route.inverse.long()
+            grouped = rows.index_select(0, order)
+            bounds = tuple(route.grouped.offsets.tolist())
+            root = scheduled_training_roots(grouped, bounds, w, self.target_batch, route.grouped)
             if root is not None:
                 return torch.empty_like(rows).index_copy_(0, order, root).float()
+            blocks = [(e, end - start) for e, (start, end) in enumerate(zip(bounds, bounds[1:])) if end > start]
+        else:
+            ids, order = local_ids.reshape(-1).sort(stable=True)
+            unique, counts = torch.unique_consecutive(ids, return_counts=True)
+            grouped = rows.index_select(0, order)
+            blocks = zip(unique.tolist(), counts.tolist())
         chunks = []
         off = 0
-        for local, count in zip(active, sizes):
+        for local, count in blocks:
             end = off + count
             chunks.append(self.mlp(grouped[off:end], w.experts[local]))
             off = end

@@ -94,6 +94,12 @@ def _single_group(experts):
     return parallel.EpGroup.of(experts, SelfComm())
 
 
+def owner_view(w, experts):
+    """Bind this microbatch's live parameter aliases to the owner's stream-local TMA map store."""
+    store = w.cache.setdefault("training_projection_maps", {})
+    return replace(w, experts=experts, cache={"training_projection_maps": store})
+
+
 def train_moe(binding, x, w, ep, tp):
     distributed_experts = ep is not None
     ep = ep if distributed_experts else _single_group(w.count)
@@ -105,9 +111,7 @@ def train_moe(binding, x, w, ep, tp):
         ep, w.top_k, home, w.bias, w.router, *(p.master for p in projections))
     weights = [replace(p, master=a) for p, a in zip(projections, aliases)]
     experts = [seams.MlpWeights(*weights[i:i + 3]) for i in range(0, len(weights), 3)]
-    # Grouped descriptors carry the live autograd weight tensors as well as their addresses.
-    # A later microbatch must bind its own views, even when all parameter addresses are unchanged.
-    local = replace(w, experts=experts, cache={})
+    local = owner_view(w, experts)
     shared = binding.mlp(shared_x, experts[-1]) if home.shape[0] else shared_x
     roots = binding._owned_roots(rows, lids, local)
     slots = _Return.apply(roots, layout, ep.comm).reshape(home.shape[0], w.top_k, home.shape[1])

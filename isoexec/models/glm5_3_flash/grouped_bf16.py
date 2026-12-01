@@ -1,13 +1,13 @@
 """Bind GLM's clamped SwiGLU and post-down FP32 weighting to the shared grouped BF16 linear kernel."""
 import os
 from dataclasses import replace
-from itertools import accumulate
 
 import torch
 
 from isoexec.ops.moe.moe_sm100 import ops
-from isoexec.ops.moe.moe_sm100.grouped_linear import (ExpertLinear, actor_gradient_plan, actor_workload, dominant_owner,
+from isoexec.ops.moe.moe_sm100.grouped_linear import (ExpertLinear,
                                                       grouped_leaves, measured_actor_projection, token_tile_for)
+from isoexec.ops.moe.moe_sm100.owner_layout import projection_layout
 from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
 
 from . import seams
@@ -43,20 +43,14 @@ def supports(x, w, target_batch):
 
 
 def supports_training_owner(x, w, target_batch):
-    if (not x.is_cuda or not actor_workload(x.size(0), len(w.experts)) or
-            not supports(x, w, target_batch)):
+    if not supports(x, w, target_batch):
         return False
-    geometry = _geometry(w, target_batch)
     capability = torch.cuda.get_device_capability(x.device)
-    for width, k, paired, leaves in geometry:
-        plan = actor_gradient_plan(capability, width=width, k=k, paired=paired, leaves=leaves,
-                                   rows=x.size(0), experts=len(w.experts), target_batch=target_batch)
-        if not any(plan):
-            return False
-    return True
+    return all(measured_actor_projection(capability, *shape, target_batch)
+               for shape in _geometry(w, target_batch))
 
 
-def _layout(w, target_batch, routes, route_experts, peak=0):
+def _layout(w, target_batch, routes, route_experts):
     geometry = _geometry(w, target_batch)
     if geometry is None:
         raise ValueError("unsupported grouped BF16 expert bank")
@@ -65,7 +59,7 @@ def _layout(w, target_batch, routes, route_experts, peak=0):
         return tuple(int(requested) if n % 256 == 0 else 0 for n, _, _, _ in geometry)
     capability = torch.cuda.get_device_capability(w.experts[0].gate.master.device)
     return tuple(token_tile_for(capability, width=n, k=k, paired=paired, leaves=leaf,
-                                target_batch=target_batch, routes=routes, peak=peak,
+                                target_batch=target_batch, routes=routes,
                                 experts=len(w.experts) if route_experts is None else route_experts)
                  for n, k, paired, leaf in geometry)
 
@@ -75,15 +69,19 @@ def prepared(w, target_batch, routes, *, route_experts=None):
     return (target_batch, _layout(w, target_batch, routes, route_experts)) in bank
 
 
-def _weights(w, target_batch, *, routes=0, route_experts=None, peak=0):
-    tiles = _layout(w, target_batch, routes, route_experts, peak)
+def _weights(w, target_batch, *, routes=0, route_experts=None, tiles=None):
+    if tiles is None:
+        tiles = _layout(w, target_batch, routes, route_experts)
     bank = w.cache.setdefault("grouped_bf16", {})
     key = (target_batch, tiles)
     if key not in bank:
         gate_up = [p.master for e in w.experts for p in (e.gate, e.up)]
         down = [e.down.master for e in w.experts]
-        bank[key] = (ExpertLinear.bind(gate_up, paired=True, target_batch=target_batch, token_tile=tiles[0]),
-                     ExpertLinear.bind(down, paired=False, target_batch=target_batch, token_tile=tiles[1]))
+        store = w.cache.get("training_projection_maps")
+        bank[key] = (ExpertLinear.bind(gate_up, paired=True, target_batch=target_batch, token_tile=tiles[0],
+                                      map_store=store),
+                     ExpertLinear.bind(down, paired=False, target_batch=target_batch, token_tile=tiles[1],
+                                      map_store=store))
     return bank[key]
 
 
@@ -91,6 +89,7 @@ def refresh(w):
     # Graphs for several token capacities and schedules may coexist in a serving engine.
     # Retarget every resident map in place so even a graph captured at an earlier shape sees current weights.
     w.cache.pop("grouped_bf16_geometry", None)
+    w.cache.pop("training_projection_maps", None)
     bank = w.cache.get("grouped_bf16", {})
     if bank:
         gate_up = [p.master for e in w.experts for p in (e.gate, e.up)]
@@ -102,9 +101,9 @@ def refresh(w):
 
 def project_experts(grouped, plan, w, target_batch, *, route_experts=None):
     """Evaluate the projections on rows in stable expert order."""
-    bounds = plan.training_bounds
-    peak = max(b - a for a, b in zip(bounds, bounds[1:])) if bounds else 0
-    gate_up, down = _weights(w, target_batch, routes=plan.rows, route_experts=route_experts, peak=peak)
+    layouts = plan.training_layouts
+    tiles = tuple(work.tile for work in layouts) if layouts is not None else None
+    gate_up, down = _weights(w, target_batch, routes=plan.rows, route_experts=route_experts, tiles=tiles)
     if gate_up.token_tile and not torch.is_grad_enabled():
         h = gate_up.forward(grouped, plan, clamped_swiglu=True)
     else:
@@ -122,23 +121,15 @@ def _grouped_roots(x, plan, w, target_batch):
     return project_experts(x.index_select(0, src), plan.grouped, w, target_batch)
 
 
-def dominant_training_roots(grouped, active, counts, w, target_batch):
-    """Project a highly skewed receive batch in its existing stable per-expert order."""
-    experts = len(w.experts)
-    if not dominant_owner(len(grouped), experts, max(counts)) or not supports(grouped, w, target_batch):
+def scheduled_training_roots(grouped, bounds, w, target_batch, route):
+    """Reuse the dispatcher's device tiles and a single host view of its exact expert offsets."""
+    counts = tuple(end - start for start, end in zip(bounds, bounds[1:]))
+    sms = torch.cuda.get_device_properties(grouped.device).multi_processor_count
+    layouts = tuple(projection_layout(counts, k, n * (2 if paired else 1), 2 if paired else 1, sms)
+                    for n, k, paired, _ in _geometry(w, target_batch))
+    if not all(work.grouped for work in layouts):
         return None
-    capability = torch.cuda.get_device_capability(grouped.device)
-    if not all(measured_actor_projection(capability, *shape, target_batch)
-               for shape in _geometry(w, target_batch)):
-        return None
-    # A single source defines both the TMA row map and AD's named-gradient intervals.
-    # No expert is partitioned across calls: its full ordered token reduction stays intact.
-    sizes = [0] * experts
-    for expert, count in zip(active, counts, strict=True):
-        sizes[expert] = count
-    bounds = tuple(accumulate(sizes, initial=0))
-    offsets = torch.tensor(bounds, device=grouped.device, dtype=torch.int32)
-    plan = replace(ops.make_plan(offsets, len(grouped)), training_bounds=bounds)
+    plan = replace(route, training_bounds=bounds, training_layouts=layouts)
     return project_experts(grouped, plan, w, target_batch)
 
 
