@@ -259,7 +259,7 @@ def build_case(site, arm, n, geom, ck, native, cfg, group):
     return Case(run, (logits,), dy, oracle, "SkyRL DistributedLogprob" if arm == "native" else "SM100 TP-sharded sampled_logprobs")
 
 
-def run_case(case, rounds, group):
+def run_case(case, rounds, group, *, occupied=None):
     y = case.forward()
     grads = torch.autograd.grad(y, case.inputs, case.dy)
     with torch.no_grad():
@@ -273,8 +273,9 @@ def run_case(case, rounds, group):
     if not all(torch.isfinite(stats).flatten().tolist()) or max(row["relative_l2"] for row in checks.values()) >= 0.04:
         raise RuntimeError(f"{case.provider}: numerical check failed: {checks}")
     del y, grads
-    samples = []
+    samples, clean = [], []
     for i in range(rounds + 1):
+        busy = bool(occupied and occupied())
         dist.barrier(group=group)
         torch.cuda.synchronize()
         start = time.perf_counter_ns()
@@ -285,15 +286,20 @@ def run_case(case, rounds, group):
         torch.cuda.synchronize()
         end = time.perf_counter_ns()
         del y, grads
-        times = torch.tensor([(middle - start) / 1000, (end - middle) / 1000],
+        busy = busy or bool(occupied and occupied())
+        times = torch.tensor([(middle - start) / 1000, (end - middle) / 1000, float(busy)],
                              dtype=torch.float64, device="cuda")
         dist.all_reduce(times, op=dist.ReduceOp.MAX, group=group)
         if i:
-            samples.append(times.tolist())
+            fwd, bwd, other = times.tolist()
+            samples.append([fwd, bwd])
+            clean.append(not bool(other))
+    accepted = [v for v, ok in zip(samples, clean, strict=True) if ok]
     return {"provider": case.provider, "grad_inputs": [list(x.shape) for x in case.inputs],
             "output_grad_shape": list(case.dy.shape), "oracle_max_over_ranks": checks,
-            "max_rank_forward_backward_us": samples,
-            "forward_median_us": median(a for a, _ in samples), "backward_median_us": median(b for _, b in samples)}
+            "max_rank_forward_backward_us": samples, "clean_rounds": clean if occupied else None,
+            "forward_median_us": median(a for a, _ in accepted) if accepted else None,
+            "backward_median_us": median(b for _, b in accepted) if accepted else None}
 
 
 def native_config(provider, geom, world):

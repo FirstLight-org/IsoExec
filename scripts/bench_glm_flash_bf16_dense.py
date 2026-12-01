@@ -217,7 +217,7 @@ def reference(seed, n, geom, full, rank, world, native_sp, training, dev):
     return x[row].contiguous().requires_grad_(training), dy[row].contiguous(), targets
 
 
-def train(args, forward, params, group, x, dy, want, provider):
+def train(args, forward, params, group, x, dy, want, provider, occupied):
     def oracle(y, grads):
         dx, *w = grads
         if args.arm == "native":
@@ -248,7 +248,7 @@ def train(args, forward, params, group, x, dy, want, provider):
             for a, b in zip((y, *g), (yy, *gg))
         ):
             raise AssertionError("repeated IsoExec forward/adjoint differs")
-    return run_case(case, args.rounds, group)
+    return run_case(case, args.rounds, group, occupied=occupied)
 
 
 def serve(args, forward, x, want, cfg, group, device):
@@ -395,6 +395,10 @@ def main():
             if a.skyrl_source and not source.is_relative_to(a.skyrl_source.resolve()):
                 raise RuntimeError(f"loaded unexpected SkyRL layer factory from {source}")
             record["skyrl_layer_spec"] = {"path": str(source), "sha256": sha256(source.read_bytes()).hexdigest()}
+        occupied = None
+        if a.role == "trainer":
+            from bench_glm_flash_sparse import device_occupancy
+            occupied = device_occupancy()
         for seed in a.seeds:
             for n in a.rows:
                 bindings.native()
@@ -414,7 +418,7 @@ def main():
                 if a.role == "serving":
                     result = serve(a, forward, x, ref, cfg, group, device)
                 else:
-                    result = train(a, forward, params, group, x, dy, ref, provider)
+                    result = train(a, forward, params, group, x, dy, ref, provider, occupied)
                 if rank == 0:
                     record["runs"].append(dict(rows=n, seed=seed, **result))
                     a.output.parent.mkdir(parents=True, exist_ok=True)
