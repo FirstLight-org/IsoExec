@@ -30,7 +30,7 @@ def main():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        for rows in ([1] if args.smoke else args.rows):
+        for rows in args.rows:
             inputs = [data[:rows].cuda(), data[-rows:].cuda()]
             x = inputs[0].clone()
             graphs, outputs = {}, {}
@@ -43,13 +43,16 @@ def main():
                     graphs[name] = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graphs[name], stream=stream):
                         outputs[name] = fn(x, weight, **kw)
+                    graphs[name].replay()
+                    stream.synchronize()
+
             def check(actual, expected):
                 for a, e in zip(actual, expected, strict=True):
                     assert torch.equal(a.contiguous().view(torch.uint8), e.contiguous().view(torch.uint8))
             check(outputs["selected"], outputs["fused"])
             if args.smoke:
                 print("SMOKE_PASS", rows, flush=True)
-                return
+                continue
             for batch in inputs:
                 x.copy_(batch)
                 ref = ops.route_fused(x, weight, **kw, return_logits=True)
