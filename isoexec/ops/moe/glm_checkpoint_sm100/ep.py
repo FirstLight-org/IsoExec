@@ -38,7 +38,9 @@ def contiguous_map(experts, size, shared="home"):
 def _exchange_mode(comm, emap, mode):
     if mode is None:
         mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP", "serial")
-    if mode not in ("serial", "split", "dispatch", "return", "dispatch_dense"):
+    if mode == "dispatch_packed_full":
+        mode = "dispatch_packed"  # the engine selects the full decode capacity before building the exchange
+    if mode not in ("serial", "split", "dispatch", "return", "dispatch_dense", "dispatch_packed"):
         raise ValueError(f"unknown GLM EP overlap mode {mode!r}")
     if comm.size == 1 or not emap.shared_home or not hasattr(comm, "a2a_into_async"):
         return "serial"
@@ -85,7 +87,7 @@ def _exchange_split(x, scores, local, comm, send_rows, send_lids, send, recv, ho
     shared = None
     if mode == "dispatch":
         shared = _shared_rows(x, local, options)
-    elif mode == "dispatch_dense":
+    elif mode in ("dispatch_dense", "dispatch_packed"):
         shared = _dense_shared_rows(x, local, options)
     incoming_rows.wait()
     incoming_ids.wait()
@@ -105,8 +107,10 @@ def _exchange_split(x, scores, local, comm, send_rows, send_lids, send, recv, ho
     if shared.dtype != table.dtype:
         raise TypeError("GLM shared and routed roots must have the same FP32 encoding")
     table[nsend:].copy_(shared)
-    shared_slot = nsend + torch.arange(x.shape[0], dtype=torch.int32, device=x.device)[:, None]
-    home = torch.cat((home_rows().int(), shared_slot), dim=1)
+    home = home_rows()
+    if home.shape[1] == scores.shape[1]:
+        shared_slot = nsend + torch.arange(x.shape[0], dtype=torch.int32, device=x.device)[:, None]
+        home = torch.cat((home.int(), shared_slot), dim=1)
     if mode != "split":
         returning.wait()
     return single.combine(table, home.contiguous(), scores, x.shape[1], glue=options.get("glue", "native"))
@@ -126,6 +130,10 @@ def ep_moe_forward(x, router_weight, bias, local, schedule, *, emap, comm, overl
         ids = torch.empty((0, top_k), dtype=torch.int64, device=x.device)
         scores = torch.empty((0, top_k), dtype=torch.float32, device=x.device)
     mode = _exchange_mode(comm, emap, overlap)
+    if mode == "dispatch_packed" and hasattr(comm, "counts_device") and not getattr(comm, "static_routes", False):
+        from .ep_pack import pack
+        rows, lids, send, recv, home = pack(x, ids, owner_tab, local_tab, comm)
+        return _exchange_split(x, scores, local, comm, rows, lids, send, recv, lambda: home, mode, options)
     if mode != "serial":
         rt = epf._plan_routes(ids, owner_tab, comm)
         token = torch.div(rt.order, top_k, rounding_mode="floor")
@@ -204,6 +212,11 @@ def ep_moe_forward_capacity(x, ids, scores, local, schedule, *, emap, comm, capa
     if local.ids != tuple(emap.local_experts(comm.rank)):
         raise ValueError("local experts differ from this rank's placement")
     owner_tab, local_tab = emap.tables(comm.rank, x.device)
+    mode = _exchange_mode(comm, emap, overlap)
+    if mode == "dispatch_packed":
+        from .ep_pack import pack
+        rows, lids, send, recv, home = pack(x, ids, owner_tab, local_tab, comm, capacity)
+        return _exchange_split(x, scores, local, comm, rows, lids, send, recv, lambda: home, mode, options)
     flat = ids.reshape(-1).long()
     n = flat.shape[0]
     owner = owner_tab.index_select(0, flat)
@@ -222,7 +235,6 @@ def ep_moe_forward_capacity(x, ids, scores, local, schedule, *, emap, comm, capa
         position[order] = sorted_owner * capacity + (torch.arange(n, device=x.device) - starts.index_select(0, sorted_owner))
         return position.view(tokens, top_k)
 
-    mode = _exchange_mode(comm, emap, overlap)
     if mode != "serial":
         return _exchange_split(x, scores, local, comm, send_rows, send_lids, splits, splits, home_rows, mode, options)
     rows = comm.a2a(send_rows, splits, splits)

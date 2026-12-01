@@ -103,7 +103,7 @@ def run(args, comm):
             target[-1:].copy_(value)
     local = PackedExperts(local_ids, gu, dn)
     schedule = SimpleNamespace(top_k=8)
-    plans = ("serial", "split", "dispatch", "return", "dispatch_dense")
+    plans = ("serial", "split", "dispatch", "return", "dispatch_dense", "dispatch_packed")
     if args.check_eager:
         # The dynamic prefill path also permits an empty home rank that still owns remote routes.
         common = torch.Generator(device="cuda").manual_seed(1651)

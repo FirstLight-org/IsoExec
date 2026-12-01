@@ -61,6 +61,7 @@ Tensor and expert parallelism (``fp8_checkpoint`` only; transports: ``parallel.p
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 
 import torch
 from torch.nn import functional as F
@@ -817,7 +818,10 @@ class Fp8CheckpointProjections:
 
         home = home.contiguous()
         rows, k = home.shape[0], w.top_k
-        ladder = self.ladder(rows, k, ep.size)
+        # Every routing fits rows*k slots per peer, so this variant skips the host count exchange.
+        # It keeps the exchange in the rank's shared graph pool and may transfer more padding.
+        ladder = ((rows * k,) if os.getenv("ISOEXEC_GLM53_EP_OVERLAP") == "dispatch_packed_full"
+                  else self.ladder(rows, k, ep.size))
         ids, scores = r.route_fused(home, w.router, routing=r.GROUPED, top_k=k, expert_bias=w.bias,
                                     routed_scale=ROUTED_SCALE)
         run = lambda x, i, s, capacity: lane.ep_moe_forward_capacity(x, i, s, packed, plan, emap=ep.emap,
@@ -944,8 +948,6 @@ EP1_CAPACITY_ENV = "ISOEXEC_GLM53_EP1_CAPACITY"
 
 
 def ep1_capacity_path() -> bool:
-    import os
-
     return os.environ.get(EP1_CAPACITY_ENV, "0") == "1"
 
 

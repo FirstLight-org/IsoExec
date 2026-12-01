@@ -135,6 +135,11 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
             emap = contiguous_map(experts, ep)
             group_sizes = {len(emap.local_experts(r)) for r in range(ep)}
             if side == "engine" and ep > 1:
+                if os.environ.get("ISOEXEC_GLM53_EP_OVERLAP") in ("dispatch_packed", "dispatch_packed_full"):
+                    from isoexec.ops.moe.glm_checkpoint_sm100 import ep_pack
+                    add({"kind": "triton_glm_ep_pack", "peers": ep, "hidden": hidden, "top_k": geom.num_experts_per_tok,
+                         "home_rows": (rows + tp - 1) // tp, "decode_rows": (limits["decode_rows"] + tp - 1) // tp,
+                         "source": hashlib.sha256(Path(ep_pack.__file__).read_bytes()).hexdigest()}, 1)
                 group_sizes.add(1)  # standalone home expert for the overlapped EP exchange
                 inter = geom.moe_intermediate_size
                 for n, k in ((2 * inter, hidden), (hidden, inter)):
@@ -205,6 +210,24 @@ def missing(root: Path, need: dict) -> list:
 def _launch(row: dict, m: int, pool: dict, device) -> None:
     import torch
 
+    if row["kind"] == "triton_glm_ep_pack":
+        from types import SimpleNamespace
+        from isoexec.ops.moe.glm_checkpoint_sm100.ep import capacity_ladder
+        from isoexec.ops.moe.glm_checkpoint_sm100.ep_pack import pack
+
+        peers, k = row["peers"], row["top_k"]
+        owners = torch.arange(peers, device=device)
+        local = torch.zeros_like(owners)
+        comm = SimpleNamespace(size=peers, counts_device=lambda counts: counts)
+        for tokens in range(row["home_rows"] + 1):
+            x = torch.zeros((tokens, row["hidden"]), dtype=torch.bfloat16, device=device)
+            ids = (torch.arange(tokens * k, dtype=torch.int32, device=device) % peers).reshape(tokens, k)
+            for routed in (ids, ids.long()):
+                pack(x, routed, owners, local, comm)
+                if tokens <= row["decode_rows"]:
+                    for capacity in capacity_ladder(tokens, k, peers):
+                        pack(x, routed, owners, local, comm, capacity)
+        return
     if row["kind"] == "triton_swiglu":
         from isoexec.ops.moe.glm_checkpoint_sm100 import ue8m0 as moe
 
@@ -244,7 +267,7 @@ def sweep(root: Path, need: dict, *, record: bool = True, log=print) -> dict:
         mode = torch.inference_mode() if inference else contextlib.nullcontext()
         pool: dict = {}
         with mode, torch.no_grad():
-            if record and row["kind"] != "triton_swiglu":
+            if record and not row["kind"].startswith("triton_"):
                 jit_warm.note(row["kind"], **{k: v for k, v in row.items() if k not in ("kind", "inference")})
             for rows in launches:
                 _launch(row, rows, pool, device)

@@ -147,3 +147,29 @@ Layer index 3 of the Flash release, 288 routed experts, 144 local to each rank, 
 | Prefill, eager | 256 | 1552.1 | 1106.9 | +445.2 | 1.40× | 552.7 |
 
 Every tested IsoExec output matched its serial reference bitwise on two replacement inputs. The vLLM graph matched its own eager result on those inputs. Relative output L2 between implementations was 5.36–7.43%. A separate routed-only single-B200 test used vLLM's shuffled `BlockMajorK` weights and tuned TRT-LLM tactics with top-8 and activation quantization included on both sides. At 256 tokens the single-GPU times were 1058.0 and 931.4 µs, respectively. At the 8192-token stress shape they were 2834.9 and 5059.9 µs. One production rollout engine admits at most 256 tokens per batch. [Per-round measurements and correctness checks](glm53-flash-fp8-moe-matched.jsonl)
+
+### Where TP2/EP2 spends time
+
+`ISOEXEC_GLM53_EP_OVERLAP=dispatch_packed` builds each peer's stable route ordering with per-tile counts and prefix sums, constructs the home combine map and copies the original BF16 words and int64 local expert IDs directly to the wire buffers. It covers dynamic prefill and fixed-capacity decode. The original FP8 projections, FP32 root transfers and ordered home reduction still execute. The optional `dispatch_packed_full` uses the same kernels and reserves the worst-case capacity in decode, eliminating the per-layer host readback at the cost of any additional padded traffic. Set the selected mode before warming the prebuilt store.
+
+The layer harness interleaved the old implementation, the new implementation and stock vLLM in one process per rank on the same checkpoint and inputs. Each measurement is the median of eight rounds of five calls, taking the slower of the two ranks. All rounds passed the occupancy check. Prefill figures here use eager calls on both sides.
+
+| Phase | Engine tokens | Old packing (µs) | Stable packing (µs) | vLLM (µs) |
+|---|---:|---:|---:|---:|
+| Decode | 2 | 251.0 | 199.0 | 82.5 |
+| Decode | 8 | 311.3 | 275.5 | 157.0 |
+| Decode | 16 | 486.9 | 444.7 | 226.7 |
+| Prefill | 64 | 1256.6 | 1122.1 | 990.0 |
+| Prefill | 256 | 1342.4 | 1258.3 | 1031.8 |
+
+In a second unprofiled A/B holding the new packing implementation fixed, 16-token decode took 422.9 µs with adaptive capacity, 363.4 µs with full capacity and 226.8 µs in vLLM. The capacity choice saved 59.5 µs net of padding. With 2 or 8 engine tokens, both choices already used a single rung and differed by at most 2.3 µs. At production EP8, 16 engine tokens mean two home tokens per rank; top-8 yields a single rung of 16 and the adaptive implementation already skips reading the counts.
+
+Nsight Systems captured three 16-token replays per arm on each GPU in separate profiling runs. Old packing issued 63 GPU kernels per rank, stable packing issued 33, and stable packing with full capacity issued 25. The native layer issued 14. Adaptive capacity exchanged counts and read 16 bytes back to the host before continuing the graph. The full-capacity trace had no device-to-host copy. It showed three NCCL send/receive kernels for BF16 rows, integer IDs and FP32 roots, followed by a TP all-gather. Native computed the locally owned experts on replicated input and used a fused all-reduce. The two routed GEMMs took 134.5 + 70.4 µs on IsoExec rank 0 and 133.3 + 69.8 µs on native rank 0. On rank 1 they took 121.6 + 64.2 and 118.2 + 59.9 µs respectively. Collective kernel durations include waiting for the other rank and overlap some local work. Use the unprofiled A/Bs for latency differences.
+
+The real checkpoint outputs matched the serial IsoExec reference bitwise on both replacement inputs. A separate skewed EP2 audit checked send/receive payload bytes, the inverse map, weights, FP32 combine table and BF16 output at 2, 17 and 128 home rows per rank. Uneven and empty-rank prefill passed. [Raw round timings, audits and Nsight kernel measurements](glm53-flash-ep-packing-ab.jsonl)
+
+```bash
+export ISOEXEC_GLM53_EP_OVERLAP=dispatch_packed
+"$PY" -m torch.distributed.run --standalone --nproc-per-node=8 scripts/bench_glm_flash_ep_layer.py \
+    "$FP8_MODEL" --decode 2 8 16 --prefill 64 256 --control-overlap dispatch_dense --rounds 8
+```

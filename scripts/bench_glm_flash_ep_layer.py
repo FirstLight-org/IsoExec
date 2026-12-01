@@ -5,6 +5,7 @@ import os
 import statistics
 from pathlib import Path
 from time import perf_counter
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -92,7 +93,7 @@ def load_layer(path, layer_index, cfg, ep, device):
     return native, iso, weights, info
 
 
-def measure(funcs, rounds, replays):
+def measure(funcs, rounds, replays, modes):
     samples = {key: [] for key in funcs}
     clean = []
     pynvml.nvmlInit()
@@ -104,6 +105,8 @@ def measure(funcs, rounds, replays):
     for rnd in range(rounds):
         occupied = has_other_process()
         for key in keys[rnd % len(keys):] + keys[:rnd % len(keys)]:
+            if key in modes:
+                os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes[key]
             dist.barrier()
             fn = funcs[key]
             fn()
@@ -119,6 +122,7 @@ def measure(funcs, rounds, replays):
         dist.all_reduce(busy, op=dist.ReduceOp.MAX)
         clean.append(not bool(busy.item()))
     pynvml.nvmlShutdown()
+    os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes["isoexec"]
     medians = {key: statistics.median([t for t, ok in zip(times, clean) if ok] or times)
                for key, times in samples.items()}
     return medians, samples, clean
@@ -141,6 +145,7 @@ def run(args, cfg, device):
             def theirs():
                 return native(x)
             with set_forward_context(None, cfg, num_tokens=tokens):
+                modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
                 with autotune(tuning_buckets=(tokens,), round_up=True):
                     theirs()
                 ours()
@@ -155,16 +160,22 @@ def run(args, cfg, device):
                     funcs = {"isoexec": chain.replay, "vllm": native_graph.replay}
                 else:
                     funcs = {"isoexec": ours, "vllm": theirs, "vllm_graph": native_graph.replay}
+                if args.control_overlap:
+                    modes["isoexec_control"] = args.control_overlap
+                    with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP=args.control_overlap):
+                        ours()
+                        if phase == "decode":
+                            with graphs.capture() as control_chain:
+                                control_out = ours()
+                            funcs["isoexec_control"] = control_chain.replay
+                        else:
+                            funcs["isoexec_control"] = ours
                 checks = []
                 for _ in range(2):
                     x.copy_(torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator))
                     # Dynamic exact-size exchange in the serial implementation is the IsoExec reference.
-                    selected = os.environ["ISOEXEC_GLM53_EP_OVERLAP"]
-                    os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = "serial"
-                    try:
+                    with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
                         ref = iso.moe(x, weights, ep=ep, tp=tp, decode=False)
-                    finally:
-                        os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = selected
                     native_ref = theirs()
                     if phase == "decode":
                         for fn in funcs.values():
@@ -172,6 +183,14 @@ def run(args, cfg, device):
                     else:
                         iso_out = ours()
                         native_graph.replay()
+                    if args.control_overlap:
+                        if phase != "decode":
+                            with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP=args.control_overlap):
+                                control_out = ours()
+                        control_error = (control_out.view(torch.int16) != ref.view(torch.int16)).sum()
+                        dist.all_reduce(control_error, op=dist.ReduceOp.MAX)
+                        if control_error.item():
+                            raise RuntimeError("IsoExec control differs from the ordered serial reference")
                     if iso_out.dtype != torch.bfloat16 or native_out.dtype != torch.bfloat16:
                         raise RuntimeError("both arms must return BF16")
                     error = torch.stack(((iso_out.view(torch.int16) != ref.view(torch.int16)).sum(),
@@ -184,12 +203,27 @@ def run(args, cfg, device):
                     dist.all_reduce(rel, op=dist.ReduceOp.MAX)
                     checks.append(dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
                                        native_relative_l2=rel.item()))
-                med, samples, clean = measure(funcs, args.rounds, args.replays)
+                med, samples, clean = measure(funcs, args.rounds, args.replays, modes)
                 if tp.rank == 0:
                     print(json.dumps(dict(phase=phase, tokens=tokens, tp=tp.size, ep=ep.size, shared=True,
                                           graph_replay=phase == "decode", overlap=os.environ["ISOEXEC_GLM53_EP_OVERLAP"],
                                           checks=checks, median_us=med, round_us=samples, clean_rounds=clean,
-                                          replays_per_round=args.replays, **info)), flush=True)
+                                          replays_per_round=args.replays, control_overlap=args.control_overlap,
+                                          **info)), flush=True)
+                if args.profile:
+                    torch.cuda.synchronize()
+                    torch.cuda.cudart().cudaProfilerStart()
+                    for name, fn in funcs.items():
+                        if name in modes:
+                            os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes[name]
+                        for rep in range(3):
+                            dist.barrier()
+                            torch.cuda.synchronize()
+                            with torch.cuda.nvtx.range(f"glm_layer/{phase}/{tokens}/{name}/{rep}"):
+                                fn()
+                                torch.cuda.synchronize()
+                    torch.cuda.cudart().cudaProfilerStop()
+                    os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes["isoexec"]
 
 
 def main():
@@ -200,6 +234,8 @@ def main():
     parser.add_argument("--prefill", nargs="*", type=int, default=[64, 256])
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--replays", type=int, default=5)
+    parser.add_argument("--control-overlap", help="interleave a second IsoExec mode using the same weights and inputs")
+    parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
     args = parser.parse_args()
     os.environ.setdefault("ISOEXEC_GLM53_EP_OVERLAP", "dispatch_dense")
     size, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
