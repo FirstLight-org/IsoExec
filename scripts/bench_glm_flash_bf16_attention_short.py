@@ -126,7 +126,7 @@ def real_layer(checkpoint, heads):
     weight.o_proj = ProjWeight(out.master[:, :heads * cfg.v_head_dim].contiguous(), name=out.name, shards=degree)
     # Under no_grad, the sharded q_b is rank-local. The O projection and TP communication are outside this test.
     axis, one = Axis(degree, 0), Axis(1, 0)
-    placement = Placement(axis, one, one, one, one, one, "engine", 8, "fp32")
+    placement = Placement(axis, axis, one, one, one, one, "engine", 8, "fp32")
     projections = Bf16CheckpointProjections(placement, 8, 128)
     return GlmSparseAttention(cfg, weight, projections, tp=SimpleNamespace(size=degree)), layer
 
