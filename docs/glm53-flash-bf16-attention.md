@@ -122,6 +122,24 @@ H16 KDA fused prefill checked 2,097,152 scheduled BF16 output elements and 18,87
 
 Each KDA candidate was profiled in a separate clean run from its original baseline. Capture-level throughput, checkpoint-derived KDA state after a trainer update and the distribution of production chunk positions require engine runs. The H16 live-length C1536 attempt had zero clean rounds. Trainer KDA and absorbed MLA VJPs and the corresponding H8 serving projection and convolution remain separate measurements.
 
+## Existing packed KDA decode operands on the official checkpoint
+
+The BF16 model can reuse the KDA engine's existing fused decode program. Commit `e4b3d502` packs Q/K/V, both low-rank input weights and beta into one input GEMM. The second projections for F and G share a batched GEMM. The recurrent decode row kernel computes the original bounded gate and beta. The packed views keep their addresses during weight refresh. The trainer with trainable weights continues to use its differentiable projections.
+
+| BS64 decode, official layer 0, one request at each chunk position | Explicit graph µs | Packed graph µs | Explicit / packed CUPTI µs |
+| --- | ---: | ---: | ---: |
+| H16 (TP4 rank shape) | 134.41 | 88.38 | 145.05 / 94.75 |
+| H8 (TP8 rank shape) | 114.94 | 67.05 | 124.80 / 70.98 |
+
+These are nine clean alternating CUDA-graph rounds, eight steps per interval. One lane reaches a 64-token chunk boundary at each step. Timing restores the official weights after testing an update and its inverse. At matched recurrent positions both programs produced exactly the same FP32 O-projection subtree, KDA record bytes and convolution windows before and after each update. H16 compared 4,194,304 output elements, 3,152,547,840 record bytes and 19,169,280 conv elements. H8 compared the same output count, 1,576,273,920 record bytes and 9,584,640 conv elements. Inter-rank transport is outside the measured region. [Per-round times, kernel attribution and raw logs](glm53-flash-bf16-attention-native.jsonl)
+
+```bash
+# Use the serving operand experiment checkout at c85decd9.
+for h in 16 8; do
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_serving.py --checkpoint "$MODEL" --heads "$h" --batch 64 --rounds 9 --profile
+done
+```
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
