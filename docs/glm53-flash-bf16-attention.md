@@ -249,7 +249,7 @@ The prefill convolution reads the packed projection rows with their actual token
 | TP4 H16, 8 × 512 | 562.20 / 402.69 | 560.90 / 401.57 |
 | TP8 H8, 8 × 512 | 343.90 / 234.91 | 342.65 / 235.36 |
 
-Times sum active CUDA kernels through the local output projection on the official BF16 weights. Each column uses its own warmed, clean stock FlashKDA control. The two experiments independently passed the 64-request four-layer GSM8K scheduler, cold/warm/reset APC and trainer oracle with the same 2048-token and chosen FP32-logprob hash. The convolution tests compare BF16 and FP32 taps, empty sequences, short halos and carried state. The slot tests compare mixed fresh, live and overwritten slots against the explicit sentinel representation. Use the official layer and scheduler commands above. [Raw profiles, commands and cache checks](glm53-flash-bf16-attention-native.jsonl)
+Times sum active CUDA kernels through the local output projection on the official BF16 weights. Each column uses its own warmed, clean stock FlashKDA control. The two experiments independently passed the 64-request four-layer GSM8K scheduler, cold/warm/reset APC and trainer oracle with the same 2048-token and chosen FP32-logprob hash. The convolution tests compare pitched and contiguous BF16/FP32 activations and carried state with FP32 weights, including empty sequences and short halos. The slot tests compare mixed fresh, live and overwritten slots against the explicit sentinel representation. Use the official layer and scheduler commands above. [Raw profiles, commands and cache checks](glm53-flash-bf16-attention-native.jsonl)
 
 ## Matched B200 serving stages and trainer selection
 
