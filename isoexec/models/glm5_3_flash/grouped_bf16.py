@@ -43,7 +43,7 @@ def supports(x, w, target_batch):
 
 
 def supports_training_owner(x, w, target_batch):
-    if (target_batch != 128 or not x.is_cuda or not actor_workload(x.size(0), len(w.experts)) or
+    if (not x.is_cuda or not actor_workload(x.size(0), len(w.experts)) or
             not supports(x, w, target_batch)):
         return False
     geometry = _geometry(w, target_batch)

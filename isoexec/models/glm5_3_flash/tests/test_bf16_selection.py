@@ -36,7 +36,9 @@ def test_projection_geometry_and_schedule(paired, n, k, leaves, want):
     kwargs = dict(width=n, k=k, paired=paired, leaves=leaves, experts=100)
     assert token_tile_for((10, 0), target_batch=128, routes=800, **kwargs) == want
     assert token_tile_for((9, 0), target_batch=128, routes=800, **kwargs) == 0
-    assert token_tile_for((10, 0), target_batch=None, routes=800, **kwargs) == 0
+    no_target = grouped_leaves(n, k, paired, None)
+    expected = 32 if (n, k) in {(2048, 4096), (4096, 2048)} and no_target == leaves == 1 else 0
+    assert token_tile_for((10, 0), target_batch=None, routes=800, **kwargs) == expected
     assert token_tile_for((10, 0), target_batch=128, routes=801, **kwargs) == (64 if want else 0)
     assert token_tile_for((10, 0), target_batch=128, routes=1601, **kwargs) == (128 if want else 0)
     assert token_tile_for((10, 0), target_batch=128, routes=12800, **kwargs) == (128 if want else 0)
@@ -78,3 +80,15 @@ def test_owner_gradient_plan_uses_measured_projection_and_workload():
     for overrides in (dict(rows=1), dict(rows=4096), dict(experts=288), dict(width=1024), dict(leaves=1),
                       dict(capability=(9, 0)), dict(target_batch=None)):
         assert actor_gradient_plan(**(dict(rows=191, **common, **gate_up) | overrides)) == (False, False)
+
+@pytest.mark.parametrize("declaration", [None, 1, 17, 67, 127, 129, 197, 319, 1537])
+@pytest.mark.parametrize("rows", [101, 311, 631])
+def test_actor_selection_uses_the_scheduled_projection_across_declarations(declaration, rows):
+    from isoexec.ops.moe.moe_sm100.grouped_linear import actor_gradient_plan
+
+    for w, k, paired in ((2048, 4096, True), (4096, 2048, False)):
+        leaves = grouped_leaves(w, k, paired, declaration)
+        shape = dict(width=w, k=k, paired=paired, leaves=leaves, experts=9, target_batch=declaration)
+        assert token_tile_for((10, 0), routes=rows, **shape) > 0
+        assert any(actor_gradient_plan((10, 0), rows=rows, **shape))
+        assert not any(actor_gradient_plan((10, 0), rows=rows, **(shape | {"leaves": 4})))

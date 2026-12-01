@@ -328,8 +328,11 @@ def test_grouped_grad_smoke():
         assert (grads[i] == n).all().item()
 
 
-@pytest.mark.parametrize("profile", ["small", "production", "dominant"])
-def test_owner_weight_update(experts, profile, monkeypatch):
+@pytest.mark.parametrize("profile,target_batch", [
+    ("small", 128), ("production", 128), ("dominant", 128),
+    ("production", 37), ("production", 211), ("dominant", 79), ("dominant", 271),
+], ids=["small", "production", "dominant", "production-g2", "production-g1", "dominant-g2", "dominant-g1"])
+def test_owner_weight_update(experts, profile, target_batch, monkeypatch):
     """Compare three optimizer iterations on reused owner descriptors, including a storage replacement."""
     from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
 
@@ -339,16 +342,18 @@ def test_owner_weight_update(experts, profile, monkeypatch):
                     "ISOEXEC_GROUPED_BF16_DGRAD", "ISOEXEC_GROUPED_BF16_WGRAD"):
             monkeypatch.delenv(key, raising=False)
     one = Axis(1, 0)
-    binding = Bf16CheckpointProjections(Placement(one, one, one, one, one, one, "trainer", 8, "fp32"), 8, 128)
+    binding = Bf16CheckpointProjections(Placement(one, one, one, one, one, one, "trainer", 8, "fp32"), 8, target_batch)
     install_projection_gemm()
     torch.manual_seed(980)
     trainable = [seams.MlpWeights(*(seams.ProjWeight(p.master.detach().clone().requires_grad_(), name=p.name)
                                   for p in (e.gate, e.up, e.down))) for e in experts]
     w = seams.MoeWeights(torch.zeros((4, 4096), device="cuda", dtype=torch.bfloat16),
                          torch.zeros(4, device="cuda"), trainable, 2)
-    ref = Bf16CheckpointProjections(None, 8, 128)
+    ref = Bf16CheckpointProjections(None, 8, target_batch)
     ref.grouped = False
     repeats = {"small": 1, "production": 24, "dominant": 192}[profile]
+    if target_batch != 128:
+        repeats += 3
     selected = []
     project = grouped_bf16.dominant_training_roots
 
@@ -372,7 +377,7 @@ def test_owner_weight_update(experts, profile, monkeypatch):
             assert binding._grouped_for(x, w) == (profile == "production")
             got = call(binding._owned_roots, x, ids, w)
         else:
-            got = call(grouped_bf16.owner_roots, x, ids, w, 128)
+            got = call(grouped_bf16.owner_roots, x, ids, w, target_batch)
         grads = call(torch.autograd.grad, got, (x, *weights), dy, allow_unused=True)
         assert torch.equal(got.view(torch.int32), want.view(torch.int32))
         for actual, reference in zip(grads, expected):

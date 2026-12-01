@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 
 import torch
@@ -19,7 +20,7 @@ def grouped_leaves(width, k, paired, target_batch):
     return leaves if leaves in (1, 2, 4) and k % (64 * leaves) == 0 else None
 
 
-_QUALIFIED = {(True, 2048, 4096, 2), (False, 4096, 2048, 1)}
+_QUALIFIED = {(True, 2048, 4096, 1), (True, 2048, 4096, 2), (False, 4096, 2048, 1)}
 
 
 def actor_workload(rows, experts):
@@ -32,8 +33,11 @@ def dominant_owner(rows, experts, peak):
             peak * 4 >= 3 * rows)
 
 
+@lru_cache(maxsize=256)
 def measured_actor_projection(capability, width, k, paired, leaves, target_batch):
-    return capability == (10, 0) and target_batch == 128 and (paired, width, k, leaves) in _QUALIFIED
+    """Select by the actual matrix and reduction tree. Multiple deployment declarations may produce that tree."""
+    return (capability == (10, 0) and (paired, width, k, leaves) in _QUALIFIED
+            and grouped_leaves(width, k, paired, target_batch) == leaves)
 
 
 def actor_gradient_plan(capability, *, width, k, paired, leaves, rows, experts, target_batch, peak=0):
@@ -48,7 +52,7 @@ def actor_gradient_plan(capability, *, width, k, paired, leaves, rows, experts, 
 
 def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts, peak=0):
     """Sparse BF16 projections qualified with the declared logical K leaves on SM100."""
-    if capability != (10, 0) or target_batch != 128 or routes <= 0 or (paired, width, k, leaves) not in _QUALIFIED:
+    if routes <= 0 or not measured_actor_projection(capability, width, k, paired, leaves, target_batch):
         return 0
     if routes <= 8 * experts:
         return 32

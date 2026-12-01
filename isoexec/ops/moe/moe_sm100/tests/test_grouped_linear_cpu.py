@@ -47,6 +47,6 @@ def test_dominant_training_geometry(rows, eks, peak, expected):
     if expected:
         assert actor_gradient_plan((10,0),**shape,rows=rows,experts=eks,target_batch=128,peak=peak) == (True,True)
         assert token_tile_for((10,0),**shape,routes=rows,experts=eks,target_batch=128,peak=peak) == 128
-        for cap, nominal, leaves in (((9,0),128,2),((10,0),64,2),((10,0),128,1)):
+        for cap, nominal, leaves in (((9,0),128,2),((10,0),743,2),((10,0),128,1)):
             assert actor_gradient_plan(cap,**{**shape,"leaves":leaves},rows=rows,experts=eks,
                                        target_batch=nominal,peak=peak) == (False,False)
