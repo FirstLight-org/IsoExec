@@ -293,6 +293,29 @@ def run(args, cfg, device):
         run_components(args, cfg, native, iso, weights, info, measure, bindings)
         return
 
+    persistent = None
+    if args.post_down_mega:
+        if ep.size != 1 or info["checkpoint_dtype"] != "bf16" or args.control_overlap:
+            raise ValueError("the post-down MegaMoE comparison requires one rank and a direct BF16 checkpoint")
+        from isoexec.models.glm5_3_flash import seams
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega
+        from isoexec.ops.moe.shared.packing import packed_slices
+
+        intermediate, hidden = weights.experts[0].gate.master.shape
+        banks = len(weights.experts)
+        gu = packed_slices([p.master for e in weights.experts for p in (e.gate, e.up)],
+                           (banks, 2 * intermediate, hidden))
+        down = packed_slices([e.down.master for e in weights.experts], (banks, hidden, intermediate))
+        workspace = mega.Workspace.prepare(None, device, weights.count, weights.top_k, hidden, intermediate,
+                                           rows_per_rank=max(*args.decode, *args.prefill, 1))
+        schedule = mega.ExpertSchedule.post_down(hidden, intermediate, iso.target_batch)
+        info["post_down_mega"] = dict(gate_leaves=schedule.gate_segments, down_leaves=1,
+                                      rows_per_rank=workspace.cap)
+
+        def persistent(x):
+            ids, scores = seams.route(x, weights)
+            return mega.experts(workspace, x, ids, scores, gu, down, limit=10., schedule=schedule)
+
     def run_shape(phase, tokens):
         # Keep graph objects scoped to a single shape. Releasing an old graph within the next
         # capture invalidates the recording, including when a local name is rebound by a with statement.
@@ -307,6 +330,8 @@ def run(args, cfg, device):
         def ours():
             if bindings is not None:
                 bindings.isoexec()
+            if persistent is not None:
+                return persistent(x)
             return iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=phase == "decode")
         def theirs():
             if bindings is not None:
@@ -389,7 +414,7 @@ def run(args, cfg, device):
                                      (native_out.view(torch.int16) != native_ref.view(torch.int16)).sum(),
                                      (~torch.isfinite(iso_out) | ~torch.isfinite(native_out)).sum()))
                 dist.all_reduce(error, op=dist.ReduceOp.MAX)
-                if error[0].item() or error[2].item():
+                if error[0].item() or error[2].item() or (persistent is not None and error[1].item()):
                     raise RuntimeError(f"schedule or finiteness check failed: {error.tolist()}")
                 rel = (iso_out.float() - native_out.float()).norm() / native_out.float().norm().clamp_min(1e-20)
                 dist.all_reduce(rel, op=dist.ReduceOp.MAX)
@@ -465,6 +490,8 @@ def main():
     parser.add_argument("--replays", type=int, default=5)
     parser.add_argument("--control-overlap", help="interleave a second IsoExec mode using the same weights and inputs")
     parser.add_argument("--capture-prefill", action="store_true", help="also time and verify a capturable prefill arm")
+    parser.add_argument("--post-down-mega", action="store_true",
+                        help="compare the persistent BF16 post-down schedule with stock on one owner")
     parser.add_argument("--ffn-components", action="store_true",
                         help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
     parser.add_argument("--ffn-ablation", nargs=4, type=Path, metavar=("OLD_TREE", "OLD_SO", "SEPARATE_TREE", "SEPARATE_SO"),
