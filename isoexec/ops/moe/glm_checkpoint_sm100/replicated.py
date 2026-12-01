@@ -71,28 +71,53 @@ def _return_indices(Rows, Home, first, count, n, span, BLOCK: tl.constexpr):
     tl.store(Home + i, original // n * span + i, mask=i < count)
 
 
-def nccl_combine(roots, dest, rows, scores, group, world, rank, *, glue="native"):
+def _ragged_return(roots, dest, rows, world, rank, group, per_home, first, stop):
+    """Send exactly one FP32 root per active route across the group. One host read sizes the eager NCCL splits."""
+    n, slots = dest.numel(), rows.shape[1]
+    owner = rows.flatten().long() // n
+    slot = torch.arange(n, device=rows.device)
+    home = slot // (per_home * slots)
+    counts = torch.zeros(world * world, device=rows.device, dtype=torch.int32)
+    counts.scatter_add_(0, owner * world + home, torch.ones_like(slot, dtype=torch.int32))
+    matrix = counts.view(world, world)
+    send_splits, recv_splits = torch.stack((matrix[rank], matrix[:, rank])).tolist()
+    # Packing in original slot order already groups sends by token home. The receiver gets owner-major rows.
+    send_order = torch.argsort((dest < 0).int(), stable=True)[:sum(send_splits)]
+    send = roots.index_select(0, dest.index_select(0, send_order))
+    received = roots.new_empty((sum(recv_splits), roots.shape[1]))
+    dist.all_to_all_single(received, send, recv_splits, send_splits, group=group)
+    home_owners = owner[first * slots:stop * slots]
+    receive_order = torch.argsort(home_owners, stable=True)
+    home_rows = torch.empty_like(receive_order, dtype=torch.int32)
+    home_rows.scatter_(0, receive_order, torch.arange(receive_order.numel(), dtype=torch.int32, device=rows.device))
+    return received, home_rows.view(stop - first, slots)
+
+
+def nccl_combine(roots, dest, rows, scores, group, world, rank, *, glue="native", ragged=False):
     """On any topology transfer FP32 roots to contiguous token homes, then replicate completed BF16 rows."""
     tokens, slots = rows.shape
     width = roots.shape[1]
     n = dest.numel()
-    if tokens < world:
+    if tokens < world and not ragged:
         # One root table is smaller than the fully padded peer exchange of sub-world batches.
         wire = pack_roots(roots, dest)
         table = wire.new_empty((world * n, width))
         dist.all_gather_into_tensor(table, wire, group=group)
         return single.combine(table, rows, scores, width, glue=glue)
     per_home = triton.cdiv(tokens, world)
-    span = per_home * slots
-    send = roots.new_empty((world * span, width))
-    pack_roots(roots, dest, out=send)
-    received = torch.empty_like(send)
-    dist.all_to_all_single(received, send, group=group)
     first = min(rank * per_home, tokens)
     stop = min(first + per_home, tokens)
-    home = rows.new_empty((stop - first, slots))
-    if home.numel():
-        _return_indices[(triton.cdiv(home.numel(), 256),)](rows, home, first * slots, home.numel(), n, span, 256)
+    if ragged:
+        received, home = _ragged_return(roots, dest, rows, world, rank, group, per_home, first, stop)
+    else:
+        span = per_home * slots
+        send = roots.new_empty((world * span, width))
+        pack_roots(roots, dest, out=send)
+        received = torch.empty_like(send)
+        dist.all_to_all_single(received, send, group=group)
+        home = rows.new_empty((stop - first, slots))
+        if home.numel():
+            _return_indices[(triton.cdiv(home.numel(), 256),)](rows, home, first * slots, home.numel(), n, span, 256)
     values = single.combine(received, home, scores[first:stop], width, glue=glue)
     if values.shape[0] < per_home:
         values = torch.nn.functional.pad(values, (0, 0, 0, per_home - values.shape[0]))
@@ -101,7 +126,7 @@ def nccl_combine(roots, dest, rows, scores, group, world, rank, *, glue="native"
     return out[:tokens]
 
 
-def forward_routed(x, ids, scores, packed, ep=None, *, use_peers=True, direct=False):
+def forward_routed(x, ids, scores, packed, ep=None, *, use_peers=True, direct=False, prefill=False):
     if ep is None:
         roots, dest, _ = compact.experts(x, ids, packed, ids, ids, 0, 1)
         return single.combine(roots, dest.view(x.shape[0], -1), scores, x.shape[1])
@@ -123,4 +148,8 @@ def forward_routed(x, ids, scores, packed, ep=None, *, use_peers=True, direct=Fa
         pack_roots(roots, dest, out=buf[:dest.numel()])
         handle.barrier(channel=1)
         return peer_combine(ptrs, rows, scores, x.shape[1])
-    return nccl_combine(roots, dest, rows, scores, ep.comm.group, ep.size, ep.rank)
+    ragged = False
+    if prefill and not torch.cuda.is_current_stream_capturing():
+        from isoexec.ops.collectives.node_local import one_host
+        ragged = not one_host(ep.comm.group)
+    return nccl_combine(roots, dest, rows, scores, ep.comm.group, ep.size, ep.rank, ragged=ragged)

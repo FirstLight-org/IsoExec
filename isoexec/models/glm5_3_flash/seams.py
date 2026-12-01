@@ -942,7 +942,7 @@ class Fp8CheckpointProjections:
                         and parallel.colocated_tp_ep(tp, ep)):
                     ids, scores = route(x, w)
                     return replicated.forward_routed(x, ids, scores, packed, ep, use_peers=mode != "replicated_nccl",
-                                                     direct=mode == "replicated_direct")
+                                                     direct=mode == "replicated_direct", prefill=not decode)
             home, finish = parallel.engine_home(x, tp)
             return finish((self._ep_decode if decode else self._ep_forward)(home, w, packed, plan, ep))
         _require_masters(tensors, "a forward with autograd (ep_moe_train needs the expert masters)")

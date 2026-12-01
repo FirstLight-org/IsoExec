@@ -29,11 +29,13 @@ def main():
             roots[dest[dest >= 0].long()] = canonical[dest >= 0]
             full_rows = torch.arange(dest.numel(), dtype=torch.int32).reshape(tokens, k + 1)
             ref = ue8m0.combine(canonical, full_rows, scores, width, glue="triton")
-            got = replicated.nccl_combine(roots, dest, rows, scores, dist.group.WORLD, world, rank, glue="triton")
-            assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), (tokens, rank, skew)
+            for ragged in (False, True):
+                got = replicated.nccl_combine(roots, dest, rows, scores, dist.group.WORLD, world, rank,
+                                              glue="triton", ragged=ragged)
+                assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), (tokens, rank, skew, ragged)
     dist.destroy_process_group()
     if rank == 0:
-        print(f"{world} real Gloo ranks passed 14 ordered FP32-return cases")
+        print(f"{world} real Gloo ranks passed 28 ordered fixed/ragged FP32-return cases")
 
 
 if __name__ == "__main__":

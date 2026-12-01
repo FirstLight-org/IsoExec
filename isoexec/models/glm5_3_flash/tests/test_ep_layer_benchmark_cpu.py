@@ -1,0 +1,57 @@
+"""The per-shape benchmark releases graph owners outside the next capture."""
+from collections import Counter
+from contextlib import contextmanager, nullcontext
+import gc
+from types import SimpleNamespace
+
+import torch
+
+from scripts import bench_glm_flash_ep_layer as bench
+
+
+def test_two_prefill_captures_release_previous_graphs_outside_capture(monkeypatch):
+    recording = []
+    destroyed = []
+
+    class Graph:
+        def replay(self):
+            pass
+
+        def __del__(self):
+            destroyed.append(bool(recording))
+
+    @contextmanager
+    def record(graph, **kw):
+        recording.append(True)
+        try:
+            yield graph
+        finally:
+            recording.pop()
+
+    monkeypatch.setenv("ISOEXEC_GLM53_EP_OVERLAP", "replicated_decode")
+    group = SimpleNamespace(device_group=None)
+    monkeypatch.setattr(bench, "get_tp_group", lambda: group)
+    monkeypatch.setattr(bench, "get_ep_group", lambda: group)
+    monkeypatch.setattr(bench.parallel, "DistTp", lambda _: SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(bench, "DistComm", lambda _: SimpleNamespace(group=None))
+    monkeypatch.setattr(bench.parallel.EpGroup, "of", lambda _, comm: SimpleNamespace(size=1, comm=comm))
+    monkeypatch.setattr(bench.dist, "all_gather_object", lambda out, obj, group: out.__setitem__(0, obj))
+    monkeypatch.setattr(bench.dist, "all_reduce", lambda *args, **kw: None)
+    monkeypatch.setattr(bench.torch.cuda, "get_device_properties", lambda _: SimpleNamespace(uuid="host-test"))
+    monkeypatch.setattr(bench.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(bench.torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(bench.torch.cuda, "graph", record)
+    monkeypatch.setattr(bench.graphs, "capture", lambda: record(Graph()))
+    monkeypatch.setattr(bench, "autotune", lambda **kw: nullcontext())
+    monkeypatch.setattr(bench, "set_forward_context", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(bench, "graph_capture", lambda _: nullcontext(SimpleNamespace(stream=None)))
+    monkeypatch.setattr(bench, "measure", lambda *args: ({}, {}, [True]))
+    weights = SimpleNamespace(router=torch.zeros((1, 4)), top_k=8)
+    monkeypatch.setattr(bench, "load_layer", lambda *args: (lambda x: x, SimpleNamespace(moe=lambda x, *a, **kw: x),
+                                                           weights, {}))
+    cfg = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(n_routed_experts=1)))
+    args = SimpleNamespace(checkpoint=None, layer=3, decode=[1, 2], prefill=[46, 58, 91], rounds=1,
+                           replays=1, capture_prefill=True, control_overlap="serial", profile=False, observed={})
+    bench.run(args, cfg, torch.device("cpu"))
+    gc.collect()
+    assert Counter(destroyed) == {False: 12}
