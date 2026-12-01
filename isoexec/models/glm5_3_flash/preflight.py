@@ -12,9 +12,10 @@ store: no JIT on the cluster), IDENTITY (the digest of the SHARED part: one valu
 ``--expect-identity`` compares it with another process's), MEMORY per side (this GPU's weights + caches against its
 free memory). With ``--ranks`` (under torchrun / the launcher, one process per rank of ONE node's cards or of the
 whole trainer world): LAYOUT per side (the ranks the side's placement needs; its TP groups inside one host;
-``node_local`` symmetric-memory admission per TP group; the EP group), NCCL (group creation within
-``rendezvous_timeout_s``; a byte-exact echo over the all-to-all path of the world, a K-shard merge and a rank-ordered
-sum over each side's TP group through the transports the layers use) and the identity digest agreed by all ranks.
+equal host occupancy, distinct physical GPU UUIDs, observed TP and EP membership), NCCL (group creation within
+``rendezvous_timeout_s``, addressed byte echoes on the whole world and each actual EP process group, TP gather,
+K-shard merge and rank-ordered sum), and the identity digest agreed by all ranks. Rank zero logs the topology
+and echo results as JSON, optionally also writing them to ``--rank-receipt FILE``.
 Exit code 0 only if every check passed; the last line is ``PREFLIGHT OK <digest>`` or ``PREFLIGHT FAILED <codes>``.
 """
 
@@ -25,7 +26,7 @@ import json
 import os
 import struct
 import sys
-import time
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
@@ -589,102 +590,185 @@ def side_layout(dep, side: str, world: int):
     return need, tp_groups, ep_groups
 
 
-def check_ranks(rep, dep, digest: str, sides=("engine", "trainer")):
-    """Collective part (one process per rank)."""
+def check_placement(dep, side, rows):
+    """Admit observed world ranks and physical devices before starting NCCL traffic."""
+    world = len(rows)
+    need, tp_groups, ep_groups = side_layout(dep, side, world)
+    host_count = dep.nodes if side == "trainer" else dep.engine_hosts
+    occupancy = Counter(r["host"] for r in rows)
+    if [r["rank"] for r in rows] != list(range(need)) or len(occupancy) != host_count:
+        raise gcfg.GlmConfigError("LAYOUT_RANKS", f"{side} needs {need} ordered ranks on {host_count} hosts, "
+                                  f"observed {[r['rank'] for r in rows]} on {dict(occupancy)}")
+    expected = need // host_count
+    if set(occupancy.values()) != {expected}:
+        raise gcfg.GlmConfigError("LAYOUT_HOST_OCCUPANCY", f"{side} needs {expected} ranks per host, got {dict(occupancy)}")
+    uuids = Counter(r["gpu_uuid"] for r in rows)
+    if any(r["gpu_uuid"] in (None, "", "?", "None") or r["cuda_ordinal"] < 0 for r in rows):
+        raise gcfg.GlmConfigError("LAYOUT_GPU_UUID", f"{side} has ranks without an observed CUDA device UUID")
+    duplicate = {u: [r["rank"] for r in rows if r["gpu_uuid"] == u] for u, n in uuids.items() if n > 1}
+    if duplicate:
+        raise gcfg.GlmConfigError("LAYOUT_DUPLICATE_GPU", f"{side} assigns the same physical GPU to ranks {duplicate}")
+    for members in tp_groups:
+        hosts = {rows[i]["host"] for i in members}
+        if len(hosts) > 1:
+            raise gcfg.GlmConfigError("LAYOUT_TP_SPANS_HOSTS", f"{side} TP group {members} spans {sorted(hosts)}")
+    return tp_groups, ep_groups or [[r] for r in range(world)]
+
+
+def check_memberships(rows, tp_groups, ep_groups):
+    for field, groups in (("tp_members", tp_groups), ("ep_members", ep_groups)):
+        for members in groups:
+            for rank in members:
+                if rows[rank][field] != members:
+                    raise gcfg.GlmConfigError("LAYOUT_GROUP_MEMBERS", f"rank {rank} observed {field} "
+                                              f"{rows[rank][field]}, expected {members}")
+
+
+def addressed_echo(group, members, rank, device):
+    """4096 bytes per directed pair. Verify both the addressed receive and the return at the sender."""
+    import torch
+    import torch.distributed as dist
+
+    peers = torch.tensor(members, dtype=torch.int64, device=device)
+    positions = torch.arange(510, dtype=torch.int64, device=device)
+    def messages(src, dst):
+        payload = positions + src[:, None] * 104729 + dst[:, None] * 8191
+        return torch.cat((src[:, None], dst[:, None], payload), dim=1).contiguous().view(torch.uint8)
+    me = torch.full_like(peers, rank)
+    sent, expected = messages(me, peers), messages(peers, me)
+    if len(members) == 1:
+        return {"received_bad": 0, "returned_bad": 0}
+    received, returned = torch.empty_like(sent), torch.empty_like(sent)
+    dist.all_to_all_single(received, sent, group=group)
+    dist.all_to_all_single(returned, received, group=group)
+    return {"received_bad": int((received != expected).any(dim=1).sum().item()),
+            "returned_bad": int((returned != sent).any(dim=1).sum().item())}
+
+
+def echo_receipt(members, rows, results):
+    hosts = [rows[r]["host"] for r in members]
+    return {"members": members, "hosts": sorted(set(hosts)), "bytes_per_peer": 4096,
+            "directed_pairs": len(members) ** 2,
+            "cross_host_directed_pairs": sum(a != b for a in hosts for b in hosts),
+            "received_bad": sum(results[r]["received_bad"] for r in members),
+            "returned_bad": sum(results[r]["returned_bad"] for r in members)}
+
+
+def check_ranks(rep, dep, digest: str, sides=("engine", "trainer"), receipt_path=None):
+    """Audit the process groups created by this torchrun preflight, separately for each requested side."""
     import torch
     import torch.distributed as dist
 
     from isoexec.ops.collectives import node_local
-
     from . import parallel
 
-    t0 = time.time()
+    timeout = timedelta(seconds=dep.rendezvous_timeout_s)
     try:
         if not dist.is_initialized():
-            dist.init_process_group("nccl", timeout=timedelta(seconds=dep.rendezvous_timeout_s))
-    except Exception as exc:  # noqa: BLE001 -- named refusal instead of a hang
-        rep.fail("NCCL_RENDEZVOUS", f"no world group within {dep.rendezvous_timeout_s} s: {exc}")
-        return
-    world, rank = dist.get_world_size(), dist.get_rank()
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)) % max(torch.cuda.device_count(), 1))
-    rows = [None] * world
-    try:
-        dist.all_gather_object(rows, (node_local.host_identity(), *node_local.device_identity(), digest))
-    except Exception as exc:  # noqa: BLE001 -- e.g. two ranks on one physical GPU: NCCL refuses the communicator
-        rep.fail("NCCL_GROUP", f"the world communicator of {world} ranks could not be created: {str(exc).splitlines()[0]}")
-        return
-    hosts = sorted({r[0] for r in rows})
-    if rank == 0:
-        if len({r[-1] for r in rows}) != 1:
-            rep.fail("IDENTITY_RANKS", f"program identity differs across ranks: {sorted({r[-1] for r in rows})}")
-        else:
-            rep.ok("IDENTITY_RANKS", f"{world} ranks agree on {digest}")
-    for side in sides:
-        place = dep.side(side)
-        need, tp_groups, ep_groups = side_layout(dep, side, world)
-        hosts_needed = dep.nodes if side == "trainer" else dep.engine_hosts
-        if world != need or len(hosts) != hosts_needed:
-            if rank == 0:
-                rep.fail("LAYOUT_RANKS", f"{side}: {world} ranks on {len(hosts)} hosts; its placement (tp {place.tp}, "
-                                         f"ep {place.ep}, dp {place.dp}) needs {need} on {hosts_needed}")
-            continue
-        if rank == 0:
-            rep.ok("LAYOUT", f"{side}: {world} ranks on {len(hosts)} hosts in {time.time() - t0:.1f} s; TP groups "
-                             f"{tp_groups[:2]}{'...' if len(tp_groups) > 2 else ''}, EP groups "
-                             f"{ep_groups[:1]}{'...' if len(ep_groups) > 1 else ''}")
-        spans = [g for g in tp_groups if len({rows[r][0] for r in g}) != 1]
-        if spans:
-            if rank == 0:
-                rep.fail("LAYOUT_TP_SPANS_HOSTS", f"{side}: TP group {spans[0]} spans hosts")
-            continue
-        # every rank creates every group of the side in the same order (dist.new_group is collective over the world)
-        groups = [dist.new_group(g) if len(g) < world else dist.group.WORLD for g in tp_groups] if place.tp > 1 else []
-        mine = next((i for i, g in enumerate(tp_groups) if rank in g), None) if place.tp > 1 else None
-        if mine is not None:
-            group = groups[mine]
-            verdict = node_local.symmetric_admission(group)
-            if rank == tp_groups[mine][0]:
-                rep.ok("NODE_LOCAL_TP", f"{side}: TP group {tp_groups[mine]}: {verdict}")
-            # the layers' own TP transport over NCCL: K-shard roots merged in rank order, a rank-ordered sum
-            tp = parallel.DistTp(group)
-            root = torch.full((4, 8), float(tp.rank + 1), device="cuda")
-            merged, summed = tp.merge(root), tp.sum(root.bfloat16())
-            want = float(sum(range(1, tp.size + 1)))
-            good = bool((merged == want).all()) and bool((summed.float() == want).all()) and \
-                [int(p[0, 0]) for p in tp.gather(root)] == list(range(1, tp.size + 1))
-            flags = [None] * tp.size
-            dist.all_gather_object(flags, good, group=group)
-            if rank == tp_groups[mine][0]:
-                (rep.ok if all(flags) else rep.fail)("NCCL_TP_TRANSPORT" if all(flags) else "NCCL_TP_TRANSPORT_BAD",
-                                                     f"{side}: gather / merge / ordered sum over TP group "
-                                                     f"{tp_groups[mine]} (tp {tp.size})")
-        if rank == 0 and place.ep > 1:
-            if any(len({rows[r][0] for r in g}) > 1 for g in ep_groups):
-                rep.ok("NODE_LOCAL_EP", f"{side}: the EP group spans hosts: symmetric memory refused by admission, NCCL "
-                                        f"bytes only")
-            else:
-                rep.ok("NODE_LOCAL_EP", f"{side}: the EP group is on one host; the NCCL realization is the one checked "
-                                        f"below")
-    # EP all-to-all: byte-exact echo. Rank i sends a distinct 4 KiB pattern to every peer and gets it back.
-    g = torch.Generator().manual_seed(1000 + rank)
-    send = [torch.randint(0, 256, (4096,), generator=g, dtype=torch.uint8).cuda() for _ in range(world)]
-    got = [torch.empty(4096, dtype=torch.uint8, device="cuda") for _ in range(world)]
-    back = [torch.empty(4096, dtype=torch.uint8, device="cuda") for _ in range(world)]
-    try:
-        dist.all_to_all(got, send)
-        dist.all_to_all(back, got)
-        torch.cuda.synchronize()
+            dist.init_process_group("nccl", timeout=timeout)
+        world, rank = dist.get_world_size(), dist.get_rank()
+        # Gloo metadata can diagnose duplicate physical GPUs before NCCL attempts to open a communicator.
+        metadata = dist.new_group(backend="gloo", timeout=timeout)
+        def gather(value):
+            values = [None] * world
+            dist.all_gather_object(values, value, group=metadata)
+            return values
+        uuid, ordinal = node_local.device_identity()
+        rows = gather({"rank": rank, "host": node_local.host_identity(), "gpu_uuid": uuid,
+                       "cuda_ordinal": ordinal, "program_digest": digest})
     except Exception as exc:  # noqa: BLE001
-        rep.fail("NCCL_ALL_TO_ALL", str(exc))
+        rep.fail("NCCL_RENDEZVOUS", f"world and metadata groups within {dep.rendezvous_timeout_s} s: {exc}")
         return
-    bad = sum(int(not torch.equal(a, b)) for a, b in zip(send, back))
-    flags = [None] * world
-    dist.all_gather_object(flags, bad)
+    if len({r["program_digest"] for r in rows}) != 1:
+        rep.fail("IDENTITY_RANKS", f"program identity differs across ranks: {[r['program_digest'] for r in rows]}")
+        return
     if rank == 0:
-        if sum(flags):
-            rep.fail("NCCL_ECHO", f"{sum(flags)} of {world * world} echoed buffers differ")
-        else:
-            rep.ok("NCCL_ECHO", f"{world * world} buffers of 4096 bytes echoed byte-exact over all-to-all")
+        rep.ok("IDENTITY_RANKS", f"{world} ranks agree on {digest}")
+    backend = str(dist.get_backend())
+    device = "cuda" if backend == "nccl" else "cpu"
+    world_members = list(range(world))
+    groups = {tuple(world_members): dist.group.WORLD}
+    receipts = {}
+    world_echo = None
+    for side in sides:
+        receipt = {"source": "torchrun_preflight", "deployment": dep.name, "side": side, "world_size": world,
+                   "program_digest": digest, "backend": backend, "ranks": rows}
+        receipts[side] = receipt
+        try:
+            tp_groups, ep_groups = check_placement(dep, side, rows)
+            for members in tp_groups + ep_groups:
+                key = tuple(members)
+                if len(members) > 1 and key not in groups:
+                    groups[key] = dist.new_group(members, backend=backend, timeout=timeout)
+            tp_members = next(g for g in tp_groups if rank in g)
+            ep_members = next(g for g in ep_groups if rank in g)
+            def observed(members):
+                return [rank] if len(members) == 1 else dist.get_process_group_ranks(groups[tuple(members)])
+            memberships = gather((observed(tp_members), observed(ep_members)))
+            placed = [dict(row, tp_members=t, ep_members=e) for row, (t, e) in zip(rows, memberships)]
+            receipt["ranks"] = placed
+            check_memberships(placed, tp_groups, ep_groups)
+            if rank == 0:
+                rep.ok("LAYOUT", f"{side} uses {world} distinct GPU UUIDs on {len(set(r['host'] for r in rows))} hosts")
+            if len(tp_members) > 1:
+                group = groups[tuple(tp_members)]
+                admission = node_local.symmetric_admission(group)
+                if rank == tp_members[0]:
+                    rep.ok("NODE_LOCAL_TP", f"{side} TP group {tp_members}: {admission}")
+                tp = parallel.DistTp(group)
+                root = torch.full((4, 8), float(tp.rank + 1), device=device)
+                merged, summed, parts = tp.merge(root), tp.sum(root.bfloat16()), tp.gather(root)
+                want = float(sum(range(1, tp.size + 1)))
+                good = bool((merged == want).all()) and bool((summed.float() == want).all()) and \
+                    [int(p[0, 0]) for p in parts] == list(range(1, tp.size + 1))
+                checks = gather(good)
+                if not all(checks):
+                    raise gcfg.GlmConfigError("NCCL_TP_TRANSPORT_BAD", f"{side} TP failure at ranks "
+                                              f"{[i for i, ok in enumerate(checks) if not ok]}")
+                if rank == 0:
+                    rep.ok("NCCL_TP_TRANSPORT", f"{side} gather, merge and sum passed on each of {len(tp_groups)} TP groups")
+            # Preserve the whole-world probe, and reuse it only when EP really uses that same process group.
+            if world_echo is None:
+                results = gather(addressed_echo(dist.group.WORLD, world_members, rank, device))
+                world_echo = echo_receipt(world_members, placed, results)
+            receipt["world_echo"] = world_echo
+            if world_echo["received_bad"] or world_echo["returned_bad"]:
+                raise gcfg.GlmConfigError("NCCL_ECHO", str(world_echo))
+            if rank == 0:
+                rep.ok("NCCL_ECHO", f"{world ** 2} addressed and returned world messages")
+            if ep_groups == [world_members]:
+                echoes = [world_echo]
+            elif len(ep_members) == 1:
+                echoes = []
+            else:
+                results = gather(addressed_echo(groups[tuple(ep_members)], ep_members, rank, device))
+                echoes = [echo_receipt(members, placed, results) for members in ep_groups]
+            receipt["ep_echo_groups"] = echoes
+            if len(ep_members) > 1:
+                admission = node_local.symmetric_admission(groups[tuple(ep_members)])
+                admissions = gather({"admitted": admission.symmetric, "reason": admission.reason})
+                for echo in echoes:
+                    echo["symmetric_memory"] = admissions[echo["members"][0]]
+                if rank == 0:
+                    rep.ok("NODE_LOCAL_EP", f"{side} EP symmetric-memory decisions: "
+                           f"{[e['symmetric_memory']['reason'] for e in echoes]}")
+            if any(e["received_bad"] or e["returned_bad"] for e in echoes):
+                raise gcfg.GlmConfigError("NCCL_EP_ECHO", f"{side} failed an addressed EP echo: {echoes}")
+            if rank == 0:
+                rep.ok("NCCL_EP_ECHO", f"{side}: {len(echoes)} communicating EP groups, "
+                       f"{sum(e['cross_host_directed_pairs'] for e in echoes)} cross-host directed pairs")
+            receipt["passed"] = True
+        except (gcfg.GlmConfigError, RuntimeError) as exc:
+            code = exc.code if isinstance(exc, gcfg.GlmConfigError) else "NCCL_GROUP"
+            rep.fail(code, str(exc))
+            receipt.update(passed=False, error=code, detail=str(exc))
+        if rank == 0:
+            print("[GLM53-RANK-MAP] " + json.dumps(receipt, sort_keys=True), flush=True)
+    if receipt_path is not None and rank == 0:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = receipt_path.with_name(f".{receipt_path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(receipts, indent=2) + "\n")
+        temporary.replace(receipt_path)
 
 
 def main(argv=None) -> int:
@@ -695,12 +779,20 @@ def main(argv=None) -> int:
     ap.add_argument("--expect-identity", default=None, help="the other role's digest (trainer vs engine)")
     ap.add_argument("--max-cached-tokens", type=int, default=1 << 20, help="tokens of KV cache planned per GPU")
     ap.add_argument("--ranks", action="store_true", help="collective checks (one process per rank)")
+    ap.add_argument("--rank-receipt", type=Path, help="write rank-zero JSON topology and echo results with --ranks")
     ap.add_argument("--side", choices=("engine", "trainer", "both"), default="both",
                     help="whose placement this process checks (the declaration has one per side)")
     ap.add_argument("--skip", default="", help="comma-separated: prebuilt, memory")
     ap.add_argument("--only", action="store_true", help="refuse unless this process forbids compilation "
                     "(ISOEXEC_PREBUILT_ONLY=1 with ISOEXEC_PREBUILT_DIR = --prebuilt)")
     args = ap.parse_args(argv)
+    if args.rank_receipt is not None and not args.ranks:
+        ap.error("--rank-receipt requires --ranks")
+    if args.ranks:
+        import torch
+        if torch.cuda.is_available():
+            # Set the process GPU before any single-rank memory or prebuilt probe.
+            torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)) % torch.cuda.device_count())
     rank = int(os.environ.get("RANK", 0))
     rep = Report(rank)
     skip = set(filter(None, args.skip.split(",")))
@@ -760,7 +852,7 @@ def main(argv=None) -> int:
                 check_memory(rep, geom, dep, rep.inventories[side], args.max_cached_tokens, side,
                              graphs=graph_bytes if side == "engine" else 0)
     if args.ranks and geom is not None:
-        check_ranks(rep, dep, digest, sides)
+        check_ranks(rep, dep, digest, sides, args.rank_receipt)
     if rep.failed:
         print(f"PREFLIGHT FAILED {' '.join(rep.failed)}", flush=True)
         return 1
