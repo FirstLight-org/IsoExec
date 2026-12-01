@@ -113,7 +113,7 @@ def abs_forward(q, latent, weight, lists, *, max_members=None, member_lengths=No
     return out, q_abs, o_lat, lse
 
 
-def abs_backward(q, latent, weight, lists, q_abs, o_lat, lse, dout):
+def abs_backward(q, latent, weight, lists, q_abs, o_lat, lse, dout, *, causal_sequence_length=None):
     """``(dq, dlatent, dW)`` for a bf16 latent [S, 512]."""
     from isoexec.ops.attention.sparse_sm100.bwd import sparse_attn_bwd
 
@@ -122,7 +122,8 @@ def abs_backward(q, latent, weight, lists, q_abs, o_lat, lse, dout):
     dout = dout.contiguous().to(torch.bfloat16)
     h = q.shape[1]
     d_olat = head_gemm(dout, w, 2 * D_HEAD, D_HEAD, D_LAT, False)                # W_v^T dout
-    dq_abs, dlatent = sparse_attn_bwd(q_abs, latent, lists, o_lat, lse, d_olat, SCALE)
+    dq_abs, dlatent = sparse_attn_bwd(q_abs, latent, lists, o_lat, lse, d_olat, SCALE,
+                                      causal_sequence_length=causal_sequence_length)
     dq = head_gemm(dq_abs, w, 2 * D_HEAD, 0, D_HEAD, True)                       # W_k dq_abs
     dwk = ext.wgrad(q.contiguous(), dq_abs)                                      # [H, 256, 512]
     dwv = ext.wgrad(dout, o_lat)                                                 # [H, 256, 512]
@@ -132,14 +133,15 @@ def abs_backward(q, latent, weight, lists, q_abs, o_lat, lse, dout):
 
 class _AbsAttn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, latent, weight, lists, max_members):
+    def forward(ctx, q, latent, weight, lists, max_members, causal_sequence_length):
+        ctx.causal_sequence_length = causal_sequence_length
         out, q_abs, o_lat, lse = abs_forward(q, latent, weight, lists, max_members=max_members)
         ctx.save_for_backward(q, latent, weight, lists[:, :launch_width(max_members)].contiguous(), q_abs, o_lat, lse)
         return out
 
     @staticmethod
     def backward(ctx, dout):
-        return (*abs_backward(*ctx.saved_tensors, dout), None, None)
+        return (*abs_backward(*ctx.saved_tensors, dout, causal_sequence_length=ctx.causal_sequence_length), None, None, None)
 
 
 class _AbsAttnFp8(torch.autograd.Function):
@@ -148,7 +150,8 @@ class _AbsAttnFp8(torch.autograd.Function):
     quantizer."""
 
     @staticmethod
-    def forward(ctx, q, latent, weight, lists, max_members):
+    def forward(ctx, q, latent, weight, lists, max_members, causal_sequence_length):
+        ctx.causal_sequence_length = causal_sequence_length
         cache = quantize_latent(latent)
         out, q_abs, o_lat, lse = abs_forward(q, cache, weight, lists, max_members=max_members)
         ctx.save_for_backward(q, cache, weight, lists[:, :launch_width(max_members)].contiguous(), q_abs, o_lat, lse)
@@ -158,13 +161,17 @@ class _AbsAttnFp8(torch.autograd.Function):
     def backward(ctx, dout):
         q, cache, weight, lists, q_abs, o_lat, lse = ctx.saved_tensors
         kv_q = dequantize_latent(cache).contiguous()
-        return (*abs_backward(q, kv_q, weight, lists, q_abs, o_lat, lse, dout), None, None)
+        return (*abs_backward(q, kv_q, weight, lists, q_abs, o_lat, lse, dout,
+                              causal_sequence_length=ctx.causal_sequence_length), None, None, None)
 
 
-def glm_abs_attention(q, latent, weight, lists, *, fp8=False, max_members=None):
+def glm_abs_attention(q, latent, weight, lists, *, fp8=False, max_members=None, causal_sequence_length=None):
     """Differentiable ABS rows (the trainer): ``q`` [R, H, 256], ``latent`` bf16 [S, 512], ``lists`` int32 [R, KCAP];
     ``fp8=True``: the latent through the V4.1 fp8 cache, as an fp8 engine stores it."""
-    return (_AbsAttnFp8 if fp8 else _AbsAttn).apply(q, latent, weight, lists, max_members)
+    if causal_sequence_length is not None:
+        if causal_sequence_length <= 0 or q.shape[0] % causal_sequence_length:
+            raise ValueError("causal_sequence_length requires complete equal-length sequences in query order")
+    return (_AbsAttnFp8 if fp8 else _AbsAttn).apply(q, latent, weight, lists, max_members, causal_sequence_length)
 
 
 def glm_abs_decode(q, latent_rows, weight, lists, *, max_members=None, member_lengths=None):

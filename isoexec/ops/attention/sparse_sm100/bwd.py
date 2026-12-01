@@ -47,6 +47,26 @@ def chunk_rows(h: int, K: int, dqk: int, budget_bytes: int = 3 << 30, *, gathere
     return max(1, min(1024, budget_bytes // per_row))
 
 
+def _query_chunks(rows, max_slots, rows_per_chunk, sequence_length):
+    """Yield ordered query spans and their host-known upper bound on selected key slots."""
+    if sequence_length is None or sequence_length < 1024:
+        for start in range(0, rows, rows_per_chunk):
+            yield start, min(rows, start + rows_per_chunk), max_slots
+        return
+    if rows % sequence_length:
+        raise ValueError("causal query rows must hold complete sequences of the supplied length")
+    # Separate the early causal rows, whose trailing slots are known empty without reading device data.
+    # Once the policy capacity is reached, the remaining rows can again use the full chunk budget.
+    for base in range(0, rows, sequence_length):
+        pos = 0
+        while pos < sequence_length:
+            step = min(512, rows_per_chunk) if pos < max_slots else rows_per_chunk
+            end = min(sequence_length, pos + step)
+            slots = min(max_slots, max(128, (end + 63) // 64 * 64))
+            yield base + pos, base + end, slots
+            pos = end
+
+
 def _bmm_f32(a, b):
     """``aten::bmm.dtype`` (FP32 out) through the dispatcher: a host that rebinds the Python ``torch.bmm``
     (a trainer's batch-invariant install) keeps this backward on the registered provider chain."""
@@ -54,7 +74,7 @@ def _bmm_f32(a, b):
 
 
 def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=None, chunk=None,
-                        recompute_delta=False):
+                        recompute_delta=False, causal_sequence_length=None):
     if recompute_delta and topk_length is not None:
         raise ValueError("sink score-delta requires explicit trailing list pads")
     T, h, dqk = q.shape
@@ -76,10 +96,9 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
     C = chunk or chunk_rows(h, K, dqk, gathered=gathered)
     q = q.contiguous()
     kv = kv.contiguous()
-    for t0 in range(0, T, C):
-        t1 = min(T, t0 + C)
+    for t0, t1, K in _query_chunks(T, K, C, causal_sequence_length):
         c = t1 - t0
-        ic = lists[t0:t1]
+        ic = lists[t0:t1, :K]
         qc = q[t0:t1]
         sd = None
         if gathered:   # the key rows gathered inside the GEMMs (no [c, K, D] copy)

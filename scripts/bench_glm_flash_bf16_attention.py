@@ -481,7 +481,7 @@ def trainer_sparse(args):
                                                   key_positions=pos)
         return torch.einsum("tbhk,hdk->tbhd", latent_out, wv)[:, 0].contiguous()
 
-    return Pair(lambda: ab.glm_abs_attention(q, latent, w, ids, max_members=t), native,
+    return Pair(lambda: ab.glm_abs_attention(q, latent, w, ids, max_members=t, causal_sequence_length=t), native,
                 "megatron.dsa._unfused_absorbed_dsa_fn + native absorption/value-up", (q, latent, w))
 
 

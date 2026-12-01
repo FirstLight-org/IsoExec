@@ -159,7 +159,7 @@ class GlmSparseAttention:
                                         self.w.ape, w_idx.view(b, t, -1), mask, topk=self.g.index_topk,
                                         pool_size=self.g.index_kpool, abs_list_stride=t)
         o = ab.glm_abs_attention(q.contiguous(), parallel.copy(latent, self.tp).contiguous(), self._weight(),
-                                 lists.view(b * t, -1), fp8=self.fp8, max_members=t)
+                                 lists.view(b * t, -1), fp8=self.fp8, max_members=t, causal_sequence_length=t)
         return self._out(o).view(b, t, -1) if project_out else o.view(b, t, -1, self.g.v_head_dim)
 
     # ------------------------------------------------------------------ engine
