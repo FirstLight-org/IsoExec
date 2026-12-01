@@ -202,7 +202,7 @@ def test_partial_gradient_sums_complete_the_replicated_attention_tensors_in_rank
 
 def test_expert_tensors_reduce_over_expert_data_parallel_only(debug_model):
     graph, _ = _graph(debug_model, 2, 1, 2)
-    _binding.set_expert_parallel_attributes(graph)
+    _binding.set_expert_parallel_attributes(graph, ep_rank=1)
     marked = {name for name, p in graph.named_parameters() if getattr(p, "allreduce", True) is False}
     assert marked == {name for name, _ in graph.named_parameters() if ".ffn.experts." in name}
     assert all(int(name.split(".experts.")[1].split(".")[0]) >= 128 for name in marked)
