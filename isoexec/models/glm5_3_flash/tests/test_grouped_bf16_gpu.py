@@ -33,6 +33,22 @@ def test_smoke():
         assert (out == 256).all().item()
 
 
+@torch.inference_mode()
+def test_row_kernels_smoke():
+    from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
+
+    x = torch.linspace(-18, 19, 256, device="cuda").bfloat16()[None, :]
+    got = call(swiglu, x)
+    want = call(seams.Bf16MasterProjections._swiglu, *x.chunk(2, dim=1))
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    roots = x.view(4, 64)
+    rows = torch.tensor([[2, 1, 3]], device=x.device, dtype=torch.int32)
+    weights = torch.tensor([[0.7131, 1.132]], device=x.device, dtype=torch.float32)
+    got = call(fold_expert_roots, roots, rows, weights, 64)
+    want = ((0. + roots[2].float() * weights[0, 0]) + roots[1].float() * weights[0, 1] + roots[3].float()).bfloat16()
+    assert torch.equal(got[0].view(torch.int16), want.view(torch.int16))
+
+
 @pytest.fixture(scope="module")
 def experts():
     torch.manual_seed(415)
