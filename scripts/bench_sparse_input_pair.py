@@ -51,9 +51,8 @@ def main():
     for x, stock_graph in zip(inputs, stock, strict=True):
         separate = lambda: (with_policy.linear(x,left), with_policy.linear(x,right))
         graphs = [capture(separate),capture(lambda:pair(x)),stock_graph]
-        for _ in range(2):
-            x.neg_()
-            operand.neg_()
+        for changed in (left.master, x, right.master):
+            changed.neg_()
             for graph, _ in graphs:
                 graph.replay()
             torch.cuda.synchronize()
@@ -81,7 +80,7 @@ def main():
         medians = [statistics.median(v for v,ok in zip(seq,clean) if ok) for seq in samples] if any(clean) else None
         print(json.dumps(dict(m=x.shape[0], widths=widths, groups=with_policy._split(g.hidden,with_policy.region(widths[0])),
                               arm_order=["frozen_separate","paired","stock"],median_us=medians,clean=clean,rounds_us=samples,
-                              words_per_update=x.shape[0]*sum(widths), weight_and_input_updates=2,
+                              words_per_update=x.shape[0]*sum(widths), weight_and_input_updates=3,
                               native_gemm=stock_linear._gemm_impl.__name__,native_batch_invariant=envs.VLLM_BATCH_INVARIANT,
                               uuid=str(torch.cuda.get_device_properties(0).uuid))), flush=True)
 
