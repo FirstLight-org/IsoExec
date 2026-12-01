@@ -132,7 +132,7 @@ class Workspace:
 
     _POOLS: dict = {}
 
-    def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate):
+    def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate, *, fp32_returns=False):
         dg = _dg()
         check_geometry(num_experts, hidden, intermediate)
         self.group, self.device = group, torch.device(device)
@@ -152,7 +152,7 @@ class Workspace:
         self.E, self.top_k, self.hidden, self.intermediate = num_experts, top_k, hidden, intermediate
         with torch.cuda.device(self.device):
             self.buffer = dg.SymmBuffer(group, num_experts, rows_per_rank, top_k, hidden, intermediate,
-                                        num_shared_experts=1, mma_type=MMA_TYPE)
+                                        num_shared_experts=1, mma_type=MMA_TYPE, fp32_returns=fp32_returns)
         self.cap = int(self.buffer.num_max_tokens_per_rank)
         self.compiled: set[tuple[int, ExpertSchedule, float]] = set()
         self.warmed = False
@@ -169,7 +169,7 @@ class Workspace:
             self.counter = torch.zeros(1, dtype=torch.int64, device=self.device)
 
     @staticmethod
-    def pool_key(group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None):
+    def pool_key(group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None, *, fp32_returns=False):
         """``(ranks, device, E, k, H, I, rows per rank)``: ``ranks`` is ``"local"`` at EP = 1, else the group's rank
         tuple."""
         local = group is None or isinstance(group, _LocalGroup)
@@ -179,19 +179,21 @@ class Workspace:
             from isoexec.ops.moe.symm_rendezvous import group_ranks
             ranks = group_ranks(group)
         rows = max_rows_per_rank() if rows_per_rank is None else int(rows_per_rank)
-        return (ranks, str(torch.device(device)), num_experts, top_k, hidden, intermediate, rows)
+        return (ranks, str(torch.device(device)), num_experts, top_k, hidden, intermediate, fp32_returns, rows)
 
     @classmethod
-    def prepare(cls, group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None):
+    def prepare(cls, group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None, *, fp32_returns=False):
         """The pooled workspace (created outside capture; collective at EP > 1: see the class docstring)."""
         device = torch.device(device)
         local = group is None or isinstance(group, _LocalGroup)
-        key = cls.pool_key(group, device, num_experts, top_k, hidden, intermediate, rows_per_rank)
+        key = cls.pool_key(group, device, num_experts, top_k, hidden, intermediate, rows_per_rank,
+                           fp32_returns=fp32_returns)
         ws = cls._POOLS.get(key)
         if ws is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("BF16 MegaMoE workspaces must be prepared outside CUDA graph capture")
-            ws = cls(_LocalGroup() if local else group, device, num_experts, key[-1], top_k, hidden, intermediate)
+            ws = cls(_LocalGroup() if local else group, device, num_experts, key[-1], top_k, hidden, intermediate,
+                     fp32_returns=fp32_returns)
             cls._POOLS[key] = ws
         return ws
 

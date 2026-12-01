@@ -36,7 +36,7 @@ get_symm_buffer_size_for_mega_moe(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const std::string& mma_type, const std::string& activation,
-    const int& num_shared_experts = 0) {
+    const int& num_shared_experts = 0, const bool fp32_returns = false) {
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     DG_HOST_ASSERT(activation == "swiglu");
     DG_HOST_ASSERT(num_shared_experts >= 0);
@@ -80,7 +80,7 @@ get_symm_buffer_size_for_mega_moe(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens, with_sf,
-        num_shared_experts
+        num_shared_experts, fp32_returns
     );
 
     // Check SF buffer requirements
@@ -176,8 +176,7 @@ static void bf16_mega_moe(
     const auto num_tokens = static_cast<int>(y.size(0));
     DG_HOST_ASSERT(activation == "swiglu");
     DG_HOST_ASSERT(gate_segments == 1 or (weight_after_down and gate_segments == 2));
-    // A multi-rank post-down binding requires a separate FP32 return transport.
-    DG_HOST_ASSERT(not weight_after_down or (kIsoexecCanonical and sym_buffer_ptrs.size() == 1));
+    DG_HOST_ASSERT(not weight_after_down or kIsoexecCanonical);
     DG_HOST_ASSERT(shared_l1_weights_opt.has_value() == shared_l2_weights_opt.has_value());
 
     // Activation checks
@@ -237,7 +236,7 @@ static void bf16_mega_moe(
         num_ranks, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
-        "bf16xbf16", activation, num_shared_experts
+        "bf16xbf16", activation, num_shared_experts, weight_after_down and num_ranks > 1
     );
     DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
     DG_HOST_ASSERT(num_experts == num_experts_);
@@ -277,7 +276,10 @@ static void bf16_mega_moe(
 static void register_apis(pybind11::module_& m) {
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_block_m_for_mega_moe", &get_block_m_for_mega_moe);
-    m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe);
+    m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
+          py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
+          py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
+          py::arg("num_shared_experts") = 0, py::arg("fp32_returns") = false);
     auto bind_bf16 = [&](const char* name, auto function) {
         m.def(name, function, py::arg("y"), py::arg("l1_weights"), py::arg("l2_weights"),
               py::arg("shared_l1_weights"), py::arg("shared_l2_weights"), py::arg("expert_recv_stats"),

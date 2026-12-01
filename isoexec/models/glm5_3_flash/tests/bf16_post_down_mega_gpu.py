@@ -8,7 +8,7 @@ from isoexec.models.glm5_3_flash import bf16, seams
 from isoexec.ops.moe.deepseek_v41_sm100 import mega
 
 
-def oracle(x, ids, weights, gu, down, model):
+def oracle(x, ids, weights, gu, down, model, *, return_roots=False):
     values = []
     for expert, (gate_up, proj) in enumerate(zip(gu, down)):
         gate, up = gate_up.chunk(2)
@@ -19,7 +19,8 @@ def oracle(x, ids, weights, gu, down, model):
     out = torch.zeros_like(x, dtype=torch.float32)
     for slot in range(ids.shape[1]):
         out = out + roots[ids[:, slot].long(), rows] * weights[:, slot:slot+1]
-    return (out + roots[-1]).bfloat16()
+    result = (out + roots[-1]).bfloat16()
+    return (result, roots) if return_roots else result
 
 
 @torch.inference_mode()

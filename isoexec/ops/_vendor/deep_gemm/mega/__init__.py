@@ -22,7 +22,7 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'bf16xbf16',
                  activation: str = 'swiglu',
-                 base: Optional['SymmBuffer'] = None):
+                 base: Optional['SymmBuffer'] = None, *, fp32_returns: bool = False):
         # Align token count
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
@@ -37,6 +37,7 @@ class SymmBuffer:
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         self.activation = activation
+        self.fp32_returns = fp32_returns
 
         # Allocate or reuse a symmetric buffer
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
@@ -44,7 +45,7 @@ class SymmBuffer:
             num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden,
             mma_type, activation,
-            num_shared_experts
+            num_shared_experts, fp32_returns
         )
         if base is None:
             allocator = torch if group.size() == 1 else symm_mem
@@ -108,6 +109,8 @@ def bf16_mega_moe(y: torch.Tensor,
     rows; NOT ``transform_weights_for_mega_moe``'s interleave), fixes the activation arithmetic (ignores
     fast_math), and combines in global expert-id order with the shared expert last.
     """
+    if sym_buffer.fp32_returns != (weight_after_down and sym_buffer.group.size() > 1):
+        raise ValueError("the symmetric return layout disagrees with the expert schedule")
     kernel = _C.bf16_mega_moe_isoexec if isoexec_canonical else _C.bf16_mega_moe
     kernel(
         y,
