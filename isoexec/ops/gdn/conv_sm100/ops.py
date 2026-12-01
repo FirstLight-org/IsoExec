@@ -164,9 +164,9 @@ def varlen(
     return y
 
 
-def decode_plan(N: int, D: int = 2048) -> tuple[int, int]:
+def decode_plan(N: int, D: int = 2048, *, packed_fp32_taps: bool = False) -> tuple[int, int]:
     """(threads per block, channels per thread) for the decode kernel."""
-    if N < 64:
+    if packed_fp32_taps or N < 64:
         return 128, 2
     return 32, 8
 
@@ -190,7 +190,15 @@ def update(
     rec = _recipe(recipe)
     N, D = x.shape
     if threads is None or cpt is None:
-        dt, dc = decode_plan(N, D)
+        # In a packed (channel, tap) BF16 window with FP32 weights the 2-channel
+        # path needs fewer live tap values per thread. Both plans own 256 channels
+        # per CTA and use the same four multiply/add and activation decisions.
+        packed_fp32_taps = (
+            threads is None and cpt is None and rec == RECIPE_VERSION and
+            x.dtype == torch.bfloat16 and weight.dtype == torch.float32 and
+            conv_state.stride()[-2:] == (WIDTH - 1, 1)
+        )
+        dt, dc = decode_plan(N, D, packed_fp32_taps=packed_fp32_taps)
         threads = dt if threads is None else threads
         cpt = dc if cpt is None else cpt
     if D % cpt:
