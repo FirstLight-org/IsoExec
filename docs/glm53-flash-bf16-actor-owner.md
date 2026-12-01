@@ -24,7 +24,41 @@ The exploratory run below compared sending just the largest expert to the existi
 | 1024 | 1 | 1108 | 856 | 5 | 7310.33 | 7701.46 | 3945.63 | 2830.52 | 2995.04 | 0.945× | 0.924–0.987 |
 | 4096 | 1 | 4613 | 3555 | 5 | 7757.54 | 7841.42 | 5658.44 | 3053.58 | 2939.01 | 1.039× | 0.847–1.253 |
 
-The original regular geometry covers 31/32 owners at M1024 and 23/32 owners at M4096. The concentration rule additionally selects rank 1 at both sizes, covering 32/32 owners and 8,192/8,192 slots at M1024, and 24/32 owners and 23,860/32,768 slots at M4096. The eight remaining owners at M4096 receive 1,025–1,274 rows. The table measures rank 2 as a direct example.
+The original regular geometry covers 31/32 owners at M1024 and 23/32 owners at M4096. The concentration rule additionally selects rank 1 at both sizes, covering 32/32 owners and 8,192/8,192 slots at M1024, and 24/32 owners and 23,860/32,768 slots at M4096. The eight remaining owners at M4096 receive 1,030–1,274 rows. The table measures rank 2 as a direct example.
+
+## Released ranks with broadly distributed expert rows
+
+These nine-round diagnostic comparisons selected the three ranks nearest the lower boundary, middle and upper boundary of the previously observed fallback cohort. Each pair uses the same published weights, input, cotangent and GPU. The all-grouped arm preserves the independent reference bits. The hybrid arm uses its ordinary fallback when its concentrated-expert rule rejects the input.
+
+| Prompt rows | EP rank | Local rows | Largest expert | Physical GPU | f014cdd2 μs | 63296979 μs | Hybrid μs | All grouped μs | Stock TE μs | Ratio to stock | Paired range |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 2 | 1274 | 264 | 5 | 7428.75 | 7304.31 | 7410.53 | 2688.71 | 2643.56 | 1.017× | 0.878–1.202 |
+| 4096 | 11 | 1066 | 226 | 5 | 6569.94 | 6903.69 | 8271.54 | 2575.61 | 2650.62 | 0.972× | 0.777–1.043 |
+| 4096 | 23 | 1030 | 298 | 5 | 7670.62 | 8020.98 | 7914.24 | 2550.85 | 2591.77 | 0.984× | 0.824–1.254 |
+
+## TMA input gradients for the busiest expert
+
+The paired FC1 keeps the same two rounded input gradients and changes their loads to hardware TMA. It encodes one tensor descriptor per named weight and one for the incoming output gradient.
+
+Each row uses nine rounds with five complete forward/backward calls per arm. The physical GPU, median ratio and paired ratio range are shown for each shape.
+
+| Prompt rows | EP rank | Local rows | Largest expert | Physical GPU | f014cdd2 μs | 63296979 μs | Grouped μs | Candidate μs | Stock TE μs | Ratio to stock | Paired range |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 1 | 1108 | 856 | 5 | 6440.64 | 6497.27 | 2618.32 | 2642.93 | 2595.21 | 1.018× | 0.945–1.158 |
+| 2048 | 1 | 2215 | 1689 | 5 | 7715.53 | 8388.07 | 2770.79 | 2921.86 | 2619.11 | 1.116× | 0.946–1.244 |
+| 4096 | 1 | 4613 | 3555 | 5 | 5497.85 | 5448.87 | 2529.98 | 2172.47 | 1775.88 | 1.223× | 1.206–1.562 |
+
+## Stream-local expert tensor maps
+
+Each CUDA stream retains its encoded forward tensor maps and the backward descriptors’ Python metadata. Each forward binds the new microbatch’s autograd aliases. The registered storage and routing may change independently.
+
+Each row uses nine rounds with five complete forward/backward calls per arm. The physical GPU, median ratio and paired ratio range are shown for each shape.
+
+| Prompt rows | EP rank | Local rows | Largest expert | Physical GPU | f014cdd2 μs | 63296979 μs | Grouped μs | Fresh TMA μs | Candidate μs | Stock TE μs | Ratio to stock | Paired range |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 1 | 1108 | 856 | 5 | 6121.23 | 6190.72 | 2464.66 | 2481.31 | 2503.47 | 2479.17 | 1.010× | 0.984–1.151 |
+| 2048 | 1 | 2215 | 1689 | 5 | 6467.54 | 6102.17 | 2506.62 | 2445.44 | 2438.73 | 2322.23 | 1.050× | 0.915–1.560 |
+| 4096 | 1 | 4613 | 3555 | 5 | 6605.45 | 6506.35 | 2996.73 | 2804.03 | 2703.96 | 2499.47 | 1.082× | 1.014–1.165 |
 
 ## Initial complete local owner
 
