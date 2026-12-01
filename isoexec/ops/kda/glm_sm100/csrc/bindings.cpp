@@ -227,7 +227,8 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
          const c10::optional<at::Tensor> &save_X, const c10::optional<at::Tensor> &save_KK,
          const c10::optional<at::Tensor> &save_Xu, const c10::optional<at::Tensor> &save_Kg,
          const c10::optional<at::Tensor> &rec, const c10::optional<at::Tensor> &slot_in,
-         const c10::optional<at::Tensor> &slot_out, const c10::optional<at::Tensor> &carry) {
+         const c10::optional<at::Tensor> &slot_out, const c10::optional<at::Tensor> &carry,
+         const c10::optional<at::Tensor> &gate_bias, const c10::optional<at::Tensor> &gate_A, double gate_lb) {
   const c10::cuda::CUDAGuard guard(q.device());
   FwdParams p{};
   p.q = ptr<const uint16_t>(q);
@@ -235,6 +236,20 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
   p.v = ptr<const uint16_t>(v);
   p.g = g.data_ptr();
   p.beta = beta.data_ptr();
+  TORCH_CHECK(gate_bias.has_value() == gate_A.has_value(), "raw gate requires dt_bias and A_log");
+  if (gate_bias) {
+    const int64_t heads = q.size(1);
+    TORCH_CHECK(g.scalar_type() == at::kBFloat16 && beta.scalar_type() == at::kBFloat16 &&
+                rec.has_value() && !save_S.has_value(), "raw gates require BF16 engine prefill");
+    TORCH_CHECK(gate_bias->scalar_type() == at::kFloat && gate_bias->is_contiguous() &&
+                gate_bias->device() == q.device() && gate_bias->numel() == heads * q.size(2) &&
+                gate_A->scalar_type() == at::kFloat && gate_A->is_contiguous() &&
+                gate_A->device() == q.device() && gate_A->numel() == heads,
+                "raw gate needs contiguous fp32 bias [H*128] and A_log [H] on the query device");
+    p.gate_bias = gate_bias->data_ptr<float>();
+    p.gate_A = gate_A->data_ptr<float>();
+    p.gate_lb = float(gate_lb);
+  }
   p.g_bf16 = g.scalar_type() == at::kBFloat16;
   p.beta_bf16 = beta.scalar_type() == at::kBFloat16;
   p.H = int(q.size(1));
@@ -424,7 +439,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decode_rec_fused", &kda_sm100::decode_rec_fused);
   m.def("record_state", &kda_sm100::record_state);
   m.def("carry_bytes", &kda_sm100::carry_bytes);
-  m.def("fwd", &kda_sm100::fwd);
+  m.def("fwd", &kda_sm100::fwd,
+        pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("g"),
+        pybind11::arg("beta"), pybind11::arg("cu"), pybind11::arg("plan_buf"), pybind11::arg("maxch"),
+        pybind11::arg("W"), pybind11::arg("U"), pybind11::arg("QG"), pybind11::arg("KD"),
+        pybind11::arg("MQ"), pybind11::arg("GL"), pybind11::arg("h0"), pybind11::arg("ht"),
+        pybind11::arg("o"), pybind11::arg("save_S"), pybind11::arg("save_d"), pybind11::arg("run_intra"),
+        pybind11::arg("run_state"), pybind11::arg("save_X"), pybind11::arg("save_KK"), pybind11::arg("save_Xu"),
+        pybind11::arg("save_Kg"), pybind11::arg("rec"), pybind11::arg("slot_in"), pybind11::arg("slot_out"),
+        pybind11::arg("carry"), pybind11::arg("gate_bias") = pybind11::none(), pybind11::arg("gate_A") = pybind11::none(), pybind11::arg("gate_lb") = -5.0);
   m.def("decode", &kda_sm100::decode);
   m.def("bwd", &kda_sm100::bwd);
   m.def("gate_fwd", &kda_sm100::gate_fwd);

@@ -42,7 +42,7 @@ static_assert(64 * LS * 4 >= 16384, "w staging fits in KK's space");
 // REC: the call has engine records (launched as REC = plan.rec.base != nullptr). Without records every
 // chunk starts at row 0 (lo = 0), so the instantiation drops the record and carry paths; the arithmetic of
 // every row is the same.
-template <bool REC>
+template <bool REC, bool RAW = false>
 __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   extern __shared__ __align__(128) char smem[];
   const int chunk = blockIdx.x, h = blockIdx.y;
@@ -83,16 +83,38 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   cp_commit();
   for (int i = tid; i < 64 * LS; i += NT) KK[i] = 0.f;
   for (int i = tid; i < 64 * 64 / 2; i += NT) reinterpret_cast<uint32_t *>(Mq.base)[i] = 0u;
-  if (tid < 64)
-    beta[tid] = tid < lo ? reinterpret_cast<const float *>(rin + Rec::BB)[tid]
-              : tid < r ? ldg_val(p.beta, (int64_t(t0) + tid) * H + h, p.beta_bf16) : 0.f;
+  if (tid < 64) {
+    float value = tid < lo ? reinterpret_cast<const float *>(rin + Rec::BB)[tid]
+                : tid < r ? ldg_val(p.beta, (int64_t(t0) + tid) * H + h, p.beta_bf16) : 0.f;
+    if constexpr (RAW)
+      if (tid >= lo && tid < r) value = bf(rn(__fdiv_rn(1.f, fadd(1.f, expf(-value)))));
+    beta[tid] = value;
+  }
   cp_wait<0>();
-  __syncthreads(); 
+  __syncthreads();
+  if constexpr (RAW) {
+    // Keep one bias per lane across its rows. Prior positions came from the saved cumulative gate;
+    // padded positions have the same +0 gate as the original cp.async.
+    const int c = tid % D;
+    const float a = expf(p.gate_A[h]), bias = p.gate_bias[h * D + c];
+    for (int i = tid; i < 64 * D; i += NT) {
+      const int j = i / D;
+      if (j >= lo) {
+        float value = 0.f;
+        if (j < r) {
+          const float x = fmul(a, fadd(bf(Kg.base[i]), bias));
+          value = fmul(p.gate_lb, __fdiv_rn(1.f, fadd(1.f, expf(-x))));
+        }
+        G[i] = value;
+      }
+    }
+    __syncthreads();
+  }
 
   // ---------------------------------------------------------------- P1: l2 norms (in place), G chain
   l2norm_tile(Kh, false, nullptr, warp, lane, lo);
   l2norm_tile(Qh, true, nullptr, warp, lane);
-  g_chain(G, Kg.base, p.g_bf16, tid, lo);
+  g_chain(G, Kg.base, RAW ? false : p.g_bf16, tid, lo);
   __syncthreads(); 
 
   // ---------------------------------------------------------------- P3: kg, qg, kd, E(G_L)
@@ -242,10 +264,12 @@ void intra_launch(const FwdParams &p, cudaStream_t stream) {
   cudaGetDevice(&attr_dev);
   std::call_once(attr[unsigned(attr_dev) % 64u], [&] {
     cudaFuncSetAttribute(intra_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    cudaFuncSetAttribute(intra_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     cudaFuncSetAttribute(intra_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
   });
   dim3 grid(p.plan.maxch, p.H);
-  if (p.plan.rec.base) intra_kernel<true><<<grid, NT, SMEM, stream>>>(p);
+  if (p.gate_bias) intra_kernel<true, true><<<grid, NT, SMEM, stream>>>(p);
+  else if (p.plan.rec.base) intra_kernel<true><<<grid, NT, SMEM, stream>>>(p);
   else intra_kernel<false><<<grid, NT, SMEM, stream>>>(p);
 }
 

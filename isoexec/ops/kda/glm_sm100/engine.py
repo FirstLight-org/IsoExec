@@ -346,8 +346,13 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
     else:
         f = linear(linear(x, shard.w_fa), shard.w_fb)
         b = linear(x, shard.w_b)
-    log_decay = forget_gate(f, shard.dt_bias, shard.A_log, shard.lower_bound).view(T, Hl, K)
-    beta = sigmoid_beta(b)
+    if packed is not None:
+        raw_gate = (shard.dt_bias, shard.A_log, shard.lower_bound)
+        log_decay, beta = f.view(T, Hl, K), b
+    else:
+        raw_gate = None
+        log_decay = forget_gate(f, shard.dt_bias, shard.A_log, shard.lower_bound).view(T, Hl, K)
+        beta = sigmoid_beta(b)
     if pool is None:
         if needs_grad:
             from .integration import kda_core
@@ -360,7 +365,7 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
     else:
         idx = batch.state_indices.to(torch.int32)
         slot_in = torch.where(batch.has_initial_state.to(torch.bool), idx, torch.full_like(idx, -1))
-        core = ops.prefill(q, k, v, log_decay, beta, cu, pool.rec, slot_in, idx)
+        core = ops.prefill(q, k, v, log_decay, beta, cu, pool.rec, slot_in, idx, raw_gate=raw_gate)
     if packed is None:
         gate = linear(linear(x, shard.w_ga), shard.w_gb)
     normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)

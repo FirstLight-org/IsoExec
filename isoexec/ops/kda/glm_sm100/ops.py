@@ -78,7 +78,7 @@ def workspace(T: int, H: int, maxch: int, device):
 
 
 def forward(q, k, v, g, beta, cu_seqlens, initial_state=None, *, output_final_state=False, saves=None,
-            records=None, slot_in=None, slot_out=None):
+            records=None, slot_in=None, slot_out=None, raw_gate=None):
     """``(o [T, H, 128] bf16, final_state [N, H, 128, 128] fp32 or None)``.
 
     ``saves`` (backward recompute only) is a dict that receives the workspace, the plan, S^ at every chunk
@@ -108,7 +108,8 @@ def forward(q, k, v, g, beta, cu_seqlens, initial_state=None, *, output_final_st
     if nseq > 0:
         extension().fwd(q, k, v, g, beta, cu_seqlens, plan, maxch, ws["W"], ws["U"], ws["QG"], ws["KD"], ws["MQ"],
                         ws["GL"], h0, ht, o, save_S, save_d, True, True,
-                        save_X, save_KK, save_Xu, save_Kg, records, slot_in, slot_out, carry)
+                        save_X, save_KK, save_Xu, save_Kg, records, slot_in, slot_out, carry,
+                        *(raw_gate if raw_gate is not None else ()))
     elif ht is not None:
         ht.zero_()
     if saves is not None:
@@ -233,7 +234,7 @@ def _check_workspace(ws, N: int, H: int, device):
     return list(ws)
 
 
-def prefill(q, k, v, g, beta, cu_seqlens, state: KdaState, slot_in, slot_out=None):
+def prefill(q, k, v, g, beta, cu_seqlens, state: KdaState, slot_in, slot_out=None, *, raw_gate=None):
     """Chunked prefill against engine records: sequence n continues record ``slot_in[n]`` (negative: a
     fresh sequence at position 0) and leaves its record in ``slot_out[n]`` (default ``slot_in``; negative:
     discarded). Outputs ``o [T, H, 128]`` are bit for bit those of one ``forward`` over each whole
@@ -245,7 +246,7 @@ def prefill(q, k, v, g, beta, cu_seqlens, state: KdaState, slot_in, slot_out=Non
     cap = state.data.shape[0]
     si = _slots("slot_in", slot_in, nseq, q.device, cap)
     so = si if slot_out is None else _slots("slot_out", slot_out, nseq, q.device, cap)
-    o, _ = forward(q, k, v, g, beta, cu_seqlens, None, records=state.data, slot_in=si, slot_out=so)
+    o, _ = forward(q, k, v, g, beta, cu_seqlens, None, records=state.data, slot_in=si, slot_out=so, raw_gate=raw_gate)
     return o
 
 

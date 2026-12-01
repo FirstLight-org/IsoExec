@@ -42,6 +42,8 @@ struct FwdParams {
   const void *g;
   const void *beta;
   int g_bf16, beta_bf16;
+  const float *gate_bias, *gate_A;
+  float gate_lb;
   int H;
   int64_t T;
   Plan plan;
