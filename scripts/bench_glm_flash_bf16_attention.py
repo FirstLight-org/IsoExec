@@ -230,26 +230,26 @@ def gate_norm(args):
     from isoexec.ops.kda.glm_sm100.integration import gated_rms_norm
 
     training = args.phase == "train"
-    if training:
-        from fla.modules import FusedRMSNormGated
-    else:
-        from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
-
     n = args.batch * args.tokens
     x, gate = (rand(n, args.heads, 128, grad=training) for _ in range(2))
-    module = FusedRMSNormGated(128, eps=1e-5, activation="sigmoid", device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        module.weight.copy_(rand(128))
-    module.weight.requires_grad_(training)
-    weight = module.weight.detach().clone().requires_grad_(training)
+    weight = rand(128, grad=training)
     if training:
+        from fla.modules import FusedRMSNormGated
+
+        module = FusedRMSNormGated(128, eps=1e-5, activation="sigmoid", device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad():
+            module.weight.copy_(weight)
+        native_weight = module.weight
         native = lambda: module(x, gate)
         binding = "fla.modules.FusedRMSNormGated"
     else:
-        native = lambda: module.forward_cuda(x, gate)
-        binding = "vllm.FusedRMSNormGated.forward_cuda (CUDA implementation, no Inductor decomposition)"
+        from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
+
+        native_weight = weight
+        native = lambda: rms_norm_gated(x, gate, weight, None, "sigmoid", eps=1e-5)
+        binding = "vllm.kda.rms_norm_gated (FusedRMSNormGated.forward_cuda; excludes Inductor decomposition)"
     return Pair(lambda: gated_rms_norm(x, gate, weight, 1e-5), native, binding, (x, gate, weight),
-                native_variables=(x, gate, module.weight))
+                native_variables=(x, gate, native_weight))
 
 
 def input_projections(args):
