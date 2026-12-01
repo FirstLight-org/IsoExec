@@ -72,6 +72,13 @@ class DistComm:
         dist.all_to_all_single(out, x.contiguous(), list(recv_splits), list(send_splits), group=self.group)
         return out
 
+    def a2a_into_async(self, out, x, send_splits, recv_splits):
+        """Record on NCCL's stream. The caller waits on the consuming stream before using out."""
+        import torch.distributed as dist
+
+        return dist.all_to_all_single(out, x.contiguous(), list(recv_splits), list(send_splits),
+                                      group=self.group, async_op=True)
+
     def sum(self, x: torch.Tensor) -> torch.Tensor:
         from isoexec.ops.collectives.ordered_sum import ordered_sum
         return ordered_sum(x, self.group)

@@ -133,7 +133,10 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
         if "sparse" in mlps:
             experts = geom.n_routed_experts
             emap = contiguous_map(experts, ep)
-            for groups in sorted({len(emap.local_experts(r)) for r in range(ep)}):
+            group_sizes = {len(emap.local_experts(r)) for r in range(ep)}
+            if side == "engine" and ep > 1:
+                group_sizes.add(1)  # standalone home expert for the overlapped EP exchange
+            for groups in sorted(group_sizes):
                 moe = {"groups": groups, "hidden": hidden, "inter": geom.moe_intermediate_size}
                 add({"kind": "glm_fp8_moe", **moe, "gate_segments": 1, "down_segments": 1, "zero_padding": False,
                      "inference": inference}, 1)

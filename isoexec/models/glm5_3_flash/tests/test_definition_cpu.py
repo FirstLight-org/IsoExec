@@ -618,10 +618,10 @@ def test_the_prebuilt_list_is_derived_from_the_declaration(tmp_path):
     import dataclasses
     groups = lambda dep, kind, inference: sorted(dict(r)["groups"] for r in rows(dep, kind, inference=inference))
     ep1 = dataclasses.replace(node8, engine=dataclasses.replace(node8.engine, ep=1))
-    assert groups(node8, "glm_fp8_moe", True) == [37] and groups(ep1, "glm_fp8_moe", True) == [289]
+    assert groups(node8, "glm_fp8_moe", True) == [1, 37] and groups(ep1, "glm_fp8_moe", True) == [289]
     assert groups(node8, "glm_fp8_moe", False) == [5, 6]
     assert groups(node8, "glm_fp8_moe_bwd", False) == [5, 6] and groups(node8, "glm_fp8_moe_bwd", True) == []
-    assert groups(four, "glm_fp8_moe", True) == [73] and groups(four, "glm_fp8_moe", False) == [73]
+    assert groups(four, "glm_fp8_moe", True) == [1, 73] and groups(four, "glm_fp8_moe", False) == [73]
     assert groups(gcfg.Deployment(), "glm_fp8_moe", False) == [289]
     # the grid: one launch per ceil(M / 16) class of a plain GEMM, one launch of a grouped kernel
     proj = {"kind": "glm_fp8_proj"}

@@ -18,6 +18,8 @@ Transport: only ``comm`` (``ep_fixed_order.DistComm``: NCCL ``all_to_all_single`
 tests). Nothing here maps a peer's memory, so a group that spans hosts runs the same code; nothing is reduced in
 transit. ``local``: this rank's ``PackedExperts`` in ``ExpertMap.local_experts(rank)`` order.
 """
+import os
+
 import torch
 
 from isoexec.ops.moe import ep_fixed_order as epf
@@ -33,7 +35,57 @@ def contiguous_map(experts, size, shared="home"):
                          size)
 
 
-def ep_moe_forward(x, router_weight, bias, local, schedule, *, emap, comm, **options):
+def _exchange_mode(comm, emap, mode):
+    if mode is None:
+        mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP", "serial")
+    if mode not in ("serial", "split", "dispatch", "return"):
+        raise ValueError(f"unknown GLM EP overlap mode {mode!r}")
+    if comm.size == 1 or not emap.shared_home or not hasattr(comm, "a2a_into_async"):
+        return "serial"
+    return mode
+
+
+def _shared_rows(x, local, options):
+    # Basic slices view the live model weights, including after an in-place trainer sync.
+    def last(w):
+        return single.mm.Ue8m0Weight(w.codes[-1:], w.exponents[-1:], w.scales[-1:])
+
+    shared = single.PackedExperts(local.ids[-1:], last(local.gate_up), last(local.down))
+    lids = torch.zeros(x.shape[0], dtype=torch.int64, device=x.device)
+    roots, dest = single.expert_rows(x, None, lids, shared, **options)
+    return roots.index_select(0, dest)
+
+
+def _exchange_split(x, scores, local, comm, send_rows, send_lids, send, recv, home_rows, mode, options):
+    """The shared expert is independent of every routed row until the final ordered combine."""
+    nrecv, nsend = sum(recv), sum(send)
+    rows = x.new_empty((nrecv, x.shape[1]))
+    lids = send_lids.new_empty(nrecv)
+    incoming_rows = comm.a2a_into_async(rows, send_rows, send, recv)
+    incoming_ids = comm.a2a_into_async(lids, send_lids, send, recv)
+    shared = _shared_rows(x, local, options) if mode == "dispatch" else None
+    incoming_rows.wait()
+    incoming_ids.wait()
+    roots, dest = single.expert_rows(rows, None, lids, local, **options)
+    send_back = roots.index_select(0, dest)
+    # NCCL fills the prefix directly. The local expert writes only to the suffix.
+    table = roots.new_empty((nsend + x.shape[0], x.shape[1]))
+    if mode == "split":
+        shared = _shared_rows(x, local, options)
+    returning = comm.a2a_into_async(table[:nsend], send_back, recv, send)
+    if mode == "split":
+        returning.wait()
+    elif mode == "return":
+        shared = _shared_rows(x, local, options)
+    table[nsend:].copy_(shared)
+    shared_slot = nsend + torch.arange(x.shape[0], dtype=torch.int32, device=x.device)[:, None]
+    home = torch.cat((home_rows().int(), shared_slot), dim=1)
+    if mode != "split":
+        returning.wait()
+    return single.combine(table, home.contiguous(), scores, x.shape[1], glue=options.get("glue", "native"))
+
+
+def ep_moe_forward(x, router_weight, bias, local, schedule, *, emap, comm, overlap=None, **options):
     """The GLM MoE forward of this rank's tokens at EP = ``comm.size`` (bitwise ``ue8m0.moe`` on the concatenated
     batch). Collective: every rank of the group calls it, also with zero tokens."""
     tokens, width = x.shape
@@ -43,9 +95,17 @@ def ep_moe_forward(x, router_weight, bias, local, schedule, *, emap, comm, **opt
     owner_tab, local_tab = emap.tables(comm.rank, x.device)
     if tokens:
         ids, scores = route_fused(x, router_weight, routing=GROUPED, top_k=top_k, expert_bias=bias, routed_scale=2.5)
-        ids_ext = torch.cat([ids.long(), ids.new_full((tokens, 1), experts, dtype=torch.int64)], dim=1)
     else:
-        ids_ext = torch.empty((0, top_k + 1), dtype=torch.int64, device=x.device)
+        ids = torch.empty((0, top_k), dtype=torch.int64, device=x.device)
+        scores = torch.empty((0, top_k), dtype=torch.float32, device=x.device)
+    mode = _exchange_mode(comm, emap, overlap)
+    if mode != "serial":
+        rt = epf._plan_routes(ids, owner_tab, comm)
+        token = torch.div(rt.order, top_k, rounding_mode="floor")
+        send_rows = epf._mask_send(rt, x.index_select(0, token))
+        send_lids = epf._mask_send(rt, local_tab.index_select(0, ids.reshape(-1).long().index_select(0, rt.order)))
+        return _exchange_split(x, scores, local, comm, send_rows, send_lids, rt.send, rt.recv, rt.home_rows, mode, options)
+    ids_ext = torch.cat([ids.long(), ids.new_full((tokens, 1), experts, dtype=torch.int64)], dim=1)
     rt = epf._plan_routes(ids_ext, owner_tab, comm)
     rows, lids = epf.dispatch_all(rt, comm, x.contiguous(), local_tab.index_select(0, ids_ext.reshape(-1)))
     n = rows.shape[0]
@@ -104,7 +164,7 @@ def choose_capacity(ids, emap, comm, ladder):
     raise ValueError("the ladder's last capacity is the full capacity tokens * top_k")
 
 
-def ep_moe_forward_capacity(x, ids, scores, local, schedule, *, emap, comm, capacity, **options):
+def ep_moe_forward_capacity(x, ids, scores, local, schedule, *, emap, comm, capacity, overlap=None, **options):
     """The MoE after the router with a fixed per-peer capacity (no host synchronisation: capturable in a CUDA graph;
     ``choose_capacity`` gives a capacity that holds this step's counts). Bitwise ``ue8m0.moe`` on the concatenated
     batch. The shared expert is computed at home. Collective."""
@@ -128,6 +188,14 @@ def ep_moe_forward_capacity(x, ids, scores, local, schedule, *, emap, comm, capa
     send_rows = torch.where(valid[:, None], x.index_select(0, token), torch.zeros((), dtype=x.dtype, device=x.device))
     send_lids = torch.where(valid, local_tab.index_select(0, flat.index_select(0, pick)), torch.zeros_like(pick))
     splits = [capacity] * size
+    def home_rows():
+        position = torch.empty_like(order)
+        position[order] = sorted_owner * capacity + (torch.arange(n, device=x.device) - starts.index_select(0, sorted_owner))
+        return position.view(tokens, top_k)
+
+    mode = _exchange_mode(comm, emap, overlap)
+    if mode != "serial":
+        return _exchange_split(x, scores, local, comm, send_rows, send_lids, splits, splits, home_rows, mode, options)
     rows = comm.a2a(send_rows, splits, splits)
     lids = comm.a2a(send_lids, splits, splits)
     # the owner's batch: what it received, then its own tokens through the shared expert (the last local expert)
@@ -135,9 +203,7 @@ def ep_moe_forward_capacity(x, ids, scores, local, schedule, *, emap, comm, capa
     roots, dest = single.expert_rows(torch.cat([rows, x.contiguous()]), None, torch.cat([lids, shared]), local, **options)
     back = comm.a2a(roots.index_select(0, dest[:size * capacity]), splits, splits)         # send-buffer order
     table = torch.cat([back, roots.index_select(0, dest[size * capacity:])])
-    position = torch.empty(n, dtype=torch.int64, device=x.device)
-    position[order] = sorted_owner * capacity + (torch.arange(n, device=x.device) - starts.index_select(0, sorted_owner))
-    home = torch.cat([position.view(tokens, top_k),
+    home = torch.cat([home_rows(),
                       size * capacity + torch.arange(tokens, device=x.device)[:, None]], dim=1).int()
     return single.combine(table, home.contiguous(), scores, width, glue=options.get("glue", "native"))
 
