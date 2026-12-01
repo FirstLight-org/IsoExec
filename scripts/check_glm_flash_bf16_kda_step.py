@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 from safetensors import safe_open
@@ -20,6 +21,48 @@ def compare(a, b):
     diff = a.double() - b.double()
     return dict(elements=a.numel(), unequal=int((diff != 0).sum()), max_abs=diff.abs().max().item(),
                 relative_l2=(diff.norm()/b.double().norm().clamp_min(1e-30)).item())
+
+
+def transformers_load(checkpoint):
+    """Run the real HF BF16 loader using original layer-zero operands and H4096."""
+    from safetensors.torch import save_file
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel
+
+    raw = json.loads((checkpoint / "config.json").read_text())["text_config"]
+    # Only unrelated embedding/FFN widths and the layer count are reduced. The
+    # real KDA projection/head geometry, taps and mHC dimensions are retained.
+    raw.update(vocab_size=512, intermediate_size=512, num_hidden_layers=1, first_k_dense_replace=1,
+               pad_token_id=0, bos_token_id=1, eos_token_id=2)
+    for field in ("layer_types", "mlp_layer_types", "indexer_types"):
+        raw[field] = raw[field][:1]
+    cfg = Glm5NextTextConfig(**raw)
+    index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
+    taps = [f"layers.0.self_attn.{v}_conv1d.weight" for v in ("q", "k", "v")]
+    roles = ("fn", "base", "scale")
+    source = {}
+    for name in [*taps, *(f"layers.0.hc_attn_{r}" for r in roles)]:
+        released_name = f"model.language_model.{name}"
+        with safe_open(checkpoint / index[released_name], framework="pt") as f:
+            source[name] = f.get_tensor(released_name)
+
+    with TemporaryDirectory() as temp:
+        cfg.save_pretrained(temp)
+        save_file(source, str(Path(temp) / "model.safetensors"), metadata={"format": "pt"})
+        model = Glm5NextTextModel.from_pretrained(temp, dtype=torch.bfloat16, local_files_only=True)
+    conv = model.layers[0].self_attn.conv1d.weight
+    expected = torch.cat([source[k] for k in taps])
+    assert conv.dtype == torch.float32 and conv.requires_grad and torch.equal(conv, expected.float())
+    result = {"kda_taps": dict(shape=list(conv.shape), source_dtype=str(expected.dtype),
+                               registered_dtype=str(conv.dtype), trainable=conv.requires_grad,
+                               differing_from_source=compare(conv.detach(), expected)["unequal"])}
+    for name in roles:
+        original = source[f"layers.0.hc_attn_{name}"]
+        registered = getattr(model.layers[0].attn_hc, name)
+        result[name] = dict(shape=list(registered.shape), source_dtype=str(original.dtype),
+                            registered_dtype=str(registered.dtype), trainable=registered.requires_grad,
+                            differing_from_source=compare(registered.detach(), original)["unequal"])
+    return result
 
 
 def first_step(checkpoint, rows):
@@ -75,5 +118,14 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("checkpoint", type=Path)
     ap.add_argument("--rows", type=int, default=7)
-    args=ap.parse_args()
-    print(json.dumps(first_step(args.checkpoint,args.rows), indent=2))
+    ap.add_argument("--hf-load", action="store_true", help="also exercise Transformers' real BF16 loader")
+    ap.add_argument("--output", type=Path)
+    args = ap.parse_args()
+    result = first_step(args.checkpoint, args.rows)
+    if args.hf_load:
+        result["transformers_bf16_layer0"] = transformers_load(args.checkpoint)
+    serialized = json.dumps(result, indent=2)
+    if args.output:
+        args.output.write_text(serialized + "\n")
+    else:
+        print(serialized)
