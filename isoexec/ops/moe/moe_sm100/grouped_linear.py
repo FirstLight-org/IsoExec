@@ -12,6 +12,15 @@ from ._extension import extension
 from .ops import GroupedPlan
 
 
+def token_tile_for(capability, *, width, k, paired, leaves, target_batch):
+    """Sparse BF16 projections qualified with the declared logical K leaves on SM100."""
+    if capability == (10, 0) and target_batch == 128 and (paired, width, k, leaves) in (
+        (True, 2048, 4096, 2), (False, 4096, 2048, 1)
+    ):
+        return 32
+    return 0
+
+
 @dataclass
 class ExpertLinear:
     """TMA descriptors for one or two same-shaped projections per expert, in expert-major order."""
@@ -41,7 +50,10 @@ class ExpertLinear:
         leaves = segments.schedule(k, 1, segments.Region(width, target_batch)).G
         if leaves not in (1, 2, 4) or k % (64 * leaves):
             raise ValueError(f"unsupported grouped BF16 GEMM schedule K={k}, G={leaves}")
-        token_tile = int(os.environ.get("ISOEXEC_GROUPED_BF16_TOKEN_TILE", "0"))
+        requested_tile = os.environ.get("ISOEXEC_GROUPED_BF16_TOKEN_TILE")
+        token_tile = int(requested_tile) if requested_tile is not None else token_tile_for(
+            torch.cuda.get_device_capability(first.device), width=width, k=k, paired=paired,
+            leaves=leaves, target_batch=target_batch)
         if token_tile not in (0, 16, 32, 64):
             raise ValueError("ISOEXEC_GROUPED_BF16_TOKEN_TILE must be 0, 16, 32, or 64")
         if width % 256:

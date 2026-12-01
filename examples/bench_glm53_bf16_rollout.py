@@ -160,7 +160,6 @@ def run(arm, checkpoint, inputs, out):
         from isoexec.runtimes.environment import resolved_environment
 
         os.environ.update(
-            ISOEXEC_GLM53_GROUPED_BF16="1",
             ISOEXEC_GLM53_EP_OVERLAP="replicated_direct",
             ISOEXEC_GLM53_DEPLOYMENT=str(DEPLOYMENT),
             VLLM_ISOEXEC_REGISTERED="1",

@@ -1,5 +1,8 @@
 """Grouped BF16 expert GEMMs on SM100. Run the small smoke process before the bitwise oracle."""
+from dataclasses import replace
 import os
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -204,3 +207,31 @@ def test_replay_updates_routing_and_expert_storage(full_bank):
     finally:
         w.experts[-1].down.master = original
         call(iso.refresh, [w])
+
+
+@pytest.mark.parametrize("tokens", [128, 256])
+@torch.inference_mode()
+def test_default_serving_dispatch(tokens, full_bank, monkeypatch):
+    """Exercise the public no-env path, capture, and later routing changes on the same data pointers."""
+    from isoexec.models.glm5_3_flash import config
+
+    monkeypatch.delenv("ISOEXEC_GLM53_GROUPED_BF16", raising=False)
+    monkeypatch.delenv("ISOEXEC_GROUPED_BF16_TOKEN_TILE", raising=False)
+    deployment = config.Deployment.load(Path(config.__file__).parent / "deploy/node4x8_gsm8k_bf16.json")
+    iso = seams.projections(deployment, geom=SimpleNamespace(checkpoint_fp8=False))
+    ref = Bf16CheckpointProjections(None, 8, 128)
+    ref.grouped = False
+    w = replace(full_bank, cache={})
+    x = torch.randn((tokens, 4096), device="cuda", dtype=torch.bfloat16)
+    assert iso._grouped_for(x, w)
+    assert not iso._grouped_for(x[:, :2048], w)
+    assert not iso._grouped_for(x.new_empty((1024, 4096)), w)
+    call(iso.moe, x, w)
+    gate, down = grouped_bf16._weights(w, 128)
+    assert (gate.token_tile, down.token_tile, gate.leaves, down.leaves) == (32, 32, 2, 1)
+    with graphs.capture() as graph:
+        y = iso.moe(x, w)
+    assert graph.breaks == 0 and graph.segments == 1
+    x.copy_(torch.randn_like(x))
+    call(graph.replay)
+    assert torch.equal(y.view(torch.int16), call(ref.moe, x, w).view(torch.int16))

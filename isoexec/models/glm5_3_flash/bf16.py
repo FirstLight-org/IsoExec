@@ -22,7 +22,9 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         self.tp = placement.tp.size
         self.target_batch = target_batch
         self.mhc_region = self.region(24)
-        self.grouped = os.environ.get("ISOEXEC_GLM53_GROUPED_BF16") == "1"
+        requested = os.environ.get("ISOEXEC_GLM53_GROUPED_BF16")
+        self.grouped = placement.side == "engine" if requested is None else requested == "1"
+        self._auto_grouped = requested is None
         self.row_linear = make_row_parallel(replace(placement, leaves=d_max, leaf_dtype="fp32"),
                                             region_for_width=self.region)
 
@@ -50,8 +52,35 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     def linear_heads(self, x, weight, tp):
         return self.linear(parallel.copy(x, tp), weight)
 
+    def _grouped_for(self, x, w, *, owner=False):
+        if not self.grouped:
+            return False
+        if not self._auto_grouped:
+            return True
+        if (not x.is_cuda or x.dtype != torch.bfloat16 or self.target_batch != 128 or
+                torch.cuda.get_device_capability(x.device) != (10, 0)):
+            return False
+        # Static shape bounds also work during graph capture and replay. Each local projection
+        # has its full K axis on the owner. Use the serial program outside the qualified sparse
+        # regime, including independently constructed models with different projection widths.
+        if (x.ndim != 2 or x.shape[1] != 4096 or w.router.shape != (288, 4096) or w.top_k != 8):
+            return False
+        slots = 1 if owner else w.top_k + 1
+        experts = len(w.experts) if owner else w.count + 1
+        if x.shape[0] * slots > 8 * experts:
+            return False
+        key = "grouped_bf16_geometry"
+        if key not in w.cache:
+            w.cache[key] = all(
+                p.master is not None and p.master.shape == shape and p.master.dtype == torch.bfloat16
+                and p.master.is_contiguous() and p.master.device == x.device
+                for e in w.experts for p, shape in
+                ((e.gate, (2048, 4096)), (e.up, (2048, 4096)), (e.down, (4096, 2048))))
+        return w.cache[key]
+
     def _swiglu(self, gate, up):
-        if self.grouped and not torch.is_grad_enabled():
+        if (self.grouped and not torch.is_grad_enabled() and gate.is_cuda and gate.dtype == torch.bfloat16
+                and (not self._auto_grouped or torch.cuda.get_device_capability(gate.device) == (10, 0))):
             from isoexec.ops.moe.shared.clamped_rows import swiglu_parts
 
             return swiglu_parts(gate, up)
@@ -66,21 +95,24 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     def refresh(self, weights, derive=True):
         # Weight synchronization and trainer offload may replace a parameter's storage.
         for w in weights:
-            if isinstance(w, seams.MoeWeights) and "grouped_bf16" in w.cache:
+            if not isinstance(w, seams.MoeWeights):
+                continue
+            w.cache.pop("grouped_bf16_geometry", None)
+            if "grouped_bf16" in w.cache:
                 from .grouped_bf16 import _weights
 
                 _weights(w, w.cache["grouped_bf16"][0], refresh=True)
         return 0
 
     def _moe(self, x, w):
-        if self.grouped and not torch.is_grad_enabled():
+        if not torch.is_grad_enabled() and self._grouped_for(x, w):
             from .grouped_bf16 import local_moe
 
             return local_moe(x, w, self.target_batch)
         return super()._moe(x, w)
 
     def _owned_roots(self, rows, local_ids, w):
-        if self.grouped:
+        if self._grouped_for(rows, w, owner=True):
             from .grouped_bf16 import owner_roots
 
             return owner_roots(rows, local_ids, w, self.target_batch)
@@ -113,7 +145,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         slots = ep_fixed_order.collect(layout, ep.comm, roots).reshape(home.shape[0], w.top_k, home.shape[1])
         if not home.shape[0]:
             return home
-        if self.grouped and not torch.is_grad_enabled():
+        if not torch.is_grad_enabled() and self._grouped_for(home, w):
             from isoexec.ops.moe.shared.clamped_rows import fold_returned_roots
 
             return fold_returned_roots(slots, scores, self.mlp(home, w.experts[-1]))
@@ -141,7 +173,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
 
     def moe(self, x, w, ep=None, tp=None, decode=False):
         if graphs.capturing():
-            if (ep is None and self.grouped and not torch.is_grad_enabled() and
+            if (ep is None and not torch.is_grad_enabled() and self._grouped_for(x, w) and
                     w.cache.get("grouped_bf16", (object(),))[0] == self.target_batch):
                 # All expert counts, stable token offsets and launch bounds live on the GPU. A warm
                 # descriptor table has a persistent address even across engine weight refreshes.
