@@ -352,10 +352,19 @@ def time_complete_owner(
     def native_backward(y):
         return torch.autograd.grad(y, (sorted_rows, *weights), sorted_dy, allow_unused=True)
 
+    previous = None
+    if args.previous_owner_root is not None:
+        old = args.previous_owner_root.resolve() / "isoexec/models/glm5_3_flash/bf16.py"
+        spec = importlib.util.spec_from_file_location("isoexec.models.glm5_3_flash._prior_measured_bf16", old)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        local = Axis(1, 0)
+        place = Placement(local, local, local, local, local, local, "trainer", 8, "fp32")
+        previous = module.Bf16CheckpointProjections(place, 8, 128)
     bindings.isoexec()
     reference_y = iso_forward(ref)
     expected = iso_backward(reference_y)
-    for binding in (trainer, released):
+    for binding in (trainer, released, previous) if previous else (trainer, released):
         y = iso_forward(binding)
         grad = iso_backward(y)
         if not word_equal(y, reference_y) or not all(
@@ -383,6 +392,19 @@ def time_complete_owner(
         "isoexec": (bindings.isoexec, lambda: iso_forward(trainer), iso_backward),
         "released": (bindings.isoexec, lambda: iso_forward(released), iso_backward),
     }
+    if previous is not None:
+        arms["previous"] = (bindings.isoexec, lambda: iso_forward(previous), iso_backward)
+    use_dominant = []
+    if args.previous_owner_root is not None:
+        from unittest.mock import patch
+        original = grouped_bf16.dominant_training_roots
+        def record(*values):
+            result = original(*values)
+            use_dominant.append(result is not None)
+            return result
+        bindings.isoexec()
+        with patch.object(grouped_bf16, "dominant_training_roots",record):
+            iso_backward(iso_forward(trainer))
     med, raw, clean = measure_backward(arms, args.rounds, args.replays, include_forward=True)
     profiles = {}
     if args.cupti:
@@ -411,6 +433,7 @@ def time_complete_owner(
                 native_dispatch=bindings.receipt(),
                 native_input="already expert-sorted",
                 isoexec_input="incoming order, new route and descriptor tables each call",
+                dominant_owner_selected=any(use_dominant),
                 forward_backward_profiles=profiles,
                 trainer_grouped_owner=use_grouped,
                 device=str(torch.cuda.get_device_properties(0).uuid),
@@ -435,6 +458,7 @@ def main():
     parser.add_argument("--ep", type=int, default=32)
     parser.add_argument("--owner", type=int, default=0)
     parser.add_argument("--gradient-ablation", action="store_true")
+    parser.add_argument("--previous-owner-root",type=Path,help="interleave the prior production owner on this batch")
     parser.add_argument("--whole-owner-only", action="store_true", help="fresh live owner call versus stock TEGroupedMLP")
     parser.add_argument("--time-forward-backward", action="store_true", help="also interleave a full projection forward and backward")
     parser.add_argument("--activation-corpus", type=Path, help="released-layer BF16 prompt activation safetensors")
