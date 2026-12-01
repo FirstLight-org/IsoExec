@@ -139,7 +139,9 @@ def main():
         head_width, latent_width = g.qk_nope_head_dim, w.kv_a_norm.numel()
         assert head_width == g.v_head_dim == 256 and latent_width == 512
         unit = Axis(1, 0)
-        placed = Placement(Axis(degree, 0), unit, unit, unit, unit, unit, "engine", 8, "fp32")
+        # These three operators own disjoint output heads. No collective is part of the timed shard.
+        # A sentinel lets the generic placement construct its unused row-parallel callable.
+        placed = Placement(Axis(degree, 0, object()), unit, unit, unit, unit, unit, "engine", 8, "fp32")
         shard = Bf16CheckpointProjections(placed, 8, 128)
         q_weight = replace(w.q_b_proj, master=w.q_b_proj.master[:local_heads*head_width])
         kv_weight = w.kv_b_proj[:local_heads*(head_width+g.v_head_dim)]
