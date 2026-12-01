@@ -16,7 +16,7 @@ At TP8 the IsoExec prefix cache holds 1,534,080 bytes for one rank’s KDA state
 
 ## Validation status on December 1, 2026
 
-The full official BF16 checkpoint passed the static four-node placement and parameter-inventory check. The engine and trainer declare the same program identity, `86ba0a6c155b8df4`. On two B200 GPUs, the TP2 dense down projection matched the TP1 reference on all 4,096 output words per rank. The two-rank CPU expert-exchange tests also check input and parameter gradients, including ranks with zero home tokens. The 32-GPU training comparison and its 1.10 performance target still require a measured run on the allocation.
+The full official BF16 checkpoint passed the static four-node placement and parameter-inventory check. Both large-batch launchers passed SkyRL configuration validation. IsoExec reports the full-model program digest `01e73bbc83c16886` and the layer-schedule digest `86ba0a6c155b8df4` for both placements. On two B200 GPUs, the TP2 dense down projection matched the TP1 reference on all 4,096 output words per rank. The two-rank CPU expert-exchange tests also check input and parameter gradients, including ranks with zero home tokens. The 32-GPU training comparison and its 1.10 performance target still require a measured run on the allocation.
 
 ## Install the pinned runtime
 
