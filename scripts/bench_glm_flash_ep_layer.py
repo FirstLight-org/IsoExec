@@ -303,12 +303,12 @@ def run(args, cfg, device):
     if args.post_down_mega:
         if info["checkpoint_dtype"] != "bf16" or args.control_overlap:
             raise ValueError("persistent expert comparison requires a BF16 checkpoint and one candidate arm")
-        iso.prepare_engine_experts(weights, engine_tp, engine_ep, max(*args.decode, *args.prefill, 1))
+        iso.prepare_engine_experts(weights, engine_tp, engine_ep, cfg.scheduler_config.max_num_batched_tokens)
         prepared = iso.persistent
         if prepared is None:
             raise ValueError("production engine did not admit the persistent expert implementation on this placement")
         info["post_down_mega"] = dict(gate_leaves=prepared.schedule.gate_segments, down_leaves=1,
-                                      rows_per_rank=prepared.workspace.cap)
+                                      rows_per_rank=prepared.workspace.cap, scheduler_tokens=cfg.scheduler_config.max_num_batched_tokens)
 
     def run_shape(phase, tokens):
         # Keep graph objects scoped to a single shape. Releasing an old graph within the next
@@ -480,6 +480,8 @@ def main():
                         help="benchmark one local device using a private rendezvous without torchrun")
     parser.add_argument("--decode", nargs="*", type=int, default=[2, 8, 16])
     parser.add_argument("--prefill", nargs="*", type=int, default=[64, 256])
+    parser.add_argument("--engine-step-capacity", type=int,
+                        help="fixed maximum scheduled tokens for both real engine providers across the shape sweep")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--replays", type=int, default=5)
     parser.add_argument("--control-overlap", help="interleave a second IsoExec mode using the same weights and inputs")
@@ -523,9 +525,12 @@ def main():
     # The FP8 comparison pins the existing TRT-LLM control. BF16 uses the native serving backend
     # selected for the published checkpoint; its actual kernel class is retained in every measurement.
     kernels = KernelConfig(moe_backend="flashinfer_trtllm") if model.quantization is not None else KernelConfig()
+    largest = max([1, *args.decode, *args.prefill])
+    if args.engine_step_capacity is not None and args.engine_step_capacity < largest:
+        parser.error("--engine-step-capacity must cover the largest timed step")
     scheduler = SchedulerConfig.default_factory(
         max_model_len=model.max_model_len,
-        max_num_batched_tokens=max([SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS, *args.decode, *args.prefill]))
+        max_num_batched_tokens=args.engine_step_capacity or max(SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS, largest))
     cfg = VllmConfig(model_config=model, parallel_config=pc, kernel_config=kernels, scheduler_config=scheduler)
     rendezvous = TemporaryDirectory(prefix="glm-ffn-rdzv-") if args.single_device else nullcontext(None)
     with rendezvous as directory, set_current_vllm_config(cfg), torch.no_grad():

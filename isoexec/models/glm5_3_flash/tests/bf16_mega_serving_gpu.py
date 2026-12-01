@@ -17,6 +17,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--release-shape", action="store_true")
+    p.add_argument("--capacity", type=int, default=128)
     args = p.parse_args()
     world = int(os.getenv("WORLD_SIZE", "1"))
     device = torch.device("cuda", int(os.getenv("LOCAL_RANK", "0")))
@@ -52,7 +53,7 @@ def main():
                 return out
             sync_each = patch.object(mega, "_call", synchronized)
         with sync_each:
-            engine.prepare_engine_experts(w, tp, ep, 128)
+            engine.prepare_engine_experts(w, tp, ep, args.capacity)
         assert engine.persistent is not None
         oracle = bf16.Bf16CheckpointProjections(None, 1, 128)
         oracle.grouped = False
