@@ -88,8 +88,15 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
             S, dP = sd[:, :h], sd[:, h:]
         else:
             Kg = kv.index_select(0, ic.clamp(min=0).reshape(-1)).view(c, K, dqk)
-            S = _bmm_f32(qc, Kg.transpose(1, 2))
-            dP = _bmm_f32(dO[t0:t1], Kg[:, :, :dv].transpose(1, 2))
+            if dv == dqk:
+                # Scores and their output cotangents contract over the same key features.
+                # Reuse the packed head rows for the key/value gradient below.
+                B = torch.cat((qc, dO[t0:t1]), dim=1)
+                sd = _bmm_f32(B, Kg.transpose(1, 2))
+                S, dP = sd.split(h, dim=1)
+            else:
+                S = _bmm_f32(qc, Kg.transpose(1, 2))
+                dP = _bmm_f32(dO[t0:t1], Kg[:, :, :dv].transpose(1, 2))
         if recompute_delta:
             ext.score_delta(S, dP, lse[t0:t1], ic, delta[t0:t1], float(softmax_scale))
         A = torch.empty((c, 2 * h, K), dtype=torch.bfloat16, device=q.device)
@@ -104,10 +111,10 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
             rows = torch.empty((c, K, dqk), dtype=torch.float32, device=q.device)
             ext.ggemm_rows(A, qc, dO[t0:t1], rows)
         else:
-            B = torch.empty((c, 2 * h, dqk), dtype=torch.bfloat16, device=q.device)
-            B[:, :h] = qc
-            B[:, h:, :dv] = dO[t0:t1]
-            if dv < dqk:
+            if dv != dqk:
+                B = torch.empty((c, 2 * h, dqk), dtype=torch.bfloat16, device=q.device)
+                B[:, :h] = qc
+                B[:, h:, :dv] = dO[t0:t1]
                 B[:, h:, dv:].zero_()
             rows = _bmm_f32(A.transpose(1, 2), B)      # [c, K, dqk]
             del B
