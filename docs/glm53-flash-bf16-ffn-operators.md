@@ -33,7 +33,7 @@ These are the grouped local expert implementation’s own paired-policy stage ti
 | routed.fc2 | 673.27 | 900.04 |
 | routed.restore_and_post_fc2_fp32_combine | 17.90 | 71.28 |
 
-On the two prefill shapes, native and IsoExec select identical top-8 sets for every token and produce equal gate logits. The independent policy check compares all 4,194,304 or 16,777,216 final BF16 output elements and all selected expert IDs and scores.
+On the two prefill shapes, the native and IsoExec gate logits are equal. Applying the same selector to either set of logits gives identical top-8 sets for every token. The stock monolithic kernel keeps its chosen expert IDs internal. The independent policy check compares all 4,194,304 or 16,777,216 final BF16 output elements and all selected expert IDs and scores.
 
 | Stock eager activity from one CUDA profile | M1024 μs | M4096 μs |
 |---|---:|---:|
