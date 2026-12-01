@@ -348,7 +348,7 @@ def main():
                 policy_check = (
                     "stock native control"
                     if a.arm == "native"
-                    else "equation, row permutation and fixed 32-slice implementation; policy-generator integration pending"
+                    else "equation reference and bitwise row-permutation checks"
                 )
                 if a.arm == "isoexec":
                     declared = None
@@ -424,8 +424,10 @@ def main():
                     correctness=passed,
                 )
                 if name in ("mhc_pre_norm", "mhc_post_pre_norm"):
-                    rec["mhc_program"] = (policy_split.declaration(geom.hidden, mhc_region) if mhc_region
-                                          else "native" if a.arm == "native" else "legacy_32_slices")
+                    if mhc_region is not None:
+                        rec["mhc_program"] = policy_split.declaration(geom.hidden, mhc_region)
+                    else:
+                        rec["mhc_program"] = "native" if a.arm == "native" else "legacy_32_slices"
                 if passed and not a.check_only:
                     times, rejected = measure(fn, xs, a.rounds, a.replays)
                     rec.update(
