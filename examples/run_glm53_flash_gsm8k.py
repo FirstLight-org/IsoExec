@@ -93,9 +93,11 @@ def main():
     if args.native:
         print("[GLM-5.3-Flash] stock SkyRL and vLLM, BF16 checkpoint", flush=True)
     else:
-        print(f"[GLM-5.3-Flash AUDIT] trained set: " + ("ROUTED EXPERTS FROZEN (ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS=1: the router, "
+        projection_audit = ("engines hold FP8 operands only" if geometry.checkpoint_fp8
+                            else "engine and trainer load published BF16 weights directly")
+        print("[GLM-5.3-Flash AUDIT] trained set: " + ("ROUTED EXPERTS FROZEN (ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS=1: the router, "
           "the shared experts and every other tensor are trained; mlp.experts.* are not)" if freeze == "1"
-          else "routed experts trained (the recipe's set)") + "; engines hold no FP8 master (operands only)", flush=True)
+          else "routed experts trained (the recipe's set)") + "; " + projection_audit, flush=True)
     worker_env = {"ISOEXEC_GLM53_DEPLOYMENT": deployment_path, "ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS": freeze}
     for name in ("ISOEXEC_GLM53_EP_OVERLAP", "ISOEXEC_GLM53_PROFILE", "ISOEXEC_GLM53_OPERAND_DIGEST", "ISOEXEC_PREBUILT_DIR", "ISOEXEC_PREBUILT_ONLY",
                  "GLM_VLLM_EVENTS", "OMP_NUM_THREADS", "SKYRL_FROZEN_OFFLOAD_DIR", "SKYRL_ROLLOUT_AUDIT_LOG",

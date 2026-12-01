@@ -1,4 +1,4 @@
-"""Write a reduced-depth GLM-5.3-Flash checkpoint: chosen decoder layers of the released FP8 checkpoint, byte for byte.
+"""Write a reduced-depth GLM-5.3-Flash checkpoint: chosen decoder layers of the released FP8 or BF16 checkpoint, byte for byte.
 
     python examples/prepare_glm53_slice.py --source /path/GLM-5.3-Flash --layers 0,1,2,3,4,7 --out /path/slice
     python examples/prepare_glm53_slice.py --source ... --layers ... --plan        # sizes only (headers, no payload)
