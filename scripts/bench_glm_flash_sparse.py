@@ -64,6 +64,7 @@ def main():
     parser.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--decode", action="store_true", help="one query per request, each with disjoint KV pages")
     parser.add_argument("--table-context", type=int, help="runtime block-table capacity in tokens (e.g. 2048)")
+    parser.add_argument("--compare-live", action="store_true", help="also run the leaf using device-resident per-row member lengths")
     parser.add_argument("--native", action="store_true", help="include vLLM's FlashInfer sparse MLA backend call")
     parser.add_argument("--smoke", action="store_true", help="run both replay correctness checks and skip timings")
     args = parser.parse_args()
@@ -96,6 +97,8 @@ def main():
             calls[label] = capture(lambda: dualrail_attn(q, kv, lists[:, :w], 1 / 16))
     table_width = launch_width(args.table_context if args.table_context is not None else c)
     calls["engine_default"] = capture(lambda: dualrail_attn(q, kv, lists[:, :table_width], 1 / 16))
+    if args.compare_live:
+        calls["live_lengths"] = capture(lambda: dualrail_attn(q, kv, lists[:, :table_width], 1/16, topk_length=lens))
     if args.native:
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
         workspace = torch.zeros(394 * 1024 * 1024, dtype=torch.int8, device="cuda")
@@ -124,9 +127,16 @@ def main():
     native_q.copy_(torch.randn(q.shape, generator=generator).cuda().to(native_q.dtype))
     if args.kv == "fp8":
         q.copy_(native_q)
-    lists.copy_(reference_lists(r, c, generator, decode=args.decode))
+    probe_context = max(1 if args.decode else r, c - 63) if args.compare_live else c
+    lists.copy_(reference_lists(r, probe_context, generator, decode=args.decode))
     native_lists[:, :KCAP].copy_(lists)
+    lens.copy_((lists >= 0).sum(-1, dtype=torch.int32))
     check()
+    if probe_context != c:
+        lists.copy_(reference_lists(r, c, generator, decode=args.decode))
+        native_lists[:, :KCAP].copy_(lists)
+        lens.copy_((lists >= 0).sum(-1, dtype=torch.int32))
+        check()
     if args.smoke:
         print("output_lse_bitwise=pass")
         return
