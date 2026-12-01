@@ -80,16 +80,18 @@ bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --validate-only
 
 On the reserved hosts, enable the site's working NCCL/IB fabric and set `HEAD_IP`, per-host `NODE_IP` and `NODE_RANK` (0 through 3). Keep single-host loopback settings out of these worker environments. Trainer EP32 spans the four nodes. Real weights and full-precision reduction values are exchanged over their declared groups. SkyRL maps colocated sampler weight transfer to CUDA IPC on each engine worker, with trainer-side reshaping/communication for the new placement.
 
-If checking NCCL placement ahead of the first run, execute the local engine command on each node, then launch the trainer command concurrently on all four. These commands exercise the process groups. Full training additionally exercises real MoE forward/backward, weight transfer, memory peaks and the next rollout.
+To record NCCL placement before the first run, execute the engine command separately on each node, then launch the trainer command concurrently on all four. Each launch records the global rank, hostname and boot ID, physical GPU UUID, process-visible CUDA ordinal, and observed TP and EP group membership. The trainer check requires eight distinct devices on each of four hosts. Its EP32 group verifies 4 KiB at both the receiving and returning endpoints for all 1,024 directed pairs, including 768 between hosts. Each TP8/EP8 engine should report 64 host-local pairs. A rank-zero JSON file records each launch. Full training exercises the placements chosen by Ray, MoE gradients, weight transfer, memory peaks and the next rollout.
 
 ```bash
 cd "$CODE/IsoExec"
 DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
 "$RUNTIME/venv/bin/torchrun" --standalone --nproc-per-node=8 -m isoexec.models.glm5_3_flash.preflight \
-  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side engine --skip memory,prebuilt
+  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side engine --skip memory,prebuilt \
+  --rank-receipt "$RUN_ROOT/ranks-engine-${NODE_RANK}.json"
 "$RUNTIME/venv/bin/torchrun" --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --master-addr="$HEAD_IP" --master-port=29642 -m isoexec.models.glm5_3_flash.preflight \
-  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side trainer --skip memory,prebuilt
+  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side trainer --skip memory,prebuilt \
+  --rank-receipt "$RUN_ROOT/ranks-trainer.json"
 ```
 
 Use a dedicated Ray cluster with exactly four eight-GPU hosts. With a fresh allocation, start the head on node 0 and join it from nodes 1–3 using the managed runtime. Choose a free port and reachable IP addresses.
