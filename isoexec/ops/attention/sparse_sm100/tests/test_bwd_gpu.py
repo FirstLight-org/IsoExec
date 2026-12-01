@@ -116,3 +116,40 @@ def test_rb6_repeat_and_rb3_batch():
     _count("R-B3 batch composition (OPTIONAL, recorded: dq elements that differ alone vs in the batch)", dq1.numel(), 0,
            differing=b3)
     assert bad == 0
+
+
+@pytest.mark.parametrize("keys,queries,width", [(5, 7, 36), (512, 271, 512), (2049, 19, 64)])
+def test_key_owner_preserves_each_ordered_fp32_word(keys, queries, width):
+    from isoexec.ops.attention.sparse_sm100._extension import extension
+
+    gen = torch.Generator().manual_seed(451)
+    slots = 12
+    idx = torch.randint(keys - 1, (queries, slots), generator=gen).sort(dim=1).values.int()
+    # Include repeated keys within a row, empty rows, row-stride padding, and an unselected final key.
+    idx[:, 1] = idx[:, 0]
+    idx[1::3, -2:] = -1
+    lengths = torch.randint(slots + 1, (queries,), generator=gen, dtype=torch.int32)
+    lengths[::5] = 0
+    rows = torch.randn(queries, slots, width, generator=gen)
+    rows[::3] *= 8192.
+    initial = torch.randn(keys, width, generator=gen)
+    initial[-1].fill_(-0.)
+    expected = initial.clone()
+    for q in range(queries):
+        for pos in range(int(lengths[q])):
+            key = int(idx[q, pos])
+            if key >= 0:
+                expected[key].add_(rows[q, pos])
+
+    accumulator = initial.cuda()
+    device_rows = rows.cuda()
+    device_idx = torch.full((queries, slots + 4), -1, dtype=torch.int32, device="cuda")
+    device_idx[:, :slots] = idx.cuda()
+    device_idx = device_idx[:, :slots]
+    device_len = lengths.cuda()
+    ext = extension("bwd")
+    for start in range(0, queries, 267):
+        stop = min(start + 267, queries)
+        ext.reduce(device_rows[start:stop], device_idx[start:stop], device_len, start, accumulator)
+        torch.cuda.synchronize()
+    assert torch.equal(expected.view(torch.int32), accumulator.cpu().view(torch.int32))
