@@ -366,6 +366,10 @@ def admit(g: GlmGeometry, d: Deployment) -> None:
     admit_engine(g, d, declared)
     admit_trainer(g, d, declared)
     parallel = max(d.engine.tp, d.engine.ep, d.trainer.tp, d.trainer.ep) > 1
+    if not g.checkpoint_fp8:
+        if d.trainer.tp > 1 or d.trainer.ep > 1:
+            raise GlmConfigError("GLM_BF16_TRAINER_PARALLEL", "the direct BF16 trainer supports TP1/EP1")
+        return
     if parallel and d.projection != "fp8_checkpoint":
         raise GlmConfigError("GLM_PROJECTION_PARALLEL", f"projection {d.projection!r} runs at TP 1 / EP 1 only: the K "
                              f"shards and the EP exchange are the fp8_checkpoint kernels'")
@@ -390,6 +394,12 @@ def projection_identity(g: GlmGeometry, d: Deployment) -> dict:
     ``fp8_checkpoint`` it also includes the schedule hashes of the projection classes whose shape the geometry fixes (the divisible
     attention output projection, a local projection) and the MoE expert program's segment counts."""
     out = {"declaration": kernel_lane_declaration(d)}
+    if not g.checkpoint_fp8 and d.projection == "bf16_master":
+        from isoexec.ops.mm.mm_sm100 import segments
+
+        out["bf16_gemm"] = {**segments.schedule_inputs(), "target_batch": d.target_batch,
+                            "row_parallel": "policy_segtree", "d_max": out["declaration"]["d_max"]}
+        out["bf16_expert_combine"] = "bf16_down_fp32_weighted_ascending_shared_last"
     if d.projection == "fp8_checkpoint":
         from isoexec.ops.mm.glm_fp8_sm100 import deployment as dep
 

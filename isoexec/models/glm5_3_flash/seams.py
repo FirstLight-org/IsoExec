@@ -1042,10 +1042,15 @@ def _require_masters(weights, asked: str) -> None:
             raise EngineRequantizeRefused(w.name, asked)
 
 
-def projections(deployment, fp8_deployment=None):
+def projections(deployment, fp8_deployment=None, *, geom=None, placement=None):
     """The binding ``deployment`` (the shared declaration) selects. ``fp8_checkpoint``: on the FP8 kernel's
     declaration under THIS declaration's target batch (``config.kernel_lane_deployment``)."""
     if deployment.projection == "bf16_master":
+        if geom is not None and not geom.checkpoint_fp8:
+            from .bf16 import Bf16CheckpointProjections
+            from .config import kernel_lane_declaration
+
+            return Bf16CheckpointProjections(placement, kernel_lane_declaration(deployment)["d_max"], deployment.target_batch)
         return Bf16MasterProjections()
     if fp8_deployment is None:
         from .config import kernel_lane_deployment

@@ -43,5 +43,5 @@ def mm_linear(x, w, out_features=None):
     every rank; with a declared target batch it lets the schedule policy cut the K reduction. Left out: one segment."""
     if out_features is None:
         return _SM100Mm.apply(x.contiguous(), w)
-    return _SM100MmRegion.apply(x.contiguous(), w, int(out_features))
+    return _SM100MmRegion.apply(x.contiguous(), w, out_features)
 

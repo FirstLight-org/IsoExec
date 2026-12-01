@@ -107,7 +107,7 @@ def backends():
             settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec", {})
             raw = settings.get("raw_model_config")
             geom = gcfg.geometry(raw) if raw else None
-            if gcfg.deployment_from_env(geom).projection != "fp8_checkpoint":
+            if gcfg.deployment_from_env(geom).projection != "fp8_checkpoint" and (geom is None or geom.checkpoint_fp8):
                 return AttentionCGSupport.NEVER
             return cls._cudagraph_support
 
@@ -281,12 +281,12 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
         from . import graphs
         from .seams import ep1_capacity_path
 
-        if layer.deployment.projection != "fp8_checkpoint":
+        if layer.deployment.projection != "fp8_checkpoint" and layer.geom.checkpoint_fp8:
             raise ValueError(f"{layer_prefix}: projection {layer.deployment.projection!r} has host-side control flow "
                              f"in the MoE; serve it with cudagraph_mode NONE")
         graphs.guard_vllm_capture()            # no capture in a worker that has seen an out-of-memory
         placement = layer.placement
-        if (placement is not None and placement.ep.size > 1) or ep1_capacity_path():
+        if not layer.geom.checkpoint_fp8 or (placement is not None and placement.ep.size > 1) or ep1_capacity_path():
             # the size-class choice of the EP exchange is a host break of the captured step
             if not graphs.chains_for_vllm():
                 raise ValueError(f"{layer_prefix}: decode graphs at EP > 1 need vLLM's Model Runner V2")

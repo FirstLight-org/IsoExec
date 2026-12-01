@@ -85,7 +85,14 @@ def decode_clusters(N: int) -> int:
     return (N + DECODE_TILE_N - 1) // DECODE_TILE_N
 
 
-def schedule(K: int, d_max: int = 1, out_features: int | None = None) -> schedule_policy.Segments:
+@dataclass(frozen=True)
+class Region:
+    """Logical output width and target batch from a model deployment, shared across placements."""
+    out_features: int
+    target_batch: int | None
+
+
+def schedule(K: int, d_max: int = 1, out_features: int | Region | None = None) -> schedule_policy.Segments:
     """The policy's schedule of one shard of a K reduction whose k axis is divisible up to degree ``d_max``.
 
     ``d_max`` is 1 for a column-parallel or replicated weight (k is not sharded; a column shard and a packed
@@ -102,13 +109,16 @@ def schedule(K: int, d_max: int = 1, out_features: int | None = None) -> schedul
         raise ValueError(f"d_max = {d_max} is not a power of two")
     if K < 1 or K % (REDUCER_BLOCK * d_max):
         raise ValueError(f"K = {K} is not {d_max} shard(s) of whole {REDUCER_BLOCK}-term blocks")
-    occupied = None if (TARGET_BATCH is None or out_features is None) else occupancy(out_features, TARGET_BATCH)
+    batch = TARGET_BATCH
+    if isinstance(out_features, Region):
+        batch, out_features = out_features.target_batch, out_features.out_features
+    occupied = None if batch is None or out_features is None else occupancy(out_features, batch)
     return schedule_policy.reduce(K // d_max, b=REDUCER_BLOCK, min_segment=REDUCER_SHORTEST,
                                   p=schedule_policy.workers(TARGET_SM_COUNT, occupied) if occupied else None,
                                   max_segments=REDUCER_SEGMENT_CAP)
 
 
-def segment_count(K: int, dtype, out_features: int | None = None) -> int:
+def segment_count(K: int, dtype, out_features: int | Region | None = None) -> int:
     """Segments of a K reduction that is not sharded along k: the policy's G at d_max = 1.
 
     The width of the tensor a call holds is not an argument: every output column of a region is the same
@@ -119,13 +129,13 @@ def segment_count(K: int, dtype, out_features: int | None = None) -> int:
     return schedule(K, 1, out_features).G
 
 
-def segment_k(K: int, dtype, out_features: int | None = None) -> int:
+def segment_k(K: int, dtype, out_features: int | Region | None = None) -> int:
     """The segment length in K elements: the policy's S at d_max = 1."""
     segment_count(K, dtype)
     return schedule(K, 1, out_features).S
 
 
-def row_parallel_leaves(K: int, d_max: int, out_features: int | None = None) -> int:
+def row_parallel_leaves(K: int, d_max: int, out_features: int | Region | None = None) -> int:
     """Leaves of the fixed tree of a row-parallel (k-sharded) projection: ``d_max`` shards of G segments."""
     return d_max * schedule(K, d_max, out_features).G
 
@@ -703,7 +713,7 @@ def cut_for(M: int, N: int, split: int) -> tuple[str, int]:
 
 def plan_for(M: int, K: int, N: int, dtype, *, family: str | None = None,
              spc: int | None = None, a_rows: int | None = None,
-             mode: int | None = None, out_features: int | None = None) -> Plan:
+             mode: int | None = None, out_features: int | Region | None = None) -> Plan:
     """The execution plan for one call. ``out_features`` is the region's declaration (:func:`schedule`)."""
     split = segment_count(K, dtype, out_features)
     if family is None and spc is None and a_rows is None and mode is None:
@@ -768,7 +778,7 @@ def plan_for(M: int, K: int, N: int, dtype, *, family: str | None = None,
                      f"mode={mode}")
 
 
-def legal_plans(M: int, K: int, N: int, dtype, out_features: int | None = None) -> list[Plan]:
+def legal_plans(M: int, K: int, N: int, dtype, out_features: int | Region | None = None) -> list[Plan]:
     """Every compiled plan that serves this shape under the policy's segment count."""
     split = segment_count(K, dtype, out_features)
     return plans_at_split(M, K, N, split)
@@ -833,7 +843,7 @@ def root_plans(M: int, K: int, N: int, split: int) -> list[Plan]:
     return out
 
 
-def root_plan_for(M: int, K: int, N: int, dtype, out_features: int | None = None) -> Plan:
+def root_plan_for(M: int, K: int, N: int, dtype, out_features: int | Region | None = None) -> Plan:
     """The production plan when it owns the whole tree per CTA, else a whole-tree fp32-root publisher."""
     p = plan_for(M, K, N, dtype, out_features=out_features)
     if p.spc == p.split:

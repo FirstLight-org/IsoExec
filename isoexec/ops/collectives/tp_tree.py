@@ -77,16 +77,16 @@ def recipe_record(d_max: int) -> dict:
 _POLICY_PLANS: dict = {}
 
 
-def site_plan(plan, k_full: int, out_features: int):
+def site_plan(plan, k_full: int, out_features):
     """The reduction plan of one row-parallel site: d_max (the declared leaf count) shards of the policy's G
     segments each, FP32 leaves. A row-parallel weight's output width is not sharded, so the weight's own N is the
     region width on every rank."""
-    key = (plan.num_leaves, int(k_full), int(out_features))
+    key = (plan.num_leaves, int(k_full), out_features)
     hit = _POLICY_PLANS.get(key)
     if hit is None:
         d_max = plan.num_leaves
         try:
-            g = _reducer_segments().schedule(int(k_full), d_max, int(out_features)).G
+            g = _reducer_segments().schedule(int(k_full), d_max, out_features).G
         except (ValueError, ShardError):    # a shard that is not whole reducer blocks (the plan's own validation
             g = 1                           # speaks), or a host without a GEMM reducer: one segment per shard
         hit = _POLICY_PLANS[key] = type(plan)(num_leaves=d_max * g, leaf_dtype=torch.float32)
@@ -113,7 +113,7 @@ def _reduction_plan(placement: Placement):
     return ReductionPlan(num_leaves=int(placement.leaves), leaf_dtype=torch.float32)
 
 
-def make_row_parallel(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+def make_row_parallel(placement: Placement, *, region_for_width=None) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Compute local projection partials and combine them with the fixed TP tree."""
     _tree_domain(placement, "make_row_parallel")
     tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
@@ -126,11 +126,11 @@ def make_row_parallel(placement: Placement) -> Callable[[torch.Tensor, torch.Ten
             plan_box.append(_reduction_plan(placement))
         return plan_box[0]
 
-    return _make_row_parallel(tp=tp, rank=rank, group=group, get_plan=_plan)
+    return _make_row_parallel(tp=tp, rank=rank, group=group, get_plan=_plan, region_for_width=region_for_width)
 
 
 def _make_row_parallel(
-    *, tp: int, rank: int, group: object | None, get_plan: Callable[[], ReductionPlan],
+    *, tp: int, rank: int, group: object | None, get_plan: Callable[[], ReductionPlan], region_for_width=None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Build the existing projection and autograd callable for a resolved TP group."""
     def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -138,7 +138,8 @@ def _make_row_parallel(
         from pik.linear import row_parallel_linear  # type: ignore
 
         k_full = int(w.shape[1]) * tp
-        plan = site_plan(plan, k_full, int(w.shape[0]))
+        width = int(w.shape[0])
+        plan = site_plan(plan, k_full, region_for_width(width) if region_for_width else width)
         with torch.no_grad():
             return row_parallel_linear(
                 x, w, None, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
@@ -179,6 +180,8 @@ def _make_row_parallel(
             x = x.contiguous()
             if tp > 1 and x.dim() == 2 and not (torch.is_grad_enabled() and (x.requires_grad or w.requires_grad)):
                 plan = get_plan()
+                if region_for_width:
+                    plan = site_plan(plan, int(w.shape[1]) * tp, region_for_width(int(w.shape[0])))
                 from pik import owner as _owner  # type: ignore
 
                 with torch.no_grad():

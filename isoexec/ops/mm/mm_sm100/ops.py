@@ -217,7 +217,7 @@ def _empty_ws(device: torch.device) -> torch.Tensor:
 
 
 def mm_sm100(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor | None = None,
-             out_features: int | None = None) -> torch.Tensor:
+             out_features: int | seg.Region | None = None) -> torch.Tensor:
     """``a[M,K] @ b[K,N]`` with ``b = W.t()``; bf16 in, fp32 accumulate, bf16 out.
 
     ``out_features`` is the region's declared output width (``segments.schedule``): the logical weight's, the same

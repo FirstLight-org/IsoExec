@@ -102,6 +102,7 @@ def test_the_schedule_reads_only_K_d_max_and_the_declarations():
     names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     allowed = {"K", "d_max", "REDUCER_BLOCK", "REDUCER_SHORTEST", "schedule_policy", "reduce", "Segments",
                "out_features", "occupancy", "occupied", "workers", "TARGET_BATCH", "TARGET_SM_COUNT",
+               "Region", "batch", "target_batch",
                "REDUCER_SEGMENT_CAP"}
     extra = names - allowed - set(dir(builtins))
     assert not extra, f"schedule reads undeclared names: {sorted(extra)}"

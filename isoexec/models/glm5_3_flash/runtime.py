@@ -587,7 +587,7 @@ class GlmLayer(_Member, Component):
             raise PlacementError(f"{self.site}: the layer body needs allocated parameters")
         if self._body is None or self._body[1] is not anchor:
             tp, ep = self.transports()
-            block = GlmBlock(self.geom, self.index, self.weights(), projections(self.deployment),
+            block = GlmBlock(self.geom, self.index, self.weights(), projections(self.deployment, geom=self.geom, placement=self.placement),
                              latent_cache=self.deployment.latent_cache, tp=tp, ep=ep)
             # the loaded operands as they are (the released codes); a side that derives (not an engine) records
             # the masters' state, the baseline of "this tensor's master was updated"

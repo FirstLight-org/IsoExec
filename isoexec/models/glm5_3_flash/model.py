@@ -259,7 +259,7 @@ class GlmModel:
         deployment = deployment or gcfg.deployment_from_env(geom)
         gcfg.admit(geom, deployment)
         weights = weights or ModelWeights.from_checkpoint(path, geom, device)
-        return GlmModel(geom, weights, bind_projections(deployment), latent_cache=deployment.latent_cache)
+        return GlmModel(geom, weights, bind_projections(deployment, geom=geom), latent_cache=deployment.latent_cache)
 
     def trainable(self):
         return self.w.trainable()
