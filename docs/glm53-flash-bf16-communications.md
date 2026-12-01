@@ -42,7 +42,7 @@ At 128 rows, the TP4 CPU gather/tree took 18.72 ms and native SUM followed by a 
 
 ## Physical two-B200 NCCL controls
 
-Two distinct B200s on one host ran TP2/EP2 with hidden width 4,096. Five timed rounds report synchronized wall time on the slowest rank. The 128-row KDA output tree, starting from an already computed FP32 subtree on each rank, measured 107.45 µs versus 54.21 µs for stock SUM and the BF16 cast. The exact adjacent-rank tree passed for 1, 32 and 128 rows. A 1,048,576-element replicated FP32 gradient passed its rank-order check and took 498.52 µs versus 72.16 µs for stock SUM. At two ranks the current ordered-gradient dispatcher uses the chunked gather. The owner-sharded implementation starts at three ranks for sufficiently large tensors.
+Two distinct B200s on one host ran TP2/EP2 with hidden width 4,096. Five timed rounds report synchronized wall time on the slowest rank. The 128-row KDA output tree, starting from an already computed FP32 subtree on each rank, measured 107.45 µs versus 54.21 µs for stock SUM and the BF16 cast. The exact adjacent-rank tree passed for 1, 32 and 128 rows. A 1,048,576-element replicated FP32 gradient passed its rank-order check and took 498.52 µs versus 72.16 µs for stock SUM. That build used the chunked gather at two ranks. The owner-sharded implementation starts at three ranks for sufficiently large tensors.
 
 In the 128-row EP test the deliberately empty first home rank left 127 tokens on the second. With spread routes, the two owners received 511 and 505 rows. The three already-packed IsoExec exchanges took 131.9 µs, versus 125.2 µs using the stock primitives. Under skew the ownership was 893 and 123 rows and the corresponding times were 170.0 and 149.7 µs. Planning, packing, exchanging, labeling the received rows and restoring them to the original token slots took 511.5 and 515.5 µs for the two inputs. All owner, slot and root checks passed. These controls isolate transport and restoration from the expert GEMMs. [Two-B200 individual rounds and checks](glm53-flash-bf16-comm-nccl-tp2.jsonl)
 
@@ -82,3 +82,9 @@ One FP32 node per TP rank reaches the merge. On supported peer groups the existi
 | 259 | 46.95 | 67.34 | 0.697× |
 
 A separate two-rank test checked the frozen CUDA tree on six row counts, three graph replays with changed operands, the lifetime of a prior result and the FP32 adjoint. A 257-column case exercised the gather fallback. Four-process Gloo tests exercise a cancellation-sensitive four-rank tree. Physical TP4/TP8 timing remains open. [Per-rank UUIDs and rounds](glm53-flash-bf16-comm-nccl-tp2.jsonl)
+
+## Two-rank replicated FP32 gradient on NVLink
+
+The gradient policy folds the sources in ascending group rank. For exactly two ranks that operation is one FP32 add with rank 0 on the left. The admitted PIK peer kernel places both operands in that order. The output keeps all FP32 bits. Larger groups continue to use the ascending rank fold. The two-rank path falls back to the original collective when peer access, layout or buffer capacity precludes the fast path.
+
+For 1,048,576 FP32 elements on two physical B200s, the median of nine synchronized slowest-rank timings was **65.00 µs against 65.73 µs for NCCL SUM (0.989×)**. The same run measured the previous chunked gather and fold at 298.29 µs. The device test checked six sizes from 8 to 1,048,579, including odd tails, cancellation, signed zero, subnormals and NaNs. Three changed-input CUDA graph replays per size reproduced the ordered oracle word for word. The four-node training recipe uses EP32 for router and shared gradients and needs its own measurement. [Nine per-round measurements and graph checks](glm53-flash-bf16-comm-nccl-tp2.jsonl)
