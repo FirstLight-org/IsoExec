@@ -32,6 +32,51 @@ from isoexec.models.glm5_3_flash.seams import MlpWeights, MoeWeights, ProjWeight
 from isoexec.ops.moe.ep_fixed_order import DistComm
 
 
+
+class BenchmarkBindings:
+    """Restore vLLM's original ATen CUDA registrations between the two arms of this process."""
+
+    operators = ("aten::mm", "aten::addmm", "aten::bmm", "aten::bmm.dtype")
+
+    def __init__(self):
+        from isoexec.models.deepseek_v4_1_flash import providers
+        from isoexec.ops.mm import mm_runtime_seam
+
+        if providers._GEMM_LIB is not None:
+            raise RuntimeError("the BF16 native control needs a fresh process before IsoExec provider installation")
+        self.providers = providers
+        self.module = mm_runtime_seam._runtime_module()
+        self.stock = {k: getattr(self.module, k) for k in ("matmul_persistent", *mm_runtime_seam._REBIND_WRAPPERS)
+                      if self.module is not None and hasattr(self.module, k)}
+        self.dispatch = self._dispatch()
+        self.installed = False
+        self.iso_symbols = {}
+
+    @classmethod
+    def _dispatch(cls):
+        return {op: next(line for line in torch._C._dispatch_dump_table(op).splitlines() if line.startswith("CUDA:"))
+                for op in cls.operators}
+
+    def native(self):
+        if self.installed:
+            self.providers._GEMM_LIB._destroy()
+            self.providers._GEMM_LIB = None
+            for name, original in self.stock.items():
+                setattr(self.module, name, original)
+            if self._dispatch() != self.dispatch:
+                raise RuntimeError("native ATen CUDA registrations differ after removing the IsoExec GEMM override")
+            self.installed = False
+
+    def isoexec(self):
+        if not self.installed:
+            self.providers.install_projection_gemm()
+            if self.iso_symbols:
+                for name, selected in self.iso_symbols.items():
+                    setattr(self.module, name, selected)
+            else:
+                self.iso_symbols = {k: getattr(self.module, k) for k in self.stock}
+            self.installed = True
+
 def load_layer(path, layer_index, cfg, ep, device):
     index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
     prefix = f"model.language_model.layers.{layer_index}.mlp"
@@ -86,6 +131,7 @@ def load_layer(path, layer_index, cfg, ep, device):
     if fp8 and "TrtLlmFp8" not in backend:
         raise RuntimeError(f"expected TRT-LLM FP8 experts, got {backend}")
     info = dict(checkpoint_dtype="fp8" if fp8 else "bf16", backend=backend, native_prepare_finalize=type(kernel.prepare_finalize).__name__,
+                native_aten_control="restored_and_verified" if not fp8 else None,
                 native_ep=native.ep_size, native_tp=native.tp_size, native_local_routed=native.n_local_physical_experts,
                 native_sequence_parallel=native.is_sequence_parallel)
     if (native.ep_size, native.tp_size, native.n_local_physical_experts) != (ep.size, ep.size, len(ep.owned)):
@@ -133,7 +179,7 @@ def replay_sizes(event_paths, capture_sizes=()):
     return counts, graphs
 
 
-def measure(funcs, rounds, replays, modes):
+def measure(funcs, rounds, replays, modes, *, bindings=None):
     samples = {key: [] for key in funcs}
     clean = []
     pynvml.nvmlInit()
@@ -145,6 +191,8 @@ def measure(funcs, rounds, replays, modes):
     for rnd in range(rounds):
         occupied = has_other_process()
         for key in keys[rnd % len(keys):] + keys[:rnd % len(keys)]:
+            if bindings is not None:
+                (bindings.native if key.startswith("vllm") else bindings.isoexec)()
             if key in modes:
                 os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes[key]
             dist.barrier()
@@ -198,6 +246,14 @@ def run(args, cfg, device):
     info.update(ranks=ranks, cuda=torch.version.cuda, torch_version=torch.__version__, layer=args.layer)
     if tp.rank == 0:
         print(json.dumps(info), flush=True)
+    bindings = BenchmarkBindings() if info.get("checkpoint_dtype") == "bf16" else None
+    if getattr(args, "ffn_components", False):
+        if ep.size != 1 or info["checkpoint_dtype"] != "bf16" or not iso.grouped:
+            raise ValueError("--ffn-components requires official BF16, grouped experts, and one rank")
+        from glm_flash_bf16_components import run_components
+        run_components(args, cfg, native, iso, weights, info, measure, bindings)
+        return
+
     def run_shape(phase, tokens):
         # Keep graph objects scoped to a single shape. Releasing an old graph within the next
         # capture invalidates the recording, including when a local name is rebound by a with statement.
@@ -210,8 +266,12 @@ def run(args, cfg, device):
         generator = torch.Generator(device=device).manual_seed(790 + tokens)
         x = torch.randn(tokens, weights.router.shape[1], dtype=torch.bfloat16, device=device, generator=generator)
         def ours():
+            if bindings is not None:
+                bindings.isoexec()
             return iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=phase == "decode")
         def theirs():
+            if bindings is not None:
+                bindings.native()
             return native(x)
         with set_forward_context(None, cfg, num_tokens=tokens):
             modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
@@ -219,10 +279,14 @@ def run(args, cfg, device):
                 theirs()
             ours()
             torch.cuda.synchronize()
+            if bindings is not None:
+                bindings.native()
             native_graph = torch.cuda.CUDAGraph()
             with graph_capture(device) as capture_context:
                 with torch.cuda.graph(native_graph, stream=capture_context.stream):
                     native_out = theirs()
+            if bindings is not None:
+                bindings.isoexec()
             if phase == "decode":
                 with graphs.capture() as chain:
                     iso_out = ours()
@@ -252,6 +316,8 @@ def run(args, cfg, device):
                 # The direct-BF16 oracle executes every expert independently on the declared K tree.
                 bf16 = info.get("checkpoint_dtype") == "bf16"
                 reference = patch.object(iso, "grouped", False) if bf16 else nullcontext()
+                if bindings is not None:
+                    bindings.isoexec()
                 with reference, patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
                     ref = iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=False)
                 native_ref = theirs()
@@ -287,7 +353,8 @@ def run(args, cfg, device):
                 dist.all_reduce(rel, op=dist.ReduceOp.MAX)
                 checks.append(dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
                                    native_relative_l2=rel.item()))
-            med, samples, clean = measure(funcs, args.rounds, args.replays, modes)
+            med, samples, clean = measure(funcs, args.rounds, args.replays, modes,
+                                          **({"bindings": bindings} if bindings is not None else {}))
             if tp.rank == 0:
                 mode = modes["isoexec"]
                 transport = "local" if ep.size == 1 else "dispatch_and_return"
@@ -349,12 +416,17 @@ def main():
     parser.add_argument("--replays", type=int, default=5)
     parser.add_argument("--control-overlap", help="interleave a second IsoExec mode using the same weights and inputs")
     parser.add_argument("--capture-prefill", action="store_true", help="also time and verify a capturable prefill arm")
+    parser.add_argument("--ffn-components", action="store_true",
+                        help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
+    parser.add_argument("--ffn-backward", action="store_true", help="include autograd dgrad and wgrad costs")
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
     parser.add_argument("--rl-events", type=Path, nargs="+",
                         help="use shapes observed in these rollout replay logs for decode and prefill")
     parser.add_argument("--rl-capture-sizes", type=int, nargs="+", default=[],
                         help="include padded graph sizes from the rollout's single-DP capture ladder when absent in events")
     args = parser.parse_args()
+    if args.ffn_backward and not args.ffn_components:
+        parser.error("--ffn-backward requires --ffn-components")
     args.observed, args.graph_observed = replay_sizes(args.rl_events, args.rl_capture_sizes) if args.rl_events else ({}, {})
     if args.observed:
         args.decode = sorted(args.observed["decode"])

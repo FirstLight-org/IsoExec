@@ -83,3 +83,29 @@ def test_rollout_scheduled_prefill_and_outer_graph_rows(tmp_path):
     assert scheduled == {"decode": {4: 1}, "prefill": {24: 1, 46: 1}}
     assert graphs == {"decode": {4: 1}, "prefill": {32: 1, 64: 1}}
     assert bench.replay_sizes([path])[1]["prefill"] == {64: 1}
+
+
+def test_native_dispatch_is_restored(monkeypatch):
+    """ATen CUDA override removal/restoration uses only dispatcher metadata and needs no GPU."""
+    from isoexec.models.deepseek_v4_1_flash import providers
+    from isoexec.ops.mm import mm_runtime_seam
+
+    bindings = bench.BenchmarkBindings
+    stock = object()
+    selected = object()
+    module = SimpleNamespace(matmul_persistent=stock)
+    monkeypatch.setattr(mm_runtime_seam, "_runtime_module", lambda: module)
+    monkeypatch.setattr(providers, "_GEMM_LIB", None)
+    def register():
+        lib = torch.library.Library("aten", "IMPL")
+        for name in bindings.operators:
+            lib.impl(name, lambda *args, **kwargs: None, "CUDA")
+        providers._GEMM_LIB = lib
+        module.matmul_persistent = selected
+    monkeypatch.setattr(providers, "install_projection_gemm", register)
+    env = bindings()
+    for _ in range(2):
+        env.isoexec()
+        assert env._dispatch() != env.dispatch and module.matmul_persistent is selected
+        env.native()
+        assert env._dispatch() == env.dispatch and module.matmul_persistent is stock
