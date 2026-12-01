@@ -9,6 +9,8 @@ The four-node recipe uses TP4/DP8/EP32/ETP1 for training and four independent TP
 | KDA O-projection TP merge | Gather one complete FP32 subtree per TP rank, join adjacent subtrees in a balanced tree and round once to BF16. The Gloo suite uses the CPU expression for that tree. The NCCL suite calls the placed CUDA combine implementation. | Native group SUM of the FP32 subtrees followed by BF16 cast. |
 | Dense BF16 row-parallel projection | Physical B200 TP2 passed on both ranks for a released first-layer down projection, M=1, H=4096, K=12288. All 4,096 output words matched TP1. Each rank reported an admitted Lamport class and zero fallbacks. | This hardware receipt covers correctness; isolated B200 latency is pending. |
 
+The trainer activation backward uses FP32 slot vectors in both directions. The per-operand census traces the corresponding Megatron dispatcher and records the ordinary optimizer reduction types. [Gradient wire widths and 32-rank traces](glm53-flash-bf16-gradient-wire.md)
+
 ## One-host transport measurements
 
 One warm-up plus three timed rounds per arm on 2026-12-01, torch 2.14.0+cu130. Values are median milliseconds of the slowest rank per round. CPU scheduling and Gloo socket latency contribute to these measurements. The gradient vector contains 1,048,577 FP32 elements, including a partial final chunk. TP uses 128 rows by 256 columns here. EP widths are 256, top-8, with up to 128 home rows per rank. Rank zero has no home rows. The unskewed case spreads expert IDs across the 288 experts. The skewed variant sends three out of four rows to experts 0 through 7. Cases with 1 and 32 rows and individual round timings are in the data file. [Per-round measurements and checked dimensions](glm53-flash-bf16-comm-gloo.jsonl)
