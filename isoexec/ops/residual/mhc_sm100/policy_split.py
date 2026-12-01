@@ -4,7 +4,6 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
-import torch.nn.functional as F
 
 from isoexec.ops.mm.deepgemm_sm100 import segtree
 from isoexec.ops.mm.mm_sm100 import segments
@@ -38,6 +37,13 @@ def declaration(hidden: int, region: segments.Region):
                       "visits": visits, "leaf_terms": norms.LEAF, "reducer": norms.reducer(norm.S).impl_id}}
 
 
+def projection_partials(x, fn, groups):
+    """Use TMA's bounded N dimension for the 24 live rows and an aligned FP32 output pitch."""
+    storage = x.new_empty((groups, x.size(0), 32), dtype=torch.float32)
+    segtree.partials(x.flatten(1), fn, groups, out=storage[:, :, :24])
+    return storage
+
+
 def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stats=False):
     _check_split(streams, fn, scale, base)
     if fn.dtype != torch.bfloat16:
@@ -45,10 +51,7 @@ def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stat
     lead, hidden = streams.shape[:-2], streams.shape[-1]
     proj, _, lanes, visits = program(hidden, region)
     x = streams.contiguous().view(-1, 4, hidden)
-    # DeepGEMM wants 16-aligned N. Padding unused output channels cannot add a
-    # term to any logical dot product. Read the live weight for every invocation.
-    aligned_fn = F.pad(fn, (0, 0, 0, 8))
-    partials = segtree.partials(x.flatten(1), aligned_fn, proj.G, stable_weight=False)
+    partials = projection_partials(x, fn, proj.G)
     pre, post, comb, col, root, rstd = extension().policy_tail(
         x, partials, scale.contiguous(), base.contiguous(), lanes, visits, float(rms_eps),
         float(eps), int(iters), bool(stats))

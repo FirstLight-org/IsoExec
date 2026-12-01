@@ -39,7 +39,7 @@ __global__ void policy_tail_kernel(const __nv_bfloat16 *x, const float *partial,
     const float inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum, float(4 * hidden)), rms_eps)));
     float roots[Groups];
 #pragma unroll
-    for (int g = 0; g < Groups; ++g) roots[g] = partial[(int64_t(g) * rows + row) * 32 + lane];
+    for (int g = 0; g < Groups; ++g) roots[g] = lane < 24 ? partial[(int64_t(g) * rows + row) * 32 + lane] : 0.f;
     const float root = tree_sum(roots, Groups);
     float pp, coeff;
     tail_forward(lane, __fmul_rn(root, inv), scale, base, eps, iters, pp, coeff);

@@ -125,9 +125,7 @@ def smoke():
     region = segments.Region(24, 128)
     x, w = data(1)
     # One launch at a time on the first physical invocation.
-    from isoexec.ops.mm.deepgemm_sm100 import segtree
-    fn = F.pad(w.fn, (0, 0, 0, 8))
-    partials = segtree.partials(x.flatten(1), fn, 4, stable_weight=False)
+    partials = policy_split.projection_partials(x, w.fn, 4)
     torch.cuda.synchronize()
     print("projection synchronized", flush=True)
     _, _, lanes, visits = policy_split.program(4096, region)
