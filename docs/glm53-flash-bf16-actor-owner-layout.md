@@ -46,3 +46,5 @@ python scripts/bench_glm_flash_bf16_actor_owner.py "$CHECKPOINT" --tokens 129 --
   --target-batch 37 --route-layout uniform --seed 3709 --whole-owner-only --rounds 5 --replays 3 \
   --frozen-owner-root "$FROZEN" --released-trainer-root "$HISTORICAL"
 ```
+
+[Wide-owner dX follow-up with matched frozen and stock controls](glm53-flash-bf16-wide-owner.md)
