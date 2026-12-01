@@ -98,10 +98,11 @@ def run_components(args, cfg, native, iso, w, info, measure, bindings):
         x = torch.randn((tokens, w.router.shape[1]), dtype=torch.bfloat16, device=device,
                         generator=torch.Generator(device=device).manual_seed(790 + tokens))
         with set_forward_context(None, cfg, num_tokens=tokens):
-            bindings.native()
-            with autotune(tuning_buckets=(tokens,), round_up=True):
-                native(x)
-            actual_native_kernels(native, x, info)
+            if not args.ffn_backward_only:
+                bindings.native()
+                with autotune(tuning_buckets=(tokens,), round_up=True):
+                    native(x)
+                actual_native_kernels(native, x, info)
             bindings.isoexec()
             measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, info, bindings)
 
@@ -112,6 +113,8 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
     modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
 
     def stage(name, candidate, expected, *, control=None, label="vllm", captured=True, shared_check=None):
+        if args.ffn_backward_only and not name.endswith(".backward"):
+            return
         output = candidate()
         verified = exact(output, expected()) if shared_check is None else shared_check
         native_error = None
@@ -153,7 +156,10 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
         bindings.isoexec()
         print(json.dumps(dict(kind="ffn_component", stage=name, median_us=med, round_us=samples,
                               clean_rounds=clean, graph=captured, reference_elements_checked=verified,
-                              compare_native=native_error, replays=args.replays, **tags)), flush=True)
+                              compare_native=native_error, replays=args.replays,
+                              isoexec_over_native=(med["isoexec"] / med["vllm"]
+                                                   if med.get("vllm") and med.get("isoexec") else None),
+                              native_dispatch=bindings.receipt(), **tags)), flush=True)
 
     def dense_fc1():
         return iso.linear(x, dense.gate), iso.linear(x, dense.up)
@@ -184,26 +190,27 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
     stage("router.topk_only_diagnostic", lambda: router.route_select_only(logits, **kw),
           lambda: (ref_ids, ref_scores))
     # vLLM computes the gate logits separately and selects inside the monolithic TRT-LLM call.
-    bindings.native()
-    def native_gate():
-        return unpack_linear(native.gate(x))
-    native_logits = native_gate()
-    native_gate_graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(native_gate_graph):
-        native_gate_out = native_gate()
-    native_gate_graph.replay()
-    native_gate_equal = exact(native_logits, native_gate_out)
-    med, samples, clean = measure({"vllm": native_gate_graph.replay}, args.rounds, args.replays, modes,
-                                  bindings=bindings)
-    print(json.dumps(dict(kind="ffn_component", stage="router.native_logits_only", median_us=med, round_us=samples,
-                          clean_rounds=clean, graph=True, native_elements_checked=native_gate_equal, **tags)), flush=True)
-    bindings.isoexec()
-    if not torch.isfinite(native_logits).all().item():
-        raise AssertionError("nonfinite native gate logits")
-    native_ids, _ = router.route_select_only(native_logits.float(), **kw)
-    print(json.dumps(dict(kind="routing_agreement", different_token_sets=(native_ids != ids).any(1).sum().item(),
-                          logits_relative_l2=((native_logits.float() - logits).norm() / logits.norm()).item(), **tags)),
-          flush=True)
+    if not args.ffn_backward_only:
+        bindings.native()
+        def native_gate():
+            return unpack_linear(native.gate(x))
+        native_logits = native_gate()
+        native_gate_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(native_gate_graph):
+            native_gate_out = native_gate()
+        native_gate_graph.replay()
+        native_gate_equal = exact(native_logits, native_gate_out)
+        med, samples, clean = measure({"vllm": native_gate_graph.replay}, args.rounds, args.replays, modes,
+                                      bindings=bindings)
+        print(json.dumps(dict(kind="ffn_component", stage="router.native_logits_only", median_us=med, round_us=samples,
+                              clean_rounds=clean, graph=True, native_elements_checked=native_gate_equal, **tags)), flush=True)
+        bindings.isoexec()
+        if not torch.isfinite(native_logits).all().item():
+            raise AssertionError("nonfinite native gate logits")
+        native_ids, _ = router.route_select_only(native_logits.float(), **kw)
+        print(json.dumps(dict(kind="routing_agreement", different_token_sets=(native_ids != ids).any(1).sum().item(),
+                              logits_relative_l2=((native_logits.float() - logits).norm() / logits.norm()).item(), **tags)),
+              flush=True)
 
     def append_shared():
         return torch.cat((ids, torch.full_like(ids[:, :1], w.count)), 1)

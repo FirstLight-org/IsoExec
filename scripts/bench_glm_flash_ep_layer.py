@@ -51,6 +51,7 @@ class BenchmarkBindings:
         self.dispatch = self._dispatch()
         self.installed = False
         self.iso_symbols = {}
+        self.restorations = 0
 
     @classmethod
     def _dispatch(cls):
@@ -65,7 +66,12 @@ class BenchmarkBindings:
                 setattr(self.module, name, original)
             if self._dispatch() != self.dispatch:
                 raise RuntimeError("native ATen CUDA registrations differ after removing the IsoExec GEMM override")
+            self.restorations += 1
             self.installed = False
+
+    def receipt(self):
+        return dict(original_aten_cuda=self.dispatch, verified_restorations=self.restorations,
+                    original_vllm_symbols=sorted(self.stock))
 
     def isoexec(self):
         if not self.installed:
@@ -385,7 +391,8 @@ def run(args, cfg, device):
                                       rl_replay_count=args.observed.get(phase, {}).get(tokens),
                                       rl_outer_graph_replay_count=args.graph_observed.get(phase, {}).get(tokens),
                                       rl_capture_sizes=args.rl_capture_sizes,
-                                      capture_prefill=capture_prefill, **info)), flush=True)
+                                      capture_prefill=capture_prefill, native_dispatch=bindings.receipt() if bindings is not None else None,
+                                      **info)), flush=True)
             if args.profile:
                 torch.cuda.synchronize()
                 torch.cuda.cudart().cudaProfilerStart()
@@ -419,12 +426,15 @@ def main():
     parser.add_argument("--ffn-components", action="store_true",
                         help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
     parser.add_argument("--ffn-backward", action="store_true", help="include autograd dgrad and wgrad costs")
+    parser.add_argument("--ffn-backward-only", action="store_true", help="verify forward and time only its backward")
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
     parser.add_argument("--rl-events", type=Path, nargs="+",
                         help="use shapes observed in these rollout replay logs for decode and prefill")
     parser.add_argument("--rl-capture-sizes", type=int, nargs="+", default=[],
                         help="include padded graph sizes from the rollout's single-DP capture ladder when absent in events")
     args = parser.parse_args()
+    if args.ffn_backward_only:
+        args.ffn_backward = True
     if args.ffn_backward and not args.ffn_components:
         parser.error("--ffn-backward requires --ffn-components")
     args.observed, args.graph_observed = replay_sizes(args.rl_events, args.rl_capture_sizes) if args.rl_events else ({}, {})
