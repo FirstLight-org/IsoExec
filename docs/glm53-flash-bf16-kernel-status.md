@@ -2,6 +2,8 @@
 
 The serving measurements use weights from the official 45-layer BF16 release. Tests that load layers 0–3 exercise the distinct tensor geometries with their released parameters. The model contains 34 KDA and 11 sparse attention blocks. Three feed-forward blocks are dense and 42 route to experts. The four-GPU throughput benchmark loads every layer.
 
+[Operator-by-operator coverage, performance exceptions and unmeasured scopes](glm53-flash-bf16-operator-coverage.md)
+
 ## Current serving and training evidence
 
 The B200 serving-mode comparisons below ran the released layer 3 weights in `torch.inference_mode()`, using two sets of actual GSM8K prompt activations and a 4,096-token engine budget. The single-GPU rows include routing, shared and routed experts, and the policy combine. Both inputs matched the independent schedule output byte for byte. Times are CUDA graph medians over nine clean paired rounds.
