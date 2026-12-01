@@ -335,11 +335,22 @@ def stage_backward(stage, iso, ref, w, x, dense, plan, group_x, gu, h, logits, s
                 ys.append(ref.linear(a[lo:hi], e.down))
         checked_backward(name, y, torch.cat(ys), (a, *projection.weights))
 
-    # The roots/score gradient of the BF16 post-FC2 fold, reusing the observed token/slot map.
+    # Actor transport returns FP32 rows and computes the shared BF16 expert on the token home.
     with torch.no_grad():
-        roots = down(h, plan.grouped)
-    slots = trainable(roots[plan.restore.long()])
+        roots = down(h, plan.grouped)[plan.restore.long()]
+    slots = trainable(roots[:, :-1].float().contiguous())
+    shared = trainable(roots[:, -1].contiguous())
     weights = trainable(scores)
-    combined = ordered_fold(slots, weights)
-    expected = torch.stack([ordered_fold(r[None], p[None])[0] for r, p in zip(slots, weights)])
-    checked_backward("routed.post_fc2_fp32_combine", combined, expected, (slots, weights))
+    acc = torch.zeros_like(shared, dtype=torch.float32)
+    for i in range(weights.shape[1]):
+        acc = acc + slots[:, i] * weights[:, i:i + 1]
+    combined = (acc + shared.float()).bfloat16()
+    dy = torch.randn_like(combined)
+    def combine_grads():
+        grad = dy.float()
+        # Each broadcast score has one batch-shaped reduction over hidden. A separate one-row
+        # launch may choose a different FP32 sum tree, unlike the actor's broadcast derivative.
+        dscores = torch.stack([(grad * slots[:, i]).sum(dim=1) for i in range(weights.shape[1])], dim=1)
+        return grad[:, None] * weights[:, :, None], dscores, dy
+    stage("routed.post_fc2_fp32_combine.backward", grad_fn(combined, (slots, weights, shared), dy), combine_grads,
+          captured=False)
