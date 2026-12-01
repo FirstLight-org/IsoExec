@@ -573,6 +573,27 @@ The preceding row kernel waits for packed kg to arrive after solving the triangu
 
 Each local layer median used nine uncontended intervals. Two TP-local shapes plus two off-grid batches, including changing live slots and initialized FP32 state, passed the same independent trainer and record-bit gates. The rolling H16/B128 and H8/B128 profiles only reduced their single row samples by 0.26 and 0.13 µs, while the H16/B79 row sample increased by 0.93 µs. This experiment provides a small improvement in the three rolling layer medians. Its independent row-time samples leave the exact contribution of the earlier copies unresolved. [Frozen source checks, per-round times and kernel-level profiles](glm53-flash-bf16-attention-native.jsonl)
 
+### Transition of immutable KDA prefix pages during captured decode
+
+Each KDA layer in a captured one-token step must resolve a physical state slot. At a 64-token boundary it inherits the preceding immutable page; a fresh request instead clears its first page. The original path constructs a pointer and byte-count entry for each 32 KiB tile in every request and calls vLLM batch_memcpy. The candidate resolves the table and valid mask inside one CUDA launch. A warp checks the next 32 positions, uses a ballot to identify live transitions and assigns stripes of those pages to the grid. Ordinary rows only publish their destination slot. Each copied byte, the convolution window and the FP32 recurrence record keep their previous meaning and storage layout. Trials exercise mutable graph inputs, shared immutable sources, invalid table columns and block IDs, null slots, a self-copy, unaligned rows, incomplete vectors and row padding. The independent oracle derives each expected slot from the host metadata and verifies every byte after two different replays of the same graph, including untouched pages. [Byte transport implementation](../isoexec/ops/kda/slot_reset_sm100/csrc/page.cu) · [Source and complete receipts](glm53-flash-bf16-attention-native.jsonl)
+
+| Local geometry and page condition | Bytes per page | Pages copied or cleared | Original graph, µs | Fused graph, µs | Fused / original |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16/B128, open | 3,068,160 | 0 | 56.56 | 4.60 | 0.081× |
+| H16/B128, mixed | 3,068,160 | 2 | 69.12 | 11.77 | 0.170× |
+| H8/B128, mixed | 1,534,080 | 2 | 66.80 | 7.42 | 0.111× |
+| H16/B79, mixed | 3,068,160 | 1 | 67.84 | 7.17 | 0.106× |
+| H8/B167, mixed | 1,534,080 | 2 | 74.47 | 9.21 | 0.124× |
+| H16/B128, all inherit | 3,068,160 | 128 | 245.76 | 211.20 | 0.859× |
+| H16/B128, all fresh | 3,068,160 | 128 | 196.09 | 82.16 | 0.419× |
+
+Each median has eleven uncontended eight-replay intervals with identical positions and cache allocation layouts across the two captured graphs. At H16/B128 mixed, one separately profiled eager transition launched 44 device kernels in the original path and one in the fused path. These measurements cover only IsoExec's prefix transfer. They exclude the attention layer and have no stock-model denominator. The real four-layer BF16 vLLM scheduler separately passed three waves of 128 GSM8K requests, 32 generated tokens per request, cold/warm/reset APC and the trainer oracle. Its token and FP32 logprob hash matched the preceding implementation. [Physical slots, wave times and independent trainer checks](glm53-flash-bf16-attention-native.jsonl)
+
+```bash
+"$PY" scripts/bench_glm_flash_bf16_attention_page_move.py --heads 16 --batch 128 --mode mixed
+"$PY" scripts/bench_glm_flash_bf16_attention_page_move.py --heads 1 --batch 23 --mode edges --small
+```
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
