@@ -3,6 +3,8 @@ import argparse
 import json
 from itertools import product
 import statistics
+import os
+import pynvml
 from pathlib import Path
 
 import torch
@@ -38,7 +40,14 @@ def load(checkpoint, layer, ep, rank):
 def graph_time(graphs, rounds, replays):
     samples = {key: [] for key in graphs}
     keys = list(graphs)
+    clean = []
+    pynvml.nvmlInit()
+    uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
+    handle = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + uuid.removeprefix("GPU-"))
+    def free():
+        return all(p.pid == os.getpid() for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle))
     for it in range(rounds):
+        free_at_start = free()
         for key in keys[it % len(keys):] + keys[:it % len(keys)]:
             graph = graphs[key]
             graph.replay()
@@ -49,7 +58,9 @@ def graph_time(graphs, rounds, replays):
             end.record()
             end.synchronize()
             samples[key].append(start.elapsed_time(end) * 1000 / replays)
-    return samples
+        clean.append(free_at_start and free())
+    pynvml.nvmlShutdown()
+    return samples, clean
 
 
 def projection(args, a, scales, weight, tiled, ends, live, stage, tokens, seed):
@@ -82,8 +93,10 @@ def projection(args, a, scales, weight, tiled, ends, live, stage, tokens, seed):
     row = dict(stage=stage, tokens=tokens, seed=seed, live_rows=live.numel(), ep=args.ep, rank=args.rank,
                layer=args.layer, alignment=16, smoke_only=args.smoke_only, root_mismatches=0)
     if graphs:
-        samples = graph_time(graphs, args.rounds, args.replays)
-        row.update(median_us={key: statistics.median(v) for key, v in samples.items()}, round_us=samples)
+        samples, clean = graph_time(graphs, args.rounds, args.replays)
+        medians = {key: statistics.median([t for t, ok in zip(values, clean) if ok]) if any(clean) else None
+                   for key, values in samples.items()}
+        row.update(median_us=medians, round_us=samples, clean_rounds=clean)
     print(json.dumps(row), flush=True)
     return ref
 
