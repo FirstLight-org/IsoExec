@@ -98,14 +98,26 @@ def run_components(args, cfg, native, iso, w, info, measure, bindings):
             raise ValueError("the selected native backend has no separate shared MLP")
     else:
         dense, native_dense = load_dense(args.checkpoint, cfg, device)
+    corpus = None
+    if args.shared_expert_only and args.activation_corpus:
+        from glm_flash_moe_activations import corpus_rows
+        corpus, info["activation_corpus"] = corpus_rows(args.activation_corpus, args.checkpoint, args.layer)
     ref = type(iso)(None, 8, iso.target_batch)
     ref.grouped = False
     for tokens in dict.fromkeys([*args.decode, *args.prefill]):
         x = torch.randn((tokens, w.router.shape[1]), dtype=torch.bfloat16, device=device,
                         generator=torch.Generator(device=device).manual_seed(790 + tokens))
+        if corpus is not None:
+            if len(corpus) < tokens or corpus.size(1) != x.size(1):
+                raise ValueError("shared operator fixture does not cover the requested input shape")
+            x.copy_(corpus[:tokens])
         with set_forward_context(None, cfg, num_tokens=tokens):
             bindings.isoexec()
-            measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, info, bindings)
+            if args.shared_expert_only:
+                with torch.inference_mode(args.inference_mode):
+                    measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, info, bindings)
+            else:
+                measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, info, bindings)
             if not args.ffn_backward_only and not args.shared_expert_only:
                 # Independent dense/owner stages need no native routed tactic. Save them before a
                 # potentially long first-use TRT-LLM autotune so a shared-machine preemption is recoverable.
@@ -176,7 +188,8 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
     component = "shared" if args.shared_expert_only else "dense"
     if args.shared_expert_only:
         tags.update(native_module=type(native_dense).__module__+"."+type(native_dense).__name__,
-                    candidate_path="standalone named shared expert", fused_with_routed=False)
+                    candidate_path="standalone named shared expert", fused_with_routed=False,
+                    inference_mode=torch.is_inference_mode_enabled(), activation_corpus=info.get("activation_corpus"))
     def dense_fc1():
         return iso.linear(x, dense.gate), iso.linear(x, dense.up)
 
