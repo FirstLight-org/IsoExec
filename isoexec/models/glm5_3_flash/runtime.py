@@ -719,6 +719,11 @@ class GlmLayer(_Member, Component):
         # the trainer derives (a tensor whose master was updated gets ``requantize_master`` of it, into the
         # registered operand that the weight stream carries); an engine runs what the update wrote and derives nothing
         derive = self.placement is None or self.placement.side != "engine"
+        block = self._body[0]
+        experts = getattr(block.p, "persistent", None)
+        if experts is not None:
+            # Resolve the live named Parameters at the transaction boundary, including replacement objects.
+            experts.refresh(self.mlp.weights(f"{self.checkpoint_prefix()}.mlp"))
         if profile.ON:
             with profile.scope(self.placement, self.index, "requantize"):
                 count = self._body[0].refresh(derive=derive)
@@ -743,6 +748,11 @@ class GlmLayer(_Member, Component):
         if self.placement is None or self.placement.side != "engine":
             raise PlacementError(f"{layer_prefix}: engine state binds an engine-placed layer")
         self.engine_state = glm_engine.bind_layer_state(self, vllm_config, layer_prefix)
+        scheduler = vllm_config.scheduler_config
+        self.engine_token_capacity = max(scheduler.max_num_batched_tokens, scheduler.max_num_seqs)
+        # The pooled persistent workspace serves serialized invocations on a worker. Overlapping
+        # microbatches require separate scratch regions, and keep the normal grouped exchange.
+        self.engine_overlaps_microbatches = vllm_config.parallel_config.use_ubatching
 
     def prepare_engine_execution(self) -> None:
         """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture."""
@@ -751,6 +761,13 @@ class GlmLayer(_Member, Component):
             block = self.body()
             if already_prepared:
                 block.refresh(derive=False)
+
+        elif (not self.is_dense and not self.geom.checkpoint_fp8
+              and not getattr(self, "engine_overlaps_microbatches", False)):
+            block = self.body()
+            live = self.mlp.weights(f"{self.checkpoint_prefix()}.mlp") if block.p.persistent is not None else block.w.ffn
+            capacity = getattr(self, "engine_token_capacity", self.deployment.max_num_batched_tokens)
+            block.p.prepare_engine_experts(live, block.tp, block.ep, capacity)
 
     def zero_engine_caches(self) -> int:
         from . import engine as glm_engine

@@ -386,7 +386,8 @@ struct MegaMoEBuffer {
                   const uint32_t& num_ring_tokens,
                   const uint32_t& num_sf_ring_tokens,
                   const bool& with_sf,
-                  const uint32_t& num_shared_experts = 0) {
+                  const uint32_t& num_shared_experts = 0,
+                  const bool fp32_returns = false) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -398,7 +399,7 @@ struct MegaMoEBuffer {
         // Layouts
         const uint32_t num_mma_elem_bytes = with_sf ? 1 : 2;
         const auto input_token_layout = layout::Data(hidden * num_mma_elem_bytes);
-        const auto bf16_token_layout = layout::Data(hidden * 2);
+        const auto return_layout = layout::Data(hidden * (fp32_returns ? sizeof(float) : sizeof(nv_bfloat16)));
         const auto intermediate_token_layout = layout::Data(intermediate_hidden * num_mma_elem_bytes);
         const auto shared_intermediate_token_layout = layout::Data(shared_intermediate_hidden * num_mma_elem_bytes);
         const auto input_sf_layout = layout::Data(with_sf ? hidden / 32 : 0, false);
@@ -456,7 +457,7 @@ struct MegaMoEBuffer {
             l2_token_buffer.get_end_ptr());
 
         combine_token_buffer = Buffer(
-            bf16_token_layout, num_topk + (num_shared_experts > 0 ? 1u : 0u), num_max_tokens_per_rank,
+            return_layout, num_topk + (num_shared_experts > 0 ? 1u : 0u), num_max_tokens_per_rank,
             with_sf ? l2_sf_buffer.get_end_ptr() : l2_token_buffer.get_end_ptr());
     }
 

@@ -19,6 +19,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         if placement is None:
             one = Axis(1, 0)
             placement = Placement(one, one, one, one, one, one, "engine", d_max, "fp32")
+        self.persistent = None
         self.tp = placement.tp.size
         self.target_batch = target_batch
         self.mhc_region = self.region(24)
@@ -26,6 +27,14 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         self.grouped = placement.side == "engine" if requested is None else requested == "1"
         self.row_linear = make_row_parallel(replace(placement, leaves=d_max, leaf_dtype="fp32"),
                                             region_for_width=self.region)
+
+    def prepare_engine_experts(self, w, tp, ep, max_tokens):
+        from .bf16_mega import prepare
+
+        if self.persistent is None:
+            self.persistent = prepare(w, tp, ep, self.target_batch, max_tokens)
+        else:
+            self.persistent.refresh(w)
 
     def region(self, width):
         return segments.Region(width, self.target_batch)
@@ -150,6 +159,8 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         return restore(self._exchange(home, w, ep))
 
     def moe(self, x, w, ep=None, tp=None, decode=False):
+        if self.persistent is not None and not torch.is_grad_enabled() and w is self.persistent.weights:
+            return self.persistent(x)
         mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP")
         if (not torch.is_grad_enabled() and ep is not None
                 and ep.rollout_token_limit is None and ep.emap.shared_home

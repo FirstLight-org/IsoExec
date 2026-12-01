@@ -214,16 +214,25 @@ def replay_sizes(event_paths, capture_sizes=()):
     return counts, graphs
 
 
-def measure(funcs, rounds, replays, modes, *, bindings=None):
+def measure(funcs, rounds, replays, modes, *, bindings=None, prepare_round=None):
     samples = {key: [] for key in funcs}
     clean = []
     pynvml.nvmlInit()
     uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
     handle = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + uuid.removeprefix("GPU-"))
+    observed = set()
     def has_other_process():
-        return any(p.pid != os.getpid() for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle))
+        processes = [p for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle) if p.pid != os.getpid()]
+        for p in processes:
+            if p.pid not in observed:
+                observed.add(p.pid)
+                print(json.dumps(dict(event="other_gpu_process", uuid=uuid, worker_pid=os.getpid(),
+                                      other_pid=p.pid, used_bytes=p.usedGpuMemory)), flush=True)
+        return bool(processes)
     keys = list(funcs)
     for rnd in range(rounds):
+        if prepare_round is not None:
+            prepare_round(rnd)
         occupied = has_other_process()
         for key in keys[rnd % len(keys):] + keys[:rnd % len(keys)]:
             if bindings is not None:
@@ -293,6 +302,21 @@ def run(args, cfg, device):
         run_components(args, cfg, native, iso, weights, info, measure, bindings)
         return
 
+    if args.post_down_mega:
+        if info["checkpoint_dtype"] != "bf16" or args.control_overlap:
+            raise ValueError("persistent expert comparison requires a BF16 checkpoint and one candidate arm")
+        iso.prepare_engine_experts(weights, engine_tp, engine_ep, cfg.scheduler_config.max_num_batched_tokens)
+        prepared = iso.persistent
+        if prepared is None:
+            raise ValueError("production engine did not admit the persistent expert implementation on this placement")
+        info["post_down_mega"] = dict(gate_leaves=prepared.schedule.gate_segments, down_leaves=1,
+                                      rows_per_rank=prepared.workspace.cap, scheduler_tokens=cfg.scheduler_config.max_num_batched_tokens)
+
+    corpus = None
+    if args.activation_corpus:
+        from glm_flash_moe_activations import corpus_rows
+        corpus, info["activation_corpus"] = corpus_rows(args.activation_corpus, args.checkpoint, args.layer)
+
     def run_shape(phase, tokens):
         # Keep graph objects scoped to a single shape. Releasing an old graph within the next
         # capture invalidates the recording, including when a local name is rebound by a with statement.
@@ -304,6 +328,12 @@ def run(args, cfg, device):
                              and tokens <= replicated.MAX_TOKENS and parallel.colocated_tp_ep(tp, ep)))
         generator = torch.Generator(device=device).manual_seed(790 + tokens)
         x = torch.randn(tokens, weights.router.shape[1], dtype=torch.bfloat16, device=device, generator=generator)
+        samples_from_corpus = None
+        if corpus is not None:
+            if len(corpus) < 2 * tokens or corpus.shape[1] != x.shape[1]:
+                raise ValueError("need two disjoint sets of checkpoint activations of the measured shape")
+            samples_from_corpus = (corpus[:tokens].to(device), corpus[-tokens:].to(device))
+            x.copy_(samples_from_corpus[0])
         def ours():
             if bindings is not None:
                 bindings.isoexec()
@@ -347,12 +377,15 @@ def run(args, cfg, device):
                     else:
                         funcs["isoexec_control"] = ours
             checks = []
-            for _ in range(2):
-                x.copy_(torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator))
+            for check in range(2):
+                if samples_from_corpus is None:
+                    x.copy_(torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator))
+                else:
+                    x.copy_(samples_from_corpus[check])
                 # Dynamic exact-size exchange in the serial implementation is the IsoExec reference.
                 # The direct-BF16 oracle executes every expert independently on the declared K tree.
                 bf16 = info.get("checkpoint_dtype") == "bf16"
-                reference = patch.object(iso, "grouped", False) if bf16 else nullcontext()
+                reference = patch.multiple(iso, grouped=False, persistent=None) if bf16 else nullcontext()
                 if bindings is not None:
                     bindings.isoexec()
                 with reference, patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
@@ -389,14 +422,25 @@ def run(args, cfg, device):
                                      (native_out.view(torch.int16) != native_ref.view(torch.int16)).sum(),
                                      (~torch.isfinite(iso_out) | ~torch.isfinite(native_out)).sum()))
                 dist.all_reduce(error, op=dist.ReduceOp.MAX)
-                if error[0].item() or error[2].item():
+                if error[0].item() or error[2].item() or (args.post_down_mega and error[1].item()):
                     raise RuntimeError(f"schedule or finiteness check failed: {error.tolist()}")
                 rel = (iso_out.float() - native_out.float()).norm() / native_out.float().norm().clamp_min(1e-20)
                 dist.all_reduce(rel, op=dist.ReduceOp.MAX)
-                checks.append(dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
-                                   native_relative_l2=rel.item(), native_routes=routes))
-            med, samples, clean = measure(funcs, args.rounds, args.replays, modes,
-                                          **({"bindings": bindings} if bindings is not None else {}))
+                summary = dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
+                               native_relative_l2=rel.item(), native_routes=routes)
+                if samples_from_corpus is not None:
+                    from isoexec.models.glm5_3_flash import seams
+                    if bindings is not None:
+                        bindings.isoexec()
+                    selected, _ = seams.route(x, weights)
+                    counts = torch.bincount(selected.reshape(-1).long(), minlength=weights.count).cpu()
+                    summary["expert_rows"] = counts.tolist()
+                    summary["active_experts"] = torch.count_nonzero(counts).item()
+                    summary["largest_expert_tokens"] = counts.max().item()
+                checks.append(summary)
+            restore_sample = (lambda rnd: x.copy_(samples_from_corpus[rnd % 2])) if samples_from_corpus is not None else None
+            med, samples, clean = measure(funcs, args.rounds, args.replays, modes, bindings=bindings,
+                                          prepare_round=restore_sample)
             if tp.rank == 0:
                 mode = modes["isoexec"]
                 transport = "local" if ep.size == 1 else "dispatch_and_return"
@@ -413,6 +457,8 @@ def run(args, cfg, device):
                         multi_host = len({r["host"] for r in ranks}) > 1
                         transport = ("nccl_ragged_return" if not bf16 and phase == "prefill" and multi_host else
                                      "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home")
+                if args.post_down_mega and ep.size > 1:
+                    transport = "symmetric_fp32_expert_roots"
                 graph_transport = transport
                 if transport == "nccl_ragged_return":
                     graph_transport = "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home"
@@ -461,10 +507,15 @@ def main():
                         help="benchmark one local device using a private rendezvous without torchrun")
     parser.add_argument("--decode", nargs="*", type=int, default=[2, 8, 16])
     parser.add_argument("--prefill", nargs="*", type=int, default=[64, 256])
+    parser.add_argument("--activation-corpus", type=Path, help="captured BF16 expert input rows from the real checkpoint")
+    parser.add_argument("--engine-step-capacity", type=int,
+                        help="fixed maximum scheduled tokens for both real engine providers across the shape sweep")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--replays", type=int, default=5)
     parser.add_argument("--control-overlap", help="interleave a second IsoExec mode using the same weights and inputs")
     parser.add_argument("--capture-prefill", action="store_true", help="also time and verify a capturable prefill arm")
+    parser.add_argument("--post-down-mega", action="store_true",
+                        help="compare the persistent BF16 post-down schedule with stock on one NVLink group")
     parser.add_argument("--ffn-components", action="store_true",
                         help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
     parser.add_argument("--ffn-ablation", nargs=4, type=Path, metavar=("OLD_TREE", "OLD_SO", "SEPARATE_TREE", "SEPARATE_SO"),
@@ -502,9 +553,12 @@ def main():
     # The FP8 comparison pins the existing TRT-LLM control. BF16 uses the native serving backend
     # selected for the published checkpoint; its actual kernel class is retained in every measurement.
     kernels = KernelConfig(moe_backend="flashinfer_trtllm") if model.quantization is not None else KernelConfig()
+    largest = max([1, *args.decode, *args.prefill])
+    if args.engine_step_capacity is not None and args.engine_step_capacity < largest:
+        parser.error("--engine-step-capacity must cover the largest timed step")
     scheduler = SchedulerConfig.default_factory(
         max_model_len=model.max_model_len,
-        max_num_batched_tokens=max([SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS, *args.decode, *args.prefill]))
+        max_num_batched_tokens=args.engine_step_capacity or max(SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS, largest))
     cfg = VllmConfig(model_config=model, parallel_config=pc, kernel_config=kernels, scheduler_config=scheduler)
     rendezvous = TemporaryDirectory(prefix="glm-ffn-rdzv-") if args.single_device else nullcontext(None)
     with rendezvous as directory, set_current_vllm_config(cfg), torch.no_grad():

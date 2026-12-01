@@ -41,6 +41,16 @@ def host_identity() -> str:
     return f"{socket.gethostname()}/{boot}"
 
 
+def group_agrees(group, flag: bool) -> bool:
+    """``flag`` on EVERY rank of ``group`` (collective; a rank-local predicate in front of a collective setup)."""
+    import torch.distributed as dist
+    if group is None or not dist.is_initialized() or dist.get_world_size(group) == 1:
+        return bool(flag)
+    flags = [None] * dist.get_world_size(group)
+    dist.all_gather_object(flags, bool(flag), group=group)
+    return all(flags)
+
+
 def group_hosts(group) -> list[str]:
     """The host identity of every rank of ``group`` in rank order (collective; cached per group)."""
     import torch.distributed as dist
@@ -194,6 +204,6 @@ def require_symmetric_peers(group, mechanism: str) -> None:
                               f"({verdict.reason}: {verdict.detail}); use its NCCL realization for this group")
 
 
-__all__ = ["NodeLocalityError", "PeerAdmission", "SymmetricPeersError", "classify_peers", "device_identity",
+__all__ = ["NodeLocalityError", "PeerAdmission", "SymmetricPeersError", "classify_peers", "device_identity", "group_agrees",
            "group_hosts", "host_identity", "one_host", "peer_row", "require_one_host", "require_symmetric_peers",
            "symmetric_admission"]

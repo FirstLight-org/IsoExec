@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+
+from isoexec.ops.collectives.node_local import group_agrees as _group_agrees
 from torch import nn
 
 from isoexec.nn.component import Component, PlacementError
@@ -247,16 +249,6 @@ def _join_before_break(ev):
     if ev is not None:
         torch.cuda.current_stream().wait_event(ev)
     return None
-
-
-def _group_agrees(group, flag: bool) -> bool:
-    """``flag`` on EVERY rank of ``group`` (collective; a rank-local predicate in front of a collective setup)."""
-    import torch.distributed as dist
-    if group is None or not dist.is_initialized() or dist.get_world_size(group) == 1:
-        return bool(flag)
-    flags = [None] * dist.get_world_size(group)
-    dist.all_gather_object(flags, bool(flag), group=group)
-    return all(flags)
 
 
 class V41Layer(_StageMember, Component):

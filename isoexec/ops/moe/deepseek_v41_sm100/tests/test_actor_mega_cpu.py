@@ -130,9 +130,15 @@ def test_canonical_bf16_host_and_binding():
     assert "make_isoexec_split_l1_desc" in hpp and hpp.count("isoexec_canonical ?") >= 3
     assert '"--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"' in hpp
     api = _src("csrc/apis/mega_moe.hpp")
-    assert 'm.def("bf16_mega_moe", &bf16_mega_moe<false>);' in api
-    assert 'm.def("bf16_mega_moe_isoexec", &bf16_mega_moe<true>);' in api
+    assert 'bind_bf16("bf16_mega_moe", &bf16_mega_moe<false>);' in api
+    assert 'bind_bf16("bf16_mega_moe_isoexec", &bf16_mega_moe<true>);' in api
     assert "kIsoexecCanonical ? false : fast_math, kIsoexecCanonical" in api
+
+
+def test_post_down_uses_declared_expert_trees():
+    assert mega.ExpertSchedule.post_down(4096, 2048, 128) == (2, True)
+    assert mega.ExpertSchedule.post_down(4096, 2048, None) == (1, True)
+    assert mega.ExpertSchedule() == (1, False)
     py = _src("mega/__init__.py")
     assert "_C.bf16_mega_moe_isoexec if isoexec_canonical else _C.bf16_mega_moe" in py
 
