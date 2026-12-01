@@ -7,6 +7,7 @@ archived_dense_graph,dense.clamped_swiglu,TP1/M1024/I12288,20.0626,19.6108,-0.45
 archived_dense_graph,dense.fc1_gate_up,TP1/M1024/I12288,132.5436,131.9508,-0.5928,3,-1.7784,ffn-bf16-ffn-prefill-1024-20261201T131256292660@96738e48
 candidate_trainer_backward,sparse_absorbed,H16/B1/T1536/C1536,3526.1760,4659.7438,1133.5678,11,12469.2459,shared-bf16-sparse_vjp-key-owner-h16-t1536-20261201T162935455970
 candidate_trainer_backward,sparse_absorbed,H16/B1/T512/C512,1593.1520,1856.2239,263.0719,11,2893.7908,shared-bf16-sparse_vjp-bounded-h16-t512-20261201T162131290407
+candidate_trainer_backward,causal_sparse_absorbed,H16/B1/T1536/C1536,3596.9279,3728.0321,131.1042,11,1442.1465,shared-bf16-sparse_vjp-key-owner-causal-t1536-20261201T163630078622
 candidate_trainer_backward,sparse_absorbed,H16/B1/T512/C512,1980.5120,1789.0240,-191.4880,11,-2106.3683,shared-bf16-sparse_vjp-packed-h16-t512-20261201T162207489720
 candidate_trainer_backward,sparse_absorbed,H16/B1/T512/C512,1460.5440,1156.6080,-303.9360,11,-3343.2961,shared-bf16-sparse_vjp-key-owner-h16-t512-20261201T162925255321
 historical_scored_selector,sparse_selector,H16/B64/T1/C512,201.1200,248.6080,47.4880,,,glm53-flash-bf16-attention-native.jsonl#short-selectdecode
