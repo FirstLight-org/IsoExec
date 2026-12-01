@@ -162,10 +162,14 @@ done
 
 The matched stock control runs the installed vLLM `Glm5NextLinearAttention.forward`, its `_forward` attention core, real state gather/scatter, stock `dispatch_unquantized_gemm(auto)`, width-four convolution and the CUDA implementation of its gated RMSNorm. Native uses a single BF16 local O projection. IsoExec emits the FP32 root of the configured O-projection subtree. Both stop before inter-rank transport. The synthetic prefill metadata requests no intermediate prefix checkpoint export. Native dispatch selects FlashKDA prefill and fused recurrent decode. Both arms consume the same rank-local official layer-0 weights and initial packed sequence lengths. The rank-0 B64 decode has one lane at each of the 64 chunk positions.
 
-| H16 rank-local control | Eager event median IsoExec / stock µs | CUPTI sum IsoExec / stock µs | Relative L2 of O / recurrent state |
+| Rank-local control | Eager event median IsoExec / stock µs | CUPTI sum IsoExec / stock µs | Relative L2 of O / recurrent state |
 | --- | ---: | ---: | ---: |
-| B64 decode from mixed chunk positions | 246.43 / 387.87 | 100.00 / 58.82 | 0.00501 / 0.00445 |
-| B8 × 128 prefill | 425.18 / 630.08 | 252.57 / 134.24 | 0.00626 / 0.00543 |
+| H16 B64 decode from mixed chunk positions | 246.43 / 387.87 | 100.00 / 58.82 | 0.00501 / 0.00445 |
+| H16 B8 × 128 prefill | 425.18 / 630.08 | 252.57 / 134.24 | 0.00626 / 0.00543 |
+| H8 B64 decode from mixed chunk positions | 233.66 / 384.54 | 72.64 / 42.37 | 0.00497 / 0.00438 |
+| H8 B8 × 128 prefill | 410.30 / 592.32 | 194.20 / 95.33 | 0.00615 / 0.00540 |
+
+With both decode arms captured on the same B200, nine alternating rounds of eight full-layer replays measured **86.47 / 59.68 µs at H16 (1.45×)** and **66.45 / 34.02 µs at H8 (1.95×)**. H16 CUPTI in this graph experiment attributed 27.94 µs to the scheduled row update and 21.47 µs to the state pass; the stock fused recurrent kernel took 24.58 µs. H8 used 20.58 and 15.26 µs versus 15.17 µs. Both providers prime the 64 independent state slots at every chunk residue before capture.
 
 The graph-independent eager intervals include launch gaps; CUPTI sums durations of dispatched GPU kernels for one warmed call. The GPU work ratios were 1.70× on decode and 1.88× on prefill. The final convolution window matched exactly across providers. Inductor region fusion, transport, model-level scheduling and trainer execution are outside this isolated control. [Raw intervals, binding names, numeric comparisons and per-kernel CUPTI breakdown](glm53-flash-bf16-attention-native.jsonl)
 
@@ -173,6 +177,9 @@ The graph-independent eager intervals include launch gaps; CUPTI sums durations 
 stock=scripts/bench_glm_flash_bf16_attention_kda_stock.py
 "$PY" "$stock" --checkpoint "$MODEL" --heads 16 --phase decode --batch 64 --profile
 "$PY" "$stock" --checkpoint "$MODEL" --heads 16 --phase prefill --batch 8 --tokens 128 --profile
+for h in 16 8; do
+  "$PY" "$stock" --checkpoint "$MODEL" --heads "$h" --phase decode --batch 64 --graph --profile
+done
 ```
 
 ## Matched B200 serving stages and trainer selection
@@ -185,6 +192,8 @@ Each entry is the median of nine uncontended, alternating eager CUDA-event inter
 | KDA group of input projections through F-B/G-B | 251.81 / 195.07 | 259.07 / 228.54 | All four BF16 results matched the stock merged-input and two up-projections on these operands. IsoExec used the explicit projections in this control. |
 | Full scored selector vs stock logical fill at C512 | 248.61 / 201.12 | 180.67 / 166.53 | All 64 or 1024 membership sets matched; the separate IsoExec check verified emitted physical order, ties and empty rows. |
 | Index K/gate write, pooled write and raw tail maintenance | 183.97 / 196.80 | 111.97 / 388.16 | Raw tail K/gate matched stock. The IsoExec pooled keys are BF16 and stock uses Hadamard transform, FP8 and FP32 scale. The latent append is a separate operation. |
+
+The H16 trainer KDA core at B1×T512 took 235.07 / 1341.57 µs (IsoExec / FLA) in forward and 832.80 / 1831.58 µs in retained backward. These are eager event intervals with the FLA `chunk_kda` binding, seeded BF16 activations and no projections, optimizer or collective. Forward output relative L2 was 0.00501. All repeated IsoExec output and gradient tensors passed the byte comparison. [Raw gradient errors by operand](glm53-flash-bf16-attention-native.jsonl)
 
 At B1×T512 the trainer selector took 151.17 µs versus 1384.54 µs for Megatron's `fused_qk_topk_kpool`. All 512 selected membership sets matched. The discrete selector has no LM-loss VJP. Each row in this table also checked repeated IsoExec bits. In the separate live-length experiment for official sparse layer 3 at H16, B64/C512, scored selection took 180.04 µs and direct selection plus live leaf lengths took 127.18 µs on graphs. The tested local layer ends before the O projection. The accepted bounded selector above runs with the existing leaf length. [Full checkpoint-layer comparison](glm53-flash-bf16-attention-native.jsonl)
 
