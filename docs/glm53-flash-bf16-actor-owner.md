@@ -1,0 +1,57 @@
+# GLM-5.3-Flash BF16 routed expert training on B200
+
+A B200 executes the complete local expert forward and backward on the rows a particular EP32 rank owns. With 1,024 and 4,096 GSM8K prompt rows, rank 0 takes 0.811× and 0.941× the time of stock Megatron TEGroupedMLP. Rank 1 receives the most work and uses the per-expert fallback at both sizes. Its corresponding ratios are 2.761× and 3.148×.
+
+The comparison uses the published layer 3 router and named BF16 expert weights, ETP1, 288 routed experts, top-8, and target batch 128. Each EP32 owner holds nine routed experts and the shared descriptor. The shared expert runs separately. The inputs are disjoint slices of 8,613 recorded causal prompt rows from 100 GSM8K requests. Each program receives the same reproducibly seeded BF16 output gradient. The measured boundary excludes EP dispatch, router, shared-expert compute, optimizer and other layers.
+
+## Complete local owner
+
+Each fresh IsoExec call groups incoming rows, binds its descriptors, evaluates clamped SwiGLU and both projections, restores incoming order, and returns gradients to its named weights. Megatron receives already grouped rows from its dispatcher. Its unit route weights isolate the unweighted expert roots. The released baseline is commit `f014cdd2`. Candidate `63296979` uses the geometry-based default. All arms are interleaved in one process on one physical GPU per row, with five rounds and five fresh calls per arm per round. The range covers the five paired ratios. Smaller is faster.
+
+| Prompt rows | EP owner | Local rows | GPU | Scope | Released µs | Candidate µs | Stock µs | Candidate / stock | Paired range |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| 1024 | 0 | 237 | 1 | owner F+B | 6634.20 | 2086.28 | 2573.52 | 0.811× | 0.721–0.927 |
+| 1024 | 1 | 1108 | 5 | owner F+B | 7118.81 | 7048.75 | 2553.25 | 2.761× | 2.632–2.908 |
+| 4096 | 0 | 926 | 1 | owner F+B | 6622.38 | 2503.86 | 2661.75 | 0.941× | 0.910–0.979 |
+| 4096 | 1 | 4613 | 5 | owner F+B | 8194.98 | 8880.14 | 2821.15 | 3.148× | 2.701–3.270 |
+
+## Per-projection times
+
+FC1 contains gate and up. FC2 is down. These rows reuse an already bound projection and the prepared route table. Backward uses a separately saved fresh graph for every call. Forward and backward together include both operations from the same call. Stocks are the corresponding Megatron TEGroupedLinear operators.
+
+| Prompt rows | EP owner | Local rows | GPU | Scope | Released µs | Candidate µs | Stock µs | Candidate / stock | Paired range |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| 1024 | 0 | 237 | 4 | FC1 B | 1586.95 | 839.13 | 820.39 | 1.023× | 0.859–1.410 |
+| 1024 | 0 | 237 | 4 | FC1 F+B | 2294.39 | 723.24 | 1126.25 | 0.642× | 0.541–0.714 |
+| 1024 | 0 | 237 | 4 | FC2 B | 1552.72 | 665.38 | 967.18 | 0.688× | 0.562–1.017 |
+| 1024 | 0 | 237 | 4 | FC2 F+B | 2129.55 | 639.75 | 1315.31 | 0.486× | 0.467–0.489 |
+| 4096 | 0 | 926 | 1 | FC1 B | 1578.08 | 903.88 | 973.74 | 0.928× | 0.796–1.295 |
+| 4096 | 0 | 926 | 1 | FC1 F+B | 2377.65 | 938.70 | 1522.85 | 0.616× | 0.510–0.792 |
+| 4096 | 0 | 926 | 1 | FC2 B | 1501.62 | 1251.86 | 1163.27 | 1.076× | 0.804–1.303 |
+| 4096 | 0 | 926 | 1 | FC2 F+B | 2222.67 | 1313.09 | 1734.87 | 0.757× | 0.743–0.821 |
+
+## EP32 coverage and numerical checks
+
+The two source shapes contain 8,192 and 32,768 routed slots. The regular layout takes 7,084 slots on 31 of 32 owners at M1024, and 19,247 slots on 23 of 32 owners at M4096. Every remaining owner exceeds the 1,024-row limit. Rank 1 receives 1,108 slots including 856 for one expert, then 4,613 slots including 3,555 for one expert. These are physically single-GPU owner measurements. Cross-host collectives and full SkyRL training throughput require a distributed run.
+
+The default FC1 retains two forward K leaves, two independent BF16 gradient roots, and a BF16 sum. FC2 retains one forward K leaf. Forward outputs, input gradients and each named parameter gradient agree bitwise with the independent per-expert schedule in every reported timing. Separate GPU checks exercise skew, unused experts, three optimizer steps and replacement storage. The normal serving path on published layer 3 invoked persistent MegaMoE for eager and captured M128, preserved graph addresses across a registered weight replacement, and matched the per-expert result after replay.
+
+The attached records contain original round samples, physical GPU UUIDs, all route counts, source hashes, native dispatch checks, CUPTI kernel entries and qualification outputs. [Machine-readable measurements](glm53-flash-bf16-actor-owner.jsonl)
+
+## Reproduce
+
+Use a released BF16 checkpoint and the matching recorded activations. The corpus collector accepts the same tokenized prompt file used by the rollout fixture. Its metadata verifies the checkpoint configuration and tensor index before either benchmark slice is used. A second checkout at `f014cdd2` supplies the published trainer class. Run in fresh single-B200 processes with the standard IsoExec CUDA extension environment and the SkyRL Megatron runtime.
+
+```bash
+python scripts/glm_flash_moe_activations.py --checkpoint "$CHECKPOINT" --inputs "$TOKENIZED_PROMPTS" --output "$ACTIVATIONS" --layer 3
+for spec in "1024 0" "4096 1024"; do
+  read -r tokens offset <<< "$spec"
+  for owner in 0 1; do
+    python scripts/bench_glm_flash_bf16_actor_owner.py "$CHECKPOINT" --layer 3 --ep 32 --owner "$owner" \
+      --tokens "$tokens" --activation-offset "$offset" --activation-corpus "$ACTIVATIONS" \
+      --released-trainer-root "$RELEASED_CHECKOUT" --whole-owner-only --rounds 5 --replays 5 --cupti
+  done
+done
+```
+
+For separate FC1 and FC2 measurements, replace `--whole-owner-only` with `--time-forward-backward`.
