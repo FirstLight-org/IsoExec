@@ -220,8 +220,15 @@ def measure(funcs, rounds, replays, modes, *, bindings=None):
     pynvml.nvmlInit()
     uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
     handle = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + uuid.removeprefix("GPU-"))
+    observed = set()
     def has_other_process():
-        return any(p.pid != os.getpid() for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle))
+        processes = [p for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle) if p.pid != os.getpid()]
+        for p in processes:
+            if p.pid not in observed:
+                observed.add(p.pid)
+                print(json.dumps(dict(event="other_gpu_process", uuid=uuid, worker_pid=os.getpid(),
+                                      other_pid=p.pid, used_bytes=p.usedGpuMemory)), flush=True)
+        return bool(processes)
     keys = list(funcs)
     for rnd in range(rounds):
         occupied = has_other_process()
