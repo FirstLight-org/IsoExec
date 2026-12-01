@@ -63,6 +63,33 @@ Subsequent eager medians for the three H16 KDA rows were 325.92 / 210.94, 236.86
 
 The short-selector candidate preserves the public score-ranked table ABI and computes only the engine's consumed ABS list directly when the allocated page-table width guarantees all visible keys fit. It retains K/gate and pooled-cache updates. A separate experimental checkout has compared all 69,696 physical member indices bit for bit with the scored path, with random, tied and NaN scores, shared/reordered pages, null rows and lengths through 2048. With official BF16 layer-3 weights, H16/H8 respectively matched 327,680/163,840 output elements and 2,048,000 cache elements at each head geometry through chunked prefix creation, 64 shared prefix tokens, five changing CUDA graph replays and a larger-than-budget fallback. Rank-local H16 B2/C71 excluding O projection took 122.04→92.93 µs, H8 117.99→92.92 µs. At B64/C512 the selector alone took 18.96→4.43 µs (stock logical fill 8.89 µs), and 8×128 prefill rows ending at C512 took 90.68→10.97 µs (stock logical fill 17.12 µs). The two IsoExec paths both emit physical cache rows. Stock returns logical indices and leaves physical translation downstream.
 
+## Reproduce the measured controls
+
+The KDA commands below time the exact stock bindings and produce policy state comparisons. Each command also profiles one separately warmed call with CUPTI, outside the timed rounds. The three runs use the same seed and gated operands as the receipts.
+
+```bash
+A=scripts/bench_glm_flash_bf16_attention.py
+"$PY" "$A" kda prefill --heads 16 --batch 8 --tokens 128 --profile
+"$PY" "$A" kda decode --heads 16 --batch 64 --open-rows 0 --profile
+"$PY" "$A" kda decode --heads 16 --batch 64 --open-rows 63 --profile
+"$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --decode --heads 16 --rows 64 --context 512 --table-context 2048
+```
+
+CUPTI summed 76.54 µs for H16 prefill versus 33.54 µs for FlashKDA. IsoExec spent 40.83 in intra-chunk preparation, 21.25 in the chunk state kernel, 9.63 in the gate, 1.82 in beta and 3.01 in planning. On a B64 closing step the sums were 170.14 versus 22.72 µs. The IsoExec state pass took 92.74 and its row pass 73.47 µs. On an ordinary first-position B64 step the sums were 27.55 versus 22.21 µs. These are single warm kernel profiles. [Per-kernel names and durations](glm53-flash-bf16-attention-native.jsonl)
+
+The short-selector experiment is in branch `perf/glm53-bf16-short-selector`. Commit `4ba67ffa` reproduces the scored-vs-direct member experiment below. Run its CLI from that checkout; keep both arms in one invocation. The checkpoint argument must be the official BF16 release or a direct official BF16 subset containing the first sparse layer. It reads the released tensors through the safetensors index and uses seeded synthetic hidden states. Its simulated TP rank uses actual sharded weights and rank-local projections, and stops before O projection and the TP collective.
+
+```bash
+S=scripts/bench_glm_flash_bf16_attention_short.py
+"$PY" "$S" --check --batch 2 --context 65 --rounds 1
+for h in 16 8; do
+  "$PY" "$S" --checkpoint "$MODEL" --heads "$h" --batch 64 --tokens 1 --context 512
+done
+"$PY" "$S" --checkpoint "$MODEL" --heads 16 --batch 8 --tokens 128 --context 512
+```
+
+Official layer-3 B64/C512 rank-local graph medians were 178.18→141.03 µs at H16 and 174.09→134.95 µs at H8. H16 8×128 prefill ending at C512 was 722.60→619.21 µs. Each row includes the model's Q/KV/index projections, all four cache updates, selector lists and absorbed attention. Native full-layer instrumentation and inter-rank O are outside this experiment. [Raw times and bit counts](glm53-flash-bf16-attention-native.jsonl)
+
 ## Run on one allocated B200
 
 Use the setup and pinned environment in the four-node instructions. Set `PYTHONPATH` to the audited IsoExec checkout and the public SkyRL fork. Run from the repository root with one visible GPU. Every tested head count measures a rank-local shard; TP4/8 communication and prefix-copy scheduling require running engines at those degrees. Use a separate process per cell so one unsupported native shape records a failure and leaves other cells runnable.
