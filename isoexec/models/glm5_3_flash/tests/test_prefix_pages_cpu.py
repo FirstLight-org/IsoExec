@@ -65,3 +65,31 @@ def test_prefix_hash_is_token_and_weight_epoch_only():
 
     key = model_prefix_cache_key(Glm5NextForConditionalGeneration)
     assert all(key(prompt, 0, 64) is None for prompt in (64, 65, 399))
+
+
+def test_causal_selector_requires_bounded_native_bf16_geometry(monkeypatch):
+    from isoexec.models.glm5_3_flash.attention import GlmSparseAttention
+    from isoexec.ops.attention.glm_kpool_sm100 import engine
+
+    layer = object.__new__(GlmSparseAttention)
+    layer._weight = lambda: None
+    packet = torch.zeros(1, 1)
+    calls = []
+    def tokens(_x, *, need_scores):
+        calls.append(need_scores)
+        return (packet,) * 6
+    def step(*args, short_members):
+        calls.append(short_members)
+        return packet
+    layer.tokens = tokens
+    layer.w = SimpleNamespace(ape=None)
+    monkeypatch.setattr(engine, "step", step)
+    for source_fp8, cache_fp8, pages, expect_short in (
+            (False, False, 32, True), (False, False, 33, False),
+            (True, False, 32, False), (False, True, 32, False)):
+        layer.g = SimpleNamespace(index_topk=2048, checkpoint_fp8=source_fp8)
+        layer.fp8 = cache_fp8
+        table = torch.zeros(1, pages, dtype=torch.int32)
+        layer.engine_step(None, table, None, None, packet, None, project_out=False)
+        assert calls == [not expect_short, expect_short]
+        calls.clear()
