@@ -112,13 +112,19 @@ def select(q_idx, w_idx, cache: PagedCache, block_table, kv_len, *, topk=TOPK, p
     return table, lists
 
 
+def causal_members(block_table, positions):
+    """Physical ABS list for zero-based causal rows whose page-table capacity is at most TOPK."""
+    return ops._sel().causal_members(positions.to(torch.int32).contiguous(), block_table, PAGE, TOPK, ab.KCAP)
+
+
 def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None):
     """Attention rows over the paged latent: ``q`` [R, H, 256], ``lists`` [R, KCAP] from ``select``."""
     return ab.glm_abs_decode(q.contiguous(), cache.latent_rows(), weight, lists.reshape(q.shape[0], ab.KCAP),
                              max_members=max_members)
 
 
-def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx, w_idx, latent, k, gate, pool_from):
+def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx, w_idx, latent, k, gate, pool_from, *,
+         short_members=False):
     """One engine call for any mix of prefill-chunk rows and decode rows of many requests.
 
     Row r is the token at logical position ``positions[r]`` of request ``req[r]`` (a request's rows ascending and
@@ -131,10 +137,14 @@ def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx,
     count = torch.zeros(n, dtype=torch.int32, device=q.device)
     count.scatter_reduce_(0, req.long(), (positions + 1).to(torch.int32), reduce="amax", include_self=True)
     update_pools(cache, ape, block_tables, torch.where(count > 0, count, pool_from.to(torch.int32) * POOL), pool_from)
-    kv_len = (positions + 1).to(torch.int32)
-    _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len)
+    if short_members:
+        members = causal_members(bt_rows, positions)
+    else:
+        kv_len = (positions + 1).to(torch.int32)
+        _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len)
+        members = lists[:, 0]
     # The physical page-table width bounds each request across every replay, including prefix hits.
-    return abs_attention(q, cache, weight, lists[:, 0], max_members=block_tables.shape[1] * PAGE)
+    return abs_attention(q, cache, weight, members, max_members=block_tables.shape[1] * PAGE)
 
 
 __all__ = ["PAGE", "PagedCache", "abs_attention", "allocate", "cache_rows", "select", "step", "update_pools", "write",

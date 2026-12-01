@@ -398,3 +398,28 @@ def test_fused_lists_are_the_members_ascending():
     dropped = int(((table >= 0).sum(-1) == 2048 + (torch.arange(t, device="cuda")[None] - ops.mask_extent(mask)[0][:, None] + 1) % P).sum())
     assert dropped > 1000          # rows whose top-k really dropped pools
     tally(BAT, "fused_lists_equal_sorted_members", lists.numel(), 0)
+
+
+
+def test_short_paged_members_match_emitted_abs_order():
+    from isoexec.ops.attention.glm_kpool_sm100 import engine
+
+    counts = torch.tensor([0, 1, 3, 4, 63, 64, 65, 511, 512, 2047, 2048], device="cuda", dtype=torch.int32)
+    b, pages = len(counts), 32
+    cache = engine.allocate(b * pages)
+    gen = torch.Generator(device="cuda").manual_seed(137)
+    cache.pooled.normal_(generator=gen)
+    layout = torch.randperm(b * (pages + 1), device="cuda", generator=gen).int().view(b, pages + 1) % (b * pages)
+    table = layout[:, :pages]
+    table[1:, 0] = table[0, 0].clone()   # shared prefix, non-contiguous row pitch
+    q = torch.randn(b, 1, 32, 128, device="cuda", generator=gen, dtype=torch.bfloat16)
+    w = torch.randn(b, 1, 32, device="cuda", generator=gen, dtype=torch.bfloat16)
+    for kind in ("random", "ties", "nan"):
+        if kind == "ties":
+            q.zero_()
+        if kind == "nan":
+            q.fill_(float("nan"))
+        _, ordered = engine.select(q, w, cache, table, counts)
+        assert torch.equal(ordered[:, 0], engine.causal_members(table, counts - 1))
+    with pytest.raises(RuntimeError, match="causal ABS members"):
+        engine.causal_members(layout, counts - 1)

@@ -519,6 +519,39 @@ static Paging make_paging(const c10::optional<torch::Tensor>& bt, int64_t page, 
     return pg;
 }
 
+// When every pool fits, ABS visits each visible token in ascending *logical* position, after
+// which page translation gives the stored row. The score-ordered public top-k table remains separate.
+__global__ void causal_members_kernel(const int* positions, Paging pg, int width, int bound, int* members) {
+    const int tiles = (width + blockDim.x - 1) / blockDim.x;
+    const int row = blockIdx.x / tiles;
+    const int slot = (blockIdx.x % tiles) * blockDim.x + threadIdx.x;
+    if (slot < width) {
+        const int phys = slot <= positions[row] && slot < bound ? int(tok_row(pg, row, bound, slot)) : -1;
+        members[int64_t(row) * width + slot] = phys;
+    }
+}
+
+torch::Tensor causal_members(torch::Tensor positions, torch::Tensor block_table, int64_t page,
+                             int64_t topk, int64_t width) {
+    TORCH_CHECK(positions.dim() == 1 && positions.is_cuda() && positions.is_contiguous() &&
+                positions.scalar_type() == torch::kInt32 && positions.device() == block_table.device(),
+                "positions: contiguous device int32 [rows], on the page-table device");
+    const int64_t rows = positions.numel();
+    c10::cuda::CUDAGuard guard(positions.device());
+    Paging pg = make_paging(block_table, page, 1, rows);
+    const int64_t bound = block_table.size(1) * page;
+    TORCH_CHECK(bound > 0 && bound <= topk && width >= topk && width <= INT_MAX && rows * ((width + 255) / 256) <= INT_MAX,
+                "causal ABS members require one page through topk tokens of capacity and a full output row");
+    auto result = torch::empty({rows, width}, positions.options());
+    if (rows) {
+        const int grid = int(rows * ((width + 255) / 256));
+        causal_members_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            positions.data_ptr<int>(), pg, int(width), int(bound), result.data_ptr<int>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return result;
+}
+
 // Occupancy is execution-only metadata. Cache it on the warmup thread, before
 // capture; never query the driver for an uncached device during graph capture.
 static int pool_resident_grid(int device) {
@@ -763,6 +796,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("pool_paged", &glm_kpool::pool_paged);
     m.def("score", &glm_kpool::score);
     m.def("score_cfg", &glm_kpool::score_cfg);
+    m.def("causal_members", &glm_kpool::causal_members);
     m.def("topk_table", &glm_kpool::topk_table);
     m.def("write_rows", &glm_kpool::write_rows);
 }
