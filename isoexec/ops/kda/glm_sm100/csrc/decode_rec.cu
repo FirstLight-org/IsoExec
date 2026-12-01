@@ -647,10 +647,11 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
     const Tile<64, VS> Dt{reinterpret_cast<uint16_t *>(st + S_DT)};
     const Tile<64, VS> Vt{reinterpret_cast<uint16_t *>(st + S_VT)};
     const Row0Tile<128> Wr{reinterpret_cast<uint16_t *>(st + S_W), zr}, QGr{reinterpret_cast<uint16_t *>(st + S_QG), zr};
-    const Row0Tile<64> MQ{reinterpret_cast<uint16_t *>(st + S_MQ), zr};
+    const OneRowTile<64> MQ{reinterpret_cast<uint16_t *>(st + S_MQ), zr, 8};
     const Row0Tile<64> XU{reinterpret_cast<uint16_t *>(st + S_U), zr};
-    // warps 0, 1: u_j then d_j over slice value columns 16 w .. + 15 ; warps 2, 3: the o seed
-    // CHAIN128(qg_j, S^) over columns 16 (w - 2) .. + 15, then o_j
+    // Warps 0 and 1 produce u_j. In parallel, each MMA of warps 2 and 3 applies
+    // the same S^ fragment to independent A rows 0 (w_j) and 8 (qg_j).
+    // Every accumulator still traverses the same eight K16 steps in order.
     const int cw = 16 * (warp & 1);
     float oacc[2][4] = {};
     if (warp < 2) {
@@ -664,37 +665,36 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
         mma(u[0], a, bv[0], bv[1]);
         mma(u[1], a, bv[2], bv[3]);
       }
-      float dacc[2][4] = {};
-      #pragma unroll
-      for (int ks = 0; ks < 8; ++ks) {
-        uint32_t aw[4], bb[4];
-        frag_a(aw, Wr, 0, 16 * ks, lane);
-        frag_b2(bb, Sh, cw, 16 * ks, lane);
-        mma(dacc[0], aw, bb[0], bb[1]);
-        mma(dacc[1], aw, bb[2], bb[3]);
-      }
       if (g == 0)
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
           const int vc = cw + 8 * nt + 2 * t;
-          const uint32_t up = rn2(u[nt][0], u[nt][1]);
-          *reinterpret_cast<uint32_t *>(us + vc) = up;
-          *reinterpret_cast<uint32_t *>(drow + vc) =
-              rn2(fsub(bf(lo16(up)), dacc[nt][0]), fsub(bf(hi16(up)), dacc[nt][1]));
+          *reinterpret_cast<uint32_t *>(us + vc) = rn2(u[nt][0], u[nt][1]);
         }
     } else {
       #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
-        uint32_t aq[4], bb[4];
+        uint32_t aw[4], aq[4], bb[4];
+        frag_a(aw, Wr, 0, 16 * ks, lane);
         frag_a(aq, QGr, 0, 16 * ks, lane);
+        aw[1] = aq[0];  // A row 8, columns k0+2t
+        aw[3] = aq[2];  // A row 8, columns k0+8+2t
         frag_b2(bb, Sh, cw, 16 * ks, lane);
-        mma(oacc[0], aq, bb[0], bb[1]);
-        mma(oacc[1], aq, bb[2], bb[3]);
+        mma(oacc[0], aw, bb[0], bb[1]);
+        mma(oacc[1], aw, bb[2], bb[3]);
       }
     }
     __syncthreads();
-    // the d slice's row j = d_j (rows past j are +0: their Mq coefficients are +0)
-    if (tid < VS / 8) *reinterpret_cast<uint4 *>(Dt.chunk(j, tid)) = *reinterpret_cast<const uint4 *>(drow + 8 * tid);
+    if (warp >= 2 && g == 0) {
+      #pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int vc = cw + 8 * nt + 2 * t;
+        const uint32_t up = *reinterpret_cast<const uint32_t *>(us + vc);
+        const uint32_t dp = rn2(fsub(bf(lo16(up)), oacc[nt][0]), fsub(bf(hi16(up)), oacc[nt][1]));
+        *reinterpret_cast<uint32_t *>(drow + vc) = dp;
+        *reinterpret_cast<uint32_t *>(&Dt.at(j, vc)) = dp;
+      }
+    }
     __syncthreads();
     // o_j = rn(CHAIN64^b(j)(Mq_j., d; seed))
     if (warp >= 2) {
@@ -711,7 +711,7 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
           const int vc = cw + 8 * nt + 2 * t;
-          *reinterpret_cast<uint32_t *>(p.o + row + vs * VS + vc) = rn2(oacc[nt][0], oacc[nt][1]);
+          *reinterpret_cast<uint32_t *>(p.o + row + vs * VS + vc) = rn2(oacc[nt][2], oacc[nt][3]);
         }
     } else if (tid < VS / 8 && j != CL - 1) {   // the slice's d row j into the record (row 63 is read from shared memory)
       *reinterpret_cast<uint4 *>(rec + Rec::DB + (j * D + vs * VS + 8 * tid) * 2) =
