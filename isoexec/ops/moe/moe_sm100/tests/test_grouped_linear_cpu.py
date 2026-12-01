@@ -15,7 +15,7 @@ def test_gradient_returns_to_original_expert_parameters(paired, leaves):
     fields = 2 if paired else 1
     weights = [torch.nn.Parameter(torch.randn(8, 16, dtype=torch.bfloat16))
                for _ in range(3 * fields)]
-    plan = SimpleNamespace(offsets=torch.tensor([0, 3, 3, 7]))
+    plan = SimpleNamespace(offsets=torch.tensor([0, 3, 3, 7]), tiles=torch.empty((0, 3), dtype=torch.int32))
     def ordinary(rows, plan):
         chunks = []
         for e, (lo, hi) in enumerate(zip(plan.offsets.tolist(), plan.offsets.tolist()[1:])):

@@ -19,16 +19,33 @@ def grouped_leaves(width, k, paired, target_batch):
     return leaves if leaves in (1, 2, 4) and k % (64 * leaves) == 0 else None
 
 
+_QUALIFIED = {(True, 2048, 4096, 2), (False, 4096, 2048, 1)}
+
+
+def actor_workload(rows, experts):
+    return 2 <= experts <= 16 and 64 <= rows <= 1024 and 8 * experts <= rows <= 128 * experts
+
+
+def actor_gradient_plan(capability, *, width, k, paired, leaves, rows, experts, target_batch):
+    """Choose dX/dW for measured BF16 owner projections from the actual row and expert geometry."""
+    if (capability != (10, 0) or target_batch != 128 or (paired, width, k, leaves) not in _QUALIFIED or
+            not actor_workload(rows, experts)):
+        return False, False
+    # A dense down-projection owner amortizes separate input gradients. Both projections still
+    # benefit from grouped output gradients on the measured ETP1 trainer.
+    return paired or rows <= 48 * experts, True
+
+
 def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts):
     """Sparse BF16 projections qualified with the declared logical K leaves on SM100."""
-    if capability != (10, 0) or target_batch != 128 or routes <= 0 or (paired, width, k, leaves) not in (
-        (True, 2048, 4096, 2), (False, 4096, 2048, 1)
-    ):
+    if capability != (10, 0) or target_batch != 128 or routes <= 0 or (paired, width, k, leaves) not in _QUALIFIED:
         return 0
     if routes <= 8 * experts:
         return 32
-    if routes <= 32 * experts:
+    if routes <= 16 * experts:
         return 64
+    if routes <= 128 * experts:
+        return 128
     return 0
 
 
@@ -44,6 +61,7 @@ class ExpertLinear:
     paired: bool
     leaves: int
     token_tile: int
+    target_batch: int | None
 
     @classmethod
     def bind(cls, parameters, *, paired: bool, target_batch: int | None, token_tile=None):
@@ -61,12 +79,14 @@ class ExpertLinear:
             raise ValueError(f"unsupported grouped BF16 projection geometry {(width, k, paired, target_batch)}")
         if token_tile is None:
             token_tile = int(os.environ.get("ISOEXEC_GROUPED_BF16_TOKEN_TILE", "0"))
-        if token_tile not in (0, 16, 32, 64):
-            raise ValueError("ISOEXEC_GROUPED_BF16_TOKEN_TILE must be 0, 16, 32, or 64")
+        if token_tile not in (0, 16, 32, 64, 128):
+            raise ValueError("ISOEXEC_GROUPED_BF16_TOKEN_TILE must be 0, 16, 32, 64, or 128")
+        if token_tile == 128 and (leaves > 2 or width % 512):
+            token_tile = 0
         if width % 256:
             token_tile = 0
         maps = extension().projection_maps(weights, 128 if token_tile else 64)
-        return cls(maps, weights, len(weights) // projections, width, k, paired, leaves, token_tile)
+        return cls(maps, weights, len(weights) // projections, width, k, paired, leaves, token_tile, target_batch)
 
     def refresh(self, parameters):
         """Retarget descriptors at the same device address, including any graph already using that table."""
@@ -105,7 +125,8 @@ class _Linear(torch.autograd.Function):
     def forward(ctx, rows, plan, projection, *weights):
         from isoexec.ops.mm.wgrad import fusable
 
-        ctx.save_for_backward(rows, plan.offsets, *weights)
+        ctx.save_for_backward(rows, plan.offsets, plan.tiles, *weights)
+        ctx.target_batch = getattr(projection, "target_batch", None)
         ctx.width, ctx.fields, ctx.leaves = projection.width, 2 if projection.paired else 1, projection.leaves
         # Only the explicit segmented linear's backward uses Megatron's fused wgrad sink.
         ctx.sinks = [fusable(w) if ctx.leaves > 1 and w.requires_grad else None for w in weights]
@@ -116,19 +137,26 @@ class _Linear(torch.autograd.Function):
     def backward(ctx, dy):
         from isoexec.ops.mm.wgrad import weight_grad
 
-        rows, offsets, *weights = ctx.saved_tensors
+        rows, offsets, route_tiles, *weights = ctx.saved_tensors
         bounds = offsets.tolist()
+        capability = torch.cuda.get_device_capability(rows.device) if rows.is_cuda else None
+        use_dx, use_dw = actor_gradient_plan(capability, width=ctx.width, k=rows.size(1), paired=ctx.fields==2,
+                                             leaves=ctx.leaves, rows=rows.size(0), experts=len(weights)//ctx.fields,
+                                             target_batch=ctx.target_batch)
+        dx_override = os.environ.get("ISOEXEC_GROUPED_BF16_DGRAD")
+        dw_override = os.environ.get("ISOEXEC_GROUPED_BF16_WGRAD")
         grouped_dx = None
-        if os.environ.get("ISOEXEC_GROUPED_BF16_DGRAD") == "1" and ctx.needs_input_grad[0]:
+        if (use_dx if dx_override is None else dx_override == "1") and ctx.needs_input_grad[0]:
             from .grouped_dgrad import input_grad
 
-            grouped_dx = input_grad(dy, weights, bounds, ctx.fields, ctx.width)
+            grouped_dx = input_grad(dy, weights, bounds, ctx.fields, ctx.width, offsets=offsets)
         dx = grouped_dx if grouped_dx is not None else (torch.empty_like(rows) if ctx.needs_input_grad[0] else None)
         grouped_dw = None
-        if os.environ.get("ISOEXEC_GROUPED_BF16_WGRAD") == "1" and any(ctx.needs_input_grad[3:]):
+        if (use_dw if dw_override is None else dw_override == "1") and any(ctx.needs_input_grad[3:]):
             from .grouped_wgrad import weight_grads
 
-            grouped_dw = weight_grads(rows, dy, bounds, ctx.fields, ctx.width, ctx.needs_input_grad[3:], ctx.sinks)
+            grouped_dw = weight_grads(rows, dy, bounds, ctx.fields, ctx.width, ctx.needs_input_grad[3:], ctx.sinks,
+                                      offsets=offsets, route_tiles=route_tiles)
         dweights = [None] * len(weights) if grouped_dw is None else grouped_dw
         if (dx is None or grouped_dx is not None) and (grouped_dw is not None or not any(ctx.needs_input_grad[3:])):
             return dx, None, None, *dweights

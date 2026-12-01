@@ -4,6 +4,7 @@
 // Warp roles and mbarrier handoff follow the persistent tcgen05 pipeline.
 
 #include "blackwell.cuh"
+#include "expert_tile.cuh"
 #include "numerics.cuh"
 #include <cute/arch/copy_sm90_desc.hpp>
 
@@ -560,14 +561,15 @@ template <int L> __device__ __forceinline__ float fold_registers(const uint32_t 
 }
 
 template <class T, uint32_t NTOK, uint32_t STAGES, bool F32OUT, bool INDIVIDUAL = false, uint32_t L = 1,
-          bool CLAMPED_GLU = false>
+          bool CLAMPED_GLU = false, uint32_t CL = 1>
 __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
     void *__restrict__ out, const int *__restrict__ tiles, const int *__restrict__ total, uint32_t n,
     uint32_t atoms, uint32_t w_blocks, const __grid_constant__ CUtensorMap xm,
     const __grid_constant__ CUtensorMap wm, const CUtensorMap *weight_maps, uint32_t projection_width) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   constexpr uint32_t kSmemW = 2u * kBlockM * kAtomK * 2u;   // two 128-row weight sub-tiles
-  constexpr uint32_t kSmemX = NTOK * kAtomK * 2u;
+  constexpr uint32_t kLocalTokens = NTOK / CL;
+  constexpr uint32_t kSmemX = kLocalTokens * kAtomK * 2u;
   constexpr uint32_t kPerStage = kSmemW + kSmemX;
   constexpr uint32_t kColumns = 2u * NTOK * L;
   constexpr uint32_t kGens = 2u * kColumns <= 512u ? 2u : 1u;
@@ -590,28 +592,15 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
 
   const uint32_t warp = __shfl_sync(0xffffffffu, threadIdx.x / 32u, 0);
   const uint32_t lane = lane_id();
+  const uint32_t rank = CL == 1 ? 0u : cute::block_rank_in_cluster();
+  using Tile = ExpertTile<CL>;
   if (warp == 1) {
     if (lane < 2 * STAGES + 2 * kGens)
-      (bar_base + lane)->init(lane < 2 * STAGES + kGens ? 1u : kEpiWarps);
+      (bar_base + lane)->init(lane < STAGES ? CL : lane < 2 * STAGES + kGens ? 1u : CL * kEpiWarps);
     cutlass::arch::fence_barrier_init();
   }
-  if (warp == 2) {
-    if (cute::elect_one_sync())
-      asm volatile("st.shared.u32 [%0], %1;" ::"l"(__cvta_generic_to_shared(tmem_slot)),
-                   "r"(0xffffffffu));
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    __syncwarp();
-    TmemAllocator().allocate(kTmemCols, tmem_slot);
-    TmemAllocator().release_allocation_lock();
-    tcgen05_before_thread_sync();
-  }
-  __syncthreads();
-  uint32_t tmem_base = 0;
-  if (warp == 1 || (warp >= kEpiWarp0 && warp < kEpiWarp0 + kEpiWarps)) {
-    while ((tmem_base = ld_shared_u32(tmem_slot)) == 0xffffffffu) {
-    }
-  }
-
+  const uint32_t tmem_base = Tile::setup(tmem_slot, kTmemCols, warp == 2);
+  const uint32_t unit = blockIdx.x / CL, units = gridDim.x / CL;
   const uint32_t items = uint32_t(*total) * w_blocks;
   // item -> (expert, first row, end row, column block).
   auto decode = [&](uint32_t item, uint32_t &expert, uint32_t &first, uint32_t &end, uint32_t &wb) {
@@ -624,10 +613,10 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
 
   uint32_t slot = 0, phase = 0, issued = 0;
   if (warp == 0 && cute::elect_one_sync()) {
-    for (uint32_t item = blockIdx.x; item < items; item += gridDim.x) {
+    for (uint32_t item = unit; item < items; item += units) {
       uint32_t expert, first, end, wb;
       decode(item, expert, first, end, wb);
-      uint32_t wcol = wb * (CLAMPED_GLU ? kBlockM : 256u);
+      uint32_t wcol = wb * CL * (CLAMPED_GLU ? kBlockM : 256u) + rank * kBlockM;
       const CUtensorMap *wm_expert = nullptr;
       const CUtensorMap *wm_up = nullptr;
       if constexpr (CLAMPED_GLU) {
@@ -650,16 +639,17 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
         auto *bar = reinterpret_cast<uint64_t *>(full(slot));
         const uint64_t hint = uint64_t(cute::TMA::CacheHintSm100::EVICT_NORMAL);
         if constexpr (INDIVIDUAL) {
-          cute::SM90_TMA_LOAD_2D::copy(wm_expert, bar, hint, smem_w(slot), k_idx, wcol);
-          cute::SM90_TMA_LOAD_2D::copy(CLAMPED_GLU ? wm_up : wm_expert, bar, hint, smem_w(slot) + kBlockM * kAtomK * 2u,
-                                       k_idx, wcol + (CLAMPED_GLU ? 0u : kBlockM));
+          Tile::load(wm_expert, bar, hint, smem_w(slot), k_idx, wcol);
+          Tile::load(CLAMPED_GLU ? wm_up : wm_expert, bar, hint, smem_w(slot) + kBlockM * kAtomK * 2u,
+                                       k_idx, wcol + (CLAMPED_GLU ? 0u : CL * kBlockM));
         } else {
           cute::SM90_TMA_LOAD_3D::copy(&wm, bar, hint, smem_w(slot), k_idx, wcol, expert);
           cute::SM90_TMA_LOAD_3D::copy(&wm, bar, hint, smem_w(slot) + kBlockM * kAtomK * 2u, k_idx,
                                        wcol + kBlockM, expert);
         }
-        cute::SM90_TMA_LOAD_2D::copy(&xm, bar, hint, smem_x(slot), k_idx, r0);
-        full(slot)->arrive_and_expect_tx(kPerStage);
+        Tile::load(&xm, bar, hint, smem_x(slot), k_idx, r0 + rank * kLocalTokens);
+        if (rank == 0) full(slot)->arrive_and_expect_tx(CL * kPerStage);
+        else full(slot)->arrive(0u);
         ++issued;
         if (++slot == STAGES) {
           slot = 0;
@@ -667,17 +657,17 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
         }
       }
     }
-  } else if (warp == 1) {
+  } else if (warp == 1 && rank == 0) {
     using Elem = std::conditional_t<std::is_same_v<T, __nv_bfloat16>, cutlass::bfloat16_t,
                                     cutlass::half_t>;
     const uint64_t idesc = cute::UMMA::make_runtime_instr_desc(
-        cute::UMMA::make_instr_desc<Elem, Elem, float, kBlockM, NTOK, cute::UMMA::Major::K,
+        cute::UMMA::make_instr_desc<Elem, Elem, float, CL * kBlockM, NTOK, cute::UMMA::Major::K,
                                     cute::UMMA::Major::K>());
     auto w_desc = make_desc_k_major<T>(smem_w(0));
     auto x_desc = make_desc_k_major<T>(smem_x(0));
     const uint32_t w_lo0 = w_desc.lo, x_lo0 = x_desc.lo;
     uint32_t gen = 0;
-    for (uint32_t item = blockIdx.x; item < items; item += gridDim.x) {
+    for (uint32_t item = unit; item < items; item += units) {
       uint32_t expert, first, end, wb;
       decode(item, expert, first, end, wb);
       for (uint32_t r0 = first; r0 < end; r0 += NTOK) {
@@ -701,17 +691,17 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
 #pragma unroll
             for (uint32_t sub = 0; sub < 2u; ++sub) {
               w_desc.lo = advance_lo<T>(w_base + sub * ((kBlockM * kAtomK * 2u) >> 4), in_atom);
-              Umma1Sm::fma(w_desc, x_desc, tmem_base + acc0 + (leaf * 2u + sub) * NTOK, scale, idesc);
+              Tile::fma(w_desc, x_desc, tmem_base + acc0 + (leaf * 2u + sub) * NTOK, scale, idesc);
             }
           }
         }
-        cutlass::arch::umma_arrive(reinterpret_cast<uint64_t *>(empty(slot)));
+        Tile::commit(empty(slot));
         if (++slot == STAGES) {
           slot = 0;
           phase ^= 1u;
         }
       }
-      cutlass::arch::umma_arrive(reinterpret_cast<uint64_t *>(acc_full(g)));
+      Tile::commit(acc_full(g));
       ++gen;
       }
     }
@@ -722,7 +712,7 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
     const uint32_t quarter = warp & 3u;
     const uint32_t sub = (warp - kEpiWarp0) >> 2;
     uint32_t gen = 0;
-    for (uint32_t item = blockIdx.x; item < items; item += gridDim.x) {
+    for (uint32_t item = unit; item < items; item += units) {
       uint32_t expert, first, end, wb;
       decode(item, expert, first, end, wb);
       for (uint32_t r0 = first; r0 < end; r0 += NTOK) {
@@ -731,7 +721,7 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
       const uint32_t acc0 = g * kColumns + (CLAMPED_GLU ? 0u : sub * NTOK);
       acc_full(g)->wait((gen / kGens) & 1u);
       tcgen05_after_thread_sync();
-      const uint32_t col = (CLAMPED_GLU ? wb * kBlockM : wb * 256u + sub * kBlockM) + quarter * 32u + lane;
+      const uint32_t col = CL * (CLAMPED_GLU ? wb * kBlockM : wb * 256u + sub * kBlockM) + rank * kBlockM + quarter * 32u + lane;
 #pragma unroll
       for (uint32_t c = CLAMPED_GLU ? sub * 8u : 0u; c < NTOK; c += CLAMPED_GLU ? 16u : 8u) {
         if (c >= cnt)
@@ -769,15 +759,15 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
       }
       tcgen05_before_thread_sync();
       __syncwarp();
-      if (lane == 0)
-        acc_empty(g)->arrive();
+      if (lane == 0) {
+        if constexpr (CL == 2) acc_empty(g)->arrive(0u);
+        else acc_empty(g)->arrive();
+      }
       ++gen;
       }
     }
   }
-  __syncthreads();
-  if (warp == 2)
-    TmemAllocator().free(ld_shared_u32(tmem_slot), kTmemCols);
+  Tile::teardown(tmem_base, kTmemCols, warp == 2);
 #else
   if (threadIdx.x == 0)
     __trap();
@@ -878,24 +868,42 @@ int swap_ntok(int64_t rows, int64_t experts, int64_t n) {
   return mean <= 28.0 ? 64 : 128;
 }
 
-template <class T, uint32_t NTOK, bool F32OUT, bool INDIVIDUAL = false, uint32_t L = 1, bool CLAMPED_GLU = false>
+template <class T, uint32_t NTOK, bool F32OUT, bool INDIVIDUAL = false, uint32_t L = 1, bool CLAMPED_GLU = false, uint32_t CL = 1>
 void launch_swap(void *out, const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
                  const at::Tensor &total, int64_t n, int64_t atoms, cudaStream_t stream, int64_t projection_width = 0) {
-  constexpr uint32_t kPerStage = 2u * kBlockM * kAtomK * 2u + NTOK * kAtomK * 2u;
+  constexpr uint32_t kPerStage = 2u * kBlockM * kAtomK * 2u + (NTOK / CL) * kAtomK * 2u;
   constexpr uint32_t kStages = (220u * 1024u) / kPerStage;
   constexpr uint32_t bytes = kStages * kPerStage + 64 * (2 * kStages + 2 * 2 + 1);
-  auto kernel = swap_kernel<T, NTOK, kStages, F32OUT, INDIVIDUAL, L, CLAMPED_GLU>;
+  auto kernel = swap_kernel<T, NTOK, kStages, F32OUT, INDIVIDUAL, L, CLAMPED_GLU, CL>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
   CUtensorMap xm{};
   int rc = make_desc2(&xm, x.data_ptr(), uint64_t(x.size(1)), uint64_t(x.size(0)), uint64_t(x.stride(0)),
-                      kAtomK, NTOK);
+                      kAtomK, NTOK / CL);
   TORCH_CHECK(rc == 0, "sm100 MoE: swap token TMA descriptor rejected (", rc, ")");
   CUtensorMap wm{};
   if constexpr (!INDIVIDUAL)
     wm = encode_b<kBlockM>(w);
-  kernel<<<uint32_t(sm_count()), kThreads, bytes, stream>>>(
-      out, tiles.data_ptr<int>(), total.data_ptr<int>(), uint32_t(n), uint32_t(atoms), uint32_t(n / (CLAMPED_GLU ? kBlockM : 256u)),
-      xm, wm, INDIVIDUAL ? static_cast<const CUtensorMap *>(w.data_ptr()) : nullptr, uint32_t(projection_width));
+  const auto *weight_maps = INDIVIDUAL ? static_cast<const CUtensorMap *>(w.data_ptr()) : nullptr;
+  const auto blocks = uint32_t(n / (CL * (CLAMPED_GLU ? kBlockM : 256u)));
+  const auto *tile_ids = tiles.data_ptr<int>();
+  const auto *num_tiles = total.data_ptr<int>();
+  if constexpr (CL == 1) {
+    kernel<<<uint32_t(sm_count()), kThreads, bytes, stream>>>(out, tile_ids, num_tiles, uint32_t(n),
+      uint32_t(atoms), blocks, xm, wm, weight_maps, uint32_t(projection_width));
+  } else {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim = {2, 1, 1};
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(2 * (sm_count() / 2));
+    cfg.blockDim = dim3(kThreads);
+    cfg.dynamicSmemBytes = bytes;
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, out, tile_ids, num_tiles, uint32_t(n),
+      uint32_t(atoms), blocks, xm, wm, weight_maps, uint32_t(projection_width)));
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1044,20 +1052,30 @@ void segmented_linear_cuda(const at::Tensor &x, const at::Tensor &maps, const at
   TORCH_CHECK(!clamped_gu || (token_tile && n == projection_width &&
               maps.size(0) >= 2), "invalid paired clamped activation projection");
   if (token_tile) {
-    TORCH_CHECK((token_tile == 16 || token_tile == 32 || token_tile == 64) && projection_width % 256 == 0,
+    TORCH_CHECK((token_tile == 16 || token_tile == 32 || token_tile == 64 || token_tile == 128) && projection_width % 256 == 0,
                 "a sparse token tile requires whole 256-feature projection blocks");
     auto launch_swap_tree = [&](auto l, auto rows) {
-      if (clamped_gu)
-        launch_swap<__nv_bfloat16, decltype(rows)::value, false, true, decltype(l)::value, true>(
-            out.data_ptr(), x, maps, tiles, total, n, atoms * segments, stream, projection_width);
-      else
-        launch_swap<__nv_bfloat16, decltype(rows)::value, false, true, decltype(l)::value>(
-            out.data_ptr(), x, maps, tiles, total, n, atoms * segments, stream, projection_width);
+      constexpr auto leaves = decltype(l)::value, tokens = decltype(rows)::value;
+      if constexpr (tokens == 128 && leaves <= 2) {
+        if (projection_width % 512 == 0) {
+          if (clamped_gu) launch_swap<__nv_bfloat16, tokens, false, true, leaves, true, 2>(
+              out.data_ptr(), x, maps, tiles, total, n, atoms * segments, stream, projection_width);
+          else launch_swap<__nv_bfloat16, tokens, false, true, leaves, false, 2>(
+              out.data_ptr(), x, maps, tiles, total, n, atoms * segments, stream, projection_width);
+          return;
+        }
+      }
+      if (clamped_gu) launch_swap<__nv_bfloat16, tokens, false, true, leaves, true>(
+          out.data_ptr(), x, maps, tiles, total, n, atoms * segments, stream, projection_width);
+      else launch_swap<__nv_bfloat16, tokens, false, true, leaves>(
+          out.data_ptr(), x, maps, tiles, total, n, atoms * segments, stream, projection_width);
     };
     auto sliced = [&](auto l) {
       if (token_tile == 16) launch_swap_tree(l, std::integral_constant<int, 16>{});
       else if (token_tile == 32) launch_swap_tree(l, std::integral_constant<int, 32>{});
-      else launch_swap_tree(l, std::integral_constant<int, 64>{});
+      else if (token_tile == 64) launch_swap_tree(l, std::integral_constant<int, 64>{});
+      else if constexpr (decltype(l)::value <= 2) launch_swap_tree(l, std::integral_constant<int, 128>{});
+      else TORCH_CHECK(false, "a 128-token tile has space for at most two FP32 leaves");
     };
     if (segments == 1) sliced(std::integral_constant<int, 1>{});
     else if (segments == 2) sliced(std::integral_constant<int, 2>{});

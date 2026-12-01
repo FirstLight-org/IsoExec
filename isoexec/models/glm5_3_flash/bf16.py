@@ -24,7 +24,8 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         self.target_batch = target_batch
         self.mhc_region = self.region(24)
         requested = os.environ.get("ISOEXEC_GLM53_GROUPED_BF16")
-        self.grouped = placement.side == "engine" if requested is None else requested == "1"
+        self.auto_training = placement.side == "trainer" and requested is None
+        self.grouped = placement.side in ("engine", "trainer") if requested is None else requested == "1"
         self.row_linear = make_row_parallel(replace(placement, leaves=d_max, leaf_dtype="fp32"),
                                             region_for_width=self.region)
 
@@ -63,12 +64,14 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     def _grouped_for(self, x, w):
         if not self.grouped:
             return False
-        from .grouped_bf16 import supports
+        from .grouped_bf16 import supports, supports_training_owner
 
+        if self.auto_training:
+            return torch.is_grad_enabled() and supports_training_owner(x, w, self.target_batch)
         return supports(x, w, self.target_batch)
 
     def _swiglu(self, gate, up):
-        if (self.grouped and not torch.is_grad_enabled() and gate.is_cuda and gate.dtype == torch.bfloat16
+        if (self.grouped and not self.auto_training and not torch.is_grad_enabled() and gate.is_cuda and gate.dtype == torch.bfloat16
                 and torch.cuda.get_device_capability(gate.device) == (10, 0)):
             from isoexec.ops.moe.shared.clamped_rows import swiglu_parts
 

@@ -19,6 +19,7 @@ PAIR = re.compile(r"Allocator2Sm|tcgen05\.alloc\.cta_group::2|tmem::alloc<\s*(2|
 
 #: path (relative to isoexec/ops) -> how R1-R4 hold.
 AUDITED = {
+    "moe/moe_sm100/csrc/expert_tile.cuh": "helper",
     "mm/mm_sm100/csrc/mm_sm100_leaf.cuh": "base kernel (Qwen path), audited as it stands on release-blackwell; the "
     "R1 ordering change of deepseek-v41-int 6edd9a69 (allocate after a completed cluster barrier) is a separate "
     "base fix, not part of this tree",

@@ -4,7 +4,7 @@ import os
 import torch
 
 from isoexec.ops.moe.moe_sm100 import ops
-from isoexec.ops.moe.moe_sm100.grouped_linear import ExpertLinear, grouped_leaves, token_tile_for
+from isoexec.ops.moe.moe_sm100.grouped_linear import ExpertLinear, actor_gradient_plan, actor_workload, grouped_leaves, token_tile_for
 from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
 
 from . import seams
@@ -37,6 +37,20 @@ def supports(x, w, target_batch):
     geometry = _geometry(w, target_batch)
     return (geometry is not None and x.shape[1] == geometry[0][1]
             and x.device == w.experts[0].gate.master.device)
+
+
+def supports_training_owner(x, w, target_batch):
+    if (target_batch != 128 or not x.is_cuda or not actor_workload(x.size(0), len(w.experts)) or
+            not supports(x, w, target_batch)):
+        return False
+    geometry = _geometry(w, target_batch)
+    capability = torch.cuda.get_device_capability(x.device)
+    for width, k, paired, leaves in geometry:
+        plan = actor_gradient_plan(capability, width=width, k=k, paired=paired, leaves=leaves,
+                                   rows=x.size(0), experts=len(w.experts), target_batch=target_batch)
+        if not any(plan):
+            return False
+    return True
 
 
 def _layout(w, target_batch, routes, route_experts):

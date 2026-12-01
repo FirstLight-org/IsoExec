@@ -222,7 +222,7 @@ def test_default_serving_dispatch(full_bank, monkeypatch):
     ref.grouped = False
     w = replace(full_bank, cache={})
     graphs_by_tokens = {}
-    for tokens, tile in ((128, 32), (256, 32), (1024, 64), (4096, 0)):
+    for tokens, tile in ((128, 32), (256, 32), (512, 64), (1024, 128), (4096, 128)):
         x = torch.randn((tokens, 4096), device="cuda", dtype=torch.bfloat16)
         assert iso._grouped_for(x, w)
         assert not iso._grouped_for(x[:, :2048], w)
@@ -240,7 +240,7 @@ def test_default_serving_dispatch(full_bank, monkeypatch):
             if update:
                 w.experts[-1].down.master = torch.zeros_like(original)
                 call(iso.refresh, [w])
-            for tokens in (1024, 128, 4096, 256):
+            for tokens in (1024, 128, 4096, 256, 512):
                 x, y, graph = graphs_by_tokens[tokens]
                 x.copy_(torch.randn_like(x))
                 call(graph.replay)
@@ -317,10 +317,12 @@ def test_grouped_grad_smoke():
     dy = torch.ones((3, 256), device="cuda", dtype=torch.bfloat16)
     bounds = [0, 1, 1, 3]
     ws = [torch.full((128, 256), v, device="cuda", dtype=torch.bfloat16) for v in (1., 2., 4., 8., -2., 3.)]
-    dx = call(input_grad, dy, ws, bounds, 2, 128)
+    offsets = torch.tensor(bounds, device="cuda", dtype=torch.int32)
+    plan = call(ops.make_plan, offsets, x.size(0))
+    dx = call(input_grad, dy, ws, bounds, 2, 128, offsets=offsets)
     expected = torch.tensor((384., 128., 128.), device="cuda", dtype=torch.bfloat16)
     assert torch.equal(dx, expected[:, None].expand_as(dx))
-    grads = call(weight_grads, x, dy, bounds, 2, 128, (True,) * 6, (None,) * 6)
+    grads = call(weight_grads, x, dy, bounds, 2, 128, (True,) * 6, (None,) * 6, offsets=offsets, route_tiles=plan.tiles)
     assert grads[2] is grads[3] is None
     for i, n in ((0, 1), (1, 1), (4, 2), (5, 2)):
         assert (grads[i] == n).all().item()
@@ -403,3 +405,121 @@ def test_owner_grad_signed_edges(experts, fields):
     for got, want in zip(actual, expected, strict=True):
         assert want.count_nonzero().item() > 0
         assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@torch.inference_mode()
+def test_dense_cluster_first_smoke():
+    x = torch.ones((1, 256), device="cuda", dtype=torch.bfloat16)
+    w = torch.ones((512, 256), device="cuda", dtype=torch.bfloat16)
+    plan = call(ops.route, torch.zeros((1, 1), device="cuda", dtype=torch.int32), 1)
+    op = call(ExpertLinear.bind, [w], paired=False, target_batch=None, token_tile=128)
+    assert op.token_tile == 128
+    out = call(op, x, plan.grouped)
+    assert (out == 256.).all().item()
+
+
+@pytest.mark.parametrize("skewed", [False, True], ids=["balanced", "skewed"])
+def test_default_training_owner_dispatch(experts, monkeypatch, skewed):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from isoexec.schema import Axis, Placement
+    from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
+    from isoexec.models.glm5_3_flash import config
+    from isoexec.ops.moe.moe_sm100 import grouped_dgrad, grouped_wgrad
+
+    install_projection_gemm()
+    for key in ("ISOEXEC_GLM53_GROUPED_BF16", "ISOEXEC_GROUPED_BF16_TOKEN_TILE",
+                "ISOEXEC_GROUPED_BF16_DGRAD", "ISOEXEC_GROUPED_BF16_WGRAD"):
+        monkeypatch.delenv(key, raising=False)
+    deployment = config.Deployment.load(Path(config.__file__).parent / "deploy/node4x8_gsm8k_bf16.json")
+    one = Axis(1, 0)
+    d_max = config.kernel_lane_declaration(deployment)["d_max"]
+    rank = Placement(one, one, one, one, one, one, "trainer", d_max, "fp32")
+    run = seams.projections(deployment, geom=SimpleNamespace(checkpoint_fp8=False), placement=rank)
+    ref = Bf16CheckpointProjections(rank, d_max, deployment.target_batch)
+    ref.grouped = False
+    trainable = [seams.MlpWeights(*(seams.ProjWeight(p.master.detach().requires_grad_(), name=p.name)
+                                   for p in (e.gate, e.up, e.down))) for e in experts]
+    weights = [p.master for e in trainable for p in (e.gate, e.up, e.down)]
+    w = seams.MoeWeights(torch.zeros((4, 4096), device="cuda", dtype=torch.bfloat16),
+                         torch.zeros(4, device="cuda"), trainable, 2)
+    calls = {"dx": [], "dw": []}
+    dx, dw = grouped_dgrad.input_grad, grouped_wgrad.weight_grads
+
+    def track_dx(dy, weights, bounds, fields, width, **route):
+        calls["dx"].append(width)
+        return dx(dy, weights, bounds, fields, width, **route)
+
+    def track_dw(rows, dy, bounds, fields, width, needs, sinks, **route):
+        calls["dw"].append(width)
+        return dw(rows, dy, bounds, fields, width, needs, sinks, **route)
+
+    monkeypatch.setattr(grouped_dgrad, "input_grad", track_dx)
+    monkeypatch.setattr(grouped_wgrad, "weight_grads", track_dw)
+    torch.manual_seed(1043)
+    # Cross the padded wgrad's 128-row K boundary inside one expert. The other active
+    # expert sees one row and the remaining named parameters must keep their unused gradients.
+    cases = ((217, [4096, 2048]), (639, [2048])) if skewed else ((8, []), (128, [4096, 2048]), (512, [2048]))
+    for rows, expected_dx in cases:
+        calls["dx"].clear()
+        calls["dw"].clear()
+        ids = (torch.arange(rows, device="cuda", dtype=torch.int32) % 4).roll(3)
+        if skewed:
+            ids.zero_()
+            ids[rows // 2] = 3
+        x = torch.randn((rows, 4096), device="cuda", dtype=torch.bfloat16).requires_grad_()
+        dy = torch.randn_like(x, dtype=torch.float32)
+        expected_y = call(ref._owned_roots, x, ids, w)
+        expected = call(torch.autograd.grad, expected_y, (x, *weights), dy, allow_unused=True)
+        y = call(run._owned_roots, x, ids, w)
+        grads = call(torch.autograd.grad, y, (x, *weights), dy, allow_unused=True)
+        assert torch.equal(y.view(torch.int32), expected_y.view(torch.int32))
+        assert calls["dx"] == expected_dx
+        assert calls["dw"] == ([4096, 2048] if rows >= 128 else [])
+        for got, want in zip(grads, expected, strict=True):
+            if want is None:
+                assert got is None
+            else:
+                assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@torch.inference_mode()
+def test_dense_serving_generic_fallback(full_bank, monkeypatch):
+    monkeypatch.delenv("ISOEXEC_GLM53_GROUPED_BF16", raising=False)
+    monkeypatch.delenv("ISOEXEC_GROUPED_BF16_TOKEN_TILE", raising=False)
+    w = replace(full_bank, cache={})
+    run = Bf16CheckpointProjections(None, 8, 128)
+    ref = Bf16CheckpointProjections(None, 8, 128)
+    ref.grouped = False
+    # Integer division avoids hard-coding the model's expert count or number of shared slots.
+    tokens = 128 * len(w.experts) // (w.top_k + 1) + 1
+    source = torch.Generator(device="cuda").manual_seed(135632)
+    x = torch.randn((tokens, w.router.size(1)), dtype=torch.bfloat16, device="cuda", generator=source)
+    assert run._grouped_for(x, w)
+    call(run.moe, x, w)
+    gate_up, down = grouped_bf16._weights(w, 128, routes=tokens * (w.top_k + 1))
+    assert (gate_up.token_tile, down.token_tile) == (0, 0)
+    assert (gate_up.leaves, down.leaves) == (2, 1)
+    with graphs.capture() as graph:
+        out = run.moe(x, w)
+    assert (graph.breaks, graph.segments) == (0, 1)
+    x.copy_(torch.randn(x.shape, dtype=x.dtype, device=x.device, generator=source))
+    call(graph.replay)
+    expected = call(ref.moe, x, w)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+def test_wgrad_pack_tails_and_strides():
+    from isoexec.ops.moe.moe_sm100.grouped_grad_pack import pack
+    from isoexec.ops.moe.moe_sm100.grouped_wgrad import _reference_pack
+
+    rows = torch.randn((272, 513), device="cuda", dtype=torch.bfloat16)
+    grads = torch.randn((1026, 272), device="cuda", dtype=torch.bfloat16).t()[:, ::2]
+    bounds = (0, 7, 7, 136, 140, 272)
+    for active in ((0, 2, 3, 4), (0, 3, 4), (2, 4)):
+        offsets = torch.tensor(bounds, device="cuda", dtype=torch.int32)
+        route = call(ops.make_plan, offsets, len(rows))
+        got = call(pack, rows, grads, bounds, active, offsets=offsets, route_tiles=route.tiles)
+        want = call(_reference_pack, rows, grads, bounds, active)
+        for actual, expected in zip(got, want):
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
