@@ -1,10 +1,32 @@
 # GLM-5.3-Flash BF16 routed expert training on B200
 
-A B200 executes the complete local expert forward and backward on the rows a particular EP32 rank owns. With 1,024 and 4,096 GSM8K prompt rows, rank 0 takes 0.811× and 0.941× the time of stock Megatron TEGroupedMLP. Rank 1 receives the most work and uses the per-expert fallback at both sizes. Its corresponding ratios are 2.761× and 3.148×.
+A B200 executes the complete local expert forward and backward on the rows a particular EP32 rank owns. With 1,024 and 4,096 GSM8K prompt rows, rank 0 takes 0.811× and 0.941× the time of stock Megatron TEGroupedMLP. Rank 1 receives the most work. Its initial per-expert fallback takes 2.761× and 3.148× the stock time. The concentrated-owner implementation in the next section reduces these ratios to 0.990× and 1.186× in nine-round comparisons.
 
 The comparison uses the published layer 3 router and named BF16 expert weights, ETP1, 288 routed experts, top-8, and target batch 128. Each EP32 owner holds nine routed experts and the shared descriptor. The shared expert runs separately. The inputs are disjoint slices of 8,613 recorded causal prompt rows from 100 GSM8K requests. Each program receives the same reproducibly seeded BF16 output gradient. The measured boundary excludes EP dispatch, router, shared-expert compute, optimizer and other layers.
 
-## Complete local owner
+## Concentrated owners at EP32
+
+Commit `2ae857eb` handles an owner whose busiest single expert receives at least 75% of its rows. It keeps each expert’s full ordered token sequence and reuses the stable dispatch order for the saved backward bounds. The published dimensions use target batch 128, FC1 G=2, FC2 G=1 and an SM100 BF16 trainer. The bounds require 2–16 local expert descriptors and 1,025 through min(8,192, 512 × descriptors) input rows. In the nine-route-plus-shared layout, this admits at most 5,120 rows.
+
+Nine round medians on physical B200 GPU 5 are shown below. Each round runs five fresh forward/backward calls per arm and rotates the order of the arms. Rank 2 at M4096 follows the fallback. The qualifying rank 1 covers 1,108, 2,215 and 4,613 rows at M1024, M2048 and M4096.
+
+| Prompt rows | EP rank | Local rows | Largest expert | Physical GPU | f014cdd2 μs | 63296979 μs | 2ae857eb μs | Stock TE μs | Ratio to stock | Paired range |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 1 | 1108 | 856 | 5 | 7928.56 | 7738.47 | 3135.93 | 3167.09 | 0.990× | 0.968–1.083 |
+| 2048 | 1 | 2215 | 1689 | 5 | 7563.86 | 7435.79 | 2806.37 | 2785.19 | 1.008× | 0.913–1.136 |
+| 4096 | 1 | 4613 | 3555 | 5 | 7381.54 | 6953.35 | 3243.52 | 2734.32 | 1.186× | 1.103–1.412 |
+| 4096 | 2 | 1274 | 264 | 5 | 6849.66 | 6937.81 | 6694.96 | 2649.37 | 2.527× | 2.251–3.264 |
+
+The exploratory run below compared sending just the largest expert to the existing dense implementation with projecting all named experts in one grouped call. In both arms the per-expert token-reduction order and all named gradients matched the reference. The ratio column uses the all-grouped arm. These rows use five rounds and five calls per round.
+
+| Prompt rows | EP rank | Local rows | Largest expert | Physical GPU | f014cdd2 μs | 63296979 μs | Dense + grouped μs | All grouped μs | Stock TE μs | Ratio to stock | Paired range |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 1 | 1108 | 856 | 5 | 7310.33 | 7701.46 | 3945.63 | 2830.52 | 2995.04 | 0.945× | 0.924–0.987 |
+| 4096 | 1 | 4613 | 3555 | 5 | 7757.54 | 7841.42 | 5658.44 | 3053.58 | 2939.01 | 1.039× | 0.847–1.253 |
+
+The original regular geometry covers 31/32 owners at M1024 and 23/32 owners at M4096. The concentration rule additionally selects rank 1 at both sizes, covering 32/32 owners and 8,192/8,192 slots at M1024, and 24/32 owners and 23,860/32,768 slots at M4096. The eight remaining owners at M4096 receive 1,025–1,274 rows. The table measures rank 2 as a direct example.
+
+## Initial complete local owner
 
 Each fresh IsoExec call groups incoming rows, binds its descriptors, evaluates clamped SwiGLU and both projections, restores incoming order, and returns gradients to its named weights. Megatron receives already grouped rows from its dispatcher. Its unit route weights isolate the unweighted expert roots. The released baseline is commit `f014cdd2`. Candidate `63296979` uses the geometry-based default. All arms are interleaved in one process on one physical GPU per row, with five rounds and five fresh calls per arm per round. The range covers the five paired ratios. Smaller is faster.
 
