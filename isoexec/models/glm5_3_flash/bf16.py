@@ -50,6 +50,13 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     def linear_heads(self, x, weight, tp):
         return self.linear(parallel.copy(x, tp), weight)
 
+    def _swiglu(self, gate, up):
+        if self.grouped and not torch.is_grad_enabled():
+            from isoexec.ops.moe.shared.clamped_rows import swiglu_parts
+
+            return swiglu_parts(gate, up)
+        return super()._swiglu(gate, up)
+
     def mlp(self, x, w, tp=None):
         # A routed or shared expert holds its entire K axis. Dense gate/up hold this TP rank's features.
         x = parallel.copy(x, tp)

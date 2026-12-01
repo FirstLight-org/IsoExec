@@ -52,11 +52,14 @@ def test_sparse_token_tiles_smoke(monkeypatch):
 
 @torch.inference_mode()
 def test_row_kernels_smoke():
-    from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, fold_returned_roots, swiglu
+    from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, fold_returned_roots, swiglu, swiglu_parts
 
     x = torch.linspace(-18, 19, 256, device="cuda").bfloat16()[None, :]
     got = call(swiglu, x)
     want = call(seams.Bf16MasterProjections._swiglu, *x.chunk(2, dim=1))
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    g, u = x.chunk(2, 1)
+    got = call(swiglu_parts, g.clone(), u.clone())
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
     roots = x.view(4, 64)
     rows = torch.tensor([[2, 1, 3]], device=x.device, dtype=torch.int32)

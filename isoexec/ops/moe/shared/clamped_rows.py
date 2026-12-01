@@ -6,12 +6,12 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _swiglu(GU, Out, I: tl.constexpr, BLOCK: tl.constexpr):
-    # ``glm_fp8_swiglu`` alone (BF16 rows), the unfused form used by the reference path
+def _swiglu(Gate, Up, Out, I: tl.constexpr, G_STRIDE: tl.constexpr, U_STRIDE: tl.constexpr,
+            BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     k = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    gate = tl.load(GU + row * (2 * I) + k, k < I, 0.).to(tl.float32)
-    up = tl.load(GU + row * (2 * I) + I + k, k < I, 0.).to(tl.float32)
+    gate = tl.load(Gate + row * G_STRIDE + k, k < I, 0.).to(tl.float32)
+    up = tl.load(Up + row * U_STRIDE + k, k < I, 0.).to(tl.float32)
     gate = tl.where(gate > 10., 10., gate)
     up = tl.where(up < -10., -10., up)
     up = tl.where(up > 10., 10., up)
@@ -58,10 +58,20 @@ def _combine(Roots, Rows, Weights, Out, WIDTH: tl.constexpr, TOPK: tl.constexpr,
 
 def swiglu(gu):
     """BF16 or FP32 gate|up roots ``[R, 2I]`` -> BF16 ``[R, I]`` (reference path)."""
-    rows, inter = gu.shape[0], gu.shape[1] // 2
-    h = torch.empty((rows, inter), dtype=torch.bfloat16, device=gu.device)
+    return swiglu_parts(*gu.chunk(2, dim=-1))
+
+
+def swiglu_parts(gate, up):
+    """Clamp and multiply the two projections without packing weights or concatenating their outputs."""
+    if (gate.ndim != 2 or up.shape != gate.shape or gate.dtype != up.dtype or gate.device != up.device or
+            gate.stride(1) != 1 or up.stride(1) != 1 or gate.dtype not in (torch.bfloat16, torch.float32)):
+        raise ValueError("clamped SwiGLU expects equal row-contiguous BF16 or FP32 projections")
+    rows, inter = gate.shape
+    h = torch.empty((rows, inter), dtype=torch.bfloat16, device=gate.device)
     if rows:
-        _swiglu[(rows, triton.cdiv(inter, 256))](gu, h, inter, 256, enable_fp_fusion=False)
+        block = 512
+        _swiglu[(rows, triton.cdiv(inter, block))](gate, up, h, inter, gate.stride(0), up.stride(0),
+                                                   block, enable_fp_fusion=False)
     return h
 
 
