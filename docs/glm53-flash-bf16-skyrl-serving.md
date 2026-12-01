@@ -11,9 +11,9 @@ Prepare the 100-row GSM8K token manifest using `examples/bench_glm53_bf16_rollou
 ```bash
 bench=examples/bench_glm53_bf16_skyrl_serving.py
 "$RUNTIME/venv/bin/python" "$bench" run native --checkpoint "$MODEL_PATH" \
-  --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/native-serving" --batch-sizes 32 64
+  --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/native-serving" --batch-sizes 4 8 16 32 64
 "$RUNTIME/venv/bin/python" "$bench" run isoexec --checkpoint "$MODEL_PATH" \
-  --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/isoexec-serving" --batch-sizes 32 64
+  --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/isoexec-serving" --batch-sizes 4 8 16 32 64
 ```
 
 The warm-up uses a disjoint set of prompts and 32 output tokens. `rounds.jsonl` records two independent BS128 waves and BS1, followed by any optional batch sizes. EOS is respected up to 1,024 generated tokens. `rollout.json` reports total tokens divided by total seconds across the two primary waves. Per-trajectory files retain original row and repetition, sampled token IDs, logprobs and finish reason. JSON serialization occurs after the timed client call. Compare both elapsed time and generated tokens because completion lengths can differ. No GPU result is claimed by the host test.
@@ -45,4 +45,4 @@ The profile uses a 2 GiB BF16 cache, four active sequences, a 256-token schedule
   --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/native-four-layer"
 ```
 
-Repeat with `isoexec` and a new output directory. Both results include per-trajectory token and logprob receipts, resolved settings, router information and observed worker identity.
+Repeat with `isoexec` and a new output directory. Both results include per-trajectory token and logprob receipts, resolved settings, router information and observed worker identity. The first B200 qualification compared all 44 IsoExec sampled-token scores with the BF16 trainer. [Measurements and per-request records](glm53-flash-bf16-skyrl-four-layer.md)

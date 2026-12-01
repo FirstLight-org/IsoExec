@@ -553,8 +553,9 @@ def check_engine_graphs(rep, geom, dep, weights: int = 0, card_bytes: int | None
                                    f"{dep.trainer.ep} captures none)")
         return 0
     if not geom.checkpoint_fp8:
-        rep.ok("ENGINE_EP_GRAPHS", f"engine ep {e.ep}: direct BF16 uses graph breaks around variable expert "
-                                   "exchanges. Graph and workspace memory are measured during engine initialization")
+        rep.ok("ENGINE_EP_GRAPHS", f"engine ep {e.ep}: the BF16 engine selects its expert provider after checking "
+                                   "device capability and group placement. Check the loaded worker provider and "
+                                   "measure graph and workspace memory at engine initialization")
         return 0
     est = exchange_graph_estimate(geom, dep)
     if e.ep == 1:
