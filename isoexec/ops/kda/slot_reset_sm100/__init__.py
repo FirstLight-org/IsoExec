@@ -7,7 +7,7 @@ from isoexec.ops.build_cache import build_sm100_extension
 
 @lru_cache(None)
 def extension():
-    return build_sm100_extension('kda_slot_reset', __file__, ('reset.cu',))
+    return build_sm100_extension('kda_slot_reset', __file__, ('reset.cu', 'page.cu'))
 
 
 def reset_fresh_slots(conv, records, slots, positions, *, null_slot=0):
@@ -28,4 +28,9 @@ def reset_fresh_slots_layers(convs, records, slots, positions, *, null_slot=0):
     extension().reset_layers(list(convs), list(records), slots, positions, int(null_slot))
 
 
-__all__ = ['reset_fresh_slots', 'reset_fresh_slots_layers']
+def transition_decode_pages(pages, table, positions, valid, block_size):
+    """Resolve graph decode slots and copy or clear only live boundary pages."""
+    return extension().transition_decode_pages(pages, table, positions, valid, block_size)
+
+
+__all__ = ['reset_fresh_slots', 'reset_fresh_slots_layers', 'transition_decode_pages']

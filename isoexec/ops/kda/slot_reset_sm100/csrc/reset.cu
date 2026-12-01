@@ -152,7 +152,10 @@ void reset_layers(std::vector<torch::Tensor> convs, std::vector<torch::Tensor> r
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+torch::Tensor transition_decode_pages(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("transition_decode_pages", &transition_decode_pages);
     m.def("reset", &reset);
     m.def("reset_layers", &reset_layers);
 }

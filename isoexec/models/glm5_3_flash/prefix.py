@@ -74,8 +74,9 @@ def move(pool, table, req, pos, block_size, valid=None):
 def attention(attn, pool, x, step, block_size):
     table = step.kda_table
     if step.graph:
-        slots = move(pool, table, step.req, step.pos, block_size, step.valid)
-        slots = torch.where(step.valid, slots, 0)
+        from isoexec.ops.kda.slot_reset_sm100 import transition_decode_pages
+
+        slots = transition_decode_pages(pool.raw, table, step.pos, step.valid, block_size)
         return attn.engine_step(pool, x, step.cu, slots, None, decode=True, null_slot=0)
     if step.page_rounds is None:
         step.page_rounds = page_rounds(step.cu.tolist(), step.before.tolist(), block_size)
