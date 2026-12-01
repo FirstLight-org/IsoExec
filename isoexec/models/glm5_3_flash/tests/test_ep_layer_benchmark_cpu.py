@@ -19,6 +19,8 @@ def test_two_prefill_captures_release_previous_graphs_outside_capture(monkeypatc
     destroyed = []
 
     class Graph:
+        segments = ()
+
         def replay(self):
             pass
 
