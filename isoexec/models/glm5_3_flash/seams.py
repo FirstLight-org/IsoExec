@@ -12,9 +12,9 @@ Every entry is row-invariant (a row's bits do not depend on the other rows of th
 the weights' BF16 masters.
 
 Bindings:
-* ``Bf16MasterProjections`` (``projection = "bf16_master"``) -- V4.1's actor recipe: an FP8 checkpoint tensor is decoded
-  to a BF16 master at load and every projection is the BF16 provider chain (forward and backward). A switch, not the
-  target.
+* ``Bf16MasterProjections`` (``projection = "bf16_master"``) runs the shared BF16 GEMM providers for forward
+  and backward. The official BF16 checkpoint supplies these weights directly. GLM applies the routing weight
+  after the expert down projection.
 * ``Fp8CheckpointProjections`` (``projection = "fp8_checkpoint"``) -- the FP8 kernel's training contract
   (``mm.glm_fp8_sm100.ue8m0``, ``moe.glm_checkpoint_sm100.ue8m0``; reducer ``mxchain32.e4m3_e4m3.ue8m0``) with
   load-time checkpoint codes: the trainer holds BF16 masters; the forward on both sides runs FP8 operands that are

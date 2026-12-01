@@ -716,7 +716,7 @@ def test_the_target_batch_is_the_shared_declarations_and_moves_no_schedule():
 
 def test_engine_dp_experts_across_hosts():
     from dataclasses import replace
-    from isoexec.models.glm5_3_flash.preflight import side_layout
+    from isoexec.models.glm5_3_flash.preflight import capture_sizes, exchange_graph_estimate, side_layout
 
     local = gcfg.Deployment.load(DEPLOY / "node8x8.json")
     spanning = replace(local, engine=E8(count=1, per_node=1, tp=8, dp=8, ep=64))
@@ -726,3 +726,6 @@ def test_engine_dp_experts_across_hosts():
     need, tp, ep = side_layout(spanning, "engine", 64)
     assert spanning.engine_hosts == 8 and need == 64
     assert tp == [list(range(i, i + 8)) for i in range(0, 64, 8)] and ep == [list(range(64))]
+    estimate = exchange_graph_estimate(geom, spanning)
+    bound = max(spanning.max_num_batched_tokens, max(capture_sizes(spanning.max_num_seqs)))
+    assert estimate["largest_capacity"] == ((bound + 7) // 8) * geom.num_experts_per_tok

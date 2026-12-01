@@ -480,7 +480,7 @@ def pool_growth_report(pools: dict, *, ep: int, local_experts: int, moe_layers: 
 
 def exchange_graph_estimate(geom, dep) -> dict:
     """Graph-pool memory of ONE engine rank under ``dep`` (full decode graphs, EP > 1; every exchange
-    graph of the rank -- MoE layer x capture size x capacity of ``ep.capacity_ladder(ceil(size / ep), top_k, ep)``
+    graph of the rank -- MoE layer x capture size x capacity of ``ep.capacity_ladder(home_rows, top_k, ep)``
     -- is captured into ONE pool, ``graphs.SharedPool``).
 
     * ``pool``: the shared exchange pool by ``EXCHANGE_POOL_MODEL`` (fitted to exact measurements of
@@ -493,16 +493,20 @@ def exchange_graph_estimate(geom, dep) -> dict:
     are taken largest first (the model's capture order)."""
     from isoexec.ops.moe.glm_checkpoint_sm100.ep import capacity_ladder
 
-    ep, k = dep.engine.ep, geom.num_experts_per_tok
+    ep, tp, k = dep.engine.ep, dep.engine.tp, geom.num_experts_per_tok
     sizes = capture_sizes(dep.max_num_seqs)
-    ladders = [capacity_ladder(-(-s // ep), k, ep) for s in sizes]
+    # Each DP replica supplies its own tokens. Only its TP ranks divide those rows.
+    # Captures without forward-context DP metadata use the scheduler's full bound.
+    token_bounds = ([max(size, dep.max_num_batched_tokens) for size in sizes]
+                    if dep.engine.dp > 1 and ep > 1 else sizes)
+    ladders = [capacity_ladder(-(-bound // tp), k, ep) for bound in token_bounds]
     per_layer = sum(sum(ladder) for ladder in ladders) * EXCHANGE_GRAPH_BYTES_PER_ROW
     layers = sum(kind == "sparse" for kind in geom.mlp_layers)
     largest = max(ladder[-1] for ladder in ladders)
     graphs_per_layer = sum(len(ladder) for ladder in ladders)
     # the largest graph: the full capacity of the largest capture size, on a rank holding the most experts (the
     # FP8 kernel's contiguous ownership map) and the shared one
-    home = -(-max(sizes) // ep)
+    home = -(-max(token_bounds) // tp)
     local = max(hi - lo for lo, hi in gcfg.expert_ownership(geom.n_routed_experts, ep)) + 1
     terms = exchange_pool_terms(ep, largest, home, local, layers, graphs_per_layer, len(sizes)) if layers else {"estimate": 0}
     pool = terms["estimate"]

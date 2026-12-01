@@ -1,5 +1,5 @@
-"""Released GLM-5.3-Flash checkpoint names -> the component parameters of ``runtime.py``, with the exact FP8 -> BF16
-master decode.
+"""Map the official GLM-5.3-Flash BF16 or FP8 checkpoint to the component parameters in ``runtime.py``.
+The BF16 release loads projection weights directly by name.
 
     model.language_model.embed_tokens.weight           -> embed.weight
     model.language_model.layers.{i}.self_attn.*        -> layers.{i}.kda.*  (linear_attention)  |  layers.{i}.sparse.*

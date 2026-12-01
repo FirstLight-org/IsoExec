@@ -9,14 +9,14 @@ The arithmetic is not here. Every component hosts the plain-class bodies of ``la
     norm    GlmFinal       ``layers.hyperhead`` + GLM RMSNorm            streams -> hidden rows [T, hidden]
     head    isoexec.nn.LMHead (BF16 logits, widened to FP32 at the boundary)
 
-Parameters keep the checkpoint's leaf names under holders without a ``forward`` (``weight.py`` maps the checkpoint keys
-and decodes FP8 projections to their BF16 masters). ``GlmLayer`` builds the body's ``BlockWeights`` over those
+Parameters keep the checkpoint's leaf names under holders without a ``forward``. ``weight.py`` loads BF16
+projections directly. For an FP8 checkpoint it also prepares engine operands and trainable BF16 masters. ``GlmLayer`` builds the body's ``BlockWeights`` over those
 Parameters after allocation, so the trainer, the engine and the oracle (``model.GlmModel``) run the same functions on
 the same tensors.
 
 The deployment declaration (the shared part: projection binding, latent cache, policy inputs; and the two sides'
-placements) is read from the file named by ``ISOEXEC_GLM53_DEPLOYMENT`` at construction; unset means
-``config.Deployment()``. A component is admitted against the placement of ITS side (``Deployment.engine`` /
+placements) is read from the file named by ``ISOEXEC_GLM53_DEPLOYMENT`` at construction. Without that file,
+the default single-rank deployment selects the checkpoint's projection format. A component is admitted against the placement of ITS side (``Deployment.engine`` /
 ``.trainer``).
 
 Tensor parallelism (declared shard axes; the sharder gives a rank its slice): a rank holds the rows of its
