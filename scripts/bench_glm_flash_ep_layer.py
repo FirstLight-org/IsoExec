@@ -59,7 +59,9 @@ class BenchmarkBindings:
                 for op in cls.operators}
 
     def native(self):
-        if self.installed:
+        if self.providers._GEMM_LIB is not None:
+            # A replay host break may call a provider through a nested model helper. Consult the
+            # actual dispatcher owner even when the benchmark has not yet selected this arm.
             self.providers._GEMM_LIB._destroy()
             self.providers._GEMM_LIB = None
             for name, original in self.stock.items():
@@ -328,7 +330,9 @@ def run(args, cfg, device):
                     ref = iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=False)
                 native_ref = theirs()
                 if phase == "decode":
-                    for fn in funcs.values():
+                    for name, fn in funcs.items():
+                        if bindings is not None:
+                            (bindings.native if name.startswith("vllm") else bindings.isoexec)()
                         fn()
                 else:
                     iso_out = ours()
@@ -397,6 +401,8 @@ def run(args, cfg, device):
                 torch.cuda.synchronize()
                 torch.cuda.cudart().cudaProfilerStart()
                 for name, fn in funcs.items():
+                    if bindings is not None:
+                        (bindings.native if name.startswith("vllm") else bindings.isoexec)()
                     if name in modes:
                         os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes[name]
                     for rep in range(3):

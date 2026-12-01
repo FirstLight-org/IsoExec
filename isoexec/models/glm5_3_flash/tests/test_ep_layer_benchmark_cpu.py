@@ -109,3 +109,7 @@ def test_native_dispatch_is_restored(monkeypatch):
         assert env._dispatch() != env.dispatch and module.matmul_persistent is selected
         env.native()
         assert env._dispatch() == env.dispatch and module.matmul_persistent is stock
+    # A child operator can install a provider individually from inside a graph's host break.
+    register()
+    env.native()
+    assert env._dispatch() == env.dispatch and module.matmul_persistent is stock
