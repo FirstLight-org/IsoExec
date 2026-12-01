@@ -80,14 +80,14 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         ids, order = local_ids.reshape(-1).sort(stable=True)
         unique, counts = torch.unique_consecutive(ids, return_counts=True)
         grouped = rows.index_select(0, order)
-        roots = torch.empty_like(rows, dtype=torch.float32)
+        chunks = []
         off = 0
         for local, count in zip(unique.tolist(), counts.tolist()):
             end = off + count
-            result = self.mlp(grouped[off:end], w.experts[local])
-            roots.index_copy_(0, order[off:end], result.float())
+            chunks.append(self.mlp(grouped[off:end], w.experts[local]))
             off = end
-        return roots
+        # Each receive row occurs once. One placement also gives backward one gather over all roots.
+        return torch.empty_like(rows).index_copy_(0, order, torch.cat(chunks)).float()
 
     def _exchange(self, home, w, ep):
         if w.ids != ep.local:
