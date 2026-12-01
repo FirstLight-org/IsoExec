@@ -10,14 +10,20 @@
 
 namespace deep_gemm::mega_gate {
 
-static const torch::Tensor& get_score_barriers(const torch::TensorOptions& options) {
+static torch::Tensor get_score_barriers(const torch::TensorOptions& options, const int num_tokens) {
+    // A graph may replay on a different stream or alongside another graph recorded
+    // on the same capture stream. Its mutable grid rendezvous must then have graph
+    // lifetime and its own storage. The tile is never narrower than 16 tokens.
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
+        const int blocks = ceil_div(num_tokens, static_cast<int>(mega_gate_layout::kNumMinBlockTokens));
+        return torch::zeros({blocks, mega_gate_layout::kScoreBarrierLineBytes}, options.dtype(torch::kByte));
+    }
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> score_barriers_by_stream;
     auto& score_barriers = score_barriers_by_stream[stream];
     if (not score_barriers.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
+        // Eager launches on the same CUDA stream are ordered and reuse this allocation.
         score_barriers = torch::zeros(
             {mega_gate_layout::kNumMaxTokenBlocks, mega_gate_layout::kScoreBarrierLineBytes},
             options.dtype(torch::kByte));
@@ -126,7 +132,7 @@ static void bf16_mega_gate_isoexec(const torch::Tensor& x,
     DG_HOST_ASSERT(arch_major == 10);
     sm100_bf16_mega_gate(x, weight, bias, mask, out_idx, out_w,
                          select_mode, num_experts_per_lane, num_shared_experts, num_groups, num_topk_groups,
-                         routed_scaling_factor, get_score_barriers(x.options()),
+                         routed_scaling_factor, get_score_barriers(x.options(), num_tokens),
                          num_tokens, hidden, num_routed_experts, num_topk,
                          forced_num_split_k, forced_num_mma_ctas);
 }

@@ -85,12 +85,13 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_gate.hpp",
    "upstream_sha256": "1e0cfc3361a1551476d10dbd9a9f11b7121851d956ce6ad7cb3ad0a529fae186",
-   "sha256": "9838e2d4b30b573abaa38cda75f82a980e2e7ca3511972c846d00d3a4b0b9f04",
+   "sha256": "38539b43666b79c07bba8f403ac308d4c05c2de87307b0b411381591265b5bb2",
    "modified": true,
    "modifications": [
     "IsoExec router program (bf16_mega_gate_isoexec): the binding takes the router's selection arguments (mode 0 sigmoid grouped / 1 sqrt-softplus, top_k in {1,2,4,6,8,16}, shared-as-routed slots, groups, routed scale, optional FP32 bias and bool mask) and caller-allocated int32 ids / FP32 weights [T, K+S] in isoexec.ops.moe.router_sm100's table format, and checks the router's geometry (check_geometry; upstream's H % 256 == 0 is also the router logits program's 4 whole-K-block segments); upstream's bf16_mega_gate scoring and its image-bias, fixed-routing, random-routing and physical-map options are not part of this copy. Optional forced_num_split_k / forced_num_mma_ctas restrict the launch plan's ownership for tests (never the bits).",
     "Add get_mega_gate_isoexec_config (the launch plan the heuristic picks for a shape: ownership only) for tests and benchmarks.",
-    "Schedule-policy port: kHiddenAlignment is kNumSegments x BLOCK_K (64 at the policy's one segment) instead of the literal 256."
+    "Schedule-policy port: kHiddenAlignment is kNumSegments x BLOCK_K (64 at the policy's one segment) instead of the literal 256.",
+    "IsoExec graph recording allocates an independently zeroed grid barrier sized to the recorded launches. Eager calls keep their stream-local reusable barrier."
    ]
   },
   {

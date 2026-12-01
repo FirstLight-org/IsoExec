@@ -166,7 +166,7 @@ def _mega_key(x, router_w, kw):
     if not (x.is_cuda and x.dtype == router_w.dtype == torch.bfloat16 and mega_serves(router_w.shape[0], hidden)):
         return None
     bias = kw.get("expert_bias")
-    return (x.device, torch.cuda.current_stream(x.device).cuda_stream, rows, hidden, router_w.shape[0],
+    return (x.device, rows, hidden, router_w.shape[0],
             kw["routing"], kw["top_k"], kw.get("num_shared", 0), kw.get("n_group", 1),
             kw.get("topk_group", 1), kw.get("routed_scale", 1.), None if bias is None else bias.dtype,
             kw.get("mask") is not None, kw.get("num_split_k", 0), kw.get("num_mma_ctas", 0))
@@ -179,7 +179,7 @@ def route(x: torch.Tensor, router_w: torch.Tensor, *, return_logits=False, **kw)
     key = _mega_key(x, router_w, kw)
     if key is not None and (key in _MEGA_WARM or not torch.cuda.is_current_stream_capturing()):
         result = route_mega(x, router_w, **kw)
-        # A specialization is ready only after its JIT and stream-local barriers have been prepared.
+        # Compilation is per device. Captured kernels allocate graph-owned barrier storage.
         _MEGA_WARM.add(key)
         return result
     T, H = x.shape
@@ -246,8 +246,8 @@ def route_mega(x: torch.Tensor, router_w: torch.Tensor, *, routing: str, top_k: 
     and weights equal ``route``'s bit for bit.
 
     ``num_split_k`` (a divisor of the segment count: 1) and ``num_mma_ctas`` (1 / 2) restrict the launch plan's ownership (0 = the
-    heuristic's choice); ownership never moves a bit. The first call per CUDA stream (and per shape) must run
-    before CUDA graph capture on that stream (JIT compile and the stream's barrier workspace)."""
+    heuristic's choice); ownership never moves a bit. Compile the shape once on the device before capture.
+    Every recorded call receives private barrier storage, including repeated captures from one stream."""
     _check(x, dtype=torch.bfloat16, ndim=2, name="x")
     _check(router_w, dtype=torch.bfloat16, ndim=2, name="router_w", device=x.device)
     if torch.is_grad_enabled() and (x.requires_grad or router_w.requires_grad):
