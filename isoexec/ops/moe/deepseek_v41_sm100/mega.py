@@ -44,6 +44,7 @@ kernel on another stream, no MPS), like the checkpoint recipe's MegaMoE (``moe/d
 from __future__ import annotations
 
 import os
+from typing import NamedTuple
 
 import torch
 
@@ -55,6 +56,26 @@ MMA_TYPE = "bf16xbf16"
 MAX_ROWS_PER_RANK = 8192
 #: The prep -> MegaMoE -> gather chain launches without programmatic dependent launch.
 PDL = False
+
+
+class ExpertSchedule(NamedTuple):
+    """K roots in gate/up and the boundary at which the FP32 route weight applies."""
+    gate_segments: int = 1
+    weight_after_down: bool = False
+
+    @classmethod
+    def post_down(cls, hidden, intermediate, target_batch):
+        """Derive both projection trees from the logical region in the deployment policy."""
+        from isoexec.ops.mm.mm_sm100 import segments
+
+        gate = segments.schedule(hidden, 1, segments.Region(intermediate, target_batch)).G
+        down = segments.schedule(intermediate, 1, segments.Region(hidden, target_batch)).G
+        if gate not in (1, 2) or down != 1:
+            raise ValueError(f"post-down BF16 MegaMoE cannot realize gate/up G={gate}, down G={down}")
+        return cls(gate, True)
+
+
+_ACTOR_SCHEDULE = ExpertSchedule()
 
 
 def check_no_grad_pass(*tensors):
@@ -133,7 +154,7 @@ class Workspace:
             self.buffer = dg.SymmBuffer(group, num_experts, rows_per_rank, top_k, hidden, intermediate,
                                         num_shared_experts=1, mma_type=MMA_TYPE)
         self.cap = int(self.buffer.num_max_tokens_per_rank)
-        self.compiled: set[int] = set()       # block_m geometries whose JIT kernel exists in this process
+        self.compiled: set[tuple[int, ExpertSchedule, float]] = set()
         self.warmed = False
         self._block: dict[int, int] = {}
         for n in range(1, self.cap + 1):      # every per-rank row count a call can use: no host state in capture
@@ -231,7 +252,7 @@ def skip_rows(ids, weights, skip, top_k):
     weights[:, :top_k].masked_fill_(flag, 0.0)
 
 
-def _call(ws: Workspace, rows_n, x, ids, weights, ops_w, limit, y=None):
+def _call(ws: Workspace, rows_n, x, ids, weights, ops_w, limit, schedule, y=None):
     """One MegaMoE launch on exactly ``rows_n`` rows per rank (real rows first, then padding) into ``y [rows_n, H]``
     (default: a new tensor). ``ids`` int32 / ``weights`` fp32 hold >= k columns (the router's [n, k + 1] output or
     a slice of it)."""
@@ -239,8 +260,9 @@ def _call(ws: Workspace, rows_n, x, ids, weights, ops_w, limit, y=None):
     dg, buf = _dg(), ws.buffer
     real = x.size(0)
     block = ws.block_m(rows_n)
-    if block not in ws.compiled and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(f"BF16 MegaMoE: warm the block_m={block} geometry ({rows_n} rows) before CUDA graph capture")
+    key = (block, schedule, float(limit))
+    if key not in ws.compiled and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(f"BF16 MegaMoE: warm {key} ({rows_n} rows) before CUDA graph capture")
     if y is None:
         y = torch.empty((rows_n, ws.hidden), dtype=torch.bfloat16, device=ws.device)
     if real and ids.dtype != torch.int32:
@@ -252,10 +274,11 @@ def _call(ws: Workspace, rows_n, x, ids, weights, ops_w, limit, y=None):
     dg.set_pdl(PDL)
     try:
         dg.bf16_mega_moe(y, l1, l2, buf, shared_l1_weights=sl1, shared_l2_weights=sl2,
-                         activation_clamp=float(limit), isoexec_canonical=True)
+                         activation_clamp=float(limit), isoexec_canonical=True,
+                         weight_after_down=schedule.weight_after_down, gate_segments=schedule.gate_segments)
     finally:
         dg.set_pdl(prev)
-    ws.compiled.add(block)
+    ws.compiled.add(key)
     return y
 
 
@@ -273,7 +296,7 @@ def _check_ops(ws: Workspace, ops_w):
             raise ValueError("MegaMoE masters must be contiguous, 16-byte aligned, on the workspace device")
 
 
-def warm(ws: Workspace, gate_up, down, limit, shared=None):
+def warm(ws: Workspace, gate_up, down, limit, shared=None, *, schedule=_ACTOR_SCHEDULE):
     """Compile every tile geometry outside capture on all-padding rows (top-k ids -1: nothing dispatched). At EP > 1
     this is COLLECTIVE: every EP rank must call it with the same workspace, in the same order."""
     if torch.cuda.is_current_stream_capturing():
@@ -282,13 +305,15 @@ def warm(ws: Workspace, gate_up, down, limit, shared=None):
     _check_ops(ws, ops_w)
     with torch.no_grad():
         for n in ws.geometries():
-            if ws.block_m(n) not in ws.compiled:
-                _call(ws, n, ws.buffer.x[:0], None, None, ops_w, limit)
+            if (ws.block_m(n), schedule, float(limit)) not in ws.compiled:
+                _call(ws, n, ws.buffer.x[:0], None, None, ops_w, limit, schedule)
     torch.cuda.synchronize(ws.device)
-    ws.warmed = True
+    if schedule == _ACTOR_SCHEDULE:
+        ws.warmed = True
 
 
-def experts(ws: Workspace, x, ids, weights, gate_up, down, *, limit, width=None, shared=None, out_rows=None):
+def experts(ws: Workspace, x, ids, weights, gate_up, down, *, limit, width=None, shared=None, out_rows=None,
+            schedule=_ACTOR_SCHEDULE):
     """MegaMoE over routed rows: ``x [n, H]`` bf16 with ``ids [n, >= k]`` (int32 global routed expert ids in the first
     k columns) and ``weights [n, >= k]`` fp32; ``gate_up`` / ``down`` are this rank's local masters (``masters``).
     Every EP rank passes the same ``width >= n`` (default n, valid at EP = 1). Returns ``[n, H]`` bf16, or with
@@ -313,7 +338,7 @@ def experts(ws: Workspace, x, ids, weights, gate_up, down, *, limit, width=None,
     for per in chunks(width, ws.cap):
         take = max(0, min(n, start + per) - start)
         sl = slice(start, start + take)
-        y = _call(ws, per, x[sl], ids[sl] if take else None, weights[sl] if take else None, ops_w, limit,
+        y = _call(ws, per, x[sl], ids[sl] if take else None, weights[sl] if take else None, ops_w, limit, schedule,
                   y=ws.out.y[:per] if gather else None)
         if gather:
             _io().gather(ws.out.ptrs, ws.rank, ws.out.flags_off, ws.out.y_off, ws.counter, start, per, out, PDL)
@@ -334,5 +359,5 @@ def check_expert_map(emap, world, rank):
         raise ValueError("local masters must be this rank's contiguous experts, shared last")
 
 
-__all__ = ["IMPLEMENTATION", "MAX_ROWS_PER_RANK", "Workspace", "check_expert_map", "check_geometry",
+__all__ = ["IMPLEMENTATION", "MAX_ROWS_PER_RANK", "ExpertSchedule", "Workspace", "check_expert_map", "check_geometry",
            "check_no_grad_pass", "chunks", "experts", "masters", "max_rows_per_rank", "route_select", "warm"]

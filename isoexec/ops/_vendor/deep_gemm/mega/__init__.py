@@ -99,7 +99,9 @@ def bf16_mega_moe(y: torch.Tensor,
                   activation: str = 'swiglu',
                   activation_clamp: Optional[float] = None,
                   fast_math: bool = True,
-                  isoexec_canonical: bool = False):
+                  isoexec_canonical: bool = False,
+                  weight_after_down: bool = False,
+                  gate_segments: int = 1):
     """Run upstream BF16 MegaMoE, or IsoExec's canonical BF16 forward (``deepseek_v41_bf16_actor_v1``).
 
     Canonical mode takes L1 weights in the MASTER layout ``[E, 2I, H]`` / ``[2I, H]`` (gate rows, then up
@@ -121,5 +123,5 @@ def bf16_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts,
         sym_buffer.num_topk,
         activation, activation_clamp,
-        fast_math
+        fast_math, weight_after_down, gate_segments
     )
