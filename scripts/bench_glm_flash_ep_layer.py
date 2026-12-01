@@ -16,6 +16,7 @@ import torch.distributed as dist
 import pynvml
 from bench_glm_flash_bindings import BenchmarkBindings
 from flashinfer import autotune
+from flashinfer.autotuner import AutoTuner
 from vllm.config import KernelConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import (destroy_distributed_environment, destroy_model_parallel,
                               get_ep_group, get_tp_group, init_distributed_environment, initialize_model_parallel)
@@ -32,6 +33,25 @@ from isoexec.models.glm5_3_flash import config as glm_config, graphs, parallel
 from isoexec.models.glm5_3_flash.seams import MlpWeights, MoeWeights, ProjWeight, projections
 from isoexec.ops.moe.ep_fixed_order import DistComm
 
+
+
+def native_bf16_tactic(forward):
+    """Observe one untimed native call using the same lookup context as graph capture."""
+    tuner = AutoTuner.get()
+    choose = tuner.choose_one
+    choices = []
+
+    def observe(op, *args, **kwargs):
+        runner, tactic = choose(op, *args, **kwargs)
+        if op == "flashinfer::trtllm_bf16_moe":
+            choices.append(tactic)
+        return runner, tactic
+
+    with patch.object(tuner, "choose_one", observe):
+        forward()
+    if len(choices) != 1 or choices[0] == -1 or choices[0] == [-1, -1]:
+        raise RuntimeError(f"native BF16 MoE benchmark requires a tuned runtime tactic, observed {choices!r}")
+    return choices[0]
 
 
 def load_layer(path, layer_index, cfg, ep, device, deployment_path=None):
@@ -303,10 +323,17 @@ def run(args, cfg, device):
                 bindings.native()
             with forward_context():
                 return native(x)
-        with set_forward_context(None, cfg, num_tokens=tokens):
+        # Keep the lookup geometry active for every native call, including graph capture.
+        # Otherwise irregular row counts revert to FlashInfer's default power-of-two buckets.
+        with set_forward_context(None, cfg, num_tokens=tokens), autotune(False, tuning_buckets=(tokens,), round_up=True):
             modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
-            with autotune(cache=getattr(args, "native_tuning_cache", None), tuning_buckets=(tokens,), round_up=True):
+            with autotune(cache=getattr(args, "native_tuning_cache", None)):
                 theirs()
+            if info["backend"] == "TrtLlmBf16ExpertsMonolithic":
+                local_tactic = native_bf16_tactic(theirs)
+                tactics = [None] * ep.size
+                dist.all_gather_object(tactics, local_tactic, group=ep.comm.group)
+                info["native_tactics_by_ep_rank"] = tactics
             ours()
             torch.cuda.synchronize()
             if bindings is not None:
