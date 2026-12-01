@@ -58,3 +58,21 @@ done
 Sparse inputs in this microbenchmark are causal chunks of a single request. Both providers receive identical selected keys, FP8-representable values and unit scales. FlashInfer returns the output, and the two IsoExec plans also expose LSE. The native backend may reject a geometry or dtype. Mark that combination unsupported and identify the backend vLLM actually chose in the four-node trace. Report decode over independent KV pages separately from these chunk measurements. The sparse timing excludes the selector, query absorption and output projection.
 
 Routed EP1 includes top-k, activation quantization, routed GEMMs, SwiGLU and combine. It excludes the router GEMM, shared expert and EP transport. Check matched full EP8 dispatch through shared-inclusive combine on the four-node run separately. Preserve raw timing dispersion, mismatch counts and the first failing input. For pipeline tuning record generated tile, stage and cluster configuration per shape, profile barrier stalls and TMA/MMA overlap, then retime each admissible alternative on held-out shapes using the same numerical policy. Run the five-step comparison once these checks pass.
+
+## Local B200 observations
+
+Code revision `81994191`, Torch 2.14.0+cu130, vLLM 0.33.0, FlashInfer 0.7.2.post1. The machine was shared. Foreign compute PIDs were present by the end of both timed runs. Treat the medians as diagnostic observations and repeat them on the allocation before using them for a paper or a pass/fail decision.
+
+| Graph-replayed kernel | Geometry | Median µs |
+|---|---|---:|
+| IsoExec sparse one CTA, full list | 256 rows, context 512, H8, FP8 KV | 108.806 |
+| IsoExec sparse persistent, full list | same | 96.934 |
+| IsoExec sparse one CTA, width 512 | same | 37.146 |
+| IsoExec sparse persistent, width 512 | same | 32.941 |
+| FlashInfer sparse MLA used by the vLLM backend | same rows, keys and input values | 20.883 |
+| Old / new MoE integer layout, uniform routes | 65,536 routes, 288 groups | 67.382 / 31.123 |
+| Old / new MoE integer layout, skewed routes | 65,536 routes, 288 groups | 65.946 / 32.570 |
+
+The bounded persistent sparse leaf took 1.58 times the native backend latency. Both input sets produced bitwise identical output and LSE across the four IsoExec comparisons. Against native, the output maximum absolute differences were 0.0190 and 0.0273. This measurement covers one FP8-cache prefill chunk. Run the BF16-cache and independent-request cases on the actual engine.
+
+The integer layout checks passed in 36 combinations of route count, expert count and routing skew. Outputs were checked after changing the input across seven rounds, including disjoint row ownership and padding. Compute Sanitizer synccheck reported zero errors for the one-CTA and parallel implementations at 3,073 routes, 37 groups with skewed routing. This test exercises the auxiliary layout kernels. Full routed expert replay versus vLLM, the grouped GEMM proxy fence, EP8, and the four-node five-step run require separate evidence.
