@@ -5,6 +5,8 @@ archived_dense_graph,dense.fc1_gate_up,TP1/M128/I12288,41.3524,46.4600,5.1076,3,
 archived_dense_graph,dense.fc2,TP1/M128/I12288,28.9144,29.9500,1.0356,3,3.1068,ffn-bf16-ffn-decode-128-20261201T115815679264@dd8d53ff
 archived_dense_graph,dense.clamped_swiglu,TP1/M1024/I12288,20.0626,19.6108,-0.4518,3,-1.3554,ffn-bf16-ffn-prefill-1024-20261201T131256292660@96738e48
 archived_dense_graph,dense.fc1_gate_up,TP1/M1024/I12288,132.5436,131.9508,-0.5928,3,-1.7784,ffn-bf16-ffn-prefill-1024-20261201T131256292660@96738e48
+candidate_trainer_backward,sparse_absorbed,H16/B1/T512/C512,1593.1520,1856.2239,263.0719,11,2893.7908,shared-bf16-sparse_vjp-bounded-h16-t512-20261201T162131290407
+candidate_trainer_backward,sparse_absorbed,H16/B1/T512/C512,1980.5120,1789.0240,-191.4880,11,-2106.3683,shared-bf16-sparse_vjp-packed-h16-t512-20261201T162207489720
 historical_scored_selector,sparse_selector,H16/B64/T1/C512,201.1200,248.6080,47.4880,,,glm53-flash-bf16-attention-native.jsonl#short-selectdecode
 historical_scored_selector,sparse_selector,H16/B8/T128/C512,166.5280,180.6720,14.1440,,,glm53-flash-bf16-attention-native.jsonl#short-selectprefill
 serving_alternate_degree,lm_head_tp8,M128,31.0570,38.2930,7.2360,,,common-bf16-native-lm_head_tp8-20261201T114916721579 + common-bf16-isoexec-lm_head_tp8-20261201T115040317379
@@ -113,6 +115,7 @@ trainer_backward_one_round_smoke,sampled_logprob,TP1/M8,982.0280,601.6550,-380.3
 trainer_backward_one_round_smoke,embedding,TP2/M8,987.5480,572.6020,-414.9460,1,-414.9460,glm53-flash-bf16-trainer-ops.jsonl
 trainer_backward_one_round_smoke,sampled_logprob,TP2/M8,838.4500,280.7470,-557.7030,1,-557.7030,glm53-flash-bf16-trainer-ops.jsonl
 trainer_backward_one_round_smoke,mhc,TP1/M8,2329.4210,449.3380,-1880.0830,90,-169207.4700,glm53-flash-bf16-mhc-trainer-current.jsonl
+trainer_backward_release_repeat,sparse_absorbed,H16/B1/T512/C512,1590.0160,3179.4240,1589.4080,11,17483.4884,shared-bf16-sparse_vjp-published-h16-t512-20261201T162144509601
 trainer_forward,embedding,TP1/M32,125.0590,126.2280,1.1690,1,1.1690,glm53-flash-bf16-trainer-ops.jsonl
 trainer_forward,embedding,TP1/M128,80.6250,71.8370,-8.7880,1,-8.7880,glm53-flash-bf16-trainer-ops.jsonl
 trainer_forward,rms,TP1/M1536,149.7810,136.0380,-13.7430,1,-13.7430,glm53-flash-bf16-trainer-ops.jsonl
