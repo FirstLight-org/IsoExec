@@ -89,6 +89,11 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         return (acc + self.mlp(home, w.experts[-1]).float()).to(home.dtype)
 
     def _routed(self, x, w, ep, tp):
+        if torch.is_grad_enabled() and (x.requires_grad or w.router.requires_grad
+                                        or any(p.trained for e in w.experts for p in (e.gate, e.up, e.down))):
+            from .bf16_training import train_moe
+
+            return train_moe(self, x, w, ep, tp)
         if ep is None:
             return self._moe(x, w) if x.shape[0] else x
         if ep.rollout_token_limit is not None:

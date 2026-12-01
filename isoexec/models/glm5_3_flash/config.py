@@ -366,11 +366,7 @@ def admit(g: GlmGeometry, d: Deployment) -> None:
     admit_engine(g, d, declared)
     admit_trainer(g, d, declared)
     parallel = max(d.engine.tp, d.engine.ep, d.trainer.tp, d.trainer.ep) > 1
-    if not g.checkpoint_fp8:
-        if d.trainer.tp > 1 or d.trainer.ep > 1:
-            raise GlmConfigError("GLM_BF16_TRAINER_PARALLEL", "the direct BF16 trainer supports TP1/EP1")
-        return
-    if parallel and d.projection != "fp8_checkpoint":
+    if g.checkpoint_fp8 and parallel and d.projection != "fp8_checkpoint":
         raise GlmConfigError("GLM_PROJECTION_PARALLEL", f"projection {d.projection!r} runs at TP 1 / EP 1 only: the K "
                              f"shards and the EP exchange are the fp8_checkpoint kernels'")
 
@@ -400,6 +396,7 @@ def projection_identity(g: GlmGeometry, d: Deployment) -> dict:
         out["bf16_gemm"] = {**segments.schedule_inputs(), "target_batch": d.target_batch,
                             "row_parallel": "policy_segtree", "d_max": out["declaration"]["d_max"]}
         out["bf16_expert_combine"] = "bf16_down_fp32_weighted_ascending_shared_last"
+        out["bf16_expert_backward"] = "fp32_routed_dx_ascending_shared_router_then_bf16"
     if d.projection == "fp8_checkpoint":
         from isoexec.ops.mm.glm_fp8_sm100 import deployment as dep
 
