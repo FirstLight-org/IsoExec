@@ -371,6 +371,7 @@ Each timing uses official layer-0 weights and stops after the local output proje
 | Candidate | Local geometry | Initial context lengths | Released / candidate / stock, µs | Candidate / released | Candidate / stock | Released row + state / candidate / stock recurrent, µs | Stock output / state relative L2 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | CTA-local | TP4 H16, B128 | two requests per residue | 120.59 / 139.90 / 85.99 | 1.160× | 1.627× | 41.66 + 33.25 / 96.54 / 48.83 | 0.00491 / 0.00440 |
+| CTA-local | TP4 H16, B79 | seed 8191, 4–191 | 90.75 / 101.58 / 70.43 | 1.119× | 1.442× | 29.92 + 21.89 / 79.97 / 30.21 | 0.00513 / 0.00481 |
 
 At H16/B128 the CTA-local path spends more time in its recurrent kernel than the two released kernels together. These measurements keep the two-pass implementation as the default. B79 with history seed 8191 and B167 with history seed 9301 were reserved as holdouts before timing.
 
