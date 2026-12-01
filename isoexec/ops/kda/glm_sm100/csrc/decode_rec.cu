@@ -148,6 +148,13 @@ constexpr int SMEM = OFF_ROW + R_END;
 __device__ __forceinline__ int xoff(int i) { return xrow_off(i); }
 }  // namespace rowk
 
+// Offset the two rows read by each lane by its row-pair index in 32-bit words.
+// Final [channel][row-pair] publication then reads a different shared bank in each lane.
+// The first 124 bytes of the completed row's scratch are free before its G_j and k_j.
+__host__ __device__ constexpr int close_key_row(int r) { return r * D + 2 * (r / 2); }
+static_assert(rowk::OFF_KGT + (close_key_row(C - 1) + D) * sizeof(uint16_t) <=
+              rowk::OFF_ROW + rowk::R_GJ, "closing transpose overlaps live operands");
+
 __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p) {
   extern __shared__ __align__(128) char smem[];
   using namespace rowk;
@@ -475,17 +482,18 @@ __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p)
       const float *gr = (r >= CL - 1) ? Gj : grec + r * D;
       const float4 ga = *reinterpret_cast<const float4 *>(gr + c0), gb = *reinterpret_cast<const float4 *>(gr + c0 + 4);
       const float4 ja = *reinterpret_cast<const float4 *>(Gj + c0), jb = *reinterpret_cast<const float4 *>(Gj + c0 + 4);
-      *reinterpret_cast<uint4 *>(kd + r * D + c0) =
-          make_uint4(scale2(k8.x, make_float2(ja.x, ja.y), make_float2(ga.x, ga.y)),
+      const uint4 image = make_uint4(scale2(k8.x, make_float2(ja.x, ja.y), make_float2(ga.x, ga.y)),
                      scale2(k8.y, make_float2(ja.z, ja.w), make_float2(ga.z, ga.w)),
                      scale2(k8.z, make_float2(jb.x, jb.y), make_float2(gb.x, gb.y)),
                      scale2(k8.w, make_float2(jb.z, jb.w), make_float2(gb.z, gb.w)));
+      auto *dst = reinterpret_cast<uint32_t *>(kd + close_key_row(r) + c0);
+      dst[0] = image.x; dst[1] = image.y; dst[2] = image.z; dst[3] = image.w;
     }
     __syncthreads();
     uint16_t *kdt = reinterpret_cast<uint16_t *>(rec + Rec::KB);
     for (int idx = tid; idx < 128 * 32; idx += RT) {
       const int c = idx >> 5, i0 = 2 * (idx & 31);
-      *reinterpret_cast<uint32_t *>(kdt + c * 64 + i0) = pack(kd[i0 * D + c], kd[(i0 + 1) * D + c]);
+      *reinterpret_cast<uint32_t *>(kdt + c * 64 + i0) = pack(kd[close_key_row(i0) + c], kd[close_key_row(i0 + 1) + c]);
     }
   }
 }
