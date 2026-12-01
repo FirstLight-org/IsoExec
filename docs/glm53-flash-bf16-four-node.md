@@ -65,6 +65,8 @@ export RAY_DEDUP_LOGS=0
 
 Use one host for the full 45-layer BF16 rollout comparison. The pure inference launcher runs one TP4/EP4 engine on four visible B200s. Each arm receives the same 12 GiB of BF16 cache per rank, 4,096-token prefill budget, 128 sequence slots, graph buckets 1–128 and prefix-cache configuration. A separate set of prompts warms the engine. Two disjoint GSM8K waves offer 32 prompts × 4 samples, with natural EOS up to 1,024 generated tokens. A final single-request measurement uses another prompt. The scheduler may admit fewer than 128 sequences concurrently.
 
+On the shared B200 host the stock BF16 engine generated 30,651 tokens in 17.421 seconds and 32,370 in 18.004 seconds. Aggregate throughput was **1,779.03 generated tokens/s**. Of the 256 completions, 252 ended at EOS and four reached the length cap. The subsequent BS1 request generated 164 tokens in 0.964 seconds (170.15 tokens/s). Initialization took 163.56 seconds and ended before the warmup and timed requests. The four-GPU IsoExec throughput comparison remains open. [Native four-B200 measurements](glm53-flash-bf16-rollout-native.json)
+
 After staging the checkpoint and parquet as below, run these commands on the same four physical cards. Save all three outputs under fresh paths. The benchmark writes each completed wave immediately, then records aggregate generated tokens/s and BS1 independently. Retain stdout for vLLM cache capacity, graph capture and scheduler diagnostics.
 
 ```bash
