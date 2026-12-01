@@ -70,6 +70,7 @@ def engine_kwargs(checkpoint):
         seed=42,
         enforce_eager=False,
         disable_log_stats=False,
+        logprobs_mode="processed_logprobs",
         cudagraph_metrics=True,
         compilation_config=dict(
             mode=0,
@@ -85,13 +86,13 @@ def wave(llm, prompts, n, limit):
     from vllm import SamplingParams
 
     params = SamplingParams(
-        n=n, temperature=1.0, top_p=1.0, max_tokens=limit, ignore_eos=False, seed=42, logprobs=1, detokenize=False
+        n=1, temperature=1.0, top_p=1.0, max_tokens=limit, ignore_eos=False, logprobs=1, detokenize=False
     )
-    requests = [dict(prompt_token_ids=p) for p in prompts]
+    requests = [dict(prompt_token_ids=p) for p in prompts for _ in range(n)]
     begin = perf_counter()
     answers = llm.generate(requests, params, use_tqdm=False)
     elapsed = perf_counter() - begin
-    if len(answers) != len(prompts) or any(len(a.outputs) != n for a in answers):
+    if len(answers) != len(requests) or any(len(a.outputs) != 1 for a in answers):
         raise RuntimeError("engine returned incomplete requests")
     samples = [s for a in answers for s in a.outputs]
     lengths = [len(s.token_ids) for s in samples]
@@ -104,12 +105,12 @@ def wave(llm, prompts, n, limit):
         lengths=lengths,
         finish=[s.finish_reason for s in samples],
         cached=[a.num_cached_tokens for a in answers],
-        prompt_lengths=list(map(len, prompts)),
+        prompt_lengths=[len(p) for p in prompts for _ in range(n)],
+        request_n=1, prompts=len(prompts), engine_requests=len(requests), request_seed=None,
     )
 
 
 def measure(llm, inputs, out):
-
     ids = [r["ids"] for r in inputs]
     if len(ids) != 100 or len({r["row"] for r in inputs}) != 100:
         raise ValueError("expected 100 distinct source rows")
@@ -222,6 +223,8 @@ def run(arm, checkpoint, inputs, out, batch_sizes=()):
         capture_sizes=CAPTURE,
         checkpoint=str(checkpoint.resolve()),
         workload="gsm8k",
+        request_layout="independent_n1_prompt_major",
+        client="vllm.LLM.generate",
     )
     with (out / "inputs.json").open("x") as file:
         print(json.dumps(metadata, indent=2), file=file)
