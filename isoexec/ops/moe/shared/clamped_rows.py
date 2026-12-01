@@ -31,19 +31,26 @@ def _read_root(Roots, row, cols, n, WIDTH: tl.constexpr, PEERS: tl.constexpr):
 
 @triton.jit
 def _combine(Roots, Rows, Weights, Out, WIDTH: tl.constexpr, TOPK: tl.constexpr, SLOTS: tl.constexpr,
-             BLOCK: tl.constexpr, PEERS: tl.constexpr = False, PEER_SPAN: tl.constexpr = 0):
+             BLOCK: tl.constexpr, PEERS: tl.constexpr = False, PEER_SPAN: tl.constexpr = 0,
+             HOME_SLOTS: tl.constexpr = False):
     # Read expert-major roots through slots in ascending global expert ID, then the shared root.
     tok = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     span = PEER_SPAN if PEER_SPAN else tl.num_programs(0) * SLOTS
     acc = tl.full((BLOCK,), 0., tl.float32)
     for slot in tl.static_range(TOPK):
-        row = tl.load(Rows + tok * SLOTS + slot).to(tl.int64)
+        if HOME_SLOTS:
+            row = tok * SLOTS + slot
+        else:
+            row = tl.load(Rows + tok * SLOTS + slot).to(tl.int64)
         root = _read_root(Roots, row, col, span, WIDTH, PEERS)
         w = tl.load(Weights + tok * TOPK + slot)
         acc = acc + root * w
     shared = tl.full((BLOCK,), 0., tl.float32)
-    if SLOTS > TOPK:
+    if HOME_SLOTS:
+        # Returned roots are already in token/slot order. The local shared expert is a separate row.
+        shared = tl.load(Rows + tok * WIDTH + col, col < WIDTH, 0.).to(tl.float32)
+    elif SLOTS > TOPK:
         row = tl.load(Rows + tok * SLOTS + TOPK).to(tl.int64)
         shared = _read_root(Roots, row, col, span, WIDTH, PEERS)
     tl.store(Out + tok * WIDTH + col, acc + shared, col < WIDTH)
@@ -66,4 +73,19 @@ def fold_expert_roots(roots, rows, weights, width):
     if tokens:
         _combine[(tokens, triton.cdiv(width, 256))](roots, rows, weights, out, width, top_k, slots, 256,
                                                     enable_fp_fusion=False)
+    return out
+
+
+
+def fold_returned_roots(roots, weights, shared):
+    """FP32 returned expert roots [T, K, H] folded on their token home, with the local BF16 shared expert."""
+    tokens, top_k, width = roots.shape
+    if (roots.dtype != torch.float32 or weights.dtype != torch.float32 or shared.dtype != torch.bfloat16 or
+            not roots.is_contiguous() or not weights.is_contiguous() or not shared.is_contiguous() or
+            weights.shape != (tokens, top_k) or shared.shape != (tokens, width)):
+        raise ValueError("invalid returned expert rows, scores or shared expert rows")
+    out = torch.empty_like(shared)
+    if tokens:
+        _combine[(tokens, triton.cdiv(width, 256))](roots, shared, weights, out, width, top_k, top_k, 256,
+                                                    HOME_SLOTS=True, enable_fp_fusion=False)
     return out

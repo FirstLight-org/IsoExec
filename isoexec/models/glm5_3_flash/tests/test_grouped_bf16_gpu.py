@@ -35,7 +35,7 @@ def test_smoke():
 
 @torch.inference_mode()
 def test_row_kernels_smoke():
-    from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
+    from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, fold_returned_roots, swiglu
 
     x = torch.linspace(-18, 19, 256, device="cuda").bfloat16()[None, :]
     got = call(swiglu, x)
@@ -46,6 +46,9 @@ def test_row_kernels_smoke():
     weights = torch.tensor([[0.7131, 1.132]], device=x.device, dtype=torch.float32)
     got = call(fold_expert_roots, roots, rows, weights, 64)
     want = ((0. + roots[2].float() * weights[0, 0]) + roots[1].float() * weights[0, 1] + roots[3].float()).bfloat16()
+    assert torch.equal(got[0].view(torch.int16), want.view(torch.int16))
+    returned = roots[[2, 1]].float().unsqueeze(0)
+    got = call(fold_returned_roots, returned, weights, roots[3:])
     assert torch.equal(got[0].view(torch.int16), want.view(torch.int16))
 
 

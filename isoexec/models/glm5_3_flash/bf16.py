@@ -104,11 +104,15 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         rows, lids = ep_fixed_order.dispatch_all(layout, ep.comm, home, local_ids[ids.flatten().long()])
         roots = self._owned_roots(rows, lids, w)
         slots = ep_fixed_order.collect(layout, ep.comm, roots).reshape(home.shape[0], w.top_k, home.shape[1])
+        if not home.shape[0]:
+            return home
+        if self.grouped and not torch.is_grad_enabled():
+            from isoexec.ops.moe.shared.clamped_rows import fold_returned_roots
+
+            return fold_returned_roots(slots, scores, self.mlp(home, w.experts[-1]))
         acc = torch.zeros_like(home, dtype=torch.float32)
         for i in range(w.top_k):
             acc = acc + slots[:, i] * scores[:, i:i + 1]
-        if not home.shape[0]:
-            return home
         return (acc + self.mlp(home, w.experts[-1]).float()).to(home.dtype)
 
     def _routed(self, x, w, ep, tp):
