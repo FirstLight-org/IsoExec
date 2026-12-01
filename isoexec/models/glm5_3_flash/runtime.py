@@ -750,6 +750,9 @@ class GlmLayer(_Member, Component):
         self.engine_state = glm_engine.bind_layer_state(self, vllm_config, layer_prefix)
         scheduler = vllm_config.scheduler_config
         self.engine_token_capacity = max(scheduler.max_num_batched_tokens, scheduler.max_num_seqs)
+        # The pooled persistent workspace serves serialized invocations on a worker. Overlapping
+        # microbatches require separate scratch regions, and keep the normal grouped exchange.
+        self.engine_overlaps_microbatches = vllm_config.parallel_config.use_ubatching
 
     def prepare_engine_execution(self) -> None:
         """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture."""
@@ -759,7 +762,8 @@ class GlmLayer(_Member, Component):
             if already_prepared:
                 block.refresh(derive=False)
 
-        elif not self.is_dense and not self.geom.checkpoint_fp8:
+        elif (not self.is_dense and not self.geom.checkpoint_fp8
+              and not getattr(self, "engine_overlaps_microbatches", False)):
             block = self.body()
             live = self.mlp.weights(f"{self.checkpoint_prefix()}.mlp") if block.p.persistent is not None else block.w.ffn
             capacity = getattr(self, "engine_token_capacity", self.deployment.max_num_batched_tokens)

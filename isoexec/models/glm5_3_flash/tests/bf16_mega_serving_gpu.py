@@ -1,5 +1,7 @@
 """Exercise engine preparation, named weight replacement and old graph replay through the BF16 provider."""
 import argparse
+from contextlib import nullcontext
+from unittest.mock import patch
 import json
 import os
 
@@ -40,7 +42,17 @@ def main():
                                                ((inter, hidden), (inter, hidden), (hidden, inter)))))
         w = seams.MoeWeights(router, bias, experts, k, ids=ids)
         engine = bf16.Bf16CheckpointProjections(None, 1, 128)
-        engine.prepare_engine_experts(w, tp, ep, 128)
+        sync_each = nullcontext()
+        if args.smoke:
+            from isoexec.ops.moe.deepseek_v41_sm100 import mega
+            call = mega._call
+            def synchronized(*args, **kwargs):
+                out = call(*args, **kwargs)
+                torch.cuda.synchronize(device)
+                return out
+            sync_each = patch.object(mega, "_call", synchronized)
+        with sync_each:
+            engine.prepare_engine_experts(w, tp, ep, 128)
         assert engine.persistent is not None
         oracle = bf16.Bf16CheckpointProjections(None, 1, 128)
         oracle.grouped = False
