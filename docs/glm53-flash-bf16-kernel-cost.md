@@ -82,6 +82,26 @@ The single-B200 control ran the complete released layer-3 routed FFN on genuine 
 
 The last column projects the single layer's marginal median difference onto 42 routed layers at identical row counts and route distributions. Actual layers route tokens differently, and the production TP/EP layout places experts across ranks. The paired ratio is computed within each round. Cross-provider expert sets differed on one of 2,048 checked input rows at M1024 and two of 8,192 at M4096. These data belong to the whole FFN; adding its constituent expert projections, activation or combine again would double-count them.
 
+
+### Two sparse Q/KV-A norms
+
+Layer 3 of the released 45-layer model projects one pitched BF16 row into 1,536 Q and 512 KV latent values. Across its eleven sparse attention blocks the native serving path calls the stock fused vLLM Q/KV RMS operation once per block. The previous IsoExec version copied each pitched input to contiguous rows and launched each RMS separately. The paired version uses the same individual reduction schedules at the original pitches. The Q reduction has 64 lanes and three visits per lane. The KV reduction has 32 lanes and two visits. Both retain the BF16 rounding before and after scaling. [Independent lane policy](../isoexec/ops/norms/norms_sm100/schedule.py)
+
+The B200 ran the three captured providers in rotating order with the same released projections and scale values, 24 replays per round and nine clean rounds at each size. After changing the sign of the shared input, all 23,244,800 captured dual-output words across both sign patterns matched the separate IsoExec program. The stock Triton implementation keeps the normalized value in FP32 through scaling, so its comparison uses relative L2. [Raw paired timings and actual output errors](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
+| Rows | Separate IsoExec µs | Stock fused vLLM µs | Dual IsoExec µs | Dual / native |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.23 | 3.31 | 3.75 | 1.135× |
+| 37 | 10.39 | 2.86 | 4.12 | 1.441× |
+| 128 | 10.40 | 3.02 | 4.05 | 1.342× |
+| 389 | 10.47 | 4.39 | 4.07 | 0.927× |
+| 512 | 10.45 | 4.27 | 4.22 | 0.990× |
+| 1,024 | 12.68 | 6.23 | 4.25 | 0.683× |
+| 1,536 | 14.63 | 6.33 | 6.29 | 0.993× |
+| 2,048 | 16.61 | 8.38 | 6.28 | 0.749× |
+
+The 43 CUDA tests at `36cb6476` include comparisons of both input VJPs and both trainable scale VJPs to the existing BF16 program. Tests exercised an unused output, a zero-length batch, irregular row pitches, different lane counts, one shared projection input gradient and graph replay after changing both scales and the input. The table measures the forward normalization boundary. At M128 it reduces the measured excess across eleven identical sites from 81.17 to 11.37 µs. Physical end-to-end attention and training timing have their own boundaries. [GPU oracle receipts](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
 ## Candidate and remaining measurements
 
 The public G4 baseline's independent norm had 0.25 eligible warps per scheduler cycle and took 7.20 µs at M128 (Nsight Compute run `shared-bf16-mhc-release-prefill-ncu-20261201T145920456676`). Its projection runs concurrently, so only the time of the full split+norm and post+pre+norm boundaries establishes any end-user benefit. [mHC implementation and independent norm program](glm53-flash-bf16-mhc-policy.md)
