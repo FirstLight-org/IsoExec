@@ -74,3 +74,16 @@ The paired trainer receipts cover all six sites at TP1 with 8, 32, 128, 512 and 
 | Sampled log probability | 346.18 | 117.29 | 855.35 | 274.49 |
 
 The individual measurements include their source revisions. The latest policy-correct mHC inference optimizations have a separate forward-only receipt and were not applied retroactively to these training times. [Policy-derived mHC serving measurements](glm53-flash-bf16-mhc-policy.md)
+
+## Trainer mHC with the concurrent policy-derived forward
+
+The current-version control ran both implementations at TP1 on the same B200 after an independent synchronized smoke, using the official H4096 layer-zero weights, four residual streams and target batch 128. The isolated training site performs the split and merge with an identity operation between them. Every shape checked the output, input gradient and all three weight gradients against the common high-precision reference. The timer measures the trainer's ordinary forward/autograd calls. Serving CUDA-graph replay measures a different path. [Raw samples, source revisions, device ID and per-tensor errors](glm53-flash-bf16-mhc-trainer-current.jsonl)
+
+| Packed tokens | Native forward µs | IsoExec forward µs | Native backward µs | IsoExec backward µs | IsoExec / native paired F+B |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 947.38 | 310.89 | 2,478.60 | 734.15 | 0.311× |
+| 128 | 1,112.98 | 245.31 | 2,703.68 | 310.73 | 0.147× |
+| 512 | 1,074.97 | 248.59 | 2,669.61 | 310.22 | 0.145× |
+| 1,536 | 1,263.25 | 256.68 | 2,667.30 | 327.29 | 0.149× |
+
+The ratio uses the median of each arm’s five paired forward-plus-backward samples. The native path is the pinned SkyRL Megatron mHC module. This measurement excludes optimizer and communication and does not predict a whole-actor speed ratio.
