@@ -226,6 +226,32 @@ def convolution(args):
                 "vllm.mamba.ops.causal_conv1d_update", reset=reset)
 
 
+def gate_norm(args):
+    from isoexec.ops.kda.glm_sm100.integration import gated_rms_norm
+
+    training = args.phase == "train"
+    if training:
+        from fla.modules import FusedRMSNormGated
+    else:
+        from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+
+    n = args.batch * args.tokens
+    x, gate = (rand(n, args.heads, 128, grad=training) for _ in range(2))
+    module = FusedRMSNormGated(128, eps=1e-5, activation="sigmoid", device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        module.weight.copy_(rand(128))
+    module.weight.requires_grad_(training)
+    weight = module.weight.detach().clone().requires_grad_(training)
+    if training:
+        native = lambda: module(x, gate)
+        binding = "fla.modules.FusedRMSNormGated"
+    else:
+        native = lambda: module.forward_cuda(x, gate)
+        binding = "vllm.FusedRMSNormGated.forward_cuda (CUDA implementation, no Inductor decomposition)"
+    return Pair(lambda: gated_rms_norm(x, gate, weight, 1e-5), native, binding, (x, gate, weight),
+                native_variables=(x, gate, module.weight))
+
+
 def input_projections(args):
     from isoexec.ops.kda.glm_sm100 import engine
     from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
@@ -523,7 +549,7 @@ def measure(args, pair):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("op", choices=["kda", "conv", "projection", "short-select", "index-cache", "selector", "absorbed"])
+    p.add_argument("op", choices=["kda", "conv", "gate-norm", "projection", "short-select", "index-cache", "selector", "absorbed"])
     p.add_argument("phase", choices=["prefill", "decode", "train"])
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--tokens", type=int, default=1, help="tokens per request in this call")
@@ -550,7 +576,7 @@ def main():
     if args.op in ("selector", "absorbed") and (args.phase != "train" or args.batch != 1):
         p.error("the trainer sparse benchmarks run one sequence per packed microbatch")
     torch.manual_seed(args.seed)
-    builder = {"kda": kda, "conv": convolution, "projection": input_projections,
+    builder = {"kda": kda, "conv": convolution, "gate-norm": gate_norm, "projection": input_projections,
                "short-select": engine_selector, "index-cache": index_cache, "selector": trainer_sparse, "absorbed": trainer_sparse}
     measure(args, builder[args.op](args))
 
