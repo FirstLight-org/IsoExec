@@ -426,8 +426,18 @@ def run(args, cfg, device):
                     raise RuntimeError(f"schedule or finiteness check failed: {error.tolist()}")
                 rel = (iso_out.float() - native_out.float()).norm() / native_out.float().norm().clamp_min(1e-20)
                 dist.all_reduce(rel, op=dist.ReduceOp.MAX)
-                checks.append(dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
-                                   native_relative_l2=rel.item(), native_routes=routes))
+                summary = dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
+                               native_relative_l2=rel.item(), native_routes=routes)
+                if samples_from_corpus is not None:
+                    from isoexec.models.glm5_3_flash import seams
+                    if bindings is not None:
+                        bindings.isoexec()
+                    selected, _ = seams.route(x, weights)
+                    counts = torch.bincount(selected.reshape(-1).long(), minlength=weights.count).cpu()
+                    summary["expert_rows"] = counts.tolist()
+                    summary["active_experts"] = torch.count_nonzero(counts).item()
+                    summary["largest_expert_tokens"] = counts.max().item()
+                checks.append(summary)
             restore_sample = (lambda rnd: x.copy_(samples_from_corpus[rnd % 2])) if samples_from_corpus is not None else None
             med, samples, clean = measure(funcs, args.rounds, args.replays, modes, bindings=bindings,
                                           prepare_round=restore_sample)
