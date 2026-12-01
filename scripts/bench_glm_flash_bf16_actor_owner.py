@@ -437,7 +437,7 @@ def time_complete_owner(
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         current_kernel = grouped_dgrad.input_grad
-        def prior_gradient(*args, use_tma=False, map_record=None, **kwargs):
+        def prior_gradient(*args, use_tma=False, map_record=None, route_tiles=None, **kwargs):
             return module.input_grad(*args, **kwargs)
         def install_kernel(kernel):
             bindings.isoexec()

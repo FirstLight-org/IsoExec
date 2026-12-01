@@ -608,3 +608,38 @@ def test_training_maps_preserve_overlapping_aliases_and_storage():
         other = bind(different)
     torch.cuda.synchronize()
     assert other.maps is not current.maps
+
+
+@pytest.mark.parametrize("experts", (17, 33))
+@pytest.mark.parametrize("use_tma", [False, True], ids=["wave_selected", "tma_cohorts"])
+def test_large_owner_dgrad_uses_stable_device_pointers_with_partial_tiles(experts, use_tma):
+    from isoexec.ops.moe.moe_sm100.grouped_dgrad import input_grad
+
+    counts = [0] * experts
+    for e, size in ((0,1), (3,127), (7,129), (experts-1,259)):
+        counts[e] = size
+    ids = torch.arange(experts,device="cuda",dtype=torch.int32).repeat_interleave(
+        torch.tensor(counts,device="cuda")).reshape(-1,1)
+    plan = call(ops.route,ids,experts).grouped
+    bounds = tuple(plan.offsets.tolist())
+    weights = [torch.full((128,256),(i % 11) - 5,dtype=torch.bfloat16,device="cuda") for i in range(2*experts)]
+    grad = torch.randint(-2,3,(sum(counts),256),device="cuda").bfloat16()
+    record = SimpleNamespace(weight_pointers=None, input_gradient=None)
+    for _ in range(2):
+        if _:
+            weights[-1].add_(1)
+            grad[:1].neg_()
+        got = call(input_grad,grad,weights,bounds,2,128,offsets=plan.offsets,map_record=record,
+                   route_tiles=plan.tiles,use_tma=use_tma)
+        if use_tma:
+            assert len(record.input_gradient) == 2 * experts
+        expect = []
+        for e,(a,b) in enumerate(zip(bounds,bounds[1:])):
+            if a<b:
+                gate = torch.mm(grad[a:b,:128],weights[2*e])
+                up = torch.mm(grad[a:b,128:],weights[2*e+1])
+                expect.append(gate + up)
+        assert torch.equal(got.view(torch.int16),torch.cat(expect).view(torch.int16))
+        if _ == 0:
+            table = (record.weight_pointers, record.input_gradient)
+        assert record.weight_pointers is table[0] and record.input_gradient is table[1]

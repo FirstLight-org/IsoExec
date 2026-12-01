@@ -49,6 +49,7 @@ class _TrainingMaps:
     signature: tuple
     forward: torch.Tensor
     input_gradient: tuple | None = None
+    weight_pointers: torch.Tensor | None = None
 
 
 @dataclass
@@ -178,7 +179,7 @@ class _Linear(torch.autograd.Function):
             from .grouped_dgrad import input_grad
 
             grouped_dx = input_grad(dy, weights, bounds, ctx.fields, ctx.width, offsets=offsets,
-                                    use_tma=use_tma, map_record=ctx.training_maps)
+                                    use_tma=use_tma, map_record=ctx.training_maps, route_tiles=route_tiles)
         dx = grouped_dx if grouped_dx is not None else (torch.empty_like(rows) if ctx.needs_input_grad[0] else None)
         grouped_dw = None
         if (use_dw if dw_override is None else dw_override == "1") and any(ctx.needs_input_grad[3:]):
