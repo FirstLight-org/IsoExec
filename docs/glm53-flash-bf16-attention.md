@@ -338,12 +338,24 @@ The four-layer official BF16 checkpoint ran 128 unique public GSM8K prompts per 
 | Source and B200 | Old / new median ms | Old / new mean ms | Median new / old | Four adjacent new / old ratios |
 | --- | ---: | ---: | ---: | --- |
 | O release, GPU 5 | 486.10 / 491.29 | 483.92 / 489.61 | 1.011× | 1.026×, 0.970×, 1.043×, 1.010× |
+| Combined release with persistent BF16 MoE, GPU 0 | 480.72 / 483.76 | 480.78 / 484.31 | 1.006× | 1.003×, 1.004×, 0.986×, 1.036× |
+
+The combined release `530ec8b3` ran an independent untimed B128 qualification wave before the matched comparison. Its 4,096 generated tokens and selected FP32 logprobs had SHA-256 `99efe8f3c26c7fbfc2349518467d231c11fb88dabdb639b9351f76a0c91b485c`. The wave called the on-chip O projection 60 times and the persistent BF16 MoE 12 times. Across the instrumented engine checks, the O rule selected 75 of 339 calls with 0 qualifying graph captures, and the persistent MoE ran 57 times including 8 captures, up to 1024 rows. Both timing arms then disabled those qualification hooks. Engine output also matched the independent trainer in the cold, cached and reset APC checks. [Runtime source, worker, geometry and provider call receipts](glm53-flash-bf16-attention-native.jsonl)
 
 In the O-release test, all ten waves used 60 qualifying O projections and had scheduler/launch-shape hash `59dae8e42d1b5d79d79d1bbfef41026eae3bff24a2b80aafb5d506b7ccab171f`. The large slowdown seen in an unmatched single wave did not recur. This diagnostic measures the change of O implementation in the four-layer IsoExec engine. The full-checkpoint stock-vs-IsoExec rollout and SkyRL training steps measure their own workloads.
 
 ```bash
 git worktree add --detach "$RUN_ROOT/kda-o-control" 4c60e075
 "$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --gsm-waves 10 --ablate-kda-root --o-control-tree "$RUN_ROOT/kda-o-control"
+```
+
+For the combined run, `PYTHONPATH` selected the frozen runtime and the script loaded the separate qualification harness. `gsm128.json` contains the same 128 tokenized prompts whose SHA-256 is recorded in the receipt.
+
+```bash
+git worktree add --detach "$RUN_ROOT/combined-runtime" 530ec8b3f19c64798650ea76ff7bb007150bf468
+git worktree add --detach "$RUN_ROOT/combined-harness" 465278730ac2f4f9286032a252558834a1f4836e
+cd "$RUN_ROOT/combined-runtime"
+PYTHONPATH="$PWD:$PYTHONPATH" "$PY" "$RUN_ROOT/combined-harness/scripts/bench_glm_flash_bf16_attention_scheduler.py" --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --gsm-waves 10 --ablate-kda-root --o-control-tree "$RUN_ROOT/kda-o-control" --expect-persistent-moe --expect-kda-roots --expect-length live --expect-kda fused --expect-kda-prefill packed
 ```
 
 ## Matched B200 serving stages and trainer selection
