@@ -1,0 +1,15 @@
+# Small-token BF16 MoE decoding on B200
+
+The isolated release-layer comparison uses the normal projection binding, published layer 3 weights, 288 routed experts, top-8 grouped sigmoid scores and the shared expert. Two disjoint captured prompt inputs exercise different experts. The production router, checkpoint tensors, native tactic and GPU stay fixed within the process. Each graph runs under inference mode. Every arm is interleaved for nine clean rounds of five replays.
+
+The direct candidate starts a projection for each token and selected expert, with the shared expert in the last slot. The two declared FC1 K roots accumulate independently in FP32, then merge and round to BF16 before clamped SwiGLU. The down projection rounds to BF16. The ordered fold applies FP32 scores and then adds the shared output. The persistent control replays the original complete layer on the same storage. The dense per-expert reference checks two different inputs word for word.
+
+| Direct implementation | Rows | Physical GPU | Direct candidate µs | Current persistent control µs | Stock vLLM TRT-LLM µs | Candidate / stock | Paired range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Weight TMA | 1 | 3 | 106.07 | 112.61 | 83.07 | 1.277× | 1.261–1.317 |
+
+The first one-token candidate reduces the same-run persistent latency by 5.8%. Its ratio to stock remains above 1.10×. A separate CUPTI replay measured the IsoExec router at 12.3 µs, direct gate/up at 54.6 µs, clamped activation at 1.9 µs, down at 31.5 µs and ordered combine at 2.6 µs. The stock routed FC1 with fused activation took 45.7 µs and routed FC2 took 24.7 µs. Stock schedules a separate shared projection on another stream, so its individual kernel durations overlap.
+
+Separate GPU tests exercise 1, 3, 7, 8 and 15 tokens under declarations 37 and 211, selecting two and one FC1 K roots respectively. Both changed route IDs and replaced named weight values were replayed on the original graph. A small identity-weight test covers signed zeros, subnormal scores and the activation clamp boundary.
+
+These measurements cover the isolated single-device BF16 inference layer. Every accepted row includes the source revision, real router agreements, per-round times, device identity, native tactic and individual graph kernel durations. [Raw measurements](glm53-flash-bf16-direct-slots.jsonl)

@@ -14,6 +14,8 @@ The B200 serving-mode comparisons below ran the released layer 3 weights in `tor
 | 8 | 397.00 | 395.29 | 357.86 |
 | 128 | 1,757.73 | 1,756.56 | 1,670.70 |
 
+[Small-token MoE candidates and same-run persistent controls](glm53-flash-bf16-direct-slots.md)
+
 The independent measurement of the previous router path at 128 rows was 1,758.61 versus 1,671.22 µs, a ratio of 1.0523. In a separate three-replay Nsight Systems trace at one row, the shared router took 11.46 µs, packing took 1.60 µs and the persistent MoE kernel took 93.89 µs. The original router took 15.17 µs. Kernel-node measurements use the captured graph and the profiler's own run. [Per-round timings, provider identities, numerical checks and graph-node events](glm53-flash-bf16-persistent-moe.jsonl)
 
 The shared router also ran through the normal scheduler with the large-row KDA and persistent experts. The four-layer GSM8K qualification reached 128 simultaneous requests, generated 4,096 tokens with the reference token digest, and observed three piecewise graph replays. The cold, warm and reset cases matched the trainer's sampled token and FP32 logprob bits. For the previous router at M1024 and M4096 prefill, the whole MoE in inference mode measured 1.080× and 1.062× the stock latency with CUDA graphs, or 1.048× and 1.036× eager. [Scheduler and graph records](glm53-flash-bf16-persistent-moe.jsonl) · [Paired prefill timings by round](glm53-flash-bf16-kernel-cost.md)
