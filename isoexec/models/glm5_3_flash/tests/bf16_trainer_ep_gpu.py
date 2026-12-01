@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 import time
 
 import torch
@@ -32,6 +33,8 @@ def materialize(checkpoint, device, cases):
             ids, _ = seams.route(torch.cat((x, torch.zeros_like(x[:1]))), stub)
             torch.cuda.synchronize()
             active.update(ids.unique().tolist())
+    if os.environ.get("ISOEXEC_GLM53_GROUPED_BF16") == "1":
+        active = set(range(len(router)))  # grouped launches take a table of all registered pointers
     # An unselected expert carries no valid GEMM operand: an unexpected access fails a shape
     # check. Every row the program executes comes from an actual released checkpoint tensor.
     missing = seams.ProjWeight(torch.empty(0, 0, device=device, dtype=torch.bfloat16))
@@ -106,7 +109,16 @@ def main():
                      "engine": equal(out, engine, "distributed engine/trainer"),
                      "dx": equal(dx, ref_dx, "token dX"), "owned_weights": 0, "replicated_weights": 0}
             lo, hi = parallel.train_spans(len(x), world)[tp.rank]
-            _, _, home_gradients = differentiate(baseline, full, x[lo:hi], dy[lo:hi])
+            raw_router = []
+            original = seams.route_backward
+            def keep_raw_router(*args):
+                result = original(*args)
+                raw_router.append(result[1])
+                return result
+            with patch.object(seams, "route_backward", keep_raw_router):
+                _, _, home_gradients = differentiate(baseline, full, x[lo:hi], dy[lo:hi])
+            home_gradients["gate.weight"] = (raw_router[0] if raw_router
+                                              else torch.zeros_like(full.router, dtype=torch.float32))
             for key, actual in gradients.items():
                 if key == "gate.weight" or key.startswith("shared_experts."):
                     expected_grad = ep.comm.sum(home_gradients[key].float()).to(actual.dtype)

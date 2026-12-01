@@ -1,4 +1,5 @@
 """Direct BF16 deployment and expert exchange regressions, including ranks with no home tokens."""
+from dataclasses import replace
 from pathlib import Path
 import json
 
@@ -84,12 +85,29 @@ def _cpu_route(x, w):
     return ids.int(), logits.gather(1, ids).softmax(1)
 
 
+def _cpu_route_forward(x, router, bias, top_k, *, return_logits=False):
+    logits = x.float() @ router.float().T
+    ids = logits.topk(top_k).indices.sort().values
+    scores = logits.gather(1, ids).softmax(1)
+    return (ids.int(), scores, logits) if return_logits else (ids.int(), scores)
+
+
+def _cpu_route_backward(dp, x, router, bias, logits, top_k):
+    with torch.enable_grad():
+        a = x.detach().float().requires_grad_()
+        w = router.detach().float().requires_grad_()
+        _, scores = _cpu_route_forward(a, w, bias, top_k)
+        dx, dr = torch.autograd.grad(scores, (a, w), dp)
+    return dx.to(x.dtype), dr
+
+
 def _leaf_reference(x, dy, weights, binding):
     """Independent row program: leaves for each expert's input, the shared branch and the router.
 
     Accumulate dX in canonical slot order, explicitly avoiding an index-select scatter into a BF16
     token buffer. Local wgrads are plain autograd through independent, full expert projections.
     """
+    weights = replace(weights, router=weights.router.detach().float().requires_grad_())
     for p in weights.trainable().values():
         p.grad = None
     r = x.detach().requires_grad_()
@@ -130,8 +148,8 @@ def _grad_rank(rank, rendezvous):
             return _expert_data(torch.Generator().manual_seed(341), 4)
         def equal(a, b, name):
             assert torch.equal(a.view(torch.int16), b.view(torch.int16)), (name, (a != b).sum().item())
-        with patch.object(seams, "route", _cpu_route), patch.object(
-                seams.Bf16MasterProjections, "linear", lambda self, x, w, tp=None: torch.nn.functional.linear(x, w.master)):
+        with patch.object(seams, "route_forward", _cpu_route_forward), patch.object(
+                seams, "route_backward", _cpu_route_backward), patch.object(seams.Bf16MasterProjections, "linear", lambda self, x, w, tp=None: torch.nn.functional.linear(x, w.master)):
             for sizes, tp in [((3, 7), None), ((0, 4), None), ((3, 0), None), ((0, 0), None),
                                ((3, 4), parallel.DistTp(dist.group.WORLD)), ((0, 1), parallel.DistTp(dist.group.WORLD))]:
                 reference, full = weights(), weights()

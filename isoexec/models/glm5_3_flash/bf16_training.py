@@ -22,55 +22,57 @@ class _Home(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, comm, x, *parameters):
-        ctx.comm = comm
-        ctx.save_for_backward(x, *parameters)
+    def forward(ctx, ep, top_k, x, bias, router, *parameters):
+        if x.shape[0]:
+            ids, scores, logits = seams.route_forward(x, router, bias, top_k, return_logits=True)
+        else:
+            ids = x.new_empty((0, top_k), dtype=torch.int32)
+            scores = x.new_empty((0, top_k), dtype=torch.float32)
+            logits = None
+        owners, local_ids = ep.emap.tables(ep.rank, x.device)
+        layout = epf._plan_routes(ids, owners, ep.comm)
+        rows, lids = epf.dispatch_all(layout, ep.comm, x, local_ids[ids.reshape(-1).long()])
+        ctx.comm, ctx.layout, ctx.top_k = ep.comm, layout, top_k
+        ctx.save_for_backward(x, bias, router, logits, *parameters)
         ctx.set_materialize_grads(False)
-        # The routed adjoint is an FP32 sum until it is joined with the other two terms.
-        return (x.float(), x.view_as(x), x.view_as(x), *(p.view_as(p) for p in parameters))
+        aliases = tuple(p.view_as(p) for p in parameters)
+        ctx.mark_non_differentiable(lids, *(a for a, p in zip(aliases, parameters) if not p.requires_grad))
+        return rows, lids, scores, x.view_as(x), layout, *aliases
 
     @staticmethod
-    def backward(ctx, routed_dx, shared_dx, router_dx, *gradients):
-        x, *parameters = ctx.saved_tensors
-        dx = routed_dx if routed_dx is not None else torch.zeros_like(x, dtype=torch.float32)
+    def backward(ctx, drows, _ids, dscores, shared_dx, _layout, *gradients):
+        x, bias, router, logits, *parameters = ctx.saved_tensors
+        layout, comm = ctx.layout, ctx.comm
+        if drows is None:
+            drows = x.new_zeros((sum(layout.recv), x.shape[1]))
+        back = epf.ret(layout, comm, drows.float())
+        slots = layout.pos.reshape(layout.T, layout.S)
+        dx = x.new_zeros(x.shape, dtype=torch.float32)
+        for slot in range(layout.S):
+            dx = dx + back.index_select(0, slots[:, slot])
         if shared_dx is not None:
             dx = dx + shared_dx.float()
-        if router_dx is not None:
+        if logits is not None and dscores is not None:
+            router_dx, dr = seams.route_backward(dscores, x, router, bias, logits, ctx.top_k)
             dx = dx + router_dx.float()
+        else:
+            dr = torch.zeros_like(router, dtype=torch.float32)
+        # The router kernel produces an FP32 weight accumulator. Keep it FP32 across the rank fold
+        # and round only when handing the completed gradient back to the BF16 parameter.
+        dr = comm.sum(dr).to(router.dtype) if ctx.needs_input_grad[4] else None
         grads = []
         for i, (p, g) in enumerate(zip(parameters, gradients)):
-            if not ctx.needs_input_grad[i + 2]:
+            if not ctx.needs_input_grad[i + 5]:
                 grads.append(None)
                 continue
             if g is None:
                 g = torch.zeros((), device=p.device, dtype=p.dtype).expand_as(p)
-            # Router first and the shared expert's three projections last. Owned experts see
-            # every source rank's rows at their owner and need no additional sum over EP.
-            if ctx.comm.size > 1 and (i == 0 or i >= len(parameters) - 3):
-                g = ctx.comm.sum(g.float()).to(p.dtype)
+            # The last three projections are the shared expert. Owned experts have already seen
+            # every source rank's rows and need no additional sum over EP.
+            if comm.size > 1 and i >= len(parameters) - 3:
+                g = comm.sum(g.float()).to(p.dtype)
             grads.append(g)
-        return None, dx.to(x.dtype), *grads
-
-
-class _Dispatch(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, home_fp32, local_ids, layout, comm):
-        ctx.layout, ctx.comm = layout, comm
-        # The input is the exact widening of a BF16 token. The dispatch sends that token in its
-        # original type. The FP32 adjoint travels back without narrowing its accumulator.
-        rows, ids = epf.dispatch_all(layout, comm, home_fp32.to(torch.bfloat16), local_ids)
-        ctx.mark_non_differentiable(ids)
-        return rows, ids
-
-    @staticmethod
-    def backward(ctx, drows, _):
-        layout = ctx.layout
-        ordered = epf.ret(layout, ctx.comm, drows.float())
-        slots = layout.pos.reshape(layout.T, layout.S)
-        dx = ordered.new_zeros((layout.T, ordered.shape[1]))
-        for slot in range(layout.S):
-            dx = dx + ordered.index_select(0, slots[:, slot])
-        return dx, None, None, None
+        return None, None, dx.to(x.dtype), None, dr, *grads
 
 
 class _Return(torch.autograd.Function):
@@ -99,21 +101,12 @@ def train_moe(binding, x, w, ep, tp):
         raise ValueError("GLM BF16 expert weights disagree with the EP ownership map")
     home, finish = parallel.train_home(x, tp if distributed_experts else None)
     projections = [p for expert in w.experts for p in (expert.gate, expert.up, expert.down)]
-    routed_x, shared_x, router_x, router, *aliases = _Home.apply(
-        ep.comm, home, w.router, *(p.master for p in projections))
+    rows, lids, scores, shared_x, layout, *aliases = _Home.apply(
+        ep, w.top_k, home, w.bias, w.router, *(p.master for p in projections))
     weights = [replace(p, master=a) for p, a in zip(projections, aliases)]
     experts = [seams.MlpWeights(*weights[i:i + 3]) for i in range(0, len(weights), 3)]
-    local = replace(w, router=router, experts=experts)
-    if home.shape[0]:
-        ids, scores = seams.route(router_x, local)
-        shared = binding.mlp(shared_x, experts[-1])
-    else:
-        ids = home.new_empty((0, w.top_k), dtype=torch.int32)
-        scores = home.new_empty((0, w.top_k), dtype=torch.float32)
-        shared = shared_x
-    owners, local_ids = ep.emap.tables(ep.rank, home.device)
-    layout = epf._plan_routes(ids, owners, ep.comm)
-    rows, lids = _Dispatch.apply(routed_x, local_ids[ids.reshape(-1).long()], layout, ep.comm)
+    local = replace(w, experts=experts)
+    shared = binding.mlp(shared_x, experts[-1]) if home.shape[0] else shared_x
     roots = binding._owned_roots(rows, lids, local)
     slots = _Return.apply(roots, layout, ep.comm).reshape(home.shape[0], w.top_k, home.shape[1])
     acc = torch.zeros_like(home, dtype=torch.float32)

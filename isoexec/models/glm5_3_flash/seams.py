@@ -211,15 +211,28 @@ class MoeWeights:
 
 
 # ------------------------------------------------------------------------------------------- router (both bindings)
+def route_forward(x, router, bias, top_k, *, return_logits=False):
+    from isoexec.ops.moe.router_sm100 import ops as r
+
+    return r.route_fused(x, router, routing=r.GROUPED, top_k=top_k, expert_bias=bias,
+                         routed_scale=ROUTED_SCALE, return_logits=return_logits)
+
+
+def route_backward(dw, x, router, bias, logits, top_k):
+    """The router's BF16 input derivative and FP32 parameter derivative before any EP reduction."""
+    from isoexec.ops.moe.router_sm100 import ops as r
+
+    dx, dr, _, _ = r.route_backward(dw.float().contiguous(), x, router, logits, routing=r.GROUPED,
+                                    top_k=top_k, expert_bias=bias, routed_scale=ROUTED_SCALE)
+    return dx, dr
+
+
 class _Route(torch.autograd.Function):
     """``router_sm100`` forward (ids ascending, FP32 route weights) with its native backward."""
 
     @staticmethod
     def forward(ctx, x, router, bias, top_k):
-        from isoexec.ops.moe.router_sm100 import ops as r
-
-        ids, w, logits = r.route_fused(x.detach(), router.detach(), routing=r.GROUPED, top_k=top_k, expert_bias=bias,
-                                       routed_scale=ROUTED_SCALE, return_logits=True)
+        ids, w, logits = route_forward(x.detach(), router.detach(), bias, top_k, return_logits=True)
         ctx.save_for_backward(x, router, bias, logits)
         ctx.top_k = top_k
         ctx.mark_non_differentiable(ids)
@@ -228,21 +241,17 @@ class _Route(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, _, dw):
-        from isoexec.ops.moe.router_sm100 import ops as r
-
         x, router, bias, logits = ctx.saved_tensors
-        dx, dr, _, _ = r.route_backward(dw.float().contiguous(), x, router, logits, routing=r.GROUPED,
-                                        top_k=ctx.top_k, expert_bias=bias, routed_scale=ROUTED_SCALE)
+        dx, dr = route_backward(dw, x, router, bias, logits, ctx.top_k)
         return dx, dr.to(router.dtype), None, None
 
 
 def route(x, w: MoeWeights):
     """``(ids int32 [T, top_k] ascending expert ids, weights fp32 [T, top_k])``."""
-    from isoexec.ops.moe.router_sm100 import ops as r
-
     if torch.is_grad_enabled() and (x.requires_grad or w.router.requires_grad):
         return _Route.apply(x, w.router, w.bias, w.top_k)
-    return r.route_fused(x, w.router, routing=r.GROUPED, top_k=w.top_k, expert_bias=w.bias, routed_scale=ROUTED_SCALE)
+    return route_forward(x, w.router, w.bias, w.top_k)
+
 
 
 # --------------------------------------------------------------------------------------------- bf16_master binding

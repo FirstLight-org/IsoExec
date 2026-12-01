@@ -397,6 +397,7 @@ def projection_identity(g: GlmGeometry, d: Deployment) -> dict:
                             "row_parallel": "policy_segtree", "d_max": out["declaration"]["d_max"]}
         out["bf16_expert_combine"] = "bf16_down_fp32_weighted_ascending_shared_last"
         out["bf16_expert_backward"] = "fp32_routed_dx_ascending_shared_router_then_bf16"
+        out["bf16_router_wgrad"] = "fp32_rank_order_then_bf16"
     if d.projection == "fp8_checkpoint":
         from isoexec.ops.mm.glm_fp8_sm100 import deployment as dep
 
