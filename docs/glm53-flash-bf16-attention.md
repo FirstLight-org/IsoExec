@@ -223,6 +223,21 @@ for h in 16 8; do
 done
 ```
 
+### Packed KDA prefill gates and pitched Q/K/V
+
+The first prefill kernel now computes each FP32 bounded gate and each rounded BF16 beta from the packed projection. Its three independent tensor loads use the actual token pitches when channels are contiguous and 16-byte aligned. This removes the separate gate and beta launches and three copies of Q, K and V. Misaligned or channel-strided views take the dense-copy path. The anchored 64-row chunks, reduction order and stored state layout are the same as the explicit program.
+
+| Rank-local layer 0 | Previously packed IsoExec / stock µs | Fused gate only / stock µs | Fused gate and Q/K/V pitch / stock µs |
+| --- | ---: | ---: | ---: |
+| H16, 8 × 128 prefill | 228.77 / 135.29 | 222.72 / 136.29 | 203.58 / 135.71 |
+| H8, 8 × 128 prefill | 163.93 / 94.62 | 160.80 / 95.10 | 149.22 / 94.98 |
+| H16, 8 × 512 prefill | 706.24 / 401.82 | — | 615.07 / 398.98 |
+| H8, 8 × 512 prefill | 416.41 / 234.62 | — | 370.85 / 233.85 |
+
+Each entry is the sum of active kernels for one warmed, uncontended CUPTI call per provider. The official weights, seed, prompt lengths, cache conventions and stock FlashKDA binding match across columns. Durations cover the local layer through the output projection. At 8 × 128 the official output subtree agreed bit for bit with explicit operands across chunk boundaries at H16 and H8. At every boundary the comparison included all 27,281,664 or 13,640,832 bytes of the recurrence record respectively, plus the convolution windows. Independent CUDA tests covered misaligned and separately pitched inputs, trainable output and state, and six gradient tensors. The combined staging commit `f591d8dd` passed all 24 engine GPU tests and 36 CPU tests. [Matched stock timings, conformance and per-kernel breakdowns](glm53-flash-bf16-attention-native.jsonl)
+
+The same immutable staging checkout produced 2048 identical token IDs and selected FP32 logprob bit patterns across 64 GSM8K requests on the four-layer slice. The vLLM trace observed 354 packed KDA prefills, 42 fused KDA decodes including 21 captures, and 67 live-length sparse calls including seven captures. Warm-cache, cold-cache, reset and independent trainer oracles passed. Use the earlier packed-prefill and scheduler commands on this checkout. A full-checkpoint rollout and four-node training step cover the remaining deployment scopes.
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
