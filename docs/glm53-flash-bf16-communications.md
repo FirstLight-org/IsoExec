@@ -1,0 +1,37 @@
+# GLM-5.3-Flash BF16 training collectives
+
+The four-node recipe uses TP4/DP8/EP32/ETP1 for training and four independent TP8/EP8 rollout engines. Each trainer rank owns nine of the 288 routed experts per MoE layer. The measurements below use real Gloo process groups on one host. Four-node NCCL latency and the training elapsed-time ratio remain unmeasured.
+
+| Operation | Wire operands and declared arithmetic | Comparator |
+| --- | --- | --- |
+| Expert token dispatch and return | Stable sort by owner, communicate BF16 activation rows and integer expert IDs, restore individual FP32 output rows to original top-8 slots. Multiplication by router score, ascending-slot FP32 sum, shared expert and final BF16 round occur at home. Backward sends per-slot output gradients to the owner and returns individual FP32 input-gradient rows. | Prepacked IsoExec and stock PyTorch arms call three equal-scope all-to-all-single exchanges with identical split vectors and operand widths. The complete test also times the count exchange, packing and restoration with a deterministic expert-address marker. |
+| Router and shared-expert gradients | One ordered sum over the assigned EP group. Large tensors distribute contiguous element ranges with all-to-all, fold sources in ascending rank order in FP32, then all-gather the completed ranges. Routed expert gradients have already seen all sources. | Previous chunked all-gather plus the same ordered fold, and stock distributed SUM on the same input. |
+| KDA O-projection TP merge | Gather one complete FP32 subtree per TP rank, join adjacent subtrees in a balanced tree and round once to BF16. The Gloo suite uses the CPU expression for that tree. The NCCL suite calls the placed CUDA combine implementation. | Native group SUM of the FP32 subtrees followed by BF16 cast. |
+| Dense BF16 row-parallel projection | Physical B200 TP2 passed on both ranks for a released first-layer down projection, M=1, H=4096, K=12288. All 4,096 output words matched TP1. Each rank reported an admitted Lamport class and zero fallbacks. | This hardware receipt covers correctness; isolated B200 latency is pending. |
+
+## One-host transport measurements
+
+One warm-up plus three timed rounds per arm on 2026-12-01, torch 2.14.0+cu130. Values are median milliseconds of the slowest rank per round. CPU scheduling and Gloo socket latency contribute to these measurements. The gradient vector contains 1,048,577 FP32 elements, including a partial final chunk. TP uses 128 rows by 256 columns here. EP widths are 256, top-8, with up to 128 home rows per rank. Rank zero has no home rows. The unskewed case spreads expert IDs across the 288 experts. The skewed variant sends three out of four rows to experts 0 through 7. Cases with 1 and 32 rows and individual round timings are in the data file. [Per-round measurements and checked dimensions](glm53-flash-bf16-comm-gloo.jsonl)
+
+| Ranks | TP | Grad ordered now | Grad previous | Grad stock SUM | TP tree / stock SUM | EP three exchanges, IsoExec / stock | EP three exchanges skewed, IsoExec / stock |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 2 | 8.76 | 8.05 | 3.69 | 1.19 / 1.94 | 3.14 / 3.27 | 3.06 / 2.62 |
+| 4 | 4 | 10.55 | 22.51 | 5.97 | 1.12 / 1.08 | 3.37 / 3.37 | 2.09 / 3.11 |
+| 8 | 4 | 13.90 | 48.17 | 12.30 | 1.94 / 3.95 | 5.34 / 4.21 | 5.88 / 5.72 |
+| 16 | 4 | 20.52 | 118.30 | 21.96 | 3.74 / 4.38 | 5.73 / 4.28 | 8.58 / 8.55 |
+| 32 | 4 | 29.02 | 558.20 | 26.20 | 2.63 / 2.50 | 11.31 / 11.99 | 21.28 / 19.23 |
+
+All ordered gradient results matched a separately computed complete ascending-rank fold bit for bit. At 32 ranks, generic SUM differed on 761,093 of 1,048,577 FP32 elements for the constructed cancellation-sensitive vector. Every received expert-address marker returned to its original token and slot, including the deliberately empty rank. The complete 32-rank plan, pack, marker and restore measured 17.58 ms unskewed and 65.40 ms skewed. The dimensions and tensors in this experiment isolate communication and omit the expert GEMMs.
+
+## Measure the production topology
+
+From the checkout and pinned environment, launch the same command on each allocated host with its own node rank. These shapes use hidden width 4096 and the 8,388,608 FP32 elements of a shared [2048,4096] projection gradient. Output includes per-rank host identities and GPU UUIDs, local home/owner token counts, parity checks, and every round on the actual NCCL groups.
+
+```bash
+"$RUNTIME/venv/bin/torchrun" --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$HEAD_IP" --master-port=29648 scripts/bench_glm_flash_bf16_comm.py \
+  --backend nccl --tp 4 --tokens 1 32 128 --width 4096 --grad-elements 8388608 \
+  --rounds 5 --output "$RUN_ROOT/bf16-comm-nccl32.json"
+```
+
+The four-node preflight also records one JSON rank map per actual launch. Run the engine preflight on each host and the trainer preflight on all four. At EP32 the addressed exchange checks 4 KiB per source–destination pair in both directions, including 768 cross-host pairs. The engine maps contain one host and eight devices each. Actual training supplies the runtime actor placement, weight synchronization and step timings. [Four-node BF16 launch and rank receipts](glm53-flash-bf16-four-node.md)
