@@ -32,6 +32,8 @@ def _peer_region(ep, width, top_k, device, peer_groups=0):
     from isoexec.ops.collectives.node_local import symmetric_admission
     from isoexec.ops.moe import symm_rendezvous
 
+    if ep.size == 1:
+        return None
     regions = ep.comm.__dict__.setdefault("_glm_fp32_regions", {})
     key = (width, top_k, device, peer_groups)
     if key in regions:

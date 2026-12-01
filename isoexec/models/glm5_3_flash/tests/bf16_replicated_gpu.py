@@ -55,7 +55,7 @@ def main():
             x.masked_fill_(x == 0, 1)
             scores = torch.rand(tokens, 2, device=device, generator=gen)
             ids = torch.arange(2, device=device, dtype=torch.int32).expand(tokens, 2).contiguous()
-            for peers in (False, True):
+            for peers in ((False, True) if ep.size > 1 else (False,)):
                 def run():
                     return forward_routed(x, local, ep, 128, ids, scores, use_peers=peers)
 
@@ -77,7 +77,8 @@ def main():
                 region = replicated._peer_region(ep, hidden, 2, device) if peers else None
                 if ep.rank == 0:
                     print(json.dumps(dict(tokens=tokens, ranks=ep.size, hidden=hidden,
-                                          transport="symmetric" if region is not None else "nccl",
+                                          transport=("local" if ep.size == 1 else
+                                                     "symmetric" if region is not None else "nccl"),
                                           exact_bf16_words=tokens * hidden,
                                           changed_route_replays=0 if args.smoke else 3)), flush=True)
     finally:

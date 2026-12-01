@@ -1,11 +1,17 @@
 """Check stable grouped rows and exact FP32 bytes from each owner, including skew and empty ranks."""
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from isoexec.ops.moe.glm_checkpoint_sm100 import compact, replicated
 from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
+
+
+def test_singleton_needs_no_cuda_peer_region():
+    # No process group, comm handles or device calls are needed for a one-rank group.
+    assert replicated._peer_region(SimpleNamespace(size=1), 4096, 8, torch.device("cpu")) is None
 
 
 @pytest.mark.parametrize("alignment", [1, 16])
