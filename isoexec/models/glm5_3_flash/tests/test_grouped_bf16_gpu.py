@@ -1,0 +1,119 @@
+"""Grouped BF16 expert GEMMs on SM100. Run the small smoke process before the bitwise oracle."""
+import os
+
+import pytest
+import torch
+
+from isoexec.models.glm5_3_flash import grouped_bf16, seams
+from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
+from isoexec.ops.moe.moe_sm100 import ops
+from isoexec.ops.moe.moe_sm100.grouped_linear import ExpertLinear
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+                                reason="requires a Blackwell SM100 device")
+
+
+def call(fn, *args, **kwargs):
+    result = fn(*args, **kwargs)
+    torch.cuda.synchronize()
+    return result
+
+
+@torch.inference_mode()
+def test_smoke():
+    x = torch.ones((1, 256), device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones((128, 256), device="cuda", dtype=torch.bfloat16)
+    rows = call(ops.route, torch.zeros((1, 1), device="cuda", dtype=torch.int32), 1)
+    projection = call(ExpertLinear.bind, (weight, weight), paired=True, target_batch=128)
+    for leaves in (1, 2, 4):
+        # Exercise each compiled epilogue with one short, exactly representable input.
+        out = x.new_empty((1, 256))
+        call(ops.extension().segmented_linear, x, projection.maps, rows.grouped.tiles, rows.grouped.total,
+             out, leaves, 128)
+        assert (out == 256).all().item()
+
+
+@pytest.fixture(scope="module")
+def experts():
+    torch.manual_seed(415)
+    released = os.environ.get("ISOEXEC_GLM53_BF16_CHECKPOINT")
+    if released:
+        from isoexec.models.glm5_3_flash.layers import Checkpoint
+        source = Checkpoint(released, device="cuda")
+        prefix = "model.language_model.layers.3.mlp"
+        return [source.mlp(f"{prefix}.experts.{i}") for i in range(4)] + [source.mlp(f"{prefix}.shared_experts")]
+    def tensor(n, k):
+        return (torch.randn((n, k), device="cuda") / (k ** 0.5)).bfloat16()
+    hidden, width = 4096, 2048
+    return [seams.MlpWeights(*(seams.ProjWeight(tensor(n, k), name=f"mlp.experts.{i}.{name}_proj")
+               for name, n, k in (("gate", width, hidden), ("up", width, hidden), ("down", hidden, width))))
+            for i in range(5)]
+
+
+@pytest.mark.parametrize("rows", [1, 8, 32, 127, 256])
+@pytest.mark.parametrize("target_batch", [None, 128])
+@torch.inference_mode()
+def test_owner_and_local_moe(rows, target_batch, experts):
+    torch.manual_seed(332 + rows)
+    device = torch.device("cuda")
+    hidden = experts[0].gate.shape[1]
+    x = (torch.randn((rows, hidden), device=device) * 0.5).bfloat16()
+    # Skip a routed expert and leave the common expert for the shared contribution.
+    lids = (torch.arange(rows, device=device, dtype=torch.int32) % 3).roll(1)
+    router = torch.randn((4, hidden), device=device).bfloat16()
+    w = seams.MoeWeights(router, torch.zeros(4, device=device), experts, 2)
+    ref = Bf16CheckpointProjections(None, 8, target_batch)
+    ref.grouped = False
+    actual = call(grouped_bf16.owner_roots, x, lids, w, target_batch)
+    want = call(ref._owned_roots, x, lids, w)
+    assert torch.equal(actual.view(torch.int32), want.view(torch.int32))
+    got = call(grouped_bf16.local_moe, x, w, target_batch)
+    expected = call(ref._moe, x, w)
+    assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+
+
+@torch.inference_mode()
+def test_pointer_refresh(experts):
+    w = seams.MoeWeights(torch.zeros((4, 4096), device="cuda", dtype=torch.bfloat16),
+                         torch.zeros(4, device="cuda"), experts, 2)
+    x = torch.full((1, 4096), 0.5, device="cuda", dtype=torch.bfloat16)
+    lids = torch.zeros(1, device="cuda", dtype=torch.int32)
+    ref = Bf16CheckpointProjections(None, 8, 128)
+    original = w.experts[0].down.master
+    try:
+        call(grouped_bf16.owner_roots, x, lids, w, 128)
+        w.experts[0].down.master = torch.zeros_like(original)
+        ref.refresh([w])
+        result = call(grouped_bf16.owner_roots, x, lids, w, 128)
+        assert torch.count_nonzero(result).item() == 0
+    finally:
+        w.experts[0].down.master = original
+
+@pytest.mark.parametrize("target_batch", [None, 128])
+def test_owner_backward(experts, target_batch):
+    # Only active experts should receive parameter gradients. Exercise a vacant expert between the two
+    # active ones and unsorted incoming route ids. Gradients go to the named BF16 holders themselves.
+    from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
+
+    install_projection_gemm()
+    torch.manual_seed(913)
+    device = torch.device("cuda")
+    trainable = [seams.MlpWeights(*(seams.ProjWeight(p.master.detach().requires_grad_(), name=p.name)
+                                  for p in (e.gate, e.up, e.down))) for e in experts]
+    ws = [p.master for e in trainable for p in (e.gate, e.up, e.down)]
+    w = seams.MoeWeights(torch.zeros((4, 4096), device=device, dtype=torch.bfloat16),
+                         torch.zeros(4, device=device), trainable, 2)
+    x = torch.randn((8, 4096), device=device, dtype=torch.bfloat16).requires_grad_()
+    lids = torch.tensor([0, 2, 0, 0, 2, 2, 2, 0], device=device, dtype=torch.int32)
+    dy = torch.randn_like(x, dtype=torch.float32) * 0.3
+    ref = Bf16CheckpointProjections(None, 8, target_batch)
+    ref.grouped = False
+    y = call(ref._owned_roots, x, lids, w)
+    expected = call(torch.autograd.grad, y, (x, *ws), dy, allow_unused=True)
+    out = call(grouped_bf16.owner_roots, x, lids, w, target_batch)
+    got = call(torch.autograd.grad, out, (x, *ws), dy, allow_unused=True)
+    for actual, want in zip(got, expected):
+        if want is None:
+            assert actual is None
+        else:
+            assert torch.equal(actual.view(torch.int16), want.view(torch.int16))

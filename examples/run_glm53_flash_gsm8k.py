@@ -99,7 +99,7 @@ def main():
           "the shared experts and every other tensor are trained; mlp.experts.* are not)" if freeze == "1"
           else "routed experts trained (the recipe's set)") + "; " + projection_audit, flush=True)
     worker_env = {"ISOEXEC_GLM53_DEPLOYMENT": deployment_path, "ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS": freeze}
-    for name in ("ISOEXEC_GLM53_EP_OVERLAP", "ISOEXEC_GLM53_PROFILE", "ISOEXEC_GLM53_OPERAND_DIGEST", "ISOEXEC_PREBUILT_DIR", "ISOEXEC_PREBUILT_ONLY",
+    for name in ("ISOEXEC_GLM53_GROUPED_BF16", "ISOEXEC_GLM53_EP_OVERLAP", "ISOEXEC_GLM53_PROFILE", "ISOEXEC_GLM53_OPERAND_DIGEST", "ISOEXEC_PREBUILT_DIR", "ISOEXEC_PREBUILT_ONLY",
                  "GLM_VLLM_EVENTS", "OMP_NUM_THREADS", "SKYRL_FROZEN_OFFLOAD_DIR", "SKYRL_ROLLOUT_AUDIT_LOG",
                  "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL", "CUDA_DEVICE_MAX_CONNECTIONS",
                  "NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "FLA_TILELANG", "SKYRL_WORKER_NCCL_TIMEOUT_IN_S",

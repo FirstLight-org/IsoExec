@@ -5,6 +5,7 @@
 
 #include "blackwell.cuh"
 #include "numerics.cuh"
+#include <cute/arch/copy_sm90_desc.hpp>
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -89,14 +90,15 @@ __device__ __forceinline__ void tree_row(const uint32_t (&raw)[L][C], float (&ou
 // ``G`` IS THE NUMBER OF SEGMENT GROUPS, and it is what buys the second accumulator
 // generation at eight leaves.
 template <class T, uint32_t L, bool GLU, uint32_t BN, uint32_t STAGES, bool NARROW = false,
-          uint32_t G = 1, uint32_t EW = kEpiWarps, bool PACK = false, bool PAIR = false>
+          uint32_t G = 1, uint32_t EW = kEpiWarps, bool PACK = false, bool PAIR = false,
+          bool INDIVIDUAL_WEIGHTS = false>
 __global__ __launch_bounds__(32 * (kEpiWarp0 + EW), 1) void grouped_kernel(
     void *__restrict__ out, const int *__restrict__ tiles,
     const int *__restrict__ total, const float *__restrict__ probs, uint32_t n,
     uint32_t seg_atoms, uint32_t n_blocks, uint32_t gate_up_half, bool short_fetch,
     const __grid_constant__ CUtensorMap am8, const __grid_constant__ CUtensorMap am32,
     const __grid_constant__ CUtensorMap am64, const __grid_constant__ CUtensorMap am,
-    const __grid_constant__ CUtensorMap bm) {
+    const __grid_constant__ CUtensorMap bm, const CUtensorMap *__restrict__ weight_maps) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   constexpr bool kTwoB = GLU || PAIR;                 // two B tiles per stage, two accumulators
   using Sh = Shapes<kTwoB, BN>;
@@ -124,7 +126,8 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + EW), 1) void grouped_kernel(
   static_assert(EW % 4 == 0, "the epilogue warps cover the four TMEM quarters evenly");
   static_assert(kChunks % kSubs == 0, "the epilogue warps of a quarter must split the chunks");
   static_assert(!GLU || L == 1, "the GLU epilogue is a single-segment program");
-  static_assert(!NARROW || (L == 1 && !GLU), "narrow storage holds one rounded segment");
+  static_assert(!NARROW || (!GLU && (L == 1 || INDIVIDUAL_WEIGHTS)), "narrow root or a single rounded segment");
+  static_assert(!INDIVIDUAL_WEIGHTS || (NARROW && !kTwoB && G == 1), "expert maps serve raw BF16 projections");
 
   extern __shared__ __align__(1024) uint8_t smem[];
   auto smem_a = [&](uint32_t s) { return smem + s * Sh::kPerStage; };
@@ -216,6 +219,17 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + EW), 1) void grouped_kernel(
         a_map = &am64;
         a_bytes = 64u * kAtomK * 2u;
       }
+      // Independent registered weights can have unrelated addresses (including DDP buffer slices).
+      // A paired projection places its gate and up maps next to one another in the descriptor table.
+      const CUtensorMap *expert_map = nullptr;
+      uint32_t weight_col = n_idx;
+      if constexpr (INDIVIDUAL_WEIGHTS) {
+        const bool paired = gate_up_half != 0;
+        const bool second = paired && n_idx >= gate_up_half;
+        weight_col = second ? n_idx - gate_up_half : n_idx;
+        expert_map = weight_maps + expert * (paired ? 2 : 1) + second;
+        cute::tma_descriptor_fence_acquire(expert_map);
+      }
       const uint32_t stage_bytes = a_bytes + Sh::kSmemB;
       for (uint32_t it = 0; it < iters; ++it) {
         if (issued >= STAGES)
@@ -226,7 +240,10 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + EW), 1) void grouped_kernel(
         auto *bar = reinterpret_cast<uint64_t *>(full(slot));
         const uint64_t hint = uint64_t(cute::TMA::CacheHintSm100::EVICT_NORMAL);
         cute::SM90_TMA_LOAD_2D::copy(a_map, bar, hint, smem_a(slot), k_idx, first);
-        cute::SM90_TMA_LOAD_3D::copy(&bm, bar, hint, smem_b(slot), k_idx, n_idx, expert);
+        if constexpr (INDIVIDUAL_WEIGHTS)
+          cute::SM90_TMA_LOAD_2D::copy(expert_map, bar, hint, smem_b(slot), k_idx, weight_col);
+        else
+          cute::SM90_TMA_LOAD_3D::copy(&bm, bar, hint, smem_b(slot), k_idx, n_idx, expert);
         if constexpr (kTwoB)
           cute::SM90_TMA_LOAD_3D::copy(&bm, bar, hint, smem_b(slot) + BN * kAtomK * 2,
                                        k_idx, gate_up_half + n_idx, expert);
@@ -442,8 +459,23 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + EW), 1) void grouped_kernel(
               const uint32_t col = (a ? gate_up_half : 0u) + n_idx + c;
               T value[kChunk];
 #pragma unroll
-              for (uint32_t i = 0; i < kChunk; ++i)
-                value[i] = cast<T>(__uint_as_float(raw[a][i]));
+              for (uint32_t i = 0; i < kChunk; ++i) {
+                if constexpr (INDIVIDUAL_WEIGHTS && L > 1) {
+                  // The linear policy's segment roots meet in FP32 before the one BF16 store.
+                  float node[L];
+#pragma unroll
+                  for (uint32_t l = 0; l < L; ++l)
+                    node[l] = __uint_as_float(raw[l][i]);
+#pragma unroll
+                  for (uint32_t width = 1; width < L; width *= 2)
+#pragma unroll
+                    for (uint32_t l = 0; l < L; l += 2 * width)
+                      node[l] = __fadd_rn(node[l], node[l + width]);
+                  value[i] = cast<T>(node[0]);
+                } else {
+                  value[i] = cast<T>(__uint_as_float(raw[a][i]));
+                }
+              }
               auto *dst = static_cast<T *>(out) + int64_t(row) * n + col;
               if (col + kChunk <= n) {
                 *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(value);
@@ -732,7 +764,8 @@ int64_t tile_bound(int64_t rows, int64_t experts) {
 
 
 template <class T, uint32_t L, bool GLU, uint32_t BN, uint32_t STAGES, bool NARROW = false,
-          uint32_t G = 1, uint32_t EW = kEpiWarps, bool PACK = false, bool PAIR = false>
+          uint32_t G = 1, uint32_t EW = kEpiWarps, bool PACK = false, bool PAIR = false,
+          bool INDIVIDUAL_WEIGHTS = false>
 void launch_one(void *out, const at::Tensor &x, const at::Tensor &w,
                 const at::Tensor &tiles, const at::Tensor &total, const float *probs,
                 int64_t n, int64_t seg_atoms, int64_t gate_up_half, const CUtensorMap (&am)[4],
@@ -741,7 +774,7 @@ void launch_one(void *out, const at::Tensor &x, const at::Tensor &w,
   constexpr uint32_t kAccH = (GLU || PAIR) ? 2u : L / (GLU ? 1u : G);
   constexpr uint32_t kGensH = (2u * kAccH * BN <= 512u) ? 2u : 1u;
   constexpr uint32_t bytes = STAGES * Sh::kPerStage + 64 * (2 * STAGES + 2 * kGensH + 1);
-  auto kernel = grouped_kernel<T, L, GLU, BN, STAGES, NARROW, G, EW, PACK, PAIR>;
+  auto kernel = grouped_kernel<T, L, GLU, BN, STAGES, NARROW, G, EW, PACK, PAIR, INDIVIDUAL_WEIGHTS>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
   // PAIR: an item owns column blocks nb and half + nb (``gate_up_half`` = half, a BN multiple).
@@ -750,7 +783,7 @@ void launch_one(void *out, const at::Tensor &x, const at::Tensor &w,
   kernel<<<grid, 32 * (kEpiWarp0 + EW), bytes, stream>>>(
       out, tiles.data_ptr<int>(), total.data_ptr<int>(), probs, uint32_t(n),
       uint32_t(seg_atoms), n_blocks, uint32_t(gate_up_half), true, am[0], am[1],
-      am[2], am[3], bm);
+      am[2], am[3], bm, INDIVIDUAL_WEIGHTS ? static_cast<const CUtensorMap *>(w.data_ptr()) : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -914,6 +947,54 @@ void fc1_cuda(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
   else
     launch_one<__half, 1, false, 128, 6, true>(out.data_ptr(), x, w, tiles, total, nullptr,
                                                n, atoms, 0, amaps.map, bm, stream);
+}
+
+// Rank-2 TMA maps reference the original parameters, including nonadjacent holding buffers.
+// Only descriptor bytes are staged on the host. The CUDA allocator tracks the nonblocking H2D copy.
+at::Tensor projection_maps_cuda(const std::vector<at::Tensor> &weights) {
+  TORCH_CHECK(!weights.empty(), "grouped projection needs at least one expert");
+  const auto &first = weights.front();
+  TORCH_CHECK(first.is_cuda() && first.dim() == 2 && first.scalar_type() == at::kBFloat16,
+              "expected CUDA BF16 [out_features,in_features] weights");
+  const c10::cuda::CUDAGuard guard(first.device());
+  auto host = at::empty({int64_t(weights.size()), int64_t(sizeof(CUtensorMap))},
+                        at::TensorOptions().device(at::kCPU).dtype(at::kByte).pinned_memory(true));
+  auto *maps = static_cast<CUtensorMap *>(host.data_ptr());
+  for (size_t i = 0; i < weights.size(); ++i) {
+    const auto &w = weights[i];
+    TORCH_CHECK(w.device() == first.device() && w.sizes() == first.sizes() &&
+                w.scalar_type() == at::kBFloat16 && w.stride(1) == 1 &&
+                w.stride(0) >= w.size(1) && w.stride(0) % 8 == 0,
+                "incompatible grouped projection weight ", i);
+    int rc = make_desc2(&maps[i], w.data_ptr(), w.size(1), w.size(0), w.stride(0), kAtomK, 64);
+    TORCH_CHECK(rc == 0, "grouped projection weight TMA descriptor ", i, " rejected (", rc, ")");
+  }
+  return host.to(first.device(), at::kByte, true);
+}
+
+void segmented_linear_cuda(const at::Tensor &x, const at::Tensor &maps, const at::Tensor &tiles,
+                           const at::Tensor &total, at::Tensor out, int64_t segments,
+                           int64_t projection_width) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && (segments == 1 || segments == 2 || segments == 4)
+              && x.size(1) % (kAtomK * segments) == 0, "unsupported grouped BF16 K schedule");
+  TORCH_CHECK(out.size(1) == projection_width ||
+              (out.size(1) == 2 * projection_width && projection_width % 64 == 0),
+              "a paired projection requires whole 64-column tiles per weight");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const auto a = encode_a(x);
+  const int64_t n = out.size(1), atoms = x.size(1) / (kAtomK * segments);
+  const int64_t half = n == projection_width ? 0 : projection_width;
+  const CUtensorMap unused{};
+  // One TMA producer and UMMA issuer, two generations of FP32 accumulator tiles and eight
+  // epilogue warps. Reuse the stage turnover and exact instruction sequence of the V4.1 kernel.
+  auto launch = [&](auto l) {
+    launch_one<__nv_bfloat16, decltype(l)::value, false, 64, 6, true, 1, kEpiWarps, false, false, true>(
+        out.data_ptr(), x, maps, tiles, total, nullptr, n, atoms, half, a.map, unused, stream);
+  };
+  if (segments == 1) launch(std::integral_constant<int, 1>{});
+  else if (segments == 2) launch(std::integral_constant<int, 2>{});
+  else launch(std::integral_constant<int, 4>{});
 }
 
 // ``h[R,I] @ down[e]`` with L fixed K segments and the balanced rounded tree -> fp32.

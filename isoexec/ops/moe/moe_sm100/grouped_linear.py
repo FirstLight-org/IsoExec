@@ -1,0 +1,102 @@
+"""BF16 expert projections over individually registered weights and the dense GEMM's FP32 reduction tree."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from isoexec.ops.mm.mm_sm100 import segments
+
+from ._extension import extension
+from .ops import GroupedPlan
+
+
+@dataclass
+class ExpertLinear:
+    """TMA descriptors for one or two same-shaped projections per expert, in expert-major order."""
+
+    maps: torch.Tensor
+    weights: tuple
+    experts: int
+    width: int
+    k: int
+    paired: bool
+    leaves: int
+
+    @classmethod
+    def bind(cls, parameters, *, paired: bool, target_batch: int | None):
+        weights = tuple(parameters)
+        projections = 2 if paired else 1
+        if not weights or len(weights) % projections:
+            raise ValueError("expected a complete set of grouped expert weights")
+        first = weights[0]
+        if first.ndim != 2 or not first.is_cuda or first.dtype != torch.bfloat16:
+            raise ValueError("expected BF16 CUDA projection weights [out_features, in_features]")
+        width, k = first.shape
+        if not segments.supported(k, width) or width % (64 if paired else 8):
+            raise ValueError(f"unsupported grouped BF16 projection shape {width} x {k}")
+        # The paired launch evaluates the gate and up together; they are separately declared regions.
+        leaves = segments.schedule(k, 1, segments.Region(width, target_batch)).G
+        if leaves not in (1, 2, 4) or k % (64 * leaves):
+            raise ValueError(f"unsupported grouped BF16 GEMM schedule K={k}, G={leaves}")
+        maps = extension().projection_maps(weights)
+        return cls(maps, weights, len(weights) // projections, width, k, paired, leaves)
+
+    def __call__(self, rows: torch.Tensor, plan: GroupedPlan):
+        """Project sorted rows. The one BF16 store follows the FP32 adjacent-pair tree."""
+        if torch.is_grad_enabled() and (rows.requires_grad or any(w.requires_grad for w in self.weights)):
+            return _Linear.apply(rows, plan, self, *self.weights)
+        return self.forward(rows, plan)
+
+    def forward(self, rows: torch.Tensor, plan: GroupedPlan):
+        if (rows.dtype != torch.bfloat16 or rows.device != self.maps.device or rows.ndim != 2
+                or rows.shape != (plan.rows, self.k) or not rows.is_contiguous() or plan.experts != self.experts
+                or plan.tiles.device != rows.device or plan.total.device != rows.device):
+            raise ValueError("grouped projection operands disagree with the bound weights and row plan")
+        n = self.width * (2 if self.paired else 1)
+        out = rows.new_empty((plan.rows, n))
+        if plan.rows:
+            extension().segmented_linear(rows, self.maps, plan.tiles, plan.total, out, self.leaves, self.width)
+        return out
+
+
+class _Linear(torch.autograd.Function):
+    """Grouped forward with the existing BF16 provider's dgrad and wgrad on each expert's token slice."""
+
+    @staticmethod
+    def forward(ctx, rows, plan, projection, *weights):
+        from isoexec.ops.mm.wgrad import fusable
+
+        ctx.save_for_backward(rows, plan.offsets, *weights)
+        ctx.width, ctx.fields, ctx.leaves = projection.width, 2 if projection.paired else 1, projection.leaves
+        # Only the explicit segmented linear's backward uses Megatron's fused wgrad sink.
+        ctx.sinks = [fusable(w) if ctx.leaves > 1 and w.requires_grad else None for w in weights]
+        return projection.forward(rows, plan)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, dy):
+        from isoexec.ops.mm.wgrad import weight_grad
+
+        rows, offsets, *weights = ctx.saved_tensors
+        dx = torch.empty_like(rows) if ctx.needs_input_grad[0] else None
+        dweights = [None] * len(weights)
+        bounds = offsets.tolist()
+        for e, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
+            if lo == hi:
+                continue
+            x = rows[lo:hi]
+            for field in range(ctx.fields):
+                i = e * ctx.fields + field
+                w = weights[i]
+                grad = dy[lo:hi, field * ctx.width:(field + 1) * ctx.width].contiguous()
+                if dx is not None:
+                    part = torch.mm(grad, w)
+                    if field:
+                        dx[lo:hi].add_(part)
+                    else:
+                        dx[lo:hi].copy_(part)
+                if ctx.needs_input_grad[3 + i]:
+                    dweights[i] = (weight_grad(grad, x, w, ctx.sinks[i]) if ctx.leaves > 1
+                                   else torch.mm(grad.t(), x))
+        return dx, None, None, *dweights

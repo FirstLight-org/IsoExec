@@ -1,6 +1,7 @@
 """Direct BF16 checkpoint execution with TP-sharded dense projections and expert-owned GLM rows."""
 from dataclasses import replace
 from functools import lru_cache
+import os
 
 import torch
 
@@ -20,6 +21,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             placement = Placement(one, one, one, one, one, one, "engine", d_max, "fp32")
         self.tp = placement.tp.size
         self.target_batch = target_batch
+        self.grouped = os.environ.get("ISOEXEC_GLM53_GROUPED_BF16") == "1"
         self.row_linear = make_row_parallel(replace(placement, leaves=d_max, leaf_dtype="fp32"),
                                             region_for_width=self.region)
 
@@ -53,7 +55,26 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         h = self._swiglu(self.linear(x, w.gate), self.linear(x, w.up))
         return self.linear(h, w.down, tp)
 
+    def refresh(self, weights, derive=True):
+        # Weight synchronization and trainer offload may replace a parameter's storage.
+        # Graphs already put this dynamic routing call in a host break.
+        for w in weights:
+            if isinstance(w, seams.MoeWeights):
+                w.cache.pop("grouped_bf16", None)
+        return 0
+
+    def _moe(self, x, w):
+        if self.grouped and not torch.is_grad_enabled():
+            from .grouped_bf16 import local_moe
+
+            return local_moe(x, w, self.target_batch)
+        return super()._moe(x, w)
+
     def _owned_roots(self, rows, local_ids, w):
+        if self.grouped:
+            from .grouped_bf16 import owner_roots
+
+            return owner_roots(rows, local_ids, w, self.target_batch)
         if not rows.shape[0]:
             return rows.float()
         ids, order = local_ids.reshape(-1).sort(stable=True)
