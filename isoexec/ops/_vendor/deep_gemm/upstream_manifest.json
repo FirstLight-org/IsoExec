@@ -58,7 +58,7 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/gemm.hpp",
    "upstream_sha256": "7cfdbdcf9fcc524bc715bc744f49f74b8fbab4b91e590cf7eeb3c0946d35770d",
-   "sha256": "1f4f5edaa76fb518f7df476790caa6169854fb4a9fea19e7bac9d53b105027b8",
+   "sha256": "2c81c24953ee6f18c87c43dc2fa0fb661997198dbea157862cc9b62dc43119d8",
    "modified": true,
    "modifications": [
     "Add bf16_gemm_nt_leaves: SM100 deterministic BF16 GEMM whose K is cut into L equal leaves (each one ascending chain from +0, own FP32 accumulator), folded by the balanced adjacent-pair tree in the epilogue (IsoExec mm_sm100 leaf-tree program).",
@@ -67,7 +67,8 @@
     "IsoExec GLM FP8 block-scaled chain GEMM: binding fp8_ue8m0_gemm_nt (E4M3 operands, pre-packed UE8M0 scales, normal and m-grouped psum layouts, per-launch token alignment, segment count) on the restored SM100 FP8 launchers.",
     "k_grouped_bf16_gemm_tn_contiguous: optional config_k passed to the launcher.",
     "Expose per-launch grouped cluster width and producer pipeline depth for schedule-preserving GLM FP8 tuning.",
-    "Allow 128x128 block-major grouped FP8 weights using a 2D TMA descriptor and equivalent tile addresses."
+    "Allow 128x128 block-major grouped FP8 weights using a 2D TMA descriptor and equivalent tile addresses.",
+    "Optional per-launch expert lookup for the GLM grouped FP8 entry point."
    ]
   },
   {
@@ -613,9 +614,11 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/scheduler/gemm.cuh",
    "upstream_sha256": "f48dfef610affd81d1cae7798bdf602d0e2c3b9aa7cc2c0df0376370eea97ed6",
-   "sha256": "f48dfef610affd81d1cae7798bdf602d0e2c3b9aa7cc2c0df0376370eea97ed6",
-   "modified": false,
-   "modifications": []
+   "sha256": "040b402c82ed32b673c0d2ea006dee245bfd8337d562f026964fd5775f941311",
+   "modified": true,
+   "modifications": [
+    "Optional binary search over M-grouped tile end offsets; preserves expert, tile and per-output K order."
+   ]
   },
   {
    "path": "include/deep_gemm/scheduler/mega_gate.cuh",
@@ -2217,13 +2220,14 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
    "upstream_sha256": "cc9d1099e6ccca0e1adc5df0e931c60d53bd163ae57953dc0b8f8cfb8bdf8481",
-   "sha256": "888f15bd51dce8ee23da0cfef6d1b9396f03d601ff97573f095417106884ac8b",
+   "sha256": "ea3e4de832744e0fa40a66242472322d20f13a77d3815ab9a730c6f388768bd9",
    "modified": true,
    "modifications": [
     "Restored from upstream for the GLM FP8 projection and MoE (the copy was pruned to BF16): only the normal and m-grouped contiguous launchers; the masked, k-grouped, batched and FP4 launchers are not vendored.",
     "IsoExec segment tree: the launchers take the segment count (GemmDesc::fp8_segments) and pass it as the last template argument.",
     "Expose per-launch grouped cluster width and producer pipeline depth for schedule-preserving GLM FP8 tuning.",
-    "Allow 128x128 block-major grouped FP8 weights using a 2D TMA descriptor and equivalent tile addresses."
+    "Allow 128x128 block-major grouped FP8 weights using a 2D TMA descriptor and equivalent tile addresses.",
+    "Include indexed M-group lookup in the specialization key."
    ]
   },
   {
@@ -2231,12 +2235,13 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh",
    "upstream_sha256": "f567031e4f6e2b86b0ee99560c3eaff0160623a82e01aff0559fbeb3c2ec17b4",
-   "sha256": "6285763476c204ba2e13c78960bf749af307e78acacf59a0f5950f4f2e577690",
+   "sha256": "4efdce735a617c201cfab98482d64c25ba5f5473f40a9d03b89c71f3818820c2",
    "modified": true,
    "modifications": [
     "Restored from upstream for the GLM FP8 projection and MoE (the copy was pruned to BF16).",
     "IsoExec segment tree (template argument kNumSegments, default 1 = upstream's program): K cut into equal segments, each one block-scaled UMMA chain in its own tensor-memory accumulator slot (log2(S) + 1 slots, deterministic slot bookkeeping shared by the UMMA warp and the epilogue), merged by the adjacent-pair FP32 tree in the epilogue before upstream's store; the UMMA warp runs upstream's K loop once per segment.",
-    "Allow 128x128 block-major grouped FP8 weights using a 2D TMA descriptor and equivalent tile addresses."
+    "Allow 128x128 block-major grouped FP8 weights using a 2D TMA descriptor and equivalent tile addresses.",
+    "Pass optional indexed expert lookup to every role of the SM100 FP8 persistent scheduler."
    ]
   },
   {

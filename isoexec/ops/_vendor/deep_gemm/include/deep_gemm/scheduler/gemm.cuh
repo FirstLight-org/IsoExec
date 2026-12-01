@@ -182,6 +182,7 @@ struct Scheduler {
         return BLOCK_M;
     }
 
+    template <bool kSeekMGroup = false>
     CUTLASS_DEVICE bool get_next_block(uint32_t& m_block_idx, uint32_t& n_block_idx) {
         const auto next_block_idx = (++ current_iter) * kNumSMs + blockIdx.x;
 
@@ -202,8 +203,29 @@ struct Scheduler {
             }
 
             get_swizzled_block_idx(next_block_idx - current_m_cumsum * num_n_blocks, m_block_idx, n_block_idx);
-        } else if constexpr (kGemmType == GemmType::MGroupedContiguousWithPsumLayout) { 
-            while (true) {
+        } else if constexpr (kGemmType == GemmType::MGroupedContiguousWithPsumLayout) {
+            if constexpr (kSeekMGroup) {
+                if (next_block_idx >= (current_m_block_cumsum + num_m_blocks) * num_n_blocks) {
+                    // Each group starts at the previous end rounded up to BLOCK_M. Thus a tile's
+                    // row belongs to the first expert whose unrounded end is strictly greater.
+                    const uint32_t row = next_block_idx / num_n_blocks * BLOCK_M;
+                    if (row >= static_cast<uint32_t>(grouped_layout[kNumGroups - 1]))
+                        return false;
+                    uint32_t low = current_group_idx + 1, high = kNumGroups - 1;
+                    while (low < high) {
+                        const uint32_t mid = (low + high) / 2;
+                        if (row < static_cast<uint32_t>(grouped_layout[mid]))
+                            high = mid;
+                        else
+                            low = mid + 1;
+                    }
+                    current_group_idx = low;
+                    last_psum_m = math::align(static_cast<uint32_t>(grouped_layout[low - 1]), BLOCK_M);
+                    current_psum_m = grouped_layout[low];
+                    current_m_block_cumsum = last_psum_m / BLOCK_M;
+                    num_m_blocks = math::ceil_div(current_psum_m - last_psum_m, BLOCK_M);
+                }
+            } else while (true) {
                 // Within current group
                 if (next_block_idx < (current_m_block_cumsum + num_m_blocks) * num_n_blocks)
                     break;

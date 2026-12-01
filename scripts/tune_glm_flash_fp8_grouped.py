@@ -1,6 +1,7 @@
 """Benchmark the two GLM FP8 MoE GEMMs on one real checkpoint shard, keeping the accumulation schedule fixed."""
 import argparse
 import json
+from itertools import product
 import statistics
 from pathlib import Path
 
@@ -60,24 +61,24 @@ def projection(args, a, scales, weight, tiled, ends, live, stage, tokens, seed):
     torch.cuda.synchronize()
     expected = ref.index_select(0, live).view(torch.int32)
     graphs = {}
-    for layout, codes in (("row", weight.codes), ("tile128", tiled)):
-        for ctas in args.ctas:
-            for depth in args.depths:
-                key = f"{layout}/cta{ctas}/stages{depth}"
-                tuning = dict(cluster_ctas=ctas, pipeline_stages=depth)
+    layouts = (("row", weight.codes), ("tile128", tiled))
+    lookups = (False, True) if args.compare_indexed else (False,)
+    for (layout, codes), ctas, depth, indexed in product(layouts, args.ctas, args.depths, lookups):
+        key = f"{layout}/cta{ctas}/stages{depth}" + ("/indexed" if indexed else "")
+        tuning = dict(cluster_ctas=ctas, pipeline_stages=depth, indexed_groups=indexed)
+        dg.fp8_ue8m0_gemm_nt(a, scales, codes, weight.scales, out, **opts, **tuning)
+        torch.cuda.synchronize()
+        if not torch.equal(out.index_select(0, live).view(torch.int32), expected):
+            raise RuntimeError(f"FP32 root mismatch in {stage} at {tokens} tokens, {key}, seed {seed}")
+        if not args.smoke_only:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
                 dg.fp8_ue8m0_gemm_nt(a, scales, codes, weight.scales, out, **opts, **tuning)
-                torch.cuda.synchronize()
-                if not torch.equal(out.index_select(0, live).view(torch.int32), expected):
-                    raise RuntimeError(f"FP32 root mismatch in {stage} at {tokens} tokens, {key}, seed {seed}")
-                if not args.smoke_only:
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph):
-                        dg.fp8_ue8m0_gemm_nt(a, scales, codes, weight.scales, out, **opts, **tuning)
-                    graph.replay()
-                    torch.cuda.synchronize()
-                    if not torch.equal(out.index_select(0, live).view(torch.int32), expected):
-                        raise RuntimeError(f"captured FP32 root mismatch in {stage}, {key}")
-                    graphs[key] = graph
+            graph.replay()
+            torch.cuda.synchronize()
+            if not torch.equal(out.index_select(0, live).view(torch.int32), expected):
+                raise RuntimeError(f"captured FP32 root mismatch in {stage}, {key}")
+            graphs[key] = graph
     row = dict(stage=stage, tokens=tokens, seed=seed, live_rows=live.numel(), ep=args.ep, rank=args.rank,
                layer=args.layer, alignment=16, smoke_only=args.smoke_only, root_mismatches=0)
     if graphs:
@@ -126,5 +127,6 @@ if __name__ == "__main__":
                    help="producer ring depths, 0 selects the architecture's maximum")
     p.add_argument("--rounds", type=int, default=7)
     p.add_argument("--replays", type=int, default=9)
+    p.add_argument("--compare-indexed", action="store_true", help="also check and time binary expert lookup")
     p.add_argument("--smoke-only", action="store_true")
     run(p.parse_args())

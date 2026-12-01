@@ -36,6 +36,7 @@ public:
         CUtensorMap tensor_map_sfb;
         CUtensorMap tensor_map_cd;
         bool block_major_b = false;
+        bool indexed_groups = false;
     };
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
@@ -64,7 +65,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {},
         {},
-        {}, {}
+        {}, {}, {}
     >);
 }};
 )",
@@ -84,7 +85,7 @@ static void __instantiate_kernel() {{
         to_string(args.gemm_desc.gemm_type), args.gemm_desc.with_accumulation,
         a_dtype, b_dtype, to_string(args.gemm_desc.cd_dtype),
         args.epilogue_class->get_epilogue_operator_type(),
-        args.gemm_desc.fp8_segments, args.block_major_b), args.epilogue_class->compiler_options());
+        args.gemm_desc.fp8_segments, args.block_major_b, args.indexed_groups), args.epilogue_class->compiler_options());
 
         // Launch
         jit->launch(
@@ -189,7 +190,8 @@ static void sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::Tensor& a,
                                                          const std::optional<int>& expected_m_for_psum_layout,
                                                          const std::shared_ptr<EpilogueClass>& epilogue_class,
                                                          const int& num_segments = 1,
-                                                         const int& cluster_ctas = 0, const int& pipeline_stages = 0) {
+                                                         const int& cluster_ctas = 0, const int& pipeline_stages = 0,
+                                                         const bool indexed_groups = false) {
     const auto gemm_type = use_psum_layout ?
         GemmType::MGroupedContiguousWithPsumLayout : GemmType::MGroupedContiguous;
 
@@ -279,7 +281,8 @@ static void sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::Tensor& a,
         .tensor_map_sfa = tensor_map_sfa,
         .tensor_map_sfb = tensor_map_sfb,
         .tensor_map_cd = tensor_map_cd,
-        .block_major_b = block_major_b
+        .block_major_b = block_major_b,
+        .indexed_groups = indexed_groups
     });
 }
 

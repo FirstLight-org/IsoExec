@@ -251,10 +251,10 @@ static void fp8_ue8m0_gemm_nt(const torch::Tensor& a, const torch::Tensor& sfa,
                               const int& m_alignment,
                               const bool& ensure_zero_padding,
                               const std::string& compiled_dims,
-                              const int& cluster_ctas = 0, const int& pipeline_stages = 0) {
+                              const int& cluster_ctas = 0, const int& pipeline_stages = 0, const bool indexed_groups = false) {
     const bool grouped = grouped_layout.has_value();
     DG_HOST_ASSERT(cluster_ctas >= 0 and cluster_ctas <= 2 and pipeline_stages >= 0);
-    DG_HOST_ASSERT(grouped or (cluster_ctas == 0 and pipeline_stages == 0));
+    DG_HOST_ASSERT(grouped or (cluster_ctas == 0 and pipeline_stages == 0 and not indexed_groups));
     // The contiguous-layout alignment (the token tile) of this launch only; it selects tiles, never values
     struct AlignmentScope {
         int prev;
@@ -317,7 +317,7 @@ static void fp8_ue8m0_gemm_nt(const torch::Tensor& a, const torch::Tensor& sfa,
         sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(a, sfa, b, sfb, d, grouped_layout.value(), num_groups, m, n, k,
                                                      128, 128, cute::UMMA::Major::K, cute::UMMA::Major::K,
                                                      compiled_dims, true, ensure_zero_padding, std::nullopt,
-                                                     epilogue_class, num_segments, cluster_ctas, pipeline_stages);
+                                                     epilogue_class, num_segments, cluster_ctas, pipeline_stages, indexed_groups);
     } else {
         sm100_fp8_fp4_gemm_1d1d(a, sfa, b, sfb, std::nullopt, d, m, n, k, 128, 128,
                                 cute::UMMA::Major::K, cute::UMMA::Major::K, compiled_dims, epilogue_class,
@@ -342,7 +342,7 @@ static void register_apis(pybind11::module_& m) {
           py::arg("m_alignment") = 0,
           py::arg("ensure_zero_padding") = true,
           py::arg("compiled_dims") = "nk",
-          py::arg("cluster_ctas") = 0, py::arg("pipeline_stages") = 0);
+          py::arg("cluster_ctas") = 0, py::arg("pipeline_stages") = 0, py::arg("indexed_groups") = false);
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
           py::arg("compiled_dims") = "nk",
