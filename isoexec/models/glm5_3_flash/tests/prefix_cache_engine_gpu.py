@@ -47,7 +47,7 @@ def micro():
     print(f"GPU PAGE SMOKE PASS: KDA record and convolution window, {width} bytes; replays dynamic page transfer")
 
 
-def run():
+def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -89,13 +89,34 @@ def run():
         return original(graph)
 
     BreakableCUDAGraphCapture.replay = counted
-    checkpoint = os.environ["ISOEXEC_GLM53_SLICE"]
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from isoexec.ops.attention.glm_kpool_sm100 import engine as sparse
+
+    member_calls, scheduler_frames = [], []
+    def track(name, fn):
+        def wrapped(*args, **kwargs):
+            table = args[0] if name == "causal" else args[3]
+            member_calls.append((name, table.shape[0], table.shape[1], torch.cuda.is_current_stream_capturing()))
+            return fn(*args, **kwargs)
+        return wrapped
+    if member_mode:
+        sparse.select = track("scored", sparse.select)
+        if hasattr(sparse, "causal_members"):
+            sparse.causal_members = track("causal", sparse.causal_members)
+        schedule = Scheduler.schedule
+        def traced_schedule(self, *args, **kwargs):
+            output = schedule(self, *args, **kwargs)
+            scheduler_frames.append(list(output.num_scheduled_tokens.values()))
+            return output
+        Scheduler.schedule = traced_schedule
+
+    checkpoint = checkpoint or os.environ["ISOEXEC_GLM53_SLICE"]
     raw = json.loads(Path(checkpoint, "config.json").read_text())
     kw = dict(
         max_model_len=2048,
-        max_num_seqs=16,
+        max_num_seqs=requests,
         max_num_batched_tokens=256,
-        kv_cache_memory_bytes=2 * 2**30,
+        kv_cache_memory_bytes=(12 if requests > 16 else 2) * 2**30,
         enable_prefix_caching=True,
         seed=42,
         gpu_memory_utilization=0.8,
@@ -159,13 +180,39 @@ def run():
         and any(n == 0 for n in cold_hits)
         and all(n >= 192 for n in again_hits)
     )
+    if member_mode:
+        # The cold priming prompt alone exceeds the token budget. Observe its scheduling frames.
+        assert any(max(frame, default=0) == 256 for frame in scheduler_frames), scheduler_frames
     print("GLM_RESULTS", json.dumps(dict(warm=warm, cold=cold, again=again)), flush=True)
+    if gsm_inputs:
+        import hashlib
+
+        rows = json.loads(Path(gsm_inputs).read_text())["prompts"][:requests]
+        math_prompts = [row["ids"] for row in rows]
+        assert len(math_prompts) == requests
+        start_frame = len(scheduler_frames)
+        assert llm.reset_prefix_cache()
+        gsm, gsm_hits = generate(math_prompts)
+        gframes = scheduler_frames[start_frame:]
+        assert max(map(len, gframes)) >= min(8, requests), gframes
+        print("GLM_GSM8K", json.dumps(dict(requests=len(gsm), generated=sum(len(ids) for ids, _ in gsm),
+              input_sha256=hashlib.sha256(Path(gsm_inputs).read_bytes()).hexdigest(),
+              output_sha256=hashlib.sha256(json.dumps(gsm).encode()).hexdigest(),
+              max_scheduled_requests=max(map(len, gframes)), cached=gsm_hits)), flush=True)
+    if member_mode:
+        seen = {name for name, *_ in member_calls}
+        assert seen == {member_mode}, (seen, member_mode, member_calls)
+        assert any(capture for *_, capture in member_calls) and any(not capture for *_, capture in member_calls)
+        print("GLM_MEMBER_CALLS", json.dumps(dict(mode=member_mode, calls=len(member_calls),
+              capture=sum(cap for *_,cap in member_calls),
+              page_tables=sorted({w for _,_,w,_ in member_calls}),
+              max_rows=max(n for _,n,_,_ in member_calls))), flush=True)
     capture_hook.remove()
     kernel_counts = [kernels_by_capture[key] for key in real_replays[start:]]
     print("GLM_PIECEWISE_KERNEL_NODES", kernel_counts, flush=True)
     assert kernel_counts and all(sum(nodes) > 0 for nodes in kernel_counts)
     oracle_results = []
-    oracle = glm.GlmModel.load(checkpoint, deployment=config.deployment_from_env())
+    oracle = glm.GlmModel.load(checkpoint, deployment=config.deployment_from_env(config.geometry(raw)))
     with torch.inference_mode():
         for p, (ids, bits) in zip(prompts, warm):
             full = torch.tensor(p + ids, device="cuda")[None]

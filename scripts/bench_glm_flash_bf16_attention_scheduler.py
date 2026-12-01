@@ -1,0 +1,23 @@
+"""Run the real vLLM scheduler and assert the direct BF16 sparse selection, APC and graph path."""
+import argparse
+import importlib.util
+import os
+from pathlib import Path
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--checkpoint", required=True, type=Path)
+    p.add_argument("--expect", required=True, choices=("causal", "scored"))
+    p.add_argument("--gsm-inputs", type=Path)
+    p.add_argument("--requests", type=int, default=16)
+    args = p.parse_args()
+    if args.requests < 2 or args.requests > 64:
+        p.error("requests must be 2..64")
+    os.environ.update(VLLM_HOST_IP="127.0.0.1", NCCL_SOCKET_IFNAME="=lo", GLOO_SOCKET_IFNAME="lo",
+                      NCCL_SOCKET_FAMILY="AF_INET", NCCL_IB_DISABLE="1")
+    test = Path(__file__).resolve().parents[1] / "isoexec/models/glm5_3_flash/tests/prefix_cache_engine_gpu.py"
+    spec = importlib.util.spec_from_file_location("prefix_cache_engine_gpu", test)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.run(checkpoint=str(args.checkpoint), member_mode=args.expect, gsm_inputs=args.gsm_inputs, requests=args.requests)
