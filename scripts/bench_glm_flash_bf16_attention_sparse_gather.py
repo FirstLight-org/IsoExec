@@ -72,7 +72,9 @@ def main():
             before = busy()
             profiles[name] = cupti_breakdown(lambda: vjp(name), None)
             profiles[name]["clean"] = not (before or busy())
-    print(json.dumps(dict(heads=args.heads, tokens=args.tokens, seed=args.seed, rounds=args.rounds,
+    binary = Path(bwd.extension("bwd").__file__)
+    print(json.dumps(dict(extension_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                          heads=args.heads, tokens=args.tokens, seed=args.seed, rounds=args.rounds,
                           native_binding=pair.native_binding, word_counts=word_counts, native_relative_l2=errors,
                           control_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(), median_us=medians,
                           per_round_us=samples, clean_rounds=clean, cupti=profiles)), flush=True)
