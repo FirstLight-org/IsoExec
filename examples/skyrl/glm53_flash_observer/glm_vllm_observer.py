@@ -93,7 +93,18 @@ def publish(old, self, request, num_tokens, retention_interval):
     return result
 
 
+def placement_hook(side):
+    def observe(old, worker, *args, **kwargs):
+        from runtime_placement import after_setup
+
+        return after_setup(side, old, worker, *args, **kwargs)
+    return observe
+
+
 hooks = {
+    "vllm.v1.worker.gpu_worker": [("Worker", "init_device", placement_hook("engine"))],
+    "skyrl.backends.skyrl_train.workers.megatron.megatron_worker": [
+        ("MegatronPolicyWorkerBase", "init_model", placement_hook("trainer"))],
     "vllm.v1.core.single_type_kv_cache_manager": [("MambaManager", "_cache_partial_tail_block", publish)],
     "vllm.v1.core.kv_cache_manager": [("KVCacheManager", "get_computed_blocks", cache)],
     "vllm.v1.core.sched.scheduler": [("Scheduler", "_update_after_schedule", advances)],

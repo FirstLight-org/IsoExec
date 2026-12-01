@@ -7,6 +7,7 @@ import re
 import statistics
 
 from glm53_flash_observer.check_events import check
+from glm53_flash_observer.check_placement import read as actual_placement
 
 
 BF16_INDEX = "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f"
@@ -37,7 +38,12 @@ def read_arm(path, iso):
     events, observed = check(path / "events")
     input_file = path / "inputs.json"
     inputs = json.loads(input_file.read_bytes()) if input_file.is_file() else None
+    placement = None
     if inputs and inputs.get("profile") in ("bf16", "bf16-smoke"):
+        try:
+            placement = dict(verified=True, **actual_placement(path / "events", inputs["deployment"]))
+        except (OSError, ValueError, KeyError) as exc:
+            placement = dict(verified=False, error=str(exc))
         approved = approved and all(len(v) == 5 and all(math.isfinite(t) and t > 0 for t in v)
                                     for v in components.values())
     backend = set()
@@ -48,7 +54,7 @@ def read_arm(path, iso):
                 if found:
                     backend.add(found[1])
     return dict(exit_code=rc, complete_five_steps=approved, observed_fast_paths=observed,
-                steps=rows, step_seconds=times, grad_norm=gradients, runtime_events=events,
+                steps=rows, step_seconds=times, grad_norm=gradients, runtime_events=events, runtime_placement=placement,
                 inputs=inputs, step_components_seconds=components, rollout_moe_backends=sorted(backend),
                 audited_response_tokens_per_step_second_2_to_5=(
                     sum(r["audited_tokens"] for r in rows[1:]) / sum(times[1:]) if approved else None),
@@ -64,6 +70,7 @@ def compare(root):
         except (OSError, ValueError, KeyError, AssertionError) as exc:
             arms[arm] = dict(complete_five_steps=False, observed_fast_paths=False, error=str(exc))
     valid = all(r["complete_five_steps"] and r["observed_fast_paths"] for r in arms.values())
+    valid = valid and all(r.get("runtime_placement") is None or r["runtime_placement"]["verified"] for r in arms.values())
     native, iso = arms["native"], arms["isoexec"]
     manifests = [arm.get("inputs") for arm in (native, iso)]
     profiles = [m.get("profile") if m else None for m in manifests]

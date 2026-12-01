@@ -151,3 +151,14 @@ bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16
 A valid matched run has the release-index and data hashes in common, five optimizer updates for each arm, finite gradient norms, positive rollout, policy training and synchronization times, and real prefix hits, chunked prefills and both CUDA replay modes. Inspect the per-step numerator and denominator of bitwise differences in sampled trainable response-token log probabilities. IsoExec requires zero at every step. Native reports its observed differences. The large-batch performance gate tests the ratio of arithmetic means over steps 2–5. The report also gives the ratio of medians, individual times and component breakdowns. A ratio above 1.10 is emitted in the JSON and the report command exits nonzero. Preserve the JSON and both arms' coordinator logs, infrastructure logs and event files.
 
 Use the previous FP8-control recipe for comparisons against released FP8 projections. Its default invocation and shorter workload are documented separately. [FP8 control and operator benchmarks](glm53-flash-four-node-gsm8k.md)
+
+## Inspecting actual Ray worker placement
+
+The observer attached to both arms emits one record at worker setup for each runtime process group and location. A record includes the rank, hostname, boot ID, physical GPU UUID, CUDA ordinal, rendezvous endpoint and exact TP and EP members. It includes Ray node and actor IDs when the worker has a Ray runtime context. It reads initialized groups without starting a collective. The BF16 comparison report checks the live physical map independently from the standalone preflight. A valid 4×8 run has 32 distinct devices on each side, four host-local TP8/EP8 engine groups, one 32-rank trainer EP group across four hosts, and consistent TP membership for each rank. The standalone topology preflight supplies the separate directed cross-host transfer and byte-return evidence.
+
+```bash
+for arm in native isoexec; do
+  "$PY" examples/skyrl/glm53_flash_observer/check_placement.py "$RUN_ROOT/$arm/events" \
+    isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json > "$RUN_ROOT/$arm/actual-ranks.json"
+done
+```
