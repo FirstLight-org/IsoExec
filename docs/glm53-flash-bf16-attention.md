@@ -2,7 +2,9 @@
 
 The official release has 34 KDA and 11 pooled sparse NoPE MLA layers. The four-node GSM8K recipe uses TP8 for each rollout engine (8 local heads) and TP4 for each trainer (16 local heads). A four-card TP4 engine also owns 16 local heads. The selector always has 32 index heads of width 128. One attention rank owns the complete indexer. The canonical limit of 512 prompt tokens plus 1024 generated tokens stays below the 2048-token selection budget. The runtime allocation ceiling is 2048. Long sparse-selection cases are separate diagnostic workloads. [Official release runbook](glm53-flash-bf16-four-node.md)
 
-## Source and numerical schedule
+## Initial source audit and numerical schedule
+
+The current official BF16 serving path packs the KDA Q/K/V, beta and low-rank input weights once, reads pitched Q/K/V directly during prefill, fuses bounded gates, and uses device-resident sparse member lengths. KDA O evaluation chooses the shared V4.1 leaf-tree GEMM at 64 rows for one or two leaves and at 256 for four or eight leaves. The sections on the official checkpoint record the execution thresholds, final weights after refresh and per-geometry stock controls. [KDA projection and full-layer receipts](#reuse-of-the-v41-output-projection-tree-in-bf16-kda) · [Sparse member lengths](#per-request-lengths-in-the-bf16-sparse-attention-kernel)
 
 Bindings below were read from IsoExec `ef8a746f`, SkyRL `2a736b05`, vLLM 0.33.0, FLA 0.6.0 and Megatron Core 0.21.0+ed9c2c8c1. All native file paths below are relative to the installed package or SkyRL checkout.
 
@@ -15,7 +17,7 @@ Bindings below were read from IsoExec `ef8a746f`, SkyRL `2a736b05`, vLLM 0.33.0,
 | Pooled indexer, cache append and top-k | Four-token softmax-weighted pool; BF16 index K, gate and pooled K. `pool_scores` uses the generated index dot and index-head reduction. Discrete total order, tie by lower pool ID, always include incomplete tail. Runtime returns the score-ordered logical table and a separate ABS member list ordered by logical token position, translated to physical rows. The absorbed leaf consumes only the latter. | `vllm/models/glm5next/nvidia/sparse_indexer.py` and `ops/kpool_compress.py` append FP8 Hadamard-transformed pooled K + FP32 scale, with raw BF16 K/gate in the request tail. For sequences within top-k, vLLM still maintains the cache, then directly fills all visible logical indices. Beyond top-k, prefill uses DeepGEMM MQA logits, per-row top-k and tail expansion; decode uses its paged logits and configured top-k. | Megatron `experimental_attention_variant/dsa.py:fused_qk_topk_kpool` compresses complete pools, scores blocks of queries, selects pools and expands tail. The official bridge sets indexer loss to 0; the discrete selection has no LM-loss VJP. Default trainer pooled-key quantization is false. |
 | Sparse latent cache, forward leaf and VJP | BF16 latent 512×2 B per token, plus index K 256 B, gate 256 B, pooled keys 64 B amortized. `glm_kpool_sm100/engine.step` writes rows/pools and runs Q absorption → generated dual-rail attention → value-up on 64-token pages. BF16 sparse VJP computes dQ/dlatent/dW using the same membership. | The B200 control logged `FLASHINFER_MLA_SPARSE`; native `flashinfer_mla_sparse.py:_forward_mqa_kernel` passes BF16 query/KV, NoPE 256, latent 512, rope 0 and per-query lengths to FlashInfer TRT-LLM. A logged vLLM scheduler page was 128 tokens; the backend re-views native KV in `gcd(block_stride_rows, block_size, 64)`-row kernel pages. | `get_dsa_module_spec_for_backend` binds absorbed DSA. The published launcher does not override `dsa_kernel_backend`; MCore resolves the GLM DSA default to `none`. `_run_sparse_attention` calls `_unfused_absorbed_dsa_fn` and value-up. The unfused path computes masked attention in PyTorch with autograd. Confirm effective config in each job, especially when overriding the launcher. |
 
-The IsoExec KDA fusion implementation exists in `engine.fuse_decode_operands`. The audited model build leaves `KdaShard.w_in` unset, so `engine.forward` executes the separate path. Prior isolated GPU tests at H64/H32/H16 cover output bits, record bytes, conv windows, null slots, chunk closes and graph replay. The production checkpoint's held-weight refresh, live captured addresses and H8 geometry need their own evidence before any model integration. The selector's score-ordered table is observable. Suppressing scoring for a consumer of that table could change its order, even if every causal token is present. [KDA schedule and checks](../isoexec/ops/kda/glm_sm100/README.md) · [Selector, attention schedule and checks](../isoexec/ops/attention/glm_kpool_sm100/README.md) · [Generated deployment manifest](glm53-flash-schedule-audit.json)
+At the initial revision, `engine.fuse_decode_operands` existed but the model build left `KdaShard.w_in` unset, so `engine.forward` executed the separate path. Its isolated GPU tests at H64/H32/H16 covered output bits, record bytes, conv windows, null slots, chunk closes and graph replay. The subsequent packed serving path qualified the real checkpoint's weight refresh, live captured addresses and H8 geometry. The selector's score-ordered table is observable. Suppressing scoring for a consumer of that table could change its order, even if every causal token is present. [KDA schedule and checks](../isoexec/ops/kda/glm_sm100/README.md) · [Selector, attention schedule and checks](../isoexec/ops/attention/glm_kpool_sm100/README.md) · [Generated deployment manifest](glm53-flash-schedule-audit.json)
 
 ## Isolated timing evidence
 
@@ -250,6 +252,96 @@ The prefill convolution reads the packed projection rows with their actual token
 | TP8 H8, 8 × 512 | 343.90 / 234.91 | 342.65 / 235.36 |
 
 Times sum active CUDA kernels through the local output projection on the official BF16 weights. Each column uses its own warmed, clean stock FlashKDA control. The two experiments independently passed the 64-request four-layer GSM8K scheduler, cold/warm/reset APC and trainer oracle with the same 2048-token and chosen FP32-logprob hash. The convolution tests compare pitched and contiguous BF16/FP32 activations and carried state with FP32 weights, including empty sequences and short halos. The slot tests compare mixed fresh, live and overwritten slots against the explicit sentinel representation. Use the official layer and scheduler commands above. [Raw profiles, commands and cache checks](glm53-flash-bf16-attention-native.jsonl)
+
+### Reuse of the V4.1 output-projection tree in BF16 KDA
+
+The official GLM output matrix maps 8192 channels to 4096. The fixed partition corresponds to eight 1024-channel leaves. On TP4 one rank computes two FP32 leaf roots and adds them in the declared order. On TP8 one rank publishes a single FP32 root. The KDA serving path can use the same SM100 TCGEN05 GEMM and on-chip FP32 tree already implemented for the V4.1 output projection. The original evaluator materializes each FP32 leaf and folds it in a second launch. The new evaluator keeps the same leaf chains and additions in the GEMM epilogue. Both stop before transport of the local root. [Shared implementation](../isoexec/ops/mm/deepgemm_sm100/segtree.py)
+
+| Rows in one rank-local layer-0 projection | TP4 H16, original / on-chip µs | TP8 H8, original / on-chip µs |
+| ---: | ---: | ---: |
+| 64 | 10.37 / 8.38 | 10.37 / 6.40 |
+| 128 | 10.50 / 8.45 | 10.37 / 6.45 |
+| 1024 | 35.84 / 18.94 | 27.14 / 12.81 |
+| 4096 | 121.86 / 55.81 | 95.23 / 31.25 |
+
+Each cell is the median of nine clean CUDA-graph rounds using the actual BF16 layer-0 weights and seeded activations. For each geometry two inputs changed between graph replays, including large components and signed zeros. Every component agreed against the independent leaf-then-fold control. At 4096 rows each implementation checked 33,554,432 FP32 outputs. A single-round H16 two-row smoke measured 9.03 / 10.46 µs over one round. For one or two local leaves the serving path selects the on-chip evaluator at 64 or more rows. At four or eight leaves it selects it at 256 or more rows. The measured TP2 H32 original/on-chip crossover was 12.48/14.58 µs at 128 rows and 18.68/14.59 µs at 256. With the full TP1 H64 tree those values were 18.68/20.61 and 30.85/20.74 µs. [Raw rounds and per-implementation checks](glm53-flash-bf16-attention-native.jsonl)
+
+Run from the IsoExec checkout on one allocated B200. Use the pinned environment, official BF16 checkpoint, first-four-layer slice and prepared GSM8K inputs in the scheduler commands below. The stock arm uses the same vLLM unquantized linear binding as the official KDA layer. It returns BF16 locally, while IsoExec publishes FP32 for the inter-rank reduction at TP4 and TP8. The comparison rounds the local IsoExec result to BF16 only for the cross-provider check.
+
+```bash
+for h in 16 8; do
+  for m in 64 128 1024 4096; do
+    "$PY" scripts/bench_glm_flash_bf16_attention_kda_roots.py --checkpoint "$BF16_MODEL" --heads "$h" --rows "$m" --rounds 9
+  done
+done
+```
+
+
+### Direct stock O GEMM on the released TP4 and TP8 weights
+
+Each cell below times the original and on-chip IsoExec evaluators and vLLM's native GEMM within a single process in serving inference mode. The native binding is `default_unquantized_gemm`, which calls `torch.nn.functional.linear`. Both IsoExec arms return the prescribed rank-local FP32 subtree. Native returns BF16 and applies its own reduction schedule. For each implementation the benchmark captured the official layer-0 projection, replayed two changed activation images, updated and restored the checkpoint weights behind the captured address, then measured the CUDA graphs in rotating order. The measurements give microseconds for original IsoExec / on-chip IsoExec / native. [Raw graph intervals, FP32 tree and live weight-refresh checks](glm53-flash-bf16-attention-native.jsonl)
+
+| Projected rows | TP4 H16 | TP8 H8 |
+| ---: | ---: | ---: |
+| 64 | 10.37 / 8.32 / 6.40 | 10.37 / 6.40 / 6.24 |
+| 4096 | 122.88 / 56.32 / 48.13 | 94.72 / 31.24 / 27.14 |
+
+With the full official layer-0 weight at 64 rows, the independent control computed all eight FP32 leaves. It verified all 524,288 rank-local FP32 outputs at TP2, 1,048,576 at TP4 and 2,097,152 at TP8. Reassembling ranks in logical order reproduced all 262,144 BF16 full-root outputs at each degree. The test negated a 128-column slice of the loaded O weight, refreshed the shard at the held CUDA-graph address, verified the changed image, restored the weight and checked all original bits again. vLLM's locally BF16 `default_unquantized_gemm` reached relative L2 errors 0.000288 and 0.000253 against the scheduled output with two independent changed inputs. Seven CUDA regression checks cover the dispatch thresholds, tree and training backward. [Raw controls](glm53-flash-bf16-attention-native.jsonl)
+
+Using the shipping crossover in the full rank-local KDA layer under `torch.no_grad()`, eight 512-token prefills gave the following sums of active CUDA kernel durations. This harness disabled gradients. The vendored GEMM additionally enables early weight reads under the production engine’s `torch.inference_mode()`. The baseline and candidate used identical actual layer-0 weights and seeded inputs. Each paired stock run called vLLM's real FlashKDA backend and CUDA RMSNorm. H16 ran on physical GPU 5 for both variants and H8 on GPU 3. All four CUPTI comparisons were uncontended. Each arm ends at the local O projection, with the IsoExec root in FP32 and the stock local output in BF16. [Layer profiles and checks](glm53-flash-bf16-attention-native.jsonl)
+
+| Local rank | Original IsoExec / paired stock µs | On-chip IsoExec / paired stock µs | On-chip IsoExec / stock |
+| --- | ---: | ---: | ---: |
+| TP4 H16 | 558.30 / 402.75 | 484.96 / 404.26 | 1.200× |
+| TP8 H8 | 342.24 / 234.78 | 269.95 / 234.50 | 1.151× |
+
+The O change reduced whole rank-local kernel time by 13.1% at H16 and 21.1% at H8. At H16, chunk-local KDA math, the packed input projection, O projection and carry-state kernel took 151.07, 140.19, 56.54 and 53.28 µs. At H8 they took 84.13, 79.26, 29.28 and 27.07 µs. The candidate's output and carry-state relative L2 errors against native were 0.00630 and 0.00551 at H16, and 0.00613 and 0.00549 at H8. The stock convolution-state relative L2 error was zero at both geometries. Cross-rank reduction, model rollout and training-step latency are outside this measured region. [CUPTI kernel breakdown and exact commands](glm53-flash-bf16-attention-native.jsonl)
+
+### Official KDA layer under serving inference mode
+
+The live engine uses PyTorch inference mode, which enables early reads of stable weights in the vendored DeepGEMM PDL path. This rerun explicitly enables the same mode for both IsoExec and stock vLLM. Each arm uses the released rank-local layer-0 weights, BF16 packed inputs and the original or on-chip O evaluation. Each cell pairs stock and IsoExec on the same physical B200. A prefill measures the sum of active CUDA kernel times in one uncontended warmed CUPTI call per arm. A decode measures the median of uncontended matched CUDA Graph intervals across all 64 chunk positions, with two requests per position. The FP32 IsoExec rank-local result and BF16 stock result stop before TP transport. [Per-provider breakdowns, occupancy masks, rows and raw commands](glm53-flash-bf16-attention-native.jsonl)
+
+| Local shape | Original IsoExec / paired stock µs | On-chip IsoExec / paired stock µs | On-chip / stock |
+| --- | ---: | ---: | ---: |
+| TP4 H16, B8 × 512-token prefill | 560.70 / 404.64 | 487.52 / 405.15 | 1.203× |
+| TP8 H8, B8 × 512-token prefill | 343.14 / 235.33 | 271.55 / 235.23 | 1.154× |
+
+For numerical agreement against stock vLLM in inference mode, the on-chip prefill's output/state relative L2 errors were 0.00630/0.00551 at H16 and 0.00613/0.00549 at H8. The convolution-state relative L2 error was zero in both cases. For exact policy agreement within IsoExec, the official-weight O tests compare every output bit to independently materialized ascending FP32 leaves followed by the declared adjacent-pair tree. Each 4096-row cell checked 33,554,432 FP32 outputs across two activation images. Full-weight reassembly separately validated the final BF16 outputs from all TP2/4/8 rank subtrees. [Native numerical and independent scheduled-tree receipts](glm53-flash-bf16-attention-native.jsonl)
+
+The four-layer official BF16 scheduler test at TP1 ran 64 unique GSM8K prompts and generated 2048 tokens. The combined hash of generated IDs and FP32 chosen logprobs was `fa7d2c65094ef2d5b11f15f40495859bc1afa75c631450a99e4b846cda8a6bc1`. Of 399 KDA O projections, exactly 12 had 256 rows and used the eight-leaf on-chip path. The other 387 used the original evaluator, including all 21 captures. The trace also records 354 packed KDA prefill calls, 42 fused decode calls, real piecewise replay, cold/warm/reset prefix cache and agreement with the independent teacher-forced trainer. [Scheduler receipt](glm53-flash-bf16-attention-native.jsonl)
+
+```bash
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_roots.py --checkpoint "$BF16_MODEL" --heads 64 --rows 64 --rounds 3 --verify-tp-reassembly
+for h in 16 8; do
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$BF16_MODEL" --heads "$h" --phase prefill --batch 8 --tokens 512 --rounds 9 --profile
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$BF16_MODEL" --heads "$h" --phase decode --batch 128 --rounds 9 --profile --graph
+done
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$inputs" --requests 64 --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --expect-kda-roots
+```
+
+Starting from the 128 unique GSM8K prompts in the at-scale concurrency check, the original and shipping branches each generated 4096 tokens. Both reached 128 simultaneous requests. The input cache was cold and each GSM wave used a 1024-token batching budget, with separate 1091-token priming to force chunked prefill across a scheduler step. With the shipping threshold, 75 of 339 O calls selected on-chip evaluation at 256–1024 rows. All 24 captured projections were below the TP1 crossover. Cold, warmed prefix reuse, prefix reset and the trainer oracle passed in both arms. Both produced the same combined token and FP32-logprob hash `99efe8f3c26c7fbfc2349518467d231c11fb88dabdb639b9351f76a0c91b485c`. These single-wave diagnostic processes also ran different root counters; their raw elapsed times (3.103 seconds on GPU 3 and 0.595 seconds on GPU 4) should be read as functional test diagnostics. [Both scheduler receipts](glm53-flash-bf16-attention-native.jsonl)
+
+The public SkyRL GSM8K preparation used dataset revision `740312add88f781978c0658806c59bc2815b9866`. The resulting train parquet SHA-256 was `5d9cf2a5d7af534851296c6a480fd2e2bb48c5fbe2481a147f656baf34132c80`. The frozen first 128 unique prompts spanned 51–190 tokens and had input SHA-256 `67f79d8f9ec5ceb9cb665f39d815acf278970afd55a1fb268bef5496e6d79407`. The default 100-prompt artifact retains SHA-256 `616e23ae58e65221691d648e6fc38ae6c066fb2dfd17603beb18dff87725a275`. [Dataset preparation and runtime setup](glm53-flash-bf16-four-node.md)
+
+```bash
+"$PY" examples/bench_glm53_bf16_rollout.py prepare --checkpoint "$BF16_MODEL" --parquet "$DATA_DIR/train.parquet" --output "$RUN_ROOT/gsm128.json" --count 128
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --expect-kda-roots
+```
+
+### Equal-instrumentation GSM8K O projection comparison
+
+The four-layer official BF16 checkpoint ran 128 unique public GSM8K prompts per wave with the prefix cache reset, 1024 query tokens per step and 32 generated tokens per request. A single warmed TP1 vLLM engine, a single physical B200 and one common dispatch hook served both evaluators. The reference was the exact preceding KDA O function loaded from its verified checkout. Timed regions cover request submission, generation and collection of the 4096 tokens and selected FP32 logprobs. Two initial waves warmed the providers. Eight measured waves followed in AB/BA order. Each wave checked the same output hash, admitted per-request token counts, qualifying O launch sizes and zero cached GSM prompt tokens. Each measured interval checked the GPU process list before and after generation. [Wave times, launch schedule, output and source hashes](glm53-flash-bf16-attention-native.jsonl)
+
+| Source and B200 | Old / new median ms | Old / new mean ms | Median new / old | Four adjacent new / old ratios |
+| --- | ---: | ---: | ---: | --- |
+| O release, GPU 5 | 486.10 / 491.29 | 483.92 / 489.61 | 1.011× | 1.026×, 0.970×, 1.043×, 1.010× |
+
+In the O-release test, all ten waves used 60 qualifying O projections and had scheduler/launch-shape hash `59dae8e42d1b5d79d79d1bbfef41026eae3bff24a2b80aafb5d506b7ccab171f`. The large slowdown seen in an unmatched single wave did not recur. This diagnostic measures the change of O implementation in the four-layer IsoExec engine. The full-checkpoint stock-vs-IsoExec rollout and SkyRL training steps measure their own workloads.
+
+```bash
+git worktree add --detach "$RUN_ROOT/kda-o-control" 4c60e075
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --gsm-waves 10 --ablate-kda-root --o-control-tree "$RUN_ROOT/kda-o-control"
+```
 
 ## Matched B200 serving stages and trainer selection
 

@@ -48,7 +48,7 @@ def micro():
 
 
 def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None,
-        kda_prefill=None, persistent_moe=False):
+        kda_prefill=None, persistent_moe=False, kda_roots=False, max_batched_tokens=256):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -144,6 +144,28 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             return expert_forward(bank, x)
         BoundExperts.__call__ = trace_experts
 
+    root_calls, projection_calls = [], []
+    if kda_roots:
+        from contextvars import ContextVar
+        from isoexec.ops.kda.glm_sm100 import engine as kda_engine
+        from isoexec.ops.mm.deepgemm_sm100 import segtree
+
+        inside_kda = ContextVar("inside_kda_o", default=False)
+        original_o, onchip = kda_engine.o_proj_leaves, segtree.leaf_linear
+        def scoped_o(x, weight, leaves, root_fp32):
+            projection_calls.append((x.shape[0], leaves, torch.cuda.is_current_stream_capturing()))
+            previous = inside_kda.set(True)
+            try:
+                return original_o(x, weight, leaves, root_fp32)
+            finally:
+                inside_kda.reset(previous)
+        def trace_root(x, w, leaves, **kwargs):
+            if inside_kda.get():
+                root_calls.append((x.shape[0], leaves, str(kwargs["out_dtype"]), torch.cuda.is_current_stream_capturing()))
+            return onchip(x, w, leaves, **kwargs)
+        kda_engine.o_proj_leaves = scoped_o
+        segtree.leaf_linear = trace_root
+
     prefill_calls = []
     if kda_prefill:
         from isoexec.ops.gdn.conv_sm100 import ops as conv_ops
@@ -160,8 +182,8 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
     kw = dict(
         max_model_len=2048,
         max_num_seqs=requests,
-        max_num_batched_tokens=256,
-        kv_cache_memory_bytes=(12 if requests > 16 else 2) * 2**30,
+        max_num_batched_tokens=max_batched_tokens,
+        kv_cache_memory_bytes=(24 if requests > 64 else 12 if requests > 16 else 2) * 2**30,
         enable_prefix_caching=True,
         seed=42,
         gpu_memory_utilization=0.8,
@@ -185,7 +207,7 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
     g = torch.Generator().manual_seed(41)
     tokens = lambda n: torch.randint(32, 150000, (n,), generator=g).tolist()
     shared = tokens(192)
-    priming = shared + tokens(131)
+    priming = shared + tokens(max(131, max_batched_tokens + 67 - len(shared)))
     prompts = [shared + tokens(61), shared + tokens(129)]
     params = SamplingParams(temperature=0, max_tokens=9, ignore_eos=True, logprobs=1)
 
@@ -227,7 +249,7 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
     )
     if member_mode:
         # The cold priming prompt alone exceeds the token budget. Observe its scheduling frames.
-        assert any(max(frame, default=0) == 256 for frame in scheduler_frames), scheduler_frames
+        assert any(max(frame, default=0) == max_batched_tokens for frame in scheduler_frames), scheduler_frames
     print("GLM_RESULTS", json.dumps(dict(warm=warm, cold=cold, again=again)), flush=True)
     if gsm_inputs:
         import hashlib
@@ -237,18 +259,19 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         assert len(math_prompts) == requests
         start_frame = len(scheduler_frames)
         assert llm.reset_prefix_cache()
-        # Long enough for the token-budgeted prefills to admit the full 64-request decode batch.
+        # The decode lifetime allows the scheduler to accumulate requests as it admits token-budgeted prefills.
         gsm_params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=1)
         from time import perf_counter
         begun = perf_counter()
         gsm, gsm_hits = generate(math_prompts, gsm_params)
         elapsed = perf_counter() - begun
         gframes = scheduler_frames[start_frame:]
-        assert max(map(len, gframes)) >= min(32, requests), gframes
+        max_requests = max(map(len, gframes))
+        assert max_requests >= (requests if requests > 64 else min(32, requests)), gframes
         print("GLM_GSM8K", json.dumps(dict(requests=len(gsm), generated=sum(len(ids) for ids, _ in gsm),
               input_sha256=hashlib.sha256(Path(gsm_inputs).read_bytes()).hexdigest(),
               output_sha256=hashlib.sha256(json.dumps(gsm).encode()).hexdigest(),
-              max_scheduled_requests=max(map(len, gframes)), cached=gsm_hits, seconds=elapsed)), flush=True)
+              max_scheduled_requests=max_requests, max_batched_tokens=max_batched_tokens, cached=gsm_hits, seconds=elapsed)), flush=True)
     if member_mode:
         seen = {name for name, *_ in member_calls}
         assert seen == {member_mode}, (seen, member_mode, member_calls)
@@ -257,6 +280,16 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
               capture=sum(cap for *_,cap in member_calls),
               page_tables=sorted({w for _,_,w,_ in member_calls}),
               max_rows=max(n for _,n,_,_ in member_calls))), flush=True)
+    if kda_roots:
+        from collections import Counter
+        assert projection_calls and all(leaves == 8 for _, leaves, _ in projection_calls)
+        expected = Counter((n, cap) for n, _, cap in projection_calls if n >= 256)
+        assert expected and Counter((n, cap) for n, _, _, cap in root_calls) == expected
+        assert all(leaves == 8 and dtype == "torch.bfloat16" for _, leaves, dtype, _ in root_calls)
+        assert any(cap for _, _, cap in projection_calls) and any(not cap for _, _, cap in projection_calls)
+        print("GLM_KDA_ROOTS", json.dumps(dict(calls=len(root_calls), captures=sum(cap for _, _, _, cap in root_calls),
+              rows=sorted({n for n, _, _, _ in root_calls}), all_calls=len(projection_calls),
+              all_captures=sum(cap for _, _, cap in projection_calls))), flush=True)
     if kda_prefill:
         assert {mode for mode, _, _ in prefill_calls} == {kda_prefill}, prefill_calls
         assert max(rows for _, rows, _ in prefill_calls) >= 128

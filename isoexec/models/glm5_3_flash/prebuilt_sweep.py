@@ -28,7 +28,8 @@ Shapes per placement (tp, ep), from ``layers.py`` / ``attention.py`` / ``seams.p
     MoE            the grouped expert program per HELD expert count + 1 (the shared expert): every count
                    ``ep.contiguous_map`` gives a rank at the side's EP (288 over 4: 73; over 8: 37; over 64: 6 and 5;
                    EP 1: 289), its combine, and on the trainer its backward
-    KDA            none: its projections are ``mm_sm100/general`` (an ahead-of-time extension of the store)
+    KDA            BF16 O uses a shared DeepGEMM leaf tree at and above its per-rank crossover. One signature
+                   per local width, leaf count, root dtype and engine/trainer launch mode; other projections are AOT.
 
 How a DeepGEMM kernel depends on M (``ops/_vendor/deep_gemm/csrc/jit_kernels``; this is what makes the sweep complete
 and not a sample). The JIT key is the generated source: the layout the heuristic picks and the compiled dims.
@@ -72,7 +73,7 @@ from . import config as gcfg
 
 RECORD = "glm53_sweep.json"
 GRID = 16                                    #: the layout of a plain GEMM is a function of ceil(M / GRID)
-M_DEPENDENT = ("glm_fp8_proj", "gemm")
+M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf")
 _DTYPE = {True: "float32", False: "bfloat16"}
 
 
@@ -113,6 +114,16 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
             k = k_whole // shards
             add({"kind": "glm_fp8_proj", "n": n, "k": k, "segments": schedule.local_segments(n, k, shards),
                  "dtype": _DTYPE[root], "inference": inference}, rows)
+
+        if gcfg.LAYER_KDA in kinds:
+            from isoexec.ops.kda.glm_sm100 import engine as kda
+            from isoexec.ops.mm.deepgemm_sm100 import segtree
+            if tp in kda.TP_DEGREES:
+                leaves = kda.TP_LEAVES // tp
+                width = geom.linear_num_heads * geom.linear_head_dim // tp
+                if rows >= kda.o_onchip_min_rows(leaves) and segtree.serves(hidden, width, leaves):
+                    add({"kind": "seg_leaf", "n": hidden, "k": width, "leaves": leaves,
+                         "out_dtype": _DTYPE[tp > 1], "inference": inference}, rows)
 
         if gcfg.LAYER_SPARSE in kinds:
             proj("self_attn.q_a_proj", geom.q_lora_rank, hidden)
@@ -191,10 +202,16 @@ def covered(m: int) -> int:
 
 
 def grid(row: dict, m: int) -> list:
-    """The row counts launched for ``row`` so that every M in [1, covered(m)] is compiled."""
+    """Launch one representative for every row class this provider can actually serve up to covered(m)."""
     if row["kind"] not in M_DEPENDENT:
         return [1]
-    return list(range(GRID, covered(m) + 1, GRID))
+    first = GRID
+    if row["kind"] == "seg_leaf":
+        from isoexec.ops.kda.glm_sm100.engine import o_onchip_min_rows
+        first = o_onchip_min_rows(row["leaves"])
+        if m < first:
+            return []
+    return list(range(first, covered(m) + 1, GRID))
 
 
 @lru_cache(maxsize=1)
@@ -205,10 +222,14 @@ def build_identity() -> dict:
     from isoexec.ops._vendor.deep_gemm._extension import source_digest
     from isoexec.ops import prebuilt
 
+    from isoexec.ops.mm.deepgemm_sm100 import ops as dg_ops, segtree
+
     ops = Path(prebuilt.__file__).parent
     wrappers = ("mm/deepgemm_sm100/bf16.py", "mm/deepgemm_sm100/jit_warm.py",
+                "mm/deepgemm_sm100/ops.py", "mm/deepgemm_sm100/segtree.py", "kda/glm_sm100/engine.py",
                 "mm/glm_fp8_sm100/ue8m0.py", "moe/glm_checkpoint_sm100/ue8m0.py")
     return {"deepgemm": source_digest(), "toolchain": prebuilt.toolchain(), "triton": version("triton"),
+            "deepgemm_launch": {"pdl": dg_ops.PDL, "early": dg_ops.EARLY, "leaf_register_partials": segtree.LEAF_REGS},
             "wrappers": {name: hashlib.sha256((ops / name).read_bytes()).hexdigest() for name in wrappers}}
 
 

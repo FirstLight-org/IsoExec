@@ -110,7 +110,7 @@ def native_layer(model, batch, max_tokens):
     return native, gemm.__name__
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def main():
     from vllm.forward_context import override_forward_context
 
@@ -216,6 +216,7 @@ def main():
                 phase=a.phase,
                 prompt_lengths=lengths,
                 scope="stock vLLM/explicit CUDA RMSNorm through local BF16 O vs IsoExec FP32 subtree",
+                inference_mode=torch.is_inference_mode_enabled(),
                 isoexec_operands="fused decode" if shard.w_in is not None else "explicit",
                 native_linear=gemm,
                 prefill_backend=native.kda_prefill_backend,
