@@ -23,8 +23,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     if args.ablate_kda_root != (args.o_control_tree is not None):
         p.error("within-engine O A/B requires both --ablate-kda-root and --o-control-tree")
-    if args.ablate_kda_root and (args.gsm_waves < 6 or args.expect_kda_roots or args.gsm_inputs is None):
-        p.error("alternating O requires inputs and at least six waves, with independent scheduler root tracing disabled")
+    if args.ablate_kda_root and (args.gsm_waves < 6 or args.gsm_inputs is None):
+        p.error("alternating O requires inputs and at least six waves")
     if args.gsm_waves < 1:
         p.error("gsm-waves must be positive")
     if args.requests < 2 or args.requests > 128:

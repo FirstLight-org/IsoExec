@@ -304,6 +304,28 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
 
         # The decode lifetime allows the scheduler to accumulate requests as it admits token-budgeted prefills.
         gsm_params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=1)
+        # The exact production engine qualifies its bound operators on a full B128 wave.
+        # Evidence-only wrappers are removed from both timed arms to preserve equal instrumentation.
+        qualified_hash = None
+        if ablate_kda_root and (kda_roots or persistent_moe):
+            assert llm.reset_prefix_cache()
+            start_frame = len(scheduler_frames)
+            start_expert, start_roots = len(expert_calls), len(root_calls)
+            qualified, hits = generate(math_prompts, gsm_params)
+            torch.cuda.synchronize()
+            qualified_hash = hashlib.sha256(json.dumps(qualified).encode()).hexdigest()
+            assert not any(hits) and max(map(len, scheduler_frames[start_frame:])) == requests
+            if kda_roots:
+                assert len(root_calls) > start_roots
+                # paired_o looks up production_o at call time.
+                production_o = original_o
+                segtree.leaf_linear = onchip
+            if persistent_moe:
+                assert len(expert_calls) > start_expert
+                BoundExperts.__call__ = expert_forward
+            print("GLM_QUALIFIED_BINDINGS", json.dumps(dict(requests=requests, generated=sum(len(ids) for ids, _ in qualified),
+                  output_sha256=qualified_hash, o_onchip_calls=len(root_calls)-start_roots,
+                  persistent_moe_calls=len(expert_calls)-start_expert, runtime_source=kda_engine.__file__)), flush=True)
         wave_times, clean_waves, wave_modes, qualifying_counts = [], [], [], []
         seen_hash, seen_schedule = None, None
         # Warm both providers, then alternate AB/BA to balance first/second effects.
@@ -332,6 +354,7 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             max_requests = max(map(len, gframes))
             assert max_requests >= (requests if requests > 64 else min(32, requests)), gframes
             output_hash = hashlib.sha256(json.dumps(gsm).encode()).hexdigest()
+            assert qualified_hash is None or output_hash == qualified_hash
             assert seen_hash is None or output_hash == seen_hash
             seen_hash = output_hash
             if ablate_kda_root:
@@ -341,7 +364,7 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
               output_sha256=seen_hash, max_scheduled_requests=max_requests, max_batched_tokens=max_batched_tokens,
               cached=gsm_hits, seconds=wave_times[-1], wave_times=wave_times, clean_waves=clean_waves, wave_modes=wave_modes,
               qualifying_counts=qualifying_counts, schedule_sha256=seen_schedule,
-              control_source_sha256=control_source_hash)), flush=True)
+              control_source_sha256=control_source_hash, qualified_output_sha256=qualified_hash)), flush=True)
         if ablate_kda_root:
             kda_engine.o_proj_leaves = production_o
     if member_mode:
