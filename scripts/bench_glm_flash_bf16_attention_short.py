@@ -133,7 +133,7 @@ def real_layer(checkpoint, heads):
 
 
 @torch.no_grad()
-def verify_layer(checkpoint, heads, rounds):
+def verify_layer(checkpoint, heads, rounds, batch, tokens, context):
     layer, index = real_layer(checkpoint, heads)
     # Prefix creation on req 0, reuse by req 1, append to distinct writable pages, then decode.
     table = torch.tensor([[3, 2], [3, 1]], dtype=torch.int32, device="cuda")
@@ -174,8 +174,24 @@ def verify_layer(checkpoint, heads, rounds):
     long_calls = calls(req, pos, x, done, wide)
     outputs += same(long_calls["scored"](), long_calls["bounded"]())
     cache_elements += compare_cache()
+    small_timing = paired_times(fns, rounds)
+    # Real checkpoint projections on the benchmark request geometry. Seed immutable prefix caches
+    # identically, then append this call's actual K/gate/latent and completed pools.
+    long_table = torch.randperm(batch * 32, device="cuda").int().view(batch, 32)
+    caches = [layer.allocate(batch * 32), layer.allocate(batch * 32)]
+    for key in vars(caches[0]):
+        source = getattr(caches[0], key)
+        source.normal_()
+        getattr(caches[1], key).copy_(source)
+    req = torch.arange(batch, device="cuda").repeat_interleave(tokens)
+    pos = torch.arange(context - tokens, context, device="cuda").repeat(batch)
+    x = rand(len(req), layer.g.hidden)
+    done = torch.full((batch,), (context - tokens) // 4, device="cuda", dtype=torch.int32)
+    large = calls(req, pos, x, done, long_table)
+    outputs += same(large["scored"](), large["bounded"]())
+    cache_elements += compare_cache()
     return dict(layer=index, heads=heads, equal_output_elements=outputs, equal_cache_elements=cache_elements,
-                graph_changed_operands=5, shared_prefix_tokens=64, timing_B2_C71=paired_times(fns, rounds))
+                graph_changed_operands=5, shared_prefix_tokens=64, timing_B2_C71=small_timing, timing_requested_layer=paired_times(large, rounds))
 
 
 def main():
@@ -195,7 +211,7 @@ def main():
     if args.check:
         report["member_elements"] = check_members()
     if args.checkpoint:
-        report["official_layer"] = verify_layer(args.checkpoint, args.heads, args.rounds)
+        report["official_layer"] = verify_layer(args.checkpoint, args.heads, args.rounds, args.batch, args.tokens, args.context)
     report["selector_graph_replays"] = time_members(args.batch, args.tokens, args.context, args.rounds)
     print(json.dumps(report), flush=True)
 
