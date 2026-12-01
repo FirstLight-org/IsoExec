@@ -2,7 +2,23 @@
 
 The serving measurements use weights from the official 45-layer BF16 release. Tests that load layers 0–3 exercise the distinct tensor geometries with their released parameters. The model contains 34 KDA and 11 sparse attention blocks. Three feed-forward blocks are dense and 42 route to experts. The four-GPU throughput benchmark loads every layer.
 
-## Serving forward operators
+## Current serving and training evidence
+
+The B200 serving-mode comparisons below ran the released layer 3 weights in `torch.inference_mode()`, using two sets of actual GSM8K prompt activations and a 4,096-token engine budget. The single-GPU rows include routing, shared and routed experts, and the policy combine. Both inputs matched the independent schedule output byte for byte. Times are CUDA graph medians over nine clean paired rounds.
+
+| Input rows | Integrated router and MegaMoE µs | Shared-router candidate and MegaMoE µs | Stock TRT-LLM µs |
+| ---: | ---: | ---: | ---: |
+| 1 | 116.24 | 111.31 | 83.01 |
+| 8 | 397.00 | 395.29 | 357.86 |
+| 128 | 1,757.73 | 1,756.56 | 1,670.70 |
+
+The independent measurement of the ordinary integrated path at 128 rows was 1,758.61 versus 1,671.22 µs, a ratio of 1.0523. In a separate three-replay Nsight Systems trace at one row, the experimental shared router took 11.46 µs, packing took 1.60 µs and the persistent MoE kernel took 93.89 µs. The original router took 15.17 µs. Kernel-node measurements use the captured graph and the profiler's own run. [Per-round timings, provider identities, numerical checks and graph-node events](glm53-flash-bf16-persistent-moe.jsonl)
+
+At 128 decode requests, the official TP4-shaped KDA layer took 117.42 versus 84.93 µs on one B200. The two IsoExec kernels for the recurrent row and state update took 41.25 and 33.44 µs in a separate profiler run. The stock fused recurrence took 46.69 µs. The 45-layer model uses KDA 34 times. Physical full-model throughput requires a separate measurement. [KDA layer and production serving observations](glm53-flash-bf16-attention.md)
+
+The trainer's absorbed sparse-attention backward at 512 tokens took 3,116.48 versus 1,421.22 µs. Its forward saved 1,467 µs per sparse layer in the same shape study. The model has 11 sparse layers. The word-level gradient checks, optimizer and distributed measurements have distinct scopes. [Per-kernel costs, architectural call counts and coverage](glm53-flash-bf16-kernel-cost.md) · [Four-node launch and qualification](glm53-flash-bf16-four-node.md)
+
+## Earlier isolated serving comparisons
 
 | Operator and shape | IsoExec | Stock native | Time ratio | Scope |
 | --- | ---: | ---: | ---: | --- |
