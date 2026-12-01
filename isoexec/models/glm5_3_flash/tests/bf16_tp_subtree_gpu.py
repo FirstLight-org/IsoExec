@@ -24,7 +24,7 @@ def main():
             # Replicated base, rank-dependent magnitude and sign expose changes in tree shape at TP4+.
             x = torch.randn(m, n, generator=g, device=device) * (1.0, 2**-20, -1.0, -(2**-20))[tp.rank % 4]
             x[:, :2] = -0.0
-            x[:, 2] = (2.0**24, 1.0, -(2.0**24), 1.0)[tp.rank % 4]
+            x[:, 2] = (2.0**30, 1.0, -(2.0**30), 1.0)[tp.rank % 4]
             if n > 8:
                 x[:, 3:7] = torch.tensor([1, -2147483647, 0x7f800001, 0x7fc00001],
                                          device=device, dtype=torch.int32).view(torch.float32)
