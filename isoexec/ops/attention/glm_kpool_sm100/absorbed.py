@@ -167,10 +167,10 @@ class _AbsAttnFp8(torch.autograd.Function):
 
 def glm_abs_attention(q, latent, weight, lists, *, fp8=False, max_members=None, causal_sequence_length=None):
     """Differentiable ABS rows (the trainer): ``q`` [R, H, 256], ``latent`` bf16 [S, 512], ``lists`` int32 [R, KCAP];
-    ``fp8=True``: the latent through the V4.1 fp8 cache, as an fp8 engine stores it."""
-    if causal_sequence_length is not None:
-        if causal_sequence_length <= 0 or q.shape[0] % causal_sequence_length:
-            raise ValueError("causal_sequence_length requires complete equal-length sequences in query order")
+    ``fp8=True`` applies the V4.1 FP8 cache conversion. ``causal_sequence_length`` declares complete sequences in
+    position order, with at most position + 1 valid slots for each query. Arbitrary list callers omit it."""
+    if causal_sequence_length is not None and (causal_sequence_length <= 0 or q.shape[0] % causal_sequence_length):
+        raise ValueError("causal_sequence_length requires complete equal-length sequences in query order")
     return (_AbsAttnFp8 if fp8 else _AbsAttn).apply(q, latent, weight, lists, max_members, causal_sequence_length)
 
 

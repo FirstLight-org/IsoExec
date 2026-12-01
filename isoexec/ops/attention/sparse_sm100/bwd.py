@@ -49,12 +49,12 @@ def chunk_rows(h: int, K: int, dqk: int, budget_bytes: int = 3 << 30, *, gathere
 
 def _query_chunks(rows, max_slots, rows_per_chunk, sequence_length):
     """Yield ordered query spans and their host-known upper bound on selected key slots."""
+    if sequence_length is not None and (sequence_length <= 0 or rows % sequence_length):
+        raise ValueError("causal query rows must hold complete sequences of the supplied length")
     if sequence_length is None or sequence_length < 1024:
         for start in range(0, rows, rows_per_chunk):
             yield start, min(rows, start + rows_per_chunk), max_slots
         return
-    if rows % sequence_length:
-        raise ValueError("causal query rows must hold complete sequences of the supplied length")
     # Separate the early causal rows, whose trailing slots are known empty without reading device data.
     # Once the policy capacity is reached, the remaining rows can again use the full chunk budget.
     for base in range(0, rows, sequence_length):
@@ -78,8 +78,8 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
     if recompute_delta and topk_length is not None:
         raise ValueError("sink score-delta requires explicit trailing list pads")
     T, h, dqk = q.shape
-    K = lists.shape[-1]
-    lists = lists.reshape(T, K)
+    max_slots = lists.shape[-1]
+    lists = lists.reshape(T, max_slots)
     if lists.dtype != torch.int32:
         raise ValueError("lists: int32")
     ext = extension("bwd")
@@ -92,11 +92,11 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
         ext.delta(out, dO, delta)
     dq = torch.empty((T, h, dqk), dtype=torch.bfloat16, device=q.device)
     acc = torch.zeros((kv.shape[0], dqk), dtype=torch.float32, device=q.device)
-    gathered = h % 64 == 0 and dqk % 64 == 0 and K % 64 == 0 and lists.is_contiguous()
-    C = chunk or chunk_rows(h, K, dqk, gathered=gathered)
+    gathered = h % 64 == 0 and dqk % 64 == 0 and max_slots % 64 == 0 and lists.is_contiguous()
+    C = chunk or chunk_rows(h, max_slots, dqk, gathered=gathered)
     q = q.contiguous()
     kv = kv.contiguous()
-    for t0, t1, K in _query_chunks(T, K, C, causal_sequence_length):
+    for t0, t1, K in _query_chunks(T, max_slots, C, causal_sequence_length):
         c = t1 - t0
         ic = lists[t0:t1, :K]
         qc = q[t0:t1]

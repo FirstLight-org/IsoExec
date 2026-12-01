@@ -134,7 +134,7 @@ def test_bounded_trainer_keeps_output_and_all_gradients(fp8, heads, length):
 
 @pytest.mark.parametrize("batch,length,heads,fp8", [
     (1, 1024, 8, False), (1, 1536, 16, False), (2, 1025, 32, False),
-    (1, 1025, 64, False), (2, 1025, 8, True),
+    (1, 1025, 64, False), (2, 1025, 8, True), (1, 2113, 8, False),
 ])
 def test_causal_chunks_keep_all_vjp_words(batch, length, heads, fp8):
     c = make(batch, length, h=heads, seed=209, pads=[(7, 3)] * batch)
