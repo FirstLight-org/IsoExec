@@ -164,3 +164,21 @@ The mHC experimental multiple-atom pipeline at `3957aa2c` passed 17 B200 tests a
 Packing independent FP32 output columns into the same arithmetic instruction in the dense down-projection fold preserved every checked word of the original eight-leaf program. On one B200 the original, candidate and stock vLLM graph medians were 93.62, 77.97 and 70.01 µs at M1024, and 340.13, 295.56 and 263.55 µs at M4096. Those two candidate-to-native ratios are 1.114× and 1.121×. The check covers 12,582,912 and 50,331,648 words respectively across three inputs and weight refresh. Both measurements use full TP1 weight geometry. [Dense FC2 candidate receipts](glm53-flash-bf16-kernel-cost-extra.jsonl)
 
 At M128, packing the independent mHC merge channels into FP32 pairs gave 16.88, 19.97 and 5.24 µs for the pre+norm, post+pre+norm and post boundaries. Native took 10.73, 14.89 and 4.48 µs on the same B200. The candidate still exceeds 1.10× on each boundary. Fifty physical CUDA tests include both residual recipes and checked 262,144 merge output words against the original scalar implementation over all finite BF16 input bit patterns. [mHC timings and arithmetic checks](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
+## Sparse Q-A and KV-A projections through both output norms
+
+The official sparse layer maps one BF16 hidden row to a 1,536-wide query latent and a 512-wide KV latent. At the declared target of 128, each projection owns the same two FP32 K segments of 2,048. Their named matrices share adjacent rows in the engine's checkpoint allocation. One physical GEMM writes both outputs. If the two logical regions select different trees they run separately. The trainer retains the independent projection adjoints. The joint norm launch evaluates the declared Q and KV row programs independently and preserves each of the two BF16 rounding points. The normal weight-update path restores replaced named parameters into the addresses held by captured graphs.
+
+Each arm used the same checkpoint, inputs and physical B200. Native vLLM's fused linear and fused Q/KV RMS graphs were recorded before registering IsoExec's process-wide matrix operators. Each row contains nine uncontended, rotated CUDA-event intervals per arm, with 16 graph replays per interval. Five live input and weight changes and two replacement parameters per shape reproduced the separate scheduled BF16 results word for word.
+
+| Token rows | Separate IsoExec µs | Joined IsoExec µs | Native µs | Joined / native |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 22.84 | 12.65 | 10.59 | 1.194× |
+| 37 | 20.82 | 10.62 | 10.71 | 0.991× |
+| 95 | 20.71 | 12.49 | 11.62 | 1.075× |
+| 128 | 20.84 | 12.56 | 12.56 | 1.000× |
+| 259 | 21.83 | 16.72 | 14.68 | 1.139× |
+| 641 | 27.30 | 18.09 | 17.01 | 1.063× |
+| 1536 | 35.18 | 25.04 | 25.77 | 0.972× |
+
+At 259 rows the three independent runs of the joined implementation remained above 1.10×. The two small-row runs of the final tile variant also show run-to-run variation at M1. In a separate four-layer SkyRL service run, an independent teacher reproduced all 44 returned FP32 log probabilities for 13 requests. [Graph timings and live weight checks](glm53-flash-bf16-kernel-cost-extra.jsonl) · [Benchmark](../scripts/bench_sparse_input_pair.py)
