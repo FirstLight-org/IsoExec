@@ -306,6 +306,7 @@ The live engine uses PyTorch inference mode, which enables early reads of stable
 | TP4 H16, B8 × 512-token prefill | 560.70 / 404.64 | 487.52 / 405.15 | 1.203× |
 | TP8 H8, B8 × 512-token prefill | 343.14 / 235.33 | 271.55 / 235.23 | 1.154× |
 | TP4 H16, B128 decode | 122.09 / 85.41 | 117.42 / 84.93 | 1.383× |
+| TP8 H8, B128 decode | 87.63 / 53.36 | 84.57 / 53.29 | 1.587× |
 
 In the TP4 B128 decode, all nine matched graph intervals were uncontended. The separately profiled on-chip layer spent 41.25 µs in the recurrent row, 33.44 µs in state-record update, 24.96 µs in grouped input contractions and 14.62 µs in convolution. Stock spent 46.69 µs in its fused recurrent kernel. The full summed device times were 125.82 and 83.58 µs. Relative L2 against stock was 0.00491 for decode output and 0.00440 for reconstructed state, with equal convolution values. [Inference-mode source, per-kernel timings and all nine graph intervals](glm53-flash-bf16-attention-native.jsonl)
 
@@ -366,12 +367,54 @@ The KDA O dispatch checks the actual row count and the segment GEMM operands. It
 
 On one B200 the minimal one-head close/reopen test and the H16 and H8 cases checked each token, the whole record after every step, and the final FP32 state against whole-sequence training. Independent capacities of 23, 79 and 167 exercised randomly pausing and re-admitting requests, nonzero FP32 initial states, a nonzero sentinel for the protected null block, negative and zero padding slots, and changing cache positions within captured graphs. Each inactive slot's bytes stayed identical through its pause. [Gated commands, source hashes and results](glm53-flash-bf16-attention-native.jsonl)
 
-Each timing uses official layer-0 weights and stops after the local output projection, before TP communication. The first three numbers are median layer graph times from nine uncontended alternating timing intervals per provider, with eight replays per interval. Each alternative matched the released IsoExec output and cache bytes. The last column reports relative L2 from the IsoExec FP32 local output and reconstructed state to stock vLLM. The separate CUPTI run reports the original row + state, candidate recurrent kernel and stock fused recurrent kernel. A direct-state candidate retains the original row launch, so its candidate recurrent column covers the state kernel alone. [Raw timings, every context length, frozen-source hashes and CUPTI](glm53-flash-bf16-attention-native.jsonl)
+Each timing uses official layer-0 weights and stops after the local output projection, before TP communication. The first three numbers are median layer graph times from nine uncontended alternating timing intervals per provider, with eight replays per interval. Each alternative matched the released IsoExec output and cache bytes. The last column reports relative L2 from the IsoExec FP32 local output and reconstructed state to stock vLLM. The separate CUPTI run reports the original row + state, candidate recurrent kernel and stock fused recurrent kernel. For either two-pass implementation the recurrent entry also gives the candidate row and state separately. [Raw timings, every context length, frozen-source hashes and CUPTI](glm53-flash-bf16-attention-native.jsonl)
 
 | Candidate | Local geometry | Initial context lengths | Released / candidate / stock, µs | Candidate / released | Candidate / stock | Released row + state / candidate / stock recurrent, µs | Stock output / state relative L2 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | CTA-local | TP4 H16, B128 | two requests per residue | 120.59 / 139.90 / 85.99 | 1.160× | 1.627× | 41.66 + 33.25 / 96.54 / 48.83 | 0.00491 / 0.00440 |
 | CTA-local | TP4 H16, B79 | seed 8191, 4–191 | 90.75 / 101.58 / 70.43 | 1.119× | 1.442× | 29.92 + 21.89 / 79.97 / 30.21 | 0.00513 / 0.00481 |
+| CTA-local | TP8 H8, B128 | two requests per residue | 85.79 / 103.24 / 52.95 | 1.203× | 1.950× | 27.55 + 21.70 / 72.16 / 25.22 | 0.00484 / 0.00437 |
+| request-first | TP4 H16, B23 | seed 4811, 3–15 | 51.75 / 52.60 / 39.28 | 1.016× | 1.339× | 10.82 + 8.06 / 11.49 + 7.81 / 11.26 | 0.00481 / 0.00393 |
+| request-first | TP4 H16, B79 | seed 8191, 4–191 | 89.67 / 93.84 / 67.97 | 1.047× | 1.381× | 23.71 + 23.52 / 29.70 + 24.32 / 29.18 | 0.00513 / 0.00481 |
+| request-first | TP8 H8, B167 | seed 9301, 514–1017 | 92.92 / 97.33 / 65.32 | 1.047× | 1.490× | 25.54 + 23.78 / 30.94 + 25.47 / 32.51 | 0.00509 / 0.00513 |
+| direct state | TP4 H16, B128 | two requests per residue | 119.10 / 117.66 / 84.23 | 0.988× | 1.397× | 41.57 + 32.67 / 47.17 + 36.99 / 47.10 | 0.00491 / 0.00440 |
+| direct state | TP4 H16, B79 | seed 8191, 4–191 | 89.69 / 89.12 / 67.53 | 0.994× | 1.320× | 29.28 + 23.26 / 34.62 + 28.38 / 30.18 | 0.00513 / 0.00481 |
+| direct state | TP8 H8, B128 | two requests per residue | 84.01 / 83.63 / 52.82 | 0.995× | 1.583× | 30.98 + 21.34 / 32.51 + 25.50 / 25.28 | 0.00484 / 0.00437 |
+| direct state | TP8 H8, B167 | seed 9301, 1–191 | 90.34 / 90.82 / 64.44 | 1.005× | 1.409× | 33.70 + 28.86 / 35.55 + 30.27 / 32.16 | 0.00488 / 0.00476 |
+
+The paired CUPTI breakdown below isolates the released recurrent and projection stages against native. Projection sums the three sets of KDA projection weights, including the output projection, across all underlying GEMM launches. The convolution and gated normalization are excluded from both columns. Units are microseconds.
+
+| Geometry | Released row + state / stock recurrent | Released / stock projections |
+| --- | ---: | ---: |
+| H16, B128 | 74.24 / 47.10 | 28.70 / 27.14 |
+| H16, B79 | 52.54 / 30.18 | 27.78 / 28.54 |
+| H8, B128 | 52.32 / 25.28 | 24.51 / 22.59 |
+| H8, B167 | 62.56 / 32.16 | 25.22 / 24.45 |
+
+The request-first experiment keeps the released two-pass algorithm, its four value slices and its two-stage persistent pipeline. The single change is the order of independent requests and heads assigned to CUDA blocks. Each provider and round first sweeps a distinct buffer four times the reported L2 capacity using an untimed read/modify/write, then times one replay. It next times eight consecutive replays. These are hardware-cache conditions with live KDA record state. The benchmark checks cache and output bytes outside the timing interval. The table gives frozen / request-first / stock median graph times in microseconds.
+
+| Geometry | Initial lengths | First after L2 sweep | Request-first / frozen | Eight successive replays | Request-first / frozen |
+| --- | --- | ---: | ---: | ---: | ---: |
+| H16, B23 | 3–15 | 63.49 / 63.49 / 49.15 | 1.000× | 51.75 / 52.60 / 39.28 | 1.016× |
+| H16, B79 | 4–191 | 100.35 / 104.48 / 71.68 | 1.041× | 89.67 / 93.84 / 67.97 | 1.047× |
+| H8, B167 | 514–1017 | 102.40 / 104.45 / 69.63 | 1.020× | 92.92 / 97.33 / 65.32 | 1.047× |
+
+All three request-first runs passed their whole-layer output and cache byte comparisons and all nine intervals were uncontended. The first replay was tied at B23 and slower at B79/B167. Consecutive replays were between 1.6% and 4.7% slower than the frozen two-pass implementation. The direct-state provider changed the full-layer medians by −1.2% to +0.5% across the four cases, while its state-kernel samples were slower in every pair. The deployment keeps the original persistent scheduling.
+
+The striped runtime and benchmark are `9094ee54`. Build one clean worktree for that candidate and pass the frozen control worktree to the script. Each provider receives the same official checkpoint weights, generated input values, context lengths and changing record positions. `$GLM_BF16` can point to official weights for the first four layers or the full released checkpoint. The timed KDA module uses layer 0.
+
+```bash
+git worktree add --detach "$RUN_ROOT/kda-reference" 530ec8b3f19c64798650ea76ff7bb007150bf468
+git worktree add --detach "$RUN_ROOT/kda-request-first" 9094ee54
+cd "$RUN_ROOT/kda-request-first"
+while read -r heads batch seed lo hi; do
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$GLM_BF16" --phase decode --heads "$heads" --batch "$batch" --graph --profile --rounds 9 --compare-decode-provider --state-provider striped_state --control-tree "$RUN_ROOT/kda-reference" --decode-history-seed "$seed" --decode-history-range "$lo" "$hi" --measure-cold-replay
+done <<'SHAPES'
+16 23 4811 1 15
+16 79 8191 1 191
+8 167 9301 512 1023
+SHAPES
+```
 
 At H16/B128 the CTA-local path spends more time in its recurrent kernel than the two released kernels together. These measurements keep the two-pass implementation as the default. B79 with history seed 8191 and B167 with history seed 9301 were reserved as holdouts before timing.
 
