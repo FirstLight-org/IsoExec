@@ -7,7 +7,7 @@ def _type_name(obj):
     return f"{type(obj).__module__}.{type(obj).__qualname__}"
 
 
-def read_model(model):
+def read_model(model, *, expert_groups=None):
     """Inspect registered modules and already prepared holders without running a forward or allocating a weight."""
     source = getattr(model, "source", None)
     package = getattr(source, "package", None)
@@ -28,13 +28,18 @@ def read_model(model):
             if held is None:
                 providers["awaiting first forward"] += 1
             else:
-                owner = held[0].p
+                block = held[0]
+                if expert_groups is not None:
+                    expert_groups.add(block.ep.comm.group if block.ep is not None else None)
+                owner = block.p
                 persistent = getattr(owner, "persistent", None)
                 providers[_type_name(persistent if persistent is not None else owner)] += 1
         elif kind == "vllm.models.glm5next.common.model.Glm5NextDecoderLayer":
             indices.append(layer.layer_idx)
             if type(layer.mlp).__name__ == "Glm5NextMoE":
                 routed.append(layer.layer_idx)
+                if expert_groups is not None:
+                    expert_groups.add(layer.mlp.ep_group)
                 method = layer.mlp.experts.routed_experts.quant_method
                 kernel = getattr(method, "moe_kernel", None)
                 providers[_type_name(getattr(kernel, "fused_experts", None) or method)] += 1
@@ -44,13 +49,17 @@ def read_model(model):
 
 def worker_identity(worker):
     import torch
-    from vllm.distributed import get_ep_group, get_tp_group
+    from vllm.distributed import get_tp_group
 
     model = worker.get_model()
-    record = read_model(model)
+    groups = set()
+    record = read_model(model, expert_groups=groups)
     cfg = worker.vllm_config
-    tp, ep = get_tp_group(), get_ep_group()
-    record.update(rank=torch.distributed.get_rank(), tp_members=list(tp.ranks), ep_members=list(ep.ranks),
+    rank = torch.distributed.get_rank()
+    # Placement-bound models may have a different group from vLLM's global EP coordinator.
+    ep_members = {tuple(torch.distributed.get_process_group_ranks(g)) if g is not None else (rank,) for g in groups}
+    record.update(rank=rank, tp_members=list(get_tp_group().ranks),
+                  ep_members=list(next(iter(ep_members))) if len(ep_members) == 1 else [],
                   gpu_uuid=str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid),
                   dtype=str(cfg.model_config.dtype), cache_dtype=str(cfg.cache_config.cache_dtype),
                   checkpoint=str(cfg.model_config.model), deployment=os.getenv("ISOEXEC_GLM53_DEPLOYMENT"),
