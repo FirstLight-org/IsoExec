@@ -2,6 +2,7 @@
 import argparse
 import json
 import statistics
+from types import SimpleNamespace
 from pathlib import Path
 
 import torch
@@ -13,9 +14,9 @@ from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
 from isoexec.models.glm5_3_flash.config import geometry
 
 
-def measured(name, rows, inputs, pair, oracle, rounds, repeats):
+def measured(name, rows, inputs, pair, oracle, rounds, repeats, stock_graph):
     original = [q.clone() for q in inputs]
-    graphs = [capture(fn) for fn in pair]
+    graphs = [capture(pair[0]), stock_graph]
     max_error = [0., 0.]
     for sign in (1., -1.):
         for dst, src in zip(inputs, original):
@@ -24,8 +25,8 @@ def measured(name, rows, inputs, pair, oracle, rounds, repeats):
             g.replay()
         torch.cuda.synchronize()
         reference = oracle()
-        for arm, (fn, (_, recorded)) in enumerate(zip(pair, graphs)):
-            actual = fn()
+        for arm, (_, recorded) in enumerate(graphs):
+            actual = pair[0]() if arm == 0 else recorded
             for live, replayed, expected in zip(actual, recorded, reference, strict=True):
                 if not torch.equal(live.contiguous().view(torch.uint8), replayed.contiguous().view(torch.uint8)):
                     raise AssertionError((name, arm, "captured result"))
@@ -56,13 +57,15 @@ def measured(name, rows, inputs, pair, oracle, rounds, repeats):
 
 @torch.inference_mode()
 def main():
-    from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
+    from vllm import envs
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from isoexec.models.deepseek_v4_1_flash import providers
     from vllm.models.common.ops import fused_q_kv_rmsnorm
     from vllm.models.glm5next.common.attention import _fused_indexer_k_norm
 
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("checkpoint", type=Path)
-    ap.add_argument("--rows", type=int, nargs="+", required=True)
+    ap.add_argument("--rows", type=int, required=True)
     ap.add_argument("--rounds", type=int, default=9)
     ap.add_argument("--replays", type=int, default=16)
     ap.add_argument("--sites", nargs="+", default=["qkv_a", "qkv_norm", "pool_gate", "index_query", "index_key_scores_norm"])
@@ -71,14 +74,15 @@ def main():
     assert not g.checkpoint_fp8
     w = SparseAttentionWeights.from_checkpoint(args.checkpoint, g.sparse_layers[0])
     iso = Bf16CheckpointProjections(None, 8, 128)
-    native = dispatch_unquantized_gemm("auto")
+    native = UnquantizedLinearMethod()
+    print(json.dumps(dict(native_linear=native._gemm_impl.__name__, native_batch_invariant=envs.VLLM_BATCH_INVARIANT)),flush=True)
     fused = torch.cat([w.q_a_proj.master, w.kv_a_proj_with_mqa.master])
     kw = torch.cat([w.wk.master, w.weights_proj.master])
     fp32score = w.weights_proj.master.T.contiguous().float()
     native_norm_weight = w.k_norm_weight.float()
     native_norm_bias = w.k_norm_bias.float()
     def stock(x, wt):
-        return native(None, x, wt, None)
+        return native.apply(SimpleNamespace(weight=wt), x)
     def reference(x, weight):
         return F.linear(x.float(), weight.master.float()).bfloat16()
     def norm_ref(x, gamma):
@@ -87,38 +91,43 @@ def main():
     # The DeepSeek minimum-latency QKV-A override has a different input/output width.
     assert tuple(fused.shape) != (2112, 7168)
     torch.set_float32_matmul_precision("highest")
-    for m in args.rows:
-        rng=torch.Generator(device="cuda").manual_seed(4093+m)
-        x=torch.randn((m,g.hidden),device="cuda",dtype=torch.bfloat16,generator=rng)
-        projection=stock(x, fused)
-        q, kv=projection.split([w.q_a_norm.numel(),w.kv_a_norm.numel()],dim=-1)
-        qr=_rms(q, w.q_a_norm, g.rms_norm_eps)
-        def iso_index():
-            key=iso.linear(x,w.wk)
-            return F.layer_norm(key, (g.index_head_dim,), w.k_norm_weight,w.k_norm_bias,1e-6), iso.linear(x,w.weights_proj)
-        def stock_index():
-            key=stock(x,kw)[:, :g.index_head_dim]
-            return (_fused_indexer_k_norm(key, native_norm_weight,native_norm_bias,g.index_head_dim,1e-6),
-                    torch.mm(x.float(),fp32score))
-        cases={
-            "qkv_a": ((x,), (lambda: (iso.linear(x,w.q_a_proj),iso.linear(x,w.kv_a_proj_with_mqa)),
-                               lambda: stock(x,fused).split([w.q_a_norm.numel(),w.kv_a_norm.numel()],dim=-1)),
-                      lambda: (reference(x,w.q_a_proj),reference(x,w.kv_a_proj_with_mqa))),
-            "qkv_norm": ((q,kv), (lambda: (_rms(q,w.q_a_norm,g.rms_norm_eps),_rms(kv,w.kv_a_norm,g.rms_norm_eps)),
-                                   lambda: fused_q_kv_rmsnorm(q,kv,w.q_a_norm,w.kv_a_norm,g.rms_norm_eps)),
-                         lambda: (norm_ref(q,w.q_a_norm),norm_ref(kv,w.kv_a_norm))),
-            "pool_gate": ((x,), (lambda: (iso.linear(x,w.gate),),lambda: (F.linear(x,w.gate.master),)),
-                          lambda: (reference(x,w.gate),)),
-            "index_query": ((qr,), (lambda: (iso.linear(qr,w.wq_b),),lambda: (stock(qr,w.wq_b.master),)),
-                            lambda: (reference(qr,w.wq_b),)),
-            "index_key_scores_norm": ((x,), (iso_index,stock_index),
-                         lambda: (F.layer_norm(reference(x,w.wk).float(),(g.index_head_dim,),
-                                               w.k_norm_weight.float(), w.k_norm_bias.float(),1e-6),
-                                  F.linear(x.float(),w.weights_proj.master.float()))),
-        }
-        for name in args.sites:
-            tensors, pair, oracle=cases[name]
-            measured(name,m,tensors,pair,oracle,args.rounds,args.replays)
+    m = args.rows
+    rng=torch.Generator(device="cuda").manual_seed(4093+m)
+    x=torch.randn((m,g.hidden),device="cuda",dtype=torch.bfloat16,generator=rng)
+    projection=stock(x, fused)
+    q, kv=projection.split([w.q_a_norm.numel(),w.kv_a_norm.numel()],dim=-1)
+    qr=_rms(q, w.q_a_norm, g.rms_norm_eps)
+    def iso_index():
+        key=iso.linear(x,w.wk)
+        return F.layer_norm(key, (g.index_head_dim,), w.k_norm_weight,w.k_norm_bias,1e-6), iso.linear(x,w.weights_proj)
+    def stock_index():
+        key=stock(x,kw)[:, :g.index_head_dim]
+        return (_fused_indexer_k_norm(key, native_norm_weight,native_norm_bias,g.index_head_dim,1e-6),
+                torch.mm(x.float(),fp32score))
+    cases={
+        "qkv_a": ((x,), (lambda: (iso.linear(x,w.q_a_proj),iso.linear(x,w.kv_a_proj_with_mqa)),
+                           lambda: stock(x,fused).split([w.q_a_norm.numel(),w.kv_a_norm.numel()],dim=-1)),
+                  lambda: (reference(x,w.q_a_proj),reference(x,w.kv_a_proj_with_mqa))),
+        "qkv_norm": ((q,kv), (lambda: (_rms(q,w.q_a_norm,g.rms_norm_eps),_rms(kv,w.kv_a_norm,g.rms_norm_eps)),
+                               lambda: fused_q_kv_rmsnorm(q,kv,w.q_a_norm,w.kv_a_norm,g.rms_norm_eps)),
+                     lambda: (norm_ref(q,w.q_a_norm),norm_ref(kv,w.kv_a_norm))),
+        "pool_gate": ((x,), (lambda: (iso.linear(x,w.gate),),lambda: (F.linear(x,w.gate.master),)),
+                      lambda: (reference(x,w.gate),)),
+        "index_query": ((qr,), (lambda: (iso.linear(qr,w.wq_b),),lambda: (stock(qr,w.wq_b.master),)),
+                        lambda: (reference(qr,w.wq_b),)),
+        "index_key_scores_norm": ((x,), (iso_index,stock_index),
+                     lambda: (F.layer_norm(reference(x,w.wk).float(),(g.index_head_dim,),
+                                           w.k_norm_weight.float(), w.k_norm_bias.float(),1e-6),
+                              F.linear(x.float(),w.weights_proj.master.float()))),
+    }
+    # Registering IsoExec's ATen operators changes the Python process. Capture every stock
+    # graph on the original vLLM dispatch table before any scheduled GEMM can install it.
+    assert providers._GEMM_LIB is None
+    stock_graphs = {name: capture(cases[name][1][1]) for name in args.sites}
+    assert providers._GEMM_LIB is None
+    for name in args.sites:
+        tensors, pair, oracle=cases[name]
+        measured(name,m,tensors,pair,oracle,args.rounds,args.replays,stock_graphs[name])
 
 
 if __name__ == "__main__":
