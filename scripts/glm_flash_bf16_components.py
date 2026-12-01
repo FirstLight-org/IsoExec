@@ -99,13 +99,17 @@ def run_components(args, cfg, native, iso, w, info, measure, bindings):
         x = torch.randn((tokens, w.router.shape[1]), dtype=torch.bfloat16, device=device,
                         generator=torch.Generator(device=device).manual_seed(790 + tokens))
         with set_forward_context(None, cfg, num_tokens=tokens):
-            if not args.ffn_backward_only:
-                bindings.native()
-                with autotune(cache=args.native_tuning_cache, tuning_buckets=(tokens,), round_up=True):
-                    native(x)
-                actual_native_kernels(native, x, info)
             bindings.isoexec()
             measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, info, bindings)
+            if not args.ffn_backward_only:
+                # Independent dense/owner stages need no native routed tactic. Save them before a
+                # potentially long first-use TRT-LLM autotune so a shared-machine preemption is recoverable.
+                bindings.native()
+                with autotune(cache=args.native_tuning_cache, tuning_buckets=(tokens,), round_up=True):
+                    y = native(x)
+                if not torch.isfinite(y).all().item():
+                    raise AssertionError("nonfinite native full-layer output")
+                actual_native_kernels(native, x, info)
 
 
 def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, info, bindings):
