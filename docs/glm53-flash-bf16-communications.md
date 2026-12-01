@@ -23,6 +23,21 @@ One warm-up plus three timed rounds per arm on 2026-12-01, torch 2.14.0+cu130. V
 
 All ordered gradient results matched a separately computed complete ascending-rank fold bit for bit. At 32 ranks, generic SUM differed on 761,093 of 1,048,577 FP32 elements for the constructed cancellation-sensitive vector. Every received expert-address marker returned to its original token and slot, including the deliberately empty rank. The complete 32-rank plan, pack, marker and restore measured 17.58 ms unskewed and 65.40 ms skewed. The dimensions and tensors in this experiment isolate communication and omit the expert GEMMs.
 
+## Checkpoint-width CPU transport
+
+A separate 32-rank Gloo run on the same one host used the full hidden width of 4,096 and a shared projection gradient of 8,388,608 FP32 elements. The ordered gradient kernel took 186.93 ms, its previous chunked implementation 2,952.36 ms, and native Gloo SUM 91.74 ms. The ordered result matched complete reference accumulation bit for bit. Native SUM differed at 6,088,490 elements on the cancellation input. Each rank receives 1.9375 input tensors' worth of remote payload for the two large ordered collectives at EP32. The old all-gather receives 31. These are logical payloads per rank. Network protocol and physical links determine observed traffic.
+
+| Maximum home rows per rank | Actual world home rows | Packing | Busiest owner's route count | Full addressed round trip, ms | Three prepared exchanges, IsoExec / stock, ms |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | 31 | Spread | 10 | 8.04 | 6.02 / 5.69 |
+| 1 | 31 | Skewed | 248 | 10.17 | 6.82 / 7.43 |
+| 32 | 961 | Spread | 256 | 20.42 | 11.12 / 10.39 |
+| 32 | 961 | Skewed | 5,932 | 195.13 | 76.90 / 67.39 |
+| 128 | 3,937 | Spread | 1,006 | 94.36 | 30.83 / 29.26 |
+| 128 | 3,937 | Skewed | 23,971 | 615.64 | 217.69 / 220.47 |
+
+At 128 rows, the TP4 CPU gather/tree took 18.72 ms and native SUM followed by a BF16 cast took 6.63 ms. All owner and return-slot checks passed at each routing density. The native and IsoExec three-exchange substeps use identical Gloo primitives, so the skewed case also measures the cost of a single heavily loaded recipient. The larger gap for the complete round trip includes rank-local packing, the address-marker computation and restoration. [Per-round results](glm53-flash-bf16-comm-gloo.jsonl)
+
 ## Measure the production topology
 
 From the checkout and pinned environment, launch the same command on each allocated host with its own node rank. These shapes use hidden width 4096 and the 8,388,608 FP32 elements of a shared [2048,4096] projection gradient. Output includes per-rank host identities and GPU UUIDs, local home/owner token counts, parity checks, and every round on the actual NCCL groups.
