@@ -627,6 +627,23 @@ Every cell has twelve uncontended intervals, each the average of eight independe
 
 CUPTI located the H16/B128 change in the actual layer convolution, which went from 14.37 to 6.94 µs against 7.14 µs for stock. H8/B128 went from 8.70 to 4.51 µs against 4.54 µs. In the full local layer's rolling controls, recurrent KDA still accounts for most of the gap. The combined four-layer checkout with fused prefix-page transitions and the convolution change passed three real 4096-token GSM8K waves with the preceding token and chosen-logprob hash and the cold, cached, reset and trainer-oracle checks. [Commands, graph errors, frozen cache checks and CUDA profiles](glm53-flash-bf16-attention-native.jsonl)
 
+### Packed independent FP32 operations in the diagonal update
+
+Candidate `b97564ea` uses SM100 packed RN FP32 instructions to decay two independent channels and to evaluate the two independent key/query dot-product accumulators. Each channel visits its original ascending time factors, each accumulator visits the same 16 terms, and the final eight-lane reductions retain their tree. The row kernel uses 80 registers per thread versus 96 in the frozen kernel, with zero stack bytes in either binary. The static instruction count falls from 3,165 to 2,973. A same-process Nsight Compute replay on the fixed heterogeneous H16/B79 input counted 7,714,960 versus 7,417,792 executed warp instructions and 36,867,072 versus 36,870,912 DRAM read bytes in the row kernel.
+
+| Official local layer 0 | Prior, µs | Candidate, µs | Stock, µs | Candidate / stock | CUPTI row only, prior / candidate, µs | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H16/B79 fixed, closing | 182.24 | 182.24 | 71.68 | 2.542 | 45.44 / 44.10 | 9/9 |
+| H16/B79 fixed, mixed | 96.29 | 96.26 | 71.68 | 1.343 | 27.10 / 26.50 | 9/9 |
+| H8/B167 fixed, histories 512–1023 | 90.11 | 90.11 | 67.65 | 1.332 | 25.63 / 27.04 | 9/9 |
+| H16/B128 rolling | 105.33 | 103.82 | 86.80 | 1.196 | 32.38 / 32.38 | 9/9 |
+| H8/B128 rolling | 74.73 | 75.12 | 54.05 | 1.390 | 22.59 / 23.74 | 9/9 |
+| H16/B79 rolling | 84.38 | 82.58 | 67.94 | 1.215 | 25.38 / 26.40 | 9/9 |
+
+Times cover each rank-local KDA layer from the hidden input through its local O projection. The paired source control is `971b8af7` with the three state/row improvements, BF16 convolution plan and bytewise prefix transport. The stock column uses the pinned vLLM engine operators, without TP transport in this scope. Five independent checks compare the source arm to frozen outputs and state/cache bytes, including masked, closing and reopened rows. Live outputs and the materialized FP32 final state must also equal the independent whole-sequence trainer forward. The stock comparison reports numerical tolerance separately. The raw entries contain the exact commands, interval medians, clean mask, source digest and kernel traces. [Raw measurements and oracle receipts](glm53-flash-bf16-attention-native.jsonl)
+
+The H16 rolling medians improved by 1.51 and 1.80 µs, while H8/B128 increased by 0.39 µs and all three fixed medians differed by at most 0.032 µs. The independent row samples span both directions. The qualified production checkout retains the scalar implementation.
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
