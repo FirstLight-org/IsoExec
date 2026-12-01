@@ -105,7 +105,9 @@ def train_moe(binding, x, w, ep, tp):
         ep, w.top_k, home, w.bias, w.router, *(p.master for p in projections))
     weights = [replace(p, master=a) for p, a in zip(projections, aliases)]
     experts = [seams.MlpWeights(*weights[i:i + 3]) for i in range(0, len(weights), 3)]
-    local = replace(w, experts=experts)
+    # Grouped descriptors carry the live autograd weight tensors as well as their addresses.
+    # A later microbatch must bind its own views, even when all parameter addresses are unchanged.
+    local = replace(w, experts=experts, cache={})
     shared = binding.mlp(shared_x, experts[-1]) if home.shape[0] else shared_x
     roots = binding._owned_roots(rows, lids, local)
     slots = _Return.apply(roots, layout, ep.comm).reshape(home.shape[0], w.top_k, home.shape[1])
