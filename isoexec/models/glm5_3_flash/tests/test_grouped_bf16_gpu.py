@@ -328,13 +328,13 @@ def test_grouped_grad_smoke():
         assert (grads[i] == n).all().item()
 
 
-@pytest.mark.parametrize("production", [False, True], ids=["small", "production"])
-def test_owner_weight_update(experts, production, monkeypatch):
+@pytest.mark.parametrize("profile", ["small", "production", "dominant"])
+def test_owner_weight_update(experts, profile, monkeypatch):
     """Compare three optimizer iterations on reused owner descriptors, including a storage replacement."""
     from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
 
     from isoexec.schema import Axis, Placement
-    if production:
+    if profile != "small":
         for key in ("ISOEXEC_GLM53_GROUPED_BF16", "ISOEXEC_GROUPED_BF16_TOKEN_TILE",
                     "ISOEXEC_GROUPED_BF16_DGRAD", "ISOEXEC_GROUPED_BF16_WGRAD"):
             monkeypatch.delenv(key, raising=False)
@@ -348,17 +348,28 @@ def test_owner_weight_update(experts, production, monkeypatch):
                          torch.zeros(4, device="cuda"), trainable, 2)
     ref = Bf16CheckpointProjections(None, 8, 128)
     ref.grouped = False
-    repeats = 24 if production else 1
+    repeats = {"small": 1, "production": 24, "dominant": 192}[profile]
+    selected = []
+    project = grouped_bf16.dominant_training_roots
+
+    def record(*args):
+        result = project(*args)
+        selected.append(result is not None)
+        return result
+
+    monkeypatch.setattr(grouped_bf16, "dominant_training_roots", record)
     x = torch.randn((6 * repeats, 4096), device="cuda", dtype=torch.bfloat16).requires_grad_()
     dy = torch.randn_like(x, dtype=torch.float32) * .5
     routes = ((0, 2, 0, 0, 2, 2), (1, 3, 1, 3, 0, 3), (0, 2, 0, 0, 2, 2))
+    if profile == "dominant":
+        routes = ((0, 2, 0, 0, 0, 0), (3, 3, 3, 1, 3, 3), (0, 2, 0, 0, 0, 0))
     for step, route in enumerate(routes):
         ids = torch.tensor(route, device="cuda", dtype=torch.int32).repeat(repeats)
         weights = [p.master for e in trainable for p in (e.gate, e.up, e.down)]
         want = call(ref._owned_roots, x, ids, w)
         expected = call(torch.autograd.grad, want, (x, *weights), dy, allow_unused=True)
-        if production:
-            assert binding._grouped_for(x, w)
+        if profile != "small":
+            assert binding._grouped_for(x, w) == (profile == "production")
             got = call(binding._owned_roots, x, ids, w)
         else:
             got = call(grouped_bf16.owner_roots, x, ids, w, 128)
@@ -373,6 +384,7 @@ def test_owner_weight_update(experts, production, monkeypatch):
             original_output = got.detach()
         if step == 2:
             assert not torch.equal(got, original_output)
+            assert selected == ([True] * 3 if profile == "dominant" else [])
             break
         with torch.no_grad():
             for p, grad in zip(weights, grads[1:]):

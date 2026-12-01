@@ -26,17 +26,27 @@ def actor_workload(rows, experts):
     return 2 <= experts <= 16 and 64 <= rows <= 1024 and 8 * experts <= rows <= 128 * experts
 
 
-def actor_gradient_plan(capability, *, width, k, paired, leaves, rows, experts, target_batch):
+def dominant_owner(rows, experts, peak):
+    """Local B200 projection eligibility for a batch dominated by one intact expert."""
+    return (2 <= experts <= 16 and 1024 < rows <= min(8192, 512 * experts) and
+            peak * 4 >= 3 * rows)
+
+
+def measured_actor_projection(capability, width, k, paired, leaves, target_batch):
+    return capability == (10, 0) and target_batch == 128 and (paired, width, k, leaves) in _QUALIFIED
+
+
+def actor_gradient_plan(capability, *, width, k, paired, leaves, rows, experts, target_batch, peak=0):
     """Choose dX/dW for measured BF16 owner projections from the actual row and expert geometry."""
-    if (capability != (10, 0) or target_batch != 128 or (paired, width, k, leaves) not in _QUALIFIED or
-            not actor_workload(rows, experts)):
+    if (not measured_actor_projection(capability, width, k, paired, leaves, target_batch) or
+            not (actor_workload(rows, experts) or dominant_owner(rows, experts, peak))):
         return False, False
     # A dense down-projection owner amortizes separate input gradients. Both projections still
     # benefit from grouped output gradients on the measured ETP1 trainer.
     return paired or rows <= 48 * experts, True
 
 
-def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts):
+def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts, peak=0):
     """Sparse BF16 projections qualified with the declared logical K leaves on SM100."""
     if capability != (10, 0) or target_batch != 128 or routes <= 0 or (paired, width, k, leaves) not in _QUALIFIED:
         return 0
@@ -44,7 +54,7 @@ def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes
         return 32
     if routes <= 16 * experts:
         return 64
-    if routes <= 128 * experts:
+    if routes <= 128 * experts or dominant_owner(routes, experts, peak):
         return 128
     return 0
 
@@ -127,6 +137,7 @@ class _Linear(torch.autograd.Function):
 
         ctx.save_for_backward(rows, plan.offsets, plan.tiles, *weights)
         ctx.target_batch = getattr(projection, "target_batch", None)
+        ctx.training_bounds = getattr(plan, "training_bounds", None)
         ctx.width, ctx.fields, ctx.leaves = projection.width, 2 if projection.paired else 1, projection.leaves
         # Only the explicit segmented linear's backward uses Megatron's fused wgrad sink.
         ctx.sinks = [fusable(w) if ctx.leaves > 1 and w.requires_grad else None for w in weights]
@@ -138,11 +149,12 @@ class _Linear(torch.autograd.Function):
         from isoexec.ops.mm.wgrad import weight_grad
 
         rows, offsets, route_tiles, *weights = ctx.saved_tensors
-        bounds = offsets.tolist()
+        bounds = ctx.training_bounds if ctx.training_bounds is not None else offsets.tolist()
         capability = torch.cuda.get_device_capability(rows.device) if rows.is_cuda else None
         use_dx, use_dw = actor_gradient_plan(capability, width=ctx.width, k=rows.size(1), paired=ctx.fields==2,
                                              leaves=ctx.leaves, rows=rows.size(0), experts=len(weights)//ctx.fields,
-                                             target_batch=ctx.target_batch)
+                                             target_batch=ctx.target_batch,
+                                             peak=max(b - a for a, b in zip(bounds, bounds[1:])) if ctx.training_bounds else 0)
         dx_override = os.environ.get("ISOEXEC_GROUPED_BF16_DGRAD")
         dw_override = os.environ.get("ISOEXEC_GROUPED_BF16_WGRAD")
         grouped_dx = None

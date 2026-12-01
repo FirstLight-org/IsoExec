@@ -89,6 +89,9 @@ class GroupedPlan:
     tiles: torch.Tensor
     total: torch.Tensor
     rows: int
+    # Eager training can already own the offset values: ordinary owner dispatch sorted its
+    # received rows before choosing a kernel. Both projections reuse these exact values in AD.
+    training_bounds: tuple[int, ...] | None = None
 
     @property
     def experts(self) -> int:

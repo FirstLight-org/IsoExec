@@ -111,9 +111,16 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         ids, order = local_ids.reshape(-1).sort(stable=True)
         unique, counts = torch.unique_consecutive(ids, return_counts=True)
         grouped = rows.index_select(0, order)
+        active, sizes = unique.tolist(), counts.tolist()
+        if (self.auto_training and self.grouped and torch.is_grad_enabled() and rows.size(0) > 1024):
+            from .grouped_bf16 import dominant_training_roots
+
+            root = dominant_training_roots(grouped, active, sizes, w, self.target_batch)
+            if root is not None:
+                return torch.empty_like(rows).index_copy_(0, order, root).float()
         chunks = []
         off = 0
-        for local, count in zip(unique.tolist(), counts.tolist()):
+        for local, count in zip(active, sizes):
             end = off + count
             chunks.append(self.mlp(grouped[off:end], w.experts[local]))
             off = end

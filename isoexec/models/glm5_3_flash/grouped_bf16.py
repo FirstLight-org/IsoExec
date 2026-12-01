@@ -1,10 +1,13 @@
 """Bind GLM's clamped SwiGLU and post-down FP32 weighting to the shared grouped BF16 linear kernel."""
 import os
+from dataclasses import replace
+from itertools import accumulate
 
 import torch
 
 from isoexec.ops.moe.moe_sm100 import ops
-from isoexec.ops.moe.moe_sm100.grouped_linear import ExpertLinear, actor_gradient_plan, actor_workload, grouped_leaves, token_tile_for
+from isoexec.ops.moe.moe_sm100.grouped_linear import (ExpertLinear, actor_gradient_plan, actor_workload, dominant_owner,
+                                                      grouped_leaves, measured_actor_projection, token_tile_for)
 from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
 
 from . import seams
@@ -53,7 +56,7 @@ def supports_training_owner(x, w, target_batch):
     return True
 
 
-def _layout(w, target_batch, routes, route_experts):
+def _layout(w, target_batch, routes, route_experts, peak=0):
     geometry = _geometry(w, target_batch)
     if geometry is None:
         raise ValueError("unsupported grouped BF16 expert bank")
@@ -62,7 +65,7 @@ def _layout(w, target_batch, routes, route_experts):
         return tuple(int(requested) if n % 256 == 0 else 0 for n, _, _, _ in geometry)
     capability = torch.cuda.get_device_capability(w.experts[0].gate.master.device)
     return tuple(token_tile_for(capability, width=n, k=k, paired=paired, leaves=leaf,
-                                target_batch=target_batch, routes=routes,
+                                target_batch=target_batch, routes=routes, peak=peak,
                                 experts=len(w.experts) if route_experts is None else route_experts)
                  for n, k, paired, leaf in geometry)
 
@@ -72,8 +75,8 @@ def prepared(w, target_batch, routes, *, route_experts=None):
     return (target_batch, _layout(w, target_batch, routes, route_experts)) in bank
 
 
-def _weights(w, target_batch, *, routes=0, route_experts=None):
-    tiles = _layout(w, target_batch, routes, route_experts)
+def _weights(w, target_batch, *, routes=0, route_experts=None, peak=0):
+    tiles = _layout(w, target_batch, routes, route_experts, peak)
     bank = w.cache.setdefault("grouped_bf16", {})
     key = (target_batch, tiles)
     if key not in bank:
@@ -99,7 +102,9 @@ def refresh(w):
 
 def project_experts(grouped, plan, w, target_batch, *, route_experts=None):
     """Evaluate the projections on rows in stable expert order."""
-    gate_up, down = _weights(w, target_batch, routes=plan.rows, route_experts=route_experts)
+    bounds = plan.training_bounds
+    peak = max(b - a for a, b in zip(bounds, bounds[1:])) if bounds else 0
+    gate_up, down = _weights(w, target_batch, routes=plan.rows, route_experts=route_experts, peak=peak)
     if gate_up.token_tile and not torch.is_grad_enabled():
         h = gate_up.forward(grouped, plan, clamped_swiglu=True)
     else:
@@ -115,6 +120,26 @@ def _grouped_roots(x, plan, w, target_batch):
     # inverse[g] identifies the incoming slot of grouped row g, in the owner's stable token order.
     src = plan.inverse.long() // plan.indices.shape[1]
     return project_experts(x.index_select(0, src), plan.grouped, w, target_batch)
+
+
+def dominant_training_roots(grouped, active, counts, w, target_batch):
+    """Project a highly skewed receive batch in its existing stable per-expert order."""
+    experts = len(w.experts)
+    if not dominant_owner(len(grouped), experts, max(counts)) or not supports(grouped, w, target_batch):
+        return None
+    capability = torch.cuda.get_device_capability(grouped.device)
+    if not all(measured_actor_projection(capability, *shape, target_batch)
+               for shape in _geometry(w, target_batch)):
+        return None
+    # A single source defines both the TMA row map and AD's named-gradient intervals.
+    # No expert is partitioned across calls: its full ordered token reduction stays intact.
+    sizes = [0] * experts
+    for expert, count in zip(active, counts, strict=True):
+        sizes[expert] = count
+    bounds = tuple(accumulate(sizes, initial=0))
+    offsets = torch.tensor(bounds, device=grouped.device, dtype=torch.int32)
+    plan = replace(ops.make_plan(offsets, len(grouped)), training_bounds=bounds)
+    return project_experts(grouped, plan, w, target_batch)
 
 
 def owner_roots(rows, local_ids, w, target_batch):
