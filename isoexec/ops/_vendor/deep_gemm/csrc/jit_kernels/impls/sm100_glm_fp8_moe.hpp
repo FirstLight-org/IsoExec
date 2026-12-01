@@ -24,6 +24,34 @@ static constexpr int kGlmFp8LayoutThreads = 1024;
 static void sm100_glm_fp8_layout(const torch::Tensor& lids, const std::optional<torch::Tensor>& token,
                                  const int& num_groups, const int& alignment, const int& capacity,
                                  const torch::Tensor& layout, const torch::Tensor& source, const torch::Tensor& dest) {
+    constexpr uint32_t threads = 256, chunk_size = 4 * threads;
+    const uint32_t routes = static_cast<uint32_t>(lids.size(0));
+    const uint32_t chunks = ceil_div(routes, chunk_size);
+    // At small route counts, one launch costs less than three graph nodes and a workspace.
+    if (routes >= 32 * chunk_size) {
+        const auto compile_phase = [&](const char* phase) {
+            return jit->compile(std::string("sm100_glm_layout_") + phase, std::format(R"(
+#include <deep_gemm/impls/sm100_glm_fp8_moe.cuh>
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::glm_fp8::glm_layout_{}<{}>);
+}};
+)", phase, threads), glm_fp8_compiler_options());
+        };
+        const auto count = compile_phase("count");
+        const auto prefix = compile_phase("prefix");
+        const auto scatter = compile_phase("scatter");
+        const auto offsets = torch::empty({static_cast<int64_t>(chunks), num_groups}, layout.options());
+        const uint32_t groups = num_groups;
+        const int smem = num_groups * static_cast<int>(sizeof(uint32_t));
+        jit->launch(count, {.num_smem_bytes = smem, .grid_dim = dim3(chunks), .block_dim = dim3(threads)},
+                    lids.data_ptr(), routes, groups, static_cast<uint32_t>(capacity), source.data_ptr(), offsets.data_ptr());
+        jit->launch(prefix, {.num_smem_bytes = smem, .grid_dim = dim3(1), .block_dim = dim3(threads)},
+                    chunks, groups, static_cast<uint32_t>(alignment), offsets.data_ptr(), layout.data_ptr());
+        jit->launch(scatter, {.num_smem_bytes = smem, .grid_dim = dim3(chunks), .block_dim = dim3(threads)},
+                    lids.data_ptr(), token.has_value() ? token->data_ptr() : nullptr, routes, groups, offsets.data_ptr(),
+                    source.data_ptr(), dest.data_ptr());
+        return;
+    }
     const auto kernel = jit->compile("sm100_glm_fp8_layout", std::format(R"(
 #include <deep_gemm/impls/sm100_glm_fp8_moe.cuh>
 

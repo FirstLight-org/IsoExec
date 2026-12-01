@@ -2253,10 +2253,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/sm100_locality_domain.hpp",
    "upstream_sha256": "70994abac23fce62264d09621022680074351de477ce407d379bd097becc91c0",
-   "sha256": "68fd8e10cd4ca4aa0acb5b9735c8cfa02a55214e7e7c1afb6538e03592c8fdab",
+   "sha256": "c31fbd2025b6789448cee373e6d651d568a2ed488cf47864d0e10c1535313b2a",
    "modified": true,
    "modifications": [
-    "IsoExec file (GLM FP8 MoE: psum layout, activation quantizer, SwiGLU + quantizer and combine kernels, and the one-call expert program binding); only the JIT compile-and-launch pattern follows the named upstream file."
+    "IsoExec file (GLM FP8 MoE: psum layout, activation quantizer, SwiGLU + quantizer and combine kernels, and the one-call expert program binding); only the JIT compile-and-launch pattern follows the named upstream file.",
+    "Parallel CTA route histograms, expert-prefix offsets and scatter for large route batches."
    ]
   },
   {
@@ -2264,10 +2265,11 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_locality_domain.cuh",
    "upstream_sha256": "a94bd377d69954fa5f0f0046a9c90fc204ef68a8ac188e73b7ef37370c56ffef",
-   "sha256": "9ffb5d88b238497602c1652251badac159b212880126bea03861a19dc951738c",
+   "sha256": "adce550aa08423590503f5dee51010ba2b0e09ebcaf6acd8518b6c5100d06ef9",
    "modified": true,
    "modifications": [
-    "IsoExec file (GLM FP8 MoE: psum layout, activation quantizer, SwiGLU + quantizer and combine kernels, and the one-call expert program binding); only the JIT compile-and-launch pattern follows the named upstream file."
+    "IsoExec file (GLM FP8 MoE: psum layout, activation quantizer, SwiGLU + quantizer and combine kernels, and the one-call expert program binding); only the JIT compile-and-launch pattern follows the named upstream file.",
+    "Parallel CTA route histograms, expert-prefix offsets and scatter for large route batches."
    ]
   }
  ],

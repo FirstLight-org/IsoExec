@@ -131,14 +131,14 @@ def abs_backward(q, latent, weight, lists, q_abs, o_lat, lse, dout):
 
 class _AbsAttn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, latent, weight, lists):
-        out, q_abs, o_lat, lse = abs_forward(q, latent, weight, lists)
+    def forward(ctx, q, latent, weight, lists, max_members):
+        out, q_abs, o_lat, lse = abs_forward(q, latent, weight, lists, max_members=max_members)
         ctx.save_for_backward(q, latent, weight, lists, q_abs, o_lat, lse)
         return out
 
     @staticmethod
     def backward(ctx, dout):
-        return (*abs_backward(*ctx.saved_tensors, dout), None)
+        return (*abs_backward(*ctx.saved_tensors, dout), None, None)
 
 
 class _AbsAttnFp8(torch.autograd.Function):
@@ -147,9 +147,9 @@ class _AbsAttnFp8(torch.autograd.Function):
     quantizer."""
 
     @staticmethod
-    def forward(ctx, q, latent, weight, lists):
+    def forward(ctx, q, latent, weight, lists, max_members):
         cache = quantize_latent(latent)
-        out, q_abs, o_lat, lse = abs_forward(q, cache, weight, lists)
+        out, q_abs, o_lat, lse = abs_forward(q, cache, weight, lists, max_members=max_members)
         ctx.save_for_backward(q, cache, weight, lists, q_abs, o_lat, lse)
         return out
 
@@ -157,13 +157,13 @@ class _AbsAttnFp8(torch.autograd.Function):
     def backward(ctx, dout):
         q, cache, weight, lists, q_abs, o_lat, lse = ctx.saved_tensors
         kv_q = dequantize_latent(cache).contiguous()
-        return (*abs_backward(q, kv_q, weight, lists, q_abs, o_lat, lse, dout), None)
+        return (*abs_backward(q, kv_q, weight, lists, q_abs, o_lat, lse, dout), None, None)
 
 
-def glm_abs_attention(q, latent, weight, lists, *, fp8=False):
+def glm_abs_attention(q, latent, weight, lists, *, fp8=False, max_members=None):
     """Differentiable ABS rows (the trainer): ``q`` [R, H, 256], ``latent`` bf16 [S, 512], ``lists`` int32 [R, KCAP];
     ``fp8=True``: the latent through the V4.1 fp8 cache, as an fp8 engine stores it."""
-    return (_AbsAttnFp8 if fp8 else _AbsAttn).apply(q, latent, weight, lists)
+    return (_AbsAttnFp8 if fp8 else _AbsAttn).apply(q, latent, weight, lists, max_members)
 
 
 def glm_abs_decode(q, latent_rows, weight, lists, *, max_members=None):

@@ -112,9 +112,10 @@ def select(q_idx, w_idx, cache: PagedCache, block_table, kv_len, *, topk=TOPK, p
     return table, lists
 
 
-def abs_attention(q, cache: PagedCache, weight, lists):
+def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None):
     """Attention rows over the paged latent: ``q`` [R, H, 256], ``lists`` [R, KCAP] from ``select``."""
-    return ab.glm_abs_decode(q.contiguous(), cache.latent_rows(), weight, lists.reshape(q.shape[0], ab.KCAP))
+    return ab.glm_abs_decode(q.contiguous(), cache.latent_rows(), weight, lists.reshape(q.shape[0], ab.KCAP),
+                             max_members=max_members)
 
 
 def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx, w_idx, latent, k, gate, pool_from):
@@ -132,7 +133,8 @@ def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx,
     update_pools(cache, ape, block_tables, torch.where(count > 0, count, pool_from.to(torch.int32) * POOL), pool_from)
     kv_len = (positions + 1).to(torch.int32)
     _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len)
-    return abs_attention(q, cache, weight, lists[:, 0])
+    # The physical page-table width bounds each request across every replay, including prefix hits.
+    return abs_attention(q, cache, weight, lists[:, 0], max_members=block_tables.shape[1] * PAGE)
 
 
 __all__ = ["PAGE", "PagedCache", "abs_attention", "allocate", "cache_rows", "select", "step", "update_pools", "write",

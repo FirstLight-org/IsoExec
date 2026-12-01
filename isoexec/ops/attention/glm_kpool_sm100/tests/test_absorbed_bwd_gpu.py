@@ -52,7 +52,7 @@ def _rel(a, b):
     return float((a.double() - b).abs().max() / b.abs().max().clamp_min(1e-30))
 
 
-def _run(c, lists, dout, fp8=False, rows=None):
+def _run(c, lists, dout, fp8=False, rows=None, max_members=None):
     b, t, h = c["b"], c["t"], c["h"]
     q = c["q"].reshape(b * t, h, 256)
     if rows is not None:
@@ -60,7 +60,7 @@ def _run(c, lists, dout, fp8=False, rows=None):
     q = q.clone().requires_grad_()
     lat = c["latent"].reshape(b * t, 512).clone().requires_grad_()
     w = c["weight"].clone().requires_grad_()
-    out = ab.glm_abs_attention(q, lat, w, lists, fp8=fp8)
+    out = ab.glm_abs_attention(q, lat, w, lists, fp8=fp8, max_members=max_members)
     out.backward(dout)
     return out.detach(), q.grad, lat.grad, w.grad
 
@@ -118,3 +118,14 @@ def test_fp8_backward_is_bf16_backward_on_dequantization():
     for a, b in ((o8, ob), (dq8, dqb), (dl8, dlb), (dw8, dwb)):
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))
     tally(BAT, "fp8_bwd_eq_bf16_bwd_on_dequant", o8.numel() + dq8.numel() + dl8.numel() + dw8.numel(), 0)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_bounded_trainer_keeps_output_and_all_gradients(fp8):
+    c = make(2, 131, h=8, seed=91, pads=[(5, 0), (0, 3)])
+    lists = _lists(c)
+    dout = torch.ones_like(c["q"].reshape(-1, 8, 256))
+    full = _run(c, lists, dout, fp8=fp8)
+    bounded = _run(c, lists, dout, fp8=fp8, max_members=c["t"])
+    for old, new in zip(full, bounded, strict=True):
+        assert torch.equal(old.contiguous().view(torch.uint8), new.contiguous().view(torch.uint8))

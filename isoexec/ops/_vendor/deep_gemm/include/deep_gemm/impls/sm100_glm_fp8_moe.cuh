@@ -101,6 +101,74 @@ glm_fp8_layout(const int64_t* lids, const int64_t* token, const uint32_t num_rou
     }
 }
 
+// Partition routes into contiguous CTA-sized chunks. The prefix pass assigns a disjoint
+// interval to each (chunk, expert), so scattering needs only CTA-local atomics.
+
+template <uint32_t threads>
+__global__ void __launch_bounds__(threads) glm_layout_count(const int64_t* lids, uint32_t routes, uint32_t groups,
+                                 uint32_t capacity, int* source, int* offsets) {
+    extern __shared__ uint32_t counts[];
+    for (uint32_t g = threadIdx.x; g < groups; g += blockDim.x)
+        counts[g] = 0;
+    __syncthreads();
+    constexpr uint32_t routes_per_chunk = 4 * threads;
+    const uint32_t begin = blockIdx.x * routes_per_chunk;
+    for (uint32_t i = begin + threadIdx.x; i < min(routes, begin + routes_per_chunk); i += blockDim.x)
+        atomicAdd(&counts[lids[i]], 1u);
+    for (uint64_t r = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; r < capacity;
+         r += uint64_t(gridDim.x) * blockDim.x)
+        source[r] = -1;
+    __syncthreads();
+    for (uint32_t g = threadIdx.x; g < groups; g += blockDim.x)
+        offsets[uint64_t(blockIdx.x) * groups + g] = counts[g];
+}
+
+template <uint32_t threads>
+__global__ void __launch_bounds__(threads) glm_layout_prefix(uint32_t chunks, uint32_t groups, uint32_t alignment,
+                                  int* offsets, int* layout) {
+    extern __shared__ uint32_t starts[];
+    for (uint32_t g = threadIdx.x; g < groups; g += blockDim.x) {
+        uint32_t sum = 0;
+        for (uint32_t c = 0; c < chunks; ++c) {
+            int& slot = offsets[uint64_t(c) * groups + g];
+            const uint32_t count = slot;
+            slot = sum;
+            sum += count;
+        }
+        starts[g] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t row = 0;
+        for (uint32_t g = 0; g < groups; ++g) {
+            const uint32_t count = starts[g];
+            starts[g] = row;
+            layout[g] = row + count;
+            row += (count + alignment - 1) / alignment * alignment;
+        }
+    }
+    __syncthreads();
+    for (uint32_t g = threadIdx.x; g < groups; g += blockDim.x)
+        for (uint32_t c = 0; c < chunks; ++c)
+            offsets[uint64_t(c) * groups + g] += starts[g];
+}
+
+template <uint32_t threads>
+__global__ void __launch_bounds__(threads) glm_layout_scatter(const int64_t* lids, const int64_t* token, uint32_t routes,
+                                   uint32_t groups, const int* offsets, int* source, int* dest) {
+    extern __shared__ uint32_t cursors[];
+    for (uint32_t g = threadIdx.x; g < groups; g += blockDim.x)
+        cursors[g] = offsets[uint64_t(blockIdx.x) * groups + g];
+    __syncthreads();
+    constexpr uint32_t routes_per_chunk = 4 * threads;
+    const uint32_t begin = blockIdx.x * routes_per_chunk;
+    for (uint32_t i = begin + threadIdx.x; i < min(routes, begin + routes_per_chunk); i += blockDim.x) {
+        const uint32_t row = atomicAdd(&cursors[lids[i]], 1u);
+        dest[i] = row;
+        source[row] = token ? static_cast<int>(token[i]) : static_cast<int>(i);
+    }
+}
+
 // One CTA a row; a warp a 128-channel group (four groups, one packed scale word, a pass over the warps).
 // rows == nullptr: row r encodes x[r]; otherwise x[rows[r]], a zero row when rows[r] < 0.
 template <uint32_t K>
