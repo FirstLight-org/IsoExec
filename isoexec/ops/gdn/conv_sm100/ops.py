@@ -138,7 +138,9 @@ def varlen(
         has_initial_state = has_initial_state.to(dtype=torch.bool).contiguous()
         if cache_indices.shape[0] < nseq or has_initial_state.shape[0] < nseq:
             raise ValueError("conv_sm100: cache_indices/has_initial_state shorter than the batch")
-    xa = _aligned(x)
+    # Output-backed calls retain the existing input snapshot and alias checks.
+    # A packed projection can otherwise be read in place at its token pitch.
+    xa = x if out is None and _rows_aligned(x) else _aligned(x)
     if out is not None and out.data_ptr() == x.data_ptr():
         # Forward is not in-place safe and never was: a tile reads three halo rows belonging to the
         # previous tile and, when it owns a sequence's cache line, reads that sequence's last three
@@ -147,7 +149,7 @@ def varlen(
         # rather than racing.
         raise ValueError("conv_sm100: varlen cannot write into its own input (out aliases x)")
     dst = out if out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0 and out.dtype == x.dtype else None
-    y = dst if dst is not None else torch.empty_like(xa)
+    y = dst if dst is not None else torch.empty(x.shape, device=x.device, dtype=x.dtype)
     if T == 0 or nseq <= 0:
         return y if out is None else out
     cfg = tuple(plan) if plan else fwd_plan(T, D)

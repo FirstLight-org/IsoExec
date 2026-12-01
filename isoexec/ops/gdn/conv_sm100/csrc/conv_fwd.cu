@@ -82,7 +82,7 @@ template <class T, class TW, int BT, int CPT, bool BIAS, int SILU, bool STATE, i
 __global__ __launch_bounds__(BT) void varlen_fwd(
     T *__restrict__ out, const T *__restrict__ x, const TW *__restrict__ w,
     const TW *__restrict__ bias, const int *__restrict__ cu, int nseq, int total, int D, int tile,
-    const __grid_constant__ StateMap sm) {
+    int64_t input_pitch, const __grid_constant__ StateMap sm) {
   const int a = blockIdx.x * tile;
   if (a >= total)
     return;
@@ -103,10 +103,10 @@ __global__ __launch_bounds__(BT) void varlen_fwd(
   }
 
   using vec = packv<T, CPT>;
-  const int64_t row = D / CPT;  // vector rows per token
+  const int64_t row = D / CPT, input_row = input_pitch / CPT;
   const auto *xp = reinterpret_cast<const vec *>(x) + c0 / CPT;
   auto *op = reinterpret_cast<vec *>(out) + c0 / CPT;
-  auto ld = [&](int t, float (&dst)[CPT]) { widen_vec<T, CPT>(xp[int64_t(t) * row], dst); };
+  auto ld = [&](int t, float (&dst)[CPT]) { widen_vec<T, CPT>(xp[int64_t(t) * input_row], dst); };
 
   int s = seq_of(cu, nseq, a);
   int start = cu[s], end = cu[s + 1];
@@ -257,7 +257,7 @@ __global__ __launch_bounds__(BT) void varlen_fwd(
         const int t = en - 3 + k;
         T v[CPT];
         if (t >= st) {
-          vec p = xp[int64_t(t) * row];
+          vec p = xp[int64_t(t) * input_row];
 #pragma unroll
           for (int j = 0; j < CPT; ++j)
             v[j] = p.v[j];
@@ -425,7 +425,7 @@ void launch_varlen(at::Tensor &out, const at::Tensor &x, const at::Tensor &w,
       reinterpret_cast<T *>(out.data_ptr()), reinterpret_cast<const T *>(x.data_ptr()),
       reinterpret_cast<const TW *>(w.data_ptr()),
       BIAS ? reinterpret_cast<const TW *>(bias->data_ptr()) : nullptr, cu.data_ptr<int>(), nseq,
-      total, D, tile, sm);
+      total, D, tile, x.stride(0), sm);
 }
 
 template <class T, class TW, int BT, int CPT, int RECIPE>
