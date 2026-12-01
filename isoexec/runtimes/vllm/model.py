@@ -261,8 +261,9 @@ class VllmModel(nn.Module):
         host_resident = take_host_resident_buffers(self)
         device = torch.device("cuda", torch.cuda.current_device())
         lap("model_init.placement")
+        overlaps = getattr(vllm_config.parallel_config, "use_ubatching", False)
         banks = (bank for _, component in placement_bound(self.body)
-                 for bank in getattr(component, "engine_parameter_banks", lambda: ())())
+                 for bank in component.engine_parameter_banks(overlapping_microbatches=overlaps))
         allocate_tensors(self, device=device, parameter_banks=banks)
         lap("model_init.allocate")
         # One host copy per node: the host's lowest TP rank loads it, the others map it (collective).

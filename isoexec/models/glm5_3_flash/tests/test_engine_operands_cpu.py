@@ -453,6 +453,7 @@ def test_bf16_engine_allocates_only_held_experts_in_the_execution_banks():
     layer = runtime.GlmLayer(geom, d, 1)
     layer.mlp.narrow({2, 3})
     assert runtime.GlmLayer(geom, d, 0).engine_parameter_banks() == ()
+    assert layer.engine_parameter_banks(overlapping_microbatches=True) == ()
     before = tuple(tuple(p.shape for p in bank) for bank in layer.engine_parameter_banks())
     allocate_tensors(layer, device=torch.device("cpu"), parameter_banks=layer.engine_parameter_banks())
     gate_up, down = layer.engine_parameter_banks()

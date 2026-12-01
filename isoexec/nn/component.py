@@ -179,6 +179,10 @@ class Component(nn.Module):
                 f"differed. Place this model with cp=1, or state the form on the kind (Component.CONTEXT_PARALLEL)."
             )
 
+    def engine_parameter_banks(self, *, overlapping_microbatches: bool = False):
+        """Ordered groups of registered parameters that share contiguous engine storage."""
+        return ()
+
     def bind_engine_state(self, *, vllm_config: Any, layer_prefix: str) -> None:
         """Attach engine-owned state after allocation; a placement-bound kind with engine caches
         registers its native cache layers here under ``layer_prefix``. The default holds none."""
