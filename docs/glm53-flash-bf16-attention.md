@@ -38,6 +38,22 @@ The ratios below are elapsed IsoExec / comparator. “Pending” means there is 
 
 The sparse selector archive compares the IsoExec program with an **emulation** of native FP8 scoring at T4096. For two checkpoint text inputs, membership differed in 1.066–1.120% of the selected pools. This concerns numerical boundaries across providers beyond the top-k limit. The internal receipts check 26,958,349 selector elements, 7,077,888 cached-prefix elements and 474,784,768 sparse backward/FP64/repeat properties with zero violations under the respective bitwise or tolerance checks. Related V4.1 FlashMLA source uses different head/rope, compressed KV and a different sparse selection program. Its speed ratios do not establish GLM performance. [Earlier step attribution](glm53-flash-regions.md) · [Full sparse tests](../isoexec/ops/attention/glm_kpool_sm100/tests)
 
+## Direct stock comparison on December 1
+
+These rank-local B200 medians use seeded BF16 operands. Time is in microseconds per launch or graph replay. The KDA rows include the gate computations the corresponding provider uses. A closing step has 63 prior tokens in the current chunk. Both ordinary and closing steps update their state. The native null slot is reserved. The T128 prefill starts from zero state and includes FlashKDA's final state output, with checkpoint export disabled. Receipts include each paired timing, the occupancy mask, command, source revision and log SHA-256. [Raw per-cell results](glm53-flash-bf16-attention-native.jsonl)
+
+| Engine stage | Local shape | IsoExec µs | Stock µs | IsoExec / stock | Validation and scope |
+| --- | --- | ---: | ---: | ---: | --- |
+| KDA prefill | H16, 8 requests × 128 tokens | 158.14 | 81.76 | 1.934× | Compared to FlashKDA, output rel-L2 0.00623. Eager. |
+| KDA ordinary decode | H16, 64 requests × 1 | 70.72 | 67.36 | 1.050× | Compared to fused recurrent, output rel-L2 0.00429. Eager. |
+| KDA chunk-closing decode | H16, 64 requests × 1 | 258.08 | 89.76 | 2.875× | Compared to fused recurrent, output rel-L2 0.00497. Every request closes a chunk here. Eager. |
+| Sparse MLA selected-key leaf | H8, B64, C512, table capacity 2048 | 41.44 | 25.28 | 1.640× | Deployed capacity, default graph plan vs FlashInfer. Repeated output and LSE checks use the provider's own schedule. |
+| Sparse MLA selected-key leaf | H16, B64, C512, forced capacity 512 | 16.56 | 26.96 | 0.614× | Persistent bounded diagnostic; production table capacity 2048 is measured separately. |
+| Sparse MLA selected-key leaf | H8, B64, C512, forced capacity 512 | 16.81 | 27.27 | 0.616× | Persistent bounded diagnostic. |
+| Sparse MLA selected-key leaf | H16, 256 prefill rows from one request ending at C512, forced capacity 512 | 29.00 | 32.00 | 0.906× | Persistent bounded diagnostic. |
+
+The short-selector candidate preserves the public score-ranked table ABI and computes only the engine's consumed ABS list directly when the allocated page-table width guarantees all visible keys fit. It retains K/gate and pooled-cache updates. A separate experimental checkout has compared all 69,696 physical member indices bit for bit with the scored path, with random, tied and NaN scores, shared/reordered pages, null rows and lengths through 2048. Shared-cache, production BF16 layer and replay tests run in the candidate CLI. Its timing is reported separately from the deployed engine figures.
+
 ## Run on one allocated B200
 
 Use the setup and pinned environment in the four-node instructions. Set `PYTHONPATH` to the audited IsoExec checkout and the public SkyRL fork. Run from the repository root with one visible GPU. Every tested head count measures a rank-local shard; TP4/8 communication and prefix-copy scheduling require running engines at those degrees. Use a separate process per cell so one unsupported native shape records a failure and leaves other cells runnable.
