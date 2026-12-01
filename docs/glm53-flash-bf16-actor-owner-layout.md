@@ -26,6 +26,14 @@ The receive layouts include independent uniform, concentrated, two-active and si
 | Checkpoint | 4096 | 1274 | 9 / 9 | 128 | 5 | yes | 2586.28 | 6134.47 | 2623.40 | 0.422× | 0.986× | 0.871–1.065 |
 | Even | 4097 | 4097 | 18 / 18 | 271 | 5 | yes | 3983.59 | 14348.83 | 3384.51 | 0.278× | 1.177× | 1.148–1.341 |
 
+## Previously measured owner regression checks
+
+Each replay here uses nine rounds with five fresh forward/backward calls per arm. The source is the real released router and the same inputs used by the earlier ordinary and concentrated owner comparison. All rows use declared batch 128. The row with 4,613 local tokens is the most loaded rank at M4096.
+
+| Layout | Prompt or synthetic rows | Actual owner rows | Nonempty / routed experts | Declared batch | GPU | Pool | IsoExec µs | Frozen µs | Stock µs | Iso / frozen | Iso / stock | Paired stock range |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| Checkpoint | 4096 | 4613 | 9 / 9 | 128 | 5 | yes | 2801.99 | 3157.35 | 2596.25 | 0.887× | 1.079× | 0.891–1.081 |
+
 The 1.10× median stock target was exceeded for the 4,097-row even fixture.
 The candidate median was lower than the frozen baseline in each comparison.
 
