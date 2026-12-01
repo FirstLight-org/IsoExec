@@ -9,6 +9,7 @@ The direct candidate starts a projection for each token and selected expert, wit
 | Production dispatch with stream-scoped router warmup | 1 | 2 | 91.63 | 113.06 | 82.34 | 1.11293× | 1.104–1.125 |
 | Persistent fallback | 8 | 2 | 393.07 | 389.81 | 357.06 | 1.10087× | 1.092–1.105 |
 | Graph-private router and concurrent shared expert | 1 | 4 | 92.15 | 115.20 | 83.42 | 1.10464× | 1.089–1.120 |
+| Combined production dispatch with graph-owned router barriers | 1 | 1 | 91.27 | 114.96 | 82.77 | 1.10267× | 1.090–1.114 |
 | Paired TMA, fused gate/up and activation | 1 | 5 | 98.34 | 111.46 | 82.86 | 1.18688× | 1.168–1.198 |
 | Down tiles complete the ordered fold | 1 | 5 | 92.22 | 111.47 | 82.72 | 1.11482× | 1.096–1.133 |
 | Paired TMA, concurrent shared expert | 1 | 3 | 92.48 | 110.40 | 82.96 | 1.11481× | 1.090–1.131 |
@@ -58,5 +59,32 @@ The per-stream router cache selected a two-kernel logit projection and selector 
 
 MegaGate now retains its reusable stream-local barrier for eager calls and allocates a small private barrier in each recorded graph. A warmed specialization can be recorded on a new stream. Two independent captured graphs each contain eight complete MegaGate kernels with real router weights and varying inputs. Both graphs were recorded on one stream and replayed on two others. On GPU 2, all 2,048 expert-ID and FP32 score words matched the independent fused router across 64 replays per graph in each connection setting. CUPTI showed 12 physically overlapping kernel pairs with one CUDA connection and 10 with eight connections. The raw measurements include all start and end timestamps.
 
+
+## Same-process route-slot ablation
+
+Each arm uses the same published BF16 weights, router binary, two captured input blocks, device, native tactic and timing process. Distinct direct implementations bind only their tensor maps and scheduling code to these weights. All outputs match independent scheduled expert evaluation for both inputs.
+
+| Arm | Median µs | Median / native |
+|---|---:|---:|
+| Stock vLLM TRT-LLM | 82.769 | 1.00000× |
+| Frozen persistent | 114.959 | 1.38891× |
+| Direct projections | 91.471 | 1.10513× |
+| Contiguous gate/up field | 91.107 | 1.10073× |
+| Contiguous field and single-row down descriptor | 91.267 | 1.10267× |
+
+The two final issue orders differed by less than one microsecond at the median. Their per-round order changed across the nine rotations.
+
+
+## Held-out projection geometry
+
+These nine-round device-event controls bind both layouts on the same GPU and use the supplied route IDs and signed FP32 weights, two independently sampled inputs and an independent dense expert oracle. The timings exclude the router and use the existing IsoExec persistent kernel as their control. Production admission requires a local single-token call and at least one full routed CTA wave in each projection. Layouts below this bound remain on the persistent operator.
+
+| H | Intermediate | Top-K | Policy declaration | Gate roots | Wave admission | Direct µs | Persistent µs | Direct / persistent |
+|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| 512 | 256 | 2 | 37 | 1 | no | 14.56 | 25.24 | 0.577× |
+| 2048 | 1024 | 6 | 47 | 1 | no | 29.34 | 36.41 | 0.806× |
+| 3072 | 1536 | 8 | 141 | 1 | yes | 57.55 | 63.26 | 0.910× |
+| 4096 | 1024 | 4 | 211 | 2 | no | 38.89 | 48.47 | 0.802× |
+| 4096 | 2048 | 8 | 211 | 1 | yes | 86.24 | 88.75 | 0.972× |
 Issuing FC1 tiles from a single field together reduced the compact expert-bank median from 96.94 µs to 94.66 µs for 32 consecutive tiles. The raw sweep records 15 issue orders and the endpoint oracle. A full-layer stock comparison is required to qualify any ordering.
 
