@@ -358,6 +358,22 @@ cd "$RUN_ROOT/combined-runtime"
 PYTHONPATH="$PWD:$PYTHONPATH" "$PY" "$RUN_ROOT/combined-harness/scripts/bench_glm_flash_bf16_attention_scheduler.py" --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --gsm-waves 10 --ablate-kda-root --o-control-tree "$RUN_ROOT/kda-o-control" --expect-persistent-moe --expect-kda-roots --expect-length live --expect-kda fused --expect-kda-prefill packed
 ```
 
+### Recurrent decode state scheduling on arbitrary batches
+
+The reference uses the frozen CUDA sources of `530ec8b3`. It runs a per-head row kernel followed by a persistent, double-buffered state kernel with four independent 32-value slices. The CTA-local experiment `79275270` evaluates the exact same four slices in sequence on the producer CTA. Both read and publish the same cache ABI, including the BF16 high rail and the low and carry planes representing the complete FP32 state. [`decode_rec.cu`](../isoexec/ops/kda/glm_sm100/csrc/decode_rec.cu)
+
+The KDA O dispatch checks the actual row count and the segment GEMM operands. Its crossover is 64 rows for one or two leaves and 256 for four or eight. Segment GEMM requires a positive multiple of 16 output columns and an integral number of 64-wide K blocks in each leaf. The other rows use the same tree over separately materialized leaves. A CPU test exercised the production branch for every M from 1 through 385, across four leaf counts and three N/K geometries (4,620 decisions). The decoder maps the actual request and head indices and reads each position and slot mask at replay time. The generic kernel accepts arbitrary batches within its documented CUDA grid limits. [Production dispatch and operand checks](../isoexec/ops/kda/glm_sm100/engine.py)
+
+On one B200 the minimal one-head close/reopen test and the H16 and H8 cases checked each token, the whole record after every step, and the final FP32 state against whole-sequence training. Independent capacities of 23, 79 and 167 exercised randomly pausing and re-admitting requests, nonzero FP32 initial states, a nonzero sentinel for the protected null block, negative and zero padding slots, and changing cache positions within captured graphs. Each inactive slot's bytes stayed identical through its pause. [Gated commands, source hashes and results](glm53-flash-bf16-attention-native.jsonl)
+
+Each timing uses official layer-0 weights and stops after the local output projection, before TP communication. The first three numbers are median layer graph times from nine uncontended alternating timing intervals per provider, with eight replays per interval. Each alternative matched the released IsoExec output and cache bytes. The last column reports relative L2 from the IsoExec FP32 local output and reconstructed state to stock vLLM. The separate CUPTI run reports the original row + state, candidate recurrent kernel and stock fused recurrent kernel. A direct-state candidate retains the original row launch, so its candidate recurrent column covers the state kernel alone. [Raw timings, every context length, frozen-source hashes and CUPTI](glm53-flash-bf16-attention-native.jsonl)
+
+| Candidate | Local geometry | Initial context lengths | Released / candidate / stock, µs | Candidate / released | Candidate / stock | Released row + state / candidate / stock recurrent, µs | Stock output / state relative L2 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CTA-local | TP4 H16, B128 | two requests per residue | 120.59 / 139.90 / 85.99 | 1.160× | 1.627× | 41.66 + 33.25 / 96.54 / 48.83 | 0.00491 / 0.00440 |
+
+At H16/B128 the CTA-local path spends more time in its recurrent kernel than the two released kernels together. These measurements keep the two-pass implementation as the default. B79 with history seed 8191 and B167 with history seed 9301 were reserved as holdouts before timing.
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
