@@ -39,3 +39,14 @@ On successful return the supervisor reaped six known descendants in the IsoExec 
 The same-card IsoExec run sampled different token IDs from the initial run at 42 of 44 aligned positions. Replaying the new 13 trajectories through the four-layer IsoExec trainer independently matched all 44 returned FP32 scores, with maximum absolute difference 0 nats. In the same-card stock run the cross-program replay again differed on 44 of 44 scores, with maximum absolute difference 0.05720115 nats. Both wire hashes and exact per-trajectory IDs match the corresponding serving records. Across both IsoExec runs the trainer reproduced 88 of 88 returned scores from 26 requests. [Matching trajectory and trainer receipts](glm53-flash-bf16-skyrl-four-layer-bb9b7fde.jsonl)
 
 The public GSM8K recipe explicitly disables MoE routing replay in both arms. Its SkyRL client sends the ordinary token generation request. The upstream eight-node DAPO full-finetuning example defaults to returning expert routes via the packed SkyRL endpoint and replaying them in Megatron. These qualification runs exercise the GSM8K configuration. [GSM8K recipe](../examples/run_glm53_flash_gsm8k.py) and [pinned DAPO recipe](https://github.com/zanderjiang/SkyRL/blob/2a736b05d00627d31abec33c288bd5f68bbb32f2/examples/train/glm5_3_flash/run_dapo_glm5p3_flash_fullft_sync_8node.sh#L49)
+
+## Backward through the sampled-token loss
+
+On one B200 the four-layer BF16 trainer replayed two independent requests from the routed SkyRL qualification, including their sampled tokens. The padded training batch had sequence lengths 53 and 132. The four sampled FP32 scores matched the serving receipt. Differentiating their mean negative log probability produced 118,523,904 BF16 elements across the input of the sparse attention block and its seven named trainable tensors. All eight tensors matched the previous implementation bit for bit in two independent processes loading different CUDA binaries. This check exercises the language-model loss and the sparse attention backward. It covers one rank, four layers and one loss evaluation. [Gradient hashes and native machine-code inventory](glm53-flash-bf16-sparse-training-replay.json) · [Replay script](../scripts/check_glm_flash_sparse_training_replay.py)
+
+To compare two checkouts with an existing four-layer serving receipt, run the following command from the candidate checkout. The inputs file must be the tokenized prompts that produced the receipt.
+
+```bash
+python scripts/check_glm_flash_sparse_training_replay.py --serving "$SERVING_DIR" \
+  --inputs "$PROMPT_MANIFEST" "$BASELINE_CHECKOUT" "$CANDIDATE_CHECKOUT"
+```

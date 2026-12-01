@@ -1,0 +1,141 @@
+{
+  "checkouts": [
+    "9af450723fa4cdcfb1a855a0cbb84aa36dd4d6a6",
+    "2b7a0558"
+  ],
+  "physical_gpu": "5",
+  "raw_log_sha256": "1ad068a46e0e6f21ebb55186f4c7eec24b3c2a27521cce52842fae8cd4dad581",
+  "runs": [
+    {
+      "gradient_hashes": {
+        "input": {
+          "elements": 1081344,
+          "dtype": "torch.bfloat16",
+          "sha256": "66810ec7fe56d7be6be8500d6465527e03d819f067dcbd8ffaee9b0fd97960e2"
+        },
+        "q_a_proj": {
+          "elements": 6291456,
+          "dtype": "torch.bfloat16",
+          "sha256": "394189cefefdd826e3b908c6e6ef78e16c3d98b7158186587bb6153066437768"
+        },
+        "q_b_proj": {
+          "elements": 25165824,
+          "dtype": "torch.bfloat16",
+          "sha256": "bae54141fc8102f736a5a6083190a5df97d13a72e092d8f7bbe9f898ba22286d"
+        },
+        "kv_a_proj_with_mqa": {
+          "elements": 2097152,
+          "dtype": "torch.bfloat16",
+          "sha256": "41d11bab4f44286ba8910e0d5c247894b61a075dfc75cf732996bd4cdbd32562"
+        },
+        "o_proj": {
+          "elements": 67108864,
+          "dtype": "torch.bfloat16",
+          "sha256": "7323ebf2f7d80df34623c6abd5b307bb39d967e8e4b415652408ad0ff2dab6ad"
+        },
+        "kv_b_proj": {
+          "elements": 16777216,
+          "dtype": "torch.bfloat16",
+          "sha256": "06ba969af3e41019d952e142c7ddb7f5cced4bbd5ab696b2f20381cc49b491cc"
+        },
+        "q_a_norm": {
+          "elements": 1536,
+          "dtype": "torch.bfloat16",
+          "sha256": "6eb1861861cd04d68c6dda5510e6023337f2af730e1d9ae7de633b1fc044dcbc"
+        },
+        "kv_a_norm": {
+          "elements": 512,
+          "dtype": "torch.bfloat16",
+          "sha256": "7ed490a13a334b788d183c245de188cc535d6bb872db426a7f6961617ba105c0"
+        }
+      },
+      "score_hash": "ba290cb05764326777258110a60c97fa7e4d88284d906933f96cf5ca0cd86a51",
+      "sequence_lengths": [
+        53,
+        132
+      ],
+      "sampled": 4,
+      "prompts": [
+        1022,
+        3100
+      ],
+      "checkpoint": "e4ed5b06a397c1c6d03d3663bc8ee8b5517e1d66aa6d3151dc524ae0058782c8",
+      "extension": "22c07b4ca3dff1b59584c49b28610573273049b04b31be64aa1cc72c7b1e98b4",
+      "program": "7a0d79a198642e84"
+    },
+    {
+      "gradient_hashes": {
+        "input": {
+          "elements": 1081344,
+          "dtype": "torch.bfloat16",
+          "sha256": "66810ec7fe56d7be6be8500d6465527e03d819f067dcbd8ffaee9b0fd97960e2"
+        },
+        "q_a_proj": {
+          "elements": 6291456,
+          "dtype": "torch.bfloat16",
+          "sha256": "394189cefefdd826e3b908c6e6ef78e16c3d98b7158186587bb6153066437768"
+        },
+        "q_b_proj": {
+          "elements": 25165824,
+          "dtype": "torch.bfloat16",
+          "sha256": "bae54141fc8102f736a5a6083190a5df97d13a72e092d8f7bbe9f898ba22286d"
+        },
+        "kv_a_proj_with_mqa": {
+          "elements": 2097152,
+          "dtype": "torch.bfloat16",
+          "sha256": "41d11bab4f44286ba8910e0d5c247894b61a075dfc75cf732996bd4cdbd32562"
+        },
+        "o_proj": {
+          "elements": 67108864,
+          "dtype": "torch.bfloat16",
+          "sha256": "7323ebf2f7d80df34623c6abd5b307bb39d967e8e4b415652408ad0ff2dab6ad"
+        },
+        "kv_b_proj": {
+          "elements": 16777216,
+          "dtype": "torch.bfloat16",
+          "sha256": "06ba969af3e41019d952e142c7ddb7f5cced4bbd5ab696b2f20381cc49b491cc"
+        },
+        "q_a_norm": {
+          "elements": 1536,
+          "dtype": "torch.bfloat16",
+          "sha256": "6eb1861861cd04d68c6dda5510e6023337f2af730e1d9ae7de633b1fc044dcbc"
+        },
+        "kv_a_norm": {
+          "elements": 512,
+          "dtype": "torch.bfloat16",
+          "sha256": "7ed490a13a334b788d183c245de188cc535d6bb872db426a7f6961617ba105c0"
+        }
+      },
+      "score_hash": "ba290cb05764326777258110a60c97fa7e4d88284d906933f96cf5ca0cd86a51",
+      "sequence_lengths": [
+        53,
+        132
+      ],
+      "sampled": 4,
+      "prompts": [
+        1022,
+        3100
+      ],
+      "checkpoint": "e4ed5b06a397c1c6d03d3663bc8ee8b5517e1d66aa6d3151dc524ae0058782c8",
+      "extension": "b3251973cbc4e22c566406ec17b640e78d0b44e09a2f40b7e5628a79025dd233",
+      "program": "7a0d79a198642e84"
+    }
+  ],
+  "sparse_sass": {
+    "_ZN38_GLOBAL__N__26fefd2a_6_bwd_cu_54f96aa513reduce_kernelILi8EEEvPKfPKilPK4int2Pfiiiii": {
+      "instructions": 384,
+      "atomic_or_reduction_stores": [],
+      "fp32_add": 16
+    },
+    "_ZN38_GLOBAL__N__26fefd2a_6_bwd_cu_54f96aa521reduce_one_key_kernelEPKfPK4int2Pfiiii": {
+      "instructions": 664,
+      "atomic_or_reduction_stores": [],
+      "fp32_add": 140
+    },
+    "_ZN38_GLOBAL__N__26fefd2a_6_bwd_cu_54f96aa513ranges_kernelEPKilS1_iiiiiP4int2": {
+      "instructions": 208,
+      "atomic_or_reduction_stores": [],
+      "fp32_add": 0
+    }
+  }
+}
