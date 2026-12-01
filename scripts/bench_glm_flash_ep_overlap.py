@@ -5,6 +5,7 @@ import os
 import statistics
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -35,6 +36,56 @@ def inputs(rows, hidden, experts, generator, skew):
     return x, ids, torch.softmax(scores, -1).gather(1, order).contiguous()
 
 
+class WireAudit:
+    """Retain existing tensor references in an untimed pass, without inserting work into NCCL's stream."""
+    def __init__(self, transport):
+        self.transport = transport
+        self.rank, self.size = transport.rank, transport.size
+        self.sent = []
+        self.received = []
+
+    def a2a(self, x, send, recv):
+        self.sent.append((x, tuple(send), tuple(recv)))
+        out = self.transport.a2a(x, send, recv)
+        self.received.append(out)
+        return out
+
+    def a2a_into_async(self, out, x, send, recv):
+        self.sent.append((x, tuple(send), tuple(recv)))
+        self.received.append(out)
+        return self.transport.a2a_into_async(out, x, send, recv)
+
+
+def audit_wire(run_capacity, comm, plans):
+    reference = None
+    combine = ep.single.combine
+    for name in plans:
+        observed = WireAudit(comm)
+        operands = []
+        def observe(roots, home, scores, width, **kw):
+            operands.extend((roots, home, scores))
+            return combine(roots, home, scores, width, **kw)
+        with patch.object(ep.single, "combine", observe):
+            out = run_capacity(name, observed)
+        torch.cuda.synchronize()
+        tensors = [t for t, _, _ in observed.sent] + observed.received + operands + [out]
+        wire_types = (torch.bfloat16, torch.int64, torch.float32)
+        types = wire_types * 2 + (torch.float32, torch.int32, torch.float32, torch.bfloat16)
+        splits = [(send, recv) for _, send, recv in observed.sent]
+        ok = tuple(t.dtype for t in tensors) == types and bool(torch.isfinite(out).all())
+        if reference is None:
+            reference = tensors, splits
+        else:
+            ref, ref_splits = reference
+            ok = ok and splits == ref_splits and all(
+                a.shape == b.shape and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+                for a, b in zip(tensors, ref, strict=True))
+        valid = torch.tensor(int(ok), device="cuda")
+        dist.all_reduce(valid, op=dist.ReduceOp.MIN)
+        if not valid.item():
+            raise RuntimeError(f"{name}: wire encoding, payload bits, route mapping, weights, or output differs")
+
+
 def run(args, comm):
     rank, size = comm.rank, comm.size
     e = size * args.local_experts
@@ -52,14 +103,30 @@ def run(args, comm):
             target[-1:].copy_(value)
     local = PackedExperts(local_ids, gu, dn)
     schedule = SimpleNamespace(top_k=8)
-    plans = ("serial", "split", "dispatch", "return")
+    plans = ("serial", "split", "dispatch", "return", "dispatch_dense")
+    if args.check_eager:
+        # The dynamic prefill path also permits an empty home rank that still owns remote routes.
+        common = torch.Generator(device="cuda").manual_seed(1651)
+        router = torch.randn(e, args.hidden, generator=common, dtype=torch.bfloat16, device="cuda")
+        bias = torch.zeros(e, device="cuda")
+        for n in (rank * 5, 9 + rank):
+            x = torch.randn(n, args.hidden, generator=g, dtype=torch.bfloat16, device="cuda")
+            expected = ep.ep_moe_forward(x, router, bias, local, schedule, emap=emap, comm=comm, overlap="serial")
+            for mode in plans[1:]:
+                actual = ep.ep_moe_forward(x, router, bias, local, schedule, emap=emap, comm=comm, overlap=mode)
+                neq = (expected.view(torch.int16) != actual.view(torch.int16)).sum()
+                dist.all_reduce(neq)
+                if neq.item():
+                    raise RuntimeError(f"{mode}: uneven dynamic prefill differs by {neq.item()} BF16 words")
+        if rank == 0:
+            print("eager_uneven_and_empty_rank_bitwise=pass", flush=True)
     for rows in args.rows:
         batches = [inputs(rows, args.hidden, e, g, args.skew) for _ in range(2)]
         buffers = tuple(t.clone() for t in batches[0])
         ladder = ep.capacity_ladder(rows, 8, size)
         cap = max(ep.choose_capacity(ids, emap, comm, ladder)[0] for _, ids, _ in batches)
-        def call(plan):
-            return ep.ep_moe_forward_capacity(*buffers, local, schedule, emap=emap, comm=comm, capacity=cap, overlap=plan)
+        def call(plan, transport=comm):
+            return ep.ep_moe_forward_capacity(*buffers, local, schedule, emap=emap, comm=transport, capacity=cap, overlap=plan)
 
         # Warm the exact addresses and shapes outside capture. Keep one stream/collective order per rank.
         graphs = {}
@@ -74,6 +141,7 @@ def run(args, comm):
         for batch in batches:
             for buf, t in zip(buffers, batch):
                 buf.copy_(t)
+            audit_wire(call, comm, plans)
             ref = call("serial")
             for name, (graph, out) in graphs.items():
                 graph.replay()
@@ -97,8 +165,17 @@ def run(args, comm):
                 samples[name].append(elapsed.item())
         if rank == 0:
             print(json.dumps(dict(ep=size, rows_per_rank=rows, hidden=args.hidden, inter=args.inter, local_routed=args.local_experts,
-                                  capacity_per_peer=cap, skew=args.skew, input_sets=2, mismatch_words=0,
+                                  capacity_per_peer=cap, skew=args.skew, input_sets=2, mismatch_words=0, wire_and_combine_bitwise=True,
+                                  cuda_device_max_connections=os.getenv("CUDA_DEVICE_MAX_CONNECTIONS", "driver default"),
                                   median_us={k: statistics.median(v) for k, v in samples.items()}, round_us=samples)), flush=True)
+        if args.profile:
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStart()
+            for name in plans:
+                with torch.cuda.nvtx.range(f"glm_ep/{name}/{rows}"):
+                    graphs[name][0].replay()
+                    torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
         del graphs, graph, out
 
 
@@ -111,6 +188,9 @@ def main():
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--replays", type=int, default=10)
     parser.add_argument("--skew", action="store_true")
+    parser.add_argument("--check-eager", action="store_true",
+                        help="exercise the real router; its global expert count must be supported (Flash uses 288)")
+    parser.add_argument("--profile", action="store_true", help="emit a cudaProfilerApi range and label one replay per plan")
     args = parser.parse_args()
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(minutes=3), device_id=torch.device("cuda", torch.cuda.current_device()))

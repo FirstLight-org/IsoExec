@@ -504,7 +504,8 @@ class Rungs:
 
     def run(self) -> None:
         capacity, largest = self._choose(self.ladder)
-        self.largest = max(self.largest, largest)
+        if largest is not None:  # singleton full-capacity buckets require no peer counts
+            self.largest = max(self.largest, largest)
         self.chosen[capacity] = self.chosen.get(capacity, 0) + 1
         STATS["rung_replays"][capacity] = STATS["rung_replays"].get(capacity, 0) + 1
         record = self.records[capacity]

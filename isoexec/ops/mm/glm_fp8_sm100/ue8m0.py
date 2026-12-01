@@ -227,11 +227,16 @@ def project_codes(a, sa, weight, *, schedule, tp_degree=1, dtype=torch.float32, 
     _device(a)
     if a.ndim != 2 or weight.codes.ndim != 2 or a.shape[1] != weight.k or a.dtype != torch.float8_e4m3fn:
         raise ValueError("expected E4M3 A[M,K] and W[N,K]")
-    m, k = a.shape
-    n = weight.n
-    segments = schedule.local_segments(n, k, tp_degree)
+    segments = schedule.local_segments(weight.n, weight.k, tp_degree)
     if tp_degree > 1 and dtype != torch.float32:
         raise ValueError("cast after merging the FP32 K shards")
+    return _project_local_codes(a, sa, weight, segments=segments, dtype=dtype, out=out)
+
+
+def _project_local_codes(a, sa, weight, *, segments, dtype=torch.float32, out=None):
+    """Run the local projection with the segment count supplied by its owning numerical program."""
+    m, k = a.shape
+    n = weight.n
     if dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("FP32 or BF16 output")
     if out is None:

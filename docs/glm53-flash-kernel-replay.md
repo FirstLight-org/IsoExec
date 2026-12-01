@@ -78,3 +78,39 @@ The bounded persistent sparse leaf took 1.58 times the native backend latency. B
 The integer layout checks passed in 36 combinations of route count, expert count and routing skew. Outputs were checked after changing the input across seven rounds, including disjoint row ownership and padding. Compute Sanitizer synccheck reported zero errors for the one-CTA and parallel implementations at 3,073 routes, 37 groups with skewed routing. This test exercises the auxiliary layout kernels. Full routed expert replay versus vLLM, the grouped GEMM proxy fence, EP8, and the four-node five-step run require separate evidence.
 
 A separate B200 synccheck run filtered to `dualrail_persist_kernel` completed with zero errors for 65 query rows, context 129, H8 and FP8 KV. The replay checked both the full 33-tile list and the bounded three-tile list, plus equality of output and LSE after input replacement. The GPU had no other compute PID at the start or end. Racecheck and the grouped GEMM sanitizer run are still open.
+
+## GLM FP8 expert parallelism
+
+The engine can overlap computation of the home shared expert with NCCL communication. `ISOEXEC_GLM53_EP_OVERLAP` selects `serial` (the integration default), `split` (separate shared and routed computation, with waits), `dispatch` (grouped shared expert during input dispatch), `return` (grouped shared expert during the return), or `dispatch_dense` (same shared FP8 projections on the original home rows during dispatch). Dynamic prefill and fixed-capacity decode use the same scheduling option. Configure the same mode for every rank before graph capture. The GSM8K launcher forwards the setting to IsoExec's actors. The simulator and EP1 use their existing transport.
+
+The named input at dispatch is the BF16 token row and its int64 local expert ID. A receiving expert applies the existing per-128-channel activation quantizer. The return payload is the complete, unweighted FP32 result of that expert's down projection. The home rank multiplies by the unchanged FP32 route weight and adds in ascending global expert ID order. The shared FP32 root is added last before the final BF16 rounding. NCCL moves the bytes. The input waits precede the routed GEMM; the return wait precedes the combine. The local write to the shared slot is disjoint from NCCL's output slice. The dense variant uses the same segment counts, scales, SwiGLU clamp, activation rounding and final FP32 root. The benchmark's untimed audit compares both ends of the three transfers, their splits, the FP32 combine table, its canonical slot map, route weights and the returned BF16 words.
+
+The first split implementation exposed the extra cost of running the shared expert as a one-expert group. Its inputs are already in token order. The dense variant removes that layout, padding and output gather. Padding also applies to the EP exchange. For two home tokens, top-8 and EP8, the existing capacity ladder has only 16 slots per peer. A rank allocates 128 route slots for 16 real routes, including its self peer. The engine can now select that single safe capacity without exchanging counts and synchronizing the host. For shapes with multiple capacities it still exchanges counts. Timing the graph alone excludes this host decision.
+
+Measured on two B200s with CUDA graph replay of the fixed-capacity exchange, shared expert included. Per rank there were 36 routed experts plus the shared one, H=4096, I=2048 and top-8. Inputs and FP8 weights were synthetic; row counts are per rank. Each cell is the median over five interleaved rounds of the slowest rank's device time, in microseconds. Each round timed five graph replays. These are measurements on a shared host.
+
+| Home rows per rank | Serial | Separate, waited | Overlap dispatch | Overlap return | Dense shared during dispatch |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 234.2 | 263.1 | 207.3 | 233.9 | 207.8 |
+| 8 | 292.1 | 320.3 | 274.2 | 303.3 | 267.9 |
+| 32 | 358.6 | 385.0 | 332.9 | 359.1 | 330.2 |
+| 256 | 576.9 | 591.4 | 523.7 | 531.0 | 518.8 |
+| 1024 | 1338.2 | 1277.3 | 1205.1 | 1203.1 | 1202.7 |
+
+The full 45-layer Flash program has digest `25def2ebe5a383c3` before and after this change. The 45-layer collective preflight digest is `82baad9f7188a3b1` in both revisions. A separate EP2 audit retained all 288 routed experts (144 per rank) and the replicated shared expert, set `CUDA_DEVICE_MAX_CONNECTIONS=1`, and skewed traffic towards the first eight experts. Two input sets at 2, 17, 128 and 1024 rows per rank matched the serial transport byte for byte, as did the combine operands. All four alternative graphs produced zero BF16 word mismatches after replay. Uneven eager prefill, including a rank with no home tokens, also matched. Other GPU jobs were present by the end of this run and large-row timings fluctuated. These results use synthetic weights. EP8 checkpoint runs and the five-step vLLM comparison are pending. [Per-round measurements for both EP2 runs](glm53-flash-ep2-graph-replay.jsonl)
+
+On one allocated eight-GPU engine node, use its production CUDA connection setting and run both route distributions. The benchmark uses real NCCL and timed graph replays. It also replays after replacing fixed-address inputs, and can exercise uneven eager prefill including a rank with no home tokens. Preserve failed runs.
+
+```bash
+cd "$CODE/IsoExec"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export CUDA_DEVICE_MAX_CONNECTIONS=1
+set -euo pipefail
+mkdir -p "$RUN_ROOT/kernel-replay"
+"$PY" -m torch.distributed.run --standalone --nproc-per-node=8 scripts/bench_glm_flash_ep_overlap.py \
+  --rows 2 8 32 256 1024 --check-eager | tee "$RUN_ROOT/kernel-replay/ep8-uniform.log"
+"$PY" -m torch.distributed.run --standalone --nproc-per-node=8 scripts/bench_glm_flash_ep_overlap.py \
+  --rows 2 17 128 1024 --skew --check-eager | tee "$RUN_ROOT/kernel-replay/ep8-skew.log"
+```
+
+The exchange benchmark starts with routed IDs and weights and ends at the home combine. It excludes the router, choosing the capacity and TP home-row gather. Read those costs from the unprofiled five-step run and a separate GPU trace. Compare `serial` and the preferred overlap variant with the same checkpoint, schedule, topology and seeds, in separate run directories. Use the native arm of the four-node runbook for the vLLM comparison.

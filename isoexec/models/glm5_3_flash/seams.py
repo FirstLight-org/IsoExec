@@ -822,7 +822,7 @@ class Fp8CheckpointProjections:
                                     routed_scale=ROUTED_SCALE)
         run = lambda x, i, s, capacity: lane.ep_moe_forward_capacity(x, i, s, packed, plan, emap=ep.emap,
                                                                     comm=ep.comm, capacity=capacity)
-        choose = lambda rungs: lane.choose_capacity(ids, ep.emap, ep.comm, rungs)
+        choose = lambda rungs: lane.choose_capacity(ids, ep.emap, ep.comm, rungs, measure_largest=False)
         if not graphs.capturing():
             capacity, largest = choose(ladder)
             EP_DECODE["eager"][capacity] = EP_DECODE["eager"].get(capacity, 0) + 1

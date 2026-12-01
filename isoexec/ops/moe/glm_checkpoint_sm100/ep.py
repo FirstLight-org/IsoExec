@@ -38,7 +38,7 @@ def contiguous_map(experts, size, shared="home"):
 def _exchange_mode(comm, emap, mode):
     if mode is None:
         mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP", "serial")
-    if mode not in ("serial", "split", "dispatch", "return"):
+    if mode not in ("serial", "split", "dispatch", "return", "dispatch_dense"):
         raise ValueError(f"unknown GLM EP overlap mode {mode!r}")
     if comm.size == 1 or not emap.shared_home or not hasattr(comm, "a2a_into_async"):
         return "serial"
@@ -56,17 +56,42 @@ def _shared_rows(x, local, options):
     return roots.index_select(0, dest)
 
 
+def _dense_shared_rows(x, local, options):
+    """A home expert has one input row per token in order. Its two FP8 K chains need no route layout or gather."""
+    from isoexec.ops.mm.glm_fp8_sm100 import ue8m0 as mm
+
+    def project(a, scales, packed, segments):
+        w = mm.Ue8m0Weight(packed.codes[-1], packed.exponents[-1], packed.scales[-1])
+        return mm._project_local_codes(a, scales, w, segments=segments, dtype=torch.float32)
+
+    if x.shape[0] == 0:
+        return x.new_empty(x.shape, dtype=torch.float32)
+    gate_segments, down_segments = options.get("segments", (1, 1))
+    codes, scales = mm.quantize(x)
+    gu = project(codes, scales, local.gate_up, gate_segments)
+    codes, scales = mm._dg().glm_fp8_swiglu_quantize(gu)
+    return project(codes, scales, local.down, down_segments)
+
+
 def _exchange_split(x, scores, local, comm, send_rows, send_lids, send, recv, home_rows, mode, options):
     """The shared expert is independent of every routed row until the final ordered combine."""
+    if send_rows.dtype != torch.bfloat16 or send_lids.dtype != torch.int64 or scores.dtype != torch.float32:
+        raise TypeError("GLM EP requires BF16 dispatch rows, int64 local expert IDs and FP32 route weights")
     nrecv, nsend = sum(recv), sum(send)
     rows = x.new_empty((nrecv, x.shape[1]))
     lids = send_lids.new_empty(nrecv)
     incoming_rows = comm.a2a_into_async(rows, send_rows, send, recv)
     incoming_ids = comm.a2a_into_async(lids, send_lids, send, recv)
-    shared = _shared_rows(x, local, options) if mode == "dispatch" else None
+    shared = None
+    if mode == "dispatch":
+        shared = _shared_rows(x, local, options)
+    elif mode == "dispatch_dense":
+        shared = _dense_shared_rows(x, local, options)
     incoming_rows.wait()
     incoming_ids.wait()
     roots, dest = single.expert_rows(rows, None, lids, local, **options)
+    if roots.dtype != torch.float32:
+        raise TypeError("GLM EP returns the unweighted FP32 down-projection root")
     send_back = roots.index_select(0, dest)
     # NCCL fills the prefix directly. The local expert writes only to the suffix.
     table = roots.new_empty((nsend + x.shape[0], x.shape[1]))
@@ -77,6 +102,8 @@ def _exchange_split(x, scores, local, comm, send_rows, send_lids, send, recv, ho
         returning.wait()
     elif mode == "return":
         shared = _shared_rows(x, local, options)
+    if shared.dtype != table.dtype:
+        raise TypeError("GLM shared and routed roots must have the same FP32 encoding")
     table[nsend:].copy_(shared)
     shared_slot = nsend + torch.arange(x.shape[0], dtype=torch.int32, device=x.device)[:, None]
     home = torch.cat((home_rows().int(), shared_slot), dim=1)
@@ -149,10 +176,12 @@ def capacity_ladder(tokens, top_k, size, factors=LADDER_FACTORS):
     return tuple(ladder) + (full,)
 
 
-def choose_capacity(ids, emap, comm, ladder):
-    """The capacity of this step for ``ids [T, top_k]`` (collective, one host sync, OUTSIDE a captured graph): the
-    smallest capacity of ``ladder`` holding the largest per-(source, owner) routed count of the group; identical on
-    every rank. Returns ``(capacity, largest count)``."""
+def choose_capacity(ids, emap, comm, ladder, *, measure_largest=True):
+    """Choose the smallest rung that holds every peer's routes. Ranks agree on the largest count by a collective
+    outside graph capture. With a single guaranteed rung, callers may skip measurement and receive (capacity, None)."""
+    # Even if every route targets one peer, this bucket fits. The engine needs only its choice.
+    if not measure_largest and len(ladder) == 1 and ladder[0] == ids.numel():
+        return ladder[0], None
     owner_tab, _ = emap.tables(comm.rank, ids.device)
     owner = owner_tab.index_select(0, ids.reshape(-1).long())
     counts = torch.zeros(comm.size, dtype=torch.int64, device=ids.device).scatter_add_(0, owner, torch.ones_like(owner))

@@ -380,3 +380,13 @@ def test_the_records_of_a_fake_run_feed_the_report(device):
                  key="l3").capture_all()
     rep = preflight.pool_growth_report({"r0": pool.records}, ep=2, local_experts=145, moe_layers=1, size_of={8: 16})
     assert rep["ok"] and rep["ranks"]["r0"][0]["pool"] == size and rep["ranks"]["r0"][0]["largest_capacity"] == 32
+
+
+def test_only_full_capacity_needs_no_peer_count_on_the_engine():
+    import torch
+    from isoexec.ops.moe.glm_checkpoint_sm100 import ep
+
+    ids = torch.empty((2, 8), dtype=torch.int32)
+    ladder = ep.capacity_ladder(2, 8, 8)
+    assert ladder == (16,)
+    assert ep.choose_capacity(ids, None, None, ladder, measure_largest=False) == (16, None)
