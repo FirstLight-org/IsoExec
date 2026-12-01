@@ -149,17 +149,19 @@ def convolution(args):
         meta = SimpleNamespace(nums_dict={8: launch}, batch_ptr=batch_ptr, token_chunk_offset_ptr=offsets)
         return Pair(lambda: ops.varlen(x, weights, cu_seqlens=cu, conv_state=state, cache_indices=slots,
                                        has_initial_state=has),
-                    lambda: causal_conv1d_fn(x.T, weights, None, native_state, cu, slots, has,
+                    lambda: causal_conv1d_fn(x.T, native_weights, None, native_state, cu, slots, has,
                                              activation="silu", metadata=meta).T,
                     "vllm.mamba.ops.causal_conv1d_fn")
 
     seed = rand(*state.shape)
+    native_x = x.clone()
     def reset():
+        native_x.copy_(x)  # stock recurrent convolution overwrites its input in place
         state.copy_(seed)
         native_state.copy_(seed)
 
     return Pair(lambda: ops.update(x, state, weights, cache_indices=slots),
-                lambda: causal_conv1d_update(x, native_state, weights, activation="silu", conv_state_indices=slots),
+                lambda: causal_conv1d_update(native_x, native_state, native_weights, activation="silu", conv_state_indices=slots),
                 "vllm.mamba.ops.causal_conv1d_update", reset=reset)
 
 
