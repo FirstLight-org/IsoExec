@@ -143,9 +143,27 @@ def measure(funcs, rounds, replays, modes):
         clean.append(not bool(busy.item()))
     pynvml.nvmlShutdown()
     os.environ["ISOEXEC_GLM53_EP_OVERLAP"] = modes["isoexec"]
-    medians = {key: statistics.median([t for t, ok in zip(times, clean) if ok] or times)
+    medians = {key: statistics.median([t for t, ok in zip(times, clean) if ok]) if any(clean) else None
                for key, times in samples.items()}
     return medians, samples, clean
+
+
+def latency_ratios(phase, samples, clean):
+    """Compare like execution modes on exactly the same unoccupied interleaved rounds."""
+    pairs = {"decode_graph" if phase == "decode" else "prefill_eager": ("isoexec", "vllm")}
+    if phase == "prefill" and "isoexec_graph" in samples:
+        pairs["prefill_graph"] = ("isoexec_graph", "vllm_graph")
+    ratios = {}
+    for label, (candidate, native) in pairs.items():
+        paired = [(a, b) for a, b, ok in zip(samples[candidate], samples[native], clean, strict=True) if ok]
+        if paired:
+            ours, theirs = zip(*paired)
+            round_ratios = [a / b for a, b in paired]
+            ratios[label] = dict(ratio=statistics.median(ours) / statistics.median(theirs),
+                                 min_paired=min(round_ratios), max_paired=max(round_ratios), rounds=len(paired))
+        else:
+            ratios[label] = None
+    return ratios
 
 
 def run(args, cfg, device):
@@ -266,6 +284,7 @@ def run(args, cfg, device):
                                       transport=transport, graph_transport=graph_transport if phase == "decode" or capture_prefill else None,
                                       graph_replay=phase == "decode", overlap=os.environ["ISOEXEC_GLM53_EP_OVERLAP"],
                                       checks=checks, median_us=med, round_us=samples, clean_rounds=clean,
+                                      isoexec_over_trtllm=latency_ratios(phase, samples, clean),
                                       replays_per_round=args.replays, control_overlap=args.control_overlap,
                                       rl_replay_count=args.observed.get(phase, {}).get(tokens),
                                       capture_prefill=capture_prefill, **info)), flush=True)

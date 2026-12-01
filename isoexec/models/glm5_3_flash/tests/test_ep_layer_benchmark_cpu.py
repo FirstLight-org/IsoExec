@@ -45,7 +45,7 @@ def test_two_prefill_captures_release_previous_graphs_outside_capture(monkeypatc
     monkeypatch.setattr(bench, "autotune", lambda **kw: nullcontext())
     monkeypatch.setattr(bench, "set_forward_context", lambda *args, **kw: nullcontext())
     monkeypatch.setattr(bench, "graph_capture", lambda _: nullcontext(SimpleNamespace(stream=None)))
-    monkeypatch.setattr(bench, "measure", lambda *args: ({}, {}, [True]))
+    monkeypatch.setattr(bench, "measure", lambda funcs, *_: ({}, {k: [1.] for k in funcs}, [True]))
     weights = SimpleNamespace(router=torch.zeros((1, 4)), top_k=8)
     monkeypatch.setattr(bench, "load_layer", lambda *args: (lambda x: x, SimpleNamespace(moe=lambda x, *a, **kw: x),
                                                            weights, {}))
@@ -55,3 +55,12 @@ def test_two_prefill_captures_release_previous_graphs_outside_capture(monkeypatc
     bench.run(args, cfg, torch.device("cpu"))
     gc.collect()
     assert Counter(destroyed) == {False: 12}
+
+
+def test_latency_ratios_pair_modes_and_exclude_occupied_rounds():
+    samples = {"isoexec": [55., 999., 61.], "vllm": [50., 1., 50.],
+               "isoexec_graph": [12., 111., 14.], "vllm_graph": [10., 1., 10.]}
+    result = bench.latency_ratios("prefill", samples, [True, False, True])
+    assert result["prefill_eager"] == {"ratio": 58 / 50, "min_paired": 55 / 50, "max_paired": 61 / 50, "rounds": 2}
+    assert result["prefill_graph"] == {"ratio": 13 / 10, "min_paired": 12 / 10, "max_paired": 14 / 10, "rounds": 2}
+    assert bench.latency_ratios("decode", samples, [False] * 3) == {"decode_graph": None}

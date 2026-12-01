@@ -132,7 +132,7 @@ mkdir -p "$RUN_ROOT/kernel-replay"
     | tee "$RUN_ROOT/kernel-replay/ep8-layer-fp8.jsonl.log"
 ```
 
-Repeat on the engine's observed decode and chunk-size histogram. Report total tokens per engine, the per-layer latency difference in microseconds and the ratio IsoExec/vLLM. The median uses rounds with no other compute PID on any participating GPU at the two round boundaries. If every round was occupied, the script keeps the timings and marks every `clean_rounds` entry false. Reserve rollout or five-step overhead for an engine or training measurement.
+Repeat on the engine's observed decode and chunk-size histogram. Report total tokens per engine, the per-layer latency difference in microseconds and the ratio IsoExec/vLLM. The median uses rounds with no other compute PID on any participating GPU at the two round boundaries. The `isoexec_over_trtllm` entry gives each execution mode’s ratio of clean medians and the range of its paired round ratios. With no clean rounds, the medians and ratios are null and `round_us` retains the raw timings. Reserve rollout or five-step overhead for an engine or training measurement.
 
 ### Two B200s, TP2/EP2
 
