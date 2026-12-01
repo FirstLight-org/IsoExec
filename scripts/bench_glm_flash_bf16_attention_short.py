@@ -125,7 +125,8 @@ def real_layer(checkpoint, heads):
     weight.kv_b_proj = weight.kv_b_proj[:heads * 512].contiguous()
     weight.o_proj = ProjWeight(out.master[:, :heads * cfg.v_head_dim].contiguous(), name=out.name, shards=degree)
     # Under no_grad, the sharded q_b is rank-local. The O projection and TP communication are outside this test.
-    axis, one = Axis(degree, 0), Axis(1, 0)
+    # make_row_parallel binds this handle, but project_out=False never calls a collective.
+    axis, one = Axis(degree, 0, object()), Axis(1, 0)
     placement = Placement(axis, axis, one, one, one, one, "engine", 8, "fp32")
     projections = Bf16CheckpointProjections(placement, 8, 128)
     return GlmSparseAttention(cfg, weight, projections, tp=SimpleNamespace(size=degree)), layer
