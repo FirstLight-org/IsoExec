@@ -251,6 +251,52 @@ The prefill convolution reads the packed projection rows with their actual token
 
 Times sum active CUDA kernels through the local output projection on the official BF16 weights. Each column uses its own warmed, clean stock FlashKDA control. The two experiments independently passed the 64-request four-layer GSM8K scheduler, cold/warm/reset APC and trainer oracle with the same 2048-token and chosen FP32-logprob hash. The convolution tests compare pitched and contiguous BF16/FP32 activations and carried state with FP32 weights, including empty sequences and short halos. The slot tests compare mixed fresh, live and overwritten slots against the explicit sentinel representation. Use the official layer and scheduler commands above. [Raw profiles, commands and cache checks](glm53-flash-bf16-attention-native.jsonl)
 
+### Reuse of the V4.1 output-projection tree in BF16 KDA
+
+The official GLM output matrix maps 8192 channels to 4096. The fixed partition corresponds to eight 1024-channel leaves. On TP4 one rank computes two FP32 leaf roots and adds them in the declared order. On TP8 one rank publishes a single FP32 root. The KDA serving path can use the same SM100 TCGEN05 GEMM and on-chip FP32 tree already implemented for the V4.1 output projection. The original evaluator materializes each FP32 leaf and folds it in a second launch. The new evaluator keeps the same leaf chains and additions in the GEMM epilogue. Both stop before transport of the local root. [Shared implementation](../isoexec/ops/mm/deepgemm_sm100/segtree.py)
+
+| Rows in one rank-local layer-0 projection | TP4 H16, original / on-chip µs | TP8 H8, original / on-chip µs |
+| ---: | ---: | ---: |
+| 64 | 10.37 / 8.38 | 10.37 / 6.40 |
+| 128 | 10.50 / 8.45 | 10.37 / 6.45 |
+| 1024 | 35.84 / 18.94 | 27.14 / 12.81 |
+| 4096 | 121.86 / 55.81 | 95.23 / 31.25 |
+
+Each cell is the median of nine clean CUDA-graph rounds using the actual BF16 layer-0 weights and seeded activations. For each geometry two inputs changed between graph replays, including large components and signed zeros. Every component agreed against the independent leaf-then-fold control. At 4096 rows each implementation checked 33,554,432 FP32 outputs. A single-round H16 two-row smoke measured 9.03 / 10.46 µs over one round. For one or two local leaves the serving path selects the on-chip evaluator at 64 or more rows. At four or eight leaves it selects it at 256 or more rows. The measured TP2 H32 original/on-chip crossover was 12.48/14.58 µs at 128 rows and 18.68/14.59 µs at 256. With the full TP1 H64 tree those values were 18.68/20.61 and 30.85/20.74 µs. [Raw rounds and per-implementation checks](glm53-flash-bf16-attention-native.jsonl)
+
+Run from the IsoExec checkout on one allocated B200. Use the pinned environment, official BF16 checkpoint, first-four-layer slice and prepared GSM8K inputs in the scheduler commands below. The stock arm uses the same vLLM unquantized linear binding as the official KDA layer. It returns BF16 locally, while IsoExec publishes FP32 for the inter-rank reduction at TP4 and TP8. The comparison rounds the local IsoExec result to BF16 only for the cross-provider check.
+
+```bash
+for h in 16 8; do
+  for m in 64 128 1024 4096; do
+    "$PY" scripts/bench_glm_flash_bf16_attention_kda_roots.py --checkpoint "$BF16_MODEL" --heads "$h" --rows "$m" --rounds 9
+  done
+done
+```
+
+
+With the full official layer-0 weight at 64 rows, the independent control computed all eight FP32 leaves. It verified all 524,288 rank-local FP32 outputs at TP2, 1,048,576 at TP4 and 2,097,152 at TP8. Reassembling ranks in logical order reproduced all 262,144 BF16 full-root outputs at each degree. The test negated a 128-column slice of the loaded O weight, refreshed the shard at the held CUDA-graph address, verified the changed image, restored the weight and checked all original bits again. vLLM's locally BF16 `default_unquantized_gemm` reached relative L2 errors 0.000288 and 0.000253 against the scheduled output with two independent changed inputs. Seven CUDA regression checks cover the dispatch thresholds, tree and training backward. [Raw controls](glm53-flash-bf16-attention-native.jsonl)
+
+Using the shipping crossover in the full rank-local KDA layer, eight 512-token prefills gave the following sums of active CUDA kernel durations. The baseline and candidate used identical actual layer-0 weights and seeded inputs. Each paired stock run called vLLM's real FlashKDA backend and CUDA RMSNorm. H16 ran on physical GPU 5 for both variants and H8 on GPU 3. All four CUPTI comparisons were uncontended. Each arm ends at the local O projection, with the IsoExec root in FP32 and the stock local output in BF16. [Layer profiles and checks](glm53-flash-bf16-attention-native.jsonl)
+
+| Local rank | Original IsoExec / paired stock µs | On-chip IsoExec / paired stock µs | On-chip IsoExec / stock |
+| --- | ---: | ---: | ---: |
+| TP4 H16 | 558.30 / 402.75 | 484.96 / 404.26 | 1.200× |
+| TP8 H8 | 342.24 / 234.78 | 269.95 / 234.50 | 1.151× |
+
+The O change reduced whole rank-local kernel time by 13.1% at H16 and 21.1% at H8. At H16, chunk-local KDA math, the packed input projection, O projection and carry-state kernel took 151.07, 140.19, 56.54 and 53.28 µs. At H8 they took 84.13, 79.26, 29.28 and 27.07 µs. The candidate's output and carry-state relative L2 errors against native were 0.00630 and 0.00551 at H16, and 0.00613 and 0.00549 at H8. Both arms had identical convolution states. Cross-rank reduction, model rollout and training-step latency are outside this measured region. [CUPTI kernel breakdown and exact commands](glm53-flash-bf16-attention-native.jsonl)
+
+The four-layer official BF16 scheduler test at TP1 ran 64 unique GSM8K prompts and generated 2048 tokens. The combined hash of generated IDs and FP32 chosen logprobs was `fa7d2c65094ef2d5b11f15f40495859bc1afa75c631450a99e4b846cda8a6bc1`. Of 399 KDA O projections, exactly 12 had 256 rows and used the eight-leaf on-chip path. The other 387 used the original evaluator, including all 21 captures. The trace also records 354 packed KDA prefill calls, 42 fused decode calls, real piecewise replay, cold/warm/reset prefix cache and agreement with the independent teacher-forced trainer. [Scheduler receipt](glm53-flash-bf16-attention-native.jsonl)
+
+```bash
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_roots.py --checkpoint "$BF16_MODEL" --heads 64 --rows 64 --rounds 3 --verify-tp-reassembly
+for h in 16 8; do
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$BF16_MODEL" --heads "$h" --phase prefill --batch 8 --tokens 512 --rounds 9 --profile
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$BF16_MODEL" --heads "$h" --phase decode --batch 128 --rounds 9 --profile --graph
+done
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$inputs" --requests 64 --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --expect-kda-roots
+```
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
