@@ -92,7 +92,12 @@ def run_components(args, cfg, native, iso, w, info, measure, bindings):
     from flashinfer import autotune
     from vllm.forward_context import set_forward_context
     device = w.router.device
-    dense, native_dense = load_dense(args.checkpoint, cfg, device)
+    if args.shared_expert_only:
+        dense, native_dense = w.experts[-1], native.shared_experts
+        if native_dense is None or native.is_fused_shared_expert_enabled:
+            raise ValueError("the selected native backend has no separate shared MLP")
+    else:
+        dense, native_dense = load_dense(args.checkpoint, cfg, device)
     ref = type(iso)(None, 8, iso.target_batch)
     ref.grouped = False
     for tokens in dict.fromkeys([*args.decode, *args.prefill]):
@@ -101,7 +106,7 @@ def run_components(args, cfg, native, iso, w, info, measure, bindings):
         with set_forward_context(None, cfg, num_tokens=tokens):
             bindings.isoexec()
             measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, info, bindings)
-            if not args.ffn_backward_only:
+            if not args.ffn_backward_only and not args.shared_expert_only:
                 # Independent dense/owner stages need no native routed tactic. Save them before a
                 # potentially long first-use TRT-LLM autotune so a shared-machine preemption is recoverable.
                 bindings.native()
@@ -140,6 +145,8 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
                 native_error.append(dict(relative_l2=((a.float()-b.float()).norm() /
                                          b.float().norm().clamp_min(1e-20)).item(),
                                          unequal=(a != b).sum().item()))
+                if args.shared_expert_only and native_error[-1]["relative_l2"] > .05:
+                    raise AssertionError("the shared stock output exceeds the BF16 comparison tolerance")
         funcs = {"isoexec": candidate}
         if control is not None:
             funcs[label] = control
@@ -166,6 +173,10 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
                                                    if med.get("vllm") and med.get("isoexec") else None),
                               native_dispatch=bindings.receipt(), **tags)), flush=True)
 
+    component = "shared" if args.shared_expert_only else "dense"
+    if args.shared_expert_only:
+        tags.update(native_module=type(native_dense).__module__+"."+type(native_dense).__name__,
+                    candidate_path="standalone named shared expert", fused_with_routed=False)
     def dense_fc1():
         return iso.linear(x, dense.gate), iso.linear(x, dense.up)
 
@@ -175,17 +186,24 @@ def measure_shape(args, native, iso, ref, w, x, dense, native_dense, measure, in
     # Canonical reference: execute individual rows through the same declared reduction, so that the
     # validation is independent of M tiling without substituting another backend's reduction order.
     def by_row(fn, inp):
-        return torch.cat([fn(row) for row in inp.split(1)])
+        # Use an independently tiled batch for the isolated shared operator; otherwise retain
+        # the original single-row checks of the dense component suite.
+        return torch.cat([fn(row) for row in inp.split(17 if args.shared_expert_only else 1)])
 
     dg, du = dense_fc1()
     dg_u = torch.cat((dg, du), 1)
-    stage("dense.fc1_gate_up", dense_fc1, lambda: tuple(by_row(lambda row: ref.linear(row, p), x)
+    stage(component+".fc1_gate_up", dense_fc1, lambda: tuple(by_row(lambda row: ref.linear(row, p), x)
                                                         for p in (dense.gate, dense.up)), control=native_fc1)
     dh = iso._swiglu(dg, du)
-    stage("dense.clamped_swiglu", lambda: iso._swiglu(dg, du), lambda: by_row(
+    stage(component+".clamped_swiglu", lambda: iso._swiglu(dg, du), lambda: by_row(
         lambda row: ref._swiglu(*row.chunk(2, 1)), dg_u), control=lambda: native_dense.act_fn(dg_u))
-    stage("dense.fc2", lambda: iso.linear(dh, dense.down), lambda: by_row(lambda row: ref.linear(row, dense.down), dh),
+    stage(component+".fc2", lambda: iso.linear(dh, dense.down), lambda: by_row(lambda row: ref.linear(row, dense.down), dh),
           control=lambda: unpack_linear(native_dense.down_proj(dh)))
+
+    if args.shared_expert_only:
+        stage("shared.complete_mlp", lambda: iso.mlp(x, dense),
+              lambda: ref.mlp(x, dense), control=lambda: native_dense(x))
+        return
 
     kw = dict(routing=router.GROUPED, top_k=w.top_k, expert_bias=w.bias, routed_scale=seams.ROUTED_SCALE)
     ids, scores, logits = router.route_fused(x, w.router, return_logits=True, **kw)

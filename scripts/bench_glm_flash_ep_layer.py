@@ -520,6 +520,7 @@ def main():
                         help="interleave legacy host cut, CUDA graph, row fusion, tile change, and FC1 fusion")
     parser.add_argument("--ffn-completed", nargs="*", default=[], metavar="STAGE",
                         help="verified component stages carried forward by the per-shape supervisor")
+    parser.add_argument("--shared-expert-only", action="store_true", help="isolate the real stock separate shared MLP and corresponding IsoExec stages")
     parser.add_argument("--ffn-backward", action="store_true", help="include autograd dgrad and wgrad costs")
     parser.add_argument("--ffn-backward-only", action="store_true", help="verify forward and time only its backward")
     parser.add_argument("--native-tuning-cache", help="FlashInfer's persistent tactic JSON for this device, EP and shape")
@@ -533,6 +534,10 @@ def main():
     args = parser.parse_args()
     if args.ffn_backward_only:
         args.ffn_backward = True
+    if args.shared_expert_only:
+        args.ffn_components = True
+        if args.ffn_backward or args.ffn_backward_only:
+            parser.error("the separate stock vLLM shared module provides inference controls")
     if args.ffn_backward and not args.ffn_components:
         parser.error("--ffn-backward requires --ffn-components")
     args.observed, args.graph_observed = replay_sizes(args.rl_events, args.rl_capture_sizes) if args.rl_events else ({}, {})
