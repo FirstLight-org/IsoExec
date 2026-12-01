@@ -182,3 +182,26 @@ Each arm used the same checkpoint, inputs and physical B200. Native vLLM's fused
 | 1536 | 35.18 | 25.04 | 25.77 | 0.972× |
 
 At 259 rows the three independent runs of the joined implementation remained above 1.10×. The two small-row runs of the final tile variant also show run-to-run variation at M1. In a separate four-layer SkyRL service run, an independent teacher reproduced all 44 returned FP32 log probabilities for 13 requests. [Graph timings and live weight checks](glm53-flash-bf16-kernel-cost-extra.jsonl) · [Benchmark](../scripts/bench_sparse_input_pair.py)
+
+## Sparse Q-B, query absorption and value-up
+
+The three rank-local measurements use official BF16 checkpoint weights and the 16-head TP4 and eight-head TP8 shapes. Stock Q-B calls the unquantized column-parallel vLLM GEMM. Stock query absorption and value-up use the BF16 NoPE batched products with vLLM's actual `split_kv_b_proj` weight views and token-major output. One physical B200 ran each pair. The control graphs were captured before IsoExec registered its matrix providers. The scorer, selected-key attention, TP output projection and network traffic are outside these timings.
+
+At every shape, two changed inputs reproduced the BF16 outputs word for word against an independently published FP32 root for Q-B and the separate `mma.sync` K16 chain for the two per-head projections. The table gives IsoExec / native graph latency in microseconds (ratio), using nine uncontended paired intervals of 16 replays per arm.
+
+| TP shape | Rows | Q-B | Query absorption | Value-up |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 8.19 / 6.35 (1.289×) | 6.39 / 4.29 (1.488×) | 6.40 / 4.35 (1.470×) |
+| 4 | 37 | 8.52 / 6.47 (1.317×) | 6.51 / 4.44 (1.468×) | 6.70 / 4.48 (1.498×) |
+| 4 | 128 | 8.41 / 6.46 (1.301×) | 6.37 / 4.36 (1.461×) | 6.38 / 4.35 (1.466×) |
+| 4 | 259 | 8.51 / 8.39 (1.014×) | 8.60 / 6.46 (1.331×) | 8.34 / 6.39 (1.305×) |
+| 4 | 641 | 12.63 / 10.60 (1.192×) | 10.59 / 8.54 (1.240×) | 10.55 / 6.54 (1.614×) |
+| 4 | 1536 | 18.63 / 16.63 (1.120×) | 14.55 / 10.51 (1.384×) | 12.44 / 8.42 (1.478×) |
+| 8 | 1 | 6.76 / 6.40 (1.056×) | 6.40 / 4.32 (1.481×) | 6.59 / 4.51 (1.461×) |
+| 8 | 37 | 6.51 / 6.43 (1.012×) | 6.36 / 4.34 (1.467×) | 6.35 / 4.26 (1.489×) |
+| 8 | 128 | 8.35 / 6.34 (1.317×) | 6.35 / 4.36 (1.456×) | 6.38 / 4.42 (1.441×) |
+| 8 | 259 | 9.82 / 6.69 (1.468×) | 6.45 / 4.44 (1.452×) | 6.51 / 4.43 (1.467×) |
+| 8 | 641 | 9.51 / 8.60 (1.106×) | 9.34 / 6.56 (1.424×) | 9.11 / 6.56 (1.388×) |
+| 8 | 1536 | 12.62 / 10.63 (1.188×) | 10.47 / 8.44 (1.241×) | 10.42 / 6.47 (1.611×) |
+
+[Per-round intervals and error against FP32 references](glm53-flash-bf16-kernel-cost-extra.jsonl) · [Sharded projection benchmark](../scripts/bench_sparse_token_projections.py)
