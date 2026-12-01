@@ -644,6 +644,23 @@ Times cover each rank-local KDA layer from the hidden input through its local O 
 
 The H16 rolling medians improved by 1.51 and 1.80 µs, while H8/B128 increased by 0.39 µs and all three fixed medians differed by at most 0.032 µs. The independent row samples span both directions. The qualified production checkout retains the scalar implementation.
 
+### Independent off-diagonal products sharing one matrix operand
+
+Candidate `1811d1a0` moves the independent key and query into rows 0 and 8 of one m16n8k16 operand. Each resulting output still accumulates the original eight ordered K16 matrix products against the same sealed key block. The record writes use the original logical row. The row binary contains 32 static HMMA instructions versus 48 in the frozen row binary, with 96 registers per thread and zero stack bytes in each. Both arms use the same online diagonal update, closing state, projections and graph launches.
+
+| Official local layer 0 | Prior, µs | Candidate, µs | Stock, µs | Candidate / stock | CUPTI row only, prior / candidate, µs | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H16/B79 fixed, closing | 180.29 | 180.22 | 71.68 | 2.514 | 44.10 / 44.41 | 9/9 |
+| H16/B79 fixed, mixed | 96.26 | 96.26 | 71.68 | 1.343 | 27.07 / 26.34 | 9/9 |
+| H8/B167 fixed, histories 512–1023 | 90.11 | 90.11 | 69.63 | 1.294 | 25.86 / 25.95 | 9/9 |
+| H16/B128 rolling | 105.21 | 104.26 | 84.78 | 1.230 | 32.19 / 33.06 | 9/9 |
+| H8/B128 rolling | 75.14 | 74.25 | 53.23 | 1.395 | 22.97 / 24.10 | 9/9 |
+| H16/B79 rolling | 81.38 | 81.39 | 67.50 | 1.206 | 25.06 / 26.34 | 9/9 |
+
+Times cover each rank-local KDA layer from the hidden input through its local O projection. The paired source control is `971b8af7` with the three state/row improvements, BF16 convolution plan and bytewise prefix transport. The stock column uses the pinned vLLM engine operators, without TP transport in this scope. Five independent checks compare the source arm to frozen outputs and state/cache bytes, including masked, closing and reopened rows. Live outputs and the materialized FP32 final state must also equal the independent whole-sequence trainer forward. The stock comparison reports numerical tolerance separately. The raw entries contain the exact commands, interval medians, clean mask, source digest and kernel traces. [Raw measurements and oracle receipts](glm53-flash-bf16-attention-native.jsonl)
+
+Two rolling B128 layer medians improved by 0.95 and 0.89 µs. The rolling H16/B79 median and three fixed medians differed by at most 0.07 µs, and the separate CUPTI row samples increased on five of six inputs. This candidate remains experimental.
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
