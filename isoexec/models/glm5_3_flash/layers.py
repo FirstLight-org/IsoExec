@@ -285,6 +285,13 @@ class GlmKda:
 
         with _plain():
             self._held = self._build(lambda t: t.detach())
+            if not self.g.checkpoint_fp8:
+                from isoexec.ops.kda.glm_sm100.engine import fuse_decode_operands
+
+                fuse_decode_operands(self._held)
+                # refresh() copies each released field into these views. Both the
+                # fused decode and the separate prefill operands keep their addresses.
+                self._held.w_fb, self._held.w_gb = self._held.w_fg.unbind(0)
         return self._held
 
     def _build(self, keep, shared=None):
