@@ -81,45 +81,47 @@ def engine_kwargs(checkpoint):
     )
 
 
-def measure(llm, inputs, out):
+def wave(llm, prompts, n, limit):
     from vllm import SamplingParams
+
+    params = SamplingParams(
+        n=n, temperature=1.0, top_p=1.0, max_tokens=limit, ignore_eos=False, seed=42, logprobs=1, detokenize=False
+    )
+    requests = [dict(prompt_token_ids=p) for p in prompts]
+    begin = perf_counter()
+    answers = llm.generate(requests, params, use_tqdm=False)
+    elapsed = perf_counter() - begin
+    if len(answers) != len(prompts) or any(len(a.outputs) != n for a in answers):
+        raise RuntimeError("engine returned incomplete requests")
+    samples = [s for a in answers for s in a.outputs]
+    lengths = [len(s.token_ids) for s in samples]
+    if not all(0 < length <= limit for length in lengths):
+        raise RuntimeError("unexpected completion length")
+    return dict(
+        seconds=elapsed,
+        generated=sum(lengths),
+        output_tok_s=sum(lengths) / elapsed,
+        lengths=lengths,
+        finish=[s.finish_reason for s in samples],
+        cached=[a.num_cached_tokens for a in answers],
+        prompt_lengths=list(map(len, prompts)),
+    )
+
+
+def measure(llm, inputs, out):
 
     ids = [r["ids"] for r in inputs]
     if len(ids) != 100 or len({r["row"] for r in inputs}) != 100:
         raise ValueError("expected 100 distinct source rows")
 
-    def wave(prompts, n, limit):
-        params = SamplingParams(
-            n=n, temperature=1.0, top_p=1.0, max_tokens=limit, ignore_eos=False, seed=42, logprobs=1, detokenize=False
-        )
-        requests = [dict(prompt_token_ids=p) for p in prompts]
-        begin = perf_counter()
-        answers = llm.generate(requests, params, use_tqdm=False)
-        elapsed = perf_counter() - begin
-        if len(answers) != len(prompts) or any(len(a.outputs) != n for a in answers):
-            raise RuntimeError("engine returned incomplete requests")
-        samples = [s for a in answers for s in a.outputs]
-        lengths = [len(s.token_ids) for s in samples]
-        if not all(0 < length <= limit for length in lengths):
-            raise RuntimeError("unexpected completion length")
-        return dict(
-            seconds=elapsed,
-            generated=sum(lengths),
-            output_tok_s=sum(lengths) / elapsed,
-            lengths=lengths,
-            finish=[s.finish_reason for s in samples],
-            cached=[a.num_cached_tokens for a in answers],
-            prompt_lengths=list(map(len, prompts)),
-        )
-
-    warm = wave(ids[64:96], 4, 32)
+    warm = wave(llm, ids[64:96], 4, 32)
     (out / "warmup.json").write_text(json.dumps(warm) + "\n")
     rounds = []
     with (out / "production-rounds.jsonl").open("x") as f:
         for r in range(2):
             if not llm.reset_prefix_cache():
                 raise RuntimeError("could not clear prefix cache before independent prompt wave")
-            record = wave(ids[r * 32 : r * 32 + 32], 4, 1024)
+            record = wave(llm, ids[r * 32 : r * 32 + 32], 4, 1024)
             record.update(
                 round=r,
                 row_indices=[p["row"] for p in inputs[r * 32 : r * 32 + 32]],
@@ -133,12 +135,30 @@ def measure(llm, inputs, out):
             rounds.append(record)
     if not llm.reset_prefix_cache():
         raise RuntimeError("could not clear prefix cache before BS1")
-    single = wave(ids[96:97], 1, 1024)
+    single = wave(llm, ids[96:97], 1, 1024)
     (out / "bs1.json").write_text(json.dumps(single) + "\n")
     return sum(r["generated"] for r in rounds) / sum(r["seconds"] for r in rounds)
 
 
-def run(arm, checkpoint, inputs, out):
+def measure_batch_sizes(llm, inputs, out, sizes):
+    """Offer each batch to the same warm engine, clearing cached prefixes between waves."""
+    with (out / "batch-size-rounds.jsonl").open("x") as file:
+        for size in sizes:
+            for r in range(2):
+                rows = inputs[32 * r : 32 * r + size // 4]
+                if not llm.reset_prefix_cache():
+                    raise RuntimeError("could not clear prefix cache before batch-size measurement")
+                record = wave(llm, [row["ids"] for row in rows], 4, 1024)
+                record.update(round=r, row_indices=[row["row"] for row in rows], requests=len(rows),
+                              outputs_per_prompt=4, offered_concurrency=size, max_output_tokens=1024)
+                print(json.dumps(record), file=file, flush=True)
+                print(f"GSM8K offered BS={size} round {r} {record['generated']} tokens "
+                      f"in {record['seconds']:.3f}s", flush=True)
+
+
+def run(arm, checkpoint, inputs, out, batch_sizes=()):
+    if len(batch_sizes) != len(set(batch_sizes)) or any(n not in (4, 8, 16, 32, 64) for n in batch_sizes):
+        raise ValueError("each additional offered batch size must be unique and one of 4, 8, 16, 32, 64")
     raw = verify_model(checkpoint)
     data = json.loads(inputs.read_bytes())
     payload = json.dumps(data["prompts"], separators=(",", ":")).encode()
@@ -146,7 +166,7 @@ def run(arm, checkpoint, inputs, out):
     out.mkdir(parents=True, exist_ok=True)
     if any(
         (out / name).exists()
-        for name in ("inputs.json", "production-rounds.jsonl", "warmup.json", "bs1.json", "rollout.json")
+        for name in ("inputs.json", "production-rounds.jsonl", "warmup.json", "bs1.json", "rollout.json", "batch-size-rounds.jsonl")
     ):
         raise FileExistsError(f"{out} already contains a measurement")
     os.environ.update(
@@ -230,6 +250,8 @@ def run(arm, checkpoint, inputs, out):
     record = dict(**metadata, init_s=init, generated_tok_s=throughput, rounds=2)
     (out / "rollout.json").write_text(json.dumps(record, indent=2) + "\n")
     print(f"{arm} {throughput:.2f} generated tokens/s", flush=True)
+    if batch_sizes:
+        measure_batch_sizes(llm, data["prompts"], out, batch_sizes)
 
 
 def main():
@@ -244,11 +266,13 @@ def main():
     bench.add_argument("--checkpoint", type=Path, required=True)
     bench.add_argument("--inputs", type=Path, required=True)
     bench.add_argument("--output", type=Path, required=True)
+    bench.add_argument("--batch-sizes", type=int, nargs="+", choices=(4, 8, 16, 32, 64), default=(),
+                       help="additional offered sequence counts after the standard BS128 and BS1 measurements")
     a = ap.parse_args()
     if a.action == "prepare":
         prepare(a.checkpoint, a.parquet, a.output)
     else:
-        run(a.arm, a.checkpoint, a.inputs, a.output)
+        run(a.arm, a.checkpoint, a.inputs, a.output, a.batch_sizes)
 
 
 if __name__ == "__main__":

@@ -79,9 +79,11 @@ out="$RUN_ROOT/inference-tp4"
 "$PY" "$bench" prepare --checkpoint "$BF16_MODEL" --parquet "$DATA_DIR/train.parquet" --output "$out/prompts.json"
 set -o pipefail
 for arm in native isoexec; do
-  "$PY" "$bench" run "$arm" --checkpoint "$BF16_MODEL" --inputs "$out/prompts.json" --output "$out/$arm" 2>&1 | tee "$out/$arm.log" || break
+  "$PY" "$bench" run "$arm" --checkpoint "$BF16_MODEL" --inputs "$out/prompts.json" --output "$out/$arm" --batch-sizes 4 8 16 32 64 2>&1 | tee "$out/$arm.log" || break
 done
 ```
+
+The additional batch sizes use the same initialized engine. Each size offers four completions per question and uses the first `BS / 4` questions of each original 32-question wave. Each wave starts with a cleared prefix cache and runs to natural EOS or the 1,024-token limit. `batch-size-rounds.jsonl` records row IDs, per-completion lengths, finish reasons, generated tokens and elapsed seconds immediately after each wave. For each size use the sum of both token counts divided by their summed times. Smaller cohorts can have different completion-length distributions.
 
 For the data split used on the shared host, the digest over ordered prompt rows and token IDs is `b78af930dc5066c6441c0119aae1c298726587b417fea12b4b87c963f9fdde4f`. Compare both `inputs.json` files for identical GPU UUIDs, model index and prompt digest. Compute throughput as all generated tokens divided by the sum of both wave times. Track lengths and EOS counts because each arm samples its own responses. Kernel correctness, policy evidence and four-GPU throughput are prerequisites for the planned training comparison.
 
