@@ -8,12 +8,17 @@ from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
 from . import seams
 
 
-def _weights(w, target_batch):
+def _weights(w, target_batch, *, refresh=False):
     key = "grouped_bf16"
     cached = w.cache.get(key)
-    if cached is None or cached[0] != target_batch:
+    if refresh or cached is None or cached[0] != target_batch:
         gate_up = [p.master for e in w.experts for p in (e.gate, e.up)]
         down = [e.down.master for e in w.experts]
+        if cached is not None and cached[0] == target_batch:
+            gate_up_op, down_op = cached[1]
+            gate_up_op.refresh(gate_up)
+            down_op.refresh(down)
+            return cached[1]
         projections = (ExpertLinear.bind(gate_up, paired=True, target_batch=target_batch),
                        ExpertLinear.bind(down, paired=False, target_batch=target_batch))
         w.cache[key] = (target_batch, projections)

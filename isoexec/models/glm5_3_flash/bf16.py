@@ -58,10 +58,11 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
 
     def refresh(self, weights, derive=True):
         # Weight synchronization and trainer offload may replace a parameter's storage.
-        # Graphs already put this dynamic routing call in a host break.
         for w in weights:
-            if isinstance(w, seams.MoeWeights):
-                w.cache.pop("grouped_bf16", None)
+            if isinstance(w, seams.MoeWeights) and "grouped_bf16" in w.cache:
+                from .grouped_bf16 import _weights
+
+                _weights(w, w.cache["grouped_bf16"][0], refresh=True)
         return 0
 
     def _moe(self, x, w):
@@ -129,6 +130,11 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
 
     def moe(self, x, w, ep=None, tp=None, decode=False):
         if graphs.capturing():
+            if (ep is None and self.grouped and not torch.is_grad_enabled() and
+                    w.cache.get("grouped_bf16", (object(),))[0] == self.target_batch):
+                # All expert counts, stable token offsets and launch bounds live on the GPU. A warm
+                # descriptor table has a persistent address even across engine weight refreshes.
+                return self._moe(x, w)
             # Keep the variable-size exchanges and expert runs in a host break. The next captured
             # segment always reads the same output address, including on later routes and batch shapes.
             out = torch.empty_like(x)

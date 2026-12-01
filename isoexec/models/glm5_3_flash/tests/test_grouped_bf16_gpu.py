@@ -4,7 +4,7 @@ import os
 import pytest
 import torch
 
-from isoexec.models.glm5_3_flash import grouped_bf16, seams
+from isoexec.models.glm5_3_flash import graphs, grouped_bf16, seams
 from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
 from isoexec.ops.moe.moe_sm100 import ops
 from isoexec.ops.moe.moe_sm100.grouped_linear import ExpertLinear
@@ -149,3 +149,32 @@ def test_owner_backward(experts, target_batch):
             assert actual is None
         else:
             assert torch.equal(actual.view(torch.int16), want.view(torch.int16))
+
+
+@torch.inference_mode()
+def test_replay_updates_routing_and_expert_storage(full_bank):
+    torch.manual_seed(469)
+    x = torch.randn((8, 4096), device="cuda", dtype=torch.bfloat16)
+    iso = Bf16CheckpointProjections(None, 8, 128)
+    iso.grouped = True
+    ref = Bf16CheckpointProjections(None, 8, 128)
+    ref.grouped = False
+    w = full_bank
+    call(iso.moe, x, w)
+    with graphs.capture() as chain:
+        y = iso.moe(x, w)
+    assert chain.breaks == 0 and chain.segments == 1
+    original = w.experts[-1].down.master
+    try:
+        x.copy_(torch.randn_like(x))
+        call(chain.replay)
+        before = y.clone()
+        assert torch.equal(y.view(torch.int16), call(ref.moe, x, w).view(torch.int16))
+        w.experts[-1].down.master = torch.zeros_like(original)
+        call(iso.refresh, [w])
+        call(chain.replay)
+        assert not torch.equal(before, y)
+        assert torch.equal(y.view(torch.int16), call(ref.moe, x, w).view(torch.int16))
+    finally:
+        w.experts[-1].down.master = original
+        call(iso.refresh, [w])

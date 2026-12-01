@@ -42,6 +42,15 @@ class ExpertLinear:
         maps = extension().projection_maps(weights)
         return cls(maps, weights, len(weights) // projections, width, k, paired, leaves)
 
+    def refresh(self, parameters):
+        """Retarget descriptors at the same device address, including any graph already using that table."""
+        weights = tuple(parameters)
+        if len(weights) != len(self.weights) or any(w.shape != (self.width, self.k) or
+                w.dtype != torch.bfloat16 or w.device != self.maps.device for w in weights):
+            raise ValueError("the expert region geometry changed across weight refresh")
+        self.maps.copy_(extension().projection_maps(weights))
+        self.weights = weights
+
     def __call__(self, rows: torch.Tensor, plan: GroupedPlan):
         """Project sorted rows. The one BF16 store follows the FP32 adjacent-pair tree."""
         if torch.is_grad_enabled() and (rows.requires_grad or any(w.requires_grad for w in self.weights)):
