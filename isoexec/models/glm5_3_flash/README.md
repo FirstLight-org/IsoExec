@@ -5,6 +5,11 @@ FP8 projections and MoE reductions. Select it with `isoexec.models.glm5_3_flash`
 BF16 master weights. Both runtimes start with the checkpoint codes. After each optimizer step the trainer
 requantizes changed masters and sends the updated codes and block exponents to the engines.
 
+For a BF16 rollout or benchmark, load the official `zai-org/GLM-5.3-Flash-BF16` weights directly.
+The model reads the checkpoint's BF16 tensors without allocating FP8 operands. In the FP8 training
+recipe, the optimizer updates a BF16 copy of each trainable projection and the engine receives FP8
+operands. The native four-node recipe accepts the official BF16 release as its sole model input.
+
 ## Deployment
 
 The JSON files in `deploy/` specify the engine and trainer placements separately. Schedules and identity

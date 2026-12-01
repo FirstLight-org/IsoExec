@@ -255,8 +255,8 @@ class GlmModel:
     def load(path, *, deployment: gcfg.Deployment | None = None, weights: ModelWeights | None = None, device="cuda"):
         """From a checkpoint directory under a deployment declaration (projection binding, latent cache). ``weights``:
         already loaded tensors of the same checkpoint (two bindings over one copy)."""
-        deployment = deployment or gcfg.Deployment()
         geom = gcfg.geometry(json.loads((Path(path) / "config.json").read_text()))
+        deployment = deployment or gcfg.deployment_from_env(geom)
         gcfg.admit(geom, deployment)
         weights = weights or ModelWeights.from_checkpoint(path, geom, device)
         return GlmModel(geom, weights, bind_projections(deployment), latent_cache=deployment.latent_cache)

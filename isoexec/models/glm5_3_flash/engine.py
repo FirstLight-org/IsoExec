@@ -104,7 +104,10 @@ def backends():
         def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
             from . import config as gcfg
 
-            if gcfg.deployment_from_env().projection != "fp8_checkpoint":
+            settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec", {})
+            raw = settings.get("raw_model_config")
+            geom = gcfg.geometry(raw) if raw else None
+            if gcfg.deployment_from_env(geom).projection != "fp8_checkpoint":
                 return AttentionCGSupport.NEVER
             return cls._cudagraph_support
 

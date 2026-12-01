@@ -405,17 +405,6 @@ def _stale_detail(name: str, inputs: dict) -> str:
         f"The cache holds no committed build of {name}."
 
 
-def _uncovered_dependencies(build_directory: str, inputs: dict, sources: Sequence[str]) -> list[str]:
-    """Headers the build read (ninja's dependency log) that no hashed tree, source, toolkit, torch, Python or
-    system directory covers: an edit there would not change the key."""
-    import sysconfig
-
-    import torch
-
-    missing, _ = _classify_dependencies(build_directory, inputs, sources)
-    return missing
-
-
 def _classify_dependencies(build_directory: str, inputs: dict, sources: Sequence[str]) -> tuple[list[str], list[str]]:
     """(uncovered headers, toolchain headers) of a build from ninja's dependency log. Toolchain headers live in the
     CUDA toolkit, torch's include tree, Python's include directory or a host compiler's own search directories:

@@ -318,6 +318,8 @@ def test_an_entry_of_the_previous_schema_is_a_miss_never_a_hit(fake_build, store
 
 
 def test_verify_on_load_catches_a_changed_object_and_toolchain_header(fake_build, store, tmp_path, monkeypatch):
+    # The stand-in shared object is Python source. Read its live bytes after same-size edits.
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
     pkg, calls = fake_build
     header = tmp_path / "sys" / "a.h"
     header.parent.mkdir()
