@@ -93,29 +93,28 @@ Use one host for the full 45-layer BF16 rollout comparison. The pure inference l
 
 An earlier four-B200 offline control sent a single seeded `n=4` request per question. The stock BF16 engine generated 30,651 tokens in 17.421 seconds and 32,370 in 18.004 seconds. Aggregate throughput was **1,779.03 generated tokens/s**. Of the 256 completions, 252 ended at EOS and four reached the length cap. The subsequent BS1 request generated 164 tokens in 0.964 seconds (170.15 tokens/s). Initialization took 163.56 seconds and ended before the warmup and timed requests. The four-GPU IsoExec throughput comparison remains open. [Native four-B200 measurements](glm53-flash-bf16-rollout-native.json)
 
-After staging the checkpoint and parquet as below, run these commands on the same four physical cards. Save all three outputs under fresh paths. The benchmark writes each completed wave immediately, then records aggregate generated tokens/s and BS1 independently. Retain stdout for vLLM cache capacity, graph capture and scheduler diagnostics.
+After staging the checkpoint and parquet, run both serving arms on the same four physical cards. The first command creates the token manifest. Each arm writes to a fresh directory. Run the comparison after both arms complete.
 
 ```bash
 cd "$CODE/IsoExec"
 export CUDA_VISIBLE_DEVICES=0,1,2,3 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_DEVICE_MAX_CONNECTIONS=1
 export HF_HUB_OFFLINE=1 FLA_TILELANG=0
-mkdir -p "$RUN_ROOT/inference-tp4"
-bench=examples/bench_glm53_bf16_rollout.py
 out="$RUN_ROOT/inference-tp4"
-"$PY" "$bench" prepare --checkpoint "$BF16_MODEL" --parquet "$DATA_DIR/train.parquet" --output "$out/prompts.json"
-set -o pipefail
+mkdir -p "$out"
+"$PY" examples/bench_glm53_bf16_rollout.py prepare --checkpoint "$BF16_MODEL" \
+  --parquet "$DATA_DIR/train.parquet" --output "$out/prompts.json"
+set -eo pipefail
 for arm in native isoexec; do
-  "$PY" "$bench" run "$arm" --checkpoint "$BF16_MODEL" --inputs "$out/prompts.json" --output "$out/$arm" --batch-sizes 4 8 16 32 64 2>&1 | tee "$out/$arm.log" || break
+  "$PY" examples/bench_glm53_bf16_skyrl_serving.py run "$arm" --skyrl-source "$CODE/SkyRL" \
+    --checkpoint "$BF16_MODEL" --inputs "$out/prompts.json" --output "$out/$arm" \
+    --batch-sizes 4 8 16 32 64 2>&1 | tee "$out/$arm.log"
 done
+"$PY" examples/compare_glm53_bf16_serving.py "$out/native" "$out/isoexec" | tee "$out/comparison.json"
 ```
 
-The current driver follows SkyRL request expansion. It submits four independent `n=1` requests per question in prompt-major order with the engine seeded at 42 and the per-request seed unset. The numerator counts returned output tokens. The timer measures local vLLM `generate()`; the SkyRL HTTP transport and detokenization also contribute to the actual trainer’s rollout phase. Both arms require fresh measurements under this request layout.
+The client times SkyRL `RemoteInferenceClient.generate` through the Rust router and includes local detokenization. Each primary wave submits four independent requests per question in prompt-major order with engine seed 42 and no request seed. BS1–64 reuse the initialized engine. Each timed wave starts with a cleared prefix cache and respects natural EOS up to 1,024 output tokens. `rounds.jsonl` records actual tokens and elapsed seconds after each wave. The per-trajectory files hold sampled IDs, logprobs and finish reasons. The comparison pools tokens and elapsed time separately for each batch size.
 
-The additional batch sizes use the same initialized engine. Each size offers four completions per question and uses the first `BS / 4` questions of each original 32-question wave. Each wave starts with a cleared prefix cache and runs to natural EOS or the 1,024-token limit. `batch-size-rounds.jsonl` records row IDs, per-completion lengths, finish reasons, generated tokens and elapsed seconds immediately after each wave. For each size use the sum of both token counts divided by their summed times. Smaller cohorts can have different completion-length distributions.
-
-The offline driver queries the loaded model in all four workers with a named read-only vLLM RPC before timing. `worker-models.json` identifies the actual model class, registered source package, all 45 layers, 42 routed-layer bindings, TP/EP rank membership, GPU UUIDs and compute/cache dtype. Every IsoExec rank must publish the same forward program as the four-node SkyRL recipe. The SkyRL observer records the same fields in its per-worker `loaded_model` event. Both launchers bind the same model package via `register_native`. The four-node run also includes request transport, TP8/EP8, weight synchronization and training.
-
-For the data split used on the shared host, the digest over ordered prompt rows and token IDs is `b78af930dc5066c6441c0119aae1c298726587b417fea12b4b87c963f9fdde4f`. Compare both `inputs.json` files for identical GPU UUIDs, model index and prompt digest. Compute throughput as all generated tokens divided by the sum of both wave times. Track lengths and EOS counts because each arm samples its own responses. Kernel correctness, policy evidence and four-GPU throughput are prerequisites for the planned training comparison.
+The serving observer reads all four workers' loaded model classes, source packages, 45 layer IDs, 42 routed expert bindings, TP/EP membership, GPU UUIDs and compute/cache dtypes. Each IsoExec rank must publish the same arithmetic program as the four-node trainer. `worker-models.json` records the observations before timed requests. The four-node training run also measures TP8/EP8 serving, weight synchronization and optimizer updates.
 
 ## Stage inputs and check the allocation
 
