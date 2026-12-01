@@ -52,6 +52,7 @@ def main():
         for tokens in ([1] if args.smoke else [1, 7, 32, 128, 256]):
             gen = torch.Generator(device=device).manual_seed(301 + tokens)
             x = torch.randn(tokens, hidden, device=device, generator=gen).bfloat16()
+            x.masked_fill_(x == 0, 1)
             scores = torch.rand(tokens, 2, device=device, generator=gen)
             ids = torch.arange(2, device=device, dtype=torch.int32).expand(tokens, 2).contiguous()
             for peers in (False, True):
@@ -60,7 +61,7 @@ def main():
 
                 actual = run()
                 torch.cuda.synchronize()
-                torch.testing.assert_close(actual, reference(x, ids, scores, count), rtol=0, atol=0)
+                assert torch.equal(actual.view(torch.int16), reference(x, ids, scores, count).view(torch.int16))
                 if not args.smoke:
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph):
@@ -71,7 +72,7 @@ def main():
                         x.neg_()
                         graph.replay()
                         torch.cuda.synchronize()
-                        torch.testing.assert_close(out, reference(x, ids, scores, count), rtol=0, atol=0)
+                        assert torch.equal(out.view(torch.int16), reference(x, ids, scores, count).view(torch.int16))
                     del graph
                 region = replicated._peer_region(ep, hidden, 2, device) if peers else None
                 if ep.rank == 0:

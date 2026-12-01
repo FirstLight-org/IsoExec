@@ -337,8 +337,6 @@ def run(args, cfg, device):
                         iso_graph_out = ours()
                     funcs["isoexec_graph"] = prefill_chain.replay
             if args.control_overlap:
-                if info.get("checkpoint_dtype") == "bf16":
-                    raise ValueError("--control-overlap is an FP8 comparison; BF16 uses NCCL dispatch and return")
                 modes["isoexec_control"] = args.control_overlap
                 with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP=args.control_overlap):
                     ours()
@@ -402,8 +400,10 @@ def run(args, cfg, device):
             if tp.rank == 0:
                 mode = modes["isoexec"]
                 transport = "local" if ep.size == 1 else "dispatch_and_return"
-                if info.get("checkpoint_dtype") != "bf16" and ep.size > 1 and mode.startswith("replicated") and tokens <= replicated.MAX_TOKENS:
-                    direct = mode == "replicated_direct"
+                bf16 = info.get("checkpoint_dtype") == "bf16"
+                if (ep.size > 1 and mode.startswith("replicated") and tokens <= replicated.MAX_TOKENS
+                        and (not bf16 or iso.grouped) and parallel.colocated_tp_ep(tp, ep)):
+                    direct = not bf16 and mode == "replicated_direct"
                     peers = (ep.emap.E + ep.size - 1) // ep.size + 1 if direct else 0
                     key = (x.shape[1], weights.top_k, x.device, peers)
                     region = getattr(ep.comm, "_glm_fp32_regions", {}).get(key)
@@ -411,18 +411,18 @@ def run(args, cfg, device):
                         transport = "symmetric_expert_rows" if direct else "symmetric_route_slots"
                     else:
                         multi_host = len({r["host"] for r in ranks}) > 1
-                        transport = ("nccl_ragged_return" if phase == "prefill" and multi_host else
+                        transport = ("nccl_ragged_return" if not bf16 and phase == "prefill" and multi_host else
                                      "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home")
                 graph_transport = transport
                 if transport == "nccl_ragged_return":
                     graph_transport = "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home"
                 ratios = latency_ratios(phase, samples, clean)
                 ratio_key = "isoexec_over_native" if info.get("checkpoint_dtype") == "bf16" else "isoexec_over_trtllm"
-                if info.get("checkpoint_dtype") == "bf16":
-                    graph_transport = transport
                 print(json.dumps(dict(phase=phase, tokens=tokens, tp=tp.size, ep=ep.size, shared=True,
                                       transport=transport, graph_transport=graph_transport if phase == "decode" or capture_prefill else None,
-                                      graph_replay=phase == "decode", overlap=mode if info.get("checkpoint_dtype") != "bf16" else None,
+                                      graph_replay=phase == "decode", overlap=mode,
+                                      isoexec_graph_segments=(chain.segments if phase == "decode" else
+                                                              prefill_chain.segments if capture_prefill else None),
                                       checks=checks, median_us=med, round_us=samples, clean_rounds=clean,
                                       **{ratio_key: ratios},
                                       replays_per_round=args.replays, control_overlap=args.control_overlap,
