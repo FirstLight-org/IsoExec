@@ -438,6 +438,39 @@ SHAPES
 
 At H16/B128 the CTA-local path spends more time in its recurrent kernel than the two released kernels together. These measurements keep the two-pass implementation as the default. B79 with history seed 8191 and B167 with history seed 9301 were reserved as holdouts before timing.
 
+### Recurrent decode hardware counters
+
+The paired CUPTI measurements above place the released row and state kernels 22.36 µs above the stock fused recurrent kernel at H16/B79 and 30.40 µs above it at H8/B167. At H16/B79 the four projections together were 0.76 µs faster than stock. A separate Nsight Compute run isolated one decode step after the same 79 initial histories (seed 8191, lengths 4–191) on the same B200. The table reports physical counters for the released two-pass recurrence and vLLM's Triton recurrence. [Metric names, units, input lengths, exact commands and report hashes](glm53-flash-bf16-attention-native.jsonl)
+
+| Counter at H16/B79, mixed positions | IsoExec row | IsoExec state | Stock recurrence |
+| --- | ---: | ---: | ---: |
+| DRAM read / written, MiB | 32.45 / 18.74 | 58.04 / 32.90 | 51.24 / 44.34 |
+| Warp instructions, millions | 7.70 | 10.84 | 16.00 |
+| Tensor-pipe warp instructions | 112,384 | 450,048 | 0 |
+| Active / eligible warps per active SMSP cycle | 3.96 / 0.49 | 4.98 / 0.84 | 4.30 / 1.08 |
+| Active warps, % theoretical maximum | 24.72 | 31.07 | 26.52 |
+| Barrier / fixed-latency dependency stalls per issue-active | 2.24 / 1.87 | 1.54 / 2.02 | 0.01 / 0.96 |
+| Self duration under kernel replay, µs | 37.088 | 31.168 | 31.456 |
+
+The two policy kernels read 39.26 MiB more and wrote 7.30 MiB more at DRAM than stock. Their L2 counters reported 113.73 MiB more reads and 95.57 MiB fewer writes (32 B sectors). The direction at each interface depends on cache residency and writeback. In this profile, scaling stock time by the 1.487× DRAM-byte ratio at constant effective bandwidth predicts 46.8 µs, compared with 68.26 µs measured for the two kernels. Equal effective bandwidth alone fails to explain that profile. The state kernel had higher active occupancy than stock and fewer eligible warps. The extra block barriers, dependencies and operations are measurable. These overlapping counters do not partition application time into additive penalties.
+
+The schedules perform different computations. Stock reads FP32 state, applies the per-channel gate, updates it by a rank-one product, emits the query contraction and stores the state. The released row builds decayed keys within its 16-row block, computes KK/KQ and solves the current triangular row. Its state pass reads the boundary high rail, computes output from the open chunk and merges the FP32 state at a close. At H16/B79 the mixed histories have three closing requests. The row-to-state handoff produces 772 bytes per head, 0.93 MiB total, and four value slices can read 3.72 MiB in total. The state high rail accounts for 39.50 MiB of logical reads. The selected D/V prefix rows account for another 20.03 MiB and the low/carry planes for 1.59 MiB on those three closes. Native's FP32 state at this geometry has a 79.00 MiB logical read and write each. Source-level operand bytes and DRAM transaction bytes count different events. [Released CUDA recurrence](../isoexec/ops/kda/glm_sm100/csrc/decode_rec.cu) · [Numerical program](../isoexec/ops/kda/glm_sm100/README.md)
+
+Each NCU kernel ran through twelve metric passes with uncontrolled cache and clocks. The execution times above belong to that profiler configuration. Use the alternating CUDA-event layer controls and independent CUPTI samples above for application timing. To reproduce on a single allocated B200 with Nsight Compute permissions, use the same official first-layer weights and runtime combination as the layer control.
+
+~~~bash
+git worktree add --detach "$RUN_ROOT/kda-counter-harness" ac3255c26091f910a60f6a73a733db8ef3cc4e10
+cd "$RUN_ROOT/kda-reference"
+export PYTHONPATH="$PWD" PYTHON="$PY"
+harness="$RUN_ROOT/kda-counter-harness/scripts/bench_glm_flash_bf16_attention_counters.sh"
+bash "$harness" "$RUN_ROOT/mixed" "$GLM_BF16" 1 191
+bash "$harness" "$RUN_ROOT/open" "$GLM_BF16" 65 65
+bash "$harness" "$RUN_ROOT/close" "$GLM_BF16" 127 127
+ncu --import "$RUN_ROOT/mixed.ncu-repz" --page raw --csv --print-units base
+~~~
+
+Use the report suffix emitted by the installed profiler (the recorded CUDA 13.2 environment produced .ncu-repz files).
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
