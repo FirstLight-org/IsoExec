@@ -10,14 +10,24 @@ namespace mhc {
 // in (visit, column-within-load) order, including across stream boundaries.
 __device__ float policy_row_sumsq(const __nv_bfloat16 *x, int lane, int visits) {
   float sum = 0.0f;
-  for (int visit = 0; visit < visits; ++visit) {
-    uint4 q = reinterpret_cast<const uint4 *>(x)[visit * 32 + lane];
-    uint32_t words[4] = {q.x, q.y, q.z, q.w};
+  // Schedule eight independent vector reads before consuming them. Both
+  // supported hidden widths have a whole number of groups of eight visits.
+  constexpr int width = 8;
+  for (int first = 0; first < visits; first += width) {
+    uint4 block[width];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      float a = bf_lo(words[j]), b = bf_hi(words[j]);
-      sum = __fadd_rn(sum, __fmul_rn(a, a));
-      sum = __fadd_rn(sum, __fmul_rn(b, b));
+    for (int v = 0; v < width; ++v)
+      block[v] = reinterpret_cast<const uint4 *>(x)[(first + v) * 32 + lane];
+#pragma unroll
+    for (int v = 0; v < width; ++v) {
+      const uint4 q = block[v];
+      const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float a = bf_lo(words[j]), b = bf_hi(words[j]);
+        sum = __fadd_rn(sum, __fmul_rn(a, a));
+        sum = __fadd_rn(sum, __fmul_rn(b, b));
+      }
     }
   }
 #pragma unroll
@@ -34,6 +44,7 @@ __global__ void policy_tail_kernel(const __nv_bfloat16 *x, const float *partial,
   const int row = blockIdx.x, lane = threadIdx.x % 32;
   const __nv_bfloat16 *xr = x + int64_t(row) * 4 * hidden;
   __shared__ float pre_row[4];
+  float mix_lane = 0.f;
   if (threadIdx.x < 32) {
     const float sum = policy_row_sumsq(xr, lane, visits);
     const float inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum, float(4 * hidden)), rms_eps)));
@@ -41,16 +52,24 @@ __global__ void policy_tail_kernel(const __nv_bfloat16 *x, const float *partial,
 #pragma unroll
     for (int g = 0; g < Groups; ++g) roots[g] = lane < 24 ? partial[(int64_t(g) * rows + row) * 32 + lane] : 0.f;
     const float root = tree_sum(roots, Groups);
-    float pp, coeff;
-    tail_forward(lane, __fmul_rn(root, inv), scale, base, eps, iters, pp, coeff);
-    if (lane < 4) pre[row * 4 + lane] = pre_row[lane] = pp;
-    if (lane >= 4 && lane < 8) post[row * 4 + lane - 4] = pp;
-    if (lane >= 16) comb[row * 16 + lane - 16] = coeff;
+    mix_lane = __fmul_rn(root, inv);
+    if (lane < 8) {
+      const float s = sigmoid_rn(__fadd_rn(__fmul_rn(mix_lane, scale[lane < 4 ? 0 : 1]), base[lane]));
+      if (lane < 4) pre[row * 4 + lane] = pre_row[lane] = __fadd_rn(s, eps);
+      else post[row * 4 + lane - 4] = __fmul_rn(2.f, s);
+    }
     if (proj && lane < 24) proj[row * 24 + lane] = root;
     if (rstd && lane == 0) rstd[row] = inv;
   }
   __syncthreads();
-  for (int q = threadIdx.x; q < hidden / 8; q += blockDim.x) {
+  // The collapse warps consume only pre. The first warp can execute Sinkhorn concurrently.
+  if (threadIdx.x < 32) {
+    float unused, coeff;
+    tail_forward(lane, mix_lane, scale, base, eps, iters, unused, coeff);
+    if (lane >= 16) comb[row * 16 + lane - 16] = coeff;
+    return;
+  }
+  for (int q = threadIdx.x - 32; q < hidden / 8; q += blockDim.x - 32) {
     float out[8];
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
@@ -83,7 +102,7 @@ std::vector<at::Tensor> policy_tail_cuda(const at::Tensor &x, const at::Tensor &
   TORCH_CHECK(scale.device() == x.device() && base.device() == x.device() && scale.is_contiguous() &&
               base.is_contiguous() && scale.scalar_type() == at::kFloat && base.scalar_type() == at::kFloat &&
               scale.numel() == 3 && base.numel() == 24, "expected FP32 scale[3], base[24] on stream device");
-  TORCH_CHECK(lanes == 32 && visits > 0 && visits * lanes * 8 == 4 * hidden && iters >= 1,
+  TORCH_CHECK(lanes == 32 && visits > 0 && visits % 8 == 0 && visits * lanes * 8 == 4 * hidden && iters >= 1,
               "unsupported policy norm layout or Sinkhorn iteration count");
   const int groups = partial.size(0);
   TORCH_CHECK(groups == 1 || groups == 2 || groups == 4, "unsupported projection segment count");
@@ -94,7 +113,7 @@ std::vector<at::Tensor> policy_tail_cuda(const at::Tensor &x, const at::Tensor &
   at::Tensor proj = at::empty({stats ? rows : 0,24}, f32), rstd = at::empty({stats ? rows : 0}, f32);
   if (rows) {
     auto launch = [&](auto count) {
-      mhc::policy_tail_kernel<decltype(count)::value><<<rows, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+      mhc::policy_tail_kernel<decltype(count)::value><<<rows, 160, 0, at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()), partial.data_ptr<float>(),
           scale.data_ptr<float>(), base.data_ptr<float>(), pre.data_ptr<float>(), post.data_ptr<float>(),
           comb.data_ptr<float>(), reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
