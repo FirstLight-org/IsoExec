@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import random
 import statistics
 from types import MethodType, SimpleNamespace
 
@@ -123,7 +124,14 @@ def main():
     p.add_argument("--rounds", default=9, type=int)
     p.add_argument("--profile", action="store_true")
     p.add_argument("--graph", action="store_true", help="capture full plain-decode rank-local calls")
+    p.add_argument("--decode-history-seed", type=int, help="sample deterministic initial request lengths for decode")
+    p.add_argument("--decode-history-range", nargs=2, type=int, metavar=("MIN", "MAX"), default=(1, 191))
     a = p.parse_args()
+    lo, hi = a.decode_history_range
+    if not 1 <= lo <= hi:
+        p.error("--decode-history-range needs 1 <= MIN <= MAX")
+    if a.decode_history_seed is not None and a.phase != "decode":
+        p.error("--decode-history-seed needs --phase decode")
     if min(a.batch, a.tokens, a.rounds) < 1:
         p.error("batch, tokens and rounds must be positive")
     if a.graph and a.phase != "decode":
@@ -132,6 +140,9 @@ def main():
     model = layer(a.checkpoint, a.heads)
     slots = torch.arange(1, a.batch + 1, dtype=torch.int32, device="cuda")
     lengths = [a.tokens] * a.batch if a.phase == "prefill" else [1 + i % 64 for i in range(a.batch)]
+    if a.decode_history_seed is not None:
+        rng = random.Random(a.decode_history_seed)
+        lengths = [rng.randint(lo, hi) for _ in range(a.batch)]
     native, gemm = native_layer(model, a.batch, sum(lengths))
     shard = model._shard(False)
     pool = model.allocate(a.batch + 1)
@@ -169,7 +180,8 @@ def main():
     results = {"prefill": check_outputs()}
     if a.phase == "decode":
         pair = calls([1] * a.batch, False)
-        results["decode"] = check_outputs()
+        with torch.cuda.nvtx.range("glm_kda_matched_decode"):
+            results["decode"] = check_outputs()
     graphs, graph_outputs = {}, {}
     if a.graph:
         for name, fn in pair.items():
