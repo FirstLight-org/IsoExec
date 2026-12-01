@@ -2,6 +2,10 @@
 #include <torch/extension.h>
 
 namespace mhc_host {
+at::Tensor policy_sumsq_cuda(const at::Tensor &, int64_t, int64_t);
+std::vector<at::Tensor> policy_tail_from_sums_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, int64_t, int64_t, double, double, int64_t, const at::Tensor &,
+    const c10::optional<at::Tensor> &, int64_t, int64_t, bool);
 std::vector<at::Tensor> policy_tail_norm_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
     const at::Tensor &, int64_t, int64_t, double, double, int64_t, const at::Tensor &, int64_t, int64_t);
 std::vector<at::Tensor> policy_tail_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
@@ -38,6 +42,8 @@ std::vector<at::Tensor> split_tail_cuda(const at::Tensor &, const at::Tensor &, 
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("policy_sumsq", &mhc_host::policy_sumsq_cuda);
+  m.def("policy_tail_from_sums", &mhc_host::policy_tail_from_sums_cuda);
   m.def("policy_tail_norm", &mhc_host::policy_tail_norm_cuda);
   m.def("policy_tail", &mhc_host::policy_tail_cuda);
   m.def("split_forward", &mhc_host::split_forward_cuda);

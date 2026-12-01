@@ -44,6 +44,25 @@ def projection_partials(x, fn, groups):
     return storage
 
 
+@lru_cache(maxsize=32)
+def _norm_stream(device, parent_stream):
+    # Distinct caller streams can capture or run separate invocations concurrently.
+    return torch.cuda.Stream(device=device)
+
+
+def projected_inputs(x, fn, groups, lanes, visits):
+    parent = torch.cuda.current_stream(x.device)
+    side = _norm_stream(x.device.index, parent.cuda_stream)
+    side.wait_stream(parent)
+    with torch.cuda.stream(side):
+        sums = extension().policy_sumsq(x, lanes, visits)
+    partials = projection_partials(x, fn, groups)
+    parent.wait_stream(side)
+    # The tail consumes the side allocator's result on its caller's stream.
+    sums.record_stream(parent)
+    return partials, sums
+
+
 def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stats=False, norm_weight=None):
     _check_split(streams, fn, scale, base)
     if fn.dtype != torch.bfloat16:
@@ -51,14 +70,12 @@ def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stat
     lead, hidden = streams.shape[:-2], streams.shape[-1]
     proj, _, lanes, visits = program(hidden, region)
     x = streams.contiguous().view(-1, 4, hidden)
-    partials = projection_partials(x, fn, proj.G)
-    args = (x, partials, scale.contiguous(), base.contiguous(), lanes, visits, float(rms_eps), float(eps), int(iters))
-    if norm_weight is None:
-        pre, post, comb, col, root, rstd = extension().policy_tail(*args, bool(stats))
-    else:
-        if stats:
-            raise ValueError("fused block norm is a forward-only binding")
-        norm_lanes, norm_visits = norms.lanes(hidden)
-        pre, post, comb, col, root, rstd = extension().policy_tail_norm(*args, norm_weight, norm_lanes, norm_visits)
+    parts, sums = projected_inputs(x, fn, proj.G, lanes, visits)
+    if stats and norm_weight is not None:
+        raise ValueError("fused block norm is a forward-only binding")
+    norm_lanes, norm_visits = norms.lanes(hidden) if norm_weight is not None else (0, 0)
+    pre, post, comb, col, root, rstd = extension().policy_tail_from_sums(
+        x, parts, scale.contiguous(), base.contiguous(), lanes, visits, float(rms_eps), float(eps),
+        int(iters), sums, norm_weight, norm_lanes, norm_visits, bool(stats))
     outputs = pre.view(*lead, 4), post.view(*lead, 4), comb.view(*lead, 4, 4), col.view(*lead, hidden)
     return outputs + ((root.view(*lead, 24), rstd.view(lead)),) if stats else outputs

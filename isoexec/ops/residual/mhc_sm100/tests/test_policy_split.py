@@ -137,6 +137,33 @@ def test_fused_norm_matches_separate_roundings(batch, hidden):
                 bitwise(y, ref)
 
 
+@gpu
+def test_side_stream_graph_and_concurrent_pub():
+    x, w = data(8)
+    reg = segments.Region(24, 128)
+    with torch.inference_mode():
+        ref = forward(x, w, reg)
+        buffers = []
+        for _ in range(2):
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                buf = x.clone()
+                forward(buf, w, reg)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=s):
+                    out = forward(buf, w, reg)
+            buffers.append((s, graph, buf, out))
+        for s, graph, buf, out in buffers:
+            with torch.cuda.stream(s):
+                buf.copy_(x.flip(0))
+                graph.replay()
+        torch.cuda.synchronize()
+        for _, _, _, out in buffers:
+            for y, z in zip(out, ref):
+                bitwise(y, z.flip(0))
+
+
 def smoke():
     region = segments.Region(24, 128)
     x, w = data(1)
@@ -145,13 +172,17 @@ def smoke():
     torch.cuda.synchronize()
     print("projection synchronized", flush=True)
     _, _, lanes, visits = policy_split.program(4096, region)
-    result = ops.extension().policy_tail(x, partials, w.scale, w.base, lanes, visits, RMS_EPS, HC_EPS, ITERS, True)
+    sums = ops.extension().policy_sumsq(x, lanes, visits)
+    torch.cuda.synchronize()
+    print("independent norm synchronized", flush=True)
+    result = ops.extension().policy_tail_from_sums(x, partials, w.scale, w.base, lanes, visits,
+                                                 RMS_EPS, HC_EPS, ITERS, sums, None, 0, 0, True)
     torch.cuda.synchronize()
     assert all(torch.isfinite(v).all().item() for v in result)
     print("policy tail synchronized", flush=True)
     norm = torch.ones(4096, device=x.device, dtype=torch.bfloat16)
-    got = ops.extension().policy_tail_norm(x, partials, w.scale, w.base, lanes, visits,
-                                          RMS_EPS, HC_EPS, ITERS, norm, *norms.lanes(4096))
+    got = ops.extension().policy_tail_from_sums(x, partials, w.scale, w.base, lanes, visits,
+                                              RMS_EPS, HC_EPS, ITERS, sums, norm, *norms.lanes(4096), False)
     torch.cuda.synchronize()
     assert torch.isfinite(got[3]).all().item()
     print("fused block norm synchronized", flush=True)

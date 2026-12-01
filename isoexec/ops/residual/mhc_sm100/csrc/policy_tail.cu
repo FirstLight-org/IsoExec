@@ -36,19 +36,26 @@ __device__ float policy_row_sumsq(const __nv_bfloat16 *x, int lane, int visits) 
   return __shfl_sync(FULL, sum, 0);
 }
 
+__global__ void all_row_sumsq(const __nv_bfloat16 *x, float *sums, int rows, int k, int visits) {
+  const int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (row >= rows) return;
+  const float sum = policy_row_sumsq(x + int64_t(row) * k, lane, visits);
+  if (lane == 0) sums[row] = sum;
+}
+
 template<int Groups, int NormVisits>
 __global__ void policy_tail_kernel(const __nv_bfloat16 *x, const float *partial, const float *scale,
                                    const float *base, float *pre, float *post, float *comb,
                                    __nv_bfloat16 *collapsed, float *proj, float *rstd,
                                    int rows, int hidden, int visits, float rms_eps, float eps, int iters,
-                                   const __nv_bfloat16 *norm_weight) {
+                                   const __nv_bfloat16 *norm_weight, const float *saved_sums) {
   const int row = blockIdx.x, lane = threadIdx.x % 32;
   const __nv_bfloat16 *xr = x + int64_t(row) * 4 * hidden;
   __shared__ float pre_row[4];
   __shared__ float norm_partial[128];
   float mix_lane = 0.f;
   if (threadIdx.x < 32) {
-    const float sum = policy_row_sumsq(xr, lane, visits);
+    const float sum = saved_sums ? saved_sums[row] : policy_row_sumsq(xr, lane, visits);
     const float inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum, float(4 * hidden)), rms_eps)));
     float roots[Groups];
 #pragma unroll
@@ -137,7 +144,7 @@ namespace mhc_host {
 static std::vector<at::Tensor> run_tail(const at::Tensor &x, const at::Tensor &partial,
     const at::Tensor &scale, const at::Tensor &base, int64_t lanes, int64_t visits,
     double rms_eps, double eps, int64_t iters, bool stats, const at::Tensor &norm_weight,
-    int64_t norm_lanes, int64_t norm_visits) {
+    int64_t norm_lanes, int64_t norm_visits, const at::Tensor &sums = {}) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 3 && x.size(1) == 4 &&
               x.scalar_type() == at::kBFloat16, "expected contiguous CUDA BF16 [rows,4,H]");
   int64_t rows = x.size(0), hidden = x.size(2);
@@ -149,6 +156,9 @@ static std::vector<at::Tensor> run_tail(const at::Tensor &x, const at::Tensor &p
               scale.numel() == 3 && base.numel() == 24, "expected FP32 scale[3], base[24] on stream device");
   TORCH_CHECK(lanes == 32 && visits > 0 && visits % 8 == 0 && visits * lanes * 8 == 4 * hidden && iters >= 1,
               "unsupported policy norm layout or Sinkhorn iteration count");
+  if (sums.defined())
+    TORCH_CHECK(sums.dim() == 1 && sums.size(0) == rows && sums.is_contiguous() &&
+                sums.device() == x.device() && sums.scalar_type() == at::kFloat, "expected FP32 per-row sums");
   if (norm_weight.defined()) {
     TORCH_CHECK(norm_weight.is_contiguous() && norm_weight.device() == x.device() &&
                 norm_weight.scalar_type() == at::kBFloat16 && norm_weight.numel() == hidden,
@@ -171,7 +181,8 @@ static std::vector<at::Tensor> run_tail(const at::Tensor &x, const at::Tensor &p
           comb.data_ptr<float>(), reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
           stats ? proj.data_ptr<float>() : nullptr, stats ? rstd.data_ptr<float>() : nullptr,
           rows, hidden, visits, rms_eps, eps, iters,
-          norm_weight.defined() ? reinterpret_cast<const __nv_bfloat16 *>(norm_weight.data_ptr()) : nullptr);
+          norm_weight.defined() ? reinterpret_cast<const __nv_bfloat16 *>(norm_weight.data_ptr()) : nullptr,
+          sums.defined() ? sums.data_ptr<float>() : nullptr);
     };
     auto dispatch = [&](auto count) {
       if (!norm_weight.defined()) launch(count, std::integral_constant<int, 0>{});
@@ -194,5 +205,27 @@ std::vector<at::Tensor> policy_tail_norm_cuda(const at::Tensor &x, const at::Ten
     const at::Tensor &scale, const at::Tensor &base, int64_t lanes, int64_t visits,
     double rms_eps, double eps, int64_t iters, const at::Tensor &norm_weight, int64_t norm_lanes, int64_t norm_visits) {
   return run_tail(x, partial, scale, base, lanes, visits, rms_eps, eps, iters, false, norm_weight, norm_lanes, norm_visits);
+}
+at::Tensor policy_sumsq_cuda(const at::Tensor &x, int64_t lanes, int64_t visits) {
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 3 && x.size(1) == 4 &&
+              x.scalar_type() == at::kBFloat16, "expected CUDA BF16 streams");
+  const int64_t rows = x.size(0), k = 4 * x.size(2);
+  TORCH_CHECK(lanes == 32 && visits > 0 && visits % 8 == 0 && visits * 8 * lanes == k,
+              "unsupported independent norm schedule");
+  const c10::cuda::CUDAGuard guard(x.device());
+  auto out = at::empty({rows}, x.options().dtype(at::kFloat));
+  if (rows) {
+    mhc::all_row_sumsq<<<(rows + 3) / 4, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()), out.data_ptr<float>(), rows, k, visits);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return out;
+}
+std::vector<at::Tensor> policy_tail_from_sums_cuda(const at::Tensor &x, const at::Tensor &partial,
+    const at::Tensor &scale, const at::Tensor &base, int64_t lanes, int64_t visits, double rms_eps, double eps,
+    int64_t iters, const at::Tensor &sums, const c10::optional<at::Tensor> &weight,
+    int64_t norm_lanes, int64_t norm_visits, bool stats) {
+  return run_tail(x, partial, scale, base, lanes, visits, rms_eps, eps, iters, stats,
+                  weight.value_or(at::Tensor()), norm_lanes, norm_visits, sums);
 }
 }  // namespace mhc_host

@@ -37,6 +37,8 @@ def main():
             "weight_pad": lambda: F.pad(w.fn, (0, 0, 0, 8)),
             "projection_padded": lambda: segtree.partials(x.flatten(1), weight, group.G, stable_weight=False),
             "projection_direct": lambda: policy_split.projection_partials(x, w.fn, group.G),
+            "independent_sumsq": lambda: ext.policy_sumsq(x, lanes, visits),
+            "concurrent_projection_sumsq": lambda: policy_split.projected_inputs(x, w.fn, group.G, lanes, visits),
             "sumsq_sinkhorn_collapse": tail,
             "post_norm": lambda: _rms(col, nw, g.rms_norm_eps),
             "total_unfused": lambda: _rms(layers.mhc_split(x, w, g, region)[2], nw, g.rms_norm_eps),
