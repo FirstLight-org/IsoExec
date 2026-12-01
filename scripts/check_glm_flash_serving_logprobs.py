@@ -20,7 +20,10 @@ def trajectories(directory, inputs):
     waves = [json.loads((directory / "warmup.json").read_bytes())]
     waves += [json.loads(s) for s in (directory / "rounds.jsonl").read_text().splitlines()]
     for wave in waves:
-        expected = [(row, repeat) for row in wave["row_indices"] for repeat in range(wave["samples_per_prompt"])]
+        ids = wave["row_indices"]
+        declared = wave["samples_per_prompt"]
+        counts = wave.get("samples_by_prompt", declared if isinstance(declared, list) else [declared] * len(ids))
+        expected = [(row, repeat) for row, n in zip(ids, counts, strict=True) for repeat in range(n)]
         rows = [json.loads(line) for line in (directory / wave["trajectories"]).read_text().splitlines()]
         if ([(r["row"], r["repeat"]) for r in rows] != expected or len(rows) != wave["requests"]
                 or [len(r["ids"]) for r in rows] != wave["lengths"]):

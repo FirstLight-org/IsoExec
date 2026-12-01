@@ -115,7 +115,8 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                             used = rows[:(n + 3) // 4]
                             odd = await wave(client, used, 4, 10, model, tmp_path / f"partial-{n}.jsonl", offered=n)
                             assert odd["requests"] == odd["generated"] == n
-                            assert odd["samples_per_prompt"] == [4] * (len(used) - 1) + [n - 4 * (len(used) - 1)]
+                            assert odd["samples_per_prompt"] == 4
+                            assert odd["samples_by_prompt"] == [4] * (len(used) - 1) + [n - 4 * (len(used) - 1)]
                             actual = [json.loads(line) for line in (tmp_path / odd["trajectories"]).read_text().splitlines()]
                             expected = [(r["row"], rep) for r in used for rep in range(4)][:n]
                             assert [(a["row"], a["repeat"]) for a in actual] == expected

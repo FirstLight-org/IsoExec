@@ -144,7 +144,7 @@ def request_batch(rows, repeats, limit, model, version):
 
 async def wave(client, rows, repeats, limit, model, output, *, offered=None):
     request, trajectories = request_batch(rows, repeats, limit, model, client.weight_version)
-    samples_per_prompt = repeats
+    sample_counts = {}
     if offered is not None:
         if not (len(rows) - 1) * repeats < offered <= len(trajectories):
             raise ValueError("offered requests must use every source prompt")
@@ -152,7 +152,7 @@ async def wave(client, rows, repeats, limit, model, output, *, offered=None):
         if offered < len(trajectories):
             trajectories = trajectories[:offered]
             request["prompt_token_ids"] = request["prompt_token_ids"][:offered]
-            samples_per_prompt = [repeats] * (len(rows) - 1) + [offered - (len(rows) - 1) * repeats]
+            sample_counts["samples_by_prompt"] = [repeats] * (len(rows) - 1) + [offered - (len(rows) - 1) * repeats]
     begin = perf_counter()
     result = await client.generate(request, model=model)
     elapsed = perf_counter() - begin
@@ -183,7 +183,8 @@ async def wave(client, rows, repeats, limit, model, output, *, offered=None):
         prompt_lengths=[len(r["ids"]) for r in rows],
         requests=len(ids),
         source_prompts=len(rows),
-        samples_per_prompt=samples_per_prompt,
+        samples_per_prompt=repeats,
+        **sample_counts,
         offered_concurrency=len(ids),
         max_output_tokens=limit,
         cache_salt=request["cache_salt"],

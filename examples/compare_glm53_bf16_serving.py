@@ -40,6 +40,12 @@ def read(directory):
         if (len(row["lengths"]) != size or row["generated"] != sum(row["lengths"])
                 or not math.isfinite(row["seconds"]) or row["seconds"] <= 0):
             raise ValueError(f"inconsistent wave counts at {directory} for {key}")
+        declared = row["samples_per_prompt"]
+        counts = row.get("samples_by_prompt", declared if isinstance(declared, list) else [declared] * row["source_prompts"])
+        if (len(counts) != len(row["row_indices"]) or len(counts) != row["source_prompts"]
+                or any(type(n) is not int or n < 1 for n in counts) or sum(counts) != size or row["requests"] != size):
+            raise ValueError(f"inconsistent per-prompt sample counts at {directory} for {key}")
+        row["samples_by_prompt"] = counts
         rounds[key] = row
     sizes = {size for size, _ in rounds}
     if (not {1, 128}.issubset(sizes) or
@@ -74,7 +80,7 @@ def compare(native_dir, isoexec_dir):
     grouped = defaultdict(list)
     for key, nr in nrows.items():
         ir = irows[key]
-        for field in ("row_indices", "prompt_lengths", "samples_per_prompt", "requests", "sampling_params",
+        for field in ("row_indices", "prompt_lengths", "samples_by_prompt", "requests", "sampling_params",
                       "source_prompts", "max_output_tokens", "cache_salt"):
             if nr[field] != ir[field]:
                 raise ValueError(f"wave {key} differs in {field}")
