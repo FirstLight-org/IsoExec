@@ -78,3 +78,36 @@ def test_unused_output_has_no_gradient(active):
 if __name__ == "__main__":
     check(1, (1536, 512), True)
     print("Synchronized G1 1536/512 pitched pair forward, two dX and two dWeight matched")
+
+
+def test_packed_producer_adjoint_and_live_captured_weights():
+    w0, w1 = 1536, 512
+    args = dict(device="cuda", dtype=torch.bfloat16)
+    rng = torch.Generator(device="cuda").manual_seed(1729)
+    packed = torch.randn(37, w0 + w1 + 8, **args, generator=rng).requires_grad_()
+    w = [torch.randn(n, **args, generator=rng).requires_grad_() for n in (w0, w1)]
+    x = packed[:, :w0], packed[:, w0 : w0 + w1]
+
+    def original():
+        return tuple(
+            p * ops.rms_norm(v.contiguous(), torch.ones_like(p), 1e-6, False) for v, p in zip(x, w, strict=True)
+        )
+
+    pair = lambda: ops.dual_rms_norm_round_scale(*x, *w, 1e-6)
+    dy = [torch.randn(v.shape, **args, generator=rng) for v in x]
+    for a, b in zip(torch.autograd.grad(pair(), (packed, *w), dy), torch.autograd.grad(original(), (packed, *w), dy)):
+        equal(a, b)
+
+    with torch.no_grad():
+        eager = pair()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            recorded = pair()
+        w[0].add_(0.25)
+        w[1].neg_()
+        packed.mul_(1.25)
+        graph.replay()
+        torch.cuda.synchronize()
+        for current, wanted, previous in zip(recorded, original(), eager):
+            equal(current, wanted)
+            assert not torch.equal(current, previous)

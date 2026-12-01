@@ -29,6 +29,7 @@ rms_fwd_body(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
   constexpr bool PREF = (VAR == VAR_PREFETCH || VAR == VAR_STREAM_PF) && MODE != 0;
   constexpr bool PREL2 = (VAR == VAR_KEEP_L2 || VAR == VAR_STREAM_L2) && MODE != 0;
   int64_t row = block * rpb + threadIdx.x / L;
+  const bool owns_row = !MULTI || row < M;
   row = row < M ? row : M - 1; // tail rows of the last block recompute row M-1 (same bits)
   int lane = threadIdx.x % L;
   const __nv_bfloat16 *xr = x + row * sx;
@@ -86,7 +87,7 @@ rms_fwd_body(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
     acc = lane_fold<L>(acc);
   float rs = inv_rms(acc, N, eps);
   if constexpr (SAVE)
-    store_if(rstd + row, rs, lane == 0);
+    store_if(rstd + row, rs, lane == 0 && owns_row);
   __nv_bfloat16 *orow = out + row * N;
 #pragma unroll
   for (int k = 0; k < K; ++k) {
@@ -116,8 +117,10 @@ rms_fwd_body(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
         } else
           y[j] = __fmul_rn(__fmul_rn(vk[j], rs), gk[j]);
     }
-    if constexpr (UNIT) store8(hout + row * N, k, L, lane, unit);
-    store8(orow, k, L, lane, y);
+    if (owns_row) {
+      if constexpr (UNIT) store8(hout + row * N, k, L, lane, unit);
+      store8(orow, k, L, lane, y);
+    }
   }
 }
 
