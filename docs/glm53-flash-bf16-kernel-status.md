@@ -84,3 +84,15 @@ The serving-operator CSV includes five token counts per operator, five individua
 - Expert dispatch, TP row reductions, gradients, scored tokens, optimizer state and weight synchronization have additional distributed requirements. A CPU Gloo 32-rank run exercises protocol and arithmetic, while CUDA transport across four hosts needs physical measurement. The full training comparison remains pending. [Communication evidence](glm53-flash-bf16-communications.md) · [Training operators](glm53-flash-bf16-trainer-kernels.md) · [Four-GPU inference and four-node training commands](glm53-flash-bf16-four-node.md)
 
 The current final four-stream mean measured 6.01/5.73 µs at M128 and passed the 1.10× target at all eight measured row counts. The retained sparse backward at H16 took 0.802× native at T512 and 0.899× at T1536. [Same-device four-stream timings](glm53-flash-bf16-kernel-cost.md) · [Sparse trainer rounds](glm53-flash-bf16-attention-native.jsonl)
+
+
+### Full MoE layer on two physical B200s
+
+These runs place the official layer-3 BF16 router and experts on two physical B200s and use captured prompt activations. Each median includes the same complete layer and nine uncontended paired rounds. The native control selects the vLLM TRT-LLM monolithic expert backend. Native and IsoExec issue their actual device communication. [UUIDs, selected tactics, transport, input checks and all rounds](glm53-flash-bf16-persistent-moe.jsonl)
+
+| Phase | Rows | IsoExec graph (µs) | Native graph (µs) | Time ratio |
+| --- | ---: | ---: | ---: | ---: |
+| decode | 128 | 915.53 | 872.83 | 1.049× |
+| prefill | 256 | 1038.74 | 970.11 | 1.071× |
+| prefill | 1024 | 1210.81 | 1144.11 | 1.058× |
+| prefill | 4096 | 1712.14 | 1668.85 | 1.026× |

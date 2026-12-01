@@ -689,3 +689,18 @@ done >"$RUN_ROOT/attention/train.log" 2>&1
 Gate norm uses stock vLLM’s explicit CUDA implementation during rollout and the pinned FLA module during training. The stock CUDA engine kernels for both norm and decode convolution overwrite their inputs in place. The harness restores their operands outside the timed region. The stage runner uses paired seeded synthetic operands, alternating eager CUDA-event timings, matching initial decode states, and bitwise checks on IsoExec repeated outputs or gradients. It reports cross-provider errors separately. A backward timing uses retained forward intermediates and excludes the forward pass. Native KDA prefill excludes checkpoint export/scatter; sparse selection starts after projections and excludes page translation on native. The index-cache timing includes K/gate write, pool compression/write and raw tail maintenance; the formats differ by construction. It excludes the latent cache write. The sparse leaf runner uses CUDA graph replays, verifies plan-invariant output and LSE on two inputs and reports native output error. Exclude rounds with known co-tenants; zero clean rounds yield no speed ratio. Capture release versions, clock, effective native backend, model ID, actual engine row/context histogram and raw logs along with any acceptance number.
 
 Pending coverage includes the graph compiler’s fused native gated-norm region, output TP reduction, trainer TE projection VJPs, full native long-context paged indexer and cache hand-off on prefix reuse, native KDA checkpoint export, and the two-provider multi-rank attention block with actual checkpoint-derived activations. Whole rollout and SkyRL training time come from the paired full-model jobs.
+
+
+## BF16 projections before the sparse selector
+
+Q-A and KV-A, the pool gate and the index projections here use identical weights on every tensor rank. Native vLLM fuses the Q/KV input projection, fuses the Q/KV norms, and computes index keys and scores through its own combined key projection and FP32 score GEMM. The pool gate is the released checkpoint’s compression gate. Q/KV norm isolation supplies each arm with pitched views of a packed projection. The existing separate IsoExec input GEMMs produce compact rows in the full layer. The Q/KV norm column on its own therefore characterizes the pitched input boundary. The scored index path is used when the selector needs ranking. Short-context rollout omits its query and score projection.
+
+Every native graph was captured before the process-wide IsoExec ATen registration. The stock arm selected the default unquantized vLLM GEMM with batch invariance disabled, consistent with the native model. Each row below is the ratio of the medians from nine uncontended rounds. The benchmark also replays changed inputs and checks against a floating-point reference. The physical device and individual times are in the ledger. [Measurement script](../scripts/bench_sparse_token_projections.py) · [Stock and scheduled times](glm53-flash-bf16-attention-native.jsonl)
+
+| Rows | Q-A and KV-A | Q/KV RMS, pitched | Pool gate | Index query | Key, score and key norm |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 37 | 1.981× | 1.945× | 1.181× | 1.313× | 0.989× |
+| 128 | 1.977× | 2.283× | 1.004× | 1.297× | 0.939× |
+| 259 | 1.529× | 2.612× | 1.005× | 1.027× | 0.772× |
+| 641 | 1.572× | 2.842× | 1.016× | 1.251× | 0.618× |
+| 1536 | 1.491× | 2.270× | 1.136× | 1.122× | 0.454× |
