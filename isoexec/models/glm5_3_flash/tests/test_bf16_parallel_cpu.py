@@ -168,12 +168,34 @@ def _grad_rank(rank, rendezvous):
                 result.backward(gradients[span])
                 equal(result, y[span], "forward")
                 equal(x.grad, dx[span], "input gradient")
-                for name, p in local.trainable().items():
-                    if name == "gate.weight" or name.startswith("shared_experts."):
+                from isoexec.runtimes.megatron._binding import set_expert_parallel_attributes
+                from megatron.core.transformer.module import param_is_not_shared
+
+                # The EP adjoint feeds every replica the complete router/shared
+                # gradients. Megatron must see each logical gradient once in the
+                # global clipping norm, including on ranks whose input is empty.
+                holders = torch.nn.Module()
+                logical = {}
+                for i, (name, p) in enumerate(local.trainable().items()):
+                    replicated = name == "gate.weight" or name.startswith("shared_experts.")
+                    if replicated:
                         expected = (replica_grads[0][name].float() + replica_grads[1][name].float()).bfloat16()
+                        logical[name] = expected
                     else:
                         expected = global_grads[name]
                     equal(p.grad, expected, name)
+                    handle = torch.nn.Parameter(p.detach())
+                    handle.grad = p.grad
+                    handle.ep_replicated = replicated
+                    handle.allreduce = False
+                    holders.register_parameter(f"tensor{i}", handle)
+                set_expert_parallel_attributes(holders, ep_rank=rank)
+                local_norm = sum((p.grad.double().square().sum() for p in holders.parameters()
+                                  if param_is_not_shared(p)), start=torch.tensor(0., dtype=torch.float64))
+                dist.all_reduce(local_norm)
+                expected_norm = sum(logical.get(name, grad).double().square().sum()
+                                    for name, grad in global_grads.items())
+                assert torch.equal(local_norm, expected_norm)
     finally:
         dist.destroy_process_group()
 
