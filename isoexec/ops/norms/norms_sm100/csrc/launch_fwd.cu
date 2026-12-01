@@ -100,7 +100,7 @@ struct DualRow {
   int recipe, rows_per_block;
 };
 
-template<bool SAVE>
+template<bool SAVE, bool SHORT>
 __global__ void dual_rms_kernel(DualRow left, DualRow right, int left_blocks, int64_t rows, float eps) {
   const bool first = blockIdx.x < left_blocks;
   const auto &a = first ? left : right;
@@ -109,7 +109,8 @@ __global__ void dual_rms_kernel(DualRow left, DualRow right, int left_blocks, in
   // owns each leaf, lane chain, butterfly, precision boundary and final vector store.
   switch (a.recipe) {
 #define X(K, L) case (L << 16) + K:                                                                  \
-    rms_fwd_body<K,L,3,false,false,SAVE,(K <= 8 ? VAR_PREFETCH : VAR_STREAM),true,SAVE>(               \
+    if constexpr (!SHORT || (K <= 4 && L <= 128))                                                     \
+      rms_fwd_body<K,L,3,false,false,SAVE,(K <= 8 ? VAR_PREFETCH : VAR_STREAM),true,SAVE>(               \
         a.x,a.stride,nullptr,0,a.w,a.unit,a.out,a.rstd,rows,a.rows_per_block,eps,block); return;
     FWD_WIDTHS(X)
 #undef X
@@ -142,8 +143,20 @@ void launch_dual_rms(const at::Tensor (&x)[2], const at::Tensor (&w)[2], const a
   }
   auto stream = at::cuda::getCurrentCUDAStream();
   const int grid = blocks[0] + blocks[1];
-  if (save) dual_rms_kernel<true><<<grid,threads,0,stream>>>(d[0], d[1], blocks[0], rows, float(eps));
-  else dual_rms_kernel<false><<<grid,threads,0,stream>>>(d[0], d[1], blocks[0], rows, float(eps));
+  // Each visit retains eight inputs and can prefetch eight scale values. Keep
+  // the long-chain variants' register and instruction footprint off short pairs.
+  const bool short_chains = std::max(l[0].K, l[1].K) <= 4 && std::max(l[0].L, l[1].L) <= 128;
+  auto launch = [&](auto saved, auto compact) {
+    dual_rms_kernel<decltype(saved)::value, decltype(compact)::value><<<grid,threads,0,stream>>>(
+        d[0], d[1], blocks[0], rows, float(eps));
+  };
+  if (short_chains) {
+    if (save) launch(std::true_type{}, std::true_type{});
+    else launch(std::false_type{}, std::true_type{});
+  } else {
+    if (save) launch(std::true_type{}, std::false_type{});
+    else launch(std::false_type{}, std::false_type{});
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
