@@ -102,7 +102,12 @@ def tree_combine(roots) -> torch.Tensor:
     if len(roots) == 1 and roots[0].dtype == torch.bfloat16:
         return roots[0]
     stacked = torch.stack([r.float() for r in roots], 0).contiguous()
-    out = torch.empty(roots[0].shape, dtype=torch.bfloat16, device=roots[0].device)
+    return tree_combine_stacked(stacked)
+
+
+def tree_combine_stacked(stacked: torch.Tensor) -> torch.Tensor:
+    """Complete the KDA tree over contiguous rank-major FP32 roots."""
+    out = torch.empty(stacked.shape[1:], dtype=torch.bfloat16, device=stacked.device)
     extension().leaf_tree(stacked, out)
     return out
 

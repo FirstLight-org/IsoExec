@@ -4,7 +4,7 @@
          ``merge(root)`` the K-shard FP32 roots of a row-parallel projection merged in the declared fixed order
                          (rank order, adjacent-pair tree: the FP8 kernel's ``ue8m0.tp_merge``)
          ``sum(x)``      rank-ordered FP32 sum of per-rank partial gradients, one rounding (``collectives.ordered_sum``)
-         (``leaf_tree(root, tp)``: KDA's o_proj -- ``gather`` of the ranks' FP32 subtree roots, then the op's own tree)
+         (``leaf_tree(root, tp)``: KDA o_proj completes the adjacent-pair FP32 tree, then rounds once)
     EP   the transport of ``ops/moe/ep_fixed_order`` (``counts``, ``counts_device``, ``a2a``, ``sum``)
 
 * NCCL: ``DistTp`` / ``ep_fixed_order.DistComm`` over a ``torch.distributed`` group (what the runtimes hand over in
@@ -52,6 +52,32 @@ class DistTp:
         parts = [torch.empty_like(x) for _ in range(self.size)]
         dist.all_gather(parts, x, group=self.group)
         return parts
+
+    def merge_bf16_root(self, root):
+        """Complete the declared adjacent-pair tree over rank-ordered FP32 nodes."""
+        import torch.distributed as dist
+        from isoexec.ops.kda.glm_sm100.engine import tree_combine_stacked
+
+        if self.size not in (1, 2, 4, 8):
+            raise ValueError("KDA subtrees require a power-of-two TP group of at most eight ranks")
+        node = root.contiguous()
+        if not node.numel():
+            return torch.empty_like(node, dtype=torch.bfloat16)
+        if self.size == 1:
+            return tree_combine_stacked(node.unsqueeze(0))
+        if node.is_cuda and node.ndim == 2 and node.shape[1] % 8 == 0:
+            from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+
+            ensure_pik()
+            from pik.owner import lamport_all_reduce
+
+            combined = lamport_all_reduce(node.unsqueeze(0), self.group, torch.bfloat16)
+            if combined is not None:
+                return combined
+        # One rank-major receive buffer, directly consumed by the existing tree kernel.
+        rows = node.new_empty((self.size, *node.shape))
+        dist.all_gather_into_tensor(rows.view(-1), node.view(-1), group=self.group)
+        return tree_combine_stacked(rows)
 
     def merge(self, root):
         from isoexec.ops.mm.glm_fp8_sm100.ue8m0 import tp_merge
@@ -388,9 +414,7 @@ class _LeafTree(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, root, tp):
-        from isoexec.ops.kda.glm_sm100.engine import tree_combine
-
-        return tree_combine(tp.gather(root))
+        return _combine_bf16_root(root, tp)
 
     @staticmethod
     def backward(ctx, grad):
@@ -403,6 +427,12 @@ def leaf_tree(root, tp):
         raise ValueError("KDA o_proj subtree roots are FP32")
     if torch.is_grad_enabled() and root.requires_grad:
         return _LeafTree.apply(root, tp)
+    return _combine_bf16_root(root, tp)
+
+
+def _combine_bf16_root(root, tp):
+    if isinstance(tp, DistTp):
+        return tp.merge_bf16_root(root)
     from isoexec.ops.kda.glm_sm100.engine import tree_combine
 
     return tree_combine(tp.gather(root))
