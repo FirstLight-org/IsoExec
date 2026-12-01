@@ -25,6 +25,34 @@ def rand(*shape, dtype=torch.bfloat16, grad=False):
     return torch.randn(*shape, device="cuda", dtype=dtype).requires_grad_(grad)
 
 
+def compare_bits(a, b, label):
+    assert a.shape == b.shape and a.dtype == b.dtype, label
+    assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)), label
+    return a.numel()
+
+
+def rel_error(a, b):
+    return ((a.double() - b.double()).norm() / b.double().norm().clamp_min(1.e-30)).item()
+
+
+def kda_contract(operands, cu, rows, materialized, native_vk):
+    from isoexec.ops.kda.glm_sm100 import ops, reference
+
+    exact, state = ops.forward(*operands, cu, output_final_state=True)
+    t = (cu[1] - cu[0]).item()
+    # Every tested batch is packed at a uniform sequence length. Decode returns just its latest row.
+    wanted = exact if rows.shape == exact.shape else exact.view(-1, t, *exact.shape[1:])[:, -1]
+    counts = dict(scheduled_output_elements=compare_bits(rows, wanted, "scheduled output"),
+                  scheduled_state_elements=compare_bits(materialized, state, "scheduled materialized state"))
+    one = tuple(x[:t] for x in operands)
+    fp_out, fp_state = reference.recurrence(*one, cu[:2])
+    errors = dict(fp64_row_rel_l2=rel_error(exact[:t], fp_out), fp64_state_rel_l2=rel_error(state[:1], fp_state),
+                  native_state_rel_l2=rel_error(materialized, native_vk.transpose(-1, -2)))
+    assert errors["fp64_row_rel_l2"] <= .01 and errors["fp64_state_rel_l2"] <= .01, errors
+    return {**counts, **errors, "chunk_tokens": 64, "independent_fp64_positions": t,
+            "fp64_heads": fp_out.shape[1], "native_state_layout": "V,K", "isoexec_state_layout": "K,V"}
+
+
 def kda(args):
     from isoexec.ops.kda.glm_sm100 import integration, ops
 
@@ -78,7 +106,18 @@ def kda(args):
                                      native_out, workspace, a, bias.view(h, 128), lb, native_state, final, cu, None, None)
             return native_out[0]
 
-        return Pair(lambda: ops.prefill(q, k, v, *gates(), cu, rec, fresh, slots), native, "vllm._flashkda_C.fwd")
+        def ours():
+            return ops.prefill(q, k, v, *gates(), cu, rec, fresh, slots)
+
+        def policy_check():
+            rows = ours()
+            native()
+            results = kda_contract((q, k, v, *gates()), cu, rows, ops.record_state(rec, slots), final)
+            assert (rec.positions()[slots.long()] == t).all().item()
+            return {**results, "record_position": t, "prefill_from_zero": True,
+                    "native_checkpoint_export": False}
+
+        return Pair(ours, native, "vllm._flashkda_C.fwd", policy_check=policy_check)
 
     def native_decode():
         output, _ = fused_recurrent_kda(q=q[None], k=k[None], v=v[None], g=f[None], beta=beta[None],
@@ -101,7 +140,29 @@ def kda(args):
         rec.data.copy_(initial_record)
         native_state.copy_(initial_native)
 
-    return Pair(ours_decode, native_decode, "vllm.glm5next.nvidia.fused_recurrent_kda", reset=reset)
+    def policy_check():
+        # Reconstruct the entire measured history in request-major order. The streaming record,
+        # whole-sequence scheduled forward and independent FP64 oracle consume the same gate values.
+        length = args.open_rows + 1
+        raw = (q, k, v, *gates())
+        packed = tuple(x.repeat_interleave(length, 0) for x in raw)
+        reset()
+        rows = ours_decode()
+        materialized = ops.record_state(rec, slots)
+        explicit_bytes = rec.data.clone()
+        native_decode()
+        results = kda_contract(packed, cu * length, rows, materialized, native_state[1:])
+        reset()
+        fused_rows = ops.decode_step_fused(q, k, v, f.flatten(1), beta, bias, a, lb, rec, slots)
+        results.update(fused_gate_output_elements=compare_bits(rows, fused_rows, "fused gate output"),
+                       fused_gate_record_bytes=compare_bits(explicit_bytes, rec.data, "fused gate record"))
+        assert (rec.positions()[slots.long()] == length).all().item()
+        results["record_position"] = length
+        reset()
+        return results
+
+    return Pair(ours_decode, native_decode, "vllm.glm5next.nvidia.fused_recurrent_kda", reset=reset,
+                policy_check=policy_check)
 
 
 def convolution(args):
@@ -149,7 +210,7 @@ def convolution(args):
         meta = SimpleNamespace(nums_dict={8: launch}, batch_ptr=batch_ptr, token_chunk_offset_ptr=offsets)
         return Pair(lambda: ops.varlen(x, weights, cu_seqlens=cu, conv_state=state, cache_indices=slots,
                                        has_initial_state=has),
-                    lambda: causal_conv1d_fn(x.T, native_weights, None, native_state, cu, slots, has,
+                    lambda: causal_conv1d_fn(x.T, weights, None, native_state, cu, slots, has,
                                              activation="silu", metadata=meta).T,
                     "vllm.mamba.ops.causal_conv1d_fn")
 
@@ -161,7 +222,7 @@ def convolution(args):
         native_state.copy_(seed)
 
     return Pair(lambda: ops.update(x, state, weights, cache_indices=slots),
-                lambda: causal_conv1d_update(native_x, native_state, native_weights, activation="silu", conv_state_indices=slots),
+                lambda: causal_conv1d_update(native_x, native_state, weights, activation="silu", conv_state_indices=slots),
                 "vllm.mamba.ops.causal_conv1d_update", reset=reset)
 
 
