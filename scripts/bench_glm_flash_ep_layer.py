@@ -282,6 +282,10 @@ def run(args, cfg, device):
     if tp.rank == 0:
         print(json.dumps(info), flush=True)
     bindings = BenchmarkBindings() if info.get("checkpoint_dtype") == "bf16" else None
+    if getattr(args, "ffn_ablation", None):
+        from glm_flash_bf16_ablation import run as run_ablation
+        run_ablation(args, cfg, weights, native, iso, info, bindings, measure)
+        return
     if getattr(args, "ffn_components", False):
         if ep.size != 1 or info["checkpoint_dtype"] != "bf16" or not iso.grouped:
             raise ValueError("--ffn-components requires official BF16, grouped experts, and one rank")
@@ -463,6 +467,8 @@ def main():
     parser.add_argument("--capture-prefill", action="store_true", help="also time and verify a capturable prefill arm")
     parser.add_argument("--ffn-components", action="store_true",
                         help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
+    parser.add_argument("--ffn-ablation", nargs=4, type=Path, metavar=("OLD_TREE", "OLD_SO", "SEPARATE_TREE", "SEPARATE_SO"),
+                        help="interleave legacy host cut, CUDA graph, row fusion, tile change, and FC1 fusion")
     parser.add_argument("--ffn-completed", nargs="*", default=[], metavar="STAGE",
                         help="verified component stages carried forward by the per-shape supervisor")
     parser.add_argument("--ffn-backward", action="store_true", help="include autograd dgrad and wgrad costs")
