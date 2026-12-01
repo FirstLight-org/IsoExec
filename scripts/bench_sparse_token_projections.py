@@ -141,7 +141,8 @@ def main():
         unit = Axis(1, 0)
         # These three operators own disjoint output heads. No collective is part of the timed shard.
         # A sentinel lets the generic placement construct its unused row-parallel callable.
-        placed = Placement(Axis(degree, 0, object()), unit, unit, unit, unit, unit, "engine", 8, "fp32")
+        head_axis = Axis(degree, 0, object())
+        placed = Placement(head_axis, head_axis, unit, unit, unit, unit, "engine", 8, "fp32")
         shard = Bf16CheckpointProjections(placed, 8, 128)
         q_weight = replace(w.q_b_proj, master=w.q_b_proj.master[:local_heads*head_width])
         kv_weight = w.kv_b_proj[:local_heads*(head_width+g.v_head_dim)]
