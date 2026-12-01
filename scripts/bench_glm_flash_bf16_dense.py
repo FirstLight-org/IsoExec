@@ -9,6 +9,7 @@ import argparse
 import inspect
 import json
 import os
+import sys
 from contextlib import contextmanager
 from datetime import timedelta
 from hashlib import sha256
@@ -44,9 +45,8 @@ def checkpoint_metadata(ck, geom, layer):
     return prefix, shapes
 
 
-def training_spec(geom, world):
-    from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
-    from megatron.core.models.gpt.gpt_layer_specs import get_mlp_module_spec_for_backend
+def training_spec(geom, world, layer):
+    from skyrl.backends.skyrl_train.patches.megatron.glm5_next.layer_specs import build_glm5_next_layer_spec
 
     cfg = native_config(native_imports(), geom, world)
     cfg.ffn_hidden_size = geom.intermediate_size
@@ -56,8 +56,12 @@ def training_spec(geom, world):
     cfg.activation_func_clamp_value = geom.swiglu_limit
     cfg.bias_activation_fusion = False
     cfg.use_te_activation_func = False
-    # Same builder and switches as SkyRL's glm5_next.layer_specs dense_mlp.
-    spec = get_mlp_module_spec_for_backend(TESpecProvider(), num_experts=None, use_te_activation_func=False)
+    cfg.num_layers = len(geom.layers)
+    cfg.multi_latent_attention = True
+    cfg.num_moe_experts = geom.n_routed_experts
+    cfg.linear_attention_freq = [int(k == "linear_attention") for k in geom.layers]
+    cfg.moe_layer_freq = [int(k == "sparse") for k in geom.mlp_layers]
+    spec = build_glm5_next_layer_spec(cfg).layer_specs[layer].submodules.mlp
     return cfg, spec
 
 
@@ -143,7 +147,7 @@ def build(args, geom, prefix, full, group, cfg, device):
 
         return forward, local, "Bf16CheckpointProjections.mlp + policy row_linear"
     if training:
-        ncfg, spec = training_spec(geom, world)
+        ncfg, spec = training_spec(geom, world, args.layer)
         from megatron.core.process_groups_config import ProcessGroupCollection
 
         groups = ProcessGroupCollection.use_mpu_process_groups()
@@ -295,6 +299,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--arm", required=True, choices=("native", "isoexec"))
+    p.add_argument("--skyrl-source", type=Path, help="pinned SkyRL checkout used for the trainer")
     p.add_argument("--role", required=True, choices=("trainer", "serving"))
     p.add_argument("--rows", type=int, nargs="+", default=[36, 124, 132, 388, 644, 1024, 1536])
     p.add_argument("--seeds", type=int, nargs="+", default=[827, 11887])
@@ -307,6 +312,8 @@ def main():
     p.add_argument("--check-host", action="store_true")
     p.add_argument("--output", type=Path)
     a = p.parse_args()
+    if a.skyrl_source:
+        sys.path[:0] = [str(a.skyrl_source.resolve()), str((a.skyrl_source / "skyrl-gym").resolve())]
     raw = (a.checkpoint / "config.json").read_bytes()
     geom = config.geometry(json.loads(raw))
     ck = layers.Checkpoint(a.checkpoint)
@@ -317,7 +324,14 @@ def main():
         p.error("choose global rows divisible by TP for the matched native SP trainer")
     if a.check_host:
         if a.role == "trainer":
-            cfg, spec = training_spec(geom, a.expect_tp)
+            from unittest.mock import patch
+
+            from megatron.core import parallel_state
+
+            # The static 45-layer spec uses the PP rank to select local layers. No groups or devices
+            # exist for --check-host. The measured path always receives the true Megatron PP group.
+            with patch.object(parallel_state, "get_pipeline_model_parallel_rank", return_value=0):
+                cfg, spec = training_spec(geom, a.expect_tp, a.layer)
             inspect.signature(spec).bind(
                 config=cfg, ffn_hidden_size=geom.intermediate_size, pg_collection=object(), is_mtp_layer=False
             )
@@ -374,6 +388,13 @@ def main():
             "inputs": "seeded synthetic BF16",
             "runs": [],
         }
+        if a.role == "trainer" and a.arm == "native":
+            from skyrl.backends.skyrl_train.patches.megatron.glm5_next import layer_specs
+
+            source = Path(layer_specs.__file__).resolve()
+            if a.skyrl_source and not source.is_relative_to(a.skyrl_source.resolve()):
+                raise RuntimeError(f"loaded unexpected SkyRL layer factory from {source}")
+            record["skyrl_layer_spec"] = {"path": str(source), "sha256": sha256(source.read_bytes()).hexdigest()}
         for seed in a.seeds:
             for n in a.rows:
                 bindings.native()
