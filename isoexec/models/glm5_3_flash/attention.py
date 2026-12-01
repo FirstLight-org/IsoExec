@@ -25,6 +25,7 @@ the layer get the same complete gradient on every rank.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,6 +116,7 @@ class GlmSparseAttention:
                  tp=None):
         self.g, self.w, self.p, self.tp = geom, weights, projections, tp
         self.fp8 = latent_cache == "fp8"
+        self.short_members = os.environ.get("ISOEXEC_GLM53_SHORT_MEMBERS") == "1"
         degree = 1 if tp is None else tp.size
         self.heads = geom.heads // degree
         if degree not in (1, 2, 4, 8) or geom.heads % degree:
@@ -126,7 +128,7 @@ class GlmSparseAttention:
                              f"this rank's share at tp = {degree} is {self.heads}")
 
     # ------------------------------------------------------------------ token-wise part
-    def tokens(self, x):
+    def tokens(self, x, *, need_scores=True):
         """``x`` bf16 [R, hidden] -> (q [R, this rank's heads, 256], latent [R, 512], q_idx [R, 32, 128], k_idx,
         gate [R, 128], w_idx [R, 32]). Each row a function of its own token."""
         g, w, lin = self.g, self.w, self.p.linear
@@ -135,10 +137,10 @@ class GlmSparseAttention:
         latent = _rms(lin(x, w.kv_a_proj_with_mqa), w.kv_a_norm, g.rms_norm_eps)
         with torch.no_grad():
             xd, qd = x.detach(), q_resid.detach()
-            q_idx = lin(qd, w.wq_b).view(-1, g.index_n_heads, g.index_head_dim)
+            q_idx = lin(qd, w.wq_b).view(-1, g.index_n_heads, g.index_head_dim) if need_scores else None
             k_idx = F.layer_norm(lin(xd, w.wk), (g.index_head_dim,), w.k_norm_weight, w.k_norm_bias, 1e-6)
             gate = lin(xd, w.gate)
-            w_idx = lin(xd, w.weights_proj)
+            w_idx = lin(xd, w.weights_proj) if need_scores else None
         return q, latent, q_idx, k_idx, gate, w_idx
 
     def _weight(self):
@@ -170,9 +172,10 @@ class GlmSparseAttention:
     def engine_step(self, cache, block_tables, req, positions, x, pool_from, *, project_out=True):
         """Rows of any mix of prefill chunks and decode tokens: ``x`` bf16 [R, hidden] at logical ``positions`` [R] of
         requests ``req`` [R]; ``pool_from`` int32 [N] pools already cached per request. -> [R, hidden]."""
-        q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x)
+        short = self.short_members and block_tables.shape[1] * eng.PAGE <= self.g.index_topk
+        q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x, need_scores=not short)
         o = eng.step(cache, self.w.ape, self._weight(), block_tables, req, positions, q.contiguous(), q_idx, w_idx,
-                     latent, k_idx, gate, pool_from)
+                     latent, k_idx, gate, pool_from, short_members=short)
         return self._out(o) if project_out else o
 
 
