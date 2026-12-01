@@ -27,23 +27,25 @@ def verify_model(checkpoint):
     return raw
 
 
-def prepare(checkpoint, parquet, out):
+def prepare(checkpoint, parquet, out, count=100):
     import pyarrow.parquet as pq
     from transformers import AutoTokenizer
 
+    if count < 1:
+        raise ValueError("prompt count must be positive")
     verify_model(checkpoint)
     prompts = pq.read_table(parquet, columns=["prompt"])["prompt"]
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     rows = []
-    for i in random.Random(42).sample(range(len(prompts)), min(200, len(prompts))):
+    for i in random.Random(42).sample(range(len(prompts)), min(2 * count, len(prompts))):
         ids = tokenizer.apply_chat_template(
             prompts[i].as_py(), tokenize=True, add_generation_prompt=True, return_dict=False
         )
         if len(ids) <= 1024:
             rows.append({"row": i, "ids": list(ids)})
-        if len(rows) == 100:
+        if len(rows) == count:
             break
-    if len(rows) != 100:
+    if len(rows) != count:
         raise ValueError(f"found only {len(rows)} eligible GSM8K prompts")
     data = {"parquet_sha256": sha256(parquet.read_bytes()).hexdigest(), "prompts": rows}
     with out.open("x") as f:
@@ -279,6 +281,7 @@ def main():
     prep.add_argument("--checkpoint", type=Path, required=True)
     prep.add_argument("--parquet", type=Path, required=True)
     prep.add_argument("--output", type=Path, required=True)
+    prep.add_argument("--count", type=int, default=100)
     bench = sub.add_parser("run")
     bench.add_argument("arm", choices=("native", "isoexec"))
     bench.add_argument("--checkpoint", type=Path, required=True)
@@ -288,7 +291,7 @@ def main():
                        help="additional offered sequence counts after the standard BS128 and BS1 measurements")
     a = ap.parse_args()
     if a.action == "prepare":
-        prepare(a.checkpoint, a.parquet, a.output)
+        prepare(a.checkpoint, a.parquet, a.output, count=a.count)
     else:
         run(a.arm, a.checkpoint, a.inputs, a.output, a.batch_sizes)
 
