@@ -156,10 +156,11 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
                      "inter": geom.moe_intermediate_size, "top_k": geom.num_experts_per_tok,
                      "tokens": min(replicated.MAX_TOKENS, rows),
                      "direct": os.getenv("ISOEXEC_GLM53_EP_OVERLAP") == "replicated_direct", "source": digest.hexdigest()}, 1)
+            gate_segments, down_segments = lane_dep.expert_segments(lane, hidden, geom.moe_intermediate_size)
             for groups in sorted(group_sizes):
                 moe = {"groups": groups, "hidden": hidden, "inter": geom.moe_intermediate_size}
-                add({"kind": "glm_fp8_moe", **moe, "gate_segments": 1, "down_segments": 1, "zero_padding": False,
-                     "inference": inference}, 1)
+                add({"kind": "glm_fp8_moe", **moe, "gate_segments": gate_segments, "down_segments": down_segments,
+                     "zero_padding": False, "inference": inference}, 1)
                 if side == "trainer":
                     add({"kind": "glm_fp8_moe_bwd", **moe, "inference": inference}, 1)
             add({"kind": "glm_fp8_combine", "width": hidden, "top_k": geom.num_experts_per_tok,

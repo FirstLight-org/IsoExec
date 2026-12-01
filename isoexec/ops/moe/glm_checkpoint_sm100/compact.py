@@ -190,12 +190,14 @@ def experts(x, ids, packed, owner, local, rank, world, *, alignment=16, sparse_a
     groups, inter = packed.count, packed.down.k
     ends, source, dest, rows = layout(ids, owner, local, rank, world, groups, alignment, peer_groups=peer_groups)
     capacity = source.numel()
-    jit_warm.note("glm_fp8_moe", groups=groups, hidden=x.shape[1], inter=inter, gate_segments=1,
-                  down_segments=1, zero_padding=False)
+    gate_segments, down_segments = packed.segments
+    jit_warm.note("glm_fp8_moe", groups=groups, hidden=x.shape[1], inter=inter, gate_segments=gate_segments,
+                  down_segments=down_segments, zero_padding=False)
     a, scales = mm.quantize(x, rows=source)
     gu = torch.empty((capacity, 2 * inter), dtype=torch.float32, device=x.device)
-    args = dict(num_segments=1, grouped_layout=ends, m_alignment=alignment, ensure_zero_padding=False)
-    dg.fp8_ue8m0_gemm_nt(a, scales, packed.gate_up.codes, packed.gate_up.scales, gu, **args)
+    args = dict(grouped_layout=ends, m_alignment=alignment, ensure_zero_padding=False)
+    dg.fp8_ue8m0_gemm_nt(a, scales, packed.gate_up.codes, packed.gate_up.scales, gu,
+                         num_segments=gate_segments, **args)
     if sparse_activation:
         codes, sf = swiglu(gu, dest)
     else:
@@ -207,5 +209,6 @@ def experts(x, ids, packed, owner, local, rank, world, *, alignment=16, sparse_a
         # All previous readers must be finished before the down projection reuses these root rows.
         handle.barrier(channel=0)
         roots = buffer[:capacity]
-    dg.fp8_ue8m0_gemm_nt(codes, sf, packed.down.codes, packed.down.scales, roots, **args)
+    dg.fp8_ue8m0_gemm_nt(codes, sf, packed.down.codes, packed.down.scales, roots,
+                         num_segments=down_segments, **args)
     return roots, dest, rows

@@ -633,12 +633,15 @@ class Fp8CheckpointProjections:
 
             g = len(w.experts)
             (inter, hidden), dev = w.experts[0].gate.shape, w.router.device
+            if any(p.shards != 1 for e in w.experts for p in (e.gate, e.up, e.down)):
+                raise ValueError("GLM packed expert projections require a complete local K axis")
+            segments = self._dep.expert_segments(self.deployment, hidden, inter)
             operand = lambda n, k: ue8m0.Ue8m0Weight(
                 torch.empty((g, n, k), dtype=torch.float8_e4m3fn, device=dev),
                 torch.zeros((g, n // 128, k // 128), dtype=torch.uint8, device=dev),
                 ue8m0.pack_weight_scales(torch.zeros((g, n // 128, k // 128), dtype=torch.uint8, device=dev)))
             with _plain():
-                packed = moe.PackedExperts(w.ids, operand(2 * inter, hidden), operand(hidden, inter))
+                packed = moe.PackedExperts(w.ids, operand(2 * inter, hidden), operand(hidden, inter), segments)
                 self._fill_packed(w, packed, "first")
             w.cache["packed"] = packed
         return w.cache["packed"]

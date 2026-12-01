@@ -114,6 +114,31 @@ def test_deployment_schedules():
         dep.projection_schedule(d.with_d_max(8), "0.mlp.down_proj", 4096, 1536)
 
 
+def test_expert_gemm_segments_follow_the_deployment(monkeypatch):
+    from dataclasses import replace
+
+    for max_tp in (1, 4, 8):
+        assert dep.expert_segments(dep.PRODUCTION.with_d_max(max_tp), 4096, 2048) == (1, 1)
+    original = dep.projection_schedule
+
+    def changed_down(deployment, name, n, k):
+        schedule = original(deployment, name, n, k)
+        if name.endswith("down_proj"):
+            return replace(schedule, segment_length=k // 2)
+        return schedule
+
+    monkeypatch.setattr(dep, "projection_schedule", changed_down)
+    with pytest.raises(ValueError, match="got .*1, 2"):
+        dep.expert_segments(dep.PRODUCTION, 4096, 2048)
+
+
+def test_expert_combine_refuses_a_different_policy_merge(monkeypatch):
+    rule = dep.policy()
+    monkeypatch.setattr(rule, "selected", lambda: rule.Segments(1, None, "tree"))
+    with pytest.raises(ValueError, match="ordered chain"):
+        dep.expert_segments(dep.PRODUCTION, 4096, 2048)
+
+
 def test_uneven_expert_placement():
     from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
     for size in (1, 2, 4, 8, 16, 32, 64):

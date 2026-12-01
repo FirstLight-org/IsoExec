@@ -103,3 +103,17 @@ def projection_schedule(deployment, name, n, k, *, d_max=None):
     key = json.dumps({**deployment.declaration(), "d_max": degree, "name_class": "divisible" if degree > 1 else "local",
                       "N": n, "K": k, "S": segments.S, "G": segments.G}, sort_keys=True)
     return ProjectionSchedule(k, n, segments.S, degree, hashlib.sha256(key.encode()).hexdigest()[:16])
+
+
+def expert_segments(deployment, hidden, inter):
+    """Validate the packed MoE combine and derive the local gate/up and down K-segment counts."""
+    rule = policy()
+    combine = rule.selected()
+    if combine != rule.Segments(1, None, "chain"):
+        raise ValueError(f"GLM expert combine requires one ordered chain over selected coordinates, got {combine}")
+    gate_up = projection_schedule(deployment, "mlp.experts.0.gate_proj", inter, hidden)
+    down = projection_schedule(deployment, "mlp.experts.0.down_proj", hidden, inter)
+    segments = (gate_up.local_segments(inter, hidden, 1), down.local_segments(hidden, inter, 1))
+    if segments != (1, 1):
+        raise ValueError(f"GLM checkpoint expert kernels require one K segment per projection, got {segments}")
+    return segments

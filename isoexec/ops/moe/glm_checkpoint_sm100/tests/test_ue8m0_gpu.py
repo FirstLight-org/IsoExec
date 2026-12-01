@@ -44,6 +44,15 @@ def _same(got, want):
     assert bool(torch.isfinite(got).all()) and int(torch.count_nonzero(got)) > 0
 
 
+def test_compact_experts_match_individual_expert_projections(world):
+    from isoexec.ops.moe.glm_checkpoint_sm100 import replicated
+    from isoexec.ops.moe.router_sm100.ops import GROUPED, route_fused
+
+    ids, scores = route_fused(world.x, world.router, routing=GROUPED, expert_bias=world.bias,
+                              top_k=TOP_K, routed_scale=2.5)
+    _same(replicated.forward_routed(world.x, ids, scores, world.every), world.want)
+
+
 @pytest.mark.parametrize("alignment", [None, 16, 32, 64, 128])
 @pytest.mark.parametrize("glue", ["native", "triton"])
 def test_forward_equals_reference(world, alignment, glue):

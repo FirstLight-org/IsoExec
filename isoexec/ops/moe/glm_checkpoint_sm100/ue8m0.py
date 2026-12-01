@@ -37,6 +37,7 @@ class PackedExperts:
     ids: tuple
     gate_up: mm.Ue8m0Weight
     down: mm.Ue8m0Weight
+    segments: tuple[int, int] = (1, 1)
 
     @property
     def count(self):
