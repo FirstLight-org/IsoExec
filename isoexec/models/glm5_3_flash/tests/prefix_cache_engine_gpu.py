@@ -47,7 +47,7 @@ def micro():
     print(f"GPU PAGE SMOKE PASS: KDA record and convolution window, {width} bytes; replays dynamic page transfer")
 
 
-def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None):
+def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -120,6 +120,18 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             return run_step
         kda_ops.decode_step = trace_kda("explicit", kda_ops.decode_step)
         kda_ops.decode_step_fused = trace_kda("fused", kda_ops.decode_step_fused)
+    length_calls = []
+    if length_mode:
+        from isoexec.ops.attention.glm_kpool_sm100 import absorbed
+        original_decode = absorbed.glm_abs_decode
+        def traced_decode(q, *args, **kwargs):
+            lengths = kwargs.get("member_lengths")
+            mode = "live" if lengths is not None else "fixed"
+            if lengths is not None:
+                assert lengths.is_cuda and lengths.dtype == torch.int32 and lengths.shape == (q.shape[0],)
+            length_calls.append((mode, q.shape[0], torch.cuda.is_current_stream_capturing()))
+            return original_decode(q, *args, **kwargs)
+        absorbed.glm_abs_decode = traced_decode
 
     checkpoint = checkpoint or os.environ["ISOEXEC_GLM53_SLICE"]
     raw = json.loads(Path(checkpoint, "config.json").read_text())
@@ -228,6 +240,11 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         assert any(cap for _, _, cap in kda_calls), kda_calls
         print("GLM_KDA_DECODE", json.dumps(dict(mode=kda_mode, calls=len(kda_calls),
               captures=sum(cap for _,_,cap in kda_calls), rows=sorted({n for _,n,_ in kda_calls}))), flush=True)
+    if length_mode:
+        assert {mode for mode, _, _ in length_calls} == {length_mode}
+        assert any(cap for _, _, cap in length_calls)
+        print("GLM_LEAF_LENGTH", json.dumps(dict(mode=length_mode, calls=len(length_calls),
+              captures=sum(cap for _,_,cap in length_calls), rows=sorted({n for _,n,_ in length_calls}))), flush=True)
     capture_hook.remove()
     kernel_counts = [kernels_by_capture[key] for key in real_replays[start:]]
     print("GLM_PIECEWISE_KERNEL_NODES", kernel_counts, flush=True)
