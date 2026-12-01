@@ -115,7 +115,10 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
             ext.ggemm_sd(qc, dO[t0:t1], kv, ic, sd)
             S, dP = sd[:, :h], sd[:, h:]
         else:
-            Kg = kv.index_select(0, ic.clamp(min=0).reshape(-1)).view(c, K, dqk)
+            if kv.dtype == torch.bfloat16 and dqk % 8 == 0 and ic.stride(1) == 1 and c <= 65535:
+                Kg = ext.gather_keys(kv, ic)
+            else:
+                Kg = kv.index_select(0, ic.clamp(min=0).reshape(-1)).view(c, K, dqk)
             if dv == dqk:
                 # Scores and their output cotangents contract over the same key features.
                 # Reuse the packed head rows for the key/value gradient below.

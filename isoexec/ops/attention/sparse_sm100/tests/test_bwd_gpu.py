@@ -153,3 +153,23 @@ def test_key_owner_preserves_each_ordered_fp32_word(keys, queries, width):
         ext.reduce(device_rows[start:stop], device_idx[start:stop], device_len, start, accumulator)
         torch.cuda.synchronize()
     assert torch.equal(expected.view(torch.int32), accumulator.cpu().view(torch.int32))
+
+
+@pytest.mark.parametrize(("rows", "slots", "width", "offset"), [(1, 7, 8, 0), (23, 79, 512, 0),
+                                                                  (7, 193, 576, 0), (2, 41, 512, 1)])
+def test_gather_keys_matches_every_bf16_bit(rows, slots, width, offset):
+    from isoexec.ops.attention.sparse_sm100._extension import extension
+
+    rng = torch.Generator(device="cuda").manual_seed(6291)
+    # Integer patterns exercise both zeros, every exponent, and NaN payloads without rounding.
+    storage = torch.randint(-32768, 32768, (101 * width + offset,), dtype=torch.int16,
+                            generator=rng, device="cuda")
+    storage[offset:offset + 6] = torch.tensor([0, -32768, 32640, -128, 32705, -63],
+                                               dtype=torch.int16, device="cuda")
+    keys = storage[offset:].reshape(101, width).view(torch.bfloat16)
+    table = torch.randint(-4, 101, (rows, slots + 9), dtype=torch.int32, generator=rng, device="cuda")
+    lists = table[:, 3:3 + slots]
+    lists[:, 0] = -1
+    expected = keys.index_select(0, lists.clamp_min(0).reshape(-1)).view(rows, slots, width)
+    actual = extension("bwd").gather_keys(keys, lists)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))

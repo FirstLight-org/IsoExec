@@ -24,6 +24,49 @@
 
 namespace {
 
+// One warp copies a selected key at a time; adjacent warps cover adjacent list slots.
+// The input is reused across query rows, and the packed scratch is consumed by unchanged GEMMs.
+constexpr int GATHER_WARPS = 8;
+constexpr int GATHER_SLOTS = 4 * GATHER_WARPS;
+__global__ void gather_keys_kernel(const uint4 *__restrict__ keys, const int *__restrict__ lists,
+                                   uint4 *__restrict__ packed, int64_t list_stride,
+                                   int key_count, int slots, int vectors) {
+    const int row = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int slot = blockIdx.x * GATHER_SLOTS + i * GATHER_WARPS + warp;
+        if (slot >= slots) continue;
+        int key = lane == 0 ? lists[static_cast<int64_t>(row) * list_stride + slot] : 0;
+        key = max(0, __shfl_sync(0xffffffffu, key, 0));
+        CUDA_KERNEL_ASSERT(key < key_count);
+        const uint4 *src = keys + static_cast<int64_t>(key) * vectors;
+        uint4 *dst = packed + (static_cast<int64_t>(row) * slots + slot) * vectors;
+        for (int v = lane; v < vectors; v += 32) {
+            const uint4 x = __ldg(src + v);
+            asm volatile("st.global.cs.v4.b32 [%0], {%1, %2, %3, %4};" ::
+                         "l"(dst + v), "r"(x.x), "r"(x.y), "r"(x.z), "r"(x.w) : "memory");
+        }
+    }
+}
+
+torch::Tensor gather_keys(const torch::Tensor &keys, const torch::Tensor &lists) {
+    TORCH_CHECK(keys.dim() == 2 && keys.is_cuda() && keys.is_contiguous() &&
+                keys.scalar_type() == torch::kBFloat16 && keys.size(1) % 8 == 0);
+    TORCH_CHECK(lists.dim() == 2 && lists.device() == keys.device() && lists.scalar_type() == torch::kInt &&
+                lists.stride(1) == 1 && lists.size(0) <= 65535);
+    const int C = lists.size(0), K = lists.size(1), D = keys.size(1);
+    if (reinterpret_cast<uintptr_t>(keys.data_ptr()) % alignof(uint4) != 0)
+        return keys.index_select(0, lists.clamp_min(0).reshape({-1})).view({C, K, D});
+    auto out = torch::empty({C, K, D}, keys.options());
+    if (out.numel() == 0) return out;
+    dim3 grid((K + GATHER_SLOTS - 1) / GATHER_SLOTS, C);
+    gather_keys_kernel<<<grid, 32 * GATHER_WARPS, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const uint4 *>(keys.data_ptr()), lists.data_ptr<int>(),
+        reinterpret_cast<uint4 *>(out.data_ptr()), lists.stride(0), keys.size(0), K, D / 8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
 __global__ void delta_kernel(const __nv_bfloat16 *__restrict__ out, const __nv_bfloat16 *__restrict__ dO,
                              float *__restrict__ delta, int rows, int dv) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
@@ -370,6 +413,7 @@ void ggemm_rows(const torch::Tensor &arows, const torch::Tensor &q, const torch:
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("gather_keys", &gather_keys);
     m.def("delta", &delta);
     m.def("score_delta", &score_delta);
     m.def("grad", &grad);
