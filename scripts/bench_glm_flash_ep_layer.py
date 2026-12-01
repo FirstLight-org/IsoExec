@@ -1,5 +1,6 @@
 """Compare a checkpoint MoE layer on one TP=EP group. Launch with torchrun."""
 import argparse
+import subprocess
 import json
 import os
 import socket
@@ -318,7 +319,11 @@ def run(args, cfg, device):
         if corpus is not None:
             if len(corpus) < 2 * tokens or corpus.shape[1] != x.shape[1]:
                 raise ValueError("need two disjoint sets of checkpoint activations of the measured shape")
-            samples_from_corpus = (corpus[:tokens].to(device), corpus[-tokens:].to(device))
+            starts = args.activation_row_starts or (0, len(corpus) - tokens)
+            if min(starts) < 0 or max(starts) + tokens > len(corpus) or abs(starts[0] - starts[1]) < tokens:
+                raise ValueError("the two measured blocks must be valid disjoint rows in the activation corpus")
+            info["activation_row_starts"] = list(starts)
+            samples_from_corpus = tuple(corpus[start:start + tokens].to(device) for start in starts)
             x.copy_(samples_from_corpus[0])
         forward_context = torch.inference_mode if args.inference_mode else nullcontext
         def ours():
@@ -362,6 +367,40 @@ def run(args, cfg, device):
                     with graphs.capture() as prefill_chain:
                         iso_graph_out = ours()
                     funcs["isoexec_graph"] = prefill_chain.replay
+            if args.compare_direct_slots:
+                if phase != "decode" or ep.size != 1 or not args.post_down_mega or not args.inference_mode:
+                    raise ValueError("direct slot A/B requires the prepared single-device BF16 decode graph")
+                info["direct_slot_kernel_selected"] = iso.persistent.slots is not None and tokens == 1
+                slot_controls = {}
+                if args.direct_slot_control and (tokens != 1 or iso.persistent.slots is None):
+                    raise ValueError("a compiled direct slot control needs a selected production slot layer")
+                for label, root in args.direct_slot_control:
+                    from importlib.util import module_from_spec, spec_from_file_location
+                    import sys
+                    root = Path(root).resolve()
+                    filename = root / "isoexec/ops/moe/moe_sm100/sparse_slots.py"
+                    spec = spec_from_file_location(f"isoexec_slot_ablation_{label}", filename)
+                    module = module_from_spec(spec)
+                    sys.modules[spec.name] = module
+                    spec.loader.exec_module(module)
+                    control = module.SlotProjections.bind(iso.persistent.gate_up, iso.persistent.down,
+                                                          weights.top_k, iso.persistent.schedule, limit=10.0)
+                    if control is None:
+                        raise ValueError(f"the direct comparison {label} did not admit these weights")
+                    with patch.object(iso.persistent, "slots", control):
+                        ours()
+                        with graphs.capture() as control_graph:
+                            result = ours()
+                    name = "isoexec_slots_" + label
+                    funcs[name] = control_graph.replay
+                    slot_controls[name] = result, control_graph, control
+                    info.setdefault("slot_control_sources", {})[name] = subprocess.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+                with patch.object(iso.persistent, "slots", None):
+                    ours()
+                    with graphs.capture() as old_slots_chain:
+                        old_slots_output = ours()
+                    funcs["isoexec_persistent_control"] = old_slots_chain.replay
             if args.control_overlap:
                 modes["isoexec_control"] = args.control_overlap
                 with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP=args.control_overlap):
@@ -412,6 +451,12 @@ def run(args, cfg, device):
                     dist.all_reduce(control_error, op=dist.ReduceOp.MAX)
                     if control_error.item():
                         raise RuntimeError("IsoExec control differs from the ordered serial reference")
+                if args.compare_direct_slots:
+                    for name, (result, *_) in slot_controls.items():
+                        if not torch.equal(result.view(torch.int16), ref.view(torch.int16)):
+                            raise RuntimeError(f"{name} differs from the scheduled expert oracle")
+                if args.compare_direct_slots and not torch.equal(old_slots_output.view(torch.int16), ref.view(torch.int16)):
+                    raise RuntimeError("frozen persistent graph differs from the independently evaluated experts")
                 if iso_out.dtype != torch.bfloat16 or native_out.dtype != torch.bfloat16:
                     raise RuntimeError("both arms must return BF16")
                 error = torch.stack(((iso_out.view(torch.int16) != ref.view(torch.int16)).sum(),
@@ -473,6 +518,17 @@ def run(args, cfg, device):
                                       rl_capture_sizes=args.rl_capture_sizes,
                                       capture_prefill=capture_prefill, native_dispatch=bindings.receipt() if bindings is not None else None,
                                       **info)), flush=True)
+            if args.compare_direct_slots:
+                from torch.profiler import ProfilerActivity, profile
+                for arm, fn in funcs.items():
+                    (bindings.native if arm == "vllm" else bindings.isoexec)()
+                    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                        fn()
+                        torch.cuda.synchronize()
+                    kernels = [(event.name, event.device_time_total) for event in prof.events()
+                               if event.device_type == torch.autograd.DeviceType.CUDA]
+                    print(json.dumps(dict(kind="serving_decode_graph_kernels", arm=arm, tokens=tokens,
+                                          kernels=kernels)), flush=True)
             if args.profile:
                 torch.cuda.synchronize()
                 torch.cuda.cudart().cudaProfilerStart()
@@ -505,6 +561,8 @@ def main():
                         help="benchmark one local device using a private rendezvous without torchrun")
     parser.add_argument("--decode", nargs="*", type=int, default=[2, 8, 16])
     parser.add_argument("--prefill", nargs="*", type=int, default=[64, 256])
+    parser.add_argument("--activation-row-starts", type=int, nargs=2, metavar=("START1", "START2"),
+                        help="test two disjoint blocks at these exact offsets in the activation corpus")
     parser.add_argument("--activation-corpus", type=Path, help="captured BF16 expert input rows from the real checkpoint")
     parser.add_argument("--engine-step-capacity", type=int,
                         help="fixed maximum scheduled tokens for both real engine providers across the shape sweep")
@@ -526,6 +584,9 @@ def main():
     parser.add_argument("--native-tuning-cache", help="FlashInfer's persistent tactic JSON for this device, EP and shape")
     parser.add_argument("--inference-mode", action="store_true",
                         help="run both provider forwards under the vLLM inference context, including graph recording")
+    parser.add_argument("--direct-slot-control", action="append", default=[], nargs=2, metavar=("LABEL", "ROOT"),
+                        help="bind another local slot implementation to the same weights and router for graph comparison")
+    parser.add_argument("--compare-direct-slots", action="store_true", help="interleave the released persistent graph with the selected route-slot implementation and stock")
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
     parser.add_argument("--rl-events", type=Path, nargs="+",
                         help="use shapes observed in these rollout replay logs for decode and prefill")

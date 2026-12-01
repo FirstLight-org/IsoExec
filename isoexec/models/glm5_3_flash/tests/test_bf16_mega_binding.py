@@ -45,3 +45,20 @@ def test_invalid_replacement_detected_before_any_graph_storage_is_written():
     with pytest.raises(ValueError, match="layout"):
         b.refresh(w)
     assert torch.equal(b.router, previous)
+
+
+@pytest.mark.parametrize("hidden,inter,top_k,sms,leaves,expected", [
+    (4096, 2048, 8, 148, 1, True),
+    (4096, 2048, 8, 148, 2, True),
+    (3072, 1536, 8, 148, 1, True),
+    (4096, 1024, 4, 148, 1, False),
+    (2048, 1024, 6, 148, 2, False),
+    (4096, 1024, 4, 64, 1, True),
+    (4096, 512, 8, 148, 2, False),
+])
+def test_local_route_tiles_require_full_waves_in_both_projections(hidden, inter, top_k, sms, leaves, expected):
+    from isoexec.ops.moe.deepseek_v41_sm100.mega import ExpertSchedule
+    from isoexec.ops.moe.moe_sm100.sparse_slots import SlotProjections
+
+    schedule = ExpertSchedule(leaves, True)
+    assert SlotProjections.fills_projection_wave(hidden, inter, top_k, schedule, sms) == expected

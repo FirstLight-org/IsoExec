@@ -14,10 +14,55 @@ from isoexec.models.glm5_3_flash import bf16, config, layers, runtime
 from isoexec.schema import Axis, Placement
 
 
+def concurrent_local_graphs(block, ordinary, width):
+    """Exercise the registered router, both projection streams and the shared-last fold together."""
+    from isoexec.ops.moe.router_sm100 import ops
+
+    dev = block.w.ffn.router.device
+    capture = torch.cuda.Stream(device=dev)
+    gen = torch.Generator(device=dev).manual_seed(43127)
+    cases = []
+    for i in range(2):
+        fixtures = []
+        for j in range(3):
+            image = torch.randn((1, width), device=dev, dtype=torch.bfloat16, generator=gen)
+            want = ordinary.moe(image, block.w.ffn, block.ep, block.tp)
+            fixtures.append((image, want))
+        x = fixtures[0][0].clone()
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with patch.object(ops, "route_mega", wraps=ops.route_mega) as selected:
+            with torch.cuda.graph(graph, stream=capture):
+                output = block.p.moe(x, block.w.ffn, block.ep, block.tp, decode=True)
+            assert selected.call_count == 1
+        cases.append((torch.cuda.Stream(device=dev), graph, x, output, fixtures,
+                      torch.zeros((), device=dev, dtype=torch.int32)))
+    torch.cuda.synchronize()
+    ready = torch.cuda.Event()
+    torch.cuda._sleep(5_000_000)
+    ready.record()
+    for caller, *_ in cases:
+        caller.wait_event(ready)
+    for turn in range(64):
+        for i, (caller, graph, x, output, fixtures, errors) in enumerate(cases):
+            image, want = fixtures[(turn + i) % len(fixtures)]
+            with torch.cuda.stream(caller):
+                x.copy_(image)
+                graph.replay()
+                errors.add_(torch.count_nonzero(output.view(torch.int16) != want.view(torch.int16)))
+    torch.cuda.synchronize()
+    assert all(c[-1].item() == 0 for c in cases)
+    print(json.dumps(dict(kind="registered_concurrent_moe", graphs=2, distinct_caller_streams=2,
+                          same_capture_stream=True, exact_bf16_words=2*64*width, replays_per_graph=64,
+                          router="MegaGate", routed_experts=block.w.ffn.count, active_slots=block.w.ffn.top_k)),
+          flush=True)
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--concurrent-single-token", action="store_true")
     args = parser.parse_args()
     raw = json.loads((args.checkpoint / "config.json").read_text())
     source = ModelSource("isoexec.models.glm5_3_flash")
@@ -47,6 +92,10 @@ def main():
     assert bound is not None and bound.weights is block.w.ffn
     ordinary = bf16.Bf16CheckpointProjections(placement, 8, 128)
     ordinary.grouped = False
+    if args.concurrent_single_token:
+        assert bound.slots is not None
+        concurrent_local_graphs(block, ordinary, geometry.hidden)
+        return
     calls = []
     original = type(bound).__call__
 
