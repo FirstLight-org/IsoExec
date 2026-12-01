@@ -8,6 +8,10 @@ Each row uses the official layer 3 shared weights and captured prompt activation
 | 128 | Clamped SwiGLU | 2 | 5.43 | 5.44 | 0.999× | 0.00207527 | 262,144 |
 | 128 | Down | 2 | 10.19 | 8.25 | 1.235× | 0 | 524,288 |
 | 128 | Complete shared MLP | 2 | 28.04 | 18.00 | 1.558× | 0.0023303 | 524,288 |
+| 1024 | Gate and up | 5 | 33.81 | 28.30 | 1.195× | 0.00010355 | 4,194,304 |
+| 1024 | Clamped SwiGLU | 5 | 7.18 | 7.51 | 0.955× | 0.00235652 | 2,097,152 |
+| 1024 | Down | 5 | 18.41 | 18.02 | 1.022× | 0 | 4,194,304 |
+| 1024 | Complete shared MLP | 5 | 53.06 | 48.66 | 1.090× | 0.00254577 | 4,194,304 |
 
 Medians use nine clean same-process rounds, five graph replays per round, and the vLLM serving inference context. The checkpoint programs can have different floating-point schedules. Every candidate stage reproduced the declared IsoExec output bit for bit. The native relative L2 measures the independent stock output against that result.
 

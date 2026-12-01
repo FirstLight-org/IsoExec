@@ -7,6 +7,8 @@ The direct candidate starts a projection for each token and selected expert, wit
 | Direct implementation | Rows | Physical GPU | Direct candidate µs | Current persistent control µs | Stock vLLM TRT-LLM µs | Candidate / stock | Paired range |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Weight TMA | 1 | 3 | 106.07 | 112.61 | 83.07 | 1.277× | 1.261–1.317 |
+| Weight TMA | 8 | 3 | 426.68 | 390.39 | 354.77 | 1.203× | 1.203–1.208 |
+| Persistent fallback | 128 | 5 | 1757.58 | 1758.46 | 1672.06 | 1.051× | 1.050–1.055 |
 
 The first one-token candidate reduces the same-run persistent latency by 5.8%. Its ratio to stock remains above 1.10×. A separate CUPTI replay measured the IsoExec router at 12.3 µs, direct gate/up at 54.6 µs, clamped activation at 1.9 µs, down at 31.5 µs and ordered combine at 2.6 µs. The stock routed FC1 with fused activation took 45.7 µs and routed FC2 took 24.7 µs. Stock schedules a separate shared projection on another stream, so its individual kernel durations overlap.
 
