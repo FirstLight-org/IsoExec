@@ -72,7 +72,10 @@ torch::Tensor gather_keys(const torch::Tensor &keys, const torch::Tensor &lists)
         !keys.is_contiguous() || lists.stride(1) != 1 || D % 8 != 0 ||
         !gather_grid_fits(C, K, D, keys.size(0)) ||
         reinterpret_cast<uintptr_t>(keys.data_ptr()) % alignof(uint4) != 0) {
-        return keys.index_select(0, lists.clamp_min(0).reshape({-1})).view({C, K, D});
+        auto indices = lists.clamp_min(0).reshape({-1});
+        // ATen may choose 32-bit index iteration from the index dtype even with a wider key dimension.
+        if (keys.size(0) > std::numeric_limits<int>::max()) indices = indices.to(torch::kLong);
+        return keys.index_select(0, indices).view({C, K, D});
     }
     auto out = torch::empty({C, K, D}, keys.options());
     if (out.numel() == 0) return out;
