@@ -1,0 +1,740 @@
+{
+  "schema": 1,
+  "device": "NVIDIA B200",
+  "archive": "glm53-attn/logs",
+  "sources_sha256": {
+    "bench_ours1.json": "5b02ca6e3db6c2c8ee16a323a46e258a769fc4f993da8804049b9f6f3fffa721",
+    "bench_native1.json": "18e5ab6ede4a56363650b2413b66bc05c6dc19588087329982aaa6a7425cacdd",
+    "bench_width.log": "5489953bc37f569255c6028767740a72f363742e6859e0c22d4e4907f8ac9dc5",
+    "indexer_compare.log": "89316521458fb7e8fd5c46d21e758de914c381b32907c8e03d385bbdc798881e",
+    "battery_selector.json": "45b5415fdebd073eac1e6b529abc3e4d257befed7af3aa69b8bd778f2d3de3e4",
+    "battery_absorbed.json": "9203a21fb5ec60c537db31ec41e6b9ae8406990323275760e0fd573324aded2e",
+    "battery_absorbed_bwd.json": "bf9c4ad913b1278d2a62683d28a447534e984f6bca0a4f83162624b457a27e39",
+    "viii-a263e2de06ed/verified-release-summary.json": "43428edae780d14fdd59e16e98c1eae19b9af6e5f8009646de5ccecfbace0153",
+    "project-x/policy_validation/kda_sm100/bench/roundA.json": "e40cc78d6a54c1425af4844b9a6b2fa29955834efba3e4f85e3ae96addd0e053",
+    "isoexec-bench/PROFILE.md": "12f68f179101083b5f1c7b1a52a2e1f306555526066fe9ce81690857aa5424e9"
+  },
+  "isoexec_sparse": {
+    "source": "bench_ours1.json",
+    "units": [
+      "median_us",
+      "min_us",
+      "max_us"
+    ],
+    "local_heads": 64,
+    "cpu_synchronized_wall": true,
+    "samples": 9,
+    "warmups": 3,
+    "cells": {
+      "prefill_T1024_selector": [
+        208.1,
+        201.1,
+        272.2
+      ],
+      "prefill_T1024_bf16": {
+        "q_gemm": [
+          37.5,
+          36.6,
+          39.9
+        ],
+        "leaf": [
+          291.9,
+          288.7,
+          294.3
+        ],
+        "out_gemm": [
+          36.7,
+          36.0,
+          37.6
+        ],
+        "block": [
+          332.2,
+          330.9,
+          336.5
+        ]
+      },
+      "prefill_T2048_selector": [
+        239.3,
+        234.7,
+        245.0
+      ],
+      "prefill_T2048_bf16": {
+        "q_gemm": [
+          56.9,
+          56.2,
+          63.7
+        ],
+        "leaf": [
+          532.5,
+          529.8,
+          537.2
+        ],
+        "out_gemm": [
+          52.3,
+          51.3,
+          53.6
+        ],
+        "block": [
+          611.4,
+          608.6,
+          618.9
+        ]
+      },
+      "prefill_T4096_selector": [
+        419.3,
+        412.3,
+        430.1
+      ],
+      "prefill_T4096_bf16": {
+        "q_gemm": [
+          97.6,
+          97.1,
+          98.5
+        ],
+        "leaf": [
+          1111.1,
+          1109.3,
+          1115.2
+        ],
+        "out_gemm": [
+          86.3,
+          86.1,
+          92.5
+        ],
+        "block": [
+          1269.7,
+          1266.6,
+          1272.0
+        ]
+      },
+      "prefill_T8192_selector": [
+        911.7,
+        905.3,
+        946.3
+      ],
+      "prefill_T8192_bf16": {
+        "q_gemm": [
+          182.8,
+          181.8,
+          186.3
+        ],
+        "leaf": [
+          2026.2,
+          2024.8,
+          2033.4
+        ],
+        "out_gemm": [
+          157.8,
+          156.9,
+          160.1
+        ],
+        "block": [
+          2338.7,
+          2333.9,
+          2413.7
+        ]
+      },
+      "prefill_T16384_selector": [
+        2459.4,
+        2455.0,
+        2486.2
+      ],
+      "prefill_T16384_bf16": {
+        "q_gemm": [
+          353.1,
+          347.7,
+          358.1
+        ],
+        "leaf": [
+          4117.9,
+          4033.9,
+          4130.4
+        ],
+        "out_gemm": [
+          305.7,
+          303.0,
+          307.2
+        ],
+        "block": [
+          5174.5,
+          5109.1,
+          5255.8
+        ]
+      },
+      "decode_B1_L8192_bf16": {
+        "q_gemm": [
+          18.6,
+          17.6,
+          19.3
+        ],
+        "leaf": [
+          72.7,
+          71.6,
+          73.6
+        ],
+        "out_gemm": [
+          17.5,
+          16.9,
+          17.8
+        ],
+        "block": [
+          86.1,
+          85.5,
+          88.4
+        ]
+      },
+      "decode_B1_L8192_selector_cached_pools": [
+        57.9,
+        57.0,
+        59.6
+      ],
+      "decode_B64_L8192_bf16": {
+        "q_gemm": [
+          20.7,
+          20.2,
+          30.8
+        ],
+        "leaf": [
+          71.2,
+          70.1,
+          72.2
+        ],
+        "out_gemm": [
+          19.4,
+          18.8,
+          34.0
+        ],
+        "block": [
+          90.6,
+          89.3,
+          96.1
+        ]
+      },
+      "decode_B64_L8192_selector_cached_pools": [
+        59.1,
+        58.0,
+        62.0
+      ],
+      "decode_B256_L8192_bf16": {
+        "q_gemm": [
+          24.2,
+          23.7,
+          32.5
+        ],
+        "leaf": [
+          127.8,
+          126.9,
+          129.3
+        ],
+        "out_gemm": [
+          22.4,
+          22.0,
+          33.7
+        ],
+        "block": [
+          152.7,
+          152.2,
+          155.7
+        ]
+      },
+      "decode_B256_L8192_selector_cached_pools": [
+        95.3,
+        94.3,
+        97.3
+      ]
+    }
+  },
+  "correctness": {
+    "battery_selector.json": {
+      "relations": 17,
+      "checks": 26958349,
+      "mismatches": 0,
+      "per_relation": {
+        "pool_vs_fp64_boundary_oracle": [
+          392192,
+          0
+        ],
+        "pool_vs_recipe_emulation": [
+          392192,
+          0
+        ],
+        "score_vs_fp64": [
+          4083327,
+          0
+        ],
+        "topk_stage_vs_declared_order": [
+          12474,
+          0
+        ],
+        "tie_policy_lowest_pool": [
+          400,
+          0
+        ],
+        "nan_highest": [
+          120,
+          0
+        ],
+        "score_execution_configs": [
+          592700,
+          0
+        ],
+        "repeat": [
+          30000,
+          0
+        ],
+        "batch_and_padding_invariance": [
+          10500,
+          0
+        ],
+        "decode_equals_prefill": [
+          18,
+          0
+        ],
+        "padding_edges": [
+          150,
+          0
+        ],
+        "chunked_prefill_equals_prefill": [
+          4600,
+          0
+        ],
+        "cuda_graph_kv_len_equals_eager": [
+          36918,
+          0
+        ],
+        "score_schedule_vs_cpu_interpreter": [
+          580,
+          0
+        ],
+        "head_sum_structure": [
+          2,
+          0
+        ],
+        "incremental_pooled_cache_equals_full": [
+          9997376,
+          0
+        ],
+        "fused_lists_equal_sorted_members": [
+          11404800,
+          0
+        ]
+      }
+    },
+    "battery_absorbed.json": {
+      "relations": 2,
+      "checks": 7077888,
+      "mismatches": 0,
+      "per_relation": {
+        "resume_from_cached_prefix_bf16": [
+          3538944,
+          0
+        ],
+        "resume_from_cached_prefix_fp8": [
+          3538944,
+          0
+        ]
+      }
+    },
+    "battery_absorbed_bwd.json": {
+      "relations": 7,
+      "checks": 474784768,
+      "mismatches": 0,
+      "per_relation": {
+        "grad_vs_fp64_h64_t300": [
+          26914816,
+          0
+        ],
+        "grad_vs_fp64_h64_t2130": [
+          19440640,
+          0
+        ],
+        "grad_vs_fp64_h8_t400": [
+          4145152,
+          0
+        ],
+        "grad_vs_fp64_h32_t260": [
+          10651648,
+          0
+        ],
+        "backward_repeat_bf16": [
+          190107648,
+          0
+        ],
+        "backward_repeat_fp8": [
+          190107648,
+          0
+        ],
+        "fp8_bwd_eq_bf16_bwd_on_dequant": [
+          33417216,
+          0
+        ]
+      }
+    }
+  },
+  "earlier_release_tests": {
+    "commit": "a263e2de06eda63e1d801342ff30b6bf77d5e127",
+    "scope": "CPU and single-B200 invocations. The degree matrix uses logical placements. Four-rank and eight-node deployment tests are separate.",
+    "logs": {
+      "010-package-isoexec-models-glm5_3_flash-tests-test_sparse_layer_gpu.py.1130-054813-581923.log": {
+        "sha256": "d6cbccd66430766e16d45265279ac8f7ed51cb85e3c1113837ca73661514e875",
+        "outcome": [
+          "8 passed in 21.46s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p01.1130-213652-431669.log": {
+        "sha256": "7a5fc1162da8eb3a0ba76897bab4dab9dd0fb7c01873b5c6b153e83eaad3862d",
+        "outcome": [
+          "3 passed in 7.08s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p02.1130-213712-352092.log": {
+        "sha256": "4ee0b23e0574f9167b4e69e2b08c14e28ad49a3563f0363de19f7b20c5b695db",
+        "outcome": [
+          "3 passed in 3.73s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p03.1130-213730-807539.log": {
+        "sha256": "ef59cab626cbe755a4685fb27b182d669f0a37036ced9dd5257e7aba4f36fe49",
+        "outcome": [
+          "3 passed in 7.43s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p04.1130-213748-867520.log": {
+        "sha256": "c6f0c6e29f70bc86ef8a75e438cecc1330a2e9e555b14999ebc635bb5a0aa4b3",
+        "outcome": [
+          "3 passed in 5.83s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p05.1130-213802-877095.log": {
+        "sha256": "fb42fe8c464065558e2c97d2542b393ba153ff6a8191708244dfc84c988abb52",
+        "outcome": [
+          "3 passed in 3.80s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p06.1130-213813-353481.log": {
+        "sha256": "48119fd663c74b363d05be5e88f08ff04b15c574460e05f9d0573f5e5e2b49f2",
+        "outcome": [
+          "3 passed in 2.63s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p07.1130-213822-836759.log": {
+        "sha256": "12f2eeffdecf7738f8071f45d7d2507093d115c43388292b662d9b763ad0f2ac",
+        "outcome": [
+          "3 passed in 2.96s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p08.1130-213833-315348.log": {
+        "sha256": "a6a0ecfdc3724e92d1edaaf3a0bd93125cf379fef6e6d45ed078c76afcd15402",
+        "outcome": [
+          "3 passed in 3.34s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p09.1130-213843-884590.log": {
+        "sha256": "074c84f71393cded8713cddbad6e2f1dd0001d39e8ce5f16c51e55b811f1b6cd",
+        "outcome": [
+          "3 passed in 3.23s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p10.1130-213854-379025.log": {
+        "sha256": "6abdbbcdcf66b0553b34d0abd79d5bc473bf94db5db9d2b9eab0db0cc407be6d",
+        "outcome": [
+          "3 passed in 2.99s"
+        ]
+      },
+      "056-lane-isoexec-ops-kda-glm_sm100-tests-test_accuracy_gpu.py.p11.1130-213905-783875.log": {
+        "sha256": "b4aa2033259aba091f4fcae1f81635a3cb2e652ee8a0ed1da91c4888f93eb006",
+        "outcome": [
+          "3 passed in 3.26s"
+        ]
+      },
+      "057-lane-isoexec-ops-kda-glm_sm100-tests-test_contract_cpu.py.1130-051118-250995.log": {
+        "sha256": "c902918d5359536522acec92cd6210e4cbf8f532724fd1b47e92038d039cb135",
+        "outcome": [
+          "4 passed in 2.56s"
+        ]
+      },
+      "058-lane-isoexec-ops-kda-glm_sm100-tests-test_engine_gpu.py.p01.1130-213916-245240.log": {
+        "sha256": "ea3081e2cf93ff089b0f696fde10ec78f0dbdc703ea9b23d0f69564621bb818a",
+        "outcome": [
+          "3 passed in 2.39s"
+        ]
+      },
+      "058-lane-isoexec-ops-kda-glm_sm100-tests-test_engine_gpu.py.p02.1130-213925-884774.log": {
+        "sha256": "cbf20504f51c69a94686b4c6efc0dcf56cc5fcae2d1c6e51112c8d91d8e74e3c",
+        "outcome": [
+          "3 passed in 2.69s"
+        ]
+      },
+      "058-lane-isoexec-ops-kda-glm_sm100-tests-test_engine_gpu.py.p03.1130-213935-352637.log": {
+        "sha256": "3f31dd0b13f1ebd8e812f66fe836de88098f587b85f70db016ed24e9210ebc03",
+        "outcome": [
+          "3 passed in 6.10s"
+        ]
+      },
+      "058-lane-isoexec-ops-kda-glm_sm100-tests-test_engine_gpu.py.p04.1130-213950-548813.log": {
+        "sha256": "7711369202ed2bc4e34f69e50ad256fec4edc1b486cfb623db54bd6d4f7397d4",
+        "outcome": [
+          "3 passed in 3.22s"
+        ]
+      },
+      "058-lane-isoexec-ops-kda-glm_sm100-tests-test_engine_gpu.py.p05.1130-214001-802608.log": {
+        "sha256": "af8bac863253b4860021837e85b4c84be8a5e8e3982ebc1aded3449e9489c600",
+        "outcome": [
+          "3 passed in 2.63s"
+        ]
+      },
+      "058-lane-isoexec-ops-kda-glm_sm100-tests-test_engine_gpu.py.p06.1130-214011-283503.log": {
+        "sha256": "7a91033ecc11e787a74e34e2bf230ca7d9b7d6cf664b61dda3b2c1c30443c0c8",
+        "outcome": [
+          "3 passed in 2.29s"
+        ]
+      },
+      "058-lane-isoexec-ops-kda-glm_sm100-tests-test_engine_gpu.py.p07.1130-214020-876571.log": {
+        "sha256": "07fcae68db091e2dc476a34a54cccd865066c8d44ac9ffc95aef6a3343d8914c",
+        "outcome": [
+          "3 passed in 2.12s"
+        ]
+      },
+      "059-lane-isoexec-ops-kda-glm_sm100-tests-test_fused_decode_gpu.py.p01.1130-214100-146638.log": {
+        "sha256": "8e833ec6c62bfbac3d5524ccfd99dfa818af306d275b7bffa5dcae809237e745",
+        "outcome": [
+          "3 passed in 2.43s"
+        ]
+      },
+      "059-lane-isoexec-ops-kda-glm_sm100-tests-test_fused_decode_gpu.py.p02.1130-214109-563933.log": {
+        "sha256": "f640a57ea900557f492deec19f452aa718a9f8a48767c8ecafd67de44aad8c69",
+        "outcome": [
+          "3 passed in 2.41s"
+        ]
+      },
+      "059-lane-isoexec-ops-kda-glm_sm100-tests-test_fused_decode_gpu.py.p03.1130-214118-990421.log": {
+        "sha256": "0f10add5a6dfa16d8ae83799ecd688eaf4bdb2b4d62462a1b10cafda5dd6cc85",
+        "outcome": [
+          "3 passed in 2.45s"
+        ]
+      },
+      "059-lane-isoexec-ops-kda-glm_sm100-tests-test_fused_decode_gpu.py.p04.1130-214128-404402.log": {
+        "sha256": "cefdec7b1aaa32feebff652dd55fca3d65e57a26abf1d082333567c62374af80",
+        "outcome": [
+          "1 passed in 2.17s"
+        ]
+      },
+      "060-lane-isoexec-ops-kda-glm_sm100-tests-test_fused_operands_cpu.py.1130-051121-639840.log": {
+        "sha256": "1f580b7b967cd067519401a8bef7b6308117edd9730f351dacd2ee8e933c470d",
+        "outcome": [
+          "12 passed in 1.41s"
+        ]
+      },
+      "061-lane-isoexec-ops-kda-glm_sm100-tests-test_record_compact_gpu.py.p01.1130-214137-857592.log": {
+        "sha256": "cf57dbff591da2df277e3b840663007790fc4a6b5514aaaa56e8b12530eb3c0d",
+        "outcome": [
+          "3 passed in 2.08s"
+        ]
+      },
+      "061-lane-isoexec-ops-kda-glm_sm100-tests-test_record_compact_gpu.py.p02.1130-214146-271556.log": {
+        "sha256": "dd54a1e18c1bcd103ec899ed632ee98d1ac855718cf94cf2e7d5e0762d183762",
+        "outcome": [
+          "3 passed in 2.37s"
+        ]
+      },
+      "061-lane-isoexec-ops-kda-glm_sm100-tests-test_record_compact_gpu.py.p03.1130-214155-762948.log": {
+        "sha256": "15d540e41fb47c5f01edfc208b49ff0f364c3d4c519b1eb60664a444772844bd",
+        "outcome": [
+          "3 passed in 2.21s"
+        ]
+      },
+      "061-lane-isoexec-ops-kda-glm_sm100-tests-test_record_compact_gpu.py.p04.1130-214205-171711.log": {
+        "sha256": "91f11b1b46d84c47e5436f25464c27e7934556c245ff8f4ac88f8d75fdd06fff",
+        "outcome": [
+          "3 passed in 2.07s"
+        ]
+      },
+      "061-lane-isoexec-ops-kda-glm_sm100-tests-test_record_compact_gpu.py.p05.1130-214214-693235.log": {
+        "sha256": "edc93be161cdb4f8e79aa5ec565c4c5acfb8d71521d5f6fee0c21d4dcb30348a",
+        "outcome": [
+          "3 passed in 2.00s"
+        ]
+      },
+      "061-lane-isoexec-ops-kda-glm_sm100-tests-test_record_compact_gpu.py.p06.1130-214223-147027.log": {
+        "sha256": "3e27481842321439f173d280d3c8f908cdb0aac984b5ae90b1fb9d51f34f6495",
+        "outcome": [
+          "3 passed in 2.28s"
+        ]
+      },
+      "061-lane-isoexec-ops-kda-glm_sm100-tests-test_record_compact_gpu.py.p07.1130-214232-659576.log": {
+        "sha256": "fddf744206ce487276e8d4c6c5b33bb46dc632a41c1fe569594a344a3e36ccd7",
+        "outcome": [
+          "3 passed in 2.27s"
+        ]
+      },
+      "062-lane-isoexec-ops-kda-glm_sm100-tests-test_record_layout_cpu.py.1130-051124-113852.log": {
+        "sha256": "881b10b77780605a5e3206a8182002f8b5e454d3a4b16356ef17f46d7fa9f1f0",
+        "outcome": [
+          "16 passed in 1.51s"
+        ]
+      },
+      "063-lane-isoexec-ops-kda-glm_sm100-tests-test_relations_gpu.py.p01.1130-054647-561493.log": {
+        "sha256": "ee42110d5b45eb3bd04e1159ca237b64f9834e8676815a9c40ca85d88aa9c426",
+        "outcome": [
+          "3 passed in 5.03s"
+        ]
+      },
+      "063-lane-isoexec-ops-kda-glm_sm100-tests-test_relations_gpu.py.p02.1130-054754-146659.log": {
+        "sha256": "e4feca924a405a135116b1a9e8421e0e72792acaa6fbd06627e55aea247f08f4",
+        "outcome": [
+          "3 passed in 4.92s"
+        ]
+      },
+      "063-lane-isoexec-ops-kda-glm_sm100-tests-test_relations_gpu.py.p03.1130-214242-927843.log": {
+        "sha256": "713a0988a22243967b7fa954228d9a94fa37a46abcfa08bbef3b19e533eec9af",
+        "outcome": [
+          "3 passed in 3.62s"
+        ]
+      },
+      "063-lane-isoexec-ops-kda-glm_sm100-tests-test_relations_gpu.py.p04.1130-214254-575579.log": {
+        "sha256": "f5a845e288325014f403533d1ae14ebc779f5ddfdb01c9f38ed5ecc94131a9b5",
+        "outcome": [
+          "3 passed in 3.01s"
+        ]
+      },
+      "064-lane-isoexec-ops-kda-glm_sm100-tests-test_sass_cpu.py.1130-051126-364715.log": {
+        "sha256": "1b2e2b373d3a59ec19edb99df7b1e2bf87d0a0dffed781a1eb7be07a6a25f90a",
+        "outcome": [
+          "2 passed in 6.40s"
+        ]
+      },
+      "065-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_bwd_gpu.py.p01.1130-214305-015865.log": {
+        "sha256": "c01d191a4aac79ffb641f919db500675ff993f8d78c5a5f814cef0f236a73fab",
+        "outcome": [
+          "3 passed in 5.70s"
+        ]
+      },
+      "065-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_bwd_gpu.py.p02.1130-214317-665515.log": {
+        "sha256": "f83642fc372df56c7ac78184cb79ece5cccf9ffbda0c98676082010613604e48",
+        "outcome": [
+          "3 passed in 5.04s"
+        ]
+      },
+      "065-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_bwd_gpu.py.p03.1130-214331-183624.log": {
+        "sha256": "e153e45a10fa845a733afa4307c47a4be52d73341e71e2353b4362b68ab692b0",
+        "outcome": [
+          "1 passed in 3.22s"
+        ]
+      },
+      "066-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_gpu.py.p01.1130-214343-372999.log": {
+        "sha256": "883342d430652381bf9620247453f8e5db0f7ff1222d393a877e68fe17f7d80c",
+        "outcome": [
+          "3 passed in 11.67s"
+        ]
+      },
+      "066-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_gpu.py.p02.1130-214405-046426.log": {
+        "sha256": "5924783941b68ec984f71d92b3b993e31267f062a4ca3f6161c0c5a6490bb9ea",
+        "outcome": [
+          "3 passed in 10.03s"
+        ]
+      },
+      "066-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_gpu.py.p03.1130-214425-655119.log": {
+        "sha256": "1ef37ce689a5b9b73458ae7011e6a473cb936f2f2fcfe09af889c39c8ccbaada",
+        "outcome": [
+          "3 passed in 10.03s"
+        ]
+      },
+      "066-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_gpu.py.p04.1130-214444-584942.log": {
+        "sha256": "d5d4aa9b7661b3862a9fc57678de79492851b1cd06002dff96cd71535fc38026",
+        "outcome": [
+          "3 passed, 1 warning in 6.04s"
+        ]
+      },
+      "066-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_gpu.py.p05.1130-214503-440896.log": {
+        "sha256": "7b583ab3482a2211e0380e944eb58aee75cb7625d7847005ae58e747e11fc3bb",
+        "outcome": [
+          "3 passed in 9.29s"
+        ]
+      },
+      "066-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_absorbed_gpu.py.p06.1130-214523-976210.log": {
+        "sha256": "81def67f4a00b1d47b82171dbd847fb20fc34e02615bc0fe734f6b4cf8cb6030",
+        "outcome": [
+          "2 passed in 7.94s"
+        ]
+      },
+      "067-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_schedule_cpu.py.1130-051133-620607.log": {
+        "sha256": "e62e56063c8d685c6d12ec1035d03e3454463109aa2c3671bb8aa29e7fc55378",
+        "outcome": [
+          "4 passed in 1.22s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p01.1130-214542-881412.log": {
+        "sha256": "d3275ce08ac222cb5bfd3d1659c82bec36aec533ca8f41f81b72219425bf4d25",
+        "outcome": [
+          "3 passed in 6.69s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p02.1130-214601-387797.log": {
+        "sha256": "884469882a7ac96b70cab72f3af8447b155741116843f41967fbeb46430444c1",
+        "outcome": [
+          "3 passed in 7.53s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p03.1130-214616-655409.log": {
+        "sha256": "c4a48853d88ca6f97d9b80ffada3e2e3d9daf01937e81b922c0762b88b5b55b5",
+        "outcome": [
+          "3 passed in 4.24s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p04.1130-214628-109692.log": {
+        "sha256": "da1ef55327ca93ffa5a1bb0c9a48047dd814a707621ed8c5c1cd8bf51cffb55a",
+        "outcome": [
+          "3 passed in 5.44s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p05.1130-214640-839664.log": {
+        "sha256": "858acd2033edf46d3bb878a3779964f4f44da38c4cf2e210ba13c818e5d35275",
+        "outcome": [
+          "3 passed in 4.32s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p06.1130-214652-884192.log": {
+        "sha256": "629fd81d15eab39a8cd4ef200a0bb01c8ac1746e3b641c3b8eba3b3e357af366",
+        "outcome": [
+          "3 passed in 7.85s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p07.1130-214709-405322.log": {
+        "sha256": "7f6b456cd6f9f1b75005b56340671d829da9124edf042cc33f6667253cd8f4e6",
+        "outcome": [
+          "3 passed in 5.09s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p08.1130-214722-155482.log": {
+        "sha256": "dca7aaccab9b7d1609df2a17f9ab5b3885a6d0155040103ec7fa27525369f856",
+        "outcome": [
+          "3 passed in 5.43s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p09.1130-214734-678198.log": {
+        "sha256": "fb630a7e19f15d7beba945f3f7a9830c4720a24ed74a2742577bae3cac660407",
+        "outcome": [
+          "3 passed in 3.42s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p10.1130-214747-367456.log": {
+        "sha256": "68e6fa9e41b8ed7b92fe7ffa61cd81bf8f88a40e4ac39e327c03d391ac9dc238",
+        "outcome": [
+          "3 passed in 3.38s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p11.1130-214759-549839.log": {
+        "sha256": "a6cf2408d2885cd4dfb138aa70bed1d361fb2115b21c019d21b649ee82703888",
+        "outcome": [
+          "3 passed in 6.60s"
+        ]
+      },
+      "068-lane-isoexec-ops-attention-glm_kpool_sm100-tests-test_selector_gpu.py.p12.1130-214815-361877.log": {
+        "sha256": "e759dad2565fbc0c259d7dcaea71e4eb7a4a9597042384bd3067e7fdd4982104",
+        "outcome": [
+          "2 passed in 7.27s"
+        ]
+      }
+    }
+  }
+}
