@@ -120,11 +120,12 @@ def test_fp8_backward_is_bf16_backward_on_dequantization():
     tally(BAT, "fp8_bwd_eq_bf16_bwd_on_dequant", o8.numel() + dq8.numel() + dl8.numel() + dw8.numel(), 0)
 
 
-@pytest.mark.parametrize("fp8", [False, True])
-def test_bounded_trainer_keeps_output_and_all_gradients(fp8):
-    c = make(2, 131, h=8, seed=91, pads=[(5, 0), (0, 3)])
+@pytest.mark.parametrize("fp8,heads,length", [(False, 8, 131), (True, 8, 131), (False, 16, 512), (False, 64, 131)])
+def test_bounded_trainer_keeps_output_and_all_gradients(fp8, heads, length):
+    c = make(2, length, h=heads, seed=91, pads=[(5, 0), (0, 3)])
     lists = _lists(c)
-    dout = torch.ones_like(c["q"].reshape(-1, 8, 256))
+    rng = torch.Generator(device="cuda").manual_seed(162)
+    dout = torch.randn(c["b"] * length, heads, 256, dtype=torch.bfloat16, device="cuda", generator=rng)
     full = _run(c, lists, dout, fp8=fp8)
     bounded = _run(c, lists, dout, fp8=fp8, max_members=c["t"])
     for old, new in zip(full, bounded, strict=True):

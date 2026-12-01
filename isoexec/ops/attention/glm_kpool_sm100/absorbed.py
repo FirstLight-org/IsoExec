@@ -134,7 +134,7 @@ class _AbsAttn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, latent, weight, lists, max_members):
         out, q_abs, o_lat, lse = abs_forward(q, latent, weight, lists, max_members=max_members)
-        ctx.save_for_backward(q, latent, weight, lists, q_abs, o_lat, lse)
+        ctx.save_for_backward(q, latent, weight, lists[:, :launch_width(max_members)].contiguous(), q_abs, o_lat, lse)
         return out
 
     @staticmethod
@@ -151,7 +151,7 @@ class _AbsAttnFp8(torch.autograd.Function):
     def forward(ctx, q, latent, weight, lists, max_members):
         cache = quantize_latent(latent)
         out, q_abs, o_lat, lse = abs_forward(q, cache, weight, lists, max_members=max_members)
-        ctx.save_for_backward(q, cache, weight, lists, q_abs, o_lat, lse)
+        ctx.save_for_backward(q, cache, weight, lists[:, :launch_width(max_members)].contiguous(), q_abs, o_lat, lse)
         return out
 
     @staticmethod
