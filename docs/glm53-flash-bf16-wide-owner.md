@@ -6,7 +6,10 @@ The frozen control uses the released grouped trainer code. The first candidate r
 
 | Implementation | Owner rows | Routed experts | Layout | Declaration | GPU | Candidate µs | Frozen µs | Stock µs | Candidate / stock | Paired stock range | dX GPU µs, candidate / frozen |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Batched weight descriptors | 2309 | 16 | skew | 83 | 2 | 2887.26 | 3175.82 | 3015.43 | 0.957× | 0.929–1.014 | 492.5 / 769.3 |
+| Batched weight descriptors | 3589 | 16 | uniform | 97 | 2 | 3241.57 | 3582.16 | 2960.72 | 1.095× | 1.068–1.219 | 326.2 / 694.6 |
 | Batched weight descriptors | 4097 | 18 | uniform | 271 | 5 | 3315.44 | 3742.09 | 3611.56 | 0.918× | 0.886–1.098 | 382.0 / 845.6 |
+| Batched weight descriptors | 4351 | 24 | uniform | 223 | 2 | 3863.13 | 4262.88 | 3975.41 | 0.972× | 0.970–1.000 | 408.0 / 864.4 |
 | Resident route indices | 2309 | 16 | skew | 83 | 5 | 3134.16 | 3293.50 | 3132.32 | 1.001× | 0.929–1.050 | 774.1 / 763.4 |
 | Resident route indices | 3589 | 16 | uniform | 97 | 5 | 3472.57 | 3595.89 | 2834.48 | 1.225× | 1.208–1.273 | 688.3 / 698.4 |
 | Resident route indices | 4097 | 18 | uniform | 271 | 5 | 3600.99 | 3655.41 | 2953.84 | 1.219× | 1.164–1.226 | 843.7 / 842.0 |
