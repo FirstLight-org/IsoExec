@@ -41,7 +41,7 @@ def kda_contract(operands, cu, rows, materialized, native_vk):
     exact, state = ops.forward(*operands, cu, output_final_state=True)
     t = (cu[1] - cu[0]).item()
     # Every tested batch is packed at a uniform sequence length. Decode returns just its latest row.
-    wanted = exact if rows.shape == exact.shape else exact.view(-1, t, *exact.shape[1:])[:, -1]
+    wanted = exact if rows.shape == exact.shape else exact.index_select(0, cu[1:].long() - 1)
     counts = dict(scheduled_output_elements=compare_bits(rows, wanted, "scheduled output"),
                   scheduled_state_elements=compare_bits(materialized, state, "scheduled materialized state"))
     one = tuple(x[:t] for x in operands)
@@ -131,9 +131,32 @@ def kda(args):
 
     # The deployed layer on the audited commit uses the explicit gate/beta path.
     # Replay the same prefix on both to select either a normal step or a chunk close.
-    for _ in range(args.open_rows):
-        ours_decode()
-        native_decode()
+    history = None
+    if args.mixed_positions:
+        # A packed generation batch can contain any residue modulo 64. Seed distinct histories
+        # through each provider's real prefill and let the next measured decode advance every row.
+        lengths = [1 + (i * 47) % 64 for i in range(b)]
+        pre_cu = torch.tensor([0, *lengths], device=q.device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        total = sum(lengths)
+        qp, kp, vp, fp = (rand(total, h, 128) for _ in range(4))
+        bp = rand(total, h)
+        gp = integration.forget_gate(fp.flatten(1), bias, a, lb).view_as(fp)
+        inputs = (qp, kp, vp, gp, integration.sigmoid_beta(bp))
+        ops.prefill(*inputs, pre_cu, rec, fresh, slots)
+        ws = torch.empty(torch.ops._flashkda_C.get_workspace_size(total, h, b), dtype=torch.uint8, device=q.device)
+        tmp = torch.empty_like(qp)[None]
+        torch.ops._flashkda_C.fwd(qp[None], kp[None], vp[None], fp[None], bp[None], 128**-0.5, tmp,
+                                  ws, a, bias.view(h, 128), lb, torch.zeros_like(native_state[1:]),
+                                  native_state[1:], pre_cu, None, None)
+        current = (q, k, v, *gates())
+        def append_each(past, now):
+            return torch.cat([piece for i, seq in enumerate(past.split(lengths)) for piece in (seq, now[i:i+1])])
+        history = tuple(append_each(prev, now) for prev, now in zip(inputs, current))
+        history_cu = pre_cu + torch.arange(b + 1, device=q.device, dtype=torch.int32)
+    else:
+        for _ in range(args.open_rows):
+            ours_decode()
+            native_decode()
     initial_record, initial_native = rec.data.clone(), native_state.clone()
 
     def reset():
@@ -145,19 +168,22 @@ def kda(args):
         # whole-sequence scheduled forward and independent FP64 oracle consume the same gate values.
         length = args.open_rows + 1
         raw = (q, k, v, *gates())
-        packed = tuple(x.repeat_interleave(length, 0) for x in raw)
+        packed = history if history is not None else tuple(x.repeat_interleave(length, 0) for x in raw)
+        bounds = history_cu if history is not None else cu * length
         reset()
         rows = ours_decode()
         materialized = ops.record_state(rec, slots)
         explicit_bytes = rec.data.clone()
         native_decode()
-        results = kda_contract(packed, cu * length, rows, materialized, native_state[1:])
+        results = kda_contract(packed, bounds, rows, materialized, native_state[1:])
         reset()
         fused_rows = ops.decode_step_fused(q, k, v, f.flatten(1), beta, bias, a, lb, rec, slots)
         results.update(fused_gate_output_elements=compare_bits(rows, fused_rows, "fused gate output"),
                        fused_gate_record_bytes=compare_bits(explicit_bytes, rec.data, "fused gate record"))
-        assert (rec.positions()[slots.long()] == length).all().item()
-        results["record_position"] = length
+        final_positions = bounds[1:] - bounds[:-1]
+        assert torch.equal(rec.positions()[slots.long()], final_positions)
+        results["record_position"] = final_positions.tolist() if history is not None else length
+        results["closing_lanes"] = int((final_positions % 64 == 0).sum().item())
         reset()
         return results
 
@@ -587,6 +613,7 @@ def main():
     p.add_argument("--tokens", type=int, default=1, help="tokens per request in this call")
     p.add_argument("--heads", type=int, default=8, choices=(8, 16, 32, 64), help="local TP heads")
     p.add_argument("--context", type=int, default=512, help="total visible KV length for short-select")
+    p.add_argument("--mixed-positions", action="store_true", help="seed different 1..64-token histories through stock and scheduled prefill")
     p.add_argument("--open-rows", type=int, default=0, help="seed this many rows of an open KDA chunk before decode")
     p.add_argument("--rounds", type=int, default=9)
     p.add_argument("--seed", type=int, default=73)
@@ -598,6 +625,8 @@ def main():
         p.error("positive dimensions/rounds and open rows 0..63 required")
     if args.graph and args.phase != "decode":
         p.error("graph timings are for decode")
+    if args.mixed_positions and ((args.op, args.phase) != ("kda", "decode") or args.open_rows):
+        p.error("mixed positions serve KDA decode and replace --open-rows")
     if args.open_rows and (args.op, args.phase) != ("kda", "decode"):
         p.error("open rows applies to KDA decode")
     if args.phase == "decode" and args.tokens != 1:
