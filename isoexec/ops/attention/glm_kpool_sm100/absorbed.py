@@ -97,7 +97,7 @@ def launch_width(max_members=None) -> int:
     return min(KCAP, max(128, -(-int(max_members) // 64) * 64))
 
 
-def abs_forward(q, latent, weight, lists, *, max_members=None):
+def abs_forward(q, latent, weight, lists, *, max_members=None, member_lengths=None):
     """``(out bf16 [R, H, 256], q_abs, o_lat, lse)``; ``lists`` int32 [R, KCAP] latent rows (-1 pads)."""
     from isoexec.ops.attention.sparse_sm100.dualrail import dualrail_attn
 
@@ -107,7 +107,8 @@ def abs_forward(q, latent, weight, lists, *, max_members=None):
     w = weight.contiguous()
     q_abs = head_gemm(q.contiguous(), w, 2 * D_HEAD, 0, D_LAT, False)
     width = launch_width(max_members)
-    o_lat, lse = dualrail_attn(q_abs, latent, lists if width == KCAP else lists[:, :width], SCALE)
+    o_lat, lse = dualrail_attn(q_abs, latent, lists if width == KCAP else lists[:, :width], SCALE,
+                               topk_length=member_lengths)
     out = head_gemm(o_lat, w, 2 * D_HEAD, D_HEAD, D_HEAD, True)
     return out, q_abs, o_lat, lse
 
@@ -166,10 +167,10 @@ def glm_abs_attention(q, latent, weight, lists, *, fp8=False, max_members=None):
     return (_AbsAttnFp8 if fp8 else _AbsAttn).apply(q, latent, weight, lists, max_members)
 
 
-def glm_abs_decode(q, latent_rows, weight, lists, *, max_members=None):
+def glm_abs_decode(q, latent_rows, weight, lists, *, max_members=None, member_lengths=None):
     """Engine rows (prefill chunk or decode): ``q`` [R, H, 256], ``latent_rows`` the cache as flat rows (bf16
     [S, 512] or fp8 records), ``lists`` [R, KCAP] cache rows. The same kernels as the trainer's rows."""
-    return abs_forward(q, latent_rows, weight, lists, max_members=max_members)[0]
+    return abs_forward(q, latent_rows, weight, lists, max_members=max_members, member_lengths=member_lengths)[0]
 
 
 __all__ = ["FP8_BYTES", "HEAD_GEMM_SCHEDULE", "KCAP", "PAGE", "SCALE", "abs_backward", "abs_forward", "canon_lists",

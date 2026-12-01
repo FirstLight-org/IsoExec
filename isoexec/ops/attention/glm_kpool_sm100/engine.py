@@ -117,10 +117,10 @@ def causal_members(block_table, positions):
     return ops._sel().causal_members(positions.to(torch.int32).contiguous(), block_table, PAGE, TOPK, ab.KCAP)
 
 
-def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None):
+def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None, member_lengths=None):
     """Attention rows over the paged latent: ``q`` [R, H, 256], ``lists`` [R, KCAP] from ``select``."""
     return ab.glm_abs_decode(q.contiguous(), cache.latent_rows(), weight, lists.reshape(q.shape[0], ab.KCAP),
-                             max_members=max_members)
+                             max_members=max_members, member_lengths=member_lengths)
 
 
 def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx, w_idx, latent, k, gate, pool_from, *,
@@ -135,16 +135,17 @@ def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx,
     write(cache, bt_rows, positions, latent=latent, k=k, gate=gate)
     n = block_tables.shape[0]
     count = torch.zeros(n, dtype=torch.int32, device=q.device)
-    count.scatter_reduce_(0, req.long(), (positions + 1).to(torch.int32), reduce="amax", include_self=True)
+    kv_len = (positions + 1).to(torch.int32).contiguous()
+    count.scatter_reduce_(0, req.long(), kv_len, reduce="amax", include_self=True)
     update_pools(cache, ape, block_tables, torch.where(count > 0, count, pool_from.to(torch.int32) * POOL), pool_from)
     if short_members:
         members = causal_members(bt_rows, positions)
     else:
-        kv_len = (positions + 1).to(torch.int32)
         _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len)
         members = lists[:, 0]
     # The physical page-table width bounds each request across every replay, including prefix hits.
-    return abs_attention(q, cache, weight, members, max_members=block_tables.shape[1] * PAGE)
+    return abs_attention(q, cache, weight, members, max_members=block_tables.shape[1] * PAGE,
+                         member_lengths=kv_len if short_members and not cache.fp8 else None)
 
 
 __all__ = ["PAGE", "PagedCache", "abs_attention", "allocate", "cache_rows", "select", "step", "update_pools", "write",
