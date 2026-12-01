@@ -95,9 +95,11 @@ def load_layer(path, layer_index, cfg, ep, device):
     return native, iso, weights, info
 
 
-def replay_sizes(event_paths):
-    """Distinct observed replay shapes and frequencies, with full-graph padding and scheduled PIECEWISE rows."""
+def replay_sizes(event_paths, capture_sizes=()):
+    """Count hosted MoE input sizes and outer graph sizes separately for real rollout replay events."""
     counts = {"decode": Counter(), "prefill": Counter()}
+    graphs = {"decode": Counter(), "prefill": Counter()}
+    ladder = sorted(set(capture_sizes))
     for path in event_paths:
         with path.open() as events:
             for line in events:
@@ -105,12 +107,22 @@ def replay_sizes(event_paths):
                 if event.get("event") != "replay" or event.get("mode") not in ("FULL", "PIECEWISE"):
                     continue
                 phase = "decode" if event["mode"] == "FULL" else "prefill"
-                tokens = event.get("captured_tokens") or sum(event["requests"].values())
-                if tokens > 0:
-                    counts[phase][int(tokens)] += 1
+                scheduled = sum(event["requests"].values())
+                if scheduled <= 0:
+                    continue
+                captured = event.get("captured_tokens")
+                if captured is None and ladder:
+                    captured = next((size for size in ladder if size >= scheduled), None)
+                    if captured is None:
+                        raise ValueError(f"no supplied capture size covers the {scheduled}-token replay in {path}")
+                if captured is not None:
+                    graphs[phase][int(captured)] += 1
+                # The hosted PIECEWISE eager break slices the decoder layer to the scheduled tokens.
+                tokens = captured if phase == "decode" and captured is not None else scheduled
+                counts[phase][int(tokens)] += 1
     if not any(counts.values()):
         raise ValueError("the supplied rollout logs contain no FULL or PIECEWISE replay events")
-    return counts
+    return counts, graphs
 
 
 def measure(funcs, rounds, replays, modes):
@@ -287,6 +299,8 @@ def run(args, cfg, device):
                                       isoexec_over_trtllm=latency_ratios(phase, samples, clean),
                                       replays_per_round=args.replays, control_overlap=args.control_overlap,
                                       rl_replay_count=args.observed.get(phase, {}).get(tokens),
+                                      rl_outer_graph_replay_count=args.graph_observed.get(phase, {}).get(tokens),
+                                      rl_capture_sizes=args.rl_capture_sizes,
                                       capture_prefill=capture_prefill, **info)), flush=True)
             if args.profile:
                 torch.cuda.synchronize()
@@ -321,11 +335,13 @@ def main():
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
     parser.add_argument("--rl-events", type=Path, nargs="+",
                         help="use shapes observed in these rollout replay logs for decode and prefill")
+    parser.add_argument("--rl-capture-sizes", type=int, nargs="+", default=[],
+                        help="include padded graph sizes from the rollout's single-DP capture ladder when absent in events")
     args = parser.parse_args()
-    args.observed = replay_sizes(args.rl_events) if args.rl_events else {}
+    args.observed, args.graph_observed = replay_sizes(args.rl_events, args.rl_capture_sizes) if args.rl_events else ({}, {})
     if args.observed:
         args.decode = sorted(args.observed["decode"])
-        args.prefill = sorted(args.observed["prefill"])
+        args.prefill = sorted(args.observed["prefill"].keys() | args.graph_observed["prefill"].keys())
     os.environ.setdefault("ISOEXEC_GLM53_EP_OVERLAP", "dispatch_dense")
     size, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     device = torch.device("cuda", local)

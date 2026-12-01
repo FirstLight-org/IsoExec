@@ -2,10 +2,15 @@
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 import gc
+import json
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+pytest.importorskip("pynvml")
+pytest.importorskip("flashinfer")
+pytest.importorskip("vllm.models.glm5next.common.model")
 from scripts import bench_glm_flash_ep_layer as bench
 
 
@@ -51,7 +56,8 @@ def test_two_prefill_captures_release_previous_graphs_outside_capture(monkeypatc
                                                            weights, {}))
     cfg = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(n_routed_experts=1)))
     args = SimpleNamespace(checkpoint=None, layer=3, decode=[1, 2], prefill=[46, 58, 91], rounds=1,
-                           replays=1, capture_prefill=True, control_overlap="serial", profile=False, observed={})
+                           replays=1, capture_prefill=True, control_overlap="serial", profile=False,
+                           observed={}, graph_observed={}, rl_capture_sizes=[])
     bench.run(args, cfg, torch.device("cpu"))
     gc.collect()
     assert Counter(destroyed) == {False: 12}
@@ -64,3 +70,16 @@ def test_latency_ratios_pair_modes_and_exclude_occupied_rounds():
     assert result["prefill_eager"] == {"ratio": 58 / 50, "min_paired": 55 / 50, "max_paired": 61 / 50, "rounds": 2}
     assert result["prefill_graph"] == {"ratio": 13 / 10, "min_paired": 12 / 10, "max_paired": 14 / 10, "rounds": 2}
     assert bench.latency_ratios("decode", samples, [False] * 3) == {"decode_graph": None}
+
+
+def test_rollout_scheduled_prefill_and_outer_graph_rows(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text("\n".join(json.dumps(event) for event in [
+        dict(event="replay", mode="PIECEWISE", requests={"a": 21, "b": 3}),
+        dict(event="replay", mode="PIECEWISE", requests={"a": 46}, captured_tokens=64),
+        dict(event="replay", mode="FULL", requests={"a": 1, "b": 1, "c": 1}, captured_tokens=4),
+    ]))
+    scheduled, graphs = bench.replay_sizes([path], [4, 32, 64])
+    assert scheduled == {"decode": {4: 1}, "prefill": {24: 1, 46: 1}}
+    assert graphs == {"decode": {4: 1}, "prefill": {32: 1, 64: 1}}
+    assert bench.replay_sizes([path])[1]["prefill"] == {64: 1}
