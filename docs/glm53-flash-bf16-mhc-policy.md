@@ -1,0 +1,52 @@
+# GLM BF16 mHC precision, scheduling and timing
+
+## Checkpoint, optimizer and wire
+
+The official BF16 text release has 45 decoder layers and two learned mappings per layer. For both IsoExec roles the actual checkpoint loader copied all 270 mapping, bias and scale tensors into their registered parameters with the original dtypes and bytes. The registered `GlmLayer.body` used those same objects at every site, 70,788,600 bytes per role. Both roles produced SHA-256 `93a39160bd947c05e0ec875dfb5570039b66364d0332e596cfa26e3f77a7e4db`. Each mapping has shape [24,16384] with BF16 elements. The 24 biases and three scales are FP32. [Reproduce the 90-site loader audit](../scripts/audit_glm_flash_bf16_mhc_weights.py)
+
+| Representation of the mapping | Stock SkyRL / Megatron / vLLM | IsoExec |
+| --- | --- | --- |
+| Published checkpoint | BF16 | BF16 |
+| Registered trainer parameter and forward operand | FP32, initially an exact widening of the checkpoint | BF16 |
+| Local mapping gradient before DDP | FP32 | BF16 |
+| Adam main and moment storage | FP32 main, FP32 moments | FP32 main, FP32 moments |
+| After an optimizer step | FP32 model data is the main parameter buffer | Disk-backed FP32 main is copied to BF16 model data |
+| NCCL weight-update payload | FP32 mapping exported by the replicated HF mapping and kept by SkyRL's wire dtype rule | BF16 registered mapping emitted by the IsoExec weight source |
+| Registered rollout operand | FP32 | BF16 |
+
+Megatron's `HyperConnectionModule` marks the mapping as a parameter to keep in FP32. The GLM bridge uses a `ReplicatedMapping` for it, whose plain export retains the dtype. Public SkyRL uses `MegatronWeightSource.iter_full` with its FP32-preserving `wire_dtype`. The model-dtype setting controls other floating tensors. The stock vLLM GLM decoder creates an FP32 parameter for the mapping. IsoExec's equivalent weight source advertises each registered parameter's dtype. The four-node recipe uses FP32 DDP gradient reductions, which widen a BF16 IsoExec local gradient after its first rounding. [Pinned SkyRL mapping](https://github.com/zanderjiang/SkyRL/blob/2a736b05d00627d31abec33c288bd5f68bbb32f2/skyrl/backends/skyrl_train/patches/megatron/glm5_next/bridge.py#L325), [SkyRL NCCL source](https://github.com/zanderjiang/SkyRL/blob/2a736b05d00627d31abec33c288bd5f68bbb32f2/skyrl/backends/skyrl_train/weight_sync/sources.py#L64) and [IsoExec weight source](../isoexec/sync/weight_source.py)
+
+The recipe's streamed AdamW assigns lower-precision parameter buffers a separate FP32 main on disk. An FP32 parameter's own buffer serves as its main. Both use FP32 moments with the public launcher. The exported tensors come from model parameters after the update. [Streamed optimizer](https://github.com/zanderjiang/SkyRL/blob/2a736b05d00627d31abec33c288bd5f68bbb32f2/skyrl/backends/skyrl_train/distributed/megatron/optimizer_offload_to_disk.py#L272) and [four-node launcher](../examples/skyrl/run_glm53_flash_4x8.sh)
+
+## One-update isolation
+
+The CPU probe loads the released layer 0 attention mapping, evaluates the mHC equations and their adjoint in FP64 on seven seeded BF16 rows, and normalizes its gradient to unit L2 norm. It supplies an FP32 local gradient to the native-style FP32 main and the same gradient rounded to BF16 to the IsoExec-style FP32 main. The first AdamW step uses learning rate 1e-6, betas (0.9,0.999), epsilon 1e-8 and weight decay 0.01. This controlled probe isolates representation effects. A policy update driven by sampled rewards can have different magnitudes. [Reproduce the probe](../scripts/check_glm_flash_bf16_mhc_step.py)
+
+| Comparison after the step | Unequal elements | Maximum absolute difference | Relative L2 |
+| --- | ---: | ---: | ---: |
+| IsoExec versus native FP32 main | 30,520 / 393,216 | 1.49e-8 | 9.31e-9 |
+| Actual forward and wire representations, expressed in FP32 | 393,213 / 393,216 | 1.01e-6 | 2.87e-5 |
+| IsoExec BF16 wire versus native wire rounded to BF16 | 4 / 393,216 | 1.91e-6 | 1.83e-7 |
+| Resulting projected logits at the seven input rows | 168 / 168 | 1.23e-2 | 1.01e-3 |
+
+Before the step all 168 projected logits agree. Of 393,216 entries, the native mapping changes 393,213 and the IsoExec forward mapping changes 6,016. The rounding of the public model parameter accounts for most of this probe's disparity.
+
+A common implementation can retain FP32 parameter registration and FP32 local dFn, send the full registered mapping, and explicitly derive the declared BF16 compute operand on load and after update on both roles. The BF16 operand used by the forward must also be the operand used for dX. This would align main, local-gradient storage and wire precision while preserving the BF16 forward program. Exact post-update agreement with unmodified native training would further require both systems to adopt the same forward operand precision and reduction program. Changing the common program to full FP32 would require a new manifest, exact arithmetic tests and new timings. No optimizer or registered training precision change is included in the candidate.
+
+## Rule 3 forward candidate
+
+The isolated candidate binds the [24,16384] projection to the deployment's actual 24-output region. With target batch 128 it executes four contiguous segments of 4,096 BF16 products with K16 tensor-core MMA, then folds the FP32 roots using the adjacent-pair tree. Without a target batch, or at target 8,192, it executes one contiguous 16,384-term chain. The norm follows its independent one-segment, 32-lane sum of squares with 64 visits of eight neighboring terms per lane. The inherited 32-slice projection has a different numerical schedule. The candidate forwards its actual projection roots and reciprocal norm to the public split adjoint. [Rule 3 GEMM binding](../isoexec/ops/mm/mm_sm100/segments.py), [norm schedule](../isoexec/ops/norms/norms_sm100/schedule.py) and [candidate](../isoexec/ops/residual/mhc_sm100/policy_split.py)
+
+One B200 completed the synchronized first-launch smoke and nine tests. The FP32 roots matched a separate `mm_sm100` publisher bitwise. An independent evaluation of the norm DAG, the pre-existing dual-row Sinkhorn kernel fed the normalized reference logits, and the standalone collapse agreed on their published output bits. The same rows run singly, in seven-row subsets and within 128 rows held the same bits. Real dStreams, dFn, dBase and dScale passed the FP64 equation-level checks. Empty backward and immediate in-place weight refresh passed. These tests establish the forward reductions and operator adjoint at one site. The parameter-gradient reduction across a training run still requires its own 32-rank evidence. [GPU and host test](../isoexec/ops/residual/mhc_sm100/tests/test_policy_split.py)
+
+The table uses B200 CUDA graph replay medians in microseconds, one released layer's actual parameters, with chunked training and model startup outside the boundary. The native and old columns come from the earlier matched-benchmark suite. The new measurements use the same suite and seed. Two occupied rounds were discarded at eight rows for candidate split+norm. The new 128-row split+norm had five clean rounds from 24.94 to 26.93 µs, and post+pre+norm had five from 31.46 to 33.29 µs. A fresh old-only 128-row measurement gave 16.54 and 20.07 µs. The table is a kernel comparison. It does not measure end-to-end training. [Shared matched-benchmark suite](../scripts/bench_glm_flash_bf16_common.py) and [original matched receipts](glm53-flash-bf16-serving-ops.csv)
+
+| Rows | Native split+norm | Old split+norm | Rule 3 split+norm | Native post+pre+norm | Old post+pre+norm | Rule 3 post+pre+norm |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.38 | 12.44 | 25.91 | 8.47 | 14.73 | 28.06 |
+| 8 | 10.45 | 12.56 | 26.95 | 10.53 | 14.70 | 29.05 |
+| 32 | 10.46 | 14.22 | 26.89 | 12.65 | 16.63 | 30.93 |
+| 128 | 10.55 | 14.69 | 25.63 | 14.49 | 18.70 | 31.78 |
+| 256 | 12.46 | 16.65 | 28.75 | 16.51 | 22.79 | 35.05 |
+
+At 128 rows the generated path takes 2.43× native for split+norm and 2.19× native for post+pre+norm. The separate 24-output weight-layout optimization and its profiler await a first-device smoke, oracle and timing.
