@@ -12,6 +12,7 @@ if __name__ == "__main__":
     p.add_argument("--gsm-inputs", type=Path)
     p.add_argument("--expect-kda", choices=("explicit", "fused"))
     p.add_argument("--expect-length", choices=("fixed", "live"))
+    p.add_argument("--expect-kda-prefill", choices=("explicit", "packed"))
     p.add_argument("--requests", type=int, default=16)
     args = p.parse_args()
     if args.requests < 2 or args.requests > 64:
@@ -23,4 +24,5 @@ if __name__ == "__main__":
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.run(checkpoint=str(args.checkpoint), member_mode=args.expect, gsm_inputs=args.gsm_inputs,
-               requests=args.requests, kda_mode=args.expect_kda, length_mode=args.expect_length)
+               requests=args.requests, kda_mode=args.expect_kda, length_mode=args.expect_length,
+               kda_prefill=args.expect_kda_prefill)

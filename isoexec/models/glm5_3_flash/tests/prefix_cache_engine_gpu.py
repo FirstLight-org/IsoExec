@@ -47,7 +47,7 @@ def micro():
     print(f"GPU PAGE SMOKE PASS: KDA record and convolution window, {width} bytes; replays dynamic page transfer")
 
 
-def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None):
+def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None, kda_prefill=None):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -132,6 +132,17 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             length_calls.append((mode, q.shape[0], torch.cuda.is_current_stream_capturing()))
             return original_decode(q, *args, **kwargs)
         absorbed.glm_abs_decode = traced_decode
+
+    prefill_calls = []
+    if kda_prefill:
+        from isoexec.ops.gdn.conv_sm100 import ops as conv_ops
+        varlen = conv_ops.varlen
+        def trace_conv(x, *args, **kwargs):
+            if kwargs.get("conv_state") is not None:
+                source = "packed" if x.stride(0) > x.shape[1] else "explicit"
+                prefill_calls.append((source, x.shape[0], torch.cuda.is_current_stream_capturing()))
+            return varlen(x, *args, **kwargs)
+        conv_ops.varlen = trace_conv
 
     checkpoint = checkpoint or os.environ["ISOEXEC_GLM53_SLICE"]
     raw = json.loads(Path(checkpoint, "config.json").read_text())
@@ -235,6 +246,11 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
               capture=sum(cap for *_,cap in member_calls),
               page_tables=sorted({w for _,_,w,_ in member_calls}),
               max_rows=max(n for _,n,_,_ in member_calls))), flush=True)
+    if kda_prefill:
+        assert {mode for mode, _, _ in prefill_calls} == {kda_prefill}, prefill_calls
+        assert max(rows for _, rows, _ in prefill_calls) >= 128
+        print("GLM_KDA_PREFILL", json.dumps(dict(mode=kda_prefill, calls=len(prefill_calls),
+              captures=sum(cap for _, _, cap in prefill_calls), rows=sorted({rows for _, rows, _ in prefill_calls}))))
     if kda_mode:
         assert {mode for mode, _, _ in kda_calls} == {kda_mode}, kda_calls
         assert any(cap for _, _, cap in kda_calls), kda_calls
