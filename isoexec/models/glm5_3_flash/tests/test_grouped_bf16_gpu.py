@@ -50,18 +50,34 @@ def experts():
             for i in range(5)]
 
 
+
+@pytest.fixture(scope="module")
+def full_bank(experts):
+    device = torch.device("cuda")
+    if released := os.environ.get("ISOEXEC_GLM53_BF16_CHECKPOINT"):
+        from isoexec.models.glm5_3_flash.layers import Checkpoint
+
+        source = Checkpoint(released, device=device)
+        prefix = "model.language_model.layers.3.mlp"
+        routed = [*experts[:-1], *(source.mlp(f"{prefix}.experts.{i}") for i in range(4, 288))]
+        return seams.MoeWeights(source.get(f"{prefix}.gate.weight"), source.get(f"{prefix}.gate.e_score_correction_bias"),
+                                [*routed, experts[-1]], 8)
+    router = torch.randn((288, 4096), device=device).bfloat16()
+    return seams.MoeWeights(router, torch.zeros(288, device=device),
+                            [experts[i % 4] for i in range(288)] + [experts[-1]], 8)
+
+
 @pytest.mark.parametrize("rows", [1, 8, 32, 127, 256])
 @pytest.mark.parametrize("target_batch", [None, 128])
 @torch.inference_mode()
-def test_owner_and_local_moe(rows, target_batch, experts):
+def test_owner_and_local_moe(rows, target_batch, full_bank):
     torch.manual_seed(332 + rows)
     device = torch.device("cuda")
-    hidden = experts[0].gate.shape[1]
+    hidden = full_bank.router.shape[1]
     x = (torch.randn((rows, hidden), device=device) * 0.5).bfloat16()
     # Skip a routed expert and leave the common expert for the shared contribution.
     lids = (torch.arange(rows, device=device, dtype=torch.int32) % 3).roll(1)
-    router = torch.randn((4, hidden), device=device).bfloat16()
-    w = seams.MoeWeights(router, torch.zeros(4, device=device), experts, 2)
+    w = full_bank
     ref = Bf16CheckpointProjections(None, 8, target_batch)
     ref.grouped = False
     actual = call(grouped_bf16.owner_roots, x, lids, w, target_batch)
