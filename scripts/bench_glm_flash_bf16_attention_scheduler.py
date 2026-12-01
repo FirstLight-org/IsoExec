@@ -17,7 +17,16 @@ if __name__ == "__main__":
     p.add_argument("--expect-kda-roots", action="store_true")
     p.add_argument("--requests", type=int, default=16)
     p.add_argument("--max-batched-tokens", choices=(256, 1024), type=int, default=256)
+    p.add_argument("--gsm-waves", type=int, default=1, help="reset APC between waves and verify all hashes and admission peaks")
+    p.add_argument("--ablate-kda-root", action="store_true", help="alternate reference and on-chip O using the same engine")
+    p.add_argument("--o-control-tree", type=Path, help="checkout with the preceding separate-leaf KDA provider")
     args = p.parse_args()
+    if args.ablate_kda_root != (args.o_control_tree is not None):
+        p.error("within-engine O A/B requires both --ablate-kda-root and --o-control-tree")
+    if args.ablate_kda_root and (args.gsm_waves < 6 or args.expect_kda_roots or args.gsm_inputs is None):
+        p.error("alternating O requires inputs and at least six waves, with independent scheduler root tracing disabled")
+    if args.gsm_waves < 1:
+        p.error("gsm-waves must be positive")
     if args.requests < 2 or args.requests > 128:
         p.error("requests must be 2..128")
     os.environ.update(VLLM_HOST_IP="127.0.0.1", NCCL_SOCKET_IFNAME="=lo", GLOO_SOCKET_IFNAME="lo",
@@ -29,4 +38,5 @@ if __name__ == "__main__":
     module.run(checkpoint=str(args.checkpoint), member_mode=args.expect, gsm_inputs=args.gsm_inputs,
                requests=args.requests, kda_mode=args.expect_kda, length_mode=args.expect_length,
                kda_prefill=args.expect_kda_prefill, persistent_moe=args.expect_persistent_moe,
-               kda_roots=args.expect_kda_roots, max_batched_tokens=args.max_batched_tokens)
+               kda_roots=args.expect_kda_roots, max_batched_tokens=args.max_batched_tokens,
+               gsm_waves=args.gsm_waves, ablate_kda_root=args.ablate_kda_root, o_control_tree=args.o_control_tree)

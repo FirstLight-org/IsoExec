@@ -48,7 +48,8 @@ def micro():
 
 
 def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None,
-        kda_prefill=None, persistent_moe=False, kda_roots=False, max_batched_tokens=256):
+        kda_prefill=None, persistent_moe=False, kda_roots=False, max_batched_tokens=256, gsm_waves=1,
+        ablate_kda_root=False, o_control_tree=None):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -177,6 +178,40 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             return varlen(x, *args, **kwargs)
         conv_ops.varlen = trace_conv
 
+    # This diagnostic runs two O evaluators in one live TP1 engine. Its captured
+    # decode shapes must use the same evaluator, so waves can switch eager prefill independently.
+    control_source_hash = None
+    active_o = "onchip"
+    qualified_o_rows = []
+    if ablate_kda_root:
+        from isoexec.ops.kda.glm_sm100 import engine as kda_engine
+        import hashlib
+        import importlib.util
+        import sys
+
+        control_file = Path(o_control_tree) / "isoexec/ops/kda/glm_sm100/engine.py"
+        control_source_hash = hashlib.sha256(control_file.read_bytes()).hexdigest()
+        assert control_source_hash == "2835efef2d942469b445d9d75594380f4ead987653fe79115108dacefac876e5"
+        spec = importlib.util.spec_from_file_location("isoexec.ops.kda.glm_sm100._control_engine", control_file)
+        control_module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = control_module
+        spec.loader.exec_module(control_module)
+        control_o = control_module.o_proj_leaves
+
+        production_o = kda_engine.o_proj_leaves
+
+        def paired_o(x, w, leaves, root_fp32):
+            m, k = x.shape
+            assert leaves == 8 and not root_fp32
+            if m < 256:
+                return production_o(x, w, leaves, root_fp32)
+            assert not torch.cuda.is_current_stream_capturing(), "qualifying rows captured before wave selection"
+            qualified_o_rows.append(m)
+            if active_o == "onchip":
+                return production_o(x, w, leaves, root_fp32)
+            return control_o(x, w, leaves, root_fp32)
+        kda_engine.o_proj_leaves = paired_o
+
     checkpoint = checkpoint or os.environ["ISOEXEC_GLM53_SLICE"]
     raw = json.loads(Path(checkpoint, "config.json").read_text())
     kw = dict(
@@ -257,21 +292,58 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         rows = json.loads(Path(gsm_inputs).read_text())["prompts"][:requests]
         math_prompts = [row["ids"] for row in rows]
         assert len(math_prompts) == requests
-        start_frame = len(scheduler_frames)
-        assert llm.reset_prefix_cache()
+        import pynvml
+        from time import perf_counter
+
+        pynvml.nvmlInit()
+        uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
+        device = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + uuid.removeprefix("GPU-"))
+
+        def exclusive():
+            return all(p.pid == os.getpid() for p in pynvml.nvmlDeviceGetComputeRunningProcesses(device))
+
         # The decode lifetime allows the scheduler to accumulate requests as it admits token-budgeted prefills.
         gsm_params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=1)
-        from time import perf_counter
-        begun = perf_counter()
-        gsm, gsm_hits = generate(math_prompts, gsm_params)
-        elapsed = perf_counter() - begun
-        gframes = scheduler_frames[start_frame:]
-        max_requests = max(map(len, gframes))
-        assert max_requests >= (requests if requests > 64 else min(32, requests)), gframes
+        wave_times, clean_waves, wave_modes, qualifying_counts = [], [], [], []
+        seen_hash, seen_schedule = None, None
+        # Warm both providers, then alternate AB/BA to balance first/second effects.
+        for wave in range(gsm_waves):
+            if ablate_kda_root:
+                active_o = ("separate", "onchip")[wave] if wave < 2 else ("separate", "onchip", "onchip", "separate")[(wave - 2) % 4]
+            wave_modes.append(active_o if ablate_kda_root else "production")
+            first_o = len(qualified_o_rows)
+            start_frame = len(scheduler_frames)
+            assert llm.reset_prefix_cache()
+            torch.cuda.synchronize()
+            clean = exclusive()
+            begun = perf_counter()
+            gsm, gsm_hits = generate(math_prompts, gsm_params)
+            torch.cuda.synchronize()
+            wave_times.append(perf_counter() - begun)
+            clean_waves.append(clean and exclusive())
+            qualifying_counts.append(len(qualified_o_rows) - first_o)
+            if ablate_kda_root:
+                assert qualifying_counts[-1] > 0 and qualifying_counts[-1] == qualifying_counts[0]
+            gframes = scheduler_frames[start_frame:]
+            schedule_hash = hashlib.sha256(json.dumps([gframes, qualified_o_rows[first_o:]]).encode()).hexdigest()
+            if ablate_kda_root:
+                assert seen_schedule is None or schedule_hash == seen_schedule, "admission or O launch shapes differ across waves"
+                seen_schedule = schedule_hash
+            max_requests = max(map(len, gframes))
+            assert max_requests >= (requests if requests > 64 else min(32, requests)), gframes
+            output_hash = hashlib.sha256(json.dumps(gsm).encode()).hexdigest()
+            assert seen_hash is None or output_hash == seen_hash
+            seen_hash = output_hash
+            if ablate_kda_root:
+                assert not any(gsm_hits), gsm_hits
         print("GLM_GSM8K", json.dumps(dict(requests=len(gsm), generated=sum(len(ids) for ids, _ in gsm),
               input_sha256=hashlib.sha256(Path(gsm_inputs).read_bytes()).hexdigest(),
-              output_sha256=hashlib.sha256(json.dumps(gsm).encode()).hexdigest(),
-              max_scheduled_requests=max_requests, max_batched_tokens=max_batched_tokens, cached=gsm_hits, seconds=elapsed)), flush=True)
+              output_sha256=seen_hash, max_scheduled_requests=max_requests, max_batched_tokens=max_batched_tokens,
+              cached=gsm_hits, seconds=wave_times[-1], wave_times=wave_times, clean_waves=clean_waves, wave_modes=wave_modes,
+              qualifying_counts=qualifying_counts, schedule_sha256=seen_schedule,
+              control_source_sha256=control_source_hash)), flush=True)
+        if ablate_kda_root:
+            kda_engine.o_proj_leaves = production_o
     if member_mode:
         seen = {name for name, *_ in member_calls}
         assert seen == {member_mode}, (seen, member_mode, member_calls)
