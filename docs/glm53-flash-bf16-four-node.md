@@ -14,6 +14,10 @@ Both arms use seed 42, BF16 latent KV, four independent engines, a 4,096-token c
 
 At TP8 the IsoExec prefix cache holds 1,534,080 bytes for one rank’s KDA state per 64-token page. All 45 layers use the larger shared page geometry. One maximum-length 2,048-token context therefore reserves 2,209,075,200 bytes (2.057 GiB) per rank before allocator overhead. A 512-token prompt and 1,024-token response reserve 1.543 GiB. Prefix reuse and variable response lengths affect the total. Use each engine’s startup KV-capacity and concurrency logs for the measured allocation.
 
+## Validation status on December 1, 2026
+
+The full official BF16 checkpoint passed the static four-node placement and parameter-inventory check. The engine and trainer declare the same program identity, `86ba0a6c155b8df4`. On two B200 GPUs, the TP2 dense down projection matched the TP1 reference on all 4,096 output words per rank. The two-rank CPU expert-exchange tests also check input and parameter gradients, including ranks with zero home tokens. The 32-GPU training comparison and its 1.10 performance target still require a measured run on the allocation.
+
 ## Install the pinned runtime
 
 Use the same absolute paths and runtime on all hosts. Model, data, source trees and run outputs can reside on shared storage. A node-local optimizer directory avoids sending FP32 Adam state to shared storage on every step. The full model has 34 KDA and 11 sparse-attention blocks, with three dense feed-forward blocks and 42 routed-expert blocks. The paper's first four layers exercise both attention types and one routed block. The first KDA plus routed-expert combination appears at zero-based layer 4. The official checkpoint needs about 599 GiB. Its language tower contains approximately 313.3B parameters. FP32 Adam master, first and second moments total at least 3.42 TiB before replication and staging. Provision capacity on all four hosts according to the actual optimizer shards and retain each arm under a distinct path.
