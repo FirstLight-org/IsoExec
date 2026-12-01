@@ -39,6 +39,7 @@ struct Work {
 
 struct FwdParams {
   const uint16_t *q, *k, *v;
+  int64_t q_stride, k_stride, v_stride;  // token pitches, BF16 elements
   const void *g;
   const void *beta;
   int g_bf16, beta_bf16;

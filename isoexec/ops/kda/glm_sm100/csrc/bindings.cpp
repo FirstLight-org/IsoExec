@@ -231,6 +231,9 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
          const c10::optional<at::Tensor> &gate_bias, const c10::optional<at::Tensor> &gate_A, double gate_lb) {
   const c10::cuda::CUDAGuard guard(q.device());
   FwdParams p{};
+  p.q_stride = q.stride(0);
+  p.k_stride = k.stride(0);
+  p.v_stride = v.stride(0);
   p.q = ptr<const uint16_t>(q);
   p.k = ptr<const uint16_t>(k);
   p.v = ptr<const uint16_t>(v);

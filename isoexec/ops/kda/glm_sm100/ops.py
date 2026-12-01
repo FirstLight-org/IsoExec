@@ -77,6 +77,14 @@ def workspace(T: int, H: int, maxch: int, device):
                 GL=torch.empty(max(maxch, 1), H, HEAD_DIM, dtype=torch.float32, device=device))
 
 
+def _aligned_head_rows(t):
+    # The phase-1 cp.async reads 128 adjacent BF16 channels per head, in
+    # 16-byte packs. Consecutive tokens need not be contiguous Q/K/V planes.
+    if t.stride(2) == 1 and t.stride(1) == HEAD_DIM and t.stride(0) % 8 == 0 and t.data_ptr() % 16 == 0:
+        return t
+    return t.clone(memory_format=torch.contiguous_format)
+
+
 def forward(q, k, v, g, beta, cu_seqlens, initial_state=None, *, output_final_state=False, saves=None,
             records=None, slot_in=None, slot_out=None, raw_gate=None):
     """``(o [T, H, 128] bf16, final_state [N, H, 128, 128] fp32 or None)``.
@@ -88,14 +96,15 @@ def forward(q, k, v, g, beta, cu_seqlens, initial_state=None, *, output_final_st
     _check(q, k, v, g, beta, cu_seqlens, initial_state)
     T, H, _ = q.shape
     nseq = cu_seqlens.shape[0] - 1
-    q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
+    q, k, v = (_aligned_head_rows(t) for t in (q, k, v))
+    g, beta = g.contiguous(), beta.contiguous()
     plan, maxch = make_plan(cu_seqlens, T, records, slot_in, H)
     # the workspace has a row for every chunk row this call evaluates: with records a continuing
     # sequence's first chunk re-evaluates up to 63 rows it takes from its record
     ws = workspace(T + (63 * nseq if records is not None else 0), H, maxch, q.device)
     carry = (torch.empty(nseq, H, extension().carry_bytes(), dtype=torch.uint8, device=q.device)
              if records is not None else None)
-    o = torch.empty_like(v)
+    o = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     ht = (torch.empty(nseq, H, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device=q.device)
           if output_final_state else None)
     h0 = initial_state.contiguous() if initial_state is not None else None

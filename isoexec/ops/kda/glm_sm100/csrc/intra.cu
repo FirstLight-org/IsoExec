@@ -70,8 +70,8 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   float *KK = reinterpret_cast<float *>(smem + OFF_KK);
 
   // ---------------------------------------------------------------- P0: loads and zero fills
-  load_rows128(Kh, p.k, t0, lo, r, rowH, hoff, tid);
-  load_rows128(Qh, p.q, t0, lo, r, rowH, hoff, tid);
+  load_rows128(Kh, p.k, t0, lo, r, p.k_stride, hoff, tid);
+  load_rows128(Qh, p.q, t0, lo, r, p.q_stride, hoff, tid);
   for (int idx = tid; idx < lo * 16; idx += NT)   // q of the record's rows: +0 (no output of theirs is made)
     *reinterpret_cast<uint4 *>(Qh.chunk(idx >> 4, idx & 15)) = make_uint4(0u, 0u, 0u, 0u);
   load_g(p.g, p.g_bf16, G, Kg.base, t0, r, rowH, hoff, tid, lo);
@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   __syncthreads(); 
 
   // ---------------------------------------------------------------- v into q^'s space (async), Mq out
-  load_rows128(Qh, p.v, t0, lo, r, rowH, hoff, tid);
+  load_rows128(Qh, p.v, t0, lo, r, p.v_stride, hoff, tid);
   if (rin) load_rec_rows128(Qh, reinterpret_cast<const uint16_t *>(rin + Rec::VB), lo, tid);
   cp_commit();
   for (int idx = tid; idx < 64 * 8; idx += NT) {
