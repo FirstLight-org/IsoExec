@@ -159,8 +159,16 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
             gate_segments, down_segments = lane_dep.expert_segments(lane, hidden, geom.moe_intermediate_size)
             for groups in sorted(group_sizes):
                 moe = {"groups": groups, "hidden": hidden, "inter": geom.moe_intermediate_size}
-                add({"kind": "glm_fp8_moe", **moe, "gate_segments": gate_segments, "down_segments": down_segments,
-                     "zero_padding": False, "inference": inference}, 1)
+                signature = {"kind": "glm_fp8_moe", **moe, "gate_segments": gate_segments, "down_segments": down_segments,
+                             "zero_padding": False, "inference": inference}
+                add(signature, 1)
+                if side == "engine" and ep == 1 and os.getenv("ISOEXEC_GLM53_EP_OVERLAP") == "replicated_direct":
+                    from isoexec.ops.moe.glm_checkpoint_sm100 import compact, replicated
+                    launches = {compact.grouped_launches(t, groups, hidden, geom.moe_intermediate_size)
+                                for t in range(1, min(replicated.MAX_TOKENS, rows) + 1)}
+                    for gate, down in launches:
+                        if (gate, down) != (compact.DEFAULT_LAUNCH, compact.DEFAULT_LAUNCH):
+                            add({**signature, "gate_launch": gate, "down_launch": down}, 1)
                 if side == "trainer":
                     add({"kind": "glm_fp8_moe_bwd", **moe, "inference": inference}, 1)
             add({"kind": "glm_fp8_combine", "width": hidden, "top_k": geom.num_experts_per_tok,

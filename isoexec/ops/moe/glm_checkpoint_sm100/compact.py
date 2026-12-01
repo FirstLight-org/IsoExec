@@ -182,8 +182,28 @@ def swiglu(gu, dest):
     return codes, sf
 
 
+DEFAULT_LAUNCH = (0, 0, False)
+
+
+def grouped_launches(tokens, groups, hidden, inter):
+    """B200 row-major gate/up and down choices (cluster width, stage count, indexed expert lookup)."""
+    default = DEFAULT_LAUNCH
+    if (groups, hidden, inter) != (289, 4096, 2048):
+        return default, default
+    # Two independent routes per size on GLM-5.3-Flash layer 3. The small cases skip empty experts.
+    if tokens == 1:
+        return (1, 7, True), (2, 0, True)
+    if tokens == 2:
+        return (1, 0, True), (1, 0, True)
+    if tokens == 4:
+        return (1, 7, True), (1, 7, True)
+    if 24 <= tokens <= 256:
+        return (1, 7, False), (1, 7, False) if tokens >= 46 else default
+    return default, default
+
+
 def experts(x, ids, packed, owner, local, rank, world, *, alignment=16, sparse_activation=True,
-            peer_groups=0, symmetric_output=None):
+            peer_groups=0, symmetric_output=None, tuned=False):
     from isoexec.ops.mm.deepgemm_sm100 import jit_warm
     mm = single.mm
     dg = mm._dg()
@@ -191,13 +211,16 @@ def experts(x, ids, packed, owner, local, rank, world, *, alignment=16, sparse_a
     ends, source, dest, rows = layout(ids, owner, local, rank, world, groups, alignment, peer_groups=peer_groups)
     capacity = source.numel()
     gate_segments, down_segments = packed.segments
+    default = DEFAULT_LAUNCH
+    gate, down = grouped_launches(x.shape[0], groups, x.shape[1], inter) if tuned else (default, default)
+    launch = dict(gate_launch=gate, down_launch=down) if (gate, down) != (default, default) else {}
     jit_warm.note("glm_fp8_moe", groups=groups, hidden=x.shape[1], inter=inter, gate_segments=gate_segments,
-                  down_segments=down_segments, zero_padding=False)
+                  down_segments=down_segments, zero_padding=False, **launch)
     a, scales = mm.quantize(x, rows=source)
     gu = torch.empty((capacity, 2 * inter), dtype=torch.float32, device=x.device)
     args = dict(grouped_layout=ends, m_alignment=alignment, ensure_zero_padding=False)
     dg.fp8_ue8m0_gemm_nt(a, scales, packed.gate_up.codes, packed.gate_up.scales, gu,
-                         num_segments=gate_segments, **args)
+                         num_segments=gate_segments, cluster_ctas=gate[0], pipeline_stages=gate[1], indexed_groups=gate[2], **args)
     if sparse_activation:
         codes, sf = swiglu(gu, dest)
     else:
@@ -210,5 +233,5 @@ def experts(x, ids, packed, owner, local, rank, world, *, alignment=16, sparse_a
         handle.barrier(channel=0)
         roots = buffer[:capacity]
     dg.fp8_ue8m0_gemm_nt(codes, sf, packed.down.codes, packed.down.scales, roots,
-                         num_segments=down_segments, **args)
+                         num_segments=down_segments, cluster_ctas=down[0], pipeline_stages=down[1], indexed_groups=down[2], **args)
     return roots, dest, rows

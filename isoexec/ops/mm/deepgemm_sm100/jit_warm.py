@@ -118,6 +118,19 @@ def _call(row: dict, m: int, pool: dict, device):
         dn_e = torch.zeros((g, h // 128, i // 128), dtype=torch.uint8, device=device)
         gu = torch.zeros((g, 2 * i, h), dtype=torch.float8_e4m3fn, device=device)
         dn = torch.zeros((g, h, i), dtype=torch.float8_e4m3fn, device=device)
+        if "gate_launch" in row:
+            ends = torch.full((g,), 16, dtype=torch.int32, device=device)
+            for name, weight, exps, seg in (("gate", gu, gu_e, row["gate_segments"]),
+                                            ("down", dn, dn_e, row["down_segments"])):
+                ctas, stages, indexed = row[name + "_launch"]
+                _, n, k = weight.shape
+                a, sa = ue8m0.quantize(zeros(16, k))
+                out = torch.empty((16, n), dtype=torch.float32, device=device)
+                ue8m0._dg().fp8_ue8m0_gemm_nt(a, sa, weight, ue8m0.pack_weight_scales(exps), out,
+                                              num_segments=seg, grouped_layout=ends, m_alignment=16,
+                                              ensure_zero_padding=False, cluster_ctas=ctas,
+                                              pipeline_stages=stages, indexed_groups=indexed)
+            return
         lids = (torch.arange(5, device=device) % g).long()
         for alignment in (16, 32, 64, 128):
             ue8m0._dg().glm_fp8_expert_rows(zeros(5, h), None, lids, gu, ue8m0.pack_weight_scales(gu_e), dn,

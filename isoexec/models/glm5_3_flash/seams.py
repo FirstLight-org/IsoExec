@@ -937,7 +937,7 @@ class Fp8CheckpointProjections:
                     from isoexec.ops.moe.glm_checkpoint_sm100 import replicated
                     if 0 < home.shape[0] <= replicated.MAX_TOKENS:
                         ids, scores = route(home, w)
-                        return finish(replicated.forward_routed(home, ids, scores, packed))
+                        return finish(replicated.forward_routed(home, ids, scores, packed, direct=mode == "replicated_direct"))
                 return finish(moe.moe(home.contiguous(), w.router, w.bias, packed, plan))
             if fast:
                 from isoexec.ops.moe.glm_checkpoint_sm100 import replicated

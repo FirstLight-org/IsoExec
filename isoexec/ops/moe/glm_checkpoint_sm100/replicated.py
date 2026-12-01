@@ -128,7 +128,7 @@ def nccl_combine(roots, dest, rows, scores, group, world, rank, *, glue="native"
 
 def forward_routed(x, ids, scores, packed, ep=None, *, use_peers=True, direct=False, prefill=False):
     if ep is None:
-        roots, dest, _ = compact.experts(x, ids, packed, ids, ids, 0, 1)
+        roots, dest, _ = compact.experts(x, ids, packed, ids, ids, 0, 1, tuned=direct)
         return single.combine(roots, dest.view(x.shape[0], -1), scores, x.shape[1])
     owner, local = ep.emap.tables(ep.rank, x.device)
     # EpGroup owns contiguous, evenly partitioned routed experts and one shared expert per rank.
