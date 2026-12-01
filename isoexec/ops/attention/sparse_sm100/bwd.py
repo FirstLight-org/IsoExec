@@ -81,7 +81,7 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
         c = t1 - t0
         ic = lists[t0:t1]
         qc = q[t0:t1]
-        Kg = sd = None
+        sd = None
         if gathered:   # the key rows gathered inside the GEMMs (no [c, K, D] copy)
             sd = torch.empty((c, 2 * h, K), dtype=torch.float32, device=q.device)
             ext.ggemm_sd(qc, dO[t0:t1], kv, ic, sd)
@@ -99,16 +99,19 @@ def sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=No
             ext.ggemm_dq(A, kv, ic, dq[t0:t1])
         else:
             dq[t0:t1] = _bmm_f32(A[:, :h], Kg).to(torch.bfloat16)
+            del Kg
         if gathered:   # [dS ; P]^T [q ; dO|0] with both operands read in place (MN-major), no stacked copy
             rows = torch.empty((c, K, dqk), dtype=torch.float32, device=q.device)
             ext.ggemm_rows(A, qc, dO[t0:t1], rows)
         else:
-            B = torch.zeros((c, 2 * h, dqk), dtype=torch.bfloat16, device=q.device)
+            B = torch.empty((c, 2 * h, dqk), dtype=torch.bfloat16, device=q.device)
             B[:, :h] = qc
             B[:, h:, :dv] = dO[t0:t1]
+            if dv < dqk:
+                B[:, h:, dv:].zero_()
             rows = _bmm_f32(A.transpose(1, 2), B)      # [c, K, dqk]
             del B
-        del A, Kg
+        del A
         ext.reduce(rows, ic, topk_length, t0, acc)
         del rows
     return dq, acc.to(torch.bfloat16)
