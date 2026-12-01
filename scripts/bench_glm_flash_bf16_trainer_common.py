@@ -154,8 +154,11 @@ def build_case(site, arm, n, geom, ck, native, cfg, group):
                                                  cfg.bias_dropout_fusion).view_as(x)
             inputs = (x, mod.mapping_proj.weight, mod.bias, mod.alpha_pre, mod.alpha_post, mod.alpha_res)
         else:
+            from isoexec.ops.mm.mm_sm100 import segments
+            region = segments.Region(24, segments.TARGET_BATCH)
+
             def run():
-                post, mix, collapsed = layers.mhc_split(x, params, geom)
+                post, mix, collapsed = layers.mhc_split(x, params, geom, region)
                 return layers.mhc_merge(x, collapsed, post, mix)
             inputs = (x, *weights)
         def oracle(y, grads):

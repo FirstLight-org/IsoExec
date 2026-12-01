@@ -77,7 +77,7 @@ def inputs(ck, geom, m, name):
     return (streams, output, post.float(), comb.float()), (mhc, norm)
 
 
-def functions(arm, name, g, weights):
+def functions(arm, name, g, weights, *, mhc_region=None):
     import torch.nn.functional as F
     from isoexec.models.glm5_3_flash.attention import _rms
 
@@ -220,7 +220,7 @@ def functions(arm, name, g, weights):
     else:
 
         def split(s):
-            a, b, z = layers.mhc_split(s, mhc, g)
+            a, b, z = layers.mhc_split(s, mhc, g, mhc_region)
             return a, b, _rms(z, norm, eps)
 
         merge = layers.mhc_merge
@@ -296,6 +296,8 @@ def main():
     )
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--replays", type=int, default=15)
+    ap.add_argument("--mhc-program", choices=("policy", "legacy"), default="policy",
+                    help="IsoExec BF16 mHC forward program; native keeps its released kernel")
     ap.add_argument("--check-only", action="store_true")
     a = ap.parse_args()
     raw = json.loads((a.checkpoint / "config.json").read_text())
@@ -310,12 +312,16 @@ def main():
         assert cfg.kernel_config.ir_op_priority.rms_norm[0] == "vllm_c", cfg.kernel_config.ir_op_priority
         ctx.enter_context(set_current_vllm_config(cfg))
         ctx.enter_context(cfg.kernel_config.ir_op_priority.set_priority())
+    from isoexec.ops.mm.mm_sm100 import segments
+    from isoexec.ops.residual.mhc_sm100 import policy_split
+
+    mhc_region = segments.Region(24, segments.TARGET_BATCH) if a.arm == "isoexec" and a.mhc_program == "policy" else None
     ck = layers.Checkpoint(a.checkpoint)
     with ctx, torch.inference_mode(), a.output.open("x") as out:
         for name in a.ops:
             for m in a.rows:
                 xs, weights = inputs(ck, geom, m, name)
-                fn, oracle, tolerance = functions(a.arm, name, geom, weights)
+                fn, oracle, tolerance = functions(a.arm, name, geom, weights, mhc_region=mhc_region)
                 y = as_tuple(fn(*xs))
                 torch.cuda.synchronize()
                 want = as_tuple(oracle(*xs))
@@ -418,6 +424,9 @@ def main():
                     permutation_different_bytes=diffs,
                     correctness=passed,
                 )
+                if name in ("mhc_pre_norm", "mhc_post_pre_norm"):
+                    rec["mhc_program"] = (policy_split.declaration(geom.hidden, mhc_region) if mhc_region
+                                          else "native" if a.arm == "native" else "legacy_32_slices")
                 if passed and not a.check_only:
                     times, rejected = measure(fn, xs, a.rounds, a.replays)
                     rec.update(
