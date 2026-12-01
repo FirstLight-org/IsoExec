@@ -20,6 +20,25 @@ At 128 decode requests, the official TP4-shaped KDA layer took 117.42 versus 84.
 
 The TP4-shaped sparse-attention trainer backward now keeps each key's ordered FP32 gradient in registers. The causal selector also supplies a host-known bound on unused trailing slots for each query chunk. At 512 tokens the operator measured 1,156.61 versus 1,460.54 µs stock. At the recipe's 1,536-token limit it measured 3,728.03 versus 3,596.93 µs. Both are nine-round isolated B200 medians. The previous implementation took 8,446.82 µs at 1,536 tokens on the same card. The forward output, input gradients, latent gradient and named projection-weight gradient matched the previous scheduled implementation word for word across all four supported head counts, padding and FP8 cache conversion. The model contains 11 sparse blocks. [Timings, launch counts and policy checks](glm53-flash-bf16-kernel-cost.md) · [Four-node launch and qualification](glm53-flash-bf16-four-node.md)
 
+## Independent row counts and policy declarations
+
+One B200 ran the complete BF16 layer 3 MoE on the released weights, with reproducible normal activations and a fixed engine capacity of 4,096 tokens. The runtime row count and the deployment's declared target batch varied independently. The gate/up and down leaf counts came from each declaration. Two replacement inputs per case matched the policy reference exactly. Each native graph matched its own eager forward, and its profiled TRT-LLM tactic was observed before capture.
+
+| Runtime rows | Declared batch | Gate/down leaves | Mode | IsoExec µs | Native µs | Ratio of medians | Paired range |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 23 | 271 | 1/1 | decode graph | 909.67 | 855.10 | 1.064× | 1.062–1.066× |
+| 95 | 37 | 2/1 | decode graph | 1,656.58 | 1,576.57 | 1.051× | 1.049–1.052× |
+| 353 | 271 | 1/1 | prefill eager | 2,032.32 | 1,917.70 | 1.060× | 1.057–1.063× |
+| 353 | 271 | 1/1 | prefill graph | 2,013.97 | 1,841.56 | 1.094× | 1.092–1.096× |
+| 1,193 | 37 | 2/1 | prefill eager | 2,146.85 | 2,037.96 | 1.053× | 1.047–1.061× |
+| 1,193 | 37 | 2/1 | prefill graph | 2,123.78 | 1,957.11 | 1.085× | 1.082–1.090× |
+| 2,467 | 271 | 1/1 | prefill eager | 2,358.68 | 2,213.71 | 1.065× | 1.056–1.078× |
+| 2,467 | 271 | 1/1 | prefill graph | 2,355.12 | 2,154.63 | 1.093× | 1.078–1.110× |
+
+Each row contains nine interleaved single-tenant rounds, with five calls per arm per round. The five graph medians lie between 1.051× and 1.094× native. At 2,467 rows the slowest paired round reached 1.110×. The one-row measurement above remains at 1.341×. These layer timings exclude other layers, distributed transfers and the serving frontend. [Native tactics, independent activation seeds, program digests and all paired rounds](glm53-flash-bf16-persistent-moe.jsonl)
+
+The trainer selector uses actual per-expert row counts and device occupancy. In ten held-out local-owner cases, nine medians met 1.10× native and the 18-expert, 4,097-row uniform case took 1.177×. [Training forward and backward measurements, including gradients and route counts](glm53-flash-bf16-actor-owner-layout.md)
+
 ## Earlier isolated serving comparisons
 
 | Operator and shape | IsoExec | Stock native | Time ratio | Scope |
