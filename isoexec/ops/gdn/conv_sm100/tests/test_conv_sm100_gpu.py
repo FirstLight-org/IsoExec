@@ -565,3 +565,25 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_varlen_pitched_inputs_keep_halos_and_slots():
+    if _skip():
+        return
+    ops = _ops()
+    rng = torch.Generator(device=DEV).manual_seed(4212)
+    channels = 1024
+    indices = torch.tensor([3, 1, 4, 2], device=DEV, dtype=torch.int32)
+    for dtype in (torch.bfloat16, torch.float32):
+        w = torch.randn(channels, 4, device=DEV, generator=rng)
+        initial = torch.randn(5, channels, 3, device=DEV, dtype=dtype, generator=rng)
+        dense_state, pitched_state = initial.clone(), initial.clone()
+        for i, lens in enumerate(([3, 63, 65, 1], [127, 0, 64, 2], [1, 7, 90, 66])):
+            source = torch.randn(sum(lens), 2 * channels + 32, dtype=dtype, device=DEV, generator=rng)
+            offset, step = (16, 1) if i < 2 else (1, 2)
+            view = source[:, offset:offset + step * channels:step]
+            kw = dict(cu_seqlens=_cu(lens), cache_indices=indices,
+                      has_initial_state=torch.full((4,), bool(i), device=DEV), null_block_id=-1)
+            dense = ops.varlen(view.contiguous(), w, conv_state=dense_state, **kw)
+            pitched = ops.varlen(view, w, conv_state=pitched_state, **kw)
+            assert bitwise_equal(dense, pitched) and bitwise_equal(dense_state, pitched_state)
