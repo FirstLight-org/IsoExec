@@ -195,7 +195,38 @@ Each entry is the median of nine uncontended, alternating eager CUDA-event inter
 
 The H16 trainer KDA core at B1×T512 took 235.07 / 1341.57 µs (IsoExec / FLA) in forward and 832.80 / 1831.58 µs in retained backward. These are eager event intervals with the FLA `chunk_kda` binding, seeded BF16 activations and no projections, optimizer or collective. Forward output relative L2 was 0.00501. All repeated IsoExec output and gradient tensors passed the byte comparison. [Raw gradient errors by operand](glm53-flash-bf16-attention-native.jsonl)
 
-At B1×T512 the trainer selector took 151.17 µs versus 1384.54 µs for Megatron's `fused_qk_topk_kpool`. All 512 selected membership sets matched. The discrete selector has no LM-loss VJP. Each row in this table also checked repeated IsoExec bits. In the separate live-length experiment for official sparse layer 3 at H16, B64/C512, scored selection took 180.04 µs and direct selection plus live leaf lengths took 127.18 µs on graphs. The tested local layer ends before the O projection. The accepted bounded selector above runs with the existing leaf length. [Full checkpoint-layer comparison](glm53-flash-bf16-attention-native.jsonl)
+At B1×T512 the trainer selector took 151.17 µs versus 1384.54 µs for Megatron's `fused_qk_topk_kpool`. All 512 selected membership sets matched. The discrete selector has no LM-loss VJP. Each row in this table also checked repeated IsoExec bits. In the separate live-length experiment for official sparse layer 3 at H16, B64/C512, scored selection took 180.04 µs and direct selection plus live leaf lengths took 127.18 µs on graphs. The tested local layer ends before the O projection. That earlier accepted selector used the fixed table width. The qualified variable-length implementation below retains its member order. [Full checkpoint-layer comparison](glm53-flash-bf16-attention-native.jsonl)
+
+## Per-request lengths in the BF16 sparse attention kernel
+
+For direct causal membership at table capacity ≤2048, each query already has its visible token count on device. The sparse kernel now uses this count to bound the scheduled 64-slot blocks. Its persistent plan accepts varying query lengths. A row with fewer than 65 visible slots runs two physical blocks to preserve the existing Q/O pipeline. Invalid lanes contribute the same masked values as the fixed-width computation. The FP8 and two-cache routes retain their existing plan selection.
+
+| Rank-local sparse core | Fixed 2048-slot capacity µs | Persistent with live lengths µs | Stock FlashInfer µs |
+| --- | ---: | ---: | ---: |
+| H16, 64 decode queries, C512 | 41.23 | 16.47 | 27.11 |
+| H8, 64 decode queries, C512 | 41.17 | 16.22 | 26.93 |
+| H16, 64 decode queries, C1536 | 41.64 | 33.34 | 68.26 |
+| H8, 64 decode queries, C1536 | 41.64 | 33.26 | 65.87 |
+| H16, 64 decode queries, C2048 | 43.37 | 43.32 | 82.93 |
+| H16, 256 prefill queries ending at C512 | 112.54 | 24.88 | 32.58 |
+
+Each row is the clean median of nine alternating CUDA-graph intervals on one B200 with BF16 queries and KV. Decode uses disjoint pages for each request. Prefill queries have different causal lengths in one sequence. The comparison covers the sparse attention leaf after Q absorption and before the V/O projections. The graph also ran with a shorter context and checked every output and LSE bit against the fixed-width policy. The earlier live-length one-CTA plan took 53.58 µs at H16 C2048; the persistent plan addresses that full-context regression. [Measured round samples, native errors and raw-log SHA-256 values](glm53-flash-bf16-attention-native.jsonl)
+
+The captured 161-row H8/H16 test varied live lengths from zero to 2048 across replays and filled the unused index slots with valid addresses. It compared the persistent result and FP32 LSE against the one-CTA fixed-width result with explicit masks. The full absorbed path separately checked its four returned tensors on shared permuted pages. The released four-layer GSM8K scheduler test matched the original SHA-256 over all 2048 output-token IDs and FP32 logprob bits, `fa7d2c65094ef2d5b11f15f40495859bc1afa75c631450a99e4b846cda8a6bc1`. It observed live lengths on 67 calls, including seven captures and query counts up to 256. The cold, warm and cache-reset outputs also matched the independent trainer oracle. [Scheduler and test receipts](glm53-flash-bf16-attention-native.jsonl)
+
+Use the runtime's Python and the prepared slice and prompts from the scheduler section below.
+
+```bash
+for h in 16 8; do
+  for c in 512 1536; do
+    "$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --compare-live --decode --heads "$h" --rows 64 --context "$c" --table-context 2048
+  done
+done
+"$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --compare-live --decode --heads 16 --rows 64 --context 2048 --table-context 2048
+"$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --compare-live --heads 16 --rows 256 --context 512 --table-context 2048
+"$PY" -m pytest -q isoexec/ops/attention/sparse_sm100/tests/test_dualrail_persist_gpu.py::test_bf16_persistent_variable_lengths_graph isoexec/ops/attention/glm_kpool_sm100/tests/test_absorbed_gpu.py::test_live_causal_length_replays_match_all_fixed_width_outputs
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --expect causal --expect-length live --checkpoint "$slice" --requests 64 --gsm-inputs "$inputs"
+```
 
 ## BF16 short-context selection in the scheduler
 
