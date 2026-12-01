@@ -44,3 +44,19 @@ def test_generic_grouped_support_does_not_depend_on_tuned_projection_dimensions(
     assert grouped_leaves(1536, 4096, True, 128) in (1, 2, 4)
     assert grouped_leaves(4096, 1536, False, 128) in (1, 2, 4)
     assert grouped_leaves(128, 193, True, 128) is None
+
+
+def test_replicated_graph_warms_the_same_descriptor_key_as_the_forward(monkeypatch):
+    from isoexec.models.glm5_3_flash import grouped_bf16
+
+    monkeypatch.delenv("ISOEXEC_GROUPED_BF16_TOKEN_TILE", raising=False)
+    monkeypatch.setattr(grouped_bf16, "_geometry", lambda w, target: (
+        (2048, 4096, True, 2), (4096, 2048, False, 1)))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+    # An EP4 rank holds 72 routed experts and a shared expert. The allocation can hold all
+    # 1,152 global slots, including when one owner receives every routed expert.
+    expert = SimpleNamespace(gate=SimpleNamespace(master=SimpleNamespace(device="cuda")))
+    w = SimpleNamespace(experts=[expert] * 73, cache={"grouped_bf16": {(128, (32, 32)): object()}})
+    assert grouped_bf16.prepared(w, 128, 128 * 9, route_experts=289)
+    assert not grouped_bf16.prepared(w, 128, 128 * 9)
+    assert not grouped_bf16.prepared(w, 128, 1024 * 9, route_experts=289)
