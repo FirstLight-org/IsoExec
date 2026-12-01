@@ -39,6 +39,19 @@ The dense block occurs in the first three layers. The archived M128 graph measur
 
 The persistent live-length sparse leaf at H16/B64/C512 took 16.47 µs against 27.11 native; at C1536 it took 33.34 versus 68.26. The scored-selector eager comparison at short context measured a 47.49 µs decode excess, but the current serving program can directly produce the causal member list when all visible keys fit. Its historical cost cannot be charged to that short-context path. A current full sparse-layer native/IsoExec comparison must include Q and KV projections, all K/gate/latent/cache maintenance, selection, absorbed attention, O and TP transport. The LM-head TP4-shard graph at M128 saved 1.25 µs locally. The sampled-score and Gumbel controls exercise output primitives; row count, TP vocabulary ownership and actual B200 vLLM sampling dispatch determine their production contribution. [Current sparse leaf and selector measurements](glm53-flash-bf16-attention-native.jsonl) and [HTTP scoring evidence](glm53-flash-bf16-skyrl-four-layer.md)
 
+## Whole-MoE serving context
+
+The single-B200 control ran the complete released layer-3 routed FFN on genuine GSM8K prompt activations captured immediately before that FFN. It used TP1/EP1, all 288 routed experts, the shared expert, `torch.inference_mode()` and stock vLLM `TrtLlmBf16ExpertsMonolithic`. Both sets of changing inputs had zero IsoExec policy mismatches. Each mode had nine clean paired rounds and five replays per round. The result covers the routed layer operator at a prefill shape; it excludes HTTP, token scheduling, other layers and inter-rank exchange. [Individual time samples, route comparisons and activation hashes](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
+| Prefill rows | Execution | Native / IsoExec µs | Excess per layer µs | Median paired time ratio | 42 × excess ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | Graph | 2,859.77 / 3,037.90 | +178.13 | 1.0623× | +7.48 |
+| 1,024 | Graph | 2,126.93 / 2,296.38 | +169.45 | 1.0797× | +7.12 |
+| 1,024 | Eager | 2,203.40 / 2,309.43 | +106.03 | 1.0481× | +4.45 |
+| 4,096 | Eager | 2,897.42 / 3,002.89 | +105.47 | 1.0364× | +4.43 |
+
+The last column projects the single layer's marginal median difference onto 42 routed layers at identical row counts and route distributions. Actual layers route tokens differently, and the production TP/EP layout places experts across ranks. The paired ratio is computed within each round. Cross-provider expert sets differed on one of 2,048 checked input rows at M1024 and two of 8,192 at M4096. These data belong to the whole FFN; adding its constituent expert projections, activation or combine again would double-count them.
+
 ## Candidate and remaining measurements
 
 The first mHC candidate to qualify is `186d0bd2`, with crossover tests in `d36fb9a2`. It reuses the public BF16/G4 projection, Sinkhorn, norm arithmetic and autograd path. For at most 256 rows it schedules one complete 32-lane norm warp per block, exposing 128 independent blocks instead of 32 at M128. Above 256 rows it retains four warps per block. Each lane visits the same eight neighboring BF16 elements in the same order at every visit, accumulates in FP32 and performs the same final butterfly. Parameter registration and optimizer ownership are shared with the existing operator. Nsight Compute run `shared-bf16-mhc-release-prefill-ncu-20261201T145920456676` used the separate public baseline. The M128 sample of the public norm recorded 7.20 µs and 0.25 eligible warps per scheduler cycle. Its overlap with the projection means this time cannot be subtracted directly from the fused boundary. [mHC implementation and independent norm program](glm53-flash-bf16-mhc-policy.md)

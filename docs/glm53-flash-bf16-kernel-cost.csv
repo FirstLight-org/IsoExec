@@ -79,6 +79,10 @@ serving_output_primitive,sampled_logprob,M32,219.2090,142.1970,-77.0120,,,common
 serving_output_primitive,sampled_logprob,M8,194.5370,113.4850,-81.0520,,,common-bf16-native-sampled_logprob-20261201T114453656621 + common-bf16-isoexec-sampled_logprob-20261201T114528102939
 serving_output_primitive,sampled_logprob,M1,184.5230,101.5510,-82.9720,,,common-bf16-native-sampled_logprob-20261201T114453656621 + common-bf16-isoexec-sampled_logprob-20261201T114528102939
 serving_output_primitive,sampled_logprob,M256,816.7250,717.9110,-98.8140,,,common-bf16-native-sampled_logprob-20261201T114453656621 + common-bf16-isoexec-sampled_logprob-20261201T114528102939
+single_rank_whole_moe_eager,routed_FFN_layer3,prefill/TP1/EP1/M1024,2203.3984,2309.4262,106.0278,42,4453.1673,shared-bf16-serving-vllm-mode-gsm8k-tp1-prefill-M1024-20261201T162318599968
+single_rank_whole_moe_eager,routed_FFN_layer3,prefill/TP1/EP1/M4096,2897.4190,3002.8866,105.4676,42,4429.6383,shared-bf16-serving-vllm-mode-gsm8k-tp1-prefill-M4096-20261201T162350730587
+single_rank_whole_moe_graph,routed_FFN_layer3,prefill/TP1/EP1/M4096,2859.7678,3037.9022,178.1344,42,7481.6446,shared-bf16-serving-vllm-mode-gsm8k-tp1-prefill-M4096-20261201T162350730587
+single_rank_whole_moe_graph,routed_FFN_layer3,prefill/TP1/EP1/M1024,2126.9332,2296.3782,169.4450,42,7116.6907,shared-bf16-serving-vllm-mode-gsm8k-tp1-prefill-M1024-20261201T162318599968
 trainer_backward,sparse_absorbed,H16/B1/T512/C512,1421.2160,3116.4801,1695.2641,11,18647.9051,glm53-flash-bf16-attention-native.jsonl#absorbedtrain-bw
 trainer_backward,embedding,TP1/M32,548.0440,770.8660,222.8220,1,222.8220,glm53-flash-bf16-trainer-ops.jsonl
 trainer_backward,hyperhead,TP1/M128,140.0820,316.1810,176.0990,1,176.0990,glm53-flash-bf16-trainer-ops.jsonl
