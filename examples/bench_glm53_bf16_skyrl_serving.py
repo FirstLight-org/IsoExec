@@ -220,7 +220,12 @@ async def run(args):
     )
     (out / "inputs.json").write_text(json.dumps(meta, indent=2) + "\n")
     start = perf_counter()
-    server = subprocess.Popen(cmd)
+    workers_dir = out / "loaded-workers"
+    workers_dir.mkdir()
+    observer = Path(__file__).resolve().parent / "skyrl/glm53_flash_observer"
+    server_env = dict(os.environ, GLM_SERVING_MODELS=str(workers_dir.resolve()),
+                      PYTHONPATH=os.pathsep.join((str(observer), os.environ.get("PYTHONPATH", ""))))
+    server = subprocess.Popen(cmd, env=server_env)
     try:
         tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
@@ -237,6 +242,12 @@ async def run(args):
                     raise TimeoutError(f"SkyRL health timed out after {args.health_timeout}s")
                 await asyncio.sleep(1)
         init = perf_counter() - start
+        from isoexec.models.glm5_3_flash.serving_receipt import verify
+
+        workers = [json.loads(path.read_bytes()) for path in sorted(workers_dir.glob("rank-*.json"))]
+        (out / "worker-models.json").write_text(json.dumps(workers, indent=2) + "\n")
+        resolved = json.loads((out / "resolved.json").read_bytes())
+        verify(workers, args.arm, verify_model(args.checkpoint), resolved["devices"])
         throughput = await measure(url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer)
         (out / "rollout.json").write_text(
             json.dumps(dict(**meta, init_s=init, generated_tok_s=throughput, primary_rounds=2), indent=2) + "\n"
