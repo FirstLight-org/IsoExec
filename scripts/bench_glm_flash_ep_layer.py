@@ -157,6 +157,32 @@ def load_layer(path, layer_index, cfg, ep, device):
     return native, iso, weights, info
 
 
+
+def native_router_agreement(native, iso_weights, x, reference, native_reference):
+    """Read the ids produced by the actual native monolithic kernel on the same failing or passing input."""
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import RoutedExpertsSink
+    from isoexec.models.glm5_3_flash import seams
+
+    layer = native.experts.routed_experts
+    rows = []
+    sink = RoutedExpertsSink(layer.quant_method.moe_kernel.fused_experts.moe_config, rows.append)
+    with patch.object(layer, "routing_sink", sink):
+        replay = native(x)
+    if len(rows) != 1 or not torch.equal(replay.view(torch.int16), native_reference.view(torch.int16)):
+        raise RuntimeError("native route capture did not reproduce the uninstrumented full-layer output")
+    native_ids = rows[0].to(torch.int32).sort(dim=-1).values
+    ids, _ = seams.route(x, iso_weights)
+    if native_ids.shape != ids.shape:
+        raise RuntimeError("native and IsoExec routing tables disagree in shape")
+    different = (native_ids != ids).any(dim=1)
+    error = (native_reference.float()-reference.float()).square().sum(dim=1)
+    indices = torch.nonzero(different).flatten()
+    # Include only the largest discrepancies and their actual selected sets.
+    worst = error.topk(min(x.shape[0], 3)).indices
+    return dict(changed_expert_sets=indices.numel(), tokens=x.shape[0],
+                squared_error_fraction_on_changed_routes=(error[different].sum()/error.sum().clamp_min(1e-30)).item(),
+                largest_error_rows=[dict(row=int(i),iso=ids[i].tolist(),native=native_ids[i].tolist()) for i in worst])
+
 def replay_sizes(event_paths, capture_sizes=()):
     """Count hosted MoE input sizes and outer graph sizes separately for real rollout replay events."""
     counts = {"decode": Counter(), "prefill": Counter()}
@@ -329,6 +355,9 @@ def run(args, cfg, device):
                 with reference, patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
                     ref = iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=False)
                 native_ref = theirs()
+                routes = None
+                if bf16 and ep.size == 1 and info["backend"] == "TrtLlmBf16ExpertsMonolithic":
+                    routes = native_router_agreement(native, weights, x, ref, native_ref)
                 if phase == "decode":
                     for name, fn in funcs.items():
                         if bindings is not None:
@@ -362,7 +391,7 @@ def run(args, cfg, device):
                 rel = (iso_out.float() - native_out.float()).norm() / native_out.float().norm().clamp_min(1e-20)
                 dist.all_reduce(rel, op=dist.ReduceOp.MAX)
                 checks.append(dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
-                                   native_relative_l2=rel.item()))
+                                   native_relative_l2=rel.item(), native_routes=routes))
             med, samples, clean = measure(funcs, args.rounds, args.replays, modes,
                                           **({"bindings": bindings} if bindings is not None else {}))
             if tp.rank == 0:
