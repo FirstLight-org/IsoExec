@@ -594,6 +594,13 @@ Each median has eleven uncontended eight-replay intervals with identical positio
 "$PY" scripts/bench_glm_flash_bf16_attention_page_move.py --heads 1 --batch 23 --mode edges --small
 ```
 
+Within each same-card scheduler pair, separately initialized vLLM engines used the same model, production call hooks, prompts and graph settings. The first two of eight waves warmed the engine. Median times below use only subsequent uncontended intervals. The worker verified that its prefix operation reached the captured KDA path.
+
+| Order and B200 | Reference, s | Fused, s | Fused / reference |
+| --- | ---: | ---: | ---: |
+| forward, GPU 3 | 0.4369 | 0.4460 | 1.021× |
+| reverse, GPU 3 | 0.4553 | 0.4331 | 0.951× |
+
 ### Narrow-channel decode convolution for dim-first windows and FP32 taps
 
 The captured convolution update formerly mapped 32 threads with eight channels each to a CTA at larger batches. An existing 128-thread plan assigns two channels to each thread, with the same 256 channels per CTA. The updated default chooses this plan for BF16 channel-major three-tap windows and FP32 weights when the caller leaves both tile parameters unspecified. It uses the original multiply/add decisions, activation and BF16 output conversion. The native vLLM GLM layer also loads its four taps in FP32. The isolated benchmark uses official layer-0 weights, the pitched projection, permutations of physical pages, the scheduled recurrence-plus-window page stride and the stock cache's own layout. It restores all three previous tap values and the input before every timed graph replay. Every IsoExec plan matched the frozen output and updated windows bit for bit. All stock runs checked the window exactly and the activation numerically. [Convolution dispatch](../isoexec/ops/gdn/conv_sm100/ops.py) · [Five-plan sweep, all samples, CUDA kernels and frozen operands](glm53-flash-bf16-attention-native.jsonl)
