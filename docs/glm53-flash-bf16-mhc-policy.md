@@ -49,4 +49,20 @@ The table uses B200 CUDA graph replay medians in microseconds, one released laye
 | 128 | 10.55 | 14.69 | 25.63 | 14.49 | 18.70 | 31.78 |
 | 256 | 12.46 | 16.65 | 28.75 | 16.51 | 22.79 | 35.05 |
 
-At 128 rows the generated path takes 2.43× native for split+norm and 2.19× native for post+pre+norm. The separate 24-output weight-layout optimization and its profiler await a first-device smoke, oracle and timing.
+At 128 rows the generated path takes 2.43× native for split+norm and 2.19× native for post+pre+norm. Subsequent measurements below retain the same Rule 3 program.
+
+## Bounded projection and concurrent norm
+
+The BF16 input has shape `[M,4,4096]` and the live projection weight is `[24,16384]`. The declaration at target batch 128 selects four contiguous projection segments, each with a 4,096-term K16 tensor-core chain, and the original balanced four-root sum. The row sum of squares independently uses 32 lanes with the policy's ordered FP32 accumulation. Independent CUDA work on a side stream lets this norm overlap the projection. An event joins both inputs before the existing Sinkhorn and ordered BF16 stream collapse. The next block's norm is fused in inference, preserving the intermediate BF16 rounding. There are no packed copies of the live weight and no narrower accumulator or communication format.
+
+| Rows | Native split+norm | IsoExec split+norm | Native post+pre+norm | IsoExec post+pre+norm |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.38 | 19.48 | 8.47 | 19.01 |
+| 8 | 10.45 | 18.91 | 10.53 | 19.06 |
+| 32 | 10.46 | 19.29 | 12.65 | 19.40 |
+| 128 | 10.55 | 20.21 | 14.49 | 21.28 |
+| 256 | 12.46 | 20.52 | 16.51 | 23.81 |
+
+These B200 CUDA-graph replay medians are in microseconds. At M128 the two operations are 1.92× and 1.47× native. The bounded projection with a fused following norm previously took 21.17 and 24.58 µs at M128. The pre-release implementation that subdivided the hidden dimension into 32 pieces uses a different summation order. [IsoExec per-shape timing rounds and gate metadata](glm53-flash-bf16-mhc-overlap.jsonl) and [native serving control](glm53-flash-bf16-serving-ops.csv)
+
+The single-card source sequence was `c9f0e06a`, `6f1c6e75`, `0e8d490b`, `becce93c`, and `685876a9`. Each new CUDA path synchronized in its first-device smoke. At the final revision 13 CUDA checks passed, including the declared K16 projection and independent sumsq, forward/autograd checks, bitwise equality to separate split and norm at hidden widths 4,096 and 5,120, and independent captures from two parent streams. Timings use released H4096 weights; H5120 is a geometry check. Only the forward serving boundary is timed in this table. [Oracle and capture tests](../isoexec/ops/residual/mhc_sm100/tests/test_policy_split.py)

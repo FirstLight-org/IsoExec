@@ -59,3 +59,18 @@ TP1 and TP2 each completed an eight-token forward and backward for all six bound
 | Vocabulary projection | 356.2 / 646.2 | 438.2 / 631.7 |
 
 Each row uses release weights where the boundary owns parameters and seeded BF16 activations and cotangents. The harness records host/UUID membership, weight-index and config hashes, input gradient shapes, reference error, wall time for each synchronized forward and full backward, and the maximum rank latency in each round. Setup, checkpoint I/O, validation, DP accumulation, optimizer updates and weight refresh run outside those timed spans. The reciprocal times for a complete GRPO update come from the five-step SkyRL run. [Trainer benchmark](../scripts/bench_glm_flash_bf16_trainer_common.py) and [four-node handoff](glm53-flash-bf16-four-node.md)
+
+## Native and IsoExec common training boundaries
+
+The paired trainer receipts cover all six sites at TP1 with 8, 32, 128, 512 and 1,536 packed tokens and at TP2 with 8 tokens. The M128 table gives isolated forward and backward medians in microseconds. Each arm used its registered provider. An optimizer update, accumulated data-parallel gradients and the full model forward/backward are outside this measurement. [All 72 per-site receipts with source SHA, rank count, operand shapes, reference errors and per-round samples](glm53-flash-bf16-trainer-ops.jsonl)
+
+| M128, TP1 | Native forward | IsoExec forward | Native backward | IsoExec backward |
+| --- | ---: | ---: | ---: | ---: |
+| Embedding and stream expansion | 80.62 | 71.84 | 582.44 | 477.82 |
+| Stream collapse | 52.17 | 36.02 | 140.08 | 316.18 |
+| mHC pre-split | 1468.58 | 228.67 | 2403.84 | 605.30 |
+| RMSNorm | 285.08 | 135.40 | 288.84 | 211.49 |
+| Vocabulary projection | 438.20 | 356.24 | 631.65 | 646.17 |
+| Sampled log probability | 346.18 | 117.29 | 855.35 | 274.49 |
+
+The individual measurements include their source revisions. The latest policy-correct mHC inference optimizations have a separate forward-only receipt and were not applied retroactively to these training times. [Policy-derived mHC serving measurements](glm53-flash-bf16-mhc-policy.md)
