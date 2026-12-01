@@ -182,6 +182,27 @@ for h in 16 8; do
 done
 ```
 
+### Packed BF16 KDA prefill
+
+The BF16 serving shard now reuses the input and gate projection weights packed for graph decode during mutable prefill. The same GEMM computes each independent output in the original ascending K order with the original BF16 boundaries. The independent differentiable training path continues to compute its own projections. No cache format or TP communication changes.
+
+| Official layer-0 rank-local prefill, B8 × 128 | Explicit / packed µs | Packed / stock vLLM µs | Packed / stock |
+| --- | ---: | ---: | ---: |
+| TP4 geometry, H16 | 253.08 / 229.40 | 228.77 / 135.29 | 1.69× |
+| TP8 geometry, H8 | 191.59 / 164.80 | 163.93 / 94.62 | 1.73× |
+
+These are summed active CUDA kernel times from two independently paired, warmed CUPTI calls per geometry on the same physical GPU. The region uses real released BF16 layer-0 weights, including the local O projection, conv state and recurrent record, and stops before TP communication. Stock does not export intermediate prefix checkpoints in this control. At each geometry the explicit-versus-packed comparison checked 8,388,608 FP32 subtree outputs across chunk boundaries 3, 47, 63, 64, 65 and 128, plus the full prefill. At each boundary H16 checked 27,281,664 record bytes and 165,888 conv elements; H8 checked 13,640,832 and 82,944. The stock comparisons observed output/state relative L2 below 0.0063 and zero conv error. [Raw CUPTI breakdowns and layer correctness receipts](glm53-flash-bf16-attention-native.jsonl)
+
+The real four-layer vLLM scheduler observed 354 prefill calls per arm, up to 256 query rows, with the same packed decode binding in both arms. The 64 × 32 GSM8K wave took 2.177 s with explicit prefill and 2.219 s with packed prefill on physical GPU 4. These single-wave timings do not establish a rollout speedup. Each arm matched the 2048-token/FP32-logprob hash and the cold, warm, reset and trainer comparisons. Prefill ran eager in this trace; the scheduler independently verified piecewise graph replay for decode. [Exact commands, graph and scheduler output](glm53-flash-bf16-attention-native.jsonl)
+
+```bash
+for h in 16 8; do
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_packed_prefill.py --checkpoint "$MODEL" --heads "$h" --batch 8 --tokens 128 --rounds 9 --profile
+  "$PY" scripts/bench_glm_flash_bf16_attention_kda_stock.py --checkpoint "$MODEL" --phase prefill --heads "$h" --batch 8 --tokens 128 --rounds 9 --profile
+done
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --checkpoint "$slice" --requests 64 --gsm-inputs "$inputs"
+```
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
