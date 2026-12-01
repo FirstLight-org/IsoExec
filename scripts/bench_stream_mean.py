@@ -46,7 +46,12 @@ def main():
             assert torch.equal(outputs[0].contiguous().view(torch.int16), oracle.contiguous().view(torch.int16))
             native_relative_l2 = ((outputs[1].float()-oracle.float()).norm()/oracle.float().norm()).item()
             assert native_relative_l2 < 0.01
-            captures = [capture(fn) for fn in pair]
+            # The trainer executes autograd eagerly on the retained forward tape.
+            if phase == "serving":
+                captures = [capture(fn) for fn in pair]
+                measured = [graph.replay for graph, _ in captures]
+            else:
+                measured = pair
             samples = [[], []]
             clean = []
             start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
@@ -55,14 +60,14 @@ def main():
                 for arm in (turn % 2, 1 - turn % 2):
                     start.record()
                     for _ in range(args.replays):
-                        captures[arm][0].replay()
+                        measured[arm]()
                     end.record()
                     end.synchronize()
                     samples[arm].append(start.elapsed_time(end) * 1000 / args.replays)
                 clean.append(not (busy or occupied()))
             med = [statistics.median(t for t, good in zip(times, clean) if good) if any(clean) else None
                    for times in samples]
-            print(json.dumps(dict(phase=phase, rows=rows, hidden=args.hidden, rounds=args.rounds,
+            print(json.dumps(dict(phase=phase, graph=(phase == "serving"), rows=rows, hidden=args.hidden, rounds=args.rounds,
                                   replays=args.replays, iso_us=med[0], native_us=med[1],
                                   iso_over_native=med[0]/med[1] if any(clean) else None,
                                   clean=clean, iso_rounds=samples[0], native_rounds=samples[1],
