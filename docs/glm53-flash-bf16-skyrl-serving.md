@@ -18,6 +18,13 @@ bench=examples/bench_glm53_bf16_skyrl_serving.py
 
 The warm-up uses a disjoint set of prompts and 32 output tokens. `rounds.jsonl` records two independent BS128 waves and BS1, followed by any optional batch sizes. EOS is respected up to 1,024 generated tokens. `rollout.json` reports total tokens divided by total seconds across the two primary waves. Per-trajectory files retain original row and repetition, sampled token IDs, logprobs and finish reason. JSON serialization occurs after the timed client call. Compare both elapsed time and generated tokens because completion lengths can differ. No GPU result is claimed by the host test.
 
+After both arms finish, compare their generated tokens per second and elapsed times by offered batch size. The comparison requires the same ordered GPU UUIDs, revision, request manifest, engine settings and trajectory inputs. It aggregates each size by dividing all generated tokens by total timed seconds.
+
+```bash
+"$RUNTIME/venv/bin/python" examples/compare_glm53_bf16_serving.py \
+  "$RUN_ROOT/native-serving" "$RUN_ROOT/isoexec-serving"
+```
+
 A CPU receipt sends the same official 32 tokenized GSM8K prompts and their four repetitions through the real SkyRL HTTP client, the Rust consistent-hash router, vLLM's FastAPI route, request/response schemas and official tokenizer. The fixture supplies one known completion at the model boundary. It verified 128 distinct generated request IDs and 128 correctly aligned sampled token logprobs. Peak in-flight requests at the backend were 104 in this CPU run. Run it again with the same pinned packages and files.
 
 ```bash
