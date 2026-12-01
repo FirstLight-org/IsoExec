@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import torch
 
@@ -22,6 +23,7 @@ class ExpertLinear:
     k: int
     paired: bool
     leaves: int
+    token_tile: int
 
     @classmethod
     def bind(cls, parameters, *, paired: bool, target_batch: int | None):
@@ -39,8 +41,13 @@ class ExpertLinear:
         leaves = segments.schedule(k, 1, segments.Region(width, target_batch)).G
         if leaves not in (1, 2, 4) or k % (64 * leaves):
             raise ValueError(f"unsupported grouped BF16 GEMM schedule K={k}, G={leaves}")
-        maps = extension().projection_maps(weights)
-        return cls(maps, weights, len(weights) // projections, width, k, paired, leaves)
+        token_tile = int(os.environ.get("ISOEXEC_GROUPED_BF16_TOKEN_TILE", "0"))
+        if token_tile not in (0, 16, 32, 64):
+            raise ValueError("ISOEXEC_GROUPED_BF16_TOKEN_TILE must be 0, 16, 32, or 64")
+        if width % 256:
+            token_tile = 0
+        maps = extension().projection_maps(weights, 128 if token_tile else 64)
+        return cls(maps, weights, len(weights) // projections, width, k, paired, leaves, token_tile)
 
     def refresh(self, parameters):
         """Retarget descriptors at the same device address, including any graph already using that table."""
@@ -48,7 +55,7 @@ class ExpertLinear:
         if len(weights) != len(self.weights) or any(w.shape != (self.width, self.k) or
                 w.dtype != torch.bfloat16 or w.device != self.maps.device for w in weights):
             raise ValueError("the expert region geometry changed across weight refresh")
-        self.maps.copy_(extension().projection_maps(weights))
+        self.maps.copy_(extension().projection_maps(weights, 128 if self.token_tile else 64))
         self.weights = weights
 
     def __call__(self, rows: torch.Tensor, plan: GroupedPlan):
@@ -65,7 +72,7 @@ class ExpertLinear:
         n = self.width * (2 if self.paired else 1)
         out = rows.new_empty((plan.rows, n))
         if plan.rows:
-            extension().segmented_linear(rows, self.maps, plan.tiles, plan.total, out, self.leaves, self.width)
+            extension().segmented_linear(rows, self.maps, plan.tiles, plan.total, out, self.leaves, self.width, self.token_tile)
         return out
 
 

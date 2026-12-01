@@ -546,17 +546,20 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + EW), 1) void grouped_kernel(
 //
 //: Swap A/B for sparse expert rows to keep token UMMA tiles small. Each
 //: output retains one ascending K chain; padded token rows are never stored.
-template <class T, uint32_t NTOK, uint32_t STAGES, bool F32OUT>
+template <class T, uint32_t NTOK, uint32_t STAGES, bool F32OUT, bool INDIVIDUAL = false, uint32_t L = 1>
 __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
     void *__restrict__ out, const int *__restrict__ tiles, const int *__restrict__ total, uint32_t n,
     uint32_t atoms, uint32_t w_blocks, const __grid_constant__ CUtensorMap xm,
-    const __grid_constant__ CUtensorMap wm) {
+    const __grid_constant__ CUtensorMap wm, const CUtensorMap *weight_maps, uint32_t projection_width) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   constexpr uint32_t kSmemW = 2u * kBlockM * kAtomK * 2u;   // two 128-row weight sub-tiles
   constexpr uint32_t kSmemX = NTOK * kAtomK * 2u;
   constexpr uint32_t kPerStage = kSmemW + kSmemX;
-  constexpr uint32_t kGens = 2u;
-  constexpr uint32_t kTmemCols = kGens * 2u * NTOK < 32u ? 32u : kGens * 2u * NTOK;
+  constexpr uint32_t kColumns = 2u * NTOK * L;
+  constexpr uint32_t kGens = 2u * kColumns <= 512u ? 2u : 1u;
+  constexpr uint32_t kTmemCols = kGens * kColumns;
+  static_assert(kTmemCols <= 512u && (L == 1u || INDIVIDUAL), "unsupported swap accumulator tile");
+  const uint32_t seg_atoms = atoms / L;
   static_assert(NTOK % 16 == 0 && NTOK >= 16 && NTOK <= 128, "UMMA N for M = 128");
   static_assert(kPerStage % 1024 == 0, "stages keep the 1024-byte swizzle alignment");
 
@@ -609,6 +612,15 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
     for (uint32_t item = blockIdx.x; item < items; item += gridDim.x) {
       uint32_t expert, first, end, wb;
       decode(item, expert, first, end, wb);
+      uint32_t wcol = wb * 256u;
+      const CUtensorMap *wm_expert = nullptr;
+      if constexpr (INDIVIDUAL) {
+        const bool paired = n != projection_width;
+        const uint32_t second = paired && wcol >= projection_width;
+        wcol -= second * projection_width;
+        wm_expert = weight_maps + expert * (paired ? 2u : 1u) + second;
+        cute::tma_descriptor_fence_acquire(wm_expert);
+      }
       for (uint32_t r0 = first; r0 < end; r0 += NTOK)
       for (uint32_t it = 0; it < atoms; ++it) {
         if (issued >= STAGES)
@@ -616,9 +628,15 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
         const uint32_t k_idx = it * kAtomK;
         auto *bar = reinterpret_cast<uint64_t *>(full(slot));
         const uint64_t hint = uint64_t(cute::TMA::CacheHintSm100::EVICT_NORMAL);
-        cute::SM90_TMA_LOAD_3D::copy(&wm, bar, hint, smem_w(slot), k_idx, wb * 256u, expert);
-        cute::SM90_TMA_LOAD_3D::copy(&wm, bar, hint, smem_w(slot) + kBlockM * kAtomK * 2u, k_idx,
-                                     wb * 256u + kBlockM, expert);
+        if constexpr (INDIVIDUAL) {
+          cute::SM90_TMA_LOAD_2D::copy(wm_expert, bar, hint, smem_w(slot), k_idx, wcol);
+          cute::SM90_TMA_LOAD_2D::copy(wm_expert, bar, hint, smem_w(slot) + kBlockM * kAtomK * 2u,
+                                       k_idx, wcol + kBlockM);
+        } else {
+          cute::SM90_TMA_LOAD_3D::copy(&wm, bar, hint, smem_w(slot), k_idx, wcol, expert);
+          cute::SM90_TMA_LOAD_3D::copy(&wm, bar, hint, smem_w(slot) + kBlockM * kAtomK * 2u, k_idx,
+                                       wcol + kBlockM, expert);
+        }
         cute::SM90_TMA_LOAD_2D::copy(&xm, bar, hint, smem_x(slot), k_idx, r0);
         full(slot)->arrive_and_expect_tx(kPerStage);
         ++issued;
@@ -642,8 +660,8 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
       uint32_t expert, first, end, wb;
       decode(item, expert, first, end, wb);
       for (uint32_t r0 = first; r0 < end; r0 += NTOK) {
-      const uint32_t g = gen & 1u, use = gen / kGens;
-      const uint32_t acc0 = g * 2u * NTOK;
+      const uint32_t g = gen % kGens, use = gen / kGens;
+      const uint32_t acc0 = g * kColumns;
       if (use)
         acc_empty(g)->wait((use - 1u) & 1u);
       tcgen05_after_thread_sync();
@@ -656,12 +674,13 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
 #pragma unroll
           for (uint32_t kk = 0; kk < kAtomK / kUmmaK; ++kk) {
             const uint32_t in_atom = kk * kUmmaK;
-            const uint32_t scale = (it > 0 || kk > 0) ? 1u : 0u;
+            const uint32_t leaf = L == 1u ? 0u : it / seg_atoms;
+            const uint32_t scale = (it != leaf * seg_atoms || kk > 0) ? 1u : 0u;
             x_desc.lo = advance_lo<T>(x_base, in_atom);
 #pragma unroll
             for (uint32_t sub = 0; sub < 2u; ++sub) {
               w_desc.lo = advance_lo<T>(w_base + sub * ((kBlockM * kAtomK * 2u) >> 4), in_atom);
-              Umma1Sm::fma(w_desc, x_desc, tmem_base + acc0 + sub * NTOK, scale, idesc);
+              Umma1Sm::fma(w_desc, x_desc, tmem_base + acc0 + (leaf * 2u + sub) * NTOK, scale, idesc);
             }
           }
         }
@@ -687,8 +706,8 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
       decode(item, expert, first, end, wb);
       for (uint32_t r0 = first; r0 < end; r0 += NTOK) {
       const uint32_t cnt = min(end - r0, NTOK);
-      const uint32_t g = gen & 1u;
-      const uint32_t acc0 = g * 2u * NTOK + sub * NTOK;
+      const uint32_t g = gen % kGens;
+      const uint32_t acc0 = g * kColumns + sub * NTOK;
       acc_full(g)->wait((gen / kGens) & 1u);
       tcgen05_after_thread_sync();
       const uint32_t col = wb * 256u + sub * kBlockM + quarter * 32u + lane;
@@ -696,18 +715,29 @@ __global__ __launch_bounds__(32 * (kEpiWarp0 + kEpiWarps), 1) void swap_kernel(
       for (uint32_t c = 0; c < NTOK; c += 8u) {
         if (c >= cnt)
           break;   // warp-uniform: cnt is the item's
-        uint32_t raw[8];
-        TmemLd<8>::copy(tmem_base + acc0 + c, raw);
+        uint32_t raw[L][8];
+#pragma unroll
+        for (uint32_t l = 0; l < L; ++l)
+          TmemLd<8>::copy(tmem_base + acc0 + l * 2u * NTOK + c, raw[l]);
         cutlass::arch::fence_view_async_tmem_load();
         if (col < n) {
 #pragma unroll
           for (uint32_t j = 0; j < 8u; ++j) {
             if (c + j < cnt) {
               const int64_t at = int64_t(r0 + c + j) * n + col;
+              float roots[L];
+#pragma unroll
+              for (uint32_t l = 0; l < L; ++l)
+                roots[l] = __uint_as_float(raw[l][j]);
+#pragma unroll
+              for (uint32_t stride = 1; stride < L; stride *= 2)
+#pragma unroll
+                for (uint32_t l = 0; l < L; l += 2 * stride)
+                  roots[l] = __fadd_rn(roots[l], roots[l + stride]);
               if constexpr (F32OUT)
-                static_cast<float *>(out)[at] = rounded<T>(__uint_as_float(raw[j]));
+                static_cast<float *>(out)[at] = rounded<T>(roots[0]);
               else
-                static_cast<T *>(out)[at] = cast<T>(__uint_as_float(raw[j]));
+                static_cast<T *>(out)[at] = cast<T>(roots[0]);
             }
           }
         }
@@ -823,22 +853,24 @@ int swap_ntok(int64_t rows, int64_t experts, int64_t n) {
   return mean <= 28.0 ? 64 : 128;
 }
 
-template <class T, uint32_t NTOK, bool F32OUT>
+template <class T, uint32_t NTOK, bool F32OUT, bool INDIVIDUAL = false, uint32_t L = 1>
 void launch_swap(void *out, const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
-                 const at::Tensor &total, int64_t n, int64_t atoms, cudaStream_t stream) {
+                 const at::Tensor &total, int64_t n, int64_t atoms, cudaStream_t stream, int64_t projection_width = 0) {
   constexpr uint32_t kPerStage = 2u * kBlockM * kAtomK * 2u + NTOK * kAtomK * 2u;
   constexpr uint32_t kStages = (220u * 1024u) / kPerStage;
   constexpr uint32_t bytes = kStages * kPerStage + 64 * (2 * kStages + 2 * 2 + 1);
-  auto kernel = swap_kernel<T, NTOK, kStages, F32OUT>;
+  auto kernel = swap_kernel<T, NTOK, kStages, F32OUT, INDIVIDUAL, L>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
   CUtensorMap xm{};
   int rc = make_desc2(&xm, x.data_ptr(), uint64_t(x.size(1)), uint64_t(x.size(0)), uint64_t(x.stride(0)),
                       kAtomK, NTOK);
   TORCH_CHECK(rc == 0, "sm100 MoE: swap token TMA descriptor rejected (", rc, ")");
-  const CUtensorMap wm = encode_b<kBlockM>(w);
+  CUtensorMap wm{};
+  if constexpr (!INDIVIDUAL)
+    wm = encode_b<kBlockM>(w);
   kernel<<<uint32_t(sm_count()), kThreads, bytes, stream>>>(
       out, tiles.data_ptr<int>(), total.data_ptr<int>(), uint32_t(n), uint32_t(atoms), uint32_t(n / 256),
-      xm, wm);
+      xm, wm, INDIVIDUAL ? static_cast<const CUtensorMap *>(w.data_ptr()) : nullptr, uint32_t(projection_width));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -951,7 +983,8 @@ void fc1_cuda(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
 
 // Rank-2 TMA maps reference the original parameters, including nonadjacent holding buffers.
 // Only descriptor bytes are staged on the host. The CUDA allocator tracks the nonblocking H2D copy.
-at::Tensor projection_maps_cuda(const std::vector<at::Tensor> &weights) {
+at::Tensor projection_maps_cuda(const std::vector<at::Tensor> &weights, int64_t tile_width) {
+  TORCH_CHECK(tile_width == 64 || tile_width == kBlockM, "unsupported grouped weight tile width");
   TORCH_CHECK(!weights.empty(), "grouped projection needs at least one expert");
   const auto &first = weights.front();
   TORCH_CHECK(first.is_cuda() && first.dim() == 2 && first.scalar_type() == at::kBFloat16,
@@ -966,7 +999,7 @@ at::Tensor projection_maps_cuda(const std::vector<at::Tensor> &weights) {
                 w.scalar_type() == at::kBFloat16 && w.stride(1) == 1 &&
                 w.stride(0) >= w.size(1) && w.stride(0) % 8 == 0,
                 "incompatible grouped projection weight ", i);
-    int rc = make_desc2(&maps[i], w.data_ptr(), w.size(1), w.size(0), w.stride(0), kAtomK, 64);
+    int rc = make_desc2(&maps[i], w.data_ptr(), w.size(1), w.size(0), w.stride(0), kAtomK, tile_width);
     TORCH_CHECK(rc == 0, "grouped projection weight TMA descriptor ", i, " rejected (", rc, ")");
   }
   return host.to(first.device(), at::kByte, true);
@@ -974,7 +1007,7 @@ at::Tensor projection_maps_cuda(const std::vector<at::Tensor> &weights) {
 
 void segmented_linear_cuda(const at::Tensor &x, const at::Tensor &maps, const at::Tensor &tiles,
                            const at::Tensor &total, at::Tensor out, int64_t segments,
-                           int64_t projection_width) {
+                           int64_t projection_width, int64_t token_tile) {
   const c10::cuda::CUDAGuard guard(x.device());
   TORCH_CHECK(x.scalar_type() == at::kBFloat16 && (segments == 1 || segments == 2 || segments == 4)
               && x.size(1) % (kAtomK * segments) == 0, "unsupported grouped BF16 K schedule");
@@ -982,8 +1015,25 @@ void segmented_linear_cuda(const at::Tensor &x, const at::Tensor &maps, const at
               (out.size(1) == 2 * projection_width && projection_width % 64 == 0),
               "a paired projection requires whole 64-column tiles per weight");
   auto stream = at::cuda::getCurrentCUDAStream();
-  const auto a = encode_a(x);
   const int64_t n = out.size(1), atoms = x.size(1) / (kAtomK * segments);
+  if (token_tile) {
+    TORCH_CHECK((token_tile == 16 || token_tile == 32 || token_tile == 64) && projection_width % 256 == 0,
+                "a sparse token tile requires whole 256-feature projection blocks");
+    auto launch_swap_tree = [&](auto l, auto rows) {
+      launch_swap<__nv_bfloat16, decltype(rows)::value, false, true, decltype(l)::value>(
+          out.data_ptr(), x, maps, tiles, total, n, atoms * segments, stream, projection_width);
+    };
+    auto sliced = [&](auto l) {
+      if (token_tile == 16) launch_swap_tree(l, std::integral_constant<int, 16>{});
+      else if (token_tile == 32) launch_swap_tree(l, std::integral_constant<int, 32>{});
+      else launch_swap_tree(l, std::integral_constant<int, 64>{});
+    };
+    if (segments == 1) sliced(std::integral_constant<int, 1>{});
+    else if (segments == 2) sliced(std::integral_constant<int, 2>{});
+    else sliced(std::integral_constant<int, 4>{});
+    return;
+  }
+  const auto a = encode_a(x);
   const int64_t half = n == projection_width ? 0 : projection_width;
   const CUtensorMap unused{};
   // One TMA producer and UMMA issuer, two generations of FP32 accumulator tiles and eight

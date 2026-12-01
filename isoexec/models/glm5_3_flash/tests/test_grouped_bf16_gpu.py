@@ -34,6 +34,23 @@ def test_smoke():
 
 
 @torch.inference_mode()
+def test_sparse_token_tiles_smoke(monkeypatch):
+    x = torch.ones((3, 256), device="cuda", dtype=torch.bfloat16)
+    rows = call(ops.route, torch.tensor([[1], [0], [1]], device="cuda", dtype=torch.int32), 2)
+    # The grouped row order is ids 0,1,1. Distinct halves/expert values expose a wrong descriptor index.
+    weights = [torch.full((256, 256), scalar, device="cuda", dtype=torch.bfloat16) for scalar in (1., -2., 3., -4.)]
+    want = torch.tensor([[256., -512.], [768., -1024.], [768., -1024.]], device="cuda",
+                        dtype=torch.bfloat16).repeat_interleave(256, dim=-1)
+    for tile in (16, 32, 64):
+        monkeypatch.setenv("ISOEXEC_GROUPED_BF16_TOKEN_TILE", str(tile))
+        projection = call(ExpertLinear.bind, weights, paired=True, target_batch=128)
+        for leaves in (1, 2, 4):
+            projection.leaves = leaves
+            out = call(projection, x, rows.grouped)
+            assert torch.equal(out.view(torch.int16), want.view(torch.int16))
+
+
+@torch.inference_mode()
 def test_row_kernels_smoke():
     from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, fold_returned_roots, swiglu
 
