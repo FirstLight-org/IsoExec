@@ -33,6 +33,47 @@ def embed_expand(weight: torch.Tensor, ids: torch.Tensor, streams: int, *, one_h
     return (out, pre.view(*lead, streams)) if one_hot_pre else out
 
 
+def embedding_weight_grad(ids, dy, shape):
+    """FP32 additions in ascending packed-token order for each ID, then one BF16 store."""
+    out = dy.new_zeros(shape)
+    if ids.numel():
+        sorted_ids, order = torch.sort(ids, stable=True)
+        extension().embedding_wgrad(sorted_ids, order, dy.contiguous(), out)
+    return out
+
+
+def stream_mean_reference(streams):
+    x = streams.float()
+    total = x[:, 0]
+    for s in range(1, x.shape[1]):
+        total = total + x[:, s]
+    return (total / x.shape[1]).to(streams.dtype)
+
+
+class _Hyperhead(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, streams):
+        rows, ctx.streams, width = streams.shape
+        if not streams.is_cuda:
+            return stream_mean_reference(streams)
+        out = streams.new_empty((rows, width))
+        extension().hyperhead_forward(streams.contiguous(), out)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        if not dy.is_cuda:
+            return (dy.float() / ctx.streams).to(dy.dtype)[:, None, :].expand(-1, ctx.streams, -1)
+        dx = dy.new_empty((dy.shape[0], ctx.streams, dy.shape[1]))
+        extension().hyperhead_backward(dy.contiguous(), dx)
+        return dx
+
+
+def hyperhead(streams):
+    """Stream-ordered FP32 mean, IEEE division and one rounding per output or input gradient."""
+    return _Hyperhead.apply(streams)
+
+
 def argmax_rows(x: torch.Tensor) -> torch.Tensor:
     """``x.argmax(-1)`` for a contiguous ``[R, V]`` float32/bfloat16/float16 tensor, bitwise (NaN wins, equal
     values keep the lowest index: the same total order as torch's reduction)."""
@@ -54,4 +95,4 @@ def mul_rows(y: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
-__all__ = ["argmax_rows", "embed_expand", "mul_rows", "scatter_rows"]
+__all__ = ["argmax_rows", "embed_expand", "embedding_weight_grad", "hyperhead", "mul_rows", "scatter_rows"]

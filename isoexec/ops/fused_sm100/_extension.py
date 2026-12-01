@@ -6,7 +6,7 @@ from pathlib import Path
 
 from isoexec.ops.build_cache import DIAGNOSTIC_FLAGS, build_sm100_extension, sm100_profile_digest
 
-SOURCES = ("bindings.cpp", "glue.cu")
+SOURCES = ("bindings.cpp", "glue.cu", "hyperhead.cu", "embedding_wgrad.cu")
 FAMILY = "fused_glue"
 
 

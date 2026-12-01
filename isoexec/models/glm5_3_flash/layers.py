@@ -138,12 +138,12 @@ def mhc_merge(streams, output, post, comb):
 
 def hyperhead(streams):
     """Mean over the stream axis before the final norm: FP32 left-to-right sum, IEEE division by the stream count, one
-    rounding (the declared program of the old tree's ``glm_hyperhead_sm100``; torch stand-in, see ``STAND_INS``)."""
-    x = streams.float()
-    acc = x[:, 0]
-    for s in range(1, x.shape[1]):
-        acc = acc + x[:, s]
-    return (acc / x.shape[1]).to(streams.dtype)
+    rounding. The trainable CUDA entry uses the fused forward and its matching stream-wise adjoint."""
+    from isoexec.ops.fused_sm100.ops import hyperhead as fused, stream_mean_reference
+
+    if torch.is_grad_enabled() and streams.requires_grad:
+        return fused(streams)
+    return stream_mean_reference(streams)
 
 
 # ---------------------------------------------------------------------------------------------------- embedding
@@ -160,6 +160,11 @@ class _Embed(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, dy):
         (ids,) = ctx.saved_tensors
+        if ids.numel() == 0:
+            return dy.new_zeros(ctx.shape), None
+        if dy.is_cuda and dy.dtype == torch.bfloat16:
+            from isoexec.ops.fused_sm100.ops import embedding_weight_grad
+            return embedding_weight_grad(ids, dy, ctx.shape), None
         order = torch.argsort(ids, stable=True)
         sid = ids[order]
         uniq, inverse, counts = torch.unique_consecutive(sid, return_inverse=True, return_counts=True)
