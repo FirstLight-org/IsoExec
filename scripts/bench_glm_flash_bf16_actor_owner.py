@@ -97,7 +97,7 @@ def measure_backward(arms, rounds, replays, *, include_forward=False):
 def time_owner(args, bank, xs, splits, plan, bindings, cfg, incoming, local_ids, inverse):
     one = Axis(1, 0)
     placement = Placement(one, one, one, one, one, one, "trainer", 8, "fp32")
-    trainer = Bf16CheckpointProjections(placement, 8, 128)
+    trainer = Bf16CheckpointProjections(placement, 8, args.target_batch)
     released = None
     release_info = None
     if args.released_trainer_root is not None:
@@ -106,11 +106,11 @@ def time_owner(args, bank, xs, splits, plan, bindings, cfg, incoming, local_ids,
         spec = importlib.util.spec_from_file_location("isoexec.models.glm5_3_flash._measured_release_bf16", filename)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        released = module.Bf16CheckpointProjections(placement, 8, 128)
+        released = module.Bf16CheckpointProjections(placement, 8, args.target_batch)
         release_info = dict(root=str(root), commit=subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
             bf16_sha256=hashlib.sha256(filename.read_bytes()).hexdigest())
-    ref = Bf16CheckpointProjections(placement, 8, 128)
+    ref = Bf16CheckpointProjections(placement, 8, args.target_batch)
     ref.grouped = False
     pg = ProcessGroupCollection(expt_tp=dist.group.WORLD, expt_gtp_remat=None)
     xs = xs.detach().contiguous()
@@ -293,7 +293,7 @@ class FrozenOwner:
              "isoexec.models.glm5_3_flash.grouped_bf16", "isoexec.models.glm5_3_flash.bf16_training",
              "isoexec.models.glm5_3_flash.bf16")
 
-    def __init__(self, root, placement):
+    def __init__(self, root, placement, target_batch):
         self.current = {name: importlib.import_module(name) for name in self.names}
         self.control = {}
         self.commit = subprocess.check_output(["git","rev-parse","HEAD"], cwd=root, text=True).strip()
@@ -305,7 +305,7 @@ class FrozenOwner:
                 self.install({name: module})
                 spec.loader.exec_module(module)
                 self.control[name] = module
-            self.binding = module.Bf16CheckpointProjections(placement, 8, 128)
+            self.binding = module.Bf16CheckpointProjections(placement, 8, target_batch)
         finally:
             self.install(self.current)
 
@@ -394,7 +394,7 @@ def time_complete_owner(
         spec.loader.exec_module(module)
         local = Axis(1, 0)
         place = Placement(local, local, local, local, local, local, "trainer", 8, "fp32")
-        previous = module.Bf16CheckpointProjections(place, 8, 128)
+        previous = module.Bf16CheckpointProjections(place, 8, args.target_batch)
     bindings.isoexec()
     reference_y = iso_forward(ref)
     expected = iso_backward(reference_y)
@@ -461,7 +461,7 @@ def time_complete_owner(
     if args.frozen_owner_root is not None:
         one = Axis(1,0)
         rank = Placement(one,one,one,one,one,one,"trainer",8,"fp32")
-        frozen = FrozenOwner(args.frozen_owner_root,rank)
+        frozen = FrozenOwner(args.frozen_owner_root, rank, args.target_batch)
         def install_frozen():
             bindings.isoexec()
             frozen.install(frozen.control)
@@ -536,7 +536,7 @@ def time_complete_owner(
                 isoexec_input="incoming order, new route and descriptor tables each call",
                 owner_pool_selected=any(use_dominant),
                 frozen_control=frozen.commit if args.frozen_owner_root is not None else None,
-                fixture=args.route_layout, seed=args.seed,
+                fixture=args.route_layout, seed=args.seed, target_batch=args.target_batch,
                 sparse_cotangent_seed=310993+args.seed if args.frozen_owner_root else None,
                 forward_backward_profiles=profiles,
                 trainer_grouped_owner=use_grouped,
@@ -563,6 +563,7 @@ def main():
     parser.add_argument("--owner", type=int, default=0)
     parser.add_argument("--gradient-ablation", action="store_true")
     parser.add_argument("--previous-input-grad-root",type=Path,help="interleave the archived input-gradient implementation on the same scheduled owner")
+    parser.add_argument("--target-batch", type=int, default=128, help="policy declaration independent of run-time rows")
     parser.add_argument("--seed", type=int, default=0, help="independent activation, routing and cotangent seed")
     parser.add_argument("--frozen-owner-root", type=Path, help="freeze all owner projection and gradient modules")
     parser.add_argument("--route-layout", choices=("checkpoint","uniform","skew","cold","single"),default="checkpoint",
