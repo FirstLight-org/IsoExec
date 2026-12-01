@@ -214,7 +214,7 @@ def replay_sizes(event_paths, capture_sizes=()):
     return counts, graphs
 
 
-def measure(funcs, rounds, replays, modes, *, bindings=None):
+def measure(funcs, rounds, replays, modes, *, bindings=None, prepare_round=None):
     samples = {key: [] for key in funcs}
     clean = []
     pynvml.nvmlInit()
@@ -231,6 +231,8 @@ def measure(funcs, rounds, replays, modes, *, bindings=None):
         return bool(processes)
     keys = list(funcs)
     for rnd in range(rounds):
+        if prepare_round is not None:
+            prepare_round(rnd)
         occupied = has_other_process()
         for key in keys[rnd % len(keys):] + keys[:rnd % len(keys)]:
             if bindings is not None:
@@ -310,6 +312,11 @@ def run(args, cfg, device):
         info["post_down_mega"] = dict(gate_leaves=prepared.schedule.gate_segments, down_leaves=1,
                                       rows_per_rank=prepared.workspace.cap, scheduler_tokens=cfg.scheduler_config.max_num_batched_tokens)
 
+    corpus = None
+    if args.activation_corpus:
+        from glm_flash_moe_activations import corpus_rows
+        corpus, info["activation_corpus"] = corpus_rows(args.activation_corpus, args.checkpoint, args.layer)
+
     def run_shape(phase, tokens):
         # Keep graph objects scoped to a single shape. Releasing an old graph within the next
         # capture invalidates the recording, including when a local name is rebound by a with statement.
@@ -321,6 +328,12 @@ def run(args, cfg, device):
                              and tokens <= replicated.MAX_TOKENS and parallel.colocated_tp_ep(tp, ep)))
         generator = torch.Generator(device=device).manual_seed(790 + tokens)
         x = torch.randn(tokens, weights.router.shape[1], dtype=torch.bfloat16, device=device, generator=generator)
+        samples_from_corpus = None
+        if corpus is not None:
+            if len(corpus) < 2 * tokens or corpus.shape[1] != x.shape[1]:
+                raise ValueError("need two disjoint sets of checkpoint activations of the measured shape")
+            samples_from_corpus = (corpus[:tokens].to(device), corpus[-tokens:].to(device))
+            x.copy_(samples_from_corpus[0])
         def ours():
             if bindings is not None:
                 bindings.isoexec()
@@ -364,8 +377,11 @@ def run(args, cfg, device):
                     else:
                         funcs["isoexec_control"] = ours
             checks = []
-            for _ in range(2):
-                x.copy_(torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator))
+            for check in range(2):
+                if samples_from_corpus is None:
+                    x.copy_(torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator))
+                else:
+                    x.copy_(samples_from_corpus[check])
                 # Dynamic exact-size exchange in the serial implementation is the IsoExec reference.
                 # The direct-BF16 oracle executes every expert independently on the declared K tree.
                 bf16 = info.get("checkpoint_dtype") == "bf16"
@@ -412,8 +428,9 @@ def run(args, cfg, device):
                 dist.all_reduce(rel, op=dist.ReduceOp.MAX)
                 checks.append(dict(iso_mismatch=int(error[0]), native_vs_eager_mismatch=int(error[1]),
                                    native_relative_l2=rel.item(), native_routes=routes))
-            med, samples, clean = measure(funcs, args.rounds, args.replays, modes,
-                                          **({"bindings": bindings} if bindings is not None else {}))
+            restore_sample = (lambda rnd: x.copy_(samples_from_corpus[rnd % 2])) if samples_from_corpus is not None else None
+            med, samples, clean = measure(funcs, args.rounds, args.replays, modes, bindings=bindings,
+                                          prepare_round=restore_sample)
             if tp.rank == 0:
                 mode = modes["isoexec"]
                 transport = "local" if ep.size == 1 else "dispatch_and_return"
@@ -480,6 +497,7 @@ def main():
                         help="benchmark one local device using a private rendezvous without torchrun")
     parser.add_argument("--decode", nargs="*", type=int, default=[2, 8, 16])
     parser.add_argument("--prefill", nargs="*", type=int, default=[64, 256])
+    parser.add_argument("--activation-corpus", type=Path, help="captured BF16 expert input rows from the real checkpoint")
     parser.add_argument("--engine-step-capacity", type=int,
                         help="fixed maximum scheduled tokens for both real engine providers across the shape sweep")
     parser.add_argument("--rounds", type=int, default=5)
