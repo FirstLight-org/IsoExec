@@ -138,3 +138,26 @@ def test_pitched_head_rows_match_dense_record_continuation(heads):
         pitched = ops.prefill(*ins, g, beta, cu, b, slots)
         assert torch.equal(dense.view(torch.int16), pitched.view(torch.int16))
         assert torch.equal(a.data, b.data)
+
+
+def test_functional_pitched_qkv_matches_dense_outputs_and_backward():
+    from isoexec.ops.kda.glm_sm100.integration import kda_core
+
+    heads, lens = 8, [65, 31]
+    rng = torch.Generator(device="cuda").manual_seed(651)
+    q, k, v, g, beta, cu, h0 = make_inputs(lens, H=heads, state=True, seed=933)
+    backing = torch.stack((q, k, v), dim=1)
+    pitched = backing.unbind(1)
+    do = torch.randn(q.shape, device="cuda", dtype=q.dtype, generator=rng)
+    ds = torch.randn(h0.shape, device="cuda", dtype=h0.dtype, generator=rng)
+
+    def run(inputs):
+        args = [x.detach().requires_grad_() for x in [*inputs, g, beta, h0]]
+        out, state = kda_core(*args, cu_seqlens=cu, return_state=True)
+        grads = torch.autograd.grad((out, state), args, (do, ds))
+        return (out, state, *grads)
+
+    dense = run(tuple(x.contiguous() for x in pitched))
+    actual = run(pitched)
+    for a, b in zip(dense, actual):
+        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
