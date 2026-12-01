@@ -138,9 +138,14 @@ class GlmSparseAttention:
             q_a, kv_a = self.qkv_a(x)
         else:
             q_a, kv_a = lin(x, w.q_a_proj), lin(x, w.kv_a_proj_with_mqa)
-        q_resid = _rms(q_a, w.q_a_norm, g.rms_norm_eps)
+        if not g.checkpoint_fp8:
+            from isoexec.ops.norms.norms_sm100.ops import dual_rms_norm_round_scale
+
+            q_resid, latent = dual_rms_norm_round_scale(q_a, kv_a, w.q_a_norm, w.kv_a_norm, g.rms_norm_eps)
+        else:
+            q_resid = _rms(q_a, w.q_a_norm, g.rms_norm_eps)
+            latent = _rms(kv_a, w.kv_a_norm, g.rms_norm_eps)
         q = self.p.linear_heads(q_resid, w.q_b_proj, self.tp).view(-1, self.heads, g.qk_nope_head_dim)
-        latent = _rms(kv_a, w.kv_a_norm, g.rms_norm_eps)
         with torch.no_grad():
             xd, qd = x.detach(), q_resid.detach()
             q_idx = lin(qd, w.wq_b).view(-1, g.index_n_heads, g.index_head_dim) if need_scores else None

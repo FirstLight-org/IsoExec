@@ -17,6 +17,9 @@ from isoexec.models.glm5_3_flash.config import geometry
 @torch.inference_mode()
 def main():
     from isoexec.models.deepseek_v4_1_flash import providers
+    from isoexec.models.glm5_3_flash.attention import _rms
+    from isoexec.ops.norms.norms_sm100.ops import dual_rms_norm_round_scale
+    from vllm.models.common.ops import fused_q_kv_rmsnorm
     from vllm import envs
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
@@ -46,12 +49,24 @@ def main():
     rng = torch.Generator(device="cuda").manual_seed(19193)
     inputs = [torch.randn((m,g.hidden), device="cuda", dtype=torch.bfloat16, generator=rng) for m in args.rows]
     assert providers._GEMM_LIB is None
-    stock = [capture(lambda x=x: stock_linear.apply(stock_layer, x).split(widths, dim=-1)) for x in inputs]
+    eps = g.rms_norm_eps
+    def native_block(x):
+        q, kv = stock_linear.apply(stock_layer, x).split(widths, dim=-1)
+        return fused_q_kv_rmsnorm(q, kv, w.q_a_norm, w.kv_a_norm, eps)
+
+    stock = [capture(lambda x=x: native_block(x)) for x in inputs]
     busy = device_occupancy()
     for x, stock_graph in zip(inputs, stock, strict=True):
-        separate = lambda: (with_policy.linear(x,left), with_policy.linear(x,right))
-        graphs = [capture(separate),capture(lambda:pair(x)),stock_graph]
-        for changed in (left.master, x, right.master):
+        def separate():
+            return (_rms(with_policy.linear(x, left), w.q_a_norm, eps),
+                    _rms(with_policy.linear(x, right), w.kv_a_norm, eps))
+
+        def joined():
+            q, kv = pair(x)
+            return dual_rms_norm_round_scale(q, kv, w.q_a_norm, w.kv_a_norm, eps)
+
+        graphs = [capture(separate), capture(joined), stock_graph]
+        for changed in (left.master, x, right.master, w.q_a_norm, w.kv_a_norm):
             changed.neg_()
             for graph, _ in graphs:
                 graph.replay()
@@ -80,7 +95,7 @@ def main():
         medians = [statistics.median(v for v,ok in zip(seq,clean) if ok) for seq in samples] if any(clean) else None
         print(json.dumps(dict(m=x.shape[0], widths=widths, groups=with_policy._split(g.hidden,with_policy.region(widths[0])),
                               arm_order=["frozen_separate","paired","stock"],median_us=medians,clean=clean,rounds_us=samples,
-                              words_per_update=x.shape[0]*sum(widths), weight_and_input_updates=3,
+                              words_per_update=x.shape[0]*sum(widths), weight_and_input_updates=5, boundary="qkv_a_and_norm",
                               native_gemm=stock_linear._gemm_impl.__name__,native_batch_invariant=envs.VLLM_BATCH_INVARIANT,
                               uuid=str(torch.cuda.get_device_properties(0).uuid))), flush=True)
 
