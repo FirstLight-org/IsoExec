@@ -90,7 +90,7 @@ done
 
 Official layer-3 B64/C512 rank-local graph medians were 178.18→141.03 µs at H16 and 174.09→134.95 µs at H8. H16 8×128 prefill ending at C512 was 722.60→619.21 µs. Each row includes the model's Q/KV/index projections, all four cache updates, selector lists and absorbed attention. Native full-layer instrumentation and inter-rank O are outside this experiment. [Raw times and bit counts](glm53-flash-bf16-attention-native.jsonl)
 
-## Experiments and outstanding coverage at the shared-host stop
+## Measured KDA and sparse attention experiments
 
 The H16 gated norm used 66.43 / 145.60 µs (IsoExec / native) on B64 decode and 38.78 / 82.69 on 8×128 prefill. On the trainer T512 it used 106.11 / 410.08 in forward and 358.94 / 615.46 in the retained backward. All four are eager event spans on seeded activations, nine clean rounds each. The serving control is vLLM's explicit CUDA implementation. Inductor can compile the stock decomposed implementation as part of a larger region. The training control is the FLA 0.6.0 module with BF16 weights.
 
@@ -101,10 +101,13 @@ The H16 gated norm used 66.43 / 145.60 µs (IsoExec / native) on B64 decode and 
 | KDA closing transpose and state pass, `e48c5a1e` | H16, B64 all close | 170.14 | 122.94 | 22.59 | CUPTI totals. Aligned 16-byte XOR permutation in shared memory and inlined accumulation reduce row/state to 43.58/75.23 µs. The stored global record layout stays identical. |
 | Same | H16, B64 all start | 27.55 | 28.67 | 22.30 | CUPTI totals. The all-start case shows a 4.1% regression. |
 | Same | H8, B64 all close | Pending | 67.04 | 12.22 | CUPTI totals. Validate a distribution of open positions before estimating production impact. |
+| Same | H16, B64, one request per chunk residue | 48.55 | 44.90 | 22.37 | CUPTI totals. Exactly one lane closes. The baseline native run took 22.66 µs. Both IsoExec variants match all 131,072 scheduled output and 16,777,216 state elements. |
+| Official KDA layer 0 with fused prefill gate, `6e4331d9` | Rank 0 H16, B8×T128 | 254.53 | 245.70 | Pending | CUPTI through FP32 O-projection subtree. At each boundary 27,281,664 record bytes and 165,888 convolution slots match. |
+| Same | Rank 0 H8, B8×T128 | 192.77 | 187.04 | Pending | 13,640,832 record bytes and 82,944 convolution slots per boundary. Each geometry compares 8,388,608 FP32 output elements. Inter-rank O reduction is outside this cell. |
 | Live length for sparse leaf, `05f5ef63` | H16 B64 C512, table capacity 2048 | 41.58 | 19.09 | 27.39 | CUDA graph. Uses the existing one-CTA kernel's device member length. Output and LSE match the scored schedule on three successive replay input sets. |
 | Same | H8 B64 C512, table capacity 2048 | 41.50 | 19.07 | 25.71 | CUDA graph. Native receives matching per-row lengths. |
 
-H16 KDA fused prefill checked 2,097,152 scheduled BF16 output elements and 18,874,368 FP32 state elements across varying chunk boundaries. H8 checked 1,048,576 and 9,437,184 respectively. Each comparison also checks unchanged physical record bytes against the explicit-gate path. The fused-prefill branch `perf/glm53-bf16-kda-gate-prefill` exposes engine opt-in `ISOEXEC_GLM53_KDA_PREFILL_GATE=1` after `4c85957b`. The leaf's optional length wiring is in `perf/glm53-bf16-short-selector` at `9c6d1094`. Whole checkpoint layer validation of these two later extensions remains pending. The earlier bounded member program alone has the official H8/H16 layer receipts above.
+H16 KDA fused prefill checked 2,097,152 scheduled BF16 output elements and 18,874,368 FP32 state elements across varying chunk boundaries. H8 checked 1,048,576 and 9,437,184 respectively. Each comparison also checks unchanged physical record bytes against the explicit-gate path. The fused-prefill branch `perf/glm53-bf16-kda-gate-prefill` exposes engine opt-in `ISOEXEC_GLM53_KDA_PREFILL_GATE=1` after `4c85957b`. The leaf's optional length wiring is in `perf/glm53-bf16-short-selector` at `9c6d1094`. The layer-0 measurements above use the official BF16 weights, the scheduled rowwise projections, convolution, KDA recurrence and FP32 O-projection subtree. The earlier bounded member program has the official H8/H16 sparse-layer receipts above.
 
 ```bash
 # Run from the prefill experiment checkout.
@@ -117,7 +120,40 @@ H16 KDA fused prefill checked 2,097,152 scheduled BF16 output elements and 18,87
 "$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --compare-live --decode --heads 16 --rows 64 --context 512 --table-context 2048
 ```
 
-Each KDA candidate was profiled in a separate clean run from its original baseline. Capture-level throughput, checkpoint-derived KDA state after a trainer update and the distribution of production chunk positions require engine runs. Dedicated mixed-position, official KDA block and longer-context live-length controls were queued when the shared host stopped GPU tests. The H16 live-length C1536 attempt had zero clean rounds. The H8/H16 native conv, KDA input projection, index-cache update, Megatron selector, trainer KDA and absorbed MLA VJPs also await uncontended paired receipts. Their builders and the archived results at different shapes are linked in the preceding tables.
+Each KDA candidate was profiled in a separate clean run from its original baseline. Capture-level throughput, checkpoint-derived KDA state after a trainer update and the distribution of production chunk positions require engine runs. The H16 live-length C1536 attempt had zero clean rounds. The H8/H16 native conv, KDA input projection, index-cache update, Megatron selector, trainer KDA and absorbed MLA VJPs also await uncontended paired receipts. Their builders and the archived results at different shapes are linked in the preceding tables.
+
+## BF16 short-context selection in the scheduler
+
+The production change at `d9434e41` uses direct physical member generation when the release weights and sparse cache are BF16 and the request page table covers at most 2048 tokens. Wider tables use the scored selection during both capture and replay. The source control is `1ad3b92e`. The qualification uses actual vLLM V2 scheduling on one B200 with the byte-preserving official first four layers. Those layers include one sparse layer, three KDA layers, three dense FFNs and one routed FFN. Training updates, TP communication and the other 41 layers require the full-model benchmark.
+
+| Matched scheduler condition | Scored members | Direct causal members |
+| --- | ---: | ---: |
+| GSM8K prompts × generated tokens | 64 × 32 | 64 × 32 |
+| Maximum simultaneous scheduled requests | 64 | 64 |
+| Observed selector calls / during capture | 67 / 7 | 67 / 7 |
+| Maximum rows / observed page table width | 256 / 32 pages | 256 / 32 pages |
+| Cold / warm shared-prefix matches | 0 / 192 tokens per request | 0 / 192 tokens per request |
+| Real piecewise replays in the synthetic cold/warm checks | 6 | 6 |
+
+Both arms returned the same SHA-256 over all 2048 GSM8K token IDs and corresponding FP32 logprob bits, `fa7d2c65094ef2d5b11f15f40495859bc1afa75c631450a99e4b846cda8a6bc1`. SHA-256 over the complete prepared input file was `616e23ae58e65221691d648e6fc38ae6c066fb2dfd17603beb18dff87725a275`. The cold/warm/reset/repeat test also checked two independent nine-token sequences against the trainer oracle through every token and logprob bit. Real replayed graphs contained GPU kernel nodes. These are scheduler-correctness receipts. Full-model timing uses the separate four-GPU rollout benchmark. [Source revisions, per-arm commands, values and raw-log hashes](glm53-flash-bf16-attention-native.jsonl)
+
+Use the four-node runbook's official model, pinned environment, and generated GSM8K train parquet. Create `SCORED_TREE` at the control and point `CAUSAL_TREE` at a checkout containing the production patch and test harness (`70551367` or a descendant). Run the exact same test script against each imported implementation.
+
+```bash
+export CUDA_VISIBLE_DEVICES="${ALLOCATED_GPU:?}" HF_HUB_OFFLINE=1 FLA_TILELANG=0
+export CUDA_DEVICE_MAX_CONNECTIONS=1 VLLM_PLUGINS=
+mkdir -p "$RUN_ROOT/selector"
+slice="$RUN_ROOT/selector/official-l4"
+inputs="$RUN_ROOT/selector/gsm8k.json"
+"$PY" "$CAUSAL_TREE/examples/prepare_glm53_slice.py" --source "$BF16_MODEL" --layers 0,1,2,3 --out "$slice"
+"$PY" "$CAUSAL_TREE/examples/bench_glm53_bf16_rollout.py" prepare --checkpoint "$BF16_MODEL" --parquet "$DATA_DIR/train.parquet" --output "$inputs"
+test_script="$CAUSAL_TREE/scripts/bench_glm_flash_bf16_attention_scheduler.py"
+for arm in scored causal; do
+  tree="$SCORED_TREE"
+  if [ "$arm" = causal ]; then tree="$CAUSAL_TREE"; fi
+  (cd "$tree" && PYTHONPATH="$tree:$CODE/SkyRL" "$PY" "$test_script" --expect "$arm" --checkpoint "$slice" --requests 64 --gsm-inputs "$inputs") > "$RUN_ROOT/selector/$arm.log" 2>&1 || exit 1
+done
+```
 
 ## Run on one allocated B200
 
