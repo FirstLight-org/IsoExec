@@ -558,6 +558,21 @@ To rerun the combined qualification, use the source-control harness above, creat
 
 Each state variant also ran the same live TP1 vLLM engine on the released four-layer checkpoint. Frozen, transpose-only and transpose plus both state changes each served three waves of 128 unique GSM8K prompts at 32 generated tokens each. Every wave reached 128 simultaneous requests and reproduced the same SHA-256 over its 4096 token IDs and selected FP32 logprobs, `99efe8f3c26c7fbfc2349518467d231c11fb88dabdb639b9351f76a0c91b485c`. All three processes also passed their cold, warm and reset APC checks against the independent trainer. Each recorded 48 fused KDA decodes including 24 graph captures, 552 packed KDA prefills and 81 persistent MoE invocations. The worker ran with chunked prefill and a 1024-token scheduler budget. The three separately started, instrumented engines provide scheduler and numerical qualification. Complete wave times, physical GPU IDs, provider call shapes and command lines are archived. [Four-layer scheduler receipts](glm53-flash-bf16-attention-native.jsonl)
 
+### Overlap of the decay-scaled key loads
+
+The preceding row kernel waits for packed kg to arrive after solving the triangular row. Source-level Nsight samples identified the final shared-memory barrier among the largest stall sites. Candidate 9036823c issues the first three kg blocks after the off-diagonal MMAs have finished reading their scratch. The last block uses the normalized-key scratch immediately after the diagonal's final reader. The two groups of asynchronous copies overlap the independent diagonal and triangular computations. Actual source addresses, the BF16 values and zero extension, and the per-element MMA schedule for w are shared with the reference. Static SM100 disassembly counts ten barrier instructions in the candidate row kernel and eleven in the original. Both allocate 96 registers and zero stack bytes per row thread.
+
+| Rank-local layer 0 | Three accepted state/row changes, µs | Earlier copies, µs | Stock, µs | CUPTI row only, prior / early, µs |
+| --- | ---: | ---: | ---: | ---: |
+| H16/B79 fixed closing row | 186.34 | 184.38 | 71.68 | 45.06 / 43.49 |
+| H16/B79 fixed mixed | 100.35 | 100.35 | 71.68 | 27.36 / 26.11 |
+| H8/B167 fixed long mixed | 96.22 | 94.18 | 69.63 | 26.14 / 24.74 |
+| H16/B128 rolling | 111.59 | 110.59 | 84.34 | 32.54 / 32.29 |
+| H8/B128 rolling | 79.51 | 77.59 | 53.53 | 22.59 / 22.46 |
+| H16/B79 rolling | 86.96 | 86.59 | 68.24 | 25.57 / 26.50 |
+
+Each local layer median used nine uncontended intervals. Two TP-local shapes plus two off-grid batches, including changing live slots and initialized FP32 state, passed the same independent trainer and record-bit gates. The rolling H16/B128 and H8/B128 profiles only reduced their single row samples by 0.26 and 0.13 µs, while the H16/B79 row sample increased by 0.93 µs. This experiment provides a small improvement in the three rolling layer medians. Its independent row-time samples leave the exact contribution of the earlier copies unresolved. [Frozen source checks, per-round times and kernel-level profiles](glm53-flash-bf16-attention-native.jsonl)
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
