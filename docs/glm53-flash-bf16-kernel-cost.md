@@ -39,6 +39,17 @@ With the pinned PyTorch 2.14.0+cu130 build (`08187d9e0fba026dc8217405802ab5381dc
 
 On B200, the opt-in dense trainer activation passed nine tests against the prior production BF16 program. The exhaustive sweep exercised all 65,280 finite BF16 encodings, with separate words for signed zero, exact clipping endpoints, strided cotangents and calls that require only one adjoint. Row counts included 0, 1, 37, 127, 193 and 641 at local widths 3,072 and 12,288. A full-width released layer-0 trainer at M4 then checked all 151,031,808 output and adjoint elements across output, input, gate weight, up weight, down weight and norm weight, with a maximum relative L2 error of 0.00353 against the independent FP32 oracle. This one synchronized eager smoke establishes numerical coverage. Its forward/backward occupied 451.62/1,136.85 µs in a single round. [Exact activation and full training receipts](glm53-flash-bf16-kernel-cost-extra.jsonl)
 
+### Complete dense training block on one B200
+
+The benchmark uses the official layer 0 BF16 gate, up, down and norm weights. The native arm instantiates the pinned SkyRL Megatron layer spec with Transformer Engine. The IsoExec arm uses the public dense trainer binding, including the clamped activation adjoint. Both measure synchronized forward and backward around the complete block, excluding the optimizer. Seven clean rounds ran on the same physical B200 for each arm. The eleven sparse attention layers and 42 expert layers have different programs. [Whole-block harness and independent reference](../scripts/bench_glm_flash_bf16_dense.py)
+
+| Runtime rows | Native forward / backward µs | IsoExec forward / backward µs | IsoExec / native forward / backward | Words identical to preceding BF16 program |
+| ---: | ---: | ---: | ---: | ---: |
+| 37 | 511.90 / 1,137.77 | 413.18 / 874.15 | 0.807× / 0.768× | 151,302,144 |
+| 1,536 | 597.03 / 1,250.17 | 550.23 / 1,036.52 | 0.922× / 0.829× | 163,581,952 |
+
+Each count covers the output, input gradient and all four named weight gradients. At both sizes the largest relative L2 error over the six tensors against an independent FP32 oracle was below 0.0037 for IsoExec and 0.0061 for native. A separate no-environment run at M4, with a new seed, checked the default selection and all 151,031,808 output and gradient words. This block runs three times across the model. Its complete physical TP4 forward, backward and communication timing remains open. [Raw timing rounds, provider identities and all gradient errors](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
 ### Shared rollout objective
 
 The published recipe selects GRPO prompt-group advantages, sequence-mean scaling, no KL-loss term and no entropy-loss gradient. The pinned SkyRL algorithm default chooses DPPO with binary total-variation masking (threshold 0.2 for either advantage sign). The policy loss uses the sampled probability ratio, masks out actions beyond the signed divergence limit and sums the pre-scaled advantages over valid response tokens. Entropy can still be reported as a metric. A CPU check calls the pinned advantage and policy-loss registry, then compares every advantage, return, action-logprob VJP, valid clipping fraction and scalar loss to an independent FP64 scalar program. Across nine rows at each of three task-independent widths (37/95/271), it retained 133/387/982 active tokens and masked 48/191/407, respectively. Maximum absolute error was below 4 × 10⁻⁸, including irregular lengths, a singleton prompt group and a padding-only answer. No physical GPU wall-time ratio for objective, entropy, optimizer step or end-to-end update follows from this CPU check. [Recipe](../examples/run_glm53_flash_gsm8k.py) and [source hashes and individual cases](glm53-flash-bf16-kernel-cost-extra.jsonl)
@@ -102,6 +113,18 @@ The B200 ran the three captured providers in rotating order with the same releas
 
 The 43 CUDA tests at `36cb6476` include comparisons of both input VJPs and both trainable scale VJPs to the existing BF16 program. Tests exercised an unused output, a zero-length batch, irregular row pitches, different lane counts, one shared projection input gradient and graph replay after changing both scales and the input. The table measures the forward normalization boundary. At M128 it reduces the measured excess across eleven identical sites from 81.17 to 11.37 µs. Physical end-to-end attention and training timing have their own boundaries. [GPU oracle receipts](glm53-flash-bf16-kernel-cost-extra.jsonl)
 
+The follow-up comparing both dual-RMS CUDA binaries loaded them simultaneously. Each arm used the same released layer 3 inputs and the same B200. Each size had 12 clean rounds of 48 CUDA graph replays, rotating the three arms. A fourth path independently recomputed both output tensors with the original separate reductions. All 4,366,336 output words, covering two signs and five row counts, agreed across the three IsoExec paths. The occupancy-aware kernel chooses the row geometry from independent lane requirements and the device SM count. [Same-process timing harness](../scripts/bench_glm_flash_dual_rms.py)
+
+| Rows | Stock fused vLLM µs | Dual at `36cb6476` µs | Dual at `1eb965a7` µs | Latter / native |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.484 | 4.651 | 4.710 | 1.050× |
+| 37 | 4.685 | 4.672 | 4.534 | 0.968× |
+| 128 | 4.699 | 4.753 | 4.642 | 0.988× |
+| 259 | 4.583 | 4.678 | 4.751 | 1.037× |
+| 641 | 4.596 | 4.680 | 4.835 | 1.052× |
+
+The two IsoExec builds trade small wins at individual row counts. Their recorded graph replay latency includes launch overhead. The receipt identifies both binary hashes and provides the per-round samples. [Three-way measurements and binary identity](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
 ## Candidate and remaining measurements
 
 The public G4 baseline's independent norm had 0.25 eligible warps per scheduler cycle and took 7.20 µs at M128 (Nsight Compute run `shared-bf16-mhc-release-prefill-ncu-20261201T145920456676`). Its projection runs concurrently, so only the time of the full split+norm and post+pre+norm boundaries establishes any end-user benefit. [mHC implementation and independent norm program](glm53-flash-bf16-mhc-policy.md)
@@ -136,3 +159,8 @@ The kernel tiles hidden vectors across each row. Its four inputs follow stream o
 Using the same physical B200, graph, released layer-0 weight, three input patterns and in-place weight update, the stock vLLM linear control, scheduled public kernel and on-chip FP32 tree took 70.15/93.88/78.92 µs at M1024 and 263.09/340.12/301.20 µs at M4096. Each timing used seven clean rotating rounds. This TP1 candidate reduced the public kernel's excess over native to 8.76 and 38.11 µs per site, respectively. At three dense sites these correspond to 26.28 and 114.32 µs of projected excess. The two candidate/native ratios are 1.125× and 1.145×. The retained raw measurements identify the ATen CUDA registrations and local output dtype of the actual vLLM provider. [Dense-down paired timing arrays](glm53-flash-bf16-kernel-cost-extra.jsonl)
 
 The mHC experimental multiple-atom pipeline at `3957aa2c` passed 17 B200 tests and three AdamW updates at both released attention and FFN sites, including gradients, optimizer moments, registered casts and CUDA graph refresh. Its hardware geometry uses runtime rows and physical SM capacity to distribute the same fixed projection leaves. The candidate's graph pre+norm/post+pre+norm medians were 17.38/21.56 µs at M128, 19.29/27.57 µs at M389, 18.97/29.26 µs at M512 and 37.58/69.87 µs at M1536. The preceding `09558af7` M128 implementation measured 17.07/21.02 µs on the same B200. Independent native and release controls for each larger size are required to quantify a production speedup. [mHC row, update and graph samples](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
+
+Packing independent FP32 output columns into the same arithmetic instruction in the dense down-projection fold preserved every checked word of the original eight-leaf program. On one B200 the original, candidate and stock vLLM graph medians were 93.62, 77.97 and 70.01 µs at M1024, and 340.13, 295.56 and 263.55 µs at M4096. Those two candidate-to-native ratios are 1.114× and 1.121×. The check covers 12,582,912 and 50,331,648 words respectively across three inputs and weight refresh. Both measurements use full TP1 weight geometry. [Dense FC2 candidate receipts](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
+At M128, packing the independent mHC merge channels into FP32 pairs gave 16.88, 19.97 and 5.24 µs for the pre+norm, post+pre+norm and post boundaries. Native took 10.73, 14.89 and 4.48 µs on the same B200. The candidate still exceeds 1.10× on each boundary. Fifty physical CUDA tests include both residual recipes and checked 262,144 merge output words against the original scalar implementation over all finite BF16 input bit patterns. [mHC timings and arithmetic checks](glm53-flash-bf16-kernel-cost-extra.jsonl)
