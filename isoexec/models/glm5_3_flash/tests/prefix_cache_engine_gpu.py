@@ -47,7 +47,7 @@ def micro():
     print(f"GPU PAGE SMOKE PASS: KDA record and convolution window, {width} bytes; replays dynamic page transfer")
 
 
-def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16):
+def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -109,6 +109,17 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16):
             scheduler_frames.append(list(output.num_scheduled_tokens.values()))
             return output
         Scheduler.schedule = traced_schedule
+
+    kda_calls = []
+    if kda_mode:
+        from isoexec.ops.kda.glm_sm100 import ops as kda_ops
+        def trace_kda(name, fn):
+            def run_step(q, *args, **kwargs):
+                kda_calls.append((name, q.shape[0], torch.cuda.is_current_stream_capturing()))
+                return fn(q, *args, **kwargs)
+            return run_step
+        kda_ops.decode_step = trace_kda("explicit", kda_ops.decode_step)
+        kda_ops.decode_step_fused = trace_kda("fused", kda_ops.decode_step_fused)
 
     checkpoint = checkpoint or os.environ["ISOEXEC_GLM53_SLICE"]
     raw = json.loads(Path(checkpoint, "config.json").read_text())
@@ -194,13 +205,16 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16):
         assert llm.reset_prefix_cache()
         # Long enough for the token-budgeted prefills to admit the full 64-request decode batch.
         gsm_params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=1)
+        from time import perf_counter
+        begun = perf_counter()
         gsm, gsm_hits = generate(math_prompts, gsm_params)
+        elapsed = perf_counter() - begun
         gframes = scheduler_frames[start_frame:]
         assert max(map(len, gframes)) >= min(32, requests), gframes
         print("GLM_GSM8K", json.dumps(dict(requests=len(gsm), generated=sum(len(ids) for ids, _ in gsm),
               input_sha256=hashlib.sha256(Path(gsm_inputs).read_bytes()).hexdigest(),
               output_sha256=hashlib.sha256(json.dumps(gsm).encode()).hexdigest(),
-              max_scheduled_requests=max(map(len, gframes)), cached=gsm_hits)), flush=True)
+              max_scheduled_requests=max(map(len, gframes)), cached=gsm_hits, seconds=elapsed)), flush=True)
     if member_mode:
         seen = {name for name, *_ in member_calls}
         assert seen == {member_mode}, (seen, member_mode, member_calls)
@@ -209,6 +223,11 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16):
               capture=sum(cap for *_,cap in member_calls),
               page_tables=sorted({w for _,_,w,_ in member_calls}),
               max_rows=max(n for _,n,_,_ in member_calls))), flush=True)
+    if kda_mode:
+        assert {mode for mode, _, _ in kda_calls} == {kda_mode}, kda_calls
+        assert any(cap for _, _, cap in kda_calls), kda_calls
+        print("GLM_KDA_DECODE", json.dumps(dict(mode=kda_mode, calls=len(kda_calls),
+              captures=sum(cap for _,_,cap in kda_calls), rows=sorted({n for _,n,_ in kda_calls}))), flush=True)
     capture_hook.remove()
     kernel_counts = [kernels_by_capture[key] for key in real_replays[start:]]
     print("GLM_PIECEWISE_KERNEL_NODES", kernel_counts, flush=True)

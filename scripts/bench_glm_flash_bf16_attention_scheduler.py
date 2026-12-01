@@ -10,6 +10,7 @@ if __name__ == "__main__":
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--expect", required=True, choices=("causal", "scored"))
     p.add_argument("--gsm-inputs", type=Path)
+    p.add_argument("--expect-kda", choices=("explicit", "fused"))
     p.add_argument("--requests", type=int, default=16)
     args = p.parse_args()
     if args.requests < 2 or args.requests > 64:
@@ -20,4 +21,5 @@ if __name__ == "__main__":
     spec = importlib.util.spec_from_file_location("prefix_cache_engine_gpu", test)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.run(checkpoint=str(args.checkpoint), member_mode=args.expect, gsm_inputs=args.gsm_inputs, requests=args.requests)
+    module.run(checkpoint=str(args.checkpoint), member_mode=args.expect, gsm_inputs=args.gsm_inputs,
+               requests=args.requests, kda_mode=args.expect_kda)
