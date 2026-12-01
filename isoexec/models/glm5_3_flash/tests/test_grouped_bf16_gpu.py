@@ -248,3 +248,34 @@ def test_default_serving_dispatch(full_bank, monkeypatch):
     finally:
         w.experts[-1].down.master = original
         call(iso.refresh, [w])
+
+
+@torch.inference_mode()
+def test_shared_rows_extreme_finite():
+    from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, fold_returned_roots, swiglu_parts
+
+    # Adjacent BF16 bit patterns around signed zero, the normal boundary, clamp points and saturation.
+    # Int32 -> int16 deliberately preserves all 16 raw bits, including the sign of zero.
+    words = (0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080,
+             0x411f, 0x4120, 0x4121, 0xc11f, 0xc120, 0xc121, 0xc2b0, 0xc2c8)
+    edge = torch.tensor(words, device="cuda", dtype=torch.int32).short().view(torch.bfloat16)
+    gate = edge.repeat_interleave(edge.numel())[None]
+    up = edge.repeat(edge.numel())[None]
+    for dtype in (torch.bfloat16, torch.float32):
+        g, u = gate.to(dtype), up.to(dtype)
+        got = call(swiglu_parts, g, u)
+        want = call(seams.Bf16MasterProjections._swiglu, g, u).bfloat16()
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+        roots = torch.stack([edge.roll(i) for i in range(9)]).to(dtype)
+        weights = torch.tensor([[1., -1., 0.25, 0., -0., 2.**-130, -2.**-129, 0.5]],
+                               dtype=torch.float32, device="cuda")
+        slots = torch.arange(9, device="cuda", dtype=torch.int32)[None]
+        folded = call(fold_expert_roots, roots, slots, weights, edge.numel())
+        expected = torch.zeros_like(roots[:1], dtype=torch.float32)
+        for slot in range(8):
+            expected = expected + roots[slot].float() * weights[:, slot:slot+1]
+        expected = (expected + roots[8].float()).bfloat16()
+        assert torch.equal(folded.view(torch.int16), expected.view(torch.int16))
+        home = call(fold_returned_roots, roots[:8].float()[None], weights, roots[8:].bfloat16())
+        assert torch.equal(home.view(torch.int16), expected.view(torch.int16))
