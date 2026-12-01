@@ -277,6 +277,15 @@ done
 ```
 
 
+### Direct stock O GEMM on the released TP4 and TP8 weights
+
+Each cell below times the original and on-chip IsoExec evaluators and vLLM's native GEMM within a single process in serving inference mode. The native binding is `default_unquantized_gemm`, which calls `torch.nn.functional.linear`. Both IsoExec arms return the prescribed rank-local FP32 subtree. Native returns BF16 and applies its own reduction schedule. For each implementation the benchmark captured the official layer-0 projection, replayed two changed activation images, updated and restored the checkpoint weights behind the captured address, then measured the CUDA graphs in rotating order. The measurements give microseconds for original IsoExec / on-chip IsoExec / native. [Raw graph intervals, FP32 tree and live weight-refresh checks](glm53-flash-bf16-attention-native.jsonl)
+
+| Projected rows | TP4 H16 | TP8 H8 |
+| ---: | ---: | ---: |
+| 64 | 10.37 / 8.32 / 6.40 | 10.37 / 6.40 / 6.24 |
+| 4096 | 122.88 / 56.32 / 48.13 | 94.72 / 31.24 / 27.14 |
+
 With the full official layer-0 weight at 64 rows, the independent control computed all eight FP32 leaves. It verified all 524,288 rank-local FP32 outputs at TP2, 1,048,576 at TP4 and 2,097,152 at TP8. Reassembling ranks in logical order reproduced all 262,144 BF16 full-root outputs at each degree. The test negated a 128-column slice of the loaded O weight, refreshed the shard at the held CUDA-graph address, verified the changed image, restored the weight and checked all original bits again. vLLM's locally BF16 `default_unquantized_gemm` reached relative L2 errors 0.000288 and 0.000253 against the scheduled output with two independent changed inputs. Seven CUDA regression checks cover the dispatch thresholds, tree and training backward. [Raw controls](glm53-flash-bf16-attention-native.jsonl)
 
 Using the shipping crossover in the full rank-local KDA layer under `torch.no_grad()`, eight 512-token prefills gave the following sums of active CUDA kernel durations. This harness disabled gradients. The vendored GEMM additionally enables early weight reads under the production engine’s `torch.inference_mode()`. The baseline and candidate used identical actual layer-0 weights and seeded inputs. Each paired stock run called vLLM's real FlashKDA backend and CUDA RMSNorm. H16 ran on physical GPU 5 for both variants and H8 on GPU 3. All four CUPTI comparisons were uncontended. Each arm ends at the local O projection, with the IsoExec root in FP32 and the stock local output in BF16. [Layer profiles and checks](glm53-flash-bf16-attention-native.jsonl)
