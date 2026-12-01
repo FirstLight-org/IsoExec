@@ -77,6 +77,14 @@ Layer 3 uses the official BF16 weights, all 288 routed experts, top-8 and the sh
 
 The candidate at commit `15f6ec8c` binds the shared BF16 MegaMoE implementation in ordinary engine preparation. It keeps separate FP32 gate/up reduction roots and applies route scores after the down projection, following the GLM schedule. In a separate four-layer engine test it ran 68 times and participated in seven captures. The 64 GSM8K requests generated 2,048 tokens with the same token-and-FP32-logprob digest as the previously qualified engine. Cold and warm prefix-cache replay agreed with the trainer oracle. The single-row latency remains above the 1.10× target. [Per-round timings, expert loads and both schedule checks](glm53-flash-bf16-persistent-moe.jsonl)
 
+Two B200s on one host processed the same released layer with 144 routed experts per rank. IsoExec returned each expert's uncompressed FP32 partial across NVLink before the final weighting and policy-ordered combine. Each row below passed nine paired rounds and both changing-input schedule checks.
+
+| Input rows | Execution | IsoExec µs | Native µs | Ratio of medians | Paired range |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 128 | Decode-shaped graph | 917.96 | 870.73 | 1.0542× | 1.048–1.056× |
+| 1,024 | Prefill graph | 1,216.23 | 1,147.44 | 1.0600× | 1.059–1.067× |
+| 1,024 | Prefill eager | 1,251.66 | 1,274.81 | 0.9818× | 0.829–1.001× |
+
 ## Four-GPU inference before training
 
 For production SkyRL request semantics and client-side timing, use the four-card HTTP serving control with independent samples, the real SkyRL client and per-token logprob receipts. [Four-B200 SkyRL serving control](glm53-flash-bf16-skyrl-serving.md)
