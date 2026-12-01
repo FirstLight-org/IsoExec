@@ -173,3 +173,33 @@ def test_gather_keys_matches_every_bf16_bit(rows, slots, width, offset):
     expected = keys.index_select(0, lists.clamp_min(0).reshape(-1)).view(rows, slots, width)
     actual = extension("bwd").gather_keys(keys, lists)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_gather_keys_keeps_general_index_select_inputs():
+    from isoexec.ops.attention.sparse_sm100._extension import extension
+
+    gather = extension("bwd").gather_keys
+    keys = torch.arange(128, device="cuda").to(torch.bfloat16).view(8, 16)
+    # int64 and a pitched slot axis still take the original ATen index path.
+    ids = torch.tensor([[0, -2, 5, 5], [3, 2, -9, 7]], dtype=torch.int64, device="cuda").T
+    expected = keys.index_select(0, ids.clamp_min(0).reshape(-1)).view(4, 2, 16)
+    assert torch.equal(gather(keys, ids), expected)
+    assert torch.equal(gather(keys[:, ::2], ids.int()), expected[:, :, ::2])
+    # Zero feature storage allows a real >INT_MAX row count without allocating the key table.
+    wide = torch.empty((2**31 + 2, 0), device="cuda", dtype=torch.bfloat16)
+    result = gather(wide, torch.tensor([[2**31 + 1]], device="cuda", dtype=torch.int64))
+    assert result.shape == (1, 1, 0)
+    assert gather(wide, ids.int()).shape == (4, 2, 0)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two explicitly allocated CUDA devices")
+def test_gather_keys_guards_and_restores_current_cuda_device():
+    from isoexec.ops.attention.sparse_sm100._extension import extension
+
+    gather = extension("bwd").gather_keys
+    with torch.cuda.device(0):
+        keys = torch.arange(64, device="cuda:1").to(torch.bfloat16).view(4, 16)
+        ids = torch.tensor([[3, -1, 2]], device="cuda:1", dtype=torch.int32)
+        expected = keys.index_select(0, ids.clamp_min(0).flatten()).view(1, 3, 16)
+        assert torch.equal(gather(keys, ids), expected)
+        assert torch.cuda.current_device() == 0

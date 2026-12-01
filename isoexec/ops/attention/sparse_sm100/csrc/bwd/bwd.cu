@@ -15,6 +15,8 @@
 //             are ascending, pads trailing).  No atomics.
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <limits>
 #include <cuda_bf16.h>
 #include <algorithm>
 #include <c10/cuda/CUDAFunctions.h>
@@ -49,14 +51,29 @@ __global__ void gather_keys_kernel(const uint4 *__restrict__ keys, const int *__
     }
 }
 
+// The packed address uses int64_t. Each CUDA scalar and the rounded slot grid must fit int.
+constexpr bool gather_grid_fits(int64_t queries, int64_t slots, int64_t features, int64_t keys) {
+    constexpr auto limit = std::numeric_limits<int>::max();
+    return queries <= 65535 && slots <= limit - (GATHER_SLOTS - 1) && features <= limit && keys <= limit;
+}
+static_assert(gather_grid_fits(65535, 2147483616LL, 512, 2147483647LL));
+static_assert(!gather_grid_fits(65536, 1, 512, 1) && !gather_grid_fits(1, 2147483617LL, 512, 1));
+static_assert(!gather_grid_fits(1, 1, 2147483648LL, 1) && !gather_grid_fits(1, 1, 512, 2147483648LL));
+
 torch::Tensor gather_keys(const torch::Tensor &keys, const torch::Tensor &lists) {
-    TORCH_CHECK(keys.dim() == 2 && keys.is_cuda() && keys.is_contiguous() &&
-                keys.scalar_type() == torch::kBFloat16 && keys.size(1) % 8 == 0);
-    TORCH_CHECK(lists.dim() == 2 && lists.device() == keys.device() && lists.scalar_type() == torch::kInt &&
-                lists.stride(1) == 1 && lists.size(0) <= 65535);
-    const int C = lists.size(0), K = lists.size(1), D = keys.size(1);
-    if (reinterpret_cast<uintptr_t>(keys.data_ptr()) % alignof(uint4) != 0)
+    TORCH_CHECK(keys.dim() == 2 && keys.is_cuda(), "keys must be a two-dimensional CUDA tensor");
+    TORCH_CHECK(lists.dim() == 2 && lists.device() == keys.device(),
+                "lists must be a two-dimensional tensor on the same device as keys");
+    TORCH_CHECK(lists.scalar_type() == torch::kInt || lists.scalar_type() == torch::kLong,
+                "lists must contain int32 or int64 key indices");
+    const c10::cuda::CUDAGuard guard(keys.device());
+    const int64_t C = lists.size(0), K = lists.size(1), D = keys.size(1);
+    if (keys.scalar_type() != torch::kBFloat16 || lists.scalar_type() != torch::kInt ||
+        !keys.is_contiguous() || lists.stride(1) != 1 || D % 8 != 0 ||
+        !gather_grid_fits(C, K, D, keys.size(0)) ||
+        reinterpret_cast<uintptr_t>(keys.data_ptr()) % alignof(uint4) != 0) {
         return keys.index_select(0, lists.clamp_min(0).reshape({-1})).view({C, K, D});
+    }
     auto out = torch::empty({C, K, D}, keys.options());
     if (out.numel() == 0) return out;
     dim3 grid((K + GATHER_SLOTS - 1) / GATHER_SLOTS, C);
