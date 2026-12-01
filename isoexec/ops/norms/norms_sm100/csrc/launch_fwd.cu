@@ -4,6 +4,7 @@
 #include "launch.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <cstdlib>
 
 namespace norms_sm100 {
 namespace {
@@ -102,6 +103,10 @@ struct DualRow {
 
 template<bool SAVE, bool SHORT>
 __global__ void dual_rms_kernel(DualRow left, DualRow right, int left_blocks, int64_t rows, float eps) {
+  // A dependent launch may overlap only its prologue. Both activations and
+  // both mutable weights are always read after the predecessor publishes them.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   const bool first = blockIdx.x < left_blocks;
   const auto &a = first ? left : right;
   const int64_t block = first ? blockIdx.x : blockIdx.x - left_blocks;
@@ -122,7 +127,11 @@ void launch_dual_rms(const at::Tensor (&x)[2], const at::Tensor (&w)[2], const a
                      const at::Tensor (&unit)[2], const at::Tensor (&rstd)[2], double eps, bool save) {
   const int64_t rows = x[0].size(0);
   const Lanes l[2] = {fwd_lanes_active(x[0].size(1)), fwd_lanes_active(x[1].size(1))};
-  const int threads = std::max(fwd_threads(l[0], rows), fwd_threads(l[1], rows));
+  int threads = std::max(fwd_threads(l[0], rows), fwd_threads(l[1], rows));
+  const int minimum = std::max(32, std::max(l[0].L, l[1].L));
+  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  auto tiles = [&](int side) { return (rows * l[side].L + threads - 1) / threads; };
+  while (threads > minimum && tiles(0) + tiles(1) < sms) threads /= 2;
   TORCH_CHECK(threads <= 512, "dual RMS block exceeds the wide-fold storage");
   DualRow d[2];
   int blocks[2];
@@ -146,9 +155,19 @@ void launch_dual_rms(const at::Tensor (&x)[2], const at::Tensor (&w)[2], const a
   // Each visit retains eight inputs and can prefetch eight scale values. Keep
   // the long-chain variants' register and instruction footprint off short pairs.
   const bool short_chains = std::max(l[0].K, l[1].K) <= 4 && std::max(l[0].L, l[1].L) <= 128;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(grid);
+  cfg.blockDim = dim3(threads);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr = {};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  const char *setting = std::getenv("ISOEXEC_SMALL_PDL");
+  cfg.attrs = &attr;
+  cfg.numAttrs = !(setting && setting[0] == '0');
   auto launch = [&](auto saved, auto compact) {
-    dual_rms_kernel<decltype(saved)::value, decltype(compact)::value><<<grid,threads,0,stream>>>(
-        d[0], d[1], blocks[0], rows, float(eps));
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, dual_rms_kernel<decltype(saved)::value, decltype(compact)::value>,
+                                      d[0], d[1], blocks[0], rows, float(eps)));
   };
   if (short_chains) {
     if (save) launch(std::true_type{}, std::true_type{});
