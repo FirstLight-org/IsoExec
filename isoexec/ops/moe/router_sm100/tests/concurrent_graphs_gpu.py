@@ -49,7 +49,19 @@ def main():
         cases.append((torch.cuda.Stream(), graph, x, ids, scores, fixtures,
                       torch.zeros((), device=device, dtype=torch.int32)))
     torch.cuda.synchronize()
+    def start_together():
+        # Hold the GPU start until both graph launches have reached their streams.
+        # A single small sleeping block delays only the diagnostic event. Without
+        # it, profiler/Python launch overhead can exceed the entire router graph.
+        ready = torch.cuda.Event()
+        torch.cuda._sleep(5_000_000)
+        ready.record()
+        for caller, *_ in cases:
+            caller.wait_event(ready)
+        return ready
+
     rounds = 2 if args.smoke else 64
+    ready = None if args.smoke else start_together()
     for turn in range(rounds):
         for i, (caller, graph, x, ids, scores, fixtures, errors) in enumerate(cases):
             image, want_ids, want_scores = fixtures[(turn + i) % len(fixtures)]
@@ -68,6 +80,7 @@ def main():
         from torch.profiler import ProfilerActivity, profile
 
         with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            ready = start_together()
             for caller, graph, *_ in cases:
                 with torch.cuda.stream(caller):
                     graph.replay()
@@ -81,6 +94,8 @@ def main():
                     overlap.append(min(e1, e2) - max(b1, b2))
         print(json.dumps(dict(kind="megagate_physical_overlap", kernel_intervals_us=spans,
                               cross_stream_overlaps_us=overlap)), flush=True)
+        if os.getenv("CUDA_DEVICE_MAX_CONNECTIONS") == "8":
+            assert overlap, "the two complete router grids must overlap in this qualification"
     print(json.dumps(dict(kind="megagate_concurrent_replay", exact_route_id_and_weight_words=2 * rounds * 16,
                           distinct_graphs=2, captured_stream=capture.cuda_stream, repeats_per_graph=repeats,
                           replay_streams=[case[0].cuda_stream for case in cases], rounds=rounds,
