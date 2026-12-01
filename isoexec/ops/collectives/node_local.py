@@ -204,6 +204,6 @@ def require_symmetric_peers(group, mechanism: str) -> None:
                               f"({verdict.reason}: {verdict.detail}); use its NCCL realization for this group")
 
 
-__all__ = ["NodeLocalityError", "PeerAdmission", "SymmetricPeersError", "classify_peers", "device_identity",
+__all__ = ["NodeLocalityError", "PeerAdmission", "SymmetricPeersError", "classify_peers", "device_identity", "group_agrees",
            "group_hosts", "host_identity", "one_host", "peer_row", "require_one_host", "require_symmetric_peers",
            "symmetric_admission"]

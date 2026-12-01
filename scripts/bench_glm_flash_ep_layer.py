@@ -406,7 +406,7 @@ def run(args, cfg, device):
                                      (native_out.view(torch.int16) != native_ref.view(torch.int16)).sum(),
                                      (~torch.isfinite(iso_out) | ~torch.isfinite(native_out)).sum()))
                 dist.all_reduce(error, op=dist.ReduceOp.MAX)
-                if error[0].item() or error[2].item() or (persistent is not None and error[1].item()):
+                if error[0].item() or error[2].item() or (args.post_down_mega and error[1].item()):
                     raise RuntimeError(f"schedule or finiteness check failed: {error.tolist()}")
                 rel = (iso_out.float() - native_out.float()).norm() / native_out.float().norm().clamp_min(1e-20)
                 dist.all_reduce(rel, op=dist.ReduceOp.MAX)
@@ -430,7 +430,7 @@ def run(args, cfg, device):
                         multi_host = len({r["host"] for r in ranks}) > 1
                         transport = ("nccl_ragged_return" if not bf16 and phase == "prefill" and multi_host else
                                      "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home")
-                if persistent is not None and ep.size > 1:
+                if args.post_down_mega and ep.size > 1:
                     transport = "symmetric_fp32_expert_roots"
                 graph_transport = transport
                 if transport == "nccl_ragged_return":
