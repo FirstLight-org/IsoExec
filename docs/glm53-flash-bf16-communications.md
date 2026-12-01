@@ -68,3 +68,17 @@ Two B200 ranks exercised the GLM post-down MegaMoE implementation over NVLink. T
 ## Four physical B200s on one host
 
 The engine MoE test completed on device indices 0, 1, 2 and 3 with TP4/EP4. All four ranks passed the 288-expert H4096 released-geometry eager smoke at engine capacity 4,096. A second 64-expert H512 fixture checked eager output, CUDA graph row counts 1/7/128 and updates of two weight storages on each rank. The fixtures use reproducible operands. A native distributed timing pair and cross-host traffic still require separate measurements. [Rank receipts, source commit and log hashes](glm53-flash-bf16-persistent-moe.jsonl)
+
+## Adjacent FP32 subtree merge on two B200s
+
+One FP32 node per TP rank reaches the merge. On supported peer groups the existing Lamport kernel evaluates the rank-ordered adjacent binary tree and rounds the root once to BF16. The fallback sends FP32 nodes by NCCL into one rank-major allocation and runs the same tree. Each sample synchronizes and takes the maximum wall time across ranks. The median uses nine rounds per provider.
+
+| Rows at H4096 | IsoExec (µs) | NCCL SUM then BF16 (µs) | Ratio |
+| ---: | ---: | ---: | ---: |
+| 1 | 42.39 | 49.77 | 0.852× |
+| 37 | 45.95 | 47.77 | 0.962× |
+| 95 | 43.34 | 47.88 | 0.905× |
+| 128 | 42.88 | 49.65 | 0.863× |
+| 259 | 46.95 | 67.34 | 0.697× |
+
+A separate two-rank test checked the frozen CUDA tree on six row counts, three graph replays with changed operands, the lifetime of a prior result and the FP32 adjoint. A 257-column case exercised the gather fallback. Four-process Gloo tests exercise a cancellation-sensitive four-rank tree. Physical TP4/TP8 timing remains open. [Per-rank UUIDs and rounds](glm53-flash-bf16-comm-nccl-tp2.jsonl)

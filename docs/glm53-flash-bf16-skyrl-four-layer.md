@@ -50,3 +50,7 @@ To compare two checkouts with an existing four-layer serving receipt, run the fo
 python scripts/check_glm_flash_sparse_training_replay.py --serving "$SERVING_DIR" \
   --inputs "$PROMPT_MANIFEST" "$BASELINE_CHECKOUT" "$CANDIDATE_CHECKOUT"
 ```
+
+## Directly allocated BF16 expert projections
+
+The official four-layer serving run at `c5fe3e83` allocated the named expert gate/up and down weights as contiguous bank slices before checkpoint loading. Thirteen real SkyRL generate requests completed, including warmup, two BS4 rounds, reset and BS1. Independent four-layer teacher recomputation matched all 44 returned FP32 scores, maximum absolute error 0 nats, SHA-256 `106d22b585253b58dc269449b10b4ff8489d1abcec76bb33916525269fcc7c62`. These are composition and numerical checks. The 45-layer four-GPU throughput comparison is pending.

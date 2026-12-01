@@ -1,18 +1,18 @@
 # BF16 GLM kernel costs outside MoE and KDA
 
-At the TP4-equivalent head geometry (H16), the qualified causal sparse backward takes **131.10 µs more than native per site at T1536**. Its signed contribution at 11 identical sites is +1.44 ms per backward. At T512 the ordered key-owner path saves 303.94 µs per site (−3.34 ms for 11). These measurements exercise the rank-local sparse operator on one B200. Full distributed TP4 training remains unmeasured. For serving, the non-MoE/non-KDA operator with the largest established recurring excess is mHC at approximately +0.616 ms over 45 layers at M128. The matched TP4 dense FFN still lacks a matched production measurement. Buckets, sequence packing, graph dispatch and recomputation determine how many calls at each size occur per optimizer step. [Matched scope, signed costs and counts](glm53-flash-bf16-kernel-cost.csv)
+At local H16 the current sparse attention backward took 3150.24 µs versus native 3502.85 µs at T1536 and 1090.91 versus 1361.06 µs at T512. Across 11 identical sites those differences correspond to savings of 3.88 and 2.97 ms, respectively. These are rank-local costs on one B200. Full distributed TP4 training remains unmeasured. For serving, the non-MoE/non-KDA operator with the largest established recurring excess is mHC at approximately +0.616 ms over 45 layers at M128. The matched TP4 dense FFN still lacks a matched production measurement. Buckets, sequence packing, graph dispatch and recomputation determine how many calls at each size occur per optimizer step. [Matched scope, signed costs and counts](glm53-flash-bf16-kernel-cost.csv)
 
 ## Training
 
 | Isolated boundary | Geometry | Native / IsoExec µs | Excess per call µs | Occurrences | Site count × excess µs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Causal absorbed sparse attention, backward | H16, one 1,536-token sequence | 3,596.93 / 3,728.03 | +131.10 | 11 | +1,442.15 |
-| Final four-stream mean, backward | M128, TP1 | 140.08 / 316.18 | +176.10 | 1 | +176.10 |
-| Final four-stream mean, backward | M512, TP1 | 136.82 / 290.93 | +154.12 | 1 | +154.12 |
+| Causal absorbed sparse attention, backward | H16, one 1,536-token sequence | 3,502.85 / 3,150.24 | −352.61 | 11 | −3,878.71 |
+| Final four-stream mean, backward | M128, TP1 | 82.71 / 65.77 | −16.94 | 1 | −16.94 |
+| Final four-stream mean, backward, historical cross-device pair | M512, TP1 | 136.82 / 290.93 | +154.12 | 1 | +154.12 |
 | Final RMSNorm, backward | M512, TP1 | 294.53 / 413.31 | +118.78 | 1 | +118.78 |
 | LM head, backward | M1536, TP1 | 2,923.77 / 2,973.61 | +49.84 | 1 | +49.84 |
 | LM head, backward | M512, TP1 | 1,302.43 / 1,323.73 | +21.30 | 1 | +21.30 |
-| Ordered absorbed sparse attention, backward | H16, one 512-token sequence | 1,460.54 / 1,156.61 | −303.94 | 11 | −3,343.30 |
+| Ordered absorbed sparse attention, backward | H16, one 512-token sequence | 1,361.06 / 1,090.91 | −270.15 | 11 | −2,971.65 |
 
 **Historical baseline.** The earlier T512 sparse backward took 3,116.48 versus 1,421.22 µs (+18.65 ms for 11 sites). The sparse forward at the same H16/B1/T512 shape took 1,679.62 µs native and 212.61 µs IsoExec. Adding the two separately measured forward/backward medians gives approximately **+2.51 ms across 11 blocks**. The backward measurement retained the graph and covered query absorption, absorbed attention and value-up, with fixed selected members. The stock reference was the pinned Megatron absorbed path. The selector's forward is a separate measurement. [Attention measurements](glm53-flash-bf16-attention-native.jsonl)
 
@@ -24,7 +24,7 @@ Bounding the same ordered adjoint by each query chunk's causal range brought T15
 
 Five B200 tests checked every output, dQ, dlatent and dW word against the fixed-width adjoint with identical inputs. The tensors contained 129,837,568 elements across BF16 H8/H16/H32/H64 and FP8 H8 cases, with one- and two-sequence batches and seven leading and three trailing padding positions per sequence. A subsequent six-case frozen suite at `30fbf5d5` added T2113/H8, crossing the 2,048-slot capacity, and compared 141,671,424 elements in total. This total includes the first five cases. The T1536 numerical comparison to the native derivative is a separate tolerance-based check. [Input grid, element counts and physical test receipts](glm53-flash-bf16-kernel-cost-extra.jsonl)
 
-The shared trainer measurements are synchronized eager medians. The two M128/M512 mean measurements used different physical cards for the two providers. At M1536 the same mean backward was 49.57 µs faster on IsoExec. A same-card repeat is needed before optimizing this pointwise adjoint. At M512 the measured final RMS forward saved 147.01 µs, exceeding its 118.78 µs backward deficit. Its one-site result does not establish a cost for the 90 intermediate decoder norms bundled with mHC. TP1 LM forward at M1536 saved 71.88 µs. At the same size embedding backward saved 1,218.49 µs and the full-row sampled logprob backward saved 1,080.41 µs. The eight-token TP1 and TP2 smoke samples have only one round. [Shared trainer samples](glm53-flash-bf16-trainer-ops.jsonl)
+The shared trainer measurements are synchronized eager medians. The two M128/M512 mean measurements used different physical cards for the two providers. At M1536 the same mean backward was 49.57 µs faster on IsoExec. The same-device study below supersedes the M128 comparison and spans eight token counts. At M512 the measured final RMS forward saved 147.01 µs, exceeding its 118.78 µs backward deficit. Its one-site result does not establish a cost for the 90 intermediate decoder norms bundled with mHC. TP1 LM forward at M1536 saved 71.88 µs. At the same size embedding backward saved 1,218.49 µs and the full-row sampled logprob backward saved 1,080.41 µs. The eight-token TP1 and TP2 smoke samples have only one round. [Shared trainer samples](glm53-flash-bf16-trainer-ops.jsonl)
 
 A released layer-0 dense training smoke at M4 on the same B200 exercised H4096, I12288 and the pre-MLP RMS. It called the pinned SkyRL 45-layer block factory's fused TE norm+column-linear and row-linear, and the hosted IsoExec BF16 `mlp` with its declared down-projection tree. The stock and IsoExec outputs and dX/dGate/dUp/dDown/dNorm passed the sampled independent FP32-compute oracle, with largest relative L2 errors 0.00716 and 0.00493, respectively. Repeated IsoExec forward and the entire adjoint were bitwise equal across 151,031,808 BF16 elements. The one-sample native forward/backward took 547.92/981.46 µs, and IsoExec took 506.08/1,187.51 µs. These TP1 qualification samples exclude gradient accumulation, clipping, optimizer and publication. [Physical dense training receipts](glm53-flash-bf16-kernel-cost-extra.jsonl)
 
@@ -92,3 +92,18 @@ The geometry candidate compiled for SM100a with CUDA 13.2. Its independent norm 
 A separate 256-term shared-memory pipeline (`1b28bdf5`) measured 16.95 and 20.96 µs at M128 and passed its 15 GPU tests. It uses the warp `mma.sync.m16n8k16` leaf; the release declaration specifies `bf16_tcgen05_k16`. Finite comparisons on the tested inputs cannot establish those hardware instructions' equivalence for all operands. This experiment is excluded from release selection. Another candidate (`3f44e386`) stored the already-rounded BF16 collapse in register pairs while retaining FP32 sums. The SM100a compiler produced the same register allocations at H4096/H5120 (60/74 per thread), zero local bytes, and the same 1,696 instructions in the H4096/G4 tail. It did not reduce register pressure and was removed from the device queue. [Declared split program](glm53-flash-bf16-mhc-policy.md)
 
 For the training comparison, the four-host run must record packed token counts and actual forward, backward and recomputation counts per optimizer step. The local results omit the physical TP4/EP32 transport and its overlap, actor versus old-logprob passes, optimizer I/O, norm clipping, weight publication, refresh and the next generation wave. No measured per-step scalar can be derived by multiplying the microbatch estimates by the configured train batch size. [Communication coverage](glm53-flash-bf16-communications.md) and [optimizer byte estimates](glm53-flash-bf16-training-capacity.md)
+
+## Final four-stream mean on a single B200
+
+The kernel tiles hidden vectors across each row. Its four inputs follow stream order 0 through 3 in FP32, then divide by four and round to BF16. The adjoint broadcasts the rounded cotangent divided by four. Every scheduled output and gradient matched the ordered reference bitwise. The same process timed graph replay against vLLM `hc_contract` and eager retained backward against Megatron `output_contract`. Each median uses nine idle-device intervals of 32 replays, alternating which provider runs first. Eager intervals include host launch gaps and show more spread than graph timings. [Per-round times and device identity](glm53-flash-bf16-kernel-cost-extra.jsonl)
+
+| M | Serving IsoExec / stock vLLM (µs) | Ratio | Backward IsoExec / stock Megatron (µs) | Ratio |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.78 / 4.15 | 0.670× | 51.98 / 57.31 | 0.907× |
+| 8 | 4.55 / 4.36 | 1.044× | 57.38 / 74.94 | 0.766× |
+| 37 | 5.35 / 5.63 | 0.951× | 63.45 / 76.74 | 0.827× |
+| 95 | 5.60 / 5.17 | 1.084× | 64.65 / 81.98 | 0.789× |
+| 128 | 6.01 / 5.73 | 1.050× | 65.77 / 82.71 | 0.795× |
+| 259 | 5.84 / 6.42 | 0.910× | 59.15 / 115.37 | 0.513× |
+| 641 | 6.26 / 12.39 | 0.505× | 182.23 / 182.88 | 0.996× |
+| 1536 | 10.39 / 24.71 | 0.421× | 61.39 / 69.30 | 0.886× |
