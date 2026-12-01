@@ -308,6 +308,15 @@ done
 "$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$inputs" --requests 64 --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --expect-kda-roots
 ```
 
+Starting from the 128 unique GSM8K prompts in the at-scale concurrency check, the original and shipping branches each generated 4096 tokens. Both reached 128 simultaneous requests. The input cache was cold and each GSM wave used a 1024-token batching budget, with separate 1091-token priming to force chunked prefill across a scheduler step. With the shipping threshold, 75 of 339 O calls selected on-chip evaluation at 256–1024 rows. All 24 captured projections were below the TP1 crossover. Cold, warmed prefix reuse, prefix reset and the trainer oracle passed in both arms. Both produced the same combined token and FP32-logprob hash `99efe8f3c26c7fbfc2349518467d231c11fb88dabdb639b9351f76a0c91b485c`. These single-wave diagnostic processes also ran different root counters; their raw elapsed times (3.103 and 0.595 seconds) should be read as functional test diagnostics. [Both scheduler receipts](glm53-flash-bf16-attention-native.jsonl)
+
+The public SkyRL GSM8K preparation used dataset revision `740312add88f781978c0658806c59bc2815b9866`. The resulting train parquet SHA-256 was `5d9cf2a5d7af534851296c6a480fd2e2bb48c5fbe2481a147f656baf34132c80`. The frozen first 128 unique prompts spanned 51–190 tokens and had input SHA-256 `67f79d8f9ec5ceb9cb665f39d815acf278970afd55a1fb268bef5496e6d79407`. The default 100-prompt artifact retains SHA-256 `616e23ae58e65221691d648e6fc38ae6c066fb2dfd17603beb18dff87725a275`. [Dataset preparation and runtime setup](glm53-flash-bf16-four-node.md)
+
+```bash
+"$PY" examples/bench_glm53_bf16_rollout.py prepare --checkpoint "$BF16_MODEL" --parquet "$DATA_DIR/train.parquet" --output "$RUN_ROOT/gsm128.json" --count 128
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$RUN_ROOT/gsm128.json" --requests 128 --max-batched-tokens 1024 --expect causal --expect-length live --expect-kda fused --expect-kda-prefill packed --expect-kda-roots
+```
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
