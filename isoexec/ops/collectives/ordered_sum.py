@@ -58,6 +58,23 @@ def ordered_sum(tensor, group=None, *, chunk_elements=262144):
         return tensor
     world = dist.get_world_size(group)
     flat = tensor.contiguous().view(-1)
+    # With exactly two contributors the policy's ascending chain has just one FP32 add:
+    # rank 0 is its left operand and rank 1 is its right operand in the peer kernel.
+    if (world == 2 and flat.is_cuda and flat.dtype == torch.float32
+            and flat.numel() and flat.numel() % 8 == 0 and dist.get_backend(group) == "nccl"):
+        from math import gcd
+        from .pik_bootstrap import ensure_pik
+
+        ensure_pik()
+        from pik.owner import lamport_all_reduce
+
+        # Row boundaries only partition independent columns between the two senders.
+        columns = gcd(flat.numel(), 4096)
+        staged = flat.view(1, -1, columns)
+        peers = dist.group.WORLD if group is None else group
+        merged = lamport_all_reduce(staged, peers, flat.dtype)
+        if merged is not None:
+            return merged.view_as(tensor)
     if world > 2 and flat.numel() >= max(world, chunk_elements) and dist.get_backend(group) in ("nccl", "gloo"):
         return _sum_at_owners(flat, group, world, chunk_elements).view_as(tensor)
     result = torch.empty_like(flat)
