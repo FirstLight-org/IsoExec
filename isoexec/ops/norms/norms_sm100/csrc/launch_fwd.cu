@@ -92,7 +92,60 @@ void run_gated(const GatedArgs &a) {
   X(6, 32) X(28, 32) X(3, 64) X(7, 128)
 #define GATED_WIDTHS(X) X(1, 16) X(3, 16) X(2, 32)
 
+struct DualRow {
+  const __nv_bfloat16 *x, *w;
+  __nv_bfloat16 *out, *unit;
+  float *rstd;
+  int64_t stride;
+  int recipe, rows_per_block;
+};
+
+template<bool SAVE>
+__global__ void dual_rms_kernel(DualRow left, DualRow right, int left_blocks, int64_t rows, float eps) {
+  const bool first = blockIdx.x < left_blocks;
+  const auto &a = first ? left : right;
+  const int64_t block = first ? blockIdx.x : blockIdx.x - left_blocks;
+  // Select each width independently within a CTA-uniform branch. The original body
+  // owns each leaf, lane chain, butterfly, precision boundary and final vector store.
+  switch (a.recipe) {
+#define X(K, L) case (L << 16) + K:                                                                  \
+    rms_fwd_body<K,L,3,false,false,SAVE,(K <= 8 ? VAR_PREFETCH : VAR_STREAM),true,SAVE>(               \
+        a.x,a.stride,nullptr,0,a.w,a.unit,a.out,a.rstd,rows,a.rows_per_block,eps,block); return;
+    FWD_WIDTHS(X)
+#undef X
+  }
+}
 } // namespace
+
+void launch_dual_rms(const at::Tensor (&x)[2], const at::Tensor (&w)[2], const at::Tensor (&y)[2],
+                     const at::Tensor (&unit)[2], const at::Tensor (&rstd)[2], double eps, bool save) {
+  const int64_t rows = x[0].size(0);
+  const Lanes l[2] = {fwd_lanes_active(x[0].size(1)), fwd_lanes_active(x[1].size(1))};
+  const int threads = std::max(fwd_threads(l[0], rows), fwd_threads(l[1], rows));
+  TORCH_CHECK(threads <= 512, "dual RMS block exceeds the wide-fold storage");
+  DualRow d[2];
+  int blocks[2];
+  for (int side = 0; side < 2; ++side) {
+    const auto [lanes, visits] = l[side];
+    const int recipe = (lanes << 16) + visits;
+    switch (recipe) {
+#define X(K,L) case (L << 16) + K:
+      FWD_WIDTHS(X)
+#undef X
+      break;
+      default: TORCH_CHECK(false, "dual RMS has no instantiated recipe for width ", x[side].size(1));
+    }
+    const int rpb = threads / lanes;
+    blocks[side] = int((rows + rpb - 1) / rpb);
+    d[side] = {bf16_ptr(x[side]), bf16_ptr(w[side]), bf16_mut(y[side]), save ? bf16_mut(unit[side]) : nullptr,
+               save ? rstd[side].data_ptr<float>() : nullptr, x[side].stride(0), recipe, rpb};
+  }
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int grid = blocks[0] + blocks[1];
+  if (save) dual_rms_kernel<true><<<grid,threads,0,stream>>>(d[0], d[1], blocks[0], rows, float(eps));
+  else dual_rms_kernel<false><<<grid,threads,0,stream>>>(d[0], d[1], blocks[0], rows, float(eps));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 void launch_rms_fwd(const at::Tensor &x, const at::Tensor &r, const at::Tensor &w,
                     const at::Tensor &hout, const at::Tensor &out, const at::Tensor &rstd,

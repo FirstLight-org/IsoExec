@@ -18,17 +18,17 @@ __device__ __forceinline__ void weight8(float *g, const void *w, int k, int L, i
   }
 }
 
-template <int K, int L, int MODE, bool WF, bool RES, bool SAVE, int VAR = 0>
+template <int K, int L, int MODE, bool WF, bool RES, bool SAVE, int VAR = 0, bool MULTI = false, bool UNIT = false>
 __device__ __forceinline__ void
 rms_fwd_body(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
              int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
              __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, int64_t M, int rpb,
-             float eps) {
+             float eps, int64_t block = blockIdx.x) {
   constexpr int C = 8 * K, N = 8 * L * K;
   constexpr bool STREAM = (VAR == VAR_STREAM || VAR == VAR_STREAM_PF || VAR == VAR_STREAM_L2) && !RES;
   constexpr bool PREF = (VAR == VAR_PREFETCH || VAR == VAR_STREAM_PF) && MODE != 0;
   constexpr bool PREL2 = (VAR == VAR_KEEP_L2 || VAR == VAR_STREAM_L2) && MODE != 0;
-  int64_t row = int64_t(blockIdx.x) * rpb + threadIdx.x / L;
+  int64_t row = block * rpb + threadIdx.x / L;
   row = row < M ? row : M - 1; // tail rows of the last block recompute row M-1 (same bits)
   int lane = threadIdx.x % L;
   const __nv_bfloat16 *xr = x + row * sx;
@@ -80,14 +80,17 @@ rms_fwd_body(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
     for (int c = 0; c < C; ++c)
       acc = __fadd_rn(acc, __fmul_rn(v[c], v[c]));
   }
-  acc = lane_fold<L>(acc);
+  if constexpr (MULTI && L > 32)
+    acc = wide_fold<L, true>(acc);
+  else
+    acc = lane_fold<L>(acc);
   float rs = inv_rms(acc, N, eps);
   if constexpr (SAVE)
     store_if(rstd + row, rs, lane == 0);
   __nv_bfloat16 *orow = out + row * N;
 #pragma unroll
   for (int k = 0; k < K; ++k) {
-    float y[8];
+    float y[8], unit[UNIT ? 8 : 1];
     const float *vk = v + (STREAM ? 0 : 8 * k);
     if constexpr (STREAM)
       load8(v, xr, k, L, lane);
@@ -106,11 +109,14 @@ rms_fwd_body(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
       }
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        if constexpr (MODE == 3)
-          y[j] = __fmul_rn(__bfloat162float(__float2bfloat16_rn(__fmul_rn(vk[j], rs))), gk[j]);
-        else
+        if constexpr (MODE == 3) {
+          const float rounded = __bfloat162float(__float2bfloat16_rn(__fmul_rn(vk[j], rs)));
+          if constexpr (UNIT) unit[j] = rounded;
+          y[j] = __fmul_rn(rounded, gk[j]);
+        } else
           y[j] = __fmul_rn(__fmul_rn(vk[j], rs), gk[j]);
     }
+    if constexpr (UNIT) store8(hout + row * N, k, L, lane, unit);
     store8(orow, k, L, lane, y);
   }
 }

@@ -16,6 +16,8 @@ inline __nv_bfloat16 *bf16_mut(const at::Tensor &t) {
 void launch_rms_fwd(const at::Tensor &x, const at::Tensor &r, const at::Tensor &w,
                     const at::Tensor &hout, const at::Tensor &out, const at::Tensor &rstd,
                     double eps, int mode);
+void launch_dual_rms(const at::Tensor (&x)[2], const at::Tensor (&w)[2], const at::Tensor (&y)[2],
+                     const at::Tensor (&unit)[2], const at::Tensor (&rstd)[2], double eps, bool save);
 void launch_gated_fwd(const at::Tensor &x, const at::Tensor &z, const at::Tensor &w,
                       const at::Tensor &out, const at::Tensor &rstd, double eps, int mode);
 
