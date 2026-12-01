@@ -34,7 +34,7 @@ from isoexec.ops.moe.ep_fixed_order import DistComm
 
 
 
-def load_layer(path, layer_index, cfg, ep, device):
+def load_layer(path, layer_index, cfg, ep, device, deployment_path=None):
     from isoexec.models.glm5_3_flash.layers import Checkpoint
 
     checkpoint = Checkpoint(path, device)
@@ -95,14 +95,20 @@ def load_layer(path, layer_index, cfg, ep, device):
     if (native.ep_size, native.tp_size, native.n_local_physical_experts) != (ep.size, ep.size, len(ep.owned)):
         raise RuntimeError(f"native sharding differs from IsoExec: {info}")
     weights = MoeWeights(router, bias, experts, geom.num_experts_per_tok, ids=ep.local)
+    if deployment_path is None:
+        filename = "node4x8_gsm8k.json" if fp8 else "node4x8_gsm8k_bf16.json"
+        deployment_path = Path(glm_config.__file__).parent / "deploy" / filename
+    deployment = glm_config.Deployment.load(deployment_path)
+    geometry = glm_config.geometry(json.loads((Path(path) / "config.json").read_bytes()))
+    glm_config.admit(geometry, deployment)
+    if (deployment.projection == "fp8_checkpoint") != fp8:
+        raise ValueError("the benchmark deployment must select the checkpoint's published projection dtype")
+    iso = projections(deployment, geom=geometry)
+    info["declared_target_batch"] = deployment.target_batch
+    info["program_digest"] = glm_config.program_identity(geometry, deployment)["digest"]
     if fp8:
-        declaration = Path(glm_config.__file__).parent / "deploy/node4x8_gsm8k.json"
-        iso = projections(glm_config.Deployment.load(declaration))
         iso.packed(weights)
     else:
-        from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
-
-        iso = Bf16CheckpointProjections(None, d_max=8, target_batch=128)
         info["grouped_bf16"] = iso.grouped
     return native, iso, weights, info
 
@@ -232,7 +238,7 @@ def run(args, cfg, device):
     ep = parallel.EpGroup.of(cfg.model_config.hf_text_config.n_routed_experts, DistComm(get_ep_group().device_group))
     engine_ep = ep if ep.size > 1 else None
     engine_tp = tp if tp.size > 1 else None
-    native, iso, weights, info = load_layer(args.checkpoint, args.layer, cfg, ep, device)
+    native, iso, weights, info = load_layer(args.checkpoint, args.layer, cfg, ep, device, args.deployment)
     ranks = [None] * ep.size
     dist.all_gather_object(ranks, {"host": socket.gethostname(), "gpu": str(torch.cuda.get_device_properties(device).uuid)},
                            group=ep.comm.group)
@@ -275,8 +281,11 @@ def run(args, cfg, device):
             info.get("checkpoint_dtype") == "bf16" or ep.size == 1 or (os.environ["ISOEXEC_GLM53_EP_OVERLAP"] in
                              ("replicated_decode", "replicated_direct", "replicated_nccl")
                              and tokens <= replicated.MAX_TOKENS and parallel.colocated_tp_ep(tp, ep)))
-        generator = torch.Generator(device=device).manual_seed(790 + tokens)
+        seed = args.seed + tokens
+        generator = torch.Generator(device=device).manual_seed(seed)
         x = torch.randn(tokens, weights.router.shape[1], dtype=torch.bfloat16, device=device, generator=generator)
+        info["activation_source"] = "captured_hidden_rows" if corpus is not None else "seeded_normal"
+        info["activation_seed"] = None if corpus is not None else seed
         samples_from_corpus = None
         if corpus is not None:
             if len(corpus) < 2 * tokens or corpus.shape[1] != x.shape[1]:
@@ -455,6 +464,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--layer", type=int, default=3)
+    parser.add_argument("--deployment", type=Path, help="IsoExec policy declaration, independent of runtime row counts")
+    parser.add_argument("--seed", type=int, default=790, help="base seed for independent synthetic activation sets")
     parser.add_argument("--single-device", action="store_true",
                         help="benchmark one local device using a private rendezvous without torchrun")
     parser.add_argument("--decode", nargs="*", type=int, default=[2, 8, 16])
