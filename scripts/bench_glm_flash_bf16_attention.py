@@ -465,6 +465,28 @@ def canonical_members(x, width):
     return x.to(torch.int32).masked_fill(x < 0, sentinel).sort(-1).values[..., :width]
 
 
+def cupti_breakdown(call, reset):
+    """Exclusive CUDA kernel durations of a warm provider call. State reset occurs before collection."""
+    from collections import defaultdict
+    from torch.profiler import ProfilerActivity, profile
+
+    if reset:
+        reset()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        result = call()
+        torch.cuda.synchronize()
+    kernels = defaultdict(list)
+    for event in prof.events():
+        if event.device_type == torch.autograd.DeviceType.CUDA:
+            kernels[event.name].append(event.device_time_total)
+    if not kernels:
+        raise RuntimeError("CUPTI returned no device activities")
+    return {"sum_cuda_us": sum(sum(t) for t in kernels.values()),
+            "kernels": sorted(({"kernel": k, "us": sum(ts), "calls": len(ts)} for k, ts in kernels.items()),
+                              key=lambda row: row["us"], reverse=True)}
+
+
 def measure(args, pair):
     call = {"isoexec": pair.isoexec, "native": pair.native}
     if args.backward:
@@ -542,7 +564,14 @@ def measure(args, pair):
         clean.append(not (before or occupied()))
     medians = {name: (statistics.median(v for v, ok in zip(values, clean) if ok) if any(clean) else None)
                for name, values in samples.items()}
-    print(json.dumps(dict(vars(args), native_binding=pair.native_binding, provider_versions={
+    profiles = None
+    if args.profile:
+        profiles = {}
+        for name, fn in call.items():
+            before = occupied()
+            profiles[name] = cupti_breakdown(fn, pair.reset)
+            profiles[name]["clean"] = not (before or occupied())
+    print(json.dumps(dict(vars(args), cupti=profiles, native_binding=pair.native_binding, provider_versions={
         name: importlib.metadata.version(name) for name in ("torch", "vllm", "megatron-core", "fla-core")},
         gpu=torch.cuda.get_device_name(), local_heads=args.heads, per_round_cuda_us=samples,
         clean_round=clean, median_cuda_us=medians,
@@ -562,6 +591,7 @@ def main():
     p.add_argument("--rounds", type=int, default=9)
     p.add_argument("--seed", type=int, default=73)
     p.add_argument("--graph", action="store_true", help="measure CUDA graph replay after own-eager bit check")
+    p.add_argument("--profile", action="store_true", help="collect a separate warm CUPTI device-kernel breakdown")
     p.add_argument("--backward", action="store_true", help="time the VJP only using retained forward saves")
     args = p.parse_args()
     if min(args.batch, args.tokens, args.rounds) < 1 or not 0 <= args.open_rows < 64:
