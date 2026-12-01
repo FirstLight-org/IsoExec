@@ -209,10 +209,9 @@ def test_replay_updates_routing_and_expert_storage(full_bank):
         call(iso.refresh, [w])
 
 
-@pytest.mark.parametrize("tokens", [128, 256])
 @torch.inference_mode()
-def test_default_serving_dispatch(tokens, full_bank, monkeypatch):
-    """Exercise the public no-env path, capture, and later routing changes on the same data pointers."""
+def test_default_serving_dispatch(full_bank, monkeypatch):
+    """Use official settings, replay sparse and dense graphs after routing and weight changes."""
     from isoexec.models.glm5_3_flash import config
 
     monkeypatch.delenv("ISOEXEC_GLM53_GROUPED_BF16", raising=False)
@@ -222,16 +221,30 @@ def test_default_serving_dispatch(tokens, full_bank, monkeypatch):
     ref = Bf16CheckpointProjections(None, 8, 128)
     ref.grouped = False
     w = replace(full_bank, cache={})
-    x = torch.randn((tokens, 4096), device="cuda", dtype=torch.bfloat16)
-    assert iso._grouped_for(x, w)
-    assert not iso._grouped_for(x[:, :2048], w)
-    assert not iso._grouped_for(x.new_empty((1024, 4096)), w)
-    call(iso.moe, x, w)
-    gate, down = grouped_bf16._weights(w, 128)
-    assert (gate.token_tile, down.token_tile, gate.leaves, down.leaves) == (32, 32, 2, 1)
-    with graphs.capture() as graph:
-        y = iso.moe(x, w)
-    assert graph.breaks == 0 and graph.segments == 1
-    x.copy_(torch.randn_like(x))
-    call(graph.replay)
-    assert torch.equal(y.view(torch.int16), call(ref.moe, x, w).view(torch.int16))
+    graphs_by_tokens = {}
+    for tokens, tile in ((128, 32), (256, 32), (1024, 0)):
+        x = torch.randn((tokens, 4096), device="cuda", dtype=torch.bfloat16)
+        assert iso._grouped_for(x, w)
+        assert not iso._grouped_for(x[:, :2048], w)
+        call(iso.moe, x, w)
+        gu, down = grouped_bf16._weights(w, 128, routes=tokens * (w.top_k + 1))
+        assert (gu.token_tile, down.token_tile, gu.leaves, down.leaves) == (tile, tile, 2, 1)
+        with graphs.capture() as graph:
+            y = iso.moe(x, w)
+        assert graph.breaks == 0 and graph.segments == 1
+        graphs_by_tokens[tokens] = (x, y, graph)
+    assert len(w.cache["grouped_bf16"]) == 2
+    original = w.experts[-1].down.master
+    try:
+        for update in (False, True):
+            if update:
+                w.experts[-1].down.master = torch.zeros_like(original)
+                call(iso.refresh, [w])
+            for tokens in (1024, 128, 256):
+                x, y, graph = graphs_by_tokens[tokens]
+                x.copy_(torch.randn_like(x))
+                call(graph.replay)
+                assert torch.equal(y.view(torch.int16), call(ref.moe, x, w).view(torch.int16))
+    finally:
+        w.experts[-1].down.master = original
+        call(iso.refresh, [w])

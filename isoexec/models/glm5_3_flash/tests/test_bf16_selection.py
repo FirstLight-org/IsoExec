@@ -8,7 +8,7 @@ import torch
 
 from isoexec.models.glm5_3_flash import config, seams
 from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
-from isoexec.ops.moe.moe_sm100.grouped_linear import token_tile_for
+from isoexec.ops.moe.moe_sm100.grouped_linear import grouped_leaves, token_tile_for
 
 
 def test_release_deployment_selects_bf16_provider_without_environment(monkeypatch):
@@ -33,7 +33,14 @@ def test_release_deployment_selects_bf16_provider_without_environment(monkeypatc
     ],
 )
 def test_projection_geometry_and_schedule(paired, n, k, leaves, want):
-    kwargs = dict(width=n, k=k, paired=paired, leaves=leaves)
-    assert token_tile_for((10, 0), target_batch=128, **kwargs) == want
-    assert token_tile_for((9, 0), target_batch=128, **kwargs) == 0
-    assert token_tile_for((10, 0), target_batch=None, **kwargs) == 0
+    kwargs = dict(width=n, k=k, paired=paired, leaves=leaves, experts=100)
+    assert token_tile_for((10, 0), target_batch=128, routes=800, **kwargs) == want
+    assert token_tile_for((9, 0), target_batch=128, routes=800, **kwargs) == 0
+    assert token_tile_for((10, 0), target_batch=None, routes=800, **kwargs) == 0
+    assert token_tile_for((10, 0), target_batch=128, routes=801, **kwargs) == 0
+
+
+def test_generic_grouped_support_does_not_depend_on_tuned_projection_dimensions():
+    assert grouped_leaves(1536, 4096, True, 128) in (1, 2, 4)
+    assert grouped_leaves(4096, 1536, False, 128) in (1, 2, 4)
+    assert grouped_leaves(128, 193, True, 128) is None

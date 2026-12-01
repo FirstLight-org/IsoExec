@@ -12,9 +12,16 @@ from ._extension import extension
 from .ops import GroupedPlan
 
 
-def token_tile_for(capability, *, width, k, paired, leaves, target_batch):
+def grouped_leaves(width, k, paired, target_batch):
+    if not segments.supported(k, width) or width % (64 if paired else 8):
+        return None
+    leaves = segments.schedule(k, 1, segments.Region(width, target_batch)).G
+    return leaves if leaves in (1, 2, 4) and k % (64 * leaves) == 0 else None
+
+
+def token_tile_for(capability, *, width, k, paired, leaves, target_batch, routes, experts):
     """Sparse BF16 projections qualified with the declared logical K leaves on SM100."""
-    if capability == (10, 0) and target_batch == 128 and (paired, width, k, leaves) in (
+    if capability == (10, 0) and target_batch == 128 and 0 < routes <= 8 * experts and (paired, width, k, leaves) in (
         (True, 2048, 4096, 2), (False, 4096, 2048, 1)
     ):
         return 32
@@ -35,7 +42,7 @@ class ExpertLinear:
     token_tile: int
 
     @classmethod
-    def bind(cls, parameters, *, paired: bool, target_batch: int | None):
+    def bind(cls, parameters, *, paired: bool, target_batch: int | None, token_tile=None):
         weights = tuple(parameters)
         projections = 2 if paired else 1
         if not weights or len(weights) % projections:
@@ -44,16 +51,12 @@ class ExpertLinear:
         if first.ndim != 2 or not first.is_cuda or first.dtype != torch.bfloat16:
             raise ValueError("expected BF16 CUDA projection weights [out_features, in_features]")
         width, k = first.shape
-        if not segments.supported(k, width) or width % (64 if paired else 8):
-            raise ValueError(f"unsupported grouped BF16 projection shape {width} x {k}")
-        # The paired launch evaluates the gate and up together; they are separately declared regions.
-        leaves = segments.schedule(k, 1, segments.Region(width, target_batch)).G
-        if leaves not in (1, 2, 4) or k % (64 * leaves):
-            raise ValueError(f"unsupported grouped BF16 GEMM schedule K={k}, G={leaves}")
-        requested_tile = os.environ.get("ISOEXEC_GROUPED_BF16_TOKEN_TILE")
-        token_tile = int(requested_tile) if requested_tile is not None else token_tile_for(
-            torch.cuda.get_device_capability(first.device), width=width, k=k, paired=paired,
-            leaves=leaves, target_batch=target_batch)
+        # Paired gate/up are two declared regions with the same geometry.
+        leaves = grouped_leaves(width, k, paired, target_batch)
+        if leaves is None:
+            raise ValueError(f"unsupported grouped BF16 projection geometry {(width, k, paired, target_batch)}")
+        if token_tile is None:
+            token_tile = int(os.environ.get("ISOEXEC_GROUPED_BF16_TOKEN_TILE", "0"))
         if token_tile not in (0, 16, 32, 64):
             raise ValueError("ISOEXEC_GROUPED_BF16_TOKEN_TILE must be 0, 16, 32, or 64")
         if width % 256:
