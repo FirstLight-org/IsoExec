@@ -59,3 +59,36 @@ The released model's Transformers implementation explicitly preserves `conv1d`, 
 Transformers loaded all 98,304 convolution tap values exactly after widening. Its mHC base and scale casts changed 12 of 24 base values and all three scales from the FP32 release. IsoExec retains the checkpoint’s FP32 base/scale values. The BF16 model name alone therefore does not specify the trained parameter dtype at these sites. [Registered operand audit and `--hf-load` probe](../scripts/check_glm_flash_bf16_kda_step.py)
 
 Keep the FP32 convolution parameter for the declared IsoExec model. Its `runtime.Taps` holder and `SqueezeTaps` mapping explicitly specify FP32, both IsoExec sides consume the same typed values after refresh, and the Transformers BF16 reference independently requires this operand to stay FP32. The arithmetic schedule constrains the order of convolution and reduction given those typed operands. The shared short-convolution interface accepts BF16 and FP32 weights, and the KDA schedule manifest does not independently select the optimizer parameter or wire dtype. Replacing the registered parameter with BF16 would define a different training program. An additional control that marks the native Megatron KDA tap as FP32 before mixed-precision wrapping could isolate the parameter-representation effect. Keep the stock native baseline for reported A/B measurements and identify such a control explicitly. [Registered GLM operand](../isoexec/models/glm5_3_flash/runtime.py), [checkpoint conversion](../isoexec/models/glm5_3_flash/weight.py), [convolution interface and adjoint](../isoexec/ops/gdn/conv_sm100/ops.py), and [KDA schedule manifest](../isoexec/ops/kda/schedule.py)
+
+## Megatron buffer and SkyRL state-file layout
+
+The pinned Megatron layout planner and SkyRL disk chunker were run on the registered 45-layer model shapes at ranks 0 and 31. All eight ordinary DP shards gave the following per-rank counts in both model placements. Merging every consecutive optimizer group across padding and assigning a distinct group to every parameter gave identical physical chunk boundaries. This makes the reservation independent of weight-decay grouping for this recipe. Native uses the pinned SkyRL GLM provider and its BF16 wrapper. IsoExec uses the declared trainable tensors with trainer TP/EP placement. The run used meta tensors and allocated zero accelerator or backing-file bytes. [Exact byte counts and revisions](glm53-flash-bf16-optimizer-buffers.json)
+
+| Per trainer rank | Native | IsoExec |
+| --- | ---: | ---: |
+| Padded trainable DDP parameter buffers | 22.199 GiB | 24.497 GiB |
+| Padded FP32 DDP gradients | 44.265 GiB | 48.991 GiB |
+| Frozen model weights outside the buffers | 0.153 GiB | 0.153 GiB |
+| Ordinary-DP disk chunks | 20 | 21 |
+| Expert-optimizer disk chunks | 595 | 664 |
+| Ordinary-DP optimizer file | 3.294 GiB | 3.536 GiB |
+| Expert optimizer file | 106.312 GiB | 118.679 GiB |
+| Total optimizer files | 109.606 GiB | 122.215 GiB |
+| CPU-pinned file staging in addition to parameter offload | 128 MiB | 128 MiB |
+| Largest chunk's FP32 GPU main and moments | 183.105 MiB | 183.105 MiB |
+| Ordinary DP8 gradient reduce-scatter, ring bytes sent per rank | 7.724 GiB | 8.252 GiB |
+| Ordinary DP8 parameter all-gather, ring bytes sent per rank | 3.920 GiB | 4.128 GiB |
+
+The extra staging occupies 1 GiB per node across the two stores of eight ranks. SkyRL preallocates 876.851 GiB native or 977.720 GiB IsoExec per eight-rank host on node-local storage. Each update reads and writes 1,753.702 GiB or 1,955.440 GiB of logical file data per host. Buffered reads and writes may hit the host page cache. The four-node benchmark disables periodic checkpoints. Each retained resumable checkpoint adds another full optimizer-state copy to its destination in addition to model and trainer state. The ring figures describe ordinary DP8 collective payload for a full gradient reduction and the subsequent parameter publication. NCCL algorithms, topology, microbatch synchronization and other collectives determine physical link traffic and duration. [Four-node launcher](../examples/skyrl/run_glm53_flash_4x8.sh)
+
+A complete IsoExec MoE backward also reduces 168 replicated parameter gradients across EP32, even on ranks that own no home tokens. Each of 42 layers contributes one router tensor of 1,179,648 elements and three shared projections of 8,388,608 elements each. The router and shared projections enter the rank fold in FP32. Each tensor fits one owner block of 262,144 columns per rank. The baseline exchanges its columns, folds source ranks in ascending order, and gathers the result. Over the full model that is 168 all-to-alls and 168 all-gathers, with 4.122 GiB of FP32 fold inputs per rank per backward. Accounting for each nonself destination gives 7.987 GiB sent per rank across both operations; 6.183 GiB is addressed to peers on the other three eight-rank hosts. Shared network edges and NCCL topology affect physical fabric traffic. These volumes recur per backward microbatch and exclude token exchange, ordinary DP, and optimizer norm or parameter synchronization. Native's shared expert has TP4/DP8 placement and uses its native collectives. The corresponding token-level reverse-exchange trace covers a separate part of the program. [Trainer backward](../isoexec/models/glm5_3_flash/bf16_training.py), [ordered fold](../isoexec/ops/collectives/ordered_sum.py), [trace and topology](glm53-flash-bf16-communications.md)
+
+To reproduce a rank, run the following from IsoExec with the pinned SkyRL package on the Python path.
+
+```bash
+CUDA_VISIBLE_DEVICES='' PYTHONPATH=".:$SKYRL" "$RUNTIME/venv/bin/python" \
+  scripts/estimate_glm_flash_bf16_optimizer_buffers.py "$BF16_MODEL" isoexec \
+  --param-rank 31 --output optimizer-isoexec-r31.json
+```
+
+The same command with `native` builds the pinned SkyRL model on metadata-only process groups. The layout report requires the full official BF16 model configuration and the pinned Megatron and SkyRL implementations. [Estimator](../scripts/estimate_glm_flash_bf16_optimizer_buffers.py)

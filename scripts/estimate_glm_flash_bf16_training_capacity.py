@@ -13,7 +13,7 @@ from isoexec.runtimes.megatron._binding import mark_declared_experts
 from isoexec.schema import Axis, Placement
 
 
-def placed_counts(raw, deployment, side, rank):
+def placed_parameters(raw, deployment, side, rank):
     g = config.geometry(raw)
     geom = getattr(deployment, side)
     group = object()
@@ -27,7 +27,6 @@ def placed_counts(raw, deployment, side, rank):
         yield "norm", runtime.GlmFinal(g, deployment)
         yield "head", runtime.inn.LMHead(vocab=g.vocab_size, hidden=g.hidden, logits_dtype="bf16", device="meta")
 
-    counts = Counter()
     for name, member in members():
         if isinstance(member, runtime.GlmLayer):
             member.narrow_held(placement, site=name)
@@ -41,13 +40,20 @@ def placed_counts(raw, deployment, side, rank):
                     "router" if ".mlp.gate." in full else "mhc" if "hc_" in full else
                     "kda_taps" if full.endswith("_conv1d.weight") else
                     "embed" if name == "embed" else "head" if name == "head" else "other")
-            trainable = side == "trainer" and p.requires_grad
-            dp = geom.dp if getattr(p, "allreduce", True) else deployment.ranks // geom.ep
-            counts[role, str(p.dtype), trainable, dp] += p.numel()
+            yield full, p, role
+
+
+def placed_counts(raw, deployment, side, rank):
+    counts = Counter()
+    geom = getattr(deployment, side)
+    for _, p, role in placed_parameters(raw, deployment, side, rank):
+        trainable = side == "trainer" and p.requires_grad
+        dp = geom.dp if getattr(p, "allreduce", True) else deployment.ranks // geom.ep
+        counts[role, str(p.dtype), trainable, dp] += p.numel()
     return counts
 
 
-def native_counts(checkpoint, deployment, rank):
+def native_parameters(checkpoint, deployment, rank):
     """Build the pinned SkyRL GLM provider with metadata-only ranks and zero tensor storage."""
     import torch.distributed as dist
     from torch.testing._internal.distributed import fake_pg  # noqa: F401 - registers the fake group backend
@@ -101,7 +107,6 @@ def native_counts(checkpoint, deployment, rank):
           patch.object(torch.cuda, "get_device_capability", return_value=(10, 0))):
         model = provider.provide(pre_process=True, post_process=True)
         convert_module_to_dtype_except_fp32_marked(model, torch.bfloat16)
-    counts = Counter()
     for name, p in model.named_parameters():
         if not p.is_meta:
             raise ValueError(f"{name} escaped meta placement on {p.device}")
@@ -109,6 +114,13 @@ def native_counts(checkpoint, deployment, rank):
                 "router" if ".mlp.router." in name else "mhc" if "_hyper_connection." in name else
                 "kda_taps" if name.endswith("_conv1d.weight") else
                 "embed" if name.startswith("embedding.") else "head" if name.startswith("output_layer.") else "other")
+        yield name, p, role
+
+
+def native_counts(checkpoint, deployment, rank):
+    counts = Counter()
+    trainer = deployment.trainer
+    for _, p, role in native_parameters(checkpoint, deployment, rank):
         dp = trainer.dp if getattr(p, "allreduce", True) else deployment.ranks // trainer.ep
         counts[role, str(p.dtype), p.requires_grad, dp] += p.numel()
     return counts

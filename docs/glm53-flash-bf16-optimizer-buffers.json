@@ -1,0 +1,90 @@
+{
+  "isoexec_base": "d8762d58",
+  "skyrl": "2a736b05",
+  "megatron_core": "0.21.0+ed9c2c8c1",
+  "deployment": "node4x8_gsm8k_bf16.json",
+  "checkpoint_config_sha256": "33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943",
+  "chunk_elements": 16000000,
+  "units": "bytes except fields named elements/chunks/calls/tensors",
+  "arms": {
+    "native": {
+      "materialized_model_ranks": [
+        0,
+        31
+      ],
+      "dense_dp_ranks_checked": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "physical_chunk_layout_group_independent": true,
+      "per_rank": {
+        "param_buffer_bytes": 23835671552,
+        "grad_buffer_bytes": 47529405952,
+        "padding_param_bytes": 88968,
+        "ordinary_dp_grad_elements": 2369670016,
+        "ordinary_dp_param_bytes": 4810308608,
+        "dense_chunks": 20,
+        "dense_file_bytes": 3536762880,
+        "largest_chunk_gpu_state_bytes": 192000000,
+        "expert_chunks": 595,
+        "expert_file_bytes": 114152177664,
+        "file_bytes": 117688940544,
+        "read_write_bytes_per_update": 235377881088,
+        "frozen_param_bytes": 164392448,
+        "pinned_disk_staging_bytes": 134217728,
+        "ordinary_dp_reduce_scatter_ring_sent_bytes": 8293845056,
+        "ordinary_dp_param_all_gather_ring_sent_bytes": 4209020032
+      },
+      "ep_replicated_weight_gradients_per_backward": null
+    },
+    "isoexec": {
+      "materialized_model_ranks": [
+        0,
+        31
+      ],
+      "dense_dp_ranks_checked": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "physical_chunk_layout_group_independent": true,
+      "per_rank": {
+        "param_buffer_bytes": 26303547392,
+        "grad_buffer_bytes": 52603419136,
+        "padding_param_bytes": 42888,
+        "ordinary_dp_grad_elements": 2531663488,
+        "ordinary_dp_param_bytes": 5065164800,
+        "dense_chunks": 21,
+        "dense_file_bytes": 3797035776,
+        "largest_chunk_gpu_state_bytes": 192000000,
+        "expert_chunks": 664,
+        "expert_file_bytes": 127430295552,
+        "file_bytes": 131227331328,
+        "read_write_bytes_per_update": 262454662656,
+        "frozen_param_bytes": 164429568,
+        "pinned_disk_staging_bytes": 134217728,
+        "ordinary_dp_reduce_scatter_ring_sent_bytes": 8860822208,
+        "ordinary_dp_param_all_gather_ring_sent_bytes": 4432019200
+      },
+      "ep_replicated_weight_gradients_per_backward": {
+        "weight_tensors": 168,
+        "fp32_input_bytes": 4426039296,
+        "all_to_all_calls": 168,
+        "all_gather_calls": 168,
+        "nonself_sent_bytes_per_rank": 8575451136,
+        "off_host_addressed_bytes_per_rank": 6639058944
+      }
+    }
+  }
+}
