@@ -39,7 +39,7 @@ def supports(x, w, target_batch):
             and x.device == w.experts[0].gate.master.device)
 
 
-def _layout(w, target_batch, routes):
+def _layout(w, target_batch, routes, route_experts):
     geometry = _geometry(w, target_batch)
     if geometry is None:
         raise ValueError("unsupported grouped BF16 expert bank")
@@ -48,17 +48,18 @@ def _layout(w, target_batch, routes):
         return tuple(int(requested) if n % 256 == 0 else 0 for n, _, _, _ in geometry)
     capability = torch.cuda.get_device_capability(w.experts[0].gate.master.device)
     return tuple(token_tile_for(capability, width=n, k=k, paired=paired, leaves=leaf,
-                                target_batch=target_batch, routes=routes, experts=len(w.experts))
+                                target_batch=target_batch, routes=routes,
+                                experts=len(w.experts) if route_experts is None else route_experts)
                  for n, k, paired, leaf in geometry)
 
 
-def prepared(w, target_batch, routes):
+def prepared(w, target_batch, routes, *, route_experts=None):
     bank = w.cache.get("grouped_bf16", {})
-    return (target_batch, _layout(w, target_batch, routes)) in bank
+    return (target_batch, _layout(w, target_batch, routes, route_experts)) in bank
 
 
-def _weights(w, target_batch, *, routes=0):
-    tiles = _layout(w, target_batch, routes)
+def _weights(w, target_batch, *, routes=0, route_experts=None):
+    tiles = _layout(w, target_batch, routes, route_experts)
     bank = w.cache.setdefault("grouped_bf16", {})
     key = (target_batch, tiles)
     if key not in bank:
@@ -82,21 +83,24 @@ def refresh(w):
             d.refresh(down)
 
 
-def _grouped_roots(x, plan, w, target_batch):
-    gate_up, down = _weights(w, target_batch, routes=plan.grouped.rows)
-    # inverse[g] gives the incoming route row of grouped row g. The owner's source rank and
-    # token order within each expert are preserved, including when a rank owns no active routes.
-    src = plan.inverse.long() // plan.indices.shape[1]
-    grouped = x.index_select(0, src)
+def project_experts(grouped, plan, w, target_batch, *, route_experts=None):
+    """Evaluate the projections on rows in stable expert order."""
+    gate_up, down = _weights(w, target_batch, routes=plan.rows, route_experts=route_experts)
     if gate_up.token_tile and not torch.is_grad_enabled():
-        h = gate_up.forward(grouped, plan.grouped, clamped_swiglu=True)
-        return down(h, plan.grouped)
-    gu = gate_up(grouped, plan.grouped)
-    if torch.is_grad_enabled():
-        h = seams.Bf16MasterProjections._swiglu(*gu.chunk(2, dim=1))
+        h = gate_up.forward(grouped, plan, clamped_swiglu=True)
     else:
-        h = swiglu(gu)
-    return down(h, plan.grouped)
+        gu = gate_up(grouped, plan)
+        if torch.is_grad_enabled():
+            h = seams.Bf16MasterProjections._swiglu(*gu.chunk(2, dim=1))
+        else:
+            h = swiglu(gu)
+    return down(h, plan)
+
+
+def _grouped_roots(x, plan, w, target_batch):
+    # inverse[g] identifies the incoming slot of grouped row g, in the owner's stable token order.
+    src = plan.inverse.long() // plan.indices.shape[1]
+    return project_experts(x.index_select(0, src), plan.grouped, w, target_batch)
 
 
 def owner_roots(rows, local_ids, w, target_batch):
