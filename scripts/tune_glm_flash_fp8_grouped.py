@@ -72,6 +72,15 @@ def projection(args, a, scales, weight, tiled, ends, live, stage, tokens, seed):
     torch.cuda.synchronize()
     expected = ref.index_select(0, live).view(torch.int32)
     graphs = {}
+    if not args.smoke_only:
+        default = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(default):
+            dg.fp8_ue8m0_gemm_nt(a, scales, weight.codes, weight.scales, out, **opts)
+        default.replay()
+        torch.cuda.synchronize()
+        if not torch.equal(out.index_select(0, live).view(torch.int32), expected):
+            raise RuntimeError(f"default graph changed live FP32 roots in {stage}")
+        graphs["row/default"] = default
     layouts = (("row", weight.codes), ("tile128", tiled))
     lookups = (False, True) if args.compare_indexed else (False,)
     for (layout, codes), ctas, depth, indexed in product(layouts, args.ctas, args.depths, lookups):
