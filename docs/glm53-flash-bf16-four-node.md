@@ -85,6 +85,8 @@ done
 
 The additional batch sizes use the same initialized engine. Each size offers four completions per question and uses the first `BS / 4` questions of each original 32-question wave. Each wave starts with a cleared prefix cache and runs to natural EOS or the 1,024-token limit. `batch-size-rounds.jsonl` records row IDs, per-completion lengths, finish reasons, generated tokens and elapsed seconds immediately after each wave. For each size use the sum of both token counts divided by their summed times. Smaller cohorts can have different completion-length distributions.
 
+The offline driver queries the loaded model in all four workers with a named read-only vLLM RPC before timing. `worker-models.json` identifies the actual model class, registered source package, all 45 layers, 42 routed-layer bindings, TP/EP rank membership, GPU UUIDs and compute/cache dtype. Every IsoExec rank must publish the same forward program as the four-node SkyRL recipe. The SkyRL observer records the same fields in its per-worker `loaded_model` event. Both launchers bind the same model package via `register_native`. The four-node run also includes request transport, TP8/EP8, weight synchronization and training.
+
 For the data split used on the shared host, the digest over ordered prompt rows and token IDs is `b78af930dc5066c6441c0119aae1c298726587b417fea12b4b87c963f9fdde4f`. Compare both `inputs.json` files for identical GPU UUIDs, model index and prompt digest. Compute throughput as all generated tokens divided by the sum of both wave times. Track lengths and EOS counts because each arm samples its own responses. Kernel correctness, policy evidence and four-GPU throughput are prerequisites for the planned training comparison.
 
 ## Stage inputs and check the allocation

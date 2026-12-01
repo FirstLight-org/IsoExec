@@ -93,6 +93,17 @@ def publish(old, self, request, num_tokens, retention_interval):
     return result
 
 
+def loaded_model(old, worker, *args, **kwargs):
+    from isoexec.models.glm5_3_flash.serving_receipt import worker_identity
+
+    result = old(worker, *args, **kwargs)
+    if not kwargs.get("load_dummy_weights") and "Glm5NextForConditionalGeneration" in (
+            (worker.vllm_config.additional_config or {}).get("isoexec", {}).get("raw_model_config", {}).get("architectures", [])
+            or getattr(worker.vllm_config.model_config.hf_config, "architectures", []) or []):
+        emit("loaded_model", **worker_identity(worker))
+    return result
+
+
 def placement_hook(side):
     def observe(old, worker, *args, **kwargs):
         from runtime_placement import after_setup
@@ -102,7 +113,8 @@ def placement_hook(side):
 
 
 hooks = {
-    "vllm.v1.worker.gpu_worker": [("Worker", "init_device", placement_hook("engine"))],
+    "vllm.v1.worker.gpu_worker": [("Worker", "init_device", placement_hook("engine")),
+                                ("Worker", "load_model", loaded_model)],
     "skyrl.backends.skyrl_train.workers.megatron.megatron_worker": [
         ("MegatronPolicyWorkerBase", "init_model", placement_hook("trainer"))],
     "vllm.v1.core.single_type_kv_cache_manager": [("MambaManager", "_cache_partial_tail_block", publish)],

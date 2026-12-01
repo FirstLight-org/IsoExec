@@ -198,6 +198,7 @@ def run(arm, checkpoint, inputs, out, batch_sizes=()):
             enable_chunked_prefill=True,
         )
 
+    kw["worker_extension_cls"] = "isoexec.models.glm5_3_flash.serving_receipt.RolloutInspection"
     from vllm import LLM
     import torch
 
@@ -227,6 +228,11 @@ def run(arm, checkpoint, inputs, out, batch_sizes=()):
     start = perf_counter()
     llm = LLM(**kw)
     init = perf_counter() - start
+    from isoexec.models.glm5_3_flash.serving_receipt import verify
+
+    workers = llm.collective_rpc("glm53_serving_identity")
+    (out / "worker-models.json").write_text(json.dumps(workers, indent=2) + "\n")
+    verify(workers, arm, raw, [str(d.uuid) for d in devices])
     cfg = llm.llm_engine.vllm_config
     assert cfg.parallel_config.tensor_parallel_size == 4 and cfg.parallel_config.enable_expert_parallel
     assert cfg.cache_config.cache_dtype == "bfloat16" and cfg.cache_config.enable_prefix_caching
