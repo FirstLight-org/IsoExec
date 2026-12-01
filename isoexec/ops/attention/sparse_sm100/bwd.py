@@ -51,7 +51,10 @@ def _query_chunks(rows, max_slots, rows_per_chunk, sequence_length):
     """Yield ordered query spans and their host-known upper bound on selected key slots."""
     if sequence_length is not None and (sequence_length <= 0 or rows % sequence_length):
         raise ValueError("causal query rows must hold complete sequences of the supplied length")
-    if sequence_length is None or sequence_length < 1024:
+    # The scratch budget sets the maximum query count at the widest K. A power-of-two
+    # band reuses GEMM shapes across calls and trims early causal padding without syncing.
+    band = 1 << (rows_per_chunk.bit_length() - 1)
+    if sequence_length is None or sequence_length <= band:
         for start in range(0, rows, rows_per_chunk):
             yield start, min(rows, start + rows_per_chunk), max_slots
         return
@@ -60,7 +63,7 @@ def _query_chunks(rows, max_slots, rows_per_chunk, sequence_length):
     for base in range(0, rows, sequence_length):
         pos = 0
         while pos < sequence_length:
-            step = min(512, rows_per_chunk) if pos < max_slots else rows_per_chunk
+            step = band if pos < max_slots else rows_per_chunk
             end = min(sequence_length, pos + step)
             slots = min(max_slots, max(128, (end + 63) // 64 * 64))
             yield base + pos, base + end, slots

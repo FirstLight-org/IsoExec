@@ -251,3 +251,17 @@ def test_cpu_indexer_emul_close_to_fp64():
     rel = np.abs(ev[inwin] - f[inwin]) / np.maximum(np.abs(f[inwin]), 1e-3)
     assert rel.max() < 1e-2                            # one bf16 rounding dominates
     assert inwin.sum() == 200 + 1 + 0
+
+def test_causal_chunk_schedule_covers_arbitrary_shapes_and_workspace_budgets():
+    from isoexec.ops.attention.sparse_sm100.bwd import _query_chunks
+
+    for length in (23, 139, 393, 727, 1037, 1439, 1993, 2219):
+        limit = min(2112, max(128, (length + 63) // 64 * 64))
+        for batch in (1, 3):
+            for capacity in (47, 119, 268, 619, 1024):
+                plan = list(_query_chunks(batch * length, limit, capacity, length))
+                assert plan[0][0] == 0 and plan[-1][1] == batch * length
+                assert all(a[1] == b[0] for a, b in zip(plan, plan[1:]))
+                for start, end, width in plan:
+                    assert 0 < end - start <= capacity and width <= limit and width % 64 == 0
+                    assert all(min(i % length + 1, limit) <= width for i in range(start, end))
