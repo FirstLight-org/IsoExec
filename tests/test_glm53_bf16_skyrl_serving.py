@@ -19,9 +19,10 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import RemoteInferenceClient
     from vllm.entrypoints.scale_out.token_in_token_out.api_router import router
     from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateTokensResponse
+    from vllm.entrypoints.serve.dev.cache.api_router import router as cache_router
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
-    from bench_glm53_bf16_skyrl_serving import routed_backend, wave
+    from bench_glm53_bf16_skyrl_serving import measure, routed_backend, wave
 
     model = os.environ.get("ISOEXEC_GLM53_WIRE_CHECKPOINT")
     prepared = os.environ.get("ISOEXEC_GLM53_WIRE_INPUTS")
@@ -29,10 +30,10 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
-        rows = json.loads(Path(prepared).read_bytes())["prompts"][:32]
+        all_rows = json.loads(Path(prepared).read_bytes())["prompts"]
     else:
         model = "wire-test"
-        rows = [{"row": i, "ids": [42, i]} for i in range(32)]
+        all_rows = [{"row": i, "ids": [42, i]} for i in range(100)]
 
         class Tokenizer:
             def batch_decode(self, ids):
@@ -40,10 +41,17 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
 
         tokenizer = Tokenizer()
 
+    rows = all_rows[:32]
+
     class CpuGeneration:
         def __init__(self):
             self.events = []
-            self.active = self.peak = 0
+            self.active = self.peak = self.resets = 0
+
+        async def reset_prefix_cache(self, running, external):
+            assert not running and not external and self.active == 0
+            self.resets += 1
+            return True
 
         async def serve_tokens(self, request, raw):
             body = await raw.json()
@@ -76,6 +84,8 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
             return {"status": "ok"}
 
         app.include_router(router)
+        app.include_router(cache_router)
+        app.state.engine_client = handler
         app.state.serving_tokens = handler
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -100,7 +110,15 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                     ) as client:
                         output = tmp_path / "samples.jsonl"
                         record = await wave(client, rows, 4, 1024, model, output)
-                captures = handler.events
+                    captures = list(handler.events)
+                    short_out = tmp_path / "qualification"
+                    short_out.mkdir()
+                    rate = await measure(proxy_url, address, model, all_rows, short_out, [], tokenizer, short=True)
+                assert rate > 0 and handler.resets == 3
+                qualification = [json.loads(s) for s in (short_out / "rounds.jsonl").read_text().splitlines()]
+                assert [(r["requests"], r["source_prompts"], r["max_output_tokens"]) for r in qualification] == [
+                    (4, 2, 4), (4, 2, 4), (1, 1, 4)]
+                assert len(handler.events) - len(captures) == 13
                 assert Counter(x[0] for x in captures) == Counter({tuple(row["ids"]): 4 for row in rows})
                 assert len(captures) == len(set(x[1] for x in captures)) == 128
                 assert handler.peak > 1 and record["requests"] == record["generated"] == 128
@@ -135,3 +153,22 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                 await task
 
     asyncio.run(verify())
+
+
+def test_single_gpu_qualification_uses_official_slice_and_production_program(monkeypatch):
+    model = os.getenv("ISOEXEC_GLM53_WIRE_SLICE")
+    if not model:
+        pytest.skip("set ISOEXEC_GLM53_WIRE_SLICE to the four-layer official-weight slice")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+    from bench_glm53_bf16_skyrl_serving import DEPLOYMENT, SLICE_DEPLOYMENT, checkpoint_config
+    from isoexec.models.glm5_3_flash import config
+
+    raw = checkpoint_config(Path(model), True)
+    with pytest.raises(ValueError, match="45-layer official"):
+        checkpoint_config(Path(model), False)
+    g = config.geometry(raw)
+    short = config.Deployment.load(SLICE_DEPLOYMENT)
+    full = config.Deployment.load(DEPLOYMENT)
+    assert len(g.layers) == 4 and raw["text_config"]["mlp_layer_types"].count("sparse") == 1
+    assert short.engine.tp == short.engine.ep == short.ranks == 1
+    assert config.program_identity(g, full) == config.program_identity(g, short)

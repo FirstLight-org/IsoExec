@@ -32,3 +32,17 @@ CUDA_VISIBLE_DEVICES='' ISOEXEC_GLM53_WIRE_CHECKPOINT="$MODEL_PATH" \
   ISOEXEC_GLM53_WIRE_INPUTS="$PROMPT_MANIFEST" "$RUNTIME/venv/bin/python" \
   -m pytest -q -s tests/test_glm53_bf16_skyrl_serving.py
 ```
+
+## Four-layer, one-B200 qualification
+
+The short profile uses the official BF16 weights for decoder layers 0–3, including a routed MoE layer, the release tokenizer and the same GSM8K prompt manifest. It checks the slice config, index, construction receipt, and presence of the physical shards. Both arms start the same SkyRL server, Rust router and HTTP client as the full benchmark. The normal post-warmup observer checks the model class, all four layer IDs, the routed expert provider, the assigned B200 UUID and singleton TP/EP membership. IsoExec's arithmetic program must match the four-node declaration for these layers.
+
+The profile uses a 2 GiB BF16 cache, four active sequences, a 256-token scheduler budget, chunked prefill, prefix caching and graph sizes 1, 2 and 4. Its disjoint warm-up sends four independent requests capped at two output tokens. Two timed four-request waves and one single request use a four-token cap. The output labels this a four-layer serving qualification. Full-model performance, multi-rank communication, rewards and training require the corresponding larger run.
+
+```bash
+"$RUNTIME/venv/bin/python" examples/bench_glm53_bf16_skyrl_serving.py run native \
+  --qualification-4layer-1gpu --skyrl-source "$SKYRL" --checkpoint "$FOUR_LAYER_BF16" \
+  --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/native-four-layer"
+```
+
+Repeat with `isoexec` and a new output directory. Both results include per-trajectory token and logprob receipts, resolved settings, router information and observed worker identity.

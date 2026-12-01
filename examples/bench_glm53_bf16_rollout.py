@@ -157,9 +157,11 @@ def measure_batch_sizes(llm, inputs, out, sizes):
                       f"in {record['seconds']:.3f}s", flush=True)
 
 
-def configure_arm(arm, checkpoint, raw):
+def configure_arm(arm, checkpoint, raw, *, deployment=DEPLOYMENT, settings=None):
     """Use the same four-card model and cache settings for offline and SkyRL serving."""
     kw = engine_kwargs(checkpoint)
+    if settings:
+        kw.update(settings)
     os.environ.update(
         VLLM_PLUGINS="isoexec" if arm == "isoexec" else "",
         VLLM_USE_V2_MODEL_RUNNER="1",
@@ -172,7 +174,7 @@ def configure_arm(arm, checkpoint, raw):
 
         os.environ.update(
             ISOEXEC_GLM53_EP_OVERLAP="replicated_direct",
-            ISOEXEC_GLM53_DEPLOYMENT=str(DEPLOYMENT),
+            ISOEXEC_GLM53_DEPLOYMENT=str(deployment),
             VLLM_ISOEXEC_REGISTERED="1",
         )
         for key, value in resolved_environment(str(checkpoint)).items():

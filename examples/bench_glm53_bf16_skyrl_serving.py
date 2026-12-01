@@ -16,12 +16,41 @@ import subprocess
 import sys
 from time import perf_counter
 
-from bench_glm53_bf16_rollout import CAPTURE, RELEASE_INDEX, configure_arm, verify_model
+from bench_glm53_bf16_rollout import CAPTURE, DEPLOYMENT, RELEASE_INDEX, configure_arm, engine_kwargs, verify_model
 
 
-def server_args(arm, checkpoint, port):
-    raw = verify_model(checkpoint)
-    kw = configure_arm(arm, checkpoint, raw)
+SLICE_INDEX = "e4ed5b06a397c1c6d03d3663bc8ee8b5517e1d66aa6d3151dc524ae0058782c8"
+SLICE_CONFIG = "5b4c60fbd91718acff3bf11232a3c50ae4bac2174c530238c218bf9ef1410ae5"
+SLICE_RECEIPT = "246632f2af163941c3b194e8a878048a20e1611c90de64646aa0f3fc76ebd263"
+SLICE_DEPLOYMENT = DEPLOYMENT.with_name("rollout_1x1_bf16_qualification.json")
+
+
+def checkpoint_config(checkpoint, short):
+    if not short:
+        return verify_model(checkpoint)
+    # Fixed official tensors were verified byte-for-byte at slice construction.
+    # Check their manifest and the four physical shards before opening a server.
+    for name, digest in (("config.json", SLICE_CONFIG), ("model.safetensors.index.json", SLICE_INDEX),
+                         ("official-slice-receipt.json", SLICE_RECEIPT)):
+        if sha256((checkpoint / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"unexpected four-layer official BF16 slice {name}")
+    index = json.loads((checkpoint / "model.safetensors.index.json").read_bytes())
+    if not all((checkpoint / name).is_file() for name in set(index["weight_map"].values())):
+        raise ValueError("missing physical BF16 slice shard")
+    return json.loads((checkpoint / "config.json").read_bytes())
+
+
+def server_args(arm, checkpoint, port, *, short=False):
+    raw = checkpoint_config(checkpoint, short)
+    if short:
+        graph = dict(engine_kwargs(checkpoint)["compilation_config"], cudagraph_capture_sizes=[1, 2, 4],
+                     max_cudagraph_capture_size=4)
+        kw = configure_arm(arm, checkpoint, raw, deployment=SLICE_DEPLOYMENT,
+                           settings=dict(tensor_parallel_size=1, max_num_seqs=4, max_num_batched_tokens=256,
+                                         kv_cache_memory_bytes=2 * 2**30, gpu_memory_utilization=0.8,
+                                         compilation_config=graph))
+    else:
+        kw = configure_arm(arm, checkpoint, raw)
     from skyrl.backends.skyrl_train.inference_servers.utils import build_frozen_vllm_cli_args
     from skyrl.train.config.config import InferenceEngineConfig
 
@@ -37,13 +66,16 @@ def server_args(arm, checkpoint, port):
 
 def serve(args):
     os.environ["VLLM_SERVER_DEV_MODE"] = "1"
-    cli = server_args(args.arm, args.checkpoint, args.port)
+    short = args.qualification_4layer_1gpu
+    count = 1 if short else 4
+    cli = server_args(args.arm, args.checkpoint, args.port, short=short)
+    from skyrl.backends.skyrl_train.inference_servers.utils import VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS
     from skyrl.backends.skyrl_train.inference_servers.vllm_server_actor import _build_and_serve_vllm_server
     from vllm import AsyncEngineArgs
     import torch
 
-    if torch.cuda.device_count() != 4 or any("B200" not in torch.cuda.get_device_name(i) for i in range(4)):
-        raise ValueError("the full-model serving control requires four visible B200s")
+    if torch.cuda.device_count() != count or any("B200" not in torch.cuda.get_device_name(i) for i in range(count)):
+        raise ValueError(f"serving profile requires {count} visible B200 GPU(s)")
     engine = AsyncEngineArgs.from_cli_args(cli)
     cfg = engine.create_engine_config()
     parallel, cache = cfg.parallel_config, cfg.cache_config
@@ -64,24 +96,26 @@ def serve(args):
         "logprobs_mode": cfg.model_config.logprobs_mode,
         "engine_seed": cfg.model_config.seed,
         "generation_config": cli.generation_config,
-        "devices": [str(torch.cuda.get_device_properties(i).uuid) for i in range(4)],
+        "worker_extension": cli.worker_extension_cls,
+        "devices": [str(torch.cuda.get_device_properties(i).uuid) for i in range(count)],
     }
     expect = dict(
-        tp=4,
+        tp=count,
         ep=True,
         cache_dtype="bfloat16",
-        cache_bytes_per_rank=12 * 2**30,
+        cache_bytes_per_rank=(2 if short else 12) * 2**30,
         prefix_cache=True,
         prefix_match_unit=64,
         chunked_prefill=True,
-        max_num_seqs=128,
-        max_num_batched_tokens=4096,
+        max_num_seqs=4 if short else 128,
+        max_num_batched_tokens=256 if short else 4096,
         max_model_len=2048,
         graph_mode="FULL_AND_PIECEWISE",
-        graph_sizes=CAPTURE,
+        graph_sizes=[1, 2, 4] if short else CAPTURE,
         logprobs_mode="raw_logprobs" if args.arm == "isoexec" else "processed_logprobs",
         engine_seed=42,
         generation_config="vllm",
+        worker_extension=VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS,
     )
     for name, value in expect.items():
         if resolved[name] != value:
@@ -212,27 +246,29 @@ async def routed_backend(backend_url, output_dir, timeout):
         process.close()
 
 
-async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer):
+async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *, short=False):
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import RemoteInferenceClient
 
     async with RemoteInferenceClient(
         proxy_url=proxy_url, server_urls=[backend_url], model_name=model, data_parallel_size=1, tokenizer=tokenizer
     ) as client:
-        warm = await wave(client, rows[64:96], 4, 32, model, out / "warmup-trajectories.jsonl")
+        primary, repeats, limit = (4, 2, 4) if short else (128, 4, 1024)
+        warm = await wave(client, rows[64:64 + primary // repeats], repeats, 2 if short else 32,
+                          model, out / "warmup-trajectories.jsonl")
         (out / "warmup.json").write_text(json.dumps(warm) + "\n")
         results = []
         with (out / "rounds.jsonl").open("x") as f:
-            for size in (128, 1, *sizes):
+            for size in (primary, 1, *sizes):
                 for r in range(1 if size == 1 else 2):
                     await client.reset_prefix_cache()
-                    prompts = rows[96:97] if size == 1 else rows[r * 32 : r * 32 + size // 4]
+                    prompts = rows[96:97] if size == 1 else rows[r * 32 : r * 32 + size // repeats]
                     rec = await wave(
-                        client, prompts, 1 if size == 1 else 4, 1024, model, out / f"bs{size}-r{r}-trajectories.jsonl"
+                        client, prompts, 1 if size == 1 else repeats, limit, model, out / f"bs{size}-r{r}-trajectories.jsonl"
                     )
                     rec.update(round=r)
                     print(json.dumps(rec), file=f, flush=True)
                     print(f"SkyRL BS={size} round={r}, {rec['generated']} tokens in {rec['seconds']:.3f}s", flush=True)
-                    if size == 128:
+                    if size == primary:
                         results.append(rec)
     return sum(r["generated"] for r in results) / sum(r["seconds"] for r in results)
 
@@ -241,7 +277,10 @@ async def run(args):
     import aiohttp
     from transformers import AutoTokenizer
 
-    verify_model(args.checkpoint)
+    short = args.qualification_4layer_1gpu
+    raw = checkpoint_config(args.checkpoint, short)
+    if short and args.batch_sizes:
+        raise ValueError("the single-GPU qualification uses fixed BS4 and BS1")
     if len(set(args.batch_sizes)) != len(args.batch_sizes):
         raise ValueError("additional offered batch sizes must be unique")
     rows = json.loads(args.inputs.read_bytes())["prompts"]
@@ -267,10 +306,14 @@ async def run(args):
         "--port",
         str(args.port),
     ]
+    if short:
+        cmd.append("--qualification-4layer-1gpu")
     meta = dict(
+        scope="four-layer one-B200 serving qualification" if short else "full-model four-B200 serving",
+        primary_batch=4 if short else 128,
         arm=args.arm,
         checkpoint=str(args.checkpoint),
-        checkpoint_index_sha256=RELEASE_INDEX,
+        checkpoint_index_sha256=SLICE_INDEX if short else RELEASE_INDEX,
         prompt_manifest_sha256=sha256(args.inputs.read_bytes()).hexdigest(),
         server_endpoint=url,
         router="SkyRL consistent_hash",
@@ -283,6 +326,10 @@ async def run(args):
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1], text=True
         ).strip(),
     )
+    if args.skyrl_source:
+        meta["skyrl_commit"] = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=args.skyrl_source, text=True
+        ).strip()
     (out / "inputs.json").write_text(json.dumps(meta, indent=2) + "\n")
     start = perf_counter()
     workers_dir = out / "loaded-workers"
@@ -311,7 +358,7 @@ async def run(args):
         workers = [json.loads(path.read_bytes()) for path in sorted(workers_dir.glob("rank-*.json"))]
         (out / "worker-models.json").write_text(json.dumps(workers, indent=2) + "\n")
         resolved = json.loads((out / "resolved.json").read_bytes())
-        verify(workers, args.arm, verify_model(args.checkpoint), resolved["devices"])
+        verify(workers, args.arm, raw, resolved["devices"])
         async with routed_backend(url, out, args.health_timeout) as proxy_url:
             init = perf_counter() - start
             (out / "router.json").write_text(
@@ -326,7 +373,7 @@ async def run(args):
                 )
                 + "\n"
             )
-            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer)
+            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short)
         (out / "rollout.json").write_text(
             json.dumps(dict(**meta, init_s=init, generated_tok_s=throughput, primary_rounds=2), indent=2) + "\n"
         )
@@ -347,13 +394,23 @@ def main():
         p = sub.add_parser(action)
         p.add_argument("arm", choices=("native", "isoexec"))
         p.add_argument("--checkpoint", type=Path, required=True)
+        p.add_argument("--qualification-4layer-1gpu", action="store_true",
+                       help="short real HTTP qualification on the verified four-layer BF16 checkpoint")
         p.add_argument("--port", type=int, default=0)
         p.add_argument("--output", type=Path, required=True)
         if action == "run":
+            p.add_argument("--skyrl-source", type=Path,
+                           help="use this SkyRL checkout in the client, router, server and spawned workers")
             p.add_argument("--inputs", type=Path, required=True)
             p.add_argument("--batch-sizes", type=int, choices=(4, 8, 16, 32, 64), nargs="*", default=[])
             p.add_argument("--health-timeout", type=int, default=3600)
     args = ap.parse_args()
+    if getattr(args, "skyrl_source", None):
+        sky = args.skyrl_source.resolve()
+        if not (sky / "skyrl/__init__.py").is_file():
+            ap.error("--skyrl-source must be a SkyRL checkout")
+        sys.path.insert(0, str(sky))
+        os.environ["PYTHONPATH"] = os.pathsep.join((str(sky), os.environ.get("PYTHONPATH", "")))
     if args.action == "serve":
         serve(args)
     else:
