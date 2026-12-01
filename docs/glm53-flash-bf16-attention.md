@@ -90,6 +90,35 @@ done
 
 Official layer-3 B64/C512 rank-local graph medians were 178.18→141.03 µs at H16 and 174.09→134.95 µs at H8. H16 8×128 prefill ending at C512 was 722.60→619.21 µs. Each row includes the model's Q/KV/index projections, all four cache updates, selector lists and absorbed attention. Native full-layer instrumentation and inter-rank O are outside this experiment. [Raw times and bit counts](glm53-flash-bf16-attention-native.jsonl)
 
+## Experiments and outstanding coverage at the shared-host stop
+
+The H16 gated norm used 66.43 / 145.60 µs (IsoExec / native) on B64 decode and 38.78 / 82.69 on 8×128 prefill. On the trainer T512 it used 106.11 / 410.08 in forward and 358.94 / 615.46 in the retained backward. All four are eager event spans on seeded activations, nine clean rounds each. The serving control is vLLM's explicit CUDA implementation. Inductor can compile the stock decomposed implementation as part of a larger region. The training control is the FLA 0.6.0 module with BF16 weights.
+
+| Experiment, source commit | Stage and shape | Baseline IsoExec µs | Candidate µs | Matched native µs | Scope |
+| --- | --- | ---: | ---: | ---: | --- |
+| KDA prefill gate/beta fusion, `28bc9689` | H16, B8×T128 | 76.54 | 66.91 | 32.58 | CUPTI totals. The bounded gate stays FP32, sigmoid beta rounds to BF16 as declared, then the original chunk reduction proceeds. |
+| Same | H8, B8×T128 | Pending | 55.65 | 22.98 | CUPTI totals. Both H16 and H8 agree exactly with the original scheduled outputs and cache states at nine independently checked prefix boundaries, including 63, 64 and 65. |
+| KDA closing transpose and state pass, `e48c5a1e` | H16, B64 all close | 170.14 | 122.94 | 22.59 | CUPTI totals. Aligned 16-byte XOR permutation in shared memory and inlined accumulation reduce row/state to 43.58/75.23 µs. The stored global record layout stays identical. |
+| Same | H16, B64 all start | 27.55 | 28.67 | 22.30 | CUPTI totals. The all-start case shows a 4.1% regression. |
+| Same | H8, B64 all close | Pending | 67.04 | 12.22 | CUPTI totals. Validate a distribution of open positions before estimating production impact. |
+| Live length for sparse leaf, `05f5ef63` | H16 B64 C512, table capacity 2048 | 41.58 | 19.09 | 27.39 | CUDA graph. Uses the existing one-CTA kernel's device member length. Output and LSE match the scored schedule on three successive replay input sets. |
+| Same | H8 B64 C512, table capacity 2048 | 41.50 | 19.07 | 25.71 | CUDA graph. Native receives matching per-row lengths. |
+
+H16 KDA fused prefill checked 2,097,152 scheduled BF16 output elements and 18,874,368 FP32 state elements across varying chunk boundaries. H8 checked 1,048,576 and 9,437,184 respectively. Each comparison also checks unchanged physical record bytes against the explicit-gate path. The fused-prefill branch `perf/glm53-bf16-kda-gate-prefill` exposes engine opt-in `ISOEXEC_GLM53_KDA_PREFILL_GATE=1` after `4c85957b`. The leaf's optional length wiring is in `perf/glm53-bf16-short-selector` at `9c6d1094`. Whole checkpoint layer validation of these two later extensions remains pending. The earlier bounded member program alone has the official H8/H16 layer receipts above.
+
+```bash
+# Run from the prefill experiment checkout.
+"$PY" scripts/bench_glm_flash_bf16_attention.py kda prefill --fused-gate --batch 8 --tokens 128 --heads 16 --profile
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_layer.py --checkpoint "$MODEL" --batch 8 --tokens 128 --heads 16 --profile
+# The baseline and closing-state checkouts (at fa543fcb and 8708c1d6) accept the same command.
+"$PY" scripts/bench_glm_flash_bf16_attention.py kda decode --heads 16 --batch 64 --mixed-positions --profile
+# Run from the short-selector experiment checkout.
+"$PY" scripts/bench_glm_flash_bf16_attention_short.py --checkpoint "$MODEL" --heads 16 --batch 64 --context 512 --live-lengths
+"$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --compare-live --decode --heads 16 --rows 64 --context 512 --table-context 2048
+```
+
+Each KDA candidate was profiled in a separate clean run from its original baseline. Capture-level throughput, checkpoint-derived KDA state after a trainer update and the distribution of production chunk positions require engine runs. Dedicated mixed-position, official KDA block and longer-context live-length controls were queued when the shared host stopped GPU tests. The H16 live-length C1536 attempt had zero clean rounds. The H8/H16 native conv, KDA input projection, index-cache update, Megatron selector, trainer KDA and absorbed MLA VJPs also await uncontended paired receipts. Their builders and the archived results at different shapes are linked in the preceding tables.
+
 ## Run on one allocated B200
 
 Use the setup and pinned environment in the four-node instructions. Set `PYTHONPATH` to the audited IsoExec checkout and the public SkyRL fork. Run from the repository root with one visible GPU. Every tested head count measures a rank-local shard; TP4/8 communication and prefix-copy scheduling require running engines at those degrees. Use a separate process per cell so one unsupported native shape records a failure and leaves other cells runnable.
