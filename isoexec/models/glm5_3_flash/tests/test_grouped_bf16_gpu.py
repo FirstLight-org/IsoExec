@@ -279,3 +279,127 @@ def test_shared_rows_extreme_finite():
         assert torch.equal(folded.view(torch.int16), expected.view(torch.int16))
         home = call(fold_returned_roots, roots[:8].float()[None], weights, roots[8:].bfloat16())
         assert torch.equal(home.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("leaves", [1, 2])
+def test_grouped_wgrad_padded_and_unused(experts, leaves):
+    """The K-grouped weight-gradient program is the same ordinary BF16 gradient at every active named tensor."""
+    from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
+    from isoexec.ops.moe.moe_sm100.grouped_wgrad import weight_grads
+
+    install_projection_gemm()
+    torch.manual_seed(718)
+    rows = torch.randn((273, 4096), dtype=torch.bfloat16, device="cuda")
+    dy = torch.randn((273, 4096), dtype=torch.bfloat16, device="cuda")
+    # Cross the 128-row tile boundary, skip one active field and all weights of another active expert.
+    bounds, needs = [0, 5, 5, 134, 136, 273], [True, True, True, True, True, False, False, False, True, True]
+    actual = call(weight_grads, rows, dy, bounds, 2, 2048, needs, [None] * 10)
+    for i, got in enumerate(actual):
+        expert, field = divmod(i, 2)
+        lo, hi = bounds[expert:expert+2]
+        if not needs[i] or lo == hi:
+            assert got is None
+            continue
+        d = dy[lo:hi, field * 2048:(field+1) * 2048].contiguous()
+        if leaves == 1:
+            want = torch.mm(d.t(), rows[lo:hi])
+        else:
+            want = torch.ops.aten.mm.out(d.t(), rows[lo:hi], out=torch.empty_like(got))
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@torch.no_grad()
+def test_grouped_grad_smoke():
+    from isoexec.ops.moe.moe_sm100.grouped_dgrad import input_grad
+    from isoexec.ops.moe.moe_sm100.grouped_wgrad import weight_grads
+
+    x = torch.ones((3, 256), device="cuda", dtype=torch.bfloat16)
+    dy = torch.ones((3, 256), device="cuda", dtype=torch.bfloat16)
+    bounds = [0, 1, 1, 3]
+    ws = [torch.full((128, 256), v, device="cuda", dtype=torch.bfloat16) for v in (1., 2., 4., 8., -2., 3.)]
+    dx = call(input_grad, dy, ws, bounds, 2, 128)
+    expected = torch.tensor((384., 128., 128.), device="cuda", dtype=torch.bfloat16)
+    assert torch.equal(dx, expected[:, None].expand_as(dx))
+    grads = call(weight_grads, x, dy, bounds, 2, 128, (True,) * 6, (None,) * 6)
+    assert grads[2] is grads[3] is None
+    for i, n in ((0, 1), (1, 1), (4, 2), (5, 2)):
+        assert (grads[i] == n).all().item()
+
+
+def test_owner_weight_update(experts):
+    """Compare three optimizer iterations on reused owner descriptors, including a storage replacement."""
+    from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
+
+    install_projection_gemm()
+    torch.manual_seed(980)
+    trainable = [seams.MlpWeights(*(seams.ProjWeight(p.master.detach().clone().requires_grad_(), name=p.name)
+                                  for p in (e.gate, e.up, e.down))) for e in experts]
+    w = seams.MoeWeights(torch.zeros((4, 4096), device="cuda", dtype=torch.bfloat16),
+                         torch.zeros(4, device="cuda"), trainable, 2)
+    ref = Bf16CheckpointProjections(None, 8, 128)
+    ref.grouped = False
+    x = torch.randn((6, 4096), device="cuda", dtype=torch.bfloat16).requires_grad_()
+    dy = torch.randn_like(x, dtype=torch.float32) * .5
+    routes = ((0, 2, 0, 0, 2, 2), (1, 3, 1, 3, 0, 3), (0, 2, 0, 0, 2, 2))
+    for step, route in enumerate(routes):
+        ids = torch.tensor(route, device="cuda", dtype=torch.int32)
+        weights = [p.master for e in trainable for p in (e.gate, e.up, e.down)]
+        want = call(ref._owned_roots, x, ids, w)
+        expected = call(torch.autograd.grad, want, (x, *weights), dy, allow_unused=True)
+        got = call(grouped_bf16.owner_roots, x, ids, w, 128)
+        grads = call(torch.autograd.grad, got, (x, *weights), dy, allow_unused=True)
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+        for actual, reference in zip(grads, expected):
+            if reference is None:
+                assert actual is None
+            else:
+                assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+        if step == 0:
+            original_output = got.detach()
+        if step == 2:
+            assert not torch.equal(got, original_output)
+            break
+        with torch.no_grad():
+            for p, grad in zip(weights, grads[1:]):
+                if grad is not None:
+                    p.add_(grad, alpha=-.001)
+            if step == 1:
+                old = trainable[0].down.master
+                trainable[0].down.master = old.detach().mul(.5).requires_grad_()
+                assert trainable[0].down.master.data_ptr() != old.data_ptr()
+                ref.refresh([w])
+
+
+@pytest.mark.parametrize("fields", [1, 2])
+def test_owner_grad_signed_edges(experts, fields):
+    from isoexec.models.deepseek_v4_1_flash.providers import install_projection_gemm
+
+    install_projection_gemm()
+    ref = Bf16CheckpointProjections(None, 8, 128)
+    ref.grouped = False
+    names = ("gate", "up") if fields == 2 else ("down",)
+    params = [seams.ProjWeight(getattr(e, n).master.detach().requires_grad_(), name=getattr(e, n).name)
+              for e in experts[:2] for n in names]
+    weights = [p.master for p in params]
+    width, k = weights[0].shape
+    # Exact BF16 payloads cover both zero signs, the first two denormals, the normal boundary,
+    # and ordinary values. A separate pattern along each axis prevents wholesale cancellation.
+    patterns = torch.tensor([0, -32768, 1, -32767, 2, 127, -32641, 128, -32640,
+                             16128, -16640, 16256, -16512], device='cuda', dtype=torch.int16).view(torch.bfloat16)
+    def payload(n, step):
+        index = torch.arange(5 * n, device='cuda').view(5, n)
+        return patterns[(index * step + index[:, :1] // n) % len(patterns)]
+    x = payload(k, 3).requires_grad_()
+    dy = payload(width * fields, 5)
+    ids = torch.tensor([[0], [0], [0], [1], [1]], device='cuda', dtype=torch.int32)
+    plan = ops.route(ids, 2).grouped
+    projection = ExpertLinear.bind(weights, paired=fields==2, target_batch=128)
+    reference_y = torch.cat([torch.cat([ref.linear(part, params[e*fields+f]) for f in range(fields)], dim=1)
+                             for e, part in enumerate(x.split([3, 2]))])
+    expected = call(torch.autograd.grad, reference_y, (x, *weights), dy, allow_unused=True)
+    actual_y = call(projection, x, plan)
+    actual = call(torch.autograd.grad, actual_y, (x, *weights), dy, allow_unused=True)
+    assert torch.equal(actual_y.view(torch.int16), reference_y.view(torch.int16))
+    for got, want in zip(actual, expected, strict=True):
+        assert want.count_nonzero().item() > 0
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))

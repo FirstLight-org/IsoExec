@@ -117,9 +117,21 @@ class _Linear(torch.autograd.Function):
         from isoexec.ops.mm.wgrad import weight_grad
 
         rows, offsets, *weights = ctx.saved_tensors
-        dx = torch.empty_like(rows) if ctx.needs_input_grad[0] else None
-        dweights = [None] * len(weights)
         bounds = offsets.tolist()
+        grouped_dx = None
+        if os.environ.get("ISOEXEC_GROUPED_BF16_DGRAD") == "1" and ctx.needs_input_grad[0]:
+            from .grouped_dgrad import input_grad
+
+            grouped_dx = input_grad(dy, weights, bounds, ctx.fields, ctx.width)
+        dx = grouped_dx if grouped_dx is not None else (torch.empty_like(rows) if ctx.needs_input_grad[0] else None)
+        grouped_dw = None
+        if os.environ.get("ISOEXEC_GROUPED_BF16_WGRAD") == "1" and any(ctx.needs_input_grad[3:]):
+            from .grouped_wgrad import weight_grads
+
+            grouped_dw = weight_grads(rows, dy, bounds, ctx.fields, ctx.width, ctx.needs_input_grad[3:], ctx.sinks)
+        dweights = [None] * len(weights) if grouped_dw is None else grouped_dw
+        if (dx is None or grouped_dx is not None) and (grouped_dw is not None or not any(ctx.needs_input_grad[3:])):
+            return dx, None, None, *dweights
         for e, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
             if lo == hi:
                 continue
@@ -128,7 +140,7 @@ class _Linear(torch.autograd.Function):
                 i = e * ctx.fields + field
                 w = weights[i]
                 grad = dy[lo:hi, field * ctx.width:(field + 1) * ctx.width].contiguous()
-                if dx is not None:
+                if dx is not None and grouped_dx is None:
                     if ctx.leaves > 1:
                         # Match _MmFn.backward even in a runtime that overrides the default mm overload.
                         part = torch.ops.aten.mm.out(grad, w, out=torch.empty_like(x))
@@ -138,7 +150,7 @@ class _Linear(torch.autograd.Function):
                         dx[lo:hi].add_(part)
                     else:
                         dx[lo:hi].copy_(part)
-                if ctx.needs_input_grad[3 + i]:
+                if grouped_dw is None and ctx.needs_input_grad[3 + i]:
                     dweights[i] = (weight_grad(grad, x, w, ctx.sinks[i]) if ctx.leaves > 1
                                    else torch.mm(grad.t(), x))
         return dx, None, None, *dweights
