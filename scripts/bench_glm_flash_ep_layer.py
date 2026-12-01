@@ -115,10 +115,17 @@ def load_layer(path, layer_index, cfg, ep, device, deployment_path=None):
     if (native.ep_size, native.tp_size, native.n_local_physical_experts) != (ep.size, ep.size, len(ep.owned)):
         raise RuntimeError(f"native sharding differs from IsoExec: {info}")
     weights = MoeWeights(router, bias, experts, geom.num_experts_per_tok, ids=ep.local)
+    explicit_deployment = deployment_path is not None
     if deployment_path is None:
         filename = "node4x8_gsm8k.json" if fp8 else "node4x8_gsm8k_bf16.json"
         deployment_path = Path(glm_config.__file__).parent / "deploy" / filename
     deployment = glm_config.Deployment.load(deployment_path)
+    if explicit_deployment:
+        from isoexec.ops.mm.mm_sm100 import segments
+
+        if segments.TARGET_BATCH != deployment.target_batch:
+            raise ValueError(f"ISOEXEC_TARGET_BATCH bound at import ({segments.TARGET_BATCH}) differs from "
+                             f"the deployment declaration ({deployment.target_batch})")
     geometry = glm_config.geometry(json.loads((Path(path) / "config.json").read_bytes()))
     glm_config.admit(geometry, deployment)
     if (deployment.projection == "fp8_checkpoint") != fp8:
@@ -325,11 +332,11 @@ def run(args, cfg, device):
                 return native(x)
         # Keep the lookup geometry active for every native call, including graph capture.
         # Otherwise irregular row counts revert to FlashInfer's default power-of-two buckets.
-        with set_forward_context(None, cfg, num_tokens=tokens), autotune(False, tuning_buckets=(tokens,), round_up=True):
+        with set_forward_context(None, cfg, num_tokens=tokens), autotune(tune_mode=False, tuning_buckets=(tokens,), round_up=True):
             modes = {"isoexec": os.environ["ISOEXEC_GLM53_EP_OVERLAP"]}
             with autotune(cache=getattr(args, "native_tuning_cache", None)):
                 theirs()
-            if info["backend"] == "TrtLlmBf16ExpertsMonolithic":
+            if info.get("backend") == "TrtLlmBf16ExpertsMonolithic":
                 local_tactic = native_bf16_tactic(theirs)
                 tactics = [None] * ep.size
                 dist.all_gather_object(tactics, local_tactic, group=ep.comm.group)

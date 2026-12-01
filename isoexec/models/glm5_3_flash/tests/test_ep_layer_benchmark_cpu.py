@@ -49,15 +49,28 @@ def test_two_prefill_captures_release_previous_graphs_outside_capture(monkeypatc
     monkeypatch.setattr(bench.torch.cuda, "CUDAGraph", Graph)
     monkeypatch.setattr(bench.torch.cuda, "graph", record)
     monkeypatch.setattr(bench.graphs, "capture", lambda: record(Graph()))
-    monkeypatch.setattr(bench, "autotune", lambda **kw: nullcontext())
+    contexts = []
+    @contextmanager
+    def tune(**kw):
+        contexts.append(kw)
+        try:
+            yield
+        finally:
+            contexts.pop()
+
+    def native(x):
+        assert contexts[0] == dict(tune_mode=False, tuning_buckets=(x.shape[0],), round_up=True)
+        return x
+
+    monkeypatch.setattr(bench, "autotune", tune)
     monkeypatch.setattr(bench, "set_forward_context", lambda *args, **kw: nullcontext())
     monkeypatch.setattr(bench, "graph_capture", lambda _: nullcontext(SimpleNamespace(stream=None)))
     monkeypatch.setattr(bench, "measure", lambda funcs, *_, **kwargs: ({}, {k: [1.] for k in funcs}, [True]))
     weights = SimpleNamespace(router=torch.zeros((1, 4)), top_k=8)
-    monkeypatch.setattr(bench, "load_layer", lambda *args: (lambda x: x, SimpleNamespace(moe=lambda x, *a, **kw: x),
+    monkeypatch.setattr(bench, "load_layer", lambda *args: (native, SimpleNamespace(moe=lambda x, *a, **kw: x),
                                                            weights, {}))
     cfg = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(n_routed_experts=1)))
-    args = SimpleNamespace(checkpoint=None, layer=3, decode=[1, 2], prefill=[46, 58, 91], rounds=1,
+    args = SimpleNamespace(checkpoint=None, deployment=None, seed=811, inference_mode=False, layer=3, decode=[1, 2], prefill=[46, 58, 91], rounds=1,
                            replays=1, capture_prefill=True, control_overlap="serial", profile=False,
                            observed={}, graph_observed={}, rl_capture_sizes=[], post_down_mega=False, activation_corpus=None)
     bench.run(args, cfg, torch.device("cpu"))
@@ -115,3 +128,17 @@ def test_native_dispatch_is_restored(monkeypatch):
     register()
     env.native()
     assert env._dispatch() == env.dispatch and module.matmul_persistent is stock
+
+
+@pytest.mark.parametrize("tactic,valid", [([7, 62], True), (-1, False), ([-1, -1], False)])
+def test_observe_native_runtime_tactic(monkeypatch, tactic, valid):
+    tuner = SimpleNamespace(choose_one=lambda *args: ("MoERunner", tactic))
+    monkeypatch.setattr(bench.AutoTuner, "get", lambda: tuner)
+    def forward():
+        return tuner.choose_one("flashinfer::trtllm_bf16_moe")
+
+    if valid:
+        assert bench.native_bf16_tactic(forward) == tactic
+    else:
+        with pytest.raises(RuntimeError, match="requires a tuned"):
+            bench.native_bf16_tactic(forward)
