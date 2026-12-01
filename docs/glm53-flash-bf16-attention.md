@@ -594,6 +594,31 @@ Each median has eleven uncontended eight-replay intervals with identical positio
 "$PY" scripts/bench_glm_flash_bf16_attention_page_move.py --heads 1 --batch 23 --mode edges --small
 ```
 
+### Narrow-channel decode convolution for dim-first windows and FP32 taps
+
+The captured convolution update formerly mapped 32 threads with eight channels each to a CTA at larger batches. An existing 128-thread plan assigns two channels to each thread, with the same 256 channels per CTA. The updated default chooses this plan for BF16 channel-major three-tap windows and FP32 weights when the caller leaves both tile parameters unspecified. It uses the original multiply/add decisions, activation and BF16 output conversion. The native vLLM GLM layer also loads its four taps in FP32. The isolated benchmark uses official layer-0 weights, the pitched projection, permutations of physical pages, the scheduled recurrence-plus-window page stride and the stock cache's own layout. It restores all three previous tap values and the input before every timed graph replay. Every IsoExec plan matched the frozen output and updated windows bit for bit. All stock runs checked the window exactly and the activation numerically. [Convolution dispatch](../isoexec/ops/gdn/conv_sm100/ops.py) · [Five-plan sweep, all samples, CUDA kernels and frozen operands](glm53-flash-bf16-attention-native.jsonl)
+
+| Rank geometry and rows | 32 threads × 8 channels, µs | 128 × 2, µs | Stock, µs | 128 × 2 / stock |
+| --- | ---: | ---: | ---: | ---: |
+| H16/B128 | 18.39 | 10.93 | 10.82 | 1.009× |
+| H8/B128 | 12.47 | 8.58 | 8.56 | 1.003× |
+| H16/B79 | 14.34 | 10.23 | 10.44 | 0.980× |
+| H8/B167 | 14.41 | 8.96 | 8.76 | 1.023× |
+| H16/B23 | 10.82 | 11.32 | 10.83 | 1.045× |
+
+Every cell has twelve uncontended intervals, each the average of eight independently timed one-call graph replays. At B23 the previous default was already 128 × 2. A second experiment loaded the frozen Python update from its exact source revision, captured it alongside the new default and stock, and timed the entire official KDA layer through the local O on each rank. The three arms used the same activations, prompt lengths and chunk positions.
+
+| Official layer 0 | Previous, µs | Narrow-channel plan, µs | Stock, µs | New / stock |
+| --- | ---: | ---: | ---: | ---: |
+| H16/B128, rolling | 112.49 | 104.12 | 84.45 | 1.233× |
+| H8/B128, rolling | 78.36 | 74.10 | 52.88 | 1.401× |
+| H16/B79, rolling | 86.57 | 80.78 | 67.44 | 1.198× |
+| H8/B167, long rolling | 88.46 | 82.54 | 64.83 | 1.273× |
+| H16/B79, fixed row 1 | 77.82 | 73.73 | 71.71 | 1.028× |
+| H16/B79, fixed row 63 | 184.32 | 180.19 | 71.65 | 2.515× |
+
+CUPTI located the H16/B128 change in the actual layer convolution, which went from 14.37 to 6.94 µs against 7.14 µs for stock. H8/B128 went from 8.70 to 4.51 µs against 4.54 µs. In the full local layer's rolling controls, recurrent KDA still accounts for most of the gap. The combined four-layer checkout with fused prefix-page transitions and the convolution change passed three real 4096-token GSM8K waves with the preceding token and chosen-logprob hash and the cold, cached, reset and trainer-oracle checks. [Commands, graph errors, frozen cache checks and CUDA profiles](glm53-flash-bf16-attention-native.jsonl)
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
