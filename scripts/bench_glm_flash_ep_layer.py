@@ -15,7 +15,7 @@ import torch.distributed as dist
 import pynvml
 from flashinfer import autotune
 from safetensors import safe_open
-from vllm.config import KernelConfig, ModelConfig, ParallelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import KernelConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import (destroy_distributed_environment, destroy_model_parallel,
                               get_ep_group, get_tp_group, init_distributed_environment, initialize_model_parallel)
 from vllm.distributed.parallel_state import graph_capture
@@ -459,7 +459,10 @@ def main():
     # The FP8 comparison pins the existing TRT-LLM control. BF16 uses the native serving backend
     # selected for the published checkpoint; its actual kernel class is retained in every measurement.
     kernels = KernelConfig(moe_backend="flashinfer_trtllm") if model.quantization is not None else KernelConfig()
-    cfg = VllmConfig(model_config=model, parallel_config=pc, kernel_config=kernels)
+    scheduler = SchedulerConfig.default_factory(
+        max_model_len=model.max_model_len,
+        max_num_batched_tokens=max([SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS, *args.decode, *args.prefill]))
+    cfg = VllmConfig(model_config=model, parallel_config=pc, kernel_config=kernels, scheduler_config=scheduler)
     with set_current_vllm_config(cfg), torch.no_grad():
         init_distributed_environment(size, rank, "env://", local)
         initialize_model_parallel(size)
