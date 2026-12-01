@@ -1,0 +1,43 @@
+# Four-node GLM-5.3-Flash BF16 training capacity
+
+The full SkyRL recipe launches one 32-rank trainer with TP4, DP8, EP32 and ETP1. Each node also hosts one TP8/EP8 rollout engine. Training and rollout alternate on the same GPUs. The estimate below uses the official 45-layer text tower, all routed experts trainable, the released BF16 model, and one optimizer step over the complete registered parameter set.
+
+| Estimated storage | Native Megatron | IsoExec |
+| --- | ---: | ---: |
+| Registered parameters per trainer GPU | 22.352 GiB | 24.650 GiB |
+| FP32 main-gradient buffer per trainer GPU | 44.265 GiB | 48.991 GiB |
+| Parameters plus gradients per trainer GPU | 66.617 GiB | 73.641 GiB |
+| Trainable parameter copy in host memory per 8-GPU node during rollout | 177.589 GiB | 195.976 GiB |
+| Frozen parameters per 8-GPU node, available for file-backed offload | 1.225 GiB | 1.225 GiB |
+| FP32 Adam files, average unpadded bytes per rank | 109.606 GiB | 122.215 GiB |
+| FP32 Adam files per 8-GPU node | 876.851 GiB | 977.720 GiB |
+| FP32 Adam files across all four nodes | 3.425 TiB | 3.819 TiB |
+| Logical read plus write for one full update per node | 1,753.702 GiB | 1,955.439 GiB |
+
+The two parameter layouts differ. Each trainer rank holds the same 9,512,681,472 routed expert elements. IsoExec also holds 1,056,964,608 shared-expert BF16 elements and 49,545,216 router elements per rank. Its MoE backward produces one EP-summed gradient for these tensors on all EP members, and Megatron updates them through expert DP degree one. Native shards the shared experts at TP4 (264,241,152 elements per rank) and shards the optimizer for both shared experts and router at ordinary DP8. The input embedding is replicated on an IsoExec trainer and vocabulary-sharded on native. Both heads are vocabulary-sharded. Native preserves FP32 mHC weights through the BF16 module conversion.
+
+## Device and host working sets
+
+A local B200 reported 183,359 MiB of HBM (179.06 GiB). The static trainer arithmetic leaves about 105.42 GiB on IsoExec and 112.44 GiB on native before activation graphs, GEMM/collective workspace, optimizer and sync temporaries, DDP padding, and CUDA allocations. The trainer budget is 1,536 tokens per microbatch. Peak allocation and a successful full update at this budget require a live run. Megatron's parameter offload keeps a pinned CPU copy of its trainable DDP parameter buffers. Its gradient offload releases the GPU buffer and allocates it again on wake. The host budgets above exclude pinned optimizer staging, the checkpoint loader, filesystem cache, Ray, vLLM, and temporary copies during initialization. SkyRL uses vLLM sleep level 2 on this full-parameter recipe and resends policy weights on wake.
+
+One IsoExec TP8/EP8 rollout rank holds **76.191 GiB** of registered text weights. An 88% vLLM budget on the measured B200 leaves at most 81.383 GiB for KV, CUDA graphs, buffers and runtime. At 1.543 GiB per independent 1,536-token IsoExec context, the theoretical bound is 52 such contexts per engine before those other allocations. Shorter math responses and shared prefix blocks alter resident concurrency. The configured limit of 128 sequences is a scheduler ceiling. The comparable native KV layout and actual allocation are engine startup measurements.
+
+## Disk program and step time
+
+The four-node shell launcher overrides the Python defaults. It disables CPU Adam and configures SkyRL's disk-backed distributed optimizer with FP32 moments, 16,000,000-element chunks and a 64 MiB pinned staging buffer per state file. A BF16 model element takes 12 disk bytes for FP32 main, first and second moment. An FP32 model element takes 8 disk bytes for the moments. Its parameter buffer holds the main directly. Each dense parameter contributes its optimizer-DP shard and each local routed expert contributes the whole tensor. Parameter grouping and bucket/chunk alignment can increase physical reservation. Frozen parameters have no Adam state. The per-node figures apply to node-local storage at balanced placement. A shared filesystem must cover the aggregate. The native and IsoExec runs use distinct directories. SkyRL removes state files on successful trainer cleanup. Failed or overlapping runs can retain both allocations.
+
+SkyRL reserves the state file up front and streams one chunk at a time through the regular GPU Adam implementation. A full BF16 chunk holds 183.1 MiB of FP32 state on GPU, in addition to the resident DDP buffer and Adam scratch. During an update the backend reads and writes every live chunk through the pinned staging buffer. The logical byte totals imply about **175 s native and 196 s IsoExec** at a sustained end-to-end read-plus-write rate of 10 GiB/s per node, a 1.115× byte ratio. Those are bandwidth scenarios. Filesystem cache, asynchronous writeback, GPU/host transfer, concurrent ranks and scratch-device sharing determine elapsed time. Record allocated state-file sizes plus host, filesystem and block-device counters around real updates to distinguish logical traffic from storage traffic.
+
+The benchmark needs space at `ADAM_ROOT` on each participating node, available for the entire run. On the local shared development node during the audit, `/raid` had under 60 GiB free, the root filesystem had 219 GiB free, and the example `/local/nvme` path was absent. Those mounts cannot hold either local optimizer allocation. SkyRL rejects tmpfs for this backend. Available storage, page cache, fabric, and per-phase high-water marks on the four destination nodes still require verification.
+
+## Reproduce the geometry without a GPU
+
+Run in the released IsoExec and SkyRL environments. The optional native path invokes the GLM model provider on meta tensors using PyTorch's fake process-group backend for rank metadata. The provider's constructors receive a meta device at CUDA availability checks. The script enforces meta allocation for every native parameter and applies the actual mixed-precision conversion. It reads requires-grad and optimizer-group flags after placement. The IsoExec path narrows every layer's held experts, performs the shared TP sharder, applies the active placement, and marks declared expert parameters just as the Megatron binding does.
+
+```bash
+CUDA_VISIBLE_DEVICES='' PYTHONPATH="$ISOEXEC_ROOT:$SKYRL_ROOT" \
+  "$RUNTIME/venv/bin/python" "$ISOEXEC_ROOT/scripts/estimate_glm_flash_bf16_training_capacity.py" \
+  "$BF16_MODEL" --include-native --output capacity.json
+```
+
+Add `--trainer-rank 31 --engine-rank 7` to inspect the opposite ends of the same groups. The 288 experts divide evenly across both placements. All byte counts exclude alignment, module buffers, activations and external allocator memory. For an actual run, collect every rank's optimizer allocation log, per-phase peak HBM/RSS, engine KV blocks and concurrent sequences, and the SkyRL step and weight-sync times alongside the rank/host map.
