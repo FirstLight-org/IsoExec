@@ -481,6 +481,41 @@ ncu --import "$RUN_ROOT/mixed.ncu-repz" --page raw --csv --print-units base
 
 Use the report suffix emitted by the installed profiler (the recorded CUDA 13.2 environment produced .ncu-repz files).
 
+### Sparse BF16 trainer backward with coalesced key gathering
+
+The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
+
+A single B200 alternated three implementations using the same inputs, saved forward tensors and output cotangent. Control uses the half-band execution with ATen's gather. The stock scope is Megatron's unfused absorbed DSA, including its query absorption and value-up. Each median below uses nine uncontended intervals of a retained backward. The separate CUPTI sample sums the time of all gathers in that backward. Timings are microseconds.
+
+| Local heads / tokens | Half-band control | Coalesced gather | Stock | Coalesced / control | Coalesced / stock | Gather kernels, control / coalesced |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H8 / 383 | 1134.50 | 1125.28 | 1546.21 | 0.992× | 0.728× | 60.35 / 23.97 |
+| H16 / 863 | 1973.60 | 1816.03 | 2113.57 | 0.920× | 0.859× | 299.39 / 100.03 |
+| H16 / 977 | 2171.04 | 1874.56 | 2117.66 | 0.863× | 0.885× | 383.71 / 123.71 |
+| H32 / 1181 | 2882.18 | 2537.86 | 4838.66 | 0.881× | 0.525× | 508.83 / 166.21 |
+| H16 / 1699 | 4344.51 | 3617.66 | 4883.39 | 0.833× | 0.741× | 962.20 / 311.33 |
+
+Every row matched the control's output, dQ, dlatent and dweights byte for byte. Additional independent-process runs with two distinct CUDA binaries matched SHA-256 for all 35,056,128 output/gradient elements at H8/H16/H64 with BF16 and FP8 caches. The standalone gather test covers pitched indices, offset key storage, partial warps, both zeros, infinities and NaN payloads. The emitted gather SASS has 128-bit loads and stores with no atomics. Measurements cover seeded BF16 trainer inputs and a single rank. The smallest full backward changed by 0.8%; the four larger ones sped up by 8.0–16.7% against the common half-band control. [Three-way comparison and independent checks](glm53-flash-bf16-attention-native.jsonl)
+
+Reproduce on one allocated B200 with the pinned trainer runtime. The benchmark loads the control Python function from the specified worktree. It uses identical contraction kernels for both timed IsoExec arms and checks all three gradients and the forward output before timing.
+
+~~~bash
+git worktree add --detach "$RUN_ROOT/sparse-half" eb38ced3f84dd17c1e24b5ba82fd4bf9e5ef7c72
+git worktree add --detach "$RUN_ROOT/sparse-gather" 3ed2db3e29fcb95d2a840fe212213676b19c1608
+cd "$RUN_ROOT/sparse-gather"
+export PYTHONPATH="$PWD"
+"$PY" -m pytest -q isoexec/ops/attention/sparse_sm100/tests/test_bwd_gpu.py::test_gather_keys_matches_every_bf16_bit
+while read -r heads tokens; do
+  "$PY" scripts/bench_glm_flash_bf16_attention_sparse_gather.py --control-tree "$RUN_ROOT/sparse-half" --heads "$heads" --tokens "$tokens" --rounds 9
+done <<'SHAPES'
+8 383
+16 863
+16 977
+32 1181
+16 1699
+SHAPES
+~~~
+
 ## Matched B200 serving stages and trainer selection
 
 Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
