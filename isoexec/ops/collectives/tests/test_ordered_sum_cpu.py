@@ -25,6 +25,12 @@ def _worker(rank, rendezvous):
         for dtype in (torch.bfloat16, torch.float32, torch.float64):
             result = ordered_sum(torch.full((7,), float(rank), dtype=dtype), chunk_elements=3)
             assert result.dtype == dtype and torch.equal(result, torch.full_like(result, 3))
+        # Owner-distributed transport must preserve every column and the sign/cancellation-sensitive
+        # source order, including a multi-block transfer whose final stripe needs padding.
+        t = torch.arange(31, dtype=torch.float32)
+        terms = [(t - 15) * 2**24, t + 1, (15 - t) * 2**24]
+        expected = (terms[0] + terms[1]) + terms[2]
+        assert torch.equal(ordered_sum(terms[rank], chunk_elements=3), expected)
         subgroup = dist.new_group([0, 2])
         if rank != 1:
             assert ordered_sum(torch.tensor([rank + 1.0]), subgroup).item() == 4
