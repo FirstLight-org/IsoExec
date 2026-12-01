@@ -90,6 +90,8 @@ The full-checkpoint host inventory gives 72.2 GiB accounted per IsoExec trainer 
 
 ## Operator report for the four-node owner
 
+Run the matched FP8 MoE layer benchmark on **one** of the four nodes before allocating all nodes to GSM8K. The rollout engine uses one node per TP8/EP8 group. Both arms load the same layer of the FP8 release and include the router, top-8, routed and shared experts, and the communication each runtime needs to produce replicated BF16 output. Report the slowest rank per round. This control also works on smaller TP=EP groups. [Command and measurement boundaries](glm53-flash-kernel-replay.md#matched-fp8-moe-layer-on-one-node)
+
 Before selecting an overlap mode, run the EP8 graph-replay audit on one B200 node. It uses identical FP8 expert weights for the serial and overlap arms. For a five-step IsoExec run with dense shared computation during dispatch, export `ISOEXEC_GLM53_EP_OVERLAP=dispatch_dense` before starting its launcher and choose a fresh `RUN_ROOT`. Record the mode in the report. Keep the native GSM8K results labeled as the BF16-conversion control. [EP8 commands and wire-format audit](glm53-flash-kernel-replay.md#glm-fp8-expert-parallelism)
 
 Keep kernel profiling separate from the five unprofiled update timings. Report the exact engine versions and backend lines from both arms. The archived evidence identifies the highest-priority open pairs as the default chunk KDA vs FlashKDA prefill / fused recurrent decode, BF16-latent sparse attention vs the backend actually selected, BF16 expert and shared-inclusive EP8 MoE, sparse index selection, and the mHC/norm/LM-head/logprob boundaries. The four-node engine owns eight attention heads, runs EP8, accepts at most 16 sequences and admits up to 256 tokens per scheduled batch.

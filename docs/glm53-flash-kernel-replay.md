@@ -114,3 +114,36 @@ mkdir -p "$RUN_ROOT/kernel-replay"
 ```
 
 The exchange benchmark starts with routed IDs and weights and ends at the home combine. It excludes the router, choosing the capacity and TP home-row gather. Read those costs from the unprofiled five-step run and a separate GPU trace. Compare `serial` and the preferred overlap variant with the same checkpoint, schedule, topology and seeds, in separate run directories. Use the native arm of the four-node runbook for the vLLM comparison.
+
+## Matched FP8 MoE layer on one node
+
+Time one whole checkpoint MoE layer from replicated BF16 hidden states to replicated BF16 hidden states, using equal weights at load and each provider's original FP8 quantization and reduction rules. Both arms include the router projection, top-8 selection, activation quantization, routed and shared experts, and each runtime's communication. IsoExec assigns home rows to ranks, exchanges expert payloads and gathers completed rows. Native calls vLLM's `Glm5NextMoE.forward` with expert parallelism enabled, the real sharded weights and its standard TP/EP collectives. The harness requires a TRT-LLM FP8 backend and records its class, prepare/finalize implementation, degree and experts per rank. It tunes FlashInfer tactics before timing.
+
+Decode replays vLLM's captured layer and IsoExec's production graph segments, including the host-side capacity decision. For prefill, compare both complete eager calls. A third column times the fully captured native layer as a separate diagnostic. IsoExec prefill includes host route counts for uneven exchanges. The input count is global within the TP group. Wall times include dispatch overhead and the final device synchronization, amortized over the replays in one round. Both arms replace the input and compare with their own eager references. The cross-provider relative L2 is reported separately. Only the routed-only EP1 harness starts after the router projection.
+
+```bash
+cd "$CODE/IsoExec"
+export CUDA_DEVICE_MAX_CONNECTIONS=1 ISOEXEC_GLM53_EP_OVERLAP=dispatch_dense
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+set -euo pipefail
+mkdir -p "$RUN_ROOT/kernel-replay"
+"$PY" -m torch.distributed.run --standalone --nproc-per-node=8 scripts/bench_glm_flash_ep_layer.py \
+    "$FP8_MODEL" --decode 2 8 16 --prefill 64 256 \
+    | tee "$RUN_ROOT/kernel-replay/ep8-layer-fp8.jsonl.log"
+```
+
+Repeat on the engine's observed decode and chunk-size histogram. Report total tokens per engine, the per-layer latency difference in microseconds and the ratio IsoExec/vLLM. The median uses rounds with no other compute PID on any participating GPU at the two round boundaries. If every round was occupied, the script keeps the timings and marks every `clean_rounds` entry false. Reserve rollout or five-step overhead for an engine or training measurement.
+
+### Two B200s, TP2/EP2
+
+Layer index 3 of the Flash release, 288 routed experts, 144 local to each rank, H=4096, I=2048 and a shared expert. The two GPUs had an NV18 link. vLLM selected `TrtLlmFp8ExpertsMonolithic` with `MoEPrepareAndFinalizeNoDPEPMonolithic`; IsoExec used `dispatch_dense`. Each cell is the median of five interleaved rounds of five calls, taking the slower rank in each round. All five rounds at every shape passed the GPU occupancy checks. Latencies are microseconds.
+
+| Phase | Engine tokens | IsoExec | vLLM | IsoExec − vLLM | IsoExec / vLLM | vLLM prefill as a single graph |
+|---|---:|---:|---:|---:|---:|---:|
+| Decode, replay | 2 | 249.6 | 81.0 | +168.6 | 3.08× | |
+| Decode, replay | 8 | 310.9 | 157.6 | +153.2 | 1.97× | |
+| Decode, replay | 16 | 462.7 | 227.7 | +235.0 | 2.03× | |
+| Prefill, eager | 64 | 1108.5 | 808.9 | +299.6 | 1.37× | 453.0 |
+| Prefill, eager | 256 | 1552.1 | 1106.9 | +445.2 | 1.40× | 552.7 |
+
+Every tested IsoExec output matched its serial reference bitwise on two replacement inputs. The vLLM graph matched its own eager result on those inputs. Relative output L2 between implementations was 5.36–7.43%. A separate routed-only single-B200 test used vLLM's shuffled `BlockMajorK` weights and tuned TRT-LLM tactics with top-8 and activation quantization included on both sides. At 256 tokens the single-GPU times were 1058.0 and 931.4 µs, respectively. At the 8192-token stress shape they were 2834.9 and 5059.9 µs. One production rollout engine admits at most 256 tokens per batch. [Per-round measurements and correctness checks](glm53-flash-fp8-moe-matched.jsonl)

@@ -12,6 +12,8 @@ The checkpoint header audit checked every one of the 37,338 E4M3 matrices agains
 
 ## Which reductions the implementation runs
 
+The historical routed-MoE ledger below used the standalone TRT-LLM kernel's default weight layout. The newer FP8 benchmark uses vLLM's shuffled BlockMajorK layout and warmup autotuning, and has a separate shared-inclusive TP2/EP2 whole-layer measurement. [Matched MoE results and scope](glm53-flash-kernel-replay.md#two-b200s-tp2ep2)
+
 | Model operation or fused stage | Numerical region and execution evidence | Direct native kernel timing available here |
 |---|---|---|
 | Token embedding, four-stream expansion | Embedding lookup and replication. No floating-point reduction on forward. Embedding weight gradients accumulate repeated IDs in packed order. | No separate matched vLLM 0.33 time. |
