@@ -90,6 +90,7 @@ def run(ck, geom, dep, layer_index, site, rows, steps):
             exact(param.grad, operands[1][name].grad, f"d{name}")
             assert torch.isfinite(param.grad).all() and param.grad.count_nonzero(), name
         before = {name: p.detach().clone() for name, p in actual.items()}
+        before_main = {name: p.detach().clone() for name, p in mains[0].items()}
         for group, fp32, opt in zip(operands, mains, opts):
             for name, p in group.items():
                 fp32[name].grad = p.grad.float()
@@ -110,13 +111,37 @@ def run(ck, geom, dep, layer_index, site, rows, steps):
             for left, right in zip(captured, expected):
                 exact(left, right, "current weight graph replay")
         changed = {name: int(torch.count_nonzero(p != before[name])) for name, p in actual.items()}
-        result.append(dict(step=step + 1, changed_registered_elements=changed))
-    assert all(any(row["changed_registered_elements"][n] for row in result) for n in actual)
+        changed_main = {name: int(torch.count_nonzero(p != before_main[name])) for name, p in mains[0].items()}
+        assert all(changed_main.values())
+        result.append(dict(step=step + 1, changed_registered_elements=changed, changed_main_elements=changed_main))
+    # A few small Adam steps can round to the same BF16 model value. Exercise
+    # every registered address with a separate publication large enough to
+    # change its visible output and verify capture reads the new bytes.
+    mutations = {}
+    with torch.no_grad():
+        unchanged = [o.clone() for o in captured]
+        for name, p in actual.items():
+            saved = p.detach().clone()
+            p.add_(0.125)
+            replay.replay()
+            _, post, comb, col, *_ = oracle(fixed, values(actual), region)
+            expected = post, comb, _rms(col, actual["norm"], geom.rms_norm_eps)
+            for produced, wanted in zip(captured, expected):
+                exact(produced, wanted, f"replayed {name} update")
+            mutations[name] = sum(
+                int(torch.count_nonzero(produced != last)) for produced, last in zip(captured, unchanged)
+            )
+            assert mutations[name] > 0, name
+            p.copy_(saved)
+        replay.replay()
+        for restored, last in zip(captured, unchanged):
+            exact(restored, last, "restored graph input")
     return dict(
         layer=layer_index,
         site=site,
         rows=rows,
         steps=result,
+        changed_outputs_per_independent_update=mutations,
         registered={n: str(p.dtype) for n, p in actual.items()},
         bitwise=True,
     )
@@ -134,6 +159,8 @@ def main():
         default=Path(__file__).resolve().parents[1] / "isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json",
     )
     args = ap.parse_args()
+    if min(args.rows, args.steps) < 1:
+        ap.error("rows and steps must be positive")
     geom = config.geometry(json.loads((args.checkpoint / "config.json").read_text()))
     dep = config.Deployment.load(args.deployment)
     ck = layers.Checkpoint(args.checkpoint)
