@@ -789,6 +789,26 @@ def attach(model) -> int:
 _BUCKET_REPORTED = [False, False]  # (active reported, fallback reported): one line each per process
 
 
+@torch.no_grad()
+def restore_packed_views(sources, destinations):
+    """Publish live named weights into captured views, preserving aliases when a loader rebinds storage."""
+    pairs = list(zip(sources, destinations, strict=True))
+    if any(src is None or (src.shape, src.dtype, src.device) != (dst.shape, dst.dtype, dst.device)
+           for src, dst in pairs):
+        raise ValueError("weight layout changed across a packed engine update")
+    copies = [(src, dst) for src, dst in pairs
+              if src.data_ptr() != dst.data_ptr() or src.stride() != dst.stride()]
+    if copies:
+        banks = {dst.untyped_storage().data_ptr() for _, dst in pairs}
+        # A loader can put two sources in each other's destinations. Save both before writing either.
+        values = [src.detach().clone() if src.untyped_storage().data_ptr() in banks else src.detach()
+                  for src, _ in copies]
+        for (src, dst), value in zip(copies, values, strict=True):
+            dst.copy_(value)
+            src.data = dst
+    return len(copies)
+
+
 def adjacent_rows(tensors) -> torch.Tensor | None:
     """The ``[sum(N_i), H]`` view over 2-D row-major ``tensors`` that are adjacent rows of one storage,
     in order; ``None`` when they are not (any gap, reorder, other storage, dtype or width)."""

@@ -7,6 +7,7 @@ from isoexec.ops.collectives.node_local import group_agrees, symmetric_admission
 from isoexec.ops.moe.deepgemm_sm100.mega_ep import home_slice
 from isoexec.ops.moe.deepseek_v41_sm100 import mega
 from isoexec.ops.moe.shared.packing import packed_slices
+from isoexec.ops.mm.packed_proj import restore_packed_views
 
 from . import parallel, seams
 
@@ -37,19 +38,9 @@ class BoundExperts:
         for gu, down in zip(self.gate_up.unbind(), self.down.unbind(), strict=True):
             destinations.extend((*gu.chunk(2), down))
         sources = [live.router, live.bias, *_parameters(live)]
-        if any(s is None or s.dtype != d.dtype or s.shape != d.shape or s.device != d.device
-               for s, d in zip(sources, destinations, strict=True)):
-            raise ValueError("BF16 expert or router layout changed across an engine weight update")
-        buffers = {t.untyped_storage().data_ptr() for t in (self.router, self.bias, self.gate_up, self.down)}
-        copies = [(s, d) for s, d in zip(sources, destinations, strict=True) if s.data_ptr() != d.data_ptr()]
-        # Sources may themselves be slices in a captured bank when a loader reorders parameter views.
-        values = [s.detach().clone() if s.untyped_storage().data_ptr() in buffers else s.detach() for s, _ in copies]
-        with torch.no_grad():
-            for (source, dest), value in zip(copies, values, strict=True):
-                dest.copy_(value)
-                source.data = dest
+        restored = restore_packed_views(sources, destinations)
         w.router, w.bias, w.experts = live.router, live.bias, live.experts
-        return len(copies)
+        return restored
 
     def __call__(self, x):
         n = x.shape[0]

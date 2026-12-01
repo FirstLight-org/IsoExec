@@ -465,3 +465,36 @@ def test_bf16_engine_allocates_only_held_experts_in_the_execution_banks():
     hidden, intermediate = geom.hidden, geom.moe_intermediate_size
     assert alias_slices(gate_up, (3, 2 * intermediate, hidden)) is not None
     assert alias_slices(down, (3, hidden, intermediate)) is not None
+
+
+def test_bound_bf16_replicated_pair_restores_replaced_parameters_and_reordered_views():
+    from types import SimpleNamespace
+    from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
+    from isoexec.models.glm5_3_flash.seams import ProjWeight
+    from isoexec.models.glm5_3_flash.runtime import GlmLayer
+
+    provider = Bf16CheckpointProjections(None, 8, 128)
+    bank = torch.empty((1024, 4096), dtype=torch.bfloat16)
+    low, high = bank.chunk(2)
+    left, right = torch.nn.Parameter(low.fill_(2)), torch.nn.Parameter(high.fill_(3))
+    pair = provider.bind_replicated_pair(ProjWeight(left), ProjWeight(right))
+    assert pair is not None
+    capture_pointer = pair.weight.data_ptr()
+    # The original CUDA graphs refer to these views. Publishing an update must retain both addresses.
+    sparse = SimpleNamespace(q_a_proj=SimpleNamespace(weight=torch.nn.Parameter(high)),
+                             kv_a_proj_with_mqa=SimpleNamespace(weight=torch.nn.Parameter(low)))
+    block = SimpleNamespace(attn=SimpleNamespace(qkv_a=pair), p=provider, refresh=lambda *, derive: 0)
+    layer = SimpleNamespace(_body=(block,None), placement=SimpleNamespace(side="engine"),
+                            sparse=sparse, report_operands=lambda event: None)
+    GlmLayer.refresh_derived_weights(layer)
+    assert low.eq(3).all() and high.eq(2).all()
+    assert sparse.q_a_proj.weight.data_ptr() == low.data_ptr()
+    assert sparse.kv_a_proj_with_mqa.weight.data_ptr() == high.data_ptr()
+    # A replacement object in distinct storage and later ordinary in-place updates are both visible.
+    sparse.q_a_proj.weight = torch.nn.Parameter(torch.full_like(low, 4))
+    GlmLayer.refresh_derived_weights(layer)
+    assert pair.weight.data_ptr() == capture_pointer and low.eq(4).all() and high.eq(2).all()
+    with torch.no_grad():
+        sparse.kv_a_proj_with_mqa.weight.add_(5)
+    assert high.eq(7).all()
+    assert pair.refresh(sparse.q_a_proj.weight,sparse.kv_a_proj_with_mqa.weight) == 0

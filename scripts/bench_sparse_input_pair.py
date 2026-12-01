@@ -78,6 +78,18 @@ def main():
                         assert torch.equal(y.contiguous().view(torch.int16), want.contiguous().view(torch.int16))
                     else:
                         assert (y.float()-want.float()).norm()/want.float().norm() < .015
+        # The engine can replace a Parameter during a weight transaction. Each saved graph
+        # must observe its replacement bytes at the same address, also on the following update.
+        for member, companion, active in ((left, right, 0), (right, left, 1)):
+            replacement = torch.nn.Parameter(-member.master)
+            sources = (replacement,companion.master) if active == 0 else (companion.master,replacement)
+            assert pair.refresh(*sources) == 1
+            assert replacement.data_ptr() == member.master.data_ptr()
+            for graph, _ in graphs:
+                graph.replay()
+            torch.cuda.synchronize()
+            for actual, expected in zip(graphs[1][1], graphs[0][1], strict=True):
+                assert torch.equal(actual.contiguous().view(torch.int16),expected.contiguous().view(torch.int16))
         samples = [[],[],[]]
         clean = []
         start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
@@ -95,7 +107,7 @@ def main():
         medians = [statistics.median(v for v,ok in zip(seq,clean) if ok) for seq in samples] if any(clean) else None
         print(json.dumps(dict(m=x.shape[0], widths=widths, groups=with_policy._split(g.hidden,with_policy.region(widths[0])),
                               arm_order=["frozen_separate","paired","stock"],median_us=medians,clean=clean,rounds_us=samples,
-                              words_per_update=x.shape[0]*sum(widths), weight_and_input_updates=5, boundary="qkv_a_and_norm",
+                              words_per_update=x.shape[0]*sum(widths), weight_and_input_updates=5, replacement_parameters=2, boundary="qkv_a_and_norm",
                               native_gemm=stock_linear._gemm_impl.__name__,native_batch_invariant=envs.VLLM_BATCH_INVARIANT,
                               uuid=str(torch.cuda.get_device_properties(0).uuid))), flush=True)
 

@@ -1,5 +1,5 @@
 """Direct BF16 checkpoint execution with TP-sharded dense projections and expert-owned GLM rows."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import os
 
@@ -10,6 +10,23 @@ from isoexec.ops.mm.mm_sm100 import segments
 from isoexec.ops.moe import ep_fixed_order
 from isoexec.schema import Axis, Placement
 from . import graphs, parallel, seams
+
+
+@dataclass
+class _ReplicatedProjectionPair:
+    weight: torch.Tensor
+    widths: tuple[int, int]
+    region: segments.Region
+
+    def __call__(self, x):
+        from isoexec.ops.mm.sm100 import mm_linear
+
+        return mm_linear(x, self.weight, self.region).split(self.widths, dim=-1)
+
+    def refresh(self, left, right):
+        from isoexec.ops.mm.packed_proj import restore_packed_views
+
+        return restore_packed_views((left, right), self.weight.split(self.widths))
 
 
 class Bf16CheckpointProjections(seams.Bf16MasterProjections):
@@ -61,7 +78,6 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     def bind_replicated_pair(self, left, right):
         """Share one input read when both named weight matrices have the same declared K tree."""
         from isoexec.ops.mm.packed_proj import adjacent_rows
-        from isoexec.ops.mm.sm100 import mm_linear
 
         nl, k = left.shape
         nr, kr = right.shape
@@ -75,12 +91,8 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         if joined is None:
             return None
 
-        def project(x):
-            # Each member keeps its own original logical region. The physical total width
-            # selects a tile; the explicit region supplies the verified shared K reduction.
-            return mm_linear(x, joined, region).split((nl, nr), dim=-1)
-
-        return project
+        # The joined width selects a physical tile. The original logical region supplies the K tree.
+        return _ReplicatedProjectionPair(joined, (nl, nr), region)
 
     def linear_heads(self, x, weight, tp):
         return self.linear(parallel.copy(x, tp), weight)

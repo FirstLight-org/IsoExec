@@ -720,6 +720,9 @@ class GlmLayer(_Member, Component):
         # registered operand that the weight stream carries); an engine runs what the update wrote and derives nothing
         derive = self.placement is None or self.placement.side != "engine"
         block = self._body[0]
+        pair = getattr(block.attn, "qkv_a", None)
+        if not derive and pair is not None:
+            pair.refresh(self.sparse.q_a_proj.weight, self.sparse.kv_a_proj_with_mqa.weight)
         experts = getattr(block.p, "persistent", None)
         if experts is not None:
             # Resolve the live named Parameters at the transaction boundary, including replacement objects.
