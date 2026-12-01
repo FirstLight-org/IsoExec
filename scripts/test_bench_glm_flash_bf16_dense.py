@@ -20,7 +20,17 @@ def test_oracle_distributes_rows_and_uses_full_published_ffn(n):
         xs.append(x.detach())
         dys.append(dy)
         # The norm weight is replicated. The independently materialized target is its global gradient.
-        assert torch.equal(grad[-1], whole_grad[-1])
+        rows = slice(r * (n // 4), (r + 1) * (n // 4))
+        cols = slice(r * 5, (r + 1) * 5)
+        expected = (
+            whole_grad[0][rows],
+            whole_grad[1][rows],
+            whole_grad[2][cols],
+            whole_grad[3][cols],
+            whole_grad[4][:, cols],
+            whole_grad[5],
+        )
+        assert all(torch.equal(g, ref) for g, ref in zip(grad, expected, strict=True))
         assert all(torch.isfinite(v).all() for v in grad)
     assert torch.equal(torch.cat(xs), whole_x)
     assert torch.equal(torch.cat(dys), whole_dy)

@@ -81,7 +81,16 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     def mlp(self, x, w, tp=None):
         # A routed or shared expert holds its entire K axis. Dense gate/up hold this TP rank's features.
         x = parallel.copy(x, tp)
-        h = self._swiglu(self.linear(x, w.gate), self.linear(x, w.up))
+        gate, up = self.linear(x, w.gate), self.linear(x, w.up)
+        if (torch.is_grad_enabled() and (gate.requires_grad or up.requires_grad)
+                and gate.ndim == 2 and gate.stride(-1) == up.stride(-1) == 1
+                and w.gate.name.endswith(".mlp.gate_proj") and gate.is_cuda and gate.dtype == torch.bfloat16
+                and torch.cuda.get_device_capability(gate.device) == (10, 0)):
+            from isoexec.ops.moe.shared.clamped_rows import swiglu_parts_training
+
+            h = swiglu_parts_training(gate, up)
+        else:
+            h = self._swiglu(gate, up)
         return self.linear(h, w.down, tp)
 
     def refresh(self, weights, derive=True):

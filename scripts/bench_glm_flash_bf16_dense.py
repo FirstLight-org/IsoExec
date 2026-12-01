@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from bench_glm_flash_bf16_trainer_common import Case, native_config, native_imports, relative_errors, run_case, sample
+from bench_glm_flash_bf16_trainer_common import Case, native_config, native_imports, relative_errors, run_case
 from safetensors import safe_open
 
 from isoexec.models.glm5_3_flash import config, layers, parallel, seams
@@ -210,10 +210,13 @@ def reference(seed, n, geom, full, rank, world, native_sp, training, dev):
         u = F.linear(h, up).bfloat16().float()
         act = (F.silu(g.clamp_max(geom.swiglu_limit)) * u.clamp(-geom.swiglu_limit, geom.swiglu_limit)).bfloat16()
         y = F.linear(act.float(), down).bfloat16()
-        targets = [sample(y[row]).detach().clone()]
+        targets = [y[row].detach().clone()]
         if training:
             dx, dg, du, dd, dn = torch.autograd.grad(y, (xx, gate, up, down, norm), dy)
-            targets.extend(sample(v).detach().clone() for v in (dx[row], dg[shard], du[shard], dd[:, shard], dn))
+            targets.extend(
+                v.detach().clone(memory_format=torch.contiguous_format)
+                for v in (dx[row], dg[shard], du[shard], dd[:, shard], dn)
+            )
     return x[row].contiguous().requires_grad_(training), dy[row].contiguous(), targets
 
 
@@ -231,24 +234,41 @@ def train(args, forward, params, group, x, dy, want, provider, occupied):
         else:
             gate, up, down, norm = w
         return {
-            k: relative_errors(sample(v), target)
+            k: relative_errors(v, target)
             for k, v, target in zip(
                 ("output", "dx", "dGate", "dUp", "dDown", "dNorm"), (y, dx, gate, up, down, norm), want, strict=True
             )
         }
 
     case = Case(lambda: forward(x), (x, *params), dy, oracle, provider)
+    proof = {}
     if args.arm == "isoexec":
-        y = case.forward()
-        g = torch.autograd.grad(y, case.inputs, dy)
-        yy = case.forward()
-        gg = torch.autograd.grad(yy, case.inputs, dy)
-        if not all(
-            torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
-            for a, b in zip((y, *g), (yy, *gg))
-        ):
-            raise AssertionError("repeated IsoExec forward/adjoint differs")
-    return run_case(case, args.rounds, group, occupied=occupied)
+        def evaluate():
+            y = case.forward()
+            return (y.detach(), *torch.autograd.grad(y, case.inputs, dy))
+
+        names = ("output", "dx", "dGate", "dUp", "dDown", "dNorm")
+        current = evaluate()
+
+        def check_all(producer, outputs):
+            counts = {}
+            for name, observed, expected in zip(names, current, outputs, strict=True):
+                if not torch.equal(observed.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)):
+                    raise AssertionError(f"{producer} differs on {name}")
+                counts[name] = expected.numel()
+            return counts
+
+        proof["repeat_equal_elements_per_rank"] = check_all("repeat", evaluate())
+        from unittest.mock import patch
+
+        prior = sha256(inspect.getsource(seams.Bf16MasterProjections._swiglu).encode()).hexdigest()
+        if prior != "9024a0c47c857a40ba588a6f7f540290ff2b92cf36cc208625301431c3f17aed":
+            raise AssertionError("frozen BF16 activation source has changed")
+        with patch("isoexec.ops.moe.shared.clamped_rows.swiglu_parts_training", seams.Bf16MasterProjections._swiglu):
+            proof["prior_activation_equal_elements_per_rank"] = check_all("prior BF16 block", evaluate())
+        proof["prior_activation_source_sha256"] = prior
+        del current
+    return {**proof, **run_case(case, args.rounds, group, occupied=occupied)}
 
 
 def serve(args, forward, x, want, cfg, group, device):
@@ -259,7 +279,7 @@ def serve(args, forward, x, want, cfg, group, device):
     with torch.inference_mode(), set_forward_context(None, cfg, num_tokens=len(x)):
         y = forward(x)
         torch.cuda.synchronize()
-        errors = relative_errors(sample(y), want[0])
+        errors = relative_errors(y, want[0])
         error = torch.tensor(errors["relative_l2"], device=device)
         dist.all_reduce(error, op=dist.ReduceOp.MAX, group=group)
         finite = torch.isfinite(y).all().to(torch.int32)
@@ -398,6 +418,7 @@ def main():
         occupied = None
         if a.role == "trainer":
             from bench_glm_flash_sparse import device_occupancy
+
             occupied = device_occupancy()
         for seed in a.seeds:
             for n in a.rows:
@@ -420,7 +441,9 @@ def main():
                 else:
                     result = train(a, forward, params, group, x, dy, ref, provider, occupied)
                 if rank == 0:
-                    record["runs"].append(dict(rows=n, seed=seed, **result))
+                    record["runs"].append(
+                        dict(rows=n, seed=seed, oracle_elements_on_rank0=[v.numel() for v in ref], **result)
+                    )
                     a.output.parent.mkdir(parents=True, exist_ok=True)
                     a.output.write_text(json.dumps(record, indent=2) + "\n")
                     print(a.role, a.arm, "TP", world, n, seed, flush=True)
