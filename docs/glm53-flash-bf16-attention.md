@@ -495,13 +495,24 @@ A single B200 alternated three implementations using the same inputs, saved forw
 | H32 / 1181 | 2882.18 | 2537.86 | 4838.66 | 0.881× | 0.525× | 508.83 / 166.21 |
 | H16 / 1699 | 4344.51 | 3617.66 | 4883.39 | 0.833× | 0.741× | 962.20 / 311.33 |
 
+Two additional H16 runs used the final guarded build. Both lengths ran back to back on physical B200 0. Each had nine uncontended rounds for every provider and an independent CUPTI sample. The two benchmark records identify the same loaded shared-library SHA-256.
+
+| Local heads / tokens | Half-band control | Coalesced gather | Stock | Coalesced / control | Coalesced / stock | Gather kernels, control / coalesced |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H16 / 512 | 1190.72 | 1090.91 | 1361.06 | 0.916× | 0.802× | 104.99 / 37.86 |
+| H16 / 1536 | 3695.97 | 3150.24 | 3502.85 | 0.852× | 0.899× | 818.27 / 261.63 |
+
 Every row matched the control's output, dQ, dlatent and dweights byte for byte. Additional independent-process runs with two distinct CUDA binaries matched SHA-256 for all 35,056,128 output/gradient elements at H8/H16/H64 with BF16 and FP8 caches. The standalone gather test covers pitched indices, offset key storage, partial warps, both zeros, infinities and NaN payloads. The emitted gather SASS has 128-bit loads and stores with no atomics. Measurements cover seeded BF16 trainer inputs and a single rank. The smallest full backward changed by 0.8%; the four larger ones sped up by 8.0–16.7% against the common half-band control. [Three-way comparison and independent checks](glm53-flash-bf16-attention-native.jsonl)
+
+The public gather binding scopes allocations and launches to the CUDA device of the input keys and restores the caller's device. Its vector kernel requires int32 indices, contiguous BF16 keys aligned to 16 bytes, a contiguous index slot axis, an eight-element feature multiple and a representable CUDA grid. Other supported strided inputs and int64 indices use ATen. Key dimensions above signed int32 promote indices to int64 in the fallback. The batched sparse backward already requires its canonical member lists to be int32. Five single-GPU guard and word tests passed, including an actual shape with more than 2^31 key rows and zero feature storage. Compile-time tests cover both sides of the grid and int32 limits. A separate two-GPU test sets the caller's current device to one GPU and submits both operands on another.
+
+The final shared library is identified by SHA-256 beginning with 5be45d3c, and the original measured build by ee130299. A disassembly comparison covered all 512 gather-kernel instructions. Four immediates changed from 41 to 43, the source line carried into the invalid-index assertion. All other gather instructions matched exactly. The original private candidate's data movement, the final production-length checks and the host guard use distinct source and binary IDs in the ledger. [Guard cases and disassembly differences](glm53-flash-bf16-attention-native.jsonl)
 
 Reproduce on one allocated B200 with the pinned trainer runtime. The benchmark loads the control Python function from the specified worktree. It uses identical contraction kernels for both timed IsoExec arms and checks all three gradients and the forward output before timing.
 
 ~~~bash
 git worktree add --detach "$RUN_ROOT/sparse-half" eb38ced3f84dd17c1e24b5ba82fd4bf9e5ef7c72
-git worktree add --detach "$RUN_ROOT/sparse-gather" 3ed2db3e29fcb95d2a840fe212213676b19c1608
+git worktree add --detach "$RUN_ROOT/sparse-gather" 16db0ce79b0f80b0543d4d66f7d8c6464db93d39
 cd "$RUN_ROOT/sparse-gather"
 export PYTHONPATH="$PWD"
 "$PY" -m pytest -q isoexec/ops/attention/sparse_sm100/tests/test_bwd_gpu.py::test_gather_keys_matches_every_bf16_bit
@@ -509,9 +520,11 @@ while read -r heads tokens; do
   "$PY" scripts/bench_glm_flash_bf16_attention_sparse_gather.py --control-tree "$RUN_ROOT/sparse-half" --heads "$heads" --tokens "$tokens" --rounds 9
 done <<'SHAPES'
 8 383
+16 512
 16 863
 16 977
 32 1181
+16 1536
 16 1699
 SHAPES
 ~~~
