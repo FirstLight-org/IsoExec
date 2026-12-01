@@ -7,6 +7,7 @@ import statistics
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
 
@@ -452,6 +453,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--layer", type=int, default=3)
+    parser.add_argument("--single-device", action="store_true",
+                        help="benchmark one local device using a private rendezvous without torchrun")
     parser.add_argument("--decode", nargs="*", type=int, default=[2, 8, 16])
     parser.add_argument("--prefill", nargs="*", type=int, default=[64, 256])
     parser.add_argument("--rounds", type=int, default=5)
@@ -480,7 +483,12 @@ def main():
         args.decode = sorted(args.observed["decode"])
         args.prefill = sorted(args.observed["prefill"].keys() | args.graph_observed["prefill"].keys())
     os.environ.setdefault("ISOEXEC_GLM53_EP_OVERLAP", "dispatch_dense")
-    size, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
+    if args.single_device:
+        if int(os.environ.get("WORLD_SIZE", 1)) != 1:
+            parser.error("--single-device cannot run in a multi-rank job")
+        size, rank, local = 1, 0, 0
+    else:
+        size, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)
     model = ModelConfig(model=str(args.checkpoint), dtype="bfloat16", max_model_len=1024)
@@ -492,8 +500,10 @@ def main():
         max_model_len=model.max_model_len,
         max_num_batched_tokens=max([SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS, *args.decode, *args.prefill]))
     cfg = VllmConfig(model_config=model, parallel_config=pc, kernel_config=kernels, scheduler_config=scheduler)
-    with set_current_vllm_config(cfg), torch.no_grad():
-        init_distributed_environment(size, rank, "env://", local)
+    rendezvous = TemporaryDirectory(prefix="glm-ffn-rdzv-") if args.single_device else nullcontext(None)
+    with rendezvous as directory, set_current_vllm_config(cfg), torch.no_grad():
+        init_method = (Path(directory) / "store").as_uri() if directory else "env://"
+        init_distributed_environment(size, rank, init_method, local)
         initialize_model_parallel(size)
         init_workspace_manager(device)
         try:
