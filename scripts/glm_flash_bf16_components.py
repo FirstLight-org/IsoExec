@@ -5,11 +5,6 @@ import os
 from collections import defaultdict
 
 import torch
-from flashinfer import autotune
-from vllm.forward_context import set_forward_context
-from vllm.model_executor.model_loader.utils import process_weights_after_loading
-from vllm.models.glm5next.common.model import Glm5NextMLP
-from vllm.utils.torch_utils import set_default_torch_dtype
 
 from isoexec.models.glm5_3_flash import grouped_bf16, seams
 from isoexec.models.glm5_3_flash.layers import Checkpoint
@@ -47,6 +42,9 @@ def unpack_linear(y):
 
 
 def load_dense(checkpoint, cfg, device):
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.glm5next.common.model import Glm5NextMLP
+    from vllm.utils.torch_utils import set_default_torch_dtype
     geom = cfg.model_config.hf_text_config
     prefix = "model.language_model.layers.0.mlp"
     ck = Checkpoint(checkpoint, device=device)
@@ -91,6 +89,8 @@ def actual_native_kernels(native, x, info):
 
 
 def run_components(args, cfg, native, iso, w, info, measure, bindings):
+    from flashinfer import autotune
+    from vllm.forward_context import set_forward_context
     device = w.router.device
     dense, native_dense = load_dense(args.checkpoint, cfg, device)
     ref = type(iso)(None, 8, iso.target_batch)
