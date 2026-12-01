@@ -143,7 +143,12 @@ def run(arm, checkpoint, inputs, out):
     data = json.loads(inputs.read_bytes())
     payload = json.dumps(data["prompts"], separators=(",", ":")).encode()
     kw = engine_kwargs(checkpoint)
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(parents=True, exist_ok=True)
+    if any(
+        (out / name).exists()
+        for name in ("inputs.json", "production-rounds.jsonl", "warmup.json", "bs1.json", "rollout.json")
+    ):
+        raise FileExistsError(f"{out} already contains a measurement")
     os.environ.update(
         VLLM_PLUGINS="isoexec" if arm == "isoexec" else "",
         VLLM_USE_V2_MODEL_RUNNER="1",
@@ -191,8 +196,15 @@ def run(arm, checkpoint, inputs, out):
         visible_devices=os.getenv("CUDA_VISIBLE_DEVICES"),
         capture=CAPTURE,
         kv_gib=12,
+        kv_cache_memory_bytes=kw["kv_cache_memory_bytes"],
+        max_num_seqs=kw["max_num_seqs"],
+        gpu_memory_utilization=kw["gpu_memory_utilization"],
+        capture_sizes=CAPTURE,
+        checkpoint=str(checkpoint.resolve()),
+        workload="gsm8k",
     )
-    (out / "inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    with (out / "inputs.json").open("x") as file:
+        print(json.dumps(metadata, indent=2), file=file)
     start = perf_counter()
     llm = LLM(**kw)
     init = perf_counter() - start
@@ -203,6 +215,18 @@ def run(arm, checkpoint, inputs, out):
         cfg.scheduler_config.enable_chunked_prefill
         and cfg.compilation_config.cudagraph_mode.name == "FULL_AND_PIECEWISE"
     )
+    assert cfg.cache_config.kv_cache_memory_bytes == 12 * 2**30 and cfg.cache_config.gpu_memory_utilization == 0.94
+    assert cfg.scheduler_config.max_num_batched_tokens == 4096 and cfg.scheduler_config.max_num_seqs == 128
+    resolved = dict(
+        kv_cache_dtype=cfg.cache_config.cache_dtype,
+        prefix_cache=cfg.cache_config.enable_prefix_caching,
+        chunked_prefill=cfg.scheduler_config.enable_chunked_prefill,
+        cudagraph_mode=cfg.compilation_config.cudagraph_mode.name,
+        max_num_batched_tokens=cfg.scheduler_config.max_num_batched_tokens,
+        capture_sizes=list(cfg.compilation_config.cudagraph_capture_sizes),
+    )
+    (out / "engine.json").write_text(json.dumps(resolved, indent=2) + "\n")
+    print(f"Engine initialized in {init:.3f} seconds", flush=True)
     throughput = measure(llm, data["prompts"], out)
     record = dict(**metadata, init_s=init, generated_tok_s=throughput, rounds=2)
     (out / "rollout.json").write_text(json.dumps(record, indent=2) + "\n")
