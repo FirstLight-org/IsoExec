@@ -1,0 +1,81 @@
+# GLM-5.3-Flash BF16 attention on B200
+
+The official release has 34 KDA and 11 pooled sparse NoPE MLA layers. The four-node GSM8K recipe uses TP8 for each rollout engine (8 local heads) and TP4 for each trainer (16 local heads). A four-card TP4 engine also owns 16 local heads. The selector always has 32 index heads of width 128. One attention rank owns the complete indexer. The canonical limit of 512 prompt tokens plus 1024 generated tokens stays below the 2048-token selection budget. The runtime allocation ceiling is 2048. Long sparse-selection cases are separate diagnostic workloads. [Official release runbook](glm53-flash-bf16-four-node.md)
+
+## Source and numerical schedule
+
+Bindings below were read from IsoExec `ef8a746f`, SkyRL `2a736b05`, vLLM 0.33.0, FLA 0.6.0 and Megatron Core 0.21.0+ed9c2c8c1. All native file paths below are relative to the installed package or SkyRL checkout.
+
+| Region | IsoExec | Native rollout | Native trainer |
+| --- | --- | --- | --- |
+| KDA input and output projections | `models/glm5_3_flash/layers.py:GlmKda._build` supplies separate QKV, beta, F-A/B and G-A/B weights. `ops/kda/glm_sm100/engine.py:forward` uses BF16 tcgen05 chains. O projects eight globally aligned leaves, with FP32 adjacent-pair merges and a final BF16 rounding. Production TP transports the aligned roots. | `vllm/models/glm5next/common/kda.py:Glm5NextLinearAttention.forward` uses one merged Q/K/V/b/F-A/G-A projection, separate F-B/G-B and a row-parallel O projection. The default unquantized CUDA linear binding calls `torch.nn.functional.linear`. | SkyRL `patches/megatron/mcore_ext/kda.py:KimiDeltaAttention.forward`, separate Transformer Engine Q/K/V, F-A/B, G-A/B, beta and O. |
+| KDA short convolution, gates, gated RMSNorm | One width-4 FP32-tap, oldest-to-current SiLU convolution over the concatenated BF16 Q/K/V; engine varlen or slot-indexed update; trainer uses a fixed-tree weight VJP. Gate = bounded sigmoid, beta has one BF16 boundary. | `vllm/model_executor/layers/mamba/ops/causal_conv1d.py`, one QKV `causal_conv1d_fn`/ `causal_conv1d_update`, FP32 taps, BF16 windows. Beta and gate are handled by the KDA kernel. Gated RMSNorm follows the core. | FLA `causal_conv1d` ×3, one per Q/K/V using model-dtype taps; FLA `FusedRMSNormGated`. |
+| KDA core, prefill, decode and saved recurrent state | `sm100_kda_v1`: anchored chunks of 64, continued recurrence. Prefill can extend an open chunk; decode advances one row and closes the chunk on its 64th row. A per-head record holds the boundary state and open operands. The emitted engine path uses `forget_gate`, `sigmoid_beta`, `prefill` or `decode_step`. Trainer uses `integration.kda_core` and its explicit VJP. | SM100/BF16/D128/bounded gate resolves auto to `vllm._flashkda_C.fwd` for prefill; native exports reusable checkpoint state when requested. Decode calls `glm5next/nvidia/ops/third_party/kda/kernels.py:fused_recurrent_kda`. Stock recurrent state defaults to FP32, conv state BF16. | FLA `chunk_kda` with Q/K normalization and bounded gate in-kernel, FP32-sigmoided beta, packed bounds and autograd. Different rounding programs can agree numerically without matching bits. |
+| MLA projections and absorptions | BF16 checkpoint projection, Q-A 4096→1536, Q-B 1536→local heads×256, KV-A 4096→512. Q absorption 256→512, value-up 512→256 per head, O row-parallel. `GlmSparseAttention.tokens` also computes index Q/K/gate/head weights. | `vllm/models/glm5next/common/attention.py`, `MultiHeadLatentAttentionWrapper`; absorbed query width 512, checkpoint NoPE head width 256 and latent rank 512. | SkyRL `glm5_next/layer_specs.py` binds `AbsorbedMLASelfAttention` with TE projection layers and `Glm5NextDSAttention`; native uses einsum to absorb Q and to lift the latent output. |
+| Pooled indexer, cache append and top-k | Four-token softmax-weighted pool; BF16 index K, gate and pooled K. `pool_scores` uses the generated index dot and index-head reduction. Discrete total order, tie by lower pool ID, always include incomplete tail. Runtime returns the score-ordered logical table and a separate ABS member list ordered by logical token position, translated to physical rows. The absorbed leaf consumes only the latter. | `vllm/models/glm5next/nvidia/sparse_indexer.py` and `ops/kpool_compress.py` append FP8 Hadamard-transformed pooled K + FP32 scale, with raw BF16 K/gate in the request tail. For sequences within top-k, vLLM still maintains the cache, then directly fills all visible logical indices. Beyond top-k, prefill uses DeepGEMM MQA logits, per-row top-k and tail expansion; decode uses its paged logits and configured top-k. | Megatron `experimental_attention_variant/dsa.py:fused_qk_topk_kpool` compresses complete pools, scores blocks of queries, selects pools and expands tail. The official bridge sets indexer loss to 0; the discrete selection has no LM-loss VJP. Default trainer pooled-key quantization is false. |
+| Sparse latent cache, forward leaf and VJP | BF16 latent 512×2 B per token, plus index K 256 B, gate 256 B, pooled keys 64 B amortized. `glm_kpool_sm100/engine.step` writes rows/pools and runs Q absorption → generated dual-rail attention → value-up on 64-token pages. BF16 sparse VJP computes dQ/dlatent/dW using the same membership. | The B200 control logged `FLASHINFER_MLA_SPARSE`; native `flashinfer_mla_sparse.py:_forward_mqa_kernel` passes BF16 query/KV, NoPE 256, latent 512, rope 0 and per-query lengths to FlashInfer TRT-LLM. A logged vLLM scheduler page was 128 tokens; the backend re-views native KV in `gcd(block_stride_rows, block_size, 64)`-row kernel pages. | `get_dsa_module_spec_for_backend` binds absorbed DSA. The published launcher does not override `dsa_kernel_backend`; MCore resolves the GLM DSA default to `none`. `_run_sparse_attention` calls `_unfused_absorbed_dsa_fn` and value-up. The unfused path computes masked attention in PyTorch with autograd. Confirm effective config in each job, especially when overriding the launcher. |
+
+The IsoExec KDA fusion implementation exists in `engine.fuse_decode_operands`. The audited model build leaves `KdaShard.w_in` unset, so `engine.forward` executes the separate path. Prior isolated GPU tests at H64/H32/H16 cover output bits, record bytes, conv windows, null slots, chunk closes and graph replay. The production checkpoint's held-weight refresh, live captured addresses and H8 geometry need their own evidence before any model integration. The selector's score-ordered table is observable. Suppressing scoring for a consumer of that table could change its order, even if every causal token is present. [KDA schedule and checks](../isoexec/ops/kda/glm_sm100/README.md) · [Selector, attention schedule and checks](../isoexec/ops/attention/glm_kpool_sm100/README.md) · [Generated deployment manifest](glm53-flash-schedule-audit.json)
+
+## Isolated timing evidence
+
+The ratios below are elapsed IsoExec / comparator. “Pending” means there is no matched production-runtime measurement for that precision, stage and shape in this ledger. [Portable measurements, original source hashes and verified per-test logs](glm53-flash-bf16-attention-receipts.json)
+
+| Stage and geometry | IsoExec | Native or comparison | Qualification |
+| --- | ---: | ---: | --- |
+| KDA core engine prefill, H64 D128, one sequence T4096 / 8192 / 16384 | 709.4 / 1397.4 / 2743.6 µs | FLA **0.4.2**, 851.6 / 1610.5 / 3163.1 µs | 0.83 / 0.87 / 0.87×. CUPTI kernel sums, excludes gate, convolution and projection; differs from current FlashKDA. |
+| KDA core engine decode, H64 D128, B256 / 512 / 1024 | 390.7 / 754.5 / 1475.7 µs | FLA **0.4.2**, 402.8 / 896.3 / 1804.6 µs | 0.97 / 0.84 / 0.82×. Measured across open and closing positions 640…703. |
+| KDA core trainer forward, H64 T4096 / 8192 / 16384 | 673.5 / 1321.2 / 2583.8 µs | FLA **0.4.2**, 850.9 / 1611.1 / 3161.8 µs | Historical 0.79 / 0.82 / 0.82×. |
+| KDA core trainer forward+backward at same shapes | 3148.9 / 6192.1 / 12272.7 µs | FLA **0.4.2**, 3619.4 / 7077.7 / 14051.6 µs | Historical 0.87× across these shapes; includes gradients of state. |
+| KDA core, project-x policy study, H64, prefill 8×128 / 64×128; saved trainer forward 1×192 | Chunk64 253.6 / 1618 / 94.0 µs | IsoExec per-token 385 / 2526 / 177.6 µs | These compare two IsoExec schedules. At B64 decode the chunk64 mean/median/max was 124.1 / 117.3 / 589.0 µs. |
+| BF16 KDA projections, conv, norm, core prefill/decode H16 and H8; training VJP H16 | Pending | vLLM 0.33.0 + FLA 0.6.0 | The above H64 comparator and settings do not supply these cells. |
+| Sparse BF16 H64 prefill T1024 / 2048, full 2112-slot list | Q absorption 37.5 / 56.9; leaf 291.9 / 532.5; value-up 36.7 / 52.3; block 332.2 / 611.4 µs | Pending | Synchronized wall-time median; selector excluded. Isolated stage medians and combined wall times need not add. |
+| Sparse BF16 H64 prefill T256 / 1024 / 2048 | Bounded-list whole block 57.9 / 202.5 / 598.4 µs | IsoExec full list 118.1 / 332.5 / 610.7 µs | IsoExec execution variants, same recipe. |
+| Sparse BF16 H64 decode L8192, B1 / 64 / 256 | Leaf 72.7 / 71.2 / 127.8; block 86.1 / 90.6 / 152.7 µs | Pending | Synthetic selected rows, old full-width harness. The old native archive used FP8 and different decode sampling. |
+| Selector prefill T1024 / 2048 / 4096; decode cached pools L8192 B1 / 64 / 256 | 208.1 / 239.3 / 419.3 µs; decode 57.9 / 59.1 / 95.3 µs | Pending | Selector only. The short native workload skips scoring. |
+| Sparse forward, cache appends + selection, independent decoded requests and trainer VJP at H16/H8 | Pending | vLLM 0.33 / Megatron 0.21 | Earlier H8 R256 C512 leaf result was **FP8 KV** with exactly FP8-representable operands; its launcher also supplied 512 for native's NoPE-width argument. The current harness sets 256 and uses independent BF16 random values for BF16 runs. |
+| Related four-rank GLM/vLLM decode profile, B64 / 512 | KDA+conv 1.474 / 9.029 ms; selector 0.232 / 0.340 ms; sparse attention+KV 0.576 / 2.587 ms | KDA+conv 0.958 / 7.116 ms; selector 0.038 / 0.042 ms; sparse attention+KV 0.683 / 1.529 ms | Prior stack and shape, per-step mean exclusive GPU attribution across four ranks, multiple layers and kernels. See provenance in corrected profile, separate from official BF16 microbenchmark. |
+
+The sparse selector archive compares the IsoExec program with an **emulation** of native FP8 scoring at T4096. For two checkpoint text inputs, membership differed in 1.066–1.120% of the selected pools. This concerns numerical boundaries across providers beyond the top-k limit. The internal receipts check 26,958,349 selector elements, 7,077,888 cached-prefix elements and 474,784,768 sparse backward/FP64/repeat properties with zero violations under the respective bitwise or tolerance checks. Related V4.1 FlashMLA source uses different head/rope, compressed KV and a different sparse selection program. Its speed ratios do not establish GLM performance. [Earlier step attribution](glm53-flash-regions.md) · [Full sparse tests](../isoexec/ops/attention/glm_kpool_sm100/tests)
+
+## Run on one allocated B200
+
+Use the setup and pinned environment in the four-node instructions. Set `PYTHONPATH` to the audited IsoExec checkout and the public SkyRL fork. Run from the repository root with one visible GPU. Every tested head count measures a rank-local shard; TP4/8 communication and prefix-copy scheduling require running engines at those degrees. Use a separate process per cell so one unsupported native shape records a failure and leaves other cells runnable.
+
+```bash
+export PYTHONPATH="$PWD:$CODE/SkyRL${PYTHONPATH:+:$PYTHONPATH}"
+export CUDA_VISIBLE_DEVICES="${ALLOCATED_GPU:?}"
+PY=${PY:?}
+mkdir -p "$RUN_ROOT/attention"
+A=scripts/bench_glm_flash_bf16_attention.py
+for h in 16 8; do
+  for n in 1 8 16 64 128; do
+    "$PY" "$A" projection decode --heads "$h" --batch "$n"
+    "$PY" "$A" conv decode --heads "$h" --batch "$n"
+    for open in 0 63; do
+      "$PY" "$A" kda decode --heads "$h" --batch "$n" --open-rows "$open"
+    done
+    "$PY" "$A" short-select decode --heads "$h" --batch "$n" --context 512
+    for ctx in 511 512; do
+      "$PY" "$A" index-cache decode --heads "$h" --batch "$n" --context "$ctx"
+    done
+    "$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --decode --heads "$h" --rows "$n" --context 512
+  done
+  for op in kda conv projection index-cache short-select; do
+    "$PY" "$A" "$op" prefill --heads "$h" --batch 8 --tokens 128 --context 512
+  done
+  "$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --heads "$h" --rows 256 --context 512
+done >"$RUN_ROOT/attention/rollout.log" 2>&1
+
+for t in 192 512 1536; do
+  for op in kda conv absorbed; do
+    "$PY" "$A" "$op" train --heads 16 --tokens "$t"
+    "$PY" "$A" "$op" train --heads 16 --tokens "$t" --backward
+  done
+  "$PY" "$A" selector train --heads 16 --tokens "$t"
+done >"$RUN_ROOT/attention/train.log" 2>&1
+```
+
+The stage runner uses paired seeded synthetic operands, alternating eager CUDA-event timings, matching initial decode states, and bitwise checks on IsoExec repeated outputs or gradients. It reports cross-provider errors separately. A backward timing uses retained forward intermediates and excludes the forward pass. Native KDA prefill excludes checkpoint export/scatter; sparse selection starts after projections and excludes page translation on native. The index-cache timing includes K/gate write, pool compression/write and raw tail maintenance; the formats differ by construction. It excludes the latent cache write. The sparse leaf runner uses CUDA graph replays, verifies plan-invariant output and LSE on two inputs and reports native output error. Exclude rounds with known co-tenants; zero clean rounds yield no speed ratio. Capture release versions, clock, effective native backend, model ID, actual engine row/context histogram and raw logs along with any acceptance number.
+
+Pending coverage includes native comparison of fused gated norm and output TP reduction, trainer TE projection VJPs, full native long-context paged indexer and cache hand-off on prefix reuse, native KDA checkpoint export, and the two-provider multi-rank attention block with actual checkpoint-derived activations. Whole rollout and SkyRL training time come from the paired full-model jobs.

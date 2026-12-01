@@ -23,6 +23,15 @@ def plan(name):
             os.environ["ISOEXEC_DUALRAIL_PLAN"] = prev
 
 
+def device_occupancy():
+    """Return a process check bound to the actual CUDA device, including when visibility is remapped."""
+    import pynvml
+    pynvml.nvmlInit()
+    uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
+    handle = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + uuid.removeprefix("GPU-"))
+    return lambda: any(p.pid != os.getpid() for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle))
+
+
 def capture(call):
     call()
     torch.cuda.synchronize()
@@ -34,17 +43,17 @@ def capture(call):
     return graph, result
 
 
-def reference_lists(rows, context, generator):
+def reference_lists(rows, context, generator, *, decode=False):
     # A prefill chunk ends at context. Complete pools compete as a unit, and tail keys always survive.
     lists = torch.full((rows, KCAP), -1, dtype=torch.int32)
     for i in range(rows):
-        visible = context - rows + i + 1
+        visible = context if decode else context - rows + i + 1
         pools, tail = divmod(visible, 4)
         selected = torch.randperm(pools, generator=generator)[:512].sort().values
         ids = (selected[:, None] * 4 + torch.arange(4)).flatten()
         ids = torch.cat((ids, torch.arange(4 * pools, 4 * pools + tail)))
-        lists[i, :len(ids)] = ids
-    return lists.cuda()
+        lists[i, :len(ids)] = ids + (i * ((context + 63) // 64) * 64 if decode else 0)
+    return lists
 
 
 def main():
@@ -53,24 +62,26 @@ def main():
     parser.add_argument("--context", type=int, default=512)
     parser.add_argument("--heads", type=int, default=8)
     parser.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--decode", action="store_true", help="one query per request, each with disjoint KV pages")
     parser.add_argument("--native", action="store_true", help="include vLLM's FlashInfer sparse MLA backend call")
     parser.add_argument("--smoke", action="store_true", help="run both replay correctness checks and skip timings")
     args = parser.parse_args()
     r, c, h = args.rows, args.context, args.heads
-    if not 1 <= r <= c:
-        parser.error("set 1 <= rows <= context")
+    if r < 1 or c < 1 or (not args.decode and r > c):
+        parser.error("positive rows/context required; a prefill chunk must fit its context")
     generator = torch.Generator().manual_seed(73)
-    # Inputs are exactly representable by both BF16 and FP8. Unit scales make both cache formats decode to the same values.
-    codes = torch.randn((c + 63) // 64 * 64, 512, generator=generator).cuda().to(torch.float8_e4m3fn)
-    q8 = torch.randn(r, h, 512, generator=generator).cuda().to(torch.float8_e4m3fn)
-    q = q8.bfloat16()
-    kv = codes.bfloat16()
-    native_kv = kv
+    # vLLM re-views its resident row storage in gcd(page_stride, block_size, 64) rows.
+    # Packed logical request rows start on separate 64-token pages in decode.
+    total = ((c + 63) // 64) * 64 * (r if args.decode else 1)
+    kv = torch.randn(total, 512, generator=generator).cuda().bfloat16()
+    q = torch.randn(r, h, 512, generator=generator).cuda().bfloat16()
+    native_kv, native_q = kv, q
     if args.kv == "fp8":
-        kv = torch.full((len(codes), 528), 127, dtype=torch.uint8, device="cuda")
-        kv[:, :512] = codes.view(torch.uint8)
-        native_kv = codes
-    lists = reference_lists(r, c, generator)
+        native_kv, native_q = kv.to(torch.float8_e4m3fn), q.to(torch.float8_e4m3fn)
+        q.copy_(native_q)
+        kv = torch.full((total, 528), 127, dtype=torch.uint8, device="cuda")
+        kv[:, :512] = native_kv.view(torch.uint8)
+    lists = reference_lists(r, c, generator, decode=args.decode).cuda()
     native_lists = torch.full((r, 2176), -1, dtype=torch.int32, device="cuda")
     native_lists[:, :KCAP].copy_(lists)
     lens = (lists >= 0).sum(-1, dtype=torch.int32)
@@ -85,9 +96,9 @@ def main():
         workspace = torch.zeros(394 * 1024 * 1024, dtype=torch.int8, device="cuda")
         def native():
             return trtllm_batch_decode_with_kv_cache_mla(
-                query=(q8 if args.kv == "fp8" else q).unsqueeze(1),
+                query=native_q.unsqueeze(1),
                 kv_cache=native_kv.view(-1, 1, 64, 512), workspace_buffer=workspace,
-                qk_nope_head_dim=512, kv_lora_rank=512, qk_rope_head_dim=0,
+                qk_nope_head_dim=256, kv_lora_rank=512, qk_rope_head_dim=0,
                 block_tables=native_lists.unsqueeze(1), seq_lens=lens, max_seq_len=2176,
                 bmm1_scale=1/16, bmm2_scale=1., sparse_mla_top_k=2176,
                 return_lse=False, sparse_mla_top_k_lens=lens)
@@ -105,9 +116,10 @@ def main():
                 assert torch.equal(ref_o.view(torch.int16), output[0].view(torch.int16)), name
                 assert torch.equal(ref_l.view(torch.int32), output[1].view(torch.int32)), name
     check()
-    q8.copy_(torch.randn(q.shape, generator=generator).cuda().to(q8.dtype))
-    q.copy_(q8)
-    lists.copy_(reference_lists(r, c, generator))
+    native_q.copy_(torch.randn(q.shape, generator=generator).cuda().to(native_q.dtype))
+    if args.kv == "fp8":
+        q.copy_(native_q)
+    lists.copy_(reference_lists(r, c, generator, decode=args.decode))
     native_lists[:, :KCAP].copy_(lists)
     check()
     if args.smoke:
@@ -116,7 +128,10 @@ def main():
     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     samples = {k: [] for k in calls}
     names = list(calls)
+    clean = []
+    occupied = device_occupancy()
     for rnd in range(9):
+        before = occupied()
         for name in names[rnd % len(names):] + names[:rnd % len(names)]:
             graph = calls[name][0]
             start.record()
@@ -125,9 +140,16 @@ def main():
             end.record()
             end.synchronize()
             samples[name].append(start.elapsed_time(end) * 100)
-    print(f"rows={r} context={c} heads={h} kv={args.kv} width={width} output_lse_bitwise=pass")
+        clean.append(not (before or occupied()))
+    print(f"rows={r} context={c} heads={h} decode={args.decode} kv={args.kv} qk_nope=256 kv_lora=512 width={width} output_lse_bitwise=pass")
+    medians = {}
     for name, values in samples.items():
-        print(f"{name} median_us={statistics.median(values):.3f} range_us={min(values):.3f}..{max(values):.3f}")
+        good = [v for v, ok in zip(values, clean) if ok]
+        medians[name] = statistics.median(good) if good else None
+        print(f"{name} median_clean_us={medians[name]} all_round_us={values}")
+    print(f"clean_round={clean}")
+    if "flashinfer" in medians and any(clean):
+        print(f"persist_bound_over_flashinfer={medians['persist_bound'] / medians['flashinfer']:.5f}")
 
 
 if __name__ == "__main__":
