@@ -123,14 +123,33 @@ __global__ void __launch_bounds__(256) merge_fwd_kernel(const __nv_bfloat16 *__r
 #pragma unroll
     for (int d = 0; d < 4; ++d) {   // destination stream
       float r[V];
+      if constexpr (CAST) {
+        // Two independent hidden channels follow the same FP32 FMA chain. Preserve both
+        // intermediate BF16 roundings before the final per-channel FP32 addition.
+        const float2 post_scale = make_float2(pb[d], pb[d]);
 #pragma unroll
-      for (int e = 0; e < V; ++e) {
-        const float t1 = cvt<CAST>(__fmul_rn(pb[d], ov[e]));
-        float acc = __fmul_rn(cb[0 * 4 + d], xv[0][e]);
-        acc = mac<CAST>(cb[1 * 4 + d], xv[1][e], acc);        // CAST: comb_b and x are bf16 -> exact products
-        acc = mac<CAST>(cb[2 * 4 + d], xv[2][e], acc);
-        acc = mac<CAST>(cb[3 * 4 + d], xv[3][e], acc);
-        r[e] = __fadd_rn(t1, cvt<CAST>(acc));
+        for (int e = 0; e < V; e += 2) {
+          const float2 residual = __fmul2_rn(post_scale, make_float2(ov[e], ov[e+1]));
+          float2 acc = __fmul2_rn(make_float2(cb[d], cb[d]), make_float2(xv[0][e], xv[0][e+1]));
+#pragma unroll
+          for (int k = 1; k < 4; ++k) {
+            const float c = cb[4*k+d];
+            acc = __ffma2_rn(make_float2(c, c), make_float2(xv[k][e], xv[k][e+1]), acc);
+          }
+          const float2 mixed = __fadd2_rn(__bfloat1622float2(__float22bfloat162_rn(residual)),
+                                           __bfloat1622float2(__float22bfloat162_rn(acc)));
+          r[e] = mixed.x;
+          r[e+1] = mixed.y;
+        }
+      } else {
+#pragma unroll
+        for (int e = 0; e < V; ++e) {
+          const float t1 = __fmul_rn(pb[d], ov[e]);
+          float acc = __fmul_rn(cb[d], xv[0][e]);
+#pragma unroll
+          for (int k = 1; k < 4; ++k) acc = mac<false>(cb[4*k+d], xv[k][e], acc);
+          r[e] = __fadd_rn(t1, acc);
+        }
       }
       VecIO<V>::store(res + (row * 4 + d) * H + h, r);
     }
