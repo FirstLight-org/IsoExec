@@ -18,7 +18,7 @@ At TP8 the IsoExec prefix cache holds 1,534,080 bytes for one rank’s KDA state
 
 [Per-operator correctness, policy and native timings](glm53-flash-bf16-kernel-status.md) cover the serving and training boundaries with their tested shapes.
 
-The full official BF16 checkpoint passed the static four-node placement and parameter-inventory check. Both large-batch launchers passed SkyRL configuration validation. IsoExec reports the full-model program digest `01e73bbc83c16886` and the layer-schedule digest `86ba0a6c155b8df4` for both placements. On two B200 GPUs, the TP2 dense down projection matched the TP1 reference on all 4,096 output words per rank. The two-rank CPU expert-exchange tests also check input and parameter gradients, including ranks with zero home tokens. The 32-GPU training comparison and its 1.10 performance target still require a measured run on the allocation.
+The full official BF16 checkpoint passed the static four-node placement and parameter-inventory check. Both large-batch launchers passed SkyRL configuration validation. IsoExec reports the full-model program digest `01e73bbc83c16886` and the layer-schedule digest `86ba0a6c155b8df4` for both placements. On two B200 GPUs, the TP2 dense down projection matched the TP1 reference on all 4,096 output words per rank. The two-rank CPU expert-exchange tests also check input and parameter gradients, including ranks with zero home tokens. The four-node recipe also requires a clipping check for the already-reduced replicated shared-expert and router gradients. Their contribution to the global norm must be counted once across EP32. The 32-GPU training comparison and its 1.10 performance target still require a measured run on the allocation.
 
 ## Install the pinned runtime
 
