@@ -15,7 +15,7 @@ export CUDA_HOME=/usr/local/cuda CXX=g++-13 TORCH_CUDA_ARCH_LIST=10.0a
 export PATH="$CUDA_HOME/bin:$PATH"
 mkdir -p "$CODE"
 cd "$CODE"
-git clone -b integration/b200-skyrl-models --single-branch https://github.com/FirstLight-org/IsoExec.git
+git clone -b perf/glm53-flash-kernel-replay --single-branch https://github.com/FirstLight-org/IsoExec.git
 git clone -b integration/isoexec-b200-models --single-branch https://github.com/zanderjiang/SkyRL.git
 cd SkyRL && git checkout --detach 2a736b05d00627d31abec33c288bd5f68bbb32f2 && cd ../IsoExec
 git rev-parse HEAD
@@ -89,6 +89,8 @@ The full-checkpoint host inventory gives 72.2 GiB accounted per IsoExec trainer 
 [Per-operator measurements and schedule coverage](glm53-flash-regions.md)
 
 ## Operator report for the four-node owner
+
+Before selecting an overlap mode, run the EP8 graph-replay audit on one B200 node. It uses identical FP8 expert weights for the serial and overlap arms. For a five-step IsoExec run with dense shared computation during dispatch, export `ISOEXEC_GLM53_EP_OVERLAP=dispatch_dense` before starting its launcher and choose a fresh `RUN_ROOT`. Record the mode in the report. Keep the native GSM8K results labeled as the BF16-conversion control. [EP8 commands and wire-format audit](glm53-flash-kernel-replay.md#glm-fp8-expert-parallelism)
 
 Keep kernel profiling separate from the five unprofiled update timings. Report the exact engine versions and backend lines from both arms. The archived evidence identifies the highest-priority open pairs as the default chunk KDA vs FlashKDA prefill / fused recurrent decode, BF16-latent sparse attention vs the backend actually selected, BF16 expert and shared-inclusive EP8 MoE, sparse index selection, and the mHC/norm/LM-head/logprob boundaries. The four-node engine owns eight attention heads, runs EP8, accepts at most 16 sequences and admits up to 256 tokens per scheduled batch.
 

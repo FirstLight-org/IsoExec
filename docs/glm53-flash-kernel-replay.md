@@ -1,6 +1,6 @@
 # GLM-5.3-Flash B200 kernel replay
 
-Use the 45-layer Flash FP8 checkpoint. The isolated performance branch is `perf/glm53-flash-kernel-replay` of `FirstLight-org/IsoExec`. SkyRL remains `zanderjiang/SkyRL`, branch `integration/isoexec-b200-models`, commit `2a736b05d00627d31abec33c288bd5f68bbb32f2`. For a fresh checkout, substitute the performance branch in the [four-node build and five-step GSM8K runbook](glm53-flash-four-node-gsm8k.md). Warm a separate prebuilt store for this revision before starting the four-node job. Record the resolved commits, CUDA/driver, GPU clocks, other compute PIDs, vLLM version, KV dtype and actual selected backend on each arm.
+Use the 45-layer Flash FP8 checkpoint. The isolated performance branch is `perf/glm53-flash-kernel-replay` of `FirstLight-org/IsoExec`. SkyRL remains `zanderjiang/SkyRL`, branch `integration/isoexec-b200-models`, commit `2a736b05d00627d31abec33c288bd5f68bbb32f2`. Warm a separate prebuilt store for this revision before starting the four-node job. Record the resolved commits, CUDA/driver, GPU clocks, other compute PIDs, vLLM version, KV dtype and actual selected backend on each arm. [Four-node build and five-step GSM8K runbook](glm53-flash-four-node-gsm8k.md)
 
 ## Synchronization and numerical checks
 
