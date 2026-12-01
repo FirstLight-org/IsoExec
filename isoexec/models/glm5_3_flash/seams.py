@@ -930,9 +930,8 @@ class Fp8CheckpointProjections:
                 from isoexec.runtimes.vllm.vllm_plugin import engine_token_bound
 
                 def exchange(home):
-                    ids, scores = route(home, w)
-                    return lane.ep_moe_forward_capacity(home, ids, scores, packed, plan, emap=ep.emap,
-                                                        comm=ep.comm, capacity=home.shape[0] * w.top_k)
+                    # DP replicas may mix prefill and decode. Enter the same capacity protocol on every peer.
+                    return self._ep_decode(home, w, packed, plan, ep)
 
                 bound = engine_token_bound(x.shape[0], fallback=ep.rollout_token_limit)
                 return engine_home_exchange(x, tp, bound, exchange)
