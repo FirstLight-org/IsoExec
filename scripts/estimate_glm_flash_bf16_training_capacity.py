@@ -39,6 +39,7 @@ def placed_counts(raw, deployment, side, rank):
             full = f"{name}.{path}"
             role = ("routed" if ".mlp.experts." in full else "shared" if ".shared_experts." in full else
                     "router" if ".mlp.gate." in full else "mhc" if "hc_" in full else
+                    "kda_taps" if full.endswith("_conv1d.weight") else
                     "embed" if name == "embed" else "head" if name == "head" else "other")
             trainable = side == "trainer" and p.requires_grad
             dp = geom.dp if getattr(p, "allreduce", True) else deployment.ranks // geom.ep
@@ -106,6 +107,7 @@ def native_counts(checkpoint, deployment, rank):
             raise ValueError(f"{name} escaped meta placement on {p.device}")
         role = ("routed" if ".mlp.experts." in name else "shared" if ".shared_experts." in name else
                 "router" if ".mlp.router." in name else "mhc" if "_hyper_connection." in name else
+                "kda_taps" if name.endswith("_conv1d.weight") else
                 "embed" if name.startswith("embedding.") else "head" if name.startswith("output_layer.") else "other")
         dp = trainer.dp if getattr(p, "allreduce", True) else deployment.ranks // trainer.ep
         counts[role, str(p.dtype), p.requires_grad, dp] += p.numel()
