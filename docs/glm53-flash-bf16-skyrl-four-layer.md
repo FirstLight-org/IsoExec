@@ -22,3 +22,16 @@ Both primary waves returned 16 tokens per arm. Elapsed time covers `RemoteInfere
 The direct IsoExec trainer recomputed every returned score on the exact prompt and generated prefix from the IsoExec HTTP run. All 44 sampled-token logprobs matched bitwise as FP32 across the 13 trajectories, with maximum absolute difference 0 nats. The hash of the little-endian returned FP32 scores in request order was `14b8abe0e332dda41722a371b9b5b69dcfeed6d598240abbff435a90689cc004`. This comparison covers sampled-token scoring at the initial checkpoint. Sampling uses vLLM’s B200 path, with the IsoExec row-wise logprob hook for the returned score. The recipe's unseeded request contract permits different trajectories in independent runs. [Per-trajectory receipt and trainer comparison](glm53-flash-bf16-skyrl-four-layer-1d0453fc.jsonl)
 
 The same IsoExec trainer also scored all 44 tokens from the stock server's own independently generated trajectories. All 44 stock wire FP32 words differed, with maximum absolute difference 0.05720115 nats. The comparison crosses the stock serving and IsoExec training numerical programs. Evaluating stock serving consistency with stock training requires a stock Megatron forward. [Native trajectory replay](glm53-flash-bf16-skyrl-four-layer-1d0453fc.jsonl)
+
+## Same-card rerun with automatic worker cleanup
+
+Both runs at `bb9b7fde` completed on physical B200 5, UUID `GPU-087b0f09-0d22-7908-e4cb-bb49fd81a455`, with the same weights, prompts, limits, server settings and 13 successful generation responses per arm.
+
+| Arm | Startup (s) | BS4 wave 1 (s) | BS4 wave 2 (s) | BS4 aggregate (tok/s) | BS1 (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 91.61 | 0.141 | 0.440 | 55.11 | 45.42 |
+| IsoExec | 70.93 | 0.083 | 0.069 | 211.04 | 58.78 |
+
+Each primary wave generated 16 tokens and each BS1 request generated four. The warm-ups took 2.753 s and 0.365 s for native and IsoExec respectively, outside the aggregate. Relative BS4 throughput changed direction between the two recorded pairs. These observations establish a working serving path and quantify run-to-run variation at this short length. A 45-layer production-length comparison needs its own runs. At the IsoExec worker's step-16 sample, seven dispatches used FULL graphs and nine used eager execution. There were five prefix-cache hits out of 12 prefills, totaling 384 cached tokens, at the third reset. [Same-card sampled trajectories, worker identity, times and teardown receipts](glm53-flash-bf16-skyrl-four-layer-bb9b7fde.jsonl)
+
+On successful return the supervisor reaped six known descendants in the IsoExec run and four in the native run. It delivered TERM to the server first and used KILL to clear descendants still alive after the grace period. The supervisor had no children left, and independent process-group and NVML checks each found zero remaining owned processes for both runs. A follow-up scan covered all 14 historical attempts on devices 3, 4 and 5, including preemptions. It matched 29 known process IDs, the recorded group IDs and each attempt’s exact observer/output directory against live processes and the assigned GPUs. Zero matched. [All-attempt lifecycle audit](glm53-flash-bf16-skyrl-owned-gpu-audit.json)
