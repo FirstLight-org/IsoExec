@@ -160,3 +160,9 @@ trainer_forward_one_round_smoke,rms,TP2/M8,309.1740,119.0350,-190.1390,1,-190.13
 trainer_forward_one_round_smoke,embedding,TP2/M8,325.1230,110.3820,-214.7410,1,-214.7410,glm53-flash-bf16-trainer-ops.jsonl
 trainer_forward_one_round_smoke,sampled_logprob,TP1/M8,395.8420,113.2940,-282.5480,1,-282.5480,glm53-flash-bf16-trainer-ops.jsonl
 trainer_forward_one_round_smoke,mhc,TP1/M8,881.4120,364.6080,-516.8040,90,-46512.3600,glm53-flash-bf16-mhc-trainer-current.jsonl
+dense_graph,dense.fc2,TP1/M4096/I12288,262.9810,335.6272,72.6462,3,217.9386,ffn-bf16-ffn-prefill-4096-20261201T163402959542@d29b5403
+dense_graph,dense.fc1_gate_up,TP1/M4096/I12288,490.0936,522.1838,32.0902,3,96.2706,ffn-bf16-ffn-prefill-4096-20261201T163402959542@d29b5403
+dense_graph,dense.fc2,TP1/M1024/I12288,71.8164,94.3822,22.5658,3,67.6974,ffn-bf16-ffn-prefill-1024-20261201T163132576726@d29b5403
+dense_graph,dense.clamped_swiglu,TP1/M1024/I12288,20.4740,20.2602,-0.2138,3,-0.6414,ffn-bf16-ffn-prefill-1024-20261201T163132576726@d29b5403
+dense_graph,dense.fc1_gate_up,TP1/M1024/I12288,136.5320,135.7660,-0.7660,3,-2.2980,ffn-bf16-ffn-prefill-1024-20261201T163132576726@d29b5403
+dense_graph,dense.clamped_swiglu,TP1/M4096/I12288,68.9780,67.0586,-1.9194,3,-5.7582,ffn-bf16-ffn-prefill-4096-20261201T163402959542@d29b5403
