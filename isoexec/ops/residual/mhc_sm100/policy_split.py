@@ -44,7 +44,7 @@ def projection_partials(x, fn, groups):
     return storage
 
 
-def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stats=False):
+def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stats=False, norm_weight=None):
     _check_split(streams, fn, scale, base)
     if fn.dtype != torch.bfloat16:
         raise ValueError("the policy BF16 split requires a BF16 projection weight")
@@ -52,8 +52,13 @@ def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stat
     proj, _, lanes, visits = program(hidden, region)
     x = streams.contiguous().view(-1, 4, hidden)
     partials = projection_partials(x, fn, proj.G)
-    pre, post, comb, col, root, rstd = extension().policy_tail(
-        x, partials, scale.contiguous(), base.contiguous(), lanes, visits, float(rms_eps),
-        float(eps), int(iters), bool(stats))
+    args = (x, partials, scale.contiguous(), base.contiguous(), lanes, visits, float(rms_eps), float(eps), int(iters))
+    if norm_weight is None:
+        pre, post, comb, col, root, rstd = extension().policy_tail(*args, bool(stats))
+    else:
+        if stats:
+            raise ValueError("fused block norm is a forward-only binding")
+        norm_lanes, norm_visits = norms.lanes(hidden)
+        pre, post, comb, col, root, rstd = extension().policy_tail_norm(*args, norm_weight, norm_lanes, norm_visits)
     outputs = pre.view(*lead, 4), post.view(*lead, 4), comb.view(*lead, 4, 4), col.view(*lead, hidden)
     return outputs + ((root.view(*lead, 24), rstd.view(lead)),) if stats else outputs

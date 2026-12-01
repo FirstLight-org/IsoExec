@@ -136,6 +136,19 @@ def mhc_split(streams, w: MhcWeights, g: GlmGeometry, region=None):
     return post, comb, col
 
 
+def mhc_split_norm(streams, w: MhcWeights, g: GlmGeometry, norm_weight, region=None):
+    """Split then apply the block's output norm on its rounded BF16 collapsed row."""
+    if region is not None and not torch.is_grad_enabled():
+        from isoexec.ops.residual.mhc_sm100 import policy_split
+
+        _, post, comb, normed = policy_split.split_forward(
+            streams, w.fn, w.scale, w.base, region=region, rms_eps=g.rms_norm_eps,
+            eps=g.hc_eps, iters=g.hc_sinkhorn_iters, norm_weight=norm_weight)
+        return post, comb, normed
+    post, comb, collapsed = mhc_split(streams, w, g, region)
+    return post, comb, rms(collapsed, norm_weight, g.rms_norm_eps)
+
+
 def mhc_merge(streams, output, post, comb):
     """``post[:, :, None] * output[:, None, :] + comb^T @ streams`` in BF16 (the GLM cast points)."""
     from isoexec.ops.residual.mhc_sm100 import ops as mhc
@@ -431,10 +444,10 @@ class GlmBlock:
     def body(self, streams, attn, decode=False):
         """The block on rows ``streams`` bf16 [R, 4, hidden]; ``attn``: [R, hidden] -> [R, hidden]."""
         g, w = self.g, self.w
-        post, comb, x = mhc_split(streams, w.hc_attn, g, self.mhc_region)
-        streams = mhc_merge(streams, attn(rms(x, w.input_norm, g.rms_norm_eps)), post, comb)
-        post, comb, x = mhc_split(streams, w.hc_ffn, g, self.mhc_region)
-        return mhc_merge(streams, self.ffn(rms(x, w.post_norm, g.rms_norm_eps), decode), post, comb)
+        post, comb, x = mhc_split_norm(streams, w.hc_attn, g, w.input_norm, self.mhc_region)
+        streams = mhc_merge(streams, attn(x), post, comb)
+        post, comb, x = mhc_split_norm(streams, w.hc_ffn, g, w.post_norm, self.mhc_region)
+        return mhc_merge(streams, self.ffn(x, decode), post, comb)
 
     # ---- trainer: packed whole sequences (``seq``: model.Packed)
     def forward_train(self, streams, seq):

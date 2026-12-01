@@ -121,6 +121,22 @@ def test_zero_rows():
     assert all(v.shape == p.shape and not torch.count_nonzero(v).item() for v, p in zip(g, args))
 
 
+@gpu
+@pytest.mark.parametrize("batch,hidden", [(128,4096), (None,4096), (128,5120)])
+def test_fused_norm_matches_separate_roundings(batch, hidden):
+    from isoexec.models.glm5_3_flash.attention import _rms
+
+    region = segments.Region(24, batch)
+    with torch.no_grad():
+        x, w = data(129, hidden=hidden)
+        norm = torch.linspace(-2., 2., hidden, device=x.device).bfloat16()
+        for z in (x[:1], x[:7], x):
+            p, c, col = layers.mhc_split(z, w, geom, region)
+            expected = p, c, _rms(col, norm, RMS_EPS)
+            for y, ref in zip(layers.mhc_split_norm(z, w, geom, norm, region), expected):
+                bitwise(y, ref)
+
+
 def smoke():
     region = segments.Region(24, 128)
     x, w = data(1)
@@ -133,6 +149,12 @@ def smoke():
     torch.cuda.synchronize()
     assert all(torch.isfinite(v).all().item() for v in result)
     print("policy tail synchronized", flush=True)
+    norm = torch.ones(4096, device=x.device, dtype=torch.bfloat16)
+    got = ops.extension().policy_tail_norm(x, partials, w.scale, w.base, lanes, visits,
+                                          RMS_EPS, HC_EPS, ITERS, norm, *norms.lanes(4096))
+    torch.cuda.synchronize()
+    assert torch.isfinite(got[3]).all().item()
+    print("fused block norm synchronized", flush=True)
     x.requires_grad_()
     out = layers.mhc_split(x, w, geom, region)
     torch.cuda.synchronize()

@@ -39,7 +39,8 @@ def main():
             "projection_direct": lambda: policy_split.projection_partials(x, w.fn, group.G),
             "sumsq_sinkhorn_collapse": tail,
             "post_norm": lambda: _rms(col, nw, g.rms_norm_eps),
-            "total": lambda: _rms(layers.mhc_split(x, w, g, region)[2], nw, g.rms_norm_eps),
+            "total_unfused": lambda: _rms(layers.mhc_split(x, w, g, region)[2], nw, g.rms_norm_eps),
+            "total_fused": lambda: layers.mhc_split_norm(x, w, g, nw, region),
         }
         for name, run in cases.items():
             times, rejected = measure(run, (), 5, 15)

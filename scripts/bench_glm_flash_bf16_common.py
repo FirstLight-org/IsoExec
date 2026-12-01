@@ -220,8 +220,7 @@ def functions(arm, name, g, weights, *, mhc_region=None):
     else:
 
         def split(s):
-            a, b, z = layers.mhc_split(s, mhc, g, mhc_region)
-            return a, b, _rms(z, norm, eps)
+            return layers.mhc_split_norm(s, mhc, g, norm, mhc_region)
 
         merge = layers.mhc_merge
 
