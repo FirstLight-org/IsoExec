@@ -518,35 +518,53 @@ constexpr int OFF_D = OFF_ZERO + 256;            // d_j of the slice (bf16 [32])
 constexpr int SMEM = OFF_D + 256;
 }  // namespace stk
 
-// The close's two touches of the state planes, out of line: the state pass runs at its register cap (six CTAs an
-// SM), and the planes' loads and ballots are only ever needed once in 64 steps, so their live ranges must not
-// widen the hot path's allocation.
-// S_c of warp's 32 k rows x the slice's 32 v columns (acc layout of the close's fold), scaled by exp2(G_63):
-// S[mt][nt][e], tile (2 warp + mt, 4 vs + nt).
-__device__ __noinline__ void close_join(float (&S)[2][4][4], const Tile<stk::VS, 128> Sh, const char *rec, const float *G63, int warp,
-                                        int vs, int lane) {
+// Fold one independent 16-key by 32-value output slab at a time. All four K16 MMAs
+// stay in ascending order on the same reconstructed FP32 accumulator. Keeping its
+// lifetime inside one function avoids passing a 32-float array through local memory.
+__device__ __noinline__ void close_fold_record(const Tile<stk::VS, 128> Sh, const Tile<64, stk::VS> Dt,
+                                               char *rec, int warp, int vs, int lane) {
   const int g = lane >> 2, t = lane & 3;
+  const float *G63 = reinterpret_cast<const float *>(rec + Rec::GB) + (CL - 1) * D;
+  const uint16_t *kdt = reinterpret_cast<const uint16_t *>(rec + Rec::KB);
   #pragma unroll
   for (int mt = 0; mt < 2; ++mt) {
-    const int k0 = 32 * warp + 16 * mt;
+    const int ktile = 2 * warp + mt, k0 = 16 * ktile;
     const float gl0 = decay0(G63[k0 + g]), gl1 = decay0(G63[k0 + g + 8]);
+    float S[4][4];
     #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
-      uint16_t shv[4];
+      uint16_t high[4];
       #pragma unroll
-      for (int e = 0; e < 4; ++e) shv[e] = Sh.at(8 * nt + 2 * t + (e & 1), k0 + g + 8 * (e >> 1));
-      float a[4];
-      s_join_tile(a, shv, rec, 2 * warp + mt, vs * (stk::VS / 8) + nt, lane);
+      for (int e = 0; e < 4; ++e) high[e] = Sh.at(8 * nt + 2 * t + (e & 1), k0 + g + 8 * (e >> 1));
+      s_join_tile(S[nt], high, rec, ktile, vs * (stk::VS / 8) + nt, lane);
       #pragma unroll
-      for (int e = 0; e < 4; ++e) S[mt][nt][e] = fmul(a[e], (e >> 1) ? gl1 : gl0);
+      for (int e = 0; e < 4; ++e) S[nt][e] = fmul(S[nt][e], (e >> 1) ? gl1 : gl0);
+    }
+    #pragma unroll
+    for (int ks = 0; ks < CL / 16; ++ks) {
+      uint32_t ak[4];
+      #pragma unroll
+      for (int q = 0; q < 4; ++q)
+        ak[q] = *reinterpret_cast<const uint32_t *>(kdt + (k0 + g + 8 * (q & 1)) * 64 + 16 * ks + 2 * t + 8 * (q >> 1));
+      #pragma unroll
+      for (int np = 0; np < 2; ++np) {
+        uint32_t bv[4];
+        frag_b2_t(bv, Dt, 16 * np, 16 * ks, lane);
+        mma(S[2 * np], ak, bv[0], bv[1]);
+        mma(S[2 * np + 1], ak, bv[2], bv[3]);
+      }
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) s_store_tile(rec, S[nt], ktile, vs * (stk::VS / 8) + nt, lane);
+    // Every old high element in this slab was read by this warp before writing its new value.
+    __syncwarp();
+    #pragma unroll
+    for (int np = 0; np < 2; ++np) {
+      const uint32_t w4[4] = {rn2(S[2 * np][0], S[2 * np][1]), rn2(S[2 * np][2], S[2 * np][3]),
+                              rn2(S[2 * np + 1][0], S[2 * np + 1][1]), rn2(S[2 * np + 1][2], S[2 * np + 1][3])};
+      store_acc_t(Sh, k0, 16 * np, w4, lane);
     }
   }
-}
-__device__ __noinline__ void close_store(char *rec, const float (&S)[2][4][4], int warp, int vs, int lane) {
-  #pragma unroll
-  for (int mt = 0; mt < 2; ++mt)
-    #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) s_store_tile(rec, S[mt][nt], 2 * warp + mt, vs * (stk::VS / 8) + nt, lane);
 }
 
 // (slot, pos) of item it: loaded one item before its prefetch is issued, so their latency is off the path
@@ -700,41 +718,8 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
           *reinterpret_cast<const uint4 *>(drow + 8 * tid);
     }
     if (j == CL - 1) {
-      // S_{c+1} = CHAIN64(kd^T, d; seed = S (*) E(G_63)) ; warp w: k rows 32 w .. + 31 of the slice
-      const float *G63 = reinterpret_cast<const float *>(rec + Rec::GB) + (CL - 1) * D;
-      const uint16_t *kdt = reinterpret_cast<const uint16_t *>(rec + Rec::KB);   // kd^T [c][i] at a close
-      float S[2][4][4];
-      close_join(S, Sh, rec, G63, warp, vs, lane);
-      #pragma unroll
-      for (int ks = 0; ks < CL / 16; ++ks) {   // CHAIN^b(L), L = CL - 1
-        uint32_t bb[2][4];
-        #pragma unroll
-        for (int np = 0; np < 2; ++np) frag_b2_t(bb[np], Dt, 16 * np, 16 * ks, lane);
-        #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-          const int k0 = 32 * warp + 16 * mt;
-          uint32_t ak[4];
-          #pragma unroll
-          for (int q = 0; q < 4; ++q)   // A[m = c][k = i] = kd^T[c][i]: m16n8k16 A fragment map
-            ak[q] = *reinterpret_cast<const uint32_t *>(kdt + (k0 + g + 8 * (q & 1)) * 64 + 16 * ks + 2 * t + 8 * (q >> 1));
-          #pragma unroll
-          for (int np = 0; np < 2; ++np) {
-            mma(S[mt][2 * np], ak, bb[np][0], bb[np][1]);
-            mma(S[mt][2 * np + 1], ak, bb[np][2], bb[np][3]);
-          }
-        }
-      }
-      close_store(rec, S, warp, vs, lane);
-      __syncthreads();   // every warp is done with the stage's S^ (the d / o-seed chains)
-      #pragma unroll
-      for (int mt = 0; mt < 2; ++mt)
-        #pragma unroll
-        for (int np = 0; np < 2; ++np) {
-          const uint32_t w4[4] = {rn2(S[mt][2 * np][0], S[mt][2 * np][1]), rn2(S[mt][2 * np][2], S[mt][2 * np][3]),
-                                  rn2(S[mt][2 * np + 1][0], S[mt][2 * np + 1][1]), rn2(S[mt][2 * np + 1][2], S[mt][2 * np + 1][3])};
-          store_acc_t(Sh, 32 * warp + 16 * mt, 16 * np, w4, lane);
-        }
-      __syncthreads();
+      close_fold_record(Sh, Dt, rec, warp, vs, lane);
+      __syncthreads();  // all new high fragments are visible for the coalesced global store
       uint16_t *sh = reinterpret_cast<uint16_t *>(rec + Rec::SH) + vs * VS * D;
       for (int idx = tid; idx < VS * 16; idx += ST) {
         const int r = idx >> 4, ch = idx & 15;
