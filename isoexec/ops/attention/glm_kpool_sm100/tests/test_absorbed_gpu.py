@@ -376,3 +376,33 @@ def test_request_resumed_from_a_cached_prefix(fp8):
         assert torch.equal(_bits(o), _bits(tr[0, p:p + 1])), p
         n += o.numel()
     tally(BAT, f"resume_from_cached_prefix_{'fp8' if fp8 else 'bf16'}", n, 0)
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+def test_live_causal_length_replays_match_all_fixed_width_outputs(heads):
+    from isoexec.ops.attention.glm_kpool_sm100 import engine
+
+    n, bound = 9, 2048
+    gen = torch.Generator(device="cuda").manual_seed(251)
+    lengths = torch.tensor([0, 1, 2, 63, 64, 65, 511, 1536, bound], dtype=torch.int32, device="cuda")
+    pages = bound // engine.PAGE
+    table = torch.randperm(n * pages, device="cuda", generator=gen).int().reshape(n, pages)
+    table[1:, :2] = table[0, :2].clone()
+    def inputs(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+    latent, q, w = inputs(n * bound, 512), inputs(n, heads, 256), inputs(heads * 512, 512)
+    def both():
+        members = engine.causal_members(table, lengths - 1)
+        fixed = ab.abs_forward(q, latent, w, members, max_members=bound)
+        live = ab.abs_forward(q, latent, w, members, max_members=bound, member_lengths=lengths)
+        return fixed, live
+    both()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fixed, live = both()
+    for _ in range(4):
+        lengths.copy_(lengths.roll(1))
+        q.normal_(generator=gen)
+        graph.replay()
+        for a, b in zip(fixed, live):
+            assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
