@@ -16,13 +16,14 @@ from isoexec.ops.moe.deepseek_v41_sm100 import mega
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--release-shape", action="store_true", help="use the production projection geometry in a smoke run")
     args = parser.parse_args()
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     try:
         world, rank = dist.get_world_size(), dist.get_rank()
-        hidden, inter = (512, 256) if args.smoke else (4096, 2048)
+        hidden, inter = (512, 256) if args.smoke and not args.release_shape else (4096, 2048)
         count, k = 8, 2
         assert world in (2, 4) and count % world == 0
         gen = torch.Generator(device=device).manual_seed(55)
