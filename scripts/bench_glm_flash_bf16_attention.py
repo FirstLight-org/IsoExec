@@ -414,6 +414,24 @@ def measure(args, pair):
         for name in call:
             invoke(name)
     torch.cuda.synchronize()
+    if args.graph:
+        graphs = {}
+        outputs = {}  # retain capture allocations
+        for name, fn in call.items():
+            if pair.reset:
+                pair.reset()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs[name] = fn()
+            if pair.reset:
+                pair.reset()
+            graph.replay()
+            got = outputs[name]
+            parts = (got,) if isinstance(got, torch.Tensor) else got
+            if not all(torch.equal(bits(x), bits(y)) for x, y in zip(parts, first[name], strict=True)):
+                raise RuntimeError(f"{name} graph replay differs from its eager call")
+            graphs[name] = graph
+        call = {name: graph.replay for name, graph in graphs.items()}
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     from bench_glm_flash_sparse import device_occupancy
     occupied = device_occupancy()
@@ -451,10 +469,13 @@ def main():
     p.add_argument("--open-rows", type=int, default=0, help="seed this many rows of an open KDA chunk before decode")
     p.add_argument("--rounds", type=int, default=9)
     p.add_argument("--seed", type=int, default=73)
+    p.add_argument("--graph", action="store_true", help="measure CUDA graph replay after own-eager bit check")
     p.add_argument("--backward", action="store_true", help="time the VJP only using retained forward saves")
     args = p.parse_args()
     if min(args.batch, args.tokens, args.rounds) < 1 or not 0 <= args.open_rows < 64:
         p.error("positive dimensions/rounds and open rows 0..63 required")
+    if args.graph and args.phase != "decode":
+        p.error("graph timings are for decode")
     if args.open_rows and (args.op, args.phase) != ("kda", "decode"):
         p.error("open rows applies to KDA decode")
     if args.phase == "decode" and args.tokens != 1:

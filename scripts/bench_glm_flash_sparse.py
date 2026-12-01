@@ -63,12 +63,15 @@ def main():
     parser.add_argument("--heads", type=int, default=8)
     parser.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--decode", action="store_true", help="one query per request, each with disjoint KV pages")
+    parser.add_argument("--table-context", type=int, help="runtime block-table capacity in tokens (e.g. 2048)")
     parser.add_argument("--native", action="store_true", help="include vLLM's FlashInfer sparse MLA backend call")
     parser.add_argument("--smoke", action="store_true", help="run both replay correctness checks and skip timings")
     args = parser.parse_args()
     r, c, h = args.rows, args.context, args.heads
     if r < 1 or c < 1 or (not args.decode and r > c):
         parser.error("positive rows/context required; a prefill chunk must fit its context")
+    if args.table_context is not None and args.table_context < c:
+        parser.error("table capacity must cover the visible context")
     generator = torch.Generator().manual_seed(73)
     # vLLM re-views its resident row storage in gcd(page_stride, block_size, 64) rows.
     # Packed logical request rows start on separate 64-token pages in decode.
@@ -91,6 +94,8 @@ def main():
                            ("one_bound", "one", width), ("persist_bound", "persist", width)):
         with plan(kind):
             calls[label] = capture(lambda: dualrail_attn(q, kv, lists[:, :w], 1 / 16))
+    table_width = launch_width(args.table_context if args.table_context is not None else c)
+    calls["engine_default"] = capture(lambda: dualrail_attn(q, kv, lists[:, :table_width], 1 / 16))
     if args.native:
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
         workspace = torch.zeros(394 * 1024 * 1024, dtype=torch.int8, device="cuda")
@@ -141,7 +146,7 @@ def main():
             end.synchronize()
             samples[name].append(start.elapsed_time(end) * 100)
         clean.append(not (before or occupied()))
-    print(f"rows={r} context={c} heads={h} decode={args.decode} kv={args.kv} qk_nope=256 kv_lora=512 width={width} output_lse_bitwise=pass")
+    print(f"rows={r} context={c} heads={h} decode={args.decode} kv={args.kv} qk_nope=256 kv_lora=512 width={width} engine_list_width={table_width} output_lse_bitwise=pass")
     medians = {}
     for name, values in samples.items():
         good = [v for v, ok in zip(values, clean) if ok]
@@ -149,6 +154,7 @@ def main():
         print(f"{name} median_clean_us={medians[name]} all_round_us={values}")
     print(f"clean_round={clean}")
     if "flashinfer" in medians and any(clean):
+        print(f"engine_default_over_flashinfer={medians['engine_default'] / medians['flashinfer']:.5f}")
         print(f"persist_bound_over_flashinfer={medians['persist_bound'] / medians['flashinfer']:.5f}")
 
 
