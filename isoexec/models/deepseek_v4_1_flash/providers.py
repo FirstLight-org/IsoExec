@@ -324,6 +324,24 @@ def _engine_ep_moe(block, rows):
     fixed-order exchange."""
     ep = block.ep
     gate, (gate_up, down) = block.ffn.gate, block.packed_experts()
+    if getattr(ep, "rollout_token_limit", None) is not None:
+        from isoexec.ops.moe.deepseek_v41_sm100.ep import ep_moe_forward, mega_ep_forward
+        from isoexec.ops.moe.expert_parallel import engine_home_exchange
+        from isoexec.runtimes.vllm.vllm_plugin import engine_token_bound
+
+        kw = dict(_kw(block.cfg), emap=ep.expert_map)
+        use_mega = ep.mega is not None and not _tracked(rows, gate.weight, gate_up, down)
+        block.expert_path = "mega" if use_mega else "fixed_order"
+
+        def exchange(home):
+            if use_mega:
+                return mega_ep_forward(home, gate.weight, gate.bias, gate_up, down, ws=ep.mega,
+                                       width=home.shape[0], **kw)
+            return ep_moe_forward(home, gate.weight, gate.bias, gate_up, down,
+                                  comm=ep_comm(ep.group, fixed=True), **kw)
+
+        bound = engine_token_bound(rows.shape[0], fallback=ep.rollout_token_limit)
+        return engine_home_exchange(rows, block.tp, bound, exchange)
     if ep.mega is None or _tracked(rows, gate.weight, gate_up, down):
         block.expert_path = "fixed_order"
         return _ep_moe(block, rows)
@@ -387,12 +405,12 @@ _COMMS: dict = {}
 _REDUCERS: dict = {}
 
 
-def ep_comm(group):
+def ep_comm(group, *, fixed=False):
     """One fixed-order EP transport per group, shared by every block (one static-route switch)."""
-    key = id(group)
+    key = id(group), fixed
     if key not in _COMMS:
         from isoexec.ops.moe.ep_fixed_order import DistComm
-        _COMMS[key] = (group, DistComm(group))
+        _COMMS[key] = (group, DistComm(group, static_routes=fixed))
     return _COMMS[key][1]
 
 

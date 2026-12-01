@@ -302,6 +302,7 @@ class EpGroup:
     rank: int
     emap: Any
     comm: Any
+    rollout_token_limit: int | None = None
 
     @staticmethod
     def of(experts: int, comm) -> "EpGroup | None":

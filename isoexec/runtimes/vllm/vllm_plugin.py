@@ -44,14 +44,13 @@ def alloc_sleepable(shape, dtype, device):
     return torch.empty(shape, dtype=dtype, device=device)
 
 
-def engine_token_bound(tokens: int) -> int:
+def engine_token_bound(tokens: int, *, fallback: int | None = None) -> int:
     """The most tokens any data-parallel peer feeds the current forward (host values only)."""
     forward_context = import_module("vllm.forward_context")
-    if not forward_context.is_forward_context_available():
-        return tokens
-    metadata = forward_context.get_forward_context().dp_metadata
+    metadata = (forward_context.get_forward_context().dp_metadata
+                if forward_context.is_forward_context_available() else None)
     if metadata is None:
-        return tokens
+        return tokens if fallback is None else fallback
     return max(tokens, int(metadata.num_tokens_across_dp_cpu.max().item()))
 
 

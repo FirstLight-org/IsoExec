@@ -550,7 +550,7 @@ def side_layout(dep, side: str, world: int):
     """``(ranks the side's placement needs in one world, its TP groups, its EP groups)`` as lists of world ranks.
     Trainer: every rank of the deployment, TP groups of consecutive ranks, EP groups of ``ep`` consecutive ranks
     (Megatron's order: an EP group is whole TP groups, EP rank = position in the group). Engine: ONE engine's
-    ranks (``tp * dp`` cards of a node), its EP group the TP group."""
+    ranks (``tp * dp`` cards), with one TP group per replica and one EP group across replicas."""
     place = dep.side(side)
     need = place.tp * place.dp if side == "engine" else dep.ranks
     tp_groups = [list(range(g, g + place.tp)) for g in range(0, min(world, need) - min(world, need) % place.tp, place.tp)]
@@ -591,7 +591,7 @@ def check_ranks(rep, dep, digest: str, sides=("engine", "trainer")):
     for side in sides:
         place = dep.side(side)
         need, tp_groups, ep_groups = side_layout(dep, side, world)
-        hosts_needed = dep.nodes if side == "trainer" else 1
+        hosts_needed = dep.nodes if side == "trainer" else dep.engine_hosts
         if world != need or len(hosts) != hosts_needed:
             if rank == 0:
                 rep.fail("LAYOUT_RANKS", f"{side}: {world} ranks on {len(hosts)} hosts; its placement (tp {place.tp}, "
@@ -628,7 +628,7 @@ def check_ranks(rep, dep, digest: str, sides=("engine", "trainer")):
                                                      f"{side}: gather / merge / ordered sum over TP group "
                                                      f"{tp_groups[mine]} (tp {tp.size})")
         if rank == 0 and place.ep > 1:
-            if len(hosts) > 1 and side == "trainer":
+            if any(len({rows[r][0] for r in g}) > 1 for g in ep_groups):
                 rep.ok("NODE_LOCAL_EP", f"{side}: the EP group spans hosts: symmetric memory refused by admission, NCCL "
                                         f"bytes only")
             else:

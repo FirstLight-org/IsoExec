@@ -44,7 +44,7 @@ PIECEWISE_CUDAGRAPH_MODES = ("FULL_AND_PIECEWISE",)
 
 
 def placement_from_groups(*, tp_group: dist.ProcessGroup, pp_group: dist.ProcessGroup,
-                          ep_group: dist.ProcessGroup | None = None) -> Placement:
+                          ep_group: dist.ProcessGroup | None = None, dp_group: dist.ProcessGroup | None = None) -> Placement:
     """Return the engine Placement that MoE components bind with.
 
     Without EP, ETP equals TP and uses the TP group. With vLLM's expert-parallel group, each EP
@@ -55,17 +55,14 @@ def placement_from_groups(*, tp_group: dist.ProcessGroup, pp_group: dist.Process
 
     tp, one = Axis(tp_group.size(), tp_group.rank(), tp_group), Axis(1, 0, None)
     ep = one if ep_group is None or ep_group.size() == 1 else Axis(ep_group.size(), ep_group.rank(), ep_group)
-    return Placement(tp=tp, ep=ep, dp=one, pp=Axis(pp_group.size(), pp_group.rank(), pp_group),
+    dp = one if dp_group is None else Axis(dp_group.size(), dp_group.rank(), dp_group)
+    return Placement(tp=tp, ep=ep, dp=dp, pp=Axis(pp_group.size(), pp_group.rank(), pp_group),
                      etp=tp if ep.size == 1 else one, cp=one, side="engine", leaves=_num_leaves(),
                      leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32")
 
 
-def engine_expert_group(tp_group: dist.ProcessGroup) -> dist.ProcessGroup:
-    """vLLM's expert-parallel group, which must order the same ranks as the TP group.
-
-    Token ownership follows the TP group (every TP rank holds the same tokens), so EP is
-    admitted over exactly the TP ranks; data-parallel expert groups are refused.
-    """
+def engine_expert_group(tp_group: dist.ProcessGroup, dp_group: dist.ProcessGroup | None = None) -> dist.ProcessGroup:
+    """Bind vLLM's EP group and verify its [DP, TP] coordinates before model placement."""
     try:
         from vllm.distributed import get_ep_group
 
@@ -73,12 +70,17 @@ def engine_expert_group(tp_group: dist.ProcessGroup) -> dist.ProcessGroup:
     except (ImportError, AttributeError, AssertionError) as error:
         raise ValueError("VllmModel construction requires vLLM's expert-parallel group "
                          "for enable_expert_parallel=True") from error
-    same = group.size() == tp_group.size() and group.rank() == tp_group.rank()
+    tp = tp_group.size()
+    dp, replica = (1, 0) if dp_group is None else (dp_group.size(), dp_group.rank())
+    same = group.size() == dp * tp and group.rank() == replica * tp + tp_group.rank()
     if same and dist.is_initialized() and group.size() > 1:
-        same = dist.get_process_group_ranks(group) == dist.get_process_group_ranks(tp_group)
+        ranks = dist.get_process_group_ranks(group)
+        same = ranks[replica * tp:(replica + 1) * tp] == dist.get_process_group_ranks(tp_group)
+        if dp_group is not None:
+            same = same and ranks[tp_group.rank()::tp] == dist.get_process_group_ranks(dp_group)
     if not same:
-        raise ValueError("VllmModel construction requires the expert-parallel group to order the TP ranks "
-                         "(data-parallel expert groups are not supported)")
+        raise ValueError("the expert-parallel group must order the TP ranks within each DP replica "
+                         "and match vLLM's DP ranks at every TP coordinate")
     return group
 
 

@@ -165,8 +165,9 @@ def checkpoint_conversion_mapping(config) -> list[WeightConverter | WeightRenami
         mapping.append(WeightRenaming(rf"^{text}layers\.{stored}\.self_attn\.", f"layers.{row}.{holder}."))
         mapping.append(WeightRenaming(rf"^{text}layers\.{stored}\.", f"layers.{row}."))
     mapping.append(WeightRenaming(rf"^{text}layers\.", "unbuilt.layers."))        # the MTP row, layers not taken
-    mapping += [_decode(f"sparse.{name}") for name in SPARSE_FP8]
-    mapping += [_decode(name) for name in MLP_PROJ]
+    if geom.checkpoint_fp8:
+        mapping += [_decode(f"sparse.{name}") for name in SPARSE_FP8]
+        mapping += [_decode(name) for name in MLP_PROJ]
     mapping += [WeightConverter(source_patterns=rf"\.{n}_conv1d\.weight$", target_patterns=f".{n}_conv1d.weight",
                                 operations=[SqueezeTaps()]) for n in "qkv"]
     return mapping

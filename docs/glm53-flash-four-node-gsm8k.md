@@ -1,6 +1,6 @@
 # GLM-5.3-Flash on four nodes with 32 B200 GPUs
 
-Run five GSM8K GRPO updates per arm on the full 45-layer text model from `zai-org/GLM-5.3-Flash`, release `eb9eb208eb0d988989d07a6a12d0fdeb5f52574a`. Its HF architecture is `Glm5NextForConditionalGeneration`. The ordinary GLM-5.3 checkpoint uses a different architecture. The native control runs stock SkyRL/Megatron/vLLM on BF16 weights decoded from this same release. IsoExec runs checkpoint FP8 projections with BF16 master weights. Both train the routed experts and use BF16 latent KV. The native indexer and IsoExec pooled-key formats differ.
+Run five GSM8K GRPO updates per arm on the full 45-layer text model from `zai-org/GLM-5.3-Flash`, release `eb9eb208eb0d988989d07a6a12d0fdeb5f52574a`. Its HF architecture is `Glm5NextForConditionalGeneration`. The ordinary GLM-5.3 checkpoint uses a different architecture. The native control runs stock SkyRL/Megatron/vLLM on the BF16 weights published by Z.ai at revision `f9fed3bbc82291073373d67452e9f25317ef7577`. IsoExec runs checkpoint FP8 projections with BF16 master weights. Both train the routed experts and use BF16 latent KV. The native indexer and IsoExec pooled-key formats differ.
 
 ## Install on the allocation
 
@@ -33,15 +33,15 @@ export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 ```
 
-Run package builds once per source checkout. Fresh outputs are required by `make build`. Record both commit IDs, the allocator SHA256, GPU/driver versions and dataset hashes with the run. Keep local JIT caches writable and use this Python when starting Ray. The allocator builder verifies the two upstream files, applies the B200 sleep/wake patch, links the CUDA driver and import-checks the resulting extension. GPU kernels also compile on first use. The full release occupies about 306 GiB and its BF16 conversion about 600 GiB. Set aside NVMe for disk Adam FP32 moments and master state, approximately 3.5 TiB aggregate per arm before replication, temporary files and filesystem overhead. Allow at least 1.2 TiB per node **per retained arm** and monitor actual free capacity.
+Run package builds once per source checkout. Fresh outputs are required by `make build`. Record both commit IDs, the allocator SHA256, GPU/driver versions and dataset hashes with the run. Keep local JIT caches writable and use this Python when starting Ray. The allocator builder verifies the two upstream files, applies the B200 sleep/wake patch, links the CUDA driver and import-checks the resulting extension. GPU kernels also compile on first use. The official FP8 and BF16 releases occupy about 306 GiB and 599 GiB respectively. Set aside NVMe for disk Adam FP32 moments and master state, approximately 3.5 TiB aggregate per arm before replication, temporary files and filesystem overhead. Allow at least 1.2 TiB per node **per retained arm** and monitor actual free capacity.
 
 ## Prepare inputs once on shared storage
 
 ```bash
 cd "$CODE/IsoExec"
-# If the release is absent, download this exact revision before converting.
+# Download the two published checkpoints.
 "$RUNTIME/venv/bin/hf" download zai-org/GLM-5.3-Flash --revision eb9eb208eb0d988989d07a6a12d0fdeb5f52574a --local-dir "$FP8_MODEL"
-OMP_NUM_THREADS=8 "$PY" examples/prepare_glm53_flash_native.py "$FP8_MODEL" "$BF16_MODEL"
+"$RUNTIME/venv/bin/hf" download zai-org/GLM-5.3-Flash-BF16 --revision f9fed3bbc82291073373d67452e9f25317ef7577 --local-dir "$BF16_MODEL"
 "$PY" "$CODE/SkyRL/examples/train/gsm8k/gsm8k_dataset.py" --output_dir "$DATA_DIR"
 mkdir -p "$RUN_ROOT"
 sha256sum "$DATA_DIR"/{train,validation}.parquet > "$RUN_ROOT/dataset.sha256"
@@ -49,7 +49,7 @@ git rev-parse HEAD > "$RUN_ROOT/isoexec.commit"
 git -C "$CODE/SkyRL" rev-parse HEAD > "$RUN_ROOT/skyrl.commit"
 ```
 
-An existing complete conversion with a matching receipt can be reused. Use full GSM8K. The validator checks the source metadata, architecture and both parquet paths. On a real launch the wrapper checks the model depth and checkpoint shards. The shared input and output folders must be visible to Ray workers. Choose a new `RUN_ROOT` basename for each attempt so optimizer state cannot collide.
+Use full GSM8K. The native validator checks the official BF16 index, architecture and both parquet paths. On a real launch the wrapper checks the model depth and checkpoint shards. The shared input and output folders must be visible to Ray workers. Choose a new `RUN_ROOT` basename for each attempt so optimizer state cannot collide.
 
 ## Check and run
 
@@ -92,7 +92,7 @@ The full-checkpoint host inventory gives 72.2 GiB accounted per IsoExec trainer 
 
 Run the matched FP8 MoE layer benchmark on **one** of the four nodes before allocating all nodes to GSM8K. The rollout engine uses one node per TP8/EP8 group. Both arms load the same layer of the FP8 release and include the router, top-8, routed and shared experts, and the communication each runtime needs to produce replicated BF16 output. Report the slowest rank per round. This control also works on smaller TP=EP groups. [Command and measurement boundaries](glm53-flash-kernel-replay.md#matched-fp8-moe-layer-on-one-node)
 
-Before selecting an overlap mode, run the EP8 graph-replay audit on one B200 node. It uses identical FP8 expert weights for the serial and overlap arms. For a five-step IsoExec run with dense shared computation during dispatch, export `ISOEXEC_GLM53_EP_OVERLAP=dispatch_dense` before starting its launcher and choose a fresh `RUN_ROOT`. Record the mode in the report. Keep the native GSM8K results labeled as the BF16-conversion control. [EP8 commands and wire-format audit](glm53-flash-kernel-replay.md#glm-fp8-expert-parallelism)
+Before selecting an overlap mode, run the EP8 graph-replay audit on one B200 node. It uses identical FP8 expert weights for the serial and overlap arms. For a five-step IsoExec run with dense shared computation during dispatch, export `ISOEXEC_GLM53_EP_OVERLAP=dispatch_dense` before starting its launcher and choose a fresh `RUN_ROOT`. Record the mode in the report. Keep the native GSM8K results labeled as the official BF16 control. [EP8 commands and wire-format audit](glm53-flash-kernel-replay.md#glm-fp8-expert-parallelism)
 
 To compare the newer route-packing kernels, set `ISOEXEC_GLM53_EP_OVERLAP=dispatch_packed` before prebuilding and pass `--control-overlap dispatch_dense` to the layer benchmark. Both arms run on the same ranks and inputs. The full-capacity option eliminated a host round-trip at EP2; the configured EP8 decode buckets already fit a single rung. [Paired timings and traces](glm53-flash-kernel-replay.md#where-tp2ep2-spends-time)
 

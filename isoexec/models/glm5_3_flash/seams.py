@@ -925,6 +925,17 @@ class Fp8CheckpointProjections:
         grad = torch.is_grad_enabled() and (x.requires_grad or w.router.requires_grad or any(p.trained for p in tensors))
         packed, plan = self._packed(w), SimpleNamespace(top_k=w.top_k, experts=w.count)
         if not grad:
+            if ep is not None and ep.rollout_token_limit is not None:
+                from isoexec.ops.moe.expert_parallel import engine_home_exchange
+                from isoexec.runtimes.vllm.vllm_plugin import engine_token_bound
+
+                def exchange(home):
+                    ids, scores = route(home, w)
+                    return lane.ep_moe_forward_capacity(home, ids, scores, packed, plan, emap=ep.emap,
+                                                        comm=ep.comm, capacity=home.shape[0] * w.top_k)
+
+                bound = engine_token_bound(x.shape[0], fallback=ep.rollout_token_limit)
+                return engine_home_exchange(x, tp, bound, exchange)
             mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP")
             fast = mode in ("replicated_decode", "replicated_direct", "replicated_nccl")
             if ep is None:

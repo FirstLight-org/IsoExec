@@ -64,6 +64,7 @@ class GlmGeometry:
     #: checkpoint keeps the released keys (``layers.{source}``) and the weight conversion maps them to rows.
     sources: tuple[int, ...] = ()
     layout: str = "renamed"
+    checkpoint_fp8: bool = True
 
     @property
     def sparse_layers(self) -> tuple[int, ...]:
@@ -95,6 +96,7 @@ def geometry(raw: dict) -> GlmGeometry:
         linear_conv_kernel=lin.get("short_conv_kernel_size", 4), swiglu_limit=c.get("swiglu_limit", 10.0),
         routed_scaling_factor=c.get("routed_scaling_factor", 2.5),
         intermediate_size=c.get("intermediate_size", 0), moe_intermediate_size=c.get("moe_intermediate_size", 0),
+        checkpoint_fp8=(raw.get("quantization_config") or {}).get("quant_method") == "fp8" if "text_config" in raw else True,
         **_subset(raw.get("isoexec_subset"), len(c["layer_types"])))
     validate(g)
     return g
@@ -144,8 +146,8 @@ def validate(g: GlmGeometry) -> None:
 @dataclass(frozen=True)
 class EnginePlacement:
     """Where the rollout engines run (placement: never part of the identity). ``count`` engines, ``per_node`` of them
-    on a node, each over ``tp * dp`` GPUs of ONE node; ``ep`` is 1 or ``tp`` (vLLM's expert-parallel group orders the
-    TP ranks of an engine: whole experts per rank, node-local)."""
+    using each node. Each engine spans an equal number of hosts with whole TP groups on each.
+    With expert parallelism, all TP and DP ranks of one engine own the experts together."""
     count: int = 1
     per_node: int = 1
     tp: int = 1
@@ -244,6 +246,11 @@ class Deployment:
     def ranks(self) -> int:
         return self.nodes * self.gpus_per_node
 
+    @property
+    def engine_hosts(self) -> int:
+        """Host count per engine of an admitted deployment with even placement."""
+        return self.nodes * self.engine.per_node // self.engine.count
+
     def side(self, side: str):
         """The placement of ``"engine"`` or ``"trainer"``."""
         if side not in _SIDES:
@@ -306,16 +313,17 @@ def admit_engine(g: GlmGeometry, d: Deployment, declared: dict | None = None) ->
     e = d.engine
     _admit_tp(g, d, "engine", e.tp, declared or kernel_lane_declaration())
     expert_ownership(g.n_routed_experts, e.ep)
-    if e.ep not in (1, e.tp):
-        raise GlmConfigError("GLM_ENGINE_EP_GROUP", f"engine ep = {e.ep} at tp = {e.tp}: an engine's expert-parallel "
-                             f"group is its TP ranks (ep = 1 or ep = tp; runtimes/vllm/_binding.engine_expert_group)")
+    if e.ep not in (1, e.tp * e.dp):
+        raise GlmConfigError("GLM_ENGINE_EP_GROUP", f"engine ep = {e.ep} at tp = {e.tp}, dp = {e.dp}: "
+                             "vLLM's expert group covers all TP x DP ranks of this engine")
     if e.sequence_parallel:
         raise GlmConfigError("GLM_ENGINE_SP", "an engine has no sequence-parallel form")
-    if min(e.count, e.per_node, e.dp) < 1 or e.count != d.nodes * e.per_node:
+    if min(d.nodes, e.count, e.per_node, e.dp) < 1 or d.nodes * e.per_node % e.count or e.per_node > e.count:
         raise GlmConfigError("GLM_ENGINE_COUNT", f"{e.count} engines, {e.per_node} per node, on {d.nodes} nodes")
-    if e.per_node * e.tp * e.dp > d.gpus_per_node:
-        raise GlmConfigError("GLM_ENGINE_FIT", f"{e.per_node} engines x tp {e.tp} x dp {e.dp} on a node of "
-                             f"{d.gpus_per_node} GPUs")
+    hosts = d.engine_hosts
+    if e.dp % hosts or e.per_node * e.tp * (e.dp // hosts) > d.gpus_per_node:
+        raise GlmConfigError("GLM_ENGINE_FIT", f"{e.per_node} engines per node, each with {e.dp} TP{e.tp} "
+                             f"replicas on {hosts} hosts of {d.gpus_per_node} GPUs")
 
 
 def admit_trainer(g: GlmGeometry, d: Deployment, declared: dict | None = None) -> None:

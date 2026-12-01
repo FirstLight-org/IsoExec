@@ -692,3 +692,17 @@ def test_the_target_batch_is_the_shared_declarations_and_moves_no_schedule():
         assert ident["declared"]["target_batch"] == 128
         # an engine process and a trainer process read the same file: one function of the shared part
         assert gcfg.program_identity(g, gcfg.Deployment.load(DEPLOY / f"{name}.json"))["digest"] == ident["digest"]
+
+
+def test_engine_dp_experts_across_hosts():
+    from dataclasses import replace
+    from isoexec.models.glm5_3_flash.preflight import side_layout
+
+    local = gcfg.Deployment.load(DEPLOY / "node8x8.json")
+    spanning = replace(local, engine=E8(count=1, per_node=1, tp=8, dp=8, ep=64))
+    geom = gcfg.geometry(raw("config.json"))
+    gcfg.admit(geom, spanning)
+    assert gcfg.program_identity(geom, local) == gcfg.program_identity(geom, spanning)
+    need, tp, ep = side_layout(spanning, "engine", 64)
+    assert spanning.engine_hosts == 8 and need == 64
+    assert tp == [list(range(i, i + 8)) for i in range(0, 64, 8)] and ep == [list(range(64))]

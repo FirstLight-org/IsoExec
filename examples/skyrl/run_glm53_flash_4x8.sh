@@ -5,30 +5,34 @@ mode=${1:?expected native or isoexec}
 shift
 case "$mode" in native|isoexec) ;; *) echo "expected native or isoexec" >&2; exit 2;; esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
-: "${FP8_MODEL:?release checkpoint}" "${DATA_DIR:?GSM8K parquet directory}" "${RUN_ROOT:?new shared output directory per comparison}"
+: "${DATA_DIR:?GSM8K parquet directory}" "${RUN_ROOT:?new shared output directory per comparison}"
 : "${ADAM_ROOT:?absolute node-local or shared optimizer storage}" "${RUNTIME:?managed IsoExec runtime}"
-for name in FP8_MODEL DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME; do
+extra=()
+if [[ $mode == native ]]; then
+  checkpoint=${BF16_MODEL:?official BF16 release checkpoint}
+  extra+=(--native)
+else
+  checkpoint=${FP8_MODEL:?official FP8 release checkpoint}
+fi
+for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME; do
   if [[ ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
-extra=()
-if [[ $mode == native ]]; then extra+=(--native-checkpoint "${BF16_MODEL:?matching BF16 checkpoint}"); fi
 validate=()
 if [[ ${1:-} == --validate-only ]]; then validate+=(--validate-only); shift; fi
 if (($#)); then echo "unexpected argument $1" >&2; exit 2; fi
 dep="$root/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k.json"
 run="$RUN_ROOT/$mode"
 if [[ ${#validate[@]} -eq 0 ]]; then
-  "$RUNTIME/venv/bin/python" - "$FP8_MODEL" "${BF16_MODEL:-}" "$mode" <<'PYCHK'
+  "$RUNTIME/venv/bin/python" - "$checkpoint" <<'PYCHK'
 import json, sys
 from pathlib import Path
-for raw in ([sys.argv[1], sys.argv[2]] if sys.argv[3] == "native" else [sys.argv[1]]):
-    path = Path(raw)
-    cfg = json.loads((path / "config.json").read_text())
-    if cfg.get("text_config", cfg).get("num_hidden_layers") != 45 or "Glm5NextForConditionalGeneration" not in cfg["architectures"]:
-        raise SystemExit(f"{path}: full 45-layer GLM-5.3-Flash is required")
-    index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
-    if not index or any(not (path / shard).is_file() for shard in set(index.values())):
-        raise SystemExit(f"{path}: incomplete safetensors checkpoint")
+path = Path(sys.argv[1])
+cfg = json.loads((path / "config.json").read_text())
+if cfg.get("text_config", cfg).get("num_hidden_layers") != 45 or "Glm5NextForConditionalGeneration" not in cfg["architectures"]:
+    raise SystemExit(f"{path} requires full 45-layer GLM-5.3-Flash")
+index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+if not index or any(not (path / shard).is_file() for shard in set(index.values())):
+    raise SystemExit(f"incomplete safetensors checkpoint at {path}")
 PYCHK
   mkdir -p "$RUN_ROOT"
   mkdir "$run"
@@ -49,7 +53,7 @@ export SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL=16000000
 export SKYRL_FROZEN_OFFLOAD_DIR="$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode/frozen"
 export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=3600
 cmd=("$RUNTIME/venv/bin/python" -u "$root/examples/run_glm53_flash_gsm8k.py"
-  --checkpoint "$FP8_MODEL" --data "$DATA_DIR" --deployment "$dep" --gpus 8 "${extra[@]}" "${validate[@]}"
+  --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" --gpus 8 "${extra[@]}" "${validate[@]}"
   trainer.seed=42 trainer.max_training_steps=5 trainer.eval_interval=-1 trainer.ckpt_interval=-1
   trainer.train_batch_size=32 trainer.policy_mini_batch_size=32
   trainer.micro_train_batch_size_per_gpu=1 trainer.micro_forward_batch_size_per_gpu=1

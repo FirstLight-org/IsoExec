@@ -176,6 +176,7 @@ class _EP:
     partitioned: bool = False
     expert_map: Any = None
     local: tuple[int, ...] = ()
+    rollout_token_limit: int | None = None
     static_home_rows: int | None = None
     mega: Any = field(default=None, repr=False)       # the engine's BF16 MegaMoE workspace (EP > 1)
     _comm: Any = field(default=None, repr=False)
@@ -406,6 +407,10 @@ class V41Layer(_StageMember, Component):
                                                 canonical_prefix(layer_prefix, self.index))
             graphs = self.engine_state.graphs
         _agree_break_mode(self.placement)
+        if self.ep.size > self.tp.size and self.placement.dp.size > 1:
+            self.ep.rollout_token_limit = int(vllm_config.scheduler_config.max_num_batched_tokens)
+            # The DP-aware exchange takes the agreed width of each forward, including eager prefill.
+            return
         if self.ep.size > 1 and graphs:
             sizes = list(getattr(vllm_config.compilation_config, "cudagraph_capture_sizes", None) or ())
             largest = max(sizes) if sizes else getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", 0)

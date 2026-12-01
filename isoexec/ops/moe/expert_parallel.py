@@ -136,6 +136,33 @@ def token_shard(n_tokens: int, ds: int, ds_rank: int) -> tuple[int, int]:
     return n_tokens * ds_rank // ds, n_tokens * (ds_rank + 1) // ds
 
 
+def engine_home_exchange(rows, tp, bound, exchange):
+    """Evaluate each TP-replicated token once across a DP x TP expert group.
+
+    Each data replica owns its input. EP peers enter the recipe's fixed-capacity exchange with
+    equal row counts, including peers with empty input. Restore only within the originating TP group.
+    The callback receives BF16 input rows and returns the recipe's completed rows in the same order.
+    """
+    from isoexec.ops.collectives.parallel_autograd import gather_home_rows
+
+    tokens = rows.shape[0]
+    if bound < tokens:
+        raise ValueError(f"engine EP token bound {bound} is below the local token count {tokens}")
+    if bound == 0:
+        return rows
+    size, rank = (1, 0) if tp is None else (tp.size, tp.rank)
+    spans = [token_shard(tokens, size, r) for r in range(size)]
+    lo, hi = spans[rank]
+    width = (bound + size - 1) // size
+    home = rows[lo:hi].contiguous()
+    if hi - lo < width:
+        home = torch.nn.functional.pad(home, (0, 0, 0, width - (hi - lo)))
+    local = exchange(home)[:hi - lo]
+    if size == 1 or not tokens:
+        return local
+    return gather_home_rows(local, spans, tp.group)
+
+
 _EP_CENSUS: dict[str, Any] = {"calls": 0, "routes_sent": None, "routes_received": None}
 _EP_CENSUS_ENV = "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"
 

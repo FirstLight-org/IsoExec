@@ -160,7 +160,8 @@ def admit(cfg: CedGeometry, placement, site: str, *, program: str | None = None,
         raise Refusal(EP_EXPERT_SPLIT, site, f"{cfg.n_routed_experts} routed experts do not split over EP = {ep}")
     if ep > 1 and placement.etp.size != 1:
         raise Refusal(EP_ETP, site, f"EP > 1 holds whole experts (ETP = 1), got ETP = {placement.etp.size}")
-    if ep > 1 and tp not in (1, ep):
+    across_replicas = placement.side == "engine" and ep == tp * placement.dp.size
+    if ep > 1 and tp not in (1, ep) and not across_replicas:
         raise Refusal(EP_GROUP, site, f"EP over the TP ranks (EP = TP) or over token-disjoint ranks (TP = 1) only, "
                                       f"got TP = {tp}, EP = {ep}")
     if getattr(placement, "sp", False):

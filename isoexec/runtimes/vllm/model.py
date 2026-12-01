@@ -198,13 +198,19 @@ class VllmModel(nn.Module):
         has_moe = any(isinstance(module, MoE) for module in definition.module.modules())
         # Placement-bound components (a package's own rows) bind themselves from the full placement.
         bound = has_placement_bound(definition.module)
+        dp_group = None
+        if getattr(vllm_config.parallel_config, "data_parallel_size", 1) > 1:
+            from vllm.distributed import get_dp_group
+
+            dp_group = get_dp_group().device_group
+            if dp_group.size() != vllm_config.parallel_config.data_parallel_size:
+                raise ValueError("VllmModel construction requires matching DP config and group size")
         ep_group = None
         if getattr(vllm_config.parallel_config, "enable_expert_parallel", False):
             if not has_moe and not bound:
                 raise ValueError("VllmModel construction with enable_expert_parallel=True requires MoE layers")
             if bound:
-                # A placement-bound component's expert exchange runs over exactly the TP ranks.
-                ep_group = engine_expert_group(tp_group)
+                ep_group = engine_expert_group(tp_group, dp_group)
             else:
                 from vllm.distributed import get_ep_group
 
@@ -232,7 +238,7 @@ class VllmModel(nn.Module):
                     self.body, named_carries=True, final=self.head is not None)
             else:
                 prepare_pipeline_graph(self.body)
-        placement = (placement_from_groups(tp_group=tp_group, pp_group=pp_group, ep_group=ep_group)
+        placement = (placement_from_groups(tp_group=tp_group, pp_group=pp_group, ep_group=ep_group, dp_group=dp_group)
                      if has_moe or bound else None)
         self._pruned_experts: frozenset[str] = frozenset()
         if placement is not None and (placement.ep.size > 1 or bound):

@@ -255,11 +255,11 @@ class IndexerHolder(Holder):
 class SparseHolder(Holder):
     def __init__(self, g: gcfg.GlmGeometry, device) -> None:
         super().__init__()
-        self.q_a_proj = Proj(g.q_lora_rank, g.hidden, device=device, fp8=True)
+        self.q_a_proj = Proj(g.q_lora_rank, g.hidden, device=device, fp8=g.checkpoint_fp8)
         # head-major rows / columns: a TP rank's contiguous slice is its heads
-        self.q_b_proj = Proj(g.heads * g.qk_nope_head_dim, g.q_lora_rank, device=device, axis=col(), fp8=True)
-        self.kv_a_proj_with_mqa = Proj(g.kv_lora_rank, g.hidden, device=device, fp8=True)
-        self.o_proj = Proj(g.hidden, g.heads * g.v_head_dim, device=device, axis=row(), fp8=True)
+        self.q_b_proj = Proj(g.heads * g.qk_nope_head_dim, g.q_lora_rank, device=device, axis=col(), fp8=g.checkpoint_fp8)
+        self.kv_a_proj_with_mqa = Proj(g.kv_lora_rank, g.hidden, device=device, fp8=g.checkpoint_fp8)
+        self.o_proj = Proj(g.hidden, g.heads * g.v_head_dim, device=device, axis=row(), fp8=g.checkpoint_fp8)
         self.kv_b_proj = Proj(g.heads * (g.qk_nope_head_dim + g.v_head_dim), g.kv_lora_rank, device=device, axis=col())
         self.q_a_layernorm, self.kv_a_layernorm = Vec(g.q_lora_rank, device=device), Vec(g.kv_lora_rank, device=device)
         self.indexer = IndexerHolder(g, device)
@@ -268,13 +268,13 @@ class SparseHolder(Holder):
         from .attention import SparseAttentionWeights
         from .seams import ProjWeight
 
-        def proj(holder, name, fp8=False):
-            return ProjWeight(holder.master, name=f"{prefix}.{name}", fp8=fp8, shards=holder.k_shards,
+        def proj(holder, name):
+            return ProjWeight(holder.master, name=f"{prefix}.{name}", fp8=holder.fp8, shards=holder.k_shards,
                               operand=holder.operand())
         i = self.indexer
-        fp8 = {name: proj(getattr(self, name), name, True) for name in SPARSE_FP8}     # FP8 in the checkpoint
+        projections = {name: proj(getattr(self, name), name) for name in SPARSE_FP8}
         return SparseAttentionWeights(
-            **fp8,
+            **projections,
             kv_b_proj=self.kv_b_proj.weight, q_a_norm=self.q_a_layernorm.weight, kv_a_norm=self.kv_a_layernorm.weight,
             wq_b=proj(i.wq_b, "indexer.wq_b"), wk=proj(i.wk, "indexer.wk"),
             weights_proj=proj(i.weights_proj, "indexer.weights_proj"), k_norm_weight=i.k_norm.weight,
@@ -289,9 +289,9 @@ class MlpHolder(Holder):
     rank."""
 
     def __init__(self, hidden: int, width: int, *, device="meta", expert_id: int | None = None,
-                 num_experts: int | None = None, row_parallel: bool = False) -> None:
+                 num_experts: int | None = None, row_parallel: bool = False, fp8: bool = True) -> None:
         super().__init__()
-        kw = dict(device=device, expert_id=expert_id, num_experts=num_experts, fp8=True)
+        kw = dict(device=device, expert_id=expert_id, num_experts=num_experts, fp8=fp8)
         features = col() if row_parallel else None
         self.gate_proj, self.up_proj = Proj(width, hidden, axis=features, **kw), Proj(width, hidden, axis=features, **kw)
         self.down_proj = Proj(hidden, width, axis=row() if row_parallel else None, **kw)
@@ -299,9 +299,12 @@ class MlpHolder(Holder):
     def weights(self, prefix: str):
         from .seams import MlpWeights, ProjWeight
 
-        return MlpWeights(*(ProjWeight(getattr(self, n).master, name=f"{prefix}.{n}", fp8=True,
-                                       shards=getattr(self, n).k_shards, operand=getattr(self, n).operand())
-                            for n in MLP_PROJ))
+        def projection(name):
+            holder = getattr(self, name)
+            return ProjWeight(holder.master, name=f"{prefix}.{name}", fp8=holder.fp8,
+                              shards=holder.k_shards, operand=holder.operand())
+
+        return MlpWeights(*(projection(name) for name in MLP_PROJ))
 
 
 class RouterHolder(Holder):
@@ -317,9 +320,9 @@ class MoeHolder(Holder):
         e, w = g.n_routed_experts, g.moe_intermediate_size
         self.gate = RouterHolder(g, device)
         # under their GLOBAL ids (``experts.{e}``): EP keeps a rank's contiguous range of them (``narrow``)
-        self.experts = nn.ModuleDict({str(i): MlpHolder(g.hidden, w, device=device, expert_id=i, num_experts=e)
+        self.experts = nn.ModuleDict({str(i): MlpHolder(g.hidden, w, device=device, fp8=g.checkpoint_fp8, expert_id=i, num_experts=e)
                                       for i in range(e)})
-        self.shared_experts = MlpHolder(g.hidden, w, device=device)
+        self.shared_experts = MlpHolder(g.hidden, w, device=device, fp8=g.checkpoint_fp8)
         self.top_k = g.num_experts_per_tok
         self.num_experts = e          # global routed experts (the weight stream names every one, ``sync/weight_source``)
 
@@ -384,9 +387,7 @@ def admit_placement(geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, placeme
     serve (pipeline, context and sequence parallelism)."""
     gcfg.admit(geom, deployment)
     declared = deployment.side(placement.side)
-    got = {"tp": placement.tp.size, "ep": placement.ep.size}
-    if placement.side == "trainer":
-        got["dp"] = placement.dp.size
+    got = {"tp": placement.tp.size, "ep": placement.ep.size, "dp": placement.dp.size}
     for axis, size in got.items():
         if size != getattr(declared, axis):
             raise GlmConfigError("GLM_DEPLOYMENT_PLACEMENT",
@@ -474,7 +475,7 @@ class GlmLayer(_Member, Component):
             self.kda = KdaHolder(geom, device)
         else:
             self.sparse = SparseHolder(geom, device)
-        self.mlp = (MlpHolder(geom.hidden, geom.intermediate_size, device=device, row_parallel=True)
+        self.mlp = (MlpHolder(geom.hidden, geom.intermediate_size, device=device, row_parallel=True, fp8=geom.checkpoint_fp8)
                     if self.is_dense else MoeHolder(geom, device))
         self._body = None             # (GlmBlock, the Parameter it was built over) after allocation
         self.engine_state = None      # engine.LayerState (bind_engine_state)
@@ -561,6 +562,8 @@ class GlmLayer(_Member, Component):
         tp = parallel.tp_transport(placement.tp)
         ep = None if self.is_dense else parallel.EpGroup.of(self.geom.n_routed_experts,
                                                            parallel.ep_transport(placement.ep))
+        if ep is not None and placement.side == "engine" and placement.dp.size > 1:
+            ep.rollout_token_limit = self.deployment.max_num_batched_tokens
         return tp, ep
 
     def weights(self):
