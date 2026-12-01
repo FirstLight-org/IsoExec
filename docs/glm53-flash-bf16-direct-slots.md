@@ -10,6 +10,7 @@ The direct candidate starts a projection for each token and selected expert, wit
 | Persistent fallback | 8 | 2 | 393.07 | 389.81 | 357.06 | 1.10087× | 1.092–1.105 |
 | Graph-private router and concurrent shared expert | 1 | 4 | 92.15 | 115.20 | 83.42 | 1.10464× | 1.089–1.120 |
 | Combined production dispatch with graph-owned router barriers | 1 | 1 | 91.27 | 114.96 | 82.77 | 1.10267× | 1.090–1.114 |
+| Combined production dispatch with graph-owned router barriers (held-out physical GPU) | 1 | 3 | 93.50 | 114.85 | 83.74 | 1.11658× | 1.110–1.124 |
 | Paired TMA, fused gate/up and activation | 1 | 5 | 98.34 | 111.46 | 82.86 | 1.18688× | 1.168–1.198 |
 | Down tiles complete the ordered fold | 1 | 5 | 92.22 | 111.47 | 82.72 | 1.11482× | 1.096–1.133 |
 | Paired TMA, concurrent shared expert | 1 | 3 | 92.48 | 110.40 | 82.96 | 1.11481× | 1.090–1.131 |
@@ -73,6 +74,13 @@ Each arm uses the same published BF16 weights, router binary, two captured input
 | Contiguous field and single-row down descriptor | 91.267 | 1.10267× |
 
 The two final issue orders differed by less than one microsecond at the median. Their per-round order changed across the nine rotations.
+
+
+### Captured graph ownership and parameter refresh
+
+On GPU 3, the registered layer with 288 published routed experts and the shared expert recorded two graphs on the same capture stream. The graphs replayed concurrently on different streams 64 times each. All 524,288 BF16 output words matched independent dense-policy results on changing inputs.
+
+A separate prepare-and-capture run replaced four named parameter storages and changed a fifth tensor in place. Under declarations 37 and 211, every replay used the latest values. The three-token control continued through persistent MegaMoE.
 
 
 ## Held-out projection geometry
