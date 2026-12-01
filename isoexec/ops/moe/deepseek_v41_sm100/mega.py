@@ -151,6 +151,10 @@ class Workspace:
             require_symmetric_peers(group, "BF16 MegaMoE expert parallelism (moe/deepseek_v41_sm100)")
         self.E, self.top_k, self.hidden, self.intermediate = num_experts, top_k, hidden, intermediate
         with torch.cuda.device(self.device):
+            # Initialize and cache the SM locality map at the workspace boundary. Canonical
+            # experts read ordinary checkpoint storage. DeepGEMM's locality allocator can
+            # release its private MPS client once this mapping has been discovered.
+            dg.locality_domain.destroy_localizer()
             self.buffer = dg.SymmBuffer(group, num_experts, rows_per_rank, top_k, hidden, intermediate,
                                         num_shared_experts=1, mma_type=MMA_TYPE, fp32_returns=fp32_returns)
         self.cap = int(self.buffer.num_max_tokens_per_rank)
