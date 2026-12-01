@@ -12,7 +12,7 @@ The direct candidate starts a projection for each token and selected expert, wit
 | Weight TMA | 8 | 3 | 426.68 | 390.39 | 354.77 | 1.203× | 1.203–1.208 |
 | Persistent fallback | 128 | 5 | 1757.58 | 1758.46 | 1672.06 | 1.051× | 1.050–1.055 |
 
-The first one-token candidate reduces the same-run persistent latency by 5.8%. Its ratio to stock remains above 1.10×. A separate CUPTI replay measured the IsoExec router at 12.3 µs, direct gate/up at 54.6 µs, clamped activation at 1.9 µs, down at 31.5 µs and ordered combine at 2.6 µs. The stock routed FC1 with fused activation took 45.7 µs and routed FC2 took 24.7 µs. Stock schedules a separate shared projection on another stream, so its individual kernel durations overlap.
+The first one-token candidate reduces the same-run persistent latency by 5.8%. Its ratio to stock remains above 1.10×. A separate CUPTI replay measured the IsoExec router at 12.3 µs, direct gate/up at 54.6 µs, clamped activation at 1.9 µs, down at 31.5 µs and ordered combine at 2.6 µs. The stock routed FC1 with fused activation took 45.7 µs and routed FC2 took 24.7 µs. A separate native Nsight Systems replay places shared FC1 at 11.58–20.60 µs on stream 144 and the router GEMV at 14.20–17.27 µs on stream 145. Routed FC1 runs at 18.36–65.21 µs and overlaps shared FC2 at 48.86–64.12 µs. The raw record includes start and end times for all three replays.
 
 Separate GPU tests exercise 1, 3, 7, 8 and 15 tokens under declarations 37 and 211, selecting two and one FC1 K roots respectively. The original graph replayed with changed route IDs and updated weight values. A small identity-weight test covers signed zeros, subnormal scores and the activation clamp boundary.
 
