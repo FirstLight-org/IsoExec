@@ -27,6 +27,7 @@ from triton.language.extra.cuda import libdevice
 
 from isoexec.ops.mm.glm_fp8_sm100 import ue8m0 as mm
 from isoexec.ops.moe.router_sm100.ops import GROUPED, route_fused
+from isoexec.ops.moe.shared.clamped_rows import _combine, fold_expert_roots, swiglu
 
 
 @dataclass(frozen=True)
@@ -127,51 +128,6 @@ def _quantize_swiglu_row(GU, Codes, Scales, I: tl.constexpr, SF_STRIDE, row, pac
     tl.store(Scales + pack.to(tl.int64) * SF_STRIDE + row, tl.sum(byte << (8 * tl.arange(0, 4)), axis=0))
 
 
-@triton.jit
-def _swiglu(GU, Out, I: tl.constexpr, BLOCK: tl.constexpr):
-    # ``glm_fp8_swiglu`` alone (BF16 rows), the unfused form used by the reference path
-    row = tl.program_id(0).to(tl.int64)
-    k = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    gate = tl.load(GU + row * (2 * I) + k, k < I, 0.)
-    up = tl.load(GU + row * (2 * I) + I + k, k < I, 0.)
-    gate = tl.where(gate > 10., 10., gate)
-    up = tl.where(up < -10., -10., up)
-    up = tl.where(up > 10., 10., up)
-    silu = tl.div_rn(gate, 1. + libdevice.exp(-gate))
-    tl.store(Out + row * I + k, silu * up, k < I)
-
-
-@triton.jit
-def _read_root(Roots, row, cols, n, WIDTH: tl.constexpr, PEERS: tl.constexpr):
-    if PEERS:
-        base = tl.load(Roots + row // n).to(tl.pointer_type(tl.float32))
-        row = row % n
-    else:
-        base = Roots
-    return tl.load(base + row * WIDTH + cols, cols < WIDTH, 0.)
-
-
-@triton.jit
-def _combine(Roots, Rows, Weights, Out, WIDTH: tl.constexpr, TOPK: tl.constexpr, SLOTS: tl.constexpr,
-             BLOCK: tl.constexpr, PEERS: tl.constexpr = False, PEER_SPAN: tl.constexpr = 0):
-    # ``glm_fp8_expert_combine`` with the roots read in place through Rows [T, SLOTS] (routed slots in ascending
-    # global expert id, then the shared expert's slot when SLOTS == TOPK + 1)
-    tok = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    span = PEER_SPAN if PEER_SPAN else tl.num_programs(0) * SLOTS
-    acc = tl.full((BLOCK,), 0., tl.float32)
-    for slot in tl.static_range(TOPK):
-        row = tl.load(Rows + tok * SLOTS + slot).to(tl.int64)
-        root = _read_root(Roots, row, col, span, WIDTH, PEERS)
-        w = tl.load(Weights + tok * TOPK + slot)
-        acc = acc + root * w
-    shared = tl.full((BLOCK,), 0., tl.float32)
-    if SLOTS > TOPK:
-        row = tl.load(Rows + tok * SLOTS + TOPK).to(tl.int64)
-        shared = _read_root(Roots, row, col, span, WIDTH, PEERS)
-    tl.store(Out + tok * WIDTH + col, acc + shared, col < WIDTH)
-
-
 def swiglu_quantize(gu):
     """FP32 gate|up roots ``[R, 2I]`` -> the down projection's codes and packed scales."""
     rows, inter = gu.shape[0], gu.shape[1] // 2
@@ -181,15 +137,6 @@ def swiglu_quantize(gu):
         _swiglu_quantize[(rows, -(-inter // 512))](gu, codes, scales, inter, scales.stride(1), num_warps=1,
                                                    enable_fp_fusion=False)
     return codes, scales
-
-
-def swiglu(gu):
-    """FP32 gate|up roots ``[R, 2I]`` -> BF16 ``[R, I]`` (reference path)."""
-    rows, inter = gu.shape[0], gu.shape[1] // 2
-    h = torch.empty((rows, inter), dtype=torch.bfloat16, device=gu.device)
-    if rows:
-        _swiglu[(rows, triton.cdiv(inter, 256))](gu, h, inter, 256, enable_fp_fusion=False)
-    return h
 
 
 def combine(roots, rows, weights, width, *, glue="native"):
@@ -202,11 +149,7 @@ def combine(roots, rows, weights, width, *, glue="native"):
         from isoexec.ops.mm.deepgemm_sm100 import jit_warm
         jit_warm.note("glm_fp8_combine", width=width, top_k=top_k, slots=slots)
         return mm._dg().glm_fp8_combine(roots, rows.contiguous(), weights.contiguous())
-    out = torch.empty((tokens, width), dtype=torch.bfloat16, device=roots.device)
-    if tokens:
-        _combine[(tokens, triton.cdiv(width, 256))](roots, rows, weights, out, width, top_k, slots, 256,
-                                                    enable_fp_fusion=False)
-    return out
+    return fold_expert_roots(roots, rows, weights, width)
 
 
 def alignment_for(routes, groups):

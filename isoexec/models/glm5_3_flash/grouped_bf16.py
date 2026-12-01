@@ -3,6 +3,7 @@ import torch
 
 from isoexec.ops.moe.moe_sm100 import ops
 from isoexec.ops.moe.moe_sm100.grouped_linear import ExpertLinear
+from isoexec.ops.moe.shared.clamped_rows import fold_expert_roots, swiglu
 
 from . import seams
 
@@ -19,23 +20,26 @@ def _weights(w, target_batch):
     return w.cache[key][1]
 
 
-def _roots(x, plan, w, target_batch):
+def _grouped_roots(x, plan, w, target_batch):
     gate_up, down = _weights(w, target_batch)
     # inverse[g] gives the incoming route row of grouped row g. The owner's source rank and
     # token order within each expert are preserved, including when a rank owns no active routes.
     src = plan.inverse.long() // plan.indices.shape[1]
     grouped = x.index_select(0, src)
-    gate, up = gate_up(grouped, plan.grouped).chunk(2, dim=1)
-    h = seams.Bf16MasterProjections._swiglu(gate, up)
-    result = down(h, plan.grouped)
-    return result.index_select(0, plan.restore.view(-1).long())
+    gu = gate_up(grouped, plan.grouped)
+    if torch.is_grad_enabled():
+        h = seams.Bf16MasterProjections._swiglu(*gu.chunk(2, dim=1))
+    else:
+        h = swiglu(gu)
+    return down(h, plan.grouped)
 
 
 def owner_roots(rows, local_ids, w, target_batch):
     if not rows.shape[0]:
         return rows.float()
     plan = ops.route(local_ids.reshape(-1, 1).to(torch.int32).contiguous(), len(w.experts))
-    return _roots(rows, plan, w, target_batch).float()
+    result = _grouped_roots(rows, plan, w, target_batch)
+    return result.index_select(0, plan.restore.view(-1).long()).float()
 
 
 def local_moe(x, w, target_batch):
@@ -46,8 +50,5 @@ def local_moe(x, w, target_batch):
     shared = torch.full_like(ids[:, :1], w.count)
     indices = torch.cat((ids, shared), dim=1)
     plan = ops.route(indices, len(w.experts))
-    slots = _roots(x, plan, w, target_batch).view(x.shape[0], w.top_k + 1, x.shape[1])
-    acc = torch.zeros_like(x, dtype=torch.float32)
-    for i in range(w.top_k):
-        acc = acc + slots[:, i].float() * scores[:, i:i + 1]
-    return (acc + slots[:, -1].float()).to(x.dtype)
+    roots = _grouped_roots(x, plan, w, target_batch)
+    return fold_expert_roots(roots, plan.restore, scores.contiguous(), x.shape[1])
