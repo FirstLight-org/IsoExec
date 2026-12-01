@@ -137,7 +137,7 @@ constexpr int OFF_GB = OFF_KHB + 4096;           // fp32 [16][128] G of the open
 constexpr int OFF_X = OFF_GB + 8192;             // fp32 X rows, lower-triangular packed (xoff)
 constexpr int OFF_P = OFF_X + 4 * X_FLOATS;      // fp32 [16][64] P rows of the open block (48 live columns)
 constexpr int OFF_KI = OFF_P + 4096;             // Tile<48,128> ki^b
-constexpr int OFF_KGT = OFF_P;                   // Tile<64 i, 128 c> kg rows over P + ki^b once both are dead
+constexpr int OFF_KGT = OFF_P;                   // closing kd scratch, after publication of w
 constexpr int OFF_ROW = OFF_KI + 12288;
 static_assert(OFF_KGT + 16384 <= OFF_ROW, "kg rows fit over P and ki^b");
 constexpr int R_Q = 0, R_KR = 256, R_QR = 512, R_QG = 768, R_ZERO = 1024, R_XU = 1280, R_MQ = 1408, R_KK = 1536,
@@ -146,6 +146,17 @@ constexpr int R_Q = 0, R_KR = 256, R_QR = 512, R_QG = 768, R_ZERO = 1024, R_XU =
 constexpr int SMEM = OFF_ROW + R_END;
 // X rows in shared memory: the record's packed layout (record.cuh xrow_off), loaded as one contiguous run
 __device__ __forceinline__ int xoff(int i) { return xrow_off(i); }
+// The first three kg blocks fit the ki scratch after the off-diagonal products.
+template <int FIRST, int ROWS>
+__device__ __forceinline__ void stage_kg(Tile<ROWS, D> dst, const uint16_t *record, const uint16_t *current,
+                                         int j, int block_end, int tid) {
+  const int rows = min(ROWS, block_end - FIRST);
+  for (int idx = tid; idx < rows * (D / 8); idx += RT) {
+    const int r = idx / (D / 8), ch = idx % (D / 8), i = FIRST + r;
+    if (i == j) *reinterpret_cast<uint4 *>(dst.chunk(r, ch)) = *reinterpret_cast<const uint4 *>(current + 8 * ch);
+    else cp16(dst.saddr(r, ch), record + (i < j ? i : 0) * D + ch * 8, i < j);
+  }
+}
 }  // namespace rowk
 
 // Offset the two rows read by each lane by its row-pair index in 32-bit words.
@@ -335,7 +346,11 @@ __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p)
         }
     }
   }
-  __syncthreads();   // delta complete
+  __syncthreads();   // the off-diagonal MMAs have finished reading KI; diagonal still needs Kb
+  const Tile<48, D> kg_early{reinterpret_cast<uint16_t *>(smem + OFF_KI)};
+  const uint16_t *kg_record = reinterpret_cast<const uint16_t *>(rec + Rec::KGB);
+  stage_kg<0>(kg_early, kg_record, kgrow, j, n0 + 16, tid);
+  cp_commit();
   {
     const int cc = 4 * warp + (lane >> 3), p8 = lane & 7, i = n0 + cc;
     float T[16], kj[16], qj[16];
@@ -372,6 +387,11 @@ __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p)
   }
   __syncthreads();
 
+  // The diagonal has finished reading Kb. The final 16 kg rows can use that storage.
+  if (b == 3) {
+    stage_kg<48>(Kb, kg_record, kgrow, j, n0 + 16, tid);
+    cp_commit();
+  }
   // ---- X_j. : diagonal part and P_j. (independent), then the earlier blocks
   const float bj = beta[j];
   if (tid < 16) {
@@ -402,31 +422,18 @@ __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p)
     Xr[m] = x_block(y, pc);
   }
   if (tid == 0) Xr[j] = 1.f;
-  __syncthreads();   // P and ki^b are dead: stream the kg rows in over them (rows past j +0)
-  {
-    const T128 KGb{reinterpret_cast<uint16_t *>(smem + OFF_KGT)};
-    const uint16_t *kgb = reinterpret_cast<const uint16_t *>(rec + Rec::KGB);
-    for (int idx = tid; idx < 16 * (b + 1) * 16; idx += RT) {   // rows of the blocks up to j's
-      const int r = idx >> 4, ch = idx & 15;
-      if (r != j) cp16(KGb.saddr(r, ch), kgb + (r < j ? r : 0) * D + ch * 8, r < j);
-      else *reinterpret_cast<uint4 *>(KGb.chunk(j, ch)) = *reinterpret_cast<const uint4 *>(kgrow + 8 * ch);
-    }
-    cp_commit();
-  }
+  __syncthreads();
   if (tid < 32) {   // xu_j. = rn(X_ji (*) beta_i) (i <= j)
     const int i0 = 2 * tid;
     const float x0 = i0 <= j ? Xr[i0] : 0.f, x1 = i0 + 1 <= j ? Xr[i0 + 1] : 0.f;
     reinterpret_cast<uint32_t *>(rb + R_XU)[tid] =
         rn2(fmul(x0, i0 <= j ? beta[i0] : 0.f), fmul(x1, i0 + 1 <= j ? beta[i0 + 1] : 0.f));
   }
-  __syncthreads();
-
   cp_wait<0>();
-  __syncthreads();
+  __syncthreads();  // XU and both kg copy groups are ready
   // ---- w_j: CHAIN64^b(j) ; warp w: columns 32 w .. + 31 ; published to the hand-off (u_j is the state
   // pass's: it needs only that pass's value columns)
   {
-    const T128 KGb{reinterpret_cast<uint16_t *>(smem + OFF_KGT)};
     #pragma unroll
     for (int np = 0; np < 2; ++np) {
       float w[2][4] = {};
@@ -435,7 +442,8 @@ __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p)
         if (ks > b) break;
         uint32_t a[4], bk[4];
         frag_a(a, XU, 0, 16 * ks, lane);
-        frag_b2_t(bk, KGb, 32 * warp + 16 * np, 16 * ks, lane);
+        if (ks < 3) frag_b2_t(bk, kg_early, 32 * warp + 16 * np, 16 * ks, lane);
+        else frag_b2_t(bk, Kb, 32 * warp + 16 * np, 0, lane);
         mma(w[0], a, bk[0], bk[1]);
         mma(w[1], a, bk[2], bk[3]);
       }
