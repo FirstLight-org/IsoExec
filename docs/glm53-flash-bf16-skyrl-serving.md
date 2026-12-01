@@ -1,0 +1,27 @@
+# Four-B200 SkyRL serving control for GLM-5.3-Flash BF16
+
+The timed operation is a full-model GSM8K generation wave through pinned SkyRL's `RemoteInferenceClient.generate`. It includes asynchronous HTTP requests, sampled-token logprob decoding, and SkyRL's local tokenizer detokenization. Each arm starts the same server implementation called by `VLLMServerActor._run_server`, with one loopback HTTP endpoint and the multiprocess TP4/EP4 engine. This single-engine control omits the Ray placement group, external router hop, environment reward, trainer and weight synchronization. The four-node recipe measures those costs. [Four-node training recipe](glm53-flash-bf16-four-node.md)
+
+Both arms use the published BF16 45-layer checkpoint, 12 GiB of BF16 KV per rank, 128 sequence slots, a 4,096-token prefill budget, chunked prefill, prefix caching and FULL_AND_PIECEWISE graph sizes 1–128. SkyRL's serving frontend uses its vLLM generation config. The stock server computes processed logprobs, and IsoExec registration selects raw logprobs. Training's default temperature and top-p are both one, top-k is disabled, and the wire asks for the sampled token's logprob at every position.
+
+The data path reuses SkyRL 2a736b05's train sampling conversion and `prepare_generator_input` prompt expansion. A primary wave contains 32 prompts repeated four times. The client issues 128 independent token requests to `/inference/v1/generate`. Each request uses vLLM's default `n=1`, the engine seed is 42, and the recipe sends no request seed. The local client starts at weight version zero and computes the standard model/version cache salt. Each timed wave starts after an explicit prefix-cache reset. The offered size describes requests sent by the client. Actual scheduler admission depends on the prompts and available cache.
+
+Prepare the 100-row GSM8K token manifest using `examples/bench_glm53_bf16_rollout.py prepare`. Keep the manifest and checkpoint path identical between the two arms. Run each arm in a fresh, empty output directory using the production runtime with SkyRL and IsoExec on the Python path.
+
+```bash
+bench=examples/bench_glm53_bf16_skyrl_serving.py
+"$RUNTIME/venv/bin/python" "$bench" run native --checkpoint "$MODEL_PATH" \
+  --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/native-serving" --batch-sizes 32 64
+"$RUNTIME/venv/bin/python" "$bench" run isoexec --checkpoint "$MODEL_PATH" \
+  --inputs "$PROMPT_MANIFEST" --output "$RUN_ROOT/isoexec-serving" --batch-sizes 32 64
+```
+
+The warm-up uses a disjoint set of prompts and 32 output tokens. `rounds.jsonl` records two independent BS128 waves and BS1, followed by any optional batch sizes. EOS is respected up to 1,024 generated tokens. `rollout.json` reports total tokens divided by total seconds across the two primary waves. Per-trajectory files retain original row and repetition, sampled token IDs, logprobs and finish reason. JSON serialization occurs after the timed client call. Compare both elapsed time and generated tokens because completion lengths can differ. No GPU result is claimed by the host test.
+
+A CPU receipt sends the same official 32 tokenized GSM8K prompts and their four repetitions through the real SkyRL HTTP client, vLLM's FastAPI route, request/response schemas and official tokenizer. The fixture supplies one known completion at the model boundary. It verified 128 distinct generated request IDs, 128 in-flight requests at peak, and 128 correctly aligned sampled token logprobs. Run it again with the same pinned packages and files.
+
+```bash
+CUDA_VISIBLE_DEVICES='' ISOEXEC_GLM53_WIRE_CHECKPOINT="$MODEL_PATH" \
+  ISOEXEC_GLM53_WIRE_INPUTS="$PROMPT_MANIFEST" "$RUNTIME/venv/bin/python" \
+  -m pytest -q -s tests/test_glm53_bf16_skyrl_serving.py
+```
