@@ -1,0 +1,34 @@
+{
+  "name": "glm53-flash-single-host-rollout-tp4-official-bf16",
+  "nodes": 1,
+  "gpus_per_node": 4,
+  "engine": {
+    "count": 1,
+    "per_node": 1,
+    "tp": 4,
+    "ep": 4,
+    "dp": 1,
+    "sequence_parallel": false
+  },
+  "trainer": {
+    "tp": 1,
+    "dp": 4,
+    "ep": 1,
+    "etp": 1,
+    "sequence_parallel": false
+  },
+  "shared": {
+    "target_batch": 128,
+    "latent_cache": "bf16",
+    "pooled_keys": "bf16",
+    "projection": "bf16_master"
+  },
+  "prefix_caching": true,
+  "chunked_prefill": true,
+  "cuda_graphs": true,
+  "piecewise_graphs": true,
+  "max_num_batched_tokens": 4096,
+  "max_num_seqs": 128,
+  "trainer_max_tokens": 1024,
+  "rendezvous_timeout_s": 300
+}

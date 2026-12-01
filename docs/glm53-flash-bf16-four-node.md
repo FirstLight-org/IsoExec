@@ -59,6 +59,28 @@ export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym"
 export RAY_DEDUP_LOGS=0
 ```
 
+## Four-GPU inference before training
+
+Use one host for the full 45-layer BF16 rollout comparison. The pure inference launcher runs one TP4/EP4 engine on four visible B200s. Each arm receives the same 12 GiB of BF16 cache per rank, 4,096-token prefill budget, 128 sequence slots, graph buckets 1–128 and prefix-cache configuration. A separate set of prompts warms the engine. Two disjoint GSM8K waves offer 32 prompts × 4 samples, with natural EOS up to 1,024 generated tokens. A final single-request measurement uses another prompt. The scheduler may admit fewer than 128 sequences concurrently.
+
+After staging the checkpoint and parquet as below, run these commands on the same four physical cards. Save all three outputs under fresh paths. The benchmark writes each completed wave immediately, then records aggregate generated tokens/s and BS1 independently. Retain stdout for vLLM cache capacity, graph capture and scheduler diagnostics.
+
+```bash
+cd "$CODE/IsoExec"
+export CUDA_VISIBLE_DEVICES=0,1,2,3 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_DEVICE_MAX_CONNECTIONS=1
+export HF_HUB_OFFLINE=1 FLA_TILELANG=0
+mkdir -p "$RUN_ROOT/inference-tp4"
+bench=examples/bench_glm53_bf16_rollout.py
+out="$RUN_ROOT/inference-tp4"
+"$PY" "$bench" prepare --checkpoint "$BF16_MODEL" --parquet "$DATA_DIR/train.parquet" --output "$out/prompts.json"
+set -o pipefail
+for arm in native isoexec; do
+  "$PY" "$bench" run "$arm" --checkpoint "$BF16_MODEL" --inputs "$out/prompts.json" --output "$out/$arm" 2>&1 | tee "$out/$arm.log" || break
+done
+```
+
+For the data split used on the shared host, the digest over ordered prompt rows and token IDs is `b78af930dc5066c6441c0119aae1c298726587b417fea12b4b87c963f9fdde4f`. Compare both `inputs.json` files for identical GPU UUIDs, model index and prompt digest. Compute throughput as all generated tokens divided by the sum of both wave times. Track lengths and EOS counts because each arm samples its own responses. Kernel correctness, policy evidence and four-GPU throughput are prerequisites for the planned training comparison.
+
 ## Stage inputs and check the allocation
 
 On the shared mount, download the BF16 release directly and generate the full GSM8K train/validation parquet files. Both arms consume the same files. Give each independent pair a fresh `RUN_ROOT` basename. The per-arm `inputs.json` records both dataset hashes, the release-index hash, the deployment and the workload.

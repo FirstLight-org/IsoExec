@@ -1,0 +1,232 @@
+"""Measure pure GLM-5.3-Flash BF16 rollout on four B200s, in a fresh process per arm."""
+
+from __future__ import annotations
+
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import random
+import subprocess
+from time import perf_counter
+
+RELEASE_INDEX = "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f"
+DEPLOYMENT = Path(__file__).resolve().parents[1] / "isoexec/models/glm5_3_flash/deploy/rollout_1x4_bf16.json"
+CAPTURE = [1, 2, 4, 8, 16, 32, 64, 128]
+
+
+def verify_model(checkpoint):
+    raw = json.loads((checkpoint / "config.json").read_text())
+    if (
+        sha256((checkpoint / "model.safetensors.index.json").read_bytes()).hexdigest() != RELEASE_INDEX
+        or raw.get("quantization_config")
+        or len(raw["text_config"]["layer_types"]) != 45
+    ):
+        raise ValueError("expected the 45-layer official GLM-5.3-Flash-BF16 release at f9fed3b")
+    return raw
+
+
+def prepare(checkpoint, parquet, out):
+    import pyarrow.parquet as pq
+    from transformers import AutoTokenizer
+
+    verify_model(checkpoint)
+    prompts = pq.read_table(parquet, columns=["prompt"])["prompt"]
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    rows = []
+    for i in random.Random(42).sample(range(len(prompts)), min(200, len(prompts))):
+        ids = tokenizer.apply_chat_template(
+            prompts[i].as_py(), tokenize=True, add_generation_prompt=True, return_dict=False
+        )
+        if len(ids) <= 1024:
+            rows.append({"row": i, "ids": list(ids)})
+        if len(rows) == 100:
+            break
+    if len(rows) != 100:
+        raise ValueError(f"found only {len(rows)} eligible GSM8K prompts")
+    data = {"parquet_sha256": sha256(parquet.read_bytes()).hexdigest(), "prompts": rows}
+    with out.open("x") as f:
+        json.dump(data, f)
+
+
+def engine_kwargs(checkpoint):
+    return dict(
+        model=str(checkpoint),
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        dtype="bfloat16",
+        distributed_executor_backend="mp",
+        max_model_len=2048,
+        max_num_seqs=128,
+        max_num_batched_tokens=4096,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        prefix_match_unit=64,
+        kv_cache_memory_bytes=12 * 2**30,
+        kv_cache_dtype="bfloat16",
+        gpu_memory_utilization=0.94,
+        language_model_only=True,
+        seed=42,
+        enforce_eager=False,
+        disable_log_stats=False,
+        cudagraph_metrics=True,
+        compilation_config=dict(
+            mode=0,
+            cudagraph_mode="FULL_AND_PIECEWISE",
+            cudagraph_capture_sizes=CAPTURE,
+            max_cudagraph_capture_size=128,
+            cudagraph_num_of_warmups=1,
+        ),
+    )
+
+
+def measure(llm, inputs, out):
+    from vllm import SamplingParams
+
+    ids = [r["ids"] for r in inputs]
+    if len(ids) != 100 or len({r["row"] for r in inputs}) != 100:
+        raise ValueError("expected 100 distinct source rows")
+
+    def wave(prompts, n, limit):
+        params = SamplingParams(
+            n=n, temperature=1.0, top_p=1.0, max_tokens=limit, ignore_eos=False, seed=42, logprobs=1, detokenize=False
+        )
+        requests = [dict(prompt_token_ids=p) for p in prompts]
+        begin = perf_counter()
+        answers = llm.generate(requests, params, use_tqdm=False)
+        elapsed = perf_counter() - begin
+        if len(answers) != len(prompts) or any(len(a.outputs) != n for a in answers):
+            raise RuntimeError("engine returned incomplete requests")
+        samples = [s for a in answers for s in a.outputs]
+        lengths = [len(s.token_ids) for s in samples]
+        if not all(0 < length <= limit for length in lengths):
+            raise RuntimeError("unexpected completion length")
+        return dict(
+            seconds=elapsed,
+            generated=sum(lengths),
+            output_tok_s=sum(lengths) / elapsed,
+            lengths=lengths,
+            finish=[s.finish_reason for s in samples],
+            cached=[a.num_cached_tokens for a in answers],
+            prompt_lengths=list(map(len, prompts)),
+        )
+
+    warm = wave(ids[64:96], 4, 32)
+    (out / "warmup.json").write_text(json.dumps(warm) + "\n")
+    rounds = []
+    with (out / "production-rounds.jsonl").open("x") as f:
+        for r in range(2):
+            if not llm.reset_prefix_cache():
+                raise RuntimeError("could not clear prefix cache before independent prompt wave")
+            record = wave(ids[r * 32 : r * 32 + 32], 4, 1024)
+            record.update(
+                round=r,
+                row_indices=[p["row"] for p in inputs[r * 32 : r * 32 + 32]],
+                requests=32,
+                outputs_per_prompt=4,
+                offered_concurrency=128,
+                max_output_tokens=1024,
+            )
+            print(json.dumps(record), file=f, flush=True)
+            print(f"GSM8K round {r} {record['generated']} generated tokens in {record['seconds']:.3f}s", flush=True)
+            rounds.append(record)
+    if not llm.reset_prefix_cache():
+        raise RuntimeError("could not clear prefix cache before BS1")
+    single = wave(ids[96:97], 1, 1024)
+    (out / "bs1.json").write_text(json.dumps(single) + "\n")
+    return sum(r["generated"] for r in rounds) / sum(r["seconds"] for r in rounds)
+
+
+def run(arm, checkpoint, inputs, out):
+    raw = verify_model(checkpoint)
+    data = json.loads(inputs.read_bytes())
+    payload = json.dumps(data["prompts"], separators=(",", ":")).encode()
+    kw = engine_kwargs(checkpoint)
+    out.mkdir(parents=True, exist_ok=False)
+    os.environ.update(
+        VLLM_PLUGINS="isoexec" if arm == "isoexec" else "",
+        VLLM_USE_V2_MODEL_RUNNER="1",
+        VLLM_USE_BREAKABLE_CUDAGRAPH="1",
+        VLLM_WORKER_MULTIPROC_METHOD="spawn",
+        VLLM_USE_AOT_COMPILE="0",
+    )
+    if arm == "isoexec":
+        from isoexec.runtimes.environment import resolved_environment
+
+        os.environ.update(
+            ISOEXEC_GLM53_GROUPED_BF16="1",
+            ISOEXEC_GLM53_EP_OVERLAP="replicated_direct",
+            ISOEXEC_GLM53_DEPLOYMENT=str(DEPLOYMENT),
+            VLLM_ISOEXEC_REGISTERED="1",
+        )
+        for key, value in resolved_environment(str(checkpoint)).items():
+            os.environ.setdefault(key, value)
+        from isoexec.compiler.source import ModelSource
+        from isoexec.runtimes.vllm.registration import register_native
+
+        kw = register_native(
+            ModelSource("isoexec.models.glm5_3_flash"),
+            raw,
+            checkpoint=str(checkpoint),
+            engine_kwargs=kw,
+            cudagraph_mode="FULL_AND_PIECEWISE",
+            enable_chunked_prefill=True,
+        )
+
+    from vllm import LLM
+    import torch
+
+    if torch.cuda.device_count() != 4:
+        raise ValueError("set CUDA_VISIBLE_DEVICES to exactly four B200 GPUs")
+    devices = [torch.cuda.get_device_properties(i) for i in range(4)]
+    if any("B200" not in d.name for d in devices):
+        raise ValueError("this benchmark declares four B200s")
+    metadata = dict(
+        arm=arm,
+        prompts_sha256=sha256(payload).hexdigest(),
+        checkpoint_index_sha256=RELEASE_INDEX,
+        revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=DEPLOYMENT.parent, text=True).strip(),
+        devices=[{"name": d.name, "uuid": str(d.uuid)} for d in devices],
+        visible_devices=os.getenv("CUDA_VISIBLE_DEVICES"),
+        capture=CAPTURE,
+        kv_gib=12,
+    )
+    (out / "inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    start = perf_counter()
+    llm = LLM(**kw)
+    init = perf_counter() - start
+    cfg = llm.llm_engine.vllm_config
+    assert cfg.parallel_config.tensor_parallel_size == 4 and cfg.parallel_config.enable_expert_parallel
+    assert cfg.cache_config.cache_dtype == "bfloat16" and cfg.cache_config.enable_prefix_caching
+    assert (
+        cfg.scheduler_config.enable_chunked_prefill
+        and cfg.compilation_config.cudagraph_mode.name == "FULL_AND_PIECEWISE"
+    )
+    throughput = measure(llm, data["prompts"], out)
+    record = dict(**metadata, init_s=init, generated_tok_s=throughput, rounds=2)
+    (out / "rollout.json").write_text(json.dumps(record, indent=2) + "\n")
+    print(f"{arm} {throughput:.2f} generated tokens/s", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="action", required=True)
+    prep = sub.add_parser("prepare")
+    prep.add_argument("--checkpoint", type=Path, required=True)
+    prep.add_argument("--parquet", type=Path, required=True)
+    prep.add_argument("--output", type=Path, required=True)
+    bench = sub.add_parser("run")
+    bench.add_argument("arm", choices=("native", "isoexec"))
+    bench.add_argument("--checkpoint", type=Path, required=True)
+    bench.add_argument("--inputs", type=Path, required=True)
+    bench.add_argument("--output", type=Path, required=True)
+    a = ap.parse_args()
+    if a.action == "prepare":
+        prepare(a.checkpoint, a.parquet, a.output)
+    else:
+        run(a.arm, a.checkpoint, a.inputs, a.output)
+
+
+if __name__ == "__main__":
+    main()
