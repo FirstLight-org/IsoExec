@@ -2,7 +2,10 @@
 
 import argparse
 from dataclasses import replace
+import hashlib
+import importlib.util
 import json
+import subprocess
 import os
 from pathlib import Path
 from statistics import median
@@ -17,13 +20,13 @@ from megatron.core.extensions.transformer_engine import TEGroupedLinear
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import TransformerConfig
 
-from bench_glm_flash_ep_layer import BenchmarkBindings
-from isoexec.models.glm5_3_flash import seams
+from bench_glm_flash_bindings import BenchmarkBindings
+from isoexec.models.glm5_3_flash import grouped_bf16, seams
 from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
 from isoexec.models.glm5_3_flash.layers import Checkpoint
 from isoexec.ops.moe.router_sm100 import ops as router
 from isoexec.ops.moe.moe_sm100 import ops
-from isoexec.ops.moe.moe_sm100.grouped_linear import ExpertLinear
+from isoexec.schema import Axis, Placement
 
 
 def word_equal(a, b):
@@ -50,7 +53,7 @@ def relative_error(native, ref):
     return (total[0] / total[1].clamp_min(1e-30)).sqrt().item()
 
 
-def measure_backward(arms, rounds, replays):
+def measure_backward(arms, rounds, replays, *, include_forward=False):
     # Every real TE forward owns saved tensors which are consumed once by its backward.
     # Prepare the same number of independent forward graphs for either arm, before starting the timer.
     raw = {name: [] for name in arms}
@@ -70,11 +73,15 @@ def measure_backward(arms, rounds, replays):
                 install, forward, backward = arms[name]
                 install()
                 backward(forward())
-                saved = [forward() for _ in range(replays)]
+                saved = None if include_forward else [forward() for _ in range(replays)]
                 torch.cuda.synchronize()
                 start = perf_counter()
-                for graph in saved:
-                    backward(graph)
+                if include_forward:
+                    for _ in range(replays):
+                        backward(forward())
+                else:
+                    for graph in saved:
+                        backward(graph)
                 torch.cuda.synchronize()
                 raw[name].append((perf_counter() - start) * 1e6 / replays)
             clean.append(ok and uncontended())
@@ -85,11 +92,40 @@ def measure_backward(arms, rounds, replays):
     return {name: median(times) for name, times in raw.items()}, raw, clean
 
 
-def time_owner(args, experts, xs, splits, plan, bindings, cfg):
-    ref = Bf16CheckpointProjections(None, 8, 128)
+def time_owner(args, bank, xs, splits, plan, bindings, cfg, incoming, local_ids, inverse):
+    one = Axis(1, 0)
+    placement = Placement(one, one, one, one, one, one, "trainer", 8, "fp32")
+    trainer = Bf16CheckpointProjections(placement, 8, 128)
+    released = None
+    release_info = None
+    if args.released_trainer_root is not None:
+        root = args.released_trainer_root.resolve()
+        filename = root / "isoexec/models/glm5_3_flash/bf16.py"
+        spec = importlib.util.spec_from_file_location("isoexec.models.glm5_3_flash._measured_release_bf16", filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        released = module.Bf16CheckpointProjections(placement, 8, 128)
+        release_info = dict(root=str(root), commit=subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+            bf16_sha256=hashlib.sha256(filename.read_bytes()).hexdigest())
+    ref = Bf16CheckpointProjections(placement, 8, 128)
     ref.grouped = False
     pg = ProcessGroupCollection(expt_tp=dist.group.WORLD, expt_gtp_remat=None)
     xs = xs.detach().contiguous()
+    # The production owner holds a shared-expert descriptor, but routes its shared rows separately.
+    # The empty shared entry must remain in the bank for the real density and gradient selection.
+    def trainable(w):
+        return replace(w, master=w.master.detach().requires_grad_())
+
+    experts = [seams.MlpWeights(*(trainable(w) for w in (e.gate, e.up, e.down))) for e in bank.experts[:-1]]
+    bank = replace(bank, experts=[*experts, bank.experts[-1]], cache={})
+    use_grouped = trainer._grouped_for(xs, bank)
+    if released is not None and released._grouped_for(xs, bank):
+        raise ValueError("the supplied released trainer selects grouped kernels for this shape")
+    if args.whole_owner_only:
+        return time_complete_owner(args, bank, incoming, local_ids, xs, inverse, splits, bindings,
+                                   trainer, released, release_info, ref, cfg, use_grouped)
+    projections = grouped_bf16._weights(bank, trainer.target_batch, routes=plan.rows) if use_grouped or args.gradient_ablation else None
     # Both programs receive the same post-activation rows for FC2. Derive those once using the policy.
     with torch.no_grad():
         bindings.isoexec()
@@ -105,18 +141,26 @@ def time_owner(args, experts, xs, splits, plan, bindings, cfg):
         ("fc1", xs, ("gate", "up"), "column"),
         ("fc2", act, ("down",), "row"),
     ):
-        weights = [
-            [replace(getattr(e, f), master=getattr(e, f).master.detach().requires_grad_()) for f in fields]
-            for e in experts
-        ]
+        weights = [[getattr(e, f) for f in fields] for e in experts]
         a = inputs.detach().requires_grad_()
         iso_params = [p.master for group in weights for p in group]
-        projection = ExpertLinear.bind(iso_params, paired=len(fields) == 2, target_batch=128)
+        projection = projections[0 if op == "fc1" else 1] if projections else None
+        width = weights[0][0].master.size(0)
+        leaves = trainer._split(inputs.size(1), trainer.region(width))
+
+        def per_expert(binding):
+            return torch.cat([
+                torch.cat([binding.linear(part, w) for w in ws], 1) if len(ws) == 2 else binding.linear(part, ws[0])
+                for part, ws in zip(a.split(splits), weights, strict=True) if len(part)
+            ])
+
+        def forward():
+            return projection(a, plan) if use_grouped else per_expert(trainer)
         bindings.native()
         native = TEGroupedLinear(
             len(experts),
             inputs.shape[1],
-            projection.width * len(fields),
+            width * len(fields),
             parallel_mode=parallel_mode,
             config=cfg,
             init_method=lambda p: p,
@@ -137,14 +181,8 @@ def time_owner(args, experts, xs, splits, plan, bindings, cfg):
             return torch.autograd.grad(graph, (a, *nw), dy, allow_unused=True)
 
         bindings.isoexec()
-        iso_y = projection(a, plan)
-        ref_y = torch.cat(
-            [
-                torch.cat([ref.linear(part, p) for p in ws], 1)
-                for part, ws in zip(a.split(splits), weights)
-                if len(part)
-            ]
-        )
+        iso_y = forward()
+        ref_y = per_expert(ref)
 
         def iso_bwd(graph):
             return torch.autograd.grad(graph, (a, *iso_params), dy, allow_unused=True)
@@ -181,10 +219,33 @@ def time_owner(args, experts, xs, splits, plan, bindings, cfg):
             target = "both_grouped"
             del grads
         else:
-            arms["isoexec"] = (bindings.isoexec, lambda: projection(a, plan), iso_bwd)
+            arms["isoexec"] = (bindings.isoexec, forward, iso_bwd)
             target = "isoexec"
+        if released is not None:
+            bindings.isoexec()
+            def released_forward():
+                return per_expert(released)
+            release_y = released_forward()
+            if not word_equal(release_y, ref_y):
+                raise AssertionError(f"released {op} does not follow the forward reference")
+            if not all(word_equal(g,e) for g,e in zip(iso_bwd(release_y), expected, strict=True)):
+                raise AssertionError(f"released {op} does not follow its dX/dW reference")
+            arms["released"] = (bindings.isoexec, released_forward, iso_bwd)
         del theirs, flattened, ours, expected, ref_y
         med, raw, clean = measure_backward(arms, args.rounds, args.replays)
+        forward_backward = {}
+        if args.time_forward_backward:
+            step_med, step_raw, step_clean = measure_backward(arms, args.rounds, args.replays, include_forward=True)
+            forward_backward = dict(median_us=step_med, round_us=step_raw, clean_rounds=step_clean,
+                                    ratios={name: us / step_med["megatron_te"] for name, us in step_med.items()})
+        profiles = {}
+        if args.cupti:
+            from bench_glm_flash_bf16_attention import cupti_breakdown
+
+            for name, (install, get_graph, backward) in arms.items():
+                install()
+                graph = get_graph()
+                profiles[name] = cupti_breakdown(lambda: backward(graph), reset=None)
         print(
             json.dumps(
                 dict(
@@ -195,7 +256,14 @@ def time_owner(args, experts, xs, splits, plan, bindings, cfg):
                     tokens=args.tokens,
                     splits=splits,
                     target_batch=128,
-                    leaves=projection.leaves,
+                    activation_source=args.activation_source,
+                    upstream_gradient="seeded BF16 cotangent",
+                    leaves=leaves,
+                    trainer_grouped_owner=use_grouped,
+                    released_trainer=release_info,
+                    owner_descriptors=len(bank.experts),
+                    rows_by_owner=args.rows_by_owner,
+                    token_tile=projection.token_tile if use_grouped else None,
                     backend=type(native).__module__ + "." + type(native).__qualname__,
                     use_grouped_tensor=native.use_grouped_tensor,
                     fused_main_grad=cfg.gradient_accumulation_fusion,
@@ -208,11 +276,155 @@ def time_owner(args, experts, xs, splits, plan, bindings, cfg):
                     ratio=med[target] / med["megatron_te"],
                     ratios={name: value / med["megatron_te"] for name, value in med.items()},
                     native_dispatch=bindings.receipt(),
+                    backward_profiles=profiles,
+                    projection_forward_backward=forward_backward,
                     device=str(torch.cuda.get_device_properties(0).uuid),
                 )
             ),
             flush=True,
         )
+
+
+def time_complete_owner(
+    args,
+    bank,
+    incoming,
+    ids,
+    sorted_rows,
+    order,
+    splits,
+    bindings,
+    trainer,
+    released,
+    release_info,
+    ref,
+    cfg,
+    use_grouped,
+):
+    """Measure fresh owner descriptors, both GEMMs and the activation on the release's real entry point."""
+    from megatron.core.extensions.transformer_engine import (
+        TEColumnParallelGroupedLinear,
+        TERowParallelGroupedLinear,
+    )
+    from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
+
+    if released is None:
+        raise ValueError("the whole-owner comparison requires the released checkpoint projection class")
+    a = incoming.detach().requires_grad_()
+    sorted_rows = sorted_rows.detach().requires_grad_()
+    routed = bank.experts[:-1]
+    params = [p.master for e in routed for p in (e.gate, e.up, e.down)]
+
+    # This is the same boundary as train_moe after its all-to-all. The graph's parameter aliases
+    # are already live at that point, while each invocation begins with an empty descriptor cache.
+    def iso_forward(binding):
+        return binding._owned_roots(a, ids, replace(bank, cache={}))
+
+    bindings.native()
+    pg = ProcessGroupCollection(ep=dist.group.WORLD, expt_tp=dist.group.WORLD, expt_gtp_remat=None)
+    native = TEGroupedMLP(
+        len(routed), cfg, GroupedMLPSubmodules(TEColumnParallelGroupedLinear, TERowParallelGroupedLinear), pg
+    )
+    native.train()
+    weights = []
+    with torch.no_grad():
+        for i, e in enumerate(routed):
+            gu = getattr(native.linear_fc1, f"weight{i}")
+            down = getattr(native.linear_fc2, f"weight{i}")
+            gu.copy_(torch.cat([e.gate.master, e.up.master]))
+            down.copy_(e.down.master)
+            weights.extend([gu, down])
+    # Native Megatron's dispatcher delivers sorted rows and counts; its activation consumes route
+    # weights. Unit weights isolate the unweighted local expert roots produced by IsoExec's owner.
+    unit = sorted_rows.new_ones((len(a),), dtype=torch.float32)
+
+    def native_forward():
+        return native(sorted_rows, splits, unit)[0]
+
+    gen = torch.Generator(device=a.device).manual_seed(88023)
+    dy = torch.randn(a.shape, device=a.device, dtype=a.dtype, generator=gen)
+    sorted_dy = dy.index_select(0, order)
+    dy_fp32 = dy.float()
+
+    def iso_backward(y):
+        return torch.autograd.grad(y, (a, *params), dy_fp32, allow_unused=True)
+
+    def native_backward(y):
+        return torch.autograd.grad(y, (sorted_rows, *weights), sorted_dy, allow_unused=True)
+
+    bindings.isoexec()
+    reference_y = iso_forward(ref)
+    expected = iso_backward(reference_y)
+    for binding in (trainer, released):
+        y = iso_forward(binding)
+        grad = iso_backward(y)
+        if not word_equal(y, reference_y) or not all(
+            word_equal(x, e) for x, e in zip(grad, expected, strict=True)
+        ):
+            raise AssertionError("the complete expert owner differs from the schedule or a named gradient")
+    bindings.native()
+    ny = native_forward()
+    nx, *ng = native_backward(ny)
+    flattened = [nx]
+    for i in range(len(routed)):
+        gu, down = ng[2 * i : 2 * i + 2]
+        parts = gu.chunk(2) if gu is not None else (None, None)
+        flattened.extend((*parts, down))
+    actual_ref = [expected[0].index_select(0, order), *expected[1:]]
+    y_error = relative_error([ny], [reference_y.index_select(0, order)])
+    grad_error = relative_error(flattened, actual_ref)
+    if max(y_error, grad_error) > 0.05:
+        raise AssertionError(
+            f"native expert owner disagrees with reference beyond BF16 tolerance: {y_error}, {grad_error}"
+        )
+    del expected, grad, ng, flattened, actual_ref, nx, ny, reference_y, y
+    arms = {
+        "megatron_te": (bindings.native, native_forward, native_backward),
+        "isoexec": (bindings.isoexec, lambda: iso_forward(trainer), iso_backward),
+        "released": (bindings.isoexec, lambda: iso_forward(released), iso_backward),
+    }
+    med, raw, clean = measure_backward(arms, args.rounds, args.replays, include_forward=True)
+    profiles = {}
+    if args.cupti:
+        from bench_glm_flash_bf16_attention import cupti_breakdown
+
+        for name, (install, forward, backward) in arms.items():
+            install()
+            profiles[name] = cupti_breakdown(lambda: backward(forward()), reset=None)
+    print(
+        json.dumps(
+            dict(
+                kind="actor_complete_expert_owner",
+                tokens=args.tokens,
+                op="complete_owner",
+                ep=args.ep,
+                rank=args.owner,
+                splits=splits,
+                rows_by_owner=args.rows_by_owner,
+                activation_source=args.activation_source,
+                upstream_gradient="seeded BF16 cotangent",
+                released_trainer=release_info,
+                backend=type(native).__module__ + "." + type(native).__qualname__,
+                activation_func_clamp_value=cfg.activation_func_clamp_value,
+                bias_activation_fusion=cfg.bias_activation_fusion,
+                route_scores="unit unweighted roots",
+                native_dispatch=bindings.receipt(),
+                native_input="already expert-sorted",
+                isoexec_input="incoming order, new route and descriptor tables each call",
+                forward_backward_profiles=profiles,
+                trainer_grouped_owner=use_grouped,
+                device=str(torch.cuda.get_device_properties(0).uuid),
+                native_relative_l2_y=y_error,
+                native_relative_l2_gradients=grad_error,
+                schedule_mismatch_words=0,
+                median_us=med,
+                round_us=raw,
+                clean_rounds=clean,
+                ratio=med["isoexec"] / med["megatron_te"],
+            )
+        ),
+        flush=True,
+    )
 
 
 def main():
@@ -223,6 +435,12 @@ def main():
     parser.add_argument("--ep", type=int, default=32)
     parser.add_argument("--owner", type=int, default=0)
     parser.add_argument("--gradient-ablation", action="store_true")
+    parser.add_argument("--whole-owner-only", action="store_true", help="fresh live owner call versus stock TEGroupedMLP")
+    parser.add_argument("--time-forward-backward", action="store_true", help="also interleave a full projection forward and backward")
+    parser.add_argument("--activation-corpus", type=Path, help="released-layer BF16 prompt activation safetensors")
+    parser.add_argument("--activation-offset", type=int, default=0)
+    parser.add_argument("--released-trainer-root", type=Path, help="interleave the supplied released per-expert trainer")
+    parser.add_argument("--cupti", action="store_true", help="collect warm backward kernel durations after timing")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--replays", type=int, default=5)
     args = parser.parse_args()
@@ -242,29 +460,42 @@ def main():
             first = (count // args.ep) * args.owner
             local = count // args.ep
             experts = [source.mlp(f"{prefix}.experts.{i}") for i in range(first, first + local)]
+            bias = source.get(f"{prefix}.gate.e_score_correction_bias")
+            shared = source.mlp(f"{prefix}.shared_experts")
+            bank = seams.MoeWeights(gate, bias, [*experts, shared], 8, ids=(*range(first, first + local), count))
             with torch.no_grad():
-                x = torch.randn(
-                    (args.tokens, hidden),
-                    device=gate.device,
-                    dtype=gate.dtype,
-                    generator=torch.Generator(device=gate.device).manual_seed(790 + args.tokens),
-                )
+                if args.activation_corpus is None:
+                    x = torch.randn((args.tokens, hidden), device=gate.device, dtype=gate.dtype,
+                                    generator=torch.Generator(device=gate.device).manual_seed(790 + args.tokens))
+                    args.activation_source = dict(source="seeded Gaussian hidden rows")
+                else:
+                    from glm_flash_moe_activations import corpus_rows
+
+                    corpus, meta = corpus_rows(args.activation_corpus, args.checkpoint, args.layer)
+                    if not 0 <= args.activation_offset <= len(corpus) - args.tokens or corpus.size(1) != hidden:
+                        raise ValueError("the disjoint activation slice must fit inside the original corpus")
+                    x = corpus.narrow(0, args.activation_offset, args.tokens).to(gate.device)
+                    args.activation_source = dict(meta, first_row=args.activation_offset, rows_used=len(x))
                 bindings.isoexec()
                 ids, _ = router.route_fused(
                     x,
                     gate,
                     routing=router.GROUPED,
                     top_k=8,
-                    expert_bias=source.get(f"{prefix}.gate.e_score_correction_bias"),
+                    expert_bias=bias,
                     routed_scale=seams.ROUTED_SCALE,
                 )
+                args.rows_by_owner = torch.bincount(ids.long().reshape(-1) // local, minlength=args.ep).tolist()
                 tok, slot = ((ids >= first) & (ids < first + local)).nonzero(as_tuple=True)
                 local_ids = (ids[tok, slot] - first).reshape(-1, 1).int().contiguous()
                 if not len(local_ids):
                     raise ValueError("the selected owner receives no expert rows at this token count")
-                rp = ops.route(local_ids, local)
-                xs = x.index_select(0, tok.index_select(0, rp.inverse.long()))
+                rp = ops.route(local_ids, len(bank.experts))
+                incoming = x.index_select(0, tok)
+                xs = incoming.index_select(0, rp.inverse.long())
                 split = rp.grouped.offsets.diff().tolist()
+                if split.pop() != 0:
+                    raise AssertionError("shared rows unexpectedly appeared in the routed expert owner")
             source.close()
             # This single-device measurement isolates one production EP32 owner at ETP=1.
             # The outer dispatcher and optimizer are measured by the distributed training recipe.
@@ -278,9 +509,16 @@ def main():
                 expert_model_parallel_size=args.ep,
                 expert_tensor_parallel_size=1,
                 moe_grouped_gemm=True,
+                moe_ffn_hidden_size=bank.experts[0].gate.master.size(0),
+                activation_func=torch.nn.functional.silu,
+                gated_linear_unit=True,
+                add_bias_linear=False,
+                activation_func_clamp_value=seams.SWIGLU_LIMIT,
+                bias_activation_fusion=False,
+                use_te_activation_func=False,
                 perform_initialization=False,
             )
-            time_owner(args, experts, xs, split, rp.grouped, bindings, cfg)
+            time_owner(args, bank, xs, split, rp.grouped, bindings, cfg, incoming, local_ids, rp.inverse.long())
         finally:
             dist.destroy_process_group()
 
