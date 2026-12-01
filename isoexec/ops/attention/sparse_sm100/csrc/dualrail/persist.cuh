@@ -204,9 +204,11 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
         CUTE_NO_UNROLL
         while (next_job.is_valid) {
             const int row = next_job.x;
-            const int topk_length = params.topk_length ? __ldg(params.topk_length + row) : params.topk;
+            const int topk_length = params.topk_length ? min(max(0, __ldg(params.topk_length + row)), params.topk) : params.topk;
             const int extra_topk_length = EXTRA ? (params.extra_topk_length ? __ldg(params.extra_topk_length + row) : params.extra_topk) : 0;
-            const int num_orig = max(ku::ceil(topk_length, (int)B_TOPK), (int)B_TOPK) / B_TOPK;
+            // The Q/O overlap needs two physical tiles. A second all-masked
+            // tile contributes the identity, including for an empty row.
+            const int num_orig = max(ku::ceil(topk_length, (int)B_TOPK) / B_TOPK, KV_BF16 ? 2 : 1);
             const int num_k_blocks = num_orig + ku::ceil(extra_topk_length, (int)B_TOPK) / B_TOPK;
             KU_TRAP_ONLY_DEVICE_ASSERT(num_k_blocks >= 2);      // the host admits rows of >= 2 tiles only
             OuterloopArgs args = {(bool)outer_loop_phase, row, num_k_blocks, num_orig, topk_length, extra_topk_length};

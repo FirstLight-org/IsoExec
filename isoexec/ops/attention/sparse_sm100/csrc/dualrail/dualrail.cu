@@ -246,7 +246,8 @@ void dualrail_persist_fwd(const torch::Tensor &q, const torch::Tensor &kv, const
                           const c10::optional<torch::Tensor> &extra_topk_length, const c10::optional<torch::Tensor> &sink,
                           double softmax_scale, torch::Tensor &out, torch::Tensor &lse,
                           const c10::optional<torch::Tensor> &rope_cos, const c10::optional<torch::Tensor> &rope_sin,
-                          const c10::optional<torch::Tensor> &rope_pos, bool rope_q, bool rope_o) {
+                          const c10::optional<torch::Tensor> &rope_pos, bool rope_q, bool rope_o,
+                          const c10::optional<torch::Tensor> &topk_length) {
     TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 && q.size(2) == 512 && q.stride(2) == 1);
     TORCH_CHECK(q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0 && (reinterpret_cast<uintptr_t>(q.data_ptr()) & 15) == 0);
     TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.sizes() == q.sizes() && out.stride(2) == 1 && out.stride(1) == 512);
@@ -256,6 +257,12 @@ void dualrail_persist_fwd(const torch::Tensor &q, const torch::Tensor &kv, const
                 (reinterpret_cast<uintptr_t>(idx.data_ptr()) & 15) == 0,
                 "persistent plan: idx int32 [R, K], K % 64 == 0, K >= 128, 16-byte aligned rows");
     const bool kv_bf16 = kv.scalar_type() == at::kBFloat16;
+    if (topk_length) {
+        TORCH_CHECK(kv_bf16 && !extra_kv && topk_length->device() == q.device() &&
+                    topk_length->scalar_type() == at::kInt && topk_length->dim() == 1 &&
+                    topk_length->size(0) == q.size(0) && topk_length->is_contiguous(),
+                    "persistent BF16 plan: expected an int32 contiguous CUDA length for each row");
+    }
     if (kv_bf16) {
         TORCH_CHECK(kv.dim() == 2 && kv.size(1) == 512 && kv.is_contiguous() && (reinterpret_cast<uintptr_t>(kv.data_ptr()) & 127) == 0);
     } else {
@@ -289,7 +296,7 @@ void dualrail_persist_fwd(const torch::Tensor &q, const torch::Tensor &kv, const
         p.topk = (int)idx.size(1);
         p.idx = idx.data_ptr<int>();
         p.idx_stride = idx.stride(0);
-        p.topk_length = nullptr;
+        p.topk_length = topk_length ? topk_length->data_ptr<int>() : nullptr;
         p.rope = rp;
         p.extra_topk = has_extra ? (int)extra_idx->size(1) : 0;
         p.extra_idx = has_extra ? extra_idx->data_ptr<int>() : nullptr;
@@ -389,7 +396,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("q"), py::arg("kv"), py::arg("idx"), py::arg("extra_kv"), py::arg("extra_idx"), py::arg("extra_topk_length"),
           py::arg("sink"), py::arg("softmax_scale"), py::arg("out"), py::arg("lse"),
           py::arg("rope_cos") = py::none(), py::arg("rope_sin") = py::none(), py::arg("rope_pos") = py::none(),
-          py::arg("rope_q") = false, py::arg("rope_o") = false);
+          py::arg("rope_q") = false, py::arg("rope_o") = false, py::arg("topk_length") = py::none());
     m.def("dualrail_split_fwd", &sparse_sm100::dualrail::dualrail_split_fwd,
           "sm100_sparse_dualrail_v1, split execution plan (qk tiles x pv columns): bit-identical to dualrail_fwd",
           py::arg("q"), py::arg("kv"), py::arg("idx"), py::arg("topk_length"), py::arg("extra_kv"), py::arg("extra_idx"),

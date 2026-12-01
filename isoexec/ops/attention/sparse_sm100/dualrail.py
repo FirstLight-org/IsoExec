@@ -47,12 +47,13 @@ MAX_LIST_SLOTS = 2112
 PERSIST_MIN_ROWS = 64
 
 
-def persist_admissible(lists, topk_length, rope_q, rope_o, extra_lists=None):
-    """The persistent plan's launch contract: every row has >= 2 tiles (K >= 128, no ``topk_length``), list rows 16-byte
-    aligned (the fused rope is served on fp8 launches, as by the one-CTA plan)."""
+def persist_admissible(lists, topk_length, rope_q, rope_o, extra_lists=None, *, bf16=False):
+    """The persistent plan's launch contract: capacity >= 2 tiles, 16-byte aligned rows. BF16 lists may use
+    per-row lengths with two physical tiles for a short row (the fused rope is served on fp8 launches, as by the one-CTA plan)."""
     def aligned(t):
         return t.stride(0) % 4 == 0 and t.data_ptr() % 16 == 0
-    return (lists.shape[1] >= 128 and topk_length is None and aligned(lists)
+    per_row = bf16 and extra_lists is None
+    return (lists.shape[1] >= 128 and (topk_length is None or per_row) and aligned(lists)
             and (extra_lists is None or aligned(extra_lists)))
 
 
@@ -102,7 +103,7 @@ def dualrail_attn(q, kv, lists, softmax_scale, *, sink=None, topk_length=None, e
     s = None if sink is None else sink.detach().float().contiguous()
     tiles = lists.shape[1] // 64 + (0 if extra_lists is None else extra_lists.shape[1] // 64)
     force = os.environ.get("ISOEXEC_DUALRAIL_PLAN")
-    persist = persist_admissible(lists, topk_length, rope_q, rope_o, extra_lists) and (
+    persist = persist_admissible(lists, topk_length, rope_q, rope_o, extra_lists, bf16=kv.dtype == torch.bfloat16) and (
         force == "persist" or (force is None and PERSIST_MIN_ROWS is not None and r >= PERSIST_MIN_ROWS))
     plan = None if (persist or force == "persist") else split_plan(r, tiles, h, kv.dtype != torch.bfloat16)
     rc = rs = rpos = None
@@ -113,7 +114,7 @@ def dualrail_attn(q, kv, lists, softmax_scale, *, sink=None, topk_length=None, e
         if persist:
             extension("dualrail").dualrail_persist_fwd(q, kvc, lists, ex, extra_lists, extra_topk_length, s,
                                                        float(softmax_scale), out, lse, rc, rs, rpos, bool(rope_q),
-                                                       bool(rope_o))
+                                                       bool(rope_o), topk_length)
         elif plan is None:
             extension("dualrail").dualrail_fwd(q, kvc, lists, topk_length, ex, extra_lists, extra_topk_length, s,
                                                float(softmax_scale), out, lse, rc, rs, rpos, bool(rope_q), bool(rope_o))
