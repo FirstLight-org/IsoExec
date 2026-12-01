@@ -481,6 +481,42 @@ ncu --import "$RUN_ROOT/mixed.ncu-repz" --page raw --csv --print-units base
 
 Use the report suffix emitted by the installed profiler (the recorded CUDA 13.2 environment produced .ncu-repz files).
 
+### Closing-row transpose and live triangular-solve operands
+
+For a closing chunk, the row kernel computes kd in the exact scheduled BF16 image and transposes it into the existing record before the state kernel consumes it. The original shared layout made all 32 lanes read different addresses in one bank during publication. Offsetting each pair of temporary rows by one additional 32-bit word maps those lanes to 32 distinct banks. The temporary image extends by 124 bytes into row scratch whose last reader has finished. Every arithmetic instruction using k and G, all 8192 published BF16 halves per head, and the global record layout are preserved. The host address enumeration covers 16-, 32-, 48- and 64-row chunk schedules. [Closing-row CUDA implementation](../isoexec/ops/kda/glm_sm100/csrc/decode_rec.cu) · [Frozen-source and gate results](glm53-flash-bf16-attention-native.jsonl)
+
+A separately compiled experimental row loads only the X, P and beta words read by the current triangular solve and skips whole warps with no live diagonal row. At H16/B79 with the mixed histories, the three record sections request 3,915,520 bytes instead of 7,999,232 at source level. The required cross-block FP32 P reduction, diagonal FMA and eight-lane reduction, BF16 handoff, and every record write are shared with the frozen implementation. At the open row this reduced full-layer time by 2.04 µs. Both mixed full-layer medians were tied with the control. The code stays on an experimental branch. [Complete raw controls](glm53-flash-bf16-attention-native.jsonl)
+
+Both candidates ran a one-head close/reopen and frozen-versus-candidate GPU tests at H16 and H8 across 66 decoded tokens. The tests also cover rolling capacities of 79 and 167. On every step they check the engine output against a single whole-sequence trainer forward, compare the full record to the independently built frozen kernel byte for byte, and verify untouched null/paused records. Final reconstructed FP32 states match the trainer. For the fixed-position measurements below, the harness restores a snapshot of every provider's post-prefill caches and sweeps four L2 capacities **before** the timing event. The measured graph replays one complete local layer, including the local O, before TP communication. Every cell has nine uncontended rounds. Each entry lists frozen / candidate / stock in microseconds.
+
+| Local geometry and original history | Closing transpose | Live solve operands |
+| --- | ---: | ---: |
+| H16/B79, all 65, open row 1 | 77.86 / 77.86 / 71.68 | 77.82 / 75.78 / 71.65 |
+| H16/B79, seed 8191, 4–191 | 108.54 / 102.40 / 71.65 | 108.58 / 108.58 / 71.65 |
+| H16/B79, all 127, closing row 63 | 239.62 / 204.77 / 71.68 | 239.62 / 239.62 / 71.65 |
+| H8/B167, seed 9301, 514–1017 | 98.30 / 94.18 / 69.60 | 98.30 / 98.30 / 69.63 |
+
+Under Nsight Compute the row's shared-load bank-conflict counter fell from 10,464,605 to 474,578 at all-close H16/B79. Shared-store conflicts rose from 50,317 to 589,277. Same-input profiled row time fell from 82.400 to 45.216 µs. Independently, CUPTI measured row 80.99 → 44.54 µs, while the two state samples were 113.82 and 113.89 µs. The shared-bank change directly explains the measured location of the improvement. [Full NCU counters, units and binary fingerprints](glm53-flash-bf16-attention-native.jsonl)
+
+| Continuously advancing histories, 9 intervals × 8 graph replays | Frozen, µs | Closing transpose, µs | Stock, µs | Candidate / stock |
+| --- | ---: | ---: | ---: | ---: |
+| H16/B128 | 115.69 | 110.24 | 83.97 | 1.313× |
+| H8/B128 | 83.49 | 77.81 | 52.82 | 1.473× |
+| H16/B79 | 90.88 | 86.87 | 67.62 | 1.285× |
+
+The public source-control harness builds the frozen CUDA under a separate library name and captures both providers' actual code in their graphs. Run each command on one allocated B200, with the released layer-0 weights and pinned vLLM runtime. Removing the fixed-history option measures continuously advancing requests.
+
+~~~bash
+git worktree add --detach "$RUN_ROOT/kda-comparison" 2441244ea939603798798f8842738f20c83c929c
+git worktree add --detach "$RUN_ROOT/kda-transpose" b50be861
+cd "$RUN_ROOT/kda-transpose"
+export PYTHONPATH="$PWD" PYTHON="$PY"
+compare="$RUN_ROOT/kda-comparison/scripts"
+"$PY" "$compare/bench_glm_flash_bf16_attention_kda_source_oracle.py" --control-tree "$RUN_ROOT/kda-reference" --case rolling79
+"$PY" "$compare/bench_glm_flash_bf16_attention_kda_source.py" --checkpoint "$GLM_BF16" --control-tree "$RUN_ROOT/kda-reference" --heads 16 --batch 79 --rounds 9 --decode-history-range 127 127 --fixed-history --profile
+bash "$compare/bench_glm_flash_bf16_attention_row_counters.sh" "$RUN_ROOT/kda-close-row" "$GLM_BF16" "$RUN_ROOT/kda-reference" 127 127
+~~~
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
