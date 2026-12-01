@@ -1,6 +1,6 @@
 # GLM-5.3-Flash BF16 GRPO on four B200 nodes
 
-Run native SkyRL and IsoExec consecutively on the same four dedicated hosts with eight B200 GPUs each. Both arms load the 45-layer language tower from Z.ai's official BF16 checkpoint and train the routed experts. The experiment measures five complete GSM8K GRPO updates and audits the rollout and trainer log probabilities before every update. The performance target is an IsoExec/native elapsed-time ratio of **1.10 or lower**, using the mean of steps 2–5.
+Run native SkyRL and IsoExec consecutively on the same four hosts with eight B200 GPUs each. Both arms load the 45-layer language tower from Z.ai's official BF16 checkpoint and train the routed experts. The experiment measures five complete GSM8K GRPO updates and audits the rollout and trainer log probabilities before every update. The performance target is an IsoExec/native elapsed-time ratio **below 1.10** for the step, generation and policy training, using the means over steps 2–5.
 
 | Setting | Large-batch comparison `--bf16` | Short integration check `--bf16-smoke` |
 | --- | ---: | ---: |
@@ -41,7 +41,7 @@ mkdir -p "$CODE"
 cd "$CODE"
 git clone --branch integration/glm53-bf16-skyrl --single-branch https://github.com/FirstLight-org/IsoExec.git
 git clone --branch integration/isoexec-b200-models --single-branch https://github.com/zanderjiang/SkyRL.git
-git -C SkyRL checkout --detach 2a736b05d00627d31abec33c288bd5f68bbb32f2
+git -C SkyRL checkout --detach b14c403fe50059670cd663e62e35ee955f432693
 git -C IsoExec rev-parse HEAD
 ```
 
@@ -178,10 +178,10 @@ assert capacity == [8]*4 and available == 32, (capacity, available)
 PY
 bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16
 bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16
-"$PY" examples/skyrl/report_glm53_flash_gsm8k.py "$RUN_ROOT" | tee "$RUN_ROOT/comparison.json"
+"$PY" examples/skyrl/report_glm53_flash_gsm8k.py "$RUN_ROOT" --require-profile bf16 | tee "$RUN_ROOT/comparison.json"
 ```
 
-A valid matched run has the release-index and data hashes in common, five optimizer updates for each arm, finite gradient norms, positive rollout, policy training and synchronization times, and real prefix hits, chunked prefills and both CUDA replay modes. Inspect the per-step numerator and denominator of bitwise differences in sampled trainable response-token log probabilities. IsoExec requires zero at every step. Native reports its observed differences. The large-batch performance gate tests the ratio of arithmetic means over steps 2–5. The report also gives the ratio of medians, individual times and component breakdowns. A ratio above 1.10 is emitted in the JSON and the report command exits nonzero. Preserve the JSON and both arms' coordinator logs, infrastructure logs and event files.
+A valid matched run has the release-index and data hashes in common, five optimizer updates for each arm, finite gradient norms, positive rollout, policy training and synchronization times, and real prefix hits, chunked prefills and both CUDA replay modes. Inspect the per-step numerator and denominator of bitwise differences in sampled trainable response-token log probabilities. IsoExec requires zero at every step. Native reports its observed differences. The large-batch performance gate tests the ratios of arithmetic means over steps 2–5 for total step time, generation and policy training. Each ratio must be strictly below 1.10. The JSON includes individual times and actual token counts. A failed comparison returns a nonzero exit code. Preserve the JSON and both arms' coordinator logs, infrastructure logs and event files.
 
 Use the previous FP8-control recipe for comparisons against released FP8 projections. Its default invocation and shorter workload are documented separately. [FP8 control and operator benchmarks](glm53-flash-four-node-gsm8k.md)
 

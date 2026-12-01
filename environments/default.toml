@@ -36,7 +36,7 @@ compute_capabilities = ["9.0", "10.0"]
 # This fork adds the validated IsoExec hooks and disk optimizer fixes to the same lock.
 repository = "https://github.com/zanderjiang/SkyRL.git"
 branch = "integration/isoexec-b200-models"
-revision = "2a736b05d00627d31abec33c288bd5f68bbb32f2"
+revision = "b14c403fe50059670cd663e62e35ee955f432693"
 lock_sha256 = "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
 # tinker: SkyRL's Tinker API server (examples/run_tinker_tiny.py).
 extras = ["megatron", "tinker"]

@@ -6,12 +6,14 @@ shift
 case "$mode" in native|isoexec) ;; *) echo "expected native or isoexec" >&2; exit 2;; esac
 recipe=fp8-control
 validate=()
+wandb=0
 for option in "$@"; do
   case "$option" in
     --bf16|--bf16-smoke)
       [[ $recipe == fp8-control ]] || { echo "choose one BF16 workload" >&2; exit 2; }
       recipe=${option#--};;
     --validate-only) validate=(--validate-only);;
+    --wandb) wandb=1;;
     *) echo "unexpected argument $option" >&2; exit 2;;
   esac
 done
@@ -50,6 +52,21 @@ if [[ $recipe != fp8-control ]]; then
   fi
 fi
 run="$RUN_ROOT/$mode"
+tracking=()
+if ((wandb)); then
+  credentials=${WANDB_ENV_FILE:-$HOME/.config/isoexec/wandb.env}
+  if [[ -z ${WANDB_API_KEY:-} && -r $credentials ]]; then
+    set -a
+    source "$credentials"
+    set +a
+  fi
+  : "${WANDB_API_KEY:?export WANDB_API_KEY from your private credential file}"
+  export WANDB_ENTITY=${WANDB_ENTITY:-zander-jiang}
+  export WANDB_RUN_GROUP=${WANDB_RUN_GROUP:-$(basename "$RUN_ROOT")}
+  export WANDB_DIR="$run"
+  tracking=(trainer.logger=wandb "trainer.project_name=${WANDB_PROJECT:-osdi-isoexec-glm53-flash-bf16-4x8}"
+            "trainer.run_name=$WANDB_RUN_GROUP-$mode")
+fi
 if [[ ${#validate[@]} -eq 0 ]]; then
   # Keep the resolved comparison inputs with each arm so the report can reject a mismatched pair.
   mkdir -p "$RUN_ROOT"
@@ -112,7 +129,8 @@ cmd=("$RUNTIME/venv/bin/python" -u "$root/examples/run_glm53_flash_gsm8k.py"
   "trainer.policy.megatron_config.optimizer_offload_to_disk.dir=$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode/optimizer"
   trainer.policy.megatron_config.optimizer_offload_to_disk.moment_storage_dtype=fp32
   trainer.policy.megatron_config.optimizer_offload_to_disk.staging_buffer_mb=64
-  "trainer.ckpt_path=$run/checkpoints" "trainer.log_path=$run/logs" "trainer.export_path=$run/exports")
+  "trainer.ckpt_path=$run/checkpoints" "trainer.log_path=$run/logs" "trainer.export_path=$run/exports"
+  "${tracking[@]}")
 if [[ ${#validate[@]} -gt 0 ]]; then exec "${cmd[@]}"; fi
 set +e
 "${cmd[@]}" 2>&1 | tee "$run/skyrl.log"
