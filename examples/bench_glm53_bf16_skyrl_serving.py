@@ -10,6 +10,7 @@ import json
 import math
 import multiprocessing
 import os
+import signal
 from pathlib import Path
 import socket
 import subprocess
@@ -337,7 +338,11 @@ async def run(args):
     observer = Path(__file__).resolve().parent / "skyrl/glm53_flash_observer"
     server_env = dict(os.environ, GLM_SERVING_MODELS=str(workers_dir.resolve()),
                       PYTHONPATH=os.pathsep.join((str(observer), os.environ.get("PYTHONPATH", ""))))
-    server = subprocess.Popen(cmd, env=server_env)
+    supervisor = Path(__file__).resolve().parent / "skyrl/serving_process.py"
+    server = subprocess.Popen([sys.executable, str(supervisor), "--parent", str(os.getpid()),
+                               "--receipt", str(out / "server-shutdown.json"), "--", *cmd], env=server_env)
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
         tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
@@ -374,17 +379,16 @@ async def run(args):
                 + "\n"
             )
             throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short)
-        (out / "rollout.json").write_text(
-            json.dumps(dict(**meta, init_s=init, generated_tok_s=throughput, primary_rounds=2), indent=2) + "\n"
-        )
     finally:
         if server.poll() is None:
             server.terminate()
-            try:
-                server.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
+        # The subreaper exits after every process it launched is gone, including
+        # any EngineCore or model worker orphaned during the frontend's shutdown.
+        server.wait()
+        loop.remove_signal_handler(signal.SIGTERM)
+    (out / "rollout.json").write_text(
+        json.dumps(dict(**meta, init_s=init, generated_tok_s=throughput, primary_rounds=2), indent=2) + "\n"
+    )
 
 
 def main():
