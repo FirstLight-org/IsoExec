@@ -5,6 +5,7 @@ import os
 import socket
 import statistics
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 from unittest.mock import patch
@@ -40,7 +41,8 @@ def load_layer(path, layer_index, cfg, ep, device):
             return f.get_tensor(key)
 
     geom = cfg.model_config.hf_text_config
-    quant = get_quant_config(cfg.model_config, cfg.load_config)
+    fp8 = cfg.model_config.quantization is not None
+    quant = get_quant_config(cfg.model_config, cfg.load_config) if fp8 else None
     with set_default_torch_dtype(torch.bfloat16), torch.device(device):
         native = Glm5NextMoE(geom, cfg.parallel_config, quant, prefix=prefix).eval()
     params = dict(native.named_parameters(remove_duplicate=False))
@@ -56,7 +58,7 @@ def load_layer(path, layer_index, cfg, ep, device):
         for proj, part in (("gate_proj", 0), ("up_proj", 1), ("down_proj", None)):
             base = f"{group}.{proj}"
             raw = []
-            for suffix in ("weight", "weight_scale_inv"):
+            for suffix in (("weight", "weight_scale_inv") if fp8 else ("weight",)):
                 key = f"{base}.{suffix}"
                 value = read(key)
                 if shared:
@@ -81,17 +83,23 @@ def load_layer(path, layer_index, cfg, ep, device):
     process_weights_after_loading(native, cfg.model_config, device)
     kernel = native.experts.routed_experts.quant_method.moe_kernel
     backend = type(kernel.fused_experts).__name__
-    if "TrtLlmFp8" not in backend:
+    if fp8 and "TrtLlmFp8" not in backend:
         raise RuntimeError(f"expected TRT-LLM FP8 experts, got {backend}")
-    info = dict(backend=backend, native_prepare_finalize=type(kernel.prepare_finalize).__name__,
+    info = dict(checkpoint_dtype="fp8" if fp8 else "bf16", backend=backend, native_prepare_finalize=type(kernel.prepare_finalize).__name__,
                 native_ep=native.ep_size, native_tp=native.tp_size, native_local_routed=native.n_local_physical_experts,
                 native_sequence_parallel=native.is_sequence_parallel)
     if (native.ep_size, native.tp_size, native.n_local_physical_experts) != (ep.size, ep.size, len(ep.owned)):
         raise RuntimeError(f"native sharding differs from IsoExec: {info}")
     weights = MoeWeights(router.to(device), bias.to(device), experts, geom.num_experts_per_tok, ids=ep.local)
-    declaration = Path(glm_config.__file__).parent / "deploy/node4x8_gsm8k.json"
-    iso = projections(glm_config.Deployment.load(declaration))
-    iso.packed(weights)
+    if fp8:
+        declaration = Path(glm_config.__file__).parent / "deploy/node4x8_gsm8k.json"
+        iso = projections(glm_config.Deployment.load(declaration))
+        iso.packed(weights)
+    else:
+        from isoexec.models.glm5_3_flash.bf16 import Bf16CheckpointProjections
+
+        iso = Bf16CheckpointProjections(None, d_max=8, target_batch=128)
+        info["grouped_bf16"] = iso.grouped
     return native, iso, weights, info
 
 
@@ -196,7 +204,7 @@ def run(args, cfg, device):
         from isoexec.ops.moe.glm_checkpoint_sm100 import replicated
 
         capture_prefill = args.capture_prefill and phase == "prefill" and (
-            ep.size == 1 or (os.environ["ISOEXEC_GLM53_EP_OVERLAP"] in
+            info.get("checkpoint_dtype") == "bf16" or ep.size == 1 or (os.environ["ISOEXEC_GLM53_EP_OVERLAP"] in
                              ("replicated_decode", "replicated_direct", "replicated_nccl")
                              and tokens <= replicated.MAX_TOKENS and parallel.colocated_tp_ep(tp, ep)))
         generator = torch.Generator(device=device).manual_seed(790 + tokens)
@@ -226,6 +234,8 @@ def run(args, cfg, device):
                         iso_graph_out = ours()
                     funcs["isoexec_graph"] = prefill_chain.replay
             if args.control_overlap:
+                if info.get("checkpoint_dtype") == "bf16":
+                    raise ValueError("--control-overlap is an FP8 comparison; BF16 uses NCCL dispatch and return")
                 modes["isoexec_control"] = args.control_overlap
                 with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP=args.control_overlap):
                     ours()
@@ -239,7 +249,10 @@ def run(args, cfg, device):
             for _ in range(2):
                 x.copy_(torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator))
                 # Dynamic exact-size exchange in the serial implementation is the IsoExec reference.
-                with patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
+                # The direct-BF16 oracle executes every expert independently on the declared K tree.
+                bf16 = info.get("checkpoint_dtype") == "bf16"
+                reference = patch.object(iso, "grouped", False) if bf16 else nullcontext()
+                with reference, patch.dict(os.environ, ISOEXEC_GLM53_EP_OVERLAP="serial"):
                     ref = iso.moe(x, weights, ep=engine_ep, tp=engine_tp, decode=False)
                 native_ref = theirs()
                 if phase == "decode":
@@ -278,7 +291,7 @@ def run(args, cfg, device):
             if tp.rank == 0:
                 mode = modes["isoexec"]
                 transport = "local" if ep.size == 1 else "dispatch_and_return"
-                if ep.size > 1 and mode.startswith("replicated") and tokens <= replicated.MAX_TOKENS:
+                if info.get("checkpoint_dtype") != "bf16" and ep.size > 1 and mode.startswith("replicated") and tokens <= replicated.MAX_TOKENS:
                     direct = mode == "replicated_direct"
                     peers = (ep.emap.E + ep.size - 1) // ep.size + 1 if direct else 0
                     key = (x.shape[1], weights.top_k, x.device, peers)
@@ -292,11 +305,15 @@ def run(args, cfg, device):
                 graph_transport = transport
                 if transport == "nccl_ragged_return":
                     graph_transport = "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home"
+                ratios = latency_ratios(phase, samples, clean)
+                ratio_key = "isoexec_over_native" if info.get("checkpoint_dtype") == "bf16" else "isoexec_over_trtllm"
+                if info.get("checkpoint_dtype") == "bf16":
+                    graph_transport = transport
                 print(json.dumps(dict(phase=phase, tokens=tokens, tp=tp.size, ep=ep.size, shared=True,
                                       transport=transport, graph_transport=graph_transport if phase == "decode" or capture_prefill else None,
-                                      graph_replay=phase == "decode", overlap=os.environ["ISOEXEC_GLM53_EP_OVERLAP"],
+                                      graph_replay=phase == "decode", overlap=mode if info.get("checkpoint_dtype") != "bf16" else None,
                                       checks=checks, median_us=med, round_us=samples, clean_rounds=clean,
-                                      isoexec_over_trtllm=latency_ratios(phase, samples, clean),
+                                      **{ratio_key: ratios},
                                       replays_per_round=args.replays, control_overlap=args.control_overlap,
                                       rl_replay_count=args.observed.get(phase, {}).get(tokens),
                                       rl_outer_graph_replay_count=args.graph_observed.get(phase, {}).get(tokens),
@@ -348,7 +365,10 @@ def main():
     torch.cuda.set_device(device)
     model = ModelConfig(model=str(args.checkpoint), dtype="bfloat16", max_model_len=1024)
     pc = ParallelConfig(tensor_parallel_size=size, enable_expert_parallel=True)
-    cfg = VllmConfig(model_config=model, parallel_config=pc, kernel_config=KernelConfig(moe_backend="flashinfer_trtllm"))
+    # The FP8 comparison pins the existing TRT-LLM control. BF16 uses the native serving backend
+    # selected for the published checkpoint; its actual kernel class is retained in every measurement.
+    kernels = KernelConfig(moe_backend="flashinfer_trtllm") if model.quantization is not None else KernelConfig()
+    cfg = VllmConfig(model_config=model, parallel_config=pc, kernel_config=kernels)
     with set_current_vllm_config(cfg), torch.no_grad():
         init_distributed_environment(size, rank, "env://", local)
         initialize_model_parallel(size)
