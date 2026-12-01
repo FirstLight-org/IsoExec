@@ -1,5 +1,8 @@
 """Bind the released BF16 expert holders to schedule-driven persistent MegaMoE during engine preparation."""
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -10,6 +13,9 @@ from isoexec.ops.moe.shared.packing import packed_slices
 from isoexec.ops.mm.packed_proj import restore_packed_views
 
 from . import parallel, seams
+
+if TYPE_CHECKING:
+    from isoexec.ops.moe.moe_sm100.sparse_slots import SlotProjections
 
 
 def _parameters(weights):
@@ -28,6 +34,7 @@ class BoundExperts:
     down: torch.Tensor
     router: torch.Tensor
     bias: torch.Tensor
+    slots: SlotProjections | None = None
 
     def refresh(self, live):
         """Copy changed storages into every address held by a captured router or expert graph."""
@@ -47,6 +54,10 @@ class BoundExperts:
         if not n:
             return x
         ws = self.workspace
+        # A single token has no cross-token expert reuse; the router guarantees
+        # distinct slots. Pool larger calls and distributed ownership in MegaMoE.
+        if self.slots is not None and n == 1:
+            return self.slots.with_router(x, lambda row: seams.route(row, self.weights))
         lo, hi = home_slice(n, ws.world, ws.rank)
         home = x[lo:hi]
         ids, scores = seams.route(home, self.weights) if lo < hi else (None, None)
@@ -84,4 +95,17 @@ def prepare(w, tp, ep, target_batch, max_tokens):
     down = packed_slices([e.down.master for e in w.experts], (banks, hidden, intermediate))
     if (schedule, 10.0) not in ws.warm_schedules:
         mega.warm(ws, gu, down, 10.0, schedule=schedule)
-    return BoundExperts(w, ws, schedule, gu, down, w.router.detach(), w.bias.detach())
+    slots = None
+    if world == 1 and banks == w.count + 1:
+        from isoexec.ops.moe.moe_sm100.sparse_slots import SlotProjections
+
+        sms = torch.cuda.get_device_properties(ref.device).multi_processor_count
+        if SlotProjections.fills_projection_wave(hidden, intermediate, w.top_k, schedule, sms):
+            slots = SlotProjections.bind(gu, down, w.top_k, schedule, limit=10.0)
+    bound = BoundExperts(w, ws, schedule, gu, down, w.router.detach(), w.bias.detach(), slots)
+    if slots is not None:
+        # Initialize both streams, tensor maps, dependent launches and the router
+        # before the engine's first piecewise capture. Updates reuse their storage.
+        with torch.inference_mode():
+            bound(gu.new_zeros((1, hidden)))
+    return bound
