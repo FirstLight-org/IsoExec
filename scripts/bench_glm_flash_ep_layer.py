@@ -302,8 +302,8 @@ def run(args, cfg, device):
 
     persistent = None
     if args.post_down_mega:
-        if ep.size != 1 or info["checkpoint_dtype"] != "bf16" or args.control_overlap:
-            raise ValueError("the post-down MegaMoE comparison requires one rank and a direct BF16 checkpoint")
+        if info["checkpoint_dtype"] != "bf16" or args.control_overlap:
+            raise ValueError("the post-down MegaMoE comparison requires a direct BF16 checkpoint and one candidate arm")
         from isoexec.models.glm5_3_flash import seams
         from isoexec.ops.moe.deepseek_v41_sm100 import mega
         from isoexec.ops.moe.shared.packing import packed_slices
@@ -313,15 +313,26 @@ def run(args, cfg, device):
         gu = packed_slices([p.master for e in weights.experts for p in (e.gate, e.up)],
                            (banks, 2 * intermediate, hidden))
         down = packed_slices([e.down.master for e in weights.experts], (banks, hidden, intermediate))
-        workspace = mega.Workspace.prepare(None, device, weights.count, weights.top_k, hidden, intermediate,
-                                           rows_per_rank=max(*args.decode, *args.prefill, 1))
+        from isoexec.ops.moe.deepgemm_sm100.mega_ep import home_slice
+
+        if ep.size > 1:
+            mega.check_expert_map(ep.emap, ep.size, ep.rank)
+        max_tokens = max(*args.decode, *args.prefill, 1)
+        workspace = mega.Workspace.prepare(ep.comm.group if ep.size > 1 else None, device, weights.count,
+                                           weights.top_k, hidden, intermediate,
+                                           rows_per_rank=(max_tokens + ep.size - 1) // ep.size,
+                                           fp32_returns=ep.size > 1)
         schedule = mega.ExpertSchedule.post_down(hidden, intermediate, iso.target_batch)
         info["post_down_mega"] = dict(gate_leaves=schedule.gate_segments, down_leaves=1,
                                       rows_per_rank=workspace.cap)
 
         def persistent(x):
-            ids, scores = seams.route(x, weights)
-            return mega.experts(workspace, x, ids, scores, gu, down, limit=10., schedule=schedule)
+            n = x.shape[0]
+            lo, hi = home_slice(n, ep.size, ep.rank)
+            home = x[lo:hi]
+            ids, scores = seams.route(home, weights) if hi > lo else (None, None)
+            return mega.experts(workspace, home, ids, scores, gu, down, limit=10., schedule=schedule,
+                                width=(n + ep.size - 1) // ep.size, out_rows=n if ep.size > 1 else None)
 
     def run_shape(phase, tokens):
         # Keep graph objects scoped to a single shape. Releasing an old graph within the next
@@ -445,6 +456,8 @@ def run(args, cfg, device):
                         multi_host = len({r["host"] for r in ranks}) > 1
                         transport = ("nccl_ragged_return" if not bf16 and phase == "prefill" and multi_host else
                                      "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home")
+                if persistent is not None and ep.size > 1:
+                    transport = "symmetric_fp32_expert_roots"
                 graph_transport = transport
                 if transport == "nccl_ragged_return":
                     graph_transport = "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home"
@@ -498,7 +511,7 @@ def main():
     parser.add_argument("--control-overlap", help="interleave a second IsoExec mode using the same weights and inputs")
     parser.add_argument("--capture-prefill", action="store_true", help="also time and verify a capturable prefill arm")
     parser.add_argument("--post-down-mega", action="store_true",
-                        help="compare the persistent BF16 post-down schedule with stock on one owner")
+                        help="compare the persistent BF16 post-down schedule with stock on one NVLink group")
     parser.add_argument("--ffn-components", action="store_true",
                         help="time and verify individual BF16 FFN/router stages and trace actual native fused kernels")
     parser.add_argument("--ffn-ablation", nargs=4, type=Path, metavar=("OLD_TREE", "OLD_SO", "SEPARATE_TREE", "SEPARATE_SO"),
