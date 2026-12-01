@@ -15,7 +15,6 @@ import torch
 import torch.distributed as dist
 import pynvml
 from flashinfer import autotune
-from safetensors import safe_open
 from vllm.config import KernelConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import (destroy_distributed_environment, destroy_model_parallel,
                               get_ep_group, get_tp_group, init_distributed_environment, initialize_model_parallel)
@@ -87,12 +86,12 @@ class BenchmarkBindings:
             self.installed = True
 
 def load_layer(path, layer_index, cfg, ep, device):
-    index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+    from isoexec.models.glm5_3_flash.layers import Checkpoint
+
+    checkpoint = Checkpoint(path, device)
     prefix = f"model.language_model.layers.{layer_index}.mlp"
     def read(name):
-        key = f"{prefix}.{name}"
-        with safe_open(path / index[key], framework="pt") as f:
-            return f.get_tensor(key)
+        return checkpoint.get(f"{prefix}.{name}")
 
     geom = cfg.model_config.hf_text_config
     fp8 = cfg.model_config.quantization is not None
@@ -127,10 +126,11 @@ def load_layer(path, layer_index, cfg, ep, device):
                     if not target.weight_loader(target, value, target_name, expert_id=expert_id, shard_id=shard,
                                                 return_success=True):
                         raise RuntimeError(f"native rank skipped local weight {key}")
-                raw.append(value.to(device))
+                raw.append(value)
             iso_projections.append(ProjWeight.from_checkpoint(*raw, name=f"{prefix}.{base}"))
         experts.append(MlpWeights(*iso_projections))
     router, bias = read("gate.weight"), read("gate.e_score_correction_bias")
+    checkpoint.close()
     for name, value in (("gate.weight", router), ("gate.e_score_correction_bias", bias)):
         target = params[name]
         getattr(target, "weight_loader", default_weight_loader)(target, value)
@@ -145,7 +145,7 @@ def load_layer(path, layer_index, cfg, ep, device):
                 native_sequence_parallel=native.is_sequence_parallel)
     if (native.ep_size, native.tp_size, native.n_local_physical_experts) != (ep.size, ep.size, len(ep.owned)):
         raise RuntimeError(f"native sharding differs from IsoExec: {info}")
-    weights = MoeWeights(router.to(device), bias.to(device), experts, geom.num_experts_per_tok, ids=ep.local)
+    weights = MoeWeights(router, bias, experts, geom.num_experts_per_tok, ids=ep.local)
     if fp8:
         declaration = Path(glm_config.__file__).parent / "deploy/node4x8_gsm8k.json"
         iso = projections(glm_config.Deployment.load(declaration))
