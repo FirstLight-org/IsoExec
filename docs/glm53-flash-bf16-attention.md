@@ -456,6 +456,16 @@ The two policy kernels read 39.26 MiB more and wrote 7.30 MiB more at DRAM than 
 
 The schedules perform different computations. Stock reads FP32 state, applies the per-channel gate, updates it by a rank-one product, emits the query contraction and stores the state. The released row builds decayed keys within its 16-row block, computes KK/KQ and solves the current triangular row. Its state pass reads the boundary high rail, computes output from the open chunk and merges the FP32 state at a close. At H16/B79 the mixed histories have three closing requests. The row-to-state handoff produces 772 bytes per head, 0.93 MiB total, and four value slices can read 3.72 MiB in total. The state high rail accounts for 39.50 MiB of logical reads. The selected D/V prefix rows account for another 20.03 MiB and the low/carry planes for 1.59 MiB on those three closes. Native's FP32 state at this geometry has a 79.00 MiB logical read and write each. Source-level operand bytes and DRAM transaction bytes count different events. [Released CUDA recurrence](../isoexec/ops/kda/glm_sm100/csrc/decode_rec.cu) · [Numerical program](../isoexec/ops/kda/glm_sm100/README.md)
 
+Two additional runs changed only the initial lengths. All 79 requests had 65 preceding tokens (open row 1 after a completed chunk), or all had 127 (row 63 closes a chunk). They used the same GPU, official weights, activation seed and counter settings. Each provider received the same tensor values within each run. The mixed set above has three closing requests. All three physical reports have separate hashes. [Counterfactual kernel counters](glm53-flash-bf16-attention-native.jsonl)
+
+| Previous tokens | DRAM read + write, IsoExec / stock, MiB | Executed warp instructions, IsoExec / stock, millions | IsoExec row / state / stock, profiled µs |
+| --- | ---: | ---: | ---: |
+| All 65 | 67.56 / 94.50 | 13.054 / 15.997 | 15.264 / 18.880 / 30.816 |
+| Mixed 4–191 | 142.13 / 95.57 | 18.545 / 15.997 | 37.088 / 31.168 / 31.456 |
+| All 127 | 385.63 / 102.96 | 63.091 / 15.997 | 83.488 / 121.440 / 31.424 |
+
+The closing step raised scheduled DRAM traffic 5.71× and executed warp instructions 4.83× relative to the open step. Stock executed exactly 15,997,184 warp instructions at all three geometries. The scheduled state kernel held 35.09% and 35.04% active occupancy in the open and close runs, while its eligible warps per active SMSP cycle fell from 1.20 to 0.78. Stock's duration changed by 0.61 µs between the two uniform cases. For these controls, the longer within-chunk chains and the FP32 boundary-state fold predict the increase in both instruction work and memory traffic. The paired profiles do not isolate the individual contributions of diagonal-block arithmetic and the final state fold. The mixed-length CUPTI excess remains the relevant steady-batch result.
+
 Each NCU kernel ran through twelve metric passes with uncontrolled cache and clocks. The execution times above belong to that profiler configuration. Use the alternating CUDA-event layer controls and independent CUPTI samples above for application timing. To reproduce on a single allocated B200 with Nsight Compute permissions, use the same official first-layer weights and runtime combination as the layer control.
 
 ~~~bash
