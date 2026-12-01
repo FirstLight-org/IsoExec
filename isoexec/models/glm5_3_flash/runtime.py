@@ -755,12 +755,15 @@ class GlmLayer(_Member, Component):
         self.engine_overlaps_microbatches = vllm_config.parallel_config.use_ubatching
 
     def engine_parameter_banks(self, *, overlapping_microbatches: bool = False):
-        """Allocate the held expert projections directly in their persistent compute order."""
-        if self.is_dense or self.geom.checkpoint_fp8 or overlapping_microbatches:
+        """Group named weights that are consumed together in the BF16 engine."""
+        if self.geom.checkpoint_fp8:
             return ()
+        qkv = () if self.is_kda else ((self.sparse.q_a_proj.weight, self.sparse.kv_a_proj_with_mqa.weight),)
+        if self.is_dense or overlapping_microbatches:
+            return qkv
         experts = [self.mlp.experts[str(i)] for i in self.mlp.held_experts()] + [self.mlp.shared_experts]
         gate_up = [proj.weight for expert in experts for proj in (expert.gate_proj, expert.up_proj)]
-        return gate_up, [expert.down_proj.weight for expert in experts]
+        return (*qkv, gate_up, [expert.down_proj.weight for expert in experts])
 
     def prepare_engine_execution(self) -> None:
         """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture."""

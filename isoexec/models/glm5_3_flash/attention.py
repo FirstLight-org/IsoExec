@@ -115,6 +115,10 @@ class GlmSparseAttention:
                  tp=None):
         self.g, self.w, self.p, self.tp = geom, weights, projections, tp
         self.fp8 = latent_cache == "fp8"
+        self.qkv_a = None
+        bind_pair = getattr(projections, "bind_replicated_pair", None)
+        if bind_pair is not None:
+            self.qkv_a = bind_pair(weights.q_a_proj, weights.kv_a_proj_with_mqa)
         degree = 1 if tp is None else tp.size
         self.heads = geom.heads // degree
         if degree not in (1, 2, 4, 8) or geom.heads % degree:
@@ -130,9 +134,13 @@ class GlmSparseAttention:
         """``x`` bf16 [R, hidden] -> (q [R, this rank's heads, 256], latent [R, 512], q_idx [R, 32, 128], k_idx,
         gate [R, 128], w_idx [R, 32]). Each row a function of its own token."""
         g, w, lin = self.g, self.w, self.p.linear
-        q_resid = _rms(lin(x, w.q_a_proj), w.q_a_norm, g.rms_norm_eps)
+        if self.qkv_a is not None and not torch.is_grad_enabled():
+            q_a, kv_a = self.qkv_a(x)
+        else:
+            q_a, kv_a = lin(x, w.q_a_proj), lin(x, w.kv_a_proj_with_mqa)
+        q_resid = _rms(q_a, w.q_a_norm, g.rms_norm_eps)
         q = self.p.linear_heads(q_resid, w.q_b_proj, self.tp).view(-1, self.heads, g.qk_nope_head_dim)
-        latent = _rms(lin(x, w.kv_a_proj_with_mqa), w.kv_a_norm, g.rms_norm_eps)
+        latent = _rms(kv_a, w.kv_a_norm, g.rms_norm_eps)
         with torch.no_grad():
             xd, qd = x.detach(), q_resid.detach()
             q_idx = lin(qd, w.wq_b).view(-1, g.index_n_heads, g.index_head_dim) if need_scores else None

@@ -58,6 +58,30 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             return mm_linear(x, weight.master, region)
         return super().linear(x, weight)
 
+    def bind_replicated_pair(self, left, right):
+        """Share one input read when both named weight matrices have the same declared K tree."""
+        from isoexec.ops.mm.packed_proj import adjacent_rows
+        from isoexec.ops.mm.sm100 import mm_linear
+
+        nl, k = left.shape
+        nr, kr = right.shape
+        if k != kr or not all(segments.supported(k, width) for width in (nl, nr, nl + nr)):
+            return None
+        region = self.region(nl)
+        groups = self._split(k, region)
+        if groups <= 1 or self._split(k, self.region(nr)) != groups:
+            return None
+        joined = adjacent_rows((left.master, right.master))
+        if joined is None:
+            return None
+
+        def project(x):
+            # Each member keeps its own original logical region. The physical total width
+            # selects a tile; the explicit region supplies the verified shared K reduction.
+            return mm_linear(x, joined, region).split((nl, nr), dim=-1)
+
+        return project
+
     def linear_heads(self, x, weight, tp):
         return self.linear(parallel.copy(x, tp), weight)
 
