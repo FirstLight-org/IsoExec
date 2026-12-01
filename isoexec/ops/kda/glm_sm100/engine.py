@@ -66,6 +66,11 @@ def linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return _gen().mm(x.contiguous(), w.t())
 
 
+def o_onchip_min_rows(leaves: int) -> int:
+    """Smallest serving or trainer-forward row count using the shared on-chip evaluator."""
+    return 64 if leaves <= 2 else 256
+
+
 def o_proj_leaves(y: torch.Tensor, w_o: torch.Tensor, leaves: int, root_fp32: bool) -> torch.Tensor:
     """Row-parallel o_proj of this rank's ``leaves`` aligned leaves: ``y [T, leaves * Kl]`` (this rank's
     heads), ``w_o [hidden, leaves * Kl]``. Returns the subtree root (FP32) or, holding every leaf, the
@@ -77,7 +82,7 @@ def o_proj_leaves(y: torch.Tensor, w_o: torch.Tensor, leaves: int, root_fp32: bo
     N = w_o.shape[0]
     # The four- and eight-leaf epilogues retain more accumulator planes. At
     # decode sizes the independent leaf GEMMs give those shapes more parallel work.
-    if T >= (64 if leaves <= 2 else 256):
+    if T >= o_onchip_min_rows(leaves):
         from isoexec.ops.mm.deepgemm_sm100 import segtree
         if segtree.serves(N, KL, leaves):
             # One ascending chain per logical leaf, then the same adjacent FP32 tree in the epilogue.
