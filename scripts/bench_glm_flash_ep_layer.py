@@ -44,7 +44,8 @@ def native_bf16_tactic(forward):
     def observe(op, *args, **kwargs):
         runner, tactic = choose(op, *args, **kwargs)
         if op == "flashinfer::trtllm_bf16_moe":
-            choices.append(tactic)
+            # Freshly profiled tactics can be FFI arrays. Disk-cache hits return Python lists.
+            choices.append(tactic if isinstance(tactic, int) else [int(field) for field in tactic])
         return runner, tactic
 
     with patch.object(tuner, "choose_one", observe):

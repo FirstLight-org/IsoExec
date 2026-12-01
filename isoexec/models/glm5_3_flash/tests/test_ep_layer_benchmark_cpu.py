@@ -130,7 +130,7 @@ def test_native_dispatch_is_restored(monkeypatch):
     assert env._dispatch() == env.dispatch and module.matmul_persistent is stock
 
 
-@pytest.mark.parametrize("tactic,valid", [([7, 62], True), (-1, False), ([-1, -1], False)])
+@pytest.mark.parametrize("tactic,valid", [([7, 62], True), (range(2, 4), True), (-1, False), ([-1, -1], False)])
 def test_observe_native_runtime_tactic(monkeypatch, tactic, valid):
     tuner = SimpleNamespace(choose_one=lambda *args: ("MoERunner", tactic))
     monkeypatch.setattr(bench.AutoTuner, "get", lambda: tuner)
@@ -138,7 +138,7 @@ def test_observe_native_runtime_tactic(monkeypatch, tactic, valid):
         return tuner.choose_one("flashinfer::trtllm_bf16_moe")
 
     if valid:
-        assert bench.native_bf16_tactic(forward) == tactic
+        assert json.loads(json.dumps(bench.native_bf16_tactic(forward))) == list(tactic)
     else:
         with pytest.raises(RuntimeError, match="requires a tuned"):
             bench.native_bf16_tactic(forward)
