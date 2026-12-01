@@ -161,3 +161,17 @@ def test_functional_pitched_qkv_matches_dense_outputs_and_backward():
     actual = run(pitched)
     for a, b in zip(dense, actual):
         assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+def test_continuation_mask_preserves_mixed_overwritten_slots():
+    heads = 8
+    explicit, masked = ops.KdaState(6, heads), ops.KdaState(6, heads)
+    slots = torch.tensor([1, 3, 4], dtype=torch.int32, device="cuda")
+    for i, (lens, keep) in enumerate([([67, 64, 31], [False]*3), ([0, 65, 63], [True, False, True]),
+                                      ([5, 3, 81], [False, True, False]), ([63, 1, 0], [True]*3)]):
+        q, k, v, g, beta, cu, _ = make_inputs(lens, H=heads, state=False, seed=i+912)
+        keep = torch.tensor(keep, dtype=torch.bool, device="cuda")
+        old_input = torch.where(keep, slots, -1)
+        before = ops.prefill(q, k, v, g, beta, cu, explicit, old_input, slots)
+        after = ops.prefill(q, k, v, g, beta, cu, masked, slots, has_initial=keep)
+        assert torch.equal(before.view(torch.int16), after.view(torch.int16))
+        assert torch.equal(explicit.data, masked.data)
