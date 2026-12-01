@@ -61,7 +61,25 @@ export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym"
 export RAY_DEDUP_LOGS=0
 ```
 
+## Released MoE layer on prompt activations
+
+Layer 3 uses the official BF16 weights, all 288 routed experts, top-8 and the shared expert. A separate causal forward captured 8,613 activation rows from 100 GSM8K prompts. The timed inputs alternate between two disjoint portions of that corpus, including at small token counts. Every shape uses a fixed 4,096-token engine budget. Both providers run in the same B200 process. The reference is stock vLLM’s FlashInfer TRT-LLM BF16 MoE. Every measured IsoExec output passed the independent schedule check bitwise on both inputs. Small shapes use prompt activations; generated decode histories can have different expert loads.
+
+| Input rows | IsoExec graph µs | Native graph µs | Ratio of medians | Range across nine paired rounds |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 116.29 | 83.24 | 1.3969× | 1.355–1.443× |
+| 8 | 390.96 | 356.20 | 1.0976× | 1.090–1.107× |
+| 32 | 1,028.26 | 959.00 | 1.0722× | 1.064–1.074× |
+| 128 | 1,760.83 | 1,669.17 | 1.0549× | 1.053–1.354× |
+| 256 | 1,995.66 | 1,860.07 | 1.0729× | 1.071–1.080× |
+| 1,024 | 2,301.39 | 2,122.73 | 1.0842× | 0.931–1.087× |
+| 4,096 | 2,965.05 | 2,755.14 | 1.0762× | 1.026–1.119× |
+
+The candidate at commit `15f6ec8c` binds the shared BF16 MegaMoE implementation in ordinary engine preparation. It keeps separate FP32 gate/up reduction roots and applies route scores after the down projection, following the GLM schedule. In a separate four-layer engine test it ran 68 times and participated in seven captures. The 64 GSM8K requests generated 2,048 tokens with the same token-and-FP32-logprob digest as the previously qualified engine. Cold and warm prefix-cache replay agreed with the trainer oracle. The single-row latency remains above the 1.10× target. [Per-round timings, expert loads and both schedule checks](glm53-flash-bf16-persistent-moe.jsonl)
+
 ## Four-GPU inference before training
+
+For production SkyRL request semantics and client-side timing, use the four-card HTTP serving control with independent samples, the real SkyRL client and per-token logprob receipts. [Four-B200 SkyRL serving control](glm53-flash-bf16-skyrl-serving.md)
 
 Use one host for the full 45-layer BF16 rollout comparison. The pure inference launcher runs one TP4/EP4 engine on four visible B200s. Each arm receives the same 12 GiB of BF16 cache per rank, 4,096-token prefill budget, 128 sequence slots, graph buckets 1–128 and prefix-cache configuration. A separate set of prompts warms the engine. Two disjoint GSM8K waves offer 32 prompts × 4 samples, with natural EOS up to 1,024 generated tokens. A final single-request measurement uses another prompt. The scheduler may admit fewer than 128 sequences concurrently.
 

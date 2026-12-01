@@ -157,19 +157,9 @@ def measure_batch_sizes(llm, inputs, out, sizes):
                       f"in {record['seconds']:.3f}s", flush=True)
 
 
-def run(arm, checkpoint, inputs, out, batch_sizes=()):
-    if len(batch_sizes) != len(set(batch_sizes)) or any(n not in (4, 8, 16, 32, 64) for n in batch_sizes):
-        raise ValueError("each additional offered batch size must be unique and one of 4, 8, 16, 32, 64")
-    raw = verify_model(checkpoint)
-    data = json.loads(inputs.read_bytes())
-    payload = json.dumps(data["prompts"], separators=(",", ":")).encode()
+def configure_arm(arm, checkpoint, raw):
+    """Use the same four-card model and cache settings for offline and SkyRL serving."""
     kw = engine_kwargs(checkpoint)
-    out.mkdir(parents=True, exist_ok=True)
-    if any(
-        (out / name).exists()
-        for name in ("inputs.json", "production-rounds.jsonl", "warmup.json", "bs1.json", "rollout.json", "batch-size-rounds.jsonl")
-    ):
-        raise FileExistsError(f"{out} already contains a measurement")
     os.environ.update(
         VLLM_PLUGINS="isoexec" if arm == "isoexec" else "",
         VLLM_USE_V2_MODEL_RUNNER="1",
@@ -199,7 +189,24 @@ def run(arm, checkpoint, inputs, out, batch_sizes=()):
             enable_chunked_prefill=True,
         )
 
+    return kw
+
+
+def run(arm, checkpoint, inputs, out, batch_sizes=()):
+    if len(batch_sizes) != len(set(batch_sizes)) or any(n not in (4, 8, 16, 32, 64) for n in batch_sizes):
+        raise ValueError("each additional offered batch size must be unique and one of 4, 8, 16, 32, 64")
+    raw = verify_model(checkpoint)
+    data = json.loads(inputs.read_bytes())
+    payload = json.dumps(data["prompts"], separators=(",", ":")).encode()
+    out.mkdir(parents=True, exist_ok=True)
+    if any(
+        (out / name).exists()
+        for name in ("inputs.json", "production-rounds.jsonl", "warmup.json", "bs1.json", "rollout.json", "batch-size-rounds.jsonl")
+    ):
+        raise FileExistsError(f"{out} already contains a measurement")
+    kw = configure_arm(arm, checkpoint, raw)
     kw["worker_extension_cls"] = "isoexec.models.glm5_3_flash.serving_receipt.RolloutInspection"
+
     from vllm import LLM
     import torch
 

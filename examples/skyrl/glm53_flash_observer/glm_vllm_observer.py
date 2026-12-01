@@ -104,6 +104,18 @@ def loaded_model(old, worker, *args, **kwargs):
     return result
 
 
+def warmed_model(old, worker, *args, **kwargs):
+    from isoexec.models.glm5_3_flash.serving_receipt import worker_identity
+
+    result = old(worker, *args, **kwargs)
+    record = worker_identity(worker)
+    path = Path(os.environ["GLM_SERVING_MODELS"]) / f"rank-{record['rank']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, indent=2) + "\n")
+    tmp.replace(path)
+    return result
+
+
 def placement_hook(side):
     def observe(old, worker, *args, **kwargs):
         from runtime_placement import after_setup
@@ -127,8 +139,11 @@ hooks = {
 
 
 class AfterImport(importlib.abc.MetaPathFinder):
+    def __init__(self, selected):
+        self.selected = selected
+
     def find_spec(self, fullname, path, target=None):
-        if fullname not in hooks:
+        if fullname not in self.selected:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
         if spec is None or spec.loader is None:
@@ -136,11 +151,15 @@ class AfterImport(importlib.abc.MetaPathFinder):
         execute = spec.loader.exec_module
         def load(module):
             execute(module)
-            for cls, method, body in hooks[fullname]:
+            for cls, method, body in self.selected[fullname]:
                 patch(getattr(module, cls), method, body)
         spec.loader.exec_module = load
         return spec
 
 
 def install():
-    sys.meta_path.insert(0, AfterImport())
+    selected = dict(hooks) if os.environ.get("GLM_VLLM_EVENTS") else {}
+    if os.environ.get("GLM_SERVING_MODELS"):
+        worker = "vllm.v1.worker.gpu_worker"
+        selected[worker] = [*selected.get(worker, ()), ("Worker", "compile_or_warm_up_model", warmed_model)]
+    sys.meta_path.insert(0, AfterImport(selected))
