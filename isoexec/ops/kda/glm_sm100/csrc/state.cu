@@ -79,7 +79,8 @@ __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int c_first = p.plan.seq_chunk0[n], nch = p.plan.seq_chunk0[n + 1] - c_first;
   const bool records = REC;
-  const int s_in = records ? p.plan.slot_in[n] : -1, s_out = records ? p.slot_out[n] : -1;
+  const int s_in = records && (!p.plan.has_initial || p.plan.has_initial[n]) ? p.plan.slot_in[n] : -1;
+  const int s_out = records ? p.slot_out[n] : -1;
   const char *rin = s_in >= 0 ? p.plan.rec.rec(s_in, h) : nullptr;
   char *rout = s_out >= 0 ? p.plan.rec.rec(s_out, h) : nullptr;
   const int H = p.H;

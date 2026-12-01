@@ -110,20 +110,26 @@ int64_t rec_slot_stride(const at::Tensor &rec, int H) {
               "kda records: uint8 [slots, H, rec_bytes] with contiguous heads and a 16-byte aligned slot stride");
   return rec.size(0) == 1 ? int64_t(H) * Rec::BYTES : rec.stride(0);
 }
-void bind_records(Plan &p, const c10::optional<at::Tensor> &rec, const c10::optional<at::Tensor> &slot_in, int H) {
+void bind_records(Plan &p, const c10::optional<at::Tensor> &rec, const c10::optional<at::Tensor> &slot_in, int H,
+                  const c10::optional<at::Tensor> &has_initial) {
   p.rec.base = opt<char>(rec);
   p.rec.H = H;
   p.rec.slot_stride = rec ? rec_slot_stride(*rec, H) : 0;
   p.slot_in = p.rec.base ? opt<const int>(slot_in) : nullptr;
+  if (has_initial) {
+    TORCH_CHECK(rec && has_initial->device() == rec->device() && has_initial->scalar_type() == at::kBool &&
+                has_initial->is_contiguous() && has_initial->numel() == p.nseq, "KDA requires one bool per sequence");
+    p.has_initial = opt<const bool>(has_initial);
+  }
 }
 
 }  // namespace
 
 void plan(const at::Tensor &cu, at::Tensor &plan_buf, int64_t maxch, const c10::optional<at::Tensor> &rec,
-          const c10::optional<at::Tensor> &slot_in, int64_t H) {
+          const c10::optional<at::Tensor> &slot_in, int64_t H, const c10::optional<at::Tensor> &has_initial) {
   const c10::cuda::CUDAGuard guard(cu.device());
   Plan p = make_plan(cu, plan_buf, int(maxch));
-  bind_records(p, rec, slot_in, int(H));
+  bind_records(p, rec, slot_in, int(H), has_initial);
   plan_launch(p, at::cuda::getCurrentCUDAStream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -228,7 +234,8 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
          const c10::optional<at::Tensor> &save_Xu, const c10::optional<at::Tensor> &save_Kg,
          const c10::optional<at::Tensor> &rec, const c10::optional<at::Tensor> &slot_in,
          const c10::optional<at::Tensor> &slot_out, const c10::optional<at::Tensor> &carry,
-         const c10::optional<at::Tensor> &gate_bias, const c10::optional<at::Tensor> &gate_A, double gate_lb) {
+         const c10::optional<at::Tensor> &gate_bias, const c10::optional<at::Tensor> &gate_A, double gate_lb,
+         const c10::optional<at::Tensor> &has_initial) {
   const c10::cuda::CUDAGuard guard(q.device());
   FwdParams p{};
   p.q_stride = q.stride(0);
@@ -269,7 +276,7 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
   p.save_KK = opt<float>(save_KK);
   p.save_Xu = opt<uint16_t>(save_Xu);
   p.save_Kg = opt<uint16_t>(save_Kg);
-  bind_records(p.plan, rec, slot_in, p.H);
+  bind_records(p.plan, rec, slot_in, p.H, has_initial);
   p.slot_out = opt<const int>(slot_out);
   p.carry = opt<char>(carry);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -435,7 +442,8 @@ int64_t seg() { return seg_rows(); }
 }  // namespace kda_sm100
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("plan", &kda_sm100::plan);
+  m.def("plan", &kda_sm100::plan, pybind11::arg("cu"), pybind11::arg("buf"), pybind11::arg("maxch"),
+        pybind11::arg("rec"), pybind11::arg("slot_in"), pybind11::arg("H"), pybind11::arg("has_initial") = pybind11::none());
   m.def("rec_bytes", &kda_sm100::rec_bytes);
   m.def("chunk_len", &kda_sm100::chunk_len);
   m.def("decode_rec", &kda_sm100::decode_rec);
@@ -450,7 +458,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("o"), pybind11::arg("save_S"), pybind11::arg("save_d"), pybind11::arg("run_intra"),
         pybind11::arg("run_state"), pybind11::arg("save_X"), pybind11::arg("save_KK"), pybind11::arg("save_Xu"),
         pybind11::arg("save_Kg"), pybind11::arg("rec"), pybind11::arg("slot_in"), pybind11::arg("slot_out"),
-        pybind11::arg("carry"), pybind11::arg("gate_bias") = pybind11::none(), pybind11::arg("gate_A") = pybind11::none(), pybind11::arg("gate_lb") = -5.0);
+        pybind11::arg("carry"), pybind11::arg("gate_bias") = pybind11::none(), pybind11::arg("gate_A") = pybind11::none(), pybind11::arg("gate_lb") = -5.0,
+        pybind11::arg("has_initial") = pybind11::none());
   m.def("decode", &kda_sm100::decode);
   m.def("bwd", &kda_sm100::bwd);
   m.def("gate_fwd", &kda_sm100::gate_fwd);

@@ -364,8 +364,8 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
                                null_slot=batch.null_block_id)
     else:
         idx = batch.state_indices.to(torch.int32)
-        slot_in = torch.where(batch.has_initial_state.to(torch.bool), idx, torch.full_like(idx, -1))
-        core = ops.prefill(q, k, v, log_decay, beta, cu, pool.rec, slot_in, idx, raw_gate=raw_gate)
+        core = ops.prefill(q, k, v, log_decay, beta, cu, pool.rec, idx, raw_gate=raw_gate,
+                           has_initial=batch.has_initial_state.to(torch.bool).contiguous())
     if packed is None:
         gate = linear(linear(x, shard.w_ga), shard.w_gb)
     normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)

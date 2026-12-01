@@ -29,6 +29,7 @@ struct Plan {
   int *chunk_wb;          // [maxch] workspace row base
   int *seq_pos;           // [N] absolute position of each sequence's first new token
   const int *slot_in;     // [N] input record slots (nullptr: functional mode, every pos_in = 0)
+  const bool *has_initial;  // optional per-sequence slot-validity mask
   RecRef rec;
 };
 

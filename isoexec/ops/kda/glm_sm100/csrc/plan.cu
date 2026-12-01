@@ -47,7 +47,7 @@ __global__ void __launch_bounds__(1024) plan_kernel(Plan p) {
     const int s = base + tid;
     const int len = s < p.nseq ? p.cu[s + 1] - p.cu[s] : 0;
     int pos_in = 0;
-    if (s < p.nseq && p.slot_in && p.rec.base) {
+    if (s < p.nseq && p.slot_in && p.rec.base && (!p.has_initial || p.has_initial[s])) {
       const int si = p.slot_in[s];
       pos_in = si >= 0 ? *p.rec.pos(si, 0) : 0;
     }
