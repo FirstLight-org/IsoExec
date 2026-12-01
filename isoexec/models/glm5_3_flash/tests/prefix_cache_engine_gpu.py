@@ -144,8 +144,8 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16):
     prompts = [shared + tokens(61), shared + tokens(129)]
     params = SamplingParams(temperature=0, max_tokens=9, ignore_eos=True, logprobs=1)
 
-    def generate(ps):
-        outputs = llm.generate([{"prompt_token_ids": p} for p in ps], params, use_tqdm=False)
+    def generate(ps, sampling=None):
+        outputs = llm.generate([{"prompt_token_ids": p} for p in ps], sampling or params, use_tqdm=False)
         results = []
         hits = []
         for o in outputs:
@@ -192,9 +192,11 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16):
         assert len(math_prompts) == requests
         start_frame = len(scheduler_frames)
         assert llm.reset_prefix_cache()
-        gsm, gsm_hits = generate(math_prompts)
+        # Long enough for the token-budgeted prefills to admit the full 64-request decode batch.
+        gsm_params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=1)
+        gsm, gsm_hits = generate(math_prompts, gsm_params)
         gframes = scheduler_frames[start_frame:]
-        assert max(map(len, gframes)) >= min(8, requests), gframes
+        assert max(map(len, gframes)) >= min(32, requests), gframes
         print("GLM_GSM8K", json.dumps(dict(requests=len(gsm), generated=sum(len(ids) for ids, _ in gsm),
               input_sha256=hashlib.sha256(Path(gsm_inputs).read_bytes()).hexdigest(),
               output_sha256=hashlib.sha256(json.dumps(gsm).encode()).hexdigest(),
