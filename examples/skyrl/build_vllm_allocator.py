@@ -36,8 +36,10 @@ def main():
         patch = Path(__file__).with_name("vllm-0.33-cumem.patch").resolve()
         subprocess.run(["patch", "-p1", "-i", str(patch)], cwd=root, check=True)
         so = root / out.name
+        # The CUDA diagnostics use __FILE__. Keep the qualified source name in the binary
+        # so building under a different node-local temporary path produces the same object.
         subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-fPIC", "-shared",
-                        "-I" + str(cuda / "include"), "-I" + sysconfig.get_path("include"),
+                        f"-fmacro-prefix-map={src}=fixed", "-I" + str(cuda / "include"), "-I" + sysconfig.get_path("include"),
                         str(src / "cumem_allocator.cpp"), "-L" + str(cuda / "lib64/stubs"), "-lcuda",
                         "-o", str(so)], check=True)
         subprocess.run([sys.executable, "-I", "-c", "import importlib.util,sys; "
