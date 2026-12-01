@@ -19,7 +19,7 @@ The IsoExec KDA fusion implementation exists in `engine.fuse_decode_operands`. T
 
 ## Isolated timing evidence
 
-The ratios below are elapsed IsoExec / comparator. “Pending” means there is no matched production-runtime measurement for that precision, stage and shape in this ledger. [Portable measurements, original source hashes and verified per-test logs](glm53-flash-bf16-attention-receipts.json)
+The historical archive below records its original comparator and missing cells. Matched BF16 production-runtime controls appear in the tables that follow. Ratios are elapsed IsoExec / comparator. [Portable measurements, original source hashes and verified per-test logs](glm53-flash-bf16-attention-receipts.json)
 
 | Stage and geometry | IsoExec | Native or comparison | Qualification |
 | --- | ---: | ---: | --- |
@@ -120,7 +120,20 @@ H16 KDA fused prefill checked 2,097,152 scheduled BF16 output elements and 18,87
 "$PY" scripts/bench_glm_flash_sparse.py --kv bf16 --native --compare-live --decode --heads 16 --rows 64 --context 512 --table-context 2048
 ```
 
-Each KDA candidate was profiled in a separate clean run from its original baseline. Capture-level throughput, checkpoint-derived KDA state after a trainer update and the distribution of production chunk positions require engine runs. The H16 live-length C1536 attempt had zero clean rounds. The H8/H16 native conv, KDA input projection, index-cache update, Megatron selector, trainer KDA and absorbed MLA VJPs also await uncontended paired receipts. Their builders and the archived results at different shapes are linked in the preceding tables.
+Each KDA candidate was profiled in a separate clean run from its original baseline. Capture-level throughput, checkpoint-derived KDA state after a trainer update and the distribution of production chunk positions require engine runs. The H16 live-length C1536 attempt had zero clean rounds. Trainer KDA and absorbed MLA VJPs and the corresponding H8 serving projection and convolution remain separate measurements.
+
+## Matched B200 serving stages and trainer selection
+
+Each entry is the median of nine uncontended, alternating eager CUDA-event intervals, in microseconds. Decode uses 64 independent requests and one query each. Prefill uses eight requests of 128 query tokens. Both share H16 and D128 for KDA and 32 index heads for selection. Eager intervals include any device idle time between Python-dispatched kernels. For captured sparse selection use the graph timings above. [Native bindings, clean masks, error and per-round values](glm53-flash-bf16-attention-native.jsonl)
+
+| Region | Decode IsoExec / stock | Prefill IsoExec / stock | Values checked |
+| --- | ---: | ---: | --- |
+| Width-4 Q/K/V convolution | 103.65 / 200.93 | 83.04 / 232.38 | Decode activations matched exactly. Prefill relative L2 was 6.89e-6, max abs 0.015625. |
+| KDA group of input projections through F-B/G-B | 251.81 / 195.07 | 259.07 / 228.54 | All four BF16 results matched the stock merged-input and two up-projections on these operands. IsoExec used the explicit projections in this control. |
+| Full scored selector vs stock logical fill at C512 | 248.61 / 201.12 | 180.67 / 166.53 | All 64 or 1024 membership sets matched; the separate IsoExec check verified emitted physical order, ties and empty rows. |
+| Index K/gate write, pooled write and raw tail maintenance | 183.97 / 196.80 | 111.97 / 388.16 | Raw tail K/gate matched stock. The IsoExec pooled keys are BF16 and stock uses Hadamard transform, FP8 and FP32 scale. The latent append is a separate operation. |
+
+At B1×T512 the trainer selector took 151.17 µs versus 1384.54 µs for Megatron's `fused_qk_topk_kpool`. All 512 selected membership sets matched. The discrete selector has no LM-loss VJP. Each row in this table also checked repeated IsoExec bits. In the separate live-length experiment for official sparse layer 3 at H16, B64/C512, scored selection took 180.04 µs and direct selection plus live leaf lengths took 127.18 µs on graphs. The tested local layer ends before the O projection. The accepted bounded selector above runs with the existing leaf length. [Full checkpoint-layer comparison](glm53-flash-bf16-attention-native.jsonl)
 
 ## BF16 short-context selection in the scheduler
 
