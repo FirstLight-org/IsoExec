@@ -54,6 +54,12 @@ def _query_chunks(rows, max_slots, rows_per_chunk, sequence_length):
     # The scratch budget sets the maximum query count at the widest K. A power-of-two
     # band reuses GEMM shapes across calls and trims early causal padding without syncing.
     band = 1 << (rows_per_chunk.bit_length() - 1)
+    if sequence_length is not None and sequence_length <= band:
+        # One workspace-sized rectangle includes the entire upper causal triangle.
+        # Bisect on a legal 64-slot GEMM boundary when the leading half can drop a tile.
+        half = max(128, ((sequence_length + 1) // 2 + 63) // 64 * 64)
+        if half < min(max_slots, sequence_length):
+            band = half
     if sequence_length is None or sequence_length <= band:
         for start in range(0, rows, rows_per_chunk):
             yield start, min(rows, start + rows_per_chunk), max_slots
