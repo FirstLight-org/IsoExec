@@ -6,7 +6,7 @@ from pathlib import Path
 
 from isoexec.ops.build_cache import DIAGNOSTIC_FLAGS, build_sm100_extension, sm100_profile_digest
 
-SOURCES = ("bindings.cpp", "split_fwd.cu", "split_bwd.cu", "merge.cu", "deepseek_rows.cu", "gather.cu")
+SOURCES = ("bindings.cpp", "split_fwd.cu", "policy_tail.cu", "split_bwd.cu", "merge.cu", "deepseek_rows.cu", "gather.cu")
 FAMILY = "mhc4"
 
 

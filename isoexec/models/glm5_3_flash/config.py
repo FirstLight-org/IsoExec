@@ -393,6 +393,9 @@ def projection_identity(g: GlmGeometry, d: Deployment) -> dict:
     if not g.checkpoint_fp8 and d.projection == "bf16_master":
         from isoexec.ops.mm.mm_sm100 import segments
 
+        from isoexec.ops.residual.mhc_sm100 import policy_split
+
+        out["bf16_mhc_split"] = policy_split.declaration(g.hidden, segments.Region(24, d.target_batch))
         out["bf16_gemm"] = {**segments.schedule_inputs(), "target_batch": d.target_batch,
                             "row_parallel": "policy_segtree", "d_max": out["declaration"]["d_max"]}
         out["bf16_expert_combine"] = "bf16_down_fp32_weighted_ascending_shared_last"

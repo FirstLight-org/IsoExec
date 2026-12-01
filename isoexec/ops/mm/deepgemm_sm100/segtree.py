@@ -65,7 +65,7 @@ class _Policy:
 
 
 def partials(x: torch.Tensor, w: torch.Tensor, segments: int, *, noswap: bool = True,
-             out: torch.Tensor | None = None) -> torch.Tensor:
+             out: torch.Tensor | None = None, stable_weight: bool = True) -> torch.Tensor:
     """The ``[S, M, N]`` FP32 segment roots of ``x [M, K] @ w [N, K]^T`` (contiguous BF16 operands)."""
     from . import jit_warm
     from . import ops as dgo
@@ -81,7 +81,7 @@ def partials(x: torch.Tensor, w: torch.Tensor, segments: int, *, noswap: bool = 
     b = w.view(N, segments, ks).permute(1, 0, 2)      # h, d, r  (strides Ks, K, 1)
     d = out.permute(1, 0, 2)                          # b, h, d  over the segment-major [S, M, N] buffer
     with _Policy(dgo._dg(), noswap):
-        dgo._launch(lambda g: g.einsum("bhr,hdr->bhd", a, b, d), weight_b=True)
+        dgo._launch(lambda g: g.einsum("bhr,hdr->bhd", a, b, d), weight_b=stable_weight)
     return out
 
 

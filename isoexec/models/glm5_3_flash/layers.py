@@ -77,13 +77,23 @@ class MhcWeights:
         return {"fn": self.fn, "base": self.base, "scale": self.scale}
 
 
+def _split_forward(streams, fn, scale, base, region, *, rms_eps, eps, iters, stats):
+    if region is not None:
+        from isoexec.ops.residual.mhc_sm100 import policy_split
+
+        return policy_split.split_forward(streams, fn, scale, base, region=region, rms_eps=rms_eps,
+                                          eps=eps, iters=iters, stats=stats)
+    from isoexec.ops.residual.mhc_sm100 import ops as mhc
+
+    return mhc.split_forward(streams, fn, scale, base, rms_eps=rms_eps, eps=eps, iters=iters,
+                             collapse="own", stats=stats)
+
+
 class _Split(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, streams, fn, base, scale, rms_eps, eps, iters):
-        from isoexec.ops.residual.mhc_sm100 import ops as mhc
-
-        _, post, comb, col, (proj, rstd) = mhc.split_forward(streams, fn, scale, base, rms_eps=rms_eps, eps=eps,
-                                                             iters=iters, collapse="own", stats=True)
+    def forward(ctx, streams, fn, base, scale, rms_eps, eps, iters, region):
+        _, post, comb, col, (proj, rstd) = _split_forward(streams, fn, scale, base, region, rms_eps=rms_eps,
+                                                          eps=eps, iters=iters, stats=True)
         ctx.save_for_backward(streams, fn, scale, base, proj, rstd)
         ctx.cfg = (eps, iters)
         return post, comb, col
@@ -97,7 +107,7 @@ class _Split(torch.autograd.Function):
         eps, iters = ctx.cfg
         dx, dfn, dscale, dbase, _ = mhc.split_backward(streams, fn, scale, base, proj, rstd, dpost, dcomb, eps=eps,
                                                        iters=iters, dcol=dcol)
-        return dx, dfn.to(fn.dtype), dbase.to(base.dtype), dscale.to(scale.dtype), None, None, None
+        return dx, dfn.to(fn.dtype), dbase.to(base.dtype), dscale.to(scale.dtype), None, None, None, None
 
 
 class _Merge(torch.autograd.Function):
@@ -116,14 +126,13 @@ class _Merge(torch.autograd.Function):
         return mhc.merge_backward(grad, *ctx.saved_tensors)
 
 
-def mhc_split(streams, w: MhcWeights, g: GlmGeometry):
+def mhc_split(streams, w: MhcWeights, g: GlmGeometry, region=None):
     """``streams`` bf16 [R, 4, hidden] -> ``(post fp32 [R, 4], comb fp32 [R, 4, 4], collapsed bf16 [R, hidden])``."""
-    from isoexec.ops.residual.mhc_sm100 import ops as mhc
-
     if torch.is_grad_enabled() and any(t.requires_grad for t in (streams, w.fn, w.base, w.scale)):
-        return _Split.apply(streams, w.fn, w.base, w.scale, float(g.rms_norm_eps), float(g.hc_eps), int(g.hc_sinkhorn_iters))
-    _, post, comb, col = mhc.split_forward(streams, w.fn, w.scale, w.base, rms_eps=g.rms_norm_eps, eps=g.hc_eps,
-                                           iters=g.hc_sinkhorn_iters, collapse="own")
+        return _Split.apply(streams, w.fn, w.base, w.scale, float(g.rms_norm_eps), float(g.hc_eps),
+                            int(g.hc_sinkhorn_iters), region)
+    _, post, comb, col = _split_forward(streams, w.fn, w.scale, w.base, region, rms_eps=g.rms_norm_eps,
+                                        eps=g.hc_eps, iters=g.hc_sinkhorn_iters, stats=False)
     return post, comb, col
 
 
@@ -379,6 +388,7 @@ class GlmBlock:
     def __init__(self, geom: GlmGeometry, layer: int, weights: BlockWeights, projections, *, latent_cache="bf16",
                  tp=None, ep=None):
         self.g, self.w, self.p, self.layer = geom, weights, projections, layer
+        self.mhc_region = getattr(projections, "mhc_region", None)
         self.tp, self.ep = tp, ep
         self.kda = geom.layers[layer] == LAYER_KDA
         self.dense = geom.mlp_layers[layer] == "dense"
@@ -421,9 +431,9 @@ class GlmBlock:
     def body(self, streams, attn, decode=False):
         """The block on rows ``streams`` bf16 [R, 4, hidden]; ``attn``: [R, hidden] -> [R, hidden]."""
         g, w = self.g, self.w
-        post, comb, x = mhc_split(streams, w.hc_attn, g)
+        post, comb, x = mhc_split(streams, w.hc_attn, g, self.mhc_region)
         streams = mhc_merge(streams, attn(rms(x, w.input_norm, g.rms_norm_eps)), post, comb)
-        post, comb, x = mhc_split(streams, w.hc_ffn, g)
+        post, comb, x = mhc_split(streams, w.hc_ffn, g, self.mhc_region)
         return mhc_merge(streams, self.ffn(rms(x, w.post_norm, g.rms_norm_eps), decode), post, comb)
 
     # ---- trainer: packed whole sequences (``seq``: model.Packed)

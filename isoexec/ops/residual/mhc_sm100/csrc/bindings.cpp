@@ -2,6 +2,8 @@
 #include <torch/extension.h>
 
 namespace mhc_host {
+std::vector<at::Tensor> policy_tail_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, int64_t, int64_t, double, double, int64_t, bool);
 std::vector<at::Tensor> split_forward_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                                            const at::Tensor &, const c10::optional<at::Tensor> &, int64_t, double,
                                            double, int64_t, bool, int64_t, int64_t);
@@ -34,6 +36,7 @@ std::vector<at::Tensor> split_tail_cuda(const at::Tensor &, const at::Tensor &, 
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("policy_tail", &mhc_host::policy_tail_cuda);
   m.def("split_forward", &mhc_host::split_forward_cuda);
   m.def("gather_rows", &mhc_host::gather_rows_cuda);
   m.def("split_proj", &mhc_host::split_proj_cuda, pybind11::arg("x"), pybind11::arg("fn"), pybind11::arg("groups"),

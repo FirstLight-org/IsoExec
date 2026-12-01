@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/extension.h>
+#include "tail.cuh"
+
+namespace mhc {
+// A row's flattened streams have their own norm reduction. Only lane ownership
+// changes with the visit count. Each lane's accumulation chain stays contiguous
+// in (visit, column-within-load) order, including across stream boundaries.
+__device__ float policy_row_sumsq(const __nv_bfloat16 *x, int lane, int visits) {
+  float sum = 0.0f;
+  for (int visit = 0; visit < visits; ++visit) {
+    uint4 q = reinterpret_cast<const uint4 *>(x)[visit * 32 + lane];
+    uint32_t words[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float a = bf_lo(words[j]), b = bf_hi(words[j]);
+      sum = __fadd_rn(sum, __fmul_rn(a, a));
+      sum = __fadd_rn(sum, __fmul_rn(b, b));
+    }
+  }
+#pragma unroll
+  for (int stride = 16; stride; stride >>= 1)
+    sum = __fadd_rn(sum, __shfl_xor_sync(FULL, sum, stride));
+  return __shfl_sync(FULL, sum, 0);
+}
+
+template<int Groups>
+__global__ void policy_tail_kernel(const __nv_bfloat16 *x, const float *partial, const float *scale,
+                                   const float *base, float *pre, float *post, float *comb,
+                                   __nv_bfloat16 *collapsed, float *proj, float *rstd,
+                                   int rows, int hidden, int visits, float rms_eps, float eps, int iters) {
+  const int row = blockIdx.x, lane = threadIdx.x % 32;
+  const __nv_bfloat16 *xr = x + int64_t(row) * 4 * hidden;
+  __shared__ float pre_row[4];
+  if (threadIdx.x < 32) {
+    const float sum = policy_row_sumsq(xr, lane, visits);
+    const float inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum, float(4 * hidden)), rms_eps)));
+    float roots[Groups];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) roots[g] = partial[(int64_t(g) * rows + row) * 32 + lane];
+    const float root = tree_sum(roots, Groups);
+    float pp, coeff;
+    tail_forward(lane, __fmul_rn(root, inv), scale, base, eps, iters, pp, coeff);
+    if (lane < 4) pre[row * 4 + lane] = pre_row[lane] = pp;
+    if (lane >= 4 && lane < 8) post[row * 4 + lane - 4] = pp;
+    if (lane >= 16) comb[row * 16 + lane - 16] = coeff;
+    if (proj && lane < 24) proj[row * 24 + lane] = root;
+    if (rstd && lane == 0) rstd[row] = inv;
+  }
+  __syncthreads();
+  for (int q = threadIdx.x; q < hidden / 8; q += blockDim.x) {
+    float out[8];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint4 v = reinterpret_cast<const uint4 *>(xr + s * hidden)[q];
+      const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float a = __fmul_rn(pre_row[s], bf_lo(w[j])), b = __fmul_rn(pre_row[s], bf_hi(w[j]));
+        out[2*j] = s == 0 ? a : __fadd_rn(out[2*j], a);
+        out[2*j+1] = s == 0 ? b : __fadd_rn(out[2*j+1], b);
+      }
+    }
+    reinterpret_cast<uint4 *>(collapsed + int64_t(row) * hidden)[q] = make_uint4(
+        pack_f2_bf16(out[0],out[1]), pack_f2_bf16(out[2],out[3]),
+        pack_f2_bf16(out[4],out[5]), pack_f2_bf16(out[6],out[7]));
+  }
+}
+}  // namespace mhc
+
+namespace mhc_host {
+std::vector<at::Tensor> policy_tail_cuda(const at::Tensor &x, const at::Tensor &partial,
+    const at::Tensor &scale, const at::Tensor &base, int64_t lanes, int64_t visits,
+    double rms_eps, double eps, int64_t iters, bool stats) {
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 3 && x.size(1) == 4 &&
+              x.scalar_type() == at::kBFloat16, "expected contiguous CUDA BF16 [rows,4,H]");
+  int64_t rows = x.size(0), hidden = x.size(2);
+  TORCH_CHECK(partial.device() == x.device() && partial.is_contiguous() &&
+              partial.scalar_type() == at::kFloat && partial.dim() == 3 &&
+              partial.size(1) == rows && partial.size(2) == 32, "expected FP32 segment roots [G,rows,32]");
+  TORCH_CHECK(scale.device() == x.device() && base.device() == x.device() && scale.is_contiguous() &&
+              base.is_contiguous() && scale.scalar_type() == at::kFloat && base.scalar_type() == at::kFloat &&
+              scale.numel() == 3 && base.numel() == 24, "expected FP32 scale[3], base[24] on stream device");
+  TORCH_CHECK(lanes == 32 && visits > 0 && visits * lanes * 8 == 4 * hidden && iters >= 1,
+              "unsupported policy norm layout or Sinkhorn iteration count");
+  const int groups = partial.size(0);
+  TORCH_CHECK(groups == 1 || groups == 2 || groups == 4, "unsupported projection segment count");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto f32 = partial.options();
+  at::Tensor pre = at::empty({rows,4}, f32), post = at::empty_like(pre), comb = at::empty({rows,4,4}, f32);
+  at::Tensor out = at::empty({rows, hidden}, x.options());
+  at::Tensor proj = at::empty({stats ? rows : 0,24}, f32), rstd = at::empty({stats ? rows : 0}, f32);
+  if (rows) {
+    auto launch = [&](auto count) {
+      mhc::policy_tail_kernel<decltype(count)::value><<<rows, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+          reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()), partial.data_ptr<float>(),
+          scale.data_ptr<float>(), base.data_ptr<float>(), pre.data_ptr<float>(), post.data_ptr<float>(),
+          comb.data_ptr<float>(), reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
+          stats ? proj.data_ptr<float>() : nullptr, stats ? rstd.data_ptr<float>() : nullptr,
+          rows, hidden, visits, rms_eps, eps, iters);
+    };
+    if (groups == 4) launch(std::integral_constant<int,4>{});
+    else if (groups == 2) launch(std::integral_constant<int,2>{});
+    else launch(std::integral_constant<int,1>{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return {pre, post, comb, out, proj, rstd};
+}
+}  // namespace mhc_host

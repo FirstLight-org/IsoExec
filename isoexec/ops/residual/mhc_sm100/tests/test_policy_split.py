@@ -1,0 +1,147 @@
+"""Generated K tree, independent norms and the GLM public differentiable boundary."""
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from isoexec.models.glm5_3_flash import layers
+from isoexec.ops.mm.mm_sm100 import segments
+from isoexec.ops.norms.norms_sm100 import schedule as norms
+from isoexec.ops.residual.mhc_sm100 import ops, policy_split, reference
+from isoexec.ops.residual.mhc_sm100.tests._data import HC_EPS, ITERS, RMS_EPS, make
+
+gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="SM100 GPU")
+geom = SimpleNamespace(rms_norm_eps=RMS_EPS, hc_eps=HC_EPS, hc_sinkhorn_iters=ITERS)
+kw = dict(rms_eps=RMS_EPS, eps=HC_EPS, iters=ITERS, stats=True)
+
+
+@pytest.mark.parametrize("hidden,batch,groups,visits", [
+    (4096, None, 1, 64), (4096, 128, 4, 64), (4096, 8192, 1, 64), (5120, 128, 4, 80)])
+def test_declaration(hidden, batch, groups, visits):
+    region = segments.Region(24, batch)
+    d = policy_split.declaration(hidden, region)
+    assert d["out_features"] == 24 and d["target_batch"] == batch
+    assert (d["projection"]["groups"], d["projection"]["segment_terms"]) == (groups, 4 * hidden // groups)
+    r = d["sumsq"]
+    assert (r["groups"], r["segment_terms"], r["lanes"], r["visits"]) == (1, 4 * hidden, 32, visits)
+    assert norms.reducer(4 * hidden).members(4 * hidden, 0)[8:16] == tuple(range(256, 264))
+
+
+def data(rows, hidden=4096, seed=0):
+    x, fn, base, scale = make(rows, H=hidden, seed=seed)
+    if os.environ.get("ISOEXEC_MHC_TEST_CHECKPOINT") and hidden == 4096:
+        ck = layers.Checkpoint(os.environ["ISOEXEC_MHC_TEST_CHECKPOINT"])
+        w = layers.MhcWeights.from_checkpoint(ck, "model.language_model.layers.0.hc_attn")
+        ck.close()
+    else:
+        w = layers.MhcWeights(fn, base, scale)
+    return x, w
+
+
+def bitwise(a, b):
+    size = {2: torch.int16, 4: torch.int32}[a.element_size()]
+    assert torch.equal(a.contiguous().view(size), b.contiguous().view(size))
+
+
+def oracle(x, w, region):
+    from isoexec.ops.mm.mm_sm100 import ops as mm
+
+    rows, _, hidden = x.shape
+    # The regular GEMM uses a different publisher/launcher from segtree.partials.
+    # Only padding on the row and output axes is physical.
+    m = max(16, rows)
+    a = F.pad(x.flatten(1), (0, 0, 0, m - rows))
+    weight = F.pad(w.fn, (0, 0, 0, 40))
+    plan = segments.root_plan_for(m, 4 * hidden, 64, torch.bfloat16, region)
+    root = mm.run_plan(a, weight.T, plan, root_dtype=torch.float32)[:rows, :24].contiguous()
+    sums = norms.evaluate(x.flatten(1))
+    rs = torch.ones_like(sums) / torch.sqrt(sums / (4 * hidden) + RMS_EPS)
+    # Isolate the pre-existing dual-row Sinkhorn kernel. Feed the already
+    # normalized logit and choose its norm statistic so the extra scale is 1.
+    ws = torch.zeros((32, rows, 32), device=x.device)
+    ws[0, :, :24] = root * rs[:, None]
+    ws[0, :, 24] = 4 * 5120
+    pre, post, comb = ops.split_tail(ws, w.scale, w.base, rms_eps=0., eps=HC_EPS, iters=ITERS)
+    col = ops.extension().collapse_forward(x, pre)
+    return pre, post, comb, col, root, rs
+
+
+def forward(x, w, region):
+    *public, (proj, rs) = policy_split.split_forward(x, w.fn, w.scale, w.base, region=region, **kw)
+    return *public, proj, rs
+
+
+@gpu
+@pytest.mark.parametrize("batch", [None, 128, 8192])
+def test_exact_program_and_batch_invariance(batch):
+    region = segments.Region(24, batch)
+    x, w = data(128)
+    got = forward(x, w, region)
+    indices = torch.tensor([127, 1, 4, 39, 7, 50, 0], device=x.device)
+    for rows in [indices, indices[:1]]:
+        y = x[rows]
+        subset = forward(y, w, region)
+        for full, t, ref in zip(got, subset, oracle(y, w, region)):
+            bitwise(full[rows], t)
+            bitwise(t, ref)
+
+
+@gpu
+def test_true_gradients_and_current_weight():
+    region = segments.Region(24, 128)
+    x, w = data(7, seed=3)
+    args = [p.requires_grad_() for p in (x, w.fn, w.base, w.scale)]
+    outputs = layers.mhc_split(x, w, geom, region)
+    grad = [torch.randn_like(o) for o in outputs]
+    got = torch.autograd.grad(outputs, args, grad)
+    rargs = [p.detach().double().requires_grad_() for p in args]
+    _, post, comb, col, *_ = reference.split_reference(rargs[0], rargs[1], rargs[3], rargs[2],
+                                                       rms_eps=RMS_EPS, hc_eps=HC_EPS, iters=ITERS)
+    ref = torch.autograd.grad([post, comb, col], rargs, [v.double() for v in grad])
+    for name, r, v, limit in zip(("streams", "fn", "base", "scale"), ref, got, (0.005, 0.008, 0.0003, 0.0003)):
+        err = (v.double() - r).abs().max() / r.abs().max().clamp_min(1e-30)
+        assert torch.isfinite(v).all() and err.item() < limit, (name, err.item())
+    with torch.no_grad():
+        for a, b in zip(outputs, layers.mhc_split(x, w, geom, region)):
+            bitwise(a, b)
+        old = forward(x, w, region)[4]
+        w.fn.neg_()
+        new = forward(x, w, region)[4]
+        bitwise(-old, new)
+
+
+@gpu
+def test_zero_rows():
+    x, w = data(0)
+    args = [p.requires_grad_() for p in (x, w.fn, w.base, w.scale)]
+    post, comb, col = layers.mhc_split(x, w, geom, segments.Region(24, 128))
+    g = torch.autograd.grad([post, comb, col], args, [torch.zeros_like(o) for o in (post, comb, col)])
+    assert all(v.shape == p.shape and not torch.count_nonzero(v).item() for v, p in zip(g, args))
+
+
+def smoke():
+    region = segments.Region(24, 128)
+    x, w = data(1)
+    # One launch at a time on the first physical invocation.
+    from isoexec.ops.mm.deepgemm_sm100 import segtree
+    fn = F.pad(w.fn, (0, 0, 0, 8))
+    partials = segtree.partials(x.flatten(1), fn, 4, stable_weight=False)
+    torch.cuda.synchronize()
+    print("projection synchronized", flush=True)
+    _, _, lanes, visits = policy_split.program(4096, region)
+    result = ops.extension().policy_tail(x, partials, w.scale, w.base, lanes, visits, RMS_EPS, HC_EPS, ITERS, True)
+    torch.cuda.synchronize()
+    assert all(torch.isfinite(v).all().item() for v in result)
+    print("policy tail synchronized", flush=True)
+    x.requires_grad_()
+    out = layers.mhc_split(x, w, geom, region)
+    torch.cuda.synchronize()
+    torch.autograd.grad(out, x, [torch.ones_like(o) for o in out])
+    torch.cuda.synchronize()
+    print("public forward and backward synchronized", flush=True)
+
+
+if __name__ == "__main__":
+    smoke()

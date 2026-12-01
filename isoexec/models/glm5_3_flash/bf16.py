@@ -21,6 +21,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             placement = Placement(one, one, one, one, one, one, "engine", d_max, "fp32")
         self.tp = placement.tp.size
         self.target_batch = target_batch
+        self.mhc_region = self.region(24)
         self.grouped = os.environ.get("ISOEXEC_GLM53_GROUPED_BF16") == "1"
         self.row_linear = make_row_parallel(replace(placement, leaves=d_max, leaf_dtype="fp32"),
                                             region_for_width=self.region)
