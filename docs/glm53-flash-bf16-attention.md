@@ -305,6 +305,9 @@ The live engine uses PyTorch inference mode, which enables early reads of stable
 | --- | ---: | ---: | ---: |
 | TP4 H16, B8 × 512-token prefill | 560.70 / 404.64 | 487.52 / 405.15 | 1.203× |
 | TP8 H8, B8 × 512-token prefill | 343.14 / 235.33 | 271.55 / 235.23 | 1.154× |
+| TP4 H16, B128 decode | 122.09 / 85.41 | 117.42 / 84.93 | 1.383× |
+
+In the TP4 B128 decode, all nine matched graph intervals were uncontended. The separately profiled on-chip layer spent 41.25 µs in the recurrent row, 33.44 µs in state-record update, 24.96 µs in grouped input contractions and 14.62 µs in convolution. Stock spent 46.69 µs in its fused recurrent kernel. The full summed device times were 125.82 and 83.58 µs. Relative L2 against stock was 0.00491 for decode output and 0.00440 for reconstructed state, with equal convolution values. [Inference-mode source, per-kernel timings and all nine graph intervals](glm53-flash-bf16-attention-native.jsonl)
 
 For numerical agreement against stock vLLM in inference mode, the on-chip prefill's output/state relative L2 errors were 0.00630/0.00551 at H16 and 0.00613/0.00549 at H8. The convolution-state relative L2 error was zero in both cases. For exact policy agreement within IsoExec, the official-weight O tests compare every output bit to independently materialized ascending FP32 leaves followed by the declared adjacent-pair tree. Each 4096-row cell checked 33,554,432 FP32 outputs across two activation images. Full-weight reassembly separately validated the final BF16 outputs from all TP2/4/8 rank subtrees. [Native numerical and independent scheduled-tree receipts](glm53-flash-bf16-attention-native.jsonl)
 
