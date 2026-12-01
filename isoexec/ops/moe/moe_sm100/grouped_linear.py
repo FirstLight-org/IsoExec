@@ -91,7 +91,11 @@ class _Linear(torch.autograd.Function):
                 w = weights[i]
                 grad = dy[lo:hi, field * ctx.width:(field + 1) * ctx.width].contiguous()
                 if dx is not None:
-                    part = torch.mm(grad, w)
+                    if ctx.leaves > 1:
+                        # Match _MmFn.backward even in a runtime that overrides the default mm overload.
+                        part = torch.ops.aten.mm.out(grad, w, out=torch.empty_like(x))
+                    else:
+                        part = torch.mm(grad, w)
                     if field:
                         dx[lo:hi].add_(part)
                     else:

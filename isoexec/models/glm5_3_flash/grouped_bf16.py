@@ -9,12 +9,14 @@ from . import seams
 
 def _weights(w, target_batch):
     key = "grouped_bf16"
-    if key not in w.cache:
+    cached = w.cache.get(key)
+    if cached is None or cached[0] != target_batch:
         gate_up = [p.master for e in w.experts for p in (e.gate, e.up)]
         down = [e.down.master for e in w.experts]
-        w.cache[key] = (ExpertLinear.bind(gate_up, paired=True, target_batch=target_batch),
-                        ExpertLinear.bind(down, paired=False, target_batch=target_batch))
-    return w.cache[key]
+        projections = (ExpertLinear.bind(gate_up, paired=True, target_batch=target_batch),
+                       ExpertLinear.bind(down, paired=False, target_batch=target_batch))
+        w.cache[key] = (target_batch, projections)
+    return w.cache[key][1]
 
 
 def _roots(x, plan, w, target_batch):
