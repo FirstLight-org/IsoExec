@@ -61,11 +61,12 @@ def kda(args):
         raise RuntimeError("The native B200 configuration requires FlashKDA")
     import vllm._flashkda_C  # noqa: F401
 
-    rec = ops.KdaState(b, h)
-    slots = torch.arange(b, device="cuda", dtype=torch.int32)
+    rec = ops.KdaState(b + 1, h)
+    # vLLM returns before writing any output for slot 0, its NULL_BLOCK_ID.
+    slots = torch.arange(1, b + 1, device="cuda", dtype=torch.int32)
     fresh = torch.full_like(slots, -1)
-    native_state = torch.zeros(b, h, 128, 128, device="cuda")
-    native_out = torch.empty_like(q)[None]
+    native_state = torch.zeros((b if args.phase == "prefill" else b + 1), h, 128, 128, device="cuda")
+    native_out = torch.full_like(q, float("nan"))[None]
 
     if args.phase == "prefill":
         ws_bytes = torch.ops._flashkda_C.get_workspace_size(n, h, b)
