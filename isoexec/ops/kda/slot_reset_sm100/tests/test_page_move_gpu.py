@@ -15,6 +15,8 @@ def test_transition_graph_bytes_and_slots(offset, width, stride):
     table = torch.tensor([[0, 4], [2, 5], [2, 6], [3, 7], [1, 8], [0, 9]], device='cuda', dtype=torch.int32)
     positions = torch.tensor([0, 64, 64, 67, 64, 64], device='cuda')
     valid = torch.tensor([True, True, True, True, False, True], device='cuda')
+    transition_decode_pages(pages, table, positions, valid, 64)
+    storage.copy_(original)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         slots = transition_decode_pages(pages, table, positions, valid, 64)
