@@ -250,6 +250,15 @@ def fuse_decode_operands(shard: KdaShard, w_in: torch.Tensor | None = None) -> K
     return shard
 
 
+def _packed_gate_projections(shard, y):
+    """Consume the packed f_a, g_a and b columns without changing their rowwise contraction chains."""
+    T, H, K = y.shape[0], shard.H, HEAD_DIM
+    start = 3 * H * K
+    low = y[:, start:start + 2 * K].view(T, 2, K).transpose(0, 1)
+    fg = _gen().bmm(low, shard.w_fg.transpose(1, 2))
+    return fg[0], fg[1], y[:, start + 2 * K:start + 2 * K + H]
+
+
 def _decode_fused(shard: KdaShard, x, batch, pool):
     """Decode lanes with the fused operands: one input GEMM, one batched second-stage GEMM (fb, gb), the
     convolution reading the GEMM's qkv columns in place, and the gate/beta stages inside the row kernel.
@@ -261,11 +270,10 @@ def _decode_fused(shard: KdaShard, x, batch, pool):
     mixed = conv_ops.update(y[:, :3 * HK], pool.conv, shard.conv_w, activation="silu",
                             cache_indices=batch.state_indices, null_block_id=batch.null_block_id)
     q, k, v = (mixed[:, i * HK:(i + 1) * HK].view(T, Hl, K) for i in range(3))
-    low = y[:, 3 * HK:3 * HK + 2 * K].view(T, 2, K).transpose(0, 1)        # [2, T, 128]: (fa x, ga x)
-    fg = _gen().bmm(low, shard.w_fg.transpose(1, 2))                       # [2, T, HK]: (f, gate)
-    core = ops.decode_step_fused(q, k, v, fg[0], y[:, 3 * HK + 2 * K:3 * HK + 2 * K + Hl], shard.dt_bias, shard.A_log,
+    f, gate, b = _packed_gate_projections(shard, y)
+    core = ops.decode_step_fused(q, k, v, f, b, shard.dt_bias, shard.A_log,
                                  shard.lower_bound, pool.rec, batch.state_indices, null_slot=batch.null_block_id)
-    normalized = gated_rms_norm(core, fg[1].view(T, Hl, K), shard.norm_w, shard.eps)
+    normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)
     return o_proj_leaves(normalized.view(T, HK), shard.w_o, shard.leaves, root_fp32=shard.world > 1)
 
 
@@ -317,7 +325,8 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
     x = x.contiguous()
     if pool is not None and batch.decode and shard.w_in is not None and not needs_grad:
         return _decode_fused(shard, x, batch, pool)
-    qkv = linear(x, shard.w_qkv)                                           # [T, 3 H 128]
+    packed = linear(x, shard.w_in) if pool is not None and shard.w_in is not None else None
+    qkv = packed[:, :3 * HK] if packed is not None else linear(x, shard.w_qkv)
     if pool is None:
         cu = cu_seqlens.to(device=x.device, dtype=torch.int32)
         mixed = conv_ops.conv(qkv, shard.conv_w, cu_seqlens=cu, activation="silu")
@@ -332,9 +341,13 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
                                 cache_indices=batch.state_indices, has_initial_state=hinit,
                                 null_block_id=batch.null_block_id)
     q, k, v = (mixed[:, i * HK:(i + 1) * HK].reshape(T, Hl, K) for i in range(3))
-    log_decay = forget_gate(linear(linear(x, shard.w_fa), shard.w_fb), shard.dt_bias, shard.A_log,
-                            shard.lower_bound).view(T, Hl, K)
-    beta = sigmoid_beta(linear(x, shard.w_b))
+    if packed is not None:
+        f, gate, b = _packed_gate_projections(shard, packed)
+    else:
+        f = linear(linear(x, shard.w_fa), shard.w_fb)
+        b = linear(x, shard.w_b)
+    log_decay = forget_gate(f, shard.dt_bias, shard.A_log, shard.lower_bound).view(T, Hl, K)
+    beta = sigmoid_beta(b)
     if pool is None:
         if needs_grad:
             from .integration import kda_core
@@ -348,8 +361,9 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
         idx = batch.state_indices.to(torch.int32)
         slot_in = torch.where(batch.has_initial_state.to(torch.bool), idx, torch.full_like(idx, -1))
         core = ops.prefill(q, k, v, log_decay, beta, cu, pool.rec, slot_in, idx)
-    gate = linear(linear(x, shard.w_ga), shard.w_gb).view(T, Hl, K)
-    normalized = gated_rms_norm(core, gate, shard.norm_w, shard.eps)
+    if packed is None:
+        gate = linear(linear(x, shard.w_ga), shard.w_gb)
+    normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)
     return o_proj_leaves(normalized.view(T, HK), shard.w_o, shard.leaves, root_fp32=shard.world > 1)
 
 
