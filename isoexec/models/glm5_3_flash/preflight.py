@@ -32,11 +32,14 @@ from pathlib import Path
 
 from . import config as gcfg
 
-#: prebuilt labels the GLM-5.3-Flash path loads (ops/prebuilt.py::EXTENSIONS)
+#: prebuilt labels the GLM-5.3-Flash path loads (ops/prebuilt.py::EXTENSIONS), engine and trainer: the BF16 owner's
+#: grouped programs (moe_sm100), the engine's MegaMoE I/O (deepgemm_mega_ep_io) and sampler (logprobs_sm100_sampler),
+#: and the GQA package every SM100 trainer process installs (``trainer_installs.install_attention``: gqa_sm100)
 PREBUILT_LABELS = ("glm_kpool_selector", "glm_kpool_abs", "sparse_dualrail", "sparse_bwd", "kda_glm_sm100",
                    "kda_glm_rec_sm100", "kda_slot_reset_sm100", "conv_sm100", "norms_sm100", "mhc_sm100", "mm_sm100",
-                   "mmgen_sm100", "router_sm100", "logprobs_sm100", "logprobs_sm100_v2", "detreduce_sm100",
-                   "digest_sm100", "fused_sm100", "deep_gemm_C")
+                   "mmgen_sm100", "router_sm100", "logprobs_sm100", "logprobs_sm100_v2", "logprobs_sm100_sampler",
+                   "detreduce_sm100", "digest_sm100", "fused_sm100", "deep_gemm_C", "moe_sm100",
+                   "deepgemm_mega_ep_io", "gqa_sm100")
 LATENT_BYTES = {"bf16": 1024, "fp8": 528}
 INDEX_BYTES = 2 * 128 * 2 + 128 * 2 // 4          # key + gate per token, pooled key per 4 tokens
 

@@ -13,7 +13,7 @@ _HOMES = {"IsoExecConfig": ".config", "ModelSource": ".compiler.source", "ModelS
 
 # A prebuilt cache (ISOEXEC_PREBUILT_DIR) or prebuilt-only mode (ISOEXEC_PREBUILT_ONLY=1) places the DeepGEMM JIT and
 # Triton caches and installs their refusals before any of them can compile (environment only; ops/prebuilt.py); the
-# JIT seal (ISOEXEC_DG_JIT_SEAL) installs its gate in front of nvcc at the same point.
+# JIT seal (ISOEXEC_DG_JIT_SEAL) installs its gates (nvcc, Triton's cache manager) at the same point.
 import os as _os
 
 if (_os.environ.get("ISOEXEC_PREBUILT_DIR") or _os.environ.get("ISOEXEC_PREBUILT_ONLY") == "1"

@@ -9,13 +9,16 @@
                                                          layer's kernel: e.g. the tests' in-process oracle head)
         ... --kind seg_leaf [--kind ...]                 only these signature kinds (list, sweep or replay a subset)
         ... --side engine                                only one side's signatures (the engine's: what
-                                                         ``warm_engine`` launches at engine preparation)
+                                                         ``warm_engine`` launches at engine preparation; the
+                                                         trainer's: what ``warm_trainer`` launches at placement)
         ... --replay --every-m                           replay every row count, not one per class (checks them)
 
 The engine needs no sweep to serve without compiling: ``warm_engine`` launches its side's list at preparation
 (``GlmLayer.prepare_engine_execution``, before vLLM's memory profile and graph capture), compiling what the JIT cache
 lacks there. A swept store only makes that warm a load. ``ISOEXEC_DG_JIT_SEAL=load`` proves it: a DeepGEMM compile
-after the worker's ``load_model`` fails, naming the kernel (``ops/prebuilt_env.seal``).
+after the worker's ``load_model`` fails, naming the kernel (``ops/prebuilt_env.seal``). The trainer is the same:
+``warm_trainer`` launches the trainer side's list when the first layer is placed (``GlmLayer._place``), before the
+first training step, and ``ISOEXEC_DG_JIT_SEAL=train`` then refuses any DeepGEMM or Triton compile in that process.
 
 What is derived (``signatures``): every DeepGEMM JIT signature (the rows of ``ops/mm/deepgemm_sm100/jit_warm``:
 kernel kind, static shape, segment count, output dtype, inference / grad mode) and every shape-specialised Triton
@@ -48,10 +51,20 @@ checkpoint under ``projection: bf16_master``: ``_bf16_rows`` below):
                    mutable weight where pik picks its DeepGEMM leaf tree (``row_parallel_leaves``); the mHC
                    coefficients' four-launch path (above ``policy_split``'s fused bound) is a ``seg_partials``; the
                    experts run MegaMoE, which compiles its geometries at placement (nothing to sweep)
-    router         (``glm_router``, the engine's) the production ``seams.route_forward`` at EVERY row count 1..M of
-                   a step: its MegaGate launch plan (gate warps, CTA pair, waves) and the two-launch path's GEMM
-                   layout both follow the row count, and the plan is not a function of ceil(M / 16), so the grid is
-                   every M. The trainer's router is the AOT router extension (nothing to sweep).
+    router         (``glm_router``) the production ``seams.route_forward`` at EVERY row count 1..M of a step: its
+                   MegaGate launch plan (gate warps, CTA pair, waves) and the two-launch path's GEMM layout both
+                   follow the row count, and the plan is not a function of ceil(M / 16), so the grid is every M.
+                   The trainer's no-grad pass (the logprob forward) routes its home rows the same way; under
+                   autograd the router is the AOT router extension.
+    BF16 trainer   (``_bf16_trainer_rows``) what only the trainer of a BF16 checkpoint launches: the experts' and the
+                   shared expert's ``gemm`` (the owner's no-grad per-expert loop, up to every EP rank's home rows on
+                   one expert); the routed owner's training program (``glm_bf16_owner_train``: the grouped projections'
+                   Triton input-gradient and pack kernels, once per program ``owner_layout`` can choose) and its
+                   k-grouped weight gradient (``glm_bf16_wgrad``: every active-group count and wgrad bucket); the
+                   dense MLP's clamped SwiGLU and its adjoint (``triton_clamped_swiglu``); and the batch-invariant
+                   Triton GEMM that ``DGLinearFn``'s weight gradient falls back to when K = rows is not a multiple
+                   of 64 (``triton_bi_mm``: Triton specialises an integer argument only on == 1 and % 16, so three
+                   launches cover every row count).
 
 How a DeepGEMM kernel depends on M (``ops/_vendor/deep_gemm/csrc/jit_kernels``; this is what makes the sweep complete
 and not a sample). The JIT key is the generated source: the layout the heuristic picks and the compiled dims.
@@ -97,6 +110,8 @@ RECORD = "glm53_sweep.json"
 GRID = 16                                    #: the layout of a plain GEMM is a function of ceil(M / GRID)
 M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf", "seg_linear", "seg_partials")
 EVERY_M = ("glm_router",)                    #: launched at every row count (no class theory)
+#: launched by ``_launch`` here, not ``jit_warm`` rows (never recorded in ``dg-shapes.jsonl``)
+LOCAL_KINDS = ("glm_router", "glm_bf16_wgrad", "glm_bf16_owner_train")
 SIDES = ("engine", "trainer")
 B200_SMS = 148                               #: SM count the CPU derivation assumes (pik's leaf-tree choice reads it)
 _DTYPE = {True: "float32", False: "bfloat16"}
@@ -189,6 +204,67 @@ def _bf16_rows(add, geom, dep, tp: int, rows: int, inference: bool, sms: int) ->
              "single_n_tile": True, "stable_weight": False, "inference": inference}, rows)
 
 
+def _source(*relative: str) -> str:
+    """Digest of the sources that define a Triton signature's kernels (a changed kernel is a new signature)."""
+    root = Path(__file__).resolve().parents[2]
+    digest = hashlib.sha256()
+    for name in relative:
+        digest.update((root / name).read_bytes())
+    return digest.hexdigest()
+
+
+#: owner layouts the trainer warm forms: (active experts, rows per active expert); ``bank - 1`` = every routed expert
+OWNER_COUNTS = ((1, 5), (2, 16), (-1, 16), (-1, 64), (-1, 256), (-1, 512), (-1, 1024))
+
+
+def _bf16_trainer_rows(add, geom, dep, tp: int, ep: int, rows: int) -> None:
+    """What only the TRAINER of a BF16 checkpoint launches beyond ``_bf16_rows`` (``bf16.Bf16CheckpointProjections``
+    with ``auto_training``; ``bf16_training.train_moe``):
+
+    * every ``DGLinearFn`` weight gradient ``dY^T X`` has K = rows; ``mm_sm100`` serves K % 64 == 0 and the
+      batch-invariant Triton GEMM the rest (``providers.install_projection_gemm``)
+    * the dense MLP under autograd: ``clamped_rows.swiglu_parts_training`` (I / tp features)
+    * MoE, no-grad (the logprob pass): the router on the rank's home rows (``seams.route_forward``); the owner's
+      per-expert loop and the shared expert through the shared BF16 provider, one expert receiving at most every
+      EP rank's home rows
+    * MoE under autograd: the owner's grouped program (``grouped_bf16.scheduled_training_roots``), whose backward
+      runs Triton kernels per program ``owner_layout.projection_layout`` picks and DeepGEMM's k-grouped wgrad over
+      the active experts (2 .. the routed experts a rank holds) at a bucket of a fixed ladder"""
+    from isoexec.ops.mm.deepgemm_sm100 import bf16 as dg_bf16
+    from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
+
+    from . import bf16 as glm_bf16
+
+    hidden, mlps = geom.hidden, set(geom.mlp_layers)
+    home = -(-rows // tp)                                   # ``parallel.train_home``: a TP rank's share of the rows
+    add({"kind": "triton_bi_mm", "inference": False, "source": _source("ops/mm/mm_batch_invariant.py")}, 1)
+    if "dense" in mlps:
+        add({"kind": "triton_clamped_swiglu", "inter": geom.intermediate_size // tp, "inference": False,
+             "source": _source("ops/moe/shared/clamped_rows.py")}, 1)
+    if "sparse" not in mlps:
+        return
+    from isoexec.models.glm5_3_flash import seams
+    from isoexec.ops.moe.router_sm100 import ops as router_ops
+
+    inter, experts = geom.moe_intermediate_size, geom.n_routed_experts
+    expert_rows = max(rows, ep * home)                      # EP 1: the experts see all rows; EP > 1: home rows
+    for n, k in ((inter, hidden), (hidden, inter)):         # gate / up, down
+        if not glm_bf16.region_cuts_k(n, k, n, dep.target_batch) and dg_bf16.serves(n, k) and \
+                n < dg_bf16.INCUMBENT_MIN_N:
+            add({"kind": "gemm", "n": n, "k": k, "inference": False}, expert_rows)
+    add({"kind": "glm_router", "experts": experts, "hidden": hidden, "top_k": geom.num_experts_per_tok,
+         "routed_scale": seams.ROUTED_SCALE, "inference": False,
+         "source": hashlib.sha256(Path(router_ops.__file__).read_bytes()).hexdigest()}, rows if ep == 1 else home)
+    emap = contiguous_map(experts, ep)
+    bank = max(len(emap.local_experts(r)) for r in range(ep))    # the held experts and the shared one
+    add({"kind": "glm_bf16_wgrad", "groups": bank - 1, "inference": False, "shapes": [[2 * inter, hidden], [hidden, inter]]}, 1)
+    add({"kind": "glm_bf16_owner_train", "experts": bank, "routed": experts, "hidden": hidden, "inter": inter,
+         "top_k": geom.num_experts_per_tok, "target_batch": int(dep.target_batch), "inference": False,
+         "d_max": int(gcfg.kernel_lane_declaration(dep)["d_max"]),
+         "source": _source("ops/moe/moe_sm100/grouped_dgrad.py", "ops/moe/moe_sm100/grouped_grad_pack.py",
+                           "ops/moe/moe_sm100/owner_layout.py")}, 1)
+
+
 def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, sides=SIDES, engine_rows: int | None = None,
                sms: int = B200_SMS) -> dict:
     """``{signature json: largest M}`` of everything the hosted layers launch under ``dep`` on ``sides`` (both by
@@ -242,6 +318,8 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, sides=SIDES, eng
 
         if bf16_layers:
             _bf16_rows(add, geom, dep, tp, rows, inference, sms)
+            if side == "trainer":
+                _bf16_trainer_rows(add, geom, dep, tp, ep, rows)
         if gcfg.LAYER_SPARSE in kinds and not bf16_layers:
             proj("self_attn.q_a_proj", geom.q_lora_rank, hidden)
             proj("self_attn.kv_a_proj_with_mqa", geom.kv_lora_rank, hidden)
@@ -376,6 +454,64 @@ def missing(root: Path, need: dict) -> list:
     return [(key, m, entries.get(key)) for key, m in sorted(need.items()) if entries.get(key, 0) < m]
 
 
+def owner_programs(row: dict, geometry, sms: int) -> list:
+    """``[(program, counts)]``: one owner distribution (rows per bank expert, the shared expert last and empty) for
+    every distinct program ``grouped_bf16.scheduled_training_roots`` picks among ``OWNER_COUNTS``: ``(False,)`` the
+    per-expert path, else ``(True, (dx, dx_tma) per projection)`` (``owner_layout.projection_layout``)."""
+    from isoexec.ops.moe.moe_sm100.owner_layout import projection_layout
+
+    bank = row["experts"]
+    out, seen = [], set()
+    for active, per in OWNER_COUNTS:
+        active = bank - 1 if active < 0 else min(active, bank - 1)
+        counts = tuple([per] * active + [0] * (bank - active))
+        layouts = [projection_layout(counts, k, n * (2 if paired else 1), 2 if paired else 1, sms)
+                   for n, k, paired, _ in geometry]
+        key = (True, *((l.dx, l.dx_tma) for l in layouts)) if all(l.grouped for l in layouts) else (False,)
+        if key not in seen:
+            seen.add(key)
+            out.append((key, counts))
+    return out
+
+
+def _owner_train(row: dict, device) -> None:
+    """The routed owner of the BF16 trainer (``bf16_training.train_moe``'s ``_owned_roots`` on its owner view) under
+    autograd, then its backward, on zero weights of the rank's bank, once per program ``owner_programs`` finds."""
+    import torch
+
+    from isoexec.schema import Axis, Placement
+
+    from . import grouped_bf16
+    from .bf16 import Bf16CheckpointProjections
+    from .bf16_training import owner_view
+    from .seams import MlpWeights, MoeWeights, ProjWeight
+
+    bank, hidden, inter, routed = row["experts"], row["hidden"], row["inter"], row["routed"]
+    one = Axis(1, 0)
+    binding = Bf16CheckpointProjections(Placement(one, one, one, one, one, one, "trainer", row["d_max"], "fp32"),
+                                        row["d_max"], row["target_batch"])
+
+    def weight(n, k, name):
+        return ProjWeight(torch.zeros((n, k), dtype=torch.bfloat16, device=device, requires_grad=True), name=name)
+
+    tags = [f"warm.mlp.experts.{i}" for i in range(bank - 1)] + ["warm.mlp.shared_experts"]
+    experts = [MlpWeights(weight(inter, hidden, f"{t}.gate_proj"), weight(inter, hidden, f"{t}.up_proj"),
+                          weight(hidden, inter, f"{t}.down_proj")) for t in tags]
+    w = MoeWeights(torch.zeros((routed, hidden), dtype=torch.bfloat16, device=device),
+                   torch.zeros(routed, dtype=torch.float32, device=device), experts, row["top_k"],
+                   ids=(*range(bank - 1), routed))
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    local = owner_view(w, w.experts)
+    with torch.enable_grad():
+        for _, counts in owner_programs(row, grouped_bf16._geometry(w, row["target_batch"]), sms):
+            lids = torch.repeat_interleave(torch.arange(bank, device=device),
+                                           torch.tensor(counts, device=device)).to(torch.int32)
+            rows = torch.zeros((lids.numel(), hidden), dtype=torch.bfloat16, device=device, requires_grad=True)
+            roots = binding._owned_roots(rows, lids, local)
+            roots.backward(torch.zeros_like(roots))
+            torch.cuda.synchronize(device)
+
+
 def _launch(row: dict, m: int, pool: dict, device) -> None:
     import torch
 
@@ -453,6 +589,44 @@ def _launch(row: dict, m: int, pool: dict, device) -> None:
 
         moe.swiglu(torch.zeros((4, 2 * row["inter"]), dtype=torch.float32, device=device))
         return
+    if row["kind"] == "triton_bi_mm":
+        from isoexec.ops.mm import mm_batch_invariant as bi
+
+        stock = getattr(bi, "_isoexec_stock_matmul_persistent", bi.matmul_persistent)
+        for rows in (1, 17, 32):            # Triton specialises an integer only on == 1 and % 16: every class
+            dy, x = (torch.zeros((rows, n), dtype=torch.bfloat16, device=device) for n in (128, 256))
+            stock(dy.t(), x)                                                    # dW = dY^T X (K = rows)
+            stock(dy, torch.zeros((128, 256), dtype=torch.bfloat16, device=device))   # dX = dY W (M = rows)
+        return
+    if row["kind"] == "triton_clamped_swiglu":
+        from isoexec.ops.moe.shared.clamped_rows import swiglu_parts_training
+
+        with torch.enable_grad():
+            gate, up = (torch.zeros((4, row["inter"]), dtype=torch.bfloat16, device=device, requires_grad=True)
+                        for _ in range(2))
+            h = swiglu_parts_training(gate, up)
+            h.backward(torch.zeros_like(h))
+        return
+    if row["kind"] == "glm_bf16_wgrad":
+        # ``moe_sm100.grouped_wgrad``: [G, M, N] BF16 over the active experts' psum layout; the configuration is a
+        # function of G and of the bucket only (``glm_bf16_wgrad_bucket``), so every (G, bucket) is launched
+        from isoexec.ops._vendor.deep_gemm import load
+
+        dg = load()
+        for groups in range(2, row["groups"] + 1):
+            layout = torch.full((groups,), 128, dtype=torch.int32, device=device)
+            layout[0] = 5                                       # psum ends: five rows in group 0, the rest empty
+            for rows_m, rows_n in row["shapes"]:
+                out = torch.empty((groups, rows_m, rows_n), dtype=torch.bfloat16, device=device)
+                a = torch.zeros((128, rows_m), dtype=torch.bfloat16, device=device)
+                b = torch.zeros((128, rows_n), dtype=torch.bfloat16, device=device)
+                for bucket in dg.glm_bf16_wgrad_buckets():
+                    dg.glm_bf16_grouped_wgrad(a, b, out, layout, bucket)
+                del out
+        return
+    if row["kind"] == "glm_bf16_owner_train":
+        _owner_train(row, device)
+        return
     from isoexec.ops.mm.deepgemm_sm100 import jit_warm
 
     jit_warm._call(row, m, pool, device)
@@ -471,7 +645,7 @@ def _run(row: dict, launches: list, device, *, note: bool = False) -> None:
     mode = torch.inference_mode() if row.get("inference") else contextlib.nullcontext()
     pool: dict = {}
     with mode, torch.no_grad():
-        if note and not row["kind"].startswith("triton_") and row["kind"] not in EVERY_M:
+        if note and not row["kind"].startswith("triton_") and row["kind"] not in LOCAL_KINDS:
             jit_warm.note(row["kind"], **{k: v for k, v in row.items() if k not in ("kind", "inference")})
         for rows in launches:
             _launch(row, rows, pool, device)
@@ -481,8 +655,9 @@ def _run(row: dict, launches: list, device, *, note: bool = False) -> None:
     torch.cuda.empty_cache()
 
 
-#: ``ISOEXEC_GLM53_WARM=0``: the engine skips ``warm_engine`` at preparation (each kernel then compiles, or loads from
-#: the JIT cache, at its first use: on the serving path for a row class the warm-up and capture never form).
+#: ``ISOEXEC_GLM53_WARM=0``: the engine skips ``warm_engine`` at preparation and the trainer ``warm_trainer`` at
+#: placement (each kernel then compiles, or loads from the JIT cache, at its first use: on the serving path for a row
+#: class the warm-up and capture never form; in a training step for the trainer).
 WARM_ENV = "ISOEXEC_GLM53_WARM"
 _WARMED: set = set()
 
@@ -496,6 +671,28 @@ def warm_engine(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, rows: int, log=
     the production entry points in inference mode, writing only their own outputs, so no later step's numerics or
     memory budget changes. Once per process and list. Returns ``{"signatures", "launches", "seconds"}`` (None:
     nothing launched: off, no GPU, or already warm)."""
+    done = _warm("engine", geom, dep, rows, log)
+    if done is not None:
+        log(f"[glm53-warm] {dep.name}: engine tp {dep.engine.tp} / ep {dep.engine.ep}, rows <= {rows}: "
+            f"{done['signatures']} kernel signatures, {done['launches']} launches in {done['seconds']} s", flush=True)
+    return done
+
+
+def warm_trainer(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, log=print) -> dict | None:
+    """At trainer placement (``GlmLayer._place``, before the first training step): ``warm_engine``'s launch of
+    every row class, for the TRAINER side of ``dep`` (``signatures(sides=("trainer",))``, ``trainer_max_tokens`` rows
+    per microbatch): the no-grad logprob pass's and the training pass's DeepGEMM and Triton kernels compile (or load
+    from the JIT caches) here, not in step 1. Rank-local, zero operands freed after each signature; once per
+    process and list. The weights it differentiates are its own temporaries, so no parameter gradient is touched."""
+    done = _warm("trainer", geom, dep, None, log)
+    if done is not None:
+        log(f"[glm53-warm] {dep.name}: trainer tp {dep.trainer.tp} / ep {dep.trainer.ep}, rows <= "
+            f"{dep.trainer_max_tokens}: {done['signatures']} kernel signatures, {done['launches']} launches in "
+            f"{done['seconds']} s", flush=True)
+    return done
+
+
+def _warm(side: str, geom, dep, rows, log) -> dict | None:
     import torch
 
     if os.environ.get(WARM_ENV, "1") == "0" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
@@ -503,11 +700,11 @@ def warm_engine(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, rows: int, log=
     from isoexec.core import load_timers
 
     device = torch.device("cuda", torch.cuda.current_device())
-    key = (str(device), repr(geom), repr(dep), int(rows))
+    key = (side, str(device), repr(geom), repr(dep), rows)
     if key in _WARMED:
         return None
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    need = signatures(geom, dep, sides=("engine",), engine_rows=rows, sms=sms)
+    need = signatures(geom, dep, sides=(side,), engine_rows=rows, sms=sms)
     t0, launches = time.time(), 0
     with load_timers.phase("dg_jit.warm"):
         for sig, m in sorted(need.items()):
@@ -516,10 +713,7 @@ def warm_engine(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, rows: int, log=
             _run(row, points, device)
             launches += len(points)
     _WARMED.add(key)
-    done = {"signatures": len(need), "launches": launches, "seconds": round(time.time() - t0, 1)}
-    log(f"[glm53-warm] {dep.name}: engine tp {dep.engine.tp} / ep {dep.engine.ep}, rows <= {rows}: {done['signatures']} "
-        f"kernel signatures, {launches} launches in {done['seconds']} s", flush=True)
-    return done
+    return {"signatures": len(need), "launches": launches, "seconds": round(time.time() - t0, 1)}
 
 
 def sweep(root: Path, need: dict, *, record: bool = True, every: bool = False, log=print) -> dict:

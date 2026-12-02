@@ -29,6 +29,6 @@
   "piecewise_graphs": true,
   "max_num_batched_tokens": 4096,
   "max_num_seqs": 128,
-  "trainer_max_tokens": 1536,
+  "trainer_max_tokens": 1728,
   "rendezvous_timeout_s": 300
 }

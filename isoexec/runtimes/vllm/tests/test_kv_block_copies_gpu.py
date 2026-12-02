@@ -1,4 +1,4 @@
-"""Prefix-cache copy-on-write block copies: the stock vLLM bytes without a gathered temporary."""
+"""Prefix-cache copy-on-write block copies: vLLM's own copy over chunks of pairs, with a bounded temporary."""
 
 from __future__ import annotations
 
@@ -34,10 +34,10 @@ def _layer_outer_views(num_blocks, page, device):
 
 
 @pytest.mark.parametrize("layout", ["arena", "layer_outer"])
-def test_in_place_copies_are_the_stock_bytes(layout):
+def test_chunked_copies_are_the_stock_bytes(layout):
     from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace as stock
 
-    from isoexec.runtimes.vllm.kv_block_copies import copy_kv_cache_blocks_inplace
+    from isoexec.runtimes.vllm.kv_block_copies import block_stride, copy_kv_cache_blocks_inplace
 
     num_blocks = 97
     build = (lambda: _arena_views(num_blocks, 3 * 2**16 + 768, "cuda")) if layout == "arena" else (
@@ -49,7 +49,8 @@ def test_in_place_copies_are_the_stock_bytes(layout):
     assert torch.equal(reference, candidate)
     pairs = _pairs(num_blocks, 60, 7)
     stock(ref_views, num_blocks, pairs)
-    copy_kv_cache_blocks_inplace(cand_views, num_blocks, pairs, fallback=stock)
+    # seven pairs a chunk: nine chunks, the last one short
+    copy_kv_cache_blocks_inplace(cand_views, num_blocks, pairs, chunk_bytes=7 * block_stride(cand_views, num_blocks))
     torch.cuda.synchronize()
     assert torch.equal(reference, candidate)
 
@@ -67,52 +68,24 @@ def test_chained_copies_keep_read_all_then_write():
                   candidate[:, 4096:8192 - 512]]
     pairs = [(1, 2), (2, 3), (5, 6)]          # block 2 is read and written in one step
     stock(ref_views, num_blocks, pairs)
-    copy_kv_cache_blocks_inplace(cand_views, num_blocks, pairs, fallback=stock)
+    copy_kv_cache_blocks_inplace(cand_views, num_blocks, pairs, chunk_bytes=8192)   # one pair a chunk if it chunked
     assert torch.equal(reference, candidate)
 
 
-def test_copies_allocate_no_gathered_blocks():
-    from isoexec.runtimes.vllm.kv_block_copies import copy_kv_cache_blocks_inplace
+def test_chunks_bound_the_gathered_temporary():
+    from isoexec.runtimes.vllm.kv_block_copies import CHUNK_BYTES, copy_kv_cache_blocks_inplace
 
-    num_blocks, stride = 257, 3 * 2**20          # a 3 MiB block of the TP4 KDA arena
+    num_blocks, stride = 449, 3 * 2**20          # a 3 MiB block of the TP4 KDA arena
     arena = torch.zeros(num_blocks, stride, dtype=torch.uint8, device="cuda")
     arena[1:65] = torch.arange(64, device="cuda", dtype=torch.uint8)[:, None] + 1
-    pairs = [(1 + i % 64, 65 + i) for i in range(192)]
-    copy_kv_cache_blocks_inplace([arena[:, : stride // 2], arena[:, stride // 2:]], num_blocks, pairs)
+    pairs = [(1 + i % 64, 65 + i) for i in range(384)]          # 1.125 GiB if gathered at once
+    views = [arena[:, : stride // 2], arena[:, stride // 2:]]
+    copy_kv_cache_blocks_inplace(views, num_blocks, pairs)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
-    copy_kv_cache_blocks_inplace([arena[:, : stride // 2], arena[:, stride // 2:]], num_blocks, pairs)
+    copy_kv_cache_blocks_inplace(views, num_blocks, pairs)
     torch.cuda.synchronize()
-    assert torch.cuda.max_memory_allocated() - before < 2**20          # the pair list, not 192 x 3 MiB
-    for i in range(192):
+    assert torch.cuda.max_memory_allocated() - before <= CHUNK_BYTES + 2**20
+    for i in range(384):
         assert bool((arena[65 + i] == 1 + i % 64).all())
-
-
-def test_warm_up_compiles_the_copy_of_these_views():
-    """After the worker warm-up on the null block, a serving step's copy compiles nothing, and block 0 keeps its
-    bytes."""
-    from triton import knobs
-
-    from isoexec.runtimes.vllm.kv_block_copies import copy_kv_cache_blocks_inplace, warm_up
-
-    num_blocks, stride = 33, 4097                    # an odd block stride: a specialization no other test compiles
-    arena = torch.randint(0, 256, (num_blocks, stride), dtype=torch.uint8, device="cuda")
-    views = [arena[:, :1000], arena[:, 1000:]]
-    null_block = arena[0].clone()
-    compiled = []
-    previous = knobs.runtime.jit_post_compile_hook
-    knobs.runtime.jit_post_compile_hook = lambda **kw: compiled.append(getattr(kw.get("fn"), "name", "?"))
-    try:
-        warm_up(views, num_blocks)
-        torch.cuda.synchronize()
-        warmed = list(compiled)
-        expected = arena.clone()
-        expected[[2, 4]] = expected[[1, 3]]
-        copy_kv_cache_blocks_inplace(views, num_blocks, [(1, 2), (3, 4)])
-        torch.cuda.synchronize()
-    finally:
-        knobs.runtime.jit_post_compile_hook = previous
-    assert any("copy_block_rows" in name for name in warmed)
-    assert compiled == warmed                        # the serving step reused the warm-up's kernel
-    assert torch.equal(arena[0], null_block) and torch.equal(arena, expected)

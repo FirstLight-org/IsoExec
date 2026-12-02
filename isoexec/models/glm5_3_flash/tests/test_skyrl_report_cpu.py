@@ -203,7 +203,18 @@ def recorded(comparison):
         (run / "events/engines.jsonl").write_text("".join(
             json.dumps(dict(time_ns=10**6 + rank, event="loaded_model", rank=rank % 8, **model)) + "\n"
             for rank in range(32)))
+        if iso:
+            write_receipts(run, ["per_step"] * 32)
     return report, root
+
+
+def write_receipts(run, modes):
+    """Each trainer rank's EP gradient-sum receipt (isoexec.ops.collectives.ep_step_sum.report)."""
+    (run / "receipts").mkdir(exist_ok=True)
+    for rank, mode in enumerate(modes):
+        (run / "receipts" / f"trainer-ep-grad-sum-rank{rank:05d}.json").write_text(json.dumps(dict(
+            ep_grad_sum=mode, reason="r", parameters=86, elements=1000, sums_per_step=43, rank=rank,
+            ISOEXEC_EP_GRAD_SUM_PER_STEP=None, ISOEXEC_EP_GRAD_SUM_REQUIRE="per_step")))
 
 
 def test_recorded_launch_reports_the_normalized_paper_table(recorded, tmp_path):
@@ -222,7 +233,9 @@ def test_recorded_launch_reports_the_normalized_paper_table(recorded, tmp_path):
     report.write_tables(got, tmp_path / "t.csv", tmp_path / "t.md")
     assert (tmp_path / "t.csv").read_text().splitlines()[0].startswith("arm,step,step_s,step_without_logprob_forward_s")
     table = (tmp_path / "t.md").read_text().splitlines()
-    assert len(table) == 2 + 10 + 3 and "| IsoExec / native |" in table[-1]
+    # header, ten step rows, three summary rows, a blank line and the EP gradient-sum line
+    assert len(table) == 2 + 10 + 3 + 2 and "| IsoExec / native |" in table[-3]
+    assert table[-1].startswith("EP gradient sum of the router and shared experts: native megatron_ddp")
 
 
 def _events(root, arm):
@@ -360,3 +373,28 @@ def test_cold_start_records_show_what_the_isoexec_processes_compiled(recorded):
         "engine": dict(processes=2, compiles={}),
         "trainer": dict(processes=1, compiles={"ext.build": dict(count=1, seconds=77.0)})}
     assert got["native"]["cold_start_compiles"] is None and got["accepted"]
+
+
+def test_each_arm_reports_its_ep_gradient_sum(recorded, tmp_path):
+    report, root = recorded
+    got = report.compare(root, "bf16")
+    assert got["accepted"]
+    assert got["isoexec"]["ep_gradient_sum"]["mode"] == "per_step" and got["isoexec"]["ep_gradient_sum"]["ranks"] == 32
+    assert got["native"]["ep_gradient_sum"] == dict(mode="megatron_ddp", ranks=0)
+    report.write_tables(got, markdown_path=tmp_path / "t.md")
+    assert ("native megatron_ddp (0 rank receipts); isoexec per_step (32 rank receipts)"
+            in (tmp_path / "t.md").read_text())
+
+
+@pytest.mark.parametrize("arm,modes", [("isoexec", ["per_step"] * 31 + ["per_microbatch"]),
+                                       ("isoexec", ["per_step"] * 31), ("isoexec", []),
+                                       ("native", ["per_step"] * 32)])
+def test_a_trainer_without_the_per_step_ep_sum_fails(recorded, arm, modes):
+    import shutil
+
+    report, root = recorded
+    shutil.rmtree(root / arm / "receipts", ignore_errors=True)
+    if modes:
+        write_receipts(root / arm, modes)
+    got = report.compare(root, "bf16")
+    assert not got["valid_measurement"] and not got[arm]["complete_five_steps"]

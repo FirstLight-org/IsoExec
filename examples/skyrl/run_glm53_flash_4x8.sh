@@ -70,6 +70,13 @@ else
       echo "the BF16 recipe runs ISOEXEC_GLM53_EP_OVERLAP=replicated_direct, not $ISOEXEC_GLM53_EP_OVERLAP" >&2; exit 2
     fi
     export ISOEXEC_GLM53_EP_OVERLAP=replicated_direct
+    # The BF16 trainer sums the router / shared-expert gradients over EP once per optimizer step; the trainer
+    # refuses to build in any other mode (ep_step_sum.require) and receipts the mode it resolved in $run/receipts.
+    if [[ ${ISOEXEC_EP_GRAD_SUM_PER_STEP:-1} == 0 ]]; then
+      echo "ISOEXEC_EP_GRAD_SUM_PER_STEP=0 is a debug knob; the BF16 4x8 comparison requires the per-step EP sum" >&2
+      exit 2
+    fi
+    export ISOEXEC_EP_GRAD_SUM_REQUIRE=per_step ISOEXEC_RUN_RECEIPTS="$run/receipts"
     if [[ $recipe == bf16 ]] && ((! validating)); then
       : "${ISOEXEC_PREBUILT_DIR:?the swept and replayed prebuilt kernel store (see the runbook)}"
     fi

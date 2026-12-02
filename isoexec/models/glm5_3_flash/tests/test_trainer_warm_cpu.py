@@ -1,0 +1,162 @@
+"""The trainer's kernel warm (``prebuilt_sweep.warm_trainer``) launches the TRAINER side's derived list when the first
+layer is placed, so the list must name every DeepGEMM and Triton JIT kernel a BF16 checkpoint's trainer runs at the
+four-node placement (TP4 / EP32): the no-grad logprob pass (router on the home rows, the owner's per-expert loop) and
+the training pass (the owner's grouped program and its backward, the dense SwiGLU adjoint, ``DGLinearFn``'s weight
+gradient). ``ISOEXEC_DG_JIT_SEAL=train`` is the runtime check that nothing else compiles (DeepGEMM and Triton)."""
+import json
+from pathlib import Path
+
+import pytest
+
+from isoexec.models.glm5_3_flash import config as gcfg
+from isoexec.models.glm5_3_flash import prebuilt_sweep as ps
+from isoexec.ops import prebuilt_env
+
+FIXTURES = Path(__file__).parent / "fixtures"
+DEPLOY = Path(gcfg.__file__).parent / "deploy"
+
+
+def _bf16_geometry():
+    config = json.loads((FIXTURES / "config.json").read_text())
+    config.pop("quantization_config")                      # the BF16 checkpoint's config.json
+    return gcfg.geometry(config)
+
+
+def _trainer(name):
+    out = {}
+    for key, m in ps.signatures(_bf16_geometry(), gcfg.Deployment.load(DEPLOY / f"{name}.json"),
+                                sides=("trainer",)).items():
+        row = json.loads(key)
+        row.pop("source", None)
+        out[json.dumps(row, sort_keys=True)] = m
+    return out
+
+
+def _row(**kw):
+    return json.dumps(dict(**kw), sort_keys=True)
+
+
+def test_four_node_trainer_list_is_the_bf16_trainers_kernels():
+    grad = dict(inference=False)
+    assert _trainer("node4x8_gsm8k_bf16") == {
+        # the projections both sides form, at 1728 rows per microbatch (the 1536-token budget, and 64 packed
+        # sequences each padded to a multiple of TP 4)
+        _row(kind="gemm", n=4096, k=1536, **grad): 1728, _row(kind="gemm", n=3072, k=4096, **grad): 1728,
+        _row(kind="seg_leaf", n=4096, k=4096, leaves=2, out_dtype="float32", mutable_weight=True, **grad): 1728,
+        _row(kind="seg_leaf", n=4096, k=3072, leaves=2, out_dtype="float32", mutable_weight=True, **grad): 1728,
+        _row(kind="seg_leaf", n=4096, k=2048, leaves=2, out_dtype="float32", **grad): 1728,
+        _row(kind="seg_partials", n=24, k=16384, segments=4, noswap=True, single_n_tile=True, stable_weight=False,
+             **grad): 1728,
+        # the trainer's own: the experts' down projection on up to 32 home spans of 432 rows, the router on one
+        _row(kind="gemm", n=4096, k=2048, **grad): 13824,
+        _row(kind="glm_router", experts=288, hidden=4096, top_k=8, routed_scale=2.5, **grad): 432,
+        _row(kind="glm_bf16_wgrad", groups=9, shapes=[[4096, 4096], [4096, 2048]], **grad): 1,
+        _row(kind="glm_bf16_owner_train", experts=10, routed=288, hidden=4096, inter=2048, top_k=8,
+             target_batch=128, d_max=8, **grad): 1,
+        _row(kind="triton_clamped_swiglu", inter=3072, **grad): 1,
+        _row(kind="triton_bi_mm", **grad): 1,
+    }
+
+
+def test_the_trainer_side_is_the_grad_mode_half_of_the_full_list():
+    geom, dep = _bf16_geometry(), gcfg.Deployment.load(DEPLOY / "node4x8_gsm8k_bf16.json")
+    full = ps.signatures(geom, dep)
+    trainer = ps.signatures(geom, dep, sides=("trainer",))
+    assert trainer and not any(json.loads(key)["inference"] for key in trainer)
+    assert {k: m for k, m in full.items() if not json.loads(k)["inference"]} == trainer
+
+
+def test_the_owner_warm_reaches_every_owner_program():
+    """``projection_layout`` picks the per-expert path, or the grouped program with or without the grouped dgrad of
+    the down projection and the TMA dgrad of gate|up: the warm's distributions realise each of them once."""
+    row = {"experts": 10}
+    geometry = [(2048, 4096, True, 2), (4096, 2048, False, 1)]         # grouped_bf16._geometry at TP4 / EP32
+    programs = ps.owner_programs(row, geometry, ps.B200_SMS)
+    assert [key for key, _ in programs] == [
+        (False,), (True, (True, False), (True, False)), (True, (True, False), (False, False)),
+        (True, (True, True), (False, False))]
+    for _, counts in programs:
+        assert len(counts) == 10 and counts[-1] == 0                   # the shared expert is never an owner row
+
+
+def test_new_trainer_kinds_are_not_recorded_as_jit_warm_rows():
+    for kind in ("glm_bf16_wgrad", "glm_bf16_owner_train", "glm_router"):
+        assert kind in ps.LOCAL_KINDS
+
+
+def test_warm_trainer_is_off_without_a_gpu_or_by_flag(monkeypatch):
+    import torch
+
+    geom, dep = _bf16_geometry(), gcfg.Deployment.load(DEPLOY / "node4x8_gsm8k_bf16.json")
+    monkeypatch.setenv(ps.WARM_ENV, "0")
+    assert ps.warm_trainer(geom, dep) is None
+    monkeypatch.delenv(ps.WARM_ENV)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert ps.warm_trainer(geom, dep) is None
+
+
+def _clean(monkeypatch):
+    for name in (prebuilt_env.SEALED, prebuilt_env.ENV_ONLY, prebuilt_env.ENV_DIR, "TRITON_CACHE_MANAGER"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_train_is_a_seal_point_and_points_combine(monkeypatch, tmp_path):
+    _clean(monkeypatch)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ISOEXEC_DG_JIT_NVCC_COMPILER", "/bin/true")
+    monkeypatch.setenv(prebuilt_env.ENV_SEAL, "load,train")
+    prebuilt_env.activate()
+    assert prebuilt_env.seal_points() == ("load", "train")
+    assert not prebuilt_env.seal("serve")
+    assert prebuilt_env.seal("train") and not prebuilt_env.seal("load")       # one process passes one point
+    monkeypatch.setenv(prebuilt_env.ENV_SEAL, "load,later")
+    with pytest.raises(ValueError, match="ISOEXEC_DG_JIT_SEAL"):
+        prebuilt_env.activate()
+
+
+def test_the_seal_refuses_a_triton_compile_after_its_point(monkeypatch, tmp_path):
+    pytest.importorskip("triton")
+    from isoexec.ops import prebuilt
+
+    _clean(monkeypatch)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    monkeypatch.setenv("ISOEXEC_DG_JIT_NVCC_COMPILER", "/bin/true")
+    monkeypatch.setenv(prebuilt_env.ENV_SEAL, "train")
+    prebuilt_env.activate()
+    assert __import__("os").environ["TRITON_CACHE_MANAGER"] == "isoexec.ops.prebuilt:TritonSealed"
+    manager = prebuilt.TritonSealed("KEYA")
+    assert manager.get_group("_kernel.json") is None                  # before the seal: a miss compiles
+    manager.put(b"{}", "_kernel.json")
+    assert prebuilt_env.seal("train")
+    assert prebuilt.TritonSealed("KEYA").get_file("_kernel.json")      # a cached kernel still loads
+    with pytest.raises(prebuilt.JitSealed, match="ISOEXEC_DG_JIT_SEALED triton kernel _other"):
+        prebuilt.TritonSealed("KEYB").get_group("_other.json")
+
+
+def test_the_seal_refuses_a_torch_extension_build_after_its_point(monkeypatch, tmp_path):
+    from isoexec.ops import prebuilt
+
+    _clean(monkeypatch)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ISOEXEC_DG_JIT_NVCC_COMPILER", "/bin/true")
+    monkeypatch.setenv(prebuilt_env.ENV_DIR, str(tmp_path / "store"))
+    monkeypatch.setenv(prebuilt_env.ENV_SEAL, "train")
+    prebuilt_env.activate()
+    assert prebuilt_env.seal("train")
+    source = tmp_path / "csrc" / "probe.cpp"
+    source.parent.mkdir()
+    source.write_text("int probe() { return 1; }\n")
+    with pytest.raises(prebuilt.JitSealed, match="ISOEXEC_DG_JIT_SEALED torch extension isoexec_probe_ext"):
+        prebuilt.load_extension(name="isoexec_probe_ext", sources=[str(source)], with_cuda=False)
+
+
+def test_the_glm_store_labels_include_every_extension_either_side_loads():
+    """The prebuilt store a GLM-5.3 run builds (``prebuilt build --only <PREBUILT_LABELS>``) must hold the trainer's
+    GQA package (installed by every SM100 trainer process) and the BF16 MoE / MegaMoE / sampler extensions: a GRPO
+    smoke on a store without gqa_sm100 built it inside the trainer's install (77 s)."""
+    from isoexec.models.glm5_3_flash.preflight import PREBUILT_LABELS
+    from isoexec.ops.prebuilt import EXTENSIONS
+
+    assert {"gqa_sm100", "moe_sm100", "deepgemm_mega_ep_io", "logprobs_sm100_sampler"} <= set(PREBUILT_LABELS)
+    assert set(PREBUILT_LABELS) <= {label for label, *_ in EXTENSIONS}

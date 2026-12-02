@@ -339,15 +339,23 @@ class MoeHolder(Holder):
             del self.experts._modules[key]
         return len(gone)
 
-    def mark_ep_summed(self) -> None:
-        """EP > 1 on the trainer: ``ep.ep_moe_train`` already sums the router's and the shared expert's gradients
-        over the EP group in rank order (every rank the same bits), so Megatron must not reduce them over the ranks
-        of that group again: they are reduced as expert tensors (``allreduce = False``: over the expert
-        data-parallel group, the replicas of the EP group). They stay whole on every EP rank (``ep_replicated``: the
-        weight stream sends them as they are, not as EP-held experts)."""
-        for p in (*self.gate.parameters(), *self.shared_experts.parameters()):
+    def mark_ep_summed(self, group=None, *, per_step: bool = False) -> None:
+        """EP > 1 on the trainer: the router's and the shared expert's gradients are summed over the EP group in rank
+        order (every rank the same bits) -- once per step by the trainer's finalizer (``ep_step_sum``, over
+        ``group``) or, where it does not run, in every microbatch's backward (``bf16_training._Home``) -- so
+        Megatron must not reduce them over the ranks of that group again: they are reduced as expert tensors
+        (``allreduce = False``: over the expert data-parallel group, the replicas of the EP group). They stay whole
+        on every EP rank (``ep_replicated``: the weight stream sends them as they are, not as EP-held experts).
+        ``per_step``: register them for the finalizer's sum -- only for a binding whose backward honours the
+        deferral (``bf16_training._Home``); the FP8 lane's ``ep_moe_train`` sums them in every backward."""
+        from isoexec.ops.collectives import ep_step_sum
+
+        params = (*self.gate.parameters(), *self.shared_experts.parameters())
+        for p in params:
             p.allreduce = False
             p.ep_replicated = True
+        if per_step:
+            ep_step_sum.register(params, group)
 
     def weights(self, prefix: str):
         from .seams import MoeWeights
@@ -544,12 +552,25 @@ class GlmLayer(_Member, Component):
             for name, tensor in self.weights().trainable().items():
                 tensor.requires_grad_(not (frozen and name.startswith("mlp.experts.")))
             if placement.ep.size > 1 and not self.is_dense:
-                self.mlp.mark_ep_summed()
+                from . import prebuilt_sweep
+
+                self.mlp.mark_ep_summed(placement.ep.group,
+                                        per_step=prebuilt_sweep.bf16_checkpoint(self.geom, self.deployment))
             if self.deployment.projection == "fp8_checkpoint":
                 # the weight stream carries the operands; an engine holds no FP8 master, so none is streamed
                 # (``sync/weight_source``: a role its holder names in ``trainer_only_roles`` is not streamed)
                 for _, proj in self.fp8_projections():
                     proj.trainer_only_roles = ("weight",)
+            # The first layer placed in the process launches every row class of the trainer's derived DeepGEMM and
+            # Triton kernels once (rank-local), so none compiles in a training step; ``ISOEXEC_DG_JIT_SEAL=train``
+            # then refuses any later compile, naming the kernel.
+            from isoexec.ops import prebuilt_env
+
+            from . import prebuilt_sweep
+
+            trainer = replace(self.deployment.trainer, tp=placement.tp.size, ep=placement.ep.size)
+            prebuilt_sweep.warm_trainer(self.geom, replace(self.deployment, trainer=trainer))
+            prebuilt_env.seal("train")
         self._body = None
 
     def transports(self):

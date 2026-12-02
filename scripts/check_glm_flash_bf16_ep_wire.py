@@ -102,10 +102,15 @@ def run(rank, world, filename, output, native_dispatcher):
             ("forward", "all_to_all_counts", "torch.int64"),
             ("forward", "all_to_all_payload", "torch.bfloat16"),
             ("forward", "all_to_all_payload", "torch.int64"),
-            ("forward", "all_to_all_payload", "torch.float32"),
-            ("backward", "all_to_all_payload", "torch.float32"),
-            ("backward", "all_to_all_payload", "torch.float32"),
-            *(("backward", "ordered_sum", "torch.float32") for _ in range(4)),
+            # the owner's BF16 roots home; the BF16 slot gradients out and the BF16 rows' gradients back: every
+            # payload a BF16 tensor autograd holds, widened only after receipt
+            ("forward", "all_to_all_payload", "torch.bfloat16"),
+            ("backward", "all_to_all_payload", "torch.bfloat16"),
+            ("backward", "all_to_all_payload", "torch.bfloat16"),
+            # per-microbatch EP sums (no Megatron main_grad here): the router's FP32 accumulator, then the three
+            # shared projections' BF16 partials (FP32 additions at the owners, one rounding)
+            ("backward", "ordered_sum", "torch.float32"),
+            *(("backward", "ordered_sum", "torch.bfloat16") for _ in range(3)),
         ]
         assert payloads == expected, payloads
         assert x.grad.dtype == torch.bfloat16

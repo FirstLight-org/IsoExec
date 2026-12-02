@@ -285,6 +285,20 @@ def cold_start_compiles(folder):
     return sides
 
 
+def ep_gradient_sum(path, iso):
+    """The trainer's EP gradient-sum mode, from the receipt each IsoExec trainer rank writes (ISOEXEC_RUN_RECEIPTS).
+    Stock Megatron writes none; the native arm reduces those gradients with its data-parallel reduction."""
+    files = sorted((path / "receipts").glob("trainer-ep-grad-sum-rank*.json"))
+    if not files:
+        return dict(mode=None if iso else "megatron_ddp", ranks=0)
+    receipts = [json.loads(f.read_text()) for f in files]
+    modes = sorted({str(r.get("ep_grad_sum")) for r in receipts})
+    return dict(mode=modes[0] if len(modes) == 1 else "mixed", ranks=len(receipts), modes=modes,
+                reasons=sorted({str(r.get("reason")) for r in receipts}),
+                sums_per_step=sorted({r.get("sums_per_step") for r in receipts}, key=str),
+                elements=sorted({r.get("elements") for r in receipts}, key=str))
+
+
 def read_arm(path, iso):
     """One arm's evidence. A recorded launch reads its steps from steps.jsonl (SkyRL's per-step tracker payload);
     coordinator.log then only cross-checks them, and any line it holds must agree. Older runs parse the log."""
@@ -334,6 +348,13 @@ def read_arm(path, iso):
                     and not missing and (iso or not imports["importing"]))
     else:
         cluster = config = None
+    ep_sum = ep_gradient_sum(path, iso)
+    if recorded and profile != "fp8-control":
+        # Every IsoExec trainer rank (the colocated trainer holds every GPU) resolved the per-step EP sum the
+        # launcher requires; the native arm ran none.
+        world = inputs["deployment"]["nodes"] * inputs["deployment"]["gpus_per_node"]
+        approved = approved and (ep_sum["mode"] == "per_step" and ep_sum["ranks"] == world if iso
+                                 else ep_sum["ranks"] == 0)
     placement = None
     if profile in ("bf16", "bf16-smoke"):
         try:
@@ -374,7 +395,7 @@ def read_arm(path, iso):
     return dict(exit_code=rc, complete_five_steps=approved, observed_fast_paths=observed,
                 steps=rows, step_seconds=times, grad_norm=gradients, runtime_events=events, runtime_placement=placement,
                 paper_table=table, missing_paper_columns=missing, native_isoexec_imports=imports,
-                loaded_models=models,
+                loaded_models=models, ep_gradient_sum=ep_sum,
                 prebuilt_compiles=prebuilt_compiles(path), cold_start_compiles=cold_start_compiles(path / "load-timers"),
                 resolved_config=config,
                 hosts=sorted(n["host"] for n in cluster["nodes"]) if cluster else None,
@@ -560,6 +581,10 @@ def write_tables(result, csv_path=None, markdown_path=None):
                              ("IsoExec / native", "iso_over_native")):
             lines.append(f"| {label} | | " + " | ".join(cell((summary.get(key) or {}).get(field)) for _, key in TABLE[1:])
                          + " |")
+        lines.append("")
+        lines.append("EP gradient sum of the router and shared experts: " + "; ".join(
+            f"{arm} {(result[arm].get('ep_gradient_sum') or {}).get('mode')} "
+            f"({(result[arm].get('ep_gradient_sum') or {}).get('ranks')} rank receipts)" for arm in ("native", "isoexec")))
         Path(markdown_path).write_text("\n".join(lines) + "\n")
 
 

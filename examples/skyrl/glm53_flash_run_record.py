@@ -216,6 +216,23 @@ def runtime() -> dict:
     return info
 
 
+EP_GRAD_SUM_ENV = ("ISOEXEC_EP_GRAD_SUM_REQUIRE", "ISOEXEC_EP_GRAD_SUM_PER_STEP", "ISOEXEC_RUN_RECEIPTS")
+
+
+def packed_row_problems(declared: dict, name: str, settings: dict) -> list[str]:
+    """The trainer's prebuilt kernels cover the declaration's rows per launch (trainer_max_tokens). SkyRL's token
+    budget counts real tokens; its THD packing then pads every packed sequence to a multiple of the trainer TP
+    (packing_utils.get_packed_seq_align_size), and a microbatch packs at most this rank's share of the batch."""
+    tp, dp = declared["trainer"]["tp"], declared["trainer"]["dp"]
+    budget = int(settings["max_tokens_per_microbatch"])
+    sequences = min(budget, -(-int(settings["train_batch_size"]) * int(settings["samples_per_prompt"]) // dp))
+    rows = budget + sequences * (tp - 1)
+    if declared.get("trainer_max_tokens", 8192) < rows:
+        return [f"{name}: trainer_max_tokens {declared.get('trainer_max_tokens')} < {rows} rows (token budget "
+                f"{budget} + {sequences} packed sequences x {tp - 1} alignment rows)"]
+    return []
+
+
 def inputs(args) -> int:
     model, data, run_dir, root = args.checkpoint, args.data, args.run, args.root
     problems = []
@@ -261,13 +278,21 @@ def inputs(args) -> int:
         problems.append(f"SkyRL uv.lock {sky['uv_lock_sha256']} is not the runtime's lock {lock} "
                         f"(environments/default.toml)")
     settings = json.loads(args.settings)
+    declared = json.loads(args.deployment.read_bytes())
+    if args.profile != "fp8-control":
+        problems += packed_row_problems(declared, args.deployment.name, settings)
+    ep_grad_sum = {name: os.environ.get(name) for name in EP_GRAD_SUM_ENV}
+    if args.arm == "isoexec" and args.profile != "fp8-control" and (
+            ep_grad_sum["ISOEXEC_EP_GRAD_SUM_REQUIRE"] != "per_step"
+            or ep_grad_sum["ISOEXEC_EP_GRAD_SUM_PER_STEP"] == "0" or not ep_grad_sum["ISOEXEC_RUN_RECEIPTS"]):
+        problems.append(f"the BF16 IsoExec arm requires the per-step EP gradient sum and its receipts: {ep_grad_sum}")
     manifest = dict(
         profile=args.profile, arm=args.arm, recorded_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        host=socket.gethostname(), settings=settings,
+        host=socket.gethostname(), settings=settings, ep_grad_sum=ep_grad_sum,
         launcher_sha256=sha256_file(root / "examples/skyrl/run_glm53_flash_4x8.sh"),
         entry_sha256=sha256_file(root / "examples/run_glm53_flash_gsm8k.py"),
         model=str(model), model_index_sha256=index_sha, model_config_sha256=sha256_file(model / "config.json"),
-        checkpoint=checkpoint, deployment=json.loads(args.deployment.read_bytes()),
+        checkpoint=checkpoint, deployment=declared,
         deployment_sha256=sha256_file(args.deployment),
         data_sha256={name: sha256_file(data / name) for name in ("train.parquet", "validation.parquet")},
         code=code, runtime=runtime(), environment=recorded_environment(), problems=problems)

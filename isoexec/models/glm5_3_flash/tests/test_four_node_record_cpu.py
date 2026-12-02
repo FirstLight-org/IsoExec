@@ -266,3 +266,13 @@ def test_observed_trainer_classes_export_and_their_actors_run_the_hook(tmp_path,
         # The native actor calls the observer's wrapper directly; IsoExec's init_model reaches it through super().
         assert json.loads(done.stdout.splitlines()[-1]) == dict(
             entrypoint_patched=False, native=[True, "observer"], isoexec=[True, "IsoExecPolicyWorker.init_model"])
+
+
+def test_packed_rows_must_fit_the_trainer_declaration(record):
+    deployment = Path(__file__).resolve().parents[1] / "deploy" / "node4x8_gsm8k_bf16.json"
+    declared = json.loads(deployment.read_text())
+    bf16 = dict(train_batch_size=128, samples_per_prompt=4, max_tokens_per_microbatch=1536)
+    assert record.packed_row_problems(declared, deployment.name, bf16) == []      # 1536 + 64 x 3 = 1728
+    found = record.packed_row_problems(dict(declared, trainer_max_tokens=1727), deployment.name, bf16)
+    assert found == [f"{deployment.name}: trainer_max_tokens 1727 < 1728 rows (token budget 1536 + 64 packed "
+                     f"sequences x 3 alignment rows)"]
