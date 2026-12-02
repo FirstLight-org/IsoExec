@@ -96,3 +96,117 @@ def test_device_checkpoint_smoke():
     assert rec.positions().tolist()[:3] == [0, 193, 192]
     assert (rec.data[2, :, record_layout.REC["KB"]:record_layout.REC["POS"]] == 117).all()
     assert (rec.data[3] == 153).all()
+
+
+def test_released_layer_warm_cold_reset_and_refresh():
+    import json
+    import os
+    from pathlib import Path
+
+    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+    from isoexec.models.glm5_3_flash import config as model_config
+    from isoexec.models.glm5_3_flash.layers import Checkpoint, GlmKda, KdaWeights
+    from isoexec.ops.kda.tests._fixtures import require_sm100
+
+    require_sm100()
+    directory = os.environ.get("ISOEXEC_TEST_GLM53_BF16_CHECKPOINT")
+    if not directory:
+        pytest.skip("requires a released GLM BF16 model directory")
+    path = Path(directory)
+    geom = model_config.geometry(json.loads((path / "config.json").read_bytes()))
+    assert not geom.checkpoint_fp8
+    released = Checkpoint(path)
+    kda = GlmKda(geom, KdaWeights.from_checkpoint(released, "model.language_model.layers.0.self_attn"))
+    config, layer, manager = cache_setup(kda.heads, blocks=20)
+    spec = layer.get_kv_cache_spec(config)
+    # Physical blocks in the hybrid arena can be larger than a layer's payload.
+    arena = torch.full((20, spec.page_size_bytes + 256), 117, dtype=torch.uint8, device="cuda")
+    raw = arena[:, :spec.page_size_bytes].view(20, 1, 1, spec.page_size_bytes)
+    layer.bind_kv_cache(raw)
+    pool = layer.pool
+    assert all(t.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr() for t in layer.kv_cache)
+    assert pool.rec.data.stride(0) == arena.stride(0)
+    inputs = torch.randn(257, geom.hidden, device="cuda", dtype=torch.bfloat16,
+                         generator=torch.Generator(device="cuda").manual_seed(378109))
+
+    def trainer(x):
+        cu = torch.tensor([0, len(x)], dtype=torch.int32, device=x.device)
+        with torch.enable_grad():
+            out = kda.forward_train(x.detach().requires_grad_(True), cu).detach()
+        assert torch.isfinite(out).all()
+        return out
+
+    def run(r, x, start=0, computed=None):
+        assert manager.allocate_slots(r, len(x), start, computed) is not None
+        copies, held = manager.take_kv_cache_block_copies()
+        if start:
+            assert copies
+        copy_kv_cache_blocks_inplace([raw], len(arena), copies)
+        if held:
+            manager.block_pool.free_blocks(held)
+        table = manager.get_block_ids(r.request_id)[1]
+        packet = metadata(config, spec, [table], [start], [len(x)], x.device)
+        with torch.no_grad():
+            y = engine.forward(kda._shard(False), x, engine.batch_from_vllm(packet), pool)
+        return y, packet
+
+    baseline = trainer(inputs[:193])
+    cold = request("cold", range(193))
+    assert manager.get_computed_blocks(cold)[1] == 0
+    torch.cuda.reset_peak_memory_stats()
+    allocation_before = torch.cuda.memory_allocated()
+    out, first = run(cold, inputs[:193])
+    torch.cuda.synchronize()
+    incremental_peak = torch.cuda.max_memory_allocated() - allocation_before
+    assert torch.equal(out.view(torch.int16), baseline.view(torch.int16))
+    assert first.checkpoint.offsets == [192]
+    checkpoint_slot = first.checkpoint.state_indices.item()
+    assert pool.rec.positions()[checkpoint_slot].item() == 192
+    snapshot = (pool.rec.data[checkpoint_slot].clone(), pool.conv[checkpoint_slot].clone())
+    # Compare all live state and convolution bytes with an independent checkpoint
+    # produced at the end of an ordinary prefill, continuing no previous cache.
+    prefix_pool = kda.allocate(2)
+    cu = torch.tensor([0,192], dtype=torch.int32, device="cuda")
+    slot = torch.tensor([1], dtype=torch.int32, device="cuda")
+    with torch.no_grad():
+        ordinary = kda.engine_step(prefix_pool, inputs[:192], cu, slot, slot < 0, decode=False)
+    assert torch.equal(ordinary.view(torch.int16), baseline[:192].view(torch.int16))
+    assert torch.equal(ops.record_state(pool.rec, [checkpoint_slot]).view(torch.int32),
+                       ops.record_state(prefix_pool.rec, [1]).view(torch.int32))
+    assert torch.equal(snapshot[0][:,:record_layout.REC["KB"]], prefix_pool.rec.data[1,:,:record_layout.REC["KB"]])
+    assert torch.equal(snapshot[1].view(torch.int16), prefix_pool.conv[1].view(torch.int16))
+
+    manager.free(cold)
+    manager.new_step_starts()
+    sibling = request("sibling", [*range(192), *range(300, 365)])
+    computed, hit, _ = manager.get_computed_blocks(sibling)
+    assert hit == 192 and computed.get_block_ids()[1][-1] == checkpoint_slot
+    full = trainer(inputs)
+    warm, warm_meta = run(sibling, inputs[192:], hit, computed)
+    assert torch.equal(warm.view(torch.int16), full[192:].view(torch.int16))
+    assert torch.equal(pool.rec.data[checkpoint_slot], snapshot[0])
+    assert torch.equal(pool.conv[checkpoint_slot].view(torch.int16), snapshot[1].view(torch.int16))
+    assert (arena[:, spec.page_size_bytes:] == 117).all()
+    manager.free(sibling)
+    manager.new_step_starts()
+    assert manager.reset_prefix_cache()
+
+    old_pointer = kda._shard(False).w_in.data_ptr()
+    with torch.no_grad():
+        # A second published KDA projection is a genuine full-width BF16 weight update.
+        kda.w.q_proj.copy_(released.get("model.language_model.layers.1.self_attn.q_proj.weight"))
+        kda.refresh()
+    assert kda._shard(False).w_in.data_ptr() == old_pointer
+    next_epoch = request("refreshed", range(193))
+    assert manager.get_computed_blocks(next_epoch)[1] == 0
+    expected = trainer(inputs[:193])
+    assert not torch.equal(expected.view(torch.int16), baseline.view(torch.int16))
+    changed, _ = run(next_epoch, inputs[:193])
+    assert torch.equal(changed.view(torch.int16), expected.view(torch.int16))
+    torch.cuda.synchronize()
+    print(json.dumps(dict(
+        device=torch.cuda.get_device_name(), arena_bytes=arena.numel(), kda_layer=0, heads=kda.heads,
+        cold_rows=193, measured_additional_cuda_allocator_peak=incremental_peak, warm_hit=hit,
+        warm_suffix_rows=len(warm), refreshed_rows=len(changed), full_reference="GLM trainer, gradient-enabled",
+        raw_device_words_checked=out.numel()+warm.numel()+changed.numel(),
+    )), flush=True)
