@@ -31,11 +31,15 @@ from isoexec.core import op_class_env as env
 RECIPES: dict[str, str] = {
     "mm": "isoexec.ops.mm.hetero_recipe",
     "attention.core.gqa": "isoexec.ops.attention.hetero_recipe",
+    # Portable single-source operators (ops/_hetero_source.py): one csrc compiled for both device arches.
+    "norms.rms": "isoexec.ops.norms.hetero_recipe",
+    "norms.gated_out": "isoexec.ops.norms.hetero_recipe",
 }
 
 #: ``ops/_dispatch`` seam -> {class: kernel package under ``isoexec.ops``}.
 SEAM_PACKAGES: dict[str, dict[str, str]] = {
     "gqa": {env.HOPPER_SIDE: "attention.gqa_sm90_100", env.BLACKWELL_SIDE: "attention.gqa_sm100_90"},
+    "norms": {env.HOPPER_SIDE: "norms.norms_sm90_100", env.BLACKWELL_SIDE: "norms.norms_sm100_90"},
 }
 
 #: Op ids that are placement plumbing over a covered op's kernel, not kernels of their own: resolving them

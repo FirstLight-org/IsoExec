@@ -26,6 +26,12 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/attention/gqa_sm90_100/tests/test_seam_gpu.py",
         "isoexec/ops/attention/gqa_sm100_90/tests/test_h100_twin_gpu.py",
     ),
+    # Portable single-source operators of the class (ops/_hetero_source.py): each battery is one code path run
+    # by both sides; the Blackwell file compares with the Hopper-written bundle (hetero_*/oracle).
+    "norms.hetero_rms_lanes32_v1": (
+        "isoexec/ops/norms/norms_sm90_100/tests/test_battery_gpu.py",
+        "isoexec/ops/norms/norms_sm100_90/tests/test_h100_twin_gpu.py",
+    ),
     "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
     "attention.gqa_sm90_segsplit_v1": (
         "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",

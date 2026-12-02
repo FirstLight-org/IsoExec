@@ -78,8 +78,9 @@ def test_the_class_is_the_side_of_the_device(live, arch, spelling):
     assert _op_class.requested() == SIDE[arch]
     assert _dispatch.selected("gqa") == CLASS_GQA[arch]
     assert _dispatch.resolved()["gqa"] == CLASS_GQA[arch]
-    # every other seam still ENUMERATES its arch package (the registry stays total) ...
-    assert _dispatch.selected("norms") == f"norms.norms_{arch}"
+    assert _dispatch.selected("norms") == f"norms.norms_{SIDE[arch]}"
+    # every seam the class does not cover still ENUMERATES its arch package (the registry stays total) ...
+    assert _dispatch.selected("moe") == f"moe.moe_{arch}"
     # ... and the class package's own declarations list this arch
     assert {i.impl_id for i in _dispatch.declarations("gqa").IMPLS} == {attn_recipe.TRAINER_IMPL, attn_recipe.PAGED_IMPL}
 
@@ -123,12 +124,14 @@ def test_the_incomplete_switch_is_zero_or_one(live):
 def test_covered_ops_have_one_recipe_for_both_sides():
     assert _op_class.covers("mm") and _op_class.covers("attention.core.gqa")
     assert _op_class.recipe("mm") is mm_recipe and _op_class.recipe("attention.core.gqa") is attn_recipe
-    for op in ("attention.core.mla", "attention.gate", "rope.apply", "norms.rms", "norms.qk", "logprobs.head",
-               "gdn.core", "conv.causal", "mlp.act", "moe.route", "residual.add", "embedding.lookup", "mmx"):
+    for op in ("attention.core.mla", "norms.mla", "gdn.core", "conv.causal", "moe.route", "embedding.lookup", "mmx", "mlp.act", "attention.gate", "logprobs.head", "logprobs.lm_head_slice", "logprobs.log_softmax", "norms.qk", "rope.apply", "residual.add.attn", "residual.add.mlp", "embed.lookup"):
         assert not _op_class.covers(op), op
-    assert set(_op_class.SEAM_PACKAGES) == {"gqa"}
-    assert set(_op_class.SEAM_PACKAGES["gqa"]) == set(env.CLASSES)
+    # the sequence operators of the 27B model (ops/*/hetero_recipe*.py; each has its own recipe test)
+    for op in ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final", "norms.gated_out",):
+        assert _op_class.covers(op), op
+    assert set(_op_class.SEAM_PACKAGES) == {"gqa", "norms"}
     for seam in _op_class.SEAM_PACKAGES:
+        assert set(_op_class.SEAM_PACKAGES[seam]) == set(env.CLASSES)
         assert seam in _dispatch.FAMILIES
 
 
@@ -166,8 +169,7 @@ def test_the_registry_declares_the_class_impls(live, arch):
 
 # ----------------------------------------------------------------------------- refusal, no silent fallback
 
-UNCOVERED_OPS = ("norms.rms", "logprobs.head", "gdn.core", "attention.core.mla", "attention.gate", "rope.apply",
-                 "mlp.act")
+UNCOVERED_OPS = ("norms.mla", "gdn.core", "attention.core.mla", "moe.route")
 
 
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])
@@ -184,9 +186,9 @@ def test_an_uncovered_op_refuses_at_resolution(live, arch, op):
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])
 def test_an_uncovered_seam_refuses_where_it_is_used(live, arch):
     live(arch, op_class="hetero")
-    for call in (lambda: _dispatch.backend_module("norms", "integration"),
-                 lambda: _resolve.kernel_package("rope", op="rope.apply", site="s"),
-                 lambda: _dispatch.exported("logprobs", "x", {"x": ("integration", None)})):
+    for call in (lambda: _dispatch.backend_module("moe", "integration"),
+                 lambda: _resolve.kernel_package("moe", op="moe.route", site="s"),
+                 lambda: _dispatch.exported("moe", "x", {"x": ("integration", None)})):
         with pytest.raises(_op_class.OpClassRefusal, match="has no implementation of 'seam:"):
             call()
     # a covered seam resolves to the class package, never the arch family's
@@ -204,13 +206,13 @@ def test_process_wide_installs_of_uncovered_seams_are_not_applied(live, monkeypa
 
 def test_the_incomplete_switch_falls_back_loudly_and_is_recorded(live, capsys):
     live("sm90", op_class="sm90_100", incomplete="1")
-    _op_class.guard("norms.rms", site="layer.0.norm")
-    _op_class.guard("norms.rms", site="layer.1.norm")
-    _op_class.guard_seam("rope", "attention.rope_sm90", site="s")
+    _op_class.guard("norms.mla", site="layer.0.norm")
+    _op_class.guard("norms.mla", site="layer.1.norm")
+    _op_class.guard_seam("moe", "moe.moe_sm90", site="s")
     out = capsys.readouterr().out
     assert out.count("[ISOEXEC-OP-CLASS] INCOMPLETE FAMILY") == 2          # once per op, not per site
-    assert "'norms.rms'" in out and "'seam:rope'" in out and "NOT a cross-device twin" in out
-    assert set(_op_class.fell_back()) == {"norms.rms", "seam:rope"}
+    assert "'norms.mla'" in out and "'seam:moe'" in out and "NOT a cross-device twin" in out
+    assert set(_op_class.fell_back()) == {"norms.mla", "seam:moe"}
     assert _op_class.record()["incomplete"] == "arch-family:sm90"
     assert _op_class.side_record()["fell_back"] == _op_class.fell_back()
     # covered ops are still the class's under the switch
