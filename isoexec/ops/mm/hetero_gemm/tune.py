@@ -54,7 +54,11 @@ def _bits(t):
     return t.view(torch.int16 if t.dtype == torch.bfloat16 else torch.int32)
 
 
-def cells(only: str, d_max: int = recipe.DEFAULT_D_MAX):
+#: Declared d_max values tuned: the 27B recipe's (4: engine TP 2, trainer TP 4) and the library default (8).
+D_MAXES = (4, recipe.DEFAULT_D_MAX)
+
+
+def cells(only: str, d_maxes=D_MAXES):
     """(label, N, K, S, f32) for every GEMM the 27B model issues under the class at TP 1, 2, 4, 8."""
     seen, out = set(), []
     if only in ("all", "col"):
@@ -65,11 +69,12 @@ def cells(only: str, d_max: int = recipe.DEFAULT_D_MAX):
                     seen.add(c); out.append((f"{name}/tp{tp}", *c))
     if only in ("all", "row"):
         for name, k in ROW_K.items():
-            for tp in TPS:
-                m, _ = recipe.rank_segments(k, tp, d_max)
-                c = (HIDDEN, k // tp, m, tp > 1)   # TP 1: the rounded root; above: this rank's FP32 node
-                if c not in seen:
-                    seen.add(c); out.append((f"{name}/tp{tp}", *c))
+            for d_max in d_maxes:
+                for tp in (t for t in TPS if t <= d_max):
+                    m, _ = recipe.rank_segments(k, tp, d_max)
+                    c = (HIDDEN, k // tp, m, tp > 1)   # TP 1: the rounded root; above: this rank's FP32 node
+                    if c not in seen:
+                        seen.add(c); out.append((f"{name}/d{d_max}/tp{tp}", *c))
     return out
 
 

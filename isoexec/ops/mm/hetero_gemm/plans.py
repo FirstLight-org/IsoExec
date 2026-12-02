@@ -126,7 +126,8 @@ def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None) -> list[str]
             while splits <= S:
                 if not ext.config_cannot(cfg, K, S, splits):
                     out.append(f"v{cfg}:{splits}")
-                    break
+                    if M > 512:   # tall M fills the machine: only the fewest splits (least workspace)
+                        break
                 splits *= 2
     if M >= 2048:  # persistent-scheduler knobs (L2 reuse order) on the tall tiles
         knobs = ((2, 0), (4, 0), (1, 1), (1, 2))
