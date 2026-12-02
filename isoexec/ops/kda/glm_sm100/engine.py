@@ -288,8 +288,10 @@ def _decode_fused(shard: KdaShard, x, batch, pool):
     # Other supported strides retain the standalone convolution update.
     w, state = shard.conv_w, pool.conv
     convolution = None
-    if (state.stride()[-2:] == (3, 1) and state.stride(0) >= 9 * HK and state.stride(0) % 4 == 0 and
-            state.data_ptr() % 8 == 0 and w.dtype == torch.float32 and w.is_contiguous() and w.data_ptr() % 16 == 0):
+    if (state.shape[0] == pool.rec.data.shape[0] and state.dtype == torch.bfloat16 and
+            state.stride()[-2:] == (3, 1) and state.stride(0) >= 9 * HK and state.stride(0) % 4 == 0 and
+            state.data_ptr() % 8 == 0 and w.shape == (3 * HK, 4) and w.dtype == torch.float32 and
+            w.is_contiguous() and w.data_ptr() % 16 == 0):
         mixed = y[:, :3 * HK]
         convolution = (state, w)
     else:
