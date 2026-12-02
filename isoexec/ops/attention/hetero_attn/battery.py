@@ -150,10 +150,12 @@ def _reference_rows(side: Side, q, k, v, lens, scale):
 
 
 def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, corpus.SHORT_LENS),
-                                         (16, 2, corpus.SHORT_LENS), (8, 1, corpus.SHORT_LENS)),
+                                         (16, 2, corpus.SHORT_LENS), (8, 1, corpus.SHORT_LENS),
+                                         (16, 8, corpus.SHORT_LENS)),      # 8 kv heads: head-shard TP 2, 4 and 8
                progress=None) -> dict:
     t = _Tally("invariance (attention)")
     scale = D ** -0.5
+    head_tp: list[str] = []
     for gi, (Hq, Hkv, lens) in enumerate(geometries):
         tag = f"h{Hq}x{Hkv}"
         lens = list(lens)
@@ -263,11 +265,12 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
             parts = [cores.packed_fwd(side, q[:, r * hq:(r + 1) * hq].contiguous(), k[:, r * hk:(r + 1) * hk].contiguous(),
                                       v[:, r * hk:(r + 1) * hk].contiguous(), cu, scale)[0] for r in range(tp_deg)]
             t.eq(torch.cat(parts, dim=1), ref, f"{tag}:head_tp{tp_deg}")
+        head_tp += [f"{tag}:tp{d}" for d in (2, 4, 8) if Hkv % d == 0]
         if progress is not None:
             progress(f"  attention invariance {tag}: {t.checks} checks so far, {len(t.bad)} failed")
         del q, k, v, ref, ref_lse, out, lse
         torch.cuda.empty_cache()
-    return t.done()
+    return t.done(geometries=len(geometries), head_shard_tp_cases=head_tp)
 
 
 # ----------------------------------------------------------------------------- IsoExec scenarios

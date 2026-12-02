@@ -52,7 +52,8 @@ def test_invariance_matrix():
 
     out = battery.invariance(_side(), progress=print)
     print(f"\n[gqa_sm90_100] INVARIANCE: {out}")
-    assert out["checks"] > 300
+    assert out["checks"] > 380
+    assert {c.rsplit(":", 1)[1] for c in out["head_shard_tp_cases"]} == {"tp2", "tp4", "tp8"}
 
 
 def test_scenarios():
