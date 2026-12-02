@@ -27,8 +27,8 @@ from isoexec.ops.attention.hetero_attn.binding import Side, UnsupportedAttention
 MAX_DENSE_BYTES = 2 << 30
 
 
-def _refuse_capture(where: str) -> None:
-    if torch.cuda.is_current_stream_capturing():
+def _refuse_capture(where: str, q: torch.Tensor) -> None:
+    if q.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             f"{where}: the heterogeneous class's attention plans its kernel calls from the sequence lengths on the "
             f"host, so it cannot be recorded in a CUDA graph; run the engine with cudagraph_mode NONE (the kernels "
@@ -80,7 +80,7 @@ def _run(side: Side, q, rect, src, dst, identity, kd, vd, scale, out, lse_t, imp
         od, ld = side.attention(qd, kd, vd, scale=scale, impl=impl,
                                 out=out[lo:lo + B * Sq].view(B, Sq, Hq, D) if out.is_contiguous() else None)
         if od.data_ptr() != out[lo:lo + B * Sq].data_ptr():
-            out[lo:lo + B * Sq] = od.view(B * Sq, Hq, D)
+            out[lo:lo + B * Sq] = od.reshape(B * Sq, Hq, D)
         if lse_t is not None:
             lse_t[lo:lo + B * Sq] = ld.permute(0, 2, 1).reshape(B * Sq, Hq)
         return
@@ -88,7 +88,7 @@ def _run(side: Side, q, rect, src, dst, identity, kd, vd, scale, out, lse_t, imp
     qd = q.new_zeros((B * Sq, Hq, D))
     qd.index_copy_(0, dst_t, q.index_select(0, src_t))
     od, ld = side.attention(qd.view(B, Sq, Hq, D), kd, vd, scale=scale, impl=impl)
-    out.index_copy_(0, src_t, od.view(B * Sq, Hq, D).index_select(0, dst_t))
+    out.index_copy_(0, src_t, od.reshape(B * Sq, Hq, D).index_select(0, dst_t))
     if lse_t is not None:
         lse_t.index_copy_(0, src_t, ld.permute(0, 2, 1).reshape(B * Sq, Hq).index_select(0, dst_t))
 
@@ -106,7 +106,7 @@ def packed_fwd(side: Side, q, k, v, cu_seqlens, scale: float, *, want_lse: bool 
     ``(out [T, Hq, 128] bf16, lse [T, Hq] fp32 natural log or None)``."""
     where = "hetero GQA (packed)"
     _check(q, k.shape[1], k.shape[-1], v.shape[-1], where)
-    _refuse_capture(where)
+    _refuse_capture(where, q)
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     T, Hq, D = q.shape
     Hk = k.shape[1]
@@ -141,7 +141,7 @@ def paged_fwd(side: Side, q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_ta
         raise UnsupportedAttention(f"{where}: K/V caches must be [num_blocks, page, Hk, D] (got "
                                    f"{tuple(k_cache.shape)}, {tuple(v_cache.shape)})")
     _check(q, k_cache.shape[2], k_cache.shape[-1], v_cache.shape[-1], where)
-    _refuse_capture(where)
+    _refuse_capture(where, q)
     if out.shape != q.shape or out.dtype != q.dtype:
         raise UnsupportedAttention(f"{where}: out must be bf16 shaped like q")
     q = q.contiguous()
