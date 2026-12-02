@@ -23,9 +23,27 @@ All runs use policy target batch 128. The public reference evaluates the prescri
 | cluster-eligible selector | 1 | 640 | 8 | 7,864,320 | 7/7 | 47.474 | 72.923 | 70.429 | 1.4835 |
 | cluster-eligible selector | 1 | 641 | 8 | 7,876,608 | 7/7 | 57.293 | 71.782 | 64.275 | 1.1219 |
 | cluster-eligible selector | 4 | 1536 | 2 | 18,874,368 | 7/7 | 31.350 | 36.595 | 33.919 | 1.0819 |
+| resident-wave selector | 1 | 384 | 8 | 4,718,592 | 7/7 | 41.229 | 52.295 | 50.352 | 1.2213 |
+| resident-wave selector | 1 | 385 | 8 | 4,730,880 | 7/7 | 41.582 | 52.163 | 42.466 | 1.0212 |
+| resident-wave selector | 1 | 389 | 8 | 4,780,032 | 7/7 | 40.045 | 50.627 | 41.550 | 1.0376 |
+| resident-wave selector | 1 | 512 | 8 | 6,291,456 | 7/7 | 40.488 | 54.056 | 42.417 | 1.0476 |
+| resident-wave selector | 2 | 512 | 4 | 6,291,456 | 7/7 | 23.679 | 27.749 | 24.413 | 1.0310 |
 
 The first selector tested the number of compatible local leaves and the number of available SM100 cluster waves. It overestimated occupancy when the grid had an odd number of 128-row blocks. The revised selector additionally checks whether the SM count and the actual number of 128-row blocks can form physical multicast pairs. At M513 and M640 it keeps the original producer. At M641 it selects the resident tree. These boundaries follow the vendor scheduler multicast requirement. Runtime row count is used only for physical occupancy. The policy batch and full logical reduction extent determine the arithmetic. An additional graph in each selector run publishes the changed weight on the stream before invoking the public producer and checks every captured output word. The forced early-launch rows exercise this ordering under the optional early-launch configuration.
 
 The explicit producer passes the 1.10 latency target at TP1 M1024 and at TP4 M1536 for the local rank-0 shard. The explicit TP1 M641 and M4096 results exceed the target. The second selector also exceeds the target at TP1 M513, M640 and M641, and the alternate non-power-of-two weight-slice control exceeded it with the first selector. These microbenchmarks do not establish full TP4 transport or end-to-end rollout performance.
 
+The resident-wave selector also accounts for the competing two-way K split. On this device the resident tree becomes profitable once two independent jobs no longer fit in a single wave. The architecture-selected M385, M389, M512 and TP2 M512 measurements meet the ratio threshold. M384 retains the incumbent and exceeds it. The result depends on physical output-tiling and cluster occupancy. The logical K tree, accumulation dtype and publication order stay identical.
+
 The exact build revisions, captured graph checks, independent stock registrations and raw round times are in [the measured runs](glm53-flash-bf16-dense-root-b200.json).
+
+## Full dense trainer block
+
+At TP1, the model-bound dense FFN executes input RMSNorm, the gate and up projections, clamped SwiGLU, and the row projection. The BF16 comparison uses checkpoint layer 0, M1024, target batch 128, and identical input seed 827. The native arm uses Megatron's Transformer Engine layer-normalized column and row parallel linear modules. The IsoExec arm invokes the checkpoint projection through the trainer with the policy row-parallel root. Each arm ran in its own process on the same B200 UUID ending in `11acc` using seven uncontended rounds. The table gives the median of synchronized CUDA event times per call.
+
+| Phase | IsoExec µs | Native µs | IsoExec / native |
+|---|---:|---:|---:|
+| Forward | 449.104 | 537.562 | 0.8355 |
+| Backward | 846.987 | 1,439.923 | 0.5882 |
+
+The experiment checks the output, dX and all four parameter gradients against an independent reference. The maximum relative L2 across the six tensors was 0.00368 for IsoExec and 0.00595 for native. IsoExec also checks every output and gradient word on an exact replay and after changing the previous activation. Each comparison covers 4,194,304 output words, 4,194,304 dX words, 50,331,648 words each for dGate, dUp and dDown, and 4,096 dNorm words. Native backward varied from 1,023 to 1,549 µs across rounds. TP4 communication, expert work and optimizer time require their own measurements. The two [full-block runs](glm53-flash-bf16-dense-actor-b200.json) include raw per-round timings, component errors, seeds and replay counts.

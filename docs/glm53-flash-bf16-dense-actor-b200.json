@@ -1,0 +1,281 @@
+{
+  "actor-1024": {
+    "result": {
+      "checkpoint_index_sha256": "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f",
+      "arm": "isoexec",
+      "role": "trainer",
+      "layer": 0,
+      "provider": "Bf16CheckpointProjections.mlp + policy row_linear",
+      "devices": [
+        {
+          "host": "catalyst-fleet1.cs.cmu.edu/0d4de3c4-446d-4dbf-9820-b751ee19275a",
+          "uuid": "feda1f0f-e1ab-30f7-dd6d-65c8ebe11acc",
+          "rank": 0
+        }
+      ],
+      "tp": 1,
+      "scope": "pre-MLP RMS + dense FFN, eager forward and adjoint",
+      "config_sha256": "33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943",
+      "target_batch": 128,
+      "inputs": "seeded synthetic BF16",
+      "runs": [
+        {
+          "rows": 1024,
+          "seed": 827,
+          "oracle_elements_on_rank0": [
+            4194304,
+            4194304,
+            50331648,
+            50331648,
+            50331648,
+            4096
+          ],
+          "repeat_equal_elements_per_rank": {
+            "output": 4194304,
+            "dx": 4194304,
+            "dGate": 50331648,
+            "dUp": 50331648,
+            "dDown": 50331648,
+            "dNorm": 4096
+          },
+          "prior_activation_equal_elements_per_rank": {
+            "output": 4194304,
+            "dx": 4194304,
+            "dGate": 50331648,
+            "dUp": 50331648,
+            "dDown": 50331648,
+            "dNorm": 4096
+          },
+          "prior_activation_source_sha256": "9024a0c47c857a40ba588a6f7f540290ff2b92cf36cc208625301431c3f17aed",
+          "provider": "Bf16CheckpointProjections.mlp + policy row_linear",
+          "grad_inputs": [
+            [
+              1024,
+              4096
+            ],
+            [
+              12288,
+              4096
+            ],
+            [
+              12288,
+              4096
+            ],
+            [
+              4096,
+              12288
+            ],
+            [
+              4096
+            ]
+          ],
+          "output_grad_shape": [
+            1024,
+            4096
+          ],
+          "oracle_max_over_ranks": {
+            "output": {
+              "max_abs": 6.103515625e-05,
+              "relative_l2": 0.0008059313538366761
+            },
+            "dx": {
+              "max_abs": 0.00030788034200668335,
+              "relative_l2": 0.003327889461154697
+            },
+            "dGate": {
+              "max_abs": 0.0018828511238098145,
+              "relative_l2": 0.0016771530572905788
+            },
+            "dUp": {
+              "max_abs": 0.0020075440406799316,
+              "relative_l2": 0.0016762681308761323
+            },
+            "dDown": {
+              "max_abs": 0.0005327016115188599,
+              "relative_l2": 0.0016748754971555018
+            },
+            "dNorm": {
+              "max_abs": 0.03566694259643555,
+              "relative_l2": 0.0036796102827908054
+            }
+          },
+          "max_rank_forward_backward_us": [
+            [
+              482.634,
+              1172.528
+            ],
+            [
+              465.556,
+              864.047
+            ],
+            [
+              435.538,
+              922.533
+            ],
+            [
+              449.104,
+              846.987
+            ],
+            [
+              433.929,
+              800.153
+            ],
+            [
+              425.601,
+              826.966
+            ],
+            [
+              449.832,
+              825.525
+            ]
+          ],
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "forward_median_us": 449.104,
+          "backward_median_us": 846.987
+        }
+      ]
+    },
+    "receipt": "shared-bf16-fullrow-actor-1024-20261201T194337907855",
+    "gate": 0,
+    "revision": "6078d3b40d024781cb2844b50623042b30e436b0"
+  },
+  "native-1024": {
+    "result": {
+      "checkpoint_index_sha256": "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f",
+      "arm": "native",
+      "role": "trainer",
+      "layer": 0,
+      "provider": "TELayerNormColumnParallelLinear + TERowParallelLinear",
+      "devices": [
+        {
+          "host": "catalyst-fleet1.cs.cmu.edu/0d4de3c4-446d-4dbf-9820-b751ee19275a",
+          "uuid": "feda1f0f-e1ab-30f7-dd6d-65c8ebe11acc",
+          "rank": 0
+        }
+      ],
+      "tp": 1,
+      "scope": "pre-MLP RMS + dense FFN, eager forward and adjoint",
+      "config_sha256": "33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943",
+      "target_batch": 128,
+      "inputs": "seeded synthetic BF16",
+      "runs": [
+        {
+          "rows": 1024,
+          "seed": 827,
+          "oracle_elements_on_rank0": [
+            4194304,
+            4194304,
+            50331648,
+            50331648,
+            50331648,
+            4096
+          ],
+          "provider": "TELayerNormColumnParallelLinear + TERowParallelLinear",
+          "grad_inputs": [
+            [
+              1024,
+              4096
+            ],
+            [
+              24576,
+              4096
+            ],
+            [
+              4096,
+              12288
+            ],
+            [
+              4096
+            ]
+          ],
+          "output_grad_shape": [
+            1024,
+            4096
+          ],
+          "oracle_max_over_ranks": {
+            "output": {
+              "max_abs": 6.103515625e-05,
+              "relative_l2": 0.005739385108806918
+            },
+            "dx": {
+              "max_abs": 0.0003498978912830353,
+              "relative_l2": 0.005413761203733462
+            },
+            "dGate": {
+              "max_abs": 0.0037535876035690308,
+              "relative_l2": 0.005701173797389812
+            },
+            "dUp": {
+              "max_abs": 0.0039255619049072266,
+              "relative_l2": 0.005707395423545349
+            },
+            "dDown": {
+              "max_abs": 0.0013724416494369507,
+              "relative_l2": 0.005949814919980857
+            },
+            "dNorm": {
+              "max_abs": 0.04491281509399414,
+              "relative_l2": 0.005471897659157758
+            }
+          },
+          "max_rank_forward_backward_us": [
+            [
+              595.642,
+              1544.624
+            ],
+            [
+              537.562,
+              1439.923
+            ],
+            [
+              588.362,
+              1532.407
+            ],
+            [
+              495.333,
+              1170.641
+            ],
+            [
+              777.171,
+              1549.336
+            ],
+            [
+              502.418,
+              1187.638
+            ],
+            [
+              495.83,
+              1022.596
+            ]
+          ],
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "forward_median_us": 537.562,
+          "backward_median_us": 1439.923
+        }
+      ],
+      "skyrl_layer_spec": {
+        "path": "/home/akj2/SkyRL-b200-agent/skyrl/backends/skyrl_train/patches/megatron/glm5_next/layer_specs.py",
+        "sha256": "f6ab35b07234f4da9b69babbc5d4cc58a4b626b8d8d45ffa70ba9d368862c745"
+      }
+    },
+    "receipt": "shared-bf16-fullrow-native-1024-20261201T194717838421",
+    "gate": 0,
+    "revision": "6078d3b40d024781cb2844b50623042b30e436b0"
+  }
+}
