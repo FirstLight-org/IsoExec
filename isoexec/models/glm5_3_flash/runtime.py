@@ -348,14 +348,11 @@ class MoeHolder(Holder):
         on every EP rank (``ep_replicated``: the weight stream sends them as they are, not as EP-held experts).
         ``per_step``: register them for the finalizer's sum -- only for a binding whose backward honours the
         deferral (``bf16_training._Home``); the FP8 lane's ``ep_moe_train`` sums them in every backward."""
-        from isoexec.ops.collectives import ep_step_sum
+        from isoexec.ops.collectives import ep_marks, ep_step_sum
 
-        params = (*self.gate.parameters(), *self.shared_experts.parameters())
-        for p in params:
-            p.allreduce = False
-            p.ep_replicated = True
-        if per_step:
-            ep_step_sum.register(params, group)
+        ep_marks.mark_replicated(self, (*self.gate.named_parameters(prefix="gate"),
+                                        *self.shared_experts.named_parameters(prefix="shared_experts")),
+                                 {ep_step_sum.GROUP_ATTR: group} if per_step and group is not None else None)
 
     def weights(self, prefix: str):
         from .seams import MoeWeights

@@ -591,6 +591,37 @@ def test_a_bf16_checkpoint_defers_its_replicated_gradients_to_the_per_step_ep_su
     assert marked and registered == marked and "mlp.gate.weight" in registered
 
 
+def test_the_ep_marks_survive_allocation_and_the_trainer_build_checks_them():
+    """Placement marks the meta Parameters (the trainer binds, then allocates): the allocated router and shared
+    expert keep ``allreduce = False``, ``ep_replicated`` and the per-step group, and ``verify_ep_marks`` (run by
+    the trainer build after allocation) refuses a layer whose Parameters lost them."""
+    import pytest
+    from torch import nn
+
+    from isoexec.compiler.realization.storage import allocate_tensors
+    from isoexec.ops.collectives import ep_marks, ep_step_sum
+    from isoexec.runtimes.megatron._binding import verify_ep_marks
+    config = raw("slice_l4_config.json")
+    config.pop("quantization_config")
+    model = SOURCE.build_meta(config)
+    layer = model.layers[3]
+    layer.deployment = _dep(engine=(1, 1), trainer=(1, 4, 4), gpus=4, projection="bf16_master")
+    placement = _placement(ep=4, ep_rank=1, dp=4)
+    layer.apply_placement(placement, site="layers.3")
+    for part in (layer.mlp.gate, layer.mlp.shared_experts):      # the experts stay meta (72 of them at EP 4)
+        allocate_tensors(part, device=torch.device("cpu"))
+    replicated = [*layer.mlp.gate.parameters(), *layer.mlp.shared_experts.parameters()]
+    assert len(replicated) == 5 and not any(p.is_meta for p in replicated)   # router weight + bias, 3 shared
+    assert all(p.allreduce is False and p.ep_replicated is True
+               and getattr(p, ep_step_sum.GROUP_ATTR) is placement.ep.group for p in replicated)
+    assert ep_marks.missing_marks(layer.mlp) == [] and verify_ep_marks(layer) == 1
+    layer.mlp.gate.weight = nn.Parameter(torch.empty_like(layer.mlp.gate.weight), requires_grad=True)
+    assert ep_marks.missing_marks(layer.mlp) == [
+        "gate.weight.allreduce", "gate.weight.ep_replicated", f"gate.weight.{ep_step_sum.GROUP_ATTR}"]
+    with pytest.raises(RuntimeError, match="lost their placement marks"):
+        verify_ep_marks(layer)
+
+
 def test_home_rows_of_the_ep_exchange():
     from isoexec.models.glm5_3_flash import parallel
     assert parallel.train_spans(10, 4) == [(0, 2), (2, 5), (5, 7), (7, 10)] and parallel.train_spans(2, 4)[0] == (0, 0)
