@@ -172,6 +172,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSMs, uint32_t kNumRanks,
           uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains,
           uint32_t kNumSharedExperts = 0,
+          uint32_t kNumSharedSlices = 1,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -226,6 +227,10 @@ struct MegaMoEScheduler {
     DG_STATIC_ASSERT(kNumLocalityDomains == 1 or kNumLocalityDomains == kNumDeviceLocalityDomains, "Invalid locality domain count");
     DG_STATIC_ASSERT(kNumL1Clusters % kNumLocalityDomains == 0 and kNumL2Clusters % kNumLocalityDomains == 0, "Each domain must take whole clusters");
     uint32_t sm_locality_domain_idx = 0;
+
+    // IsoExec replicated mode: the shared expert's N clusters are split into `kNumSharedSlices` contiguous slices (one
+    // per rank, computed for all rows); this scheduler publishes slice `shared_slice_idx`
+    uint32_t shared_slice_idx = 0;
 
     CUTLASS_DEVICE explicit MegaMoEScheduler(const layout::Workspace& workspace):
         workspace(workspace) {}
@@ -297,7 +302,21 @@ struct MegaMoEScheduler {
             stored_num_tokens_per_expert[i] = static_cast<uint32_t>(value);
         }
         __syncwarp();
+        finish_expert_counts();
+    }
 
+    // IsoExec replicated-input mode: the per-local-expert row counts this CTA's dispatch warps counted in shared memory
+    CUTLASS_DEVICE void load_expert_counts(const uint32_t* smem_counts) {
+        #pragma unroll
+        for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
+            const auto expert_idx = i * 32 + ptx::get_lane_idx();
+            stored_num_tokens_per_expert[i] = expert_idx < kNumExpertsPerRank ? ptx::ld_shared(smem_counts + expert_idx) : 0u;
+        }
+        __syncwarp();
+        finish_expert_counts();
+    }
+
+    CUTLASS_DEVICE void finish_expert_counts() {
         num_total_m_blocks = get_num_total_pool_blocks();
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, kNumSMs / 2);
@@ -420,8 +439,10 @@ struct MegaMoEScheduler {
 
     template <BlockPhase kBlockPhase, uint32_t kShapeN, uint32_t kShapeK>
     CUTLASS_DEVICE void shared_mainloop(const uint32_t& num_tokens, const uint32_t& lane_idx, const uint32_t* task_count_ptr) {
-        constexpr uint32_t kNumNClusters = kShapeN / BLOCK_N / 2;
+        DG_STATIC_ASSERT((kShapeN / BLOCK_N / 2) % kNumSharedSlices == 0, "Shared slices must take whole clusters");
+        constexpr uint32_t kNumNClusters = kShapeN / BLOCK_N / 2 / kNumSharedSlices;
         DG_STATIC_ASSERT(kNumNClusters % kNumLocalityDomains == 0, "Each domain must take whole clusters");
+        const uint32_t n_cluster_offset = shared_slice_idx * kNumNClusters;
         const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
         uint32_t m_block_idx, n_cluster_idx;
         while (true) {
@@ -431,17 +452,25 @@ struct MegaMoEScheduler {
             if (not get_next_task_idx<kNumNClusters>(task_count_ptr, num_m_blocks, m_block_idx, n_cluster_idx))
                 break;
             const uint32_t valid_m = cute::min(num_tokens - m_block_idx * BLOCK_M, BLOCK_M);
-            publish_task(task_info_t(kBlockPhase, 0, m_block_idx, n_cluster_idx, m_block_idx, valid_m, kShapeN, kShapeK), lane_idx);
+            publish_task(task_info_t(kBlockPhase, 0, m_block_idx, n_cluster_offset + n_cluster_idx, m_block_idx, valid_m,
+                                     kShapeN, kShapeK), lane_idx);
         }
     }
 
-    CUTLASS_DEVICE void mainloop(const uint32_t& num_tokens, const uint8_t* sm_locality_domains) {
+    // `num_tokens`: rows of the shared expert. Routed counts: `fetch_counts()` (dispatch protocol, or the replicated
+    // mode's shared-memory counts).
+    template <typename fetch_counts_t>
+    CUTLASS_DEVICE void mainloop(const uint32_t& num_tokens, const uint8_t* sm_locality_domains,
+                                 const fetch_counts_t& fetch_counts) {
         const auto lane_idx = ptx::get_lane_idx();
         sm_locality_domain_idx = kNumLocalityDomains == 1 ? 0u : sm_locality_domains[ptx::get_sm_idx()];
 
         // Shared L2 tasks go before the routed tasks if one wave fits the dispatch gap, else at the tail
-        constexpr uint32_t kNumSharedL2Clusters = SHARED_L2_SHAPE_N / BLOCK_N / 2;
-        const bool is_shared_l2_early = math::ceil_div(num_tokens, BLOCK_M) * kNumSharedL2Clusters <= kNumSMs / 2;
+        constexpr uint32_t kNumSharedL2Clusters = SHARED_L2_SHAPE_N / BLOCK_N / 2 / kNumSharedSlices;
+        // (split shared expert: its down projection waits for every rank's h slice, so it never holds a cluster's
+        // pipeline ahead of the routed tasks)
+        const bool is_shared_l2_early = kNumSharedSlices == 1 and
+                                        math::ceil_div(num_tokens, BLOCK_M) * kNumSharedL2Clusters <= kNumSMs / 2;
         if constexpr (kHasShared) {
             // Shared expert L1 tasks do not depend on dispatch.
             shared_mainloop<BlockPhase::SharedLinear1, SHARED_L1_SHAPE_N, SHARED_L1_SHAPE_K>(
@@ -452,7 +481,7 @@ struct MegaMoEScheduler {
         }
 
         // Wait dispatch's results
-        fetch_expert_recv_count();
+        fetch_counts();
 
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:
         // `get_next_task()` advances global task counters and must not run before the

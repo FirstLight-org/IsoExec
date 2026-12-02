@@ -45,13 +45,15 @@ def main():
         engine = bf16.Bf16CheckpointProjections(None, 1, 128)
         sync_each = nullcontext()
         if args.smoke:
+            from contextlib import ExitStack
             from isoexec.ops.moe.deepseek_v41_sm100 import mega
-            call = mega._call
-            def synchronized(*args, **kwargs):
-                out = call(*args, **kwargs)
-                torch.cuda.synchronize(device)
-                return out
-            sync_each = patch.object(mega, "_call", synchronized)
+            sync_each = ExitStack()
+            for name in ("_call", "_call_replicated"):
+                def synchronized(*args, _call=getattr(mega, name), **kwargs):
+                    out = _call(*args, **kwargs)
+                    torch.cuda.synchronize(device)
+                    return out
+                sync_each.enter_context(patch.object(mega, name, synchronized))
         with sync_each:
             engine.prepare_engine_experts(w, tp, ep, args.capacity)
         assert engine.persistent is not None

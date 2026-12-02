@@ -56,6 +56,8 @@ MMA_TYPE = "bf16xbf16"
 MAX_ROWS_PER_RANK = 8192
 #: The prep -> MegaMoE -> gather chain launches without programmatic dependent launch.
 PDL = False
+#: The replicated-input MegaMoE launches as a programmatic dependent of the router (``ISOEXEC_MEGA_PDL=0``: off).
+REPLICATED_PDL = os.environ.get("ISOEXEC_MEGA_PDL", "1") != "0"
 
 
 class ExpertSchedule(NamedTuple):
@@ -132,7 +134,8 @@ class Workspace:
 
     _POOLS: dict = {}
 
-    def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate, *, fp32_returns=False):
+    def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate, *, fp32_returns=False,
+                 replicated=False):
         dg = _dg()
         check_geometry(num_experts, hidden, intermediate)
         self.group, self.device = group, torch.device(device)
@@ -156,7 +159,9 @@ class Workspace:
             # release its private MPS client once this mapping has been discovered.
             dg.locality_domain.destroy_localizer()
             self.buffer = dg.SymmBuffer(group, num_experts, rows_per_rank, top_k, hidden, intermediate,
-                                        num_shared_experts=1, mma_type=MMA_TYPE, fp32_returns=fp32_returns)
+                                        num_shared_experts=1, mma_type=MMA_TYPE, fp32_returns=fp32_returns,
+                                        replicated=replicated)
+        self.replicated = replicated
         self.cap = int(self.buffer.num_max_tokens_per_rank)
         self.compiled: set[tuple[int, ExpertSchedule, float]] = set()
         self.warm_schedules = set()
@@ -164,7 +169,7 @@ class Workspace:
         self._block: dict[int, int] = {}
         for n in range(1, self.cap + 1):      # every per-rank row count a call can use: no host state in capture
             self.block_m(n)
-        if self.world > 1:
+        if self.world > 1 and not replicated:
             # second symmetric buffer: gather flags, call counter (advanced by prep), output rows
             from isoexec.ops.moe.deepgemm_sm100.mega_ep import OutRegion
             self.out = OutRegion(group, self.world, self.device, self.cap, hidden)
@@ -174,7 +179,8 @@ class Workspace:
             self.counter = torch.zeros(1, dtype=torch.int64, device=self.device)
 
     @staticmethod
-    def pool_key(group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None, *, fp32_returns=False):
+    def pool_key(group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None, *, fp32_returns=False,
+                 replicated=False):
         """``(ranks, device, E, k, H, I, rows per rank)``: ``ranks`` is ``"local"`` at EP = 1, else the group's rank
         tuple."""
         local = group is None or isinstance(group, _LocalGroup)
@@ -184,21 +190,24 @@ class Workspace:
             from isoexec.ops.moe.symm_rendezvous import group_ranks
             ranks = group_ranks(group)
         rows = max_rows_per_rank() if rows_per_rank is None else int(rows_per_rank)
-        return (ranks, str(torch.device(device)), num_experts, top_k, hidden, intermediate, fp32_returns, rows)
+        key = (ranks, str(torch.device(device)), num_experts, top_k, hidden, intermediate, fp32_returns, rows)
+        # a replicated-input buffer has its own layout and list protocol: never shared with the dispatch protocol
+        return (*key, "replicated") if replicated else key
 
     @classmethod
-    def prepare(cls, group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None, *, fp32_returns=False):
+    def prepare(cls, group, device, num_experts, top_k, hidden, intermediate, rows_per_rank=None, *, fp32_returns=False,
+                replicated=False):
         """The pooled workspace (created outside capture; collective at EP > 1: see the class docstring)."""
         device = torch.device(device)
         local = group is None or isinstance(group, _LocalGroup)
         key = cls.pool_key(group, device, num_experts, top_k, hidden, intermediate, rows_per_rank,
-                           fp32_returns=fp32_returns)
+                           fp32_returns=fp32_returns, replicated=replicated)
         ws = cls._POOLS.get(key)
         if ws is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("BF16 MegaMoE workspaces must be prepared outside CUDA graph capture")
-            ws = cls(_LocalGroup() if local else group, device, num_experts, key[-1], top_k, hidden, intermediate,
-                     fp32_returns=fp32_returns)
+            ws = cls(_LocalGroup() if local else group, device, num_experts, key[7], top_k, hidden, intermediate,
+                     fp32_returns=fp32_returns, replicated=replicated)
             cls._POOLS[key] = ws
         return ws
 
@@ -358,6 +367,85 @@ def experts(ws: Workspace, x, ids, weights, gate_up, down, *, limit, width=None,
     return outs[0] if len(outs) == 1 else torch.cat(outs, 0)
 
 
+def _replicated_chunks(rows: int, max_rows: int) -> list[int]:
+    """Equal row counts covering ``rows`` (identical on every rank: a function of rows and capacity)."""
+    if rows <= max_rows:
+        return [rows]
+    n = -(-rows // max_rows)
+    per = -(-rows // n)
+    return [per] * (n - 1) + [rows - per * (n - 1)]
+
+
+def _call_replicated(ws: Workspace, y, x, ids, weights, ops_w, limit, schedule):
+    from isoexec.ops.moe.deepgemm_sm100.mega_ep import home_slice
+
+    l1, l2, sl1, sl2 = ops_w
+    m = x.size(0)
+    lo, hi = home_slice(m, ws.world, ws.rank)
+    key = (ws.block_m(-(-m // ws.world)), schedule, float(limit))
+    if key not in ws.compiled and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(f"BF16 MegaMoE: warm {key} ({m} rows) before CUDA graph capture")
+    if ids.dtype != torch.int32 or weights.dtype != torch.float32:
+        raise TypeError("replicated BF16 MegaMoE takes the router's int32 ids and fp32 weights")
+    # Programmatic dependent launch: the kernel's route-independent prologue and shared expert overlap the router (which
+    # triggers right after its own dependency wait); its route readers wait for the router's completion
+    dg = _dg()
+    prev = dg.get_pdl()
+    dg.set_pdl(REPLICATED_PDL)
+    try:
+        dg.bf16_mega_moe_replicated(y, x, ids, weights, lo, hi, l1, l2, ws.buffer, sl1, sl2,
+                                    activation_clamp=float(limit), gate_segments=schedule.gate_segments)
+    finally:
+        dg.set_pdl(prev)
+    ws.compiled.add(key)
+    return y
+
+
+def warm_replicated(ws: Workspace, gate_up, down, limit, shared=None, *, schedule):
+    """``warm`` for a replicated-input workspace: every tile geometry on rows routed to no expert. COLLECTIVE."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("warm BF16 MegaMoE outside CUDA graph capture")
+    if not ws.replicated:
+        raise ValueError("warm_replicated needs a replicated-input workspace")
+    ops_w = masters(gate_up, down, shared)
+    _check_ops(ws, ops_w)
+    with torch.no_grad():
+        for n in ws.geometries():
+            if (ws.block_m(n), schedule, float(limit)) not in ws.compiled:
+                m = n * ws.world
+                x = torch.zeros((m, ws.hidden), dtype=torch.bfloat16, device=ws.device)
+                ids = torch.full((m, ws.top_k + 1), -1, dtype=torch.int32, device=ws.device)
+                weights = torch.zeros((m, ws.top_k + 1), dtype=torch.float32, device=ws.device)
+                _call_replicated(ws, torch.empty_like(x), x, ids, weights, ops_w, limit, schedule)
+    torch.cuda.synchronize(ws.device)
+    ws.warm_schedules.add((schedule, float(limit)))
+
+
+def experts_replicated(ws: Workspace, x, ids, weights, gate_up, down, *, limit, schedule, shared=None):
+    """Replicated-input MegaMoE (colocated TP = EP): ``x [M, H]`` holds EVERY row on every rank, ``ids`` int32 /
+    ``weights`` fp32 ``[M, >= k]`` the router's output for all of them (computed on every rank: the router is
+    row-independent, so every rank holds the same bits). Returns the replicated ``[M, H]`` BF16 output, bitwise the
+    dispatch protocol's (``experts`` with ``out_rows``) and the schedule reference. Calls above the workspace's row
+    capacity (``cap * world``) run as equal chunks."""
+    if not ws.replicated:
+        raise ValueError("experts_replicated needs a replicated-input workspace")
+    m = x.size(0)
+    if x.dtype != torch.bfloat16 or x.size(-1) != ws.hidden or (m and ids.size(1) < ws.top_k):
+        raise ValueError("MegaMoE call disagrees with its prepared geometry")
+    ops_w = masters(gate_up, down, shared)
+    _check_ops(ws, ops_w)
+    out = torch.empty((m, ws.hidden), dtype=torch.bfloat16, device=ws.device)
+    if not m:
+        return out
+    x = x.contiguous()
+    start = 0
+    for rows in _replicated_chunks(m, ws.cap * ws.world):
+        sl = slice(start, start + rows)
+        _call_replicated(ws, out[sl], x[sl], ids[sl], weights[sl], ops_w, limit, schedule)
+        start += rows
+    return out
+
+
 def check_expert_map(emap, world, rank):
     """MegaMoE's expert-to-rank rule: rank r owns [r E/W, (r+1) E/W), the shared expert at home."""
     E = emap.E
@@ -368,4 +456,5 @@ def check_expert_map(emap, world, rank):
 
 
 __all__ = ["IMPLEMENTATION", "MAX_ROWS_PER_RANK", "ExpertSchedule", "Workspace", "check_expert_map", "check_geometry",
-           "check_no_grad_pass", "chunks", "experts", "masters", "max_rows_per_rank", "route_select", "warm"]
+           "check_no_grad_pass", "chunks", "experts", "experts_replicated", "masters", "max_rows_per_rank",
+           "route_select", "warm", "warm_replicated"]

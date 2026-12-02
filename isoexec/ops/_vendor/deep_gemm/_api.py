@@ -58,6 +58,7 @@ from ._C import (
 from .mega import (
     SymmBuffer,
     bf16_mega_moe,
+    bf16_mega_moe_replicated,
 )
 
 # Epilogue classes

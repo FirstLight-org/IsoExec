@@ -99,12 +99,13 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_moe.hpp",
    "upstream_sha256": "b52f852760daf2e3a54c20920b8d5dc2f88320daa05c9b0ca21331108c8625c7",
-   "sha256": "37e8e9556e445148a0a01108dc5eb79ccdc66c28259f497a9096d90114080863",
+   "sha256": "237b8a6392ad120bc99afecf59cd2cca5f31839dc5442881e27ee3f204b311e5",
    "modified": true,
    "modifications": [
     "Add optional canonical BF16 MegaMoE specialization (bf16_mega_moe_isoexec: one shared expert, non-localized master-layout L1 weights, precise activation arithmetic); preserve upstream default binding.",
     "Pruned to BF16: remove the FP8xFP4 MegaMoE (fp8_fp4_mega_moe and its IsoExec canonical fp8_fp4_mega_moe_isoexec specialization), its bindings and include. Buffer sizing and block-m helpers are unchanged.",
-    "Expose the canonical post-down route-weight schedule, the gate/up K segment count, and optional FP32 remote return slots in the buffer size and launch bindings."
+    "Expose the canonical post-down route-weight schedule, the gate/up K segment count, and optional FP32 remote return slots in the buffer size and launch bindings.",
+    "Replicated-input BF16 MegaMoE API (bf16_mega_moe_isoexec_replicated) and the replicated buffer layout flag."
    ]
   },
   {
@@ -237,11 +238,12 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/sm100_bf16_mega_moe.hpp",
    "upstream_sha256": "cd4d93e6cc9bb0eaa2d4a7721911c9c48b3dc8eb33d72ea38fb43144b71396c1",
-   "sha256": "0dbaf536c97f7040dcd685fc3c967df8a5dfc4c2b25ae6c71dde0081c367cfb5",
+   "sha256": "b01b90e9093c28f052a9298974284e1ea994edcd19b1b97bd75c3fb3e5157101",
    "modified": true,
    "modifications": [
     "Include the canonical BF16 mode in the generated template/JIT key, build the 5D master-layout L1 weight maps for it, and enforce noncontracting precise CUDA arithmetic for that mode.",
-    "Specialize the generated persistent kernel on post-down route weighting and the declared gate/up K segment count."
+    "Specialize the generated persistent kernel on post-down route weighting and the declared gate/up K segment count.",
+    "Replicated-input launch: ReplicatedArgs kernel parameter, kReplicated template flag, tile heuristic from the per-rank share of rows, shared-expert maps over every row."
    ]
   },
   {
@@ -502,7 +504,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_gate.cuh",
    "upstream_sha256": "0fbf34534703aef9c1567be4b9b057ebf30c4ebc305ab36c4c60b2d23d7a0400",
-   "sha256": "98440d638ad54c88660daa676ef34bd74a6400aafcef555ce3430c74f3e55ba3",
+   "sha256": "c93607134a7fe5ebdd24de69efb5ab7c4743b5cfcb23e69d94514bf16d49e99c",
    "modified": true,
    "modifications": [
     "IsoExec logits program: the K loop of a slice runs its kNumSegmentsPerCta segments in order, each ONE ascending tcgen05 chain from zero (accumulate flag off on the segment's first UMMA) into its own TMEM accumulator ((stage * SL + segment) * kAccumCols, kAccumCols = 256 / SL); never split, never re-associated. A device assert bounds the token block by the TMEM budget.",
@@ -514,11 +516,12 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh",
    "upstream_sha256": "0387bd9bea62644b6580fd88d9e29f62d13e6ae4d319046ef1b8590224d1b8c5",
-   "sha256": "bf26b1739674ccd0cd5fd8095810bb5cb33e597e90b10a7914fcc90e7fc05d04",
+   "sha256": "8ea1d6d532e2850bb40857a0a77457ef02d443578233835a6ca37c309c160baf",
    "modified": true,
    "modifications": [
     "IsoExec canonical BF16 specialization (deepseek_v41_bf16_actor_v1): L1 weights read in the master [gate | up] layout through a 5D TMA map (no interleaved copy), canonical FP32 weighted clamped SwiGLU with one BF16 RNE, combine in ascending global expert ID with the shared contribution last and the first contribution assigned, per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Upstream default path preserved.",
-    "Compute the declared gate/up K roots independently, round down projections to BF16, widen remote return roots to FP32, and apply ordered FP32 route scores before the final shared expert."
+    "Compute the declared gate/up K roots independently, round down projections to BF16, widen remote return roots to FP32, and apply ordered FP32 route scores before the final shared expert.",
+    "IsoExec replicated-input mode (kReplicated, colocated TP = EP): every rank holds all rows and their routes; local per-expert row lists and pool copies (no dispatch exchange, no grid sync, no NVLink barrier), the shared expert split by N columns across ranks with an in-kernel h all-gather, BF16 expert roots pushed to the home rank, a register-resident combine in the fixed order (ascending global expert id, shared last), final rows pushed to every peer, per-launch signal sets alternating by launch parity, monotonic producer/combiner counters and bounded (60 s) waits with diagnostics; compile-time phase trace (ISOEXEC_MEGA_TRACE, off). Upstream and dispatch paths unchanged."
    ]
   },
   {
@@ -557,11 +560,12 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/layout/mega_moe.cuh",
    "upstream_sha256": "53008d96b7eeaeec35af54e1400a9a3149625bc39b385611fe544b08c5084b50",
-   "sha256": "6f28ff56feaf3688e50de8027385b28563ebf2211212e2c219af303aee497b2c",
+   "sha256": "ba3a9069e36c8970785b26e1defce128553185cd7bea991d25993d872e7821ea",
    "modified": true,
    "modifications": [
     "IsoExec canonical specialization: per-launch combine-readiness tag from a workspace epoch (MegaMoESignals::isoexec_launch_epoch) instead of %gridid, which repeats across CUDA-graph replays; upstream path unchanged",
-    "Allow FP32 elements in the remote return buffer for a canonical post-down projection, with BF16 remaining the default layout."
+    "Allow FP32 elements in the remote return buffer for a canonical post-down projection, with BF16 remaining the default layout.",
+    "Replicated-input mode: ReplicatedArgs, per-launch done/peer/producer/combiner signals, odd-parity task counters and strides, replicated output rows and flags, shared-expert h rows for every rank's rows."
    ]
   },
   {
@@ -643,9 +647,11 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh",
    "upstream_sha256": "1bf76529e321bd546216ba700ac5e8ca2f321b40486d134ef8465e223b117573",
-   "sha256": "1bf76529e321bd546216ba700ac5e8ca2f321b40486d134ef8465e223b117573",
-   "modified": false,
-   "modifications": []
+   "sha256": "e2cc6ae1c36a10d632fe80cb9f5068720a046f32b124faf71b8d5941bfd23008",
+   "modified": true,
+   "modifications": [
+    "Replicated-input mode: routed counts from shared memory (load_expert_counts), the fetch step as a callback of mainloop, the shared expert's N clusters split into per-rank slices."
+   ]
   },
   {
    "path": "include/deep_jit/backend/cuda/backend.hpp",
@@ -2076,13 +2082,14 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/mega/__init__.py",
    "upstream_sha256": "76ca530af15eaace8f868e091cd8562c93a0266e8d6ae9febed1ef778c95b1ce",
-   "sha256": "a5629b7219aeaa6ffa919c1361e6cad11b20408d9ea38014c7eea1e5ec2608ea",
+   "sha256": "5b6fad3daaea6ae1842767ab3499b531b10e6f043bc66a1a084282d269e5223f",
    "modified": true,
    "modifications": [
     "bf16_mega_moe: optional isoexec_canonical flag selecting the canonical BF16 binding; upstream default unchanged.",
     "Pruned to BF16: remove fp8_fp4_mega_moe (with its isoexec_canonical keyword), get_symm_buffer_for_mega_moe, transform_weights_for_mega_moe and its FP8/FP4 SF helpers; SymmBuffer defaults to mma_type 'bf16xbf16'.",
     "SymmBuffer: the symmetric-memory rendezvous (group size > 1) goes through isoexec.ops.moe.symm_rendezvous.rendezvous instead of torch.distributed._symmetric_memory.rendezvous: torch numbers handle exchanges per process, so a rank that set up a buffer its peers did not would hang the next shared rendezvous; the entry point gathers the group's setup counts first and raises RendezvousSkewError on every rank instead. Same buffer, same handle otherwise.",
-    "Pass the canonical post-down schedule and gate/up K segment count through the Python binding and expose the matching FP32 return-buffer allocation."
+    "Pass the canonical post-down schedule and gate/up K segment count through the Python binding and expose the matching FP32 return-buffer allocation.",
+    "SymmBuffer(replicated=...) and bf16_mega_moe_replicated."
    ]
   },
   {
@@ -2130,7 +2137,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/__init__.py",
    "upstream_sha256": "2b57dde0bc7707eb1f98a9d499618f9e47605fb715a85d91d4fe6716aa9b941e",
-   "sha256": "eda0b01a6b98a6faa1a3e5bd01aaa9935ad794833d44a6c2fce9247e70227272",
+   "sha256": "817718e42e4a73f0e0e420a694261e40d710f0f2fb508f3e87b81bd6411a601e",
    "modified": true,
    "modifications": [
     "Omit upstream testing/legacy imports; public runtime API and initialization retained.",
@@ -2143,7 +2150,8 @@
     "Export the IsoExec router program on the BF16 MegaGate (bf16_mega_gate_isoexec, get_mega_gate_isoexec_config).",
     "Export fp8_ue8m0_gemm_nt and the GLM FP8 MoE bindings (glm_fp8_quantize, glm_fp8_swiglu_quantize, glm_fp8_combine, glm_fp8_expert_rows).",
     "Export glm_bf16_grouped_dgrad and glm_bf16_grouped_wgrad.",
-    "Export glm_bf16_wgrad_bucket and glm_bf16_wgrad_buckets."
+    "Export glm_bf16_wgrad_bucket and glm_bf16_wgrad_buckets.",
+    "Export bf16_mega_moe_replicated."
    ]
   },
   {
