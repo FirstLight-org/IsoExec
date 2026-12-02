@@ -468,7 +468,139 @@
     }
   },
   {
-    "dispatch": "default",
+    "dispatch": "first selector",
+    "case": "alt-901",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "901",
+        "--tp",
+        "1",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/select-alt-901-1796171070075969064.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5",
+        "--weight-shape",
+        "3072",
+        "8192"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-resident-select",
+      "revision": "18075126216700c3bd48cd9a6e41d97464254a63"
+    },
+    "receipt": "shared-bf16-select-alt-901-20261201T192430076022",
+    "output": "select-alt-901-1796171070075969064.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 901,
+          "logical_tp": 1,
+          "local_shard_rank": 0,
+          "local_k": 8192,
+          "leaf_k": 1024,
+          "leaves_per_rank": 8,
+          "root_dtype": "torch.bfloat16",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 8303616,
+          "auto_selected": "sm100dg",
+          "full_words_checked_per_candidate": 8303616,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.00020651519298553467,
+              0.00020836738985963166,
+              0.0002088528999593109
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              34.79521255940199,
+              33.90999045222998,
+              33.86822063475847,
+              33.7264034897089,
+              33.80579873919487,
+              33.79061818122864,
+              33.925799652934074
+            ],
+            "public": [
+              57.279388420283794,
+              57.09461402148008,
+              56.154001504182816,
+              56.21099844574928,
+              55.72340451180935,
+              56.516402401030064,
+              56.38620350509882
+            ],
+            "auto": [
+              43.327989988029,
+              42.5220001488924,
+              42.6627928391099,
+              42.76018589735031,
+              42.87001211196184,
+              42.37079992890358,
+              42.705400846898556
+            ],
+            "on_chip": [
+              42.6360173150897,
+              42.42120776325464,
+              42.43538714945316,
+              42.597390711307526,
+              42.357807978987694,
+              42.48900804668665,
+              42.39280242472887
+            ],
+            "on_chip_regs": [
+              43.75798162072897,
+              42.54882223904133,
+              42.31659695506096,
+              42.75098908692598,
+              43.318187817931175,
+              42.61459689587355,
+              43.18859428167343
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 33.86822063475847,
+            "public": 56.38620350509882,
+            "auto": 42.705400846898556,
+            "on_chip": 42.43538714945316,
+            "on_chip_regs": 42.75098908692598
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "first selector",
     "case": "early-641",
     "gate": 0,
     "source": {
@@ -597,7 +729,7 @@
     }
   },
   {
-    "dispatch": "default",
+    "dispatch": "first selector",
     "case": "tp1-1024",
     "gate": 0,
     "source": {
@@ -720,6 +852,1296 @@
             "auto": 75.99459495395422,
             "on_chip": 76.88819896429777,
             "on_chip_regs": 91.37461893260479
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "first selector",
+    "case": "tp1-512",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "512",
+        "--tp",
+        "1",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/select-tp1-512-1796171054137206805.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-resident-select",
+      "revision": "18075126216700c3bd48cd9a6e41d97464254a63"
+    },
+    "receipt": "shared-bf16-select-tp1-512-20261201T192414137268",
+    "output": "select-tp1-512-1796171054137206805.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 512,
+          "logical_tp": 1,
+          "local_shard_rank": 0,
+          "local_k": 12288,
+          "leaf_k": 1536,
+          "leaves_per_rank": 8,
+          "root_dtype": "torch.bfloat16",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 6291456,
+          "auto_selected": "sm100seg",
+          "full_words_checked_per_candidate": 6291456,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0002529968332964927,
+              0.0002551987417973578,
+              0.00024961307644844055
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              42.7392078563571,
+              40.64259119331837,
+              40.808599442243576,
+              41.40061791986227,
+              41.41461104154587,
+              42.94379614293575,
+              40.920404717326164
+            ],
+            "public": [
+              54.54118363559246,
+              55.35620730370283,
+              54.29040174931288,
+              54.28860895335674,
+              53.48420236259699,
+              54.625398479402065,
+              55.340793915092945
+            ],
+            "auto": [
+              52.63760685920715,
+              52.93779540807009,
+              53.604389540851116,
+              52.465591579675674,
+              52.825803868472576,
+              52.42119077593088,
+              52.722799591720104
+            ],
+            "on_chip": [
+              42.15498920530081,
+              42.66379401087761,
+              42.790197767317295,
+              43.79618912935257,
+              42.36518871039152,
+              42.299204505980015,
+              42.43419971317053
+            ],
+            "on_chip_regs": [
+              58.989389799535275,
+              59.400591999292374,
+              59.50478371232748,
+              60.49580406397581,
+              61.37499585747719,
+              59.1496005654335,
+              59.048994444310665
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 41.40061791986227,
+            "public": 54.54118363559246,
+            "auto": 52.722799591720104,
+            "on_chip": 42.43419971317053,
+            "on_chip_regs": 59.400591999292374
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "first selector",
+    "case": "tp1-513",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "513",
+        "--tp",
+        "1",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/select-tp1-513-1796171035907121464.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-resident-select",
+      "revision": "18075126216700c3bd48cd9a6e41d97464254a63"
+    },
+    "receipt": "shared-bf16-select-tp1-513-20261201T192355907213",
+    "output": "select-tp1-513-1796171035907121464.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 513,
+          "logical_tp": 1,
+          "local_shard_rank": 0,
+          "local_k": 12288,
+          "leaf_k": 1536,
+          "leaves_per_rank": 8,
+          "root_dtype": "torch.bfloat16",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 6303744,
+          "auto_selected": "sm100dg",
+          "full_words_checked_per_candidate": 6303744,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.00025292826467193663,
+              0.00025517179165035486,
+              0.00024958557332865894
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              49.12600852549076,
+              47.963811084628105,
+              48.24800416827202,
+              47.90660459548235,
+              48.412405885756016,
+              47.90499806404114,
+              48.306211829185486
+            ],
+            "public": [
+              68.95121186971664,
+              67.05981213599443,
+              67.30419117957354,
+              67.72999186068773,
+              66.92521274089813,
+              67.50619504600763,
+              67.37459916621447
+            ],
+            "auto": [
+              72.86579348146915,
+              71.87558803707361,
+              72.86579348146915,
+              72.30779156088829,
+              72.01421540230513,
+              72.76979740709066,
+              72.77659606188536
+            ],
+            "on_chip": [
+              72.78819102793932,
+              72.64560554176569,
+              72.33319338411093,
+              72.9080056771636,
+              72.26639427244663,
+              72.21680134534836,
+              72.85918109118938
+            ],
+            "on_chip_regs": [
+              72.77140393853188,
+              72.81082216650248,
+              73.01799487322569,
+              73.25340993702412,
+              72.88178894668818,
+              72.8418119251728,
+              72.85419851541519
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 48.24800416827202,
+            "public": 67.37459916621447,
+            "auto": 72.76979740709066,
+            "on_chip": 72.64560554176569,
+            "on_chip_regs": 72.85419851541519
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "first selector",
+    "case": "tp2-1536",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "1536",
+        "--tp",
+        "2",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/select-tp2-1536-1796171096468370552.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-resident-select",
+      "revision": "18075126216700c3bd48cd9a6e41d97464254a63"
+    },
+    "receipt": "shared-bf16-select-tp2-1536-20261201T192456468430",
+    "output": "select-tp2-1536-1796171096468370552.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 1536,
+          "logical_tp": 2,
+          "local_shard_rank": 0,
+          "local_k": 6144,
+          "leaf_k": 1536,
+          "leaves_per_rank": 4,
+          "root_dtype": "torch.float32",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 18874368,
+          "auto_selected": "sm100dg",
+          "full_words_checked_per_candidate": 18874368,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0016552322776988149,
+              0.0016588695580139756,
+              0.0016559581272304058
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              59.165386483073235,
+              56.12061358988285,
+              56.765018962323666,
+              56.42480682581663,
+              55.77199626713991,
+              56.97598680853844,
+              56.656007654964924
+            ],
+            "public": [
+              64.31299261748791,
+              65.08380174636841,
+              64.36938419938087,
+              64.17760159820318,
+              63.988007605075836,
+              63.86900786310434,
+              63.39841056615114
+            ],
+            "auto": [
+              59.424806386232376,
+              59.4492070376873,
+              59.455796144902706,
+              60.73000840842724,
+              60.41999440640211,
+              60.13759411871433,
+              59.89039782434702
+            ],
+            "on_chip": [
+              60.881790705025196,
+              60.0096071138978,
+              60.39480213075876,
+              59.42699499428272,
+              60.75080018490553,
+              60.73398981243372,
+              60.428609140217304
+            ],
+            "on_chip_regs": [
+              71.17621134966612,
+              71.16459310054779,
+              71.19800429791212,
+              70.89199498295784,
+              69.93019487708807,
+              70.95879409462214,
+              70.77979389578104
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 56.656007654964924,
+            "public": 64.17760159820318,
+            "auto": 59.89039782434702,
+            "on_chip": 60.428609140217304,
+            "on_chip_regs": 70.95879409462214
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "first selector",
+    "case": "tp2-901",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "901",
+        "--tp",
+        "2",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/select-tp2-901-1796171113009355493.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-resident-select",
+      "revision": "18075126216700c3bd48cd9a6e41d97464254a63"
+    },
+    "receipt": "shared-bf16-select-tp2-901-20261201T192513009408",
+    "output": "select-tp2-901-1796171113009355493.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 901,
+          "logical_tp": 2,
+          "local_shard_rank": 0,
+          "local_k": 6144,
+          "leaf_k": 1536,
+          "leaves_per_rank": 4,
+          "root_dtype": "torch.float32",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 11071488,
+          "auto_selected": "sm100dg",
+          "full_words_checked_per_candidate": 11071488,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0016554007306694984,
+              0.001660692971199751,
+              0.0016545490361750126
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              39.107003249228,
+              36.12858708947897,
+              37.36380022019148,
+              36.34239546954632,
+              37.19560336321592,
+              38.765184581279755,
+              36.06081008911133
+            ],
+            "public": [
+              45.19079811871052,
+              47.03078884631395,
+              44.62499637156725,
+              44.27158273756504,
+              44.7325874119997,
+              46.277791261672974,
+              46.229991130530834
+            ],
+            "auto": [
+              41.502807289361954,
+              42.078783735632896,
+              42.80298016965389,
+              40.57539626955986,
+              40.61679355800152,
+              41.732192039489746,
+              42.09098406136036
+            ],
+            "on_chip": [
+              41.160802356898785,
+              41.491189040243626,
+              42.26318560540676,
+              43.207197450101376,
+              40.36920145153999,
+              40.8475985750556,
+              40.65998364239931
+            ],
+            "on_chip_regs": [
+              52.581215277314186,
+              52.40498576313257,
+              52.64780484139919,
+              55.90519867837429,
+              54.732197895646095,
+              52.343402057886124,
+              52.59660538285971
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 37.19560336321592,
+            "public": 45.19079811871052,
+            "auto": 41.732192039489746,
+            "on_chip": 41.160802356898785,
+            "on_chip_regs": 52.59660538285971
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "first selector",
+    "case": "tp4-1536",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "1536",
+        "--tp",
+        "4",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/select-tp4-1536-1796171085536602553.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-resident-select",
+      "revision": "18075126216700c3bd48cd9a6e41d97464254a63"
+    },
+    "receipt": "shared-bf16-select-tp4-1536-20261201T192445536685",
+    "output": "select-tp4-1536-1796171085536602553.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 1536,
+          "logical_tp": 4,
+          "local_shard_rank": 0,
+          "local_k": 3072,
+          "leaf_k": 1536,
+          "leaves_per_rank": 2,
+          "root_dtype": "torch.float32",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 18874368,
+          "auto_selected": "sm100dg",
+          "full_words_checked_per_candidate": 18874368,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0016628147568553686,
+              0.001656626700423658,
+              0.0016618487425148487
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              33.7779987603426,
+              31.77120815962553,
+              33.08400046080351,
+              31.889602541923523,
+              32.58059732615948,
+              33.26639998704195,
+              31.800800934433937
+            ],
+            "public": [
+              36.6932014003396,
+              38.687209598720074,
+              35.97899340093136,
+              36.08700353652239,
+              36.07659600675106,
+              37.71539777517319,
+              38.06441091001034
+            ],
+            "auto": [
+              34.07218027859926,
+              34.328014589846134,
+              34.61339510977268,
+              33.09538587927818,
+              34.059793688356876,
+              33.87641627341509,
+              34.13360100239515
+            ],
+            "on_chip": [
+              33.80379639565945,
+              33.95038656890392,
+              34.050014801323414,
+              35.672797821462154,
+              33.7761826813221,
+              33.751409500837326,
+              33.958605490624905
+            ],
+            "on_chip_regs": [
+              36.269985139369965,
+              36.88719589263201,
+              37.2178154066205,
+              38.19840494543314,
+              38.78241404891014,
+              36.15219611674547,
+              36.54458560049534
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 32.58059732615948,
+            "public": 36.6932014003396,
+            "auto": 34.07218027859926,
+            "on_chip": 33.95038656890392,
+            "on_chip_regs": 36.88719589263201
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "first selector",
+    "case": "tp8-641",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "641",
+        "--tp",
+        "8",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/select-tp8-641-1796171125266688645.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-resident-select",
+      "revision": "18075126216700c3bd48cd9a6e41d97464254a63"
+    },
+    "receipt": "shared-bf16-select-tp8-641-20261201T192525266740",
+    "output": "select-tp8-641-1796171125266688645.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 641,
+          "logical_tp": 8,
+          "local_shard_rank": 0,
+          "local_k": 1536,
+          "leaf_k": 1536,
+          "leaves_per_rank": 1,
+          "root_dtype": "torch.float32",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 7876608,
+          "auto_selected": "sm100seg",
+          "full_words_checked_per_candidate": 7876608,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0016554315807297826,
+              0.0016599473310634494,
+              0.0016570300795137882
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              12.387800961732864,
+              11.433614417910576,
+              11.95759978145361,
+              12.057390995323658,
+              11.89562026411295,
+              12.956210412085056,
+              11.885398998856544
+            ],
+            "public": [
+              19.38878558576107,
+              18.085399642586708,
+              18.100417219102383,
+              18.158205784857273,
+              18.126005306839943,
+              17.847400158643723,
+              18.266797997057438
+            ],
+            "auto": [
+              17.763394862413406,
+              17.801602371037006,
+              18.363003619015217,
+              17.672590911388397,
+              17.712381668388844,
+              17.622788436710835,
+              17.69361551851034
+            ],
+            "on_chip": [
+              14.067208394408226,
+              13.753608800470829,
+              13.73921986669302,
+              14.53401055186987,
+              14.055403880774975,
+              13.992609456181526,
+              13.67698423564434
+            ],
+            "on_chip_regs": [
+              14.086812734603882,
+              13.959989883005619,
+              13.712001964449883,
+              14.06441442668438,
+              13.825204223394394,
+              13.655400834977627,
+              14.02979250997305
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 11.95759978145361,
+            "public": 18.126005306839943,
+            "auto": 17.712381668388844,
+            "on_chip": 13.992609456181526,
+            "on_chip_regs": 13.959989883005619
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "cluster-eligible selector",
+    "case": "tp1-513",
+    "gate": 0,
+    "source": {
+      "card": 5,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "5",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "513",
+        "--tp",
+        "1",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/cluster-tp1-513-1796171296777360990.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-release-root",
+      "revision": "6078d3b40d024781cb2844b50623042b30e436b0"
+    },
+    "receipt": "shared-bf16-cluster-tp1-513-20261201T192816777416",
+    "output": "cluster-tp1-513-1796171296777360990.json",
+    "result": {
+      "device_uuid": "087b0f09-0d22-7908-e4cb-bb49fd81a455",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 513,
+          "logical_tp": 1,
+          "local_shard_rank": 0,
+          "local_k": 12288,
+          "leaf_k": 1536,
+          "leaves_per_rank": 8,
+          "root_dtype": "torch.bfloat16",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 6303744,
+          "auto_selected": "sm100seg",
+          "full_words_checked_per_candidate": 6303744,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.00025292826467193663,
+              0.00025517179165035486,
+              0.00024958557332865894
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              49.36801269650459,
+              48.442417755723,
+              48.362393863499165,
+              47.684600576758385,
+              48.24500065296888,
+              48.32099657505751,
+              48.155803233385086
+            ],
+            "public": [
+              69.07838396728039,
+              67.11960304528475,
+              67.27580912411213,
+              67.73038767278194,
+              67.28239823132753,
+              67.06821732223034,
+              67.55639333277941
+            ],
+            "auto": [
+              66.8687978759408,
+              66.4643943309784,
+              65.94599690288305,
+              66.06599781662226,
+              65.8154021948576,
+              66.3295853883028,
+              66.3223909214139
+            ],
+            "on_chip": [
+              72.99818098545074,
+              71.99260871857405,
+              72.3161967471242,
+              72.5636025890708,
+              71.85959257185459,
+              72.04501889646053,
+              71.65221031755209
+            ],
+            "on_chip_regs": [
+              73.23259487748146,
+              72.77338299900293,
+              72.52860814332962,
+              73.00321012735367,
+              72.9511957615614,
+              72.83720187842846,
+              72.89319764822721
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 48.32099657505751,
+            "public": 67.28239823132753,
+            "auto": 66.3223909214139,
+            "on_chip": 72.04501889646053,
+            "on_chip_regs": 72.89319764822721
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "cluster-eligible selector",
+    "case": "tp1-640",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "640",
+        "--tp",
+        "1",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/cluster-tp1-640-1796171370871634090.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-release-root",
+      "revision": "6078d3b40d024781cb2844b50623042b30e436b0"
+    },
+    "receipt": "shared-bf16-cluster-tp1-640-20261201T192930871695",
+    "output": "cluster-tp1-640-1796171370871634090.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 640,
+          "logical_tp": 1,
+          "local_shard_rank": 0,
+          "local_k": 12288,
+          "leaf_k": 1536,
+          "leaves_per_rank": 8,
+          "root_dtype": "torch.bfloat16",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 7864320,
+          "auto_selected": "sm100seg",
+          "full_words_checked_per_candidate": 7864320,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0002521142305340618,
+              0.0002536462270654738,
+              0.00025585017283447087
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              49.65681582689285,
+              47.47440107166767,
+              47.12978843599558,
+              47.19281569123268,
+              47.45200276374817,
+              47.99219314008951,
+              47.683389857411385
+            ],
+            "public": [
+              72.9431863874197,
+              74.04838688671589,
+              72.9226041585207,
+              72.94220849871635,
+              72.4439974874258,
+              71.92699704319239,
+              71.89579773694277
+            ],
+            "auto": [
+              69.95880976319313,
+              70.71560248732567,
+              70.95960900187492,
+              70.90459112077951,
+              70.25981321930885,
+              70.42901124805212,
+              70.29359694570303
+            ],
+            "on_chip": [
+              72.92481604963541,
+              73.47420323640108,
+              73.71560204774141,
+              74.37239401042461,
+              72.92800582945347,
+              72.96998519450426,
+              73.36118724197149
+            ],
+            "on_chip_regs": [
+              73.55359848588705,
+              73.05799517780542,
+              73.30919615924358,
+              73.15280381590128,
+              74.86639078706503,
+              73.058414272964,
+              73.3500113710761
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 47.47440107166767,
+            "public": 72.9226041585207,
+            "auto": 70.42901124805212,
+            "on_chip": 73.36118724197149,
+            "on_chip_regs": 73.30919615924358
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "cluster-eligible selector",
+    "case": "tp1-641",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "641",
+        "--tp",
+        "1",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/cluster-tp1-641-1796171381128266825.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-release-root",
+      "revision": "6078d3b40d024781cb2844b50623042b30e436b0"
+    },
+    "receipt": "shared-bf16-cluster-tp1-641-20261201T192941128382",
+    "output": "cluster-tp1-641-1796171381128266825.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 641,
+          "logical_tp": 1,
+          "local_shard_rank": 0,
+          "local_k": 12288,
+          "leaf_k": 1536,
+          "leaves_per_rank": 8,
+          "root_dtype": "torch.bfloat16",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 7876608,
+          "auto_selected": "sm100dg",
+          "full_words_checked_per_candidate": 7876608,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0002524848678149283,
+              0.00025379337603226304,
+              0.00025572467711754143
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              58.08440037071705,
+              57.293009012937546,
+              57.15938750654459,
+              56.884181685745716,
+              56.92858248949051,
+              57.64779634773731,
+              58.22060629725456
+            ],
+            "public": [
+              71.78219966590405,
+              73.86340294033289,
+              71.17560598999262,
+              71.56420033425093,
+              71.47120777517557,
+              72.22299464046955,
+              73.50840605795383
+            ],
+            "auto": [
+              63.70600312948227,
+              64.02281578630209,
+              65.30440878123045,
+              63.44439461827278,
+              64.34100214391947,
+              65.19660819321871,
+              64.27520420402288
+            ],
+            "on_chip": [
+              64.97141439467669,
+              63.85080050677061,
+              63.90879862010479,
+              65.49081299453974,
+              64.80119191110134,
+              63.564395532011986,
+              64.12977818399668
+            ],
+            "on_chip_regs": [
+              65.61961490660906,
+              65.87039679288864,
+              65.04380144178867,
+              64.87718783318996,
+              65.5443873256445,
+              65.19039161503315,
+              65.52259437739849
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 57.293009012937546,
+            "public": 71.78219966590405,
+            "auto": 64.27520420402288,
+            "on_chip": 64.12977818399668,
+            "on_chip_regs": 65.52259437739849
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dispatch": "cluster-eligible selector",
+    "case": "tp4-1536",
+    "gate": 0,
+    "source": {
+      "card": 3,
+      "cmd": [
+        "/raid/user_data/akj2/glm53-attn/scripts/gate_resume.sh",
+        "3",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/lowprio_kernel_job.py",
+        "/raid/user_data/akj2/isoexec-runtime-release-20261120/venv/bin/python",
+        "scripts/check_sm100_row_tree.py",
+        "/tmp/akj2-glm53-rollout-20261201/GLM-5.3-Flash-BF16",
+        "--rows",
+        "1536",
+        "--tp",
+        "4",
+        "--output",
+        "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/cluster-tp4-1536-1796171391444033486.json",
+        "--rounds",
+        "7",
+        "--replays",
+        "5"
+      ],
+      "repo": "/tmp/akj2-glm53-rollout-20261201/dense-release-root",
+      "revision": "6078d3b40d024781cb2844b50623042b30e436b0"
+    },
+    "receipt": "shared-bf16-cluster-tp4-1536-20261201T192951444089",
+    "output": "cluster-tp4-1536-1796171391444033486.json",
+    "result": {
+      "device_uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+      "scope": "local root producer on one physical device; logical_tp is the shard geometry",
+      "runs": [
+        {
+          "runtime_rows": 1536,
+          "logical_tp": 4,
+          "local_shard_rank": 0,
+          "local_k": 3072,
+          "leaf_k": 1536,
+          "leaves_per_rank": 2,
+          "root_dtype": "torch.float32",
+          "target_batch": 128,
+          "preceding_captured_weight_update_words": 18874368,
+          "auto_selected": "sm100dg",
+          "full_words_checked_per_candidate": 18874368,
+          "native_vllm": {
+            "method": "UnquantizedLinearMethod",
+            "implementation": "default_unquantized_gemm",
+            "stock_aten_cuda": {
+              "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+              "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+              "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+              "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+            },
+            "local_output_dtype": "torch.bfloat16",
+            "relative_l2_per_input": [
+              0.0016628147568553686,
+              0.001656626700423658,
+              0.0016618487425148487
+            ]
+          },
+          "rounds_us": {
+            "native_vllm": [
+              33.23778510093689,
+              31.725410372018814,
+              30.514411628246307,
+              30.446797609329224,
+              31.34980797767639,
+              33.06521102786064,
+              30.30060324817896
+            ],
+            "public": [
+              37.22100518643856,
+              38.15460950136185,
+              35.841204226017,
+              35.707815550267696,
+              35.86278762668371,
+              37.550413981080055,
+              36.5949934348464
+            ],
+            "auto": [
+              33.91881473362446,
+              34.364406019449234,
+              33.86419266462326,
+              31.967204995453358,
+              32.33018796890974,
+              34.27600022405386,
+              33.929990604519844
+            ],
+            "on_chip": [
+              33.637601882219315,
+              33.80661364644766,
+              33.30218605697155,
+              33.823796547949314,
+              31.906994991004467,
+              34.04261078685522,
+              33.35741348564625
+            ],
+            "on_chip_regs": [
+              36.80239897221327,
+              36.7295928299427,
+              36.336202174425125,
+              36.390405148267746,
+              37.06379793584347,
+              36.80880181491375,
+              36.40919458121061
+            ]
+          },
+          "clean_rounds": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "median_us": {
+            "native_vllm": 31.34980797767639,
+            "public": 36.5949934348464,
+            "auto": 33.91881473362446,
+            "on_chip": 33.637601882219315,
+            "on_chip_regs": 36.7295928299427
           }
         }
       ]
