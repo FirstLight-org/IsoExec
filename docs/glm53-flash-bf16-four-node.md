@@ -26,46 +26,216 @@ At revision `f96fd8a1`, which adds a faster small-batch MoE combine, a one-card 
 
 The full official BF16 checkpoint passed the static four-node placement and parameter-inventory check. Both large-batch launchers passed SkyRL configuration validation. At revision `07934551`, the four-node declaration and the TP4 four-card serving control both produce full-model program digest `b7c98aebb6cadec4` and 45-layer schedule digest `dee5431c9b5e130d` for the official BF16 weights. The worker identity check compares the loaded IsoExec program with the four-node declaration before serving timed requests. On two B200 GPUs, the TP2 dense down projection matched the TP1 reference on all 4,096 output words per rank. The two-rank CPU expert-exchange tests also check input and parameter gradients, including ranks with zero home tokens. A 32-rank host test of the actual Megatron optimizer-shard filter counts the already-reduced shared and router gradients once in the clipping norm. Two Gloo ranks also reproduced the full gradient norm and every parameter gradient of a single-copy reference, including uneven token ownership. Physical EP32 clipping and update remain part of the training check. The 32-GPU training comparison and its 1.10 performance target still require a measured run on the allocation.
 
-## Install the pinned runtime
+## Four-node runbook
 
-Use the same absolute paths and runtime on all hosts. Model, data, source trees and run outputs can reside on shared storage. A node-local optimizer directory avoids sending FP32 Adam state to shared storage on every step. The full model has 34 KDA and 11 sparse-attention blocks, with three dense feed-forward blocks and 42 routed-expert blocks. The paper's first four layers exercise both attention types and one routed block. The first KDA plus routed-expert combination appears at zero-based layer 4. The official checkpoint needs about 599 GiB. Its language tower contains approximately 313.3B parameters. The trainer’s FP32 Adam files require at least 876.85 GiB per eight-GPU node on native and 977.72 GiB on IsoExec, before bucket alignment and other files. Provision storage for each arm under a distinct path. [Training capacity and optimizer I/O](glm53-flash-bf16-training-capacity.md)
+The comparison runs the IsoExec arm first and the native arm second, each on its own Ray cluster started from that arm's node environment. Ray workers inherit the environment of `ray start`, and a job's runtime environment can override a variable but never remove one, so a setting exported before `ray start` would reach every worker of the arm. Run the steps below in order. Once the paths, addresses and interconnect settings of step 1 match the allocation, every command can be pasted as written. Steps 1 through 5 use only CPUs; steps 6 through 9 need the four reserved hosts with idle GPUs.
 
-Set these variables on **every** node. Substitute the allocation's paths and interconnect settings. Use a CUDA 13 toolkit compatible with the installed driver. This checkout targets SM100 and was exercised with CUDA 13.2, GCC 13 and driver 595.58.03 on B200. The host needs Git, uv, GNU Make, patch, CUDA headers and driver stubs, and libnuma.
+### 1. Set the node environment
+
+Write these exports into a file on the shared mount and source it in every shell on every node, including the shells that start Ray, build the prebuilt store and launch the arms. Substitute the allocation's paths, addresses and interconnect settings. Use a CUDA 13 toolkit compatible with the installed driver. This checkout targets SM100 and was exercised with CUDA 13.2, GCC 13 and driver 595.58.03 on B200. The hosts need Git, uv, GNU Make, patch, CUDA headers and driver stubs, and libnuma.
 
 ```bash
 export CODE=/shared/project/glm53-code RUNTIME=/local/glm53-runtime
 export BF16_MODEL=/shared/models/GLM-5.3-Flash-BF16 DATA_DIR=/shared/data/gsm8k
+export CHECKPOINT_MANIFEST=/shared/models/GLM-5.3-Flash-BF16.manifest.json
 export RUN_ROOT=/shared/results/glm53-bf16-production-01 ADAM_ROOT=/local/nvme/glm53-adam
 export CUDA_HOME=/usr/local/cuda-13.2 CXX=g++-13 TORCH_CUDA_ARCH_LIST=10.0a
-export PATH="$CUDA_HOME/bin:$PATH"
+export PY="$RUNTIME/venv/bin/python" PATH="$RUNTIME/venv/bin:$CUDA_HOME/bin:$PATH"
+export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym" RAY_DEDUP_LOGS=0
+export SKYRL_COMMIT=6358e3885075f17107f49ee884947d63a5285030
+export HEAD_IP=10.0.0.10 NODE_IP=10.0.0.10 NODE_RANK=0     # node 0's address; this node's address and rank (0-3)
+# The site's NCCL and InfiniBand settings, identical on every node (for example NCCL_IB_HCA, NCCL_SOCKET_IFNAME).
 ```
 
-Fetch the sources once on a shared mount, or at the same revision on each node. Keep the exact IsoExec commit from the handoff. Clone the integration branch into the shared tree and record that commit before starting. The environment manifest pins the SkyRL commit and the SHA-256 of its dependency lock.
+Model, data, source trees and run outputs can reside on shared storage, and `RUN_ROOT` must be shared because every node writes into it. Give each comparison a fresh `RUN_ROOT` basename, which also names the W&B group and the optimizer subdirectory. A node-local `ADAM_ROOT` keeps the FP32 Adam state, which the trainer reads and writes in full on every step, off shared storage. The official checkpoint needs about 599 GiB, and its language tower holds about 313.3B parameters in 34 KDA and 11 sparse-attention blocks, with three dense feed-forward blocks and 42 routed-expert blocks. The Adam files need at least 876.85 GiB per eight-GPU node on native and 977.72 GiB on IsoExec before alignment and other files. The check before each arm requires 5% more than that free under `ADAM_ROOT` on every node, and each arm deletes its own files on every node when it ends, so the second arm finds the same space as the first. [Training capacity and optimizer I/O](glm53-flash-bf16-training-capacity.md)
+
+### 2. Fetch and pin the sources
+
+Fetch the sources once on the shared mount.
 
 ```bash
-mkdir -p "$CODE"
-cd "$CODE"
+mkdir -p "$CODE" && cd "$CODE"
 git clone --branch integration/glm53-bf16-skyrl --single-branch https://github.com/FirstLight-org/IsoExec.git
-git clone --branch integration/isoexec-b200-models --single-branch https://github.com/zanderjiang/SkyRL.git
-git -C SkyRL checkout --detach b14c403fe50059670cd663e62e35ee955f432693
+git clone https://github.com/zanderjiang/SkyRL.git
+git -C SkyRL checkout --detach "$SKYRL_COMMIT"
 git -C IsoExec rev-parse HEAD
 ```
 
-Install once per private runtime on every host. The wheel set is pinned to Python 3.12.13, torch 2.14.0, vLLM 0.33.0, Megatron-Core 0.21 and Megatron-Bridge 0.8. Setup downloads locked wheels and pinned sources. Build the B200 sleep/wake allocator into each runtime before starting Ray. The allocator builder verifies the upstream sources before replacing its own runtime extension.
+Compare the printed IsoExec commit with the commit named in the handoff and add `export ISOEXEC_COMMIT=` with that commit to the environment file of node 0. The launcher refuses an arm whose IsoExec or SkyRL checkout is at another commit or has uncommitted changes, and the check before each arm requires every node to import both packages from the same paths at the same commits. `SKYRL_COMMIT` builds on `b14c403f`, whose dependency lock the environment manifest pins and the launcher checks. It records each audited step in `steps.jsonl`, keeps the coordinator's audit log through the trainer's logging setup, and times the old-logprob forward, the forward/backward and the optimizer step apart.
+
+### 3. Install the pinned runtime
+
+Install once per private runtime on every host. The wheel set is pinned to Python 3.12.13, torch 2.14.0, vLLM 0.33.0, Megatron-Core 0.21 and Megatron-Bridge 0.8. Setup downloads locked wheels and pinned sources. The B200 sleep/wake allocator is built into each runtime before Ray starts, and both arms load it. The allocator builder verifies the upstream sources before replacing its own runtime extension, and each arm's `inputs.json` records the allocator's hash.
 
 ```bash
 cd "$CODE/IsoExec"
 make setup-dev ISOEXEC_ROOT="$RUNTIME"
-export PY="$RUNTIME/venv/bin/python"
 uv pip install --python "$PY" --no-deps -e "$CODE/SkyRL" -e "$CODE/SkyRL/skyrl-gym"
 make check-env ISOEXEC_ROOT="$RUNTIME"
 allocator=$("$PY" -c 'import importlib.util; print(importlib.util.find_spec("vllm.cumem_allocator").origin)')
 "$PY" examples/skyrl/build_vllm_allocator.py "$allocator"
 sha256sum "$allocator"
-export PATH="$RUNTIME/venv/bin:$PATH"
-export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym"
-export RAY_DEDUP_LOGS=0
 ```
+
+### 4. Stage and record the inputs
+
+On one node, download the BF16 release at its pinned revision, write the checkpoint manifest and generate the full GSM8K train and validation parquet files. Both arms consume the same files.
+
+```bash
+mkdir -p "$RUN_ROOT"
+hf download zai-org/GLM-5.3-Flash-BF16 --revision f9fed3bbc82291073373d67452e9f25317ef7577 --local-dir "$BF16_MODEL"
+"$PY" "$CODE/IsoExec/examples/skyrl/glm53_flash_run_record.py" checkpoint-manifest "$BF16_MODEL" \
+  --output "$CHECKPOINT_MANIFEST"
+"$PY" "$CODE/SkyRL/examples/train/gsm8k/gsm8k_dataset.py" --output_dir "$DATA_DIR"
+sha256sum "$DATA_DIR"/{train,validation}.parquet | tee "$RUN_ROOT/dataset.sha256"
+```
+
+The manifest command reads all 599 GiB once. It compares every file's size and SHA-256 with the Hub's LFS record, or its git blob with the Hub's, at the pinned revision. It fails on any difference, missing or extra file, and otherwise writes each file's size and hash. At launch each arm checks the checkpoint's file list and sizes, `config.json` and the weight index against this manifest, and records the manifest's own hash beside the GSM8K hashes.
+
+### 5. Validate both arms
+
+The validation builds and checks each arm's SkyRL configuration without Ray or GPUs and writes the resolved configuration. The report then lists every key in which the two configurations differ.
+
+```bash
+cd "$CODE/IsoExec"
+bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --validate-only
+bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16 --validate-only
+"$PY" examples/skyrl/report_glm53_flash_gsm8k.py --diff-configs \
+  "$RUN_ROOT"/validated-config-{native,isoexec}.json > "$RUN_ROOT/config-differences.json"
+```
+
+The last command exits with 1 if a difference has no recorded justification. The justified differences are IsoExec's own configuration block and worker environment, including `ISOEXEC_GLM53_EP_OVERLAP=replicated_direct`, the expert path of every serving measurement. Next comes `VLLM_PLUGINS`, which lists IsoExec's two plugins in its arm and every other installed vLLM plugin in the native arm. The remaining keys are stock settings that IsoExec's model replaces, namely the native engines' BF16 cache dtype and 64-token prefix unit, the language-only flags, stock Megatron's router score function, its parameter transpose cache, three recomputation fields (neither arm recomputes) and sequence parallelism. The native configuration holds no `ISOEXEC_*` variable. The report applies the same check to the configurations the two runs actually resolved.
+
+### 6. Check the fabric and placement before starting Ray
+
+With the GPUs idle and Ray not yet running, record NCCL placement on the reserved hosts. Run the engine command separately on each node, then launch the trainer command concurrently on all four. Each launch records the global rank, hostname and boot ID, physical GPU UUID, process-visible CUDA ordinal, and observed TP and EP group membership. The trainer check requires eight distinct devices on each of four hosts. Its EP32 group verifies 4 KiB at both the receiving and returning endpoints for all 1,024 directed pairs, including 768 between hosts. Each TP8/EP8 engine should report 64 host-local pairs. A rank-zero JSON file records each launch.
+
+```bash
+cd "$CODE/IsoExec"
+DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
+torchrun --standalone --nproc-per-node=8 -m isoexec.models.glm5_3_flash.preflight \
+  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side engine --skip memory,prebuilt \
+  --rank-receipt "$RUN_ROOT/ranks-engine-${NODE_RANK}.json"
+torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$HEAD_IP" --master-port=29642 -m isoexec.models.glm5_3_flash.preflight \
+  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side trainer --skip memory,prebuilt \
+  --rank-receipt "$RUN_ROOT/ranks-trainer.json"
+```
+
+### 7. Build the IsoExec prebuilt store
+
+A kernel compiled inside a step stalls that step for seconds to minutes, so the IsoExec processes load every compiled artefact from one prebuilt store. While it prepares its loaded layers, each engine launches every row class of the DeepGEMM kernels its placement uses once on temporary operands (`prebuilt_sweep.warm_engine`), and the trainer warms its own list when it places its first GLM layer. Both lists are derived from the declaration and the checkpoint the same way the layers choose their providers. With an empty store the engine warm alone compiles for about four minutes; with the kernels present it only loads them. The store is keyed by toolchain and source bytes, never by host or path, so the four nodes share `$RUN_ROOT/prebuilt`.
+
+On node 0, build the torch extensions of the deployment's list (CPU) and compile both sides' kernel lists on one GPU. Then, on every node, verify the extensions and replay both sides' lists with compilation forbidden. The replay fails with `ISOEXEC_PREBUILT_MISSING`, naming the artefact, if anything is absent. Last, the listing on node 0 exits with 1 and prints every signature the store lacks. Every command runs with the engines' expert path.
+
+```bash
+cd "$CODE/IsoExec"
+export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt" ISOEXEC_GLM53_EP_OVERLAP=replicated_direct
+DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
+LABELS=$("$PY" -c 'from isoexec.models.glm5_3_flash.preflight import PREBUILT_LABELS; print(",".join(PREBUILT_LABELS))')
+# Node 0
+"$PY" -m isoexec.ops.prebuilt build --dir "$ISOEXEC_PREBUILT_DIR" --only "$LABELS"
+CUDA_VISIBLE_DEVICES=0 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" \
+  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --sweep
+# Every node, after node 0 has finished
+"$PY" -m isoexec.ops.prebuilt verify --dir "$ISOEXEC_PREBUILT_DIR" --only "$LABELS"
+CUDA_VISIBLE_DEVICES=0 ISOEXEC_PREBUILT_ONLY=1 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep \
+  --deployment "$DEP" --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --replay
+# Node 0, last
+"$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" --config "$BF16_MODEL/config.json" \
+  --dir "$ISOEXEC_PREBUILT_DIR"
+unset ISOEXEC_GLM53_EP_OVERLAP
+```
+
+The production run does not set `ISOEXEC_DG_JIT_SEAL`. The replay has already shown that the store holds every kernel, and a seal would turn a kernel the lists missed into a failed run instead of a slower first step, which the comparison excludes. The launcher lists the store before and after the arm, and every IsoExec process writes its cold-start record, so the report shows each kernel the run compiled instead of loading. A rehearsal can export `ISOEXEC_DG_JIT_SEAL=load` before the IsoExec arm to fail at the first such compile.
+
+### 8. Run the IsoExec arm
+
+On every node, stop any running Ray and start it from the IsoExec node environment, which adds only the store to the common environment.
+
+```bash
+ray stop --force
+export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt"
+# Node 0
+ray start --head --node-ip-address="$NODE_IP" --port=6379 --num-gpus=8
+# Each of nodes 1-3
+ray start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" --num-gpus=8
+```
+
+Then launch the arm on node 0, and run `ray stop --force` on every node after it returns.
+
+```bash
+cd "$CODE/IsoExec"
+export RAY_ADDRESS="$HEAD_IP:6379"
+bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --wandb
+```
+
+Before anything starts on a GPU, the launcher records the arm's inputs and checks the cluster with one Ray task per node. It requires the pinned commits with clean trees, the checkpoint against its manifest, four Ray nodes with eight idle B200 GPUs each, no GPU with a thermal, power-brake or hardware clock slowdown or an uncorrected ECC error, and one Python, package set, driver and nvcc on every node. It also requires enough free optimizer storage, a run directory that every node writes and node 0 reads, the same GSM8K bytes and checkpoint shards everywhere, an unlimited locked-memory limit where InfiniBand is present, and a reachable W&B. In the IsoExec arm the Ray daemons may repeat the launcher's IsoExec settings but not add or change one, and the store must pass the extension verification and the kernel listing of step 7. A failed check prints its reasons, moves `$RUN_ROOT/isoexec` aside to `isoexec.rejected-<time>` and exits with 1, so the same command runs again once the cause is fixed. The run itself takes the GPUs only after these checks, returns SkyRL's exit code and writes it to `rc.txt`.
+
+### 9. Run the native arm
+
+On every node, stop the IsoExec cluster and start Ray from the native node environment, which holds no IsoExec setting.
+
+```bash
+ray stop --force
+unset $(compgen -e | grep '^ISOEXEC_')
+# Node 0
+ray start --head --node-ip-address="$NODE_IP" --port=6379 --num-gpus=8
+# Each of nodes 1-3
+ray start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" --num-gpus=8
+```
+
+Then launch the arm on node 0, and run `ray stop --force` on every node after it returns.
+
+```bash
+cd "$CODE/IsoExec"
+export RAY_ADDRESS="$HEAD_IP:6379"
+bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16 --wandb
+```
+
+The native arm is stock SkyRL, vLLM and Megatron. The launcher removes every IsoExec setting from its own environment and gives the Ray workers a `VLLM_PLUGINS` that names every installed vLLM plugin except IsoExec's two, since an unset `VLLM_PLUGINS` loads all plugins and IsoExec's would import the `isoexec` package. The cluster check fails the native arm if any node's Ray daemon carries an `ISOEXEC_*` variable or if loading that plugin selection on any node imports `isoexec`. During the run the observer records how many `isoexec` modules every engine and trainer process holds after loading its model, at each engine sleep and at placement, and reads the native engines' loaded model without importing IsoExec.
+
+### 10. Compare the arms
+
+```bash
+cd "$CODE/IsoExec"
+"$PY" examples/skyrl/report_glm53_flash_gsm8k.py "$RUN_ROOT" --require-profile bf16 \
+  --csv "$RUN_ROOT/paper-table.csv" --markdown "$RUN_ROOT/paper-table.md" | tee "$RUN_ROOT/comparison.json"
+for arm in native isoexec; do
+  "$PY" examples/skyrl/glm53_flash_observer/check_placement.py "$RUN_ROOT/$arm/events" \
+    isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json > "$RUN_ROOT/$arm/actual-ranks.json"
+done
+```
+
+The report exits with 1 unless the comparison is accepted. To exercise the short recipe first, source the environment with a different `RUN_ROOT`, pass `--bf16-smoke` instead of `--bf16` in steps 5, 8 and 9, and use `--require-profile bf16-smoke`. The smoke recipe does not require a prebuilt store, and without one its first steps include the kernel compiles.
+
+### What each arm leaves in its directory
+
+Each arm writes `$RUN_ROOT/<arm>`. `inputs.json` holds the commits and dirty files of both source trees, the SkyRL lock hash, the checkpoint manifest's hash and revision, the GSM8K hashes, the declaration and its hash, the workload, the runtime's package versions, NCCL, cuDNN, driver, nvcc, kernel and allocator hash, and the launcher's recorded environment without secrets. `cluster.json` holds each node's GPUs, clocks and ECC state, InfiniBand ports, limits, storage, Ray daemon environment and the problems and warnings of the check. `resolved-config.json` is the SkyRL configuration the run used. `steps.jsonl` holds one strict-JSON record per update with the full tracker payload, the same numbers W&B receives. `coordinator.log` repeats each update's audit and step-metric line, and `skyrl.log`, `logs/` and `events/` hold the console output, infrastructure logs and observer records. The IsoExec arm adds `prebuilt-verify.txt`, `prebuilt-check.txt`, the store listings `prebuilt-before.tsv` and `prebuilt-after.tsv`, and `load-timers/` with each process's cold-start record. `rc.txt` holds the exit code, `storage-released.json` the optimizer space each node released, and `wandb/` the W&B files.
+
+### Reading the comparison
+
+`comparison.json` is the authoritative result, and the report reads each update from `steps.jsonl`. `coordinator.log` only cross-checks the records, so any audit or step-metric line it holds must agree with its update's record. A valid measurement has five updates in each arm with finite gradient norms and positive generation, policy training and weight synchronization times, every paper metric present, real prefix hits, chunked prefills and both CUDA replay modes, one loaded-model receipt per engine worker, and the verified physical placement. Its `input_checks` show that both arms ran one entry script, declaration, checkpoint manifest, IsoExec and SkyRL commit, runtime and host set, and that every configuration difference in `config_differences` is justified. In the native arm, `native_isoexec_imports` must list no process.
+
+For each update, `steps` gives the count of trainable response tokens whose rollout and trainer FP32 log probabilities differ in any bit, out of all audited tokens, with the largest and mean absolute differences. IsoExec requires zero differing tokens at every step, and the native arm reports what it observed. Both arms run the old-logprob policy forward that the audit compares, which stock SkyRL skips under its default `dppo` loss, and the paper table states each step's time with and without it.
+
+The performance gate compares the arithmetic means over steps 2 to 5 of the step, generation and policy-training wall times, and each IsoExec/native ratio must be strictly below 1.10. The two arms sample different responses, and a step's generation time follows its longest responses. The paper table therefore gives, for every step and arm, the generated tokens, the response-length maximum, median and 90th percentile, the responses that reached the 1,024-token cap, and the generation and training tokens per second. `paper_means_steps_2_to_5` reports each of these as means and as an IsoExec/native ratio, and the token rates give the length-normalized comparison beside the raw wall times. `prebuilt_compiles` lists files the IsoExec run added to the store, and `cold_start_compiles` counts the extension builds, DeepGEMM and Triton compiles of its engine and trainer processes. Both should be empty for a run whose store passed step 7. Preserve `comparison.json`, the two paper tables and both arm directories.
+
+Use the previous FP8-control recipe for comparisons against released FP8 projections. Its default invocation and shorter workload are documented separately. [FP8 control and operator benchmarks](glm53-flash-four-node-gsm8k.md)
+
+### Weights & Biases logging
+
+`--wandb` logs both arms to the W&B project `osdi-isoexec-glm53-flash-bf16-4x8` under entity `zander-jiang`. Each arm becomes one run named `<RUN_ROOT basename>-native` or `<RUN_ROOT basename>-isoexec`, and both share the run group `<RUN_ROOT basename>`, so a fresh `RUN_ROOT` gives a new comparison group. Every step logs the same payload as its `steps.jsonl` record, including the timings, response lengths, token rates and log-probability audit. Provide the API key on node 0 before launching, either exported directly or in a private file that the launcher sources (default `~/.config/isoexec/wandb.env`, override with `WANDB_ENV_FILE`). Never commit the key.
+
+```bash
+mkdir -p ~/.config/isoexec && install -m 600 /dev/null ~/.config/isoexec/wandb.env
+echo 'WANDB_API_KEY=<key you received separately>' >> ~/.config/isoexec/wandb.env
+# optional overrides: WANDB_PROJECT, WANDB_ENTITY, WANDB_RUN_GROUP
+```
+
+### Inspecting actual Ray worker placement
+
+The observer attached to both arms emits one record at worker setup for each runtime process group and location. A record includes the rank, hostname, boot ID, physical GPU UUID, CUDA ordinal, rendezvous endpoint and exact TP and EP members. It includes Ray node and actor IDs when the worker has a Ray runtime context. It reads initialized groups without starting a collective. The BF16 comparison report checks the live physical map independently from the standalone preflight. A valid 4×8 run has 32 distinct devices on each side, four host-local TP8/EP8 engine groups, one 32-rank trainer EP group across four hosts, and consistent TP membership for each rank. The standalone topology preflight of step 6 supplies the separate directed cross-host transfer and byte-return evidence, and step 10 writes each arm's observed map to `actual-ranks.json`.
 
 ## Released MoE layer on prompt activations
 
@@ -121,108 +291,3 @@ done
 The client times SkyRL `RemoteInferenceClient.generate` through the Rust router and includes local detokenization. Each primary wave submits four independent requests per question in prompt-major order with engine seed 42 and no request seed. BS1–64 reuse the initialized engine. Each timed wave starts with a cleared prefix cache and respects natural EOS up to 1,024 output tokens. `rounds.jsonl` records actual tokens and elapsed seconds after each wave. The per-trajectory files hold sampled IDs, logprobs and finish reasons. The comparison pools tokens and elapsed time separately for each batch size.
 
 The serving observer reads all four workers' loaded model classes, source packages, 45 layer IDs, 42 routed expert bindings, TP/EP membership, GPU UUIDs and compute/cache dtypes. Each IsoExec rank must publish the same arithmetic program as the four-node trainer. `worker-models.json` records the observations before timed requests. The four-node training run also measures TP8/EP8 serving, weight synchronization and optimizer updates.
-
-## Stage inputs and check the allocation
-
-On the shared mount, download the BF16 release directly and generate the full GSM8K train/validation parquet files. Both arms consume the same files. Give each independent pair a fresh `RUN_ROOT` basename. The per-arm `inputs.json` records both dataset hashes, the release-index hash, the deployment and the workload.
-
-```bash
-"$RUNTIME/venv/bin/hf" download zai-org/GLM-5.3-Flash-BF16 \
-  --revision f9fed3bbc82291073373d67452e9f25317ef7577 --local-dir "$BF16_MODEL"
-"$RUNTIME/venv/bin/hf" cache verify zai-org/GLM-5.3-Flash-BF16 \
-  --revision f9fed3bbc82291073373d67452e9f25317ef7577 --local-dir "$BF16_MODEL" --fail-on-missing-files
-"$PY" "$CODE/SkyRL/examples/train/gsm8k/gsm8k_dataset.py" --output_dir "$DATA_DIR"
-mkdir -p "$RUN_ROOT"
-git -C "$CODE/IsoExec" rev-parse HEAD > "$RUN_ROOT/isoexec.commit"
-git -C "$CODE/SkyRL" rev-parse HEAD > "$RUN_ROOT/skyrl.commit"
-sha256sum "$DATA_DIR"/{train,validation}.parquet > "$RUN_ROOT/dataset.sha256"
-cd "$CODE/IsoExec"
-bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16 --validate-only
-bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --validate-only
-```
-
-On the reserved hosts, enable the site's working NCCL/IB fabric and set `HEAD_IP`, per-host `NODE_IP` and `NODE_RANK` (0 through 3). Keep single-host loopback settings out of these worker environments. Trainer EP32 spans the four nodes. Real weights and full-precision reduction values are exchanged over their declared groups. SkyRL maps colocated sampler weight transfer to CUDA IPC on each engine worker, with trainer-side reshaping/communication for the new placement.
-
-To record NCCL placement before the first run, execute the engine command separately on each node, then launch the trainer command concurrently on all four. Each launch records the global rank, hostname and boot ID, physical GPU UUID, process-visible CUDA ordinal, and observed TP and EP group membership. The trainer check requires eight distinct devices on each of four hosts. Its EP32 group verifies 4 KiB at both the receiving and returning endpoints for all 1,024 directed pairs, including 768 between hosts. Each TP8/EP8 engine should report 64 host-local pairs. A rank-zero JSON file records each launch. Full training exercises the placements chosen by Ray, MoE gradients, weight transfer, memory peaks and the next rollout.
-
-```bash
-cd "$CODE/IsoExec"
-DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
-"$RUNTIME/venv/bin/torchrun" --standalone --nproc-per-node=8 -m isoexec.models.glm5_3_flash.preflight \
-  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side engine --skip memory,prebuilt \
-  --rank-receipt "$RUN_ROOT/ranks-engine-${NODE_RANK}.json"
-"$RUNTIME/venv/bin/torchrun" --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
-  --master-addr="$HEAD_IP" --master-port=29642 -m isoexec.models.glm5_3_flash.preflight \
-  --checkpoint "$BF16_MODEL" --deployment "$DEP" --ranks --side trainer --skip memory,prebuilt \
-  --rank-receipt "$RUN_ROOT/ranks-trainer.json"
-```
-
-Each engine runs DeepGEMM kernels that are compiled for one row class of a step, and a kernel compiled during serving stalls that step for seconds. While it prepares its loaded layers, before vLLM profiles memory and captures graphs, the engine therefore launches every row class of the kernels its own placement uses once on temporary operands (`prebuilt_sweep.warm_engine`). The list is derived from the declaration and the checkpoint the same way the layers choose their providers. It covers the dense and attention projections the shared BF16 provider runs, pik's DeepGEMM leaf tree for o_proj and the dense down projection, the mHC coefficients above the fused split's bound, the KDA O and packed input projections, and the MoE router at every row count up to the engine's token budget (MegaMoE compiles its own geometries at placement). With an empty cache this warm compiles the whole list, which took 211 s for a TP4 engine and 233 s for a TP8 engine on a B200. With the kernels present it only loads them, in under a second. Setting `ISOEXEC_DG_JIT_SEAL=load` in the engine environment checks a run, since any DeepGEMM compile after the worker loaded its model then fails with `ISOEXEC_DG_JIT_SEALED` and names the kernel.
-
-To keep that compile off the reserved hosts' start-up, choose one prebuilt store per node before starting Ray and export it in every shell that starts `ray start` or an engine. Then compile every kind of the deployment's list once on one GPU of each node, and replay it with compilation forbidden. The replay fails with `ISOEXEC_PREBUILT_MISSING`, naming the kernel, if anything is absent.
-
-```bash
-export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt-$(hostname -s)"   # the same value before `ray start` on this node
-DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
-CUDA_VISIBLE_DEVICES=0 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" \
-  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --sweep
-CUDA_VISIBLE_DEVICES=0 ISOEXEC_PREBUILT_ONLY=1 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" \
-  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --replay
-```
-
-Use a dedicated Ray cluster with exactly four eight-GPU hosts. With a fresh allocation, start the head on node 0 and join it from nodes 1–3 using the managed runtime. Choose a free port and reachable IP addresses.
-
-```bash
-# Node 0
-"$RUNTIME/venv/bin/ray" start --head --node-ip-address="$NODE_IP" --port=6379 --num-gpus=8
-# Each of nodes 1–3
-"$RUNTIME/venv/bin/ray" start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" --num-gpus=8
-```
-
-## Run and interpret the comparison
-
-On the head, run both arms sequentially. To exercise the short recipe first, use a different `RUN_ROOT` and pass `--bf16-smoke` to both arm commands. Initialization, compilation and graph capture can be long on cold caches. Every node needs writable build/JIT caches. Keep the same software and resources across arms.
-
-```bash
-set -euo pipefail
-cd "$CODE/IsoExec"
-export RAY_ADDRESS="$HEAD_IP:6379"
-"$PY" - <<'PY'
-import os, ray
-ray.init(address=os.environ["RAY_ADDRESS"])
-nodes = [n for n in ray.nodes() if n["Alive"] and n["Resources"].get("GPU")]
-capacity = sorted(n["Resources"]["GPU"] for n in nodes)
-available = ray.available_resources().get("GPU", 0)
-assert capacity == [8]*4 and available == 32, (capacity, available)
-PY
-bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16 --wandb
-bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --wandb
-"$PY" examples/skyrl/report_glm53_flash_gsm8k.py "$RUN_ROOT" --require-profile bf16 | tee "$RUN_ROOT/comparison.json"
-```
-
-### Weights & Biases logging
-
-`--wandb` logs both arms to the W&B project `osdi-isoexec-glm53-flash-bf16-4x8` under entity `zander-jiang`. Each arm becomes one run named `<RUN_ROOT basename>-native` or `<RUN_ROOT basename>-isoexec`, and both share the run group `<RUN_ROOT basename>`, so a fresh `RUN_ROOT` gives a new comparison group. Provide the API key on the Ray head before launching, either exported directly or in a private file that the launcher sources (default `~/.config/isoexec/wandb.env`, override with `WANDB_ENV_FILE`). Never commit the key.
-
-```bash
-mkdir -p ~/.config/isoexec && install -m 600 /dev/null ~/.config/isoexec/wandb.env
-echo 'WANDB_API_KEY=<key you received separately>' >> ~/.config/isoexec/wandb.env
-# optional overrides: WANDB_PROJECT, WANDB_ENTITY, WANDB_RUN_GROUP
-```
-
-The W&B files of each arm are written under `$RUN_ROOT/<arm>`. The authoritative comparison is still `comparison.json` from the report script. W&B is for live monitoring.
-
-A valid matched run has the release-index and data hashes in common, five optimizer updates for each arm, finite gradient norms, positive rollout, policy training and synchronization times, and real prefix hits, chunked prefills and both CUDA replay modes. Inspect the per-step numerator and denominator of bitwise differences in sampled trainable response-token log probabilities. IsoExec requires zero at every step. Native reports its observed differences. The large-batch performance gate tests the ratios of arithmetic means over steps 2–5 for total step time, generation and policy training. Each ratio must be strictly below 1.10. The JSON includes individual times and actual token counts. A failed comparison returns a nonzero exit code. Preserve the JSON and both arms' coordinator logs, infrastructure logs and event files.
-
-Use the previous FP8-control recipe for comparisons against released FP8 projections. Its default invocation and shorter workload are documented separately. [FP8 control and operator benchmarks](glm53-flash-four-node-gsm8k.md)
-
-## Inspecting actual Ray worker placement
-
-The observer attached to both arms emits one record at worker setup for each runtime process group and location. A record includes the rank, hostname, boot ID, physical GPU UUID, CUDA ordinal, rendezvous endpoint and exact TP and EP members. It includes Ray node and actor IDs when the worker has a Ray runtime context. It reads initialized groups without starting a collective. The BF16 comparison report checks the live physical map independently from the standalone preflight. A valid 4×8 run has 32 distinct devices on each side, four host-local TP8/EP8 engine groups, one 32-rank trainer EP group across four hosts, and consistent TP membership for each rank. The standalone topology preflight supplies the separate directed cross-host transfer and byte-return evidence.
-
-```bash
-for arm in native isoexec; do
-  "$PY" examples/skyrl/glm53_flash_observer/check_placement.py "$RUN_ROOT/$arm/events" \
-    isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json > "$RUN_ROOT/$arm/actual-ranks.json"
-done
-```
