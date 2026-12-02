@@ -99,6 +99,28 @@ These runs place the official layer-3 BF16 router and experts on two physical B2
 | prefill | 1024 | 1210.81 | 1144.11 | 1.058× |
 | prefill | 4096 | 1712.14 | 1668.85 | 1.026× |
 
+### Full MoE layer at TP4/EP4 on four physical B200s
+
+Revision `9e0041fc` runs the replicated-input persistent MegaMoE for colocated TP = EP. Every rank routes all rows of the step with the MegaGate, its experts read their rows from local memory, and each expert output (routed rows and the shared expert's column slice) is written in BF16 to the ranks that fold it. Calls of at most 128 rows broadcast the outputs so every rank folds every row; larger calls fold on the row's home rank and push the result. The fold is the declared one: FP32 route weight after the down projection, ascending global expert id from +0, the shared expert last, one BF16 rounding. Every cross-rank wait is bounded and the protocol uses no atomics on values. The router runs as a programmatic dependent of the previous kernel and the MegaMoE as a programmatic dependent of the router, so the MegaMoE prologue, the shared expert and the address warm-up overlap the router.
+
+The table uses the official layer-3 BF16 weights on cards 0–3 under a quiet-card gate, with rows taken from captured GSM8K activations (`released-layer3-gsm8k-inputs.safetensors`) and a 4,096-token engine capacity. Each median covers nine paired interleaved rounds of five calls per arm in `torch.inference_mode()`. Decode uses CUDA graphs for both arms and prefill runs eager for both. The native arm is vLLM's TRT-LLM BF16 monolithic expert backend with routing, finalize, the shared expert and the MoE output all-reduce. Its tactics come from the persistent FlashInfer cache `trtllm-bf16-sm100-tp4-M128.json`, and shapes the cache lacks are autotuned before capture. The tactic of every rank is recorded per shape. For every shape, round and both inputs, the IsoExec output matched the declared schedule reference with zero differing words.
+
+| Phase | Rows | IsoExec µs | Native µs | Ratio of medians | Paired range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| decode graph | 1 | 73.1 | 60.0 | 1.218× | 1.038–1.242× |
+| decode graph | 4 | 121.0 | 113.0 | 1.071× | 1.003–1.079× |
+| decode graph | 16 | 204.7 | 200.0 | 1.023× | 1.017–1.036× |
+| decode graph | 32 | 307.3 | 302.8 | 1.015× | 0.998–1.681× |
+| decode graph | 64 | 399.3 | 397.9 | 1.003× | 0.994–1.009× |
+| decode graph | 128 | 491.9 | 483.0 | 1.018× | 1.010–1.023× |
+| prefill eager | 512 | 631.2 | 656.0 | 0.962× | 0.929–1.108× |
+| prefill eager | 2,048 | 752.3 | 800.4 | 0.940× | 0.920–1.011× |
+| prefill eager | 4,096 | 962.4 | 1,034.7 | 0.930× | 0.896–0.942× |
+
+The single round of 1.681× at 32 rows is an outlier of the IsoExec arm. Native graph prefill measured 576.6, 724.0 and 952.8 µs at 512, 2,048 and 4,096 rows. Before timing, the same revision passed the bitwise gates against an independent per-expert oracle and the dispatch protocol, at EP2 for 1 to 3,840 rows and at EP4 for 1 to 4,096 rows, with and without broadcast. It also ran 12,000 back-to-back graph replays of mixed row counts (1 to 384, both fold protocols) with an independent kernel on a side stream, and passed the serving tests with an engine weight refresh. The router GPU suite compared the MegaGate with the two-launch tree program at every tested row count.
+
+Most of the remaining gap at one to four rows is in the router and in expert placement. The declared logits program is one ascending chain of 256 dependent 16-wide tensor-core steps over the 4,096 hidden features, about 5 µs on its own, and the whole MegaGate takes about 12 µs against about 7.4 µs for native logits plus routing. At one row the eight selected experts are also unevenly spread over the four ranks (up to five on one rank in the captured inputs), and that rank's weight stream bounds the layer for both implementations. [Per-shape records with native tactics, checks and all rounds](glm53-flash-bf16-replicated-moe-ep4.jsonl)
+
 ## Combined serving runtime
 
 On one B200, revision `b31a8207` ran the four released BF16 layers with the merged DeepGEMM, mHC, KDA, sparse-cache and MoE code. Three scheduler waves each offered 128 requests and generated 4,096 tokens. The token and FP32 logprob hash matched the recorded reference at `530ec8b3`. The independent cold, warm and reset prefix checks matched the training forward. The worker observed 128 direct and 384 staged KDA records across four prefill calls, captured the persistent MoE path eight times, and bound all four sparse cache planes to vLLM’s physical pages. With the crossed-slot KDA state correction at `83b516cf`, a second physical B200 completed the same three 4,096-token waves and reproduced the same token and FP32 score digest. Cold, warm and reset prefixes again matched the independent training forward. The full-model timing uses all 45 layers on four B200s. [Integration receipt](glm53-flash-bf16-combined-four-layer-qualification.json) · [Full-model wave timings](glm53-flash-bf16-skyrl-serving.md#full-45-layer-model-on-four-physical-b200s)
