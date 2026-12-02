@@ -65,3 +65,15 @@ The four-layer HTTP check used IsoExec `34b376d1` and SkyRL `b14c403f` on the sa
 | IsoExec | 0.188863 | 0.087614 | 115.74 | 57.03 |
 
 The IsoExec trainer rescored each arm's own trajectories using its served prefix. All 44 IsoExec FP32 scores matched bitwise with maximum error zero. Its scores on the native arm's 44 tokens differed from all 44 native HTTP scores, with maximum absolute difference 0.05720115 nats. Native used processed logprobs and IsoExec used raw policy logprobs. Both arms replayed FULL graphs on real requests of sizes 1, 2 and 4. Native also replayed PIECEWISE. IsoExec captured PIECEWISE and the observed short requests replayed FULL. The two BS4 waves span 84.72–182.62 tok/s on IsoExec. The 45-layer BS128 throughput and the four-node optimizer steps require their own measurements. [Per-wave wall times, token IDs, returned scores, worker placement and graph modes](glm53-flash-bf16-skyrl-four-layer-34b376d1-b14c403f.jsonl)
+
+## One-engine production concurrency on four released layers
+
+The same B200 served both arms with 128 sequence slots, a 4,096-token prefill budget and 120 GiB reserved for BF16 cache. Each source prompt produced four independent SkyRL HTTP requests. The table pools all generated tokens and both wave times. Every request had a 32-token response cap. The two decode peaks show the largest count of simultaneous decode requests in each wave.
+
+| Offered requests | Native tok/s | IsoExec tok/s | IsoExec/native seconds per token | Native decode peaks | IsoExec decode peaks | IsoExec teacher mismatches / audited tokens |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 4,007.57 | 5,009.66 | 0.800 | 32 / 32 | 32 / 32 | 0 / 2,048 |
+| 64 | 6,052.86 | 882.40 | 6.860 | 64 / 64 | 64 / 64 | 0 / 4,096 |
+| 128 | 1,379.61 | 2,843.30 | 0.485 | 94 / 92 | 128 / 128 | 0 / 8,192 |
+
+The native BS128 waves took 0.704 and 5.234 seconds. IsoExec BS64 took 0.260 and 4.382 seconds. GPU-worker and scheduler traces place multi-second gaps within execution in both arms. The independent IsoExec trainer replay matched all 14,336 sampled HTTP scores bit for bit across 448 requests. The production recipe allows natural EOS up to 1,024 generated tokens and uses four TP8 engines across four hosts. [Per-wave timing and scheduler records](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f.jsonl) · [Reproduction instructions](glm53-flash-bf16-skyrl-serving.md)
