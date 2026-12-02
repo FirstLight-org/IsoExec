@@ -2164,5 +2164,521 @@
         }
       ]
     }
+  },
+  "native_interior_ffn": {
+    "base": "77bd45b00fc8f59673a893b885fc10532aaa26ec",
+    "experiment": "19d3f324a6c5a80d17b5116bb8d38005cf742b54",
+    "records": [
+      {
+        "gate": 0,
+        "receipt": "shared-bf16-sublayer-interior-37-20261201T204015728364",
+        "result": {
+          "uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+          "scope": "layer-0 attention-result merge to layer-1 normalized attention input including layer-0 dense FFN",
+          "inputs": "three seeded residual/weight states; the preceding sublayer output and mixing coefficients are synthetic",
+          "runs": [
+            {
+              "rows": 37,
+              "checked_output_words": 2275500,
+              "rounds_us": {
+                "stock_vllm": [
+                  90.3765360514323,
+                  90.38506348927815,
+                  90.52159786224365,
+                  90.52159786224365,
+                  90.24853706359863,
+                  90.38506348927815,
+                  90.24853706359863,
+                  90.53226312001546,
+                  90.24639924367268
+                ],
+                "synchronous": [
+                  107.04639752705891,
+                  107.315198580424,
+                  107.45173295338948,
+                  107.042129834493,
+                  107.45173295338948,
+                  107.17653433481853,
+                  106.89706802368164,
+                  106.90773328145345,
+                  107.042129834493
+                ],
+                "deferred": [
+                  109.90933577219646,
+                  109.77280139923096,
+                  109.77280139923096,
+                  108.95360310872395,
+                  109.90719795227051,
+                  109.90933577219646,
+                  109.22666390736897,
+                  109.36319828033447,
+                  110.19519964853923
+                ]
+              },
+              "clean_rounds": [
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+              ],
+              "native_relative_l2": [
+                [
+                  0.003533603178480948,
+                  0.0005224522178678127,
+                  4.820491945637678e-06,
+                  0.004721299062130365
+                ],
+                [
+                  0.0035293533595023977,
+                  0.0005193904075297313,
+                  4.993811646825694e-06,
+                  0.0047163456931145365
+                ],
+                [
+                  0.003491114859479885,
+                  0.0005103158102204013,
+                  6.219849749335898e-06,
+                  0.004704703771442815
+                ]
+              ],
+              "stock_provider": "Glm5NextMLP/UnquantizedLinearMethod",
+              "native_dispatch": {
+                "original_aten_cuda": {
+                  "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+                  "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+                  "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+                  "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+                },
+                "verified_restorations": 0,
+                "original_vllm_symbols": [
+                  "addmm_batch_invariant",
+                  "bmm_batch_invariant",
+                  "matmul_persistent",
+                  "mm_batch_invariant"
+                ]
+              },
+              "median_us": {
+                "stock_vllm": 90.38506348927815,
+                "synchronous": 107.04639752705891,
+                "deferred": 109.77280139923096
+              }
+            }
+          ]
+        }
+      },
+      {
+        "gate": 0,
+        "receipt": "shared-bf16-sublayer-interior-128-20261201T204040906248",
+        "result": {
+          "uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+          "scope": "layer-0 attention-result merge to layer-1 normalized attention input including layer-0 dense FFN",
+          "inputs": "three seeded residual/weight states; the preceding sublayer output and mixing coefficients are synthetic",
+          "runs": [
+            {
+              "rows": 128,
+              "checked_output_words": 7872000,
+              "rounds_us": {
+                "stock_vllm": [
+                  100.34773349761963,
+                  100.0810702641805,
+                  100.48853556315105,
+                  100.3498633702596,
+                  99.93813037872314,
+                  100.21546681722005,
+                  100.21333694458008,
+                  100.48853556315105,
+                  100.21546681722005
+                ],
+                "synchronous": [
+                  118.23786894480388,
+                  118.5109297434489,
+                  118.23786894480388,
+                  118.64746411641438,
+                  119.05706723531087,
+                  118.37440331776936,
+                  118.23786894480388,
+                  119.05706723531087,
+                  118.64960193634033
+                ],
+                "deferred": [
+                  120.69546381632487,
+                  120.5631971359253,
+                  120.82346280415852,
+                  120.69973150889079,
+                  120.69546381632487,
+                  121.10293706258138,
+                  120.28799851735432,
+                  120.69333394368489,
+                  121.10719680786133
+                ]
+              },
+              "clean_rounds": [
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+              ],
+              "native_relative_l2": [
+                [
+                  0.0036321237381843102,
+                  0.0005871536195325863,
+                  5.383055514918895e-06,
+                  0.004822689269063001
+                ],
+                [
+                  0.0035857321178605706,
+                  0.0005808801094661579,
+                  4.824885601862812e-06,
+                  0.004829594640301619
+                ],
+                [
+                  0.0036318473433214135,
+                  0.00060257350339689,
+                  4.643069287615315e-06,
+                  0.004815516226446247
+                ]
+              ],
+              "stock_provider": "Glm5NextMLP/UnquantizedLinearMethod",
+              "native_dispatch": {
+                "original_aten_cuda": {
+                  "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+                  "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+                  "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+                  "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+                },
+                "verified_restorations": 0,
+                "original_vllm_symbols": [
+                  "addmm_batch_invariant",
+                  "bmm_batch_invariant",
+                  "matmul_persistent",
+                  "mm_batch_invariant"
+                ]
+              },
+              "median_us": {
+                "stock_vllm": 100.21546681722005,
+                "synchronous": 118.5109297434489,
+                "deferred": 120.69546381632487
+              }
+            }
+          ]
+        }
+      },
+      {
+        "gate": 0,
+        "receipt": "shared-bf16-sublayer-interior-641-20261201T204120693540",
+        "result": {
+          "uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+          "scope": "layer-0 attention-result merge to layer-1 normalized attention input including layer-0 dense FFN",
+          "inputs": "three seeded residual/weight states; the preceding sublayer output and mixing coefficients are synthetic",
+          "runs": [
+            {
+              "rows": 641,
+              "checked_output_words": 39421500,
+              "rounds_us": {
+                "stock_vllm": [
+                  195.17439206441244,
+                  194.15040016174316,
+                  193.67252985636392,
+                  195.71839968363443,
+                  208.62506230672201,
+                  208.48639806111655,
+                  213.46774101257324,
+                  211.69279416402182,
+                  206.5066655476888
+                ],
+                "synchronous": [
+                  217.29280153910318,
+                  217.77067184448242,
+                  217.77067184448242,
+                  219.27679379781088,
+                  222.47039477030435,
+                  233.6085319519043,
+                  235.45173009236655,
+                  238.59200477600098,
+                  222.48106002807617
+                ],
+                "deferred": [
+                  219.27253405253092,
+                  219.40906842549643,
+                  219.27253405253092,
+                  221.18186950683594,
+                  236.34773890177408,
+                  237.0197296142578,
+                  238.72853914896646,
+                  239.61599667867026,
+                  240.50347010294595
+                ]
+              },
+              "clean_rounds": [
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+              ],
+              "native_relative_l2": [
+                [
+                  0.003652699635837143,
+                  0.0005810429452669635,
+                  5.055424307849884e-06,
+                  0.004836967826291755
+                ],
+                [
+                  0.0036366380750983925,
+                  0.0005722026631439384,
+                  4.959797832659653e-06,
+                  0.004835347226814256
+                ],
+                [
+                  0.0036478141015900693,
+                  0.0005562712846279938,
+                  5.071948269856268e-06,
+                  0.004814038345294342
+                ]
+              ],
+              "stock_provider": "Glm5NextMLP/UnquantizedLinearMethod",
+              "native_dispatch": {
+                "original_aten_cuda": {
+                  "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+                  "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+                  "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+                  "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+                },
+                "verified_restorations": 0,
+                "original_vllm_symbols": [
+                  "addmm_batch_invariant",
+                  "bmm_batch_invariant",
+                  "matmul_persistent",
+                  "mm_batch_invariant"
+                ]
+              },
+              "median_us": {
+                "stock_vllm": 206.5066655476888,
+                "synchronous": 222.47039477030435,
+                "deferred": 236.34773890177408
+              }
+            }
+          ]
+        }
+      },
+      {
+        "gate": 0,
+        "receipt": "shared-bf16-sublayer-interior-1536-20261201T204159753309",
+        "result": {
+          "uuid": "51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+          "scope": "layer-0 attention-result merge to layer-1 normalized attention input including layer-0 dense FFN",
+          "inputs": "three seeded residual/weight states; the preceding sublayer output and mixing coefficients are synthetic",
+          "runs": [
+            {
+              "rows": 1536,
+              "checked_output_words": 94464000,
+              "rounds_us": {
+                "stock_vllm": [
+                  394.23999786376953,
+                  395.1295852661133,
+                  397.24585215250653,
+                  410.4874610900879,
+                  438.0672136942546,
+                  416.3562774658203,
+                  419.2255973815918,
+                  412.26027806599933,
+                  405.4357210795085
+                ],
+                "synchronous": [
+                  417.65546798706055,
+                  418.338139851888,
+                  420.72534561157227,
+                  433.97547403971356,
+                  461.4122708638509,
+                  440.1151974995931,
+                  441.3418769836426,
+                  437.1029218037923,
+                  428.8511912027995
+                ],
+                "deferred": [
+                  418.13974380493164,
+                  418.54079564412433,
+                  423.18506240844727,
+                  461.1413319905599,
+                  461.4144007364909,
+                  447.7589289347331,
+                  442.0949300130208,
+                  436.4992141723633,
+                  432.33280181884766
+                ]
+              },
+              "clean_rounds": [
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+              ],
+              "native_relative_l2": [
+                [
+                  0.003679270488752437,
+                  0.0005678136328402498,
+                  5.0350847212076495e-06,
+                  0.004816412800417713
+                ],
+                [
+                  0.0036272758631095622,
+                  0.0005563342770804288,
+                  4.886676392405516e-06,
+                  0.0048136098516130595
+                ],
+                [
+                  0.0036332070153384396,
+                  0.0005564450493427311,
+                  4.958773433123146e-06,
+                  0.004797977551633615
+                ]
+              ],
+              "stock_provider": "Glm5NextMLP/UnquantizedLinearMethod",
+              "native_dispatch": {
+                "original_aten_cuda": {
+                  "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+                  "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+                  "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+                  "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+                },
+                "verified_restorations": 0,
+                "original_vllm_symbols": [
+                  "addmm_batch_invariant",
+                  "bmm_batch_invariant",
+                  "matmul_persistent",
+                  "mm_batch_invariant"
+                ]
+              },
+              "median_us": {
+                "stock_vllm": 410.4874610900879,
+                "synchronous": 433.97547403971356,
+                "deferred": 436.4992141723633
+              }
+            }
+          ]
+        }
+      },
+      {
+        "gate": 0,
+        "receipt": "shared-bf16-sublayer-interior-4096-20261201T204321553952",
+        "result": {
+          "uuid": "087b0f09-0d22-7908-e4cb-bb49fd81a455",
+          "scope": "layer-0 attention-result merge to layer-1 normalized attention input including layer-0 dense FFN",
+          "inputs": "three seeded residual/weight states; the preceding sublayer output and mixing coefficients are synthetic",
+          "runs": [
+            {
+              "rows": 4096,
+              "checked_output_words": 251904000,
+              "rounds_us": {
+                "stock_vllm": [
+                  1026.4554977416992,
+                  1153.1562805175781,
+                  1143.5264587402344,
+                  1042.8415934244792,
+                  1174.0523020426433,
+                  1195.6223805745442,
+                  1232.4181874593098,
+                  1200.7445017496746,
+                  1180.194091796875
+                ],
+                "synchronous": [
+                  1098.7584431966145,
+                  1144.5653279622395,
+                  1111.6586049397786,
+                  1177.5978088378906,
+                  1211.1189524332683,
+                  1220.2645619710286,
+                  1300.4117329915364,
+                  1276.6549428304036,
+                  1234.8628997802734
+                ],
+                "deferred": [
+                  1125.5808512369792,
+                  1209.619140625,
+                  1217.6746368408203,
+                  1181.3461303710938,
+                  1218.6965942382812,
+                  1233.0324808756511,
+                  1287.7119700113933,
+                  1277.8879801432292,
+                  1248.733901977539
+                ]
+              },
+              "clean_rounds": [
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+              ],
+              "native_relative_l2": [
+                [
+                  0.003656155014317906,
+                  0.0005625559731855167,
+                  5.182296125299609e-06,
+                  0.0048306862689020775
+                ],
+                [
+                  0.0036327577330258214,
+                  0.0005520162582628379,
+                  4.940640915010485e-06,
+                  0.004834763332048709
+                ],
+                [
+                  0.0036363387950675403,
+                  0.0005546192044528186,
+                  5.049116452251368e-06,
+                  0.004814530414948586
+                ]
+              ],
+              "stock_provider": "Glm5NextMLP/UnquantizedLinearMethod",
+              "native_dispatch": {
+                "original_aten_cuda": {
+                  "aten::mm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:15180 [kernel]",
+                  "aten::addmm": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:22724 [kernel]",
+                  "aten::bmm": "CUDA: registered at /raid/user_data/akj2/isoexec-runtime-release-20261120/venv/lib/python3.12/site-packages/torch/_native/registry.py:313 [kernel]",
+                  "aten::bmm.dtype": "CUDA: registered at /__w/pytorch/pytorch/build/aten/src/ATen/RegisterCUDA_0.cpp:5404 [kernel]"
+                },
+                "verified_restorations": 0,
+                "original_vllm_symbols": [
+                  "addmm_batch_invariant",
+                  "bmm_batch_invariant",
+                  "matmul_persistent",
+                  "mm_batch_invariant"
+                ]
+              },
+              "median_us": {
+                "stock_vllm": 1174.0523020426433,
+                "synchronous": 1211.1189524332683,
+                "deferred": 1218.6965942382812
+              }
+            }
+          ]
+        }
+      }
+    ]
   }
 }
