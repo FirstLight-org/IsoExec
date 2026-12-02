@@ -27,12 +27,15 @@ def _kda_shapes(heads: int, record_bytes: int | None):
 
 
 def _vllm_config(checkpoint: Path, raw: dict, tp: int, storage: str, max_num_seqs: int, max_batched: int,
-                 max_model_len: int, record_bytes: int | None):
+                 max_model_len: int, record_bytes: int | None, engine_patches: bool = True):
     from vllm.config import CacheConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig
 
     from isoexec.runtimes.vllm.registration import register_native_model_class
+    from isoexec.runtimes.vllm.vllm_patches import patch_vllm_mamba_split_block_size
 
     register_native_model_class()
+    if engine_patches:
+        patch_vllm_mamba_split_block_size()   # the engine core's scheduler, as the plugin installs it
     settings = {"raw_model_config": raw}
     if storage == "mamba_align":
         heads = raw.get("text_config", raw)["linear_attn_config"]["num_heads"]
@@ -82,7 +85,7 @@ def _register_layers(vc, raw: dict, tp: int, storage: str, record_bytes: int | N
 
 
 def engine(checkpoint: Path, *, tp: int, budget: int, storage: str, max_num_seqs=128, max_batched=4096,
-           max_model_len=2048, record_bytes: int | None = None, sparse_pages: int = 1):
+           max_model_len=2048, record_bytes: int | None = None, sparse_pages: int = 1, engine_patches: bool = True):
     """``(scheduler, receipt)``: vLLM's scheduler over the arena one rank at ``tp`` plans from ``budget`` bytes.
 
     Projections (not the built engine): ``record_bytes`` per (slot, head) instead of the built record, and
@@ -103,7 +106,8 @@ def engine(checkpoint: Path, *, tp: int, budget: int, storage: str, max_num_seqs
     from vllm.v1.structured_output import StructuredOutputManager
 
     raw = json.loads((checkpoint / "config.json").read_bytes())
-    vc = _vllm_config(checkpoint, raw, tp, storage, max_num_seqs, max_batched, max_model_len, record_bytes)
+    vc = _vllm_config(checkpoint, raw, tp, storage, max_num_seqs, max_batched, max_model_len, record_bytes,
+                      engine_patches)
     layers = _register_layers(vc, raw, tp, storage, record_bytes)
     if storage == "mamba_align":
         # Worker-side hybrid sizing, after the layers exist (``Platform.update_block_size_for_backend``).
@@ -129,7 +133,7 @@ def engine(checkpoint: Path, *, tp: int, budget: int, storage: str, max_num_seqs
     alignment = resolve_cache_hit_alignment_tokens(plan, vc, block, hash_block)
     plan.hash_block_size, plan.cache_hit_alignment_tokens = hash_block, alignment
     scheduler = Scheduler(vllm_config=vc, kv_cache_config=plan, structured_output_manager=StructuredOutputManager(vc),
-                          block_size=block, hash_block_size=hash_block, log_stats=False)
+                          block_size=block, hash_block_size=hash_block, log_stats=True)
     tensors = configs[0].kv_cache_tensors
     receipt = dict(
         storage=storage, tp=tp, budget_bytes=budget, record_bytes_per_head=record_bytes, sparse_pages_per_block=sparse_pages,
@@ -173,9 +177,14 @@ def wave(scheduler, prompts, samples, lengths, *, token_base=1_000_000):
             scheduler.add_request(req)
     steps = max_running = max_scheduled = 0
     preemptions = running_steps = 0
+    cache = dict(queries=0, hits=0, preempted_queries=0, preempted_hits=0)
     while scheduler.has_requests():
         out = scheduler.schedule()
         steps += 1
+        stats = scheduler.kv_cache_manager.make_prefix_cache_stats()
+        if stats is not None:
+            for name in cache:
+                cache[name] += getattr(stats, name)
         preemptions += len(out.preempted_req_ids or ())
         max_running = max(max_running, len(scheduler.running))
         running_steps += len(scheduler.running)
@@ -192,7 +201,8 @@ def wave(scheduler, prompts, samples, lengths, *, token_base=1_000_000):
         if steps > 200_000:
             raise RuntimeError("replay did not finish")
     return dict(requests=len(requests), steps=steps, max_running=max_running, mean_running=running_steps / steps,
-                max_scheduled=max_scheduled, preemptions=preemptions, generated=sum(lengths[: len(requests)]))
+                max_scheduled=max_scheduled, preemptions=preemptions, generated=sum(lengths[: len(requests)]),
+                prefix_cache=dict(cache, hit_rate=cache["hits"] / max(cache["queries"], 1)))
 
 
 def capacity(scheduler, prompt_len, total, samples):
@@ -231,12 +241,14 @@ def main():
     cli.add_argument("--max-model-len", type=int, default=2048)
     cli.add_argument("--project-record-bytes", type=int, help="projection: KDA record bytes per (slot, head)")
     cli.add_argument("--project-sparse-pages", type=int, default=1, help="projection: 64-token sparse pages per block")
+    cli.add_argument("--stock-scheduler", action="store_true", help="replay without IsoExec's engine-core patches")
     cli.add_argument("--output", type=Path)
     args = cli.parse_args()
     receipt = {}
     scheduler, receipt["engine"] = engine(args.checkpoint, tp=args.tp, budget=args.budget, storage=args.storage,
                                           max_model_len=args.max_model_len, record_bytes=args.project_record_bytes,
-                                          sparse_pages=args.project_sparse_pages)
+                                          sparse_pages=args.project_sparse_pages,
+                                          engine_patches=not args.stock_scheduler)
     if args.inputs:
         lo, hi = map(int, args.rows.split(":"))
         prompts = [row["ids"] for row in json.loads(args.inputs.read_bytes())["prompts"][lo:hi]]

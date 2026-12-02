@@ -432,6 +432,49 @@ def patch_vllm_cumem_sleep() -> bool:
     return True
 
 
+class _SchedulerBlockSize:
+    """``cache_config`` as the Mamba split reads it: every field but ``block_size``, which is the scheduler's."""
+
+    def __init__(self, cache_config, block_size: int) -> None:
+        self._cache_config = cache_config
+        self.block_size = block_size
+
+    def __getattr__(self, name):
+        return getattr(self._cache_config, name)
+
+
+def patch_vllm_mamba_split_block_size() -> bool:
+    """Give vLLM's Mamba align prefill split the Mamba block it plans for.
+
+    ``Scheduler._mamba_block_aligned_split`` reads the Mamba block from ``cache_config.block_size``, which the engine
+    core sets to the smallest prefix-cacheable group's block. When an attention group pages finer than the Mamba
+    state (GLM-5.3-Flash: 64-token sparse pages beside a 3,072-token KDA block) the split decides that the backend
+    exports the prompt checkpoint inside the chunk, while the Mamba manager, at its own block, reserves no checkpoint
+    block. No prompt checkpoint is published, and of a GRPO prompt's samples only those resuming at a later
+    shared-prefix junction reuse it. The split now reads the scheduler's block, the resolved Mamba alignment (equal to
+    ``cache_config.block_size`` whenever the groups share one block, as in stock hybrid models)."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    original = Scheduler._mamba_block_aligned_split
+    if getattr(original, "_isoexec_block_size", False):
+        return True
+
+    def split(self, request, *args, **kwargs):
+        cache_config = self.cache_config
+        if cache_config.block_size == self.block_size:
+            return original(self, request, *args, **kwargs)
+        self.cache_config = _SchedulerBlockSize(cache_config, self.block_size)
+        try:
+            return original(self, request, *args, **kwargs)
+        finally:
+            self.cache_config = cache_config
+
+    split._isoexec_block_size = True
+    split.__wrapped__ = original
+    Scheduler._mamba_block_aligned_split = split
+    return True
+
+
 def patch_vllm_kernel_warmup() -> bool:
     """Skip vLLM's CuTe-DSL MoE-router GEMM warmup for an IsoExec model; other models keep it.
 

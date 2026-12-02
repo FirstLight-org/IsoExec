@@ -314,3 +314,29 @@ def test_decode_metadata_reads_the_aligned_slots_without_staging(padded, real, m
     slots = fast.non_spec_state_indices_tensor
     assert slots.data_ptr() == groups[1].data_ptr() and slots.tolist() == groups[1, :padded, 0].tolist()
     assert slots[real:].eq(0).all()
+
+
+def test_prompt_split_plans_with_the_mamba_block():
+    """With 64-token sparse pages beside a 3,072-token KDA block, the first sample of a prompt stops at its last
+    64-token boundary, so the prompt checkpoint is published for the other samples (the stock split, reading the
+    64-token page as the Mamba block, expects an in-kernel export the Mamba manager never reserves)."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from isoexec.runtimes.vllm.vllm_patches import patch_vllm_mamba_split_block_size
+
+    def scheduler():
+        return SimpleNamespace(cache_config=SimpleNamespace(block_size=64), block_size=3072, hash_block_size=64,
+                               mamba_partial_cache_hit=True, use_eagle_block_drop=False, num_hash_lookahead_tokens=0,
+                               mamba_has_prefill_checkpoint_blocks=True, mamba_prefill_checkpoint_alignment=64,
+                               mamba_shared_prefix_checkpoint=False, max_num_scheduled_tokens=4096,
+                               scheduler_config=SimpleNamespace(long_prefill_token_threshold=0))
+
+    prompt = request("first", range(1000, 1079))
+    stock = getattr(Scheduler._mamba_block_aligned_split, "__wrapped__", Scheduler._mamba_block_aligned_split)
+    assert stock(scheduler(), prompt, 79) == 79
+    patch_vllm_mamba_split_block_size()
+    s = scheduler()
+    assert Scheduler._mamba_block_aligned_split(s, prompt, 79) == 64
+    assert s.cache_config.block_size == 64
+    aligned = SimpleNamespace(**{**vars(scheduler()), "cache_config": SimpleNamespace(block_size=3072)})
+    assert Scheduler._mamba_block_aligned_split(aligned, prompt, 79) == stock(aligned, prompt, 79) == 64

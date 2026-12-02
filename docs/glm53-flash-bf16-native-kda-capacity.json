@@ -998,6 +998,46 @@
     "teacher_commit": "e1fb51edd121cdd1dd3e2ecef9f6fa20ee611eab",
     "wave_sha256": "cb1aad86913ae744c5b13266b9dbbee1e7d1652e9f5ace5aab584aba1884952d"
    }
+  },
+  "native_mamba_block_split": {
+   "run": "r7-native-12g-032357",
+   "isoexec_commit": "9fcb9899d6dfc670297fafc91b0f8ba3bbc507ee",
+   "wave": {
+    "requests": 128,
+    "max_output_tokens": 1024,
+    "seconds": 7.592983159,
+    "generated": 130587,
+    "scheduler_steps": 1831,
+    "peak_running_requests": 128,
+    "preemptions": 76,
+    "positive_cache_lookups": 190,
+    "lookup_hit_tokens": 12480
+   },
+   "prefix_probe": {
+    "cold": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "repeat": {
+     "consumed_prefix_tokens": 128,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "warm": {
+     "consumed_prefix_tokens": 128,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "reset": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    }
+   },
+   "trainer_logprob_check": {
+    "sampled_tokens": 130587,
+    "different_float32": 0,
+    "max_abs_nats": 0.0,
+    "teacher_commit": "9fcb9899d6dfc670297fafc91b0f8ba3bbc507ee",
+    "wave_sha256": "10474be32cc8940279dfcf1723dfeaa6d49aaa57e5b14dd6b9d26a0200b497e1"
+   }
   }
  },
  "decode_step_timing": {
@@ -1192,6 +1232,103 @@
    "free_gib": 1.89984130859375,
    "stock": "OutOfMemoryError: CUDA out of memory. Tried to allocate 2.39 GiB. GPU 0 has a total capacity of 178.34 GiB of which 1.90 GiB is free. Including non-PyTorch memory, this process h",
    "inplace": "completed in 1.32 ms"
+  }
+ },
+ "prefix_reuse": {
+  "replay": {
+   "tp4-w0-patched": {
+    "budget_bytes": 12884901888,
+    "max_running": 114,
+    "preemptions": 5,
+    "steps": 1063,
+    "queries": 10256,
+    "hits": 5312,
+    "preempted_queries": 516,
+    "preempted_hits": 192,
+    "hit_rate": 0.5179407176287052
+   },
+   "tp4-w0-stock": {
+    "budget_bytes": 12884901888,
+    "max_running": 114,
+    "preemptions": 7,
+    "steps": 1063,
+    "queries": 10256,
+    "hits": 3520,
+    "preempted_queries": 683,
+    "preempted_hits": 192,
+    "hit_rate": 0.34321372854914195
+   },
+   "tp4-w1-patched": {
+    "budget_bytes": 12884901888,
+    "max_running": 114,
+    "preemptions": 6,
+    "steps": 1031,
+    "queries": 11188,
+    "hits": 5312,
+    "preempted_queries": 761,
+    "preempted_hits": 192,
+    "hit_rate": 0.4747944225956382
+   },
+   "tp4-w1-stock": {
+    "budget_bytes": 12884901888,
+    "max_running": 114,
+    "preemptions": 6,
+    "steps": 1031,
+    "queries": 11188,
+    "hits": 3520,
+    "preempted_queries": 684,
+    "preempted_hits": 64,
+    "hit_rate": 0.31462281015373617
+   },
+   "tp8-w0-patched": {
+    "budget_bytes": 42949672960,
+    "max_running": 128,
+    "preemptions": 0,
+    "steps": 1063,
+    "queries": 10256,
+    "hits": 5376,
+    "preempted_queries": 0,
+    "preempted_hits": 0,
+    "hit_rate": 0.5241809672386896
+   },
+   "tp8-w0-stock": {
+    "budget_bytes": 42949672960,
+    "max_running": 128,
+    "preemptions": 0,
+    "steps": 1063,
+    "queries": 10256,
+    "hits": 3584,
+    "preempted_queries": 0,
+    "preempted_hits": 0,
+    "hit_rate": 0.3494539781591264
+   },
+   "tp8-w1-patched": {
+    "budget_bytes": 42949672960,
+    "max_running": 128,
+    "preemptions": 0,
+    "steps": 1031,
+    "queries": 11188,
+    "hits": 5376,
+    "preempted_queries": 0,
+    "preempted_hits": 0,
+    "hit_rate": 0.4805148373257061
+   },
+   "tp8-w1-stock": {
+    "budget_bytes": 42949672960,
+    "max_running": 128,
+    "preemptions": 0,
+    "steps": 1031,
+    "queries": 11188,
+    "hits": 3584,
+    "preempted_queries": 0,
+    "preempted_hits": 0,
+    "hit_rate": 0.32034322488380407
+   }
+  },
+  "staging_logs": {
+   "isoexec_hit_rate_percent": "23-39",
+   "native_hit_rate_percent": "44-59",
+   "source": "/raid/user_data/akj2/glm53-attn/bench/claude-staging/pair-20261202T025614/{isoexec,native}.log"
   }
  }
 }
