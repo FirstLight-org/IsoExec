@@ -40,3 +40,18 @@ The candidate passed all 50 B200 policy-split, independent adjoint and residual-
 
 
 The production projection also protects trainable Fn when the optional early weight-prefetch mode is enabled. Each live parameter publication must complete before the next kernel reads its weight, including a publication inside the captured graph. Revision `77bd45b0` passed 51 B200 policy, adjoint and merge tests with the new graph regression. Under forced `ISOEXEC_DEEPGEMM_EARLY=3`, three distinct in-graph weight values produced bitwise agreement with the independent projection and norm for all six public and saved outputs. The default trigger-only program is identical. Both layer sites repeated three FP64-checked Adam updates on the assembled state. The M128 stock comparison uses this revision. [GPU receipts and per-round results](glm53-flash-bf16-mhc-narrow-tiles.json)
+
+
+## Dense FFN between two native fused boundaries
+
+The interior FFN experiment starts with a common incoming attention output, residual and coefficients. It ends at the next layer's attention input, returning its complete residual, post coefficients, mixing matrix and normalized activation. The inputs are seeded synthetic BF16 residuals and synthetic preceding attention results. The dense projections, layer-0 FFN mHC and layer-1 attention mHC weights are from the official BF16 model. Stock vLLM runs two `MHCFusedPostPreOp` calls around its `Glm5NextMLP`. The released IsoExec kernels compute the same layer segment according to the declared BF16 policy. Each row below gives nine clean rotated CUDA graph rounds on one B200, with all three arms resident on the same device. [Raw graph rounds, devices, operator registrations and errors](glm53-flash-bf16-mhc-narrow-tiles.json)
+
+| Rows | Stock vLLM µs | IsoExec µs | IsoExec / stock | Experimental split-tail overlap µs |
+|---:|---:|---:|---:|---:|
+| 37 | 90.39 | 107.05 | 1.1843 | 109.77 |
+| 128 | 100.22 | 118.51 | 1.1826 | 120.70 |
+| 641 | 206.51 | 222.47 | 1.0773 | 236.35 |
+| 1536 | 410.49 | 433.98 | 1.0572 | 436.50 |
+| 4096 | 1174.05 | 1211.12 | 1.0316 | 1218.70 |
+
+IsoExec's existing program takes 18.4% and 18.3% longer at M37 and M128, and stays inside 10% in the M641, M1536 and M4096 runs above. Moving Sinkhorn coefficients to a second stream slowed this interior FFN at all five sizes. The experimental and existing IsoExec outputs matched word for word under three changing input and weight states. The largest relative L2 across the four output tensors and all stock comparisons was below 0.00484. The benchmark ends before the next attention call, and contains neither expert communication nor a model rollout. [Complete output counts and comparator definitions](glm53-flash-bf16-mhc-narrow-tiles.json)

@@ -840,6 +840,20 @@ Check the earlier direct-publication provider at `50579d26d7829b57adcf24b9f6d0eb
 "$PY" scripts/bench_glm_flash_bf16_attention_kda_crossed_state.py --control-tree "$frozen" --batch 67 --heads 16 --mutate-metadata
 ```
 
+### Reusing a rounded triangular coefficient in prefill
+
+For an engine prefill, `ca7d74c5` stores each rounded FP32 lower coefficient `KK[j,i] * beta[j]` when its product becomes available. The triangular solves use that value at each original position in the FMA chains and trees. The unchanged recomputation path supplies raw KK to backward. A whole 64-row chunk has 2,016 strict lower entries. The old scalar program can evaluate up to 65,024 coefficient products across its four diagonal and three earlier-block solves, before compiler and warp-level reuse. The candidate passed synchronized smoke, graph and trainer checks over all 64 residues at H8 and H16, and an H8 explicit gate test with signed beta, positive zero and negative zero.
+
+The five-round paired CUPTI medians below are in microseconds. The complete rank-local measurement includes official BF16 layer-0 weights and both real GSM8K prompt windows through local O. The intra column isolates the row-preparation kernel. On both 4096-token ragged workloads and the held-out 863-token case, the candidate increased complete layer latency. The ordinary provider keeps evaluating the rounded coefficient in its consumers. [Commands, raw timings, bitwise comparisons and input provenance](glm53-flash-bf16-attention-native.jsonl)
+
+| Rank-local prefill | Frozen layer | Candidate layer | Stock layer | Frozen intra | Candidate intra |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16, 863 tokens | 195.52 | 196.51 | 141.79 | 67.01 | 67.58 |
+| H16, 4096 tokens | 591.36 | 592.22 | 489.60 | 198.27 | 199.26 |
+| H8, 4096 tokens | 328.03 | 330.14 | 285.34 | 112.32 | 112.73 |
+| H16, 2048 tokens whole chunks | 306.27 | 305.50 | 256.83 | 86.91 | 86.02 |
+| H8, 2048 tokens whole chunks | 171.81 | 171.14 | 151.78 | 44.10 | 43.33 |
+
 ### Layer-0 KDA decode on two saved GSM8K rollout waves
 
 The source run used one B200 and a four-layer slice of the official BF16 checkpoint at `f9fed3bbc82291073373d67452e9f25317ef7577`. Each B128 wave sampled four 32-token responses for each of 32 distinct GSM8K prompts. The waves have disjoint prompt rows. For each wave the benchmark reconstructs the layer-0 input from the saved IDs with the official embedding, four-stream mHC and RMS normalization, prefills each provider's recurrent state, then replays all 32 successive decode inputs. The times cover a single rank from the precomputed hidden input through local O. The two geometries use 16 heads for TP4 and eight for TP8. Layer execution elsewhere in the model, rank communication, sampling, and scheduler time have separate measurement scopes.
@@ -854,7 +868,7 @@ On one B200, each of nine rounds restored the same prompt-cache snapshot and rot
 | H8 | r1 | 52–128 | 62.72 | 62.97 | 49.47 | 1.273× |
 
 
-At both head counts, each of the 32 local FP32 subtree outputs matched frozen bitwise across 16,777,216 elements per wave. The prompt output, prefetched cache and final complete KDA record and convolution window also matched. The final physical comparison covered 391,037,184 record bytes and 2,377,728 BF16 convolution elements at H16, half as many at H8. Against stock, individual decode outputs had relative L2 errors of 0.00450–0.00508 and final FP32 state errors of 0.00376–0.00395. The convolution values matched exactly. Independent whole-sequence trainer comparisons for the numerical policy and its chunk closures appear above.
+At both head counts, each of the 32 local FP32 subtree outputs matched frozen bitwise across 16,777,216 elements per wave. The prompt output, prefilled cache and final complete KDA record and convolution window also matched. The final physical comparison covered 391,037,184 record bytes and 2,377,728 BF16 convolution elements at H16, half as many at H8. Against stock, individual decode outputs had relative L2 errors of 0.00450–0.00508 and final FP32 state errors of 0.00376–0.00395. The convolution values matched exactly. Independent whole-sequence trainer comparisons for the numerical policy and its chunk closures appear above.
 
 Separate CUPTI measurements expose time overlap in the captured graph. Divide the union of all device-activity intervals by 32 to obtain covered time and subtract this union from the sum of all activities to obtain overlap. Stock projection kernels including cuBLASLt NVJIT GEMMs make up the largest overlapping pairs. The 32 hidden inputs in this isolated replay are already available at capture time. Device intervals establish overlap inside this particular graph; a serving loop which samples each next token needs its own timing.
 
@@ -865,7 +879,7 @@ Separate CUPTI measurements expose time overlap in the captured graph. Divide th
 | H16, r0 | 29.34 / 28.11 | 7.92 / 47.63 | 0.53 / 7.10 | 88.40 / 82.88 |
 
 
-The fixture contains the 64 consumed prompt rows (`row`, `ids`) and two ordered request lists (`row`, `repeat`, `ids`) with 32 generated token IDs per request. Its `source.json` records the original token manifest, both unmodified stock rollout log hashes, the input parquet hash, hashes of the extracted files and the source checkpoint shards. The original run and extracted input produce the same ordered IDs and lengths. [Fixture and provenance](fixtures/glm53-kda-gsm8k-two-waves.zip) · [Nine-round raw event samples, device intervals and commands](glm53-flash-bf16-attention-native.jsonl)
+The fixture contains the 64 consumed prompt rows (`row`, `ids`) and two ordered request lists (`row`, `repeat`, `ids`) with 32 generated token IDs per request. Its `source.json` records the original token manifest, both unmodified stock rollout log hashes, the input parquet hash, hashes of the extracted files and the source checkpoint shards. The extracted fixture reproduced every original ordered ID and prompt length on both waves. A B200 rerun of H8/r0 reproduced all 33 input tensor hashes, every stock output/state error, all physical comparison sizes and all chunk-close counts. [Fixture and provenance](fixtures/glm53-kda-gsm8k-two-waves.zip) · [Nine-round raw event samples, device intervals and commands](glm53-flash-bf16-attention-native.jsonl)
 
 With the pinned runtime and official slice from the four-node runbook, set `slice` to the local checkpoint directory and `PY` to the runtime's Python. From the IsoExec checkout, run the following on a free B200. Omit `--profile` for the timing and correctness graphs alone.
 
