@@ -219,9 +219,10 @@ class KdaStatePool:
         self.rec = ops.KdaState(num_slots, local_heads, device, data=records)
         D = 3 * local_heads * HEAD_DIM
         self.conv = torch.zeros(num_slots, D, 3, dtype=dtype, device=device) if conv is None else conv
-        if (self.conv.shape != (num_slots, D, 3) or self.conv.device != self.rec.data.device
-                or self.conv.dtype != dtype):
-            raise ValueError(f"conv state must be [{num_slots}, {D}, 3] {dtype} on the records' device")
+        # A window buffer may hold more lines than there are records (the decode then keeps the standalone
+        # convolution update); each line is one slot's [D, 3] window.
+        if self.conv.shape[1:] != (D, 3) or self.conv.device != self.rec.data.device or self.conv.dtype != dtype:
+            raise ValueError(f"conv state must be [slots, {D}, 3] {dtype} on the records' device")
 
     @staticmethod
     def state_shapes(world: int, num_heads: int, conv_kernel_size: int = 4):
