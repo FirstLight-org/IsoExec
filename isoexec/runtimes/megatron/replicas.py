@@ -111,8 +111,10 @@ def model_entries(module: Any, *, scope: str = "replicas") -> list[tuple[str, st
         tp = groups.tp
         etp = getattr(model, "_etp_size", tp.size())
         for logical, parameter in model.graph_module.named_parameters():
-            if getattr(parameter, "shared", False):
+            if getattr(parameter, "shared", False) and getattr(parameter, "shared_embedding", False):
                 continue   # a PP-tied replica of another stage's tensor; Megatron's embedding group keeps it
+            # (``shared`` alone also marks the EP-replicated router and shared expert on EP ranks but the first, for
+            # the gradient norm: every rank updates its own copy, so their digests are compared like any replica.)
             full = global_shape(model.graph_module, logical, parameter, tp_size=tp.size(), side="trainer",
                                 etp_size=etp)
             coordinate = None
