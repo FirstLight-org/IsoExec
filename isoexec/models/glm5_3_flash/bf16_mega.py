@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -63,12 +63,12 @@ class BoundExperts:
             # Every rank holds every row: route all of them here (row-independent, the same bits on every rank) and
             # let each rank's experts read the rows locally; home ranks combine and push their rows to every peer.
             ids, scores = seams.route(x, self.weights)
-            return mega.experts_replicated(ws, x, ids, scores, self.gate_up, self.down, limit=10.0,
+            return mega.experts_replicated(ws, x, ids, scores, self.gate_up, self.down, limit=LIMIT,
                                            schedule=self.schedule)
         lo, hi = home_slice(n, ws.world, ws.rank)
         home = x[lo:hi]
         ids, scores = seams.route(home, self.weights) if lo < hi else (None, None)
-        return mega.experts(ws, home, ids, scores, self.gate_up, self.down, limit=10.0,
+        return mega.experts(ws, home, ids, scores, self.gate_up, self.down, limit=LIMIT,
                             schedule=self.schedule, width=(n + ws.world - 1) // ws.world,
                             out_rows=n if ws.world > 1 else None)
 
@@ -82,6 +82,34 @@ def replicated_mode() -> bool:
     return os.environ.get(REPLICATED_ENV, "1") != "0"
 
 
+#: The experts' SwiGLU clamp (``seams``' activation limit), a template constant of the MegaMoE kernel.
+LIMIT = 10.0
+
+
+class Plan(NamedTuple):
+    """The persistent MegaMoE workspace an engine prepares (``prepare``) and the schedule its kernels compile for."""
+    schedule: mega.ExpertSchedule
+    replicated: bool
+    rows_per_rank: int
+    fp32_returns: bool
+
+
+def plan(experts: int, hidden: int, intermediate: int, world: int, max_tokens: int, target_batch: int) -> Plan | None:
+    """The MegaMoE an engine of ``world`` EP ranks (1: no EP group) prepares for steps of at most ``max_tokens`` rows,
+    or None where the post-down schedule does not realize this geometry. Host integers and the environment only:
+    ``prepare`` applies it before any allocation, and ``prebuilt_sweep`` derives the engine's MegaMoE kernels from it
+    (the device, expert map and group checks are ``prepare``'s)."""
+    if experts % world or hidden % 256 or intermediate % 128:
+        return None
+    try:
+        schedule = mega.ExpertSchedule.post_down(hidden, intermediate, target_batch)
+    except ValueError:
+        return None
+    # (``ISOEXEC_GLM53_MEGA_REPLICATED=force`` also runs it on one rank: a debugging aid for every path but the peers)
+    replicated = (world > 1 and replicated_mode()) or os.environ.get(REPLICATED_ENV) == "force"
+    return Plan(schedule, replicated, (max_tokens + world - 1) // world, world > 1 and not replicated)
+
+
 def prepare(w, tp, ep, target_batch, max_tokens):
     """All ranks agree on eligibility before any symmetric allocation; cross-host groups use ordered NCCL."""
     if ep is not None and (ep.rollout_token_limit is not None or not parallel.colocated_tp_ep(tp, ep)):
@@ -90,30 +118,28 @@ def prepare(w, tp, ep, target_batch, max_tokens):
     group = ep.comm.group if ep is not None else None
     ref = w.experts[0].gate.master
     intermediate, hidden = w.experts[0].gate.shape
-    schedule = None
+    placed = None
     if (ref is not None and ref.is_cuda and ref.dtype == torch.bfloat16
-            and torch.cuda.get_device_capability(ref.device) == (10, 0) and w.count % world == 0
-            and hidden % 256 == 0 and intermediate % 128 == 0):
-        try:
-            schedule = mega.ExpertSchedule.post_down(hidden, intermediate, target_batch)
-            if ep is not None:
+            and torch.cuda.get_device_capability(ref.device) == (10, 0)):
+        placed = plan(w.count, hidden, intermediate, world, max_tokens, target_batch)
+        if placed is not None and ep is not None:
+            try:
                 mega.check_expert_map(ep.emap, world, ep.rank)
-        except ValueError:
-            schedule = None
-    if not group_agrees(group, schedule is not None):
+            except ValueError:
+                placed = None
+    if not group_agrees(group, placed is not None):
         return None
     if group is not None and not symmetric_admission(group).symmetric:
         return None
-    # (``ISOEXEC_GLM53_MEGA_REPLICATED=force`` also runs it on one rank: a debugging aid for every path but the peers)
-    replicated = (world > 1 and replicated_mode()) or os.environ.get(REPLICATED_ENV) == "force"
+    schedule, replicated = placed.schedule, placed.replicated
     ws = mega.Workspace.prepare(group, ref.device, w.count, w.top_k, hidden, intermediate,
-                                rows_per_rank=(max_tokens + world - 1) // world,
-                                fp32_returns=world > 1 and not replicated, replicated=replicated)
+                                rows_per_rank=placed.rows_per_rank, fp32_returns=placed.fp32_returns,
+                                replicated=replicated)
     banks = len(w.experts)
     gu = packed_slices([p.master for e in w.experts for p in (e.gate, e.up)], (banks, 2 * intermediate, hidden))
     down = packed_slices([e.down.master for e in w.experts], (banks, hidden, intermediate))
-    if (schedule, 10.0) not in ws.warm_schedules:
-        (mega.warm_replicated if replicated else mega.warm)(ws, gu, down, 10.0, schedule=schedule)
+    if (schedule, LIMIT) not in ws.warm_schedules:
+        (mega.warm_replicated if replicated else mega.warm)(ws, gu, down, LIMIT, schedule=schedule)
     # (The router's launch plan of every step size is compiled by the engine's kernel warm, ``prebuilt_sweep``'s
     # ``glm_router`` signature, which launches the production router at every row count of a step.)
     slots = None
@@ -122,7 +148,7 @@ def prepare(w, tp, ep, target_batch, max_tokens):
 
         sms = torch.cuda.get_device_properties(ref.device).multi_processor_count
         if SlotProjections.fills_projection_wave(hidden, intermediate, w.top_k, schedule, sms):
-            slots = SlotProjections.bind(gu, down, w.top_k, schedule, limit=10.0)
+            slots = SlotProjections.bind(gu, down, w.top_k, schedule, limit=LIMIT)
     bound = BoundExperts(w, ws, schedule, gu, down, w.router.detach(), w.bias.detach(), slots)
     if slots is not None:
         # Initialize both streams, tensor maps, dependent launches and the router

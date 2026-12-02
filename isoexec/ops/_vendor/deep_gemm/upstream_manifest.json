@@ -99,13 +99,14 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_moe.hpp",
    "upstream_sha256": "b52f852760daf2e3a54c20920b8d5dc2f88320daa05c9b0ca21331108c8625c7",
-   "sha256": "d58b0b57c34e80e0a905dd040ef057716424940d0fe8e25957188966946167ed",
+   "sha256": "773c3e62ac4b58385f45049909233fb1a4fe00997e1fe0edf12a3a85520df93b",
    "modified": true,
    "modifications": [
     "Add optional canonical BF16 MegaMoE specialization (bf16_mega_moe_isoexec: one shared expert, non-localized master-layout L1 weights, precise activation arithmetic); preserve upstream default binding.",
     "Pruned to BF16: remove the FP8xFP4 MegaMoE (fp8_fp4_mega_moe and its IsoExec canonical fp8_fp4_mega_moe_isoexec specialization), its bindings and include. Buffer sizing and block-m helpers are unchanged.",
     "Expose the canonical post-down route-weight schedule, the gate/up K segment count, and optional FP32 remote return slots in the buffer size and launch bindings.",
-    "Replicated-input BF16 MegaMoE API (bf16_mega_moe_isoexec_replicated) and the replicated buffer layout flag."
+    "Replicated-input BF16 MegaMoE API (bf16_mega_moe_isoexec_replicated) and the replicated buffer layout flag.",
+    "Compile-only entry bf16_mega_moe_isoexec_compile (the canonical kernel of one tile geometry from host integers: no buffer, peer or launch; the prebuilt sweep's MegaMoE) and get_num_ring_tokens_for_mega_moe factored out of the buffer sizing (unchanged arithmetic)."
    ]
   },
   {
@@ -238,12 +239,13 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/sm100_bf16_mega_moe.hpp",
    "upstream_sha256": "cd4d93e6cc9bb0eaa2d4a7721911c9c48b3dc8eb33d72ea38fb43144b71396c1",
-   "sha256": "b01b90e9093c28f052a9298974284e1ea994edcd19b1b97bd75c3fb3e5157101",
+   "sha256": "1e1593eae0937a15ded1ea86528ab977efc11892c78dbe8d014d7bc19d7f37c2",
    "modified": true,
    "modifications": [
     "Include the canonical BF16 mode in the generated template/JIT key, build the 5D master-layout L1 weight maps for it, and enforce noncontracting precise CUDA arithmetic for that mode.",
     "Specialize the generated persistent kernel on post-down route weighting and the declared gate/up K segment count.",
-    "Replicated-input launch: ReplicatedArgs kernel parameter, kReplicated template flag, tile heuristic from the per-rank share of rows, shared-expert maps over every row."
+    "Replicated-input launch: ReplicatedArgs kernel parameter, kReplicated template flag, tile heuristic from the per-rank share of rows, shared-expert maps over every row.",
+    "JIT source generation and compile factored into compile_sm100_bf16_mega_moe, shared by the launch and the compile-only entry (the same source and cache key)."
    ]
   },
   {
@@ -2137,7 +2139,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/__init__.py",
    "upstream_sha256": "2b57dde0bc7707eb1f98a9d499618f9e47605fb715a85d91d4fe6716aa9b941e",
-   "sha256": "817718e42e4a73f0e0e420a694261e40d710f0f2fb508f3e87b81bd6411a601e",
+   "sha256": "b00015b0d4b2dfdefbb74c5488614fe74288d89ca85b2fe5d96e2a9a79a769a0",
    "modified": true,
    "modifications": [
     "Omit upstream testing/legacy imports; public runtime API and initialization retained.",
@@ -2151,7 +2153,8 @@
     "Export fp8_ue8m0_gemm_nt and the GLM FP8 MoE bindings (glm_fp8_quantize, glm_fp8_swiglu_quantize, glm_fp8_combine, glm_fp8_expert_rows).",
     "Export glm_bf16_grouped_dgrad and glm_bf16_grouped_wgrad.",
     "Export glm_bf16_wgrad_bucket and glm_bf16_wgrad_buckets.",
-    "Export bf16_mega_moe_replicated."
+    "Export bf16_mega_moe_replicated.",
+    "Export get_token_alignment_for_mega_moe and the compile-only MegaMoE entry bf16_mega_moe_isoexec_compile."
    ]
   },
   {

@@ -48,8 +48,9 @@ from ._C import (
     m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous,
     # Einsum kernels (``bhr,hdr->bhd``)
     einsum,
-    # MegaMoE
-    get_block_m_for_mega_moe,
+    # MegaMoE (IsoExec: the token alignment and the compile-only entry of the canonical kernel, for the prebuilt
+    # sweep)
+    get_block_m_for_mega_moe, get_token_alignment_for_mega_moe, bf16_mega_moe_isoexec_compile,
     # MegaGate (IsoExec router program)
     bf16_mega_gate_isoexec, get_mega_gate_isoexec_config,
 )

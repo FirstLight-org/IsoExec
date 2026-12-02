@@ -28,6 +28,29 @@ static int get_block_m_for_mega_moe(
     return block_m;
 }
 
+// Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
+// (IsoExec: a function of its own, shared by the buffer sizing and the compile-only entry.)
+static int get_num_ring_tokens_for_mega_moe(
+    const int& num_ranks, const int& num_experts,
+    const int& num_max_tokens_per_rank, const int& num_topk,
+    const int& hidden, const int& intermediate_hidden) {
+    // TODO: we temporarily assume the SM count is consistent with the runtime value
+    const auto num_sms = get_num_sms_for_mega_moe();
+    const auto num_experts_per_rank = num_experts / num_ranks;
+    const auto num_active_topk = std::min(num_topk, num_experts_per_rank);
+    const auto num_max_routed_tokens = num_max_tokens_per_rank * num_ranks * num_active_topk;
+
+    // Iterate all block candidates to get the maximum ring size
+    int num_ring_tokens = 0;
+    for (const auto& block_m: layout::kCandidateBlockM) {
+        const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
+        const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
+            num_pool_blocks, num_sms, hidden, intermediate_hidden);
+        num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
+    }
+    return math::align(num_ring_tokens, layout::kLCMCandidateBlockM);
+}
+
 static std::tuple<int64_t, std::function<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
                                                     torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
                                                     torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>(const torch::Tensor&)>>
@@ -41,25 +64,10 @@ get_symm_buffer_size_for_mega_moe(
     DG_HOST_ASSERT(activation == "swiglu");
     DG_HOST_ASSERT(num_shared_experts >= 0);
 
-    // Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
-    // TODO: we temporarily assume the SM count is consistent with the runtime value
-    const auto num_sms = get_num_sms_for_mega_moe();
-    const auto num_experts_per_rank = num_experts / num_ranks;
-    const auto num_active_topk = std::min(num_topk, num_experts_per_rank);
-    const auto num_max_routed_tokens = num_max_tokens_per_rank * num_ranks * num_active_topk;
-
     // Shared
     const int shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
-
-    // Iterate all block candidates to get the maximum ring size
-    int num_ring_tokens = 0;
-    for (const auto& block_m: layout::kCandidateBlockM) {
-        const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
-        const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
-            num_pool_blocks, num_sms, hidden, intermediate_hidden);
-        num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
-    }
-    num_ring_tokens = math::align(num_ring_tokens, layout::kLCMCandidateBlockM);
+    const auto num_ring_tokens = get_num_ring_tokens_for_mega_moe(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden);
 
     // Parse MMA type
     const auto mma_kind = parse_mma_kind(mma_type);
@@ -359,6 +367,47 @@ static void bf16_mega_moe_isoexec_replicated(
                         &args, (num_rows + num_ranks - 1) / num_ranks);
 }
 
+// IsoExec compile-only entry (the prebuilt sweep): JIT-compile (or load from the cache) the canonical BF16 MegaMoE
+// kernel that `bf16_mega_moe_isoexec` (`replicated` false) or `bf16_mega_moe_isoexec_replicated` (true) launches for
+// an `num_tokens`-row call on a `num_ranks`-rank group (one shared expert; `num_tokens`: the per-rank rows the tile
+// heuristic reads, the replicated launch's `ceil(rows / num_ranks)`), with no buffer, peer or launch. The kernel is a
+// template of host integers and of this device's SM count and arch only, so one GPU compiles the kernels of any EP
+// degree. Same config and source as the launch (`compile_sm100_bf16_mega_moe`). Returns the tile's BLOCK_M.
+static int bf16_mega_moe_isoexec_compile(
+    const int& num_ranks, const int& num_experts,
+    const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
+    const int& hidden, const int& intermediate_hidden,
+    const std::optional<float>& activation_clamp_opt,
+    const bool& weight_after_down, const int& gate_segments, const bool& replicated
+) {
+    DG_HOST_ASSERT(num_ranks > 0 and num_experts % num_ranks == 0);
+    DG_HOST_ASSERT(num_max_tokens_per_rank % get_token_alignment_for_mega_moe() == 0);
+    DG_HOST_ASSERT(num_tokens > 0 and num_tokens <= num_max_tokens_per_rank);
+    DG_HOST_ASSERT(gate_segments == 1 or (weight_after_down and gate_segments == 2));
+    DG_HOST_ASSERT(not replicated or weight_after_down);
+    DG_HOST_ASSERT(intermediate_hidden % 8 == 0);
+    if (replicated)
+        DG_HOST_ASSERT((2 * intermediate_hidden) % (256 * num_ranks) == 0 and hidden % (256 * num_ranks) == 0);
+    const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
+    DG_HOST_ASSERT(activation_clamp >= 0);
+    DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
+
+    const auto num_experts_per_rank = num_experts / num_ranks;
+    const auto num_ring_tokens = get_num_ring_tokens_for_mega_moe(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden);
+    const auto config = get_mega_moe_config(
+        num_ranks, num_experts, num_experts_per_rank,
+        num_max_tokens_per_rank, num_tokens, num_topk,
+        hidden, intermediate_hidden,
+        num_ring_tokens, 0, MmaKind::BF16);
+    DG_HOST_ASSERT(config.store_block_m_l1 == config.store_block_m_l2);
+    compile_sm100_bf16_mega_moe(config, num_max_tokens_per_rank, hidden, intermediate_hidden,
+                                num_experts, 1, num_topk,
+                                get_num_sms_for_mega_moe(), num_ranks,
+                                activation_clamp, false, true, weight_after_down, gate_segments, replicated);
+    return config.block_m;
+}
+
 static void register_apis(pybind11::module_& m) {
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_block_m_for_mega_moe", &get_block_m_for_mega_moe);
@@ -366,6 +415,10 @@ static void register_apis(pybind11::module_& m) {
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
           py::arg("num_shared_experts") = 0, py::arg("fp32_returns") = false, py::arg("replicated") = false);
+    m.def("bf16_mega_moe_isoexec_compile", &bf16_mega_moe_isoexec_compile,
+          py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_tokens"),
+          py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("activation_clamp"),
+          py::arg("weight_after_down"), py::arg("gate_segments"), py::arg("replicated"));
     m.def("bf16_mega_moe_isoexec_replicated", &bf16_mega_moe_isoexec_replicated,
           py::arg("y"), py::arg("x"), py::arg("topk_idx"), py::arg("topk_weights"),
           py::arg("home_begin"), py::arg("home_end"),
