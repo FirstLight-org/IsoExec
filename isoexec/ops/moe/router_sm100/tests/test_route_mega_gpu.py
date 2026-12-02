@@ -112,6 +112,32 @@ def test_sigmoid_grouped_geometry():
                       f"T={T} split={split} ctas={ctas}")
 
 
+def test_glm_decode_blocks_rank_on_several_warps():
+    """GLM-5.3 geometry (288 experts aligned to 384, top-8, sigmoid with bias, no group limit, no shared slot): decode
+    blocks (at most one token per logical CTA) rank each token on several warps of its CTA (``select_token_split``);
+    ids and weights equal the tree program's, with tied keys (the lower id wins), non-finite logits and every row count
+    around the split threshold."""
+    g = torch.Generator(device="cuda").manual_seed(9)
+    w = (torch.randn(288, 4096, generator=g, device="cuda") * 0.03).to(torch.bfloat16)
+    bias = torch.randn(288, generator=g, device="cuda") * 0.01
+    w[7] = w[5]
+    bias[7] = bias[5]
+    w[287] = w[3]
+    bias[287] = bias[3]
+    x = torch.randn(256, 4096, generator=g, device="cuda").to(torch.bfloat16)
+    x[4] = float("nan")
+    x[6, :8] = float("inf")
+    kw = dict(routing=ops.GROUPED, top_k=8, expert_bias=bias, routed_scale=2.5)
+    for T in (1, 2, 3, 5, 6, 7, 8, 11, 12, 13, 16, 17, 24, 25, 33, 64, 128, 256):
+        _same(ops.route_mega(x[:T].contiguous(), w, **kw), _ref(x[:T].contiguous(), w, **kw), f"T={T}")
+        for ctas in (1, 2):
+            _same(ops.route_mega(x[:T].contiguous(), w, num_mma_ctas=ctas, **kw), _ref(x[:T].contiguous(), w, **kw),
+                  f"T={T} ctas={ctas}")
+    kw_nb = dict(kw, expert_bias=None)
+    for T in (1, 7, 12):
+        _same(ops.route_mega(x[:T].contiguous(), w, **kw_nb), _ref(x[:T].contiguous(), w, **kw_nb), f"no bias T={T}")
+
+
 def test_run_to_run():
     x, w, _, kw = _v41(6, 2048)
     first = ops.route_mega(x, w, **kw)

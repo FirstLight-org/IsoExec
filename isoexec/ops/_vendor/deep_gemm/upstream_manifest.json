@@ -442,7 +442,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/epilogue/sm100_mega_gate.cuh",
    "upstream_sha256": "e6122684592ce0abd15dbd6f85eb4cb12d81ca07a3e249832aa9c367e009e222",
-   "sha256": "1259aa3a5622a1e2174f1b548492ab29f1734fae68faf6a4f215c2f06298a588",
+   "sha256": "6d6e4c868af81f369003c2647209e510bdc4d343d12263383b7d68092a4538a3",
    "modified": true,
    "modifications": [
     "IsoExec gate: replace upstream's sqrt_softplus, sort4/select_warp_topk, select_warp_expert_value, store_token_outputs, store_topk_token and store_random_topk_token by verbatim copies of isoexec/ops/moe/router_sm100/csrc/select.cuh (namespace rt100) and router.cu's segment_tree (byte-compared by router_sm100/tests/test_route_mega_cpu.py), plus sm100_store_tmem_partials_to_global (upstream's TMEM-to-scratch drain over SL segment accumulators folded by the segment tree) and select_token (the router's select_tree body over the split partials).",
@@ -504,7 +504,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_gate.cuh",
    "upstream_sha256": "0fbf34534703aef9c1567be4b9b057ebf30c4ebc305ab36c4c60b2d23d7a0400",
-   "sha256": "c93607134a7fe5ebdd24de69efb5ab7c4743b5cfcb23e69d94514bf16d49e99c",
+   "sha256": "cc28c39f32fc2cb5cc1bd18d56ba1fc0f9c375fb521de248dbcc3651cda0d6d8",
    "modified": true,
    "modifications": [
     "IsoExec logits program: the K loop of a slice runs its kNumSegmentsPerCta segments in order, each ONE ascending tcgen05 chain from zero (accumulate flag off on the segment's first UMMA) into its own TMEM accumulator ((stage * SL + segment) * kAccumCols, kAccumCols = 256 / SL); never split, never re-associated. A device assert bounds the token block by the TMEM budget.",
