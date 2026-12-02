@@ -77,3 +77,14 @@ The same B200 served both arms with 128 sequence slots, a 4,096-token prefill bu
 | 128 | 1,379.61 | 2,843.30 | 0.485 | 94 / 92 | 128 / 128 | 0 / 8,192 |
 
 The native BS128 waves took 0.704 and 5.234 seconds. IsoExec BS64 took 0.260 and 4.382 seconds. GPU-worker and scheduler traces place multi-second gaps within execution in both arms. The independent IsoExec trainer replay matched all 14,336 sampled HTTP scores bit for bit across 448 requests. The production recipe allows natural EOS up to 1,024 generated tokens and uses four TP8 engines across four hosts. [Per-wave timing and scheduler records](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f.jsonl) · [Reproduction instructions](glm53-flash-bf16-skyrl-serving.md)
+
+### Production response length at BS128
+
+The same two workers each served two fresh waves of 128 requests with natural EOS and a 1,024-token response cap. Each wave used 32 distinct prompts with four independent samples per prompt. The two arms used the same prompt rows. The 512 requests of a full four-node update are distributed across four TP8 engines.
+
+| Arm | First wave, tokens / seconds | Second wave, tokens / seconds | Pooled generated tok/s | Peak decoding per wave |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 130,313 / 10.116 | 129,825 / 8.508 | 13,967.82 | 128 / 127 |
+| IsoExec | 130,561 / 5.998 | 131,072 / 8.101 | 18,557.69 | 128 / 128 |
+
+The pooled IsoExec/native time per generated token was 0.75267. Native scheduled at least 120 requests on 988 steps in each wave. IsoExec did so on 1,023 steps in each wave. Native had three natural stops and IsoExec had one. The four-layer checkpoint and local TP1 placement limit this measurement to serving on one GPU. [Production-length observations and engine identity](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f.jsonl)
