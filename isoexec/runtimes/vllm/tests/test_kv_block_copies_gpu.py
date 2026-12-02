@@ -87,3 +87,32 @@ def test_copies_allocate_no_gathered_blocks():
     assert torch.cuda.max_memory_allocated() - before < 2**20          # the pair list, not 192 x 3 MiB
     for i in range(192):
         assert bool((arena[65 + i] == 1 + i % 64).all())
+
+
+def test_warm_up_compiles_the_copy_of_these_views():
+    """After the worker warm-up on the null block, a serving step's copy compiles nothing, and block 0 keeps its
+    bytes."""
+    from triton import knobs
+
+    from isoexec.runtimes.vllm.kv_block_copies import copy_kv_cache_blocks_inplace, warm_up
+
+    num_blocks, stride = 33, 4097                    # an odd block stride: a specialization no other test compiles
+    arena = torch.randint(0, 256, (num_blocks, stride), dtype=torch.uint8, device="cuda")
+    views = [arena[:, :1000], arena[:, 1000:]]
+    null_block = arena[0].clone()
+    compiled = []
+    previous = knobs.runtime.jit_post_compile_hook
+    knobs.runtime.jit_post_compile_hook = lambda **kw: compiled.append(getattr(kw.get("fn"), "name", "?"))
+    try:
+        warm_up(views, num_blocks)
+        torch.cuda.synchronize()
+        warmed = list(compiled)
+        expected = arena.clone()
+        expected[[2, 4]] = expected[[1, 3]]
+        copy_kv_cache_blocks_inplace(views, num_blocks, [(1, 2), (3, 4)])
+        torch.cuda.synchronize()
+    finally:
+        knobs.runtime.jit_post_compile_hook = previous
+    assert any("copy_block_rows" in name for name in warmed)
+    assert compiled == warmed                        # the serving step reused the warm-up's kernel
+    assert torch.equal(arena[0], null_block) and torch.equal(arena, expected)
