@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import torch
 
-from bench_glm_flash_bf16_attention import compare_bits, rel_error
+from bench_glm_flash_bf16_attention import compare_bits, cupti_breakdown, rel_error
 from bench_glm_flash_bf16_attention_kda_real_input import digest, hidden_inputs, tensor_hash
 from bench_glm_flash_bf16_attention_kda_serving import layer
 from bench_glm_flash_bf16_attention_kda_source import frozen_decode_dispatch, frozen_kda_extension
@@ -33,6 +33,7 @@ def main():
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--steps", type=int, default=32)
     p.add_argument("--rounds", type=int, default=9)
+    p.add_argument("--profile", action="store_true", help="collect separate CUDA activities for a complete saved wave")
     a = p.parse_args()
     prompts = {o["row"]: o["ids"] for o in json.loads(a.prompts.read_bytes())["prompts"]}
     wave = [json.loads(row) for row in a.trajectory.read_text().splitlines()][:a.batch]
@@ -119,6 +120,12 @@ def main():
             samples[key].append(1000 * start.elapsed_time(end) / a.steps)
         clean.append(not (busy or active()))
     medians = {key: median(x for x, ok in zip(v, clean) if ok) if any(clean) else None for key, v in samples.items()}
+    profiles = {}
+    if a.profile:
+        for key in names:
+            busy = active()
+            profiles[key] = cupti_breakdown(graphs[key].replay, lambda: reset(key))
+            profiles[key]["clean"] = not (busy or active())
     active_lib = Path(ops.extension().__file__)
     root = Path(engine.__file__).resolve().parents[4]
     recurrence = inspect.unwrap(stock_kda.fused_recurrent_kda)
@@ -132,7 +139,7 @@ def main():
         candidate_so_sha256=digest(active_lib.read_bytes()), candidate_build=active_lib.parent.name,
         frozen_so_sha256=digest(Path(frozen.__file__).read_bytes()),
     )
-    print(json.dumps(dict(runtime=runtime, scope="official rank-local layer 0 through local O, CUDA graph containing actual saved steps",
+    print(json.dumps(dict(runtime=runtime, cupti=profiles, scope="official rank-local layer 0 through local O, CUDA graph containing actual saved steps",
                           checkpoint=str(a.checkpoint), checkpoint_sha256=digest((a.checkpoint/"official-slice-receipt.json").read_bytes()),
                           heads=a.heads, batch=a.batch, steps=a.steps, target_batch=128,
                           prompts_sha256=digest(a.prompts.read_bytes()), trajectory_sha256=digest(a.trajectory.read_bytes()),
