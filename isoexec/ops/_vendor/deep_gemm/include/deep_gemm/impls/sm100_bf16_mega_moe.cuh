@@ -441,8 +441,9 @@ sm100_bf16_mega_moe_impl(void* y,
         if constexpr (kReplicated) {
             // IsoExec replicated-input dispatch: every rank already holds all rows and their routes, so each CTA
             // counts the rows of this rank's experts itself (no exchange, no grid sync), the (row, slot) pairs get
-            // list slots from per-expert integer allocators, and the rows are copied from local memory into the L1
-            // pool in pool order (the order the ring buffer is released in). Pool positions never order sums.
+            // pool slots from per-expert integer allocators and the rows are copied from local memory into the L1
+            // pool (right away when the pool fits the ring, else in pool order: the order the ring is released in).
+            // Pool positions never order sums.
             cudaGridDependencySynchronize();
             // The previous launch is complete on this rank: tell every peer (it may write into this rank's buffers for
             // this launch from now on)
@@ -1349,7 +1350,7 @@ sm100_bf16_mega_moe_impl(void* y,
         // Persistently schedule over blocks
         uint32_t current_iter_idx = 0;
         task_info_t task_info;
-        uint64_t iso_t_wait = 0, iso_t_flush = 0, iso_t_task = 0, iso_t0 = 0;
+        uint64_t iso_t_wait = 0, iso_t_task = 0, iso_t0 = 0;
         while (scheduler.get_next_task(task_info)) {
             // Wait UMMA arrival
             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
@@ -1838,7 +1839,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 return buffer.isoexec_out_buffer.get_data_buffer(row).template get_base_ptr<uint8_t>();
             };
 
-            // Home rows, in 1 KiB column chunks spread over every epilogue warp of the device: once every producer warp
+            // Home rows, in 1 KiB column chunks spread over every epilogue warp of the device: once every producer CTA
             // of every rank finished its expert outputs, a warp loads all of its chunk's contributions at once, then
             // folds them in the fixed order (ascending global expert id, then the shared expert; FP32 weight multiply,
             // `__fadd_rn` from +0), rounds once, and stores the chunk to this rank's output and to every peer's row
