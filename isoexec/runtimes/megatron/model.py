@@ -37,6 +37,7 @@ from ._binding import (
     set_partial_gradient_sums,
     set_sequence_parallel_attributes,
     set_tensor_parallel_attributes,
+    verify_ep_marks,
 )
 from ._inputs import packed_sequence_context
 
@@ -256,6 +257,7 @@ class MegatronModel(MegatronModule):
             set_sequence_parallel_attributes(self.graph_module)
         if placement is not None and placement.ep.size > 1:
             set_expert_parallel_attributes(self.graph_module)
+        verify_ep_marks(self.graph_module)
         self.training = self.graph_module.training
         self._activation_checkpoint_regions: tuple = ()
         self.activation_checkpoint_layers: tuple[tuple[str, ...], ...] = ()

@@ -10,8 +10,11 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
     """Allocate registered parameters and buffers using their current shapes.
 
     Registered names sharing one tensor still share one physical tensor. Dtype,
-    trainability, buffer values, and per-name persistence are preserved. Note
-    that this function does not constrain later registry changes.
+    trainability, the Parameter's Python attributes, buffer values, and per-name
+    persistence are preserved. A binding marks Parameters before allocation (for
+    example Megatron's ``allreduce`` and ``ep_replicated``), and the allocated
+    Parameter carries those marks.
+    Note that this function does not constrain later registry changes.
 
     Megatron's ``to_empty_if_meta_device`` delegates to ``Module._apply``. This
     materializes a tied embedding/head separately across submodules. See:
@@ -36,7 +39,8 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
             # only embedding/head tie now.
             tensor = allocated.get(meta_param)
             if tensor is None:
-                tensor = nn.Parameter(torch.empty_like(meta_param, device=device), requires_grad=meta_param.requires_grad)
+                tensor = _carry(meta_param, nn.Parameter(torch.empty_like(meta_param, device=device),
+                                                         requires_grad=meta_param.requires_grad))
                 allocated[meta_param] = tensor
             child._parameters[name] = tensor
 
@@ -50,6 +54,12 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
                 tensor = torch.empty_like(buffer, device=device) if buffer.is_meta else buffer.to(device=device)
                 allocated[buffer] = tensor
             child._buffers[name] = tensor
+
+
+def _carry(meta: nn.Parameter, allocated: nn.Parameter) -> nn.Parameter:
+    """``allocated`` with ``meta``'s Python attributes (its ``__dict__``; autograd hooks are not attributes)."""
+    allocated.__dict__.update(meta.__dict__)
+    return allocated
 
 
 def take_host_resident_buffers(module: nn.Module) -> list[tuple[nn.Module, str, torch.Tensor]]:

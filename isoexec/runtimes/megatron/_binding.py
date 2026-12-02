@@ -313,6 +313,26 @@ def set_expert_parallel_attributes(graph_module: fx.GraphModule) -> None:
         mark_declared_experts(owner)
 
 
+def verify_ep_marks(graph_module: torch.nn.Module) -> int:
+    """Refuse a trainer whose EP-replicated tensors lost the marks their placement set (``ep_marks.
+    mark_replicated``: ``allreduce = False``, ``ep_replicated``, GLM's per-step sum group). Placement marks the
+    meta Parameters; allocation, loading and later rebinding must hand them on, or Megatron would reduce the
+    already EP-summed gradients over the data-parallel group again (a DP-fold gradient) and GLM's per-step sum would
+    not run. Returns the number of marking owners checked."""
+    from isoexec.ops.collectives import ep_marks
+
+    checked, lost = 0, []
+    for site, module in graph_module.named_modules():
+        missing = ep_marks.missing_marks(module)
+        if missing is None:
+            continue
+        checked += 1
+        lost += [f"{site}.{m}" for m in missing]
+    if lost:
+        raise RuntimeError(f"EP-replicated parameters lost their placement marks ({len(lost)}): {lost[:6]}")
+    return checked
+
+
 def mark_declared_experts(module: torch.nn.Module) -> int:
     """Set ``allreduce=False`` on every tensor of ``module`` whose holder declares ``kind="expert"``."""
     count = 0
