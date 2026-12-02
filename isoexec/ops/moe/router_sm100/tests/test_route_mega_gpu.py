@@ -133,9 +133,12 @@ def test_glm_decode_blocks_rank_on_several_warps():
         for ctas in (1, 2):
             _same(ops.route_mega(x[:T].contiguous(), w, num_mma_ctas=ctas, **kw), _ref(x[:T].contiguous(), w, **kw),
                   f"T={T} ctas={ctas}")
-    kw_nb = dict(kw, expert_bias=None)
-    for T in (1, 7, 12):
-        _same(ops.route_mega(x[:T].contiguous(), w, **kw_nb), _ref(x[:T].contiguous(), w, **kw_nb), f"no bias T={T}")
+    # sqrt-softplus scores (no shared slot): the other score function on the split path, with and without bias
+    for bias_or_none in (bias, None):
+        kw_sp = dict(routing=ops.SQRTSOFTPLUS, top_k=8, expert_bias=bias_or_none, routed_scale=2.5)
+        for T in (1, 7, 12, 13):
+            _same(ops.route_mega(x[:T].contiguous(), w, **kw_sp), _ref(x[:T].contiguous(), w, **kw_sp),
+                  f"sqrt-softplus bias={bias_or_none is not None} T={T}")
 
 
 def test_run_to_run():
