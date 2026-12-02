@@ -191,6 +191,15 @@ def test_placement_binding_on_meta(debug_model):
     assert disjoint.ep.partitioned and disjoint.moe_forward is _ep_moe
     marked = {n for n, p in disjoint.named_parameters() if getattr(p, "allreduce", True) is False}
     assert marked == {n for n, _ in disjoint.named_parameters() if n.startswith(("ffn.gate.", "ffn.shared_experts."))}
+    # the trainer allocates after placement: the allocated tensors keep the marks, and its build checks them
+    from isoexec.compiler.realization.storage import allocate_tensors
+    from isoexec.ops.collectives import ep_marks
+    from isoexec.runtimes.megatron._binding import verify_ep_marks
+    for part in (disjoint.ffn.gate, disjoint.ffn.shared_experts):
+        allocate_tensors(part, device=torch.device("cpu"))
+    assert {n for n, p in disjoint.named_parameters() if not p.is_meta and getattr(p, "allreduce", True) is False
+            and getattr(p, "ep_replicated", False)} == marked
+    assert ep_marks.missing_marks(disjoint.ffn) == [] and verify_ep_marks(disjoint) == 1
     # pipeline stages need declared, admissible starts
     one = Axis(1, 0, None)
     staged = Placement(tp=one, ep=one, dp=one, pp=Axis(2, 0, object()), etp=one, cp=one, side="trainer", leaves=8)

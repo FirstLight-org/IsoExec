@@ -175,9 +175,10 @@ class MoEWeights(nn.Module):
         group (``ep_moe_train``, every rank the same bits), so Megatron reduces them as expert tensors
         (``allreduce=False``: over the expert data-parallel group). They stay whole replicas on every EP rank:
         ``ep_replicated`` tells the weight stream to send them as they are, not as EP-held experts."""
-        for p in (*self.gate.parameters(), *self.shared_experts.parameters()):
-            p.allreduce = False
-            p.ep_replicated = True
+        from isoexec.ops.collectives import ep_marks
+
+        ep_marks.mark_replicated(self, (*self.gate.named_parameters(prefix="gate"),
+                                        *self.shared_experts.named_parameters(prefix="shared_experts")))
 
 
 class EngramTable(nn.Module):

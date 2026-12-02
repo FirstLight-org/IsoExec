@@ -11,7 +11,8 @@ transport carries the FP32 partials as they are.
 
 Roles:
 
-* the placed component names its EP-replicated parameters and their group (:func:`register`);
+* the placed component names its EP-replicated parameters and their group (:func:`register`; GLM marks them through
+  ``ep_marks.mark_replicated`` with this module's group attribute, so the trainer build checks it survived);
 * the trainer runtime, once its DDP has given them ``main_grad``, marks them deferred (:func:`defer`) and calls
   :func:`sum_main_grads` from its finalizer; a component's backward asks :func:`deferred` per parameter and, when
   it is, hands autograd the rank's own partial instead of summing it.
