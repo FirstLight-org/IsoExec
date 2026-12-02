@@ -1,0 +1,190 @@
+"""Portable inputs and hashes for the heterogeneous GEMM's batteries (both sides run the same module).
+
+Two bundles live in ``oracle/``:
+
+``b200_gemm_bitwise.json``  upstream's committed Blackwell run of its bitwise suite (reference and tcgen05 output
+                            hashes per case). ``operands`` regenerates a case's inputs with upstream's generator
+                            (the vendored ``common/corpus.py``) and checks them against the record's ``in_sha256``.
+``h100_gemm_isoexec.json``  IsoExec's own scenarios -- the 27B model's GEMM shapes under the class's segment rule,
+                            row-parallel TP shards included -- hashed on Hopper through ``mm_sm90_100``
+                            (``python -m isoexec.ops.mm.hetero_gemm.corpus --write`` on an sm90 device). The
+                            Blackwell side's battery compares its own results with it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import zlib
+from functools import lru_cache
+
+import numpy as np
+import torch
+
+from isoexec.ops import _hetero_build as hb
+from isoexec.ops.mm import hetero_recipe as recipe
+from isoexec.ops.mm.hetero_gemm import ORACLE, TREE
+
+TWIN_BUNDLE = ORACLE.with_name("h100_gemm_isoexec.json")
+
+
+def vendored():
+    """Upstream's ``common/corpus.py`` (PCG64 inputs with explicit bf16 rounding; SHA-256 of tensor bytes)."""
+    return hb.vendored_module(TREE, "common/corpus.py")
+
+
+def sha(t: torch.Tensor) -> str:
+    return vendored().tensor_sha256(t)
+
+
+@lru_cache(None)
+def oracle() -> dict:
+    return json.loads(ORACLE.read_text())["records"]
+
+
+def seed_of(tag: str) -> int:
+    return zlib.crc32(tag.encode())
+
+
+class Operands:
+    """Upstream ``gemm/suite.py::Operands``: A of a case = the first M rows of one ``(a_mmax, K)`` matrix per
+    (K, kind); W per (N, K, kind) with scale 1/sqrt(K) (1 for ``wide``). Keeps one A and a few W alive."""
+
+    def __init__(self, device="cuda"):
+        self.device, self.a, self.w = device, (None, None, None), {}
+
+    def get(self, M: int, N: int, K: int, kind: str, a_mmax: int):
+        c = vendored()
+        if self.a[0] != (K, kind, a_mmax):
+            bits = c.bf16_bits((a_mmax, K), seed=seed_of(f"A|{K}|{kind}"), kind=kind)
+            self.a = ((K, kind, a_mmax), c.to_torch_bf16(bits, self.device), bits)
+            self.w.clear()
+        if (N, K, kind) not in self.w:
+            if len(self.w) >= 2:
+                self.w.clear()
+            bits = c.bf16_bits((N, K), seed=seed_of(f"B|{N}|{K}|{kind}"), kind=kind,
+                               scale=1.0 / np.sqrt(K) if kind != "wide" else 1.0)
+            self.w[(N, K, kind)] = (c.to_torch_bf16(bits, self.device), bits)
+        w, w_bits = self.w[(N, K, kind)]
+        h = hashlib.sha256()
+        h.update(np.ascontiguousarray(self.a[2][:M]).tobytes())
+        h.update(np.ascontiguousarray(w_bits).tobytes())
+        return self.a[1][:M], w, h.hexdigest()
+
+
+def oracle_order() -> list[str]:
+    """Record ids grouped so consecutive cases share A (and W)."""
+    recs = oracle()
+    return sorted(recs, key=lambda cid: (recs[cid]["K"], recs[cid]["kind"], recs[cid]["a_mmax"], recs[cid]["N"],
+                                         -recs[cid]["M"], cid))
+
+
+# ----------------------------------------------------------------------------- the cross-rank tree (reference)
+
+
+def combine(nodes: list[torch.Tensor]) -> torch.Tensor:
+    """The recipe's upper tree levels over per-rank FP32 nodes, in rank order: balanced, lower index left
+    (``collectives/pik/plan.combine_order``), plain FP32 adds. Returns the FP32 root."""
+    vals = [n.clone() for n in nodes]
+    stride = 1
+    while stride < len(vals):
+        for i in range(0, len(vals), 2 * stride):
+            vals[i] = vals[i] + vals[i + stride]
+        stride *= 2
+    return vals[0]
+
+
+def rank_nodes(side, x: torch.Tensor, w: torch.Tensor, tp: int) -> list[torch.Tensor]:
+    """What each of ``tp`` ranks emits for a row-parallel weight: the FP32 subtree root over its K shard."""
+    K = x.shape[1]
+    m, _ = recipe.rank_segments(K, tp)
+    shard = K // tp
+    out = []
+    for r in range(tp):
+        node = torch.empty((x.shape[0], w.shape[0]), dtype=torch.float32, device=x.device)
+        side.row_parallel_node(x[:, r * shard:(r + 1) * shard].contiguous(), w[:, r * shard:(r + 1) * shard].contiguous(),
+                               m, node)
+        out.append(node)
+    return out
+
+
+# ----------------------------------------------------------------------------- IsoExec scenarios (27B shapes)
+
+#: (id, kind, N, K, M list). ``column``: an unsharded K (S = 1). ``row``: a row-parallel weight (S = 8 over K).
+SCENARIOS = (
+    ("attn_qkvg_packed", "column", 14336, 5120, (1, 64, 256, 1024)),
+    ("gdn_in_proj_packed", "column", 16480, 5120, (1, 64, 256, 1024)),
+    ("mlp_gate", "column", 17408, 5120, (1, 64, 256, 1024)),
+    ("mlp_gate_up_packed", "column", 34816, 5120, (1, 64, 256, 1024)),
+    ("lm_head", "column", 248320, 5120, (1, 64)),
+    ("attn_o", "row", 5120, 6144, (1, 64, 256, 1024)),
+    ("mlp_down", "row", 5120, 17408, (1, 64, 256, 1024)),
+)
+TP_DEGREES = (1, 2, 4, 8)
+
+
+def scenario_operands(N: int, K: int, m_max: int, device="cuda"):
+    c = vendored()
+    a = c.to_torch_bf16(c.bf16_bits((m_max, K), seed=seed_of(f"iso-A|{K}"), kind="normal"), device)
+    w = c.to_torch_bf16(c.bf16_bits((N, K), seed=seed_of(f"iso-B|{N}|{K}"), kind="normal", scale=1.0 / np.sqrt(K)), device)
+    return a, w
+
+
+def run_scenarios(side, only=None) -> dict:
+    """``{case id: hashes}`` of every scenario on ``side`` (an ``hetero_gemm.binding.Side``)."""
+    out = {}
+    for sid, kind, N, K, ms in SCENARIOS:
+        if only and only not in sid:
+            continue
+        a_full, w = scenario_operands(N, K, max(ms))
+        for M in ms:
+            a = a_full[:M]
+            rec = {"kind": kind, "M": M, "N": N, "K": K}
+            if kind == "column":
+                rec["S"] = recipe.column_segments(K)
+                rec["out_bf16"] = sha(side.mm(a, w.t()))
+            else:
+                rec["S"] = recipe.row_segments(K)
+                root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+                side.row_parallel_node(a, w, rec["S"], root)
+                rec["out_bf16"] = sha(root)
+                for tp in TP_DEGREES:
+                    nodes = rank_nodes(side, a, w, tp)
+                    rec[f"tp{tp}_nodes_fp32"] = sha(torch.stack(nodes))
+                    rec[f"tp{tp}_root_bf16"] = sha(combine(nodes).to(torch.bfloat16))
+            out[f"{sid}_m{M}"] = rec
+        del a_full, w
+        torch.cuda.empty_cache()
+    return out
+
+
+def write_twin_bundle() -> dict:
+    """Hash the scenarios on this Hopper device and write ``TWIN_BUNDLE``."""
+    from isoexec.ops.mm.hetero_gemm import binding
+
+    side = binding.side("sm90")
+    side.require_device()
+    props = torch.cuda.get_device_properties(0)
+    bundle = {
+        "suite": "isoexec_hetero_gemm_scenarios",
+        "written_by": "mm_sm90_100 (python -m isoexec.ops.mm.hetero_gemm.corpus --write)",
+        "env": {"gpu": props.name, "sm": f"{props.major}{props.minor}", "torch": torch.__version__,
+                "torch_cuda": torch.version.cuda},
+        "recipe": recipe.record(),
+        "records": run_scenarios(side),
+    }
+    TWIN_BUNDLE.write_text(json.dumps(bundle, indent=0, sort_keys=True) + "\n")
+    return bundle
+
+
+def twin_bundle() -> dict | None:
+    return json.loads(TWIN_BUNDLE.read_text()) if TWIN_BUNDLE.is_file() else None
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] != ["--write"]:
+        raise SystemExit("usage: python -m isoexec.ops.mm.hetero_gemm.corpus --write   (on an sm90 device)")
+    written = write_twin_bundle()
+    print(f"wrote {TWIN_BUNDLE} ({len(written['records'])} records, recipe digest {written['recipe']['recipe_digest']})")

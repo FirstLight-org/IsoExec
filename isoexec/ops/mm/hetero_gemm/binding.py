@@ -1,0 +1,194 @@
+"""Torch-facing glue over the vendored GEMM kernels, shared by both sides of the heterogeneous class.
+
+Everything here is ownership (which kernel serves a call, padding of an unaligned N, where the output lives):
+the numerical program is the vendored sources' and ``ops/mm/hetero_recipe`` names the S each call runs.
+The glue is upstream ``kernels/gemm/api.py`` restated against IsoExec's build cache and conventions; it adds
+caller-owned outputs (pik stages a rank's node in transport memory) and refuses instead of asserting.
+
+``Side("sm90")`` is ``mm_sm90_100``'s, ``Side("sm100")`` is ``mm_sm100_90``'s. Nothing builds on import.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+import torch
+
+from isoexec.ops import _hetero_build as hb
+from isoexec.ops.mm import hetero_recipe as recipe
+from isoexec.ops.mm.hetero_gemm import TREE
+
+#: sm90 wgmma GEMM: the binding plus one translation unit per tile configuration (parallel build).
+SM90_SOURCES = ("gemm/sm90/binding.cu", *(f"gemm/sm90/cfg_{i}.cu" for i in range(14)))
+SM100_SOURCES = ("gemm/sm100/gemm_sm100.cu",)
+DECODE_SOURCES = ("gemm/decode/decode_gemm.cu",)
+REFERENCE_SOURCES = ("gemm/reference/ref_gemm.cu",)
+
+#: Largest M the shared mma.sync decode kernel serves under ``path="auto"`` (upstream ``DECODE_MAX_M``, both
+#: arches). Ownership only: both kernels compute the same chains and the same tree.
+DECODE_MAX_M = 32
+
+
+class UnsupportedGemm(ValueError):
+    """The recipe does not express this GEMM (dtype, rank, K alignment, strides)."""
+
+
+class Side:
+    """The kernels of one device arch (``"sm90"`` or ``"sm100"``)."""
+
+    def __init__(self, arch: str):
+        if arch not in hb.ARCHS:
+            raise ValueError(f"hetero GEMM has kernels for {sorted(hb.ARCHS)}, not {arch!r}")
+        self.arch = arch
+
+    # ------------------------------------------------------------------ extensions (lazy, cached)
+    @lru_cache(None)
+    def arch_ext(self):
+        """wgmma (sm90) / tcgen05 (sm100) GEMM."""
+        if self.arch == "sm90":
+            return hb.build("gemm_wgmma", "sm90", TREE, SM90_SOURCES, include_dirs=("gemm/sm90",),
+                            extra_cuda_flags=("-DNDEBUG", "-Xptxas=-warn-spills"))
+        return hb.build("gemm_tcgen05", "sm100", TREE, SM100_SOURCES, extra_cuda_flags=("-Xptxas=-warn-spills",))
+
+    @lru_cache(None)
+    def decode_ext(self):
+        """mma.sync decode GEMM: one source, built for this side's arch."""
+        return hb.build("gemm_decode", self.arch, TREE, DECODE_SOURCES, extra_cuda_flags=("-Xptxas=-warn-spills",))
+
+    @lru_cache(None)
+    def reference_ext(self):
+        """mma.sync K16-chain reference (the oracle): one source, built for this side's arch."""
+        return hb.build("gemm_reference", self.arch, TREE, REFERENCE_SOURCES)
+
+    def build_all(self) -> dict[str, str]:
+        """Compile and load every extension of this side; ``{name: shared object path}``. Needs no GPU."""
+        return {"arch": hb.built_from(self.arch_ext()), "decode": hb.built_from(self.decode_ext()),
+                "reference": hb.built_from(self.reference_ext())}
+
+    def require_device(self, device=None) -> None:
+        from isoexec.core.arch import _arch_tag
+
+        got = _arch_tag(*torch.cuda.get_device_capability(device))
+        if got != self.arch:
+            raise RuntimeError(f"the {self.arch} side of the heterogeneous GEMM cannot run on a {got} device")
+
+    # ------------------------------------------------------------------ calls
+    def reference(self, a: torch.Tensor, w: torch.Tensor, out_dtype=torch.bfloat16, *, segments: int) -> torch.Tensor:
+        """The oracle: S independent mma.sync K16 chains and the level-order tree."""
+        check_operands(a, w, segments)
+        a, w = a.contiguous(), w.contiguous()
+        out = torch.empty((a.shape[0], w.shape[0]), dtype=out_dtype, device=a.device)
+        self.reference_ext().gemm(a, w, out, int(segments))
+        return out
+
+    def gemm(self, a: torch.Tensor, w: torch.Tensor, out_dtype=torch.bfloat16, *, segments: int, path: str = "auto",
+             out: torch.Tensor | None = None, **knobs) -> torch.Tensor:
+        """``a[M, K] @ w[N, K]^T`` with S = ``segments`` (bf16: one RNE at the root; fp32: the raw root).
+
+        ``path``: ``auto`` (decode kernel for M <= DECODE_MAX_M, else the arch kernel), ``decode`` or ``arch``.
+        ``knobs`` are upstream's tile overrides (ownership only; tests). ``out``: a caller-owned contiguous
+        ``[M, N]`` buffer of ``out_dtype`` (written in place).
+        """
+        check_operands(a, w, segments)
+        a, w = _aligned(a), _aligned(w)
+        M, K = a.shape
+        N = w.shape[0]
+        S = int(segments)
+        if out is not None and (out.dtype != out_dtype or tuple(out.shape) != (M, N) or not out.is_contiguous()):
+            raise UnsupportedGemm(f"hetero GEMM writes a contiguous [{M}, {N}] {out_dtype} buffer")
+        if M == 0 or N == 0:
+            return out if out is not None else torch.empty((M, N), dtype=out_dtype, device=a.device)
+        if path not in ("auto", "decode", "arch"):
+            raise ValueError(f"path must be auto, decode or arch (got {path!r})")
+        if path == "decode" or (path == "auto" and M <= DECODE_MAX_M):
+            if out is None:
+                out = torch.empty((M, N), dtype=out_dtype, device=a.device)
+            self.decode_ext().gemm(a, w, out, knobs.get("mt", 0), knobs.get("bn", 0), knobs.get("j", 0), S)
+            return out
+        if self.arch == "sm100":
+            if out is None:
+                out = torch.empty((M, N), dtype=out_dtype, device=a.device)
+            self.arch_ext().gemm(a, w, out, knobs.get("tile", 0), knobs.get("cl", 0), knobs.get("grid", 0),
+                                 knobs.get("group", 0), knobs.get("ka", 0), S, knobs.get("splits", 0))
+            return out
+        # sm90: CUTLASS's TMA epilogue needs a 16-byte output row pitch. Otherwise compute round-up(N) columns
+        # against W padded with zero rows and drop the extra columns: output column j reads only W row j, so
+        # the real columns' chains are untouched (upstream api.gemm; costs one copy of W, rare shapes only).
+        align = 8 if out_dtype == torch.bfloat16 else 4
+        n_pad = -(-N // align) * align
+        args = (knobs.get("cfg", -1), knobs.get("swizzle", 0), knobs.get("raster", 0), S, knobs.get("splits", 0))
+        if n_pad != N:
+            w_pad = torch.zeros((n_pad, K), dtype=w.dtype, device=w.device)
+            w_pad[:N] = w
+            buf = torch.empty((M, n_pad), dtype=out_dtype, device=a.device)
+            self.arch_ext().gemm(a, w_pad, buf, n_pad, *args)
+            if out is None:
+                return buf[:, :N].contiguous()
+            out.copy_(buf[:, :N])
+            return out
+        if out is None:
+            out = torch.empty((M, N), dtype=out_dtype, device=a.device)
+        self.arch_ext().gemm(a, w, out, N, *args)
+        return out
+
+    # ------------------------------------------------------------------ recipe entry points
+    def mm(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """``matmul_persistent`` convention: ``a[M, K] @ b[K, N]`` with ``b = W.t()``; an unsharded K axis."""
+        w = b.t()
+        return self.gemm(a, w, torch.bfloat16, segments=recipe.column_segments(a.shape[1]))
+
+    def row_parallel_node(self, x: torch.Tensor, w: torch.Tensor, m: int, out: torch.Tensor) -> torch.Tensor:
+        """One rank's part of a row-parallel GEMM: the subtree over its ``m`` adjacent segments of ``x[M, K_local]
+        @ w[N, K_local]^T``, written to ``out``.
+
+        ``out`` fp32: the raw FP32 subtree root (the node a cross-rank tree consumes; at m == 1 the segment's
+        accumulator). ``out`` bf16: the root rounded once -- legal only when this rank holds the whole tree
+        (m == ROW_LEAVES, i.e. TP 1).
+        """
+        K_local = x.shape[1]
+        if m < 1 or m & (m - 1) or K_local % (recipe.K_STEP * m):
+            raise UnsupportedGemm(f"hetero GEMM: {m} segments do not cut K_local = {K_local} into whole K{recipe.K_STEP} steps")
+        if out.dtype == torch.bfloat16 and m != recipe.ROW_LEAVES:
+            raise UnsupportedGemm(
+                f"hetero GEMM: a rank holding {m} of {recipe.ROW_LEAVES} row-parallel segments emits an FP32 node; "
+                f"rounding below the root would make the bits depend on the TP degree")
+        return self.gemm(x, w, out.dtype, segments=m, out=out)
+
+
+def check_operands(a: torch.Tensor, w: torch.Tensor, segments: int) -> None:
+    why = unsupported_reason(a, w, segments)
+    if why is not None:
+        raise UnsupportedGemm(f"hetero GEMM: {why}")
+
+
+def unsupported_reason(a: torch.Tensor, w: torch.Tensor, segments: int = 1) -> str | None:
+    """Why the recipe does not express ``a[M, K] @ w[N, K]^T`` at S = ``segments``; None if it does."""
+    if a.dtype is not torch.bfloat16 or w.dtype is not torch.bfloat16:
+        return f"bf16 operands required (got {a.dtype}, {w.dtype})"
+    if a.dim() != 2 or w.dim() != 2 or a.shape[1] != w.shape[1]:
+        return f"a [M, K] and w [N, K] required (got {tuple(a.shape)}, {tuple(w.shape)})"
+    if not (a.is_cuda and w.is_cuda):
+        return "CUDA operands required"
+    K = a.shape[1]
+    if K <= 0 or K % recipe.K_ALIGN:
+        return f"K % {recipe.K_ALIGN} == 0 required (K = {K})"
+    S = int(segments)
+    if S < 1 or S & (S - 1) or S > recipe.MAX_SEGMENTS:
+        return f"S must be a power of two <= {recipe.MAX_SEGMENTS} (got {S})"
+    if S > 1 and K % (recipe.K_STEP * S):
+        return f"S = {S} needs K % ({recipe.K_STEP} S) == 0 (K = {K})"
+    return None
+
+
+def _aligned(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as upstream's ``api.gemm`` hands it to the kernels: contiguous (a no-op for the weights and
+    activations of a model; a row-parallel K shard sliced out of a full weight is copied)."""
+    return t.contiguous()
+
+
+@lru_cache(None)
+def side(arch: str) -> Side:
+    return Side(arch)
+
+
+__all__ = ["DECODE_MAX_M", "Side", "UnsupportedGemm", "check_operands", "side", "unsupported_reason"]
