@@ -85,10 +85,11 @@
   },
   {
    "file": "attention/sm100/ext.cu",
-   "sha256": "e2e21c842fa7627f84ef54658ca0ae98db7675192ae0d086a593fc3f0cc50bab",
+   "sha256": "102d9634fe79662e0ffdf35f8ef624ee759ef13f9dd371c5a8618790d00aac99",
    "upstream_path": "kernels/attention/sm100/ext.cu",
    "upstream_sha256": "e2e21c842fa7627f84ef54658ca0ae98db7675192ae0d086a593fc3f0cc50bab",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: adds the variable-length entry hetero_attn_fwd_varlen (per-sequence lengths, paged K/V read in place, capturable in a CUDA graph; any Hq/Hkv as query-head-group launches) next to the unchanged dense entries; includes varlen_entry.inc"
   },
   {
    "file": "attention/sm100/hetero_attn_sm100.cuh",
@@ -98,8 +99,32 @@
    "status": "unmodified"
   },
   {
+   "file": "attention/sm100/hetero_attn_sm100_d256.cuh",
+   "sha256": "2f72c514f76497f7706bac48eb9576cccd3e68df1757f2d82afca3b9324dfdfd",
+   "status": "new",
+   "reason": "IsoExec addition: sm_100a kernel for head dim 256 with the extended recipe's 64-key numerical tile (QK = 16 ascending K16 tcgen05.mma N=64, PV = 4 ascending K16 tcgen05.mma N=256, one 128-row wave per CTA, 192 KiB shared memory), variable-length entry only. Not yet executed on any device"
+  },
+  {
+   "file": "attention/sm100/hetero_attn_sm100_vl.cuh",
+   "sha256": "353e705478e5d05d3ef779b6691eb4a941239baef3e0d92fd03ca35f19afe1cd",
+   "status": "new",
+   "reason": "IsoExec addition: the sm_100a grid kernel and persistent causal kernel on a variable-length call, as COPIES of the two functions of hetero_attn_sm100.cuh (which stays the upstream file byte for byte, so the dense kernels keep their device code): work item = (query block, sequence, kv head) from hetero_varlen_items.cuh, lengths / offsets / block table read on the device, Q from the packed tensor, K/V tiles by TMA from the paged cache or the packed tensor, token-major out / lse clipped to the sequence, V rows past a sequence's keys zeroed in shared memory (RECIPE 2.1). Addressing only; every numerical statement is the shared code of hetero_attn_sm100.cuh. Also ParamsVL, zero_v_tail and SegFoldT (SegFold with the slot size as a template parameter, for head dim 256). Not yet executed on any device"
+  },
+  {
+   "file": "attention/sm100/hetero_varlen_items.cuh",
+   "sha256": "2e234f526df520aeb8571bc57ebb11a390fb74cde3b0c8bebfcb87c15a3d6840",
+   "status": "new",
+   "reason": "IsoExec addition: grid index -> (sequence, query block, kv head) of a variable-length launch, rectangle or compact index space chosen from host bounds (ownership only; verified exhaustively on the CPU)"
+  },
+  {
+   "file": "attention/sm100/varlen_entry.inc",
+   "sha256": "ebcabc45d2015de296bb5f5e72e359d80c2aff1e5193723a4d0dde368106d56d",
+   "status": "new",
+   "reason": "IsoExec addition: host side of hetero_attn_fwd_varlen for sm_100a (shape-only checks, TMA descriptors over the paged cache, segment workspace that survives CUDA-graph replay, launches per query-head group)"
+  },
+  {
    "file": "attention/sm90/ext.cu",
-   "sha256": "7b59110d2c2bbd395d4c15428e16de8cfed092879d440cd767bbfb1c27807ee8",
+   "sha256": "533779e50ffdabd441a9650bdbf6ca282334c6d53728dad6001413d3e5298a20",
    "upstream_path": "kernels/attention/sm90/ext.cu",
    "upstream_sha256": "5c5aca2ff8813e8da0bd2fed5529ebc343fceab3fb2c87f32a628879e770f09b",
    "status": "modified",
@@ -114,7 +139,7 @@
   },
   {
    "file": "attention/sm90/fa3/epilogue_fwd.hpp",
-   "sha256": "224f51c91a9a322f49afc5cc4d6294987013368b5b328bb6ab6792d3a56bf423",
+   "sha256": "0d3c7665436c80d95dde569795945c66e3f7a497dc95e7174f07992d19fd0c8f",
    "upstream_path": "kernels/attention/sm90/fa3/epilogue_fwd.hpp",
    "upstream_sha256": "40fdf60db3bca7c1a56c39d4557b5984fd96dcb290e35435b4a5823aa7c60cc6",
    "status": "modified",
@@ -122,7 +147,7 @@
   },
   {
    "file": "attention/sm90/fa3/flash_fwd_kernel_sm90.h",
-   "sha256": "935648595ea0ac9259aa292a305a2bb44aa7155799010336d0a6f36e3d00aba7",
+   "sha256": "ffd139955f61048b5c95464fa2129889117f4fdf93b027e2eae95e5f547ef6ac",
    "upstream_path": "kernels/attention/sm90/fa3/flash_fwd_kernel_sm90.h",
    "upstream_sha256": "fdfdee54ca7d3ebc57653c0df5d9dfad3d00aaed8b1f7d8fc696e50fe6cc9972",
    "status": "modified",
@@ -130,7 +155,7 @@
   },
   {
    "file": "attention/sm90/fa3/mainloop_fwd_sm90.hpp",
-   "sha256": "52a97dd5425741ac5cb61d09c942feaff41006bcb6a5087d64a85102eb1765ea",
+   "sha256": "1879134857ea2bb80cdc270d5559980f2434efd390a220febbf0f92a706d6fd3",
    "upstream_path": "kernels/attention/sm90/fa3/mainloop_fwd_sm90.hpp",
    "upstream_sha256": "c518f05b456628ac44c6934a2cb06c6a3de5595c62c82f3ad3c23961e631d8d9",
    "status": "modified",
@@ -152,7 +177,7 @@
   },
   {
    "file": "attention/sm90/fa3/tile_scheduler.hpp",
-   "sha256": "5a1480e63c64fd0eefc30d8abecba6ec823fd6c6b140ea6ba629a3c793325098",
+   "sha256": "ab9eb997a3208789b54d17db73680ea713c9c6720d9d2706201fc6ae12988e1c",
    "upstream_path": "kernels/attention/sm90/fa3/tile_scheduler.hpp",
    "upstream_sha256": "5309ec791f4fa14b13313e8c30cd6435067fefb034ea51966049e66c0e86b9fa",
    "status": "modified",
@@ -167,7 +192,7 @@
   },
   {
    "file": "attention/sm90/hetero_sm90_api.h",
-   "sha256": "65b02118b4629999d25c78f40ff9aebf4784d5f6a79ae258017f9f014c8417a1",
+   "sha256": "f78b1ca2f713a91b3ac82756f6dcc7fb37f31c42f0edc578de53f664431b2272",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_api.h",
    "upstream_sha256": "24afdba0250315b5ed6c0303eb028afff4c64246934a2bf9e823a17889092c2a",
    "status": "modified",
@@ -175,7 +200,7 @@
   },
   {
    "file": "attention/sm90/hetero_sm90_launch.cuh",
-   "sha256": "9b295eff11dcddd58eae5f3c70a710fcf28660114c55c50ac2cd90a7e6afc58c",
+   "sha256": "b09be6a758997c7d0fd88a67417fda1ae86f8988827df270fabc79f6a2d0e116",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_launch.cuh",
    "upstream_sha256": "db5ac06e56c1eaa6751fcea8a7f8720f93977daae9fd0621c9b98d87d325f3cb",
    "status": "modified",

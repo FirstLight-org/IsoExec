@@ -16,6 +16,7 @@
 
 #include "named_barrier.hpp"
 #include "utils.h"
+#include "hetero_varlen.cuh"
 
 namespace flash {
 
@@ -224,13 +225,18 @@ public:
 // when unpacked, so consecutive tiles share K/V in L2), block-major inside a section, longest block first when
 // LPT (causal). CTAs claim indices from a semaphore (zeroed before every launch); the producer warp maps an
 // index to (block, head, sequence) by scanning cu_seqlens_q 31 sequences at a time from its previous sequence
-// (indices claimed by one CTA only grow), and hands the work tile to the consumers through shared memory.
+// (indices claimed by one CTA only grow), and hands the work tile to the consumers through shared memory
+// TOGETHER WITH the sequence's (q0, q_len, k_len, k0): the producer warp is the only reader of the length
+// tensors, the 256 consumer threads take them from shared memory.
+// A sequence whose k_len exceeds the host bound `max_seqlen_k` (which chose the kernel and sized the SegFold
+// workspace) is POISONED: k_len = -1, no key is loaded and the epilogue writes NaN to its rows (loud, memory safe).
 struct VarlenSchedulerArguments {
     int const num_head;       // heads of the tile grid (Hq unpacked, Hkv packed)
     int const num_batch;      // sequences
     int const group;          // heads per L2 section (Hq / Hkv unpacked, 1 packed)
     int const rows;           // query tokens per m block (kBlockM unpacked, kBlockM / G packed)
-    int const* const cu_q;    // [num_batch + 1] device memory
+    hetero_attn::VarlenDesc const varlen;  // device memory: cu_q [num_batch + 1], seq_k, block table
+    int const max_seqlen_k;
     int* const tile_count_semaphore;
 };
 
@@ -241,7 +247,7 @@ class VarlenPersistentTileScheduler {
     static_assert(NumProducerThreads == cutlass::NumThreadsPerWarp, "the scan uses one full warp");
 
 public:
-    using SharedStorage = int4;
+    struct SharedStorage { int4 tile; int4 seq; };
     using Arguments = VarlenSchedulerArguments;
 
 protected:
@@ -251,6 +257,8 @@ public:
 
     struct Params {
         int const num_head, num_batch, group, rows;
+        hetero_attn::VarlenDesc const varlen;
+        int const max_seqlen_k;
         int const* const cu_q;
         int* const tile_count_semaphore;
     };
@@ -258,7 +266,8 @@ public:
     static Params
     to_underlying_arguments(VarlenSchedulerArguments const& args) {
         assert(args.tile_count_semaphore != nullptr);
-        return {args.num_head, args.num_batch, args.group, args.rows, args.cu_q, args.tile_count_semaphore};
+        return {args.num_head, args.num_batch, args.group, args.rows, args.varlen, args.max_seqlen_k,
+                args.varlen.cu_q, args.tile_count_semaphore};
     }
 
     static dim3
@@ -269,6 +278,7 @@ public:
     struct WorkTileInfo {
         int tile_idx;   // first tile index of sequence bidb
         int block, bidh, bidb;
+        hetero_attn::SeqInfo seq{};  // sequence bidb (k_len = -1: poisoned, see above)
         int claim = 0;  // producer lane 0 only: the next claimed tile index (prefetch_next_work)
 
         CUTLASS_DEVICE
@@ -320,7 +330,7 @@ public:
         while (group_end_tile <= next_tile_idx) {
             bidb += cutlass::NumThreadsPerWarp - 1;
             if (bidb >= params.num_batch) {
-                return {next_tile_idx, 0, 0, params.num_batch};
+                return {next_tile_idx, 0, 0, params.num_batch, hetero_attn::SeqInfo{0, 0, 0, 0}};
             }
             num_m_blocks = get_num_m_blocks(bidb);
             num_m_blocks_cumulative = warp_prefix_sum(num_m_blocks);
@@ -341,7 +351,13 @@ public:
         int block = l2_mod / params.group;
         int const bidh = section_idx * params.group + (l2_mod - block * params.group);
         if constexpr (LPT) { block = num_m_blocks - 1 - block; }
-        return {group_start_tile, block, bidh, bidb};
+        hetero_attn::SeqInfo seq = hetero_attn::seq_info(params.varlen, bidb);
+        if (seq.k_len > params.max_seqlen_k) { seq.k_len = -1; }
+        return {group_start_tile, block, bidh, bidb, seq};
+    }
+
+    CUTLASS_DEVICE static SharedStorage pack_info(WorkTileInfo const& w) {
+        return {make_int4(w.tile_idx, w.block, w.bidh, w.bidb), make_int4(w.seq.q0, w.seq.q_len, w.seq.k_len, w.seq.k0)};
     }
 
     template<bool IsProducerWarp=false>
@@ -351,7 +367,7 @@ public:
         if constexpr (IsProducerWarp) {
             WorkTileInfo work_info = tile_idx_to_work_tile(params, int(blockIdx.x), {0, 0, 0, 0});
             if (threadIdx.x % cutlass::NumThreadsPerWarp == 0) {
-                *work_info_smem = make_int4(work_info.tile_idx, work_info.block, work_info.bidh, work_info.bidb);
+                *work_info_smem = pack_info(work_info);
             }
             flash::named_barrier_arrive(NumThreads, cutlass::arch::ReservedNamedBarriers::StreamkBarrier1 /*id*/);  // WorkInfoFull
             return work_info;
@@ -382,15 +398,15 @@ public:
             WorkTileInfo work_info = tile_idx_to_work_tile(params, new_tile_idx, current_work);
             flash::named_barrier_sync(NumThreads, cutlass::arch::ReservedNamedBarriers::StreamkBarrier0 /*id*/);  // WorkInfoEmpty
             if (threadIdx.x % cutlass::NumThreadsPerWarp == 0) {
-                *work_info_smem = make_int4(work_info.tile_idx, work_info.block, work_info.bidh, work_info.bidb);
+                *work_info_smem = pack_info(work_info);
             }
             flash::named_barrier_arrive(NumThreads, cutlass::arch::ReservedNamedBarriers::StreamkBarrier1 /*id*/);  // WorkInfoFull
             return work_info;
         } else {
             flash::named_barrier_sync(NumThreads, cutlass::arch::ReservedNamedBarriers::StreamkBarrier1 /*id*/);  // WorkInfoFull
-            int4 work_info = *work_info_smem;
+            SharedStorage const w = *work_info_smem;
             flash::named_barrier_arrive(NumThreads, cutlass::arch::ReservedNamedBarriers::StreamkBarrier0 /*id*/);  // WorkInfoEmpty
-            return WorkTileInfo{work_info.x, work_info.y, work_info.z, work_info.w};
+            return WorkTileInfo{w.tile.x, w.tile.y, w.tile.z, w.tile.w, hetero_attn::SeqInfo{w.seq.x, w.seq.y, w.seq.z, w.seq.w}};
         }
     }
 

@@ -11,6 +11,19 @@
 // (emu25). Hq / Hkv in {1, 2, 4, 8, 16}. Kernel: hetero_attn_sm100.cuh (FA4-derived, BSD-3, see
 // LICENSE.FA4 / AUTHORS.FA4).
 //
+// IsoExec (modified copy, see ../../../SOURCES.json): the variable-length entry
+//   hetero_attn_fwd_varlen(q, k, v, out, lse, cu_seqlens_q, seq_k, block_table | None, causal,
+//                          scale_log2_bits, variant, seg_keys, max_seqlen_q, max_seqlen_k) -> None
+// q / out [T, Hq, D] packed, lse [T, Hq]; K/V either the paged cache [blocks, page, Hkv, D] with its
+// block table (page % 128 == 0), read in place by TMA, or packed [Tk, Hkv, D]. Lengths, borders and
+// tile addresses are read on the device (common/hetero_varlen.cuh); the host reads no length and
+// performs no synchronization, so the call can be recorded in a CUDA graph. Any Hq / Hkv: a ratio
+// outside {1, 2, 4, 8, 16} runs as several launches over disjoint query-head groups. Section
+// "IsoExec variable-length entry" below (varlen_entry.inc). D = 128: hetero_attn_sm100_vl.cuh,
+// copies of the grid kernel and of the persistent causal kernel in which only addressing changes
+// (production schedules A / B, with or without kOptSeg; hetero_attn_sm100.cuh is untouched).
+// D = 256 (64-key tile): hetero_attn_sm100_d256.cuh. NONE OF THIS HAS RUN ON A DEVICE YET.
+//
 // With -DHETERO_SM100_EXPERIMENTS the module also exposes hetero_attn_fwd_exp(..., emu_mask, opt)
 // for pricing recipe deviations (G = 4 only). Those configurations are NOT the recipe.
 // -DHETERO_EXP_LEAN (with EXPERIMENTS) builds only the round-3/4/5 schedule lists and G in {4, 8};
@@ -28,6 +41,7 @@
 #include <mutex>
 #include <vector>
 #include "hetero_attn_sm100.cuh"
+#include "hetero_attn_sm100_d256.cuh"
 
 namespace {
 
@@ -427,6 +441,8 @@ void hetero_attn_fwd_seg(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
 #include "experiments.inc"
 #endif
 
+#include "varlen_entry.inc"
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -466,6 +482,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         }, "diagnostic: int64 buffer [items][16] of %globaltimer stamps per work item (Params::cta_trace; empty tensor = off)");
   m.def("set_kv_pair_no_multicast", [](int on) { g_pair_no_multicast = on; },
         "diagnostic: kv-pair clusters + release protocol, but each CTA loads its own K/V");
+  m.def("hetero_attn_fwd_varlen", &hetero_attn_fwd_varlen,
+        "variable-length forward (sm_100a): q [T,Hq,D], k, v (paged [blocks,page,Hkv,D] + block_table, or\n"
+        "packed [Tk,Hkv,D] + None), out [T,Hq,D], lse [T,Hq], cu_seqlens_q, seq_k, block_table, causal,\n"
+        "scale_log2_bits, variant, seg_keys, max_seqlen_q, max_seqlen_k. Lengths are read on the device.");
+  m.def("set_varlen_max_group", [](int g) {
+          TORCH_CHECK(g == 1 || g == 2 || g == 4 || g == 8 || g == 16, "max group must be 1, 2, 4, 8 or 16");
+          g_vl_max_group = g; },
+        "ownership switch (tests): largest query-head group one launch of the variable-length entry packs\n"
+        "(default 16). 1 = every query head its own launch. Bits must not change.");
+  m.def("get_varlen_max_group", []() { return g_vl_max_group; });
+  m.def("set_varlen_persist_causal", [](int mode) {
+          TORCH_CHECK(mode >= 0 && mode <= 2, "varlen persist_causal mode 0-2"); g_vl_persist_causal = mode; },
+        "ownership switch: head-dim-128 variant A causal variable-length launches run the persistent\n"
+        "cluster-launch-control kernel. 0 off (default), 1 the dense rule on the host bounds\n"
+        "(max_seqlen_q >= 256/G and max_seqlen_k <= 8192), 2 every such launch. Bits must not change.");
+  m.def("get_varlen_persist_causal", []() { return g_vl_persist_causal; });
+  m.def("set_varlen_zero_v_tail", [](bool on) { g_vl_zero_v_tail = on ? 1 : 0; },
+        "variable-length entry: zero the V rows at or past a sequence's keys in shared memory\n"
+        "(default on = RECIPE 2.1 literally). Off: only the sign of an all-zero P V sum may differ.");
+  m.def("get_varlen_zero_v_tail", []() { return g_vl_zero_v_tail != 0; });
+  m.def("set_varlen_compact", [](int mode) {
+          TORCH_CHECK(mode >= 0 && mode <= 2, "varlen compact mode 0-2"); g_vl_compact = mode; },
+        "ownership switch: grid index space of a variable-length launch. 0 rectangle\n"
+        "(ceil(max_seqlen_q/ct) x nseq x Hkv), 2 compact ((T/ct + nseq) x Hkv), 1 (default) the\n"
+        "smaller of the two, from the host bounds. Bits must not change.");
+  m.def("get_varlen_compact", []() { return g_vl_compact; });
 #ifdef HETERO_SM100_EXPERIMENTS
   m.def("hetero_attn_fwd_exp", &hetero_attn_fwd_exp, "experiment configurations (NOT the recipe)");
   m.def("hetero_attn_fwd_prof", &hetero_attn_fwd_prof, "experiment + clock64 counters");

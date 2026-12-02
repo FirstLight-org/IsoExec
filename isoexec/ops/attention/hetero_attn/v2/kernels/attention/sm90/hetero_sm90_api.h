@@ -61,7 +61,8 @@ struct HeteroAttnSm90VarlenParams {
   const int* seq_k;  // paged: [nseq] keys per sequence; packed: [nseq + 1] cumulative key offsets
   const int* table;  // paged: block table (row b at table + b * table_stride); packed: nullptr
   int table_stride, page, nseq;
-  int max_seqlen_k;  // host bound: every k_len <= max_seqlen_k (larger lengths are clamped on the device)
+  int max_seqlen_k;  // host bound: every k_len <= max_seqlen_k (a longer sequence gets NaN rows: no key is read)
+  int tma_full_tiles;  // 1: O of a block fully inside its sequence leaves by TMA; 0: always the clipped stores
   float scale_log2;
   int num_sm, device;
   int* tile_count_semaphore;  // one zeroed int32 (both masks)

@@ -16,7 +16,9 @@
 //   variant 0 = mufu (A), 1 = emu25 (B). scale_log2_bits = uint32 bits of fp32 scale_log2. seg_keys = SEG
 //   (multiple of 128; 0 = infinity = hetero_attn_v1).
 //   max_seqlen_k: upper bound of every sequence's keys: chooses the Seg / non-Seg kernel (§2.6.4: one segment
-//   is v1's bits in either) and sizes the per-CTA SegFold workspace; longer sequences are clamped to it.
+//   is v1's bits in either) and sizes the per-CTA SegFold workspace. A sequence with MORE keys than the bound
+//   (or than its block-table row / the packed tensor can address) fails loudly: its out rows and lse are NaN,
+//   none of its keys is read (decided on the device; the host never reads a length).
 //   max_seqlen_q: hint for the static PackGQA choice only (see varlen_pack); it sizes nothing.
 //   set_pack(mode): test override of that choice (-1 auto, 0 unpacked, 1 packed whenever Hq / Hkv allows).
 //   Work tiles are found on the device (fa3/tile_scheduler.hpp, VarlenPersistentTileScheduler): no tile is
@@ -84,6 +86,7 @@ constexpr int kVlD = HETERO_SM90_VARLEN_HEAD_DIM;
 constexpr int kVlTile = HETERO_SM90_VARLEN_KEY_TILE;
 
 int g_varlen_pack_mode = -1;  // -1 auto, 0 never, 1 whenever pack_supported and Hq > Hkv
+int g_varlen_tma_full = 1;    // O store of blocks fully inside a sequence: 1 TMA (default), 0 clipped stores (test)
 
 // The static PackGQA choice of the variable-length entry (ownership only: same bits either way).
 // Packed tiles hold 128 / G tokens x G heads of one kv head, so a call never has more packed tiles than unpacked
@@ -212,6 +215,7 @@ void hetero_attn_fwd_varlen(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   p.scale_log2 = scale_log2;
   p.num_sm = env_int("HETERO_SM90_NUM_SM", props->multiProcessorCount);
   p.device = q.get_device();
+  p.tma_full_tiles = g_varlen_tma_full;
   const bool pack = varlen_pack(Hq, Hkv, max_seqlen_q);
   if (pack) { int l = 0; while ((Hkv << l) < Hq) ++l; p.pack_log2g = l; }
 
@@ -243,6 +247,8 @@ void set_pack(int64_t mode) {
   g_varlen_pack_mode = int(mode);
 }
 int64_t get_pack() { return g_varlen_pack_mode; }
+/** Test override of the O store of blocks fully inside a sequence: 1 = TMA (default), 0 = clipped stores. Same bits. */
+void set_tma_store(bool on) { g_varlen_tma_full = on ? 1 : 0; }
 bool varlen_pack_choice(int64_t hq, int64_t hkv, int64_t max_seqlen_q) { return varlen_pack(hq, hkv, max_seqlen_q); }
 
 int64_t hetero_attn_varlen_smem_bytes(int64_t variant, bool causal, bool seg, bool pack) {
@@ -271,6 +277,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "scale_log2_bits, variant, seg_keys, max_seqlen_q, max_seqlen_k)");
   m.def("set_pack", &set_pack, "varlen PackGQA choice override: -1 auto, 0 unpacked, 1 packed when possible");
   m.def("get_pack", &get_pack, "current varlen PackGQA override");
+  m.def("set_tma_store", &set_tma_store, "varlen O store of full blocks: True TMA (default), False clipped stores");
   m.def("varlen_pack", &varlen_pack_choice, "the varlen entry's PackGQA choice for (Hq, Hkv, max_seqlen_q)");
   m.def("varlen_smem_bytes", &hetero_attn_varlen_smem_bytes, "shared memory per CTA (variant, causal, seg, pack)");
   m.attr("VARLEN_HEAD_DIM") = HETERO_SM90_VARLEN_HEAD_DIM;

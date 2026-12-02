@@ -24,10 +24,9 @@ struct KernelTraits {
   using ClusterShape = Shape<Int<ClusterM>, _1, _1>;
   using Mainloop = flash::CollectiveMainloopHeteroSm90<kStages, ClusterShape, kBlockM, Causal, Variant,
                                                       /*SkipUnitRescale=*/true, Seg, Pack, Varlen>;
-  // Varlen stores O without TMA: no O descriptor.
   using Epilogue = flash::CollectiveEpilogueHeteroSm90<typename Mainloop::TileShape_MNK_PV, ClusterShape,
                                                        cutlass::bfloat16_t, Mainloop::NumMmaThreads, Pack,
-                                                       std::conditional_t<Varlen, int, typename Mainloop::PackDesc>, Varlen>;
+                                                       typename Mainloop::PackDesc, Varlen>;
   // FA3: static persistent for non-causal, dynamic (LPT + L2 swizzle) persistent for causal.
   // Varlen: the device-side tile list (longest block first when causal) for both masks.
   using Scheduler = std::conditional_t<Varlen,
@@ -163,19 +162,22 @@ cudaError_t run_hetero_attn_sm90_varlen(const HeteroAttnSm90VarlenParams& p, cud
       {p.v_key, _1{}, p.v_head, p.v_blk},                       // stride_V
       p.scale_log2,
       Seg ? p.seg_tiles : 0, Seg ? p.seg_nslots : 0, Seg ? static_cast<float4*>(p.seg_ws) : nullptr, log2g,
-      vd, p.max_seqlen_k};
+      vd};
+  // O descriptor: the Q descriptor's layout (d, g, token, head group, 1) on the output tensor
+  cute::TmaDescriptor const o_desc = Mainloop::make_pack_desc(p.o, log2g, p.tq, p.hq >> log2g, 1, p.o_row, p.o_head,
+                                                               p.o_row * int64_t(p.tq > 0 ? p.tq : 1));
   typename Epilogue::Arguments epilogue_args{
       static_cast<Element*>(p.o),
       {p.tq, D, p.hq, 1},                                       // shape_O
       {p.o_row, _1{}, p.o_head, int64_t(0)},                    // stride_O
       p.lse,
       {_1{}, int64_t(0), int64_t(0)},                           // stride_LSE unused: LSE is [T, Hq] contiguous
-      log2g, {}, vd};
+      log2g, o_desc, p.tma_full_tiles};
 
   // Pack: blocks of kBlockM packed rows = kBlockM / G tokens of one kv head
   flash::VarlenSchedulerArguments scheduler_args{
       Pack ? p.hkv : p.hq, p.nseq, Pack ? 1 : p.hq / p.hkv, Pack ? T::kBlockM >> log2g : T::kBlockM,
-      p.cu_q, p.tile_count_semaphore};
+      vd, p.max_seqlen_k, p.tile_count_semaphore};
   if (p.tile_count_semaphore == nullptr) return cudaErrorInvalidValue;
 
   typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({

@@ -9,7 +9,7 @@
 "head_dim": 128,
 "impl_id": "hetero_attn_segtree_v1",
 "recipe": "hetero_attn_segtree_v1",
-"recipe_digest": "5575ed07eee4fb00979e06e9",
+"recipe_digest": "13c8e6cdc2b91cf8028ba711",
 "seg_keys": 8192,
 "variant": "mufu",
 "version": 1

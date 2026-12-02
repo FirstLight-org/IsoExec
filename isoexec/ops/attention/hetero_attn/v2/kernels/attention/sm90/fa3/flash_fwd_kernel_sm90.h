@@ -157,9 +157,7 @@ public:
 
         if (warp_idx == 0 && lane_predicate) {
             shared_storage.pipelines.barrier_Q.init(1 /*numThreads*/);
-            // Varlen: O leaves by per-thread stores, every consumer thread arrives (FA3's !Use_TMA_O protocol).
-            shared_storage.pipelines.barrier_O.init(CollectiveEpilogue::Varlen ? NumMmaWarpGroups * cutlass::NumThreadsPerWarpGroup
-                                                                               : size(ClusterShape{}) * 1 /*numThreads*/);
+            shared_storage.pipelines.barrier_O.init(size(ClusterShape{}) * 1 /*numThreads*/);
         }
 
         // We're counting on pipeline_k to call cutlass::arch::fence_barrier_init();
@@ -205,8 +203,11 @@ public:
                 auto scheduler_prefetch = [&scheduler, &params, &work_tile_info]() {
                     scheduler.prefetch_next_work(params.scheduler, work_tile_info);
                 };
+                // Varlen: the work tile carries its sequence's lengths (read by the scheduler on the device).
+                hetero_attn::SeqInfo seq{};
+                if constexpr (CollectiveMainloop::Varlen) { seq = work_tile_info.seq; }
                 mainloop.load(params.mainloop, pipeline_k, pipeline_v, smem_pipe_write,
-                              shared_storage, scheduler_prefetch, block_coord, work_idx);
+                              shared_storage, scheduler_prefetch, block_coord, work_idx, seq);
             }
             mainloop.load_tail(pipeline_k, pipeline_v, smem_pipe_write, shared_storage, work_idx);
         } else {  // Consumer
@@ -226,13 +227,15 @@ public:
                  // get_next_work will be called before the epilogue
                  ) {
                 auto block_coord = work_tile_info.get_block_coord(params.scheduler);
+                hetero_attn::SeqInfo seq{};
+                if constexpr (CollectiveMainloop::Varlen) { seq = work_tile_info.seq; }
                 HETERO_TRACE_BEGIN(int(threadIdx.x) - MmaThreadOffset, work_idx, get<0>(block_coord), get<1>(block_coord), get<2>(block_coord));
                 Softmax softmax(params.mainloop.scale_log2);
                 // Attention output (GEMM-II) accumulator.
                 Tensor tOrO = partition_fragment_C(tiled_mma_pv, select<0, 1>(TileShape_MNK_PV{}));
                 bool tile_valid = mainloop.mma(
                     params.mainloop, pipeline_k, pipeline_v, smem_pipe_read,
-                    tOrO, softmax, threadIdx.x - MmaThreadOffset, work_idx, block_coord, shared_storage);
+                    tOrO, softmax, threadIdx.x - MmaThreadOffset, work_idx, block_coord, shared_storage, seq);
                 // Do this here before the epilogue so that the next tile is ready to go.
                 work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info);
                 if (tile_valid) {
@@ -245,10 +248,10 @@ public:
                     auto& out_u32 = *reinterpret_cast<uint32_t(*)[32]>(raw_pointer_cast(tOrO_out.data()));
                     Softmax::template pack_out<16>(CollectiveMainloop::frag_f32(tOrO), inv, out_u32);
                     epilogue.store(params.epilogue, tOrO_out, lse, shared_storage, tiled_mma_pv,
-                                   threadIdx.x - MmaThreadOffset, block_coord);
+                                   threadIdx.x - MmaThreadOffset, block_coord, seq);
                 } else {
                     // Write 0 to gO and -inf to gLSE.
-                    epilogue.store_zero(params.epilogue, threadIdx.x - MmaThreadOffset, block_coord);
+                    epilogue.store_zero(params.epilogue, threadIdx.x - MmaThreadOffset, block_coord, seq);
                 }
                 HETERO_TRACE(int(threadIdx.x) - MmaThreadOffset, work_idx - 1, 5);
             }

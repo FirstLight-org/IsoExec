@@ -196,7 +196,6 @@ struct CollectiveMainloopHeteroSm90 {
         // Varlen only. shape_Q = (T, d, Hq, 1); shape_K = (keys per page | Tk, d, Hkv, blocks | 1) and
         // stride_K / stride_V = (key, 1, head, block) element strides of the cache view.
         hetero_attn::VarlenDesc const varlen{};
-        int const max_seqlen_k = 0;  // host bound on k_len (sizes the SegFold workspace); k_len is clamped to it
     };
 
     // Pack = false keeps the v1 Params layout (no descriptor member). Varlen loads Q by the same raw
@@ -205,8 +204,7 @@ struct CollectiveMainloopHeteroSm90 {
 
     // Varlen only: what the device needs beyond the dense Params.
     struct VarlenParams {
-        hetero_attn::VarlenDesc d;
-        int max_seqlen_k;
+        hetero_attn::VarlenDesc d;  // the producer reads the block table through it (kv_coord)
         cute::TmaDescriptor tma_k;  // 4-D (d, kv head, key, block), box (64, 1, kBlockN, 1), SW128
         cute::TmaDescriptor tma_v;
     };
@@ -291,7 +289,7 @@ struct CollectiveMainloopHeteroSm90 {
                     0, 0, 0,
                     args.scale_log2, args.seg_tiles, args.seg_nslots, args.seg_ws, args.pack_log2g,
                     make_q_pack(args),
-                    VarlenParams{args.varlen, args.max_seqlen_k,
+                    VarlenParams{args.varlen,
                                  make_kv_desc(args.ptr_K, get<0>(args.shape_K), get<2>(args.shape_K), get<3>(args.shape_K),
                                               get<0>(args.stride_K), get<2>(args.stride_K), get<3>(args.stride_K)),
                                  make_kv_desc(args.ptr_V, get<0>(args.shape_K), get<2>(args.shape_K), get<3>(args.shape_K),
@@ -343,16 +341,8 @@ struct CollectiveMainloopHeteroSm90 {
         }
     }
 
-    // Varlen: sequence b of the call (device memory reads). k_len is clamped to the host bound that sized the
-    // SegFold workspace, so a caller that breaks the bound cannot make the fold write outside it.
-    CUTLASS_DEVICE
-    static hetero_attn::SeqInfo seq(Params const& params, int bidb) {
-        hetero_attn::SeqInfo s = hetero_attn::seq_info(params.varlen.d, bidb);
-        if (s.k_len > params.varlen.max_seqlen_k) { s.k_len = params.varlen.max_seqlen_k; }
-        return s;
-    }
-
-    // Varlen: tile range of m block `m_block` of a sequence (pack_log2g = 0 when unpacked).
+    // Varlen: tile range of m block `m_block` of a sequence (pack_log2g = 0 when unpacked). The sequence comes with
+    // the work tile (tile_scheduler.hpp); k_len = -1 (poisoned: beyond the host bound) gives an empty range.
     CUTLASS_DEVICE
     static hetero_sm90::TileRange tile_range_seq(Params const& params, int m_block, hetero_attn::SeqInfo const& s) {
         int const tpb = kBlockM >> params.pack_log2g;
@@ -377,11 +367,12 @@ struct CollectiveMainloopHeteroSm90 {
          SharedStorage &shared_storage,
          SchedulerPrefetch const& scheduler_prefetch,
          cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
-         int &work_idx
+         int &work_idx,
+         hetero_attn::SeqInfo const& vseq = {}   // Varlen only
          ) {
 
         if constexpr (Varlen) {
-            load_varlen(params, pipeline_k, pipeline_v, smem_pipe_write, shared_storage, scheduler_prefetch, block_coord, work_idx);
+            load_varlen(params, pipeline_k, pipeline_v, smem_pipe_write, shared_storage, scheduler_prefetch, block_coord, work_idx, vseq);
             return;
         } else {
         int const m_block = get<0>(block_coord);
@@ -512,12 +503,12 @@ struct CollectiveMainloopHeteroSm90 {
                 SharedStorage &shared_storage,
                 SchedulerPrefetch const& scheduler_prefetch,
                 cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
-                int &work_idx
+                int &work_idx,
+                hetero_attn::SeqInfo const& s
                 ) {
         int const m_block = get<0>(block_coord);
         int const bidh = get<1>(block_coord);
         int const bidb = get<2>(block_coord);
-        hetero_attn::SeqInfo const s = seq(params, bidb);
         int const n_block_max = tile_range_seq(params, m_block, s).n_max;
         // No row of the block has a key (causal q_len > k_len, or k_len == 0): nothing to load.
         if (n_block_max <= 0) {
@@ -542,8 +533,9 @@ struct CollectiveMainloopHeteroSm90 {
         };
         hetero_attn::KvCoord coord_prev{0, 0};  // tile n_block_prev (its V follows its K by one step)
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write) {
-            pipeline_k.producer_acquire(smem_pipe_write);
+            // the block-table read goes first: it overlaps the wait for a free stage
             coord_prev = hetero_attn::kv_coord(params.varlen.d, s, bidb, n_block * kBlockN);
+            pipeline_k.producer_acquire(smem_pipe_write);
             issue(params.varlen.tma_k, reinterpret_cast<uint64_t*>(pipeline_k.producer_get_barrier(smem_pipe_write)),
                   smem_k + smem_pipe_write.index() * (kBlockN * kHeadDim), coord_prev);
         };
@@ -664,14 +656,13 @@ struct CollectiveMainloopHeteroSm90 {
         int const thread_idx,
         int &work_idx,
         cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
-        SharedStorage& shared_storage
+        SharedStorage& shared_storage,
+        hetero_attn::SeqInfo const& vseq = {}   // Varlen only: the work tile's sequence
         ) {
         static_assert(is_rmem<FrgTensorO>::value, "O tensor must be rmem resident.");
 
         int const m_block = get<0>(block_coord);
-        // Varlen: the sequence's own lengths (device memory); everything below is the dense program on them.
-        hetero_attn::SeqInfo vseq{};
-        if constexpr (Varlen) { vseq = seq(params, get<2>(block_coord)); }
+        // Varlen: the sequence's own lengths; everything below is the dense program on them.
         hetero_sm90::TileRange const range = Varlen ? tile_range_seq(params, m_block, vseq) : tile_range(params, m_block);
         int const n_block_max = range.n_max;
         // It's possible to have n_block_max <= 0. We don't want to load Q or change any barrier
