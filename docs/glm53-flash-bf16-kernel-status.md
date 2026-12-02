@@ -92,6 +92,8 @@ These runs place the official layer-3 BF16 router and experts on two physical B2
 
 | Phase | Rows | IsoExec graph (µs) | Native graph (µs) | Time ratio |
 | --- | ---: | ---: | ---: | ---: |
+| decode | 8 | 257.01 | 223.87 | 1.148× |
+| decode | 32 | 553.48 | 514.02 | 1.077× |
 | decode | 128 | 915.53 | 872.83 | 1.049× |
 | prefill | 256 | 1038.74 | 970.11 | 1.071× |
 | prefill | 1024 | 1210.81 | 1144.11 | 1.058× |
