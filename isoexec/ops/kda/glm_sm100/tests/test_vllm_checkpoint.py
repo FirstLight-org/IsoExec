@@ -51,7 +51,7 @@ def metadata(runtime, spec, tables, starts, lengths, device):
                            num_prefills=len(starts), checkpoint=checkpoint)
 
 
-@pytest.mark.parametrize("physical,length", [(128, 193), (1920, 2001)])
+@pytest.mark.parametrize("physical,length", [(128, 193), (1920, 2001), (3008, 257), (12032, 193)])
 def test_native_manager_retains_aligned_partial_state_and_resets(physical, length, monkeypatch):
     # This test constructs the real metadata on the CPU without a CUDA pin allocator.
     import vllm.utils.torch_utils as vllm_torch
@@ -59,19 +59,43 @@ def test_native_manager_retains_aligned_partial_state_and_resets(physical, lengt
     config, layer, manager = cache_setup(16, physical, blocks=96)
     req = request("cold", range(length))
     assert manager.get_computed_blocks(req)[1] == 0
-    assert manager.allocate_slots(req, length)
+    from vllm.v1.core.sched.scheduler import Scheduler
+    scheduler = SimpleNamespace(cache_config=SimpleNamespace(block_size=physical),
+                                mamba_partial_cache_hit=True, block_size=physical, hash_block_size=64,
+                                use_eagle_block_drop=False, num_hash_lookahead_tokens=0,
+                                mamba_has_prefill_checkpoint_blocks=True, mamba_prefill_checkpoint_alignment=64,
+                                mamba_shared_prefix_checkpoint=False)
+    scheduled = Scheduler._mamba_block_aligned_split(scheduler, req, length)
+    assert manager.allocate_slots(req, scheduled)
     from vllm.v1.kv_cache_interface import compute_layout_strides, compute_layer_kv_cache_shape_bytes
     from vllm.v1.kv_cache_layout import KVCacheLayout
     spec = layer.get_kv_cache_spec(config)
     assert compute_layer_kv_cache_shape_bytes(spec, 96) == (96, 1, 1, spec.state_content_size_bytes)
     assert compute_layout_strides(spec,96,1,KVCacheLayout.BLHNC)[1] == spec.page_size_bytes
     table = manager.get_block_ids(req.request_id)[1]
-    packet = metadata(config, layer.get_kv_cache_spec(config), [table], [0], [length], "cpu")
+    packet = metadata(config, layer.get_kv_cache_spec(config), [table], [0], [scheduled], "cpu")
     expected = (length - 1) // 64 * 64
-    assert packet.checkpoint.offsets == [expected]
-    checkpoint, = packet.checkpoint.state_indices.tolist()
     live, = packet.non_spec_state_indices_tensor.tolist()
-    assert checkpoint > 0 and live > 0 and checkpoint != live
+    if scheduled < length:
+        # The physical block exceeds a request. The stock scheduler stops
+        # the first query on the tail and publishes its ordinary live state.
+        assert scheduled == expected and packet.checkpoint is None
+        checkpoint = live
+        req.num_computed_tokens = scheduled
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, length - scheduled)
+        copies, retained = manager.take_kv_cache_block_copies()
+        copy, = copies
+        assert copy.src_block_id == live and copy.dst_block_id != live
+        # Producer continues writing to live. Its previous state and cache
+        # hash move to the allocator's immutable copy before the next forward.
+        assert manager.get_block_ids(req.request_id)[1][0] == live
+        checkpoint = copy.dst_block_id
+        manager.block_pool.free_blocks(retained)
+    else:
+        assert packet.checkpoint.offsets == [expected]
+        checkpoint, = packet.checkpoint.state_indices.tolist()
+        assert checkpoint > 0 and live > 0 and checkpoint != live
     manager.free(req)
     manager.new_step_starts()
     sibling = request("branch", [*range(expected), 44, 22])
