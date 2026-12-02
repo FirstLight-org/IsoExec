@@ -66,3 +66,17 @@ def test_single_n_tile_covers_live_width_and_restores_layout(monkeypatch):
             assert seen[-1] == ((rows, 2, 64), (2, cols, 64), (512, (cols+31)//32*32))
             assert result.data_ptr() == out.data_ptr()
             assert torch.equal(result, torch.full_like(result, 64))
+
+
+
+def test_prebuilt_sweep_keeps_batched_projection_publication_mode(monkeypatch):
+    from isoexec.ops.mm.deepgemm_sm100 import jit_warm
+
+    calls = []
+    monkeypatch.setattr(segtree, "partials", lambda x, w, groups, **opts: calls.append(opts))
+    signature = dict(kind="seg_partials", n=24, k=128, segments=2, noswap=True, single_n_tile=True, stable_weight=False)
+    jit_warm._call(signature, 3, {}, "cpu")
+    assert calls[-1] == dict(noswap=True, single_n_tile=True, stable_weight=False)
+    del signature["stable_weight"]
+    jit_warm._call(signature, 3, {}, "cpu")
+    assert calls[-1]["stable_weight"] is True

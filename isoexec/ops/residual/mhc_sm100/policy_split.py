@@ -40,7 +40,7 @@ def declaration(hidden: int, region: segments.Region):
 def projection_partials(x, fn, groups):
     """Use TMA's bounded N dimension for the 24 live rows and an aligned FP32 output pitch."""
     storage = x.new_empty((groups, x.size(0), 32), dtype=torch.float32)
-    segtree.partials(x.flatten(1), fn, groups, out=storage[:, :, :24], single_n_tile=True)
+    segtree.partials(x.flatten(1), fn, groups, out=storage[:, :, :24], single_n_tile=True, stable_weight=False)
     return storage
 
 

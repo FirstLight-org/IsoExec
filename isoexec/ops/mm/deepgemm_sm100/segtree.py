@@ -79,7 +79,7 @@ def partials(x: torch.Tensor, w: torch.Tensor, segments: int, *, noswap: bool = 
         raise ValueError("a single non-swapped N tile needs 1..128 live outputs")
     n_multiple = ((N + 31) // 32) * 32 if single_n_tile else 1
     jit_warm.note("seg_partials", n=int(N), k=int(K), segments=int(segments), noswap=bool(noswap),
-                  single_n_tile=single_n_tile)
+                  single_n_tile=single_n_tile, stable_weight=bool(stable_weight))
     ks = K // segments
     if out is None:
         out = torch.empty((segments, M, N), dtype=torch.float32, device=x.device)
@@ -89,7 +89,10 @@ def partials(x: torch.Tensor, w: torch.Tensor, segments: int, *, noswap: bool = 
     b = w.view(N, segments, ks).permute(1, 0, 2)      # h, d, r  (strides Ks, K, 1)
     d = out.permute(1, 0, 2)                          # b, h, d  over the segment-major [S, M, N] buffer
     with _Policy(dgo._dg(), noswap, n_multiple):
-        dgo._launch(lambda g: g.einsum("bhr,hdr->bhd", a, b, d), weight_b=stable_weight)
+        # Triggering a dependent kernel is safe for both mutable and immutable B.
+        # Loading B before the preceding publication completes requires immutable B.
+        safe_trigger = (dgo.EARLY & 63) <= 1
+        dgo._launch(lambda g: g.einsum("bhr,hdr->bhd", a, b, d), weight_b=stable_weight or safe_trigger)
     return out
 
 

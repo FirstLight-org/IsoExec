@@ -164,6 +164,37 @@ def test_side_stream_graph_and_concurrent_pub():
                 bitwise(y, z.flip(0))
 
 
+@gpu
+def test_projection_observes_preceding_graph_writer_under_early_weight_prefetch(monkeypatch):
+    from isoexec.ops.mm.deepgemm_sm100 import ops as deepgemm
+
+    monkeypatch.setattr(deepgemm, "EARLY", 3)
+    x, weights = data(37)
+    region = segments.Region(24, 128)
+    with torch.inference_mode():
+        source = weights.fn.clone()
+        live = torch.empty_like(source)
+        binding = layers.MhcWeights(live, weights.base, weights.scale)
+
+        def publish_and_compute():
+            torch.neg(source, out=live)
+            return forward(x, binding, region)
+
+        publish_and_compute()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = publish_and_compute()
+        for scaling in (-1., 2., .25):
+            source.copy_(weights.fn * scaling)
+            expected = oracle(x, layers.MhcWeights(-source, weights.base, weights.scale), region)
+            live.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, target in zip(result, expected, strict=True):
+                bitwise(actual, target)
+
+
 def smoke():
     region = segments.Region(24, 128)
     x, w = data(1)
