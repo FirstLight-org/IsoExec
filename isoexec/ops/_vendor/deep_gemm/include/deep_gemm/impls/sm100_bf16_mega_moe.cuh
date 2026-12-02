@@ -527,10 +527,64 @@ sm100_bf16_mega_moe_impl(void* y,
             constexpr uint32_t kRowBatch = kNumRowVecs < (kNumDispatchRegisters >= 96 ? 8u : 4u) ? kNumRowVecs : (kNumDispatchRegisters >= 96 ? 8u : 4u);
             DG_STATIC_ASSERT(kNumRowVecs % kRowBatch == 0, "Invalid row copy batch");
             uint32_t iso_pulled = 0;
-            if (block_prefix[kNumExpertsPerRank] <= kNumRingBlocks) {
-                // The whole pool fits the ring (decode): no slot is ever reused, so each warp allocates its rows'
-                // slots and copies the rows right away (one load of a row for all of its local experts). Rows go one
-                // per warp, SMs first, while there are warps for them (the copies spread over the device), else
+            if (block_prefix[kNumExpertsPerRank] <= kNumRingBlocks and num_rows * kNumTopk <= kNumGlobalWarps) {
+                // Few rows (decode): one warp per (row, top-k slot), SMs first; a warp whose slot is this rank's copies
+                // the row into that expert's pool slot (the copies of one row run in parallel)
+                const uint32_t pair = warp_idx * kNumSMs + sm_idx;
+                const uint32_t row = pair / kNumTopk, slot = pair - row * kNumTopk;
+                if (row < num_rows) {
+                    const uint32_t local = local_expert(row, slot);
+                    if (local < kNumExpertsPerRank) {
+                        if (ISOEXEC_MEGA_TRACE and lane_idx == 0 and pair == 0) ISO_TRACE(3);
+                        ++ iso_pulled;
+                        const float slot_weight = __ldg(replicated.topk_weights + static_cast<uint64_t>(row) * replicated.topk_stride + slot);
+                        uint32_t pos = 0;
+                        if (lane_idx == 0)
+                            pos = ptx::atomic_add(workspace.get_isoexec_expert_fill_ptr(local), 1u);
+                        const auto src_base_ptr = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(replicated.x) +
+                                                  static_cast<uint64_t>(row) * replicated.x_stride * sizeof(nv_bfloat16));
+                        uint4 first_values[kRowBatch];
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kRowBatch; ++ i)
+                            first_values[i] = __ldg(src_base_ptr + i * 32 + lane_idx);
+                        pos = __shfl_sync(0xffffffff, pos, 0);
+                        const uint32_t count = row_prefix[local + 1] - row_prefix[local];
+                        const uint32_t pool_token_idx = block_prefix[local] * BLOCK_M + pos;
+                        const auto dst = buffer.l1_token_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<uint8_t>();
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kRowBatch; ++ i)
+                            isoexec_replicated::st_v4(dst + (i * 32 + lane_idx) * sizeof(uint4), first_values[i]);
+                        #pragma unroll
+                        for (uint32_t b = kRowBatch; b < kNumRowVecs; b += kRowBatch) {
+                            uint4 row_values[kRowBatch];
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kRowBatch; ++ i)
+                                row_values[i] = __ldg(src_base_ptr + (b + i) * 32 + lane_idx);
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kRowBatch; ++ i)
+                                isoexec_replicated::st_v4(dst + ((b + i) * 32 + lane_idx) * sizeof(uint4), row_values[i]);
+                        }
+                        if (lane_idx == 0) {
+                            const uint32_t dst_rank_idx = isoexec_replicated::home_rank(row, num_rows, kNumRanks);
+                            const uint32_t dst_token_idx = row - isoexec_replicated::home_begin(dst_rank_idx, num_rows, kNumRanks);
+                            *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() =
+                                slot_weight;
+                            *workspace.get_token_src_metadata_ptr(pool_token_idx) = {dst_rank_idx, dst_token_idx, slot};
+                        }
+                        // The row becomes visible to the TMA reads, then its block counts it
+                        asm volatile("fence.proxy.async.global;" ::: "memory");
+                        __syncwarp();
+                        if (lane_idx == 0)
+                            ptx::red_add_rel(workspace.get_l1_full_count_ptr((pool_token_idx / BLOCK_M) % kNumRingBlocks),
+                                             pos == count - 1 ? BLOCK_M - (pos % BLOCK_M) : 1u);
+                        __syncwarp();
+                        if (ISOEXEC_MEGA_TRACE and lane_idx == 0 and pair == 0) ISO_TRACE(4);
+                    }
+                }
+            } else if (block_prefix[kNumExpertsPerRank] <= kNumRingBlocks) {
+                // The whole pool fits the ring: no slot is ever reused, so each warp allocates its rows' slots and
+                // copies the rows right away (one load of a row for all of its local experts). Rows go one per warp,
+                // SMs first, while there are warps for them (the copies spread over the device), else
                 // `kNumTokensPerWarp` per warp step
                 const uint32_t rows_per_step = num_rows <= kNumGlobalWarps ? 1u : kNumTokensPerWarp;
                 for (uint32_t base = (warp_idx * kNumSMs + sm_idx) * rows_per_step; base < num_rows;
