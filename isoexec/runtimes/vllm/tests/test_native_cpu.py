@@ -68,6 +68,10 @@ def native_registry(monkeypatch, vllm_config):
     vllm_config.model_config.model = "configured/checkpoint"
 
     monkeypatch.setattr(native, "install_arch_impls", dict)
+    # production_bindings selects the sm90 op table on any host. The engine's segment-tree GEMM provider then
+    # builds and self-checks its CUDA extension on the live device, which must be an sm90 GPU, and patches
+    # vLLM's batch-invariant matmul for the whole process; it has its own tests (isoexec/ops/mm/mm_sm90).
+    monkeypatch.setattr(import_module("isoexec.ops.mm.segtree"), "install_mm_segtree", lambda: False)
     return models, configs
 
 
