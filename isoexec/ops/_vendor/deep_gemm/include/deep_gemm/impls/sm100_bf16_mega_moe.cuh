@@ -1993,19 +1993,42 @@ sm100_bf16_mega_moe_impl(void* y,
                                static_cast<unsigned long long>(system_target), static_cast<unsigned long long>(launch_tag));
                 });
             }
-            for (uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx; item < num_other_items; item += kNumSMs * kNumEpilogueWarps) {
+            // (a warp copies up to kCopyBatch of its chunks per step: every load in flight, then the stores)
+            constexpr uint32_t kCopyBatch = 8;
+            constexpr uint32_t kCopyStride = kNumSMs * kNumEpilogueWarps;
+            const auto chunk_ptrs = [&](const uint32_t& item, const uint8_t*& src, uint8_t*& dst) {
                 const uint32_t other = item / kNumCombineChunks;
                 const uint32_t chunk_idx = item - other * kNumCombineChunks;
                 const uint32_t row = other < home_begin ? other : other + num_tokens;
-                const auto src = out_row_ptr(row) + chunk_idx * kCombineChunkBytes;
-                const auto dst = math::advance_ptr<uint8_t>(y, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_idx * kCombineChunkBytes);
-                uint4 values[kNumVecsPerLane];
+                src = out_row_ptr(row) + chunk_idx * kCombineChunkBytes;
+                dst = math::advance_ptr<uint8_t>(y, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_idx * kCombineChunkBytes);
+            };
+            for (uint32_t first = epilogue_warp_idx * kNumSMs + sm_idx; first < num_other_items; first += kCopyBatch * kCopyStride) {
+                uint4 values[kCopyBatch][kNumVecsPerLane];
                 #pragma unroll
-                for (uint32_t i = 0; i < kNumVecsPerLane; ++ i)
-                    values[i] = isoexec_replicated::ld_cg_v4(src + (i * 32 + lane_idx) * sizeof(uint4));
+                for (uint32_t b = 0; b < kCopyBatch; ++ b) {
+                    const uint32_t item = first + b * kCopyStride;
+                    if (item < num_other_items) {
+                        const uint8_t* src;
+                        uint8_t* dst;
+                        chunk_ptrs(item, src, dst);
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kNumVecsPerLane; ++ i)
+                            values[b][i] = isoexec_replicated::ld_cg_v4(src + (i * 32 + lane_idx) * sizeof(uint4));
+                    }
+                }
                 #pragma unroll
-                for (uint32_t i = 0; i < kNumVecsPerLane; ++ i)
-                    isoexec_replicated::st_v4(dst + (i * 32 + lane_idx) * sizeof(uint4), values[i]);
+                for (uint32_t b = 0; b < kCopyBatch; ++ b) {
+                    const uint32_t item = first + b * kCopyStride;
+                    if (item < num_other_items) {
+                        const uint8_t* src;
+                        uint8_t* dst;
+                        chunk_ptrs(item, src, dst);
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kNumVecsPerLane; ++ i)
+                            isoexec_replicated::st_v4(dst + (i * 32 + lane_idx) * sizeof(uint4), values[b][i]);
+                    }
+                }
             }
             ptx::tma_store_wait<0>();
             __syncwarp();
