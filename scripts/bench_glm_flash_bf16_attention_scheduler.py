@@ -17,6 +17,7 @@ if __name__ == "__main__":
     p.add_argument("--expect-kda-roots", action="store_true")
     p.add_argument("--expect-kda-input-gemm", action="store_true", help="check the bound large packed KDA input GEMM")
     p.add_argument("--expect-kda-convolution", action="store_true", help="require the combined convolution/row on every actual KDA decode call")
+    p.add_argument("--expect-sparse-backing", action="store_true")
     p.add_argument("--requests", type=int, default=16)
     p.add_argument("--max-batched-tokens", choices=(256, 1024), type=int, default=256)
     p.add_argument("--gsm-waves", type=int, default=1, help="reset APC between waves and verify all hashes and admission peaks")
@@ -42,4 +43,5 @@ if __name__ == "__main__":
                kda_prefill=args.expect_kda_prefill, persistent_moe=args.expect_persistent_moe,
                kda_roots=args.expect_kda_roots, max_batched_tokens=args.max_batched_tokens,
                gsm_waves=args.gsm_waves, ablate_kda_root=args.ablate_kda_root, o_control_tree=args.o_control_tree,
-               kda_convolution=args.expect_kda_convolution, kda_input_gemm=args.expect_kda_input_gemm)
+               kda_convolution=args.expect_kda_convolution, kda_input_gemm=args.expect_kda_input_gemm,
+               expect_sparse_backing=args.expect_sparse_backing)

@@ -49,7 +49,8 @@ def micro():
 
 def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None,
         kda_prefill=None, persistent_moe=False, kda_roots=False, max_batched_tokens=256, gsm_waves=1,
-        ablate_kda_root=False, o_control_tree=None, kda_convolution=False, kda_input_gemm=False):
+        ablate_kda_root=False, o_control_tree=None, kda_convolution=False, kda_input_gemm=False,
+        expect_sparse_backing=False):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -93,6 +94,21 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
     BreakableCUDAGraphCapture.replay = counted
     from vllm.v1.core.sched.scheduler import Scheduler
     from isoexec.ops.attention.glm_kpool_sm100 import engine as sparse
+
+    backing_blocks = []
+    if expect_sparse_backing:
+        original_bind = sparse.bind
+
+        def checked_bind(planes, *, fp8):
+            pool = original_bind(planes, fp8=fp8)
+            assert pool is not None
+            for name, layer in planes.items():
+                operand = getattr(pool, name)
+                assert operand.data_ptr() == layer.kv_cache.data_ptr() and operand.is_contiguous()
+            backing_blocks.append(pool.num_blocks)
+            return pool
+
+        sparse.bind = checked_bind
 
     member_calls, scheduler_frames = [], []
     def track(name, fn):
@@ -462,6 +478,9 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             target = torch.tensor(ids, device="cuda")
             expected = oracle.logprobs(logits, target).float().view(torch.int32).tolist()
             oracle_results.append((logits.float().argmax(-1).tolist(), [x % 2**32 for x in expected]))
+    if expect_sparse_backing:
+        assert backing_blocks
+        print("GLM_SPARSE_CACHE_BACKING", json.dumps(dict(planes=4, physical_blocks=backing_blocks)), flush=True)
     print("GLM_ORACLE", json.dumps(oracle_results), flush=True)
     assert oracle_results == warm == cold == again
     print(
