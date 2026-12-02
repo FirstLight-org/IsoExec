@@ -6,6 +6,7 @@ entry of every trainable row is compared in the workers during that forward, and
 that every row and vocabulary slice was compared by some rank.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -53,9 +54,38 @@ def after_policy_forward(training_input: Any, policy_data_fwd_pass: Any, action_
     mismatches = int((engine_bits != trainer_bits).sum().item())
     print(f"[ISOEXEC-SKYRL] trainer vs rollout logprobs: {mismatches} of {tokens} trainable tokens differ", flush=True)
     if mismatches:
-        raise Refusal(f"trainer != engine: {mismatches} of {tokens} trainable response-token logprobs differ")
+        where = mismatch_profile(rollout, trainer, mask)
+        print(f"[ISOEXEC-SKYRL] trainer vs rollout mismatch profile: {where}", flush=True)
+        if os.environ.get("ISOEXEC_AUDIT_DUMP"):
+            path = os.path.join(os.environ["ISOEXEC_AUDIT_DUMP"], f"audit-mismatch-step{training_input.metadata.get('global_step', 'x')}.pt")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            torch.save({"engine": rollout.cpu(), "trainer": trainer.detach().cpu(), "mask": mask.cpu(),
+                        "sequences": training_input["sequences"].cpu()}, path)
+            print(f"[ISOEXEC-SKYRL] wrote {path}", flush=True)
+        raise Refusal(f"trainer != engine: {mismatches} of {tokens} trainable response-token logprobs differ ({where})")
     metrics = {"isoexec/rollout_train_logprob_tokens": tokens, "isoexec/rollout_train_logprob_mismatches": mismatches}
     if TOKEN in (policy_data_fwd_pass.metadata or {}):
         receipt = finish_online_prescore(policy_data_fwd_pass)
         metrics["policy/full_logprobs_verified_rows"] = int(receipt["rows"])
     return metrics
+
+
+def mismatch_profile(rollout: torch.Tensor, trainer: torch.Tensor, mask: torch.Tensor) -> str:
+    """Where and by how much the trainer's logprobs differ from the engine's, for the refusal: |difference| mean and
+    maximum, the rows with any difference, and per such row the trainable position of its first difference (0 is the
+    row's first trainable token, so a difference there does not come from a long context)."""
+    engine = rollout.to(torch.float32)
+    ours = trainer.to(torch.float32)
+    diff = (engine - ours).abs().masked_fill(~mask, 0.0)
+    differs = (engine.view(torch.int32) != ours.view(torch.int32)) & mask
+    rows = differs.any(dim=-1)
+    ordinal = mask.long().cumsum(dim=-1) - 1                         # trainable position of each token in its row
+    first = torch.where(differs, ordinal, torch.full_like(ordinal, 1 << 30)).amin(dim=-1)[rows]
+    picked = diff[mask]
+    text = (f"|diff| mean {picked.mean().item():.3g} max {picked.max().item():.3g}; "
+            f"rows with a difference {int(rows.sum())} of {int(mask.any(dim=-1).sum())}")
+    if first.numel():
+        q = torch.quantile(first.double(), torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64)).tolist()
+        text += (f"; first differing trainable position min/median/max {q[0]:.0f}/{q[1]:.0f}/{q[2]:.0f}, "
+                 f"rows already differing at position 0: {int((first == 0).sum())}")
+    return text
