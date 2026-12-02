@@ -33,6 +33,16 @@ CUDA_VISIBLE_DEVICES='' ISOEXEC_GLM53_WIRE_CHECKPOINT="$MODEL_PATH" \
   -m pytest -q -s tests/test_glm53_bf16_skyrl_serving.py
 ```
 
+## Full 45-layer model on four physical B200s
+
+On December 1, the native SkyRL engine completed one 128-request wave on four B200s at TP4/EP4. The public GSM8K inputs comprised 32 prompts with four independent samples each. All four workers loaded all 45 model layers and used vLLM’s `TrtLlmBf16ExpertsMonolithic` in all 42 routed layers. Both the weights and KV cache were BF16. The engine enabled chunked prefill, prefix caching and FULL_AND_PIECEWISE CUDA graphs. A 32-token warm-up preceded the timed wave.
+
+| Arm | Completed BS128 wave | Generated tokens | SkyRL client time | Generated tokens/s | Peak running requests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 0 | 30,717 | 19.183 s | 1,601.29 | 128 |
+
+126 responses returned a stop reason and two reached the 1,024-token cap. The shared-host gate interrupted the next wave. A matched IsoExec wave, the second native wave, and four-node optimizer measurements remain pending. [Per-wave results and worker, configuration and trajectory hashes](glm53-flash-bf16-skyrl-four-gpu-waves-34b376d1-b14c403f.jsonl)
+
 ## Four-layer, one-B200 qualification
 
 The short profile uses the official BF16 weights for decoder layers 0–3, including a routed MoE layer, the release tokenizer and the same GSM8K prompt manifest. It checks the slice config, index, construction receipt, and presence of the physical shards. Both arms start the same SkyRL server, Rust router and HTTP client as the full benchmark. The normal post-warmup observer checks the model class, all four layer IDs, the routed expert provider, the assigned B200 UUID and singleton TP/EP membership. IsoExec's arithmetic program must match the four-node declaration for these layers.
