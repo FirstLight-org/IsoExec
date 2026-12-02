@@ -6,6 +6,10 @@
  * store, zero/-inf store for fully masked query blocks. Removed: varlen, split, FP8.
  * PackGQA (Pack = true): block rows are packed (token, head) rows p = token * G + g of kv head bidh (see
  * mainloop_fwd_sm90.hpp); O leaves by a 5-D TMA store per 64-column half, LSE / zero stores index (token, head).
+ * IsoExec, variable-length entry (Varlen = true; ownership only): O [T, Hq, D] / LSE [T, Hq] are token-packed and
+ * a block's rows past its sequence belong to the NEXT sequence, so nothing may be stored there: O goes
+ * registers -> smem (unchanged) -> registers -> per-row global stores clipped to the sequence (FA3's varlen
+ * store, !Use_TMA_O), and every consumer thread arrives on barrier_O once it has read its part of smem_o.
  ******************************************************************************/
 
 #pragma once
@@ -19,22 +23,24 @@
 
 #include "named_barrier.hpp"
 #include "utils.h"
+#include "hetero_varlen.cuh"
 
 namespace flash {
 
 using namespace cute;
 
 template <class TileShape_MNK_PV_, class ClusterShape_, class Element_, int NumEpilogueThreads_, bool Pack_ = false,
-          class PackDesc_ = int>
+          class PackDesc_ = int, bool Varlen_ = false>
 struct CollectiveEpilogueHeteroSm90 {
     static constexpr bool Pack = Pack_;
+    static constexpr bool Varlen = Varlen_;
     using PackDesc = PackDesc_;  // cute::TmaDescriptor when Pack
 
     using TileShape_MNK_PV = TileShape_MNK_PV_;
     using ClusterShape = ClusterShape_;
     using Element = Element_;
     static constexpr int NumEpilogueThreads = NumEpilogueThreads_;
-    static constexpr bool Use_TMA_O = true;
+    static constexpr bool Use_TMA_O = !Varlen_;
 
     static constexpr int kBlockM = get<0>(TileShape_MNK_PV{});
     static constexpr int kHeadDimV = get<1>(TileShape_MNK_PV{});
@@ -90,7 +96,11 @@ struct CollectiveEpilogueHeteroSm90 {
         StrideLSE const stride_LSE;
         int const pack_log2g = 0;     // Pack only
         PackDesc const tma_o_pack{};  // Pack only (built by the mainloop's make_pack_desc on the O tensor)
+        hetero_attn::VarlenDesc const varlen{};  // Varlen only; shape_O = (T, d, Hq, 1), LSE = [T, Hq]
     };
+
+    using VarlenP = std::conditional_t<Varlen_, hetero_attn::VarlenDesc, int>;
+    using TmaO = std::conditional_t<Varlen_, int, TMA_O>;
 
     struct Params {
         Element* ptr_O;
@@ -99,24 +109,125 @@ struct CollectiveEpilogueHeteroSm90 {
         float* ptr_LSE;
         ShapeLSE const shape_LSE;
         StrideLSE const stride_LSE;
-        TMA_O tma_store_O;
+        TmaO tma_store_O;
         int const pack_log2g;
         PackDesc tma_o_pack;
+        VarlenP varlen;
     };
 
     static Params
     to_underlying_arguments(Arguments const& args) {
+        if constexpr (Varlen) {
+            return {args.ptr_O, args.shape_O, args.stride_O,
+                    args.ptr_LSE, select<0, 2, 3>(args.shape_O), args.stride_LSE,
+                    0, args.pack_log2g, args.tma_o_pack, args.varlen};
+        } else {
         Tensor mO = make_tensor(make_gmem_ptr(args.ptr_O), args.shape_O, args.stride_O);
         TMA_O tma_store_O = make_tma_copy(GmemTiledCopyOTMA{}, mO, SmemLayoutO{}, select<0, 1>(TileShape_MNK_PV{}), _1{}); // no mcast
         return {args.ptr_O, args.shape_O, args.stride_O,
                 args.ptr_LSE, select<0, 2, 3>(args.shape_O), args.stride_LSE,
-                tma_store_O, args.pack_log2g, args.tma_o_pack};
+                tma_store_O, args.pack_log2g, args.tma_o_pack, 0};
+        }
     }
 
     CUTLASS_DEVICE
     static void prefetch_tma_descriptors(Params const& params) {
-        if constexpr (Pack) { cute::prefetch_tma_descriptor(&params.tma_o_pack); }
+        if constexpr (Varlen) { }
+        else if constexpr (Pack) { cute::prefetch_tma_descriptor(&params.tma_o_pack); }
         else { cute::prefetch_tma_descriptor(params.tma_store_O.get_tma_descriptor()); }
+    }
+
+    // ------------------------------------------------------------------------------------------- Varlen
+    // Block row r (0..kBlockM-1) of work tile (m_block, bidh): packed row p = m_block * kBlockM + r is
+    // (token p >> log2g of the sequence, head (bidh << log2g) + p % G); log2g = 0 when unpacked.
+    static constexpr int kThreadsPerRow = NumEpilogueThreads / kBlockM;        // 2
+    static constexpr int kElemsPerThread = kHeadDimV / kThreadsPerRow;         // 64 elements = 128 B
+    static constexpr int kStoresPerThread = kElemsPerThread / kGmemElemsPerStore;  // 16-byte stores
+
+    template <typename SharedStorage, typename FrgTensorOut, typename TiledMma>
+    CUTLASS_DEVICE void
+    store_varlen(Params const& params,
+                 FrgTensorOut const& tOrO_out,
+                 float const (&lse)[2],
+                 SharedStorage& shared_storage,
+                 TiledMma tiled_mma,
+                 int thread_idx,
+                 cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord
+                 ) {
+        static_assert(NumEpilogueThreads % kBlockM == 0 && kHeadDimV % kThreadsPerRow == 0 && kElemsPerThread % 64 == 0);
+        auto [m_block, bidh, bidb, split_idx] = block_coord;
+        hetero_attn::SeqInfo const s = hetero_attn::seq_info(params.varlen, bidb);
+        int const log2g = params.pack_log2g;
+        Tensor sO = make_tensor(make_smem_ptr(shared_storage.tensors.epilogue.smem_o.data()), SmemLayoutO{});
+
+        // Make sure all WGs have finished reading V
+        flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+
+        // Step 1: Write O from rmem -> smem
+        auto smem_tiled_copy_O = make_tiled_copy_C(SmemCopyAtomO{}, tiled_mma);
+        auto smem_thr_copy_O = smem_tiled_copy_O.get_thread_slice(thread_idx);
+        Tensor taccOrO = smem_thr_copy_O.retile_S(tOrO_out);        // ((Atom,AtomNum), MMA_M, MMA_N)
+        Tensor taccOsO = smem_thr_copy_O.partition_D(sO);     // ((Atom,AtomNum),PIPE_M,PIPE_N)
+        cute::copy(smem_tiled_copy_O, taccOrO, taccOsO);
+        flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+
+        // Step 2: Write LSE from rmem -> gmem (quad lane 0 of each row), rows of this sequence only
+        auto thread_mma = tiled_mma.get_thread_slice(thread_idx);
+        Tensor taccOcO = thread_mma.partition_C(cute::make_identity_tensor(select<0, 1>(TileShape_MNK_PV{})));
+        static_assert(decltype(size<0, 0>(taccOcO))::value == 2);
+        static_assert(decltype(size<0, 1>(taccOcO))::value == 2);
+        Tensor taccOcO_rowcol = make_tensor(taccOcO.data(), flash::convert_layout_acc_rowcol(taccOcO.layout()));
+        Tensor taccOcO_row = taccOcO_rowcol(_, _0{});
+        static_assert(decltype(size(taccOcO_row))::value == 2);
+        int const num_heads = get<2>(params.shape_O);
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            int const p = m_block * kBlockM + get<0>(taccOcO_row(mi));
+            int const tok = p >> log2g;
+            int const head = (bidh << log2g) + (p & ((1 << log2g) - 1));
+            if (get<1>(taccOcO_row(_0{})) == 0 && tok < s.q_len) {
+                params.ptr_LSE[int64_t(s.q0 + tok) * num_heads + head] = lse[mi];
+            }
+        }
+
+        // Step 3: O smem -> registers (thread t: row t / kThreadsPerRow, kElemsPerThread columns), release smem_o
+        // (= smem_v) to the producer, then global stores for the rows of this sequence.
+        int const r = thread_idx / kThreadsPerRow;
+        int const c0 = (thread_idx % kThreadsPerRow) * kElemsPerThread;
+        uint4 buf[kStoresPerThread];
+        #pragma unroll
+        for (int j = 0; j < kStoresPerThread; ++j) {
+            buf[j] = *reinterpret_cast<uint4 const*>(&sO(r, c0 + j * kGmemElemsPerStore));
+        }
+        cutlass::arch::fence_view_async_shared();  // smem reads are done before the next TMA to smem_v
+        shared_storage.pipelines.barrier_O.arrive();
+        int const p = m_block * kBlockM + r;
+        int const tok = p >> log2g;
+        int const head = (bidh << log2g) + (p & ((1 << log2g) - 1));
+        if (tok < s.q_len) {
+            Element* o = params.ptr_O + int64_t(s.q0 + tok) * get<0>(params.stride_O) + head * get<2>(params.stride_O) + c0;
+            #pragma unroll
+            for (int j = 0; j < kStoresPerThread; ++j) { reinterpret_cast<uint4*>(o)[j] = buf[j]; }
+        }
+    }
+
+    // Varlen: +0 to O and -inf to LSE for the rows of THIS sequence in a block none of whose rows has a key.
+    CUTLASS_DEVICE void
+    store_zero_varlen(Params const& params, int thread_idx,
+                      cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord) {
+        auto [m_block, bidh, bidb, split_idx] = block_coord;
+        hetero_attn::SeqInfo const s = hetero_attn::seq_info(params.varlen, bidb);
+        int const log2g = params.pack_log2g;
+        int const p = m_block * kBlockM + thread_idx / kThreadsPerRow;
+        int const c0 = (thread_idx % kThreadsPerRow) * kElemsPerThread;
+        int const tok = p >> log2g;
+        int const head = (bidh << log2g) + (p & ((1 << log2g) - 1));
+        if (tok < s.q_len) {
+            if (c0 == 0) { params.ptr_LSE[int64_t(s.q0 + tok) * get<2>(params.shape_O) + head] = -INFINITY; }
+            Element* o = params.ptr_O + int64_t(s.q0 + tok) * get<0>(params.stride_O) + head * get<2>(params.stride_O) + c0;
+            #pragma unroll
+            for (int j = 0; j < kStoresPerThread; ++j) { reinterpret_cast<uint4*>(o)[j] = make_uint4(0, 0, 0, 0); }
+        }
     }
 
     template <typename SharedStorage, typename FrgTensorOut, typename TiledMma>
@@ -130,6 +241,10 @@ struct CollectiveEpilogueHeteroSm90 {
           cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord
           ) {
 
+        if constexpr (Varlen) {
+            store_varlen(params, tOrO_out, lse, shared_storage, tiled_mma, thread_idx, block_coord);
+            return;
+        } else {
         auto [m_block, bidh, bidb, split_idx] = block_coord;
         Tensor sO = make_tensor(make_smem_ptr(shared_storage.tensors.epilogue.smem_o.data()), SmemLayoutO{});
 
@@ -205,6 +320,7 @@ struct CollectiveEpilogueHeteroSm90 {
                 }
             }
         }
+        }
     }
 
     CUTLASS_DEVICE void
@@ -219,6 +335,10 @@ struct CollectiveEpilogueHeteroSm90 {
          int thread_idx,
          cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord
          ) {
+        if constexpr (Varlen) {
+            store_zero_varlen(params, thread_idx, block_coord);
+            return;
+        }
         auto [m_block, bidh, bidb, split_idx] = block_coord;
         int const seqlen_o = get<0>(params.shape_O);
         if constexpr (Pack) {

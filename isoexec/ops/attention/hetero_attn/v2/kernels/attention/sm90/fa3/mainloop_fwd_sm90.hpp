@@ -26,6 +26,18 @@
  *   (token r / G, head g = r % G) in the unchanged swizzled layout. Every row runs the same program as
  *   unpacked: mask / SegFold take the row's own token index, the block's tile range is that of its tokens.
  *   Pack = false is the unpacked code path, unchanged.
+ * IsoExec, variable-length entry (Varlen = true instantiations only; ownership only, RECIPE §2.5 / §2.7 --
+ *   attention/common/hetero_varlen.cuh): a work tile is (m block, head, sequence b). The sequence's lengths
+ *   (q_len, k_len), its packed query offset and the address of every K/V tile are read ON THE DEVICE, so the
+ *   host plans nothing and a launch can be replayed from a CUDA graph over other lengths.
+ *     - Q: raw 5-D TMA boxes (the PackGQA descriptor, G = 1 when unpacked) from the token-packed [T, Hq, D]
+ *       tensor at row cu_q[b] + first token of the block. Rows of the last block past the sequence hold the
+ *       next sequence's queries (or +0 past the tensor): computed, never stored.
+ *     - K/V: raw 4-D TMA boxes (64 d, 1 kv head, kBlockN keys, 1 block) per 64-column chunk straight from the
+ *       paged cache [blocks, page, Hkv, D] (page % kBlockN == 0: a tile never crosses a page) or the packed
+ *       [Tk, Hkv, D] tensor, into the same swizzled shared-memory image CuTe's K / V copies produce.
+ *     - mask, tile range and SegFold take the sequence's own (q_len, k_len); a row's program is the dense one.
+ *   Varlen = false is the dense code path, unchanged.
  ******************************************************************************/
 
 #pragma once
@@ -45,13 +57,14 @@
 #include "sm90_pipeline_no_cluster.hpp"
 #include "../hetero_sm90_softmax.cuh"
 #include "../hetero_sm90_segfold.cuh"
+#include "hetero_varlen.cuh"
 
 namespace flash {
 
 using namespace cute;
 
 template <int Stages, class ClusterShape_, int kBlockM_, bool Is_causal_, int Variant_, bool SkipUnitRescale_ = true,
-          bool Seg_ = false, bool Pack_ = false>
+          bool Seg_ = false, bool Pack_ = false, bool Varlen_ = false>
 struct CollectiveMainloopHeteroSm90 {
 
     static constexpr int kStages = Stages;
@@ -70,6 +83,9 @@ struct CollectiveMainloopHeteroSm90 {
     static constexpr bool SkipUnitRescale = SkipUnitRescale_;
     static constexpr bool Seg = Seg_;   // hetero_attn_segtree_v1 (RECIPE §2.6) segment reset + in-CTA fold
     static constexpr bool Pack = Pack_; // PackGQA: (token, q head) rows of one kv head per tile (ownership only)
+    static constexpr bool Varlen = Varlen_;  // variable-length entry (lengths / K,V addresses read on the device)
+    static_assert(!Varlen_ || CUTE_STATIC_V(size(ClusterShape_{})) == 1, "Varlen: no cluster multicast");
+    static constexpr int kDChunks = kHeadDim / 64;  // 64-column TMA boxes per Q / K / V tile (SW128 rows)
     using Softmax = hetero_sm90::RowPair<Variant>;
 
     static constexpr cute::GMMA::Major MmaMajorV = GMMA::Major::MN;
@@ -177,29 +193,53 @@ struct CollectiveMainloopHeteroSm90 {
         float4* const seg_ws = nullptr;
         // Pack only: log2(G), G = Hq / Hkv (power of two dividing kBlockM)
         int const pack_log2g = 0;
+        // Varlen only. shape_Q = (T, d, Hq, 1); shape_K = (keys per page | Tk, d, Hkv, blocks | 1) and
+        // stride_K / stride_V = (key, 1, head, block) element strides of the cache view.
+        hetero_attn::VarlenDesc const varlen{};
+        int const max_seqlen_k = 0;  // host bound on k_len (sizes the SegFold workspace); k_len is clamped to it
     };
 
-    // Pack = false keeps the v1 Params layout (no descriptor member).
-    using PackDesc = std::conditional_t<Pack_, cute::TmaDescriptor, int>;
+    // Pack = false keeps the v1 Params layout (no descriptor member). Varlen loads Q by the same raw
+    // descriptor (G = 1 when unpacked).
+    using PackDesc = std::conditional_t<Pack_ || Varlen_, cute::TmaDescriptor, int>;
+
+    // Varlen only: what the device needs beyond the dense Params.
+    struct VarlenParams {
+        hetero_attn::VarlenDesc d;
+        int max_seqlen_k;
+        cute::TmaDescriptor tma_k;  // 4-D (d, kv head, key, block), box (64, 1, kBlockN, 1), SW128
+        cute::TmaDescriptor tma_v;
+    };
+    using VarlenP = std::conditional_t<Varlen_, VarlenParams, int>;
+    // Varlen does not use CuTe's 2-D copies (their descriptors would describe a tensor that does not exist).
+    using TmaQ = std::conditional_t<Varlen_, int, TMA_Q>;
+    using TmaK = std::conditional_t<Varlen_, int, TMA_K>;
+    using TmaV = std::conditional_t<Varlen_, int, TMA_V>;
 
     // Device side kernel params
     struct Params {
         ShapeQKV const shape_Q;
         ShapeQKV const shape_K;
         cutlass::FastDivmod qhead_per_khead_divmod;
-        TMA_Q tma_load_Q;
-        TMA_K tma_load_K;
-        TMA_V tma_load_V;
+        TmaQ tma_load_Q;
+        TmaK tma_load_K;
+        TmaV tma_load_V;
         float const scale_log2;
         int const seg_tiles;
         int const seg_nslots;
         float4* const seg_ws;
         int const pack_log2g;
-        PackDesc tma_q_pack;  // Pack only: 5-D (d, g, token, h_kv, b), box (64, G, kBlockM / G, 1, 1)
+        PackDesc tma_q_pack;  // Pack / Varlen: 5-D (d, g, token, h_kv, b), box (64, G, kBlockM / G, 1, 1)
+        VarlenP varlen;       // Varlen only
     };
 
     static PackDesc make_q_pack(Arguments const& args) {
-        if constexpr (Pack) {
+        if constexpr (Varlen) {
+            // [T, Hq, D]: tokens of all sequences, heads (Hq >> log2g groups of G), one "batch".
+            int const T = get<0>(args.shape_Q);
+            return make_pack_desc(args.ptr_Q, args.pack_log2g, T, get<2>(args.shape_Q) >> args.pack_log2g, 1,
+                                  get<0>(args.stride_Q), get<2>(args.stride_Q), get<0>(args.stride_Q) * int64_t(T > 0 ? T : 1));
+        } else if constexpr (Pack) {
             return make_pack_desc(args.ptr_Q, args.pack_log2g, get<0>(args.shape_Q), get<2>(args.shape_K),
                                   get<3>(args.shape_Q), get<0>(args.stride_Q), get<2>(args.stride_Q), get<3>(args.stride_Q));
         } else {
@@ -226,8 +266,37 @@ struct CollectiveMainloopHeteroSm90 {
         return d;
     }
 
+    // Varlen: 4-D TMA descriptor over a K or V cache view (element strides key / head / block) whose box is one
+    // 64-column chunk of a kBlockN-key tile of one kv head inside one block, 128B-swizzled like a 2-D (64, kBlockN) box.
+    static cute::TmaDescriptor make_kv_desc(void const* ptr, int keys, int Hkv, int blocks,
+                                            int64_t s_key, int64_t s_head, int64_t s_block) {
+        cute::TmaDescriptor d{};
+        cuuint64_t dims[4] = {cuuint64_t(kHeadDim), cuuint64_t(Hkv), cuuint64_t(keys), cuuint64_t(blocks)};
+        cuuint64_t strides[3] = {cuuint64_t(s_head * 2), cuuint64_t(s_key * 2), cuuint64_t(s_block * 2)};
+        cuuint32_t box[4] = {64, 1, cuuint32_t(kBlockN), 1};
+        cuuint32_t estr[4] = {1, 1, 1, 1};
+        CUresult r = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
+            &d, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, const_cast<void*>(ptr), dims, strides, box, estr,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        if (r != CUDA_SUCCESS) { printf("hetero sm90 varlen: cuTensorMapEncodeTiled(K/V) failed (%d)\n", int(r)); }
+        return d;
+    }
+
     static Params
     to_underlying_arguments(Arguments const& args) {
+        if constexpr (Varlen) {
+            return {args.shape_Q, args.shape_K,
+                    cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
+                    0, 0, 0,
+                    args.scale_log2, args.seg_tiles, args.seg_nslots, args.seg_ws, args.pack_log2g,
+                    make_q_pack(args),
+                    VarlenParams{args.varlen, args.max_seqlen_k,
+                                 make_kv_desc(args.ptr_K, get<0>(args.shape_K), get<2>(args.shape_K), get<3>(args.shape_K),
+                                              get<0>(args.stride_K), get<2>(args.stride_K), get<3>(args.stride_K)),
+                                 make_kv_desc(args.ptr_V, get<0>(args.shape_K), get<2>(args.shape_K), get<3>(args.shape_K),
+                                              get<0>(args.stride_V), get<2>(args.stride_V), get<3>(args.stride_V))}};
+        } else {
         Tensor mQ = make_tensor(make_gmem_ptr(args.ptr_Q), args.shape_Q, args.stride_Q);
         TMA_Q tma_load_Q = make_tma_copy_A_sm90(
             GmemTiledCopyQ{},
@@ -255,16 +324,39 @@ struct CollectiveMainloopHeteroSm90 {
                 cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
                 tma_load_Q, tma_load_K, tma_load_V,
                 args.scale_log2, args.seg_tiles, args.seg_nslots, args.seg_ws, args.pack_log2g,
-                make_q_pack(args)};
+                make_q_pack(args), 0};
+        }
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
     CUTLASS_DEVICE
     static void prefetch_tma_descriptors(Params const& params) {
+        if constexpr (Varlen) {
+            cute::prefetch_tma_descriptor(&params.tma_q_pack);
+            cute::prefetch_tma_descriptor(&params.varlen.tma_k);
+            cute::prefetch_tma_descriptor(&params.varlen.tma_v);
+        } else {
         cute::prefetch_tma_descriptor(params.tma_load_Q.get_tma_descriptor());
         cute::prefetch_tma_descriptor(params.tma_load_K.get_tma_descriptor());
         cute::prefetch_tma_descriptor(params.tma_load_V.get_tma_descriptor());
         if constexpr (Pack) { cute::prefetch_tma_descriptor(&params.tma_q_pack); }
+        }
+    }
+
+    // Varlen: sequence b of the call (device memory reads). k_len is clamped to the host bound that sized the
+    // SegFold workspace, so a caller that breaks the bound cannot make the fold write outside it.
+    CUTLASS_DEVICE
+    static hetero_attn::SeqInfo seq(Params const& params, int bidb) {
+        hetero_attn::SeqInfo s = hetero_attn::seq_info(params.varlen.d, bidb);
+        if (s.k_len > params.varlen.max_seqlen_k) { s.k_len = params.varlen.max_seqlen_k; }
+        return s;
+    }
+
+    // Varlen: tile range of m block `m_block` of a sequence (pack_log2g = 0 when unpacked).
+    CUTLASS_DEVICE
+    static hetero_sm90::TileRange tile_range_seq(Params const& params, int m_block, hetero_attn::SeqInfo const& s) {
+        int const tpb = kBlockM >> params.pack_log2g;
+        return hetero_sm90::tile_range(m_block * tpb, tpb, s.q_len, s.k_len, Is_causal);
     }
 
     CUTLASS_DEVICE
@@ -288,6 +380,10 @@ struct CollectiveMainloopHeteroSm90 {
          int &work_idx
          ) {
 
+        if constexpr (Varlen) {
+            load_varlen(params, pipeline_k, pipeline_v, smem_pipe_write, shared_storage, scheduler_prefetch, block_coord, work_idx);
+            return;
+        } else {
         int const m_block = get<0>(block_coord);
         int const bidh = get<1>(block_coord);
         int const bidb = get<2>(block_coord);
@@ -402,6 +498,103 @@ struct CollectiveMainloopHeteroSm90 {
         ++smem_pipe_write;
         // At the end, all threads have the correct smem_pipe_write.
         ++work_idx;
+        }
+    }
+
+    // Varlen producer: the dense load() with the sequence's tile range and raw TMA boxes (same pipeline protocol,
+    // same transaction bytes, same shared-memory image).
+    template <typename SchedulerPrefetch, typename SharedStorage>
+    CUTLASS_DEVICE void
+    load_varlen(Params const& params,
+                MainloopPipelineK pipeline_k,
+                MainloopPipelineV pipeline_v,
+                PipelineState& smem_pipe_write,
+                SharedStorage &shared_storage,
+                SchedulerPrefetch const& scheduler_prefetch,
+                cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
+                int &work_idx
+                ) {
+        int const m_block = get<0>(block_coord);
+        int const bidh = get<1>(block_coord);
+        int const bidb = get<2>(block_coord);
+        hetero_attn::SeqInfo const s = seq(params, bidb);
+        int const n_block_max = tile_range_seq(params, m_block, s).n_max;
+        // No row of the block has a key (causal q_len > k_len, or k_len == 0): nothing to load.
+        if (n_block_max <= 0) {
+            scheduler_prefetch();
+            return;
+        }
+        // Pack: the scheduler's head index is the kv head.
+        int const bidh_kv = Pack ? bidh : params.qhead_per_khead_divmod.divide(bidh);
+        Element* const smem_k = shared_storage.tensors.mainloop.smem_k.data();
+        Element* const smem_v = shared_storage.tensors.mainloop.smem_v.data();
+        static_assert(cute::cosize_v<SmemLayoutK> == kStages * kBlockN * kHeadDim);
+        static_assert(cute::cosize_v<SmemLayoutVt> == kStages * kBlockN * kHeadDimV);
+
+        // One tile = kDChunks boxes [kBlockN keys][64 d] (SmemLayoutK / SmemLayoutVt: chunk c of stage st at element
+        // offset st * kBlockN * kHeadDim + c * kBlockN * 64).
+        auto issue = [&] (cute::TmaDescriptor const& desc, uint64_t* mbar, Element* dst, hetero_attn::KvCoord const& c) {
+            #pragma unroll
+            for (int kh = 0; kh < kDChunks; ++kh) {
+                SM90_TMA_LOAD_4D::copy(&desc, mbar, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_LAST),
+                                       dst + kh * kBlockN * 64, kh * 64, bidh_kv, c.key, c.blk);
+            }
+        };
+        hetero_attn::KvCoord coord_prev{0, 0};  // tile n_block_prev (its V follows its K by one step)
+        auto load_K = [&] (int const n_block, auto const& smem_pipe_write) {
+            pipeline_k.producer_acquire(smem_pipe_write);
+            coord_prev = hetero_attn::kv_coord(params.varlen.d, s, bidb, n_block * kBlockN);
+            issue(params.varlen.tma_k, reinterpret_cast<uint64_t*>(pipeline_k.producer_get_barrier(smem_pipe_write)),
+                  smem_k + smem_pipe_write.index() * (kBlockN * kHeadDim), coord_prev);
+        };
+        auto load_V = [&] (hetero_attn::KvCoord const& c, auto const& smem_pipe_write) {
+            pipeline_v.producer_acquire(smem_pipe_write);
+            issue(params.varlen.tma_v, reinterpret_cast<uint64_t*>(pipeline_v.producer_get_barrier(smem_pipe_write)),
+                  smem_v + smem_pipe_write.index() * (kBlockN * kHeadDimV), c);
+        };
+
+        // RECIPE §2.2: ascending tile order.
+        int n_block = 0;
+        bool should_load_KV = cute::elect_one_sync();
+
+        if (should_load_KV) { load_K(n_block, smem_pipe_write); }
+
+        // Wait for the MMA warpgroups to signal that smem_q is ready
+        cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
+
+        if (cute::elect_one_sync()) {
+            shared_storage.pipelines.barrier_Q.arrive_and_expect_tx(TmaTransactionBytesQ);
+            // kDChunks 64-column chunks (SmemLayoutQ: chunk kh at element offset kh * kBlockM * 64); packed row
+            // r = (token r / G, head r % G), G = 1 when unpacked.
+            int const t0 = s.q0 + m_block * (kBlockM >> params.pack_log2g);
+            auto* mbar = reinterpret_cast<uint64_t*>(&shared_storage.pipelines.barrier_Q);
+            #pragma unroll
+            for (int kh = 0; kh < kDChunks; ++kh) {
+                SM90_TMA_LOAD_5D::copy(&params.tma_q_pack, mbar, static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_FIRST),
+                                       shared_storage.tensors.mainloop.smem_q.data() + kh * kBlockM * 64,
+                                       kh * 64, 0, t0, bidh, 0);
+            }
+        }
+
+        // Wait for the MMA WGs to signal that smem_v are ready and V can be copied from gmem
+        shared_storage.pipelines.barrier_O.wait((work_idx + 1) % 2);
+
+        ++n_block;
+        #pragma unroll 2
+        for (; n_block < n_block_max; ++n_block) {
+            PipelineState smem_pipe_write_v = smem_pipe_write; // copy the state, write_v is always 1 step behind
+            ++smem_pipe_write;
+            if (should_load_KV) {
+                hetero_attn::KvCoord const c_v = coord_prev;
+                load_K(n_block, smem_pipe_write);
+                load_V(c_v, smem_pipe_write_v);
+            }
+        }
+        scheduler_prefetch();
+        if (should_load_KV) { load_V(coord_prev, smem_pipe_write); }
+        ++smem_pipe_write;
+        // At the end, all threads have the correct smem_pipe_write.
+        ++work_idx;
     }
 
     template <typename SharedStorage>
@@ -476,15 +669,18 @@ struct CollectiveMainloopHeteroSm90 {
         static_assert(is_rmem<FrgTensorO>::value, "O tensor must be rmem resident.");
 
         int const m_block = get<0>(block_coord);
-        hetero_sm90::TileRange const range = tile_range(params, m_block);
+        // Varlen: the sequence's own lengths (device memory); everything below is the dense program on them.
+        hetero_attn::SeqInfo vseq{};
+        if constexpr (Varlen) { vseq = seq(params, get<2>(block_coord)); }
+        hetero_sm90::TileRange const range = Varlen ? tile_range_seq(params, m_block, vseq) : tile_range(params, m_block);
         int const n_block_max = range.n_max;
         // It's possible to have n_block_max <= 0. We don't want to load Q or change any barrier
-        if constexpr (Is_causal) {
+        if constexpr (Is_causal || Varlen) {
             if (n_block_max <= 0) { return false; }
         }
         int const n_mask = range.n_mask;
-        int const seqlen_q = get<0>(params.shape_Q);
-        int const seqlen_k = get<0>(params.shape_K);
+        int const seqlen_q = Varlen ? vseq.q_len : get<0>(params.shape_Q);
+        int const seqlen_k = Varlen ? vseq.k_len : get<0>(params.shape_K);
 
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});

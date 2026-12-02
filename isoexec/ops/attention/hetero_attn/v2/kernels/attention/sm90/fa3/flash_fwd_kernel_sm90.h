@@ -49,7 +49,7 @@ public:
     static_assert(ArchTag::kMinComputeCapability >= 90);
 
     using TileScheduler = TileScheduler_;
-    using TileSchedulerArguments = typename flash::TileSchedulerArguments;
+    using TileSchedulerArguments = typename TileScheduler::Arguments;
     using TileSchedulerParams = typename TileScheduler::Params;
 
     static constexpr uint32_t NumLoadWarpGroups = 1;
@@ -157,7 +157,9 @@ public:
 
         if (warp_idx == 0 && lane_predicate) {
             shared_storage.pipelines.barrier_Q.init(1 /*numThreads*/);
-            shared_storage.pipelines.barrier_O.init(size(ClusterShape{}) * 1 /*numThreads*/);
+            // Varlen: O leaves by per-thread stores, every consumer thread arrives (FA3's !Use_TMA_O protocol).
+            shared_storage.pipelines.barrier_O.init(CollectiveEpilogue::Varlen ? NumMmaWarpGroups * cutlass::NumThreadsPerWarpGroup
+                                                                               : size(ClusterShape{}) * 1 /*numThreads*/);
         }
 
         // We're counting on pipeline_k to call cutlass::arch::fence_barrier_init();

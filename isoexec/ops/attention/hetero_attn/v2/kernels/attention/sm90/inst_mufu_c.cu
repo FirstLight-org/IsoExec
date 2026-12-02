@@ -1,3 +1,3 @@
-// hetero_attn_v1 sm_90a instantiation: variant mufu, causal=true, cluster M=1
+// sm_90a instantiation of the variable-length kernel (IsoExec v2 tree): variant mufu, causal.
 #include "hetero_sm90_launch.cuh"
-HETERO_SM90_INSTANTIATE(0, true, 1, false)
+HETERO_SM90_INSTANTIATE_VARLEN(0, true, false, false)

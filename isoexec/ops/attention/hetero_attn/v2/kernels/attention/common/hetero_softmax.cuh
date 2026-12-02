@@ -242,6 +242,52 @@ __device__ __forceinline__ float quad_softmax_tile(float (&v)[32], RowState& st,
   return ts.alpha;
 }
 
+// ---------------------------------------------------------------------------- quad layout, any tile width
+// IsoExec addition (recipe v2): the same three functions for a key tile of T = 8 NJ columns (NJ = 16 is the
+// 128-key tile of head dim 128 and performs exactly the operations of the functions above, in the same order;
+// NJ = 8 is the 64-key tile of head dim 256). Lane q holds v[2j+e] = column 8j + 2q + e, j = 0..NJ-1.
+
+/** §2.3 step 2 (tile part) for a tile of 8 NJ columns. */
+template <int NJ>
+__device__ __forceinline__ float quad_row_max_n(const float (&v)[2 * NJ]) {
+  float m = v[0];
+#pragma unroll
+  for (int i = 1; i < 2 * NJ; ++i) m = max_f32(m, v[i]);
+  m = max_f32(m, __shfl_xor_sync(0xffffffffu, m, 1));
+  m = max_f32(m, __shfl_xor_sync(0xffffffffu, m, 2));
+  return m;
+}
+
+/** §2.3 step 7 for a tile of 8 NJ columns: stream k = column mod 8, left to right over its NJ terms, sum_tree8. */
+template <int NJ>
+__device__ __forceinline__ float quad_row_sum_n(const float (&p)[2 * NJ]) {
+  float s0 = p[0], s1 = p[1];
+#pragma unroll
+  for (int j = 1; j < NJ; ++j) { s0 = add_ftz(s0, p[2 * j]); s1 = add_ftz(s1, p[2 * j + 1]); }
+  float u = add_ftz(s0, s1);
+  u = add_ftz(u, __shfl_xor_sync(0xffffffffu, u, 1));
+  u = add_ftz(u, __shfl_xor_sync(0xffffffffu, u, 2));
+  return u;
+}
+
+/** §2.3 steps 2-7 for one row of a tile of 8 NJ columns in the quad layout (see quad_softmax_tile). */
+template <int V, int NJ>
+__device__ __forceinline__ float quad_softmax_tile_n(float (&v)[2 * NJ], RowState& st, float scale_log2,
+                                                     uint32_t (&P)[NJ]) {
+  const TileStep ts = lazy_step(st, quad_row_max_n<NJ>(v), scale_log2);
+#pragma unroll
+  for (int j = 0; j < NJ; ++j) {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const float x = affine(v[2 * j + e], scale_log2, ts.bias);
+      v[2 * j + e] = exp_col<V>(8 * j, x);  // column 8j+2q+e has (c>>3) == j
+    }
+    P[j] = pack_bf16x2(v[2 * j], v[2 * j + 1]);
+  }
+  update_L(st, ts.alpha, quad_row_sum_n<NJ>(v));
+  return ts.alpha;
+}
+
 // ============================================================================ row per thread
 // v[c] = column c (0..127) of the row, all in one thread.
 

@@ -38,3 +38,42 @@ cudaError_t run_hetero_attn_sm90(const HeteroAttnSm90Params& p, cudaStream_t str
 // Shared-memory bytes / threads per CTA of an instantiation (for diagnostics).
 template <int Variant, bool Causal, int ClusterM, bool Seg = false, bool Pack = false>
 int hetero_attn_sm90_smem_bytes();
+
+// ------------------------------------------------------------------------------------------------- varlen
+// Variable-length entry (IsoExec; attention/common/hetero_varlen.cuh). Sequence lengths, the packed query
+// offsets and the block table are DEVICE memory the kernel reads; the host passes only shapes and bounds.
+#define HETERO_SM90_VARLEN_HEAD_DIM 128
+#define HETERO_SM90_VARLEN_KEY_TILE 128  // numerical key tile of this head dim; `page` must be a multiple of it
+
+struct HeteroAttnSm90VarlenParams {
+  const void* q;  // [T, Hq, D] bf16 token-packed, unit stride in the head dim
+  const void* k;  // paged [blocks, page, Hkv, D] | packed [Tk, Hkv, D] bf16 (any 16-byte-multiple strides)
+  const void* v;
+  void* o;        // [T, Hq, D] bf16
+  float* lse;     // [T, Hq] fp32, contiguous
+  int tq, hq, hkv;
+  int kv_keys;    // paged: page; packed: Tk
+  int kv_blocks;  // paged: blocks; packed: 1
+  // element strides
+  int64_t q_row, q_head, o_row, o_head;
+  int64_t k_key, k_head, k_blk, v_key, v_head, v_blk;
+  const int* cu_q;   // [nseq + 1]
+  const int* seq_k;  // paged: [nseq] keys per sequence; packed: [nseq + 1] cumulative key offsets
+  const int* table;  // paged: block table (row b at table + b * table_stride); packed: nullptr
+  int table_stride, page, nseq;
+  int max_seqlen_k;  // host bound: every k_len <= max_seqlen_k (larger lengths are clamped on the device)
+  float scale_log2;
+  int num_sm, device;
+  int* tile_count_semaphore;  // one zeroed int32 (both masks)
+  int seg_tiles, seg_nslots;  // Seg only: SEG / KEY_TILE; SegFold::nslots(ceil(max_seqlen_k / SEG))
+  void* seg_ws;               // Seg only: >= num_sm * seg_nslots * SegFold::kNodeF4 float4
+  int pack_log2g;             // Pack only
+};
+
+// Variant 0 = mufu (A), 1 = emu25 (B); Causal; Seg (segment reset + in-CTA fold; also correct for sequences of one
+// segment); Pack (PackGQA tiles; Hq / Hkv = 2^pack_log2g <= 128). Any Hq % Hkv == 0 ratio when Pack = false.
+template <int Variant, bool Causal, bool Seg, bool Pack>
+cudaError_t run_hetero_attn_sm90_varlen(const HeteroAttnSm90VarlenParams& p, cudaStream_t stream);
+
+template <int Variant, bool Causal, bool Seg, bool Pack>
+int hetero_attn_sm90_varlen_smem_bytes();

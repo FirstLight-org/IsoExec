@@ -34,10 +34,11 @@
   },
   {
    "file": "attention/common/hetero_softmax.cuh",
-   "sha256": "6ac327a24052eb6a270812427eb48494c87b09dc0bb5b995a77e88945cf294df",
+   "sha256": "38fc8992493fa63a2ff04d5d98c281bca63735597c50427434c8be5712a55c95",
    "upstream_path": "kernels/attention/common/hetero_softmax.cuh",
    "upstream_sha256": "6ac327a24052eb6a270812427eb48494c87b09dc0bb5b995a77e88945cf294df",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: additive quad_row_max_n / quad_row_sum_n / quad_softmax_tile_n (the quad-layout softmax for a tile of 8 NJ columns; NJ = 16 performs the existing functions' operations). Existing functions untouched."
   },
   {
    "file": "attention/common/hetero_varlen.cuh",
@@ -47,17 +48,19 @@
   },
   {
    "file": "attention/decode/ext.cu",
-   "sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
+   "sha256": "ff2c0fcbb56808cbb0a35659368267481bdfb6fc5934f8381409e3f304b9916a",
    "upstream_path": "kernels/attention/decode/ext.cu",
    "upstream_sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: variable-length entry point hetero_attn_fwd_varlen (work item = sequence x kv head x segment, K/V tiles by TMA straight from the paged or packed cache, lengths read on the device, CUDA-graph capturable) and head dim 256 (key tile 64). Dense entries kept as wrappers."
   },
   {
    "file": "attention/reference/ext.cu",
-   "sha256": "da7bcd218bb49d92b4d1d56cc8a701b9964470e8bf07bbe26c89e65d464a2f79",
+   "sha256": "f780f674a8248db45b3bed4f532bb6b869467e4960d3c5379c99e516285aaebc",
    "upstream_path": "kernels/attention/reference/ext.cu",
    "upstream_sha256": "da7bcd218bb49d92b4d1d56cc8a701b9964470e8bf07bbe26c89e65d464a2f79",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: adds the variable-length entry point hetero_attn_fwd_varlen (packed / paged K,V, per-sequence lengths read on the device), templated on (head dim, key tile) = (128, 128) | (256, 64) for recipe v2. The dense entries are unchanged."
   },
   {
    "file": "attention/sm100/AUTHORS.FA4",
@@ -96,10 +99,11 @@
   },
   {
    "file": "attention/sm90/ext.cu",
-   "sha256": "5c5aca2ff8813e8da0bd2fed5529ebc343fceab3fb2c87f32a628879e770f09b",
+   "sha256": "7b59110d2c2bbd395d4c15428e16de8cfed092879d440cd767bbfb1c27807ee8",
    "upstream_path": "kernels/attention/sm90/ext.cu",
    "upstream_sha256": "5c5aca2ff8813e8da0bd2fed5529ebc343fceab3fb2c87f32a628879e770f09b",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: the v2 sm90 extension exposes the variable-length entry point hetero_attn_fwd_varlen only (token-packed Q/O, paged or packed K/V, lengths and block table read on the device, CUDA-graph capturable) plus set_pack / varlen_pack / varlen_smem_bytes; upstream's dense entries (and the 2-CTA cluster units inst_*_cl2*.cu, deleted from this tree) stay in the vendored tree, which is the comparator."
   },
   {
    "file": "attention/sm90/fa3/LICENSE",
@@ -110,24 +114,27 @@
   },
   {
    "file": "attention/sm90/fa3/epilogue_fwd.hpp",
-   "sha256": "40fdf60db3bca7c1a56c39d4557b5984fd96dcb290e35435b4a5823aa7c60cc6",
+   "sha256": "224f51c91a9a322f49afc5cc4d6294987013368b5b328bb6ab6792d3a56bf423",
    "upstream_path": "kernels/attention/sm90/fa3/epilogue_fwd.hpp",
    "upstream_sha256": "40fdf60db3bca7c1a56c39d4557b5984fd96dcb290e35435b4a5823aa7c60cc6",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: Varlen instantiations store O without TMA (smem -> registers -> per-row global stores clipped to the sequence, FA3's varlen store) and LSE as [T, Hq]; store_zero clipped likewise. Dense stores unchanged."
   },
   {
    "file": "attention/sm90/fa3/flash_fwd_kernel_sm90.h",
-   "sha256": "fdfdee54ca7d3ebc57653c0df5d9dfad3d00aaed8b1f7d8fc696e50fe6cc9972",
+   "sha256": "935648595ea0ac9259aa292a305a2bb44aa7155799010336d0a6f36e3d00aba7",
    "upstream_path": "kernels/attention/sm90/fa3/flash_fwd_kernel_sm90.h",
    "upstream_sha256": "fdfdee54ca7d3ebc57653c0df5d9dfad3d00aaed8b1f7d8fc696e50fe6cc9972",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: scheduler argument type taken from the scheduler; barrier_O arrival count = all consumer threads for Varlen (non-TMA O store). Dense kernel unchanged."
   },
   {
    "file": "attention/sm90/fa3/mainloop_fwd_sm90.hpp",
-   "sha256": "c518f05b456628ac44c6934a2cb06c6a3de5595c62c82f3ad3c23961e631d8d9",
+   "sha256": "52a97dd5425741ac5cb61d09c942feaff41006bcb6a5087d64a85102eb1765ea",
    "upstream_path": "kernels/attention/sm90/fa3/mainloop_fwd_sm90.hpp",
    "upstream_sha256": "c518f05b456628ac44c6934a2cb06c6a3de5595c62c82f3ad3c23961e631d8d9",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: Varlen instantiations (ownership only): per-sequence (q_len, k_len) read on the device for mask / tile range / SegFold, Q by raw 5-D TMA from the token-packed tensor, K/V by raw 4-D TMA boxes from the paged or packed cache (load_varlen). The numerical program (mma) is shared and its dense instantiations are unchanged."
   },
   {
    "file": "attention/sm90/fa3/named_barrier.hpp",
@@ -145,10 +152,11 @@
   },
   {
    "file": "attention/sm90/fa3/tile_scheduler.hpp",
-   "sha256": "5309ec791f4fa14b13313e8c30cd6435067fefb034ea51966049e66c0e86b9fa",
+   "sha256": "5a1480e63c64fd0eefc30d8abecba6ec823fd6c6b140ea6ba629a3c793325098",
    "upstream_path": "kernels/attention/sm90/fa3/tile_scheduler.hpp",
    "upstream_sha256": "5309ec791f4fa14b13313e8c30cd6435067fefb034ea51966049e66c0e86b9fa",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: adds VarlenPersistentTileScheduler (derived from FA3's VarlenDynamicPersistentTileScheduler: device-side tile list over cu_seqlens_q, no empty tiles, no host planning) and an Arguments alias per scheduler. Existing schedulers unchanged."
   },
   {
    "file": "attention/sm90/fa3/utils.h",
@@ -159,17 +167,19 @@
   },
   {
    "file": "attention/sm90/hetero_sm90_api.h",
-   "sha256": "24afdba0250315b5ed6c0303eb028afff4c64246934a2bf9e823a17889092c2a",
+   "sha256": "65b02118b4629999d25c78f40ff9aebf4784d5f6a79ae258017f9f014c8417a1",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_api.h",
    "upstream_sha256": "24afdba0250315b5ed6c0303eb028afff4c64246934a2bf9e823a17889092c2a",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: adds HeteroAttnSm90VarlenParams and run_hetero_attn_sm90_varlen (host interface of the variable-length instantiations). Dense interface unchanged."
   },
   {
    "file": "attention/sm90/hetero_sm90_launch.cuh",
-   "sha256": "db5ac06e56c1eaa6751fcea8a7f8720f93977daae9fd0621c9b98d87d325f3cb",
+   "sha256": "9b295eff11dcddd58eae5f3c70a710fcf28660114c55c50ac2cd90a7e6afc58c",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_launch.cuh",
    "upstream_sha256": "db5ac06e56c1eaa6751fcea8a7f8720f93977daae9fd0621c9b98d87d325f3cb",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: KernelTraits gains a Varlen flag (varlen mainloop / epilogue / scheduler); adds run_hetero_attn_sm90_varlen and HETERO_SM90_INSTANTIATE_VARLEN. Dense launcher kept (not instantiated in this tree)."
   },
   {
    "file": "attention/sm90/hetero_sm90_segfold.cuh",
@@ -194,143 +204,131 @@
   },
   {
    "file": "attention/sm90/inst_emu25_c.cu",
-   "sha256": "59ba2880fdfce6b44330528f59b1299537c2e98c79f68da7618c11a14792d826",
+   "sha256": "3229855bc3803830c0fb7e0519156ea986ced3e4c6dd1358a22c1fee34b4d4f1",
    "upstream_path": "kernels/attention/sm90/inst_emu25_c.cu",
    "upstream_sha256": "59ba2880fdfce6b44330528f59b1299537c2e98c79f68da7618c11a14792d826",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_emu25_c_pk.cu",
-   "sha256": "c2013e0224ba2a070c73b98c59f7d6787bf662f0849415be7d6260ff1cb1659e",
+   "sha256": "490f5ea06d5c731f0e8e9878ecaea6a513b71dc474e4e5fc832e1f452617ec99",
    "upstream_path": "kernels/attention/sm90/inst_emu25_c_pk.cu",
    "upstream_sha256": "c2013e0224ba2a070c73b98c59f7d6787bf662f0849415be7d6260ff1cb1659e",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_emu25_c_seg.cu",
-   "sha256": "53c5ce008e546d57bf1aad1037b80852229752bc0ab1611e65393646b9c6d55c",
+   "sha256": "f660ad26b2e68139f0f03ef71554e22dba33fb010c3daeb519ad9ee611ef6aa3",
    "upstream_path": "kernels/attention/sm90/inst_emu25_c_seg.cu",
    "upstream_sha256": "53c5ce008e546d57bf1aad1037b80852229752bc0ab1611e65393646b9c6d55c",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_emu25_c_seg_pk.cu",
-   "sha256": "5b5cefe79085ac338ba188de570c1fa5599a4a06297894629f499d1761575fd1",
+   "sha256": "81c881f38fdc8fa15908d5b2a55dae48019dc7be4991e637c8aa805a26fca7c8",
    "upstream_path": "kernels/attention/sm90/inst_emu25_c_seg_pk.cu",
    "upstream_sha256": "5b5cefe79085ac338ba188de570c1fa5599a4a06297894629f499d1761575fd1",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_emu25_nc.cu",
-   "sha256": "eb0ebb076c0c0152ff4cc7a4e0b26fbee415a6ee6350dfdcc08cf30543056508",
+   "sha256": "00f5d07d17e6a29cdc1d750717ef7ba9ff2c75dae5f3f18afe207decb38245b6",
    "upstream_path": "kernels/attention/sm90/inst_emu25_nc.cu",
    "upstream_sha256": "eb0ebb076c0c0152ff4cc7a4e0b26fbee415a6ee6350dfdcc08cf30543056508",
-   "status": "unmodified"
-  },
-  {
-   "file": "attention/sm90/inst_emu25_nc_cl2.cu",
-   "sha256": "0862f43c043547a8e2778aeb141576e638099e785281a0b78e6a412dc645a129",
-   "upstream_path": "kernels/attention/sm90/inst_emu25_nc_cl2.cu",
-   "upstream_sha256": "0862f43c043547a8e2778aeb141576e638099e785281a0b78e6a412dc645a129",
-   "status": "unmodified"
-  },
-  {
-   "file": "attention/sm90/inst_emu25_nc_cl2_seg.cu",
-   "sha256": "9d765b99092dcd7d9f9a810c7890c5dad2162665c06400d30e614a3ffa032aa5",
-   "upstream_path": "kernels/attention/sm90/inst_emu25_nc_cl2_seg.cu",
-   "upstream_sha256": "9d765b99092dcd7d9f9a810c7890c5dad2162665c06400d30e614a3ffa032aa5",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_emu25_nc_pk.cu",
-   "sha256": "a8838857d174a801c6dbff47ad0032fabfdd746372c4f743b5ee83804501c0f3",
+   "sha256": "fa1474e872bdb5ed7d257413b4901783bd56befa1ea31bde78a571a38c0a7a3e",
    "upstream_path": "kernels/attention/sm90/inst_emu25_nc_pk.cu",
    "upstream_sha256": "a8838857d174a801c6dbff47ad0032fabfdd746372c4f743b5ee83804501c0f3",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_emu25_nc_seg.cu",
-   "sha256": "9e7e2dd00784f577a1370d591c59b00250d3ad11cdda100d194dec57969518ff",
+   "sha256": "8e21ec036b7afc2deabd0276cd633957f252785bdbea2b8d6a865f798c1adae1",
    "upstream_path": "kernels/attention/sm90/inst_emu25_nc_seg.cu",
    "upstream_sha256": "9e7e2dd00784f577a1370d591c59b00250d3ad11cdda100d194dec57969518ff",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_emu25_nc_seg_pk.cu",
-   "sha256": "4bef5c046bc445fb9e25db1c27ac12c44116b73bb5ff290b5f1094b0e3e4773f",
+   "sha256": "666ca7f33f8be609de6ef1f421d86d06151f9628a3895e1be8199db6cfb78d40",
    "upstream_path": "kernels/attention/sm90/inst_emu25_nc_seg_pk.cu",
    "upstream_sha256": "4bef5c046bc445fb9e25db1c27ac12c44116b73bb5ff290b5f1094b0e3e4773f",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_c.cu",
-   "sha256": "2cd6b7ebb143aa13e2831f08ebb730f29140f133346b0bde6eadfabf47636284",
+   "sha256": "139c1ac107ee7b7eabca959f66a02862aad33f8a4711ce762a426bcd6e447c92",
    "upstream_path": "kernels/attention/sm90/inst_mufu_c.cu",
    "upstream_sha256": "2cd6b7ebb143aa13e2831f08ebb730f29140f133346b0bde6eadfabf47636284",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_c_pk.cu",
-   "sha256": "d2887ca3bb3eeff703fc268b41bfab5926541947db29bddeb24e28ae637eed42",
+   "sha256": "ad4b9ea55b4a07673d412ed9d74d28f203bb27845478d665f0851a1795cc1b8d",
    "upstream_path": "kernels/attention/sm90/inst_mufu_c_pk.cu",
    "upstream_sha256": "d2887ca3bb3eeff703fc268b41bfab5926541947db29bddeb24e28ae637eed42",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_c_seg.cu",
-   "sha256": "c48ce1dbc5e3495643db39a3e16db56e00deff3dcc5063db5594fa8a31e4bea0",
+   "sha256": "a248c6782432ce6f985054f3d39a12560d4a4e58c7692c210d419077b2457677",
    "upstream_path": "kernels/attention/sm90/inst_mufu_c_seg.cu",
    "upstream_sha256": "c48ce1dbc5e3495643db39a3e16db56e00deff3dcc5063db5594fa8a31e4bea0",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_c_seg_pk.cu",
-   "sha256": "e1a3c9d4ff28676052e3cd57ec3152ed9fe1724f48c917c4053f48d269134292",
+   "sha256": "3f6561555a933d88cc2f68d41ac9c916ada89350926e16dcb7713bec8d2f05b6",
    "upstream_path": "kernels/attention/sm90/inst_mufu_c_seg_pk.cu",
    "upstream_sha256": "e1a3c9d4ff28676052e3cd57ec3152ed9fe1724f48c917c4053f48d269134292",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_nc.cu",
-   "sha256": "0d27c44e7e358846d3745c2d953246caa06cb13a389f42ead2b5e693b93aef97",
+   "sha256": "a084be55cee4dba075b389d271501d7572e346db361ed72e2bcfd57ddefa98b3",
    "upstream_path": "kernels/attention/sm90/inst_mufu_nc.cu",
    "upstream_sha256": "0d27c44e7e358846d3745c2d953246caa06cb13a389f42ead2b5e693b93aef97",
-   "status": "unmodified"
-  },
-  {
-   "file": "attention/sm90/inst_mufu_nc_cl2.cu",
-   "sha256": "c0e3f8ac839f56a9b4feb36b5cc97c4837ff24c57c2c1744aea394ee104126ad",
-   "upstream_path": "kernels/attention/sm90/inst_mufu_nc_cl2.cu",
-   "upstream_sha256": "c0e3f8ac839f56a9b4feb36b5cc97c4837ff24c57c2c1744aea394ee104126ad",
-   "status": "unmodified"
-  },
-  {
-   "file": "attention/sm90/inst_mufu_nc_cl2_seg.cu",
-   "sha256": "4ae93d46b69752ce91f15fde90a509a0ffb3c1d9a9e57edae5069fdd8dd7bab3",
-   "upstream_path": "kernels/attention/sm90/inst_mufu_nc_cl2_seg.cu",
-   "upstream_sha256": "4ae93d46b69752ce91f15fde90a509a0ffb3c1d9a9e57edae5069fdd8dd7bab3",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_nc_pk.cu",
-   "sha256": "c7e535932ebc2bfb4e96275b3994de9d12b3e17fa225c0f88a16e8ad7e799c0f",
+   "sha256": "62cb816d48add4411ae20d9596a9eb0a63e17dbe862bfe0f7ac3f48492e92bf3",
    "upstream_path": "kernels/attention/sm90/inst_mufu_nc_pk.cu",
    "upstream_sha256": "c7e535932ebc2bfb4e96275b3994de9d12b3e17fa225c0f88a16e8ad7e799c0f",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_nc_seg.cu",
-   "sha256": "db962ab6cb76b5cb97278a0452b5f0eba445a4e713eab6b8b355ea0d004bcca1",
+   "sha256": "0fc6da34e2d276bde119153611d8ba1a87a80367ad74029e74fc4a6940ca4bf9",
    "upstream_path": "kernels/attention/sm90/inst_mufu_nc_seg.cu",
    "upstream_sha256": "db962ab6cb76b5cb97278a0452b5f0eba445a4e713eab6b8b355ea0d004bcca1",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
    "file": "attention/sm90/inst_mufu_nc_seg_pk.cu",
-   "sha256": "2b9c68797d43bb62c514d8590076b5e010168dad131c07e82aa1de47f07bc2ea",
+   "sha256": "19ebb70ac16a4b94f2f0ceae7658a6d5f4f92e4bc60368bc606ddab421035e4c",
    "upstream_path": "kernels/attention/sm90/inst_mufu_nc_seg_pk.cu",
    "upstream_sha256": "2b9c68797d43bb62c514d8590076b5e010168dad131c07e82aa1de47f07bc2ea",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   }
  ]
 }

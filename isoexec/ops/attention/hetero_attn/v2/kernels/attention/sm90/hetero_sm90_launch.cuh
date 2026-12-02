@@ -17,19 +17,23 @@ namespace hetero_sm90 {
 
 using namespace cute;
 
-template <int Variant, bool Causal, int ClusterM, bool Seg, bool Pack = false>
+template <int Variant, bool Causal, int ClusterM, bool Seg, bool Pack = false, bool Varlen = false>
 struct KernelTraits {
   static constexpr int kStages = 2;    // FA3 sm90 value
   static constexpr int kBlockM = 128;  // 2 consumer warpgroups x 64 rows (FA3 hdim128 value)
   using ClusterShape = Shape<Int<ClusterM>, _1, _1>;
   using Mainloop = flash::CollectiveMainloopHeteroSm90<kStages, ClusterShape, kBlockM, Causal, Variant,
-                                                      /*SkipUnitRescale=*/true, Seg, Pack>;
+                                                      /*SkipUnitRescale=*/true, Seg, Pack, Varlen>;
+  // Varlen stores O without TMA: no O descriptor.
   using Epilogue = flash::CollectiveEpilogueHeteroSm90<typename Mainloop::TileShape_MNK_PV, ClusterShape,
                                                        cutlass::bfloat16_t, Mainloop::NumMmaThreads, Pack,
-                                                       typename Mainloop::PackDesc>;
+                                                       std::conditional_t<Varlen, int, typename Mainloop::PackDesc>, Varlen>;
   // FA3: static persistent for non-causal, dynamic (LPT + L2 swizzle) persistent for causal.
-  using Scheduler = std::conditional_t<!Causal, flash::StaticPersistentTileScheduler,
-      flash::DynamicPersistentTileScheduler<Mainloop::NumMmaThreads, Mainloop::NumProducerThreads>>;
+  // Varlen: the device-side tile list (longest block first when causal) for both masks.
+  using Scheduler = std::conditional_t<Varlen,
+      flash::VarlenPersistentTileScheduler<Mainloop::NumMmaThreads, Mainloop::NumProducerThreads, Causal>,
+      std::conditional_t<!Causal, flash::StaticPersistentTileScheduler,
+          flash::DynamicPersistentTileScheduler<Mainloop::NumMmaThreads, Mainloop::NumProducerThreads>>>;
   using Kernel = flash::enable_sm90<flash::FlashAttnFwdHeteroSm90<Mainloop, Epilogue, Scheduler>>;
 };
 
@@ -120,3 +124,73 @@ cudaError_t run_hetero_attn_sm90(const HeteroAttnSm90Params& p, cudaStream_t str
 #define HETERO_SM90_INSTANTIATE_PACK(V, C, SEG)                                                         \
   template cudaError_t run_hetero_attn_sm90<V, C, 1, SEG, true>(const HeteroAttnSm90Params&, cudaStream_t); \
   template int hetero_attn_sm90_smem_bytes<V, C, 1, SEG, true>();
+
+// ------------------------------------------------------------------------------------------------- varlen
+template <int Variant, bool Causal, bool Seg, bool Pack>
+int hetero_attn_sm90_varlen_smem_bytes() {
+  return hetero_sm90::KernelTraits<Variant, Causal, 1, Seg, Pack, true>::Kernel::SharedStorageSize;
+}
+
+template <int Variant, bool Causal, bool Seg, bool Pack>
+cudaError_t run_hetero_attn_sm90_varlen(const HeteroAttnSm90VarlenParams& p, cudaStream_t stream) {
+  using namespace cute;
+  using T = hetero_sm90::KernelTraits<Variant, Causal, 1, Seg, Pack, true>;
+  using Mainloop = typename T::Mainloop;
+  using Epilogue = typename T::Epilogue;
+  using AttnKernel = typename T::Kernel;
+  using Element = cutlass::bfloat16_t;
+  static_assert(Mainloop::kHeadDim == HETERO_SM90_VARLEN_HEAD_DIM && Mainloop::kBlockN == HETERO_SM90_VARLEN_KEY_TILE);
+
+  int const log2g = Pack ? p.pack_log2g : 0;
+  if constexpr (Pack) {  // G = Hq / Hkv = 2^log2g must divide kBlockM
+    if (log2g < 0 || (1 << log2g) > T::kBlockM || (p.hkv << log2g) != p.hq) return cudaErrorInvalidValue;
+  }
+  if (p.hkv <= 0 || p.hq % p.hkv != 0 || p.nseq <= 0 || p.cu_q == nullptr || p.seq_k == nullptr) return cudaErrorInvalidValue;
+  if (p.table != nullptr && (p.page <= 0 || p.page % Mainloop::kBlockN != 0)) return cudaErrorInvalidValue;
+  if constexpr (Seg) {
+    if (p.seg_tiles <= 0 || p.seg_nslots <= 0 || p.seg_ws == nullptr) return cudaErrorInvalidValue;
+  }
+  hetero_attn::VarlenDesc const vd{p.cu_q, p.seq_k, p.table, p.table_stride, p.page, p.nseq, Causal ? 1 : 0};
+  int const D = Mainloop::kHeadDim;
+  typename Mainloop::Arguments mainloop_args{
+      static_cast<Element const*>(p.q),
+      {p.tq, D, p.hq, 1},                                       // shape_Q: token-packed
+      {p.q_row, _1{}, p.q_head, int64_t(0)},                    // stride_Q
+      static_cast<Element const*>(p.k),
+      {p.kv_keys, D, p.hkv, p.kv_blocks},                       // shape_K: (keys per page | Tk, d, Hkv, blocks | 1)
+      {p.k_key, _1{}, p.k_head, p.k_blk},                       // stride_K
+      static_cast<Element const*>(p.v),
+      {p.v_key, _1{}, p.v_head, p.v_blk},                       // stride_V
+      p.scale_log2,
+      Seg ? p.seg_tiles : 0, Seg ? p.seg_nslots : 0, Seg ? static_cast<float4*>(p.seg_ws) : nullptr, log2g,
+      vd, p.max_seqlen_k};
+  typename Epilogue::Arguments epilogue_args{
+      static_cast<Element*>(p.o),
+      {p.tq, D, p.hq, 1},                                       // shape_O
+      {p.o_row, _1{}, p.o_head, int64_t(0)},                    // stride_O
+      p.lse,
+      {_1{}, int64_t(0), int64_t(0)},                           // stride_LSE unused: LSE is [T, Hq] contiguous
+      log2g, {}, vd};
+
+  // Pack: blocks of kBlockM packed rows = kBlockM / G tokens of one kv head
+  flash::VarlenSchedulerArguments scheduler_args{
+      Pack ? p.hkv : p.hq, p.nseq, Pack ? 1 : p.hq / p.hkv, Pack ? T::kBlockM >> log2g : T::kBlockM,
+      p.cu_q, p.tile_count_semaphore};
+  if (p.tile_count_semaphore == nullptr) return cudaErrorInvalidValue;
+
+  typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
+      mainloop_args, epilogue_args, {p.device, p.num_sm}, scheduler_args});
+
+  dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
+  dim3 block_dims = AttnKernel::get_block_shape();
+  int smem_size = AttnKernel::SharedStorageSize;
+  void const* kernel = (void const*)cutlass::device_kernel<AttnKernel>;
+  cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+  if (err != cudaSuccess) return err;
+  cutlass::device_kernel<AttnKernel><<<grid_dims, block_dims, smem_size, stream>>>(kernel_params);
+  return cudaGetLastError();
+}
+
+#define HETERO_SM90_INSTANTIATE_VARLEN(V, C, SEG, PACK)                                                        \
+  template cudaError_t run_hetero_attn_sm90_varlen<V, C, SEG, PACK>(const HeteroAttnSm90VarlenParams&, cudaStream_t); \
+  template int hetero_attn_sm90_varlen_smem_bytes<V, C, SEG, PACK>();
