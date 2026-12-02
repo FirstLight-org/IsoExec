@@ -37,7 +37,16 @@ fi
 if [[ $mode == native ]]; then extra+=(--native); fi
 # The IsoExec engines' routed-expert path for colocated TP = EP engines (the measured serving configuration).
 # run_glm53_flash_gsm8k.py forwards it to every Ray worker; native has no such setting.
-if [[ $mode == isoexec ]]; then export ISOEXEC_GLM53_EP_OVERLAP=replicated_direct; else unset ISOEXEC_GLM53_EP_OVERLAP; fi
+if [[ $mode == isoexec ]]; then
+  export ISOEXEC_GLM53_EP_OVERLAP=replicated_direct
+else
+  # Stock engines and trainer: no IsoExec setting reaches the Ray workers, and vLLM loads every general
+  # plugin except IsoExec's (its entry points import the isoexec package).
+  unset $(compgen -e | grep '^ISOEXEC_' || true)
+  VLLM_PLUGINS=$("$RUNTIME/venv/bin/python" -c 'from importlib.metadata import entry_points
+print(",".join(sorted({e.name for e in entry_points(group="vllm.general_plugins") if not e.value.startswith("isoexec")})))')
+  export VLLM_PLUGINS
+fi
 for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME; do
   if [[ ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
@@ -109,7 +118,7 @@ settings = dict(seed=42, steps=5, max_prompt_length=512, train_batch_size=int(sy
 manifest = dict(profile=profile, settings=settings, launcher_sha256=digest(root / "examples/skyrl/run_glm53_flash_slice_1x4.sh"),
                 model_index_sha256=sha256(index).hexdigest(), model_config_sha256=digest(model / "config.json"),
                 deployment=json.loads(deployment.read_bytes()),
-                engine_env={"ISOEXEC_GLM53_EP_OVERLAP": os.environ.get("ISOEXEC_GLM53_EP_OVERLAP")},
+                engine_env={k: os.environ.get(k) for k in ("ISOEXEC_GLM53_EP_OVERLAP", "VLLM_PLUGINS")},
                 data_sha256={name: digest(data / name) for name in ("train.parquet", "validation.parquet")})
 (run / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PYCHK
