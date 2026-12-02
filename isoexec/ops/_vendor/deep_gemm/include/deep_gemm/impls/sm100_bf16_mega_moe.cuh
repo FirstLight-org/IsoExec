@@ -529,11 +529,14 @@ sm100_bf16_mega_moe_impl(void* y,
             uint32_t iso_pulled = 0;
             if (block_prefix[kNumExpertsPerRank] <= kNumRingBlocks) {
                 // The whole pool fits the ring (decode): no slot is ever reused, so each warp allocates its rows'
-                // slots and copies the rows right away (one load of a row for all of its local experts)
-                for (uint32_t base = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp; base < num_rows;
-                     base += kNumGlobalWarps * kNumTokensPerWarp) {
+                // slots and copies the rows right away (one load of a row for all of its local experts). Rows go one
+                // per warp, SMs first, while there are warps for them (the copies spread over the device), else
+                // `kNumTokensPerWarp` per warp step
+                const uint32_t rows_per_step = num_rows <= kNumGlobalWarps ? 1u : kNumTokensPerWarp;
+                for (uint32_t base = (warp_idx * kNumSMs + sm_idx) * rows_per_step; base < num_rows;
+                     base += kNumGlobalWarps * rows_per_step) {
                     const uint32_t lane_row = base + lane_idx / kNumTopk, lane_slot = lane_idx % kNumTopk;
-                    const bool lane_valid = lane_idx < kNumTokensPerWarp * kNumTopk and lane_row < num_rows;
+                    const bool lane_valid = lane_idx / kNumTopk < rows_per_step and lane_idx < kNumTokensPerWarp * kNumTopk and lane_row < num_rows;
                     const uint32_t local = lane_valid ? local_expert(lane_row, lane_slot) : 0xffffffffu;
                     const bool is_local = local < kNumExpertsPerRank;
                     const uint32_t local_mask = __ballot_sync(0xffffffff, is_local);
@@ -542,7 +545,7 @@ sm100_bf16_mega_moe_impl(void* y,
                     // local slot's route weight
                     #pragma unroll
                     for (uint32_t r = 0; r < kNumTokensPerWarp; ++ r) {
-                        if (((local_mask >> (r * kNumTopk)) & kRowSlotMask) and base + r < num_rows) {
+                        if (((local_mask >> (r * kNumTopk)) & kRowSlotMask) and r < rows_per_step and base + r < num_rows) {
                             const auto row_ptr = reinterpret_cast<const uint8_t*>(replicated.x) +
                                                  static_cast<uint64_t>(base + r) * replicated.x_stride * sizeof(nv_bfloat16);
                             for (uint32_t offset = lane_idx * 128; offset < kHiddenBytes; offset += 32 * 128)
@@ -561,7 +564,7 @@ sm100_bf16_mega_moe_impl(void* y,
                     for (uint32_t r = 0; r < kNumTokensPerWarp; ++ r) {
                         const uint32_t src_row = base + r;
                         const uint32_t slot_mask = local_mask & (kRowSlotMask << (r * kNumTopk));
-                        if (src_row >= num_rows or slot_mask == 0)
+                        if (r >= rows_per_step or src_row >= num_rows or slot_mask == 0)
                             continue;
                         if (ISOEXEC_MEGA_TRACE and iso_pulled == 0 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(3);
                         iso_pulled += __popc(slot_mask);
