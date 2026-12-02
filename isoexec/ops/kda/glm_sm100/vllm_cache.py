@@ -6,7 +6,11 @@ from torch import nn
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend, GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionBackend,
+    GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from .engine import KdaStatePool
@@ -25,6 +29,7 @@ class ScheduledKdaMetadataBuilder(GDNAttentionMetadataBuilder):
     that stays at one address across steps, and its padded rows come from zeroed block-table rows, the null block.
     A decode lane reads its slot straight from that buffer, so a decode step copies no per-group slot vector into
     a graph buffer, and every group after the first only re-slices the shared metadata (vLLM's block-table reuse).
+    A step in which every request decodes one token gets the stock metadata without the stock host analysis.
     Prefill and mixed steps keep the stock metadata."""
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
@@ -33,13 +38,33 @@ class ScheduledKdaMetadataBuilder(GDNAttentionMetadataBuilder):
             self.supports_update_block_table = True
             self.mamba_aligned_state_indices = None
 
-    def _stage_decode(self, num_prefills, num_decodes, num_spec_decodes):
+    def _aligned_slots(self):
+        """The runner's aligned slot rows for this group ``[requests, 1]``, or None outside V2's align mode."""
         aligned = getattr(self, "mamba_aligned_state_indices", None)
-        if (aligned is not None and num_prefills == 0 and num_spec_decodes == 0
-                and self.vllm_config.cache_config.mamba_cache_mode == "align"
-                and aligned.dim() == 2 and aligned.shape[1] == 1):
+        if (aligned is None or self.vllm_config.cache_config.mamba_cache_mode != "align" or aligned.dim() != 2
+                or aligned.shape[1] != 1):
+            return None
+        return aligned
+
+    def _stage_decode(self, num_prefills, num_decodes, num_spec_decodes):
+        if self._aligned_slots() is not None and num_prefills == 0 and num_spec_decodes == 0:
             return False
         return super()._stage_decode(num_prefills, num_decodes, num_spec_decodes)
+
+    def build(self, common_prefix_len, common_attn_metadata, num_accepted_tokens=None,
+              num_decode_draft_tokens_cpu=None, fast_build=False):
+        m = common_attn_metadata
+        aligned = self._aligned_slots()
+        prefilling = m.is_prefilling
+        # Exactly the stock result of a step whose every request decodes one token (no first chunk among
+        # them, no speculative rows): all requests are decodes and their slots are the aligned rows.
+        if (aligned is not None and not self.use_spec_decode and m.max_query_len <= 1
+                and (prefilling is None or (not prefilling.is_cuda and not bool(prefilling.any())))):
+            return GDNAttentionMetadata(
+                num_prefills=0, num_prefill_tokens=0, num_decodes=m.num_reqs, num_decode_tokens=m.num_actual_tokens,
+                num_spec_decodes=0, num_spec_decode_tokens=0, num_actual_tokens=m.num_actual_tokens,
+                non_spec_query_start_loc=m.query_start_loc, non_spec_state_indices_tensor=aligned[: m.num_reqs, 0])
+        return super().build(common_prefix_len, m, num_accepted_tokens, num_decode_draft_tokens_cpu, fast_build)
 
 
 class ScheduledKdaBackend(GDNAttentionBackend):

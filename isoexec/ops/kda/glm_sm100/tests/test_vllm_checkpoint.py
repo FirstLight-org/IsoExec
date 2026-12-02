@@ -265,3 +265,52 @@ def test_released_layer_warm_cold_reset_and_refresh():
         warm_suffix_rows=len(warm), refreshed_rows=len(changed), full_reference="GLM trainer, gradient-enabled",
         raw_device_words_checked=out.numel()+warm.numel()+changed.numel(),
     )), flush=True)
+
+
+@pytest.mark.parametrize("padded,real", [(1, 1), (8, 5), (128, 128)])
+def test_decode_metadata_reads_the_aligned_slots_without_staging(padded, real, monkeypatch, tmp_path):
+    """A one-token-per-request step gets the stock GDN metadata, its slots a view of the runner's aligned rows."""
+    import dataclasses
+    import json
+    from pathlib import Path
+
+    import vllm.utils.torch_utils as vllm_torch
+    from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+    from vllm.v1.attention.backends.utils import CommonAttentionMetadata
+
+    from isoexec.ops.kda.glm_sm100.vllm_cache import ScheduledKdaMetadataBuilder
+
+    monkeypatch.setattr(vllm_torch, "PIN_MEMORY", False)
+    fixture = Path(__file__).parents[4] / "models/glm5_3_flash/tests/fixtures/slice_l4_config.json"
+    if not fixture.is_file():
+        pytest.skip("four-layer GLM config fixture unavailable")
+    raw = json.loads(fixture.read_text())
+    raw.pop("quantization_config", None)
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    model = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True, max_model_len=2048, dtype="bfloat16")
+    config = VllmConfig(model_config=model, cache_config=CacheConfig(block_size=64, mamba_cache_mode="align",
+                                                                   enable_prefix_caching=True, prefix_match_unit=64),
+                        scheduler_config=SchedulerConfig(max_num_seqs=128, max_num_batched_tokens=4096,
+                                                         max_model_len=2048, is_encoder_decoder=False))
+    config.cache_config.mamba_block_size = 3072
+    runtime, layer, _ = cache_setup(16, 3072)
+    spec = layer.get_kv_cache_spec(runtime)
+    builder = ScheduledKdaMetadataBuilder(spec, ["kda"], config, torch.device("cpu"))
+    groups = torch.zeros(3, 128, 1, dtype=torch.int32)
+    groups[1, :real, 0] = torch.arange(1, real + 1, dtype=torch.int32) * 7
+    builder.mamba_aligned_state_indices = groups[1, :padded]
+    qsl = torch.tensor([0, *range(1, real + 1), *[real] * (padded - real)], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        query_start_loc=qsl, query_start_loc_cpu=qsl, seq_lens=torch.full((padded,), 300, dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.full((padded,), 300, dtype=torch.int32), num_reqs=padded,
+        num_actual_tokens=padded, max_query_len=1, max_seq_len=300,
+        block_table_tensor=torch.zeros(padded, 1, dtype=torch.int32), slot_mapping=torch.zeros(padded, dtype=torch.int64),
+        is_prefilling=torch.zeros(padded, dtype=torch.bool))
+    fast = builder.build(0, common)
+    stock = super(ScheduledKdaMetadataBuilder, builder).build(0, common)
+    for field in dataclasses.fields(fast):
+        a, b = getattr(fast, field.name), getattr(stock, field.name)
+        assert (torch.equal(a, b) if isinstance(a, torch.Tensor) else a == b), field.name
+    slots = fast.non_spec_state_indices_tensor
+    assert slots.data_ptr() == groups[1].data_ptr() and slots.tolist() == groups[1, :padded, 0].tolist()
+    assert slots[real:].eq(0).all()
