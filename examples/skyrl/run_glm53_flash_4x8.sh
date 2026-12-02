@@ -27,8 +27,8 @@ else
   checkpoint=${FP8_MODEL:?official FP8 release checkpoint}
 fi
 if [[ $mode == native ]]; then extra+=(--native); fi
-for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME; do
-  if [[ ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
+for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME CHECKPOINT_MANIFEST ISOEXEC_PREBUILT_DIR; do
+  if [[ -n ${!name:-} && ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
 dep="$root/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k.json"
 prompts=32
@@ -52,6 +52,29 @@ if [[ $recipe != fp8-control ]]; then
   fi
 fi
 run="$RUN_ROOT/$mode"
+validating=$(( ${#validate[@]} > 0 ))
+py="$RUNTIME/venv/bin/python"
+if [[ $mode == native ]]; then
+  # Stock SkyRL: no IsoExec setting reaches this process or anything it starts (the Ray daemons' own environment is
+  # checked by the cluster record below).
+  while IFS= read -r name; do unset "$name"; done < <(compgen -e | grep '^ISOEXEC_' || true)
+  unset VLLM_ISOEXEC_REGISTERED VLLM_BATCH_INVARIANT VLLM_PLUGINS
+else
+  export ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS=0 ISOEXEC_GLM53_OPERAND_DIGEST=0
+  # Each IsoExec engine and trainer process writes its cold-start record here (extension builds, DeepGEMM and
+  # Triton compiles), so the report can show that the run loaded its kernels.
+  export ISOEXEC_LOAD_TIMERS_DIR="$run/load-timers"
+  if [[ $recipe != fp8-control ]]; then
+    # The BF16 engine MoE configuration of every serving measurement (bench_glm53_bf16_rollout.configure_arm).
+    if [[ ${ISOEXEC_GLM53_EP_OVERLAP:-replicated_direct} != replicated_direct ]]; then
+      echo "the BF16 recipe runs ISOEXEC_GLM53_EP_OVERLAP=replicated_direct, not $ISOEXEC_GLM53_EP_OVERLAP" >&2; exit 2
+    fi
+    export ISOEXEC_GLM53_EP_OVERLAP=replicated_direct
+    if [[ $recipe == bf16 ]] && ((! validating)); then
+      : "${ISOEXEC_PREBUILT_DIR:?the swept and replayed prebuilt kernel store (see the runbook)}"
+    fi
+  fi
+fi
 tracking=()
 if ((wandb)); then
   credentials=${WANDB_ENV_FILE:-$HOME/.config/isoexec/wandb.env}
@@ -67,55 +90,59 @@ if ((wandb)); then
   tracking=(trainer.logger=wandb "trainer.project_name=${WANDB_PROJECT:-osdi-isoexec-glm53-flash-bf16-4x8}"
             "trainer.run_name=$WANDB_RUN_GROUP-$mode")
 fi
-if [[ ${#validate[@]} -eq 0 ]]; then
-  # Keep the resolved comparison inputs with each arm so the report can reject a mismatched pair.
-  mkdir -p "$RUN_ROOT"
-  mkdir "$run"
-  "$RUNTIME/venv/bin/python" - "$checkpoint" "$dep" "$DATA_DIR" "$recipe" "$run" "$prompts" "$samples" "$response" "$token_budget" "$root" <<'PYCHK'
-from hashlib import file_digest, sha256
-import json
-from pathlib import Path
-import sys
-
-model, deployment, data = map(Path, sys.argv[1:4])
-profile, run = sys.argv[4], Path(sys.argv[5])
-cfg = json.loads((model / "config.json").read_bytes())
-if cfg.get("text_config", cfg).get("num_hidden_layers") != 45 or "Glm5NextForConditionalGeneration" not in cfg["architectures"]:
-    raise SystemExit(f"{model} requires full 45-layer GLM-5.3-Flash")
-index = (model / "model.safetensors.index.json").read_bytes()
-names = json.loads(index)["weight_map"]
-if not names or any(not (model / shard).is_file() for shard in set(names.values())):
-    raise SystemExit(f"incomplete safetensors checkpoint at {model}")
-def digest(path):
-    with path.open("rb") as f:
-        return file_digest(f, "sha256").hexdigest()
-root = Path(sys.argv[10])
-settings = dict(seed=42, steps=5, max_prompt_length=512, train_batch_size=int(sys.argv[6]),
-                samples_per_prompt=int(sys.argv[7]), max_generate_length=int(sys.argv[8]),
-                max_tokens_per_microbatch=int(sys.argv[9]))
-manifest = dict(profile=profile, settings=settings, launcher_sha256=digest(root / "examples/skyrl/run_glm53_flash_4x8.sh"),
-                model_index_sha256=sha256(index).hexdigest(), model_config_sha256=digest(model / "config.json"),
-                deployment=json.loads(deployment.read_bytes()),
-                data_sha256={name: digest(data / name) for name in ("train.parquet", "validation.parquet")})
-(run / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
-PYCHK
-  mkdir "$run/events"
-fi
 export PYTHONPATH="$root/examples/skyrl/glm53_flash_observer:$root${PYTHONPATH:+:$PYTHONPATH}"
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
-export SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log" GLM_VLLM_EVENTS="$run/events"
+export SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log" SKYRL_STEP_METRICS_JSONL="$run/steps.jsonl" GLM_VLLM_EVENTS="$run/events"
 export SKYRL_WORKER_NCCL_TIMEOUT_IN_S=5400
 export SKYRL_PYTHONPATH_EXPORT=1 SKYRL_LD_LIBRARY_PATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export RAY_ADDRESS=${RAY_ADDRESS:-auto} RAY_DEDUP_LOGS=0
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8} OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=${MKL_NUM_THREADS:-8}
-export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=1 FLA_TILELANG=0
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=1 VLLM_USE_AOT_COMPILE=0 FLA_TILELANG=0
 export CUDA_DEVICE_MAX_CONNECTIONS=1 NVTE_TENSOR_HANDLE_POOL_SIZE_MB=512
-export ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS=0 ISOEXEC_GLM53_OPERAND_DIGEST=0
 export SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL=16000000
 export SKYRL_FROZEN_OFFLOAD_DIR="$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode/frozen"
 export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=3600
-cmd=("$RUNTIME/venv/bin/python" -u "$root/examples/run_glm53_flash_gsm8k.py"
+record=("$py" "$root/examples/skyrl/glm53_flash_run_record.py")
+if ((validating)); then
+  mkdir -p "$RUN_ROOT"
+  config="$RUN_ROOT/validated-config-$mode.json"
+else
+  # Each arm records what it ran beside its results, and refuses to start on a mismatched input or host. A refused
+  # arm moves its directory aside, so the same command runs again once the cause is fixed.
+  mkdir -p "$RUN_ROOT"
+  mkdir "$run" "$run/events"
+  reject() {
+    local aside
+    aside="$run.rejected-$(date +%Y%m%dT%H%M%S)"
+    mv "$run" "$aside"
+    echo "the $mode arm did not start; its checks are in $aside" >&2
+    exit 1
+  }
+  config="$run/resolved-config.json"
+  settings=$(printf '{"seed":42,"steps":5,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d}' \
+    "$prompts" "$samples" "$response" "$token_budget")
+  pinned=(--expect-isoexec-commit "${ISOEXEC_COMMIT:-}" --expect-skyrl-commit "${SKYRL_COMMIT:-}")
+  if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then pinned+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
+  "${record[@]}" inputs --run "$run" --arm "$mode" --profile "$recipe" --root "$root" --checkpoint "$checkpoint" \
+    --data "$DATA_DIR" --deployment "$dep" --settings "$settings" "${pinned[@]}" || reject
+  if [[ $mode == isoexec && -n ${ISOEXEC_PREBUILT_DIR:-} ]]; then
+    # The store must hold every IsoExec torch extension for this checkout and toolchain (the trainer loads ones the
+    # engine sweep never touches) and every DeepGEMM kernel this declaration derives; the run then only loads them.
+    "$py" -m isoexec.ops.prebuilt verify --dir "$ISOEXEC_PREBUILT_DIR" > "$run/prebuilt-verify.txt" 2>&1 \
+      || { tail -5 "$run/prebuilt-verify.txt" >&2; echo "the prebuilt store lacks extensions; run the build" >&2; reject; }
+    "$py" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$dep" --config "$checkpoint/config.json" \
+      --dir "$ISOEXEC_PREBUILT_DIR" > "$run/prebuilt-check.txt" 2>&1 \
+      || { tail -5 "$run/prebuilt-check.txt" >&2; echo "the prebuilt store lacks kernels; run the sweep" >&2; reject; }
+    (cd "$ISOEXEC_PREBUILT_DIR" && find . -type f ! -name '*.lock' -printf '%P\t%s\n' | LC_ALL=C sort) > "$run/prebuilt-before.tsv"
+  fi
+  hosts=(--adam-root "$ADAM_ROOT")
+  if ((wandb)); then hosts+=(--wandb); fi
+  "${record[@]}" cluster --run "$run" --arm "$mode" --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" \
+    "${hosts[@]}" || reject
+fi
+cmd=("$py" -u "$root/examples/run_glm53_flash_gsm8k.py"
   --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" --gpus 8 "${extra[@]}" "${validate[@]}"
+  --record-config "$config"
   trainer.seed=42 trainer.max_training_steps=5 trainer.eval_interval=-1 trainer.ckpt_interval=-1
   trainer.train_batch_size="$prompts" trainer.policy_mini_batch_size="$prompts"
   trainer.micro_train_batch_size_per_gpu=1 trainer.micro_forward_batch_size_per_gpu=1
@@ -131,7 +158,7 @@ cmd=("$RUNTIME/venv/bin/python" -u "$root/examples/run_glm53_flash_gsm8k.py"
   trainer.policy.megatron_config.optimizer_offload_to_disk.staging_buffer_mb=64
   "trainer.ckpt_path=$run/checkpoints" "trainer.log_path=$run/logs" "trainer.export_path=$run/exports"
   "${tracking[@]}")
-if [[ ${#validate[@]} -gt 0 ]]; then exec "${cmd[@]}"; fi
+if ((validating)); then exec "${cmd[@]}"; fi
 set +e
 "${cmd[@]}" 2>&1 | tee "$run/skyrl.log"
 codes=("${PIPESTATUS[@]}")
@@ -139,4 +166,11 @@ set -e
 rc=${codes[0]}
 if ((rc == 0)); then rc=${codes[1]}; fi
 echo "$rc" > "$run/rc.txt"
+if [[ -f $run/prebuilt-before.tsv ]]; then
+  # Any kernel the run compiled instead of loading appears here (the report counts them).
+  (cd "$ISOEXEC_PREBUILT_DIR" && find . -type f ! -name '*.lock' -printf '%P\t%s\n' | LC_ALL=C sort) > "$run/prebuilt-after.tsv"
+fi
+# SkyRL leaves the disk-offloaded optimizer state (about 1 TB per node) behind; the next arm needs the space.
+"${record[@]}" release --run "$run" --adam-root "$ADAM_ROOT" --dir "$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode" \
+  || echo "remove $ADAM_ROOT/$(basename "$RUN_ROOT")/$mode on every node before the next arm" >&2
 exit "$rc"
