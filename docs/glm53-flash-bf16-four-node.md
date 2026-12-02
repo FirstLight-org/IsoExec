@@ -28,7 +28,7 @@ The full official BF16 checkpoint passed the static four-node placement and para
 
 ## Four-node runbook
 
-The comparison runs the IsoExec arm first and the native arm second, each on its own Ray cluster started from that arm's node environment. Ray workers inherit the environment of `ray start`, and a job's runtime environment can override a variable but never remove one, so a setting exported before `ray start` would reach every worker of the arm. Run the steps below in order. Once the paths, addresses and interconnect settings of step 1 match the allocation, every command can be pasted as written. Steps 1 through 5 use only CPUs; steps 6 through 9 need the four reserved hosts with idle GPUs.
+The comparison runs the IsoExec arm first and the native arm second, each on its own Ray cluster started from that arm's node environment. Ray workers inherit the environment of `ray start`, and a job's runtime environment can override a variable but never remove one, so a setting exported before `ray start` would reach every worker of the arm. Run the steps below in order. Once the paths, addresses and interconnect settings of step 1 match the allocation, every command can be pasted as written. Steps 1 through 5 use only CPUs; steps 6 through 10 need the four reserved hosts with idle GPUs.
 
 ### 1. Set the node environment
 
@@ -123,7 +123,32 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --rank-receipt "$RUN_ROOT/ranks-trainer.json"
 ```
 
-### 7. Build the IsoExec prebuilt store
+### 7. Time the trainer's inter-node expert traffic
+
+Local tests run inside one NVLink host and cannot show what the trainer's expert-parallel traffic costs between hosts. With the GPUs still idle and Ray not yet running, launch this check concurrently on all four nodes. It uses synthetic tensors at the TP4/DP8/EP32 trainer shapes, needs no checkpoint and finishes in about a minute. For a typical 512-token sequence and the 1,536-token maximum, it times IsoExec's EP exchange of one MoE layer beside plain NCCL all-to-alls of the same bytes. The exchange is a counts exchange and four BF16 all-to-alls, namely the forward dispatch and return and the two backward directions. It also times the per-step ordered EP sum of the router and shared-expert FP32 gradients of all 42 MoE layers, beside an NCCL all-reduce over DP8 of the native per-rank shard of the same tensors (the router whole and a quarter of the shared expert). From these it projects each arm's communication per optimizer step, with 64 one-sequence microbatches per DP rank, one old-logprob forward pass and the replicated-gradient sum.
+
+```bash
+cd "$CODE/IsoExec"
+torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$HEAD_IP" --master-port=29643 scripts/glm53_trainer_ep_preflight.py \
+  --output "$RUN_ROOT/ep-preflight.json"
+```
+
+Node 0 prints six lines and writes `ep-preflight.json`. The byte counts follow from the shapes and vary only slightly with the synthetic routing, while the times, rates and verdict belong to the fabric.
+
+```text
+[EP-PREFLIGHT] world 32 (TP 4 / DP 8 / EP 32), 42 MoE layers, 64 microbatches per step
+[EP-PREFLIGHT] exchange per MoE layer, 512 tokens/microbatch (max home rows 128, routed 1024, owner ~1100): IsoExec ~32 MiB in … ms (fwd …, bwd …) = … GB/s; native all_to_all ~34 MiB in … ms = … GB/s
+[EP-PREFLIGHT] exchange per MoE layer, 1536 tokens/microbatch (max home rows 384, routed 3072, owner ~3200): IsoExec ~95 MiB in … ms (fwd …, bwd …) = … GB/s; native all_to_all ~97 MiB in … ms = … GB/s
+[EP-PREFLIGHT] replicated grads per step: IsoExec ordered EP32 sum of 1106.5M FP32 (21 sums) 8.58 GB in … ms = … GB/s; native DP8 all_reduce of 313.8M FP32 2.20 GB in … ms = … GB/s
+[EP-PREFLIGHT] projected per step at 512 tokens/microbatch: IsoExec … s (F+B exchange … + 1 logprob pass … + sum …), native … s (…); IsoExec/native …
+[EP-PREFLIGHT] projected per step at 1536 tokens/microbatch: …
+[EP-PREFLIGHT] verdict OK: native all_to_all … GB/s at 1536 tokens (floor 8), IsoExec/native per-step communication … (bound 1.1)
+```
+
+The verdict decides the next step. `OK` means continue with step 8. `REVIEW` means IsoExec's projected per-step communication exceeds native's by more than 10%. Continue in that case and keep `ep-preflight.json` with the results, because the projected difference bounds how much of a policy-training gap this fabric can explain. `FABRIC` exits with 1. The native all-to-all at 1,536 tokens then sent less than 8 GB/s per GPU, so NCCL is not using the inter-node fabric as configured. Do not start Ray. Correct the NCCL and InfiniBand settings of step 1 on every node and repeat steps 6 and 7.
+
+### 8. Build the IsoExec prebuilt store
 
 A kernel compiled inside a step stalls that step for seconds to minutes, so the IsoExec processes load every compiled artefact from one prebuilt store. While it prepares its loaded layers, each engine launches every row class of the DeepGEMM kernels its placement uses once on temporary operands, and loads the experts' MegaMoE kernels at every tile geometry of the workspace it places (`prebuilt_sweep.warm_engine`). The MegaMoE kernels are compiled without their peers, because the EP degree is only a template constant of the kernel, so one GPU prepares the kernels of an eight-rank engine. Likewise, the trainer warms its own list when it places its first GLM layer, before the first step (`prebuilt_sweep.warm_trainer`). The trainer's list covers the no-grad logprob pass and the training pass at its own placement, including the routed experts' grouped training program, its Triton backward kernels and the expert weight gradients. Both lists are derived from the declaration and the checkpoint the same way the layers choose their providers. With an empty store the engine warm alone compiles for about four minutes; with the kernels present it only loads them. The store is keyed by toolchain and source bytes, never by host or path, so the four nodes share `$RUN_ROOT/prebuilt`.
 
@@ -150,7 +175,7 @@ unset ISOEXEC_GLM53_EP_OVERLAP
 
 The production run does not set `ISOEXEC_DG_JIT_SEAL`. The replay has already shown that the store holds every kernel, and a seal would turn a kernel the lists missed into a failed run instead of a slower first step, which the comparison excludes. The launcher lists the store before and after the arm, and every IsoExec process writes its cold-start record, so the report shows each kernel the run compiled instead of loading. A rehearsal can export `ISOEXEC_DG_JIT_SEAL=load,train` before the IsoExec arm to fail at the first such compile in an engine (`load`) or a trainer process (`train`), with `ISOEXEC_DG_JIT_SEALED` naming the kernel.
 
-### 8. Run the IsoExec arm
+### 9. Run the IsoExec arm
 
 On every node, stop any running Ray and start it from the IsoExec node environment, which adds only the store to the common environment.
 
@@ -171,9 +196,9 @@ export RAY_ADDRESS="$HEAD_IP:6379"
 bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --wandb
 ```
 
-Before anything starts on a GPU, the launcher records the arm's inputs and checks the cluster with one Ray task per node. It requires the pinned commits with clean trees, the checkpoint against its manifest, four Ray nodes with eight idle B200 GPUs each, no GPU with a thermal, power-brake or hardware clock slowdown or an uncorrected ECC error, and one Python, package set, driver and nvcc on every node. It also requires enough free optimizer storage, a run directory that every node writes and node 0 reads, the same GSM8K bytes and checkpoint shards everywhere, an unlimited locked-memory limit where InfiniBand is present, and a reachable W&B. In the IsoExec arm the Ray daemons may repeat the launcher's IsoExec settings but not add or change one, and the store must pass the extension verification and the kernel listing of step 7. A failed check prints its reasons, moves `$RUN_ROOT/isoexec` aside to `isoexec.rejected-<time>` and exits with 1, so the same command runs again once the cause is fixed. The run itself takes the GPUs only after these checks, returns SkyRL's exit code and writes it to `rc.txt`.
+Before anything starts on a GPU, the launcher records the arm's inputs and checks the cluster with one Ray task per node. It requires the pinned commits with clean trees, the checkpoint against its manifest, four Ray nodes with eight idle B200 GPUs each, no GPU with a thermal, power-brake or hardware clock slowdown or an uncorrected ECC error, and one Python, package set, driver and nvcc on every node. It also requires enough free optimizer storage, a run directory that every node writes and node 0 reads, the same GSM8K bytes and checkpoint shards everywhere, an unlimited locked-memory limit where InfiniBand is present, and a reachable W&B. In the IsoExec arm the Ray daemons may repeat the launcher's IsoExec settings but not add or change one, and the store must pass the extension verification and the kernel listing of step 8. A failed check prints its reasons, moves `$RUN_ROOT/isoexec` aside to `isoexec.rejected-<time>` and exits with 1, so the same command runs again once the cause is fixed. The run itself takes the GPUs only after these checks, returns SkyRL's exit code and writes it to `rc.txt`.
 
-### 9. Run the native arm
+### 10. Run the native arm
 
 On every node, stop the IsoExec cluster and start Ray from the native node environment, which holds no IsoExec setting.
 
@@ -196,7 +221,7 @@ bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16 --wandb
 
 The native arm is stock SkyRL, vLLM and Megatron. The launcher removes every IsoExec setting from its own environment and gives the Ray workers a `VLLM_PLUGINS` that names every installed vLLM plugin except IsoExec's two, since an unset `VLLM_PLUGINS` loads all plugins and IsoExec's would import the `isoexec` package. The cluster check fails the native arm if any node's Ray daemon carries an `ISOEXEC_*` variable or if loading that plugin selection on any node imports `isoexec`. During the run the observer records how many `isoexec` modules every engine and trainer process holds after loading its model, at each engine sleep and at placement, and reads the native engines' loaded model without importing IsoExec.
 
-### 10. Compare the arms
+### 11. Compare the arms
 
 ```bash
 cd "$CODE/IsoExec"
@@ -208,7 +233,7 @@ for arm in native isoexec; do
 done
 ```
 
-The report exits with 1 unless the comparison is accepted. To exercise the short recipe first, source the environment with a different `RUN_ROOT`, pass `--bf16-smoke` instead of `--bf16` in steps 5, 8 and 9, and use `--require-profile bf16-smoke`. The smoke recipe does not require a prebuilt store, and without one its first steps include the kernel compiles.
+The report exits with 1 unless the comparison is accepted. To exercise the short recipe first, source the environment with a different `RUN_ROOT`, pass `--bf16-smoke` instead of `--bf16` in steps 5, 9 and 10, and use `--require-profile bf16-smoke`. The smoke recipe does not require a prebuilt store, and without one its first steps include the kernel compiles.
 
 ### What each arm leaves in its directory
 
@@ -220,7 +245,7 @@ Each arm writes `$RUN_ROOT/<arm>`. `inputs.json` holds the commits and dirty fil
 
 For each update, `steps` gives the count of trainable response tokens whose rollout and trainer FP32 log probabilities differ in any bit, out of all audited tokens, with the largest and mean absolute differences. IsoExec requires zero differing tokens at every step, and the native arm reports what it observed. Both arms run the old-logprob policy forward that the audit compares, which stock SkyRL skips under its default `dppo` loss, and the paper table states each step's time with and without it.
 
-The performance gate compares the arithmetic means over steps 2 to 5 of the step, generation and policy-training wall times, and each IsoExec/native ratio must be strictly below 1.10. The two arms sample different responses, and a step's generation time follows its longest responses. The paper table therefore gives, for every step and arm, the generated tokens, the response-length maximum, median and 90th percentile, the responses that reached the 1,024-token cap, and the generation and training tokens per second. `paper_means_steps_2_to_5` reports each of these as means and as an IsoExec/native ratio, and the token rates give the length-normalized comparison beside the raw wall times. `prebuilt_compiles` lists files the IsoExec run added to the store, and `cold_start_compiles` counts the extension builds, DeepGEMM and Triton compiles of its engine and trainer processes. Both should be empty for a run whose store passed step 7. Preserve `comparison.json`, the two paper tables and both arm directories.
+The performance gate compares the arithmetic means over steps 2 to 5 of the step, generation and policy-training wall times, and each IsoExec/native ratio must be strictly below 1.10. The two arms sample different responses, and a step's generation time follows its longest responses. The paper table therefore gives, for every step and arm, the generated tokens, the response-length maximum, median and 90th percentile, the responses that reached the 1,024-token cap, and the generation and training tokens per second. `paper_means_steps_2_to_5` reports each of these as means and as an IsoExec/native ratio, and the token rates give the length-normalized comparison beside the raw wall times. `prebuilt_compiles` lists files the IsoExec run added to the store, and `cold_start_compiles` counts the extension builds, DeepGEMM and Triton compiles of its engine and trainer processes. Both should be empty for a run whose store passed step 8. Preserve `comparison.json`, the two paper tables and both arm directories.
 
 Use the previous FP8-control recipe for comparisons against released FP8 projections. Its default invocation and shorter workload are documented separately. [FP8 control and operator benchmarks](glm53-flash-four-node-gsm8k.md)
 
@@ -236,7 +261,7 @@ echo 'WANDB_API_KEY=<key you received separately>' >> ~/.config/isoexec/wandb.en
 
 ### Inspecting actual Ray worker placement
 
-The observer attached to both arms emits one record at worker setup for each runtime process group and location. A record includes the rank, hostname, boot ID, physical GPU UUID, CUDA ordinal, rendezvous endpoint and exact TP and EP members. It includes Ray node and actor IDs when the worker has a Ray runtime context. It reads initialized groups without starting a collective. The BF16 comparison report checks the live physical map independently from the standalone preflight. A valid 4×8 run has 32 distinct devices on each side, four host-local TP8/EP8 engine groups, one 32-rank trainer EP group across four hosts, and consistent TP membership for each rank. The standalone topology preflight of step 6 supplies the separate directed cross-host transfer and byte-return evidence, and step 10 writes each arm's observed map to `actual-ranks.json`.
+The observer attached to both arms emits one record at worker setup for each runtime process group and location. A record includes the rank, hostname, boot ID, physical GPU UUID, CUDA ordinal, rendezvous endpoint and exact TP and EP members. It includes Ray node and actor IDs when the worker has a Ray runtime context. It reads initialized groups without starting a collective. The BF16 comparison report checks the live physical map independently from the standalone preflight. A valid 4×8 run has 32 distinct devices on each side, four host-local TP8/EP8 engine groups, one 32-rank trainer EP group across four hosts, and consistent TP membership for each rank. The standalone topology preflight of step 6 supplies the separate directed cross-host transfer and byte-return evidence, and step 11 writes each arm's observed map to `actual-ranks.json`.
 
 ## Released MoE layer on prompt activations
 
