@@ -153,3 +153,210 @@ def test_full_bf16_tp8_context_accounts_for_layer_payloads():
         assert needed == 1_705_123_840 and not report.failed
     inventory["other_bytes"] = 1024
     assert preflight.weight_bytes(inventory, "trainer", "bf16_master")["training"] == 2048
+
+
+def _record(iso, step):
+    """The audited step's tracker payload (SkyRL SKYRL_STEP_METRICS_JSONL), matching the fixture's console lines."""
+    return {"step": step, "policy/grad_norm": 0.31, "timing/step": 40 if step == 1 else 10.9 if iso else 10,
+            "timing/generate": 60 if iso and step == 1 else 2 if iso else 3,
+            "timing/policy_train": 4.3 if iso else 4, "timing/sync_weights": 1,
+            "timing/fwd_logprobs_values_reward": 1.5, "timing/policy_logprob_forward": 1.25,
+            "timing/policy_forward_backward": 3.5, "timing/policy_optim_step": 0.5,
+            "generate/returned_response_tokens": (50 if iso else 60) + step, "generate/returned_response_count": 4,
+            "generate/min_num_tokens": 8, "generate/max_num_tokens": 20,
+            "generate/response_length_max": 20, "generate/response_length_p50": 12.0,
+            "generate/response_length_p90": 18.5, "generate/responses_at_length_cap": 0,
+            "generate/responses_stopped_by_length": 0, "generate/tokens_per_second": 25.0,
+            "trainer/policy_train_tokens": 400, "trainer/policy_train_tokens_per_second": 100.0,
+            "reward/avg_raw_reward": 0.5,
+            "policy/rollout_train_mismatched_tokens": 0 if iso else 5, "policy/rollout_train_audited_tokens": 48,
+            "policy/rollout_train_logprobs_abs_diff_mean": 0.0 if iso else 0.1,
+            "policy/rollout_train_logprobs_abs_diff_max": 0.0 if iso else 1.0}
+
+
+@pytest.fixture
+def recorded(comparison):
+    """The comparison as the four-node launcher records it: inputs with code and runtime, the cluster record,
+    the resolved configuration, one step record per update and every engine worker's loaded model."""
+    report, root = comparison
+    for arm in ("native", "isoexec"):
+        iso, run = arm == "isoexec", root / arm
+        (run / "steps.jsonl").write_text("".join(json.dumps(_record(iso, i)) + "\n" for i in range(1, 6)))
+        manifest = json.loads((run / "inputs.json").read_text())
+        manifest.update(code=dict(isoexec=dict(commit="i1"), skyrl=dict(commit="s1")), problems=[],
+                        runtime=dict(packages={"vllm": "0.33.0"}, python="3.12", torch="2.14"),
+                        entry_sha256="e", deployment_sha256="d", checkpoint=dict(manifest_sha256="m"))
+        (run / "inputs.json").write_text(json.dumps(manifest))
+        (run / "cluster.json").write_text(json.dumps(dict(nodes=[dict(host=f"n{i}") for i in range(4)], problems=[])))
+        env = {"VLLM_PLUGINS": "isoexec,isoexec_skyrl", "ISOEXEC_GLM53_EP_OVERLAP": "replicated_direct"} if iso \
+            else {"VLLM_PLUGINS": "skyrl_r3_pp_relay"}
+        config = {"generator": {"sampling_params": {"temperature": 1.0}}, "trainer": {
+            "extra_runtime_env_vars": env, "run_name": f"glm53-{arm}", "export_path": f"/runs/x/{arm}"}}
+        if iso:
+            config["isoexec"] = {"model_package": "isoexec.models.glm5_3_flash"}
+        (run / "resolved-config.json").write_text(json.dumps(config))
+        package = "isoexec.models.glm5_3_flash"
+        model = (dict(model="isoexec.runtimes.vllm.factory.GlmModel", package=package,
+                      expert_providers={package + ".moe.Experts": 22}, isoexec_modules=40) if iso
+                 else dict(model="vllm.models.glm5next.Glm5NextForConditionalGeneration", package=None,
+                           expert_providers={"vllm.model_executor.layers.fused_moe.FusedMoE": 22}, isoexec_modules=0))
+        (run / "events/engines.jsonl").write_text("".join(
+            json.dumps(dict(time_ns=10**6 + rank, event="loaded_model", rank=rank % 8, **model)) + "\n"
+            for rank in range(32)))
+    return report, root
+
+
+def test_recorded_launch_reports_the_normalized_paper_table(recorded, tmp_path):
+    report, root = recorded
+    got = report.compare(root, "bf16")
+    assert got["accepted"], (got["native"].get("error"), got["isoexec"].get("error"))
+    assert got["input_checks"] and all(got["input_checks"].values())
+    assert {d["key"] for d in got["config_differences"]} == {
+        "isoexec", "trainer.extra_runtime_env_vars.ISOEXEC_GLM53_EP_OVERLAP",
+        "trainer.extra_runtime_env_vars.VLLM_PLUGINS"}
+    row = got["isoexec"]["paper_table"][2]
+    assert row["step_without_logprob_forward_s"] == pytest.approx(10.9 - 1.25)
+    assert (row["response_length_p90"], row["generate_tokens_per_s"], row["train_tokens_per_s"]) == (18.5, 25.0, 100.0)
+    assert got["native"]["native_isoexec_imports"] == dict(records=32, importing=[])
+    assert got["paper_means_steps_2_to_5"]["generate_s"]["iso_over_native"] == pytest.approx(2 / 3)
+    report.write_tables(got, tmp_path / "t.csv", tmp_path / "t.md")
+    assert (tmp_path / "t.csv").read_text().splitlines()[0].startswith("arm,step,step_s,step_without_logprob_forward_s")
+    table = (tmp_path / "t.md").read_text().splitlines()
+    assert len(table) == 2 + 10 + 3 and "| IsoExec / native |" in table[-1]
+
+
+def _events(root, arm):
+    path = root / arm / "events/engines.jsonl"
+    return path, [json.loads(line) for line in path.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("where", ["loaded_model", "engine_modules", "unreported"])
+def test_native_engine_that_imported_isoexec_fails(recorded, where):
+    report, root = recorded
+    path, rows = _events(root, "native")
+    if where == "loaded_model":
+        rows[5]["isoexec_modules"] = 3
+    elif where == "engine_modules":
+        rows.append(dict(time_ns=2 * 10**6, event="engine_modules", pid=7, isoexec_modules=1,
+                         isoexec_examples=["isoexec"]))
+    else:
+        del rows[0]["isoexec_modules"]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    got = report.compare(root, "bf16")
+    assert not got["native"]["complete_five_steps"] and not got["accepted"]
+
+
+@pytest.mark.parametrize("arm,key", [("native", "generate/response_length_p90"),
+                                     ("isoexec", "timing/policy_logprob_forward"),
+                                     ("isoexec", "trainer/policy_train_tokens_per_second")])
+def test_recorded_launch_without_a_paper_metric_fails(recorded, arm, key):
+    report, root = recorded
+    path = root / arm / "steps.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    del rows[3][key]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    got = report.compare(root, "bf16")
+    assert not got["accepted"] and got[arm]["missing_paper_columns"]
+
+
+@pytest.mark.parametrize("change_config", [
+    lambda c: c["generator"]["sampling_params"].update(temperature=0.9),
+    lambda c: c["trainer"]["extra_runtime_env_vars"].update(NCCL_ALGO="Ring"),
+])
+def test_unexplained_configuration_difference_fails(recorded, change_config):
+    report, root = recorded
+    path = root / "isoexec/resolved-config.json"
+    config = json.loads(path.read_text())
+    change_config(config)
+    path.write_text(json.dumps(config))
+    got = report.compare(root, "bf16")
+    assert not got["accepted"] and got["input_checks"]["configuration"] is False
+    assert [d for d in got["config_differences"] if d["justification"] is None]
+
+
+@pytest.mark.parametrize("change_record", [lambda r: r.update({"timing/step": 12.5}),
+                                           lambda r: r.update({"policy/rollout_train_mismatched_tokens": 1})])
+def test_step_records_must_agree_with_the_coordinator_log(recorded, change_record):
+    report, root = recorded
+    path = root / "isoexec/steps.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    change_record(rows[2])
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert not report.compare(root, "bf16")["accepted"]
+
+
+def test_recorded_launch_needs_its_step_records(recorded):
+    report, root = recorded
+    (root / "native/steps.jsonl").unlink()
+    got = report.compare(root, "bf16")
+    assert not got["accepted"] and "steps.jsonl" in got["native"]["error"]
+
+
+SKYRL_FIXTURE = Path(__file__).parent / "fixtures/skyrl_step_audit"
+
+
+@pytest.fixture
+def skyrl_produced(recorded):
+    """The recorded launch with steps.jsonl and coordinator.log written by SkyRL's own trainer loop
+    (SkyRL tests/train/test_step_audit_records.py with SKYRL_STEP_AUDIT_FIXTURE_DIR; 4 responses of at most
+    8 tokens per update, one differing native token per update)."""
+    report, root = recorded
+    for arm in ("native", "isoexec"):
+        for name in ("steps.jsonl", "coordinator.log"):
+            (root / arm / name).write_bytes((SKYRL_FIXTURE / arm / name).read_bytes())
+        path = root / arm / "inputs.json"
+        manifest = json.loads(path.read_text())
+        manifest["settings"].update(train_batch_size=2, samples_per_prompt=2, max_generate_length=8)
+        path.write_text(json.dumps(manifest))
+    return report, root
+
+
+def test_report_reads_the_step_records_skyrl_writes(skyrl_produced):
+    report, root = skyrl_produced
+    got = report.compare(root, "bf16")
+    assert got["valid_measurement"], (got["native"].get("error"), got["isoexec"].get("error"))
+    native, iso = got["native"], got["isoexec"]
+    assert native["metrics_source"] == iso["metrics_source"] == "steps_jsonl"
+    assert [r["different_tokens"] for r in native["steps"]] == [1] * 5
+    assert all(r["different_tokens"] == r["max_abs_diff_nats"] == 0 for r in iso["steps"])
+    assert native["missing_paper_columns"] == iso["missing_paper_columns"] == []
+    rows = native["paper_table"]
+    assert [r["responses_at_length_cap"] for r in rows] == [0, 0, 1, 0, 0]
+    assert [r["response_length_max"] for r in rows] == [6, 6, 8, 6, 7]
+    assert all(r["step_s"] > r["step_without_logprob_forward_s"] > 0 for r in rows)
+    assert got["iso_over_native_time_steps_2_to_5"] is not None
+
+
+def test_step_records_stand_without_the_coordinator_lines(skyrl_produced):
+    """The coordinator.log of a run whose audit sink was dropped holds no step line; the records still decide."""
+    report, root = skyrl_produced
+    for arm in ("native", "isoexec"):
+        path = root / arm / "coordinator.log"
+        path.write_text("".join(line + "\n" for line in path.read_text().splitlines() if "Rollout" not in line))
+    assert report.compare(root, "bf16")["valid_measurement"]
+
+
+@pytest.mark.parametrize("old,new", [("1 of 18 differ", "0 of 18 differ"), ("max=0.25", "max=0.5")])
+def test_a_coordinator_line_that_disagrees_with_the_records_fails(skyrl_produced, old, new):
+    report, root = skyrl_produced
+    path = root / "native/coordinator.log"
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new, 1))
+    got = report.compare(root, "bf16")
+    assert not got["valid_measurement"] and "disagrees" in got["native"]["error"]
+
+
+def test_cold_start_records_show_what_the_isoexec_processes_compiled(recorded):
+    report, root = recorded
+    timers = root / "isoexec/load-timers"
+    timers.mkdir()
+    for i, (side, compiled) in enumerate([("engine", {}), ("engine", {}),
+                                          ("trainer", {"ext.build": {"s": 77.0, "n": 1}})]):
+        (timers / f"{side}-n0-{i}.json").write_text(json.dumps(dict(
+            side=side, timers={"ext.store_hit": {"s": 0.5, "n": 20}, **compiled})))
+    got = report.compare(root, "bf16")
+    assert got["isoexec"]["cold_start_compiles"] == {
+        "engine": dict(processes=2, compiles={}),
+        "trainer": dict(processes=1, compiles={"ext.build": dict(count=1, seconds=77.0)})}
+    assert got["native"]["cold_start_compiles"] is None and got["accepted"]
