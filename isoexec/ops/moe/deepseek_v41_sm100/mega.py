@@ -58,9 +58,10 @@ MAX_ROWS_PER_RANK = 8192
 PDL = False
 #: The replicated-input MegaMoE launches as a programmatic dependent of the router (``ISOEXEC_MEGA_PDL=0``: off).
 REPLICATED_PDL = os.environ.get("ISOEXEC_MEGA_PDL", "1") != "0"
-#: Decode calls (at most 128 rows) send every expert output to every rank, which folds every row itself
-#: (``ISOEXEC_MEGA_BROADCAST=0``: home fold + push at every size). Same bits either way.
-REPLICATED_BROADCAST = os.environ.get("ISOEXEC_MEGA_BROADCAST", "1") != "0"
+#: Calls of at most this many rows (the kernel's buffer holds 128) send every expert output to every rank, which folds
+#: every row itself: one cross-rank hop instead of home fold + push, for W times the expert-output bytes
+#: (``ISOEXEC_MEGA_BROADCAST=0``: home fold + push at every size). Placement only: same bits either way.
+REPLICATED_BROADCAST_ROWS = min(128, int(os.environ.get("ISOEXEC_MEGA_BROADCAST", "128")))
 
 
 class ExpertSchedule(NamedTuple):
@@ -398,7 +399,7 @@ def _call_replicated(ws: Workspace, y, x, ids, weights, ops_w, limit, schedule):
     try:
         dg.bf16_mega_moe_replicated(y, x, ids, weights, lo, hi, l1, l2, ws.buffer, sl1, sl2,
                                     activation_clamp=float(limit), gate_segments=schedule.gate_segments,
-                                    broadcast=REPLICATED_BROADCAST)
+                                    broadcast=x.shape[0] <= REPLICATED_BROADCAST_ROWS)
     finally:
         dg.set_pdl(prev)
     ws.compiled.add(key)
