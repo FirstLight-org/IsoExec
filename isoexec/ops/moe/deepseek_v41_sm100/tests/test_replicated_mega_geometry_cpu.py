@@ -125,3 +125,17 @@ def test_replicated_kernel_compiles(world, block_m, store_m):
                               "--include-path", str(include), "-Xptxas", "-v"],
                              capture_output=True, text=True, timeout=900)
         assert out.returncode == 0, out.stderr[-4000:]
+
+
+def test_broadcast_limit_fits_the_kernel_buffer():
+    """Decode calls broadcast expert outputs into a [top-k + shared][kIsoexecBroadcastRows][hidden] buffer; the host
+    limit never exceeds the rows it holds (the kernel also refuses broadcast above it)."""
+    import re
+
+    header = (Path(mega.__file__).resolve().parents[2] / "_vendor" / "deep_gemm" / "include" / "deep_gemm" / "layout"
+              / "mega_moe.cuh").read_text()
+    rows = int(re.search(r"kIsoexecBroadcastRows = (\d+);", header).group(1))
+    assert 0 <= mega.REPLICATED_BROADCAST_ROWS <= rows
+    assert 0 <= mega.REPLICATED_SHARED_EARLY_ROWS
+    # bytes of the broadcast region at the engine's geometry (one buffer per rank, independent of EP)
+    assert (TOP_K + 1) * rows * HIDDEN * 2 <= 16 << 20
