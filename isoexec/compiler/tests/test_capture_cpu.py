@@ -78,6 +78,43 @@ def example_inputs(tokens=4):
     return ids, seq
 
 
+def test_functional_export_omits_only_unread_weights_and_keeps_dynamic_input_guards():
+    from isoexec.compiler.capture.export_normalize import omit_unread_parameters
+    from torch.export.graph_signature import InputKind
+
+    class WithUnusedWeight(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.live = nn.Parameter(torch.ones(4))
+            self.unused = nn.Parameter(torch.zeros(4))
+            self.register_buffer("offset", torch.tensor(2.0))
+
+        def forward(self, x, y):
+            return (x + y) * self.live + self.offset
+
+    model = WithUnusedWeight()
+    t = torch.export.Dim("rows", min=2, max=12)
+    exported = torch.export.export(model, (torch.ones(3, 4), torch.ones(3, 4)),
+                                   dynamic_shapes=({0: t}, {0: t}), strict=False)
+    trimmed = omit_unread_parameters(exported)
+    assert {spec.target for spec in exported.graph_signature.input_specs
+            if spec.kind == InputKind.PARAMETER} == {"live", "unused"}
+    assert {spec.target for spec in trimmed.graph_signature.input_specs
+            if spec.kind == InputKind.PARAMETER} == {"live"}
+    assert trimmed.graph_signature.user_inputs == exported.graph_signature.user_inputs
+    assert trimmed.graph_signature.buffers == exported.graph_signature.buffers
+    original = exported.module()
+    reduced = trimmed.module()
+    args = (torch.randn(7, 4), torch.randn(7, 4))
+    assert torch.equal(original(*args), reduced(*args))
+    assert torch.equal(torch.autograd.grad(original(*args).sum(), model.live)[0],
+                       torch.autograd.grad(reduced(*args).sum(), model.live)[0])
+    for module in (original, reduced):
+        for bad in ((torch.ones(8, 4), torch.ones(7, 4)), (torch.ones(13, 4), torch.ones(13, 4))):
+            with pytest.raises((AssertionError, RuntimeError)):
+                module(*bad)
+
+
 def test_frozen_component_parameter_read_remains_live_after_capture():
     class FrozenRead(Model):
         def forward(self, input_ids, seq):
