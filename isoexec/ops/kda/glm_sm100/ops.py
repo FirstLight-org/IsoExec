@@ -86,7 +86,7 @@ def _aligned_head_rows(t):
 
 
 def forward(q, k, v, g, beta, cu_seqlens, initial_state=None, *, output_final_state=False, saves=None,
-            records=None, slot_in=None, slot_out=None, raw_gate=None, has_initial=None):
+            records=None, slot_in=None, slot_out=None, raw_gate=None, has_initial=None, checkpoint=None):
     """``(o [T, H, 128] bf16, final_state [N, H, 128, 128] fp32 or None)``.
 
     ``saves`` (backward recompute only) is a dict that receives the workspace, the plan, S^ at every chunk
@@ -118,7 +118,8 @@ def forward(q, k, v, g, beta, cu_seqlens, initial_state=None, *, output_final_st
         extension().fwd(q, k, v, g, beta, cu_seqlens, plan, maxch, ws["W"], ws["U"], ws["QG"], ws["KD"], ws["MQ"],
                         ws["GL"], h0, ht, o, save_S, save_d, True, True,
                         save_X, save_KK, save_Xu, save_Kg, records, slot_in, slot_out, carry,
-                        *(raw_gate if raw_gate is not None else (None, None, -5.0)), has_initial)
+                        *(raw_gate if raw_gate is not None else (None, None, -5.0)), has_initial,
+                        *(checkpoint if checkpoint is not None else ()))
     elif ht is not None:
         ht.zero_()
     if saves is not None:
@@ -186,12 +187,19 @@ class KdaState:
     position 0, the boundary state plus the open chunk's rows. A zeroed record is a fresh sequence at
     position 0 with a zero state; ``load_state`` seeds a slot with an initial state at position 0."""
 
-    def __init__(self, slots: int, H: int, device="cuda"):
+    def __init__(self, slots: int, H: int, device="cuda", *, data=None):
         self.H = H
         if extension().rec_bytes() != record_layout.REC_BYTES:
             raise RuntimeError(f"record_layout.py ({record_layout.REC_BYTES} B) disagrees with the built csrc/record.cuh "
                                f"({extension().rec_bytes()} B)")
-        self.data = torch.zeros(slots, H, record_layout.REC_BYTES, dtype=torch.uint8, device=device)
+        if data is None:
+            data = torch.zeros(slots, H, record_layout.REC_BYTES, dtype=torch.uint8, device=device)
+        elif (data.shape != (slots, H, record_layout.REC_BYTES) or data.dtype != torch.uint8
+              or data.stride(2) != 1 or (H > 1 and data.stride(1) != record_layout.REC_BYTES)
+              or data.data_ptr() % 16 or data.stride(0) % 16
+              or (slots > 1 and data.stride(0) < H * record_layout.REC_BYTES)):
+            raise ValueError("KDA records require compact head rows within each 16-byte-aligned slot")
+        self.data = data
 
     def load_state(self, slot: int, h0: torch.Tensor):
         """Position 0 with fp32 state ``h0 [H, 128, 128]`` (S = h0 as the state planes, no open rows)."""
@@ -243,7 +251,7 @@ def _check_workspace(ws, N: int, H: int, device):
     return list(ws)
 
 
-def prefill(q, k, v, g, beta, cu_seqlens, state: KdaState, slot_in, slot_out=None, *, raw_gate=None, has_initial=None):
+def prefill(q, k, v, g, beta, cu_seqlens, state: KdaState, slot_in, slot_out=None, *, raw_gate=None, has_initial=None, checkpoint=None):
     """Chunked prefill against engine records: sequence n continues record ``slot_in[n]`` (negative: a
     fresh sequence at position 0) and leaves its record in ``slot_out[n]`` (default ``slot_in``; negative:
     discarded). Outputs ``o [T, H, 128]`` are bit for bit those of one ``forward`` over each whole
@@ -256,7 +264,7 @@ def prefill(q, k, v, g, beta, cu_seqlens, state: KdaState, slot_in, slot_out=Non
     si = _slots("slot_in", slot_in, nseq, q.device, cap)
     so = si if slot_out is None else _slots("slot_out", slot_out, nseq, q.device, cap)
     o, _ = forward(q, k, v, g, beta, cu_seqlens, None, records=state.data, slot_in=si, slot_out=so,
-                   raw_gate=raw_gate, has_initial=has_initial)
+                   raw_gate=raw_gate, has_initial=has_initial, checkpoint=checkpoint)
     return o
 
 

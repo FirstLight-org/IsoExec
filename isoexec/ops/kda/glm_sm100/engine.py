@@ -216,13 +216,12 @@ class KdaStatePool:
     def __init__(self, num_slots: int, local_heads: int, *, dtype=torch.bfloat16, device="cuda",
                  records: torch.Tensor | None = None, conv: torch.Tensor | None = None):
         self.H = local_heads
-        self.rec = ops.KdaState(1, local_heads, device) if records is not None else ops.KdaState(num_slots, local_heads, device)
-        if records is not None:   # an engine-allocated tensor (any 16-byte aligned slot stride)
-            self.rec.data = records
+        self.rec = ops.KdaState(num_slots, local_heads, device, data=records)
         D = 3 * local_heads * HEAD_DIM
         self.conv = torch.zeros(num_slots, D, 3, dtype=dtype, device=device) if conv is None else conv
-        if self.conv.shape[1:] != (D, 3):
-            raise ValueError(f"conv state must be [slots, {D}, 3] (dim-first)")
+        if (self.conv.shape != (num_slots, D, 3) or self.conv.device != self.rec.data.device
+                or self.conv.dtype != dtype):
+            raise ValueError(f"conv state must be [{num_slots}, {D}, 3] {dtype} on the records' device")
 
     @staticmethod
     def state_shapes(world: int, num_heads: int, conv_kernel_size: int = 4):
@@ -339,7 +338,8 @@ def batch_from_vllm(meta, null_block_id: int = 0) -> "EngineBatch":
         raise NotImplementedError("speculative multi-token decode is not served by the glm_sm100 engine path")
     decode = meta.num_prefills == 0
     return EngineBatch(meta.non_spec_query_start_loc, meta.non_spec_state_indices_tensor,
-                       None if decode else meta.has_initial_state, decode, null_block_id)
+                       None if decode else meta.has_initial_state, decode, null_block_id,
+                       getattr(meta, "checkpoint", None))
 
 
 # ---------------------------------------------------------------------------------------- the layer call
@@ -354,6 +354,7 @@ class EngineBatch:
     has_initial_state: torch.Tensor | None = None
     decode: bool = False
     null_block_id: int = -1
+    checkpoint: object | None = None  # vLLM MambaPrefillCheckpointMetadata, one row per non-spec request
 
 
 def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, pool: KdaStatePool | None = None,
@@ -416,8 +417,19 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
                                null_slot=batch.null_block_id)
     else:
         idx = batch.state_indices.to(torch.int32)
+        checkpoint = batch.checkpoint
+        destination = None
+        if checkpoint is not None:
+            # vLLM owns the target. Its exporter copies the pre-convolution windows from
+            # this call's qkv; the state kernel publishes the exact aligned recurrence.
+            from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
+
+            MambaPrefillCheckpointExporter().export(
+                checkpoint, raw_qkv=qkv, conv_state=pool.conv, cu_seqlens=cu,
+            )
+            destination = (checkpoint.checkpoint_offsets, checkpoint.state_indices.to(torch.int32).contiguous())
         core = ops.prefill(q, k, v, log_decay, beta, cu, pool.rec, idx, raw_gate=raw_gate,
-                           has_initial=batch.has_initial_state.to(torch.bool).contiguous())
+                           has_initial=batch.has_initial_state.to(torch.bool).contiguous(), checkpoint=destination)
     if packed is None:
         gate = linear(linear(x, shard.w_ga), shard.w_gb)
     normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)

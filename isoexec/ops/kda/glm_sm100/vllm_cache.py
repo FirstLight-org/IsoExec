@@ -1,0 +1,46 @@
+"""The scheduled KDA record and convolution window in vLLM-owned Mamba pages."""
+
+from dataclasses import replace
+
+from torch import nn
+from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+from .engine import KdaStatePool
+from .spec import CHUNK_LENGTH
+
+
+class ScheduledKdaStateLayer(nn.Module, MambaBase):
+    def __init__(self, name, local_heads, compilation_config):
+        super().__init__()
+        self.layer_name = self.prefix = name
+        self.heads = local_heads
+        self.kv_cache = ()
+        context = compilation_config.static_forward_context
+        if name in context:
+            raise ValueError(f"duplicate cache layer {name}")
+        context[name] = self
+
+    @property
+    def mamba_type(self):
+        return MambaAttentionBackendEnum.GDN_ATTN
+
+    def get_state_shape(self):
+        return KdaStatePool.state_shapes(1, self.heads)
+
+    def get_state_dtype(self):
+        return KdaStatePool.state_dtypes()
+
+    def get_prefill_checkpoint_alignment(self):
+        return CHUNK_LENGTH
+
+    def get_kv_cache_spec(self, config):
+        spec = super().get_kv_cache_spec(config)
+        return replace(spec, num_heads=self.heads, num_prefill_checkpoint_blocks=1,
+                       prefill_checkpoint_alignment=self.get_prefill_checkpoint_alignment())
+
+    def bind_kv_cache(self, raw):
+        super().bind_kv_cache(raw)
+        conv, records = self.kv_cache
+        self.pool = KdaStatePool(records.shape[0], self.heads, dtype=conv.dtype, device=records.device,
+                                 records=records, conv=conv)
