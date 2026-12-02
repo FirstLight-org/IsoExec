@@ -112,6 +112,7 @@ def copy_kv_cache_blocks_inplace(
 def install() -> bool:
     """Route vLLM's worker copy-on-write call sites (Model Runner V1 and V2) through this copy. A runner module
     imported later binds the replaced name; one already imported is rebound here."""
+    import os
     import sys
 
     from vllm.v1.worker import utils
@@ -119,7 +120,13 @@ def install() -> bool:
     stock = getattr(utils.copy_kv_cache_blocks_inplace, "_isoexec_stock", utils.copy_kv_cache_blocks_inplace)
 
     def copy(kv_caches, num_blocks, kv_cache_block_copies):
+        if kv_cache_block_copies and not copy.reported:
+            copy.reported = True
+            print(f"[ISOEXEC-KV-COPY] pid={os.getpid()} in-place copy-on-write, first step {len(kv_cache_block_copies)} "
+                  f"block pairs", flush=True)
         return copy_kv_cache_blocks_inplace(kv_caches, num_blocks, kv_cache_block_copies, fallback=stock)
+
+    copy.reported = False
 
     copy._isoexec_stock = stock
     utils.copy_kv_cache_blocks_inplace = copy
