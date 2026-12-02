@@ -104,9 +104,16 @@ the low 16 bits of S_c's fp32 pattern; SC = one carry bit per element, mma-fragm
 (transposed), d (transposed), kg (transposed), G, X rows, the open block's P rows and decay-factored
 earlier keys ki^b, beta, pos. **Prefill** reads a continuing sequence's open rows into its first chunk and
 re-evaluates the chunk from them. The last partial chunk can write its open rows directly to the destination
-when the GPU slot table shows one writer and no input reader. An in-place update, a destination read by a
-different sequence, or multiple writers uses a temporary buffer until the state pass. The record keeps the
-original layout and every live value uses the same scheduled operations. **Decode** (`csrc/decode_rec.cu`) evaluates row j = pos mod 64 from the
+when the GPU slot table shows one writer and no input reader. Open rows for a destination that a
+sequence reads stay in private carry until the state pass. Each nonnegative destination names an
+exclusive output record. Several requests may read the same incoming prefix.
+
+A multi-sequence call with a separate output-slot array supports swaps and longer cycles. Before
+the state pass starts writing, the engine saves each live source that another lane will overwrite.
+A nonempty sequence consumes the 67,584 bytes of its original boundary-state planes. A zero-token
+move consumes the entire 189,456-byte source, including padding. The temporary allocation reserves
+189,472 bytes per sequence and head for such a remap. The serving path passes one slot array in
+place and launches its existing state kernel directly. **Decode** (`csrc/decode_rec.cu`) evaluates row j = pos mod 64 from the
 record through the same recipe functions and mma placements, appends it, and closes the chunk into S_{c+1}
 at row 63. `record_state` materializes the forward's final-state formula from a record.
 

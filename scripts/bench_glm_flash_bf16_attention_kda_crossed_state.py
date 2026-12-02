@@ -23,12 +23,42 @@ def operands(lengths, heads):
     ]
 
 
+def smoke(frozen, local, identity):
+    src = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    dst = src.flip(0)
+    reference_slots = src + 2
+    base = ops.KdaState(5, 1)
+    for slot in (1, 2):
+        base.load_state(slot, torch.randn(1, 128, 128, device="cuda"))
+        torch.cuda.synchronize()
+    matched = []
+    for mode, lengths in (("zero", [0, 0]), ("explicit", [1, 2]), ("raw", [1, 2])):
+        x = operands(lengths, 1)
+        opts = {}
+        if mode == "raw":
+            x[3] = torch.randn_like(x[0])
+            opts["raw_gate"] = (torch.randn(128, device="cuda"), torch.randn(1, device="cuda"), -5.)
+        cu = cu_of(lengths)
+        pools = [ops.KdaState(5, 1), ops.KdaState(5, 1)]
+        outputs = []
+        for i, (provider, target) in enumerate(((frozen, reference_slots), (local, dst))):
+            pools[i].data.copy_(base.data)
+            pools[i].data[target.long()] = base.data[dst.long()]
+            with patch.object(ops, "extension", return_value=provider):
+                outputs.append(ops.prefill(*x, cu, pools[i], src, target, **opts))
+                torch.cuda.synchronize()
+        assert differences(*outputs) == differences(pools[0].data[reference_slots.long()], pools[1].data[dst.long()]) == 0
+        matched.append(mode)
+    print(json.dumps(dict(control=identity, batch=2, heads=1, synchronized=True, matched=matched)), flush=True)
+
+
 @torch.inference_mode()
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--control-tree", type=Path, required=True)
     p.add_argument("--heads", type=int, default=8)
     p.add_argument("--batch", type=int, default=33)
+    p.add_argument("--smoke", action="store_true", help="two requests, one head, synchronize after each call")
     p.add_argument("--mutate-metadata", action="store_true",
                    help="replay one graph with changed sources, destinations, forks and validity masks")
     p.add_argument("--determine-baseline", action="store_true",
@@ -39,6 +69,8 @@ def main():
     n, h = a.batch, a.heads
     torch.manual_seed(4191 + h)
     frozen, identity = frozen_kda_extension(a.control_tree)
+    if a.smoke:
+        return smoke(frozen, ops.extension(), identity)
     provider = frozen if a.determine_baseline else ops.extension()
     with torch.device("cuda"):
         src = torch.arange(1, n + 1, dtype=torch.int32)

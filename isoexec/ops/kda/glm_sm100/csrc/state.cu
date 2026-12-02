@@ -93,7 +93,7 @@ __global__ void snapshot_crossed_slots(FwdParams p, char *snapshots) {
   }
   __syncthreads();
   if (!copy) return;
-  const int64_t bytes = p.plan.cu[n+1] == p.plan.cu[n] ? Rec::BYTES : Rec::KB;
+  const int64_t bytes = p.plan.cu[n + 1] == p.plan.cu[n] ? Rec::BYTES : Rec::KB;
   const uint4 *in = reinterpret_cast<const uint4 *>(p.plan.rec.rec(src, h));
   uint4 *out = reinterpret_cast<uint4 *>(record);
   for (int64_t i = tid; i < bytes / 16; i += blockDim.x) out[i] = in[i];
@@ -348,7 +348,11 @@ __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p, const ch
   }
 }
 
-void state_launch(const FwdParams &p, char *snapshots, cudaStream_t stream) {
+void snapshot_launch(const FwdParams &p, char *snapshots, cudaStream_t stream) {
+  snapshot_crossed_slots<<<dim3(p.H, p.plan.nseq), THREADS, 0, stream>>>(p, snapshots);
+}
+
+void state_launch(const FwdParams &p, const char *snapshots, cudaStream_t stream) {
   static std::once_flag attr[64];  // the attribute is per device
   int attr_dev = 0;
   cudaGetDevice(&attr_dev);
@@ -358,10 +362,8 @@ void state_launch(const FwdParams &p, char *snapshots, cudaStream_t stream) {
     cudaFuncSetAttribute(state_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
   });
   dim3 grid(p.H * (D / BV), p.plan.nseq);
-  if (snapshots) {
-    snapshot_crossed_slots<<<dim3(p.H, p.plan.nseq), THREADS, 0, stream>>>(p, snapshots);
-    state_kernel<true, true><<<grid, THREADS, SMEM, stream>>>(p, snapshots);
-  } else if (p.plan.rec.base) state_kernel<true><<<grid, THREADS, SMEM, stream>>>(p);
+  if (snapshots) state_kernel<true, true><<<grid, THREADS, SMEM, stream>>>(p, snapshots);
+  else if (p.plan.rec.base) state_kernel<true><<<grid, THREADS, SMEM, stream>>>(p);
   else state_kernel<false><<<grid, THREADS, SMEM, stream>>>(p);
 }
 
