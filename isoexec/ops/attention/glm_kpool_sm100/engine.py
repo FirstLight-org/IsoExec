@@ -98,14 +98,15 @@ def cache_rows(block_table: torch.Tensor, positions: torch.Tensor) -> torch.Tens
 def write(cache: PagedCache, block_table, positions, *, latent=None, k=None, gate=None):
     """Append tokens: row r of each operand goes to logical position ``positions[r]`` of block-table row
     ``block_table[r]``. The fp8 latent is quantized per token (the bytes do not depend on the batch). Capture-safe."""
-    rows = cache_rows(block_table, positions)
     if not cache.latent.is_contiguous():
-        block = rows // PAGE
-        offset = rows % PAGE
-        for data, plane in ((latent, cache.latent), (k, cache.k), (gate, cache.gate)):
-            if data is not None:
-                plane[block, offset] = data
+        # Pages of other layers interleave: one launch translates each token through the block table and copies
+        # its three rows (the same bytes the compact path's three copies store).
+        if cache.fp8 or latent is None or k is None or gate is None:
+            raise ValueError("interleaved sparse caches take the bf16 latent, key and gate of every token together")
+        ops._sel().write_paged(cache.latent, cache.k, cache.gate, block_table, positions.contiguous(),
+                               latent.to(torch.bfloat16).contiguous(), k.contiguous(), gate.contiguous(), PAGE)
         return
+    rows = cache_rows(block_table, positions)
     if latent is not None:
         if cache.fp8:
             cache.latent.view(-1, ab.FP8_BYTES).index_copy_(0, rows, ab.quantize_latent(latent))
@@ -123,10 +124,7 @@ def write_rows(cache: PagedCache, rows, latent, k, gate):
     if cache.fp8:
         raise ValueError("write_rows serves the bf16 latent cache")
     if not cache.latent.is_contiguous():
-        block, offset = rows // PAGE, rows % PAGE
-        for plane, data in ((cache.latent, latent), (cache.k, k), (cache.gate, gate)):
-            plane[block, offset] = data
-        return
+        raise ValueError("write_rows serves compact pages; interleaved caches are written through the block table")
     ops._sel().write_rows(cache.latent.view(-1, D_LAT), cache.k.view(-1, D_IDX), cache.gate.view(-1, D_IDX), rows,
                           latent.contiguous(), k.contiguous(), gate.contiguous())
 
@@ -156,14 +154,22 @@ def select(q_idx, w_idx, cache: PagedCache, block_table, kv_len, *, topk=TOPK, p
     return table, lists
 
 
-def causal_members(block_table, positions):
-    """Physical ABS list for zero-based causal rows whose page-table capacity is at most TOPK."""
-    return ops._sel().causal_members(positions.to(torch.int32).contiguous(), block_table, PAGE, TOPK, ab.KCAP)
+def latent_pitch(cache: PagedCache) -> int:
+    """Latent rows between consecutive physical blocks: ``PAGE`` for compact pages."""
+    return PAGE if cache.fp8 or cache.latent.is_contiguous() else cache.latent.stride(0) // D_LAT
 
 
-def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None, member_lengths=None):
-    """Attention rows over the paged latent: ``q`` [R, H, 256], ``lists`` [R, KCAP] from ``select``."""
-    if not cache.latent.is_contiguous():
+def causal_members(block_table, positions, pitch=PAGE):
+    """Physical ABS list for zero-based causal rows whose page-table capacity is at most TOPK: stored latent rows of
+    blocks ``pitch`` rows apart."""
+    return ops._sel().causal_members(positions.to(torch.int32).contiguous(), block_table, PAGE, TOPK, ab.KCAP,
+                                     -1 if pitch == PAGE else int(pitch))
+
+
+def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None, member_lengths=None, stored=False):
+    """Attention rows over the paged latent: ``q`` [R, H, 256], ``lists`` [R, KCAP] from ``select`` (compact page
+    rows), or stored latent rows (``stored``, e.g. ``causal_members`` at the cache's pitch)."""
+    if not stored and not cache.latent.is_contiguous():
         pitch = cache.latent.stride(0) // D_LAT
         # Logical members stay in canonical order. A negative member remains padding.
         lists = torch.where(lists >= 0, lists // PAGE * pitch + lists % PAGE, -1)
@@ -187,14 +193,14 @@ def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx,
     count.scatter_reduce_(0, req.long(), kv_len, reduce="amax", include_self=True)
     update_pools(cache, ape, block_tables, torch.where(count > 0, count, pool_from.to(torch.int32) * POOL), pool_from)
     if short_members:
-        members = causal_members(bt_rows, positions)
+        members = causal_members(bt_rows, positions, latent_pitch(cache))
     else:
         _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len)
         members = lists[:, 0]
     # The physical page-table width bounds each request across every replay, including prefix hits.
     return abs_attention(q, cache, weight, members, max_members=block_tables.shape[1] * PAGE,
-                         member_lengths=kv_len if short_members and not cache.fp8 else None)
+                         member_lengths=kv_len if short_members and not cache.fp8 else None, stored=short_members)
 
 
-__all__ = ["PAGE", "PagedCache", "abs_attention", "allocate", "cache_rows", "select", "step", "update_pools", "write",
-           "write_rows"]
+__all__ = ["PAGE", "PagedCache", "abs_attention", "allocate", "cache_rows", "latent_pitch", "select", "step",
+           "update_pools", "write", "write_rows"]

@@ -166,7 +166,31 @@ __device__ __forceinline__ uint2 convolve_four(uint2 raw, uint16_t *window, cons
   return make_uint2(pack(out[0], out[1]), pack(out[2], out[3]));
 }
 
-template <bool CONV>
+// convolve_four over a tap-major window: the same three taps of the same four channels, read as one 8-byte
+// word per tap, the same preact / SiLU / rounding, and the same left shift of each channel's window.
+__device__ __forceinline__ uint2 convolve_four_taps(uint2 raw, uint16_t *window, int64_t tap_stride,
+                                                    const float *weights) {
+  uint2 *oldest = reinterpret_cast<uint2 *>(window), *middle = reinterpret_cast<uint2 *>(window + tap_stride),
+        *newest = reinterpret_cast<uint2 *>(window + 2 * tap_stride);
+  const uint2 a = *oldest, b = *middle, c = *newest;
+  const uint16_t t0[4] = {lo16(a.x), hi16(a.x), lo16(a.y), hi16(a.y)};
+  const uint16_t t1[4] = {lo16(b.x), hi16(b.x), lo16(b.y), hi16(b.y)};
+  const uint16_t t2[4] = {lo16(c.x), hi16(c.x), lo16(c.y), hi16(c.y)};
+  const uint16_t input[4] = {lo16(raw.x), hi16(raw.x), lo16(raw.y), hi16(raw.y)};
+  uint16_t out[4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 w = reinterpret_cast<const float4 *>(weights)[i];
+    const float z = conv_sm100::preact(bf(t0[i]), bf(t1[i]), bf(t2[i]), bf(input[i]), w.x, w.y, w.z, w.w);
+    out[i] = rn(conv_sm100::silu(z));
+  }
+  *oldest = b;
+  *middle = c;
+  *newest = raw;
+  return make_uint2(pack(out[0], out[1]), pack(out[2], out[3]));
+}
+
+template <bool CONV, bool TAP_MAJOR = false>
 __device__ __forceinline__ void decode_row_body(DecRecParams p) {
   extern __shared__ __align__(128) char smem[];
   using namespace rowk;
@@ -187,8 +211,12 @@ __device__ __forceinline__ void decode_row_body(DecRecParams p) {
     if constexpr (CONV) {
       const int part = warp == 0 ? 1 : (warp == 1 ? 0 : 2);  // packed columns are Q, K, V
       const int c = (part * p.H + h) * D + 4 * lane;
-      rowin = convolve_four(rowin, p.conv_state + int64_t(slot) * p.conv_slot_stride + 3 * c,
-                           p.conv_weight + 4 * c);
+      if constexpr (TAP_MAJOR)
+        rowin = convolve_four_taps(rowin, p.conv_state + int64_t(slot) * p.conv_slot_stride + c, p.conv_tap_stride,
+                                   p.conv_weight + 4 * c);
+      else
+        rowin = convolve_four(rowin, p.conv_state + int64_t(slot) * p.conv_slot_stride + 3 * c,
+                             p.conv_weight + 4 * c);
     }
   }
   float gin, bin;
@@ -517,6 +545,9 @@ __device__ __forceinline__ void decode_row_body(DecRecParams p) {
 
 __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p) { decode_row_body<false>(p); }
 __global__ void __launch_bounds__(rowk::RT, 5) decode_conv_row_kernel(DecRecParams p) { decode_row_body<true>(p); }
+__global__ void __launch_bounds__(rowk::RT, 5) decode_conv_taps_row_kernel(DecRecParams p) {
+  decode_row_body<true, true>(p);
+}
 
 // ============================================================================ the state pass
 // The part of the step that reads the state: a persistent grid over (sequence, head, 32-column value slice),
@@ -809,6 +840,7 @@ void decode_rec_launch(const DecRecParams &p, cudaStream_t stream) {
   if (!grid_cap) {
     cudaFuncSetAttribute(decode_row_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, rowk::SMEM);
     cudaFuncSetAttribute(decode_conv_row_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, rowk::SMEM);
+    cudaFuncSetAttribute(decode_conv_taps_row_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, rowk::SMEM);
     cudaFuncSetAttribute(decode_state_rec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, stk::SMEM);
     int dev = 0, sms = 0, per = 0;
     cudaGetDevice(&dev);
@@ -817,7 +849,9 @@ void decode_rec_launch(const DecRecParams &p, cudaStream_t stream) {
     grid_cap = sms * (per > 0 ? per : 1);
   }
   if (p.N <= 0) return;
-  if (p.conv_state) decode_conv_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
+  if (p.conv_state && p.conv_tap_stride)
+    decode_conv_taps_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
+  else if (p.conv_state) decode_conv_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
   else decode_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
   const long items = long(p.N) * p.H * stk::NV;
   decode_state_rec_kernel<<<int(items < grid_cap ? items : grid_cap), stk::ST, stk::SMEM, stream>>>(p);

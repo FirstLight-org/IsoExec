@@ -32,5 +32,8 @@ struct DecRecParams {
   uint16_t *conv_state;  // BF16 [slot][3*H*D][3], arbitrary page stride
   const float *conv_weight;  // FP32 [3*H*D][4]
   int64_t conv_slot_stride;
+  // 0: channel-major windows [slot][3*H*D][3]. Otherwise tap-major [slot][3][conv_tap_stride] (vLLM's
+  // state-length-first conv layout): tap t of channel c at t * conv_tap_stride + c.
+  int64_t conv_tap_stride;
 };
 }  // namespace kda_sm100

@@ -307,12 +307,12 @@ def _decode_fused(shard: KdaShard, x, batch, pool):
     T, Hl, K = x.shape[0], shard.H, HEAD_DIM
     HK = Hl * K
     y = _packed_input_projection(shard, x)                                  # [T, 3HK + 256 + H + pad]
-    # A channel-major cache is consumed by the same CTA that evaluates its KDA head.
-    # Other supported strides retain the standalone convolution update.
+    # A channel-major or tap-major (vLLM's state-length-first) cache is consumed by the same CTA that evaluates
+    # its KDA head. Other supported strides retain the standalone convolution update.
     w, state = shard.conv_w, pool.conv
     convolution = None
     if (state.shape[0] == pool.rec.data.shape[0] and state.dtype == torch.bfloat16 and
-            state.stride()[-2:] == (3, 1) and state.stride(0) >= 9 * HK and state.stride(0) % 4 == 0 and
+            state.stride()[-2:] in ((3, 1), (1, 3 * HK)) and state.stride(0) >= 9 * HK and state.stride(0) % 4 == 0 and
             state.data_ptr() % 8 == 0 and w.shape == (3 * HK, 4) and w.dtype == torch.float32 and
             w.is_contiguous() and w.data_ptr() % 16 == 0):
         mixed = y[:, :3 * HK]

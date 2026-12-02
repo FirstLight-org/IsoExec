@@ -195,16 +195,20 @@ void decode_rec_fused(const at::Tensor &q, const at::Tensor &k, const at::Tensor
   TORCH_CHECK(conv_state.has_value() == conv_weight.has_value(), "supply both convolution operands");
   if (conv_state) {
     const auto &st = *conv_state, &w = *conv_weight;
+    // Channel-major [slot][3HD][3] or tap-major [slot][3][3HD] (vLLM's state-length-first layout) windows.
+    const bool channel_major = st.dim() == 3 && st.stride(1) == 3 && st.stride(2) == 1;
+    const bool tap_major = st.dim() == 3 && st.stride(1) == 1 && st.stride(2) == 3 * H * 128;
     TORCH_CHECK(st.device() == q.device() && w.device() == q.device() && st.scalar_type() == at::kBFloat16 &&
                 st.dim() == 3 && st.size(0) == rec.size(0) && st.size(1) == 3 * H * 128 && st.size(2) == 3 &&
-                st.stride(1) == 3 && st.stride(2) == 1 && st.stride(0) >= 9 * H * 128 &&
+                (channel_major || tap_major) && st.stride(0) >= 9 * H * 128 &&
                 st.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(st.data_ptr()) % 8 == 0 &&
                 w.scalar_type() == at::kFloat && w.dim() == 2 && w.size(0) == 3 * H * 128 &&
                 w.size(1) == 4 && w.is_contiguous() && reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
-                "fused KDA convolution requires BF16 channel-major windows and aligned FP32 four-tap weights");
+                "fused KDA convolution requires BF16 channel- or tap-major windows and aligned FP32 four-tap weights");
     p.conv_state = ptr<uint16_t>(st);
     p.conv_weight = ptr<const float>(w);
     p.conv_slot_stride = st.stride(0);
+    p.conv_tap_stride = tap_major ? st.stride(2) : 0;
   }
   decode_rec_launch(p, at::cuda::getCurrentCUDAStream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();

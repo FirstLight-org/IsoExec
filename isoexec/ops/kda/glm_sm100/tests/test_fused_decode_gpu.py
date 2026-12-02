@@ -60,6 +60,40 @@ def test_fused_decode_bitwise_eager(H, world):
     assert torch.equal(pools[0].conv.view(torch.uint8), pools[1].conv.view(torch.uint8))
 
 
+@pytest.mark.parametrize("H", [64, 16, 8])
+def test_fused_decode_over_paged_tap_major_windows_is_the_unfused_path(H):
+    """vLLM's state-length-first conv layout inside a wider per-slot page: the fused row kernel reads and shifts the
+    tap-major windows in place, and every output, record byte and window equals the unfused channel-major path's
+    across a chunk close, with a NULL lane."""
+    _gpu()
+    torch.manual_seed(1)
+    base = _shard(H, 51 + H, 64 // H)
+    fused = _fused(base)
+    D = 3 * H * 128
+    N, slots_n = 9, 12
+    pages = torch.zeros(slots_n, 9 * D + 64, device="cuda", dtype=torch.bfloat16)
+    windows = pages[:, :3 * D].view(slots_n, 3, D).transpose(1, 2)
+    windows.copy_(torch.randn(slots_n, D, 3, device="cuda").to(torch.bfloat16))
+    pools = [E.KdaStatePool(slots_n, H, conv=windows.contiguous(), device="cuda"),
+             E.KdaStatePool(slots_n, H, conv=windows, device="cuda")]
+    assert pools[1].conv.stride()[1:] == (1, D)
+    slots = torch.tensor([3, 1, 0, 7, 5, 11, 2, 9, 4], dtype=torch.int32, device="cuda")   # lane 2: NULL block 0
+    batch = E.EngineBatch(None, slots, None, True, 0)
+    from unittest.mock import patch
+    from isoexec.ops.gdn.conv_sm100 import ops as conv
+    with torch.no_grad():
+        for step in range(70):             # crosses the chunk close at row 63
+            x = (torch.randn(N, HIDDEN, device="cuda") * 2).to(torch.bfloat16)
+            a = E.forward(base, x, batch, pools[0])
+            with patch.object(conv, "update", wraps=conv.update) as separate:
+                b = E.forward(fused, x, batch, pools[1])
+            assert separate.call_count == 0
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), step
+    assert torch.equal(pools[0].rec.data, pools[1].rec.data)
+    assert torch.equal(pools[0].conv.view(torch.uint8), pools[1].conv.contiguous().view(torch.uint8))
+    assert not pages[:, 3 * D:].any()      # nothing past the windows is written
+
+
 @pytest.mark.parametrize("reducer", ["chunk", "token"])
 @pytest.mark.parametrize("H,world", [(4, 8), (12, 4), (1, 8)])
 def test_fused_decode_with_local_heads_not_a_multiple_of_8_is_the_unfused_path(reducer, H, world):
@@ -136,7 +170,7 @@ def test_convolution_row_dispatch_preserves_both_cache_buffers(layout):
         ref = E.forward(base, x, batch, pools[0])
         with patch.object(conv, "update", wraps=conv.update) as separate:
             answer = E.forward(candidate, x, batch, pools[1])
-        assert separate.call_count == (0 if layout == "channel-major" else 1)
+        assert separate.call_count == (0 if layout in ("channel-major", "tap-major") else 1)
     assert torch.equal(answer.view(torch.uint8), ref.view(torch.uint8))
     assert torch.equal(pools[0].rec.data, pools[1].rec.data)
     assert torch.equal(pools[0].conv.contiguous().view(torch.uint8), pools[1].conv.contiguous().view(torch.uint8))

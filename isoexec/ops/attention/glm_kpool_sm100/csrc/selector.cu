@@ -543,14 +543,18 @@ __global__ void causal_members_kernel(const int* positions, Paging pg, int width
     }
 }
 
+// ``token_pitch``: latent rows between consecutive physical blocks (page for compact pages, more when other layers'
+// pages interleave). The members are then the stored rows the absorbed leaf reads.
 torch::Tensor causal_members(torch::Tensor positions, torch::Tensor block_table, int64_t page,
-                             int64_t topk, int64_t width) {
+                             int64_t topk, int64_t width, int64_t token_pitch) {
     TORCH_CHECK(positions.dim() == 1 && positions.is_cuda() && positions.is_contiguous() &&
                 positions.scalar_type() == torch::kInt32 && positions.device() == block_table.device(),
                 "positions: contiguous device int32 [rows], on the page-table device");
     const int64_t rows = positions.numel();
     c10::cuda::CUDAGuard guard(positions.device());
     Paging pg = make_paging(block_table, page, 1, rows);
+    TORCH_CHECK(token_pitch == -1 || token_pitch >= page, "causal members: a block pitch of at least one page");
+    if (token_pitch != -1) pg.token_pitch = token_pitch;
     const int64_t bound = block_table.size(1) * page;
     TORCH_CHECK(bound > 0 && bound <= topk && width >= topk && width <= INT_MAX && rows * ((width + 255) / 256) <= INT_MAX,
                 "causal ABS members require one page through topk tokens of capacity and a full output row");
@@ -784,6 +788,61 @@ __global__ void __launch_bounds__(128) write_rows_kernel(const int64_t* __restri
     }
 }
 
+// The same per-token copies addressed through the block table: token t goes to offset positions[t] % page of
+// block bt[t][positions[t] / page] in each of the three caches, whose blocks may sit at any whole-row pitch.
+template <typename Pos>
+__global__ void __launch_bounds__(128) write_paged_kernel(const int* __restrict__ bt, int64_t bt_stride,
+                                                          const Pos* __restrict__ positions, int page,
+                                                          const uint4* __restrict__ lat, const uint4* __restrict__ k,
+                                                          const uint4* __restrict__ gate, uint4* __restrict__ c_lat,
+                                                          uint4* __restrict__ c_k, uint4* __restrict__ c_gate,
+                                                          int64_t lat_pitch, int64_t di_pitch, int lat_v, int di_v) {
+    const int64_t t = blockIdx.x, pos = positions[t];
+    const int64_t block = bt[t * bt_stride + pos / page], offset = pos % page;
+    uint4* dl = c_lat + block * lat_pitch + offset * lat_v;
+    uint4* dk = c_k + block * di_pitch + offset * di_v;
+    uint4* dg = c_gate + block * di_pitch + offset * di_v;
+    for (int i = threadIdx.x; i < lat_v; i += blockDim.x) dl[i] = lat[t * lat_v + i];
+    for (int i = threadIdx.x; i < di_v; i += blockDim.x) {
+        dk[i] = k[t * di_v + i];
+        dg[i] = gate[t * di_v + i];
+    }
+}
+
+void write_paged(torch::Tensor c_lat, torch::Tensor c_k, torch::Tensor c_gate, torch::Tensor block_table,
+                 torch::Tensor positions, torch::Tensor lat, torch::Tensor k, torch::Tensor gate, int64_t page) {
+    const int64_t T = positions.numel();
+    TORCH_CHECK(positions.is_cuda() && positions.dim() == 1 && positions.is_contiguous() &&
+                (positions.scalar_type() == torch::kInt32 || positions.scalar_type() == torch::kInt64),
+                "write_paged: int32 or int64 device positions [T]");
+    TORCH_CHECK(block_table.is_cuda() && block_table.scalar_type() == torch::kInt32 && block_table.dim() == 2 &&
+                block_table.stride(1) == 1 && block_table.size(0) == T, "write_paged: device int32 block table [T, blocks]");
+    for (auto* t : {&lat, &k, &gate})
+        TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->dim() == 2 &&
+                    t->size(0) == T && t->size(1) % 8 == 0, "write_paged: contiguous bf16 token operands [T, width % 8 == 0]");
+    for (auto* c : {&c_lat, &c_k, &c_gate})
+        TORCH_CHECK(c->is_cuda() && c->scalar_type() == torch::kBFloat16 && c->dim() == 3 && c->size(1) == page &&
+                    c->stride(2) == 1 && c->stride(1) == c->size(2) && c->stride(0) % 8 == 0 &&
+                    reinterpret_cast<uintptr_t>(c->data_ptr()) % 16 == 0 && c->size(0) == c_lat.size(0),
+                    "write_paged: bf16 caches [blocks, page, width] with compact pages and a 16-byte block pitch");
+    TORCH_CHECK(lat.size(1) == c_lat.size(2) && k.size(1) == c_k.size(2) && gate.size(1) == c_gate.size(2) &&
+                c_k.size(2) == c_gate.size(2) && c_k.stride(0) == c_gate.stride(0),
+                "write_paged: token widths match the caches; key and gate share a block pitch");
+    if (T == 0) return;
+    c10::cuda::CUDAGuard guard(positions.device());
+    auto launch = [&](auto* pos) {
+        write_paged_kernel<<<unsigned(T), 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+            block_table.data_ptr<int>(), block_table.stride(0), pos, int(page),
+            reinterpret_cast<const uint4*>(lat.data_ptr()), reinterpret_cast<const uint4*>(k.data_ptr()),
+            reinterpret_cast<const uint4*>(gate.data_ptr()), reinterpret_cast<uint4*>(c_lat.data_ptr()),
+            reinterpret_cast<uint4*>(c_k.data_ptr()), reinterpret_cast<uint4*>(c_gate.data_ptr()),
+            c_lat.stride(0) / 8, c_k.stride(0) / 8, int(lat.size(1) / 8), int(k.size(1) / 8));
+    };
+    if (positions.scalar_type() == torch::kInt32) launch(positions.data_ptr<int>());
+    else launch(positions.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void write_rows(torch::Tensor c_lat, torch::Tensor c_k, torch::Tensor c_gate, torch::Tensor rows, torch::Tensor lat,
                 torch::Tensor k, torch::Tensor gate) {
     const int64_t T = rows.numel();
@@ -812,7 +871,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("pool_paged", &glm_kpool::pool_paged);
     m.def("score", &glm_kpool::score);
     m.def("score_cfg", &glm_kpool::score_cfg);
-    m.def("causal_members", &glm_kpool::causal_members);
+    m.def("causal_members", &glm_kpool::causal_members, pybind11::arg("positions"), pybind11::arg("block_table"),
+          pybind11::arg("page"), pybind11::arg("topk"), pybind11::arg("width"), pybind11::arg("token_pitch") = -1);
     m.def("topk_table", &glm_kpool::topk_table);
     m.def("write_rows", &glm_kpool::write_rows);
+    m.def("write_paged", &glm_kpool::write_paged);
 }
