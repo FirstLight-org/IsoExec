@@ -213,6 +213,8 @@ sm100_bf16_mega_moe_impl(void* y,
     // Replicated mode returns the BF16 roots as they are: the combine widens them before the FP32 weight multiply, so
     // the bits equal the FP32 transport's at half the bytes.
     constexpr bool kFp32Returns = kWeightAfterDown and kNumRanks > 1 and not kReplicated;
+    // Replicated broadcast buffer: a row's routed slots then the shared expert's (`[row][slot]`)
+    constexpr uint32_t kNumBcastSlots = kNumTopk + (kNumSharedExperts > 0 ? 1u : 0u);
 
     // Workspaces and Buffer
     const auto buffer = layout::MegaMoEBuffer(
@@ -527,11 +529,14 @@ sm100_bf16_mega_moe_impl(void* y,
             uint32_t iso_pulled = 0;
             if (block_prefix[kNumExpertsPerRank] <= kNumRingBlocks) {
                 // The whole pool fits the ring (decode): no slot is ever reused, so each warp allocates its rows'
-                // slots and copies the rows right away (one load of a row for all of its local experts)
-                for (uint32_t base = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp; base < num_rows;
-                     base += kNumGlobalWarps * kNumTokensPerWarp) {
+                // slots and copies the rows right away (one load of a row for all of its local experts). Rows go one
+                // per warp, SMs first, while there are warps for them (the copies spread over the device), else
+                // `kNumTokensPerWarp` per warp step
+                const uint32_t rows_per_step = num_rows <= kNumGlobalWarps ? 1u : kNumTokensPerWarp;
+                for (uint32_t base = (warp_idx * kNumSMs + sm_idx) * rows_per_step; base < num_rows;
+                     base += kNumGlobalWarps * rows_per_step) {
                     const uint32_t lane_row = base + lane_idx / kNumTopk, lane_slot = lane_idx % kNumTopk;
-                    const bool lane_valid = lane_idx < kNumTokensPerWarp * kNumTopk and lane_row < num_rows;
+                    const bool lane_valid = lane_idx / kNumTopk < rows_per_step and lane_idx < kNumTokensPerWarp * kNumTopk and lane_row < num_rows;
                     const uint32_t local = lane_valid ? local_expert(lane_row, lane_slot) : 0xffffffffu;
                     const bool is_local = local < kNumExpertsPerRank;
                     const uint32_t local_mask = __ballot_sync(0xffffffff, is_local);
@@ -540,7 +545,7 @@ sm100_bf16_mega_moe_impl(void* y,
                     // local slot's route weight
                     #pragma unroll
                     for (uint32_t r = 0; r < kNumTokensPerWarp; ++ r) {
-                        if (((local_mask >> (r * kNumTopk)) & kRowSlotMask) and base + r < num_rows) {
+                        if (((local_mask >> (r * kNumTopk)) & kRowSlotMask) and r < rows_per_step and base + r < num_rows) {
                             const auto row_ptr = reinterpret_cast<const uint8_t*>(replicated.x) +
                                                  static_cast<uint64_t>(base + r) * replicated.x_stride * sizeof(nv_bfloat16);
                             for (uint32_t offset = lane_idx * 128; offset < kHiddenBytes; offset += 32 * 128)
@@ -559,7 +564,7 @@ sm100_bf16_mega_moe_impl(void* y,
                     for (uint32_t r = 0; r < kNumTokensPerWarp; ++ r) {
                         const uint32_t src_row = base + r;
                         const uint32_t slot_mask = local_mask & (kRowSlotMask << (r * kNumTopk));
-                        if (src_row >= num_rows or slot_mask == 0)
+                        if (r >= rows_per_step or src_row >= num_rows or slot_mask == 0)
                             continue;
                         if (ISOEXEC_MEGA_TRACE and iso_pulled == 0 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(3);
                         iso_pulled += __popc(slot_mask);
@@ -1342,6 +1347,37 @@ sm100_bf16_mega_moe_impl(void* y,
         if constexpr (not kReplicated)
             ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
+        // Replicated decode: while the router still runs (programmatic launch), the last epilogue warp of every SM reads
+        // one word of each page this launch's head and tail will touch first (the routes, the input and output rows,
+        // the pools, the broadcast buffers and counters of every rank), so their address translations are in place
+        // before they are on the critical path. The values are discarded (a read of a page another kernel is still
+        // writing returns some value, never a fault).
+        if constexpr (kReplicated) {
+            if (replicated.num_rows <= layout::kIsoexecBroadcastRows and epilogue_warp_idx == kNumEpilogueWarps - 1) {
+                const void* page = nullptr;
+                if (lane_idx == 0) page = replicated.topk_idx;
+                if (lane_idx == 1) page = replicated.topk_weights;
+                if (lane_idx == 2) page = replicated.x;
+                if (lane_idx == 3) page = y;
+                if (lane_idx == 4) page = buffer.l1_token_buffer.get_base_ptr();
+                if (lane_idx == 5) page = buffer.l2_token_buffer.get_base_ptr();
+                if (lane_idx == 6) page = workspace.get_isoexec_producers_done_ptr();
+                DG_STATIC_ASSERT(kNumRanks <= 8, "Warm-up lanes");
+                if (lane_idx >= 8 and lane_idx < 8 + kNumRanks)
+                    page = sym_buffer.map(buffer.isoexec_bcast_buffer.get_base_ptr(), lane_idx - 8);
+                if (lane_idx >= 16 and lane_idx < 16 + kNumRanks)
+                    page = sym_buffer.map(workspace.get_isoexec_producers_done_ptr(), lane_idx - 16);
+                if (lane_idx >= 24 and lane_idx < 24 + kNumRanks)
+                    page = sym_buffer.map(buffer.shared_l2_token_buffer.get_base_ptr(), lane_idx - 24);
+                uint32_t sink = 0;
+                if (page != nullptr)
+                    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(sink) : "l"(page) : "memory");
+                // (wait here, idle, rather than wherever the register is reused)
+                asm volatile("" :: "r"(sink));
+                __syncwarp();
+            }
+        }
+
         // Replicated mode: this rank writes into a peer's buffers in launch t only after every peer published that it
         // finished launch t - 1 (so no rank is ever more than one launch ahead in a peer's buffers)
         bool peers_ready = not kReplicated;
@@ -1736,7 +1772,7 @@ sm100_bf16_mega_moe_impl(void* y,
                                     const uint32_t row = isoexec_replicated::home_begin(dst_rank_idx, replicated.num_rows, kNumRanks) +
                                                          dst_token_idx;
                                     const auto dst_ptr = math::advance_ptr<float4>(
-                                        buffer.isoexec_bcast_buffer.get_rank_buffer(dst_topk_idx).get_data_buffer(row).get_base_ptr(),
+                                        buffer.isoexec_bcast_buffer.get_data_buffer(row * kNumBcastSlots + dst_topk_idx).get_base_ptr(),
                                         n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) +
                                         (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
                                     #pragma unroll
@@ -1902,7 +1938,7 @@ sm100_bf16_mega_moe_impl(void* y,
                     } else if (lane_idx == kNumMaxContributions + 1) {
                         line = replicated.topk_weights + route_offset;
                     } else if (lane_idx < kNumMaxContributions) {
-                        line = (broadcast ? buffer.isoexec_bcast_buffer.get_rank_buffer(lane_idx).get_data_buffer(row) :
+                        line = (broadcast ? buffer.isoexec_bcast_buffer.get_data_buffer(row * kNumBcastSlots + lane_idx) :
                                             buffer.combine_token_buffer.get_rank_buffer(lane_idx).get_data_buffer(token_idx))
                                .template get_base_ptr<uint8_t>() + chunk_idx * kCombineChunkBytes;
                     } else if (lane_idx == 31) {
@@ -1915,18 +1951,26 @@ sm100_bf16_mega_moe_impl(void* y,
                     }
                     wait_peers();
                 }
-                const auto producers = workspace.get_isoexec_producers_done_ptr();
-                isoexec_replicated::wait([&]() { return isoexec_replicated::ld_acquire_sys(producers) >= system_target; }, [&]() {
-                    if (lane_idx == 0)
-                        printf("IsoExec MegaMoE replicated combine timeout: rank=%u producers=%llu expected=%llu tag=%llu\n",
-                               sym_buffer.rank_idx, static_cast<unsigned long long>(*producers),
-                               static_cast<unsigned long long>(system_target), static_cast<unsigned long long>(launch_tag));
-                });
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-                if (ISOEXEC_MEGA_TRACE and epilogue_warp_idx == 0 and lane_idx == 0) ISO_TRACE(22);
-                wait_peers();
             }
-            for (uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx; item < num_items; item += kNumSMs * kNumEpilogueWarps) {
+            // Broadcast (decode): the first chunk is folded twice, a dry pass on whatever the buffers hold while the last
+            // producers finish (its result goes to this rank's unused push region and is never read), then for real;
+            // the dry pass brings the fold's instructions and translations in, so the real one runs warm
+            bool dry = broadcast and epilogue_warp_idx * kNumSMs + sm_idx < num_items;
+            bool produced = false;
+            for (uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx; item < num_items; ) {
+                if (not dry and not produced) {
+                    const auto producers = workspace.get_isoexec_producers_done_ptr();
+                    isoexec_replicated::wait([&]() { return isoexec_replicated::ld_acquire_sys(producers) >= system_target; }, [&]() {
+                        if (lane_idx == 0)
+                            printf("IsoExec MegaMoE replicated combine timeout: rank=%u producers=%llu expected=%llu tag=%llu\n",
+                                   sym_buffer.rank_idx, static_cast<unsigned long long>(*producers),
+                                   static_cast<unsigned long long>(system_target), static_cast<unsigned long long>(launch_tag));
+                    });
+                    asm volatile("fence.proxy.async.global;" ::: "memory");
+                    if (ISOEXEC_MEGA_TRACE and epilogue_warp_idx == 0 and lane_idx == 0) ISO_TRACE(22);
+                    wait_peers();
+                    produced = true;
+                }
                 const uint32_t token_idx = item / kNumCombineChunks;
                 const uint32_t chunk_idx = item - token_idx * kNumCombineChunks;
                 const uint32_t row = combine_row_begin + token_idx;
@@ -1937,7 +1981,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 const uint32_t num_routed = __popc(routed_mask);
                 const uint32_t num_contributions = num_routed + (kNumSharedExperts > 0 ? 1u : 0u);
 
-                ++ iso_combined;
+                if (not dry) ++ iso_combined;
 
                 // Fixed order: routed slots by ascending global expert id, then the shared expert (slot k)
                 uint32_t order[kNumMaxContributions];
@@ -1960,7 +2004,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t c = 0; c < kNumMaxContributions; ++ c) {
                     if (c < num_contributions) {
-                        const auto src = (broadcast ? buffer.isoexec_bcast_buffer.get_rank_buffer(contribution_slot(c)).get_data_buffer(row) :
+                        const auto src = (broadcast ? buffer.isoexec_bcast_buffer.get_data_buffer(row * kNumBcastSlots + contribution_slot(c)) :
                                                       buffer.combine_token_buffer.get_rank_buffer(contribution_slot(c)).get_data_buffer(token_idx))
                                              .template get_base_ptr<uint8_t>() + chunk_idx * kCombineChunkBytes;
                         #pragma unroll
@@ -1989,7 +2033,8 @@ sm100_bf16_mega_moe_impl(void* y,
                     }
                 }
 
-                const auto local_ptr = math::advance_ptr<uint8_t>(y, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_idx * kCombineChunkBytes);
+                const auto local_ptr = dry ? out_row_ptr(0) + chunk_idx * kCombineChunkBytes :
+                                       math::advance_ptr<uint8_t>(y, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_idx * kCombineChunkBytes);
                 const auto peer_ptr = out_row_ptr(row) + chunk_idx * kCombineChunkBytes;
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumVecsPerLane; ++ i) {
@@ -2009,6 +2054,11 @@ sm100_bf16_mega_moe_impl(void* y,
                     }
                 }
                 __syncwarp();
+                if (dry) {
+                    dry = false;            // the same chunk again, for real
+                } else {
+                    item += kNumSMs * kNumEpilogueWarps;
+                }
             }
 
             // Count this CTA into every rank's combiner counter once its pushes are visible system-wide (a broadcast

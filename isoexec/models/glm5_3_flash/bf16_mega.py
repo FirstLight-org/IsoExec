@@ -82,6 +82,26 @@ def replicated_mode() -> bool:
     return os.environ.get(REPLICATED_ENV, "1") != "0"
 
 
+#: (router shape, bias, top-k, device, rows) whose every launch plan is compiled in this process
+_ROUTER_WARM: set = set()
+
+
+def warm_router(w, rows: int) -> None:
+    """Compile (or load from the JIT cache) every router launch plan a step of 1..``rows`` rows can form, at engine
+    preparation: the MegaGate's plan (gate warps, CTA pair, waves) and the two-launch path's GEMM layout both follow
+    the row count, so an eager prefill at a new size would otherwise compile on the serving path. Every row count is
+    launched once on zeros (values never matter); it also leaves each size warm for graph capture."""
+    key = (tuple(w.router.shape), w.bias is not None, w.top_k, str(w.router.device), int(rows))
+    if key in _ROUTER_WARM or torch.cuda.is_current_stream_capturing():
+        return
+    with torch.inference_mode():
+        x = torch.zeros((rows, w.router.shape[1]), dtype=torch.bfloat16, device=w.router.device)
+        for t in range(1, rows + 1):
+            seams.route(x[:t], w)
+    torch.cuda.synchronize(w.router.device)
+    _ROUTER_WARM.add(key)
+
+
 def prepare(w, tp, ep, target_batch, max_tokens):
     """All ranks agree on eligibility before any symmetric allocation; cross-host groups use ordered NCCL."""
     if ep is not None and (ep.rollout_token_limit is not None or not parallel.colocated_tp_ep(tp, ep)):
@@ -114,6 +134,8 @@ def prepare(w, tp, ep, target_batch, max_tokens):
     down = packed_slices([e.down.master for e in w.experts], (banks, hidden, intermediate))
     if (schedule, 10.0) not in ws.warm_schedules:
         (mega.warm_replicated if replicated else mega.warm)(ws, gu, down, 10.0, schedule=schedule)
+    # The router's launch plans for every step size (replicated: all of a step's rows; else a home slice of them)
+    warm_router(w, max_tokens if replicated else (max_tokens + world - 1) // world)
     slots = None
     if world == 1 and banks == w.count + 1:
         from isoexec.ops.moe.moe_sm100.sparse_slots import SlotProjections

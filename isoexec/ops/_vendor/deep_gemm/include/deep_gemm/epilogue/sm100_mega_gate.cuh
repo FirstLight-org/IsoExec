@@ -419,4 +419,104 @@ CUTLASS_DEVICE void select_token(const float* token_partials, const int64_t& tok
     rt100::select_warp<kMode, kNumTopk, kNumExpertsPerLane>(v, true, token_idx, args);
 }
 
+// One token's selection on `kNumWarps` warps of a CTA (decode blocks: at most one token per logical CTA), for the
+// ungrouped selection without shared slots or a token mask (the caller checks; anything else keeps `select_token`).
+// The ranking is a top-K under a strict total order (key descending, then expert id ascending), so each warp's top-K
+// of its experts followed by the top-K of their union is exactly `rt100::select_core`'s ranking; every value on the
+// way is the verbatim functions' (`segment_tree`, `score`, `canon`, `ordered_key`, `selected_sum`), so the ids and
+// weights equal `select_token`'s bit for bit. Warp w owns experts [w * E / W, (w + 1) * E / W), lane l of it the
+// `E / (32 W)` consecutive ones from `w * E / W + l * E / (32 W)` (E = the aligned expert count).
+template <int kMode, int kNumTopk, uint32_t kNumWarps, uint32_t kNumAlignedExperts, uint32_t kNumSplitK, uint32_t kSplitStride>
+CUTLASS_DEVICE void select_token_split(const float* token_partials, const int64_t& token_idx, const rt100::SelectArgs& args,
+                                       const uint32_t& warp_in_group, uint32_t* smem_keys, uint32_t* smem_ids,
+                                       float* smem_scores, const uint32_t& barrier_idx) {
+    DG_STATIC_ASSERT(kNumWarps * kNumTopk <= 32, "The union of the warps' top-k must fit one warp");
+    DG_STATIC_ASSERT(kNumAlignedExperts % (32 * kNumWarps) == 0, "Whole experts per lane");
+    constexpr uint32_t kNumExpertsPerLane = kNumAlignedExperts / (32 * kNumWarps);
+    const uint32_t lane = ptx::get_lane_idx();
+    const uint32_t e0 = warp_in_group * (kNumAlignedExperts / kNumWarps) + lane * kNumExpertsPerLane;
+    const uint32_t num_experts = static_cast<uint32_t>(args.E);
+
+    // Keys and unbiased scores of this lane's experts (the verbatim per-expert program)
+    uint32_t key[kNumExpertsPerLane];
+    float sc[kNumExpertsPerLane];
+    #pragma unroll
+    for (uint32_t u = 0; u < kNumExpertsPerLane; ++ u) {
+        const uint32_t e = e0 + u;
+        float q[kNumSplitK];
+        #pragma unroll
+        for (uint32_t split_idx = 0; split_idx < kNumSplitK; ++ split_idx)
+            q[split_idx] = e < num_experts ? token_partials[split_idx * kSplitStride + e] : 0.f;
+        const float v = rt100::segment_tree<static_cast<int>(kNumSplitK)>(q);
+        sc[u] = rt100::score<kMode>(v);
+        const float b = (args.bias != nullptr and e < num_experts) ? __ldg(args.bias + e) : 0.f;
+        const float r = rt100::canon(args.bias != nullptr ? __fadd_rn(sc[u], b) : sc[u]);
+        key[u] = e < num_experts ? rt100::ordered_key(r) : 0u;
+    }
+
+    // This warp's top-K: exact argmax rounds (lane-local ties keep the lower id, then the lowest id among the lanes)
+    #pragma unroll
+    for (int j = 0; j < kNumTopk; ++ j) {
+        uint32_t bu = 0u, bi = 0u;
+        float bs = 0.f;
+        #pragma unroll
+        for (uint32_t u = 0; u < kNumExpertsPerLane; ++ u) {
+            if (key[u] > bu)
+                bu = key[u], bi = u, bs = sc[u];
+        }
+        const uint32_t best = __reduce_max_sync(0xffffffffu, bu);
+        const uint32_t cand = (bu == best and bu != 0u) ? e0 + bi : 0xffffffffu;
+        const uint32_t win = __reduce_min_sync(0xffffffffu, cand);
+        const uint32_t owner = win == 0xffffffffu ? 0u : (win - warp_in_group * (kNumAlignedExperts / kNumWarps)) / kNumExpertsPerLane;
+        const float win_score = __shfl_sync(0xffffffffu, bs, owner);
+        if (lane == 0) {
+            smem_keys[warp_in_group * kNumTopk + j] = win == 0xffffffffu ? 0u : best;
+            smem_ids[warp_in_group * kNumTopk + j] = win;
+            smem_scores[warp_in_group * kNumTopk + j] = win_score;
+        }
+        #pragma unroll
+        for (uint32_t u = 0; u < kNumExpertsPerLane; ++ u)
+            key[u] = e0 + u == win ? 0u : key[u];
+    }
+    cutlass::arch::NamedBarrier::sync(kNumWarps * 32, barrier_idx);
+    if (warp_in_group != 0)
+        return;
+
+    // The union's top-K (one candidate a lane), in selection-rank order
+    uint32_t ck = lane < kNumWarps * kNumTopk ? smem_keys[lane] : 0u;
+    const uint32_t cid = lane < kNumWarps * kNumTopk ? smem_ids[lane] : 0xffffffffu;
+    const float cs = lane < kNumWarps * kNumTopk ? smem_scores[lane] : 0.f;
+    uint32_t win[kNumTopk];
+    float sw[kNumTopk];
+    #pragma unroll
+    for (int j = 0; j < kNumTopk; ++ j) {
+        const uint32_t best = __reduce_max_sync(0xffffffffu, ck);
+        const uint32_t cand = (ck == best and ck != 0u) ? cid : 0xffffffffu;
+        win[j] = __reduce_min_sync(0xffffffffu, cand);
+        const uint32_t holder = __ffs(__ballot_sync(0xffffffffu, cand == win[j] and cand != 0xffffffffu));
+        sw[j] = __shfl_sync(0xffffffffu, cs, holder == 0 ? 0u : holder - 1);
+        ck = (cand == win[j] and cand != 0xffffffffu) ? 0u : ck;
+    }
+
+    // Weights in selection-rank order, slots in ascending expert id (`rt100::select_warp_n` with no shared slots or
+    // mask)
+    const float denom = __fadd_rn(rt100::selected_sum<kNumTopk>(sw, win), 1e-20f);
+    if (lane < static_cast<uint32_t>(kNumTopk)) {
+        uint32_t mine = 0u;
+        float smine = 0.f;
+        #pragma unroll
+        for (int j = 0; j < kNumTopk; ++ j) {
+            mine = lane == static_cast<uint32_t>(j) ? win[j] : mine;
+            smine = lane == static_cast<uint32_t>(j) ? sw[j] : smine;
+        }
+        int slot = 0;
+        #pragma unroll
+        for (int l = 0; l < kNumTopk; ++ l)
+            slot += win[l] < mine;
+        const float w = __fmul_rn(smine / denom, args.scale);
+        args.out_idx[token_idx * kNumTopk + slot] = static_cast<int>(mine);
+        args.out_w[token_idx * kNumTopk + slot] = w;
+    }
+}
+
 } // namespace deep_gemm::epilogue::mega_gate
