@@ -320,6 +320,11 @@ def install_scheduler_admission() -> bool:
         orig_sched_init(self, *args, **kw)
         if not (self.cache_config.enable_prefix_caching and getattr(self.kv_cache_config, "has_mamba_layers", False)):
             return
+        layout = (self.vllm_config.additional_config or {}).get("isoexec", {}).get("mamba_state_layout") or {}
+        if layout.get("checkpoint_owner") == "vllm":
+            # The native manager owns and copies all recurrent bytes. A worker
+            # advertises private CPR keys only when it actually holds such a pool.
+            return
         # The engine core may not have inherited the flags register_native exported (an engine started in another
         # Ray actor), so it turns them on from its own configuration, as each worker does (_binding._bind_gdn_core).
         enable_state_features(["enable_prefix_caching"])

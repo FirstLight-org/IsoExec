@@ -891,7 +891,7 @@ class Glm5NextForConditionalGeneration(_Member, nn.Module):
         from isoexec.ops.kda.glm_sm100.vllm_cache import native_state_shapes
 
         return {"shapes": native_state_shapes(self.geom.linear_num_heads // tp),
-                "dtypes": ["bfloat16", "uint8"], "hash_block_size": 64}
+                "dtypes": ["bfloat16", "uint8"], "hash_block_size": 64, "checkpoint_owner": "vllm"}
 
     @staticmethod
     def engine_settings() -> dict:
