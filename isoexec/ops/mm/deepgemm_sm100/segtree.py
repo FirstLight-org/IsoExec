@@ -52,12 +52,12 @@ class _Policy:
     """The NOSWAP block-size policy of the vendored heuristic for one launch (restored after it). Ownership /
     launch shape only."""
 
-    def __init__(self, dg, noswap):
-        self.dg, self.noswap = dg, noswap
+    def __init__(self, dg, noswap, n_multiple=1):
+        self.dg, self.noswap, self.n_multiple = dg, noswap, n_multiple
 
     def __enter__(self):
         if self.noswap:
-            self.dg.set_block_size_multiple_of(NOSWAP)
+            self.dg.set_block_size_multiple_of((NOSWAP[0], self.n_multiple))
 
     def __exit__(self, *exc):
         if self.noswap:
@@ -65,13 +65,21 @@ class _Policy:
 
 
 def partials(x: torch.Tensor, w: torch.Tensor, segments: int, *, noswap: bool = True,
-             out: torch.Tensor | None = None, stable_weight: bool = True) -> torch.Tensor:
+             out: torch.Tensor | None = None, stable_weight: bool = True,
+             single_n_tile: bool = False) -> torch.Tensor:
     """The ``[S, M, N]`` FP32 segment roots of ``x [M, K] @ w [N, K]^T`` (contiguous BF16 operands)."""
     from . import jit_warm
     from . import ops as dgo
     M, K = x.shape
     N = w.shape[0]
-    jit_warm.note("seg_partials", n=int(N), k=int(K), segments=int(segments), noswap=bool(noswap))
+    # One skinny output tile reads each activation segment once. TMA bounds the
+    # final columns; no weight copy, zero fill kernel or additional output enters
+    # the declared tree. All supported K lengths admit these 32-column steps.
+    if single_n_tile and (not noswap or not 0 < N <= 128):
+        raise ValueError("a single non-swapped N tile needs 1..128 live outputs")
+    n_multiple = ((N + 31) // 32) * 32 if single_n_tile else 1
+    jit_warm.note("seg_partials", n=int(N), k=int(K), segments=int(segments), noswap=bool(noswap),
+                  single_n_tile=single_n_tile)
     ks = K // segments
     if out is None:
         out = torch.empty((segments, M, N), dtype=torch.float32, device=x.device)
@@ -80,7 +88,7 @@ def partials(x: torch.Tensor, w: torch.Tensor, segments: int, *, noswap: bool = 
     a = x.view(M, segments, ks)                       # b, h, r
     b = w.view(N, segments, ks).permute(1, 0, 2)      # h, d, r  (strides Ks, K, 1)
     d = out.permute(1, 0, 2)                          # b, h, d  over the segment-major [S, M, N] buffer
-    with _Policy(dgo._dg(), noswap):
+    with _Policy(dgo._dg(), noswap, n_multiple):
         dgo._launch(lambda g: g.einsum("bhr,hdr->bhd", a, b, d), weight_b=stable_weight)
     return out
 

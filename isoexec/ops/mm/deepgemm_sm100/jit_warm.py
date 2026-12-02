@@ -84,7 +84,8 @@ def _call(row: dict, m: int, pool: dict, device):
         from . import segtree
         x, w = zeros(m, row["k"]), zeros(row["n"], row["k"])
         if kind == "seg_partials":
-            segtree.partials(x, w, row["segments"], noswap=row["noswap"])
+            segtree.partials(x, w, row["segments"], noswap=row["noswap"],
+                             single_n_tile=row.get("single_n_tile", False))
         elif kind == "seg_linear":
             segtree.linear(x, w, row["segments"], out_dtype=getattr(torch, row["out_dtype"]), noswap=row["noswap"])
         else:
