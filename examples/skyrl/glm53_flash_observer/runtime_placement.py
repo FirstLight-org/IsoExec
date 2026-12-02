@@ -50,6 +50,10 @@ def placement(side, worker):
                   cuda_device=device, gpu_uuid=str(properties.uuid), gpu_name=properties.name,
                   rank=dist.get_rank(), world=_group(dist, world), tp=_group(dist, tp), ep=_group(dist, ep),
                   endpoint=_store_endpoint(dist) or getattr(worker, "distributed_init_method", None))
+    from glm_vllm_observer import isoexec_modules
+
+    names = isoexec_modules()
+    record.update(isoexec_modules=len(names), isoexec_examples=names[:5])
     import ray
 
     if ray.is_initialized():
