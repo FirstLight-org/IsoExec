@@ -35,5 +35,14 @@ struct DecRecParams {
   // 0: channel-major windows [slot][3*H*D][3]. Otherwise tap-major [slot][3][conv_tap_stride] (vLLM's
   // state-length-first conv layout): tap t of channel c at t * conv_tap_stride + c.
   int64_t conv_tap_stride;
+  // Fused gated RMS norm of the output rows (layer.cu gnorm_fwd_kernel's program, per (sequence, head) row of 128):
+  // gn_y == nullptr leaves it to the separate kernel. The state pass then runs in clusters of the four value slices
+  // of one head, which exchange their slices' partial sums of squares through distributed shared memory.
+  const uint16_t *gn_z;   // [N][gn_z_ld] bf16 gate rows; head h at columns [128 h, 128 h + 128)
+  int64_t gn_z_ld;
+  const void *gn_w;       // [128] bf16 (gn_w_bf16) or fp32
+  int gn_w_bf16;
+  float gn_eps;
+  uint16_t *gn_y;         // [N][H][128] bf16
 };
 }  // namespace kda_sm100

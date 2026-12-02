@@ -16,6 +16,7 @@
 // over 64-column value halves (value columns never meet in any chain).
 // Row placement inside an mma tile does not enter the bits (gdn_cpr_sm100/tests/test_mma_facts_gpu.py);
 // "N decode steps == one N-token prefill" is gated bit for bit by tests/test_engine_gpu.py.
+#include <cstdlib>
 #include <mutex>
 #include <cuda_runtime.h>
 
@@ -26,6 +27,20 @@
 #include "../../../gdn/conv_sm100/csrc/common.cuh"
 
 namespace kda_sm100 {
+
+// Programmatic dependent launch (launch structure only): a dependent grid waits in griddepcontrol.wait for this
+// grid's completion before its first global access; the trigger at the end of each CTA only lets its CTAs be
+// scheduled during this grid's tail. No value, order or rounding changes.
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
 
 // layer.cu's sigm (gate / beta stages), repeated for the fused-input decode form.
 __device__ __forceinline__ float fused_sigm(float y) { return __fdiv_rn(1.f, fadd(1.f, expf(-y))); }
@@ -543,10 +558,17 @@ __device__ __forceinline__ void decode_row_body(DecRecParams p) {
   }
 }
 
-__global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p) { decode_row_body<false>(p); }
-__global__ void __launch_bounds__(rowk::RT, 5) decode_conv_row_kernel(DecRecParams p) { decode_row_body<true>(p); }
+__global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p) {
+  decode_row_body<false>(p);
+  pdl_trigger();
+}
+__global__ void __launch_bounds__(rowk::RT, 5) decode_conv_row_kernel(DecRecParams p) {
+  decode_row_body<true>(p);
+  pdl_trigger();
+}
 __global__ void __launch_bounds__(rowk::RT, 5) decode_conv_taps_row_kernel(DecRecParams p) {
   decode_row_body<true, true>(p);
+  pdl_trigger();
 }
 
 // ============================================================================ the state pass
@@ -565,7 +587,8 @@ constexpr int S_W = S_VT + 64 * VS * 2, S_QG = S_W + 256, S_U = S_QG + 256, S_MQ
 constexpr int STAGE = S_POS + 128;
 constexpr int NSTAGE = 2, MINB = 6;               // the id pipeline of decode_state_rec_kernel is two-stage
 constexpr int OFF_ZERO = NSTAGE * STAGE;
-constexpr int SMEM = OFF_ZERO + 256;
+constexpr int OFF_GN = OFF_ZERO + 256;           // fused gated norm: the slice's 32 bf16 outputs, two sum slots
+constexpr int SMEM = OFF_GN + 128;
 }  // namespace stk
 
 // Fold one independent 16-key by 32-value output slab at a time. All four K16 MMAs
@@ -672,11 +695,61 @@ __device__ __forceinline__ void state_b8(uint32_t (&v)[2], const TT &tile, int c
   }
 }
 
+// layer.cu gnorm_fwd_kernel's program for the 32 columns [32 vs, 32 vs + 32) of one 128-wide output row, evaluated by
+// lanes 0..7 of warp 0 (lane l: columns 32 vs + 4 l .. + 3, the separate kernel's lane 8 vs + l): ss = ffma chain over
+// the lane's four values, xor butterfly 1, 2, 4 (the separate kernel's first three levels: the slice's root G_vs in
+// every lane of the group), then -- across the four slices of the head, through the cluster -- its levels 8 and 16,
+// (G0 + G1) + (G2 + G3); r = rsqrt_rn(ss / 128 + eps); y = rn(((x * r) * w) * sigmoid(z)).
+__device__ __forceinline__ float gn_partial(const uint16_t *so, int lane, float (&x)[4]) {
+  float ss = 0.f;
+  #pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    x[e] = lane < 8 ? bf(so[4 * lane + e]) : 0.f;
+    ss = ffma(x[e], x[e], ss);
+  }
+  #pragma unroll
+  for (int off = 1; off < 8; off *= 2) ss = fadd(ss, __shfl_xor_sync(0xffffffffu, ss, off));
+  return ss;
+}
+__device__ __forceinline__ void gn_finish(const DecRecParams &p, int64_t n, int h, int vs, int lane, float total,
+                                          const float (&x)[4]) {
+  if (lane >= 8) return;
+  const float r = __frsqrt_rn(fadd(__fdiv_rn(total, float(D)), p.gn_eps));
+  const int c = vs * stk::VS + 4 * lane;
+  const uint16_t *z = p.gn_z + n * p.gn_z_ld + int64_t(h) * D + c;
+  float o[4];
+  #pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const float w = p.gn_w_bf16 ? bf(static_cast<const uint16_t *>(p.gn_w)[c + e]) : static_cast<const float *>(p.gn_w)[c + e];
+    o[e] = fmul(fmul(fmul(x[e], r), w), fused_sigm(bf(z[e])));
+  }
+  uint2 ow;
+  ow.x = rn2(o[0], o[1]);
+  ow.y = rn2(o[2], o[3]);
+  *reinterpret_cast<uint2 *>(p.gn_y + (n * p.H + h) * D + c) = ow;
+}
+__device__ __forceinline__ uint32_t cluster_rank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+__device__ __forceinline__ float ld_cluster_f32(const float *local, uint32_t rank) {
+  uint32_t remote;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(remote) : "r"(uint32_t(__cvta_generic_to_shared(local))), "r"(rank));
+  float v;
+  asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(v) : "r"(remote) : "memory");
+  return v;
+}
+__device__ __forceinline__ void cluster_sync_all() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
 __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(DecRecParams p) {
   extern __shared__ __align__(128) char smem[];
   using namespace stk;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int items = p.N * p.H * NV;
+  pdl_wait();   // nothing below reads global memory before the row kernel has completed
   const uint16_t *zr = reinterpret_cast<const uint16_t *>(smem + OFF_ZERO);
   if (tid < 64) reinterpret_cast<uint32_t *>(smem + OFF_ZERO)[tid] = 0u;
   static_assert(NSTAGE == 2, "the id pipeline below is written for two stages");
@@ -702,6 +775,15 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
     const int pos = *reinterpret_cast<const int *>(st + S_POS);
     if (pos < 0) {   // NULL lane
       if (tid < VS / 2) reinterpret_cast<uint32_t *>(p.o + row + vs * VS)[tid] = 0u;
+      if (p.gn_y != nullptr && warp == 0) {   // the separate norm of the +0 row (every slice +0: no exchange)
+        float x[4] = {0.f, 0.f, 0.f, 0.f};
+        float ss = 0.f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) ss = ffma(x[e], x[e], ss);
+        #pragma unroll
+        for (int off = 1; off < 8; off *= 2) ss = fadd(ss, __shfl_xor_sync(0xffffffffu, ss, off));
+        gn_finish(p, nh / p.H, h, vs, lane, fadd(fadd(ss, ss), fadd(ss, ss)), x);
+      }
       continue;
     }
     const int j = pos % CL, b = j >> 4;
@@ -750,8 +832,11 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
       state_b8<true>(v, Dt, cw, 16 * ks, lane);
       mma(oacc, am, v[0], v[1]);
     }
-    if (g == 0)
-      *reinterpret_cast<uint32_t *>(p.o + row + vs * VS + cw + 2 * t) = rn2(oacc[2], oacc[3]);
+    if (g == 0) {
+      const uint32_t ow = rn2(oacc[2], oacc[3]);
+      *reinterpret_cast<uint32_t *>(p.o + row + vs * VS + cw + 2 * t) = ow;
+      if (p.gn_y != nullptr) reinterpret_cast<uint32_t *>(smem + OFF_GN)[(cw + 2 * t) / 2] = ow;
+    }
     if (j == CL - 1) {
       __syncthreads();  // close_fold_record also reads other warps' d columns
       close_fold_record(Sh, Dt, rec, warp, vs, lane);
@@ -763,8 +848,26 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
       }
     }
     if (vs == 0 && tid == 0) *reinterpret_cast<int *>(rec + Rec::POS) = pos + 1;
+    if (p.gn_y != nullptr) {
+      __syncthreads();   // the slice's 32 outputs are in shared memory
+      float x[4];
+      float *slot = reinterpret_cast<float *>(smem + OFF_GN + 64) + (local & 1);
+      float part = 0.f;
+      if (warp == 0) {
+        part = gn_partial(reinterpret_cast<const uint16_t *>(smem + OFF_GN), lane, x);
+        if (lane == 0) *slot = part;
+      }
+      cluster_sync_all();   // the four slices' roots are visible across the cluster
+      if (warp == 0) {
+        const float g0 = ld_cluster_f32(slot, 0), g1 = ld_cluster_f32(slot, 1);
+        const float g2 = ld_cluster_f32(slot, 2), g3 = ld_cluster_f32(slot, 3);
+        gn_finish(p, nh / p.H, h, vs, lane, fadd(fadd(g0, g1), fadd(g2, g3)), x);
+      }
+    }
   }
   cp_wait<0>();
+  if (p.gn_y != nullptr) cluster_sync_all();   // no CTA exits while a peer may still read its slot
+  pdl_trigger();
 }
 // The state a record stands for: S_c, or for an open chunk S_c (*) E(G_L) + CHAIN64^b(L)(kd^T, d) with
 // L = pos mod 64 - 1 -- the forward's final state of a sequence ending at that row, by the same chains.
@@ -854,7 +957,42 @@ void decode_rec_launch(const DecRecParams &p, cudaStream_t stream) {
   else if (p.conv_state) decode_conv_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
   else decode_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
   const long items = long(p.N) * p.H * stk::NV;
-  decode_state_rec_kernel<<<int(items < grid_cap ? items : grid_cap), stk::ST, stk::SMEM, stream>>>(p);
+  cudaLaunchConfig_t cfg = {};
+  cfg.blockDim = dim3(stk::ST);
+  cfg.dynamicSmemBytes = stk::SMEM;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[2];
+  int na = 0;
+  const char *pdl_env = std::getenv("ISOEXEC_SMALL_PDL");
+  if (!(pdl_env && pdl_env[0] == '0')) {
+    attr[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[na].val.programmaticStreamSerializationAllowed = 1;
+    ++na;
+  }
+  long cap = grid_cap;
+  if (p.gn_y != nullptr) {   // clusters of one head's NV value slices (item it -> slice it % NV = the CTA's rank)
+    static int cluster_cap_by_dev[64] = {};
+    int &ccap = cluster_cap_by_dev[unsigned(cur_dev) % 64u];
+    attr[na].id = cudaLaunchAttributeClusterDimension;
+    attr[na].val.clusterDim.x = stk::NV;
+    attr[na].val.clusterDim.y = 1;
+    attr[na].val.clusterDim.z = 1;
+    ++na;
+    if (!ccap) {
+      cudaLaunchConfig_t q = cfg;
+      q.gridDim = dim3(unsigned(stk::NV * 1024));
+      q.attrs = attr + (na - 1);
+      q.numAttrs = 1;
+      int clusters = 0;
+      cudaOccupancyMaxActiveClusters(&clusters, decode_state_rec_kernel, &q);
+      ccap = stk::NV * (clusters > 0 ? clusters : 1);
+    }
+    cap = ccap;
+  }
+  cfg.gridDim = dim3(unsigned(items < cap ? items : cap));
+  cfg.attrs = attr;
+  cfg.numAttrs = na;
+  cudaLaunchKernelEx(&cfg, decode_state_rec_kernel, p);
 }
 
 void record_state_launch(const RecRef &rr, const int *slots, int N, float *out, cudaStream_t stream) {

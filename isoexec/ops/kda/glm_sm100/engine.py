@@ -299,6 +299,10 @@ def _packed_gate_projections(shard, y):
     return fg[0], fg[1], y[:, start + 2 * K:start + 2 * K + H]
 
 
+#: ``ISOEXEC_KDA_FUSED_DECODE_NORM=0`` keeps the separate gated-norm launch after the decode state pass.
+FUSED_DECODE_NORM = __import__("os").environ.get("ISOEXEC_KDA_FUSED_DECODE_NORM", "1") != "0"
+
+
 def _decode_fused(shard: KdaShard, x, batch, pool):
     """Decode lanes with the fused operands: one input GEMM, one batched second-stage GEMM (fb, gb), the
     convolution reading the GEMM's qkv columns in place, and the gate/beta stages inside the row kernel.
@@ -322,10 +326,17 @@ def _decode_fused(shard: KdaShard, x, batch, pool):
                                 cache_indices=batch.state_indices, null_block_id=batch.null_block_id)
     q, k, v = (mixed[:, i * HK:(i + 1) * HK].view(T, Hl, K) for i in range(3))
     f, gate, b = _packed_gate_projections(shard, y)
-    core = ops.decode_step_fused(q, k, v, f, b, shard.dt_bias, shard.A_log,
-                                 shard.lower_bound, pool.rec, batch.state_indices, null_slot=batch.null_block_id,
-                                 convolution=convolution)
-    normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)
+    if FUSED_DECODE_NORM and gate.stride(1) == 1:
+        # The state pass also evaluates the gated norm (the same program as gated_rms_norm; one launch fewer).
+        normalized = ops.decode_step_fused(q, k, v, f, b, shard.dt_bias, shard.A_log,
+                                           shard.lower_bound, pool.rec, batch.state_indices,
+                                           null_slot=batch.null_block_id, convolution=convolution,
+                                           gated_norm=(gate, shard.norm_w, shard.eps))
+    else:
+        core = ops.decode_step_fused(q, k, v, f, b, shard.dt_bias, shard.A_log,
+                                     shard.lower_bound, pool.rec, batch.state_indices, null_slot=batch.null_block_id,
+                                     convolution=convolution)
+        normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)
     return o_proj_leaves(normalized.view(T, HK), shard.w_o, shard.leaves, root_fp32=shard.world > 1)
 
 

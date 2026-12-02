@@ -147,7 +147,8 @@ void decode_rec_fused(const at::Tensor &q, const at::Tensor &k, const at::Tensor
                       const at::Tensor &b, const at::Tensor &dt_bias, const at::Tensor &A_log, double lb,
                       at::Tensor &rec, const at::Tensor &slots, at::Tensor &o, std::vector<at::Tensor> hand,
                       int64_t null_slot, const c10::optional<at::Tensor> &conv_state,
-                      const c10::optional<at::Tensor> &conv_weight) {
+                      const c10::optional<at::Tensor> &conv_weight, const c10::optional<at::Tensor> &gn_z,
+                      const c10::optional<at::Tensor> &gn_w, double gn_eps, const c10::optional<at::Tensor> &gn_y) {
   const c10::cuda::CUDAGuard guard(q.device());
   const int64_t N = q.size(0), H = q.size(1);
   for (const at::Tensor *t : {&q, &k, &v})
@@ -209,6 +210,24 @@ void decode_rec_fused(const at::Tensor &q, const at::Tensor &k, const at::Tensor
     p.conv_weight = ptr<const float>(w);
     p.conv_slot_stride = st.stride(0);
     p.conv_tap_stride = tap_major ? st.stride(2) : 0;
+  }
+  TORCH_CHECK(gn_z.has_value() == gn_y.has_value() && gn_z.has_value() == gn_w.has_value(),
+              "the fused gated norm needs its gate, weight and output");
+  if (gn_y) {
+    const auto &z = *gn_z, &w = *gn_w, &y = *gn_y;
+    TORCH_CHECK(z.scalar_type() == at::kBFloat16 && z.dim() == 2 && z.size(0) == N && z.size(1) == H * 128 &&
+                    z.stride(1) == 1 && z.device() == q.device(),
+                "fused gated norm: gate bf16 [N, H*128] with unit column stride");
+    TORCH_CHECK((w.scalar_type() == at::kBFloat16 || w.scalar_type() == at::kFloat) && w.is_contiguous() &&
+                    w.numel() == 128 && w.device() == q.device(), "fused gated norm: weight [128] bf16 or fp32");
+    TORCH_CHECK(y.scalar_type() == at::kBFloat16 && y.is_contiguous() && y.numel() == N * H * 128 &&
+                    y.device() == q.device(), "fused gated norm: contiguous bf16 output [N, H, 128]");
+    p.gn_z = ptr<const uint16_t>(z);
+    p.gn_z_ld = z.stride(0);
+    p.gn_w = w.data_ptr();
+    p.gn_w_bf16 = w.scalar_type() == at::kBFloat16;
+    p.gn_eps = float(gn_eps);
+    p.gn_y = ptr<uint16_t>(y);
   }
   decode_rec_launch(p, at::cuda::getCurrentCUDAStream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -469,7 +488,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decode_rec_fused", &kda_sm100::decode_rec_fused,
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("f"), py::arg("b"), py::arg("dt_bias"),
         py::arg("A_log"), py::arg("lower_bound"), py::arg("rec"), py::arg("slots"), py::arg("out"), py::arg("hand"),
-        py::arg("null_slot"), py::arg("conv_state") = py::none(), py::arg("conv_weight") = py::none());
+        py::arg("null_slot"), py::arg("conv_state") = py::none(), py::arg("conv_weight") = py::none(),
+        py::arg("gn_z") = py::none(), py::arg("gn_w") = py::none(), py::arg("gn_eps") = 0.0,
+        py::arg("gn_y") = py::none());
   m.def("record_state", &kda_sm100::record_state);
   m.def("carry_bytes", &kda_sm100::carry_bytes);
   m.def("fwd", &kda_sm100::fwd,

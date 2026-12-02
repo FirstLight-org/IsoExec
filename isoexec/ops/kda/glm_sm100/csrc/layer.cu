@@ -7,6 +7,7 @@
 // sigmoid(y) = 1 (/) (1 (+) expf(-y)). Weight gradients (dt_bias, A_log, the norm weight) reduce over tokens
 // in FIXED segments (SEG rows per partial, ascending), folded by a second kernel in ascending segment
 // order: no atomics, run-to-run deterministic.
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include "common.cuh"
@@ -101,6 +102,9 @@ __global__ void gnorm_fwd_kernel(const uint16_t *x, const uint16_t *z, const voi
                                  uint16_t *y, float *rstd, int64_t rows) {
   const int64_t row = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");   // launch structure only: no read before the predecessor ends
+#endif
   if (row >= rows) return;
   const uint2 xw = *reinterpret_cast<const uint2 *>(x + row * D + 4 * lane);
   const uint2 zw = *reinterpret_cast<const uint2 *>(z + row * D + 4 * lane);
@@ -202,7 +206,18 @@ void beta_bwd_launch(const void *dbeta, int dbeta_bf16, const uint16_t *y, uint1
 }
 void gnorm_fwd_launch(const uint16_t *x, const uint16_t *z, const void *w, int w_bf16, float eps, uint16_t *y,
                       float *rstd, int64_t rows, cudaStream_t s) {
-  if (rows) gnorm_fwd_kernel<<<unsigned((rows + 7) / 8), 256, 0, s>>>(x, z, w, w_bf16, eps, y, rstd, rows);
+  if (!rows) return;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(unsigned((rows + 7) / 8));
+  cfg.blockDim = dim3(256);
+  cfg.stream = s;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  const char *pdl_env = std::getenv("ISOEXEC_SMALL_PDL");
+  cfg.numAttrs = (pdl_env && pdl_env[0] == '0') ? 0 : 1;
+  cudaLaunchKernelEx(&cfg, gnorm_fwd_kernel, x, z, w, w_bf16, eps, y, rstd, rows);
 }
 void gnorm_bwd_launch(const uint16_t *dy, const uint16_t *x, const uint16_t *z, const void *w, int w_bf16,
                       const float *rstd, uint16_t *dx, uint16_t *dz, float *pw, void *dw, int dw_bf16, int64_t rows,

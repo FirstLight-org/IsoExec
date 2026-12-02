@@ -301,7 +301,7 @@ def decode_step(q, k, v, g, beta, state: KdaState, slots, *, null_slot: int = -1
 
 
 def decode_step_fused(q, k, v, f, b, dt_bias, A_log, lower_bound, state: KdaState, slots, *, null_slot: int = -1,
-                      out=None, workspace=None, convolution=None):
+                      out=None, workspace=None, convolution=None, gated_norm=None):
     """:func:`decode_step` with the forget-gate and beta stages evaluated inside the row kernel, reading the raw
     bf16 projections ``f [N, H*128]`` (``integration.forget_gate`` input) and ``b [N, H]``
     (``integration.sigmoid_beta`` input), and with ``q, k, v [N, H, 128]`` allowed to be token rows of one
@@ -324,9 +324,24 @@ def decode_step_fused(q, k, v, f, b, dt_bias, A_log, lower_bound, state: KdaStat
     sl = _slots("slots", slots, N, q.device, state.data.shape[0], int(null_slot))
     o = _check_out(out, N, H, q.device)
     hand = _check_workspace(workspace, N, H, q.device)
+    if gated_norm is None:
+        extension().decode_rec_fused(q, k, v, f, b, dt_bias.float().contiguous(), A_log.float().contiguous(),
+                                     float(lower_bound), state.data, sl, o, hand, int(null_slot), *(convolution or ()))
+        return o
+    # ``gated_norm = (gate [N, H*128] bf16, weight [128], eps)``: the state pass also evaluates
+    # ``integration.gated_rms_norm(o, gate, weight, eps)``'s program and returns its rows [N, H, 128] (o is then
+    # written but not returned).
+    gate, weight, eps = gated_norm
+    if gate.shape != (N, H * HEAD_DIM) or gate.dtype != torch.bfloat16 or gate.stride(1) != 1:
+        raise ValueError("fused gated norm expects bf16 gate [N, H*128] with unit column stride")
+    if weight.numel() != HEAD_DIM or weight.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("fused gated norm expects a bf16 or fp32 weight [128]")
+    y = torch.empty(N, H, HEAD_DIM, dtype=torch.bfloat16, device=q.device)
+    conv = convolution or (None, None)
     extension().decode_rec_fused(q, k, v, f, b, dt_bias.float().contiguous(), A_log.float().contiguous(),
-                                 float(lower_bound), state.data, sl, o, hand, int(null_slot), *(convolution or ()))
-    return o
+                                 float(lower_bound), state.data, sl, o, hand, int(null_slot), conv[0], conv[1],
+                                 gn_z=gate, gn_w=weight.contiguous(), gn_eps=float(eps), gn_y=y)
+    return y
 
 
 def record_state(state: KdaState, slots) -> torch.Tensor:
