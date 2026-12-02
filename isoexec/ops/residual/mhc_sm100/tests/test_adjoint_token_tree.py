@@ -22,6 +22,31 @@ def test_adjacent_order_is_distinguishable():
     assert sum(float(v) for v in leaves) == 4
 
 
+def test_analytic_gradient_against_double_equations_on_cpu():
+    from isoexec.ops.residual.mhc_sm100.reference import split_reference
+
+    hidden = 64
+    terms = torch.tensor([2.0**25, 1, -(2.0**25), 1, 2], dtype=torch.float64)
+    x = torch.ones(len(terms), 4, hidden, dtype=torch.float64)
+    x[1::3, :, 1::2] = -1
+    fn = torch.zeros(24, 4 * hidden, dtype=torch.float64)
+    fn[4, 0] = 1
+    base = torch.zeros(24, dtype=torch.float64)
+    base[4] = -1
+    scale = torch.ones(3, dtype=torch.float64)
+    inputs = [v.requires_grad_() for v in (x, fn, base, scale)]
+    _, post, *_ = split_reference(x, fn, scale, base, rms_eps=0, hc_eps=1e-6, iters=20)
+    dx, dw, db, ds = torch.autograd.grad(post[:, 0], inputs, 2 * terms)
+    expected_dx = -x.detach() * terms[:, None, None] / (4 * hidden)
+    expected_dx[:, 0, 0] += terms
+    assert torch.equal(dx, expected_dx)
+    expected_dw = torch.zeros_like(dw)
+    expected_dw[4] = (x.detach().flatten(1) * terms[:, None]).sum(0)
+    assert torch.equal(dw, expected_dw)
+    assert db[4].item() == ds[1].item() == 4
+    assert torch.count_nonzero(db) == torch.count_nonzero(ds) == 1
+
+
 def check(positions, terms):
     hidden = 4096
     rows = max(positions) + 1
