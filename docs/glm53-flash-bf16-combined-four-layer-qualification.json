@@ -421,5 +421,62 @@
     "physical_blocks": [
       697
     ]
+  },
+  "crossed_state_rerun": {
+    "revision": "83b516cf9f408903383f7ef6417b12d3e3489af1",
+    "physical_gpu": "1",
+    "source_directory": "shared-bf16-shape_general-combined-release-83b516cf-20261201T202650571293",
+    "source_log_sha256": "bd2cd6dd5be9dda920006874595a8841797def2eb3717b93766c2e5592dfad82",
+    "gate": 0,
+    "requests": 128,
+    "tokens_each_wave": 4096,
+    "wave_times_seconds": [
+      0.5264368060743436,
+      0.5904911230318248,
+      0.48895090899895877
+    ],
+    "input_sha256": "67f79d8f9ec5ceb9cb665f39d815acf278970afd55a1fb268bef5496e6d79407",
+    "token_and_logprob_sha256": "99efe8f3c26c7fbfc2349518467d231c11fb88dabdb639b9351f76a0c91b485c",
+    "cache_reset_cold_warm_trainer_exact": true,
+    "kda_record_publication": {
+      "direct_records": 128,
+      "staged_records": 384,
+      "calls": 4
+    },
+    "kda_conv_row": {
+      "calls": 48,
+      "captures": 24,
+      "rows": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128
+      ],
+      "physical_page_strides": [
+        6136320
+      ]
+    },
+    "persistent_moe": {
+      "calls": 82,
+      "captures": 8,
+      "max_rows": 1024,
+      "workspace": [
+        [
+          1,
+          1920,
+          2
+        ]
+      ]
+    },
+    "sparse_cache_backing": {
+      "planes": 4,
+      "physical_blocks": [
+        697
+      ]
+    }
   }
 }
