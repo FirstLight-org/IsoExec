@@ -35,7 +35,9 @@ isoexec_skyrl = "isoexec.integrations.skyrl.weight_transfer:register"
 include = ["isoexec*"]
 
 [tool.setuptools.package-data]
-isoexec = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.h", "**/*.hpp", "**/*.json", "**/*.yaml", "**/*.txt", "**/PROVENANCE.md"]
+isoexec = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.h", "**/*.hpp", "**/*.json", "**/*.yaml", "**/*.txt", "**/PROVENANCE.md",
+           # vendored heterogeneous-class kernel trees ship whole (SOURCES.json lists every file; the build re-hashes them)
+           "ops/mm/hetero_gemm/kernels/**/*", "ops/attention/hetero_attn/kernels/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["isoexec"]

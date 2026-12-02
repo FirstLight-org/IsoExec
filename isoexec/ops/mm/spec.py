@@ -21,3 +21,8 @@ IMPLS += _SM100_IMPLS
 from isoexec.ops.mm.mm_sm90.spec import IMPLS as _SM90_SEGTREE_IMPLS
 
 IMPLS += _SM90_SEGTREE_IMPLS
+# The heterogeneous op class (mm_sm90_100 on Hopper, mm_sm100_90 on Blackwell): one arch-neutral declaration
+# both sides bind; selected only by an explicit ISOEXEC_OP_CLASS (ops/_op_class.py).
+from isoexec.ops.mm.hetero_recipe import IMPLS as _HETERO_IMPLS
+
+IMPLS += _HETERO_IMPLS

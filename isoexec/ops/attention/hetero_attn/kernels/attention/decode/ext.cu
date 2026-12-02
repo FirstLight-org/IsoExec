@@ -1,0 +1,1024 @@
+// hetero_attn_segtree_v1 (kernels/RECIPE.md §2.6) decode path: mma.sync m16n8k16, ONE source for sm_90a and
+// sm_100a (the same program on both arches, like gemm/decode).
+//
+// NUMERICAL PROGRAM: identical to attention/reference (the oracle). Each row's segment k is a leaf: §2.3 over the
+// segment's global 128-key tiles from a fresh state -- per tile S = QK^T as 8 ascending K16 mma.sync updates from
+// +0 per output, mask by replacement, lazy max (hetero_softmax.cuh lazy_step), p = exp_col<V>, P = cvt.rn.bf16,
+// the 8-stream row sum (stream k = column k mod 8, left to right over j, then sum_tree8), L update, O rescale
+// (mul.rn.f32, or the +0 seed at the segment's first tile), O += P V as 8 ascending K16 updates. Leaves are
+// merged by the canonical adjacent-pair tree (hetero_segtree.cuh SegTreeCounter / merge_*) and the root is
+// finalized by §2.4. Every per-element operation and operand order equals the reference's; only ownership
+// differs (which warp computes which columns / features, where p crosses through shared memory).
+//
+// Execution (all free per RECIPE §2.5 / §2.6.5).
+//   leaf  : one CTA per work item (b, kv head, segment); the item's rows are the GQA group's q heads x the Sq query
+//           tokens (packed row r = token r / ratio, head hkv*ratio + r % ratio). One WARPGROUP per 16 packed rows
+//           (NWG = 1 or 2; 33-64 rows use two 32-row CTAs); a CTA's warpgroups share its K/V stream (each tile read once).
+//           NWG == 1 runs two CTAs per SM (one, with a deeper ring, when the grid fits on the SMs); one producer
+//           warp issues every TMA. K/V tiles arrive by TMA (4-D tensor map (d, kv head, key, batch), two
+//           128-byte-swizzled [128 keys][64 dims] boxes per tile; keys >= Sk are out of bounds and arrive as +0,
+//           §2.1) into a ring of 32 KiB slots holding K0, V0, K1, V1, ... with full / empty mbarriers. Per tile and
+//           warpgroup (two named barriers):
+//             B  every warp: tile max = fmaxf of the 4 warps' partial maxima (order free), lazy_step (all warps hold
+//                identical M), p / P for its own 32 columns -> smem (fp32 p for the sum, bf16 P for the PV)
+//                                                                                       | barrier 2
+//             C1 thread (row, stream k): s_k left to right over j from fp32 p, sum_tree8 by shfl_xor 1, 2, 4
+//                (commutative pairs, all lanes equal), L update
+//             C2 warp w: O[:, 32w, 32w+32) rescale (or the +0 seed at the segment's first tile) + 8 K16 updates
+//                (A = P by ldmatrix, B = V by ldmatrix.trans), interleaved with the NEXT tile's S columns
+//                [32w, 32w+32) (Q fragments in registers, K by ldmatrix), mask, partial row max -> smem
+//                                                                                       | barrier 1
+//           A row with n_r == 1 writes its output and lse (§2.4) directly; otherwise the leaf publishes
+//           (O[128], M, L) fp32 to the workspace [row][segment]. Rows without keys write +0 / -inf (k == 0 item).
+//   leaf, row-owner layout (decode_rows_kernel; 17..64 rows when its grid fills the SMs): a warp owns 16 rows and
+//           all 128 columns / features of them, so the whole softmax of a row stays in one quad (no shared p, no
+//           barriers, P straight from the S accumulator into the PV A fragments); two work items per CTA, one compute
+//           warp per SM sub-partition. The warpgroup layout spends ~1500 cycles per tile per warp in the shared-memory
+//           softmax hand-off and its two barriers, and its two warpgroups (32 rows) run in lockstep on one SM, so at
+//           32 rows per KV head it is bound by that latency, not by HBM (B200: ~3.3 TB/s vs ~5 here). Same bits:
+//           every per-element operation and order is the reference's (only ownership and the K/V schedule differ).
+//   combine: one warp per row with n_r > 1; lane owns 4 features; SegTreeCounter over the row's leaves (each lane
+//           repeats the scalar M / L merges, all lanes bit-equal), §2.4 on the root. Launched only if SEG < Sk.
+//
+// Entry points (attention/api.py):
+//   hetero_attn_fwd(q, k, v, out, lse, causal, scale_log2_bits, variant)              == seg_keys 0 (v1)
+//   hetero_attn_fwd_seg(q, k, v, out, lse, causal, scale_log2_bits, variant, seg_keys)
+// Requires Sq * (Hq / Hkv) <= 256 (decode / spec-decode shapes).
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <type_traits>
+#include <unordered_map>
+#include <cuda.h>
+#include <cudaTypedefs.h>
+
+#include "hetero_softmax.cuh"
+#include "hetero_segtree.cuh"
+
+namespace hetero_attn_decode {
+namespace {
+
+using namespace hetero_attn;
+
+constexpr int kD = 128, kTile = 128;
+constexpr int kPs = 136;                // fp32 p row stride (floats): conflict-free float2 stores / stream loads
+constexpr int kPb = 136;                // bf16 P row stride (elements, 272 B): conflict-free ldmatrix
+constexpr int kMaxRows = 256;
+constexpr int kSlotBytes = kTile * kD * 2;  // one K or V tile: two TMA boxes [128 keys][64 dims], 128-byte swizzle
+
+//: One CTA per (b, kv head, segment[, row block]) with NWG warpgroups; warpgroup w owns 16 packed rows
+//: [row0 + 16 w, row0 + 16 w + 16) and all of them share one K/V ring (each tile is read from memory once).
+//: NWG == 1 runs two CTAs per SM (the per-warpgroup tile loop is latency-bound; a second CTA overlaps its
+//: phases), so its ring is 3 slots -- unless DEEP: when the grid has no more CTAs than SMs, one CTA per SM with a
+//: 6-slot ring (a lone CTA is bound by its bytes in flight). NWG >= 2 runs one CTA per SM with a deeper ring.
+template <int NWG, int DEEP>
+struct Cfg {
+  static constexpr int kThreads = 128 * NWG + 32;  // + one producer warp (TMA issue)
+  static constexpr int kCtasPerSm = (NWG == 1 && !DEEP) ? 2 : 1;
+  static constexpr int kSlots = NWG == 1 ? (DEEP ? 6 : 3) : 6;
+  static constexpr size_t kKvBytes = size_t(kSlots) * kSlotBytes;
+  // per warpgroup: P bf16 [16][kPb], p fp32 [16][kPs], partial maxima [4][16], alpha [16], L [16]
+  static constexpr size_t kWgBytes = 16 * kPb * 2 + 16 * kPs * 4 + 4 * 16 * 4 + 16 * 4 + 16 * 4;
+  static constexpr size_t kSmem = kKvBytes + NWG * kWgBytes + 16 * kSlots + 1024;  // + mbarriers + alignment
+};
+
+struct Params {
+  const uint16_t* q;
+  const uint16_t* k;
+  const uint16_t* v;
+  uint16_t* out;
+  float* lse;
+  float* part_o;   // [B*Hq*Sq][nseg][128]
+  float* part_ml;  // [B*Hq*Sq][nseg][2]  (M, L)
+  int Sq, Sk, Hq, Hkv, ratio, rows;
+  int seg_tiles;   // SEG / 128, or a huge value for SEG = 0 (infinity)
+  int nseg;        // workspace segment stride = segments of the longest row
+  int nrb;         // CTAs per (b, kv head, segment): the packed rows are split into blocks of 16 NWG rows
+  int B;
+  int causal;
+  float scale_log2;
+};
+
+// ------------------------------------------------------------------------------------------------ PTX helpers
+
+__device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+      "{%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldsm_x4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+__device__ __forceinline__ void ldsm_x4_t(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+__device__ __forceinline__ void mbar_init(uint32_t bar, int count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(bar), "r"(count));
+}
+__device__ __forceinline__ void mbar_expect_tx(uint32_t bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive(uint32_t bar) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(bar) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t.reg .pred P;\n"
+      "WAIT_%=:\n\t"
+      "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1;\n\t"
+      "@!P bra WAIT_%=;\n}\n" ::"r"(bar), "r"(parity) : "memory");
+}
+/** Named barrier over the 128 threads of one warpgroup (id 1 + wg; id 0 is __syncthreads). */
+__device__ __forceinline__ void wg_sync(int wg) {
+  asm volatile("bar.sync %0, 128;\n" ::"r"(1 + wg) : "memory");
+}
+/** TMA tile load of a 4-D box (d0, d1, d2, d3) from tensor map `map` to shared `dst`, completion on `bar`. */
+__device__ __forceinline__ void tma_load_4d(uint32_t dst, const CUtensorMap* map, int c0, int c1, int c2, int c3,
+                                            uint32_t bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], "
+      "[%6];\n" ::"r"(dst), "l"(reinterpret_cast<uint64_t>(map)), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(bar)
+      : "memory");
+}
+/** Byte offset of 16-byte chunk c (0..15) of key row r in a K/V slot: two 128-byte-swizzled [128][64] atoms. */
+__device__ __forceinline__ uint32_t kv_off(int r, int c) {
+  return uint32_t((c >> 3) * (kTile * 128) + r * 128 + (((c & 7) ^ (r & 7)) << 4));
+}
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+/** Border B_r of packed row r (§2.1): valid keys are [0, B_r); 0 for padding rows. */
+__device__ __forceinline__ int row_border(const Params& p, int r) {
+  if (r >= p.rows) return 0;
+  const int i = r / p.ratio;
+  if (!p.causal) return p.Sk;
+  return max(0, min(p.Sk, p.Sk - p.Sq + i + 1));
+}
+
+// ------------------------------------------------------------------------------------------------ leaf
+
+template <int V, int NWG, int DEEP>
+__global__ void __launch_bounds__(Cfg<NWG, DEEP>::kThreads, Cfg<NWG, DEEP>::kCtasPerSm)
+    decode_leaf_kernel(const __grid_constant__ Params p, const __grid_constant__ CUtensorMap kmap,
+                       const __grid_constant__ CUtensorMap vmap) {
+  using C = Cfg<NWG, DEEP>;
+  constexpr int kSlots = C::kSlots;
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
+
+  const int tid = threadIdx.x, wg = tid >> 7, wtid = tid & 127;
+  const int warp = wtid >> 5, lane = tid & 31, g = lane >> 2, qd = lane & 3;
+  uint8_t* wg_s = smem + C::kKvBytes + size_t(wg) * C::kWgBytes;
+  uint16_t* pb_s = reinterpret_cast<uint16_t*>(wg_s);                     // [16][kPb] bf16 P
+  float* ps_s = reinterpret_cast<float*>(wg_s + 16 * kPb * 2);            // [16][kPs] fp32 p
+  float* red_s = ps_s + 16 * kPs;                                         // [4 warps][16] partial maxima
+  float* alpha_s = red_s + 4 * 16;                                        // [16]
+  float* l_s = alpha_s + 16;                                              // [16]
+  const uint32_t full_a = smem_u32(smem + C::kKvBytes + NWG * C::kWgBytes);  // [kSlots] mbarriers
+  const uint32_t empty_a = full_a + 8 * kSlots;                              // [kSlots] mbarriers (count NWG)
+
+  const int ks = blockIdx.x, hkv = blockIdx.y / p.nrb, b = blockIdx.z;
+  const int row0 = (blockIdx.y % p.nrb) * 16 * NWG + 16 * wg;  // this warpgroup's packed rows [row0, row0 + 16)
+
+  // Segment ks: tiles [t0, t1] (global 128-key tiles), clipped to the longest border among the CTA's rows.
+  const int bmax = row_border(p, min(p.rows - 1, (blockIdx.y % p.nrb) * 16 * NWG + 16 * NWG - 1));
+  const int t0 = ks * p.seg_tiles;
+  const int t1 = min(t0 + p.seg_tiles, (bmax + kTile - 1) / kTile) - 1;
+  const int nt = t1 - t0 + 1;  // CTA-uniform; <= 0 when no row of the CTA has a key in segment ks
+
+  // Chunk c of the segment = K (c even) or V (c odd) of tile t0 + c/2, in ring slot c % kSlots, the (c / kSlots)-th
+  // use of that slot (mbarrier parity). The producer warp (lane 0) issues the two TMA boxes (dims 0-63, 64-127) from the
+  // 4-D map (d, kv head, key, batch); keys >= Sk are out of bounds and arrive as +0 (§2.1). Before reusing a slot
+  // it waits for every warpgroup's release of the slot's previous chunk (empty barrier, one arrival per WG).
+  const uint32_t kv_a = smem_u32(smem);
+  auto slot_addr = [&](int c) { return kv_a + uint32_t((c % kSlots) * kSlotBytes); };
+  auto issue_chunk = [&](int c) {  // producer lane only
+    if (c >= kSlots) mbar_wait(empty_a + 8 * (c % kSlots), uint32_t(((c / kSlots) - 1) & 1));
+    const int t = t0 + (c >> 1);
+    const CUtensorMap* map = (c & 1) ? &vmap : &kmap;
+    const uint32_t dst = slot_addr(c), bar = full_a + 8 * (c % kSlots);
+    mbar_expect_tx(bar, uint32_t(kSlotBytes));
+    tma_load_4d(dst, map, 0, hkv, t * kTile, b, bar);
+    tma_load_4d(dst + kTile * 128, map, 64, hkv, t * kTile, b, bar);
+  };
+  auto wait_chunk = [&](int c) { mbar_wait(full_a + 8 * (c % kSlots), uint32_t((c / kSlots) & 1)); };
+  auto release_chunk = [&](int c) {  // after a warpgroup barrier that follows the WG's last read of chunk c
+    if (wtid == 0 && c >= 0 && c < 2 * nt) mbar_arrive(empty_a + 8 * (c % kSlots));
+  };
+
+  if (tid == 0) {
+    for (int i = 0; i < kSlots; ++i) {
+      mbar_init(full_a + 8 * i, 1);
+      mbar_init(empty_a + 8 * i, NWG);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  if (wg == NWG) {  // ---- producer warp: walks the chunk sequence, gated by the empty barriers; no compute
+    if (lane == 0 && nt > 0) {
+      asm volatile("prefetch.tensormap [%0];\n" ::"l"(reinterpret_cast<uint64_t>(&kmap)) : "memory");
+      asm volatile("prefetch.tensormap [%0];\n" ::"l"(reinterpret_cast<uint64_t>(&vmap)) : "memory");
+      for (int c = 0; c < 2 * nt; ++c) issue_chunk(c);
+    }
+    return;
+  }
+
+  // Q A-fragments in registers: rows g, g+8 of the warpgroup; features 16 kk + 2 qd (+8). Padding rows -> 0.
+  uint32_t qreg[8][4];
+#pragma unroll
+  for (int h2 = 0; h2 < 2; ++h2) {
+    const int r = row0 + g + 8 * h2;
+    const uint16_t* qrow = nullptr;
+    if (r < p.rows) qrow = p.q + ((int64_t(b) * p.Sq + r / p.ratio) * p.Hq + hkv * p.ratio + r % p.ratio) * kD;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+      qreg[kk][h2] = qrow ? *reinterpret_cast<const uint32_t*>(qrow + 16 * kk + 2 * qd) : 0u;
+      qreg[kk][2 + h2] = qrow ? *reinterpret_cast<const uint32_t*>(qrow + 16 * kk + 8 + 2 * qd) : 0u;
+    }
+  }
+
+  // Per-thread row bookkeeping (quad layout rows g, g+8 of the warpgroup).
+  int bor[2] = {row_border(p, row0 + g), row_border(p, row0 + g + 8)};
+  RowState st[2];
+  st[0].init();
+  st[1].init();
+  float lsum = 0.0f;  // L of row wtid / 8, held by the row's 8 stream threads
+  float o[4][4];      // [n8 block 4 warp + nn][fragment]
+  float alpha[2];
+
+  if (nt > 0) {
+    const uint32_t pb_a = smem_u32(pb_s);
+    auto k_slot = [&](int it) { return slot_addr(2 * it); };
+    auto v_slot = [&](int it) { return slot_addr(2 * it + 1); };
+
+    // Fragments of one K16 step kk. ldmatrix and mma are `asm volatile` (kept in program order), so the loops
+    // below double-buffer them by hand: step kk+1's fragments are fetched before step kk's mma are issued.
+    struct QkFrag { uint32_t bk[4][2]; };  // S = Q K^T, columns [32 warp, 32 warp + 32)
+    struct PvFrag { uint32_t bv[4][2]; uint32_t pa[4]; };  // O += P V, features [32 warp, 32 warp + 32)
+    auto load_qk = [&](QkFrag& f, uint32_t k_a, int kk) {
+#pragma unroll
+      for (int jp = 0; jp < 2; ++jp) {
+        const int m = lane >> 3;
+        const int key = 8 * (4 * warp + 2 * jp + (m >> 1)) + (lane & 7);
+        ldsm_x4(k_a + kv_off(key, 2 * kk + (m & 1)), f.bk[2 * jp][0], f.bk[2 * jp][1], f.bk[2 * jp + 1][0],
+                f.bk[2 * jp + 1][1]);
+      }
+    };
+    auto mma_qk = [&](const QkFrag& f, int kk, float (&s)[4][4]) {
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) mma16816(s[jj], qreg[kk], f.bk[jj][0], f.bk[jj][1]);
+    };
+    auto load_pv = [&](PvFrag& f, uint32_t v_a, int kk) {
+#pragma unroll
+      for (int np = 0; np < 2; ++np) {
+        const int m = lane >> 3;
+        const int key = 16 * kk + (lane & 7) + 8 * (m & 1);
+        ldsm_x4_t(v_a + kv_off(key, 4 * warp + 2 * np + (m >> 1)), f.bv[2 * np][0], f.bv[2 * np][1],
+                  f.bv[2 * np + 1][0], f.bv[2 * np + 1][1]);
+      }
+      const int row = (lane & 7) + 8 * ((lane >> 3) & 1);
+      ldsm_x4(pb_a + uint32_t(row * kPb * 2 + (16 * kk + 8 * (lane >> 4)) * 2), f.pa[0], f.pa[1], f.pa[2], f.pa[3]);
+    };
+    auto mma_pv = [&](const PvFrag& f) {
+#pragma unroll
+      for (int nn = 0; nn < 4; ++nn) mma16816(o[nn], f.pa, f.bv[nn][0], f.bv[nn][1]);
+    };
+    // Mask (§2.1: replacement by -inf before the max) + partial row max over this warp's 32 columns -> red_s.
+    auto mask_and_max = [&](float (&s)[4][4], int t) {
+      float ma = -CUDART_INF_F, mb = -CUDART_INF_F;
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int key = t * kTile + 8 * (4 * warp + jj) + 2 * qd + e;
+          if (!(key < bor[0])) s[jj][e] = -CUDART_INF_F;
+          if (!(key < bor[1])) s[jj][2 + e] = -CUDART_INF_F;
+          ma = max_f32(ma, s[jj][e]);
+          mb = max_f32(mb, s[jj][2 + e]);
+        }
+      ma = max_f32(ma, __shfl_xor_sync(0xffffffffu, ma, 1));
+      ma = max_f32(ma, __shfl_xor_sync(0xffffffffu, ma, 2));
+      mb = max_f32(mb, __shfl_xor_sync(0xffffffffu, mb, 1));
+      mb = max_f32(mb, __shfl_xor_sync(0xffffffffu, mb, 2));
+      if (qd == 0) {
+        red_s[warp * 16 + g] = ma;
+        red_s[warp * 16 + g + 8] = mb;
+      }
+    };
+    auto zero_s = [&](float (&s)[4][4]) {
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) s[jj][0] = s[jj][1] = s[jj][2] = s[jj][3] = 0.0f;
+    };
+
+    // Software pipeline: S(it+1) = Q K(it+1)^T is issued interleaved with O += P(it) V(it) (independent mma
+    // chains): per tile one "softmax" phase and one "tensor" phase between two warpgroup barriers.
+    float s[4][4];
+    zero_s(s);
+    wait_chunk(0);  // K of the first tile
+    {
+      QkFrag fq[2];
+      load_qk(fq[0], k_slot(0), 0);
+#pragma unroll
+      for (int kk = 0; kk < 8; ++kk) {
+        if (kk + 1 < 8) load_qk(fq[(kk + 1) & 1], k_slot(0), kk + 1);
+        mma_qk(fq[kk & 1], kk, s);
+      }
+    }
+    mask_and_max(s, t0);
+    wg_sync(wg);  // barrier 1(0)
+
+    for (int it = 0; it < nt; ++it) {
+      // K(it) and V(it-1) are dead for this warpgroup (both last read before barrier 1(it)): release (the producer warp refills).
+      release_chunk(2 * it);
+      release_chunk(2 * it - 1);
+
+      // ---- B: lazy max (identical in every warp of the WG), p and P for this warp's columns.
+#pragma unroll
+      for (int h2 = 0; h2 < 2; ++h2) {
+        const int r = g + 8 * h2;
+        const float mx = max_f32(max_f32(red_s[r], red_s[16 + r]), max_f32(red_s[32 + r], red_s[48 + r]));
+        const TileStep ts = lazy_step(st[h2], mx, p.scale_log2);
+        alpha[h2] = ts.alpha;
+        if (warp == 0 && qd == 0) alpha_s[r] = ts.alpha;
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+          const int j = 4 * warp + jj;
+          const float p0 = exp_col<V>(8 * j, affine(s[jj][2 * h2], p.scale_log2, ts.bias));
+          const float p1 = exp_col<V>(8 * j, affine(s[jj][2 * h2 + 1], p.scale_log2, ts.bias));
+          *reinterpret_cast<float2*>(ps_s + r * kPs + 8 * j + 2 * qd) = make_float2(p0, p1);
+          *reinterpret_cast<uint32_t*>(pb_s + r * kPb + 8 * j + 2 * qd) = pack_bf16x2(p0, p1);
+        }
+      }
+      wg_sync(wg);  // barrier 2(it): p, P, alpha visible; red_s consumed
+
+      // ---- C1: row sums. Thread (row wtid / 8, stream k = wtid % 8): s_k left to right over j, then sum_tree8
+      //          ((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7)) by xor 1, 2, 4 (commutative pairs: all 8 lanes agree).
+      {
+        const float* pr = ps_s + (wtid >> 3) * kPs + (wtid & 7);
+        float sk = pr[0];
+#pragma unroll
+        for (int j = 1; j < 16; ++j) sk = add_ftz(sk, pr[8 * j]);
+        sk = add_ftz(sk, __shfl_xor_sync(0xffffffffu, sk, 1));
+        sk = add_ftz(sk, __shfl_xor_sync(0xffffffffu, sk, 2));
+        sk = add_ftz(sk, __shfl_xor_sync(0xffffffffu, sk, 4));
+        lsum = add_ftz(mul_ftz(lsum, alpha_s[wtid >> 3]), sk);
+      }
+      // ---- C2: O[:, 32 warp ...] rescale (or +0 seed at the segment's first tile), O += P V, interleaved with
+      //          S(it+1). On the last tile S(it+1) reads a dead slot and is discarded.
+#pragma unroll
+      for (int nn = 0; nn < 4; ++nn) {
+        if (it == 0) {
+          o[nn][0] = o[nn][1] = o[nn][2] = o[nn][3] = 0.0f;
+        } else {
+          o[nn][0] = rescale_o(o[nn][0], alpha[0]);
+          o[nn][1] = rescale_o(o[nn][1], alpha[0]);
+          o[nn][2] = rescale_o(o[nn][2], alpha[1]);
+          o[nn][3] = rescale_o(o[nn][3], alpha[1]);
+        }
+      }
+      const uint32_t v_a = v_slot(it), kn_a = k_slot(it + 1);
+      wait_chunk(2 * it + 1);                   // V(it)
+      if (it + 1 < nt) wait_chunk(2 * it + 2);  // K(it+1)
+      zero_s(s);
+      {
+        PvFrag fv[2];
+        QkFrag fq[2];
+        load_pv(fv[0], v_a, 0);
+        load_qk(fq[0], kn_a, 0);
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+          if (kk + 1 < 8) {
+            load_pv(fv[(kk + 1) & 1], v_a, kk + 1);
+            load_qk(fq[(kk + 1) & 1], kn_a, kk + 1);
+          }
+          mma_pv(fv[kk & 1]);
+          mma_qk(fq[kk & 1], kk, s);
+        }
+      }
+      mask_and_max(s, t0 + it + 1);
+      wg_sync(wg);  // barrier 1(it+1): partial maxima visible; K(it+1), V(it) dead
+    }
+  }
+
+  // ---- Epilogue: L to smem, then publish the leaf or (n_r == 1) finalize per §2.4.
+  if ((wtid & 7) == 0) l_s[wtid >> 3] = lsum;
+  wg_sync(wg);
+#pragma unroll
+  for (int h2 = 0; h2 < 2; ++h2) {
+    const int r = g + 8 * h2, rg = row0 + r;
+    if (rg >= p.rows) continue;
+    const int border = bor[h2];
+    const int i = rg / p.ratio, h = hkv * p.ratio + rg % p.ratio;
+    const int64_t orow = (int64_t(b) * p.Sq + i) * p.Hq + h;  // out row (b, i, h)
+    const int64_t lrow = (int64_t(b) * p.Hq + h) * p.Sq + i;  // lse / workspace row (b, h, i)
+    const int n_r = border <= 0 ? 0 : (border - 1) / kTile / p.seg_tiles + 1;
+    if (n_r == 0) {  // no valid key (§2.2): +0 / -inf, written by the k = 0 item
+      if (ks == 0) {
+#pragma unroll
+        for (int nn = 0; nn < 4; ++nn)
+          *reinterpret_cast<uint32_t*>(p.out + orow * kD + 8 * (4 * warp + nn) + 2 * qd) = 0u;
+        if (warp == 0 && qd == 0) p.lse[lrow] = -CUDART_INF_F;
+      }
+      continue;
+    }
+    if (ks >= n_r) continue;  // this segment holds none of the row's keys
+    const float L = l_s[r], M = st[h2].M;
+    if (n_r == 1) {  // root = leaf (ks == 0): §2.4
+      const float inv = finalize_inv(L);
+#pragma unroll
+      for (int nn = 0; nn < 4; ++nn)
+        *reinterpret_cast<uint32_t*>(p.out + orow * kD + 8 * (4 * warp + nn) + 2 * qd) =
+            finalize_out2(o[nn][2 * h2], o[nn][2 * h2 + 1], inv);
+      if (warp == 0 && qd == 0) p.lse[lrow] = finalize_lse(M, L, p.scale_log2);
+    } else {
+      const int64_t slot = lrow * p.nseg + ks;
+#pragma unroll
+      for (int nn = 0; nn < 4; ++nn)
+        *reinterpret_cast<float2*>(p.part_o + slot * kD + 8 * (4 * warp + nn) + 2 * qd) =
+            make_float2(o[nn][2 * h2], o[nn][2 * h2 + 1]);
+      if (warp == 0 && qd == 0) *reinterpret_cast<float2*>(p.part_ml + slot * 2) = make_float2(M, L);
+    }
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ leaf, row-owner warps
+
+constexpr int kHalfBytes = 64 * kD * 2;  // one 64-key half of a K or V tile: two TMA boxes [64 keys][64 dims]
+
+/** Byte offset of 16-byte chunk c (0..15) of key row r (0..63) in a half-tile slot: two swizzled [64][64] atoms. */
+__device__ __forceinline__ uint32_t kv_off_h(int r, int c) {
+  return uint32_t((c >> 3) * (64 * 128) + r * 128 + (((c & 7) ^ (r & 7)) << 4));
+}
+
+//: Row-owner layout (17..64 packed rows; chosen when (items / IPC) >= 3/4 of the SMs, else the warpgroup leaf
+//: serves -- per item it has the longer per-tile latency, so small grids prefer the 8-warp layout). A CTA serves
+//: IPC work items (b .. b + IPC - 1, kv head, segment[, row block]); an item has NW compute warps and one producer warp. Compute warp w of an item owns 16 packed rows
+//: [row0 + 16 w, row0 + 16 w + 16) and ALL 128 columns / features of them, so a row's whole per-tile softmax lives
+//: in one quad (hetero_softmax.cuh quad layout, the same 8-stream sum): no shared-memory p, no named barriers in the
+//: tile loop, P goes from the S accumulator straight into the PV A-fragments. Compute warps take the CTA's first
+//: NW IPC warp ids, so with NW IPC == 4 each SM sub-partition runs one of them (its tensor pipe is the busy unit).
+//: The item's warps share one ring of SLOTS half-tile (64-key) slots fed by TMA, consumed as a FIFO in "phases":
+//: the prologue reads K(0) halves a, b (S(0) by key halves); phase (it, h) reads V(it) half h (O += P V for K16
+//: steps 4h..4h+3) and K(it+1) half h (S(it+1) columns 64h..64h+63, all 8 K16 steps) and releases both at its end.
+//: Per output the mma order is unchanged: S and O both see their 8 K16 updates in ascending order.
+template <int NW, int SLOTS, int IPC>
+struct RCfg {
+  static constexpr int kThreads = (32 * NW + 32) * IPC;  // + one producer warp (TMA issue) per item
+  static constexpr size_t kItemBytes = size_t(SLOTS) * kHalfBytes;        // one item's ring (1024-byte aligned)
+  static constexpr size_t kSmem = IPC * (kItemBytes + 16 * SLOTS) + 1024;  // rings, then every item's mbarriers
+};
+
+template <int V, int NW, int SLOTS, int IPC>
+__global__ void __launch_bounds__(RCfg<NW, SLOTS, IPC>::kThreads, 1)
+    decode_rows_kernel(const __grid_constant__ Params p, const __grid_constant__ CUtensorMap kmap,
+                       const __grid_constant__ CUtensorMap vmap) {
+  using C = RCfg<NW, SLOTS, IPC>;
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem_base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
+
+  // Warps [0, NW IPC) compute (item w / NW, warp w % NW); warp NW IPC + item is item's producer.
+  const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, qd = lane & 3;
+  const bool producer = (tid >> 5) >= NW * IPC;
+  const int item = producer ? (tid >> 5) - NW * IPC : (tid >> 5) / NW;
+  const int warp = producer ? NW : (tid >> 5) % NW;
+  const uint32_t kv_a = smem_u32(smem_base + size_t(item) * C::kItemBytes);
+  const uint32_t full_a = smem_u32(smem_base + IPC * C::kItemBytes + size_t(item) * 16 * SLOTS);  // [SLOTS]
+  const uint32_t empty_a = full_a + 8 * SLOTS;  // [SLOTS] mbarriers (count NW)
+
+  const int ks = blockIdx.x, hkv = blockIdx.y / p.nrb, b = blockIdx.z * IPC + item;
+  if (b >= p.B) return;  // the whole item (no CTA-wide barrier below this point)
+  const int rb0 = (blockIdx.y % p.nrb) * 16 * NW;  // the item's packed rows [rb0, rb0 + 16 NW)
+  const int row0 = rb0 + 16 * warp;                 // this warp's packed rows [row0, row0 + 16)
+
+  // Segment ks: tiles [t0, t1] (global 128-key tiles), clipped to the longest border among the item's rows.
+  const int bmax = row_border(p, min(p.rows - 1, rb0 + 16 * NW - 1));
+  const int t0 = ks * p.seg_tiles;
+  const int t1 = min(t0 + p.seg_tiles, (bmax + kTile - 1) / kTile) - 1;
+  const int nt = t1 - t0 + 1;  // item-uniform; <= 0 when no row of the item has a key in segment ks
+
+  // Half-chunk sequence: c = 0, 1: K(0) halves a, b; then per tile it, c = 2 + 4 it + {V(it)a, K(it+1)a, V(it)b,
+  // K(it+1)b} -- the last tile has no K(it+1): c = 2 + 4 it + {V a, V b}. 4 nt chunks; ring slot c % SLOTS.
+  const int nchunks = 4 * nt;
+  auto v_chunk = [&](int it, int h) { return 2 + 4 * it + (it + 1 < nt ? 2 * h : h); };
+  auto k_chunk = [&](int it, int h) { return 2 + 4 * it + 2 * h + 1; };  // K(it+1) half h, it + 1 < nt
+  auto slot_addr = [&](int c) { return kv_a + uint32_t((c % SLOTS) * kHalfBytes); };
+  auto issue_chunk = [&](int c) {  // producer lane only
+    if (c >= SLOTS) mbar_wait(empty_a + 8 * (c % SLOTS), uint32_t(((c / SLOTS) - 1) & 1));
+    int t, h, is_v;
+    if (c < 2) {
+      t = 0; h = c; is_v = 0;
+    } else {
+      const int it = (c - 2) >> 2, x = (c - 2) & 3;
+      if (it + 1 < nt) { h = x >> 1; is_v = !(x & 1); t = it + (x & 1); }
+      else { h = x; is_v = 1; t = it; }
+    }
+    const CUtensorMap* map = is_v ? &vmap : &kmap;
+    const uint32_t dst = slot_addr(c), bar = full_a + 8 * (c % SLOTS);
+    const int key = (t0 + t) * kTile + 64 * h;
+    mbar_expect_tx(bar, uint32_t(kHalfBytes));
+    tma_load_4d(dst, map, 0, hkv, key, b, bar);
+    tma_load_4d(dst + 64 * 128, map, 64, hkv, key, b, bar);
+  };
+  auto wait_chunk = [&](int c) { mbar_wait(full_a + 8 * (c % SLOTS), uint32_t((c / SLOTS) & 1)); };
+  auto release_chunk = [&](int c) {  // after the warp's last read of chunk c
+    __syncwarp();
+    if (lane == 0) mbar_arrive(empty_a + 8 * (c % SLOTS));
+  };
+
+  if (producer && lane == 0) {  // the item's barriers, initialised by its producer before any TMA
+    for (int i = 0; i < SLOTS; ++i) {
+      mbar_init(full_a + 8 * i, 1);
+      mbar_init(empty_a + 8 * i, NW);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  // Item barrier (named, id 1 + item, the item's NW + 1 warps): orders the init before any wait.
+  asm volatile("bar.sync %0, %1;\n" ::"r"(1 + item), "r"(32 * NW + 32) : "memory");
+  if (producer) {
+    if (lane == 0 && nt > 0) {
+      asm volatile("prefetch.tensormap [%0];\n" ::"l"(reinterpret_cast<uint64_t>(&kmap)) : "memory");
+      asm volatile("prefetch.tensormap [%0];\n" ::"l"(reinterpret_cast<uint64_t>(&vmap)) : "memory");
+      for (int c = 0; c < nchunks; ++c) issue_chunk(c);
+    }
+    return;
+  }
+
+  // Q A-fragments in registers: rows g, g+8 of the warp; features 16 kk + 2 qd (+8). Padding rows -> 0.
+  uint32_t qreg[8][4];
+#pragma unroll
+  for (int h2 = 0; h2 < 2; ++h2) {
+    const int r = row0 + g + 8 * h2;
+    const uint16_t* qrow = nullptr;
+    if (r < p.rows) qrow = p.q + ((int64_t(b) * p.Sq + r / p.ratio) * p.Hq + hkv * p.ratio + r % p.ratio) * kD;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+      qreg[kk][h2] = qrow ? *reinterpret_cast<const uint32_t*>(qrow + 16 * kk + 2 * qd) : 0u;
+      qreg[kk][2 + h2] = qrow ? *reinterpret_cast<const uint32_t*>(qrow + 16 * kk + 8 + 2 * qd) : 0u;
+    }
+  }
+
+  const int bor[2] = {row_border(p, row0 + g), row_border(p, row0 + g + 8)};
+  RowState st[2];
+  st[0].init();
+  st[1].init();
+  float o[16][4];  // O[rows g, g+8][features 8 nn + 2 qd + {0,1}]
+  float s[16][4];  // S[rows g, g+8][columns 8 j + 2 qd + {0,1}]
+
+  if (nt > 0) {
+    // S step i (0..31) of key half h: K16 step kk = i / 4, n8 pair jp = 4 h + i % 4 (columns 16 jp .. 16 jp + 15).
+    // B = K[key 8 n + g][dims 16 kk + 2 qd (+8)] by ldmatrix from the half slot (local key 8 n - 64 h + ...).
+    auto ld_k = [&](uint32_t k_a, int i, uint32_t (&f)[4]) {
+      const int kk = i >> 2, jl = i & 3, m = lane >> 3;
+      ldsm_x4(k_a + kv_off_h(8 * (2 * jl + (m >> 1)) + (lane & 7), 2 * kk + (m & 1)), f[0], f[1], f[2], f[3]);
+    };
+    auto mma_s = [&](const uint32_t (&f)[4], int h, int i) {
+      const int kk = i >> 2, jp = 4 * h + (i & 3);
+      mma16816(s[2 * jp], qreg[kk], f[0], f[1]);
+      mma16816(s[2 * jp + 1], qreg[kk], f[2], f[3]);
+    };
+    // PV step i (0..31) of key half h: K16 step kk = 4 h + i / 8, feature pair np = i % 8.
+    // B = V[keys 16 kk + 2 qd (+8)][features 8 n + g] by ldmatrix.trans (local key 16 (kk - 4 h) + ...).
+    auto ld_v = [&](uint32_t v_a, int i, uint32_t (&f)[4]) {
+      const int kl = i >> 3, np = i & 7, m = lane >> 3;
+      ldsm_x4_t(v_a + kv_off_h(16 * kl + (lane & 7) + 8 * (m & 1), 2 * np + (m >> 1)), f[0], f[1], f[2], f[3]);
+    };
+    auto zero_s = [&]() {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+    };
+
+    // Prologue: S(0) = 8 ascending K16 updates per output from +0, by key halves.
+    zero_s();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      wait_chunk(h);
+      const uint32_t k_a = slot_addr(h);
+      uint32_t fk[2][4];
+      ld_k(k_a, 0, fk[0]);
+#pragma unroll
+      for (int i = 0; i < 32; ++i) {
+        if (i + 1 < 32) ld_k(k_a, i + 1, fk[(i + 1) & 1]);
+        mma_s(fk[i & 1], h, i);
+      }
+      release_chunk(h);
+    }
+
+    for (int it = 0; it < nt; ++it) {
+      // ---- softmax of tile it (§2.3), rows g (h2 = 0) and g + 8 (h2 = 1), all in the quad.
+      float mx[2] = {-CUDART_INF_F, -CUDART_INF_F};
+#pragma unroll
+      for (int j = 0; j < 16; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {  // mask (§2.1: replacement by -inf before the max)
+          const int key = (t0 + it) * kTile + 8 * j + 2 * qd + e;
+          if (!(key < bor[0])) s[j][e] = -CUDART_INF_F;
+          if (!(key < bor[1])) s[j][2 + e] = -CUDART_INF_F;
+          mx[0] = max_f32(mx[0], s[j][e]);
+          mx[1] = max_f32(mx[1], s[j][2 + e]);
+        }
+#pragma unroll
+      for (int h2 = 0; h2 < 2; ++h2) {
+        mx[h2] = max_f32(mx[h2], __shfl_xor_sync(0xffffffffu, mx[h2], 1));
+        mx[h2] = max_f32(mx[h2], __shfl_xor_sync(0xffffffffu, mx[h2], 2));
+      }
+      uint32_t pa[8][4];  // P as PV A-fragments [K16 step][a0..a3]
+      float alpha[2];
+#pragma unroll
+      for (int h2 = 0; h2 < 2; ++h2) {
+        const TileStep ts = lazy_step(st[h2], mx[h2], p.scale_log2);
+        alpha[h2] = ts.alpha;
+        float s0 = 0.0f, s1 = 0.0f;  // streams 2 qd, 2 qd + 1 (column mod 8), left to right over j
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          const float p0 = exp_col<V>(8 * j, affine(s[j][2 * h2], p.scale_log2, ts.bias));
+          const float p1 = exp_col<V>(8 * j, affine(s[j][2 * h2 + 1], p.scale_log2, ts.bias));
+          if (j == 0) {
+            s0 = p0;
+            s1 = p1;
+          } else {
+            s0 = add_ftz(s0, p0);
+            s1 = add_ftz(s1, p1);
+          }
+          // A fragment of K16 step j / 2: a0 / a1 = rows g / g+8 at keys 16 kk + 2 qd, a2 / a3 the same at + 8.
+          pa[j >> 1][2 * (j & 1) + h2] = pack_bf16x2(p0, p1);
+        }
+        // sum_tree8 ((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7)): u = s_2q + s_2q+1, then xor 1, xor 2 (commutative pairs).
+        float u = add_ftz(s0, s1);
+        u = add_ftz(u, __shfl_xor_sync(0xffffffffu, u, 1));
+        u = add_ftz(u, __shfl_xor_sync(0xffffffffu, u, 2));
+        st[h2].L = add_ftz(mul_ftz(st[h2].L, ts.alpha), u);
+      }
+#pragma unroll
+      for (int nn = 0; nn < 16; ++nn) {  // O rescale, or the +0 seed at the segment's first tile
+        if (it == 0) {
+          o[nn][0] = o[nn][1] = o[nn][2] = o[nn][3] = 0.0f;
+        } else {
+          o[nn][0] = rescale_o(o[nn][0], alpha[0]);
+          o[nn][1] = rescale_o(o[nn][1], alpha[0]);
+          o[nn][2] = rescale_o(o[nn][2], alpha[1]);
+          o[nn][3] = rescale_o(o[nn][3], alpha[1]);
+        }
+      }
+      zero_s();
+
+      // ---- phases h = 0, 1: O += P V(it) half h interleaved with S(it+1) half h (skipped on the last tile).
+      const bool more = it + 1 < nt;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int vc = v_chunk(it, h);
+        const uint32_t v_a = slot_addr(vc);
+        wait_chunk(vc);
+        if (more) {
+          const int kc = k_chunk(it, h);
+          const uint32_t k_a = slot_addr(kc);
+          wait_chunk(kc);
+          uint32_t fv[2][4], fk[2][4];
+          ld_v(v_a, 0, fv[0]);
+          ld_k(k_a, 0, fk[0]);
+#pragma unroll
+          for (int i = 0; i < 32; ++i) {
+            if (i + 1 < 32) {
+              ld_v(v_a, i + 1, fv[(i + 1) & 1]);
+              ld_k(k_a, i + 1, fk[(i + 1) & 1]);
+            }
+            const int kk = 4 * h + (i >> 3), np = i & 7;
+            mma16816(o[2 * np], pa[kk], fv[i & 1][0], fv[i & 1][1]);
+            mma16816(o[2 * np + 1], pa[kk], fv[i & 1][2], fv[i & 1][3]);
+            mma_s(fk[i & 1], h, i);
+          }
+          release_chunk(kc);
+        } else {
+          uint32_t fv[2][4];
+          ld_v(v_a, 0, fv[0]);
+#pragma unroll
+          for (int i = 0; i < 32; ++i) {
+            if (i + 1 < 32) ld_v(v_a, i + 1, fv[(i + 1) & 1]);
+            const int kk = 4 * h + (i >> 3), np = i & 7;
+            mma16816(o[2 * np], pa[kk], fv[i & 1][0], fv[i & 1][1]);
+            mma16816(o[2 * np + 1], pa[kk], fv[i & 1][2], fv[i & 1][3]);
+          }
+        }
+        release_chunk(vc);
+      }
+    }
+  }
+
+  // ---- Epilogue: publish the leaf or (n_r == 1) finalize per §2.4 (every quad lane holds the row's M, L).
+#pragma unroll
+  for (int h2 = 0; h2 < 2; ++h2) {
+    const int rg = row0 + g + 8 * h2;
+    if (rg >= p.rows) continue;
+    const int border = bor[h2];
+    const int i = rg / p.ratio, h = hkv * p.ratio + rg % p.ratio;
+    const int64_t orow = (int64_t(b) * p.Sq + i) * p.Hq + h;  // out row (b, i, h)
+    const int64_t lrow = (int64_t(b) * p.Hq + h) * p.Sq + i;  // lse / workspace row (b, h, i)
+    const int n_r = border <= 0 ? 0 : (border - 1) / kTile / p.seg_tiles + 1;
+    if (n_r == 0) {  // no valid key (§2.2): +0 / -inf, written by the k = 0 item
+      if (ks == 0) {
+#pragma unroll
+        for (int nn = 0; nn < 16; ++nn) *reinterpret_cast<uint32_t*>(p.out + orow * kD + 8 * nn + 2 * qd) = 0u;
+        if (qd == 0) p.lse[lrow] = -CUDART_INF_F;
+      }
+      continue;
+    }
+    if (ks >= n_r) continue;  // this segment holds none of the row's keys
+    const float L = st[h2].L, M = st[h2].M;
+    if (n_r == 1) {  // root = leaf (ks == 0): §2.4
+      const float inv = finalize_inv(L);
+#pragma unroll
+      for (int nn = 0; nn < 16; ++nn)
+        *reinterpret_cast<uint32_t*>(p.out + orow * kD + 8 * nn + 2 * qd) =
+            finalize_out2(o[nn][2 * h2], o[nn][2 * h2 + 1], inv);
+      if (qd == 0) p.lse[lrow] = finalize_lse(M, L, p.scale_log2);
+    } else {
+      const int64_t slot = lrow * p.nseg + ks;
+#pragma unroll
+      for (int nn = 0; nn < 16; ++nn)
+        *reinterpret_cast<float2*>(p.part_o + slot * kD + 8 * nn + 2 * qd) =
+            make_float2(o[nn][2 * h2], o[nn][2 * h2 + 1]);
+      if (qd == 0) *reinterpret_cast<float2*>(p.part_ml + slot * 2) = make_float2(M, L);
+    }
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ combine
+
+struct LaneNode {
+  float M, L;
+  float o[4];
+};
+
+__global__ void __launch_bounds__(128) decode_combine_kernel(const Params p, int total_rows) {
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (row >= total_rows) return;
+  // row = (b, h, i) in lse order
+  const int i = row % p.Sq, h = (row / p.Sq) % p.Hq, b = row / (p.Sq * p.Hq);
+  int border = p.Sk;
+  if (p.causal) border = max(0, min(p.Sk, p.Sk - p.Sq + i + 1));
+  const int n_r = border <= 0 ? 0 : (border - 1) / kTile / p.seg_tiles + 1;
+  if (n_r <= 1) return;  // written by the leaf
+  const float scale_log2 = p.scale_log2;
+  auto merge = [scale_log2](LaneNode& a, const LaneNode& c) {
+    const MergeScales s = merge_scales(a.M, c.M, scale_log2);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) a.o[e] = merge_o(a.o[e], c.o[e], s);
+    a.L = merge_l(a.L, c.L, s);
+    a.M = s.M;
+  };
+  const int64_t base = int64_t(row) * p.nseg;
+  SegTreeCounter<LaneNode> ctr;
+  ctr.init();
+  float4 ov = *reinterpret_cast<const float4*>(p.part_o + base * kD + 4 * lane);
+  float2 ml = *reinterpret_cast<const float2*>(p.part_ml + base * 2);
+  for (int kseg = 0; kseg < n_r; ++kseg) {
+    LaneNode leaf;
+    leaf.M = ml.x; leaf.L = ml.y;
+    leaf.o[0] = ov.x; leaf.o[1] = ov.y; leaf.o[2] = ov.z; leaf.o[3] = ov.w;
+    if (kseg + 1 < n_r) {  // prefetch the next leaf before merging this one
+      ov = *reinterpret_cast<const float4*>(p.part_o + (base + kseg + 1) * kD + 4 * lane);
+      ml = *reinterpret_cast<const float2*>(p.part_ml + (base + kseg + 1) * 2);
+    }
+    ctr.push(leaf, merge);
+  }
+  const LaneNode& r = ctr.finish(merge);
+  const float inv = finalize_inv(r.L);
+  uint2 w;
+  w.x = finalize_out2(r.o[0], r.o[1], inv);
+  w.y = finalize_out2(r.o[2], r.o[3], inv);
+  *reinterpret_cast<uint2*>(p.out + ((int64_t(b) * p.Sq + i) * p.Hq + h) * kD + 4 * lane) = w;
+  if (lane == 0) p.lse[row] = finalize_lse(r.M, r.L, scale_log2);
+}
+
+// ------------------------------------------------------------------------------------------------ host
+
+PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
+  static PFN_cuTensorMapEncodeTiled_v12000 fn = nullptr;
+  if (!fn) {
+    void* ptr = nullptr;
+    cudaDriverEntryPointQueryResult status{};
+    TORCH_CHECK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &ptr, cudaEnableDefault, &status) == cudaSuccess &&
+                    ptr,
+                "decode attention: cuTensorMapEncodeTiled unavailable");
+    fn = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(ptr);
+  }
+  return fn;
+}
+
+//: K or V [B, Sk, Hkv, 128] bf16 as a 4-D map (d, kv head, key, batch); box (64, 1, 128, 1), 128-byte swizzle,
+//: out of bounds -> +0. Host-cached by (pointer, shape).
+CUtensorMap make_kv_map(const void* base, int B, int Sk, int Hkv, int box_keys = kTile) {
+  struct Key {
+    uint64_t v[5];
+    bool operator==(const Key& o) const { return std::memcmp(v, o.v, sizeof v) == 0; }
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const {
+      uint64_t h = 1469598103934665603ull;
+      for (uint64_t x : k.v) h = (h ^ x) * 1099511628211ull;
+      return size_t(h);
+    }
+  };
+  static std::unordered_map<Key, CUtensorMap, Hash> cache;
+  static std::mutex mu;
+  const Key key{{uint64_t(reinterpret_cast<uintptr_t>(base)), uint64_t(B), uint64_t(Sk), uint64_t(Hkv), uint64_t(box_keys)}};
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+  }
+  CUtensorMap map{};
+  const uint64_t dims[4] = {uint64_t(kD), uint64_t(Hkv), uint64_t(Sk), uint64_t(B)};
+  const uint64_t strides[3] = {uint64_t(kD) * 2, uint64_t(Hkv) * kD * 2, uint64_t(Sk) * Hkv * kD * 2};
+  const uint32_t box[4] = {64, 1, uint32_t(box_keys), 1};
+  const uint32_t es[4] = {1, 1, 1, 1};
+  CUresult rc = encode_fn()(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, const_cast<void*>(base), dims, strides, box, es,
+                            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TORCH_CHECK(rc == CUDA_SUCCESS, "decode attention: tensor map rejected (", int(rc), ")");
+  std::lock_guard<std::mutex> lock(mu);
+  if (cache.size() >= 4096) cache.clear();
+  cache.emplace(key, map);
+  return map;
+}
+
+template <int V, int NWG, int DEEP>
+void launch_leaf(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, dim3 grid, cudaStream_t stream) {
+  auto kern = decode_leaf_kernel<V, NWG, DEEP>;
+  constexpr size_t smem = Cfg<NWG, DEEP>::kSmem;
+  static_assert(smem <= 232448 && (Cfg<NWG, DEEP>::kCtasPerSm == 1 || 2 * (smem + 1024) <= 233472), "leaf shared memory");
+  static int attr_device = -1;  // per instantiation; one device per process in practice
+  int dev = 0;
+  C10_CUDA_CHECK(cudaGetDevice(&dev));
+  if (attr_device != dev) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
+    attr_device = dev;
+  }
+  kern<<<grid, Cfg<NWG, DEEP>::kThreads, smem, stream>>>(p, km, vm);
+}
+
+template <int V, int NW, int SLOTS, int IPC>
+void launch_rows(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, dim3 grid, cudaStream_t stream) {
+  using C = RCfg<NW, SLOTS, IPC>;
+  auto kern = decode_rows_kernel<V, NW, SLOTS, IPC>;
+  grid.z = (grid.z + IPC - 1) / IPC;
+  constexpr size_t smem = C::kSmem;
+  static_assert(smem <= 232448, "row-owner leaf shared memory");
+  static int attr_device = -1;
+  int dev = 0;
+  C10_CUDA_CHECK(cudaGetDevice(&dev));
+  if (attr_device != dev) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
+    attr_device = dev;
+  }
+  kern<<<grid, C::kThreads, smem, stream>>>(p, km, vm);
+}
+
+//: 0 (default): leaf layout chosen by rows and grid size; 1: always the warpgroup leaf (decode_leaf_kernel);
+//: 2: always the row-owner leaf (decode_rows_kernel). Ownership only (bits never depend on it).
+int g_layout = 0;
+
+//: 0 (default): warpgroups per CTA = 1 (<= 16 rows) or 2 (more; > 32 rows -> 32-row blocks over CTAs: NWG = 4
+//: would be 544 threads and spill at the resulting 96-register cap).
+//: 1: one warpgroup per CTA, the rows split into 16-row blocks over CTAs. Ownership only (bits never depend on it).
+int g_force_wg1 = 0;
+//: 0 (default): NWG == 1 ring chosen by grid size; 1: always 3 slots / two CTAs per SM; 2: always 6 slots / one.
+int g_force_ring = 0;
+
+int sm_count(int device) {
+  static int counts[64] = {0};
+  if (!counts[device]) cudaDeviceGetAttribute(&counts[device], cudaDevAttrMultiProcessorCount, device);
+  return counts[device];
+}
+
+}  // namespace
+
+void set_one_warpgroup(bool on) { g_force_wg1 = on ? 1 : 0; }
+void set_layout(int64_t mode) {
+  TORCH_CHECK(mode >= 0 && mode <= 2, "layout: 0 auto, 1 warpgroup leaf, 2 row-owner leaf");
+  g_layout = int(mode);
+}
+void set_ring(int64_t mode) {
+  TORCH_CHECK(mode >= 0 && mode <= 2, "ring mode: 0 auto, 1 shallow (2 CTAs/SM), 2 deep (1 CTA/SM)");
+  g_force_ring = int(mode);
+}
+
+void hetero_attn_fwd_seg(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor out, torch::Tensor lse,
+                         bool causal, int64_t scale_log2_bits, int64_t variant, int64_t seg_keys) {
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.is_contiguous() && q.dim() == 4);
+  TORCH_CHECK(k.scalar_type() == at::kBFloat16 && k.is_contiguous() && v.is_contiguous());
+  TORCH_CHECK(out.is_contiguous() && lse.is_contiguous() && lse.scalar_type() == at::kFloat);
+  const int B = q.size(0), Sq = q.size(1), Hq = q.size(2), Sk = k.size(1), Hkv = k.size(2);
+  TORCH_CHECK(q.size(3) == kD && k.size(3) == kD && v.size(3) == kD && Hq % Hkv == 0);
+  TORCH_CHECK(v.sizes() == k.sizes() && out.sizes() == q.sizes());
+  TORCH_CHECK(lse.size(0) == B && lse.size(1) == Hq && lse.size(2) == Sq);
+  TORCH_CHECK(seg_keys >= 0 && seg_keys % kTile == 0, "seg_keys must be 0 or a positive multiple of 128");
+  TORCH_CHECK(variant == kMufu || variant == kEmu25, "variant must be 0 (mufu) or 1 (emu25)");
+  const int ratio = Hq / Hkv, rows = ratio * Sq;
+  TORCH_CHECK(rows <= kMaxRows, "decode: Sq * Hq / Hkv must be <= ", kMaxRows, " (got ", rows, ")");
+  if (B == 0 || Sq == 0) return;
+  const c10::cuda::CUDAGuard guard(q.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (Sk == 0) {  // no row has a key
+    out.zero_();
+    lse.fill_(-std::numeric_limits<float>::infinity());
+    return;
+  }
+  uint32_t bits = uint32_t(scale_log2_bits);
+  Params p;
+  p.q = reinterpret_cast<const uint16_t*>(q.data_ptr());
+  p.k = reinterpret_cast<const uint16_t*>(k.data_ptr());
+  p.v = reinterpret_cast<const uint16_t*>(v.data_ptr());
+  p.out = reinterpret_cast<uint16_t*>(out.data_ptr());
+  p.lse = lse.data_ptr<float>();
+  p.B = B; p.Sq = Sq; p.Sk = Sk; p.Hq = Hq; p.Hkv = Hkv; p.ratio = ratio; p.rows = rows;
+  p.seg_tiles = seg_keys == 0 ? (1 << 30) : int(seg_keys / kTile);
+  const int ntiles = (Sk + kTile - 1) / kTile;
+  p.nseg = (ntiles - 1) / p.seg_tiles + 1;  // segments of the longest row (border Sk)
+  p.causal = causal ? 1 : 0;
+  memcpy(&p.scale_log2, &bits, 4);
+  torch::Tensor part_o, part_ml;
+  if (p.nseg > 1) {
+    const int64_t nrow = int64_t(B) * Hq * Sq;
+    part_o = torch::empty({nrow * p.nseg * kD}, q.options().dtype(torch::kFloat));
+    part_ml = torch::empty({nrow * p.nseg * 2}, q.options().dtype(torch::kFloat));
+    p.part_o = part_o.data_ptr<float>();
+    p.part_ml = part_ml.data_ptr<float>();
+  } else {
+    p.part_o = nullptr;
+    p.part_ml = nullptr;
+  }
+  // Row-owner leaf (17..64 rows: two 16-row warps per work item, two work items per CTA) when its grid fills the
+  // SMs; small grids keep the warpgroup leaf (8 warps per 32 rows: shorter per-tile latency). Ownership only.
+  constexpr int kRowsNW = 2, kRowsSlots = 4, kRowsIpc = 2;
+  {
+    const int nrb = (rows + 16 * kRowsNW - 1) / (16 * kRowsNW);
+    const int64_t items = int64_t(p.nseg) * Hkv * nrb * B;
+    const int64_t rows_ctas = (items + kRowsIpc - 1) / kRowsIpc;
+    const bool use_rows = g_layout == 2 || (g_layout == 0 && !g_force_wg1 && rows > 16 &&
+                                            4 * rows_ctas >= 3 * int64_t(sm_count(q.get_device())));
+    if (use_rows) {
+      p.nrb = nrb;
+      const CUtensorMap km = make_kv_map(k.data_ptr(), B, Sk, Hkv, 64), vm = make_kv_map(v.data_ptr(), B, Sk, Hkv, 64);
+      const dim3 grid(p.nseg, Hkv * p.nrb, B);
+      if (variant == kMufu) launch_rows<kMufu, kRowsNW, kRowsSlots, kRowsIpc>(p, km, vm, grid, stream);
+      else launch_rows<kEmu25, kRowsNW, kRowsSlots, kRowsIpc>(p, km, vm, grid, stream);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      if (p.nseg > 1) {
+        const int total = B * Hq * Sq;
+        decode_combine_kernel<<<(total + 3) / 4, 128, 0, stream>>>(p, total);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      }
+      return;
+    }
+  }
+  // Warpgroups per CTA (ownership only): every 16 packed rows get a warpgroup, all sharing the CTA's K/V stream.
+  const int NWG = g_force_wg1 ? 1 : (rows <= 16 ? 1 : 2);
+  p.nrb = (rows + 16 * NWG - 1) / (16 * NWG);
+  const dim3 grid(p.nseg, Hkv * p.nrb, B);
+  const CUtensorMap km = make_kv_map(k.data_ptr(), B, Sk, Hkv), vm = make_kv_map(v.data_ptr(), B, Sk, Hkv);
+  // NWG == 1: deep ring (one CTA per SM) when the grid fits on the SMs at one CTA each, else two CTAs per SM.
+  const int64_t ctas = int64_t(grid.x) * grid.y * grid.z;
+  const bool deep = g_force_ring == 2 || (g_force_ring == 0 && ctas <= sm_count(q.get_device()));
+  if (variant == kMufu) {
+    if (NWG == 1) deep ? launch_leaf<kMufu, 1, 1>(p, km, vm, grid, stream) : launch_leaf<kMufu, 1, 0>(p, km, vm, grid, stream);
+    else launch_leaf<kMufu, 2, 0>(p, km, vm, grid, stream);
+  } else {
+    if (NWG == 1) deep ? launch_leaf<kEmu25, 1, 1>(p, km, vm, grid, stream) : launch_leaf<kEmu25, 1, 0>(p, km, vm, grid, stream);
+    else launch_leaf<kEmu25, 2, 0>(p, km, vm, grid, stream);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (p.nseg > 1) {
+    const int total = B * Hq * Sq;
+    decode_combine_kernel<<<(total + 3) / 4, 128, 0, stream>>>(p, total);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+void hetero_attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor out, torch::Tensor lse,
+                     bool causal, int64_t scale_log2_bits, int64_t variant) {
+  hetero_attn_fwd_seg(q, k, v, out, lse, causal, scale_log2_bits, variant, 0);
+}
+
+}  // namespace hetero_attn_decode
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("hetero_attn_fwd", &hetero_attn_decode::hetero_attn_fwd,
+        "hetero_attn_v1 decode forward (seg_keys = 0): (q, k, v, out, lse, causal, scale_log2_bits, variant)");
+  m.def("set_one_warpgroup", &hetero_attn_decode::set_one_warpgroup,
+        "ownership switch for the relations: True = one warpgroup (16 rows) per CTA, rows split over CTAs");
+  m.def("set_ring", &hetero_attn_decode::set_ring,
+        "ownership switch for the relations: 0 auto, 1 = 3-slot ring two CTAs/SM, 2 = 6-slot ring one CTA/SM");
+  m.def("set_layout", &hetero_attn_decode::set_layout,
+        "ownership switch for the relations: 0 auto, 1 = warpgroup leaf, 2 = row-owner leaf (any rows)");
+  m.def("hetero_attn_fwd_seg", &hetero_attn_decode::hetero_attn_fwd_seg,
+        "hetero_attn_segtree_v1 decode forward: (q, k, v, out, lse, causal, scale_log2_bits, variant, seg_keys)");
+}

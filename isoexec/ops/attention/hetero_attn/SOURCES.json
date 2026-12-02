@@ -1,0 +1,308 @@
+{
+ "_README": [
+  "Cross-device bitwise GQA attention kernels (hetero_attn_v1 / hetero_attn_segtree_v1), vendored byte-for-byte: every file below is identical to the upstream blob at the pinned commit.",
+  "The upstream directory layout under kernels/ is kept so the sources' relative #includes resolve unchanged.",
+  "Do not edit these files: the numerical program is the upstream RECIPE.md; a change there is a recipe bump on both devices.",
+  "isoexec/ops/tests/test_hetero_vendor_cpu.py re-hashes this manifest against the files on disk."
+ ],
+ "upstream": {
+  "repo": "https://github.com/zanderjiang/project-x.git",
+  "local_checkout": "/home/ray/default/project-x-het",
+  "branch": "heterogeneous-h100",
+  "commit": "53bdbadcfdfeab35c2408bb9d63cffaac36b18c0",
+  "subdirectory": "kernels",
+  "contract": "kernels/RECIPE.md",
+  "captured": "2026-12-02",
+  "cutlass_upstream": "7127592069c2fe01b041e174ba4345ef9b279671 (kernels/scripts/fetch_deps.sh)",
+  "cutlass_isoexec": "147f5673d0c1c3dcf66f78d677fd647e4a020219 (isoexec/ops/build_cache.CUTLASS_REVISION)"
+ },
+ "third_party": [
+  {
+   "files": "attention/sm90/fa3/*",
+   "note": "derived from FlashAttention-3 (BSD-3-Clause), license at attention/sm90/fa3/LICENSE; upstream FA3 commit 0bbb25a per kernels/COMMS.md"
+  },
+  {
+   "files": "attention/sm100/*",
+   "note": "derived from FlashAttention-4 / TileFoundry d128_prologue, license at attention/sm100/LICENSE.FA4, authors at AUTHORS.FA4"
+  }
+ ],
+ "isoexec_edits": [],
+ "files": [
+  {
+   "file": "RECIPE.md",
+   "upstream_path": "kernels/RECIPE.md",
+   "sha256": "85f87ef19749078e700bfdc4c83db90c9909e59b8b0e0342d54ed20e78fff8a9",
+   "git_blob": "572fd8744416c8ccb2b13c8ed7b59daf393d1d63"
+  },
+  {
+   "file": "common/corpus.py",
+   "upstream_path": "kernels/common/corpus.py",
+   "sha256": "f8c54d2bef6ba6b315d2115dd0d1608f3f303808647b91c1ae2608f09084b0ee",
+   "git_blob": "5acadbe9af5566083b9fb1099a5ee2b76d22c209"
+  },
+  {
+   "file": "attention/segments.py",
+   "upstream_path": "kernels/attention/segments.py",
+   "sha256": "ab47f8de0626a550f5e6cee3a690cc9e1ffb8c642cc264938f913cf7ff3f4bf1",
+   "git_blob": "e0157bccc2fae64007e352047f952dbc2da57fef"
+  },
+  {
+   "file": "attention/common/hetero_segtree.cuh",
+   "upstream_path": "kernels/attention/common/hetero_segtree.cuh",
+   "sha256": "d3fe8cc0540f1a8f9dab1e7d8c9c1217e5c07d9f9da665550e899910c0bef8a2",
+   "git_blob": "a247d522ab5cf1ba197514f05351361118a6f0fe"
+  },
+  {
+   "file": "attention/common/hetero_softmax.cuh",
+   "upstream_path": "kernels/attention/common/hetero_softmax.cuh",
+   "sha256": "6ac327a24052eb6a270812427eb48494c87b09dc0bb5b995a77e88945cf294df",
+   "git_blob": "85bdd5aeb6718d9b6be0d41fb1f1fc08acc6d3e1"
+  },
+  {
+   "file": "attention/decode/ext.cu",
+   "upstream_path": "kernels/attention/decode/ext.cu",
+   "sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
+   "git_blob": "8d5c918e99789a8afa3a947393ebf1863c6cf9cb"
+  },
+  {
+   "file": "attention/reference/ext.cu",
+   "upstream_path": "kernels/attention/reference/ext.cu",
+   "sha256": "da7bcd218bb49d92b4d1d56cc8a701b9964470e8bf07bbe26c89e65d464a2f79",
+   "git_blob": "f0ecac0eb829feb27468ad8cf557937308161d7e"
+  },
+  {
+   "file": "attention/sm100/ext.cu",
+   "upstream_path": "kernels/attention/sm100/ext.cu",
+   "sha256": "e2e21c842fa7627f84ef54658ca0ae98db7675192ae0d086a593fc3f0cc50bab",
+   "git_blob": "7674091ffcfbd4029c6ab102825dffb0c2034fdc"
+  },
+  {
+   "file": "attention/sm100/hetero_attn_sm100.cuh",
+   "upstream_path": "kernels/attention/sm100/hetero_attn_sm100.cuh",
+   "sha256": "bb935ebfd802a80d71df1cef9675d2ad1150c70751f773abdb2ed61551325d0c",
+   "git_blob": "ca86cf61e7448934ac0d30b72e7ca177ab2bbcbe"
+  },
+  {
+   "file": "attention/sm100/experiments.inc",
+   "upstream_path": "kernels/attention/sm100/experiments.inc",
+   "sha256": "cc64141d0eb91e773562a6cd931a1ca69197ed0ecf83bca5b22527f62854b983",
+   "git_blob": "26d906f9f20589dc0b43949e7ccf952c5045700a"
+  },
+  {
+   "file": "attention/sm100/LICENSE.FA4",
+   "upstream_path": "kernels/attention/sm100/LICENSE.FA4",
+   "sha256": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+   "git_blob": "5860e4b33f3d9d85fc636137c559331d51783a5b"
+  },
+  {
+   "file": "attention/sm100/AUTHORS.FA4",
+   "upstream_path": "kernels/attention/sm100/AUTHORS.FA4",
+   "sha256": "4627841c206c9bf990d37cc2ecbfa778a632d85731aafb4ccb59238334d2821d",
+   "git_blob": "055e75b667079d690f0ac22c6df9e9bb3e0b3a83"
+  },
+  {
+   "file": "attention/sm90/ext.cu",
+   "upstream_path": "kernels/attention/sm90/ext.cu",
+   "sha256": "5c5aca2ff8813e8da0bd2fed5529ebc343fceab3fb2c87f32a628879e770f09b",
+   "git_blob": "a3992aa14f3632f16096e31d9ba0faceecf71485"
+  },
+  {
+   "file": "attention/sm90/hetero_sm90_api.h",
+   "upstream_path": "kernels/attention/sm90/hetero_sm90_api.h",
+   "sha256": "24afdba0250315b5ed6c0303eb028afff4c64246934a2bf9e823a17889092c2a",
+   "git_blob": "e2d82129f3ed596ec0bda54f380b02ad328c45a3"
+  },
+  {
+   "file": "attention/sm90/hetero_sm90_launch.cuh",
+   "upstream_path": "kernels/attention/sm90/hetero_sm90_launch.cuh",
+   "sha256": "db5ac06e56c1eaa6751fcea8a7f8720f93977daae9fd0621c9b98d87d325f3cb",
+   "git_blob": "99fc07aff034f2c047ba42487370134714c5bec2"
+  },
+  {
+   "file": "attention/sm90/hetero_sm90_segfold.cuh",
+   "upstream_path": "kernels/attention/sm90/hetero_sm90_segfold.cuh",
+   "sha256": "5f54e904ed8ef2dfd5a3413d8ac2c90116e2f37cee037724aa78d3f6f98f6b39",
+   "git_blob": "c93801dca248bb4b65584af99081524ca2be3078"
+  },
+  {
+   "file": "attention/sm90/hetero_sm90_softmax.cuh",
+   "upstream_path": "kernels/attention/sm90/hetero_sm90_softmax.cuh",
+   "sha256": "f737171178fc7a9e0bca18558c3eaa6e8916d9578106ed592bde8f8e7609a23b",
+   "git_blob": "2b9235518ce23a133b02939f639c2a8c4dce1887"
+  },
+  {
+   "file": "attention/sm90/hetero_sm90_trace.cuh",
+   "upstream_path": "kernels/attention/sm90/hetero_sm90_trace.cuh",
+   "sha256": "b679080ca1fc9a26080b9990d622d86c1c6b996e3d2149481928c58e1fbd7528",
+   "git_blob": "5951b8042b27d68791b54c31f9d12d895ee0feb5"
+  },
+  {
+   "file": "attention/sm90/fa3/LICENSE",
+   "upstream_path": "kernels/attention/sm90/fa3/LICENSE",
+   "sha256": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+   "git_blob": "5860e4b33f3d9d85fc636137c559331d51783a5b"
+  },
+  {
+   "file": "attention/sm90/fa3/epilogue_fwd.hpp",
+   "upstream_path": "kernels/attention/sm90/fa3/epilogue_fwd.hpp",
+   "sha256": "40fdf60db3bca7c1a56c39d4557b5984fd96dcb290e35435b4a5823aa7c60cc6",
+   "git_blob": "29e5cb0b9dbb34f0c53383322a3024fd080cadb4"
+  },
+  {
+   "file": "attention/sm90/fa3/flash_fwd_kernel_sm90.h",
+   "upstream_path": "kernels/attention/sm90/fa3/flash_fwd_kernel_sm90.h",
+   "sha256": "fdfdee54ca7d3ebc57653c0df5d9dfad3d00aaed8b1f7d8fc696e50fe6cc9972",
+   "git_blob": "cfedc1f3b7eee3dbf6f83413305d7c1dc74b83f1"
+  },
+  {
+   "file": "attention/sm90/fa3/mainloop_fwd_sm90.hpp",
+   "upstream_path": "kernels/attention/sm90/fa3/mainloop_fwd_sm90.hpp",
+   "sha256": "c518f05b456628ac44c6934a2cb06c6a3de5595c62c82f3ad3c23961e631d8d9",
+   "git_blob": "b8db964bb8b166893e6f71fae3207a3cdfdaa068"
+  },
+  {
+   "file": "attention/sm90/fa3/named_barrier.hpp",
+   "upstream_path": "kernels/attention/sm90/fa3/named_barrier.hpp",
+   "sha256": "878b7ba54627d26f5efd45fef9532e258baa3da997ecc382bd2888b5e24ca2fa",
+   "git_blob": "a7dfb6439a234baffd8ffd154ab765c88021498c"
+  },
+  {
+   "file": "attention/sm90/fa3/sm90_pipeline_no_cluster.hpp",
+   "upstream_path": "kernels/attention/sm90/fa3/sm90_pipeline_no_cluster.hpp",
+   "sha256": "47ac659da0942736792bcd8386876464722336a4b626dc4fa565bbe8bbafdbd3",
+   "git_blob": "1fb805aec1f358994ae6296f17b3b2c9a8265f61"
+  },
+  {
+   "file": "attention/sm90/fa3/tile_scheduler.hpp",
+   "upstream_path": "kernels/attention/sm90/fa3/tile_scheduler.hpp",
+   "sha256": "5309ec791f4fa14b13313e8c30cd6435067fefb034ea51966049e66c0e86b9fa",
+   "git_blob": "63784fbeceb9dd42a22d31360f97d73cbeb948a9"
+  },
+  {
+   "file": "attention/sm90/fa3/utils.h",
+   "upstream_path": "kernels/attention/sm90/fa3/utils.h",
+   "sha256": "e5c0ed4d7a5892599f9117479f9cd8e92cb3cfd6d99bc4d1e20bdb7a40b29389",
+   "git_blob": "94165feefd3e8521fd32c4bb7aff190e8d21ced4"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_c.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_c.cu",
+   "sha256": "59ba2880fdfce6b44330528f59b1299537c2e98c79f68da7618c11a14792d826",
+   "git_blob": "16519d1ab0b2196051aafcbcd8cbc1bdd44d80ca"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_c_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_c_pk.cu",
+   "sha256": "c2013e0224ba2a070c73b98c59f7d6787bf662f0849415be7d6260ff1cb1659e",
+   "git_blob": "4bd42931610ad4b206806de86feabe47be05e577"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_c_seg.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_c_seg.cu",
+   "sha256": "53c5ce008e546d57bf1aad1037b80852229752bc0ab1611e65393646b9c6d55c",
+   "git_blob": "6a7f1751c8b104596b31875ac42d9cfd76bda1ac"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_c_seg_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_c_seg_pk.cu",
+   "sha256": "5b5cefe79085ac338ba188de570c1fa5599a4a06297894629f499d1761575fd1",
+   "git_blob": "d998642904021e666c18e751ae8ce125b701d4f8"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_nc.cu",
+   "sha256": "eb0ebb076c0c0152ff4cc7a4e0b26fbee415a6ee6350dfdcc08cf30543056508",
+   "git_blob": "17da5905b6878c8db4f5c62e866d4b31d1a4fb51"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc_cl2.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_nc_cl2.cu",
+   "sha256": "0862f43c043547a8e2778aeb141576e638099e785281a0b78e6a412dc645a129",
+   "git_blob": "0e91499d1ee3801a8856cba32abe61e93bb16bc2"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc_cl2_seg.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_nc_cl2_seg.cu",
+   "sha256": "9d765b99092dcd7d9f9a810c7890c5dad2162665c06400d30e614a3ffa032aa5",
+   "git_blob": "ebf142f4929c0ba897776c0192e2dcbfb44f1e69"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_nc_pk.cu",
+   "sha256": "a8838857d174a801c6dbff47ad0032fabfdd746372c4f743b5ee83804501c0f3",
+   "git_blob": "1a0d493d4b736ab3184dd98d85403e6411f6ba59"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc_seg.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_nc_seg.cu",
+   "sha256": "9e7e2dd00784f577a1370d591c59b00250d3ad11cdda100d194dec57969518ff",
+   "git_blob": "4e5c4c2ff434cd456bddfa86c17a69aff29eba89"
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc_seg_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_emu25_nc_seg_pk.cu",
+   "sha256": "4bef5c046bc445fb9e25db1c27ac12c44116b73bb5ff290b5f1094b0e3e4773f",
+   "git_blob": "565c611a6f0aba754ce9fd9bf26228738fc308e5"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_c.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_c.cu",
+   "sha256": "2cd6b7ebb143aa13e2831f08ebb730f29140f133346b0bde6eadfabf47636284",
+   "git_blob": "aec9277f6a1809e2efe8cedcbc8a9aee2a9cb38b"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_c_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_c_pk.cu",
+   "sha256": "d2887ca3bb3eeff703fc268b41bfab5926541947db29bddeb24e28ae637eed42",
+   "git_blob": "ebe2e9046625368bb87b14540697894846f429fc"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_c_seg.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_c_seg.cu",
+   "sha256": "c48ce1dbc5e3495643db39a3e16db56e00deff3dcc5063db5594fa8a31e4bea0",
+   "git_blob": "9e7eb0c2faa63abc83f7c5f23552bb9b73d44b6b"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_c_seg_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_c_seg_pk.cu",
+   "sha256": "e1a3c9d4ff28676052e3cd57ec3152ed9fe1724f48c917c4053f48d269134292",
+   "git_blob": "2db23ddfe34a274b142d7ed9b87aba2ee9c24fbb"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_nc.cu",
+   "sha256": "0d27c44e7e358846d3745c2d953246caa06cb13a389f42ead2b5e693b93aef97",
+   "git_blob": "550c2304884b18bc8d55e04ec0e438a15e5a3adb"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc_cl2.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_nc_cl2.cu",
+   "sha256": "c0e3f8ac839f56a9b4feb36b5cc97c4837ff24c57c2c1744aea394ee104126ad",
+   "git_blob": "dde995ebd8af1c5ca996be8c27102672c8a96972"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc_cl2_seg.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_nc_cl2_seg.cu",
+   "sha256": "4ae93d46b69752ce91f15fde90a509a0ffb3c1d9a9e57edae5069fdd8dd7bab3",
+   "git_blob": "b0a23354a14944e73941c87d945f0aaf23507da8"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_nc_pk.cu",
+   "sha256": "c7e535932ebc2bfb4e96275b3994de9d12b3e17fa225c0f88a16e8ad7e799c0f",
+   "git_blob": "168302562abcec1f360cebe032b308648673d232"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc_seg.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_nc_seg.cu",
+   "sha256": "db962ab6cb76b5cb97278a0452b5f0eba445a4e713eab6b8b355ea0d004bcca1",
+   "git_blob": "5c921377a5f12ccd33cd97b5567abf829d0bbe42"
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc_seg_pk.cu",
+   "upstream_path": "kernels/attention/sm90/inst_mufu_nc_seg_pk.cu",
+   "sha256": "2b9c68797d43bb62c514d8590076b5e010168dad131c07e82aa1de47f07bc2ea",
+   "git_blob": "2d25f26468a9f1654e89a4eedf46fa14ccab3f21"
+  }
+ ]
+}

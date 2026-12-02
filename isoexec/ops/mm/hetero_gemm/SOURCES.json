@@ -1,0 +1,172 @@
+{
+ "_README": [
+  "Cross-device bitwise GEMM kernels (hetero_gemm_chain_v1 / hetero_gemm_segtree_v1), vendored byte-for-byte: every file below is identical to the upstream blob at the pinned commit.",
+  "The upstream directory layout under kernels/ is kept so the sources' relative #includes resolve unchanged.",
+  "Do not edit these files: the numerical program is the upstream RECIPE.md; a change there is a recipe bump on both devices.",
+  "isoexec/ops/tests/test_hetero_vendor_cpu.py re-hashes this manifest against the files on disk."
+ ],
+ "upstream": {
+  "repo": "https://github.com/zanderjiang/project-x.git",
+  "local_checkout": "/home/ray/default/project-x-het",
+  "branch": "heterogeneous-h100",
+  "commit": "53bdbadcfdfeab35c2408bb9d63cffaac36b18c0",
+  "subdirectory": "kernels",
+  "contract": "kernels/RECIPE.md",
+  "captured": "2026-12-02",
+  "cutlass_upstream": "7127592069c2fe01b041e174ba4345ef9b279671 (kernels/scripts/fetch_deps.sh)",
+  "cutlass_isoexec": "147f5673d0c1c3dcf66f78d677fd647e4a020219 (isoexec/ops/build_cache.CUTLASS_REVISION)"
+ },
+ "third_party": [
+  {
+   "files": "gemm/sm90/*, gemm/sm100/gemm_sm100.cu",
+   "note": "built on CUTLASS/CuTe (BSD-3-Clause, NVIDIA); sm100 derived from TileFoundry tcgen05_gemm.cu per upstream README"
+  }
+ ],
+ "isoexec_edits": [],
+ "files": [
+  {
+   "file": "RECIPE.md",
+   "upstream_path": "kernels/RECIPE.md",
+   "sha256": "85f87ef19749078e700bfdc4c83db90c9909e59b8b0e0342d54ed20e78fff8a9",
+   "git_blob": "572fd8744416c8ccb2b13c8ed7b59daf393d1d63"
+  },
+  {
+   "file": "common/corpus.py",
+   "upstream_path": "kernels/common/corpus.py",
+   "sha256": "f8c54d2bef6ba6b315d2115dd0d1608f3f303808647b91c1ae2608f09084b0ee",
+   "git_blob": "5acadbe9af5566083b9fb1099a5ee2b76d22c209"
+  },
+  {
+   "file": "gemm/segtree.cuh",
+   "upstream_path": "kernels/gemm/segtree.cuh",
+   "sha256": "11a8bf6c6230bd8b7ab7636608d0124dc33110aeb284448467f71f446d6e522a",
+   "git_blob": "e214c7031e6b233acd4dba3689b2130546c1b113"
+  },
+  {
+   "file": "gemm/segments.py",
+   "upstream_path": "kernels/gemm/segments.py",
+   "sha256": "9ba4f8a67dad2b9fbb6742b363b22f4f055e36e6b9e1432f20a86e57bae87bbf",
+   "git_blob": "b03139a0271722b7e8e4aa0f1f22039d44790da0"
+  },
+  {
+   "file": "gemm/sm90/binding.cu",
+   "upstream_path": "kernels/gemm/sm90/binding.cu",
+   "sha256": "c6faafa0a75ee6a279a92c6c91656c7d25de7e0b4b3d968e88b88d2951308fc9",
+   "git_blob": "c54244ef4a78f38cd7a9ddbc8e379db82e237eb2"
+  },
+  {
+   "file": "gemm/sm90/gemm_sm90.cuh",
+   "upstream_path": "kernels/gemm/sm90/gemm_sm90.cuh",
+   "sha256": "a8876ae6cc61c6fbfedafdebd0769c2cc446f6c482a1fbec22bd0d0932c5202e",
+   "git_blob": "78b3ec6361761c84de46cd6954db50c7a95f107f"
+  },
+  {
+   "file": "gemm/sm90/kchain_mainloop.hpp",
+   "upstream_path": "kernels/gemm/sm90/kchain_mainloop.hpp",
+   "sha256": "1ee82779781da75d9cfee1a23dd7226cf65e925d855a963b1c7cd0ae0ca9e086",
+   "git_blob": "ce68770adaa417782275e33b06721e4a461c13df"
+  },
+  {
+   "file": "gemm/sm90/cfg_0.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_0.cu",
+   "sha256": "fdc3893c7d1ca6deef6fadad9315fe2b9568b9b0773f7e8067995f30115e05d2",
+   "git_blob": "f1927c94e7292213f0952a39f6816aedfde912e3"
+  },
+  {
+   "file": "gemm/sm90/cfg_1.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_1.cu",
+   "sha256": "2ed07febbf85bc77755a0d005bf016efa57ec5e8d9a5243d6a5233e7bf39494a",
+   "git_blob": "6101c9c3f5f16594ce742f94aa68eab727770441"
+  },
+  {
+   "file": "gemm/sm90/cfg_2.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_2.cu",
+   "sha256": "a8ee02cb43c4df20c3b0f03ff5f0a4f6b4eee69634ad0fcfd658dfdac34fa425",
+   "git_blob": "505ba388f3454604afc32178b6d9dcf3f335c8b9"
+  },
+  {
+   "file": "gemm/sm90/cfg_3.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_3.cu",
+   "sha256": "6e0d94d1344ddf62011203d061ca95226ce9655949788041798c8bc2c8e876f0",
+   "git_blob": "49e6b473c39cf6b40bd0c3fe3007eefab7e4fa03"
+  },
+  {
+   "file": "gemm/sm90/cfg_4.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_4.cu",
+   "sha256": "847960a57f12b607ca74e07432d45e687cdb38d1530acb6abc929d0320c7f86f",
+   "git_blob": "e51b939dcfb91dd2a0734a5e7dbf84c432c6c820"
+  },
+  {
+   "file": "gemm/sm90/cfg_5.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_5.cu",
+   "sha256": "f3cdab683113fbab6e6a999cccd6e30db958dd1b76b4acce6a0b8820746f013b",
+   "git_blob": "9b8f5b7cb9a50f3469a0f7d722610ecefed9618d"
+  },
+  {
+   "file": "gemm/sm90/cfg_6.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_6.cu",
+   "sha256": "6ed2e741d2d9514aca1380d0b1001ef9ff90c6ad6afe06cc0a0307e6c178c815",
+   "git_blob": "3e760d9eeccb1a1c658554a8178ad8c9422109ba"
+  },
+  {
+   "file": "gemm/sm90/cfg_7.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_7.cu",
+   "sha256": "852926d9983cb0633d399e254890d31b8f191ddc05422ed33744cd2a64ed4580",
+   "git_blob": "cdf736d1f530cbbf834d776a14499e6ceca80833"
+  },
+  {
+   "file": "gemm/sm90/cfg_8.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_8.cu",
+   "sha256": "19fc50829a29901b0c4772dc274614498b3c4b212fd2d2ed0b9d3738c67c6cd2",
+   "git_blob": "8005d1e04505af7e3a574418d959423f406cae30"
+  },
+  {
+   "file": "gemm/sm90/cfg_9.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_9.cu",
+   "sha256": "ed50a35bde7e4b08371c536d5739266d83195bb61ea17b27489cdc2a73135637",
+   "git_blob": "3f9c8129fc3b0c410f0233f83c16e8fd3c3c5f54"
+  },
+  {
+   "file": "gemm/sm90/cfg_10.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_10.cu",
+   "sha256": "56a2b7044eb793384901026375cc78e928f82e48f7ef279965e8c7def12effaa",
+   "git_blob": "95d7f1b42723af0bb446d1b9750cbcf7febb14de"
+  },
+  {
+   "file": "gemm/sm90/cfg_11.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_11.cu",
+   "sha256": "a9e5e7eb4c8dcfce661ee6fd1edbadb8589a26911f96f67ed64256b5aa5a8ca0",
+   "git_blob": "729cf7253626c090fc9202cc2962afe61019bb90"
+  },
+  {
+   "file": "gemm/sm90/cfg_12.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_12.cu",
+   "sha256": "df4b533315be1a2c3fa513609ec312ff8b67e2bb14e15d60e88515fe8864fb2b",
+   "git_blob": "576575f3519c16016dd56e0fcee9423f851f6949"
+  },
+  {
+   "file": "gemm/sm90/cfg_13.cu",
+   "upstream_path": "kernels/gemm/sm90/cfg_13.cu",
+   "sha256": "7fb003d840d69ebafa2d35f2f9c1ef42028504447668d2310e4e729303825651",
+   "git_blob": "fe5373f5dd88ba6ab2cb736f4807561d087e5ae6"
+  },
+  {
+   "file": "gemm/sm100/gemm_sm100.cu",
+   "upstream_path": "kernels/gemm/sm100/gemm_sm100.cu",
+   "sha256": "ce9bd9259e243fd4e326fae295f748ab959a056ceb8aa312bf9dc311ea80fcf1",
+   "git_blob": "74cc87c43ff89c0dca04071233ec96bfb69cc6e9"
+  },
+  {
+   "file": "gemm/decode/decode_gemm.cu",
+   "upstream_path": "kernels/gemm/decode/decode_gemm.cu",
+   "sha256": "404de233e550aaaf9a6d8138a617e69f5778604182d27c8fde1f7e4b3f5b016b",
+   "git_blob": "3d915774b48a38f520d29e33e528c9a223cc36fc"
+  },
+  {
+   "file": "gemm/reference/ref_gemm.cu",
+   "upstream_path": "kernels/gemm/reference/ref_gemm.cu",
+   "sha256": "3c6e80ff4282497a0dd0ff6c960104d2903e431f05d531fc9e201d958aba8cab",
+   "git_blob": "f99dbe495797b268d320e14c0f97bc79f14e2c04"
+  }
+ ]
+}
