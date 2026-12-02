@@ -840,6 +840,51 @@ Check the earlier direct-publication provider at `50579d26d7829b57adcf24b9f6d0eb
 "$PY" scripts/bench_glm_flash_bf16_attention_kda_crossed_state.py --control-tree "$frozen" --batch 67 --heads 16 --mutate-metadata
 ```
 
+### Layer-0 KDA decode on two saved GSM8K rollout waves
+
+The source run used one B200 and a four-layer slice of the official BF16 checkpoint at `f9fed3bbc82291073373d67452e9f25317ef7577`. Each B128 wave sampled four 32-token responses for each of 32 distinct GSM8K prompts. The waves have disjoint prompt rows. For each wave the benchmark reconstructs the layer-0 input from the saved IDs with the official embedding, four-stream mHC and RMS normalization, prefills each provider's recurrent state, then replays all 32 successive decode inputs. The times cover a single rank from the precomputed hidden input through local O. The two geometries use 16 heads for TP4 and eight for TP8. Layer execution elsewhere in the model, rank communication, sampling, and scheduler time have separate measurement scopes.
+
+On one B200, each of nine rounds restored the same prompt-cache snapshot and rotated the order of three complete 32-step CUDA graphs. Each entry is the median device event duration divided by 32 in microseconds. All nine rounds in all four comparisons were uncontended. The scheduled arm in benchmark checkout `4134a1b5` loaded serving library `ff91f1add20e25ba9cf21e60`; the frozen arm independently compiled the same numerical source and loaded its Python decode dispatcher at `8b38defe586330e7def91d66abb79937b88ea1c3`. Stock vLLM 0.33.0 executed `Glm5NextLinearAttention._forward` with `default_unquantized_gemm`, FlashKDA prefill and `fused_recurrent_kda` decode. The raw receipts pin the actual libraries, Python sources, checkpoint and all 33 feature hashes.
+
+| Per-rank heads | Wave | Prompt token range | Frozen µs | Scheduled µs | Stock µs | Scheduled / stock |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| H16 | r0 | 57–190 | 86.66 | 86.75 | 81.63 | 1.063× |
+| H16 | r1 | 52–128 | 90.02 | 90.08 | 81.09 | 1.111× |
+| H8 | r0 | 57–190 | 60.73 | 60.48 | 49.66 | 1.218× |
+| H8 | r1 | 52–128 | 62.72 | 62.97 | 49.47 | 1.273× |
+
+
+At both head counts, each of the 32 local FP32 subtree outputs matched frozen bitwise across 16,777,216 elements per wave. The prompt output, prefetched cache and final complete KDA record and convolution window also matched. The final physical comparison covered 391,037,184 record bytes and 2,377,728 BF16 convolution elements at H16, half as many at H8. Against stock, individual decode outputs had relative L2 errors of 0.00450–0.00508 and final FP32 state errors of 0.00376–0.00395. The convolution values matched exactly. Independent whole-sequence trainer comparisons for the numerical policy and its chunk closures appear above.
+
+Separate CUPTI measurements expose time overlap in the captured graph. Divide the union of all device-activity intervals by 32 to obtain covered time and subtract this union from the sum of all activities to obtain overlap. Stock projection kernels including cuBLASLt NVJIT GEMMs make up the largest overlapping pairs. The 32 hidden inputs in this isolated replay are already available at capture time. Device intervals establish overlap inside this particular graph; a serving loop which samples each next token needs its own timing.
+
+| Geometry and wave | Scheduled conv+row / state, µs | Stock conv / recurrence, µs | Scheduled / stock overlap, µs | Scheduled / stock span, µs |
+| --- | ---: | ---: | ---: | ---: |
+| H8, r0 | 19.03 / 16.20 | 5.27 / 24.36 | 0.34 / 7.16 | 61.97 / 50.50 |
+| H8, r1 | 19.94 / 17.58 | 5.25 / 24.37 | 0.34 / 7.20 | 64.62 / 50.44 |
+| H16, r0 | 29.34 / 28.11 | 7.92 / 47.63 | 0.53 / 7.10 | 88.40 / 82.88 |
+
+
+The fixture contains the 64 consumed prompt rows (`row`, `ids`) and two ordered request lists (`row`, `repeat`, `ids`) with 32 generated token IDs per request. Its `source.json` records the original token manifest, both unmodified stock rollout log hashes, the input parquet hash, hashes of the extracted files and the source checkpoint shards. The original run and extracted input produce the same ordered IDs and lengths. [Fixture and provenance](fixtures/glm53-kda-gsm8k-two-waves.zip) · [Nine-round raw event samples, device intervals and commands](glm53-flash-bf16-attention-native.jsonl)
+
+With the pinned runtime and official slice from the four-node runbook, set `slice` to the local checkpoint directory and `PY` to the runtime's Python. From the IsoExec checkout, run the following on a free B200. Omit `--profile` for the timing and correctness graphs alone.
+
+```bash
+temp=$(mktemp -d)
+artifact=docs/fixtures/glm53-kda-gsm8k-two-waves.zip
+echo "1089a735fb810efa4ac14b407b46b21a874f72cfdc022a3ef6ee78e335cfcc6b  $artifact" | sha256sum -c -
+"$PY" -m zipfile -e "$artifact" "$temp"
+git worktree add --detach "$temp/frozen" 8b38defe586330e7def91d66abb79937b88ea1c3
+for heads in 16 8; do
+    for wave in r0 r1; do
+        "$PY" scripts/bench_glm_flash_bf16_attention_kda_trajectory.py \
+            --checkpoint "$slice" --control-tree "$temp/frozen" --heads "$heads" \
+            --prompts "$temp/prompts.json" --trajectory "$temp/bs128-$wave-trajectories.jsonl" \
+            --batch 128 --steps 32 --rounds 9 --profile
+    done
+done
+```
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
