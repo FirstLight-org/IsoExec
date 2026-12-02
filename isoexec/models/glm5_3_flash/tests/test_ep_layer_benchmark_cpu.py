@@ -72,7 +72,8 @@ def test_two_prefill_captures_release_previous_graphs_outside_capture(monkeypatc
     cfg = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(n_routed_experts=1)))
     args = SimpleNamespace(checkpoint=None, deployment=None, seed=811, inference_mode=False, layer=3, decode=[1, 2], prefill=[46, 58, 91], rounds=1,
                            replays=1, capture_prefill=True, control_overlap="serial", profile=False,
-                           observed={}, graph_observed={}, rl_capture_sizes=[], post_down_mega=False, activation_corpus=None)
+                           observed={}, graph_observed={}, rl_capture_sizes=[], post_down_mega=False,
+                           activation_corpus=None, compare_direct_slots=False)
     bench.run(args, cfg, torch.device("cpu"))
     gc.collect()
     assert Counter(destroyed) == {False: 12}
