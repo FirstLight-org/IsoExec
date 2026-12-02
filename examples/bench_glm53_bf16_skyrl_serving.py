@@ -362,7 +362,9 @@ async def run(args):
         import isoexec
         meta["harness_commit"] = meta["isoexec_commit"]
         meta["isoexec_commit"] = subprocess.check_output(["git","rev-parse","HEAD"], cwd=Path(isoexec.__file__).parent, text=True).strip()
-        meta.update(load_token_limit=args.load_token_limit, load_waves=args.load_waves, fixed_cache_bytes=LOAD_CACHE)
+        meta.update(load_token_limit=args.load_token_limit, load_waves=args.load_waves, fixed_cache_bytes=LOAD_CACHE,
+                    policy_deployment_sha256=sha256(LOAD_DEPLOYMENT.read_bytes()).hexdigest(),
+                    serving_argv=cmd, serving_argv_sha256=sha256(json.dumps(cmd, separators=(",", ":")).encode()).hexdigest())
     if args.skyrl_source:
         meta["skyrl_commit"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=args.skyrl_source, text=True
@@ -403,6 +405,9 @@ async def run(args):
         (out / "worker-models.json").write_text(json.dumps(workers, indent=2) + "\n")
         resolved = json.loads((out / "resolved.json").read_bytes())
         verify(workers, args.arm, raw, resolved["devices"])
+        if load:
+            meta["resolved_sha256"] = sha256((out / "resolved.json").read_bytes()).hexdigest()
+            meta["worker_identity_sha256"] = sha256((out / "worker-models.json").read_bytes()).hexdigest()
         async with routed_backend(url, out, args.health_timeout) as proxy_url:
             init = perf_counter() - start
             (out / "router.json").write_text(
