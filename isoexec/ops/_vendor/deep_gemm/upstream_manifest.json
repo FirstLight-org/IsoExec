@@ -504,7 +504,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_gate.cuh",
    "upstream_sha256": "0fbf34534703aef9c1567be4b9b057ebf30c4ebc305ab36c4c60b2d23d7a0400",
-   "sha256": "cffe2b90a40cd8ea8dea656b0ea281a4beb4de9fa191f551cd0683084c1bd399",
+   "sha256": "21af0a34eed55d264645c25b1ee18f2b626b6b34d821bb6e3f4d3db8ad77af57",
    "modified": true,
    "modifications": [
     "IsoExec logits program: the K loop of a slice runs its kNumSegmentsPerCta segments in order, each ONE ascending tcgen05 chain from zero (accumulate flag off on the segment's first UMMA) into its own TMEM accumulator ((stage * SL + segment) * kAccumCols, kAccumCols = 256 / SL); never split, never re-associated. A device assert bounds the token block by the TMEM budget.",
