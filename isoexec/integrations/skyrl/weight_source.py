@@ -31,14 +31,53 @@ class RepeatedWeightSource(WeightSource):
         yield from self._source.iter_full()
 
 
+class LayoutCheckedWeightSource(WeightSource):
+    """``source`` after every trainer rank agrees on the stream's layout.
+
+    Under colocation SkyRL sends over CUDA IPC: every trainer rank packs its own stream, and the engine worker on
+    that rank's GPU unpacks it with rank 0's names, shapes and offsets. A stream one rank builds differently (a
+    tensor it skips, another order) is then read at shifted offsets on that GPU, silently, with every name delivered.
+    Before each round every rank all-gathers the digest of its ``(name, dtype, shape)`` list and refuses any
+    difference, naming the ranks. SkyRL runs ``iter_full`` on every trainer rank under either transport (the NCCL
+    engine's non-senders drain it), so the all-gather is entered by all of them."""
+
+    def __init__(self, source: WeightSource) -> None:
+        self._source = source
+
+    @cached_property
+    def metadata(self):
+        return self._source.metadata
+
+    def layout_digest(self) -> str:
+        import hashlib
+
+        h = hashlib.sha256()
+        for meta in self.metadata:
+            h.update(f"{meta.name}|{meta.dtype}|{tuple(meta.shape)}\n".encode())
+        return h.hexdigest()
+
+    def iter_full(self):
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            mine = self.layout_digest()
+            every: list = [None] * dist.get_world_size()
+            dist.all_gather_object(every, mine)
+            if len(set(every)) != 1:
+                ranks = [r for r, d in enumerate(every) if d != every[0]]
+                raise RuntimeError(f"weight stream layout differs across trainer ranks (ranks {ranks} differ from "
+                                   f"rank 0): every rank must stream the same (name, dtype, shape) list")
+        yield from self._source.iter_full()
+
+
 def build_weight_source(module: Any, dtype: torch.dtype, backend: str, *, verify: bool = False) -> WeightSource:
     """Select the native transport only after validating its update lifecycle."""
     if backend not in {"nccl", "ipc"}:
         raise ValueError(f"IsoExec supports nccl or ipc weight sync, got {backend!r}")
     if verify and backend != "ipc":
         raise ValueError("IsoExec verifies weight updates over ipc only")
-    source = IsoExecWeightSource(module, dtype)
+    source: WeightSource = LayoutCheckedWeightSource(IsoExecWeightSource(module, dtype))
     return RepeatedWeightSource(source) if verify else source
 
 
-__all__ = ["IsoExecWeightSource", "RepeatedWeightSource", "build_weight_source"]
+__all__ = ["IsoExecWeightSource", "LayoutCheckedWeightSource", "RepeatedWeightSource", "build_weight_source"]
