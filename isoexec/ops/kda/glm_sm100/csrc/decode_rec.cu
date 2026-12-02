@@ -534,8 +534,7 @@ constexpr int S_W = S_VT + 64 * VS * 2, S_QG = S_W + 256, S_U = S_QG + 256, S_MQ
 constexpr int STAGE = S_POS + 128;
 constexpr int NSTAGE = 2, MINB = 6;               // the id pipeline of decode_state_rec_kernel is two-stage
 constexpr int OFF_ZERO = NSTAGE * STAGE;
-constexpr int OFF_D = OFF_ZERO + 256;            // d_j of the slice (bf16 [32]) ; u_j of the slice at +128
-constexpr int SMEM = OFF_D + 256;
+constexpr int SMEM = OFF_ZERO + 256;
 }  // namespace stk
 
 // Fold one independent 16-key by 32-value output slab at a time. All four K16 MMAs
@@ -627,14 +626,27 @@ __device__ __forceinline__ void st_prefetch(const DecRecParams &p, char *st, int
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(smem_u32(st + S_POS)), "l"(p.wpos + nh) : "memory");
 }
 
+// One eight-value output tile. The first 16 lanes supply the two m8n8
+// addresses for the same first two registers as frag_b2 / frag_b2_t.
+template <bool TRANSPOSE, class TT>
+__device__ __forceinline__ void state_b8(uint32_t (&v)[2], const TT &tile, int c, int k, int lane) {
+  if constexpr (TRANSPOSE) {
+    const uint32_t address = tile.saddr(k + (lane & 15), c >> 3);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(v[0]), "=r"(v[1]) : "r"(address));
+  } else {
+    const uint32_t address = tile.saddr(c + (lane & 7), (k >> 3) + ((lane >> 3) & 1));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(v[0]), "=r"(v[1]) : "r"(address));
+  }
+}
+
 __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(DecRecParams p) {
   extern __shared__ __align__(128) char smem[];
   using namespace stk;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int items = p.N * p.H * NV;
   const uint16_t *zr = reinterpret_cast<const uint16_t *>(smem + OFF_ZERO);
-  uint16_t *drow = reinterpret_cast<uint16_t *>(smem + OFF_D);
-  uint16_t *us = reinterpret_cast<uint16_t *>(smem + OFF_D + 128);
   if (tid < 64) reinterpret_cast<uint32_t *>(smem + OFF_ZERO)[tid] = 0u;
   static_assert(NSTAGE == 2, "the id pipeline below is written for two stages");
   int2 ids = blockIdx.x < items ? st_ids(p, blockIdx.x) : make_int2(-1, -1);
@@ -669,75 +681,48 @@ __global__ void __launch_bounds__(stk::ST, stk::MINB) decode_state_rec_kernel(De
     const Row0Tile<128> Wr{reinterpret_cast<uint16_t *>(st + S_W), zr}, QGr{reinterpret_cast<uint16_t *>(st + S_QG), zr};
     const OneRowTile<64> MQ{reinterpret_cast<uint16_t *>(st + S_MQ), zr, 8};
     const Row0Tile<64> XU{reinterpret_cast<uint16_t *>(st + S_U), zr};
-    // Warps 0 and 1 produce u_j. In parallel, each MMA of warps 2 and 3 applies
-    // the same S^ fragment to independent A rows 0 (w_j) and 8 (qg_j).
-    // Every accumulator still traverses the same eight K16 steps in order.
-    const int cw = 16 * (warp & 1);
-    float oacc[2][4] = {};
-    if (warp < 2) {
-      float u[2][4] = {};   // u_j = rn(CHAIN64^b(j)(xu_j., v)) (v rows past j are +0: their xu coefficients are +0)
-      #pragma unroll
-      for (int ks = 0; ks < 4; ++ks) {
-        if (ks > b) break;
-        uint32_t a[4], bv[4];
-        frag_a(a, XU, 0, 16 * ks, lane);
-        frag_b2_t(bv, Vt, cw, 16 * ks, lane);
-        mma(u[0], a, bv[0], bv[1]);
-        mma(u[1], a, bv[2], bv[3]);
-      }
-      if (g == 0)
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-          const int vc = cw + 8 * nt + 2 * t;
-          *reinterpret_cast<uint32_t *>(us + vc) = rn2(u[nt][0], u[nt][1]);
-        }
-    } else {
-      #pragma unroll
-      for (int ks = 0; ks < 8; ++ks) {
-        uint32_t aw[4], aq[4], bb[4];
-        frag_a(aw, Wr, 0, 16 * ks, lane);
-        frag_a(aq, QGr, 0, 16 * ks, lane);
-        aw[1] = aq[0];  // A row 8, columns k0+2t
-        aw[3] = aq[2];  // A row 8, columns k0+8+2t
-        frag_b2(bb, Sh, cw, 16 * ks, lane);
-        mma(oacc[0], aw, bb[0], bb[1]);
-        mma(oacc[1], aw, bb[2], bb[3]);
-      }
+    // One warp owns the same eight value columns through u, both boundary
+    // contractions, d and o. Their ordered K16 chains and casts are identical.
+    const int cw = 8 * warp;
+    float u[4] = {}, oacc[4] = {};
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      if (ks > b) break;
+      uint32_t a[4], v[2];
+      frag_a(a, XU, 0, 16 * ks, lane);
+      state_b8<true>(v, Vt, cw, 16 * ks, lane);
+      mma(u, a, v[0], v[1]);
     }
-    __syncthreads();
-    if (warp >= 2 && g == 0) {
-      #pragma unroll
-      for (int nt = 0; nt < 2; ++nt) {
-        const int vc = cw + 8 * nt + 2 * t;
-        const uint32_t up = *reinterpret_cast<const uint32_t *>(us + vc);
-        const uint32_t dp = rn2(fsub(bf(lo16(up)), oacc[nt][0]), fsub(bf(hi16(up)), oacc[nt][1]));
-        *reinterpret_cast<uint32_t *>(drow + vc) = dp;
-        *reinterpret_cast<uint32_t *>(&Dt.at(j, vc)) = dp;
-      }
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      uint32_t aw[4], aq[4], v[2];
+      frag_a(aw, Wr, 0, 16 * ks, lane);
+      frag_a(aq, QGr, 0, 16 * ks, lane);
+      aw[1] = aq[0]; aw[3] = aq[2];
+      state_b8<false>(v, Sh, cw, 16 * ks, lane);
+      mma(oacc, aw, v[0], v[1]);
     }
-    __syncthreads();
-    // o_j = rn(CHAIN64^b(j)(Mq_j., d; seed))
-    if (warp >= 2) {
-      #pragma unroll
-      for (int ks = 0; ks < 4; ++ks) {
-        if (ks > b) break;
-        uint32_t am[4], bb[4];
-        frag_a(am, MQ, 0, 16 * ks, lane);
-        frag_b2_t(bb, Dt, cw, 16 * ks, lane);
-        mma(oacc[0], am, bb[0], bb[1]);
-        mma(oacc[1], am, bb[2], bb[3]);
-      }
-      if (g == 0)
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-          const int vc = cw + 8 * nt + 2 * t;
-          *reinterpret_cast<uint32_t *>(p.o + row + vs * VS + vc) = rn2(oacc[nt][2], oacc[nt][3]);
-        }
-    } else if (tid < VS / 8 && j != CL - 1) {   // the slice's d row j into the record (row 63 is read from shared memory)
-      *reinterpret_cast<uint4 *>(rec + Rec::DB + (j * D + vs * VS + 8 * tid) * 2) =
-          *reinterpret_cast<const uint4 *>(drow + 8 * tid);
+    if (g == 0) {
+      const int vc = cw + 2 * t;
+      const uint32_t up = rn2(u[0], u[1]);
+      const uint32_t dp = rn2(fsub(bf(lo16(up)), oacc[0]), fsub(bf(hi16(up)), oacc[1]));
+      *reinterpret_cast<uint32_t *>(&Dt.at(j, vc)) = dp;
+      if (j != CL - 1)
+        *reinterpret_cast<uint32_t *>(rec + Rec::DB + (j * D + vs * VS + vc) * 2) = dp;
     }
+    __syncwarp();  // this warp alone reads its d columns in the output contraction
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      if (ks > b) break;
+      uint32_t am[4], v[2];
+      frag_a(am, MQ, 0, 16 * ks, lane);
+      state_b8<true>(v, Dt, cw, 16 * ks, lane);
+      mma(oacc, am, v[0], v[1]);
+    }
+    if (g == 0)
+      *reinterpret_cast<uint32_t *>(p.o + row + vs * VS + cw + 2 * t) = rn2(oacc[2], oacc[3]);
     if (j == CL - 1) {
+      __syncthreads();  // close_fold_record also reads other warps' d columns
       close_fold_record(Sh, Dt, rec, warp, vs, lane);
       __syncthreads();  // all new high fragments are visible for the coalesced global store
       uint16_t *sh = reinterpret_cast<uint16_t *>(rec + Rec::SH) + vs * VS * D;

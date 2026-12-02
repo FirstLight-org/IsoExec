@@ -899,6 +899,39 @@ for heads in 16 8; do
 done
 ```
 
+### Warp-owned value tiles in the BF16 KDA decode state kernel
+
+Each warp now owns eight fixed value columns through the complete U, W/Q boundary products, BF16 D publication and output contraction. Its two-register B fragment replaces a four-register fragment that spanned two output tiles. The warp reads its own D columns after a warp barrier. At a 64-token close, the CTA synchronizes before folding the new D row into the boundary state. Every tensor-core K16 chain, BF16 rounding point, FP32 boundary value and stored record field retains its policy order. The released state function has 48 static HMMA instructions and three CTA barriers versus 64 and four in the preceding function. Threads still read the same physical open record and write the same closing state.
+
+The first five independent comparison runs cover a synchronously checked one-head smoke, all 64 prefix residues at H8 and H16 over 66 more steps, and rolling B79/H16 and B167/H8 batches including masked and reactivated slots. The tests compare all BF16 outputs, every field of the physical FP32/BF16 state record and convolution window against the independently built 8b38defe CUDA. A separate whole-sequence trainer program checks live outputs and recovered FP32 states. The final checkout also passed 100 host tests.
+
+The real-input rows below use the two preceding four-layer GSM8K waves, official layer-0 BF16 inputs, and a rotating order across nine clean complete graph replays. Every local FP32 output and full final cache matched frozen. The two synthetic rolling batches and two cold-cache controls below them use independently seeded activations. All times are median microseconds per complete local KDA decode step through O. The final column is relative to stock vLLM at the same geometry and inputs.
+
+| Input, geometry | Frozen µs | Warp-owned µs | Stock µs | Warp-owned / stock |
+| --- | ---: | ---: | ---: | ---: |
+| GSM8K r0, B128/H16 | 86.66 | 85.73 | 81.67 | 1.050× |
+| GSM8K r1, B128/H16 | 90.08 | 88.99 | 81.09 | 1.098× |
+| GSM8K r0, B128/H8 | 60.74 | 59.97 | 49.54 | 1.211× |
+| GSM8K r1, B128/H8 | 62.78 | 62.66 | 49.54 | 1.265× |
+| Rolling, B128/H16 | 98.48 | 97.85 | 84.47 | 1.158× |
+| Rolling, B128/H8 | 70.42 | 70.83 | 53.41 | 1.326× |
+| Rolling, B79/H16 | 77.83 | 77.12 | 67.52 | 1.142× |
+| Cold cache, all close, B79/H16 | 176.10 | 176.10 | 71.68 | 2.457× |
+| Cold cache, mixed, B79/H16 | 86.02 | 83.94 | 69.60 | 1.206× |
+
+The actual four-layer single-B200 vLLM scheduler ran three B128×32 waves per implementation with the same required kernel hooks, chunked prefill, piecewise graphs and prefix caching. Each wave produced the registered 4,096-token and selected-FP32-logprob hash. The cold, hot-prefix and reset checks also matched a full trainer oracle. The three observed wall intervals in seconds were 0.450, 0.388, 0.396 with warp ownership and 0.442, 0.408, 0.438 with the prior state kernel. These are single-card, four-layer qualification waves.
+
+The source was built with the pinned PyTorch 2.14/cu130 runtime, CUDA 13.2, sm_100a, CL64, FTZ off and FMA contraction disabled. The production KDA content key is `586280f7338bcaa58b77032f`; the measured shared library SHA-256 is `ae42a582d01b36e68fa798b79b5d017324efd3ddfa783a6ecd16aa526be6a8e8`. The CUDA source digest including the shared convolution header is `8188b90154ce0b7e679f4ea183ec704e347e3f84a4edf57c487cf80bbecf8400`. The ABI retains the 189,456-byte per-head record and 106,256-byte private carry. Use the fixture command above for whole-layer replay and the following additional independent oracles. [Raw timings, exact commands and machine code counts](glm53-flash-bf16-attention-native.jsonl)
+
+```bash
+for case in smoke tp8 tp4 rolling79 rolling167; do
+    "$PY" scripts/bench_glm_flash_bf16_attention_kda_source_oracle.py \
+        --control-tree "$temp/frozen" --case "$case" --convolution
+done
+```
+
+A separate experiment used CUDA programmatic dependent launch between the row and state kernels to start reading the independent boundary plane early. The state consumer waited for the row producer before reading its output. All five independent oracle cases passed. The two activities overlapped, but end-to-end layer time increased. On the same real trajectories at H16 r0, H16 r1 and H8 r0, the control / early-launch / stock times were 86.65/98.34/81.67, 90.08/102.15/81.09, 60.74/64.06/49.66 µs. The default retains an ordinary row-to-state dependency.
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
