@@ -55,8 +55,9 @@ def main():
     p.add_argument("--rows", type=int, required=True)
     p.add_argument("--rounds", type=int, default=9)
     p.add_argument("--profile", action="store_true")
+    p.add_argument("--profile-rounds", type=int, default=5)
     a = p.parse_args()
-    if min(a.rows, a.rounds) < 1:
+    if min(a.rows, a.rounds, a.profile_rounds) < 1:
         p.error("rows and rounds must be positive")
     frozen, identity = frozen_engine(a.control_tree)
     records = json.loads(a.prompts.read_bytes())["prompts"]
@@ -130,12 +131,18 @@ def main():
             events[1].synchronize()
             samples[n].append(1000 * events[0].elapsed_time(events[1]))
         clean.append(not (busy or active()))
-    cupti = {}
+    cupti, cupti_median = {}, {}
     if a.profile:
-        for n, fn in calls.items():
+        cupti = {n: [] for n in names}
+        for i in range(a.profile_rounds):
             busy = active()
-            cupti[n] = cupti_breakdown(fn, None)
-            cupti[n]["clean"] = not (busy or active())
+            row = {n: cupti_breakdown(calls[n], None) for n in names[i % len(names):] + names[:i % len(names)]}
+            ok = not (busy or active())
+            for n, result in row.items():
+                cupti[n].append(dict(clean=ok, **result))
+        for n, results in cupti.items():
+            clean_us = [r["sum_cuda_us"] for r in results if r["clean"]]
+            cupti_median[n] = median(clean_us) if clean_us else None
     print(json.dumps(dict(
         scope="official packed prompt layer-0 prefill through local O, eager dispatch and separate CUPTI totals",
         checkpoint=str(a.checkpoint), slice_sha256=digest((a.checkpoint / "official-slice-receipt.json").read_bytes()),
@@ -143,7 +150,7 @@ def main():
         lengths=[w[1] for w in windows], held_input_sha256=[tensor_hash(x) for x in hidden],
         manifest_sha256=digest(a.prompts.read_bytes()), native_gemm=binding, stock_prefill=native.kda_prefill_backend,
         policy_target_batch=128, weight_refresh_and_restore=True, bitwise_record_window_and_local_output=True,
-        independent_windows=checks, rounds_us=samples, clean=clean, cupti=cupti,
+        independent_windows=checks, rounds_us=samples, clean=clean, cupti=cupti, median_clean_cupti_us=cupti_median,
         median_clean_us={n: median(t for t, ok in zip(v, clean) if ok) if any(clean) else None
                          for n, v in samples.items()})), flush=True)
 
