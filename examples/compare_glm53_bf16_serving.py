@@ -21,6 +21,10 @@ def read(directory):
     expected_logprobs = "raw_logprobs" if arm == "isoexec" else "processed_logprobs"
     if cfg.pop("logprobs_mode") != expected_logprobs:
         raise ValueError(f"unexpected {arm} logprob provider")
+    # IsoExec's engine stores the recurrent (KDA) state in its own layout, passed to vLLM as additional config; the
+    # native engine keeps vLLM's. It belongs to the arm, like the logprob provider, not to the matched settings.
+    if cfg.pop("mamba_state_layout", None) is not None and arm == "native":
+        raise ValueError("unexpected IsoExec recurrent-state layout in the native arm")
     load_profile = summary.get("scope") == "four-layer one-B200 production load"
     if load_profile:
         for filename, key in (("resolved.json", "resolved_sha256"), ("worker-models.json", "worker_identity_sha256")):
