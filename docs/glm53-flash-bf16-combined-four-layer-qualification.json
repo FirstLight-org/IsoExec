@@ -478,5 +478,76 @@
         697
       ]
     }
+  },
+  "functional_export": {
+    "revision": "a324e26a80ceee25611cd9c5c606b5eca6bad51f",
+    "cpu_whole_model": {
+      "default": {
+        "original": {
+          "mode": "default",
+          "definition_s": 110.46375829505268,
+          "capture_s": 110.43003918498289,
+          "total_s": 113.86631975602359,
+          "logical_layers": 45,
+          "head": "head",
+          "normalized_graph": "1bf225cb02d1ac00ff5ebfd6a2d00e36f92cae664586aac8ebefaefd1dc247ff",
+          "layers": "597eda355d95f2f08effcaff80510c377bfa8954244817f70b95ebdd74c3f59a",
+          "state": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "stage_params": "6c4f3b3741431c2ad5d0f5866ff58e238c214ac95eaa21bd62ddeece9736b50d"
+        },
+        "trimmed": {
+          "mode": "default",
+          "definition_s": 45.47517265798524,
+          "capture_s": 45.43848634301685,
+          "total_s": 48.49882298207376,
+          "logical_layers": 45,
+          "head": "head",
+          "normalized_graph": "1bf225cb02d1ac00ff5ebfd6a2d00e36f92cae664586aac8ebefaefd1dc247ff",
+          "layers": "597eda355d95f2f08effcaff80510c377bfa8954244817f70b95ebdd74c3f59a",
+          "state": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "stage_params": "6c4f3b3741431c2ad5d0f5866ff58e238c214ac95eaa21bd62ddeece9736b50d"
+        }
+      },
+      "no-grad": {
+        "original": {
+          "mode": "no_grad",
+          "definition_s": 105.8805412009824,
+          "capture_s": 105.8469870639965,
+          "total_s": 109.10042971605435,
+          "logical_layers": 45,
+          "head": "head",
+          "normalized_graph": "1bf225cb02d1ac00ff5ebfd6a2d00e36f92cae664586aac8ebefaefd1dc247ff",
+          "layers": "597eda355d95f2f08effcaff80510c377bfa8954244817f70b95ebdd74c3f59a",
+          "state": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "stage_params": "6c4f3b3741431c2ad5d0f5866ff58e238c214ac95eaa21bd62ddeece9736b50d"
+        },
+        "trimmed": {
+          "mode": "no_grad",
+          "definition_s": 48.56191772595048,
+          "capture_s": 48.5255241850391,
+          "total_s": 51.89221981994342,
+          "logical_layers": 45,
+          "head": "head",
+          "normalized_graph": "1bf225cb02d1ac00ff5ebfd6a2d00e36f92cae664586aac8ebefaefd1dc247ff",
+          "layers": "597eda355d95f2f08effcaff80510c377bfa8954244817f70b95ebdd74c3f59a",
+          "state": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "stage_params": "6c4f3b3741431c2ad5d0f5866ff58e238c214ac95eaa21bd62ddeece9736b50d"
+        }
+      }
+    },
+    "source_directory": "shared-bf16-shape_general-combined-release-a324e26a-20261201T204011489676",
+    "physical_gpu": "5",
+    "gate": 0,
+    "source_log_sha256": "8636dac5dceb90de0e93ec0fa14d430920abb79781b2e8d955b6192146cb7e98",
+    "input_sha256": "67f79d8f9ec5ceb9cb665f39d815acf278970afd55a1fb268bef5496e6d79407",
+    "token_and_logprob_sha256": "99efe8f3c26c7fbfc2349518467d231c11fb88dabdb639b9351f76a0c91b485c",
+    "requests": 128,
+    "generated_tokens_each_wave": 4096,
+    "wave_times_seconds": [
+      0.6861299400916323,
+      0.4808253049850464,
+      0.4673453710274771
+    ],
+    "prefix_cold_warm_reset_trainer_exact": true
   }
 }
