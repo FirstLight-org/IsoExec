@@ -139,6 +139,8 @@ class KdaShard:
     # not depend on N or the batch, so the fused GEMMs give the separate GEMMs' bits.
     w_in: torch.Tensor | None = None
     w_fg: torch.Tensor | None = None
+    # The same persistent storage as w_in, including any extra weight rows required by the large GEMM.
+    w_in_aligned: torch.Tensor | None = None
 
     @property
     def leaves(self) -> int:
@@ -195,6 +197,8 @@ def refresh_shard(module, shard):
         # replacing them would leave captured decode graphs reading stale weights.
         fuse_decode_operands(fresh)
     for name, value in vars(fresh).items():
+        if name == "w_in_aligned":
+            continue  # all real rows alias w_in; tail rows are immutable zeros
         old = getattr(shard, name)
         if isinstance(value, torch.Tensor):
             old.copy_(value)
@@ -238,16 +242,18 @@ class KdaStatePool:
 FUSED_ROW_ALIGN = 8
 
 
-def _fused_row_blocks(H: int) -> list[int]:
+def _fused_row_blocks(H: int, alignment=FUSED_ROW_ALIGN) -> list[int]:
     """Row blocks of the fused input weight: q k v, f_a, g_a, b, zero padding."""
     n = [3 * H * HEAD_DIM, HEAD_DIM, HEAD_DIM, H]
-    return n + [-sum(n) % FUSED_ROW_ALIGN]
+    return n + [-sum(n) % alignment]
 
 
-def fused_input_weight(w_qkv, w_fa, w_ga, w_b):
+def fused_input_weight(w_qkv, w_fa, w_ga, w_b, *, alignment=FUSED_ROW_ALIGN):
     """The fused decode input projection rows ``[w_qkv; w_fa; w_ga; w_b; 0]`` (one new storage; the zero rows pad the
-    row count to a multiple of ``FUSED_ROW_ALIGN``, none when the local head count is a multiple of 8)."""
-    pad = _fused_row_blocks(w_b.shape[0])[-1]
+    row count to a multiple of ``alignment``)."""
+    if alignment not in (8, 16):
+        raise ValueError("fused KDA input weights support 8- or 16-row alignment")
+    pad = _fused_row_blocks(w_b.shape[0], alignment)[-1]
     return torch.cat([w_qkv, w_fa, w_ga, w_b, w_b.new_zeros(pad, w_b.shape[1])], 0).contiguous()
 
 
@@ -255,16 +261,30 @@ def fuse_decode_operands(shard: KdaShard, w_in: torch.Tensor | None = None) -> K
     """Give ``shard`` the fused decode operands. ``w_in``: an already-built :func:`fused_input_weight` whose row
     blocks the shard's w_qkv / w_fa / w_ga / w_b must equal (the callers re-point those fields as views, so the
     weights are stored once); None builds it and re-points the fields here. Inference only."""
-    if w_in is None:
-        w_in = fused_input_weight(shard.w_qkv, shard.w_fa, shard.w_ga, shard.w_b)
     n = _fused_row_blocks(shard.H)
+    aligned = w_in
+    if w_in is None:
+        aligned = fused_input_weight(shard.w_qkv, shard.w_fa, shard.w_ga, shard.w_b, alignment=16)
+        w_in = aligned[:sum(n)]
     if w_in.shape != (sum(n), shard.hidden) or w_in.dtype != torch.bfloat16 or not w_in.is_contiguous():
         raise ValueError(f"fused KDA input weight must be bf16 [3 H 128 + 256 + H rounded up to a multiple of "
                          f"{FUSED_ROW_ALIGN}, hidden] = {[sum(n), shard.hidden]} (fused_input_weight)")
     shard.w_qkv, shard.w_fa, shard.w_ga, shard.w_b, _ = torch.split(w_in, n, 0)
     shard.w_in = w_in
+    shard.w_in_aligned = aligned
     shard.w_fg = torch.stack([shard.w_fb, shard.w_gb], 0).contiguous()
     return shard
+
+
+def _packed_input_projection(shard, x):
+    from isoexec.ops.mm.deepgemm_sm100 import segtree
+
+    w = shard.w_in_aligned
+    if x.shape[0] >= 512 and w is not None and segtree.serves(w.shape[0], w.shape[1], 1):
+        # The input weight consumes the whole K on this rank: one ascending TCGen05 K16 chain
+        # with BF16 RNE. The deep GEMM's tile ownership changes only its execution.
+        return segtree.linear(x, w, 1, noswap=False)
+    return linear(x, shard.w_in)
 
 
 def _packed_gate_projections(shard, y):
@@ -283,7 +303,7 @@ def _decode_fused(shard: KdaShard, x, batch, pool):
     from isoexec.ops.gdn.conv_sm100 import ops as conv_ops
     T, Hl, K = x.shape[0], shard.H, HEAD_DIM
     HK = Hl * K
-    y = linear(x, shard.w_in)                                              # [T, 3HK + 256 + H + pad]
+    y = _packed_input_projection(shard, x)                                  # [T, 3HK + 256 + H + pad]
     # A channel-major cache is consumed by the same CTA that evaluates its KDA head.
     # Other supported strides retain the standalone convolution update.
     w, state = shard.conv_w, pool.conv
@@ -354,7 +374,7 @@ def forward(shard: KdaShard, x: torch.Tensor, batch: EngineBatch | None = None, 
     x = x.contiguous()
     if pool is not None and batch.decode and shard.w_in is not None and not needs_grad:
         return _decode_fused(shard, x, batch, pool)
-    packed = linear(x, shard.w_in) if pool is not None and shard.w_in is not None else None
+    packed = _packed_input_projection(shard, x) if pool is not None and shard.w_in is not None else None
     qkv = packed[:, :3 * HK] if packed is not None else linear(x, shard.w_qkv)
     if pool is None:
         cu = cu_seqlens.to(device=x.device, dtype=torch.int32)

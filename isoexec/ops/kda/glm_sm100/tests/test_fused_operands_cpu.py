@@ -50,3 +50,19 @@ def test_a_prebuilt_fused_weight_of_the_old_unpadded_shape_is_refused_cpu():
     with pytest.raises(ValueError, match="multiple of 8"):
         E.fuse_decode_operands(copy.copy(base), old)
     E.fuse_decode_operands(copy.copy(base), E.fused_input_weight(base.w_qkv, base.w_fa, base.w_ga, base.w_b))
+
+
+@pytest.mark.parametrize("heads", (3, 8, 16))
+def test_large_packed_projection_uses_the_same_mutable_storage(heads):
+    base = _shard(heads)
+    fused = E.fuse_decode_operands(copy.copy(base))
+    real = 3 * heads * 128 + 256 + heads
+    assert fused.w_in_aligned.shape == ((real + 15) // 16 * 16, HIDDEN)
+    assert fused.w_in_aligned.data_ptr() == fused.w_in.data_ptr()
+    fused.w_b.fill_(2)
+    assert torch.equal(fused.w_in_aligned[real-heads:real], torch.full_like(fused.w_b, 2))
+    assert torch.count_nonzero(fused.w_in_aligned[real:]) == 0
+
+    old = E.fused_input_weight(base.w_qkv, base.w_fa, base.w_ga, base.w_b)
+    explicit = E.fuse_decode_operands(copy.copy(base), old)
+    assert explicit.w_in is old and explicit.w_in_aligned is old
