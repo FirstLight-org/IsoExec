@@ -406,6 +406,11 @@ def _step(state: LayerState, seq) -> Step | None:
         return None
     if not isinstance(metadata, dict) or seq is None:
         raise RuntimeError("GLM-5.3-Flash layers need vLLM's per-layer attention metadata and the step positions")
+    # Runner V2 removes every Mamba group from its profile-only dummy call
+    # while keeping attention groups for tuning. Reuse the stateless warmup
+    # for this layer, just as for a metadata-free profile before allocation.
+    if state.kda and state.extra.get("native_mamba") and state.layer.prefix not in metadata:
+        return None
     step = _CURRENT["step"]
     if step is None or step.key is not metadata:
         states = _STATES[id(state.extra["context"])]
