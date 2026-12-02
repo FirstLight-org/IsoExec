@@ -531,20 +531,34 @@ sm100_bf16_mega_moe_impl(void* y,
                 for (uint32_t base = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp; base < num_rows;
                      base += kNumGlobalWarps * kNumTokensPerWarp) {
                     const uint32_t lane_row = base + lane_idx / kNumTopk, lane_slot = lane_idx % kNumTopk;
-                    uint32_t pool_token_idx = 0xffffffffu, full_count_add = 0;
-                    if (lane_idx < kNumTokensPerWarp * kNumTopk and lane_row < num_rows) {
-                        const uint32_t local = local_expert(lane_row, lane_slot);
-                        if (local < kNumExpertsPerRank) {
-                            const uint32_t pos = ptx::atomic_add(workspace.get_isoexec_expert_fill_ptr(local), 1u);
-                            const uint32_t count = row_prefix[local + 1] - row_prefix[local];
-                            pool_token_idx = block_prefix[local] * BLOCK_M + pos;
-                            full_count_add = pos == count - 1 ? BLOCK_M - (pos % BLOCK_M) : 1u;
+                    const bool lane_valid = lane_idx < kNumTokensPerWarp * kNumTopk and lane_row < num_rows;
+                    const uint32_t local = lane_valid ? local_expert(lane_row, lane_slot) : 0xffffffffu;
+                    const bool is_local = local < kNumExpertsPerRank;
+                    const uint32_t local_mask = __ballot_sync(0xffffffff, is_local);
+                    constexpr uint32_t kRowSlotMask = kNumTopk >= 32 ? 0xffffffffu : (1u << kNumTopk) - 1u;
+                    // Start every long-latency read before the allocator's atomics return: the rows' L2 lines and each
+                    // local slot's route weight
+                    #pragma unroll
+                    for (uint32_t r = 0; r < kNumTokensPerWarp; ++ r) {
+                        if (((local_mask >> (r * kNumTopk)) & kRowSlotMask) and base + r < num_rows) {
+                            const auto row_ptr = reinterpret_cast<const uint8_t*>(replicated.x) +
+                                                 static_cast<uint64_t>(base + r) * replicated.x_stride * sizeof(nv_bfloat16);
+                            for (uint32_t offset = lane_idx * 128; offset < kHiddenBytes; offset += 32 * 128)
+                                asm volatile("prefetch.global.L2 [%0];" :: "l"(row_ptr + offset));
                         }
+                    }
+                    const float slot_weight = is_local ? __ldg(replicated.topk_weights + static_cast<uint64_t>(lane_row) * replicated.topk_stride + lane_slot) : 0.f;
+                    uint32_t pool_token_idx = 0xffffffffu, full_count_add = 0;
+                    if (is_local) {
+                        const uint32_t pos = ptx::atomic_add(workspace.get_isoexec_expert_fill_ptr(local), 1u);
+                        const uint32_t count = row_prefix[local + 1] - row_prefix[local];
+                        pool_token_idx = block_prefix[local] * BLOCK_M + pos;
+                        full_count_add = pos == count - 1 ? BLOCK_M - (pos % BLOCK_M) : 1u;
                     }
                     #pragma unroll
                     for (uint32_t r = 0; r < kNumTokensPerWarp; ++ r) {
                         const uint32_t src_row = base + r;
-                        const uint32_t slot_mask = __ballot_sync(0xffffffff, pool_token_idx != 0xffffffffu and lane_idx / kNumTopk == r);
+                        const uint32_t slot_mask = local_mask & (kRowSlotMask << (r * kNumTopk));
                         if (src_row >= num_rows or slot_mask == 0)
                             continue;
                         if (ISOEXEC_MEGA_TRACE and iso_pulled == 0 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(3);
@@ -573,7 +587,7 @@ sm100_bf16_mega_moe_impl(void* y,
                         if (slot_mask >> lane_idx & 1u) {
                             const uint32_t topk = lane_idx % kNumTopk;
                             *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() =
-                                __ldg(replicated.topk_weights + static_cast<uint64_t>(src_row) * replicated.topk_stride + topk);
+                                slot_weight;
                             *workspace.get_token_src_metadata_ptr(pool_token_idx) = {dst_rank_idx, dst_token_idx, topk};
                         }
                         asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -1873,6 +1887,34 @@ sm100_bf16_mega_moe_impl(void* y,
             constexpr uint64_t kNumSystemCTAs = kNumRanks * kNumSMs;
             const uint64_t system_target = launch_tag * kNumSystemCTAs;
             if (epilogue_warp_idx * kNumSMs + sm_idx < num_items) {
+                // While the last producers finish: this warp's first chunk warms its route (ids, weights) and the
+                // translations and L2 lines of its contributions and output (prefetches read no value into a register;
+                // the L2 is the memory-side point of coherence, so a line a peer writes later is still current there)
+                {
+                    const uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx;
+                    const uint32_t token_idx = item / kNumCombineChunks;
+                    const uint32_t chunk_idx = item - token_idx * kNumCombineChunks;
+                    const uint32_t row = combine_row_begin + token_idx;
+                    const uint64_t route_offset = static_cast<uint64_t>(row) * replicated.topk_stride;
+                    const void* line = nullptr;
+                    if (lane_idx == kNumMaxContributions) {
+                        line = replicated.topk_idx + route_offset;
+                    } else if (lane_idx == kNumMaxContributions + 1) {
+                        line = replicated.topk_weights + route_offset;
+                    } else if (lane_idx < kNumMaxContributions) {
+                        line = (broadcast ? buffer.isoexec_bcast_buffer.get_rank_buffer(lane_idx).get_data_buffer(row) :
+                                            buffer.combine_token_buffer.get_rank_buffer(lane_idx).get_data_buffer(token_idx))
+                               .template get_base_ptr<uint8_t>() + chunk_idx * kCombineChunkBytes;
+                    } else if (lane_idx == 31) {
+                        line = math::advance_ptr<uint8_t>(y, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_idx * kCombineChunkBytes);
+                    }
+                    if (line != nullptr) {
+                        const uint32_t num_lines = lane_idx < kNumMaxContributions or lane_idx == 31 ? kCombineChunkBytes / 128 : 1u;
+                        for (uint32_t i = 0; i < num_lines; ++ i)
+                            asm volatile("prefetch.global.L2 [%0];" :: "l"(static_cast<const uint8_t*>(line) + i * 128));
+                    }
+                    wait_peers();
+                }
                 const auto producers = workspace.get_isoexec_producers_done_ptr();
                 isoexec_replicated::wait([&]() { return isoexec_replicated::ld_acquire_sys(producers) >= system_target; }, [&]() {
                     if (lane_idx == 0)
