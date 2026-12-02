@@ -1,7 +1,8 @@
-"""Compare completed full-model GSM8K waves from the SkyRL serving control."""
+"""Compare matched SkyRL serving waves from the full model or its released four-layer slice."""
 
 import argparse
 from collections import defaultdict
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -20,14 +21,25 @@ def read(directory):
     expected_logprobs = "raw_logprobs" if arm == "isoexec" else "processed_logprobs"
     if cfg.pop("logprobs_mode") != expected_logprobs:
         raise ValueError(f"unexpected {arm} logprob provider")
-    ranks = list(range(4))
-    if cfg["tp"] != 4 or not cfg["ep"] or sorted(w["rank"] for w in workers) != ranks:
-        raise ValueError(f"incomplete four-worker placement at {directory}")
+    load_profile = summary.get("scope") == "four-layer one-B200 production load"
+    if load_profile:
+        for filename, key in (("resolved.json", "resolved_sha256"), ("worker-models.json", "worker_identity_sha256")):
+            if sha256((directory / filename).read_bytes()).hexdigest() != summary[key]:
+                raise ValueError(f"{key} disagrees with actual serving receipt at {directory}")
+        if (cfg["graph_mode"] != "FULL_AND_PIECEWISE" or cfg["graph_sizes"] != [1, 2, 4, 8, 16, 32, 64, 128]
+                or cfg["max_num_seqs"] != 128 or cfg["max_num_batched_tokens"] != 4096
+                or not cfg["chunked_prefill"] or not cfg["prefix_cache"]
+                or cfg["cache_bytes_per_rank"] != summary["fixed_cache_bytes"]):
+            raise ValueError(f"incomplete four-layer load capacity at {directory}")
+    ranks = list(range(1 if load_profile else 4))
+    layers = list(range(4 if load_profile else 45))
+    if cfg["tp"] != len(ranks) or not cfg["ep"] or sorted(w["rank"] for w in workers) != ranks:
+        raise ValueError(f"incomplete worker placement at {directory}")
     for worker in workers:
         if (worker["gpu_uuid"] != cfg["devices"][worker["rank"]]
-                or worker["layers"] != list(range(45)) or len(worker["routed"]) != 42
+                or worker["layers"] != layers or worker["routed"] != layers[3:]
                 or worker["tp_members"] != ranks or worker["ep_members"] != ranks):
-            raise ValueError(f"incomplete full-model worker {worker['rank']} at {directory}")
+            raise ValueError(f"incomplete serving worker {worker['rank']} at {directory}")
         if (worker["package"] == "isoexec.models.glm5_3_flash") != (arm == "isoexec"):
             raise ValueError(f"worker with unexpected model binding at {directory}")
 
@@ -45,16 +57,28 @@ def read(directory):
         if (len(counts) != len(row["row_indices"]) or len(counts) != row["source_prompts"]
                 or any(type(n) is not int or n < 1 for n in counts) or sum(counts) != size or row["requests"] != size):
             raise ValueError(f"inconsistent per-prompt sample counts at {directory} for {key}")
+        if load_profile and not (0 <= row["peak_decode_requests"] <= row["peak_scheduled_requests"]
+                                 <= row["peak_running_requests"] <= size and row["peak_scheduled_requests"] > 0):
+            raise ValueError(f"inconsistent observed concurrency at {directory} for {key}")
         row["samples_by_prompt"] = counts
         rounds[key] = row
     sizes = {size for size, _ in rounds}
-    if (not {1, 128}.issubset(sizes) or
-            any((size, 1) not in rounds or (size, 0) not in rounds for size in sizes if size != 1)):
+    if load_profile:
+        selection = summary["load_waves"] or [f"{size}/{r}" for size in (32, 64, 128) for r in range(2)]
+        expected = {tuple(map(int, key.split("/"))) for key in selection}
+    else:
+        if not {1, 128}.issubset(sizes):
+            raise ValueError(f"incomplete serving waves at {directory}")
+        expected = {(size, r) for size in sizes for r in range(1 if size == 1 else 2)}
+    if rounds.keys() != expected:
         raise ValueError(f"incomplete serving waves at {directory}")
-    primary = [rounds[128, r] for r in (0, 1)]
-    tps = sum(r["generated"] for r in primary) / sum(r["seconds"] for r in primary)
-    if not math.isclose(tps, summary["generated_tok_s"], rel_tol=1e-9):
-        raise ValueError(f"primary throughput disagrees with per-wave records at {directory}")
+    primary = [row for (size, _), row in rounds.items() if size == 128]
+    if primary:
+        tps = sum(r["generated"] for r in primary) / sum(r["seconds"] for r in primary)
+        if not math.isclose(tps, summary["generated_tok_s"], rel_tol=1e-9):
+            raise ValueError(f"primary throughput disagrees with per-wave records at {directory}")
+    elif summary["generated_tok_s"] is not None:
+        raise ValueError(f"unexpected primary throughput without BS128 at {directory}")
     bindings = [
         dict(rank=w["rank"], model=w["model"], expert_providers=w["expert_providers"],
              program_digest=w["program"]["digest"] if w["program"] is not None else None)
@@ -72,8 +96,9 @@ def compare(native_dir, isoexec_dir):
                 "router", "generate_path", "engine_seed", "request_seed", "timed"):
         if native[key] != iso[key]:
             raise ValueError(f"serving arms differ in {key}")
-    if native.get("skyrl_commit") != iso.get("skyrl_commit"):
-        raise ValueError("serving arms differ in skyrl_commit")
+    for key in ("scope", "skyrl_commit", "harness_commit", "load_token_limit", "policy_deployment_sha256"):
+        if native.get(key) != iso.get(key):
+            raise ValueError(f"serving arms differ in {key}")
     if ncfg != icfg or nrows.keys() != irows.keys():
         raise ValueError("arms differ in worker devices, engine settings or measured batch sizes")
 
@@ -92,15 +117,21 @@ def compare(native_dir, isoexec_dir):
             generated = sum(pair[index]["generated"] for pair in waves)
             seconds = sum(pair[index]["seconds"] for pair in waves)
             result[arm] = dict(generated=generated, seconds=seconds, output_tok_s=generated / seconds)
+            if native.get("load_token_limit"):
+                result[arm]["waves"] = [
+                    {k: row[k] for k in ("round", "generated", "seconds", "output_tok_s", "peak_running_requests",
+                                        "peak_scheduled_requests", "peak_decode_requests", "observed_graph_replays")}
+                    for row in (pair[index] for pair in waves)
+                ]
         n, i = result["native"], result["isoexec"]
         result["elapsed_ratio_iso_over_native"] = i["seconds"] / n["seconds"]
         result["throughput_ratio_iso_over_native"] = i["output_tok_s"] / n["output_tok_s"]
         result["time_per_token_ratio_iso_over_native"] = (i["seconds"] / i["generated"]) / (n["seconds"] / n["generated"])
         results.append(result)
-    primary = next(row for row in results if row["offered_concurrency"] == 128)
+    primary = next((row for row in results if row["offered_concurrency"] == 128), None)
     return dict(revision=native["isoexec_commit"], skyrl_commit=native.get("skyrl_commit"),
                 devices=ncfg["devices"], worker_bindings=dict(native=nbindings, isoexec=ibindings), rows=results,
-                primary_under_10_percent_overhead=primary["time_per_token_ratio_iso_over_native"] < 1.10)
+                primary_under_10_percent_overhead=primary["time_per_token_ratio_iso_over_native"] < 1.10 if primary else None)
 
 
 if __name__ == "__main__":

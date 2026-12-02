@@ -79,3 +79,41 @@ def test_different_skyrl_revision_rejected(tmp_path):
         path.write_text(json.dumps(dict(json.loads(path.read_bytes()), skyrl_commit=directory.name)))
     with pytest.raises(ValueError, match="skyrl_commit"):
         compare(n, i)
+
+
+def test_load_comparison_handles_lower_only_and_validates_actual_schedule(tmp_path):
+    from hashlib import sha256
+
+    for arm in ("native", "isoexec"):
+        d = fixture(tmp_path / arm, arm)
+        def save(name, record):
+            (d / name).write_text(json.dumps(record))
+
+        worker = json.loads((d / "worker-models.json").read_bytes())[0]
+        worker.update(layers=list(range(4)), routed=[3], tp_members=[0], ep_members=[0])
+        save("worker-models.json", [worker])
+        cfg = json.loads((d / "resolved.json").read_bytes())
+        cfg.update(tp=1, devices=[worker["gpu_uuid"]], max_num_seqs=128, max_num_batched_tokens=4096,
+                   prefix_cache=True, chunked_prefill=True, graph_mode="FULL_AND_PIECEWISE",
+                   graph_sizes=[1, 2, 4, 8, 16, 32, 64, 128], cache_bytes_per_rank=120 * 2**30)
+        save("resolved.json", cfg)
+        summary = json.loads((d / "rollout.json").read_bytes())
+        summary.update(scope="four-layer one-B200 production load", load_token_limit=1024,
+                       load_waves=["32/0"], generated_tok_s=None, fixed_cache_bytes=cfg["cache_bytes_per_rank"],
+                       resolved_sha256=sha256((d / "resolved.json").read_bytes()).hexdigest(),
+                       worker_identity_sha256=sha256((d / "worker-models.json").read_bytes()).hexdigest())
+        save("rollout.json", summary)
+        w = dict(offered_concurrency=32, requests=32, round=0, generated=32, seconds=2.0,
+                 lengths=[1] * 32, row_indices=list(range(8)), source_prompts=8, samples_per_prompt=4,
+                 sampling_params={}, max_output_tokens=1024, prompt_lengths=[4] * 8, cache_salt="r0",
+                 peak_decode_requests=23, peak_scheduled_requests=25, peak_running_requests=31,
+                 observed_graph_replays={"FULL": 3}, output_tok_s=16.0)
+        save("rounds.jsonl", w)
+    native, iso = tmp_path / "native", tmp_path / "isoexec"
+    result = compare(native, iso)
+    assert result["primary_under_10_percent_overhead"] is None
+    assert result["rows"][0]["isoexec"]["waves"][0]["peak_scheduled_requests"] == 25
+    w["peak_scheduled_requests"] = 33
+    save("rounds.jsonl", w)
+    with pytest.raises(ValueError, match="observed concurrency"):
+        compare(native, iso)

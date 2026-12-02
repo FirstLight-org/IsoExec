@@ -46,3 +46,28 @@ The profile uses a 2 GiB BF16 cache, four active sequences, a 256-token schedule
 ```
 
 Repeat with `isoexec` and a new output directory. Both results include per-trajectory token and logprob receipts, resolved settings, router information and observed worker identity. The first B200 qualification compared all 44 IsoExec sampled-token scores with the BF16 trainer. [Measurements and per-request records](glm53-flash-bf16-skyrl-four-layer.md)
+
+### Four-layer rollout at production request concurrency
+
+The four-layer load profile offers 32, 64 or 128 independent requests in waves of four samples per GSM8K prompt. Each wave reports how many requests the scheduler actually admitted and scheduled, how many were decoding, positive prefix lookups and the FULL and PIECEWISE replays observed inside the worker. Both arms use 128 sequence slots, a 4,096-token scheduler budget, the same 120 GiB cache allocation on one B200 and the production capture sizes through 128. The warm-up offers 128 disjoint requests capped at 32 output tokens. Each measured wave resets the prefix cache and respects EOS. [Scheduler observer and per-wave aggregation](../examples/skyrl_load_observations.py)
+
+Use the release environment and prepared four-layer checkpoint and prompt manifest described above. For the December 1 comparison, the numerical source was `34b376d1`, the SkyRL checkout was `b14c403f` and the serving harness was `018a099a`. Set `ISOEXEC_SOURCE`, `SKYRL` and `HARNESS` to the respective checkouts. Allocate the same physical B200 for both arms. These commands reproduce the two main BS128 waves with a 1,024-token cap.
+
+```bash
+export PYTHONPATH="$ISOEXEC_SOURCE:${PYTHONPATH:-}"
+for arm in native isoexec; do
+  "$RUNTIME/venv/bin/python" "$HARNESS/examples/bench_glm53_bf16_skyrl_serving.py" \
+    run "$arm" --four-layer-load --load-token-limit 1024 --load-waves 128/0 128/1 \
+    --skyrl-source "$SKYRL" --checkpoint "$FOUR_LAYER_BF16" --inputs "$PROMPT_MANIFEST" \
+    --output "$RUN_ROOT/$arm-four-layer-BS128"
+done
+```
+
+Use `--load-waves 32/0 32/1 64/0 64/1` in a fresh output directory for the two lower sizes. For the short-output control, use `--load-token-limit 32` and omit `--load-waves` to run all six waves in one server lifetime. From the updated comparison checkout run the following command on each matched pair. The report retains every wave and computes pooled time per generated token from total elapsed time and actual output lengths.
+
+```bash
+"$RUNTIME/venv/bin/python" examples/compare_glm53_bf16_serving.py \
+  "$RUN_ROOT/native-four-layer-BS128" "$RUN_ROOT/isoexec-four-layer-BS128"
+```
+
+Each returned sample has its own token IDs, logprobs and finish reason. The client timing includes generation, HTTP and local detokenization. The event window also covers writing that wave’s trajectories. The four-layer model exercises the production serving path on one rank. Full-model quality, distributed communication and end-to-end training are measured separately.
