@@ -236,3 +236,44 @@ def test_bf16_leaf_planes_refuse_under_the_class(monkeypatch):
         pik_gemm.ti_gemm(x, w, plan=plan, tp_size=8, k_full=6144)
     monkeypatch.delenv("ISOEXEC_OP_CLASS")
     assert pik_gemm._hetero_class() is None            # the arch family's path is untouched without the request
+
+
+#: What each SkyRL recipe DECLARES (``ISOEXEC_PIK_LEAVES`` on the engine and on the trainer): the largest world
+#: size of K among its processes. 27B: engine TP 2, trainer TP 4. 35B: 8.
+RECIPE_D_MAX = {"27B": 4, "35B": 8}
+RECIPE_WORLDS = {"27B": (1, 2, 4), "35B": (1, 2, 4, 8)}
+#: The generated schedule per shard for that declaration (rule 3, block 16): (K, n = S = K / d_max, G).
+GENERATED = {"27B": ((6144, 1536, 1), (17408, 4352, 1)), "35B": ((4096, 512, 1), (512, 64, 1))}
+
+
+@pytest.mark.parametrize("model", sorted(RECIPE_D_MAX))
+def test_the_recipes_declaration_gives_exactly_the_generated_schedule(model, monkeypatch):
+    """Rule 3 on the recipe's declared d_max: ONE segment per shard, the adjacent tree over the d_max shards."""
+    d_max = RECIPE_D_MAX[model]
+    assert {k for k, _, _ in GENERATED[model]} == set(ROW_K[model])
+    for K, n, G in GENERATED[model]:
+        assert n == K // d_max
+        assert recipe.schedule(K, d_max) == P.reduce(n, b=16) == P.Segments(n, G, "tree")
+        assert recipe.row_segments(K, d_max) == d_max * G == d_max          # d_max shards x one segment
+        for world in RECIPE_WORLDS[model]:                                   # every process evaluates that tree
+            assert recipe.rank_segments(K, world, d_max) == (d_max // world, n)
+    # the declaration reaches the class through pik's leaf count, on either side of the class
+    torch = pytest.importorskip("torch")
+    from isoexec.core.flags import FLAGS  # noqa: F401  (the flag table; shape differs by tree, so read the source)
+    from isoexec.ops import _dispatch, _op_class
+    from isoexec.ops.collectives import pik_tp_invariant as tp
+
+    for arch, cls in (("sm90", "sm90_100"), ("sm100", "sm100_90")):
+        monkeypatch.setattr(_dispatch, "ARCH", arch)
+        monkeypatch.setenv("ISOEXEC_OP_CLASS", cls)
+        monkeypatch.setenv("ISOEXEC_PIK_LEAVES", str(d_max))
+        monkeypatch.delenv("ISOEXEC_PIK_LEAF_DTYPE", raising=False)
+        _op_class._reset_for_tests()
+        assert tp._num_leaves() == d_max and tp._leaf_dtype() == torch.float32
+
+
+def test_the_declaration_is_a_function_flag_both_runtimes_must_agree_on():
+    src = (ROOT / "isoexec/core/flags.py").read_text()
+    i = src.index('"ISOEXEC_PIK_LEAVES",')
+    decl = src[i:i + 400]
+    assert '("both",)' in decl and "MUST match" in decl and "FUNCTION" in decl

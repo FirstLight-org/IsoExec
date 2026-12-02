@@ -26,6 +26,7 @@ from isoexec.ops.mm import hetero_recipe as recipe
 from isoexec.ops.mm.hetero_gemm import ORACLE, TREE
 
 TWIN_BUNDLE = ORACLE.with_name("h100_gemm_isoexec.json")
+DMAX_BUNDLE = ORACLE.with_name("h100_gemm_isoexec_dmax.json")
 
 
 def vendored():
@@ -138,8 +139,11 @@ def scenario_operands(N: int, K: int, m_max: int, device="cuda"):
     return a, w
 
 
-def run_scenarios(side, only=None) -> dict:
-    """``{case id: hashes}`` of every scenario on ``side`` (an ``hetero_gemm.binding.Side``)."""
+def run_scenarios(side, only=None, d_maxes=(recipe.DEFAULT_D_MAX,)) -> dict:
+    """``{case id: hashes}`` of every scenario on ``side`` (an ``hetero_gemm.binding.Side``).
+
+    ``d_maxes``: the declared d_max values of the row-parallel schedule to run. The default declaration gives
+    the first bundle's records (column scenarios included); another d_max gives ``<scenario>_d<d_max>_m<M>``."""
     out = {}
     for sid, kind, N, K, ms in SCENARIOS:
         if only and only not in sid:
@@ -149,10 +153,12 @@ def run_scenarios(side, only=None) -> dict:
             a = a_full[:M]
             rec = {"kind": kind, "M": M, "N": N, "K": K}
             if kind == "column":
+                if recipe.DEFAULT_D_MAX not in d_maxes:
+                    continue
                 rec["S"] = recipe.column_segments(K)
                 rec["out_bf16"] = sha(side.mm(a, w.t()))
             else:
-                for d_max in D_MAXES:
+                for d_max in d_maxes:
                     drec = dict(rec, S=recipe.row_segments(K, d_max), d_max=d_max)
                     root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
                     side.row_parallel_node(a, w, drec["S"], root, leaves=drec["S"])
@@ -173,27 +179,35 @@ def run_scenarios(side, only=None) -> dict:
     return out
 
 
+OTHER_D_MAXES = tuple(d for d in D_MAXES if d != recipe.DEFAULT_D_MAX)
+
+
 def write_twin_bundle() -> dict:
-    """Hash the scenarios on this Hopper device and write ``TWIN_BUNDLE``."""
+    """Hash the scenarios on this Hopper device and write ``TWIN_BUNDLE`` (the default declaration, d_max = 8)
+    and ``DMAX_BUNDLE`` (the schedule policy's configuration for every other declared d_max)."""
     from isoexec.ops.mm.hetero_gemm import binding
 
     side = binding.side("sm90")
     side.require_device()
     props = torch.cuda.get_device_properties(0)
-    bundle = {
+    head = {
         "suite": "isoexec_hetero_gemm_scenarios",
         "written_by": "mm_sm90_100 (python -m isoexec.ops.mm.hetero_gemm.corpus --write)",
         "env": {"gpu": props.name, "sm": f"{props.major}{props.minor}", "torch": torch.__version__,
                 "torch_cuda": torch.version.cuda},
         "recipe": recipe.record(),
-        "records": run_scenarios(side),
     }
+    bundle = dict(head, records=run_scenarios(side))
     TWIN_BUNDLE.write_text(json.dumps(bundle, indent=0, sort_keys=True) + "\n")
-    return bundle
+    other = dict(head, suite="isoexec_hetero_gemm_scenarios_other_d_max", d_maxes=list(OTHER_D_MAXES),
+                 records=run_scenarios(side, d_maxes=OTHER_D_MAXES))
+    DMAX_BUNDLE.write_text(json.dumps(other, indent=0, sort_keys=True) + "\n")
+    return {"recipe": bundle["recipe"], "records": {**bundle["records"], **other["records"]}}
 
 
-def twin_bundle() -> dict | None:
-    return json.loads(TWIN_BUNDLE.read_text()) if TWIN_BUNDLE.is_file() else None
+def twin_bundle(d_maxes=(recipe.DEFAULT_D_MAX,)) -> dict | None:
+    path = TWIN_BUNDLE if tuple(d_maxes) == (recipe.DEFAULT_D_MAX,) else DMAX_BUNDLE
+    return json.loads(path.read_text()) if path.is_file() else None
 
 
 if __name__ == "__main__":
@@ -202,4 +216,4 @@ if __name__ == "__main__":
     if sys.argv[1:] != ["--write"]:
         raise SystemExit("usage: python -m isoexec.ops.mm.hetero_gemm.corpus --write   (on an sm90 device)")
     written = write_twin_bundle()
-    print(f"wrote {TWIN_BUNDLE} ({len(written['records'])} records, recipe digest {written['recipe']['recipe_digest']})")
+    print(f"wrote {TWIN_BUNDLE} and {DMAX_BUNDLE} ({len(written['records'])} records, recipe digest {written['recipe']['recipe_digest']})")

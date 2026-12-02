@@ -196,7 +196,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                                 out_dtype=torch.bfloat16)
         return unfused(x, r, g, EPS)
 
-    cplan = ReductionPlan(num_leaves=8, leaf_dtype=None)           # the class: FP32 nodes, d_max = 8
+    cplan = ReductionPlan(num_leaves=args.leaves, leaf_dtype=None)  # the class: FP32 nodes, declared d_max
     nplan = ReductionPlan(num_leaves=8, leaf_dtype=torch.bfloat16)  # the sm90 family's default plan
 
     # 1. bits: the fused class site == the unfused class site == TP 1 followed by the class add+norm
@@ -272,7 +272,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
             if rank == 0:
                 def launches(c):  # one GEMM launch (the rank's leaves / node) + collective + standalone norm
                     return 1 + c["collective"] + c["standalone_norm"]
-                print(f"SITE world={world} {sname:6s} M={M:4d}: launches sm90 {launches(row['sm90']):.0f} "
+                print(f"SITE world={world} d_max={args.leaves} {sname:6s} M={M:4d}: launches sm90 {launches(row['sm90']):.0f} "
                       f"class {launches(row['class']):.0f} class-unfused {launches(row['class_unfused']):.0f} | "
                       f"us sm90 {min(row['sm90_us']):7.1f} class {min(row['class_us']):7.1f} "
                       f"class-unfused {min(row['class_unfused_us']):7.1f} | fused_norm/site sm90 "
@@ -302,6 +302,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", action="store_true")
     ap.add_argument("--world", type=int, default=2)
+    ap.add_argument("--leaves", type=int, default=8, help="the class's declared d_max (27B recipe: 4)")
     args = ap.parse_args()
     os.environ.setdefault("ISOEXEC_OP_CLASS_INCOMPLETE", "0")
     os.environ.setdefault("ISOEXEC_PIK_OWNER_AR", "1")

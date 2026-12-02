@@ -243,6 +243,8 @@ def launch_plans(side: Side) -> dict:
                 ref = side.reference(a, w, dt, segments=S)
                 tag = f"plan[M={M},N={N},K={K},S={S},{'f32' if f32 else 'bf16'}]"
                 t.eq(side.gemm(a, w, dt, segments=S), ref, f"{tag}:pick={plans.pick(M, N, K, S, f32)}")
+                if N % (4 if f32 else 8):
+                    continue  # an unaligned N is served by Side.gemm's padded path (pick is None), checked above
                 for plan in plans.candidates(M, N, K, S, f32, ext)[1:]:
                     out = torch.zeros((M, N), dtype=dt, device=a.device)
                     if plans.run(side, plan, a, w, out, S):
@@ -269,11 +271,14 @@ def launch_plans(side: Side) -> dict:
 # ----------------------------------------------------------------------------- IsoExec scenarios (27B shapes)
 
 
-def scenarios(side: Side, *, only=None) -> dict:
+def scenarios(side: Side, *, only=None, d_maxes=(recipe.DEFAULT_D_MAX,)) -> dict:
     """27B shapes under the class's rule: fast == reference, every TP degree's root == the one-device root, and
-    (when the Hopper-written bundle is present) every hash == the bundle's."""
-    t = _Tally("27B scenarios (gemm)")
-    got = corpus.run_scenarios(side, only=only)
+    (when the Hopper-written bundle is present) every hash == the bundle's. ``d_maxes``: the declared d_max
+    values of the row-parallel schedule (default: the default declaration, the first bundle;
+    ``corpus.OTHER_D_MAXES``: the policy's configuration for every other declaration, the second bundle)."""
+    d_maxes = tuple(d_maxes)
+    t = _Tally(f"27B scenarios (gemm, d_max {list(d_maxes)})")
+    got = corpus.run_scenarios(side, only=only, d_maxes=d_maxes)
     for cid, rec in got.items():
         if rec["kind"] == "row":
             for tp in corpus.tp_degrees(rec.get("d_max", recipe.DEFAULT_D_MAX)):
@@ -284,14 +289,14 @@ def scenarios(side: Side, *, only=None) -> dict:
             continue
         a_full, w = corpus.scenario_operands(N, K, max(ms))
         for M in ms:
-            S = recipe.column_segments(K) if kind == "column" else recipe.row_segments(K)
-            t.eq(side.reference(a_full[:M], w, torch.bfloat16, segments=S), got[f"{sid}_m{M}"]["out_bf16"],
-                 f"{sid}_m{M}:reference")
-            for d_max in (corpus.D_MAXES if kind == "row" else ()):
-                if d_max != recipe.DEFAULT_D_MAX:  # the other declared d_max configurations of the policy
-                    t.eq(side.reference(a_full[:M], w, torch.bfloat16, segments=recipe.row_segments(K, d_max)),
-                         got[f"{sid}_d{d_max}_m{M}"]["out_bf16"], f"{sid}_d{d_max}_m{M}:reference")
-    bundle = corpus.twin_bundle()
+            for d_max in (d_maxes if kind == "row" else (recipe.DEFAULT_D_MAX,)):
+                default = d_max == recipe.DEFAULT_D_MAX
+                cid = f"{sid}_m{M}" if default else f"{sid}_d{d_max}_m{M}"
+                if cid not in got:
+                    continue
+                S = recipe.column_segments(K) if kind == "column" else recipe.row_segments(K, d_max)
+                t.eq(side.reference(a_full[:M], w, torch.bfloat16, segments=S), got[cid]["out_bf16"], f"{cid}:reference")
+    bundle = corpus.twin_bundle(d_maxes)
     compared = 0
     if bundle is not None:
         if bundle["recipe"] != recipe.record():

@@ -8,9 +8,10 @@
 "recipe": {
 "impl_id": "hetero_gemm_segtree_v1",
 "recipe": "hetero_gemm_segtree_v1",
-"recipe_digest": "b99946219d7bf16411c19a0b",
-"row_leaves": 8,
-"segment_policy": "isoexec_k_only_v1",
+"recipe_digest": "b146c86d2b940aaad7f1a46f",
+"schedule_digest": "85b4caa877fa283ccf9c6c36",
+"schedule_policy_version": "7.4",
+"segment_policy": "schedule_policy_7.4_rule3",
 "version": 1
 },
 "records": {

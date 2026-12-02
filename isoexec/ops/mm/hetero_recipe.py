@@ -20,9 +20,13 @@ sides (``schedule``). What follows from it, and how it relates to what upstream 
                                                                             (exactly ``hetero_gemm_chain_v1``)
         K sharded (row-parallel weight), declared largest TP degree d_max: S = d_max over the GLOBAL K, each
                                                                             shard one segment of K / d_max
-    ``d_max`` is the deployment's declaration (``ISOEXEC_PIK_LEAVES`` / ``Placement.leaves``, 8 unless a
-    deployment says otherwise), never the TP degree a process happens to run at: every degree d | d_max
-    evaluates the same tree.
+    ``d_max`` is the DEPLOYMENT's declaration: the largest world size of K among its processes (engine and
+    trainer), stated as ``ISOEXEC_PIK_LEAVES`` (``Placement.leaves``) on BOTH sides -- a FUNCTION flag the two
+    runtimes must agree on; two different declarations are two different trees. It is never the TP degree a
+    process happens to run at: every degree d | d_max evaluates the same tree. The 27B recipe (engine TP 2,
+    trainer TP 4) declares 4: four shards of one segment each (K = 6144: 1536 per segment, K = 17408: 4352);
+    the 35B recipe declares 8. An undeclared deployment gets pik's library default (``DEFAULT_D_MAX`` = 8),
+    which is the library's leaf count, not a policy input: declare the recipe's own degree.
   * Upstream's published S(K, N) (policy 1, digest ``UPSTREAM_TABLE_DIGEST``) is a table that reads N. It is not
     the policy's output and this class does not run it: in IsoExec the N a kernel sees depends on projection
     packing and on the column TP degree, which differ between the engine and the trainer, so the same weight
