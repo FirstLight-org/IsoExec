@@ -22,6 +22,21 @@ __device__ __forceinline__ uint16_t sh_global(const char *rec, int k, int v) {
 }
 
 // a[0..3] of tile (ktile, ntile) from its four SH values (sh[e]) and the SL / SC planes of `rec`.
+// s_join_tile without its trailing compiler barrier: a caller that keeps several tiles' loads in flight places the
+// barrier itself. The same loads and the same join.
+__device__ __forceinline__ void s_join_tile_nb(float (&a)[4], const uint16_t (&sh)[4], const char *rec, int ktile,
+                                               int ntile, int lane) {
+  const int g = lane >> 2, t = lane & 3;
+  uint32_t c[4];
+  cpr_planes::carry_frag(rec + Rec::SC, ktile, ntile, lane, c);
+  #pragma unroll
+  for (int eh = 0; eh < 2; ++eh) {
+    const int k = 16 * ktile + g + 8 * eh, v = 8 * ntile + 2 * t;
+    const uint32_t lo = *reinterpret_cast<const uint32_t *>(rec + Rec::SL + (int64_t(k) * D + v) * 2);
+    a[2 * eh] = __uint_as_float(((uint32_t(sh[2 * eh]) - c[2 * eh]) << 16) | (lo & 0xffffu));
+    a[2 * eh + 1] = __uint_as_float(((uint32_t(sh[2 * eh + 1]) - c[2 * eh + 1]) << 16) | (lo >> 16));
+  }
+}
 __device__ __forceinline__ void s_join_tile(float (&a)[4], const uint16_t (&sh)[4], const char *rec, int ktile, int ntile,
                                             int lane) {
   const int g = lane >> 2, t = lane & 3;

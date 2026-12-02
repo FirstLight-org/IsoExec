@@ -441,6 +441,51 @@ SHAPES
 
 At H16/B128 the CTA-local path spends more time in its recurrent kernel than the two released kernels together. These measurements keep the two-pass implementation as the default. B79 with history seed 8191 and B167 with history seed 9301 were reserved as holdouts before timing.
 
+### Decode row and state kernels at production batch: early loads, L2 prefetch, two-round-trip closes
+
+At 128 requests the decode step is limited by chains of dependent global reads, not by bandwidth. A globaltimer
+trace of a decode CTA at H8/B128 spent most of its time on such chains. It first waited for the position, then for
+the token row and its convolution window, then for the record rows that the position selects. A per-CTA trace of
+the row kernel shows the chunk-closing heads finishing last. Their CTAs took 16 to 18 µs against a median of 8 to
+11 µs, because of the closing transpose and the heavier b = 3 triangular work. The changes below hide or shorten
+these chains. None of them changes a value, a chain, a cast or a record byte.
+
+* The row kernel loads everything that does not depend on the position before it waits for the position: the token
+  row, the convolution window, and the gate and beta inputs. The record rows selected by the position are issued as
+  soon as it arrives, and the convolution and gate arithmetic runs while they are in flight.
+* Once the row's own first copies have landed, the row prefetches into L2 (no shared memory) the record rows that
+  the step reads later: the state pass's d and v rows below j and the kg rows of the w chain. At a chunk close it
+  also prefetches the k^ and G rows of the closing transpose and the low and carry planes of the fold. Prefetching
+  the 32 KB S^ rail too cost 3.4 µs of row time at H16/B128 (2,048 heads), so S^ is not prefetched.
+* In the closing transpose, each thread loads G_63's words once and keeps four rows' k^ and G loads in flight. That
+  takes two dependent round trips instead of four.
+* The state pass's closing fold issues the joins of one k-tile's four column tiles together instead of one tile at a
+  time, so each slice needs two round trips instead of eight. The kernel stays at 80 registers with no spills.
+* The one-leaf O projection (TP8) returns the FP32 leaf of the batched GEMM directly. A one-leaf tree's root is its
+  leaf, so `leaf_tree` was only a copy launch.
+
+| Rank-local KDA layer, decode, CUDA graph, 9 rounds | 68c691c1, IsoExec / stock µs | This change, IsoExec / stock µs |
+| --- | ---: | ---: |
+| TP8 H8, B128 | 72.9 / 53.5 (1.36×) | 68.9 / 53.0 (1.30×) |
+| TP8 H8, B32 | 46.0 / 29.8 (1.55×) | 42.2 / 31.7 (1.33×) |
+| TP4 H16, B128 | 98.3 / 84.5 (1.16×) | 97.0 / 84.3 (1.15×) |
+| TP4 H16, B32 | 59.0 / 42.6 (1.39×) | 57.6 / 42.4 (1.36×) |
+
+Each row was measured on one quiet B200 (card 3 for H16/B128, cards 4 and 5 otherwise) with the stock benchmark's
+mixed chunk residues. At H8/B128 the row kernel fell from 25.4 to 22.7 µs and the state pass from 22.1 to 21.0 µs.
+Outputs and every record and window byte match bdd0ee1f's CUDA in the source oracle (smoke, tp4, tp8, rolling79),
+and the KDA GPU tests pass.
+
+Two further designs were measured and not adopted. Both were bitwise identical to this one.
+
+* A one-launch step ran the row, the four state slices and the gated norm of a (sequence, head) in one CTA. A
+  closing head's FP32 fold then made its CTA a 50 to 65 µs straggler, because the split state pass spreads that fold
+  over four CTAs. Even without the fold, the longer per-CTA chain at five CTAs per SM lost to the split pass at B128
+  and only tied it at B32. The CTA-local experiment above reached the same result.
+* A seven-CTA row layout (28.4 KB, 72 registers) ran all 1,024 H8/B128 rows in one wave instead of two. Its row
+  kernel took 24.5 µs against 26.1 µs. The closing heads still decide when the kernel ends, so the gain did not
+  justify a second layout.
+
 ### Recurrent decode hardware counters
 
 The paired CUPTI measurements above place the released row and state kernels 22.36 µs above the stock fused recurrent kernel at H16/B79 and 30.40 µs above it at H8/B167. At H16/B79 the four projections together were 0.76 µs faster than stock. A separate Nsight Compute run isolated one decode step after the same 79 initial histories (seed 8191, lengths 4–191) on the same B200. The table reports physical counters for the released two-pass recurrence and vLLM's Triton recurrence. [Metric names, units, input lengths, exact commands and report hashes](glm53-flash-bf16-attention-native.jsonl)

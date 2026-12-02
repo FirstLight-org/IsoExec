@@ -91,6 +91,8 @@ def o_proj_leaves(y: torch.Tensor, w_o: torch.Tensor, leaves: int, root_fp32: bo
     a3 = y.contiguous().view(T, leaves, Kl).permute(1, 0, 2)          # [leaves, T, Kl], K-major
     b3 = w_o.view(N, leaves, Kl).permute(1, 2, 0)                    # [leaves, Kl, N], K-major
     parts = _gen().bmm(a3, b3, out_dtype=torch.float32)               # one FP32 chain per leaf
+    if leaves == 1 and root_fp32:
+        return parts.view(T, N)       # a one-leaf tree's FP32 root is its leaf (leaf_tree would copy it)
     out = torch.empty(T, N, dtype=torch.float32 if root_fp32 else torch.bfloat16, device=y.device)
     extension().leaf_tree(parts.contiguous(), out)
     return out
