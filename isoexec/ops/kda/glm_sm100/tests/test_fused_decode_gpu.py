@@ -109,3 +109,34 @@ def test_fused_decode_graph_replay_equals_eager():
             graph.replay()
             assert torch.equal(ref.view(torch.uint8), out.view(torch.uint8)), step
     assert torch.equal(pools[0].rec.data, pools[1].rec.data)
+
+
+@pytest.mark.parametrize("layout", ("channel-major", "tap-major", "extra-window", "singleton-taps"))
+def test_convolution_row_dispatch_preserves_both_cache_buffers(layout):
+    _gpu()
+    from unittest.mock import patch
+    from isoexec.ops.gdn.conv_sm100 import ops as conv
+
+    H, capacity = 1, 6
+    D = 3 * H * 128
+    base = _shard(H, 135, 8)
+    if layout == "singleton-taps":
+        base.conv_w = base.conv_w.unsqueeze(1)
+    candidate = _fused(base)
+    slots = torch.tensor([3, 1, 0, -1], dtype=torch.int32, device="cuda")
+    batch = E.EngineBatch(None, slots, None, True, 0)
+    line_count = capacity + (layout == "extra-window")
+    dims = (line_count, 3, D) if layout == "tap-major" else (line_count, D, 3)
+    initial = torch.randn(dims, device="cuda", dtype=torch.bfloat16)
+    if layout == "tap-major":
+        initial = initial.transpose(1, 2)
+    pools = [E.KdaStatePool(capacity, H, conv=initial.clone(), device="cuda") for _ in range(2)]
+    x = torch.randn(len(slots), HIDDEN, device="cuda", dtype=torch.bfloat16)
+    with torch.inference_mode():
+        ref = E.forward(base, x, batch, pools[0])
+        with patch.object(conv, "update", wraps=conv.update) as separate:
+            answer = E.forward(candidate, x, batch, pools[1])
+        assert separate.call_count == (0 if layout == "channel-major" else 1)
+    assert torch.equal(answer.view(torch.uint8), ref.view(torch.uint8))
+    assert torch.equal(pools[0].rec.data, pools[1].rec.data)
+    assert torch.equal(pools[0].conv.contiguous().view(torch.uint8), pools[1].conv.contiguous().view(torch.uint8))
