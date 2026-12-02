@@ -33,10 +33,14 @@ def frozen_kda_extension(tree):
     for f in sorted(src.iterdir()):
         if f.is_file():
             digest.update(f.name.encode() + b"\0" + f.read_bytes())
+    shared = tree / "isoexec/ops/gdn/conv_sm100/csrc"
+    headers = (shared,) if "../../../gdn/conv_sm100/csrc" in (src / "decode_rec.cu").read_text() else ()
+    for header_dir in headers:
+        digest.update((header_dir / "common.cuh").read_bytes())
     digest = digest.hexdigest()
     # Distinct module name allows both literal CUDA sources to remain loaded while capturing graphs.
     mod = build_sm100_extension("kda_control_" + digest[:12], str(src.parent / "_extension.py"), SOURCES,
-                                include_csrc=True, extra_cuda_flags=(*DIAGNOSTIC_FLAGS, *schedule.cuda_defines(schedule.CHUNK)))
+                                include_csrc=True, extra_sources=headers, extra_cuda_flags=(*DIAGNOSTIC_FLAGS, *schedule.cuda_defines(schedule.CHUNK)))
     assert mod.rec_bytes() == ops.record_layout.REC_BYTES and mod.chunk_len() == ops.CHUNK_LENGTH
     return mod, dict(revision=revision, source_sha256=digest)
 

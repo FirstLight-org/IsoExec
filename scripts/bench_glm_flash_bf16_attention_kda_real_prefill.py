@@ -7,6 +7,7 @@ from statistics import median
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -50,6 +51,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--control-tree", type=Path, required=True)
+    p.add_argument("--control-cuda", action="store_true", help="load and compare both actual KDA kernel libraries")
     p.add_argument("--prompts", type=Path, required=True)
     p.add_argument("--heads", type=int, choices=(8, 16, 32, 64), required=True)
     p.add_argument("--rows", type=int, required=True)
@@ -60,6 +62,11 @@ def main():
     if min(a.rows, a.rounds, a.profile_rounds) < 1:
         p.error("rows and rounds must be positive")
     frozen, identity = frozen_engine(a.control_tree)
+    libraries = {}
+    if a.control_cuda:
+        from bench_glm_flash_bf16_attention_kda_source import frozen_kda_extension
+        libraries["frozen"], identity["cuda"] = frozen_kda_extension(a.control_tree)
+        libraries["candidate"] = ops.extension()
     records = json.loads(a.prompts.read_bytes())["prompts"]
     first = prompt_window(records, a.rows)
     second = prompt_window(records[len(first[2]):], a.rows)
@@ -84,8 +91,15 @@ def main():
             with override_forward_context(ctx):
                 return native.forward(x, None)
 
-        return dict(frozen=lambda: frozen.forward(shard, x, batch, pools["frozen"]),
-                    candidate=lambda: engine.forward(shard, x, batch, pools["candidate"]), native=stock), slots
+        def iso_module(name, provider):
+            def run():
+                if name in libraries:
+                    with patch.object(ops, "extension", return_value=libraries[name]):
+                        return provider.forward(shard, x, batch, pools[name])
+                return provider.forward(shard, x, batch, pools[name])
+            return run
+
+        return dict(frozen=iso_module("frozen", frozen), candidate=iso_module("candidate", engine), native=stock), slots
 
     checks = []
     for i in range(2):
