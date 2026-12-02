@@ -1765,11 +1765,12 @@ sm100_bf16_mega_moe_impl(void* y,
             ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
             if (epilogue_warp_idx == 0) {
                 wait_peers();
-                if (lane_idx == 0)
+                // (each incrementing lane fences itself: a release pattern is one thread's fence + write; the CTA
+                // barrier above orders every thread's stores before these fences)
+                if (lane_idx < kNumRanks) {
                     isoexec_replicated::fence_sys();
-                __syncwarp();
-                if (lane_idx < kNumRanks)
                     isoexec_replicated::red_add_relaxed_sys(sym_buffer.map(workspace.get_isoexec_producers_done_ptr(), lane_idx), uint64_t(1));
+                }
                 __syncwarp();
             }
         }
@@ -1946,11 +1947,12 @@ sm100_bf16_mega_moe_impl(void* y,
             ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
             if (epilogue_warp_idx == 0) {
                 wait_peers();
-                if (lane_idx == 0)
+                // (each incrementing lane fences itself: a release pattern is one thread's fence + write; the CTA
+                // barrier above orders every thread's stores before these fences)
+                if (lane_idx < kNumRanks) {
                     isoexec_replicated::fence_sys();
-                __syncwarp();
-                if (lane_idx < kNumRanks)
                     isoexec_replicated::red_add_relaxed_sys(sym_buffer.map(workspace.get_isoexec_combiners_done_ptr(), lane_idx), uint64_t(1));
+                }
                 __syncwarp();
             }
 
