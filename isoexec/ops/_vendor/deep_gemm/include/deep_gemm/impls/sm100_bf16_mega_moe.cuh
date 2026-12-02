@@ -213,6 +213,8 @@ sm100_bf16_mega_moe_impl(void* y,
     // Replicated mode returns the BF16 roots as they are: the combine widens them before the FP32 weight multiply, so
     // the bits equal the FP32 transport's at half the bytes.
     constexpr bool kFp32Returns = kWeightAfterDown and kNumRanks > 1 and not kReplicated;
+    // Replicated broadcast buffer: a row's routed slots then the shared expert's (`[row][slot]`)
+    constexpr uint32_t kNumBcastSlots = kNumTopk + (kNumSharedExperts > 0 ? 1u : 0u);
 
     // Workspaces and Buffer
     const auto buffer = layout::MegaMoEBuffer(
@@ -1736,7 +1738,7 @@ sm100_bf16_mega_moe_impl(void* y,
                                     const uint32_t row = isoexec_replicated::home_begin(dst_rank_idx, replicated.num_rows, kNumRanks) +
                                                          dst_token_idx;
                                     const auto dst_ptr = math::advance_ptr<float4>(
-                                        buffer.isoexec_bcast_buffer.get_rank_buffer(dst_topk_idx).get_data_buffer(row).get_base_ptr(),
+                                        buffer.isoexec_bcast_buffer.get_data_buffer(row * kNumBcastSlots + dst_topk_idx).get_base_ptr(),
                                         n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) +
                                         (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
                                     #pragma unroll
@@ -1902,7 +1904,7 @@ sm100_bf16_mega_moe_impl(void* y,
                     } else if (lane_idx == kNumMaxContributions + 1) {
                         line = replicated.topk_weights + route_offset;
                     } else if (lane_idx < kNumMaxContributions) {
-                        line = (broadcast ? buffer.isoexec_bcast_buffer.get_rank_buffer(lane_idx).get_data_buffer(row) :
+                        line = (broadcast ? buffer.isoexec_bcast_buffer.get_data_buffer(row * kNumBcastSlots + lane_idx) :
                                             buffer.combine_token_buffer.get_rank_buffer(lane_idx).get_data_buffer(token_idx))
                                .template get_base_ptr<uint8_t>() + chunk_idx * kCombineChunkBytes;
                     } else if (lane_idx == 31) {
@@ -1960,7 +1962,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t c = 0; c < kNumMaxContributions; ++ c) {
                     if (c < num_contributions) {
-                        const auto src = (broadcast ? buffer.isoexec_bcast_buffer.get_rank_buffer(contribution_slot(c)).get_data_buffer(row) :
+                        const auto src = (broadcast ? buffer.isoexec_bcast_buffer.get_data_buffer(row * kNumBcastSlots + contribution_slot(c)) :
                                                       buffer.combine_token_buffer.get_rank_buffer(contribution_slot(c)).get_data_buffer(token_idx))
                                              .template get_base_ptr<uint8_t>() + chunk_idx * kCombineChunkBytes;
                         #pragma unroll

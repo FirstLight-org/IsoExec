@@ -450,7 +450,7 @@ struct MegaMoEBuffer {
            combine_token_buffer;
 
     // IsoExec replicated-input mode: the final rows pushed by their home ranks ([num_ranks * num_max_tokens_per_rank,
-    // hidden]), and the broadcast expert outputs of decode calls ([top-k + shared][kIsoexecBroadcastRows][hidden]).
+    // hidden]), and the broadcast expert outputs of decode calls ([kIsoexecBroadcastRows][top-k + shared][hidden]).
     Buffer isoexec_out_buffer, isoexec_bcast_buffer;
 
     CUTLASS_HOST_DEVICE
@@ -545,9 +545,12 @@ struct MegaMoEBuffer {
         const uint32_t num_replicated_rows = replicated ? num_ranks * num_max_tokens_per_rank : 0u;
         isoexec_out_buffer = Buffer(
             layout::Data(hidden * sizeof(nv_bfloat16)), 1, num_replicated_rows, combine_token_buffer.get_end_ptr());
+        // (row-major over the contributions: one row's top-k + shared outputs are adjacent, so the combine's reads of a
+        // row touch one translation instead of one per contribution)
         isoexec_bcast_buffer = Buffer(
-            layout::Data(hidden * sizeof(nv_bfloat16)), num_topk + (num_shared_experts > 0 ? 1u : 0u),
-            replicated ? kIsoexecBroadcastRows : 0u, isoexec_out_buffer.get_end_ptr());
+            layout::Data(hidden * sizeof(nv_bfloat16)), 1,
+            replicated ? kIsoexecBroadcastRows * (num_topk + (num_shared_experts > 0 ? 1u : 0u)) : 0u,
+            isoexec_out_buffer.get_end_ptr());
     }
 
     CUTLASS_HOST_DEVICE
