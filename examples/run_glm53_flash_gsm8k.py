@@ -104,7 +104,10 @@ def main():
                  "WANDB_ENTITY", "WANDB_RUN_GROUP", "WANDB_DIR", "WANDB_MODE",
                  "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL", "CUDA_DEVICE_MAX_CONNECTIONS",
                  "NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "FLA_TILELANG", "SKYRL_WORKER_NCCL_TIMEOUT_IN_S",
-                 "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VLLM_USE_V2_MODEL_RUNNER", "VLLM_USE_BREAKABLE_CUDAGRAPH"):
+                 "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VLLM_USE_V2_MODEL_RUNNER", "VLLM_USE_BREAKABLE_CUDAGRAPH",
+                 # The launcher's plugin selection must reach every engine worker (on a cluster the workers
+                 # inherit the environment of `ray start`, not the launcher's).
+                 "VLLM_PLUGINS"):
         if name in os.environ:
             worker_env[name] = os.environ[name]
     config = {

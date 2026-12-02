@@ -100,12 +100,14 @@ def publish(old, self, request, num_tokens, retention_interval):
 
 
 def loaded_model(old, worker, *args, **kwargs):
-    from isoexec.models.glm5_3_flash.serving_receipt import worker_identity
-
     result = old(worker, *args, **kwargs)
-    if not kwargs.get("load_dummy_weights") and "Glm5NextForConditionalGeneration" in (
-            (worker.vllm_config.additional_config or {}).get("isoexec", {}).get("raw_model_config", {}).get("architectures", [])
+    # Only an IsoExec-served model publishes its receipt: a stock (native) engine never imports isoexec.
+    isoexec = (worker.vllm_config.additional_config or {}).get("isoexec")
+    if not kwargs.get("load_dummy_weights") and isoexec and "Glm5NextForConditionalGeneration" in (
+            isoexec.get("raw_model_config", {}).get("architectures", [])
             or getattr(worker.vllm_config.model_config.hf_config, "architectures", []) or []):
+        from isoexec.models.glm5_3_flash.serving_receipt import worker_identity
+
         emit("loaded_model", **worker_identity(worker))
     return result
 

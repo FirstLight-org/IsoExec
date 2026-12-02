@@ -127,6 +127,8 @@ fi
 export PYTHONPATH="$root/examples/skyrl/glm53_flash_observer:$root${PYTHONPATH:+:$PYTHONPATH}"
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
 export SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log" GLM_VLLM_EVENTS="$run/events"
+# One JSON record per completed step (the tracker payload; SkyRL fix/glm53-four-node-step-metrics).
+export SKYRL_STEP_METRICS_JSONL="$run/step-metrics.jsonl"
 export SKYRL_WORKER_NCCL_TIMEOUT_IN_S=5400
 export SKYRL_PYTHONPATH_EXPORT=1 SKYRL_LD_LIBRARY_PATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export RAY_ADDRESS=${RAY_ADDRESS:-auto} RAY_DEDUP_LOGS=0
