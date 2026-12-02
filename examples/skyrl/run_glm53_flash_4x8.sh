@@ -52,6 +52,15 @@ if [[ $recipe != fp8-control ]]; then
   fi
 fi
 run="$RUN_ROOT/$mode"
+if [[ $mode == isoexec && $recipe != fp8-control ]]; then
+  # The BF16 trainer sums the router / shared-expert gradients over EP once per optimizer step; the trainer
+  # refuses to build in any other mode (ep_step_sum.require) and receipts the mode it resolved in $run/receipts.
+  if [[ ${ISOEXEC_EP_GRAD_SUM_PER_STEP:-1} == 0 ]]; then
+    echo "ISOEXEC_EP_GRAD_SUM_PER_STEP=0 is a debug knob; the BF16 4x8 comparison requires the per-step EP sum" >&2
+    exit 2
+  fi
+  export ISOEXEC_EP_GRAD_SUM_REQUIRE=per_step ISOEXEC_RUN_RECEIPTS="$run/receipts"
+fi
 tracking=()
 if ((wandb)); then
   credentials=${WANDB_ENV_FILE:-$HOME/.config/isoexec/wandb.env}
@@ -90,12 +99,26 @@ def digest(path):
     with path.open("rb") as f:
         return file_digest(f, "sha256").hexdigest()
 root = Path(sys.argv[10])
+declared = json.loads(deployment.read_bytes())
+if profile != "fp8-control":
+    # The trainer's prebuilt kernels cover the declaration's rows per launch (trainer_max_tokens). SkyRL's token
+    # budget counts real tokens; its THD packing then pads every packed sequence to a multiple of the trainer TP
+    # (packing_utils.get_packed_seq_align_size), and a microbatch packs at most this rank's share of the batch.
+    tp, dp, budget = declared["trainer"]["tp"], declared["trainer"]["dp"], int(sys.argv[9])
+    sequences = min(budget, -(-int(sys.argv[6]) * int(sys.argv[7]) // dp))
+    rows = budget + sequences * (tp - 1)
+    if declared.get("trainer_max_tokens", 8192) < rows:
+        raise SystemExit(f"{deployment.name}: trainer_max_tokens {declared.get('trainer_max_tokens')} < {rows} rows "
+                         f"(token budget {budget} + {sequences} packed sequences x {tp - 1} alignment rows)")
 settings = dict(seed=42, steps=5, max_prompt_length=512, train_batch_size=int(sys.argv[6]),
                 samples_per_prompt=int(sys.argv[7]), max_generate_length=int(sys.argv[8]),
                 max_tokens_per_microbatch=int(sys.argv[9]))
-manifest = dict(profile=profile, settings=settings, launcher_sha256=digest(root / "examples/skyrl/run_glm53_flash_4x8.sh"),
+import os
+ep_grad_sum = {name: os.environ.get(name) for name in
+               ("ISOEXEC_EP_GRAD_SUM_REQUIRE", "ISOEXEC_EP_GRAD_SUM_PER_STEP", "ISOEXEC_RUN_RECEIPTS")}
+manifest = dict(profile=profile, settings=settings, ep_grad_sum=ep_grad_sum, launcher_sha256=digest(root / "examples/skyrl/run_glm53_flash_4x8.sh"),
                 model_index_sha256=sha256(index).hexdigest(), model_config_sha256=digest(model / "config.json"),
-                deployment=json.loads(deployment.read_bytes()),
+                deployment=declared,
                 data_sha256={name: digest(data / name) for name in ("train.parquet", "validation.parquet")})
 (run / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PYCHK

@@ -42,6 +42,15 @@ def region_cuts_k(n, k, width, target_batch):
     return segments.supported(k, n) and segments.schedule(k, 1, segments.Region(width, target_batch)).G > 1
 
 
+def bf16_wire_return(layout, comm, roots):
+    """Return the owner's BF16 roots home (``ep_fixed_order.collect``) and widen them to FP32 there: the payload is
+    the BF16 tensor the expert program wrote, so the transport is lossless by construction (half the bytes of
+    widening before the exchange, the same FP32 values after it)."""
+    if roots.dtype != torch.bfloat16:
+        raise TypeError(f"the EP return carries the owner's BF16 roots, got {roots.dtype}")
+    return ep_fixed_order.collect(layout, comm, roots).float()
+
+
 class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     """Use the declared row reduction on both hosts. The expert GEMMs use the shared BF16 provider."""
 
@@ -159,12 +168,19 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         return super()._moe(x, w)
 
     def _owned_roots(self, rows, local_ids, w):
-        if not self.auto_training and self._grouped_for(rows, w):
-            from .grouped_bf16 import owner_roots
+        """FP32 widening of ``_owned_root_rows`` (exact)."""
+        return self._owned_root_rows(rows, local_ids, w).float()
 
-            return owner_roots(rows, local_ids, w, self.target_batch)
+    def _owned_root_rows(self, rows, local_ids, w):
+        """The owner's expert roots of its received rows, in receive order, as the BF16 tensor every path writes
+        (each element one rounding of its expert's FP32 down-projection root). The EP return carries this tensor
+        itself and the home widens it after receipt, so the wire is lossless by construction."""
+        if not self.auto_training and self._grouped_for(rows, w):
+            from .grouped_bf16 import owner_root_rows
+
+            return owner_root_rows(rows, local_ids, w, self.target_batch)
         if not rows.shape[0]:
-            return rows.float()
+            return rows
         if self.auto_training and self._grouped_for(rows, w):
             from isoexec.ops.moe.moe_sm100 import ops
             from .grouped_bf16 import scheduled_training_roots
@@ -175,7 +191,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             bounds = tuple(route.grouped.offsets.tolist())
             root = scheduled_training_roots(grouped, bounds, w, self.target_batch, route.grouped)
             if root is not None:
-                return torch.empty_like(rows).index_copy_(0, order, root).float()
+                return torch.empty_like(rows).index_copy_(0, order, root)
             blocks = [(e, end - start) for e, (start, end) in enumerate(zip(bounds, bounds[1:])) if end > start]
         else:
             ids, order = local_ids.reshape(-1).sort(stable=True)
@@ -189,7 +205,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             chunks.append(self.mlp(grouped[off:end], w.experts[local]))
             off = end
         # Each receive row occurs once. One placement also gives backward one gather over all roots.
-        return torch.empty_like(rows).index_copy_(0, order, torch.cat(chunks)).float()
+        return torch.empty_like(rows).index_copy_(0, order, torch.cat(chunks))
 
     def _exchange(self, home, w, ep):
         if w.ids != ep.local:
@@ -202,8 +218,8 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         owners, local_ids = ep.emap.tables(ep.rank, home.device)
         layout = ep_fixed_order._plan_routes(ids, owners, ep.comm)
         rows, lids = ep_fixed_order.dispatch_all(layout, ep.comm, home, local_ids[ids.flatten().long()])
-        roots = self._owned_roots(rows, lids, w)
-        slots = ep_fixed_order.collect(layout, ep.comm, roots).reshape(home.shape[0], w.top_k, home.shape[1])
+        roots = self._owned_root_rows(rows, lids, w)
+        slots = bf16_wire_return(layout, ep.comm, roots).reshape(home.shape[0], w.top_k, home.shape[1])
         if not home.shape[0]:
             return home
         if not torch.is_grad_enabled() and self._grouped_for(home, w):
