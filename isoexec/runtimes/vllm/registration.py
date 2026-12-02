@@ -325,6 +325,10 @@ def register_plugin() -> None:
     patch_vllm_cumem_sleep()
     # IsoExec models own their kernels: vLLM's SM100 CuTe-DSL router warmup has nothing to build.
     patch_vllm_kernel_warmup()
+    # The engine core's Mamba prefill split plans with the Mamba block, so prompt checkpoints are published.
+    from isoexec.runtimes.vllm.vllm_patches import patch_vllm_mamba_split_block_size
+
+    patch_vllm_mamba_split_block_size()
     # Prefix-cache copy-on-write copies each block in place instead of gathering every source block first.
     from isoexec.runtimes.vllm.kv_block_copies import install as install_kv_block_copies
 
