@@ -29,8 +29,8 @@
 //   POS int32                 tokens consumed (16 bytes)
 // Rows at or past pos mod 64 may hold anything and are never read as data. A fresh slot is all zeros.
 // Prefill (intra.cu / state.cu) RECOMPUTES the open rows from k^, v, G, beta and S_c -- the recipe is
-// row-separable, so those rows get the bits they had -- and writes the record through a carry buffer
-// (phase 1 never writes a record byte: another chunk of the same call may still be reading it). Decode
+// row-separable, so those rows get the bits they had. A destination with one writer and no input reader
+// receives those rows directly; overlapping slots use the carry buffer until the state pass. Decode
 // (decode_rec.cu) evaluates row pos mod 64 incrementally from all sections.
 #pragma once
 #include <stdint.h>

@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   const int live_rows = REC ? (r + 15) & ~15 : 64;
   const int seq = p.plan.chunk_seq[chunk];
   const bool records = REC;
-  // the open chunk's rows [0, lo) come from the input record; the last chunk's open rows go to the carry
+  // A continuation reads [0, lo) from the input record. The last partial chunk publishes the open rows.
   const char *rin = (records && lo > 0) ? p.plan.rec.rec(p.plan.slot_in[seq], h) : nullptr;
   const bool is_last = chunk == p.plan.seq_chunk0[seq + 1] - 1;
   char *cr = (records && is_last && r < CL) ? p.carry + (int64_t(seq) * p.H + h) * Carry::BYTES : nullptr;
