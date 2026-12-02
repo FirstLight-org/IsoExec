@@ -1,0 +1,877 @@
+{
+ "replay": {
+  "script": "scripts/simulate_glm_flash_bf16_cache_wave.py",
+  "lengths": "measured native BF16 TP4 GSM8K waves (gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl), prompts public-gsm8k-tokens.json rows 0:32 and 32:64, 4 samples",
+  "capacity_prompt_tokens": 86,
+  "runs": {
+   "l4-tp1-12g-fixed1024": {
+    "storage": "mamba_align",
+    "tp": 1,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 1045,
+    "bytes_per_block": 12320768,
+    "group_block_tokens": [
+     64,
+     12032
+    ],
+    "kda_page_bytes": 12320768,
+    "kda_block_tokens": 12032,
+    "kda_content_bytes": 12272640,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "fixed 1024",
+     "requests": 128,
+     "steps": 1862,
+     "max_running": 128,
+     "mean_running": 70.40225563909775,
+     "preemptions": 77,
+     "generated": 131072
+    },
+    "resident_requests": {
+     "86": 245,
+     "400": 112,
+     "1104": 51
+    }
+   },
+   "l4-tp1-12g-r1lengths": {
+    "storage": "mamba_align",
+    "tp": 1,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 1045,
+    "bytes_per_block": 12320768,
+    "group_block_tokens": [
+     64,
+     12032
+    ],
+    "kda_page_bytes": 12320768,
+    "kda_block_tokens": 12032,
+    "kda_content_bytes": 12272640,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "r1-native-12g-225805/rounds.jsonl",
+     "requests": 128,
+     "steps": 1861,
+     "max_running": 128,
+     "mean_running": 70.18269747447609,
+     "preemptions": 77,
+     "generated": 130593
+    },
+    "resident_requests": {
+     "1100": 51
+    }
+   },
+   "tp4-native-ki-sp2-w0": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 177168,
+    "sparse_pages_per_block": 2,
+    "physical_blocks": 4468,
+    "bytes_per_block": 2883584,
+    "group_block_tokens": [
+     128,
+     2816
+    ],
+    "kda_page_bytes": 2883584,
+    "kda_block_tokens": 2816,
+    "kda_content_bytes": 2871552,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 127,
+     "mean_running": 28.834430856067733,
+     "preemptions": 3,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 127,
+     "200": 124,
+     "300": 120,
+     "400": 117,
+     "600": 114
+    }
+   },
+   "tp4-native-ki-sp2-w1": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 177168,
+    "sparse_pages_per_block": 2,
+    "physical_blocks": 4468,
+    "bytes_per_block": 2883584,
+    "group_block_tokens": [
+     128,
+     2816
+    ],
+    "kda_page_bytes": 2883584,
+    "kda_block_tokens": 2816,
+    "kda_content_bytes": 2871552,
+    "wave": {
+     "rows": "32:64",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1031,
+     "max_running": 125,
+     "mean_running": 31.39670223084384,
+     "preemptions": 2,
+     "generated": 32370
+    },
+    "resident_requests": {
+     "86": 127,
+     "200": 124,
+     "300": 120,
+     "400": 117,
+     "600": 114
+    }
+   },
+   "tp4-native-ki-w0": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 177168,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 4468,
+    "bytes_per_block": 2883584,
+    "group_block_tokens": [
+     64,
+     2816
+    ],
+    "kda_page_bytes": 2883584,
+    "kda_block_tokens": 2816,
+    "kda_content_bytes": 2871552,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 125,
+     "mean_running": 28.835371589840076,
+     "preemptions": 5,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 126,
+     "200": 119,
+     "300": 116,
+     "400": 110,
+     "600": 103
+    }
+   },
+   "tp4-native-ki-w1": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 177168,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 4468,
+    "bytes_per_block": 2883584,
+    "group_block_tokens": [
+     64,
+     2816
+    ],
+    "kda_page_bytes": 2883584,
+    "kda_block_tokens": 2816,
+    "kda_content_bytes": 2871552,
+    "wave": {
+     "rows": "32:64",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1031,
+     "max_running": 124,
+     "mean_running": 31.39670223084384,
+     "preemptions": 6,
+     "generated": 32370
+    },
+    "resident_requests": {
+     "86": 126,
+     "200": 119,
+     "300": 116,
+     "400": 110,
+     "600": 103
+    }
+   },
+   "tp4-native-kikg-sp2-w0": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 161040,
+    "sparse_pages_per_block": 2,
+    "physical_blocks": 4915,
+    "bytes_per_block": 2621440,
+    "group_block_tokens": [
+     128,
+     2560
+    ],
+    "kda_page_bytes": 2621440,
+    "kda_block_tokens": 2560,
+    "kda_content_bytes": 2613504,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 128,
+     "mean_running": 28.834430856067733,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 140,
+     "200": 136,
+     "300": 132,
+     "400": 129,
+     "600": 126
+    }
+   },
+   "tp4-native-kikg-sp2-w1": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 161040,
+    "sparse_pages_per_block": 2,
+    "physical_blocks": 4915,
+    "bytes_per_block": 2621440,
+    "group_block_tokens": [
+     128,
+     2560
+    ],
+    "kda_page_bytes": 2621440,
+    "kda_block_tokens": 2560,
+    "kda_content_bytes": 2613504,
+    "wave": {
+     "rows": "32:64",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1031,
+     "max_running": 128,
+     "mean_running": 31.39670223084384,
+     "preemptions": 0,
+     "generated": 32370
+    },
+    "resident_requests": {
+     "86": 140,
+     "200": 136,
+     "300": 132,
+     "400": 129,
+     "600": 126
+    }
+   },
+   "tp4-native-kikg-w0": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 161040,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 4915,
+    "bytes_per_block": 2621440,
+    "group_block_tokens": [
+     64,
+     2560
+    ],
+    "kda_page_bytes": 2621440,
+    "kda_block_tokens": 2560,
+    "kda_content_bytes": 2613504,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 128,
+     "mean_running": 28.834430856067733,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 139,
+     "200": 131,
+     "300": 128,
+     "400": 122,
+     "600": 113
+    }
+   },
+   "tp4-native-kikg-w1": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": 161040,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 4915,
+    "bytes_per_block": 2621440,
+    "group_block_tokens": [
+     64,
+     2560
+    ],
+    "kda_page_bytes": 2621440,
+    "kda_block_tokens": 2560,
+    "kda_content_bytes": 2613504,
+    "wave": {
+     "rows": "32:64",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1031,
+     "max_running": 128,
+     "mean_running": 31.39670223084384,
+     "preemptions": 0,
+     "generated": 32370
+    },
+    "resident_requests": {
+     "86": 139,
+     "200": 131,
+     "300": 128,
+     "400": 122,
+     "600": 113
+    }
+   },
+   "tp4-native-sp2-w0": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 2,
+    "physical_blocks": 4096,
+    "bytes_per_block": 3145728,
+    "group_block_tokens": [
+     128,
+     3072
+    ],
+    "kda_page_bytes": 3145728,
+    "kda_block_tokens": 3072,
+    "kda_content_bytes": 3068160,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 115,
+     "mean_running": 28.834430856067733,
+     "preemptions": 3,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 117,
+     "200": 113,
+     "300": 110,
+     "400": 107,
+     "600": 105
+    }
+   },
+   "tp4-native-sp2-w1": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 2,
+    "physical_blocks": 4096,
+    "bytes_per_block": 3145728,
+    "group_block_tokens": [
+     128,
+     3072
+    ],
+    "kda_page_bytes": 3145728,
+    "kda_block_tokens": 3072,
+    "kda_content_bytes": 3068160,
+    "wave": {
+     "rows": "32:64",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1031,
+     "max_running": 115,
+     "mean_running": 31.39670223084384,
+     "preemptions": 3,
+     "generated": 32370
+    },
+    "resident_requests": {
+     "86": 117,
+     "200": 113,
+     "300": 110,
+     "400": 107,
+     "600": 105
+    }
+   },
+   "tp4-native-w0": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 4096,
+    "bytes_per_block": 3145728,
+    "group_block_tokens": [
+     64,
+     3072
+    ],
+    "kda_page_bytes": 3145728,
+    "kda_block_tokens": 3072,
+    "kda_content_bytes": 3068160,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 114,
+     "mean_running": 28.834430856067733,
+     "preemptions": 7,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 116,
+     "200": 109,
+     "300": 107,
+     "400": 101,
+     "600": 94
+    }
+   },
+   "tp4-native-w1": {
+    "storage": "mamba_align",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 4096,
+    "bytes_per_block": 3145728,
+    "group_block_tokens": [
+     64,
+     3072
+    ],
+    "kda_page_bytes": 3145728,
+    "kda_block_tokens": 3072,
+    "kda_content_bytes": 3068160,
+    "wave": {
+     "rows": "32:64",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1031,
+     "max_running": 114,
+     "mean_running": 31.39670223084384,
+     "preemptions": 6,
+     "generated": 32370
+    },
+    "resident_requests": {
+     "86": 116,
+     "200": 109,
+     "300": 107,
+     "400": 101,
+     "600": 94
+    }
+   },
+   "tp4-token_paged-w0": {
+    "storage": "token_paged",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 122,
+    "bytes_per_block": null,
+    "group_block_tokens": [
+     64
+    ],
+    "kda_page_bytes": 3068160,
+    "kda_block_tokens": 64,
+    "kda_content_bytes": 3068160,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1369,
+     "max_running": 99,
+     "mean_running": 22.389335281227172,
+     "preemptions": 186,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 96,
+     "200": 37,
+     "300": 28,
+     "400": 19,
+     "600": 13
+    }
+   },
+   "tp4-token_paged-w1": {
+    "storage": "token_paged",
+    "tp": 4,
+    "budget_bytes": 12884901888,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 122,
+    "bytes_per_block": null,
+    "group_block_tokens": [
+     64
+    ],
+    "kda_page_bytes": 3068160,
+    "kda_block_tokens": 64,
+    "kda_content_bytes": 3068160,
+    "wave": {
+     "rows": "32:64",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1275,
+     "max_running": 94,
+     "mean_running": 25.38901960784314,
+     "preemptions": 194,
+     "generated": 32370
+    },
+    "resident_requests": {
+     "86": 96,
+     "200": 37,
+     "300": 28,
+     "400": 19,
+     "600": 13
+    }
+   },
+   "tp8-mamba_align-20g": {
+    "storage": "mamba_align",
+    "tp": 8,
+    "budget_bytes": 21474836480,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 13653,
+    "bytes_per_block": 1572864,
+    "group_block_tokens": [
+     64,
+     1536
+    ],
+    "kda_page_bytes": 1572864,
+    "kda_block_tokens": 1536,
+    "kda_content_bytes": 1534080,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 128,
+     "mean_running": 28.834430856067733,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 387,
+     "400": 339,
+     "1104": 266
+    }
+   },
+   "tp8-mamba_align-40g": {
+    "storage": "mamba_align",
+    "tp": 8,
+    "budget_bytes": 42949672960,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 27306,
+    "bytes_per_block": 1572864,
+    "group_block_tokens": [
+     64,
+     1536
+    ],
+    "kda_page_bytes": 1572864,
+    "kda_block_tokens": 1536,
+    "kda_content_bytes": 1534080,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 128,
+     "mean_running": 28.834430856067733,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 774,
+     "400": 678,
+     "1104": 532
+    }
+   },
+   "tp8-mamba_align-64g": {
+    "storage": "mamba_align",
+    "tp": 8,
+    "budget_bytes": 68719476736,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 43690,
+    "bytes_per_block": 1572864,
+    "group_block_tokens": [
+     64,
+     1536
+    ],
+    "kda_page_bytes": 1572864,
+    "kda_block_tokens": 1536,
+    "kda_content_bytes": 1534080,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1063,
+     "max_running": 128,
+     "mean_running": 28.834430856067733,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 1239,
+     "400": 1085,
+     "1104": 852
+    }
+   },
+   "tp8-token_paged-20g": {
+    "storage": "token_paged",
+    "tp": 8,
+    "budget_bytes": 21474836480,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 403,
+    "bytes_per_block": null,
+    "group_block_tokens": [
+     64
+    ],
+    "kda_page_bytes": 1534080,
+    "kda_block_tokens": 64,
+    "kda_content_bytes": 1534080,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1025,
+     "max_running": 128,
+     "mean_running": 29.90439024390244,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 321,
+     "400": 64,
+     "1104": 23
+    }
+   },
+   "tp8-token_paged-40g": {
+    "storage": "token_paged",
+    "tp": 8,
+    "budget_bytes": 42949672960,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 806,
+    "bytes_per_block": null,
+    "group_block_tokens": [
+     64
+    ],
+    "kda_page_bytes": 1534080,
+    "kda_block_tokens": 64,
+    "kda_content_bytes": 1534080,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1025,
+     "max_running": 128,
+     "mean_running": 29.90439024390244,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 644,
+     "400": 128,
+     "1104": 46
+    }
+   },
+   "tp8-token_paged-64g": {
+    "storage": "token_paged",
+    "tp": 8,
+    "budget_bytes": 68719476736,
+    "record_bytes_per_head": null,
+    "sparse_pages_per_block": 1,
+    "physical_blocks": 1289,
+    "bytes_per_block": null,
+    "group_block_tokens": [
+     64
+    ],
+    "kda_page_bytes": 1534080,
+    "kda_block_tokens": 64,
+    "kda_content_bytes": 1534080,
+    "wave": {
+     "rows": "0:32",
+     "lengths_source": "/raid/user_data/akj2/glm53-attn/bench/rollout-fp8-tp4-20261201/gsm8k-native-bf16-20261201T124447612490/production-rounds.jsonl",
+     "requests": 128,
+     "steps": 1025,
+     "max_running": 128,
+     "mean_running": 29.90439024390244,
+     "preemptions": 0,
+     "generated": 30651
+    },
+    "resident_requests": {
+     "86": 1030,
+     "400": 206,
+     "1104": 74
+    }
+   }
+  }
+ },
+ "four_layer_serving": {
+  "native_default": {
+   "run": "r1-native-12g-225805",
+   "isoexec_commit": "dcf5a6fabe2fe9d058742e8ee84ce8d3d16e7ad0",
+   "skyrl_commit": "b14c403fe50059670cd663e62e35ee955f432693",
+   "cache_bytes": 12884901888,
+   "mamba_cache_mode": "align",
+   "kda_state_layout": {
+    "shapes": [
+     [
+      3,
+      24576
+     ],
+     [
+      64,
+      189456
+     ]
+    ],
+    "dtypes": [
+     "bfloat16",
+     "uint8"
+    ],
+    "hash_block_size": 64,
+    "checkpoint_owner": "vllm"
+   },
+   "load_token_limit": 1024,
+   "wave": {
+    "requests": 128,
+    "source_prompts": 32,
+    "samples_per_prompt": 4,
+    "max_output_tokens": 1024,
+    "seconds": 32.255935729,
+    "generated": 130593,
+    "output_tok_s": 4048.650180146197,
+    "scheduler_steps": 1841,
+    "peak_running_requests": 128,
+    "peak_scheduled_requests": 128,
+    "peak_decode_requests": 128,
+    "peak_waiting_requests": 120,
+    "preemptions": 77,
+    "positive_cache_lookups": 155,
+    "lookup_hit_tokens": 10176,
+    "observed_graph_replays": {
+     "PIECEWISE": 19,
+     "FULL": 1773
+    }
+   },
+   "prefix_probe": {
+    "cold": {
+     "consumed_prefix_tokens": 0,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "repeat": {
+     "consumed_prefix_tokens": 0,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "warm": {
+     "consumed_prefix_tokens": 128,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "reset": {
+     "consumed_prefix_tokens": 0,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    }
+   },
+   "receipts_sha256": {
+    "inputs.json": "820fc49f164019d7aa34baf9bc61277817c1e3a1a4615ef612fe82a5845ee2d6",
+    "resolved.json": "974cfb650e8840e5c6203d9b14ad3fab94c95ffa78f52298fd33232da3d29863",
+    "rounds.jsonl": "f7b5aee094928188ddb0e7cf23cf69d6b360e694ce501be89129aea94371eda2",
+    "worker-models.json": "27ccfed97b0ef0d22ee98674ee372d76eae07e36cd31f1687b01a75e54160b3d",
+    "prefix-probe.json": "fcf279b89a3b951e6ce60f43482b78a434be8a0c79215e9acebeab833f2d90c0",
+    "bs128-r0-trajectories.jsonl": "a93debefeb8fc6f683e6ddcd0497544adbe192f7a6e64d1f8eefa507915f4485"
+   },
+   "trainer_logprob_check": {
+    "requests": 128,
+    "sampled_tokens": 130593,
+    "different_float32": 0,
+    "max_abs_nats": 0.0,
+    "wire_fp32_sha256": "9f75baaa29bb9ed8c009007e487f6ac4132f1ea4fdb5488e4febe134af05c2ba",
+    "teacher_commit": "dcf5a6fabe2fe9d058742e8ee84ce8d3d16e7ad0",
+    "wave": "bs128-r0-trajectories.jsonl",
+    "wave_sha256": "a93debefeb8fc6f683e6ddcd0497544adbe192f7a6e64d1f8eefa507915f4485"
+   }
+  },
+  "token_paged_declared": {
+   "run": "r2-token-paged-12g-230149",
+   "isoexec_commit": "dcf5a6fabe2fe9d058742e8ee84ce8d3d16e7ad0",
+   "skyrl_commit": "b14c403fe50059670cd663e62e35ee955f432693",
+   "cache_bytes": 12884901888,
+   "mamba_cache_mode": "none",
+   "kda_state_layout": null,
+   "load_token_limit": 32,
+   "wave": {
+    "requests": 128,
+    "source_prompts": 32,
+    "samples_per_prompt": 4,
+    "max_output_tokens": 32,
+    "seconds": 0.32874109700000004,
+    "generated": 4096,
+    "output_tok_s": 12459.653013812263,
+    "scheduler_steps": 35,
+    "peak_running_requests": 128,
+    "peak_scheduled_requests": 128,
+    "peak_decode_requests": 128,
+    "peak_waiting_requests": 11,
+    "preemptions": 0,
+    "positive_cache_lookups": 81,
+    "lookup_hit_tokens": 5376,
+    "observed_graph_replays": {
+     "PIECEWISE": 1,
+     "FULL": 31
+    }
+   },
+   "prefix_probe": {
+    "cold": {
+     "consumed_prefix_tokens": 0,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "repeat": {
+     "consumed_prefix_tokens": 128,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "warm": {
+     "consumed_prefix_tokens": 128,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "reset": {
+     "consumed_prefix_tokens": 0,
+     "prompt_tokens": [
+      190
+     ],
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    }
+   },
+   "receipts_sha256": {
+    "inputs.json": "2700c9e7fd82a18fe2606e68cf9ad630e7487ee962c0507924da9a8b272bf3bf",
+    "resolved.json": "7c5882862c7159aac7e95abbb335a71a0448b159443de4a11dc9434cb533fd0c",
+    "rounds.jsonl": "b81bfa55baeca7c9c6dd42dc789cfe1ff84916a088a4508b3482352835f91d92",
+    "worker-models.json": "bf9831bcb980275005b40b46b9ffac64df0c8251cd65dcb5356924ba3c7e90f4",
+    "prefix-probe.json": "b63b2e75d76c43c92c3add04f4ebe3d9c69372eb85ed5d7dd67e7b15f56200c1",
+    "bs128-r0-trajectories.jsonl": "52d654407bcd8229072b396c09cb52b623c8684cbf448ab38adfb54181933e3e"
+   }
+  }
+ }
+}
