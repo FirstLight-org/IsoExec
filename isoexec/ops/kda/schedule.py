@@ -98,6 +98,12 @@ def source_sha256(reducer: Reducer, root: Path | None = None) -> str:
         if path.is_file():
             digest.update(path.relative_to(tree).as_posix().encode())
             digest.update(path.read_bytes())
+    if reducer == CHUNK:
+        # The fused decode row uses the same SiLU and four-tap arithmetic as
+        # the standalone convolution. Its shared header also identifies the program.
+        rel = Path("gdn/conv_sm100/csrc/common.cuh")
+        digest.update(rel.as_posix().encode())
+        digest.update((tree.parents[2] / rel).read_bytes())
     return digest.hexdigest()
 
 

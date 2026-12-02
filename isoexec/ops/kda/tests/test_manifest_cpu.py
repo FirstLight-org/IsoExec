@@ -23,9 +23,21 @@ KDA = Path(schedule.__file__).resolve().parent
 @pytest.fixture
 def tree(tmp_path):
     """A copy of both reducers' csrc trees."""
+    kda = tmp_path / "ops" / "kda"
     for r in schedule.REDUCERS:
-        shutil.copytree(schedule.csrc(r), tmp_path / r.package / "csrc")
-    return tmp_path
+        shutil.copytree(schedule.csrc(r), kda / r.package / "csrc")
+    header = Path("gdn/conv_sm100/csrc/common.cuh")
+    (kda.parent / header.parent).mkdir(parents=True)
+    shutil.copyfile(KDA.parent / header, kda.parent / header)
+    return kda
+
+
+def test_convolution_header_changes_both_engine_manifests(tree):
+    before = [schedule.manifest_hash(schedule.manifest(r, root=tree)) for r in schedule.REDUCERS]
+    header = tree.parent / "gdn/conv_sm100/csrc/common.cuh"
+    header.write_bytes(header.read_bytes() + b"\n// changed convolution arithmetic\n")
+    assert all(schedule.manifest_hash(schedule.manifest(r, root=tree)) != h
+               for r, h in zip(schedule.REDUCERS, before, strict=True))
 
 
 def _files(r):
