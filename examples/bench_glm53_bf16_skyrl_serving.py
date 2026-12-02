@@ -412,7 +412,7 @@ async def run(args):
         workers = [json.loads(path.read_bytes()) for path in sorted(workers_dir.glob("rank-*.json"))]
         (out / "worker-models.json").write_text(json.dumps(workers, indent=2) + "\n")
         resolved = json.loads((out / "resolved.json").read_bytes())
-        verify(workers, args.arm, raw, resolved["devices"])
+        verify(workers, args.arm, raw, resolved["devices"], mamba_state_layout=resolved["mamba_state_layout"])
         if load:
             meta["resolved_sha256"] = sha256((out / "resolved.json").read_bytes()).hexdigest()
             meta["worker_identity_sha256"] = sha256((out / "worker-models.json").read_bytes()).hexdigest()

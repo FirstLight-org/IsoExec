@@ -74,7 +74,7 @@ class RolloutInspection:
         return worker_identity(self)
 
 
-def verify(records, arm, raw, devices):
+def verify(records, arm, raw, devices, *, mamba_state_layout=None):
     from pathlib import Path
 
     from . import config as glm_config
@@ -95,7 +95,8 @@ def verify(records, arm, raw, devices):
             raise ValueError(f"unexpected GLM layers, placement or dtype on worker {row['rank']}: {row}")
         if arm == "isoexec":
             package = "isoexec.models.glm5_3_flash"
-            if (row["model"] != "isoexec.runtimes.vllm.factory.DenseVllmModel"
+            model_class = "VllmModel" if mamba_state_layout is not None else "DenseVllmModel"
+            if (row["model"] != "isoexec.runtimes.vllm.factory." + model_class
                     or row["program"] != production or row["package"] != package
                     or row["worker_model_source"] != {"package": package}
                     or any(not provider.startswith(package + ".") for provider in row["expert_providers"])):
