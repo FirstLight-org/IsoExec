@@ -1074,8 +1074,10 @@ sm100_bf16_mega_moe_impl(void* y,
                 const auto ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
                 const auto num_expected_blocks = SHARED_L2_SHAPE_K / (BLOCK_N / 2);
                 if constexpr (kReplicated) {
-                    // h slices arrive from every rank (generic stores): system-scope acquire, then the proxy fence
-                    while (isoexec_replicated::ld_acquire_sys(ptr) != num_expected_blocks);
+                    // h slices arrive from every rank (generic stores): system-scope acquire, then the proxy fence.
+                    // A cross-rank wait, so bounded (a stuck peer traps here instead of hanging this rank silently)
+                    isoexec_replicated::wait([&]() { return isoexec_replicated::ld_acquire_sys(ptr) == num_expected_blocks; },
+                                             [&]() { printf("IsoExec MegaMoE replicated shared-h timeout: rank=%u\n", sym_buffer.rank_idx); });
                     asm volatile("fence.proxy.async.global;" ::: "memory");
                 } else {
                     while (ptx::ld_acq(ptr) != num_expected_blocks);
