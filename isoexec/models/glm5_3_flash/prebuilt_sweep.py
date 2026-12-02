@@ -8,6 +8,14 @@
         ... --extra '{"kind": ...}:M'                    one more signature beside the derived list (not a hosted
                                                          layer's kernel: e.g. the tests' in-process oracle head)
         ... --kind seg_leaf [--kind ...]                 only these signature kinds (list, sweep or replay a subset)
+        ... --side engine                                only one side's signatures (the engine's: what
+                                                         ``warm_engine`` launches at engine preparation)
+        ... --replay --every-m                           replay every row count, not one per class (checks them)
+
+The engine needs no sweep to serve without compiling: ``warm_engine`` launches its side's list at preparation
+(``GlmLayer.prepare_engine_execution``, before vLLM's memory profile and graph capture), compiling what the JIT cache
+lacks there. A swept store only makes that warm a load. ``ISOEXEC_DG_JIT_SEAL=load`` proves it: a DeepGEMM compile
+after the worker's ``load_model`` fails, naming the kernel (``ops/prebuilt_env.seal``).
 
 What is derived (``signatures``): every DeepGEMM JIT signature (the rows of ``ops/mm/deepgemm_sm100/jit_warm``:
 kernel kind, static shape, segment count, output dtype, inference / grad mode) and every shape-specialised Triton
@@ -19,7 +27,8 @@ row count M a launch of it can have:
     engine     a step's rows: ``max(max_num_batched_tokens, max_num_seqs)`` -- a prefill / mixed step is bounded by
                the token budget, a decode step by the seats (and is padded to a capture size <= the seats)
 
-Shapes per placement (tp, ep), from ``layers.py`` / ``attention.py`` / ``seams.py``:
+Shapes per placement (tp, ep), from ``layers.py`` / ``attention.py`` / ``seams.py``, for an FP8 checkpoint (a BF16
+checkpoint under ``projection: bf16_master``: ``_bf16_rows`` below):
 
     sparse layer   q_a [q_lora, H], kv_a [kv_lora, H] (whole); q_b ROW shard [heads * 256 / tp, q_lora]; o_proj K
                    shard [H, heads * 256 / tp] at ``d_max / tp`` segments (FP32 root at tp > 1); the indexer's BF16
@@ -33,6 +42,12 @@ Shapes per placement (tp, ep), from ``layers.py`` / ``attention.py`` / ``seams.p
                    (``o_onchip_min_rows``). One signature per local width, leaf count, root dtype and engine/trainer
                    launch mode. The engine's packed input projection is DeepGEMM's one-segment chain from
                    ``IN_ONCHIP_MIN_ROWS`` rows (one signature per local packed width); other projections are AOT.
+    BF16 ckpt      (``bf16.Bf16CheckpointProjections``) a projection whose declared region cuts K runs the AOT
+                   region plan; every other one ``deepgemm_sm100.bf16`` serves is a ``gemm`` (below the incumbent's
+                   wide-N, few-row range); o_proj and dense down run pik's row-parallel tree, a ``seg_leaf`` with a
+                   mutable weight where pik picks its DeepGEMM leaf tree (``row_parallel_leaves``); the mHC
+                   coefficients' four-launch path (above ``policy_split``'s fused bound) is a ``seg_partials``; the
+                   experts run MegaMoE, which compiles its geometries at placement (nothing to sweep)
     router         (``glm_router``, the engine's) the production ``seams.route_forward`` at EVERY row count 1..M of
                    a step: its MegaGate launch plan (gate warps, CTA pair, waves) and the two-launch path's GEMM
                    layout both follow the row count, and the plan is not a function of ceil(M / 16), so the grid is
@@ -80,8 +95,10 @@ from . import config as gcfg
 
 RECORD = "glm53_sweep.json"
 GRID = 16                                    #: the layout of a plain GEMM is a function of ceil(M / GRID)
-M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf", "seg_linear")
+M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf", "seg_linear", "seg_partials")
 EVERY_M = ("glm_router",)                    #: launched at every row count (no class theory)
+SIDES = ("engine", "trainer")
+B200_SMS = 148                               #: SM count the CPU derivation assumes (pik's leaf-tree choice reads it)
 _DTYPE = {True: "float32", False: "bfloat16"}
 
 
@@ -95,14 +112,96 @@ def _key(row: dict) -> str:
     return json.dumps(row, sort_keys=True)
 
 
-def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
-    """``{signature json: largest M}`` of everything the hosted layers launch under ``dep`` (both sides)."""
+def bf16_checkpoint(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> bool:
+    """The hosted layers run ``bf16.Bf16CheckpointProjections`` (``seams.projections``: a BF16 checkpoint under
+    ``bf16_master``), whose projections, row-parallel sites and mHC split choose their own providers."""
+    return dep.projection == "bf16_master" and not geom.checkpoint_fp8
+
+
+def row_parallel_leaves(n: int, k_full: int, tp: int, d_max: int, target_batch, rows: int, sms: int) -> int:
+    """Leaves per rank of a BF16 row-parallel site (o_proj, the dense down_proj: ``tp_tree.make_row_parallel``) when
+    pik's Blackwell producer runs DeepGEMM's on-chip leaf tree (``pik.gemm._pick_schedule`` -> ``sm100dg``:
+    ``segtree.leaf_linear``) at some row count up to ``rows``; 0 when every launch is ``mm_sm100``'s segment tree."""
+    import torch
+
+    from isoexec.ops.collectives import tp_tree
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+    from isoexec.ops.mm.deepgemm_sm100 import segtree
+    from isoexec.ops.mm.mm_sm100 import segments
+
+    ensure_pik()
+    from pik import ReductionPlan  # type: ignore
+
+    plan = tp_tree.site_plan(ReductionPlan(num_leaves=d_max, leaf_dtype=torch.float32), k_full,
+                             segments.Region(n, target_batch))
+    leaves, leaf_k = plan.leaves_per_rank(tp), plan.leaf_k(k_full)
+    if leaves not in (2, 4, 8) or not segtree.serves(n, leaf_k * leaves, leaves):
+        return 0
+    return leaves if any(segments.resident_leaf_wave(r, n, leaves, leaf_k, sms) for r in range(1, rows + 1)) else 0
+
+
+def _bf16_rows(add, geom, dep, tp: int, rows: int, inference: bool, sms: int) -> None:
+    """The DeepGEMM kernels of ``Bf16CheckpointProjections`` on one side (TP degree ``tp``, ``rows`` per launch):
+
+    * a replicated or column-parallel projection whose declared region keeps K whole is ONE chain on the shared BF16
+      provider (``deepgemm_sm100.bf16.linear``: ``gemm``); a region that cuts K runs ``mm_sm100`` (AOT, nothing here)
+    * o_proj and the dense down_proj: pik's row tree, on DeepGEMM's on-chip leaf tree where ``row_parallel_leaves``
+      says so (FP32 subtree root at TP > 1, the BF16 root at TP 1)
+    * the mHC split's 24-wide projection (``mhc_sm100.policy_split``): DeepGEMM's segment partials above the fused
+      split's rows (the grid also launches the classes below, which the fused split serves)
+    The experts run MegaMoE, which compiles every tile geometry at placement (``bf16_mega.prepare``)."""
+    from isoexec.ops.mm.deepgemm_sm100 import bf16 as dg_bf16
+    from isoexec.ops.mm.mm_sm100 import segments
+    from isoexec.ops.residual.mhc_sm100 import policy_split
+
+    from . import bf16 as glm_bf16
+
+    target_batch = dep.target_batch
+    d_max = gcfg.kernel_lane_declaration(dep)["d_max"]
+    hidden, kinds, mlps = geom.hidden, set(geom.layers), set(geom.mlp_layers)
+
+    def linear(n, k, column=False):
+        if glm_bf16.region_cuts_k(n, k, n * tp if column else n, target_batch) or not dg_bf16.serves(n, k):
+            return
+        if n < dg_bf16.INCUMBENT_MIN_N or rows > dg_bf16.INCUMBENT_ROWS:
+            add({"kind": "gemm", "n": n, "k": k, "inference": inference}, rows)
+
+    def row_parallel(n, k_full):
+        leaves = row_parallel_leaves(n, k_full, tp, d_max, target_batch, rows, sms)
+        if leaves:
+            add({"kind": "seg_leaf", "n": n, "k": k_full // tp, "leaves": leaves, "out_dtype": _DTYPE[tp > 1],
+                 "mutable_weight": True, "inference": inference}, rows)
+
+    if gcfg.LAYER_SPARSE in kinds:
+        linear(geom.q_lora_rank, hidden)                                            # q_a
+        linear(geom.kv_lora_rank, hidden)                                           # kv_a
+        linear(geom.heads * geom.qk_nope_head_dim // tp, geom.q_lora_rank, column=True)   # q_b
+        linear(geom.index_n_heads * geom.index_head_dim, geom.q_lora_rank)          # indexer wq_b
+        linear(geom.index_head_dim, hidden)                                         # indexer wk, the pool gate
+        linear(geom.index_n_heads, hidden)                                          # indexer weights_proj
+        row_parallel(hidden, geom.heads * geom.v_head_dim)                          # o_proj
+    if "dense" in mlps:
+        linear(geom.intermediate_size // tp, hidden, column=True)                   # gate, up
+        row_parallel(hidden, geom.intermediate_size)                                # down
+    proj, _, lanes, visits = policy_split.program(hidden, segments.Region(24, target_batch))
+    if not all(policy_split.fused_available(hidden, proj.G, lanes, visits, r) for r in (1, rows)):
+        add({"kind": "seg_partials", "n": 24, "k": 4 * hidden, "segments": proj.G, "noswap": True,
+             "single_n_tile": True, "stable_weight": False, "inference": inference}, rows)
+
+
+def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, sides=SIDES, engine_rows: int | None = None,
+               sms: int = B200_SMS) -> dict:
+    """``{signature json: largest M}`` of everything the hosted layers launch under ``dep`` on ``sides`` (both by
+    default). ``engine_rows``: the engine's rows per launch when the running engine's own bound replaces the
+    declaration's (``warm_engine``); ``sms``: the device's SM count where a provider choice reads it."""
     from isoexec.ops.mm.deepgemm_sm100 import bf16
     from isoexec.ops.mm.glm_fp8_sm100 import deployment as lane_dep
     from isoexec.ops.moe.glm_checkpoint_sm100.ep import contiguous_map
 
     lane = gcfg.kernel_lane_deployment(dep)
     limits = bounds(dep)
+    if engine_rows is not None:
+        limits["engine"] = int(engine_rows)
     out: dict = {}
 
     def add(row, m):
@@ -112,7 +211,10 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
     kinds = set(geom.layers)
     mlps = set(geom.mlp_layers)
     hidden = geom.hidden
+    bf16_layers = bf16_checkpoint(geom, dep)
     for side, inference in (("engine", True), ("trainer", False)):
+        if side not in sides:
+            continue
         place = dep.side(side)
         tp, ep, rows = place.tp, place.ep, limits[side]
 
@@ -138,7 +240,9 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
                     add({"kind": "seg_linear", "n": packed, "k": hidden, "segments": 1, "out_dtype": "bfloat16",
                          "noswap": False, "inference": True}, rows)
 
-        if gcfg.LAYER_SPARSE in kinds:
+        if bf16_layers:
+            _bf16_rows(add, geom, dep, tp, rows, inference, sms)
+        if gcfg.LAYER_SPARSE in kinds and not bf16_layers:
             proj("self_attn.q_a_proj", geom.q_lora_rank, hidden)
             proj("self_attn.kv_a_proj_with_mqa", geom.kv_lora_rank, hidden)
             proj("self_attn.q_b_proj", geom.heads * geom.qk_nope_head_dim // tp, geom.q_lora_rank)
@@ -149,7 +253,7 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
                     if (n, k) in bf16.SHAPE_TABLE:
                         raise ValueError(f"BF16 GEMM [{n}, {k}] has a per-M launch table: the q classes do not hold")
                     add({"kind": "gemm", "n": n, "k": k, "inference": inference}, rows)
-        if "dense" in mlps:
+        if "dense" in mlps and not bf16_layers:
             inter = geom.intermediate_size
             proj("mlp.gate_proj", inter // tp, hidden, root=True)           # gate and up: one signature
             proj("mlp.down_proj", hidden, inter, shards=tp, root=tp > 1)
@@ -160,7 +264,7 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
             add({"kind": "glm_router", "experts": geom.n_routed_experts, "hidden": hidden,
                  "top_k": geom.num_experts_per_tok, "routed_scale": seams.ROUTED_SCALE, "inference": True,
                  "source": hashlib.sha256(Path(router_ops.__file__).read_bytes()).hexdigest()}, rows)
-        if "sparse" in mlps:
+        if "sparse" in mlps and not bf16_layers:                 # the FP8 expert program (BF16: MegaMoE)
             experts = geom.n_routed_experts
             emap = contiguous_map(experts, ep)
             group_sizes = {len(emap.local_experts(r)) for r in range(ep)}
@@ -206,11 +310,11 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
     return out
 
 
-def derive(geom, deployments) -> dict:
+def derive(geom, deployments, *, sides=SIDES) -> dict:
     """The union over ``deployments`` (the larger M wins)."""
     out: dict = {}
     for dep in deployments:
-        for key, m in signatures(geom, dep).items():
+        for key, m in signatures(geom, dep, sides=sides).items():
             out[key] = max(out.get(key, 0), m)
     return out
 
@@ -220,18 +324,21 @@ def covered(m: int) -> int:
     return -(-m // GRID) * GRID
 
 
-def grid(row: dict, m: int) -> list:
-    """Launch one representative for every row class this provider can actually serve up to covered(m)."""
+def grid(row: dict, m: int, *, every: bool = False) -> list:
+    """Launch one representative for every row class this provider can actually serve up to covered(m).
+    ``every``: every row count of those classes instead (``--replay --every-m``: checks the class theory)."""
     if row["kind"] in EVERY_M:
         return list(range(1, m + 1))
     if row["kind"] not in M_DEPENDENT:
         return [1]
     first = GRID
-    if row["kind"] in ("seg_leaf", "seg_linear"):   # the KDA O / packed input crossovers
+    if row["kind"] in ("seg_leaf", "seg_linear"):   # the KDA O / packed input crossovers (pik's row tree: later)
         from isoexec.ops.kda.glm_sm100.engine import IN_ONCHIP_MIN_ROWS, o_onchip_min_rows
         first = o_onchip_min_rows(row["leaves"]) if row["kind"] == "seg_leaf" else IN_ONCHIP_MIN_ROWS
         if m < first:
             return []
+    if every:
+        return list(range(first - (first - 1) % GRID if first > 1 else 1, covered(m) + 1))
     return list(range(first, covered(m) + 1, GRID))
 
 
@@ -351,15 +458,75 @@ def _launch(row: dict, m: int, pool: dict, device) -> None:
     jit_warm._call(row, m, pool, device)
 
 
-def sweep(root: Path, need: dict, *, record: bool = True, log=print) -> dict:
-    """Launch every grid point of every signature of ``need`` on zero operands (the production entry points, in
-    the signature's own mode). ``record``: write the sweep record after every signature; False (a replay under
-    prebuilt-only mode): nothing is written."""
+def _run(row: dict, launches: list, device, *, note: bool = False) -> None:
+    """Launch ``row`` at each row count of ``launches`` on zero operands, through the production entry point in the
+    signature's own mode (inference or grad mode), one launch at a time; the operands are freed after the last one
+    and the allocator's blocks handed back to the driver. ``note``: record the signature (``jit_warm.note``)."""
     import contextlib
 
     import torch
 
     from isoexec.ops.mm.deepgemm_sm100 import jit_warm
+
+    mode = torch.inference_mode() if row.get("inference") else contextlib.nullcontext()
+    pool: dict = {}
+    with mode, torch.no_grad():
+        if note and not row["kind"].startswith("triton_") and row["kind"] not in EVERY_M:
+            jit_warm.note(row["kind"], **{k: v for k, v in row.items() if k not in ("kind", "inference")})
+        for rows in launches:
+            _launch(row, rows, pool, device)
+            torch.cuda.synchronize(device)          # a kernel compiled here runs for the first time: one at a time
+    torch.cuda.synchronize(device)
+    pool.clear()
+    torch.cuda.empty_cache()
+
+
+#: ``ISOEXEC_GLM53_WARM=0``: the engine skips ``warm_engine`` at preparation (each kernel then compiles, or loads from
+#: the JIT cache, at its first use: on the serving path for a row class the warm-up and capture never form).
+WARM_ENV = "ISOEXEC_GLM53_WARM"
+_WARMED: set = set()
+
+
+def warm_engine(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, rows: int, log=print) -> dict | None:
+    """At engine preparation (weights loaded, before vLLM's memory profile and graph capture): launch every row class
+    of every kernel signature the ENGINE side of ``dep`` derives (``signatures(sides=("engine",))``, ``rows`` per
+    launch: the running engine's own step bound) once on zero operands, so whatever the JIT cache lacks compiles here
+    and nothing compiles while serving. Rank-local: no collective, and every rank runs the same sorted list. The
+    operands are temporary (freed, and the allocator's blocks returned, after each signature), and the launches are
+    the production entry points in inference mode, writing only their own outputs, so no later step's numerics or
+    memory budget changes. Once per process and list. Returns ``{"signatures", "launches", "seconds"}`` (None:
+    nothing launched: off, no GPU, or already warm)."""
+    import torch
+
+    if os.environ.get(WARM_ENV, "1") == "0" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return None
+    from isoexec.core import load_timers
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    key = (str(device), repr(geom), repr(dep), int(rows))
+    if key in _WARMED:
+        return None
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    need = signatures(geom, dep, sides=("engine",), engine_rows=rows, sms=sms)
+    t0, launches = time.time(), 0
+    with load_timers.phase("dg_jit.warm"):
+        for sig, m in sorted(need.items()):
+            row = json.loads(sig)
+            points = grid(row, m)
+            _run(row, points, device)
+            launches += len(points)
+    _WARMED.add(key)
+    done = {"signatures": len(need), "launches": launches, "seconds": round(time.time() - t0, 1)}
+    log(f"[glm53-warm] {dep.name}: engine tp {dep.engine.tp} / ep {dep.engine.ep}, rows <= {rows}: {done['signatures']} "
+        f"kernel signatures, {launches} launches in {done['seconds']} s", flush=True)
+    return done
+
+
+def sweep(root: Path, need: dict, *, record: bool = True, every: bool = False, log=print) -> dict:
+    """Launch every grid point of every signature of ``need`` on zero operands (the production entry points, in
+    the signature's own mode). ``record``: write the sweep record after every signature; False (a replay under
+    prebuilt-only mode): nothing is written. ``every``: every row count of each class (``grid(every=True)``)."""
+    import torch
 
     device = torch.device("cuda", torch.cuda.current_device())
     root = Path(root)
@@ -374,20 +541,9 @@ def sweep(root: Path, need: dict, *, record: bool = True, log=print) -> dict:
     done = {}
     for key, m in sorted(need.items()):
         row = json.loads(key)
-        inference = bool(row.get("inference"))
-        launches = grid(row, m)
+        launches = grid(row, m, every=every)
         before, t0 = len(os.listdir(folder)) if folder.is_dir() else 0, time.time()
-        mode = torch.inference_mode() if inference else contextlib.nullcontext()
-        pool: dict = {}
-        with mode, torch.no_grad():
-            if record and not row["kind"].startswith("triton_") and row["kind"] not in EVERY_M:
-                jit_warm.note(row["kind"], **{k: v for k, v in row.items() if k not in ("kind", "inference")})
-            for rows in launches:
-                _launch(row, rows, pool, device)
-                torch.cuda.synchronize(device)          # a kernel compiled here runs for the first time: one at a time
-        torch.cuda.synchronize(device)
-        pool.clear()
-        torch.cuda.empty_cache()
+        _run(row, launches, device, note=record)
         added = (len(os.listdir(folder)) if folder.is_dir() else 0) - before
         done[key] = covered(m) if row["kind"] in M_DEPENDENT else m
         if record:
@@ -414,6 +570,10 @@ def main(argv=None) -> int:
     ap.add_argument("--sweep", action="store_true", help="GPU: compile every kernel of the list into the store")
     ap.add_argument("--replay", action="store_true", help="GPU, ISOEXEC_PREBUILT_ONLY=1: launch the grid again")
     ap.add_argument("--all", action="store_true", help="sweep signatures the record already covers too")
+    ap.add_argument("--side", action="append", choices=SIDES, default=[],
+                    help="only this side's signatures (default: the engine's and the trainer's)")
+    ap.add_argument("--every-m", action="store_true",
+                    help="with --replay: launch every row count of each class, not one per class (checks the classes)")
     ap.add_argument("--kind", action="append", default=[],
                     help="only these signature kinds (e.g. seg_leaf, seg_linear): list / sweep / replay a subset")
     ap.add_argument("--extra", action="append", default=[], metavar="JSON:M",
@@ -423,12 +583,16 @@ def main(argv=None) -> int:
     config = args.config / "config.json" if args.config.is_dir() else args.config
     geom = gcfg.geometry(json.loads(config.read_text()))
     deployments = [gcfg.Deployment.load(p) for p in args.deployment]
+    sides = tuple(args.side) or SIDES
+    if args.every_m and not args.replay:
+        ap.error("--every-m replays (ISOEXEC_PREBUILT_ONLY=1): it compiles nothing")
     for dep in deployments:
         gcfg.admit(geom, dep)
         e, t = dep.engine, dep.trainer
         print(f"[glm53-sweep] {dep.name}: engine tp {e.tp} / ep {e.ep}, trainer tp {t.tp} / ep {t.ep}; rows per "
-              f"launch {bounds(dep)}; {len(signatures(geom, dep))} signatures", flush=True)
-    need = derive(geom, deployments)
+              f"launch {bounds(dep)}; {len(signatures(geom, dep, sides=sides))} signatures ({', '.join(sides)})",
+              flush=True)
+    need = derive(geom, deployments, sides=sides)
     for item in args.extra:
         row, _, m = item.rpartition(":")
         need[_key(json.loads(row))] = max(need.get(_key(json.loads(row)), 0), int(m))
@@ -457,7 +621,7 @@ def main(argv=None) -> int:
         return 2
     todo = need if (args.all or args.replay) else {key: m for key, m, _ in lacking}
     t0 = time.time()
-    sweep(args.dir, todo, record=args.sweep)
+    sweep(args.dir, todo, record=args.sweep, every=args.every_m)
     print(f"[glm53-sweep] {'replayed' if args.replay else 'swept'} {len(todo)} signatures in {time.time() - t0:.0f} s"
           + ("; nothing compiled (compilation is forbidden in this process)" if args.replay else ""), flush=True)
     return 0

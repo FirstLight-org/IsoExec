@@ -550,10 +550,12 @@ def patch_vllm_load_timers() -> bool:
     per bucket (``engine.graph_capture.<MODE>.<tokens>``), and the first real step (``engine.first_step``: the first
     ``execute_model`` after warm-up through its ``sample_tokens``, closed by ONE device synchronisation), after which
     the worker emits its record once (``ISOEXEC_LOAD_TIMERS``). Host clock reads only, otherwise. Installed when the
-    GPU worker module is imported (now, if it already is)."""
+    GPU worker module is imported (now, if it already is). The same lifecycle hooks mark the DeepGEMM JIT seal points
+    (``ISOEXEC_DG_JIT_SEAL``: the end of ``load_model`` or of the warm-up), also with the timers off."""
     from isoexec.core import load_timers
+    from isoexec.ops import prebuilt_env
 
-    if not load_timers.enabled():
+    if not (load_timers.enabled() or os.environ.get(prebuilt_env.ENV_SEAL)):
         return False
     if _GPU_WORKER in sys.modules:
         return _install_load_timers()
@@ -570,6 +572,7 @@ def _install_load_timers() -> bool:
         logger.warning("[isoexec] cannot install load timers: %s", e)
         return False
     from isoexec.core import load_timers
+    from isoexec.ops import prebuilt_env
 
     worker = gpu_worker.Worker
     if getattr(worker, "_isoexec_load_timers", False):
@@ -587,9 +590,11 @@ def _install_load_timers() -> bool:
                 result = original(self, *args, **kwargs)
             if label == "load_model":
                 load_timers.install_triton_listener()
+                prebuilt_env.seal("load")
             if label == "warmup":
                 state["warm"] = True
                 load_timers.mark("ready")
+                prebuilt_env.seal("serve")
             return result
 
         method.__wrapped__ = original

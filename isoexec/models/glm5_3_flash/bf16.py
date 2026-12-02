@@ -29,6 +29,19 @@ class _ReplicatedProjectionPair:
         return restore_packed_views((left, right), self.weight.split(self.widths))
 
 
+#: Weights whose K is sharded over TP (the row-parallel tree) and weights whose rows are (the logical region's width
+#: is the whole weight's on every rank); ``prebuilt_sweep`` derives the engine's kernels from the same names.
+ROW_PARALLEL = (".self_attn.o_proj", ".mlp.down_proj")
+COLUMN_PARALLEL = (".mlp.gate_proj", ".mlp.up_proj", ".self_attn.q_b_proj")
+
+
+@lru_cache(maxsize=128)
+def region_cuts_k(n, k, width, target_batch):
+    """True when the declared region of logical ``width`` cuts this ``[n, k]`` weight's K (``mm_sm100``'s region
+    plan serves it); False: one chain, the shared BF16 provider (``seams.Bf16MasterProjections.linear``)."""
+    return segments.supported(k, n) and segments.schedule(k, 1, segments.Region(width, target_batch)).G > 1
+
+
 class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     """Use the declared row reduction on both hosts. The expert GEMMs use the shared BF16 provider."""
 
@@ -63,16 +76,15 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         return segments.schedule(k, 1, region).G
 
     def linear(self, x, weight, tp=None):
-        if weight.name.endswith((".self_attn.o_proj", ".mlp.down_proj")):
+        if weight.name.endswith(ROW_PARALLEL):
             return self.row_linear(x, weight.master)
         n, k = weight.shape
         # gate/up and q_b are column-parallel. Every rank schedules the logical region's width.
-        column = weight.name.endswith((".mlp.gate_proj", ".mlp.up_proj", ".self_attn.q_b_proj"))
-        region = self.region(n * self.tp if column else n)
-        if segments.supported(k, n) and self._split(k, region) > 1:
+        width = n * self.tp if weight.name.endswith(COLUMN_PARALLEL) else n
+        if region_cuts_k(n, k, width, self.target_batch):
             from isoexec.ops.mm.sm100 import mm_linear
 
-            return mm_linear(x, weight.master, region)
+            return mm_linear(x, weight.master, self.region(width))
         return super().linear(x, weight)
 
     def bind_replicated_pair(self, left, right):

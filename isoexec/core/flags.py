@@ -1466,6 +1466,13 @@ FLAGS: List[Flag] = [
         notes="Selects no kernel: a failing entry is a miss (rebuild) or, in prebuilt-only mode, a named refusal.",
     ),
     Flag(
+        "ISOEXEC_DG_JIT_SEAL", "", ("engine",),
+        "debug assertion: a DeepGEMM JIT compile after the engine worker's load_model ('load') or warm-up ('serve') "
+        "fails with ISOEXEC_DG_JIT_SEALED naming the kernel (ops/prebuilt_env.seal)",
+        DIAGNOSTIC, (ENGINE,),
+        notes="Selects no kernel: a hit loads the same bytes; a miss after the seal point fails instead of compiling.",
+    ),
+    Flag(
         "ISOEXEC_LOAD_TIMERS", "1", ("both",),
         "per-component cold-start timers (core/load_timers.py); 0 turns them off", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
@@ -1775,6 +1782,9 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_LOAD_TIMERS_DIR": "diagnostics: where cold-start timer records are written",
     "ISOEXEC_DG_JIT_NVCC_COMPILER": "the compiler the vendored DeepGEMM JIT runs; prebuilt-only mode points it at a "
                                     "refusal that answers --version with the real nvcc, so every key is unchanged",
+    "ISOEXEC_DG_JIT_SEAL": "diagnostics: refuse a DeepGEMM JIT compile after the engine's load or warm-up "
+                           "(ops/prebuilt_env.seal); a hit loads the same kernel, a miss fails instead of compiling",
+    "ISOEXEC_DG_JIT_SEALED": "set by the process at its seal point (ISOEXEC_DG_JIT_SEAL); read by the nvcc gate only",
     "TRITON_CACHE_DIR": "a filesystem cache location",
     "TRITON_CACHE_MANAGER": "Triton's cache class; prebuilt-only mode refuses misses, a hit loads the same kernel",
     "TORCH_CUDA_ARCH_LIST": "folded into the prebuilt store's key; each build sets its own arch list",

@@ -31,6 +31,7 @@ parameters keep their global names ``experts.{e}``), the router and the shared e
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -769,7 +770,16 @@ class GlmLayer(_Member, Component):
         return (*qkv, gate_up, [expert.down_proj.weight for expert in experts])
 
     def prepare_engine_execution(self) -> None:
-        """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture."""
+        """Build weight-backed engine views inside vLLM's weight allocation scope before profiling or capture. The
+        first layer prepared in the process also launches every row class of the engine's derived DeepGEMM kernels
+        once (``prebuilt_sweep.warm_engine``: rank-local, the same order on every rank), so none compiles while
+        serving."""
+        from . import prebuilt_sweep
+
+        rows = getattr(self, "engine_token_capacity", None) or prebuilt_sweep.bounds(self.deployment)["engine"]
+        if self.placement is not None:                 # the running engine's own placement over the declared one
+            engine = replace(self.deployment.engine, tp=self.placement.tp.size, ep=self.placement.ep.size)
+            prebuilt_sweep.warm_engine(self.geom, replace(self.deployment, engine=engine), rows=rows)
         if self.deployment.projection == "fp8_checkpoint":
             already_prepared = self._body is not None
             block = self.body()

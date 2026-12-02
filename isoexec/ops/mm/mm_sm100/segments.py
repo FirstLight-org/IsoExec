@@ -711,6 +711,29 @@ def cut_for(M: int, N: int, split: int) -> tuple[str, int]:
     return best[1], best[2]
 
 
+def resident_leaf_wave(rows: int, width: int, leaves: int, leaf_k: int, sm_count: int) -> bool:
+    """pik's Blackwell row tree runs DeepGEMM's resident leaf tree (``pik.gemm._pick_schedule``: ``sm100dg``) when
+    two independent K partitions cannot fit in one wave. Here, not in ``pik.gemm``, so that the prebuilt derivation
+    can ask it without a GPU (importing ``pik.gemm`` builds its autotune space from the device)."""
+    if leaves not in (2, 4, 8) or leaf_k % 64 or width % 16:
+        return False
+    bm, bn, ctas = _TILE_GEOM["wide"]
+    if rows < bm * ctas or width < bn:
+        return False
+    row_tiles = -(-rows // bm)
+    # The SM100 vendor layout requires an even number of 128-row tiles for an
+    # M-multicast pair. Rounding an odd final tile up would price a two-CTA
+    # kernel that cannot be instantiated on these operands.
+    if row_tiles % ctas or sm_count % ctas:
+        return False
+    tiles = (row_tiles // ctas) * -(-width // bn)
+    # The next possible cut is two equal K partitions. When both groups fit in
+    # one wave its shorter chains can justify the additional root traffic.
+    # Otherwise a second wave serializes part of that cut; the resident tree
+    # keeps its subtrees in TMEM until the final publication.
+    return 2 * tiles > sm_count // ctas
+
+
 def plan_for(M: int, K: int, N: int, dtype, *, family: str | None = None,
              spc: int | None = None, a_rows: int | None = None,
              mode: int | None = None, out_features: int | Region | None = None) -> Plan:

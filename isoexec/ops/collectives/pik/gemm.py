@@ -413,26 +413,11 @@ def _sm100_operand(t: torch.Tensor) -> torch.Tensor:
 
 
 def _resident_leaf_wave(rows, width, leaves, leaf_k, sm_count):
-    """Use the resident tree when two independent K partitions cannot fit in one wave."""
+    """Use the resident tree when two independent K partitions cannot fit in one wave
+    (``segments.resident_leaf_wave``)."""
     from isoexec.ops.mm.mm_sm100 import segments as seg
 
-    if leaves not in (2, 4, 8) or leaf_k % 64 or width % 16:
-        return False
-    bm, bn, ctas = seg._TILE_GEOM["wide"]
-    if rows < bm * ctas or width < bn:
-        return False
-    row_tiles = -(-rows // bm)
-    # The SM100 vendor layout requires an even number of 128-row tiles for an
-    # M-multicast pair. Rounding an odd final tile up would price a two-CTA
-    # kernel that cannot be instantiated on these operands.
-    if row_tiles % ctas or sm_count % ctas:
-        return False
-    tiles = (row_tiles // ctas) * -(-width // bn)
-    # The next possible cut is two equal K partitions. When both groups fit in
-    # one wave its shorter chains can justify the additional root traffic.
-    # Otherwise a second wave serializes part of that cut; the resident tree
-    # keeps its subtrees in TMEM until the final publication.
-    return 2 * tiles > sm_count // ctas
+    return seg.resident_leaf_wave(rows, width, leaves, leaf_k, sm_count)
 
 
 def _sm100_cut(M: int, N: int, split: int) -> tuple[str, int]:
