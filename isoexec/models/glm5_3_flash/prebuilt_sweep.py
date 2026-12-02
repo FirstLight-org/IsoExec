@@ -29,8 +29,10 @@ Shapes per placement (tp, ep), from ``layers.py`` / ``attention.py`` / ``seams.p
     MoE            the grouped expert program per HELD expert count + 1 (the shared expert): every count
                    ``ep.contiguous_map`` gives a rank at the side's EP (288 over 4: 73; over 8: 37; over 64: 6 and 5;
                    EP 1: 289), its combine, and on the trainer its backward
-    KDA            BF16 O uses a shared DeepGEMM leaf tree at and above its per-rank crossover. One signature
-                   per local width, leaf count, root dtype and engine/trainer launch mode; other projections are AOT.
+    KDA            BF16 O uses a shared DeepGEMM leaf tree at and above its per-rank crossover
+                   (``o_onchip_min_rows``). One signature per local width, leaf count, root dtype and engine/trainer
+                   launch mode. The engine's packed input projection is DeepGEMM's one-segment chain from
+                   ``IN_ONCHIP_MIN_ROWS`` rows (one signature per local packed width); other projections are AOT.
 
 How a DeepGEMM kernel depends on M (``ops/_vendor/deep_gemm/csrc/jit_kernels``; this is what makes the sweep complete
 and not a sample). The JIT key is the generated source: the layout the heuristic picks and the compiled dims.
@@ -74,7 +76,7 @@ from . import config as gcfg
 
 RECORD = "glm53_sweep.json"
 GRID = 16                                    #: the layout of a plain GEMM is a function of ceil(M / GRID)
-M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf")
+M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf", "seg_linear")
 _DTYPE = {True: "float32", False: "bfloat16"}
 
 
@@ -125,6 +127,11 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
                 if rows >= kda.o_onchip_min_rows(leaves) and segtree.serves(hidden, width, leaves):
                     add({"kind": "seg_leaf", "n": hidden, "k": width, "leaves": leaves,
                          "out_dtype": _DTYPE[tp > 1], "inference": inference}, rows)
+                # the engine's packed input projection (Q/K/V, beta and the low-rank gate inputs; 16-aligned rows)
+                packed = kda.packed_input_rows(geom.linear_num_heads // tp)
+                if inference and rows >= kda.IN_ONCHIP_MIN_ROWS and segtree.serves(packed, hidden, 1):
+                    add({"kind": "seg_linear", "n": packed, "k": hidden, "segments": 1, "out_dtype": "bfloat16",
+                         "noswap": False, "inference": True}, rows)
 
         if gcfg.LAYER_SPARSE in kinds:
             proj("self_attn.q_a_proj", geom.q_lora_rank, hidden)
@@ -207,9 +214,9 @@ def grid(row: dict, m: int) -> list:
     if row["kind"] not in M_DEPENDENT:
         return [1]
     first = GRID
-    if row["kind"] == "seg_leaf":
-        from isoexec.ops.kda.glm_sm100.engine import o_onchip_min_rows
-        first = o_onchip_min_rows(row["leaves"])
+    if row["kind"] in ("seg_leaf", "seg_linear"):   # the KDA O / packed input crossovers
+        from isoexec.ops.kda.glm_sm100.engine import IN_ONCHIP_MIN_ROWS, o_onchip_min_rows
+        first = o_onchip_min_rows(row["leaves"]) if row["kind"] == "seg_leaf" else IN_ONCHIP_MIN_ROWS
         if m < first:
             return []
     return list(range(first, covered(m) + 1, GRID))
