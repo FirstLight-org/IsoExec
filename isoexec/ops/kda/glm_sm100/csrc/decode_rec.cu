@@ -44,6 +44,10 @@ __device__ __forceinline__ void pdl_trigger() {
 
 // layer.cu's sigm (gate / beta stages), repeated for the fused-input decode form.
 __device__ __forceinline__ float fused_sigm(float y) { return __fdiv_rn(1.f, fadd(1.f, expf(-y))); }
+// A hint, no data movement into the CTA: bring [ptr, ptr + bytes) into L2 (bytes a multiple of 16).
+__device__ __forceinline__ void l2_prefetch(const void *ptr, uint32_t bytes) {
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ptr), "r"(bytes) : "memory");
+}
 
 
 
@@ -160,9 +164,10 @@ static_assert(rowk::OFF_KGT + (close_key_row(C - 1) + D) * sizeof(uint16_t) <=
 // Four channels of one Q/K/V head. The state window and all three shifted words
 // remain BF16. Use the standalone convolution's oldest-to-current FP32 recipe
 // and its SiLU, then round before the KDA row's normalization or value load.
-__device__ __forceinline__ uint2 convolve_four(uint2 raw, uint16_t *window, const float *weights) {
+// The window words already loaded (a, b, c = slots 0, 1, 2): the same arithmetic and stores as convolve_four.
+__device__ __forceinline__ uint2 convolve_four_from(uint2 raw, uint2 a, uint2 b, uint2 c, uint16_t *window,
+                                                    const float *weights) {
   auto slots = reinterpret_cast<uint2 *>(window);
-  const uint2 a = slots[0], b = slots[1], c = slots[2];
   const uint16_t taps[12] = {lo16(a.x), hi16(a.x), lo16(a.y), hi16(a.y),
                              lo16(b.x), hi16(b.x), lo16(b.y), hi16(b.y),
                              lo16(c.x), hi16(c.x), lo16(c.y), hi16(c.y)};
@@ -183,11 +188,11 @@ __device__ __forceinline__ uint2 convolve_four(uint2 raw, uint16_t *window, cons
 
 // convolve_four over a tap-major window: the same three taps of the same four channels, read as one 8-byte
 // word per tap, the same preact / SiLU / rounding, and the same left shift of each channel's window.
-__device__ __forceinline__ uint2 convolve_four_taps(uint2 raw, uint16_t *window, int64_t tap_stride,
-                                                    const float *weights) {
+// The three tap words already loaded: the same arithmetic and shifts as the tap-major convolution.
+__device__ __forceinline__ uint2 convolve_four_taps_from(uint2 raw, uint2 a, uint2 b, uint2 c, uint16_t *window,
+                                                         int64_t tap_stride, const float *weights) {
   uint2 *oldest = reinterpret_cast<uint2 *>(window), *middle = reinterpret_cast<uint2 *>(window + tap_stride),
         *newest = reinterpret_cast<uint2 *>(window + 2 * tap_stride);
-  const uint2 a = *oldest, b = *middle, c = *newest;
   const uint16_t t0[4] = {lo16(a.x), hi16(a.x), lo16(a.y), hi16(a.y)};
   const uint16_t t1[4] = {lo16(b.x), hi16(b.x), lo16(b.y), hi16(b.y)};
   const uint16_t t2[4] = {lo16(c.x), hi16(c.x), lo16(c.y), hi16(c.y)};
@@ -219,34 +224,43 @@ __device__ __forceinline__ void decode_row_body(DecRecParams p) {
     return;
   }
   char *rec = p.rec.rec(slot, h);
-  // ---- the token's row (independent of the position)
-  uint2 rowin = make_uint2(0u, 0u);
+  // ---- loads first (values only): the token's row, its convolution window, the gate and beta inputs, then the
+  // position. The record rows the step reads are issued as soon as the position arrives; the convolution and gate
+  // arithmetic runs while they are in flight. Same values, same arithmetic, issued earlier.
+  uint2 raw = make_uint2(0u, 0u), wa = raw, wb = raw, wc = raw;
+  uint16_t *window = nullptr;
   if (warp < 3) {
-    rowin = *reinterpret_cast<const uint2 *>((warp == 0 ? p.k : (warp == 1 ? p.q : p.v)) + in_row + 4 * lane);
+    raw = *reinterpret_cast<const uint2 *>((warp == 0 ? p.k : (warp == 1 ? p.q : p.v)) + in_row + 4 * lane);
     if constexpr (CONV) {
       const int part = warp == 0 ? 1 : (warp == 1 ? 0 : 2);  // packed columns are Q, K, V
       const int c = (part * p.H + h) * D + 4 * lane;
-      if constexpr (TAP_MAJOR)
-        rowin = convolve_four_taps(rowin, p.conv_state + int64_t(slot) * p.conv_slot_stride + c, p.conv_tap_stride,
-                                   p.conv_weight + 4 * c);
-      else
-        rowin = convolve_four(rowin, p.conv_state + int64_t(slot) * p.conv_slot_stride + 3 * c,
-                             p.conv_weight + 4 * c);
+      if constexpr (TAP_MAJOR) {
+        window = p.conv_state + int64_t(slot) * p.conv_slot_stride + c;
+        wa = *reinterpret_cast<const uint2 *>(window);
+        wb = *reinterpret_cast<const uint2 *>(window + p.conv_tap_stride);
+        wc = *reinterpret_cast<const uint2 *>(window + 2 * p.conv_tap_stride);
+      } else {
+        window = p.conv_state + int64_t(slot) * p.conv_slot_stride + 3 * c;
+        wa = reinterpret_cast<const uint2 *>(window)[0];
+        wb = reinterpret_cast<const uint2 *>(window)[1];
+        wc = reinterpret_cast<const uint2 *>(window)[2];
+      }
     }
   }
-  float gin, bin;
-  if (p.gate_f) {   // layer.cu gate_fwd_kernel, channel c = h * 128 + tid
-    const int c = h * D + tid;
-    const float x = fadd(bf(static_cast<const uint16_t *>(p.g)[int64_t(n) * p.g_ld + c]), p.dt_bias[c]);
-    gin = fmul(p.lb, fused_sigm(fmul(expf(p.A_log[h]), x)));
+  uint16_t g_raw = 0, b_raw = 0;
+  float g_f = 0.f, dtb = 0.f, alog = 0.f, b_f = 0.f;
+  if (p.gate_f) {
+    g_raw = static_cast<const uint16_t *>(p.g)[int64_t(n) * p.g_ld + h * D + tid];
+    dtb = p.dt_bias[h * D + tid];
+    alog = p.A_log[h];
+  } else if (p.g_bf16) {
+    g_raw = static_cast<const uint16_t *>(p.g)[row + tid];
   } else {
-    gin = p.g_bf16 ? bf(static_cast<const uint16_t *>(p.g)[row + tid]) : static_cast<const float *>(p.g)[row + tid];
+    g_f = static_cast<const float *>(p.g)[row + tid];
   }
-  if (p.beta_raw) { // layer.cu beta_fwd_kernel's bf16 output, read back as bf16
-    bin = bf(rn(fused_sigm(bf(static_cast<const uint16_t *>(p.beta)[int64_t(n) * p.beta_ld + h]))));
-  } else {
-    bin = p.beta_bf16 ? bf(static_cast<const uint16_t *>(p.beta)[nh]) : static_cast<const float *>(p.beta)[nh];
-  }
+  if (p.beta_raw) b_raw = static_cast<const uint16_t *>(p.beta)[int64_t(n) * p.beta_ld + h];
+  else if (p.beta_bf16) b_raw = static_cast<const uint16_t *>(p.beta)[nh];
+  else b_f = static_cast<const float *>(p.beta)[nh];
   const int pos = *reinterpret_cast<const int *>(rec + Rec::POS);
   const int j = pos % CL, b = j >> 4, n0 = 16 * b, jj = j - n0;
   const bool entry = b >= 1 && j == n0, close = j == CL - 1;
@@ -290,6 +304,30 @@ __device__ __forceinline__ void decode_row_body(DecRecParams p) {
     }
     cp_commit();
   }
+  // ---- the token's row (independent of the position)
+  uint2 rowin = raw;
+  if constexpr (CONV) {
+    if (warp < 3) {
+      const int part = warp == 0 ? 1 : (warp == 1 ? 0 : 2);  // packed columns are Q, K, V
+      const int c = (part * p.H + h) * D + 4 * lane;
+      if constexpr (TAP_MAJOR)
+        rowin = convolve_four_taps_from(raw, wa, wb, wc, window, p.conv_tap_stride, p.conv_weight + 4 * c);
+      else
+        rowin = convolve_four_from(raw, wa, wb, wc, window, p.conv_weight + 4 * c);
+    }
+  }
+  float gin, bin;
+  if (p.gate_f) {   // layer.cu gate_fwd_kernel, channel c = h * 128 + tid
+    const float x = fadd(bf(g_raw), dtb);
+    gin = fmul(p.lb, fused_sigm(fmul(expf(alog), x)));
+  } else {
+    gin = p.g_bf16 ? bf(g_raw) : g_f;
+  }
+  if (p.beta_raw) { // layer.cu beta_fwd_kernel's bf16 output, read back as bf16
+    bin = bf(rn(fused_sigm(bf(b_raw))));
+  } else {
+    bin = p.beta_bf16 ? bf(b_raw) : b_f;
+  }
   const float gprev = j == 0 ? 0.f : (jj == 0 ? grec[(j - 1) * D + tid] : 0.f);
   if (tid < 64) reinterpret_cast<uint32_t *>(rb + R_ZERO)[tid] = 0u;
   if (tid < 32) {
@@ -299,6 +337,23 @@ __device__ __forceinline__ void decode_row_body(DecRecParams p) {
   if (tid < 64) KKr[tid] = 0.f;
   cp_wait<1>();
   __syncthreads();
+  // Record rows read later in the step, unchanged until then, brought into L2 (a hint; no shared memory) once the
+  // row's own first copies have landed: the state pass's d and v rows < j,
+  // the kg rows < j of the w chain, and at a close the k^ and G rows of the closing transpose and the low planes the
+  // state pass folds.
+  if (tid == 0) {
+    if (j > 0) {
+      l2_prefetch(rec + Rec::DB, j * D * 2);
+      l2_prefetch(rec + Rec::VB, j * D * 2);
+      l2_prefetch(rec + Rec::KGB, j * D * 2);
+    }
+    if (close) {
+      l2_prefetch(rec + Rec::KB, (CL - 1) * D * 2);
+      l2_prefetch(rec + Rec::GB, (CL - 1) * D * 4);
+      l2_prefetch(rec + Rec::SL, uint32_t(SL_BYTES));
+      l2_prefetch(rec + Rec::SC, uint32_t(SC_BYTES));
+    }
+  }
   // ---- row j: k^, q^ (FOLD32), v, beta_j, G_j
   if (warp < 2) {
     float x[4] = {bf(lo16(rowin.x)), bf(hi16(rowin.x)), bf(lo16(rowin.y)), bf(hi16(rowin.y))};
@@ -533,21 +588,34 @@ __device__ __forceinline__ void decode_row_body(DecRecParams p) {
     // transposed [c][i]
     __syncthreads();
     uint16_t *kd = reinterpret_cast<uint16_t *>(smem + OFF_KGT);
-    #pragma unroll 2
-    for (int idx = tid; idx < 64 * 16; idx += RT) {
-      const int r = idx >> 4, c0 = 8 * (idx & 15);
-      const uint4 k8 = r == CL - 1 ? *reinterpret_cast<const uint4 *>(kjrow + c0)
-                    : r < CL ? *reinterpret_cast<const uint4 *>(rec + Rec::KB + (r * D + c0) * 2)
-                    : make_uint4(0u, 0u, 0u, 0u);   // rows past the chunk length are absent: +0
-      const float *gr = (r >= CL - 1) ? Gj : grec + r * D;
-      const float4 ga = *reinterpret_cast<const float4 *>(gr + c0), gb = *reinterpret_cast<const float4 *>(gr + c0 + 4);
-      const float4 ja = *reinterpret_cast<const float4 *>(Gj + c0), jb = *reinterpret_cast<const float4 *>(Gj + c0 + 4);
-      const uint4 image = make_uint4(scale2(k8.x, make_float2(ja.x, ja.y), make_float2(ga.x, ga.y)),
-                     scale2(k8.y, make_float2(ja.z, ja.w), make_float2(ga.z, ga.w)),
-                     scale2(k8.z, make_float2(jb.x, jb.y), make_float2(gb.x, gb.y)),
-                     scale2(k8.w, make_float2(jb.z, jb.w), make_float2(gb.z, gb.w)));
-      auto *dst = reinterpret_cast<uint32_t *>(kd + close_key_row(r) + c0);
-      dst[0] = image.x; dst[1] = image.y; dst[2] = image.z; dst[3] = image.w;
+    // Thread tid owns channels c0 .. c0 + 7 of rows r0 + 8 u (u = 0 .. 7): G_63's words are loaded once, and four
+    // rows' k^ and G words are in flight together (two round trips instead of four). Each element: the same scale2.
+    const int c0 = 8 * (tid & 15), r0 = tid >> 4;
+    const float4 ja = *reinterpret_cast<const float4 *>(Gj + c0), jb = *reinterpret_cast<const float4 *>(Gj + c0 + 4);
+    #pragma unroll
+    for (int u0 = 0; u0 < 8; u0 += 4) {
+      uint4 k8[4];
+      float4 ga[4], gb[4];
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int r = r0 + 8 * (u0 + u);
+        k8[u] = r == CL - 1 ? *reinterpret_cast<const uint4 *>(kjrow + c0)
+                : r < CL ? *reinterpret_cast<const uint4 *>(rec + Rec::KB + (r * D + c0) * 2)
+                : make_uint4(0u, 0u, 0u, 0u);   // rows past the chunk length are absent: +0
+        const float *gr = r >= CL - 1 ? Gj : grec + r * D;
+        ga[u] = *reinterpret_cast<const float4 *>(gr + c0);
+        gb[u] = *reinterpret_cast<const float4 *>(gr + c0 + 4);
+      }
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int r = r0 + 8 * (u0 + u);
+        const uint4 image = make_uint4(scale2(k8[u].x, make_float2(ja.x, ja.y), make_float2(ga[u].x, ga[u].y)),
+                       scale2(k8[u].y, make_float2(ja.z, ja.w), make_float2(ga[u].z, ga[u].w)),
+                       scale2(k8[u].z, make_float2(jb.x, jb.y), make_float2(gb[u].x, gb[u].y)),
+                       scale2(k8[u].w, make_float2(jb.z, jb.w), make_float2(gb[u].z, gb[u].w)));
+        auto *dst = reinterpret_cast<uint32_t *>(kd + close_key_row(r) + c0);
+        dst[0] = image.x; dst[1] = image.y; dst[2] = image.z; dst[3] = image.w;
+      }
     }
     __syncthreads();
     uint16_t *kdt = reinterpret_cast<uint16_t *>(rec + Rec::KB);
@@ -609,10 +677,13 @@ __device__ __noinline__ void close_fold_record(const Tile<stk::VS, 128> Sh, cons
       uint16_t high[4];
       #pragma unroll
       for (int e = 0; e < 4; ++e) high[e] = Sh.at(8 * nt + 2 * t + (e & 1), k0 + g + 8 * (e >> 1));
-      s_join_tile(S[nt], high, rec, ktile, vs * (stk::VS / 8) + nt, lane);
+      s_join_tile_nb(S[nt], high, rec, ktile, vs * (stk::VS / 8) + nt, lane);
+    }
+    asm volatile("" ::: "memory");   // one k-tile's joins (four column tiles) in flight at a time
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
       #pragma unroll
       for (int e = 0; e < 4; ++e) S[nt][e] = fmul(S[nt][e], (e >> 1) ? gl1 : gl0);
-    }
     #pragma unroll
     for (int ks = 0; ks < CL / 16; ++ks) {
       uint32_t ak[4];
