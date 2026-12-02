@@ -6,6 +6,8 @@ from torch import nn
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from .engine import KdaStatePool
 from .spec import CHUNK_LENGTH
@@ -14,6 +16,12 @@ from .spec import CHUNK_LENGTH
 def native_state_shapes(local_heads):
     conv, records = KdaStatePool.state_shapes(1, local_heads)
     return (conv if is_conv_state_dim_first() else conv[::-1]), records
+
+
+class ScheduledKdaBackend(GDNAttentionBackend):
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        return (KVCacheLayout.BLHNC,)
 
 
 class ScheduledKdaStateLayer(nn.Module, MambaBase):
@@ -31,6 +39,9 @@ class ScheduledKdaStateLayer(nn.Module, MambaBase):
     def mamba_type(self):
         return MambaAttentionBackendEnum.GDN_ATTN
 
+    def get_attn_backend(self):
+        return ScheduledKdaBackend
+
     def get_state_shape(self):
         return native_state_shapes(self.heads)
 
@@ -45,7 +56,7 @@ class ScheduledKdaStateLayer(nn.Module, MambaBase):
         # The BF16 sparse leaf addresses latent pages by 512-channel rows. All
         # groups overlay this arena, so request a whole 1024-byte block stride.
         stride = ((spec.page_size_bytes + 1023) // 1024) * 1024
-        return replace(spec, page_size_padded=stride, num_heads=self.heads, num_prefill_checkpoint_blocks=1,
+        return replace(spec, page_size_padded=stride, num_prefill_checkpoint_blocks=1,
                        prefill_checkpoint_alignment=self.get_prefill_checkpoint_alignment())
 
     def bind_kv_cache(self, raw):

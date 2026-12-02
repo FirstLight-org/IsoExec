@@ -57,7 +57,7 @@ def plan(model_config, tp, budget, max_length):
         state_spec = MambaSpec(
             block_size=physical, shapes=(conv, state), dtypes=(torch.bfloat16, dtype),
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN, mamba_cache_mode="align",
-            num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=PAGE, num_heads=heads,
+            num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=PAGE,
         )
         specs = {f"kda.{i}": state_spec for i in kda["kda_layers"]}
         for i in kda["full_attn_layers"]:

@@ -60,6 +60,11 @@ def test_native_manager_retains_aligned_partial_state_and_resets(physical, lengt
     req = request("cold", range(length))
     assert manager.get_computed_blocks(req)[1] == 0
     assert manager.allocate_slots(req, length)
+    from vllm.v1.kv_cache_interface import compute_layout_strides, compute_layer_kv_cache_shape_bytes
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    spec = layer.get_kv_cache_spec(config)
+    assert compute_layer_kv_cache_shape_bytes(spec, 96) == (96, 1, 1, spec.state_content_size_bytes)
+    assert compute_layout_strides(spec,96,1,KVCacheLayout.BLHNC)[1] == spec.page_size_bytes
     table = manager.get_block_ids(req.request_id)[1]
     packet = metadata(config, layer.get_kv_cache_spec(config), [table], [0], [length], "cpu")
     expected = (length - 1) // 64 * 64
