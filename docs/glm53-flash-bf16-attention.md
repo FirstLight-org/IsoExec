@@ -8,7 +8,7 @@ The full checkpoint has 34 KDA layers and 11 sparse NoPE MLA layers. Dense in th
 
 | Operator and boundary | Correctness evidence | Matched timing or remaining gap |
 | --- | --- | --- |
-| Full KDA, local input through O | Official weights, output/state against stock and conv-cache checks. IsoExec uses the declared FP32 TP subtree locally. | Inference mode B8×512 H16/H8 1.203×/1.154× on summed device time. Rolling graph decode B128 H16/H8 with the qualified recurrence and convolution changes is 104.12/84.45 µs (1.233×) and 74.10/52.88 µs (1.401×). Each arm ends at its local O projection, before TP communication. [Official layer controls](#narrow-channel-decode-convolution-for-dim-first-windows-and-fp32-taps) |
+| Full KDA, local input through O | Official weights, output/state against stock and conv-cache checks. IsoExec uses the declared FP32 TP subtree locally. | Inference mode B8×512 H16/H8 1.203×/1.154× on summed device time. With convolution evaluated directly by the row CTA, rolling graph B128 H16/H8 took 98.93/84.19 µs (1.175×) and 71.48/53.36 µs (1.340×). Each arm ends at its local O projection, before TP communication. [Official layer controls](#applying-the-bf16-convolution-in-the-recurrent-row) |
 | KDA Q/K/V, low-rank F/G and beta projections | Four BF16 outputs of the original explicit group matched the stock inputs to recurrence/gating. Packed-versus-explicit tests exercise slots, gradients and graph replays. | Explicit group H16 B64/8×128 eager 1.291×/1.134×. In the released H16/B79 whole-layer CUPTI control all GEMMs including O cost 27.78/28.54 µs. The individual constituent GEMMs have no complete paired breakdown. |
 | KDA causal width-four Q/K/V convolution | Exact decode activations and cache, H16 prefill relative L2 6.89e−6. Trainer input and weight gradients compared. | Official FP32-tap decode graph H16/H8 at B128 took 10.93/10.82 µs (1.009×) and 8.58/8.56 µs (1.003×). H16 8×128 eager prefill was 0.357×. T512 trainer forward/backward was 0.039×/0.296× against three stock launches. |
 | KDA bounded forget gate and sigmoid beta | Fused and explicit evaluations have identical policy outputs and record bytes across chunk closes, H16 and H8. | Included in matched recurrent core and full-layer results. No separately timed pair of equivalent scalar gate implementations. |
@@ -679,6 +679,32 @@ Candidate `3569880d` computes the FP32 product KK(j,i) times beta(j) as each ind
 Times cover each rank-local KDA layer from the hidden input through its local O projection. The paired source control is `971b8af7` with the three state/row improvements, BF16 convolution plan and bytewise prefix transport. The stock column uses the pinned vLLM engine operators, without TP transport in this scope. Five independent checks compare the source arm to frozen outputs and state/cache bytes, including masked, closing and reopened rows. Live outputs and the materialized FP32 final state must also equal the independent whole-sequence trainer forward. The stock comparison reports numerical tolerance separately. The raw entries contain the exact commands, interval medians, clean mask, source digest and kernel traces. [Raw measurements and oracle receipts](glm53-flash-bf16-attention-native.jsonl)
 
 The three rolling full-layer medians improved by 0.52, 0.62 and 0.99 µs, and the fixed medians moved by at most 0.03 µs. Nsight Compute measured 31.232 versus 29.152 µs for the row kernel in its separate replay. The actual four-layer vLLM scheduler ran three cold GSM8K waves at 128 active requests and 32 generated tokens each. Its token and chosen-FP32-logprob hash matched the frozen production source across all 4,096 generated tokens per wave. The cold, cached, reset and whole-sequence trainer-forward oracle also passed. This scheduler run qualifies the four-layer arithmetic and generated outputs. It supplies no paired stock throughput.
+
+### Applying the BF16 convolution in the recurrent row
+
+The SM100 row CTA reads three BF16 history entries per Q, K and V channel directly from each physical page, shifts that window and evaluates the original four FP32 multiplies and three FP32 additions in temporal order. It executes the same SiLU and BF16 rounding before the KDA query/key normalization or value read. The standalone convolution and the subsequent reread of its BF16 output disappear from the decode graph. At H16/B128 that intermediate copy accounts for 3 MiB of logical writes and reads per layer. The path admits aligned channel-major BF16 windows and contiguous FP32 taps. The other supported window layouts and tap formats use the original convolution.
+
+| Released layer 0 (rank-local) | Frozen, µs | Candidate, µs | Stock, µs | Candidate / stock | Convolution + row CUPTI, frozen / candidate, µs | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H16/B128 rolling | 103.20 | 98.93 | 84.19 | 1.175× | 39.52 / 34.14 | 9/9 |
+| H8/B128 rolling | 74.74 | 71.48 | 53.36 | 1.340× | 26.34 / 24.58 | 9/9 |
+| H16/B79 rolling | 80.92 | 78.32 | 67.75 | 1.156× | 29.95 / 27.01 | 9/9 |
+| H8/B167, fixed long histories | 88.06 | 86.02 | 69.63 | 1.235× | 30.66 / 26.94 | 9/9 |
+| H16/B79, fixed close | 178.21 | 176.16 | 71.68 | 2.458× | 48.45 / 45.18 | 9/9 |
+
+Each paired timing starts at the hidden input and ends at the local O projection of the official layer. Stock uses vLLM 0.33.0 with its ordinary numerical program. Rolling intervals advance caches over eight graph replays. Fixed-position intervals restore all caches and sweep L2 before each measurement. The five independent correctness runs compare graph outputs and complete records across masks, closes and reopenings to frozen CUDA. They also compare every live output and materialized final FP32 state to whole-sequence training forward. The convolution tests additionally compare the external window and page canaries byte for byte. Three real four-layer GSM8K waves used 128 live requests with 32 generated tokens each. The output token and selected-FP32-logprob hash matched the previous production implementation, and the cold/cached/reset scheduler checks matched the trainer. A separate run required the new convolution path at every eager or captured decode call, and observed 48 calls including 24 captures, graph row counts [1, 2, 4, 8, 16, 32, 64, 128] and physical convolution page strides of [6136320] BF16 elements. [Frozen source and graph hashes, native errors, per-round and CUPTI measurements](glm53-flash-bf16-attention-native.jsonl)
+
+Use the following one-B200 controls with the pinned vLLM runtime and released checkpoint. The `--convolution` oracle separately checks arbitrary masked lanes, nonzero continuing state, wraparound and all physical convolution bytes.
+
+~~~bash
+git worktree add --detach "$RUN_ROOT/kda-conv-reference" b96c82865b1cd6a24fc9457cceac02ea91acbae2
+git worktree add --detach "$RUN_ROOT/kda-conv-row" HEAD
+cd "$RUN_ROOT/kda-conv-row"
+export PYTHONPATH="$PWD:${SKYRL_REPO}"
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_source_oracle.py --control-tree "$RUN_ROOT/kda-conv-reference" --case rolling79 --convolution
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_source.py --control-tree "$RUN_ROOT/kda-conv-reference" --checkpoint "$GLM_BF16" --heads 16 --batch 128 --rounds 9 --profile --frozen-decode-dispatch
+"$PY" -m pytest -q isoexec/ops/kda/glm_sm100/tests/test_fused_decode_gpu.py::test_convolution_row_dispatch_preserves_both_cache_buffers
+~~~
 
 ### Sparse BF16 trainer backward with coalesced key gathering
 
