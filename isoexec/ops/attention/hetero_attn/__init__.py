@@ -8,3 +8,6 @@ from pathlib import Path
 TREE = Path(__file__).resolve().parent
 KERNELS = TREE / "kernels"
 ORACLE = TREE / "oracle" / "b200_attn_bitwise.json"
+#: The kernels the class runs: IsoExec-modified copies of ``kernels/`` (per-sequence lengths, paged K/V, head dim
+#: 256), each file's status and reason in ``v2/SOURCES.json``. ``kernels/`` stays the byte-identical anchor.
+TREE_V2 = TREE / "v2"
