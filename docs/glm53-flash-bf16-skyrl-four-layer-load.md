@@ -22,3 +22,17 @@ The two 1,024-token BS128 waves produced 260,138 tokens on native in 18.624 s an
 ## Trainer replay of sampled log probabilities
 
 The numerical trainer at `34b376d1` independently rescored each generated token against the input and preceding output tokens received through the SkyRL HTTP interface. At the 1,024-token cap, all 457,299 returned FP32 log probabilities across 448 IsoExec responses matched bit for bit. BS32 contributed 65,024 scores, BS64 contributed 130,642, and BS128 contributed 261,633. The short-output control matched all 14,336 scores across another 448 responses. Each replay record includes the trajectory hash, hash of the wire scores and trainer revision. The four-node optimizer run measures full training-step performance separately. [Per-wave replay receipts](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f.jsonl)
+
+## Repeated short-output controls
+
+On the same physical card, both arms repeated all six short-output waves with a new engine, a disjoint warm-up and the same fixed prompt manifest. The table pools all four accepted waves per arm and retains the original 4.382 s BS64 wave. Both paired sessions completed the native arm first. [Second session, original and repeated pooled results](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f-short-repeat.jsonl)
+
+| Offered requests | Repeat native tokens/s | Repeat IsoExec tokens/s | Four-wave native tokens/s | Four-wave IsoExec tokens/s | Four-wave IsoExec/native time per token |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 4,498.95 | 5,408.53 | 4,239.06 | 5,201.46 | 0.815× |
+| 64 | 5,204.79 | 7,289.55 | 5,596.88 | 1,574.24 | 3.555× |
+| 128 | 6,009.12 | 7,112.69 | 2,244.02 | 4,062.58 | 0.552× |
+
+An additional IsoExec session finished all its HTTP waves before the second native session. Its inner GPU gate returned zero and its shutdown receipt listed zero remaining children. A four-card reservation during the final gate poll gave the outer supervisor exit code 5. That reverse-order pair separately measured 5,388.90, 8,586.29 and 7,767.00 IsoExec tokens/s at BS32, BS64 and BS128. The four-wave table uses only runs whose inner and outer gates both returned zero. [Six completed waves and their two exit statuses](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f-completed-outer-yield.jsonl)
+
+During the successful repeat the external NVML sampler saw peak GPU usage of 144.52 GiB for native and 142.24 GiB for IsoExec at approximately 0.4 s intervals. After the final IsoExec HTTP response, Python’s multiprocessing resource tracker reported that it had restarted and encountered two unrecognized IPC names during cleanup. The shutdown receipt reported no remaining children, the two named objects were absent from host shared memory and the GPU gate returned zero. [Per-service and per-wave sampled GPU usage](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f-short-repeat.jsonl)
