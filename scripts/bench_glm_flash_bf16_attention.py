@@ -491,7 +491,7 @@ def canonical_members(x, width):
     return x.to(torch.int32).masked_fill(x < 0, sentinel).sort(-1).values[..., :width]
 
 
-def cupti_breakdown(call, reset):
+def cupti_breakdown(call, reset, *, intervals=False):
     """Exclusive CUDA kernel durations of a warm provider call. State reset occurs before collection."""
     from collections import defaultdict
     from torch.profiler import ProfilerActivity, profile
@@ -503,14 +503,29 @@ def cupti_breakdown(call, reset):
         result = call()
         torch.cuda.synchronize()
     kernels = defaultdict(list)
+    spans = []
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             kernels[event.name].append(event.device_time_total)
+            if intervals:
+                spans.append((event.time_range.start, event.time_range.end, event.name))
     if not kernels:
         raise RuntimeError("CUPTI returned no device activities")
-    return {"sum_cuda_us": sum(sum(t) for t in kernels.values()),
-            "kernels": sorted(({"kernel": k, "us": sum(ts), "calls": len(ts)} for k, ts in kernels.items()),
-                              key=lambda row: row["us"], reverse=True)}
+    result = {"sum_cuda_us": sum(sum(t) for t in kernels.values()),
+              "kernels": sorted(({"kernel": k, "us": sum(ts), "calls": len(ts)} for k, ts in kernels.items()),
+                                key=lambda row: row["us"], reverse=True)}
+    if spans:
+        names = {row["kernel"]: i for i, row in enumerate(result["kernels"])}
+        spans.sort()
+        origin = previous_end = spans[0][0]
+        idle = 0.
+        for begin, end, _ in spans:
+            idle += max(0., begin - previous_end)
+            previous_end = max(previous_end, end)
+        span = previous_end - origin
+        result["timeline"] = dict(span_us=span, idle_us=idle, covered_us=span-idle,
+                                  intervals=[[names[name], start-origin, end-origin] for start, end, name in spans])
+    return result
 
 
 def measure(args, pair):

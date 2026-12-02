@@ -124,7 +124,7 @@ def main():
     if a.profile:
         for key in names:
             busy = active()
-            profiles[key] = cupti_breakdown(graphs[key].replay, lambda: reset(key))
+            profiles[key] = cupti_breakdown(graphs[key].replay, lambda: reset(key), intervals=True)
             profiles[key]["clean"] = not (busy or active())
     active_lib = Path(ops.extension().__file__)
     root = Path(engine.__file__).resolve().parents[4]
