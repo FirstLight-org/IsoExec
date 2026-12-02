@@ -128,7 +128,8 @@ else
   if [[ $mode == isoexec && -n ${ISOEXEC_PREBUILT_DIR:-} ]]; then
     # The store must hold every IsoExec torch extension for this checkout and toolchain (the trainer loads ones the
     # engine sweep never touches) and every DeepGEMM kernel this declaration derives; the run then only loads them.
-    "$py" -m isoexec.ops.prebuilt verify --dir "$ISOEXEC_PREBUILT_DIR" > "$run/prebuilt-verify.txt" 2>&1 \
+    labels=$("$py" -c 'from isoexec.models.glm5_3_flash.preflight import PREBUILT_LABELS; print(",".join(PREBUILT_LABELS))')
+    "$py" -m isoexec.ops.prebuilt verify --dir "$ISOEXEC_PREBUILT_DIR" --only "$labels" > "$run/prebuilt-verify.txt" 2>&1 \
       || { tail -5 "$run/prebuilt-verify.txt" >&2; echo "the prebuilt store lacks extensions; run the build" >&2; reject; }
     "$py" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$dep" --config "$checkpoint/config.json" \
       --dir "$ISOEXEC_PREBUILT_DIR" > "$run/prebuilt-check.txt" 2>&1 \
