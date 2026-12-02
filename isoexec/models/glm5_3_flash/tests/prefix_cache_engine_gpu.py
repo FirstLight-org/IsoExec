@@ -49,7 +49,7 @@ def micro():
 
 def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None,
         kda_prefill=None, persistent_moe=False, kda_roots=False, max_batched_tokens=256, gsm_waves=1,
-        ablate_kda_root=False, o_control_tree=None):
+        ablate_kda_root=False, o_control_tree=None, kda_convolution=False):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -113,11 +113,16 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         Scheduler.schedule = traced_schedule
 
     kda_calls = []
+    convolution_calls = []
     if kda_mode:
         from isoexec.ops.kda.glm_sm100 import ops as kda_ops
         def trace_kda(name, fn):
             def run_step(q, *args, **kwargs):
-                kda_calls.append((name, q.shape[0], torch.cuda.is_current_stream_capturing()))
+                capturing = torch.cuda.is_current_stream_capturing()
+                kda_calls.append((name, q.shape[0], capturing))
+                if kda_convolution:
+                    window, taps = kwargs["convolution"]
+                    convolution_calls.append((q.shape[0], capturing, window.stride(0), taps.dtype == torch.float32))
                 return fn(q, *args, **kwargs)
             return run_step
         kda_ops.decode_step = trace_kda("explicit", kda_ops.decode_step)
@@ -395,6 +400,14 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         assert any(cap for _, _, cap in kda_calls), kda_calls
         print("GLM_KDA_DECODE", json.dumps(dict(mode=kda_mode, calls=len(kda_calls),
               captures=sum(cap for _,_,cap in kda_calls), rows=sorted({n for _,n,_ in kda_calls}))), flush=True)
+    if kda_convolution:
+        assert kda_calls and len(convolution_calls) == len(kda_calls)
+        assert {capture for _, capture, _, _ in convolution_calls} == {False, True}
+        assert all(fp32 for _, _, _, fp32 in convolution_calls)
+        print("GLM_KDA_CONV_ROW", json.dumps(dict(calls=len(convolution_calls),
+              captures=sum(cap for _, cap, _, _ in convolution_calls),
+              rows=sorted({n for n, _, _, _ in convolution_calls}),
+              physical_page_strides=sorted({s for _, _, s, _ in convolution_calls}))), flush=True)
     if length_mode:
         assert {mode for mode, _, _ in length_calls} == {length_mode}
         assert any(cap for _, _, cap in length_calls)
