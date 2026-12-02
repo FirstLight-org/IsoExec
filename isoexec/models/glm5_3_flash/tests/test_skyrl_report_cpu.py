@@ -137,7 +137,7 @@ def test_legacy_console_and_control_acceptance(comparison):
     assert not report.compare(root, "bf16")["accepted"]
 
 
-def test_full_bf16_tp8_context_accounts_for_equal_prefix_pages():
+def test_full_bf16_tp8_context_accounts_for_layer_payloads():
     from isoexec.models.glm5_3_flash import config, preflight
 
     raw = json.loads((Path(__file__).parent / "fixtures/config.json").read_text())
@@ -150,6 +150,6 @@ def test_full_bf16_tp8_context_accounts_for_equal_prefix_pages():
     for cached_tokens in (2047, 2048):
         needed = preflight.check_memory(report, geom, dep, inventory, cached_tokens, "engine",
                                         free_total=(100 << 30, 180 << 30))
-        assert needed == 2_209_075_200 and not report.failed
+        assert needed == 1_705_123_840 and not report.failed
     inventory["other_bytes"] = 1024
     assert preflight.weight_bytes(inventory, "trainer", "bf16_master")["training"] == 2048

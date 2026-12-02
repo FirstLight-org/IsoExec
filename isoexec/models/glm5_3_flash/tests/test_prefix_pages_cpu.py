@@ -93,3 +93,38 @@ def test_causal_selector_requires_bounded_native_bf16_geometry(monkeypatch):
         layer.engine_step(None, table, None, None, packet, None, project_out=False)
         assert calls == [not expect_short, expect_short]
         calls.clear()
+
+
+def test_distinct_physical_page_sizes_share_one_scheduler_group():
+    import json
+    from pathlib import Path
+
+    from isoexec.models.glm5_3_flash import config, engine
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+    raw = json.loads((Path(__file__).parent / "fixtures/config.json").read_text())
+    raw.pop("quantization_config")
+    geom = config.geometry(raw)
+    for tp in (1, 2, 4, 8):
+        vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=True, block_size=64),
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+            compilation_config=SimpleNamespace(static_forward_context={}),
+            model_config=SimpleNamespace(max_model_len=2048),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+            speculative_config=None,
+        )
+        sizes = []
+        for i, kind in enumerate(geom.layers):
+            layer = SimpleNamespace(geom=geom, deployment=SimpleNamespace(latent_cache="bf16"),
+                                    is_kda=kind == config.LAYER_KDA)
+            state = engine.bind_layer_state(layer, vllm_config, f"model.layers.{i}")
+            sizes.append(state.layer.get_kv_cache_spec(vllm_config).page_size_bytes)
+        context = vllm_config.compilation_config.static_forward_context
+        specs = {name: layer.get_kv_cache_spec(vllm_config) for name, layer in context.items()}
+        group, = get_kv_cache_groups(vllm_config, specs)
+        assert set(group.layer_names) == set(specs)
+        assert group.kv_cache_spec.block_size == 64
+        assert sizes.count(102400) == 11
+        assert sizes.count(12272640 // tp) == 34
+        assert group.kv_cache_spec.page_size_bytes == sum(sizes)

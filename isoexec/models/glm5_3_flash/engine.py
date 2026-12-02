@@ -1,7 +1,7 @@
 """vLLM engine binding of the GLM-5.3-Flash layers: cache layers registered with vLLM, the per-step call and the private pools.
 
-With automatic prefix caching, every layer instead registers a 64-token MLAAttentionSpec with identical
-page width, large enough for the local KDA record and convolution windows. A KDA layer aliases its
+With automatic prefix caching, each layer registers a 64-token MLAAttentionSpec sized for its
+local payload. vLLM groups their logical pages under one block table. A KDA layer aliases its
 assigned vLLM storage directly. Sparse caches retain their buffers indexed by the same block ids.
 Completed pages are immutable. A continuation transfers its preceding page's KDA state before the
 next page's first token. Under PIECEWISE, embedding and final normalization are captured, while
@@ -249,9 +249,11 @@ def kda_state_bytes(geom, tp: int = 1) -> int:
     return hl * rec + cd * ck * 2
 
 
-def prefix_record_bytes(geom, latent_cache: str, tp: int) -> int:
-    """Bytes per token per layer in the uniform 64-token page used by the prefix-cached engine."""
-    return max(record_bytes(geom, latent_cache), -(-kda_state_bytes(geom, tp) // BLOCK_SIZE))
+def prefix_record_bytes(geom, latent_cache: str, tp: int, *, kda: bool) -> int:
+    """Token stride of a sparse record or a 64-token KDA checkpoint on this rank."""
+    if kda:
+        return -(-kda_state_bytes(geom, tp) // BLOCK_SIZE)
+    return record_bytes(geom, latent_cache)
 
 
 def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
@@ -270,10 +272,8 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
     comp = vllm_config.compilation_config
     paged = bool(getattr(cc, "enable_prefix_caching", False))
     if paged:
-        # All cache layers use the same scheduler group and block ids. Size the
-        # physical pages for the largest record, including its convolution carry.
         tp = vllm_config.parallel_config.tensor_parallel_size
-        width = prefix_record_bytes(layer.geom, layer.deployment.latent_cache, tp)
+        width = prefix_record_bytes(layer.geom, layer.deployment.latent_cache, tp, kda=layer.is_kda)
         cache = sparse_cls(f"{layer_prefix}.{'kda.state' if layer.is_kda else 'sparse.cache'}", width, cc, comp)
     elif layer.is_kda:
         tp = 1 if layer.placement is None else layer.placement.tp.size

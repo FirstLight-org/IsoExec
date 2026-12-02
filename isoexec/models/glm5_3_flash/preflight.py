@@ -313,11 +313,11 @@ def check_memory(rep, geom, dep, inv: dict, max_tokens_per_gpu: int, side: str =
     if not geom.checkpoint_fp8 and dep.prefix_caching and side == "engine":
         from .engine import BLOCK_SIZE, prefix_record_bytes
 
-        # The prefix-cached KDA and sparse layers share a page geometry. A complete page of every
-        # layer reserves the larger of the sparse payload and the KDA state on this TP rank.
-        width = prefix_record_bytes(geom, dep.latent_cache, dep.engine.tp)
+        # The scheduler gives these layers the same block IDs. Physical bytes vary with the layer.
+        width = sum(prefix_record_bytes(geom, dep.latent_cache, dep.engine.tp, kda=kind == gcfg.LAYER_KDA)
+                    for kind in geom.layers)
         pages = -(-max_tokens_per_gpu // BLOCK_SIZE)
-        caches = pages * BLOCK_SIZE * width * len(geom.layers)
+        caches = pages * BLOCK_SIZE * width
     w = weight_bytes(inv, side, dep.projection)
     need = w["total"] + caches + graphs
     if free_total is None:
