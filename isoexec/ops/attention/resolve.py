@@ -116,6 +116,21 @@ def resolve(
         if gate not in GATES:
             raise refuse(op, site=site, asked={"gate": gate}, on_offer=tuple(GATES),
                          why="the two gate impls are different functions, so neither substitutes for the other.")
+        from isoexec.ops import _op_class
+
+        op_class = _op_class.requested()
+        if op_class is not None:
+            # The heterogeneous class: a kernel from one source on both devices, not a host-compiled function.
+            import importlib
+
+            from isoexec.ops.attention import hetero_recipe_gate as recipe
+
+            if gate != recipe.GATE:
+                raise refuse(op, site=site, asked={"gate": gate, "op_class": op_class}, on_offer=(recipe.GATE,),
+                             why="the heterogeneous class implements the sigmoid gate only.")
+            fn = importlib.import_module(f"isoexec.ops.attention.gate_{op_class}.ops").sigmoid_gate
+            return resolution(op, recipe.IMPL_ID, fn, provider=f"ops.attention.gate_{op_class}", site=site,
+                              inputs={"recipe_digest": recipe.digest()})
         impl, symbol = GATES[gate]
         from isoexec.ops.attention import attention_gate
 

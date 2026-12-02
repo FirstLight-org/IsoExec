@@ -35,6 +35,7 @@ RECIPES: dict[str, str] = {
     "norms.rms": "isoexec.ops.norms.hetero_recipe",
     "norms.gated_out": "isoexec.ops.norms.hetero_recipe",
     "mlp.act": "isoexec.ops.mlp.hetero_recipe",
+    "attention.gate": "isoexec.ops.attention.hetero_recipe_gate",
 }
 
 #: ``ops/_dispatch`` seam -> {class: kernel package under ``isoexec.ops``}.

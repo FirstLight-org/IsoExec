@@ -61,4 +61,7 @@ _SPARSE: tuple[ImplSpec, ...] = (
     ImplSpec(op="attention.dsa.indexer_bwd", impl_id="sm100_dsa_indexer_bwd_v1", version=1, supported_archs=_SM100),
 )
 
-__getattr__ = family_impls(__name__, "rope", "gqa", own=_CORE + _SPARSE)
+# The heterogeneous op class's output gate (gate_sm90_100 / gate_sm100_90): one declaration both sides bind.
+from isoexec.ops.attention.hetero_recipe_gate import IMPLS as _HETERO_GATE_IMPLS  # noqa: E402
+
+__getattr__ = family_impls(__name__, "rope", "gqa", own=_CORE + _SPARSE + _HETERO_GATE_IMPLS)

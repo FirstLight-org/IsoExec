@@ -1,0 +1,73 @@
+{
+ "env": {
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "sm": "90",
+  "toolkit": "13.0",
+  "torch": "2.14.0+cu130"
+ },
+ "recipe": {
+  "digest": "bfdb83030c6aad459ae9f6e9",
+  "recipe": "hetero_sigmoid_gate_v1",
+  "version": 1
+ },
+ "records": {
+  "gate|all-bf16-gates": {
+   "in": "f47bd71d164fbfb7198d97ecf44e999de571818bcc1180dc6013f1889dc8e061",
+   "out": "25714c769dae91f5fd3c30a93a2d725979546bff5c30f771d064a36109ca9332"
+  },
+  "gate|hq=12|tp=2|T=1": {
+   "in": "2f9aca73586a03c15d73598f3a713572a020fecec64b380455cc481e11f6a905",
+   "out": "ad344479690f49c83b20baac98f99752d9de9d7c902b7dd55761455d5e869e2a"
+  },
+  "gate|hq=12|tp=2|T=2048": {
+   "in": "788c460df39cf8f2a0d965ce829222a1bb19b92316aa85426a94278d1abae043",
+   "out": "ec99fbb54d43b9c4856129dea6106a0a999e7268742f3c95cdcd105e178ef454"
+  },
+  "gate|hq=12|tp=2|T=256": {
+   "in": "edd9c32cb2c40bcf3fb6de956eca4d92dd13c614d54c357b89e17d9b836d7c2b",
+   "out": "2867e016a7a3349a7a44b200ca92c89fd032824ee96b6afc791eb00fb634d59f"
+  },
+  "gate|hq=12|tp=2|T=64": {
+   "in": "44571db5f4127d6d58a99a57d16466f32b561c0408370c3d2a32391bd0267276",
+   "out": "049b495e187caacade5a60c6055e3df90e74c672367bb0de3703a6e09b5dbdc8"
+  },
+  "gate|hq=24|tp=1|T=1": {
+   "in": "6ecd9c11756e42054a55db0b6694a59b8bb1d6a3becaafd8dafeadd34b6d38fa",
+   "out": "72920c7429406704dede39fab0f6f97ad1dcd5a9edf503268d69c6a46ac539e3"
+  },
+  "gate|hq=24|tp=1|T=2048": {
+   "in": "a34b2be5a16d6d8f71aab498dc407032f0d25aebeb5cbdea5e803881bd04465d",
+   "out": "a817e15eefd44746474b912cd5982b1e6386fbc558a3f45bffdcbab38e53a1a0"
+  },
+  "gate|hq=24|tp=1|T=256": {
+   "in": "753199e9eb0a84dc88431b46cd804fe725f317385759bad06e6d01ed20944d3f",
+   "out": "b8aaa38957fbcd31bfd10727c43b88c9f1bb2160b7d1011946231a57547a4ca1"
+  },
+  "gate|hq=24|tp=1|T=64": {
+   "in": "4dbfe3f280c675dfaf7cf2e51403dcc1a73d699f87abe5b25543d3d383ac5c2d",
+   "out": "1c0ddaff8eaaf5aee9bf97ecd701b3dc171599ca443978b7958eb8c563a6f638"
+  },
+  "gate|hq=3|tp=8|T=64": {
+   "in": "731b6f88dc2bea0bca53589c37a75dc0ba1dd3a3a75acd5db407b0f61f06c12d",
+   "out": "9434936f5db92be9d8e5efce46a752b8cd6e81a9d469d20197c7ceebaf4a5cd9"
+  },
+  "gate|hq=6|tp=4|T=1": {
+   "in": "a64945c7e435a63062bacdbf69adbf661b2d503f19ca84347e42652e66bc2a5b",
+   "out": "ecec02aa2c46f9cf4c998cba83afcbd813d13610b50102659205623972349efd"
+  },
+  "gate|hq=6|tp=4|T=2048": {
+   "in": "e894b54f1c8c75cfd17240d009ac927f59f77175c6be148a6059d18a97365704",
+   "out": "560b5b984a423b34840f180d0d87f2285713f198b866f5d79fbb8fc79d915f34"
+  },
+  "gate|hq=6|tp=4|T=256": {
+   "in": "6fa1bf3256553d85115fb9663b251e2b89d535ddec284160a4e139e492d71d2e",
+   "out": "8c67a5e977e66d2325444ed5a852b2458d3a2768ccd5a85ed1e2f19445e91106"
+  },
+  "gate|hq=6|tp=4|T=64": {
+   "in": "956f13717d703cb1a1dc7deba0c92cba32df2e48d419e29b44bdbe65807a887b",
+   "out": "79ce81578c8c4920534793fb1bf2484120ca00c23174f96cc0f070b18fa86c89"
+  }
+ },
+ "suite": "isoexec_hetero_attention_gate_scenarios",
+ "written_by": "gate_sm90_100 on sm90 (isoexec.ops.attention.hetero_gate.battery.write_bundle)"
+}
