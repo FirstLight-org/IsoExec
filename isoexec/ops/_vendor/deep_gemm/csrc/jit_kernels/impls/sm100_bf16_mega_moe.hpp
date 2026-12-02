@@ -31,6 +31,62 @@ static CUtensorMap make_isoexec_split_l1_desc(const torch::Tensor& t, const int&
                             batch_stride, swizzle_mode);
 }
 
+// IsoExec: the JIT specialization of one BF16 MegaMoE launch, from host integers only (no tensor, no launch). The
+// launch below and the compile-only entry (`mega::bf16_mega_moe_isoexec_compile`, which prebuilds every tile geometry
+// of a placement on one GPU, peers or not) both generate their source here: the same source, the same cache key.
+static auto compile_sm100_bf16_mega_moe(
+    const MegaMoEConfig& config,
+    const int& num_max_tokens_per_rank, const int& hidden, const int& intermediate_hidden,
+    const int& num_experts, const int& num_shared_experts, const int& num_topk,
+    const int& num_sms, const int& num_ranks,
+    const float& activation_clamp, const bool& fast_math,
+    const bool& isoexec_canonical, const bool& weight_after_down, const int& gate_segments, const bool& replicated
+) {
+    return jit->compile("sm100_bf16_mega_moe", std::format(R"(
+#include <deep_gemm/impls/sm100_bf16_mega_moe.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&sm100_bf16_mega_moe_impl<
+        {},
+        {}, {},
+        {}, {},
+        {}, {}, {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        {}, {}, {},
+        {}, {},
+        {},
+        {},
+        {}, {}, {}, {}
+    >);
+}};
+)", num_max_tokens_per_rank,
+        hidden, intermediate_hidden,
+        num_experts, num_shared_experts,
+        num_topk,
+        config.block_m, config.block_n, config.block_k,
+        config.store_block_m_l1,
+        config.num_ring_tokens,
+        config.num_stages,
+        config.num_bytes_per_pull,
+        config.num_dispatch_threads, config.num_non_epilogue_threads, config.num_epilogue_threads,
+        num_sms, num_ranks,
+        to_string(activation_clamp),
+        fast_math ? "true" : "false",
+        isoexec_canonical ? "true" : "false",
+        weight_after_down ? "true" : "false", gate_segments, replicated ? "true" : "false"),
+        // Canonical arithmetic must not inherit contraction/FTZ overrides.
+        isoexec_canonical ? deep_jit::cuda::CompilerOptions{
+            .fast_math = false,
+            .extra_nvcc_flags = {"--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"}
+        } : deep_jit::cuda::CompilerOptions{});
+}
+
 static void sm100_bf16_mega_moe(
     const torch::Tensor& y,
     const torch::Tensor& l1_acts, const torch::Tensor& l2_acts,
@@ -119,49 +175,10 @@ static void sm100_bf16_mega_moe(
     const auto num_sms = get_num_sms_for_mega_moe();
 
     // Compile
-    const auto kernel = jit->compile("sm100_bf16_mega_moe", std::format(R"(
-#include <deep_gemm/impls/sm100_bf16_mega_moe.cuh>
-
-using namespace deep_gemm;
-
-static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&sm100_bf16_mega_moe_impl<
-        {},
-        {}, {},
-        {}, {},
-        {}, {}, {},
-        {},
-        {},
-        {},
-        {},
-        {},
-        {}, {}, {},
-        {}, {},
-        {},
-        {},
-        {}, {}, {}, {}
-    >);
-}};
-)", num_max_tokens_per_rank,
-        hidden, intermediate_hidden,
-        num_experts, num_shared_experts,
-        num_topk,
-        config.block_m, config.block_n, config.block_k,
-        config.store_block_m_l1,
-        config.num_ring_tokens,
-        config.num_stages,
-        config.num_bytes_per_pull,
-        config.num_dispatch_threads, config.num_non_epilogue_threads, config.num_epilogue_threads,
-        num_sms, num_ranks,
-        to_string(activation_clamp),
-        fast_math ? "true" : "false",
-        isoexec_canonical ? "true" : "false",
-        weight_after_down ? "true" : "false", gate_segments, replicated != nullptr ? "true" : "false"),
-        // Canonical arithmetic must not inherit contraction/FTZ overrides.
-        isoexec_canonical ? deep_jit::cuda::CompilerOptions{
-            .fast_math = false,
-            .extra_nvcc_flags = {"--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"}
-        } : deep_jit::cuda::CompilerOptions{});
+    const auto kernel = compile_sm100_bf16_mega_moe(
+        config, num_max_tokens_per_rank, hidden, intermediate_hidden, num_experts, num_shared_experts, num_topk,
+        num_sms, num_ranks, activation_clamp, fast_math, isoexec_canonical, weight_after_down, gate_segments,
+        replicated != nullptr);
 
     // Launch
     jit->launch(

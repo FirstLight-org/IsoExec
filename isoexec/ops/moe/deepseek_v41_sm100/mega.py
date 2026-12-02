@@ -54,6 +54,9 @@ IMPLEMENTATION = "vendored_deepgemm_sm100_canonical_bf16_mega_v1"
 MMA_TYPE = "bf16xbf16"
 #: rows per rank one call serves without chunking (larger calls run as equal chunks)
 MAX_ROWS_PER_RANK = 8192
+#: ``SymmBuffer``'s per-rank row alignment: ``layout::kLCMCandidateBlockM``, the LCM of the candidate BLOCK_M (checked
+#: against the extension's by ``compile_geometries``)
+TOKEN_ALIGNMENT = 1920
 #: The prep -> MegaMoE -> gather chain launches without programmatic dependent launch.
 PDL = False
 #: The replicated-input MegaMoE launches as a programmatic dependent of the router (``ISOEXEC_MEGA_PDL=0``: off).
@@ -228,13 +231,58 @@ class Workspace:
 
     def geometries(self) -> list[int]:
         """One representative per-rank row count for each distinct tile geometry (JIT specialization)."""
-        seen, out = set(), []
-        for n in range(1, self.cap + 1):
-            b = self.block_m(n)
-            if b not in seen:
-                seen.add(b)
-                out.append(n)
-        return out
+        return tile_geometries(self.block_m, self.cap)
+
+
+def tile_geometries(block_m, cap: int) -> list[int]:
+    """The first per-rank row count of each distinct ``block_m(n)`` over ``n`` in ``[1, cap]``: what ``warm`` and
+    ``warm_replicated`` launch, and ``compile_geometries`` compiles."""
+    seen, out = set(), []
+    for n in range(1, cap + 1):
+        b = block_m(n)
+        if b not in seen:
+            seen.add(b)
+            out.append(n)
+    return out
+
+
+def capacity(rows_per_rank: int) -> int:
+    """Rows per rank of the workspace ``Workspace.prepare(rows_per_rank=...)`` makes (``SymmBuffer`` aligns them): a
+    template constant of every kernel it launches."""
+    return -(-int(rows_per_rank) // TOKEN_ALIGNMENT) * TOKEN_ALIGNMENT
+
+
+def compile_geometries(world: int, num_experts: int, top_k: int, hidden: int, intermediate: int, rows_per_rank: int,
+                       *, replicated: bool, schedule: ExpertSchedule, limit: float) -> list[int]:
+    """Compile (or load from the JIT cache) on the current device every kernel a workspace of this placement needs:
+    the SM locality probe its construction runs (``Workspace.__init__``: ``destroy_localizer`` probes the SM locality
+    map, a JIT kernel launched on this device alone, where the device offers localization) and every kernel ``warm``
+    (``replicated``: ``warm_replicated``) launches on it, one per tile geometry, with the same specializations and
+    sources as those launches (``bf16_mega_moe_isoexec_compile``). No group, symmetric buffer or MegaMoE launch: the
+    kernel is a template of host integers (the EP degree among them) and of the device's SM count and arch, so one
+    GPU compiles an EP group's kernels. Rank-local. Returns the BLOCK_M of each geometry, ascending row counts."""
+    check_geometry(num_experts, hidden, intermediate)
+    if num_experts % world:
+        raise ValueError(f"{num_experts} experts do not split over EP = {world}")
+    dg = _dg()
+    dg.locality_domain.destroy_localizer()
+    if int(dg.get_token_alignment_for_mega_moe()) != TOKEN_ALIGNMENT:
+        raise RuntimeError(f"MegaMoE's token alignment is {dg.get_token_alignment_for_mega_moe()}, not "
+                           f"TOKEN_ALIGNMENT = {TOKEN_ALIGNMENT}")
+    cap = capacity(rows_per_rank)
+
+    def block_m(n):
+        return int(dg.get_block_m_for_mega_moe(world, num_experts, cap, n, top_k, MMA_TYPE))
+
+    out = []
+    for n in tile_geometries(block_m, cap):
+        got = int(dg.bf16_mega_moe_isoexec_compile(world, num_experts, cap, n, top_k, hidden, intermediate,
+                                                   float(limit), schedule.weight_after_down, schedule.gate_segments,
+                                                   bool(replicated)))
+        if got != block_m(n):
+            raise RuntimeError(f"BF16 MegaMoE compile of {n} rows per rank chose BLOCK_M {got}, the launch {block_m(n)}")
+        out.append(got)
+    return out
 
 
 def masters(gate_up, down, shared=None):
@@ -465,5 +513,5 @@ def check_expert_map(emap, world, rank):
 
 
 __all__ = ["IMPLEMENTATION", "MAX_ROWS_PER_RANK", "ExpertSchedule", "Workspace", "check_expert_map", "check_geometry",
-           "check_no_grad_pass", "chunks", "experts", "experts_replicated", "masters", "max_rows_per_rank",
-           "route_select", "warm", "warm_replicated"]
+           "capacity", "check_no_grad_pass", "chunks", "compile_geometries", "experts", "experts_replicated", "masters",
+           "max_rows_per_rank", "route_select", "tile_geometries", "warm", "warm_replicated"]

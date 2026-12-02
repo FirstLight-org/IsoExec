@@ -49,8 +49,11 @@ checkpoint under ``projection: bf16_master``: ``_bf16_rows`` below):
                    region plan; every other one ``deepgemm_sm100.bf16`` serves is a ``gemm`` (below the incumbent's
                    wide-N, few-row range); o_proj and dense down run pik's row-parallel tree, a ``seg_leaf`` with a
                    mutable weight where pik picks its DeepGEMM leaf tree (``row_parallel_leaves``); the mHC
-                   coefficients' four-launch path (above ``policy_split``'s fused bound) is a ``seg_partials``; the
-                   experts run MegaMoE, which compiles its geometries at placement (nothing to sweep)
+                   coefficients' four-launch path (above ``policy_split``'s fused bound) is a ``seg_partials``
+    MegaMoE        (``glm_bf16_mega_moe``, the engine of a BF16 checkpoint) the persistent expert kernel
+                   ``bf16_mega.prepare`` places where the EP group is the TP group (or EP 1), per ``bf16_mega.plan``:
+                   the EP degree, rows per rank (the step's rows over EP), replicated-input or dispatch protocol, the
+                   post-down schedule and the clamp; one kernel per tile geometry of that workspace (below)
     router         (``glm_router``) the production ``seams.route_forward`` at EVERY row count 1..M of a step: its
                    MegaGate launch plan (gate warps, CTA pair, waves) and the two-launch path's GEMM layout both
                    follow the row count, and the plan is not a function of ceil(M / 16), so the grid is every M.
@@ -88,6 +91,13 @@ never compiled in: only the layout is.
   alignment (16, 32, 64, 128) and every weight-gradient bucket once: complete at ANY row count, so the 4,608
   routes of a 512-seat decode step need no kernel of their own.
 
+* MegaMoE (``glm_bf16_mega_moe``): the kernel's template holds the EP degree, the per-rank capacity, the experts'
+  shape, the schedule, the device's SM count and the tile config the heuristic picks from the per-rank rows; only
+  BLOCK_M (and what follows from it) varies with the rows, so the workspace's tile geometries over ``[1, capacity]``
+  (``mega.tile_geometries``: what ``warm`` / ``warm_replicated`` launch at placement) are every kernel at ANY row
+  count. ``mega.compile_geometries`` compiles them with no group, buffer or launch (the source a launch generates,
+  ``bf16_mega_moe_isoexec_compile``): one GPU sweeps and replays an EP 8 engine's kernels.
+
 ``--sweep`` writes ``STORE/glm53_sweep.json``: per signature the largest M covered (and the device's SM count, which
 enters every layout). ``preflight`` derives the list of the declaration in force and refuses a store whose record
 lacks a signature or covers fewer rows (``PREBUILT_SWEEP_MISSING``, naming the first one).
@@ -111,7 +121,7 @@ GRID = 16                                    #: the layout of a plain GEMM is a 
 M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf", "seg_linear", "seg_partials")
 EVERY_M = ("glm_router",)                    #: launched at every row count (no class theory)
 #: launched by ``_launch`` here, not ``jit_warm`` rows (never recorded in ``dg-shapes.jsonl``)
-LOCAL_KINDS = ("glm_router", "glm_bf16_wgrad", "glm_bf16_owner_train")
+LOCAL_KINDS = ("glm_router", "glm_bf16_wgrad", "glm_bf16_owner_train", "glm_bf16_mega_moe")
 SIDES = ("engine", "trainer")
 B200_SMS = 148                               #: SM count the CPU derivation assumes (pik's leaf-tree choice reads it)
 _DTYPE = {True: "float32", False: "bfloat16"}
@@ -164,7 +174,7 @@ def _bf16_rows(add, geom, dep, tp: int, rows: int, inference: bool, sms: int) ->
       says so (FP32 subtree root at TP > 1, the BF16 root at TP 1)
     * the mHC split's 24-wide projection (``mhc_sm100.policy_split``): DeepGEMM's segment partials above the fused
       split's rows (the grid also launches the classes below, which the fused split serves)
-    The experts run MegaMoE, which compiles every tile geometry at placement (``bf16_mega.prepare``)."""
+    The engine's experts run MegaMoE (``_bf16_mega_rows``)."""
     from isoexec.ops.mm.deepgemm_sm100 import bf16 as dg_bf16
     from isoexec.ops.mm.mm_sm100 import segments
     from isoexec.ops.residual.mhc_sm100 import policy_split
@@ -202,6 +212,28 @@ def _bf16_rows(add, geom, dep, tp: int, rows: int, inference: bool, sms: int) ->
     if not all(policy_split.fused_available(hidden, proj.G, lanes, visits, r) for r in (1, rows)):
         add({"kind": "seg_partials", "n": 24, "k": 4 * hidden, "segments": proj.G, "noswap": True,
              "single_n_tile": True, "stable_weight": False, "inference": inference}, rows)
+
+
+def _bf16_mega_rows(add, geom, dep, place, rows: int) -> None:
+    """The ENGINE's persistent MegaMoE (``bf16_mega.prepare`` at engine preparation) under ``place``: placed where
+    the EP group is the TP group (EP 1: no group; at DP > 1 the EP group spans the DP ranks, which keep the rollout
+    exchange), with ``bf16_mega.plan``'s workspace for ``rows``-row steps (keyed by its aligned per-rank capacity,
+    which the kernels hold). One signature: every tile geometry of that workspace (``mega.compile_geometries``)."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega
+
+    from . import bf16_mega
+
+    if place.ep > 1 and (place.tp != place.ep or place.dp > 1):
+        return
+    planned = bf16_mega.plan(geom.n_routed_experts, geom.hidden, geom.moe_intermediate_size, place.ep, rows,
+                             dep.target_batch)
+    if planned is None:
+        return
+    add({"kind": "glm_bf16_mega_moe", "ranks": place.ep, "experts": geom.n_routed_experts,
+         "top_k": geom.num_experts_per_tok, "hidden": geom.hidden, "inter": geom.moe_intermediate_size,
+         "capacity": mega.capacity(planned.rows_per_rank), "replicated": planned.replicated,
+         "gate_segments": planned.schedule.gate_segments, "weight_after_down": planned.schedule.weight_after_down,
+         "limit": bf16_mega.LIMIT, "inference": True}, 1)
 
 
 def _source(*relative: str) -> str:
@@ -318,6 +350,8 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, sides=SIDES, eng
 
         if bf16_layers:
             _bf16_rows(add, geom, dep, tp, rows, inference, sms)
+            if side == "engine" and "sparse" in mlps:
+                _bf16_mega_rows(add, geom, dep, place, rows)
             if side == "trainer":
                 _bf16_trainer_rows(add, geom, dep, tp, ep, rows)
         if gcfg.LAYER_SPARSE in kinds and not bf16_layers:
@@ -433,7 +467,7 @@ def build_identity() -> dict:
     ops = Path(prebuilt.__file__).parent
     wrappers = ("mm/deepgemm_sm100/bf16.py", "mm/deepgemm_sm100/jit_warm.py",
                 "mm/deepgemm_sm100/ops.py", "mm/deepgemm_sm100/segtree.py", "kda/glm_sm100/engine.py",
-                "mm/glm_fp8_sm100/ue8m0.py", "moe/glm_checkpoint_sm100/ue8m0.py")
+                "mm/glm_fp8_sm100/ue8m0.py", "moe/glm_checkpoint_sm100/ue8m0.py", "moe/deepseek_v41_sm100/mega.py")
     return {"deepgemm": source_digest(), "toolchain": prebuilt.toolchain(), "triton": version("triton"),
             "deepgemm_launch": {"pdl": dg_ops.PDL, "early": dg_ops.EARLY, "leaf_register_partials": segtree.LEAF_REGS},
             "wrappers": {name: hashlib.sha256((ops / name).read_bytes()).hexdigest() for name in wrappers}}
@@ -626,6 +660,13 @@ def _launch(row: dict, m: int, pool: dict, device) -> None:
         return
     if row["kind"] == "glm_bf16_owner_train":
         _owner_train(row, device)
+        return
+    if row["kind"] == "glm_bf16_mega_moe":
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega
+
+        mega.compile_geometries(row["ranks"], row["experts"], row["top_k"], row["hidden"], row["inter"],
+                                row["capacity"], replicated=row["replicated"], limit=row["limit"],
+                                schedule=mega.ExpertSchedule(row["gate_segments"], row["weight_after_down"]))
         return
     from isoexec.ops.mm.deepgemm_sm100 import jit_warm
 
