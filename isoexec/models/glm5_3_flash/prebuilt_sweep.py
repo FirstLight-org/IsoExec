@@ -7,6 +7,7 @@
                                                          point again; a kernel the store lacks is a named refusal
         ... --extra '{"kind": ...}:M'                    one more signature beside the derived list (not a hosted
                                                          layer's kernel: e.g. the tests' in-process oracle head)
+        ... --kind seg_leaf [--kind ...]                 only these signature kinds (list, sweep or replay a subset)
 
 What is derived (``signatures``): every DeepGEMM JIT signature (the rows of ``ops/mm/deepgemm_sm100/jit_warm``:
 kernel kind, static shape, segment count, output dtype, inference / grad mode) and every shape-specialised Triton
@@ -380,6 +381,8 @@ def main(argv=None) -> int:
     ap.add_argument("--sweep", action="store_true", help="GPU: compile every kernel of the list into the store")
     ap.add_argument("--replay", action="store_true", help="GPU, ISOEXEC_PREBUILT_ONLY=1: launch the grid again")
     ap.add_argument("--all", action="store_true", help="sweep signatures the record already covers too")
+    ap.add_argument("--kind", action="append", default=[],
+                    help="only these signature kinds (e.g. seg_leaf, seg_linear): list / sweep / replay a subset")
     ap.add_argument("--extra", action="append", default=[], metavar="JSON:M",
                     help="one more signature (a jit_warm row) and its largest M, beside the derived list: a kernel "
                          "that is not a hosted layer's, e.g. the in-process oracle's BF16 head GEMM of the tests")
@@ -397,6 +400,8 @@ def main(argv=None) -> int:
         row, _, m = item.rpartition(":")
         need[_key(json.loads(row))] = max(need.get(_key(json.loads(row)), 0), int(m))
         print(f"[glm53-sweep] extra (not derived from a declaration): {_key(json.loads(row))} M <= {int(m)}", flush=True)
+    if args.kind:
+        need = {key: m for key, m in need.items() if json.loads(key)["kind"] in args.kind}
     lacking = missing(args.dir, need)
     by_kind: dict = {}
     for key in need:
