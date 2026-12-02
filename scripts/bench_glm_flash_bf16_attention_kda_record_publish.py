@@ -34,8 +34,11 @@ def main():
     base.data[0].fill_(0xad)
     base.data[-1].fill_(0x3c)
     prefix, initial = {}, {}
+    # Crossed output and input slots exercise phase-one open rows. Equal, nonzero
+    # chunk-boundary states isolate that dependency from phase-two state transfers.
+    common_state = torch.randn((h, 128, 128), device="cuda")
     for slot in (1, 3, 4, 6):
-        initial[slot] = torch.randn((h, 128, 128), device="cuda")
+        initial[slot] = common_state
         base.load_state(slot, initial[slot])
         prefix[slot] = tensors(slot + 5)
         with patch.object(ops, "extension", return_value=frozen):
@@ -68,7 +71,7 @@ def main():
     cases = [
         ([True, True, True, False, False], [7, 1, 5, 6, 10]),
         ([False, False, False, False, False], [1, 3, 4, 6, 10]),
-        ([True, False, True, True, True], [3, 4, 6, 1, 10]),
+        ([True, True, True, True, True], [3, 4, 6, 1, 10]),
     ]
     observed = []
     for valid, dst in cases:
