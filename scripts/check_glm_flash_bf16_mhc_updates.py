@@ -11,6 +11,7 @@ import torch
 from isoexec.models.glm5_3_flash import config, layers, runtime
 from isoexec.models.glm5_3_flash.attention import _rms
 from isoexec.ops.mm.mm_sm100 import segments
+from isoexec.ops.residual.mhc_sm100.reference import split_reference
 from isoexec.ops.residual.mhc_sm100.tests.test_policy_split import oracle
 
 
@@ -49,7 +50,28 @@ def independent_split(x, fn, scale, base, region, *, rms_eps, eps, iters, stats)
     return (pre, post, comb, col, (root, rs)) if stats else (pre, post, comb, col)
 
 
-def run(ck, geom, dep, layer_index, site, rows, steps):
+def split_equation_errors(x, params, geom, region, cotangents):
+    """Differentiate the FP64 sigmoid, Sinkhorn and collapse equations at this weight version."""
+    w = values(params)
+    actual = (x.detach().requires_grad_(), w.fn, w.base, w.scale)
+    outputs = layers.mhc_split(actual[0], w, geom, region)
+    grads = torch.autograd.grad(outputs, actual, cotangents)
+    ref = [v.detach().double().requires_grad_() for v in actual]
+    _, post, comb, col, *_ = split_reference(ref[0], ref[1], ref[3], ref[2], rms_eps=geom.rms_norm_eps,
+                                             hc_eps=geom.hc_eps, iters=geom.hc_sinkhorn_iters)
+    wanted = torch.autograd.grad((post, comb, col), ref, [d.double() for d in cotangents])
+    result = {}
+    for name, a, b in zip(("dX", "dFn", "dBase", "dScale"), grads, wanted, strict=True):
+        error = a.detach().double() - b
+        relative_l2 = (error.norm() / b.norm().clamp_min(1e-30)).item()
+        relative_linf = (error.abs().max() / b.abs().max().clamp_min(1e-30)).item()
+        result[name] = dict(relative_l2=relative_l2, relative_linf=relative_linf)
+        if max(relative_l2, relative_linf) > 0.01 or not torch.isfinite(error).all():
+            raise AssertionError(f"FP64 VJP failed at {name}: {result[name]}")
+    return result
+
+
+def run(ck, geom, dep, layer_index, site, rows, steps, fp64_adjoint=False):
     # The independent oracle has its own projection launcher and stage
     # layout, using exactly this checkpoint's norm epsilons and 20 iterations.
     assert (geom.rms_norm_eps, geom.hc_eps, geom.hc_sinkhorn_iters) == (1e-5, 1e-6, 20)
@@ -81,6 +103,7 @@ def run(ck, geom, dep, layer_index, site, rows, steps):
             with context:
                 outputs.append(layers.mhc_split_norm(activation, values(group), geom, group["norm"], region))
         grad = [torch.randn(o.shape, device="cuda", dtype=o.dtype, generator=gen) for o in outputs[0]]
+        errors = split_equation_errors(x, actual, geom, region, grad) if fp64_adjoint else None
         for left, right in zip(*outputs):
             exact(left, right, "train forward")
         for out in outputs:
@@ -113,7 +136,10 @@ def run(ck, geom, dep, layer_index, site, rows, steps):
         changed = {name: int(torch.count_nonzero(p != before[name])) for name, p in actual.items()}
         changed_main = {name: int(torch.count_nonzero(p != before_main[name])) for name, p in mains[0].items()}
         assert all(changed_main.values())
-        result.append(dict(step=step + 1, changed_registered_elements=changed, changed_main_elements=changed_main))
+        record = dict(step=step + 1, changed_registered_elements=changed, changed_main_elements=changed_main)
+        if errors is not None:
+            record["split_adjoint_vs_fp64"] = errors
+        result.append(record)
     # A few small Adam steps can round to the same BF16 model value. Exercise
     # every registered address with a separate publication large enough to
     # change its visible output and verify capture reads the new bytes.
@@ -152,6 +178,8 @@ def main():
     ap.add_argument("checkpoint", type=Path)
     ap.add_argument("--rows", type=int, default=7)
     ap.add_argument("--steps", type=int, default=3)
+    ap.add_argument("--fp64-adjoint", action="store_true",
+                    help="also compare the split VJP with FP64 equation differentiation before every update")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument(
         "--deployment",
@@ -167,7 +195,7 @@ def main():
     try:
         with args.output.open("x") as f:
             for i, site in ((0, "attn"), (3, "ffn")):
-                record = run(ck, geom, dep, i, site, args.rows, args.steps)
+                record = run(ck, geom, dep, i, site, args.rows, args.steps, args.fp64_adjoint)
                 print(json.dumps(record), file=f, flush=True)
     finally:
         ck.close()
