@@ -96,3 +96,7 @@ These runs place the official layer-3 BF16 router and experts on two physical B2
 | prefill | 256 | 1038.74 | 970.11 | 1.071× |
 | prefill | 1024 | 1210.81 | 1144.11 | 1.058× |
 | prefill | 4096 | 1712.14 | 1668.85 | 1.026× |
+
+## Combined serving runtime
+
+On one B200, revision `b31a8207` ran the four released BF16 layers with the merged DeepGEMM, mHC, KDA, sparse-cache and MoE code. Three scheduler waves each offered 128 requests and generated 4,096 tokens. The token and FP32 logprob hash matched the recorded reference at `530ec8b3`. The independent cold, warm and reset prefix checks matched the training forward. The worker observed 128 direct and 384 staged KDA records across four prefill calls, captured the persistent MoE path eight times, and bound all four sparse cache planes to vLLM’s physical pages. The full-model timing uses all 45 layers on four B200s. [Integration receipt](glm53-flash-bf16-combined-four-layer-qualification.json) · [Full-model wave timings](glm53-flash-bf16-skyrl-serving.md#full-45-layer-model-on-four-physical-b200s)
