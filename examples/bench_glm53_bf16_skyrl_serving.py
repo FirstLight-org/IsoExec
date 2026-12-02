@@ -152,8 +152,10 @@ def request_batch(rows, repeats, limit, model, version):
     ), [{"row": int(t.instance_id), "repeat": t.repetition_id} for t in expanded["trajectory_ids"]]
 
 
-async def wave(client, rows, repeats, limit, model, output, *, offered=None):
+async def wave(client, rows, repeats, limit, model, output, *, offered=None, greedy=False):
     request, trajectories = request_batch(rows, repeats, limit, model, client.weight_version)
+    if greedy:
+        request["sampling_params"]["temperature"] = 0.0
     sample_counts = {}
     if offered is not None:
         if not (len(rows) - 1) * repeats < offered <= len(trajectories):
@@ -270,7 +272,7 @@ async def routed_backend(backend_url, output_dir, timeout):
         process.close()
 
 
-async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *, short=False, load_limit=0, load_waves=None):
+async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *, short=False, load_limit=0, load_waves=None, prefix_probe=False):
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import RemoteInferenceClient
 
     async with RemoteInferenceClient(
@@ -300,6 +302,10 @@ async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *,
                     print(f"SkyRL BS={size} round={r}, {rec['generated']} tokens in {rec['seconds']:.3f}s", flush=True)
                     if size == primary:
                         results.append(rec)
+        if prefix_probe:
+            from skyrl_glm_prefix_probe import qualify
+
+            await qualify(client, wave, rows, model, out, alignment=64)
     return sum(r["generated"] for r in results) / sum(r["seconds"] for r in results) if results else None
 
 
@@ -384,7 +390,7 @@ async def run(args):
     observer = Path(__file__).resolve().parent / "skyrl/glm53_flash_observer"
     server_env = dict(os.environ, GLM_SERVING_MODELS=str(workers_dir.resolve()),
                       PYTHONPATH=os.pathsep.join((str(observer), os.environ.get("PYTHONPATH", ""))))
-    if load:
+    if load or args.prefix_probe:
         (out / "events").mkdir()
         server_env.update(GLM_VLLM_EVENTS=str((out / "events").resolve()), GLM_LOAD_OBSERVER="1")
     supervisor = Path(__file__).resolve().parent / "skyrl/serving_process.py"
@@ -430,7 +436,7 @@ async def run(args):
                 )
                 + "\n"
             )
-            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short, load_limit=args.load_token_limit if load else 0, load_waves=args.load_waves)
+            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short, load_limit=args.load_token_limit if load else 0, load_waves=args.load_waves, prefix_probe=args.prefix_probe)
     finally:
         if server.poll() is None:
             server.terminate()
@@ -465,6 +471,7 @@ def main():
             p.add_argument("--skyrl-source", type=Path,
                            help="use this SkyRL checkout in the client, router, server and spawned workers")
             p.add_argument("--load-token-limit", type=int, choices=(32,1024), default=1024)
+            p.add_argument("--prefix-probe", action="store_true", help="verify actual cold, warm and reset prefix consumption after timing")
             p.add_argument("--load-waves", nargs="+", choices=[f"{n}/{r}" for n in (128,32,64) for r in range(2)])
             p.add_argument("--inputs", type=Path, required=True)
             p.add_argument("--batch-sizes", type=int, nargs="*", default=[], metavar="REQUESTS")
