@@ -246,7 +246,8 @@ def _check_workspace(ws, N: int, H: int, device):
 def prefill(q, k, v, g, beta, cu_seqlens, state: KdaState, slot_in, slot_out=None, *, raw_gate=None, has_initial=None):
     """Chunked prefill against engine records: sequence n continues record ``slot_in[n]`` (negative: a
     fresh sequence at position 0) and leaves its record in ``slot_out[n]`` (default ``slot_in``; negative:
-    discarded). Outputs ``o [T, H, 128]`` are bit for bit those of one ``forward`` over each whole
+    discarded). Nonnegative output slots must be unique. Input slots can be shared between forks,
+    including when another request overwrites the source. Outputs ``o [T, H, 128]`` match one ``forward`` over each whole
     sequence from position 0, wherever the calls split it (README "Relations")."""
     nseq = cu_seqlens.shape[0] - 1
     _check_count(nseq, "sequences")

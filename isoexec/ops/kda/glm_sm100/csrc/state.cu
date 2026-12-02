@@ -71,8 +71,36 @@ __device__ __forceinline__ void load_stage(const FwdParams &p, const Stage &s, i
 }  // namespace
 
 // REC as intra_kernel's: the instantiation without records has no record reads or writes (lo = 0).
-template <bool REC>
-__global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p) {
+// Each active source needs its own immutable input only if some other lane
+// publishes to it. For a nonempty sequence the state kernel reads the three
+// boundary-state planes; a zero-token relocation copies every record byte.
+__global__ void snapshot_crossed_slots(FwdParams p, char *snapshots) {
+  const int n = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+  const int src = p.plan.slot_in[n];
+  char *record = snapshots + (int64_t(n) * p.H + h) * SNAPSHOT_BYTES;
+  __shared__ int copy;
+  if (tid < 32) {
+    bool overwritten = false;
+    if (src >= 0 && (!p.plan.has_initial || p.plan.has_initial[n])) {
+      for (int i = tid; i < p.plan.nseq; i += 32)
+        overwritten |= i != n && p.slot_out[i] == src;
+    }
+    const unsigned mask = __ballot_sync(0xffffffffu, overwritten);
+    if (tid == 0) {
+      copy = mask != 0;
+      *reinterpret_cast<int *>(record + Rec::BYTES) = copy;
+    }
+  }
+  __syncthreads();
+  if (!copy) return;
+  const int64_t bytes = p.plan.cu[n + 1] == p.plan.cu[n] ? Rec::BYTES : Rec::KB;
+  const uint4 *in = reinterpret_cast<const uint4 *>(p.plan.rec.rec(src, h));
+  uint4 *out = reinterpret_cast<uint4 *>(record);
+  for (int64_t i = tid; i < bytes / 16; i += blockDim.x) out[i] = in[i];
+}
+
+template <bool REC, bool SNAPSHOT = false>
+__global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p, const char *snapshots = nullptr) {
   extern __shared__ __align__(128) char smem[];
   const int n = blockIdx.y;
   const int h = blockIdx.x / (D / BV), vs = blockIdx.x % (D / BV);
@@ -82,6 +110,10 @@ __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p) {
   const int s_in = records && (!p.plan.has_initial || p.plan.has_initial[n]) ? p.plan.slot_in[n] : -1;
   const int s_out = records ? p.slot_out[n] : -1;
   const char *rin = s_in >= 0 ? p.plan.rec.rec(s_in, h) : nullptr;
+  if constexpr (SNAPSHOT) {
+    const char *record = snapshots + (int64_t(n) * p.H + h) * SNAPSHOT_BYTES;
+    if (*reinterpret_cast<const int *>(record + Rec::BYTES)) rin = record;
+  }
   char *rout = s_out >= 0 ? p.plan.rec.rec(s_out, h) : nullptr;
   const int H = p.H;
   const Stage st[2] = {Stage(smem), Stage(smem + STAGE)};
@@ -316,16 +348,22 @@ __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p) {
   }
 }
 
-void state_launch(const FwdParams &p, cudaStream_t stream) {
+void snapshot_launch(const FwdParams &p, char *snapshots, cudaStream_t stream) {
+  snapshot_crossed_slots<<<dim3(p.H, p.plan.nseq), THREADS, 0, stream>>>(p, snapshots);
+}
+
+void state_launch(const FwdParams &p, const char *snapshots, cudaStream_t stream) {
   static std::once_flag attr[64];  // the attribute is per device
   int attr_dev = 0;
   cudaGetDevice(&attr_dev);
   std::call_once(attr[unsigned(attr_dev) % 64u], [&] {
     cudaFuncSetAttribute(state_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    cudaFuncSetAttribute(state_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     cudaFuncSetAttribute(state_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
   });
   dim3 grid(p.H * (D / BV), p.plan.nseq);
-  if (p.plan.rec.base) state_kernel<true><<<grid, THREADS, SMEM, stream>>>(p);
+  if (snapshots) state_kernel<true, true><<<grid, THREADS, SMEM, stream>>>(p, snapshots);
+  else if (p.plan.rec.base) state_kernel<true><<<grid, THREADS, SMEM, stream>>>(p);
   else state_kernel<false><<<grid, THREADS, SMEM, stream>>>(p);
 }
 

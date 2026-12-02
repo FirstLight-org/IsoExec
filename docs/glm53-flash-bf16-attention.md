@@ -817,6 +817,29 @@ Use frozen checkout `703a7e092ebe89e7a572f182555c0d30b9bbfa60` for the earlier p
 "$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --expect causal --gsm-inputs "$gsm128" --requests 128 --max-batched-tokens 1024 --gsm-waves 3 --expect-kda fused --expect-kda-prefill packed --expect-kda-roots --expect-persistent-moe --expect-kda-convolution --expect-kda-input-gemm --expect-kda-record-publication
 ```
 
+### Preserving independent FP32 states across an explicit swap or fork
+
+The lower-level prefill API accepts different source and destination slot arrays. With distinct FP32 initial states, simultaneous moves into other requests' active slots exposed a race in the prior state kernel. A B33/H8 zero-token rotation changed 8,054,328 FP32 state bytes compared with the same requests writing disjoint destinations. Both the frozen intra-tile provider and the direct-publication provider reproduced it. Positive-token and mixed close/move inputs also failed the isolated comparison. The production GLM adapter passes one slot array in place.
+
+For a multi-sequence explicit remap, the fixed provider finds each live input whose record another sequence will overwrite. Before the state kernel starts, it copies the 67,584 bytes of boundary-state planes needed by a nonempty request, or all 189,456 record bytes for a zero-token relocation. The GPU evaluates the slot indices and initial-state mask on each graph replay. The optional workspace reserves 189,472 bytes per request and head. A shared prefix may have multiple readers and each live destination has one writer. The ordinary single-array serving path incurs no extra allocation or launch.
+
+A synchronized B2/H1 smoke ran first on the final binary and matched the zero-token move, explicit gate and fused raw gate against a disjoint reference. At B33/H8 and B67/H16 each graph replay compared all live BF16 outputs, restored FP32 states, guard slots and complete destination records. Metadata changed between replays to cover permutations, a shared source, fresh masked lanes and negative source indices. Every check matched, including 50,016,384 and 203,096,832 complete record bytes per input case respectively. Each of the original binary's 26 executable SM100 sections, covering 782,720 bytes, matches byte for byte. Two new device functions handle the explicit remap. All 98 host tests passed.
+
+The table uses two windows of public GSM8K prompts with official BF16 layer-0 weights, five interleaved same-card CUPTI rounds and the same non-remapping per-rank execution through the local O projection. Times are in microseconds. Three four-layer B128×32 scheduler waves also matched the previous token and FP32 logprob digest. The production instrumentation observed 128 direct and 384 staged records.
+
+| Per-rank heads and tokens | Prior serving | Fixed serving | Stock | Fixed / stock | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16, 4096 tokens | 592.07 | 593.02 | 492.12 | 1.205× | 5/5 |
+| H8, 4096 tokens | 329.15 | 328.35 | 286.62 | 1.146× | 5/5 |
+| H16, 863 tokens | 197.21 | 196.77 | 143.14 | 1.375× | 5/5 |
+
+Check the earlier direct-publication provider at `50579d26d7829b57adcf24b9f6d0eb557ea58f67`. The first command verifies the smoke before the changing-metadata replay. [Raw gate commands, time samples, cache and binary hashes](glm53-flash-bf16-attention-native.jsonl)
+
+```bash
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_crossed_state.py --control-tree "$frozen" --smoke
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_crossed_state.py --control-tree "$frozen" --batch 67 --heads 16 --mutate-metadata
+```
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)

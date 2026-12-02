@@ -101,6 +101,10 @@ struct Carry {
   static constexpr int64_t BYTES = DIRECT + 16;
 };
 
+// Explicit slot permutations can overwrite another sequence's incoming record.
+// The last aligned word marks the immutable copy for its state-phase reader.
+constexpr int64_t SNAPSHOT_BYTES = Rec::BYTES + 16;
+
 struct RecRef {
   char *base;      // [slots][H][Rec::BYTES] (slot stride free: an engine's page); nullptr: functional mode
   int H;

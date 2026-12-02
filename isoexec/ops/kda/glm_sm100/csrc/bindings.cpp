@@ -14,7 +14,8 @@ namespace kda_sm100 {
 void plan_launch(const Plan &p, cudaStream_t stream);
 int chunk_len();
 void intra_launch(const FwdParams &p, cudaStream_t stream);
-void state_launch(const FwdParams &p, cudaStream_t stream);
+void snapshot_launch(const FwdParams &p, char *snapshots, cudaStream_t stream);
+void state_launch(const FwdParams &p, const char *snapshots, cudaStream_t stream);
 struct DecodeParams {
   const uint16_t *q, *k, *v;
   const void *g, *beta;
@@ -277,7 +278,15 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if (run_state && p.plan.nseq > 0) {
-    state_launch(p, stream);
+    // The serving engine uses one slot array in place. A distinct output array
+    // may permute the slots and overwrite another CTA's initial state.
+    at::Tensor snapshots;
+    if (rec && p.plan.nseq > 1 && p.plan.slot_in != p.slot_out) {
+      snapshots = at::empty({p.plan.nseq, p.H, SNAPSHOT_BYTES}, rec->options());
+      snapshot_launch(p, ptr<char>(snapshots), stream);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    state_launch(p, snapshots.defined() ? ptr<char>(snapshots) : nullptr, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
