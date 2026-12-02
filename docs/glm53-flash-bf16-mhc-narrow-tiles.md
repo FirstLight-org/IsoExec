@@ -27,10 +27,16 @@ Stock vLLM and IsoExec ran in consecutive fresh processes on the same physical B
 
 | Rows | Site | IsoExec µs | Native µs | IsoExec / native | Excess µs per call | Calls across 45 layers |
 |---:|---|---:|---:|---:|---:|---:|
+| 128 | mhc_pre_norm | 19.13 | 10.78 | 1.7749 | +8.35 | 1 |
+| 128 | mhc_post_pre_norm | 19.35 | 14.83 | 1.3042 | +4.51 | 89 |
+| 128 | mhc_post | 4.42 | 4.50 | 0.9829 | -0.08 | 1 |
 | 1536 | mhc_pre_norm | 30.25 | 29.55 | 1.0238 | +0.70 | 1 |
 | 1536 | mhc_post_pre_norm | 53.99 | 49.95 | 1.0809 | +4.04 | 89 |
 | 1536 | mhc_post | 27.88 | 23.31 | 1.1961 | +4.57 | 1 |
 
-The one pre+norm, 89 post+pre+norm and one final post imply 365.1 µs of additional component time at a uniform M1536. This count-weighted estimate covers one 45-layer forward traversal. Packed prefill and decode can have different row counts. The native comparison of the combined implementation at smaller row counts and distributed model time remain separate measurements.
+The one pre+norm, 89 post+pre+norm and one final post imply 365.1 µs of additional component time at a uniform M1536. This count-weighted estimate covers one 45-layer forward traversal. Packed prefill and decode can have different row counts. At M128, the corresponding excess is 409.8 µs, mostly from the 89 post+pre+norm calls. Distributed model time remains a separate measurement.
 
 The candidate passed all 50 B200 policy-split, independent adjoint and residual-merge tests. A separate initial smoke compared 262,144 output words against the frozen scalar residual merge across all 65,280 finite BF16 input patterns, including signed zero. At M37, layer-0 attention and layer-3 FFN each completed three Adam updates. Each update compared dX, dFn, dBase, dScale and dNorm against independent FP64 equations. The largest relative L2 over both sites and three steps was 0.003288. The raw records distinguish FP32 main and registered parameter changes, and include the observed bitwise replay. [Per-shape timings, gradients, updates and gate receipts](glm53-flash-bf16-mhc-narrow-tiles.json)
+
+
+The production projection also protects trainable Fn when the optional early weight-prefetch mode is enabled. Each live parameter publication must complete before the next kernel reads its weight, including a publication inside the captured graph. Revision `77bd45b0` passed 51 B200 policy, adjoint and merge tests with the new graph regression. Under forced `ISOEXEC_DEEPGEMM_EARLY=3`, three distinct in-graph weight values produced bitwise agreement with the independent projection and norm for all six public and saved outputs. The default trigger-only program is identical. Both layer sites repeated three FP64-checked Adam updates on the assembled state. The M128 stock comparison uses this revision. [GPU receipts and per-round results](glm53-flash-bf16-mhc-narrow-tiles.json)

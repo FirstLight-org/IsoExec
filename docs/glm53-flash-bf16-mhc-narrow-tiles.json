@@ -1477,5 +1477,692 @@
         }
       ]
     }
+  },
+  "live-smoke": {
+    "card": 3,
+    "receipt": "shared-bf16-live-smoke-20261201T200750691608",
+    "gate": 0,
+    "revision": "77bd45b00fc8f59673a893b885fc10532aaa26ec",
+    "result": [
+      "projection synchronized",
+      "independent norm synchronized",
+      "policy tail synchronized",
+      "fused block norm synchronized",
+      "public forward and backward synchronized",
+      "GATE: finished rc=0 at 20:07:57"
+    ]
+  },
+  "live-oracle": {
+    "card": 3,
+    "receipt": "shared-bf16-live-oracle-20261201T200757936507",
+    "gate": 0,
+    "revision": "77bd45b00fc8f59673a893b885fc10532aaa26ec",
+    "result": [
+      "...................................................                      [100%]",
+      "51 passed in 22.58s",
+      "GATE: finished rc=0 at 20:08:22"
+    ]
+  },
+  "live-update": {
+    "card": 3,
+    "receipt": "shared-bf16-live-update-20261201T200822634848",
+    "gate": 0,
+    "revision": "77bd45b00fc8f59673a893b885fc10532aaa26ec",
+    "result": [
+      {
+        "layer": 0,
+        "site": "attn",
+        "rows": 37,
+        "steps": [
+          {
+            "step": 1,
+            "changed_registered_elements": {
+              "fn": 55039,
+              "base": 24,
+              "scale": 3,
+              "norm": 0
+            },
+            "changed_main_elements": {
+              "fn": 393216,
+              "base": 24,
+              "scale": 3,
+              "norm": 4096
+            },
+            "trained_boundary_adjoint_vs_fp64": {
+              "dX": {
+                "relative_l2": 0.0016532960320305304,
+                "relative_linf": 0.002255585669630856
+              },
+              "dFn": {
+                "relative_l2": 0.0017306402765303657,
+                "relative_linf": 0.0022129672959625884
+              },
+              "dBase": {
+                "relative_l2": 0.000544392036539031,
+                "relative_linf": 0.0008032015271041903
+              },
+              "dScale": {
+                "relative_l2": 0.0005079059279032091,
+                "relative_linf": 0.0005123926574203769
+              },
+              "dNorm": {
+                "relative_l2": 0.00013659948744483037,
+                "relative_linf": 0.001445086705202312
+              }
+            }
+          },
+          {
+            "step": 2,
+            "changed_registered_elements": {
+              "fn": 55995,
+              "base": 23,
+              "scale": 3,
+              "norm": 0
+            },
+            "changed_main_elements": {
+              "fn": 393187,
+              "base": 23,
+              "scale": 3,
+              "norm": 4096
+            },
+            "trained_boundary_adjoint_vs_fp64": {
+              "dX": {
+                "relative_l2": 0.0016568659253170946,
+                "relative_linf": 0.002119666386058954
+              },
+              "dFn": {
+                "relative_l2": 0.0016526230854643417,
+                "relative_linf": 0.002079701878519331
+              },
+              "dBase": {
+                "relative_l2": 0.0001858345829463623,
+                "relative_linf": 0.00020357778012088562
+              },
+              "dScale": {
+                "relative_l2": 0.001715465836717238,
+                "relative_linf": 0.001884340115450595
+              },
+              "dNorm": {
+                "relative_l2": 2.031286291156132e-05,
+                "relative_linf": 0.00033783783783783786
+              }
+            }
+          },
+          {
+            "step": 3,
+            "changed_registered_elements": {
+              "fn": 36807,
+              "base": 24,
+              "scale": 3,
+              "norm": 0
+            },
+            "changed_main_elements": {
+              "fn": 393176,
+              "base": 24,
+              "scale": 3,
+              "norm": 4095
+            },
+            "trained_boundary_adjoint_vs_fp64": {
+              "dX": {
+                "relative_l2": 0.0016548734021572177,
+                "relative_linf": 0.0021119552276602054
+              },
+              "dFn": {
+                "relative_l2": 0.0016607459477228953,
+                "relative_linf": 0.002496840908075571
+              },
+              "dBase": {
+                "relative_l2": 5.751631158023341e-05,
+                "relative_linf": 6.337201056441888e-05
+              },
+              "dScale": {
+                "relative_l2": 5.657338349380372e-05,
+                "relative_linf": 5.648768057392204e-05
+              },
+              "dNorm": {
+                "relative_l2": 9.273022074958456e-05,
+                "relative_linf": 0.0009594298245614035
+              }
+            }
+          }
+        ],
+        "changed_outputs_per_independent_update": {
+          "fn": 65431,
+          "base": 48825,
+          "scale": 79785,
+          "norm": 151552
+        },
+        "registered": {
+          "fn": "torch.bfloat16",
+          "base": "torch.float32",
+          "scale": "torch.float32",
+          "norm": "torch.bfloat16"
+        },
+        "bitwise": true
+      },
+      {
+        "layer": 3,
+        "site": "ffn",
+        "rows": 37,
+        "steps": [
+          {
+            "step": 1,
+            "changed_registered_elements": {
+              "fn": 97703,
+              "base": 24,
+              "scale": 3,
+              "norm": 0
+            },
+            "changed_main_elements": {
+              "fn": 393216,
+              "base": 24,
+              "scale": 3,
+              "norm": 4096
+            },
+            "trained_boundary_adjoint_vs_fp64": {
+              "dX": {
+                "relative_l2": 0.001660617488303246,
+                "relative_linf": 0.002840156187056373
+              },
+              "dFn": {
+                "relative_l2": 0.002090908385107888,
+                "relative_linf": 0.00217244996683722
+              },
+              "dBase": {
+                "relative_l2": 0.0009452565764575852,
+                "relative_linf": 0.001372954776959417
+              },
+              "dScale": {
+                "relative_l2": 0.0006572561067630081,
+                "relative_linf": 0.0006669561148137694
+              },
+              "dNorm": {
+                "relative_l2": 0.00011885401716989995,
+                "relative_linf": 0.001388888888888889
+              }
+            }
+          },
+          {
+            "step": 2,
+            "changed_registered_elements": {
+              "fn": 97442,
+              "base": 24,
+              "scale": 3,
+              "norm": 0
+            },
+            "changed_main_elements": {
+              "fn": 393206,
+              "base": 24,
+              "scale": 3,
+              "norm": 4090
+            },
+            "trained_boundary_adjoint_vs_fp64": {
+              "dX": {
+                "relative_l2": 0.0016677680097261294,
+                "relative_linf": 0.0034544545016329106
+              },
+              "dFn": {
+                "relative_l2": 0.0032876903912048266,
+                "relative_linf": 0.004936148463805695
+              },
+              "dBase": {
+                "relative_l2": 6.89534919302674e-05,
+                "relative_linf": 9.293013875676097e-05
+              },
+              "dScale": {
+                "relative_l2": 0.0028466256519358384,
+                "relative_linf": 0.002858570072619601
+              },
+              "dNorm": {
+                "relative_l2": 0.00018633169445718458,
+                "relative_linf": 0.002136752136752137
+              }
+            }
+          },
+          {
+            "step": 3,
+            "changed_registered_elements": {
+              "fn": 67006,
+              "base": 23,
+              "scale": 3,
+              "norm": 0
+            },
+            "changed_main_elements": {
+              "fn": 393188,
+              "base": 23,
+              "scale": 3,
+              "norm": 4088
+            },
+            "trained_boundary_adjoint_vs_fp64": {
+              "dX": {
+                "relative_l2": 0.0016709052082328148,
+                "relative_linf": 0.004506256179554801
+              },
+              "dFn": {
+                "relative_l2": 0.002733435551800096,
+                "relative_linf": 0.0037846873370079204
+              },
+              "dBase": {
+                "relative_l2": 0.0032155709690268965,
+                "relative_linf": 0.004369780814055494
+              },
+              "dScale": {
+                "relative_l2": 0.0014981001547173184,
+                "relative_linf": 0.0015463757958121035
+              },
+              "dNorm": {
+                "relative_l2": 0.00011298980314793585,
+                "relative_linf": 0.0011467889908256881
+              }
+            }
+          }
+        ],
+        "changed_outputs_per_independent_update": {
+          "fn": 88700,
+          "base": 54522,
+          "scale": 78593,
+          "norm": 151552
+        },
+        "registered": {
+          "fn": "torch.bfloat16",
+          "base": "torch.float32",
+          "scale": "torch.float32",
+          "norm": "torch.bfloat16"
+        },
+        "bitwise": true
+      }
+    ]
+  },
+  "live-native-128": {
+    "card": 3,
+    "receipt": "shared-bf16-live-native-128-20261201T200848211049",
+    "gate": 0,
+    "revision": "77bd45b00fc8f59673a893b885fc10532aaa26ec",
+    "result": {
+      "native": [
+        {
+          "op": "mhc_pre_norm",
+          "arm": "native",
+          "rows": 128,
+          "hidden": 4096,
+          "shape": [
+            [
+              128,
+              4,
+              4096
+            ]
+          ],
+          "policy_check": "stock native control",
+          "declared_program_different_bytes": null,
+          "relative_l2": [
+            4.112368936133116e-08,
+            5.2355738978480534e-08,
+            0.0028179113804734355
+          ],
+          "tolerance": 0.015,
+          "permutation_different_bytes": [
+            0,
+            0,
+            0
+          ],
+          "correctness": true,
+          "mhc_program": "native",
+          "cuda_graph_replay_us": [
+            11.822932958602905,
+            11.095466216405233,
+            10.683733224868774,
+            10.796800255775452,
+            10.673066973686218,
+            10.775466759999594,
+            10.570666193962097
+          ],
+          "median_us": 10.775466759999594,
+          "eager_us": [
+            126.75200303395589,
+            104.46933110555013,
+            95.47733465830485,
+            94.13546721140544,
+            88.68906497955322,
+            93.4442679087321,
+            92.85546938578288
+          ],
+          "eager_median_us": 94.13546721140544,
+          "rejected_rounds": 0
+        },
+        {
+          "op": "mhc_post_pre_norm",
+          "arm": "native",
+          "rows": 128,
+          "hidden": 4096,
+          "shape": [
+            [
+              128,
+              4,
+              4096
+            ],
+            [
+              128,
+              4096
+            ],
+            [
+              128,
+              4
+            ],
+            [
+              128,
+              4,
+              4
+            ]
+          ],
+          "policy_check": "stock native control",
+          "declared_program_different_bytes": null,
+          "relative_l2": [
+            0.0029988834880274786,
+            7.667184099808759e-05,
+            4.053135144874354e-06,
+            0.004336195116865822
+          ],
+          "tolerance": 0.025,
+          "permutation_different_bytes": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "correctness": true,
+          "mhc_program": "native",
+          "cuda_graph_replay_us": [
+            15.238400300343832,
+            14.867200454076132,
+            14.60479994614919,
+            14.920533696810404,
+            14.651733636856079,
+            14.833066860834757,
+            14.67519998550415
+          ],
+          "median_us": 14.833066860834757,
+          "eager_us": [
+            130.50666650136313,
+            123.27679793039958,
+            128.57386271158853,
+            124.47360356648763,
+            123.63946437835693,
+            117.4400011698405,
+            120.98560333251953
+          ],
+          "eager_median_us": 123.63946437835693,
+          "rejected_rounds": 0
+        },
+        {
+          "op": "mhc_post",
+          "arm": "native",
+          "rows": 128,
+          "hidden": 4096,
+          "shape": [
+            [
+              128,
+              4,
+              4096
+            ],
+            [
+              128,
+              4096
+            ],
+            [
+              128,
+              4
+            ],
+            [
+              128,
+              4,
+              4
+            ]
+          ],
+          "policy_check": "stock native control",
+          "declared_program_different_bytes": null,
+          "relative_l2": [
+            0.0029988834880274786
+          ],
+          "tolerance": 0.015,
+          "permutation_different_bytes": [
+            0
+          ],
+          "correctness": true,
+          "cuda_graph_replay_us": [
+            5.021866659323375,
+            4.5845334728558855,
+            4.413866500059764,
+            4.501333336035411,
+            4.375466704368591,
+            4.548266530036926,
+            4.465066889921824
+          ],
+          "median_us": 4.501333336035411,
+          "eager_us": [
+            30.3658664226532,
+            26.86506708463033,
+            26.29759907722473,
+            25.730133056640625,
+            25.459200143814087,
+            25.141332546869915,
+            27.035733064015705
+          ],
+          "eager_median_us": 26.29759907722473,
+          "rejected_rounds": 0
+        }
+      ],
+      "isoexec": [
+        {
+          "op": "mhc_pre_norm",
+          "arm": "isoexec",
+          "rows": 128,
+          "hidden": 4096,
+          "shape": [
+            [
+              128,
+              4,
+              4096
+            ]
+          ],
+          "policy_check": "equation reference and bitwise row-permutation checks",
+          "declared_program_different_bytes": null,
+          "relative_l2": [
+            1.037584511836837e-07,
+            5.021357417289279e-08,
+            8.370937385753173e-05
+          ],
+          "tolerance": 0.015,
+          "permutation_different_bytes": [
+            0,
+            0,
+            0
+          ],
+          "correctness": true,
+          "mhc_program": {
+            "out_features": 24,
+            "target_batch": 128,
+            "d_max": 1,
+            "projection": {
+              "groups": 4,
+              "segment_terms": 4096,
+              "leaf": "bf16_tcgen05_k16",
+              "merge": "adjacent_pair_fp32",
+              "root": "fp32"
+            },
+            "sumsq": {
+              "groups": 1,
+              "segment_terms": 16384,
+              "lanes": 32,
+              "visits": 64,
+              "leaf_terms": 8,
+              "reducer": "sm100_rms_v1"
+            }
+          },
+          "cuda_graph_replay_us": [
+            21.35466734568278,
+            19.639466206232708,
+            18.775467077891033,
+            19.125332434972126,
+            19.374932845433552,
+            19.076265891393025,
+            18.743467330932617
+          ],
+          "median_us": 19.125332434972126,
+          "eager_us": [
+            5597.764078776042,
+            99.01013374328613,
+            93.21599801381429,
+            114.40853277842204,
+            97.37813472747803,
+            97.09866841634114,
+            95.2191988627116
+          ],
+          "eager_median_us": 97.37813472747803,
+          "rejected_rounds": 0
+        },
+        {
+          "op": "mhc_post_pre_norm",
+          "arm": "isoexec",
+          "rows": 128,
+          "hidden": 4096,
+          "shape": [
+            [
+              128,
+              4,
+              4096
+            ],
+            [
+              128,
+              4096
+            ],
+            [
+              128,
+              4
+            ],
+            [
+              128,
+              4,
+              4
+            ]
+          ],
+          "policy_check": "equation reference and bitwise row-permutation checks",
+          "declared_program_different_bytes": null,
+          "relative_l2": [
+            0.0,
+            1.293114362490825e-07,
+            5.136266822462784e-08,
+            4.732912716542097e-05
+          ],
+          "tolerance": 0.025,
+          "permutation_different_bytes": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "correctness": true,
+          "mhc_program": {
+            "out_features": 24,
+            "target_batch": 128,
+            "d_max": 1,
+            "projection": {
+              "groups": 4,
+              "segment_terms": 4096,
+              "leaf": "bf16_tcgen05_k16",
+              "merge": "adjacent_pair_fp32",
+              "root": "fp32"
+            },
+            "sumsq": {
+              "groups": 1,
+              "segment_terms": 16384,
+              "lanes": 32,
+              "visits": 64,
+              "leaf_terms": 8,
+              "reducer": "sm100_rms_v1"
+            }
+          },
+          "cuda_graph_replay_us": [
+            18.97813280423482,
+            19.590399662653606,
+            19.460266828536987,
+            19.146666924158733,
+            19.462400674819946,
+            19.225599368413288,
+            19.3450669447581
+          ],
+          "median_us": 19.3450669447581,
+          "eager_us": [
+            196.12372716267905,
+            105.9882640838623,
+            103.82719834645589,
+            107.042129834493,
+            102.42559909820557,
+            103.66933345794678,
+            104.14933363596599
+          ],
+          "eager_median_us": 104.14933363596599,
+          "rejected_rounds": 0
+        },
+        {
+          "op": "mhc_post",
+          "arm": "isoexec",
+          "rows": 128,
+          "hidden": 4096,
+          "shape": [
+            [
+              128,
+              4,
+              4096
+            ],
+            [
+              128,
+              4096
+            ],
+            [
+              128,
+              4
+            ],
+            [
+              128,
+              4,
+              4
+            ]
+          ],
+          "policy_check": "declared FP32 four-stream sum and intermediate BF16 casts",
+          "declared_program_different_bytes": [
+            0
+          ],
+          "relative_l2": [
+            0.0
+          ],
+          "tolerance": 0.015,
+          "permutation_different_bytes": [
+            0
+          ],
+          "correctness": true,
+          "cuda_graph_replay_us": [
+            5.124266445636749,
+            4.424533247947693,
+            4.37120000521342,
+            4.5312002301216125,
+            4.4202665487925215,
+            4.48639988899231,
+            4.3776000539461775
+          ],
+          "median_us": 4.424533247947693,
+          "eager_us": [
+            12.755200266838074,
+            10.602666934331259,
+            10.988799730936686,
+            10.709333419799805,
+            10.79253355662028,
+            10.643200079600016,
+            10.378666718800863
+          ],
+          "eager_median_us": 10.709333419799805,
+          "rejected_rounds": 0
+        }
+      ]
+    }
   }
 }
