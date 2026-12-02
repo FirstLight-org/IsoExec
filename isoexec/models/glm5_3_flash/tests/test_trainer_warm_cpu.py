@@ -39,16 +39,17 @@ def _row(**kw):
 def test_four_node_trainer_list_is_the_bf16_trainers_kernels():
     grad = dict(inference=False)
     assert _trainer("node4x8_gsm8k_bf16") == {
-        # the projections both sides form, at 1536 tokens per microbatch
-        _row(kind="gemm", n=4096, k=1536, **grad): 1536, _row(kind="gemm", n=3072, k=4096, **grad): 1536,
-        _row(kind="seg_leaf", n=4096, k=4096, leaves=2, out_dtype="float32", mutable_weight=True, **grad): 1536,
-        _row(kind="seg_leaf", n=4096, k=3072, leaves=2, out_dtype="float32", mutable_weight=True, **grad): 1536,
-        _row(kind="seg_leaf", n=4096, k=2048, leaves=2, out_dtype="float32", **grad): 1536,
+        # the projections both sides form, at 1728 rows per microbatch (the 1536-token budget, and 64 packed
+        # sequences each padded to a multiple of TP 4)
+        _row(kind="gemm", n=4096, k=1536, **grad): 1728, _row(kind="gemm", n=3072, k=4096, **grad): 1728,
+        _row(kind="seg_leaf", n=4096, k=4096, leaves=2, out_dtype="float32", mutable_weight=True, **grad): 1728,
+        _row(kind="seg_leaf", n=4096, k=3072, leaves=2, out_dtype="float32", mutable_weight=True, **grad): 1728,
+        _row(kind="seg_leaf", n=4096, k=2048, leaves=2, out_dtype="float32", **grad): 1728,
         _row(kind="seg_partials", n=24, k=16384, segments=4, noswap=True, single_n_tile=True, stable_weight=False,
-             **grad): 1536,
-        # the trainer's own: the experts' down projection on up to 32 home spans of 384 rows, the router on one
-        _row(kind="gemm", n=4096, k=2048, **grad): 12288,
-        _row(kind="glm_router", experts=288, hidden=4096, top_k=8, routed_scale=2.5, **grad): 384,
+             **grad): 1728,
+        # the trainer's own: the experts' down projection on up to 32 home spans of 432 rows, the router on one
+        _row(kind="gemm", n=4096, k=2048, **grad): 13824,
+        _row(kind="glm_router", experts=288, hidden=4096, top_k=8, routed_scale=2.5, **grad): 432,
         _row(kind="glm_bf16_wgrad", groups=9, shapes=[[4096, 4096], [4096, 2048]], **grad): 1,
         _row(kind="glm_bf16_owner_train", experts=10, routed=288, hidden=4096, inter=2048, top_k=8,
              target_batch=128, d_max=8, **grad): 1,
@@ -131,3 +132,31 @@ def test_the_seal_refuses_a_triton_compile_after_its_point(monkeypatch, tmp_path
     assert prebuilt.TritonSealed("KEYA").get_file("_kernel.json")      # a cached kernel still loads
     with pytest.raises(prebuilt.JitSealed, match="ISOEXEC_DG_JIT_SEALED triton kernel _other"):
         prebuilt.TritonSealed("KEYB").get_group("_other.json")
+
+
+def test_the_seal_refuses_a_torch_extension_build_after_its_point(monkeypatch, tmp_path):
+    from isoexec.ops import prebuilt
+
+    _clean(monkeypatch)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ISOEXEC_DG_JIT_NVCC_COMPILER", "/bin/true")
+    monkeypatch.setenv(prebuilt_env.ENV_DIR, str(tmp_path / "store"))
+    monkeypatch.setenv(prebuilt_env.ENV_SEAL, "train")
+    prebuilt_env.activate()
+    assert prebuilt_env.seal("train")
+    source = tmp_path / "csrc" / "probe.cpp"
+    source.parent.mkdir()
+    source.write_text("int probe() { return 1; }\n")
+    with pytest.raises(prebuilt.JitSealed, match="ISOEXEC_DG_JIT_SEALED torch extension isoexec_probe_ext"):
+        prebuilt.load_extension(name="isoexec_probe_ext", sources=[str(source)], with_cuda=False)
+
+
+def test_the_glm_store_labels_include_every_extension_either_side_loads():
+    """The prebuilt store a GLM-5.3 run builds (``prebuilt build --only <PREBUILT_LABELS>``) must hold the trainer's
+    GQA package (installed by every SM100 trainer process) and the BF16 MoE / MegaMoE / sampler extensions: a GRPO
+    smoke on a store without gqa_sm100 built it inside the trainer's install (77 s)."""
+    from isoexec.models.glm5_3_flash.preflight import PREBUILT_LABELS
+    from isoexec.ops.prebuilt import EXTENSIONS
+
+    assert {"gqa_sm100", "moe_sm100", "deepgemm_mega_ep_io", "logprobs_sm100_sampler"} <= set(PREBUILT_LABELS)
+    assert set(PREBUILT_LABELS) <= {label for label, *_ in EXTENSIONS}

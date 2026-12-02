@@ -90,12 +90,23 @@ def digest(path):
     with path.open("rb") as f:
         return file_digest(f, "sha256").hexdigest()
 root = Path(sys.argv[10])
+declared = json.loads(deployment.read_bytes())
+if profile != "fp8-control":
+    # The trainer's prebuilt kernels cover the declaration's rows per launch (trainer_max_tokens). SkyRL's token
+    # budget counts real tokens; its THD packing then pads every packed sequence to a multiple of the trainer TP
+    # (packing_utils.get_packed_seq_align_size), and a microbatch packs at most this rank's share of the batch.
+    tp, dp, budget = declared["trainer"]["tp"], declared["trainer"]["dp"], int(sys.argv[9])
+    sequences = min(budget, -(-int(sys.argv[6]) * int(sys.argv[7]) // dp))
+    rows = budget + sequences * (tp - 1)
+    if declared.get("trainer_max_tokens", 8192) < rows:
+        raise SystemExit(f"{deployment.name}: trainer_max_tokens {declared.get('trainer_max_tokens')} < {rows} rows "
+                         f"(token budget {budget} + {sequences} packed sequences x {tp - 1} alignment rows)")
 settings = dict(seed=42, steps=5, max_prompt_length=512, train_batch_size=int(sys.argv[6]),
                 samples_per_prompt=int(sys.argv[7]), max_generate_length=int(sys.argv[8]),
                 max_tokens_per_microbatch=int(sys.argv[9]))
 manifest = dict(profile=profile, settings=settings, launcher_sha256=digest(root / "examples/skyrl/run_glm53_flash_4x8.sh"),
                 model_index_sha256=sha256(index).hexdigest(), model_config_sha256=digest(model / "config.json"),
-                deployment=json.loads(deployment.read_bytes()),
+                deployment=declared,
                 data_sha256={name: digest(data / name) for name in ("train.parquet", "validation.parquet")})
 (run / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PYCHK

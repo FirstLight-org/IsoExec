@@ -124,7 +124,7 @@ def __getattr__(name):
 
 
 class JitSealed(RuntimeError):
-    """A Triton kernel compiled after the process's ``ISOEXEC_DG_JIT_SEAL`` point."""
+    """A Triton kernel or torch extension compiled after the process's ``ISOEXEC_DG_JIT_SEAL`` point."""
 
 
 def _triton_sealed():
@@ -546,6 +546,10 @@ def load_extension(*, name: str, sources: Sequence[str], build_directory: str | 
             detail = ("The entry for this key exists but fails the load check (recorded size"
                       + (", SHA-256 or toolchain-header digest" if verify_on_load() else "") + "): rebuild it.")
         raise PrebuiltMissing("torch-extension", name, key=key, expected=str(_entry(name, key)), detail=detail)
+    point = os.environ.get(SEALED)
+    if point:
+        raise JitSealed(f"{SEALED} torch extension {name} (key {key}) built after the {point} point ({ENV_SEAL}): "
+                        f"prebuild it (`python -m isoexec.ops.prebuilt build`) into {_entry(name, key).parent}")
     from torch.utils import cpp_extension
 
     kwargs = dict(name=name, sources=list(sources), extra_include_paths=list(extra_include_paths),
