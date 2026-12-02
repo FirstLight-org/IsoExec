@@ -157,15 +157,17 @@ DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
   --rank-receipt "$RUN_ROOT/ranks-trainer.json"
 ```
 
-The engines compile DeepGEMM kernels on first use unless a prebuilt store already holds them. A first use during serving stalls that step for seconds. The MoE router's launch plan and its two-launch GEMM layout follow the row count of each step, so the `glm_router` kind sweeps every row count up to the engine's token budget (nine kernels). The KDA projections choose DeepGEMM below the batch sizes the CUDA graphs capture. At TP8 the one-leaf O runs on chip from 1 row, and the packed input projection runs on chip from `IN_ONCHIP_MIN_ROWS` (32) rows. That holds for eager prefill chunks of any length as well. Before starting Ray, choose one prebuilt store per node and export it in every shell that starts `ray start` or an engine. Then compile every row class of those signatures once on one GPU of each node, and replay them with compilation forbidden. The replay fails with `ISOEXEC_PREBUILT_MISSING`, naming the kernel, if anything is absent.
+Each engine runs DeepGEMM kernels that are compiled for one row class of a step, and a kernel compiled during serving stalls that step for seconds. While it prepares its loaded layers, before vLLM profiles memory and captures graphs, the engine therefore launches every row class of the kernels its own placement uses once on temporary operands (`prebuilt_sweep.warm_engine`). The list is derived from the declaration and the checkpoint the same way the layers choose their providers. It covers the dense and attention projections the shared BF16 provider runs, pik's DeepGEMM leaf tree for o_proj and the dense down projection, the mHC coefficients above the fused split's bound, the KDA O and packed input projections, and the MoE router at every row count up to the engine's token budget (MegaMoE compiles its own geometries at placement). With an empty cache this warm compiles the whole list, which took 211 s for a TP4 engine and 233 s for a TP8 engine on a B200. With the kernels present it only loads them, in under a second. Setting `ISOEXEC_DG_JIT_SEAL=load` in the engine environment checks a run, since any DeepGEMM compile after the worker loaded its model then fails with `ISOEXEC_DG_JIT_SEALED` and names the kernel.
+
+To keep that compile off the reserved hosts' start-up, choose one prebuilt store per node before starting Ray and export it in every shell that starts `ray start` or an engine. Then compile every kind of the deployment's list once on one GPU of each node, and replay it with compilation forbidden. The replay fails with `ISOEXEC_PREBUILT_MISSING`, naming the kernel, if anything is absent.
 
 ```bash
 export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt-$(hostname -s)"   # the same value before `ray start` on this node
 DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
 CUDA_VISIBLE_DEVICES=0 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" \
-  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --kind seg_leaf --kind seg_linear --kind glm_router --sweep
+  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --sweep
 CUDA_VISIBLE_DEVICES=0 ISOEXEC_PREBUILT_ONLY=1 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" \
-  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --kind seg_leaf --kind seg_linear --kind glm_router --replay
+  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --replay
 ```
 
 Use a dedicated Ray cluster with exactly four eight-GPU hosts. With a fresh allocation, start the head on node 0 and join it from nodes 1–3 using the managed runtime. Choose a free port and reachable IP addresses.
