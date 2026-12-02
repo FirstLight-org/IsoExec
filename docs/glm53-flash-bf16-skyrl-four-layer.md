@@ -54,3 +54,14 @@ python scripts/check_glm_flash_sparse_training_replay.py --serving "$SERVING_DIR
 ## Directly allocated BF16 expert projections
 
 The official four-layer serving run at `c5fe3e83` allocated the named expert gate/up and down weights as contiguous bank slices before checkpoint loading. Thirteen real SkyRL generate requests completed, including warmup, two BS4 rounds, reset and BS1. Independent four-layer teacher recomputation matched all 44 returned FP32 scores, maximum absolute error 0 nats, SHA-256 `106d22b585253b58dc269449b10b4ff8489d1abcec76bb33916525269fcc7c62`. These are composition and numerical checks. The 45-layer four-GPU throughput comparison is pending.
+
+## Same-card check with both handoff revisions
+
+The four-layer HTTP check used IsoExec `34b376d1` and SkyRL `b14c403f` on the same physical B200. Both arms returned 16 generated tokens in each BS4 wave and four tokens at BS1.
+
+| Arm | BS4 first wave (s) | BS4 second wave (s) | BS4 pooled generated tok/s | BS1 generated tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 0.142915 | 0.158804 | 106.06 | 43.87 |
+| IsoExec | 0.188863 | 0.087614 | 115.74 | 57.03 |
+
+The IsoExec trainer rescored each arm's own trajectories using its served prefix. All 44 IsoExec FP32 scores matched bitwise with maximum error zero. Its scores on the native arm's 44 tokens differed from all 44 native HTTP scores, with maximum absolute difference 0.05720115 nats. Native used processed logprobs and IsoExec used raw policy logprobs. Both arms replayed FULL graphs on real requests of sizes 1, 2 and 4. Native also replayed PIECEWISE. IsoExec captured PIECEWISE and the observed short requests replayed FULL. The two BS4 waves span 84.72–182.62 tok/s on IsoExec. The 45-layer BS128 throughput and the four-node optimizer steps require their own measurements. [Per-wave wall times, token IDs, returned scores, worker placement and graph modes](glm53-flash-bf16-skyrl-four-layer-34b376d1-b14c403f.jsonl)
