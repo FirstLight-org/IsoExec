@@ -291,7 +291,11 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
         const float bj = beta[j];
         float lrow[16];
         #pragma unroll
-        for (int i = 0; i < 16; ++i) lrow[i] = fmul(KK[j * LS + 16 * B + i], bj);
+        for (int q = 0; q < 4; ++q) {   // KK row j, columns 16 B + 4 q .. + 3 (16-byte loads; LS * 4 is a 16-byte multiple)
+          const float4 k4 = *reinterpret_cast<const float4 *>(KK + j * LS + 16 * B + 4 * q);
+          lrow[4 * q] = fmul(k4.x, bj); lrow[4 * q + 1] = fmul(k4.y, bj);
+          lrow[4 * q + 2] = fmul(k4.z, bj); lrow[4 * q + 3] = fmul(k4.w, bj);
+        }
         xcol[jj] = x_block(lrow, xcol);
       }
     }
@@ -299,14 +303,45 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
     for (int jj = 0; jj < 16; ++jj) X[(16 * B + jj) * LS + m] = xcol[jj];
   }
   __syncthreads();
+  // phase b: the earlier-block entries, block by block. A thread evaluates four adjacent columns m0 .. m0 + 3 of one
+  // row j: each entry keeps p_entry's / x_block's own program (the same chunks, chains and tree), the row's KK
+  // and the four columns' X / P words are read once per chunk as 16-byte words.
   #pragma unroll 1
-  for (int B = 1; 16 * B < rows; ++B) {   // phase b: the earlier-block entries, block by block
-    const int n = 16 * 16 * B;    // entries (j in block B, m < 16 B)
-    for (int idx = tid; idx < n; idx += NT) {
-      const int jj = idx / (16 * B), m = idx - jj * (16 * B), j = 16 * B + jj;
+  for (int B = 1; 16 * B < rows; ++B) {
+    const int quads = 16 * 4 * B;   // (j in block B) x (column quads of m < 16 B)
+    for (int qi = tid; qi < quads; qi += NT) {
+      const int jj = qi / (4 * B), m0 = 4 * (qi - jj * (4 * B)), j = 16 * B + jj;
       const float bj = beta[j];
-      P[jj * LS + m] = p_entry(B, [&](int i) { return fmul(KK[j * LS + i], bj); },
-                               [&](int i) { return i < m ? 0.f : X[i * LS + m]; });
+      float part[4][16];
+      #pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        if (c < 4 * B) {
+          const float4 k4 = *reinterpret_cast<const float4 *>(KK + j * LS + 4 * c);
+          const float a[4] = {fmul(k4.x, bj), fmul(k4.y, bj), fmul(k4.z, bj), fmul(k4.w, bj)};
+          #pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int i = 4 * c + e;
+            const float4 x4 = *reinterpret_cast<const float4 *>(X + i * LS + m0);
+            const float xv[4] = {x4.x, x4.y, x4.z, x4.w};
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) acc[u] = ffma(a[e], i < m0 + u ? 0.f : xv[u], acc[u]);
+          }
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) part[u][c] = acc[u];
+      }
+      float4 out;
+      float *o = reinterpret_cast<float *>(&out);
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {   // p_entry's adjacent-pair tree over the 16 chunk partials
+        #pragma unroll
+        for (int span = 1; span < 16; span *= 2)
+          #pragma unroll
+          for (int c = 0; c + span < 16; c += 2 * span) part[u][c] = fadd(part[u][c], part[u][c + span]);
+        o[u] = part[u][0];
+      }
+      *reinterpret_cast<float4 *>(P + jj * LS + m0) = out;
     }
     __syncthreads();
     if (psave && B == save_block)   // [16][P_COLS] rows: +0 past the block's earlier columns
@@ -314,15 +349,31 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
         const int jj = idx / P_COLS, m = idx - jj * P_COLS;
         psave[idx] = m < 16 * B ? P[jj * LS + m] : 0.f;
       }
-    for (int idx = tid; idx < n; idx += NT) {
-      const int jj = idx / (16 * B), m = idx - jj * (16 * B), j = 16 * B + jj;
-      float y[16], pc[16];
+    for (int qi = tid; qi < quads; qi += NT) {
+      const int jj = qi / (4 * B), m0 = 4 * (qi - jj * (4 * B)), j = 16 * B + jj;
+      float y[16];
+      #pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float4 x4 = *reinterpret_cast<const float4 *>(X + j * LS + 16 * B + 4 * q);
+        const float xv[4] = {x4.x, x4.y, x4.z, x4.w};
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int i = 4 * q + e;
+          y[i] = i < jj ? xv[e] : (i == jj ? 1.f : 0.f);
+        }
+      }
+      float pc[4][16];
       #pragma unroll
       for (int i = 0; i < 16; ++i) {
-        y[i] = i < jj ? X[j * LS + 16 * B + i] : (i == jj ? 1.f : 0.f);
-        pc[i] = P[i * LS + m];
+        const float4 p4 = *reinterpret_cast<const float4 *>(P + i * LS + m0);
+        pc[0][i] = p4.x; pc[1][i] = p4.y; pc[2][i] = p4.z; pc[3][i] = p4.w;
       }
-      X[j * LS + m] = x_block(y, pc);
+      float4 out;
+      out.x = x_block(y, pc[0]);
+      out.y = x_block(y, pc[1]);
+      out.z = x_block(y, pc[2]);
+      out.w = x_block(y, pc[3]);
+      *reinterpret_cast<float4 *>(X + j * LS + m0) = out;
     }
     __syncthreads();
   }
