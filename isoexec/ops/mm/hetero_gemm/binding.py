@@ -16,13 +16,18 @@ import torch
 
 from isoexec.ops import _hetero_build as hb
 from isoexec.ops.mm import hetero_recipe as recipe
-from isoexec.ops.mm.hetero_gemm import TREE
+from isoexec.ops.mm.hetero_gemm import TREE, plans
 
 #: sm90 wgmma GEMM: the binding plus one translation unit per tile configuration (parallel build).
 SM90_SOURCES = ("gemm/sm90/binding.cu", *(f"gemm/sm90/cfg_{i}.cu" for i in range(14)))
 SM100_SOURCES = ("gemm/sm100/gemm_sm100.cu",)
 DECODE_SOURCES = ("gemm/decode/decode_gemm.cu",)
 REFERENCE_SOURCES = ("gemm/reference/ref_gemm.cu",)
+
+#: IsoExec-owned launch plans of the Hopper side (``csrc/``): the vendored ``Gemm<>`` template with three parked
+#: tree levels, so S <= 8 segments are one launch (upstream's binding splits K into an FP32 workspace + combine).
+CSRC = TREE / "csrc"
+SM90_PLAN_SOURCES = ("plan_sm90.cu", *(f"plan_cfg_{i}.cu" for i in (20, 21, 22, 23)))
 
 #: Largest M the shared mma.sync decode kernel serves under ``path="auto"`` (upstream ``DECODE_MAX_M``, both
 #: arches). Ownership only: both kernels compute the same chains and the same tree.
@@ -31,6 +36,12 @@ DECODE_MAX_M = 32
 
 class UnsupportedGemm(ValueError):
     """The recipe does not express this GEMM (dtype, rank, K alignment, strides)."""
+
+
+@lru_cache(None)
+def _column_segments(K: int) -> int:
+    """``recipe.column_segments`` (the schedule policy at d_max = 1), once per K: not on the per-call path."""
+    return recipe.column_segments(K)
 
 
 class Side:
@@ -51,6 +62,15 @@ class Side:
         return hb.build("gemm_tcgen05", "sm100", TREE, SM100_SOURCES, extra_cuda_flags=("-Xptxas=-warn-spills",))
 
     @lru_cache(None)
+    def plan_ext(self):
+        """Owned one-launch plans for S in (2, 4, 8) (sm90 only; ownership, not recipe)."""
+        if self.arch != "sm90":
+            raise ValueError("owned launch plans exist for the sm90 side only")
+        return hb.build("gemm_plans", "sm90", TREE, (), include_dirs=("gemm/sm90",),
+                        extra_cuda_flags=("-DNDEBUG", "-Xptxas=-warn-spills"),
+                        owned=tuple(CSRC / f for f in SM90_PLAN_SOURCES))
+
+    @lru_cache(None)
     def decode_ext(self):
         """mma.sync decode GEMM: one source, built for this side's arch."""
         return hb.build("gemm_decode", self.arch, TREE, DECODE_SOURCES, extra_cuda_flags=("-Xptxas=-warn-spills",))
@@ -64,6 +84,10 @@ class Side:
         """Compile and load every extension of this side; ``{name: shared object path}``. Needs no GPU."""
         return {"arch": hb.built_from(self.arch_ext()), "decode": hb.built_from(self.decode_ext()),
                 "reference": hb.built_from(self.reference_ext())}
+
+    def build_plans(self) -> str:
+        """Compile and load the IsoExec-owned launch plans of this side (sm90); the shared object path."""
+        return hb.built_from(self.plan_ext())
 
     def require_device(self, device=None) -> None:
         from isoexec.core.arch import _arch_tag
@@ -98,8 +122,16 @@ class Side:
             raise UnsupportedGemm(f"hetero GEMM writes a contiguous [{M}, {N}] {out_dtype} buffer")
         if M == 0 or N == 0:
             return out if out is not None else torch.empty((M, N), dtype=out_dtype, device=a.device)
-        if path not in ("auto", "decode", "arch"):
-            raise ValueError(f"path must be auto, decode or arch (got {path!r})")
+        if path not in ("auto", "decode", "arch", "plan"):
+            raise ValueError(f"path must be auto, decode, arch or plan (got {path!r})")
+        if self.arch == "sm90" and (path == "plan" or (path == "auto" and not knobs)):
+            # Hopper ownership table (plans.py): which kernel variant and launch geometry serve this shape.
+            plan = knobs.get("plan") if path == "plan" else plans.pick(M, N, K, S, out_dtype == torch.float32)
+            if plan is not None:
+                if out is None:
+                    out = torch.empty((M, N), dtype=out_dtype, device=a.device)
+                if plans.run(self, plan, a, w, out, S):
+                    return out
         if path == "decode" or (path == "auto" and M <= DECODE_MAX_M):
             if out is None:
                 out = torch.empty((M, N), dtype=out_dtype, device=a.device)
@@ -135,22 +167,26 @@ class Side:
     def mm(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """``matmul_persistent`` convention: ``a[M, K] @ b[K, N]`` with ``b = W.t()``; an unsharded K axis."""
         w = b.t()
-        return self.gemm(a, w, torch.bfloat16, segments=recipe.column_segments(a.shape[1]))
+        return self.gemm(a, w, torch.bfloat16, segments=_column_segments(a.shape[1]))
 
-    def row_parallel_node(self, x: torch.Tensor, w: torch.Tensor, m: int, out: torch.Tensor) -> torch.Tensor:
+    def row_parallel_node(self, x: torch.Tensor, w: torch.Tensor, m: int, out: torch.Tensor, *,
+                          leaves: int | None = None) -> torch.Tensor:
         """One rank's part of a row-parallel GEMM: the subtree over its ``m`` adjacent segments of ``x[M, K_local]
         @ w[N, K_local]^T``, written to ``out``.
 
+        ``leaves``: the segments of the whole tree, ``recipe.row_segments(K_global, d_max)`` for the deployment's
+        declared d_max (default: the default declaration's, ``recipe.ROW_LEAVES``).
         ``out`` fp32: the raw FP32 subtree root (the node a cross-rank tree consumes; at m == 1 the segment's
         accumulator). ``out`` bf16: the root rounded once -- legal only when this rank holds the whole tree
-        (m == ROW_LEAVES, i.e. TP 1).
+        (m == leaves, i.e. TP 1).
         """
         K_local = x.shape[1]
-        if m < 1 or m & (m - 1) or K_local % (recipe.K_STEP * m):
+        leaves = recipe.ROW_LEAVES if leaves is None else int(leaves)
+        if m < 1 or m & (m - 1) or (m > 1 and K_local % (recipe.K_STEP * m)) or (m == 1 and leaves > 1 and K_local % recipe.K_STEP):
             raise UnsupportedGemm(f"hetero GEMM: {m} segments do not cut K_local = {K_local} into whole K{recipe.K_STEP} steps")
-        if out.dtype == torch.bfloat16 and m != recipe.ROW_LEAVES:
+        if out.dtype == torch.bfloat16 and m != leaves:
             raise UnsupportedGemm(
-                f"hetero GEMM: a rank holding {m} of {recipe.ROW_LEAVES} row-parallel segments emits an FP32 node; "
+                f"hetero GEMM: a rank holding {m} of {leaves} row-parallel segments emits an FP32 node; "
                 f"rounding below the root would make the bits depend on the TP degree")
         return self.gemm(x, w, out.dtype, segments=m, out=out)
 

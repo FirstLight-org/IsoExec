@@ -94,16 +94,17 @@ def combine(nodes: list[torch.Tensor]) -> torch.Tensor:
     return vals[0]
 
 
-def rank_nodes(side, x: torch.Tensor, w: torch.Tensor, tp: int) -> list[torch.Tensor]:
-    """What each of ``tp`` ranks emits for a row-parallel weight: the FP32 subtree root over its K shard."""
+def rank_nodes(side, x: torch.Tensor, w: torch.Tensor, tp: int, d_max: int = recipe.DEFAULT_D_MAX) -> list[torch.Tensor]:
+    """What each of ``tp`` ranks emits for a row-parallel weight: the FP32 subtree root over its K shard, under
+    the schedule of a deployment that declares ``d_max``."""
     K = x.shape[1]
-    m, _ = recipe.rank_segments(K, tp)
+    m, _ = recipe.rank_segments(K, tp, d_max)
     shard = K // tp
     out = []
     for r in range(tp):
         node = torch.empty((x.shape[0], w.shape[0]), dtype=torch.float32, device=x.device)
         side.row_parallel_node(x[:, r * shard:(r + 1) * shard].contiguous(), w[:, r * shard:(r + 1) * shard].contiguous(),
-                               m, node)
+                               m, node, leaves=recipe.row_segments(K, d_max))
         out.append(node)
     return out
 
@@ -121,6 +122,13 @@ SCENARIOS = (
     ("mlp_down", "row", 5120, 17408, (1, 64, 256, 1024)),
 )
 TP_DEGREES = (1, 2, 4, 8)
+#: Declared d_max values of the row-parallel schedule (``recipe.schedule(K, d_max)``). 8 is the default
+#: declaration and keeps the record ids of the first bundle; the others are ``<scenario>_d<d_max>_m<M>``.
+D_MAXES = (1, 2, 4, 8, 16)
+
+
+def tp_degrees(d_max: int) -> tuple[int, ...]:
+    return tuple(tp for tp in (*TP_DEGREES, 16) if tp <= d_max)
 
 
 def scenario_operands(N: int, K: int, m_max: int, device="cuda"):
@@ -144,14 +152,21 @@ def run_scenarios(side, only=None) -> dict:
                 rec["S"] = recipe.column_segments(K)
                 rec["out_bf16"] = sha(side.mm(a, w.t()))
             else:
-                rec["S"] = recipe.row_segments(K)
-                root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
-                side.row_parallel_node(a, w, rec["S"], root)
-                rec["out_bf16"] = sha(root)
-                for tp in TP_DEGREES:
-                    nodes = rank_nodes(side, a, w, tp)
-                    rec[f"tp{tp}_nodes_fp32"] = sha(torch.stack(nodes))
-                    rec[f"tp{tp}_root_bf16"] = sha(combine(nodes).to(torch.bfloat16))
+                for d_max in D_MAXES:
+                    drec = dict(rec, S=recipe.row_segments(K, d_max), d_max=d_max)
+                    root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+                    side.row_parallel_node(a, w, drec["S"], root, leaves=drec["S"])
+                    drec["out_bf16"] = sha(root)
+                    for tp in tp_degrees(d_max):
+                        nodes = rank_nodes(side, a, w, tp, d_max)
+                        drec[f"tp{tp}_nodes_fp32"] = sha(torch.stack(nodes))
+                        drec[f"tp{tp}_root_bf16"] = sha(combine(nodes).to(torch.bfloat16))
+                    if d_max == recipe.DEFAULT_D_MAX:
+                        del drec["d_max"]  # the first bundle's records, byte for byte
+                        out[f"{sid}_m{M}"] = drec
+                    else:
+                        out[f"{sid}_d{d_max}_m{M}"] = drec
+                continue
             out[f"{sid}_m{M}"] = rec
         del a_full, w
         torch.cuda.empty_cache()

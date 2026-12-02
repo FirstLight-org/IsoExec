@@ -99,8 +99,9 @@ def install(op_class: str) -> bool:
     seam.install_vendored_mm()
     print(
         f"[ISOEXEC-MM-HETERO] {recipe.IMPL_ID} installed for op class {op_class} (twin {env.TWIN[op_class]}): recipe "
-        f"digest {recipe.digest()}, segment policy {recipe.SEGMENT_POLICY} (S = {recipe.COLUMN_SEGMENTS} for an "
-        f"unsharded K, S = {recipe.ROW_LEAVES} for row-parallel weights), bf16 in and out, no bias. Shapes outside "
+        f"digest {recipe.digest()}, K schedule {recipe.SEGMENT_POLICY} on {recipe.schedule_inputs()} (digest "
+        f"{recipe.schedule_digest()}): S = {recipe.COLUMN_SEGMENTS} for an unsharded K, S = the declared d_max for "
+        f"row-parallel weights (default {recipe.DEFAULT_D_MAX}), bf16 in and out. Shapes outside "
         f"the recipe {'fall through (INCOMPLETE)' if env.incomplete_allowed() else 'refuse'}.",
         flush=True,
     )

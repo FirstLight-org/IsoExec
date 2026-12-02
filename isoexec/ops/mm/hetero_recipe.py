@@ -10,21 +10,30 @@ Numerical program -- upstream ``hetero_gemm_segtree_v1`` (``hetero_gemm/kernels/
   adjacent-pair tree over the segment index (``add.rn.f32``, lower index left); ONE round-to-nearest-even to
   bf16 at the root. Tile shapes, clusters, pipelines, which CTA folds: ownership, never bits.
 
-What IsoExec binds that upstream does not define (decisions; ``SEGMENT_POLICY`` names them and the digest
-covers them):
+The K schedule -- how many segments, how long, how they merge -- is NOT a table of this class: it is rule 3 of
+``isoexec/ops/schedule_policy.py`` applied to the reducer's hardware specification below, stated once for both
+sides (``schedule``). What follows from it, and how it relates to what upstream publishes:
 
-  * Upstream's published S(K, N) (policy 1, digest ``UPSTREAM_TABLE_DIGEST``) reads N. In IsoExec the N a
-    kernel sees depends on projection packing and on the column TP degree, which differ between the engine
-    and the trainer, so the same weight would get different S, i.e. different bits. This class publishes a
-    rule that reads the GLOBAL K and the weight's parallel kind only:
-        column-parallel / replicated weight:  S = 1  (exactly ``hetero_gemm_chain_v1``)
-        row-parallel weight:                  S = ROW_LEAVES over the global K
-  * Row-parallel TP (K shards on d ranks, d | ROW_LEAVES): a rank owns m = ROW_LEAVES / d adjacent segments,
-    an aligned subtree. It evaluates that subtree and emits the FP32 node (``rank_segments``); the d nodes are
-    added by the same balanced tree in rank order (the upper log2 d levels; pik's ``combine_order``) and the
-    root is rounded once. ``segtree.cuh`` states the decomposition is exact, so the bits equal the one-device
-    S = ROW_LEAVES run at every d. No value is rounded below the root (pik's bf16-leaf plan is another program
-    and is refused by the class).
+  * The reducer is one FP32 accumulator per output fed by ascending K16 tensor-core updates: block 16, no
+    published shortest segment (``REDUCER_SHORTEST``), so the rule gives G = 1 segment per shard.
+        K not sharded (column-parallel / replicated / packed / lm_head):  d_max = 1, S = 1
+                                                                            (exactly ``hetero_gemm_chain_v1``)
+        K sharded (row-parallel weight), declared largest TP degree d_max: S = d_max over the GLOBAL K, each
+                                                                            shard one segment of K / d_max
+    ``d_max`` is the deployment's declaration (``ISOEXEC_PIK_LEAVES`` / ``Placement.leaves``, 8 unless a
+    deployment says otherwise), never the TP degree a process happens to run at: every degree d | d_max
+    evaluates the same tree.
+  * Upstream's published S(K, N) (policy 1, digest ``UPSTREAM_TABLE_DIGEST``) is a table that reads N. It is not
+    the policy's output and this class does not run it: in IsoExec the N a kernel sees depends on projection
+    packing and on the column TP degree, which differ between the engine and the trainer, so the same weight
+    would get different S, i.e. different bits. The kernels still accept any forced S (the B200 oracle bundle's
+    records carry their own), so upstream's configurations stay reachable through ``binding.Side.gemm``.
+  * Row-parallel TP (K shards on d ranks, d | d_max): a rank owns m = d_max / d adjacent segments, an aligned
+    subtree. It evaluates that subtree and emits the FP32 node (``rank_segments``); the d nodes are added by the
+    same balanced tree in rank order (the upper log2 d levels; pik's ``combine_order``) and the root is rounded
+    once. ``segtree.cuh`` states the decomposition is exact, so the bits equal the one-device S = d_max run at
+    every d. No value is rounded below the root: the merge is the policy's tree over FP32 segment results (pik's
+    bf16-leaf plan rounds every leaf, which is another program, and is refused by the class).
   * Backward is not part of the recipe: each side keeps its arch family's GEMM backward on the saved (x, w).
 """
 
@@ -36,6 +45,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from isoexec.core.registry import ImplSpec
+from isoexec.ops import schedule_policy
 
 RECIPE_ID = "hetero_gemm_segtree_v1"
 #: Arch-neutral: the Hopper engine and the Blackwell trainer record the SAME impl id and version.
@@ -54,12 +64,33 @@ K_ALIGN = 8
 #: Largest S any kernel of both arches accepts (sm100 kernel: 16; sm90, decode, reference: 32).
 MAX_SEGMENTS = 16
 
-SEGMENT_POLICY = "isoexec_k_only_v1"
-#: S of a GEMM whose K is not sharded (column-parallel, replicated, packed, lm_head).
+# ------------------------------------------------------------------------------------- the schedule
+# The hardware specification of the reducer, ONE statement for the Hopper and the Blackwell side (the wgmma,
+# tcgen05 and mma.sync kernels are the same reducer: the recipe makes them one bit function). Everything rule 3
+# reads is in these names; nothing is keyed on a weight, on N, on M or on the machine.
+
+#: The reducer's exact block: one K16 tensor-core update consumes 16 K terms, ascending k, FP32 accumulator,
+#: fresh start per segment.
+REDUCER_BLOCK = K_STEP
+#: The reducer's published shortest segment (the policy's ``min_segment``). None: a tensor-core K sum publishes
+#: no cost parameter, so rule 3 gives G = 1, one segment per shard, and reads no p, no occupancy, no target batch.
+REDUCER_SHORTEST = None
+#: The most partial results the kernels of BOTH arches hold for one output (the policy's ``max_segments``):
+#: the tcgen05 kernel's cap. It bounds d_max * G.
+REDUCER_MAX_SEGMENTS = MAX_SEGMENTS
+#: Independent accumulators per output (the policy's lanes): one, so a segment is sequential (L = 1).
+REDUCER_ACCUMULATORS = None
+
+#: Name of the rule in records and logs: rule 3 of the schedule policy on the specification above.
+SEGMENT_POLICY = f"schedule_policy_{schedule_policy.VERSION}_rule3"
+#: The declared largest TP degree on the K axis when a deployment declares nothing else: pik's
+#: ``ISOEXEC_PIK_LEAVES`` default. A deployment's own declaration replaces it (``row_segments(K, d_max)``).
+DEFAULT_D_MAX = 8
+#: Historical name of :data:`DEFAULT_D_MAX` (the row-parallel segment count at the default declaration).
+ROW_LEAVES = DEFAULT_D_MAX
+#: S of a GEMM whose K is not sharded, as the policy gives it (``schedule(K).G`` at d_max = 1); kept as a name
+#: for the provider's messages. ``test_hetero_gemm_policy_cpu`` holds it equal to the policy's output.
 COLUMN_SEGMENTS = 1
-#: S of a row-parallel weight, over its global K: the deployment's largest row-parallel TP degree, and pik's
-#: ``ISOEXEC_PIK_LEAVES`` (the fixed leaf count of the row-parallel reduction).
-ROW_LEAVES = 8
 
 #: The build profile (``ops/_hetero_build.NUMERICS_FLAGS`` is the same tuple; a CPU test keeps them equal).
 NUMERICS_FLAGS = ("--fmad=false", "--ftz=false", "-prec-div=true", "-prec-sqrt=true")
@@ -76,29 +107,67 @@ class RecipeError(ValueError):
     """A GEMM the recipe does not define (shape or shard the published rule excludes)."""
 
 
-def column_segments(K: int) -> int:
-    """S for a GEMM over an unsharded K axis. Reads nothing but the rule: 1."""
+def schedule(K: int, d_max: int = 1) -> schedule_policy.Segments:
+    """The policy's schedule of ONE shard of a K reduction whose k axis is divisible up to degree ``d_max``.
+
+    ``d_max`` is 1 when K is not sharded (a column shard and a packed projection hold the whole K, so they are the
+    same program as the whole weight) and the deployment's declared largest TP degree for a row-parallel weight;
+    the shard is ``K / d_max``. Takes no N on purpose. ``Segments.S`` is in whole reducer blocks: an unsharded K
+    with ``K % 16 == 8`` is the next whole block, the missing terms being the recipe's zero K tail at the high end.
+    """
+    if d_max < 1 or d_max & (d_max - 1):
+        raise RecipeError(f"hetero_gemm: d_max = {d_max} is not a power of two")
     if K <= 0 or K % K_ALIGN:
         raise RecipeError(f"hetero_gemm: K = {K} must be a positive multiple of {K_ALIGN}")
-    return COLUMN_SEGMENTS
+    if K % d_max:
+        raise RecipeError(f"hetero_gemm: K = {K} is not {d_max} equal shards")
+    sched = schedule_policy.reduce(K // d_max, b=REDUCER_BLOCK, min_segment=REDUCER_SHORTEST,
+                                   max_segments=REDUCER_MAX_SEGMENTS)
+    leaves = d_max * sched.G
+    if leaves > REDUCER_MAX_SEGMENTS:
+        raise RecipeError(f"hetero_gemm: {leaves} segments (d_max = {d_max}) exceed the {REDUCER_MAX_SEGMENTS} "
+                          f"partial results the kernels of both arches hold")
+    if leaves > 1 and K % (REDUCER_BLOCK * leaves):
+        raise RecipeError(f"hetero_gemm: a K axis cut into {leaves} segments needs K % ({REDUCER_BLOCK} * {leaves}) == 0 "
+                          f"(K = {K}); no segment may be padded")
+    return sched
 
 
-def row_segments(K_global: int) -> int:
-    """S of a row-parallel weight over its global K (every TP degree runs this one tree)."""
-    S = ROW_LEAVES
-    if K_global <= 0 or K_global % (K_STEP * S):
-        raise RecipeError(f"hetero_gemm: a row-parallel weight needs K % ({K_STEP} * {S}) == 0 (K = {K_global}); "
-                          f"no segment may be padded")
-    return S
+def segments(K: int, d_max: int = 1) -> int:
+    """S over the GLOBAL K: ``d_max`` shards of the policy's G segments each (the leaves of the fixed tree)."""
+    return d_max * schedule(K, d_max).G
 
 
-def rank_segments(K_global: int, tp_size: int) -> tuple[int, int]:
+def column_segments(K: int) -> int:
+    """S for a GEMM over an unsharded K axis: the policy at d_max = 1."""
+    return segments(K, 1)
+
+
+def row_segments(K_global: int, d_max: int = DEFAULT_D_MAX) -> int:
+    """S of a row-parallel weight over its global K (every TP degree d | d_max runs this one tree)."""
+    return segments(K_global, d_max)
+
+
+def rank_segments(K_global: int, tp_size: int, d_max: int = DEFAULT_D_MAX) -> tuple[int, int]:
     """``(m, segment_k)``: the adjacent segments one of ``tp_size`` ranks owns and their length."""
-    S = row_segments(K_global)
+    S = row_segments(K_global, d_max)
     if tp_size < 1 or S % tp_size:
-        raise RecipeError(f"hetero_gemm: tp_size = {tp_size} must divide ROW_LEAVES = {S} so a rank's K shard is "
-                          f"an aligned subtree")
+        raise RecipeError(f"hetero_gemm: tp_size = {tp_size} must divide the {S} row-parallel segments (declared "
+                          f"d_max = {d_max}) so a rank's K shard is an aligned subtree")
     return S // tp_size, K_global // S
+
+
+def schedule_inputs() -> dict:
+    """Every number the schedule reads, for the bind-time comparison between engine and trainer."""
+    return {"policy": schedule_policy.VERSION, "rule": 3, "block": REDUCER_BLOCK, "shortest": REDUCER_SHORTEST,
+            "max_segments": REDUCER_MAX_SEGMENTS, "lanes": schedule_policy.lanes(REDUCER_ACCUMULATORS),
+            "merge": "tree", "leaves": "fp32", "root": "bf16_rne"}
+
+
+def schedule_digest() -> str:
+    """Digest of :func:`schedule_inputs`; a peer whose digest differs runs another K schedule."""
+    payload = json.dumps(schedule_inputs(), separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:24]
 
 
 def constants() -> dict:
@@ -112,8 +181,7 @@ def constants() -> dict:
         "merge": "balanced_adjacent_pair_tree.add_rn_f32.lower_index_left",
         "rounding": "one_rn_bf16_at_root",
         "segment_policy": SEGMENT_POLICY,
-        "column_segments": COLUMN_SEGMENTS,
-        "row_leaves": ROW_LEAVES,
+        "schedule": schedule_inputs(),
         "numerics_flags": list(NUMERICS_FLAGS),
         "upstream_table_digest": UPSTREAM_TABLE_DIGEST,
     }
@@ -138,7 +206,8 @@ def digest() -> str:
 def record() -> dict:
     """What a peer must match to claim the same ``mm`` (symmetric: names no side)."""
     return {"impl_id": IMPL_ID, "recipe": RECIPE_ID, "version": VERSION, "segment_policy": SEGMENT_POLICY,
-            "row_leaves": ROW_LEAVES, "recipe_digest": digest()}
+            "schedule_digest": schedule_digest(), "schedule_policy_version": schedule_policy.VERSION,
+            "recipe_digest": digest()}
 
 
 _BOTH = frozenset({"sm90", "sm100"})
@@ -150,6 +219,7 @@ IMPLS: tuple[ImplSpec, ...] = (
 
 __all__ = [
     "COLUMN_SEGMENTS",
+    "DEFAULT_D_MAX",
     "IMPLS",
     "IMPL_ID",
     "K_ALIGN",
@@ -157,6 +227,10 @@ __all__ = [
     "MAX_SEGMENTS",
     "NUMERICS_FLAGS",
     "RECIPE_ID",
+    "REDUCER_ACCUMULATORS",
+    "REDUCER_BLOCK",
+    "REDUCER_MAX_SEGMENTS",
+    "REDUCER_SHORTEST",
     "ROW_LEAVES",
     "RecipeError",
     "SEGMENT_POLICY",
@@ -169,5 +243,9 @@ __all__ = [
     "rank_segments",
     "record",
     "row_segments",
+    "schedule",
+    "schedule_digest",
+    "schedule_inputs",
+    "segments",
     "source_digest",
 ]

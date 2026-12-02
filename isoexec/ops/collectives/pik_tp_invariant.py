@@ -26,11 +26,14 @@ def _num_leaves() -> int:
     if _hetero_class() is not None:
         from isoexec.ops.mm import hetero_recipe
 
-        if g != hetero_recipe.ROW_LEAVES:
+        # The leaf count IS the deployment's declared largest TP degree on the K axis (d_max): the recipe's
+        # schedule (schedule_policy rule 3, ops/mm/hetero_recipe.schedule) cuts a row-parallel K into d_max
+        # shards of one segment each. Any power of two the kernels of both arches hold is a legal declaration.
+        if g > hetero_recipe.REDUCER_MAX_SEGMENTS:
             raise ValueError(
-                f"ISOEXEC_PIK_LEAVES={g} under ISOEXEC_OP_CLASS={_hetero_class()}: the heterogeneous GEMM recipe "
-                f"publishes {hetero_recipe.ROW_LEAVES} row-parallel segments (ops/mm/hetero_recipe.ROW_LEAVES); "
-                f"another leaf count is another recipe digest on both devices."
+                f"ISOEXEC_PIK_LEAVES={g} under ISOEXEC_OP_CLASS={_hetero_class()}: the heterogeneous GEMM recipe's "
+                f"kernels hold at most {hetero_recipe.REDUCER_MAX_SEGMENTS} segments for one output on both devices "
+                f"(ops/mm/hetero_recipe.REDUCER_MAX_SEGMENTS); declare a d_max up to that."
             )
     return g
 

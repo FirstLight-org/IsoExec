@@ -68,7 +68,7 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
     recs = corpus.oracle()
     ops = corpus.Operands()
     t = _Tally("B200 oracle (gemm)")
-    n = entry_mm = entry_row = tp_checks = 0
+    n = entry_mm = entry_row = entry_dmax = tp_checks = 0
     for cid in corpus.oracle_order():
         r = recs[cid]
         if select is not None and not select(cid, r):
@@ -103,10 +103,23 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
                 root32 = corpus.combine(corpus.rank_nodes(side, a, w, tp))
                 t.eq(root32, r["out_ref_fp32"], f"{cid}:tp{tp}_root_fp32")
                 t.eq(root32.to(torch.bfloat16), r["out_ref_bf16"], f"{cid}:tp{tp}_root_bf16")
+        if S > 1 and S != recipe.ROW_LEAVES and K % (recipe.K_STEP * S) == 0:
+            # Every other declared d_max: this record's forced S IS the schedule policy's output for a
+            # row-parallel weight of a deployment that declares d_max = S (recipe.row_segments(K, S) == S), so
+            # the B200 hash certifies that configuration and its TP decomposition too.
+            assert recipe.row_segments(K, S) == S
+            entry_dmax += 1
+            root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+            t.eq(side.row_parallel_node(a, w, S, root, leaves=S), r["out_ref_bf16"], f"{cid}:entry_row_parallel_dmax{S}")
+            for tp in corpus.tp_degrees(S):
+                tp_checks += 1
+                root32 = corpus.combine(corpus.rank_nodes(side, a, w, tp, S))
+                t.eq(root32, r["out_ref_fp32"], f"{cid}:dmax{S}_tp{tp}_root_fp32")
+                t.eq(root32.to(torch.bfloat16), r["out_ref_bf16"], f"{cid}:dmax{S}_tp{tp}_root_bf16")
         if progress is not None and n % 50 == 0:
             progress(f"  gemm oracle: {n} records, {t.checks} checks, {len(t.bad)} failed")
     return t.done(records=n, records_in_bundle=len(recs), entry_mm_records=entry_mm, entry_row_records=entry_row,
-                  tp_emulations=tp_checks)
+                  entry_row_other_dmax_records=entry_dmax, tp_emulations=tp_checks)
 
 
 # ----------------------------------------------------------------------------- invariance on one device
@@ -178,10 +191,79 @@ def invariance(side: Side) -> dict:
                         nodes = corpus.rank_nodes(side, x, w, tp)
                         t.eq(corpus.combine(nodes), root32[:M], f"{tag}:tp{tp}_root_fp32_M{M}")
                         t.eq(corpus.combine(nodes).to(torch.bfloat16), big[:M], f"{tag}:tp{tp}_root_bf16_M{M}")
+                # every other declared d_max (the schedule policy's S = d_max): entry == reference, and every
+                # TP degree's tree == the one-device root
+                for d_max in corpus.D_MAXES:
+                    if d_max == recipe.DEFAULT_D_MAX or K % (recipe.K_STEP * d_max):
+                        continue
+                    Sd = recipe.row_segments(K, d_max)
+                    for M in (1, 33, M_BIG):
+                        x = a[:M].contiguous()
+                        ref16 = side.reference(x, w, torch.bfloat16, segments=Sd)
+                        ref32 = side.reference(x, w, torch.float32, segments=Sd)
+                        root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+                        t.eq(side.row_parallel_node(x, w, Sd, root, leaves=Sd), ref16, f"{tag}:dmax{d_max}_entry_M{M}")
+                        for tp in corpus.tp_degrees(d_max):
+                            nodes = corpus.rank_nodes(side, x, w, tp, d_max)
+                            t.eq(corpus.combine(nodes), ref32, f"{tag}:dmax{d_max}_tp{tp}_root_fp32_M{M}")
+                            t.eq(corpus.combine(nodes).to(torch.bfloat16), ref16, f"{tag}:dmax{d_max}_tp{tp}_root_bf16_M{M}")
             else:
                 t.eq(side.mm(a, w.t()), big, f"{tag}:entry_mm")
                 t.eq(side.mm(a, w.t().contiguous()), big, f"{tag}:entry_mm_materialized_transpose")
     return t.done()
+
+
+# ----------------------------------------------------------------------------- launch plans (ownership)
+
+#: (N, K, S): shapes the plan battery runs every candidate plan on. K / S % 64 == 0 where the owned one-launch
+#: plans apply; N tails; the 27B row-parallel K at every rank segment count; one shape the owned plans refuse.
+PLAN_SHAPES = ((640, 6144, 8), (640, 6144, 4), (640, 6144, 2), (1030, 3072, 4), (328, 17408, 8), (328, 8704, 4),
+               (328, 4352, 2), (1024, 512, 8), (64, 1024, 16), (520, 2176, 1), (648, 5120, 1), (200, 6144 + 128, 8))
+PLAN_MS = (1, 33, 64, 200, 1100)
+
+
+def launch_plans(side: Side) -> dict:
+    """Every launch plan (``plans.py``: owned one-launch plans, forced upstream configurations, the decode
+    kernel, upstream's heuristic) and what ``plans.pick`` serves == the literal reference, bf16 and fp32 roots.
+    Also every plan the tuned table names, on its own (N, K, S) at a decode and a tall M (vs upstream's path:
+    the reference is slow at those sizes; upstream's path is what the oracle certifies)."""
+    from isoexec.ops.mm.hetero_gemm import plans
+
+    t = _Tally("launch plans (gemm)")
+    ran = set()
+    if side.arch != "sm90":
+        return t.done(plans=0)
+    ext = side.arch_ext()
+    for N, K, S in PLAN_SHAPES:
+        w = _rand((N, K), 4000 + N + K, K ** -0.5)
+        for M in PLAN_MS:
+            a = _rand((M, K), 5000 + M + K)
+            for f32 in (False, True):
+                dt = torch.float32 if f32 else torch.bfloat16
+                ref = side.reference(a, w, dt, segments=S)
+                tag = f"plan[M={M},N={N},K={K},S={S},{'f32' if f32 else 'bf16'}]"
+                t.eq(side.gemm(a, w, dt, segments=S), ref, f"{tag}:pick={plans.pick(M, N, K, S, f32)}")
+                for plan in plans.candidates(M, N, K, S, f32, ext)[1:]:
+                    out = torch.zeros((M, N), dtype=dt, device=a.device)
+                    if plans.run(side, plan, a, w, out, S):
+                        ran.add(plan.split(":")[0])
+                        t.eq(out, ref, f"{tag}:{plan}")
+    tuned = 0
+    for key, rows in plans.table().items():
+        N, K, S, kind = key.split(",")
+        N, K, S, f32 = int(N), int(K), int(S), kind == "f32"
+        if N > 40000:
+            continue
+        dt = torch.float32 if f32 else torch.bfloat16
+        w = _rand((N, K), 6000 + N + K, K ** -0.5)
+        for M in sorted({m for m, _ in rows} | {1, 33, 100}):
+            if M > 2048:
+                continue
+            a = _rand((M, K), 7000 + M)
+            want = side.gemm(a, w, dt, segments=S, path="arch")
+            tuned += 1
+            t.eq(side.gemm(a, w, dt, segments=S), want, f"tuned[{key}]M{M}:{plans.pick(M, N, K, S, f32)}")
+    return t.done(plans=len(ran), plan_kinds=sorted(ran), tuned_points=tuned)
 
 
 # ----------------------------------------------------------------------------- IsoExec scenarios (27B shapes)
@@ -194,7 +276,7 @@ def scenarios(side: Side, *, only=None) -> dict:
     got = corpus.run_scenarios(side, only=only)
     for cid, rec in got.items():
         if rec["kind"] == "row":
-            for tp in corpus.TP_DEGREES:
+            for tp in corpus.tp_degrees(rec.get("d_max", recipe.DEFAULT_D_MAX)):
                 t.eq(rec[f"tp{tp}_root_bf16"], rec["out_bf16"], f"{cid}:tp{tp}_root")
     # the reference on the smaller cases (the mma.sync reference is slow at lm_head size)
     for sid, kind, N, K, ms in corpus.SCENARIOS:
@@ -205,6 +287,10 @@ def scenarios(side: Side, *, only=None) -> dict:
             S = recipe.column_segments(K) if kind == "column" else recipe.row_segments(K)
             t.eq(side.reference(a_full[:M], w, torch.bfloat16, segments=S), got[f"{sid}_m{M}"]["out_bf16"],
                  f"{sid}_m{M}:reference")
+            for d_max in (corpus.D_MAXES if kind == "row" else ()):
+                if d_max != recipe.DEFAULT_D_MAX:  # the other declared d_max configurations of the policy
+                    t.eq(side.reference(a_full[:M], w, torch.bfloat16, segments=recipe.row_segments(K, d_max)),
+                         got[f"{sid}_d{d_max}_m{M}"]["out_bf16"], f"{sid}_d{d_max}_m{M}:reference")
     bundle = corpus.twin_bundle()
     compared = 0
     if bundle is not None:
@@ -222,4 +308,4 @@ def scenarios(side: Side, *, only=None) -> dict:
     return t.done(records=len(got), twin_bundle_hashes_compared=compared, twin_bundle_present=bundle is not None)
 
 
-__all__ = ["Failures", "invariance", "oracle", "scenarios"]
+__all__ = ["Failures", "invariance", "launch_plans", "oracle", "scenarios"]

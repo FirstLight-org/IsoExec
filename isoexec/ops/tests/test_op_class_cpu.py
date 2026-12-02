@@ -333,8 +333,14 @@ def test_pik_row_parallel_plan_is_the_recipe_tree(live, monkeypatch):
     monkeypatch.setenv("ISOEXEC_PIK_LEAF_DTYPE", "bf16")
     with pytest.raises(ValueError, match="FP32 row-parallel leaves"):
         tp._leaf_dtype()
-    monkeypatch.setenv("ISOEXEC_PIK_LEAVES", "16")
-    with pytest.raises(ValueError, match="publishes 8 row-parallel segments"):
+    # The leaf count is the deployment's declared d_max and the recipe's S is the schedule policy's output for
+    # it (ops/mm/hetero_recipe.schedule; was: a fixed 8, any other declaration refused). Every power of two the
+    # kernels of both devices hold is a legal declaration; one above that refuses.
+    for declared in (1, 2, 4, 8, 16):
+        monkeypatch.setenv("ISOEXEC_PIK_LEAVES", str(declared))
+        assert tp._num_leaves() == declared == mm_recipe.row_segments(6144, declared)
+    monkeypatch.setenv("ISOEXEC_PIK_LEAVES", "32")
+    with pytest.raises(ValueError, match="hold at most 16 segments"):
         tp._num_leaves()
 
 

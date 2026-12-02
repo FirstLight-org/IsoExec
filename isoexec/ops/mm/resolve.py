@@ -33,7 +33,8 @@ def resolve(op: str, *, site: str, **unused: Any):
                          why=f"the installed mm provider answers {impl!r}; another provider was installed over the class's.")
         return resolution(op, impl, mm_trainer, provider=f"ops.mm.mm_{op_class}", site=site,
                           inputs={"recipe_digest": recipe.digest(), "segment_policy": recipe.SEGMENT_POLICY,
-                                  "row_leaves": recipe.ROW_LEAVES})
+                                  "schedule_digest": recipe.schedule_digest(),
+                                  "schedule_policy_version": recipe.schedule_policy.VERSION})
     from isoexec.ops._dispatch import current_arch
     if current_arch() == "sm100":
         from isoexec.ops.mm.mm_sm100 import segments

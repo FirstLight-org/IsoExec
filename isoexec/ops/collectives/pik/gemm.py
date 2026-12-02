@@ -11,6 +11,8 @@ block sizes, warps, stages, and grid order do not perturb the K-order.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -204,7 +206,7 @@ def _workspace(leaves: int, m: int, n: int, device, dtype=torch.float32) -> torc
     return buf[:need].view(leaves, m, n)
 
 
-def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torch.float32):
+def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torch.float32, num_leaves=None):
     """The one place a schedule is turned into kernel launches.
 
     Every branch here computes the SAME arithmetic tree and returns the SAME bits;
@@ -220,7 +222,7 @@ def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torc
         # the whole tree is local). No value is rounded below the root.
         if leaf_dtype != torch.float32:
             raise ValueError("pik: the heterogeneous GEMM recipe has FP32 leaves (ISOEXEC_PIK_LEAF_DTYPE=fp32)")
-        return _hetero_side().row_parallel_node(x, w, m_leaves, out)
+        return _hetero_side().row_parallel_node(x, w, m_leaves, out, leaves=num_leaves)
 
     if sched == "sm90seg":
         # ops/mm/mm_sm90 leaf mode: one launch writes this rank's node (the bf16 leaf itself at m == 1),
@@ -330,11 +332,53 @@ def _sched_key(M, N, leaf_k, m_leaves):
 HETERO_SCHED = "hetero"
 
 
-def _hetero_class():
-    """The explicitly requested op class (ops/_op_class.py), or None -- the default, where nothing here changes."""
-    from isoexec.ops import _op_class
+_HETERO_CLASS_MEMO: dict = {}
 
-    return _op_class.requested()
+
+def _hetero_class():
+    """The explicitly requested op class (ops/_op_class.py), or None -- the default, where nothing here changes.
+
+    Per call this is one environment read. ``_op_class.requested()`` validates the request against the LIVE
+    device (``torch.cuda.get_device_capability``, tens of microseconds); ``ti_gemm`` asks three times per GEMM,
+    which was most of a decode-batch rank node. The verdict is memoized per (request, pinned test arch)."""
+    raw = os.environ.get("ISOEXEC_OP_CLASS")
+    if not raw:
+        return None
+    from isoexec.ops import _dispatch
+
+    key = (raw, vars(_dispatch).get("ARCH"))  # tests pin ``_dispatch.ARCH``; a process's device arch is fixed
+    try:
+        return _HETERO_CLASS_MEMO[key]
+    except KeyError:
+        from isoexec.ops import _op_class
+
+        cls = _HETERO_CLASS_MEMO[key] = _op_class.requested()
+        return cls
+
+
+_HETERO_PLAN_OK: set = set()
+
+
+def _hetero_plan_check(num_leaves: int, bf16_leaves: bool, k_full: int, tp_size: int) -> None:
+    key = (num_leaves, bf16_leaves, k_full, tp_size)
+    if key in _HETERO_PLAN_OK:
+        return
+    from isoexec.ops.mm import hetero_recipe
+
+    if bf16_leaves:
+        raise ValueError(
+            f"pik: plan (leaves={num_leaves}, leaf dtype=bf16) is not the heterogeneous GEMM "
+            f"recipe's row-parallel tree (FP32 leaves over the global K, one rounding at the root)")
+    try:
+        want = hetero_recipe.row_segments(k_full, num_leaves)  # the policy at d_max = the declared leaf count
+        hetero_recipe.rank_segments(k_full, tp_size, num_leaves)  # K % (16 * leaves) == 0, tp | leaves
+    except hetero_recipe.RecipeError as exc:
+        raise ValueError(f"pik: plan (leaves={num_leaves}) is not the heterogeneous GEMM recipe's row-parallel tree "
+                         f"at K = {k_full}, TP {tp_size}: {exc}") from exc
+    if want != num_leaves:
+        raise ValueError(f"pik: plan (leaves={num_leaves}) is not the heterogeneous GEMM recipe's row-parallel tree: "
+                         f"the schedule policy gives {want} segments at d_max = {num_leaves}, K = {k_full}")
+    _HETERO_PLAN_OK.add(key)
 
 
 def _hetero_side():
@@ -582,11 +626,9 @@ def ti_gemm(
     if schedule is None and _hetero_class() is not None:
         from isoexec.ops.mm import hetero_recipe
 
-        if plan.num_leaves != hetero_recipe.ROW_LEAVES or plan.bf16_leaves:
-            raise ValueError(
-                f"pik: plan (leaves={plan.num_leaves}, leaf dtype={plan.leaf_dtype}) is not the heterogeneous GEMM "
-                f"recipe's row-parallel tree ({hetero_recipe.ROW_LEAVES} FP32 leaves over the global K)")
-        hetero_recipe.rank_segments(k_full, tp_size)  # K % (16 * leaves) == 0, tp | leaves
+        # The plan's leaves ARE the recipe's schedule: d_max (= the declared leaf count) shards of the policy's
+        # G segments each (hetero_recipe.row_segments), FP32 below the root. Memoized: not on the per-call path.
+        _hetero_plan_check(plan.num_leaves, plan.bf16_leaves, k_full, tp_size)
 
     # With bf16 leaves, a rank whose partial is itself a leaf (m == 1) stays bf16 all the way, wire included.
     # With m > 1 the partial is an internal tree node, and internal nodes are always fp32: rounding one would
@@ -597,7 +639,7 @@ def ti_gemm(
 
     _BF16_LEAVES[0] = plan.bf16_leaves
     sched = schedule or _pick_schedule(x, w, out, leaf_k, m_leaves, plan.leaf_dtype)
-    return _dispatch(x, w, out, leaf_k, m_leaves, sched, plan.leaf_dtype)
+    return _dispatch(x, w, out, leaf_k, m_leaves, sched, plan.leaf_dtype, plan.num_leaves)
 
 
 # bf16-leaf wire for the owner all-reduce: the m leaves themselves, not their fold. On Hopper one launch of the
@@ -619,6 +661,12 @@ def ti_gemm_leaves(
     The fold itself is left to the consumer's tree, which is the same tree every schedule uses.
     """
     assert plan.bf16_leaves and out.dtype == torch.bfloat16, "leaf planes exist only under a bf16-leaf plan"
+    if _hetero_class() is not None:
+        # bf16 leaf planes are the arch family's program (leaves rounded below the root). Under the class this
+        # entry was reachable only through a hand-built bf16-leaf plan at TP 4/8 and would have run the sm90
+        # leaf producer silently; refuse like ``ti_gemm`` does.
+        raise ValueError("pik: plan (bf16 leaf planes) is not the heterogeneous GEMM recipe's row-parallel tree "
+                         "(FP32 leaves over the global K, one rounding at the root)")
     M, k_local = x.shape
     N = w.shape[0]
     k_full = k_full if k_full is not None else k_local * tp_size
