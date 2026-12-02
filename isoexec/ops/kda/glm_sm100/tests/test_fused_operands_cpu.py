@@ -66,3 +66,6 @@ def test_large_packed_projection_uses_the_same_mutable_storage(heads):
     old = E.fused_input_weight(base.w_qkv, base.w_fa, base.w_ga, base.w_b)
     explicit = E.fuse_decode_operands(copy.copy(base), old)
     assert explicit.w_in is old and explicit.w_in_aligned is old
+    supplied = E.fuse_decode_operands(copy.copy(base), fused.w_in_aligned)
+    assert supplied.w_in.data_ptr() == supplied.w_in_aligned.data_ptr() == fused.w_in.data_ptr()
+    assert supplied.w_in.shape == old.shape

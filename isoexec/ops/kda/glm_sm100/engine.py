@@ -265,7 +265,10 @@ def fuse_decode_operands(shard: KdaShard, w_in: torch.Tensor | None = None) -> K
     aligned = w_in
     if w_in is None:
         aligned = fused_input_weight(shard.w_qkv, shard.w_fa, shard.w_ga, shard.w_b, alignment=16)
+    if aligned.shape == (sum(_fused_row_blocks(shard.H, 16)), shard.hidden) and aligned.shape[0] != sum(n):
         w_in = aligned[:sum(n)]
+    else:
+        w_in = aligned
     if w_in.shape != (sum(n), shard.hidden) or w_in.dtype != torch.bfloat16 or not w_in.is_contiguous():
         raise ValueError(f"fused KDA input weight must be bf16 [3 H 128 + 256 + H rounded up to a multiple of "
                          f"{FUSED_ROW_ALIGN}, hidden] = {[sum(n), shard.hidden]} (fused_input_weight)")
