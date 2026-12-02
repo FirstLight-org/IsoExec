@@ -108,11 +108,17 @@ def test_the_source_is_arch_portable_and_digested():
     assert hs.TOOLKIT == "13.0"
 
 
-def test_the_owner_collective_epilogue_stays_off_in_the_class():
-    """pik's fused add + RMSNorm epilogue admits a norm program by impl id; the class's id is not on its list."""
+def test_the_owner_collective_epilogue_admits_the_class_norm_apart_from_the_arch_familys():
+    """pik's fused add + RMSNorm epilogue admits a norm program by impl id. The class's id is not on the arch
+    family's list (unchanged); it is on the class list, whose members fuse only after the owner path's live bit
+    compare against this recipe's standalone kernel (``pik_owner_hetero_class_gpu.py``)."""
     owner = (recipe.CSRC.parents[2] / "collectives" / "pik" / "owner.py").read_text()
     m = re.search(r"_NORM_IMPLS = frozenset\(\{([^}]*)\}\)", owner)
     assert m and recipe.ADD_RMS_IMPL not in m.group(1) and '"sm90_add_rms_v1"' in m.group(1)
+    c = re.search(r"_CLASS_NORM_IMPLS = frozenset\(\{([^}]*)\}\)", owner)
+    assert c and c.group(1).strip() == f'"{recipe.ADD_RMS_IMPL}"'
+    # the epilogue is the 32-lane program: the class norm must be that at every width a pair defers at
+    assert all(recipe.lanes(n)[0] == 32 for n in range(256, 16384 + 1, 256))
 
 
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])

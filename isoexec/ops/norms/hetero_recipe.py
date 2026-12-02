@@ -36,10 +36,12 @@ Schedule of the sum of squares -- every number from :mod:`isoexec.ops.schedule_p
 The backward (weight-gradient sum over the rows of a call) has no engine twin and is not part of the recipe:
 both sides run the same source's backward, compiled for their device.
 
-Not in the class: the fused add + RMSNorm EPILOGUE of the row-parallel owner collective
-(``collectives/pik`` ``owner_lamport``). It reproduces this same 32-lane program, but it lives inside a
-collective whose leaf GEMM is the sm90 family's and exists on Hopper only; ``pik.owner.fuses_norm_impl`` does not
-list ``ADD_RMS_IMPL``, so under the class the pair is never fused and the standalone kernel runs.
+The fused add + RMSNorm EPILOGUE of the row-parallel owner collective (``collectives/pik`` ``owner_lamport``)
+reproduces this same 32-lane program at every N % 256 == 0. Under the class the collective's leaves are the class
+GEMM's FP32 nodes (``ops/mm/hetero_recipe``), and ``pik.owner.fuses_norm_impl`` lists ``ADD_RMS_IMPL`` in its
+class set (``_CLASS_NORM_IMPLS``, apart from the arch family's ``_NORM_IMPLS``): a pair fuses only after the
+owner path's group-agreed live bit compare against the legacy tree followed by THIS standalone kernel, so the
+standalone kernel stays the program and the reference; a refused class runs it unfused.
 """
 
 from __future__ import annotations
