@@ -22,17 +22,6 @@ namespace deep_gemm {
 
 namespace mega_gate_layout = layout::mega_gate;
 
-// One out-of-line copy of the decode selection, so its dry run (see the gate warps) and its real run execute the same
-// instructions
-template <int kMode, int kNumTopk, uint32_t kNumWarps, uint32_t kNumAlignedExperts, uint32_t kNumSplitK, uint32_t kSplitStride>
-__device__ __noinline__ void mega_gate_select_token_split(const float* token_partials, const int64_t token_idx,
-                                                          const rt100::SelectArgs args, const uint32_t warp_in_group,
-                                                          uint32_t* smem_keys, uint32_t* smem_ids, float* smem_scores,
-                                                          const uint32_t barrier_idx) {
-    epilogue::mega_gate::select_token_split<kMode, kNumTopk, kNumWarps, kNumAlignedExperts, kNumSplitK, kSplitStride>(
-        token_partials, token_idx, args, warp_in_group, smem_keys, smem_ids, smem_scores, barrier_idx);
-}
-
 // IsoExec router program (`router_sm100.route()` bit for bit): the logits are the 4-segment tree of ascending tcgen05
 // chains (`layout::mega_gate::kNumSegments`), each segment in its own TMEM accumulator, and the gate is the router's
 // selection (`kSelectMode`: 0 = sigmoid grouped, 1 = sqrt-softplus; `kNumExpertsPerLane` = the router's EPL), writing
@@ -294,52 +283,6 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
                     ScoreBarrier::wait_init(score_barrier_ptr);
             }
 
-            // Decode selection plan (see below): one token per logical CTA on four warps, or two on two warps each
-            constexpr bool kCanSplit4 = kNumTopk * 4 <= 32 and kNumGateWarps == 4 and kNumRoutedExperts % (32 * 4) == 0;
-            constexpr bool kCanSplit2 = kNumTopk * 2 <= 32 and kNumGateWarps == 4 and kNumRoutedExperts % (32 * 2) == 0;
-            const uint32_t num_block_tokens = token_end_idx - token_base_idx;
-            const bool split_args = select_args.topk_group >= select_args.n_group and select_args.S == 0 and select_args.mask == nullptr;
-            const bool split4 = kCanSplit4 and split_args and num_block_tokens <= kNumLogicalCtas;
-            const bool split2 = kCanSplit2 and split_args and not split4 and num_block_tokens <= 2 * kNumLogicalCtas;
-            __shared__ uint32_t split_keys[2][32], split_ids[2][32];
-            __shared__ float split_scores[2][32];
-            const auto run_split = [&](const rt100::SelectArgs& args, const bool& dry) {
-                if constexpr (kCanSplit4) {
-                    if (split4) {
-                        const uint32_t token_idx = token_base_idx + logical_cta_rank;
-                        if ((dry or token_idx < token_end_idx) and gate_warp_idx < 4) {
-                            mega_gate_select_token_split<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk), 4,
-                                                                    kNumRoutedExperts, kNumSplitK, kNumRoutedExperts>(
-                                workspace.get_score_ptr(dry ? token_base_idx : token_idx), dry ? 0 : static_cast<int64_t>(token_idx), args,
-                                gate_warp_idx, split_keys[0], split_ids[0], split_scores[0], 1);
-                        }
-                    }
-                }
-                if constexpr (kCanSplit2) {
-                    if (split2) {
-                        // warps 0-1 rank the CTA's first token, warps 2-3 its second
-                        const uint32_t group = gate_warp_idx / 2;
-                        const uint32_t token_idx = token_base_idx + logical_cta_rank + group * kNumLogicalCtas;
-                        if ((dry or token_idx < token_end_idx) and gate_warp_idx < 4) {
-                            mega_gate_select_token_split<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk), 2,
-                                                                    kNumRoutedExperts, kNumSplitK, kNumRoutedExperts>(
-                                workspace.get_score_ptr(dry ? token_base_idx : token_idx), dry ? 0 : static_cast<int64_t>(token_idx), args,
-                                gate_warp_idx % 2, split_keys[group], split_ids[group], split_scores[group], 1 + group);
-                        }
-                    }
-                }
-            };
-            // While this block's MMAs run, its selection program runs once on whatever the scratch holds, with the
-            // outputs in shared memory (never read): the real selection then runs with its instructions in place
-            if ((split4 or split2) and iter_idx == 0) {
-                __shared__ int dry_idx[2 * kNumTopk];
-                __shared__ float dry_w[2 * kNumTopk];
-                rt100::SelectArgs dry_args = select_args;
-                dry_args.out_idx = dry_idx + (gate_warp_idx / 2 % 2) * kNumTopk;
-                dry_args.out_w = dry_w + (gate_warp_idx / 2 % 2) * kNumTopk;
-                run_split(dry_args, true);
-            }
-
             __syncwarp();
             smem.tmem_full_barriers[accum_stage_idx].wait(accum_phase_idx);
             ptx::tcgen05_after_thread_sync();
@@ -369,8 +312,22 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
             // a decode block (at most one token per logical CTA) ranks its token on several warps of the CTA instead
             // (the same ids and weights: `select_token_split`), for the selections that have no group limit, shared
             // slots or token mask
-            if (split4 or split2) {
-                run_split(select_args, false);
+            constexpr uint32_t kSplitWarps = kNumTopk * 4 <= 32 and kNumGateWarps >= 4 and kNumRoutedExperts % (32 * 4) == 0 ? 4u :
+                                             (kNumTopk * 2 <= 32 and kNumGateWarps >= 2 and kNumRoutedExperts % (32 * 2) == 0 ? 2u : 1u);
+            const bool split_select = kSplitWarps > 1 and token_end_idx - token_base_idx <= kNumLogicalCtas and
+                                      select_args.topk_group >= select_args.n_group and select_args.S == 0 and select_args.mask == nullptr;
+            if (split_select) {
+                if constexpr (kSplitWarps > 1) {
+                    __shared__ uint32_t split_keys[32], split_ids[32];
+                    __shared__ float split_scores[32];
+                    const uint32_t token_idx = token_base_idx + logical_cta_rank;
+                    if (token_idx < token_end_idx and gate_warp_idx < kSplitWarps) {
+                        epilogue::mega_gate::select_token_split<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk), kSplitWarps,
+                                                                kNumRoutedExperts, kNumSplitK, kNumRoutedExperts>(
+                            workspace.get_score_ptr(token_idx), static_cast<int64_t>(token_idx), select_args, gate_warp_idx,
+                            split_keys, split_ids, split_scores, 1);
+                    }
+                }
             } else {
                 for (uint32_t global_token_idx = token_base_idx + gate_warp_idx * kNumLogicalCtas + logical_cta_rank;
                      global_token_idx < token_end_idx;
