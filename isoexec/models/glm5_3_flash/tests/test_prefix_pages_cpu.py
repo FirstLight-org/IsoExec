@@ -116,8 +116,8 @@ def test_distinct_physical_page_sizes_share_one_scheduler_group():
         )
         sizes = []
         for i, kind in enumerate(geom.layers):
-            layer = SimpleNamespace(geom=geom, deployment=SimpleNamespace(latent_cache="bf16"),
-                                    is_kda=kind == config.LAYER_KDA)
+            paged = SimpleNamespace(latent_cache="bf16", kda_state_cache="token_paged")
+            layer = SimpleNamespace(geom=geom, deployment=paged, is_kda=kind == config.LAYER_KDA)
             state = engine.bind_layer_state(layer, vllm_config, f"model.layers.{i}")
             pages = (state.extra["planes"] or {"state": state.layer}).values()
             sizes.append(sum(p.get_kv_cache_spec(vllm_config).page_size_bytes for p in pages))
@@ -148,3 +148,44 @@ def test_sparse_writes_alias_each_scheduler_cache_tensor():
         raw = planes["k"].kv_cache
         planes["k"].kv_cache = torch.empty((6, raw.shape[1]), dtype=torch.uint8)[::2]
         assert sparse.bind(planes, fp8=fp8) is None
+
+
+def _release_geometry(bf16):
+    import json
+    from pathlib import Path
+
+    from isoexec.models.glm5_3_flash import config as gcfg
+
+    raw = json.loads((Path(__file__).parent / "fixtures/config.json").read_text())
+    if bf16:
+        raw.pop("quantization_config", None)
+        raw.get("text_config", {}).pop("quantization_config", None)
+    geom = gcfg.geometry(raw)
+    assert geom.checkpoint_fp8 is not bf16
+    return geom
+
+
+def test_serving_deployments_keep_one_live_kda_record_per_request():
+    """The BF16 serving declarations default to vLLM's Mamba manager; FP8 keeps token-paged records."""
+    from pathlib import Path
+
+    import pytest
+
+    from isoexec.models.glm5_3_flash import config as gcfg
+
+    root = Path(gcfg.__file__).parent / "deploy"
+    examples = Path(gcfg.__file__).parents[3] / "examples/skyrl"
+    bf16, fp8 = _release_geometry(True), _release_geometry(False)
+    for path in (root / "rollout_1x4_bf16.json", root / "node4x8_gsm8k_bf16.json",
+                 root / "rollout_1x1_bf16_qualification.json", examples / "glm53_four_layer_load.json"):
+        d = gcfg.Deployment.load(path)
+        assert d.kda_state_cache is None
+        assert gcfg.kda_state_cache(bf16, d) == "mamba_align", path.name
+    d = gcfg.Deployment.load(root / "node4x8_gsm8k.json")
+    assert gcfg.kda_state_cache(fp8, d) == "token_paged"
+    assert gcfg.kda_state_cache(bf16, gcfg.Deployment(prefix_caching=False)) == "token_paged"
+    assert gcfg.kda_state_cache(bf16, gcfg.Deployment(kda_state_cache="token_paged")) == "token_paged"
+    with pytest.raises(gcfg.GlmConfigError, match="GLM_KDA_CACHE"):
+        gcfg.admit(fp8, gcfg.Deployment(kda_state_cache="mamba_align"))
+    with pytest.raises(gcfg.GlmConfigError, match="GLM_KDA_CACHE"):
+        gcfg.admit(bf16, gcfg.Deployment(kda_state_cache="ring", projection="bf16_master"))

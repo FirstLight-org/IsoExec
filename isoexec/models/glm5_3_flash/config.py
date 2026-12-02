@@ -208,7 +208,7 @@ class Deployment:
     latent_cache: str = "bf16"        #: both SkyRL recipes set kv_cache_dtype=bfloat16; "fp8" is the switch
     pooled_keys: str = "bf16"         #: indexer pooled keys as the region declares; switch point for an FP8 selector
     projection: str = "fp8_checkpoint"
-    kda_state_cache: str = "token_paged"  # engine storage only; both forms execute the same recurrence
+    kda_state_cache: str | None = None   #: engine KDA storage (``kda_state_cache``); None: the deployment's default
     prefix_caching: bool = True
     chunked_prefill: bool = True
     cuda_graphs: bool = True
@@ -351,10 +351,25 @@ def admit_trainer(g: GlmGeometry, d: Deployment, declared: dict | None = None) -
                              f"group is whole TP groups (ep a multiple of tp) and the ranks split into EP groups")
 
 
+KDA_STATE_CACHES = ("token_paged", "mamba_align")
+
+
+def kda_state_cache(g: GlmGeometry, d: Deployment) -> str:
+    """Where an engine keeps each request's KDA state. Both forms execute the same recurrence.
+
+    ``mamba_align``: vLLM's native Mamba manager owns one live record per request and layer, plus the
+    aligned prompt checkpoints prefix caching can reuse (evictable, never reserved for a running request).
+    ``token_paged``: a complete record in every 64-token block. The default is ``mamba_align`` wherever it is
+    served (the BF16 release with a BF16 latent prefix cache), else ``token_paged``."""
+    if d.kda_state_cache is not None:
+        return d.kda_state_cache
+    return "mamba_align" if not g.checkpoint_fp8 and d.latent_cache == "bf16" and d.prefix_caching else "token_paged"
+
+
 def admit(g: GlmGeometry, d: Deployment) -> None:
     """Refuse, by name, a deployment this package does not execute: the shared part, then each side's placement."""
-    if d.kda_state_cache not in ("token_paged", "mamba_align"):
-        raise GlmConfigError("GLM_KDA_CACHE", f"unknown KDA storage {d.kda_state_cache!r}")
+    if d.kda_state_cache not in (None, *KDA_STATE_CACHES):
+        raise GlmConfigError("GLM_KDA_CACHE", f"unknown KDA storage {d.kda_state_cache!r}; one of {KDA_STATE_CACHES}")
     if d.kda_state_cache == "mamba_align" and (g.checkpoint_fp8 or d.latent_cache != "bf16" or not d.prefix_caching):
         raise GlmConfigError("GLM_KDA_CACHE", "mamba_align requires the BF16 release and BF16 prefix caching")
     if d.latent_cache not in LATENT_CACHES:

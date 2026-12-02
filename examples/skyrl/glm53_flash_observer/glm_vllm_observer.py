@@ -41,7 +41,8 @@ def advances(old, self, scheduler_output, *args, **kwargs):
         counts = scheduler_output.num_scheduled_tokens
         if counts:
             emit("scheduled_batch", requests=len(counts), batched_tokens=sum(counts.values()),
-                 active=len(self.running), waiting=len(self.waiting), decode_requests=len(counts)-len(prefills))
+                 active=len(self.running), waiting=len(self.waiting), decode_requests=len(counts)-len(prefills),
+                 preempted=len(scheduler_output.preempted_req_ids or ()))
     result = old(self, scheduler_output, *args, **kwargs)
     if prefills:
         emit("scheduled_prefill", entries=prefills)

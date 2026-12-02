@@ -261,7 +261,9 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
     from isoexec.ops.attention.glm_kpool_sm100.engine import PAGE
 
     cc = vllm_config.cache_config
-    native_mamba = getattr(layer.deployment, "kda_state_cache", "token_paged") == "mamba_align"
+    from . import config as gcfg
+
+    native_mamba = gcfg.kda_state_cache(layer.geom, layer.deployment) == "mamba_align"
     if (not native_mamba and cc.block_size != BLOCK_SIZE) or BLOCK_SIZE != PAGE:
         raise ValueError(f"GLM-5.3-Flash engine caches need block_size {BLOCK_SIZE} (engine_settings), got {cc.block_size}")
     pc = vllm_config.parallel_config

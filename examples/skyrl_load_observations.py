@@ -7,7 +7,7 @@ def wave_dispatch(directory, begin, end):
     modes = Counter()
     full_sizes = Counter()
     widths = Counter()
-    running = waiting = rows = decode = hits = hit_tokens = 0
+    running = waiting = rows = decode = hits = hit_tokens = preempted = 0
     for path in directory.glob("*.jsonl"):
         with path.open() as logs:
             for line in logs:
@@ -24,6 +24,7 @@ def wave_dispatch(directory, begin, end):
                     waiting = max(waiting, event["waiting"])
                     rows = max(rows, event["batched_tokens"])
                     decode = max(decode, event["decode_requests"])
+                    preempted += event.get("preempted", 0)
                 elif kind == "replay":
                     modes[event["mode"]] += 1
                     if event["mode"] == "FULL":
@@ -35,6 +36,7 @@ def wave_dispatch(directory, begin, end):
         raise RuntimeError("missing actual scheduler output for completed HTTP wave")
     return dict(begin_monotonic_ns=begin, end_monotonic_ns=end, scheduler_steps=sum(widths.values()),
                 peak_running_requests=running, peak_scheduled_requests=max(widths), peak_decode_requests=decode,
-                peak_waiting_requests=waiting, peak_batched_tokens=rows, scheduled_widths=dict(sorted(widths.items())),
+                peak_waiting_requests=waiting, peak_batched_tokens=rows, preemptions=preempted,
+                scheduled_widths=dict(sorted(widths.items())),
                 observed_graph_replays=dict(modes), full_replay_token_counts=dict(sorted(full_sizes.items())),
                 positive_cache_lookups=hits, lookup_hit_tokens=hit_tokens)
