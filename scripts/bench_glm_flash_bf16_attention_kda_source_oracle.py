@@ -24,7 +24,7 @@ CASES = {
 }
 
 @torch.inference_mode()
-def run(heads, prefix, steps, rolling, frozen_module, with_convolution=False):
+def run(heads, prefix, steps, rolling, frozen_module, with_convolution=False, synchronize=False):
     require_sm100()
     torch.manual_seed(719 + heads)
     lanes = len(prefix) + 2
@@ -60,6 +60,8 @@ def run(heads, prefix, steps, rolling, frozen_module, with_convolution=False):
     beta = integration.sigmoid_beta(b)
     initial = torch.randn(len(prefix), heads, 128, 128, device="cuda")
     trainer, trainer_state = ops.forward(q, k, v, g, beta, cu_of(lengths), initial, output_final_state=True)
+    if synchronize:
+        torch.cuda.synchronize()
     slots = torch.arange(1, len(prefix) + 1, device="cuda", dtype=torch.int32)
     pools = [ops.KdaState(len(prefix) + 1, heads) for _ in range(2)]
     starts = [sum(lengths[:i]) for i in range(len(prefix))]
@@ -69,6 +71,8 @@ def run(heads, prefix, steps, rolling, frozen_module, with_convolution=False):
         for i, state in enumerate(initial):
             pool.load_state(i + 1, state)
         out = ops.prefill(*(t[selected] for t in (q, k, v, g, beta)), cu_of(prefix), pool, slots)
+        if synchronize:
+            torch.cuda.synchronize()
         assert torch.equal(out.view(torch.uint8), trainer[selected].view(torch.uint8))
     frozen = pools[0].data.clone()
     # One strided QKV buffer matches projection storage. Captured pointers stay fixed while data and slots change.
@@ -90,6 +94,8 @@ def run(heads, prefix, steps, rolling, frozen_module, with_convolution=False):
                 return ops.decode_step_fused(*operands.unbind(1), raw_f, raw_b, bias, alog, -5.0, pool, slot_input,
                                              null_slot=0, convolution=convolution)
         decode()  # warm with only null lanes
+        if synchronize:
+            torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             outputs.append(decode())
@@ -117,6 +123,8 @@ def run(heads, prefix, steps, rolling, frozen_module, with_convolution=False):
         raw_f[live], raw_b[live] = f[indices], b[indices]
         for graph in graphs:
             graph.replay()
+            if synchronize:
+                torch.cuda.synchronize()
         assert torch.equal(outputs[0].view(torch.uint8), outputs[1].view(torch.uint8)), step
         assert torch.equal(outputs[1][live].view(torch.uint8), trainer[indices].view(torch.uint8)), step
         assert not torch.count_nonzero(outputs[1][masked].view(torch.uint8)).item(), step
@@ -136,5 +144,5 @@ if __name__ == "__main__":
     parser.add_argument("--convolution", action="store_true")
     args = parser.parse_args()
     module, frozen_id = frozen_kda_extension(args.control_tree)
-    run(*CASES[args.case], module, args.convolution)
+    run(*CASES[args.case], module, args.convolution, synchronize=args.case == "smoke")
     print("PASS", args.case, "frozen", frozen_id, flush=True)
