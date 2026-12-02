@@ -14,7 +14,13 @@ Both arms use seed 42, BF16 latent KV, four independent engines, a 4,096-token c
 
 At TP8 the IsoExec prefix cache holds 1,534,080 bytes for one rank’s KDA state per 64-token page. The 34 KDA layers and 11 sparse-attention layers share a logical block table. Each sparse layer reserves 102,400 bytes per page. The scheduler accounts for 1,705,123,840 bytes (1.588 GiB) per rank for a maximum-length 2,048-token context, or 1.191 GiB for a 512-token prompt and a 1,024-token response. In the default layer-compact layout the sparse kernel reads and writes the scheduler’s backing storage. An interleaved layout needs additional private sparse buffers. Prefix reuse and variable response lengths affect the total. Use each engine’s startup KV-capacity and concurrency logs for the measured allocation. The original handoff at `34b376d1` reserves 2.057 GiB per 2,048-token context. With 2 GiB of BF16 cache on the four-layer TP1 fixture, the original engine reported 2,752 slots and the per-layer layout reported 3,712. A cold, warm and reset run verified all four sparse storage addresses and reproduced the trainer’s FP32 log probabilities.
 
-## Validation status on December 1, 2026
+## Validation status on December 2, 2026
+
+The full 45-layer official BF16 model served the SkyRL GSM8K workload on four physical B200s as one TP4/EP4 engine with a 12 GiB per-rank cache, prefix caching, chunked prefill and FULL_AND_PIECEWISE graphs. At revision `7b20cb47`, native vLLM and IsoExec ran back to back on the same four cards with the same requests (32 prompts × 4 samples per wave, two waves per batch size, up to 1,024 generated tokens). Generated tokens per second, native / IsoExec: 1,999 / 1,597 at 128 concurrent requests, 1,297 / 1,142 at 64, 885 / 733 at 32 and 171 / 127 at 1. The four-card TP4 engine is memory-bound at 128 requests (IsoExec cache use reaches 99%, native about 70%); the recipe's TP8 engines hold half the weights per rank and have several times the cache budget.
+
+At revision `c0219d23`, which adds a faster KDA decode step, a one-card serving run of the released first four layers generated 130,593 tokens at 128 concurrent requests, and an independent trainer recomputation matched every sampled token's FP32 log probability bit for bit. A cold, repeated, warm and reset prefix probe returned identical tokens and log probabilities. The four-node training comparison and its 1.10 target remain to be measured on the cluster.
+
+### Earlier status (December 1)
 
 [Per-operator correctness, policy and native timings](glm53-flash-bf16-kernel-status.md) cover the serving and training boundaries with their tested shapes.
 
