@@ -136,12 +136,17 @@ __device__ __forceinline__ void l2norm_tile(const T128 &tt, bool query, float *i
 __device__ __forceinline__ void g_chain(float *G, const uint16_t *raw, int g_bf16, int tid, int lo = 0) {
   if (tid < D) {
     float acc = lo > 0 ? G[(lo - 1) * D + tid] : 0.f;
-    #pragma unroll 16
-    for (int j = 0; j < 64; ++j) {
-      if (j < lo) continue;
-      const float gv = g_bf16 ? bf(raw[j * D + tid]) : G[j * D + tid];
-      acc = cum_gate(acc, gv);
-      G[j * D + tid] = acc;
+    #pragma unroll 1
+    for (int j0 = 0; j0 < 64; j0 += 16) {
+      float gv[16];   // a block's inputs read before any of its rows is written (in place over G when fp32)
+      #pragma unroll
+      for (int u = 0; u < 16; ++u) gv[u] = g_bf16 ? bf(raw[(j0 + u) * D + tid]) : G[(j0 + u) * D + tid];
+      #pragma unroll
+      for (int u = 0; u < 16; ++u) {
+        if (j0 + u < lo) continue;
+        acc = cum_gate(acc, gv[u]);
+        G[(j0 + u) * D + tid] = acc;
+      }
     }
   }
 }
@@ -205,12 +210,22 @@ __device__ __forceinline__ void offdiag_products(const T128 &Kh, const T128 &Qh,
 // first row). Call after the last reader of G.
 __device__ __forceinline__ void delta_in_place(float *G, int tid) {
   if (tid < D) {
-    float hi = G[63 * D + tid];
-    #pragma unroll 8
-    for (int t = 63; t >= 1; --t) {
-      const float lo = G[(t - 1) * D + tid];
-      G[t * D + tid] = decay(hi, lo);
-      hi = lo;
+    // Descending blocks of eight rows: a block's nine G words (rows t0 - 8 .. t0) are read before its eight rows
+    // are overwritten, so the loads of a block are independent of its stores; the same decay(G_t, G_{t-1}).
+    #pragma unroll 1
+    for (int t0 = 63; t0 >= 8; t0 -= 8) {
+      float g[9];
+      #pragma unroll
+      for (int u = 0; u <= 8; ++u) g[u] = G[(t0 - u) * D + tid];
+      #pragma unroll
+      for (int u = 0; u < 8; ++u) G[(t0 - u) * D + tid] = decay(g[u], g[u + 1]);
+    }
+    {   // rows 7 .. 1
+      float g[8];
+      #pragma unroll
+      for (int u = 0; u < 8; ++u) g[u] = G[(7 - u) * D + tid];
+      #pragma unroll
+      for (int u = 0; u < 7; ++u) G[(7 - u) * D + tid] = decay(g[u], g[u + 1]);
     }
   }
 }
