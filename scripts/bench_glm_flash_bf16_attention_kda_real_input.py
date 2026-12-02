@@ -25,13 +25,13 @@ def tensor_hash(t):
 
 
 def input_tokens(paths, prompts, rows, phase):
-    trajectory = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
     manifest = json.loads(prompts.read_bytes())
     if phase == "prefill":
         ids = [t for p in manifest["prompts"] for t in p["ids"]]
         if len(ids) < 2 * rows:
             raise ValueError("two disjoint prefill windows require more GSM8K prompt tokens")
         return ids[:rows], ids[rows:2 * rows]
+    trajectory = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
     if rows > len(trajectory) or any(len(p["ids"]) < 10 for p in trajectory[:rows]):
         raise ValueError("decode needs one trajectory per row, each with ten generated tokens")
     return tuple([p["ids"][position] for p in trajectory[:rows]] for position in (0, 9))
@@ -62,7 +62,7 @@ def main():
     p.add_argument("--rows", type=int, required=True)
     p.add_argument("--phase", choices=("decode", "prefill"), required=True)
     p.add_argument("--prompts", type=Path, required=True)
-    p.add_argument("--trajectories", type=Path, nargs="+", required=True)
+    p.add_argument("--trajectories", type=Path, nargs="+", default=[], help="native response IDs for decode")
     p.add_argument("--target-batch", type=int, default=128, help="deployment target for the input mHC policy")
     p.add_argument("--cold", action="store_true", help="sweep four physical L2 capacities before each single replay")
     p.add_argument("--rounds", type=int, default=9)
