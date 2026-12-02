@@ -104,7 +104,8 @@ def prepare(w, tp, ep, target_batch, max_tokens):
         return None
     if group is not None and not symmetric_admission(group).symmetric:
         return None
-    replicated = world > 1 and replicated_mode()
+    # (``ISOEXEC_GLM53_MEGA_REPLICATED=force`` also runs it on one rank: a debugging aid for every path but the peers)
+    replicated = (world > 1 and replicated_mode()) or os.environ.get(REPLICATED_ENV) == "force"
     ws = mega.Workspace.prepare(group, ref.device, w.count, w.top_k, hidden, intermediate,
                                 rows_per_rank=(max_tokens + world - 1) // world,
                                 fp32_returns=world > 1 and not replicated, replicated=replicated)

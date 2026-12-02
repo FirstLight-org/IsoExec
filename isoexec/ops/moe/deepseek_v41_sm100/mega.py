@@ -56,6 +56,8 @@ MMA_TYPE = "bf16xbf16"
 MAX_ROWS_PER_RANK = 8192
 #: The prep -> MegaMoE -> gather chain launches without programmatic dependent launch.
 PDL = False
+#: The replicated-input MegaMoE launches as a programmatic dependent of the router (``ISOEXEC_MEGA_PDL=0``: off).
+REPLICATED_PDL = os.environ.get("ISOEXEC_MEGA_PDL", "1") != "0"
 
 
 class ExpertSchedule(NamedTuple):
@@ -385,8 +387,16 @@ def _call_replicated(ws: Workspace, y, x, ids, weights, ops_w, limit, schedule):
         raise RuntimeError(f"BF16 MegaMoE: warm {key} ({m} rows) before CUDA graph capture")
     if ids.dtype != torch.int32 or weights.dtype != torch.float32:
         raise TypeError("replicated BF16 MegaMoE takes the router's int32 ids and fp32 weights")
-    _dg().bf16_mega_moe_replicated(y, x, ids, weights, lo, hi, l1, l2, ws.buffer, sl1, sl2,
-                                   activation_clamp=float(limit), gate_segments=schedule.gate_segments)
+    # Programmatic dependent launch: the kernel's route-independent prologue and shared expert overlap the router (which
+    # triggers right after its own dependency wait); its route readers wait for the router's completion
+    dg = _dg()
+    prev = dg.get_pdl()
+    dg.set_pdl(REPLICATED_PDL)
+    try:
+        dg.bf16_mega_moe_replicated(y, x, ids, weights, lo, hi, l1, l2, ws.buffer, sl1, sl2,
+                                    activation_clamp=float(limit), gate_segments=schedule.gate_segments)
+    finally:
+        dg.set_pdl(prev)
     ws.compiled.add(key)
     return y
 

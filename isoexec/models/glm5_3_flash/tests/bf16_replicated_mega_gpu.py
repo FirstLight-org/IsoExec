@@ -40,6 +40,8 @@ def main():
     parser.add_argument("--check-every", type=int, default=97)
     parser.add_argument("--side-stream", action="store_true")
     parser.add_argument("--seed", type=int, default=71)
+    parser.add_argument("--replicated-one-rank", action="store_true",
+                        help="run the replicated-input kernel on a one-rank group (every path but the peer traffic)")
     args = parser.parse_args()
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
@@ -52,7 +54,7 @@ def main():
         assert count % world == 0
         gen = torch.Generator(device=device).manual_seed(args.seed)
         ws = mega.Workspace.prepare(dist.group.WORLD, device, count, k, hidden, inter,
-                                    rows_per_rank=args.rows_per_rank, replicated=world > 1)
+                                    rows_per_rank=args.rows_per_rank, replicated=world > 1 or args.replicated_one_rank)
         control = None
         if world > 1 and not args.no_dispatch_control and not args.smoke:
             control = mega.Workspace.prepare(dist.group.WORLD, device, count, k, hidden, inter,

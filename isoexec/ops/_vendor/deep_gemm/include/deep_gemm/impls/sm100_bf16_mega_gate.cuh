@@ -125,6 +125,9 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
     kNumMmaCtas > 1 ? comm::cluster_sync_with_relaxed_arrive() : __syncthreads();
 
     cudaGridDependencySynchronize();
+    // IsoExec: let a programmatic dependent (the replicated MegaMoE) start its route-independent prologue and shared
+    // expert now; every dependent still waits for this grid's completion before reading the ids / weights
+    cudaTriggerProgrammaticLaunchCompletion();
 
     using Workspace = mega_gate_layout::Workspace<kNumSplitK, kNumRoutedExperts>;
     const Workspace workspace(gmem_scratch, gmem_score_barriers);

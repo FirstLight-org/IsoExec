@@ -504,7 +504,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_gate.cuh",
    "upstream_sha256": "0fbf34534703aef9c1567be4b9b057ebf30c4ebc305ab36c4c60b2d23d7a0400",
-   "sha256": "98440d638ad54c88660daa676ef34bd74a6400aafcef555ce3430c74f3e55ba3",
+   "sha256": "c93607134a7fe5ebdd24de69efb5ab7c4743b5cfcb23e69d94514bf16d49e99c",
    "modified": true,
    "modifications": [
     "IsoExec logits program: the K loop of a slice runs its kNumSegmentsPerCta segments in order, each ONE ascending tcgen05 chain from zero (accumulate flag off on the segment's first UMMA) into its own TMEM accumulator ((stage * SL + segment) * kAccumCols, kAccumCols = 256 / SL); never split, never re-associated. A device assert bounds the token block by the TMEM budget.",
@@ -516,7 +516,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh",
    "upstream_sha256": "0387bd9bea62644b6580fd88d9e29f62d13e6ae4d319046ef1b8590224d1b8c5",
-   "sha256": "c121ecdb85fdc0af4c132f98cb671d18483de0d238e5577113e2312fcb4a472e",
+   "sha256": "7656370930470e8acbaf9f1cd23c0c5df604213271082310c4d7f4d69bf0c1ba",
    "modified": true,
    "modifications": [
     "IsoExec canonical BF16 specialization (deepseek_v41_bf16_actor_v1): L1 weights read in the master [gate | up] layout through a 5D TMA map (no interleaved copy), canonical FP32 weighted clamped SwiGLU with one BF16 RNE, combine in ascending global expert ID with the shared contribution last and the first contribution assigned, per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Upstream default path preserved.",

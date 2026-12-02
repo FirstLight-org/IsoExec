@@ -356,8 +356,12 @@ sm100_bf16_mega_moe_impl(void* y,
     }
     cute::cluster_sync();
 
-    // Wait for primary kernel completion
-    cudaGridDependencySynchronize();
+    // Wait for primary kernel completion. Replicated mode: only the readers of the router's output wait (the dispatch
+    // warps before counting, the epilogue warps before the combine); the shared expert and every prologue run while
+    // the router (a programmatic primary that triggers right after its own wait) finishes. Inputs written before the
+    // router (the rows, the weights) and the previous MegaMoE launch are complete once the router triggered.
+    if constexpr (not kReplicated)
+        cudaGridDependencySynchronize();
     if (thread_idx == 0) {
         ISO_TRACE(0);
         if (sm_idx == 0) ISO_TRACE_VALUE(31, isoexec_trace::kMagic);
@@ -439,6 +443,13 @@ sm100_bf16_mega_moe_impl(void* y,
             // counts the rows of this rank's experts itself (no exchange, no grid sync), the (row, slot) pairs get
             // list slots from per-expert integer allocators, and the rows are copied from local memory into the L1
             // pool in pool order (the order the ring buffer is released in). Pool positions never order sums.
+            cudaGridDependencySynchronize();
+            // The previous launch is complete on this rank: tell every peer (it may write into this rank's buffers for
+            // this launch from now on)
+            if (sm_idx == 0 and thread_idx < kNumRanks)
+                isoexec_replicated::st_relaxed_sys(sym_buffer.map(workspace.get_isoexec_peer_done_ptr(sym_buffer.rank_idx), thread_idx),
+                                                   launch_tag - 1);
+
             const uint32_t expert_begin = sym_buffer.rank_idx * kNumExpertsPerRank;
             const uint32_t num_rows = replicated.num_rows;
             const auto local_expert = [&](const uint32_t& row, const uint32_t& slot) -> uint32_t {
@@ -446,17 +457,30 @@ sm100_bf16_mega_moe_impl(void* y,
                 return e < 0 ? 0xffffffffu : static_cast<uint32_t>(e) - expert_begin;
             };
 
-            // Count this rank's rows per local expert (shared memory was zeroed at initialization). One row per
-            // thread with all of its top-k loads in flight.
-            for (uint32_t row = thread_idx; row < num_rows; row += kNumDispatchThreads) {
-                uint32_t local[kNumTopk];
-                #pragma unroll
-                for (uint32_t slot = 0; slot < kNumTopk; ++ slot)
-                    local[slot] = local_expert(row, slot);
-                #pragma unroll
-                for (uint32_t slot = 0; slot < kNumTopk; ++ slot) {
-                    if (local[slot] < kNumExpertsPerRank)
-                        atomicAdd_block(shared_storage.expert_token_count + local[slot], 1);
+            // Count this rank's rows per local expert (shared memory was zeroed at initialization): the id table read
+            // as a flat array in coalesced 16-byte loads (slots >= top-k are the shared expert's, skipped)
+            {
+                const uint32_t stride = replicated.topk_stride;
+                const uint32_t num_ids = (num_rows - 1) * stride + kNumTopk;   // (num_rows > 0: the host asserts it)
+                const auto count_id = [&](const uint32_t& flat, const int& e) {
+                    const uint32_t local = e < 0 ? 0xffffffffu : static_cast<uint32_t>(e) - expert_begin;
+                    if (flat % stride < kNumTopk and local < kNumExpertsPerRank)
+                        atomicAdd_block(shared_storage.expert_token_count + local, 1);
+                };
+                if (reinterpret_cast<uint64_t>(replicated.topk_idx) % sizeof(int4) == 0) {
+                    const auto vec = reinterpret_cast<const int4*>(replicated.topk_idx);
+                    for (uint32_t v = thread_idx; v < num_ids / 4; v += kNumDispatchThreads) {
+                        const int4 e = __ldg(vec + v);
+                        count_id(4 * v + 0, e.x);
+                        count_id(4 * v + 1, e.y);
+                        count_id(4 * v + 2, e.z);
+                        count_id(4 * v + 3, e.w);
+                    }
+                    for (uint32_t i = num_ids / 4 * 4 + thread_idx; i < num_ids; i += kNumDispatchThreads)
+                        count_id(i, __ldg(replicated.topk_idx + i));
+                } else {
+                    for (uint32_t i = thread_idx; i < num_ids; i += kNumDispatchThreads)
+                        count_id(i, __ldg(replicated.topk_idx + i));
                 }
             }
             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
@@ -464,25 +488,8 @@ sm100_bf16_mega_moe_impl(void* y,
             asm volatile("bar.arrive %0, %1;" :: "r"(kCountReadyBarrierIdx), "r"(kNumDispatchThreads + 32) : "memory");
             if (thread_idx == 0) ISO_TRACE(1);
 
-            // List slots: `kNumTokensPerWarp` rows per warp step, one lane per (row, top-k slot)
-            constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
-            for (uint32_t base = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp; base < num_rows;
-                 base += kNumGlobalWarps * kNumTokensPerWarp) {
-                const uint32_t row = base + lane_idx / kNumTopk, slot = lane_idx % kNumTopk;
-                if (lane_idx < kNumTokensPerWarp * kNumTopk and row < num_rows) {
-                    const uint32_t local = local_expert(row, slot);
-                    if (local < kNumExpertsPerRank) {
-                        const uint32_t list_slot = ptx::atomic_add(workspace.get_isoexec_expert_fill_ptr(local), 1u);
-                        isoexec_replicated::st_relaxed_gpu(workspace.get_isoexec_expert_list_ptr(local, list_slot),
-                                                           row * kNumTopk + slot + 1);
-                    }
-                }
-                __syncwarp();
-            }
-            if (thread_idx == 0) ISO_TRACE(2);
-
-            // Copy rows into the L1 pool in pool order. Exclusive prefixes of the row counts and of the m-block counts
-            // live in this warp group's (otherwise unused) pull buffers; a list position finds its expert by binary search.
+            // Exclusive prefixes of the row counts and of the m-block counts (pool offsets) live in this warp group's
+            // (otherwise unused) pull buffers
             DG_STATIC_ASSERT(2 * (kNumExpertsPerRank + 1) * sizeof(uint32_t) <= sizeof(shared_storage.dispatch_send_buffer),
                              "Expert prefix tables do not fit the dispatch buffers");
             const auto row_prefix = reinterpret_cast<uint32_t*>(shared_storage.dispatch_send_buffer);
@@ -508,92 +515,184 @@ sm100_bf16_mega_moe_impl(void* y,
                 }
             }
             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-            const uint32_t num_list_rows = row_prefix[kNumExpertsPerRank];
-            if (thread_idx == 0) ISO_TRACE(7);
+            constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+            constexpr uint32_t kHiddenBytes = kHidden * sizeof(nv_bfloat16);
+            constexpr uint32_t kNumRowVecs = kHiddenBytes / sizeof(uint4) / 32;
+            DG_STATIC_ASSERT(kHiddenBytes % (sizeof(uint4) * 32) == 0, "Invalid hidden");
+            // (row copies in batches that fit the dispatch warps' register budget)
+            constexpr uint32_t kRowBatch = kNumRowVecs < (kNumDispatchRegisters >= 96 ? 8u : 4u) ? kNumRowVecs : (kNumDispatchRegisters >= 96 ? 8u : 4u);
+            DG_STATIC_ASSERT(kNumRowVecs % kRowBatch == 0, "Invalid row copy batch");
             uint32_t iso_pulled = 0;
-            for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; token_idx < num_list_rows; token_idx += kNumGlobalWarps) {
-                ++ iso_pulled;
-                // Largest expert whose list starts at or before this position (experts with no rows are skipped)
-                uint32_t lo = 0, hi = kNumExpertsPerRank;
-                while (hi - lo > 1) {
-                    const uint32_t mid = (lo + hi) / 2;
-                    if (row_prefix[mid] <= token_idx) lo = mid; else hi = mid;
-                }
-                const uint32_t current_expert_idx = lo;
-                const uint32_t expert_start_idx = row_prefix[current_expert_idx];
-                const uint32_t expert_end_idx = row_prefix[current_expert_idx + 1];
-                const uint32_t expert_pool_block_offset = block_prefix[current_expert_idx];
-
-                // The (row, slot) of this list position (written by any CTA's slot allocation above)
-                const uint32_t token_idx_in_expert = token_idx - expert_start_idx;
-                const auto entry_ptr = workspace.get_isoexec_expert_list_ptr(current_expert_idx, token_idx_in_expert);
-                uint32_t entry = 0;
-                if (lane_idx == 0) {
-                    isoexec_replicated::wait([&]() { return (entry = isoexec_replicated::ld_relaxed_gpu(entry_ptr)) != 0; }, [&]() {
-                        printf("IsoExec MegaMoE replicated list timeout: rank=%u sm=%u expert=%u position=%u\n",
-                               sym_buffer.rank_idx, sm_idx, current_expert_idx, token_idx_in_expert);
-                    });
-                    *entry_ptr = 0;     // consumed (written again only in the next launch's slot allocation)
-                }
-                entry = __shfl_sync(0xffffffff, entry, 0) - 1;
-                if (ISOEXEC_MEGA_TRACE and iso_pulled == 1 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(3);
-                const uint32_t src_row = entry / kNumTopk;
-                const uint32_t src_topk_idx = entry - src_row * kNumTopk;
-                const uint32_t dst_rank_idx = isoexec_replicated::home_rank(src_row, num_rows, kNumRanks);
-                const uint32_t dst_token_idx = src_row - isoexec_replicated::home_begin(dst_rank_idx, num_rows, kNumRanks);
-
-                const auto pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
-                const uint32_t pool_block_idx = pool_token_idx / BLOCK_M;
-
-                // Ring slot reuse (the previous generation's consumers finished all N blocks)
-                constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
-                const auto l1_empty_count_target = (pool_block_idx / kNumRingBlocks) * kNumL1BlockNs;
-                if (l1_empty_count_target > 0) {
-                    const auto empty_ptr = workspace.get_l1_empty_count_ptr(pool_block_idx % kNumRingBlocks);
-                    isoexec_replicated::wait([&]() { return ptx::ld_acq(empty_ptr) >= l1_empty_count_target; }, [&]() {
-                        printf("IsoExec MegaMoE replicated ring timeout: rank=%u sm=%u block=%u\n",
-                               sym_buffer.rank_idx, sm_idx, pool_block_idx);
-                    });
-                }
-
-                // Row copy: every 16-byte load in flight, then the stores (generic proxy; the L1 producer reads the
-                // pool with TMA after the release below and a proxy fence)
-                constexpr uint32_t kHiddenBytes = kHidden * sizeof(nv_bfloat16);
-                constexpr uint32_t kNumRowVecs = kHiddenBytes / sizeof(uint4) / 32;
-                DG_STATIC_ASSERT(kHiddenBytes % (sizeof(uint4) * 32) == 0, "Invalid hidden");
-                const auto src_base_ptr = reinterpret_cast<const uint8_t*>(replicated.x) +
-                                          static_cast<uint64_t>(src_row) * replicated.x_stride * sizeof(nv_bfloat16);
-                const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<uint8_t>();
-                // (in batches that fit the dispatch warps' register budget)
-                constexpr uint32_t kRowBatch = kNumDispatchRegisters >= 96 ? kNumRowVecs : (kNumRowVecs < 4 ? kNumRowVecs : 4);
-                DG_STATIC_ASSERT(kNumRowVecs % kRowBatch == 0, "Invalid row copy batch");
-                #pragma unroll
-                for (uint32_t b = 0; b < kNumRowVecs; b += kRowBatch) {
-                    uint4 row_values[kRowBatch];
+            if (block_prefix[kNumExpertsPerRank] <= kNumRingBlocks) {
+                // The whole pool fits the ring (decode): no slot is ever reused, so each warp allocates its rows'
+                // slots and copies the rows right away (one load of a row for all of its local experts)
+                for (uint32_t base = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp; base < num_rows;
+                     base += kNumGlobalWarps * kNumTokensPerWarp) {
+                    const uint32_t lane_row = base + lane_idx / kNumTopk, lane_slot = lane_idx % kNumTopk;
+                    uint32_t pool_token_idx = 0xffffffffu, full_count_add = 0;
+                    if (lane_idx < kNumTokensPerWarp * kNumTopk and lane_row < num_rows) {
+                        const uint32_t local = local_expert(lane_row, lane_slot);
+                        if (local < kNumExpertsPerRank) {
+                            const uint32_t pos = ptx::atomic_add(workspace.get_isoexec_expert_fill_ptr(local), 1u);
+                            const uint32_t count = row_prefix[local + 1] - row_prefix[local];
+                            pool_token_idx = block_prefix[local] * BLOCK_M + pos;
+                            full_count_add = pos == count - 1 ? BLOCK_M - (pos % BLOCK_M) : 1u;
+                        }
+                    }
                     #pragma unroll
-                    for (uint32_t i = 0; i < kRowBatch; ++ i)
-                        row_values[i] = __ldg(reinterpret_cast<const uint4*>(src_base_ptr) + (b + i) * 32 + lane_idx);
+                    for (uint32_t r = 0; r < kNumTokensPerWarp; ++ r) {
+                        const uint32_t src_row = base + r;
+                        const uint32_t slot_mask = __ballot_sync(0xffffffff, pool_token_idx != 0xffffffffu and lane_idx / kNumTopk == r);
+                        if (src_row >= num_rows or slot_mask == 0)
+                            continue;
+                        if (ISOEXEC_MEGA_TRACE and iso_pulled == 0 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(3);
+                        iso_pulled += __popc(slot_mask);
+                        const uint32_t dst_rank_idx = isoexec_replicated::home_rank(src_row, num_rows, kNumRanks);
+                        const uint32_t dst_token_idx = src_row - isoexec_replicated::home_begin(dst_rank_idx, num_rows, kNumRanks);
+                        const auto src_base_ptr = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(replicated.x) +
+                                                  static_cast<uint64_t>(src_row) * replicated.x_stride * sizeof(nv_bfloat16));
+                        #pragma unroll
+                        for (uint32_t b = 0; b < kNumRowVecs; b += kRowBatch) {
+                            uint4 row_values[kRowBatch];
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kRowBatch; ++ i)
+                                row_values[i] = __ldg(src_base_ptr + (b + i) * 32 + lane_idx);
+                            for (uint32_t mask = slot_mask; mask; mask &= mask - 1) {
+                                const uint32_t l = __ffs(mask) - 1;
+                                const uint32_t pool = __shfl_sync(0xffffffff, pool_token_idx, l);
+                                const auto dst = buffer.l1_token_buffer.get_data_buffer(pool % kNumRingTokens).template get_base_ptr<uint8_t>();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kRowBatch; ++ i)
+                                    isoexec_replicated::st_v4(dst + ((b + i) * 32 + lane_idx) * sizeof(uint4), row_values[i]);
+                            }
+                        }
+                        if (ISOEXEC_MEGA_TRACE and iso_pulled > 0 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(4);
+                        // Metadata (each slot lane writes its own), then the pool rows become visible to the TMA reads
+                        if (slot_mask >> lane_idx & 1u) {
+                            const uint32_t topk = lane_idx % kNumTopk;
+                            *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() =
+                                __ldg(replicated.topk_weights + static_cast<uint64_t>(src_row) * replicated.topk_stride + topk);
+                            *workspace.get_token_src_metadata_ptr(pool_token_idx) = {dst_rank_idx, dst_token_idx, topk};
+                        }
+                        asm volatile("fence.proxy.async.global;" ::: "memory");
+                        __syncwarp();
+                        if (slot_mask >> lane_idx & 1u)
+                            ptx::red_add_rel(workspace.get_l1_full_count_ptr((pool_token_idx / BLOCK_M) % kNumRingBlocks), full_count_add);
+                        __syncwarp();
+                    }
+                }
+            } else {
+                // List slots: `kNumTokensPerWarp` rows per warp step, one lane per (row, top-k slot)
+                for (uint32_t base = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp; base < num_rows;
+                     base += kNumGlobalWarps * kNumTokensPerWarp) {
+                    const uint32_t row = base + lane_idx / kNumTopk, slot = lane_idx % kNumTopk;
+                    if (lane_idx < kNumTokensPerWarp * kNumTopk and row < num_rows) {
+                        const uint32_t local = local_expert(row, slot);
+                        if (local < kNumExpertsPerRank) {
+                            const uint32_t list_slot = ptx::atomic_add(workspace.get_isoexec_expert_fill_ptr(local), 1u);
+                            isoexec_replicated::st_relaxed_gpu(workspace.get_isoexec_expert_list_ptr(local, list_slot),
+                                                               row * kNumTopk + slot + 1);
+                        }
+                    }
+                    __syncwarp();
+                }
+                if (thread_idx == 0) ISO_TRACE(2);
+                // Copy rows into the L1 pool in pool order (the order the ring is released in); a list position finds
+                // its expert by binary search over the row prefix
+                const uint32_t num_list_rows = row_prefix[kNumExpertsPerRank];
+                if (thread_idx == 0) ISO_TRACE(7);
+                for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; token_idx < num_list_rows; token_idx += kNumGlobalWarps) {
+                    ++ iso_pulled;
+                    // Largest expert whose list starts at or before this position (experts with no rows are skipped)
+                    uint32_t lo = 0, hi = kNumExpertsPerRank;
+                    while (hi - lo > 1) {
+                        const uint32_t mid = (lo + hi) / 2;
+                        if (row_prefix[mid] <= token_idx) lo = mid; else hi = mid;
+                    }
+                    const uint32_t current_expert_idx = lo;
+                    const uint32_t expert_start_idx = row_prefix[current_expert_idx];
+                    const uint32_t expert_end_idx = row_prefix[current_expert_idx + 1];
+                    const uint32_t expert_pool_block_offset = block_prefix[current_expert_idx];
+
+                    // The (row, slot) of this list position (written by any CTA's slot allocation above)
+                    const uint32_t token_idx_in_expert = token_idx - expert_start_idx;
+                    const auto entry_ptr = workspace.get_isoexec_expert_list_ptr(current_expert_idx, token_idx_in_expert);
+                    uint32_t entry = 0;
+                    if (lane_idx == 0) {
+                        isoexec_replicated::wait([&]() { return (entry = isoexec_replicated::ld_relaxed_gpu(entry_ptr)) != 0; }, [&]() {
+                            printf("IsoExec MegaMoE replicated list timeout: rank=%u sm=%u expert=%u position=%u\n",
+                                   sym_buffer.rank_idx, sm_idx, current_expert_idx, token_idx_in_expert);
+                        });
+                        *entry_ptr = 0;     // consumed (written again only in the next launch's slot allocation)
+                    }
+                    entry = __shfl_sync(0xffffffff, entry, 0) - 1;
+                    if (ISOEXEC_MEGA_TRACE and iso_pulled == 1 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(3);
+                    const uint32_t src_row = entry / kNumTopk;
+                    const uint32_t src_topk_idx = entry - src_row * kNumTopk;
+                    const uint32_t dst_rank_idx = isoexec_replicated::home_rank(src_row, num_rows, kNumRanks);
+                    const uint32_t dst_token_idx = src_row - isoexec_replicated::home_begin(dst_rank_idx, num_rows, kNumRanks);
+
+                    const auto pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
+                    const uint32_t pool_block_idx = pool_token_idx / BLOCK_M;
+
+                    // Ring slot reuse (the previous generation's consumers finished all N blocks)
+                    constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+                    const auto l1_empty_count_target = (pool_block_idx / kNumRingBlocks) * kNumL1BlockNs;
+                    if (l1_empty_count_target > 0) {
+                        const auto empty_ptr = workspace.get_l1_empty_count_ptr(pool_block_idx % kNumRingBlocks);
+                        isoexec_replicated::wait([&]() { return ptx::ld_acq(empty_ptr) >= l1_empty_count_target; }, [&]() {
+                            printf("IsoExec MegaMoE replicated ring timeout: rank=%u sm=%u block=%u\n",
+                                   sym_buffer.rank_idx, sm_idx, pool_block_idx);
+                        });
+                    }
+
+                    // Row copy: every 16-byte load in flight, then the stores (generic proxy; the L1 producer reads the
+                    // pool with TMA after the release below and a proxy fence)
+                    constexpr uint32_t kHiddenBytes = kHidden * sizeof(nv_bfloat16);
+                    constexpr uint32_t kNumRowVecs = kHiddenBytes / sizeof(uint4) / 32;
+                    DG_STATIC_ASSERT(kHiddenBytes % (sizeof(uint4) * 32) == 0, "Invalid hidden");
+                    const auto src_base_ptr = reinterpret_cast<const uint8_t*>(replicated.x) +
+                                              static_cast<uint64_t>(src_row) * replicated.x_stride * sizeof(nv_bfloat16);
+                    const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<uint8_t>();
+                    // (in batches that fit the dispatch warps' register budget)
+                    constexpr uint32_t kRowBatch = kNumDispatchRegisters >= 96 ? kNumRowVecs : (kNumRowVecs < 4 ? kNumRowVecs : 4);
+                    DG_STATIC_ASSERT(kNumRowVecs % kRowBatch == 0, "Invalid row copy batch");
                     #pragma unroll
-                    for (uint32_t i = 0; i < kRowBatch; ++ i)
-                        isoexec_replicated::st_v4(dst_base_ptr + ((b + i) * 32 + lane_idx) * sizeof(uint4), row_values[i]);
+                    for (uint32_t b = 0; b < kNumRowVecs; b += kRowBatch) {
+                        uint4 row_values[kRowBatch];
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kRowBatch; ++ i)
+                            row_values[i] = __ldg(reinterpret_cast<const uint4*>(src_base_ptr) + (b + i) * 32 + lane_idx);
+                        if constexpr (ISOEXEC_MEGA_TRACE) {
+                            // (trace builds: time the loads' completion)
+                            uint32_t sink = 0;
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kRowBatch; ++ i)
+                                sink ^= row_values[i].x;
+                            if (b == 0 and iso_pulled == 1 and lane_idx == 0 and warp_idx == 0 and sink != 0x9e3779b9u) ISO_TRACE(11);
+                        }
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kRowBatch; ++ i)
+                            isoexec_replicated::st_v4(dst_base_ptr + ((b + i) * 32 + lane_idx) * sizeof(uint4), row_values[i]);
+                    }
+                    const float weight = __ldg(replicated.topk_weights + static_cast<uint64_t>(src_row) * replicated.topk_stride + src_topk_idx);
+                    if (lane_idx == 0) {
+                        *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
+                        *workspace.get_token_src_metadata_ptr(pool_token_idx) = {dst_rank_idx, dst_token_idx, src_topk_idx};
+                    }
+                    if (ISOEXEC_MEGA_TRACE and iso_pulled == 1 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(4);
+                    asm volatile("fence.proxy.async.global;" ::: "memory");
+                    __syncwarp();
+                    if (lane_idx == 0) {
+                        const bool is_last_token = (token_idx == expert_end_idx - 1);
+                        ptx::red_add_rel(
+                            workspace.get_l1_full_count_ptr(pool_block_idx % kNumRingBlocks),
+                            is_last_token ? BLOCK_M - (token_idx_in_expert % BLOCK_M) : 1u
+                        );
+                    }
+                    __syncwarp();
                 }
-                const float weight = __ldg(replicated.topk_weights + static_cast<uint64_t>(src_row) * replicated.topk_stride + src_topk_idx);
-                if (lane_idx == 0) {
-                    *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
-                    *workspace.get_token_src_metadata_ptr(pool_token_idx) = {dst_rank_idx, dst_token_idx, src_topk_idx};
-                }
-                if (ISOEXEC_MEGA_TRACE and iso_pulled == 1 and lane_idx == 0 and warp_idx == 0) ISO_TRACE(4);
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-                __syncwarp();
-                if (lane_idx == 0) {
-                    const bool is_last_token = (token_idx == expert_end_idx - 1);
-                    ptx::red_add_rel(
-                        workspace.get_l1_full_count_ptr(pool_block_idx % kNumRingBlocks),
-                        is_last_token ? BLOCK_M - (token_idx_in_expert % BLOCK_M) : 1u
-                    );
-                }
-                __syncwarp();
-            }
+            }  // the pool exceeds the ring
             if (lane_idx == 0 and warp_idx == 0) { ISO_TRACE(8); ISO_TRACE_VALUE(24, iso_pulled); }
             // Release this SM's pull buffers (shared memory the combine reuses)
             ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
@@ -1225,37 +1324,6 @@ sm100_bf16_mega_moe_impl(void* y,
         if constexpr (not kReplicated)
             ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-        if constexpr (kReplicated) {
-            // The previous launch is complete on this rank: tell every peer (it may write into this rank's buffers
-            // for this launch from now on), and clear the signal set the previous launch used (the next one uses it)
-            if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
-                isoexec_replicated::st_relaxed_sys(sym_buffer.map(workspace.get_isoexec_peer_done_ptr(sym_buffer.rank_idx), epilogue_thread_idx),
-                                                   launch_tag - 1);
-            {
-                auto other = workspace;
-                other.parity ^= 1;
-                DG_STATIC_ASSERT(kNumRingBlocks <= layout::kIsoexecParityRingStride and
-                                 kNumExpertsPerRank <= layout::kIsoexecParityExpertStride, "Parity sets overlap");
-                const uint32_t num_shared_blocks = math::ceil_div(kNumRanks * kNumMaxTokensPerRank, 8u);
-                DG_STATIC_ASSERT(math::constexpr_ceil_div(kNumRanks * kNumMaxTokensPerRank, 8u) <= layout::kIsoexecParitySharedStride,
-                                 "Parity sets overlap");
-                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < kNumRingBlocks; i += kNumSMs * kNumEpilogueThreads) {
-                    *other.get_l1_full_count_ptr(i) = 0;
-                    *other.get_l1_empty_count_ptr(i) = 0;
-                    *other.get_l2_full_mask_ptr(i) = 0;
-                    *other.get_l2_empty_count_ptr(i) = 0;
-                }
-                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < num_shared_blocks; i += kNumSMs * kNumEpilogueThreads)
-                    *other.get_shared_l2_full_count_ptr(i) = 0;
-                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < kNumExpertsPerRank; i += kNumSMs * kNumEpilogueThreads)
-                    *other.get_isoexec_expert_fill_ptr(i) = 0;
-                if (sm_idx == 0 and epilogue_thread_idx < kNumDeviceLocalityDomains) {
-                    other.get_l1_task_count_ptr()[epilogue_thread_idx] = other.get_l2_task_count_ptr()[epilogue_thread_idx] = 0;
-                    other.get_shared_l1_task_count_ptr()[epilogue_thread_idx] = other.get_shared_l2_task_count_ptr()[epilogue_thread_idx] = 0;
-                }
-            }
-        }
-
         // Replicated mode: this rank writes into a peer's buffers in launch t only after every peer published that it
         // finished launch t - 1 (so no rank is ever more than one launch ahead in a peer's buffers)
         bool peers_ready = not kReplicated;
@@ -1660,6 +1728,35 @@ sm100_bf16_mega_moe_impl(void* y,
             if constexpr (ISOEXEC_MEGA_TRACE) iso_t_task += isoexec_trace::now() - iso_t0;
         }
         if (epilogue_thread_idx == 0) { ISO_TRACE_VALUE(6, iso_t_wait); ISO_TRACE_VALUE(20, iso_t_task); }
+
+        if constexpr (kReplicated) {
+            // (after the router completed, like everything that touches this launch's route-dependent state)
+            cudaGridDependencySynchronize();
+            // Clear the signal set the previous launch used (the next launch uses it; nothing of this launch does)
+            {
+                auto other = workspace;
+                other.parity ^= 1;
+                DG_STATIC_ASSERT(kNumRingBlocks <= layout::kIsoexecParityRingStride and
+                                 kNumExpertsPerRank <= layout::kIsoexecParityExpertStride, "Parity sets overlap");
+                const uint32_t num_shared_blocks = math::ceil_div(kNumRanks * kNumMaxTokensPerRank, 8u);
+                DG_STATIC_ASSERT(math::constexpr_ceil_div(kNumRanks * kNumMaxTokensPerRank, 8u) <= layout::kIsoexecParitySharedStride,
+                                 "Parity sets overlap");
+                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < kNumRingBlocks; i += kNumSMs * kNumEpilogueThreads) {
+                    *other.get_l1_full_count_ptr(i) = 0;
+                    *other.get_l1_empty_count_ptr(i) = 0;
+                    *other.get_l2_full_mask_ptr(i) = 0;
+                    *other.get_l2_empty_count_ptr(i) = 0;
+                }
+                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < num_shared_blocks; i += kNumSMs * kNumEpilogueThreads)
+                    *other.get_shared_l2_full_count_ptr(i) = 0;
+                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < kNumExpertsPerRank; i += kNumSMs * kNumEpilogueThreads)
+                    *other.get_isoexec_expert_fill_ptr(i) = 0;
+                if (sm_idx == 0 and epilogue_thread_idx < kNumDeviceLocalityDomains) {
+                    other.get_l1_task_count_ptr()[epilogue_thread_idx] = other.get_l2_task_count_ptr()[epilogue_thread_idx] = 0;
+                    other.get_shared_l1_task_count_ptr()[epilogue_thread_idx] = other.get_shared_l2_task_count_ptr()[epilogue_thread_idx] = 0;
+                }
+            }
+        }
 
         // Replicated mode: this CTA's expert outputs are all written (to their home ranks); once they are visible
         // system-wide, count the CTA into every rank's producer counter (one fence and one increment per rank per CTA:
