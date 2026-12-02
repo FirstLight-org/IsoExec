@@ -325,6 +325,10 @@ def register_plugin() -> None:
     patch_vllm_cumem_sleep()
     # IsoExec models own their kernels: vLLM's SM100 CuTe-DSL router warmup has nothing to build.
     patch_vllm_kernel_warmup()
+    # Prefix-cache copy-on-write copies each block in place instead of gathering every source block first.
+    from isoexec.runtimes.vllm.kv_block_copies import install as install_kv_block_copies
+
+    install_kv_block_copies()
     # Per-component cold-start timers of the worker (core/load_timers), emitted once after the first step.
     patch_vllm_load_timers()
 

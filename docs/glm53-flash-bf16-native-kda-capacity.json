@@ -958,6 +958,46 @@
     "teacher_commit": "9b25190659e7c7854ace818368c959c399386463",
     "wave_sha256": "34c3a7cf3d808a90e5eec34f0346b45b9bf7be7cde46f6175cb31cf874bd5a11"
    }
+  },
+  "native_in_place_copies": {
+   "run": "r6-native-12g-020908",
+   "isoexec_commit": "e1fb51edd121cdd1dd3e2ecef9f6fa20ee611eab",
+   "wave": {
+    "requests": 128,
+    "max_output_tokens": 1024,
+    "seconds": 7.707664427,
+    "generated": 129950,
+    "scheduler_steps": 1855,
+    "peak_running_requests": 128,
+    "preemptions": 77,
+    "positive_cache_lookups": 158,
+    "lookup_hit_tokens": 10368
+   },
+   "prefix_probe": {
+    "cold": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "repeat": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "warm": {
+     "consumed_prefix_tokens": 128,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "reset": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    }
+   },
+   "trainer_logprob_check": {
+    "sampled_tokens": 129950,
+    "different_float32": 0,
+    "max_abs_nats": 0.0,
+    "teacher_commit": "e1fb51edd121cdd1dd3e2ecef9f6fa20ee611eab",
+    "wave_sha256": "cb1aad86913ae744c5b13266b9dbbee1e7d1652e9f5ace5aab584aba1884952d"
+   }
   }
  },
  "decode_step_timing": {
@@ -1099,6 +1139,59 @@
     },
     "foreign_processes_seen": 0
    }
+  }
+ },
+ "copy_on_write": {
+  "script": "/raid/user_data/akj2/glm53-attn/bench/claude-kda-cache/cow_repro.py",
+  "arena": "4,096 blocks of 3 MiB (one TP4 rank at 12 GiB), three views of the shared arena",
+  "steps": {
+   "816_pairs": {
+    "pairs": 816,
+    "gathered_temporary_gib": 2.390625,
+    "identical_arena": true,
+    "stock_ms": [
+     22.26128405891359,
+     22.0310150180012,
+     22.006268030963838,
+     22.005407023243606,
+     22.004128084518015
+    ],
+    "inplace_ms": [
+     1.1040569515898824,
+     0.9944589110091329,
+     0.9648610139265656,
+     0.9562949417158961,
+     0.9282979881390929
+    ],
+    "stock_peak_extra_gib": 2.3906373977661133,
+    "inplace_peak_extra_mib": 0.0126953125
+   },
+   "3007_pairs": {
+    "pairs": 3007,
+    "gathered_temporary_gib": 8.8095703125,
+    "identical_arena": true,
+    "stock_ms": [
+     81.17404405493289,
+     81.2377140391618,
+     80.98316402174532,
+     80.94409795012325,
+     80.96797403413802
+    ],
+    "inplace_ms": [
+     3.8203579606488347,
+     3.6335509503260255,
+     3.593561938032508,
+     3.6123560275882483,
+     3.587186918593943
+    ],
+    "stock_peak_extra_gib": 8.809615135192871,
+    "inplace_peak_extra_mib": 0.0458984375
+   }
+  },
+  "tight_memory_816_pairs": {
+   "free_gib": 1.89984130859375,
+   "stock": "OutOfMemoryError: CUDA out of memory. Tried to allocate 2.39 GiB. GPU 0 has a total capacity of 178.34 GiB of which 1.90 GiB is free. Including non-PyTorch memory, this process h",
+   "inplace": "completed in 1.32 ms"
   }
  }
 }
