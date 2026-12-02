@@ -122,7 +122,9 @@ def _run_into(impl, args, kwargs, inputs, outs):
                                    f"{tuple(out.shape)} {out.dtype}")
             if out is not value:
                 out.copy_(value)
-    key = getattr(impl, "__qualname__", repr(impl))
+    # Never repr(impl) here: the default argument of getattr is evaluated on every call, and the repr of a layer
+    # module walks its whole submodule tree (~2 ms per break, seconds per prefill wave).
+    key = getattr(impl, "__qualname__", None) or f"{type(impl).__module__}.{type(impl).__qualname__}"
     rec = BREAK_HOST.get(key)
     if rec is None:
         rec = BREAK_HOST[key] = [0, 0.0]
