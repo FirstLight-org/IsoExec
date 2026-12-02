@@ -88,3 +88,5 @@ The same two workers each served two fresh waves of 128 requests with natural EO
 | IsoExec | 130,561 / 5.998 | 131,072 / 8.101 | 18,557.69 | 128 / 128 |
 
 The pooled IsoExec/native time per generated token was 0.75267. Native scheduled at least 120 requests on 988 steps in each wave. IsoExec did so on 1,023 steps in each wave. Native had three natural stops and IsoExec had one. The teacher replayed all 256 IsoExec responses through the four-layer training forward. All 261,633 returned FP32 sampled log probabilities matched bit for bit, with a maximum absolute difference of zero. The four-layer checkpoint and local TP1 placement limit this measurement to serving on one GPU. [Production-length observations and engine identity](glm53-flash-bf16-skyrl-four-layer-load-34b376d1-b14c403f.jsonl)
+
+The matched long-output sweeps at BS32 and BS64 reached the full offered decode width. Across BS32, BS64 and BS128, the trainer reproduced all 457,299 sampled scores for 448 IsoExec responses exactly. [Long-output throughput and replay counts by concurrency](glm53-flash-bf16-skyrl-four-layer-load.md)
