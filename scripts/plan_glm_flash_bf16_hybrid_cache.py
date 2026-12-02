@@ -50,12 +50,23 @@ def plan(model_config, tp, budget, max_length):
     for name, state, dtype, align_to_width in (
         ("scheduled_open_hash64", record, torch.uint8, False),
         ("scheduled_open_aligned", record, torch.uint8, True),
+        ("registered_mla_mamba_align", record, torch.uint8, True),
         ("closed_matrix_only_counterfactual", (heads, HEAD_DIM, HEAD_DIM), torch.float32, True),
     ):
         content_bytes = prod(conv) * torch.bfloat16.itemsize + prod(state) * dtype.itemsize
         physical = ceil(content_bytes / sparse_page_bytes) * PAGE if align_to_width else PAGE
+        page_size_padded = None
+        if name == "registered_mla_mamba_align":
+            # The platform aligns against the registered BF16 absorbed MLA
+            # latent, independently of our selector's three private features.
+            # This is get_head_size() for the released non-RoPE MLA config.
+            if not model["mla_use_nope"] or model["qk_rope_head_dim"]:
+                raise ValueError("registered MLA planner expects GLM absorbed non-RoPE geometry")
+            latent_bytes = model["kv_lora_rank"] * torch.bfloat16.itemsize
+            physical = ceil(content_bytes / (PAGE * latent_bytes)) * PAGE
+            page_size_padded = physical * latent_bytes
         state_spec = MambaSpec(
-            block_size=physical, shapes=(conv, state), dtypes=(torch.bfloat16, dtype),
+            block_size=physical, shapes=(conv, state), dtypes=(torch.bfloat16, dtype), page_size_padded=page_size_padded,
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN, mamba_cache_mode="align",
             num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=PAGE,
         )
