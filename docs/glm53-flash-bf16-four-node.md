@@ -157,6 +157,17 @@ DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
   --rank-receipt "$RUN_ROOT/ranks-trainer.json"
 ```
 
+The engines compile DeepGEMM kernels on first use unless a prebuilt store already holds them. A first use during serving stalls that step for seconds. The KDA projections choose DeepGEMM below the batch sizes the CUDA graphs capture. At TP8 the one-leaf O runs on chip from 1 row, and the packed input projection runs on chip from `IN_ONCHIP_MIN_ROWS` (32) rows. That holds for eager prefill chunks of any length as well. Before starting Ray, choose one prebuilt store per node and export it in every shell that starts `ray start` or an engine. Then compile every row class of those signatures once on one GPU of each node, and replay them with compilation forbidden. The replay fails with `ISOEXEC_PREBUILT_MISSING`, naming the kernel, if anything is absent.
+
+```bash
+export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt-$(hostname -s)"   # the same value before `ray start` on this node
+DEP="$PWD/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
+CUDA_VISIBLE_DEVICES=0 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" \
+  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --kind seg_leaf --kind seg_linear --sweep
+CUDA_VISIBLE_DEVICES=0 ISOEXEC_PREBUILT_ONLY=1 "$PY" -m isoexec.models.glm5_3_flash.prebuilt_sweep --deployment "$DEP" \
+  --config "$BF16_MODEL/config.json" --dir "$ISOEXEC_PREBUILT_DIR" --kind seg_leaf --kind seg_linear --replay
+```
+
 Use a dedicated Ray cluster with exactly four eight-GPU hosts. With a fresh allocation, start the head on node 0 and join it from nodes 1–3 using the managed runtime. Choose a free port and reachable IP addresses.
 
 ```bash

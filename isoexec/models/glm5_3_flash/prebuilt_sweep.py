@@ -7,6 +7,7 @@
                                                          point again; a kernel the store lacks is a named refusal
         ... --extra '{"kind": ...}:M'                    one more signature beside the derived list (not a hosted
                                                          layer's kernel: e.g. the tests' in-process oracle head)
+        ... --kind seg_leaf [--kind ...]                 only these signature kinds (list, sweep or replay a subset)
 
 What is derived (``signatures``): every DeepGEMM JIT signature (the rows of ``ops/mm/deepgemm_sm100/jit_warm``:
 kernel kind, static shape, segment count, output dtype, inference / grad mode) and every shape-specialised Triton
@@ -28,8 +29,10 @@ Shapes per placement (tp, ep), from ``layers.py`` / ``attention.py`` / ``seams.p
     MoE            the grouped expert program per HELD expert count + 1 (the shared expert): every count
                    ``ep.contiguous_map`` gives a rank at the side's EP (288 over 4: 73; over 8: 37; over 64: 6 and 5;
                    EP 1: 289), its combine, and on the trainer its backward
-    KDA            BF16 O uses a shared DeepGEMM leaf tree at and above its per-rank crossover. One signature
-                   per local width, leaf count, root dtype and engine/trainer launch mode; other projections are AOT.
+    KDA            BF16 O uses a shared DeepGEMM leaf tree at and above its per-rank crossover
+                   (``o_onchip_min_rows``). One signature per local width, leaf count, root dtype and engine/trainer
+                   launch mode. The engine's packed input projection is DeepGEMM's one-segment chain from
+                   ``IN_ONCHIP_MIN_ROWS`` rows (one signature per local packed width); other projections are AOT.
 
 How a DeepGEMM kernel depends on M (``ops/_vendor/deep_gemm/csrc/jit_kernels``; this is what makes the sweep complete
 and not a sample). The JIT key is the generated source: the layout the heuristic picks and the compiled dims.
@@ -73,7 +76,7 @@ from . import config as gcfg
 
 RECORD = "glm53_sweep.json"
 GRID = 16                                    #: the layout of a plain GEMM is a function of ceil(M / GRID)
-M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf")
+M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf", "seg_linear")
 _DTYPE = {True: "float32", False: "bfloat16"}
 
 
@@ -124,6 +127,11 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
                 if rows >= kda.o_onchip_min_rows(leaves) and segtree.serves(hidden, width, leaves):
                     add({"kind": "seg_leaf", "n": hidden, "k": width, "leaves": leaves,
                          "out_dtype": _DTYPE[tp > 1], "inference": inference}, rows)
+                # the engine's packed input projection (Q/K/V, beta and the low-rank gate inputs; 16-aligned rows)
+                packed = kda.packed_input_rows(geom.linear_num_heads // tp)
+                if inference and rows >= kda.IN_ONCHIP_MIN_ROWS and segtree.serves(packed, hidden, 1):
+                    add({"kind": "seg_linear", "n": packed, "k": hidden, "segments": 1, "out_dtype": "bfloat16",
+                         "noswap": False, "inference": True}, rows)
 
         if gcfg.LAYER_SPARSE in kinds:
             proj("self_attn.q_a_proj", geom.q_lora_rank, hidden)
@@ -206,9 +214,9 @@ def grid(row: dict, m: int) -> list:
     if row["kind"] not in M_DEPENDENT:
         return [1]
     first = GRID
-    if row["kind"] == "seg_leaf":
-        from isoexec.ops.kda.glm_sm100.engine import o_onchip_min_rows
-        first = o_onchip_min_rows(row["leaves"])
+    if row["kind"] in ("seg_leaf", "seg_linear"):   # the KDA O / packed input crossovers
+        from isoexec.ops.kda.glm_sm100.engine import IN_ONCHIP_MIN_ROWS, o_onchip_min_rows
+        first = o_onchip_min_rows(row["leaves"]) if row["kind"] == "seg_leaf" else IN_ONCHIP_MIN_ROWS
         if m < first:
             return []
     return list(range(first, covered(m) + 1, GRID))
@@ -380,6 +388,8 @@ def main(argv=None) -> int:
     ap.add_argument("--sweep", action="store_true", help="GPU: compile every kernel of the list into the store")
     ap.add_argument("--replay", action="store_true", help="GPU, ISOEXEC_PREBUILT_ONLY=1: launch the grid again")
     ap.add_argument("--all", action="store_true", help="sweep signatures the record already covers too")
+    ap.add_argument("--kind", action="append", default=[],
+                    help="only these signature kinds (e.g. seg_leaf, seg_linear): list / sweep / replay a subset")
     ap.add_argument("--extra", action="append", default=[], metavar="JSON:M",
                     help="one more signature (a jit_warm row) and its largest M, beside the derived list: a kernel "
                          "that is not a hosted layer's, e.g. the in-process oracle's BF16 head GEMM of the tests")
@@ -397,6 +407,8 @@ def main(argv=None) -> int:
         row, _, m = item.rpartition(":")
         need[_key(json.loads(row))] = max(need.get(_key(json.loads(row)), 0), int(m))
         print(f"[glm53-sweep] extra (not derived from a declaration): {_key(json.loads(row))} M <= {int(m)}", flush=True)
+    if args.kind:
+        need = {key: m for key, m in need.items() if json.loads(key)["kind"] in args.kind}
     lacking = missing(args.dir, need)
     by_kind: dict = {}
     for key in need:

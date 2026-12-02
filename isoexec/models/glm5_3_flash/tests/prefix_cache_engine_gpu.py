@@ -483,8 +483,9 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         assert publication["direct_records"] and publication["staged_records"], publication
         print("GLM_KDA_RECORD_PUBLICATION", json.dumps(publication), flush=True)
     if kda_input_gemm:
-        assert input_gemms and input_gemms == [call for call in packed_inputs if call[0] >= 512]
-        assert any(rows < 512 for rows, _ in packed_inputs)
+        threshold = kda_engine.IN_ONCHIP_MIN_ROWS
+        assert input_gemms and input_gemms == [call for call in packed_inputs if call[0] >= threshold]
+        assert any(rows < threshold for rows, _ in packed_inputs)
         print("GLM_KDA_INPUT_GEMM", json.dumps(dict(calls=len(input_gemms),
               captures=sum(cap for _, cap in input_gemms), rows=sorted({n for n, _ in input_gemms}),
               all_calls=len(packed_inputs), all_rows=sorted({n for n, _ in packed_inputs}))), flush=True)

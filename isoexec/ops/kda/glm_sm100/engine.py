@@ -67,8 +67,10 @@ def linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def o_onchip_min_rows(leaves: int) -> int:
-    """Smallest serving or trainer-forward row count using the shared on-chip evaluator."""
-    return 64 if leaves <= 2 else 256
+    """Smallest serving or trainer-forward row count using the shared on-chip evaluator. One leaf (TP8): every row
+    count (on B200 the on-chip launch took 4.2-4.7 us against 5.2-5.8 us for the batched leaf GEMM at 1, 8, 32 and
+    128 rows); two leaves (TP4): from 32 rows (5.8 against 7.4 us at 32, a tie at 8, slower at 1)."""
+    return 1 if leaves == 1 else (32 if leaves == 2 else 256)
 
 
 def o_proj_leaves(y: torch.Tensor, w_o: torch.Tensor, leaves: int, root_fp32: bool) -> torch.Tensor:
@@ -281,11 +283,23 @@ def fuse_decode_operands(shard: KdaShard, w_in: torch.Tensor | None = None) -> K
     return shard
 
 
+#: Smallest row count whose packed input projection runs as DeepGEMM's one-segment chain (``segtree.linear``) instead
+#: of mm_sm100's general GEMM: the same ascending K16 chain and BF16 RNE (bitwise equal). On B200 the DeepGEMM launch
+#: was faster from 32 rows (TP8 local width: 8.9 vs 10.4 us at 32 rows, 9.5 vs 11.0 at 128) and slower at 8 rows and
+#: below. ``prebuilt_sweep`` derives this signature's row classes from it.
+IN_ONCHIP_MIN_ROWS = 32
+
+
+def packed_input_rows(local_heads: int) -> int:
+    """Rows of the 16-aligned packed input weight (``fused_input_weight(alignment=16)``) of ``local_heads`` heads."""
+    return sum(_fused_row_blocks(local_heads, 16))
+
+
 def _packed_input_projection(shard, x):
     from isoexec.ops.mm.deepgemm_sm100 import segtree
 
     w = shard.w_in_aligned
-    if x.shape[0] >= 512 and w is not None and segtree.serves(w.shape[0], w.shape[1], 1):
+    if x.shape[0] >= IN_ONCHIP_MIN_ROWS and w is not None and segtree.serves(w.shape[0], w.shape[1], 1):
         # The input weight consumes the whole K on this rank: one ascending TCGen05 K16 chain
         # with BF16 RNE. The deep GEMM's tile ownership changes only its execution.
         return segtree.linear(x, w, 1, noswap=False)

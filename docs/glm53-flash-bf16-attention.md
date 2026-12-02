@@ -27,7 +27,7 @@ A separate CPU check resolved the published IsoExec `d97238f2` and SkyRL `b14c40
 
 ## Initial source audit and numerical schedule
 
-The current official BF16 serving path packs the KDA Q/K/V, beta and low-rank input weights once, reads pitched Q/K/V directly during prefill, fuses bounded gates, and uses device-resident sparse member lengths. KDA O evaluation chooses the shared V4.1 leaf-tree GEMM at 64 rows for one or two leaves and at 256 for four or eight leaves. The sections on the official checkpoint record the execution thresholds, final weights after refresh and per-geometry stock controls. [KDA projection and full-layer receipts](#reuse-of-the-v41-output-projection-tree-in-bf16-kda) · [Sparse member lengths](#per-request-lengths-in-the-bf16-sparse-attention-kernel)
+The current official BF16 serving path packs the KDA Q/K/V, beta and low-rank input weights once, reads pitched Q/K/V directly during prefill, fuses bounded gates, and uses device-resident sparse member lengths. KDA O evaluation chooses the shared V4.1 leaf-tree GEMM at every row count for one leaf, from 32 rows for two leaves and from 256 for four or eight leaves. The sections on the official checkpoint record the execution thresholds, final weights after refresh and per-geometry stock controls. [KDA projection and full-layer receipts](#reuse-of-the-v41-output-projection-tree-in-bf16-kda) · [Sparse member lengths](#per-request-lengths-in-the-bf16-sparse-attention-kernel)
 
 Bindings below were read from IsoExec `ef8a746f`, SkyRL `2a736b05`, vLLM 0.33.0, FLA 0.6.0 and Megatron Core 0.21.0+ed9c2c8c1. All native file paths below are relative to the installed package or SkyRL checkout.
 
@@ -386,7 +386,7 @@ PYTHONPATH="$PWD:$PYTHONPATH" "$PY" "$RUN_ROOT/combined-harness/scripts/bench_gl
 
 The reference uses the frozen CUDA sources of `530ec8b3`. It runs a per-head row kernel followed by a persistent, double-buffered state kernel with four independent 32-value slices. The CTA-local experiment `79275270` evaluates the exact same four slices in sequence on the producer CTA. Both read and publish the same cache ABI, including the BF16 high rail and the low and carry planes representing the complete FP32 state. [`decode_rec.cu`](../isoexec/ops/kda/glm_sm100/csrc/decode_rec.cu)
 
-The KDA O dispatch checks the actual row count and the segment GEMM operands. Its crossover is 64 rows for one or two leaves and 256 for four or eight. Segment GEMM requires a positive multiple of 16 output columns and an integral number of 64-wide K blocks in each leaf. The other rows use the same tree over separately materialized leaves. A CPU test exercised the production branch for every M from 1 through 385, across four leaf counts and three N/K geometries (4,620 decisions). The decoder maps the actual request and head indices and reads each position and slot mask at replay time. The generic kernel accepts arbitrary batches within its documented CUDA grid limits. [Production dispatch and operand checks](../isoexec/ops/kda/glm_sm100/engine.py)
+The KDA O dispatch checks the actual row count and the segment GEMM operands. Its crossover is 1 row for one leaf, 32 for two and 256 for four or eight (one and two leaves moved from 64 rows after the B200 measurements in the decode-row section below). Segment GEMM requires a positive multiple of 16 output columns and an integral number of 64-wide K blocks in each leaf. The other rows use the same tree over separately materialized leaves. A CPU test exercised the production branch for every M from 1 through 385, across four leaf counts and three N/K geometries (4,620 decisions). The decoder maps the actual request and head indices and reads each position and slot mask at replay time. The generic kernel accepts arbitrary batches within its documented CUDA grid limits. [Production dispatch and operand checks](../isoexec/ops/kda/glm_sm100/engine.py)
 
 On one B200 the minimal one-head close/reopen test and the H16 and H8 cases checked each token, the whole record after every step, and the final FP32 state against whole-sequence training. Independent capacities of 23, 79 and 167 exercised randomly pausing and re-admitting requests, nonzero FP32 initial states, a nonzero sentinel for the protected null block, negative and zero padding slots, and changing cache positions within captured graphs. Each inactive slot's bytes stayed identical through its pause. [Gated commands, source hashes and results](glm53-flash-bf16-attention-native.jsonl)
 
@@ -475,6 +475,14 @@ Each row was measured on one quiet B200 (card 3 for H16/B128, cards 4 and 5 othe
 mixed chunk residues. At H8/B128 the row kernel fell from 25.4 to 22.7 µs and the state pass from 22.1 to 21.0 µs.
 Outputs and every record and window byte match bdd0ee1f's CUDA in the source oracle (smoke, tp4, tp8, rolling79),
 and the KDA GPU tests pass.
+
+The on-chip leaf-tree O (DeepGEMM with the leaf epilogue) also serves one-leaf calls at every row count and two-leaf calls
+from 32 rows. In isolated graph replays it took 4.2 to 4.7 µs against 5.2 to 5.8 µs for the batched leaf GEMM with
+one leaf at 1, 8, 32 and 128 rows. With two leaves at 32 rows it took 5.8 against 7.4 µs. With two leaves it tied at
+8 rows and was slower at 1 row, so the two-leaf threshold stays at 32. Both forms evaluate the same leaf chains and the
+same adjacent FP32 tree, and their outputs were bitwise equal at every measured row count. Whole-layer effect, IsoExec /
+stock µs: H8/B32 42.1 → 41.0, H8/B8 34.2 → 33.2, H8/B1 33.0 → 31.5, H16/B32 58.7 → 53.5. The prebuilt sweep's
+seg_leaf rows follow `o_onchip_min_rows`.
 
 Two further designs were measured and not adopted. Both were bitwise identical to this one.
 
@@ -774,7 +782,7 @@ The isolated projection consumes the output of the official BF16 embedding, four
 | H16, 4096 prefill rows, L2 sweep | 141.25 | 137.25 | 137.22 | 9/9 |
 | H8, 4096 prefill rows, L2 sweep | 81.89 | 77.79 | 83.94 | 9/9 |
 
-The large packed GEMM executes the same ascending 16-term tensor-core chain with FP32 accumulation and BF16 rounding. The threshold of 512 rows keeps smaller calls on the existing execution plan. Both weight views refer to one allocation, including eight extra zero rows at H8. The weights retain their addresses across live actor refreshes. The independent contraction and local FP32 O subtree both matched the frozen provider after changing and restoring Q weights.
+The large packed GEMM executes the same ascending 16-term tensor-core chain with FP32 accumulation and BF16 rounding. The threshold was 512 rows and is now `IN_ONCHIP_MIN_ROWS` = 32. On B200, in isolated graph replays with bitwise-equal outputs, DeepGEMM's one-segment chain took 8.9/8.9/9.5/10.0/12.4/11.9 µs at 32/64/128/256/384/511 rows for the TP8 local width, against 10.4/10.5/11.0/11.4/14.2/14.4 µs for mm_sm100's general GEMM. For the TP4 width it took 8.6/9.4/11.5/11.7/16.5/19.4 µs against 10.7/10.8/11.4/14.2/23.6/24.1 µs. It was slower at 8 rows and below. `prebuilt_sweep` derives the engine signature and its row classes from the threshold. Both weight views refer to one allocation, including eight extra zero rows at H8. The weights retain their addresses across live actor refreshes. The independent contraction and local FP32 O subtree both matched the frozen provider after changing and restoring Q weights.
 
 The complete layer comparison uses two windows of actual public prompts with their original sequence boundaries, truncating only the final prompt to meet the token budget. Every candidate output bit, convolution window and full KDA record matched the independently loaded frozen Python provider at both windows. The stock source executes its FlashKDA prefill with explicit CUDA RMSNorm. The result is the local BF16 O for stock and the policy FP32 subtree for TP4/8. The recorded relative L2 errors separately cover the output, post-prefill FP32 state and convolution. The table gives the median sum of CUDA activities in five rotating CUPTI rounds. The ledger also includes nine warmed eager CUDA-event intervals, which include host dispatch gaps.
 
