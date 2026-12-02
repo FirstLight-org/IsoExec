@@ -289,7 +289,8 @@ __device__ __forceinline__ void diag_products(const T128 &Kh, const T128 &Qh, co
 }
 
 // X = (I + L)^-1 with L_ji = KK_ji (*) beta_j evaluated on read (the recipe's L). Contains barriers.
-// KK must be +0 for i >= j. Writes X (fp32, [64][LS]) for i <= j; P is [16][LS] scratch.
+// KK must be +0 for i >= j. Writes X (fp32, [64][LS]) for i <= j and +0 above the diagonal of blocks 0 .. 2 (the
+// words phase b reads there are exactly the recipe's +0 operands, so it reads them unselected); P is [16][LS] scratch.
 // `psave` (optional) receives the P rows of block `save_block` ([16][P_COLS] fp32, rows of that block) before
 // the next round overwrites them: an open chunk's record needs them for its next rows.
 __device__ __forceinline__ void x_solve(const float *KK, const float *beta, float *X, float *P, int tid,
@@ -315,7 +316,11 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
       }
     }
     #pragma unroll
-    for (int jj = 0; jj < 16; ++jj) X[(16 * B + jj) * LS + m] = xcol[jj];
+    for (int jj = 0; jj < 16; ++jj) X[(16 * B + jj) * LS + m] = xcol[jj];   // +0 above the diagonal, 1 on it
+  } else if (tid >= 64) {   // +0 into the upper off-diagonal blocks (0,1) (0,2) (1,2): one 16-byte word per thread
+    const int idx = tid - 64, blk = idx >> 6, row = (idx >> 2) & 15, q = idx & 3;
+    const int bi = blk == 2 ? 1 : 0, bm = blk == 0 ? 1 : 2;
+    *reinterpret_cast<float4 *>(X + (16 * bi + row) * LS + 16 * bm + 4 * q) = make_float4(0.f, 0.f, 0.f, 0.f);
   }
   __syncthreads();
   // phase b: the earlier-block entries, block by block. A thread evaluates four adjacent columns m0 .. m0 + 3 of one
@@ -340,7 +345,7 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
             const float4 x4 = *reinterpret_cast<const float4 *>(X + i * LS + m0);
             const float xv[4] = {x4.x, x4.y, x4.z, x4.w};
             #pragma unroll
-            for (int u = 0; u < 4; ++u) acc[u] = ffma(a[e], i < m0 + u ? 0.f : xv[u], acc[u]);
+            for (int u = 0; u < 4; ++u) acc[u] = ffma(a[e], xv[u], acc[u]);   // X_im is +0 for i < m
           }
         }
         #pragma unroll
@@ -373,8 +378,7 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
         const float xv[4] = {x4.x, x4.y, x4.z, x4.w};
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
-          const int i = 4 * q + e;
-          y[i] = i < jj ? xv[e] : (i == jj ? 1.f : 0.f);
+          y[4 * q + e] = xv[e];   // X_j,16B+i: +0 past the diagonal, 1 on it
         }
       }
       float pc[4][16];
