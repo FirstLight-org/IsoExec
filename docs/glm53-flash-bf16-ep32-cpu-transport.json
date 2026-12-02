@@ -1,0 +1,49 @@
+{
+  "backend": "gloo",
+  "hosts": 1,
+  "ranks": 32,
+  "experts": 288,
+  "top_k": 8,
+  "activation_dtype": "bfloat16",
+  "return_dtype": "float32",
+  "numerical_revision": "34b376d1031e306569264dede368dbd6eda45ce1",
+  "torch_version": "2.14.0+cu130",
+  "cases": {
+    "all_peers": {
+      "input_tokens": 1024,
+      "route_slots": 8192,
+      "fp32_return_words": 532480,
+      "source_owner_pairs": 1024,
+      "activation_word_mismatches": 0,
+      "wrong_owner_slots": 0,
+      "root_word_mismatches": 0
+    },
+    "uneven": {
+      "input_tokens": 90,
+      "route_slots": 720,
+      "fp32_return_words": 46800,
+      "source_owner_pairs": 279,
+      "activation_word_mismatches": 0,
+      "wrong_owner_slots": 0,
+      "root_word_mismatches": 0
+    },
+    "one_owner": {
+      "input_tokens": 11,
+      "route_slots": 88,
+      "fp32_return_words": 5720,
+      "source_owner_pairs": 1,
+      "activation_word_mismatches": 0,
+      "wrong_owner_slots": 0,
+      "root_word_mismatches": 0
+    },
+    "empty": {
+      "input_tokens": 0,
+      "route_slots": 0,
+      "fp32_return_words": 0,
+      "source_owner_pairs": 0,
+      "activation_word_mismatches": 0,
+      "wrong_owner_slots": 0,
+      "root_word_mismatches": 0
+    }
+  }
+}
