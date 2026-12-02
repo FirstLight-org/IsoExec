@@ -111,9 +111,22 @@ def test_load_comparison_handles_lower_only_and_validates_actual_schedule(tmp_pa
         save("rounds.jsonl", w)
     native, iso = tmp_path / "native", tmp_path / "isoexec"
     result = compare(native, iso)
+    assert result["full_model_serving_target_met"] is None
     assert result["primary_under_10_percent_overhead"] is None
     assert result["rows"][0]["isoexec"]["waves"][0]["peak_scheduled_requests"] == 25
     w["peak_scheduled_requests"] = 33
     save("rounds.jsonl", w)
     with pytest.raises(ValueError, match="observed concurrency"):
         compare(native, iso)
+
+
+def test_full_model_rejects_a_shortened_primary_wave(tmp_path):
+    n, i = (fixture(tmp_path / arm, arm) for arm in ("native", "isoexec"))
+    for d in (n, i):
+        p = d / "rounds.jsonl"
+        waves = [json.loads(line) for line in p.read_text().splitlines()]
+        for w in waves:
+            w["max_output_tokens"] = 32
+        p.write_text("".join(json.dumps(w) + "\n" for w in waves))
+    with pytest.raises(ValueError, match="1024-token cap"):
+        compare(n, i)

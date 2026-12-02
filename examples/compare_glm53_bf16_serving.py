@@ -74,6 +74,8 @@ def read(directory):
         raise ValueError(f"incomplete serving waves at {directory}")
     primary = [row for (size, _), row in rounds.items() if size == 128]
     if primary:
+        if not load_profile and any(row["max_output_tokens"] != 1024 for row in primary):
+            raise ValueError(f"full-model BS128 waves require the production 1024-token cap at {directory}")
         tps = sum(r["generated"] for r in primary) / sum(r["seconds"] for r in primary)
         if not math.isclose(tps, summary["generated_tok_s"], rel_tol=1e-9):
             raise ValueError(f"primary throughput disagrees with per-wave records at {directory}")
@@ -129,9 +131,12 @@ def compare(native_dir, isoexec_dir):
         result["time_per_token_ratio_iso_over_native"] = (i["seconds"] / i["generated"]) / (n["seconds"] / n["generated"])
         results.append(result)
     primary = next((row for row in results if row["offered_concurrency"] == 128), None)
-    return dict(revision=native["isoexec_commit"], skyrl_commit=native.get("skyrl_commit"),
+    scope = native.get("scope", "full-model four-B200 serving")
+    within_limit = primary["time_per_token_ratio_iso_over_native"] < 1.10 if primary else None
+    return dict(scope=scope, revision=native["isoexec_commit"], skyrl_commit=native.get("skyrl_commit"),
                 devices=ncfg["devices"], worker_bindings=dict(native=nbindings, isoexec=ibindings), rows=results,
-                primary_under_10_percent_overhead=primary["time_per_token_ratio_iso_over_native"] < 1.10 if primary else None)
+                primary_under_10_percent_overhead=within_limit,
+                full_model_serving_target_met=within_limit if scope == "full-model four-B200 serving" else None)
 
 
 if __name__ == "__main__":
@@ -139,9 +144,9 @@ if __name__ == "__main__":
     parser.add_argument("native", type=Path)
     parser.add_argument("isoexec", type=Path)
     parser.add_argument("--require-under-10-percent", action="store_true",
-                        help="require pooled BS128 seconds per generated token to be strictly below 1.10x native")
+                        help="require full-model four-B200 BS128 seconds per generated token below 1.10x native")
     args = parser.parse_args()
     comparison = compare(args.native, args.isoexec)
     print(json.dumps(comparison, indent=2))
-    if args.require_under_10_percent and not comparison["primary_under_10_percent_overhead"]:
+    if args.require_under_10_percent and not comparison["full_model_serving_target_met"]:
         raise SystemExit(1)
