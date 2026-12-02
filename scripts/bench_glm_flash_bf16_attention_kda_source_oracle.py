@@ -24,7 +24,7 @@ CASES = {
 }
 
 @torch.inference_mode()
-def run(heads, prefix, steps, rolling, frozen_module):
+def run(heads, prefix, steps, rolling, frozen_module, with_convolution=False):
     require_sm100()
     torch.manual_seed(719 + heads)
     lanes = len(prefix) + 2
@@ -37,6 +37,22 @@ def run(heads, prefix, steps, rolling, frozen_module):
     total = sum(lengths)
     shape = (total, heads, 128)
     q, k, v = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    if with_convolution:
+        from isoexec.ops.gdn.conv_sm100 import ops as conv
+        raw = torch.stack([q, k, v], 1).reshape(total, -1)
+        width = raw.shape[1]
+        taps = torch.randn(width, 4, device="cuda", dtype=torch.float32)
+        convolved = conv.varlen(raw, taps, cu_seqlens=cu_of(lengths))
+        q, k, v = (t.contiguous() for t in convolved.reshape(total, 3, heads, 128).unbind(1))
+        # The slot pitch exceeds the three windows and leaves protected tail/canary words.
+        storage = [raw.new_full((len(prefix) + 1, width * 3 + 12), 3.125) for _ in range(2)]
+        windows = [t[:, :width*3].view(-1, width, 3) for t in storage]
+        raw_starts = [sum(lengths[:i]) for i in range(len(prefix))]
+        for window in windows:
+            window[1:].zero_()
+            for slot, (start, n) in enumerate(zip(raw_starts, prefix), 1):
+                size = min(3, n)
+                window[slot, :, -size:] = raw[start+n-size:start+n].T
     f = torch.randn(total, heads * 128, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(total, heads, device="cuda", dtype=torch.bfloat16)
     bias, alog = (torch.randn(n, device="cuda") for n in (heads * 128, heads))
@@ -63,7 +79,16 @@ def run(heads, prefix, steps, rolling, frozen_module):
     for fused, pool in zip((False, True), pools):
         def decode():
             with nullcontext() if fused else patch.object(ops, "extension", return_value=frozen_module):
-                return ops.decode_step_fused(*packed.unbind(1), raw_f, raw_b, bias, alog, -5.0, pool, slot_input, null_slot=0)
+                operands = packed
+                convolution = None
+                if with_convolution:
+                    if fused:
+                        convolution = (windows[1], taps)
+                    else:
+                        mixed = conv.update(packed.flatten(1), windows[0], taps, cache_indices=slot_input, null_block_id=0)
+                        operands = mixed.view_as(packed)
+                return ops.decode_step_fused(*operands.unbind(1), raw_f, raw_b, bias, alog, -5.0, pool, slot_input,
+                                             null_slot=0, convolution=convolution)
         decode()  # warm with only null lanes
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -84,8 +109,11 @@ def run(heads, prefix, steps, rolling, frozen_module):
         paused = sorted(set(sequences).difference(sequence_ids))
         paused_slots = slots[torch.tensor(paused, device="cuda", dtype=torch.int64)]
         before = pools[1].data[paused_slots] if paused else None
-        for dst, src in zip(packed.unbind(1), (q, k, v)):
-            dst[live] = src[indices]
+        if with_convolution:
+            packed[live] = raw[indices].view(-1, 3, heads, 128)
+        else:
+            for dst, src in zip(packed.unbind(1), (q, k, v)):
+                dst[live] = src[indices]
         raw_f[live], raw_b[live] = f[indices], b[indices]
         for graph in graphs:
             graph.replay()
@@ -93,6 +121,8 @@ def run(heads, prefix, steps, rolling, frozen_module):
         assert torch.equal(outputs[1][live].view(torch.uint8), trainer[indices].view(torch.uint8)), step
         assert not torch.count_nonzero(outputs[1][masked].view(torch.uint8)).item(), step
         assert torch.equal(pools[0].data, pools[1].data), step
+        if with_convolution:
+            assert torch.equal(storage[0].view(torch.uint8), storage[1].view(torch.uint8)), step
         if paused:
             assert torch.equal(before, pools[1].data[paused_slots]), step
     assert torch.equal(pools[1].data[0], frozen[0])
@@ -103,7 +133,8 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--control-tree", required=True, type=Path)
     parser.add_argument("--case", choices=CASES, required=True)
+    parser.add_argument("--convolution", action="store_true")
     args = parser.parse_args()
     module, frozen_id = frozen_kda_extension(args.control_tree)
-    run(*CASES[args.case], module)
+    run(*CASES[args.case], module, args.convolution)
     print("PASS", args.case, "frozen", frozen_id, flush=True)

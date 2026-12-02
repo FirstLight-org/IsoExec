@@ -1,5 +1,6 @@
 """Run two independently compiled KDA source trees and stock vLLM on the same layer-0 decode."""
 import argparse
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -40,6 +41,16 @@ def frozen_kda_extension(tree):
     return mod, dict(revision=revision, source_sha256=digest)
 
 
+def frozen_decode_dispatch(tree):
+    """Reconstruct the pinned Python dispatch so both sides capture their actual launch topology."""
+    path = "isoexec/ops/kda/glm_sm100/engine.py"
+    src = subprocess.check_output(["git", "-C", str(tree), "show", f"HEAD:{path}"], text=True)
+    node = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "_decode_fused")
+    env = dict(vars(engine))
+    exec(compile(ast.Module(body=[node], type_ignores=[]), path, "exec"), env)
+    return env["_decode_fused"], hashlib.sha256(ast.get_source_segment(src, node).encode()).hexdigest()
+
+
 @torch.inference_mode()
 def main():
     from vllm.forward_context import override_forward_context
@@ -54,6 +65,7 @@ def main():
     parser.add_argument("--decode-history-range", type=int, nargs=2, default=(1, 191))
     parser.add_argument("--fixed-history", action="store_true", help="restore provider caches and sweep four L2 capacities before each single replay")
     parser.add_argument("--profile", action="store_true", help="collect separate matched CUPTI timings")
+    parser.add_argument("--frozen-decode-dispatch", action="store_true")
     a = parser.parse_args()
     lo, hi = a.decode_history_range
     if not 1 <= lo <= hi or min(a.batch, a.rounds) < 1:
@@ -66,6 +78,9 @@ def main():
     native, gemm = native_layer(model, a.batch, sum(lengths))
     shard = model._shard(False)
     frozen_mod, frozen_id = frozen_kda_extension(a.control_tree)
+    old_dispatch = engine._decode_fused
+    if a.frozen_decode_dispatch:
+        old_dispatch, frozen_id["decode_dispatch_sha256"] = frozen_decode_dispatch(a.control_tree)
     control, candidate = (model.allocate(a.batch + 1) for _ in range(2))
 
     def calls(lens, prefill):
@@ -75,7 +90,7 @@ def main():
         context = SimpleNamespace(attn_metadata={native.prefix: m})
 
         def frozen():
-            with patch.object(ops, "extension", return_value=frozen_mod):
+            with patch.object(ops, "extension", return_value=frozen_mod), patch.object(engine, "_decode_fused", old_dispatch):
                 return engine.forward(shard, x, batch, control)
 
         def stock():
