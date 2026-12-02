@@ -216,17 +216,57 @@ def test_sum_main_grads_is_the_rank_ordered_fp32_sum(tmp_path, world):
     mp.spawn(_sum_rank, args=(world, f"file://{tmp_path / 'sum'}"), nprocs=world)
 
 
-def test_disabled_or_without_main_grad_nothing_is_deferred(monkeypatch):
-    p = torch.nn.Parameter(torch.zeros(4))
-    q = torch.nn.Parameter(torch.zeros(4))
-    q.main_grad = torch.zeros(4)
-    ep_step_sum.register([p, q], object())
+def _holder(*params):
     holder = torch.nn.Module()
-    holder.params = torch.nn.ParameterList([p, q])
+    holder.params = torch.nn.ParameterList(params)
+    return holder
+
+
+def test_the_mode_is_resolved_all_or_nothing_and_named(monkeypatch):
+    for name in (ep_step_sum.ENV, ep_step_sum.REQUIRE_ENV, ep_step_sum.RECEIPTS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    p, q = torch.nn.Parameter(torch.zeros(4)), torch.nn.Parameter(torch.zeros(4))
+    q.main_grad = torch.zeros(4)
+    assert ep_step_sum.plan([_holder(p, q)]).mode == ep_step_sum.NONE           # nothing registered
+    group = object()
+    ep_step_sum.register([p, q], group)
+    # one parameter without an FP32 main_grad (grad_reduce_in_fp32=False): nothing is deferred
+    lacking = ep_step_sum.plan([_holder(p, q)])
+    assert lacking.mode == ep_step_sum.PER_MICROBATCH and "FP32 main_grad" in lacking.reason
+    assert lacking.sites == [] and not ep_step_sum.deferred(q)
+    p.main_grad = torch.zeros(4, dtype=torch.bfloat16)
+    assert ep_step_sum.plan([_holder(p, q)]).mode == ep_step_sum.PER_MICROBATCH
+    p.main_grad = torch.zeros(4)
+    overlap = ep_step_sum.plan([_holder(p, q)], overlap_grad_reduce=True)
+    assert overlap.mode == ep_step_sum.PER_MICROBATCH and "overlap_grad_reduce" in overlap.reason
     monkeypatch.setenv(ep_step_sum.ENV, "0")
-    assert ep_step_sum.defer([holder]) == [] and not ep_step_sum.deferred(q)
+    knob = ep_step_sum.plan([_holder(p, q)])
+    assert knob.mode == ep_step_sum.PER_MICROBATCH and "debug" in knob.reason and knob.record()[ep_step_sum.ENV] == "0"
     monkeypatch.delenv(ep_step_sum.ENV)
-    sites = ep_step_sum.defer([holder])
-    assert [ps for _, ps in sites] == [[q]] and not ep_step_sum.deferred(p) and ep_step_sum.deferred(q)
+    resolved = ep_step_sum.plan([_holder(p, q)])
+    assert resolved.mode == ep_step_sum.PER_STEP and [ps for _, ps in resolved.sites] == [[p, q]]
+    assert ep_step_sum.deferred(p) and ep_step_sum.deferred(q) and (resolved.parameters, resolved.elements) == (2, 8)
     finalize = ep_step_sum.finalizer(lambda model, num_tokens=None: ("done", num_tokens), [])
     assert finalize([], 3) == ("done", 3)
+
+
+def test_the_mode_is_logged_receipted_and_required(monkeypatch, tmp_path):
+    for name in (ep_step_sum.ENV, ep_step_sum.REQUIRE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(ep_step_sum.RECEIPTS_ENV, str(tmp_path / "receipts"))
+    per_microbatch = ep_step_sum.Plan(ep_step_sum.PER_MICROBATCH, "overlap_grad_reduce=True", [], 4, 26345472)
+    lines = []
+    record = ep_step_sum.report(per_microbatch, log=lines.append)
+    assert lines and "mode=per_microbatch (overlap_grad_reduce=True)" in lines[0]
+    import json
+
+    stored = json.loads((tmp_path / "receipts" / "trainer-ep-grad-sum-rank00000.json").read_text())
+    assert stored == record and stored["ep_grad_sum"] == "per_microbatch" and stored["elements"] == 26345472
+    ep_step_sum.require(per_microbatch)                                       # nothing required: any mode
+    monkeypatch.setenv(ep_step_sum.REQUIRE_ENV, "per_step")
+    with pytest.raises(RuntimeError, match="ISOEXEC_EP_GRAD_SUM_REFUSED.*per_microbatch"):
+        ep_step_sum.require(per_microbatch)
+    ep_step_sum.require(ep_step_sum.Plan(ep_step_sum.PER_STEP, "ok"))
+    monkeypatch.setenv(ep_step_sum.REQUIRE_ENV, "sometimes")
+    with pytest.raises(ValueError, match="ISOEXEC_EP_GRAD_SUM_REQUIRE"):
+        ep_step_sum.require(per_microbatch)

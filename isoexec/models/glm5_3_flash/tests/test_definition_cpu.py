@@ -564,12 +564,31 @@ def test_an_ep_rank_holds_the_experts_of_the_kernel_lanes_map(ep, counts):
                           *(f"mlp.shared_experts.{p}.{t}" for p in runtime.MLP_PROJ
                             for t in ("weight", *weight.OPERAND_SUFFIXES))}
         assert all(getattr(p, "allreduce", True) is False for n, p in layer.named_parameters() if n in marked)
+        # ... in every backward (ep_moe_train): none is deferred to the finalizer's per-step EP sum
+        from isoexec.ops.collectives import ep_step_sum
+        assert not any(getattr(p, ep_step_sum.GROUP_ATTR, None) is not None for p in layer.parameters())
         seen += held
     if ep <= 5:
         assert seen == list(range(288))
     # a dense layer holds no expert: nothing to narrow
     dense = SOURCE.build_meta(raw("slice_l4_config.json")).layers[0]
     assert dense.narrow_held(_placement(ep=ep, ep_rank=0), site="layers.0") == 0
+
+
+def test_a_bf16_checkpoint_defers_its_replicated_gradients_to_the_per_step_ep_sum():
+    """Under a BF16 checkpoint the trainer's MoE is ``bf16_training`` (its backward honours the deferral): the
+    router and the shared expert are registered for ``ep_step_sum`` over the layer's EP group."""
+    from isoexec.ops.collectives import ep_step_sum
+    config = raw("slice_l4_config.json")
+    config.pop("quantization_config")
+    model = SOURCE.build_meta(config)
+    layer = model.layers[3]
+    layer.deployment = _dep(engine=(1, 1), trainer=(1, 4, 4), gpus=4, projection="bf16_master")
+    placement = _placement(ep=4, ep_rank=1, dp=4)
+    layer.apply_placement(placement, site="layers.3")
+    marked = {n for n, p in layer.named_parameters() if getattr(p, "ep_replicated", False)}
+    registered = {n for n, p in layer.named_parameters() if getattr(p, ep_step_sum.GROUP_ATTR, None) is placement.ep.group}
+    assert marked and registered == marked and "mlp.gate.weight" in registered
 
 
 def test_home_rows_of_the_ep_exchange():

@@ -986,6 +986,13 @@ class Fp8CheckpointProjections:
             home, finish = parallel.engine_home(x, tp)
             return finish((self._ep_decode if decode else self._ep_forward)(home, w, packed, plan, ep))
         _require_masters(tensors, "a forward with autograd (ep_moe_train needs the expert masters)")
+        from isoexec.ops.collectives import ep_step_sum
+
+        deferred = [t.name for t in (w.experts[-1].gate, w.experts[-1].up, w.experts[-1].down)
+                    if ep_step_sum.deferred(t.master)] + (["router"] if ep_step_sum.deferred(w.router) else [])
+        if deferred:     # ep_moe_train sums them in its backward: the finalizer's sum would add them twice
+            raise RuntimeError(f"ep_moe_train sums the replicated gradients itself, but {deferred} are deferred to "
+                               "the per-step EP sum (ep_step_sum.register is for bf16_training only)")
         gate_up, down = _ExpertMasters.apply(*(p.master for p in tensors))
         if x.requires_grad:
             x = _Release.apply(x, packed)       # after this layer's backward: its dequantized operands are dropped

@@ -156,12 +156,12 @@ def wrap_ddp_and_optimizer(
     # finalization; with overlapped DP reduction (buckets reduced during backward) they keep per-microbatch sums.
     from isoexec.ops.collectives import ep_step_sum
 
-    sites = [] if ddp_config.overlap_grad_reduce else ep_step_sum.defer([model])
-    if sites:
-        print(f"[ISOEXEC-EP-SUM] {sum(len(p) for _, p in sites)} EP-replicated parameters "
-              f"({sum(q.numel() for _, p in sites for q in p)} elements) summed once per step", flush=True)
+    # The resolved mode is logged and receipted on every build, and a launcher may require one (refused by name).
+    ep_sums = ep_step_sum.plan([model], overlap_grad_reduce=ddp_config.overlap_grad_reduce)
+    ep_step_sum.report(ep_sums, log=lambda line: print(line, flush=True))
+    ep_step_sum.require(ep_sums)
     config.finalize_model_grads_func = load_timers.first_call(
-        ep_step_sum.finalizer(partial(finalize_model_grads, pg_collection=groups), sites),
+        ep_step_sum.finalizer(partial(finalize_model_grads, pg_collection=groups), ep_sums.sites),
         "trainer.first_backward", emit_side="trainer")
     lap("trainer.ddp_optimizer")
     return ddp, optimizer
