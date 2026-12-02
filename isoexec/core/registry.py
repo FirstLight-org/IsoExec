@@ -44,6 +44,8 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/attention/rope_sm90_100/tests/test_battery_gpu.py",
         "isoexec/ops/attention/rope_sm100_90/tests/test_h100_twin_gpu.py",
     ),
+    "residual.hetero_add_eager_v1": ("isoexec/ops/residual/hetero_add/tests/test_battery_gpu.py",),
+    "embed.hetero_lookup_eager_v1": ("isoexec/ops/embed/hetero_lookup/tests/test_battery_gpu.py",),
     "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
     "attention.gqa_sm90_segsplit_v1": (
         "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",

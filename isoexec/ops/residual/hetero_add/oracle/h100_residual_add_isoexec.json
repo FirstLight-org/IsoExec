@@ -1,0 +1,37 @@
+{
+ "env": {
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "sm": "90",
+  "toolkit": "13.0",
+  "torch": "2.14.0+cu130"
+ },
+ "recipe": {
+  "digest": "3b156b8425a522bac82c794e",
+  "recipe": "hetero_residual_add_eager_v1",
+  "version": 1
+ },
+ "records": {
+  "add|N=5120|M=1": {
+   "in": "5b34a851970efe16b9b31ac7314569f642bb16dc7c9225c6f2ff0a6d6284babd",
+   "out": "001e8b6678e52d443b1eb684fc3466a14d55ef87f59a07bfe0533e64028331ef"
+  },
+  "add|N=5120|M=2048": {
+   "in": "73f8bd90c889c39273eca15a5b011e72978bba641e32046b50ef41cb9c0dde8c",
+   "out": "7fa11e2cb731f6a3902a6d404d9f2d0c7dbe1714aa6b72028282b9d5985d2d6c"
+  },
+  "add|N=5120|M=256": {
+   "in": "2c7a59cb8e7e81efdaebbb7d796a40a08c598e0eaa4074a05c71dcb5a09f18a2",
+   "out": "9aa30b9e6bb72bfab8baed7f77ab81ec8d4c89fc1b6c4401fb3b66eb9bff5265"
+  },
+  "add|N=5120|M=64": {
+   "in": "6c18608b9c53d15b63de6575e93902e64f4c89fa4a9509313126ca93d765aee8",
+   "out": "8ce81bea384b47e2a0ec1d9e7ae68d04752f71f8e60b28042f6a3a47492e6e07"
+  },
+  "add|all-bf16-x-64": {
+   "in": "6a471dba90d984069da6cfdac62a42f126f78bcd467c15fdd4397f55677461ce",
+   "out": "b7f24372841a8da74589ebf4e32c9a6632343ca02d124a262b2947f53ccfcbea"
+  }
+ },
+ "suite": "isoexec_hetero_residual_add_scenarios",
+ "written_by": "residual.add under ISOEXEC_OP_CLASS=sm90_100 (isoexec.ops.residual.hetero_add.battery.write_bundle)"
+}

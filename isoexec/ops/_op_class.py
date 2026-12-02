@@ -38,6 +38,9 @@ RECIPES: dict[str, str] = {
     "attention.gate": "isoexec.ops.attention.hetero_recipe_gate",
     "rope.apply": "isoexec.ops.attention.hetero_recipe_rope",
     "norms.qk": "isoexec.ops.attention.hetero_recipe_rope",
+    # Order-free eager bindings shared by both arch families (statement + battery, no kernel of the class).
+    "residual.add": "isoexec.ops.residual.hetero_recipe",
+    "embed.lookup": "isoexec.ops.embed.hetero_recipe",
 }
 
 #: ``ops/_dispatch`` seam -> {class: kernel package under ``isoexec.ops``}.
