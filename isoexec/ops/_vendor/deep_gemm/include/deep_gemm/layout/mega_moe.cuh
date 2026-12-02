@@ -119,7 +119,7 @@ struct alignas(128) MegaMoESignals {
     alignas(128) uint64_t isoexec_producers_done;
     alignas(128) uint64_t isoexec_combiners_done;
     alignas(128) uint64_t isoexec_peer_done[kNumMaxRanks];
-    alignas(128) uint32_t isoexec_expert_fill[kNumMaxExpertsPerRank];
+    alignas(128) uint32_t isoexec_expert_fill[2 * kNumMaxExpertsPerRank];
     //  - the second (odd launch) set of the scheduler's task counters; the ring signals, shared-L2 counts and expert
     //    allocators of odd launches live at `kIsoexecParity*Stride` in their arrays. A launch uses the set of its
     //    tag's parity and, at its start, clears the other set (last used by the previous launch, which completed).
@@ -127,7 +127,7 @@ struct alignas(128) MegaMoESignals {
 };
 static constexpr uint32_t kIsoexecParityRingStride = 1u << 18;      // < the trace region at 1 << 19
 static constexpr uint32_t kIsoexecParitySharedStride = 1u << 14;
-static constexpr uint32_t kIsoexecParityExpertStride = 256;
+static constexpr uint32_t kIsoexecParityExpertStride = MegaMoESignals::kNumMaxExpertsPerRank;
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Invalid control signal layout");
 
 struct Workspace {

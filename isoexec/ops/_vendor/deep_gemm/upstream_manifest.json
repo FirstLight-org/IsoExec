@@ -560,7 +560,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/layout/mega_moe.cuh",
    "upstream_sha256": "53008d96b7eeaeec35af54e1400a9a3149625bc39b385611fe544b08c5084b50",
-   "sha256": "164ad44704d2eaee113f7906034ab9e2eafd6dda6290e00112c620a3a8d478eb",
+   "sha256": "ba3a9069e36c8970785b26e1defce128553185cd7bea991d25993d872e7821ea",
    "modified": true,
    "modifications": [
     "IsoExec canonical specialization: per-launch combine-readiness tag from a workspace epoch (MegaMoESignals::isoexec_launch_epoch) instead of %gridid, which repeats across CUDA-graph replays; upstream path unchanged",

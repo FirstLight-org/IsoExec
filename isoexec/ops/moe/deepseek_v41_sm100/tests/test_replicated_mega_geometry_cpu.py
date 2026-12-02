@@ -26,7 +26,7 @@ LOCALITY_DOMAINS = 2                  # kNumDeviceLocalityDomains
 LCM_BLOCK_M = 1920                    # kLCMCandidateBlockM: SymmBuffer aligns rows per rank to it
 PARITY_RING_STRIDE = 1 << 18          # kIsoexecParityRingStride
 PARITY_SHARED_STRIDE = 1 << 14        # kIsoexecParitySharedStride
-PARITY_EXPERT_STRIDE = 256            # kIsoexecParityExpertStride
+PARITY_EXPERT_STRIDE = 512            # kIsoexecParityExpertStride (kNumMaxExpertsPerRank)
 TRACE_OFFSET = 1 << 19                # ISOEXEC_MEGA_TRACE region in l1_full_count
 MAX_RANKS = 72                        # layout::kNumMaxRanks
 
