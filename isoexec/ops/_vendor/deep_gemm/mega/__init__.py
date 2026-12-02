@@ -139,7 +139,7 @@ def bf16_mega_moe_replicated(y: torch.Tensor, x: torch.Tensor, topk_idx: torch.T
                              l1_weights: torch.Tensor, l2_weights: torch.Tensor, sym_buffer: SymmBuffer,
                              shared_l1_weights: torch.Tensor, shared_l2_weights: torch.Tensor,
                              activation_clamp: Optional[float] = None, gate_segments: int = 1, broadcast: bool = True,
-                             shared_early_rows: int = 0, dense: bool = False):
+                             shared_early_rows: int = 0):
     """IsoExec replicated-input canonical BF16 MegaMoE (colocated TP = EP; post-down schedule).
 
     Every rank passes ALL rows ``x [M, H]`` and the router's output for them (``topk_idx`` int32 /
@@ -147,8 +147,7 @@ def bf16_mega_moe_replicated(y: torch.Tensor, x: torch.Tensor, topk_idx: torch.T
     Writes the replicated ``y [M, H]``: each home rank combines its rows (ascending global expert id, shared expert
     last, from BF16 roots) and pushes them to every peer; at decode sizes (``broadcast``, at most 128 rows) every
     expert output goes to every rank and every rank folds every row. Calls of at most ``shared_early_rows`` rows run
-    the shared expert's down projection before the routed tasks. ``dense``: calls whose rows fit one m-block run every
-    active expert over all rows read straight from ``x`` (no pool copy), writing its routed rows only. Same bits as ``bf16_mega_moe`` with
+    the shared expert's down projection before the routed tasks. Same bits as ``bf16_mega_moe`` with
     ``weight_after_down`` either way.
     """
     if not sym_buffer.replicated:
@@ -158,4 +157,4 @@ def bf16_mega_moe_replicated(y: torch.Tensor, x: torch.Tensor, topk_idx: torch.T
         l1_weights, l2_weights, shared_l1_weights, shared_l2_weights,
         sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
-        activation_clamp, gate_segments, broadcast, shared_early_rows, dense)
+        activation_clamp, gate_segments, broadcast, shared_early_rows)

@@ -65,9 +65,6 @@ REPLICATED_BROADCAST_ROWS = min(128, int(os.environ.get("ISOEXEC_MEGA_BROADCAST"
 #: Calls of at most this many rows run the shared expert's down projection (its column slice; it waits for every
 #: rank's h slice) before the routed tasks, inside the router's window, instead of at the tail. Placement only.
 REPLICATED_SHARED_EARLY_ROWS = int(os.environ.get("ISOEXEC_MEGA_SHARED_EARLY", "32"))
-#: Calls whose rows fit one m-block of the kernel run every expert that has a row over all rows, read straight from the
-#: input (no pool copy; each expert writes its routed rows only). Placement only: same bits.
-REPLICATED_DENSE = os.environ.get("ISOEXEC_MEGA_DENSE", "0") != "0"
 
 
 class ExpertSchedule(NamedTuple):
@@ -406,7 +403,7 @@ def _call_replicated(ws: Workspace, y, x, ids, weights, ops_w, limit, schedule):
         dg.bf16_mega_moe_replicated(y, x, ids, weights, lo, hi, l1, l2, ws.buffer, sl1, sl2,
                                     activation_clamp=float(limit), gate_segments=schedule.gate_segments,
                                     broadcast=x.shape[0] <= REPLICATED_BROADCAST_ROWS,
-                                    shared_early_rows=REPLICATED_SHARED_EARLY_ROWS, dense=REPLICATED_DENSE)
+                                    shared_early_rows=REPLICATED_SHARED_EARLY_ROWS)
     finally:
         dg.set_pdl(prev)
     ws.compiled.add(key)
