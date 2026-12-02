@@ -196,6 +196,8 @@ export RAY_ADDRESS="$HEAD_IP:6379"
 bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --wandb
 ```
 
+The same command runs from the SkyRL root as `bash run_gsm8k_glm53_flash_bf16_isoexec_4x8.sh`, and step 10's as `bash run_gsm8k_glm53_flash_bf16_native_4x8.sh`. Both wrappers exec this launcher from the IsoExec checkout beside SkyRL (`ISOEXEC_REPO` overrides it).
+
 Before anything starts on a GPU, the launcher records the arm's inputs and checks the cluster with one Ray task per node. It requires the pinned commits with clean trees, the checkpoint against its manifest, four Ray nodes with eight idle B200 GPUs each, no GPU with a thermal, power-brake or hardware clock slowdown or an uncorrected ECC error, and one Python, package set, driver and nvcc on every node. It also requires enough free optimizer storage, a run directory that every node writes and node 0 reads, the same GSM8K bytes and checkpoint shards everywhere, an unlimited locked-memory limit where InfiniBand is present, and a reachable W&B. In the IsoExec arm the Ray daemons may repeat the launcher's IsoExec settings but not add or change one, and the store must pass the extension verification and the kernel listing of step 8. A failed check prints its reasons, moves `$RUN_ROOT/isoexec` aside to `isoexec.rejected-<time>` and exits with 1, so the same command runs again once the cause is fixed. The run itself takes the GPUs only after these checks, returns SkyRL's exit code and writes it to `rc.txt`.
 
 ### 10. Run the native arm

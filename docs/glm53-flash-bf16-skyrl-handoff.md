@@ -92,7 +92,7 @@ nodes = [n["Resources"]["GPU"] for n in ray.nodes() if n["Alive"] and n["Resourc
 available = ray.available_resources().get("GPU", 0)
 assert sorted(nodes) == [8]*4 and available == 32, (nodes, available)
 PY
-launch="$SKYRL/examples/train/glm5_3_flash"
+launch="$SKYRL"   # the launchers sit at the SkyRL root
 native="$launch/run_gsm8k_glm53_flash_bf16_native_4x8.sh"
 iso="$launch/run_gsm8k_glm53_flash_bf16_isoexec_4x8.sh"
 bash "$native" --validate-only
