@@ -312,20 +312,38 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
             // a decode block (at most one token per logical CTA) ranks its token on several warps of the CTA instead
             // (the same ids and weights: `select_token_split`), for the selections that have no group limit, shared
             // slots or token mask
-            constexpr uint32_t kSplitWarps = kNumTopk * 4 <= 32 and kNumGateWarps >= 4 and kNumRoutedExperts % (32 * 4) == 0 ? 4u :
-                                             (kNumTopk * 2 <= 32 and kNumGateWarps >= 2 and kNumRoutedExperts % (32 * 2) == 0 ? 2u : 1u);
-            const bool split_select = kSplitWarps > 1 and token_end_idx - token_base_idx <= kNumLogicalCtas and
-                                      select_args.topk_group >= select_args.n_group and select_args.S == 0 and select_args.mask == nullptr;
-            if (split_select) {
-                if constexpr (kSplitWarps > 1) {
-                    __shared__ uint32_t split_keys[32], split_ids[32];
-                    __shared__ float split_scores[32];
-                    const uint32_t token_idx = token_base_idx + logical_cta_rank;
-                    if (token_idx < token_end_idx and gate_warp_idx < kSplitWarps) {
-                        epilogue::mega_gate::select_token_split<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk), kSplitWarps,
-                                                                kNumRoutedExperts, kNumSplitK, kNumRoutedExperts>(
-                            workspace.get_score_ptr(token_idx), static_cast<int64_t>(token_idx), select_args, gate_warp_idx,
-                            split_keys, split_ids, split_scores, 1);
+            // (one token per logical CTA: four warps a token; two: two warps a token)
+            constexpr bool kCanSplit4 = kNumTopk * 4 <= 32 and kNumGateWarps >= 4 and kNumRoutedExperts % (32 * 4) == 0;
+            constexpr bool kCanSplit2 = kNumTopk * 2 <= 32 and kNumGateWarps >= 4 and kNumRoutedExperts % (32 * 2) == 0;
+            const uint32_t num_block_tokens = token_end_idx - token_base_idx;
+            const bool split_args = select_args.topk_group >= select_args.n_group and select_args.S == 0 and select_args.mask == nullptr;
+            const bool split4 = kCanSplit4 and split_args and num_block_tokens <= kNumLogicalCtas;
+            const bool split2 = kCanSplit2 and split_args and not split4 and num_block_tokens <= 2 * kNumLogicalCtas;
+            if (split4 or split2) {
+                __shared__ uint32_t split_keys[2][32], split_ids[2][32];
+                __shared__ float split_scores[2][32];
+                if constexpr (kCanSplit4) {
+                    if (split4) {
+                        const uint32_t token_idx = token_base_idx + logical_cta_rank;
+                        if (token_idx < token_end_idx and gate_warp_idx < 4) {
+                            epilogue::mega_gate::select_token_split<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk), 4,
+                                                                    kNumRoutedExperts, kNumSplitK, kNumRoutedExperts>(
+                                workspace.get_score_ptr(token_idx), static_cast<int64_t>(token_idx), select_args, gate_warp_idx,
+                                split_keys[0], split_ids[0], split_scores[0], 1);
+                        }
+                    }
+                }
+                if constexpr (kCanSplit2) {
+                    if (split2) {
+                        // warps 0-1 rank the CTA's first token, warps 2-3 its second
+                        const uint32_t group = gate_warp_idx / 2;
+                        const uint32_t token_idx = token_base_idx + logical_cta_rank + group * kNumLogicalCtas;
+                        if (token_idx < token_end_idx and gate_warp_idx < 4) {
+                            epilogue::mega_gate::select_token_split<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk), 2,
+                                                                    kNumRoutedExperts, kNumSplitK, kNumRoutedExperts>(
+                                workspace.get_score_ptr(token_idx), static_cast<int64_t>(token_idx), select_args, gate_warp_idx % 2,
+                                split_keys[group], split_ids[group], split_scores[group], 1 + group);
+                        }
                     }
                 }
             } else {
