@@ -13,8 +13,11 @@ def allocate_tensors(module: nn.Module, *, device: torch.device,
     """Allocate registered parameters and buffers using their current shapes.
 
     Registered names sharing one tensor still share one physical tensor. Dtype,
-    trainability, buffer values, and per-name persistence are preserved. Note
-    that this function does not constrain later registry changes.
+    trainability, the Parameter's Python attributes, buffer values, and per-name
+    persistence are preserved. A binding marks Parameters before allocation (for
+    example Megatron's ``allreduce`` / ``shared``, ``ep_replicated``, the per-step
+    EP gradient-sum group), and the allocated Parameter carries those marks.
+    Note that this function does not constrain later registry changes.
 
     Megatron's ``to_empty_if_meta_device`` delegates to ``Module._apply``. This
     materializes a tied embedding/head separately across submodules. See:
@@ -44,7 +47,8 @@ def allocate_tensors(module: nn.Module, *, device: torch.device,
         for parameter, view in zip(bank, flat.split(sizes), strict=True):
             if parameter in allocated:
                 raise ValueError("A parameter cannot occupy two bank slices")
-            allocated[parameter] = nn.Parameter(view.view_as(parameter), requires_grad=parameter.requires_grad)
+            allocated[parameter] = _carry(parameter, nn.Parameter(view.view_as(parameter),
+                                                                  requires_grad=parameter.requires_grad))
     for child in module.modules():
         for name, meta_param in child._parameters.items():
             if meta_param is None:
@@ -53,7 +57,8 @@ def allocate_tensors(module: nn.Module, *, device: torch.device,
             # only embedding/head tie now.
             tensor = allocated.get(meta_param)
             if tensor is None:
-                tensor = nn.Parameter(torch.empty_like(meta_param, device=device), requires_grad=meta_param.requires_grad)
+                tensor = _carry(meta_param, nn.Parameter(torch.empty_like(meta_param, device=device),
+                                                         requires_grad=meta_param.requires_grad))
                 allocated[meta_param] = tensor
             child._parameters[name] = tensor
 
@@ -67,6 +72,12 @@ def allocate_tensors(module: nn.Module, *, device: torch.device,
                 tensor = torch.empty_like(buffer, device=device) if buffer.is_meta else buffer.to(device=device)
                 allocated[buffer] = tensor
             child._buffers[name] = tensor
+
+
+def _carry(meta: nn.Parameter, allocated: nn.Parameter) -> nn.Parameter:
+    """``allocated`` with ``meta``'s Python attributes (its ``__dict__``; autograd hooks are not attributes)."""
+    allocated.__dict__.update(meta.__dict__)
+    return allocated
 
 
 def take_host_resident_buffers(module: nn.Module) -> list[tuple[nn.Module, str, torch.Tensor]]:
