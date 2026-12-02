@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Local rehearsal of run_glm53_flash_4x8.sh on ONE host with four B200s and the official BF16 four-layer slice
-# (layers 0-2 KDA + dense MLP, layer 3 sparse attention + 288-expert MoE), generated from run_glm53_flash_4x8.sh by
-# exact substitutions: the same environment, recipes (--bf16 / --bf16-smoke), SkyRL overrides,
-# prebuilt-store checks and storage release. Differences: deploy/slice_1x4_gsm8k_bf16.json (one TP4/EP4 engine;
-# trainer TP2/DP2/EP4/ETP1), --gpus 4, and the host records: the slice has no FP8 release and is not the full
-# 45-layer model, and its host is shared, so a local manifest replaces `glm53_flash_run_record.py inputs` and the
-# dedicated-node `cluster` check is skipped.
+# (layers 0-2 KDA + dense MLP, layer 3 sparse attention + 288-expert MoE). Generated from run_glm53_flash_4x8.sh by
+# make_glm53_flash_slice_launcher.py (exact substitutions; rerun it after any change to the 4x8 launcher): the same
+# environment, recipes (--bf16 / --bf16-smoke), SkyRL overrides, prebuilt-store checks and storage release.
+# Differences: deploy/slice_1x4_gsm8k_bf16.json (one TP4/EP4 engine; trainer TP2/DP2/EP4/ETP1), --gpus 4, and the
+# host records: the slice has no FP8 release and is not the full 45-layer model, so a local manifest replaces
+# `glm53_flash_run_record.py inputs`; the host is shared, so the `cluster` record is written (cluster.json) but its
+# problems do not stop the arm.
 #   bash examples/skyrl/run_glm53_flash_slice_1x4.sh {native|isoexec} {--bf16|--bf16-smoke} [--validate-only]
 set -euo pipefail
 mode=${1:?expected native or isoexec}
@@ -194,7 +195,11 @@ PYCHK
       || { tail -5 "$run/prebuilt-check.txt" >&2; echo "the prebuilt store lacks kernels; run the sweep" >&2; reject; }
     (cd "$ISOEXEC_PREBUILT_DIR" && find . -type f ! -name '*.lock' -printf '%P\t%s\n' | LC_ALL=C sort) > "$run/prebuilt-before.tsv"
   fi
-  # (no `cluster` record: it requires dedicated nodes, every GPU of the host idle; this host is shared)
+  hosts=(--adam-root "$ADAM_ROOT")
+  if ((wandb)); then hosts+=(--wandb); fi
+  "${record[@]}" cluster --run "$run" --arm "$mode" --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" \
+    "${hosts[@]}" --wait-idle 0 \
+    || echo "cluster record: problems of the shared rehearsal host (GPU count, other users' processes); see $run/cluster.json" >&2
 fi
 cmd=("$py" -u "$root/examples/run_glm53_flash_gsm8k.py"
   --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" --gpus 4 "${extra[@]}" "${validate[@]}"
