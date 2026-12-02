@@ -4,10 +4,16 @@ from dataclasses import replace
 
 from torch import nn
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from .engine import KdaStatePool
 from .spec import CHUNK_LENGTH
+
+
+def native_state_shapes(local_heads):
+    conv, records = KdaStatePool.state_shapes(1, local_heads)
+    return (conv if is_conv_state_dim_first() else conv[::-1]), records
 
 
 class ScheduledKdaStateLayer(nn.Module, MambaBase):
@@ -26,7 +32,7 @@ class ScheduledKdaStateLayer(nn.Module, MambaBase):
         return MambaAttentionBackendEnum.GDN_ATTN
 
     def get_state_shape(self):
-        return KdaStatePool.state_shapes(1, self.heads)
+        return native_state_shapes(self.heads)
 
     def get_state_dtype(self):
         return KdaStatePool.state_dtypes()
@@ -42,5 +48,7 @@ class ScheduledKdaStateLayer(nn.Module, MambaBase):
     def bind_kv_cache(self, raw):
         super().bind_kv_cache(raw)
         conv, records = self.kv_cache
+        if not is_conv_state_dim_first():
+            conv = conv.transpose(-1, -2)
         self.pool = KdaStatePool(records.shape[0], self.heads, dtype=conv.dtype, device=records.device,
                                  records=records, conv=conv)

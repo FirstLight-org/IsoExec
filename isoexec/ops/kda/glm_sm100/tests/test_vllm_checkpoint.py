@@ -129,6 +129,25 @@ def test_released_layer_warm_cold_reset_and_refresh():
     inputs = torch.randn(257, geom.hidden, device="cuda", dtype=torch.bfloat16,
                          generator=torch.Generator(device="cuda").manual_seed(378109))
 
+    # Use the worker's actual align state migration as well as its copy-on-write.
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+    worker = object.__new__(MambaHybridModelState)
+    worker.vllm_config, worker.device, worker.max_num_reqs = config, inputs.device, 1
+    worker._align_mode = True
+    worker._mamba_spec = worker._mamba_state_copy_funcs = None
+    worker.model = SimpleNamespace(get_mamba_state_copy_funcs=lambda types: {
+        t: MambaStateCopyFuncCalculator.kda_state_copy_func() for t in types
+    })
+    worker_tables = [torch.zeros((1,32), device=inputs.device, dtype=torch.int32) for _ in range(2)]
+    worker.initialize_kv_cache(manager.kv_cache_config, SimpleNamespace(
+        block_tables=[SimpleNamespace(gpu=t) for t in worker_tables], input_block_tables=worker_tables,
+    ))
+    worker._mamba_state_idx_gpu = torch.zeros(1, device=inputs.device, dtype=torch.int32)
+    worker._mamba_src_col_gpu = torch.full_like(worker._mamba_state_idx_gpu, -1)
+    worker._mamba_src_off_gpu = torch.zeros_like(worker._mamba_state_idx_gpu)
+    worker.num_accepted_tokens_gpu = torch.ones_like(worker._mamba_state_idx_gpu)
+
     def trainer(x):
         cu = torch.tensor([0, len(x)], dtype=torch.int32, device=x.device)
         with torch.enable_grad():
@@ -146,6 +165,13 @@ def test_released_layer_warm_cold_reset_and_refresh():
             manager.block_pool.free_blocks(held)
         table = manager.get_block_ids(r.request_id)[1]
         packet = metadata(config, spec, [table], [start], [len(x)], x.device)
+        worker_tables[1][0, :len(table)] = torch.tensor(table, device=x.device)
+        worker._mamba_state_idx_gpu.fill_((start - 1) // spec.block_size)
+        worker.preprocess_state(
+            SimpleNamespace(num_reqs=1, idx_mapping=torch.zeros(1,device=x.device,dtype=torch.int32),
+                            query_start_loc=packet.non_spec_query_start_loc),
+            tuple(worker_tables), manager.kv_cache_config, torch.tensor([start],device=x.device,dtype=torch.int32),
+        )
         with torch.no_grad():
             y = engine.forward(kda._shard(False), x, engine.batch_from_vllm(packet), pool)
         return y, packet
