@@ -1357,6 +1357,37 @@ sm100_bf16_mega_moe_impl(void* y,
         if constexpr (not kReplicated)
             ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
+        // Replicated decode: while the router still runs (programmatic launch), the last epilogue warp of every SM reads
+        // one word of each page this launch's head and tail will touch first (the routes, the input and output rows,
+        // the pools, the broadcast buffers and counters of every rank), so their address translations are in place
+        // before they are on the critical path. The values are discarded (a read of a page another kernel is still
+        // writing returns some value, never a fault).
+        if constexpr (kReplicated) {
+            if (replicated.num_rows <= layout::kIsoexecBroadcastRows and epilogue_warp_idx == kNumEpilogueWarps - 1) {
+                const void* page = nullptr;
+                if (lane_idx == 0) page = replicated.topk_idx;
+                if (lane_idx == 1) page = replicated.topk_weights;
+                if (lane_idx == 2) page = replicated.x;
+                if (lane_idx == 3) page = y;
+                if (lane_idx == 4) page = buffer.l1_token_buffer.get_base_ptr();
+                if (lane_idx == 5) page = buffer.l2_token_buffer.get_base_ptr();
+                if (lane_idx == 6) page = workspace.get_isoexec_producers_done_ptr();
+                DG_STATIC_ASSERT(kNumRanks <= 8, "Warm-up lanes");
+                if (lane_idx >= 8 and lane_idx < 8 + kNumRanks)
+                    page = sym_buffer.map(buffer.isoexec_bcast_buffer.get_base_ptr(), lane_idx - 8);
+                if (lane_idx >= 16 and lane_idx < 16 + kNumRanks)
+                    page = sym_buffer.map(workspace.get_isoexec_producers_done_ptr(), lane_idx - 16);
+                if (lane_idx >= 24 and lane_idx < 24 + kNumRanks)
+                    page = sym_buffer.map(buffer.shared_l2_token_buffer.get_base_ptr(), lane_idx - 24);
+                uint32_t sink = 0;
+                if (page != nullptr)
+                    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(sink) : "l"(page) : "memory");
+                // (wait here, idle, rather than wherever the register is reused)
+                asm volatile("" :: "r"(sink));
+                __syncwarp();
+            }
+        }
+
         // Replicated mode: this rank writes into a peer's buffers in launch t only after every peer published that it
         // finished launch t - 1 (so no rank is ever more than one launch ahead in a peer's buffers)
         bool peers_ready = not kReplicated;
