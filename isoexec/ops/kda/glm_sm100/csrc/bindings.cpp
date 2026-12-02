@@ -7,6 +7,7 @@
 #include <torch/extension.h>
 
 #include "params.cuh"
+#include "decode_params.cuh"
 
 namespace kda_sm100 {
 
@@ -26,31 +27,7 @@ struct DecodeParams {
   float *GL;
 };
 void decode_launch(const DecodeParams &p, cudaStream_t stream);
-struct DecRecParams {
-  const uint16_t *q, *k, *v;
-  const void *g, *beta;
-  int g_bf16, beta_bf16;
-  int N, H;
-  RecRef rec;
-  const int *slots;
-  uint16_t *o;
-  uint16_t *wW, *wQG, *wU, *wMQ;
-  int *wpos;
-  int null_slot;
-  // Fused-input form (0 / nullptr = the plain form above). qkv_ld: elements between consecutive tokens of
-  // q, k, v (their head rows stay 128-contiguous), e.g. the columns of one wider projection output.
-  // gate_f: when set, p.g is the raw bf16 forget projection f [N][g_ld] and the row kernel evaluates
-  // the gate stage itself (layer.cu gate_fwd: lb (*) sigmoid(e(A_log_h) (*) (bf(f) (+) dt_bias_c))).
-  // beta_raw: when set, p.beta is the raw bf16 beta projection b [N][beta_ld] and the row kernel applies
-  // layer.cu beta_fwd's rn(sigmoid(bf(b))). Same operations in the same order: the same bits.
-  int64_t qkv_ld;
-  int gate_f;
-  int64_t g_ld;
-  const float *dt_bias, *A_log;
-  float lb;
-  int beta_raw;
-  int64_t beta_ld;
-};
+
 void decode_rec_launch(const DecRecParams &p, cudaStream_t stream);
 void record_state_launch(const RecRef &rr, const int *slots, int N, float *out, cudaStream_t stream);
 void bwd_state_launch(const BwdParams &p, cudaStream_t stream);
@@ -168,7 +145,8 @@ void decode_rec(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, c
 void decode_rec_fused(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &f,
                       const at::Tensor &b, const at::Tensor &dt_bias, const at::Tensor &A_log, double lb,
                       at::Tensor &rec, const at::Tensor &slots, at::Tensor &o, std::vector<at::Tensor> hand,
-                      int64_t null_slot) {
+                      int64_t null_slot, const c10::optional<at::Tensor> &conv_state,
+                      const c10::optional<at::Tensor> &conv_weight) {
   const c10::cuda::CUDAGuard guard(q.device());
   const int64_t N = q.size(0), H = q.size(1);
   for (const at::Tensor *t : {&q, &k, &v})
@@ -213,6 +191,20 @@ void decode_rec_fused(const at::Tensor &q, const at::Tensor &k, const at::Tensor
   p.lb = float(lb);
   p.beta_raw = 1;
   p.beta_ld = b.stride(0);
+  TORCH_CHECK(conv_state.has_value() == conv_weight.has_value(), "supply both convolution operands");
+  if (conv_state) {
+    const auto &st = *conv_state, &w = *conv_weight;
+    TORCH_CHECK(st.device() == q.device() && w.device() == q.device() && st.scalar_type() == at::kBFloat16 &&
+                st.dim() == 3 && st.size(0) == rec.size(0) && st.size(1) == 3 * H * 128 && st.size(2) == 3 &&
+                st.stride(1) == 3 && st.stride(2) == 1 && st.stride(0) >= 9 * H * 128 &&
+                st.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(st.data_ptr()) % 8 == 0 &&
+                w.scalar_type() == at::kFloat && w.dim() == 2 && w.size(0) == 3 * H * 128 &&
+                w.size(1) == 4 && w.is_contiguous() && reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
+                "fused KDA convolution requires BF16 channel-major windows and aligned FP32 four-tap weights");
+    p.conv_state = ptr<uint16_t>(st);
+    p.conv_weight = ptr<const float>(w);
+    p.conv_slot_stride = st.stride(0);
+  }
   decode_rec_launch(p, at::cuda::getCurrentCUDAStream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -447,7 +439,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rec_bytes", &kda_sm100::rec_bytes);
   m.def("chunk_len", &kda_sm100::chunk_len);
   m.def("decode_rec", &kda_sm100::decode_rec);
-  m.def("decode_rec_fused", &kda_sm100::decode_rec_fused);
+  m.def("decode_rec_fused", &kda_sm100::decode_rec_fused,
+        py::arg("q"), py::arg("k"), py::arg("v"), py::arg("f"), py::arg("b"), py::arg("dt_bias"),
+        py::arg("A_log"), py::arg("lower_bound"), py::arg("rec"), py::arg("slots"), py::arg("out"), py::arg("hand"),
+        py::arg("null_slot"), py::arg("conv_state") = py::none(), py::arg("conv_weight") = py::none());
   m.def("record_state", &kda_sm100::record_state);
   m.def("carry_bytes", &kda_sm100::carry_bytes);
   m.def("fwd", &kda_sm100::fwd,

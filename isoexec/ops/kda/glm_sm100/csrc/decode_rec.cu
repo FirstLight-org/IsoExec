@@ -22,39 +22,15 @@
 #include "intra_common.cuh"
 #include "params.cuh"
 #include "record_state.cuh"
+#include "decode_params.cuh"
+#include "../../../gdn/conv_sm100/csrc/common.cuh"
 
 namespace kda_sm100 {
 
 // layer.cu's sigm (gate / beta stages), repeated for the fused-input decode form.
 __device__ __forceinline__ float fused_sigm(float y) { return __fdiv_rn(1.f, fadd(1.f, expf(-y))); }
 
-struct DecRecParams {
-  const uint16_t *q, *k, *v;       // [N][H][128]
-  const void *g, *beta;            // [N][H][128], [N][H]
-  int g_bf16, beta_bf16;
-  int N, H;
-  RecRef rec;
-  const int *slots;                // [N] (negative: NULL lane, output +0, nothing written)
-  uint16_t *o;                     // [N][H][128]
-  // the row kernel's hand-off to the state pass, per (sequence, head): w, qg, u [128] bf16, Mq row [64]
-  // bf16, and pos (-1: NULL lane)
-  uint16_t *wW, *wQG, *wU, *wMQ;
-  int *wpos;
-  int null_slot;                   // a slot id that is also a NULL lane (an engine's null block; -1: none)
-  // Fused-input form (0 / nullptr = the plain form above). qkv_ld: elements between consecutive tokens of
-  // q, k, v (their head rows stay 128-contiguous), e.g. the columns of one wider projection output.
-  // gate_f: when set, g is the raw bf16 forget projection f [N][g_ld] and the row kernel evaluates the
-  // gate stage itself (layer.cu gate_fwd: lb (*) sigmoid(e(A_log_h) (*) (bf(f) (+) dt_bias_c))).
-  // beta_raw: when set, beta is the raw bf16 beta projection b [N][beta_ld] and the row kernel applies
-  // layer.cu beta_fwd's rn(sigmoid(bf(b))). Same operations in the same order: the same bits.
-  int64_t qkv_ld;
-  int gate_f;
-  int64_t g_ld;
-  const float *dt_bias, *A_log;
-  float lb;
-  int beta_raw;
-  int64_t beta_ld;
-};
+
 
 namespace {
 
@@ -166,7 +142,32 @@ __host__ __device__ constexpr int close_key_row(int r) { return r * D + 2 * (r /
 static_assert(rowk::OFF_KGT + (close_key_row(C - 1) + D) * sizeof(uint16_t) <=
               rowk::OFF_ROW + rowk::R_GJ, "closing transpose overlaps live operands");
 
-__global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p) {
+// Four channels of one Q/K/V head. The state window and all three shifted words
+// remain BF16. Use the standalone convolution's oldest-to-current FP32 recipe
+// and its SiLU, then round before the KDA row's normalization or value load.
+__device__ __forceinline__ uint2 convolve_four(uint2 raw, uint16_t *window, const float *weights) {
+  auto slots = reinterpret_cast<uint2 *>(window);
+  const uint2 a = slots[0], b = slots[1], c = slots[2];
+  const uint16_t taps[12] = {lo16(a.x), hi16(a.x), lo16(a.y), hi16(a.y),
+                             lo16(b.x), hi16(b.x), lo16(b.y), hi16(b.y),
+                             lo16(c.x), hi16(c.x), lo16(c.y), hi16(c.y)};
+  const uint16_t input[4] = {lo16(raw.x), hi16(raw.x), lo16(raw.y), hi16(raw.y)};
+  uint16_t out[4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 w = reinterpret_cast<const float4 *>(weights)[i];
+    const float z = conv_sm100::preact(bf(taps[3*i]), bf(taps[3*i+1]), bf(taps[3*i+2]),
+                                      bf(input[i]), w.x, w.y, w.z, w.w);
+    out[i] = rn(conv_sm100::silu(z));
+  }
+  slots[0] = make_uint2(pack(taps[1], taps[2]), pack(input[0], taps[4]));
+  slots[1] = make_uint2(pack(taps[5], input[1]), pack(taps[7], taps[8]));
+  slots[2] = make_uint2(pack(input[2], taps[10]), pack(taps[11], input[3]));
+  return make_uint2(pack(out[0], out[1]), pack(out[2], out[3]));
+}
+
+template <bool CONV>
+__device__ __forceinline__ void decode_row_body(DecRecParams p) {
   extern __shared__ __align__(128) char smem[];
   using namespace rowk;
   const int n = blockIdx.y, h = blockIdx.x;
@@ -181,7 +182,15 @@ __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p)
   char *rec = p.rec.rec(slot, h);
   // ---- the token's row (independent of the position)
   uint2 rowin = make_uint2(0u, 0u);
-  if (warp < 3) rowin = *reinterpret_cast<const uint2 *>((warp == 0 ? p.k : (warp == 1 ? p.q : p.v)) + in_row + 4 * lane);
+  if (warp < 3) {
+    rowin = *reinterpret_cast<const uint2 *>((warp == 0 ? p.k : (warp == 1 ? p.q : p.v)) + in_row + 4 * lane);
+    if constexpr (CONV) {
+      const int part = warp == 0 ? 1 : (warp == 1 ? 0 : 2);  // packed columns are Q, K, V
+      const int c = (part * p.H + h) * D + 4 * lane;
+      rowin = convolve_four(rowin, p.conv_state + int64_t(slot) * p.conv_slot_stride + 3 * c,
+                           p.conv_weight + 4 * c);
+    }
+  }
   float gin, bin;
   if (p.gate_f) {   // layer.cu gate_fwd_kernel, channel c = h * 128 + tid
     const int c = h * D + tid;
@@ -506,6 +515,9 @@ __global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p)
   }
 }
 
+__global__ void __launch_bounds__(rowk::RT, 5) decode_row_kernel(DecRecParams p) { decode_row_body<false>(p); }
+__global__ void __launch_bounds__(rowk::RT, 5) decode_conv_row_kernel(DecRecParams p) { decode_row_body<true>(p); }
+
 // ============================================================================ the state pass
 // The part of the step that reads the state: a persistent grid over (sequence, head, 32-column value slice),
 // the item's S^ slice, d slice and hand-off rows streaming into shared memory (cp.async, double-buffered)
@@ -811,6 +823,7 @@ void decode_rec_launch(const DecRecParams &p, cudaStream_t stream) {
   int& grid_cap = grid_cap_by_dev[unsigned(cur_dev) % 64u];
   if (!grid_cap) {
     cudaFuncSetAttribute(decode_row_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, rowk::SMEM);
+    cudaFuncSetAttribute(decode_conv_row_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, rowk::SMEM);
     cudaFuncSetAttribute(decode_state_rec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, stk::SMEM);
     int dev = 0, sms = 0, per = 0;
     cudaGetDevice(&dev);
@@ -819,7 +832,8 @@ void decode_rec_launch(const DecRecParams &p, cudaStream_t stream) {
     grid_cap = sms * (per > 0 ? per : 1);
   }
   if (p.N <= 0) return;
-  decode_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
+  if (p.conv_state) decode_conv_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
+  else decode_row_kernel<<<dim3(p.H, p.N), rowk::RT, rowk::SMEM, stream>>>(p);
   const long items = long(p.N) * p.H * stk::NV;
   decode_state_rec_kernel<<<int(items < grid_cap ? items : grid_cap), stk::ST, stk::SMEM, stream>>>(p);
 }

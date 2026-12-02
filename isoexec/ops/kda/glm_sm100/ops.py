@@ -292,7 +292,7 @@ def decode_step(q, k, v, g, beta, state: KdaState, slots, *, null_slot: int = -1
 
 
 def decode_step_fused(q, k, v, f, b, dt_bias, A_log, lower_bound, state: KdaState, slots, *, null_slot: int = -1,
-                      out=None, workspace=None):
+                      out=None, workspace=None, convolution=None):
     """:func:`decode_step` with the forget-gate and beta stages evaluated inside the row kernel, reading the raw
     bf16 projections ``f [N, H*128]`` (``integration.forget_gate`` input) and ``b [N, H]``
     (``integration.sigmoid_beta`` input), and with ``q, k, v [N, H, 128]`` allowed to be token rows of one
@@ -316,7 +316,7 @@ def decode_step_fused(q, k, v, f, b, dt_bias, A_log, lower_bound, state: KdaStat
     o = _check_out(out, N, H, q.device)
     hand = _check_workspace(workspace, N, H, q.device)
     extension().decode_rec_fused(q, k, v, f, b, dt_bias.float().contiguous(), A_log.float().contiguous(),
-                                 float(lower_bound), state.data, sl, o, hand, int(null_slot))
+                                 float(lower_bound), state.data, sl, o, hand, int(null_slot), *(convolution or ()))
     return o
 
 

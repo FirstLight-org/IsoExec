@@ -6,6 +6,7 @@ it was compiled with and refused if it differs.
 """
 
 from functools import lru_cache
+from pathlib import Path
 
 from isoexec.ops.build_cache import DIAGNOSTIC_FLAGS, build_sm100_extension
 from isoexec.ops.kda import schedule
@@ -18,6 +19,7 @@ FAMILY = schedule.CHUNK.family
 def extension():
     """The loaded ``isoexec_kda_glm_sm100_cuda`` module; compiled on the first call, never on import."""
     ext = build_sm100_extension(FAMILY, __file__, SOURCES, include_csrc=True,
+                                extra_sources=(Path(__file__).resolve().parents[2] / "gdn/conv_sm100/csrc",),
                                 extra_cuda_flags=(*DIAGNOSTIC_FLAGS, *schedule.cuda_defines(schedule.CHUNK)))
     want = schedule.segments(schedule.CHUNK).S
     if ext.chunk_len() != want:

@@ -284,12 +284,22 @@ def _decode_fused(shard: KdaShard, x, batch, pool):
     T, Hl, K = x.shape[0], shard.H, HEAD_DIM
     HK = Hl * K
     y = linear(x, shard.w_in)                                              # [T, 3HK + 256 + H + pad]
-    mixed = conv_ops.update(y[:, :3 * HK], pool.conv, shard.conv_w, activation="silu",
-                            cache_indices=batch.state_indices, null_block_id=batch.null_block_id)
+    # A channel-major cache is consumed by the same CTA that evaluates its KDA head.
+    # Other supported strides retain the standalone convolution update.
+    w, state = shard.conv_w, pool.conv
+    convolution = None
+    if (state.stride()[-2:] == (3, 1) and state.stride(0) >= 9 * HK and state.stride(0) % 4 == 0 and
+            state.data_ptr() % 8 == 0 and w.dtype == torch.float32 and w.is_contiguous() and w.data_ptr() % 16 == 0):
+        mixed = y[:, :3 * HK]
+        convolution = (state, w)
+    else:
+        mixed = conv_ops.update(y[:, :3 * HK], state, w, activation="silu",
+                                cache_indices=batch.state_indices, null_block_id=batch.null_block_id)
     q, k, v = (mixed[:, i * HK:(i + 1) * HK].view(T, Hl, K) for i in range(3))
     f, gate, b = _packed_gate_projections(shard, y)
     core = ops.decode_step_fused(q, k, v, f, b, shard.dt_bias, shard.A_log,
-                                 shard.lower_bound, pool.rec, batch.state_indices, null_slot=batch.null_block_id)
+                                 shard.lower_bound, pool.rec, batch.state_indices, null_slot=batch.null_block_id,
+                                 convolution=convolution)
     normalized = gated_rms_norm(core, gate.view(T, Hl, K), shard.norm_w, shard.eps)
     return o_proj_leaves(normalized.view(T, HK), shard.w_o, shard.leaves, root_fp32=shard.world > 1)
 
