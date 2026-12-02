@@ -24,9 +24,10 @@ def fixture(directory, group):
     rows = []
     for r in (0, 1):
         name = f"r{r}.jsonl"
-        save(name, dict(ids=[0], logprobs=[-0.5], finish="length"))
+        save(name, dict(row=23, repeat=0, ids=[0], logprobs=[-0.5], finish="length"))
         rows.append(dict(requests=1, round=r, seconds=1, generated=1, lengths=[1], trajectories=name,
-                         peak_scheduled_requests=1))
+                         peak_scheduled_requests=1, row_indices=[23], samples_per_prompt=1,
+                         finish=["length"], max_output_tokens=32))
     (directory / "rounds.jsonl").write_text("".join(json.dumps(row)+"\n" for row in rows))
     return lambda: completed_load(directory, "isoexec", 32, [1], "abc", "def")
 
@@ -60,7 +61,7 @@ sys.exit(int(sys.argv[1]))
         gate.wait()
 
 
-@pytest.mark.parametrize("problem", ["live", "invalid", "children", "missing", "bad_checksum"])
+@pytest.mark.parametrize("problem", ["live", "invalid", "wrong_trajectory", "children", "missing", "bad_checksum"])
 def test_active_or_unproven_job_yields_immediately(tmp_path, problem):
     with subprocess.Popen(["sleep", "60"], start_new_session=True) as gate:
         try:
@@ -73,6 +74,8 @@ def test_active_or_unproven_job_yields_immediately(tmp_path, problem):
             check = fixture(tmp_path, group)
             if problem == "invalid":
                 (tmp_path / "r1.jsonl").write_text('{"ids":[],"logprobs":[],"finish":"length"}')
+            elif problem == "wrong_trajectory":
+                (tmp_path / "r0.jsonl").write_text(json.dumps(dict(row=24, repeat=0, ids=[0], logprobs=[-.5], finish="length")))
             elif problem == "children":
                 (tmp_path / "server-shutdown.json").write_text(json.dumps(dict(inherited_pgid=group, remaining_children=[gate.pid])))
             elif problem == "missing":

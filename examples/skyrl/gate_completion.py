@@ -52,8 +52,13 @@ def completed_load(directory, arm, cap, sizes, isoexec_revision, skyrl_revision)
                 return False
             responses = [json.loads(line) for line in source.read_text().splitlines()]
             lengths = [len(r["ids"]) for r in responses]
+            identities = [(row, repeat) for row in w["row_indices"] for repeat in range(w["samples_per_prompt"])]
+            if ([(r["row"], r["repeat"]) for r in responses] != identities
+                    or [r["finish"] for r in responses] != w["finish"] or w["max_output_tokens"] != int(cap)):
+                return False
             if (len(responses) != w["requests"] or lengths != w["lengths"] or sum(lengths) != w["generated"]
                     or any(not 0 < n <= int(cap) or len(r["logprobs"]) != n or not r["finish"]
+                           or not all(type(token) is int and token >= 0 for token in r["ids"])
                            or not all(map(math.isfinite, r["logprobs"])) for r, n in zip(responses, lengths))):
                 return False
         return True
