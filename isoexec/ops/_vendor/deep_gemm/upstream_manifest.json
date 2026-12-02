@@ -99,7 +99,7 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_moe.hpp",
    "upstream_sha256": "b52f852760daf2e3a54c20920b8d5dc2f88320daa05c9b0ca21331108c8625c7",
-   "sha256": "d58b0b57c34e80e0a905dd040ef057716424940d0fe8e25957188966946167ed",
+   "sha256": "55c868527010a003479321164d69b0280677ce08d0140d0c1816e19b2d341ab2",
    "modified": true,
    "modifications": [
     "Add optional canonical BF16 MegaMoE specialization (bf16_mega_moe_isoexec: one shared expert, non-localized master-layout L1 weights, precise activation arithmetic); preserve upstream default binding.",
@@ -516,7 +516,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh",
    "upstream_sha256": "0387bd9bea62644b6580fd88d9e29f62d13e6ae4d319046ef1b8590224d1b8c5",
-   "sha256": "2f41da5349ec9eda4a992dd883d02597e0cc76bc5880fcbace0c82c8e8dc6396",
+   "sha256": "043ed62d66c1066655d244d0f7e4a83969ebe30a6b9453cd2f953ce1c987efce",
    "modified": true,
    "modifications": [
     "IsoExec canonical BF16 specialization (deepseek_v41_bf16_actor_v1): L1 weights read in the master [gate | up] layout through a 5D TMA map (no interleaved copy), canonical FP32 weighted clamped SwiGLU with one BF16 RNE, combine in ascending global expert ID with the shared contribution last and the first contribution assigned, per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Upstream default path preserved.",
@@ -560,7 +560,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/layout/mega_moe.cuh",
    "upstream_sha256": "53008d96b7eeaeec35af54e1400a9a3149625bc39b385611fe544b08c5084b50",
-   "sha256": "f2ba20d840d4b8f1fd3868ab9e9990ae1f85c4dd44e4326e1b515a1e36217101",
+   "sha256": "8f204fff69b5a388eedcdb7b47a31ad703ac7f65be9efd5386e7244ab6223be9",
    "modified": true,
    "modifications": [
     "IsoExec canonical specialization: per-launch combine-readiness tag from a workspace epoch (MegaMoESignals::isoexec_launch_epoch) instead of %gridid, which repeats across CUDA-graph replays; upstream path unchanged",
@@ -2082,7 +2082,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/mega/__init__.py",
    "upstream_sha256": "76ca530af15eaace8f868e091cd8562c93a0266e8d6ae9febed1ef778c95b1ce",
-   "sha256": "611ee88d8e5df993c617e329cc1f09026323ab601f3cf65afb12659437519aa7",
+   "sha256": "4dabcf41bd286978a9a285b409e2b5ffe35a2e07f0c350e75ee586c249dbbd43",
    "modified": true,
    "modifications": [
     "bf16_mega_moe: optional isoexec_canonical flag selecting the canonical BF16 binding; upstream default unchanged.",

@@ -488,9 +488,21 @@ sm100_bf16_mega_moe_impl(void* y,
                 }
             }
             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            // Dense decode (every row fits one m-block): an expert with any row takes ALL rows, read by the TMA straight
+            // from the input (no pool copy); the rows not routed to it are computed in otherwise idle tile rows and
+            // never written out
+            const bool dense = replicated.dense != 0 and num_rows <= BLOCK_M;
+            if (dense) {
+                for (uint32_t e = thread_idx; e < kNumExpertsPerRank; e += kNumDispatchThreads) {
+                    if (ptx::ld_shared(shared_storage.expert_token_count + e) > 0)
+                        ptx::st_shared(shared_storage.expert_token_count + e, num_rows);
+                }
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            }
             // Publish the counts to this CTA's scheduler warp (bar.arrive / bar.sync order the shared memory writes)
             asm volatile("bar.arrive %0, %1;" :: "r"(kCountReadyBarrierIdx), "r"(kNumDispatchThreads + 32) : "memory");
             if (thread_idx == 0) ISO_TRACE(1);
+            if (not dense) {
 
             // Exclusive prefixes of the row counts and of the m-block counts (pool offsets) live in this warp group's
             // (otherwise unused) pull buffers
@@ -712,6 +724,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 }
             }  // the pool exceeds the ring
             if (lane_idx == 0 and warp_idx == 0) { ISO_TRACE(8); ISO_TRACE_VALUE(24, iso_pulled); }
+            }  // not dense
             // Release this SM's pull buffers (shared memory the combine reuses)
             ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
         } else {

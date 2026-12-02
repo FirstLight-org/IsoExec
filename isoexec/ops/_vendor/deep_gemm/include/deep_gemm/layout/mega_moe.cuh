@@ -54,6 +54,8 @@ struct ReplicatedArgs {
     uint32_t broadcast;
     // Calls of at most this many rows schedule the split shared expert's down projection before the routed tasks
     uint32_t shared_early_rows;
+    // Dense decode (rows <= the kernel's BLOCK_M): every expert with a row computes all rows, read straight from `x`
+    uint32_t dense;
 };
 static constexpr uint32_t kIsoexecBroadcastRows = 128;
 
