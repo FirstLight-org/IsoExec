@@ -1,0 +1,300 @@
+"""The heterogeneous GQA attention's battery, written once and run by both sides' test files on their own device.
+
+Each function takes a ``binding.Side`` and returns a dict of counts; every relation that fails is collected and
+raised together at the end (``Failures``).
+
+``oracle``      every record of the committed Blackwell bundle: the kernels directly, and -- for the records that
+                are the recipe's own configuration -- the paged and packed cores
+``invariance``  the bitwise relations the class claims on one device, around every tile / segment boundary
+``scenarios``   IsoExec's variable-length scenarios; compared with the Hopper-written twin bundle when present
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+from isoexec.ops.attention import hetero_recipe as recipe
+from isoexec.ops.attention.hetero_attn import cores, corpus
+from isoexec.ops.attention.hetero_attn import plan as planner
+from isoexec.ops.attention.hetero_attn.binding import DECODE_MAX_ROWS, Side
+
+D = recipe.HEAD_DIM
+VARIANTS = {"mufu": 0, "emu25": 1}
+
+
+class Failures(AssertionError):
+    pass
+
+
+class _Tally:
+    def __init__(self, what: str):
+        self.what, self.checks, self.bad = what, 0, []
+
+    def eq(self, got, want, label: str) -> bool:
+        self.checks += 1
+        if isinstance(got, str) or isinstance(want, str):
+            got = got if isinstance(got, str) else corpus.sha(got)
+            want = want if isinstance(want, str) else corpus.sha(want)
+            ok = got == want
+        else:
+            ok = got.dtype == want.dtype and got.shape == want.shape and torch.equal(_bits(got), _bits(want))
+        if not ok:
+            self.bad.append(label)
+        return ok
+
+    def done(self, **extra) -> dict:
+        if self.bad:
+            raise Failures(f"{self.what}: {len(self.bad)} of {self.checks} checks failed: {self.bad[:40]}")
+        return {"what": self.what, "checks": self.checks, "failed": 0, **extra}
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    return t.contiguous().view(torch.int16 if t.dtype == torch.bfloat16 else torch.int32)
+
+
+def _i32(values, device) -> torch.Tensor:
+    return torch.tensor(list(values), dtype=torch.int32, device=device)
+
+
+def _cu(lens, device) -> torch.Tensor:
+    return _i32(np.concatenate([[0], np.cumsum(lens)]), device)
+
+
+def paged_call(side: Side, q_rows, kc, vc, table, q_lens, k_lens, scale, impl="auto") -> torch.Tensor:
+    """The engine's call shape: ``q_rows`` packed, sequence b = ``q_lens[b]`` queries over ``k_lens[b]`` keys."""
+    out = torch.empty_like(q_rows)
+    cores.paged_fwd(side, q_rows, kc, vc, _cu(q_lens, q_rows.device), _i32(k_lens, q_rows.device), table, scale,
+                    out=out, impl=impl)
+    return out
+
+
+# ----------------------------------------------------------------------------- the Blackwell hash bundle
+
+
+def oracle(side: Side, *, select=None, progress=None) -> dict:
+    """Reproduce the committed B200 hashes on this device.
+
+    Per record: the reference, the arch prefill kernel, the decode kernel (where it applies) and ``auto``, at the
+    record's SEG, mask and exp variant. Records that are the recipe's configuration (causal, variant ``mufu``, and
+    SEG 8192 or no row past 8192 keys, where SEG 8192 and SEG infinity are the same program) also go through
+    IsoExec's cores: the paged core as a prefill of B sequences (shuffled 16-token pages), as a chunked prefill,
+    as a decode step (the last query row of each sequence), and the packed core when Sq == Sk.
+    """
+    recs = corpus.oracle()
+    t = _Tally("B200 oracle (attention)")
+    n = via_paged = via_packed = 0
+    cached = (None, None)
+    for cid in sorted(recs, key=lambda c: (c.split("|")[0], c)):
+        r = recs[cid]
+        if select is not None and not select(cid, r):
+            continue
+        B, Sq, Sk, Hq, Hkv = r["shape"]
+        if cached[0] != cid.split("|")[0]:
+            cached = (None, None)
+            torch.cuda.empty_cache()
+            cached = (cid.split("|")[0], corpus.inputs(r))
+        q, k, v, in_sha = cached[1]
+        if not t.eq(in_sha, r["in_sha256"], f"{cid}:inputs"):
+            continue
+        n += 1
+        kw = dict(scale=r["softmax_scale"], seg_keys=r["seg_keys"], causal=r["causal"], variant=VARIANTS[r["variant"]])
+        t.eq(f"{recipe.scale_log2_bits(r['softmax_scale']):08x}", r["scale_log2_bits"], f"{cid}:scale_log2_bits")
+        impls = ["reference", "arch", "auto"] + (["decode"] if Sq * (Hq // Hkv) <= DECODE_MAX_ROWS else [])
+        ref = None
+        for impl in impls:
+            o, lse = side.attention(q, k, v, impl=impl, **kw)
+            t.eq(o, r["out_o"], f"{cid}:{impl}:out")
+            t.eq(lse, r["out_lse"], f"{cid}:{impl}:lse")
+            ref = (o, lse) if impl == "reference" else ref
+        recipe_config = (r["causal"] and r["variant"] == recipe.VARIANT and Sq <= Sk
+                         and (r["seg_keys"] == recipe.SEG_KEYS or (r["seg_keys"] == 0 and Sk <= recipe.SEG_KEYS)))
+        if recipe_config:
+            via_paged += 1
+            o = ref[0]
+            kc, vc, table = corpus.paged(k.reshape(B * Sk, Hkv, D), v.reshape(B * Sk, Hkv, D), [Sk] * B, 16, seed=n)
+            got = paged_call(side, q.reshape(B * Sq, Hq, D), kc, vc, table, [Sq] * B, [Sk] * B, r["softmax_scale"])
+            t.eq(got.view(B, Sq, Hq, D), o, f"{cid}:paged_core")
+            t.eq(got.view(B, Sq, Hq, D), r["out_o"], f"{cid}:paged_core_hash")
+            cut = Sq // 3                                           # chunked prefill: the last Sq - cut queries
+            got = paged_call(side, q[:, cut:].reshape(-1, Hq, D), kc, vc, table, [Sq - cut] * B, [Sk] * B,
+                             r["softmax_scale"])
+            t.eq(got.view(B, Sq - cut, Hq, D), o[:, cut:], f"{cid}:paged_core_chunked")
+            got = paged_call(side, q[:, -1].contiguous(), kc, vc, table, [1] * B, [Sk] * B, r["softmax_scale"])
+            t.eq(got, o[:, -1], f"{cid}:paged_core_decode")
+            if Sq == Sk:
+                via_packed += 1
+                po, pl = cores.packed_fwd(side, q.reshape(B * Sq, Hq, D), k.reshape(B * Sk, Hkv, D),
+                                          v.reshape(B * Sk, Hkv, D), _cu([Sq] * B, q.device), r["softmax_scale"])
+                t.eq(po.view(B, Sq, Hq, D), r["out_o"], f"{cid}:packed_core_hash")
+                t.eq(pl.view(B, Sq, Hq).permute(0, 2, 1), r["out_lse"], f"{cid}:packed_core_lse_hash")
+            del kc, vc
+        if progress is not None and n % 20 == 0:
+            progress(f"  attention oracle: {n} records, {t.checks} checks, {len(t.bad)} failed")
+    return t.done(records=n, records_in_bundle=len(recs), records_through_paged_core=via_paged,
+                  records_through_packed_core=via_packed)
+
+
+# ----------------------------------------------------------------------------- invariance on one device
+
+
+def _reference_rows(side: Side, q, k, v, lens, scale):
+    """Every sequence alone through the mma.sync reference kernel: the rows everything else must equal."""
+    outs, lses, at = [], [], 0
+    for L in lens:
+        o, lse = side.attention(q[at:at + L][None], k[at:at + L][None], v[at:at + L][None], scale=scale, impl="reference")
+        outs.append(o[0])
+        lses.append(lse[0].t())
+        at += L
+    return torch.cat(outs), torch.cat(lses)
+
+
+def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, corpus.SHORT_LENS),
+                                         (16, 2, corpus.SHORT_LENS), (8, 1, corpus.SHORT_LENS)),
+               progress=None) -> dict:
+    t = _Tally("invariance (attention)")
+    scale = D ** -0.5
+    for gi, (Hq, Hkv, lens) in enumerate(geometries):
+        tag = f"h{Hq}x{Hkv}"
+        lens = list(lens)
+        B = len(lens)
+        q, k, v, cu = corpus.packed(lens, Hq, Hkv, seed=5_000_001 * (gi + 1))
+        dev = q.device
+        starts = np.concatenate([[0], np.cumsum(lens)])
+        ref, ref_lse = _reference_rows(side, q, k, v, lens, scale)
+
+        def seq(b):
+            return slice(int(starts[b]), int(starts[b + 1]))
+
+        # --- trainer path: one packed call; repeat runs
+        out, lse = cores.packed_fwd(side, q, k, v, cu, scale)
+        t.eq(out, ref, f"{tag}:trainer_rows_vs_reference")
+        t.eq(lse, ref_lse, f"{tag}:trainer_lse_vs_reference")
+        for i in range(2):
+            t.eq(cores.packed_fwd(side, q, k, v, cu, scale)[0], ref, f"{tag}:repeat{i}")
+        # --- batch size / row position / batch composition (trainer): alone, reversed, random subsets
+        for b in range(B):
+            o1 = cores.packed_fwd(side, q[seq(b)], k[seq(b)], v[seq(b)], _cu([lens[b]], dev), scale)[0]
+            t.eq(o1, ref[seq(b)], f"{tag}:sequence{b}_alone(L={lens[b]})")
+        rng = np.random.default_rng(gi)
+        for trial in range(4):
+            order = list(rng.permutation(B)) if trial else list(range(B))[::-1]
+            order = order[: max(2, B - trial * 2)]
+            idx = torch.cat([torch.arange(starts[b], starts[b + 1]) for b in order]).to(dev)
+            o2 = cores.packed_fwd(side, q[idx], k[idx], v[idx], _cu([lens[b] for b in order], dev), scale)[0]
+            t.eq(o2, ref[idx], f"{tag}:composition_trial{trial}")
+        # --- which kernel serves a rectangle; how the planner groups sequences
+        for impl in ("arch", "reference"):
+            t.eq(cores.packed_fwd(side, q, k, v, cu, scale, impl=impl)[0], ref, f"{tag}:trainer_impl_{impl}")
+        saved = (planner.CALL_COST, cores.MAX_DENSE_BYTES)
+        try:
+            for name, call_cost, dense in (("every_sequence_alone", 0, saved[1]), ("merge_everything", 1 << 62, 1 << 62),
+                                           ("small_staging", saved[0], 1 << 22)):
+                planner.CALL_COST, cores.MAX_DENSE_BYTES = call_cost, dense
+                t.eq(cores.packed_fwd(side, q, k, v, cu, scale)[0], ref, f"{tag}:plan_{name}")
+        finally:
+            planner.CALL_COST, cores.MAX_DENSE_BYTES = saved
+
+        # --- engine path over a paged cache: prefill == chunked prefill == prefix-cache continuation == decode
+        for page in (16, 128, 20):
+            kc, vc, table = corpus.paged(k, v, lens, page, seed=gi * 10 + page)
+            tp = f"{tag}:page{page}"
+            t.eq(paged_call(side, q, kc, vc, table, lens, lens, scale), ref, f"{tp}:prefill")
+            # chunked prefill / prefix-cache continuation: the first `cut` tokens are already cached
+            for name, cut_of in (("third", lambda L: L // 3), ("all_but_last", lambda L: L - 1),
+                                 ("after_first", lambda L: min(1, L - 1)), ("seg_minus_1", lambda L: min(L - 1, 8191)),
+                                 ("seg", lambda L: min(L - 1, 8192)), ("seg_plus_1", lambda L: min(L - 1, 8193)),
+                                 ("tile", lambda L: min(L - 1, 128)), ("page_multiple", lambda L: (L - 1) // page * page)):
+                cuts = [cut_of(L) for L in lens]
+                idx = torch.cat([torch.arange(starts[b] + cuts[b], starts[b + 1]) for b in range(B)]).to(dev)
+                got = paged_call(side, q[idx], kc, vc, table, [L - c for L, c in zip(lens, cuts)], lens, scale)
+                t.eq(got, ref[idx], f"{tp}:continuation_{name}")
+            # a mixed step: some sequences prefill whole, some continue, some decode one token
+            mixed = [(L if b % 3 == 0 else (L - L // 2 if b % 3 == 1 else 1)) for b, L in enumerate(lens)]
+            idx = torch.cat([torch.arange(starts[b + 1] - mixed[b], starts[b + 1]) for b in range(B)]).to(dev)
+            t.eq(paged_call(side, q[idx], kc, vc, table, mixed, lens, scale), ref[idx], f"{tp}:mixed_step")
+            # decode: one query per (sequence, position), every position next to a tile / segment boundary
+            pairs = corpus.decode_batch(lens)
+            rows = torch.tensor([int(starts[b]) + p for b, p in pairs], device=dev)
+            seq_of = torch.tensor([b for b, _ in pairs], device=dev)
+            klens = [p + 1 for _, p in pairs]
+            dq = q.index_select(0, rows)
+            want = ref.index_select(0, rows)
+            dtable = table.index_select(0, seq_of)
+            t.eq(paged_call(side, dq, kc, vc, dtable, [1] * len(pairs), klens, scale), want, f"{tp}:decode_step")
+            if page == 16:
+                # decode batch size / position / composition: reversed, halves, each alone
+                rev = torch.arange(len(pairs) - 1, -1, -1, device=dev)
+                got = paged_call(side, dq[rev], kc, vc, dtable[rev], [1] * len(pairs), klens[::-1], scale)
+                t.eq(got, want[rev], f"{tp}:decode_reversed")
+                half = len(pairs) // 2
+                got = paged_call(side, dq[:half], kc, vc, dtable[:half], [1] * half, klens[:half], scale)
+                t.eq(got, want[:half], f"{tp}:decode_first_half")
+                for j in range(0, len(pairs), max(1, len(pairs) // 12)):
+                    got = paged_call(side, dq[j:j + 1], kc, vc, dtable[j:j + 1], [1], klens[j:j + 1], scale)
+                    t.eq(got, want[j:j + 1], f"{tp}:decode_pair{j}_alone")
+                for impl in ("arch", "reference"):
+                    got = paged_call(side, dq, kc, vc, dtable, [1] * len(pairs), klens, scale, impl=impl)
+                    t.eq(got, want, f"{tp}:decode_impl_{impl}")
+                saved = planner.CALL_COST
+                try:
+                    planner.CALL_COST = 0   # one query row per rectangle, so the decode kernel's row limit holds
+                    got = paged_call(side, dq, kc, vc, dtable, [1] * len(pairs), klens, scale, impl="decode")
+                    t.eq(got, want, f"{tp}:decode_impl_decode")
+                    for name, call_cost in (("every_sequence_alone", 0), ("merge_everything", 1 << 62)):
+                        planner.CALL_COST = call_cost
+                        got = paged_call(side, dq, kc, vc, dtable, [1] * len(pairs), klens, scale)
+                        t.eq(got, want, f"{tp}:decode_plan_{name}")
+                finally:
+                    planner.CALL_COST = saved
+                # a uniform decode batch (every sequence at the same length): the no-staging path
+                Lmin = min(L for L in lens if L >= 300) if any(L >= 300 for L in lens) else max(lens)
+                same = [b for b, L in enumerate(lens) if L >= Lmin]
+                urows = torch.tensor([int(starts[b]) + Lmin - 1 for b in same], device=dev)
+                got = paged_call(side, q.index_select(0, urows), kc, vc, table.index_select(0, torch.tensor(same, device=dev)),
+                                 [1] * len(same), [Lmin] * len(same), scale)
+                t.eq(got, ref.index_select(0, urows), f"{tp}:decode_uniform_batch")
+            del kc, vc
+        # --- head shards (TP 2/4/8 splits the heads; every head group is its own work item)
+        for tp_deg in (2, 4, 8):
+            if Hkv % tp_deg:
+                continue
+            hq, hk = Hq // tp_deg, Hkv // tp_deg
+            parts = [cores.packed_fwd(side, q[:, r * hq:(r + 1) * hq].contiguous(), k[:, r * hk:(r + 1) * hk].contiguous(),
+                                      v[:, r * hk:(r + 1) * hk].contiguous(), cu, scale)[0] for r in range(tp_deg)]
+            t.eq(torch.cat(parts, dim=1), ref, f"{tag}:head_tp{tp_deg}")
+        if progress is not None:
+            progress(f"  attention invariance {tag}: {t.checks} checks so far, {len(t.bad)} failed")
+        del q, k, v, ref, ref_lse, out, lse
+        torch.cuda.empty_cache()
+    return t.done()
+
+
+# ----------------------------------------------------------------------------- IsoExec scenarios
+
+
+def scenarios(side: Side, *, only=None) -> dict:
+    t = _Tally("scenarios (attention)")
+    got = corpus.run_scenarios(side, only=only)
+    for sid, rec in got.items():
+        t.checks += 1
+        if not rec["decode_equals_packed_rows"]:
+            t.bad.append(f"{sid}:decode_step_vs_packed_rows")
+    bundle = corpus.twin_bundle()
+    compared = 0
+    if bundle is not None:
+        if bundle["recipe"] != recipe.record():
+            raise Failures(f"the twin bundle was written under recipe {bundle['recipe']}, this tree is "
+                           f"{recipe.record()}; rewrite it on Hopper (hetero_attn/corpus.py --write)")
+        for sid, rec in got.items():
+            want = bundle["records"].get(sid)
+            if want is None:
+                t.bad.append(f"{sid}:missing_from_twin_bundle")
+                continue
+            for key, value in rec.items():
+                compared += 1
+                t.eq(str(value), str(want.get(key)), f"{sid}:{key}_vs_h100_bundle")
+    return t.done(records=len(got), twin_bundle_hashes_compared=compared, twin_bundle_present=bundle is not None)
+
+
+__all__ = ["Failures", "invariance", "oracle", "paged_call", "scenarios"]
