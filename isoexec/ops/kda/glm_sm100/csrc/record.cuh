@@ -95,7 +95,10 @@ struct Carry {
   static constexpr int64_t XB = GB + 64 * 128 * 4;
   static constexpr int64_t PB = XB + X_FLOATS * 4;
   static constexpr int64_t BB = PB + 16 * P_COLS * 4;
-  static constexpr int64_t BYTES = BB + 256;
+  // The two launches agree on direct publication through this private scratch word.
+  // The externally carried engine record keeps its original layout.
+  static constexpr int64_t DIRECT = BB + 256;
+  static constexpr int64_t BYTES = DIRECT + 16;
 };
 
 struct RecRef {

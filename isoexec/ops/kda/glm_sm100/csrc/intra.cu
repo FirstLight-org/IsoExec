@@ -60,6 +60,21 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   const char *rin = (records && lo > 0) ? p.plan.rec.rec(p.plan.slot_in[seq], h) : nullptr;
   const bool is_last = chunk == p.plan.seq_chunk0[seq + 1] - 1;
   char *cr = (records && is_last && r < CL) ? p.carry + (int64_t(seq) * p.H + h) * Carry::BYTES : nullptr;
+  bool direct = false;
+  if (cr) {
+    // Every phase-one CTA can still be reading its source record. Publish directly
+    // only if no sequence reads this destination and this sequence alone writes it.
+    const int dst = p.slot_out[seq];
+    bool aliases = dst < 0;
+    for (int i = tid; i < p.plan.nseq; i += NT) {
+      aliases |= (p.plan.slot_in && (!p.plan.has_initial || p.plan.has_initial[i]) && p.plan.slot_in[i] == dst)
+                 || (i != seq && p.slot_out[i] == dst);
+    }
+    direct = !__syncthreads_or(aliases);
+    if (tid == 0) *reinterpret_cast<int *>(cr + Carry::DIRECT) = direct;
+    if (direct) cr = p.plan.rec.rec(dst, h);
+  }
+  const auto carry_field = [&](int64_t staged, int64_t final) { return cr + (direct ? final : staged); };
   const int H = p.H;
   const int64_t rowH = int64_t(H) * D;   // elements between consecutive tokens of one head
   const int64_t hoff = int64_t(h) * D;
@@ -136,19 +151,19 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
       *reinterpret_cast<uint32_t *>(p.ws.QG + gi) = scale2e(qp, eg0, eg1);
       *reinterpret_cast<uint32_t *>(p.ws.KD + gi) = scale2(kp, GL, Gj);
       if (cr) {   // the open rows' k^ and G ; the open block's ki^b (rows below the block)
-        *reinterpret_cast<uint32_t *>(cr + Carry::KB + (j * D + c0) * 2) = kp;
-        *reinterpret_cast<float2 *>(cr + Carry::GB + (j * D + c0) * 4) = Gj;
+        *reinterpret_cast<uint32_t *>(carry_field(Carry::KB, Rec::KB) + (j * D + c0) * 2) = kp;
+        *reinterpret_cast<float2 *>(carry_field(Carry::GB, Rec::GB) + (j * D + c0) * 4) = Gj;
         const int bo = (r - 1) >> 4;
         if (KI_STORED && bo >= 1 && (r & 15) && j < 16 * bo)
-          *reinterpret_cast<uint32_t *>(cr + Carry::KI + (j * D + c0) * 2) =
+          *reinterpret_cast<uint32_t *>(carry_field(Carry::KI, Rec::KI) + (j * D + c0) * 2) =
               scale2(kp, *reinterpret_cast<const float2 *>(G + 16 * bo * D + c0), Gj);
       }
     }
   }
   if (tid < D) p.ws.GL[(int64_t(chunk) * H + h) * D + tid] = decay0(G[(r - 1) * D + tid]);
-  if (cr && tid < 64) reinterpret_cast<float *>(cr + Carry::BB)[tid] = tid < r ? beta[tid] : 0.f;
+  if (cr && tid < 64) reinterpret_cast<float *>(carry_field(Carry::BB, Rec::BB))[tid] = tid < r ? beta[tid] : 0.f;
   if (cr && (r - 1) >> 4 == 0)   // no earlier block: the P rows are all +0
-    for (int i = tid; i < 16 * P_COLS; i += NT) reinterpret_cast<float *>(cr + Carry::PB)[i] = 0.f;
+    for (int i = tid; i < 16 * P_COLS; i += NT) reinterpret_cast<float *>(carry_field(Carry::PB, Rec::PB))[i] = 0.f;
 
   // ---------------------------------------------------------------- P5: off-diagonal KK and Mq (G's last use)
   const int pair_block = warp == 0 ? 1 : (warp < 3 ? 2 : 3);
@@ -173,7 +188,7 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   // ---------------------------------------------------------------- P6/P7: X solve (G is dead), xu
   float *X = reinterpret_cast<float *>(smem + OFF_X);
   float *P = reinterpret_cast<float *>(smem + OFF_P);
-  x_solve(KK, beta, X, P, tid, cr ? reinterpret_cast<float *>(cr + Carry::PB) : nullptr, cr ? (r - 1) >> 4 : -1, live_rows);
+  x_solve(KK, beta, X, P, tid, cr ? reinterpret_cast<float *>(carry_field(Carry::PB, Rec::PB)) : nullptr, cr ? (r - 1) >> 4 : -1, live_rows);
   
   const T64 Xu{reinterpret_cast<uint16_t *>(smem + OFF_XU)};
   make_xu(X, beta, Xu, tid, live_rows);
@@ -197,15 +212,15 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   if (cr)
     for (int idx = tid; idx < r * 64; idx += NT) {   // packed rows (record layout)
       const int j = idx >> 6, i = idx & 63;
-      if (i < xrow_len(j)) reinterpret_cast<float *>(cr + Carry::XB)[xrow_off(j) + i] = i <= j ? X[j * LS + i] : 0.f;
+      if (i < xrow_len(j)) reinterpret_cast<float *>(carry_field(Carry::XB, Rec::XB))[xrow_off(j) + i] = i <= j ? X[j * LS + i] : 0.f;
     }
   cp_wait<0>();
   __syncthreads(); 
   if (cr)   // the open rows' v (q^'s space holds v now) and kg
     for (int idx = tid; idx < r * 16; idx += NT) {
       const int row = idx >> 4, ch = idx & 15;
-      *reinterpret_cast<uint4 *>(cr + Carry::VB + (row * D + ch * 8) * 2) = *reinterpret_cast<const uint4 *>(Qh.chunk(row, ch));
-      *reinterpret_cast<uint4 *>(cr + Carry::KGB + (row * D + ch * 8) * 2) = *reinterpret_cast<const uint4 *>(Kg.chunk(row, ch));
+      *reinterpret_cast<uint4 *>(carry_field(Carry::VB, Rec::VB) + (row * D + ch * 8) * 2) = *reinterpret_cast<const uint4 *>(Qh.chunk(row, ch));
+      *reinterpret_cast<uint4 *>(carry_field(Carry::KGB, Rec::KGB) + (row * D + ch * 8) * 2) = *reinterpret_cast<const uint4 *>(Kg.chunk(row, ch));
     }
   if (p.save_Xu) {
     for (int idx = tid; idx < 64 * 8; idx += NT) {

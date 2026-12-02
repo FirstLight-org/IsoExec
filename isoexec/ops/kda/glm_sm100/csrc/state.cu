@@ -284,8 +284,8 @@ __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p) {
       }
       // the open rows (from phase 1's carry), split between the two value-slice CTAs of the head
       const int jf = saved_sc ? p.plan.chunk_rows[c_first + nch - 1] : 0;
-      if (jf > 0) {
-        const char *cr = p.carry + (int64_t(n) * p.H + h) * Carry::BYTES;
+      const char *cr = p.carry + (int64_t(n) * p.H + h) * Carry::BYTES;
+      if (jf > 0 && !*reinterpret_cast<const int *>(cr + Carry::DIRECT)) {
         auto copy = [&](int64_t dofs, int64_t sofs, int bytes) {
           for (int i = tid; i < bytes / 16; i += THREADS)
             reinterpret_cast<uint4 *>(rout + dofs)[i] = reinterpret_cast<const uint4 *>(cr + sofs)[i];
