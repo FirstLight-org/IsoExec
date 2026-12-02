@@ -516,12 +516,12 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh",
    "upstream_sha256": "0387bd9bea62644b6580fd88d9e29f62d13e6ae4d319046ef1b8590224d1b8c5",
-   "sha256": "cf8e53b9e2084ced861fa4e2030b1383bd85d7305c760e3206f3422aba0f0784",
+   "sha256": "369bcfe4ade3f4d982f66d1d08f417fae17b98353763901400f02b4204340914",
    "modified": true,
    "modifications": [
     "IsoExec canonical BF16 specialization (deepseek_v41_bf16_actor_v1): L1 weights read in the master [gate | up] layout through a 5D TMA map (no interleaved copy), canonical FP32 weighted clamped SwiGLU with one BF16 RNE, combine in ascending global expert ID with the shared contribution last and the first contribution assigned, per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Upstream default path preserved.",
     "Compute the declared gate/up K roots independently, round down projections to BF16, widen remote return roots to FP32, and apply ordered FP32 route scores before the final shared expert.",
-    "IsoExec replicated-input mode (kReplicated, colocated TP = EP): every rank holds all rows and their routes; local per-expert row lists and pool copies (no dispatch exchange, no grid sync, no NVLink barrier), the shared expert split by N columns across ranks with an in-kernel h all-gather, BF16 expert roots pushed to the home rank, a register-resident combine in the fixed order (ascending global expert id, shared last), final rows pushed to every peer, per-launch signal sets alternating by launch parity, monotonic producer/combiner counters and bounded (60 s) waits with diagnostics; compile-time phase trace (ISOEXEC_MEGA_TRACE, off). Upstream and dispatch paths unchanged."
+    "IsoExec replicated-input mode (kReplicated, colocated TP = EP): every rank holds all rows and their routes; local per-expert row lists and pool copies (no dispatch exchange, no grid sync, no NVLink barrier), the shared expert split by N columns across ranks with an in-kernel h all-gather, BF16 expert roots pushed to the home rank, a register-resident combine in the fixed order (ascending global expert id, shared last), final rows pushed to every peer, per-launch signal sets alternating by launch parity (each launch clears the other set over the ring blocks of every tile geometry: num_ring_tokens / the smallest candidate BLOCK_M), monotonic producer/combiner counters and bounded (60 s) waits with diagnostics; compile-time phase trace (ISOEXEC_MEGA_TRACE, off). Upstream and dispatch paths unchanged."
    ]
   },
   {
@@ -560,7 +560,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/layout/mega_moe.cuh",
    "upstream_sha256": "53008d96b7eeaeec35af54e1400a9a3149625bc39b385611fe544b08c5084b50",
-   "sha256": "f2ba20d840d4b8f1fd3868ab9e9990ae1f85c4dd44e4326e1b515a1e36217101",
+   "sha256": "8d1b3b63adc2a2e1905e157b9f5fa2f3c71d9cf36a6e7aa89758532e1cdab50b",
    "modified": true,
    "modifications": [
     "IsoExec canonical specialization: per-launch combine-readiness tag from a workspace epoch (MegaMoESignals::isoexec_launch_epoch) instead of %gridid, which repeats across CUDA-graph replays; upstream path unchanged",
