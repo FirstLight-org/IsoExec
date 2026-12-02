@@ -121,7 +121,7 @@ else
   config="$run/resolved-config.json"
   settings=$(printf '{"seed":42,"steps":5,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d}' \
     "$prompts" "$samples" "$response" "$token_budget")
-  pinned=(--expect-isoexec-commit "${ISOEXEC_COMMIT:-}" --expect-skyrl-commit "${SKYRL_COMMIT:-}")
+  pinned=(--expect-isoexec-commit "${PINNED_ISOEXEC_COMMIT:-}" --expect-skyrl-commit "${PINNED_SKYRL_COMMIT:-}")
   if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then pinned+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
   "${record[@]}" inputs --run "$run" --arm "$mode" --profile "$recipe" --root "$root" --checkpoint "$checkpoint" \
     --data "$DATA_DIR" --deployment "$dep" --settings "$settings" "${pinned[@]}" || reject

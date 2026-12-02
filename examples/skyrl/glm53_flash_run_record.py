@@ -244,7 +244,7 @@ def inputs(args) -> int:
             problems.append(f"{name} checkout {tree['root']} is at {tree['commit']}, not the pinned {expected}")
         if production and not expected:
             problems.append(f"the bf16 comparison needs the pinned {name} commit "
-                            f"({'ISOEXEC_COMMIT' if name == 'IsoExec' else 'SKYRL_COMMIT'})")
+                            f"({'PINNED_ISOEXEC_COMMIT' if name == 'IsoExec' else 'PINNED_SKYRL_COMMIT'})")
         if production and tree["dirty"]:
             problems.append(f"{name} checkout {tree['root']} has uncommitted changes: {tree['dirty']}")
     if sky.get("uv_lock_sha256") not in (None, SKYRL_LOCK):
