@@ -1171,14 +1171,29 @@ sm100_bf16_mega_moe_impl(void* y,
                     const bool canonical_l1 = kIsoexecCanonical and
                         (task_info.block_phase == sched::BlockPhase::Linear1 or
                          task_info.block_phase == sched::BlockPhase::SharedLinear1);
+                    // Replicated decode: a routed expert's weight tile is read once per launch, so it is loaded evict-first
+                    // and its stream does not push the launch's small hot state (code, routes, pools, signals) out of
+                    // L2; the shared expert's tiles (read by every m-block) and larger calls keep the normal policy
+                    constexpr auto kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
+                    const bool evict_first = kReplicated and not task_info.is_shared() and
+                                             replicated.num_rows <= layout::kIsoexecBroadcastRows;
                     if (canonical_l1) {
                         DG_STATIC_ASSERT(LOAD_BLOCK_N % 16 == 0, "Interleaved L1 tile must hold whole gate/up groups");
-                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5>(
-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2,
-                            k_idx, 0u, 0u, n_idx / 16u, expert_idx);
+                        if (evict_first) {
+                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5, kEvictFirst>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2,
+                                k_idx, 0u, 0u, n_idx / 16u, expert_idx);
+                        } else {
+                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2,
+                                k_idx, 0u, 0u, n_idx / 16u, expert_idx);
+                        }
+                    } else if (evict_first) {
+                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kEvictFirst>(
+                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
                     } else {
-                    tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4>(
-                        tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
+                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4>(
+                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
                     }
                     if (is_leader_cta) {
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(sizeof(shared_storage.smem_b[0]) * 2);
