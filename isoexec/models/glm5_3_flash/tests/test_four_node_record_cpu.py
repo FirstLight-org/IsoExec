@@ -179,3 +179,90 @@ def test_observer_reads_a_native_engine_without_importing_isoexec(tmp_path):
     assert (loaded["layers"], loaded["routed"], loaded["ep_members"], loaded["rank"]) == ([0, 1, 2], [1, 2],
                                                                                           list(range(8)), 3)
     assert loaded["isoexec_engine"] is False and loaded["isoexec_modules"] == 0 and modules["isoexec_modules"] == 0
+
+
+OBSERVED_TRAINER = r'''
+import json, os, sys, tempfile
+import ray
+from ray import cloudpickle
+
+
+def entrypoint_logging():
+    # As skyrl_entrypoint: the audit file, then the trainer's logging setup (Loguru's enqueue=True stderr sink).
+    from skyrl.train.utils import utils
+    if hasattr(utils, "add_rollout_audit_log"):
+        utils.add_rollout_audit_log(os.path.join(tempfile.mkdtemp(), "coordinator.log"))
+    utils.configure_ray_worker_logging()
+
+
+def worker_classes():
+    from skyrl.backends.skyrl_train.workers.megatron.megatron_worker import PolicyWorker as native
+    from isoexec.integrations.skyrl.workers import PolicyWorker as isoexec
+    return dict(native=native, isoexec=isoexec)
+
+
+def export_all():
+    for cls in worker_classes().values():
+        cloudpickle.dumps(cls.__ray_metadata__.modified_class)         # Ray's export_actor_class
+
+
+@ray.remote(num_cpus=0)
+def entrypoint():
+    entrypoint_logging()
+    export_all()
+    from skyrl.backends.skyrl_train.workers.megatron import megatron_worker
+    found = dict(entrypoint_patched=hasattr(megatron_worker.MegatronPolicyWorkerBase, "_glm_observed_init_model"))
+    for arm, cls in worker_classes().items():
+        class Probe(cls.__ray_metadata__.modified_class.__mro__[1]):
+            def __init__(self):
+                pass
+
+            def runs_observer(self):
+                # Ray's tracing wrapper holds the init_model it calls in a closure cell.
+                from skyrl.backends.skyrl_train.workers.megatron import megatron_worker as mw
+                held = [c.cell_contents for c in type(self).init_model.__closure__ if callable(c.cell_contents)]
+                base = mw.MegatronPolicyWorkerBase
+                observed = base.__dict__.get("_glm_observed_init_model") not in (None, base.init_model)
+                return [observed, "observer" if held[0] is base.init_model else held[0].__qualname__]
+        found[arm] = ray.get(ray.remote(num_cpus=0)(Probe).remote().runs_observer.remote())
+    return found
+
+
+entrypoint_logging()
+export_all()
+if sys.argv[1] == "ray":
+    ray.init(num_cpus=2, num_gpus=0, include_dashboard=False, _temp_dir=sys.argv[2], runtime_env=dict(
+        env_vars={k: os.environ[k] for k in ("PYTHONPATH", "GLM_VLLM_EVENTS", "CUDA_VISIBLE_DEVICES")}))
+    print(json.dumps(ray.get(entrypoint.remote())))
+    ray.shutdown()
+'''
+
+
+@pytest.mark.parametrize("ray_cluster", [False, True], ids=["export", "actors"])
+def test_observed_trainer_classes_export_and_their_actors_run_the_hook(tmp_path, ray_cluster):
+    """The observer must not make SkyRL's worker class unpicklable (native arm), and the trainer actors of both
+    arms must run its init_model hook."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    pytest.importorskip("skyrl.train.utils.utils")
+    root = Path(__file__).resolve().parents[4]
+    observer = root / "examples" / "skyrl" / "glm53_flash_observer"
+    events = tmp_path / "events"
+    events.mkdir()
+    env = dict(os.environ, GLM_VLLM_EVENTS=str(events), CUDA_VISIBLE_DEVICES="",
+               PYTHONPATH=os.pathsep.join([str(observer), str(root), os.environ.get("PYTHONPATH", "")]))
+    ray_tmp = tempfile.mkdtemp(prefix="rt", dir="/tmp")          # Ray's socket paths must stay short
+    try:
+        done = subprocess.run([sys.executable, "-c", OBSERVED_TRAINER, "ray" if ray_cluster else "export", ray_tmp],
+                              env=env, capture_output=True, text=True, timeout=600, cwd=tmp_path)
+    finally:
+        import shutil
+        shutil.rmtree(ray_tmp, ignore_errors=True)
+    assert done.returncode == 0, done.stderr[-3000:]
+    if ray_cluster:
+        # The native actor calls the observer's wrapper directly; IsoExec's init_model reaches it through super().
+        assert json.loads(done.stdout.splitlines()[-1]) == dict(
+            entrypoint_patched=False, native=[True, "observer"], isoexec=[True, "IsoExecPolicyWorker.init_model"])

@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import sys
 import time
+import types
 
 _active = ContextVar("glm_vllm_real_requests", default=None)
 _part = ContextVar("glm_vllm_piecewise", default=False)
@@ -23,7 +24,24 @@ def emit(event, **values):
 
 def patch(cls, name, body):
     old = getattr(cls, name)
-    setattr(cls, name, functools.wraps(old)(lambda self, *a, **kw: body(old, self, *a, **kw)))
+    wrapper = functools.wraps(old)(lambda self, *a, **kw: body(old, self, *a, **kw))
+    if isinstance(old, types.FunctionType) and old.__module__ == cls.__module__:
+        # A Ray actor class made at import, before this patch, holds the original. Its qualified name now names
+        # the wrapper, so cloudpickle would pickle it by value with its module's globals (Loguru's enqueue=True
+        # sink holds a SimpleQueue, which refuses). An alias keeps it picklable by reference.
+        alias = f"_glm_observed_{name}"
+        setattr(cls, alias, old)
+        old.__qualname__ = f"{cls.__qualname__}.{alias}"
+    setattr(cls, name, wrapper)
+
+
+def in_ray_actor():
+    """Whether this process hosts a Ray actor (the actor ID is set before Ray unpickles the actor's class)."""
+    ray = sys.modules.get("ray")
+    try:
+        return ray is not None and ray.is_initialized() and ray.get_runtime_context().get_actor_id() is not None
+    except Exception:
+        return False
 
 
 def cache(old, self, request, *args, **kwargs):
@@ -186,6 +204,11 @@ def placement_hook(side):
     return observe
 
 
+# Patched only inside Ray actors. The process that creates the trainer actors pickles their class, which holds
+# the original method by reference; each actor then resolves that reference to its own patched method, so the
+# hook runs whether the arm's worker class is SkyRL's (native) or IsoExec's subclass.
+actor_only = {"skyrl.backends.skyrl_train.workers.megatron.megatron_worker"}
+
 hooks = {
     "vllm.v1.worker.gpu_worker": [("Worker", "init_device", placement_hook("engine")),
                                 ("Worker", "load_model", loaded_model), ("Worker", "sleep", slept)],
@@ -213,6 +236,8 @@ class AfterImport(importlib.abc.MetaPathFinder):
         execute = spec.loader.exec_module
         def load(module):
             execute(module)
+            if fullname in actor_only and not in_ray_actor():
+                return
             for cls, method, body in self.selected[fullname]:
                 patch(getattr(module, cls), method, body)
         spec.loader.exec_module = load
