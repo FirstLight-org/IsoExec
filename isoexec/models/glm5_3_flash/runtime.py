@@ -339,15 +339,20 @@ class MoeHolder(Holder):
             del self.experts._modules[key]
         return len(gone)
 
-    def mark_ep_summed(self) -> None:
-        """EP > 1 on the trainer: ``ep.ep_moe_train`` already sums the router's and the shared expert's gradients
-        over the EP group in rank order (every rank the same bits), so Megatron must not reduce them over the ranks
-        of that group again: they are reduced as expert tensors (``allreduce = False``: over the expert
-        data-parallel group, the replicas of the EP group). They stay whole on every EP rank (``ep_replicated``: the
-        weight stream sends them as they are, not as EP-held experts)."""
-        for p in (*self.gate.parameters(), *self.shared_experts.parameters()):
+    def mark_ep_summed(self, group=None) -> None:
+        """EP > 1 on the trainer: the router's and the shared expert's gradients are summed over the EP group in rank
+        order (every rank the same bits) -- once per step by the trainer's finalizer (``ep_step_sum``, over
+        ``group``) or, where it does not run, in every microbatch's backward (``bf16_training._Home``) -- so
+        Megatron must not reduce them over the ranks of that group again: they are reduced as expert tensors
+        (``allreduce = False``: over the expert data-parallel group, the replicas of the EP group). They stay whole
+        on every EP rank (``ep_replicated``: the weight stream sends them as they are, not as EP-held experts)."""
+        from isoexec.ops.collectives import ep_step_sum
+
+        params = (*self.gate.parameters(), *self.shared_experts.parameters())
+        for p in params:
             p.allreduce = False
             p.ep_replicated = True
+        ep_step_sum.register(params, group)
 
     def weights(self, prefix: str):
         from .seams import MoeWeights
@@ -544,7 +549,7 @@ class GlmLayer(_Member, Component):
             for name, tensor in self.weights().trainable().items():
                 tensor.requires_grad_(not (frozen and name.startswith("mlp.experts.")))
             if placement.ep.size > 1 and not self.is_dense:
-                self.mlp.mark_ep_summed()
+                self.mlp.mark_ep_summed(placement.ep.group)
             if self.deployment.projection == "fp8_checkpoint":
                 # the weight stream carries the operands; an engine holds no FP8 master, so none is streamed
                 # (``sync/weight_source``: a role its holder names in ``trainer_only_roles`` is not streamed)

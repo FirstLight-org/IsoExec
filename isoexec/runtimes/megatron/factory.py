@@ -151,8 +151,18 @@ def wrap_ddp_and_optimizer(
             use_gloo_process_groups=False, pg_collection=groups,
         )
     config.no_sync_func = ddp.no_sync
+    # EP-replicated parameters (``ep_step_sum.register``: GLM's router and shared expert) accumulate each rank's
+    # partial over the step's microbatches and are summed over their EP group once, before Megatron's own
+    # finalization; with overlapped DP reduction (buckets reduced during backward) they keep per-microbatch sums.
+    from isoexec.ops.collectives import ep_step_sum
+
+    sites = [] if ddp_config.overlap_grad_reduce else ep_step_sum.defer([model])
+    if sites:
+        print(f"[ISOEXEC-EP-SUM] {sum(len(p) for _, p in sites)} EP-replicated parameters "
+              f"({sum(q.numel() for _, p in sites for q in p)} elements) summed once per step", flush=True)
     config.finalize_model_grads_func = load_timers.first_call(
-        partial(finalize_model_grads, pg_collection=groups), "trainer.first_backward", emit_side="trainer")
+        ep_step_sum.finalizer(partial(finalize_model_grads, pg_collection=groups), sites),
+        "trainer.first_backward", emit_side="trainer")
     lap("trainer.ddp_optimizer")
     return ddp, optimizer
 

@@ -133,12 +133,17 @@ def scheduled_training_roots(grouped, bounds, w, target_batch, route):
     return project_experts(grouped, plan, w, target_batch)
 
 
-def owner_roots(rows, local_ids, w, target_batch):
+def owner_root_rows(rows, local_ids, w, target_batch):
+    """The owner's BF16 roots in receive order (``owner_roots`` widens them)."""
     if not rows.shape[0]:
-        return rows.float()
+        return rows
     plan = ops.route(local_ids.reshape(-1, 1).to(torch.int32).contiguous(), len(w.experts))
     result = _grouped_roots(rows, plan, w, target_batch)
-    return result.index_select(0, plan.restore.view(-1).long()).float()
+    return result.index_select(0, plan.restore.view(-1).long())
+
+
+def owner_roots(rows, local_ids, w, target_batch):
+    return owner_root_rows(rows, local_ids, w, target_batch).float()
 
 
 def local_moe(x, w, target_batch):
