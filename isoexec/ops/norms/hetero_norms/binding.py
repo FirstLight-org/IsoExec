@@ -16,7 +16,7 @@ class Side:
 
     def __init__(self, arch: str):
         self.arch = arch
-        self._ext = None
+        self._ext, self._ready = None, False
         #: ``norms_sm90/ops.py`` on this side's extension: rms_norm, add_rms_norm_fused, gated_rms_norm, ...
         self.ops = hs.rebind("isoexec.ops.norms.norms_sm90.ops", f"{__package__}._ops_{arch}",
                              extension=self.ext, RECIPE_VERSION=recipe.VERSION)
@@ -29,27 +29,44 @@ class Side:
         return self._ext
 
     def ext(self):
-        """The extension, for RUNNING: refuses the other generation's device."""
-        if self._ext is None:
+        """The extension, for RUNNING: refuses the other generation's device (checked once, on the first use;
+        from then on the rebound binding reads the loaded extension without a Python frame)."""
+        if not self._ready:
             hs.require_device(self.arch, f"norms_{'sm90_100' if self.arch == 'sm90' else 'sm100_90'}")
             self.build()
+            self.ops.extension = hs.constant(self._ext)
+            self._ready = True
         return self._ext
 
     # ---- the callables ``ops/norms/resolve.py`` binds (signatures of ``norms_sm90/integration.py``)
+    # Each factory closes over the module function itself, as ``norms_sm90/integration.py`` does: the same
+    # number of Python frames per call as the family's bound callable.
     def rms(self, zero_centered: bool):
         """``fn(x, w, eps) -> y``."""
-        ops = self.ops
-        return lambda x, w, eps: ops.rms_norm(x, w, eps, zero_centered)
+        rms_norm = self.ops.rms_norm
+
+        def fn(x, w, eps):
+            return rms_norm(x, w, eps, zero_centered)
+
+        return fn
 
     def add_rms(self, zero_centered: bool):
         """``fn(x, residual, w, eps) -> (y, h)``; ``h = rn_bf16(residual + x)`` is the stored stream."""
-        ops = self.ops
-        return lambda x, residual, w, eps: ops.add_rms_norm_fused(x, residual, w, eps, zero_centered)
+        add_rms_norm_fused = self.ops.add_rms_norm_fused
+
+        def fn(x, residual, w, eps):
+            return add_rms_norm_fused(x, residual, w, eps, zero_centered)
+
+        return fn
 
     def gated(self, zero_centered: bool = True):
         """``fn(x [T, hv, dv], z [T, hv, dv], w, eps) -> [T, hv * dv]``."""
-        ops = self.ops
-        return lambda x, z, w, eps: ops.gated_rms_norm(x, z, w, eps, zero_centered)
+        gated_rms_norm = self.ops.gated_rms_norm
+
+        def fn(x, z, w, eps):
+            return gated_rms_norm(x, z, w, eps, zero_centered)
+
+        return fn
 
 
 @lru_cache(None)

@@ -157,4 +157,7 @@ def test_a_side_refuses_to_run_on_the_other_device(monkeypatch):
 
     monkeypatch.setattr(core_arch, "live_device_arch", lambda: "sm90")
     with pytest.raises(RuntimeError, match="runs on sm100 devices"):
-        Side.ext(type("S", (), {"arch": "sm100", "_ext": None})())
+        Side.ext(type("S", (), {"arch": "sm100", "_ext": None, "_ready": False})())
+    # ... also when the extension was already BUILT in this process (building is allowed anywhere)
+    with pytest.raises(RuntimeError, match="runs on sm100 devices"):
+        Side.ext(type("S", (), {"arch": "sm100", "_ext": object(), "_ready": False})())

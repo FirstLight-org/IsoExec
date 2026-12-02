@@ -14,7 +14,7 @@ from isoexec.ops.attention import hetero_recipe_gate as recipe
 class Side:
     def __init__(self, arch: str):
         self.arch = arch
-        self._ext = None
+        self._ext, self._ready = None, False
         side = self
 
         class _Gate(torch.autograd.Function):
@@ -30,6 +30,8 @@ class Side:
                 return (dx if ctx.needs_input_grad[0] else None), (dg if ctx.needs_input_grad[1] else None)
 
         self._fn = _Gate
+        #: what ``ops/attention/resolve.py`` binds under the class
+        self.sigmoid_gate = self._entry()
 
     def build(self):
         if self._ext is None:
@@ -37,21 +39,32 @@ class Side:
         return self._ext
 
     def ext(self):
-        if self._ext is None:
+        """For RUNNING: refuses the other generation's device (checked once, on the first use)."""
+        if not self._ready:
             hs.require_device(self.arch, f"gate_{'sm90_100' if self.arch == 'sm90' else 'sm100_90'}")
             self.build()
+            self._ready = True
         return self._ext
 
-    def sigmoid_gate(self, o: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        """``rn_bf16(o * sigmoid(gate))``; ``gate`` holds ``o``'s elements in ``o``'s order (any view of them)."""
-        if not (o.is_cuda and gate.is_cuda and o.dtype == torch.bfloat16 and gate.dtype == torch.bfloat16
-                and o.numel() == gate.numel()):
-            raise ValueError("attention.gate of the heterogeneous class takes bf16 CUDA operands of one size; "
-                             f"got {o.dtype}{tuple(o.shape)} / {gate.dtype}{tuple(gate.shape)}")
-        g = gate if gate.shape == o.shape else gate.view(o.shape) if _viewable(gate, o) else gate.reshape(o.shape)
-        if torch.is_grad_enabled() and (o.requires_grad or g.requires_grad):
-            return self._fn.apply(o, g)
-        return self.ext().sigmoid_gate(o, g)
+    def _entry(self):
+        """``fn(o, gate) -> rn_bf16(o * sigmoid(gate))``; ``gate`` holds ``o``'s elements in ``o``'s order (any
+        view of them). One Python frame per call and no operand check of its own on the common path: the kernel's
+        host entry (``csrc/host.cpp``) refuses anything but bf16 CUDA operands of one shape on one device."""
+        autograd, grad_enabled, kernel = self._fn, torch.is_grad_enabled, []
+
+        def sigmoid_gate(o: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            if gate.shape != o.shape:
+                if gate.numel() != o.numel():
+                    raise ValueError("attention.gate of the heterogeneous class takes bf16 CUDA operands of one size; "
+                                     f"got {o.dtype}{tuple(o.shape)} / {gate.dtype}{tuple(gate.shape)}")
+                gate = gate.view(o.shape) if _viewable(gate, o) else gate.reshape(o.shape)
+            if grad_enabled() and (o.requires_grad or gate.requires_grad):
+                return autograd.apply(o, gate)
+            if not kernel:
+                kernel.append(self.ext().sigmoid_gate)
+            return kernel[0](o, gate)
+
+        return sigmoid_gate
 
 
 def _viewable(gate, o) -> bool:

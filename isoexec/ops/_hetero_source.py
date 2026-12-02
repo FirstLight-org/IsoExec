@@ -287,6 +287,17 @@ def rebind(module: str, name: str, **overrides: Any):
     return mod
 
 
+def constant(value: Any):
+    """A zero-argument callable that returns ``value`` without a Python frame.
+
+    A rebound family binding calls its ``extension()`` accessor on every launch; the family's is an lru_cache
+    (C). A side first binds a checking method there (device arch, lazy build) and swaps this in once the
+    extension is loaded, so the class's entry points cost no more host time per call than the family's."""
+    import itertools
+
+    return itertools.repeat(value).__next__
+
+
 def require_device(arch: str, what: str) -> None:
     """Refuse to RUN a side's kernels on the other generation's device (building them is fine anywhere)."""
     from isoexec.core.arch import live_device_arch
@@ -297,5 +308,5 @@ def require_device(arch: str, what: str) -> None:
                            f"device is {live!r}")
 
 
-__all__ = ["MUFU_IDENTICAL", "TOOLKIT", "ToolkitError", "approx_ops", "build", "build_dir", "compare_targets",
+__all__ = ["MUFU_IDENTICAL", "TOOLKIT", "ToolkitError", "approx_ops", "build", "build_dir", "compare_targets", "constant",
            "files_digest", "fp_census", "ptx", "ptx_body", "rebind", "recipe_digest", "require_device", "require_toolkit", "toolkit_release"]

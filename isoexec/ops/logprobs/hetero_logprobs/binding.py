@@ -15,8 +15,8 @@ class Side:
 
     def __init__(self, arch: str):
         self.arch = arch
-        self._ext = None
-        self._shard = None
+        self._ext = self._shard = None
+        self._ready = self._shard_ready = False
         self.ops = hs.rebind("isoexec.ops.logprobs.logprobs_sm90.ops", f"{__package__}._ops_{arch}",
                              extension=self.ext, shard_extension=self.shard_ext, RECIPE_VERSION=recipe.VERSION)
         self.integration = hs.rebind("isoexec.ops.logprobs.logprobs_sm90.integration",
@@ -39,15 +39,21 @@ class Side:
         hs.require_device(self.arch, f"logprobs_{'sm90_100' if self.arch == 'sm90' else 'sm100_90'}")
 
     def ext(self):
-        if self._ext is None:
+        """For RUNNING: the device arch is checked once, on the first use; from then on the rebound binding
+        reads the loaded extension without a Python frame."""
+        if not self._ready:
             self._require()
             self.build()
+            self.ops.extension = hs.constant(self._ext)
+            self._ready = True
         return self._ext
 
     def shard_ext(self):
-        if self._shard is None:
+        if not self._shard_ready:
             self._require()
             self.build_shard()
+            self.ops.shard_extension = hs.constant(self._shard)
+            self._shard_ready = True
         return self._shard
 
 

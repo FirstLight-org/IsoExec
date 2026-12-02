@@ -40,7 +40,7 @@ class Side:
 
     def __init__(self, arch: str):
         self.arch = arch
-        self._ext = None
+        self._ext, self._ready = None, False
         self._tables: dict[tuple, Any] = {}
         self.ops = hs.rebind("isoexec.ops.attention.rope_sm90.ops", f"{__package__}._ops_{arch}",
                              extension=self.ext, build_table=self.build_table, RECIPE_VERSION=recipe.VERSION)
@@ -52,9 +52,13 @@ class Side:
         return self._ext
 
     def ext(self):
-        if self._ext is None:
+        """For RUNNING: the device arch is checked once, on the first use; from then on the rebound binding
+        reads the loaded extension without a Python frame."""
+        if not self._ready:
             hs.require_device(self.arch, f"rope_{'sm90_100' if self.arch == 'sm90' else 'sm100_90'}")
             self.build()
+            self.ops.extension = hs.constant(self._ext)
+            self._ready = True
         return self._ext
 
     # -- table -------------------------------------------------------------------------------------------

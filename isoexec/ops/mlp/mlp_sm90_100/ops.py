@@ -6,9 +6,9 @@ from isoexec.ops.mlp.hetero_act.binding import side
 from isoexec.ops.mlp.mlp_sm90_100.spec import ARCH
 
 
-def silu_mul(g, u):
-    """``silu(g) * (u + 0.0)`` under the class recipe (bf16 CUDA operands of one shape)."""
-    return side(ARCH).silu_mul(g, u)
+#: ``silu(g) * (u + 0.0)`` under the class recipe (bf16 CUDA operands of one shape): this side's bound entry
+#: point itself, not a wrapper around it (one Python frame per call). Importing this builds nothing.
+silu_mul = side(ARCH).silu_mul
 
 
 def build() -> str:
