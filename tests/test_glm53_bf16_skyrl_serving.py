@@ -110,6 +110,7 @@ def test_remote_wave_uses_independent_generate_requests(tmp_path, monkeypatch):
                     ) as client:
                         output = tmp_path / "samples.jsonl"
                         record = await wave(client, rows, 4, 1024, model, output)
+                        assert record["seconds"] == (record["client_end_ns"] - record["client_begin_ns"]) * 1e-9
                         captures = list(handler.events)
                         for n in (2, 23, 95, 127):
                             used = rows[:(n + 3) // 4]

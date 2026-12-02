@@ -70,4 +70,4 @@ Use `--load-waves 32/0 32/1 64/0 64/1` in a fresh output directory for the two l
   "$RUN_ROOT/native-four-layer-BS128" "$RUN_ROOT/isoexec-four-layer-BS128"
 ```
 
-Each returned sample has its own token IDs, logprobs and finish reason. The client timing includes generation, HTTP and local detokenization. The event window also covers writing that wave’s trajectories. The four-layer model exercises the production serving path on one rank. Full-model quality, distributed communication and end-to-end training are measured separately.
+Each returned sample has its own token IDs, logprobs and finish reason. The client timing includes generation, HTTP and local detokenization. The event windows in harness `018a099a` also include writing that wave’s trajectories. New receipts use the exact client-call clock bounds for both the timing and event window. The four-layer model exercises the production serving path on one rank. Full-model quality, distributed communication and end-to-end training are measured separately.

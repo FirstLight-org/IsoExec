@@ -161,9 +161,10 @@ async def wave(client, rows, repeats, limit, model, output, *, offered=None):
             trajectories = trajectories[:offered]
             request["prompt_token_ids"] = request["prompt_token_ids"][:offered]
             sample_counts["samples_by_prompt"] = [repeats] * (len(rows) - 1) + [offered - (len(rows) - 1) * repeats]
-    begin = perf_counter()
+    begin = monotonic_ns()
     result = await client.generate(request, model=model)
-    elapsed = perf_counter() - begin
+    end = monotonic_ns()
+    elapsed = (end - begin) * 1e-9
     ids, logs = result["response_ids"], result["response_logprobs"]
     stops, texts = result["stop_reasons"], result["responses"]
     if logs is None or any(len(x) != len(trajectories) for x in (ids, logs, stops, texts)):
@@ -183,6 +184,8 @@ async def wave(client, rows, repeats, limit, model, output, *, offered=None):
     generated = sum(lengths)
     return dict(
         seconds=elapsed,
+        client_begin_ns=begin,
+        client_end_ns=end,
         generated=generated,
         output_tok_s=generated / elapsed,
         lengths=lengths,
@@ -283,7 +286,6 @@ async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *,
                         continue
                     await client.reset_prefix_cache()
                     prompts = rows[96:97] if size == 1 else rows[r * 32 : r * 32 + (size + repeats - 1) // repeats]
-                    begin = monotonic_ns()
                     rec = await wave(
                         client, prompts, 1 if size == 1 else repeats, limit, model, out / f"bs{size}-r{r}-trajectories.jsonl",
                         offered=size,
@@ -291,7 +293,7 @@ async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *,
                     rec.update(round=r)
                     if load_limit:
                         from skyrl_load_observations import wave_dispatch
-                        rec.update(wave_dispatch(out / "events", begin, monotonic_ns()))
+                        rec.update(wave_dispatch(out / "events", rec["client_begin_ns"], rec["client_end_ns"]))
                     print(json.dumps(rec), file=f, flush=True)
                     print(f"SkyRL BS={size} round={r}, {rec['generated']} tokens in {rec['seconds']:.3f}s", flush=True)
                     if size == primary:
@@ -430,8 +432,11 @@ async def run(args):
         # any EngineCore or model worker orphaned during the frontend's shutdown.
         server.wait()
         loop.remove_signal_handler(signal.SIGTERM)
+    primary = meta["primary_batch"]
+    measured = [json.loads(line) for line in (out / "rounds.jsonl").read_text().splitlines()]
+    primary_rounds = sum(row["requests"] == primary for row in measured)
     (out / "rollout.json").write_text(
-        json.dumps(dict(**meta, init_s=init, generated_tok_s=throughput, primary_rounds=2), indent=2) + "\n"
+        json.dumps(dict(**meta, init_s=init, generated_tok_s=throughput, primary_rounds=primary_rounds), indent=2) + "\n"
     )
 
 
