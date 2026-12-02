@@ -208,6 +208,7 @@ class Deployment:
     latent_cache: str = "bf16"        #: both SkyRL recipes set kv_cache_dtype=bfloat16; "fp8" is the switch
     pooled_keys: str = "bf16"         #: indexer pooled keys as the region declares; switch point for an FP8 selector
     projection: str = "fp8_checkpoint"
+    kda_state_cache: str = "token_paged"  # engine storage only; both forms execute the same recurrence
     prefix_caching: bool = True
     chunked_prefill: bool = True
     cuda_graphs: bool = True
@@ -352,6 +353,10 @@ def admit_trainer(g: GlmGeometry, d: Deployment, declared: dict | None = None) -
 
 def admit(g: GlmGeometry, d: Deployment) -> None:
     """Refuse, by name, a deployment this package does not execute: the shared part, then each side's placement."""
+    if d.kda_state_cache not in ("token_paged", "mamba_align"):
+        raise GlmConfigError("GLM_KDA_CACHE", f"unknown KDA storage {d.kda_state_cache!r}")
+    if d.kda_state_cache == "mamba_align" and (g.checkpoint_fp8 or d.latent_cache != "bf16" or not d.prefix_caching):
+        raise GlmConfigError("GLM_KDA_CACHE", "mamba_align requires the BF16 release and BF16 prefix caching")
     if d.latent_cache not in LATENT_CACHES:
         raise GlmConfigError("GLM_LATENT_CACHE", f"{d.latent_cache!r}; one of {LATENT_CACHES}")
     if d.pooled_keys != "bf16":

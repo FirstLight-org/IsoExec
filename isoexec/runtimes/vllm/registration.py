@@ -140,7 +140,13 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
     meta = source.build_meta(raw_config)
     hybrid = any(isinstance(module, isoexec.nn.GDN) for module in meta.modules())
     declared = model_engine_settings(meta)
-    overrides["architectures"] = [NATIVE_ARCH if hybrid else NATIVE_DENSE_ARCH]
+    native_layout = getattr(meta, "engine_mamba_state_layout", None)
+    mamba = native_layout(int(kwargs.get("tensor_parallel_size", 1))) if callable(native_layout) else None
+    if mamba is not None:
+        settings["mamba_state_layout"] = mamba
+        kwargs["mamba_cache_mode"] = "align"
+        kwargs["prefix_match_unit"] = mamba["hash_block_size"]
+    overrides["architectures"] = [NATIVE_ARCH if hybrid or mamba is not None else NATIVE_DENSE_ARCH]
     if raw_config.get("quantization_config") is not None:
         # The package's checkpoint conversions read the stored encodings themselves (raw_config keeps
         # the declaration); vLLM must not also apply its own quantization method to the layers.

@@ -1,0 +1,45 @@
+{
+  "checkpoint": {
+    "source_commit": "4252e9031fd16b18049a1e7de8b17365413506c9",
+    "test": "isoexec/ops/kda/glm_sm100/tests/test_vllm_checkpoint.py::test_device_checkpoint_smoke",
+    "gpu": "NVIDIA B200, GPU-087b0f09-0d22-7908-e4cb-bb49fd81a455",
+    "physical_gpu": 5,
+    "gate_exit": 0,
+    "run": "shared-bf16-kda_native_checkpoint_smoke-20261201T203523394358",
+    "log_sha256": "2228969ebb941fc387d23a7a9c1211f7f652ec1b99c8a9bf15c4aa48e8a9c48a",
+    "pytest": "1 passed in 15.32s"
+  },
+  "released_layer": {
+    "source_commit": "d08344a9393f655c61ff36b42b181f31dcc3dfaa",
+    "test": "isoexec/ops/kda/glm_sm100/tests/test_vllm_checkpoint.py::test_released_layer_warm_cold_reset_and_refresh",
+    "gpu": "NVIDIA B200, GPU-51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+    "physical_gpu": 3,
+    "gate_exit": 0,
+    "run": "shared-bf16-kda_native_released_prefix-20261201T204408823718",
+    "log_sha256": "60c28c45d29ae78a9b9b973128d0c04b13af3c4584f2dfdec562f3bb45813f97",
+    "pytest": "1 passed in 14.99s",
+    "observation": {
+      "device": "NVIDIA B200",
+      "arena_bytes": 245457920,
+      "kda_layer": 0,
+      "heads": 64,
+      "cold_rows": 193,
+      "measured_additional_cuda_allocator_peak": 405671424,
+      "warm_hit": 192,
+      "warm_suffix_rows": 65,
+      "refreshed_rows": 193,
+      "full_reference": "GLM trainer, gradient-enabled",
+      "raw_device_words_checked": 1847296
+    }
+  },
+  "sparse_alias": {
+    "source_commit": "d7ac0008973a9c5a346c8aa76b89294a0a0e9d33",
+    "test": "isoexec/ops/attention/glm_kpool_sm100/tests/test_absorbed_gpu.py::test_sparse_bf16_interleaved_allocator_planes_match_compact_pages",
+    "gpu": "NVIDIA B200, GPU-51c31609-c1ae-1fa6-14b9-da2a172ffd67",
+    "physical_gpu": 3,
+    "gate_exit": 0,
+    "run": "shared-bf16-kda_sparse_alias-20261201T204426399976",
+    "log_sha256": "657896bf060d777b34212c7bd956e87e1ccfc2a1938e83c12f8e56196a05cc92",
+    "pytest": "1 passed in 53.36s"
+  }
+}

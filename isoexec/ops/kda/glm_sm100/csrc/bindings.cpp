@@ -228,7 +228,8 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
          const c10::optional<at::Tensor> &rec, const c10::optional<at::Tensor> &slot_in,
          const c10::optional<at::Tensor> &slot_out, const c10::optional<at::Tensor> &carry,
          const c10::optional<at::Tensor> &gate_bias, const c10::optional<at::Tensor> &gate_A, double gate_lb,
-         const c10::optional<at::Tensor> &has_initial) {
+         const c10::optional<at::Tensor> &has_initial, const c10::optional<at::Tensor> &checkpoint_offsets,
+         const c10::optional<at::Tensor> &checkpoint_slots) {
   const c10::cuda::CUDAGuard guard(q.device());
   FwdParams p{};
   p.q_stride = q.stride(0);
@@ -271,6 +272,19 @@ void fwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at
   p.save_Kg = opt<uint16_t>(save_Kg);
   bind_records(p.plan, rec, slot_in, p.H, has_initial);
   p.slot_out = opt<const int>(slot_out);
+  TORCH_CHECK(checkpoint_offsets.has_value() == checkpoint_slots.has_value(),
+              "KDA checkpoint needs both offsets and destination slots");
+  if (checkpoint_offsets) {
+    TORCH_CHECK(rec.has_value(), "KDA checkpoint requires engine state");
+    for (const auto *tensor : {&*checkpoint_offsets, &*checkpoint_slots}) {
+      TORCH_CHECK(tensor->device() == q.device() && tensor->scalar_type() == at::kInt &&
+                  tensor->is_contiguous() && tensor->sizes() == at::IntArrayRef({p.plan.nseq}),
+                  "KDA checkpoint offsets and slots must be contiguous int32 vectors, one entry per request");
+    }
+    p.checkpoint_offsets = ptr<const int>(*checkpoint_offsets);
+    p.checkpoint_slots = ptr<const int>(*checkpoint_slots);
+    p.record_capacity = int(rec->size(0));
+  }
   p.carry = opt<char>(carry);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (run_intra && maxch > 0) {
@@ -463,7 +477,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("run_state"), pybind11::arg("save_X"), pybind11::arg("save_KK"), pybind11::arg("save_Xu"),
         pybind11::arg("save_Kg"), pybind11::arg("rec"), pybind11::arg("slot_in"), pybind11::arg("slot_out"),
         pybind11::arg("carry"), pybind11::arg("gate_bias") = pybind11::none(), pybind11::arg("gate_A") = pybind11::none(), pybind11::arg("gate_lb") = -5.0,
-        pybind11::arg("has_initial") = pybind11::none());
+        pybind11::arg("has_initial") = pybind11::none(),
+        pybind11::arg("checkpoint_offsets") = pybind11::none(), pybind11::arg("checkpoint_slots") = pybind11::none());
   m.def("decode", &kda_sm100::decode);
   m.def("bwd", &kda_sm100::bwd);
   m.def("gate_fwd", &kda_sm100::gate_fwd);

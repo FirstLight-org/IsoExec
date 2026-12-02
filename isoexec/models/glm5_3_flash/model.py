@@ -97,6 +97,7 @@ class EngineCall:
     null_slot: int = -1
     valid: torch.Tensor | None = None
     paged_step: object | None = None
+    native_mamba: object | None = None
 
 
 @dataclass

@@ -99,7 +99,7 @@ __global__ void snapshot_crossed_slots(FwdParams p, char *snapshots) {
   for (int64_t i = tid; i < bytes / 16; i += blockDim.x) out[i] = in[i];
 }
 
-template <bool REC, bool SNAPSHOT = false>
+template <bool REC, bool SNAPSHOT = false, bool CHECKPOINT = false>
 __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p, const char *snapshots = nullptr) {
   extern __shared__ __align__(128) char smem[];
   const int n = blockIdx.y;
@@ -166,6 +166,27 @@ __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p, const ch
     }
     cp_wait<1>();
     __syncthreads();
+
+    // An allocator-owned immutable prefix ends immediately before this chunk.
+    // Sh already contains rn(S) in the following chunk's exact operand layout.
+    if constexpr (CHECKPOINT) {
+      const int offset = p.plan.chunk_tok[chunk] - p.plan.cu[n];
+      if (offset > 0 && offset == p.checkpoint_offsets[n]) {
+        const int slot = p.checkpoint_slots[n];
+        if (slot > 0 && slot < p.record_capacity && slot != s_out) {
+          char *checkpoint = p.plan.rec.rec(slot, h);
+          #pragma unroll
+          for (int nt = 0; nt < 8; ++nt) s_store_tile(checkpoint, S[nt], warp, vs * (BV / 8) + nt, lane);
+          uint16_t *image = reinterpret_cast<uint16_t *>(checkpoint + Rec::SH);
+          for (int idx = tid; idx < BV * (D / 8); idx += THREADS) {
+            const int v = idx / (D / 8), ch = idx % (D / 8);
+            *reinterpret_cast<uint4 *>(image + int64_t(vs * BV + v) * D + ch * 8) =
+                *reinterpret_cast<const uint4 *>(Sh.chunk(v, ch));
+          }
+          if (vs == 0 && tid == 0) *p.plan.rec.pos(slot, h) = p.plan.seq_pos[n] + offset;
+        }
+      }
+    }
 
     // d and the o seed: rows j in block mt, value columns 32 nh .. + 31
     float dacc[4][4] = {}, oacc[4][4] = {};
@@ -359,10 +380,15 @@ void state_launch(const FwdParams &p, const char *snapshots, cudaStream_t stream
   std::call_once(attr[unsigned(attr_dev) % 64u], [&] {
     cudaFuncSetAttribute(state_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     cudaFuncSetAttribute(state_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    cudaFuncSetAttribute(state_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    cudaFuncSetAttribute(state_kernel<true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     cudaFuncSetAttribute(state_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
   });
   dim3 grid(p.H * (D / BV), p.plan.nseq);
-  if (snapshots) state_kernel<true, true><<<grid, THREADS, SMEM, stream>>>(p, snapshots);
+  // A native prefix checkpoint export is the only caller of the CHECKPOINT instantiations.
+  if (p.checkpoint_slots && snapshots) state_kernel<true, true, true><<<grid, THREADS, SMEM, stream>>>(p, snapshots);
+  else if (p.checkpoint_slots) state_kernel<true, false, true><<<grid, THREADS, SMEM, stream>>>(p);
+  else if (snapshots) state_kernel<true, true><<<grid, THREADS, SMEM, stream>>>(p, snapshots);
   else if (p.plan.rec.base) state_kernel<true><<<grid, THREADS, SMEM, stream>>>(p);
   else state_kernel<false><<<grid, THREADS, SMEM, stream>>>(p);
 }

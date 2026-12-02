@@ -44,7 +44,11 @@ class PagedCache:
 
     def latent_rows(self):
         """The latent cache as the leaf reads it: bf16 ``[blocks * 64, 512]`` or the fp8 records."""
-        return self.latent if self.fp8 else self.latent.view(-1, D_LAT)
+        if self.fp8 or self.latent.is_contiguous():
+            return self.latent if self.fp8 else self.latent.view(-1, D_LAT)
+        pitch = self.latent.stride(0) // D_LAT
+        count = (self.num_blocks - 1) * pitch + PAGE
+        return self.latent.as_strided((count, D_LAT), (D_LAT, 1))
 
 
 def block_shapes(fp8: bool):
@@ -62,8 +66,8 @@ def allocate(num_blocks: int, *, fp8: bool = False, device="cuda") -> PagedCache
                         for name, (rows, channels, dtype) in block_shapes(fp8).items()})
 
 
-def bind(cache_layers, *, fp8: bool) -> PagedCache | None:
-    """Alias vLLM's layer-compact buffers. Interleaved layouts use the existing private pool."""
+def bind(cache_layers, *, fp8: bool, interleaved=False) -> PagedCache | None:
+    """Alias compact pages. Native hybrid placement also permits an interleaved BF16 block pitch."""
     numbers = {layer.kv_cache.shape[0] for layer in cache_layers.values()}
     if len(numbers) != 1:
         raise ValueError("sparse cache tensors have different numbers of physical blocks")
@@ -74,7 +78,12 @@ def bind(cache_layers, *, fp8: bool) -> PagedCache | None:
         if raw.dtype != torch.uint8 or raw.numel() != blocks * rows * channels * dtype.itemsize:
             raise ValueError(f"unexpected storage for sparse cache {name}: {raw.shape}, {raw.dtype}")
         if not raw.is_contiguous():
-            return None
+            if not interleaved:
+                return None
+            if fp8:
+                raise ValueError("interleaved sparse cache requires BF16")
+            if raw.stride(0) % (channels * dtype.itemsize):
+                raise ValueError(f"interleaved {name} block pitch must be a whole number of {channels}-element rows")
         result[name] = raw.view(blocks, -1).view(dtype).view(blocks, rows, channels)
     return PagedCache(**result)
 
@@ -90,6 +99,13 @@ def write(cache: PagedCache, block_table, positions, *, latent=None, k=None, gat
     """Append tokens: row r of each operand goes to logical position ``positions[r]`` of block-table row
     ``block_table[r]``. The fp8 latent is quantized per token (the bytes do not depend on the batch). Capture-safe."""
     rows = cache_rows(block_table, positions)
+    if not cache.latent.is_contiguous():
+        block = rows // PAGE
+        offset = rows % PAGE
+        for data, plane in ((latent, cache.latent), (k, cache.k), (gate, cache.gate)):
+            if data is not None:
+                plane[block, offset] = data
+        return
     if latent is not None:
         if cache.fp8:
             cache.latent.view(-1, ab.FP8_BYTES).index_copy_(0, rows, ab.quantize_latent(latent))
@@ -106,6 +122,11 @@ def write_rows(cache: PagedCache, rows, latent, k, gate):
     indexer key and gate in one launch (pure copies, the same bytes)."""
     if cache.fp8:
         raise ValueError("write_rows serves the bf16 latent cache")
+    if not cache.latent.is_contiguous():
+        block, offset = rows // PAGE, rows % PAGE
+        for plane, data in ((cache.latent, latent), (cache.k, k), (cache.gate, gate)):
+            plane[block, offset] = data
+        return
     ops._sel().write_rows(cache.latent.view(-1, D_LAT), cache.k.view(-1, D_IDX), cache.gate.view(-1, D_IDX), rows,
                           latent.contiguous(), k.contiguous(), gate.contiguous())
 
@@ -142,6 +163,10 @@ def causal_members(block_table, positions):
 
 def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None, member_lengths=None):
     """Attention rows over the paged latent: ``q`` [R, H, 256], ``lists`` [R, KCAP] from ``select``."""
+    if not cache.latent.is_contiguous():
+        pitch = cache.latent.stride(0) // D_LAT
+        # Logical members stay in canonical order. A negative member remains padding.
+        lists = torch.where(lists >= 0, lists // PAGE * pitch + lists % PAGE, -1)
     return ab.glm_abs_decode(q.contiguous(), cache.latent_rows(), weight, lists.reshape(q.shape[0], ab.KCAP),
                              max_members=max_members, member_lengths=member_lengths)
 

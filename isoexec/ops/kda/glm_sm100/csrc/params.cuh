@@ -56,6 +56,8 @@ struct FwdParams {
   // Engine records (plan.rec.base != nullptr): output slots (negative = discard) and phase 1's carry
   // [N][H][Carry::BYTES].
   const int *slot_out;
+  const int *checkpoint_offsets, *checkpoint_slots;  // optional request-relative aligned prefix export
+  int record_capacity;
   char *carry;
   // Backward recompute saves (nullptr in the inference forward): S^ at each chunk start
   // [chunks][H][128 k][128 v] bf16 and the deltas d [T][H][128] bf16.

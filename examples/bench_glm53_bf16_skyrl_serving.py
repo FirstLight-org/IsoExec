@@ -45,15 +45,15 @@ LOAD_DEPLOYMENT = Path(__file__).parent / "skyrl/glm53_four_layer_load.json"
 LOAD_CACHE = 120 * 2**30
 
 
-def server_args(arm, checkpoint, port, *, short=False, load=False):
+def server_args(arm, checkpoint, port, *, short=False, load=False, deployment=None, cache_bytes=None):
     raw = checkpoint_config(checkpoint, short)
     if load:
-        kw = configure_arm(arm, checkpoint, raw, deployment=LOAD_DEPLOYMENT,
-                           settings=dict(tensor_parallel_size=1, kv_cache_memory_bytes=LOAD_CACHE))
+        kw = configure_arm(arm, checkpoint, raw, deployment=deployment or LOAD_DEPLOYMENT,
+                           settings=dict(tensor_parallel_size=1, kv_cache_memory_bytes=cache_bytes or LOAD_CACHE))
     elif short:
         graph = dict(engine_kwargs(checkpoint)["compilation_config"], cudagraph_capture_sizes=[1, 2, 4],
                      max_cudagraph_capture_size=4)
-        kw = configure_arm(arm, checkpoint, raw, deployment=SLICE_DEPLOYMENT,
+        kw = configure_arm(arm, checkpoint, raw, deployment=deployment or SLICE_DEPLOYMENT,
                            settings=dict(tensor_parallel_size=1, max_num_seqs=4, max_num_batched_tokens=256,
                                          kv_cache_memory_bytes=2 * 2**30, gpu_memory_utilization=0.8,
                                          compilation_config=graph))
@@ -77,7 +77,7 @@ def serve(args):
     load = args.four_layer_load
     short = args.qualification_4layer_1gpu or load
     count = 1 if short else 4
-    cli = server_args(args.arm, args.checkpoint, args.port, short=short, load=load)
+    cli = server_args(args.arm, args.checkpoint, args.port, short=short, load=load, deployment=args.deployment, cache_bytes=args.load_cache_bytes)
     from skyrl.backends.skyrl_train.inference_servers.utils import VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS
     from skyrl.backends.skyrl_train.inference_servers.vllm_server_actor import _build_and_serve_vllm_server
     from vllm import AsyncEngineArgs
@@ -95,6 +95,8 @@ def serve(args):
         "cache_dtype": cache.cache_dtype,
         "cache_bytes_per_rank": cache.kv_cache_memory_bytes,
         "prefix_cache": cache.enable_prefix_caching,
+        "mamba_cache_mode": cache.mamba_cache_mode,
+        "mamba_state_layout": (cfg.additional_config.get("isoexec") or {}).get("mamba_state_layout"),
         "prefix_match_unit": cache.prefix_match_unit,
         "chunked_prefill": scheduler.enable_chunked_prefill,
         "max_num_seqs": scheduler.max_num_seqs,
@@ -112,7 +114,7 @@ def serve(args):
         tp=count,
         ep=True,
         cache_dtype="bfloat16",
-        cache_bytes_per_rank=LOAD_CACHE if load else (2 if short else 12) * 2**30,
+        cache_bytes_per_rank=(args.load_cache_bytes or LOAD_CACHE) if load else (2 if short else 12) * 2**30,
         prefix_cache=True,
         prefix_match_unit=64,
         chunked_prefill=True,
@@ -150,8 +152,10 @@ def request_batch(rows, repeats, limit, model, version):
     ), [{"row": int(t.instance_id), "repeat": t.repetition_id} for t in expanded["trajectory_ids"]]
 
 
-async def wave(client, rows, repeats, limit, model, output, *, offered=None):
+async def wave(client, rows, repeats, limit, model, output, *, offered=None, greedy=False):
     request, trajectories = request_batch(rows, repeats, limit, model, client.weight_version)
+    if greedy:
+        request["sampling_params"]["temperature"] = 0.0
     sample_counts = {}
     if offered is not None:
         if not (len(rows) - 1) * repeats < offered <= len(trajectories):
@@ -268,7 +272,7 @@ async def routed_backend(backend_url, output_dir, timeout):
         process.close()
 
 
-async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *, short=False, load_limit=0, load_waves=None):
+async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *, short=False, load_limit=0, load_waves=None, prefix_probe=False):
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import RemoteInferenceClient
 
     async with RemoteInferenceClient(
@@ -298,6 +302,10 @@ async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *,
                     print(f"SkyRL BS={size} round={r}, {rec['generated']} tokens in {rec['seconds']:.3f}s", flush=True)
                     if size == primary:
                         results.append(rec)
+        if prefix_probe:
+            from skyrl_glm_prefix_probe import qualify
+
+            await qualify(client, wave, rows, model, out, alignment=64)
     return sum(r["generated"] for r in results) / sum(r["seconds"] for r in results) if results else None
 
 
@@ -337,6 +345,10 @@ async def run(args):
         "--port",
         str(args.port),
     ]
+    if args.deployment is not None:
+        cmd.extend(("--deployment", str(args.deployment.resolve())))
+    if args.load_cache_bytes is not None:
+        cmd.extend(("--load-cache-bytes", str(args.load_cache_bytes)))
     if load:
         cmd.append("--four-layer-load")
     elif short:
@@ -364,8 +376,8 @@ async def run(args):
         import isoexec
         meta["harness_commit"] = meta["isoexec_commit"]
         meta["isoexec_commit"] = subprocess.check_output(["git","rev-parse","HEAD"], cwd=Path(isoexec.__file__).parent, text=True).strip()
-        meta.update(load_token_limit=args.load_token_limit, load_waves=args.load_waves, fixed_cache_bytes=LOAD_CACHE,
-                    policy_deployment_sha256=sha256(LOAD_DEPLOYMENT.read_bytes()).hexdigest(),
+        meta.update(load_token_limit=args.load_token_limit, load_waves=args.load_waves, fixed_cache_bytes=args.load_cache_bytes or LOAD_CACHE,
+                    policy_deployment_sha256=sha256((args.deployment or LOAD_DEPLOYMENT).read_bytes()).hexdigest(),
                     serving_argv=cmd, serving_argv_sha256=sha256(json.dumps(cmd, separators=(",", ":")).encode()).hexdigest())
     if args.skyrl_source:
         meta["skyrl_commit"] = subprocess.check_output(
@@ -378,7 +390,7 @@ async def run(args):
     observer = Path(__file__).resolve().parent / "skyrl/glm53_flash_observer"
     server_env = dict(os.environ, GLM_SERVING_MODELS=str(workers_dir.resolve()),
                       PYTHONPATH=os.pathsep.join((str(observer), os.environ.get("PYTHONPATH", ""))))
-    if load:
+    if load or args.prefix_probe:
         (out / "events").mkdir()
         server_env.update(GLM_VLLM_EVENTS=str((out / "events").resolve()), GLM_LOAD_OBSERVER="1")
     supervisor = Path(__file__).resolve().parent / "skyrl/serving_process.py"
@@ -406,7 +418,7 @@ async def run(args):
         workers = [json.loads(path.read_bytes()) for path in sorted(workers_dir.glob("rank-*.json"))]
         (out / "worker-models.json").write_text(json.dumps(workers, indent=2) + "\n")
         resolved = json.loads((out / "resolved.json").read_bytes())
-        verify(workers, args.arm, raw, resolved["devices"])
+        verify(workers, args.arm, raw, resolved["devices"], mamba_state_layout=resolved["mamba_state_layout"])
         if load:
             meta["resolved_sha256"] = sha256((out / "resolved.json").read_bytes()).hexdigest()
             meta["worker_identity_sha256"] = sha256((out / "worker-models.json").read_bytes()).hexdigest()
@@ -424,7 +436,7 @@ async def run(args):
                 )
                 + "\n"
             )
-            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short, load_limit=args.load_token_limit if load else 0, load_waves=args.load_waves)
+            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short, load_limit=args.load_token_limit if load else 0, load_waves=args.load_waves, prefix_probe=args.prefix_probe)
     finally:
         if server.poll() is None:
             server.terminate()
@@ -451,17 +463,24 @@ def main():
         profile.add_argument("--four-layer-load", action="store_true", help="four official layers on one B200 with production concurrency")
         profile.add_argument("--qualification-4layer-1gpu", action="store_true",
                        help="short real HTTP qualification on the verified four-layer BF16 checkpoint")
+        p.add_argument("--deployment", type=Path, help="alternative verified slice deployment")
+        p.add_argument("--load-cache-bytes", type=int, help="fixed per-rank cache budget for four-layer load")
         p.add_argument("--port", type=int, default=0)
         p.add_argument("--output", type=Path, required=True)
         if action == "run":
             p.add_argument("--skyrl-source", type=Path,
                            help="use this SkyRL checkout in the client, router, server and spawned workers")
             p.add_argument("--load-token-limit", type=int, choices=(32,1024), default=1024)
+            p.add_argument("--prefix-probe", action="store_true", help="verify actual cold, warm and reset prefix consumption after timing")
             p.add_argument("--load-waves", nargs="+", choices=[f"{n}/{r}" for n in (128,32,64) for r in range(2)])
             p.add_argument("--inputs", type=Path, required=True)
             p.add_argument("--batch-sizes", type=int, nargs="*", default=[], metavar="REQUESTS")
             p.add_argument("--health-timeout", type=int, default=3600)
     args = ap.parse_args()
+    if args.load_cache_bytes is not None and (not args.four_layer_load or args.load_cache_bytes < 1):
+        ap.error("--load-cache-bytes requires a positive byte budget for --four-layer-load")
+    if args.deployment is not None and not (args.qualification_4layer_1gpu or args.four_layer_load):
+        ap.error("--deployment requires a slice qualification or four-layer load")
     if getattr(args, "skyrl_source", None):
         sky = args.skyrl_source.resolve()
         if not (sky / "skyrl/__init__.py").is_file():
