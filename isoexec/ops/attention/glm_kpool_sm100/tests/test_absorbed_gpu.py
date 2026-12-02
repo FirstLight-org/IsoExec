@@ -406,3 +406,43 @@ def test_live_causal_length_replays_match_all_fixed_width_outputs(heads):
         graph.replay()
         for a, b in zip(fixed, live):
             assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def test_sparse_bf16_interleaved_allocator_planes_match_compact_pages():
+    from types import SimpleNamespace
+    from isoexec.ops.attention.glm_kpool_sm100 import engine
+
+    blocks = 11
+    geometry = engine.block_shapes(False)
+    used = sum(rows * width * dtype.itemsize for rows, width, dtype in geometry.values())
+    buffer = torch.full((blocks, used + 4096), 77, dtype=torch.uint8, device="cuda")
+    planes = {}
+    offset = 0
+    for name, (rows, width, dtype) in geometry.items():
+        count = rows * width * dtype.itemsize
+        planes[name] = SimpleNamespace(kv_cache=buffer[:, offset:offset + count].view(blocks, 64, 1, count//64))
+        offset += count
+    interleaved = engine.bind(planes, fp8=False, interleaved=True)
+    compact = engine.allocate(blocks)
+    for name in planes:
+        assert getattr(interleaved,name).data_ptr() == planes[name].kv_cache.data_ptr()
+        getattr(compact,name).copy_(getattr(interleaved,name))
+    generator = torch.Generator(device="cuda").manual_seed(74412)
+    def bf(*dims):
+        return torch.randn(dims, device="cuda", generator=generator, dtype=torch.bfloat16)
+    lens = [70, 93]
+    requests = torch.repeat_interleave(torch.arange(2,device="cuda"), torch.tensor(lens,device="cuda"))
+    positions = torch.cat([torch.arange(n,device="cuda") for n in lens])
+    tables = torch.tensor([[8,3],[5,1]],device="cuda",dtype=torch.int32)
+    r = sum(lens)
+    q, q_idx, w_idx = bf(r, 8, 256), bf(r,32,128), bf(r,32)
+    latent, k, gate, ape, weight = bf(r,512), bf(r,128), bf(r,128), bf(4,128).float(), bf(8*512,512)
+    start = torch.zeros(2,device="cuda",dtype=torch.int32)
+    for causal in (True, False):
+        results = [engine.step(cache,ape,weight,tables,requests,positions,q,q_idx,w_idx,latent,k,gate,start,
+                               short_members=causal) for cache in (compact,interleaved)]
+        assert torch.isfinite(results[0]).all()
+        assert torch.equal(results[0].view(torch.int16),results[1].view(torch.int16))
+        for name in planes:
+            assert torch.equal(getattr(compact,name).view(torch.int16),getattr(interleaved,name).view(torch.int16))
+        assert (buffer[:,used:] == 77).all()

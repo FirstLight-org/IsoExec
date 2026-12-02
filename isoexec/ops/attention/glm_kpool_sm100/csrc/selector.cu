@@ -38,15 +38,16 @@ struct Paging {
     const int* bt = nullptr;
     int64_t stride = 0;
     int page = 0;
+    int64_t token_pitch = 0, pooled_pitch = 0;
 };
 __device__ __forceinline__ int64_t tok_row(const Paging& pg, int b, int Tk, int t) {
-    return pg.bt ? static_cast<int64_t>(pg.bt[b * pg.stride + t / pg.page]) * pg.page + t % pg.page
+    return pg.bt ? static_cast<int64_t>(pg.bt[b * pg.stride + t / pg.page]) * pg.token_pitch + t % pg.page
                  : static_cast<int64_t>(b) * Tk + t;
 }
 __device__ __forceinline__ int64_t pool_row(const Paging& pg, int b, int NP, int P, int j) {
     if (!pg.bt) return static_cast<int64_t>(b) * NP + j;
     const int ppp = pg.page / P;
-    return static_cast<int64_t>(pg.bt[b * pg.stride + j / ppp]) * ppp + j % ppp;
+    return static_cast<int64_t>(pg.bt[b * pg.stride + j / ppp]) * pg.pooled_pitch + j % ppp;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -507,6 +508,15 @@ static void check_cuda(const torch::Tensor& t, const char* name) {
     TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
 }
 
+// Compact rows within each page; BLHNC may interleave other layer views between pages.
+static int64_t pool_page_pitch(const torch::Tensor& t, int64_t rows) {
+    TORCH_CHECK(t.is_cuda() && t.scalar_type() == torch::kBFloat16 && t.dim() == 3 &&
+                t.size(1) == rows && t.size(2) == DI && t.stride(2) == 1 && t.stride(1) == DI &&
+                t.stride(0) >= rows * DI && t.stride(0) % DI == 0,
+                "sparse cache needs compact BF16 page rows and a whole-row block pitch");
+    return t.stride(0) / DI;
+}
+
 static Paging make_paging(const c10::optional<torch::Tensor>& bt, int64_t page, int64_t P, int64_t rows) {
     Paging pg;
     if (!bt) return pg;
@@ -516,6 +526,8 @@ static Paging make_paging(const c10::optional<torch::Tensor>& bt, int64_t page, 
     pg.bt = bt->data_ptr<int>();
     pg.stride = bt->stride(0);
     pg.page = int(page);
+    pg.token_pitch = page;
+    pg.pooled_pitch = page / P;
     return pg;
 }
 
@@ -575,8 +587,10 @@ static int pool_resident_grid(int device) {
 static void launch_pool(const torch::Tensor& k, const torch::Tensor& gate, const torch::Tensor& ape,
                         const torch::Tensor& first, const torch::Tensor& count, const int* pool_from, torch::Tensor& pk,
                         int64_t P, Paging pg = Paging{}, int B_paged = 0, int Tk_paged = 0) {
-    check_cuda(k, "k");
-    check_cuda(gate, "gate");
+    if (!pg.bt) {
+        check_cuda(k, "k");
+        check_cuda(gate, "gate");
+    }
     check_cuda(ape, "ape");
     TORCH_CHECK(k.scalar_type() == torch::kBFloat16 && gate.scalar_type() == torch::kBFloat16,
                 "pool: K and gate must be bf16 (the key dtype the probabilities are cast to)");
@@ -586,8 +600,10 @@ static void launch_pool(const torch::Tensor& k, const torch::Tensor& gate, const
     const bool paged = pg.bt != nullptr;
     const int B = paged ? B_paged : k.size(0), Tk = paged ? Tk_paged : k.size(1), NP = paged ? Tk_paged / P : pk.size(1);
     if (paged) {   // caches: k / gate [blocks, page, 128], pooled [blocks, page / P, 128]
-        TORCH_CHECK(k.is_contiguous() && gate.is_contiguous() && k.size(1) == pg.page && pk.dim() == 3 && pk.size(1) == pg.page / P &&
-                    pk.size(2) == DI && pk.is_contiguous() && pk.scalar_type() == torch::kBFloat16, "paged caches: k / gate [blocks, page, 128], pooled [blocks, page / P, 128]");
+        pg.token_pitch = pool_page_pitch(k, pg.page);
+        pg.pooled_pitch = pool_page_pitch(pk, pg.page / P);
+        TORCH_CHECK(pool_page_pitch(gate, pg.page) == pg.token_pitch && pk.size(0) == k.size(0),
+                    "K and gate must share a page pitch and a block table with the pool");
     } else {
         TORCH_CHECK(pk.dim() == 3 && pk.size(0) == B && NP >= Tk / P && pk.size(2) == DI && pk.is_contiguous() &&
                     pk.scalar_type() == torch::kBFloat16, "pooled keys: bf16 [B, >= Tk/P, 128]");
@@ -671,7 +687,7 @@ torch::Tensor score(torch::Tensor q, torch::Tensor w, torch::Tensor pk, torch::T
                     const c10::optional<torch::Tensor>& block_table, int64_t page) {
     check_cuda(q, "q");
     check_cuda(w, "weights");
-    check_cuda(pk, "pooled keys");
+    if (!block_table) check_cuda(pk, "pooled keys");
     TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && q.dim() == 4 && q.size(2) == HI && q.size(3) == DI,
                 "score: Q must be bf16 [B,Tq,32,128]");
     TORCH_CHECK((w.scalar_type() == torch::kFloat32 || w.scalar_type() == torch::kBFloat16) && w.dim() == 3 &&
@@ -680,7 +696,7 @@ torch::Tensor score(torch::Tensor q, torch::Tensor w, torch::Tensor pk, torch::T
     const int B = q.size(0), Tq = q.size(1);
     Paging pg = make_paging(block_table, page, P, B);
     if (pg.bt) {
-        TORCH_CHECK(pk.dim() == 3 && pk.size(1) == page / P && pk.size(2) == DI, "paged pooled cache: [blocks, page / P, 128]");
+        pg.pooled_pitch = pool_page_pitch(pk, page / P);
     }
     const int NP = pg.bt ? int(block_table->size(1) * page / P) : int(pk.size(1));
     auto scores = torch::empty({B, Tq, NP}, q.options().dtype(torch::kFloat32));
