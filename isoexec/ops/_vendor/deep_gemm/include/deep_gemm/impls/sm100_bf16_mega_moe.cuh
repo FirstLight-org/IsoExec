@@ -445,6 +445,7 @@ sm100_bf16_mega_moe_impl(void* y,
             // pool (right away when the pool fits the ring, else in pool order: the order the ring is released in).
             // Pool positions never order sums.
             cudaGridDependencySynchronize();
+            if (thread_idx == 0) ISO_TRACE(11);     // (the routes are visible: event 11 is the list path's c_loaded)
             // The previous launch is complete on this rank: tell every peer (it may write into this rank's buffers for
             // this launch from now on)
             if (sm_idx == 0 and thread_idx < kNumRanks)
