@@ -28,6 +28,18 @@ def resolve(op: str, *, site: str, activation: str = "silu_mul", **unused: Any):
     if impl is None:
         raise refuse(op, site=site, asked={"activation": activation}, on_offer=tuple(ACTIVATIONS),
                      why="an activation with no registered impl refuses the build rather than guessing.")
+    from isoexec.ops import _op_class
+
+    op_class = _op_class.requested()
+    if op_class is not None:
+        # The heterogeneous class: one source built for both devices, one impl id and digest (hetero_recipe.py).
+        import importlib
+
+        from isoexec.ops.mlp import hetero_recipe as recipe
+
+        fn = importlib.import_module(f"isoexec.ops.mlp.mlp_{op_class}.ops").silu_mul
+        return resolution(op, recipe.IMPL_ID, fn, provider=f"ops.mlp.mlp_{op_class}", site=site,
+                          inputs={"recipe_digest": recipe.digest()})
     from isoexec.ops._dispatch import current_arch
     if current_arch() == "sm100":
         from isoexec.ops.mlp.mlp_sm100.ops import silu_mul_fused

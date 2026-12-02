@@ -34,6 +34,7 @@ RECIPES: dict[str, str] = {
     # Portable single-source operators (ops/_hetero_source.py): one csrc compiled for both device arches.
     "norms.rms": "isoexec.ops.norms.hetero_recipe",
     "norms.gated_out": "isoexec.ops.norms.hetero_recipe",
+    "mlp.act": "isoexec.ops.mlp.hetero_recipe",
 }
 
 #: ``ops/_dispatch`` seam -> {class: kernel package under ``isoexec.ops``}.

@@ -32,6 +32,10 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/norms/norms_sm90_100/tests/test_battery_gpu.py",
         "isoexec/ops/norms/norms_sm100_90/tests/test_h100_twin_gpu.py",
     ),
+    "mlp.hetero_silu_mul_v1": (
+        "isoexec/ops/mlp/mlp_sm90_100/tests/test_battery_gpu.py",
+        "isoexec/ops/mlp/mlp_sm100_90/tests/test_h100_twin_gpu.py",
+    ),
     "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
     "attention.gqa_sm90_segsplit_v1": (
         "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",

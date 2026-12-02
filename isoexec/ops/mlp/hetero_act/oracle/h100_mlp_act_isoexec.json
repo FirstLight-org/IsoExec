@@ -1,0 +1,69 @@
+{
+ "env": {
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "sm": "90",
+  "toolkit": "13.0",
+  "torch": "2.14.0+cu130"
+ },
+ "recipe": {
+  "digest": "a9ea0641ce0edb437b4d4b6a",
+  "recipe": "hetero_silu_mul_v1",
+  "version": 1
+ },
+ "records": {
+  "act|I=17408|tp=1|M=1": {
+   "in": "8427efd0bab949b245312f3cba76153e883ed080484155cb780bb1c33b629d51",
+   "out": "37929d7d4120248da13ca4b0788acb74d7f43f9265a27f51cf2579481f8d6d79"
+  },
+  "act|I=17408|tp=1|M=256": {
+   "in": "30ecf5fa53db5ded75929f8f3c01b397b60e933a9f0360b446929feae8965a76",
+   "out": "10952b7bbf40fdae762c679643991da1ddd2a58a2b20f98ce36c4c4727295897"
+  },
+  "act|I=17408|tp=1|M=64": {
+   "in": "6ba240af601f3db3696ef58a3f34dd240f189b2ce7fab78e7af75a4342559cfd",
+   "out": "7fb118862175c83121dd9dbaffebd4c472bba2a9e9c12f95a22c43555c2ed674"
+  },
+  "act|I=2176|tp=8|M=64": {
+   "in": "ec55c8658438c1439f874f566e2baf337abaa30af58f1a9cec5f701c9e3b7170",
+   "out": "d7a2770238472f2a401e68dd148486f78f7a652f769654d90aafde4780a2ddab"
+  },
+  "act|I=4352|tp=4|M=1": {
+   "in": "f7da0316c356474370d78c64e4e5cb3cbd77f1034bc1ec78d9794d12440c60f5",
+   "out": "a24473683840e634cba8d9bc25ce55a715779cc9d647fcee948ede7797190683"
+  },
+  "act|I=4352|tp=4|M=2048": {
+   "in": "065b41b44df823df2404916da3447cfce3dbfa4f23a92fa487a19e1296674f9a",
+   "out": "3cb04f72576d00c2a543f9407395fbaca37dbadc95c09ada2b9b7a56b3434c30"
+  },
+  "act|I=4352|tp=4|M=256": {
+   "in": "830b6564667263132fde06835024d6805f5a4b9b71f14f098b2009b367251a2e",
+   "out": "ed659e02a9648c8432965e3ce54ea5b1829bc7d696ef833790f9cbbcbd2a31e7"
+  },
+  "act|I=4352|tp=4|M=64": {
+   "in": "037676fe3976406d86eeb1de21d1a052c747cd7f5c8e49563769c88f9f6c5780",
+   "out": "e4f00a376c8f934e2bfd4c3cecb7eefed0ea30834ae4be9a671db9b3889ba7d8"
+  },
+  "act|I=8704|tp=2|M=1": {
+   "in": "1d2f78e314ab268062af68788040a5fd5c4324aebf71d86651632f95236a54bf",
+   "out": "f62034781d13098399172837a899fe7d62f7b9cf835219dc143a492b681028a9"
+  },
+  "act|I=8704|tp=2|M=2048": {
+   "in": "345660d1bdb4f5cb2598fef56fe0ba517014d8413aa4afdb7806cb829d29b6ce",
+   "out": "2b198f7fba3d272c00bbc4602106b16602501358eb8838dd07ba92a2b567dd58"
+  },
+  "act|I=8704|tp=2|M=256": {
+   "in": "9f21a9e84518474c0c394dc695f51fa2d3c632c315594153c698ee3a6ce02b08",
+   "out": "708f7ec4b28597d1779e139a8893b2bc32ae704e0cc7338d65242b33f4a0b617"
+  },
+  "act|I=8704|tp=2|M=64": {
+   "in": "9ee3e6b43bfdd5d3ac94431444784590215c2056e746e12a5e9a71e9eb3b57bc",
+   "out": "b3bd6ecdb4b7742fb84d048231c983b7c6d73af1e382e26c661649855e7a5a88"
+  },
+  "act|all-bf16-gates": {
+   "in": "e2e2ad6c4c68cb9acf9fde0468ab377d782810fe2a9c1e6e9bb6c339da925c2a",
+   "out": "1e6535f73abdebe98dd61d5ad484d8c54bb882c5c7c18364f9631014dd17790f"
+  }
+ },
+ "suite": "isoexec_hetero_mlp_act_scenarios",
+ "written_by": "mlp_sm90_100 on sm90 (isoexec.ops.mlp.hetero_act.battery.write_bundle)"
+}
