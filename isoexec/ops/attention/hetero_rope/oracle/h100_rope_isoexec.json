@@ -1,0 +1,57 @@
+{
+ "env": {
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "sm": "90",
+  "toolkit": "13.0",
+  "torch": "2.14.0+cu130"
+ },
+ "recipe": {
+  "digest": "58486a62e5b5413469bb4020",
+  "recipe": "hetero_qk_norm_rope_v1",
+  "version": 1
+ },
+ "records": {
+  "qk|tp=1|T=256|last-positions": {
+   "in": "fe9853e02db816d49a5eb3bc6f2db87373bdf9e1c58c969aa44ed6028ff7525b",
+   "out": "5a1f825c23d87027e2b6954eaa33141a175e26caf8dc6c819f9ff4480fb068c2"
+  },
+  "qk|tp=1|hq=24|hk=4|T=1": {
+   "in": "c62e8ba0eac654f5e1090d79131fe9250923eb2dfc7a1242e2099b182d9b552e",
+   "out": "d9de2f6edd716106d1100fda8572d23734657f595963eb45e942bcc648bca5fd"
+  },
+  "qk|tp=1|hq=24|hk=4|T=2048": {
+   "in": "e6505523a251484a6fd6f8fdc49849b27455d556babca2586e6264696b88654c",
+   "out": "da04cc3f232eec44563c7656428dcf23cb3a57a04c716574cdf39eabf6f3ad40"
+  },
+  "qk|tp=1|hq=24|hk=4|T=256": {
+   "in": "91bead85c2492529883c46d115a0b47946b741414c11e8ebf4524a4cc8a9dd7c",
+   "out": "7a587163129e4bc9692b76092f7b9b17b8cf875e4d345cb708b460ee3fd14540"
+  },
+  "qk|tp=1|hq=24|hk=4|T=64": {
+   "in": "bf144e0cb31877389f04cd48b436c4f83a97c9318776c0d69ef1985627d8060b",
+   "out": "578b02436cf4f0039fe6f091936c3134bfa1cb0656c3feac4e2bef448163410d"
+  },
+  "qk|tp=2|hq=12|hk=2|T=256": {
+   "in": "046360209435694bbfc24e06eff4db92cc10fc2be3157111ac94a472eaaafdc1",
+   "out": "cba8e1a6eb5aef3d17841f9b044a9ee76d6600d7a856f646e4d519ede8387e55"
+  },
+  "qk|tp=2|hq=12|hk=2|T=64": {
+   "in": "0c7bc138b7ce30f0c543458785dad767fa593977a7424b061c50cefef44badfc",
+   "out": "a0ee56fa3dddc5671c6249361c945147aeeebc3174462dd2e3c2edb4559f4901"
+  },
+  "qk|tp=4|hq=6|hk=1|T=256": {
+   "in": "e2c9e605b1ed3ef7a1add2d1c25b05cbfbc5d07a20303402d45c6c3714ed1ab8",
+   "out": "1e856378f590b9e76f0dd5636eb4982a6a0b0f917f29ba0929cbdde604c49171"
+  },
+  "qk|tp=4|hq=6|hk=1|T=64": {
+   "in": "3152be102f5e97c3ad3a65381de3a7c6ba689b2873d0b3a61e8f21545da65984",
+   "out": "809f3dbb4dbce0fe69e4adf2e5a445a25c10103104b328ed9c8ed050d56fcf37"
+  },
+  "table": {
+   "in": "6b28dde7c09efe615959c2f0cf1b7ec447a0c7769a8831d787ee7d9b45627a77",
+   "out": "67e1a4cf74bba804c158ef65bd8d987afce5afe641f44fb1dc45259a9ec48f2c"
+  }
+ },
+ "suite": "isoexec_hetero_rope_scenarios",
+ "written_by": "rope_sm90_100 on sm90 (isoexec.ops.attention.hetero_rope.battery.write_bundle)"
+}

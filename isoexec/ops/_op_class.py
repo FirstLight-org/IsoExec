@@ -36,12 +36,15 @@ RECIPES: dict[str, str] = {
     "norms.gated_out": "isoexec.ops.norms.hetero_recipe",
     "mlp.act": "isoexec.ops.mlp.hetero_recipe",
     "attention.gate": "isoexec.ops.attention.hetero_recipe_gate",
+    "rope.apply": "isoexec.ops.attention.hetero_recipe_rope",
+    "norms.qk": "isoexec.ops.attention.hetero_recipe_rope",
 }
 
 #: ``ops/_dispatch`` seam -> {class: kernel package under ``isoexec.ops``}.
 SEAM_PACKAGES: dict[str, dict[str, str]] = {
     "gqa": {env.HOPPER_SIDE: "attention.gqa_sm90_100", env.BLACKWELL_SIDE: "attention.gqa_sm100_90"},
     "norms": {env.HOPPER_SIDE: "norms.norms_sm90_100", env.BLACKWELL_SIDE: "norms.norms_sm100_90"},
+    "rope": {env.HOPPER_SIDE: "attention.rope_sm90_100", env.BLACKWELL_SIDE: "attention.rope_sm100_90"},
 }
 
 #: Op ids that are placement plumbing over a covered op's kernel, not kernels of their own: resolving them

@@ -124,12 +124,12 @@ def test_the_incomplete_switch_is_zero_or_one(live):
 def test_covered_ops_have_one_recipe_for_both_sides():
     assert _op_class.covers("mm") and _op_class.covers("attention.core.gqa")
     assert _op_class.recipe("mm") is mm_recipe and _op_class.recipe("attention.core.gqa") is attn_recipe
-    for op in ("attention.core.mla", "norms.mla", "gdn.core", "conv.causal", "moe.route", "embedding.lookup", "mmx", "logprobs.head", "logprobs.lm_head_slice", "logprobs.log_softmax", "norms.qk", "rope.apply", "residual.add.attn", "residual.add.mlp", "embed.lookup"):
+    for op in ("attention.core.mla", "norms.mla", "gdn.core", "conv.causal", "moe.route", "embedding.lookup", "mmx", "logprobs.head", "logprobs.lm_head_slice", "logprobs.log_softmax", "residual.add.attn", "residual.add.mlp", "embed.lookup"):
         assert not _op_class.covers(op), op
     # the sequence operators of the 27B model (ops/*/hetero_recipe*.py; each has its own recipe test)
-    for op in ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final", "norms.gated_out", "mlp.act", "attention.gate",):
+    for op in ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final", "norms.gated_out", "mlp.act", "attention.gate", "norms.qk", "rope.apply",):
         assert _op_class.covers(op), op
-    assert set(_op_class.SEAM_PACKAGES) == {"gqa", "norms"}
+    assert set(_op_class.SEAM_PACKAGES) == {"gqa", "norms", "rope"}
     for seam in _op_class.SEAM_PACKAGES:
         assert set(_op_class.SEAM_PACKAGES[seam]) == set(env.CLASSES)
         assert seam in _dispatch.FAMILIES
