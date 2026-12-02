@@ -15,7 +15,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-from time import perf_counter
+from time import monotonic_ns, perf_counter
 
 from bench_glm53_bf16_rollout import CAPTURE, DEPLOYMENT, RELEASE_INDEX, configure_arm, engine_kwargs, verify_model
 
@@ -41,9 +41,16 @@ def checkpoint_config(checkpoint, short):
     return json.loads((checkpoint / "config.json").read_bytes())
 
 
-def server_args(arm, checkpoint, port, *, short=False):
+LOAD_DEPLOYMENT = Path(__file__).parent / "skyrl/glm53_four_layer_load.json"
+LOAD_CACHE = 120 * 2**30
+
+
+def server_args(arm, checkpoint, port, *, short=False, load=False):
     raw = checkpoint_config(checkpoint, short)
-    if short:
+    if load:
+        kw = configure_arm(arm, checkpoint, raw, deployment=LOAD_DEPLOYMENT,
+                           settings=dict(tensor_parallel_size=1, kv_cache_memory_bytes=LOAD_CACHE))
+    elif short:
         graph = dict(engine_kwargs(checkpoint)["compilation_config"], cudagraph_capture_sizes=[1, 2, 4],
                      max_cudagraph_capture_size=4)
         kw = configure_arm(arm, checkpoint, raw, deployment=SLICE_DEPLOYMENT,
@@ -67,9 +74,10 @@ def server_args(arm, checkpoint, port, *, short=False):
 
 def serve(args):
     os.environ["VLLM_SERVER_DEV_MODE"] = "1"
-    short = args.qualification_4layer_1gpu
+    load = args.four_layer_load
+    short = args.qualification_4layer_1gpu or load
     count = 1 if short else 4
-    cli = server_args(args.arm, args.checkpoint, args.port, short=short)
+    cli = server_args(args.arm, args.checkpoint, args.port, short=short, load=load)
     from skyrl.backends.skyrl_train.inference_servers.utils import VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS
     from skyrl.backends.skyrl_train.inference_servers.vllm_server_actor import _build_and_serve_vllm_server
     from vllm import AsyncEngineArgs
@@ -104,15 +112,15 @@ def serve(args):
         tp=count,
         ep=True,
         cache_dtype="bfloat16",
-        cache_bytes_per_rank=(2 if short else 12) * 2**30,
+        cache_bytes_per_rank=LOAD_CACHE if load else (2 if short else 12) * 2**30,
         prefix_cache=True,
         prefix_match_unit=64,
         chunked_prefill=True,
-        max_num_seqs=4 if short else 128,
-        max_num_batched_tokens=256 if short else 4096,
+        max_num_seqs=4 if short and not load else 128,
+        max_num_batched_tokens=256 if short and not load else 4096,
         max_model_len=2048,
         graph_mode="FULL_AND_PIECEWISE",
-        graph_sizes=[1, 2, 4] if short else CAPTURE,
+        graph_sizes=[1, 2, 4] if short and not load else CAPTURE,
         logprobs_mode="raw_logprobs" if args.arm == "isoexec" else "processed_logprobs",
         engine_seed=42,
         generation_config="vllm",
@@ -257,40 +265,49 @@ async def routed_backend(backend_url, output_dir, timeout):
         process.close()
 
 
-async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *, short=False):
+async def measure(proxy_url, backend_url, model, rows, out, sizes, tokenizer, *, short=False, load_limit=0, load_waves=None):
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import RemoteInferenceClient
 
     async with RemoteInferenceClient(
         proxy_url=proxy_url, server_urls=[backend_url], model_name=model, data_parallel_size=1, tokenizer=tokenizer
     ) as client:
-        primary, repeats, limit = (4, 2, 4) if short else (128, 4, 1024)
-        warm = await wave(client, rows[64:64 + primary // repeats], repeats, 2 if short else 32,
+        primary, repeats, limit = (4, 2, 4) if short and not load_limit else (128, 4, load_limit or 1024)
+        warm = await wave(client, rows[64:64 + primary // repeats], repeats, 2 if short and not load_limit else 32,
                           model, out / "warmup-trajectories.jsonl")
         (out / "warmup.json").write_text(json.dumps(warm) + "\n")
         results = []
         with (out / "rounds.jsonl").open("x") as f:
-            for size in (primary, 1, *sizes):
+            for size in ((128, 32, 64) if load_limit else (primary, 1, *sizes)):
                 for r in range(1 if size == 1 else 2):
+                    if load_waves and f"{size}/{r}" not in load_waves:
+                        continue
                     await client.reset_prefix_cache()
                     prompts = rows[96:97] if size == 1 else rows[r * 32 : r * 32 + (size + repeats - 1) // repeats]
+                    begin = monotonic_ns()
                     rec = await wave(
                         client, prompts, 1 if size == 1 else repeats, limit, model, out / f"bs{size}-r{r}-trajectories.jsonl",
                         offered=size,
                     )
                     rec.update(round=r)
+                    if load_limit:
+                        from skyrl_load_observations import wave_dispatch
+                        rec.update(wave_dispatch(out / "events", begin, monotonic_ns()))
                     print(json.dumps(rec), file=f, flush=True)
                     print(f"SkyRL BS={size} round={r}, {rec['generated']} tokens in {rec['seconds']:.3f}s", flush=True)
                     if size == primary:
                         results.append(rec)
-    return sum(r["generated"] for r in results) / sum(r["seconds"] for r in results)
+    return sum(r["generated"] for r in results) / sum(r["seconds"] for r in results) if results else None
 
 
 async def run(args):
     import aiohttp
     from transformers import AutoTokenizer
 
-    short = args.qualification_4layer_1gpu
+    load = args.four_layer_load
+    short = args.qualification_4layer_1gpu or load
     raw = checkpoint_config(args.checkpoint, short)
+    if load and (args.batch_sizes or args.load_token_limit not in (32, 1024)):
+        raise ValueError("four-layer load uses BS128/32/64 and a 32 or 1024 token cap")
     if short and args.batch_sizes:
         raise ValueError("the single-GPU qualification uses fixed BS4 and BS1")
     if len(set(args.batch_sizes)) != len(args.batch_sizes) or any(not 1 < n < 128 for n in args.batch_sizes):
@@ -318,11 +335,14 @@ async def run(args):
         "--port",
         str(args.port),
     ]
-    if short:
+    if load:
+        cmd.append("--four-layer-load")
+    elif short:
         cmd.append("--qualification-4layer-1gpu")
     meta = dict(
-        scope="four-layer one-B200 serving qualification" if short else "full-model four-B200 serving",
-        primary_batch=4 if short else 128,
+        scope=("four-layer one-B200 production load" if load else
+               "four-layer one-B200 serving qualification" if short else "full-model four-B200 serving"),
+        primary_batch=4 if short and not load else 128,
         arm=args.arm,
         checkpoint=str(args.checkpoint),
         checkpoint_index_sha256=SLICE_INDEX if short else RELEASE_INDEX,
@@ -338,6 +358,11 @@ async def run(args):
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1], text=True
         ).strip(),
     )
+    if load:
+        import isoexec
+        meta["harness_commit"] = meta["isoexec_commit"]
+        meta["isoexec_commit"] = subprocess.check_output(["git","rev-parse","HEAD"], cwd=Path(isoexec.__file__).parent, text=True).strip()
+        meta.update(load_token_limit=args.load_token_limit, load_waves=args.load_waves, fixed_cache_bytes=LOAD_CACHE)
     if args.skyrl_source:
         meta["skyrl_commit"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=args.skyrl_source, text=True
@@ -349,6 +374,9 @@ async def run(args):
     observer = Path(__file__).resolve().parent / "skyrl/glm53_flash_observer"
     server_env = dict(os.environ, GLM_SERVING_MODELS=str(workers_dir.resolve()),
                       PYTHONPATH=os.pathsep.join((str(observer), os.environ.get("PYTHONPATH", ""))))
+    if load:
+        (out / "events").mkdir()
+        server_env.update(GLM_VLLM_EVENTS=str((out / "events").resolve()), GLM_LOAD_OBSERVER="1")
     supervisor = Path(__file__).resolve().parent / "skyrl/serving_process.py"
     server = subprocess.Popen([sys.executable, str(supervisor), "--parent", str(os.getpid()),
                                "--receipt", str(out / "server-shutdown.json"), "--", *cmd], env=server_env)
@@ -389,7 +417,7 @@ async def run(args):
                 )
                 + "\n"
             )
-            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short)
+            throughput = await measure(proxy_url, url, str(args.checkpoint), rows, out, args.batch_sizes, tokenizer, short=short, load_limit=args.load_token_limit if load else 0, load_waves=args.load_waves)
     finally:
         if server.poll() is None:
             server.terminate()
@@ -409,13 +437,17 @@ def main():
         p = sub.add_parser(action)
         p.add_argument("arm", choices=("native", "isoexec"))
         p.add_argument("--checkpoint", type=Path, required=True)
-        p.add_argument("--qualification-4layer-1gpu", action="store_true",
+        profile = p.add_mutually_exclusive_group()
+        profile.add_argument("--four-layer-load", action="store_true", help="four official layers on one B200 with production concurrency")
+        profile.add_argument("--qualification-4layer-1gpu", action="store_true",
                        help="short real HTTP qualification on the verified four-layer BF16 checkpoint")
         p.add_argument("--port", type=int, default=0)
         p.add_argument("--output", type=Path, required=True)
         if action == "run":
             p.add_argument("--skyrl-source", type=Path,
                            help="use this SkyRL checkout in the client, router, server and spawned workers")
+            p.add_argument("--load-token-limit", type=int, choices=(32,1024), default=1024)
+            p.add_argument("--load-waves", nargs="+", choices=[f"{n}/{r}" for n in (128,32,64) for r in range(2)])
             p.add_argument("--inputs", type=Path, required=True)
             p.add_argument("--batch-sizes", type=int, nargs="*", default=[], metavar="REQUESTS")
             p.add_argument("--health-timeout", type=int, default=3600)

@@ -37,6 +37,11 @@ def advances(old, self, scheduler_output, *args, **kwargs):
         req = self.requests[req_id]
         if req.num_computed_tokens < req.num_prompt_tokens:
             prefills.append([req_id, int(req.num_computed_tokens), int(n), int(req.num_prompt_tokens)])
+    if os.getenv("GLM_LOAD_OBSERVER"):
+        counts = scheduler_output.num_scheduled_tokens
+        if counts:
+            emit("scheduled_batch", requests=len(counts), batched_tokens=sum(counts.values()),
+                 active=len(self.running), waiting=len(self.waiting), decode_requests=len(counts)-len(prefills))
     result = old(self, scheduler_output, *args, **kwargs)
     if prefills:
         emit("scheduled_prefill", entries=prefills)
