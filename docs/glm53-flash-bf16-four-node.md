@@ -52,12 +52,12 @@ Model, data, source trees and run outputs can reside on shared storage, and `RUN
 
 ### 2. Fetch and pin the sources
 
-Fetch the sources once on the shared mount. IsoExec comes from the `glm5.3` branch of FirstLight-org/IsoExec and SkyRL from the `fl-integration` branch of Future-Outlier/SkyRL, each checked out at the full commit SHA that the handoff names and the environment file pins.
+Fetch the sources once on the shared mount. IsoExec comes from the `glm5.3` branch of FirstLight-org/IsoExec and SkyRL from the `fl-integration` branch of zanderjiang/SkyRL, each checked out at the full commit SHA that the handoff names and the environment file pins.
 
 ```bash
 mkdir -p "$CODE" && cd "$CODE"
 git clone --branch glm5.3 https://github.com/FirstLight-org/IsoExec.git
-git clone --branch fl-integration https://github.com/Future-Outlier/SkyRL.git
+git clone --branch fl-integration https://github.com/zanderjiang/SkyRL.git
 git -C IsoExec checkout --detach "$PINNED_ISOEXEC_COMMIT"
 git -C SkyRL checkout --detach "$PINNED_SKYRL_COMMIT"
 ```
