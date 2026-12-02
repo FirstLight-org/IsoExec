@@ -94,11 +94,14 @@ def build_dir(name: str, arch: str, tree: Path, tag: str) -> Path:
 
 
 def build(name: str, arch: str, tree: Path, sources: Sequence[str], *, include_dirs: Sequence[str] = (),
-          extra_cuda_flags: Sequence[str] = (), host_opt: str = "-O3", cutlass: bool = True):
+          extra_cuda_flags: Sequence[str] = (), host_opt: str = "-O3", cutlass: bool = True,
+          owned: Sequence[Path] = ()):
     """Compile ``sources`` (paths relative to ``tree/kernels``) for ``arch`` and load the module.
 
     Refuses a tree that differs from its manifest: the class's kernels are vendored, not edited.
     Loading needs no GPU, so the other generation's kernels can be compiled (not run) on any host.
+    ``owned``: IsoExec-owned translation units OUTSIDE ``tree/kernels`` (launch plans that instantiate the
+    vendored templates; ownership only), compiled with the same flags; their bytes extend the build key.
     """
     import torch
     from torch.utils.cpp_extension import load
@@ -119,12 +122,19 @@ def build(name: str, arch: str, tree: Path, sources: Sequence[str], *, include_d
         inc = cutlass_include(arch)
         tag += f"-cutlass-{(build_cache.cutlass_revision(inc) or 'unrecorded')[:12]}"
         includes += [str(inc), str(inc.parent / "tools" / "util" / "include")]
+    owned = [Path(o).resolve() for o in owned]
+    if owned:
+        h = hashlib.sha256()
+        for o in owned:
+            h.update(o.name.encode())
+            h.update(o.read_bytes())
+        tag += f"-owned-{h.hexdigest()[:12]}"
     out = build_dir(name, arch, tree, tag)
     out.mkdir(parents=True, exist_ok=True)
     with _BUILD_LOCK, patch.dict(os.environ, {"TORCH_CUDA_ARCH_LIST": ARCHS[arch][1]}):
         mod = load(
             name=f"isoexec_hetero_{name}_{arch}",
-            sources=[str(kernels / s) for s in sources],
+            sources=[str(kernels / s) for s in sources] + [str(o) for o in owned],
             build_directory=str(out),
             extra_include_paths=[p for p in includes if Path(p).is_dir()],
             extra_cflags=[host_opt, f"-std={standard}"],

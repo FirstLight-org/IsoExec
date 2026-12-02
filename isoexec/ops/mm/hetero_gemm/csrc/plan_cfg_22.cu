@@ -1,0 +1,11 @@
+// IsoExec-owned launch plan 22 for hetero_gemm_segtree_v1 on sm90: pingpong 64x128x64 c1x1 park3.
+// The vendored Gemm<> template (kernels/gemm/sm90/gemm_sm90.cuh, byte-identical upstream) instantiated with three
+// segment-tree levels parked in the per-CTA global slot, so a whole 8-segment tree is ONE persistent launch.
+// Ownership only: the K16 chains, the tree and the one rounding are the template's. One translation unit per plan.
+#include "gemm_sm90.cuh"
+
+namespace hetero_gemm_sm90 {
+using Tile22 = Shape<_64, _128, _64>;
+using Cluster22 = Shape<_1, _1, _1>;
+HETERO_SM90_DEFINE_PARK(22, Tile22, Cluster22, PP, PPEpi, 3, 1)
+}  // namespace hetero_gemm_sm90

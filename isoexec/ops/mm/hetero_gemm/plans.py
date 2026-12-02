@@ -1,0 +1,143 @@
+"""Launch plans of the Hopper side: WHICH kernel variant and launch geometry serve a GEMM of the class.
+
+Ownership only -- every plan evaluates the recipe's program (``ops/mm/hetero_recipe``: S ascending FP32 K16
+chains, the adjacent tree, one rounding at the root), so a plan can change time and never a bit. That claim is
+not taken on trust: ``mm_sm90_100/tests/test_plans_gpu.py`` runs EVERY plan of the table and of the default
+rule against the literal reference kernel, and the B200 oracle runs through ``pick``.
+
+A plan is a string:
+
+    ``p<id>[:<swizzle>[:<raster>]]``
+                             an IsoExec-owned one-launch plan (``csrc/plan_cfg_<id>.cu``: the vendored template with
+                             three parked tree levels; S in 2, 4, 8)
+    ``v<cfg>[:<splits>[:<swizzle>[:<raster>]]]``
+                             upstream's binding with a forced tile configuration (and K splits / scheduler knobs)
+    ``dec``                  the shared mma.sync decode kernel (grid.z = S)
+    ``auto``                 upstream's heuristic
+
+``tuned_sm90.json`` holds the measured winners on the deployment's shapes (H100, ``tools/tune_hetero_gemm.py``);
+shapes it does not list take ``default`` below, a rule read off the same sweeps. Like ``mm_sm90/tuned.json`` the
+table is not part of the recipe digest: it cannot move bits.
+"""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+
+TABLE = Path(__file__).resolve().parent / "tuned_sm90.json"
+SCHEMA = "isoexec_hetero_gemm_plans_v1"
+OWNED = (20, 21, 22, 23)
+#: Owned plans park whole 64-wide K tiles: K / S % 64 == 0, S in (2, 4, 8).
+OWNED_SEGMENTS = (2, 4, 8)
+
+
+@lru_cache(None)
+def table() -> dict:
+    if not TABLE.is_file():
+        return {}
+    data = json.loads(TABLE.read_text())
+    if data.get("schema") != SCHEMA:
+        raise RuntimeError(f"{TABLE}: schema {data.get('schema')!r}, expected {SCHEMA}")
+    return {k: tuple((int(m), str(p)) for m, p, *_ in rows) for k, rows in data["plans"].items()}
+
+
+def key(N: int, K: int, S: int, f32: bool) -> str:
+    return f"{N},{K},{S},{'f32' if f32 else 'bf16'}"
+
+
+def owned_ok(K: int, S: int) -> bool:
+    return S in OWNED_SEGMENTS and K % (16 * S) == 0 and (K // S) % 64 == 0
+
+
+def default(M: int, N: int, K: int, S: int, f32: bool) -> str | None:
+    """Untuned shapes. Upstream's heuristic holds two tree levels per launch at most; where it would split K
+    into an FP32 workspace (S = 8, and S = 4 on its one-level tiles) the one-launch owned plan of the same tile
+    class is used instead. Everything else stays upstream's pick."""
+    if S < 4 or not owned_ok(K, S):
+        return None
+    if M <= 64:
+        return "p23"
+    if M <= 512:
+        return "p22"
+    return "p20" if N >= 512 else "p21"
+
+
+@lru_cache(maxsize=4096)
+def pick(M: int, N: int, K: int, S: int, f32: bool) -> str | None:
+    """The plan for ``a[M, K] @ w[N, K]^T`` at S segments, or None for upstream's own path."""
+    if N % (4 if f32 else 8):
+        return None  # upstream's padded-N path (binding.Side.gemm)
+    rows = table().get(key(N, K, S, f32))
+    if not rows:
+        return default(M, N, K, S, f32)
+    plan = rows[0][1]
+    for m, p in rows:  # rows are sorted by M: the last measured point at or below this M
+        if m > M:
+            break
+        plan = p
+    return None if plan == "auto" else plan
+
+
+@lru_cache(maxsize=None)
+def parse(plan: str):
+    if plan == "dec":
+        return ("dec",)
+    if plan.startswith("p"):
+        parts = [int(x) for x in plan[1:].split(":")]
+        return ("owned", *(parts + [1, 0])[:3]) if len(parts) < 3 else ("owned", *parts)
+    if plan.startswith("v"):
+        parts = [int(x) for x in plan[1:].split(":")]
+        cfg, splits, swizzle, raster = (parts + [0, 0, 0])[:4] if len(parts) < 4 else parts
+        return ("vendored", cfg, splits, swizzle, raster)
+    raise ValueError(f"unknown hetero GEMM plan {plan!r}")
+
+
+def run(side, plan: str, a, w, out, S: int) -> bool:
+    """Run ``plan`` into ``out``; False if the plan cannot take this call (the caller runs upstream's path)."""
+    kind, *args = parse(plan)
+    if kind == "owned":
+        if not owned_ok(a.shape[1], S):
+            return False
+        side.plan_ext().run(a, w, out, args[0], S, args[1], args[2])
+        return True
+    if kind == "dec":
+        side.decode_ext().gemm(a, w, out, 0, 0, 0, S)
+        return True
+    cfg, splits, swizzle, raster = args
+    ext = side.arch_ext()
+    if splits and ext.config_cannot(cfg, a.shape[1], S, splits):
+        return False
+    ext.gemm(a, w, out, w.shape[0], cfg, swizzle, raster, S, splits)
+    return True
+
+
+def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None) -> list[str]:
+    """Every plan worth timing on this shape (the tuner's and the plan battery's list)."""
+    out = ["auto"]
+    if owned_ok(K, S):
+        out += [f"p{i}" for i in OWNED]
+    if M <= 256:
+        out.append("dec")
+    if ext is not None:
+        for cfg in range(ext.num_configs()):
+            splits = 1
+            while splits <= S:
+                if not ext.config_cannot(cfg, K, S, splits):
+                    out.append(f"v{cfg}:{splits}")
+                    break
+                splits *= 2
+    if M >= 2048:  # persistent-scheduler knobs (L2 reuse order) on the tall tiles
+        knobs = ((2, 0), (4, 0), (1, 1), (1, 2))
+        if owned_ok(K, S):
+            out += [f"p{i}:{sw}:{ra}" for i in (20, 21) for sw, ra in knobs]
+        if ext is not None:
+            for cfg in ((0, 1, 3, 13) if S == 1 else (6,)):
+                base = next((c for c in out if c.startswith(f"v{cfg}:")), None)
+                if base is not None:
+                    out += [f"{base}:{sw}:{ra}" for sw, ra in knobs]
+    return out
+
+
+__all__ = ["OWNED", "TABLE", "candidates", "default", "key", "owned_ok", "parse", "pick", "run", "table"]
