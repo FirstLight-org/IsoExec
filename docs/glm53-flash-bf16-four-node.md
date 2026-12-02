@@ -176,10 +176,22 @@ capacity = sorted(n["Resources"]["GPU"] for n in nodes)
 available = ray.available_resources().get("GPU", 0)
 assert capacity == [8]*4 and available == 32, (capacity, available)
 PY
-bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16
-bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16
+bash examples/skyrl/run_glm53_flash_4x8.sh native --bf16 --wandb
+bash examples/skyrl/run_glm53_flash_4x8.sh isoexec --bf16 --wandb
 "$PY" examples/skyrl/report_glm53_flash_gsm8k.py "$RUN_ROOT" --require-profile bf16 | tee "$RUN_ROOT/comparison.json"
 ```
+
+### Weights & Biases logging
+
+`--wandb` logs both arms to the W&B project `osdi-isoexec-glm53-flash-bf16-4x8` under entity `zander-jiang`. Each arm becomes one run named `<RUN_ROOT basename>-native` or `<RUN_ROOT basename>-isoexec`, and both share the run group `<RUN_ROOT basename>`, so a fresh `RUN_ROOT` gives a new comparison group. Provide the API key on the Ray head before launching, either exported directly or in a private file that the launcher sources (default `~/.config/isoexec/wandb.env`, override with `WANDB_ENV_FILE`). Never commit the key.
+
+```bash
+mkdir -p ~/.config/isoexec && install -m 600 /dev/null ~/.config/isoexec/wandb.env
+echo 'WANDB_API_KEY=<key you received separately>' >> ~/.config/isoexec/wandb.env
+# optional overrides: WANDB_PROJECT, WANDB_ENTITY, WANDB_RUN_GROUP
+```
+
+The W&B files of each arm are written under `$RUN_ROOT/<arm>`. The authoritative comparison is still `comparison.json` from the report script. W&B is for live monitoring.
 
 A valid matched run has the release-index and data hashes in common, five optimizer updates for each arm, finite gradient norms, positive rollout, policy training and synchronization times, and real prefix hits, chunked prefills and both CUDA replay modes. Inspect the per-step numerator and denominator of bitwise differences in sampled trainable response-token log probabilities. IsoExec requires zero at every step. Native reports its observed differences. The large-batch performance gate tests the ratios of arithmetic means over steps 2–5 for total step time, generation and policy training. Each ratio must be strictly below 1.10. The JSON includes individual times and actual token counts. A failed comparison returns a nonzero exit code. Preserve the JSON and both arms' coordinator logs, infrastructure logs and event files.
 
