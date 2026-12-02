@@ -751,6 +751,48 @@ Use the official four-layer slice, public GSM8K input manifest and pinned enviro
 "$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$gsm128" --requests 128 --max-batched-tokens 1024 --gsm-waves 3 --expect causal --expect-kda fused --expect-kda-prefill packed --expect-kda-roots --expect-persistent-moe --expect-kda-convolution --expect-kda-input-gemm
 ```
 
+### Skipping whole causal tiles after the last valid KDA prefill row
+
+The engine split already divides each 64-row chunk into four lower-triangular 16-row blocks. The prior kernel evaluated all four blocks even if a prompt ended in the first one. The candidate limits the off-diagonal products, diagonal products, P/X solve and U/W outputs to blocks containing at least one real row. The last such block still computes all 16 rows including the padded P rows exported in the physical record. Every live multiplication, reduction, cast and cache field keeps its original numerical program. The functional training evaluator retains the 64-row loop bound.
+
+In the measured 4096-token GSM8K window, 50 prompts produced 95 chunks. The live projection uses 53 four-block chunks, seven three-block chunks, 12 two-block chunks and 23 one-block chunks. A total of 219 of the original 570 off-diagonal block pairs and 100 of 380 16-row output tiles lie wholly after the last row. The table measures the full official rank-local prefill through local O. Both IsoExec arms use the already qualified large packed input projection. Stock uses the same hidden input and vLLM FlashKDA. Each value is the median total CUDA kernel time of five interleaved CUPTI rounds in microseconds.
+
+| Rank-local layer 0 | Frozen | Candidate | Stock | Candidate / stock | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16, 512 tokens | 132.83 | 132.35 | 106.95 | 1.238× | 5/5 |
+| H8, 1024 tokens | 136.54 | 137.15 | 112.80 | 1.216× | 5/5 |
+| H16, 863 tokens | 200.77 | 196.83 | 142.18 | 1.384× | 5/5 |
+| H16, 4096 tokens | 660.51 | 635.04 | 491.07 | 1.293× | 5/5 |
+| H8, 4096 tokens | 357.50 | 347.64 | 286.14 | 1.215× | 5/5 |
+| H16, 2048 tokens; whole 64-row chunks | 303.26 | 305.92 | 257.12 | 1.190× | 5/5 |
+| H8, 2048 tokens; whole 64-row chunks | 170.94 | 171.39 | 152.03 | 1.127× | 5/5 |
+
+The H8 and H16 independent CUDA tests seeded all 64 prefix residues with known nonzero FP32 state. They compared every BF16 row with one whole-sequence trainer execution and every physical record byte with a separately built frozen kernel after the first and the continuing calls. Both raw gate and explicit gate passed. The FP32 state checks covered 8,388,608 elements at H8 and 16,777,216 at H16 for each gate form. Three real four-layer, B128×32 vLLM GSM8K waves reproduced the existing output-token and FP32-logprob hash. At 4096 ragged tokens on TP4 the candidate saved 25.47 µs. In the two complete-block controls it added 2.66 µs at H16 and 0.45 µs at H8. [Exact gate invocations, every timing round, complete metadata and source hashes](glm53-flash-bf16-attention-native.jsonl)
+
+Use the preceding large-GEMM release as the frozen checkout. The direct rank-local comparison loads both CUDA libraries, compares two independent real prompt windows, and refreshes and restores the official Q weight in place.
+
+```bash
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_prefill_residues.py --control-tree "$frozen" --heads 16
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_real_prefill.py --checkpoint "$slice" --prompts "$gsm128" --control-tree "$frozen" --control-cuda --heads 16 --rows 4096 --profile
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_real_prefill.py --checkpoint "$slice" --prompts "$gsm128" --control-tree "$frozen" --control-cuda --heads 16 --rows 2048 --whole-chunks --profile
+```
+
+### Limiting state-kernel load and output tiles in partial prefills
+
+This follow-on additionally prunes whole 16-row tiles in the second KDA kernel. The live final tile still fills its padded rows with zeros, stores its scheduled output, and takes the same number of tensor-core reduction steps. The candidate and control both use the qualified intra-kernel tile pruning. The table gives five paired CUPTI samples per arm in microseconds for the complete rank-local official prefill.
+
+| Rank-local layer 0 | Frozen | Candidate | Stock | Candidate / stock | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16, 863 tokens | 195.97 | 196.70 | 142.50 | 1.380× | 5/5 |
+| H16, 4096 tokens | 632.58 | 633.60 | 484.96 | 1.307× | 5/5 |
+| H8, 4096 tokens | 346.05 | 346.14 | 286.34 | 1.209× | 5/5 |
+| H16, 2048 tokens; whole 64-row chunks | 305.92 | 308.92 | 256.45 | 1.205× | 5/5 |
+| H8, 2048 tokens; whole 64-row chunks | 171.20 | 173.82 | 151.65 | 1.146× | 5/5 |
+
+The H8 and H16 independent CUDA tests seeded all 64 prefix residues with known nonzero FP32 state. They compared every BF16 row with one whole-sequence trainer execution and every physical record byte with a separately built frozen kernel after the first and the continuing calls. Both raw gate and explicit gate passed. The FP32 state checks covered 8,388,608 elements at H8 and 16,777,216 at H16 for each gate form. [Exact gate invocations, every timing round, complete metadata and source hashes](glm53-flash-bf16-attention-native.jsonl)
+
+The incremental state change increased the measured whole-layer median on each of the five controls. The released implementation retains the original state-stage loads and output schedule.
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
