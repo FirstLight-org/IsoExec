@@ -119,7 +119,8 @@ def test_distinct_physical_page_sizes_share_one_scheduler_group():
             layer = SimpleNamespace(geom=geom, deployment=SimpleNamespace(latent_cache="bf16"),
                                     is_kda=kind == config.LAYER_KDA)
             state = engine.bind_layer_state(layer, vllm_config, f"model.layers.{i}")
-            sizes.append(state.layer.get_kv_cache_spec(vllm_config).page_size_bytes)
+            pages = (state.extra["planes"] or {"state": state.layer}).values()
+            sizes.append(sum(p.get_kv_cache_spec(vllm_config).page_size_bytes for p in pages))
         context = vllm_config.compilation_config.static_forward_context
         specs = {name: layer.get_kv_cache_spec(vllm_config) for name, layer in context.items()}
         group, = get_kv_cache_groups(vllm_config, specs)
@@ -128,3 +129,22 @@ def test_distinct_physical_page_sizes_share_one_scheduler_group():
         assert sizes.count(102400) == 11
         assert sizes.count(12272640 // tp) == 34
         assert group.kv_cache_spec.page_size_bytes == sum(sizes)
+
+
+def test_sparse_writes_alias_each_scheduler_cache_tensor():
+    from isoexec.ops.attention.glm_kpool_sm100 import engine as sparse
+
+    for fp8 in (False, True):
+        planes = {}
+        for name, (rows, channels, dtype) in sparse.block_shapes(fp8).items():
+            data = torch.full((3, rows * channels * dtype.itemsize), 91, dtype=torch.uint8)
+            planes[name] = SimpleNamespace(kv_cache=data)
+        cache = sparse.bind(planes, fp8=fp8)
+        for name, layer in planes.items():
+            logical = getattr(cache, name)
+            assert logical.is_contiguous() and logical.data_ptr() == layer.kv_cache.data_ptr()
+            logical[2].zero_()
+            assert torch.all(layer.kv_cache[2] == 0) and torch.all(layer.kv_cache[:2] == 91)
+        raw = planes["k"].kv_cache
+        planes["k"].kv_cache = torch.empty((6, raw.shape[1]), dtype=torch.uint8)[::2]
+        assert sparse.bind(planes, fp8=fp8) is None

@@ -47,13 +47,36 @@ class PagedCache:
         return self.latent if self.fp8 else self.latent.view(-1, D_LAT)
 
 
+def block_shapes(fp8: bool):
+    """Per-block token count, channel count and dtype in each sparse cache tensor."""
+    return {
+        "latent": (PAGE, ab.FP8_BYTES if fp8 else D_LAT, torch.uint8 if fp8 else torch.bfloat16),
+        "k": (PAGE, D_IDX, torch.bfloat16),
+        "gate": (PAGE, D_IDX, torch.bfloat16),
+        "pooled": (PAGE // POOL, D_IDX, torch.bfloat16),
+    }
+
+
 def allocate(num_blocks: int, *, fp8: bool = False, device="cuda") -> PagedCache:
-    lat = (torch.zeros((num_blocks, PAGE, ab.FP8_BYTES), dtype=torch.uint8, device=device) if fp8
-           else torch.zeros((num_blocks, PAGE, D_LAT), dtype=torch.bfloat16, device=device))
-    return PagedCache(lat,
-                      torch.zeros((num_blocks, PAGE, D_IDX), dtype=torch.bfloat16, device=device),
-                      torch.zeros((num_blocks, PAGE, D_IDX), dtype=torch.bfloat16, device=device),
-                      torch.zeros((num_blocks, PAGE // POOL, D_IDX), dtype=torch.bfloat16, device=device))
+    return PagedCache(**{name: torch.zeros(num_blocks, rows, channels, dtype=dtype, device=device)
+                        for name, (rows, channels, dtype) in block_shapes(fp8).items()})
+
+
+def bind(cache_layers, *, fp8: bool) -> PagedCache | None:
+    """Alias vLLM's layer-compact buffers. Interleaved layouts use the existing private pool."""
+    numbers = {layer.kv_cache.shape[0] for layer in cache_layers.values()}
+    if len(numbers) != 1:
+        raise ValueError("sparse cache tensors have different numbers of physical blocks")
+    blocks, = numbers
+    result = {}
+    for name, (rows, channels, dtype) in block_shapes(fp8).items():
+        raw = cache_layers[name].kv_cache
+        if raw.dtype != torch.uint8 or raw.numel() != blocks * rows * channels * dtype.itemsize:
+            raise ValueError(f"unexpected storage for sparse cache {name}: {raw.shape}, {raw.dtype}")
+        if not raw.is_contiguous():
+            return None
+        result[name] = raw.view(blocks, -1).view(dtype).view(blocks, rows, channels)
+    return PagedCache(**result)
 
 
 def cache_rows(block_table: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:

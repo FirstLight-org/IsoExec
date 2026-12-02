@@ -2,7 +2,7 @@
 
 With automatic prefix caching, each layer registers a 64-token MLAAttentionSpec sized for its
 local payload. vLLM groups their logical pages under one block table. A KDA layer aliases its
-assigned vLLM storage directly. Sparse caches retain their buffers indexed by the same block ids.
+assigned vLLM storage directly. Sparse kernels alias the four cache tensors in a layer-compact layout.
 Completed pages are immutable. A continuation transfers its preceding page's KDA state before the
 next page's first token. Under PIECEWISE, embedding and final normalization are captured, while
 decoder layers read the current request composition in eager breaks.
@@ -271,7 +271,15 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
     sparse_cls, kda_cls = cache_layer_classes()
     comp = vllm_config.compilation_config
     paged = bool(getattr(cc, "enable_prefix_caching", False))
-    if paged:
+    planes = None
+    if paged and not layer.is_kda:
+        from isoexec.ops.attention.glm_kpool_sm100.engine import block_shapes
+
+        shapes = block_shapes(layer.deployment.latent_cache == "fp8")
+        planes = {name: sparse_cls(f"{layer_prefix}.sparse.{name}", rows * width * dtype.itemsize // BLOCK_SIZE, cc, comp)
+                  for name, (rows, width, dtype) in shapes.items()}
+        cache = planes["latent"]
+    elif paged:
         tp = vllm_config.parallel_config.tensor_parallel_size
         width = prefix_record_bytes(layer.geom, layer.deployment.latent_cache, tp, kda=layer.is_kda)
         cache = sparse_cls(f"{layer_prefix}.{'kda.state' if layer.is_kda else 'sparse.cache'}", width, cc, comp)
@@ -295,7 +303,7 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
             if not graphs.chains_for_vllm():
                 raise ValueError(f"{layer_prefix}: decode graphs at EP > 1 need vLLM's Model Runner V2")
     return LayerState(cache, layer.is_kda, vllm_config.model_config.max_model_len, cc.block_size,
-                      extra={"context": comp.static_forward_context, "paged": paged})
+                      extra={"context": comp.static_forward_context, "paged": paged, "planes": planes})
 
 
 def graphs_enabled(vllm_config) -> bool:
@@ -405,7 +413,8 @@ STEPS: dict = {"eager": 0, "graph_warmup": 0, "graph_capture": 0, "capture_sizes
 
 def _pool(layer, state: LayerState, device):
     blocks = state.layer.kv_cache.shape[0]
-    cache_id = (blocks, state.layer.kv_cache.data_ptr())
+    planes = state.extra.get("planes")
+    cache_id = (blocks, *(page.kv_cache.data_ptr() for page in planes.values())) if planes else (blocks, state.layer.kv_cache.data_ptr())
     if state.pool is not None and state.extra.get("pool_id") != cache_id:
         state.pool = None                    # vLLM bound another cache (its profiling pool, then the real one)
     if state.pool is None:
@@ -417,6 +426,11 @@ def _pool(layer, state: LayerState, device):
         if state.kda and state.extra.get("paged"):
             from .prefix import bind_pages
             state.pool = bind_pages(state.layer.kv_cache, body.attn.heads)
+        elif planes:
+            from isoexec.ops.attention.glm_kpool_sm100 import engine as sparse
+            state.pool = sparse.bind(planes, fp8=body.attn.fp8)
+            if state.pool is None:
+                state.pool = body.attn.allocate(blocks, device)
         else:
             state.pool = body.attn.allocate(blocks, device)
         state.extra["pool_id"] = cache_id
