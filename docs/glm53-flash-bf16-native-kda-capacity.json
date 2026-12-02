@@ -872,6 +872,233 @@
     "prefix-probe.json": "b63b2e75d76c43c92c3add04f4ebe3d9c69372eb85ed5d7dd67e7b15f56200c1",
     "bs128-r0-trajectories.jsonl": "52d654407bcd8229072b396c09cb52b623c8684cbf448ab38adfb54181933e3e"
    }
+  },
+  "native_decode_fixes": {
+   "run": "r3-native-12g-231709",
+   "isoexec_commit": "7d4d94c92b81776a20504d2b0d34dc7f327757bc",
+   "wave": {
+    "requests": 128,
+    "max_output_tokens": 1024,
+    "seconds": 7.508917577,
+    "generated": 130585,
+    "output_tok_s": 17390.655665203343,
+    "scheduler_steps": 1858,
+    "peak_running_requests": 128,
+    "preemptions": 77,
+    "observed_graph_replays": {
+     "PIECEWISE": 22,
+     "FULL": 1770
+    }
+   },
+   "prefix_probe": {
+    "cold": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "repeat": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "warm": {
+     "consumed_prefix_tokens": 128,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "reset": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    }
+   },
+   "trainer_logprob_check": {
+    "sampled_tokens": 130585,
+    "different_float32": 0,
+    "max_abs_nats": 0.0,
+    "teacher_commit": "7d4d94c92b81776a20504d2b0d34dc7f327757bc",
+    "wave_sha256": "66ef6dc0b78e93ec69b2221cdbd23cb138ab7b5df579be795d26de69548ee888"
+   }
+  },
+  "native_final": {
+   "run": "r5-native-12g-000422",
+   "isoexec_commit": "9b25190659e7c7854ace818368c959c399386463",
+   "wave": {
+    "requests": 128,
+    "max_output_tokens": 1024,
+    "seconds": 7.303469264,
+    "generated": 130591,
+    "output_tok_s": 17880.680438227417,
+    "scheduler_steps": 1843,
+    "peak_running_requests": 128,
+    "preemptions": 77,
+    "observed_graph_replays": {
+     "PIECEWISE": 19,
+     "FULL": 1773
+    }
+   },
+   "prefix_probe": {
+    "cold": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "repeat": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "warm": {
+     "consumed_prefix_tokens": 128,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    },
+    "reset": {
+     "consumed_prefix_tokens": 0,
+     "trajectories_sha256": "dcae1aef7651acccdd856ababccf24b3ad4033abcb12539ff6446958f562f1cc"
+    }
+   },
+   "trainer_logprob_check": {
+    "sampled_tokens": 130591,
+    "different_float32": 0,
+    "max_abs_nats": 0.0,
+    "teacher_commit": "9b25190659e7c7854ace818368c959c399386463",
+    "wave_sha256": "34c3a7cf3d808a90e5eec34f0346b45b9bf7be7cde46f6175cb31cf874bd5a11"
+   }
+  }
+ },
+ "decode_step_timing": {
+  "method": "per-step decode time = (median T(BS, 144 tokens) - median T(BS, 16 tokens)) / 128 over 4-5 waves, four-layer slice, one B200, 40 GiB cache so no arm preempts, FULL_AND_PIECEWISE graphs; one fresh engine per arm, arms alternated",
+  "arms": {
+   "old": "integration 9cfb32da, token-paged records (a324e26a storage)",
+   "prefix": "dcf5a6fa, native storage before the decode fixes",
+   "new": "native storage; new-1/2 at 7d4d94c9 (fused tap-major conv, paged sparse writes), new-3/4 at 87fd5768 (staged-once metadata), new-5/6 at 9b251906 (one-token decode metadata fast path)"
+  },
+  "script": "/raid/user_data/akj2/glm53-attn/bench/claude-kda-cache/timing/step_probe.py",
+  "runs": {
+   "old-1": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/integration",
+    "storage": "none",
+    "step_ms": {
+     "1": 1.2302,
+     "32": 2.4741,
+     "128": 3.8472
+    },
+    "foreign_processes_seen": 0
+   },
+   "new-1": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/claude-kda-cache",
+    "storage": "align",
+    "step_ms": {
+     "1": 1.6478,
+     "32": 2.4207,
+     "128": 4.4249
+    },
+    "foreign_processes_seen": 0
+   },
+   "prefix-1": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/claude-kda-cache-prefix",
+    "storage": "align",
+    "step_ms": {
+     "1": 4.2272,
+     "32": 4.3943,
+     "128": 10.1682
+    },
+    "foreign_processes_seen": 0
+   },
+   "new-2": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/claude-kda-cache",
+    "storage": "align",
+    "step_ms": {
+     "1": 1.7572,
+     "32": 2.494,
+     "128": 4.7911
+    },
+    "foreign_processes_seen": 0
+   },
+   "old-2": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/integration",
+    "storage": "none",
+    "step_ms": {
+     "1": 1.2263,
+     "32": 2.409,
+     "128": 4.4729
+    },
+    "foreign_processes_seen": 3
+   },
+   "old-3": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/integration",
+    "storage": "none",
+    "step_ms": {
+     "1": 1.2524,
+     "32": 2.4707,
+     "128": 4.2024
+    },
+    "foreign_processes_seen": 0
+   },
+   "new-3": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/claude-kda-cache",
+    "storage": "align",
+    "step_ms": {
+     "1": 1.5982,
+     "32": 2.4378,
+     "128": 4.4923
+    },
+    "foreign_processes_seen": 0
+   },
+   "old-4": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/integration",
+    "storage": "none",
+    "step_ms": {
+     "1": 1.2723,
+     "32": 2.4255,
+     "128": 4.5233
+    },
+    "foreign_processes_seen": 0
+   },
+   "new-4": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/claude-kda-cache",
+    "storage": "align",
+    "step_ms": {
+     "1": 1.8298,
+     "32": 2.4201,
+     "128": 4.5287
+    },
+    "foreign_processes_seen": 0
+   },
+   "old-5": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/integration",
+    "storage": "none",
+    "step_ms": {
+     "1": 1.3499,
+     "32": 2.4092,
+     "128": 4.5393
+    },
+    "foreign_processes_seen": 0
+   },
+   "new-5": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/claude-kda-cache",
+    "storage": "align",
+    "step_ms": {
+     "1": 1.5193,
+     "32": 2.3658,
+     "128": 4.3441
+    },
+    "foreign_processes_seen": 0
+   },
+   "old-6": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/integration",
+    "storage": "none",
+    "step_ms": {
+     "1": 1.2406,
+     "32": 2.4531,
+     "128": 4.0296
+    },
+    "foreign_processes_seen": 0
+   },
+   "new-6": {
+    "tree": "/tmp/akj2-glm53-rollout-20261201/claude-kda-cache",
+    "storage": "align",
+    "step_ms": {
+     "1": 1.5409,
+     "32": 2.413,
+     "128": 4.6547
+    },
+    "foreign_processes_seen": 0
+   }
   }
  }
 }
