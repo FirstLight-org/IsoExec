@@ -60,8 +60,11 @@ class IsoExecWeightSource(WeightSource):
     def _parameters(self) -> Iterator[tuple[str, str, torch.nn.Parameter]]:
         prefix = self._head_name + "." if self._head_name is not None else None
         for logical_name, parameter in self._module.named_parameters():
-            # The final stage's PP-tied head replicates the first stage's embedding.
-            if getattr(parameter, "shared", False):
+            # The final stage's PP-tied head replicates the first stage's embedding (Megatron's ``shared`` with
+            # ``shared_embedding``). ``shared`` alone does not exclude a tensor: the trainer also sets it on the
+            # EP-replicated router and shared expert of every EP rank but the first, only to count them once in the
+            # gradient norm, and they stay in every rank's stream (skipping them there broke trainer == engine).
+            if getattr(parameter, "shared", False) and getattr(parameter, "shared_embedding", False):
                 continue
             if trainer_only(self._module, logical_name):
                 continue
