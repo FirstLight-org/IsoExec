@@ -24,7 +24,7 @@ def row_sum_of_squares(x: torch.Tensor) -> torch.Tensor:
     L, _ = recipe.lanes(n)
     idx = torch.tensor([recipe.members(n, lane) for lane in range(L)])
     v = x.float()[:, idx]
-    acc = torch.zeros(x.shape[0], L, dtype=torch.float32)
+    acc = torch.zeros(x.shape[0], L, dtype=torch.float32, device="cpu")
     for t in range(idx.shape[1]):
         acc = acc + v[:, :, t] * v[:, :, t]
     lane = torch.arange(L)
