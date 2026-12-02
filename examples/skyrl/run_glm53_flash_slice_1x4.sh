@@ -35,6 +35,9 @@ else
   checkpoint=${FP8_MODEL:?official FP8 release checkpoint}
 fi
 if [[ $mode == native ]]; then extra+=(--native); fi
+# The IsoExec engines' routed-expert path for colocated TP = EP engines (the measured serving configuration).
+# run_glm53_flash_gsm8k.py forwards it to every Ray worker; native has no such setting.
+if [[ $mode == isoexec ]]; then export ISOEXEC_GLM53_EP_OVERLAP=replicated_direct; else unset ISOEXEC_GLM53_EP_OVERLAP; fi
 for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME; do
   if [[ ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
@@ -82,6 +85,7 @@ if [[ ${#validate[@]} -eq 0 ]]; then
   "$RUNTIME/venv/bin/python" - "$checkpoint" "$dep" "$DATA_DIR" "$recipe" "$run" "$prompts" "$samples" "$response" "$token_budget" "$root" <<'PYCHK'
 from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -105,6 +109,7 @@ settings = dict(seed=42, steps=5, max_prompt_length=512, train_batch_size=int(sy
 manifest = dict(profile=profile, settings=settings, launcher_sha256=digest(root / "examples/skyrl/run_glm53_flash_slice_1x4.sh"),
                 model_index_sha256=sha256(index).hexdigest(), model_config_sha256=digest(model / "config.json"),
                 deployment=json.loads(deployment.read_bytes()),
+                engine_env={"ISOEXEC_GLM53_EP_OVERLAP": os.environ.get("ISOEXEC_GLM53_EP_OVERLAP")},
                 data_sha256={name: digest(data / name) for name in ("train.parquet", "validation.parquet")})
 (run / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PYCHK
