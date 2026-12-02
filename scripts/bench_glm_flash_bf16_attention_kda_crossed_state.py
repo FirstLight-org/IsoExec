@@ -29,6 +29,8 @@ def main():
     p.add_argument("--control-tree", type=Path, required=True)
     p.add_argument("--heads", type=int, default=8)
     p.add_argument("--batch", type=int, default=33)
+    p.add_argument("--mutate-metadata", action="store_true",
+                   help="replay one graph with changed sources, destinations, forks and validity masks")
     p.add_argument("--determine-baseline", action="store_true",
                    help="measure the earlier provider as a diagnostic; the candidate gate requires exact equality")
     a = p.parse_args()
@@ -42,6 +44,8 @@ def main():
         src = torch.arange(1, n + 1, dtype=torch.int32)
         dst = src.roll(n // 2)
         refdst = src + n
+        seq = src.clone()
+        valid = torch.ones(n, dtype=torch.bool)
     base = ops.KdaState(n + 2, h)
     base.data[0].fill_(0x4b)
     base.data[n + 1].fill_(0xf1)
@@ -60,29 +64,41 @@ def main():
         pool = ops.KdaState(n + 2, h)
         pool.data.copy_(base.data)
         reference = ops.KdaState(2 * n + 2, h)
-        reference.data[:n + 1].copy_(base.data[:n + 1])
-        # Replicate the pre-call destination bytes to include untouched record padding in the comparison.
-        reference.data[refdst.long()] = base.data[dst.long()]
-        with patch.object(ops, "extension", return_value=frozen):
-            expected = ops.prefill(*x, cu, reference, src, refdst)
-        expected_state = ops.record_state(reference, refdst)
-        expected_bytes = reference.data[refdst.long()]
+        live_src, live_dst = src.clone(), dst.clone()
+        valid.fill_(True)
         with patch.object(ops, "extension", return_value=provider):
+            ops.prefill(*x, cu, pool, live_src, live_dst, has_initial=valid)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                out = ops.prefill(*x, cu, pool, src, dst)
-            checks = []
-            for _ in range(3):
-                pool.data.copy_(base.data)
-                graph.replay()
-                checks.append(dict(output=differences(out, expected),
-                                   fp32_state=differences(ops.record_state(pool, dst), expected_state),
-                                   record=differences(pool.data[dst.long()], expected_bytes),
-                                   guards=differences(pool.data[[0, n+1]], base.data[[0, n+1]])))
+                out = ops.prefill(*x, cu, pool, live_src, live_dst, has_initial=valid)
+        checks = []
+        for replay in range(3):
+            if a.mutate_metadata and replay == 1:
+                live_src[1::2] = seq[0:2*(n//2):2]
+                live_dst.copy_(seq.roll(1))
+                valid.copy_(seq.remainder(3) != 1)
+            elif a.mutate_metadata and replay == 2:
+                live_src.copy_(seq.roll(2))
+                live_src[::7] = -1
+                live_dst.copy_(seq.flip(0))
+                valid.copy_(seq.remainder(4) != 0)
+            reference.data[:n + 1].copy_(base.data[:n + 1])
+            # Replicate the destination contents, including inactive cache bytes.
+            reference.data[refdst.long()] = base.data[live_dst.long()]
+            with patch.object(ops, "extension", return_value=frozen):
+                expected = ops.prefill(*x, cu, reference, live_src, refdst, has_initial=valid)
+            expected_state = ops.record_state(reference, refdst)
+            expected_bytes = reference.data[refdst.long()]
+            pool.data.copy_(base.data)
+            graph.replay()
+            checks.append(dict(output=differences(out, expected),
+                               fp32_state=differences(ops.record_state(pool, live_dst), expected_state),
+                               record=differences(pool.data[live_dst.long()], expected_bytes),
+                               guards=differences(pool.data[[0, n + 1]], base.data[[0, n + 1]])))
         results.append(dict(case=case, unequal_bytes=checks, record_bytes=int(expected_bytes.numel())))
     exact = all(not any(w.values()) for c in results for w in c["unequal_bytes"])
     print(json.dumps(dict(frozen=identity, batch=n, heads=h, measure_earlier_provider=a.determine_baseline,
-                          different_seeded_fp32_states=n, exact=exact, cases=results)), flush=True)
+                          different_seeded_fp32_states=n, changing_graph_metadata=a.mutate_metadata, exact=exact, cases=results)), flush=True)
     if not a.determine_baseline:
         assert exact, "crossed cache destinations differ from independent per-request destinations"
 
