@@ -119,17 +119,23 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   if constexpr (RAW) {
     // Keep one bias per lane across its rows. Prior positions came from the saved cumulative gate;
     // padded positions have the same +0 gate as the original cp.async.
-    const int c = tid % D;
+    // Rows j0 + 2 k (k < 32) of channel c, four at a time: the four rows' 1 (+) exp(-x) first, then their divisions
+    // and stores, so no row waits in its own branch region. Rows past r (raw +0 there) are evaluated and stored as +0.
+    const int c = tid % D, j0 = tid / D;
     const float a = expf(p.gate_A[h]), bias = p.gate_bias[h * D + c];
-    for (int i = tid; i < 64 * D; i += NT) {
-      const int j = i / D;
-      if (j >= lo) {
-        float value = 0.f;
-        if (j < r) {
-          const float x = fmul(a, fadd(bf(Kg.base[i]), bias));
-          value = fmul(p.gate_lb, __fdiv_rn(1.f, fadd(1.f, expf(-x))));
-        }
-        G[i] = value;
+    #pragma unroll 1
+    for (int k0 = 0; k0 < 64 * D / NT; k0 += 4) {
+      float y[4];
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const float x = fmul(a, fadd(bf(Kg.base[tid + NT * (k0 + u)]), bias));
+        y[u] = fadd(1.f, expf(-x));
+      }
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int j = j0 + (NT / D) * (k0 + u);
+        const float value = fmul(p.gate_lb, __fdiv_rn(1.f, y[u]));
+        if (j >= lo) G[tid + NT * (k0 + u)] = j < r ? value : 0.f;
       }
     }
     __syncthreads();
