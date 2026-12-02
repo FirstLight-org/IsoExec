@@ -661,6 +661,23 @@ Times cover each rank-local KDA layer from the hidden input through its local O 
 
 Two rolling B128 layer medians improved by 0.95 and 0.89 µs. The rolling H16/B79 median and three fixed medians differed by at most 0.07 µs, and the separate CUPTI row samples increased on five of six inputs. This candidate remains experimental.
 
+### Publishing one rounded coefficient per triangular row entry
+
+Candidate `3569880d` computes the FP32 product KK(j,i) times beta(j) as each independent diagonal/off-diagonal output becomes available. Its consumers use this rounded FP32 coefficient in their original four-term FMA chains and prescribed adjacent-sum trees. All inactive terms retain the original zero handling. At fixed H16/B79 with seed 8191, the original source contains 1,245,728 evaluations on live inputs across the triangular solves, while the candidate evaluates 40,384. These scalar source counts measure live evaluations. Predication, instruction selection and SIMT packing determine hardware work. Static disassembly counts 346 versus 288 FMUL instructions in the row kernel, with the same 155 FFMA instructions, 96 registers and zero stack bytes. A same-process Nsight Compute replay on the fixed heterogeneous H16/B79 input counted 7,714,960 versus 7,606,000 executed warp instructions and 36,888,832 versus 36,869,376 DRAM read bytes in the row kernel.
+
+| Official local layer 0 | Prior, µs | Candidate, µs | Stock, µs | Candidate / stock | CUPTI row only, prior / candidate, µs | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H16/B79 fixed, closing | 180.22 | 180.22 | 71.68 | 2.514 | 44.32 / 44.35 | 9/9 |
+| H16/B79 fixed, mixed | 96.26 | 96.26 | 71.68 | 1.343 | 27.58 / 26.78 | 9/9 |
+| H8/B167 fixed, histories 512–1023 | 90.14 | 90.11 | 69.57 | 1.295 | 25.82 / 25.95 | 9/9 |
+| H16/B128 rolling | 105.06 | 104.54 | 84.62 | 1.235 | 32.22 / 32.90 | 9/9 |
+| H8/B128 rolling | 75.40 | 74.78 | 53.46 | 1.399 | 22.59 / 24.00 | 9/9 |
+| H16/B79 rolling | 83.88 | 82.89 | 68.23 | 1.215 | 25.82 / 26.27 | 9/9 |
+
+Times cover each rank-local KDA layer from the hidden input through its local O projection. The paired source control is `971b8af7` with the three state/row improvements, BF16 convolution plan and bytewise prefix transport. The stock column uses the pinned vLLM engine operators, without TP transport in this scope. Five independent checks compare the source arm to frozen outputs and state/cache bytes, including masked, closing and reopened rows. Live outputs and the materialized FP32 final state must also equal the independent whole-sequence trainer forward. The stock comparison reports numerical tolerance separately. The raw entries contain the exact commands, interval medians, clean mask, source digest and kernel traces. [Raw measurements and oracle receipts](glm53-flash-bf16-attention-native.jsonl)
+
+The three rolling full-layer medians improved by 0.52, 0.62 and 0.99 µs, and the fixed medians moved by at most 0.03 µs. Nsight Compute measured 31.232 versus 29.152 µs for the row kernel in its separate replay. The actual four-layer vLLM scheduler ran three cold GSM8K waves at 128 active requests and 32 generated tokens each. Its token and chosen-FP32-logprob hash matched the frozen production source across all 4,096 generated tokens per wave. The cold, cached, reset and whole-sequence trainer-forward oracle also passed. This scheduler run qualifies the four-layer arithmetic and generated outputs. It supplies no paired stock throughput.
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
