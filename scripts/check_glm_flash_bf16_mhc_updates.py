@@ -50,24 +50,28 @@ def independent_split(x, fn, scale, base, region, *, rms_eps, eps, iters, stats)
     return (pre, post, comb, col, (root, rs)) if stats else (pre, post, comb, col)
 
 
-def split_equation_errors(x, params, geom, region, cotangents):
-    """Differentiate the FP64 sigmoid, Sinkhorn and collapse equations at this weight version."""
-    w = values(params)
-    actual = (x.detach().requires_grad_(), w.fn, w.base, w.scale)
-    outputs = layers.mhc_split(actual[0], w, geom, region)
-    grads = torch.autograd.grad(outputs, actual, cotangents)
+def equation_errors(x, params, geom, cotangents):
+    """Independently differentiate the full boundary whose VJP is about to enter Adam."""
+    actual = (x, params["fn"], params["base"], params["scale"], params["norm"])
     ref = [v.detach().double().requires_grad_() for v in actual]
     _, post, comb, col, *_ = split_reference(ref[0], ref[1], ref[3], ref[2], rms_eps=geom.rms_norm_eps,
                                              hc_eps=geom.hc_eps, iters=geom.hc_sinkhorn_iters)
-    wanted = torch.autograd.grad((post, comb, col), ref, [d.double() for d in cotangents])
+    # The GLM boundary publishes its collapsed stream and normalized unit in BF16.
+    # Keep their gradient cast boundaries; differentiate the RMS equation in double.
+    collapsed = col.to(torch.bfloat16).double()
+    inv = torch.rsqrt(collapsed.square().mean(-1, keepdim=True) + geom.rms_norm_eps)
+    unit = (collapsed * inv).to(torch.bfloat16)
+    normed = unit * ref[4].to(torch.bfloat16)
+    wanted = torch.autograd.grad((post, comb, normed), ref,
+                                 (cotangents[0].double(), cotangents[1].double(), cotangents[2]))
     result = {}
-    for name, a, b in zip(("dX", "dFn", "dBase", "dScale"), grads, wanted, strict=True):
-        error = a.detach().double() - b
-        relative_l2 = (error.norm() / b.norm().clamp_min(1e-30)).item()
-        relative_linf = (error.abs().max() / b.abs().max().clamp_min(1e-30)).item()
+    for name, p, target in zip(("dX", "dFn", "dBase", "dScale", "dNorm"), actual, wanted, strict=True):
+        error = p.grad.detach().double() - target
+        relative_l2 = (error.norm() / target.norm().clamp_min(1e-30)).item()
+        relative_linf = (error.abs().max() / target.abs().max().clamp_min(1e-30)).item()
         result[name] = dict(relative_l2=relative_l2, relative_linf=relative_linf)
-        if max(relative_l2, relative_linf) > 0.01 or not torch.isfinite(error).all():
-            raise AssertionError(f"FP64 VJP failed at {name}: {result[name]}")
+        if max(relative_l2, relative_linf) > 0.02 or not torch.isfinite(error).all():
+            raise AssertionError(f"FP64 boundary VJP failed at {name}: {result[name]}")
     return result
 
 
@@ -103,7 +107,6 @@ def run(ck, geom, dep, layer_index, site, rows, steps, fp64_adjoint=False):
             with context:
                 outputs.append(layers.mhc_split_norm(activation, values(group), geom, group["norm"], region))
         grad = [torch.randn(o.shape, device="cuda", dtype=o.dtype, generator=gen) for o in outputs[0]]
-        errors = split_equation_errors(x, actual, geom, region, grad) if fp64_adjoint else None
         for left, right in zip(*outputs):
             exact(left, right, "train forward")
         for out in outputs:
@@ -112,6 +115,7 @@ def run(ck, geom, dep, layer_index, site, rows, steps, fp64_adjoint=False):
         for name, param in actual.items():
             exact(param.grad, operands[1][name].grad, f"d{name}")
             assert torch.isfinite(param.grad).all() and param.grad.count_nonzero(), name
+        errors = equation_errors(xs[0], actual, geom, grad) if fp64_adjoint else None
         before = {name: p.detach().clone() for name, p in actual.items()}
         before_main = {name: p.detach().clone() for name, p in mains[0].items()}
         for group, fp32, opt in zip(operands, mains, opts):
@@ -138,7 +142,7 @@ def run(ck, geom, dep, layer_index, site, rows, steps, fp64_adjoint=False):
         assert all(changed_main.values())
         record = dict(step=step + 1, changed_registered_elements=changed, changed_main_elements=changed_main)
         if errors is not None:
-            record["split_adjoint_vs_fp64"] = errors
+            record["trained_boundary_adjoint_vs_fp64"] = errors
         result.append(record)
     # A few small Adam steps can round to the same BF16 model value. Exercise
     # every registered address with a separate publication large enough to
@@ -179,7 +183,7 @@ def main():
     ap.add_argument("--rows", type=int, default=7)
     ap.add_argument("--steps", type=int, default=3)
     ap.add_argument("--fp64-adjoint", action="store_true",
-                    help="also compare the split VJP with FP64 equation differentiation before every update")
+                    help="compare the actual gradients entering Adam with independent boundary equations before every update")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument(
         "--deployment",
