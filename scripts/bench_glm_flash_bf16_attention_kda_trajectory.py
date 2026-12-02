@@ -1,5 +1,7 @@
 """Replay the official rank-local KDA on every saved token of a full GSM8K rollout wave."""
 import argparse
+import inspect
+import subprocess
 import json
 from pathlib import Path
 from statistics import median
@@ -19,7 +21,9 @@ from isoexec.ops.kda.glm_sm100 import engine, ops
 
 @torch.inference_mode()
 def main():
+    import vllm
     from vllm.forward_context import override_forward_context
+    from vllm.models.glm5next.common import kda as stock_kda
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--control-tree", required=True, type=Path)
@@ -115,7 +119,20 @@ def main():
             samples[key].append(1000 * start.elapsed_time(end) / a.steps)
         clean.append(not (busy or active()))
     medians = {key: median(x for x, ok in zip(v, clean) if ok) if any(clean) else None for key, v in samples.items()}
-    print(json.dumps(dict(scope="official rank-local layer 0 through local O, CUDA graph containing actual saved steps",
+    active_lib = Path(ops.extension().__file__)
+    root = Path(engine.__file__).resolve().parents[4]
+    recurrence = inspect.unwrap(stock_kda.fused_recurrent_kda)
+    runtime = dict(
+        version=vllm.__version__, torch=torch.__version__,
+        native_forward=native._forward.__func__.__qualname__,
+        native_source_sha256=digest(Path(inspect.getsourcefile(native._forward)).read_bytes()),
+        native_decode=recurrence.__module__ + "." + recurrence.__qualname__,
+        native_decode_source_sha256=digest(Path(inspect.getsourcefile(recurrence)).read_bytes()),
+        candidate_revision=subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip(),
+        candidate_so_sha256=digest(active_lib.read_bytes()), candidate_build=active_lib.parent.name,
+        frozen_so_sha256=digest(Path(frozen.__file__).read_bytes()),
+    )
+    print(json.dumps(dict(runtime=runtime, scope="official rank-local layer 0 through local O, CUDA graph containing actual saved steps",
                           checkpoint=str(a.checkpoint), checkpoint_sha256=digest((a.checkpoint/"official-slice-receipt.json").read_bytes()),
                           heads=a.heads, batch=a.batch, steps=a.steps, target_batch=128,
                           prompts_sha256=digest(a.prompts.read_bytes()), trajectory_sha256=digest(a.trajectory.read_bytes()),
