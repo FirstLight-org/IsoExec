@@ -188,16 +188,22 @@ def test_incomplete_switch_runs_the_arch_family_for_those_geometries(op_class, c
                battery._reference_rows(_side(), q, k, v, lens, D ** -0.5)[0])
 
 
-def test_host_planning_cannot_be_captured(op_class):
+def test_the_trainer_core_is_captured_in_a_cuda_graph(op_class):
+    """Was ``test_host_planning_cannot_be_captured``: the binding planned dense rectangles from the lengths on the
+    host and refused a capture. The kernels now read the lengths on the device (``hetero_attn/v2``), so the same
+    call is recorded and replayed; the rectangle path that still refuses is covered in ``test_varlen_gpu.py``."""
     from isoexec.ops.attention.gqa_sm90_100 import integration
     from isoexec.ops.attention.hetero_attn import corpus
 
     q, k, v, cu = corpus.packed([64], 8, 2, seed=8)
-    integration.trainer_core(q, k, v, cu, 64, D ** -0.5)        # warm (builds, allocations)
-    graph = torch.cuda.CUDAGraph()
-    with pytest.raises(RuntimeError, match="cannot be recorded in a CUDA graph"):
-        with torch.cuda.graph(graph):
-            integration.trainer_core(q, k, v, cu, 64, D ** -0.5)
+    want = integration.trainer_core(q, k, v, cu, 64, D ** -0.5)        # warm (builds, allocations)
+    graph, box = torch.cuda.CUDAGraph(), {}
+    with torch.cuda.graph(graph):
+        box["out"] = integration.trainer_core(q, k, v, cu, 64, D ** -0.5)
+    box["out"].fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert _eq(box["out"], want)
 
 
 def test_softmax_scale_must_be_positive(op_class):

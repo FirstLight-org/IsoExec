@@ -4,14 +4,20 @@
 ``paged_fwd``   -- the engine's call: packed query rows right-aligned to each sequence's keys in a paged cache
                    (prefill, chunked prefill, prefix-cache continuation and decode are this one call).
 
-Both run the same thing: ``plan.plan`` groups the sequences into rectangles, each rectangle is staged densely
-(queries scattered to their rows, K/V gathered, rows past a sequence's keys written as +0) and handed to
-``binding.Side.attention`` at the recipe's SEG; the rows that belong to queries are scattered back. So a query
-row's bits are the kernel's bits for (its query, its keys ``[0, border)``, scale, SEG) on every path.
+Two ways to run them, the same bits per row (a query row's bits are the recipe's for (its query, its keys
+``[0, border)``, scale, SEG) on every path):
 
-Costs of binding kernels without per-sequence lengths or paged loads (ownership, not bits): the lengths are
-read on the host (two small device-to-host copies per call, so a call cannot be captured in a CUDA graph), K/V
-are copied once per rectangle, and rectangle rows that belong to no query are computed and dropped.
+  in the kernels   ``binding.Side.varlen``: the v2 kernels take the packed queries, the cumulative offsets, and the
+                   K/V either packed or as the paged cache with its block table; lengths, borders and tile
+                   addresses are read on the device. Nothing is planned or gathered on the host, so the call is
+                   capturable in a CUDA graph. Used whenever the operands allow it: CUDA tensors, and for a paged
+                   cache a page that holds whole key tiles (``binding.varlen_page_ok``; the integrations declare
+                   ``PAGE_MULTIPLE`` so an engine allocates such pages).
+  rectangles       the original binding, kept for a cache the kernels cannot read in place (a page that is not
+                   a multiple of the key tile) and as the comparator: ``plan.plan`` groups the sequences into
+                   rectangles, each is staged densely (queries scattered, K/V gathered, rows past a sequence's
+                   keys written as +0) and handed to the vendored dense kernels (``binding.Side.attention``).
+                   It reads the lengths on the host, so it refuses inside a CUDA-graph capture.
 """
 
 from __future__ import annotations
@@ -26,13 +32,45 @@ from isoexec.ops.attention.hetero_attn.binding import Side, UnsupportedAttention
 #: Bound on a rectangle's dense K (and V) staging buffer, in bytes.
 MAX_DENSE_BYTES = 2 << 30
 
+#: False forces the rectangle path everywhere (tests compare the two paths; ownership only).
+IN_KERNEL = True
+
+
+def _in_kernel(side, q) -> bool:
+    return IN_KERNEL and q.is_cuda and hasattr(side, "varlen")
+
+
+def _i32(t: torch.Tensor, device) -> torch.Tensor:
+    if t.dtype is not torch.int32 or t.device != device:
+        t = t.to(device=device, dtype=torch.int32)
+    return t if t.is_contiguous() else t.contiguous()
+
+
+def _bound(given, lens: torch.Tensor, static: int) -> int:
+    """A host upper bound on ``lens`` (a device vector): the caller's, else -- outside a CUDA-graph capture --
+    its maximum (one device-to-host read), else ``static`` (a bound that needs no read)."""
+    if given is not None:
+        return int(given)
+    if torch.cuda.is_current_stream_capturing() or lens.numel() == 0:
+        return int(static)
+    return int(lens.max())
+
+
+def paged_in_kernel(k_cache, v_cache) -> bool:
+    """Whether the kernels read this paged cache in place (else the rectangle path gathers it)."""
+    from isoexec.ops.attention.hetero_attn.binding import varlen_page_ok
+
+    return varlen_page_ok(k_cache) and varlen_page_ok(v_cache)
+
 
 def _refuse_capture(where: str, q: torch.Tensor) -> None:
     if q.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
-            f"{where}: the heterogeneous class's attention plans its kernel calls from the sequence lengths on the "
-            f"host, so it cannot be recorded in a CUDA graph; run the engine with cudagraph_mode NONE (the kernels "
-            f"take one dense rectangle per call; per-sequence lengths inside the kernels would lift this)")
+            f"{where}: this call runs the rectangle path (a paged cache whose page is not a multiple of the "
+            f"{recipe.KEY_TILE}-key tile, or operands the kernels cannot read in place), which plans its kernel "
+            f"calls from the sequence lengths on the host, so it cannot be recorded in a CUDA graph. The engine "
+            f"binding declares PAGE_MULTIPLE = {recipe.KEY_TILE}; with such pages the kernels read the lengths "
+            f"and the cache themselves and the call is capturable")
 
 
 def _check(q, hk: int, dk: int, dv: int, where: str) -> None:
@@ -101,11 +139,24 @@ def _host_lengths(cu: torch.Tensor) -> tuple[np.ndarray, np.ndarray, int]:
     return c[:-1].copy(), np.diff(c), int(c[-1])
 
 
-def packed_fwd(side: Side, q, k, v, cu_seqlens, scale: float, *, want_lse: bool = True, impl: str = "auto"):
-    """Packed causal self-attention: ``q`` [T, Hq, 128], ``k``/``v`` [T, Hk, 128] over ``cu_seqlens`` ->
-    ``(out [T, Hq, 128] bf16, lse [T, Hq] fp32 natural log or None)``."""
+def packed_fwd(side: Side, q, k, v, cu_seqlens, scale: float, *, want_lse: bool = True, impl: str = "auto",
+               max_seqlen: int | None = None):
+    """Packed causal self-attention: ``q`` [T, Hq, D], ``k``/``v`` [T, Hk, D] over ``cu_seqlens`` ->
+    ``(out [T, Hq, D] bf16, lse [T, Hq] fp32 natural log or None)``. ``max_seqlen`` is a host upper bound on
+    the sequence lengths (the trainer has it; without it the bound is read from the device, or is ``T`` inside
+    a CUDA-graph capture)."""
     where = "hetero GQA (packed)"
     _check(q, k.shape[1], k.shape[-1], v.shape[-1], where)
+    if _in_kernel(side, q):
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        cu = _i32(cu_seqlens, q.device)
+        if cu.dim() != 1 or cu.numel() < 1 or k.shape[0] != q.shape[0] or v.shape[0] != q.shape[0]:
+            raise UnsupportedAttention(f"{where}: cu_seqlens must be a non-empty 1-D tensor and q, k, v hold the "
+                                       f"same {q.shape[0]} rows")
+        bound = int(max_seqlen) if max_seqlen is not None else _bound(None, cu[1:] - cu[:-1], q.shape[0])
+        out, lse = side.varlen(q, k, v, cu, cu, None, scale=scale, max_seqlen_q=bound, max_seqlen_k=bound, impl=impl,
+                               validate=False)
+        return out, (lse if want_lse else None)
     _refuse_capture(where, q)
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     T, Hq, D = q.shape
@@ -132,18 +183,40 @@ def packed_fwd(side: Side, q, k, v, cu_seqlens, scale: float, *, want_lse: bool 
 
 
 def paged_fwd(side: Side, q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_table, scale: float, *, out,
-              impl: str = "auto") -> None:
-    """Causal attention of packed ``q`` [T, Hq, 128] over a paged cache ``[num_blocks, page, Hk, 128]`` (sequence
+              impl: str = "auto", max_seqlen_q: int | None = None, max_seqlen_k: int | None = None) -> None:
+    """Causal attention of packed ``q`` [T, Hq, D] over a paged cache ``[num_blocks, page, Hk, D]`` (sequence
     ``b``'s keys are the first ``seqused_k[b]`` tokens of its ``block_table`` row; its queries are right-aligned
-    to them) into ``out`` [T, Hq, 128]."""
+    to them) into ``out`` [T, Hq, D]. ``max_seqlen_q`` / ``max_seqlen_k`` are host upper bounds (the engine's
+    metadata has them; without them they are read from the device, or taken from the shapes inside a capture)."""
     where = "hetero GQA (paged)"
     if k_cache.dim() != 4 or v_cache.shape != k_cache.shape:
         raise UnsupportedAttention(f"{where}: K/V caches must be [num_blocks, page, Hk, D] (got "
                                    f"{tuple(k_cache.shape)}, {tuple(v_cache.shape)})")
     _check(q, k_cache.shape[2], k_cache.shape[-1], v_cache.shape[-1], where)
-    _refuse_capture(where, q)
     if out.shape != q.shape or out.dtype != q.dtype:
         raise UnsupportedAttention(f"{where}: out must be bf16 shaped like q")
+    if _in_kernel(side, q) and paged_in_kernel(k_cache, v_cache):
+        cu = _i32(cu_seqlens_q, q.device)
+        nseq = cu.shape[0] - 1
+        if cu.dim() != 1 or nseq < 0 or seqused_k.shape[0] < nseq or block_table.dim() != 2 \
+                or block_table.shape[0] < nseq:
+            raise UnsupportedAttention(f"{where}: cu_seqlens_q delimits {nseq} sequences; seqused_k has "
+                                       f"{seqused_k.shape[0]} entries, block_table {tuple(block_table.shape)}")
+        used = _i32(seqused_k if seqused_k.shape[0] == nseq else seqused_k[:nseq], q.device)
+        table = block_table if block_table.shape[0] == nseq else block_table[:nseq]
+        if table.dtype is not torch.int32 or table.device != q.device:
+            table = table.to(device=q.device, dtype=torch.int32)
+        if table.stride(1) != 1:
+            table = table.contiguous()
+        mq = int(max_seqlen_q) if max_seqlen_q is not None else _bound(None, cu[1:] - cu[:-1], q.shape[0])
+        mk = int(max_seqlen_k) if max_seqlen_k is not None else _bound(None, used, table.shape[1] * k_cache.shape[1])
+        dst = out if out.is_contiguous() else torch.empty_like(q)
+        side.varlen(q if q.is_contiguous() else q.contiguous(), k_cache, v_cache, cu, used, table, scale=scale,
+                    max_seqlen_q=mq, max_seqlen_k=mk, impl=impl, out=dst, validate=False)
+        if dst is not out:
+            out.copy_(dst)
+        return
+    _refuse_capture(where, q)
     q = q.contiguous()
     T, Hq, D = q.shape
     page, Hk = k_cache.shape[1], k_cache.shape[2]
@@ -183,4 +256,4 @@ def paged_fwd(side: Side, q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_ta
         _run(side, q, rect, src, dst, identity, kd.view(B, Sk, Hk, D), vd.view(B, Sk, Hk, D), scale, out, None, impl)
 
 
-__all__ = ["MAX_DENSE_BYTES", "packed_fwd", "paged_fwd"]
+__all__ = ["IN_KERNEL", "MAX_DENSE_BYTES", "packed_fwd", "paged_fwd", "paged_in_kernel"]

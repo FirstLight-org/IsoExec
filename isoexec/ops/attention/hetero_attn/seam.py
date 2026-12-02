@@ -85,7 +85,8 @@ class Seam:
         class _HeteroPackedAttention(torch.autograd.Function):
             @staticmethod
             def forward(ctx, q, k, v, cu_seqlens, max_seqlen, scale):
-                out, lse_t = cores.packed_fwd(seam.side, q, k, v, cu_seqlens, scale, want_lse=True)
+                out, lse_t = cores.packed_fwd(seam.side, q, k, v, cu_seqlens, scale, want_lse=True,
+                                              max_seqlen=max_seqlen)
                 ctx.save_for_backward(q, k, v, out, lse_t, cu_seqlens)
                 ctx.args = (max_seqlen, scale)
                 return out
@@ -111,7 +112,7 @@ class Seam:
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
         if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
             return self._function().apply(q, k, v, cu, int(max_seqlen), float(scale))
-        return cores.packed_fwd(self.side, q, k, v, cu, float(scale), want_lse=False)[0]
+        return cores.packed_fwd(self.side, q, k, v, cu, float(scale), want_lse=False, max_seqlen=int(max_seqlen))[0]
 
     def paged_core(self, q, k_cache, v_cache, *, cu_seqlens_q, seqused_k, block_table, max_seqlen_q: int,
                    max_seqlen_k: int, scale: float, out: torch.Tensor) -> None:
@@ -120,7 +121,8 @@ class Seam:
             return self.native("integration").paged_core(
                 q, k_cache, v_cache, cu_seqlens_q=cu_seqlens_q, seqused_k=seqused_k, block_table=block_table,
                 max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k, scale=scale, out=out)
-        cores.paged_fwd(self.side, q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_table, float(scale), out=out)
+        cores.paged_fwd(self.side, q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_table, float(scale), out=out,
+                        max_seqlen_q=int(max_seqlen_q), max_seqlen_k=int(max_seqlen_k))
         return None
 
     def reserve_paged_workspace(self, **kw) -> int:
@@ -137,6 +139,7 @@ class Seam:
         """Build/load this side's kernels (and the arch family's library, which owns the backward); the receipt."""
         self.side.require_device()
         built = {name: path for name, path in self.side.build_all().items() if name != "reference"}
+        built.update({f"{name}_varlen": path for name, path in self.side.build_all_v2().items() if name != "reference"})
         native = self.native("integration").install(deterministic_backward=deterministic_backward)
         return {
             "package": f"attention.gqa_{self.op_class}",
@@ -149,7 +152,10 @@ class Seam:
             "seg_keys": recipe.SEG_KEYS,
             "head_dims": (recipe.HEAD_DIM,),
             "group_ratios": recipe.GROUP_RATIOS,
-            "forward": "hetero_attn_segtree_v1 (dense rectangles; ops/attention/hetero_attn/plan.py)",
+            "forward": f"{recipe.RECIPE_ID} (per-sequence lengths and paged K/V inside the kernels, "
+                       f"ops/attention/hetero_attn/v2; dense rectangles for a page that is not a multiple of "
+                       f"{recipe.PAGE_MULTIPLE})",
+            "page_multiple": recipe.PAGE_MULTIPLE,
             "backward": {"owner": native.get("package"), "kernels": native.get("backward"),
                          "cross_device_twin": False},
             "extensions": built,

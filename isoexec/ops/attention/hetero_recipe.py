@@ -13,11 +13,16 @@ the key count of the call, the head packing or which kernel served it.
 What IsoExec binds that upstream does not define (decisions; the digest covers the constants):
 
   * Upstream takes one dense rectangle per call (``q [B, Sq, Hq, 128]``, ``k, v [B, Sk, Hkv, 128]``,
-    bottom-right causal). IsoExec's packed (trainer) and paged (engine) calls are mapped onto rectangles by
-    ``hetero_attn/plan.py`` -- ownership only: sequence ``b`` with ``q_b`` queries right-aligned to ``k_b`` keys
-    sits at row offset ``(k_b - q_b) - (Sk - Sq)`` of a rectangle with ``Sk >= k_b``, where each of its rows has
-    exactly its own border. K and V rows at and past ``k_b`` are written as +0 (what the kernels' out-of-bounds
-    TMA fill gives a standalone call, RECIPE §2.1).
+    bottom-right causal). IsoExec's kernels (``hetero_attn/v2``: modified copies, each file's reason in
+    ``v2/SOURCES.json``) take the packed (trainer) and paged (engine) calls themselves: sequence ``b`` has
+    ``q_b`` queries right-aligned to its ``k_b`` keys, so query ``i`` has the border
+    ``clamp(k_b - q_b + i + 1, 0, k_b)``; lengths, borders and the K/V tile addresses (through the engine's
+    block table) are read on the device. Ownership only: a row's program is still §2 on (its query, its keys
+    ``[0, border)``, scale, SEG). K/V rows at and past ``k_b`` inside the last tile are whatever the memory
+    holds (finite); their scores are replaced by -inf and their P is +0 (§2.1, §2.2), so they are never
+    observed -- tests compare against the literal reference, which writes them as +0.
+  * A paged cache is read in place when a page holds whole key tiles (``PAGE_MULTIPLE``); any other page goes
+    through the original mapping onto dense rectangles (``hetero_attn/plan.py``, the vendored kernels).
   * ``SEG_KEYS`` is upstream's deployment constant (policy 2: 8192 at head dim 128). IsoExec's schedule
     policy (target batch, longest context) does not apply to this class.
   * Geometry both devices can run: head dim 128 only (the 27B model's 256 has no kernel on either device);
@@ -60,7 +65,13 @@ GROUP_RATIOS = (1, 2, 4, 8, 16)
 
 NUMERICS_FLAGS = ("--fmad=false", "--ftz=false", "-prec-div=true", "-prec-sqrt=true")
 
+#: A paged KV cache is read in place (TMA boxes straight from the pages) when its page is a multiple of this:
+#: a key tile then never crosses a page. Ownership (which memory a tile is read from), not part of the program.
+PAGE_MULTIPLE = 128
+
 TREE = Path(__file__).resolve().parent / "hetero_attn"
+#: The kernels the class runs (IsoExec-modified copies of ``TREE``'s; ``v2/SOURCES.json``).
+TREE_V2 = TREE / "v2"
 
 _LOG2E_F32 = struct.unpack("<f", struct.pack("<I", 0x3FB8AA3B))[0]
 
@@ -131,10 +142,11 @@ def constants() -> dict:
 
 @lru_cache(None)
 def source_digest() -> str:
-    """SHA-256 of the vendored kernel tree as it is on disk (both arches' sources; ``ops/_hetero_build``)."""
+    """SHA-256 over the two kernel trees as they are on disk (both arches' sources; ``ops/_hetero_build``): the
+    vendored upstream tree (the dense kernels, the comparator) and the v2 tree (the kernels the class runs)."""
     from isoexec.ops._hetero_build import tree_digest
 
-    return tree_digest(str(TREE))
+    return hashlib.sha256(f"{tree_digest(str(TREE))}:{tree_digest(str(TREE_V2))}".encode()).hexdigest()
 
 
 @lru_cache(None)
@@ -169,6 +181,7 @@ __all__ = [
     "KEY_TILE",
     "NUMERICS_FLAGS",
     "PAGED_IMPL",
+    "PAGE_MULTIPLE",
     "RECIPE_ID",
     "RecipeError",
     "SEG_KEYS",

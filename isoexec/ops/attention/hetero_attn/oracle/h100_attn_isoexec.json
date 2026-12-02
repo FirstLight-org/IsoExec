@@ -9,7 +9,7 @@
 "head_dim": 128,
 "impl_id": "hetero_attn_segtree_v1",
 "recipe": "hetero_attn_segtree_v1",
-"recipe_digest": "46affab4576f8f104b9dc9cd",
+"recipe_digest": "5575ed07eee4fb00979e06e9",
 "seg_keys": 8192,
 "variant": "mufu",
 "version": 1
@@ -19,6 +19,7 @@
 "Hkv": 1,
 "Hq": 16,
 "decode_equals_packed_rows": true,
+"decode_in_kernel_equals_packed_rows": true,
 "decode_out": "b9745575ee9305117b957f57055c9eb7367ee99c7b4fbb96b3d66a7b857aeba5",
 "decode_pairs": 27,
 "lens": [
@@ -39,6 +40,7 @@
 "Hkv": 2,
 "Hq": 16,
 "decode_equals_packed_rows": true,
+"decode_in_kernel_equals_packed_rows": true,
 "decode_out": "e0d26a7fca8c0ccc5bbd863ace0e4b86acaf0d56a3851df8d738f10f2c1ca2bf",
 "decode_pairs": 27,
 "lens": [
@@ -59,6 +61,7 @@
 "Hkv": 4,
 "Hq": 4,
 "decode_equals_packed_rows": true,
+"decode_in_kernel_equals_packed_rows": true,
 "decode_out": "2fd1bc5ca611dc519c01553fc785d3b5da3e2a74cba74df5416f3aee602869b4",
 "decode_pairs": 27,
 "lens": [
@@ -79,6 +82,7 @@
 "Hkv": 1,
 "Hq": 8,
 "decode_equals_packed_rows": true,
+"decode_in_kernel_equals_packed_rows": true,
 "decode_out": "c8ad59dd947a98780ee4be2f4c140706cb0fa5d88eb6455f6b5c807851e8e029",
 "decode_pairs": 27,
 "lens": [
@@ -99,6 +103,7 @@
 "Hkv": 2,
 "Hq": 8,
 "decode_equals_packed_rows": true,
+"decode_in_kernel_equals_packed_rows": true,
 "decode_out": "2335480a9cef8f6485b9a09493263b44d517367c59114bfbc2171675f1c4a217",
 "decode_pairs": 67,
 "lens": [
@@ -126,6 +131,7 @@
 "Hkv": 2,
 "Hq": 8,
 "decode_equals_packed_rows": true,
+"decode_in_kernel_equals_packed_rows": true,
 "decode_out": "d3b04f29c664fa563220af7d6b1934e80a6bd91b64be2dab2ea2655cf9fcc426",
 "decode_pairs": 27,
 "lens": [
