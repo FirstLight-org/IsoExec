@@ -299,8 +299,10 @@ def _packed_gate_projections(shard, y):
     return fg[0], fg[1], y[:, start + 2 * K:start + 2 * K + H]
 
 
-#: ``ISOEXEC_KDA_FUSED_DECODE_NORM=0`` keeps the separate gated-norm launch after the decode state pass.
-FUSED_DECODE_NORM = __import__("os").environ.get("ISOEXEC_KDA_FUSED_DECODE_NORM", "1") != "0"
+#: ``ISOEXEC_KDA_FUSED_DECODE_NORM=1`` evaluates the gated norm inside the decode state pass (four-CTA clusters) instead
+#: of the separate launch. Off by default: the cluster exchange costs more than the launch it saves at batch >= 32
+#: (state pass 32 -> 53 us at 16 heads x 128 requests; logs/final/kda_new_h16_b128.json of the small-kernel lane).
+FUSED_DECODE_NORM = __import__("os").environ.get("ISOEXEC_KDA_FUSED_DECODE_NORM", "0") == "1"
 
 
 def _decode_fused(shard: KdaShard, x, batch, pool):
