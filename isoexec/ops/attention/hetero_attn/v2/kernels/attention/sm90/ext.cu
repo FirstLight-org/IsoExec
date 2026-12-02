@@ -6,21 +6,27 @@
 // its sequence's keys)):
 //   hetero_attn_fwd_varlen(q, k, v, out, lse, cu_seqlens_q, seq_k, block_table, causal, scale_log2_bits, variant,
 //                          seg_keys, max_seqlen_q, max_seqlen_k)
-//   q / out [T, Hq, 128] bf16 token-packed, lse [T, Hq] fp32, cu_seqlens_q int32 [nseq + 1] (device).
-//   paged:  k / v [blocks, page, Hkv, 128] (strided views ok), seq_k int32 [nseq] = keys per sequence,
-//           block_table int32 [nseq, W]; page % 128 == 0 (refused otherwise).
-//   packed: k / v [Tk, Hkv, 128], seq_k int32 [nseq + 1] = cumulative key offsets, block_table None.
+//   q / out [T, Hq, D] bf16 token-packed, lse [T, Hq] fp32, cu_seqlens_q int32 [nseq + 1] (device).
+//   D = 128 (key tile 128) or 256 (key tile 64, recipe v2: the same per-row program on 64-key tiles). Any GQA
+//   ratio at both; PackGQA (ratios 2..16, hetero_sm90_pack.cuh) is an ownership choice of this entry (varlen_pack).
+//   paged:  k / v [blocks, page, Hkv, D] (strided views ok), seq_k int32 [nseq] = keys per sequence,
+//           block_table int32 [nseq, W]; page % key tile == 0 (refused otherwise).
+//   packed: k / v [Tk, Hkv, D], seq_k int32 [nseq + 1] = cumulative key offsets, block_table None.
 //   border(query i of sequence b) = causal ? clamp(k_b - q_b + i + 1, 0, k_b) : k_b (hetero_varlen.cuh).
 //   Lengths, offsets and the block table are read on the device only: the host plans nothing and never syncs, so
 //   the call can be captured in a CUDA graph and replayed over other lengths written into the same tensors.
 //   variant 0 = mufu (A), 1 = emu25 (B). scale_log2_bits = uint32 bits of fp32 scale_log2. seg_keys = SEG
-//   (multiple of 128; 0 = infinity = hetero_attn_v1).
+//   (multiple of the key tile; 0 = infinity = hetero_attn_v1).
 //   max_seqlen_k: upper bound of every sequence's keys: chooses the Seg / non-Seg kernel (§2.6.4: one segment
 //   is v1's bits in either) and sizes the per-CTA SegFold workspace. A sequence with MORE keys than the bound
 //   (or than its block-table row / the packed tensor can address) fails loudly: its out rows and lse are NaN,
 //   none of its keys is read (decided on the device; the host never reads a length).
-//   max_seqlen_q: hint for the static PackGQA choice only (see varlen_pack); it sizes nothing.
-//   set_pack(mode): test override of that choice (-1 auto, 0 unpacked, 1 packed whenever Hq / Hkv allows).
+//   max_seqlen_q: upper bound of every sequence's query rows. With nseq and the head count it bounds the work
+//   tiles of the call, which routes a multi-segment call (fold path / split path, see varlen_split) and sizes the
+//   split path's leaf workspace; on the split path a tile beyond that bound (an UNDERSTATED max_seqlen_q) gets
+//   NaN rows, like a sequence beyond max_seqlen_k. The fold path and single-segment calls do not depend on it.
+//   set_pack(mode): test override of the PackGQA choice (-1 auto, 0 unpacked, 1 packed whenever the ratio is 2..16).
+//   set_split(mode): test override of the segment path (-1 auto, 0 fold, 1 split). set_tma_store(bool): O store.
 //   Work tiles are found on the device (fa3/tile_scheduler.hpp, VarlenPersistentTileScheduler): no tile is
 //   empty whatever the bounds are.
 //
@@ -53,6 +59,22 @@
 #include "inst_emu25_c_pk.cu"
 #include "inst_emu25_c_seg.cu"
 #include "inst_emu25_c_seg_pk.cu"
+#include "inst_mufu_nc_d256.cu"
+#include "inst_mufu_nc_pk_d256.cu"
+#include "inst_mufu_nc_seg_d256.cu"
+#include "inst_mufu_nc_seg_pk_d256.cu"
+#include "inst_mufu_c_d256.cu"
+#include "inst_mufu_c_pk_d256.cu"
+#include "inst_mufu_c_seg_d256.cu"
+#include "inst_mufu_c_seg_pk_d256.cu"
+#include "inst_emu25_nc_d256.cu"
+#include "inst_emu25_nc_pk_d256.cu"
+#include "inst_emu25_nc_seg_d256.cu"
+#include "inst_emu25_nc_seg_pk_d256.cu"
+#include "inst_emu25_c_d256.cu"
+#include "inst_emu25_c_pk_d256.cu"
+#include "inst_emu25_c_seg_d256.cu"
+#include "inst_emu25_c_seg_pk_d256.cu"
 #endif
 
 #include <torch/extension.h>
@@ -66,6 +88,7 @@
 
 #include "hetero_sm90_api.h"
 #include "hetero_sm90_segfold.cuh"
+#include "hetero_sm90_split.cuh"
 
 namespace {
 
@@ -74,44 +97,79 @@ int env_int(const char* name, int dflt) {
   return (s && *s) ? std::atoi(s) : dflt;
 }
 
-bool pack_supported(int64_t hq, int64_t hkv) {
-  if (hkv <= 0 || hq % hkv) return false;
-  const int64_t g = hq / hkv;
-  return g >= 1 && g <= 128 && (g & (g - 1)) == 0;
-}
 
 // ------------------------------------------------------------------------------------------------- varlen
 
-constexpr int kVlD = HETERO_SM90_VARLEN_HEAD_DIM;
-constexpr int kVlTile = HETERO_SM90_VARLEN_KEY_TILE;
+constexpr int key_tile(int64_t D) { return HETERO_SM90_VARLEN_KEY_TILE_OF(D); }  // numerical (recipe)
+// float4 per SegFold node of head dim D (hetero_sm90::SegFoldT<D / 8, key tile>::kNodeF4)
+constexpr int64_t node_f4(int64_t D) { return (D / 8 + 1) * 256; }
+static_assert(node_f4(128) == hetero_sm90::SegFoldT<16, 128>::kNodeF4 && node_f4(256) == hetero_sm90::SegFoldT<32, HETERO_SM90_D256_KEY_TILE>::kNodeF4);
+constexpr int kVlBlockM = HETERO_SM90_VARLEN_BLOCK_M;
 
-int g_varlen_pack_mode = -1;  // -1 auto, 0 never, 1 whenever pack_supported and Hq > Hkv
+int g_varlen_pack_mode = -1;  // -1 auto, 0 never, 1 whenever varlen_pack_supported
 int g_varlen_tma_full = 1;    // O store of blocks fully inside a sequence: 1 TMA (default), 0 clipped stores (test)
+constexpr int64_t kSplitAutoMaxBytes = int64_t(128) << 20;  // leaf workspace cap of the automatic choice
+int g_varlen_split_mode = -1; // segment execution: -1 auto, 0 fold, 1 split whenever there is more than one segment
 
-// The static PackGQA choice of the variable-length entry (ownership only: same bits either way).
-// Packed tiles hold 128 / G tokens x G heads of one kv head, so a call never has more packed tiles than unpacked
-// ones, and has fewer whenever a sequence's token count is not a multiple of 128; lengths are device data, so
-// the choice is made from the geometry alone (max_seqlen_q is accepted for a future refinement and for tests).
-bool varlen_pack(int64_t hq, int64_t hkv, int64_t max_seqlen_q) {
-  if (!pack_supported(hq, hkv) || hq == hkv) return false;
+// PATH CHOICE of a multi-segment call (ownership, host bounds only; same bits either way). The fold path runs a
+// work tile's segments in one CTA (key_tiles tile steps per tile); the split path (hetero_sm90_split.cuh) runs one
+// item per (tile, segment) (seg_tiles steps each) and pays a second launch, the tile table, and one leaf store +
+// one merge per segment. With the persistent scheduler equal work items run in whole waves of num_sm, so in tile
+// steps (measured on H100, f2 split_tune: ~1.5 us a step, ~12 us fixed, ~2.3 us a segment):
+//     fold   ceil(tiles / num_sm) * key_tiles
+//     split  ceil(tiles * n_seg / num_sm) * seg_tiles + 8 + 1.5 * n_seg
+// and the split path is taken when it is the smaller one (e.g. a 512-token chunk over 2 x 10240 keys; never a
+// prefill batch, whose tiles already fill the device).
+bool varlen_split(int64_t tile_bound, int64_t n_seg, int64_t seg_tiles, int64_t key_tiles, int64_t num_sm, int64_t node_bytes) {
+  if (n_seg <= 1 || tile_bound <= 0) return false;
+  if (g_varlen_split_mode >= 0) return g_varlen_split_mode == 1;
+  if (num_sm <= 0 || tile_bound * n_seg * node_bytes > kSplitAutoMaxBytes) return false;
+  const int64_t fold2 = 2 * ((tile_bound + num_sm - 1) / num_sm) * key_tiles;
+  const int64_t split2 = 2 * ((tile_bound * n_seg + num_sm - 1) / num_sm) * seg_tiles + 16 + 3 * n_seg;
+  return split2 <= fold2;
+}
+
+// PackGQA of the variable-length entry: any ratio G = Hq / Hkv in 2..16 (hetero_sm90_pack.cuh: a tile is 128 / G
+// whole tokens x G heads; G = 3, 6, ... leave 128 % G padding rows).
+bool varlen_pack_supported(int64_t hq, int64_t hkv) {
+  if (hkv <= 0 || hq % hkv) return false;
+  const int64_t g = hq / hkv;
+  return g >= 2 && g <= 16;
+}
+
+// The static PackGQA choice of the variable-length entry (ownership only: same bits either way), both head dims.
+// Packed tiles hold 128 / G tokens x G heads of one kv head, so a call has about as many packed tiles as unpacked
+// ones when every sequence's token count is a multiple of 128 and fewer otherwise (ragged prefill, chunks,
+// continuation); lengths are device data, so the choice is made from the geometry alone: packed whenever the
+// padding rows cost at most 1/16 of a tile (every ratio up to 16 but 13). max_seqlen_q is not used.
+bool varlen_pack(int64_t hq, int64_t hkv, int64_t max_seqlen_q, int64_t D = 128) {
+  (void)max_seqlen_q; (void)D;
+  if (!varlen_pack_supported(hq, hkv)) return false;
   if (g_varlen_pack_mode >= 0) return g_varlen_pack_mode == 1;
-  (void)max_seqlen_q;
-  return true;
+  return kVlBlockM % (hq / hkv) <= kVlBlockM / 16;
 }
 
 template <bool Seg>
-cudaError_t launch_varlen(int variant, bool causal, bool pack, const HeteroAttnSm90VarlenParams& p, cudaStream_t stream) {
-  if (variant == 0) {
-    if (causal) return pack ? run_hetero_attn_sm90_varlen<0, true, Seg, true>(p, stream) : run_hetero_attn_sm90_varlen<0, true, Seg, false>(p, stream);
-    return pack ? run_hetero_attn_sm90_varlen<0, false, Seg, true>(p, stream) : run_hetero_attn_sm90_varlen<0, false, Seg, false>(p, stream);
+cudaError_t launch_varlen(int D, int variant, bool causal, bool pack, const HeteroAttnSm90VarlenParams& p, cudaStream_t stream) {
+  if (D == 256) {
+    if (variant == 0) {
+      if (causal) return pack ? run_hetero_attn_sm90_varlen<0, true, Seg, true, 256>(p, stream) : run_hetero_attn_sm90_varlen<0, true, Seg, false, 256>(p, stream);
+      return pack ? run_hetero_attn_sm90_varlen<0, false, Seg, true, 256>(p, stream) : run_hetero_attn_sm90_varlen<0, false, Seg, false, 256>(p, stream);
+    }
+    if (causal) return pack ? run_hetero_attn_sm90_varlen<1, true, Seg, true, 256>(p, stream) : run_hetero_attn_sm90_varlen<1, true, Seg, false, 256>(p, stream);
+    return pack ? run_hetero_attn_sm90_varlen<1, false, Seg, true, 256>(p, stream) : run_hetero_attn_sm90_varlen<1, false, Seg, false, 256>(p, stream);
   }
-  if (causal) return pack ? run_hetero_attn_sm90_varlen<1, true, Seg, true>(p, stream) : run_hetero_attn_sm90_varlen<1, true, Seg, false>(p, stream);
-  return pack ? run_hetero_attn_sm90_varlen<1, false, Seg, true>(p, stream) : run_hetero_attn_sm90_varlen<1, false, Seg, false>(p, stream);
+  if (variant == 0) {
+    if (causal) return pack ? run_hetero_attn_sm90_varlen<0, true, Seg, true, 128>(p, stream) : run_hetero_attn_sm90_varlen<0, true, Seg, false, 128>(p, stream);
+    return pack ? run_hetero_attn_sm90_varlen<0, false, Seg, true, 128>(p, stream) : run_hetero_attn_sm90_varlen<0, false, Seg, false, 128>(p, stream);
+  }
+  if (causal) return pack ? run_hetero_attn_sm90_varlen<1, true, Seg, true, 128>(p, stream) : run_hetero_attn_sm90_varlen<1, true, Seg, false, 128>(p, stream);
+  return pack ? run_hetero_attn_sm90_varlen<1, false, Seg, true, 128>(p, stream) : run_hetero_attn_sm90_varlen<1, false, Seg, false, 128>(p, stream);
 }
 
 // bf16 CUDA tensor of `dims` dims whose last is the contiguous head dim; TMA / 16-byte vector access needs a
 // 16-byte aligned base and strides.
-void check_bf16_view(const torch::Tensor& t, const char* name, int dims) {
+void check_bf16_view(const torch::Tensor& t, const char* name, int dims, int64_t kVlD) {
   TORCH_CHECK(t.is_cuda(), name, " must be a CUDA tensor");
   TORCH_CHECK(t.scalar_type() == at::kBFloat16, name, " must be bfloat16");
   TORCH_CHECK(t.dim() == dims && t.size(dims - 1) == kVlD, name, " must have ", dims, " dims with head dim ", kVlD);
@@ -134,10 +192,13 @@ void hetero_attn_fwd_varlen(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
                             bool causal, int64_t scale_log2_bits, int64_t variant, int64_t seg_keys,
                             int64_t max_seqlen_q, int64_t max_seqlen_k) {
   const bool paged = block_table.has_value();
-  check_bf16_view(q, "q", 3);
-  check_bf16_view(out, "out", 3);
-  check_bf16_view(k, "k", paged ? 4 : 3);
-  check_bf16_view(v, "v", paged ? 4 : 3);
+  TORCH_CHECK(q.dim() == 3 && (q.size(2) == 128 || q.size(2) == 256), "q must be [T, Hq, D] with head dim 128 or 256");
+  const int64_t D = q.size(2);
+  const int kVlTile = key_tile(D);
+  check_bf16_view(q, "q", 3, D);
+  check_bf16_view(out, "out", 3, D);
+  check_bf16_view(k, "k", paged ? 4 : 3, D);
+  check_bf16_view(v, "v", paged ? 4 : 3, D);
   TORCH_CHECK(k.sizes() == v.sizes(), "k and v must have the same shape");
   TORCH_CHECK(out.sizes() == q.sizes(), "out must have the shape of q");
   TORCH_CHECK(k.device() == q.device() && v.device() == q.device() && out.device() == q.device() && lse.device() == q.device(),
@@ -216,8 +277,8 @@ void hetero_attn_fwd_varlen(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   p.num_sm = env_int("HETERO_SM90_NUM_SM", props->multiProcessorCount);
   p.device = q.get_device();
   p.tma_full_tiles = g_varlen_tma_full;
-  const bool pack = varlen_pack(Hq, Hkv, max_seqlen_q);
-  if (pack) { int l = 0; while ((Hkv << l) < Hq) ++l; p.pack_log2g = l; }
+  const bool pack = varlen_pack(Hq, Hkv, max_seqlen_q, D);
+  p.pack_g = pack ? int(Hq / Hkv) : 1;
 
   // one zeroed claim counter per launch (inside a CUDA graph capture the fill is a recorded node)
   torch::Tensor semaphore = torch::zeros({1}, q.options().dtype(torch::kInt32));
@@ -227,16 +288,46 @@ void hetero_attn_fwd_varlen(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   // §2.6.4: a sequence of at most one segment is the leaf, i.e. v1's bits -- also inside the Seg kernel.
   const int64_t n_seg = seg_keys == 0 ? 1 : (int64_t(p.max_seqlen_k) + seg_keys - 1) / seg_keys;
   cudaError_t err;
-  torch::Tensor ws;
+  torch::Tensor ws, leaves, tiles;
+  // work tiles of the call, from the host bounds: sequences x heads of the tile grid x blocks of max_seqlen_q tokens
+  const int64_t tok_per_block = kVlBlockM / p.pack_g;
+  const int64_t tile_bound = nseq * (pack ? Hkv : Hq) * ((std::max<int64_t>(max_seqlen_q, 0) + tok_per_block - 1) / tok_per_block);
   if (n_seg <= 1) {
-    err = launch_varlen<false>(int(variant), causal, pack, p, stream);
-  } else {
+    err = launch_varlen<false>(int(D), int(variant), causal, pack, p, stream);
+  } else if (!varlen_split(tile_bound, n_seg, seg_keys / kVlTile, (int64_t(p.max_seqlen_k) + kVlTile - 1) / kVlTile, p.num_sm,
+                           node_f4(D) * 16)) {
     p.seg_tiles = int(seg_keys / kVlTile);
     p.seg_nslots = hetero_sm90::SegFold::nslots(int(n_seg));
-    ws = torch::empty({int64_t(hetero_sm90::SegFold::bytes(p.num_sm, int(n_seg)) / sizeof(float))},
-                      q.options().dtype(torch::kFloat32));
+    ws = torch::empty({int64_t(p.num_sm) * p.seg_nslots * node_f4(D) * 4}, q.options().dtype(torch::kFloat32));
     p.seg_ws = ws.data_ptr();
-    err = launch_varlen<true>(int(variant), causal, pack, p, stream);
+    err = launch_varlen<true>(int(D), int(variant), causal, pack, p, stream);
+  } else {
+    // split path: leaves of (tile, segment) parked in `leaves`, then one combine CTA per tile slot folds them by
+    // the same canonical tree (its SegFold stack lives in `ws`), finalizes and stores.
+    TORCH_CHECK(tile_bound * n_seg < (int64_t(1) << 30), "hetero_attn_fwd_varlen: split workspace too large");
+    p.seg_tiles = int(seg_keys / kVlTile);
+    p.seg_nslots = hetero_sm90::SegFold::nslots(int(n_seg));
+    ws = torch::empty({tile_bound * p.seg_nslots * node_f4(D) * 4}, q.options().dtype(torch::kFloat32));
+    leaves = torch::empty({tile_bound * n_seg * node_f4(D) * 4}, q.options().dtype(torch::kFloat32));
+    tiles = torch::zeros({tile_bound * 8}, q.options().dtype(torch::kInt32));
+    p.seg_ws = ws.data_ptr();  // unused by the main kernel on this path (it must be non-null)
+    p.split_nseg = int(n_seg); p.split_cap = int(tile_bound);
+    p.split_ws = leaves.data_ptr(); p.split_tiles = tiles.data_ptr();
+    err = launch_varlen<true>(int(D), int(variant), causal, pack, p, stream);
+    if (err == cudaSuccess) {
+      hetero_sm90::SplitCombineParams c{};
+      c.tiles = static_cast<const int4*>(p.split_tiles);
+      c.part_ws = static_cast<const float4*>(p.split_ws);
+      c.fold_ws = static_cast<float4*>(p.seg_ws);
+      c.nsplit = int(n_seg); c.seg_tiles = p.seg_tiles; c.seg_nslots = p.seg_nslots;
+      c.block_m = kVlBlockM; c.pack_g = p.pack_g; c.causal = causal ? 1 : 0;
+      c.scale_log2 = scale_log2;
+      c.o = static_cast<uint16_t*>(p.o); c.o_row = p.o_row; c.o_head = p.o_head;
+      c.lse = p.lse; c.hq = int(Hq);
+      if (D == 128) hetero_sm90::split_combine_kernel<16, 128><<<int(tile_bound), 256, 0, stream>>>(c);
+      else hetero_sm90::split_combine_kernel<32, HETERO_SM90_D256_KEY_TILE><<<int(tile_bound), 256, 0, stream>>>(c);
+      err = cudaGetLastError();
+    }
   }
   TORCH_CHECK(err == cudaSuccess, "hetero_attn sm90 varlen launch failed: ", cudaGetErrorString(err));
 }
@@ -247,13 +338,27 @@ void set_pack(int64_t mode) {
   g_varlen_pack_mode = int(mode);
 }
 int64_t get_pack() { return g_varlen_pack_mode; }
+/** Test override of the segment execution path: -1 auto, 0 fold, 1 split whenever the call has > 1 segment. Same bits. */
+void set_split(int64_t mode) {
+  TORCH_CHECK(mode >= -1 && mode <= 1, "set_split: mode must be -1 (auto), 0 (fold) or 1 (split)");
+  g_varlen_split_mode = int(mode);
+}
 /** Test override of the O store of blocks fully inside a sequence: 1 = TMA (default), 0 = clipped stores. Same bits. */
 void set_tma_store(bool on) { g_varlen_tma_full = on ? 1 : 0; }
-bool varlen_pack_choice(int64_t hq, int64_t hkv, int64_t max_seqlen_q) { return varlen_pack(hq, hkv, max_seqlen_q); }
+bool varlen_pack_choice(int64_t hq, int64_t hkv, int64_t max_seqlen_q, int64_t head_dim) {
+  return varlen_pack(hq, hkv, max_seqlen_q, head_dim);
+}
+int64_t varlen_key_tile(int64_t head_dim) {
+  TORCH_CHECK(head_dim == 128 || head_dim == 256, "head dim must be 128 or 256");
+  return key_tile(head_dim);
+}
 
-int64_t hetero_attn_varlen_smem_bytes(int64_t variant, bool causal, bool seg, bool pack) {
-#define HETERO_VL_SMEM(V, C) (seg ? (pack ? hetero_attn_sm90_varlen_smem_bytes<V, C, true, true>() : hetero_attn_sm90_varlen_smem_bytes<V, C, true, false>()) \
-                                  : (pack ? hetero_attn_sm90_varlen_smem_bytes<V, C, false, true>() : hetero_attn_sm90_varlen_smem_bytes<V, C, false, false>()))
+int64_t hetero_attn_varlen_smem_bytes(int64_t variant, bool causal, bool seg, bool pack, int64_t head_dim) {
+  TORCH_CHECK(head_dim == 128 || head_dim == 256, "head dim must be 128 or 256");
+#define HETERO_VL_SMEM(V, C) (head_dim == 256 ? (seg ? (pack ? hetero_attn_sm90_varlen_smem_bytes<V, C, true, true, 256>() : hetero_attn_sm90_varlen_smem_bytes<V, C, true, false, 256>()) \
+                                                     : (pack ? hetero_attn_sm90_varlen_smem_bytes<V, C, false, true, 256>() : hetero_attn_sm90_varlen_smem_bytes<V, C, false, false, 256>())) \
+                              : seg ? (pack ? hetero_attn_sm90_varlen_smem_bytes<V, C, true, true, 128>() : hetero_attn_sm90_varlen_smem_bytes<V, C, true, false, 128>()) \
+                                    : (pack ? hetero_attn_sm90_varlen_smem_bytes<V, C, false, true, 128>() : hetero_attn_sm90_varlen_smem_bytes<V, C, false, false, 128>()))
   if (variant == 0) return causal ? HETERO_VL_SMEM(0, true) : HETERO_VL_SMEM(0, false);
   return causal ? HETERO_VL_SMEM(1, true) : HETERO_VL_SMEM(1, false);
 #undef HETERO_VL_SMEM
@@ -271,15 +376,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if defined(HETERO_SM90_TRACE) && !defined(HETERO_SM90_SEPARATE_INST)
   m.def("set_trace", &set_trace, "diagnostic: per-item clock trace buffer (empty tensor = off)");
 #endif
-  m.def("pack_supported", &pack_supported, "PackGQA applicability (Hq, Hkv)");
+  m.def("pack_supported", &varlen_pack_supported, "PackGQA applicability of the varlen entry (Hq, Hkv): ratio 2..16");
   m.def("hetero_attn_fwd_varlen", &hetero_attn_fwd_varlen,
         "variable-length forward, sm_90a (q, k, v, out, lse, cu_seqlens_q, seq_k, block_table | None, causal, "
         "scale_log2_bits, variant, seg_keys, max_seqlen_q, max_seqlen_k)");
   m.def("set_pack", &set_pack, "varlen PackGQA choice override: -1 auto, 0 unpacked, 1 packed when possible");
   m.def("get_pack", &get_pack, "current varlen PackGQA override");
+  m.def("set_split", &set_split, "varlen segment path override: -1 auto, 0 fold, 1 split (calls with > 1 segment)");
   m.def("set_tma_store", &set_tma_store, "varlen O store of full blocks: True TMA (default), False clipped stores");
-  m.def("varlen_pack", &varlen_pack_choice, "the varlen entry's PackGQA choice for (Hq, Hkv, max_seqlen_q)");
-  m.def("varlen_smem_bytes", &hetero_attn_varlen_smem_bytes, "shared memory per CTA (variant, causal, seg, pack)");
+  m.def("varlen_pack", &varlen_pack_choice, "the varlen entry's PackGQA choice for (Hq, Hkv, max_seqlen_q[, head_dim])",
+        pybind11::arg("hq"), pybind11::arg("hkv"), pybind11::arg("max_seqlen_q"), pybind11::arg("head_dim") = 128);
+  m.def("varlen_smem_bytes", &hetero_attn_varlen_smem_bytes, "shared memory per CTA (variant, causal, seg, pack[, head_dim])",
+        pybind11::arg("variant"), pybind11::arg("causal"), pybind11::arg("seg"), pybind11::arg("pack"), pybind11::arg("head_dim") = 128);
+  m.def("varlen_key_tile", &varlen_key_tile, "numerical key tile of a head dim (128 -> 128, 256 -> 64): page / seg_keys multiple");
   m.attr("VARLEN_HEAD_DIM") = HETERO_SM90_VARLEN_HEAD_DIM;
   m.attr("VARLEN_KEY_TILE") = HETERO_SM90_VARLEN_KEY_TILE;
+  m.attr("VARLEN_HEAD_DIMS") = pybind11::make_tuple(128, 256);
 }

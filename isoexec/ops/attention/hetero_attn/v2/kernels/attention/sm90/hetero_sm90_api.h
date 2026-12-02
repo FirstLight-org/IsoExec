@@ -42,8 +42,17 @@ int hetero_attn_sm90_smem_bytes();
 // ------------------------------------------------------------------------------------------------- varlen
 // Variable-length entry (IsoExec; attention/common/hetero_varlen.cuh). Sequence lengths, the packed query
 // offsets and the block table are DEVICE memory the kernel reads; the host passes only shapes and bounds.
+// Head dims served: 128 (key tile 128) and 256 (key tile 64,
+// recipe v2), every GQA ratio, PackGQA or not (an ownership choice of the entry: ext.cu, varlen_pack).
 #define HETERO_SM90_VARLEN_HEAD_DIM 128
-#define HETERO_SM90_VARLEN_KEY_TILE 128  // numerical key tile of this head dim; `page` must be a multiple of it
+#define HETERO_SM90_VARLEN_KEY_TILE 128
+// The key tile is NUMERICAL (recipe): 64 at head dim 256. -DHETERO_SM90_D256_KEY_TILE=80 builds a TIMING-ONLY
+// diagnostic (FA3's width; not the recipe's bits, packed K/V and seg_keys = 0 only) used to measure what 64 costs.
+#ifndef HETERO_SM90_D256_KEY_TILE
+#define HETERO_SM90_D256_KEY_TILE 64
+#endif
+#define HETERO_SM90_VARLEN_KEY_TILE_OF(D) ((D) == 128 ? 128 : HETERO_SM90_D256_KEY_TILE)
+#define HETERO_SM90_VARLEN_BLOCK_M 128  // packed query rows per work tile  // numerical key tile of this head dim; `page` must be a multiple of it
 
 struct HeteroAttnSm90VarlenParams {
   const void* q;  // [T, Hq, D] bf16 token-packed, unit stride in the head dim
@@ -63,18 +72,24 @@ struct HeteroAttnSm90VarlenParams {
   int table_stride, page, nseq;
   int max_seqlen_k;  // host bound: every k_len <= max_seqlen_k (a longer sequence gets NaN rows: no key is read)
   int tma_full_tiles;  // 1: O of a block fully inside its sequence leaves by TMA; 0: always the clipped stores
+  // Split path (Seg kernels; hetero_sm90_split.cuh). split_nseg = 0: fold path. Otherwise one work item per
+  // (work tile, segment < split_nseg); leaves go to split_ws [split_cap * split_nseg nodes], the tile table
+  // split_tiles [split_cap * 2 int4, ZEROED by the caller] says which tiles the combine pass must finish.
+  int split_nseg, split_cap;
+  void* split_ws;
+  void* split_tiles;
   float scale_log2;
   int num_sm, device;
   int* tile_count_semaphore;  // one zeroed int32 (both masks)
   int seg_tiles, seg_nslots;  // Seg only: SEG / KEY_TILE; SegFold::nslots(ceil(max_seqlen_k / SEG))
   void* seg_ws;               // Seg only: >= num_sm * seg_nslots * SegFold::kNodeF4 float4
-  int pack_log2g;             // Pack only
+  int pack_g;                 // Pack only: G = Hq / Hkv (any ratio 2..128; hetero_sm90_pack.cuh)
 };
 
 // Variant 0 = mufu (A), 1 = emu25 (B); Causal; Seg (segment reset + in-CTA fold; also correct for sequences of one
-// segment); Pack (PackGQA tiles; Hq / Hkv = 2^pack_log2g <= 128). Any Hq % Hkv == 0 ratio when Pack = false.
-template <int Variant, bool Causal, bool Seg, bool Pack>
+// segment); Pack (PackGQA tiles of 128 / G whole tokens x G heads). Any Hq % Hkv == 0 ratio in both forms.
+template <int Variant, bool Causal, bool Seg, bool Pack, int HeadDim>
 cudaError_t run_hetero_attn_sm90_varlen(const HeteroAttnSm90VarlenParams& p, cudaStream_t stream);
 
-template <int Variant, bool Causal, bool Seg, bool Pack>
+template <int Variant, bool Causal, bool Seg, bool Pack, int HeadDim>
 int hetero_attn_sm90_varlen_smem_bytes();

@@ -20,10 +20,11 @@
  "files": [
   {
    "file": "RECIPE.md",
-   "sha256": "85f87ef19749078e700bfdc4c83db90c9909e59b8b0e0342d54ed20e78fff8a9",
+   "sha256": "b047685ebc993b62044f28f5655ddfea817c628d5567b87f74f757d8d50f2017",
    "upstream_path": "kernels/RECIPE.md",
    "upstream_sha256": "85f87ef19749078e700bfdc4c83db90c9909e59b8b0e0342d54ed20e78fff8a9",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "IsoExec: adds 2.7 (variable-length / paged calls: ownership; what the columns past a sequence's keys hold) and 2.8 (recipe hetero_attn_segtree_v2: head dim 256 with a 64-key numerical tile, the decision and its reasons; any Hq / Hkv). Sections 1-2.6 and 3 are upstream's text with cross-references added."
   },
   {
    "file": "attention/common/hetero_segtree.cuh",
@@ -124,7 +125,7 @@
   },
   {
    "file": "attention/sm90/ext.cu",
-   "sha256": "533779e50ffdabd441a9650bdbf6ca282334c6d53728dad6001413d3e5298a20",
+   "sha256": "6f08ece4235bb5c25e48061872e887e697ebdd06f98cb51552b9cdc77d3b5871",
    "upstream_path": "kernels/attention/sm90/ext.cu",
    "upstream_sha256": "5c5aca2ff8813e8da0bd2fed5529ebc343fceab3fb2c87f32a628879e770f09b",
    "status": "modified",
@@ -139,7 +140,7 @@
   },
   {
    "file": "attention/sm90/fa3/epilogue_fwd.hpp",
-   "sha256": "0d3c7665436c80d95dde569795945c66e3f7a497dc95e7174f07992d19fd0c8f",
+   "sha256": "a9b52f184779096b9dea5548f8378a43490ee36561782aa0171eb228cead009d",
    "upstream_path": "kernels/attention/sm90/fa3/epilogue_fwd.hpp",
    "upstream_sha256": "40fdf60db3bca7c1a56c39d4557b5984fd96dcb290e35435b4a5823aa7c60cc6",
    "status": "modified",
@@ -147,7 +148,7 @@
   },
   {
    "file": "attention/sm90/fa3/flash_fwd_kernel_sm90.h",
-   "sha256": "ffd139955f61048b5c95464fa2129889117f4fdf93b027e2eae95e5f547ef6ac",
+   "sha256": "443b6a5d00c55f353950e7e76d428bdabb1a6059fe11d1faeb0a60fc41894f4a",
    "upstream_path": "kernels/attention/sm90/fa3/flash_fwd_kernel_sm90.h",
    "upstream_sha256": "fdfdee54ca7d3ebc57653c0df5d9dfad3d00aaed8b1f7d8fc696e50fe6cc9972",
    "status": "modified",
@@ -155,7 +156,7 @@
   },
   {
    "file": "attention/sm90/fa3/mainloop_fwd_sm90.hpp",
-   "sha256": "1879134857ea2bb80cdc270d5559980f2434efd390a220febbf0f92a706d6fd3",
+   "sha256": "77a7b53f70da8a5530493482b4adb7ff81f1c4c97aca5ffadd0f517ad7b9c79f",
    "upstream_path": "kernels/attention/sm90/fa3/mainloop_fwd_sm90.hpp",
    "upstream_sha256": "c518f05b456628ac44c6934a2cb06c6a3de5595c62c82f3ad3c23961e631d8d9",
    "status": "modified",
@@ -177,7 +178,7 @@
   },
   {
    "file": "attention/sm90/fa3/tile_scheduler.hpp",
-   "sha256": "ab9eb997a3208789b54d17db73680ea713c9c6720d9d2706201fc6ae12988e1c",
+   "sha256": "ea31ae5e7d3fd415bd493b09a2056ec39f316e233555152636593b8f52eb22fb",
    "upstream_path": "kernels/attention/sm90/fa3/tile_scheduler.hpp",
    "upstream_sha256": "5309ec791f4fa14b13313e8c30cd6435067fefb034ea51966049e66c0e86b9fa",
    "status": "modified",
@@ -192,7 +193,7 @@
   },
   {
    "file": "attention/sm90/hetero_sm90_api.h",
-   "sha256": "f78b1ca2f713a91b3ac82756f6dcc7fb37f31c42f0edc578de53f664431b2272",
+   "sha256": "c29bd4c058effda844c47d6da2a719a522e799683c4fe06b873c608d91bab024",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_api.h",
    "upstream_sha256": "24afdba0250315b5ed6c0303eb028afff4c64246934a2bf9e823a17889092c2a",
    "status": "modified",
@@ -200,25 +201,39 @@
   },
   {
    "file": "attention/sm90/hetero_sm90_launch.cuh",
-   "sha256": "b09be6a758997c7d0fd88a67417fda1ae86f8988827df270fabc79f6a2d0e116",
+   "sha256": "a5e8e221a8f84090605404c3880813bc93db6edfde9474daa28a3b4176d19e9e",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_launch.cuh",
    "upstream_sha256": "db5ac06e56c1eaa6751fcea8a7f8720f93977daae9fd0621c9b98d87d325f3cb",
    "status": "modified",
    "reason": "IsoExec: KernelTraits gains a Varlen flag (varlen mainloop / epilogue / scheduler); adds run_hetero_attn_sm90_varlen and HETERO_SM90_INSTANTIATE_VARLEN. Dense launcher kept (not instantiated in this tree)."
   },
   {
+   "file": "attention/sm90/hetero_sm90_pack.cuh",
+   "sha256": "a282409a42e798106aa7b8da8a8cbef68993ca906423f8be184d0e308217d017",
+   "status": "new",
+   "reason": "IsoExec addition: the tile row map of the variable-length kernel (PackGQA for any GQA ratio: 128 / G whole tokens x G heads per work tile, padding rows when G does not divide 128). Ownership only."
+  },
+  {
    "file": "attention/sm90/hetero_sm90_segfold.cuh",
-   "sha256": "5f54e904ed8ef2dfd5a3413d8ac2c90116e2f37cee037724aa78d3f6f98f6b39",
+   "sha256": "4eb5603dade49bc1edcf5b5c8560b059c47735974d98248d1b86677e8baa0a5b",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_segfold.cuh",
    "upstream_sha256": "5f54e904ed8ef2dfd5a3413d8ac2c90116e2f37cee037724aa78d3f6f98f6b39",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "SegFold templated on the O fragment's 8-column blocks and the key tile (SegFoldT<ND, KeyTile>; SegFold = SegFoldT<16, 128> is the upstream code) for head dim 256."
   },
   {
    "file": "attention/sm90/hetero_sm90_softmax.cuh",
-   "sha256": "f737171178fc7a9e0bca18558c3eaa6e8916d9578106ed592bde8f8e7609a23b",
+   "sha256": "ecd643dd00a05ebc09f978f1dfb6808167542606d940079ad8602d6769d56741",
    "upstream_path": "kernels/attention/sm90/hetero_sm90_softmax.cuh",
    "upstream_sha256": "f737171178fc7a9e0bca18558c3eaa6e8916d9578106ed592bde8f8e7609a23b",
-   "status": "unmodified"
+   "status": "modified",
+   "reason": "RowPair templated on the key tile's 8-column blocks (16 = 128 keys, 8 = 64 keys at head dim 256; same step text) and tile_range on the key tile; the head dim 128 instantiation is the upstream code."
+  },
+  {
+   "file": "attention/sm90/hetero_sm90_split.cuh",
+   "sha256": "2aaaad4be9cc762feddd85826505357a39a829f6b9e8695245592b5e27277e85",
+   "status": "new",
+   "reason": "IsoExec addition: split execution path of the variable-length kernel (one work item per work tile and SEG leaf; combine pass folds the parked leaves with hetero_sm90::SegFold, finalizes by RowPair and stores). Ownership only."
   },
   {
    "file": "attention/sm90/hetero_sm90_trace.cuh",
@@ -236,12 +251,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_emu25_c_d256.cu",
+   "sha256": "d261ebaf97869e29592b7564e25989b2bac7132bb66acc2df38b1a85cb9a86c5",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_emu25_c_pk.cu",
    "sha256": "490f5ea06d5c731f0e8e9878ecaea6a513b71dc474e4e5fc832e1f452617ec99",
    "upstream_path": "kernels/attention/sm90/inst_emu25_c_pk.cu",
    "upstream_sha256": "c2013e0224ba2a070c73b98c59f7d6787bf662f0849415be7d6260ff1cb1659e",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_emu25_c_pk_d256.cu",
+   "sha256": "6165b9dfac43620e26547ced6735a6a784a6c45dd296ae1b64f9bf4ede55f1d6",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   },
   {
    "file": "attention/sm90/inst_emu25_c_seg.cu",
@@ -252,12 +279,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_emu25_c_seg_d256.cu",
+   "sha256": "c8a1a2ad8765e4f78b6586a2745d49f0424ee3337afe115b2e4be696c9b2b7c1",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_emu25_c_seg_pk.cu",
    "sha256": "81c881f38fdc8fa15908d5b2a55dae48019dc7be4991e637c8aa805a26fca7c8",
    "upstream_path": "kernels/attention/sm90/inst_emu25_c_seg_pk.cu",
    "upstream_sha256": "5b5cefe79085ac338ba188de570c1fa5599a4a06297894629f499d1761575fd1",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_emu25_c_seg_pk_d256.cu",
+   "sha256": "94561978149d0157323ceb95eebdd1d3e75ff71c1e7c3cfb51bf8faf1034eacb",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   },
   {
    "file": "attention/sm90/inst_emu25_nc.cu",
@@ -268,12 +307,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_emu25_nc_d256.cu",
+   "sha256": "6a21bd64b4fd7dea1eaaef9cf7aafcd221e2405066fa3187967c2c7b8bf80871",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_emu25_nc_pk.cu",
    "sha256": "fa1474e872bdb5ed7d257413b4901783bd56befa1ea31bde78a571a38c0a7a3e",
    "upstream_path": "kernels/attention/sm90/inst_emu25_nc_pk.cu",
    "upstream_sha256": "a8838857d174a801c6dbff47ad0032fabfdd746372c4f743b5ee83804501c0f3",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc_pk_d256.cu",
+   "sha256": "8fd3fdecd901bacba57ce854ca31195e2573aee56dd09563457c9a0100c14ca2",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   },
   {
    "file": "attention/sm90/inst_emu25_nc_seg.cu",
@@ -284,12 +335,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_emu25_nc_seg_d256.cu",
+   "sha256": "5b370fd6a1a5fc0937dd7510cc04d0b36ba063afc1d8a7a767f3bb0e39543392",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_emu25_nc_seg_pk.cu",
    "sha256": "666ca7f33f8be609de6ef1f421d86d06151f9628a3895e1be8199db6cfb78d40",
    "upstream_path": "kernels/attention/sm90/inst_emu25_nc_seg_pk.cu",
    "upstream_sha256": "4bef5c046bc445fb9e25db1c27ac12c44116b73bb5ff290b5f1094b0e3e4773f",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_emu25_nc_seg_pk_d256.cu",
+   "sha256": "74a3099236dfc271a53440a62607fc0a0e71e1b5190437e7b7f883c33a9c3e5e",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   },
   {
    "file": "attention/sm90/inst_mufu_c.cu",
@@ -300,12 +363,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_mufu_c_d256.cu",
+   "sha256": "6fa741b5675594153b3bacfb0cebc96c597f0e2d116d752a1dad9f34ae9f7d4d",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_mufu_c_pk.cu",
    "sha256": "ad4b9ea55b4a07673d412ed9d74d28f203bb27845478d665f0851a1795cc1b8d",
    "upstream_path": "kernels/attention/sm90/inst_mufu_c_pk.cu",
    "upstream_sha256": "d2887ca3bb3eeff703fc268b41bfab5926541947db29bddeb24e28ae637eed42",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_mufu_c_pk_d256.cu",
+   "sha256": "c8c2b89d51726f44bad366db63f1c0011501f44846f87292c08010668d65eb1e",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   },
   {
    "file": "attention/sm90/inst_mufu_c_seg.cu",
@@ -316,12 +391,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_mufu_c_seg_d256.cu",
+   "sha256": "f87249dfad033d07cf19607bf6755cb911ad0aa906eefa64022d3a9d02e9681f",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_mufu_c_seg_pk.cu",
    "sha256": "3f6561555a933d88cc2f68d41ac9c916ada89350926e16dcb7713bec8d2f05b6",
    "upstream_path": "kernels/attention/sm90/inst_mufu_c_seg_pk.cu",
    "upstream_sha256": "e1a3c9d4ff28676052e3cd57ec3152ed9fe1724f48c917c4053f48d269134292",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_mufu_c_seg_pk_d256.cu",
+   "sha256": "f3fcc4e3e4e312a1d0d9dc42d63f77727424fa2262c2919aa271e95e0173bcf7",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   },
   {
    "file": "attention/sm90/inst_mufu_nc.cu",
@@ -332,12 +419,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_mufu_nc_d256.cu",
+   "sha256": "eac18a8131ed8b8c2f38175353b8cda7d98b56317bedba2d682f056823df075f",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_mufu_nc_pk.cu",
    "sha256": "62cb816d48add4411ae20d9596a9eb0a63e17dbe862bfe0f7ac3f48492e92bf3",
    "upstream_path": "kernels/attention/sm90/inst_mufu_nc_pk.cu",
    "upstream_sha256": "c7e535932ebc2bfb4e96275b3994de9d12b3e17fa225c0f88a16e8ad7e799c0f",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc_pk_d256.cu",
+   "sha256": "65249529ce22fa4de88bd926d7fff30e01bff9f71eba8b67146f4b8df0f137a1",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   },
   {
    "file": "attention/sm90/inst_mufu_nc_seg.cu",
@@ -348,12 +447,24 @@
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
   },
   {
+   "file": "attention/sm90/inst_mufu_nc_seg_d256.cu",
+   "sha256": "581fb5669b0144a7848393a9b65a1403c24242fd75cb198894c27921a25b272b",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), unpacked."
+  },
+  {
    "file": "attention/sm90/inst_mufu_nc_seg_pk.cu",
    "sha256": "19ebb70ac16a4b94f2f0ceae7658a6d5f4f92e4bc60368bc606ddab421035e4c",
    "upstream_path": "kernels/attention/sm90/inst_mufu_nc_seg_pk.cu",
    "upstream_sha256": "2b9c68797d43bb62c514d8590076b5e010168dad131c07e82aa1de47f07bc2ea",
    "status": "modified",
    "reason": "IsoExec: this translation unit now instantiates the variable-length kernel (HETERO_SM90_INSTANTIATE_VARLEN) for the same (variant, mask, Seg, Pack) as upstream's dense unit of this name; the v2 sm90 extension is the variable-length kernel only (the dense kernel stays in the vendored tree)."
+  },
+  {
+   "file": "attention/sm90/inst_mufu_nc_seg_pk_d256.cu",
+   "sha256": "184e2b795971b13f8c905c07de43a1eb27c955915c7e0d47ef223a534de11a64",
+   "status": "new",
+   "reason": "IsoExec addition: explicit instantiation of the variable-length sm_90a kernel at head dim 256 (64-key numerical tile, recipe v2), PackGQA."
   }
  ]
 }

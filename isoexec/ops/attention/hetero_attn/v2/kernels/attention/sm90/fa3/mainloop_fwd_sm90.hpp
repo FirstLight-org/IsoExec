@@ -37,6 +37,9 @@
  *       paged cache [blocks, page, Hkv, D] (page % kBlockN == 0: a tile never crosses a page) or the packed
  *       [Tk, Hkv, D] tensor, into the same swizzled shared-memory image CuTe's K / V copies produce.
  *     - mask, tile range and SegFold take the sequence's own (q_len, k_len); a row's program is the dense one.
+ *     - split path (Varlen && Seg, runtime; ../hetero_sm90_split.cuh): a work item is one SEGMENT of a work tile.
+ *       It runs the tiles of that segment from a fresh state exactly as the fold path runs them and parks the leaf
+ *       (O, M, L) in a workspace node instead of folding; the combine pass folds / finalizes / stores.
  *   Varlen = false is the dense code path, unchanged.
  ******************************************************************************/
 
@@ -57,22 +60,32 @@
 #include "sm90_pipeline_no_cluster.hpp"
 #include "../hetero_sm90_softmax.cuh"
 #include "../hetero_sm90_segfold.cuh"
+#include "../hetero_sm90_pack.cuh"
 #include "hetero_varlen.cuh"
+#include "tile_scheduler.hpp"   // VarlenWork
 
 namespace flash {
 
 using namespace cute;
 
 template <int Stages, class ClusterShape_, int kBlockM_, bool Is_causal_, int Variant_, bool SkipUnitRescale_ = true,
-          bool Seg_ = false, bool Pack_ = false, bool Varlen_ = false>
+          bool Seg_ = false, bool Pack_ = false, bool Varlen_ = false, int HeadDim_ = 128,
+          int KeyTile_ = (HeadDim_ == 128 ? 128 : 64)>
 struct CollectiveMainloopHeteroSm90 {
 
     static constexpr int kStages = Stages;
     using ClusterShape = ClusterShape_;
     static constexpr int kBlockM = kBlockM_;
-    static constexpr int kBlockN = 128;   // RECIPE §2.2: numerical, do not tune
-    static constexpr int kHeadDim = 128;
-    static constexpr int kHeadDimV = 128;
+    // RECIPE §2.2 (v2 for head dim 256): the key tile is NUMERICAL, do not tune -- 128 keys at head dim 128,
+    // 64 keys at head dim 256 (Q tile + 2 K stages + 2 V stages = 192 KiB of the 227 KiB; FA3's own 80 is not a
+    // tcgen05 pair width and does not divide a 128-key page).
+    static_assert(HeadDim_ == 128 || HeadDim_ == 256, "head dim 128 or 256");
+    static_assert(KeyTile_ % 8 == 0 && (HeadDim_ != 128 || KeyTile_ == 128));
+    static constexpr int kBlockN = KeyTile_;  // (a value other than 128 / 64 is a timing-only diagnostic build)
+    static constexpr int kHeadDim = HeadDim_;
+    static constexpr int kHeadDimV = HeadDim_;
+    static constexpr int kNJ = kBlockN / 8;     // 8-column blocks of the S / P fragment
+    static constexpr int kND = kHeadDimV / 8;   // 8-column blocks of the O fragment
     using TileShape_MNK = Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using TileShape_MNK_PV = Shape<Int<kBlockM>, Int<kHeadDimV>, Int<kBlockN>>;
     using Element = cutlass::bfloat16_t;
@@ -86,7 +99,8 @@ struct CollectiveMainloopHeteroSm90 {
     static constexpr bool Varlen = Varlen_;  // variable-length entry (lengths / K,V addresses read on the device)
     static_assert(!Varlen_ || CUTE_STATIC_V(size(ClusterShape_{})) == 1, "Varlen: no cluster multicast");
     static constexpr int kDChunks = kHeadDim / 64;  // 64-column TMA boxes per Q / K / V tile (SW128 rows)
-    using Softmax = hetero_sm90::RowPair<Variant>;
+    using Softmax = hetero_sm90::RowPair<Variant, kNJ>;
+    using Fold = hetero_sm90::SegFoldT<kND, kBlockN>;
 
     static constexpr cute::GMMA::Major MmaMajorV = GMMA::Major::MN;
     static constexpr cute::GMMA::Major TmaMajorV = GMMA::Major::MN;
@@ -174,7 +188,7 @@ struct CollectiveMainloopHeteroSm90 {
     };
 
     // FA3: IntraWGOverlap && 2 consumer WGs && hdim <= 128 -> warp scheduler barrier on.
-    static constexpr bool UseSchedulerBarrier = NumMmaWarpGroups >= 2;
+    static constexpr bool UseSchedulerBarrier = NumMmaWarpGroups >= 2 && kHeadDim <= 128;
 
     // Host side kernel arguments
     struct Arguments {
@@ -191,11 +205,17 @@ struct CollectiveMainloopHeteroSm90 {
         int const seg_tiles = 0;
         int const seg_nslots = 0;
         float4* const seg_ws = nullptr;
-        // Pack only: log2(G), G = Hq / Hkv (power of two dividing kBlockM)
+        // Pack only (dense entries): log2(G), G = Hq / Hkv (power of two dividing kBlockM)
         int const pack_log2g = 0;
+        // Varlen: G of the tile row map (hetero_sm90_pack.cuh): Hq / Hkv when packed (ANY ratio), 1 unpacked
+        int const pack_g = 1;
         // Varlen only. shape_Q = (T, d, Hq, 1); shape_K = (keys per page | Tk, d, Hkv, blocks | 1) and
         // stride_K / stride_V = (key, 1, head, block) element strides of the cache view.
         hetero_attn::VarlenDesc const varlen{};
+        // Varlen && Seg, split path: leaf nodes per tile (0 = fold path), the leaf workspace and the tile table
+        int const split = 0;
+        float4* const split_ws = nullptr;
+        int4* const split_tiles = nullptr;
     };
 
     // Pack = false keeps the v1 Params layout (no descriptor member). Varlen loads Q by the same raw
@@ -207,6 +227,9 @@ struct CollectiveMainloopHeteroSm90 {
         hetero_attn::VarlenDesc d;  // the producer reads the block table through it (kv_coord)
         cute::TmaDescriptor tma_k;  // 4-D (d, kv head, key, block), box (64, 1, kBlockN, 1), SW128
         cute::TmaDescriptor tma_v;
+        int split;            // 0: fold path; > 0: split path with `split` leaf nodes per tile
+        float4* split_ws;     // [tiles * split] SegFold-layout leaf nodes
+        int4* split_tiles;    // [tiles * 2] (m_block, head, sequence, state), (q0, q_len, k_len, k0)
     };
     using VarlenP = std::conditional_t<Varlen_, VarlenParams, int>;
     // Varlen does not use CuTe's 2-D copies (their descriptors would describe a tensor that does not exist).
@@ -229,14 +252,18 @@ struct CollectiveMainloopHeteroSm90 {
         int const pack_log2g;
         PackDesc tma_q_pack;  // Pack / Varlen: 5-D (d, g, token, h_kv, b), box (64, G, kBlockM / G, 1, 1)
         VarlenP varlen;       // Varlen only
+        int const pack_g = 1; // Varlen only
     };
+
+    // Varlen: the tile row map (G = 1 when unpacked).
+    CUTLASS_DEVICE static hetero_sm90::PackMap pack_map(Params const& params) { return {params.pack_g, kBlockM}; }
 
     static PackDesc make_q_pack(Arguments const& args) {
         if constexpr (Varlen) {
-            // [T, Hq, D]: tokens of all sequences, heads (Hq >> log2g groups of G), one "batch".
+            // [T, Hq, D]: tokens of all sequences, heads (Hq / G groups of G), one "batch".
             int const T = get<0>(args.shape_Q);
-            return make_pack_desc(args.ptr_Q, args.pack_log2g, T, get<2>(args.shape_Q) >> args.pack_log2g, 1,
-                                  get<0>(args.stride_Q), get<2>(args.stride_Q), get<0>(args.stride_Q) * int64_t(T > 0 ? T : 1));
+            return make_pack_desc_g(args.ptr_Q, args.pack_g, T, get<2>(args.shape_Q) / args.pack_g, 1,
+                                    get<0>(args.stride_Q), get<2>(args.stride_Q), get<0>(args.stride_Q) * int64_t(T > 0 ? T : 1));
         } else if constexpr (Pack) {
             return make_pack_desc(args.ptr_Q, args.pack_log2g, get<0>(args.shape_Q), get<2>(args.shape_K),
                                   get<3>(args.shape_Q), get<0>(args.stride_Q), get<2>(args.stride_Q), get<3>(args.stride_Q));
@@ -249,12 +276,16 @@ struct CollectiveMainloopHeteroSm90 {
     // box is one 64-column half of a kBlockM-row packed tile, 128B-swizzled exactly like a 2-D (64, kBlockM) box.
     static cute::TmaDescriptor make_pack_desc(void const* ptr, int log2g, int S, int Hkv, int B,
                                               int64_t s_row, int64_t s_head, int64_t s_batch) {
+        return make_pack_desc_g(ptr, 1 << log2g, S, Hkv, B, s_row, s_head, s_batch);
+    }
+    // The same for any G <= kBlockM: the box holds kBlockM / G whole tokens (hetero_sm90_pack.cuh).
+    static cute::TmaDescriptor make_pack_desc_g(void const* ptr, int G, int S, int Hkv, int B,
+                                                int64_t s_row, int64_t s_head, int64_t s_batch) {
         cute::TmaDescriptor d{};
-        int const G = 1 << log2g;
         cuuint64_t dims[5] = {cuuint64_t(kHeadDim), cuuint64_t(G), cuuint64_t(S), cuuint64_t(Hkv), cuuint64_t(B)};
         cuuint64_t strides[4] = {cuuint64_t(s_head * 2), cuuint64_t(s_row * 2), cuuint64_t(s_head * 2 * G),
                                  cuuint64_t(s_batch * 2)};
-        cuuint32_t box[5] = {64, cuuint32_t(G), cuuint32_t(kBlockM >> log2g), 1, 1};
+        cuuint32_t box[5] = {64, cuuint32_t(G), cuuint32_t(kBlockM / G), 1, 1};
         cuuint32_t estr[5] = {1, 1, 1, 1, 1};
         CUresult r = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
             &d, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 5, const_cast<void*>(ptr), dims, strides, box, estr,
@@ -287,13 +318,15 @@ struct CollectiveMainloopHeteroSm90 {
             return {args.shape_Q, args.shape_K,
                     cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
                     0, 0, 0,
-                    args.scale_log2, args.seg_tiles, args.seg_nslots, args.seg_ws, args.pack_log2g,
+                    args.scale_log2, args.seg_tiles, args.seg_nslots, args.seg_ws, 0,
                     make_q_pack(args),
                     VarlenParams{args.varlen,
                                  make_kv_desc(args.ptr_K, get<0>(args.shape_K), get<2>(args.shape_K), get<3>(args.shape_K),
                                               get<0>(args.stride_K), get<2>(args.stride_K), get<3>(args.stride_K)),
                                  make_kv_desc(args.ptr_V, get<0>(args.shape_K), get<2>(args.shape_K), get<3>(args.shape_K),
-                                              get<0>(args.stride_V), get<2>(args.stride_V), get<3>(args.stride_V))}};
+                                              get<0>(args.stride_V), get<2>(args.stride_V), get<3>(args.stride_V)),
+                                 Seg ? args.split : 0, args.split_ws, args.split_tiles},
+                    args.pack_g};
         } else {
         Tensor mQ = make_tensor(make_gmem_ptr(args.ptr_Q), args.shape_Q, args.stride_Q);
         TMA_Q tma_load_Q = make_tma_copy_A_sm90(
@@ -341,21 +374,65 @@ struct CollectiveMainloopHeteroSm90 {
         }
     }
 
-    // Varlen: tile range of m block `m_block` of a sequence (pack_log2g = 0 when unpacked). The sequence comes with
+    // Varlen: tile range of m block `m_block` of a sequence. The sequence comes with
     // the work tile (tile_scheduler.hpp); k_len = -1 (poisoned: beyond the host bound) gives an empty range.
     CUTLASS_DEVICE
     static hetero_sm90::TileRange tile_range_seq(Params const& params, int m_block, hetero_attn::SeqInfo const& s) {
-        int const tpb = kBlockM >> params.pack_log2g;
-        return hetero_sm90::tile_range(m_block * tpb, tpb, s.q_len, s.k_len, Is_causal);
+        int const tpb = pack_map(params).tpb;
+        return hetero_sm90::tile_range(m_block * tpb, tpb, s.q_len, s.k_len, Is_causal, kBlockN);
+    }
+
+    // Split path on? (Varlen && Seg instantiations, chosen per launch.)
+    CUTLASS_DEVICE
+    static bool is_split(Params const& params) {
+        if constexpr (Varlen && Seg) { return params.varlen.split > 0; } else { return false; }
+    }
+
+    // The key tiles [n0, n1) a work item processes: the whole range of the tile, or (split path) the tiles of
+    // segment `split_k`. n1 <= n0: nothing to process.
+    struct ItemRange { int n0, n1; };
+    CUTLASS_DEVICE
+    static ItemRange item_range(Params const& params, int n_block_max, int split_k) {
+        if constexpr (Varlen && Seg) {
+            if (params.varlen.split > 0) {
+                int const n0 = split_k * params.seg_tiles;
+                int const n1 = n0 + params.seg_tiles;
+                return {n0, n1 < n_block_max ? n1 : n_block_max};
+            }
+        }
+        return {0, n_block_max};
+    }
+
+    // Split path: park this thread's part of the leaf (the SegFold node layout) and announce the tile.
+    template <typename SharedStorage, typename FrgTensorO>
+    CUTLASS_DEVICE void
+    store_leaf(Params const& params, FrgTensorO& tOrO, Softmax const& softmax, int const thread_idx,
+               cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord, VarlenWork const& work,
+               SharedStorage& shared_storage) {
+        if constexpr (Varlen && Seg) {
+            int const split_k = get<3>(block_coord);
+            Fold node;
+            node.ws = params.varlen.split_ws + (size_t(work.tile_ord) * size_t(params.varlen.split) + size_t(split_k)) * Fold::kNodeF4 + thread_idx;
+            node.store(0, frag_f32(tOrO), softmax.M, softmax.L, true, true);
+            if (thread_idx == 0) {
+                if (split_k == 0) {
+                    int4* e = params.varlen.split_tiles + 2 * size_t(work.tile_ord);
+                    e[1] = make_int4(work.seq.q0, work.seq.q_len, work.seq.k_len, work.seq.k0);
+                    e[0] = make_int4(get<0>(block_coord), get<1>(block_coord), get<2>(block_coord), 1);
+                }
+                // smem_o is not used: V of the next item may be loaded at once
+                shared_storage.pipelines.barrier_O.arrive();
+            }
+        }
     }
 
     CUTLASS_DEVICE
     static hetero_sm90::TileRange tile_range(Params const& params, int m_block) {
         if constexpr (Pack) {  // the block's tokens: [m_block * kBlockM / G, + kBlockM / G)
             int const tpb = kBlockM >> params.pack_log2g;
-            return hetero_sm90::tile_range(m_block * tpb, tpb, get<0>(params.shape_Q), get<0>(params.shape_K), Is_causal);
+            return hetero_sm90::tile_range(m_block * tpb, tpb, get<0>(params.shape_Q), get<0>(params.shape_K), Is_causal, kBlockN);
         }
-        return hetero_sm90::tile_range(m_block * kBlockM, kBlockM, get<0>(params.shape_Q), get<0>(params.shape_K), Is_causal);
+        return hetero_sm90::tile_range(m_block * kBlockM, kBlockM, get<0>(params.shape_Q), get<0>(params.shape_K), Is_causal, kBlockN);
     }
 
     template <typename SchedulerPrefetch, typename SharedStorage>
@@ -368,11 +445,11 @@ struct CollectiveMainloopHeteroSm90 {
          SchedulerPrefetch const& scheduler_prefetch,
          cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
          int &work_idx,
-         hetero_attn::SeqInfo const& vseq = {}   // Varlen only
+         VarlenWork const& vwork = {}   // Varlen only
          ) {
 
         if constexpr (Varlen) {
-            load_varlen(params, pipeline_k, pipeline_v, smem_pipe_write, shared_storage, scheduler_prefetch, block_coord, work_idx, vseq);
+            load_varlen(params, pipeline_k, pipeline_v, smem_pipe_write, shared_storage, scheduler_prefetch, block_coord, work_idx, vwork.seq);
             return;
         } else {
         int const m_block = get<0>(block_coord);
@@ -509,9 +586,11 @@ struct CollectiveMainloopHeteroSm90 {
         int const m_block = get<0>(block_coord);
         int const bidh = get<1>(block_coord);
         int const bidb = get<2>(block_coord);
-        int const n_block_max = tile_range_seq(params, m_block, s).n_max;
-        // No row of the block has a key (causal q_len > k_len, or k_len == 0): nothing to load.
-        if (n_block_max <= 0) {
+        ItemRange const item = item_range(params, tile_range_seq(params, m_block, s).n_max, get<3>(block_coord));
+        int const n_block_max = item.n1;
+        // No row of the block has a key (causal q_len > k_len, or k_len == 0), or (split path) the tile has no such
+        // segment: nothing to load.
+        if (n_block_max <= item.n0) {
             scheduler_prefetch();
             return;
         }
@@ -546,7 +625,7 @@ struct CollectiveMainloopHeteroSm90 {
         };
 
         // RECIPE §2.2: ascending tile order.
-        int n_block = 0;
+        int n_block = item.n0;
         bool should_load_KV = cute::elect_one_sync();
 
         if (should_load_KV) { load_K(n_block, smem_pipe_write); }
@@ -555,10 +634,11 @@ struct CollectiveMainloopHeteroSm90 {
         cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
 
         if (cute::elect_one_sync()) {
-            shared_storage.pipelines.barrier_Q.arrive_and_expect_tx(TmaTransactionBytesQ);
             // kDChunks 64-column chunks (SmemLayoutQ: chunk kh at element offset kh * kBlockM * 64); packed row
-            // r = (token r / G, head r % G), G = 1 when unpacked.
-            int const t0 = s.q0 + m_block * (kBlockM >> params.pack_log2g);
+            // r = (token r / G, head r % G), G = 1 when unpacked; the box is the map's rows (hetero_sm90_pack.cuh).
+            hetero_sm90::PackMap const map = pack_map(params);
+            shared_storage.pipelines.barrier_Q.arrive_and_expect_tx(uint32_t(map.rows() * kHeadDim * sizeof(Element)));
+            int const t0 = s.q0 + m_block * map.tpb;
             auto* mbar = reinterpret_cast<uint64_t*>(&shared_storage.pipelines.barrier_Q);
             #pragma unroll
             for (int kh = 0; kh < kDChunks; ++kh) {
@@ -634,19 +714,24 @@ struct CollectiveMainloopHeteroSm90 {
     // Raw register views of an accumulator fragment in the hetero_sm90 fragment convention.
     template <class FragC>
     CUTLASS_DEVICE static auto& frag_f32(FragC& t) {
-        // ((2,2,16),1,1) with strides ((1,2,4),_,_): register k <-> (e, h, j) = (k%2, (k/2)%2, k/4).
+        // ((2,2,J),1,1) with strides ((1,2,4),_,_): register k <-> (e, h, j) = (k%2, (k/2)%2, k/4); J = columns / 8
+        // (16 for a 128-column fragment, 8 for the 64-key S tile, 32 for the 256-column O).
         using L = decltype(t.layout());
         static_assert(decltype(rank<0>(L{}))::value == 3);
         static_assert(decltype(size<0, 0>(L{}))::value == 2 && decltype(stride<0, 0>(L{}))::value == 1);
         static_assert(decltype(size<0, 1>(L{}))::value == 2 && decltype(stride<0, 1>(L{}))::value == 2);
-        static_assert(decltype(size<0, 2>(L{}))::value == 16 && decltype(stride<0, 2>(L{}))::value == 4);
-        static_assert(decltype(size<1>(L{}))::value == 1 && decltype(size<2>(L{}))::value == 1);
-        static_assert(decltype(cosize(L{}))::value == 64);
-        return *reinterpret_cast<float(*)[64]>(raw_pointer_cast(t.data()));
+        static_assert(decltype(stride<0, 2>(L{}))::value == 4);
+        // (A width without its own wgmma atom -- the 80-key timing diagnostic -- is N-tiled 16-column atoms, atom-major:
+        // the same k <-> (e, h, j = k / 4) map.)
+        static_assert(decltype(size<1>(L{}))::value == 1);
+        static_assert(decltype(size<2>(L{}))::value == 1 || decltype(stride<2>(L{}))::value == 4 * decltype(size<0, 2>(L{}))::value);
+        static constexpr int kRegs = decltype(cosize(L{}))::value;
+        static_assert(kRegs == 4 * decltype(size<0, 2>(L{}))::value * decltype(size<2>(L{}))::value);
+        return *reinterpret_cast<float(*)[kRegs]>(raw_pointer_cast(t.data()));
     }
 
     template <typename SharedStorage, typename FrgTensorO>
-    CUTLASS_DEVICE bool
+    CUTLASS_DEVICE int
     mma(Params const& params,
         MainloopPipelineK pipeline_k,
         MainloopPipelineV pipeline_v,
@@ -657,17 +742,24 @@ struct CollectiveMainloopHeteroSm90 {
         int &work_idx,
         cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
         SharedStorage& shared_storage,
-        hetero_attn::SeqInfo const& vseq = {}   // Varlen only: the work tile's sequence
+        VarlenWork const& vwork = {}   // Varlen only: the work tile's sequence
         ) {
+        hetero_attn::SeqInfo const& vseq = vwork.seq;
         static_assert(is_rmem<FrgTensorO>::value, "O tensor must be rmem resident.");
 
         int const m_block = get<0>(block_coord);
         // Varlen: the sequence's own lengths; everything below is the dense program on them.
         hetero_sm90::TileRange const range = Varlen ? tile_range_seq(params, m_block, vseq) : tile_range(params, m_block);
-        int const n_block_max = range.n_max;
+        // The item's tiles [n_first, n_block_max): the whole tile, or one segment of it (split path).
+        bool const split = is_split(params);
+        ItemRange const item = item_range(params, range.n_max, get<3>(block_coord));
+        int const n_first = item.n0;
+        int const n_block_max = item.n1;
         // It's possible to have n_block_max <= 0. We don't want to load Q or change any barrier
         if constexpr (Is_causal || Varlen) {
-            if (n_block_max <= 0) { return false; }
+            // no key at all: one item of the tile stores the +0 / -inf rows; a missing segment: nothing
+            if (range.n_max <= 0) { return (split && get<3>(block_coord) != 0) ? -1 : 0; }
+            if (n_block_max <= n_first) { return -1; }
         }
         int const n_mask = range.n_mask;
         int const seqlen_q = Varlen ? vseq.q_len : get<0>(params.shape_Q);
@@ -705,14 +797,22 @@ struct CollectiveMainloopHeteroSm90 {
         // 64*(t/128) + 16*((t%128)/32) + (t%32)/4 + {0, 8} of the block and key columns 8j + 2*(t%4) + e.
         int const row0 = m_block * kBlockM + (thread_idx / 128) * 64 + ((thread_idx % 128) / 32) * 16 + (thread_idx % 32) / 4;
         int const colq = 2 * (thread_idx % 4);
-        // Pack: packed row p = token * G + g -> the query index of the thread's rows is p >> log2(G).
-        int const tok0 = Pack ? (row0 >> params.pack_log2g) : row0;
-        int const tok1 = Pack ? ((row0 + 8) >> params.pack_log2g) : row0 + 8;
+        // Pack: packed row p = token * G + g -> the query index of the thread's rows is p >> log2(G); Varlen: any
+        // G through the tile row map (a padding row has a token index beyond every sequence).
+        int tok0 = row0, tok1 = row0 + 8;
+        if constexpr (Pack && Varlen) {
+            hetero_sm90::PackMap const map = pack_map(params);
+            tok0 = map.token(m_block, row0 - m_block * kBlockM);
+            tok1 = map.token(m_block, row0 - m_block * kBlockM + 8);
+        } else if constexpr (Pack) {
+            tok0 = row0 >> params.pack_log2g;
+            tok1 = (row0 + 8) >> params.pack_log2g;
+        }
         auto apply_mask = [&](auto& tSrS, int const n_block) {
             if constexpr (Pack) {
-                hetero_sm90::mask_tile_rows<Is_causal, 16>(frag_f32(tSrS), tok0, tok1, n_block * kBlockN + colq, seqlen_q, seqlen_k);
+                hetero_sm90::mask_tile_rows<Is_causal, kNJ>(frag_f32(tSrS), tok0, tok1, n_block * kBlockN + colq, seqlen_q, seqlen_k);
             } else {
-                hetero_sm90::mask_tile<Is_causal, 16>(frag_f32(tSrS), row0, n_block * kBlockN + colq, seqlen_q, seqlen_k);
+                hetero_sm90::mask_tile<Is_causal, kNJ>(frag_f32(tSrS), row0, n_block * kBlockN + colq, seqlen_q, seqlen_k);
             }
         };
 
@@ -728,13 +828,13 @@ struct CollectiveMainloopHeteroSm90 {
         warpgroup_wait<0>();
         HETERO_TRACE(thread_idx, work_idx, 3);
         pipeline_k.consumer_release(smem_pipe_read);
-        apply_mask(tSrS, 0);
+        apply_mask(tSrS, n_first);
         softmax.tile(frag_f32(tSrS), alpha);   // alpha of tile 0 is never applied: O starts from the zero seed
         Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMmaPV>(tSrS.layout()));
         Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
-        static_assert(decltype(cosize(tOrP.layout()))::value == 64);
+        static_assert(decltype(cosize(tOrP.layout()))::value == 4 * kNJ);
         // FA3 converts with identical register layouts on both sides, i.e. P register k = bf16(S register k).
-        auto& tOrP_u32 = *reinterpret_cast<uint32_t(*)[32]>(raw_pointer_cast(tOrP.data()));
+        auto& tOrP_u32 = *reinterpret_cast<uint32_t(*)[2 * kNJ]>(raw_pointer_cast(tOrP.data()));
         Softmax::pack_p(frag_f32(tSrS), tOrP_u32);
 
         // RECIPE §2.3 step 8: the first PV of the row is issued with accumulate off (wgmma scale-d = 0).
@@ -745,9 +845,10 @@ struct CollectiveMainloopHeteroSm90 {
 
         // RECIPE §2.6 (Seg only): segment leaves are folded per row in-CTA. seg_next = first tile of the next
         // segment; seg_k = index of the segment being accumulated.
-        hetero_sm90::SegFold fold;
+        Fold fold;
         int seg_next = 0, seg_k = 0;
         if constexpr (Seg) {
+            if (!split) {
             if constexpr (Pack) {
                 fold.init_rows(params.seg_ws, blockIdx.x, params.seg_nslots, thread_idx, params.seg_tiles, n_block_max,
                                tok0, tok1, seqlen_q, seqlen_k, Is_causal, params.scale_log2);
@@ -755,7 +856,9 @@ struct CollectiveMainloopHeteroSm90 {
                 fold.init(params.seg_ws, blockIdx.x, params.seg_nslots, thread_idx, params.seg_tiles, n_block_max,
                           row0, seqlen_q, seqlen_k, Is_causal, params.scale_log2);
             }
-            seg_next = params.seg_tiles;
+            }
+            // split path: the item ends where the next segment would begin (no boundary inside an item)
+            seg_next = n_first + params.seg_tiles;
         }
 
         // Each step does gemm0 for tile n_block, gemm1 for tile n_block - 1, and softmax for tile n_block.
@@ -802,16 +905,17 @@ struct CollectiveMainloopHeteroSm90 {
             if constexpr (SkipUnitRescale) {
                 // alpha == 1 is an exact no-op of mul.rn.f32, so skipping is legal (RECIPE §2.3 step 8).
                 if (__any_sync(0xffffffffu, alpha[0] != 1.0f || alpha[1] != 1.0f)) {
-                    Softmax::template rescale_o<16>(frag_f32(tOrO), alpha);
+                    Softmax::template rescale_o<kND>(frag_f32(tOrO), alpha);
                 }
             } else {
-                Softmax::template rescale_o<16>(frag_f32(tOrO), alpha);
+                Softmax::template rescale_o<kND>(frag_f32(tOrO), alpha);
             }
         };
 
-        int n_block = 1;
+        int n_block = n_first + 1;
+        int const n_nomask = n_mask < n_block_max ? n_mask : n_block_max;
         #pragma unroll 1
-        for (; n_block < n_mask; ++n_block) {
+        for (; n_block < n_nomask; ++n_block) {
             fwd_step(n_block, cute::false_type{});
         }
         #pragma unroll 1
@@ -829,8 +933,8 @@ struct CollectiveMainloopHeteroSm90 {
         HETERO_TRACE(thread_idx, work_idx, 4);
         ++work_idx;
         // §2.6.3-4: O = leaf of the block's last segment; fold it with the pending nodes -> tree root per row.
-        if constexpr (Seg) { fold.finish(frag_f32(tOrO), softmax.M, softmax.L); }
-        return true;
+        if constexpr (Seg) { if (!split) { fold.finish(frag_f32(tOrO), softmax.M, softmax.L); } }
+        return 1;
     }
 
 };

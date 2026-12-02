@@ -116,10 +116,14 @@ __device__ __forceinline__ void mask_tile_rows(float (&s)[4 * NJ], int i0, int i
 
 // ------------------------------------------------------------------------- §2.3 per tile, §2.4 final
 /** Online-softmax state of the two rows one thread owns (row0, row0 + 8). */
-template <int Variant>
+template <int Variant, int NJ_ = 16>
 struct RowPair {
   static_assert(Variant == kMufu || Variant == kEmu25, "variant");
-  static constexpr int NJ = 16;  // 128-column KV tile = 16 blocks of 8
+  // Key tile = NJ blocks of 8 columns: 16 (128 keys, head dim 128) or 8 (64 keys, head dim 256; recipe v2). The
+  // steps below are the same text for both: the row sum's 8 streams run left to right over NJ terms each, and
+  // the emulated column groups are j % 4 == 1 (j = 1, 5 of 8).
+  static constexpr int NJ = NJ_;
+  static_assert(NJ_ >= 1 && NJ_ <= 16, "key tile of 128 or 64 columns (other widths: timing diagnostics only)");
   float M[2], L[2];
   float scale_log2;
 
@@ -243,8 +247,8 @@ struct RowPair {
  * (§2.2: alpha = 1, P = 0, permitted).
  */
 struct TileRange { int n_max, n_mask; };
-__host__ __device__ __forceinline__ TileRange tile_range(int m0, int kBlockM, int Sq, int Sk, bool causal) {
-  constexpr int kN = 128;
+__host__ __device__ __forceinline__ TileRange tile_range(int m0, int kBlockM, int Sq, int Sk, bool causal,
+                                                         int kN = 128 /* key tile */) {
   TileRange r;
   r.n_max = (Sk + kN - 1) / kN;
   r.n_mask = Sk / kN;  // first tile that may contain keys >= Sk (== n_max when Sk % 128 == 0)

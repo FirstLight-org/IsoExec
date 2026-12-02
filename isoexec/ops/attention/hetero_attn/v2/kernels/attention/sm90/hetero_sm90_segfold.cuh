@@ -33,9 +33,12 @@
 
 namespace hetero_sm90 {
 
-struct SegFold {
+// ND = 8-column blocks of the O fragment (head dim / 8), KeyTile = keys per numerical tile: (16, 128) for head dim
+// 128, (32, 64) for head dim 256 (the text above is written for the former; the latter has ND + 1 = 33 chunks).
+template <int ND, int KeyTile>
+struct SegFoldT {
   static constexpr int kThreads = 256;  // two consumer warpgroups
-  static constexpr int kChunks = 17;    // 16 O chunks + {M0, L0, M1, L1}
+  static constexpr int kChunks = ND + 1;  // ND O chunks + {M0, L0, M1, L1}
   static constexpr int kNodeF4 = kChunks * kThreads;
 
   /** Workspace nodes per CTA for rows of at most n_seg segments: max stack size + 1 root; 0 if n_seg <= 1. */
@@ -56,7 +59,7 @@ struct SegFold {
   float scale_log2;
 
   /**
-   * ws_all: workspace base; cta: this CTA's slot; nslots: nodes per CTA; seg_tiles = SEG / 128; n_max: tiles
+   * ws_all: workspace base; cta: this CTA's slot; nslots: nodes per CTA; seg_tiles = SEG / KeyTile; n_max: tiles
    * processed by the block (> 0); row0: the thread's first row (second = row0 + 8).
    */
   __device__ __forceinline__ void init(float4* ws_all, int cta, int nslots_, int tid, int seg_tiles, int n_max,
@@ -74,21 +77,21 @@ struct SegFold {
       const int i = h == 0 ? i0 : i1;
       if (i >= Sq) { klast[h] = kb; continue; }  // padding row: never stored; behave like a full row
       const int border = causal ? min(Sk, i + Sk - Sq + 1) : Sk;  // §2.6.1: valid keys [0, border)
-      klast[h] = border <= 0 ? -1 : min(((border - 1) / 128) / seg_tiles, kb);
+      klast[h] = border <= 0 ? -1 : min(((border - 1) / KeyTile) / seg_tiles, kb);
     }
   }
 
   __device__ __forceinline__ float4* node(int n) const { return ws + n * kNodeF4; }
 
   /** cur(rows p0/p1) = merge(node n, cur): the stored node is the LEFT (lower-index) operand. */
-  __device__ __forceinline__ void merge_from(int n, float (&o)[64], float (&M)[2], float (&L)[2], bool p0,
+  __device__ __forceinline__ void merge_from(int n, float (&o)[4 * ND], float (&M)[2], float (&L)[2], bool p0,
                                              bool p1) const {
     const float4* nd = node(n);
-    const float4 ml = __ldcg(nd + 16 * kThreads);
+    const float4 ml = __ldcg(nd + ND * kThreads);
     const hetero_attn::MergeScales s0 = hetero_attn::merge_scales(ml.x, M[0], scale_log2);
     const hetero_attn::MergeScales s1 = hetero_attn::merge_scales(ml.z, M[1], scale_log2);
 #pragma unroll
-    for (int c = 0; c < 16; ++c) {
+    for (int c = 0; c < ND; ++c) {
       const float4 a = __ldcg(nd + c * kThreads);
       if (p0) {
         o[4 * c + 0] = hetero_attn::merge_o(a.x, o[4 * c + 0], s0);
@@ -104,21 +107,21 @@ struct SegFold {
   }
 
   /** node n := cur for rows w0 / w1 (the other row's half is left untouched). */
-  __device__ __forceinline__ void store(int n, const float (&o)[64], const float (&M)[2], const float (&L)[2],
+  __device__ __forceinline__ void store(int n, const float (&o)[4 * ND], const float (&M)[2], const float (&L)[2],
                                         bool w0, bool w1) const {
     float4* nd = node(n);
     if (w0 && w1) {
 #pragma unroll
-      for (int c = 0; c < 16; ++c) __stcg(nd + c * kThreads, make_float4(o[4 * c], o[4 * c + 1], o[4 * c + 2], o[4 * c + 3]));
-      __stcg(nd + 16 * kThreads, make_float4(M[0], L[0], M[1], L[1]));
+      for (int c = 0; c < ND; ++c) __stcg(nd + c * kThreads, make_float4(o[4 * c], o[4 * c + 1], o[4 * c + 2], o[4 * c + 3]));
+      __stcg(nd + ND * kThreads, make_float4(M[0], L[0], M[1], L[1]));
     } else {
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         if (!(h == 0 ? w0 : w1)) continue;
 #pragma unroll
-        for (int c = 0; c < 16; ++c)
+        for (int c = 0; c < ND; ++c)
           __stcg(reinterpret_cast<float2*>(nd + c * kThreads) + h, make_float2(o[4 * c + 2 * h], o[4 * c + 2 * h + 1]));
-        __stcg(reinterpret_cast<float2*>(nd + 16 * kThreads) + h, make_float2(M[h], L[h]));
+        __stcg(reinterpret_cast<float2*>(nd + ND * kThreads) + h, make_float2(M[h], L[h]));
       }
     }
   }
@@ -128,7 +131,7 @@ struct SegFold {
    * Folds it into the tree for every row that owns segment k. o / M / L are clobbered (the caller starts the
    * next segment from a fresh state and an accumulate-off PV).
    */
-  __device__ __forceinline__ void leaf(int k, float (&o)[64], float (&M)[2], float (&L)[2]) const {
+  __device__ __forceinline__ void leaf(int k, float (&o)[4 * ND], float (&M)[2], float (&L)[2]) const {
     const int top = __popc(k), t = __ffs(~k) - 1;  // stack size; trailing ones of k
     bool push[2], fin[2];
     int nm[2];
@@ -149,7 +152,7 @@ struct SegFold {
    * After the block's last segment kb: (o, M, L) = leaf kb. Leaves the tree root of each row in (o, M, L)
    * for §2.4 finalization. Rows without keys keep their (L = 0) state.
    */
-  __device__ __forceinline__ void finish(float (&o)[64], float (&M)[2], float (&L)[2]) const {
+  __device__ __forceinline__ void finish(float (&o)[4 * ND], float (&M)[2], float (&L)[2]) const {
     if (kb == 0) return;  // one segment: the leaf is the root (v1 bits)
     const int top = __popc(kb);
     const int nm0 = klast[0] == kb ? top : 0, nm1 = klast[1] == kb ? top : 0;
@@ -162,17 +165,19 @@ struct SegFold {
       for (int h = 0; h < 2; ++h) {
         if (!(h == 0 ? r0 : r1)) continue;
 #pragma unroll
-        for (int c = 0; c < 16; ++c) {
+        for (int c = 0; c < ND; ++c) {
           const float2 a = __ldcg(reinterpret_cast<const float2*>(nd + c * kThreads) + h);
           o[4 * c + 2 * h] = a.x;
           o[4 * c + 2 * h + 1] = a.y;
         }
-        const float2 ml = __ldcg(reinterpret_cast<const float2*>(nd + 16 * kThreads) + h);
+        const float2 ml = __ldcg(reinterpret_cast<const float2*>(nd + ND * kThreads) + h);
         M[h] = ml.x;
         L[h] = ml.y;
       }
     }
   }
 };
+
+using SegFold = SegFoldT<16, 128>;  // head dim 128
 
 }  // namespace hetero_sm90

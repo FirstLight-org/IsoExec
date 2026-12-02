@@ -1,9 +1,11 @@
 """Torch-facing glue over the vendored attention kernels, shared by both sides of the heterogeneous class.
 
 Upstream ``kernels/attention/api.py`` restated against IsoExec's build cache: one dense rectangle per call,
-``q [B, Sq, Hq, 128]``, ``k, v [B, Sk, Hkv, 128]`` bf16 -> ``out [B, Sq, Hq, 128]`` bf16, ``lse [B, Hq, Sq]`` fp32.
+``q [B, Sq, Hq, 128]``, ``k, v [B, Sk, Hkv, 128]`` bf16 -> ``out [B, Sq, Hq, 128]`` bf16, ``lse [B, Hq, Sq]`` fp32
+(``Side.attention``: the vendored v1 kernels, head dim 128 and power-of-two ``Hq / Hkv``), and the IsoExec
+kernels' variable-length call (``Side.varlen``: the v2 tree, head dims 128 and 256, every ratio of the recipe).
 Which kernel serves a call (``choose_impl``: the shared mma.sync decode kernel, or the arch prefill kernel, or
-the mma.sync reference) is ownership: every kernel evaluates ``hetero_attn_segtree_v1`` at the recipe's SEG.
+the mma.sync reference) is ownership: every kernel evaluates the recipe at the SEG it is handed.
 The routing rules are upstream's measured ones, copied; upstream's environment overrides are not carried.
 
 ``Side("sm90")`` is ``gqa_sm90_100``'s, ``Side("sm100")`` is ``gqa_sm100_90``'s. Nothing builds on import.
@@ -34,7 +36,10 @@ SM90_FLAGS = (
 #: units of the dense kernel are not built: ownership only).
 _SM90_INST_V2 = [f"inst_{v}_{c}{s}{p}.cu" for p in ("", "_pk") for s in ("", "_seg") for v in ("mufu", "emu25")
                  for c in ("nc", "c")]
-SM90_SOURCES_V2 = ("attention/sm90/ext.cu", *(f"attention/sm90/{f}" for f in _SM90_INST_V2))
+#: head dim 256 (recipe v2, 64-key tile): the same instantiation units at (head dim 256, key tile 64), linked into the
+#: SAME module; the entry dispatches on q's head dim.
+_SM90_INST_V2_D256 = [f.replace(".cu", "_d256.cu") for f in _SM90_INST_V2]
+SM90_SOURCES_V2 = ("attention/sm90/ext.cu", *(f"attention/sm90/{f}" for f in _SM90_INST_V2 + _SM90_INST_V2_D256))
 
 #: decode kernel limit: Sq * (Hq / Hkv) packed rows per (sequence, kv head) work item
 DECODE_MAX_ROWS = 256
@@ -154,7 +159,7 @@ class Side:
                   causal: bool = True, variant: int | None = None):
         """One rectangle -> ``(out, lse)``. ``seg_keys`` / ``variant`` / ``causal`` default to the recipe's
         (the overrides exist for the cross-device hash corpus, which also covers SEG = 0 and variant B)."""
-        check_operands(q, k, v)
+        check_operands(q, k, v, impl)
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
         B, Sq, Hq, _ = q.shape
         Sk, Hkv = k.shape[1], k.shape[2]
@@ -210,12 +215,13 @@ class Side:
         the extension entry still checks dtypes, shapes and strides."""
         if validate:
             check_varlen_operands(q, k, v, cu_seqlens_q, seq_k, block_table)
-        T, Hq, _ = q.shape
+        T, Hq, D = q.shape
         Hkv = k.shape[-2]
         nseq = int(cu_seqlens_q.shape[0]) - 1
         seg = recipe.SEG_KEYS if seg_keys is None else int(seg_keys)
-        if seg < 0 or seg % recipe.KEY_TILE:
-            raise UnsupportedAttention(f"seg_keys must be 0 or a positive multiple of {recipe.KEY_TILE} (got {seg})")
+        tile = recipe.KEY_TILES.get(D, recipe.KEY_TILE)
+        if seg < 0 or seg % tile:
+            raise UnsupportedAttention(f"seg_keys must be 0 or a positive multiple of the {tile}-key tile (got {seg})")
         var = recipe.VARIANT_ARG if variant is None else int(variant)
         max_q, max_k = max(int(max_seqlen_q), 0), max(int(max_seqlen_k), 0)
         if impl == "auto":
@@ -246,8 +252,8 @@ def varlen_page_ok(k_cache) -> bool:
     per page, and a view one TMA descriptor over (feature, kv head, token, block) can express -- 16-byte aligned,
     contiguous features, every stride a 16-byte multiple, nested head < token < block and a multiple of the
     stride inside it (token-major pages; a size-1 axis is exempt)."""
-    if k_cache.dim() != 4 or k_cache.shape[1] % recipe.KEY_TILE or k_cache.stride(-1) != 1 \
-            or k_cache.data_ptr() % 16:
+    if k_cache.dim() != 4 or k_cache.shape[1] % recipe.KEY_TILES.get(k_cache.shape[-1], recipe.KEY_TILE) \
+            or k_cache.stride(-1) != 1 or k_cache.data_ptr() % 16:
         return False
     inner, below = k_cache.shape[-1], k_cache.shape[-1]
     for d in (2, 1, 0):                      # kv head, token, block: each stride spans the axes inside it
@@ -287,12 +293,13 @@ def check_varlen_operands(q, k, v, cu_seqlens_q, seq_k, block_table) -> None:
             raise UnsupportedAttention(f"hetero attention (varlen): block_table must be int32 [nseq, blocks] with "
                                        f"contiguous rows (got {block_table.dtype} {tuple(block_table.shape)})")
         if not (varlen_page_ok(k) and varlen_page_ok(v)):
-            raise UnsupportedAttention(f"hetero attention (varlen): the kernels read whole {recipe.KEY_TILE}-key "
-                                       f"tiles from a page, so the page ({k.shape[1]} tokens) must be a multiple of "
-                                       f"{recipe.KEY_TILE} and the cache view 16-byte aligned")
+            tile = recipe.KEY_TILES[k.shape[-1]]
+            raise UnsupportedAttention(f"hetero attention (varlen): the kernels read whole {tile}-key tiles from a "
+                                       f"page, so the page ({k.shape[1]} tokens) must be a multiple of {tile} and "
+                                       f"the cache view 16-byte aligned with nested strides")
 
 
-def check_operands(q, k, v) -> None:
+def check_operands(q, k, v, impl: str = "auto") -> None:
     if q.dtype is not torch.bfloat16 or k.dtype is not torch.bfloat16 or v.dtype is not torch.bfloat16:
         raise UnsupportedAttention(f"hetero attention: bf16 Q/K/V only (got {q.dtype}, {k.dtype}, {v.dtype})")
     if q.dim() != 4 or k.dim() != 4 or k.shape != v.shape or q.shape[0] != k.shape[0]:
@@ -304,6 +311,12 @@ def check_operands(q, k, v) -> None:
         recipe.check_geometry(q.shape[-1], q.shape[2], k.shape[2], v.shape[-1])
     except recipe.RecipeError as exc:
         raise UnsupportedAttention(str(exc)) from None
+    # the vendored reference takes every Hq / Hkv at head dim 128 (it is the oracle for ratios 3 and 6 there);
+    # the packed-GQA limit is the vendored prefill kernels'
+    why = recipe.rectangle_refuse_reason(q.shape[-1], q.shape[2], k.shape[2] if impl != "reference" else q.shape[2])
+    if why is not None:
+        raise UnsupportedAttention(f"hetero attention (dense rectangle): {why}; this geometry runs through the "
+                                   f"variable-length entry only (Side.varlen)")
     if k.shape[1] < 1:
         raise UnsupportedAttention("hetero attention: Sk >= 1 required")
 

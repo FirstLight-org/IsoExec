@@ -238,6 +238,16 @@ struct VarlenSchedulerArguments {
     hetero_attn::VarlenDesc const varlen;  // device memory: cu_q [num_batch + 1], seq_k, block table
     int const max_seqlen_k;
     int* const tile_count_semaphore;
+    // Split path (hetero_sm90_split.cuh): nsplit > 1 = one work item per (tile, segment k < nsplit), item index =
+    // tile index * nsplit + k; split_cap = tile slots of the leaf workspace (a tile beyond it is poisoned).
+    int const nsplit = 1;
+    int const split_cap = 0;
+};
+
+// What the kernel hands to the mainloop / epilogue with a variable-length work tile.
+struct VarlenWork {
+    hetero_attn::SeqInfo seq{};  // k_len = -1: poisoned
+    int tile_ord = 0;            // compact index of the work tile in the call (split path: its workspace slot)
 };
 
 template<int NumMmaThreads=2 * cutlass::NumThreadsPerWarpGroup, int NumProducerThreads=cutlass::NumThreadsPerWarp, bool LPT=false>
@@ -247,7 +257,7 @@ class VarlenPersistentTileScheduler {
     static_assert(NumProducerThreads == cutlass::NumThreadsPerWarp, "the scan uses one full warp");
 
 public:
-    struct SharedStorage { int4 tile; int4 seq; };
+    struct SharedStorage { int4 tile; int4 seq; int4 ext; };
     using Arguments = VarlenSchedulerArguments;
 
 protected:
@@ -261,13 +271,14 @@ public:
         int const max_seqlen_k;
         int const* const cu_q;
         int* const tile_count_semaphore;
+        int const nsplit, split_cap;
     };
 
     static Params
     to_underlying_arguments(VarlenSchedulerArguments const& args) {
         assert(args.tile_count_semaphore != nullptr);
         return {args.num_head, args.num_batch, args.group, args.rows, args.varlen, args.max_seqlen_k,
-                args.varlen.cu_q, args.tile_count_semaphore};
+                args.varlen.cu_q, args.tile_count_semaphore, args.nsplit > 1 ? args.nsplit : 1, args.split_cap};
     }
 
     static dim3
@@ -279,7 +290,9 @@ public:
         int tile_idx;   // first tile index of sequence bidb
         int block, bidh, bidb;
         hetero_attn::SeqInfo seq{};  // sequence bidb (k_len = -1: poisoned, see above)
-        int claim = 0;  // producer lane 0 only: the next claimed tile index (prefetch_next_work)
+        int split = 0;     // split path: the item's segment k
+        int tile_ord = 0;  // the tile's index in the call's tile list
+        int claim = 0;     // producer lane 0 only: the next claimed item index (prefetch_next_work)
 
         CUTLASS_DEVICE
         bool
@@ -290,8 +303,10 @@ public:
         CUTLASS_DEVICE
         cute::tuple<int32_t, int32_t, int32_t, int32_t>
         get_block_coord(Params const& params) const {
-            return {block, bidh, bidb, 0};
+            return {block, bidh, bidb, split};
         }
+
+        CUTLASS_DEVICE VarlenWork work() const { return {seq, tile_ord}; }
     };
 
     CUTLASS_DEVICE
@@ -308,11 +323,13 @@ public:
         return val;
     }
 
-    // All 32 lanes of the producer warp. `current` = a work tile of this CTA with tile_idx <= next_tile_idx.
+    // All 32 lanes of the producer warp. `current` = a work tile of this CTA whose tile index is <= the item's.
     CUTLASS_DEVICE
     WorkTileInfo
-    tile_idx_to_work_tile(Params const& params, int next_tile_idx, WorkTileInfo const& current) const {
+    tile_idx_to_work_tile(Params const& params, int next_item_idx, WorkTileInfo const& current) const {
         int const lane = threadIdx.x % cutlass::NumThreadsPerWarp;
+        int const next_tile_idx = params.nsplit == 1 ? next_item_idx : next_item_idx / params.nsplit;
+        int const split = next_item_idx - next_tile_idx * params.nsplit;
         // lane l < 31: m blocks of sequence bidb_start + l; lane 31: 0 (its prefix sum is the group total)
         auto get_num_m_blocks = [&] (int bidb_start) {
             int const batch_idx = lane + bidb_start;
@@ -353,11 +370,14 @@ public:
         if constexpr (LPT) { block = num_m_blocks - 1 - block; }
         hetero_attn::SeqInfo seq = hetero_attn::seq_info(params.varlen, bidb);
         if (seq.k_len > params.max_seqlen_k) { seq.k_len = -1; }
-        return {group_start_tile, block, bidh, bidb, seq};
+        // split path: a tile without a workspace slot (the host bound max_seqlen_q was understated) cannot be served
+        if (params.nsplit > 1 && next_tile_idx >= params.split_cap) { seq.k_len = -1; }
+        return {group_start_tile, block, bidh, bidb, seq, split, next_tile_idx};
     }
 
     CUTLASS_DEVICE static SharedStorage pack_info(WorkTileInfo const& w) {
-        return {make_int4(w.tile_idx, w.block, w.bidh, w.bidb), make_int4(w.seq.q0, w.seq.q_len, w.seq.k_len, w.seq.k0)};
+        return {make_int4(w.tile_idx, w.block, w.bidh, w.bidb), make_int4(w.seq.q0, w.seq.q_len, w.seq.k_len, w.seq.k0),
+                make_int4(w.split, w.tile_ord, 0, 0)};
     }
 
     template<bool IsProducerWarp=false>
@@ -406,7 +426,8 @@ public:
             flash::named_barrier_sync(NumThreads, cutlass::arch::ReservedNamedBarriers::StreamkBarrier1 /*id*/);  // WorkInfoFull
             SharedStorage const w = *work_info_smem;
             flash::named_barrier_arrive(NumThreads, cutlass::arch::ReservedNamedBarriers::StreamkBarrier0 /*id*/);  // WorkInfoEmpty
-            return WorkTileInfo{w.tile.x, w.tile.y, w.tile.z, w.tile.w, hetero_attn::SeqInfo{w.seq.x, w.seq.y, w.seq.z, w.seq.w}};
+            return WorkTileInfo{w.tile.x, w.tile.y, w.tile.z, w.tile.w, hetero_attn::SeqInfo{w.seq.x, w.seq.y, w.seq.z, w.seq.w},
+                                w.ext.x, w.ext.y};
         }
     }
 

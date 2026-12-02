@@ -57,11 +57,12 @@ def test_invariance_matrix():
 
 
 def test_scenarios():
-    from isoexec.ops.attention.hetero_attn import battery
+    from isoexec.ops.attention.hetero_attn import battery, corpus
 
     out = battery.scenarios(_side())
     print(f"\n[gqa_sm90_100] SCENARIOS: {out}")
-    assert out["records"] == 6
+    assert out["records"] == len(corpus.SCENARIOS) and out["twin_bundle_present"]
+    assert out["twin_bundle_hashes_compared"] >= 8 * len(corpus.SCENARIOS)
 
 
 def test_the_seam_resolves_to_the_class_cores(op_class):
@@ -139,10 +140,11 @@ def test_forward_is_accurate_and_backward_is_the_arch_familys(op_class):
         assert rel < 2e-2, (name, rel)
 
 
-@pytest.mark.parametrize("head_dim,hq,hk,why", [(256, 24, 4, "head dim 256"), (128, 24, 4, "Hq / Hkv = 6"),
-                                                (64, 8, 2, "head dim 64")])
+@pytest.mark.parametrize("head_dim,hq,hk,why", [(64, 8, 2, "head dim 64"), (128, 10, 2, "Hq / Hkv = 5"),
+                                                (192, 8, 2, "head dim 192")])
 def test_refuses_geometries_without_a_kernel_on_both_devices(op_class, head_dim, hq, hk, why):
-    """The 27B model's full attention (24 x 4 heads of 256) is one of them."""
+    """(Recipe v2 serves the 27B model's 24 x 4 heads of 256 and Hq / Hkv = 6, which this test used to list as
+    refused; ``test_v2_gpu.py`` now proves them. What is still outside the recipe refuses.)"""
     from isoexec.ops.attention.gqa_sm90_100 import integration
     from isoexec.ops.attention.hetero_attn.seam import HeteroGqaRefusal
 
@@ -168,7 +170,7 @@ def test_incomplete_switch_runs_the_arch_family_for_those_geometries(op_class, c
     from isoexec.ops.attention.hetero_attn import battery, corpus
 
     op_class.setenv("ISOEXEC_OP_CLASS_INCOMPLETE", "1")
-    T, hq, hk, hd = 300, 24, 4, 256
+    T, hq, hk, hd = 300, 8, 2, 64          # (was the 27B geometry, which recipe v2 serves)
     g = torch.Generator().manual_seed(1)
     q = torch.randn((T, hq, hd), generator=g).to(torch.bfloat16).cuda()
     k = torch.randn((T, hk, hd), generator=g).to(torch.bfloat16).cuda()
@@ -179,8 +181,8 @@ def test_incomplete_switch_runs_the_arch_family_for_those_geometries(op_class, c
         got = integration.trainer_core(q, k, v, cu, 200, scale)
     assert _eq(got, native.trainer_core(q, k, v, cu, 200, scale))
     out = capsys.readouterr().out
-    assert out.count("INCOMPLETE FAMILY") == 1 and "attention.core.gqa[D=256,Hq=24,Hkv=4]" in out
-    assert "attention.core.gqa[D=256,Hq=24,Hkv=4]" in _op_class.fell_back()
+    assert out.count("INCOMPLETE FAMILY") == 1 and "attention.core.gqa[D=64,Hq=8,Hkv=2]" in out
+    assert "attention.core.gqa[D=64,Hq=8,Hkv=2]" in _op_class.fell_back()
     assert _op_class.record()["incomplete"] == "arch-family:sm90"
     lens = [7, 200]
     q, k, v, cu = corpus.packed(lens, 8, 2, seed=3)

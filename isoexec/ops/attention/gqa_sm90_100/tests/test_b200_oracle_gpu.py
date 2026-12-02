@@ -36,7 +36,9 @@ def test_reproduces_the_committed_b200_hashes():
 
     from isoexec.ops.attention import hetero_recipe as recipe
 
-    assert (recipe.TRAINER_IMPL, recipe.PAGED_IMPL) == ("hetero_attn_segtree_v1_varlen", "hetero_attn_segtree_v1_paged")
+    # recipe v2 = upstream's v1 at head dim 128, bit for bit: this bundle is upstream's v1 run on a B200
+    assert (recipe.TRAINER_IMPL, recipe.PAGED_IMPL) == ("hetero_attn_segtree_v2_varlen", "hetero_attn_segtree_v2_paged")
+    assert recipe.UPSTREAM_RECIPE_ID == "hetero_attn_segtree_v1" and recipe.KEY_TILES[128] == 128
     side = binding.side("sm90")
     side.require_device()
     out = battery.oracle(side, progress=print)

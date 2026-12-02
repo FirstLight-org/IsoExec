@@ -63,6 +63,16 @@ def paged_in_kernel(k_cache, v_cache) -> bool:
     return varlen_page_ok(k_cache) and varlen_page_ok(v_cache)
 
 
+def _rectangles_only(where: str, q: torch.Tensor, hk: int) -> None:
+    """The rectangle path runs the vendored v1 kernels: refuse what they have no kernel for, and a capture."""
+    why = recipe.rectangle_refuse_reason(q.shape[-1], q.shape[1], hk)
+    if why is not None:
+        raise UnsupportedAttention(
+            f"{where}: {why}, and this call cannot be read in place by the v2 kernels (CUDA operands, and for a "
+            f"paged cache a token-major page that is a multiple of {recipe.PAGE_MULTIPLE} keys, are required)")
+    _refuse_capture(where, q)
+
+
 def _refuse_capture(where: str, q: torch.Tensor) -> None:
     if q.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
@@ -157,7 +167,7 @@ def packed_fwd(side: Side, q, k, v, cu_seqlens, scale: float, *, want_lse: bool 
         out, lse = side.varlen(q, k, v, cu, cu, None, scale=scale, max_seqlen_q=bound, max_seqlen_k=bound, impl=impl,
                                validate=False)
         return out, (lse if want_lse else None)
-    _refuse_capture(where, q)
+    _rectangles_only(where, q, k.shape[1])
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     T, Hq, D = q.shape
     Hk = k.shape[1]
@@ -216,7 +226,7 @@ def paged_fwd(side: Side, q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_ta
         if dst is not out:
             out.copy_(dst)
         return
-    _refuse_capture(where, q)
+    _rectangles_only(where, q, k_cache.shape[2])
     q = q.contiguous()
     T, Hq, D = q.shape
     page, Hk = k_cache.shape[1], k_cache.shape[2]

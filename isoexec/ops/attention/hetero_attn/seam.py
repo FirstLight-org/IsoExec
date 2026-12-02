@@ -5,7 +5,8 @@ binding call), its install receipt and its backward. Forward: ``cores.packed_fwd
 side's kernels. Backward (outside the recipe, not a cross-device twin): the side's arch family's own GQA
 backward on the saved packed ``(q, k, v, out, lse)``.
 
-A geometry the recipe has no kernel for (any head dim but 128, an ``Hq/Hkv`` outside the published set) refuses.
+A geometry the recipe has no kernel for (a head dim outside ``recipe.HEAD_DIMS``, an ``Hq/Hkv`` outside
+``recipe.GROUP_RATIOS``) refuses.
 With ``ISOEXEC_OP_CLASS_INCOMPLETE=1`` it runs the arch family's core instead: logged once per geometry and
 recorded as a fallback of ``attention.core.gqa`` (``ops/_op_class.fell_back()``).
 """
@@ -27,7 +28,7 @@ NATIVE = {env.HOPPER_SIDE: "isoexec.ops.attention.gqa_sm90", env.BLACKWELL_SIDE:
 
 
 class HeteroGqaRefusal(RuntimeError):
-    """The class's GQA core was asked for a geometry ``hetero_attn_segtree_v1`` has no kernel for."""
+    """The class's GQA core was asked for a geometry the recipe has no kernel for."""
 
 
 class Seam:
@@ -150,7 +151,8 @@ class Seam:
             "version": recipe.VERSION,
             "recipe_digest": recipe.digest(),
             "seg_keys": recipe.SEG_KEYS,
-            "head_dims": (recipe.HEAD_DIM,),
+            "head_dims": recipe.HEAD_DIMS,
+            "key_tiles": dict(recipe.KEY_TILES),
             "group_ratios": recipe.GROUP_RATIOS,
             "forward": f"{recipe.RECIPE_ID} (per-sequence lengths and paged K/V inside the kernels, "
                        f"ops/attention/hetero_attn/v2; dense rectangles for a page that is not a multiple of "

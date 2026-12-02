@@ -32,6 +32,10 @@ class Failures(AssertionError):
     pass
 
 
+class _Skip(Exception):
+    pass
+
+
 class _Tally:
     def __init__(self, what: str):
         self.what, self.checks, self.bad = what, 0, []
@@ -79,24 +83,38 @@ def varlen_impls(max_q: int, Hq: int, Hkv: int) -> list[str]:
 
 
 def dense_reference(side: Side, q, k, v, q_lens, k_lens, scale, **kw):
-    """The rows everything must equal: every sequence ALONE as one dense rectangle through the vendored mma.sync
-    reference (``q`` packed over ``q_lens``, ``k``/``v`` packed over ``k_lens``; K/V past a sequence's keys are
-    the +0 a standalone call sees). -> ``(out [T, Hq, D], lse [T, Hq])``. A sequence without keys: +0 / -inf."""
+    """The rows everything must equal: every sequence ALONE through the literal mma.sync reference (``q`` packed
+    over ``q_lens``, ``k``/``v`` packed over ``k_lens``; K/V past a sequence's keys are +0).
+    -> ``(out [T, Hq, D], lse [T, Hq])``. A sequence without keys: +0 / -inf.
+
+    Head dim 128: upstream's vendored reference on one dense rectangle (every ``Hq / Hkv``). Head dim 256 (recipe
+    v2; upstream has no kernel there): the v2 tree's reference, which is the same literal code templated on
+    (head dim, key tile) -- its head-dim-128 instantiation is compared with the vendored one by ``in_kernel``
+    and by the B200 oracle, its head-dim-256 instantiation with float64 by ``accuracy``."""
     outs, lses, qa, ka = [], [], 0, 0
+    Hq, D_ = q.shape[1], q.shape[2]
+    one = torch.tensor([0, 0], dtype=torch.int32, device=q.device)
     for ql, kl in zip(q_lens, k_lens):
         ql, kl = int(ql), int(kl)
-        if ql and kl:
+        if ql and kl and D_ == recipe.HEAD_DIM:
             o, lse = side.attention(q[qa:qa + ql][None], k[ka:ka + kl][None], v[ka:ka + kl][None], scale=scale,
                                     impl="reference", **kw)
             outs.append(o[0])
             lses.append(lse[0].t())
+        elif ql and kl:
+            cq, ck = one.clone(), one.clone()
+            cq[1], ck[1] = ql, kl
+            o, lse = side.varlen(q[qa:qa + ql].contiguous(), k[ka:ka + kl].contiguous(), v[ka:ka + kl].contiguous(),
+                                 cq, ck, None, scale=scale, max_seqlen_q=ql, max_seqlen_k=kl, impl="reference", **kw)
+            outs.append(o)
+            lses.append(lse)
         elif ql:
-            outs.append(torch.zeros((ql, q.shape[1], q.shape[2]), dtype=q.dtype, device=q.device))
-            lses.append(torch.full((ql, q.shape[1]), float("-inf"), dtype=torch.float32, device=q.device))
+            outs.append(torch.zeros((ql, Hq, D_), dtype=q.dtype, device=q.device))
+            lses.append(torch.full((ql, Hq), float("-inf"), dtype=torch.float32, device=q.device))
         qa += ql
         ka += kl
     if not outs:
-        return q[:0].clone(), torch.empty((0, q.shape[1]), dtype=torch.float32, device=q.device)
+        return q[:0].clone(), torch.empty((0, Hq), dtype=torch.float32, device=q.device)
     return torch.cat(outs), torch.cat(lses).contiguous()
 
 
@@ -220,21 +238,33 @@ def _reference_rows(side: Side, q, k, v, lens, scale):
     return torch.cat(outs), torch.cat(lses)
 
 
-def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, corpus.SHORT_LENS),
-                                         (16, 2, corpus.SHORT_LENS), (8, 1, corpus.SHORT_LENS),
-                                         (16, 8, corpus.SHORT_LENS)),      # 8 kv heads: head-shard TP 2, 4 and 8
-               progress=None) -> dict:
+#: (Hq, Hkv, lens[, head dim = 128]); 8 kv heads: head-shard TP 2, 4 and 8
+INVARIANCE_GEOMETRIES = ((8, 2, corpus.BOUNDARY_LENS), (4, 4, corpus.SHORT_LENS), (16, 2, corpus.SHORT_LENS),
+                         (8, 1, corpus.SHORT_LENS), (16, 8, corpus.SHORT_LENS))
+#: Qwen3.8-27B: 24 x 4 heads of 256 (ratio 6); the engine's TP2 rank holds 12 x 2, the trainer's TP4 rank 6 x 1.
+#: Head-shard TP 2 and 4 of the first geometry ARE the other two.
+INVARIANCE_GEOMETRIES_27B = ((24, 4, corpus.SHORT_LENS_64, 256), (12, 2, corpus.SHORT_LENS_64, 256),
+                             (6, 1, corpus.BOUNDARY_LENS + (63, 64, 65), 256))
+#: ratios that are not powers of two at head dim 128, and head dim 256 at power-of-two ratios
+INVARIANCE_GEOMETRIES_V2 = ((12, 2, corpus.SHORT_LENS), (6, 2, corpus.SHORT_LENS), (8, 8, corpus.SHORT_LENS_64, 256),
+                            (16, 4, corpus.SHORT_LENS_64, 256), (8, 1, corpus.SHORT_LENS_64, 256))
+
+
+def invariance(side: Side, *, geometries=INVARIANCE_GEOMETRIES, progress=None, seed0: int = 0) -> dict:
     t = _Tally("invariance (attention)")
-    scale = D ** -0.5
     head_tp: list[str] = []
-    for gi, (Hq, Hkv, lens) in enumerate(geometries):
-        tag = f"h{Hq}x{Hkv}"
+    for gi, (Hq, Hkv, lens, *rest) in enumerate(geometries):
+        dim = rest[0] if rest else D
+        scale = dim ** -0.5
+        tile = recipe.KEY_TILES[dim]
+        rectangles = recipe.rectangle_refuse_reason(dim, Hq, Hkv) is None    # the vendored dense kernels' geometry
+        tag = f"h{Hq}x{Hkv}" + ("" if dim == D else f"d{dim}")
         lens = list(lens)
         B = len(lens)
-        q, k, v, cu = corpus.packed(lens, Hq, Hkv, seed=5_000_001 * (gi + 1))
+        q, k, v, cu = corpus.packed(lens, Hq, Hkv, seed=5_000_001 * (gi + 1) + seed0, D=dim)
         dev = q.device
         starts = np.concatenate([[0], np.cumsum(lens)])
-        ref, ref_lse = _reference_rows(side, q, k, v, lens, scale)
+        ref, ref_lse = dense_reference(side, q, k, v, lens, lens, scale)
 
         def seq(b):
             return slice(int(starts[b]), int(starts[b + 1]))
@@ -262,6 +292,8 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
         # the rectangle path (what a cache with a page that is not a tile multiple runs), and its planner's knobs
         saved = (planner.CALL_COST, cores.MAX_DENSE_BYTES, cores.IN_KERNEL)
         try:
+            if not rectangles:
+                raise _Skip
             cores.IN_KERNEL = False
             t.eq(cores.packed_fwd(side, q, k, v, cu, scale)[0], ref, f"{tag}:rectangles")
             for impl in ("arch", "reference"):
@@ -270,19 +302,23 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
                                            ("small_staging", saved[0], 1 << 22)):
                 planner.CALL_COST, cores.MAX_DENSE_BYTES = call_cost, dense
                 t.eq(cores.packed_fwd(side, q, k, v, cu, scale)[0], ref, f"{tag}:plan_{name}")
+        except _Skip:
+            pass
         finally:
             planner.CALL_COST, cores.MAX_DENSE_BYTES, cores.IN_KERNEL = saved
 
         # --- engine path over a paged cache: prefill == chunked prefill == prefix-cache continuation == decode
-        for page in (16, 128, 20, 384):
-            kc, vc, table = corpus.paged(k, v, lens, page, seed=gi * 10 + page)
+        # pages 16 and 20 are not tile multiples: the rectangle path gathers them (head dim 128, packed ratios)
+        for page in ((16, 128, 20, 384) if rectangles else (128, 384, 256)):
+            kc, vc, table = corpus.paged(k, v, lens, page, seed=gi * 10 + page, stacked=page == 256,
+                                         garbage="hostile" if page == 256 else "normal")
             tp = f"{tag}:page{page}"
             t.eq(paged_call(side, q, kc, vc, table, lens, lens, scale), ref, f"{tp}:prefill")
             # chunked prefill / prefix-cache continuation: the first `cut` tokens are already cached
             for name, cut_of in (("third", lambda L: L // 3), ("all_but_last", lambda L: L - 1),
                                  ("after_first", lambda L: min(1, L - 1)), ("seg_minus_1", lambda L: min(L - 1, 8191)),
                                  ("seg", lambda L: min(L - 1, 8192)), ("seg_plus_1", lambda L: min(L - 1, 8193)),
-                                 ("tile", lambda L: min(L - 1, 128)), ("page_multiple", lambda L: (L - 1) // page * page)):
+                                 ("tile", lambda L: min(L - 1, tile)), ("page_multiple", lambda L: (L - 1) // page * page)):
                 cuts = [cut_of(L) for L in lens]
                 idx = torch.cat([torch.arange(starts[b] + cuts[b], starts[b + 1]) for b in range(B)]).to(dev)
                 got = paged_call(side, q[idx], kc, vc, table, [L - c for L, c in zip(lens, cuts)], lens, scale)
@@ -292,7 +328,7 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
             idx = torch.cat([torch.arange(starts[b + 1] - mixed[b], starts[b + 1]) for b in range(B)]).to(dev)
             t.eq(paged_call(side, q[idx], kc, vc, table, mixed, lens, scale), ref[idx], f"{tp}:mixed_step")
             # decode: one query per (sequence, position), every position next to a tile / segment boundary
-            pairs = corpus.decode_batch(lens)
+            pairs = corpus.decode_batch(lens, corpus.DECODE_POSITIONS if dim == D else corpus.DECODE_POSITIONS_64)
             rows = torch.tensor([int(starts[b]) + p for b, p in pairs], device=dev)
             seq_of = torch.tensor([b for b, _ in pairs], device=dev)
             klens = [p + 1 for _, p in pairs]
@@ -351,15 +387,23 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
 
 # ----------------------------------------------------------------------------- the variable-length entry
 
-#: key counts around one key, the 128-key tile, the 128-row query block and the 8192-key segment
+#: key counts around one key, the key tile (128; 64 at head dim 256), the 128-row query block and the 8192-key segment
 VARLEN_LENS = (1, 2, 127, 128, 129, 255, 257, 1000, 8191, 8192, 8193, 16385)
 VARLEN_SHORT = (1, 2, 63, 64, 65, 127, 128, 129, 255, 257, 385, 1000, 1025, 2100)
-#: (Hq, Hkv, key counts, SEG / exp-variant sweep?)
+#: (Hq, Hkv, key counts, SEG / exp-variant sweep?[, head dim = 128])
 VARLEN_GEOMETRIES = ((8, 2, VARLEN_LENS, False), (8, 2, VARLEN_SHORT, True), (4, 4, VARLEN_SHORT, False),
                      (16, 1, VARLEN_SHORT, False), (16, 8, VARLEN_SHORT, False))
+#: recipe v2 at head dim 128: Hq / Hkv = 6 and 3 (the oracle is still upstream's vendored reference)
+VARLEN_GEOMETRIES_RATIOS = ((12, 2, VARLEN_LENS, False), (12, 2, VARLEN_SHORT, True), (6, 1, VARLEN_SHORT, False),
+                            (6, 2, VARLEN_SHORT, False), (24, 4, VARLEN_SHORT, False))
+#: recipe v2 at head dim 256 (key tile 64): ratios 1 / 2 / 4 / 6 / 8 and the 27B geometries
+VARLEN_GEOMETRIES_D256 = ((8, 2, VARLEN_LENS, False, 256), (8, 2, VARLEN_SHORT, True, 256), (4, 4, VARLEN_SHORT, False, 256),
+                          (8, 1, VARLEN_SHORT, False, 256), (4, 2, VARLEN_SHORT, False, 256))
+VARLEN_GEOMETRIES_27B = ((24, 4, VARLEN_SHORT, False, 256), (12, 2, VARLEN_LENS, False, 256), (12, 2, VARLEN_SHORT, True, 256),
+                         (6, 1, VARLEN_LENS, False, 256), (6, 1, VARLEN_SHORT, True, 256))
 
 
-def _cases(k_lens, sweep: bool):
+def _cases(k_lens, sweep: bool, tile: int = 128):
     """``(name, q_lens, kwargs)``: how many queries each sequence brings (right-aligned to its keys) and at which
     mask / SEG / exp variant. Sq > Sk rows have a clamped (possibly empty) border."""
     n = len(k_lens)
@@ -373,7 +417,7 @@ def _cases(k_lens, sweep: bool):
         ("variant_b", [min(L, 200) for L in k_lens], {"variant": 1}),
     ]
     if sweep:
-        for seg in (0, 128, 384, 1024):
+        for seg in (0, tile, 3 * tile, 1024):
             for var in (0, 1):
                 base.append((f"seg{seg}_v{var}_prefill", list(k_lens), {"seg_keys": seg, "variant": var}))
                 base.append((f"seg{seg}_v{var}_decode", [1] * n, {"seg_keys": seg, "variant": var}))
@@ -383,26 +427,50 @@ def _cases(k_lens, sweep: bool):
 
 
 def in_kernel(side: Side, *, geometries=VARLEN_GEOMETRIES, progress=None) -> dict:
-    """The v2 kernels' variable-length entry == the vendored reference on every sequence alone, bitwise, ``out``
-    and ``lse``: every kernel (reference, arch prefill, decode where its row limit allows, auto), K/V packed and
-    paged (whole-tile pages of 128 / 256 / 384 keys, shuffled blocks, hostile garbage in the tails and unused
-    blocks, -1 in unused table entries, K and V as strided halves of one allocation), values with signed-zero
-    feature columns, a sequence without keys, a sequence without queries, and batch order / composition."""
+    """The v2 kernels' variable-length entry == the literal reference on every sequence alone (``dense_reference``),
+    bitwise, ``out`` and ``lse``: every kernel (reference, arch prefill, decode where its row limit allows, auto),
+    K/V packed and paged (whole-tile pages of 128 / 256 / 384 keys, shuffled blocks, hostile garbage in the tails
+    and unused blocks, -1 in unused table entries, K and V as strided halves of one allocation), values with
+    signed-zero feature columns, extreme logits (keys ramped per tile; wide-exponent and outlier inputs), a
+    sequence without keys, a sequence without queries, and batch order / composition."""
     t = _Tally("in-kernel variable lengths (attention)")
-    scale = D ** -0.5
     calls = 0
-    for gi, (Hq, Hkv, k_lens, sweep) in enumerate(geometries):
-        tag = f"h{Hq}x{Hkv}{'s' if sweep else ''}"
+    for gi, (Hq, Hkv, k_lens, sweep, *rest) in enumerate(geometries):
+        dim = rest[0] if rest else D
+        scale = dim ** -0.5
+        tile = recipe.KEY_TILES[dim]
+        tag = f"h{Hq}x{Hkv}{'s' if sweep else ''}" + ("" if dim == D else f"d{dim}")
         k_lens = list(k_lens)
         n = len(k_lens)
-        _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=7_000_003 * (gi + 1))
+        _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=7_000_003 * (gi + 1), D=dim)
         v = corpus.signed_zero_values(v, k_lens)
         dev = k.device
         caches = {page: corpus.paged(k, v, k_lens, page, seed=gi * 100 + page, garbage="hostile", stacked=page != 128)
                   for page in (128, 256, 384)}
-        for ci, (name, q_lens, kw) in enumerate(_cases(k_lens, sweep)):
+        # extreme logits: the same sequences with keys ramped per tile, and wide-exponent / outlier operands
+        for kind in ("ramp", "wide", "outlier", "zeros_neg"):
+            if sweep:
+                break
+            short = [L for L in k_lens if L <= 2100] or k_lens[:4]
+            xq, xk, xv, _ = corpus.packed(short, Hq, Hkv, seed=7_300_003 * (gi + 1), kind="normal" if kind == "ramp" else kind,
+                                          D=dim)
+            if kind == "ramp":
+                xk = corpus.ramp_keys(xk, short, tile)
+            xc = corpus.paged(xk, xv, short, 128, seed=gi + 5, garbage="hostile", stacked=True)
+            for name, q_lens in (("prefill", short), ("decode", [1] * len(short))):
+                T = int(sum(q_lens))
+                want_o, want_l = dense_reference(side, xq[:T], xk, xv, q_lens, short, scale)
+                for impl in varlen_impls(max(q_lens), Hq, Hkv):
+                    for mode in ("packed", 128):
+                        o, lse = (varlen_packed(side, xq[:T], xk, xv, q_lens, short, scale, impl=impl) if mode == "packed"
+                                  else varlen_paged(side, xq[:T], *xc, q_lens, short, scale, impl=impl))
+                        calls += 1
+                        t.eq(o, want_o, f"{tag}:{kind}_{name}:{impl}:{mode}:out")
+                        t.eq(lse, want_l, f"{tag}:{kind}_{name}:{impl}:{mode}:lse")
+            del xq, xk, xv, xc
+        for ci, (name, q_lens, kw) in enumerate(_cases(k_lens, sweep, tile)):
             T = int(sum(q_lens))
-            q = corpus.packed([T], Hq, Hkv, seed=7_100_003 * (gi + 1) + ci)[0]
+            q = corpus.packed([T], Hq, Hkv, seed=7_100_003 * (gi + 1) + ci, D=dim)[0]
             want_o, want_l = dense_reference(side, q, k, v, q_lens, k_lens, scale, **kw)
             label = f"{tag}:{name}"
             for impl in varlen_impls(max(q_lens), Hq, Hkv):
@@ -430,7 +498,7 @@ def in_kernel(side: Side, *, geometries=VARLEN_GEOMETRIES, progress=None) -> dic
                         t.eq(o, want_o[idx], f"{label}:order{trial}:{impl}:out")
                         t.eq(lse, want_l[idx], f"{label}:order{trial}:{impl}:lse")
                 # ... and with a sequence that has queries but no keys spliced in (its rows: +0 / -inf)
-                extra = corpus.packed([3], Hq, Hkv, seed=99 + ci)[0]
+                extra = corpus.packed([3], Hq, Hkv, seed=99 + ci, D=dim)[0]
                 q2 = torch.cat([q[:qs[1]], extra, q[qs[1]:]])
                 ql, kl = [q_lens[0], 3] + q_lens[1:], [k_lens[0], 0] + k_lens[1:]
                 tb = torch.cat([table[:1], torch.full_like(table[:1], -1), table[1:]])
@@ -448,16 +516,17 @@ def in_kernel(side: Side, *, geometries=VARLEN_GEOMETRIES, progress=None) -> dic
     return t.done(geometries=len(geometries), kernel_calls=calls)
 
 
-def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, progress=None) -> dict:
+def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, head_dim: int = D, progress=None) -> dict:
     """Record the engine's and the trainer's calls in CUDA graphs and replay them over OTHER lengths and block
     tables written in place into the same tensors: every replay == the vendored reference rows. (A call that read a
     length on the host while capturing would raise or bake the captured lengths in.)"""
     t = _Tally("CUDA-graph capture (attention)")
+    D = head_dim                                         # (shadows the module's upstream head dim)
     scale = D ** -0.5
     dev = torch.device("cuda")
     k_lens = [1, 127, 128, 129, 1000, 2049, 8193, 300]
     n = len(k_lens)
-    _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=31337)
+    _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=31337, D=D)
     kc, vc, table = corpus.paged(k, v, k_lens, recipe.PAGE_MULTIPLE, seed=5, garbage="hostile", stacked=True)
     replays = 0
 
@@ -491,7 +560,7 @@ def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, progress=None) -> dict:
 
     def _load(q_lens, kl, order):
         rows = int(sum(q_lens))
-        q = corpus.packed([rows], Hq, Hkv, seed=4000 + rows + sum(kl) % 1000)[0]
+        q = corpus.packed([rows], Hq, Hkv, seed=4000 + rows + sum(kl) % 1000, D=D)[0]
         q_buf[:rows].copy_(q)
         cu.copy_(_cu(list(q_lens) + [0] * (cu.numel() - 1 - len(q_lens)), dev))
         used.zero_()
@@ -503,9 +572,8 @@ def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, progress=None) -> dict:
         qa = 0
         for ql, L, b in zip(q_lens, kl, order):
             if ql:
-                o, _ = side.attention(q[qa:qa + ql][None], k[ks[b]:ks[b] + L][None], v[ks[b]:ks[b] + L][None],
-                                      scale=scale, impl="reference")
-                want.append(o[0])
+                want.append(dense_reference(side, q[qa:qa + ql], k[ks[b]:ks[b] + L], v[ks[b]:ks[b] + L], [ql], [L],
+                                            scale)[0])
             qa += ql
         return torch.cat(want)
 
@@ -527,7 +595,7 @@ def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, progress=None) -> dict:
     # --- the trainer's packed call
     lens_a, lens_b = [5, 129, 300, 1, 64, 513], [129, 1, 64, 300, 513, 5]
     T = sum(lens_a)
-    q, kk, vv, cu_t = corpus.packed(lens_a, Hq, Hkv, seed=777)
+    q, kk, vv, cu_t = corpus.packed(lens_a, Hq, Hkv, seed=777, D=D)
     box = {}
 
     def packed_call():
@@ -548,6 +616,39 @@ def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, progress=None) -> dict:
     return t.done(replays=replays)
 
 
+def accuracy(side: Side, *, geometries=((8, 2, 128), (12, 2, 128), (24, 4, 256), (12, 2, 256), (6, 1, 256), (8, 8, 256)),
+             lens=(1, 5, 63, 64, 65, 129, 300, 1000), tol_out: float = 0.02, tol_lse: float = 2e-3) -> dict:
+    """The literal reference against float64 softmax attention (tolerance, not bits): what makes the head-dim-256
+    reference an oracle. Reported per geometry: max |out - exact| relative to the row's largest |exact| and max
+    |lse - exact|; head dim 256 must be as accurate as head dim 128 on the same kind of input."""
+    t = _Tally("reference accuracy (attention)")
+    stats = {}
+    for gi, (Hq, Hkv, dim) in enumerate(geometries):
+        scale = dim ** -0.5
+        q, k, v, _ = corpus.packed(list(lens), Hq, Hkv, seed=6_000_007 * (gi + 1), D=dim)
+        o, lse = dense_reference(side, q, k, v, lens, lens, scale)
+        rep, at, worst_o, worst_l = Hq // Hkv, 0, 0.0, 0.0
+        for L in lens:
+            qd = q[at:at + L].double().permute(1, 0, 2)
+            kd = k[at:at + L].double().repeat_interleave(rep, dim=1).permute(1, 0, 2)
+            vd = v[at:at + L].double().repeat_interleave(rep, dim=1).permute(1, 0, 2)
+            sc = torch.matmul(qd, kd.transpose(-1, -2)) * scale
+            sc = sc.masked_fill(torch.triu(torch.ones(L, L, dtype=torch.bool, device=q.device), 1), float("-inf"))
+            exact = torch.matmul(torch.softmax(sc, dim=-1), vd).permute(1, 0, 2)
+            exact_l = torch.logsumexp(sc, dim=-1).t()
+            err = (o[at:at + L].double() - exact).abs().amax(dim=-1) / exact.abs().amax(dim=-1).clamp_min(1e-3)
+            worst_o = max(worst_o, float(err.max()))
+            worst_l = max(worst_l, float((lse[at:at + L].double() - exact_l).abs().max()))
+            at += L
+        stats[f"h{Hq}x{Hkv}d{dim}"] = (round(worst_o, 5), round(worst_l, 6))
+        t.checks += 2
+        if not worst_o <= tol_out:
+            t.bad.append(f"h{Hq}x{Hkv}d{dim}:out_rel_err={worst_o}")
+        if not worst_l <= tol_lse:
+            t.bad.append(f"h{Hq}x{Hkv}d{dim}:lse_err={worst_l}")
+    return t.done(max_rel_out_and_abs_lse_error=stats)
+
+
 # ----------------------------------------------------------------------------- IsoExec scenarios
 
 
@@ -559,8 +660,8 @@ def scenarios(side: Side, *, only=None) -> dict:
         if not rec["decode_equals_packed_rows"]:
             t.bad.append(f"{sid}:decode_step_vs_packed_rows")
         t.checks += 1
-        if not rec["decode_in_kernel_equals_packed_rows"]:
-            t.bad.append(f"{sid}:decode_step_in_kernel_vs_packed_rows")
+        if not rec.get("decode_rectangles_equal_packed_rows", True):
+            t.bad.append(f"{sid}:decode_step_on_rectangles_vs_packed_rows")
     bundle = corpus.twin_bundle()
     compared = 0
     if bundle is not None:
@@ -578,5 +679,5 @@ def scenarios(side: Side, *, only=None) -> dict:
     return t.done(records=len(got), twin_bundle_hashes_compared=compared, twin_bundle_present=bundle is not None)
 
 
-__all__ = ["Failures", "capture", "dense_reference", "in_kernel", "invariance", "oracle", "paged_call", "scenarios",
+__all__ = ["Failures", "accuracy", "capture", "dense_reference", "in_kernel", "invariance", "oracle", "paged_call", "scenarios",
            "varlen_packed", "varlen_paged"]

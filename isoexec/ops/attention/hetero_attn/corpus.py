@@ -61,8 +61,9 @@ def inputs(rec: dict, device="cuda"):
 # ----------------------------------------------------------------------------- packed / paged staging
 
 
-def packed(lens, Hq: int, Hkv: int, seed: int, device="cuda", kind: str = "normal"):
-    """Packed q [T, Hq, D], k/v [T, Hkv, D] and int32 ``cu_seqlens`` for sequences of ``lens`` (portable bytes)."""
+def packed(lens, Hq: int, Hkv: int, seed: int, device="cuda", kind: str = "normal", D: int = D):
+    """Packed q [T, Hq, D], k/v [T, Hkv, D] and int32 ``cu_seqlens`` for sequences of ``lens`` (portable bytes;
+    ``kind`` is the vendored generator's: normal, uniform, wide, outlier, zeros_neg)."""
     c = vendored()
     T = int(sum(lens))
     q = c.to_torch_bf16(c.bf16_bits((T, Hq, D), seed, kind), device)
@@ -85,7 +86,7 @@ def paged(k: torch.Tensor, v: torch.Tensor, lens, page: int, seed: int, spare: i
     ``[num_blocks, 2, page, Hk, D]`` allocation (the engine's layout), returned as strided views.
     Returns ``(k_cache, v_cache [num_blocks, page, Hk, D], block_table [B, max_blocks] int32)``.
     """
-    Hk = k.shape[1]
+    Hk, D = k.shape[1], k.shape[2]
     nblk = [-(-int(L) // page) for L in lens]
     total = sum(nblk) + spare
     g = torch.Generator().manual_seed(seed)
@@ -120,6 +121,18 @@ def paged(k: torch.Tensor, v: torch.Tensor, lens, page: int, seed: int, spare: i
     return kc, vc, table.to(k.device)
 
 
+def ramp_keys(k: torch.Tensor, lens, tile: int) -> torch.Tensor:
+    """Extreme logits (upstream's ``ramp`` kind, per sequence): the K rows of key tile ``t`` scaled by
+    ``1 + 1.5 t``, so the running max moves at tile boundaries and early tiles' probabilities underflow."""
+    out, at = [], 0
+    for L in lens:
+        L = int(L)
+        t = (torch.arange(L, device=k.device) // tile).float()
+        out.append((k[at:at + L].float() * (1 + 1.5 * t)[:, None, None]).to(torch.bfloat16))
+        at += L
+    return torch.cat(out) if out else k.clone()
+
+
 def signed_zero_values(v: torch.Tensor, lens) -> torch.Tensor:
     """A copy of packed ``v`` in which, per sequence, whole feature columns are exact zeros: features 0..7 are +0
     and 8..15 are -0 for every key, and feature 16 is -0 for every key but the first. The sums over such a
@@ -139,10 +152,13 @@ def signed_zero_values(v: torch.Tensor, lens) -> torch.Tensor:
 
 # ----------------------------------------------------------------------------- IsoExec scenarios
 
-#: lengths around every boundary the recipe has: one key, the 128-key tile, the 8192-key segment (1 and 2 of them)
+#: lengths around every boundary the recipe has: one key, the key tile (128, and 64 at head dim 256), the 8192-key
+#: segment (1 and 2 of them)
 BOUNDARY_LENS = (1, 2, 5, 127, 128, 129, 1000, 4097, 8191, 8192, 8193, 16383, 16384, 16385)
 SHORT_LENS = (1, 3, 127, 129, 300, 2000, 8200)
-#: (id, Hq, Hkv, lens, softmax scale)
+SHORT_LENS_64 = (1, 3, 63, 64, 65, 127, 129, 300, 2000, 8200)
+#: (id, Hq, Hkv, lens, softmax scale[, head dim = 128]). New scenarios are appended: a scenario's inputs are seeded
+#: by its index, so the hashes of the earlier ones are comparable across bundle rewrites.
 SCENARIOS = (
     ("h8x2_boundaries", 8, 2, BOUNDARY_LENS, D ** -0.5),
     ("h4x4", 4, 4, SHORT_LENS, D ** -0.5),
@@ -150,16 +166,26 @@ SCENARIOS = (
     ("h16x2", 16, 2, SHORT_LENS, D ** -0.5),
     ("h16x1", 16, 1, SHORT_LENS, D ** -0.5),
     ("h8x2_scale_0p05", 8, 2, SHORT_LENS, 0.05),
+    # recipe v2: ratios that are not powers of two, and head dim 256 (the 27B model and its TP2 / TP4 ranks)
+    ("h12x2_ratio6", 12, 2, SHORT_LENS, D ** -0.5),
+    ("h6x2_ratio3", 6, 2, SHORT_LENS, D ** -0.5),
+    ("d256_h24x4_27b", 24, 4, SHORT_LENS_64, 256 ** -0.5, 256),
+    ("d256_h12x2_27b_tp2", 12, 2, SHORT_LENS_64, 256 ** -0.5, 256),
+    ("d256_h6x1_27b_tp4", 6, 1, BOUNDARY_LENS + (63, 64, 65), 256 ** -0.5, 256),
+    ("d256_h8x8", 8, 8, SHORT_LENS_64, 256 ** -0.5, 256),
+    ("d256_h8x2", 8, 2, SHORT_LENS_64, 256 ** -0.5, 256),
+    ("d256_h8x1_scale_0p05", 8, 1, SHORT_LENS_64, 0.05, 256),
 )
 #: decode steps hashed per scenario: for each sequence, the query at these positions (clipped to the sequence)
 DECODE_POSITIONS = (0, 126, 127, 128, 8190, 8191, 8192, 16383, 16384)
+DECODE_POSITIONS_64 = (0, 62, 63, 64, 126, 127, 128, 8190, 8191, 8192, 16383, 16384)
 
 
-def decode_batch(lens):
+def decode_batch(lens, positions=DECODE_POSITIONS):
     """``(sequence, position)`` pairs of a mixed decode step: one query per pair, over ``position + 1`` keys."""
     pairs = []
     for b, L in enumerate(lens):
-        for p in sorted({min(p, L - 1) for p in DECODE_POSITIONS} | {L - 1}):
+        for p in sorted({min(p, L - 1) for p in positions} | {L - 1}):
             pairs.append((b, p))
     return pairs
 
@@ -169,36 +195,41 @@ def run_scenarios(side, only=None) -> dict:
     from isoexec.ops.attention.hetero_attn import cores
 
     out = {}
-    for i, (sid, Hq, Hkv, lens, scale) in enumerate(SCENARIOS):
+    for i, (sid, Hq, Hkv, lens, scale, *rest) in enumerate(SCENARIOS):
         if only and only not in sid:
             continue
-        q, k, v, cu = packed(lens, Hq, Hkv, seed=9_000_011 * (i + 1))
+        dim = rest[0] if rest else D
+        q, k, v, cu = packed(lens, Hq, Hkv, seed=9_000_011 * (i + 1), D=dim)
         o, lse = cores.packed_fwd(side, q, k, v, cu, scale)
-        rec = {"Hq": Hq, "Hkv": Hkv, "lens": list(lens), "softmax_scale": scale,
+        rec = {"Hq": Hq, "Hkv": Hkv, "head_dim": dim, "lens": list(lens), "softmax_scale": scale,
                "scale_log2_bits": f"{recipe.scale_log2_bits(scale):08x}",
                "packed_out": sha(o), "packed_lse": sha(lse)}
         # a mixed decode step over a paged cache: every (sequence, position) pair is its own engine sequence
-        pairs = decode_batch(lens)
+        pairs = decode_batch(lens, DECODE_POSITIONS if dim == D else DECODE_POSITIONS_64)
         starts = np.concatenate([[0], np.cumsum(lens)])
-        kc, vc, table = paged(k, v, lens, page=16, seed=77 + i)
         rows = torch.tensor([int(starts[b]) + p for b, p in pairs], device=q.device)
         dq = q.index_select(0, rows)
-        dout = torch.empty_like(dq)
-        cores.paged_fwd(side, dq, kc, vc, torch.arange(len(pairs) + 1, dtype=torch.int32, device=q.device),
-                        torch.tensor([p + 1 for _, p in pairs], dtype=torch.int32, device=q.device),
-                        table.index_select(0, torch.tensor([b for b, _ in pairs], device=q.device)), scale, out=dout)
-        rec["decode_pairs"] = len(pairs)
-        rec["decode_out"] = sha(dout)
-        rec["decode_equals_packed_rows"] = bool(torch.equal(dout.view(torch.int16), o.index_select(0, rows).view(torch.int16)))
-        # the same step over whole-tile pages, which the kernels read in place (the engine's configuration)
+        cu_q = torch.arange(len(pairs) + 1, dtype=torch.int32, device=q.device)
+        used = torch.tensor([p + 1 for _, p in pairs], dtype=torch.int32, device=q.device)
+        seq_of = torch.tensor([b for b, _ in pairs], device=q.device)
+        want = o.index_select(0, rows).view(torch.int16)
+        # ... over whole-tile pages, which the kernels read in place (the engine's configuration)
         kc, vc, table = paged(k, v, lens, page=recipe.PAGE_MULTIPLE, seed=78 + i, garbage="hostile", stacked=True)
         din = torch.empty_like(dq)
-        cores.paged_fwd(side, dq, kc, vc, torch.arange(len(pairs) + 1, dtype=torch.int32, device=q.device),
-                        torch.tensor([p + 1 for _, p in pairs], dtype=torch.int32, device=q.device),
-                        table.index_select(0, torch.tensor([b for b, _ in pairs], device=q.device)), scale, out=din)
-        rec["decode_in_kernel_equals_packed_rows"] = bool(torch.equal(din.view(torch.int16), dout.view(torch.int16)))
+        cores.paged_fwd(side, dq, kc, vc, cu_q, used, table.index_select(0, seq_of), scale, out=din)
+        rec["decode_pairs"] = len(pairs)
+        rec["decode_out"] = sha(din)
+        rec["decode_equals_packed_rows"] = bool(torch.equal(din.view(torch.int16), want))
+        del kc, vc
+        if recipe.rectangle_refuse_reason(dim, Hq, Hkv) is None:
+            # ... and over 16-token pages: the rectangle path (vendored dense kernels), same bits
+            kc, vc, table = paged(k, v, lens, page=16, seed=77 + i)
+            dout = torch.empty_like(dq)
+            cores.paged_fwd(side, dq, kc, vc, cu_q, used, table.index_select(0, seq_of), scale, out=dout)
+            rec["decode_rectangles_equal_packed_rows"] = bool(torch.equal(dout.view(torch.int16), want))
+            del kc, vc
         out[sid] = rec
-        del q, k, v, o, lse, kc, vc
+        del q, k, v, o, lse
         torch.cuda.empty_cache()
     return out
 

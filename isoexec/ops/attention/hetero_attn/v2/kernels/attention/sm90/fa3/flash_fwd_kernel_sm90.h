@@ -19,6 +19,7 @@
 #include "cutlass/pipeline/pipeline.hpp"
 
 #include "utils.h"
+#include "tile_scheduler.hpp"
 
 namespace flash {
 
@@ -204,8 +205,8 @@ public:
                     scheduler.prefetch_next_work(params.scheduler, work_tile_info);
                 };
                 // Varlen: the work tile carries its sequence's lengths (read by the scheduler on the device).
-                hetero_attn::SeqInfo seq{};
-                if constexpr (CollectiveMainloop::Varlen) { seq = work_tile_info.seq; }
+                flash::VarlenWork seq{};
+                if constexpr (CollectiveMainloop::Varlen) { seq = work_tile_info.work(); }
                 mainloop.load(params.mainloop, pipeline_k, pipeline_v, smem_pipe_write,
                               shared_storage, scheduler_prefetch, block_coord, work_idx, seq);
             }
@@ -227,29 +228,34 @@ public:
                  // get_next_work will be called before the epilogue
                  ) {
                 auto block_coord = work_tile_info.get_block_coord(params.scheduler);
-                hetero_attn::SeqInfo seq{};
-                if constexpr (CollectiveMainloop::Varlen) { seq = work_tile_info.seq; }
+                flash::VarlenWork seq{};
+                if constexpr (CollectiveMainloop::Varlen) { seq = work_tile_info.work(); }
                 HETERO_TRACE_BEGIN(int(threadIdx.x) - MmaThreadOffset, work_idx, get<0>(block_coord), get<1>(block_coord), get<2>(block_coord));
                 Softmax softmax(params.mainloop.scale_log2);
                 // Attention output (GEMM-II) accumulator.
                 Tensor tOrO = partition_fragment_C(tiled_mma_pv, select<0, 1>(TileShape_MNK_PV{}));
-                bool tile_valid = mainloop.mma(
+                // > 0: rows computed; 0: no row of the tile has a key (zero store); < 0: nothing to do (split path:
+                // the tile has no such segment)
+                int const tile_valid = mainloop.mma(
                     params.mainloop, pipeline_k, pipeline_v, smem_pipe_read,
                     tOrO, softmax, threadIdx.x - MmaThreadOffset, work_idx, block_coord, shared_storage, seq);
                 // Do this here before the epilogue so that the next tile is ready to go.
                 work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info);
-                if (tile_valid) {
+                if (tile_valid > 0 && mainloop.is_split(params.mainloop)) {
+                    // split path: park the leaf; the combine pass folds, finalizes and stores (hetero_sm90_split.cuh)
+                    mainloop.store_leaf(params.mainloop, tOrO, softmax, threadIdx.x - MmaThreadOffset, block_coord, seq, shared_storage);
+                } else if (tile_valid > 0) {
                     // RECIPE §2.4 finalization, then BF16 O via explicit cvt.rn.bf16x2.f32.
                     float inv[2], lse[2];
                     softmax.finalize(inv, lse);
                     Tensor tOrO_out = make_tensor_like<typename CollectiveEpilogue::Element>(tOrO);
                     // Same register layout on both sides => out word k = bf16x2(O reg 2k, O reg 2k+1).
                     static_assert(cute::is_same_v<decltype(tOrO_out.layout()), decltype(tOrO.layout())>);
-                    auto& out_u32 = *reinterpret_cast<uint32_t(*)[32]>(raw_pointer_cast(tOrO_out.data()));
-                    Softmax::template pack_out<16>(CollectiveMainloop::frag_f32(tOrO), inv, out_u32);
+                    auto& out_u32 = *reinterpret_cast<uint32_t(*)[2 * CollectiveMainloop::kND]>(raw_pointer_cast(tOrO_out.data()));
+                    Softmax::template pack_out<CollectiveMainloop::kND>(CollectiveMainloop::frag_f32(tOrO), inv, out_u32);
                     epilogue.store(params.epilogue, tOrO_out, lse, shared_storage, tiled_mma_pv,
                                    threadIdx.x - MmaThreadOffset, block_coord, seq);
-                } else {
+                } else if (tile_valid == 0) {
                     // Write 0 to gO and -inf to gLSE.
                     epilogue.store_zero(params.epilogue, threadIdx.x - MmaThreadOffset, block_coord, seq);
                 }

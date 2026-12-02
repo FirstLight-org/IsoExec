@@ -21,9 +21,10 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/mm/mm_sm90_100/tests/test_invariance_gpu.py",
         "isoexec/ops/mm/mm_sm100_90/tests/test_h100_twin_gpu.py",
     ),
-    "attention.gqa_hetero_attn_segtree_v1": (
+    "attention.gqa_hetero_attn_segtree_v2": (
         "isoexec/ops/attention/gqa_sm90_100/tests/test_b200_oracle_gpu.py",
         "isoexec/ops/attention/gqa_sm90_100/tests/test_seam_gpu.py",
+        "isoexec/ops/attention/gqa_sm90_100/tests/test_varlen_gpu.py",
         "isoexec/ops/attention/gqa_sm100_90/tests/test_h100_twin_gpu.py",
     ),
     # Portable single-source operators of the class (ops/_hetero_source.py): each battery is one code path run

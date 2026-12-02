@@ -1,4 +1,4 @@
-"""What this package owns: the Blackwell kernels of ``hetero_attn_segtree_v1``. The declarations are the recipe
+"""What this package owns: the Blackwell kernels of ``hetero_attn_segtree_v2``. The declarations are the recipe
 module's (one tuple for both sides: impl ids and version are arch-neutral)."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ TRAINER_IMPL = recipe.TRAINER_IMPL
 PAGED_IMPL = recipe.PAGED_IMPL
 RECIPE_VERSION = recipe.VERSION
 TWIN_CLASS = recipe.TWIN_CLASS
-HEAD_DIMS = (recipe.HEAD_DIM,)
+HEAD_DIMS = recipe.HEAD_DIMS
 SEG_KEYS = recipe.SEG_KEYS
 
 #: The same tuple object on both sides.

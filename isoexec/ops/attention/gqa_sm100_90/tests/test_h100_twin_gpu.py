@@ -70,13 +70,48 @@ def test_cores_are_captured_in_cuda_graphs_and_replayed_over_other_lengths():
     assert out["replays"] >= 15
 
 
+def test_the_reference_is_accurate_at_both_head_dims():
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.accuracy(_side())
+    print(f"\n[gqa_sm100_90] ACCURACY vs float64: {out}")
+
+
+@pytest.mark.parametrize("name", ["RATIOS", "D256", "27B"])
+def test_kernels_equal_the_reference_bitwise_v2(name):
+    """Recipe v2: ratios 3 and 6 at head dim 128; head dim 256 (key tile 64); the 27B geometries."""
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.in_kernel(_side(), geometries=getattr(battery, f"VARLEN_GEOMETRIES_{name}"), progress=print)
+    print(f"\n[gqa_sm100_90] IN-KERNEL {name}: {out}")
+    assert out["checks"] > 1500
+
+
+@pytest.mark.parametrize("name", ["27B", "V2"])
+def test_invariance_matrix_v2(name):
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.invariance(_side(), geometries=getattr(battery, f"INVARIANCE_GEOMETRIES_{name}"), progress=print)
+    print(f"\n[gqa_sm100_90] INVARIANCE {name}: {out}")
+    assert out["checks"] > (150 if name == "27B" else 250)
+
+
+@pytest.mark.parametrize("hq,hk", [(12, 2), (6, 1)])
+def test_capture_at_the_27b_rank_geometries(hq, hk):
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.capture(_side(), Hq=hq, Hkv=hk, head_dim=256)
+    print(f"\n[gqa_sm100_90] CAPTURE {hq}x{hk} d256: {out}")
+    assert out["replays"] >= 15
+
+
 def test_scenarios_equal_the_hopper_written_bundle():
     from isoexec.ops.attention.hetero_attn import battery, corpus
 
     assert corpus.twin_bundle() is not None, "oracle/h100_attn_isoexec.json is missing: nothing to be a twin of"
     out = battery.scenarios(_side())
     print(f"\n[gqa_sm100_90] SCENARIOS vs H100: {out}")
-    assert out["twin_bundle_hashes_compared"] >= 40
+    assert out["twin_bundle_hashes_compared"] >= 100
 
 
 def test_the_seam_resolves_and_backward_runs(monkeypatch):

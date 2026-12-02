@@ -1,4 +1,4 @@
-"""Hopper side of the heterogeneous op class's GQA attention (recipe ``hetero_attn_segtree_v1``; twin:
+"""Hopper side of the heterogeneous op class's GQA attention (recipe ``hetero_attn_segtree_v2``; twin:
 ``gqa_sm100_90``).
 
 Causal GQA attention at head dim 128 over the vendored kernels of ``ops/attention/hetero_attn``: the trainer's

@@ -1,14 +1,21 @@
 """The GQA attention recipe of the heterogeneous op class: the ONE module ``gqa_sm90_100`` (Hopper) and
 ``gqa_sm100_90`` (Blackwell) both bind. Import-light: no torch, no kernels.
 
-Numerical program -- upstream ``hetero_attn_segtree_v1`` (``hetero_attn/kernels/RECIPE.md`` §2, §2.6):
-forward causal GQA attention at head dim 128, bf16 in and out. Per row: its valid keys are a prefix
-``[0, border)``; they are cut into segments of ``SEG_KEYS`` keys anchored at key 0; a segment is one online
-softmax over the global 128-key tiles in ascending order from a fresh state (FP32, exp variant
-``mufu``); the segments' ``(M, L, O)`` are merged by the canonical adjacent-pair tree (lower index left) and the
-root is finalized once (``out`` rounded to bf16, ``lse`` natural-log FP32). A row's bits are a function of its
-query row, its keys/values ``[0, border)``, the scale and SEG: never of the batch, the query count of the call,
-the key count of the call, the head packing or which kernel served it.
+Numerical program -- ``hetero_attn_segtree_v2`` (``hetero_attn/v2/kernels/RECIPE.md`` §2, §2.6, §2.8): forward
+causal GQA attention at head dim 128 or 256, bf16 in and out. Per row: its valid keys are a prefix
+``[0, border)``; they are cut into segments of SEG keys anchored at key 0; a segment is one online softmax over
+the global key tiles (``KEY_TILES``: 128 keys at head dim 128, 64 keys at head dim 256) in ascending order from a
+fresh state (FP32, exp variant ``mufu``); the segments' ``(M, L, O)`` are merged by the canonical adjacent-pair
+tree (lower index left) and the root is finalized once (``out`` rounded to bf16, ``lse`` natural-log FP32). A
+row's bits are a function of its query row, its keys/values ``[0, border)``, the scale and SEG: never of the
+batch, the query count of the call, the key count of the call, the head packing (any ``Hq / Hkv``) or which
+kernel served it.
+
+v2 is upstream's ``hetero_attn_segtree_v1`` at head dim 128, bit for bit (the committed B200 bundle validates
+it), extended by IsoExec to head dim 256. The tile width there is a numerical decision both devices must
+share: **64 keys** (RECIPE §2.8: Hopper's shared memory rules out 128 and 96; FA3's 80 is not a width the
+Blackwell 2-CTA instruction accepts and would force 640-key pages and segments; 64 divides 128, so one page
+multiple and one SEG granularity serve both head dims).
 
 What IsoExec binds that upstream does not define (decisions; the digest covers the constants):
 
@@ -22,12 +29,14 @@ What IsoExec binds that upstream does not define (decisions; the digest covers t
     holds (finite); their scores are replaced by -inf and their P is +0 (§2.1, §2.2), so they are never
     observed -- tests compare against the literal reference, which writes them as +0.
   * A paged cache is read in place when a page holds whole key tiles (``PAGE_MULTIPLE``); any other page goes
-    through the original mapping onto dense rectangles (``hetero_attn/plan.py``, the vendored kernels).
+    through the original mapping onto dense rectangles (``hetero_attn/plan.py``, the vendored v1 kernels:
+    head dim 128 and power-of-two ``Hq / Hkv`` only).
   * ``SEG_KEYS`` is upstream's deployment constant (policy 2: 8192 at head dim 128). IsoExec's schedule
     policy (target batch, longest context) does not apply to this class.
-  * Geometry both devices can run: head dim 128 only (the 27B model's 256 has no kernel on either device);
-    ``Hq / Hkv`` in ``GROUP_RATIOS`` (the Blackwell prefill kernel's set; the Hopper kernels accept more, and
-    refuse here so that a ratio only one side can run is not silently Hopper-only).
+  * Geometry both devices can run: head dims ``HEAD_DIMS``; ``Hq / Hkv`` in ``GROUP_RATIOS`` (packing is
+    ownership: the decode kernel and Hopper's unpacked prefill take any ratio, Blackwell's prefill serves a
+    ratio that is not a power of two as several launches over the same KV head; the set is the ratios the
+    batteries cover).
   * The softmax scale is a host value: ``scale_log2 = fp32(fp32(scale) * fp32(log2 e))`` (``scale_log2_bits``).
   * Backward is not part of the recipe: each side runs its arch family's GQA backward on the saved
     ``(q, k, v, out, lse)``.
@@ -43,30 +52,40 @@ from pathlib import Path
 
 from isoexec.core.registry import ImplSpec
 
-RECIPE_ID = "hetero_attn_segtree_v1"
+RECIPE_ID = "hetero_attn_segtree_v2"
 #: Arch-neutral ids: the Hopper engine and the Blackwell trainer record the SAME strings.
-IMPL_ID = "hetero_attn_segtree_v1"
-TRAINER_IMPL = "hetero_attn_segtree_v1_varlen"
-PAGED_IMPL = "hetero_attn_segtree_v1_paged"
-VERSION = 1
-TWIN_CLASS = "attention.gqa_hetero_attn_segtree_v1"
+IMPL_ID = "hetero_attn_segtree_v2"
+TRAINER_IMPL = "hetero_attn_segtree_v2_varlen"
+PAGED_IMPL = "hetero_attn_segtree_v2_paged"
+#: 2: head dim 256 (key tile 64) and every ``Hq / Hkv`` of ``GROUP_RATIOS``; head dim 128 is v1 bit for bit.
+VERSION = 2
+TWIN_CLASS = "attention.gqa_hetero_attn_segtree_v2"
+#: The upstream recipe v2 equals at head dim 128 (its B200 hash bundle is this recipe's cross-device oracle).
+UPSTREAM_RECIPE_ID = "hetero_attn_segtree_v1"
 
+#: Head dims the recipe defines. Q, K and V share the head dim.
+HEAD_DIMS = (128, 256)
+#: The numerical KV tile per head dim, in keys (every tile boundary is a max / rescale point). 64 at head dim
+#: 256 is the decision of RECIPE §2.8.
+KEY_TILES = {128: 128, 256: 64}
+#: Upstream's head dim and tile (the vendored v1 kernels, the rectangle path, the B200 bundle).
 HEAD_DIM = 128
-#: The numerical KV tile (every tile boundary is a max / rescale point).
-KEY_TILE = 128
+KEY_TILE = KEY_TILES[HEAD_DIM]
 #: Segment span in keys (upstream ``attention/segments.py`` policy 2). A CPU test reads it back from the vendored file.
 SEG_KEYS = 8192
 SEG_POLICY = 2
 #: Production exp variant A (``mufu``); the extension argument is 0.
 VARIANT = "mufu"
 VARIANT_ARG = 0
-#: ``Hq / Hkv`` both devices' kernels serve at every call shape.
-GROUP_RATIOS = (1, 2, 4, 8, 16)
+#: ``Hq / Hkv`` the class serves (ownership; 6 is the 27B model's: 24 / 4, and 12 / 2 or 6 / 1 on a TP rank).
+GROUP_RATIOS = (1, 2, 3, 4, 6, 8, 16)
+#: The ratios the vendored v1 kernels pack (the rectangle path's).
+V1_GROUP_RATIOS = (1, 2, 4, 8, 16)
 
 NUMERICS_FLAGS = ("--fmad=false", "--ftz=false", "-prec-div=true", "-prec-sqrt=true")
 
 #: A paged KV cache is read in place (TMA boxes straight from the pages) when its page is a multiple of this:
-#: a key tile then never crosses a page. Ownership (which memory a tile is read from), not part of the program.
+#: a key tile (of either head dim) then never crosses a page. Ownership, not part of the program.
 PAGE_MULTIPLE = 128
 
 TREE = Path(__file__).resolve().parent / "hetero_attn"
@@ -95,19 +114,36 @@ def scale_log2_bits(softmax_scale: float) -> int:
     return struct.unpack("<I", struct.pack("<f", _f32(float(softmax_scale)) * _LOG2E_F32))[0]
 
 
+def key_tile(head_dim: int) -> int:
+    """The numerical key tile at ``head_dim`` (keys)."""
+    try:
+        return KEY_TILES[head_dim]
+    except KeyError:
+        raise RecipeError(f"hetero GQA: no key tile at head dim {head_dim} (recipe head dims: {HEAD_DIMS})") from None
+
+
 def refuse_reason(head_dim: int, num_q_heads: int, num_kv_heads: int, head_dim_v: int | None = None) -> str | None:
     """Why the class has no kernel for this attention geometry (on at least one device); None if it has."""
     dv = head_dim if head_dim_v is None else head_dim_v
-    if head_dim != HEAD_DIM or dv != HEAD_DIM:
-        return (f"head dim {head_dim} (V {dv}): {RECIPE_ID} is defined and hashed at head dim {HEAD_DIM} only, on "
-                f"both devices. A {head_dim}-wide kernel is a recipe extension (key tile, shared-memory budget, a new "
-                f"reference and new hash bundles from both devices), not a binding")
+    if head_dim not in KEY_TILES or dv != head_dim:
+        return (f"head dim {head_dim} (V {dv}): {RECIPE_ID} is defined at head dims {HEAD_DIMS} (Q, K and V "
+                f"alike), on both devices. Another width is a recipe extension (key tile, shared-memory budget, "
+                f"a new reference and new hash bundles from both devices), not a binding")
     if num_kv_heads <= 0 or num_q_heads % num_kv_heads:
         return f"{num_q_heads} query heads are not a multiple of {num_kv_heads} kv heads"
     ratio = num_q_heads // num_kv_heads
     if ratio not in GROUP_RATIOS:
-        return (f"Hq / Hkv = {ratio}: the Blackwell prefill kernel is built for {GROUP_RATIOS} only, so the class "
-                f"refuses the ratio on both devices")
+        return (f"Hq / Hkv = {ratio}: the class's batteries cover {GROUP_RATIOS} on both devices, so it refuses "
+                f"another ratio rather than run one that only one side has shown")
+    return None
+
+
+def rectangle_refuse_reason(head_dim: int, num_q_heads: int, num_kv_heads: int) -> str | None:
+    """Why the rectangle path (the vendored v1 kernels) cannot run a geometry the recipe serves; None if it can."""
+    if head_dim != HEAD_DIM:
+        return f"head dim {head_dim}: the vendored dense kernels are head dim {HEAD_DIM} only"
+    if num_kv_heads <= 0 or num_q_heads % num_kv_heads or num_q_heads // num_kv_heads not in V1_GROUP_RATIOS:
+        return f"Hq / Hkv = {num_q_heads}/{num_kv_heads}: the vendored dense kernels pack {V1_GROUP_RATIOS} only"
     return None
 
 
@@ -127,8 +163,9 @@ def constants() -> dict:
         "recipe": RECIPE_ID,
         "impl": IMPL_ID,
         "version": VERSION,
-        "head_dim": HEAD_DIM,
-        "key_tile": KEY_TILE,
+        "upstream_recipe": UPSTREAM_RECIPE_ID,
+        "head_dims": list(HEAD_DIMS),
+        "key_tiles": {str(d): t for d, t in sorted(KEY_TILES.items())},
         "seg_keys": SEG_KEYS,
         "seg_policy": SEG_POLICY,
         "variant": VARIANT,
@@ -159,7 +196,8 @@ def digest() -> str:
 
 def record() -> dict:
     """What a peer must match to claim the same GQA core (symmetric: names no side)."""
-    return {"impl_id": IMPL_ID, "recipe": RECIPE_ID, "version": VERSION, "seg_keys": SEG_KEYS, "head_dim": HEAD_DIM,
+    return {"impl_id": IMPL_ID, "recipe": RECIPE_ID, "version": VERSION, "seg_keys": SEG_KEYS,
+            "head_dims": list(HEAD_DIMS), "key_tiles": {str(d): t for d, t in sorted(KEY_TILES.items())},
             "variant": VARIANT, "recipe_digest": digest()}
 
 
@@ -176,9 +214,11 @@ IMPLS: tuple[ImplSpec, ...] = (
 __all__ = [
     "GROUP_RATIOS",
     "HEAD_DIM",
+    "HEAD_DIMS",
     "IMPLS",
     "IMPL_ID",
     "KEY_TILE",
+    "KEY_TILES",
     "NUMERICS_FLAGS",
     "PAGED_IMPL",
     "PAGE_MULTIPLE",
@@ -187,12 +227,16 @@ __all__ = [
     "SEG_KEYS",
     "TRAINER_IMPL",
     "TWIN_CLASS",
+    "UPSTREAM_RECIPE_ID",
+    "V1_GROUP_RATIOS",
     "VARIANT",
     "VARIANT_ARG",
     "VERSION",
     "check_geometry",
     "constants",
     "digest",
+    "key_tile",
+    "rectangle_refuse_reason",
     "record",
     "refuse_reason",
     "scale_log2_bits",

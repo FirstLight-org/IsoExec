@@ -101,9 +101,18 @@ def test_attention_recipe_reads_the_vendored_policy():
     for border in (0, 1, 8191, 8192, 8193, 16384, 16385):
         assert segments.segment_count(border, attn_recipe.SEG_KEYS) == attn_recipe.segment_count(border)
     assert attn_recipe.refuse_reason(128, 8, 2) is None
-    assert "head dim 256" in attn_recipe.refuse_reason(256, 24, 4)       # the 27B model's full attention
-    assert "Hq / Hkv = 6" in attn_recipe.refuse_reason(128, 24, 4)
+    # recipe v2 (IsoExec's extension of the vendored v1): the 27B model's full attention -- 24 x 4 heads of 256,
+    # 12 x 2 and 6 x 1 on its TP ranks -- is served; these two lines used to assert that it refuses.
+    assert attn_recipe.refuse_reason(256, 24, 4) is None and attn_recipe.refuse_reason(128, 24, 4) is None
+    assert attn_recipe.refuse_reason(256, 12, 2) is None and attn_recipe.refuse_reason(256, 6, 1) is None
+    assert attn_recipe.KEY_TILES == {128: segments.KEY_TILE, 256: 64} and attn_recipe.PAGE_MULTIPLE % 128 == 0
+    assert "head dim 64" in attn_recipe.refuse_reason(64, 8, 2)
+    assert "Hq / Hkv = 5" in attn_recipe.refuse_reason(128, 10, 2)
     assert attn_recipe.refuse_reason(128, 8, 3) is not None
+    # the vendored dense kernels (the rectangle path) stay what upstream published: head dim 128, packed ratios
+    assert attn_recipe.rectangle_refuse_reason(128, 8, 2) is None
+    assert "head dim 256" in attn_recipe.rectangle_refuse_reason(256, 24, 4)
+    assert "24/4" in attn_recipe.rectangle_refuse_reason(128, 24, 4)
 
 
 def test_scale_log2_bits_is_the_ieee_single_product():

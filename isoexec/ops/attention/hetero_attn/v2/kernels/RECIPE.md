@@ -59,7 +59,7 @@ Changing the policy is a recipe bump (new policy id + digest).
 B200 A costs ~11 % per KV tile vs B. Variant B stays implemented and tested but is not the default.
 
 Forward only. `Q [B, Sq, Hq, 128]`, `K, V [B, Sk, Hkv, 128]` BF16, `Hq % Hkv == 0`, head dim **128**
-(256 later). Output `O [B, Sq, Hq, 128]` BF16 and `lse [B, Hq, Sq]` FP32. `scale_log2` is computed
+(256: §2.8, IsoExec's `hetero_attn_segtree_v2`; variable-length and paged calls: §2.7). Output `O [B, Sq, Hq, 128]` BF16 and `lse [B, Hq, Sq]` FP32. `scale_log2` is computed
 **on the host**: `s32 = fp32(softmax_scale)` (one RN rounding from double; default `fp32(1/sqrt(128))`), then
 `scale_log2 = fp32(s32 * fp32(log2 e) = 0x3FB8AA3B)` with one RN rounding, passed as a float bit pattern
 (`kernels/attention/api.py::scale_log2_bits`).
@@ -69,7 +69,7 @@ Logical row `(b, h, i)`, key `j`. Causal is bottom-right aligned (FlashAttention
 valid iff `j < Sk` and (not causal or `j <= i + Sk - Sq`). Invalid scores are replaced by `-inf`
 **before** the max (replacement, not `+ -inf`). Value rows `j >= Sk` read as `+0` (TMA OOB zero fill), never
 as cache garbage; key rows `j >= Sk` may hold any finite value or zero (their scores are replaced).
-NaN/Inf inputs are out of scope for v1.
+NaN/Inf inputs are out of scope for v1. (A variable-length call reads finite garbage there: §2.7.)
 
 ### 2.2 KV tiles
 Tile `t` covers keys `[128 t, 128 t + 128)` — **the tile width 128 is numerical** (every tile boundary
@@ -169,6 +169,76 @@ B ≥ 64 is as fast or faster at 8192 (`results/b200/R6-decode-bigbatch`).
    row's bits never depend on Sq, batch or which kernel served it. Which work item computes which
    segment, and where the tree's levels are evaluated (in-CTA fold, a combine kernel), is free.
 
+### 2.7 Variable-length calls (IsoExec, 2026-12-02; ownership, no recipe bump)
+The kernels of this tree take a batch of sequences instead of one dense rectangle
+(`hetero_attn_fwd_varlen`, `attention/common/hetero_varlen.cuh`): sequence `b` brings `q_b` query rows,
+packed token-major in `Q [T, Hq, D]`, and `k_b` keys; its queries are right-aligned to its keys, so query
+`i` (0-based in the sequence) has the border `B = clamp(k_b − q_b + i + 1, 0, k_b)` (causal) or `k_b`
+(non-causal): §2.1 with `Sq = q_b`, `Sk = k_b`. K/V are addressed either *packed*
+(`[Tk, Hkv, D]`, key `j` of sequence `b` at row `cu_k[b] + j`) or *paged* (`[blocks, page, Hkv, D]`, key `j`
+at token `j mod page` of block `table[b][j / page]`; `page` a multiple of the key tile, so a tile is one
+contiguous run). Lengths, borders and block ids are read on the device; the host passes upper bounds only
+(they size grids and workspaces and change no bit; a sequence whose key count exceeds the bound it was
+given is written as NaN, never truncated), so a call is recordable in a CUDA graph. `lse` is `[T, Hq]`.
+
+A row's program is §2 on (its query, its keys `[0, B)`, `scale_log2`, SEG), unchanged. What changes is the
+memory behind the columns of a row's last tile at and past `k_b`: §2.1 lets a dense call read value rows
+`j ≥ Sk` as `+0`; a variable-length call reads **whatever finite values the page or the next sequence
+holds** there. Their scores are replaced by `−inf` before the max (§2.1), so `P = +0` for those columns and
+their PV terms are `(+0)·V = ±0` instead of `+0`. Only a K16 update whose products are all signed zeros
+could show the difference (the open cross-check of §2.3 step 8):
+- *Hopper, measured 2026-12-02*: `wgmma` with scale-d = 0 returns `+0` for a column of all-(−0) products,
+  as `mma.sync` does with a `+0` seed, so no kernel changes a bit (value columns entirely `−0` under
+  all-negative garbage, borders of 1 and 2 keys: `battery.in_kernel`, `corpus.signed_zero_values`,
+  `corpus.paged(garbage="hostile")`).
+- *Blackwell, NOT measured*: `tcgen05` accumulate-off on such a column. The sm_100a kernel therefore zeroes
+  the value rows past `k_b` of an item's last tile in shared memory by default (`set_varlen_zero_v_tail`),
+  which is exactly the dense kernel's input; the same battery with the switch off answers the question.
+The literal reference keeps writing `+0` rows (it gathers each tile), so every kernel that reads garbage is
+tested against the dense semantics. NaN/Inf in K/V memory that a tile load can touch is out of scope, as
+NaN/Inf inputs are (§2.1).
+
+### 2.8 `hetero_attn_segtree_v2`: head dim 256 (IsoExec, 2026-12-02; recipe bump)
+v2 = v1 at head dim 128 (bit for bit: every v1 hash bundle validates v2 at head dim 128) + head dim 256.
+Nothing but the tile width and the two chain lengths depends on the head dim:
+
+| head dim `D` | key tile `T(D)` (numerical) | QK chain (step 1) | PV chain (step 9) | row-sum stream (step 7) |
+|---|---|---|---|---|
+| 128 | 128 keys | 8 K16 updates over 128 features | 8 K16 updates over 128 keys | 16 terms |
+| 256 | **64 keys** | 16 K16 updates over 256 features | 4 K16 updates over 64 keys | 8 terms |
+
+At head dim 256, §2.2–§2.3 read with `T = 64`: tile `t` covers keys `[64 t, 64 t + 64)`; `S[c]` for the 64
+columns is the ascending K16 chain over the 256 features (16 updates) from zero; the variant-B predicate is
+`((c >> 3) & 3) == 1` on the tile-local column `c ∈ [0, 64)` (c/8 ∈ {1, 5}: 16 of 64 columns, the same
+25 %); the eight row-sum streams are `k = c mod 8`, each left to right over `p[k], p[k+8], …, p[k+56]`
+(7 adds), then the same `((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7))`; `O[256] += P·V` is the ascending K16 chain
+over the tile's 64 keys (4 updates). Steps 2–4, 6, 8, §2.4 and §2.6 are unchanged (state `O[256]`; SEG a
+multiple of 64; a segment's tiles are the global 64-key tiles). The literal program is
+`attention/reference/ext.cu`, one template on `(D, T)` whose `(128, 128)` instantiation reproduces the v1
+reference.
+
+**Why 64 (decision).** The tile width is numerical, and both architectures must run the same one.
+1. *Shared memory binds on both.* The FA3-derived Hopper kernel holds a 128-row Q tile and two pipeline
+   stages of K and of V: `128·256·2 + 4·N·256·2 = 65536 + 2048 N` bytes of the 232448 a CTA has (the
+   Blackwell kernel has the same three tenants). `N = 128` (327680) and `N = 96` (262144) do not fit;
+   FA3's own `N = 80` (229376) and `N = 64` (196608) do.
+2. *80 is not a width every fast form accepts.* tcgen05 needs `N % 16 == 0` at `M = 128` and
+   `N % 32 == 0` for the 2-CTA `M = 256` instruction (the form `gqa_sm100` uses at head dim 256); 80
+   admits only the single-CTA form, 64 both.
+3. *64 divides 128*: one page multiple (128) and one SEG granularity serve both head dims, and a tile
+   never crosses a page. 80 would force `lcm(80, 128) = 640`-key pages and segments.
+4. *Nothing else in §2.3 needs a special case at 64*: eight streams of eight terms, four K16 PV updates,
+   the variant-B column groups; a 64-key tile at head dim 256 is the same 32 KiB as a 128-key tile at
+   128, so the decode kernel's ring and the TMA boxes carry over.
+Cost: 25 % more max / rescale points per key than FA3's 80 on Hopper (the measured cost against
+`gqa_sm90` is in the integration's STATUS).
+
+GQA packing stays ownership (§2.5) at every `Hq / Hkv`: a ratio that is not a power of two (the 27B
+model's 6) runs the same per-row program. The decode kernel and Hopper's unpacked prefill take any ratio;
+the Blackwell prefill kernel serves it as several launches over the same KV head (6 = 4 + 2).
+
 ## 3. Change control
 Any change to a row of §1–§2 is a recipe version bump and must be landed in this file, in the
 reference kernels (`gemm/reference`, `attention/reference`) and in both arch kernels in the same commit.
+IsoExec's copy of this file (`hetero_attn/v2/kernels/RECIPE.md`) adds §2.7–§2.8; the upstream text is
+`hetero_attn/kernels/RECIPE.md`, byte for byte.

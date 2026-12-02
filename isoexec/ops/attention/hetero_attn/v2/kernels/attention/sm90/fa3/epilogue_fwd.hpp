@@ -25,6 +25,8 @@
 #include "named_barrier.hpp"
 #include "utils.h"
 #include "hetero_varlen.cuh"
+#include "../hetero_sm90_pack.cuh"
+#include "tile_scheduler.hpp"   // VarlenWork
 
 namespace flash {
 
@@ -98,9 +100,10 @@ struct CollectiveEpilogueHeteroSm90 {
         int const pack_log2g = 0;     // Pack only
         PackDesc const tma_o_pack{};  // Pack only (built by the mainloop's make_pack_desc on the O tensor)
         int const varlen_tma_full = 1;  // Varlen only: 1 = TMA store for blocks fully inside a sequence, 0 = always clipped
+        int const pack_g = 1;           // Varlen only: G of the tile row map (hetero_sm90_pack.cuh), 1 unpacked
     };                                  // (Varlen: shape_O = (T, d, Hq, 1), LSE = [T, Hq], tma_o_pack = the O descriptor)
 
-    struct VarlenStore { int tma_full; };
+    struct VarlenStore { int tma_full; int pack_g; };
     using VarlenP = std::conditional_t<Varlen_, VarlenStore, int>;
     using TmaO = std::conditional_t<Varlen_, int, TMA_O>;
 
@@ -122,7 +125,7 @@ struct CollectiveEpilogueHeteroSm90 {
         if constexpr (Varlen) {
             return {args.ptr_O, args.shape_O, args.stride_O,
                     args.ptr_LSE, select<0, 2, 3>(args.shape_O), args.stride_LSE,
-                    0, args.pack_log2g, args.tma_o_pack, VarlenStore{args.varlen_tma_full}};
+                    0, 0, args.tma_o_pack, VarlenStore{args.varlen_tma_full, args.pack_g}};
         } else {
         Tensor mO = make_tensor(make_gmem_ptr(args.ptr_O), args.shape_O, args.stride_O);
         TMA_O tma_store_O = make_tma_copy(GmemTiledCopyOTMA{}, mO, SmemLayoutO{}, select<0, 1>(TileShape_MNK_PV{}), _1{}); // no mcast
@@ -140,8 +143,9 @@ struct CollectiveEpilogueHeteroSm90 {
     }
 
     // ------------------------------------------------------------------------------------------- Varlen
-    // Block row r (0..kBlockM-1) of work tile (m_block, bidh): packed row p = m_block * kBlockM + r is
-    // (token p >> log2g of the sequence, head (bidh << log2g) + p % G); log2g = 0 when unpacked.
+    // Block row r (0..kBlockM-1) of work tile (m_block, bidh) is (token map.token(m_block, r) of the sequence, head
+    // map.head(bidh, r)) by the tile row map (hetero_sm90_pack.cuh; G = 1 when unpacked); a padding row's token
+    // index is beyond every sequence, so it is never stored.
     static constexpr int kThreadsPerRow = NumEpilogueThreads / kBlockM;        // 2
     static constexpr int kElemsPerThread = kHeadDimV / kThreadsPerRow;         // 64 elements = 128 B
     static constexpr int kStoresPerThread = kElemsPerThread / kGmemElemsPerStore;  // 16-byte stores
@@ -160,11 +164,11 @@ struct CollectiveEpilogueHeteroSm90 {
                  ) {
         static_assert(NumEpilogueThreads % kBlockM == 0 && kHeadDimV % kThreadsPerRow == 0 && kElemsPerThread % 64 == 0);
         auto [m_block, bidh, bidb, split_idx] = block_coord;
-        int const log2g = params.pack_log2g;
-        int const tok0 = m_block * (kBlockM >> log2g);  // first token of the block
+        hetero_sm90::PackMap const map(params.varlen.pack_g, kBlockM);
+        int const tok0 = m_block * map.tpb;  // first token of the block
         // Every row of the block belongs to the sequence -> the whole tile can leave by TMA (as the dense kernel's);
         // otherwise the rows past the sequence are the NEXT sequence's and the store is clipped per row.
-        bool const full = params.varlen.tma_full && tok0 + (kBlockM >> log2g) <= s.q_len;
+        bool const full = params.varlen.tma_full && tok0 + map.tpb <= s.q_len;
         Tensor sO = make_tensor(make_smem_ptr(shared_storage.tensors.epilogue.smem_o.data()), SmemLayoutO{});
 
         // Make sure all WGs have finished reading V
@@ -195,9 +199,8 @@ struct CollectiveEpilogueHeteroSm90 {
         int const num_heads = get<2>(params.shape_O);
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
-            int const p = m_block * kBlockM + get<0>(taccOcO_row(mi));
-            int const tok = p >> log2g;
-            int const head = (bidh << log2g) + (p & ((1 << log2g) - 1));
+            int const tok = map.token(m_block, get<0>(taccOcO_row(mi)));
+            int const head = map.head(bidh, get<0>(taccOcO_row(mi)));
             if (get<1>(taccOcO_row(_0{})) == 0 && tok < s.q_len) {
                 params.ptr_LSE[int64_t(s.q0 + tok) * num_heads + head] = lse[mi];
             }
@@ -240,9 +243,8 @@ struct CollectiveEpilogueHeteroSm90 {
                                                   cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
                 if (cute::elect_one_sync()) { shared_storage.pipelines.barrier_O.arrive(); }
             }
-            int const p = m_block * kBlockM + r;
-            int const tok = p >> log2g;
-            int const head = (bidh << log2g) + (p & ((1 << log2g) - 1));
+            int const tok = map.token(m_block, r);
+            int const head = map.head(bidh, r);
             if (tok < s.q_len) {
                 Element* o = params.ptr_O + int64_t(s.q0 + tok) * get<0>(params.stride_O) + head * get<2>(params.stride_O) + c0;
                 #pragma unroll
@@ -258,11 +260,10 @@ struct CollectiveEpilogueHeteroSm90 {
                       cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord,
                       hetero_attn::SeqInfo const& s) {
         auto [m_block, bidh, bidb, split_idx] = block_coord;
-        int const log2g = params.pack_log2g;
-        int const p = m_block * kBlockM + thread_idx / kThreadsPerRow;
+        hetero_sm90::PackMap const map(params.varlen.pack_g, kBlockM);
         int const c0 = (thread_idx % kThreadsPerRow) * kElemsPerThread;
-        int const tok = p >> log2g;
-        int const head = (bidh << log2g) + (p & ((1 << log2g) - 1));
+        int const tok = map.token(m_block, thread_idx / kThreadsPerRow);
+        int const head = map.head(bidh, thread_idx / kThreadsPerRow);
         bool const poisoned = s.k_len < 0;
         static_assert(sizeof(Element) == 2, "the NaN pattern below is bf16");
         uint32_t const w = poisoned ? 0x7FC07FC0u : 0u;
@@ -285,11 +286,11 @@ struct CollectiveEpilogueHeteroSm90 {
           TiledMma tiled_mma,
           int thread_idx,
           cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord,
-          hetero_attn::SeqInfo const& vseq = {}   // Varlen only
+          VarlenWork const& vwork = {}   // Varlen only
           ) {
 
         if constexpr (Varlen) {
-            store_varlen(params, tOrO_out, lse, shared_storage, tiled_mma, thread_idx, block_coord, vseq);
+            store_varlen(params, tOrO_out, lse, shared_storage, tiled_mma, thread_idx, block_coord, vwork.seq);
             return;
         } else {
         auto [m_block, bidh, bidb, split_idx] = block_coord;
@@ -381,10 +382,10 @@ struct CollectiveEpilogueHeteroSm90 {
          Params const& params,
          int thread_idx,
          cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord,
-         hetero_attn::SeqInfo const& vseq = {}   // Varlen only
+         VarlenWork const& vwork = {}   // Varlen only
          ) {
         if constexpr (Varlen) {
-            store_zero_varlen(params, thread_idx, block_coord, vseq);
+            store_zero_varlen(params, thread_idx, block_coord, vwork.seq);
             return;
         }
         auto [m_block, bidh, bidb, split_idx] = block_coord;
