@@ -47,7 +47,8 @@ static void sm100_bf16_mega_moe(
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
     const bool& fast_math,
-    const bool& isoexec_canonical, const bool& weight_after_down, const int& gate_segments
+    const bool& isoexec_canonical, const bool& weight_after_down, const int& gate_segments,
+    const layout::ReplicatedArgs* replicated = nullptr, const int& heuristic_num_tokens = -1
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -55,9 +56,11 @@ static void sm100_bf16_mega_moe(
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
 
     // Heuristics
+    // Replicated mode: `num_tokens` is this rank's home rows; the tile geometry follows the per-rank share of all rows
     const auto config = get_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, heuristic_num_tokens >= 0 ? heuristic_num_tokens : num_tokens, num_topk,
+        hidden, intermediate_hidden,
         num_ring_tokens, 0, MmaKind::BF16);
     // The BF16 kernel has a single store block size for both layers
     DG_HOST_ASSERT(config.store_block_m_l1 == config.store_block_m_l2);
@@ -85,7 +88,7 @@ static void sm100_bf16_mega_moe(
 
     const auto tensor_map_shared_l1_acts = num_shared_experts > 0 ? make_tma_2d_desc(
         shared_l1_acts,
-        hidden, num_max_tokens_per_rank,
+        hidden, replicated != nullptr ? static_cast<int>(shared_l1_acts.size(0)) : num_max_tokens_per_rank,
         config.block_k, config.load_block_m,
         static_cast<int>(shared_l1_acts.stride(-2)),
         config.swizzle_acts_mode) : tensor_map_l1_acts;
@@ -95,13 +98,13 @@ static void sm100_bf16_mega_moe(
         tensor_map_l1_weights;
     const auto tensor_map_shared_l1_output = num_shared_experts > 0 ? make_tma_2d_desc(
         shared_l2_acts,
-        shared_intermediate_hidden, num_max_tokens_per_rank,
+        shared_intermediate_hidden, static_cast<int>(shared_l2_acts.size(0)),
         config.block_n / 2, config.store_block_m_l1,
         static_cast<int>(shared_l2_acts.stride(-2)),
         config.swizzle_acts_mode) : tensor_map_l1_output;
     const auto tensor_map_shared_l2_acts = num_shared_experts > 0 ? make_tma_2d_desc(
         shared_l2_acts,
-        shared_intermediate_hidden, num_max_tokens_per_rank,
+        shared_intermediate_hidden, static_cast<int>(shared_l2_acts.size(0)),
         config.block_k, config.load_block_m,
         static_cast<int>(shared_l2_acts.stride(-2)),
         config.swizzle_acts_mode) : tensor_map_l2_acts;
@@ -136,7 +139,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {},
         {},
-        {}, {}, {}
+        {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -153,7 +156,7 @@ static void __instantiate_kernel() {{
         to_string(activation_clamp),
         fast_math ? "true" : "false",
         isoexec_canonical ? "true" : "false",
-        weight_after_down ? "true" : "false", gate_segments),
+        weight_after_down ? "true" : "false", gate_segments, replicated != nullptr ? "true" : "false"),
         // Canonical arithmetic must not inherit contraction/FTZ overrides.
         isoexec_canonical ? deep_jit::cuda::CompilerOptions{
             .fast_math = false,
@@ -182,7 +185,8 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l1_output,
         tensor_map_shared_l2_acts,
         tensor_map_shared_l2_weights,
-        sm_locality_domains.data_ptr<uint8_t>());
+        sm_locality_domains.data_ptr<uint8_t>(),
+        replicated != nullptr ? *replicated : layout::ReplicatedArgs{});
 }
 
 } // namespace deep_gemm

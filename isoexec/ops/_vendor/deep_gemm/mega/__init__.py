@@ -22,7 +22,7 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'bf16xbf16',
                  activation: str = 'swiglu',
-                 base: Optional['SymmBuffer'] = None, *, fp32_returns: bool = False):
+                 base: Optional['SymmBuffer'] = None, *, fp32_returns: bool = False, replicated: bool = False):
         # Align token count
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
@@ -38,6 +38,8 @@ class SymmBuffer:
         self.mma_type = mma_type
         self.activation = activation
         self.fp32_returns = fp32_returns
+        self.replicated = replicated
+        assert not (fp32_returns and replicated), 'the replicated-input mode returns BF16 roots'
 
         # Allocate or reuse a symmetric buffer
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
@@ -45,7 +47,7 @@ class SymmBuffer:
             num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden,
             mma_type, activation,
-            num_shared_experts, fp32_returns
+            num_shared_experts, fp32_returns, replicated
         )
         if base is None:
             allocator = torch if group.size() == 1 else symm_mem
@@ -109,6 +111,8 @@ def bf16_mega_moe(y: torch.Tensor,
     rows; NOT ``transform_weights_for_mega_moe``'s interleave), fixes the activation arithmetic (ignores
     fast_math), and combines in global expert-id order with the shared expert last.
     """
+    if sym_buffer.replicated:
+        raise ValueError("a replicated-input symmetric buffer runs bf16_mega_moe_replicated")
     if sym_buffer.fp32_returns != (weight_after_down and sym_buffer.group.size() > 1):
         raise ValueError("the symmetric return layout disagrees with the expert schedule")
     kernel = _C.bf16_mega_moe_isoexec if isoexec_canonical else _C.bf16_mega_moe
@@ -128,3 +132,25 @@ def bf16_mega_moe(y: torch.Tensor,
         activation, activation_clamp,
         fast_math, weight_after_down, gate_segments
     )
+
+
+def bf16_mega_moe_replicated(y: torch.Tensor, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor,
+                             home_begin: int, home_end: int,
+                             l1_weights: torch.Tensor, l2_weights: torch.Tensor, sym_buffer: SymmBuffer,
+                             shared_l1_weights: torch.Tensor, shared_l2_weights: torch.Tensor,
+                             activation_clamp: Optional[float] = None, gate_segments: int = 1):
+    """IsoExec replicated-input canonical BF16 MegaMoE (colocated TP = EP; post-down schedule).
+
+    Every rank passes ALL rows ``x [M, H]`` and the router's output for them (``topk_idx`` int32 /
+    ``topk_weights`` fp32 ``[M, >= k]``); this rank's home rows are ``[home_begin, home_end)`` (``mega_ep.home_slice``).
+    Writes the replicated ``y [M, H]``: each home rank combines its rows (ascending global expert id, shared expert
+    last, from BF16 roots) and pushes them to every peer. Same bits as ``bf16_mega_moe`` with ``weight_after_down``.
+    """
+    if not sym_buffer.replicated:
+        raise ValueError("bf16_mega_moe_replicated needs a replicated-input symmetric buffer")
+    _C.bf16_mega_moe_isoexec_replicated(
+        y, x, topk_idx, topk_weights, home_begin, home_end,
+        l1_weights, l2_weights, shared_l1_weights, shared_l2_weights,
+        sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
+        activation_clamp, gate_segments)

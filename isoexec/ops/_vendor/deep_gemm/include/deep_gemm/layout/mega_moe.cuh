@@ -39,6 +39,18 @@ CUTLASS_HOST_DEVICE constexpr T get_num_max_shared_sf_tokens(const T& num_max_to
     return math::constexpr_ceil_div<T>(num_max_tokens_per_rank, kMinCandidateBlockM) * 128;
 }
 
+// IsoExec replicated-input mode (colocated TP = EP): every rank holds all `num_rows` rows and the router's output for
+// them; rank r is the home of rows [home_begin, home_end) (its shared expert rows and its combine rows).
+struct ReplicatedArgs {
+    const void* x;              // BF16 [num_rows, hidden], row stride `x_stride` elements, 16-byte aligned rows
+    const int* topk_idx;        // int32 [num_rows, >= top-k] global routed expert ids (-1: none), row stride `topk_stride`
+    const float* topk_weights;  // fp32 [num_rows, >= top-k] route weights, row stride `topk_stride`
+    uint64_t x_stride;
+    uint32_t topk_stride;
+    uint32_t num_rows;
+    uint32_t home_begin, home_end;
+};
+
 // Per-token source metadata for combine write-back
 struct TokenSrcMetadata {
     uint32_t rank_idx;
@@ -93,11 +105,35 @@ struct alignas(128) MegaMoESignals {
 
     // Shared-expert signals
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
+
+    // IsoExec replicated-input mode (colocated TP = EP, every rank holds every row):
+    //  - `isoexec_done_count`: CTAs of this launch that finished; the last one resets the local signals and
+    //    advances `isoexec_launch_epoch` (no grid sync, no end barrier)
+    //  - `isoexec_peer_done[q]`: written by peer q (st.release.sys) with the tag of q's last finished launch; a rank
+    //    writes into a peer's buffers in launch t only after every peer published t - 1
+    //  - `isoexec_expert_fill[e]`: slot allocator of local expert e's row list (integer; slots never order sums)
+    alignas(128) uint32_t isoexec_done_count;
+    //  - `isoexec_producers_done` / `isoexec_combiners_done`: CTAs of every rank that finished their expert outputs /
+    //    their home-row combines (each CTA counts itself into every rank once per launch, after a system-scope
+    //    fence). Monotonic: launch t is complete at t * (ranks * SMs); never reset
+    alignas(128) uint64_t isoexec_producers_done;
+    alignas(128) uint64_t isoexec_combiners_done;
+    alignas(128) uint64_t isoexec_peer_done[kNumMaxRanks];
+    alignas(128) uint32_t isoexec_expert_fill[kNumMaxExpertsPerRank];
+    //  - the second (odd launch) set of the scheduler's task counters; the ring signals, shared-L2 counts and expert
+    //    allocators of odd launches live at `kIsoexecParity*Stride` in their arrays. A launch uses the set of its
+    //    tag's parity and, at its start, clears the other set (last used by the previous launch, which completed).
+    alignas(128) uint32_t isoexec_task_count_odd[4][kNumDeviceLocalityDomains];
 };
+static constexpr uint32_t kIsoexecParityRingStride = 1u << 18;      // < the trace region at 1 << 19
+static constexpr uint32_t kIsoexecParitySharedStride = 1u << 14;
+static constexpr uint32_t kIsoexecParityExpertStride = 256;
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Invalid control signal layout");
 
 struct Workspace {
     MegaMoESignals* signals;
+    // IsoExec replicated mode: which set of per-launch signals this launch uses (0 everywhere else)
+    uint32_t parity = 0;
     uint32_t num_ranks, num_experts;
     uint32_t num_experts_per_rank;
     uint32_t num_max_tokens_per_rank;
@@ -188,23 +224,55 @@ struct Workspace {
     }
 
     CUTLASS_DEVICE
+    uint32_t* get_isoexec_done_count_ptr() const {
+        return &signals->isoexec_done_count;
+    }
+
+    CUTLASS_DEVICE
+    uint64_t* get_isoexec_producers_done_ptr() const {
+        return &signals->isoexec_producers_done;
+    }
+
+    CUTLASS_DEVICE
+    uint64_t* get_isoexec_combiners_done_ptr() const {
+        return &signals->isoexec_combiners_done;
+    }
+
+    CUTLASS_DEVICE
+    uint64_t* get_isoexec_peer_done_ptr(const uint32_t& peer_rank_idx = 0) const {
+        return signals->isoexec_peer_done + peer_rank_idx;
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_isoexec_expert_fill_ptr(const uint32_t& expert_idx = 0) const {
+        return signals->isoexec_expert_fill + parity * kIsoexecParityExpertStride + expert_idx;
+    }
+
+    // Replicated mode: local expert e's row list, entry j = (row * top-k + slot) + 1 (0 = not yet written). It reuses
+    // the dispatch source-index region: num_ranks * num_max_tokens_per_rank entries per local expert.
+    CUTLASS_DEVICE
+    uint32_t* get_isoexec_expert_list_ptr(const uint32_t& expert_idx = 0, const uint32_t& entry_idx = 0) const {
+        return get_src_token_topk_idx_ptr(expert_idx, 0, 0) + entry_idx;
+    }
+
+    CUTLASS_DEVICE
     uint32_t* get_l1_task_count_ptr() const {
-        return signals->l1_task_count;
+        return parity ? signals->isoexec_task_count_odd[0] : signals->l1_task_count;
     }
 
     CUTLASS_DEVICE
     uint32_t* get_l2_task_count_ptr() const {
-        return signals->l2_task_count;
+        return parity ? signals->isoexec_task_count_odd[1] : signals->l2_task_count;
     }
 
     CUTLASS_DEVICE
     uint32_t* get_shared_l1_task_count_ptr() const {
-        return signals->shared_l1_task_count;
+        return parity ? signals->isoexec_task_count_odd[2] : signals->shared_l1_task_count;
     }
 
     CUTLASS_DEVICE
     uint32_t* get_shared_l2_task_count_ptr() const {
-        return signals->shared_l2_task_count;
+        return parity ? signals->isoexec_task_count_odd[3] : signals->shared_l2_task_count;
     }
 
     CUTLASS_DEVICE
@@ -225,27 +293,27 @@ struct Workspace {
 
     CUTLASS_DEVICE
     uint32_t* get_l1_full_count_ptr(const uint32_t& ring_block_idx = 0) const {
-        return signals->l1_full_count + ring_block_idx;
+        return signals->l1_full_count + parity * kIsoexecParityRingStride + ring_block_idx;
     }
 
     CUTLASS_DEVICE
     uint32_t* get_l1_empty_count_ptr(const uint32_t& ring_block_idx = 0) const {
-        return signals->l1_empty_count + ring_block_idx;
+        return signals->l1_empty_count + parity * kIsoexecParityRingStride + ring_block_idx;
     }
 
     CUTLASS_DEVICE
     uint64_t* get_l2_full_mask_ptr(const uint32_t& ring_block_idx = 0) const {
-        return signals->l2_full_mask + ring_block_idx;
+        return signals->l2_full_mask + parity * kIsoexecParityRingStride + ring_block_idx;
     }
 
     CUTLASS_DEVICE
     uint32_t* get_l2_empty_count_ptr(const uint32_t& ring_block_idx = 0) const {
-        return signals->l2_empty_count + ring_block_idx;
+        return signals->l2_empty_count + parity * kIsoexecParityRingStride + ring_block_idx;
     }
 
     CUTLASS_DEVICE
     uint32_t* get_shared_l2_full_count_ptr(const uint32_t& block_idx = 0) const {
-        return signals->shared_l2_full_count + block_idx;
+        return signals->shared_l2_full_count + parity * kIsoexecParitySharedStride + block_idx;
     }
 
     // For dispatch pulling
@@ -375,6 +443,10 @@ struct MegaMoEBuffer {
            l2_sf_buffer,
            combine_token_buffer;
 
+    // IsoExec replicated-input mode: the final rows pushed by their home ranks ([num_ranks * num_max_tokens_per_rank,
+    // hidden]).
+    Buffer isoexec_out_buffer;
+
     CUTLASS_HOST_DEVICE
     MegaMoEBuffer(void* base,
                   const uint32_t& hidden,
@@ -387,7 +459,8 @@ struct MegaMoEBuffer {
                   const uint32_t& num_sf_ring_tokens,
                   const bool& with_sf,
                   const uint32_t& num_shared_experts = 0,
-                  const bool fp32_returns = false) {
+                  const bool fp32_returns = false,
+                  const bool replicated = false) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -428,8 +501,11 @@ struct MegaMoEBuffer {
         shared_l1_sf_buffer = Buffer(
             input_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
             input_topk_weights_buffer.get_end_ptr());
+        // Replicated mode: every rank computes its column share of the shared expert for ALL rows (an all-gather of h
+        // fills the rest), so the intermediate rows span every rank's rows
         shared_l2_token_buffer = Buffer(
-            shared_intermediate_token_layout, 1, num_shared_experts > 0 ? num_max_tokens_per_rank : 0,
+            shared_intermediate_token_layout, 1,
+            num_shared_experts > 0 ? num_max_tokens_per_rank * (replicated ? num_ranks : 1u) : 0,
             with_sf ? shared_l1_sf_buffer.get_end_ptr() : input_topk_weights_buffer.get_end_ptr());
         shared_l2_sf_buffer = Buffer(
             shared_intermediate_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
@@ -459,11 +535,15 @@ struct MegaMoEBuffer {
         combine_token_buffer = Buffer(
             return_layout, num_topk + (num_shared_experts > 0 ? 1u : 0u), num_max_tokens_per_rank,
             with_sf ? l2_sf_buffer.get_end_ptr() : l2_token_buffer.get_end_ptr());
+
+        const uint32_t num_replicated_rows = replicated ? num_ranks * num_max_tokens_per_rank : 0u;
+        isoexec_out_buffer = Buffer(
+            layout::Data(hidden * sizeof(nv_bfloat16)), 1, num_replicated_rows, combine_token_buffer.get_end_ptr());
     }
 
     CUTLASS_HOST_DEVICE
     int64_t get_num_bytes() const {
-        return static_cast<uint8_t*>(combine_token_buffer.get_end_ptr())
+        return static_cast<uint8_t*>(isoexec_out_buffer.get_end_ptr())
                - reinterpret_cast<uint8_t*>(workspace.signals);
     }
 };

@@ -499,7 +499,8 @@ def run(args, cfg, device):
                         transport = ("nccl_ragged_return" if not bf16 and phase == "prefill" and multi_host else
                                      "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home")
                 if args.post_down_mega and ep.size > 1:
-                    transport = "symmetric_fp32_expert_roots"
+                    transport = ("replicated_bf16_expert_roots" if getattr(iso.persistent.workspace, "replicated", False)
+                                 else "symmetric_fp32_expert_roots")
                 graph_transport = transport
                 if transport == "nccl_ragged_return":
                     graph_transport = "nccl_all_gather_roots" if tokens < ep.size else "nccl_return_to_home"
@@ -529,6 +530,34 @@ def run(args, cfg, device):
                                if event.device_type == torch.autograd.DeviceType.CUDA]
                     print(json.dumps(dict(kind="serving_decode_graph_kernels", arm=arm, tokens=tokens,
                                           kernels=kernels)), flush=True)
+            if getattr(args, "kernel_profile", False):
+                # Per-kernel device time of each arm (CUPTI), every rank entering each arm together
+                from torch.profiler import ProfilerActivity, profile
+                for name, fn in funcs.items():
+                    if bindings is not None:
+                        (bindings.native if name.startswith("vllm") else bindings.isoexec)()
+                    fn()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                        for _ in range(args.replays):
+                            fn()
+                        torch.cuda.synchronize()
+                    kernels = {}
+                    for event in prof.events():
+                        if event.device_type == torch.autograd.DeviceType.CUDA:
+                            kernels.setdefault(event.name[:90], []).append(event.device_time_total)
+                    span = sorted((e.time_range.start, e.time_range.end) for e in prof.events()
+                                  if e.device_type == torch.autograd.DeviceType.CUDA)
+                    record = dict(kind="arm_kernels", arm=name, phase=phase, tokens=tokens, rank=tp.rank,
+                                  per_call_us={k: round(sum(v) / args.replays, 1) for k, v in kernels.items()},
+                                  calls={k: len(v) / args.replays for k, v in kernels.items()},
+                                  span_per_call_us=round((span[-1][1] - span[0][0]) / args.replays, 1) if span else None)
+                    gathered = [None] * tp.size
+                    dist.all_gather_object(gathered, record)
+                    if tp.rank == 0:
+                        for item in gathered:
+                            print(json.dumps(item), flush=True)
             if args.profile:
                 torch.cuda.synchronize()
                 torch.cuda.cudart().cudaProfilerStart()
@@ -588,6 +617,7 @@ def main():
                         help="bind another local slot implementation to the same weights and router for graph comparison")
     parser.add_argument("--compare-direct-slots", action="store_true", help="interleave the released persistent graph with the selected route-slot implementation and stock")
     parser.add_argument("--profile", action="store_true", help="mark per-arm NVTX ranges for an Nsight Systems trace")
+    parser.add_argument("--kernel-profile", action="store_true", help="print per-kernel device time of every arm (CUPTI)")
     parser.add_argument("--rl-events", type=Path, nargs="+",
                         help="use shapes observed in these rollout replay logs for decode and prefill")
     parser.add_argument("--rl-capture-sizes", type=int, nargs="+", default=[],

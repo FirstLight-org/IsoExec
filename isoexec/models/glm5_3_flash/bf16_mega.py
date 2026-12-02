@@ -1,6 +1,7 @@
 """Bind the released BF16 expert holders to schedule-driven persistent MegaMoE during engine preparation."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -58,12 +59,27 @@ class BoundExperts:
         # distinct slots. Pool larger calls and distributed ownership in MegaMoE.
         if self.slots is not None and n == 1:
             return self.slots.with_router(x, lambda row: seams.route(row, self.weights))
+        if ws.replicated:
+            # Every rank holds every row: route all of them here (row-independent, the same bits on every rank) and
+            # let each rank's experts read the rows locally; home ranks combine and push their rows to every peer.
+            ids, scores = seams.route(x, self.weights)
+            return mega.experts_replicated(ws, x, ids, scores, self.gate_up, self.down, limit=10.0,
+                                           schedule=self.schedule)
         lo, hi = home_slice(n, ws.world, ws.rank)
         home = x[lo:hi]
         ids, scores = seams.route(home, self.weights) if lo < hi else (None, None)
         return mega.experts(ws, home, ids, scores, self.gate_up, self.down, limit=10.0,
                             schedule=self.schedule, width=(n + ws.world - 1) // ws.world,
                             out_rows=n if ws.world > 1 else None)
+
+
+#: Colocated TP = EP engines run the replicated-input MegaMoE (``ISOEXEC_GLM53_MEGA_REPLICATED=0``: the dispatch
+#: protocol with the byte gather). Both give the same bits.
+REPLICATED_ENV = "ISOEXEC_GLM53_MEGA_REPLICATED"
+
+
+def replicated_mode() -> bool:
+    return os.environ.get(REPLICATED_ENV, "1") != "0"
 
 
 def prepare(w, tp, ep, target_batch, max_tokens):
@@ -88,13 +104,15 @@ def prepare(w, tp, ep, target_batch, max_tokens):
         return None
     if group is not None and not symmetric_admission(group).symmetric:
         return None
+    replicated = world > 1 and replicated_mode()
     ws = mega.Workspace.prepare(group, ref.device, w.count, w.top_k, hidden, intermediate,
-                                rows_per_rank=(max_tokens + world - 1) // world, fp32_returns=world > 1)
+                                rows_per_rank=(max_tokens + world - 1) // world,
+                                fp32_returns=world > 1 and not replicated, replicated=replicated)
     banks = len(w.experts)
     gu = packed_slices([p.master for e in w.experts for p in (e.gate, e.up)], (banks, 2 * intermediate, hidden))
     down = packed_slices([e.down.master for e in w.experts], (banks, hidden, intermediate))
     if (schedule, 10.0) not in ws.warm_schedules:
-        mega.warm(ws, gu, down, 10.0, schedule=schedule)
+        (mega.warm_replicated if replicated else mega.warm)(ws, gu, down, 10.0, schedule=schedule)
     slots = None
     if world == 1 and banks == w.count + 1:
         from isoexec.ops.moe.moe_sm100.sparse_slots import SlotProjections

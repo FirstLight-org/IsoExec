@@ -36,7 +36,7 @@ get_symm_buffer_size_for_mega_moe(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const std::string& mma_type, const std::string& activation,
-    const int& num_shared_experts = 0, const bool fp32_returns = false) {
+    const int& num_shared_experts = 0, const bool fp32_returns = false, const bool replicated = false) {
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     DG_HOST_ASSERT(activation == "swiglu");
     DG_HOST_ASSERT(num_shared_experts >= 0);
@@ -80,7 +80,7 @@ get_symm_buffer_size_for_mega_moe(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens, with_sf,
-        num_shared_experts, fp32_returns
+        num_shared_experts, fp32_returns, replicated
     );
 
     // Check SF buffer requirements
@@ -118,7 +118,7 @@ get_symm_buffer_size_for_mega_moe(
             torch::TensorOptions().dtype(torch::kInt).device(buffer.device())) : torch::Tensor();
         auto shared_l2_acts = num_shared_experts > 0 ? torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(mega_buffer.shared_l2_token_buffer.base)),
-            {num_max_tokens_per_rank, shared_intermediate_hidden},
+            {static_cast<int64_t>(mega_buffer.shared_l2_token_buffer.num_max_tokens_per_rank), shared_intermediate_hidden},
             torch::TensorOptions().dtype(with_sf ? torch::kFloat8_e4m3fn : torch::kBFloat16).device(buffer.device())) : torch::Tensor();
         auto shared_l2_acts_sf = (with_sf and num_shared_experts > 0) ? torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(mega_buffer.shared_l2_sf_buffer.base)),
@@ -273,13 +273,104 @@ static void bf16_mega_moe(
         sym_buffer.zero_();
 }
 
+// IsoExec replicated-input BF16 MegaMoE (colocated TP = EP): every rank passes ALL rows `x [M, H]` and the router's
+// output for them (`topk_idx` int32 / `topk_weights` fp32 [M, >= k], equal row strides); rank r owns the home rows
+// [home_begin, home_end) (its shared expert rows and combine rows) and writes the replicated output `y [M, H]`.
+// The canonical post-down schedule only (BF16 returns, ascending global expert id, shared last).
+static void bf16_mega_moe_isoexec_replicated(
+    const torch::Tensor& y, const torch::Tensor& x,
+    const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
+    const int& home_begin, const int& home_end,
+    const torch::Tensor& l1_weights, const torch::Tensor& l2_weights,
+    const torch::Tensor& shared_l1_weights, const torch::Tensor& shared_l2_weights,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const std::optional<float>& activation_clamp_opt,
+    const int& gate_segments
+) {
+    const auto num_rows = static_cast<int>(x.size(0));
+    const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    DG_HOST_ASSERT(num_rows > 0 and y.size(0) == num_rows);
+    DG_HOST_ASSERT(0 <= home_begin and home_begin <= home_end and home_end <= num_rows);
+    DG_HOST_ASSERT(home_begin == static_cast<int>(static_cast<int64_t>(num_rows) * rank_idx / num_ranks));
+    DG_HOST_ASSERT(home_end == static_cast<int>(static_cast<int64_t>(num_rows) * (rank_idx + 1) / num_ranks));
+    DG_HOST_ASSERT(home_end - home_begin <= num_max_tokens_per_rank and num_rows <= num_max_tokens_per_rank * num_ranks);
+    DG_HOST_ASSERT(gate_segments == 1 or gate_segments == 2);
+    DG_HOST_ASSERT(x.scalar_type() == torch::kBFloat16 and y.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(x.dim() == 2 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0);
+    DG_HOST_ASSERT(y.dim() == 2 and y.is_contiguous() and y.size(1) == x.size(1) and reinterpret_cast<uintptr_t>(y.data_ptr()) % 16 == 0);
+    DG_HOST_ASSERT(topk_idx.scalar_type() == torch::kInt and topk_weights.scalar_type() == torch::kFloat);
+    DG_HOST_ASSERT(topk_idx.dim() == 2 and topk_weights.dim() == 2 and topk_idx.size(0) == num_rows and topk_weights.size(0) == num_rows);
+    DG_HOST_ASSERT(topk_idx.size(1) >= num_topk and topk_weights.size(1) >= num_topk);
+    DG_HOST_ASSERT(topk_idx.stride(1) == 1 and topk_weights.stride(1) == 1 and topk_idx.stride(0) == topk_weights.stride(0));
+
+    const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
+    DG_HOST_ASSERT(activation_clamp >= 0);
+    const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = check_weights_layout_3d(l1_weights);
+    const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
+    DG_HOST_ASSERT(not is_localized(l1_weights) and not is_localized(l2_weights));
+    DG_HOST_ASSERT(l1_weights.scalar_type() == torch::kBFloat16 and l2_weights.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_ and hidden == hidden_ and x.size(1) == hidden);
+    DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden and intermediate_hidden % 8 == 0);
+    DG_HOST_ASSERT(num_experts_per_rank * num_ranks == num_experts);
+    const auto [shared_l1_n, shared_l1_k] = check_weights_layout_2d(shared_l1_weights);
+    const auto [shared_l2_n, shared_l2_k] = check_weights_layout_2d(shared_l2_weights);
+    DG_HOST_ASSERT(shared_l2_k == intermediate_hidden and shared_l1_n == 2 * intermediate_hidden);
+    DG_HOST_ASSERT(shared_l1_k == hidden and shared_l2_n == hidden);
+    DG_HOST_ASSERT(not is_localized(shared_l1_weights) and not is_localized(shared_l2_weights));
+    DG_HOST_ASSERT(shared_l1_weights.scalar_type() == torch::kBFloat16 and shared_l2_weights.scalar_type() == torch::kBFloat16);
+
+    const auto [num_required_bytes, slice] = get_symm_buffer_size_for_mega_moe(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+        "bf16xbf16", "swiglu", 1, false, true);
+    DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
+    const auto [x_buffer, _x_sf, _topk_idx, _topk_weights,
+                _shared_l1_acts, _shared_l1_acts_sf, shared_l2_acts, _shared_l2_acts_sf,
+                l1_acts, _l1_acts_sf, l2_acts, _l2_acts_sf] = slice(sym_buffer);
+
+    // Every rank computes its column share of the shared expert for all rows, reading them in place
+    const auto num_home = home_end - home_begin;
+    const auto& shared_l1_acts = x;
+    DG_HOST_ASSERT((2 * intermediate_hidden) % (256 * num_ranks) == 0 and hidden % (256 * num_ranks) == 0);
+    const layout::ReplicatedArgs args{
+        x.data_ptr(), topk_idx.data_ptr<int>(), topk_weights.data_ptr<float>(),
+        static_cast<uint64_t>(x.stride(0)), static_cast<uint32_t>(topk_idx.stride(0)),
+        static_cast<uint32_t>(num_rows), static_cast<uint32_t>(home_begin), static_cast<uint32_t>(home_end)};
+    DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
+    sm100_bf16_mega_moe(y,
+                        l1_acts, l2_acts,
+                        shared_l1_acts, shared_l2_acts,
+                        l1_weights, l2_weights,
+                        shared_l1_weights, shared_l2_weights,
+                        locality_domain::get_balanced_sm_locality_domains(),
+                        std::nullopt,
+                        sym_buffer_ptrs,
+                        rank_idx, num_max_tokens_per_rank,
+                        num_experts_per_rank,
+                        1,
+                        num_home, num_topk,
+                        hidden, intermediate_hidden,
+                        activation_clamp, false, true,
+                        true, gate_segments,
+                        &args, (num_rows + num_ranks - 1) / num_ranks);
+}
+
 static void register_apis(pybind11::module_& m) {
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_block_m_for_mega_moe", &get_block_m_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("fp32_returns") = false);
+          py::arg("num_shared_experts") = 0, py::arg("fp32_returns") = false, py::arg("replicated") = false);
+    m.def("bf16_mega_moe_isoexec_replicated", &bf16_mega_moe_isoexec_replicated,
+          py::arg("y"), py::arg("x"), py::arg("topk_idx"), py::arg("topk_weights"),
+          py::arg("home_begin"), py::arg("home_end"),
+          py::arg("l1_weights"), py::arg("l2_weights"), py::arg("shared_l1_weights"), py::arg("shared_l2_weights"),
+          py::arg("sym_buffer"), py::arg("sym_buffer_ptrs"), py::arg("rank_idx"),
+          py::arg("num_max_tokens_per_rank"), py::arg("num_experts"), py::arg("num_topk"),
+          py::arg("activation_clamp"), py::arg("gate_segments") = 1);
     auto bind_bf16 = [&](const char* name, auto function) {
         m.def(name, function, py::arg("y"), py::arg("l1_weights"), py::arg("l2_weights"),
               py::arg("shared_l1_weights"), py::arg("shared_l2_weights"), py::arg("expert_recv_stats"),
