@@ -1171,12 +1171,11 @@ sm100_bf16_mega_moe_impl(void* y,
                     const bool canonical_l1 = kIsoexecCanonical and
                         (task_info.block_phase == sched::BlockPhase::Linear1 or
                          task_info.block_phase == sched::BlockPhase::SharedLinear1);
-                    // Replicated decode: a routed expert's weight tile is read once per launch, so it is loaded evict-first
-                    // and its stream does not push the launch's small hot state (code, routes, pools, signals) out of
-                    // L2; the shared expert's tiles (read by every m-block) and larger calls keep the normal policy
+                    // Replicated decode: the weight stream (each routed tile read once, the shared slice once per m-block)
+                    // loads evict-first so it does not push the launch's small hot state (code, routes, pools, signals)
+                    // out of L2; larger calls, whose weight tiles serve many m-blocks, keep the normal policy
                     constexpr auto kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
-                    const bool evict_first = kReplicated and not task_info.is_shared() and
-                                             replicated.num_rows <= layout::kIsoexecBroadcastRows;
+                    const bool evict_first = kReplicated and replicated.num_rows <= layout::kIsoexecBroadcastRows;
                     if (canonical_l1) {
                         DG_STATIC_ASSERT(LOAD_BLOCK_N % 16 == 0, "Interleaved L1 tile must hold whole gate/up groups");
                         if (evict_first) {
