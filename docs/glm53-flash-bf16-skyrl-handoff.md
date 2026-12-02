@@ -60,6 +60,10 @@ Stage and verify the official checkpoint and GSM8K parquet files once on shared 
 sha256sum "$DATA_DIR"/{train,validation}.parquet > "$RUN_ROOT/dataset.sha256"
 ```
 
+## Preflight the trainer's inter-node EP traffic
+
+Before starting Ray, time the trainer's expert-parallel communication on this fabric with step 7 of the [four-node runbook](glm53-flash-bf16-four-node.md). It runs on all four hosts at once, takes about a minute, writes `$RUN_ROOT/ep-preflight.json` and exits with 1 when NCCL is not using the inter-node fabric.
+
 ## Start Ray and run each arm
 
 Use the allocation's head IP for `HEAD_IP` and each host's own routable IP for `NODE_IP`. On a fresh allocation start the head and workers. On a managed four-node Ray cluster use its existing address.
@@ -106,6 +110,7 @@ bash "$iso"
 | `native/skyrl.log`, `isoexec/skyrl.log` | Driver startup, errors and W&B run URLs. W&B names end in `-native` and `-isoexec`. |
 | `{native,isoexec}/coordinator.log` | Per-step mismatched and audited token counts, mean and maximum logprob difference, unrounded times and response lengths/counts. |
 | `{native,isoexec}/events/`, `{native,isoexec}/logs/infra-*.log` | Observed worker placement, actual cache hits, chunked prefill, graph replay and MoE provider. |
+| `ep-preflight.json` | The trainer's inter-node EP exchange and replicated-gradient sums on this fabric, both arms' projected per-step communication time. |
 | `{native,isoexec}/inputs.json`, `{native,isoexec}/rc.txt`, `comparison.json` | Matched inputs, exit status, both arms' timings and acceptance result. |
 
 For correctness, both arms must finish all five updates and the IsoExec rollout and trainer FP32 logprobs must match bit for bit on every audited response token at every step. The native run records its own observed differences. For performance, compare arithmetic mean times on steps 2–5 for total step, generation and policy training. Each IsoExec/native ratio must be **strictly below 1.10**. Natural EOS changes generated token counts across arms. Report those counts and generated tokens/s alongside elapsed time. Keep step 1 and the per-step spread in the results.
