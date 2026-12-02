@@ -52,6 +52,8 @@ struct ReplicatedArgs {
     // Decode sizes (num_rows <= kIsoexecBroadcastRows): every expert output goes to EVERY rank and every rank folds
     // every row itself (one cross-rank hop instead of home fold + push)
     uint32_t broadcast;
+    // Calls of at most this many rows schedule the split shared expert's down projection before the routed tasks
+    uint32_t shared_early_rows;
 };
 static constexpr uint32_t kIsoexecBroadcastRows = 128;
 

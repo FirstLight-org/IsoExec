@@ -458,18 +458,19 @@ struct MegaMoEScheduler {
     }
 
     // `num_tokens`: rows of the shared expert. Routed counts: `fetch_counts()` (dispatch protocol, or the replicated
-    // mode's shared-memory counts).
+    // mode's shared-memory counts). `split_l2_early`: a split shared expert's down projection may still go first.
     template <typename fetch_counts_t>
     CUTLASS_DEVICE void mainloop(const uint32_t& num_tokens, const uint8_t* sm_locality_domains,
-                                 const fetch_counts_t& fetch_counts) {
+                                 const fetch_counts_t& fetch_counts, const bool& split_l2_early = false) {
         const auto lane_idx = ptx::get_lane_idx();
         sm_locality_domain_idx = kNumLocalityDomains == 1 ? 0u : sm_locality_domains[ptx::get_sm_idx()];
 
         // Shared L2 tasks go before the routed tasks if one wave fits the dispatch gap, else at the tail
         constexpr uint32_t kNumSharedL2Clusters = SHARED_L2_SHAPE_N / BLOCK_N / 2 / kNumSharedSlices;
-        // (split shared expert: its down projection waits for every rank's h slice, so it never holds a cluster's
-        // pipeline ahead of the routed tasks)
-        const bool is_shared_l2_early = kNumSharedSlices == 1 and
+        // (split shared expert: its down projection waits for every rank's h slice, so by default it never holds a
+        // cluster's pipeline ahead of the routed tasks; at decode sizes the caller lets it go first, where it fills
+        // the router's window instead of the tail)
+        const bool is_shared_l2_early = (kNumSharedSlices == 1 or split_l2_early) and
                                         math::ceil_div(num_tokens, BLOCK_M) * kNumSharedL2Clusters <= kNumSMs / 2;
         if constexpr (kHasShared) {
             // Shared expert L1 tasks do not depend on dispatch.

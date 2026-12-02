@@ -1285,7 +1285,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 } else {
                     scheduler.fetch_expert_recv_count();
                 }
-            });
+            }, kReplicated and replicated.num_rows <= replicated.shared_early_rows);
             if (lane_idx == 0) ISO_TRACE(15);
         } else if constexpr (kReplicated) {
             // Complete the count barrier the dispatch warps arrived at
