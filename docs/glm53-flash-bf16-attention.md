@@ -706,6 +706,51 @@ export PYTHONPATH="$PWD:${SKYRL_REPO}"
 "$PY" -m pytest -q isoexec/ops/kda/glm_sm100/tests/test_fused_decode_gpu.py::test_convolution_row_dispatch_preserves_both_cache_buffers
 ~~~
 
+### Policy-matched input projection on real layer-0 activations
+
+The isolated projection consumes the output of the official BF16 embedding, four-stream mHC split and input normalization with deployment target batch 128. The decode cases use generated tokens at positions one and ten from two native four-layer SkyRL GSM8K B128 waves. Each wave held 32 unique prompts and four sampled responses per prompt. The prefill cases use two disjoint token windows from the ordered 128-prompt GSM8K manifest. These measurements use the same checkpoint-derived activations for all providers. Stock uses vLLM 0.33's unquantized GEMM and actual Q/K/V/beta/F-A/G-A weight order. The timed graph leaves both providers in their native physical output layout. The accuracy comparison reorders the stock columns afterward.
+
+| Individual packed input GEMM | Incumbent, µs | V4.1 DeepGEMM, µs | Stock, µs | Clean rounds |
+| --- | ---: | ---: | ---: | ---: |
+| H16, 128 decode rows | 12.54 | 14.34 | 10.37 | 9/9 |
+| H8, 128 decode rows | 12.42 | 12.42 | 10.37 | 9/9 |
+| H16, 79 decode rows | 12.53 | 12.42 | 12.42 | 9/9 |
+| H8, 167 decode rows | 12.55 | 12.42 | 14.46 | 9/9 |
+| H16, 256 prefill rows | 16.51 | 14.47 | 14.46 | 9/9 |
+| H8, 256 prefill rows | 14.40 | 12.41 | 10.37 | 9/9 |
+| H16, 512 prefill rows | 27.64 | 23.04 | 21.49 | 9/9 |
+| H8, 1024 prefill rows | 29.18 | 23.04 | 25.09 | 9/9 |
+| H32, 512 prefill rows | 44.58 | 40.96 | 41.44 | 9/9 |
+| H64, 512 prefill rows | 86.52 | 74.24 | 74.74 | 9/9 |
+| H16, 4096 prefill rows | 137.23 | 136.19 | 133.66 | 9/9 |
+| H8, 4096 prefill rows | 74.23 | 72.18 | 77.31 | 9/9 |
+| H16, 512 prefill rows, L2 sweep | 32.77 | 30.69 | 26.59 | 9/9 |
+| H8, 1024 prefill rows, L2 sweep | 32.77 | 26.59 | 28.64 | 9/9 |
+| H16, 4096 prefill rows, L2 sweep | 141.25 | 137.25 | 137.22 | 9/9 |
+| H8, 4096 prefill rows, L2 sweep | 81.89 | 77.79 | 83.94 | 9/9 |
+
+The large packed GEMM executes the same ascending 16-term tensor-core chain with FP32 accumulation and BF16 rounding. The threshold of 512 rows keeps smaller calls on the existing execution plan. Both weight views refer to one allocation, including eight extra zero rows at H8. The weights retain their addresses across live actor refreshes. The independent contraction and local FP32 O subtree both matched the frozen provider after changing and restoring Q weights.
+
+The complete layer comparison uses two windows of actual public prompts with their original sequence boundaries, truncating only the final prompt to meet the token budget. Every candidate output bit, convolution window and full KDA record matched the independently loaded frozen Python provider at both windows. The stock source executes its FlashKDA prefill with explicit CUDA RMSNorm. The result is the local BF16 O for stock and the policy FP32 subtree for TP4/8. The recorded relative L2 errors separately cover the output, post-prefill FP32 state and convolution. The table gives the median sum of CUDA activities in five rotating CUPTI rounds. The ledger also includes nine warmed eager CUDA-event intervals, which include host dispatch gaps.
+
+| Whole rank-local KDA prefill | Frozen, µs | Candidate, µs | Stock, µs | Candidate / stock | Clean CUPTI rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16, 512 tokens | 134.59 | 132.74 | 106.53 | 1.246× | 5/5 |
+| H8, 1024 tokens | 142.01 | 137.25 | 112.51 | 1.220× | 5/5 |
+| H16, 863 tokens | 205.44 | 201.44 | 141.89 | 1.420× | 5/5 |
+| H16, 4096 tokens | 657.82 | 655.80 | 490.37 | 1.337× | 5/5 |
+| H8, 4096 tokens | 358.42 | 354.24 | 285.89 | 1.239× | 5/5 |
+
+The independent real four-layer vLLM scheduler observed this provider on 102 eager packed calls with row counts [652, 659, 666, 667, 701, 704, 725, 730, 746, 773, 885, 1024]. The scheduler captured 24 smaller decode calls on the existing convolution/row path. The isolated input-GEMM tests separately exercised captured large-GEMM replays. It produced the existing token and chosen-FP32-logprob hash over 4096 outputs at B128, `99efe8f3c26c7fbfc2349518467d231c11fb88dabdb639b9351f76a0c91b485c`. Cold, hot-prefix and cache-reset checks matched the whole-sequence trainer oracle. The rank-local timings exclude cross-rank transport. [Inputs, source IDs, measured samples and stock checks](glm53-flash-bf16-attention-native.jsonl)
+
+Use the official four-layer slice, public GSM8K input manifest and pinned environment from the runbook. For the isolated decode comparison, save the two generated trajectory files from a stock four-layer B128 run. Use a checkout at the preceding convolution/row release for the full-layer control.
+
+```bash
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_real_input.py --checkpoint "$slice" --heads 16 --rows 128 --phase decode --prompts "$gsm128" --trajectories "$stock/bs128-r0-trajectories.jsonl" "$stock/bs128-r1-trajectories.jsonl"
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_real_prefill.py --checkpoint "$slice" --control-tree "$frozen" --prompts "$gsm128" --heads 16 --rows 4096 --profile
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --gsm-inputs "$gsm128" --requests 128 --max-batched-tokens 1024 --gsm-waves 3 --expect causal --expect-kda fused --expect-kda-prefill packed --expect-kda-roots --expect-persistent-moe --expect-kda-convolution --expect-kda-input-gemm
+```
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)

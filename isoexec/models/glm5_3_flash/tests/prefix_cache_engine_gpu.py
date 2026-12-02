@@ -49,7 +49,7 @@ def micro():
 
 def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None,
         kda_prefill=None, persistent_moe=False, kda_roots=False, max_batched_tokens=256, gsm_waves=1,
-        ablate_kda_root=False, o_control_tree=None, kda_convolution=False):
+        ablate_kda_root=False, o_control_tree=None, kda_convolution=False, kda_input_gemm=False):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -150,6 +150,31 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             return expert_forward(bank, x)
         BoundExperts.__call__ = trace_experts
 
+    packed_inputs, input_gemms = [], []
+    if kda_input_gemm:
+        from contextvars import ContextVar
+        from isoexec.ops.kda.glm_sm100 import engine as kda_engine
+        from isoexec.ops.mm.deepgemm_sm100 import segtree
+
+        current_input = ContextVar("kda_packed_input", default=None)
+        original_input, original_chain = kda_engine._packed_input_projection, segtree.linear
+
+        def trace_input(shard, x):
+            packed_inputs.append((x.shape[0], torch.cuda.is_current_stream_capturing()))
+            previous = current_input.set(shard.w_in_aligned)
+            try:
+                return original_input(shard, x)
+            finally:
+                current_input.reset(previous)
+
+        def trace_input_chain(x, weight, segments, **kwargs):
+            current = current_input.get()
+            if current is not None:
+                assert weight is current and segments == 1 and kwargs.get("noswap") is False
+                input_gemms.append((x.shape[0], torch.cuda.is_current_stream_capturing()))
+            return original_chain(x, weight, segments, **kwargs)
+
+        kda_engine._packed_input_projection, segtree.linear = trace_input, trace_input_chain
     root_calls, projection_calls = [], []
     if kda_roots:
         from contextvars import ContextVar
@@ -390,6 +415,12 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         print("GLM_KDA_ROOTS", json.dumps(dict(calls=len(root_calls), captures=sum(cap for _, _, _, cap in root_calls),
               rows=sorted({n for n, _, _, _ in root_calls}), all_calls=len(projection_calls),
               all_captures=sum(cap for _, _, cap in projection_calls))), flush=True)
+    if kda_input_gemm:
+        assert input_gemms and input_gemms == [call for call in packed_inputs if call[0] >= 512]
+        assert any(rows < 512 for rows, _ in packed_inputs)
+        print("GLM_KDA_INPUT_GEMM", json.dumps(dict(calls=len(input_gemms),
+              captures=sum(cap for _, cap in input_gemms), rows=sorted({n for n, _ in input_gemms}),
+              all_calls=len(packed_inputs), all_rows=sorted({n for n, _ in packed_inputs}))), flush=True)
     if kda_prefill:
         assert {mode for mode, _, _ in prefill_calls} == {kda_prefill}, prefill_calls
         assert max(rows for _, rows, _ in prefill_calls) >= 128
