@@ -52,6 +52,7 @@ def main():
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--control-tree", type=Path, required=True)
     p.add_argument("--control-cuda", action="store_true", help="load and compare both actual KDA kernel libraries")
+    p.add_argument("--whole-chunks", action="store_true", help="use complete 64-token prompt chunks for a no-pruning control")
     p.add_argument("--prompts", type=Path, required=True)
     p.add_argument("--heads", type=int, choices=(8, 16, 32, 64), required=True)
     p.add_argument("--rows", type=int, required=True)
@@ -68,6 +69,11 @@ def main():
         libraries["frozen"], identity["cuda"] = frozen_kda_extension(a.control_tree)
         libraries["candidate"] = ops.extension()
     records = json.loads(a.prompts.read_bytes())["prompts"]
+    if a.whole_chunks:
+        if a.rows % 64:
+            p.error("--whole-chunks requires a token budget divisible by 64")
+        records = [dict(record, ids=record["ids"][:64 * (len(record["ids"]) // 64)])
+                   for record in records if len(record["ids"]) >= 64]
     first = prompt_window(records, a.rows)
     second = prompt_window(records[len(first[2]):], a.rows)
     windows = first, second
@@ -160,7 +166,7 @@ def main():
     print(json.dumps(dict(
         scope="official packed prompt layer-0 prefill through local O, eager dispatch and separate CUPTI totals",
         checkpoint=str(a.checkpoint), slice_sha256=digest((a.checkpoint / "official-slice-receipt.json").read_bytes()),
-        control=identity, heads=a.heads, tokens_per_window=a.rows, prompt_rows=[w[2] for w in windows],
+        control=identity, heads=a.heads, whole_chunks=a.whole_chunks, tokens_per_window=a.rows, prompt_rows=[w[2] for w in windows],
         lengths=[w[1] for w in windows], held_input_sha256=[tensor_hash(x) for x in hidden],
         manifest_sha256=digest(a.prompts.read_bytes()), native_gemm=binding, stock_prefill=native.kda_prefill_backend,
         policy_target_batch=128, weight_refresh_and_restore=True, bitwise_record_window_and_local_output=True,
