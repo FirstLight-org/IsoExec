@@ -1961,18 +1961,26 @@ sm100_bf16_mega_moe_impl(void* y,
                     }
                     wait_peers();
                 }
-                const auto producers = workspace.get_isoexec_producers_done_ptr();
-                isoexec_replicated::wait([&]() { return isoexec_replicated::ld_acquire_sys(producers) >= system_target; }, [&]() {
-                    if (lane_idx == 0)
-                        printf("IsoExec MegaMoE replicated combine timeout: rank=%u producers=%llu expected=%llu tag=%llu\n",
-                               sym_buffer.rank_idx, static_cast<unsigned long long>(*producers),
-                               static_cast<unsigned long long>(system_target), static_cast<unsigned long long>(launch_tag));
-                });
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-                if (ISOEXEC_MEGA_TRACE and epilogue_warp_idx == 0 and lane_idx == 0) ISO_TRACE(22);
-                wait_peers();
             }
-            for (uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx; item < num_items; item += kNumSMs * kNumEpilogueWarps) {
+            // Broadcast (decode): the first chunk is folded twice, a dry pass on whatever the buffers hold while the last
+            // producers finish (its result goes to this rank's unused push region and is never read), then for real;
+            // the dry pass brings the fold's instructions and translations in, so the real one runs warm
+            bool dry = broadcast and epilogue_warp_idx * kNumSMs + sm_idx < num_items;
+            bool produced = false;
+            for (uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx; item < num_items; ) {
+                if (not dry and not produced) {
+                    const auto producers = workspace.get_isoexec_producers_done_ptr();
+                    isoexec_replicated::wait([&]() { return isoexec_replicated::ld_acquire_sys(producers) >= system_target; }, [&]() {
+                        if (lane_idx == 0)
+                            printf("IsoExec MegaMoE replicated combine timeout: rank=%u producers=%llu expected=%llu tag=%llu\n",
+                                   sym_buffer.rank_idx, static_cast<unsigned long long>(*producers),
+                                   static_cast<unsigned long long>(system_target), static_cast<unsigned long long>(launch_tag));
+                    });
+                    asm volatile("fence.proxy.async.global;" ::: "memory");
+                    if (ISOEXEC_MEGA_TRACE and epilogue_warp_idx == 0 and lane_idx == 0) ISO_TRACE(22);
+                    wait_peers();
+                    produced = true;
+                }
                 const uint32_t token_idx = item / kNumCombineChunks;
                 const uint32_t chunk_idx = item - token_idx * kNumCombineChunks;
                 const uint32_t row = combine_row_begin + token_idx;
@@ -1983,7 +1991,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 const uint32_t num_routed = __popc(routed_mask);
                 const uint32_t num_contributions = num_routed + (kNumSharedExperts > 0 ? 1u : 0u);
 
-                ++ iso_combined;
+                if (not dry) ++ iso_combined;
 
                 // Fixed order: routed slots by ascending global expert id, then the shared expert (slot k)
                 uint32_t order[kNumMaxContributions];
@@ -2035,7 +2043,8 @@ sm100_bf16_mega_moe_impl(void* y,
                     }
                 }
 
-                const auto local_ptr = math::advance_ptr<uint8_t>(y, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_idx * kCombineChunkBytes);
+                const auto local_ptr = dry ? out_row_ptr(0) + chunk_idx * kCombineChunkBytes :
+                                       math::advance_ptr<uint8_t>(y, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_idx * kCombineChunkBytes);
                 const auto peer_ptr = out_row_ptr(row) + chunk_idx * kCombineChunkBytes;
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumVecsPerLane; ++ i) {
@@ -2055,6 +2064,11 @@ sm100_bf16_mega_moe_impl(void* y,
                     }
                 }
                 __syncwarp();
+                if (dry) {
+                    dry = false;            // the same chunk again, for real
+                } else {
+                    item += kNumSMs * kNumEpilogueWarps;
+                }
             }
 
             // Count this CTA into every rank's combiner counter once its pushes are visible system-wide (a broadcast
