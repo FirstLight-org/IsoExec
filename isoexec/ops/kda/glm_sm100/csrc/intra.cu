@@ -142,27 +142,44 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   __syncthreads(); 
 
   // ---------------------------------------------------------------- P3: kg, qg, kd, E(G_L)
-  #pragma unroll 4
-  for (int it = 0; it < 16; ++it) {
+  // Thread per (row, 8-channel chunk): k^ / q^ / kg chunks and the qg / kd / carry rows as 16-byte words, G and
+  // G_L as two float4; each channel's value is the same scale2e / scale2 of the same words.
+  #pragma unroll 2
+  for (int it = 0; it < 4; ++it) {
     const int task = it * NT + tid;
-    const int j = task >> 6, c0 = 2 * (task & 63);
-    const uint32_t kp = *reinterpret_cast<const uint32_t *>(&Kh.at(j, c0));
-    const float2 Gj = *reinterpret_cast<const float2 *>(G + j * D + c0);
-    const float eg0 = decay0(Gj.x), eg1 = decay0(Gj.y);
-    *reinterpret_cast<uint32_t *>(&Kg.at(j, c0)) = scale2e(kp, eg0, eg1);
+    const int j = task >> 4, ch = task & 15, c0 = 8 * ch;
+    const uint4 k8 = *reinterpret_cast<const uint4 *>(Kh.chunk(j, ch));
+    const uint32_t kw[4] = {k8.x, k8.y, k8.z, k8.w};
+    const float4 g0 = *reinterpret_cast<const float4 *>(G + j * D + c0);
+    const float4 g1 = *reinterpret_cast<const float4 *>(G + j * D + c0 + 4);
+    const float2 Gj[4] = {make_float2(g0.x, g0.y), make_float2(g0.z, g0.w), make_float2(g1.x, g1.y), make_float2(g1.z, g1.w)};
+    float eg[8];
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) { eg[2 * w] = decay0(Gj[w].x); eg[2 * w + 1] = decay0(Gj[w].y); }
+    *reinterpret_cast<uint4 *>(Kg.chunk(j, ch)) = make_uint4(scale2e(kw[0], eg[0], eg[1]), scale2e(kw[1], eg[2], eg[3]),
+                                                             scale2e(kw[2], eg[4], eg[5]), scale2e(kw[3], eg[6], eg[7]));
     if (j < r) {
-      const uint32_t qp = *reinterpret_cast<const uint32_t *>(&Qh.at(j, c0));
-      const float2 GL = *reinterpret_cast<const float2 *>(G + (r - 1) * D + c0);
+      const uint4 q8 = *reinterpret_cast<const uint4 *>(Qh.chunk(j, ch));
+      const float4 l0 = *reinterpret_cast<const float4 *>(G + (r - 1) * D + c0);
+      const float4 l1 = *reinterpret_cast<const float4 *>(G + (r - 1) * D + c0 + 4);
+      const float2 GL[4] = {make_float2(l0.x, l0.y), make_float2(l0.z, l0.w), make_float2(l1.x, l1.y), make_float2(l1.z, l1.w)};
       const int64_t gi = (int64_t(wb) + j) * rowH + hoff + c0;
-      *reinterpret_cast<uint32_t *>(p.ws.QG + gi) = scale2e(qp, eg0, eg1);
-      *reinterpret_cast<uint32_t *>(p.ws.KD + gi) = scale2(kp, GL, Gj);
+      *reinterpret_cast<uint4 *>(p.ws.QG + gi) = make_uint4(scale2e(q8.x, eg[0], eg[1]), scale2e(q8.y, eg[2], eg[3]),
+                                                            scale2e(q8.z, eg[4], eg[5]), scale2e(q8.w, eg[6], eg[7]));
+      *reinterpret_cast<uint4 *>(p.ws.KD + gi) = make_uint4(scale2(kw[0], GL[0], Gj[0]), scale2(kw[1], GL[1], Gj[1]),
+                                                            scale2(kw[2], GL[2], Gj[2]), scale2(kw[3], GL[3], Gj[3]));
       if (cr) {   // the open rows' k^ and G ; the open block's ki^b (rows below the block)
-        *reinterpret_cast<uint32_t *>(carry_field(Carry::KB, Rec::KB) + (j * D + c0) * 2) = kp;
-        *reinterpret_cast<float2 *>(carry_field(Carry::GB, Rec::GB) + (j * D + c0) * 4) = Gj;
+        *reinterpret_cast<uint4 *>(carry_field(Carry::KB, Rec::KB) + (j * D + c0) * 2) = k8;
+        *reinterpret_cast<float4 *>(carry_field(Carry::GB, Rec::GB) + (j * D + c0) * 4) = g0;
+        *reinterpret_cast<float4 *>(carry_field(Carry::GB, Rec::GB) + (j * D + c0 + 4) * 4) = g1;
         const int bo = (r - 1) >> 4;
-        if (KI_STORED && bo >= 1 && (r & 15) && j < 16 * bo)
-          *reinterpret_cast<uint32_t *>(carry_field(Carry::KI, Rec::KI) + (j * D + c0) * 2) =
-              scale2(kp, *reinterpret_cast<const float2 *>(G + 16 * bo * D + c0), Gj);
+        if (KI_STORED && bo >= 1 && (r & 15) && j < 16 * bo) {
+          const float4 b0 = *reinterpret_cast<const float4 *>(G + 16 * bo * D + c0);
+          const float4 b1 = *reinterpret_cast<const float4 *>(G + 16 * bo * D + c0 + 4);
+          *reinterpret_cast<uint4 *>(carry_field(Carry::KI, Rec::KI) + (j * D + c0) * 2) =
+              make_uint4(scale2(kw[0], make_float2(b0.x, b0.y), Gj[0]), scale2(kw[1], make_float2(b0.z, b0.w), Gj[1]),
+                         scale2(kw[2], make_float2(b1.x, b1.y), Gj[2]), scale2(kw[3], make_float2(b1.z, b1.w), Gj[3]));
+        }
       }
     }
   }
