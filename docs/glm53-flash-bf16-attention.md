@@ -840,6 +840,20 @@ Check the earlier direct-publication provider at `50579d26d7829b57adcf24b9f6d0eb
 "$PY" scripts/bench_glm_flash_bf16_attention_kda_crossed_state.py --control-tree "$frozen" --batch 67 --heads 16 --mutate-metadata
 ```
 
+### Reusing a rounded triangular coefficient in prefill
+
+For an engine prefill, `ca7d74c5` stores each rounded FP32 lower coefficient `KK[j,i] * beta[j]` when its product becomes available. The triangular solves use that value at each original position in the FMA chains and trees. The unchanged recomputation path supplies raw KK to backward. A whole 64-row chunk has 2,016 strict lower entries. The old scalar program can evaluate up to 65,024 coefficient products across its four diagonal and three earlier-block solves, before compiler and warp-level reuse. The candidate passed synchronized smoke, graph and trainer checks over all 64 residues at H8 and H16, and an H8 explicit gate test with signed beta, positive zero and negative zero.
+
+The five-round paired CUPTI medians below are in microseconds. The complete rank-local measurement includes official BF16 layer-0 weights and both real GSM8K prompt windows through local O. The intra column isolates the row-preparation kernel. On both 4096-token ragged workloads and the held-out 863-token case, the candidate increased complete layer latency. The ordinary provider keeps evaluating the rounded coefficient in its consumers. [Commands, raw timings, bitwise comparisons and input provenance](glm53-flash-bf16-attention-native.jsonl)
+
+| Rank-local prefill | Frozen layer | Candidate layer | Stock layer | Frozen intra | Candidate intra |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16, 863 tokens | 195.52 | 196.51 | 141.79 | 67.01 | 67.58 |
+| H16, 4096 tokens | 591.36 | 592.22 | 489.60 | 198.27 | 199.26 |
+| H8, 4096 tokens | 328.03 | 330.14 | 285.34 | 112.32 | 112.73 |
+| H16, 2048 tokens whole chunks | 306.27 | 305.50 | 256.83 | 86.91 | 86.02 |
+| H8, 2048 tokens whole chunks | 171.81 | 171.14 | 151.78 | 44.10 | 43.33 |
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)
