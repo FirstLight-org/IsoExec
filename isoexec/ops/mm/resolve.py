@@ -15,6 +15,25 @@ def resolve(op: str, *, site: str, **unused: Any):
                      why="which provider serves mm is not something a caller supplies; it IS the op.")
     if op != "mm":
         raise refuse(op, site=site, asked={}, on_offer=("mm",), why="the mm family states one op id.")
+    from isoexec.ops import _op_class
+
+    op_class = _op_class.requested()
+    if op_class is not None:
+        # The heterogeneous class: one recipe, the same impl id and digest on both devices. The provider is
+        # installed here if the process has not done so yet, so the record never names a kernel that is not
+        # the one ``matmul_persistent`` reaches.
+        from isoexec.ops.mm import hetero_recipe as recipe
+        from isoexec.ops.mm.hetero_gemm import provider
+        from isoexec.ops.mm.trainer import mm_trainer, pin_recorded_impl
+
+        provider.install(op_class)
+        impl = pin_recorded_impl()
+        if impl != recipe.IMPL_ID:
+            raise refuse(op, site=site, asked={"op_class": op_class}, on_offer=(recipe.IMPL_ID,),
+                         why=f"the installed mm provider answers {impl!r}; another provider was installed over the class's.")
+        return resolution(op, impl, mm_trainer, provider=f"ops.mm.mm_{op_class}", site=site,
+                          inputs={"recipe_digest": recipe.digest(), "segment_policy": recipe.SEGMENT_POLICY,
+                                  "row_leaves": recipe.ROW_LEAVES})
     from isoexec.ops._dispatch import current_arch
     if current_arch() == "sm100":
         from isoexec.ops.mm.mm_sm100 import segments

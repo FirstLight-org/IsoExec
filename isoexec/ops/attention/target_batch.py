@@ -64,7 +64,14 @@ def schedule_record() -> dict[str, Any]:
     from isoexec.ops.attention.mla_sm100 import fwd as mla
     from isoexec.ops.attention.mla_sm100 import spec as mla_spec
 
+    from isoexec.ops import _op_class
+
+    # An explicitly requested op class adds its record (twin class id, each covered op's recipe id, version and
+    # digest); with none requested the record is what it was. The same comparison then refuses a class on one
+    # party only, or two parties bound to different recipes.
+    op_class = _op_class.record()
     return {
+        **({} if op_class is None else {"op_class": op_class}),
         "policy": schedule_policy.VERSION,
         "gqa_sm100": {
             "target_batch": gqa_spec.TARGET_BATCH,

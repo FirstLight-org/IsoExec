@@ -214,6 +214,14 @@ def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torc
     M, _ = x.shape
     N, _ = w.shape
 
+    if sched == HETERO_SCHED:
+        # The heterogeneous op class (ops/mm/hetero_recipe): this rank's m adjacent segments are an aligned
+        # subtree of the recipe's tree; the class's own kernel evaluates it (FP32 node, or the rounded root when
+        # the whole tree is local). No value is rounded below the root.
+        if leaf_dtype != torch.float32:
+            raise ValueError("pik: the heterogeneous GEMM recipe has FP32 leaves (ISOEXEC_PIK_LEAF_DTYPE=fp32)")
+        return _hetero_side().row_parallel_node(x, w, m_leaves, out)
+
     if sched == "sm90seg":
         # ops/mm/mm_sm90 leaf mode: one launch writes this rank's node (the bf16 leaf itself at m == 1),
         # each leaf one ascending wgmma chain over its leaf_k slice, the tree over the m leaves in fp32.
@@ -315,6 +323,25 @@ def _sched_key(M, N, leaf_k, m_leaves):
     # the same bits, so a mis-bucketed choice costs time and never correctness.
     mb = 1 << max(0, (M - 1).bit_length())
     return (mb, N, leaf_k, m_leaves)
+
+
+#: The schedule of the heterogeneous op class: its own kernels, no admission race (no other schedule is a
+#: cross-device twin, so none may be picked however fast it is).
+HETERO_SCHED = "hetero"
+
+
+def _hetero_class():
+    """The explicitly requested op class (ops/_op_class.py), or None -- the default, where nothing here changes."""
+    from isoexec.ops import _op_class
+
+    return _op_class.requested()
+
+
+def _hetero_side():
+    from isoexec.core.op_class_env import DEVICE_ARCH
+    from isoexec.ops.mm.hetero_gemm import binding
+
+    return binding.side(DEVICE_ARCH[_hetero_class()])
 
 
 def sm90_node_dtype(m_leaves: int, leaf_dtype) -> torch.dtype:
@@ -489,6 +516,8 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     small M favours split-K, whose leaf parallelism fills the machine.
     """
 
+    if _hetero_class() is not None:
+        return HETERO_SCHED
     if leaf_dtype is None:
         leaf_dtype = out.dtype if out.dtype == torch.bfloat16 else torch.float32
     # The output of multiple BF16 leaves is FP32; output dtype alone does not identify the plan.
@@ -550,6 +579,14 @@ def ti_gemm(
 
     leaf_k = plan.leaf_k(k_full)
     m_leaves = plan.leaves_per_rank(tp_size)
+    if schedule is None and _hetero_class() is not None:
+        from isoexec.ops.mm import hetero_recipe
+
+        if plan.num_leaves != hetero_recipe.ROW_LEAVES or plan.bf16_leaves:
+            raise ValueError(
+                f"pik: plan (leaves={plan.num_leaves}, leaf dtype={plan.leaf_dtype}) is not the heterogeneous GEMM "
+                f"recipe's row-parallel tree ({hetero_recipe.ROW_LEAVES} FP32 leaves over the global K)")
+        hetero_recipe.rank_segments(k_full, tp_size)  # K % (16 * leaves) == 0, tp | leaves
 
     # With bf16 leaves, a rank whose partial is itself a leaf (m == 1) stays bf16 all the way, wire included.
     # With m > 1 the partial is an internal tree node, and internal nodes are always fp32: rounding one would

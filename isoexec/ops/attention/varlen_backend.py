@@ -46,7 +46,12 @@ def paged_cache_contract():
     from isoexec.core.arch import ARCH
     from isoexec.ops._dispatch import FAMILIES
 
+    from isoexec.core import op_class_env
+    from isoexec.ops import _op_class
+
     package = FAMILIES["gqa"].archs.get(ARCH)
+    if op_class_env.requested_name() is not None:  # explicit op class: its package states the contract
+        package = _op_class.SEAM_PACKAGES["gqa"][op_class_env.class_for_arch(ARCH)]
     return None if package is None else importlib.import_module(f"isoexec.ops.{package}.integration")
 
 

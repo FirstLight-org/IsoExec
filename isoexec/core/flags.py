@@ -1478,6 +1478,36 @@ FLAGS: List[Flag] = [
         "ISOEXEC_DEEPGEMM_BUILD_VERBOSE", "0", ("both",),
         "vendored DeepGEMM host extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
+    # The heterogeneous op class (core/op_class_env.py, ops/_op_class.py). Off unless set.
+    Flag(
+        "ISOEXEC_OP_CLASS", "", ("both",),
+        "the heterogeneous op class: sm90_100 (Hopper side), sm100_90 (Blackwell side) or hetero (the side of "
+        "the process's device); unset selects the device's arch family",
+        FUNCTION, (TRAIN, ENGINE),
+        notes="Explicit selection only. The two sides of a deployment name DIFFERENT values by design (or both "
+        "name `hetero`), so the literal is not what is compared: ops/_op_class.record() (twin class id plus "
+        "each covered op's recipe id, version and digest) is, and require_same_record refuses a difference. An op "
+        "the class does not implement refuses at resolution; an explicit side on the other generation's device "
+        "refuses at the first read.",
+    ),
+    Flag(
+        "ISOEXEC_OP_CLASS_INCOMPLETE", "0", ("both",),
+        "development switch: ops the heterogeneous op class does not implement resolve to the device's arch family",
+        FUNCTION, (TRAIN, ENGINE),
+        notes="Logged once per op ([ISOEXEC-OP-CLASS] INCOMPLETE FAMILY) and listed in the class record; "
+        "require_same_record refuses any party that ran with it, so it cannot be part of a cross-device run.",
+    ),
+    Flag(
+        "ISOEXEC_HETERO_BUILD_DIR", "", ("both",),
+        "external build cache of the vendored heterogeneous-class kernels", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; the subdirectory is keyed by the SHA-256 of the vendored tree, the arch, torch and the "
+        "CUTLASS revision (ops/_hetero_build.py).",
+    ),
+    Flag(
+        "ISOEXEC_HETERO_BUILD_VERBOSE", "0", ("both",),
+        "heterogeneous-class compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
 ]
 
 
@@ -1566,6 +1596,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MM_SM90_PDL",
     "ISOEXEC_MM_SM90_SEGTREE",
     "ISOEXEC_MODEL_PATH",
+    "ISOEXEC_OP_CLASS_INCOMPLETE",
     "ISOEXEC_MOE_AFTER_FC2_GATHER",
     "ISOEXEC_MOE_AFTER_FC2_OWNER",
     "ISOEXEC_MOE_COMBINE_BLOCK_H",
@@ -1582,6 +1613,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_PIK_OWNER_COMBINE",
     "ISOEXEC_MOE_ROUTER_O2",
     "ISOEXEC_NATIVE_NORM_MEMO",
+    "ISOEXEC_OP_CLASS_INCOMPLETE",
     "ISOEXEC_PACKED_META_CACHE",
     "ISOEXEC_PIK",
     "ISOEXEC_PIK_AR_CROSSOVER",
@@ -1623,6 +1655,11 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_VLLM_EXACT_SLEEP": "engine sleep level / host-backup policy; the bytes a forward reads after the "
                                 "weight update are the same at level 1 and exact level 2, so processes may differ",
     "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
+    "ISOEXEC_OP_CLASS": "the two sides of a heterogeneous deployment name different values by design (sm90_100 on "
+                        "Hopper, sm100_90 on Blackwell); what must agree is ops/_op_class.record(), compared by "
+                        "require_same_record",
+    "ISOEXEC_HETERO_BUILD_DIR": "a filesystem cache location; the build key hashes the vendored sources",
+    "ISOEXEC_HETERO_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "FA_CLC": "read at import by vendored FlashAttention-4 utils.py for its forward's scheduler; no vendored "
               "backward path reads it",
     "FA_DISABLE_2CTA": "read at import by vendored FlashAttention-4 utils.py; the SM100 GQA backward takes its "

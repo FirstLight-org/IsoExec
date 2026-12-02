@@ -14,6 +14,18 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/mm/mm_sm90/tests/test_leaves_gpu.py",
         "isoexec/ops/mm/mm_sm90/tests/test_integration_gpu.py",
     ),
+    # The heterogeneous op class (sm90_100 on Hopper, sm100_90 on Blackwell): the batteries compare each side's
+    # outputs with the OTHER device's committed hashes (ops/*/hetero_*/oracle) and prove the invariances.
+    "mm.dense.hetero_gemm_segtree_v1": (
+        "isoexec/ops/mm/mm_sm90_100/tests/test_b200_oracle_gpu.py",
+        "isoexec/ops/mm/mm_sm90_100/tests/test_invariance_gpu.py",
+        "isoexec/ops/mm/mm_sm100_90/tests/test_h100_twin_gpu.py",
+    ),
+    "attention.gqa_hetero_attn_segtree_v1": (
+        "isoexec/ops/attention/gqa_sm90_100/tests/test_b200_oracle_gpu.py",
+        "isoexec/ops/attention/gqa_sm90_100/tests/test_seam_gpu.py",
+        "isoexec/ops/attention/gqa_sm100_90/tests/test_h100_twin_gpu.py",
+    ),
     "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
     "attention.gqa_sm90_segsplit_v1": (
         "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",

@@ -239,6 +239,10 @@ def install_trainer_kernels(
 
     rec["arch_impls"] = resolved()  # the whole resolution, in the launch receipt
     rec.update(install_arch_impls())
+    from isoexec.ops import _op_class
+
+    if _op_class.requested() is not None:  # explicit op class only: its side, twin and recipe digests
+        rec["op_class"] = _op_class.side_record()
     _INSTALLED.update(rec)
     return dict(rec)
 @torch.no_grad()

@@ -96,6 +96,9 @@ def mm_vendored(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def _live_impl_id(provider) -> str:
+    hetero = getattr(provider, "_isoexec_hetero_impl", None)
+    if hetero:  # the heterogeneous op class's provider (ops/mm/hetero_gemm/provider.py), either side
+        return hetero
     if getattr(provider, "_isoexec_sm100", False):
         return "sm100_tcgen05_segtree"
     if getattr(provider, "_isoexec_sm90_segtree", False):

@@ -73,6 +73,7 @@ def kernel_package(seam: str, *, op: str, site: str) -> str:
     """
     from isoexec.ops import _dispatch
 
+    _dispatch._class_guard(seam, site=site)
     package = _dispatch.selected(seam)
     if package is None:
         raise ResolutionError(
@@ -133,6 +134,12 @@ def resolve(op: str, *, site: str, **facts: Any) -> BoundOp:
     Selection facts and recorded BoundOp.inputs have separate roles; some values appear in both."""
     family = op.split(".", 1)[0]
     package = FAMILY_PACKAGES.get(family)
+    if package is not None:
+        # An explicitly requested op class (none by default) refuses every op it does not implement, before
+        # the family could answer with the device's arch kernel (ops/_op_class.py).
+        from isoexec.ops import _op_class
+
+        _op_class.guard(op, site=site)
     if package is None:
         raise ResolutionError(
             f"{site}: no ops family resolves op id {op!r} (families that do: {sorted(FAMILY_PACKAGES)}); "

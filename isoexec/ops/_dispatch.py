@@ -100,9 +100,43 @@ def selected(family: str) -> str | None:
     alternatives = fam.alternatives.get(arch)
     if alternatives and fam.choice is not None:
         pkg = alternatives.get(fam.choice(), pkg)
+    # An explicitly requested op class (ops/_op_class.py; none by default) replaces the arch family's package
+    # for the seams it covers. A seam it does not cover keeps its arch package HERE, so enumeration
+    # (resolved(), the registry key, declarations) stays total; the places that USE a seam's kernels call
+    # ``_class_guard`` and refuse there.
+    pkg = _class_package(family) or pkg
     if pkg is not None:
         _assert_proven(pkg, arch)
     return pkg
+
+
+def _class_package(family: str) -> str | None:
+    from isoexec.ops import _op_class
+
+    return _op_class.seam_package(family)
+
+
+def _class_guard(family: str, *, site: str) -> None:
+    """Refuse (or, under the development switch, announce) the use of an arch-family seam inside an op class."""
+    from isoexec.ops import _op_class
+
+    if _op_class.requested() is not None and _op_class.seam_package(family) is None:
+        _op_class.guard_seam(family, selected(family), site=site)
+
+
+def _class_skips_install(family: str) -> bool:
+    """True when an op class is requested, ``family`` is outside it and the development switch is off: the arch
+    family's process-wide rebind is then not applied (every op of the seam refuses at resolution instead). With
+    the switch on, the install proceeds and is announced."""
+    from isoexec.core import op_class_env
+    from isoexec.ops import _op_class
+
+    if _op_class.requested() is None or _op_class.seam_package(family) is not None:
+        return False
+    if not op_class_env.incomplete_allowed():
+        return True
+    _op_class.guard_seam(family, selected(family), site=f"ops/_dispatch.install_arch_impls({family!r})")
+    return False
 
 
 def declarations(family: str):
@@ -113,6 +147,7 @@ def declarations(family: str):
 
 def backend_module(family: str, module: str, *, reference: bool = False):
     """Resolve a seam's module through the architecture table."""
+    _class_guard(family, site=f"ops/_dispatch.backend_module({family!r}, {module!r})")
     pkg = selected(family)
     if pkg is None:
         if not reference:
@@ -176,6 +211,9 @@ def install_arch_impls() -> dict[str, bool]:
     for family, fam in sorted(FAMILIES.items()):
         pkg = selected(family)
         if pkg is not None and "install" in fam.verbs:
+            if _class_skips_install(family):
+                out[pkg] = False  # outside the requested op class: not installed; its ops refuse at resolution
+                continue
             out[pkg] = bool(_integration(pkg).install())
     return out
 

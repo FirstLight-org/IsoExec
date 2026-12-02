@@ -23,12 +23,37 @@ def _num_leaves() -> int:
             "set it to the largest TP either the trainer or the engine will ever run (and no larger "
             "-- every extra leaf is pure cost), and set it identically on both sides."
         )
+    if _hetero_class() is not None:
+        from isoexec.ops.mm import hetero_recipe
+
+        if g != hetero_recipe.ROW_LEAVES:
+            raise ValueError(
+                f"ISOEXEC_PIK_LEAVES={g} under ISOEXEC_OP_CLASS={_hetero_class()}: the heterogeneous GEMM recipe "
+                f"publishes {hetero_recipe.ROW_LEAVES} row-parallel segments (ops/mm/hetero_recipe.ROW_LEAVES); "
+                f"another leaf count is another recipe digest on both devices."
+            )
     return g
+
+
+def _hetero_class():
+    """The explicitly requested op class (ops/_op_class.py), or None: the default, where nothing below changes."""
+    from isoexec.ops import _op_class
+
+    return _op_class.requested()
 
 
 def _leaf_dtype() -> torch.dtype:
     # The manifest pins the resolved value, so trainer and engine cannot split on it.
     s = os.environ.get("ISOEXEC_PIK_LEAF_DTYPE", "bf16").lower()
+    if _hetero_class() is not None:
+        # hetero_gemm_segtree_v1 rounds once, at the root: its row-parallel leaves are FP32 on both devices
+        # (the class's default when the variable is unset; an explicit bf16 is refused).
+        if "ISOEXEC_PIK_LEAF_DTYPE" not in os.environ or s in ("fp32", "float32", "f32"):
+            return torch.float32
+        raise ValueError(
+            f"ISOEXEC_PIK_LEAF_DTYPE={s!r} under ISOEXEC_OP_CLASS={_hetero_class()}: the heterogeneous GEMM recipe "
+            f"has FP32 row-parallel leaves (one rounding, at the root); bf16 leaves are another numerical program."
+        )
     if s in ("bf16", "bfloat16"):
         return torch.bfloat16
     if s in ("fp32", "float32", "f32"):
