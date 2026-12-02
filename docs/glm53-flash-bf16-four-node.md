@@ -78,6 +78,14 @@ allocator=$("$PY" -c 'import importlib.util; print(importlib.util.find_spec("vll
 sha256sum "$allocator"
 ```
 
+#### The runtime relative to SkyRL's own environment
+
+The `fl-integration` branch starts from SkyRL main at `9cbb1bc0` (November 20, 2026) and leaves its `uv.lock` unchanged, so `make setup-dev` installs the wheels that `uv sync --extra megatron` installs in that SkyRL checkout. These are torch 2.14.0+cu130, vLLM 0.33.0, Megatron-Core 0.21.0+ed9c2c8c1, Megatron-Bridge 0.8.0+7171584b, TransformerEngine 2.19.0, FlashInfer 0.7.2.post1, Triton 3.8.0, NCCL 2.30.7, cuDNN 9.24.0.43 and Ray 2.57.0 on CPython 3.12.13. Setup replaces exactly one of them. It installs transformers 5.22.0 in place of the lock's 5.16.1, because IsoExec's conversion of the GLM-5.3 checkpoint needs `core_model_loading.Split`, which 5.16.1 lacks. Both arms run in this one runtime, so the native arm also runs with transformers 5.22.0. The local validation of both arms used exactly this package set.
+
+SkyRL main has since moved to Ray 2.60.1 (#2825, November 30), which also adds `grpcio-reflection` and drops the lock's second protobuf. No other locked package differs. A cluster that already runs SkyRL main's environment, or its `anyscale/ray:2.60.1-py312-cu130` image, therefore differs from the validated runtime in Ray and in transformers. Ray schedules the processes and carries no tensor of either arm, so it does not change the arms' numerics or kernels.
+
+Prefer the runtime above and start Ray from it, as steps 6 and 9 do with `$RUNTIME/venv/bin/ray`. Ray requires the driver, the daemons and the workers to run one Ray version on one CPython patch release, so a Ray cluster that runs SkyRL main's image cannot host drivers from this runtime. If the site must use its existing SkyRL main environment instead, install transformers 5.22.0 into it with the hash from `environments/default.toml`, keep the SkyRL checkout at the pinned `fl-integration` commit and run both arms in that same environment. The launcher checks the SkyRL checkout's `uv.lock` but not the installed versions, and each arm's `inputs.json` records the installed torch, vLLM, Megatron, TransformerEngine, FlashInfer, Triton, transformers and Ray versions. Report the Ray version with the results in that case. Fix whatever breaks under Ray 2.60.1 in SkyRL's `fl-integration` branch, or in IsoExec's `glm5.3` branch for IsoExec code, and record the fix's commit in the results.
+
 ### 4. Stage and record the inputs
 
 On one node, download the BF16 release at its pinned revision, write the checkpoint manifest and generate the full GSM8K train and validation parquet files. Both arms consume the same files.
