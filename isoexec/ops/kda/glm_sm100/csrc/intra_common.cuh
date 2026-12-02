@@ -278,8 +278,8 @@ __device__ __forceinline__ void diag_products(const T128 &Kh, const T128 &Qh, co
 // `psave` (optional) receives the P rows of block `save_block` ([16][P_COLS] fp32, rows of that block) before
 // the next round overwrites them: an open chunk's record needs them for its next rows.
 __device__ __forceinline__ void x_solve(const float *KK, const float *beta, float *X, float *P, int tid,
-                                        float *psave = nullptr, int save_block = -1) {
-  if (tid < 64) {   // phase a: column m of diagonal block B
+                                        float *psave = nullptr, int save_block = -1, int rows = 64) {
+  if (tid < rows) {   // phase a: column m of diagonal block B
     const int B = tid >> 4, mm = tid & 15, m = 16 * B + mm;
     float xcol[16];
     #pragma unroll
@@ -300,7 +300,7 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
   }
   __syncthreads();
   #pragma unroll 1
-  for (int B = 1; B < 4; ++B) {   // phase b: the earlier-block entries, block by block
+  for (int B = 1; 16 * B < rows; ++B) {   // phase b: the earlier-block entries, block by block
     const int n = 16 * 16 * B;    // entries (j in block B, m < 16 B)
     for (int idx = tid; idx < n; idx += NT) {
       const int jj = idx / (16 * B), m = idx - jj * (16 * B), j = 16 * B + jj;
@@ -329,8 +329,8 @@ __device__ __forceinline__ void x_solve(const float *KK, const float *beta, floa
 }
 
 // xu = rn(X (*) beta_i) into a [64][64] bf16 tile (+0 above the diagonal).
-__device__ __forceinline__ void make_xu(const float *X, const float *beta, const T64 &Xu, int tid) {
-  for (int idx = tid; idx < 64 * 32; idx += NT) {
+__device__ __forceinline__ void make_xu(const float *X, const float *beta, const T64 &Xu, int tid, int rows = 64) {
+  for (int idx = tid; idx < rows * 32; idx += NT) {
     const int j = idx >> 5, i0 = 2 * (idx & 31);
     const float x0 = i0 <= j ? X[j * LS + i0] : 0.f;
     const float x1 = i0 + 1 <= j ? X[j * LS + i0 + 1] : 0.f;

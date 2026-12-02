@@ -51,6 +51,9 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   
   const int t0 = p.plan.chunk_tok[chunk];
   const int r = p.plan.chunk_rows[chunk], lo = REC ? p.plan.chunk_lo[chunk] : 0, wb = p.plan.chunk_wb[chunk];
+  // Prior 16-row blocks feed later blocks, never the reverse. Compute the entire
+  // final live block, including its padded P rows exported to the engine record.
+  const int live_rows = REC ? (r + 15) & ~15 : 64;
   const int seq = p.plan.chunk_seq[chunk];
   const bool records = REC;
   // the open chunk's rows [0, lo) come from the input record; the last chunk's open rows go to the carry
@@ -148,12 +151,13 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
     for (int i = tid; i < 16 * P_COLS; i += NT) reinterpret_cast<float *>(cr + Carry::PB)[i] = 0.f;
 
   // ---------------------------------------------------------------- P5: off-diagonal KK and Mq (G's last use)
-  offdiag_products<true>(Kh, Qh, G, KK, Mq, warp, lane);
+  const int pair_block = warp == 0 ? 1 : (warp < 3 ? 2 : 3);
+  if (16 * pair_block < live_rows) offdiag_products<true>(Kh, Qh, G, KK, Mq, warp, lane);
   __syncthreads(); 
   // ---------------------------------------------------------------- P4: diagonal blocks (delta over G)
   delta_in_place(G, tid);
   __syncthreads();
-  diag_products<true>(Kh, Qh, G, KK, Mq, warp, lane);
+  if (16 * (warp >> 1) < live_rows) diag_products<true>(Kh, Qh, G, KK, Mq, warp, lane);
   __syncthreads(); 
 
   // ---------------------------------------------------------------- v into q^'s space (async), Mq out
@@ -169,10 +173,10 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   // ---------------------------------------------------------------- P6/P7: X solve (G is dead), xu
   float *X = reinterpret_cast<float *>(smem + OFF_X);
   float *P = reinterpret_cast<float *>(smem + OFF_P);
-  x_solve(KK, beta, X, P, tid, cr ? reinterpret_cast<float *>(cr + Carry::PB) : nullptr, cr ? (r - 1) >> 4 : -1);
+  x_solve(KK, beta, X, P, tid, cr ? reinterpret_cast<float *>(cr + Carry::PB) : nullptr, cr ? (r - 1) >> 4 : -1, live_rows);
   
   const T64 Xu{reinterpret_cast<uint16_t *>(smem + OFF_XU)};
-  make_xu(X, beta, Xu, tid);
+  make_xu(X, beta, Xu, tid, live_rows);
   if (p.save_X) {   // backward recompute: X, KK (fp32), kg rows
     const int64_t rH64 = int64_t(H) * 64, h64 = int64_t(h) * 64;
     for (int idx = tid; idx < 64 * 64; idx += NT) {
@@ -215,7 +219,7 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
   // ---------------------------------------------------------------- P8: u, w (CHAIN64^b(j))
   const T128 &Vt = Qh;
   const T128 Ws{reinterpret_cast<uint16_t *>(smem + OFF_KK)};
-  {
+  if (16 * (warp & 3) < live_rows) {
     const int mt = warp & 3, ch = warp >> 2;
     float u[8][4] = {}, w[8][4] = {};
     #pragma unroll
