@@ -357,6 +357,7 @@ def _hetero_class():
 
 
 _HETERO_PLAN_OK: set = set()
+_HETERO_SIDES: dict = {}
 
 
 def _hetero_plan_check(num_leaves: int, bf16_leaves: bool, k_full: int, tp_size: int) -> None:
@@ -379,6 +380,36 @@ def _hetero_plan_check(num_leaves: int, bf16_leaves: bool, k_full: int, tp_size:
         raise ValueError(f"pik: plan (leaves={num_leaves}) is not the heterogeneous GEMM recipe's row-parallel tree: "
                          f"the schedule policy gives {want} segments at d_max = {num_leaves}, K = {k_full}")
     _HETERO_PLAN_OK.add(key)
+
+
+_HETERO_NODE_M: dict = {}
+
+
+def _hetero_node(cls, x, w, plan, tp_size, k_full, out):
+    """``ti_gemm`` under the heterogeneous op class. The plan's leaves ARE the recipe's schedule: d_max (= the
+    declared leaf count) shards of the policy's G segments each (hetero_recipe.row_segments), FP32 below the
+    root. There is one schedule (``HETERO_SCHED``: the class kernel on this rank's aligned subtree), so nothing
+    is picked: everything a (plan, K, TP) decides is validated once and memoized, and a call is one lookup."""
+    assert x.ndim == 2 and w.ndim == 2, "expected 2-D x [M,K] and w [N,K]"
+    k_local = x.shape[1]
+    assert k_local == w.shape[1], f"K mismatch: x has {k_local}, w has {w.shape[1]}"
+    if k_full is None:
+        k_full = k_local * tp_size
+    key = (plan.num_leaves, plan.bf16_leaves, k_full, tp_size)
+    m_leaves = _HETERO_NODE_M.get(key)
+    if m_leaves is None:
+        plan.validate(k_full, tp_size)
+        _hetero_plan_check(plan.num_leaves, plan.bf16_leaves, k_full, tp_size)
+        m_leaves = _HETERO_NODE_M[key] = plan.leaves_per_rank(tp_size)
+    assert k_local == k_full // tp_size, \
+        f"x/w have K_local={k_local} but plan says {k_full}//{tp_size}={k_full // tp_size}"
+    if out is None:
+        out = torch.empty((x.shape[0], w.shape[0]), device=x.device, dtype=torch.float32)
+    _BF16_LEAVES[0] = False
+    side = _HETERO_SIDES.get(cls)
+    if side is None:
+        side = _HETERO_SIDES[cls] = _hetero_side()
+    return side.row_parallel_node(x, w, m_leaves, out, leaves=plan.num_leaves)
 
 
 def _hetero_side():
@@ -610,6 +641,10 @@ def ti_gemm(
     ``x: [M, K_local]``, ``w: [N, K_local]`` -> ``[M, N]``. At tp_size == 1 this is already the final result;
     above it, feed the output to ``pik.allreduce.tree_all_reduce``, which applies the remaining tree levels.
     """
+    if schedule is None:
+        cls = _hetero_class()
+        if cls is not None:
+            return _hetero_node(cls, x, w, plan, tp_size, k_full, out)
     assert x.ndim == 2 and w.ndim == 2, "expected 2-D x [M,K] and w [N,K]"
     M, k_local = x.shape
     N, k_local_w = w.shape
@@ -623,12 +658,6 @@ def ti_gemm(
 
     leaf_k = plan.leaf_k(k_full)
     m_leaves = plan.leaves_per_rank(tp_size)
-    if schedule is None and _hetero_class() is not None:
-        from isoexec.ops.mm import hetero_recipe
-
-        # The plan's leaves ARE the recipe's schedule: d_max (= the declared leaf count) shards of the policy's
-        # G segments each (hetero_recipe.row_segments), FP32 below the root. Memoized: not on the per-call path.
-        _hetero_plan_check(plan.num_leaves, plan.bf16_leaves, k_full, tp_size)
 
     # With bf16 leaves, a rank whose partial is itself a leaf (m == 1) stays bf16 all the way, wire included.
     # With m > 1 the partial is an internal tree node, and internal nodes are always fp32: rounding one would

@@ -124,7 +124,7 @@ class Side:
             return out if out is not None else torch.empty((M, N), dtype=out_dtype, device=a.device)
         if path not in ("auto", "decode", "arch", "plan"):
             raise ValueError(f"path must be auto, decode, arch or plan (got {path!r})")
-        if self.arch == "sm90" and (path == "plan" or (path == "auto" and not knobs)):
+        if self.arch == "sm90" and (path == "plan" or (path == "auto" and not knobs and M > DECODE_MAX_M)):
             # Hopper ownership table (plans.py): which kernel variant and launch geometry serve this shape.
             plan = knobs.get("plan") if path == "plan" else plans.pick(M, N, K, S, out_dtype == torch.float32)
             if plan is not None:
@@ -143,17 +143,24 @@ class Side:
             self.arch_ext().gemm(a, w, out, knobs.get("tile", 0), knobs.get("cl", 0), knobs.get("grid", 0),
                                  knobs.get("group", 0), knobs.get("ka", 0), S, knobs.get("splits", 0))
             return out
-        # sm90: CUTLASS's TMA epilogue needs a 16-byte output row pitch. Otherwise compute round-up(N) columns
-        # against W padded with zero rows and drop the extra columns: output column j reads only W row j, so
-        # the real columns' chains are untouched (upstream api.gemm; costs one copy of W, rare shapes only).
+        # sm90: CUTLASS's TMA epilogue needs a 16-byte output row pitch and refuses an unaligned N. Output column
+        # j reads only W row j, so an unaligned N is two launches into one aligned buffer: the aligned prefix of
+        # W as it is (a view), and the last N % align columns against a zero-padded 8-row tail of W. (Upstream's
+        # api.gemm pads the WHOLE of W per call -- a 21 MB copy for the 27B GDN in-proj at column TP 8,
+        # N = 2060: 72 us against 13 us for the aligned neighbour at M = 64.) Rare shapes only; same chains.
         align = 8 if out_dtype == torch.bfloat16 else 4
         n_pad = -(-N // align) * align
         args = (knobs.get("cfg", -1), knobs.get("swizzle", 0), knobs.get("raster", 0), S, knobs.get("splits", 0))
         if n_pad != N:
-            w_pad = torch.zeros((n_pad, K), dtype=w.dtype, device=w.device)
-            w_pad[:N] = w
+            n0 = N - N % align
             buf = torch.empty((M, n_pad), dtype=out_dtype, device=a.device)
-            self.arch_ext().gemm(a, w_pad, buf, n_pad, *args)
+            if n0:
+                self.arch_ext().gemm(a, w[:n0], buf, n0, *args)
+            w_tail = torch.zeros((align, K), dtype=w.dtype, device=w.device)
+            w_tail[:N - n0] = w[n0:]
+            tail = torch.empty((M, align), dtype=out_dtype, device=a.device)
+            self.arch_ext().gemm(a, w_tail, tail, align, -1, 0, 0, S, 0)
+            buf[:, n0:] = tail
             if out is None:
                 return buf[:, :N].contiguous()
             out.copy_(buf[:, :N])
@@ -164,9 +171,45 @@ class Side:
         return out
 
     # ------------------------------------------------------------------ recipe entry points
+    @lru_cache(maxsize=8192)
+    def _fast(self, M: int, N: int, K: int, S: int, f32: bool):
+        """The launch ``gemm(path="auto")`` makes for this shape, as one prevalidated callable ``fn(a, w, out)``
+        (None: take ``gemm``, which pads, refuses and explains). Host cost only: a decode-batch rank node is a
+        ~5 us kernel, and ``gemm``'s per-call checks, plan lookup and argument plumbing were as much again."""
+        if self.arch != "sm90" or M <= 0 or N <= 0 or N % (4 if f32 else 8) or K <= 0 or K % recipe.K_ALIGN:
+            return None
+        if S < 1 or S & (S - 1) or S > recipe.MAX_SEGMENTS or (S > 1 and K % (recipe.K_STEP * S)):
+            return None
+        if M <= DECODE_MAX_M:
+            dec = self.decode_ext().gemm
+            return lambda a, w, out: dec(a, w, out, 0, 0, 0, S)
+        ext = self.arch_ext()
+        plan = plans.pick(M, N, K, S, f32)
+        kind, *args = plans.parse(plan) if plan is not None else ("auto",)
+        if kind == "owned" and plans.owned_ok(K, S):
+            run, (pid, swizzle, raster) = self.plan_ext().run, args
+            return lambda a, w, out: run(a, w, out, pid, S, swizzle, raster)
+        if kind == "dec":
+            dec = self.decode_ext().gemm
+            return lambda a, w, out: dec(a, w, out, 0, 0, 0, S)
+        cfg, splits, swizzle, raster = args if kind == "vendored" else (-1, 0, 0, 0)
+        if kind == "vendored" and splits and ext.config_cannot(cfg, K, S, splits):
+            cfg, splits, swizzle, raster = -1, 0, 0, 0
+        gemm = ext.gemm
+        return lambda a, w, out: gemm(a, w, out, N, cfg, swizzle, raster, S, splits)
+
     def mm(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """``matmul_persistent`` convention: ``a[M, K] @ b[K, N]`` with ``b = W.t()``; an unsharded K axis."""
         w = b.t()
+        if (a.dtype is torch.bfloat16 and w.dtype is torch.bfloat16 and a.dim() == 2 and w.dim() == 2 and a.is_cuda
+                and w.is_cuda and a.is_contiguous() and w.is_contiguous() and a.shape[1] == w.shape[1]):
+            M, K = a.shape
+            N = w.shape[0]
+            fn = self._fast(M, N, K, _column_segments(K), False)
+            if fn is not None:
+                out = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+                fn(a, w, out)
+                return out
         return self.gemm(a, w, torch.bfloat16, segments=_column_segments(a.shape[1]))
 
     def row_parallel_node(self, x: torch.Tensor, w: torch.Tensor, m: int, out: torch.Tensor, *,
@@ -188,6 +231,14 @@ class Side:
             raise UnsupportedGemm(
                 f"hetero GEMM: a rank holding {m} of {leaves} row-parallel segments emits an FP32 node; "
                 f"rounding below the root would make the bits depend on the TP degree")
+        if (x.dtype is torch.bfloat16 and w.dtype is torch.bfloat16 and w.dim() == 2 and x.is_cuda and w.is_cuda
+                and x.is_contiguous() and w.is_contiguous() and out.is_contiguous() and w.shape[1] == K_local
+                and (out.dtype is torch.float32 or out.dtype is torch.bfloat16)
+                and out.shape == (x.shape[0], w.shape[0])):
+            fn = self._fast(x.shape[0], w.shape[0], K_local, m, out.dtype is torch.float32)
+            if fn is not None:
+                fn(x, w, out)
+                return out
         return self.gemm(x, w, out.dtype, segments=m, out=out)
 
 
