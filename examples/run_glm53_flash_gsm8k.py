@@ -22,6 +22,18 @@ from pathlib import Path
 import sys
 
 
+def native_vllm_plugins():
+    """The vLLM plugins a stock SkyRL install loads: every installed one (of every ``vllm.*`` entry-point group, which
+    ``VLLM_PLUGINS`` filters alike) except IsoExec's."""
+    from importlib.metadata import entry_points
+
+    found = entry_points()
+    names = sorted({e.name for group in found.groups if group.startswith("vllm.") for e in found.select(group=group)
+                    if e.value.split(":")[0].split(".")[0] != "isoexec"})
+    # An empty VLLM_PLUGINS loads nothing (vLLM splits it into one empty name), which is still not stock SkyRL.
+    return ",".join(names)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -30,6 +42,8 @@ def main():
     parser.add_argument("--deployment", type=Path, required=True)
     parser.add_argument("--gpus", type=int, required=True, help="GPUs per node given to this run")
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--record-config", type=Path, metavar="PATH",
+                        help="write the validated SkyRL configuration (JSON) before launching or exiting")
     parser.add_argument("overrides", metavar="key=value", nargs="*")
     args = parser.parse_args()
     model = str(args.checkpoint.resolve())
@@ -100,11 +114,12 @@ def main():
           else "routed experts trained (the recipe's set)") + "; " + projection_audit, flush=True)
     worker_env = {"ISOEXEC_GLM53_DEPLOYMENT": deployment_path, "ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS": freeze}
     for name in ("ISOEXEC_GLM53_GROUPED_BF16", "ISOEXEC_GLM53_EP_OVERLAP", "ISOEXEC_GLM53_PROFILE", "ISOEXEC_GLM53_OPERAND_DIGEST", "ISOEXEC_PREBUILT_DIR", "ISOEXEC_PREBUILT_ONLY",
-                 "GLM_VLLM_EVENTS", "OMP_NUM_THREADS", "SKYRL_FROZEN_OFFLOAD_DIR", "SKYRL_ROLLOUT_AUDIT_LOG",
-                 "WANDB_ENTITY", "WANDB_RUN_GROUP", "WANDB_DIR", "WANDB_MODE",
+                 "ISOEXEC_DG_JIT_SEAL", "ISOEXEC_LOAD_TIMERS_DIR", "GLM_VLLM_EVENTS", "OMP_NUM_THREADS", "SKYRL_FROZEN_OFFLOAD_DIR", "SKYRL_ROLLOUT_AUDIT_LOG",
+                 "SKYRL_STEP_METRICS_JSONL", "WANDB_ENTITY", "WANDB_RUN_GROUP", "WANDB_DIR", "WANDB_MODE",
                  "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL", "CUDA_DEVICE_MAX_CONNECTIONS",
                  "NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "FLA_TILELANG", "SKYRL_WORKER_NCCL_TIMEOUT_IN_S",
-                 "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VLLM_USE_V2_MODEL_RUNNER", "VLLM_USE_BREAKABLE_CUDAGRAPH"):
+                 "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VLLM_USE_V2_MODEL_RUNNER", "VLLM_USE_BREAKABLE_CUDAGRAPH",
+                 "VLLM_USE_AOT_COMPILE"):
         if name in os.environ:
             worker_env[name] = os.environ[name]
     config = {
@@ -192,6 +207,14 @@ def main():
         config.update({"trainer.policy.megatron_config." + k: v for k, v in native_settings.items()})
         del config["isoexec"]
         config["trainer.extra_runtime_env_vars"] = {k: v for k, v in worker_env.items() if not k.startswith("ISOEXEC_")}
+        # Stock SkyRL: no IsoExec variable in this process or what it starts, and vLLM loads every installed general
+        # plugin except IsoExec's, so the native engines never import isoexec (its import alone would honor an
+        # ISOEXEC_PREBUILT_DIR from the Ray daemons and move their Triton and DeepGEMM caches).
+        for name in [name for name in os.environ if name.startswith("ISOEXEC_")]:
+            del os.environ[name]
+        plugins = native_vllm_plugins()
+        os.environ["VLLM_PLUGINS"] = plugins
+        config["trainer.extra_runtime_env_vars"]["VLLM_PLUGINS"] = plugins
         # A colocated Ray service may have been started by a previous IsoExec job.
         os.environ["VLLM_ISOEXEC_REGISTERED"] = "0"
         config["trainer.extra_runtime_env_vars"]["VLLM_ISOEXEC_REGISTERED"] = "0"
@@ -201,13 +224,19 @@ def main():
     overrides = [f"{key}={json.dumps(value, separators=(',', ':'))}" for key, value in config.items()]
     overrides.extend(args.overrides)
     os.environ.setdefault("NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "512")
-    if args.validate_only:
+    if args.validate_only or args.record_config:
+        from dataclasses import asdict
+
         from skyrl.train.config import SkyRLTrainConfig
         from skyrl.train.utils import validate_cfg
 
-        validate_cfg(SkyRLTrainConfig.from_cli_overrides(overrides))
-        print("SkyRL configuration validated")
-        return
+        cfg = SkyRLTrainConfig.from_cli_overrides(overrides)
+        validate_cfg(cfg)
+        if args.record_config:
+            args.record_config.write_text(json.dumps(asdict(cfg), indent=1, sort_keys=True, default=str) + "\n")
+        print("SkyRL configuration validated", flush=True)
+        if args.validate_only:
+            return
     os.environ.setdefault("RAY_ADDRESS", "auto")
     os.execv(sys.executable, [sys.executable, "-m", "skyrl.train.entrypoints.main_base", *overrides])
 

@@ -1,4 +1,5 @@
 """Observe actual GPUModelRunner V2 requests, cache admissions, and completed replay calls."""
+from collections import Counter
 from contextvars import ContextVar
 import functools
 import importlib.abc
@@ -99,15 +100,70 @@ def publish(old, self, request, num_tokens, retention_interval):
     return result
 
 
-def loaded_model(old, worker, *args, **kwargs):
-    from isoexec.models.glm5_3_flash.serving_receipt import worker_identity
+def isoexec_modules():
+    """The isoexec modules this process has imported. A native-arm process must have none."""
+    return sorted(name for name in sys.modules if name == "isoexec" or name.startswith("isoexec."))
 
+
+def _type_name(obj):
+    return f"{type(obj).__module__}.{type(obj).__qualname__}"
+
+
+def native_identity(worker):
+    """The stock vLLM worker's receipt, with the keys of IsoExec's ``worker_identity``, read without importing
+    isoexec: a native engine never loads it (``isoexec``'s import alone would honor IsoExec settings)."""
+    import torch
+    from vllm.distributed import get_tp_group
+
+    model = worker.get_model()
+    providers, layers, routed, groups = Counter(), [], [], set()
+    for layer in model.modules():
+        if _type_name(layer) == "vllm.models.glm5next.common.model.Glm5NextDecoderLayer":
+            layers.append(layer.layer_idx)
+            if type(layer.mlp).__name__ == "Glm5NextMoE":
+                routed.append(layer.layer_idx)
+                groups.add(layer.mlp.ep_group)
+                method = layer.mlp.experts.routed_experts.quant_method
+                kernel = getattr(method, "moe_kernel", None)
+                providers[_type_name(getattr(kernel, "fused_experts", None) or method)] += 1
+    rank = torch.distributed.get_rank()
+    ep = {tuple(torch.distributed.get_process_group_ranks(g)) if g is not None else (rank,) for g in groups}
+    cfg = worker.vllm_config
+    return dict(model=_type_name(model), package=getattr(getattr(model, "source", None), "package", None),
+                layers=sorted(layers), routed=sorted(routed), expert_providers=dict(providers), program=None,
+                rank=rank, tp_members=list(get_tp_group().ranks), ep_members=list(next(iter(ep))) if len(ep) == 1 else [],
+                gpu_uuid=str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid),
+                dtype=str(cfg.model_config.dtype), cache_dtype=str(cfg.cache_config.cache_dtype),
+                checkpoint=str(cfg.model_config.model), deployment=None, worker_model_source=None)
+
+
+def isoexec_engine():
+    # The IsoExec arm's launcher registers its plugin in every engine worker; the native arm sets 0.
+    return os.environ.get("VLLM_ISOEXEC_REGISTERED") == "1"
+
+
+def loaded_model(old, worker, *args, **kwargs):
     result = old(worker, *args, **kwargs)
     if not kwargs.get("load_dummy_weights") and "Glm5NextForConditionalGeneration" in (
             (worker.vllm_config.additional_config or {}).get("isoexec", {}).get("raw_model_config", {}).get("architectures", [])
             or getattr(worker.vllm_config.model_config.hf_config, "architectures", []) or []):
-        emit("loaded_model", **worker_identity(worker))
+        if isoexec_engine():
+            from isoexec.models.glm5_3_flash.serving_receipt import worker_identity
+
+            record = worker_identity(worker)
+        else:
+            record = native_identity(worker)
+        emit("loaded_model", **record, isoexec_engine=isoexec_engine(), isoexec_modules=len(isoexec_modules()),
+             isoexec_examples=isoexec_modules()[:5])
     return result
+
+
+def slept(old, worker, *args, **kwargs):
+    # Once per colocated step: the engine sleeps for the trainer. Records that no later code imported isoexec.
+    names = isoexec_modules()
+    emit("engine_modules", pid=os.getpid(), isoexec_engine=isoexec_engine(), isoexec_modules=len(names),
+         isoexec_examples=names[:5])
+    return old(worker, *args, **kwargs)
 
 
 def warmed_model(old, worker, *args, **kwargs):
@@ -132,7 +188,7 @@ def placement_hook(side):
 
 hooks = {
     "vllm.v1.worker.gpu_worker": [("Worker", "init_device", placement_hook("engine")),
-                                ("Worker", "load_model", loaded_model)],
+                                ("Worker", "load_model", loaded_model), ("Worker", "sleep", slept)],
     "skyrl.backends.skyrl_train.workers.megatron.megatron_worker": [
         ("MegatronPolicyWorkerBase", "init_model", placement_hook("trainer"))],
     "vllm.v1.core.single_type_kv_cache_manager": [("MambaManager", "_cache_partial_tail_block", publish)],
