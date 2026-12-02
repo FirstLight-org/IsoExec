@@ -1330,5 +1330,93 @@
    "native_hit_rate_percent": "44-59",
    "source": "/raid/user_data/akj2/glm53-attn/bench/claude-staging/pair-20261202T025614/{isoexec,native}.log"
   }
+ },
+ "copy_on_write_chunked": {
+  "script": "/raid/user_data/akj2/glm53-attn/bench/claude-kda-rec/cow/cow_chunked.py",
+  "card": 5,
+  "note": "vLLM's own copy_kv_cache_blocks_inplace over chunks of pairs with at most 256 MiB gathered; replaces the in-place Triton kernel and its warm-up hook",
+  "microbenchmark": {
+   "chunk_bytes": 268435456,
+   "arena": "4,096 blocks of 3 MiB (one TP4 rank at 12 GiB), three views of the shared arena, stored 189,456 B record",
+   "steps": {
+    "816_pairs": {
+     "pairs": 816,
+     "identical_arena": true,
+     "unchunked_ms": [
+      22.147,
+      22.03,
+      22.023,
+      21.998,
+      22.124
+     ],
+     "chunked_ms": [
+      22.311,
+      22.174,
+      22.224,
+      22.245,
+      22.17
+     ],
+     "unchunked_peak_extra_mib": 2448.01,
+     "chunked_peak_extra_mib": 255.0
+    },
+    "3007_pairs": {
+     "pairs": 3007,
+     "identical_arena": true,
+     "unchunked_ms": [
+      80.903,
+      80.958,
+      80.881,
+      80.929,
+      80.923
+     ],
+     "chunked_ms": [
+      81.517,
+      81.78,
+      81.516,
+      81.486,
+      81.482
+     ],
+     "unchunked_peak_extra_mib": 9021.05,
+     "chunked_peak_extra_mib": 255.0
+    }
+   },
+   "tight_1.9GiB_free": {
+    "free_gib": 1.9,
+    "pairs": 816,
+    "chunked": "completed",
+    "unchunked": "OutOfMemoryError: CUDA out of memory. Tried to allocate 2.39 GiB. GPU 0 has a total capacity of 178.34 GiB of which 1.90 GiB is free. Incl"
+   }
+  },
+  "wave_start_fraction": {
+   "pairs": 3007,
+   "chunked_ms_median": 81.517,
+   "bs128_wave_s": 16.0,
+   "fraction": 0.00509
+  },
+  "four_layer_serving": {
+   "check": {
+    "requests": 128,
+    "sampled_tokens": 130585,
+    "different_float32": 0,
+    "max_abs_nats": 0.0,
+    "wire_fp32_sha256": "e633aa8aea6d6d8db47be23b2cb5d373473fdc24966a72e75b874051073fd349",
+    "measured_serving": "/raid/user_data/akj2/glm53-attn/bench/claude-kda-rec/check4l-20261202T155657"
+   },
+   "prefix_probe_consumed": {
+    "cold": 0,
+    "repeat": 128,
+    "warm": 128,
+    "reset": 0
+   },
+   "prefix_probe_identical_to": "/raid/user_data/akj2/glm53-attn/bench/claude-kda-prefill/check4l-20261202T144600",
+   "wave": {
+    "seconds": 7.221604739000001,
+    "generated": 130585,
+    "scheduler_steps": 1834,
+    "peak_running_requests": 128,
+    "preemptions": 78,
+    "lookup_hit_tokens": 12736
+   }
+  }
  }
 }

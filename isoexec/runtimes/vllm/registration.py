@@ -329,7 +329,7 @@ def register_plugin() -> None:
     from isoexec.runtimes.vllm.vllm_patches import patch_vllm_mamba_split_block_size
 
     patch_vllm_mamba_split_block_size()
-    # Prefix-cache copy-on-write copies each block in place instead of gathering every source block first.
+    # Prefix-cache copy-on-write runs vLLM's own copy over chunks of pairs, so its gathered temporary stays bounded.
     from isoexec.runtimes.vllm.kv_block_copies import install as install_kv_block_copies
 
     install_kv_block_copies()
