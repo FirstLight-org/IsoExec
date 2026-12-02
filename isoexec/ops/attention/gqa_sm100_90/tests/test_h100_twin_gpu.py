@@ -6,6 +6,8 @@ shared decode / reference kernels built for sm_100a:
 
 * the committed B200 bundle (upstream's own Blackwell run), directly and through IsoExec's two cores;
 * the invariance matrix (trainer rows == paged prefill == continuation == decode rows);
+* the v2 kernels' variable-length entry (per-sequence lengths, paged K/V read in place) against the vendored
+  reference, and CUDA-graph capture of the two cores replayed over other lengths;
 * IsoExec's variable-length scenarios against ``oracle/h100_attn_isoexec.json``, which the Hopper side wrote:
   the cross-device comparison through the cores. A mismatch there is this side refusing the twin claim.
 
@@ -50,6 +52,22 @@ def test_invariance_matrix():
     print(f"\n[gqa_sm100_90] INVARIANCE: {out}")
     assert out["checks"] > 380
     assert {c.rsplit(":", 1)[1] for c in out["head_shard_tp_cases"]} == {"tp2", "tp4", "tp8"}
+
+
+def test_variable_lengths_inside_the_kernels_equal_the_vendored_reference():
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.in_kernel(_side(), progress=print)
+    print(f"\n[gqa_sm100_90] IN-KERNEL: {out}")
+    assert out["checks"] > 1500 and out["kernel_calls"] > 750
+
+
+def test_cores_are_captured_in_cuda_graphs_and_replayed_over_other_lengths():
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.capture(_side())
+    print(f"\n[gqa_sm100_90] CAPTURE: {out}")
+    assert out["replays"] >= 15
 
 
 def test_scenarios_equal_the_hopper_written_bundle():

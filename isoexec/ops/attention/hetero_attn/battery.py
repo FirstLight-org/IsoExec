@@ -3,9 +3,14 @@
 Each function takes a ``binding.Side`` and returns a dict of counts; every relation that fails is collected and
 raised together at the end (``Failures``).
 
-``oracle``      every record of the committed Blackwell bundle: the kernels directly, and -- for the records that
-                are the recipe's own configuration -- the paged and packed cores
+``oracle``      every record of the committed Blackwell bundle: the vendored dense kernels and the v2 kernels'
+                variable-length entry (packed and paged), and -- for the records that are the recipe's own
+                configuration -- the paged and packed cores
 ``invariance``  the bitwise relations the class claims on one device, around every tile / segment boundary
+``in_kernel``   the v2 kernels' variable-length entry against the vendored reference, one sequence at a time:
+                mixed lengths, paged caches with hostile garbage, signed-zero values, q_len </>/= k_len, SEG and
+                exp-variant sweeps, batch composition
+``capture``     CUDA-graph capture of the two cores, replayed over other lengths and block tables
 ``scenarios``   IsoExec's variable-length scenarios; compared with the Hopper-written twin bundle when present
 """
 
@@ -69,6 +74,46 @@ def paged_call(side: Side, q_rows, kc, vc, table, q_lens, k_lens, scale, impl="a
     return out
 
 
+def varlen_impls(max_q: int, Hq: int, Hkv: int) -> list[str]:
+    return ["reference", "arch", "auto"] + (["decode"] if max_q * (Hq // Hkv) <= DECODE_MAX_ROWS else [])
+
+
+def dense_reference(side: Side, q, k, v, q_lens, k_lens, scale, **kw):
+    """The rows everything must equal: every sequence ALONE as one dense rectangle through the vendored mma.sync
+    reference (``q`` packed over ``q_lens``, ``k``/``v`` packed over ``k_lens``; K/V past a sequence's keys are
+    the +0 a standalone call sees). -> ``(out [T, Hq, D], lse [T, Hq])``. A sequence without keys: +0 / -inf."""
+    outs, lses, qa, ka = [], [], 0, 0
+    for ql, kl in zip(q_lens, k_lens):
+        ql, kl = int(ql), int(kl)
+        if ql and kl:
+            o, lse = side.attention(q[qa:qa + ql][None], k[ka:ka + kl][None], v[ka:ka + kl][None], scale=scale,
+                                    impl="reference", **kw)
+            outs.append(o[0])
+            lses.append(lse[0].t())
+        elif ql:
+            outs.append(torch.zeros((ql, q.shape[1], q.shape[2]), dtype=q.dtype, device=q.device))
+            lses.append(torch.full((ql, q.shape[1]), float("-inf"), dtype=torch.float32, device=q.device))
+        qa += ql
+        ka += kl
+    if not outs:
+        return q[:0].clone(), torch.empty((0, q.shape[1]), dtype=torch.float32, device=q.device)
+    return torch.cat(outs), torch.cat(lses).contiguous()
+
+
+def varlen_packed(side: Side, q, k, v, q_lens, k_lens, scale, *, impl="auto", **kw):
+    """The v2 entry, packed K/V: ``(out, lse)``."""
+    dev = q.device
+    return side.varlen(q, k, v, _cu(q_lens, dev), _cu(k_lens, dev), None, scale=scale,
+                       max_seqlen_q=max(list(q_lens) + [0]), max_seqlen_k=max(list(k_lens) + [0]), impl=impl, **kw)
+
+
+def varlen_paged(side: Side, q, kc, vc, table, q_lens, k_lens, scale, *, impl="auto", **kw):
+    """The v2 entry, paged K/V (the page must hold whole key tiles): ``(out, lse)``."""
+    dev = q.device
+    return side.varlen(q, kc, vc, _cu(q_lens, dev), _i32(k_lens, dev), table, scale=scale,
+                       max_seqlen_q=max(list(q_lens) + [0]), max_seqlen_k=max(list(k_lens) + [0]), impl=impl, **kw)
+
+
 # ----------------------------------------------------------------------------- the Blackwell hash bundle
 
 
@@ -83,7 +128,7 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
     """
     recs = corpus.oracle()
     t = _Tally("B200 oracle (attention)")
-    n = via_paged = via_packed = 0
+    n = via_paged = via_packed = via_varlen = 0
     cached = (None, None)
     for cid in sorted(recs, key=lambda c: (c.split("|")[0], c)):
         r = recs[cid]
@@ -107,6 +152,22 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
             t.eq(o, r["out_o"], f"{cid}:{impl}:out")
             t.eq(lse, r["out_lse"], f"{cid}:{impl}:lse")
             ref = (o, lse) if impl == "reference" else ref
+        # the v2 kernels' variable-length entry on the same record (B sequences of Sq queries over Sk keys, at the
+        # record's mask, SEG and exp variant): packed K/V, and a paged cache of whole-tile pages read in place
+        pq, pk, pv = q.reshape(B * Sq, Hq, D), k.reshape(B * Sk, Hkv, D), v.reshape(B * Sk, Hkv, D)
+        want_o, want_l = ref[0].reshape(B * Sq, Hq, D), ref[1].permute(0, 2, 1).reshape(B * Sq, Hq)
+        vkw = dict(seg_keys=r["seg_keys"], causal=r["causal"], variant=VARIANTS[r["variant"]])
+        page = recipe.PAGE_MULTIPLE * (1 + n % 3)
+        kc, vc, table = corpus.paged(pk, pv, [Sk] * B, page, seed=1000 + n, garbage="hostile", stacked=bool(n % 2))
+        for impl in varlen_impls(Sq, Hq, Hkv):
+            o, lse = varlen_packed(side, pq, pk, pv, [Sq] * B, [Sk] * B, r["softmax_scale"], impl=impl, **vkw)
+            t.eq(o, want_o, f"{cid}:varlen_packed:{impl}:out")
+            t.eq(lse, want_l, f"{cid}:varlen_packed:{impl}:lse")
+            o, lse = varlen_paged(side, pq, kc, vc, table, [Sq] * B, [Sk] * B, r["softmax_scale"], impl=impl, **vkw)
+            t.eq(o, want_o, f"{cid}:varlen_page{page}:{impl}:out")
+            t.eq(lse, want_l, f"{cid}:varlen_page{page}:{impl}:lse")
+            via_varlen += impl == "auto"
+        del kc, vc, table
         recipe_config = (r["causal"] and r["variant"] == recipe.VARIANT and Sq <= Sk
                          and (r["seg_keys"] == recipe.SEG_KEYS or (r["seg_keys"] == 0 and Sk <= recipe.SEG_KEYS)))
         if recipe_config:
@@ -122,6 +183,16 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
             t.eq(got.view(B, Sq - cut, Hq, D), o[:, cut:], f"{cid}:paged_core_chunked")
             got = paged_call(side, q[:, -1].contiguous(), kc, vc, table, [1] * B, [Sk] * B, r["softmax_scale"])
             t.eq(got, o[:, -1], f"{cid}:paged_core_decode")
+            # the same three engine calls over whole-tile pages: the kernels read the cache in place
+            kc, vc, table = corpus.paged(k.reshape(B * Sk, Hkv, D), v.reshape(B * Sk, Hkv, D), [Sk] * B,
+                                         recipe.PAGE_MULTIPLE, seed=n, garbage="hostile", stacked=True)
+            got = paged_call(side, q.reshape(B * Sq, Hq, D), kc, vc, table, [Sq] * B, [Sk] * B, r["softmax_scale"])
+            t.eq(got.view(B, Sq, Hq, D), r["out_o"], f"{cid}:paged_core_in_kernel_hash")
+            got = paged_call(side, q[:, cut:].reshape(-1, Hq, D), kc, vc, table, [Sq - cut] * B, [Sk] * B,
+                             r["softmax_scale"])
+            t.eq(got.view(B, Sq - cut, Hq, D), o[:, cut:], f"{cid}:paged_core_in_kernel_chunked")
+            got = paged_call(side, q[:, -1].contiguous(), kc, vc, table, [1] * B, [Sk] * B, r["softmax_scale"])
+            t.eq(got, o[:, -1], f"{cid}:paged_core_in_kernel_decode")
             if Sq == Sk:
                 via_packed += 1
                 po, pl = cores.packed_fwd(side, q.reshape(B * Sq, Hq, D), k.reshape(B * Sk, Hkv, D),
@@ -132,7 +203,7 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
         if progress is not None and n % 20 == 0:
             progress(f"  attention oracle: {n} records, {t.checks} checks, {len(t.bad)} failed")
     return t.done(records=n, records_in_bundle=len(recs), records_through_paged_core=via_paged,
-                  records_through_packed_core=via_packed)
+                  records_through_packed_core=via_packed, records_through_varlen_entry=via_varlen)
 
 
 # ----------------------------------------------------------------------------- invariance on one device
@@ -188,17 +259,22 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
         # --- which kernel serves a rectangle; how the planner groups sequences
         for impl in ("arch", "reference"):
             t.eq(cores.packed_fwd(side, q, k, v, cu, scale, impl=impl)[0], ref, f"{tag}:trainer_impl_{impl}")
-        saved = (planner.CALL_COST, cores.MAX_DENSE_BYTES)
+        # the rectangle path (what a cache with a page that is not a tile multiple runs), and its planner's knobs
+        saved = (planner.CALL_COST, cores.MAX_DENSE_BYTES, cores.IN_KERNEL)
         try:
+            cores.IN_KERNEL = False
+            t.eq(cores.packed_fwd(side, q, k, v, cu, scale)[0], ref, f"{tag}:rectangles")
+            for impl in ("arch", "reference"):
+                t.eq(cores.packed_fwd(side, q, k, v, cu, scale, impl=impl)[0], ref, f"{tag}:rectangles_impl_{impl}")
             for name, call_cost, dense in (("every_sequence_alone", 0, saved[1]), ("merge_everything", 1 << 62, 1 << 62),
                                            ("small_staging", saved[0], 1 << 22)):
                 planner.CALL_COST, cores.MAX_DENSE_BYTES = call_cost, dense
                 t.eq(cores.packed_fwd(side, q, k, v, cu, scale)[0], ref, f"{tag}:plan_{name}")
         finally:
-            planner.CALL_COST, cores.MAX_DENSE_BYTES = saved
+            planner.CALL_COST, cores.MAX_DENSE_BYTES, cores.IN_KERNEL = saved
 
         # --- engine path over a paged cache: prefill == chunked prefill == prefix-cache continuation == decode
-        for page in (16, 128, 20):
+        for page in (16, 128, 20, 384):
             kc, vc, table = corpus.paged(k, v, lens, page, seed=gi * 10 + page)
             tp = f"{tag}:page{page}"
             t.eq(paged_call(side, q, kc, vc, table, lens, lens, scale), ref, f"{tp}:prefill")
@@ -224,7 +300,7 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
             want = ref.index_select(0, rows)
             dtable = table.index_select(0, seq_of)
             t.eq(paged_call(side, dq, kc, vc, dtable, [1] * len(pairs), klens, scale), want, f"{tp}:decode_step")
-            if page == 16:
+            if page in (16, 128):
                 # decode batch size / position / composition: reversed, halves, each alone
                 rev = torch.arange(len(pairs) - 1, -1, -1, device=dev)
                 got = paged_call(side, dq[rev], kc, vc, dtable[rev], [1] * len(pairs), klens[::-1], scale)
@@ -273,6 +349,205 @@ def invariance(side: Side, *, geometries=((8, 2, corpus.BOUNDARY_LENS), (4, 4, c
     return t.done(geometries=len(geometries), head_shard_tp_cases=head_tp)
 
 
+# ----------------------------------------------------------------------------- the variable-length entry
+
+#: key counts around one key, the 128-key tile, the 128-row query block and the 8192-key segment
+VARLEN_LENS = (1, 2, 127, 128, 129, 255, 257, 1000, 8191, 8192, 8193, 16385)
+VARLEN_SHORT = (1, 2, 63, 64, 65, 127, 128, 129, 255, 257, 385, 1000, 1025, 2100)
+#: (Hq, Hkv, key counts, SEG / exp-variant sweep?)
+VARLEN_GEOMETRIES = ((8, 2, VARLEN_LENS, False), (8, 2, VARLEN_SHORT, True), (4, 4, VARLEN_SHORT, False),
+                     (16, 1, VARLEN_SHORT, False), (16, 8, VARLEN_SHORT, False))
+
+
+def _cases(k_lens, sweep: bool):
+    """``(name, q_lens, kwargs)``: how many queries each sequence brings (right-aligned to its keys) and at which
+    mask / SEG / exp variant. Sq > Sk rows have a clamped (possibly empty) border."""
+    n = len(k_lens)
+    base = [
+        ("prefill", list(k_lens), {}),
+        ("chunk", [L - L // 3 for L in k_lens], {}),
+        ("decode", [1] * n, {}),
+        ("mixed_step", [(L, L - L // 2, 1, 0)[b % 4] for b, L in enumerate(k_lens)], {}),
+        ("more_queries_than_keys", [L + 3 if L <= 300 else 2 for L in k_lens], {}),
+        ("non_causal", [min(L, 130) + (b % 2) for b, L in enumerate(k_lens)], {"causal": False}),
+        ("variant_b", [min(L, 200) for L in k_lens], {"variant": 1}),
+    ]
+    if sweep:
+        for seg in (0, 128, 384, 1024):
+            for var in (0, 1):
+                base.append((f"seg{seg}_v{var}_prefill", list(k_lens), {"seg_keys": seg, "variant": var}))
+                base.append((f"seg{seg}_v{var}_decode", [1] * n, {"seg_keys": seg, "variant": var}))
+            base.append((f"seg{seg}_non_causal", [min(L, 70) for L in k_lens], {"seg_keys": seg, "causal": False}))
+            base.append((f"seg{seg}_more_queries", [L + 2 if L <= 300 else 3 for L in k_lens], {"seg_keys": seg}))
+    return base
+
+
+def in_kernel(side: Side, *, geometries=VARLEN_GEOMETRIES, progress=None) -> dict:
+    """The v2 kernels' variable-length entry == the vendored reference on every sequence alone, bitwise, ``out``
+    and ``lse``: every kernel (reference, arch prefill, decode where its row limit allows, auto), K/V packed and
+    paged (whole-tile pages of 128 / 256 / 384 keys, shuffled blocks, hostile garbage in the tails and unused
+    blocks, -1 in unused table entries, K and V as strided halves of one allocation), values with signed-zero
+    feature columns, a sequence without keys, a sequence without queries, and batch order / composition."""
+    t = _Tally("in-kernel variable lengths (attention)")
+    scale = D ** -0.5
+    calls = 0
+    for gi, (Hq, Hkv, k_lens, sweep) in enumerate(geometries):
+        tag = f"h{Hq}x{Hkv}{'s' if sweep else ''}"
+        k_lens = list(k_lens)
+        n = len(k_lens)
+        _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=7_000_003 * (gi + 1))
+        v = corpus.signed_zero_values(v, k_lens)
+        dev = k.device
+        caches = {page: corpus.paged(k, v, k_lens, page, seed=gi * 100 + page, garbage="hostile", stacked=page != 128)
+                  for page in (128, 256, 384)}
+        for ci, (name, q_lens, kw) in enumerate(_cases(k_lens, sweep)):
+            T = int(sum(q_lens))
+            q = corpus.packed([T], Hq, Hkv, seed=7_100_003 * (gi + 1) + ci)[0]
+            want_o, want_l = dense_reference(side, q, k, v, q_lens, k_lens, scale, **kw)
+            label = f"{tag}:{name}"
+            for impl in varlen_impls(max(q_lens), Hq, Hkv):
+                modes = ("packed", 128, 256, 384) if impl != "reference" else ("packed", 128)
+                for mode in modes:
+                    if mode == "packed":
+                        o, lse = varlen_packed(side, q, k, v, q_lens, k_lens, scale, impl=impl, **kw)
+                    else:
+                        o, lse = varlen_paged(side, q, *caches[mode], q_lens, k_lens, scale, impl=impl, **kw)
+                    calls += 1
+                    t.eq(o, want_o, f"{label}:{impl}:{mode}:out")
+                    t.eq(lse, want_l, f"{label}:{impl}:{mode}:lse")
+            if name in ("prefill", "decode", "mixed_step"):
+                # batch order / composition, a sequence without keys in the middle, overstated host bounds
+                qs = np.concatenate([[0], np.cumsum(q_lens)])
+                kc, vc, table = caches[128]
+                for trial, order in enumerate((list(range(n))[::-1], list(range(0, n, 2)), [n - 1], [0, n - 1, 0])):
+                    idx = torch.cat([torch.arange(qs[b], qs[b + 1]) for b in order]).to(dev)
+                    ql, kl = [q_lens[b] for b in order], [k_lens[b] for b in order]
+                    tb = table.index_select(0, torch.tensor(order, device=dev))
+                    for impl in ("auto", "arch"):
+                        o, lse = side.varlen(q[idx], kc, vc, _cu(ql, dev), _i32(kl, dev), tb, scale=scale, impl=impl,
+                                             max_seqlen_q=max(ql) + 77 * trial, max_seqlen_k=max(kl) + 1000 * trial, **kw)
+                        calls += 1
+                        t.eq(o, want_o[idx], f"{label}:order{trial}:{impl}:out")
+                        t.eq(lse, want_l[idx], f"{label}:order{trial}:{impl}:lse")
+                # ... and with a sequence that has queries but no keys spliced in (its rows: +0 / -inf)
+                extra = corpus.packed([3], Hq, Hkv, seed=99 + ci)[0]
+                q2 = torch.cat([q[:qs[1]], extra, q[qs[1]:]])
+                ql, kl = [q_lens[0], 3] + q_lens[1:], [k_lens[0], 0] + k_lens[1:]
+                tb = torch.cat([table[:1], torch.full_like(table[:1], -1), table[1:]])
+                w_o = torch.cat([want_o[:qs[1]], torch.zeros_like(extra), want_o[qs[1]:]])
+                w_l = torch.cat([want_l[:qs[1]], torch.full((3, Hq), float("-inf"), device=dev), want_l[qs[1]:]])
+                for impl in varlen_impls(max(ql), Hq, Hkv)[1:]:
+                    o, lse = varlen_paged(side, q2, kc, vc, tb, ql, kl, scale, impl=impl, **kw)
+                    calls += 1
+                    t.eq(o, w_o, f"{label}:no_keys_sequence:{impl}:out")
+                    t.eq(lse, w_l, f"{label}:no_keys_sequence:{impl}:lse")
+        if progress is not None:
+            progress(f"  attention in-kernel {tag}: {t.checks} checks so far, {len(t.bad)} failed")
+        del caches, k, v
+        torch.cuda.empty_cache()
+    return t.done(geometries=len(geometries), kernel_calls=calls)
+
+
+def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, progress=None) -> dict:
+    """Record the engine's and the trainer's calls in CUDA graphs and replay them over OTHER lengths and block
+    tables written in place into the same tensors: every replay == the vendored reference rows. (A call that read a
+    length on the host while capturing would raise or bake the captured lengths in.)"""
+    t = _Tally("CUDA-graph capture (attention)")
+    scale = D ** -0.5
+    dev = torch.device("cuda")
+    k_lens = [1, 127, 128, 129, 1000, 2049, 8193, 300]
+    n = len(k_lens)
+    _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=31337)
+    kc, vc, table = corpus.paged(k, v, k_lens, recipe.PAGE_MULTIPLE, seed=5, garbage="hostile", stacked=True)
+    replays = 0
+
+    def run(name, q_buf, cu, used, tb, steps, max_q, max_k):
+        nonlocal replays
+        out = torch.zeros_like(q_buf)
+
+        def call():
+            cores.paged_fwd(side, q_buf, kc, vc, cu, used, tb, scale, out=out, max_seqlen_q=max_q, max_seqlen_k=max_k)
+
+        q_lens, kl, order = steps[0]
+        _load(q_lens, kl, order)
+        call()                                              # warm (builds, descriptors, allocations)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call()
+        for si, (q_lens, kl, order) in enumerate(steps):
+            want = _load(q_lens, kl, order)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            rows = int(sum(q_lens))
+            replays += 1
+            t.eq(out[:rows], want, f"{name}:replay{si}")
+
+    # --- a decode graph: n sequences, one query each; the lengths, the table rows and the queries change
+    q_buf = torch.empty((n, Hq, D), dtype=torch.bfloat16, device=dev)
+    cu = torch.arange(n + 1, dtype=torch.int32, device=dev)
+    used = torch.zeros(n, dtype=torch.int32, device=dev)
+    tb = table.clone()
+
+    def _load(q_lens, kl, order):
+        rows = int(sum(q_lens))
+        q = corpus.packed([rows], Hq, Hkv, seed=4000 + rows + sum(kl) % 1000)[0]
+        q_buf[:rows].copy_(q)
+        cu.copy_(_cu(list(q_lens) + [0] * (cu.numel() - 1 - len(q_lens)), dev))
+        used.zero_()
+        used[:len(kl)].copy_(_i32(kl, dev))
+        tb.fill_(-1)
+        tb[:len(order)].copy_(table.index_select(0, torch.tensor(order, device=dev)))
+        ks = np.concatenate([[0], np.cumsum(k_lens)])
+        want = []
+        qa = 0
+        for ql, L, b in zip(q_lens, kl, order):
+            if ql:
+                o, _ = side.attention(q[qa:qa + ql][None], k[ks[b]:ks[b] + L][None], v[ks[b]:ks[b] + L][None],
+                                      scale=scale, impl="reference")
+                want.append(o[0])
+            qa += ql
+        return torch.cat(want)
+
+    ident = list(range(n))
+    shorter = [max(1, L - 1 - (b % 3) * 60) if L > 200 else L for b, L in enumerate(k_lens)]
+    steps = [([1] * n, k_lens, ident), ([1] * n, shorter, ident), ([1] * n, k_lens[::-1], ident[::-1]),
+             ([1] * (n - 3), [k_lens[b] for b in (6, 0, 4, 2, 7)], [6, 0, 4, 2, 7])]
+    run("decode", q_buf, cu, used, tb, steps, 1, max(k_lens))
+    run("decode_bound_max_model_len", q_buf, cu, used, tb, steps, 1, 16384)
+    # --- a mixed prefill graph: up to n sequences sharing a fixed token budget
+    budget = 2600
+    q_buf = torch.empty((budget, Hq, D), dtype=torch.bfloat16, device=dev)
+    steps = [([1, 127, 128, 129, 1000, 600, 500, 115], k_lens, ident),
+             ([1, 100, 1, 129, 700, 1300, 1, 300], k_lens, ident),
+             ([budget], [8193], [6]),
+             ([300, 1000, 1, 1000], [300, 1000, 8193, 2049], [7, 4, 6, 5])]
+    run("prefill", q_buf, cu, used, tb, steps, budget, max(k_lens))
+
+    # --- the trainer's packed call
+    lens_a, lens_b = [5, 129, 300, 1, 64, 513], [129, 1, 64, 300, 513, 5]
+    T = sum(lens_a)
+    q, kk, vv, cu_t = corpus.packed(lens_a, Hq, Hkv, seed=777)
+    box = {}
+
+    def packed_call():
+        box["out"], box["lse"] = cores.packed_fwd(side, q, kk, vv, cu_t, scale, max_seqlen=T)
+
+    packed_call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        packed_call()
+    for name, lens in (("a", lens_a), ("b", lens_b), ("one", [T])):
+        cu_t.copy_(_cu(lens + [0] * (len(lens_a) - len(lens)), dev))
+        want_o, want_l = dense_reference(side, q, kk, vv, lens, lens, scale)
+        graph.replay()
+        torch.cuda.synchronize()
+        replays += 1
+        t.eq(box["out"], want_o, f"packed:replay_{name}:out")
+        t.eq(box["lse"], want_l, f"packed:replay_{name}:lse")
+    return t.done(replays=replays)
+
+
 # ----------------------------------------------------------------------------- IsoExec scenarios
 
 
@@ -283,6 +558,9 @@ def scenarios(side: Side, *, only=None) -> dict:
         t.checks += 1
         if not rec["decode_equals_packed_rows"]:
             t.bad.append(f"{sid}:decode_step_vs_packed_rows")
+        t.checks += 1
+        if not rec["decode_in_kernel_equals_packed_rows"]:
+            t.bad.append(f"{sid}:decode_step_in_kernel_vs_packed_rows")
     bundle = corpus.twin_bundle()
     compared = 0
     if bundle is not None:
@@ -300,4 +578,5 @@ def scenarios(side: Side, *, only=None) -> dict:
     return t.done(records=len(got), twin_bundle_hashes_compared=compared, twin_bundle_present=bundle is not None)
 
 
-__all__ = ["Failures", "invariance", "oracle", "paged_call", "scenarios"]
+__all__ = ["Failures", "capture", "dense_reference", "in_kernel", "invariance", "oracle", "paged_call", "scenarios",
+           "varlen_packed", "varlen_paged"]

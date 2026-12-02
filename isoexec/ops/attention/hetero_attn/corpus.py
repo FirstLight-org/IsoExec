@@ -72,11 +72,17 @@ def packed(lens, Hq: int, Hkv: int, seed: int, device="cuda", kind: str = "norma
     return q, k, v, cu
 
 
-def paged(k: torch.Tensor, v: torch.Tensor, lens, page: int, seed: int, spare: int = 5):
+def paged(k: torch.Tensor, v: torch.Tensor, lens, page: int, seed: int, spare: int = 5, *, garbage: str = "normal",
+          stacked: bool = False):
     """A paged cache holding the packed ``k``/``v`` of sequences ``lens`` at shuffled blocks.
 
     Unused blocks and the tail of each last block hold finite garbage, and block-table entries past a sequence's
-    blocks are -1: a core that read either would not reproduce the dense result.
+    blocks are -1: a core that read either would not reproduce the dense result. ``garbage``: ``"normal"``
+    (3 * N(0, 1)), or ``"hostile"`` -- K rows that would win every max if they were scored, and V rows that are
+    large and all NEGATIVE: a kernel that reads the tail of a tile from the page multiplies exactly these V rows
+    by P = +0, i.e. adds -0 terms where a dense call adds +0 (RECIPE 2.1; with ``signed_zero_values`` the whole
+    sum is then signed zeros). ``stacked``: K and V are the two halves of one
+    ``[num_blocks, 2, page, Hk, D]`` allocation (the engine's layout), returned as strided views.
     Returns ``(k_cache, v_cache [num_blocks, page, Hk, D], block_table [B, max_blocks] int32)``.
     """
     Hk = k.shape[1]
@@ -86,6 +92,14 @@ def paged(k: torch.Tensor, v: torch.Tensor, lens, page: int, seed: int, spare: i
     order = torch.randperm(total, generator=g).tolist()
     kc = (torch.randn((total, page, Hk, D), generator=g) * 3).to(torch.bfloat16).to(k.device)
     vc = (torch.randn((total, page, Hk, D), generator=g) * 3).to(torch.bfloat16).to(k.device)
+    if garbage == "hostile":
+        kc = (kc.float() * 40).to(torch.bfloat16)
+        vc = (-(vc.float().abs() * 1000 + 1)).to(torch.bfloat16)
+    elif garbage != "normal":
+        raise ValueError(f"garbage must be normal or hostile (got {garbage!r})")
+    if stacked:
+        both = torch.stack([kc, vc], dim=1)
+        kc, vc = both.unbind(1)
     table = torch.full((len(lens), max(nblk + [1])), -1, dtype=torch.int32, device="cpu")
     at = used = 0
     for b, L in enumerate(lens):
@@ -104,6 +118,23 @@ def paged(k: torch.Tensor, v: torch.Tensor, lens, page: int, seed: int, spare: i
             vc[idx] = vv.view(nblk[b], page, Hk, D)
         at += L
     return kc, vc, table.to(k.device)
+
+
+def signed_zero_values(v: torch.Tensor, lens) -> torch.Tensor:
+    """A copy of packed ``v`` in which, per sequence, whole feature columns are exact zeros: features 0..7 are +0
+    and 8..15 are -0 for every key, and feature 16 is -0 for every key but the first. The sums over such a
+    column are sums of signed zeros, the one place where an extra ``+0 * garbage`` term could show."""
+    v = v.clone()
+    bits = v.view(torch.int16)
+    at = 0
+    for L in lens:
+        L = int(L)
+        bits[at:at + L, :, 0:8] = 0
+        bits[at:at + L, :, 8:16] = -32768
+        if L > 1:
+            bits[at + 1:at + L, :, 16] = -32768
+        at += L
+    return v
 
 
 # ----------------------------------------------------------------------------- IsoExec scenarios
@@ -159,6 +190,13 @@ def run_scenarios(side, only=None) -> dict:
         rec["decode_pairs"] = len(pairs)
         rec["decode_out"] = sha(dout)
         rec["decode_equals_packed_rows"] = bool(torch.equal(dout.view(torch.int16), o.index_select(0, rows).view(torch.int16)))
+        # the same step over whole-tile pages, which the kernels read in place (the engine's configuration)
+        kc, vc, table = paged(k, v, lens, page=recipe.PAGE_MULTIPLE, seed=78 + i, garbage="hostile", stacked=True)
+        din = torch.empty_like(dq)
+        cores.paged_fwd(side, dq, kc, vc, torch.arange(len(pairs) + 1, dtype=torch.int32, device=q.device),
+                        torch.tensor([p + 1 for _, p in pairs], dtype=torch.int32, device=q.device),
+                        table.index_select(0, torch.tensor([b for b, _ in pairs], device=q.device)), scale, out=din)
+        rec["decode_in_kernel_equals_packed_rows"] = bool(torch.equal(din.view(torch.int16), dout.view(torch.int16)))
         out[sid] = rec
         del q, k, v, o, lse, kc, vc
         torch.cuda.empty_cache()
