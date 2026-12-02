@@ -67,8 +67,10 @@ def linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def o_onchip_min_rows(leaves: int) -> int:
-    """Smallest serving or trainer-forward row count using the shared on-chip evaluator."""
-    return 64 if leaves <= 2 else 256
+    """Smallest serving or trainer-forward row count using the shared on-chip evaluator. One leaf (TP8): every row
+    count (on B200 the on-chip launch took 4.2-4.7 us against 5.2-5.8 us for the batched leaf GEMM at 1, 8, 32 and
+    128 rows); two leaves (TP4): from 32 rows (5.8 against 7.4 us at 32, a tie at 8, slower at 1)."""
+    return 1 if leaves == 1 else (32 if leaves == 2 else 256)
 
 
 def o_proj_leaves(y: torch.Tensor, w_o: torch.Tensor, leaves: int, root_fp32: bool) -> torch.Tensor:

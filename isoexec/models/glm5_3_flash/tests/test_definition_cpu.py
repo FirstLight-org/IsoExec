@@ -629,7 +629,9 @@ def test_the_prebuilt_list_is_derived_from_the_declaration(tmp_path):
     assert one(node8, "seg_leaf", n=4096, k=2048, leaves=2, out_dtype="float32", inference=False) == 8192
     assert one(four, "seg_leaf", k=2048, leaves=2, inference=True) == 512
     assert one(gcfg.Deployment(), "seg_leaf", k=8192, leaves=8, out_dtype="bfloat16", inference=False) >= 256
-    assert ps.grid({"kind": "seg_leaf", "leaves": 1}, 65) == [64, 80]
+    assert ps.grid({"kind": "seg_leaf", "leaves": 1}, 65) == [1, 17, 33, 49, 65]   # one leaf: on chip from 1 row
+    assert ps.grid({"kind": "seg_leaf", "leaves": 2}, 31) == []                     # two leaves: from 32 rows
+    assert ps.grid({"kind": "seg_leaf", "leaves": 2}, 65) == [32, 48, 64, 80]
     assert ps.grid({"kind": "seg_leaf", "leaves": 8}, 255) == []
     assert ps.grid({"kind": "seg_leaf", "leaves": 8}, 256) == [256]
     # K shards of o_proj / down at d_max / tp segments, FP32 roots; gate / up row shards

@@ -15,8 +15,8 @@ def test_output_projection_tree_boundaries(leaves):
     generator = torch.Generator(device="cuda").manual_seed(864 + leaves)
     weight = torch.randn(128, leaves * 1024, device="cuda", dtype=torch.bfloat16, generator=generator)
     right = weight.view(128, leaves, 1024).permute(1, 2, 0)
-    threshold = 64 if leaves <= 2 else 256
-    for rows in (threshold - 1, threshold, threshold + 1):
+    threshold = engine.o_onchip_min_rows(leaves)
+    for rows in sorted({max(1, threshold - 1), threshold, threshold + 1, 64, 65}):
         x = torch.randn(rows, leaves * 1024, device="cuda", dtype=torch.bfloat16, generator=generator)
         x[::2, :128] = -0.
         x[1::3, 128:256] *= 1000.
