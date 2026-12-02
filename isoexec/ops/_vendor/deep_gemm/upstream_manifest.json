@@ -452,7 +452,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/epilogue/sm100_store_cd.cuh",
    "upstream_sha256": "f90b1baca0b88bad39cd84a3634447e2a4f24c249ab067bfa6afb7eed5979aea",
-   "sha256": "1bc0b082f2a06f4370b0611809d5ddd81d949ab859eb2c378947349f28bd9dfd",
+   "sha256": "c9805604d5027269c7c724b4fd905a18af0bc3b1672a3b71ee612753d072e9ef",
    "modified": true,
    "modifications": [
     "Optional kNumLeaves/kLeafTmemCols: load the leaf accumulators and fold them by the balanced adjacent-pair tree (__fadd_rn) before the store; default 1 = upstream behaviour.",
@@ -460,7 +460,9 @@
     "IsoExec progressive leaf fold: a three-slot leaf ring when it fits tensor memory (leaf l in slot l % 3), so the next leaf chain runs during a pair fold.",
     "IsoExec progressive leaf fold: every tensor-memory load of a fold step (both leaves, the partials the counter reads; in the store, the last pair's odd leaf and partials) issued before one wait, 16-column steps when the width allows; same adds in the same order.",
     "IsoExec lean tail: optional tail_arrive argument (default false) arrives on the final cluster barrier after the last TMEM read.",
-    "IsoExec register partials: sm100_fold_leaf_pair_regs and sm100_store_cd_leaf_regs (counter partials in registers, column halves per warpgroup)."
+    "IsoExec register partials: sm100_fold_leaf_pair_regs and sm100_store_cd_leaf_regs (counter partials in registers, column halves per warpgroup).",
+    "Evaluate adjacent independent output columns of the tensor-memory partial tree with packed RN FP32 addition. The first and second operands remain in declared leaf order.",
+    "IsoExec saves the first two pair folds into a shared-lifetime carry slot and the third into retired producer slot 2 in eight-leaf, three-producer rings; final tree and barrier order are unchanged."
    ]
   },
   {
@@ -480,7 +482,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_gemm.cuh",
    "upstream_sha256": "bbf1498d6dd31518885203dfe5c853d5e4e64df618b32f75ee9c5707171b7712",
-   "sha256": "3068c0af2a305dbbcfa6c7e39922bd79372c269f099d5dbc33a2bd6292c93b0b",
+   "sha256": "bb5088d1e0b234e986ffc646c377e0b8cb537c9c4321f0361078afc58bd00e11",
    "modified": true,
    "modifications": [
     "Optional kNumLeaves (default 1 = upstream): per-leaf TMEM accumulators with the chain restarting at each leaf, stage merging only within leaves, one accumulator set when two do not fit.",
@@ -490,7 +492,9 @@
     "IsoExec padded swap-AB tile (kPadB): 64 weight rows per CTA with the MMA at UMMA M 128, the B stage allocated for 128 rows and loaded with 64, the store limited to the valid columns.",
     "IsoExec lean post-wait path (early-launch bit 64, opt-in): TMEM base, scheduler and epilogue operator formed before the dependency wait; the TMA producer triggers after its first stage.",
     "IsoExec lean tail (early-launch bit 128, opt-in): split-phase final cluster barrier, epilogue arrives after its last TMEM read, TMEM freed before the last store completes.",
-    "IsoExec register partials (two epilogue warpgroups, kNumEpilogueThreads 256, leaf trees): tensor memory holds the leaf ring only; fold and store through the register-partial epilogue."
+    "IsoExec register partials (two epilogue warpgroups, kNumEpilogueThreads 256, leaf trees): tensor memory holds the leaf ring only; fold and store through the register-partial epilogue.",
+    "Unroll the up to three non-final leaf-pair folds so each tensor-memory offset and binary carry level is known at compilation. The register-partial implementation retains its original rolled loop and register budget.",
+    "IsoExec reuses the retired leaf-5 tensor-memory slot for the final level-0 carry, permitting a third producer slot in eight-leaf tiles up to 128 columns."
    ]
   },
   {
@@ -2465,7 +2469,8 @@
  "authored_files": [
   "__init__.py",
   "_extension.py",
-  "PROVENANCE.md"
+  "PROVENANCE.md",
+  "include/isoexec_reductions/leaf_tmem.cuh"
  ],
  "isolation": {
   "reason": "Other DeepGEMM builds in the process (vLLM's bundled upstream, a pip deep_gemm) use the same C++ namespaces; GCC STB_GNU_UNIQUE inline globals (deep_gemm::jit/runtime/heuristics_runtime) were unified across RTLD_LOCAL extensions, so the last _C.init chose the JIT include root and cache for both copies.",
@@ -2481,5 +2486,8 @@
   "jit_cache_signature": "isoexec-deep_gemm-<revision[:12]>-include-<sha256(include/)[:16]>+cutlass-<CUTLASS_VERSION>",
   "runtime_check": "_api.check_jit_identity at load: include_dirs == [<package>/include], env prefix and signature are this package's",
   "device_code": "unchanged: generated kernel sources, include tree and nvcc flags are identical; only the cache directory and key namespace differ"
+ },
+ "authored_header_sha256": {
+  "include/isoexec_reductions/leaf_tmem.cuh": "d150bb47bf7afae62d74a6f82524ba82bf604e5b02b12eeb989f65e93c73b108"
  }
 }

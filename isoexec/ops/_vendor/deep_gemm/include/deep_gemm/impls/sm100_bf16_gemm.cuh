@@ -101,7 +101,10 @@ sm100_bf16_gemm_impl(int* grouped_layout,
     constexpr bool kRegPartials = kNumLeaves > 1 and not kSwapAB and kNumEpilogueThreads == 256;
     DG_STATIC_ASSERT(kNumEpilogueThreads == 128 or (kRegPartials and kGemmType == GemmType::Normal),
                      "Two epilogue warpgroups: leaf trees (register partials) only");
-    constexpr uint32_t kNumTmemPartials = kRegPartials ? 0 : kNumLeafPartials;
+    // In an eight-leaf three-slot ring, the final carry at level 0 resides in a
+    // retired producer slot. A 128-column tile can now overlap the next leaf.
+    constexpr bool kCompactLeafCarries = kNumLeaves == 8 && 4 * UMMA_N <= 512;
+    constexpr uint32_t kNumTmemPartials = kRegPartials ? 0 : (kCompactLeafCarries ? 1 : kNumLeafPartials);
     // A third ring slot (when it fits) lets the next leaf's chain run while a pair is folded: leaf l -> slot l % R
     constexpr uint32_t kLeafRing = kNumLeaves >= 4 and (3 + kNumTmemPartials) * (kSwapAB ? BLOCK_M : BLOCK_N) <= 512 ? 3 : 2;
     constexpr uint32_t kNumLeafSlots = kNumLeaves == 1 ? 1 : kLeafRing + kNumTmemPartials;
@@ -502,7 +505,9 @@ sm100_bf16_gemm_impl(int* grouped_layout,
             // Leaf trees: fold every pair but the last as it completes (binary counter; the slots go back to the
             // MMA warp right after), the last pair in the store below
             if constexpr (kNumLeaves > 1) {
-                #pragma unroll 1
+                // The fixed <=8-leaf tree has at most three pre-store pairs. Each pair
+                // has constant TMEM ring offsets and a known live carry level.
+                #pragma unroll (kRegPartials ? 1 : kNumLeafPairs)
                 for (uint32_t pair = 0; pair + 1 < kNumLeafPairs; ++ pair) {
                     smem.tmem_full_barriers[accum_stage_idx].wait((first_event + pair) & 1);
                     ptx::tcgen05_after_thread_sync();

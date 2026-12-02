@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cute/atom/copy_traits_sm100.hpp>
+#include <isoexec_reductions/leaf_tmem.cuh>
 
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/common/types.cuh>
@@ -9,6 +10,24 @@
 #include <deep_gemm/ptx/tcgen05.cuh>
 
 namespace deep_gemm::epilogue {
+
+using isoexec_reductions::leaf_carry_slot;
+
+// Adjacent output columns own independent nodes in the same leaf tree. Keep
+// the exact FP32 additions and their operand order while issuing both lanes.
+template<uint32_t N>
+CUTLASS_DEVICE void add_leaf_columns(uint32_t* dst, const uint32_t* left, const uint32_t* right) {
+    static_assert(N % 2 == 0);
+    #pragma unroll
+    for (uint32_t e = 0; e < N; e += 2) {
+        const float2 a = make_float2(__uint_as_float(left[e]), __uint_as_float(left[e + 1]));
+        const float2 b = make_float2(__uint_as_float(right[e]), __uint_as_float(right[e + 1]));
+        const float2 c = __fadd2_rn(a, b);
+        dst[e] = __float_as_uint(c.x);
+        dst[e + 1] = __float_as_uint(c.y);
+    }
+}
+
 
 template <uint32_t BLOCK_M, uint32_t BLOCK_N,
           uint32_t STORE_BLOCK_M, uint32_t STORE_BLOCK_N,
@@ -139,18 +158,14 @@ sm100_store_cd(smem_t& smem, uint32_t& tma_stage_idx,
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumPartials; ++ j) {
                         [&]<size_t... Is>(cute::index_sequence<Is...>) {
-                            tmem_load_t::copy(tmem_addr + (kLeafRing + j) * kLeafTmemCols, part[j][Is]...);
+                            tmem_load_t::copy(tmem_addr + leaf_carry_slot<kNumLeaves, kLeafRing>(kNumPairs - 1, j) * kLeafTmemCols, part[j][Is]...);
                         }(cute::make_index_sequence<kNumElemsPerLoad>{});
                     }
                     cutlass::arch::fence_view_async_tmem_load();
-                    #pragma unroll
-                    for (uint32_t e = 0; e < kNumElemsPerLoad; ++ e)
-                        values[e] = __float_as_uint(__fadd_rn(__uint_as_float(values[e]), __uint_as_float(other[e])));
+                    add_leaf_columns<kNumElemsPerLoad>(values, values, other);
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumPartials; ++ j) {
-                        #pragma unroll
-                        for (uint32_t e = 0; e < kNumElemsPerLoad; ++ e)
-                            values[e] = __float_as_uint(__fadd_rn(__uint_as_float(part[j][e]), __uint_as_float(values[e])));
+                        add_leaf_columns<kNumElemsPerLoad>(values, part[j], values);
                     }
                 } else {
                     cutlass::arch::fence_view_async_tmem_load();
@@ -260,24 +275,20 @@ CUTLASS_DEVICE void sm100_fold_leaf_pair(const uint32_t& tmem_base_addr, const u
         for (uint32_t j = 0; j < kNumPartials; ++ j) {
             if ((pair_idx >> j) & 1u) {
                 [&]<size_t... Is>(cute::index_sequence<Is...>) {
-                    ld_t::copy(tmem_base_addr + (kLeafRing + j) * kLeafTmemCols + c, q[j][Is]...);
+                    ld_t::copy(tmem_base_addr + leaf_carry_slot<kNumLeaves, kLeafRing>(pair_idx, j) * kLeafTmemCols + c, q[j][Is]...);
                 }(cute::make_index_sequence<kStep>{});
             }
         }
         cutlass::arch::fence_view_async_tmem_load();
-        #pragma unroll
-        for (uint32_t e = 0; e < kStep; ++ e)
-            v[e] = __float_as_uint(__fadd_rn(__uint_as_float(v[e]), __uint_as_float(o[e])));
+        add_leaf_columns<kStep>(v, v, o);
         #pragma unroll
         for (uint32_t j = 0; j <= kNumPartials; ++ j) {
             if (j < kNumPartials and ((pair_idx >> j) & 1u)) {
-                #pragma unroll
-                for (uint32_t e = 0; e < kStep; ++ e)
-                    v[e] = __float_as_uint(__fadd_rn(__uint_as_float(q[j][e]), __uint_as_float(v[e])));
+                add_leaf_columns<kStep>(v, q[j], v);
             } else {
                 // j < kNumPartials here: a non-final pair index has a clear bit below log2(L / 2)
                 [&]<size_t... Is>(cute::index_sequence<Is...>) {
-                    st_t::copy(v[Is]..., tmem_base_addr + (kLeafRing + j) * kLeafTmemCols + c);
+                    st_t::copy(v[Is]..., tmem_base_addr + leaf_carry_slot<kNumLeaves, kLeafRing>(pair_idx, j) * kLeafTmemCols + c);
                 }(cute::make_index_sequence<kStep>{});
                 break;
             }

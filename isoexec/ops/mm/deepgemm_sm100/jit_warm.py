@@ -88,7 +88,8 @@ def _call(row: dict, m: int, pool: dict, device):
         elif kind == "seg_linear":
             segtree.linear(x, w, row["segments"], out_dtype=getattr(torch, row["out_dtype"]), noswap=row["noswap"])
         else:
-            segtree.leaf_linear(x, w, row["leaves"], out_dtype=getattr(torch, row["out_dtype"]))
+            segtree.leaf_linear(x, w, row["leaves"], out_dtype=getattr(torch, row["out_dtype"]),
+                                mutable_weight=row.get("mutable_weight", False))
     elif kind == "gate":
         from isoexec.ops.moe.router_sm100.ops import route_mega
         e, h = row["e"], row["h"]

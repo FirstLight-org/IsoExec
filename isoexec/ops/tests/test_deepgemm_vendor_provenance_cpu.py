@@ -62,7 +62,15 @@ def test_every_recorded_source_matches_its_digest_and_edit_declaration():
 
 
 def test_snapshot_source_trees_have_complete_provenance_coverage():
-    recorded = {entry["path"] for entry in _manifest()["files"]}
+    manifest = _manifest()
+    recorded = {entry["path"] for entry in manifest["files"]}
+    # IsoExec additions in the JIT include directory have no upstream file to re-diff.
+    # Require an explicit local origin and check every byte of these headers separately.
+    local = {p for p in manifest["authored_files"] if p.startswith("include/")}
+    assert all(p.startswith("include/isoexec_reductions/") and ".." not in Path(p).parts for p in local)
+    assert local.isdisjoint(recorded)
+    assert {p: _digest(VENDOR / p) for p in local} == manifest.get("authored_header_sha256", {})
+    recorded |= local
     for folder in ["csrc", "include", "mega", "utils", "licenses"]:
         for path in (VENDOR / folder).rglob("*"):
             if not path.is_file() or "__pycache__" in path.parts:

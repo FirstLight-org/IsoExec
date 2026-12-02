@@ -116,7 +116,8 @@ def linear(x: torch.Tensor, w: torch.Tensor, segments: int, *, out_dtype=torch.b
     return out
 
 
-def leaf_linear(x: torch.Tensor, w: torch.Tensor, leaves: int, *, out_dtype=torch.bfloat16) -> torch.Tensor:
+def leaf_linear(x: torch.Tensor, w: torch.Tensor, leaves: int, *, out_dtype=torch.bfloat16,
+                out: torch.Tensor | None = None, mutable_weight: bool = False) -> torch.Tensor:
     """The same S-leaf tree in ONE launch with the tree on chip: DeepGEMM's BF16 GEMM with an IsoExec leaf
     epilogue (``bf16_gemm_nt_leaves``: each leaf one ascending chain from +0 in its own tensor-memory FP32
     accumulator, the leaves folded by the balanced adjacent-pair tree with ``__fadd_rn`` before the store, one RNE
@@ -127,15 +128,23 @@ def leaf_linear(x: torch.Tensor, w: torch.Tensor, leaves: int, *, out_dtype=torc
     x = x.contiguous()
     w = w.contiguous()
     jit_warm.note("seg_leaf", n=int(w.shape[0]), k=int(w.shape[1]), leaves=int(leaves),
-                  out_dtype=str(out_dtype).split(".")[-1])
-    out = torch.empty((x.shape[0], w.shape[0]), dtype=out_dtype, device=x.device)
+                  out_dtype=str(out_dtype).split(".")[-1], mutable_weight=mutable_weight)
+    shape = (x.shape[0], w.shape[0])
+    if out is None:
+        out = torch.empty(shape, dtype=out_dtype, device=x.device)
+    elif out.shape != shape or out.dtype != out_dtype or out.device != x.device or not out.is_contiguous():
+        raise ValueError("leaf-tree destination must be a contiguous [M,N] tensor at the requested root precision")
     if x.shape[0]:
         dg = dgo._dg()
         regs = LEAF_REGS and leaves > 1
         if regs:
             dg.set_leaf_register_partials(True)
         try:
-            dgo._launch(lambda g: g.bf16_gemm_nt_leaves(x, w, out, leaves), weight_b=True)
+            # The row provider accepts live weights, including weights refreshed by the preceding
+            # graph node. A trigger-only prologue is safe; pre-wait B traffic requires immutable B.
+            safe_trigger = (dgo.EARLY & 63) <= 1
+            dgo._launch(lambda g: g.bf16_gemm_nt_leaves(x, w, out, leaves),
+                        weight_b=not mutable_weight or safe_trigger)
         finally:
             if regs:
                 dg.set_leaf_register_partials(False)

@@ -231,6 +231,20 @@ def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torc
         out.copy_(node)
         return out
 
+    if sched == "sm100dg":
+        from isoexec.ops.mm.deepgemm_sm100 import segtree
+
+        if not _on_sm100() or leaf_dtype != torch.float32 or m_leaves not in (1, 2, 4, 8):
+            raise ValueError("the SM100 on-chip row tree requires 1, 2, 4 or 8 FP32 leaves")
+        if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or out.dtype not in (torch.float32, torch.bfloat16):
+            raise TypeError("the SM100 on-chip row tree requires BF16 operands and a BF16 or FP32 root")
+        if not segtree.serves(N, x.shape[1], m_leaves) or x.shape[1] != leaf_k * m_leaves:
+            raise ValueError("unsupported SM100 on-chip row-tree geometry")
+        # Same ascending tcgen05 K16 chains and adjacent FP32 tree. Store the root straight to
+        # the caller's BF16 output or FP32 peer-visible transport buffer.
+        return segtree.leaf_linear(_sm100_operand(x), _sm100_operand(w), m_leaves,
+                                   out_dtype=out.dtype, out=out, mutable_weight=True)
+
     if sched != "sm100seg" and sched != "sm90seg" and _on_sm100():
         raise ValueError(f"pik: the Triton leaf schedule {sched!r} is not a Blackwell schedule; the leaf tree is "
                          f"produced by the sm100 segment-tree GEMM (sm100seg) there")
@@ -396,6 +410,29 @@ def _sm100_operand(t: torch.Tensor) -> torch.Tensor:
     if t.stride(1) == 1 and t.stride(0) == t.shape[1] and t.data_ptr() % 16 == 0:
         return t
     return torch.empty(t.shape, dtype=t.dtype, device=t.device).copy_(t)
+
+
+def _resident_leaf_wave(rows, width, leaves, leaf_k, sm_count):
+    """Use the resident tree when two independent K partitions cannot fit in one wave."""
+    from isoexec.ops.mm.mm_sm100 import segments as seg
+
+    if leaves not in (2, 4, 8) or leaf_k % 64 or width % 16:
+        return False
+    bm, bn, ctas = seg._TILE_GEOM["wide"]
+    if rows < bm * ctas or width < bn:
+        return False
+    row_tiles = -(-rows // bm)
+    # The SM100 vendor layout requires an even number of 128-row tiles for an
+    # M-multicast pair. Rounding an odd final tile up would price a two-CTA
+    # kernel that cannot be instantiated on these operands.
+    if row_tiles % ctas or sm_count % ctas:
+        return False
+    tiles = (row_tiles // ctas) * -(-width // bn)
+    # The next possible cut is two equal K partitions. When both groups fit in
+    # one wave its shorter chains can justify the additional root traffic.
+    # Otherwise a second wave serializes part of that cut; the resident tree
+    # keeps its subtrees in TMEM until the final publication.
+    return 2 * tiles > sm_count // ctas
 
 
 def _sm100_cut(M: int, N: int, split: int) -> tuple[str, int]:
@@ -621,11 +658,15 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     """
 
     if _on_sm100():
-        # ONE producer on Blackwell, in every process: the sm100 segment-tree GEMM. Nothing is raced and nothing
-        # is cached; an operand it cannot serve is refused rather than handed to another program.
+        # Both producers execute the declared K16 chains and adjacent FP32 tree.
         why = _sm100seg_refusal(x, w, m_leaves, leaf_k)
         if why is not None:
             raise ValueError(f"pik: no Blackwell leaf-tree producer for this call: {why}")
+        if (m_leaves in (2, 4, 8) and leaf_dtype == torch.float32 and out.dtype in (torch.float32, torch.bfloat16)
+                and out.is_contiguous() and out.data_ptr() % 16 == 0
+                and _resident_leaf_wave(x.shape[0], w.shape[0], m_leaves, leaf_k,
+                                              torch.cuda.get_device_properties(x.device).multi_processor_count)):
+            return "sm100dg"
         return "sm100seg"
     if leaf_dtype is None:
         leaf_dtype = out.dtype if out.dtype == torch.bfloat16 else torch.float32
