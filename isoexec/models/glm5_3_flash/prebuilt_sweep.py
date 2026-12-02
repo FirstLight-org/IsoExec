@@ -30,6 +30,10 @@ Shapes per placement (tp, ep), from ``layers.py`` / ``attention.py`` / ``seams.p
                    EP 1: 289), its combine, and on the trainer its backward
     KDA            BF16 O uses a shared DeepGEMM leaf tree at and above its per-rank crossover. One signature
                    per local width, leaf count, root dtype and engine/trainer launch mode; other projections are AOT.
+    router         (``glm_router``, the engine's) the production ``seams.route_forward`` at EVERY row count 1..M of
+                   a step: its MegaGate launch plan (gate warps, CTA pair, waves) and the two-launch path's GEMM
+                   layout both follow the row count, and the plan is not a function of ceil(M / 16), so the grid is
+                   every M. The trainer's router is the AOT router extension (nothing to sweep).
 
 How a DeepGEMM kernel depends on M (``ops/_vendor/deep_gemm/csrc/jit_kernels``; this is what makes the sweep complete
 and not a sample). The JIT key is the generated source: the layout the heuristic picks and the compiled dims.
@@ -74,6 +78,7 @@ from . import config as gcfg
 RECORD = "glm53_sweep.json"
 GRID = 16                                    #: the layout of a plain GEMM is a function of ceil(M / GRID)
 M_DEPENDENT = ("glm_fp8_proj", "gemm", "seg_leaf")
+EVERY_M = ("glm_router",)                    #: launched at every row count (no class theory)
 _DTYPE = {True: "float32", False: "bfloat16"}
 
 
@@ -141,6 +146,12 @@ def signatures(geom: gcfg.GlmGeometry, dep: gcfg.Deployment) -> dict:
             proj("mlp.gate_proj", inter // tp, hidden, root=True)           # gate and up: one signature
             proj("mlp.down_proj", hidden, inter, shards=tp, root=tp > 1)
             add({"kind": "triton_swiglu", "inter": inter // tp}, 1)
+        if "sparse" in mlps and side == "engine":
+            from isoexec.models.glm5_3_flash import seams
+            from isoexec.ops.moe.router_sm100 import ops as router_ops
+            add({"kind": "glm_router", "experts": geom.n_routed_experts, "hidden": hidden,
+                 "top_k": geom.num_experts_per_tok, "routed_scale": seams.ROUTED_SCALE, "inference": True,
+                 "source": hashlib.sha256(Path(router_ops.__file__).read_bytes()).hexdigest()}, rows)
         if "sparse" in mlps:
             experts = geom.n_routed_experts
             emap = contiguous_map(experts, ep)
@@ -203,6 +214,8 @@ def covered(m: int) -> int:
 
 def grid(row: dict, m: int) -> list:
     """Launch one representative for every row class this provider can actually serve up to covered(m)."""
+    if row["kind"] in EVERY_M:
+        return list(range(1, m + 1))
     if row["kind"] not in M_DEPENDENT:
         return [1]
     first = GRID
@@ -307,6 +320,19 @@ def _launch(row: dict, m: int, pool: dict, device) -> None:
                                 rows, home, first * (k + 1), count, dest.numel(), per_home * (k + 1), 256)
 
         return
+    if row["kind"] == "glm_router":
+        from isoexec.models.glm5_3_flash import seams
+
+        key = ("glm_router", row["experts"], row["hidden"])
+        if key not in pool:
+            pool[key] = (torch.zeros((row["experts"], row["hidden"]), dtype=torch.bfloat16, device=device),
+                         torch.zeros(row["experts"], dtype=torch.float32, device=device))
+        x_key = ("glm_router_x", row["hidden"])
+        if x_key not in pool or pool[x_key].shape[0] < m:
+            pool[x_key] = torch.zeros((max(m, 1), row["hidden"]), dtype=torch.bfloat16, device=device)
+        weight, bias = pool[key]
+        seams.route_forward(pool[x_key][:m], weight, bias, row["top_k"])
+        return
     if row["kind"] == "triton_swiglu":
         from isoexec.ops.moe.glm_checkpoint_sm100 import ue8m0 as moe
 
@@ -346,7 +372,7 @@ def sweep(root: Path, need: dict, *, record: bool = True, log=print) -> dict:
         mode = torch.inference_mode() if inference else contextlib.nullcontext()
         pool: dict = {}
         with mode, torch.no_grad():
-            if record and not row["kind"].startswith("triton_"):
+            if record and not row["kind"].startswith("triton_") and row["kind"] not in EVERY_M:
                 jit_warm.note(row["kind"], **{k: v for k, v in row.items() if k not in ("kind", "inference")})
             for rows in launches:
                 _launch(row, rows, pool, device)
