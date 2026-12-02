@@ -1,7 +1,8 @@
 """Torchrun check of the replicated-input BF16 MegaMoE (colocated TP = EP): bits, graphs, hang safety.
 
-Every rank holds all rows and the router's output for them; each rank's experts read the rows locally, home ranks
-combine (ascending global expert id, shared expert last) and push their rows to every peer. Checks, per row count:
+Every rank holds all rows and the router's output for them; each rank's experts read the rows locally. Calls of at
+most 128 rows broadcast every expert output and every rank folds every row; larger calls fold on the home rank
+(ascending global expert id, shared expert last) and push the rows to every peer. Checks, per row count:
 
 * bitwise equality with the independently evaluated expert oracle (``bf16_post_down_mega_gpu.oracle``) and with the
   dispatch protocol (``mega.experts`` with ``out_rows``, FP32 returns) on the same inputs;
@@ -33,7 +34,7 @@ def main():
     parser.add_argument("--release-shape", action="store_true", help="production geometry in a smoke run")
     parser.add_argument("--experts", type=int, default=0, help="routed experts (default: 8 per rank)")
     parser.add_argument("--top-k", type=int, default=8)
-    parser.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4, 8, 16, 32, 64, 128, 512])
+    parser.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4, 8, 16, 32, 64, 128, 129, 512])
     parser.add_argument("--rows-per-rank", type=int, default=1024, help="workspace capacity per rank")
     parser.add_argument("--no-dispatch-control", action="store_true", help="skip the dispatch-protocol comparison")
     parser.add_argument("--stress", type=int, default=0)
@@ -167,7 +168,9 @@ def main():
                                       gate_leaves=scheme.gate_segments)), flush=True)
 
         if args.stress:
-            sizes = [n for n in (1, 2, 5, 8, 16, 32, 64, 128) if n <= ws.cap * world]
+            # decode sizes (expert outputs broadcast, every rank folds every row) mixed with larger calls (home fold
+            # + push), so both protocols share the monotonic counters and signal sets across replays
+            sizes = [n for n in (1, 2, 5, 8, 16, 32, 64, 128, 129, 384) if n <= ws.cap * world]
             state = {n: make(n) for n in sizes}
             graphs = {}
             for n in sizes:

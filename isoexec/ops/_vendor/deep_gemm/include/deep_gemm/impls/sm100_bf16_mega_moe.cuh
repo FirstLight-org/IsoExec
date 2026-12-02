@@ -1968,14 +1968,16 @@ sm100_bf16_mega_moe_impl(void* y,
                 __syncwarp();
             }
 
-            // Count this CTA into every rank's combiner counter once its pushes are visible system-wide
+            // Count this CTA into every rank's combiner counter once its pushes are visible system-wide (a broadcast
+            // launch pushes nothing and nobody reads the counter during it: the increment only keeps the count)
             ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
             if (epilogue_warp_idx == 0) {
                 wait_peers();
                 // (each incrementing lane fences itself: a release pattern is one thread's fence + write; the CTA
                 // barrier above orders every thread's stores before these fences)
                 if (lane_idx < kNumRanks) {
-                    isoexec_replicated::fence_sys();
+                    if (not broadcast)
+                        isoexec_replicated::fence_sys();
                     isoexec_replicated::red_add_relaxed_sys(sym_buffer.map(workspace.get_isoexec_combiners_done_ptr(), lane_idx), uint64_t(1));
                 }
                 __syncwarp();
