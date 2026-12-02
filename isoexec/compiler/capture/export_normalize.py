@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 import inspect
 import operator
 from typing import Any, Callable, cast
 
 import torch
 from torch import fx, nn
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.export import ExportedProgram
-from torch.export.graph_signature import InputKind, OutputKind
+from torch.export.graph_signature import ExportGraphSignature, InputKind, OutputKind
 from torch.utils import _pytree as pytree
 
 from .export_boundary import Argument, CaptureSession, Invocation, MARKER_OP
@@ -83,6 +85,40 @@ def _ancestors(call: Invocation, invocations: Sequence[Invocation]) -> tuple[int
         result.append(parent)
         parent = invocations[parent].parent
     return tuple(reversed(result))
+
+
+def omit_unread_parameters(exported: ExportedProgram) -> ExportedProgram:
+    """Keep the functional export proportional to the state read by its FX graph.
+
+    The original component owns all of its parameters. Export lifts even parameters
+    with no graph consumers, and functionalization materializes every lifted input.
+    Retain all forward inputs, state mutations and explicit submodule signatures.
+    """
+    signature = exported.graph_signature
+    named = {arg.name for entry in exported.module_call_graph if entry.signature
+             for arg in (*entry.signature.inputs, *entry.signature.outputs)}
+    written = {spec.target for spec in signature.output_specs if spec.target is not None}
+    inputs = list(zip(exported.graph.find_nodes(op="placeholder"), signature.input_specs, strict=True))
+    dead = {node for node, spec in inputs if spec.kind == InputKind.PARAMETER and not node.users
+            and node.name not in named and spec.target not in written}
+    if not dead:
+        return exported
+    graph = fx.Graph()
+    copied: dict[fx.Node, fx.Node] = {}
+    for node in exported.graph.nodes:
+        if node not in dead:
+            copied[node] = graph.node_copy(node, copied.__getitem__)
+    remaining = ExportGraphSignature([spec for node, spec in inputs if node not in dead], signature.output_specs)
+    # Export owns its FakeTensorMode, including the symbolic environment used for guards.
+    with unset_fake_temporarily():
+        reduced = ExportedProgram(
+            root=exported.graph_module, graph=graph, graph_signature=remaining, state_dict=exported.state_dict,
+            range_constraints=exported.range_constraints, module_call_graph=deepcopy(exported.module_call_graph),
+            example_inputs=exported.example_inputs, constants=exported.constants, verifiers=exported.verifiers,
+        )
+    if reduced._guards_code != exported._guards_code:
+        return exported
+    return reduced
 
 
 def normalize(

@@ -26,7 +26,7 @@ from isoexec.state.inference import STATE_SPECS_BY_OP
 from .capture_context import capture_defaults
 from .component_capture import is_builtin_capture_component, is_capture_component
 from .export_boundary import CaptureSession, ExportRoot, project_export_meta
-from .export_normalize import normalize
+from .export_normalize import normalize, omit_unread_parameters
 from .graph import ExecutionGraph, PipelineError, get_callable_nodes
 from .layers import resolve_layers
 from isoexec.compiler.outputs import model_outputs
@@ -210,7 +210,7 @@ def capture(
                         action="Remove authored stochastic operations until IsoExec models RNG seed/counter and native scheduling effects.",
                         context={"operation": str(node.target), "node": node.name},
                     )
-            functional = exported.run_decompositions(decomp_table={})
+            functional = omit_unread_parameters(exported).run_decompositions(decomp_table={})
         program, calls = normalize(model, functional, session)
         bind_root_layouts(program, session, root_layouts)
         graph = program.graph
