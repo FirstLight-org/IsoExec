@@ -288,7 +288,7 @@ static void bf16_mega_moe_isoexec_replicated(
     const int& num_max_tokens_per_rank,
     const int& num_experts, const int& num_topk,
     const std::optional<float>& activation_clamp_opt,
-    const int& gate_segments
+    const int& gate_segments, const bool& broadcast
 ) {
     const auto num_rows = static_cast<int>(x.size(0));
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
@@ -337,7 +337,8 @@ static void bf16_mega_moe_isoexec_replicated(
     const layout::ReplicatedArgs args{
         x.data_ptr(), topk_idx.data_ptr<int>(), topk_weights.data_ptr<float>(),
         static_cast<uint64_t>(x.stride(0)), static_cast<uint32_t>(topk_idx.stride(0)),
-        static_cast<uint32_t>(num_rows), static_cast<uint32_t>(home_begin), static_cast<uint32_t>(home_end)};
+        static_cast<uint32_t>(num_rows), static_cast<uint32_t>(home_begin), static_cast<uint32_t>(home_end),
+        static_cast<uint32_t>(num_rows <= static_cast<int>(layout::kIsoexecBroadcastRows) and broadcast)};
     DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
     sm100_bf16_mega_moe(y,
                         l1_acts, l2_acts,
@@ -370,7 +371,7 @@ static void register_apis(pybind11::module_& m) {
           py::arg("l1_weights"), py::arg("l2_weights"), py::arg("shared_l1_weights"), py::arg("shared_l2_weights"),
           py::arg("sym_buffer"), py::arg("sym_buffer_ptrs"), py::arg("rank_idx"),
           py::arg("num_max_tokens_per_rank"), py::arg("num_experts"), py::arg("num_topk"),
-          py::arg("activation_clamp"), py::arg("gate_segments") = 1);
+          py::arg("activation_clamp"), py::arg("gate_segments") = 1, py::arg("broadcast") = true);
     auto bind_bf16 = [&](const char* name, auto function) {
         m.def(name, function, py::arg("y"), py::arg("l1_weights"), py::arg("l2_weights"),
               py::arg("shared_l1_weights"), py::arg("shared_l2_weights"), py::arg("expert_recv_stats"),

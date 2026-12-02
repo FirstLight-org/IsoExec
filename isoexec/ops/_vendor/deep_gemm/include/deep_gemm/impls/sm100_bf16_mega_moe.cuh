@@ -1715,6 +1715,21 @@ sm100_bf16_mega_moe_impl(void* y,
                                 reinterpret_cast<float4*>(dst)[half] = {lo.x, lo.y, hi.x, hi.y};
                             }
                         } else {
+                            if constexpr (kReplicated) {
+                                if (replicated.broadcast) {
+                                    // Decode: this row slice goes to every rank (each one folds every row)
+                                    const uint32_t row = isoexec_replicated::home_begin(dst_rank_idx, replicated.num_rows, kNumRanks) +
+                                                         dst_token_idx;
+                                    const auto dst_ptr = math::advance_ptr<float4>(
+                                        buffer.isoexec_bcast_buffer.get_rank_buffer(dst_topk_idx).get_data_buffer(row).get_base_ptr(),
+                                        n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) +
+                                        (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
+                                    #pragma unroll
+                                    for (uint32_t q = 0; q < kNumRanks; ++ q)
+                                        *sym_buffer.map(dst_ptr, q) = packed;
+                                    continue;
+                                }
+                            }
                             const auto dst_ptr = math::advance_ptr<float4>(
                                 dst_token.get_base_ptr(),
                                 n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) +
@@ -1849,7 +1864,11 @@ sm100_bf16_mega_moe_impl(void* y,
             constexpr uint32_t kNumVecsPerLane = kCombineChunkBytes / sizeof(uint4) / 32;
             constexpr uint32_t kNumMaxContributions = kNumTopk + (kNumSharedExperts > 0 ? 1u : 0u);
             DG_STATIC_ASSERT(kNumHiddenBytes % kCombineChunkBytes == 0, "Invalid replicated combine chunking");
-            const uint32_t num_items = num_tokens * kNumCombineChunks;
+            // Decode (broadcast): every expert output reached every rank, so this rank folds EVERY row and nothing is
+            // pushed; otherwise its home rows, pushed to the peers below
+            const bool broadcast = replicated.broadcast != 0;
+            const uint32_t combine_row_begin = broadcast ? 0u : home_begin;
+            const uint32_t num_items = (broadcast ? replicated.num_rows : num_tokens) * kNumCombineChunks;
             constexpr uint64_t kNumSystemCTAs = kNumRanks * kNumSMs;
             const uint64_t system_target = launch_tag * kNumSystemCTAs;
             if (epilogue_warp_idx * kNumSMs + sm_idx < num_items) {
@@ -1867,7 +1886,7 @@ sm100_bf16_mega_moe_impl(void* y,
             for (uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx; item < num_items; item += kNumSMs * kNumEpilogueWarps) {
                 const uint32_t token_idx = item / kNumCombineChunks;
                 const uint32_t chunk_idx = item - token_idx * kNumCombineChunks;
-                const uint32_t row = home_begin + token_idx;
+                const uint32_t row = combine_row_begin + token_idx;
                 const uint64_t route_offset = static_cast<uint64_t>(row) * replicated.topk_stride;
                 const int expert_id = lane_idx < kNumTopk ? __ldg(replicated.topk_idx + route_offset + lane_idx) : -1;
                 const float input_weight = lane_idx < kNumTopk ? __ldg(replicated.topk_weights + route_offset + lane_idx) : 1.f;
@@ -1898,7 +1917,8 @@ sm100_bf16_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t c = 0; c < kNumMaxContributions; ++ c) {
                     if (c < num_contributions) {
-                        const auto src = buffer.combine_token_buffer.get_rank_buffer(contribution_slot(c)).get_data_buffer(token_idx)
+                        const auto src = (broadcast ? buffer.isoexec_bcast_buffer.get_rank_buffer(contribution_slot(c)).get_data_buffer(row) :
+                                                      buffer.combine_token_buffer.get_rank_buffer(contribution_slot(c)).get_data_buffer(token_idx))
                                              .template get_base_ptr<uint8_t>() + chunk_idx * kCombineChunkBytes;
                         #pragma unroll
                         for (uint32_t i = 0; i < kNumVecsPerLane; ++ i)
@@ -1937,10 +1957,12 @@ sm100_bf16_mega_moe_impl(void* y,
                         casted_bf16[l] = __float22bfloat162_rn(reduced[i * 4 + l]);
                     const uint32_t offset = (i * 32 + lane_idx) * sizeof(uint4);
                     isoexec_replicated::st_v4(local_ptr + offset, casted);
-                    #pragma unroll
-                    for (uint32_t q = 0; q < kNumRanks; ++ q) {
-                        if (q != sym_buffer.rank_idx)
-                            isoexec_replicated::st_v4(sym_buffer.map(peer_ptr + offset, q), casted);
+                    if (not broadcast) {
+                        #pragma unroll
+                        for (uint32_t q = 0; q < kNumRanks; ++ q) {
+                            if (q != sym_buffer.rank_idx)
+                                isoexec_replicated::st_v4(sym_buffer.map(peer_ptr + offset, q), casted);
+                        }
                     }
                 }
                 __syncwarp();
@@ -1961,7 +1983,7 @@ sm100_bf16_mega_moe_impl(void* y,
 
             if (ISOEXEC_MEGA_TRACE and lane_idx == 0 and epilogue_warp_idx == 0) ISO_TRACE(13);
             // Every other rank's rows: once every combiner of every rank pushed its rows, copy them into the output
-            const uint32_t num_other_items = (replicated.num_rows - num_tokens) * kNumCombineChunks;
+            const uint32_t num_other_items = broadcast ? 0u : (replicated.num_rows - num_tokens) * kNumCombineChunks;
             if (epilogue_warp_idx * kNumSMs + sm_idx < num_other_items) {
                 const auto combiners = workspace.get_isoexec_combiners_done_ptr();
                 isoexec_replicated::wait([&]() { return isoexec_replicated::ld_acquire_sys(combiners) >= system_target; }, [&]() {
