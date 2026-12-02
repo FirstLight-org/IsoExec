@@ -70,7 +70,13 @@ __global__ void __launch_bounds__(NT, 2) intra_kernel(FwdParams p) {
       aliases |= (p.plan.slot_in && (!p.plan.has_initial || p.plan.has_initial[i]) && p.plan.slot_in[i] == dst)
                  || (i != seq && p.slot_out[i] == dst);
     }
-    direct = !__syncthreads_or(aliases);
+    __shared__ unsigned alias_masks[NT / 32];
+    const unsigned mask = __ballot_sync(0xffffffffu, aliases);
+    if (lane == 0) alias_masks[warp] = mask;
+    __syncthreads();
+    // Every warp sees the same eight masks. Each shared word has one writer.
+    const bool warp_aliases = lane < NT / 32 && alias_masks[lane] != 0;
+    direct = __ballot_sync(0xffffffffu, warp_aliases) == 0;
     if (tid == 0) *reinterpret_cast<int *>(cr + Carry::DIRECT) = direct;
     if (direct) cr = p.plan.rec.rec(dst, h);
   }
