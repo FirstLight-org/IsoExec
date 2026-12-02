@@ -65,6 +65,7 @@ def copy_kv_cache_blocks_inplace(
     kv_cache_block_copies: Sequence,
     *,
     fallback=None,
+    _warm_up: bool = False,
 ) -> None:
     """``vllm.v1.worker.utils.copy_kv_cache_blocks_inplace`` (same views, same deduplication, same bytes) without
     materializing the source blocks."""
@@ -72,7 +73,7 @@ def copy_kv_cache_blocks_inplace(
         return
     indices_np = np.array(kv_cache_block_copies, dtype=np.int64).reshape(-1, 2)
     src_ids, dst_ids = indices_np[:, 0].tolist(), indices_np[:, 1].tolist()
-    if len(set(dst_ids)) != len(dst_ids) or set(dst_ids) & set(src_ids):
+    if not _warm_up and (len(set(dst_ids)) != len(dst_ids) or set(dst_ids) & set(src_ids)):
         if fallback is None:
             from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace as fallback
         return fallback(kv_caches, num_blocks, kv_cache_block_copies)
@@ -109,6 +110,15 @@ def copy_kv_cache_blocks_inplace(
                 blocks[dst] = blocks[src]
 
 
+def warm_up(kv_caches: Iterable[torch.Tensor], num_blocks: int) -> None:
+    """Compile the copy for this worker's cache views before serving: the null block copied onto itself, through
+    every launch a real step makes (same views, strides and offsets, so the same kernel specialization). Block 0 is
+    vLLM's null block, never a request's, and a copy onto itself leaves its bytes as they are."""
+    kv_caches = [cache for cache in kv_caches if isinstance(cache, torch.Tensor) and cache.is_cuda]
+    if kv_caches and num_blocks > 0:
+        copy_kv_cache_blocks_inplace(kv_caches, num_blocks, [(0, 0)], _warm_up=True)
+
+
 def install() -> bool:
     """Route vLLM's worker copy-on-write call sites (Model Runner V1 and V2) through this copy. A runner module
     imported later binds the replaced name; one already imported is rebound here."""
@@ -134,7 +144,27 @@ def install() -> bool:
         module = sys.modules.get(name)
         if module is not None and getattr(module, "copy_kv_cache_blocks_inplace", None) is not None:
             module.copy_kv_cache_blocks_inplace = copy
+
+    # vLLM's worker kernel warm-up runs before its JIT monitor starts; the copy compiles there, like the KV-block
+    # zeroing kernel vLLM warms in the same place.
+    from vllm.model_executor.warmup import kernel_warmup as warmup_module
+
+    stock_warmup = getattr(warmup_module.kernel_warmup, "_isoexec_stock", warmup_module.kernel_warmup)
+
+    def kernel_warmup(worker, *args, **kwargs):
+        result = stock_warmup(worker, *args, **kwargs)
+        runner = getattr(worker, "model_runner", None)
+        config = getattr(runner, "kv_cache_config", None)
+        if runner is not None and config is not None:
+            warm_up(getattr(runner, "kv_caches", ()) or (), config.num_blocks)
+        return result
+
+    kernel_warmup._isoexec_stock = stock_warmup
+    warmup_module.kernel_warmup = kernel_warmup
+    worker_module = sys.modules.get("vllm.v1.worker.gpu_worker")
+    if worker_module is not None and getattr(worker_module, "kernel_warmup", None) is not None:
+        worker_module.kernel_warmup = kernel_warmup
     return True
 
 
-__all__ = ["copy_kv_cache_blocks_inplace", "install"]
+__all__ = ["copy_kv_cache_blocks_inplace", "install", "warm_up"]
