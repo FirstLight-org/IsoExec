@@ -78,6 +78,41 @@ def example_inputs(tokens=4):
     return ids, seq
 
 
+def test_frozen_component_parameter_read_remains_live_after_capture():
+    class FrozenRead(Model):
+        def forward(self, input_ids, seq):
+            hidden = self.lexicon(input_ids)
+            for unit in self.units:
+                hidden = unit(hidden, seq)
+            return self.readout(self.finish(hidden) * self.finish.weight)
+
+    model = FrozenRead(device="cpu")
+    model.requires_grad_(False)
+    trainable = model.units[0].norm.weight.requires_grad_()
+    generator = torch.Generator().manual_seed(41)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.1)
+    ids, seq = example_inputs()
+    captured = capture(model, (ids, seq))
+    assert any(n.op == "get_attr" and n.target == "finish.weight" for n in captured.program.graph.nodes)
+    assert captured.program.get_submodule("finish").weight is model.finish.weight
+    inn.place(model, trivial_placement(side="trainer"), op_table=OpTable(mode="reference"))
+    previous = None
+    for _ in range(2):
+        eager = model(ids, seq)
+        replay = captured.program(ids, seq)
+        assert torch.equal(eager, replay)
+        eager_grad, = torch.autograd.grad(eager.sum(), trainable)
+        replay_grad, = torch.autograd.grad(replay.sum(), trainable)
+        assert torch.equal(eager_grad, replay_grad)
+        if previous is not None:
+            assert not torch.equal(previous, replay)
+        previous = replay.detach()
+        with torch.no_grad():
+            model.finish.weight.mul_(2)
+
+
 @pytest.mark.parametrize("inplace", [False, True], ids=["plain", "whole_tensor_iadd"])
 def test_capture_preserves_forward_gradients_ties_and_op_table(inplace):
     model = Model(device="cpu")

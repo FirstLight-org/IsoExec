@@ -278,7 +278,11 @@ class _Boundary(nn.Module):
         leaves, call.output_spec = pytree.tree_flatten_with_path(output)
         call.output_paths = tuple(path for path, _ in leaves)
         call.output_dtype = leaves[0][1].dtype
-        marked = [component_marker(tensors, list(self.parameters()), list(value.shape), value.dtype, call.index,
+        # The marker carries no numerical weight data. Preserve trainable inputs for autograd
+        # metadata. Frozen weights stay registered on the cloned component and in the original
+        # inventory. An explicit authored read of one traces through its regular attribute.
+        parameters = [p for p in self.parameters() if p.requires_grad] if torch.is_grad_enabled() else []
+        marked = [component_marker(tensors, parameters, list(value.shape), value.dtype, call.index,
                                    list(value.stride()), value.device, index)
                   for index, (_, value) in enumerate(leaves)]
         return pytree.tree_unflatten(marked, call.output_spec)

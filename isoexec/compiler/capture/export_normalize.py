@@ -114,9 +114,14 @@ def normalize(
     seen_markers: set[int] = set()
     components: dict[int, fx.Node] = {}
     output_meta: dict[int, list[Any]] = {call.index: [None] * len(call.output_paths) for call in session.calls}
+    # Only the original Component owns the parameters passed through the marker's second
+    # argument. Retain any parameter also read by authored dataflow or used as an actual
+    # component argument. This avoids constructing then removing one FX attribute per expert weight.
+    marker_arguments: set[fx.Node] = set()
     for node in exported.graph.nodes:
         if node.target == MARKER_OP:
             arguments = cast(Sequence[Any], node.args)
+            fx.map_arg((arguments[0], arguments[2:]), marker_arguments.add)
             output_meta[arguments[4]][arguments[7] if len(arguments) > 7 else 0] = node.meta.get("val")
 
     for node in exported.graph.nodes:
@@ -126,6 +131,8 @@ def normalize(
                 env[node] = graph_value_at_path(graph, roots, session.leaf_paths[user_index])
                 user_index += 1
             elif spec.kind in (InputKind.PARAMETER, InputKind.BUFFER):
+                if node not in marker_arguments and all(user.target == MARKER_OP for user in node.users):
+                    continue
                 path = _original_path(cast(str, spec.target))
                 root_objects[path] = model.get_parameter(path) if spec.kind == InputKind.PARAMETER else model.get_buffer(path)
                 env[node] = graph.get_attr(path)
