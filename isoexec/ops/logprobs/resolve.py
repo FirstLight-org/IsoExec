@@ -36,8 +36,11 @@ def resolve(op: str, *, site: str, logits: str | None = None, **unused: Any):
                      why="the scoring stages take no caller-supplied fact; the TP group is a seam, not an input.")
 
     if op == "logprobs.head":
+        from isoexec.ops import _op_class
         from isoexec.ops._dispatch import current_arch
-        if current_arch() == "sm100":
+        # The heterogeneous class takes the same arm on both devices: the head IS the class's mm (its recipe
+        # and digest are recorded), widened to fp32.
+        if current_arch() == "sm100" or _op_class.requested() is not None:
             from isoexec.ops.mm.resolve import resolve as resolve_mm
             mm = resolve_mm("mm", site=site)
             def head(x, weight):

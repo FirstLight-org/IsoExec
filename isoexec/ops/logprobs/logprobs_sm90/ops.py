@@ -14,6 +14,13 @@ from isoexec.ops.logprobs.logprobs_sm90.spec import LEAVES, RECIPE_VERSION, STRI
 _FLOATS = (torch.float32, torch.bfloat16)
 
 
+def shard_extension():
+    """The vocab-parallel sampling head's extension (a second build of ``csrc``; loaded on first use)."""
+    from isoexec.ops.logprobs.logprobs_sm90._shard_extension import extension as _shard
+
+    return _shard()
+
+
 def _check(x: torch.Tensor) -> None:
     if not isinstance(x, torch.Tensor) or not x.is_cuda:
         raise ValueError("logprobs_sm90 requires CUDA tensors")
@@ -260,8 +267,6 @@ def shard_sample(local_logits: torch.Tensor, *, group, req_of_row: torch.Tensor,
     dev = x.device
     t = _temperature(temperature, dev)
     part = torch.empty(5 * rows * ll, device=dev, dtype=torch.float32)
-    from isoexec.ops.logprobs.logprobs_sm90._shard_extension import extension as shard_extension
-
     ext = shard_extension()
     ext.shard_pass(x, ll, rank * width, req_of_row, req_temperature, req_seed, row_pos, part, t)
     if world > 1:

@@ -40,6 +40,10 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/attention/gate_sm90_100/tests/test_battery_gpu.py",
         "isoexec/ops/attention/gate_sm100_90/tests/test_h100_twin_gpu.py",
     ),
+    "logprobs.hetero_online_leaf8_v1": (
+        "isoexec/ops/logprobs/logprobs_sm90_100/tests/test_battery_gpu.py",
+        "isoexec/ops/logprobs/logprobs_sm100_90/tests/test_h100_twin_gpu.py",
+    ),
     "attention.hetero_qk_norm_rope_v1": (
         "isoexec/ops/attention/rope_sm90_100/tests/test_battery_gpu.py",
         "isoexec/ops/attention/rope_sm100_90/tests/test_h100_twin_gpu.py",
