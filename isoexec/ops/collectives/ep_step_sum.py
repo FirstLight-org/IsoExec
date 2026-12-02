@@ -18,16 +18,17 @@ Roles:
   it is, hands autograd the rank's own partial instead of summing it.
 
 Only a component whose backward asks :func:`deferred` may :func:`register` its parameters: a backward that sums them
-itself would be summed twice. The trainer runtime resolves ONE mode for all registered parameters (:func:`plan`):
+itself would be summed twice. :func:`plan` resolves ONE mode for all registered parameters:
 
 * ``per_step``: every registered parameter has an FP32 ``main_grad`` and DDP does not reduce during backward;
-* ``per_microbatch``: otherwise (no FP32 ``main_grad``: ``grad_reduce_in_fp32=False``; ``overlap_grad_reduce``; or
-  the debug knob ``ISOEXEC_EP_GRAD_SUM_PER_STEP=0``) -- nothing is deferred and each backward sums;
+* ``per_microbatch``: otherwise (no FP32 ``main_grad``: ``grad_reduce_in_fp32=False``, or no DDP; or
+  ``overlap_grad_reduce``) -- nothing is deferred and each backward sums;
 * ``none``: nothing is registered (EP 1, no MoE layer, a binding that sums in its own backward).
 
-The runtime logs the mode and why (:func:`report`: ``[ISOEXEC-EP-SUM]``, and a per-rank JSON receipt under
-``$ISOEXEC_RUN_RECEIPTS``), and refuses to build when ``$ISOEXEC_EP_GRAD_SUM_REQUIRE`` names another mode
-(:func:`require`; the BF16 4x8 launcher requires ``per_step``).
+The per-step sum is not optional: the Megatron trainer refuses a configuration that resolves ``per_microbatch``
+(:func:`require`, naming the setting to change), so ``per_microbatch`` remains only for a component run without the
+trainer's finalizer (its own tests). The runtime logs the mode and why (:func:`report`: ``[ISOEXEC-EP-SUM]``, and a
+per-rank JSON receipt under ``$ISOEXEC_RUN_RECEIPTS``).
 """
 from __future__ import annotations
 
@@ -40,17 +41,11 @@ import torch
 
 GROUP_ATTR = "_isoexec_ep_sum_group"
 DEFERRED_ATTR = "_isoexec_ep_sum_deferred"
-ENV = "ISOEXEC_EP_GRAD_SUM_PER_STEP"
-REQUIRE_ENV = "ISOEXEC_EP_GRAD_SUM_REQUIRE"
 RECEIPTS_ENV = "ISOEXEC_RUN_RECEIPTS"
 PER_STEP, PER_MICROBATCH, NONE = "per_step", "per_microbatch", "none"
 MODES = (PER_STEP, PER_MICROBATCH, NONE)
 #: elements per ordered sum (FP32): one MoE layer's router and shared expert is ~26M at GLM-5.3 scale
 BATCH_ELEMENTS = 1 << 26
-
-
-def enabled() -> bool:
-    return os.environ.get(ENV, "1") != "0"
 
 
 def register(parameters, group) -> None:
@@ -77,8 +72,7 @@ class Plan:
 
     def record(self) -> dict:
         return {"ep_grad_sum": self.mode, "reason": self.reason, "parameters": self.parameters,
-                "elements": self.elements, "sums_per_step": len(self.sites),
-                ENV: os.environ.get(ENV), REQUIRE_ENV: os.environ.get(REQUIRE_ENV)}
+                "elements": self.elements, "sums_per_step": len(self.sites)}
 
 
 def _fp32_main_grad(p) -> bool:
@@ -102,8 +96,6 @@ def plan(modules, *, overlap_grad_reduce: bool = False) -> Plan:
     if not registered:
         return Plan(NONE, "no EP-replicated parameter registered (EP 1, no MoE layer, or a binding that sums "
                           "in its own backward)")
-    if not enabled():
-        return Plan(PER_MICROBATCH, f"{ENV}=0 (debug knob)", [], count, elements)
     if overlap_grad_reduce:
         return Plan(PER_MICROBATCH, "overlap_grad_reduce=True (DDP reduces buckets during backward)", [], count,
                     elements)
@@ -141,8 +133,7 @@ def report(resolved: Plan, *, log=print) -> dict:
     record = dict(resolved.record(), rank=rank)
     if rank == 0:
         log(f"[ISOEXEC-EP-SUM] mode={resolved.mode} ({resolved.reason}); {resolved.parameters} EP-replicated "
-            f"parameters, {resolved.elements} elements, {len(resolved.sites)} ordered sums per step; "
-            f"{ENV}={record[ENV]} {REQUIRE_ENV}={record[REQUIRE_ENV]}")
+            f"parameters, {resolved.elements} elements, {len(resolved.sites)} ordered sums per step")
     root = os.environ.get(RECEIPTS_ENV)
     if root:
         path = Path(root)
@@ -152,15 +143,12 @@ def report(resolved: Plan, *, log=print) -> dict:
 
 
 def require(resolved: Plan) -> None:
-    """Refuse a mode other than ``$ISOEXEC_EP_GRAD_SUM_REQUIRE`` (unset: any mode)."""
-    want = os.environ.get(REQUIRE_ENV)
-    if not want:
-        return
-    if want not in MODES:
-        raise ValueError(f"{REQUIRE_ENV}={want!r}: expected one of {MODES}")
-    if resolved.mode != want:
-        raise RuntimeError(f"ISOEXEC_EP_GRAD_SUM_REFUSED: the trainer's EP gradient sum resolved to "
-                           f"{resolved.mode} ({resolved.reason}), but {REQUIRE_ENV}={want}")
+    """Refuse a trainer whose EP-replicated parameters would be summed in every microbatch's backward: the trainer
+    sums them once per optimizer step, which needs FP32 main gradients and no overlapped DP reduction."""
+    if resolved.mode == PER_MICROBATCH:
+        raise RuntimeError(f"ISOEXEC_EP_GRAD_SUM_REFUSED: the trainer sums the EP-replicated gradients once per "
+                           f"optimizer step, which this configuration cannot ({resolved.reason}); set "
+                           f"ddp_config.grad_reduce_in_fp32=true and ddp_config.overlap_grad_reduce=false")
 
 
 @torch.no_grad()
@@ -203,6 +191,6 @@ def finalizer(finalize, sites):
     return finalize_with_ep_sums
 
 
-__all__ = ["BATCH_ELEMENTS", "DEFERRED_ATTR", "ENV", "GROUP_ATTR", "MODES", "NONE", "PER_MICROBATCH", "PER_STEP",
-           "Plan", "RECEIPTS_ENV", "REQUIRE_ENV", "defer", "deferred", "enabled", "finalizer", "plan", "register",
+__all__ = ["BATCH_ELEMENTS", "DEFERRED_ATTR", "GROUP_ATTR", "MODES", "NONE", "PER_MICROBATCH", "PER_STEP",
+           "Plan", "RECEIPTS_ENV", "defer", "deferred", "finalizer", "plan", "register",
            "report", "require", "sum_main_grads"]

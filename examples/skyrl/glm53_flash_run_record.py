@@ -216,7 +216,7 @@ def runtime() -> dict:
     return info
 
 
-EP_GRAD_SUM_ENV = ("ISOEXEC_EP_GRAD_SUM_REQUIRE", "ISOEXEC_EP_GRAD_SUM_PER_STEP", "ISOEXEC_RUN_RECEIPTS")
+EP_GRAD_SUM_ENV = ("ISOEXEC_RUN_RECEIPTS",)
 
 
 def packed_row_problems(declared: dict, name: str, settings: dict) -> list[str]:
@@ -282,10 +282,8 @@ def inputs(args) -> int:
     if args.profile != "fp8-control":
         problems += packed_row_problems(declared, args.deployment.name, settings)
     ep_grad_sum = {name: os.environ.get(name) for name in EP_GRAD_SUM_ENV}
-    if args.arm == "isoexec" and args.profile != "fp8-control" and (
-            ep_grad_sum["ISOEXEC_EP_GRAD_SUM_REQUIRE"] != "per_step"
-            or ep_grad_sum["ISOEXEC_EP_GRAD_SUM_PER_STEP"] == "0" or not ep_grad_sum["ISOEXEC_RUN_RECEIPTS"]):
-        problems.append(f"the BF16 IsoExec arm requires the per-step EP gradient sum and its receipts: {ep_grad_sum}")
+    if args.arm == "isoexec" and args.profile != "fp8-control" and not ep_grad_sum["ISOEXEC_RUN_RECEIPTS"]:
+        problems.append(f"the BF16 IsoExec arm records its per-step EP gradient-sum receipts: {ep_grad_sum}")
     manifest = dict(
         profile=args.profile, arm=args.arm, recorded_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         host=socket.gethostname(), settings=settings, ep_grad_sum=ep_grad_sum,

@@ -223,8 +223,7 @@ def _holder(*params):
 
 
 def test_the_mode_is_resolved_all_or_nothing_and_named(monkeypatch):
-    for name in (ep_step_sum.ENV, ep_step_sum.REQUIRE_ENV, ep_step_sum.RECEIPTS_ENV):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(ep_step_sum.RECEIPTS_ENV, raising=False)
     p, q = torch.nn.Parameter(torch.zeros(4)), torch.nn.Parameter(torch.zeros(4))
     q.main_grad = torch.zeros(4)
     assert ep_step_sum.plan([_holder(p, q)]).mode == ep_step_sum.NONE           # nothing registered
@@ -239,10 +238,6 @@ def test_the_mode_is_resolved_all_or_nothing_and_named(monkeypatch):
     p.main_grad = torch.zeros(4)
     overlap = ep_step_sum.plan([_holder(p, q)], overlap_grad_reduce=True)
     assert overlap.mode == ep_step_sum.PER_MICROBATCH and "overlap_grad_reduce" in overlap.reason
-    monkeypatch.setenv(ep_step_sum.ENV, "0")
-    knob = ep_step_sum.plan([_holder(p, q)])
-    assert knob.mode == ep_step_sum.PER_MICROBATCH and "debug" in knob.reason and knob.record()[ep_step_sum.ENV] == "0"
-    monkeypatch.delenv(ep_step_sum.ENV)
     resolved = ep_step_sum.plan([_holder(p, q)])
     assert resolved.mode == ep_step_sum.PER_STEP and [ps for _, ps in resolved.sites] == [[p, q]]
     assert ep_step_sum.deferred(p) and ep_step_sum.deferred(q) and (resolved.parameters, resolved.elements) == (2, 8)
@@ -251,8 +246,6 @@ def test_the_mode_is_resolved_all_or_nothing_and_named(monkeypatch):
 
 
 def test_the_mode_is_logged_receipted_and_required(monkeypatch, tmp_path):
-    for name in (ep_step_sum.ENV, ep_step_sum.REQUIRE_ENV):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(ep_step_sum.RECEIPTS_ENV, str(tmp_path / "receipts"))
     per_microbatch = ep_step_sum.Plan(ep_step_sum.PER_MICROBATCH, "overlap_grad_reduce=True", [], 4, 26345472)
     lines = []
@@ -262,11 +255,8 @@ def test_the_mode_is_logged_receipted_and_required(monkeypatch, tmp_path):
 
     stored = json.loads((tmp_path / "receipts" / "trainer-ep-grad-sum-rank00000.json").read_text())
     assert stored == record and stored["ep_grad_sum"] == "per_microbatch" and stored["elements"] == 26345472
-    ep_step_sum.require(per_microbatch)                                       # nothing required: any mode
-    monkeypatch.setenv(ep_step_sum.REQUIRE_ENV, "per_step")
-    with pytest.raises(RuntimeError, match="ISOEXEC_EP_GRAD_SUM_REFUSED.*per_microbatch"):
+    # the trainer runs the per-step sum or refuses, naming the cause and the settings
+    with pytest.raises(RuntimeError, match=r"ISOEXEC_EP_GRAD_SUM_REFUSED.*overlap_grad_reduce=True.*grad_reduce_in_fp32"):
         ep_step_sum.require(per_microbatch)
     ep_step_sum.require(ep_step_sum.Plan(ep_step_sum.PER_STEP, "ok"))
-    monkeypatch.setenv(ep_step_sum.REQUIRE_ENV, "sometimes")
-    with pytest.raises(ValueError, match="ISOEXEC_EP_GRAD_SUM_REQUIRE"):
-        ep_step_sum.require(per_microbatch)
+    ep_step_sum.require(ep_step_sum.Plan(ep_step_sum.NONE, "nothing registered"))

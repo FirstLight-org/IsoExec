@@ -213,8 +213,7 @@ def write_receipts(run, modes):
     (run / "receipts").mkdir(exist_ok=True)
     for rank, mode in enumerate(modes):
         (run / "receipts" / f"trainer-ep-grad-sum-rank{rank:05d}.json").write_text(json.dumps(dict(
-            ep_grad_sum=mode, reason="r", parameters=86, elements=1000, sums_per_step=43, rank=rank,
-            ISOEXEC_EP_GRAD_SUM_PER_STEP=None, ISOEXEC_EP_GRAD_SUM_REQUIRE="per_step")))
+            ep_grad_sum=mode, reason="r", parameters=86, elements=1000, sums_per_step=43, rank=rank)))
 
 
 def test_recorded_launch_reports_the_normalized_paper_table(recorded, tmp_path):

@@ -5,8 +5,7 @@ binding of the BF16 GLM-5.3-Flash slice, TP1 / EP = DP = world (torchrun; not co
         -m isoexec.models.glm5_3_flash.tests.trainer_ep_sum_check_gpu
 
 1. ``factory.build_model`` + ``wrap_ddp_and_optimizer`` with the 4x8 recipe's DDP settings (FP32 main gradients,
-   distributed optimizer, no overlapped reduction) under ``ISOEXEC_EP_GRAD_SUM_REQUIRE=per_step``: the build resolves
-   ``per_step`` and defers exactly the router and the shared expert of every MoE layer. The routed experts are frozen
+   distributed optimizer, no overlapped reduction): the build resolves ``per_step`` (it refuses any other) and defers exactly the router and the shared expert of every MoE layer. The routed experts are frozen
    (``ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS=1`` unless set) to fit the Adam state; the replicated tensors train.
 2. One optimizer step's microbatches per rank (distinct packed sequences on each rank, the same microbatch count
    everywhere), then the installed finalizer: the deferred tensors' ``main_grad`` are the same bits on every rank,
@@ -75,10 +74,6 @@ def _replicated(name: str) -> bool:
 def main():
     reference_arm = os.environ.get("ISOEXEC_EP_SUM_CHECK_ARM", "ep") == "reference"
     os.environ.setdefault("ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS", "1")
-    if reference_arm:
-        os.environ.pop("ISOEXEC_EP_GRAD_SUM_REQUIRE", None)
-    else:
-        os.environ.setdefault("ISOEXEC_EP_GRAD_SUM_REQUIRE", "per_step")
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     ep = 1 if reference_arm else world

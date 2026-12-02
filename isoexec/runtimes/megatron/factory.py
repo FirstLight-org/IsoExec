@@ -153,10 +153,10 @@ def wrap_ddp_and_optimizer(
     config.no_sync_func = ddp.no_sync
     # EP-replicated parameters (``ep_step_sum.register``: GLM's router and shared expert) accumulate each rank's
     # partial over the step's microbatches and are summed over their EP group once, before Megatron's own
-    # finalization; with overlapped DP reduction (buckets reduced during backward) they keep per-microbatch sums.
+    # finalization. A configuration that cannot (overlapped DP reduction, no FP32 main_grad) is refused.
     from isoexec.ops.collectives import ep_step_sum
 
-    # The resolved mode is logged and receipted on every build, and a launcher may require one (refused by name).
+    # The resolved mode is logged and receipted on every build.
     ep_sums = ep_step_sum.plan([model], overlap_grad_reduce=ddp_config.overlap_grad_reduce)
     ep_step_sum.report(ep_sums, log=lambda line: print(line, flush=True))
     ep_step_sum.require(ep_sums)
