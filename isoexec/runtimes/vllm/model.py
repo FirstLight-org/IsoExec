@@ -388,6 +388,9 @@ class VllmModel(nn.Module):
         """Return native Mamba page dtypes from the model and cache configuration."""
         from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 
+        settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec", {})
+        if layout := settings.get("mamba_state_layout"):
+            return tuple(getattr(torch, name) for name in layout["dtypes"])
         return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
@@ -408,6 +411,9 @@ class VllmModel(nn.Module):
 
         # The same rule as GDNStateLayer.get_state_shape: minimal pages only for a provider that keeps
         # its state in a private pool. A provider whose state IS vLLM's mamba cache needs full pages.
+        settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec", {})
+        if layout := settings.get("mamba_state_layout"):
+            return tuple(tuple(s) for s in layout["shapes"])
         if gdn_cpr_min_pages() and not _selected_needs_native_cache():
             return GDN_CPR_MIN_STATE_SHAPES
         config = vllm_config.model_config.hf_text_config

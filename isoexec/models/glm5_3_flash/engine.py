@@ -192,7 +192,7 @@ def cache_layer_classes():
         def get_kv_cache_spec(self, vllm_config):
             from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-            return MLAAttentionSpec(block_size=self.cache_config.block_size, num_kv_heads=1,
+            return MLAAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1,
                                     head_size=self.record_bytes, dtype=torch.uint8)
 
         def get_attn_backend(self):
@@ -261,7 +261,8 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
     from isoexec.ops.attention.glm_kpool_sm100.engine import PAGE
 
     cc = vllm_config.cache_config
-    if cc.block_size != BLOCK_SIZE or BLOCK_SIZE != PAGE:
+    native_mamba = getattr(layer.deployment, "kda_state_cache", "token_paged") == "mamba_align"
+    if (not native_mamba and cc.block_size != BLOCK_SIZE) or BLOCK_SIZE != PAGE:
         raise ValueError(f"GLM-5.3-Flash engine caches need block_size {BLOCK_SIZE} (engine_settings), got {cc.block_size}")
     pc = vllm_config.parallel_config
     if any(getattr(pc, key, 1) != 1 for key in ("prefill_context_parallel_size", "decode_context_parallel_size")):
@@ -279,6 +280,11 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
         planes = {name: sparse_cls(f"{layer_prefix}.sparse.{name}", rows * width * dtype.itemsize // BLOCK_SIZE, cc, comp)
                   for name, (rows, width, dtype) in shapes.items()}
         cache = planes["latent"]
+    elif native_mamba:
+        from isoexec.ops.kda.glm_sm100.vllm_cache import ScheduledKdaStateLayer
+
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        cache = ScheduledKdaStateLayer(f"{layer_prefix}.kda.state", layer.geom.linear_num_heads // tp, comp)
     elif paged:
         tp = vllm_config.parallel_config.tensor_parallel_size
         width = prefix_record_bytes(layer.geom, layer.deployment.latent_cache, tp, kda=layer.is_kda)
@@ -303,7 +309,7 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
             if not graphs.chains_for_vllm():
                 raise ValueError(f"{layer_prefix}: decode graphs at EP > 1 need vLLM's Model Runner V2")
     return LayerState(cache, layer.is_kda, vllm_config.model_config.max_model_len, cc.block_size,
-                      extra={"context": comp.static_forward_context, "paged": paged, "planes": planes})
+                      extra={"context": comp.static_forward_context, "paged": paged, "planes": planes, "native_mamba": native_mamba})
 
 
 def graphs_enabled(vllm_config) -> bool:
@@ -338,7 +344,10 @@ class Step:
                 kv = s.layer.kv_cache
                 print(f"[GLM53-ENGINE] cache {s.layer.prefix}: {tuple(kv.shape)} {kv.dtype} strides {tuple(kv.stride())}",
                       flush=True)
-        md = metadata[(sparse or ring).layer.prefix]
+        # During initial binding a KDA layer may precede registration of the
+        # sparse LayerState; the native mixed-group metadata is already complete.
+        md = next((entry for entry in metadata.values() if isinstance(entry, StepMetadata)),
+                  metadata[(sparse or ring).layer.prefix])
         cu = md.query_start_loc.to(dev, torch.int32)
         self.requests = r = cu.numel() - 1
         self.cu = cu
@@ -377,7 +386,7 @@ class Step:
         self.kda_table = None
         self.page_rounds = None
         self.ring_block = None
-        if ring is not None:
+        if ring is not None and not ring.extra.get("native_mamba"):
             self.kda_table = metadata[ring.layer.prefix].block_table[:r].to(torch.int32)
             self.ring_block = self.kda_table[:, 0].contiguous()
 
@@ -412,6 +421,8 @@ STEPS: dict = {"eager": 0, "graph_warmup": 0, "graph_capture": 0, "capture_sizes
 
 
 def _pool(layer, state: LayerState, device):
+    if state.kda and state.extra.get("native_mamba"):
+        return state.layer.pool
     blocks = state.layer.kv_cache.shape[0]
     planes = state.extra.get("planes")
     cache_id = (blocks, *(page.kv_cache.data_ptr() for page in planes.values())) if planes else (blocks, state.layer.kv_cache.data_ptr())
@@ -428,7 +439,7 @@ def _pool(layer, state: LayerState, device):
             state.pool = bind_pages(state.layer.kv_cache, body.attn.heads)
         elif planes:
             from isoexec.ops.attention.glm_kpool_sm100 import engine as sparse
-            state.pool = sparse.bind(planes, fp8=body.attn.fp8)
+            state.pool = sparse.bind(planes, fp8=body.attn.fp8, interleaved=state.extra.get("native_mamba", False))
             if state.pool is None:
                 state.pool = body.attn.allocate(blocks, device)
         else:
@@ -463,7 +474,9 @@ def layer_step(layer, x, seq):
                   f"{len(STEPS['capture_sizes'])} sizes so far)", flush=True)
     if layer.is_kda:
         call = EngineCall(req=step.req, pos=step.pos, cu=step.cu, slots=step.ring_block, has_prev=step.has_prev,
-                          pool_from=None, block_tables=None, paged_step=step if state.extra.get("paged") else None,
+                          pool_from=None, block_tables=None,
+                          native_mamba=step.key[state.layer.prefix] if state.extra.get("native_mamba") else None,
+                          paged_step=step if state.extra.get("paged") and not state.extra.get("native_mamba") else None,
                           decode=step.graph,
                           null_slot=NULL_BLOCK if step.graph else -1, valid=step.valid)
     else:

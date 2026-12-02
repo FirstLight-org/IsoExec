@@ -473,7 +473,17 @@ class GlmBlock:
         decode = bool(call.decode)
 
         def attn(x):
-            if self.kda and call.paged_step is not None:
+            if self.kda and call.native_mamba is not None:
+                from isoexec.ops.kda.glm_sm100 import engine as kda_engine
+
+                batch = kda_engine.batch_from_vllm(call.native_mamba)
+                if batch.decode:
+                    from isoexec.ops.kda.slot_reset_sm100 import reset_fresh_slots
+
+                    reset_fresh_slots(state.conv, state.rec.data, batch.state_indices, call.pos,
+                                      null_slot=batch.null_block_id)
+                out = self.attn._out(kda_engine.forward(self.attn._shard(False), x, batch, state))
+            elif self.kda and call.paged_step is not None:
                 from .engine import BLOCK_SIZE
                 from .prefix import attention
                 out = attention(self.attn, state, x, call.paged_step, BLOCK_SIZE)

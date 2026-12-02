@@ -885,6 +885,14 @@ class Glm5NextForConditionalGeneration(_Member, nn.Module):
         # block-key hook also includes the version of the weights in the hash.
         return lambda prompt_len, start, end: None
 
+    def engine_mamba_state_layout(self, tp):
+        if self.deployment.kda_state_cache != "mamba_align":
+            return None
+        from isoexec.ops.kda.glm_sm100.vllm_cache import native_state_shapes
+
+        return {"shapes": native_state_shapes(self.geom.linear_num_heads // tp),
+                "dtypes": ["bfloat16", "uint8"], "hash_block_size": 64}
+
     @staticmethod
     def engine_settings() -> dict:
         from . import engine as glm_engine

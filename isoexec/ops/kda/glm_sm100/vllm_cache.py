@@ -42,7 +42,10 @@ class ScheduledKdaStateLayer(nn.Module, MambaBase):
 
     def get_kv_cache_spec(self, config):
         spec = super().get_kv_cache_spec(config)
-        return replace(spec, num_heads=self.heads, num_prefill_checkpoint_blocks=1,
+        # The BF16 sparse leaf addresses latent pages by 512-channel rows. All
+        # groups overlay this arena, so request a whole 1024-byte block stride.
+        stride = ((spec.page_size_bytes + 1023) // 1024) * 1024
+        return replace(spec, page_size_padded=stride, num_heads=self.heads, num_prefill_checkpoint_blocks=1,
                        prefill_checkpoint_alignment=self.get_prefill_checkpoint_alignment())
 
     def bind_kv_cache(self, raw):
