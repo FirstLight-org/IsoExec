@@ -42,7 +42,8 @@ export RUN_ROOT=/shared/results/glm53-bf16-production-01 ADAM_ROOT=/local/nvme/g
 export CUDA_HOME=/usr/local/cuda-13.2 CXX=g++-13 TORCH_CUDA_ARCH_LIST=10.0a
 export PY="$RUNTIME/venv/bin/python" PATH="$RUNTIME/venv/bin:$CUDA_HOME/bin:$PATH"
 export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym" RAY_DEDUP_LOGS=0
-export PINNED_SKYRL_COMMIT=6358e3885075f17107f49ee884947d63a5285030
+export PINNED_ISOEXEC_COMMIT=FILL_IN_FULL_SHA_OF_IsoExec_glm5.3    # placeholder: the handoff's full commit SHA
+export PINNED_SKYRL_COMMIT=FILL_IN_FULL_SHA_OF_SkyRL_fl-integration # placeholder: the handoff's full commit SHA
 export HEAD_IP=10.0.0.10 NODE_IP=10.0.0.10 NODE_RANK=0     # node 0's address; this node's address and rank (0-3)
 # The site's NCCL and InfiniBand settings, identical on every node (for example NCCL_IB_HCA, NCCL_SOCKET_IFNAME).
 ```
@@ -51,17 +52,17 @@ Model, data, source trees and run outputs can reside on shared storage, and `RUN
 
 ### 2. Fetch and pin the sources
 
-Fetch the sources once on the shared mount.
+Fetch the sources once on the shared mount. IsoExec comes from the `glm5.3` branch of FirstLight-org/IsoExec and SkyRL from the `fl-integration` branch of Future-Outlier/SkyRL, each checked out at the full commit SHA that the handoff names and the environment file pins.
 
 ```bash
 mkdir -p "$CODE" && cd "$CODE"
-git clone --branch integration/glm53-bf16-skyrl --single-branch https://github.com/FirstLight-org/IsoExec.git
-git clone https://github.com/zanderjiang/SkyRL.git
+git clone --branch glm5.3 https://github.com/FirstLight-org/IsoExec.git
+git clone --branch fl-integration https://github.com/Future-Outlier/SkyRL.git
+git -C IsoExec checkout --detach "$PINNED_ISOEXEC_COMMIT"
 git -C SkyRL checkout --detach "$PINNED_SKYRL_COMMIT"
-git -C IsoExec rev-parse HEAD
 ```
 
-Compare the printed IsoExec commit with the commit named in the handoff and add `export PINNED_ISOEXEC_COMMIT=` with that commit to the environment file. The pins deliberately avoid the `ISOEXEC_` prefix, which the native arm's environment must not contain. The launcher refuses an arm whose IsoExec or SkyRL checkout is at another commit or has uncommitted changes, and the check before each arm requires every node to import both packages from the same paths at the same commits. `PINNED_SKYRL_COMMIT` builds on `b14c403f`, whose dependency lock the environment manifest pins and the launcher checks. It records each audited step in `steps.jsonl`, keeps the coordinator's audit log through the trainer's logging setup, and times the old-logprob forward, the forward/backward and the optimizer step apart.
+The pins deliberately avoid the `ISOEXEC_` prefix, which the native arm's environment must not contain. Each arm's `inputs.json` records both checkouts' commits and uncommitted files, and the launcher refuses an arm whose pin is not a full 40-hex SHA, whose checkout is at another commit, or whose tree has uncommitted changes. The check before each arm also requires every node to import both packages from the same paths at the same commits. The SkyRL branch must carry the dependency lock that `environments/default.toml` pins, which the launcher checks as well. The pinned SkyRL records each audited step in `steps.jsonl`, keeps the coordinator's audit log through the trainer's logging setup, and times the old-logprob forward, the forward/backward and the optimizer step apart.
 
 ### 3. Install the pinned runtime
 

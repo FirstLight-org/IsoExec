@@ -34,7 +34,14 @@ import sys
 import time
 
 BF16_INDEX = "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f"
-SKYRL_LOCK = "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"   # environments/default.toml
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def runtime_lock(root: Path) -> str:
+    """The SkyRL uv.lock the managed runtime was installed from (environments/default.toml)."""
+    import tomllib
+
+    return tomllib.loads((root / "environments" / "default.toml").read_text())["skyrl"]["lock_sha256"]
 GIB = 1 << 30
 # Free optimizer storage per eight-GPU node for one arm (docs/glm53-flash-bf16-training-capacity.md), with headroom
 # for bucket alignment and the frozen-parameter files.
@@ -240,15 +247,19 @@ def inputs(args) -> int:
         if "commit" not in tree:
             problems.append(f"{name} is not imported from a git checkout ({tree.get('path')})")
             continue
-        if expected and (len(expected) < 7 or not tree["commit"].startswith(expected)):
+        if expected and (not FULL_SHA.fullmatch(expected) if production else len(expected) < 7):
+            problems.append(f"the pinned {name} commit {expected!r} is not a full 40-hex commit SHA")
+        elif expected and not tree["commit"].startswith(expected):
             problems.append(f"{name} checkout {tree['root']} is at {tree['commit']}, not the pinned {expected}")
         if production and not expected:
             problems.append(f"the bf16 comparison needs the pinned {name} commit "
                             f"({'PINNED_ISOEXEC_COMMIT' if name == 'IsoExec' else 'PINNED_SKYRL_COMMIT'})")
         if production and tree["dirty"]:
             problems.append(f"{name} checkout {tree['root']} has uncommitted changes: {tree['dirty']}")
-    if sky.get("uv_lock_sha256") not in (None, SKYRL_LOCK):
-        problems.append(f"SkyRL uv.lock {sky['uv_lock_sha256']} is not the runtime's lock {SKYRL_LOCK}")
+    lock = runtime_lock(root)
+    if sky.get("uv_lock_sha256") not in (None, lock):
+        problems.append(f"SkyRL uv.lock {sky['uv_lock_sha256']} is not the runtime's lock {lock} "
+                        f"(environments/default.toml)")
     settings = json.loads(args.settings)
     manifest = dict(
         profile=args.profile, arm=args.arm, recorded_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -469,6 +480,19 @@ def cluster_warnings(nodes: list[dict]) -> list[str]:
     return warnings
 
 
+def ray_address() -> str:
+    """RAY_ADDRESS (default ``auto``), after checking that an explicit host:port answers within 15 s: ray.init
+    retries an unreachable address for many minutes."""
+    address = os.environ.get("RAY_ADDRESS", "auto")
+    host, _, port = address.rpartition(":")
+    if host and port.isdigit():
+        try:
+            socket.create_connection((host, int(port)), timeout=15).close()
+        except OSError as exc:
+            raise SystemExit(f"no Ray cluster answers at RAY_ADDRESS={address} ({exc}); start Ray first") from None
+    return address
+
+
 def cluster(args) -> int:
     import ray
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -485,7 +509,7 @@ def cluster(args) -> int:
     env = {k: os.environ[k] for k in ("PYTHONPATH", "LD_LIBRARY_PATH") if k in os.environ}
     here = str(Path(__file__).resolve().parent)         # this module, for a worker that unpickles host_record
     env["PYTHONPATH"] = here + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    ray.init(address=os.environ.get("RAY_ADDRESS", "auto"), runtime_env=dict(env_vars=env), log_to_driver=False,
+    ray.init(address=ray_address(), runtime_env=dict(env_vars=env), log_to_driver=False,
              logging_level="ERROR")
     try:
         record = ray.remote(num_cpus=1)(host_record)
@@ -547,7 +571,7 @@ def release(args) -> int:
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     here = str(Path(__file__).resolve().parent)
-    ray.init(address=os.environ.get("RAY_ADDRESS", "auto"), runtime_env=dict(env_vars={"PYTHONPATH": here}),
+    ray.init(address=ray_address(), runtime_env=dict(env_vars={"PYTHONPATH": here}),
              log_to_driver=False, logging_level="ERROR")
     try:
         task = ray.remote(num_cpus=1)(release_directory)
