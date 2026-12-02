@@ -59,7 +59,9 @@ from isoexec.ops.prebuilt_env import (  # noqa: F401  (re-exported)
     _NVCC_SHIM,
     ENV_DIR,
     ENV_ONLY,
+    ENV_SEAL,
     MARKER,
+    SEALED,
     _nvcc_refusal_shim,
     _real_nvcc,
     activate,
@@ -114,7 +116,33 @@ def __getattr__(name):
         cls = _triton_manager()
         globals()[name] = cls
         return cls
+    if name == "TritonSealed":
+        cls = _triton_sealed()
+        globals()[name] = cls
+        return cls
     raise AttributeError(name)
+
+
+class JitSealed(RuntimeError):
+    """A Triton kernel compiled after the process's ``ISOEXEC_DG_JIT_SEAL`` point."""
+
+
+def _triton_sealed():
+    from triton.runtime.cache import FileCacheManager
+
+    class TritonSealed(FileCacheManager):
+        """Triton's file cache; once the process passed its seal point (``prebuilt_env.seal``), a kernel whose
+        metadata the cache does not hold is refused before the compiler runs, naming it."""
+
+        def get_group(self, filename):
+            group = super().get_group(filename)
+            point = os.environ.get(SEALED)
+            if group is None and point and filename.endswith(".json") and not filename.startswith("__grp__"):
+                raise JitSealed(f"{SEALED} triton kernel {filename[:-5]} (key {self.key}) compiled after the "
+                                f"{point} point ({ENV_SEAL}): the warm before that point does not cover it")
+            return group
+
+    return TritonSealed
 
 
 def _triton_manager():

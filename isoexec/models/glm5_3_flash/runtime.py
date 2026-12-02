@@ -550,6 +550,16 @@ class GlmLayer(_Member, Component):
                 # (``sync/weight_source``: a role its holder names in ``trainer_only_roles`` is not streamed)
                 for _, proj in self.fp8_projections():
                     proj.trainer_only_roles = ("weight",)
+            # The first layer placed in the process launches every row class of the trainer's derived DeepGEMM and
+            # Triton kernels once (rank-local), so none compiles in a training step; ``ISOEXEC_DG_JIT_SEAL=train``
+            # then refuses any later compile, naming the kernel.
+            from isoexec.ops import prebuilt_env
+
+            from . import prebuilt_sweep
+
+            trainer = replace(self.deployment.trainer, tp=placement.tp.size, ep=placement.ep.size)
+            prebuilt_sweep.warm_trainer(self.geom, replace(self.deployment, trainer=trainer))
+            prebuilt_env.seal("train")
         self._body = None
 
     def transports(self):
