@@ -6,7 +6,7 @@ from torch import nn
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend, GDNAttentionMetadataBuilder
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from .engine import KdaStatePool
@@ -18,10 +18,38 @@ def native_state_shapes(local_heads):
     return (conv if is_conv_state_dim_first() else conv[::-1]), records
 
 
+class ScheduledKdaMetadataBuilder(GDNAttentionMetadataBuilder):
+    """GDN metadata for the scheduled KDA layers, staged once per step rather than once per layer group.
+
+    Under Model Runner V2's align mode the runner computes every group's state slots in one launch into a buffer
+    that stays at one address across steps, and its padded rows come from zeroed block-table rows, the null block.
+    A decode lane reads its slot straight from that buffer, so a decode step copies no per-group slot vector into
+    a graph buffer, and every group after the first only re-slices the shared metadata (vLLM's block-table reuse).
+    Prefill and mixed steps keep the stock metadata."""
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        if vllm_config.use_v2_model_runner and device.type == "cuda":
+            self.supports_update_block_table = True
+            self.mamba_aligned_state_indices = None
+
+    def _stage_decode(self, num_prefills, num_decodes, num_spec_decodes):
+        aligned = getattr(self, "mamba_aligned_state_indices", None)
+        if (aligned is not None and num_prefills == 0 and num_spec_decodes == 0
+                and self.vllm_config.cache_config.mamba_cache_mode == "align"
+                and aligned.dim() == 2 and aligned.shape[1] == 1):
+            return False
+        return super()._stage_decode(num_prefills, num_decodes, num_spec_decodes)
+
+
 class ScheduledKdaBackend(GDNAttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls):
         return (KVCacheLayout.BLHNC,)
+
+    @staticmethod
+    def get_builder_cls():
+        return ScheduledKdaMetadataBuilder
 
 
 class ScheduledKdaStateLayer(nn.Module, MambaBase):
