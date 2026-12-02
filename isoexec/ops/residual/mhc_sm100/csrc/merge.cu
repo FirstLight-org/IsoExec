@@ -21,6 +21,7 @@
 #include <tuple>
 
 #include "common.cuh"
+#include "pdl.cuh"
 
 #ifndef MERGE_VEC
 #define MERGE_VEC 8
@@ -86,11 +87,15 @@ template <> struct VecIO<4> {
   }
 };
 
+// ``valid`` (optional, bool [T]): a row with valid[row] == false reads its output row as +0 (exactly the operand
+// ``torch.where(valid[:, None], out, 0)`` would hand over; the engine's padding rows).
 template <bool CAST, int V>
 __global__ void __launch_bounds__(256) merge_fwd_kernel(const __nv_bfloat16 *__restrict__ x,
                                                         const __nv_bfloat16 *__restrict__ out,
                                                         const float *__restrict__ post, const float *__restrict__ comb,
-                                                        __nv_bfloat16 *__restrict__ res, int T, int H) {
+                                                        __nv_bfloat16 *__restrict__ res, int T, int H,
+                                                        const bool *__restrict__ valid) {
+  pdl::begin();   // launch structure only (pdl.cuh): nothing is read before the predecessor completes
   const int hv = H / V;
   const int64_t total = (int64_t)T * hv;
   for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t)gridDim.x * blockDim.x) {
@@ -116,7 +121,12 @@ __global__ void __launch_bounds__(256) merge_fwd_kernel(const __nv_bfloat16 *__r
     }
     {
       uint32_t w[V / 2];
-      VecIO<V>::load(w, out + row * H + h);
+      if (valid != nullptr && !valid[row]) {
+#pragma unroll
+        for (int j = 0; j < V / 2; ++j) w[j] = 0u;
+      } else {
+        VecIO<V>::load(w, out + row * H + h);
+      }
 #pragma unroll
       for (int j = 0; j < V / 2; ++j) { ov[2 * j] = bf_lo(w[j]); ov[2 * j + 1] = bf_hi(w[j]); }
     }
@@ -284,8 +294,13 @@ static void check_stream_args(const at::Tensor &x, const at::Tensor &out, const 
 }
 
 at::Tensor merge_forward_cuda(const at::Tensor &x, const at::Tensor &out, const at::Tensor &post,
-                              const at::Tensor &comb, bool cast) {
+                              const at::Tensor &comb, bool cast, const c10::optional<at::Tensor> &valid) {
   check_stream_args(x, out, post, comb);
+  const bool masked = valid.has_value() && valid->defined();
+  if (masked)
+    TORCH_CHECK(valid->is_cuda() && valid->is_contiguous() && valid->scalar_type() == at::kBool &&
+                    valid->numel() == x.size(0) && valid->device() == x.device(),
+                "valid must be a contiguous CUDA bool [T] on the stream device");
   const c10::cuda::CUDAGuard guard(x.device());
   const int64_t T = x.size(0), H = x.size(2);
   at::Tensor res = at::empty({T, 4, H}, x.options());
@@ -293,12 +308,16 @@ at::Tensor merge_forward_cuda(const at::Tensor &x, const at::Tensor &out, const 
   auto st = at::cuda::getCurrentCUDAStream().stream();
   constexpr int V = MERGE_VEC;
   const unsigned grid = (unsigned)std::min<int64_t>((T * (H / V) + 255) / 256, 1 << 20);
-  auto args = std::make_tuple(reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
-                              reinterpret_cast<const __nv_bfloat16 *>(out.data_ptr()), post.data_ptr<float>(),
-                              comb.data_ptr<float>(), reinterpret_cast<__nv_bfloat16 *>(res.data_ptr()), (int)T, (int)H);
-  if (cast) std::apply([&](auto... a) { merge_fwd_kernel<true, V><<<grid, 256, 0, st>>>(a...); }, args);
-  else std::apply([&](auto... a) { merge_fwd_kernel<false, V><<<grid, 256, 0, st>>>(a...); }, args);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  const auto *xp = reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr());
+  const auto *op = reinterpret_cast<const __nv_bfloat16 *>(out.data_ptr());
+  auto *rp = reinterpret_cast<__nv_bfloat16 *>(res.data_ptr());
+  const bool *vp = masked ? valid->data_ptr<bool>() : nullptr;
+  if (cast)
+    pdl::launch(merge_fwd_kernel<true, V>, dim3(grid), dim3(256), size_t(0), st, xp, op, post.data_ptr<float>(),
+                comb.data_ptr<float>(), rp, (int)T, (int)H, vp);
+  else
+    pdl::launch(merge_fwd_kernel<false, V>, dim3(grid), dim3(256), size_t(0), st, xp, op, post.data_ptr<float>(),
+                comb.data_ptr<float>(), rp, (int)T, (int)H, vp);
   return res;
 }
 

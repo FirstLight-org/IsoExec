@@ -332,6 +332,8 @@ class Step:
 
     def __init__(self, metadata: dict, states: dict, positions: torch.Tensor) -> None:
         self.key = metadata
+        #: per-step derived index tensors shared by the layers (``EngineCall.memo``)
+        self.memo = {}
         sparse = next((s for s in states.values() if not s.kda), None)
         ring = next((s for s in states.values() if s.kda), None)
         dev = positions.device
@@ -487,9 +489,12 @@ def layer_step(layer, x, seq):
                           decode=step.graph,
                           null_slot=NULL_BLOCK if step.graph else -1, valid=step.valid)
     else:
+        pool_from = step.memo.get(("pool_from", layer.geom.index_kpool))
+        if pool_from is None:
+            pool_from = step.memo[("pool_from", layer.geom.index_kpool)] = step.before // layer.geom.index_kpool
         call = EngineCall(req=step.req, pos=step.pos, cu=step.cu, slots=step.slots_index, has_prev=step.has_prev,
-                          pool_from=step.before // layer.geom.index_kpool, block_tables=step.block_table,
-                          decode=step.graph, valid=step.valid)
+                          pool_from=pool_from, block_tables=step.block_table,
+                          decode=step.graph, valid=step.valid, memo=step.memo)
     out = body.engine_step(x[:rows].contiguous() if rows != x.shape[0] else x, pool, call)
     if rows == x.shape[0]:
         return out

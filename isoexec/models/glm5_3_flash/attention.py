@@ -180,15 +180,16 @@ class GlmSparseAttention:
         return eng.allocate(num_blocks, fp8=self.fp8, device=device)
 
     @torch.no_grad()
-    def engine_step(self, cache, block_tables, req, positions, x, pool_from, *, project_out=True):
+    def engine_step(self, cache, block_tables, req, positions, x, pool_from, *, project_out=True, memo=None):
         """Rows of any mix of prefill chunks and decode tokens: ``x`` bf16 [R, hidden] at logical ``positions`` [R] of
-        requests ``req`` [R]; ``pool_from`` int32 [N] pools already cached per request. -> [R, hidden]."""
+        requests ``req`` [R]; ``pool_from`` int32 [N] pools already cached per request. -> [R, hidden]. ``memo``: the
+        engine step's shared dict (``EngineCall.memo``) for index tensors every sparse layer of the step derives."""
         # A BF16 release with bounded page capacity includes all visible tokens. ABS consumes only
         # their canonical physical list. The scored logical table remains available to its callers.
         short = not self.g.checkpoint_fp8 and not self.fp8 and block_tables.shape[1] * eng.PAGE <= self.g.index_topk
         q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x, need_scores=not short)
         o = eng.step(cache, self.w.ape, self._weight(), block_tables, req, positions, q.contiguous(), q_idx, w_idx,
-                     latent, k_idx, gate, pool_from, short_members=short)
+                     latent, k_idx, gate, pool_from, short_members=short, memo=memo)
         return self._out(o) if project_out else o
 
 

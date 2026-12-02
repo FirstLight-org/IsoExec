@@ -79,11 +79,13 @@ def split_backward(streams, fn, scale, base, proj, rstd, dpost, dcomb, *, eps, i
     return dx.view(streams.shape), dfn, dscale, dbase, dsp
 
 
-def merge_forward(streams, output, post, comb, *, cast=True):
+def merge_forward(streams, output, post, comb, *, cast=True, valid=None):
     """Merge ``[..., 4, H]`` streams, ``[..., H]`` output, fp32 ``post [..., 4]`` / ``comb [..., 4, 4]``.
 
     ``cast=True``: post/comb and the two merge terms rounded to bf16 at the merge; ``cast=False``: the
     DeepSeek ``expand`` recipe (all fp32, one rounding of the result) used by ``deepseek_mhc_sm100``.
+    ``valid`` (bool ``[...]``, optional): rows where it is False read their output row as +0 -- the operand
+    ``torch.where(valid[..., None], output, 0)`` gives, without that launch.
     """
     if streams.dim() < 3 or streams.shape[-2] != 4 or streams.dtype != torch.bfloat16 or not streams.is_cuda:
         raise ValueError("mHC merge expects CUDA bf16 streams [..., 4, H]")
@@ -92,8 +94,11 @@ def merge_forward(streams, output, post, comb, *, cast=True):
         raise ValueError("output must be bf16 [..., H]")
     if post.dtype != torch.float32 or comb.dtype != torch.float32 or post.shape[-1:] != (4,) or comb.shape[-2:] != (4, 4):
         raise ValueError("post [..., 4] and comb [..., 4, 4] must be fp32")
+    if valid is not None and (valid.dtype != torch.bool or valid.shape != streams.shape[:-2]):
+        raise ValueError("valid must be bool [...] over the stream rows")
     res = extension().merge_forward(streams.contiguous().view(-1, 4, H), output.contiguous().view(-1, H),
-                                    post.contiguous().view(-1, 4), comb.contiguous().view(-1, 16), cast)
+                                    post.contiguous().view(-1, 4), comb.contiguous().view(-1, 16), cast,
+                                    None if valid is None else valid.contiguous().view(-1))
     return res.view(streams.shape)
 
 

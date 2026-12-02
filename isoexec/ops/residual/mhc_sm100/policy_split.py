@@ -1,6 +1,7 @@
 """Four-stream BF16 split with a deployment-declared projection and an independent norm."""
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 
 import torch
@@ -63,13 +64,89 @@ def projected_inputs(x, fn, groups, lanes, visits):
     return partials, sums
 
 
-def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stats=False, norm_weight=None):
+#: ``ISOEXEC_MHC_FUSED_SPLIT=0`` keeps the four-launch path (DeepGEMM segment GEMM, side-stream sumsq, tail).
+FUSED_ENV = "ISOEXEC_MHC_FUSED_SPLIT"
+
+
+#: Row counts up to which the two-launch path runs; above it the four-launch path (DeepGEMM's large-M tiles and the
+#: separate sum of squares) is faster. Ownership only: both paths publish the same words.
+FUSED_MAX_ROWS = int(os.environ.get("ISOEXEC_MHC_FUSED_MAX_ROWS", "1024"))
+
+
+def fused_available(hidden: int, groups: int, lanes: int, visits: int, rows: int = 1) -> bool:
+    """The two-launch path (``csrc/policy_fused.cu``) evaluates the same program for these shapes: G K16 chains,
+    the 32-lane sumsq with ``4H / 256`` visits and the 128-lane block norm."""
+    return (os.environ.get(FUSED_ENV, "1") != "0" and hidden in (4096, 5120) and groups in (1, 2, 4)
+            and lanes == 32 and visits * 256 == 4 * hidden and norms.lanes(hidden) == (128, hidden // 1024)
+            and rows <= FUSED_MAX_ROWS)
+
+
+class DeferredComb:
+    """The split's comb, evaluated by ``policy_sinkhorn`` on a side stream forked after the tail: nothing on the path
+    to the block input waits for the Sinkhorn. ``join()`` makes the caller's stream wait for it and returns comb
+    ``[..., 4, 4]``; every reader must take comb through ``join``."""
+
+    __slots__ = ("comb", "stream")
+
+    def __init__(self, comb, stream):
+        self.comb, self.stream = comb, stream
+
+    def join(self):
+        torch.cuda.current_stream(self.comb.device).wait_stream(self.stream)
+        return self.comb
+
+
+@lru_cache(maxsize=32)
+def _sinkhorn_stream(device, parent_stream):
+    return torch.cuda.Stream(device=device)
+
+
+def fused_split(x, fn, scale, base, groups, *, rms_eps, eps, iters, stats, norm_weight, prefetch_weight=False,
+                row_block=0, defer_comb=False):
+    """``(pre, post, comb, out, root, rstd)``: the segment projection launch, then the tail launch (which stages
+    the row and runs the sum of squares while the projection runs). ``defer_comb``: comb is a
+    :class:`DeferredComb` (flat ``[rows, 16]`` inside) whose Sinkhorn runs on a side stream."""
+    ext = extension()
+    scale, base = scale.contiguous(), base.contiguous()
+    roots = ext.policy_proj(x, fn, groups, row_block, prefetch_weight)
+    out = ext.policy_fused_tail(x, roots, scale, base, float(rms_eps), float(eps), int(iters), norm_weight,
+                                bool(stats), bool(defer_comb))
+    if not defer_comb:
+        return out
+    pre, post, mix, col, root, rstd = out
+    parent = torch.cuda.current_stream(x.device)
+    side = _sinkhorn_stream(x.device.index, parent.cuda_stream)
+    side.wait_stream(parent)
+    with torch.cuda.stream(side):
+        comb = ext.policy_sinkhorn(mix, scale, base, float(eps), int(iters))
+    mix.record_stream(side)
+    comb.record_stream(parent)
+    return pre, post, DeferredComb(comb, side), col, root, rstd
+
+
+def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stats=False, norm_weight=None,
+                  defer_comb=False):
+    """``defer_comb`` (forward only, fused path): comb comes back as a :class:`DeferredComb` holding
+    ``[..., 4, 4]``; other paths return the tensor."""
     _check_split(streams, fn, scale, base)
     if fn.dtype != torch.bfloat16:
         raise ValueError("the policy BF16 split requires a BF16 projection weight")
     lead, hidden = streams.shape[:-2], streams.shape[-1]
     proj, _, lanes, visits = program(hidden, region)
     x = streams.contiguous().view(-1, 4, hidden)
+    if stats and norm_weight is not None:
+        raise ValueError("fused block norm is a forward-only binding")
+    if fused_available(hidden, proj.G, lanes, visits, x.shape[0]):
+        defer = defer_comb and not stats
+        pre, post, comb, col, root, rstd = fused_split(
+            x, fn.contiguous(), scale, base, proj.G, rms_eps=rms_eps, eps=eps, iters=iters, stats=stats,
+            norm_weight=norm_weight, defer_comb=defer)
+        if defer:
+            comb.comb = comb.comb.view(*lead, 4, 4)
+        else:
+            comb = comb.view(*lead, 4, 4)
+        outputs = pre.view(*lead, 4), post.view(*lead, 4), comb, col.view(*lead, hidden)
+        return outputs + ((root.view(*lead, 24), rstd.view(lead)),) if stats else outputs
     parts, sums = projected_inputs(x, fn, proj.G, lanes, visits)
     if stats and norm_weight is not None:
         raise ValueError("fused block norm is a forward-only binding")

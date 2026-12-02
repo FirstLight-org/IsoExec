@@ -78,7 +78,7 @@ def test_causal_selector_requires_bounded_native_bf16_geometry(monkeypatch):
     def tokens(_x, *, need_scores):
         calls.append(need_scores)
         return (packet,) * 6
-    def step(*args, short_members):
+    def step(*args, short_members, memo=None):
         calls.append(short_members)
         return packet
     layer.tokens = tokens

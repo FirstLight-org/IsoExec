@@ -54,6 +54,21 @@ def test_forward_repeat_and_batch_invariance():
     assert torch.equal(ops.merge_forward(nc[..., :4096], out, post, comb), a)
 
 
+@pytest.mark.parametrize("cast", [True, False])
+@pytest.mark.parametrize("T", [1, 7, 130])
+def test_forward_valid_rows_equal_masked_output(T, cast):
+    """Rows with valid False read their output row as +0: the words of merging torch.where(valid, out, 0)."""
+    x, out, post, comb = inputs(T)
+    out[::2] = float("nan")
+    valid = torch.arange(T, device=x.device) % 2 == 1
+    masked = torch.where(valid[:, None], out, torch.zeros((), dtype=out.dtype, device=out.device))
+    assert torch.equal(ops.merge_forward(x, out, post, comb, cast=cast, valid=valid).view(torch.int16),
+                       ops.merge_forward(x, masked, post, comb, cast=cast).view(torch.int16))
+    every = torch.ones(T, dtype=torch.bool, device=x.device)
+    assert torch.equal(ops.merge_forward(x, masked, post, comb, cast=cast, valid=every).view(torch.int16),
+                       ops.merge_forward(x, masked, post, comb, cast=cast).view(torch.int16))
+
+
 @pytest.mark.parametrize("H", [4096, 5120])
 @pytest.mark.parametrize("T", [1, 7, 130, 1000])
 def test_backward_bitwise_declared_program(T, H):

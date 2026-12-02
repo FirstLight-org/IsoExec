@@ -129,10 +129,12 @@ def write_rows(cache: PagedCache, rows, latent, k, gate):
                           latent.contiguous(), k.contiguous(), gate.contiguous())
 
 
-def update_pools(cache: PagedCache, ape, block_table, count, pool_from, *, pool_size=POOL):
+def update_pools(cache: PagedCache, ape, block_table, count, pool_from, *, pool_size=POOL, zeros=None):
     """Pools ``[pool_from[r], count[r] // P)`` of row r into the paged pooled cache (the same per-pool program as
-    ``ops.pool_keys``). ``count`` = the row's key count (engine rows start at position 0)."""
-    zeros = torch.zeros_like(count, dtype=torch.int32)
+    ``ops.pool_keys``). ``count`` = the row's key count (engine rows start at position 0). ``zeros``: an int32 zero
+    vector shaped like ``count`` a caller may share."""
+    if zeros is None:
+        zeros = torch.zeros_like(count, dtype=torch.int32)
     ops._sel().pool_paged(cache.pooled, cache.k, cache.gate, ape.float().contiguous(), zeros,
                           count.to(torch.int32).contiguous(), pool_from.to(torch.int32).contiguous(), int(pool_size),
                           block_table, PAGE)
@@ -177,25 +179,47 @@ def abs_attention(q, cache: PagedCache, weight, lists, *, max_members=None, memb
                              max_members=max_members, member_lengths=member_lengths)
 
 
+def step_rows(block_tables, req, positions, pool_from):
+    """The call's index tensors that depend only on its request structure (every sparse layer of one engine step
+    shares them): ``(bt_rows, cache_rows, kv_len, pool counts, pool_from int32, int32 zeros [N], int32 zeros [R],
+    positions int32)``."""
+    bt_rows = block_tables.index_select(0, req.long())
+    rows = cache_rows(bt_rows, positions)
+    n = block_tables.shape[0]
+    count = torch.zeros(n, dtype=torch.int32, device=positions.device)
+    kv_len = (positions + 1).to(torch.int32).contiguous()
+    count.scatter_reduce_(0, req.long(), kv_len, reduce="amax", include_self=True)
+    pool_from32 = pool_from.to(torch.int32).contiguous()
+    counts = torch.where(count > 0, count, pool_from32 * POOL).contiguous()
+    return (bt_rows, rows, kv_len, counts, pool_from32, torch.zeros_like(counts),
+            torch.zeros(positions.shape[0], dtype=torch.int32, device=positions.device),
+            positions.to(torch.int32).contiguous())
+
+
 def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx, w_idx, latent, k, gate, pool_from, *,
-         short_members=False):
+         short_members=False, memo=None):
     """One engine call for any mix of prefill-chunk rows and decode rows of many requests.
 
     Row r is the token at logical position ``positions[r]`` of request ``req[r]`` (a request's rows ascending and
     contiguous in the call); ``pool_from`` int32 [N]: pools of each request already in the cache. Appends the rows'
     tokens, completes the pools, selects and attends. Returns ``out`` [R, H, 256]. Each row's bits are a function of
-    its own request's tokens only."""
-    bt_rows = block_tables.index_select(0, req.long())
-    write(cache, bt_rows, positions, latent=latent, k=k, gate=gate)
-    n = block_tables.shape[0]
-    count = torch.zeros(n, dtype=torch.int32, device=q.device)
-    kv_len = (positions + 1).to(torch.int32).contiguous()
-    count.scatter_reduce_(0, req.long(), kv_len, reduce="amax", include_self=True)
-    update_pools(cache, ape, block_tables, torch.where(count > 0, count, pool_from.to(torch.int32) * POOL), pool_from)
+    its own request's tokens only. ``memo``: a dict owned by ONE engine step (the same block tables, rows, positions
+    and pools for every call with it): :func:`step_rows` is evaluated once per step instead of once per layer."""
+    derived = None if memo is None else memo.get("glm_kpool.step_rows")
+    if derived is None:
+        derived = step_rows(block_tables, req, positions, pool_from)
+        if memo is not None:
+            memo["glm_kpool.step_rows"] = derived
+    bt_rows, rows, kv_len, counts, pool_from32, zeros_n, zeros_r, pos32 = derived
+    if cache.fp8 or not cache.latent.is_contiguous():
+        write(cache, bt_rows, positions, latent=latent, k=k, gate=gate)
+    else:   # the three row copies in one launch (the same bytes)
+        write_rows(cache, rows, latent.to(torch.bfloat16), k, gate)
+    update_pools(cache, ape, block_tables, counts, pool_from32, zeros=zeros_n)
     if short_members:
-        members = causal_members(bt_rows, positions, latent_pitch(cache))
+        members = causal_members(bt_rows, pos32, latent_pitch(cache))
     else:
-        _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len)
+        _, lists = select(q_idx.unsqueeze(1), w_idx.unsqueeze(1), cache, bt_rows, kv_len, first=zeros_r)
         members = lists[:, 0]
     # The physical page-table width bounds each request across every replay, including prefix hits.
     return abs_attention(q, cache, weight, members, max_members=block_tables.shape[1] * PAGE,
@@ -203,4 +227,4 @@ def step(cache: PagedCache, ape, weight, block_tables, req, positions, q, q_idx,
 
 
 __all__ = ["PAGE", "PagedCache", "abs_attention", "allocate", "cache_rows", "latent_pitch", "select", "step",
-           "update_pools", "write", "write_rows"]
+           "step_rows", "update_pools", "write", "write_rows"]

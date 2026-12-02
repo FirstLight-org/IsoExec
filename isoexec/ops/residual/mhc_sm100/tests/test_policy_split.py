@@ -195,6 +195,62 @@ def test_projection_observes_preceding_graph_writer_under_early_weight_prefetch(
                 bitwise(actual, target)
 
 
+def _four_launch(x, w, region, norm, stats, monkeypatch):
+    monkeypatch.setenv(policy_split.FUSED_ENV, "0")
+    try:
+        return policy_split.split_forward(x, w.fn, w.scale, w.base, region=region, rms_eps=RMS_EPS, eps=HC_EPS,
+                                          iters=ITERS, stats=stats, norm_weight=norm)
+    finally:
+        monkeypatch.setenv(policy_split.FUSED_ENV, "1")
+
+
+def _flat(out):
+    return [*out[:4], *(out[4] if len(out) > 4 else ())]
+
+
+@gpu
+@pytest.mark.parametrize("batch", [128, None])
+@pytest.mark.parametrize("rows", [1, 7, 16, 17, 64, 129, 300])
+def test_two_launch_split_equals_four_launch_program(batch, rows, monkeypatch):
+    """The fused projection + tail launches publish the four-launch path's words (roots, rstd, pre, post, comb,
+    collapsed or normalized rows), for every row block the projection can take."""
+    region = segments.Region(24, batch)
+    G = policy_split.program(4096, region)[0].G
+    x, w = data(rows, seed=rows)
+    x[::5, 2] = 0
+    norm = torch.linspace(-2., 2., 4096, device=x.device).bfloat16()
+    with torch.inference_mode():
+        old_roots = policy_split.projection_partials(x, w.fn, G)[:, :, :24]
+        for rb in (0, 8, 16, 32, 64):
+            bitwise(ops.extension().policy_proj(x, w.fn, G, rb, False)[:, :, :24], old_roots)
+        for nw, stats in ((norm, False), (None, False), (None, True)):
+            want = _flat(_four_launch(x, w, region, nw, stats, monkeypatch))
+            got = _flat(policy_split.split_forward(x, w.fn, w.scale, w.base, region=region, rms_eps=RMS_EPS,
+                                                   eps=HC_EPS, iters=ITERS, stats=stats, norm_weight=nw))
+            for a, b in zip(want, got, strict=True):
+                bitwise(a, b)
+
+
+@gpu
+def test_two_launch_split_graph_replay_follows_inputs():
+    region = segments.Region(24, 128)
+    x, w = data(9, seed=5)
+    norm = torch.linspace(-1., 3., 4096, device=x.device).bfloat16()
+    with torch.inference_mode():
+        buf = x.clone()
+        layers.mhc_split_norm(buf, w, geom, norm, region)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = layers.mhc_split_norm(buf, w, geom, norm, region)
+        for scale in (1., -2., 0.5):
+            buf.copy_(x * scale)
+            graph.replay()
+            torch.cuda.synchronize()
+            for a, b in zip(out, layers.mhc_split_norm(buf, w, geom, norm, region)):
+                bitwise(a, b)
+
+
 def smoke():
     region = segments.Region(24, 128)
     x, w = data(1)

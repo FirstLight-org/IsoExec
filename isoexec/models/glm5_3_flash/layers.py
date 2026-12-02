@@ -136,26 +136,33 @@ def mhc_split(streams, w: MhcWeights, g: GlmGeometry, region=None):
     return post, comb, col
 
 
-def mhc_split_norm(streams, w: MhcWeights, g: GlmGeometry, norm_weight, region=None):
-    """Split then apply the block's output norm on its rounded BF16 collapsed row."""
+def mhc_split_norm(streams, w: MhcWeights, g: GlmGeometry, norm_weight, region=None, defer_comb=False):
+    """Split then apply the block's output norm on its rounded BF16 collapsed row. ``defer_comb`` (no autograd):
+    comb may come back as ``policy_split.DeferredComb`` (its Sinkhorn on a side stream); ``mhc_merge`` joins it."""
     if region is not None and not torch.is_grad_enabled():
         from isoexec.ops.residual.mhc_sm100 import policy_split
 
         _, post, comb, normed = policy_split.split_forward(
             streams, w.fn, w.scale, w.base, region=region, rms_eps=g.rms_norm_eps,
-            eps=g.hc_eps, iters=g.hc_sinkhorn_iters, norm_weight=norm_weight)
+            eps=g.hc_eps, iters=g.hc_sinkhorn_iters, norm_weight=norm_weight, defer_comb=defer_comb)
         return post, comb, normed
     post, comb, collapsed = mhc_split(streams, w, g, region)
     return post, comb, rms(collapsed, norm_weight, g.rms_norm_eps)
 
 
-def mhc_merge(streams, output, post, comb):
-    """``post[:, :, None] * output[:, None, :] + comb^T @ streams`` in BF16 (the GLM cast points)."""
+def mhc_merge(streams, output, post, comb, valid=None):
+    """``post[:, :, None] * output[:, None, :] + comb^T @ streams`` in BF16 (the GLM cast points). ``valid`` (bool
+    [R], optional): rows where it is False take ``output`` as +0 (``torch.where(valid[:, None], output, 0)``)."""
     from isoexec.ops.residual.mhc_sm100 import ops as mhc
 
+    join = getattr(comb, "join", None)
+    if join is not None:            # policy_split.DeferredComb: wait for its side-stream Sinkhorn
+        comb = join()
     if torch.is_grad_enabled() and any(t.requires_grad for t in (streams, output, post, comb)):
+        if valid is not None:
+            output = torch.where(valid[:, None], output, torch.zeros((), dtype=output.dtype, device=output.device))
         return _Merge.apply(streams, output, post, comb)
-    return mhc.merge_forward(streams, output, post, comb)
+    return mhc.merge_forward(streams, output, post, comb, valid=valid)
 
 
 def hyperhead(streams):
@@ -448,12 +455,15 @@ class GlmBlock:
     def stale(self) -> list:
         return self.p.stale(self.projection_weights())
 
-    def body(self, streams, attn, decode=False):
-        """The block on rows ``streams`` bf16 [R, 4, hidden]; ``attn``: [R, hidden] -> [R, hidden]."""
+    def body(self, streams, attn, decode=False, valid=None):
+        """The block on rows ``streams`` bf16 [R, 4, hidden]; ``attn``: [R, hidden] -> [R, hidden]. ``valid`` (bool
+        [R], optional): rows whose attention output enters the merge as +0 (the engine's padding rows)."""
         g, w = self.g, self.w
-        post, comb, x = mhc_split_norm(streams, w.hc_attn, g, w.input_norm, self.mhc_region)
-        streams = mhc_merge(streams, attn(x), post, comb)
-        post, comb, x = mhc_split_norm(streams, w.hc_ffn, g, w.post_norm, self.mhc_region)
+        # Without autograd each comb's Sinkhorn runs beside the attention / FFN; the merge joins it.
+        defer = not torch.is_grad_enabled()
+        post, comb, x = mhc_split_norm(streams, w.hc_attn, g, w.input_norm, self.mhc_region, defer)
+        streams = mhc_merge(streams, attn(x), post, comb, valid)
+        post, comb, x = mhc_split_norm(streams, w.hc_ffn, g, w.post_norm, self.mhc_region, defer)
         return mhc_merge(streams, self.ffn(x, decode), post, comb)
 
     # ---- trainer: packed whole sequences (``seq``: model.Packed)
@@ -491,11 +501,11 @@ class GlmBlock:
                 out = self.attn.engine_step(state, x, call.cu, call.slots, call.has_prev,
                                             decode=True if decode else None, null_slot=call.null_slot)
             else:
-                out = self.attn.engine_step(state, call.block_tables, call.req, call.pos, x, call.pool_from)
-            if call.valid is not None:
-                out = torch.where(call.valid[:, None], out, torch.zeros((), dtype=out.dtype, device=out.device))
+                out = self.attn.engine_step(state, call.block_tables, call.req, call.pos, x, call.pool_from,
+                                            memo=call.memo)
             return out
-        return self.body(streams, attn, decode)
+        # padding rows (call.valid False) enter the merge with a +0 attention output (no separate masking launch)
+        return self.body(streams, attn, decode, call.valid)
 
 
 __all__ = ["BlockWeights", "Checkpoint", "GlmBlock", "GlmKda", "KdaWeights", "MhcWeights", "embed", "hyperhead",
