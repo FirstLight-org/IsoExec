@@ -129,6 +129,8 @@ struct alignas(128) MegaMoESignals {
     //  - the second (odd launch) set of the scheduler's task counters; the ring signals, shared-L2 counts and expert
     //    allocators of odd launches live at `kIsoexecParity*Stride` in their arrays. A launch uses the set of its
     //    tag's parity and, at its start, clears the other set (last used by the previous launch, which completed).
+    //    The previous launch may have had any tile geometry of the workspace: the clear covers the ring blocks of the
+    //    smallest candidate BLOCK_M (`num_ring_tokens / kMinCandidateBlockM`), not only the current launch's.
     alignas(128) uint32_t isoexec_task_count_odd[4][kNumDeviceLocalityDomains];
 };
 static constexpr uint32_t kIsoexecParityRingStride = 1u << 18;      // < the trace region at 1 << 19

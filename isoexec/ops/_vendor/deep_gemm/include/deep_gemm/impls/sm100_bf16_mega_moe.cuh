@@ -1869,16 +1869,24 @@ sm100_bf16_mega_moe_impl(void* y,
         if constexpr (kReplicated) {
             // (after the router completed, like everything that touches this launch's route-dependent state)
             cudaGridDependencySynchronize();
-            // Clear the signal set the previous launch used (the next launch uses it; nothing of this launch does)
+            // Clear the signal set the previous launch used (the next launch uses it; nothing of this launch does).
+            // The previous launch may have had another tile geometry: every BLOCK_M of this workspace shares its
+            // `kNumRingTokens`, so a smaller BLOCK_M used more ring blocks than this launch's `kNumRingBlocks`. Clear
+            // the ring blocks of the smallest candidate BLOCK_M (the union over every geometry), as the shared-L2
+            // counts below already do; a stale count there would release a TMA read early or hold a ring slot.
             {
                 auto other = workspace;
                 other.parity ^= 1;
-                DG_STATIC_ASSERT(kNumRingBlocks <= layout::kIsoexecParityRingStride and
+                constexpr uint32_t kMinBlockM = static_cast<uint32_t>(layout::kMinCandidateBlockM);
+                constexpr uint32_t kNumMaxGeometryRingBlocks = kNumRingTokens / kMinBlockM;
+                DG_STATIC_ASSERT(kNumRingTokens % kMinBlockM == 0 and kNumRingBlocks <= kNumMaxGeometryRingBlocks,
+                                 "Ring blocks of every geometry");
+                DG_STATIC_ASSERT(kNumMaxGeometryRingBlocks <= layout::kIsoexecParityRingStride and
                                  kNumExpertsPerRank <= layout::kIsoexecParityExpertStride, "Parity sets overlap");
                 const uint32_t num_shared_blocks = math::ceil_div(kNumRanks * kNumMaxTokensPerRank, 8u);
                 DG_STATIC_ASSERT(math::constexpr_ceil_div(kNumRanks * kNumMaxTokensPerRank, 8u) <= layout::kIsoexecParitySharedStride,
                                  "Parity sets overlap");
-                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < kNumRingBlocks; i += kNumSMs * kNumEpilogueThreads) {
+                for (uint32_t i = sm_idx * kNumEpilogueThreads + epilogue_thread_idx; i < kNumMaxGeometryRingBlocks; i += kNumSMs * kNumEpilogueThreads) {
                     *other.get_l1_full_count_ptr(i) = 0;
                     *other.get_l1_empty_count_ptr(i) = 0;
                     *other.get_l2_full_mask_ptr(i) = 0;
