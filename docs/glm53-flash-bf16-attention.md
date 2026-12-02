@@ -793,6 +793,30 @@ The H8 and H16 independent CUDA tests seeded all 64 prefix residues with known n
 
 The incremental state change increased the measured whole-layer median on each of the five controls. The released implementation retains the original state-stage loads and output schedule.
 
+### Publishing an open KDA record with a disjoint destination
+
+The candidate checks the GPU slot table before writing the open-chunk state. It can publish the outgoing K/G/V, coefficients and gate rows in the physical record when no sequence reads that slot and the caller has one writer for it. Reads from in-place or shared prefixes use the release's temporary carry. A private scratch word carries that choice across the two kernels. The public record format and the arithmetic of the state remain unchanged. The control uses the previous intra-kernel pruning. The table gives the median total CUDA kernel time from five paired CUPTI rounds in microseconds.
+
+| Rank-local layer 0 | Frozen | Candidate | Stock | Candidate / stock | Clean rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H16, 512 tokens | 132.70 | 130.68 | 106.21 | 1.230× | 5/5 |
+| H8, 1024 tokens | 137.28 | 132.83 | 112.61 | 1.180× | 5/5 |
+| H16, 863 tokens | 198.18 | 195.81 | 141.79 | 1.381× | 5/5 |
+| H16, 4096 tokens | 630.49 | 590.75 | 485.66 | 1.216× | 5/5 |
+| H8, 4096 tokens | 344.80 | 329.02 | 284.77 | 1.155× | 5/5 |
+| H16, 2048 tokens; whole 64-row chunks | 304.48 | 306.14 | 256.42 | 1.194× | 5/5 |
+| H8, 2048 tokens; whole 64-row chunks | 170.82 | 170.88 | 151.65 | 1.127× | 5/5 |
+
+The independent graph replay changed initial-state masks and output destinations between calls. Both staged and direct physical publication were observed, including the shared source, the in-place destination and the previous stale destinations of fresh requests. Frozen bytes, trainer outputs and the final FP32 states matched at H1/H8/H16. The crossed-slot fixture seeds all source slots with the same nonzero FP32 boundary state, so its scope is the phase-one publication of distinct open rows. In production the GLM adapter passes one sequence-slot array for both input and output. Three four-layer vLLM waves with 128 public GSM8K requests and 32 generated tokens per request reproduced the existing output and FP32 logprob hash. Four instrumented eager prefills published 128 direct and 384 staged records. The kernel determines the source and destination hazards with warp ballots and one shared word per warp. All 98 CPU tests passed, including disassembly checks for the final release binary that prohibit ATOM and RED instructions. [Exact gate invocations, every timing round, complete metadata and source hashes](glm53-flash-bf16-attention-native.jsonl)
+
+Use frozen checkout `703a7e092ebe89e7a572f182555c0d30b9bbfa60` for the earlier provider. Compare the release binary against that checkout on the same B200 and the stock vLLM layer using the identical BF16 weights, prompt windows and per-rank head count. Times sum CUPTI activities through the local O projection and exclude tensor-parallel communication. The direct path also has a dedicated graph-replay test and an observation point in the four-layer scheduler.
+
+```bash
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_record_publish.py --control-tree "$frozen" --heads 16
+"$PY" scripts/bench_glm_flash_bf16_attention_kda_real_prefill.py --checkpoint "$slice" --prompts "$gsm128" --control-tree "$frozen" --control-cuda --heads 16 --rows 4096 --profile
+"$PY" scripts/bench_glm_flash_bf16_attention_scheduler.py --checkpoint "$slice" --expect causal --gsm-inputs "$gsm128" --requests 128 --max-batched-tokens 1024 --gsm-waves 3 --expect-kda fused --expect-kda-prefill packed --expect-kda-roots --expect-persistent-moe --expect-kda-convolution --expect-kda-input-gemm --expect-kda-record-publication
+```
+
 ### Sparse BF16 trainer backward with coalesced key gathering
 
 The retained trainer VJP at H16/T863 initially took 1898.14 µs against 1624.80 µs for Megatron (1.168×). Trimming the leading causal rectangle at a 64-slot boundary reduced that paired ratio to 1.047× (1862.62 / 1778.53 µs). Profiling the latter still attributed 300.38 µs to two ATen gathers. The next change uses a warp to read a selected BF16 key as aligned 128-bit words and stream the same words into the packed GEMM operand. It accepts arbitrary indices and row strides with a contiguous slot axis, including repeated keys and negative pads. The gather keeps the prior clamp-to-key-zero behavior. The following score, dQ, dK/dV GEMMs and the ordered FP32 key reduction keep their original inputs and execution order. The dispatch depends on operand dtype, geometry, alignment and stride. [Gather implementation](../isoexec/ops/attention/sparse_sm100/csrc/bwd/bwd.cu) · [Original three-provider receipts, every interval and CUPTI launch](glm53-flash-bf16-attention-native.jsonl)

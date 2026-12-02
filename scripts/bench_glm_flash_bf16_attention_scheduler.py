@@ -15,6 +15,7 @@ if __name__ == "__main__":
     p.add_argument("--expect-kda-prefill", choices=("explicit", "packed"))
     p.add_argument("--expect-persistent-moe", action="store_true")
     p.add_argument("--expect-kda-roots", action="store_true")
+    p.add_argument("--expect-kda-record-publication", action="store_true", help="check physical KDA prefix publication flags on eager calls")
     p.add_argument("--expect-kda-input-gemm", action="store_true", help="check the bound large packed KDA input GEMM")
     p.add_argument("--expect-kda-convolution", action="store_true", help="require the combined convolution/row on every actual KDA decode call")
     p.add_argument("--expect-sparse-backing", action="store_true")
@@ -44,4 +45,4 @@ if __name__ == "__main__":
                kda_roots=args.expect_kda_roots, max_batched_tokens=args.max_batched_tokens,
                gsm_waves=args.gsm_waves, ablate_kda_root=args.ablate_kda_root, o_control_tree=args.o_control_tree,
                kda_convolution=args.expect_kda_convolution, kda_input_gemm=args.expect_kda_input_gemm,
-               expect_sparse_backing=args.expect_sparse_backing)
+               expect_sparse_backing=args.expect_sparse_backing, kda_publication=args.expect_kda_record_publication)

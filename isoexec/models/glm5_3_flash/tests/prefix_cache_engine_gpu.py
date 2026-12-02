@@ -50,7 +50,7 @@ def micro():
 def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_mode=None, length_mode=None,
         kda_prefill=None, persistent_moe=False, kda_roots=False, max_batched_tokens=256, gsm_waves=1,
         ablate_kda_root=False, o_control_tree=None, kda_convolution=False, kda_input_gemm=False,
-        expect_sparse_backing=False):
+        expect_sparse_backing=False, kda_publication=False):
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1"
     )
@@ -212,6 +212,54 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
             return onchip(x, w, leaves, **kwargs)
         kda_engine.o_proj_leaves = scoped_o
         segtree.leaf_linear = trace_root
+
+    publication = {"direct_records": 0, "staged_records": 0, "calls": 0}
+    if kda_publication:
+        from unittest.mock import patch
+        from isoexec.ops.kda.glm_sm100 import ops as kda_ops
+        from isoexec.ops.kda.glm_sm100 import record_layout
+
+        prefill = kda_ops.prefill
+        def observe_prefill(q, k, v, g, beta, cu, state, si, so=None, **kwargs):
+            def call():
+                return prefill(q, k, v, g, beta, cu, state, si, so, **kwargs)
+            if torch.cuda.is_current_stream_capturing() or (
+                    publication["direct_records"] and publication["staged_records"]):
+                return call()
+            source = si.tolist()
+            destination = source if so is None else so.tolist()
+            mask = kwargs.get("has_initial")
+            active = [s >= 0 and (enabled is True) for s, enabled in
+                      zip(source, mask.tolist() if mask is not None else [True] * len(source))]
+            length = (cu[1:] - cu[:-1]).tolist()
+            pos_field = record_layout.REC["POS"]
+            positions = state.data[:, 0, pos_field:pos_field+4].view(torch.int32).flatten()
+            before = positions.index_select(0, si.clamp_min(0).long()).tolist()
+            # Observe the actual private carry allocated by the ordinary production call.
+            # Keep just this allocation alive until its completion word is copied to the host.
+            expected = (len(source), q.shape[1], kda_ops.extension().carry_bytes())
+            allocate = torch.empty
+            observed = []
+            def keep_carry(*args, **kwargs):
+                buffer = allocate(*args, **kwargs)
+                if buffer.dtype == torch.uint8 and tuple(buffer.shape) == expected:
+                    observed.append(buffer)
+                return buffer
+            with patch.object(torch, "empty", keep_carry):
+                result = call()
+            assert len(observed) == 1
+            flags = observed[0][:, :, -16:-12].view(torch.int32).squeeze(-1).tolist()
+            readers = {idx for idx, enabled in zip(source, active) if enabled}
+            for i, dst in enumerate(destination):
+                end = length[i] + (before[i] if active[i] else 0)
+                if dst < 0 or not length[i] or end % 64 == 0:
+                    continue
+                direct = dst not in readers and destination.count(dst) == 1
+                assert flags[i] == [int(direct)] * q.shape[1], (source, destination, length, active, flags[i])
+                publication["direct_records" if direct else "staged_records"] += 1
+            publication["calls"] += 1
+            return result
+        kda_ops.prefill = observe_prefill
 
     prefill_calls = []
     if kda_prefill:
@@ -431,6 +479,9 @@ def run(*, checkpoint=None, member_mode=None, gsm_inputs=None, requests=16, kda_
         print("GLM_KDA_ROOTS", json.dumps(dict(calls=len(root_calls), captures=sum(cap for _, _, _, cap in root_calls),
               rows=sorted({n for n, _, _, _ in root_calls}), all_calls=len(projection_calls),
               all_captures=sum(cap for _, _, cap in projection_calls))), flush=True)
+    if kda_publication:
+        assert publication["direct_records"] and publication["staged_records"], publication
+        print("GLM_KDA_RECORD_PUBLICATION", json.dumps(publication), flush=True)
     if kda_input_gemm:
         assert input_gemms and input_gemms == [call for call in packed_inputs if call[0] >= 512]
         assert any(rows < 512 for rows, _ in packed_inputs)

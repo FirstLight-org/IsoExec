@@ -103,9 +103,10 @@ the low 16 bits of S_c's fp32 pattern; SC = one carry bit per element, mma-fragm
 `S_c = ((SH - SC) << 16) | SL` bit for bit), and the open chunk's rows [0, pos mod 64): k^, v
 (transposed), d (transposed), kg (transposed), G, X rows, the open block's P rows and decay-factored
 earlier keys ki^b, beta, pos. **Prefill** reads a continuing sequence's open rows into its first chunk and
-re-evaluates the chunk from them (the recipe is row-separable, so those rows get the bits they had);
-phase 1 never writes a record byte (it hands the open rows to a carry buffer the state pass copies), so a
-call may read and write one slot. **Decode** (`csrc/decode_rec.cu`) evaluates row j = pos mod 64 from the
+re-evaluates the chunk from them. The last partial chunk can write its open rows directly to the destination
+when the GPU slot table shows one writer and no input reader. An in-place update, a destination read by a
+different sequence, or multiple writers uses a temporary buffer until the state pass. The record keeps the
+original layout and every live value uses the same scheduled operations. **Decode** (`csrc/decode_rec.cu`) evaluates row j = pos mod 64 from the
 record through the same recipe functions and mma placements, appends it, and closes the chunk into S_{c+1}
 at row 63. `record_state` materializes the forward's final-state formula from a record.
 

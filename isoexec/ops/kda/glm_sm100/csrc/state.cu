@@ -282,10 +282,10 @@ __global__ void __launch_bounds__(THREADS, 1) state_kernel(FwdParams p) {
         const int v = idx >> 4, ch = idx & 15;
         *reinterpret_cast<uint4 *>(dstH + int64_t(vs * BV + v) * D + ch * 8) = *reinterpret_cast<const uint4 *>(Sh.chunk(v, ch));
       }
-      // the open rows (from phase 1's carry), split between the two value-slice CTAs of the head
+      // A staged open record is copied by the two value-slice CTAs of its head.
       const int jf = saved_sc ? p.plan.chunk_rows[c_first + nch - 1] : 0;
-      if (jf > 0) {
-        const char *cr = p.carry + (int64_t(n) * p.H + h) * Carry::BYTES;
+      const char *cr = p.carry + (int64_t(n) * p.H + h) * Carry::BYTES;
+      if (jf > 0 && !*reinterpret_cast<const int *>(cr + Carry::DIRECT)) {
         auto copy = [&](int64_t dofs, int64_t sofs, int bytes) {
           for (int i = tid; i < bytes / 16; i += THREADS)
             reinterpret_cast<uint4 *>(rout + dofs)[i] = reinterpret_cast<const uint4 *>(cr + sofs)[i];
