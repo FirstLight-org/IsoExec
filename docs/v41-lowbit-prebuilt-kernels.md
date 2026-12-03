@@ -9,7 +9,7 @@ Both lists are derived from the checkpoint's config, the recipe and each side's 
 - the BF16 decode-row GEMMs of the compressor and the indexer;
 - the router at every row count.
 
-The experts' MegaMoE kernels are not in the lists. The engine's workspace preparation compiles them itself, at every tile geometry of the workspace it places, during the same preparation. The trainer's experts must likewise be warmed while the trainer prepares, before the `train` seal point that follows its checkpoint load.
+The experts' MegaMoE kernels are not in the lists. The engine's workspace preparation compiles them itself, during the same preparation, at every tile geometry of the workspaces it places. On one host these are the dispatch workspace and, for steps of up to 128 rows, the replicated-input workspace. On an EP group that spans hosts they are the fixed-order path's single-rank workspaces. The trainer's experts must likewise be warmed while the trainer prepares, before the `train` seal point that follows its checkpoint load.
 
 At TP4/EP4 with 4,096 rows per launch, the engine's list holds 15 signatures and 209 DeepGEMM kernels. From an empty store an engine compiles them for about seven minutes, and from a swept store it loads them in seconds. Run steps 1 to 3 once per store before the first IsoExec launch on the four nodes. Run the rehearsal of step 4 once before the real run.
 

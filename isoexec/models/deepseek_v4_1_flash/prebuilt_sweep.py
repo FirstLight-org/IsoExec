@@ -58,9 +58,11 @@ Shapes at TP ``tp`` (``holders.py``, ``ops/attention/deepseek_v41_cache_sm100``,
                     MegaGate has not run on before capture
 
 What is not here: the low-bit MegaMoE (``mega_lowbit``). Its kernel holds the EP degree, the per-rank capacity and the
-tile geometry; ``V41Layer.prepare_expert_workspace`` compiles every tile geometry of the workspace it places
-(``mega_lowbit.warm``, collective at EP > 1) inside the same preparation, before the seal, and at EP 1 the first eager
-call warms the single-rank workspace (``providers._lowbit_local_moe``). The low-bit layers launch no Triton kernel and
+tile geometry; ``V41Layer.prepare_expert_workspace`` compiles every tile geometry of the workspaces it places inside
+the same preparation, before the seal: on one host the dispatch workspace (``mega_lowbit.warm``) and, for replicated
+rows, the replicated-input one (``mega_lowbit.warm_replicated``), both collective; a group the admission refuses its
+fixed-order path's single-rank workspaces (``providers.prepare_lowbit_fixed_order``). At EP 1 the first eager call
+warms the single-rank workspace (``providers._lowbit_local_moe``). The low-bit layers launch no Triton kernel and
 no other JIT kernel (the rest are the AOT extensions ``ops.prebuilt`` builds).
 
 How a DeepGEMM kernel depends on M (the GLM sweep's argument, ``glm5_3_flash/prebuilt_sweep.py``): the JIT key is the

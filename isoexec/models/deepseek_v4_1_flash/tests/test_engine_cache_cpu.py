@@ -123,6 +123,31 @@ def test_rows_register_native_layers_specs_and_sharing(vllm_config, sm100, confi
             assert isinstance(row.state.get_kv_cache_spec(vllm_config), CircularBufferSpec)
 
 
+def test_rows_register_the_metadata_builders_kernels_for_vllm_jit_warmup(vllm_config, sm100, monkeypatch):
+    """Inside the runner's warmup registry (model construction), the rows register the Triton kernels of the vLLM
+    metadata builders they use, as native ``DeepseekV4Attention`` does, so vLLM's ``kernel_warmup`` compiles them
+    before the warm-up and no served step compiles one."""
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.attention.backends.mla import compressor_utils, indexer, sparse_swa
+    # the fixture is an eager (-O0) engine, where vLLM turns its JIT warmup off; a served engine has it on
+    monkeypatch.setattr(vllm_config.kernel_config, "enable_jit_warmup", True)
+    registry = JitWarmupRegistry(vllm_config)
+    with registry.activate():
+        b = build(vllm_config, "config.json", 4)
+    assert set(registry._registrations) == {
+        sparse_swa._COMPUTE_PREFILL_METADATA_KERNEL, sparse_swa._COMPUTE_SWA_INDICES_AND_LENS_KERNEL,
+        compressor_utils._COMPRESSED_SLOT_MAPPING_KERNEL, indexer._PREPARE_UNIFORM_DECODE_KERNEL,
+        indexer._BUILD_PREFILL_CHUNK_METADATA_KERNEL}
+    assert registry._registrations[sparse_swa._COMPUTE_SWA_INDICES_AND_LENS_KERNEL] == [
+        ((), {"window_size": b.cfg.sliding_window, "block_size": 32})]
+    plain = JitWarmupRegistry(vllm_config)          # outside a registry, or with the warmup off: nothing
+    build(vllm_config, "config.json", 4)
+    monkeypatch.setattr(vllm_config.kernel_config, "enable_jit_warmup", False)
+    with plain.activate():
+        build(vllm_config, "config.json", 4)
+    assert plain._registrations == {}
+
+
 def addressed(b, name, block):
     """``(lo, hi)`` byte extents of every record the kernels address for layer ``name`` in ``block``."""
     layer = b.context[name]

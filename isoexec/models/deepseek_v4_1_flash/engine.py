@@ -252,7 +252,32 @@ def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str, *, lowbit: 
         from .admission import PP_CUT_SPLITS_GROUP, Refusal
         raise Refusal(PP_CUT_SPLITS_GROUP, attn, f"compressed-KV source {source} is not registered on this rank: "
                                                  f"the pipeline stage splits a KV-sharing group")
+    register_metadata_warmups(vllm_config, cfg.sliding_window, swa.block_size, compressed=r > 1,
+                              indexed=caches.index is not None)
     return caches
+
+
+def register_metadata_warmups(vllm_config, window: int, swa_block: int, *, compressed: bool, indexed: bool) -> None:
+    """Register the Triton kernels of the vLLM metadata builders a row's cache layers use with vLLM's JIT warmup, as
+    native ``DeepseekV4Attention.__init__`` (``vllm/models/deepseek_v41/attention.py``) does for its layers: the model
+    is constructed inside the runner's warmup registry, and ``kernel_warmup`` compiles every registered key before
+    vLLM's warm-up, so no metadata kernel compiles in a served step. The builders' kernels only (window indices and
+    prefill gather lengths; compressed slot mapping; the indexer's decode and prefill-chunk plans): no native
+    attention kernel runs on these layers (``metadata_only``). Outside a registry (tests, the trainer): no-op."""
+    if not vllm_config.kernel_config.enable_jit_warmup:
+        return
+    from vllm.v1.attention.backends.mla.sparse_swa import (_COMPUTE_PREFILL_METADATA_KERNEL,
+                                                           _COMPUTE_SWA_INDICES_AND_LENS_KERNEL)
+    _COMPUTE_PREFILL_METADATA_KERNEL.register_warmup()
+    _COMPUTE_SWA_INDICES_AND_LENS_KERNEL.register_warmup(window_size=window, block_size=swa_block)
+    if compressed:
+        from vllm.v1.attention.backends.mla.compressor_utils import _COMPRESSED_SLOT_MAPPING_KERNEL
+        _COMPRESSED_SLOT_MAPPING_KERNEL.register_warmup()
+    if indexed:
+        from vllm.v1.attention.backends.mla.indexer import (_BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+                                                            _PREPARE_UNIFORM_DECODE_KERNEL)
+        _PREPARE_UNIFORM_DECODE_KERNEL.register_warmup()
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup()
 
 
 def cache_tensors(caches: RowCaches) -> list[torch.Tensor]:
@@ -710,6 +735,6 @@ def engine_step(cfg, index: int, caches: RowCaches, seq) -> EngineStep | None:
 
 __all__ = ["BLOCK_SIZE", "EngineStep", "KV_CACHE_DTYPE", "LOWBIT_KV_CACHE_DTYPE", "RECEIPTS", "RowCaches",
            "SCORE_BUDGET_KEY", "bind_row_caches", "cache_records", "cache_tensors", "commit_weights",
-           "compressed_kv_source_class", "engine_step",
+           "compressed_kv_source_class", "engine_step", "register_metadata_warmups",
            "expand_pages", "graph_context_capacity", "index_pages", "native_attention", "program_id",
            "record_program", "record_replay", "record_rows", "slot_rows", "split_pages", "state_rows"]
