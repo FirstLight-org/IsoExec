@@ -654,10 +654,12 @@ class _LatentNormF32Fn(torch.autograd.Function):
     def backward(ctx, dy):
         proj, wf = ctx.saved_tensors
         eps, need_dw, wdtype = ctx.meta
-        r = torch.rsqrt(proj.square().mean(-1, keepdim=True) + eps)
+        # Row means as sums over the fixed 512 columns: the trainer's batch-invariant ``mean.dim`` is a Triton JIT
+        # kernel, which the train seal refuses after the warm.
+        r = torch.rsqrt(proj.square().sum(-1, keepdim=True) / 512 + eps)
         n = proj * r
         g = dy.float() * wf
-        dproj = r * (g - n * (g * n).mean(-1, keepdim=True))
+        dproj = r * (g - n * (g * n).sum(-1, keepdim=True) / 512)
         dw = None
         if need_dw:
             dw = (segment_sum(dy.float() * n) if proj.shape[0] else torch.zeros_like(wf)).to(wdtype)
