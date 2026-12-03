@@ -11,16 +11,22 @@ namespace deep_gemm::gemm {
 // IsoExec (pruned to BF16): the quantized-D (`sfd`) parameter is dropped with the FP8 output paths; for a
 // BF16/FP32 D the checks and results are upstream's
 static bool early_return(const int& m, const int &n, const int& k,
-                         const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
+                         const torch::Tensor& d, const std::optional<torch::Tensor>& c,
+                         const std::optional<torch::Tensor>& sfd = std::nullopt) {
     // Do nothing if the problem is empty
     if (m == 0 or n == 0)
         return true;
 
     // Checks
+    // NOTES: quantized D never accumulates
+    DG_HOST_ASSERT(not sfd.has_value() or not c.has_value());
     const bool is_cd_same = c.has_value() and c->data_ptr() == d.data_ptr();
     if (is_cd_same)
         DG_HOST_ASSERT(c->sizes() == d.sizes() and c->strides() == d.strides());
-    DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
+    DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat or
+                   d.scalar_type() == torch::kFloat8_e4m3fn);
+    // NOTES: an FP8 D must come with SFD, and vice versa; kernels without SFD support must not receive FP8 D
+    DG_HOST_ASSERT((d.scalar_type() == torch::kFloat8_e4m3fn) == sfd.has_value());
     if (c.has_value()) {
         check_major_type_cd(c.value());
         DG_HOST_ASSERT(d.scalar_type() == c.value().scalar_type());
@@ -30,6 +36,9 @@ static bool early_return(const int& m, const int &n, const int& k,
     if (k == 0) {
         if (not is_cd_same)
             c.has_value() ? d.copy_(c.value()) : d.zero_();
+        // A zero D dequantizes to zero regardless of the SF content
+        if (sfd.has_value())
+            sfd->zero_();
         return true;
     }
 

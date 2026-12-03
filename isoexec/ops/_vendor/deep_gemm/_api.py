@@ -49,6 +49,11 @@ from ._C import (
     bf16_mega_gate_isoexec, get_mega_gate_isoexec_config,
 )
 
+# IsoExec (V4.1 FP8 ``wo_a``): ``fp8_einsum("bhr,hdr->bhd", (a, sfa), (b, sfb), d_or_(d, sfd), c=None,
+# recipe=(1, 128, 128), epilogue=None, use_128x4_sfd_layout=False)`` on the SM100 FP8 GEMM family, the only
+# FP8 GEMM entry point of this copy (SFs pre-packed UE8M0 int32; see PROVENANCE.md, "Kept for the V4.1 FP8 wo_a")
+from ._C import fp8_einsum
+
 # Mega kernels
 from .mega import (
     SymmBuffer,
