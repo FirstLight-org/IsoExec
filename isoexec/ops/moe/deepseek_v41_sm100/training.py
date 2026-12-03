@@ -4,9 +4,10 @@ straight-through bf16 roundings, no atomics.
 dY_r = dO_t (the combine is unweighted); dh = dY @ W_down (bf16 x bf16 -> fp32, ``rows.dgrad``: placeholder on mm_sm100/general);
 ``act_backward_weighted`` (dh * w, torch.clamp masks, dw = fixed per-row tree of dh * silu(g') * u');
 wgrad (``rows.wgrad``: placeholder, mm_sm100/general's K-segment tree over the token axis) (operands: dY with the forward's h,
-(dg | du) with the dispatched bf16 rows); FC1 dgrad; router_sm100 sqrt-softplus backward through the
-selected uncorrected scores (no bias gradient); token gradient one fp32 chain over (routed rows in
-ascending expert id, shared row, router dx), one bf16 rounding.
+(dg | du) with the dispatched bf16 rows); FC1 dgrad, each route row's dX rounded to bf16 (the gradient of the dispatched
+bf16 rows: what native's dispatcher carries back, and what the EP form returns home); router_sm100 sqrt-softplus
+backward through the selected uncorrected scores (no bias gradient); token gradient one fp32 chain over (routed rows
+in ascending expert id, shared row, router dx), widened exactly, one bf16 rounding.
 """
 from __future__ import annotations
 
@@ -64,6 +65,7 @@ class _Train(torch.autograd.Function):
             d_gu = cs_training.wgrad_into(dgu, x_rows, offsets, G, gu.dtype)
             rows = torch.empty((R + T, H), dtype=torch.float32, device=x.device)
             cs_training.dgrad(dgu, gu, offsets, out=rows[:R])
+            rows[:R].copy_(rows[:R].to(torch.bfloat16))                 # each route row's dX in bf16, as EP > 1
             dp = dw.index_select(0, plan.restore[:, :top_k].reshape(-1).long()).view(T, top_k)
             dxr, dwr, _, _ = router.route_backward(dp.contiguous(), x, router_w, rt.logits, routing=ROUTING,
                                                    top_k=top_k, expert_bias=bias, routed_scale=routed_scale,

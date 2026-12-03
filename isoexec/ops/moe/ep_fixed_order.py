@@ -20,9 +20,10 @@ same values in the same order. Hence outputs are bitwise those of EP = 1 on the 
 Backward mirrors it: the home rank forms each slot's dY (and the weight gradient where the weight
 sits in the combine), ships it along the forward's routes, the owner runs the recipe's expert
 backward (dgrad, activation backward, wgrad over its experts' rows in global token order -- the
-same rows, order and SEG_T segments as EP = 1) and returns fp32 dX rows (+ the weight gradient where
-the weight sits before the down projection); the home rank places and folds them with the router's
-dx exactly as the single-rank backward does. No atomics, nothing reduced in transit.
+same rows, order and SEG_T segments as EP = 1) and returns the dX rows in the recipe's precision (bf16
+in DeepSeek-V4.1's, as native's dispatcher carries them) (+ the weight gradient where the weight sits
+before the down projection); the home rank places and folds them with the router's dx exactly as the
+single-rank backward does. No atomics, nothing reduced in transit.
 
 Replicated router and shared-at-home expert gradients are summed over the EP group in fixed rank
 order: in each backward before returning to autograd, or -- when the trainer registered them for its

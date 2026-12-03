@@ -104,7 +104,7 @@ class _EPTrain(torch.autograd.Function):
         with torch.no_grad():
             r_dY = epf.dispatch_rows(rt, comm, dy.to(torch.bfloat16).contiguous())   # dO of every route (bytes)
             n, G = r_dY.size(0), gu.size(0)
-            l_dx = torch.empty((n, H), dtype=torch.float32, device=dev)
+            l_dx = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
             l_dp = torch.empty(n, dtype=torch.float32, device=dev)
             d_gu, d_dn = torch.zeros_like(gu), torch.zeros_like(dn)
             if n:
@@ -114,7 +114,8 @@ class _EPTrain(torch.autograd.Function):
                 dgu, hb, dw = cs.act_backward_weighted(cs_training.dgrad(dYg, dn, off), proj, gp, limit)
                 d_dn = cs_training.wgrad_into(dYg, hb, off, G, dn.dtype)
                 d_gu = cs_training.wgrad_into(dgu, x_rows, off, G, gu.dtype)
-                l_dx = epf.to_receive_order(cs_training.dgrad(dgu, gu, off), plan)
+                # each route row's dX in BF16 (training._Train rounds it the same way): it travels home as BF16
+                l_dx = epf.to_receive_order(cs_training.dgrad(dgu, gu, off).to(torch.bfloat16), plan)
                 l_dp = epf.to_receive_order(dw, plan)
             dX = epf.ret(rt, comm, l_dx)
             dp_rows = epf.ret(rt, comm, l_dp)
@@ -123,7 +124,7 @@ class _EPTrain(torch.autograd.Function):
                 dp = dp_rows.index_select(0, hr[:, :top_k].reshape(-1).long()).view(T, top_k)
                 dxr, dwr, _, _ = router.route_backward(dp, x, router_w, ctx.logits, routing=ROUTING, top_k=top_k,
                                                        expert_bias=bias, routed_scale=routed_scale, num_shared=1)
-                rows = torch.cat((dX, dxr.float()), 0)
+                rows = torch.cat((dX.float(), dxr.float()), 0)                # exact BF16 -> FP32 widenings
                 tail = torch.arange(T * S, T * S + T, dtype=torch.int32, device=dev)[:, None]
                 dx = cs_training.fold_rows(rows, torch.cat((hr, tail), 1).contiguous())
             else:
