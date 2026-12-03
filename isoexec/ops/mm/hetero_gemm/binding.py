@@ -16,7 +16,7 @@ import torch
 
 from isoexec.ops import _hetero_build as hb
 from isoexec.ops.mm import hetero_recipe as recipe
-from isoexec.ops.mm.hetero_gemm import TREE, plans
+from isoexec.ops.mm.hetero_gemm import TREE, plans, plans_sm100
 
 #: sm90 wgmma GEMM: the binding plus one translation unit per tile configuration (parallel build).
 SM90_SOURCES = ("gemm/sm90/binding.cu", *(f"gemm/sm90/cfg_{i}.cu" for i in range(14)))
@@ -37,6 +37,68 @@ FAMILY_FLAGS = ("-DNDEBUG", "-Xptxas=-warn-spills", "-DCUTLASS_ENABLE_GDC_FOR_SM
 #: IsoExec-owned FP32-node builds of family tiles the family's table has with a bf16 root only (``f<id>`` plans):
 #: the vendored template unchanged, ElementD = float.
 FAMILY_F32_SOURCE = "plan_family_f32.cu"
+
+#: IsoExec-owned launch plans of the Blackwell side (``csrc/sm100``): the vendored tcgen05 kernel's program with
+#: wave-fitting tile widths, short-A stages for a short M, a register-resident epilogue, more (tile, pairing, stage)
+#: instantiations and programmatic dependent launch. Outside kernels/ like the Hopper side's plans: ownership, not
+#: recipe (``plans_sm100.py``).
+SM100_PLAN_DIR = CSRC / "sm100"
+SM100_PLAN_SOURCES = ("plan_sm100.cu", "plan_sm100_c1.cu", "plan_sm100_c1k.cu", "plan_sm100_c2.cu", "plan_sm100_c1s.cu")
+
+
+#: The decode kernel with programmatic dependent launch, the Blackwell side's own launch of it (``plans_sm100`` kind
+#: ``dec``): ``csrc/sm100/decode_sm100.cu`` is ``derive_decode_sm100`` of the vendored ``kernels/gemm/decode`` source --
+#: the same program; the kernel waits on ``griddepcontrol`` before its first global access and is launched with
+#: programmatic stream serialization, so its prologue overlaps the previous kernel's tail. The test suite checks the
+#: copy is exactly the derivation of the vendored file.
+DECODE_SM100_SOURCE = "decode_sm100.cu"
+DECODE_SM100_HUNKS = (
+    ("// hetero_gemm_chain_v1 (kernels/RECIPE.md §1) decode path",
+     "// IsoExec-owned sm_100a launch of the vendored decode kernel (kernels/gemm/decode/decode_gemm.cu): this file is\n"
+     "// binding.derive_decode_sm100 of that source and differs from it only by programmatic dependent launch (the\n"
+     "// griddepcontrol pair below and cudaLaunchKernelEx with programmatic stream serialization). Ownership only.\n"
+     "//\n"
+     "// hetero_gemm_chain_v1 (kernels/RECIPE.md §1) decode path"),
+    ('#include "../segtree.cuh"', '#include "segtree.cuh"'),
+    ("    cutlass::arch::fence_barrier_init();\n  }\n  __syncthreads();\n",
+     "    cutlass::arch::fence_barrier_init();\n  }\n  __syncthreads();\n"
+     "  // PDL: everything above touched shared memory only; the previous grid's writes are visible from here on\n"
+     "  asm volatile(\"griddepcontrol.wait;\" ::: \"memory\");\n"
+     "  asm volatile(\"griddepcontrol.launch_dependents;\" ::: \"memory\");\n"),
+    ("    kernel<<<grid, 32 * (WARPS + 1), smem, st>>>(p, out.data_ptr(), am, bm);",
+     "    cudaLaunchConfig_t cfg{};\n"
+     "    cfg.gridDim = grid;\n"
+     "    cfg.blockDim = dim3(32 * (WARPS + 1));\n"
+     "    cfg.dynamicSmemBytes = smem;\n"
+     "    cfg.stream = st;\n"
+     "    cudaLaunchAttribute attr[1];\n"
+     "    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;\n"
+     "    attr[0].val.programmaticStreamSerializationAllowed = 1;\n"
+     "    cfg.attrs = attr;\n"
+     "    cfg.numAttrs = 1;\n"
+     "    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, p, out.data_ptr(), am, bm));"),
+)
+
+
+def derive_decode_sm100(vendored: str) -> str:
+    """``csrc/sm100/decode_sm100.cu`` from the vendored decode source: each hunk replaces exactly one passage."""
+    for old, new in DECODE_SM100_HUNKS:
+        if vendored.count(old) != 1:
+            raise ValueError(f"decode_sm100 hunk does not match the vendored source once: {old[:60]!r}")
+        vendored = vendored.replace(old, new)
+    return vendored
+
+
+def sm100_plan_digest() -> str:
+    """Digest of every file under ``csrc/sm100`` (headers included): the build key of ``Side.sm100_plan_ext``."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for p in sorted(SM100_PLAN_DIR.iterdir()):
+        if p.is_file():
+            h.update(p.name.encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()[:12]
 
 
 @lru_cache(None)
@@ -132,6 +194,23 @@ class Side:
                         owned=(CSRC / FAMILY_F32_SOURCE,))
 
     @lru_cache(None)
+    def sm100_plan_ext(self):
+        """IsoExec-owned launch plans of the Blackwell side (``csrc/sm100``; sm100 only; ownership, not recipe)."""
+        if self.arch != "sm100":
+            raise ValueError("the owned tcgen05 launch plans are the sm100 side's")
+        return hb.build(f"gemm_plans_sm100_{sm100_plan_digest()}", "sm100", TREE, (), include_dirs=("gemm",),
+                        extra_cuda_flags=("-Xptxas=-warn-spills",),
+                        owned=tuple(SM100_PLAN_DIR / f for f in SM100_PLAN_SOURCES))
+
+    @lru_cache(None)
+    def decode_sm100_ext(self):
+        """The decode kernel with programmatic dependent launch (``csrc/sm100/decode_sm100.cu``; sm100 only)."""
+        if self.arch != "sm100":
+            raise ValueError("the PDL decode launch is the sm100 side's")
+        return hb.build(f"gemm_decode_sm100_{sm100_plan_digest()}", "sm100", TREE, (), include_dirs=("gemm",),
+                        extra_cuda_flags=("-Xptxas=-warn-spills",), owned=(SM100_PLAN_DIR / DECODE_SM100_SOURCE,))
+
+    @lru_cache(None)
     def decode_ext(self):
         """mma.sync decode GEMM: one source, built for this side's arch."""
         return hb.build("gemm_decode", self.arch, TREE, DECODE_SOURCES, extra_cuda_flags=("-Xptxas=-warn-spills",))
@@ -178,7 +257,8 @@ class Side:
              out: torch.Tensor | None = None, **knobs) -> torch.Tensor:
         """``a[M, K] @ w[N, K]^T`` with S = ``segments`` (bf16: one RNE at the root; fp32: the raw root).
 
-        ``path``: ``auto`` (decode kernel for M <= DECODE_MAX_M, else the arch kernel), ``decode`` or ``arch``.
+        ``path``: ``auto`` (the side's plan table, then the decode kernel for M <= DECODE_MAX_M, else the arch
+        kernel), ``decode``, ``arch`` or ``plan`` (``plan=<plan string>`` of the side's table).
         ``knobs`` are upstream's tile overrides (ownership only; tests). ``out``: a caller-owned contiguous
         ``[M, N]`` buffer of ``out_dtype`` (written in place).
         """
@@ -200,6 +280,14 @@ class Side:
                 if out is None:
                     out = torch.empty((M, N), dtype=out_dtype, device=a.device)
                 if plans.run(self, plan, a, w, out, S):
+                    return out
+        if self.arch == "sm100" and (path == "plan" or (path == "auto" and not knobs)):
+            # Blackwell ownership table (plans_sm100.py): the owned tcgen05 launches and the PDL decode launch.
+            plan = knobs.get("plan") if path == "plan" else plans_sm100.pick(M, N, K, S, out_dtype == torch.float32)
+            if plan is not None:
+                if out is None:
+                    out = torch.empty((M, N), dtype=out_dtype, device=a.device)
+                if plans_sm100.run(self, plan, a, w, out, S):
                     return out
         if path == "decode" or (path == "auto" and M <= DECODE_MAX_M):
             if out is None:
@@ -245,10 +333,21 @@ class Side:
         """The launch ``gemm(path="auto")`` makes for this shape, as one prevalidated callable ``fn(a, w, out)``
         (None: take ``gemm``, which pads, refuses and explains). Host cost only: a decode-batch rank node is a
         ~5 us kernel, and ``gemm``'s per-call checks, plan lookup and argument plumbing were as much again."""
-        if self.arch != "sm90" or M <= 0 or N <= 0 or N % (4 if f32 else 8) or K <= 0 or K % recipe.K_ALIGN:
+        if self.arch not in ("sm90", "sm100") or M <= 0 or N <= 0 or N % (4 if f32 else 8) or K <= 0 \
+                or K % recipe.K_ALIGN:
             return None
         if S < 1 or S & (S - 1) or S > recipe.MAX_SEGMENTS or (S > 1 and K % (recipe.K_STEP * S)):
             return None
+        if self.arch == "sm100":
+            plan = plans_sm100.pick(M, N, K, S, f32)
+            fn = plans_sm100.launcher(self, plan, M, S) if plan is not None else None
+            if fn is not None:
+                return fn
+            if M <= DECODE_MAX_M:  # the vendored path, as gemm(path="auto") takes it
+                dec = self.decode_ext().gemm
+                return lambda a, w, out: dec(a, w, out, 0, 0, 0, S)
+            arch = self.arch_ext().gemm
+            return lambda a, w, out: arch(a, w, out, 0, 0, 0, 0, 0, S, 0)
         if M <= DECODE_MAX_M:
             dec = self.decode_ext().gemm
             return lambda a, w, out: dec(a, w, out, 0, 0, 0, S)

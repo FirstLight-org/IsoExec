@@ -1,0 +1,147 @@
+"""Launch plans of the Blackwell side: WHICH launch serves a GEMM of the class on sm_100a (``mm_sm100_90``).
+
+Ownership only, as on the Hopper side (``plans.py``): every plan evaluates the recipe's program (``ops/mm/hetero_recipe``:
+S ascending FP32 K16 chains, the adjacent tree, one rounding at the root), so a plan can change time and never a bit.
+That claim is not taken on trust: ``mm_sm100_90/tests/test_plans_gpu.py`` runs every compiled configuration and every
+plan of the table against the literal reference, and the B200 oracle runs through ``pick``.
+
+A plan is a string:
+
+    ``t<bn>:<cl>:<ka>:<ar>:<splits>[:<group>]``
+                 the IsoExec-owned tcgen05 launch (``csrc/sm100/plan_sm100.cuh``, the vendored kernel's program): tile
+                 width ``bn``, CTA pairing ``cl`` (1, 2), K atoms per stage ``ka``, A rows per stage ``ar`` (128; 64 /
+                 32 for a short M), work items per output tile ``splits`` (S / splits adjacent segments each), raster
+                 group (0: the launcher's default)
+    ``dec``      the mma.sync decode kernel with programmatic dependent launch (``csrc/sm100/decode_sm100.cu``, the
+                 vendored decode source plus PDL; grid.z = S)
+    ``auto``     ``Side.gemm``'s vendored path: the decode kernel for M <= DECODE_MAX_M, else the vendored tcgen05
+                 kernel and its own heuristic (``kernels/gemm/sm100/gemm_sm100.cu``)
+
+``tuned_sm100.json`` (the schema and keys of ``tuned_sm90.json``) holds the measured winners on the deployment's shapes
+(B200, ``python -m isoexec.ops.mm.hetero_gemm.tune_sm100``); a shape it does not list takes ``auto``. Like the Hopper
+table it is not part of the recipe digest: it cannot move bits. The table interpolates over M (the last measured row at
+or below M), so a short-M plan can meet an M its stages cannot hold; it then runs as the same tile with full-height
+stages (``ar`` 128) -- ownership again.
+"""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+
+from isoexec.ops.mm.hetero_gemm import plans as _hopper
+
+TABLE = Path(__file__).resolve().parent / "tuned_sm100.json"
+SCHEMA = _hopper.SCHEMA
+key = _hopper.key
+#: Full-height A stages (the vendored kernel's 128-row tile per CTA).
+FULL_ROWS = 128
+
+
+@lru_cache(None)
+def table() -> dict:
+    if not TABLE.is_file():
+        return {}
+    data = json.loads(TABLE.read_text())
+    if data.get("schema") != SCHEMA:
+        raise RuntimeError(f"{TABLE}: schema {data.get('schema')!r}, expected {SCHEMA}")
+    return {k: tuple((int(m), str(p)) for m, p, *_ in rows) for k, rows in data["plans"].items()}
+
+
+@lru_cache(maxsize=4096)
+def pick(M: int, N: int, K: int, S: int, f32: bool) -> str | None:
+    """The plan for ``a[M, K] @ w[N, K]^T`` at S segments, or None for the vendored path (``auto``)."""
+    rows = table().get(key(N, K, S, f32))
+    if not rows:
+        return None
+    plan = rows[0][1]
+    for m, p in rows:  # rows are sorted by M: the last measured point at or below this M
+        if m > M:
+            break
+        plan = p
+    return None if plan == "auto" else plan
+
+
+@lru_cache(maxsize=None)
+def parse(plan: str):
+    """``("owned", bn, cl, ka, ar, splits, group)``, ``("dec",)`` or ``("auto",)``."""
+    if plan in ("dec", "auto"):
+        return (plan,)
+    if plan.startswith("t"):
+        parts = [int(x) for x in plan[1:].split(":")]
+        if len(parts) not in (5, 6):
+            raise ValueError(f"unknown hetero GEMM sm100 plan {plan!r}")
+        bn, cl, ka, ar, splits, group = (parts + [0])[:6]
+        return ("owned", bn, cl, ka, ar, splits, group)
+    raise ValueError(f"unknown hetero GEMM sm100 plan {plan!r}")
+
+
+def name(bn: int, cl: int, ka: int, ar: int, splits: int, group: int = 0) -> str:
+    return f"t{bn}:{cl}:{ka}:{ar}:{splits}" + (f":{group}" if group else "")
+
+
+def holds(M: int, cl: int, ar: int) -> bool:
+    """Whether A stages of ``ar`` rows hold M rows (short-A stages: cta_group::1 only)."""
+    return ar >= FULL_ROWS or (cl == 1 and M <= ar)
+
+
+def fitted(args, M: int):
+    """``args`` of an owned plan with short-A stages widened to full height where M does not fit them."""
+    bn, cl, ka, ar, splits, group = args
+    if not holds(M, cl, ar):
+        ar = FULL_ROWS
+    return bn, cl, ka, ar, splits, group
+
+
+def launcher(side, plan: str, M: int, S: int):
+    """``fn(a, w, out)`` for ``plan`` at this M and S (prevalidated: no checks on the call), or None for the vendored
+    path. ``Side._fast`` and ``run`` share it."""
+    kind, *args = parse(plan)
+    if kind == "auto":
+        return None
+    if kind == "dec":
+        dec = side.decode_sm100_ext().gemm
+        return lambda a, w, out: dec(a, w, out, 0, 0, 0, S)
+    bn, cl, ka, ar, splits, group = fitted(args, M)
+    ext = side.sm100_plan_ext()
+    if ext.cannot(bn, cl, ka, S, splits, ar):
+        return None  # not a launch of this build (a stale table row): the vendored path
+    run = ext.run
+    return lambda a, w, out: run(a, w, out, bn, cl, ka, group, S, splits, 0, True, ar)
+
+
+def run(side, plan: str, a, w, out, S: int) -> bool:
+    """Run ``plan`` into ``out``; False if the plan cannot take this call (the caller runs the vendored path)."""
+    fn = launcher(side, plan, a.shape[0], S)
+    if fn is None:
+        return False
+    fn(a, w, out)
+    return True
+
+
+def candidates(M: int, N: int, K: int, S: int, f32: bool, configs) -> list[str]:
+    """Every plan worth timing on this shape (the tuner's list). ``configs``: the compiled ``(bn, cl, ka, ar)``
+    of ``Side.sm100_plan_ext().configs()``. Pair tiles only above one 128-row tile; short-A stages only where M fits;
+    K splits only where the output tiles leave the machine idle (M <= 256)."""
+    out = ["auto"]
+    if M <= 256:
+        out.append("dec")
+    for bn, cl, ka, ar in configs:
+        if (cl == 2 and M <= 128) or not holds(M, cl, ar) or (ka > 1 and M > 512):
+            continue  # (narrow-K stages: barrier round trips matter only while the tile is short)
+        splits = 1
+        while splits <= S:
+            if (splits == 1 or M <= 256) and spc_fits(bn, S // splits):
+                out.append(name(bn, cl, ka, ar, splits))
+            splits *= 2
+    return out
+
+
+def spc_fits(bn: int, spc: int) -> bool:
+    """``spc`` segment accumulators of ``bn`` columns (+16 for a 16-column remainder slice) fit 512 TMEM columns."""
+    return spc * bn + (16 if bn % 32 else 0) <= 512
+
+
+__all__ = ["FULL_ROWS", "SCHEMA", "TABLE", "candidates", "fitted", "holds", "key", "launcher", "name", "parse", "pick",
+           "run", "spc_fits", "table"]

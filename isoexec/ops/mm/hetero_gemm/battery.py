@@ -263,6 +263,8 @@ def launch_plans(side: Side) -> dict:
 
     t = _Tally("launch plans (gemm)")
     ran = set()
+    if side.arch == "sm100":
+        return _launch_plans_sm100(side, t)
     if side.arch != "sm90":
         return t.done(plans=0)
     ext = side.arch_ext()
@@ -304,6 +306,58 @@ def launch_plans(side: Side) -> dict:
             tuned += 1
             t.eq(side.gemm(a, w, dt, segments=S), want, f"tuned[{key}]M{M}:{plans.pick(M, N, K, S, f32)}")
     return t.done(plans=len(ran), plan_kinds=sorted(ran), tuned_points=tuned)
+
+
+def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
+    """The Blackwell side's plans (``plans_sm100.py``): every compiled owned tcgen05 configuration at every split
+    count it can take, short-A stages where M fits them, the PDL decode launch, and what ``plans_sm100.pick`` serves
+    == the literal reference, bf16 and fp32 roots; then every plan the tuned table names, on its own (N, K, S) at its
+    measured Ms and between them (vs the vendored path, which the oracle certifies)."""
+    from isoexec.ops.mm.hetero_gemm import plans_sm100
+
+    configs = [tuple(c) for c in side.sm100_plan_ext().configs()]
+    ran = set()
+    for N, K, S in PLAN_SHAPES:
+        w = _rand((N, K), 4000 + N + K, K ** -0.5)
+        for M in PLAN_MS:
+            a = _rand((M, K), 5000 + M + K)
+            for f32 in (False, True):
+                dt = torch.float32 if f32 else torch.bfloat16
+                ref = side.reference(a, w, dt, segments=S)
+                tag = f"plan[M={M},N={N},K={K},S={S},{'f32' if f32 else 'bf16'}]"
+                t.eq(side.gemm(a, w, dt, segments=S), ref, f"{tag}:pick={plans_sm100.pick(M, N, K, S, f32)}")
+                cands = ["dec"]
+                for bn, cl, ka, ar in configs:
+                    if not plans_sm100.holds(M, cl, ar):
+                        continue
+                    splits = 1
+                    while splits <= S:
+                        if plans_sm100.spc_fits(bn, S // splits):
+                            cands.append(plans_sm100.name(bn, cl, ka, ar, splits))
+                        splits *= 2
+                for plan in cands:
+                    out = torch.full((M, N), float("nan"), dtype=dt, device=a.device)
+                    if plans_sm100.run(side, plan, a, w, out, S):
+                        ran.add(plan)
+                        t.eq(out, ref, f"{tag}:{plan}")
+    tuned = 0
+    for key, rows in plans_sm100.table().items():
+        N, K, S, kind = key.split(",")
+        N, K, S, f32 = int(N), int(K), int(S), kind == "f32"
+        if N > 40000:
+            continue
+        dt = torch.float32 if f32 else torch.bfloat16
+        w = _rand((N, K), 6000 + N + K, K ** -0.5)
+        for M in sorted({m for m, _ in rows} | {1, 3, 33, 100, 700}):
+            if M > 2048:
+                continue
+            a = _rand((M, K), 7000 + M)
+            want = side.gemm(a, w, dt, segments=S, path="arch")
+            tuned += 1
+            t.eq(side.gemm(a, w, dt, segments=S), want, f"tuned[{key}]M{M}:{plans_sm100.pick(M, N, K, S, f32)}")
+    return t.done(plans=len(ran), plan_kinds=sorted({p.split(":")[0] for p in ran}),
+                  short_a=sum(1 for p in ran if p.startswith("t") and plans_sm100.parse(p)[4] < 128),
+                  tuned_points=tuned)
 
 
 #: 27B column (unsharded-K) weights [N, K = 5120] and the Ms / operand scales of the family comparison.
