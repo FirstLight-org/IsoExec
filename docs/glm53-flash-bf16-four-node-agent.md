@@ -6,10 +6,10 @@ You run the paper's training comparison on a four-node allocation (4 hosts × 8 
 
 | Source | Repository and branch | Run everything at |
 | --- | --- | --- |
-| IsoExec | [FirstLight-org/IsoExec](https://github.com/FirstLight-org/IsoExec/tree/glm5.3) `glm5.3` | `87068d1a47735f5373144023c1b1ed69b19d4732` |
+| IsoExec | [FirstLight-org/IsoExec](https://github.com/FirstLight-org/IsoExec/tree/glm5.3) `glm5.3` | `2c3430bf5e35ae4013d76a512ad7bc4dde1dc905` |
 | SkyRL integration and both launchers | [zanderjiang/SkyRL](https://github.com/zanderjiang/SkyRL/tree/fl-integration) `fl-integration` | `b3f1dcfa1166a1a067dbd94a6b5ae967d053915a` |
 
-This file sits on `glm5.3` after the IsoExec pin and changes no code. Read it at the branch tip, then use `PINNED_ISOEXEC_COMMIT=87068d1a47735f5373144023c1b1ed69b19d4732` and `PINNED_SKYRL_COMMIT=b3f1dcfa1166a1a067dbd94a6b5ae967d053915a` wherever the runbook asks for the pins.
+This file sits on `glm5.3` after the IsoExec pin and changes no code. Read it at the branch tip, then use `PINNED_ISOEXEC_COMMIT=2c3430bf5e35ae4013d76a512ad7bc4dde1dc905` and `PINNED_SKYRL_COMMIT=b3f1dcfa1166a1a067dbd94a6b5ae967d053915a` wherever the runbook asks for the pins.
 
 ## Procedure
 
@@ -28,6 +28,7 @@ This file sits on `glm5.3` after the IsoExec pin and changes no code. Read it at
 - On one host with four B200s, the official four-layer slice ran both arms through this launcher path with `--wandb`. That was 5 updates per arm, trainer TP2/DP2/EP4 and engine TP4/EP4, at a revision whose code equals the pin. The IsoExec audit found 0 differing tokens at each of the 5 steps (about 522k audited tokens per step), with per-step EP sums on every rank and no weight-stream or replica refusal. Both W&B runs synced. The comparison report rejected the pair only for the slice's own checkpoint index and manifest and for the shared host's GPU count, foreign processes and optimizer disk. With exactly those neutralized it accepted the pair, every input and environment check passing.
 - Both four-node launchers pass `--validate-only` at the pins with the official checkpoint.
 - The full 45-layer model served on four B200s (TP4/EP4) at code equal to the pin, with a BS128 time-per-token ratio of 1.086. That was measured beside other users' jobs.
+- Since `87068d1a` (December 3) the pin adds three commits, and the checks above ran at `87068d1a`. Capture now exports only the component state that authored code reads and builds its input guard from a user-input view, so the full model's engine capture takes 10 s instead of 48 s on one host's CPU, with an identical execution graph (as for the four-layer slice). The engine registers vLLM's sampler Triton kernels with vLLM's JIT warm-up, so SkyRL's first rollout token no longer compiles one, and a cold-cache probe compiled none after the warm-up. The runbook now says that the `load` seal refuses DeepGEMM compiles only, while its Triton half is under investigation. On the FP8 six-layer slice, `87068d1a` and this pin gave identical token ids and log-probability bits.
 - Not yet exercised anywhere: EP32 across hosts, the 45-layer trainer, the optimizer disk at full size, and this site's fabric. Steps 6–8 of the runbook exist for these.
 
 ## Environment
