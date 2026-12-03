@@ -297,6 +297,18 @@ def test_either_side_refuses_a_mismatch(live):
         _op_class.require_same_record(mine, theirs, who="trainer")
 
 
+def test_the_record_carries_the_declared_d_max(live, monkeypatch):
+    """Two processes at different ISOEXEC_PIK_LEAVES bind the same digests and cut a row-parallel K differently."""
+    live("sm100", op_class="sm100_90")
+    monkeypatch.setenv("ISOEXEC_PIK_LEAVES", "4")
+    four = _op_class.record()
+    monkeypatch.setenv("ISOEXEC_PIK_LEAVES", "8")
+    eight = _op_class.record()
+    assert (four["d_max"], eight["d_max"]) == (4, 8) and four["recipes"] == eight["recipes"]
+    with pytest.raises(_op_class.OpClassRefusal, match="op_class.d_max"):
+        _op_class.require_same_record(four, eight, who="trainer", here="engine")
+
+
 def test_an_incomplete_class_is_a_twin_of_its_own_arch_only(live):
     live("sm90", op_class="sm90_100", incomplete="1")
     hopper_dev = _op_class.record()

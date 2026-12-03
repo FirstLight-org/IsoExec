@@ -174,9 +174,15 @@ def record() -> dict[str, Any] | None:
     for op, name in sorted(RECIPES.items()):
         mod = importlib.import_module(name)
         recipes[op] = {"recipe": mod.RECIPE_ID, "impl": mod.IMPL_ID, "version": mod.VERSION, "digest": mod.digest()}
+    from isoexec.ops.collectives.pik_tp_invariant import _num_leaves
+
     return {
         "twin_class": env.TWIN_CLASS_ID,
         "recipes": recipes,
+        # The deployment's declared largest TP degree on a row-parallel K axis (``ISOEXEC_PIK_LEAVES``): the mm
+        # recipe cuts such a K into d_max segments, so two processes at different d_max bind the same recipe
+        # digests and compute different bits. The only runtime declaration the class's numerics read.
+        "d_max": _num_leaves(),
         # A complete class reports False on both devices. Under the development switch: the arch whose family
         # serves every op the class lacks -- equal between two processes of one arch (a same-arch development
         # run compares clean), never equal across devices.
@@ -216,6 +222,12 @@ def require_same_record(mine: Mapping[str, Any] | None, theirs: Mapping[str, Any
         )
     if mine.get("twin_class") != theirs.get("twin_class"):
         raise OpClassRefusal(f"op_class.twin_class: {here} {mine.get('twin_class')!r}, {who} {theirs.get('twin_class')!r}")
+    if mine.get("d_max") != theirs.get("d_max"):
+        raise OpClassRefusal(
+            f"op_class.d_max: {here} {mine.get('d_max')!r}, {who} {theirs.get('d_max')!r}. ISOEXEC_PIK_LEAVES is the "
+            f"deployment's declared largest row-parallel TP degree; the mm recipe cuts K into that many segments, so "
+            f"it is one value on every process of the deployment"
+        )
     a, b = mine.get("recipes", {}), theirs.get("recipes", {})
     for op in sorted(set(a) | set(b)):
         if a.get(op) != b.get(op):
