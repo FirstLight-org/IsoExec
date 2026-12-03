@@ -676,10 +676,11 @@ ENV_PDL = "ISOEXEC_PIK_OWNER_PDL"
 _LAMPORT_THREADS = 512
 _DEFAULT_LAMPORT_KB = 16 << 10  # one generation of the wire receive area: covers M <= 409 at N=5120, 2 bf16 planes
 _DEFAULT_LAMPORT_ONESHOT_BYTES = {2: 512 << 10, 4: 128 << 10, 8: 64 << 10, 16: 32 << 10}
-#: The row kernel's one-shot threshold (wire bytes per rank). Measured on 2x B200 (fused o_proj / fc2 decode sites,
-#: N = 5120, one fp32 node plane = 20 KiB per row): one-shot is ~1 us faster at 32 and 64 rows, two-shot is as fast
-#: or faster at 128. Other world sizes keep the block kernel's (unmeasured for the row kernel).
-_ROWS_ONESHOT_BYTES = {2: 2 << 20}
+#: The row kernel's one-shot threshold (wire bytes per rank). Measured on 2x B200 (fused o_proj + fc2 decode sites,
+#: N = 5120, one fp32 node plane = 20 KiB per row): one-shot is 0.4-1.3 us faster per site pair up to 80 rows,
+#: two-shot from 96 rows (1.2 us at 128), so one-shot up to 89 rows. Other world sizes keep the block kernel's
+#: (unmeasured for the row kernel).
+_ROWS_ONESHOT_BYTES = {2: 1792 << 10}
 _NORM_IMPLS = frozenset({"sm90_add_rms_v1"})  # unfused programs the fused epilogue reproduces (recipe v1, L=32)
 # The heterogeneous op class's add+RMSNorm (``ops/norms/hetero_recipe.ADD_RMS_IMPL``): ``norms_sm90``'s source
 # built for each side's device, 32 lanes at every N % 256 == 0 (the only widths a pair defers at) -- the program
