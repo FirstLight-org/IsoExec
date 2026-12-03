@@ -603,6 +603,32 @@ def test_derived_weight_guard_compares_versions_without_a_walk_and_probes_conten
     assert flags == {"layer 0: w0": 1, "layer 1: cat": 0, f"layer 1: f32:{id(norm)}": 0}
 
 
+def test_derived_weight_tensors_are_what_the_refresh_rewrites():
+    """What a level-2 sleep may discard with the Parameters: every derived copy the refresh writes in full, never an
+    alias of a source (which the refresh leaves as it is)."""
+    from torch import nn
+    from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops as attn_ops
+    row = nn.Linear(4, 3)
+    norm = nn.Parameter(torch.ones(3))                              # FP32: its FP32 "copy" is the parameter itself
+    gain = nn.Parameter(torch.ones(3, dtype=torch.bfloat16))        # BF16: a real FP32 copy
+    row.register_parameter("norm", norm)
+    row.register_parameter("gain", gain)
+    cat = attn_ops._cache(row).get("cat", (row.weight, row.bias),
+                                   lambda: torch.cat([row.weight.flatten(), row.bias]).bfloat16())
+    pair = attn_ops._cache(row).get("pair", (row.weight,), lambda: (row.weight.t().contiguous(), row.weight.sum(0)))
+    attn_ops._cache(row).get("alias", (row.weight,), lambda: row.weight)
+    attn_ops.f32_param(norm)
+    copy = attn_ops.f32_param(gain)
+    got = attn_ops.derived_weight_tensors(row)
+    assert [t.data_ptr() for t in got] == [cat.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(), copy.data_ptr()]
+    want = [t.clone() for t in got]
+    with torch.no_grad():
+        for t in got:
+            t.fill_(float("nan"))                                   # what a discard leaves
+    attn_ops.refresh_derived_weights(row)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
 def test_step_guard_reads_its_packet_a_step_later_and_fails_closed():
     """The per-step packet (per-table max block id, sampled min, cross-rank digests) is read once it arrived,
     never waited for."""

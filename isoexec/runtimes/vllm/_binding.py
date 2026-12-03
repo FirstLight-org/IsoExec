@@ -176,15 +176,25 @@ def placement_bound(body: fx.GraphModule):
             if isinstance(module, Component) and module.PLACEMENT_BOUND]
 
 
-def finish_engine_load(body: fx.GraphModule) -> list[str]:
+def finish_engine_load(body: fx.GraphModule, released=None) -> list[str]:
     """After the checkpoint load: every placement-bound component prepares what its engine execution needs
     from the loaded weights (``prepare_engine_execution``: e.g. expert workspaces, collective and outside
-    capture, every rank in the same order). Returns the sites prepared."""
+    capture, every rank in the same order). Returns the sites prepared.
+
+    In sleep mode each preparation allocates in a cumem pool of its own, whose freed temporaries (packing, the
+    kernel warm-up) go back to the driver when it returns, and ``released`` (the Parameters' pool,
+    ``weights_sleep.weights_subpool``) returns what it released (e.g. the V4.1 routed holders), so the load peaks
+    near what it keeps, as it does without sleep mode."""
+    from .weights_sleep import weights_subpool
+
     sites = []
     for site, module in placement_bound(body):
         prepare = getattr(module, "prepare_engine_execution", None)
         if callable(prepare):
-            prepare()
+            with weights_subpool():
+                prepare()
+            if released is not None:
+                released.trim()
             sites.append(site)
     return sites
 
@@ -211,6 +221,18 @@ def refresh_derived_weights(body: fx.GraphModule) -> int:
         if callable(refresh):
             total += int(refresh())
     return total
+
+
+def update_rewritten_tensors(body: fx.GraphModule) -> list:
+    """The tensors besides the Parameters that every placement-bound component declares rewritten by a full weight
+    update before its commit returns (``update_rewritten_tensors``: derived copies, packed operands that update
+    targets write); a level-2 sleep discards them with the Parameters."""
+    out = []
+    for _, module in placement_bound(body):
+        declare = getattr(module, "update_rewritten_tensors", None)
+        if callable(declare):
+            out += list(declare())
+    return out
 
 
 def zero_engine_caches(body: fx.GraphModule) -> int:

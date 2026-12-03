@@ -78,11 +78,55 @@ neither syncs the frozen Engram tables. The engine rows exclude the disk read th
   native's 11.6 s, the step would still take about 0.63 of native's, because the trainer requant carries most of
   the difference.
 
+## Level-2 sleep
+
+SkyRL's colocated trainer puts the engine to sleep at level 2 every step, wakes the weights before the sync and wakes
+the KV cache after it. vLLM's level 2 unmaps the `weights` and `kv_cache` allocations of its cumem pool and keeps
+their virtual addresses, so the captured graphs stay valid, and it backs up only the model's named buffers. IsoExec's
+level 2 (`runtimes/vllm/weights_sleep.py`) discards every byte the next full update rewrites and keeps every other
+byte of the weights pool in a pinned host stash. The bytes it discards are the Parameters and the tensors the model
+declares rewritten before `finish_weight_update` returns (`update_rewritten_tensors`). For V4.1 these are the derived
+copies `refresh_derived_weights` re-derives (every `WeightCache` entry, the shared expert's packed operands among
+them, and every FP32 copy, but never a copy that aliases its source) and the packed routed operands, every byte of
+which the released holders' `RoutedSlot` targets write. Named buffers are never discarded. The MegaMoE dispatch,
+replicated and fixed-order workspaces hold no weight bytes and live in symmetric memory outside the pool, and the
+Engram tables live in host memory, so the sleep leaves them as they are. After the sleep the worker refuses every
+forward with `WEIGHTS_DISCARDED` until a complete update has rewritten the Parameters and re-derived the copies (a
+vLLM `reload_weights` that writes every Parameter re-derives them too before it lifts the refusal).
+
+Sleep mode also changes the load. Inside `load_model` vLLM routes every allocation to one cumem pool, and PyTorch
+gives none of a pool's freed memory back to the driver while allocations are routed to it. The engine allocates and
+frees a lot while it loads. The first row's kernel warm-up launches 15 signatures on zero operands, packing lays every
+row's experts out again, and each row releases its routed holders once their packed operands exist. Without sleep
+mode each of these goes back through `empty_cache`, but a sleep-mode load held all of them and ran out of memory on
+B14 at EP 1 while packing its first row, with about 46 GiB of warm-up blocks and the holders of every row still held.
+Two changes, both inactive without sleep mode, make the sleep-mode load give back what it frees. The Parameters get a
+cumem pool of their own, every component prepares its engine execution in another, and after each component the
+Parameters' pool returns what that component released (`weights_sleep.weights_subpool`, built on vLLM's nested
+`use_memory_pool` and its `_trim`). The warm-up runs each signature in a scratch scope (`core/scratch.py`) that
+the vLLM plugin sets to the same pool, so each signature's operands go back when it ends.
+
+The level-2 gates on B14 at EP 1 run on one card. Before every sleep the harness overwrites each byte the sleep may
+discard with 0xFF, so a byte the update failed to rewrite would show in the digests whether or not the remapped pages
+kept their old contents. The gates are (1) sleep, wake, update with the release's bytes, then probes bitwise equal to
+the fresh engine, 33,207 of 33,207 digests equal, no address moved, no capture and the serve seal held, (2) the same
+with the moved bytes against a fresh engine on the moved checkpoint, and (3) a wake without an update, after which
+serving must be refused by name. Their results and the IsoExec side of the timing below are pending a free card.
+
+Native vLLM 0.33's level 2 on B14 at EP 1, two SkyRL cycles (sleep, wake the weights, the update of gate e, wake the
+KV cache):
+
+| | cycle 1 | cycle 2 |
+|---|---|---|
+| sleep | 0.85 s | 1.37 s |
+| wake weights | 0.22 s | 1.11 s |
+| update | 8.9 s | 7.5 s |
+| wake KV cache | 0.22 s | 0.36 s |
+| host memory | 0.5 GiB of named buffers copied per sleep | the same |
+
 ## Left for the 4-node run
 
 - EP 4 gates (b) and (c).
-- An exact level-2 sleep stashes the packed operands (about 73 GB per rank at EP 4) although every update rewrites
-  them.
 - vLLM's `reload_weights` after a level-2 discard fails for the released routed holders. The weight-update path
   (start, load, finish) is the supported one.
 - The prebuilt kernel store must be built with `digest_sm100` (the operand digests of `check_current`; the prebuilt

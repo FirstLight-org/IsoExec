@@ -144,3 +144,38 @@ def test_warm_trainer_tp_sums_the_ladder_on_every_rank(monkeypatch):
     assert not torch.equal(calls[0][-1][0], calls[1][-1][0])
     monkeypatch.setattr(dist, "get_world_size", lambda g=None: 1)
     assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu") is None
+
+
+def test_a_signature_runs_and_frees_its_operands_inside_the_scratch_scope(monkeypatch):
+    """Each signature's launches allocate inside the runtime's scratch scope and free their operands before it exits
+    (vLLM's sleep-mode load gives a pool's memory back only once nothing allocates from it)."""
+    import weakref
+
+    import torch
+
+    from isoexec.core import scratch
+
+    log, refs = [], []
+
+    class Operand:
+        pass
+
+    class Scope:
+        def __enter__(self):
+            log.append("enter")
+
+        def __exit__(self, *exc):
+            log.append(("exit", [r() is None for r in refs]))
+            return False
+
+    def launch(row, m, pool, device, cfg):
+        pool[m] = Operand()
+        refs.append(weakref.ref(pool[m]))
+        log.append(("launch", m))
+
+    monkeypatch.setattr(scratch, "_SCOPE", Scope)
+    monkeypatch.setattr(ps, "_launch", launch)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: log.append("empty_cache"))
+    ps._run({"inference": True}, [1, 8], torch.device("cpu"), None)
+    assert log == ["enter", ("launch", 1), ("launch", 8), ("exit", [True, True]), "empty_cache"]
