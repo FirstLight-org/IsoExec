@@ -29,6 +29,41 @@ REFERENCE_SOURCES = ("gemm/reference/ref_gemm.cu",)
 CSRC = TREE / "csrc"
 SM90_PLAN_SOURCES = ("plan_sm90.cu", *(f"plan_cfg_{i}.cu" for i in (20, 21, 22, 23)))
 
+#: The plain SM90 family's GEMM kernel, vendored at one commit (``csrc/mm_sm90/SOURCES.json``): a Hopper-side launch
+#: plan for S = 1 (``plans.py`` kind ``m<cfg>``). Built from the copy, so the family's later changes cannot move
+#: the class's bits; ``ops/mm/mm_sm90`` itself is never loaded here.
+FAMILY = CSRC / "mm_sm90"
+FAMILY_FLAGS = ("-DNDEBUG", "-Xptxas=-warn-spills", "-DCUTLASS_ENABLE_GDC_FOR_SM90")
+
+
+@lru_cache(None)
+def family_manifest() -> dict:
+    import json
+
+    return json.loads((FAMILY / "SOURCES.json").read_text())
+
+
+def verify_family() -> list[str]:
+    """Vendored family files whose bytes differ from the manifest, plus unlisted files (as ``hb.verify_tree``)."""
+    import hashlib
+
+    listed = {rec["file"]: rec["sha256"] for rec in family_manifest()["files"]}
+    bad = [f for f, want in sorted(listed.items())
+           if not (FAMILY / f).is_file() or hashlib.sha256((FAMILY / f).read_bytes()).hexdigest() != want]
+    on_disk = {p.name for p in FAMILY.iterdir() if p.is_file() and p.name != "SOURCES.json"}
+    return bad + sorted(f"unlisted:{f}" for f in on_disk - set(listed))
+
+
+def family_digest() -> str:
+    """Digest of the vendored family sources (headers included): the build key of ``Side.family_ext``."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for rec in sorted(family_manifest()["files"], key=lambda r: r["file"]):
+        h.update(f"{rec['file']}:{rec['sha256']}\n".encode())
+    return h.hexdigest()[:12]
+
+
 #: Largest M the shared mma.sync decode kernel serves under ``path="auto"`` (upstream ``DECODE_MAX_M``, both
 #: arches). Ownership only: both kernels compute the same chains and the same tree.
 DECODE_MAX_M = 32
@@ -71,6 +106,18 @@ class Side:
                         owned=tuple(CSRC / f for f in SM90_PLAN_SOURCES))
 
     @lru_cache(None)
+    def family_ext(self):
+        """The vendored plain-SM90-family kernel (sm90 only; a launch plan for S = 1, not recipe)."""
+        if self.arch != "sm90":
+            raise ValueError("the vendored SM90 family kernel is a launch plan of the sm90 side only")
+        bad = verify_family()
+        if bad:
+            raise RuntimeError(f"{FAMILY}: vendored family kernel files differ from SOURCES.json: {bad[:8]} "
+                               f"(re-vendor at a commit instead of editing)")
+        return hb.build(f"gemm_family_{family_digest()}", "sm90", TREE, (), extra_cuda_flags=FAMILY_FLAGS,
+                        owned=tuple(FAMILY / f for f in family_manifest()["build"]["sources"]))
+
+    @lru_cache(None)
     def decode_ext(self):
         """mma.sync decode GEMM: one source, built for this side's arch."""
         return hb.build("gemm_decode", self.arch, TREE, DECODE_SOURCES, extra_cuda_flags=("-Xptxas=-warn-spills",))
@@ -88,6 +135,10 @@ class Side:
     def build_plans(self) -> str:
         """Compile and load the IsoExec-owned launch plans of this side (sm90); the shared object path."""
         return hb.built_from(self.plan_ext())
+
+    def build_family(self) -> str:
+        """Compile and load the vendored SM90 family kernel of this side (sm90); the shared object path."""
+        return hb.built_from(self.family_ext())
 
     def require_device(self, device=None) -> None:
         from isoexec.core.arch import _arch_tag
@@ -192,6 +243,18 @@ class Side:
         if kind == "dec":
             dec = self.decode_ext().gemm
             return lambda a, w, out: dec(a, w, out, 0, 0, 0, S)
+        if kind == "family" and plans.family_ok(N, K, S, f32):
+            run, (cid, swizzle, raster), MN, auto = self.family_ext().run, args, M * N, ext.gemm
+
+            def family(a, w, out):
+                try:
+                    run(cid, a, w, out, M, N, K, 1, N, K, K, MN, 0, False, 0, swizzle, raster)
+                except RuntimeError as exc:  # a tile that does not take this M (the table interpolates over M)
+                    if plans.FAMILY_REFUSAL not in str(exc):
+                        raise
+                    auto(a, w, out, N, -1, 0, 0, S, 0)
+
+            return family
         cfg, splits, swizzle, raster = args if kind == "vendored" else (-1, 0, 0, 0)
         if kind == "vendored" and splits and ext.config_cannot(cfg, K, S, splits):
             cfg, splits, swizzle, raster = -1, 0, 0, 0

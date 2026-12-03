@@ -12,6 +12,10 @@ A plan is a string:
                              three parked tree levels; S in 2, 4, 8)
     ``v<cfg>[:<splits>[:<swizzle>[:<raster>]]]``
                              upstream's binding with a forced tile configuration (and K splits / scheduler knobs)
+    ``m<cfg>[:<swizzle>[:<raster>]]``
+                             a configuration of the plain SM90 family's kernel, VENDORED at one commit
+                             (``csrc/mm_sm90``, ``SOURCES.json`` there): S = 1 only -- one ascending FP32 K16 chain
+                             and one rounding, the recipe's program at S = 1 -- bf16 root or FP32 node
     ``dec``                  the shared mma.sync decode kernel (grid.z = S)
     ``auto``                 upstream's heuristic
 
@@ -31,6 +35,12 @@ SCHEMA = "isoexec_hetero_gemm_plans_v1"
 OWNED = (20, 21, 22, 23)
 #: Owned plans park whole 64-wide K tiles: K / S % 64 == 0, S in (2, 4, 8).
 OWNED_SEGMENTS = (2, 4, 8)
+#: Family plans (``m<cfg>``): one segment, whole 64-wide K tiles (no K tail inside the vendored mainloop).
+FAMILY_K_TILE = 64
+#: Scheduler knobs (swizzle, raster) worth timing on the persistent tiles at tall M: tile ORDER only.
+KNOBS = ((2, 0), (4, 0), (1, 1), (1, 2))
+#: The vendored binding's message when a configuration cannot take a shape (``mm_sm90_bind.cu``).
+FAMILY_REFUSAL = "refused the launch"
 
 
 @lru_cache(None)
@@ -49,6 +59,10 @@ def key(N: int, K: int, S: int, f32: bool) -> str:
 
 def owned_ok(K: int, S: int) -> bool:
     return S in OWNED_SEGMENTS and K % (16 * S) == 0 and (K // S) % 64 == 0
+
+
+def family_ok(N: int, K: int, S: int, f32: bool) -> bool:
+    return S == 1 and K > 0 and K % FAMILY_K_TILE == 0 and N > 0 and N % (4 if f32 else 8) == 0
 
 
 def default(M: int, N: int, K: int, S: int, f32: bool) -> str | None:
@@ -91,6 +105,11 @@ def parse(plan: str):
         parts = [int(x) for x in plan[1:].split(":")]
         cfg, splits, swizzle, raster = (parts + [0, 0, 0])[:4] if len(parts) < 4 else parts
         return ("vendored", cfg, splits, swizzle, raster)
+    if plan.startswith("m"):
+        parts = [int(x) for x in plan[1:].split(":")]
+        if not 1 <= len(parts) <= 3:
+            raise ValueError(f"unknown hetero GEMM plan {plan!r}")
+        return ("family", *(parts + [1, 0][len(parts) - 1:]))
     raise ValueError(f"unknown hetero GEMM plan {plan!r}")
 
 
@@ -105,6 +124,18 @@ def run(side, plan: str, a, w, out, S: int) -> bool:
     if kind == "dec":
         side.decode_ext().gemm(a, w, out, 0, 0, 0, S)
         return True
+    if kind == "family":
+        M, K = a.shape
+        N = w.shape[0]
+        if not family_ok(N, K, S, out.dtype.is_floating_point and out.element_size() == 4):
+            return False
+        try:
+            family_launch(side.family_ext(), args[0], a, w, out, M, N, K, args[1], args[2])
+        except RuntimeError as exc:
+            if FAMILY_REFUSAL not in str(exc):
+                raise
+            return False  # this tile does not take the shape (CUTLASS can_implement): a capacity answer
+        return True
     cfg, splits, swizzle, raster = args
     ext = side.arch_ext()
     if splits and ext.config_cannot(cfg, a.shape[1], S, splits):
@@ -113,8 +144,41 @@ def run(side, plan: str, a, w, out, S: int) -> bool:
     return True
 
 
-def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None) -> list[str]:
-    """Every plan worth timing on this shape (the tuner's and the plan battery's list)."""
+def family_launch(fam, cid: int, a, w, out, M: int, N: int, K: int, swizzle: int = 1, raster: int = 0) -> None:
+    """One launch of the vendored family kernel as ``mm_sm90`` issues its S = 1 chain: batch count 1, the whole K
+    one segment (``seg_k_tiles`` 0), no leaf rounding, the device's SM count, output row pitch N."""
+    fam.run(cid, a, w, out, M, N, K, 1, N, K, K, M * N, 0, False, 0, swizzle, raster)
+
+
+def family_candidates(M: int, N: int, K: int, S: int, f32: bool, fam) -> list[str]:
+    """Family configurations that take this shape: the output type's, single-chain tiles for a bf16 root (the
+    family's plain mm set) and every fold depth for an FP32 node (the family has swapped FP32 tiles only with a
+    fold; at one segment the fold is the chain). Swapped tiles (tokens on the wgmma N side) at decode M only."""
+    if fam is None or not family_ok(N, K, S, f32):
+        return []
+    out = []
+    for cid in range(fam.num_configs()):
+        info = fam.config_info(cid)
+        if bool(info["out_fp32"]) != f32 or (not f32 and info["levels"]):
+            continue
+        if info["swap"] and M > 256:
+            continue
+        out.append(f"m{cid}")
+    return out
+
+
+def family_knobs(plan: str, fam) -> list[str]:
+    """Scheduler-knob variants of a family plan (persistent schedules only; the one-tile-per-CTA schedule has
+    no tile order to choose)."""
+    kind, cid, *_ = parse(plan)
+    if kind != "family" or fam.config_info(cid)["schedule"] == "ws":
+        return []
+    return [f"m{cid}:{sw}:{ra}" for sw, ra in KNOBS]
+
+
+def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None, fam=None) -> list[str]:
+    """Every plan worth timing on this shape (the tuner's and the plan battery's list). ``fam``: the vendored
+    family extension (``Side.family_ext()``), whose configurations are listed last."""
     out = ["auto"]
     if owned_ok(K, S):
         out += [f"p{i}" for i in OWNED]
@@ -130,7 +194,7 @@ def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None) -> list[str]
                         break
                 splits *= 2
     if M >= 2048:  # persistent-scheduler knobs (L2 reuse order) on the tall tiles
-        knobs = ((2, 0), (4, 0), (1, 1), (1, 2))
+        knobs = KNOBS
         if owned_ok(K, S):
             out += [f"p{i}:{sw}:{ra}" for i in (20, 21) for sw, ra in knobs]
         if ext is not None:
@@ -138,7 +202,8 @@ def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None) -> list[str]
                 base = next((c for c in out if c.startswith(f"v{cfg}:")), None)
                 if base is not None:
                     out += [f"{base}:{sw}:{ra}" for sw, ra in knobs]
-    return out
+    return out + family_candidates(M, N, K, S, f32, fam)
 
 
-__all__ = ["OWNED", "TABLE", "candidates", "default", "key", "owned_ok", "parse", "pick", "run", "table"]
+__all__ = ["FAMILY_K_TILE", "KNOBS", "OWNED", "TABLE", "candidates", "default", "family_candidates", "family_knobs",
+           "family_launch", "family_ok", "key", "owned_ok", "parse", "pick", "run", "table"]

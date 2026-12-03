@@ -65,10 +65,14 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
     ``row_parallel_node`` and the cross-rank tree at every TP degree (per-rank FP32 nodes combined in rank order,
     rounded once) -- so the B200 one-device hash also certifies the TP decomposition this class publishes.
     """
+    from isoexec.ops.mm.hetero_gemm import plans
+
     recs = corpus.oracle()
     ops = corpus.Operands()
     t = _Tally("B200 oracle (gemm)")
-    n = entry_mm = entry_row = entry_dmax = tp_checks = 0
+    n = entry_mm = entry_row = entry_dmax = tp_checks = fam_records = 0
+    fam = side.family_ext() if side.arch == "sm90" else None
+    fam_kinds, fam_tried = set(), set()
     for cid in corpus.oracle_order():
         r = recs[cid]
         if select is not None and not select(cid, r):
@@ -94,6 +98,24 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
         if S == recipe.COLUMN_SEGMENTS:
             entry_mm += 1
             t.eq(side.mm(a, w.t()), r["out_ref_bf16"], f"{cid}:entry_mm")
+            # The vendored SM90 family kernel as a launch plan (plans.py ``m<cfg>``): the B200 hash through two
+            # of its configurations per record and output type, rotating so every configuration meets records.
+            for f32, want in ((False, r["out_ref_bf16"]), (True, r["out_ref_fp32"])):
+                cands = plans.family_candidates(M, N, K, S, f32, fam)
+                ran = 0
+                for j in range(len(cands)):
+                    plan = cands[(entry_mm + j * (len(cands) // 2 or 1)) % len(cands)]
+                    got = torch.zeros((M, N), dtype=torch.float32 if f32 else torch.bfloat16, device=a.device)
+                    if plan in fam_tried or not plans.run(side, plan, a, w, got, S):
+                        continue  # a tile that does not take this shape; the next one
+                    fam_tried.add(plan)
+                    t.eq(got, want, f"{cid}:family_plan[{plan},{'f32' if f32 else 'bf16'}]")
+                    fam_kinds.add(plan)
+                    ran += 1
+                    if ran == 2:
+                        break
+                fam_tried.clear()
+                fam_records += bool(ran) and not f32
         if S == recipe.ROW_LEAVES and K % (recipe.K_STEP * S) == 0:
             entry_row += 1
             root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
@@ -119,7 +141,8 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
         if progress is not None and n % 50 == 0:
             progress(f"  gemm oracle: {n} records, {t.checks} checks, {len(t.bad)} failed")
     return t.done(records=n, records_in_bundle=len(recs), entry_mm_records=entry_mm, entry_row_records=entry_row,
-                  entry_row_other_dmax_records=entry_dmax, tp_emulations=tp_checks)
+                  entry_row_other_dmax_records=entry_dmax, tp_emulations=tp_checks,
+                  family_plan_records=fam_records, family_plan_configs=len(fam_kinds))
 
 
 # ----------------------------------------------------------------------------- invariance on one device
@@ -234,6 +257,7 @@ def launch_plans(side: Side) -> dict:
     if side.arch != "sm90":
         return t.done(plans=0)
     ext = side.arch_ext()
+    fam = side.family_ext()
     for N, K, S in PLAN_SHAPES:
         w = _rand((N, K), 4000 + N + K, K ** -0.5)
         for M in PLAN_MS:
@@ -245,7 +269,10 @@ def launch_plans(side: Side) -> dict:
                 t.eq(side.gemm(a, w, dt, segments=S), ref, f"{tag}:pick={plans.pick(M, N, K, S, f32)}")
                 if N % (4 if f32 else 8):
                     continue  # an unaligned N is served by Side.gemm's padded path (pick is None), checked above
-                for plan in plans.candidates(M, N, K, S, f32, ext)[1:]:
+                cands = plans.candidates(M, N, K, S, f32, ext, fam)[1:]
+                if M == max(PLAN_MS):
+                    cands += [k for p in plans.family_candidates(M, N, K, S, f32, fam) for k in plans.family_knobs(p, fam)]
+                for plan in cands:
                     out = torch.zeros((M, N), dtype=dt, device=a.device)
                     if plans.run(side, plan, a, w, out, S):
                         ran.add(plan.split(":")[0])
@@ -266,6 +293,54 @@ def launch_plans(side: Side) -> dict:
             tuned += 1
             t.eq(side.gemm(a, w, dt, segments=S), want, f"tuned[{key}]M{M}:{plans.pick(M, N, K, S, f32)}")
     return t.done(plans=len(ran), plan_kinds=sorted(ran), tuned_points=tuned)
+
+
+#: 27B column (unsharded-K) weights [N, K = 5120] and the Ms / operand scales of the family comparison.
+FAMILY_N = (14336, 16480, 34816, 17408, 7168, 5120)
+FAMILY_K = 5120
+FAMILY_MS = (1, 8, 64, 256, 2048)
+FAMILY_SCALES = (1.0, 37.0)
+
+
+def family(side: Side) -> dict:
+    """S = 1 on the 27B column shapes: what the class serves (``Side.mm``) == upstream's own kernel == the VENDORED
+    SM90 family kernel (``plans.py`` ``m<cfg>``; every configuration up to M = 256, the table's and three others
+    above) == the LIVE plain SM90 family (``ops/mm/mm_sm90``) of this tree. The last equality is a statement about
+    the live family, not something the class depends on: the class launches the vendored copy."""
+    from isoexec.ops.mm.hetero_gemm import plans
+    from isoexec.ops.mm.mm_sm90 import ops as live
+
+    t = _Tally("vendored SM90 family plan (gemm, S = 1)")
+    if side.arch != "sm90":
+        return t.done(outputs=0)
+    fam = side.family_ext()
+    g = torch.Generator(device="cuda").manual_seed(7)
+    outputs, configs, live_equal = 0, set(), 0
+    for N in FAMILY_N:
+        K = FAMILY_K
+        w = (torch.randn((N, K), generator=g, device="cuda") * K ** -0.5).to(torch.bfloat16)
+        wt = w.t()
+        for M in FAMILY_MS:
+            for scale in FAMILY_SCALES:
+                a = (torch.randn((M, K), generator=g, device="cuda") * scale).to(torch.bfloat16)
+                tag = f"family[M={M},N={N},x{scale}]"
+                want = side.gemm(a, w, torch.bfloat16, segments=1, path="arch")
+                outputs += 1
+                t.eq(side.mm(a, wt), want, f"{tag}:entry_mm={plans.pick(M, N, K, 1, False)}")
+                live_equal += t.eq(live.mm_sm90(a, wt), want, f"{tag}:live_mm_sm90")
+                cands = plans.family_candidates(M, N, K, 1, False, fam)
+                picked = plans.pick(M, N, K, 1, False)
+                if M > 256:
+                    cands = cands[:: max(1, len(cands) // 3)] + ([picked] if picked and picked.startswith("m") else [])
+                for plan in dict.fromkeys(cands):
+                    out = torch.zeros((M, N), dtype=torch.bfloat16, device=a.device)
+                    if plans.run(side, plan, a, w, out, 1):
+                        configs.add(plan.split(":")[0])
+                        t.eq(out, want, f"{tag}:{plan}")
+                del a
+        del w, wt
+        torch.cuda.empty_cache()
+    return t.done(outputs=outputs, live_family_equal=live_equal, family_configs=len(configs))
 
 
 # ----------------------------------------------------------------------------- IsoExec scenarios (27B shapes)
@@ -313,4 +388,4 @@ def scenarios(side: Side, *, only=None, d_maxes=(recipe.DEFAULT_D_MAX,)) -> dict
     return t.done(records=len(got), twin_bundle_hashes_compared=compared, twin_bundle_present=bundle is not None)
 
 
-__all__ = ["Failures", "invariance", "launch_plans", "oracle", "scenarios"]
+__all__ = ["Failures", "family", "invariance", "launch_plans", "oracle", "scenarios"]

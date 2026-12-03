@@ -1,0 +1,128 @@
+{
+ "_README": [
+  "The plain SM90 family's GEMM kernel sources (ops/mm/mm_sm90/csrc), copied byte for byte at one commit. They are a Hopper-side LAUNCH PLAN of the heterogeneous op class (plans.py kind `m<config>`), used for S = 1 only: one ascending FP32 K16 chain per output element and one rounding, which is the class recipe's program at S = 1.",
+  "Vendored, not imported: the class's Hopper bits must not move when the sm90 family changes. The copy is compiled into its own extension (binding.Side.family_ext) with the family's flags; ops/mm/mm_sm90 is never loaded by the class.",
+  "Outside kernels/ on purpose: kernels/ is the recipe both devices run and its bytes are in the recipe digest; a Hopper-only launch plan is ownership and is not. Bit equality is not taken on trust: mm_sm90_100/tests/test_plans_gpu.py runs every plan of this kind against the literal reference, and the B200 oracle runs through them.",
+  "Do not edit. To move to another family commit: re-copy with `git show <commit>:<origin>/<file>`, update this manifest, re-run the plan battery and the B200 oracle, re-tune."
+ ],
+ "origin": {
+  "tree": "isoexec",
+  "branch": "sm90-35b",
+  "commit": "55304e20df387f079c27ed2d0a1afa0cca070ed3",
+  "path": "isoexec/ops/mm/mm_sm90/csrc",
+  "captured": "2026-12-02"
+ },
+ "isoexec_edits": [],
+ "build": {
+  "extension": "binding.Side.family_ext",
+  "sources": [
+   "mm_sm90_bind.cu",
+   "mm_sm90_tu0.cu",
+   "mm_sm90_tu1.cu",
+   "mm_sm90_tu2.cu",
+   "mm_sm90_tu3.cu",
+   "mm_sm90_tu4.cu",
+   "mm_sm90_tu5.cu",
+   "mm_sm90_tu6.cu",
+   "mm_sm90_tu7.cu",
+   "mm_sm90_tu8.cu",
+   "mm_sm90_tu9.cu",
+   "mm_sm90_tu10.cu",
+   "mm_sm90_tu11.cu",
+   "mm_sm90_tu12.cu"
+  ],
+  "cuda_flags_beyond_the_class_profile": [
+   "-DNDEBUG",
+   "-Xptxas=-warn-spills",
+   "-DCUTLASS_ENABLE_GDC_FOR_SM90"
+  ],
+  "note": "the class profile (ops/_hetero_build.cuda_flags) already carries --ftz=false --fmad=false -lineinfo, as the family's does"
+ },
+ "files": [
+  {
+   "file": "mm_sm90_bind.cu",
+   "sha256": "294458096b3c8413041f04e1a548e51ac34f3be9b83c417fadd0f493ef0477ea",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_bind.cu"
+  },
+  {
+   "file": "mm_sm90_config.cuh",
+   "sha256": "0aed55e008a2c4d549fe0dbe1654308ccc63d7efb2da51f0ab7b3eee42500916",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_config.cuh"
+  },
+  {
+   "file": "mm_sm90_mainloop.cuh",
+   "sha256": "d19fc4ae6a0604bc4a297d249916b4200e973074b7e0eb653c13a6642a98461f",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_mainloop.cuh"
+  },
+  {
+   "file": "mm_sm90_table.cuh",
+   "sha256": "9a5e78c0f8760e28ae4ffc6d2360b81eb7e3d6b21c6694334bdc8a666db1f17a",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_table.cuh"
+  },
+  {
+   "file": "mm_sm90_tu0.cu",
+   "sha256": "e927f920db8a0afb546460bdd621b74fb9feadb29855f591c8f87cb65b17f854",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu0.cu"
+  },
+  {
+   "file": "mm_sm90_tu1.cu",
+   "sha256": "fd6750d83d6306c3fb64b7853079889173064709ac31ec66fa46bc012d42ee14",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu1.cu"
+  },
+  {
+   "file": "mm_sm90_tu10.cu",
+   "sha256": "68b49f0107a6f18d30779d09d7f17a685494232728b3c0cb5a0e633a0f1c83cb",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu10.cu"
+  },
+  {
+   "file": "mm_sm90_tu11.cu",
+   "sha256": "4a9a2c83c153c5273cd140df0c58780b747d721945004f33d6d038c1e60234fb",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu11.cu"
+  },
+  {
+   "file": "mm_sm90_tu12.cu",
+   "sha256": "b46ca97121d1d7e34e7e581d8d161a72dba257e51e075b5275e8ebad3211e5a5",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu12.cu"
+  },
+  {
+   "file": "mm_sm90_tu2.cu",
+   "sha256": "92789f0e47b9f0f6343854bf12a746fbbaca1114d4cbcdea63ab9e2d7bc6e640",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu2.cu"
+  },
+  {
+   "file": "mm_sm90_tu3.cu",
+   "sha256": "d346d451b94df7d158a19c569bf09ec08c701fb2874403fe4ec2549a43590798",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu3.cu"
+  },
+  {
+   "file": "mm_sm90_tu4.cu",
+   "sha256": "75b8425c50ab588a881ff0d9771ec7482e803bab7f58b3751e382c13227996dc",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu4.cu"
+  },
+  {
+   "file": "mm_sm90_tu5.cu",
+   "sha256": "f428956a46ddb77946f561bdbc9e5478efdd35cab7e04c0394118c319e48a483",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu5.cu"
+  },
+  {
+   "file": "mm_sm90_tu6.cu",
+   "sha256": "8942facd2f8a829ba1f2c359d9091f4f5536c699c6838ac00226c94fbbcb179b",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu6.cu"
+  },
+  {
+   "file": "mm_sm90_tu7.cu",
+   "sha256": "cc95212d2b4432c40c45bc954534b434e3982539b5e702169dac9812f88cfbc7",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu7.cu"
+  },
+  {
+   "file": "mm_sm90_tu8.cu",
+   "sha256": "d05ec3b94e09e8bc4362356c082b0ccb464478d7819aa8ec3fc792f84ce0508d",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu8.cu"
+  },
+  {
+   "file": "mm_sm90_tu9.cu",
+   "sha256": "2d22aad191a05a91252a82ee5b462967515f8a867dd8f8936733ed818438ccad",
+   "origin": "isoexec/ops/mm/mm_sm90/csrc/mm_sm90_tu9.cu"
+  }
+ ]
+}

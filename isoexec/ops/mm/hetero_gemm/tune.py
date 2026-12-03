@@ -2,6 +2,9 @@
 
     python -m isoexec.ops.mm.hetero_gemm.tune --only row --out /path/part_row.json
     python -m isoexec.ops.mm.hetero_gemm.tune --merge part_col.json part_row.json   # -> tuned_sm90.json
+    python -m isoexec.ops.mm.hetero_gemm.tune --challenge --segments 1 --out part.json
+                                  # S = 1 cells only: the table's current plan against the vendored family kernel
+    python -m isoexec.ops.mm.hetero_gemm.tune --merge tuned_sm90.json part.json     # rows merge per (key, M)
 
 Ownership only (``plans.py``). Every candidate's output is compared bit for bit with upstream's own path on the
 cell's operands before it is timed; a candidate that differs is reported and never written.
@@ -78,11 +81,22 @@ def cells(only: str, d_maxes=D_MAXES):
     return out
 
 
-def tune(only: str, margin: float, m_grid=M_GRID) -> dict:
+def tune(only: str, margin: float, m_grid=M_GRID, *, labels=(), segments=None, challenge=False,
+         checkpoint=None) -> dict:
+    """``challenge``: time only the table's current plan, upstream's heuristic and the vendored family kernel's
+    configurations (S = 1 cells), and replace the current plan where a family plan wins by ``margin``."""
     side = binding.side("sm90")
     ext = side.arch_ext()
+    fam = side.family_ext()
     result, bad = {}, []
+
+    def done():
+        return {"schema": plans.SCHEMA, "device": torch.cuda.get_device_name(), "margin": margin, "plans": result,
+                "bit_mismatches": bad}
+
     for label, N, K, S, f32 in cells(only):
+        if (labels and not any(sub in label for sub in labels)) or (segments is not None and S != segments):
+            continue
         w = _rand((N, K), N + K, K ** -0.5)
         rows = []
         for M in m_grid:
@@ -101,23 +115,37 @@ def tune(only: str, margin: float, m_grid=M_GRID) -> dict:
                     return True
                 return plans.run(side, plan, a, w, out, S)
 
-            for plan in plans.candidates(M, N, K, S, f32, ext):
+            current = plans.pick(M, N, K, S, f32) or "auto"
+            if challenge:
+                todo = list(dict.fromkeys(["auto", current, *plans.family_candidates(M, N, K, S, f32, fam)]))
+            else:
+                todo = plans.candidates(M, N, K, S, f32, ext, fam)
+
+            def measure(plan):
                 try:
                     out.zero_()
                     if not call(plan):
-                        continue
+                        return
                     torch.cuda.synchronize()
                     diff = int((_bits(out) != _bits(ref)).sum())
                     if diff:
                         bad.append((label, M, plan, diff))
                         print(f"BITS DIFFER {label} M={M} {plan}: {diff} elements", flush=True)
-                        continue
+                        return
                     times[plan] = _bench(lambda: call(plan))
                 except Exception as exc:  # noqa: BLE001 - a capacity refusal of one candidate
                     print(f"   {label} M={M} {plan}: {str(exc)[:100]}", flush=True)
+
+            for plan in todo:
+                measure(plan)
+            if M >= 512:  # tile-order knobs on the two fastest persistent family tiles
+                fastest = sorted((p for p in times if p.startswith("m")), key=times.get)[:2]
+                for plan in [k for p in fastest for k in plans.family_knobs(p, fam)]:
+                    measure(plan)
             best = min(times, key=times.get)
-            if times[best] > times["auto"] * (1.0 - margin):
-                best = "auto"
+            keep = current if challenge and current in times else "auto"
+            if times[best] > times[keep] * (1.0 - margin):
+                best = keep
             rows.append([M, best, round(times[best], 1), round(times["auto"], 1)])
             top = sorted(times.items(), key=lambda kv: kv[1])[:4]
             print(f"{label:18s} N={N:6d} K={K:5d} S={S} {'f32' if f32 else 'bf16'} M={M:5d}: {best:8s} "
@@ -126,8 +154,10 @@ def tune(only: str, margin: float, m_grid=M_GRID) -> dict:
         result[plans.key(N, K, S, f32)] = rows
         del w
         torch.cuda.empty_cache()
-    return {"schema": plans.SCHEMA, "device": torch.cuda.get_device_name(), "margin": margin, "plans": result,
-            "bit_mismatches": bad}
+        if checkpoint:  # a job cut short keeps its finished cells
+            with open(checkpoint, "w") as f:
+                json.dump(done(), f, indent=1)
+    return done()
 
 
 def main() -> int:
@@ -136,15 +166,21 @@ def main() -> int:
     ap.add_argument("--margin", type=float, default=0.02, help="keep upstream's pick unless a plan wins by this")
     ap.add_argument("--out", default=None)
     ap.add_argument("--merge", nargs="*", default=None)
+    ap.add_argument("--label", nargs="*", default=(), help="only cells whose label contains one of these")
+    ap.add_argument("--segments", type=int, default=None, help="only cells of this S")
+    ap.add_argument("--challenge", action="store_true", help="current plan vs the vendored family kernel only")
     args = ap.parse_args()
     if args.merge is not None:
         merged = {"schema": plans.SCHEMA, "plans": {}}
         for f in args.merge:
             part = json.load(open(f))
-            if part["bit_mismatches"]:
+            if part.get("bit_mismatches"):
                 raise SystemExit(f"{f}: bit mismatches {part['bit_mismatches']}")
             merged["device"] = part["device"]
-            merged["plans"].update(part["plans"])
+            for k, rows in part["plans"].items():  # a later file's rows replace the same (key, M)
+                by_m = {r[0]: r for r in merged["plans"].get(k, [])}
+                by_m.update({r[0]: r for r in rows})
+                merged["plans"][k] = [by_m[m] for m in sorted(by_m)]
         merged["plans"] = dict(sorted(merged["plans"].items()))
         rows = ",\n".join(f'  {json.dumps(k)}: {json.dumps(v)}' for k, v in merged["plans"].items())
         text = (f'{{\n "schema": {json.dumps(merged["schema"])},\n "device": {json.dumps(merged["device"])},\n'
@@ -152,8 +188,10 @@ def main() -> int:
         json.loads(text)
         open(args.out or plans.TABLE, "w").write(text)
         return 0
-    data = tune(args.only, args.margin)
-    with open(args.out or f"hetero_gemm_plans_{args.only}.json", "w") as f:
+    out = args.out or f"hetero_gemm_plans_{args.only}.json"
+    data = tune(args.only, args.margin, labels=tuple(args.label), segments=args.segments, challenge=args.challenge,
+                checkpoint=out)
+    with open(out, "w") as f:
         json.dump(data, f, indent=1)
     return 1 if data["bit_mismatches"] else 0
 

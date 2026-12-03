@@ -35,6 +35,34 @@ def test_every_launch_plan_writes_the_reference_bits():
     out = battery.launch_plans(binding.side("sm90"))
     print(f"\n[mm_sm90_100] LAUNCH PLANS: {out}")
     assert {"p20", "p21", "p22", "p23", "dec"} <= set(out["plan_kinds"]) and out["checks"] > 1000
+    # the vendored SM90 family kernel's configurations (bf16 single-chain and FP32-node tiles) ran too
+    assert sum(k.startswith("m") for k in out["plan_kinds"]) >= 20
+
+
+def test_the_family_kernel_is_built_from_the_vendored_copy():
+    """``m<cfg>`` plans launch the copy under ``hetero_gemm/csrc/mm_sm90`` -- its own extension, keyed by the
+    manifest -- never the live ``ops/mm/mm_sm90`` module."""
+    from isoexec.ops.mm.hetero_gemm import binding
+    from isoexec.ops.mm.mm_sm90 import _extension as live
+
+    assert binding.verify_family() == []
+    side = binding.side("sm90")
+    path = side.build_family()
+    assert f"gemm_family_{binding.family_digest()}" in path and "-owned-" in path and "sm90" in path
+    fam = side.family_ext()
+    assert fam.__file__ != live.extension().__file__
+    names = [fam.config_info(i)["name"] for i in range(fam.num_configs())]
+    assert len(names) == len(set(names)) == 50 and "co_128x256_c2" in names and "co_128x256_f32" in names
+    print(f"\n[mm_sm90_100] vendored SM90 family kernel ({len(names)} configurations) from {path}")
+
+
+def test_family_plans_equal_the_class_and_the_live_family_on_the_column_shapes():
+    """S = 1 on the 27B column shapes: class entry == upstream kernel == vendored family kernel == live mm_sm90."""
+    from isoexec.ops.mm.hetero_gemm import battery, binding
+
+    out = battery.family(binding.side("sm90"))
+    print(f"\n[mm_sm90_100] FAMILY PLAN: {out}")
+    assert out["outputs"] == out["live_family_equal"] == 60 and out["family_configs"] >= 20 and out["checks"] > 600
 
 
 def test_the_tuned_table_names_only_runnable_plans():
@@ -54,3 +82,8 @@ def test_the_tuned_table_names_only_runnable_plans():
                 assert args[0] in plans.OWNED and plans.owned_ok(int(K), int(S)), (key, plan)
             elif what == "vendored" and args[1]:
                 assert ext.config_cannot(args[0], int(K), int(S), args[1]) == "", (key, plan)
+            elif what == "family":
+                fam = binding.side("sm90").family_ext()
+                assert plans.family_ok(int(N), int(K), int(S), kind == "f32"), (key, plan)
+                assert 0 <= args[0] < fam.num_configs(), (key, plan)
+                assert bool(fam.config_info(args[0])["out_fp32"]) == (kind == "f32"), (key, plan)
