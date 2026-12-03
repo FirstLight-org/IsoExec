@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # One arm of the DeepSeek V4.1 Flash low-bit GRPO comparison on GSM8K: native SkyRL (Megatron through megatron-bridge,
 # vLLM's own V4.1 model) or IsoExec, both on the release-format checkpoint (FP8 32x32 / FP4 1x32, native vLLM 0.33's
-# precision), colocated, on one node's GPUs. Run the two arms one after the other on the same GPUs.
+# precision), colocated, on one node's GPUs or on a Ray cluster (NODES > 1, run on the head). Run the two arms one after
+# the other on the same GPUs.
 #   run_v41_lowbit.sh native|isoexec [--validate-only] [--wandb]
 # Environment: CKPT (release-format checkpoint), DATA_DIR (GSM8K train/validation Parquet), RUN_ROOT (new output
 # directory per comparison), ADAM_ROOT (disk for the optimizer state: 12 bytes per trained parameter), RUNTIME (the
-# IsoExec runtime with its venv), SKYRL_SRC (the IsoExec-enabled SkyRL checkout), CUDA_VISIBLE_DEVICES (the run's
-# GPUs), FROZEN_ROOT (optional: disk for frozen-parameter offload, default ADAM_ROOT). IsoExec only: ISOEXEC_PREBUILT_DIR (the swept prebuilt kernel store), ISOEXEC_DG_JIT_SEAL (rehearsal only).
-# Workload (defaults are the four-GPU rehearsal): PROMPTS, SAMPLES, RESPONSE, STEPS, TRAINER_TP, TRAINER_EP,
+# IsoExec runtime with its venv), SKYRL_SRC (the IsoExec-enabled SkyRL checkout), CUDA_VISIBLE_DEVICES (one node: the
+# run's GPUs), FROZEN_ROOT (optional: disk for frozen-parameter offload, default ADAM_ROOT). On a cluster every path is
+# the same on every node; ADAM_ROOT and FROZEN_ROOT are node-local. IsoExec only: ISOEXEC_PREBUILT_DIR (the swept
+# prebuilt kernel store), ISOEXEC_DG_JIT_SEAL (rehearsal only).
+# Layout: NODES (default 1), GPUS_PER_NODE (default 8, or the visible GPUs on one node), one engine per node at TP =
+# GPUS_PER_NODE with expert parallelism, trainer TP1 and EP over every GPU. Both arms run this layout: native SkyRL's
+# V4.1 attention admits TP1 only. TRAINER_TP > 1 runs IsoExec alone (the sealed rehearsal).
+# Workload (defaults are the four-GPU rehearsal): PROMPTS, SAMPLES, RESPONSE, STEPS, TRAINER_TP, TRAINER_EP, ENGINES,
 # ENGINE_TP, KV_BYTES, MAX_BATCHED_TOKENS.
 set -euo pipefail
 mode=${1:?expected native or isoexec}
@@ -25,12 +31,20 @@ done
 root=$(cd "$(dirname "$0")/../.." && pwd)
 : "${CKPT:?release-format checkpoint}" "${DATA_DIR:?GSM8K parquet directory}" "${RUN_ROOT:?new output directory}"
 : "${ADAM_ROOT:?disk for the optimizer state}" "${RUNTIME:?IsoExec runtime}" "${SKYRL_SRC:?IsoExec-enabled SkyRL}"
-: "${CUDA_VISIBLE_DEVICES:?GPUs of this run}"
-gpus=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | grep -c .)
+nodes=${NODES:-1}
+if ((nodes == 1)); then
+  : "${CUDA_VISIBLE_DEVICES:?GPUs of this run}"
+  per_node=${GPUS_PER_NODE:-$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | grep -c .)}
+  export RAY_ADDRESS=${RAY_ADDRESS:-local}
+else
+  per_node=${GPUS_PER_NODE:-8}
+  export RAY_ADDRESS=${RAY_ADDRESS:-auto}
+fi
 prompts=${PROMPTS:-16} samples=${SAMPLES:-4} response=${RESPONSE:-256} steps=${STEPS:-5}
-# Native SkyRL's V4.1 attention runs at TP1 only (its Megatron attention asserts it); IsoExec trains at TP4.
-if [[ $mode == native ]]; then ttp=${TRAINER_TP:-1}; else ttp=${TRAINER_TP:-4}; fi
-tep=${TRAINER_EP:-$gpus} etp=${ENGINE_TP:-$gpus}
+ttp=${TRAINER_TP:-1} tep=${TRAINER_EP:-$((nodes * per_node))} engines=${ENGINES:-$nodes} etp=${ENGINE_TP:-$per_node}
+if [[ $mode == native ]] && ((ttp != 1)); then
+  echo "native SkyRL's DeepSeek-V4.1 attention runs at TP1 only (TRAINER_TP=$ttp)" >&2; exit 2
+fi
 kv=${KV_BYTES:-8589934592} batched=${MAX_BATCHED_TOKENS:-4096}
 run="$RUN_ROOT/$mode"
 py="$RUNTIME/venv/bin/python"
@@ -50,7 +64,7 @@ if ((wandb)); then
             "trainer.run_name=$WANDB_RUN_GROUP-$mode")
 fi
 export PYTHONPATH="$root:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym${PYTHONPATH:+:$PYTHONPATH}"
-export SKYRL_PYTHONPATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 RAY_ADDRESS=${RAY_ADDRESS:-local} RAY_DEDUP_LOGS=0
+export SKYRL_PYTHONPATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 RAY_DEDUP_LOGS=0
 export RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=${RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES:-2147483648}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8} MKL_NUM_THREADS=${MKL_NUM_THREADS:-8} OPENBLAS_NUM_THREADS=1
 export NVTE_TENSOR_HANDLE_POOL_SIZE_MB=512 VLLM_ALLOW_INSECURE_SERIALIZATION=1 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
@@ -63,12 +77,10 @@ export SKYRL_VLLM_STEPS_DIR="$run/vllm-steps"
 export SKYRL_FROZEN_OFFLOAD_DIR="${FROZEN_ROOT:-$ADAM_ROOT}/$(basename "$RUN_ROOT")/$mode/frozen"
 adam="$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode/optimizer"
 extra=()
-arm_overrides=()
 if [[ $mode == native ]]; then
-  # Stock vLLM's runner and compile defaults; Megatron's MoE layer needs sequence parallelism under attention TP.
+  # Stock vLLM's runner and compile defaults.
   unset VLLM_USE_V2_MODEL_RUNNER VLLM_USE_BREAKABLE_CUDAGRAPH VLLM_USE_AOT_COMPILE
   extra+=(--native)
-  if ((ttp > 1)); then arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel=true); fi
 fi
 if ((${#validate[@]})); then mkdir -p "$RUN_ROOT"; config="$RUN_ROOT/validated-config-$mode.json"
 else mkdir -p "$RUN_ROOT"; mkdir "$run"; mkdir -p "$adam" "$SKYRL_FROZEN_OFFLOAD_DIR"; config="$run/resolved-config.json"; fi
@@ -79,14 +91,14 @@ fi
 cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DATA_DIR" "${extra[@]}" "${validate[@]}"
   --record-config "$config"
   trainer.seed=42 "trainer.max_training_steps=$steps" trainer.eval_interval=-1 trainer.ckpt_interval=-1
-  trainer.placement.policy_num_nodes=1 "trainer.placement.policy_num_gpus_per_node=$gpus"
+  "trainer.placement.policy_num_nodes=$nodes" "trainer.placement.policy_num_gpus_per_node=$per_node"
   "trainer.policy.megatron_config.tensor_model_parallel_size=$ttp"
   "trainer.policy.megatron_config.expert_model_parallel_size=$tep"
   "trainer.train_batch_size=$prompts" "trainer.policy_mini_batch_size=$prompts"
   trainer.micro_train_batch_size_per_gpu=1 trainer.micro_forward_batch_size_per_gpu=4
   trainer.max_prompt_length=512 trainer.algorithm.use_entropy_loss=true
   "generator.n_samples_per_prompt=$samples" "generator.sampling_params.max_generate_length=$response"
-  generator.inference_engine.num_engines=1 "generator.inference_engine.tensor_parallel_size=$etp"
+  "generator.inference_engine.num_engines=$engines" "generator.inference_engine.tensor_parallel_size=$etp"
   generator.inference_engine.pipeline_parallel_size=1 generator.inference_engine.expert_parallel_size=1
   generator.inference_engine.gpu_memory_utilization=0.8 "generator.inference_engine.max_num_batched_tokens=$batched"
   generator.inference_engine.enable_prefix_caching=true
@@ -103,7 +115,7 @@ cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DA
   trainer.policy.megatron_config.optimizer_offload_to_disk.staging_buffer_mb=64
   trainer.logger=console trainer.project_name=v41-lowbit-e2e "trainer.run_name=$mode"
   "trainer.ckpt_path=$run/checkpoints" "trainer.log_path=$run/logs" "trainer.export_path=$run/exports"
-  "${arm_overrides[@]}" "${tracking[@]}" ${EXTRA_OVERRIDES:-})
+  "${tracking[@]}" ${EXTRA_OVERRIDES:-})
 if ((${#validate[@]})); then exec "${cmd[@]}"; fi
 set +e
 "${cmd[@]}" 2>&1 | tee "$run/skyrl.log"
@@ -118,4 +130,7 @@ if [[ -f $run/prebuilt-before.tsv ]]; then
 fi
 # SkyRL leaves the disk-offloaded optimizer state (12 bytes per trained parameter) behind; the next arm needs the space.
 rm -rf "$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode" "${FROZEN_ROOT:-$ADAM_ROOT}/$(basename "$RUN_ROOT")/$mode"
+if ((nodes > 1)); then
+  echo "remove $ADAM_ROOT/$(basename "$RUN_ROOT")/$mode and ${FROZEN_ROOT:-$ADAM_ROOT}/$(basename "$RUN_ROOT")/$mode on every other node before the next arm" >&2
+fi
 exit "$rc"
