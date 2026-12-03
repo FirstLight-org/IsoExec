@@ -110,6 +110,8 @@ class Workspace:
     peers; its call counter then orders their calls, which every rank issues in the same order on one stream)."""
 
     _POOLS: dict = {}
+    #: MegaMoE MMA type of this workspace's symmetric buffer (``mega_lowbit.Workspace``: ``"fp8xfp4"``)
+    mma_type = MMA_TYPE
 
     def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate):
         dg = _dg()
@@ -131,7 +133,7 @@ class Workspace:
         self.E, self.top_k, self.hidden, self.intermediate = num_experts, top_k, hidden, intermediate
         with torch.cuda.device(self.device):
             self.buffer = dg.SymmBuffer(group, num_experts, rows_per_rank, top_k, hidden, intermediate,
-                                        num_shared_experts=1, mma_type=MMA_TYPE)
+                                        num_shared_experts=1, mma_type=self.mma_type)
         self.cap = int(self.buffer.num_max_tokens_per_rank)
         self.compiled: set[int] = set()       # block_m geometries whose JIT kernel exists in this process
         self.warmed = False
@@ -179,7 +181,7 @@ class Workspace:
         hit = self._block.get(n)
         if hit is None:
             hit = self._block[n] = int(_dg().get_block_m_for_mega_moe(self.world, self.E, self.cap, n, self.top_k,
-                                                                      MMA_TYPE))
+                                                                      self.mma_type))
         return hit
 
     def geometries(self) -> list[int]:
