@@ -109,3 +109,19 @@ def test_batched_decode_has_every_projections_bits():
         assert torch.equal(gu[e, :I].view(torch.int16), LT.decode(w1, s1).view(torch.int16))
         assert torch.equal(gu[e, I:].view(torch.int16), LT.decode(w3, s3).view(torch.int16))
         assert torch.equal(dn[e].view(torch.int16), LT.decode(w2, s2).view(torch.int16))
+
+
+def test_decode_has_decodes_bits_for_every_code_and_scale_byte():
+    """Every E2M1 code byte times every UE8M0 scale byte (subnormal, overflowing and NaN scales included) through the
+    batched BF16 decode: the bits of ``decode``'s FP32 product rounded once."""
+    I, H = 256, 512
+    rows = lambda n, k: torch.arange(256, dtype=torch.uint8).repeat(n * (k // 2) // 256).view(n, k // 2)
+    scales = lambda n, k: torch.arange(n, dtype=torch.int64).remainder(256).to(torch.uint8)[:, None].expand(n, k // 32)
+    expert = lambda: ((rows(I, H), scales(I, H).contiguous()), (rows(I, H).flip(0), scales(I, H).flip(0).contiguous()),
+                      (rows(H, I), scales(H, I).contiguous()))
+    codes = [expert(), expert()]
+    gu, dn = LT.decoded_experts(codes)
+    for e, ((w1, s1), (w3, s3), (w2, s2)) in enumerate(codes):
+        assert torch.equal(gu[e, :I].view(torch.int16), LT.decode(w1, s1).view(torch.int16))
+        assert torch.equal(gu[e, I:].view(torch.int16), LT.decode(w3, s3).view(torch.int16))
+        assert torch.equal(dn[e].view(torch.int16), LT.decode(w2, s2).view(torch.int16))

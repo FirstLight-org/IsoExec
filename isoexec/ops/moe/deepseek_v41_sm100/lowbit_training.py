@@ -103,47 +103,52 @@ def decode(weight, scale):
     return decode_checkpoint_weight(weight, scale.view(torch.float8_e8m0fnu), storage).to(torch.bfloat16)
 
 
-DECODE_EXPERTS = 8          #: packed E2M1 experts decoded per batch (bounds the FP32 and index temporaries)
+DECODE_EXPERTS = 8          #: packed E2M1 experts decoded per batch (bounds the index and value temporaries)
 
 
 @functools.lru_cache(maxsize=None)
-def _e2m1_values(device):
-    """The 16 E2M1 code values in FP32 (``checkpoint_quant``'s table), resident once per device."""
+def _e2m1_pairs(device):
+    """Each code byte's two E2M1 values (low nibble = even k first) in BF16, ``[256, 2]``, from ``checkpoint_quant``'s
+    table, resident once per device."""
     from isoexec.core.checkpoint_quant import _FP4_MAGNITUDES
-    return torch.tensor((*_FP4_MAGNITUDES, *(-v for v in _FP4_MAGNITUDES)), dtype=torch.float32, device=device)
+    values = torch.tensor((*_FP4_MAGNITUDES, *(-v for v in _FP4_MAGNITUDES)), dtype=torch.float32)
+    byte = torch.arange(256)
+    return torch.stack((values[byte & 15], values[byte >> 4]), dim=-1).to(torch.bfloat16).to(device)
 
 
-def _decode_batch(pairs):
-    """``torch.stack([decode(w, s) for w, s in pairs])`` with the same values: packed E2M1 projections of one geometry
-    decoded as one batch (the same per-element products in FP32, one rounding to BF16), anything else one at a time."""
-    if pairs[0][0].dtype not in (torch.int8, torch.uint8) or len(pairs) == 1:
-        return torch.stack([decode(w, s) for w, s in pairs])
+def _decode_into(out, pairs):
+    """``out[i] = decode(*pairs[i])`` for a BF16 ``out [n, N, K]`` (a view of the stacked weights): packed E2M1
+    projections of one geometry as one batch, each code byte's two values from a BF16 table times the block's UE8M0
+    scale in BF16 and stored in place. An E2M1 value times a power of two is exact in FP32 and in BF16, so every
+    element has ``decode``'s bits. Anything else one projection at a time."""
+    if pairs[0][0].dtype not in (torch.int8, torch.uint8):
+        for o, (w, s) in zip(out, pairs):
+            o.copy_(decode(w, s))
+        return
+    n, N, K = out.shape
     w = torch.stack([w.view(torch.uint8) for w, _ in pairs])                                    # [n, N, K / 2]
-    s = torch.stack([s.view(torch.uint8) for _, s in pairs]).view(torch.float8_e8m0fnu).float()  # [n, N, K / 32]
-    k = torch.stack((w & 15, w >> 4), dim=-1).flatten(-2).long()                                # low nibble = even k
-    return (_e2m1_values(w.device)[k] * s.repeat_interleave(32, -1)).to(torch.bfloat16)
+    s = torch.stack([s.view(torch.uint8) for _, s in pairs]).view(torch.float8_e8m0fnu)          # [n, N, K / 32]
+    values = _e2m1_pairs(w.device)[w.int()].view(n, N, K // 32, 32)
+    torch.mul(values, s.float().to(torch.bfloat16).unsqueeze(-1), out=out.view(n, N, K // 32, 32))
 
 
 def decoded_experts(codes):
     """``(gate_up [G, 2I, H], down [G, H, I])`` bf16: ``W_deq`` of ``codes`` (``G`` experts in stacking order, each
     ``((w1, s1), (w3, s3), (w2, s2))``): the routed (packed E2M1) experts ``DECODE_EXPERTS`` at a time, the shared
-    (E4M3) one projection at a time; every value is ``decode``'s."""
+    (E4M3) one projection at a time, each stored straight into the stacked weights; every value is ``decode``'s."""
     G, spans, lo = len(codes), [], 0
     for g in range(1, G + 1):
         if g == G or g - lo == DECODE_EXPERTS or codes[g][0][0].dtype != codes[lo][0][0].dtype:
             spans.append((lo, g))
             lo = g
-    gu = dn = None
+    w1 = codes[0][0][0]
+    I, H = w1.shape[0], w1.shape[1] * (2 if w1.dtype in (torch.int8, torch.uint8) else 1)
+    gu = torch.empty((G, 2 * I, H), dtype=torch.bfloat16, device=w1.device)
+    dn = torch.empty((G, H, I), dtype=torch.bfloat16, device=w1.device)
     for lo, hi in spans:
-        a = _decode_batch([e[0] for e in codes[lo:hi]])
-        if gu is None:
-            I, H = a.shape[1:]
-            gu = a.new_empty((G, 2 * I, H))
-            dn = a.new_empty((G, H, I))
-        gu[lo:hi, :I].copy_(a)
-        del a
-        gu[lo:hi, I:].copy_(_decode_batch([e[1] for e in codes[lo:hi]]))
-        dn[lo:hi].copy_(_decode_batch([e[2] for e in codes[lo:hi]]))
+        _decode_into(gu[lo:hi, :I], [e[0] for e in codes[lo:hi]])
+        _decode_into(gu[lo:hi, I:], [e[1] for e in codes[lo:hi]])
+        _decode_into(dn[lo:hi], [e[2] for e in codes[lo:hi]])
     return gu, dn
 
 
