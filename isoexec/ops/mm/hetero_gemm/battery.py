@@ -252,6 +252,8 @@ def invariance(side: Side) -> dict:
 PLAN_SHAPES = ((640, 6144, 8), (640, 6144, 4), (640, 6144, 2), (1030, 3072, 4), (328, 17408, 8), (328, 8704, 4),
                (328, 4352, 2), (1024, 512, 8), (64, 1024, 16), (520, 2176, 1), (648, 5120, 1), (200, 6144 + 128, 8))
 PLAN_MS = (1, 33, 64, 200, 1100)
+#: Ms of the segment-fused decode check: one row, one m16 block partly / wholly, two blocks.
+SEG_MS = (1, 9, 16, 17, 32)
 
 
 def launch_plans(side: Side) -> dict:
@@ -340,6 +342,26 @@ def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
                     if plans_sm100.run(side, plan, a, w, out, S):
                         ran.add(plan)
                         t.eq(out, ref, f"{tag}:{plan}")
+    # the segment-fused decode launch (csrc/sm100/segdec_sm100.cu): every tile at every row-block count that holds M
+    seg_ran = 0
+    for N, K, S in PLAN_SHAPES:
+        if S not in (1, 2, 4):
+            continue
+        w = _rand((N, K), 4500 + N + K, K ** -0.5)
+        for M in SEG_MS:
+            a = _rand((M, K), 5500 + M + K)
+            for f32 in (False, True):
+                dt = torch.float32 if f32 else torch.bfloat16
+                ref = side.reference(a, w, dt, segments=S)
+                tag = f"seg[M={M},N={N},K={K},S={S},{'f32' if f32 else 'bf16'}]"
+                for mt in (1, 2, 4, 8):
+                    for bn, j in plans_sm100.SEG_TILES:
+                        plan = f"s{mt}:{bn}:{j}"
+                        out = torch.full((M, N), float("nan"), dtype=dt, device=a.device)
+                        if plans_sm100.run(side, plan, a, w, out, S):
+                            ran.add(plan)
+                            seg_ran += 1
+                            t.eq(out, ref, f"{tag}:{plan}")
     tuned = 0
     for key, rows in plans_sm100.table().items():
         N, K, S, kind = key.split(",")
@@ -357,7 +379,7 @@ def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
             t.eq(side.gemm(a, w, dt, segments=S), want, f"tuned[{key}]M{M}:{plans_sm100.pick(M, N, K, S, f32)}")
     return t.done(plans=len(ran), plan_kinds=sorted({p.split(":")[0] for p in ran}),
                   short_a=sum(1 for p in ran if p.startswith("t") and plans_sm100.parse(p)[4] < 128),
-                  tuned_points=tuned)
+                  segment_fused_checks=seg_ran, tuned_points=tuned)
 
 
 #: 27B column (unsharded-K) weights [N, K = 5120] and the Ms / operand scales of the family comparison.

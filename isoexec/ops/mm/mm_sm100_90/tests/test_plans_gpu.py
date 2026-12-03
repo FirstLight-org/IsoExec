@@ -48,6 +48,7 @@ def test_every_launch_plan_writes_the_reference_bits():
     out = battery.launch_plans(binding.side("sm100"))
     print(f"\n[mm_sm100_90] LAUNCH PLANS: {out}")
     assert "dec" in out["plan_kinds"] and out["plans"] > 200 and out["short_a"] > 50 and out["checks"] > 10000
+    assert {"s1", "s2"} <= set(out["plan_kinds"]) and out["segment_fused_checks"] > 1000
 
 
 def test_the_tuned_table_names_only_runnable_plans():
@@ -65,6 +66,9 @@ def test_the_tuned_table_names_only_runnable_plans():
                 bn, cl, ka, ar, splits, _ = args
                 assert plans_sm100.holds(M, cl, ar), (key, M, plan)
                 assert ext.cannot(bn, cl, ka, int(S), splits, ar) == "", (key, plan)
+            elif what == "seg":
+                mt, bn, j = args
+                assert plans_sm100.seg_ok(M, mt, int(S)) and (bn, j) in plans_sm100.SEG_TILES, (key, M, plan)
 
 
 def test_the_fast_entry_points_take_the_table_plan():

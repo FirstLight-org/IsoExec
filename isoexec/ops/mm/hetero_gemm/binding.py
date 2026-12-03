@@ -52,6 +52,8 @@ SM100_PLAN_SOURCES = ("plan_sm100.cu", "plan_sm100_c1.cu", "plan_sm100_c1k.cu", 
 #: programmatic stream serialization, so its prologue overlaps the previous kernel's tail. The test suite checks the
 #: copy is exactly the derivation of the vendored file.
 DECODE_SM100_SOURCE = "decode_sm100.cu"
+#: The owned segment-fused decode GEMM (one CTA runs all S segment chains of its tile, tree in shared memory).
+SEGDEC_SM100_SOURCE = "segdec_sm100.cu"
 DECODE_SM100_HUNKS = (
     ("// hetero_gemm_chain_v1 (kernels/RECIPE.md §1) decode path",
      "// IsoExec-owned sm_100a launch of the vendored decode kernel (kernels/gemm/decode/decode_gemm.cu): this file is\n"
@@ -209,6 +211,15 @@ class Side:
             raise ValueError("the PDL decode launch is the sm100 side's")
         return hb.build(f"gemm_decode_sm100_{sm100_plan_digest()}", "sm100", TREE, (), include_dirs=("gemm",),
                         extra_cuda_flags=("-Xptxas=-warn-spills",), owned=(SM100_PLAN_DIR / DECODE_SM100_SOURCE,))
+
+    @lru_cache(None)
+    def segdec_sm100_ext(self):
+        """The segment-fused mma.sync decode GEMM (``csrc/sm100/segdec_sm100.cu``; sm100 only): explicit tiles, and
+        for S in {2, 4} one CTA per output tile running every segment chain, the tree evaluated in shared memory."""
+        if self.arch != "sm100":
+            raise ValueError("the segment-fused decode launch is the sm100 side's")
+        return hb.build(f"gemm_segdec_sm100_{sm100_plan_digest()}", "sm100", TREE, (), include_dirs=("gemm",),
+                        extra_cuda_flags=("-Xptxas=-warn-spills",), owned=(SM100_PLAN_DIR / SEGDEC_SM100_SOURCE,))
 
     @lru_cache(None)
     def decode_ext(self):

@@ -14,6 +14,10 @@ A plan is a string:
                  group (0: the launcher's default)
     ``dec``      the mma.sync decode kernel with programmatic dependent launch (``csrc/sm100/decode_sm100.cu``, the
                  vendored decode source plus PDL; grid.z = S)
+    ``s<mt>:<bn>:<j>``
+                 the segment-fused mma.sync decode kernel (``csrc/sm100/segdec_sm100.cu``): ``mt`` m16 row blocks,
+                 ``bn`` columns and ``j`` n8 chains per warp; S in {2, 4}: one CTA runs every segment chain of its
+                 tile and evaluates the tree in shared memory (no workspace); S = 1: the decode program, this tile
     ``auto``     ``Side.gemm``'s vendored path: the decode kernel for M <= DECODE_MAX_M, else the vendored tcgen05
                  kernel and its own heuristic (``kernels/gemm/sm100/gemm_sm100.cu``)
 
@@ -68,6 +72,9 @@ def parse(plan: str):
     """``("owned", bn, cl, ka, ar, splits, group)``, ``("dec",)`` or ``("auto",)``."""
     if plan in ("dec", "auto"):
         return (plan,)
+    if plan.startswith("s"):
+        mt, bn, j = (int(x) for x in plan[1:].split(":"))
+        return ("seg", mt, bn, j)
     if plan.startswith("t"):
         parts = [int(x) for x in plan[1:].split(":")]
         if len(parts) not in (5, 6):
@@ -103,6 +110,14 @@ def launcher(side, plan: str, M: int, S: int):
     if kind == "dec":
         dec = side.decode_sm100_ext().gemm
         return lambda a, w, out: dec(a, w, out, 0, 0, 0, S)
+    if kind == "seg":
+        mt, bn, j = args
+        while 16 * mt < M and mt < 8:   # the table interpolates over M: more row blocks, the same tile
+            mt *= 2
+        if not seg_ok(M, mt, S):
+            return None
+        seg = side.segdec_sm100_ext().gemm
+        return lambda a, w, out: seg(a, w, out, mt, bn, j, S, 1)
     bn, cl, ka, ar, splits, group = fitted(args, M)
     ext = side.sm100_plan_ext()
     if ext.cannot(bn, cl, ka, S, splits, ar):
@@ -120,6 +135,16 @@ def run(side, plan: str, a, w, out, S: int) -> bool:
     return True
 
 
+#: (bn, j) tiles of the segment-fused decode kernel (``HETERO_DECODE_TILES``).
+SEG_TILES = ((8, 1), (16, 1), (16, 2), (32, 1), (32, 2), (64, 2), (64, 4), (128, 4))
+
+
+def seg_ok(M: int, mt: int, S: int) -> bool:
+    """Whether the segment-fused decode launch ``s<mt>:..`` takes M rows at S segments (instantiated: S = 1 with
+    mt 1/2/4/8, S 2/4 with mt 1/2)."""
+    return 16 * mt >= M and ((S == 1 and mt in (1, 2, 4, 8)) or (S in (2, 4) and mt in (1, 2)))
+
+
 def candidates(M: int, N: int, K: int, S: int, f32: bool, configs) -> list[str]:
     """Every plan worth timing on this shape (the tuner's list). ``configs``: the compiled ``(bn, cl, ka, ar)``
     of ``Side.sm100_plan_ext().configs()``. Pair tiles only above one 128-row tile; short-A stages only where M fits;
@@ -127,6 +152,9 @@ def candidates(M: int, N: int, K: int, S: int, f32: bool, configs) -> list[str]:
     out = ["auto"]
     if M <= 256:
         out.append("dec")
+    mt = 1 if M <= 16 else 2 if M <= 32 else 4 if M <= 64 else 8
+    if (M <= 32 or (S == 1 and M <= 128)) and seg_ok(M, mt, S):   # (S = 1, M <= 128: long narrow chains)
+        out += [f"s{mt}:{bn}:{j}" for bn, j in SEG_TILES]
     for bn, cl, ka, ar in configs:
         if (cl == 2 and M <= 128) or not holds(M, cl, ar) or (ka > 1 and M > 512):
             continue  # (narrow-K stages: barrier round trips matter only while the tile is short)
@@ -143,5 +171,5 @@ def spc_fits(bn: int, spc: int) -> bool:
     return spc * bn + (16 if bn % 32 else 0) <= 512
 
 
-__all__ = ["FULL_ROWS", "SCHEMA", "TABLE", "candidates", "fitted", "holds", "key", "launcher", "name", "parse", "pick",
-           "run", "spc_fits", "table"]
+__all__ = ["FULL_ROWS", "SCHEMA", "SEG_TILES", "TABLE", "candidates", "fitted", "holds", "key", "launcher", "name",
+           "parse", "pick", "run", "seg_ok", "spc_fits", "table"]
