@@ -380,11 +380,28 @@ def choose_prefill_mode(n, T, hv, cu_seqlens_cpu=None):
             and cu_seqlens_cpu.ndim == 1 and cu_seqlens_cpu.numel() == n + 1):
         return 0
     lengths = np.diff(cu_seqlens_cpu.numpy().astype(np.int64))
+    if _blackwell():
+        # B200 (the sm_100a build, whose sweep is core_sm100/pass2.cu; measured with the 27B heads at TP1 / TP2 /
+        # TP4 on ~8k-token packs): the prepared walk is ahead (0.74x .. 0.98x of two-pass) on packs of several
+        # sequences of mixed lengths none longer than ~20 chunks -- engine prefill, 12 .. 41 prompts -- where the
+        # sweep's chains and the output units' commits are uneven; the two-pass sweep keeps longer chains
+        # (4 x 2048: 0.66x .. 0.94x of prepared) and even packs (16 x 512: 0.92x .. 1.02x).
+        return 2 if n >= 8 and lengths.max() <= 20 * C and 2 * lengths.max() * n > 3 * T else 0
     # A long outlier leaves a sequence-owned CTA running after its peers finish. Do not infer a
     # balanced pack from its average, and avoid charging two launches to mostly single-chunk items.
     if lengths.min() <= C or lengths.max() * n > 2 * T:
         return 0
     return 2
+
+
+@lru_cache(None)
+def _blackwell_device(index: int) -> bool:
+    return torch.cuda.get_device_capability(index)[0] == 10
+
+
+def _blackwell() -> bool:
+    """The current device is a Blackwell (sm_100a) one: an execution choice of the calls it serves."""
+    return torch.cuda.is_available() and _blackwell_device(torch.cuda.current_device())
 
 
 def prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, state=None, slot_in=None, slot_out=None, out=None,
