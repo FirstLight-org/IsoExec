@@ -106,6 +106,11 @@ export SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log" SKYRL_STEP_METRICS_JSONL="
 export SKYRL_WORKER_NCCL_TIMEOUT_IN_S=5400
 export SKYRL_PYTHONPATH_EXPORT=1 SKYRL_LD_LIBRARY_PATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export RAY_ADDRESS=${RAY_ADDRESS:-auto} RAY_DEDUP_LOGS=0
+# Ray counts every /dev/vfio/<N> group as a TPU chip and takes the first accelerator family it finds in a set whose order
+# changes with the process's hash seed. On a GPU host with a VFIO group, about one start in three then registers TPU: 1
+# and no GPU, and the placement group never forms. No TPU chips are visible to this run, including a Ray instance the
+# driver starts itself (RAY_ADDRESS=local); a running cluster keeps the resources its `ray start` detected.
+export TPU_VISIBLE_CHIPS=${TPU_VISIBLE_CHIPS-}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8} OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=${MKL_NUM_THREADS:-8}
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=1 VLLM_USE_AOT_COMPILE=0 FLA_TILELANG=0
 export CUDA_DEVICE_MAX_CONNECTIONS=1 NVTE_TENSOR_HANDLE_POOL_SIZE_MB=512
