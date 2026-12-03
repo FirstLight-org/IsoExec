@@ -129,12 +129,75 @@ def test_wo_b_leaves_at_every_tp_degree(m):
         lin(_holder(master), y, leaves=3, fp32_root=False)           # not a TP share of the eight segments
 
 
-def test_grad_tracked_calls_are_refused():
+def _rel(a, b):
+    a, b = a.double(), b.double()
+    return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+
+
+def _grads(lin, holder, x, g, **kw):
+    x = x.detach().clone().requires_grad_(True)
+    holder.weight.grad = None
+    holder.weight.requires_grad_(True)
+    y = lin(holder, x, **kw)
+    y.backward(g)
+    holder.weight.requires_grad_(False)
+    return y.detach(), x.grad, holder.weight.grad
+
+
+@pytest.mark.parametrize("site", ["fi", "wo_b"])
+def test_backward_is_the_straight_through_estimator(site):
+    """dX = dY W_deq and dW = dY^T X (the pre-quantization BF16 input) against float64; bitwise repeatable; the forward
+    under autograd is the no-grad forward bit for bit."""
     lin = Fp8Linear()
-    h = _holder(_master(*_release(64, 256, seed=5)))
-    x = torch.randn(2, 256, device=DEV).bfloat16().requires_grad_(True)
-    with pytest.raises(NotImplementedError):
-        lin(h, x)
+    n, k, kw = (1280, 5120, {}) if site == "fi" else (5120, 8192, dict(leaves=8, fp32_root=False))
+    master = _master(*_release(n, k, seed=n + 1))
+    h = _holder(master)
+    x = torch.randn(300, k, device=DEV).bfloat16()
+    g = torch.randn(300, n, device=DEV).bfloat16()
+    with torch.no_grad():
+        want = lin(h, x, **kw)
+    y, dx, dw = _grads(lin, h, x, g, **kw)
+    assert torch.equal(_bits(y), _bits(want))
+    w64, x64, g64 = master.double().to(DEV), x.double(), g.double()
+    e_dx, e_dw = _rel(dx, g64 @ w64), _rel(dw, g64.t() @ x64)
+    assert dx.dtype == torch.bfloat16 and dw.dtype == torch.bfloat16
+    assert e_dx < 4e-3 and e_dw < 4e-3, (e_dx, e_dw)
+    y2, dx2, dw2 = _grads(lin, h, x, g, **kw)
+    assert torch.equal(_bits(dx2), _bits(dx)) and torch.equal(_bits(dw2), _bits(dw))
+    print(f"\nFp8Linear {site} backward vs float64 STE: dX rel {e_dx:.2e}, dW rel {e_dw:.2e}; repeat bitwise")
+
+
+def test_wo_b_shard_gradients_are_the_tp1_slices():
+    """wo_b at TP 2 / 4 / 8 (each rank's K shard, FP32 root): the shard's dX and dW are TP 1's column slices bit for
+    bit (each output is one chain over the unsharded axis)."""
+    lin = Fp8Linear()
+    master = _master(*_release(5120, 8192, seed=12))
+    x = torch.randn(257, 8192, device=DEV).bfloat16()
+    g = torch.randn(257, 5120, device=DEV).bfloat16()
+    _, dx, dw = _grads(lin, _holder(master), x, g, leaves=8, fp32_root=False)
+    for tp in (2, 4, 8):
+        ks = 8192 // tp
+        for r in range(tp):
+            c = slice(r * ks, (r + 1) * ks)
+            _, dxr, dwr = _grads(lin, _holder(master[:, c].contiguous()), x[:, c].contiguous(), g.float(),
+                                 leaves=8 // tp, fp32_root=True)
+            assert torch.equal(_bits(dxr), _bits(dx[:, c])) and torch.equal(_bits(dwr), _bits(dw[:, c])), (tp, r)
+
+
+def test_packed_members_under_autograd():
+    """``packed`` under autograd runs one node per member: the same forward bits, each master's own gradient."""
+    lin = Fp8Linear()
+    wq_a, wkv = (_holder(_master(*_release(n, 1024, seed=n))) for n in (512, 256))
+    x = torch.randn(70, 1024, device=DEV).bfloat16()
+    with torch.no_grad():
+        want = lin.packed((wq_a, wkv), x)
+    xg = x.clone().requires_grad_(True)
+    for m in (wq_a, wkv):
+        m.weight.requires_grad_(True)
+    qa, kv = lin.packed((wq_a, wkv), xg)
+    assert torch.equal(_bits(qa), _bits(want[0])) and torch.equal(_bits(kv), _bits(want[1]))
+    (qa.float().sum() + 2 * kv.float().sum()).backward()
+    assert wq_a.weight.grad is not None and wkv.weight.grad is not None and xg.grad is not None
 
 
 def _to_fp8_blocks(holder):
