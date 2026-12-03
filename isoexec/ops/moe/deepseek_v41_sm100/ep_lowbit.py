@@ -8,8 +8,9 @@ One rank's forward over its home rows ``x [T, H]`` and the router's table (``ids
 
 1. plan every routed (token, slot) route to the owner of its expert (``ExpertMap``); a slot with id -1 (a padding row,
    ``mega.skip_rows``) is planned to stay home and is computed nowhere;
-2. ship each route's BF16 token row and its owner-local expert id (``ep_fixed_order.dispatch_all``; the id travels
-   as ``id + 1`` so that a masked static-capacity slot, zero on the wire, reads as -1);
+2. ship each route's BF16 token row and its owner-local expert id in one all-to-all (``route_rows``:
+   ``ep_fixed_order.dispatch_all``; the id travels as ``id + 1`` so that a masked static-capacity slot, zero on the
+   wire, reads as -1);
 3. the owner runs the low-bit MegaMoE at EP = 1 over its local experts on the received rows as a k = 1 batch without the
    shared expert (``RoutedWorkspace``) and reads each row's unweighted BF16 expert output from the kernel's combine
    buffer (``mega_lowbit.expert_outputs``). Per (token, expert) that output depends only on the token row and the
@@ -26,7 +27,8 @@ One rank's forward over its home rows ``x [T, H]`` and the router's table (``ids
 Outputs are bitwise ``mega_lowbit.experts`` at EP = 1 on the same rows and at EP = W over symmetric memory
 (``tests/_lowbit_fixed_order_child.py``). No atomics, nothing reduced in transit, no new kernel. Forward only; the
 trainer's straight-through backward (``lowbit_training``) takes this transport through ``FixedOrder`` (its per-slot
-``y_e`` are those of ``experts_with_outputs``).
+``y_e`` are those of ``experts_with_outputs``) and keeps what each owner received (``Received``, ``keep=True``), as
+native's dispatcher keeps its permuted tokens: the backward ships only the output gradients and the dX rows.
 
 Captured steps: the exchange runs the static-capacity routes (``DistComm.static_routes``: every peer slot fixed, no host
 sync) and both EP = 1 workspaces are warmed before capture (``warm``), as the BF16 fixed-order path.
@@ -111,10 +113,37 @@ class FixedOrder:
     def experts(self, x, ids, weights, packed, *, limit, with_slots=False):
         return experts(self, x, ids, weights, packed, limit=limit, with_slots=with_slots)
 
-    def experts_with_outputs(self, x, ids, weights, packed, *, limit, width=None):
+    def experts_with_outputs(self, x, ids, weights, packed, *, limit, width=None, keep=False):
         """``lowbit_training.experts_with_outputs``'s contract over this transport: ``(y [T, H], y_e [k, T, H])``
-        (``width`` is MegaMoE's agreed row count; the exchange needs none)."""
-        return experts(self, x, ids, weights, packed, limit=limit, with_slots=True)
+        (``width`` is MegaMoE's agreed row count; the exchange needs none); ``keep``: also the ``Received`` rows."""
+        return experts(self, x, ids, weights, packed, limit=limit, with_slots=True, keep=keep)
+
+
+@dataclass
+class Received:
+    """One forward exchange as an owner holds it: ``routes`` the route plan (``ep_fixed_order._Routes``, this rank's
+    send side: ``home_rows`` reads returned rows), ``rows [R, H]`` bf16 the token rows this rank received for its
+    routed experts and ``lids [R]`` int32 their owner-local expert ids (-1: none), in receive order."""
+
+    routes: Any
+    rows: torch.Tensor
+    lids: torch.Tensor
+
+
+def route_rows(comm, emap, x, ids, k) -> Received:
+    """Plan every routed (token, slot) of ``ids [T, >= k]`` (global ids, -1 = none: planned home, computed
+    nowhere) to its expert's owner and ship each route's BF16 row with its owner-local id, one all-to-all after the
+    count exchange (``ep_fixed_order.dispatch_all``). COLLECTIVE: every EP rank calls it, also with no rows."""
+    T, dev = x.size(0), x.device
+    rid = ids[:, :k].long() if T else torch.empty((0, k), dtype=torch.int64, device=dev)
+    owner_tab, local_tab = emap.tables(comm.rank, dev)
+    live = rid >= 0
+    plan = torch.where(live, rid, torch.full_like(rid, emap.E))     # no expert: planned home, computed nowhere
+    lid1 = torch.where(live, local_tab.index_select(0, plan.reshape(-1)).view_as(plan) + 1,
+                       torch.zeros_like(plan)).to(torch.int32)
+    rt = epf._plan_routes(plan, owner_tab, comm)
+    rows, lid1_recv = epf.dispatch_all(rt, comm, x, lid1.reshape(-1))
+    return Received(rt, rows, lid1_recv - 1)
 
 
 def _check(fo: FixedOrder, x, packed):
@@ -127,12 +156,12 @@ def _check(fo: FixedOrder, x, packed):
         raise TypeError("the low-bit fixed-order exchange runs mega_lowbit.Packed operands")
 
 
-def experts(fo: FixedOrder, x, ids, weights, packed, *, limit, with_slots=False):
+def experts(fo: FixedOrder, x, ids, weights, packed, *, limit, with_slots=False, keep=False):
     """EP = ``fo.world`` over the fixed-order exchange, the low-bit MegaMoE's function. ``x [T, H]`` bf16 this rank's
     home rows; ``ids`` int32 ``[T, >= k]`` (first k columns: global routed expert ids, -1 = none) and ``weights`` fp32
     ``[T, >= k]`` (the routed scale included): the router's table (None when T = 0). COLLECTIVE: every EP rank calls
     it, also with no rows. Returns ``[T, H]`` bf16; ``with_slots``: also ``y_e [k, T, H]`` bf16, each routed slot's
-    unweighted expert output (a slot with id -1 holds undefined bytes)."""
+    unweighted expert output (a slot with id -1 holds undefined bytes); ``keep``: also the ``Received`` exchange."""
     _check(fo, x, packed)
     comm, emap, k = fo.comm, fo.emap, fo.top_k
     T, H = x.shape
@@ -145,22 +174,16 @@ def experts(fo: FixedOrder, x, ids, weights, packed, *, limit, with_slots=False)
         else:
             rid = torch.empty((0, k), dtype=torch.int64, device=dev)
             w = torch.empty((0, k), dtype=torch.float32, device=dev)
-        owner_tab, local_tab = emap.tables(comm.rank, dev)
-        live = rid >= 0
-        plan = torch.where(live, rid, torch.full_like(rid, emap.E))     # no expert: planned home, computed nowhere
-        lid1 = torch.where(live, local_tab.index_select(0, plan.reshape(-1)).view_as(plan) + 1,
-                           torch.zeros_like(plan)).to(torch.int32)
-        rt = epf._plan_routes(plan, owner_tab, comm)
-        rows, lid1_recv = epf.dispatch_all(rt, comm, x, lid1.reshape(-1))
-        mine = routed_outputs(fo.routed, rows, lid1_recv - 1, packed, limit=limit, routed_act=fo.routed_act)
-        back = epf.ret(rt, comm, mine)                                  # send-buffer order, read via home_rows
-        index = rt.home_rows()
+        got = route_rows(comm, emap, x, rid, k)
+        mine = routed_outputs(fo.routed, got.rows, got.lids, packed, limit=limit, routed_act=fo.routed_act)
+        back = epf.ret(got.routes, comm, mine)                          # send-buffer order, read via home_rows
+        index = got.routes.home_rows()
         shared = shared_outputs(fo.shared, x, packed, limit=limit, routed_act=fo.routed_act)
         y = combine(rid, w, back, index, shared)
         if not with_slots:
             return y
         ye = back.index_select(0, index.reshape(-1).long()).view(T, k, H).transpose(0, 1).contiguous()
-        return y, ye
+        return (y, ye, got) if keep else (y, ye)
 
 
 def routed_outputs(ws: RoutedWorkspace, x, lids, packed, *, limit, routed_act="native"):
@@ -233,5 +256,5 @@ def combine(ids, weights, rows, index, shared, *, block=COMBINE_ROWS):
     return out
 
 
-__all__ = ["COMBINE_ROWS", "FixedOrder", "IMPLEMENTATION", "RoutedWorkspace", "TRANSPORT", "combine", "experts",
-           "routed_outputs", "shared_outputs", "workspaces"]
+__all__ = ["COMBINE_ROWS", "FixedOrder", "IMPLEMENTATION", "Received", "RoutedWorkspace", "TRANSPORT", "combine",
+           "experts", "route_rows", "routed_outputs", "shared_outputs", "workspaces"]

@@ -29,14 +29,17 @@ gradient of ``W_deq`` is the masters' (``dL/dmaster = dL/dW_deq``).
 EP > 1 (``ep_moe_train_lowbit``): the forward is the low-bit MegaMoE's function over the EP group on this rank's home
 rows, by either transport with the same bits: the MegaMoE workspace over symmetric memory (``mega_lowbit.Workspace``,
 one host) or the fixed-order NCCL exchange (``ep_lowbit.FixedOrder``, any hosts; the one the group's peer admission
-picks). The backward rebuilds the fixed-order exchange plan (``moe/ep_fixed_order``) from the saved ids, ships each
-route's BF16 x row and g row to its owner, the owner recomputes ``q_fi`` (row-local, so the same bytes) and FC1 and
-runs the same body on its local experts; the BF16 dX rows return home, ``dp`` and the router backward and the fold run
-at home. The replicated router and shared-expert gradients are summed over the EP group in fixed rank order: once per
-optimizer step by the trainer's finalizer when its plan defers them (``collectives/ep_step_sum``: the router's FP32
-partial goes into its ``main_grad``, the shared expert's BF16 partial to autograd), else in this backward
-(``reduce_replicated_grads``). dx and every owned expert's gradients are those of the single-rank program on the
-concatenated batch (owner rows keep global token order).
+picks). Each owner keeps the BF16 rows it received in the fixed-order forward (``ep_lowbit.Received``: the route plan,
+the rows, their local ids), as native's dispatcher keeps its permuted tokens; after a MegaMoE-workspace forward, whose
+owners never held BF16 rows, the backward runs that exchange once (``ep_lowbit.route_rows``). Home forms each routed
+route's ``dE = bf16(w g)`` and ships it along the kept routes (the only payload out); the owner recomputes ``q_fi``
+(row-local, so the same bytes) and FC1 and runs the same body on its received rows and, for the shared expert, on its
+home rows (dE = g), grouped exactly as the single-rank plan groups them; the routed BF16 dX rows return home, ``dp``
+and the router backward and the fold run at home. The replicated router and shared-expert gradients are summed over
+the EP group in fixed rank order: once per optimizer step by the trainer's finalizer when its plan defers them
+(``collectives/ep_step_sum``: the router's FP32 partial goes into its ``main_grad``, the shared expert's BF16 partial
+to autograd), else in this backward (``reduce_replicated_grads``). dx and every owned expert's gradients are those of
+the single-rank program on the concatenated batch (owner rows keep global token order).
 """
 from __future__ import annotations
 
@@ -46,7 +49,7 @@ from isoexec.ops.moe import ep_fixed_order as epf
 
 from . import mega_lowbit as ml
 from . import rows as cs
-from .ep_lowbit import FixedOrder
+from .ep_lowbit import FixedOrder, route_rows
 from .mega import chunks
 from .packing import save_operands, saved_operands
 from .spec import ROUTING
@@ -112,14 +115,20 @@ def weight_grads(dy, ye):
     return cs._general().bmm(dy.unsqueeze(1), ye.permute(1, 2, 0), out_dtype=torch.float32).view(T, k)
 
 
-def expert_backward(x_rows, dY, gp, gu, dn, offsets, limit):
+def expert_grad(dY, gp):
+    """``dE = bf16(w g)``: each route's expert-output gradient (the weight applies after FC2; shared rows ``w = 1``),
+    from ``dY [R, H]`` bf16 (g of the route's token) and ``gp [R]`` fp32; one rounding, row-local."""
+    return torch.mul(dY.float(), gp.view(-1, 1)).to(torch.bfloat16)
+
+
+def expert_backward(x_rows, dE, gu, dn, offsets, limit):
     """The routed / shared experts' straight-through backward on grouped rows: ``x_rows [R, H]`` the pre-quantization
-    BF16 rows, ``dY [R, H]`` bf16 the output gradient g of each route's token, ``gp [R]`` fp32 the route weights (shared
-    rows 1.0), masters ``gu [G, 2I, H]`` / ``dn [G, H, I]``. Returns ``(dx_rows fp32 [R, H], d_gu, d_dn)``."""
+    BF16 rows, ``dE [R, H]`` bf16 each route's expert-output gradient (``expert_grad``), masters ``gu [G, 2I, H]`` /
+    ``dn [G, H, I]``. Returns ``(dx_rows fp32 [R, H], d_gu, d_dn)``."""
     G = gu.size(0)
-    dE = torch.mul(dY.float(), gp.view(-1, 1)).to(torch.bfloat16)            # d(expert out) = w g
     proj = cs.dgrad(fi_decode(x_rows), gu.transpose(1, 2), offsets)          # FC1 recompute, FP32 [R, 2I]
-    dgu, h, _ = cs.act_backward_weighted(cs.dgrad(dE, dn, offsets), proj, torch.ones_like(gp), limit)
+    ones = torch.ones(dE.size(0), dtype=torch.float32, device=dE.device)
+    dgu, h, _ = cs.act_backward_weighted(cs.dgrad(dE, dn, offsets), proj, ones, limit)
     del proj
     d_dn = cs.wgrad_into(dE, h, offsets, G, dn.dtype)
     d_gu = cs.wgrad_into(dgu, x_rows, offsets, G, gu.dtype)
@@ -170,7 +179,7 @@ class _LowbitTrain(torch.autograd.Function):
             x_rows, gp = base.dispatch(x, w, plan)
             dY, _ = base.dispatch(dy, torch.ones_like(w), plan)              # g of each route row (bytes)
             rows = torch.empty((R + T, H), dtype=torch.float32, device=x.device)
-            dxe, d_gu, d_dn = expert_backward(x_rows, dY, gp, gu, dn, offsets, limit)
+            dxe, d_gu, d_dn = expert_backward(x_rows, expert_grad(dY, gp), gu, dn, offsets, limit)
             rows[:R].copy_(dxe.to(torch.bfloat16))      # each route row's dX in BF16, as native and EP > 1 carry it
             del dxe, x_rows, dY
             dxr, dwr, _, _ = _router().route_backward(weight_grads(dy, ye), x, router_w, logits, routing=ROUTING,
@@ -216,11 +225,13 @@ class _LowbitEPTrain(torch.autograd.Function):
                 w = torch.empty((0, top_k + 1), dtype=torch.float32, device=x.device)
                 logits = None
             if isinstance(ws, FixedOrder):        # the fixed-order exchange: the same bits, any hosts
-                y, ye = ws.experts_with_outputs(x, ids, w, packed, limit=limit)
+                y, ye, kept = ws.experts_with_outputs(x, ids, w, packed, limit=limit, keep=True)
             else:
                 y, ye = experts_with_outputs(ws, x, ids, w, packed, limit=limit, width=width)
+                kept = None
         ctx.cfg = (top_k, routed_scale, limit, renorm, emap, comm)
         ctx.state = (ids, w, logits, ye)
+        ctx.kept = kept                           # what this rank received as an owner (ep_lowbit.Received)
         # the replicated gradients the trainer sums once per step (read from the stacked copies' parameters here)
         ctx.deferral = epf.deferral(comm, emap, router_w, gu, dn)
         save_operands(ctx, x, router_w, bias, gu, dn)
@@ -233,34 +244,44 @@ class _LowbitEPTrain(torch.autograd.Function):
         ids, w, logits, ye = ctx.state
         cs.bind_device(dy)
         T, H = x.shape
-        S = top_k + 1
         dev = x.device
         with torch.no_grad():
             dy = dy.to(torch.bfloat16).contiguous()
-            owner_tab, local_tab = emap.tables(comm.rank, dev)
-            rt = epf._plan_routes(ids, owner_tab, comm)
-            rows_x, lids, probs = epf.dispatch_all(rt, comm, x, local_tab.index_select(0, ids.reshape(-1).long()),
-                                                   w.reshape(-1))
-            r_dY = epf.dispatch_rows(rt, comm, dy)
-            n, G = rows_x.size(0), gu.size(0)
-            l_dx = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
+            # the owner's routed rows: kept from the fixed-order forward, else (MegaMoE workspace) exchanged once
+            got = ctx.kept if ctx.kept is not None else route_rows(comm, emap, x, ids, top_k)
+            ctx.kept = None
+            rt = got.routes
+            # home: each routed route's dE = bf16(w g) in send-buffer order, the only payload out
+            tok = torch.div(rt.order, rt.S, rounding_mode="floor")
+            dE = expert_grad(dy.index_select(0, tok), w[:, :top_k].reshape(-1).index_select(0, rt.order))
+            r_dE = epf.send_ordered(rt, comm, dE)
+            del dE
+            n_r, G = got.rows.size(0), gu.size(0)
+            l_dx = torch.empty((n_r + T, H), dtype=torch.bfloat16, device=dev)
             d_gu, d_dn = torch.zeros_like(gu), torch.zeros_like(dn)
-            if n:
+            if n_r + T:
+                # the received routed rows in receive order, then the home rows for the shared expert (last local
+                # expert, its slot's weight 1): grouped stably by local id, each expert's rows in global token
+                # order as the single-rank plan groups them
+                lids = torch.cat((got.lids, torch.full((T,), G - 1, dtype=torch.int32, device=dev)))
                 plan = epf.owner_plan(lids, G)
-                x_rows, gp = epf.to_grouped(rows_x, plan), epf.to_grouped(probs, plan)
-                dxe, d_gu, d_dn = expert_backward(x_rows, epf.to_grouped(r_dY, plan), gp, gu, dn,
-                                                  plan.grouped.offsets, limit)
+                x_rows = epf.to_grouped(torch.cat((got.rows, x)), plan)
+                dE = torch.cat((r_dE, expert_grad(dy, w[:, top_k].contiguous())))
+                dxe, d_gu, d_dn = expert_backward(x_rows, epf.to_grouped(dE, plan), gu, dn, plan.grouped.offsets,
+                                                  limit)
                 l_dx = epf.to_receive_order(dxe.to(torch.bfloat16), plan)    # dX travels home in BF16
-                del dxe, x_rows
-            dX = epf.ret(rt, comm, l_dx)
+                del dxe, x_rows, dE
+            del got, r_dE
+            dX = epf.ret(rt, comm, l_dx[:n_r])                                # routed slots, send-buffer order
             if T:
-                hr = rt.home_rows()
+                m = dX.size(0)
+                hr = rt.home_rows()                                           # [T, k]
                 dxr, dwr, _, _ = _router().route_backward(weight_grads(dy, ye), x, router_w, logits, routing=ROUTING,
                                                           top_k=top_k, expert_bias=bias, routed_scale=routed_scale,
                                                           num_shared=1, renorm=renorm)
-                rows = torch.cat((dX.float(), dxr.float()), 0)
-                tail = torch.arange(T * S, T * S + T, dtype=torch.int32, device=dev)[:, None]
-                dx = cs.fold_rows(rows, torch.cat((hr, tail), 1).contiguous())
+                rows = torch.cat((dX.float(), l_dx[n_r:].float(), dxr.float()), 0)   # routed, shared, router dx
+                at = torch.arange(T, dtype=torch.int32, device=dev)[:, None]
+                dx = cs.fold_rows(rows, torch.cat((hr, m + at, m + T + at), 1).contiguous())
             else:
                 dx, dwr = torch.empty_like(x), torch.zeros_like(router_w, dtype=torch.float32)
             dwr, d_gu, d_dn = epf.reduce_replicated_grads(comm, emap, dwr, d_gu, d_dn, deferral=ctx.deferral)
@@ -281,11 +302,13 @@ def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws
     check_expert_map(emap, ws.world, ws.rank)
     if comm.size != ws.world or comm.rank != ws.rank:
         raise ValueError("the exchange and the MegaMoE workspace must be the same EP group")
+    if getattr(comm, "static_routes", False) or getattr(getattr(ws, "comm", None), "static_routes", False):
+        raise NotImplementedError("fixed-capacity EP transport is inference-only")
     if isinstance(ws, FixedOrder) and (ws.emap.owner != emap.owner or ws.top_k != int(top_k)):
         raise ValueError("the fixed-order transport was prepared for another expert map or top-k")
     cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, emap, comm)
     return _LowbitEPTrain.apply(x, router_w, bias, gate_up_local, down_local, cfg)
 
 
-__all__ = ["RECIPE", "RENORM", "ep_moe_train_lowbit", "experts_with_outputs", "expert_backward", "fi_decode",
-           "moe_train_lowbit", "route", "weight_grads"]
+__all__ = ["RECIPE", "RENORM", "ep_moe_train_lowbit", "experts_with_outputs", "expert_backward", "expert_grad",
+           "fi_decode", "moe_train_lowbit", "route", "weight_grads"]
