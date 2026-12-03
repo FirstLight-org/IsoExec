@@ -54,6 +54,7 @@ SM100_PLAN_SOURCES = ("plan_sm100.cu", "plan_sm100_c1.cu", "plan_sm100_c1k.cu", 
 DECODE_SM100_SOURCE = "decode_sm100.cu"
 #: The owned segment-fused decode GEMM (one CTA runs all S segment chains of its tile, tree in shared memory).
 SEGDEC_SM100_SOURCE = "segdec_sm100.cu"
+LITE_SM100_SOURCE = "lite_sm100.cu"
 DECODE_SM100_HUNKS = (
     ("// hetero_gemm_chain_v1 (kernels/RECIPE.md §1) decode path",
      "// IsoExec-owned sm_100a launch of the vendored decode kernel (kernels/gemm/decode/decode_gemm.cu): this file is\n"
@@ -220,6 +221,15 @@ class Side:
             raise ValueError("the segment-fused decode launch is the sm100 side's")
         return hb.build(f"gemm_segdec_sm100_{sm100_plan_digest()}", "sm100", TREE, (), include_dirs=("gemm",),
                         extra_cuda_flags=("-Xptxas=-warn-spills",), owned=(SM100_PLAN_DIR / SEGDEC_SM100_SOURCE,))
+
+    @lru_cache(None)
+    def lite_sm100_ext(self):
+        """The light tcgen05 launch (``csrc/sm100/lite_sm100.cuh``; sm100 only): 6 warps, <= 128 registers, one
+        output tile per CTA, the segments of a tile optionally spread over a cluster (tree through DSMEM)."""
+        if self.arch != "sm100":
+            raise ValueError("the light tcgen05 launch is the sm100 side's")
+        return hb.build(f"gemm_lite_sm100_{sm100_plan_digest()}", "sm100", TREE, (), include_dirs=("gemm",),
+                        extra_cuda_flags=("-Xptxas=-warn-spills",), owned=(SM100_PLAN_DIR / LITE_SM100_SOURCE,))
 
     @lru_cache(None)
     def decode_ext(self):

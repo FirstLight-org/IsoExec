@@ -49,6 +49,7 @@ def test_every_launch_plan_writes_the_reference_bits():
     print(f"\n[mm_sm100_90] LAUNCH PLANS: {out}")
     assert "dec" in out["plan_kinds"] and out["plans"] > 200 and out["short_a"] > 50 and out["checks"] > 10000
     assert {"s1", "s2"} <= set(out["plan_kinds"]) and out["segment_fused_checks"] > 1000
+    assert out["lite_checks"] > 1000
 
 
 def test_the_tuned_table_names_only_runnable_plans():
@@ -56,6 +57,7 @@ def test_the_tuned_table_names_only_runnable_plans():
     from isoexec.ops.mm.hetero_gemm import binding, plans_sm100
 
     ext = binding.side("sm100").sm100_plan_ext()
+    lite = binding.side("sm100").lite_sm100_ext()
     assert plans_sm100.table(), "tuned_sm100.json is missing"
     for key, rows in plans_sm100.table().items():
         N, K, S, kind = key.split(",")
@@ -69,6 +71,14 @@ def test_the_tuned_table_names_only_runnable_plans():
             elif what == "seg":
                 mt, bn, j = args
                 assert plans_sm100.seg_ok(M, mt, int(S)) and (bn, j) in plans_sm100.SEG_TILES, (key, M, plan)
+            elif what == "lite":
+                bn, cl, ka, ar, split, budget, _ = args
+                if cl == 1 and ar < 128:   # serves up to the next row: above ar, its full-height twin
+                    assert lite.cannot(bn, cl, ka, 128, split, budget, int(S), ar + 1) == "", (key, M, plan)
+                ar = ar if cl == 2 or M <= ar else 128
+                assert lite.cannot(bn, cl, ka, ar, split, budget, int(S), M) == "", (key, M, plan)
+            else:
+                assert what in ("dec", "auto"), (key, M, plan)
 
 
 def test_the_fast_entry_points_take_the_table_plan():

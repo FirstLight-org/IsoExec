@@ -18,6 +18,13 @@ A plan is a string:
                  the segment-fused mma.sync decode kernel (``csrc/sm100/segdec_sm100.cu``): ``mt`` m16 row blocks,
                  ``bn`` columns and ``j`` n8 chains per warp; S in {2, 4}: one CTA runs every segment chain of its
                  tile and evaluates the tree in shared memory (no workspace); S = 1: the decode program, this tile
+    ``l<bn>:<cl>:<ka>:<ar>:<split>:<budget>[:<group>]``
+                 the light tcgen05 launch (``csrc/sm100/lite_sm100.cuh``): 6 warps, <= 128 registers, one output tile
+                 per CTA (``cl`` 2: per cta_group::2 pair, each SM loading half of the weight tile and ``ar`` rows of
+                 A) under a shared-memory ``budget`` (KB; 110: two CTAs per SM, 200: one beside the row combine), so
+                 its neighbours' CTAs are resident beside it and programmatic dependent launch overlaps; ``split``
+                 CTAs (pairs) per output tile in one cluster, S / split adjacent segments each, the remaining tree
+                 levels through distributed shared memory
     ``auto``     ``Side.gemm``'s vendored path: the decode kernel for M <= DECODE_MAX_M, else the vendored tcgen05
                  kernel and its own heuristic (``kernels/gemm/sm100/gemm_sm100.cu``)
 
@@ -75,6 +82,12 @@ def parse(plan: str):
     if plan.startswith("s"):
         mt, bn, j = (int(x) for x in plan[1:].split(":"))
         return ("seg", mt, bn, j)
+    if plan.startswith("l"):
+        parts = [int(x) for x in plan[1:].split(":")]
+        if len(parts) not in (6, 7):
+            raise ValueError(f"unknown hetero GEMM sm100 plan {plan!r}")
+        bn, cl, ka, ar, split, budget, group = (parts + [0])[:7]
+        return ("lite", bn, cl, ka, ar, split, budget, group)
     if plan.startswith("t"):
         parts = [int(x) for x in plan[1:].split(":")]
         if len(parts) not in (5, 6):
@@ -118,6 +131,15 @@ def launcher(side, plan: str, M: int, S: int):
             return None
         seg = side.segdec_sm100_ext().gemm
         return lambda a, w, out: seg(a, w, out, mt, bn, j, S, 1)
+    if kind == "lite":
+        bn, cl, ka, ar, split, budget, group = args
+        if cl == 1 and ar < FULL_ROWS and M > ar:
+            ar = FULL_ROWS   # the table interpolates over M: full-height stages, the same tile
+        ext = side.lite_sm100_ext()
+        if ext.cannot(bn, cl, ka, ar, split, budget, S, M):
+            return None
+        lrun = ext.run
+        return lambda a, w, out: lrun(a, w, out, bn, cl, ka, ar, split, budget, group, S, True)
     bn, cl, ka, ar, splits, group = fitted(args, M)
     ext = side.sm100_plan_ext()
     if ext.cannot(bn, cl, ka, S, splits, ar):
@@ -145,11 +167,24 @@ def seg_ok(M: int, mt: int, S: int) -> bool:
     return 16 * mt >= M and ((S == 1 and mt in (1, 2, 4, 8)) or (S in (2, 4) and mt in (1, 2)))
 
 
-def candidates(M: int, N: int, K: int, S: int, f32: bool, configs) -> list[str]:
+def candidates(M: int, N: int, K: int, S: int, f32: bool, configs, lite_configs=()) -> list[str]:
     """Every plan worth timing on this shape (the tuner's list). ``configs``: the compiled ``(bn, cl, ka, ar)``
-    of ``Side.sm100_plan_ext().configs()``. Pair tiles only above one 128-row tile; short-A stages only where M fits;
-    K splits only where the output tiles leave the machine idle (M <= 256)."""
+    of ``Side.sm100_plan_ext().configs()``; ``lite_configs``: ``Side.lite_sm100_ext().configs()`` rows
+    ``(bn, cl, ka, ar, split, budget, ...)``. Pair tiles only above one 128-row tile (light pairs: above ``ar``
+    rows); short-A stages only where M fits; K splits only where the output tiles leave the machine idle
+    (M <= 256)."""
     out = ["auto"]
+    have = {tuple(c[:6]) for c in lite_configs}
+    for bn, cl, ka, ar, split, budget, *_ in lite_configs:
+        spc = S // split if S % split == 0 else 0
+        cols = spc * bn + (16 if bn % 32 else 0)
+        if spc < 1 or spc > 4 or (cl == 1 and ar < FULL_ROWS and M > ar) or cols > (256 if budget <= 110 else 512):
+            continue
+        if cl == 1 and ar < FULL_ROWS and (bn, cl, ka, FULL_ROWS, split, budget) not in have:
+            continue   # the table's pick serves up to the next measured M, widened to full-height stages above ar
+        if cl == 2 and M <= ar:
+            continue   # the pair's second CTA would hold no row
+        out.append(f"l{bn}:{cl}:{ka}:{ar}:{split}:{budget}")
     if M <= 256:
         out.append("dec")
     mt = 1 if M <= 16 else 2 if M <= 32 else 4 if M <= 64 else 8

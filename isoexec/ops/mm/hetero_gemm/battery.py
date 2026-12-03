@@ -312,7 +312,8 @@ def launch_plans(side: Side) -> dict:
 
 def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
     """The Blackwell side's plans (``plans_sm100.py``): every compiled owned tcgen05 configuration at every split
-    count it can take, short-A stages where M fits them, the PDL decode launch, and what ``plans_sm100.pick`` serves
+    count it can take, short-A stages where M fits them, the PDL decode launch, the segment-fused mma.sync launch,
+    every light tcgen05 configuration, and what ``plans_sm100.pick`` serves
     == the literal reference, bf16 and fp32 roots; then every plan the tuned table names, on its own (N, K, S) at its
     measured Ms and between them (vs the vendored path, which the oracle certifies)."""
     from isoexec.ops.mm.hetero_gemm import plans_sm100
@@ -362,6 +363,28 @@ def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
                             ran.add(plan)
                             seg_ran += 1
                             t.eq(out, ref, f"{tag}:{plan}")
+    # the light tcgen05 launch (csrc/sm100/lite_sm100.cu): every compiled configuration (one CTA or a cta_group::2
+    # pair per segment group, the tree folded across the cluster) at every M it takes, short-A stages included
+    lite = side.lite_sm100_ext()
+    lite_configs = [tuple(c[:6]) for c in lite.configs()]
+    lite_ran = 0
+    for N, K, S in PLAN_SHAPES:
+        w = _rand((N, K), 4700 + N + K, K ** -0.5)
+        for M in PLAN_MS:
+            a = _rand((M, K), 5700 + M + K)
+            for f32 in (False, True):
+                dt = torch.float32 if f32 else torch.bfloat16
+                ref = side.reference(a, w, dt, segments=S)
+                tag = f"lite[M={M},N={N},K={K},S={S},{'f32' if f32 else 'bf16'}]"
+                for bn, cl, ka, ar, split, budget in lite_configs:
+                    if lite.cannot(bn, cl, ka, ar, split, budget, S, M):
+                        continue
+                    plan = f"l{bn}:{cl}:{ka}:{ar}:{split}:{budget}"
+                    out = torch.full((M, N), float("nan"), dtype=dt, device=a.device)
+                    if plans_sm100.run(side, plan, a, w, out, S):
+                        ran.add(plan)
+                        lite_ran += 1
+                        t.eq(out, ref, f"{tag}:{plan}")
     tuned = 0
     for key, rows in plans_sm100.table().items():
         N, K, S, kind = key.split(",")
@@ -379,7 +402,7 @@ def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
             t.eq(side.gemm(a, w, dt, segments=S), want, f"tuned[{key}]M{M}:{plans_sm100.pick(M, N, K, S, f32)}")
     return t.done(plans=len(ran), plan_kinds=sorted({p.split(":")[0] for p in ran}),
                   short_a=sum(1 for p in ran if p.startswith("t") and plans_sm100.parse(p)[4] < 128),
-                  segment_fused_checks=seg_ran, tuned_points=tuned)
+                  segment_fused_checks=seg_ran, lite_checks=lite_ran, tuned_points=tuned)
 
 
 #: 27B column (unsharded-K) weights [N, K = 5120] and the Ms / operand scales of the family comparison.

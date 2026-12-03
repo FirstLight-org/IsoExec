@@ -94,6 +94,7 @@ def tune(only: str, margin: float, m_grid=M_GRID, *, labels=(), screen_rounds=3,
          checkpoint=None) -> dict:
     side = binding.side("sm100")
     configs = [tuple(c) for c in side.sm100_plan_ext().configs()]
+    lite_configs = [tuple(c) for c in side.lite_sm100_ext().configs()]
     result, bad = {}, []
 
     def done():
@@ -130,7 +131,7 @@ def tune(only: str, margin: float, m_grid=M_GRID, *, labels=(), screen_rounds=3,
                         return None
                 return graph_us(lambda i: fn(xs[i % copies][:M], ws[i % copies], outs[i % copies]), copies, r)
 
-            for plan in plans_sm100.candidates(M, N, K, S, f32, configs):
+            for plan in plans_sm100.candidates(M, N, K, S, f32, configs, lite_configs):
                 try:
                     if plan != "auto":
                         out = torch.full((M, N), float("nan"), dtype=odt, device="cuda")
