@@ -98,13 +98,16 @@ Sleep mode also changes the load. Inside `load_model` vLLM routes every allocati
 gives none of a pool's freed memory back to the driver while allocations are routed to it. The engine allocates and
 frees a lot while it loads. The first row's kernel warm-up launches 15 signatures on zero operands, packing lays every
 row's experts out again, and each row releases its routed holders once their packed operands exist. Without sleep
-mode each of these goes back through `empty_cache`, but a sleep-mode load held all of them and ran out of memory on
-B14 at EP 1 while packing its first row, with about 46 GiB of warm-up blocks and the holders of every row still held.
+mode each of these goes back through `empty_cache`. A sleep-mode load held them instead and ran out of memory on B14
+at EP 1 while packing its first row, with about 46 GiB of warm-up blocks still held, and past the warm-up every row's
+released holders would have stayed held too.
 Two changes, both inactive without sleep mode, make the sleep-mode load give back what it frees. The Parameters get a
 cumem pool of their own, every component prepares its engine execution in another, and after each component the
 Parameters' pool returns what that component released (`weights_sleep.weights_subpool`, built on vLLM's nested
 `use_memory_pool` and its `_trim`). The warm-up runs each signature in a scratch scope (`core/scratch.py`) that
-the vLLM plugin sets to the same pool, so each signature's operands go back when it ends.
+the vLLM plugin sets to the same pool, so each signature's operands go back when it ends. With both, B14 loads at
+EP 1 in sleep mode. The engine process peaks at 129 GiB on the device during the warm-up, and its live memory stays
+at about 99 GiB while the rows pack, each row adding 6.7 GiB of packed operands and releasing 6.7 GiB of holders.
 
 The level-2 gates on B14 at EP 1 run on one card. Before every sleep the harness overwrites each byte the sleep may
 discard with 0xFF, so a byte the update failed to rewrite would show in the digests whether or not the remapped pages
