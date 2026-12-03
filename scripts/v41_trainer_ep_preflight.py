@@ -20,9 +20,12 @@ Per MoE layer and microbatch:
 * IsoExec: the fixed-order exchange that ``moe/deepseek_v41_sm100/ep.py`` runs, through ``ep_fixed_order`` as it
   is. Forward is ``_plan_routes`` (the counts all-to-all), ``dispatch_all`` (BF16 rows, int64 owner-local ids, FP32
   route weights; the shared slot goes to the home rank itself) and ``ret`` (BF16 roots). Backward is
-  ``dispatch_rows`` (BF16 dY), ``ret`` (FP32 dX rows) and ``ret`` (FP32 route-weight gradients). With ``fp8`` in
-  ``--payloads`` the forward also runs once with E4M3 codes and UE8M0 1x32 scales in place of the BF16 rows (the
-  backward stays the BF16 STE one).
+  ``dispatch_rows`` (BF16 dY), ``ret`` (BF16 dX rows, the precision native's dispatcher carries them in) and ``ret``
+  (FP32 route-weight gradients). With ``fp8`` in ``--payloads`` the low-bit trainer's exchange
+  (``lowbit_training.ep_moe_train_lowbit`` over ``ep_lowbit.FixedOrder``) is timed too: the forward with E4M3 codes
+  and UE8M0 1x32 scales in place of the BF16 rows, and its straight-through backward, which rebuilds the plan (the
+  counts all-to-all), dispatches the BF16 x rows again with their ids and weights (the owners recompute FC1),
+  dispatches BF16 dY and returns BF16 dX rows (the route-weight gradient is computed at home).
 * native: Megatron-Core's ``MoEAlltoAllTokenDispatcher`` (SkyRL's ``moe_token_dispatcher_type=alltoall``) with
   identity experts that apply the route weight. Forward is preprocess (the counts all-gather), permute, the token
   and probability all-to-alls and the sort by local expert, then the unsort, the combine all-to-all and the
@@ -31,10 +34,12 @@ Per MoE layer and microbatch:
 
 Replicated gradients:
 
-* IsoExec: ``ep_fixed_order.reduce_replicated_grads`` as ``ep_moe_train``'s backward calls it, once per MoE layer and
-  microbatch: ``ordered_sum`` (a rank-ordered all-gather and FP32 adds) over the EP group of the router's FP32
-  gradient and the shared expert's BF16 gate_up and down gradients. At EP < world Megatron then reduces these
-  tensors once per step as expert tensors over the expert data-parallel group (an FP32 all-reduce, timed too).
+* IsoExec: once per optimizer step, the trainer's finalizer (``collectives/ep_step_sum``): every MoE layer's router
+  and shared-expert FP32 ``main_grad`` (each rank's partial, accumulated over the step's microbatches), one packed
+  site per layer of the plan, summed over the EP group in rank order (``ordered_sum``'s owner form: one all-to-all
+  of columns, FP32 adds at each column's owner, one all-gather) by ``sum_main_grads`` itself. At EP < world Megatron
+  then reduces these tensors once per step as expert tensors over the expert data-parallel group (an FP32
+  all-reduce, timed too).
 * native: once per step, an NCCL FP32 all-reduce over DP of the native per-rank shard of the same tensors (the
   router whole, the shared expert's 1/TP shard; ``grad_reduce_in_fp32``). Megatron's distributed optimizer
   reduce-scatters instead and all-gathers BF16 parameters after the step, about three quarters of these bytes.
@@ -151,7 +156,9 @@ def wire(hidden, experts, *, fp8=False):
     ``back`` owner -> home along the receive splits."""
     rows = hidden + hidden // 32 if fp8 else 2 * hidden          # E4M3 codes + UE8M0 1x32 scales, or BF16
     return {"isoexec_forward": {"out": rows + 8 + 4, "back": 2 * hidden, "counts": 8},
-            "isoexec_backward": {"out": 2 * hidden, "back": 4 * hidden + 4, "counts": 0},
+            "isoexec_backward": {"out": 2 * hidden, "back": 2 * hidden + 4, "counts": 0},
+            # low-bit STE: the plan again, x rows + ids + weights and dY out, dX back (dp at home)
+            "isoexec_lowbit_backward": {"out": 4 * hidden + 8 + 4, "back": 2 * hidden, "counts": 8},
             "native_forward": {"out": 2 * hidden + 4, "back": 2 * hidden, "counts": 8 * experts},
             "native_backward": {"out": 2 * hidden, "back": 2 * hidden + 4, "counts": 0}}
 
@@ -170,12 +177,12 @@ def pass_bytes(spec, send, recv, me, hosts):
 
 
 def replicated_bytes(experts, hidden, inter, ep, dp, edp, tp, moe_layers):
-    """Elements and bytes each rank sends for the replicated router + shared-expert gradients."""
-    partial = experts * hidden * 4 + 2 * inter * hidden * 2 + hidden * inter * 2   # FP32 router, BF16 shared
+    """Elements and bytes each rank sends for the replicated router + shared-expert gradients per step."""
     whole = experts * hidden + 3 * inter * hidden
     native = experts * hidden + 3 * inter * hidden // tp
-    return {"isoexec_partial_bytes": partial,
-            "isoexec_bytes_per_call": (ep - 1) * partial,                  # ring all-gather of every partial
+    return {"isoexec_elements": moe_layers * whole,                      # FP32 main_grad, every MoE layer
+            # the owner form: (EP - 1) / EP of the columns out to their owners, the owned columns to every peer
+            "isoexec_bytes": 2 * moe_layers * whole * 4 * (ep - 1) // ep,
             "isoexec_edp_elements": moe_layers * whole if edp > 1 else 0,
             "isoexec_edp_bytes": 2 * moe_layers * whole * 4 * (edp - 1) // edp,
             "native_elements": moe_layers * native,
@@ -186,23 +193,18 @@ def project(exchange, sums, *, microbatches, moe_layers, logprob_passes):
     """Seconds of communication per optimizer step for each arm, at each microbatch size."""
     out = []
     m_l = microbatches * moe_layers
-    iso_sum = (m_l * sums["isoexec"]["per_call"]["median_ms"] + sums["isoexec_edp"]["median_ms"]) / 1e3
-    once = (moe_layers * sums["isoexec"]["per_call"]["median_ms"] + sums["isoexec_edp"]["median_ms"]) / 1e3
+    iso_sum = (sums["isoexec"]["per_step"]["median_ms"] + sums["isoexec_edp"]["median_ms"]) / 1e3   # once per step
     nat_sum = sums["native"]["median_ms"] / 1e3
     for e in exchange:
         p = {"tokens": e["tokens"]}
-        bwd_iso = e["isoexec"]["backward"]["median_ms"]
-        for arm, fwd, bwd, rs in (
-                ("isoexec", e["isoexec"]["forward"]["median_ms"], bwd_iso, iso_sum),
-                ("isoexec_fp8", e["isoexec_fp8"]["forward"]["median_ms"] if "isoexec_fp8" in e else None, bwd_iso,
-                 iso_sum),
-                ("native", e["native"]["forward"]["median_ms"], e["native"]["backward"]["median_ms"], nat_sum)):
-            if fwd is None:
-                continue
+        arms = [("isoexec", e["isoexec"], iso_sum), ("native", e["native"], nat_sum)]
+        if "isoexec_fp8" in e:
+            arms.insert(1, ("isoexec_fp8", e["isoexec_fp8"], iso_sum))
+        for arm, x, rs in arms:
+            fwd, bwd = x["forward"]["median_ms"], x["backward"]["median_ms"]
             q = {"exchange": m_l * (fwd + bwd) / 1e3, "forward_only_pass": m_l * fwd / 1e3, "replicated_sum": rs}
             q["step"] = q["exchange"] + logprob_passes * q["forward_only_pass"] + q["replicated_sum"]
             p[arm] = q
-        p["isoexec"]["replicated_sum_once_per_step"] = once
         p["ratio"] = _ratio(p["isoexec"]["step"], p["native"]["step"])
         if "isoexec_fp8" in p:
             p["ratio_fp8"] = _ratio(p["isoexec_fp8"]["step"], p["native"]["step"])
@@ -233,6 +235,8 @@ def compare(exchange, projection, max_ratio):
         if "isoexec_fp8" in e:
             add(f"exchange_forward_fp8@{t}", e["isoexec_fp8"]["forward"]["median_ms"], n["forward"]["median_ms"],
                 "ms per MoE layer")
+            add(f"exchange_backward_lowbit@{t}", e["isoexec_fp8"]["backward"]["median_ms"],
+                n["backward"]["median_ms"], "ms per MoE layer")
         for phase in ("forward", "backward"):          # the collectives alone, without each arm's local work
             if "a2a_median_ms" in i[phase] and "a2a_median_ms" in n[phase]:
                 add(f"exchange_{phase}_a2a@{t}", i[phase]["a2a_median_ms"], n[phase]["a2a_median_ms"],
@@ -470,7 +474,7 @@ def exchange(a, shapes, ctx, tokens):
     n = sum(recv)
     roots = torch.randn(n, H, device=dev, dtype=torch.bfloat16)
     dy = torch.randn(T, H, device=dev, dtype=torch.bfloat16)
-    l_dx = torch.randn(n, H, device=dev, dtype=torch.float32)
+    l_dx = torch.randn(n, H, device=dev, dtype=torch.bfloat16)
     l_dp = torch.randn(n, device=dev, dtype=torch.float32)
 
     def iso_forward(_, fp8=False):
@@ -486,6 +490,13 @@ def exchange(a, shapes, ctx, tokens):
         epf.dispatch_rows(rt, comm, dy)
         epf.ret(rt, comm, l_dx)
         epf.ret(rt, comm, l_dp)
+
+    def iso_backward_lowbit(_):
+        rt = epf._plan_routes(ids_ext, owner_tab, comm)
+        lids = local_tab.index_select(0, ids_ext.reshape(-1))
+        epf.dispatch_all(rt, comm, x, lids, probs_ext.reshape(-1))
+        epf.dispatch_rows(rt, comm, dy)
+        epf.ret(rt, comm, l_dx)
 
     # native: the same routing as a [T, E] map; its splits are IsoExec's without the shared slot at home
     nsend, nrecv = list(send), list(recv)
@@ -541,18 +552,19 @@ def exchange(a, shapes, ctx, tokens):
         out["isoexec"] = {"forward": timed(iso_forward, a, clock=clock),
                           "backward": timed(iso_backward, a, pre=lambda: rt, clock=clock)}
         if "fp8" in a.payloads:
-            out["isoexec_fp8"] = {"forward": timed(lambda s: iso_forward(s, fp8=True), a, clock=clock)}
+            out["isoexec_fp8"] = {"forward": timed(lambda s: iso_forward(s, fp8=True), a, clock=clock),
+                                  "backward": timed(iso_backward_lowbit, a, clock=clock)}
         out["native"] = {"forward": timed(native_fwd, a, clock=clock),
                          "backward": timed(native_bwd, a, pre=native_bwd_pre, clock=clock)}
-    spec = {"isoexec": wire(H, E), "isoexec_fp8": wire(H, E, fp8=True), "native": wire(H, E)}
+    bf16, fp8 = wire(H, E), wire(H, E, fp8=True)
+    spec = {"isoexec": (bf16["isoexec_forward"], bf16["isoexec_backward"]),
+            "isoexec_fp8": (fp8["isoexec_forward"], fp8["isoexec_lowbit_backward"]),
+            "native": (bf16["native_forward"], bf16["native_backward"])}
     for arm, splits in (("isoexec", (send, recv)), ("isoexec_fp8", (send, recv)), ("native", (nsend, nrecv))):
         if arm not in out:
             continue
-        side = "native" if arm == "native" else "isoexec"
-        for phase in ("forward", "backward"):
-            if phase not in out[arm]:
-                continue
-            off, xh = pass_bytes(spec[arm][f"{side}_{phase}"], *splits, ep_rank, hosts)
+        for phase, pass_spec in zip(("forward", "backward"), spec[arm]):
+            off, xh = pass_bytes(pass_spec, *splits, ep_rank, hosts)
             out[arm][phase].update(bytes_off_rank=worst(off), bytes_cross_host=worst(xh))
         if "backward" in out[arm]:
             o = out[arm]
@@ -574,22 +586,34 @@ def exchange(a, shapes, ctx, tokens):
 
 
 def replicated_sums(a, shapes, ctx):
-    """IsoExec's per-call ordered EP sum (and per-step EDP all-reduce); native's per-step DP all-reduce."""
+    """IsoExec's per-step ordered EP sum as the trainer's finalizer runs it (``ep_step_sum``: the plan's sites over
+    every MoE layer's router and shared-expert FP32 ``main_grad``, then ``sum_main_grads``) and, at EP < world, the
+    per-step EDP all-reduce; native's per-step DP all-reduce."""
     import torch
     import torch.distributed as dist
-    from isoexec.ops.moe import ep_fixed_order as epf
+    from isoexec.ops.collectives import ep_step_sum
 
     H, E, I, L = shapes["hidden"], shapes["experts"], shapes["moe_intermediate"], shapes["moe_layers"]
     tp, ep, dp, edp = ctx["tp"], ctx["ep"], ctx["dp"], ctx["edp"]
     iters = max(3, a.iters // 2)
-    def ordered_ep_sum():
-        comm = epf.DistComm(ctx["ep_group"])
-        emap = epf.ExpertMap.contiguous(E, ep)
-        router = torch.randn(E, H, device="cuda", dtype=torch.float32) * 1e-6
-        gate_up = torch.randn(1, 2 * I, H, device="cuda", dtype=torch.bfloat16) * 1e-3   # the shared slot (last)
-        down = torch.randn(1, H, I, device="cuda", dtype=torch.bfloat16) * 1e-3
-        return timed(lambda _: epf.reduce_replicated_grads(comm, emap, router, gate_up, down), a, warmup=1,
-                     iters=iters)
+
+    def per_step_ep_sum():
+        module, params = torch.nn.Module(), torch.nn.ParameterList()
+        for _ in range(L):                       # router [E, H]; shared w1, w3 [I, H] and w2 [H, I]
+            for shape in ((E, H), (I, H), (I, H), (H, I)):
+                p = torch.nn.Parameter(torch.empty(shape, device="meta", dtype=torch.bfloat16))
+                p.main_grad = torch.randn(shape, device="cuda", dtype=torch.float32) * 1e-6
+                params.append(p)
+        module.params = params
+        ep_step_sum.register(list(params), ctx["ep_group"])
+        plan = ep_step_sum.plan([module])
+        if plan.mode != ep_step_sum.PER_STEP:
+            raise RuntimeError(f"the per-step EP sum did not resolve: {plan}")
+        timing = timed(lambda _: ep_step_sum.sum_main_grads(plan.sites), a, warmup=1, iters=iters)
+        record = {"sites": len(plan.sites), "elements": plan.elements}
+        for p in params:
+            del p.main_grad
+        return timing, record
 
     def allreduce(group, size, elements):
         if size == 1:
@@ -597,19 +621,17 @@ def replicated_sums(a, shapes, ctx):
         grads = [torch.randn(elements, device="cuda", dtype=torch.float32) * 1e-6 for _ in range(L)]
         return timed(lambda _: [dist.all_reduce(t, group=group) for t in grads], a, warmup=1, iters=iters)
 
-    per_call = ordered_ep_sum()
+    per_step, plan = per_step_ep_sum()
     torch.cuda.empty_cache()
-    chunk = 262144             # ordered_sum's default chunk: one all-gather per chunk of every tensor
-    calls = sum(-(-numel // chunk) for numel in (E * H, 2 * I * H, H * I))
     edp_stats = allreduce(ctx["edp_group"], edp, E * H + 3 * I * H)
     torch.cuda.empty_cache()
     nat = allreduce(ctx["dp_group"], dp, E * H + 3 * I * H // tp)
     torch.cuda.empty_cache()
     b = replicated_bytes(E, H, I, ep, dp, edp, tp, L)
-    return {"isoexec": {"per_call": per_call, "cadence": "every MoE layer of every microbatch (ep_moe_train backward)",
-                        "group": ep, "partial_bytes": b["isoexec_partial_bytes"],
-                        "bytes_off_rank_per_call": b["isoexec_bytes_per_call"], "nccl_all_gathers_per_call": calls,
-                        "dtypes": "router FP32 [E, H]; shared gate_up BF16 [2I, H] and down BF16 [H, I]"},
+    return {"isoexec": {"per_step": per_step, "group": ep, **plan, "bytes_off_rank": b["isoexec_bytes"],
+                        "cadence": "once per optimizer step (the trainer's finalizer: ep_step_sum.sum_main_grads)",
+                        "dtypes": "FP32 main_grad: router [E, H], shared w1 / w3 [I, H] and w2 [H, I]; one site "
+                                  "per MoE layer, ordered_sum's owner form"},
             "isoexec_edp": dict(edp_stats, group=edp, elements=b["isoexec_edp_elements"],
                                 bytes_off_rank=b["isoexec_edp_bytes"], cadence="once per step"),
             "native": dict(nat, group=dp, elements=b["native_elements"], bytes_off_rank=b["native_bytes"],
@@ -756,21 +778,21 @@ def report(r, a):
                 f"{i['GBps']:.1f} GB/s; native {_mib(n['forward'], n['backward'])}, fwd {_ms(n['forward'])} + bwd "
                 f"{_ms(n['backward'])} = {n['GBps']:.1f} GB/s")
         if "isoexec_fp8" in e:
-            f = e["isoexec_fp8"]["forward"]
-            line += f"; IsoExec FP8 fwd {_mib(f)} in {_ms(f)}"
+            f, g = e["isoexec_fp8"]["forward"], e["isoexec_fp8"]["backward"]
+            line += f"; IsoExec low-bit {_mib(f, g)}, FP8 fwd {_ms(f)} + STE bwd {_ms(g)}"
         print(line, flush=True)
     s = r["replicated_grads"]
     i, d, n = s["isoexec"], s["isoexec_edp"], s["native"]
-    print(f"{P} replicated grads: IsoExec ordered EP{i['group']} sum {i['bytes_off_rank_per_call'] / 2**20:.0f} MiB in "
-          f"{_ms(i['per_call'])} per MoE layer per microbatch ({i['nccl_all_gathers_per_call']} all-gathers), EDP"
-          f"{d['group']} all_reduce {d['median_ms']:.1f} ms per step; native DP{n['group']} all_reduce "
-          f"{n['bytes_off_rank'] / 2**30:.2f} GiB in {_ms(n)} per step", flush=True)
+    print(f"{P} replicated grads per step: IsoExec ordered EP{i['group']} sum of {i['sites']} sites "
+          f"({i['elements'] / 1e6:.0f}M FP32) {i['bytes_off_rank'] / 2**30:.2f} GiB in {_ms(i['per_step'])}, EDP"
+          f"{d['group']} all_reduce {d['median_ms']:.1f} ms; native DP{n['group']} all_reduce "
+          f"{n['bytes_off_rank'] / 2**30:.2f} GiB in {_ms(n)}", flush=True)
     for p in r["projection_s"]:
         i, n = p["isoexec"], p["native"]
         ratio = f"{p['ratio']:.3f}" if p["ratio"] is not None else "n/a (native has no such traffic)"
         line = (f"{P} projected per step at {p['tokens']} tokens/microbatch: IsoExec {i['step']:.2f} s (F+B exchange "
-                f"{i['exchange']:.2f} + {a.logprob_passes} logprob pass {i['forward_only_pass']:.2f} + replicated sums "
-                f"{i['replicated_sum']:.2f}; once per step would be {i['replicated_sum_once_per_step']:.2f}), native "
+                f"{i['exchange']:.2f} + {a.logprob_passes} logprob pass {i['forward_only_pass']:.2f} + replicated sum "
+                f"{i['replicated_sum']:.2f}), native "
                 f"{n['step']:.2f} s (F+B exchange {n['exchange']:.2f} + {a.logprob_passes} logprob pass "
                 f"{n['forward_only_pass']:.2f} + all_reduce {n['replicated_sum']:.2f}); IsoExec/native {ratio}")
         if p.get("ratio_fp8") is not None:
