@@ -88,6 +88,16 @@
 #include "hetero_segtree.cuh"
 #include "hetero_varlen.cuh"
 
+// The module is built once per device family (one -gencode each), and __CUDA_ARCH_LIST__ names that family in both
+// the host and the device pass. DECODE_BLACKWELL (sm_100a build) compiles the Blackwell-only parts: the split leaf
+// and the hybrid launch, the leaf's second producer warp, the combine kernel's batched loads. The sm_90a build
+// compiles none of them: its device code is the code these parts were added to, unchanged.
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1000
+#define DECODE_BLACKWELL 1
+#else
+#define DECODE_BLACKWELL 0
+#endif
+
 namespace hetero_attn_decode {
 namespace {
 
@@ -112,14 +122,18 @@ struct Geo {
 //: NWG == 1 runs two CTAs per SM (the per-warpgroup tile loop is latency-bound; a second CTA overlaps its
 //: phases), so its ring is 3 slots -- unless DEEP: when the grid has no more CTAs than SMs, one CTA per SM with a
 //: 6-slot ring (a lone CTA is bound by its bytes in flight). NWG >= 2 runs one CTA per SM with a deeper ring.
-//: A one-CTA-per-SM ring is fed by TWO producer warps, one for the K chunks and one for the V chunks (a 6-slot ring
-//: gives each its own three slots): one warp's TMA stream tops out near 80 GB/s on B200, the rate a lone CTA was
-//: bound by; two streams reach about twice that. The 3-slot ring shares its slots between K and V, so one warp.
+//: sm_100a: a one-CTA-per-SM ring is fed by TWO producer warps, one for the K chunks and one for the V chunks (a
+//: 6-slot ring gives each its own three slots): one warp's TMA stream tops out near 80 GB/s on B200, the rate a lone
+//: CTA was bound by; two streams reach about twice that. The 3-slot ring shares its slots between K and V, so one.
 template <int D, int NWG, int DEEP>
 struct Cfg {
   static constexpr int kCtasPerSm = (NWG == 1 && !DEEP) ? 2 : 1;
   static constexpr int kSlots = NWG == 1 ? (DEEP ? 6 : 3) : 6;
+#if DECODE_BLACKWELL
   static constexpr int kProducers = kSlots % 2 == 0 ? 2 : 1;      // producer warps (TMA issue)
+#else
+  static constexpr int kProducers = 1;
+#endif
   static constexpr int kThreads = 128 * NWG + 32 * kProducers;
   static constexpr size_t kKvBytes = size_t(kSlots) * kSlotBytes;
   // per warpgroup: P bf16 [16][kPb], p fp32 [16][kPs], partial maxima [4][16], alpha [16], L [16]
@@ -143,10 +157,12 @@ struct Params {
   int nrb;             // CTAs per (sequence, kv head, segment): packed rows are split into blocks of 16 NWG rows
   int nseq;
   float scale_log2;
+#if DECODE_BLACKWELL
   int hybrid;          // > 0: hybrid launch (one segment, <= 16 rows): the plan below picks the long items
   int hyb_alpha10;     // plan constants (ownership only): latency factor x10,
   int hyb_cap;         // most split clusters
   int hyb_sms;         // SMs of the device
+#endif
 };
 
 /** Lengths of work item b's sequence, read on the device (dense: arithmetic). */
@@ -182,6 +198,7 @@ __device__ __forceinline__ int row_border(const Params& p, const SeqInfo& s, int
   if (r >= s.q_len * p.ratio) return 0;
   return seq_border(s, r / p.ratio, p.vl.causal);
 }
+#if DECODE_BLACKWELL
 // ------------------------------------------------------------------------------------------------ hybrid plan
 //: A large decode grid (more items than the SMs serve as clusters) lasts as long as its longest item: a lone
 //: 3328-key item takes 50 us in the leaf, while the whole call's bytes need about 20. The hybrid launch serves the
@@ -284,6 +301,7 @@ __device__ int hybrid_pick(const Params& p, int t0, int T, int k, int* red) {
   __syncthreads();
   return red[2 * NW];
 }
+#endif  // DECODE_BLACKWELL
 
 __device__ __forceinline__ int64_t lse_index(const Params& p, const SeqInfo& s, int b, int i, int h) {
   if (p.vl.cu_q == nullptr) return (int64_t(b) * p.Hq + h) * p.Sq + i;
@@ -360,9 +378,11 @@ __global__ void __launch_bounds__(Cfg<D, NWG, DEEP>::kThreads, Cfg<D, NWG, DEEP>
   constexpr int kR = kQk / kPv; // S steps issued per PV step in the interleaved phase
   static_assert(kQk % kPv == 0, "interleave");
 
+#if DECODE_BLACKWELL
   // Hybrid launch: the split grid (a programmatic dependent of this one, released here) serves the plan's long
   // sequences on the SMs this grid leaves free.
   if (p.hybrid > 0) asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
 
   // ---- work item (CTA-uniform; everything about its lengths is read here, on the device)
   const int ks = blockIdx.x, hkv = blockIdx.y / p.nrb, b = blockIdx.z;
@@ -376,11 +396,13 @@ __global__ void __launch_bounds__(Cfg<D, NWG, DEEP>::kThreads, Cfg<D, NWG, DEEP>
   const int t0 = ks * p.seg_tiles;
   const int t1 = min(t0 + p.seg_tiles, (bmax + kT - 1) / kT) - 1;
   const int nt = t1 - t0 + 1;  // CTA-uniform; <= 0 when no row of the CTA has a key in segment ks
+#if DECODE_BLACKWELL
   if (p.hybrid > 0 && nt > kHybMinTiles) {  // CTA-uniform; a long sequence is served by the split grid
     __shared__ int hyb_red[2 * (C::kThreads / 32) + 1];
     const int mine = int(threadIdx.x) < p.nseq ? hyb_tiles(p, threadIdx.x) : 0;
     if (nt > hybrid_threshold<C::kThreads>(p, mine, hyb_red)) return;
   }
+#endif
   if (nt <= 0 && ks > 0) return;  // nothing to compute and nothing to write (rows without keys: the ks == 0 item)
 
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -428,6 +450,7 @@ __global__ void __launch_bounds__(Cfg<D, NWG, DEEP>::kThreads, Cfg<D, NWG, DEEP>
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+#if DECODE_BLACKWELL
   if (wg == NWG) {  // ---- producer warp(s): walk the chunk sequence, gated by the empty barriers; no compute
     // kProducers == 2: warp 0 issues the K chunks (even c), warp 1 the V chunks (odd c); with an even slot count a
     // slot only ever holds one kind, so each warp waits on its own slots' empty barriers only.
@@ -440,6 +463,16 @@ __global__ void __launch_bounds__(Cfg<D, NWG, DEEP>::kThreads, Cfg<D, NWG, DEEP>
     }
     return;
   }
+#else
+  if (wg == NWG) {  // ---- producer warp: walks the chunk sequence, gated by the empty barriers; no compute
+    if (lane == 0 && nt > 0) {
+      asm volatile("prefetch.tensormap [%0];\n" ::"l"(reinterpret_cast<uint64_t>(&kmap)) : "memory");
+      asm volatile("prefetch.tensormap [%0];\n" ::"l"(reinterpret_cast<uint64_t>(&vmap)) : "memory");
+      for (int c = 0; c < 2 * nt; ++c) issue_chunk(c);
+    }
+    return;
+  }
+#endif
 
   // Q A-fragments in registers: rows g, g+8 of the warpgroup; features 16 kk + 2 qd (+8). Padding rows -> 0.
   uint32_t qreg[kQk][4];
@@ -1049,7 +1082,8 @@ __global__ void __launch_bounds__(128) decode_combine_kernel(const Params p) {
   const int64_t base = orow * p.nseg;
   SegTreeCounter<LaneNode<D>> ctr;
   ctr.init();
-  // Leaves in batches of kBatch: the batch's loads are all in flight before its first merge (the leaves are
+#if DECODE_BLACKWELL
+  // sm_100a: leaves in batches of kBatch: the batch's loads are all in flight before its first merge (the leaves are
   // independent reads; one batch costs one memory latency instead of kBatch).
   constexpr int kBatch = 8;
   for (int k0 = 0; k0 < n_r; k0 += kBatch) {
@@ -1078,6 +1112,27 @@ __global__ void __launch_bounds__(128) decode_combine_kernel(const Params p) {
       }
     }
   }
+#else
+  float4 ov[kF / 4];
+#pragma unroll
+  for (int e = 0; e < kF / 4; ++e) ov[e] = *reinterpret_cast<const float4*>(p.part_o + base * D + kF * lane + 4 * e);
+  float2 ml = *reinterpret_cast<const float2*>(p.part_ml + base * 2);
+  for (int kseg = 0; kseg < n_r; ++kseg) {
+    LaneNode<D> leaf;
+    leaf.M = ml.x; leaf.L = ml.y;
+#pragma unroll
+    for (int e = 0; e < kF / 4; ++e) {
+      leaf.o[4 * e] = ov[e].x; leaf.o[4 * e + 1] = ov[e].y; leaf.o[4 * e + 2] = ov[e].z; leaf.o[4 * e + 3] = ov[e].w;
+    }
+    if (kseg + 1 < n_r) {  // prefetch the next leaf before merging this one
+#pragma unroll
+      for (int e = 0; e < kF / 4; ++e)
+        ov[e] = *reinterpret_cast<const float4*>(p.part_o + (base + kseg + 1) * D + kF * lane + 4 * e);
+      ml = *reinterpret_cast<const float2*>(p.part_ml + (base + kseg + 1) * 2);
+    }
+    ctr.push(leaf, merge);
+  }
+#endif
   const LaneNode<D>& r = ctr.finish(merge);
   const float inv = finalize_inv(r.L);
 #pragma unroll
@@ -1092,7 +1147,9 @@ __global__ void __launch_bounds__(128) decode_combine_kernel(const Params p) {
 
 // ------------------------------------------------------------------------------------------------ split leaf (sm_100a)
 
+#if DECODE_BLACKWELL
 #include "split.cuh"
+#endif
 
 // ------------------------------------------------------------------------------------------------ host
 
@@ -1213,6 +1270,7 @@ void launch_rows(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, 
   kern<<<grid, C::kThreads, smem, stream>>>(p, km, vm);
 }
 
+#if DECODE_BLACKWELL
 template <int V, int C>
 void launch_split(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, dim3 grid, cudaStream_t stream) {
   auto kern = split::decode_split_kernel<V, C>;
@@ -1291,6 +1349,7 @@ int cc_major(int device) {
   if (!major[device]) cudaDeviceGetAttribute(&major[device], cudaDevAttrComputeCapabilityMajor, device);
   return major[device];
 }
+#endif  // DECODE_BLACKWELL
 
 //: 0 (default): leaf layout chosen by rows and grid size; 1: always the warpgroup leaf (decode_leaf_kernel);
 //: 2: always the row-owner leaf (decode_rows_kernel). Ownership only (bits never depend on it).
@@ -1315,6 +1374,7 @@ int sm_count(int device) {
 template <int V, int D>
 void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, int device, cudaStream_t stream) {
   constexpr int kT = Geo<D>::kT;
+#if DECODE_BLACKWELL
   if constexpr (D == 256) {
     // Split leaf: a cluster of C CTAs per work item (sequence, kv head, segment, 16 rows) when the items alone would
     // leave SMs idle. C = the largest cluster size whose clusters all fit at once.
@@ -1356,6 +1416,7 @@ void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, 
       }
     }
   }
+#endif
   // Row-owner leaf (17..64 rows: two 16-row warps per work item, two work items per CTA) when its grid fills the
   // SMs; small grids keep the warpgroup leaf (8 warps per 32 rows: shorter per-tile latency). Ownership only.
   constexpr int kRowsNW = 2, kRowsSlots = 4, kRowsIpc = 2;
@@ -1380,6 +1441,7 @@ void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, 
     const bool deep = g_force_ring == 2 || (g_force_ring == 0 && ctas <= sm_count(device));
     if (NWG == 1) {
       deep ? launch_leaf<V, D, 1, 1>(p, km, vm, grid, stream) : launch_leaf<V, D, 1, 0>(p, km, vm, grid, stream);
+#if DECODE_BLACKWELL
       if constexpr (D == 256) {
         if (p.hybrid > 0) {  // the plan's long sequences: split grid, cluster z = the z-th long sequence
           C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1387,6 +1449,7 @@ void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, 
           launch_split<V, 4>(p, make_kv_map(kw, kT), make_kv_map(vw, kT, 64), sgrid, stream);
         }
       }
+#endif
     } else {
       launch_leaf<V, D, 2, 0>(p, km, vm, grid, stream);
     }
@@ -1429,6 +1492,7 @@ void set_layout(int64_t mode) {
   TORCH_CHECK(mode >= 0 && mode <= 2, "layout: 0 auto, 1 warpgroup leaf, 2 row-owner leaf");
   g_layout = int(mode);
 }
+#if DECODE_BLACKWELL
 void set_split(int64_t c) {
   TORCH_CHECK(c == -1 || c == 0 || c == 2 || c == 4 || c == 8 || c == 16, "split: -1 never, 0 auto, 2 / 4 / 8 / 16 cluster size");
   g_split = int(c);
@@ -1438,6 +1502,7 @@ void set_hybrid(int64_t on, int64_t alpha10, int64_t cap) {
   g_hyb_alpha10 = int(alpha10);
   g_hyb_cap = int(cap);
 }
+#endif
 void set_ring(int64_t mode) {
   TORCH_CHECK(mode >= 0 && mode <= 2, "ring mode: 0 auto, 1 shallow (2 CTAs/SM), 2 deep (1 CTA/SM)");
   g_force_ring = int(mode);
@@ -1577,12 +1642,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "ownership switch for the relations: 0 auto, 1 = 3-slot ring two CTAs/SM, 2 = 6-slot ring one CTA/SM");
   m.def("set_layout", &hetero_attn_decode::set_layout,
         "ownership switch for the relations: 0 auto, 1 = warpgroup leaf, 2 = row-owner leaf (any rows)");
+#if DECODE_BLACKWELL
   m.def("set_hybrid", &hetero_attn_decode::set_hybrid, "hybrid launch on/off, plan alpha x10, cluster cap (ownership only)",
         pybind11::arg("on"), pybind11::arg("alpha10") = 20, pybind11::arg("cap") = 32);
   m.def("set_split", &hetero_attn_decode::set_split,
         "ownership switch for the relations (head dim 256, sm_100a): -1 never, 0 auto, 2 / 4 / 8 / 16 = a cluster of that\n"
         "many CTAs per work item (split leaf) on every call");
-#ifdef HETERO_SPLIT_PROF
+#endif
+#if DECODE_BLACKWELL && defined(HETERO_SPLIT_PROF)
   m.def("split_prof", []() {
     auto t = torch::empty({12, 16, 256}, torch::dtype(torch::kInt64));
     C10_CUDA_CHECK(cudaMemcpyFromSymbol(t.data_ptr(), hetero_attn_decode::split::g_split_prof, sizeof(long long) * 12 * 16 * 256));

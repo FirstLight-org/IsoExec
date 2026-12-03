@@ -49,7 +49,7 @@
   },
   {
    "file": "attention/decode/ext.cu",
-   "sha256": "f0e03ebbfb35d99b5736123b061879c2da9e660797a036706e826fe98eea412c",
+   "sha256": "dd00760f6fc63269b961401e32b07cbf2ce651221bea5462639d8c12d87f1801",
    "upstream_path": "kernels/attention/decode/ext.cu",
    "upstream_sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
    "status": "modified",
