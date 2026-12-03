@@ -7,6 +7,8 @@ Run five full-model GSM8K GRPO updates per arm on the same four hosts, eight B20
 | [IsoExec](https://github.com/FirstLight-org/IsoExec/tree/glm5.3) | `glm5.3` | `$PINNED_ISOEXEC_COMMIT`, the full SHA given with this handoff |
 | [SkyRL integration and both launch scripts](https://github.com/zanderjiang/SkyRL/tree/fl-integration) | `fl-integration` | `$PINNED_SKYRL_COMMIT`, the full SHA given with this handoff |
 
+An agent operating the allocation starts with [its instructions](glm53-flash-bf16-four-node-agent.md): the pins, the acceptance criteria, what to do when a check fails and what to report.
+
 Both launch scripts sit at the SkyRL root (`run_gsm8k_glm53_flash_bf16_native_4x8.sh`, `run_gsm8k_glm53_flash_bf16_isoexec_4x8.sh`) and run IsoExec's `examples/skyrl/run_glm53_flash_4x8.sh` from the IsoExec checkout beside SkyRL.
 
 ## Prepare the allocation
