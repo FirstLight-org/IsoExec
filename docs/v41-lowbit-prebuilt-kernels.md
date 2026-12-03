@@ -1,0 +1,74 @@
+# Prebuild the JIT kernels of the DeepSeek V4.1 low-bit run
+
+A DeepGEMM kernel that compiles inside a step stalls the step for about two seconds. In the four-card serving comparison of December 3, such compiles stalled each affected wave of the low-bit recipe by 4 to 15 seconds. IsoExec therefore launches every JIT kernel that its placement can form before it serves or trains. Each engine launches its list while it prepares its loaded rows, before vLLM's memory profile, warm-up and graph capture (`prebuilt_sweep.warm_engine`). The trainer launches its list once its rows are placed, before the checkpoint load and the first step (`prebuilt_sweep.warm_trainer`).
+
+Both lists are derived from the checkpoint's config, the recipe and each side's placement and row bound, by the same rules the layers use to choose their kernels. They cover:
+
+- the MXFP8 projections and their activation quantizer;
+- wo_a's FP8 einsum, and wo_b on wo_a's codes;
+- the BF16 decode-row GEMMs of the compressor and the indexer;
+- the router at every row count.
+
+The experts' MegaMoE kernels are not in the lists. The engine's workspace preparation compiles them itself, at every tile geometry of the workspace it places, during the same preparation. The trainer's experts must likewise be warmed while the trainer prepares, before the `train` seal point that follows its checkpoint load.
+
+At TP4/EP4 with 4,096 rows per launch, the engine's list holds 15 signatures and 209 DeepGEMM kernels. From an empty store an engine compiles them for about seven minutes, and from a swept store it loads them in seconds. Run steps 1 to 3 once per store before the first IsoExec launch on the four nodes. Run the rehearsal of step 4 once before the real run.
+
+## 1. Set the environment
+
+Add these exports to the IsoExec node environment on every node, and substitute the run's values. The engine values are the engines' `tensor_parallel_size`, EP degree, `max_num_batched_tokens` and `max_num_seqs`. The trainer values are the trainer's Megatron TP and EP degrees and its rows per launch. Declare the rows per launch explicitly in the launch with `isoexec.trainer_capture_max_tokens`, so that the store and the trainer use the same bound. The store is keyed by toolchain and source bytes, never by host or path, so the four nodes share one store on the shared mount.
+
+```bash
+export CODE=/shared/project/v41-code/IsoExec PY=/local/isoexec-runtime/venv/bin/python
+export CKPT=/shared/models/DeepSeek-V4.1-Flash RUN_ROOT=/shared/results/v41-lowbit-run-01
+export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt"
+SWEEP=(-m isoexec.models.deepseek_v4_1_flash.prebuilt_sweep --config "$CKPT/config.json"
+       --recipe sm100_lowbit_native --dir "$ISOEXEC_PREBUILT_DIR"
+       --engine 4:4 --max-num-batched-tokens 4096 --max-num-seqs 128      # engine TP:EP and its step bound
+       --trainer 1:32 --trainer-max-tokens 1536)                         # trainer TP:EP and its rows per launch
+# the torch extensions the V4.1 engine and trainer load (python -m isoexec.ops.prebuilt list: every label)
+LABELS=deep_gemm_C,deepgemm_mega_ep_io,deepseek_v41_rows,detreduce_sm100,dsa_attn,dsa_bwd,dsa_dualrail,dsa_indexer
+LABELS=$LABELS,dsa_mqa,dsa_prims,dsa_topk,engram_sm100,fused_sm100,logprobs_sm100,logprobs_sm100_sampler,mhc_sm100
+LABELS=$LABELS,mm_sm100,mmgen_sm100,moe_sm100,norms_sm100,router_sm100
+```
+
+## 2. Build the store on node 0
+
+The extension build runs on CPUs. A process that loads an extension outside the list builds it into the store itself, which takes minutes. The rehearsal's seal refuses such a build after its seal point and names the extension. The sweep compiles both sides' lists on one GPU, because every kernel in the lists is local to its rank and compiles without peers.
+
+```bash
+cd "$CODE"
+"$PY" -m isoexec.ops.prebuilt build --dir "$ISOEXEC_PREBUILT_DIR" --only "$LABELS"
+CUDA_VISIBLE_DEVICES=0 "$PY" "${SWEEP[@]}" --sweep
+```
+
+The sweep writes `v41_sweep.json` into the store. For each signature, the record holds the largest row count it covers.
+
+## 3. Verify the store on every node
+
+Run the first two commands on every node after node 0 has finished. The replay launches every grid point again with compilation forbidden. If the store lacks a kernel, the replay fails with `ISOEXEC_PREBUILT_MISSING` and names the kernel. Last, the listing on node 0 prints every signature that the store's record lacks. It exits with 1 if any is missing.
+
+```bash
+"$PY" -m isoexec.ops.prebuilt verify --dir "$ISOEXEC_PREBUILT_DIR" --only "$LABELS"
+CUDA_VISIBLE_DEVICES=0 ISOEXEC_PREBUILT_ONLY=1 "$PY" "${SWEEP[@]}" --replay
+# node 0, last
+"$PY" "${SWEEP[@]}"
+```
+
+## 4. Rehearse with the JIT seal, once
+
+Before the real run, export `ISOEXEC_DG_JIT_SEAL=serve,train` in the IsoExec node environment before `ray start`. Then run one short IsoExec launch of the recipe, for example one update at a small batch, and remove the export afterwards. The seal sets two points:
+
+- **`serve`:** an engine refuses any DeepGEMM or Triton compile after vLLM's warm-up and graph capture.
+- **`train`:** a trainer refuses any compile after its preparation, that is, after its kernel warm and its checkpoint load.
+
+A refused compile fails with `ISOEXEC_DG_JIT_SEALED` and names the kernel. Such a failure means the derived lists miss that kernel: report it, with the log line, before the real run.
+
+The engine seal point `load` is stricter. It refuses compiles from the end of `load_model`, so it also covers vLLM's profile, warm-up and capture. On a fresh store, however, it stops at vLLM's own Triton metadata kernel (`vllm/v1/attention/backends/mla/sparse_swa.py`), which vLLM compiles during capture in both arms. Use `serve` unless that kernel is already in the store's Triton cache.
+
+The real run does not set the seal. The replay has already shown that the store holds every derived kernel, and a seal would turn a kernel the lists missed into a failed run instead of a slower step. To see what an arm compiled, list the kernels written during it:
+
+```bash
+find "$ISOEXEC_PREBUILT_DIR/dg-jit/cache" -name kernel.cubin -newer "$RUN_ROOT/arm-start"
+```
+
+Here `arm-start` is a file touched when the arm starts. Every IsoExec engine also prints its cold-start record (`ISOEXEC_LOAD_TIMERS`). The record gives the warm's time (`dg_jit.warm.engine`), the DeepGEMM kernels committed since the process started (`dg_jit.compile`) and its Triton compiles (`triton.compile`).

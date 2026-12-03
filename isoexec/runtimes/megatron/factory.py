@@ -73,6 +73,12 @@ def build_model(
     lap("model_init.capture")
     model = MegatronModel(definition, source=source, hf_config=source.build_config(raw_config), config=config,
                           pg_collection=pg_collection, cp_layout=cp_layout, checkpoint_path=checkpoint_path)
+    # A package whose placed components launch shape-specialised JIT kernels compiles them here, at their placement
+    # and for launches of up to the capture bound's rows, before the load and the first step.
+    warm = getattr(author, "warm_trainer_kernels", None)
+    if warm is not None:
+        warm(model.graph_module, max_tokens)
+        lap("trainer.warm_kernels")
     lap = load_timers.Lap()
     with closing(CheckpointStore(checkpoint_path)) as store:
         keys = store.keys()

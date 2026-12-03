@@ -192,11 +192,30 @@ class DeepseekV41ForCausalLM(nn.Module):
 
     # ---------------------------------------------------------------------------------- trainer (Megatron)
     @staticmethod
+    def warm_trainer_kernels(module: nn.Module, max_tokens: int) -> None:
+        """At trainer placement (the Megatron factory, before the load and the first step): launch the trainer side's
+        derived JIT kernels once at this placement, ``max_tokens`` rows per launch (``prebuilt_sweep.warm_trainer``).
+        The ``train`` seal point follows the load (``bind_trainer_state``)."""
+        from . import prebuilt_sweep
+        from .block import V41Layer
+        rows = [m for m in module.modules() if isinstance(m, V41Layer) and m.placement is not None]
+        if rows:
+            first = rows[0]
+            prebuilt_sweep.warm_trainer(first.cfg, first.recipe, tp=first.placement.tp.size,
+                                        ep=first.placement.ep.size, rows=int(max_tokens))
+
+    @staticmethod
     def bind_trainer_state(module: nn.Module, checkpoint_path: str) -> dict:
         """After the trainer's weights load: the tokenizer's compressed token map and the host-resident
-        Engram tables mapped into the device address space (``training.bind_trainer_state``)."""
+        Engram tables mapped into the device address space (``training.bind_trainer_state``). The trainer is then
+        prepared (kernels warmed at placement, weights loaded), so this marks the ``train`` seal point:
+        ``ISOEXEC_DG_JIT_SEAL=train`` refuses any later compile, naming the kernel."""
+        from isoexec.ops import prebuilt_env
+
         from .training import bind_trainer_state
-        return bind_trainer_state(module, checkpoint_path)
+        state = bind_trainer_state(module, checkpoint_path)
+        prebuilt_env.seal("train")
+        return state
 
     def prepare_static_ep(self, max_home_rows: int) -> None:
         """Prepare fixed-capacity EP routes once, outside capture, with the same value on every EP peer."""

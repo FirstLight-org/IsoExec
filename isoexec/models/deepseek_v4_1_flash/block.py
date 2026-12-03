@@ -411,6 +411,9 @@ class V41Layer(_StageMember, Component):
         from .engine import bind_row_caches, graphs_enabled
         if self.placement is None or self.placement.side != "engine":
             raise PlacementError(f"{layer_prefix}: engine state binds an engine-placed row")
+        scheduler = vllm_config.scheduler_config
+        # rows of one launch on this engine (a step's tokens, or its seats): the JIT warm's bound
+        self.engine_token_capacity = max(scheduler.max_num_batched_tokens, scheduler.max_num_seqs)
         if self.kind.is_entry:            # layer b's caches are decoder.entry's
             self.engine_state, graphs = None, graphs_enabled(vllm_config)
         else:
@@ -560,13 +563,21 @@ class V41Layer(_StageMember, Component):
         self._lowbit_packed = (p, None)
 
     def prepare_engine_execution(self) -> None:
-        """After the checkpoint load (``VllmModel`` load hook, collective, outside capture): pack the experts into
-        their expert-major storage, prepare the MegaMoE workspace (EP > 1), and record the address of every
+        """After the checkpoint load (``VllmModel`` load hook, collective, outside capture): launch the engine's derived
+        JIT kernels once (``prebuilt_sweep.warm_engine``, first row of the process), pack the experts into their
+        expert-major storage, prepare the MegaMoE workspace (EP > 1), and record the address of every
         parameter the kernels read in place (DeepGEMM projections, MegaMoE masters, packed experts): captured
         graphs keep reading those addresses, so a weight update must write into them
         (``refresh_derived_weights`` refuses one that moved a parameter)."""
         if self.placement is None or self.placement.side != "engine":
             raise PlacementError(f"{type(self).__name__}: engine execution prepares an engine-placed row")
+        rows = getattr(self, "engine_token_capacity", None)
+        if rows:
+            # the first row prepared in the process launches every row class of the engine's derived JIT kernels once
+            # (rank-local, the same sorted list on every rank), so none compiles while serving
+            from . import prebuilt_sweep
+            prebuilt_sweep.warm_engine(self.cfg, self.recipe, tp=self.placement.tp.size, ep=self.placement.ep.size,
+                                       rows=rows)
         self._packed = None
         if self.lowbit:
             if self.ffn.shared_experts.w1.weight.is_cuda:
