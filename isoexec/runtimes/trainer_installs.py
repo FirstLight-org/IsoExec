@@ -86,6 +86,18 @@ def enable_trainer_batch_invariant() -> bool:
     return True
 
 
+def deterministic_algorithms() -> None:
+    """Megatron's ``deterministic_mode``: torch's deterministic algorithms, without the NaN fill of every allocation.
+
+    With deterministic algorithms on, torch's ``fill_uninitialized_memory`` (default on) writes NaN into every
+    ``torch.empty`` so that a read of never-written memory is reproducible. It is a debugging aid that costs one more
+    full write of every buffer. It is off here because the bitwise gates (trainer == rollout, repeated steps, every
+    parallel layout) already catch a read of memory that was never written.
+    """
+    torch.use_deterministic_algorithms(True, warn_only=False)
+    torch.utils.deterministic.fill_uninitialized_memory = False
+
+
 def install_attention(deterministic_backward: bool) -> dict[str, Any]:
     """Load the arch-selected GQA attention package (gqa_sm90 on SM90, gqa_sm100 on SM100) and set its
     backward policy.
@@ -98,7 +110,7 @@ def install_attention(deterministic_backward: bool) -> dict[str, Any]:
     from isoexec.ops._dispatch import backend_module
 
     if deterministic_backward:
-        torch.use_deterministic_algorithms(True, warn_only=False)
+        deterministic_algorithms()
     receipt = dict(backend_module("gqa", "integration").install(deterministic_backward=deterministic_backward))
     receipt["deterministic_algorithms"] = torch.are_deterministic_algorithms_enabled()
     receipt["deterministic_warn_only"] = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -188,7 +200,7 @@ def install_trainer_kernels(
     if _INSTALLED:
         # Another owner may have reset torch's algorithm policy; restore it and refresh the record.
         if deterministic_attention_backward:
-            torch.use_deterministic_algorithms(True, warn_only=False)
+            deterministic_algorithms()
         _INSTALLED["attention_recipe"] = {**_INSTALLED["attention_recipe"],
                                           "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
                                           "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
