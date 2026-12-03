@@ -20,11 +20,13 @@
 //   draw     t = 0: the first column of the order. t > 0: the kept column with the largest fl(y - L(r)) (the head's
 //            Gumbel value of y), lowest column on ties. Every column NaN: nan_col.
 //
-// Kernel: one cluster of 8 CTAs per row (the recipe's 8 vocabulary leaves, one per CTA). The selection is a radix
-// search on the 16-bit key of x (bf16): a 256-bin histogram of the high byte, then of the low byte inside the bin
-// that holds the boundary, each histogram exact (integer counts and masses; per-warp private histograms combined
-// with warp match/reduce, no atomics), summed over the cluster through distributed shared memory in rank order.
-// A row whose values are not all bf16 (the input contract) is not drawn: its token is -1.
+// Kernel: one cluster of CTAs per row, each a contiguous slice of the vocabulary (8 CTAs, or 16 for small batches; the
+// slicing changes no result). A row without top-k or top-p is drawn straight from the logits: the row's largest x,
+// then the Gumbel values of only the columns that can still win (NOISE_LO / NOISE_HI). Otherwise the slice's 16-bit
+// keys of x (bf16) are staged in shared memory once, and each selection is a radix search over the key's distance
+// from the row's largest key, 4 bits per level: exact integer counts or masses in thread-private bins, summed in a
+// fixed order (CTA: lane and shuffle order; cluster: rank order through distributed shared memory). No atomics. A row
+// whose values are not all bf16 (the input contract) is not drawn: its token is -1.
 
 #include <cooperative_groups.h>
 
@@ -39,10 +41,19 @@ using logprobs_sm90::gumbel_bits;
 using logprobs_sm90::gumbel_prefix;
 using logprobs_sm90::gumbel_value;
 
-constexpr int LEAVES = 8;  // the recipe's vocabulary leaves: one CTA each, one cluster per row
+// One row per cluster of gridDim.x CTAs (8, or 16 when the batch is too small to fill the device), each a contiguous
+// slice of the vocabulary. Every sum is an integer sum and every pick a total order, so the slicing changes no result.
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int BINS = 256;
+constexpr int NB = 16;             // radix bins per level (4 bits of the 16-bit key distance)
+constexpr int MAX_LEAF = 1 << 16;  // a CTA's columns staged in shared memory
+// Resident CTAs per SM the register budget allows (a launch without selection is not limited by shared memory):
+// sm_100a fits 4 in 64 registers without spilling the hot loops; sm_90a's compile needs more registers for that.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+#define MIN_CTAS 2
+#else
+#define MIN_CTAS 4
+#endif
 constexpr unsigned FULL = 0xffffffffu;
 
 // ---------------------------------------------------------------------------------------------- the stated arithmetic
@@ -58,6 +69,40 @@ __device__ __forceinline__ uint32_t key16(float x) {
 __device__ __forceinline__ float value16(uint32_t k) {
   uint32_t const u = (k & 0x8000u) ? (k & 0x7FFFu) : (~k & 0xFFFFu);
   return __uint_as_float(u << 16);
+}
+
+// 32-bit order key of an fp32 value (x != NaN): larger value, larger key; -0 is +0.
+__device__ __forceinline__ uint32_t key32(float x) {
+  uint32_t u = __float_as_uint(x);
+  if (u == 0x80000000u) u = 0u;
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float value32(uint32_t k) {
+  return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k);
+}
+
+// Every Gumbel term the head computes, -L = -logf(-l) over all 2^32 hash outputs, lies in [NOISE_LO, NOISE_HI]
+// (draw_battery sweeps them all). A column's value fl(y - L) is nondecreasing in y and in -L, so a column with
+// fl(y + NOISE_HI) < fl(M + NOISE_LO), M the largest y of the columns drawn from, is below the value of that largest
+// column whatever the noise: it cannot be drawn, and its noise need not be computed.
+constexpr float NOISE_LO = -3.f;
+constexpr float NOISE_HI = 23.f;
+
+__device__ __forceinline__ bool can_win(float x, float t, float M) {
+  return !(__fadd_rn(processed(x, t), NOISE_HI) < __fadd_rn(M, NOISE_LO));
+}
+
+// The smallest order key (32-bit with WIDE, else 16-bit) whose value can win against M at temperature t; keys from
+// there up to `top` (the largest key, which can) all can: can_win is nondecreasing in the value.
+template <bool WIDE> __device__ __forceinline__ uint32_t win_floor(uint32_t top, float t, float M) {
+  uint32_t lo = WIDE ? 0x007FFFFEu : 0x7Eu;  // one below -inf's key: a NaN pattern, taken as "cannot"
+  uint32_t hi = top;
+  while (hi - lo > 1u) {
+    uint32_t const mid = lo + (hi - lo) / 2u;
+    if (can_win(WIDE ? value32(mid) : value16(mid), t, M)) hi = mid; else lo = mid;
+  }
+  return hi;
 }
 
 // 2^f on [-1/2, 1/2]: degree-6 Horner in fp32, separate IEEE multiplies and adds (no fma), coefficients
@@ -96,160 +141,30 @@ __device__ __forceinline__ uint64_t mass_target(float p, uint64_t Z) {
   return uint64_t(q) + ((q << sh) != prod ? 1ull : 0ull);
 }
 
-// ------------------------------------------------------------------------------------------- histograms, no atomics
-struct Hist {
-  uint32_t c[BINS];
-  unsigned long long m[BINS];
-};
-
-// All 32 lanes call (converged). bin < 0: no contribution. Lanes with one bin form a match group; the group's
-// count is its size and its mass the exact sum of 20-bit and 21-bit halves (redux.sync), added by its first lane
-// to this warp's private histogram (one writer per bin per call).
-__device__ __forceinline__ void hist_add(Hist &h, int bin, uint64_t q, bool with_mass) {
-  if (!__any_sync(FULL, bin >= 0)) return;
-  int const lane = threadIdx.x & 31;
-  unsigned const peers = __match_any_sync(FULL, bin >= 0 ? bin : BINS + lane);
-  if (bin >= 0) {
-    unsigned long long add = 0ull;
-    if (with_mass) {
-      unsigned const lo = __reduce_add_sync(peers, unsigned(q & 0xFFFFFull));
-      unsigned const hi = __reduce_add_sync(peers, unsigned(q >> 20));
-      add = (unsigned long long)lo + ((unsigned long long)hi << 20);
-    }
-    if (lane == __ffs(peers) - 1) {
-      h.c[bin] += __popc(peers);
-      if (with_mass) h.m[bin] += add;
-    }
-  }
-}
-
-__device__ __forceinline__ void hist_zero(Hist *w, int nw) {
-  for (int i = threadIdx.x; i < nw * BINS; i += THREADS) {
-    w[i / BINS].c[i % BINS] = 0u;
-    w[i / BINS].m[i % BINS] = 0ull;
-  }
-}
-
-// The CTA's histogram: thread b sums bin b over the warps in warp order.
-__device__ __forceinline__ void hist_merge(const Hist *w, Hist &cta) {
-  for (int b = threadIdx.x; b < BINS; b += THREADS) {
-    uint32_t c = 0u;
-    unsigned long long m = 0ull;
-    for (int i = 0; i < WARPS; ++i) {
-      c += w[i].c[b];
-      m += w[i].m[b];
-    }
-    cta.c[b] = c;
-    cta.m[b] = m;
-  }
-}
-
-// The row's histogram: every CTA sums the 8 CTAs' histograms (distributed shared memory) in rank order.
-__device__ __forceinline__ void hist_cluster(cg::cluster_group &cluster, Hist &cta, Hist &row) {
-  for (int b = threadIdx.x; b < BINS; b += THREADS) {
-    uint32_t c = 0u;
-    unsigned long long m = 0ull;
-    for (int r = 0; r < LEAVES; ++r) {
-      Hist *o = cluster.map_shared_rank(&cta, r);
-      c += o->c[b];
-      m += o->m[b];
-    }
-    row.c[b] = c;
-    row.m[b] = m;
-  }
-}
-
-// Warp-parallel helpers, run by every warp on the same shared data (identical results in every warp and CTA).
-// Lane l holds bins 255 - 8l - 7 .. 255 - 8l, taken from the top.
-__device__ __forceinline__ unsigned long long hist_value(const Hist &h, int b, bool by_mass) {
-  return by_mass ? h.m[b] : (unsigned long long)h.c[b];
-}
-
-__device__ __forceinline__ unsigned long long hist_sum(const Hist &h, bool by_mass, int lo, int hi) {
-  // sum of bins lo..hi (inclusive; empty if lo > hi)
-  int const lane = threadIdx.x & 31;
-  unsigned long long a = 0ull;
-  for (int j = 0; j < BINS / 32; ++j) {
-    int const b = lane * (BINS / 32) + j;
-    if (b >= lo && b <= hi) a += hist_value(h, b, by_mass);
-  }
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(FULL, a, o);
-  return a;
-}
-
-// The highest bin b whose cumulative value from the top (starting at `above`) reaches `target`, and in *before the
-// cumulative value of the bins above b; -1 if none does.
-__device__ __forceinline__ int boundary(const Hist &h, bool by_mass, unsigned long long above,
-                                        unsigned long long target, unsigned long long *before) {
-  int const lane = threadIdx.x & 31;
-  int const top = BINS - 1 - lane * (BINS / 32);
-  unsigned long long a = 0ull;
-  for (int j = 0; j < BINS / 32; ++j) a += hist_value(h, top - j, by_mass);
-  unsigned long long inc = a;  // inclusive scan over lanes (lane 0 = the top bins)
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    unsigned long long const u = __shfl_up_sync(FULL, inc, o);
-    if (lane >= o) inc += u;
-  }
-  unsigned const hit = __ballot_sync(FULL, above + inc >= target);
-  if (!hit) {
-    *before = above + __shfl_sync(FULL, inc, 31);
-    return -1;
-  }
-  int const L = __ffs(hit) - 1;
-  unsigned long long cum = above + __shfl_sync(FULL, inc - a, L);
-  int found = -1;
-  unsigned long long bef = 0ull;
-  int const t0 = BINS - 1 - L * (BINS / 32);
-  for (int j = 0; j < BINS / 32; ++j) {
-    unsigned long long const v = hist_value(h, t0 - j, by_mass);
-    if (found < 0 && cum + v >= target) {
-      found = t0 - j;
-      bef = cum;
-    }
-    cum += v;
-  }
-  *before = bef;
-  return found;
-}
-
-struct Shared {
-  Hist warp[2][WARPS];  // per-warp private histograms, two sets (pass B builds two histograms at once)
-  Hist cta[4];          // this CTA's histograms, read by the cluster: 0 high-byte counts (top-k), 1 high-byte masses
-                        // (top-p), 2 low byte inside the bin of pass B, 3 low byte inside the bin of pass C
-  Hist row[4];          // the row's (cluster sums), same slots
-  Hist capped;          // a row histogram with the top-k cut applied (top-k and top-p together)
-  uint32_t maxkey, nvalid, bad;
-  uint32_t wmax[WARPS], wvalid[WARPS], wbad[WARPS], wties[WARPS];
-  float wv[WARPS];
-  int wi[WARPS];
-  float cand_v;
-  int cand_i;
-};
-
+// --------------------------------------------------------------------------------------------- block and cluster parts
 // Thread 0 of the CTA writes the CTA's largest key, non-NaN count and contract flag (after a CTA barrier).
-__device__ __forceinline__ void block_reduce3(Shared &s, uint32_t mx, uint32_t nv, uint32_t bd) {
+__device__ __forceinline__ void block_reduce3(uint32_t *wmax, uint32_t *wvalid, uint32_t *wbad, uint32_t &smax,
+                                              uint32_t &svalid, uint32_t &sbad, uint32_t mx, uint32_t nv, uint32_t bd) {
   mx = __reduce_max_sync(FULL, mx);
   nv = __reduce_add_sync(FULL, nv);
   bd = __reduce_or_sync(FULL, bd);
   int const w = threadIdx.x >> 5;
   if ((threadIdx.x & 31) == 0) {
-    s.wmax[w] = mx;
-    s.wvalid[w] = nv;
-    s.wbad[w] = bd;
+    wmax[w] = mx;
+    wvalid[w] = nv;
+    wbad[w] = bd;
   }
   __syncthreads();
   if (threadIdx.x == 0) {
     uint32_t a = 0u, b = 0u, c = 0u;
     for (int i = 0; i < WARPS; ++i) {
-      a = max(a, s.wmax[i]);
-      b += s.wvalid[i];
-      c |= s.wbad[i];
+      a = max(a, wmax[i]);
+      b += wvalid[i];
+      c |= wbad[i];
     }
-    s.maxkey = a;
-    s.nvalid = b;
-    s.bad = c;
+    smax = a;
+    svalid = b;
+    sbad = c;
   }
 }
 
@@ -265,263 +180,61 @@ __device__ __forceinline__ void best_of_warp(float &v, int &i) {
   }
 }
 
-template <class T> __device__ __forceinline__ float load(const T *p, int c) { return logprobs_sm90::widen(p[c]); }
+// Shared memory of one CTA (one slice). A launch that selects (top-k / top-p) appends the thread-private radix bins
+// (NB x THREADS) and the slice's 16-bit keys (W; 0 marks a NaN column, every non-NaN bf16 value has a key >= 0x7F).
+constexpr int QCAP = 64;  // a warp's work queue: at most 31 waiting + 32 arriving
+struct alignas(16) Shared {
+  unsigned long long cta[2][NB];  // this CTA's bins, alternate levels (read by the cluster)
+  unsigned long long row[NB];     // the row's bins: the cluster's CTAs' in rank order
+  unsigned long long before[NB];  // per bin: the CTAs before this one in rank order
+  unsigned long long mine[NB];    // per bin: this CTA
+  uint16_t q[WARPS][QCAP];        // per-warp work queues
+  uint32_t wmax[WARPS], wvalid[WARPS], wbad[WARPS], wties[WARPS];
+  uint32_t maxkey, nvalid, bad;  // this CTA's (read by the cluster)
+  int cut;
+  float wv[WARPS];
+  int wi[WARPS];
+  float cand_v;
+  int cand_i;
+};
+using Bins = unsigned long long[THREADS];
 
-template <class T>
-__global__ void __cluster_dims__(LEAVES, 1, 1) __launch_bounds__(THREADS)
-    topkp_draw(const T *__restrict__ x, int64_t stride, int V, const int *__restrict__ req_of_row,
-               const float *__restrict__ req_temp, const int *__restrict__ req_topk, const float *__restrict__ req_topp,
-               const int64_t *__restrict__ req_seed, const int64_t *__restrict__ row_pos, int64_t nan_col,
-               int64_t *__restrict__ out) {
-  extern __shared__ __align__(16) unsigned char smem_raw[];
-  Shared &s = *reinterpret_cast<Shared *>(smem_raw);
-  cg::cluster_group cluster = cg::this_cluster();
-  int const g = int(cluster.block_rank());
-  int const row = blockIdx.y;
+// A warp's work queue. Lanes whose `in` holds append `item` (lane order); every 32 items the whole warp works one each.
+// The work is an integer sum into the lane's own bins or a running best under a total order, so which lane works
+// which item, and when, changes no result. All 32 lanes call (converged); `work` holds no warp-collective operation.
+template <class F>
+__device__ __forceinline__ void enqueue(uint16_t *q, int &qlen, bool in, uint32_t item, F &&work) {
+  int const lane = threadIdx.x & 31;
+  unsigned const m = __ballot_sync(FULL, in);
+  if (m == 0u) return;
+  if (in) q[qlen + __popc(m & ((1u << lane) - 1u))] = uint16_t(item);
+  qlen += __popc(m);
+  if (qlen >= 32) {
+    __syncwarp();
+    uint32_t const mine = q[lane];
+    int const rest = qlen - 32;
+    uint16_t const tail = lane < rest ? q[32 + lane] : uint16_t(0);
+    __syncwarp();
+    if (lane < rest) q[lane] = tail;
+    __syncwarp();
+    qlen = rest;
+    work(mine);
+  }
+}
+
+template <class F> __device__ __forceinline__ void drain(uint16_t *q, int &qlen, F &&work) {
+  int const lane = threadIdx.x & 31;
+  __syncwarp();
+  uint32_t const mine = q[lane];
+  __syncwarp();
+  if (lane < qlen) work(mine);
+  qlen = 0;
+}
+
+// The row's best (value, column) from every thread's (bv, bi): warp, CTA, then the cluster's CTAs in rank order.
+__device__ __forceinline__ void finish(Shared &s, cg::cluster_group &cluster, float bv, int bi, int g, int row,
+                                       int64_t nan_col, int64_t *out) {
   int const lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-
-  // Everything that decides control flow below is uniform over the cluster (one row).
-  int const req = req_of_row[row];
-  bool const valid_req = req >= 0;
-  float const t = valid_req ? req_temp[req] : 0.f;
-  int const kk = valid_req ? req_topk[req] : 0;
-  float const pp = valid_req ? req_topp[req] : 1.f;
-  bool const noisy = t != 0.f;
-  bool k_on = noisy && kk > 0 && kk < V;
-  bool const p_on = noisy && pp < 1.f;
-  uint32_t const prefix = gumbel_prefix(valid_req ? req_seed[req] : 0, row_pos[row]);
-
-  int const W = V / LEAVES, WW = W / WARPS;  // V % 64 == 0 (host check)
-  const T *xr = x + int64_t(row) * stride;
-  int const c0 = g * W + w * WW;  // this warp's columns [c0, c0 + WW), 32 at a time in column order
-  int const iters = (WW + 31) / 32;
-
-  int bound = -1;       // the kept columns: every key > bound, and the first `quota` columns of key bound
-  uint32_t quota = 0u;  // (bound -1: every non-NaN column)
-  int bound_slot = -1;  // the cta[] slot whose low-byte counts hold the per-leaf ties of key bound
-
-  if (k_on || p_on) {
-    // ---- pass A: largest key, non-NaN count, the bf16 contract; high-byte counts (top-k)
-    if (k_on) hist_zero(s.warp[0], WARPS);
-    __syncthreads();
-    uint32_t mx = 0u, nv = 0u, bd = 0u;
-    for (int i = 0; i < iters; ++i) {
-      int const o = i * 32 + lane;
-      int bin = -1;
-      if (o < WW) {
-        float const v = load(xr, c0 + o);
-        if (v == v) {
-          if constexpr (!std::is_same_v<T, logprobs_sm90::bf16>) bd |= (__float_as_uint(v) & 0xFFFFu) != 0u;
-          uint32_t const k = key16(v);
-          mx = max(mx, k);
-          ++nv;
-          bin = int(k >> 8);
-        }
-      }
-      if (k_on) hist_add(s.warp[0][w], bin, 0ull, false);
-    }
-    block_reduce3(s, mx, nv, bd);  // ends with thread 0 writing s.maxkey/nvalid/bad after a CTA barrier
-    if (k_on) hist_merge(s.warp[0], s.cta[0]);
-    cluster.sync();
-    uint32_t maxkey = 0u, nvalid = 0u, bad = 0u;
-    for (int r = 0; r < LEAVES; ++r) {
-      Shared *o = cluster.map_shared_rank(&s, r);
-      maxkey = max(maxkey, o->maxkey);
-      nvalid += o->nvalid;
-      bad |= o->bad;
-    }
-    if (nvalid == 0u || bad) {
-      if (g == 0 && threadIdx.x == 0) out[row] = bad ? -1 : nan_col;
-      cluster.sync();  // no CTA leaves while another reads its shared memory
-      return;
-    }
-    if (k_on && uint32_t(kk) >= nvalid) k_on = false;
-    if (k_on) hist_cluster(cluster, s.cta[0], s.row[0]);
-    __syncthreads();
-    float const M = processed(value16(maxkey), t);
-
-    // top-k: the high-byte bin hk of the k-th column, and the count of the bins above it
-    unsigned long long above_hk = 0ull;
-    int const hk = k_on ? boundary(s.row[0], false, 0ull, (unsigned long long)kk, &above_hk) : -1;
-
-    // ---- pass B: high-byte masses (top-p); the low byte inside bin lb_bin (counts; masses too with top-p).
-    // lb_bin: the top-k bin, or (top-p alone) the top bin, where the top-p boundary often is.
-    int const lb_bin = k_on ? hk : int(maxkey >> 8);
-    hist_zero(&s.warp[0][0], 2 * WARPS);
-    __syncthreads();
-    for (int i = 0; i < iters; ++i) {
-      int const o = i * 32 + lane;
-      int b1 = -1, b2 = -1;
-      uint64_t q = 0ull;
-      if (o < WW) {
-        float const v = load(xr, c0 + o);
-        if (v == v) {
-          uint32_t const k = key16(v);
-          if (p_on) {
-            q = mass(processed(v, t), M);
-            b1 = int(k >> 8);
-          }
-          if (int(k >> 8) == lb_bin) b2 = int(k & 0xFFu);
-        }
-      }
-      if (p_on) hist_add(s.warp[0][w], b1, q, true);
-      hist_add(s.warp[1][w], b2, q, p_on);
-    }
-    __syncthreads();
-    if (p_on) hist_merge(s.warp[0], s.cta[1]);
-    hist_merge(s.warp[1], s.cta[2]);
-    cluster.sync();
-    if (p_on) hist_cluster(cluster, s.cta[1], s.row[1]);
-    hist_cluster(cluster, s.cta[2], s.row[2]);
-    __syncthreads();
-
-    // top-k: the k-th column's key bk; the first tk columns of key bk are kept
-    uint32_t bk = 0u, tk = 0u;
-    unsigned long long qbk = 0ull;
-    int lbk = -1;
-    if (k_on) {
-      unsigned long long before = 0ull;
-      lbk = boundary(s.row[2], false, above_hk, (unsigned long long)kk, &before);
-      bk = (uint32_t(hk) << 8) | uint32_t(lbk);
-      tk = uint32_t((unsigned long long)kk - before);
-      bound = int(bk);
-      quota = tk;
-      bound_slot = 2;
-      if (p_on) qbk = mass(processed(value16(bk), t), M);
-    }
-
-    if (p_on) {
-      // The high-byte masses of the columns top-k keeps (all of them without top-k).
-      const Hist *high = &s.row[1];
-      if (k_on) {
-        unsigned long long const in_bin = hist_sum(s.row[2], true, lbk + 1, BINS - 1) + (unsigned long long)tk * qbk;
-        for (int b = threadIdx.x; b < BINS; b += THREADS) {
-          s.capped.m[b] = b > hk ? s.row[1].m[b] : (b == hk ? in_bin : 0ull);
-        }
-        __syncthreads();
-        high = &s.capped;
-      }
-      unsigned long long const Z = hist_sum(*high, true, 0, BINS - 1);
-      unsigned long long P = mass_target(pp, Z);
-      if (P == 0ull) P = 1ull;  // p > 0 keeps at least the first column
-      unsigned long long before = 0ull;
-      int const hp = boundary(*high, true, 0ull, P, &before);
-      const Hist *low = nullptr;
-      int slot = -1;
-      if (k_on && hp == hk) {
-        // inside the top-k bin: its low-byte histogram with the cut (keys below bk dropped, tk columns of bk)
-        __syncthreads();  // every warp is done reading the capped high histogram
-        for (int b = threadIdx.x; b < BINS; b += THREADS) {
-          s.capped.m[b] = b > lbk ? s.row[2].m[b] : (b == lbk ? (unsigned long long)tk * qbk : 0ull);
-          s.capped.c[b] = b > lbk ? s.row[2].c[b] : (b == lbk ? tk : 0u);
-        }
-        __syncthreads();
-        low = &s.capped;
-        slot = 2;
-      } else if (hp == lb_bin) {
-        low = &s.row[2];
-        slot = 2;
-      } else {
-        // ---- pass C: the low byte inside bin hp, counts and masses
-        hist_zero(s.warp[1], WARPS);
-        __syncthreads();
-        for (int i = 0; i < iters; ++i) {
-          int const o = i * 32 + lane;
-          int b2 = -1;
-          uint64_t q = 0ull;
-          if (o < WW) {
-            float const v = load(xr, c0 + o);
-            if (v == v) {
-              uint32_t const k = key16(v);
-              if (int(k >> 8) == hp) {
-                b2 = int(k & 0xFFu);
-                q = mass(processed(v, t), M);
-              }
-            }
-          }
-          hist_add(s.warp[1][w], b2, q, true);
-        }
-        __syncthreads();
-        hist_merge(s.warp[1], s.cta[3]);
-        cluster.sync();
-        hist_cluster(cluster, s.cta[3], s.row[3]);
-        __syncthreads();
-        low = &s.row[3];
-        slot = 3;
-      }
-      unsigned long long cum = 0ull;
-      int const lbp = boundary(*low, true, before, P, &cum);
-      uint32_t const bp = (uint32_t(hp) << 8) | uint32_t(lbp);
-      uint32_t const nb = low->c[lbp];
-      unsigned long long const qb = mass(processed(value16(bp), t), M);  // > 0: the boundary bin reaches P
-      // the ties of key bp kept, lowest column first: the j-th (from 0) while cum + j * qb < P
-      unsigned long long const need = (P - cum + qb - 1ull) / qb;
-      bound = int(bp);
-      quota = need < (unsigned long long)nb ? uint32_t(need) : nb;
-      bound_slot = slot;
-    }
-  }
-
-  // ---- the draw over the kept columns: the largest Gumbel value of y (t > 0) or y (t = 0), lowest column on ties
-  bool all_ties = true, partial = false;
-  uint32_t leaf_quota = 0u;
-  if (bound >= 0) {
-    // the ties of key bound in the leaves before this one (per-leaf low-byte counts, rank order)
-    uint32_t before = 0u, mine = 0u;
-    for (int r = 0; r < LEAVES; ++r) {
-      uint32_t const n = cluster.map_shared_rank(&s, r)->cta[bound_slot].c[bound & 0xFF];
-      if (r < g) before += n;
-      if (r == g) mine = n;
-    }
-    all_ties = before + mine <= quota;
-    partial = before < quota && !all_ties;
-    leaf_quota = partial ? quota - before : 0u;
-  }
-  uint32_t seen = 0u;  // ties of key bound before this lane's column inside the leaf (partial leaf only)
-  if (partial) {
-    uint32_t n = 0u;
-    for (int i = 0; i < iters; ++i) {
-      int const o = i * 32 + lane;
-      bool tie = false;
-      if (o < WW) {
-        float const v = load(xr, c0 + o);
-        tie = v == v && int(key16(v)) == bound;
-      }
-      n += __popc(__ballot_sync(FULL, tie));
-    }
-    if (lane == 0) s.wties[w] = n;
-    __syncthreads();
-    for (int i = 0; i < w; ++i) seen += s.wties[i];
-  }
-  float bv = -__builtin_huge_valf();
-  int bi = 0x7fffffff;
-  for (int i = 0; i < iters; ++i) {
-    int const o = i * 32 + lane;
-    bool keep = false, tie = false;
-    float v = 0.f;
-    if (o < WW) {
-      v = load(xr, c0 + o);
-      if (v == v) {
-        int const k = bound >= 0 ? int(key16(v)) : 0;
-        keep = bound < 0 || k > bound || (k == bound && all_ties);
-        tie = partial && k == bound;
-      }
-    }
-    if (partial) {
-      unsigned const tm = __ballot_sync(FULL, tie);
-      if (tie) keep = seen + __popc(tm & ((1u << lane) - 1u)) < leaf_quota;
-      seen += __popc(tm);
-    }
-    if (keep) {
-      int const col = c0 + o;
-      float const y = processed(v, t);
-      float const val = noisy ? gumbel_value(y, gumbel_bits(prefix, uint32_t(col))) : y;
-      if (gumbel_better(val, col, bv, bi)) {
-        bv = val;
-        bi = col;
-      }
-    }
-  }
   best_of_warp(bv, bi);
   if (lane == 0) {
     s.wv[w] = bv;
@@ -543,7 +256,7 @@ __global__ void __cluster_dims__(LEAVES, 1, 1) __launch_bounds__(THREADS)
   if (g == 0 && threadIdx.x == 0) {
     float v = -__builtin_huge_valf();
     int i = 0x7fffffff;
-    for (int r = 0; r < LEAVES; ++r) {
+    for (int r = 0; r < int(gridDim.x); ++r) {
       Shared *o = cluster.map_shared_rank(&s, r);
       if (gumbel_better(o->cand_v, o->cand_i, v, i)) {
         v = o->cand_v;
@@ -553,6 +266,437 @@ __global__ void __cluster_dims__(LEAVES, 1, 1) __launch_bounds__(THREADS)
     out[row] = i == 0x7fffffff ? nan_col : int64_t(i);
   }
   cluster.sync();  // no CTA leaves while another reads its shared memory
+}
+
+template <class T> __device__ __forceinline__ float load(const T *p, int c) { return logprobs_sm90::widen(__ldg(p + c)); }
+
+// Vector loads of the slice: VEC values (16 bytes) at a time, widened exactly to fp32.
+template <class T> struct Vec;
+template <> struct Vec<float> {
+  static constexpr int N = 4;
+  __device__ __forceinline__ static void load(const float *p, int u, float (&v)[8]) {
+    float4 const a = __ldg(reinterpret_cast<const float4 *>(p) + u);
+    v[0] = a.x;
+    v[1] = a.y;
+    v[2] = a.z;
+    v[3] = a.w;
+  }
+};
+template <> struct Vec<logprobs_sm90::bf16> {
+  static constexpr int N = 8;
+  __device__ __forceinline__ static void load(const logprobs_sm90::bf16 *p, int u, float (&v)[8]) {
+    uint4 const a = __ldg(reinterpret_cast<const uint4 *>(p) + u);
+    uint32_t const wd[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      v[2 * j] = __uint_as_float(wd[j] << 16);
+      v[2 * j + 1] = __uint_as_float(wd[j] & 0xFFFF0000u);
+    }
+  }
+};
+
+// One radix search over D = maxkey - key (0 is the row's largest key): the smallest D* whose cumulative value (the
+// count of the columns, or the sum of their masses) from the top reaches the target. Columns: non-NaN keys with
+// D < dlim, except D == dextra, whose value is `extra` (added once, at the row level). With p_target the target is
+// max(1, ceil(p * Z)), Z the total (the first level's sum). Levels: when dlim > 4096 the first one bins D by 256
+// (bins 0..14) with the rest in bin 15; every other level splits the range still in play 4 bits at a time. Every sum
+// is an integer sum: thread-private bins, then a fixed-order reduction (CTA: lane and shuffle order; cluster: rank
+// order). Returns D*; *above = the value of D < D*, *at = the value of D == D*, *total = Z; of D == D* (the last level
+// bins single distances) *before = the value in the CTAs before this one in rank order, *mine = this CTA's.
+__device__ __forceinline__ int bit_length(uint32_t x) { return 32 - __clz(x > 1u ? x : 1u); }
+
+template <bool MASS>
+__device__ uint32_t search(Shared &s, Bins *h, const uint16_t *keys, int W, cg::cluster_group &cluster, uint32_t maxkey,
+                           float t, float M, uint32_t dlim, uint32_t dextra, unsigned long long extra, bool p_target,
+                           float p, unsigned long long target, int &buf, unsigned long long *above_out,
+                           unsigned long long *at_out, unsigned long long *total_out, unsigned long long *before_out,
+                           unsigned long long *mine_out) {
+  int const tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  int const g = int(cluster.block_rank());
+  uint32_t jlast = 0u;
+  // in play: base <= D < dlim and (D - base) >> cur == known; the clamped first level takes every D < dlim
+  bool clamped = dlim > 4096u;
+  uint32_t base = 0u, known = 0u;
+  int cur = clamped ? 12 : bit_length(dlim - 1u);
+  unsigned long long above = 0ull, at = 0ull, total = 0ull;
+  const uint4 *k4 = reinterpret_cast<const uint4 *>(keys);
+  bool first = true;
+  while (cur > 0) {
+    int const sh = clamped ? 8 : (cur > 4 ? cur - 4 : 0);
+    uint32_t const nmask = clamped ? 15u : (1u << (cur - sh)) - 1u;
+    // in play: D in [dlo, dhi), i.e. the keys [klo, khi] (klo >= 1: never the NaN key 0), except D == dextra
+    uint32_t const dlo = clamped ? 0u : base + (known << cur);
+    uint32_t const dhi = clamped ? dlim : min(dlim, base + ((known + 1u) << cur));
+    int const klo_s = int(maxkey) - int(dhi) + 1;
+    uint32_t const klo = klo_s < 1 ? 1u : uint32_t(klo_s), span = maxkey - dlo - klo;  // khi - klo (dlo < dhi)
+    uint32_t const kextra = maxkey - dextra;                                        // wraps past maxkey: no key
+    auto in_play = [&](uint32_t D) { return D >= dlo && D < dhi; };
+    auto bin_of = [&](uint32_t D) { return clamped ? min(D >> 8, 15u) : ((D - base) >> sh) & nmask; };
+#pragma unroll
+    for (int j = 0; j < NB; ++j) h[j][tid] = 0ull;
+    // a column's mass goes into this lane's bin of its D (the queue packs the columns that have one)
+    auto add_mass = [&](uint32_t key) { h[bin_of(maxkey - key)][tid] += mass(processed(value16(key), t), M); };
+    int qlen = 0;
+    int const iters = (W / 8 + THREADS - 1) / THREADS;  // uniform: every lane of a warp takes the same trips
+    for (int it = 0; it < iters; ++it) {
+      int const u = it * THREADS + tid;
+      uint4 const q4 = u < W / 8 ? k4[u] : make_uint4(0u, 0u, 0u, 0u);
+      uint32_t const wd[4] = {q4.x, q4.y, q4.z, q4.w};
+      uint32_t ins = 0u;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        uint32_t const key = (wd[e >> 1] >> (16 * (e & 1))) & 0xFFFFu;
+        ins |= uint32_t(key - klo <= span && key != kextra) << e;
+      }
+      if (!__any_sync(FULL, ins != 0u)) continue;  // most groups of 8 have no column in play
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        uint32_t const key = (wd[e >> 1] >> (16 * (e & 1))) & 0xFFFFu;
+        bool const in = (ins >> e) & 1u;
+        if constexpr (MASS) {
+          enqueue(s.q[w], qlen, in, key, add_mass);
+        } else if (in) {
+          h[bin_of(maxkey - key)][tid] += 1ull;
+        }
+      }
+    }
+    if constexpr (MASS) drain(s.q[w], qlen, add_mass);
+    __syncthreads();
+#pragma unroll
+    for (int jj = 0; jj < NB / WARPS; ++jj) {
+      int const j = w * (NB / WARPS) + jj;
+      unsigned long long a = 0ull;
+      for (int i = lane; i < THREADS; i += 32) a += h[j][i];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(FULL, a, o);
+      if (lane == 0) s.cta[buf][j] = a;
+    }
+    cluster.sync();
+    if (tid < NB) {
+      unsigned long long a = 0ull, b = 0ull;
+      for (int r = 0; r < int(gridDim.x); ++r) {
+        unsigned long long const v = cluster.map_shared_rank(&s, r)->cta[buf][tid];
+        if (r < g) b += v;
+        a += v;
+      }
+      s.before[tid] = b;
+      s.mine[tid] = s.cta[buf][tid];
+      if (extra != 0ull && in_play(dextra) && bin_of(dextra) == uint32_t(tid)) a += extra;
+      s.row[tid] = a;
+    }
+    buf ^= 1;
+    __syncthreads();
+    unsigned long long bins[NB];
+#pragma unroll
+    for (int j = 0; j < NB; ++j) bins[j] = s.row[j];
+    if (first) {
+#pragma unroll
+      for (int j = 0; j < NB; ++j) total += bins[j];
+      if (p_target) {
+        target = mass_target(p, total);
+        if (target == 0ull) target = 1ull;  // p > 0 keeps at least the first column
+      }
+      first = false;
+    }
+    unsigned long long cum = above, atj = bins[NB - 1];
+    uint32_t jb = NB - 1;
+#pragma unroll
+    for (int j = 0; j < NB - 1; ++j) {
+      if (jb == NB - 1 && cum + bins[j] >= target) {
+        jb = uint32_t(j);
+        atj = bins[j];
+      }
+      if (jb == NB - 1) cum += bins[j];
+    }
+    above = cum;
+    at = atj;
+    jlast = jb;
+    if (clamped) {
+      // bins 0..14: D in [256 jb, 256 jb + 256); bin 15: D in [3840, dlim)
+      base = jb << 8;
+      cur = jb < 15u ? 8 : bit_length(dlim - 1u - 3840u);
+      known = 0u;
+      clamped = false;
+    } else {
+      known = (known << (cur - sh)) | jb;
+      cur = sh;
+    }
+  }
+  *above_out = above;
+  *at_out = at;
+  *total_out = total;
+  *before_out = s.before[jlast];
+  *mine_out = s.mine[jlast];
+  return base + known;
+}
+
+// The distance from the row's largest key past which every column's mass is 0: the D of the smallest key whose
+// d = fl(y - M) is >= -32 (d < -32 gives tt <= -46, n <= -46, EXP(d) < 2^-45, q = rint(EXP(d) * 2^40) = 0). d is
+// nondecreasing in the key (one RN divide, one RN subtract), so a binary search over the keys finds it.
+__device__ __forceinline__ uint32_t mass_reach(uint32_t maxkey, float t, float M) {
+  uint32_t lo = 0u, hi = maxkey;  // the predicate is false at key 0 (a NaN pattern) and true at maxkey (d = 0)
+  while (hi - lo > 1u) {
+    uint32_t const mid = lo + (hi - lo) / 2u;
+    float const y = processed(value16(mid), t);
+    float const d = (y == M) ? 0.f : __fsub_rn(y, M);
+    if (d >= -32.f) hi = mid; else lo = mid;
+  }
+  return maxkey - hi;
+}
+
+template <class T>
+__global__ void __launch_bounds__(THREADS, MIN_CTAS)
+    topkp_draw(const T *__restrict__ x, int64_t stride, int V, const int *__restrict__ req_of_row,
+               const float *__restrict__ req_temp, const int *__restrict__ req_topk, const float *__restrict__ req_topp,
+               const int64_t *__restrict__ req_seed, const int64_t *__restrict__ row_pos, int64_t nan_col,
+               bool select, int64_t *__restrict__ out) {
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  Shared &s = *reinterpret_cast<Shared *>(smem_raw);
+  Bins *h = reinterpret_cast<Bins *>(smem_raw + sizeof(Shared));                          // select only
+  uint16_t *keys = reinterpret_cast<uint16_t *>(smem_raw + sizeof(Shared) + sizeof(Bins) * NB);  // select only
+  cg::cluster_group cluster = cg::this_cluster();
+  int const g = int(cluster.block_rank());
+  int const row = blockIdx.y;
+  int const tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  constexpr int VEC = Vec<T>::N;
+
+  // Everything that decides control flow below is uniform over the cluster (one row).
+  int const req = req_of_row[row];
+  bool const valid_req = req >= 0;
+  float const t = valid_req ? req_temp[req] : 0.f;
+  int const kk = valid_req ? req_topk[req] : 0;
+  float const pp = valid_req ? req_topp[req] : 1.f;
+  bool const noisy = t != 0.f;
+  bool k_on = noisy && kk > 0 && kk < V;
+  bool const p_on = noisy && pp < 1.f;
+  uint32_t const prefix = gumbel_prefix(valid_req ? req_seed[req] : 0, row_pos[row]);
+
+  int const W = V / int(gridDim.x);  // a multiple of 8 (host check)
+  const T *xl = x + int64_t(row) * stride + int64_t(g) * W;
+  int const col0 = g * W;
+  float bv = -__builtin_huge_valf();
+  int bi = 0x7fffffff;
+
+  if ((k_on || p_on) && !select) {
+    // the launch carries no selection storage (the caller said no row selects): this row is not drawn
+    if (g == 0 && tid == 0) out[row] = -1;
+    cluster.sync();
+    return;
+  }
+  if (!(k_on || p_on)) {
+    // ---- no selection, straight from the logits: the row's largest x, then the largest Gumbel value of y (t > 0) or
+    // y (t = 0) over the columns that can win against it (the queue packs them; at t = 0 the ties of the largest x)
+    uint32_t mk = 0u, nv = 0u;
+#pragma unroll 4
+    for (int u = tid; u < W / VEC; u += THREADS) {
+      float v[8];
+      Vec<T>::load(xl, u, v);
+#pragma unroll
+      for (int e = 0; e < VEC; ++e)
+        if (v[e] == v[e]) {
+          mk = max(mk, key32(v[e]));
+          ++nv;
+        }
+    }
+    uint32_t bd_unused = 0u;
+    block_reduce3(s.wmax, s.wvalid, s.wbad, s.maxkey, s.nvalid, s.bad, mk, nv, bd_unused);
+    cluster.sync();
+    uint32_t maxk = 0u, nvalid = 0u;
+    for (int r = 0; r < int(gridDim.x); ++r) {
+      Shared *o = cluster.map_shared_rank(&s, r);
+      maxk = max(maxk, o->maxkey);
+      nvalid += o->nvalid;
+    }
+    if (nvalid != 0u) {
+      float const M = processed(value32(maxk), t);
+      uint32_t const floor = noisy ? win_floor<true>(maxk, t, M) : maxk;
+      auto draw_one = [&](uint32_t c) {
+        int const col = col0 + int(c);
+        float const y = processed(load(xl, int(c)), t);
+        float const val = noisy ? gumbel_value(y, gumbel_bits(prefix, uint32_t(col))) : y;
+        if (gumbel_better(val, col, bv, bi)) {
+          bv = val;
+          bi = col;
+        }
+      };
+      int qlen = 0;
+      int const iters = (W / VEC + THREADS - 1) / THREADS;
+      for (int it = 0; it < iters; ++it) {
+        int const u = it * THREADS + tid;
+        float v[8];
+        if (u < W / VEC) {
+          Vec<T>::load(xl, u, v);
+        } else {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) v[e] = __int_as_float(0x7FC00000);  // NaN: no column
+        }
+        uint32_t ins = 0u;
+#pragma unroll
+        for (int e = 0; e < VEC; ++e) ins |= uint32_t(v[e] == v[e] && key32(v[e]) >= floor) << e;
+        if (!__any_sync(FULL, ins != 0u)) continue;  // most groups have no column that can win
+#pragma unroll
+        for (int e = 0; e < VEC; ++e) enqueue(s.q[w], qlen, (ins >> e) & 1u, uint32_t(u * VEC + e), draw_one);
+      }
+      drain(s.q[w], qlen, draw_one);
+    }
+    finish(s, cluster, bv, bi, g, row, nan_col, out);
+    return;
+  }
+
+  // ---- the slice's keys into shared memory; largest key, non-NaN count, the bf16 contract
+  uint32_t mx = 0u, nv = 0u, bd = 0u;
+#pragma unroll 4
+  for (int u = tid; u < W / VEC; u += THREADS) {
+    float v[8];
+    Vec<T>::load(xl, u, v);
+    uint32_t k[8];
+#pragma unroll
+    for (int e = 0; e < VEC; ++e) {
+      k[e] = 0u;
+      if (v[e] == v[e]) {
+        if constexpr (!std::is_same_v<T, logprobs_sm90::bf16>) bd |= (__float_as_uint(v[e]) & 0xFFFFu) != 0u;
+        k[e] = key16(v[e]);
+        mx = max(mx, k[e]);
+        ++nv;
+      }
+    }
+    if constexpr (VEC == 8) {
+      reinterpret_cast<uint4 *>(keys)[u] = make_uint4(k[0] | (k[1] << 16), k[2] | (k[3] << 16), k[4] | (k[5] << 16),
+                                                      k[6] | (k[7] << 16));
+    } else {
+      reinterpret_cast<uint2 *>(keys)[u] = make_uint2(k[0] | (k[1] << 16), k[2] | (k[3] << 16));
+    }
+  }
+  block_reduce3(s.wmax, s.wvalid, s.wbad, s.maxkey, s.nvalid, s.bad, mx, nv, bd);
+  cluster.sync();
+  uint32_t maxkey = 0u, nvalid = 0u, bad = 0u;
+  for (int r = 0; r < int(gridDim.x); ++r) {
+    Shared *o = cluster.map_shared_rank(&s, r);
+    maxkey = max(maxkey, o->maxkey);
+    nvalid += o->nvalid;
+    bad |= o->bad;
+  }
+  if (nvalid == 0u || bad) {
+    if (g == 0 && tid == 0) out[row] = bad ? -1 : nan_col;
+    cluster.sync();  // no CTA leaves while another reads its shared memory
+    return;
+  }
+  if (k_on && uint32_t(kk) >= nvalid) k_on = false;
+  float const M = processed(value16(maxkey), t);
+  int buf = 0;
+  int bound = -1;       // the kept columns: every key > bound, and the first `quota` columns of key bound
+  uint32_t quota = 0u;  // (bound -1: every non-NaN column)
+
+  // the columns of key `bound` in the CTAs before this one (rank order) and in this one
+  unsigned long long ties_before = 0ull, ties_mine = 0ull;
+
+  // ---- top-k: the k-th column's key; the first tk columns of that key are kept
+  uint32_t Dk = 0xFFFFFFFFu, tk = 0u;
+  if (k_on) {
+    unsigned long long before = 0ull, at = 0ull, tot = 0ull;
+    Dk = search<false>(s, h, keys, W, cluster, maxkey, t, M, 0x10000u, 0xFFFFFFFFu, 0ull, false, 0.f,
+                       (unsigned long long)kk, buf, &before, &at, &tot, &ties_before, &ties_mine);
+    tk = uint32_t((unsigned long long)kk - before);
+    bound = int(maxkey - Dk);
+    quota = tk;
+  }
+
+  // ---- top-p over the columns top-k keeps: the shortest prefix whose mass reaches ceil(p * Z)
+  if (p_on) {
+    // the columns with a mass: D <= Dz (every column past it has mass 0 and changes no sum)
+    uint32_t const Dz = mass_reach(maxkey, t, M);
+    uint32_t const dlim = k_on && Dk < Dz ? Dk + 1u : Dz + 1u;
+    unsigned long long const qbk = k_on ? mass(processed(value16(maxkey - Dk), t), M) : 0ull;
+    unsigned long long cum = 0ull, at = 0ull, Z = 0ull, mb = 0ull, mm = 0ull;
+    uint32_t const Dp = search<true>(s, h, keys, W, cluster, maxkey, t, M, dlim, Dk, (unsigned long long)tk * qbk, true,
+                                     pp, 0ull, buf, &cum, &at, &Z, &mb, &mm);
+    unsigned long long P = mass_target(pp, Z);
+    if (P == 0ull) P = 1ull;
+    uint32_t const bp = maxkey - Dp;
+    unsigned long long const qb = mass(processed(value16(bp), t), M);  // > 0: the boundary key reaches P
+    unsigned long long const nb = at / qb;                             // its kept columns (tk when it is top-k's)
+    // the ties of key bp kept, lowest column first: the j-th (from 0) while cum + j * qb < P
+    unsigned long long const need = (P - cum + qb - 1ull) / qb;
+    bound = int(bp);
+    quota = uint32_t(need < nb ? need : nb);
+    if (!(k_on && Dp == Dk)) {  // top-k's boundary key keeps the counts of its own search (its columns carry `extra`)
+      ties_before = mb / qb;  // every column of key bp has mass qb
+      ties_mine = mm / qb;
+    }
+  }
+
+  // ---- which ties of key `bound` this CTA keeps: the CTAs before it in rank order take theirs first
+  bool all_ties = true, partial = false;
+  int cut = -1;  // partial CTA: its ties at slice columns <= cut are kept
+  if (bound >= 0) {
+    uint32_t const before = uint32_t(ties_before), mine = uint32_t(ties_mine);
+    all_ties = before + mine <= quota;
+    partial = before < quota && !all_ties;
+    if (partial) {
+      // the (quota - before)-th tie of this slice in column order: per-warp counts of contiguous column ranges, then
+      // the warp that holds it scans its columns in order
+      int const WW = W / WARPS;  // warp w counts the slice columns [w * WW, (w + 1) * WW)
+      uint32_t n = 0u;
+      for (int i = lane; i < WW; i += 32) n += uint32_t(keys[w * WW + i]) == uint32_t(bound);
+      n = __reduce_add_sync(FULL, n);
+      if (lane == 0) s.wties[w] = n;
+      __syncthreads();
+      uint32_t nth = quota - before, acc = 0u;
+      int ww = 0;
+      while (acc + s.wties[ww] < nth) acc += s.wties[ww++];
+      if (w == ww) {
+        uint32_t need = nth - acc;
+        for (int i = 0; i < WW; i += 32) {
+          bool const tie = i + lane < WW && uint32_t(keys[w * WW + i + lane]) == uint32_t(bound);
+          unsigned const m = __ballot_sync(FULL, tie);
+          uint32_t const c = __popc(m);
+          if (c >= need) {
+            unsigned mm = m;
+            for (uint32_t j = 1; j < need; ++j) mm &= mm - 1u;
+            if (lane == 0) s.cut = w * WW + i + __ffs(mm) - 1;
+            break;
+          }
+          need -= c;
+        }
+      }
+      __syncthreads();
+      cut = s.cut;
+    }
+  }
+
+  // ---- the draw over the kept columns: the largest Gumbel value of y, lowest column on ties (the queue packs them)
+  auto draw_one = [&](uint32_t c) {
+    int const col = col0 + int(c);
+    float const val = gumbel_value(processed(value16(keys[c]), t), gumbel_bits(prefix, uint32_t(col)));
+    if (gumbel_better(val, col, bv, bi)) {
+      bv = val;
+      bi = col;
+    }
+  };
+  uint32_t const floor16 = win_floor<false>(maxkey, t, M);  // >= 0x7F: excludes the NaN key 0
+  uint32_t const kmin = bound < 0 ? floor16 : max(floor16, uint32_t(bound));  // no kept column has a smaller key
+  const uint4 *k4 = reinterpret_cast<const uint4 *>(keys);
+  int qlen = 0;
+  int const iters = (W / 8 + THREADS - 1) / THREADS;
+  for (int it = 0; it < iters; ++it) {
+    int const u = it * THREADS + tid;
+    uint4 const q4 = u < W / 8 ? k4[u] : make_uint4(0u, 0u, 0u, 0u);
+    uint32_t const wd[4] = {q4.x, q4.y, q4.z, q4.w};
+    bool any = false;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) any |= ((wd[e >> 1] >> (16 * (e & 1))) & 0xFFFFu) >= kmin;
+    if (!__any_sync(FULL, any)) continue;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      uint32_t const key = (wd[e >> 1] >> (16 * (e & 1))) & 0xFFFFu;
+      int const c = u * 8 + e;
+      bool const keep = key >= floor16 && (bound < 0 || key > uint32_t(bound) ||
+                                           (key == uint32_t(bound) && (all_ties || (partial && c <= cut))));
+      enqueue(s.q[w], qlen, keep, uint32_t(c), draw_one);
+    }
+  }
+  drain(s.q[w], qlen, draw_one);
+  finish(s, cluster, bv, bi, g, row, nan_col, out);
 }
 
 // Conformance probes (tests only): the stated mass of (y, M) pairs and the exact ceil(p * Z).
@@ -572,7 +716,7 @@ __global__ void target_probe(const float *__restrict__ p, const int64_t *__restr
 
 void topkp_draw_cuda(const at::Tensor &x, const at::Tensor &req_of_row, const at::Tensor &req_temp,
                      const at::Tensor &req_topk, const at::Tensor &req_topp, const at::Tensor &req_seed,
-                     const at::Tensor &row_pos, int64_t nan_col, at::Tensor out) {
+                     const at::Tensor &row_pos, int64_t nan_col, bool select, at::Tensor out) {
   using namespace hetero_draw;
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (x.dtype() == at::kFloat || x.dtype() == at::kBFloat16) &&
                   x.stride(1) == 1,
@@ -580,7 +724,12 @@ void topkp_draw_cuda(const at::Tensor &x, const at::Tensor &req_of_row, const at
   const at::cuda::CUDAGuard guard(x.device());
   int64_t const rows = x.size(0), V = x.size(1);
   if (rows == 0) return;
-  TORCH_CHECK(V % (LEAVES * WARPS) == 0 && V < (int64_t(1) << 24), "topkp_draw: V must be a multiple of 64, < 2^24");
+  // a CTA's slice: whole 16-byte vectors and 8-key groups (W % 8 == 0), whole warp ranges (W % WARPS == 0)
+  static_assert(8 % WARPS == 0, "8-key groups cover the warp ranges");
+  TORCH_CHECK(V % (8 * 8) == 0 && V <= 8 * MAX_LEAF,
+              "topkp_draw: V must be a multiple of 64 and at most ", 8 * MAX_LEAF);
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && (x.stride(0) * x.element_size()) % 16 == 0,
+              "topkp_draw: rows must start on 16-byte boundaries");
   TORCH_CHECK(rows <= 65535, "topkp_draw: at most 65535 rows");
   TORCH_CHECK(req_of_row.dtype() == at::kInt && req_of_row.is_contiguous() && req_of_row.numel() >= rows,
               "topkp_draw: req_of_row int32 [rows]");
@@ -592,23 +741,45 @@ void topkp_draw_cuda(const at::Tensor &x, const at::Tensor &req_of_row, const at
               "topkp_draw: row_pos int64 [rows]");
   TORCH_CHECK(out.dtype() == at::kLong && out.is_contiguous() && out.numel() >= rows, "topkp_draw: out int64 [rows]");
   TORCH_CHECK(nan_col >= 0 && nan_col < V, "topkp_draw: nan_col outside the vocabulary");
-  int const smem = int(sizeof(Shared));
   auto const stream = at::cuda::getCurrentCUDAStream();
-  dim3 const grid(LEAVES, unsigned(rows));
-#define DRAW(T, PTR)                                                                                           \
-  do {                                                                                                         \
-    C10_CUDA_CHECK(cudaFuncSetAttribute(topkp_draw<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));    \
-    topkp_draw<T><<<grid, THREADS, smem, stream>>>(                                                            \
-        PTR, x.stride(0), int(V), req_of_row.data_ptr<int>(), req_temp.data_ptr<float>(),                      \
-        req_topk.data_ptr<int>(), req_topp.data_ptr<float>(), req_seed.data_ptr<int64_t>(),                    \
-        row_pos.data_ptr<int64_t>(), nan_col, out.data_ptr<int64_t>());                                        \
-  } while (0)
+  int const sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  auto launch = [&](auto kernel, auto ptr) {
+    // CTAs per row: 16 while the rows fill at most two CTAs per SM, else 8. A launch where some row selects carries
+    // the radix bins and the CTA's keys; one where none does, only Shared.
+    int ctas = rows * 16 <= 2 * sms && V % (16 * 8) == 0 ? 16 : 8;
+    auto smem_of = [&](int c) {
+      return int(sizeof(Shared) + (select ? sizeof(Bins) * NB + size_t(V / c) * sizeof(uint16_t) : 0));
+    };
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+    cudaLaunchConfig_t cfg = {};
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    cfg.blockDim = dim3(THREADS);
+    cfg.stream = stream;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    for (;; ctas = 8) {
+      cfg.gridDim = dim3(unsigned(ctas), unsigned(rows));
+      cfg.dynamicSmemBytes = size_t(smem_of(ctas));
+      attr[0].val.clusterDim.x = unsigned(ctas);
+      attr[0].val.clusterDim.y = 1;
+      attr[0].val.clusterDim.z = 1;
+      C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_of(ctas)));
+      if (ctas == 8) break;
+      int clusters = 0;  // a 16-CTA cluster is not portable: fall back to 8 where the device cannot place one
+      if (cudaOccupancyMaxActiveClusters(&clusters, kernel, &cfg) == cudaSuccess && clusters > 0) break;
+      (void)cudaGetLastError();
+    }
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, ptr, x.stride(0), int(V), req_of_row.data_ptr<int>(),
+                                      req_temp.data_ptr<float>(), req_topk.data_ptr<int>(),
+                                      req_topp.data_ptr<float>(), req_seed.data_ptr<int64_t>(),
+                                      row_pos.data_ptr<int64_t>(), nan_col, select, out.data_ptr<int64_t>()));
+  };
   if (x.dtype() == at::kFloat)
-    DRAW(float, x.data_ptr<float>());
+    launch(topkp_draw<float>, static_cast<const float *>(x.data_ptr<float>()));
   else
-    DRAW(logprobs_sm90::bf16, reinterpret_cast<const logprobs_sm90::bf16 *>(x.data_ptr<at::BFloat16>()));
-#undef DRAW
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+    launch(topkp_draw<logprobs_sm90::bf16>,
+           reinterpret_cast<const logprobs_sm90::bf16 *>(x.data_ptr<at::BFloat16>()));
 }
 
 at::Tensor mass_probe_cuda(const at::Tensor &y, const at::Tensor &M) {

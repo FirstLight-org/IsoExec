@@ -186,18 +186,27 @@ def _triton_noise():
     return _TRITON_NOISE
 
 
-def noise_table(side: Side, *, against_triton: bool = False, chunk: int = 1 << 28) -> tuple[str, int]:
+def noise_table(side: Side, *, against_triton: bool = False, chunk: int = 1 << 28,
+                bounds: list | None = None) -> tuple[str, int]:
     """SHA-256 of the head's Gumbel value at x = 0 for every uint32 hash output, in order (fp32 bytes); with
-    ``against_triton`` also the count of values that differ from Triton's compile of vLLM's expression."""
+    ``against_triton`` also the count of values that differ from Triton's compile of vLLM's expression. ``bounds``
+    (a list) receives the smallest and the largest of the 2^32 values instead of the hash ("")."""
     ext, h, bad = side.shard_ext(), hashlib.sha256(), 0
     a = torch.empty(chunk, device="cuda", dtype=torch.float32)
     b = torch.empty_like(a) if against_triton else None
+    lo, hi = float("inf"), -float("inf")
     for first in range(0, 1 << 32, chunk):
         ext.gumbel_range_probe(first, a)
         if against_triton:
             _triton_noise()[(chunk // 1024,)](b, first, chunk, BLOCK=1024)
             bad += int((a.view(torch.int32) != b.view(torch.int32)).sum())
-        h.update(a.cpu().numpy().tobytes())
+        if bounds is not None:
+            lo, hi = min(lo, float(a.min())), max(hi, float(a.max()))
+        else:
+            h.update(a.cpu().numpy().tobytes())
+    if bounds is not None:
+        bounds[:] = [lo, hi]
+        return "", bad
     return h.hexdigest(), bad
 
 
@@ -403,7 +412,8 @@ def topkp(side: Side, x: torch.Tensor, rq, nan_col: int) -> torch.Tensor:
 
 def conformance(side: Side) -> dict:
     """The kernel's mass and P against ``draw_reference`` (numpy / Python integers): every bf16 value at several
-    temperatures and maxima, a sweep of d over [-80, 0], and P over random and edge (p, Z)."""
+    temperatures up to several maxima M (y <= M, the kernel's domain), a sweep of d over [-80, 0], P over random and
+    edge (p, Z), and the noise bounds the kernel prunes by over all 2^32 hash outputs."""
     from isoexec.ops.logprobs.hetero_logprobs import draw_reference as R
 
     t = C.Tally("draw: mass and P == the CPU reference")
@@ -414,10 +424,10 @@ def conformance(side: Side) -> dict:
         y = torch.from_numpy(R.processed(xs.numpy(), temp))
         finite = y[torch.isfinite(y)]
         for M in (float(finite.max()), 0.0, 1.0, 50.0, float("inf"), float(finite.min())):
-            Mt = torch.full_like(y, M)
-            got = ext.mass_probe(y.cuda(), Mt.cuda()).cpu()
-            want = torch.from_numpy(R.mass(y.numpy(), np.float32(M)).astype(np.int64))
-            t.eq(got, want, f"mass: every bf16 value / {temp}, M = {M}")
+            yl = y[~(y > M)]  # the kernel's domain: M is the row's largest y
+            got = ext.mass_probe(yl.cuda(), torch.full_like(yl, M).cuda()).cpu()
+            want = torch.from_numpy(R.mass(yl.numpy(), np.float32(M)).astype(np.int64))
+            t.eq(got, want, f"mass: every bf16 value / {temp} up to M = {M} ({yl.numel()})")
     lo, hi = np.float32(-80.0).view(np.uint32), np.uint32(0x80000000)
     d = (np.arange(int(hi), int(lo) + 1, 61, dtype=np.int64).astype(np.uint32)).view(np.float32)
     for part in np.array_split(d, 8):
@@ -434,7 +444,12 @@ def conformance(side: Side) -> dict:
     got = ext.target_probe(p.cuda(), Z.cuda()).cpu()
     want = torch.tensor([ceil(Fraction(a) * b) for a, b in zip(p.tolist(), Z.tolist())], dtype=torch.int64)
     t.eq(got, want, f"P = ceil(p * Z), exact, over {p.numel()} (p, Z)")
-    return t.done()
+    bounds: list = []
+    noise_table(side, bounds=bounds)
+    t.true(draw.NOISE_BOUNDS[0] <= bounds[0] and bounds[1] <= draw.NOISE_BOUNDS[1],
+           f"every Gumbel term of the 2^32 hash outputs, [{bounds[0]!r}, {bounds[1]!r}], lies in the kernel's "
+           f"pruning bounds {draw.NOISE_BOUNDS}")
+    return t.done(noise_range=bounds)
 
 
 def topkp_vs_reference(side: Side) -> dict:
@@ -468,23 +483,29 @@ def topkp_vs_reference(side: Side) -> dict:
         for world in WORLDS:
             t.eq(tok, head(side, x.cuda(), world, req, rtemp, seed, pos, nan_col)[0], f"version 1 rows == head TP{world}")
         t.eq(tok, gathered(side, x.cuda(), req, rtemp, seed, pos)[0], "version 1 rows == vLLM's gathered draw")
-        # ties of the k-th and the P boundary straddling the leaves: lowest columns first
+        # ties of the k-th and the P boundary straddling the kernel's slices (16 per row for a small batch, 8 for a
+        # large one; groups of 4 tied 1.0s at every sixteenth of the row): lowest columns first, either slicing
+        S = 16
         x = torch.zeros(4, V, dtype=torch.bfloat16)
         x[:, 1000:1010] = 2.0
-        for g in range(G):
-            x[:, g * (V // G) + 5: g * (V // G) + 9] = 1.0
+        for g in range(S):
+            x[:, g * (V // S) + 5: g * (V // S) + 9] = 1.0
         grid = ((0.7, 10 + 13, 1.0), (1.0, V, 0.6), (0.7, 12, 0.99), (1.0, 40, 1.0))
         rq = topkp_requests("straddle", 4, grid=grid)
         rq = (torch.arange(4, dtype=torch.int32), *rq[1:])
         rqd = _cuda(*rq)
         noise = neg_noise(side, rq[4], rq[5], rq[0])
-        t.eq(topkp(side, x.cuda(), rqd, nan_col).cpu(), reference_tokens(x, rq, noise, nan_col),
-             "ties straddling the leaves at the k and P boundaries == reference")
+        small = topkp(side, x.cuda(), rqd, nan_col)
+        t.eq(small.cpu(), reference_tokens(x, rq, noise, nan_col),
+             "ties straddling the slices at the k and P boundaries == reference (4 rows: 16 CTAs per row)")
+        tiled = (rqd[0].repeat(16), *rqd[1:5], rqd[5].repeat(16))
+        t.eq(topkp(side, x.cuda().repeat(16, 1), tiled, nan_col), small.repeat(16),
+             "the same rows in a batch of 64 (8 CTAs per row) == 16 CTAs per row")
         from isoexec.ops.logprobs.hetero_logprobs import draw_reference as R
         kept = R.kept_set(x[0].float().numpy(), 0.7, 23, 1.0)
-        W = V // G
+        W = V // S
         t.true(list(kept) == list(range(1000, 1010)) + [g * W + c for g in range(3) for c in (5, 6, 7, 8)] + [3 * W + 5],
-               "reference: k = 23 keeps the 10 maxima, then the 13 lowest columns of the tied 1.0s (4 leaves)")
+               "reference: k = 23 keeps the 10 maxima, then the 13 lowest columns of the tied 1.0s (4 groups)")
     return t.done(nan_column=nan_col)
 
 

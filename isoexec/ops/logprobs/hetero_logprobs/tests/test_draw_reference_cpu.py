@@ -25,7 +25,9 @@ def test_the_kernel_source_states_the_recipe_constants():
     assert np.array([bits[8]], dtype=np.uint32).view(np.float32)[0] == 2.0 ** recipe.MASS_SCALE_LOG2
     assert "if (!(d >= -80.f)) return 0ull;" in body and recipe.MASS_CUTOFF == -80.0
     assert "fmaf" not in body and "__expf" not in body and "exp2f" not in body  # separate RN multiply and add only
-    assert "__fdiv_rn(x, t)" in SRC and "atomic" not in SRC.replace("no atomics", "")
+    assert "__fdiv_rn(x, t)" in SRC and "atomic" not in SRC.lower().replace("no atomics", "")
+    lo, hi = recipe.NOISE_BOUNDS
+    assert f"constexpr float NOISE_LO = {lo:g}.f;" in SRC and f"constexpr float NOISE_HI = {hi:g}.f;" in SRC
     for i, b in enumerate(reversed(recipe.EXP2_COEFFS_BITS)):  # fl32(ln2^i / i!)
         assert np.array([b], dtype=np.uint32).view(np.float32)[0] == F(math.log(2) ** i / math.factorial(i))
     assert np.array([recipe.LOG2E_BITS], dtype=np.uint32).view(np.float32)[0] == F(1 / math.log(2))
@@ -41,6 +43,15 @@ def test_mass_is_the_stated_integer():
     assert np.all(np.abs(got - want) <= 2.0 ** -41 + 1e-6 * want)
     assert R.mass(np.array([-80.0], F), 0.0)[0] == 0 and R.mass(np.array([-20.0], F), 0.0)[0] == 2266
     assert R.mass(np.array([-28.5], F), 0.0)[0] == 0  # below half a unit of 2^-40: rint gives 0 well above the cutoff
+
+
+def test_no_column_below_d_minus_32_has_a_mass():
+    """The draw kernel leaves out of its top-p sums every column whose d = fl(y - M) is below -32 (``mass_reach``):
+    exact only if each of them has q = 0. Every fp32 d in (-80, -32) (the cutoff zeroes the rest), exhaustively."""
+    d = np.arange(0xC2000001, 0xC2A00001, dtype=np.uint64).astype(np.uint32).view(np.float32)
+    assert d[0] < -32.0 and d[-1] == -80.0 and d.size == 0xA00000
+    assert not np.any(R.mass(d, 0.0))
+    assert R.mass(np.array([-32.0], F), 0.0)[0] == 0 and R.mass(np.array([-28.0], F), 0.0)[0] == 1
 
 
 def test_target_is_exact():

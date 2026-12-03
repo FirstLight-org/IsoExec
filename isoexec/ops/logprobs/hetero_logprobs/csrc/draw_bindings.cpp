@@ -4,7 +4,7 @@
 
 void topkp_draw_cuda(const at::Tensor &x, const at::Tensor &req_of_row, const at::Tensor &req_temp,
                      const at::Tensor &req_topk, const at::Tensor &req_topp, const at::Tensor &req_seed,
-                     const at::Tensor &row_pos, int64_t nan_col, at::Tensor out);
+                     const at::Tensor &row_pos, int64_t nan_col, bool select, at::Tensor out);
 at::Tensor mass_probe_cuda(const at::Tensor &y, const at::Tensor &M);
 at::Tensor target_probe_cuda(const at::Tensor &p, const at::Tensor &Z);
 

@@ -443,9 +443,11 @@ class _V2Sampler:
     """vLLM 0.33's ``Sampler.sample`` signature, recording what it was called with."""
 
     def __init__(self):
-        self.sampling_states = SimpleNamespace(
-            temperature=SimpleNamespace(gpu=torch.tensor([0.7, 1.0])), top_k=SimpleNamespace(gpu=torch.tensor([5, 9])),
-            top_p=SimpleNamespace(gpu=torch.tensor([0.9, 1.0])), seeds=SimpleNamespace(gpu=torch.tensor([3, 4])))
+        def st(values):
+            return SimpleNamespace(gpu=torch.tensor(values), np=np.array(values))
+
+        self.sampling_states = SimpleNamespace(temperature=st([0.7, 1.0]), top_k=st([9, 9]), top_p=st([1.0, 1.0]),
+                                               seeds=st([3, 4]), vocab_size=9)
 
     def sample(self, logits, expanded_idx_mapping, idx_mapping, idx_mapping_np, pos, input_ids, expanded_local_pos,
                seq_lens_upper_bound_np, return_logprobs=False):
@@ -457,8 +459,8 @@ def test_class_sample_hook_draws_only_marked_steps(monkeypatch, class_draw):
 
     got = []
 
-    def fake_draw(logits, req, temp, top_k, top_p, seed, pos, nan_col):
-        got.append((req.dtype, temp, top_k, top_p, seed, pos, nan_col))
+    def fake_draw(logits, req, temp, top_k, top_p, seed, pos, nan_col, select):
+        got.append((req.dtype, temp, top_k, top_p, seed, pos, nan_col, select))
         return torch.full((logits.shape[0],), 7, dtype=torch.int64)
 
     monkeypatch.setattr(logprobs, "topkp_draw", fake_draw, raising=False)
@@ -468,12 +470,24 @@ def test_class_sample_hook_draws_only_marked_steps(monkeypatch, class_draw):
     logits, req, pos = torch.zeros(2, 64), torch.tensor([1, 0], dtype=torch.int64), torch.tensor([11, 12])
     assert s.sample(logits, req, None, None, pos, None, None, None, return_logprobs=True) == ("vllm", True)
     s._isoexec_class_v2 = True
-    tokens, rows = s.sample(logits, req, None, None, pos, None, None, None)
+    tokens, rows = s.sample(logits, req, None, np.array([1, 0]), pos, None, None, None)
     assert tokens.tolist() == [7, 7] and rows is logits and len(got) == 1
-    dtype, temp, top_k, top_p, seed, p, nan_col = got[0]
+    dtype, temp, top_k, top_p, seed, p, nan_col, select = got[0]
     st = s.sampling_states
     assert dtype == torch.int32 and temp is st.temperature.gpu and top_k is st.top_k.gpu and top_p is st.top_p.gpu
     assert seed is st.seeds.gpu and p is pos and nan_col == 1023
+    assert select is False  # neither request has top-k or top-p: the launch carries no selection storage
+    st.top_p.np[1] = 0.9  # request 1 (temperature 1) selects
+    s.sample(logits, req, None, np.array([1, 0]), pos, None, None, None)
+    assert got[-1][-1] is True
+    s.sample(logits, req, None, np.array([0]), pos, None, None, None)
+    assert got[-1][-1] is False  # only the step's own requests count
+    st.top_k.np[0] = 4  # request 0 (temperature 0.7) selects
+    s.sample(logits, req, None, np.array([1, 0]), pos, None, None, None)
+    assert got[-1][-1] is True
+    st.temperature.np[0] = 0.0  # greedy: top-k does not apply
+    s.sample(logits, req, None, np.array([0]), pos, None, None, None)
+    assert got[-1][-1] is False
 
     def other(self, logits, idx, pos):
         return None

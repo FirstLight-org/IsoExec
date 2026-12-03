@@ -1361,16 +1361,21 @@ def _mark_v2_kernel_warmup() -> None:
         gpu_worker.warmup_kernels = warmup_kernels
 
 
-def _class_draw_tokens(sampler, logits, expanded_idx_mapping, pos):
-    """The class's draw kernel on this step's gathered rows: int64 [rows] (``logprobs.topkp_draw``)."""
+def _class_draw_tokens(sampler, logits, expanded_idx_mapping, idx_mapping_np, pos):
+    """The class's draw kernel on this step's gathered rows: int64 [rows] (``logprobs.topkp_draw``). Whether a row
+    selects (top-k / top-p at t > 0) is read from the host copies of the sampling states, as ``class_draw_plan``
+    reads them (one row per request: the plan refuses speculative decoding)."""
+    import numpy as np
     import torch
 
     from isoexec.ops import logprobs as _logprobs
 
     states = sampler.sampling_states
+    noisy = states.temperature.np[idx_mapping_np] != 0.0
+    masked = (states.top_k.np[idx_mapping_np] != states.vocab_size) | (states.top_p.np[idx_mapping_np] != 1.0)
     req = expanded_idx_mapping if expanded_idx_mapping.dtype == torch.int32 else expanded_idx_mapping.to(torch.int32)
     return _logprobs.topkp_draw(logits, req, states.temperature.gpu, states.top_k.gpu, states.top_p.gpu,
-                                states.seeds.gpu, pos, _CLASS_DRAW["nan_col"])
+                                states.seeds.gpu, pos, _CLASS_DRAW["nan_col"], select=bool(np.any(noisy & masked)))
 
 
 def _make_v2_class_sample(original):
@@ -1385,7 +1390,7 @@ def _make_v2_class_sample(original):
         if not self.__dict__.get("_isoexec_class_v2", False):
             return original(self, logits, expanded_idx_mapping, idx_mapping, idx_mapping_np, pos, input_ids,
                             expanded_local_pos, seq_lens_upper_bound_np, return_logprobs=return_logprobs)
-        return _class_draw_tokens(self, logits, expanded_idx_mapping, pos), logits
+        return _class_draw_tokens(self, logits, expanded_idx_mapping, idx_mapping_np, pos), logits
 
     sample._isoexec_class_sample = True
     return sample

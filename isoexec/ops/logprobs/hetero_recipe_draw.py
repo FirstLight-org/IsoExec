@@ -54,9 +54,11 @@ Implementations. A step whose rows are all at t in {0, 1} with neither top-k nor
 vocab-parallel head (``logprobs.shard_sample``: per-leaf candidates on each rank's shard) when no logprob columns are
 asked, else vLLM's ``gumbel_sample`` (fp32 noise, ``apply_temperature=False``) on the gathered row, admitted only at
 ``GATHERED_TRITON`` and ``GATHERED_GUMBEL_SHA256``. Any other admitted step: the draw kernel (``logprobs.topkp_draw``)
-on the gathered row, every row of the step (one cluster of 8 CTAs per row, the 8 leaves; exact integer radix
-selection on the 16-bit key of x, no atomics). Each side's battery proves them equal to each other and to the CPU
-reference (``hetero_logprobs/draw_reference.py``) on its own device; the twin bundles carry the hashes across.
+on the gathered row, every row of the step (one cluster of CTAs per row, each a contiguous slice of the row: 16 when
+the step's rows fill at most two CTAs per SM, else 8, the same tokens either way; the slice's 16-bit keys of x staged
+in shared memory, exact integer radix selection 4 bits per level, no atomics; V <= 2^19; the noise is computed only
+for columns that can still be drawn, by ``NOISE_BOUNDS``). Each side's battery proves them equal to each other and to
+the CPU reference (``hetero_logprobs/draw_reference.py``) on its own device; the twin bundles carry the hashes across.
 
 Admitted steps (an engine under the class refuses any other, ``vllm_patches.class_draw_refusal``): every row with
 temperature, top-k and top-p only (no min_p on a row with t > 0, no penalties, logit bias, allowed tokens, bad words,
@@ -99,7 +101,10 @@ MASS_CUTOFF = -80.0
 #: fl32(log2 e) and fl32(ln2^i / i!) for i = 6 .. 0 (Horner order), as fp32 bit patterns.
 LOG2E_BITS = 0x3FB8AA3B
 EXP2_COEFFS_BITS = (0x39218489, 0x3AAEC3FF, 0x3C1D955B, 0x3D635847, 0x3E75FDF0, 0x3F317218, 0x3F800000)
-DRAW_KERNEL = "hetero_topkp_cluster8_radix16_v1"
+DRAW_KERNEL = "hetero_topkp_cluster8or16_smemkeys_radix4_pruned_v1"
+#: Bounds on every Gumbel term -L the head computes (all 2^32 hash outputs, ``draw_battery.conformance``): the draw
+#: kernel computes no noise for a column with fl(y + hi) < fl(M + lo), which cannot be drawn whatever its noise.
+NOISE_BOUNDS = (-3.0, 23.0)
 
 #: vLLM's gathered implementation, pinned: Triton's major.minor (its lowering of libdevice logf) and the source of
 #: vLLM's Gumbel-max path (the functions below, hashed in order). ``runtimes/vllm/vllm_patches`` reads these.
@@ -125,7 +130,7 @@ def constants() -> dict:
             "noise": NOISE, "seed": "explicit per request (t > 0)", "partial_nan_rows": "no claim",
             "input": "bf16 head logits (top-k / top-p select on the bf16 key)",
             "alternatives": "torch.topk of the raw fp32 row; ties: torch's order",
-            "head": logprobs_recipe.SHARD_SAMPLE_IMPL, "draw_kernel": DRAW_KERNEL,
+            "head": logprobs_recipe.SHARD_SAMPLE_IMPL, "draw_kernel": DRAW_KERNEL, "noise_bounds": list(NOISE_BOUNDS),
             "gathered": {"triton": GATHERED_TRITON, "vllm_gumbel_sha256": GATHERED_GUMBEL_SHA256}}
 
 
@@ -157,5 +162,5 @@ IMPLS: tuple[ImplSpec, ...] = ()
 
 __all__ = ["DRAW_CSRC", "DRAW_KERNEL", "DRAW_SOURCES", "EXP2_COEFFS_BITS", "GATHERED_GUMBEL_FUNCTIONS",
            "GATHERED_GUMBEL_SHA256", "GATHERED_TRITON", "IMPLS", "IMPL_ID", "LOG2E_BITS", "MASS_CUTOFF",
-           "MASS_SCALE_LOG2", "NOISE", "ORDER", "RECIPE_ID", "TEMPERATURE", "TIE_BREAK", "TOP_K", "TOP_P",
-           "TWIN_CLASS", "VERSION", "constants", "digest", "draw_source_digest", "draw_source_files"]
+           "MASS_SCALE_LOG2", "NOISE", "NOISE_BOUNDS", "ORDER", "RECIPE_ID", "TEMPERATURE", "TIE_BREAK", "TOP_K",
+           "TOP_P", "TWIN_CLASS", "VERSION", "constants", "digest", "draw_source_digest", "draw_source_files"]

@@ -72,15 +72,26 @@ class Side:
             self._draw_ready = True
         return self._draw
 
-    def topkp_draw(self, logits, req_of_row, req_temperature, req_top_k, req_top_p, req_seed, row_pos, nan_col: int):
+    def topkp_draw(self, logits, req_of_row, req_temperature, req_top_k, req_top_p, req_seed, row_pos, nan_col: int,
+                   select: bool | None = None):
         """The draw recipe's token of every row of ``logits`` ([rows, V] bf16, or fp32 holding bf16 values;
         contiguous along V): per-request temperature (fp32), top_k (int32, V = off), top_p (fp32, 1 = off) and seed
-        (int64) indexed by ``req_of_row`` (int32, -1 = padding), the row's position (int64). int64 [rows]."""
+        (int64) indexed by ``req_of_row`` (int32, -1 = padding), the row's position (int64). int64 [rows].
+
+        ``select``: whether some row has top-k or top-p at t > 0 (the launch then carries the selection storage); a
+        launch told False draws no such row (its token is -1). None: read from the device tensors (synchronizes)."""
         import torch
 
-        out = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
+        rows, V = logits.shape
+        if select is None:
+            r = req_of_row[:rows].long()
+            rr = r.clamp(min=0)
+            k = req_top_k[rr]
+            select = bool(((r >= 0) & (req_temperature[rr] != 0)
+                           & (((k > 0) & (k < V)) | (req_top_p[rr] < 1))).any())
+        out = torch.empty(rows, dtype=torch.int64, device=logits.device)
         self.draw_ext().topkp_draw(logits, req_of_row, req_temperature, req_top_k, req_top_p, req_seed, row_pos,
-                                   int(nan_col), out)
+                                   int(nan_col), bool(select), out)
         return out
 
 
