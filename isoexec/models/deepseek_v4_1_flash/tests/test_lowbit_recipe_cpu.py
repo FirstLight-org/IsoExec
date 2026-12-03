@@ -160,8 +160,8 @@ def test_lowbit_identity_settings_and_providers():
     assert SOURCE.build_meta(raw("debug_config.json")).engine_settings()["kv_cache_dtype"] == "fp8_ds_mla"
     p = providers.PROVIDERS[C.LOWBIT_RECIPE]
     assert p.program == C.LOWBIT_FORWARD_PROGRAM and isinstance(p.linear(), Fp8Linear) and p.linear().release_codes
-    for side in ("engine", "trainer"):
-        assert p.moe(side, 1) is providers._lowbit_local_moe and p.moe(side, 4) is providers._lowbit_ep_moe
+    assert p.moe("engine", 1) is providers._lowbit_local_moe and p.moe("engine", 4) is providers._lowbit_ep_moe
+    assert p.moe("trainer", 1) is p.moe("trainer", 4) is providers._lowbit_train_moe   # the same forward, + STE
     assert providers._lowbit_ep_moe.graph_capturable
 
 

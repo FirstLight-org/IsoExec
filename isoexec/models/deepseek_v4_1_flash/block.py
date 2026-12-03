@@ -196,6 +196,12 @@ class _EP:
             self._comm = ep_comm(self.group)
         return self._comm
 
+    @property
+    def replicated_rows(self) -> bool:
+        """Every rank of the EP group holds every row (EP = TP: the engine's TP group, or the trainer's TP homes
+        spanning the whole EP group), the replicated-input MegaMoE's premise."""
+        return self.size > 1 and not self.partitioned and (self.home is None or self.home.size == self.size)
+
 
 def _mhc_parameters(module, cfg, parts, device) -> None:
     mix, n = (2 + cfg.hc_mult) * cfg.hc_mult, cfg.hc_mult
@@ -385,7 +391,9 @@ class V41Layer(_StageMember, Component):
         self._admit(placement, site)
         self.narrow_held(placement, site=site)
         if placement.side == "trainer":
-            from .training import mark_trainable
+            from .training import add_masters, mark_trainable
+            if self.lowbit:
+                add_masters(self)         # before the marks below: the masters are the trained tensors
             mark_trainable(self)
         providers = PROVIDERS[self.recipe]
         self.linear = {kind: providers.linear() for kind in ("attention", "indexer", "engram")}
@@ -518,12 +526,51 @@ class V41Layer(_StageMember, Component):
         if not ws.warmed:
             mega_lowbit.warm(ws, p, self.cfg.swiglu_limit)
         self.ep.mega = ws
-        if not self.ep.partitioned:
+        if self.ep.replicated_rows:
             # replicated rows (colocated TP = EP): decode-size calls run the replicated-input protocol
             self.ep.mega_replicated = prepare_replicated_workspace(group, p.l1[0].device, self.cfg, p)
         if record_transport("ep_exchange", group, "mega_lowbit"):
             note_transport_choice("EP exchange", group, f"low-bit MegaMoE symmetric memory ({verdict.reason})")
         return True
+
+    def prepare_trainer_execution(self) -> None:
+        """Trainer, low-bit recipe, after the load (``bind_trainer_state``, before the ``train`` seal): every MegaMoE
+        workspace the trainer's MoE runs, created and compiled at every tile geometry now. EP = 1: the single-rank
+        workspace; EP > 1 (collective, every EP rank in the same row order): the group's dispatch workspace and, when
+        every rank holds every row, the replicated-input one, or the fixed-order exchange's single-rank workspaces
+        (``_prepare_lowbit_workspace``: the engine's admission). A BF16 row prepares nothing."""
+        if not self.lowbit or self.placement is None or self.placement.side != "trainer":
+            return
+        if self.ep.size > 1:
+            self._prepare_lowbit_workspace()
+            return
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+
+        from .providers import prepare_expert_workspace
+        p = self.lowbit_experts()
+        ws = prepare_expert_workspace(None, p.l1[0].device, self.cfg, lowbit=True)
+        if not ws.warmed:
+            mega_lowbit.warm(ws, p, self.cfg.swiglu_limit)
+
+    def _lowbit_held(self):
+        return [self.ffn.experts[str(e)] for e in self.ep.local] + [self.ffn.shared_experts]
+
+    def lowbit_codes(self):
+        """The release bytes ``lowbit_experts`` packs, per held expert in stacking order, shared last:
+        ``((w1.weight, w1.scale), (w3...), (w2...))`` (the parameters themselves). The trainer's straight-through MoE
+        backward decodes them (``lowbit_training``'s ``codes``)."""
+        return [tuple((m.weight, m.scale) for m in (e.w1, e.w3, e.w2)) for e in self._lowbit_held()]
+
+    def lowbit_masters(self):
+        """Trainer, low-bit recipe: the held experts' BF16 masters as the MoE trainer's ``gate_up [E_local + 1, 2I,
+        H]`` / ``down [E_local + 1, H, I]`` (shared last): the gradient's destination, never read
+        (``packing.gradient_sink``: no copy; the backward differentiates at ``lowbit_codes``' decode)."""
+        from isoexec.ops.moe.deepseek_v41_sm100.packing import gradient_sink
+        experts = self._lowbit_held()
+        gu = [p for e in experts for p in (e.w1.master, e.w3.master)]
+        dn = [e.w2.master for e in experts]
+        G, (I, H) = len(experts), gu[0].shape
+        return gradient_sink(gu, (G, 2 * I, H), 2), gradient_sink(dn, (G, H, I), 1)
 
     def lowbit_experts(self):
         """This rank's low-bit MegaMoE operands (``mega_lowbit.Packed``): the release's FP4 routed experts (codes and
@@ -779,7 +826,10 @@ class V41Layer(_StageMember, Component):
         if moved:
             raise RuntimeError(f"layer {self.index}: a weight update moved {moved[:4]}; the kernels and captured "
                                "graphs read these parameters in place (update in place, or rebuild the engine)")
-        n = refresh_derived_weights(self)
+        from .training import refresh_codes
+        # trainer, low-bit recipe: the step's changed masters re-encoded into the codes first, so the copies below
+        # and the packed experts (re-packed on the codes' new versions) derive from them
+        n = refresh_codes(self) + refresh_derived_weights(self)
         if self._graph_reads is not None:
             self._cache_packed_experts()
         if self.engine_state is not None:
@@ -1397,7 +1447,9 @@ class DecoderEntry(_StageMember, Component):
         self._admit(placement, site)
         self._lin = PROVIDERS[self.recipe].linear()
         if placement.side == "trainer":
-            from .training import mark_trainable
+            from .training import add_masters, mark_trainable
+            if self.lowbit:
+                add_masters(self)
             mark_trainable(self)
 
     def bind_engine_state(self, *, vllm_config: Any, layer_prefix: str) -> None:
@@ -1410,7 +1462,9 @@ class DecoderEntry(_StageMember, Component):
 
     def refresh_derived_weights(self) -> int:
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import refresh_derived_weights
-        n = refresh_derived_weights(self)
+
+        from .training import refresh_codes
+        n = refresh_codes(self) + refresh_derived_weights(self)
         self.zero_engine_caches()          # as every row does at an update commit
         return n
 

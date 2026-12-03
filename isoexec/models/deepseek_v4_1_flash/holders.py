@@ -70,6 +70,28 @@ class Proj(Holder):
         self._axis = axis
         self.expert_id, self.num_experts = expert_id, num_experts
 
+    #: Parameters the trainer holds and the weight stream does not send (``master``, once added).
+    trainer_only_roles: tuple = ()
+
+    def add_master(self) -> None:
+        """Trainer, low-bit recipe: a BF16 ``master [N, K]`` beside the release's codes, this rank's shard on the
+        codes' axis (added at placement, before allocation). After the load it holds the exact decode of the codes
+        (``training.derive_masters``); the straight-through backward writes its gradient (dgrad at the decoded
+        codes), the optimizer moves it, and the requantization re-encodes it into ``weight`` / ``scale`` after each
+        step (``quant/deepseek_v41_native.requant``). The engine holds none, so the stream skips it."""
+        if self.storage == "bf16":
+            raise ValueError("a BF16 projection is its own master")
+        n, k = self.weight.shape[0], self.weight.shape[1] * (2 if self.storage == "fp4" else 1)
+        self.master = _p((n, k), torch.bfloat16, self.weight.device)
+        self.trainer_only_roles = ("master",)
+
+    def decoded(self) -> torch.Tensor:
+        """The exact BF16 values of the held codes (``core/checkpoint_quant.decode_checkpoint_weight``: every value
+        is representable in BF16)."""
+        from isoexec.core.checkpoint_quant import decode_checkpoint_weight
+        storage = {"fp8": "deepseek_fp8", "fp4": "deepseek_fp4"}[self.storage]
+        return decode_checkpoint_weight(self.weight, self.scale, storage).to(torch.bfloat16)
+
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         return {name: self._axis or replicated() for name, p in self._parameters.items() if p is not None}
 

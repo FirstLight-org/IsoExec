@@ -84,6 +84,12 @@ def build_model(
         keys = store.keys()
         loaded = model.load_weights((name, store.reader(name)[:]) for name in keys)
     lap("trainer.load_weights")
+    # A package whose trainer holds parameters derived from loaded ones (V4.1's low-bit recipe: the BF16 master of
+    # each FP8 / FP4 projection, the decode of its codes) fills them here; they count as loaded.
+    derive = getattr(author, "derive_trainer_parameters", None)
+    if derive is not None:
+        loaded = set(loaded) | {f"graph_module.{name}" for name in derive(model.graph_module)}
+        lap("trainer.derive_parameters")
     # Checkpoint buffers (e.g. frozen tables loaded byte for byte) are loaded names too; coverage is of Parameters.
     parameters = dict(model.named_parameters(remove_duplicate=False))
     loaded_parameters = {parameters[name] for name in loaded if name in parameters}

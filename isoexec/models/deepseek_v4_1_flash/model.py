@@ -205,15 +205,30 @@ class DeepseekV41ForCausalLM(nn.Module):
                                         ep=first.placement.ep.size, rows=int(max_tokens))
 
     @staticmethod
+    def derive_trainer_parameters(module: nn.Module) -> list[str]:
+        """After the trainer's load, before the coverage check: the low-bit recipe's BF16 masters, each the exact
+        decode of its projection's loaded codes (``training.derive_masters``). Returns their names (they count as
+        loaded); none under the BF16 recipe."""
+        from .training import derive_masters
+        return derive_masters(module)
+
+    @staticmethod
     def bind_trainer_state(module: nn.Module, checkpoint_path: str) -> dict:
         """After the trainer's weights load: the tokenizer's compressed token map and the host-resident
-        Engram tables mapped into the device address space (``training.bind_trainer_state``). The trainer is then
-        prepared (kernels warmed at placement, weights loaded), so this marks the ``train`` seal point:
-        ``ISOEXEC_DG_JIT_SEAL=train`` refuses any later compile, naming the kernel."""
+        Engram tables mapped into the device address space (``training.bind_trainer_state``), and the low-bit rows'
+        MegaMoE workspaces compiled (``V41Layer.prepare_trainer_execution``: collective over each EP group, rows in
+        order). The trainer is then prepared (kernels warmed at placement, weights loaded), so this marks the
+        ``train`` seal point: ``ISOEXEC_DG_JIT_SEAL=train`` refuses any later compile, naming the kernel."""
         from isoexec.ops import prebuilt_env
 
+        from .block import V41Layer
         from .training import bind_trainer_state
         state = bind_trainer_state(module, checkpoint_path)
+        rows = [m for m in module.modules() if isinstance(m, V41Layer) and m.placement is not None]
+        for row in rows:
+            row.prepare_trainer_execution()
+        state["expert_paths"] = sorted({"fixed_order_lowbit" if r.lowbit and r.ep.size > 1 and r.ep.mega is None
+                                        else "mega_lowbit" if r.lowbit else "bf16" for r in rows})
         prebuilt_env.seal("train")
         return state
 

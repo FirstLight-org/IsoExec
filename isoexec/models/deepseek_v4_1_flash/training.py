@@ -10,7 +10,11 @@ token reads them (causal attention, complete compressed blocks only); their rows
 gradients are dropped.
 
 Trainable tensors of the ``sm100_bf16_actor`` recipe: every BF16/FP32 parameter except the indexer (the
-frozen selector) and the router's selection biases; the Engram FP8 tables are checkpoint buffers.
+frozen selector) and the router's selection biases; the Engram FP8 tables are checkpoint buffers. The low-bit recipe
+(``sm100_lowbit_native``) trains the same set: each FP8 / FP4 projection keeps the release's codes and scale (frozen;
+the forward reads them) and gains a BF16 ``master`` at placement (``add_masters``), the exact decode of its codes
+after the load (``derive_masters``). The straight-through backward writes the masters' gradients, and after each
+optimizer step the changed masters are requantized into the codes (``refresh_codes``: native SkyRL's export rule).
 
 Debug-layout switch (off by default; the recipe trains the routed experts): ``ISOEXEC_DS_FREEZE_ROUTED_EXPERTS=1``
 also freezes every routed expert (``ffn.experts.*``; the shared expert stays trainable), as native's debug hook
@@ -76,6 +80,63 @@ def mark_trainable(module: torch.nn.Module) -> int:
         parameter.requires_grad_(train)
         count += train
     return count
+
+
+def add_masters(module: torch.nn.Module) -> int:
+    """Low-bit recipe, trainer placement (before ``mark_trainable``): a BF16 master beside every FP8 / FP4 projection
+    of ``module`` (``holders.Proj.add_master``) outside the recipe's frozen parts (the indexer keeps its codes
+    alone). Idempotent; returns the number added."""
+    from .holders import Proj
+    count = 0
+    for name, holder in module.named_modules():
+        if (isinstance(holder, Proj) and holder.storage != "bf16" and holder._parameters.get("master") is None
+                and not any(part in f".{name}." for part in FROZEN_PARTS)):
+            holder.add_master()
+            count += 1
+    return count
+
+
+def _masters(module: torch.nn.Module):
+    from .holders import Proj
+    return [(name, holder) for name, holder in module.named_modules()
+            if isinstance(holder, Proj) and holder._parameters.get("master") is not None]
+
+
+@torch.no_grad()
+def derive_masters(module: torch.nn.Module) -> list[str]:
+    """After the trainer's load: every master is the exact decode of its projection's codes (this rank's shard), and
+    each component that holds masters keeps their requantization operands (``requant_operands``), adopted at these
+    bytes. Returns the masters' names relative to ``module``."""
+    from .block import DecoderEntry, V41Layer
+    names = []
+    for name, holder in _masters(module):
+        holder.master.copy_(holder.decoded())
+        names.append(f"{name}.master" if name else "master")
+    for component in module.modules():
+        if isinstance(component, (V41Layer, DecoderEntry)) and _masters(component):
+            requant_operands(component).adopt()
+    return names
+
+
+def requant_operands(component: torch.nn.Module):
+    """The component's ``quant/deepseek_v41_native.requant.Operands`` over its masters (one per FP8 / FP4
+    projection: master, codes, scale), built once. ``refresh`` after each optimizer step re-encodes the masters the
+    step changed into the codes the next forward reads and the weight stream sends (``V41Layer`` /
+    ``DecoderEntry.refresh_derived_weights``)."""
+    ops = component.__dict__.get("_requant")
+    if ops is None:
+        from isoexec.ops.quant.deepseek_v41_native.requant import Operand, Operands
+        ops = component.__dict__["_requant"] = Operands(
+            [Operand(name, holder.storage, holder.master, holder.weight, holder.scale)
+             for name, holder in _masters(component)])
+    return ops
+
+
+def refresh_codes(component: torch.nn.Module) -> int:
+    """Trainer, after an optimizer step (its parameter gather complete): requantize the component's changed masters
+    into their codes, in place. Returns the number requantized (0 without masters)."""
+    ops = component.__dict__.get("_requant")
+    return 0 if ops is None else len(ops.refresh())
 
 
 class _Gather(torch.autograd.Function):
@@ -278,6 +339,6 @@ def release_trainer_state(module: torch.nn.Module) -> dict:
 
 
 __all__ = ["FREEZE_ROUTED_EXPERTS_ENV", "FROZEN_PARTS", "FROZEN_SUFFIXES", "ROUTED_EXPERTS_PART",
-           "TRAINED_SET_ACTOR", "TRAINED_SET_ROUTED_FROZEN", "SequenceRows", "bind_trainer_state", "frozen_parts",
-           "mark_trainable", "release_trainer_state", "routed_experts_frozen", "sequence_rows", "trainable",
-           "trained_set"]
+           "TRAINED_SET_ACTOR", "TRAINED_SET_ROUTED_FROZEN", "SequenceRows", "add_masters", "bind_trainer_state",
+           "derive_masters", "frozen_parts", "mark_trainable", "refresh_codes", "release_trainer_state",
+           "requant_operands", "routed_experts_frozen", "sequence_rows", "trainable", "trained_set"]
