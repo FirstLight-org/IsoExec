@@ -105,6 +105,29 @@ class Fp8Weight:
         rows = sb.repeat_interleave(32, 0)[:n].contiguous()
         return cls(codes, sb.contiguous(), pack_scale_bytes(rows))
 
+    @classmethod
+    def from_master(cls, master: torch.Tensor) -> "Fp8Weight":
+        """The FP8 weight whose values are the BF16 master's, encoded by the fresh ``ue8m0_pow2_sticky_v1`` scale
+        (the least power of two with ``amax <= 448 * 2^e`` per 32 x 32 block). Defined for masters that ARE FP8 blocks
+        (a decoded release weight): the encoding is then exact, which is checked; the projection reads values only,
+        so it equals the release bytes' projection bit for bit where the release kept a larger scale (3.5% of V4.1's
+        blocks; ``tests/test_ops_gpu.py``). A trained master is requantized by L4's sticky rule instead."""
+        if master.dtype != torch.bfloat16 or master.ndim != 2 or master.shape[1] % 128:
+            raise ValueError("expected a BF16 master [N, K] with K a multiple of 128")
+        n, k = master.shape
+        w = master.detach().float()
+        padded = torch.nn.functional.pad(w, (0, 0, 0, -n % 32))
+        amax = padded.abs().view(-1, 32, k // 32, 32).amax(dim=(1, 3))
+        m, ex = torch.frexp(torch.where(amax > 0, amax, torch.ones_like(amax)))
+        e = torch.where(amax > 0, ex - 9 + (2 * m > 1.75).int(), torch.zeros_like(ex))
+        if bool(((e < -127) | (e > 127)).any()):
+            raise ValueError("scale outside UE8M0")
+        rows = e.repeat_interleave(32, 0)[:n].repeat_interleave(32, 1)
+        codes = torch.ldexp(w, -rows.float()).to(torch.float8_e4m3fn)
+        if not torch.equal(torch.ldexp(codes.float(), rows.float()).bfloat16(), master.detach()):
+            raise ValueError("the master is not an FP8 block weight (its values need L4's requantization)")
+        return cls.from_release(codes, (e + 127).to(torch.uint8))
+
     @property
     def n(self) -> int:
         return self.codes.shape[0]
