@@ -67,6 +67,7 @@ from isoexec.ops.prebuilt_env import (  # noqa: F401  (re-exported)
     activate,
     cache_root,
     prebuilt_only,
+    triton_seal_point,
 )
 
 #: v2 (2026-11-20): toolchain identity extended (torch git version, nvcc host compiler, glibc, compiler env), the
@@ -131,12 +132,12 @@ def _triton_sealed():
     from triton.runtime.cache import FileCacheManager
 
     class TritonSealed(FileCacheManager):
-        """Triton's file cache; once the process passed its seal point (``prebuilt_env.seal``), a kernel whose
+        """Triton's file cache; once the process passed its Triton seal point (``prebuilt_env.seal``), a kernel whose
         metadata the cache does not hold is refused before the compiler runs, naming it."""
 
         def get_group(self, filename):
             group = super().get_group(filename)
-            point = os.environ.get(SEALED)
+            point = triton_seal_point()
             if group is None and point and filename.endswith(".json") and not filename.startswith("__grp__"):
                 raise JitSealed(f"{SEALED} triton kernel {filename[:-5]} (key {self.key}) compiled after the "
                                 f"{point} point ({ENV_SEAL}): the warm before that point does not cover it")

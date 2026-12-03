@@ -72,7 +72,10 @@ def _nvcc_refusal_shim(where: str) -> str:
 #: list (``load,train`` for a run whose engine and trainer share one environment). :func:`seal` marks the point
 #: (``SEALED`` in the process environment); after it a DeepGEMM compile fails with ``SEALED`` naming the kernel,
 #: through a gate in front of nvcc that the JIT runs for every compile (``--version`` passes through, so every cache
-#: key is unchanged), and a Triton compile fails the same way in the cache manager, before the compiler runs.
+#: key is unchanged), and a torch extension build fails the same way. A Triton compile fails in the cache manager,
+#: before the compiler runs, from the process's Triton point: ``serve`` in an engine sealed at ``load`` or ``serve``
+#: (vLLM compiles its own Triton kernels between the two, in its memory profile, kernel warm-up and graph capture, and
+#: arms its own JIT monitor at the end of the warm-up), ``train`` in a trainer.
 ENV_SEAL = "ISOEXEC_DG_JIT_SEAL"
 SEALED = "ISOEXEC_DG_JIT_SEALED"
 SEAL_POINTS = ("load", "serve", "train")
@@ -107,13 +110,30 @@ def seal_points() -> tuple:
     return tuple(p.strip() for p in os.environ.get(ENV_SEAL, "").split(",") if p.strip())
 
 
+#: The point at which this process armed the seal's Triton half (None: not armed). Set by :func:`seal` only, read by
+#: ``prebuilt.TritonSealed`` through :func:`triton_seal_point`; in-process state, not a setting.
+_TRITON_POINT: str | None = None
+
+
 def seal(point: str) -> bool:
-    """Forbid DeepGEMM and Triton JIT compiles from here on when ``ISOEXEC_DG_JIT_SEAL`` names ``point`` (no-op
-    otherwise)."""
-    if point not in seal_points() or os.environ.get(SEALED):
-        return False
-    os.environ[SEALED] = point
-    return True
+    """Mark the process at ``point`` of its life. When ``ISOEXEC_DG_JIT_SEAL`` names ``point``, DeepGEMM JIT compiles and
+    torch extension builds are forbidden from here on; Triton JIT compiles from ``serve`` or ``train`` when the seal
+    names that point, and from ``serve`` also when it names ``load``. Returns whether this call armed either half."""
+    global _TRITON_POINT
+    points = seal_points()
+    armed = False
+    if point in points and not os.environ.get(SEALED):
+        os.environ[SEALED] = point
+        armed = True
+    if _TRITON_POINT is None and point != "load" and (point in points or (point == "serve" and "load" in points)):
+        _TRITON_POINT = point
+        armed = True
+    return armed
+
+
+def triton_seal_point() -> str | None:
+    """The point from which this process refuses a Triton compile (None: it compiles)."""
+    return _TRITON_POINT
 
 
 def activate() -> None:

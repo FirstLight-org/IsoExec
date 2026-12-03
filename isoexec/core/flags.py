@@ -1468,7 +1468,8 @@ FLAGS: List[Flag] = [
     Flag(
         "ISOEXEC_DG_JIT_SEAL", "", ("engine",),
         "debug assertion: a DeepGEMM JIT compile after the engine worker's load_model ('load') or warm-up ('serve') "
-        "fails with ISOEXEC_DG_JIT_SEALED naming the kernel (ops/prebuilt_env.seal)",
+        "fails with ISOEXEC_DG_JIT_SEALED naming the kernel, a Triton compile after the warm-up the same way "
+        "(ops/prebuilt_env.seal)",
         DIAGNOSTIC, (ENGINE,),
         notes="Selects no kernel: a hit loads the same bytes; a miss after the seal point fails instead of compiling.",
     ),
@@ -1784,7 +1785,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
                                     "refusal that answers --version with the real nvcc, so every key is unchanged",
     "ISOEXEC_DG_JIT_SEAL": "diagnostics: refuse a DeepGEMM JIT compile after the engine's load or warm-up "
                            "(ops/prebuilt_env.seal); a hit loads the same kernel, a miss fails instead of compiling",
-    "ISOEXEC_DG_JIT_SEALED": "set by the process at its seal point (ISOEXEC_DG_JIT_SEAL); read by the nvcc gate only",
+    "ISOEXEC_DG_JIT_SEALED": "set by the process at its seal point (ISOEXEC_DG_JIT_SEAL); read by the nvcc gate and "
+                             "the torch extension build",
     "TRITON_CACHE_DIR": "a filesystem cache location",
     "TRITON_CACHE_MANAGER": "Triton's cache class; prebuilt-only mode refuses misses, a hit loads the same kernel",
     "TORCH_CUDA_ARCH_LIST": "folded into the prebuilt store's key; each build sets its own arch list",

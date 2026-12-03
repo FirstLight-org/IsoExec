@@ -215,7 +215,9 @@ def _fake_nvcc(tmp_path):
 def test_the_seal_refuses_a_compile_after_its_point(monkeypatch, tmp_path):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setenv("ISOEXEC_DG_JIT_NVCC_COMPILER", _fake_nvcc(tmp_path))
-    monkeypatch.delenv(prebuilt_env.SEALED, raising=False)
+    monkeypatch.setenv(prebuilt_env.SEALED, "")              # recorded, so the teardown removes what seal() sets
+    monkeypatch.delenv(prebuilt_env.SEALED)
+    monkeypatch.setattr(prebuilt_env, "_TRITON_POINT", None)
     monkeypatch.delenv(prebuilt_env.ENV_ONLY, raising=False)
     monkeypatch.delenv(prebuilt_env.ENV_DIR, raising=False)
     monkeypatch.setenv(prebuilt_env.ENV_SEAL, "load")
@@ -231,7 +233,7 @@ def test_the_seal_refuses_a_compile_after_its_point(monkeypatch, tmp_path):
         return subprocess.run([gate, *args], capture_output=True, text=True, env=dict(os.environ))
 
     assert run(str(source), "-o", "x").stdout.startswith("real nvcc")      # before the seal: the compiler
-    assert not prebuilt_env.seal("serve")                  # not the configured point
+    assert not prebuilt_env.seal("train")                  # not the configured point
     assert prebuilt_env.seal("load") and not prebuilt_env.seal("load")
     assert run("--version").stdout.startswith("real nvcc")                 # keys unchanged
     refused = run(str(source), "-o", "x")

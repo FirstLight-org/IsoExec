@@ -97,7 +97,9 @@ def test_warm_trainer_is_off_without_a_gpu_or_by_flag(monkeypatch):
 
 def _clean(monkeypatch):
     for name in (prebuilt_env.SEALED, prebuilt_env.ENV_ONLY, prebuilt_env.ENV_DIR, "TRITON_CACHE_MANAGER"):
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "")                          # recorded, so the teardown removes what seal() sets
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(prebuilt_env, "_TRITON_POINT", None)
 
 
 def test_train_is_a_seal_point_and_points_combine(monkeypatch, tmp_path):
@@ -107,8 +109,8 @@ def test_train_is_a_seal_point_and_points_combine(monkeypatch, tmp_path):
     monkeypatch.setenv(prebuilt_env.ENV_SEAL, "load,train")
     prebuilt_env.activate()
     assert prebuilt_env.seal_points() == ("load", "train")
-    assert not prebuilt_env.seal("serve")
     assert prebuilt_env.seal("train") and not prebuilt_env.seal("load")       # one process passes one point
+    assert prebuilt_env.triton_seal_point() == "train"
     monkeypatch.setenv(prebuilt_env.ENV_SEAL, "load,later")
     with pytest.raises(ValueError, match="ISOEXEC_DG_JIT_SEAL"):
         prebuilt_env.activate()

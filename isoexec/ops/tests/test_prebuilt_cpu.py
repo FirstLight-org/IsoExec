@@ -177,6 +177,57 @@ def test_triton_manager_refuses_a_missing_kernel(tmp_path, monkeypatch):
     assert manager.get_group("my_kernel.json") is not None
 
 
+
+@pytest.fixture
+def unsealed(monkeypatch):
+    """A process before any seal point: no ``SEALED`` in the environment, the Triton half unarmed."""
+    from isoexec.ops import prebuilt_env
+
+    monkeypatch.setenv(prebuilt_env.SEALED, "")              # recorded, so the teardown removes what seal() sets
+    monkeypatch.delenv(prebuilt_env.SEALED)
+    monkeypatch.setattr(prebuilt_env, "_TRITON_POINT", None)
+    return prebuilt_env
+
+
+def test_an_engine_sealed_at_load_refuses_triton_from_the_end_of_its_warm_up(tmp_path, monkeypatch, unsealed):
+    """``load`` seals DeepGEMM and torch extensions at the end of ``load_model``; vLLM then compiles its own Triton
+    kernels (memory profile, kernel warm-up, graph capture), so the Triton half arms at ``serve``."""
+    pytest.importorskip("triton")
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    monkeypatch.setenv(unsealed.ENV_SEAL, "load")
+    assert unsealed.seal("load")
+    assert os.environ[unsealed.SEALED] == "load" and unsealed.triton_seal_point() is None
+    assert prebuilt.TritonSealed("WARMUP").get_group("_warm_up.json") is None        # vLLM's warm-up compiles
+    cached = prebuilt.TritonSealed("CACHED")
+    cached.put_group("_cached.json", {"_cached.json": cached.put("{}", "_cached.json")})
+    assert unsealed.seal("serve") and not unsealed.seal("serve")
+    assert os.environ[unsealed.SEALED] == "load" and unsealed.triton_seal_point() == "serve"
+    assert prebuilt.TritonSealed("CACHED").get_group("_cached.json")                 # a cached kernel loads
+    with pytest.raises(prebuilt.JitSealed, match="triton kernel _later .* after the serve point"):
+        prebuilt.TritonSealed("LATER").get_group("_later.json")
+
+
+@pytest.mark.parametrize("points", ["serve", "train", "serve,train", "train,serve"])
+def test_a_seal_without_load_arms_both_halves_at_one_point_as_before(monkeypatch, unsealed, points):
+    """Without ``load`` (V4.1's ``serve,train``) every sequence of seal calls arms both halves at the point the seal
+    did before Triton had its own point: the first named point reached, with the same return values."""
+    import itertools
+
+    monkeypatch.setenv(unsealed.ENV_SEAL, points)
+    named = points.split(",")
+    for length in range(1, 4):
+        for calls in itertools.product(("load", "serve", "train"), repeat=length):
+            monkeypatch.delenv(unsealed.SEALED, raising=False)
+            unsealed._TRITON_POINT = None
+            before = None                                    # the seal before: one point, both halves
+            for point in calls:
+                expected = point in named and before is None
+                before = point if expected else before
+                assert unsealed.seal(point) is expected, calls
+                assert os.environ.get(unsealed.SEALED) == before, calls
+                assert unsealed.triton_seal_point() == before, calls
+
+
 def test_manifest_and_verify_detect_a_changed_artefact(tmp_path, monkeypatch, store):
     import torch.utils.cpp_extension as cpp
 
