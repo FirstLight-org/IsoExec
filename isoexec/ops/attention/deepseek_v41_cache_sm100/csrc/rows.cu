@@ -90,7 +90,8 @@ __device__ __forceinline__ void store_row(bf16 *dst, const float (&v)[E]) {
 
 // ROPE: 0 none, 1 forward, 2 inverse.  Q: QuantKind.  CODES: emit e4m3 codes + the packed exponent word (FP8_B128).
 // The RoPE output is rounded to BF16 except for Q_FP8_B32_UE8M0_F32 (the compressed-KV record quantizes the FP32
-// rotation, CACHE-SPEC section 2).
+// rotation, CACHE-SPEC section 2) and Q_NVFP4_B16_E4M3 (likewise, and EVERY pair is rotated: nvfp4_rotate_lane; with
+// p.codes the row's 288 B record goes to p.codes + dst_row * 288).
 //: The row program of row r (one warp, lane-contiguous elements); row_kernel and the paired index_kq launch run it.
 template <int D, bool NORM, int ROPE, int Q, bool CODES>
 __device__ __forceinline__ void row_body(const RowParams &p, int64_t r, int lane) {
@@ -105,7 +106,12 @@ __device__ __forceinline__ void row_body(const RowParams &p, int64_t r, int lane
 #pragma unroll
         for (int i = 0; i < E; ++i) v[i] = bf16r(__fmul_rn(__fmul_rn(v[i], inv), p.w[lane * E + i]));
     }
-    if constexpr (ROPE != 0) {
+    if constexpr (Q == Q_NVFP4_B16_E4M3) {
+        static_assert(D == 512 && !NORM && ROPE == 1, "the NVFP4 compressed-KV row");
+        const int64_t pr = p.pos ? int64_t(p.pos[r / p.pos_div]) : (r / p.pos_div) % p.pos_mod;
+        const int64_t position = pr * p.pos_mul + p.pos_add;
+        nvfp4_rotate_lane(v, lane, p.cosv + position * 32, p.sinv + position * 32);
+    } else if constexpr (ROPE != 0) {
         constexpr int TAIL = D - 64;
         if (lane * E >= TAIL) {
             const int64_t pr = p.pos ? int64_t(p.pos[r / p.pos_div]) : (r / p.pos_div) % p.pos_mod;
@@ -123,7 +129,15 @@ __device__ __forceinline__ void row_body(const RowParams &p, int64_t r, int lane
         }
     }
     const int64_t d = dst_row(p, r);
-    if constexpr (Q != Q_NONE) {
+    if constexpr (Q == Q_NVFP4_B16_E4M3) {         // lane l = tile l; v <- e2m1 * scale (exact in BF16)
+        uint32_t codes[2];
+        const uint8_t byte = nvfp4_quant_lane<true>(v, codes);
+        if (p.codes) {
+            uint8_t *rec = p.codes + d * NVFP4_RECORD_BYTES;
+            *reinterpret_cast<uint2 *>(rec + lane * 8) = make_uint2(codes[0], codes[1]);
+            rec[256 + lane] = byte;
+        }
+    } else if constexpr (Q != Q_NONE) {
         using T = QuantTraits<Q>;
         static_assert(T::G % E == 0, "group/lane layout");
         constexpr int GL = T::G / E;  // lanes per group
@@ -588,6 +602,11 @@ void row_op(int64_t kind, const torch::Tensor &x, int64_t D,
                 launch_row<128, false, 1, Q_FP8_B128_UE8M0, true>(p); break;                                 // index q
         case 8: TORCH_CHECK(D == 512 && p.cosv); launch_row<512, true, 1, Q_NONE, false>(p); break;        // norm+rope (no quant; qualification)
         case 9: TORCH_CHECK(D == 128 && p.w); launch_row<128, true, 0, Q_NONE, false>(p); break;           // k_norm alone (qualification)
+        case 10: TORCH_CHECK(D == 512 && p.cosv && !p.sf);                                                // compressed kv, NVFP4
+                 TORCH_CHECK(!codes || (codes->scalar_type() == at::kByte && codes->is_contiguous() &&
+                                        codes->size(-1) == NVFP4_RECORD_BYTES && codes->is_cuda()),
+                             "codes: the 288 B NVFP4 records, contiguous uint8 [rows, 288]");
+                 launch_row<512, false, 1, Q_NVFP4_B16_E4M3, false>(p); break;
         default: TORCH_CHECK(false, "unknown row kind");
     }
 }
