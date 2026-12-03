@@ -41,7 +41,9 @@ Shapes at TP ``tp`` (``holders.py``, ``ops/attention/deepseek_v41_cache_sm100``,
                     and the window KV), the engine's packed ``wq_a | wkv`` [q_lora + D, H] (``pack_shared_input_rows``),
                     ``wq_b`` (column shard) [heads D / tp, q_lora], the indexer's ``wq_b`` [index heads 128, q_lora]
                     (replicated), the engine's packed ``wq_b | indexer wq_b`` (``pack_qr_rows``), Engram's ``wkv``
-                    [H (hc + 1), engram width] (Engram rows only)
+                    [H (hc + 1), engram width] (Engram rows only); on the TRAINER also ``wo_b`` at its segments and
+                    root (below) by rule ``dg``: under autograd wo_b reads wo_a's exact BF16 decode (``ops.
+                    attention_lowbit``), the same bits as the codes (``Fp8Linear.codes``) and its own quantizer
     v41_fp8_codes   ``wo_b`` on wo_a's MXFP8 output as produced (``project_codes``): [H, o_groups o_lora / tp] at the
                     declared ``8 / tp`` segments, FP32 root at tp > 1 (the composition's cross-rank tree adds the rest)
     v41_woa_fp8     ``wo_a`` (``ops.woa_fp8``: DeepGEMM ``fp8_einsum("bhr,hdr->bhd", recipe (1, 1, 32))``, kernel
@@ -152,8 +154,11 @@ def signatures(cfg, recipe: str, *, side: str, tp: int, ep: int, rows: int) -> d
         proj(q_lora + D, H)                                                           # wq_a | wkv
     if any(k.engram is not None for k in kinds):
         proj(H * (cfg.hc_mult + 1), cfg.engram_width())                               # Engram wkv
-    add({"kind": "v41_fp8_codes", "n": H, "k": cfg.o_groups * cfg.o_lora_rank // tp, "segments": TP_LEAVES // tp,
-         "out_dtype": "float32" if tp > 1 else "bfloat16"}, rows)                     # wo_b
+    wo_b = {"n": H, "k": cfg.o_groups * cfg.o_lora_rank // tp, "segments": TP_LEAVES // tp,
+            "out_dtype": "float32" if tp > 1 else "bfloat16"}
+    add({"kind": "v41_fp8_codes", **wo_b}, rows)                                     # wo_b (no grad)
+    if not engine:
+        add({"kind": "v41_fp8_proj", **wo_b, "rule": "dg"}, rows)                    # wo_b under autograd
     add({"kind": "v41_woa_fp8", "groups": cfg.o_groups // tp, "rank": cfg.o_lora_rank,
          "k": heads // cfg.o_groups * D}, rows)                                       # wo_a
 
