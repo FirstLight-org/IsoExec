@@ -131,6 +131,36 @@ def test_load_hook_prepares_rows_in_order_and_scopes_are_shared(monkeypatch):
     assert _binding.engine_execution_scopes(body) == [tree]
 
 
+def test_load_hook_prepares_each_row_in_its_own_pool_and_returns_what_it_released(monkeypatch):
+    """Sleep mode: each preparation allocates in a pool of its own (``weights_subpool``), and the Parameters' pool
+    gives back what that row released before the next row prepares."""
+    from isoexec.runtimes.vllm import weights_sleep
+
+    log = []
+
+    class Sub:
+        def __enter__(self):
+            log.append("pool")
+            return self
+
+        def __exit__(self, *exc):
+            log.append("pool exit")
+            return False
+
+    class Released:
+        def trim(self):
+            log.append("trim")
+            return 0
+
+    monkeypatch.setattr(weights_sleep, "weights_subpool", Sub)
+    tree = Owner(log, "tree")
+    rows = [ScopedRow([tree], log), Row(), ScopedRow([tree], log)]
+    body = _body(monkeypatch, rows)
+    assert _binding.finish_engine_load(body, released=Released()) == ["body.layers.0", "body.layers.2"]
+    assert log == ["pool", ("prepare", id(rows[0])), "pool exit", "trim",
+                   "pool", ("prepare", id(rows[2])), "pool exit", "trim"]
+
+
 def test_model_holds_every_declared_scope():
     from isoexec.runtimes.vllm.model import VllmModel
     log = []

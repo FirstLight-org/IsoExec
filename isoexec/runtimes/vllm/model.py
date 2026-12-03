@@ -54,6 +54,7 @@ from ._binding import (
 )
 from ._definition import _split_body_and_head
 from ._inputs import engine_inputs, engine_sequence_context, select_sequence_metadata
+from .weights_sleep import weights_subpool
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -251,7 +252,11 @@ class VllmModel(nn.Module):
         host_resident = take_host_resident_buffers(self)
         device = torch.device("cuda", torch.cuda.current_device())
         lap("model_init.placement")
-        allocate_tensors(self, device=device)
+        # Sleep mode: the Parameters get a cumem pool of their own that nothing allocates from afterwards, so what an
+        # engine row releases at load (``finish_engine_load``) goes back to the driver at once.
+        with weights_subpool() as params_pool:
+            allocate_tensors(self, device=device)
+        self.__dict__["_params_pool"] = params_pool
         lap("model_init.allocate")
         # One host copy per node: the host's lowest TP rank loads it, the others map it (collective).
         owners = {id(module): name for name, module in self.named_modules()}
@@ -586,6 +591,12 @@ class VllmModel(nn.Module):
         from ._binding import zero_engine_caches
         return zero_engine_caches(self.body)
 
+    def update_rewritten_tensors(self) -> list:
+        """Tensors besides the Parameters that a full weight update rewrites before ``finish_weight_update``
+        returns (``_binding.update_rewritten_tensors``); a level-2 sleep discards them with the Parameters."""
+        from ._binding import update_rewritten_tensors
+        return update_rewritten_tensors(self.body)
+
     def stale_derived_weights(self) -> list[str]:
         """Derived weight copies whose sources changed since derivation, i.e. a weight write that bypassed
         ``finish_weight_update``; a host replaying captured graphs refuses such a step. No module walk per
@@ -656,9 +667,15 @@ class VllmModel(nn.Module):
     def _copy_parameter_update(
         self, logical_name: str, parameter: nn.Parameter, tensor: torch.Tensor, loaded: set[nn.Parameter],
     ) -> None:
-        """Copy this rank's slice of one full logical tensor into its local Parameter."""
+        """Copy this rank's slice of one full logical tensor into its local Parameter.
+
+        A Parameter whose bytes the engine keeps elsewhere (released after packing, e.g. the V4.1 low-bit routed
+        experts) names that storage as ``_isoexec_update_target`` (``shape``, ``write``, ``read``): the slice is
+        written there."""
         tp_group = self._tp_group
-        expected = global_shape(self, logical_name, parameter, tp_size=tp_group.size(), side="engine",
+        target = getattr(parameter, "_isoexec_update_target", None)
+        local = parameter if target is None else torch.empty(target.shape, dtype=parameter.dtype, device="meta")
+        expected = global_shape(self, logical_name, local, tp_size=tp_group.size(), side="engine",
                                 etp_size=self._etp_size)
         if tensor.is_meta or tuple(tensor.shape) != expected or tensor.dtype != parameter.dtype:
             raise ValueError(f"{logical_name}: update requires the full tensor shape and registered dtype")
@@ -666,12 +683,15 @@ class VllmModel(nn.Module):
                               side="engine", etp_size=self._etp_size)
         if parameter in loaded:
             incoming = tensor.contiguous().reshape(-1).view(torch.uint8)
-            current = parameter.detach().to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
+            current = parameter.detach() if target is None else target.read()
+            current = current.to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
             if not torch.equal(incoming, current):
                 raise ValueError(f"{logical_name}: conflicting values for a shared Parameter")
             self._compared_weights.add(parameter)
-        else:
+        elif target is None:
             parameter.copy_(tensor)
+        else:
+            target.write(tensor)
         loaded.add(parameter)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -709,7 +729,7 @@ class VllmModel(nn.Module):
             with load_timers.phase("weights.host_finish"):
                 host.finish(torch.device("cuda", torch.cuda.current_device()))
         with load_timers.phase("weights.finish_engine_load"):
-            finish_engine_load(self.body)
+            finish_engine_load(self.body, released=self.__dict__.get("_params_pool"))
         self._derived_check = None              # resolved again from the loaded, prepared components
         names = {_registered_name(name) for name in logical_names}
         self._note_reload_after_discard(names)
@@ -719,7 +739,8 @@ class VllmModel(nn.Module):
         """A checkpoint reload after a level-2 sleep (vLLM ``reload_weights``) restores the weights too.
 
         The model leaves the discarded state once the reload (in one call or several) has written every local
-        Parameter; a partial reload keeps refusing forwards.
+        Parameter and the derived copies are re-derived from it (the sleep discarded them too); a partial reload
+        keeps refusing forwards.
         """
         from .weights_sleep import mark_restored, weights_discarded
 
@@ -734,4 +755,6 @@ class VllmModel(nn.Module):
                 continue
         if all(id(p) in written for p in self.parameters()):
             self.__dict__.pop("_reload_written", None)
+            refresh_packed_storage(self.body)
+            refresh_derived_weights(self.body)
             mark_restored(self)

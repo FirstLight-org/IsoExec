@@ -126,3 +126,38 @@ def test_gemms_equal_unmodified_deepgemm():
         yu = call(x, ids, w, False)
         assert bool((yc != 0).all()), T
         assert _eq(yc, yu), T
+
+
+def _same(a, b):
+    return a.stride() == b.stride() and (torch.equal(a.view(torch.uint8), b.view(torch.uint8)) if a.element_size() == 1
+                                         else torch.equal(a, b))
+
+
+@pytest.mark.parametrize("E, H, I", [(8, 1024, 512), (2, 5120, 2304)])
+def test_weight_sync_writes_what_pack_lays_out(E, H, I):
+    """Weight sync in place: another checkpoint's bytes, written expert by expert and leaf by leaf (``RoutedSlot``) with
+    the shared expert re-derived (``pack_shared``), leave the operands byte-equal to ``pack`` of that checkpoint at the
+    same addresses, and every slot reads back its checkpoint bytes. The slots rewrite every byte of the routed
+    operands, which fill their spans (a level-2 sleep discards them whole): garbage written over them first is gone."""
+    from isoexec.runtimes.vllm.weights_sleep import dense_ranges
+    a, b = C.ckpt(E, H, I, 51, device=DEV), C.ckpt(E, H, I, 52, device=DEV)
+    p, want = C.pack(a), C.pack(b)
+    operands = lambda q: (*q.l1, *q.l2, *q.sl1, *q.sl2)  # noqa: E731
+    addresses = [t.data_ptr() for t in operands(p)]
+    for t in (*p.l1, *p.l2):
+        assert dense_ranges([t]) == [(t.data_ptr(), t.data_ptr() + t.numel() * t.element_size())]
+        t.fill_(0x5A)
+    for i in range(E):
+        for proj in ("w1", "w3", "w2"):
+            rows = slice(0, I) if proj == "w1" else slice(I, 2 * I)
+            codes = b["w2"][i] if proj == "w2" else b["w13"][i, rows]
+            scale = b["s2"][i] if proj == "w2" else b["s13"][i, rows]
+            for leaf, t in (("weight", codes.view(torch.int8)), ("scale", scale.view(torch.float8_e8m0fnu))):
+                slot = ml.RoutedSlot(p, i, proj, leaf, t.dtype)
+                assert slot.shape == tuple(t.shape)
+                slot.write(t)
+                assert torch.equal(slot.read().view(torch.uint8), t.view(torch.uint8)), (i, proj, leaf)
+    for dst, src in zip((*p.sl1, *p.sl2), ml.pack_shared(b["sw13"], b["ss13"], b["sw2"], b["ss2"])):
+        dst.copy_(src)
+    assert [t.data_ptr() for t in operands(p)] == addresses
+    assert all(_same(x, y) for x, y in zip(operands(p), operands(want)))

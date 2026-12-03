@@ -456,6 +456,28 @@ def derived_weight_entries(module):
     return caches, f32
 
 
+def derived_weight_tensors(module):
+    """The tensors ``refresh_derived_weights(module)`` writes in full: every cached derived copy and FP32 copy of
+    ``module``'s weights, except a copy that shares storage with one of its sources (an alias, which the refresh
+    leaves alone). A level-2 sleep discards them with the Parameters, since the commit of the next full update
+    rewrites them before any forward."""
+    def leaves(value):
+        return [t for v in value for t in leaves(v)] if isinstance(value, (tuple, list)) else [value]
+
+    caches, f32 = derived_weight_entries(module)
+    out = []
+    for c in caches:
+        for _, value, sources, _ in c._store.values():
+            shared = {s.untyped_storage().data_ptr() for s in sources}
+            out += [t for t in leaves(value) if t.untyped_storage().data_ptr() not in shared]
+    for k in f32:
+        ref, _, v = _F32[k]
+        p = ref()
+        if p is not None and v.untyped_storage().data_ptr() != p.untyped_storage().data_ptr():
+            out.append(v)
+    return out
+
+
 @torch.no_grad()
 def refresh_derived_weights(module):
     """Re-derive every cached FP32/BF16/concatenated copy of ``module``'s weights IN PLACE (same storage), so
