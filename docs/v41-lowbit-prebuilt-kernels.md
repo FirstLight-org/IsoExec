@@ -11,7 +11,7 @@ Both lists are derived from the checkpoint's config, the recipe and each side's 
 
 The experts' MegaMoE kernels are not in the lists. The engine's workspace preparation compiles them itself, during the same preparation, at every tile geometry of the workspaces it places. On one host these are the dispatch workspace and, for steps of up to 128 rows, the replicated-input workspace. On an EP group that spans hosts they are the fixed-order path's single-rank workspaces. The trainer's experts must likewise be warmed while the trainer prepares, before the `train` seal point that follows its checkpoint load.
 
-At TP4/EP4 with 4,096 rows per launch, the engine's list holds 15 signatures and 209 DeepGEMM kernels. From an empty store an engine compiles them for about seven minutes, and from a swept store it loads them in seconds. Run steps 1 to 3 once per store before the first IsoExec launch on the four nodes. Run the rehearsal of step 4 once before the real run.
+At TP4/EP4 with 4,096 rows per launch, the engine's list holds 15 signatures and 209 DeepGEMM kernels. One GPU sweeps them into an empty store in about seven and a half minutes, and the replay of the swept store takes a few seconds. In the sealed acceptance run on four B200 cards (December 3, empty store, then the sweep), each engine was ready about 1,100 seconds after it started and compiled nothing after the `serve` point. Of that cold start, the warm of the swept list took 47 to 50 seconds on a busy host (20 to 23 seconds on a quiet one) and compiled nothing. The MegaMoE workspace preparation compiled its 7 tile geometries in about 21 seconds, and vLLM compiled about 135 Triton kernels in about 10 seconds during its warm-up and capture. Both write into the store, so a later launch on the same store loads them. Run steps 1 to 3 once per store before the first IsoExec launch on the four nodes. Run the rehearsal of step 4 once before the real run.
 
 ## 1. Set the environment
 
@@ -63,7 +63,7 @@ Before the real run, export `ISOEXEC_DG_JIT_SEAL=serve,train` in the IsoExec nod
 
 A refused compile fails with `ISOEXEC_DG_JIT_SEALED` and names the kernel. Such a failure means the derived lists miss that kernel: report it, with the log line, before the real run.
 
-The engine seal point `load` is stricter. It refuses compiles from the end of `load_model`, so it also covers vLLM's profile, warm-up and capture. On a fresh store, however, it stops at vLLM's own Triton metadata kernel (`vllm/v1/attention/backends/mla/sparse_swa.py`), which vLLM compiles during capture in both arms. Use `serve` unless that kernel is already in the store's Triton cache.
+The engine seal point `load` is stricter. It refuses compiles from the end of `load_model`, so it also covers vLLM's profile, warm-up and capture. On a fresh store, however, it stops at vLLM's own Triton kernels, the model runner's and the attention metadata builders', which vLLM compiles during its JIT warm-up and capture in both arms. The V4.1 engine registers the builders' kernels with vLLM's JIT warm-up (`engine.register_metadata_warmups`), so none of them waits for the first prefill. Use `serve` unless the store's Triton cache already holds vLLM's kernels from an earlier launch.
 
 The real run does not set the seal. The replay has already shown that the store holds every derived kernel, and a seal would turn a kernel the lists missed into a failed run instead of a slower step. To see what an arm compiled, list the kernels written during it:
 
