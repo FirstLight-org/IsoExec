@@ -185,4 +185,28 @@ def finish_optimizer_step(model):
     result = finish_native_optimizer_step(model.actor_module)
     # Every rank, after every step and so before any weight sync: replicated copies must still be equal.
     check_after_optimizer_step(model.actor_module)
+    drop_rewritten_host_copies(model.actor_module)
     return result
+
+
+def drop_rewritten_host_copies(modules) -> int:
+    """Drop SkyRL's host copy of every low-bit operand the step re-encoded. Returns the number dropped.
+
+    SkyRL's offload (``megatron_utils.offload_megatron_model_to_cpu``) takes every ``requires_grad=False``
+    Parameter outside the DDP buffers for frozen: it copies it to the host at its first offload and restores that
+    copy at every later backload. The codes and scales a component re-encodes from its trained masters after each
+    step (``weight_operands()``, refreshed in place by ``finish_native_optimizer_step``) are such Parameters. With
+    the copy kept, the backload after a step gives the trainer's next forward the operands of the load while the
+    weight sync gave the engine the step's. Without its copy, the next offload copies the bytes the step wrote.
+    """
+    dropped = 0
+    for module in modules:
+        for component in module.modules():
+            get = getattr(component, "weight_operands", None)
+            registry = get() if callable(get) else None
+            for operand in getattr(registry, "operands", ()):
+                for parameter in (operand.codes, operand.scale):
+                    if "_offload_cpu_data" in vars(parameter):
+                        del parameter._offload_cpu_data
+                        dropped += 1
+    return dropped
