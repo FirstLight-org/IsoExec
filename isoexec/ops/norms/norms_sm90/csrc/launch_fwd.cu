@@ -43,6 +43,13 @@ void run_rms(const FwdArgs &a) {
   int th = fwd_threads({L, K}, a.M), rpb = th / L;
   int64_t blocks = (a.M + rpb - 1) / rpb;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if constexpr (RES && L == 32) {
+    if (fwd_rows_cta({L, K}, a.M, NORMS_PDL)) {
+      launch(add_rms_rows_fwd<K, MODE, WF, true>, a.M, 32 * K, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out,
+             a.rstd, a.eps);
+      return;
+    }
+  }
   if constexpr (RES)
     launch(add_rms_fwd<K, L, MODE, WF, true>, blocks, th, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out,
            a.rstd, a.M, rpb, a.eps);

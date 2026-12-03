@@ -33,10 +33,10 @@ __device__ __forceinline__ void pdl_begin() {  // the previous grid's writes are
 #endif
 
 template <class... Params, class... Args>
-void launch_fwd(void (*kernel)(Params...), int blocks, int threads, cudaStream_t stream, Args... args) {
+void launch_fwd(void (*kernel)(Params...), dim3 blocks, int threads, cudaStream_t stream, Args... args) {
 #if MLP_PDL
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(blocks);
+  cfg.gridDim = blocks;
   cfg.blockDim = dim3(threads);
   cfg.stream = stream;
   cudaLaunchAttribute attr[1];
@@ -119,6 +119,34 @@ __global__ void silu_mul_rows_vec8(const uint4 *__restrict__ g8, const uint4 *__
   }
 }
 
+// The same per-element program on a 2-D grid (launch plan rows_2d): row = blockIdx.y, so no 64-bit division,
+// and EPT = 2, 4 or 8 elements per thread (one 4-, 8- or 16-byte load of each operand). Few elements per thread
+// keep a small call's latency short: each element's divide is its own branch region, so a thread's elements run
+// one after another. Output contiguous [rows, cols].
+template <int EPT>
+__global__ void silu_mul_rows_2d(const __nv_bfloat16 *__restrict__ g, const __nv_bfloat16 *__restrict__ u,
+                                 __nv_bfloat16 *__restrict__ out, int64_t cols, int64_t ldg, int64_t ldu) {
+#if MLP_PDL
+  pdl_begin();
+#endif
+  const int64_t row = blockIdx.y, c = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) * EPT;
+  if (c >= cols)
+    return;
+  const __nv_bfloat16 *gr = g + row * ldg + c, *ur = u + row * ldu + c;
+  __nv_bfloat16 *orow = out + row * cols + c;
+  if constexpr (EPT == 8) {
+    const uint4 a = __ldg(reinterpret_cast<const uint4 *>(gr)), b = __ldg(reinterpret_cast<const uint4 *>(ur));
+    *reinterpret_cast<uint4 *>(orow) = make_uint4(silu_mul_pair(a.x, b.x), silu_mul_pair(a.y, b.y),
+                                                  silu_mul_pair(a.z, b.z), silu_mul_pair(a.w, b.w));
+  } else if constexpr (EPT == 4) {
+    const uint2 a = __ldg(reinterpret_cast<const uint2 *>(gr)), b = __ldg(reinterpret_cast<const uint2 *>(ur));
+    *reinterpret_cast<uint2 *>(orow) = make_uint2(silu_mul_pair(a.x, b.x), silu_mul_pair(a.y, b.y));
+  } else {
+    *reinterpret_cast<uint32_t *>(orow) = silu_mul_pair(__ldg(reinterpret_cast<const uint32_t *>(gr)),
+                                                   __ldg(reinterpret_cast<const uint32_t *>(ur)));
+  }
+}
+
 // ---------------------------------------------------------------------------------------- backward
 // The eager VJP of silu(g) * (u + 0.0), op for op (ATen's CUDA kernels, bf16 tensors, fp32 opmath):
 //   t   = rn_bf16( mul.rn(dy, add.rn(u, +0)) )                       dy * (u + 0.0)
@@ -187,12 +215,38 @@ constexpr int64_t kMaxBlocks = 132 * 16;  // H100 SXM: 132 SMs; the grid-stride 
 
 bool aligned16(const void *p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 
+// EXECUTION PLAN rows_2d (silu_mul_rows_2d): rows <= 65535 (grid y), cols % 8 == 0, 16-byte operands; 2
+// elements per thread up to kRows2dEpt2Max elements in all, 4 up to kRows2dEpt4Max, 8 above. Measured on
+// Blackwell only, so the Blackwell build alone takes it (`blackwell` is the build's MLP_PDL); the sm_90a build
+// keeps the 1-D kernels.
+// The EPT tiers keep the grid to one wave of a 148-SM B200 (148 x 2048 threads, 606k elements at EPT 2,
+// 1.21M at EPT 4): more elements per thread only once fewer would need a second wave.
+constexpr int64_t kRows2dEpt2Max = int64_t(9) << 16, kRows2dEpt4Max = int64_t(9) << 17;
+bool rows_2d(int64_t rows, int64_t cols, bool blackwell) { return blackwell && rows <= 65535 && cols % 8 == 0; }
+
+void launch_rows_2d(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_bfloat16 *out, int64_t rows, int64_t cols,
+                    int64_t ldg, int64_t ldu, cudaStream_t stream) {
+  const int64_t n = rows * cols;
+  const int ept = n <= kRows2dEpt2Max ? 2 : n <= kRows2dEpt4Max ? 4 : 8;
+  const dim3 grid(static_cast<unsigned>((cols / ept + kThreads - 1) / kThreads), static_cast<unsigned>(rows));
+  if (ept == 2)
+    launch_fwd(silu_mul_rows_2d<2>, grid, kThreads, stream, g, u, out, cols, ldg, ldu);
+  else if (ept == 4)
+    launch_fwd(silu_mul_rows_2d<4>, grid, kThreads, stream, g, u, out, cols, ldg, ldu);
+  else
+    launch_fwd(silu_mul_rows_2d<8>, grid, kThreads, stream, g, u, out, cols, ldg, ldu);
+}
+
 } // namespace
 
 void launch_silu_mul(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_bfloat16 *out, int64_t n,
                      cudaStream_t stream) {
   if (n <= 0)
     return;
+  if (rows_2d(1, n, MLP_PDL) && aligned16(g) && aligned16(u) && aligned16(out)) {
+    launch_rows_2d(g, u, out, 1, n, n, n, stream);
+    return;
+  }
   if (n % 8 == 0 && aligned16(g) && aligned16(u) && aligned16(out)) {
     const int64_t n8 = n / 8;
     int64_t blocks = (n8 + kThreads - 1) / kThreads;
@@ -212,6 +266,10 @@ bool launch_silu_mul_rows(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_b
     return false;
   if (rows <= 0 || cols <= 0)
     return true;
+  if (rows_2d(rows, cols, MLP_PDL)) {
+    launch_rows_2d(g, u, out, rows, cols, ldg, ldu, stream);
+    return true;
+  }
   const int64_t cols8 = cols / 8, n8 = rows * cols8;
   int64_t blocks = (n8 + kThreads - 1) / kThreads;
   blocks = blocks < kMaxBlocks ? blocks : kMaxBlocks;

@@ -37,6 +37,15 @@ inline Lanes bwd_lanes(int64_t n) {
 // arithmetic. Narrow rows pack 8 rows into a 128-thread CTA once there are enough of them.
 inline int fwd_threads(Lanes l, int64_t rows) { return l.L >= 32 || rows < 256 ? 32 : 128; }
 
+// EXECUTION PLAN (forward, fused add, L = 32): one CTA of N/8 threads per row (add_rms_rows_fwd) for up to
+// FWD_ROWS_CTA_MAX rows, where one warp per row leaves the device mostly idle and a row's latency is one warp's
+// instruction stream. Measured on Blackwell only, so the Blackwell build alone takes it (`blackwell` is the
+// build's NORMS_PDL); the sm_90a build keeps one warp per row at every M.
+constexpr int64_t FWD_ROWS_CTA_MAX = 256;
+inline bool fwd_rows_cta(Lanes l, int64_t rows, bool blackwell) {
+  return blackwell && l.L == 32 && rows <= FWD_ROWS_CTA_MAX;
+}
+
 // A 16-byte-aligned gate row (base and both strides) may use 128-bit loads; otherwise the kernel
 // reads it with 32-bit loads (the host has already ensured 4-byte alignment).
 inline bool aligned16(const at::Tensor &z) {

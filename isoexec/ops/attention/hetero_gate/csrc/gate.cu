@@ -37,10 +37,10 @@ __device__ __forceinline__ void pdl_begin() {  // the previous grid's writes are
 #endif
 
 template <class... Params, class... Args>
-void launch_fwd(void (*kernel)(Params...), int blocks, int threads, cudaStream_t stream, Args... args) {
+void launch_fwd(void (*kernel)(Params...), dim3 blocks, int threads, cudaStream_t stream, Args... args) {
 #if GATE_PDL
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(blocks);
+  cfg.gridDim = blocks;
   cfg.blockDim = dim3(threads);
   cfg.stream = stream;
   cudaLaunchAttribute attr[1];
@@ -100,6 +100,34 @@ __global__ void gate_scalar(const __nv_bfloat16 *__restrict__ x, const __nv_bflo
     out[i] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(x[i]), sigmoid_rn(__bfloat162float(g[i]))));
 }
 
+// The same per-element program on a 2-D grid (launch plan rows_2d): row = blockIdx.y, so no 64-bit division,
+// and EPT = 2, 4 or 8 elements per thread (one 4-, 8- or 16-byte load of each operand). Few elements per thread
+// keep a small call's latency short: each element's divide is its own branch region, so a thread's elements run
+// one after another. Output contiguous [rows, cols].
+template <int EPT>
+__global__ void gate_rows_2d(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ g,
+                             __nv_bfloat16 *__restrict__ out, int64_t cols, int64_t ldx, int64_t ldg) {
+#if GATE_PDL
+  pdl_begin();
+#endif
+  const int64_t row = blockIdx.y, c = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) * EPT;
+  if (c >= cols)
+    return;
+  const __nv_bfloat16 *xr = x + row * ldx + c, *gr = g + row * ldg + c;
+  __nv_bfloat16 *orow = out + row * cols + c;
+  if constexpr (EPT == 8) {
+    const uint4 a = __ldg(reinterpret_cast<const uint4 *>(xr)), b = __ldg(reinterpret_cast<const uint4 *>(gr));
+    *reinterpret_cast<uint4 *>(orow) =
+        make_uint4(gate_pair(a.x, b.x), gate_pair(a.y, b.y), gate_pair(a.z, b.z), gate_pair(a.w, b.w));
+  } else if constexpr (EPT == 4) {
+    const uint2 a = __ldg(reinterpret_cast<const uint2 *>(xr)), b = __ldg(reinterpret_cast<const uint2 *>(gr));
+    *reinterpret_cast<uint2 *>(orow) = make_uint2(gate_pair(a.x, b.x), gate_pair(a.y, b.y));
+  } else {
+    *reinterpret_cast<uint32_t *>(orow) = gate_pair(__ldg(reinterpret_cast<const uint32_t *>(xr)),
+                                                   __ldg(reinterpret_cast<const uint32_t *>(gr)));
+  }
+}
+
 __device__ __forceinline__ void bwd_one(float dy, float x, float g, float &dx, float &dg) {
   const float sg = sigmoid_rn(g);
   dx = __fmul_rn(dy, sg);
@@ -154,6 +182,14 @@ int blocks_for(int64_t n) {
   return int(b < kMaxBlocks ? b : kMaxBlocks);
 }
 
+// EXECUTION PLAN rows_2d (gate_rows_2d): rows <= 65535 (grid y); 2 elements per thread up to kRows2dEpt2Max
+// elements in all, 4 up to kRows2dEpt4Max, 8 above. Measured on Blackwell only, so the Blackwell build alone takes
+// it (`blackwell` is the build's GATE_PDL); the sm_90a build keeps the 1-D kernel.
+// The EPT tiers keep the grid to one wave of a 148-SM B200 (148 x 2048 threads, 606k elements at EPT 2,
+// 1.21M at EPT 4): more elements per thread only once fewer would need a second wave.
+constexpr int64_t kRows2dEpt2Max = int64_t(9) << 16, kRows2dEpt4Max = int64_t(9) << 17;
+bool rows_2d(int64_t rows, bool blackwell) { return blackwell && rows <= 65535; }
+
 } // namespace
 
 // false: the operands are not 16-byte vectorisable (the caller compacts and uses the scalar launch).
@@ -163,6 +199,18 @@ bool launch_gate_rows(const __nv_bfloat16 *x, const __nv_bfloat16 *g, __nv_bfloa
     return false;
   if (rows <= 0 || cols <= 0)
     return true;
+  if (rows_2d(rows, GATE_PDL)) {
+    const int64_t n = rows * cols;
+    const int ept = n <= kRows2dEpt2Max ? 2 : n <= kRows2dEpt4Max ? 4 : 8;
+    const dim3 grid(static_cast<unsigned>((cols / ept + kThreads - 1) / kThreads), static_cast<unsigned>(rows));
+    if (ept == 2)
+      launch_fwd(gate_rows_2d<2>, grid, kThreads, stream, x, g, out, cols, ldx, ldg);
+    else if (ept == 4)
+      launch_fwd(gate_rows_2d<4>, grid, kThreads, stream, x, g, out, cols, ldx, ldg);
+    else
+      launch_fwd(gate_rows_2d<8>, grid, kThreads, stream, x, g, out, cols, ldx, ldg);
+    return true;
+  }
   launch_fwd(gate_rows_vec8, blocks_for(rows * (cols / 8)), kThreads, stream, reinterpret_cast<const uint4 *>(x),
              reinterpret_cast<const uint4 *>(g), reinterpret_cast<uint4 *>(out), rows, cols / 8, ldx / 8, ldg / 8);
   return true;

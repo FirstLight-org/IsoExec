@@ -7,25 +7,38 @@
  },
  "provenance": {
   "basis": {
+   "added_functions": {
+    "count": 36,
+    "kernel": "norms_sm90::add_rms_rows_fwd<K, MODE, WF, true>",
+    "launched_on_sm90": false,
+    "why": "the launch plan selecting them takes the build's NORMS_PDL value, a compile-time 0 in the sm_90a build; they are compiled there only so the compile test can compare each kernel's sm_90a and sm_100a floating-point census"
+   },
    "b200_twin_hashes_equal": "18/18 (B200 at tree_b, digest guard lifted, against these H100 hashes)",
    "built_on": "the B200 host without a GPU (CUDA_VISIBLE_DEVICES empty): each tree's sm_90a extension",
    "claim": "sm_90a SASS identical",
    "functions": 329,
-   "method": "cuobjdump -sass and -res-usage of both extensions: every function's SASS and resource usage identical; the SASS listings byte-identical once the anonymous-namespace id is normalised",
+   "method": "cuobjdump -sass and -res-usage of both extensions, per function: every tree_a function's SASS and resource usage identical in tree_b once the anonymous-namespace id is normalised; tree_b has `added_functions` more",
    "op": "norms",
    "sass_identical_functions": 329,
    "toolkit": "CUDA 13.0 (nvcc V13.0.88), torch 2.14.0+cu130",
    "tree_a": "5b768f6d (its recipe digest 0f933acc7bdd365a6f16cb9b is the one the H100 bundle was written under)",
-   "tree_b": "766d0507 = 2d922177 rebased, same op sources (recipe digest f8c9ddf100789b36f45f1c03)"
+   "tree_b": "het/coll-portable, the commit that carries this note, on heterogeneous 602e2472 (recipe digest cc4822a51e2f445bfd71fcaa)"
   },
   "hashes_rerun_on_h100": false,
-  "note": "RE-KEYED, NOT RE-RUN ON H100. The output hashes in `records` were written on H100 under recipe digest `written_under_digest`; on 2026-12-03 only `recipe.digest` was changed, on the B200 host, to the digest of the source that added PDL launches to the sm_100a build (766d0507, 2d922177 before its rebase), which compiles none of that change into the sm_90a build. The hashes stand on `basis`. A Hopper run of this suite's write_bundle replaces the bundle and drops this note.",
+  "note": "RE-KEYED, NOT RE-RUN ON H100. The output hashes in `records` were written on H100 under recipe digest `written_under_digest`; since then only `recipe.digest` has changed, on the B200 host, twice on 2026-12-03 (`previous_rekeys`, then `rekeyed_to_digest`): first for the source that added PDL launches to the sm_100a build, then for the source that adds Blackwell-only launch plans (new kernels, the same per-element arithmetic, compiled into both builds and launched only where the build's PDL macro is 1). The sm_90a build runs the same machine code as the tree the hashes were written under. The hashes stand on `basis`. A Hopper run of this suite's write_bundle replaces the bundle and drops this note.",
+  "previous_rekeys": [
+   {
+    "commit": "2d922177 (766d0507 after its rebase): PDL launches on the sm_100a build",
+    "digest": "f8c9ddf100789b36f45f1c03",
+    "on": "2026-12-03"
+   }
+  ],
   "rekeyed_on": "2026-12-03",
-  "rekeyed_to_digest": "f8c9ddf100789b36f45f1c03",
+  "rekeyed_to_digest": "cc4822a51e2f445bfd71fcaa",
   "written_under_digest": "0f933acc7bdd365a6f16cb9b"
  },
  "recipe": {
-  "digest": "f8c9ddf100789b36f45f1c03",
+  "digest": "cc4822a51e2f445bfd71fcaa",
   "recipe": "hetero_rms_lanes32_v1",
   "version": 1
  },

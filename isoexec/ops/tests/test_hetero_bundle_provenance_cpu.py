@@ -11,7 +11,8 @@ written under, the digest it was re-keyed to, the date, that the hashes were not
 ``compare_bundle`` reads only ``recipe`` and ``records`` (``battery.scenarios``: ``recipe`` and ``spans``), so the note
 changes no comparison; ``write_bundle`` (``write_twin_bundle``) writes a fresh document, so a Hopper rerun replaces
 the bundle and drops the note. This test keeps a note complete and
-in step with its bundle (a second re-key must update it)."""
+in step with its bundle (a second re-key must update it: the earlier re-keys move to ``previous_rekeys``, and a
+re-key whose sm_90a build gains kernels that build never launches lists them in ``basis.added_functions``)."""
 import json
 import re
 from pathlib import Path
@@ -20,6 +21,7 @@ OPS = Path(__file__).resolve().parents[1]
 NOTE = {"note", "rekeyed_on", "written_under_digest", "rekeyed_to_digest", "hashes_rerun_on_h100", "basis"}
 BASIS = {"claim", "op", "functions", "sass_identical_functions", "tree_a", "tree_b", "toolkit", "built_on", "method",
          "b200_twin_hashes_equal"}
+HEX24 = r"[0-9a-f]{24}"
 
 
 def _key(doc):
@@ -49,15 +51,23 @@ def test_a_rekeyed_bundle_carries_a_complete_note():
         if note is None:
             continue
         where = path.relative_to(OPS)
-        assert set(note) == NOTE, (where, sorted(set(note) ^ NOTE))
+        assert NOTE <= set(note) <= NOTE | {"previous_rekeys"}, (where, sorted(set(note) ^ NOTE))
         assert note["hashes_rerun_on_h100"] is False, where
         assert note["rekeyed_to_digest"] == _key(doc), f"{where}: re-keyed again without updating the note"
-        assert re.fullmatch(r"[0-9a-f]{24}", note["written_under_digest"]), where
+        assert re.fullmatch(HEX24, note["written_under_digest"]), where
         assert note["written_under_digest"] != note["rekeyed_to_digest"], where
+        chain = [note["written_under_digest"]] + [r["digest"] for r in note.get("previous_rekeys", [])]
+        for r in note.get("previous_rekeys", []):
+            assert set(r) == {"digest", "on", "commit"} and re.fullmatch(HEX24, r["digest"]), (where, r)
+        assert len(set(chain + [note["rekeyed_to_digest"]])) == len(chain) + 1, f"{where}: a digest repeats"
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", note["rekeyed_on"]), where
         assert "NOT RE-RUN ON H100" in note["note"], where
         basis = note["basis"]
-        assert set(basis) == BASIS, (where, sorted(set(basis) ^ BASIS))
+        assert BASIS <= set(basis) <= BASIS | {"added_functions"}, (where, sorted(set(basis) ^ BASIS))
+        added = basis.get("added_functions")
+        if added is not None:
+            assert set(added) == {"count", "kernel", "launched_on_sm90", "why"} and added["count"] > 0, where
+            assert added["launched_on_sm90"] is False and added["why"], where
         assert basis["claim"] == "sm_90a SASS identical", where
         assert basis["sass_identical_functions"] == basis["functions"] > 0, where
         assert note["written_under_digest"] in basis["tree_a"] and note["rekeyed_to_digest"] in basis["tree_b"], where

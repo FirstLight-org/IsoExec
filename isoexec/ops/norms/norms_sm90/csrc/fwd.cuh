@@ -194,6 +194,76 @@ add_rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16
   }
 }
 
+// The same fused residual join + RMSNorm with one row spread over a CTA of N/8 threads (launch plan
+// fwd_rows_cta): element for element the arithmetic of add_rms_fwd. Thread t = k*L + l holds the recipe's lane
+// l, visit k (columns k*8L + 8l + j = 8t + j): it forms h and the eight products mul.rn(v, v), which reach warp 0
+// through shared memory; warp 0's lane l runs lane l's chain (k then j ascending, from +0) and the butterfly,
+// and every thread forms its own y from the one rstd. Only who computes which element differs, so that a row's
+// work is not one warp's instruction stream when there are too few rows to fill the device.
+template <int K, int MODE, bool WF, bool SAVE>
+__global__ void __launch_bounds__(32 * K)
+add_rms_rows_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
+                 int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
+                 __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, float eps) {
+#if NORMS_PDL
+  pdl_begin();
+#endif
+  constexpr int L = 32, N = 8 * L * K;
+  __shared__ __align__(16) float sq[N + 4];  // the products, then rstd at [N]
+  const int t = threadIdx.x, k = t / L, lane = t % L;
+  const int64_t row = blockIdx.x;
+  const uint4 xa = reinterpret_cast<const uint4 *>(x + row * sx + k * 8 * L + 8 * lane)[0];
+  const uint4 ra = reinterpret_cast<const uint4 *>(r + row * sr + k * 8 * L + 8 * lane)[0];
+  float g[8];
+  if constexpr (MODE != 0)
+    weight8<MODE, WF>(g, w, k, L, lane);
+  float a[8], b[8], v[8];
+  widen8(a, xa);
+  widen8(b, ra);
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    a[j] = __fadd_rn(a[j], b[j]);
+  const uint4 hq = make_uint4(rn_pair(a[0], a[1]), rn_pair(a[2], a[3]), rn_pair(a[4], a[5]), rn_pair(a[6], a[7]));
+  reinterpret_cast<uint4 *>(hout + row * N + k * 8 * L + 8 * lane)[0] = hq;
+  widen8(v, hq);
+  float4 *s4 = reinterpret_cast<float4 *>(sq + 8 * t);
+  s4[0] = make_float4(__fmul_rn(v[0], v[0]), __fmul_rn(v[1], v[1]), __fmul_rn(v[2], v[2]), __fmul_rn(v[3], v[3]));
+  s4[1] = make_float4(__fmul_rn(v[4], v[4]), __fmul_rn(v[5], v[5]), __fmul_rn(v[6], v[6]), __fmul_rn(v[7], v[7]));
+  __syncthreads();
+  if (t < L) {
+    float acc = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < K; ++kk) {
+      const float4 *p = reinterpret_cast<const float4 *>(sq + 8 * (kk * L + t));
+      const float4 p0 = p[0], p1 = p[1];
+      const float c[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        acc = __fadd_rn(acc, c[j]);
+    }
+    acc = warp_fold(acc, L);
+    const float rs = inv_rms(acc, N, eps);
+    if (t == 0) {
+      sq[N] = rs;
+      if constexpr (SAVE)
+        rstd[row] = rs;
+    }
+  }
+  __syncthreads();
+  const float rs = sq[N];
+  float y[8];
+  if constexpr (MODE == 0) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      y[j] = __fmul_rn(v[j], rs);
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      y[j] = __fmul_rn(__fmul_rn(v[j], rs), g[j]);
+  }
+  store8(out + row * N, k, L, lane, y);
+}
+
 // GatedDeltaNet output norm: y = rnd_T(mul.rn(mul.rn(mul.rn(v, rstd), g), silu(z))),
 // silu(z) = div.rn(z, add.rn(1, expf(-z))) with CUDA libdevice expf. Output row m reads the gate at
 // token m / hv, head m % hv; the gate's token and head strides are free, the feature stride is 1.
