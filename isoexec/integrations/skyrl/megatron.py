@@ -110,6 +110,8 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
 
     install_trainer_process(section.model.path, source=selected[0], raw_config=selected[1],
                             deterministic_attention_backward=deterministic)
+    if wrap_with_ddp:
+        warm_entropy((selected[1].get("text_config") or selected[1])["vocab_size"], mc.tensor_model_parallel_size)
     model = build_model(
         *selected, checkpoint_path=section.model.path, training=wrap_with_ddp,
         max_tokens=self.cfg._isoexec_config.trainer_capture_max_tokens,
@@ -152,6 +154,26 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     )
     self._isoexec_optimizer = optimizer
     return [ddp]
+
+
+def warm_entropy(vocab_size: int, tp_size: int, rows: int = 256) -> None:
+    """Compile SkyRL's entropy before the model build, whose trainer preparation is the ``train`` seal point.
+
+    ``model_utils._VocabParallelEntropy`` reduces through a ``torch.compile(dynamic=True)`` region at its first call,
+    which is otherwise the first training forward. A compile covers every size and stride except what it specializes
+    on: whether the operand is a view (SkyRL passes the logits whole, or a sequence chunk or the padded path's action
+    slice of them), a view's storage offset at its first compile, and any equality between sizes, strides and
+    offsets that happens to hold then (duck sizing), which a later call without it compiles again. This calls the
+    entropy on whole training logits (they require grad) and on views at offset zero and past it, all sizes, strides
+    and offsets distinct. Collective over the TP group, as the entropy is.
+    """
+    from skyrl.backends.skyrl_train.distributed.megatron.model_utils import _VocabParallelEntropy
+
+    logits = torch.zeros((1, rows + 5, -(-vocab_size // tp_size)), dtype=torch.float32,
+                         device=torch.cuda.current_device(), requires_grad=True)
+    for operand in (logits[:, :rows, :], logits[:, 3:-2, :], logits):
+        _VocabParallelEntropy.apply(operand)
+    del logits
 
 
 def init_configs(worker, model_path, megatron_config):
