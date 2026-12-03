@@ -14,6 +14,34 @@ def sum_partials(parts):
     return total.to(dtype)
 
 
+def _sum_at_owners(flat, group, world, chunk_elements):
+    """Each owner receives its element range from every source, in rank order.
+
+    One all-to-all distributes the input columns. Each owner executes the same ascending FP32/FP64
+    additions as sum_partials. One all-gather shares its completed range. The total received per
+    rank is at most twice the input size (plus tail padding), independent of the group size.
+    """
+    result = torch.empty_like(flat)
+    for start in range(0, flat.numel(), world * chunk_elements):
+        block = flat[start:start + world * chunk_elements]
+        width = (block.numel() + world - 1) // world
+        total = width * world
+        if total == block.numel():
+            send = block
+            output = result.narrow(0, start, total)
+        else:
+            send = flat.new_zeros(total)
+            send[:block.numel()].copy_(block)
+            output = flat.new_empty(total)
+        received = torch.empty_like(send)
+        dist.all_to_all_single(received, send, group=group)
+        root = sum_partials(received.view(world, width).unbind())
+        dist.all_gather_into_tensor(output, root, group=group)
+        if block.numel() != total:
+            result[start:start + block.numel()].copy_(output[:block.numel()])
+    return result
+
+
 @torch.no_grad()
 def ordered_sum(tensor, group=None, *, chunk_elements=262144):
     """Sum replicated-parameter or input gradients over ``group`` in ascending group-rank order.
@@ -30,6 +58,8 @@ def ordered_sum(tensor, group=None, *, chunk_elements=262144):
         return tensor
     world = dist.get_world_size(group)
     flat = tensor.contiguous().view(-1)
+    if world > 2 and flat.numel() >= max(world, chunk_elements) and dist.get_backend(group) in ("nccl", "gloo"):
+        return _sum_at_owners(flat, group, world, chunk_elements).view_as(tensor)
     result = torch.empty_like(flat)
     for start in range(0, flat.numel(), chunk_elements):
         local = flat[start:start + chunk_elements]
