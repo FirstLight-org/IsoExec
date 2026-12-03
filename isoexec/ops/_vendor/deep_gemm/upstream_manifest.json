@@ -2206,7 +2206,7 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/locality_domain.hpp",
    "upstream_sha256": "9ba4d8cd931a19094569c52daf67629bf201ee9c6e3b5ea5ef30cce025e7079f",
-   "sha256": "9775ed979a3fc84ad657d336794a9ac2ac8d0ceeb5c15e0397858a1d23555faa",
+   "sha256": "98b8fc3e62deb27b0ef5bf7571393e787401fa8c5d6b98c6c2a5dd090a825797",
    "modified": true,
    "modifications": [
     "IsoExec file (V4.1 dense FP8 projection, IsoExec mm/deepseek_fp8_sm100: the MXFP8 activation quantizer, BF16 rows to E4M3 codes and packed UE8M0 scales per 32 channels by FlashInfer mxfp8_quantize's rule or DeepGEMM QuantizeToFP8's rule); only the JIT compile-and-launch pattern follows the named upstream file."
@@ -2229,7 +2229,7 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/sm100_locality_domain.hpp",
    "upstream_sha256": "70994abac23fce62264d09621022680074351de477ce407d379bd097becc91c0",
-   "sha256": "8f537db8427349a5de04a92b689f227a633fa8c10578f5b84a216689ab5cdb17",
+   "sha256": "07adcc1b36c5a5fee91022b198abb1036e90329414e516d56e24fac44440c738",
    "modified": true,
    "modifications": [
     "IsoExec file (V4.1 dense FP8 projection, IsoExec mm/deepseek_fp8_sm100: the MXFP8 activation quantizer, BF16 rows to E4M3 codes and packed UE8M0 scales per 32 channels by FlashInfer mxfp8_quantize's rule or DeepGEMM QuantizeToFP8's rule); only the JIT compile-and-launch pattern follows the named upstream file."
@@ -2252,7 +2252,7 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_locality_domain.cuh",
    "upstream_sha256": "a94bd377d69954fa5f0f0046a9c90fc204ef68a8ac188e73b7ef37370c56ffef",
-   "sha256": "d400cb4a8a9b472ee040d730b09bd39075a99a228337afde28ba1c5d99762ba7",
+   "sha256": "dc38eefc1c1a22f082360154bae6a7665d5b1fbc1dd88fb0ad297bd30dd23194",
    "modified": true,
    "modifications": [
     "IsoExec file (V4.1 dense FP8 projection, IsoExec mm/deepseek_fp8_sm100: the MXFP8 activation quantizer, BF16 rows to E4M3 codes and packed UE8M0 scales per 32 channels by FlashInfer mxfp8_quantize's rule or DeepGEMM QuantizeToFP8's rule); only the JIT compile-and-launch pattern follows the named upstream file."

@@ -64,37 +64,34 @@ __device__ __forceinline__ uint32_t dg_byte(const float& amax) {
     return (rounded > 105u + 8u ? rounded : 105u + 8u) - 8u;
 }
 
-// One CTA a row, a warp a 256-channel chunk, a lane 8 channels (four lanes a 32-channel group).
-// codes [R, K] row-major; scales: bytes of the packed int32 layout, word (row, w) at `w * sf_stride + row`.
-template <uint32_t K, uint32_t kRule>
-__global__ void __launch_bounds__(128, 1)
-mx_quantize_bf16(const uint16_t* x, uint8_t* codes, uint8_t* scales, const uint64_t sf_stride) {
-    static_assert(K % 32 == 0, "whole 32-channel groups");
-    const uint64_t row = blockIdx.x;
-    const uint32_t warp_idx = threadIdx.x / 32, lane_idx = threadIdx.x % 32;
-    for (uint32_t chunk = warp_idx; chunk * 256 < K; chunk += 4) {
-        const uint32_t k = chunk * 256 + lane_idx * 8;
-        const bool inside = k < K;                              // K % 256 != 0: the last chunk's tail lanes idle
-        float v[8];
-        float amax = 0.f;
-        if (inside) {
-            const uint4 bits = *reinterpret_cast<const uint4*>(x + row * K + k);
-            const uint32_t w[4] = {bits.x, bits.y, bits.z, bits.w};
-            #pragma unroll
-            for (int i = 0; i < 4; ++ i) {
-                v[2 * i] = bf16_bits_to_f32(w[i] & 0xffffu);
-                v[2 * i + 1] = bf16_bits_to_f32(w[i] >> 16);
-            }
-            #pragma unroll
-            for (int i = 0; i < 8; ++ i)
-                amax = fmaxf(amax, fabsf(v[i]));
-        }
-        // the group's amax over its four lanes (an exact max)
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-        if (not inside)
-            continue;
-        uint32_t byte;
+// A CTA one 256-channel chunk of 8 x kRowsPerWarp consecutive rows: warp w takes rows w, w + 8, ... of them, a lane 8
+// channels (four lanes a 32-channel group), and a warp issues the loads of all its rows before it quantizes them. Eight
+// consecutive rows' scale words (MN-major) form whole 32-byte sectors. The grid is ceil(rows / (8 kRowsPerWarp)) x
+// chunks CTAs (the host takes one row a warp for short batches, four for long ones; every byte is a function of its
+// own 32-channel group only). codes [R, K] row-major; scales: the packed int32 words, word (row, w) at
+// `w * sf_stride + row`, each written whole (bytes past K / 32 are 0). Rows past R of the aligned layout are never
+// written: a row's GEMM output reads only its own scales.
+constexpr uint32_t kWarpsPerBlock = 8;
+
+template <uint32_t kRule>
+__device__ __forceinline__ void quantize_8(const uint4& bits, const bool& inside, const uint32_t& lane_idx,
+                                           uint8_t* codes_ptr, uint32_t* word_ptr, const bool& write_word) {
+    const uint32_t w[4] = {bits.x, bits.y, bits.z, bits.w};
+    float v[8];
+    float amax = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++ i) {
+        v[2 * i] = bf16_bits_to_f32(w[i] & 0xffffu);
+        v[2 * i + 1] = bf16_bits_to_f32(w[i] >> 16);
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++ i)
+        amax = fmaxf(amax, fabsf(v[i]));
+    // the group's amax over its four lanes (an exact max)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    uint32_t byte = 0u;
+    if (inside) {
         float inverse;
         if constexpr (kRule == kRuleFI) {
             byte = fi_byte(__fmul_rn(amax, 1.f / 448.f));
@@ -113,11 +110,44 @@ mx_quantize_bf16(const uint16_t* x, uint8_t* codes, uint8_t* scales, const uint6
         uint2 out;
         out.x = e4m3x2(q[0], q[1]) | (e4m3x2(q[2], q[3]) << 16);
         out.y = e4m3x2(q[4], q[5]) | (e4m3x2(q[6], q[7]) << 16);
-        *reinterpret_cast<uint2*>(codes + row * K + k) = out;
-        if (lane_idx % 4 == 0) {
-            const uint32_t group = k / 32;
-            scales[((group / 4) * sf_stride + row) * 4 + group % 4] = static_cast<uint8_t>(byte);
-        }
+        *reinterpret_cast<uint2*>(codes_ptr) = out;
+    }
+    // the four groups of a word (lanes 0-15 / 16-31) into one little-endian word: lanes of a group hold equal bytes
+    uint32_t word = byte << (8 * ((lane_idx / 4) % 4));
+    word |= __shfl_xor_sync(0xffffffffu, word, 4);
+    word |= __shfl_xor_sync(0xffffffffu, word, 8);
+    if (write_word)
+        *word_ptr = word;
+}
+
+template <uint32_t K, uint32_t kRule, uint32_t kRowsPerWarp>
+__global__ void __launch_bounds__(kWarpsPerBlock * 32, 1)
+mx_quantize_bf16(const uint16_t* x, uint8_t* codes, uint32_t* scales, const uint32_t rows, const uint64_t sf_stride) {
+    static_assert(K % 32 == 0, "whole 32-channel groups");
+    constexpr uint32_t kChunks = (K + 255) / 256;
+    constexpr uint32_t kRowsPerBlock = kWarpsPerBlock * kRowsPerWarp;
+    const uint32_t lane_idx = threadIdx.x % 32;
+    const uint64_t first_row = static_cast<uint64_t>(blockIdx.x / kChunks) * kRowsPerBlock + threadIdx.x / 32;
+    const uint32_t chunk = blockIdx.x % kChunks;
+    const uint32_t k = chunk * 256 + lane_idx * 8;
+    const bool inside = k < K;                                  // K % 256 != 0: the last chunk's tail lanes idle
+    const uint32_t w_idx = chunk * 2 + lane_idx / 16;
+    const bool write_word = lane_idx % 16 == 0 and w_idx * 128 < K;
+
+    uint4 bits[kRowsPerWarp];
+    #pragma unroll
+    for (uint32_t r = 0; r < kRowsPerWarp; ++ r) {
+        const uint64_t row = first_row + r * kWarpsPerBlock;
+        bits[r] = make_uint4(0u, 0u, 0u, 0u);
+        if (row < rows and inside)
+            bits[r] = __ldg(reinterpret_cast<const uint4*>(x + row * K + k));
+    }
+    #pragma unroll
+    for (uint32_t r = 0; r < kRowsPerWarp; ++ r) {
+        const uint64_t row = first_row + r * kWarpsPerBlock;
+        if (row >= rows)
+            break;                                              // warp-uniform
+        quantize_8<kRule>(bits[r], inside, lane_idx, codes + row * K + k, scales + w_idx * sf_stride + row, write_word);
     }
 }
 

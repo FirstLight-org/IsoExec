@@ -12,10 +12,10 @@
 namespace deep_gemm::mx_quant {
 
 // Packed UE8M0 scales [rows, ceil(K / 128)] of 32-channel groups: MN-major, row stride 1, whole aligned columns
-// allocated (padding rows hold scale bytes 0)
+// allocated (the quantizer writes every word of the rows; padding rows stay unwritten)
 static torch::Tensor packed_scales(const int64_t& rows, const int64_t& k, const torch::Device& device) {
     const int64_t aligned = align<int64_t>(rows, 4), packs = ceil_div<int64_t>(k, 128);
-    return torch::zeros({aligned * packs}, torch::TensorOptions().dtype(torch::kInt).device(device))
+    return torch::empty({aligned * packs}, torch::TensorOptions().dtype(torch::kInt).device(device))
         .as_strided({rows, packs}, {1, aligned});
 }
 
