@@ -49,10 +49,13 @@ from ._C import (
     bf16_mega_gate_isoexec, get_mega_gate_isoexec_config,
 )
 
-# Mega kernels
+# Mega kernels (the FP8xFP4 MegaMoE is restored for the V4.1 low-bit MoE: ``fp8_fp4_mega_moe`` with its IsoExec
+# canonical specialization, and ``transform_weights_for_mega_moe``)
 from .mega import (
     SymmBuffer,
     bf16_mega_moe,
+    fp8_fp4_mega_moe,
+    transform_weights_for_mega_moe,
 )
 
 # Epilogue classes

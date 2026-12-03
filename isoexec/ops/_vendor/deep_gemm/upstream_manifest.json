@@ -92,11 +92,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_moe.hpp",
    "upstream_sha256": "b52f852760daf2e3a54c20920b8d5dc2f88320daa05c9b0ca21331108c8625c7",
-   "sha256": "36e45b8dc1c4c987740450ce57385e8a5bc2d8a119192e1a175dadff809325d3",
+   "sha256": "c70164a19bde6f51860d90d889775bdd828e598f0834029465516f2afc9f8611",
    "modified": true,
    "modifications": [
     "Add optional canonical BF16 MegaMoE specialization (bf16_mega_moe_isoexec: one shared expert, non-localized master-layout L1 weights, precise activation arithmetic); preserve upstream default binding.",
-    "Pruned to BF16: remove the FP8xFP4 MegaMoE (fp8_fp4_mega_moe and its IsoExec canonical fp8_fp4_mega_moe_isoexec specialization), its bindings and include. Buffer sizing and block-m helpers are unchanged."
+    "Add the canonical low-bit FP8xFP4 MegaMoE specialization (fp8_fp4_mega_moe_isoexec: at most one shared expert, packed FP4 routed weights, routed FC1 epilogue program argument, precise activation arithmetic); upstream fp8_fp4_mega_moe binding unchanged."
    ]
   },
   {
@@ -228,6 +228,17 @@
    "modified": true,
    "modifications": [
     "Include the canonical BF16 mode in the generated template/JIT key, build the 5D master-layout L1 weight maps for it, and enforce noncontracting precise CUDA arithmetic for that mode."
+   ]
+  },
+  {
+   "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
+   "upstream_sha256": "d54e0149ea3e6eee497c118f6466e7bb57ae11ceccfc674ddda86212eae38f4b",
+   "sha256": "6b8d2b88a72bc9198811ef613afd64e533aee6edc1a721c7218c53e545796719",
+   "modified": true,
+   "modifications": [
+    "Include the canonical low-bit mode and its routed FC1 epilogue program in the generated template/JIT key and compile that mode without fast math, with --fmad=false --ftz=false --prec-div=true --prec-sqrt=true."
    ]
   },
   {
@@ -498,6 +509,17 @@
    "modified": true,
    "modifications": [
     "IsoExec canonical BF16 specialization (deepseek_v41_bf16_actor_v1): L1 weights read in the master [gate | up] layout through a 5D TMA map (no interleaved copy), canonical FP32 weighted clamped SwiGLU with one BF16 RNE, combine in ascending global expert ID with the shared contribution last and the first contribution assigned, per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Upstream default path preserved."
+   ]
+  },
+  {
+   "path": "include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
+   "source": "deep_gemm",
+   "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
+   "upstream_sha256": "9d577f200e482fb2deed3e9d8a8b6ec0f71d15df2782d4b8f0a5321102ccc970",
+   "sha256": "e06b6e87bd963007f507b73df3a0c099fceb4a34026f015971736f51964db6ac",
+   "modified": true,
+   "modifications": [
+    "IsoExec canonical low-bit specialization (kIsoexecCanonical, DeepSeek V4.1 Flash at vLLM 0.33's SM100 precision; constants and native sources in isoexec/ops/moe/deepseek_v41_sm100/lowbit_reference.py): the routing weight is not dispatched or applied in L1 (weight placement of DeepGEMM 2.8.1's sm100_nvfp4_mega_moe: the combine reads the token's top-k weights on its home rank and exchanges them per slot); routed FC1 epilogue program kIsoexecRoutedAct (1 = TRT-LLM-gen's: FP32 accumulators, clamp, ex2.approx.ftz / rcp.approx.ftz SiLU, FP32 h, UE8M0 cvt.rp of amax/448 with zero amax -> 448, E4M3 RN satfinite; 0 = upstream's arithmetic without the weight); the shared expert follows vLLM's dense path (BF16 FC1 output, BF16 SiLU and product, FlashInfer mxfp8_quantize); the combine is one fma.rn.ftz chain from +0 over the routed slots in ascending global expert id (independent of top-k slot order, EP size and batch), rounded to BF16, then the shared expert's BF16 output added and rounded; per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Each expert GEMM row stays one ascending tcgen05 block-scaled chain over K (upstream's). Upstream default path preserved."
    ]
   },
   {
@@ -2051,12 +2073,13 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/mega/__init__.py",
    "upstream_sha256": "76ca530af15eaace8f868e091cd8562c93a0266e8d6ae9febed1ef778c95b1ce",
-   "sha256": "adcd04ac84fec598d14ecc347da2690eaf9c3ebfe2e2166a5b9aded25ef14553",
+   "sha256": "4319a334d36a3d091e60a62adfcb1e90b37a67a436b6f93cf29f6b7b6c92d161",
    "modified": true,
    "modifications": [
     "bf16_mega_moe: optional isoexec_canonical flag selecting the canonical BF16 binding; upstream default unchanged.",
-    "Pruned to BF16: remove fp8_fp4_mega_moe (with its isoexec_canonical keyword), get_symm_buffer_for_mega_moe, transform_weights_for_mega_moe and its FP8/FP4 SF helpers; SymmBuffer defaults to mma_type 'bf16xbf16'.",
-    "SymmBuffer: the symmetric-memory rendezvous (group size > 1) goes through isoexec.ops.moe.symm_rendezvous.rendezvous instead of torch.distributed._symmetric_memory.rendezvous: torch numbers handle exchanges per process, so a rank that set up a buffer its peers did not would hang the next shared rendezvous; the entry point gathers the group's setup counts first and raises RendezvousSkewError on every rank instead. Same buffer, same handle otherwise."
+    "Pruned: remove get_symm_buffer_for_mega_moe (callers construct SymmBuffer); SymmBuffer defaults to mma_type 'bf16xbf16'.",
+    "SymmBuffer: the symmetric-memory rendezvous (group size > 1) goes through isoexec.ops.moe.symm_rendezvous.rendezvous instead of torch.distributed._symmetric_memory.rendezvous: torch numbers handle exchanges per process, so a rank that set up a buffer its peers did not would hang the next shared rendezvous; the entry point gathers the group's setup counts first and raises RendezvousSkewError on every rank instead. Same buffer, same handle otherwise.",
+    "fp8_fp4_mega_moe: optional isoexec_canonical / isoexec_routed_act selecting the canonical low-bit binding; upstream default unchanged."
    ]
   },
   {
@@ -2104,13 +2127,13 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/__init__.py",
    "upstream_sha256": "2b57dde0bc7707eb1f98a9d499618f9e47605fb715a85d91d4fe6716aa9b941e",
-   "sha256": "9e8ce720708f72b18c673e68f0e9112d392036771076e3c40b8415c1cd860c2f",
+   "sha256": "361d73c5bbde3889fd672086eb0f71b9c2241a5a8394a53f405dc0ba0049571b",
    "modified": true,
    "modifications": [
     "Omit upstream testing/legacy imports; public runtime API and initialization retained.",
     "IsoExec isolation: initialize with the include-digest cache signature, default the private JIT cache to <XDG_CACHE_HOME>/isoexec/deep_gemm_jit (ISOEXEC_DG_JIT_CACHE_DIR), and fail closed unless the JIT identity is this package's.",
     "Export the IsoExec leaf-tree BF16 GEMM binding bf16_gemm_nt_leaves.",
-    "Pruned to BF16: import only the BF16 entry points IsoExec calls (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum, get_block_m_for_mega_moe, SymmBuffer, bf16_mega_moe, bf16_mega_gate_isoexec, get_mega_gate_isoexec_config) besides config, epilogue and locality-domain helpers; drop the FP8/FP4, cuBLASLt, attention, hyperconnection, upstream MegaGate, MegaMHC, layout and other BF16 GEMM imports.",
+    "Pruned: import only the entry points IsoExec calls (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum, get_block_m_for_mega_moe, SymmBuffer, bf16_mega_moe, fp8_fp4_mega_moe, transform_weights_for_mega_moe, bf16_mega_gate_isoexec, get_mega_gate_isoexec_config) besides config, epilogue and locality-domain helpers; drop the FP8/FP4 GEMMs, cuBLASLt, attention, hyperconnection, upstream MegaGate, MegaMHC, layout and other BF16 GEMM imports.",
     "Export the three SM100 BF16 grouped GEMM bindings.",
     "IsoExec early launch: export set_early_launch / get_early_launch.",
     "IsoExec register partials: set/get_leaf_register_partials exported.",
@@ -2198,7 +2221,7 @@
   }
  ],
  "pruned_to_bf16": {
-  "rule": "IsoExec carries no FP8/FP4 material except the FP8 index-score kernel of the V4.1 cache program (port/CACHE-SPEC.md: FP8 index keys and queries): only what the BF16 model calls is vendored (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum bhr,hdr->bhd, the BF16 MegaMoE with its canonical specialization and SymmBuffer, the BF16 MegaGate as IsoExec's router program (bf16_mega_gate_isoexec), the locality-domain probe, the config setters) plus the SM100 FP8 MQA logits kernel headers, which attention/dsa_sm100 compiles ahead of time (no JIT host code). Removed upstream files are listed here with their pinned upstream identity.",
+  "rule": "IsoExec carries no FP8/FP4 material except the FP8 index-score kernel of the V4.1 cache program (port/CACHE-SPEC.md: FP8 index keys and queries): only what the BF16 model calls is vendored (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum bhr,hdr->bhd, the BF16 MegaMoE with its canonical specialization and SymmBuffer, the FP8xFP4 MegaMoE with its canonical low-bit specialization (fp8_fp4_mega_moe_isoexec, the V4.1 low-bit MoE at native precision) and transform_weights_for_mega_moe, the BF16 MegaGate as IsoExec's router program (bf16_mega_gate_isoexec), the locality-domain probe, the config setters) plus the SM100 FP8 MQA logits kernel headers, which attention/dsa_sm100 compiles ahead of time (no JIT host code). Removed upstream files are listed here with their pinned upstream identity.",
   "removed": [
    {
     "path": "csrc/apis/attention.hpp",
@@ -2248,13 +2271,6 @@
     "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
     "upstream_sha256": "cc9d1099e6ccca0e1adc5df0e931c60d53bd163ae57953dc0b8f8cfb8bdf8481",
     "reason": "FP8/FP4: SM100 FP8xFP4 GEMM family"
-   },
-   {
-    "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
-    "source": "deep_gemm",
-    "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
-    "upstream_sha256": "d54e0149ea3e6eee497c118f6466e7bb57ae11ceccfc674ddda86212eae38f4b",
-    "reason": "FP8/FP4: SM100 FP8xFP4 MegaMoE (incl. its IsoExec canonical specialization)"
    },
    {
     "path": "csrc/jit_kernels/impls/sm100_mega_mhc.hpp",
