@@ -96,11 +96,12 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_moe.hpp",
    "upstream_sha256": "b52f852760daf2e3a54c20920b8d5dc2f88320daa05c9b0ca21331108c8625c7",
-   "sha256": "c70164a19bde6f51860d90d889775bdd828e598f0834029465516f2afc9f8611",
+   "sha256": "d102e3dabbf1b375e1c7fb9ee5dff7139ffb93bf088bd94f4161104f6d4ba1ba",
    "modified": true,
    "modifications": [
     "Add optional canonical BF16 MegaMoE specialization (bf16_mega_moe_isoexec: one shared expert, non-localized master-layout L1 weights, precise activation arithmetic); preserve upstream default binding.",
-    "Add the canonical low-bit FP8xFP4 MegaMoE specialization (fp8_fp4_mega_moe_isoexec: at most one shared expert, packed FP4 routed weights, routed FC1 epilogue program argument, precise activation arithmetic); upstream fp8_fp4_mega_moe binding unchanged."
+    "Add the canonical low-bit FP8xFP4 MegaMoE specialization (fp8_fp4_mega_moe_isoexec: at most one shared expert, packed FP4 routed weights, routed FC1 epilogue program argument, precise activation arithmetic); upstream fp8_fp4_mega_moe binding unchanged.",
+    "fp8_fp4_mega_moe_isoexec takes isoexec_replicated (canonical only); the upstream binding passes false."
    ]
   },
   {
@@ -2066,13 +2067,14 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/mega/__init__.py",
    "upstream_sha256": "76ca530af15eaace8f868e091cd8562c93a0266e8d6ae9febed1ef778c95b1ce",
-   "sha256": "4319a334d36a3d091e60a62adfcb1e90b37a67a436b6f93cf29f6b7b6c92d161",
+   "sha256": "c311cc417bad65901e3690d40350cce2c9254aff4086915cbff258967ceb9072",
    "modified": true,
    "modifications": [
     "bf16_mega_moe: optional isoexec_canonical flag selecting the canonical BF16 binding; upstream default unchanged.",
     "Pruned: remove get_symm_buffer_for_mega_moe (callers construct SymmBuffer); SymmBuffer defaults to mma_type 'bf16xbf16'.",
     "SymmBuffer: the symmetric-memory rendezvous (group size > 1) goes through isoexec.ops.moe.symm_rendezvous.rendezvous instead of torch.distributed._symmetric_memory.rendezvous: torch numbers handle exchanges per process, so a rank that set up a buffer its peers did not would hang the next shared rendezvous; the entry point gathers the group's setup counts first and raises RendezvousSkewError on every rank instead. Same buffer, same handle otherwise.",
-    "fp8_fp4_mega_moe: optional isoexec_canonical / isoexec_routed_act selecting the canonical low-bit binding; upstream default unchanged."
+    "fp8_fp4_mega_moe: optional isoexec_canonical / isoexec_routed_act selecting the canonical low-bit binding; upstream default unchanged.",
+    "fp8_fp4_mega_moe: optional isoexec_replicated selecting the replicated-input protocol of the canonical binding."
    ]
   },
   {
@@ -2220,10 +2222,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
    "upstream_sha256": "d54e0149ea3e6eee497c118f6466e7bb57ae11ceccfc674ddda86212eae38f4b",
-   "sha256": "6b8d2b88a72bc9198811ef613afd64e533aee6edc1a721c7218c53e545796719",
+   "sha256": "4f1e51fc46638fc2aefa885fd38973dedde9ff87c876e727639a1502dac29197",
    "modified": true,
    "modifications": [
-    "Include the canonical low-bit mode and its routed FC1 epilogue program in the generated template/JIT key and compile that mode without fast math, with --fmad=false --ftz=false --prec-div=true --prec-sqrt=true."
+    "Include the canonical low-bit mode and its routed FC1 epilogue program in the generated template/JIT key and compile that mode without fast math, with --fmad=false --ftz=false --prec-div=true --prec-sqrt=true.",
+    "isoexec_replicated argument: template/JIT key slot kIsoexecReplicated; the tile heuristic is given ceil(num_tokens / num_ranks) in that protocol."
    ]
   },
   {
@@ -2231,10 +2234,11 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
    "upstream_sha256": "9d577f200e482fb2deed3e9d8a8b6ec0f71d15df2782d4b8f0a5321102ccc970",
-   "sha256": "e06b6e87bd963007f507b73df3a0c099fceb4a34026f015971736f51964db6ac",
+   "sha256": "4105886914daaf62b878e8aa1f8d220a2e338a9cd9e3f465b2482fd8d2b9e77c",
    "modified": true,
    "modifications": [
-    "IsoExec canonical low-bit specialization (kIsoexecCanonical, DeepSeek V4.1 Flash at vLLM 0.33's SM100 precision; constants and native sources in isoexec/ops/moe/deepseek_v41_sm100/lowbit_reference.py): the routing weight is not dispatched or applied in L1 (weight placement of DeepGEMM 2.8.1's sm100_nvfp4_mega_moe: the combine reads the token's top-k weights on its home rank and exchanges them per slot); routed FC1 epilogue program kIsoexecRoutedAct (1 = TRT-LLM-gen's: FP32 accumulators, clamp, ex2.approx.ftz / rcp.approx.ftz SiLU, FP32 h, UE8M0 cvt.rp of amax/448 with zero amax -> 448, E4M3 RN satfinite; 0 = upstream's arithmetic without the weight); the shared expert follows vLLM's dense path (BF16 FC1 output, BF16 SiLU and product, FlashInfer mxfp8_quantize); the combine is one fma.rn.ftz chain from +0 over the routed slots in ascending global expert id (independent of top-k slot order, EP size and batch), rounded to BF16, then the shared expert's BF16 output added and rounded; per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Each expert GEMM row stays one ascending tcgen05 block-scaled chain over K (upstream's). Upstream default path preserved."
+    "IsoExec canonical low-bit specialization (kIsoexecCanonical, DeepSeek V4.1 Flash at vLLM 0.33's SM100 precision; constants and native sources in isoexec/ops/moe/deepseek_v41_sm100/lowbit_reference.py): the routing weight is not dispatched or applied in L1 (weight placement of DeepGEMM 2.8.1's sm100_nvfp4_mega_moe: the combine reads the token's top-k weights on its home rank and exchanges them per slot); routed FC1 epilogue program kIsoexecRoutedAct (1 = TRT-LLM-gen's: FP32 accumulators, clamp, ex2.approx.ftz / rcp.approx.ftz SiLU, FP32 h, UE8M0 cvt.rp of amax/448 with zero amax -> 448, E4M3 RN satfinite; 0 = upstream's arithmetic without the weight); the shared expert follows vLLM's dense path (BF16 FC1 output, BF16 SiLU and product, FlashInfer mxfp8_quantize); the combine is one fma.rn.ftz chain from +0 over the routed slots in ascending global expert id (independent of top-k slot order, EP size and batch), rounded to BF16, then the shared expert's BF16 output added and rounded; per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Each expert GEMM row stays one ascending tcgen05 block-scaled chain over K (upstream's). Upstream default path preserved.",
+    "IsoExec replicated-input protocol (kIsoexecReplicated, canonical only; data movement only, arithmetic statements unchanged): every rank holds every row and route; a rank pools only its own experts' (row, slot) pairs from its own input buffer (one-rank scheduler, no cross-rank source indices / counts / launch tag, grid sync instead of the NVLink barrier before the pull); each routed FC2 output is stored to every rank's combine buffer; every rank folds every row, reading readiness against its own launch tag; the final NVLink barrier waits for the rank's combine (dispatch/epilogue barrier). Dispatch protocol preserved."
    ]
   },
   {

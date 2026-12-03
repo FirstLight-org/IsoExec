@@ -172,7 +172,8 @@ static void fp8_fp4_mega_moe(
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
-    const int& isoexec_routed_act
+    const int& isoexec_routed_act,
+    const bool& isoexec_replicated
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -238,7 +239,7 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(weight_dtype == kPackedFP4);
         DG_HOST_ASSERT(isoexec_routed_act == 0 or isoexec_routed_act == 1);
     } else {
-        DG_HOST_ASSERT(isoexec_routed_act == 0);
+        DG_HOST_ASSERT(isoexec_routed_act == 0 and not isoexec_replicated);
     }
 
     // Check stats counter
@@ -286,7 +287,7 @@ static void fp8_fp4_mega_moe(
                                num_tokens, num_topk,
                                hidden, intermediate_hidden,
                                activation_clamp, kIsoexecCanonical ? false : fast_math,
-                               kIsoexecCanonical, isoexec_routed_act);
+                               kIsoexecCanonical, isoexec_routed_act, isoexec_replicated);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -435,7 +436,7 @@ static void register_apis(pybind11::module_& m) {
         fp8_fp4_mega_moe<false>(y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights,
                                 cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
                                 num_max_tokens_per_rank, num_experts, num_topk, recipe, activation,
-                                activation_clamp, fast_math, 0);
+                                activation_clamp, fast_math, 0, false);
     });
     m.def("fp8_fp4_mega_moe_isoexec", &fp8_fp4_mega_moe<true>);
     m.def("bf16_mega_moe", &bf16_mega_moe<false>);

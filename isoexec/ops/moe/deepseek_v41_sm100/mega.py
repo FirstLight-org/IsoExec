@@ -112,6 +112,8 @@ class Workspace:
     _POOLS: dict = {}
     #: MegaMoE MMA type of this workspace's symmetric buffer (``mega_lowbit.Workspace``: ``"fp8xfp4"``)
     mma_type = MMA_TYPE
+    #: whether EP > 1 allocates the fused gather's output region (``mega_lowbit.ReplicatedWorkspace``: no gather)
+    out_region = True
 
     def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate):
         dg = _dg()
@@ -140,7 +142,7 @@ class Workspace:
         self._block: dict[int, int] = {}
         for n in range(1, self.cap + 1):      # every per-rank row count a call can use: no host state in capture
             self.block_m(n)
-        if self.world > 1:
+        if self.world > 1 and self.out_region:
             # second symmetric buffer: gather flags, call counter (advanced by prep), output rows
             from isoexec.ops.moe.deepgemm_sm100.mega_ep import OutRegion
             self.out = OutRegion(group, self.world, self.device, self.cap, hidden)

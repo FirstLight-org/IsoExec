@@ -126,6 +126,18 @@ CUTLASS_DEVICE float fi_scaled(const float& x, const float& sf_inv) {
 
 }  // namespace isoexec_lowbit
 
+// IsoExec replicated-input protocol (template parameter `kIsoexecReplicated`, canonical only; colocated TP = EP):
+// every rank holds every row of the call and the router's ids / weights of all of them (`num_tokens` = all rows, the
+// same on every rank). Data movement only: every arithmetic statement is the dispatch protocol's.
+//   dispatch  local: a rank pools the (row, top-k slot) pairs of its own experts from its own input buffer; no source
+//             indices, counts or rows cross ranks, and there is no NVLink barrier before the pull
+//   FC2 out   each routed (row, expert) BF16 output is written to the combine buffer of EVERY rank (one cross-rank
+//             hop); the shared expert runs on every rank for every row and stays local
+//   combine   every rank folds every row itself (ascending global expert id, then the shared expert) into `y`, once
+//             the owners of the row's experts have published this launch's tag (`isoexec_launch_epoch + 1`, equal on
+//             every rank: every launch on a replicated workspace is collective)
+//   tail      the final NVLink barrier is entered only after this rank's combine has read its last row, so no rank
+//             starts the next launch (whose FC2 outputs land in the peers' combine buffers) while a peer still folds
 template <
     uint32_t kNumMaxTokensPerRank,
     uint32_t kHidden, uint32_t kIntermediateHidden,
@@ -146,6 +158,7 @@ template <
     typename weight_dtype_t,
     bool kIsoexecCanonical,
     uint32_t kIsoexecRoutedAct,
+    bool kIsoexecReplicated,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -201,6 +214,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+    DG_STATIC_ASSERT(kIsoexecCanonical or not kIsoexecReplicated, "The replicated-input protocol is canonical only");
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -404,7 +418,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
         kNumExpertsPerRank,
-        kNumSMs, kNumRanks,
+        kNumSMs, kIsoexecReplicated ? 1u : kNumRanks,
         kNumRingBlocks, kNumLocalityDomains,
         kNumSharedExperts>(
             workspace,
@@ -474,7 +488,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if (i + (lane_idx / kNumTopk) < num_tokens and lane_idx < kNumActivateLanes) {
                     expert_idx = static_cast<int>(
                         buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[i * kNumTopk + lane_idx]);
-                    if (expert_idx >= 0)
+                    // IsoExec replicated: this rank pools its own experts' pairs only (every owner does the same)
+                    if (expert_idx >= 0 and (not kIsoexecReplicated or
+                        static_cast<uint32_t>(expert_idx) / kNumExpertsPerRank == sym_buffer.rank_idx))
                         process(i * kNumTopk + lane_idx, expert_idx);
                 }
                 __syncwarp();
@@ -490,6 +506,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Get SM offset (~6.5 us)
         #pragma unroll
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+            if (kIsoexecReplicated and i / kNumExpertsPerRank != sym_buffer.rank_idx)
+                continue;
             const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[i]);
             shared_storage.expert_token_count[i] = static_cast<uint32_t>(
                 ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
@@ -515,13 +533,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         if (sm_idx == 0) {
             // Push this launch's grid index to every peer for tagging combine readiness; +1 differs from a zeroed workspace
             DG_STATIC_ASSERT(kNumRanks <= kNumDispatchThreads, "Insufficient threads for the grid index push");
-            if (thread_idx < kNumRanks)
+            // (IsoExec replicated: every rank's tag is the same number, so none is pushed)
+            if (not kIsoexecReplicated and thread_idx < kNumRanks)
                 *sym_buffer.map(workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = launch_tag;
             __syncwarp();
 
             #pragma unroll
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
                 const auto dst_rank_idx = i / kNumExpertsPerRank;
+                if (kIsoexecReplicated and dst_rank_idx != sym_buffer.rank_idx)
+                    continue;
                 const auto dst_local_expert_idx = i % kNumExpertsPerRank;
                 const auto expert_status = *workspace.get_expert_send_count_ptr(i);
                 *sym_buffer.map(
@@ -535,13 +556,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
         // Barrier before pulling
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
-                             kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
-            workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            /* After the grid sync above, there is no more writes by other SMs (except 0) */ false,
-            /* After the NVLink barrier, there is a grid sync */ true
-        );
+        if constexpr (kIsoexecReplicated) {
+            // Nothing crossed ranks: only SM 0's count writes above must reach this rank's other SMs
+            comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
+                workspace, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
+            );
+        } else {
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+                                 kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
+                workspace, sym_buffer, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+                /* After the grid sync above, there is no more writes by other SMs (except 0) */ false,
+                /* After the NVLink barrier, there is a grid sync */ true
+            );
+        }
 
         // Ensure the epilogue barrier cannot run with the pull barrier
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
@@ -796,6 +825,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 __syncwarp();
             }
         }
+
+        // IsoExec replicated: this SM's combine has read its last row (see the protocol note at the template)
+        if constexpr (kIsoexecReplicated)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Wait for all ranks to finish cleaning
         comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
@@ -1502,7 +1535,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const auto dst_ptr = math::advance_ptr<float4>(
                             dst_token.get_base_ptr(),
                             n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
-                        *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+                        if constexpr (kIsoexecReplicated) {
+                            // Every rank folds every row: routed outputs go to every rank, the shared expert's stay
+                            if (task_info.is_shared()) {
+                                *dst_ptr = packed;
+                            } else {
+                                #pragma unroll
+                                for (uint32_t r = 0; r < kNumRanks; ++ r)
+                                    *sym_buffer.map(dst_ptr, r) = packed;
+                            }
+                        } else {
+                            *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+                        }
                     }
                 }
 
@@ -1560,7 +1604,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
         uint64_t peer_grid_idx = 0;
         if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
-            peer_grid_idx = *workspace.get_peer_grid_idx_ptr(epilogue_thread_idx);
+            peer_grid_idx = kIsoexecReplicated ? launch_tag : *workspace.get_peer_grid_idx_ptr(epilogue_thread_idx);
 
         // All local L2 writes are done after this grid sync
         comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
@@ -1713,6 +1757,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
             __syncwarp();
         }
+
+        // IsoExec replicated: release the dispatch warps into the final barrier once the last row is read
+        if constexpr (kIsoexecReplicated)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
     }
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)

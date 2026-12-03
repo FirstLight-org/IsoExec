@@ -157,13 +157,18 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      activation_clamp: Optional[float] = None,
                      fast_math: bool = True,
                      isoexec_canonical: bool = False,
-                     isoexec_routed_act: int = 0):
+                     isoexec_routed_act: int = 0,
+                     isoexec_replicated: bool = False):
     """Run upstream FP8xFP4 MegaMoE, or IsoExec's canonical low-bit forward (DeepSeek V4.1 Flash at native precision).
 
     Canonical mode fixes the activation arithmetic (ignores fast_math): unweighted SwiGLU (routed FC1 epilogue program
     ``isoexec_routed_act``: 1 = TRT-LLM-gen's FP32 epilogue and quantizer, 0 = upstream's without the weight; the shared
     expert follows vLLM's ``silu_and_mul_with_clamp`` and FlashInfer's ``mxfp8_quantize``), the routing weights applied
     in the combine (``fma.rn.ftz`` from +0 in global expert-id order), then ``bf16(bf16(routed) + shared)``.
+
+    ``isoexec_replicated`` (canonical only): the replicated-input protocol. ``sym_buffer``'s inputs hold EVERY row of
+    the call on every rank (``y`` has all of them); each rank runs its own experts on its own copy and every rank
+    folds every row. The same bits as the dispatch protocol; its buffer must not serve dispatch launches.
     """
     args = (
         y,
@@ -179,8 +184,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         fast_math
     )
     if isoexec_canonical:
-        _C.fp8_fp4_mega_moe_isoexec(*args, isoexec_routed_act)
+        _C.fp8_fp4_mega_moe_isoexec(*args, isoexec_routed_act, isoexec_replicated)
     else:
+        assert not isoexec_replicated, 'The replicated-input protocol is canonical only'
         _C.fp8_fp4_mega_moe(*args)
 
 
