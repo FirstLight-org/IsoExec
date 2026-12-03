@@ -202,14 +202,15 @@ def test_the_bind_time_record_pins_the_schedule():
 
 def test_the_policy_is_not_on_the_per_call_path():
     """A served GEMM reads its S from a memo: ``schedule_policy`` runs once per K (and once per pik plan)."""
-    from isoexec.ops.collectives.pik import gemm as pik_gemm
     from isoexec.ops.mm.hetero_gemm import binding
 
     mm = inspect.getsource(binding.Side.mm)
     assert "recipe.column_segments(" not in mm and "schedule(" not in mm and "_column_segments(" in mm
     assert "lru_cache" in inspect.getsource(binding)[: inspect.getsource(binding).index("class Side")] or \
         hasattr(binding._column_segments, "cache_info")
-    check = inspect.getsource(pik_gemm._hetero_plan_check)
+    # read as text: ``pik.gemm`` asks the CUDA device for its arch at import, and this lane has no device
+    src = (Path(binding.__file__).parents[2] / "collectives" / "pik" / "gemm.py").read_text()
+    check = src[src.index("def _hetero_plan_check("):src.index("_HETERO_NODE_M: dict")]
     hit, miss = check.split("from isoexec.ops.mm import hetero_recipe", 1)
     assert "_HETERO_PLAN_OK" in hit and "return" in hit and "row_segments" in miss
 
@@ -222,6 +223,8 @@ def test_bf16_leaf_planes_refuse_under_the_class(monkeypatch):
     from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
     ensure_pik()
+    if not torch.cuda.is_available():  # ``pik.gemm`` asks the device for its arch at import; the refusal needs none
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     from pik import gemm as pik_gemm  # type: ignore
     from pik.plan import ReductionPlan  # type: ignore
 
