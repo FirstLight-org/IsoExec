@@ -9,6 +9,11 @@ Two bundles live in ``oracle/``:
                             row-parallel TP shards included -- hashed on Hopper through ``mm_sm90_100``
                             (``python -m isoexec.ops.mm.hetero_gemm.corpus --write`` on an sm90 device). The
                             Blackwell side's battery compares its own results with it.
+``h100_gemm_isoexec_cov27b.json``
+                            the 27B deployment's coverage set (``COVERAGE``: column shards at TP 1 / 2 / 4, the
+                            decode Ms of both decode tile heights, prefill Ms to 8192, row-parallel nodes at the
+                            declared d_max 4), hashed on Hopper (``--write-coverage``). Until the Hopper side writes it
+                            the Blackwell battery checks the set's own invariants and reports its records pending.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from isoexec.ops.mm.hetero_gemm import ORACLE, TREE
 
 TWIN_BUNDLE = ORACLE.with_name("h100_gemm_isoexec.json")
 DMAX_BUNDLE = ORACLE.with_name("h100_gemm_isoexec_dmax.json")
+COVERAGE_BUNDLE = ORACLE.with_name("h100_gemm_isoexec_cov27b.json")
 
 
 def vendored():
@@ -182,6 +188,86 @@ def run_scenarios(side, only=None, d_maxes=(recipe.DEFAULT_D_MAX,)) -> dict:
 OTHER_D_MAXES = tuple(d for d in D_MAXES if d != recipe.DEFAULT_D_MAX)
 
 
+# ----------------------------------------------------------------------------- 27B deployment coverage (d_max 4)
+
+#: The 27B deployment's declaration (engine TP 2, trainer TP 4) and its TP degrees.
+COVERAGE_D_MAX = 4
+COVERAGE_TPS = (1, 2, 4)
+#: Ms the first bundles do not hold: decode (M <= 16 one m16 block, 17..32 two), and prefill to 8192.
+COVERAGE_MS = (2, 8, 17, 32, 128, 512, 2048, 4096, 8192)
+#: (id, kind, N, K, Ms): the scenarios' weights; column weights are also hashed as their TP shards (N / tp rows each,
+#: in rank order), row weights as each rank's FP32 node at the declared d_max.
+COVERAGE = (
+    ("attn_qkvg_packed", "column", 14336, 5120, COVERAGE_MS),
+    ("attn_q", "column", 6144, 5120, COVERAGE_MS),
+    ("gdn_in_proj_packed", "column", 16480, 5120, COVERAGE_MS),
+    ("mlp_gate", "column", 17408, 5120, COVERAGE_MS),
+    ("mlp_gate_up_packed", "column", 34816, 5120, COVERAGE_MS),
+    ("lm_head", "column", 248320, 5120, (2, 8, 17, 32)),
+    ("attn_o", "row", 5120, 6144, COVERAGE_MS),
+    ("mlp_down", "row", 5120, 17408, COVERAGE_MS),
+)
+
+
+def run_coverage(side, only=None) -> dict:
+    """``{case id: hashes}`` of the 27B deployment's coverage set on ``side``. Column ``cov_<id>_m<M>``:
+    ``tp<t>_out_bf16`` = the TP-t shards' outputs (``Side.mm`` on N / t weight rows each) concatenated in rank
+    order. Row ``cov_<id>_d4_m<M>``: the one-device root and every TP degree's rank nodes and combined root."""
+    out = {}
+    for sid, kind, N, K, ms in COVERAGE:
+        if only and only not in sid:
+            continue
+        a_full, w = scenario_operands(N, K, max(ms))
+        for M in ms:
+            a = a_full[:M]
+            rec = {"kind": kind, "M": M, "N": N, "K": K}
+            if kind == "column":
+                rec["S"] = recipe.column_segments(K)
+                for tp in COVERAGE_TPS:
+                    n = N // tp
+                    shards = [side.mm(a, w[r * n:(r + 1) * n].t()) for r in range(tp)]
+                    rec[f"tp{tp}_out_bf16"] = sha(torch.cat(shards, dim=1))
+                    del shards
+                out[f"cov_{sid}_m{M}"] = rec
+                continue
+            d_max = COVERAGE_D_MAX
+            rec.update(S=recipe.row_segments(K, d_max), d_max=d_max)
+            root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+            side.row_parallel_node(a, w, rec["S"], root, leaves=rec["S"])
+            rec["out_bf16"] = sha(root)
+            for tp in COVERAGE_TPS:
+                nodes = rank_nodes(side, a, w, tp, d_max)
+                rec[f"tp{tp}_nodes_fp32"] = sha(torch.stack(nodes))
+                rec[f"tp{tp}_root_bf16"] = sha(combine(nodes).to(torch.bfloat16))
+            out[f"cov_{sid}_d{d_max}_m{M}"] = rec
+        del a_full, w
+        torch.cuda.empty_cache()
+    return out
+
+
+def write_coverage_bundle() -> dict:
+    """Hash the coverage set on this Hopper device and write ``COVERAGE_BUNDLE``."""
+    from isoexec.ops.mm.hetero_gemm import binding
+
+    side = binding.side("sm90")
+    side.require_device()
+    props = torch.cuda.get_device_properties(0)
+    bundle = {
+        "suite": "isoexec_hetero_gemm_coverage_27b",
+        "written_by": "mm_sm90_100 (python -m isoexec.ops.mm.hetero_gemm.corpus --write-coverage)",
+        "env": {"gpu": props.name, "sm": f"{props.major}{props.minor}", "torch": torch.__version__,
+                "torch_cuda": torch.version.cuda},
+        "recipe": recipe.record(),
+        "records": run_coverage(side),
+    }
+    COVERAGE_BUNDLE.write_text(json.dumps(bundle, indent=0, sort_keys=True) + "\n")
+    return bundle
+
+
+def coverage_bundle() -> dict | None:
+    return json.loads(COVERAGE_BUNDLE.read_text()) if COVERAGE_BUNDLE.is_file() else None
+
+
 def write_twin_bundle() -> dict:
     """Hash the scenarios on this Hopper device and write ``TWIN_BUNDLE`` (the default declaration, d_max = 8)
     and ``DMAX_BUNDLE`` (the schedule policy's configuration for every other declared d_max)."""
@@ -213,7 +299,13 @@ def twin_bundle(d_maxes=(recipe.DEFAULT_D_MAX,)) -> dict | None:
 if __name__ == "__main__":
     import sys
 
+    if sys.argv[1:] == ["--write-coverage"]:
+        written = write_coverage_bundle()
+        print(f"wrote {COVERAGE_BUNDLE} ({len(written['records'])} records, recipe digest "
+              f"{written['recipe']['recipe_digest']})")
+        raise SystemExit(0)
     if sys.argv[1:] != ["--write"]:
-        raise SystemExit("usage: python -m isoexec.ops.mm.hetero_gemm.corpus --write   (on an sm90 device)")
+        raise SystemExit("usage: python -m isoexec.ops.mm.hetero_gemm.corpus --write | --write-coverage   "
+                         "(on an sm90 device)")
     written = write_twin_bundle()
     print(f"wrote {TWIN_BUNDLE} and {DMAX_BUNDLE} ({len(written['records'])} records, recipe digest {written['recipe']['recipe_digest']})")

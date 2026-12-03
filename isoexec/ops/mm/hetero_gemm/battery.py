@@ -453,4 +453,46 @@ def scenarios(side: Side, *, only=None, d_maxes=(recipe.DEFAULT_D_MAX,)) -> dict
     return t.done(records=len(got), twin_bundle_hashes_compared=compared, twin_bundle_present=bundle is not None)
 
 
-__all__ = ["Failures", "family", "invariance", "launch_plans", "oracle", "scenarios"]
+def coverage(side: Side, *, only=None) -> dict:
+    """The 27B deployment's coverage set (``corpus.COVERAGE``, d_max 4, TP 1 / 2 / 4): every column TP degree's
+    concatenated shards == the unsharded output, every row TP degree's combined root == the one-device root, the
+    literal reference on the cases it can afford, and (when the Hopper-written ``h100_gemm_isoexec_cov27b.json`` is
+    present) every hash == its hash. Records the bundle does not hold are counted as pending, never as passed."""
+    t = _Tally("27B coverage (gemm, d_max 4)")
+    got = corpus.run_coverage(side, only=only)
+    for cid, rec in got.items():
+        if rec["kind"] == "column":
+            for tp in corpus.COVERAGE_TPS[1:]:
+                t.eq(rec[f"tp{tp}_out_bf16"], rec["tp1_out_bf16"], f"{cid}:tp{tp}_shards")
+        else:
+            for tp in corpus.COVERAGE_TPS:
+                t.eq(rec[f"tp{tp}_root_bf16"], rec["out_bf16"], f"{cid}:tp{tp}_root")
+    for sid, kind, N, K, ms in corpus.COVERAGE:
+        if (only and only not in sid) or N > 40000:
+            continue
+        a_full, w = corpus.scenario_operands(N, K, max(m for m in ms if m <= 512))
+        for M in (m for m in ms if m <= 512):
+            if kind == "column":
+                cid, S, key = f"cov_{sid}_m{M}", recipe.column_segments(K), "tp1_out_bf16"
+            else:
+                cid, S, key = f"cov_{sid}_d{corpus.COVERAGE_D_MAX}_m{M}", recipe.row_segments(K, corpus.COVERAGE_D_MAX), "out_bf16"
+            if cid in got:
+                t.eq(side.reference(a_full[:M], w, torch.bfloat16, segments=S), got[cid][key], f"{cid}:reference")
+    bundle = corpus.coverage_bundle()
+    compared, pending = 0, []
+    if bundle is not None and bundle["recipe"] != recipe.record():
+        raise Failures(f"the coverage bundle was written under recipe {bundle['recipe']}, this tree is "
+                       f"{recipe.record()}; rewrite it on Hopper (hetero_gemm/corpus.py --write-coverage)")
+    for cid, rec in got.items():
+        want = (bundle or {}).get("records", {}).get(cid)
+        if want is None:
+            pending.append(cid)
+            continue
+        for key, value in rec.items():
+            compared += 1
+            t.eq(str(value), str(want.get(key)), f"{cid}:{key}_vs_h100_bundle")
+    return t.done(records=len(got), h100_hashes_compared=compared, pending_h100=len(pending),
+                  coverage_bundle_present=bundle is not None)
+
+
+__all__ = ["Failures", "coverage", "family", "invariance", "launch_plans", "oracle", "scenarios"]
