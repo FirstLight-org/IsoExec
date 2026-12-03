@@ -953,6 +953,82 @@ def patch_vllm_v2_fused_sampler() -> bool:
     return True
 
 
+def _v2_gumbel_warmup_inputs(vocab_size: int, logits_strides: tuple[int, ...], use_fp64: bool) -> list[dict]:
+    """V2's ``_gumbel_sample_kernel`` launch as ``Sampler._sample_random`` makes it, once per logits row stride.
+
+    The rows are FP32: an IsoExec head returns FP32 logits, and a processed row is V2's FP32 copy. The sampler
+    applies temperature before the draw and passes no draft-logits cache; ``gumbel_sample`` fixes 1024-column blocks.
+    """
+    import torch
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
+    from vllm.triton_utils import triton
+
+    block = 1024
+    blocks = triton.cdiv(vocab_size, block)
+    return [dict(
+        grid=(1, blocks),
+        local_argmax_ptr=TritonWarmupTensor(torch.int64, shape=(1, blocks)),
+        local_argmax_stride=blocks,
+        local_max_ptr=TritonWarmupTensor(torch.float64 if use_fp64 else torch.float32, shape=(1, blocks)),
+        local_max_stride=blocks,
+        logits_cache_ptr=None,
+        logits_cache_stride_0=0,
+        logits_cache_stride_1=0,
+        logits_cache_col_ptr=None,
+        logits_cache_source_ptr=None,
+        logits_cache_source_stride=0,
+        logits_ptr=TritonWarmupTensor(torch.float32, shape=(1, vocab_size), strides=(stride, 1)),
+        logits_stride=stride,
+        expanded_idx_mapping_ptr=TritonWarmupTensor(torch.int64),
+        seeds_ptr=TritonWarmupTensor(torch.int64),
+        pos_ptr=TritonWarmupTensor(torch.int64),
+        temp_ptr=TritonWarmupTensor(torch.float32),
+        vocab_size=vocab_size,
+        BLOCK_SIZE=block,
+        IS_DRAFTING=False,
+        APPLY_TEMPERATURE=False,
+        USE_FP64=use_fp64,
+        PER_TOKEN_COL=False,
+    ) for stride in dict.fromkeys(logits_strides)]
+
+
+_V2_GUMBEL_WARMUP = []
+
+
+def _v2_gumbel_warmup():
+    """vLLM's own ``_gumbel_sample_kernel`` under a JIT-warmup owner (one per process: the registry keys on it)."""
+    if not _V2_GUMBEL_WARMUP:
+        from vllm.model_executor.warmup.jit_warmup_triton_helper import triton_kernel_dispatcher_with_warmup
+        from vllm.v1.worker.gpu.sample.gumbel import _gumbel_sample_kernel
+
+        _V2_GUMBEL_WARMUP.append(
+            triton_kernel_dispatcher_with_warmup(warmup_inputs=_v2_gumbel_warmup_inputs)(_gumbel_sample_kernel))
+    return _V2_GUMBEL_WARMUP[0]
+
+
+def register_v2_sampler_warmups(vllm_config, head) -> None:
+    """Register with vLLM's JIT warmup the Triton kernels V2's sampler launches only on steps vLLM's warm-up never
+    draws on, so ``kernel_warmup`` compiles them before the warm-up and no served step compiles one.
+
+    vLLM compiles V2's Gumbel-max draw in its dummy sampler run's default pass; on an IsoExec engine the decode
+    sampler serves that pass (``patch_vllm_v2_fused_sampler``), and the warm-up's other passes carry top-k/top-p
+    with no seed, which V2 hands to FlashInfer. A step the decode sampler hands back and FlashInfer does not take (a
+    per-request seed, a logits processor such as SkyRL's ``min_tokens`` on a request's first token, min_p, more
+    logprobs than 1) draws with ``_gumbel_sample_kernel``; one that also carries top-k/top-p (seeded, or beside a
+    greedy row) masks first with the Triton top-k/top-p kernels, which vLLM registers on ROCm and under speculative
+    decoding only. ``head``: the final stage's LM head; the sampled rows are its trimmed output (row stride: the padded
+    vocabulary) or V2's contiguous FP32 copy (row stride: the vocabulary). Outside a registry (tests, the trainer):
+    no-op."""
+    if not vllm_config.kernel_config.enable_jit_warmup:
+        return
+    from vllm.v1.sample.ops.topk_topp_sampler import register_top_k_top_p_warmups
+
+    _v2_gumbel_warmup().register_warmup(vocab_size=int(head.vocab),
+                                        logits_strides=(int(head.padded_vocab), int(head.vocab)),
+                                        use_fp64=bool(vllm_config.model_config.use_fp64_gumbel))
+    register_top_k_top_p_warmups()
+
+
 #: What the shard head's noise was verified against (tests/test_shard_sample_gpu.py): Triton's lowering of
 #: libdevice logf (major.minor) and the source of vLLM's Gumbel-max path (the functions below, hashed). Any
 #: other version declines the head at install, so a vLLM or Triton bump cannot silently change served bits.

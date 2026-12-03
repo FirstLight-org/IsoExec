@@ -83,6 +83,8 @@ def vllm_config(monkeypatch, tp_group):
                                      mamba_cache_dtype="auto", mamba_ssm_cache_dtype="float32"),
         scheduler_config=SimpleNamespace(max_num_seqs=4, enable_chunked_prefill=False),
         compilation_config=SimpleNamespace(static_forward_context={}),
+        # An eager engine: vLLM turns its JIT kernel warmup off.
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
         quant_config=None,
         speculative_config=None,
     )

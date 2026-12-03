@@ -323,9 +323,12 @@ class VllmModel(nn.Module):
         # Resolved at the first check after the load, again after every update commit (``derived_weight_check``).
         self._derived_check: DerivedWeightCheck | None = None
         # The vocab-parallel sampling head is built and probed here, agreed over TP, not at the first step.
-        from .vllm_patches import prepare_v2_shard_head
+        from .vllm_patches import prepare_v2_shard_head, register_v2_sampler_warmups
 
         prepare_v2_shard_head(self)
+        if self.head is not None:
+            # Constructed inside the runner's JIT-warmup registry: the sampler kernels only served steps reach.
+            register_v2_sampler_warmups(vllm_config, self.head)
         lap("model_init.bind")
 
     @contextmanager
