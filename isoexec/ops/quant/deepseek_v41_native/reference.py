@@ -187,52 +187,65 @@ def q_nvfp4_kv(x: torch.Tensor):
     return rn_e2m1(y.double()).reshape(x.shape), scale
 
 
-# ------------------------------------------------------------------------------------------------ requant (sticky)
-def _ceil_exponent(a: torch.Tensor, q_mantissa: float, q_exponent: int) -> torch.Tensor:
-    """min{e : a <= Q 2^e} for Q = q_mantissa * 2^q_exponent (q_mantissa in [1, 2)), a > 0 binary64 exact."""
-    m, ex = torch.frexp(a)                                                  # a = m 2^ex, m in [0.5, 1)
-    big = (2 * m) > q_mantissa                                              # significand above Q's
-    return (ex - 1 - q_exponent) + big.long()
+# ------------------------------------------------------------------------------------------------ requant (native export)
+#: The bucket boundaries of native's E2M1 encode (``torch.bucketize``, ``right=False``): |n| in (b[i-1], b[i]] takes
+#: code i, so a tie between two E2M1 values takes the SMALLER magnitude (not round-to-nearest-even).
+E2M1_BOUNDARIES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
-def _requant(master, e_prev, block_rows, block_cols, q_mantissa, q_exponent, encode):
-    m = master.detach().cpu().double()
-    if not bool(torch.isfinite(m).all()):
+def ue8m0_ceil_exponent(amax: torch.Tensor, q: float) -> torch.Tensor:
+    """Native's export scale exponent of a block (``scale_from_amax`` for an E8M0 scale): ``s = amax / q`` in binary32
+    (1 when ``amax == 0``), clamped to ``[2^-127, 2^127]``, then ``e = ceil(log2(s))``, here exactly from the value
+    (``frexp``: ``s = m 2^x``, ``m`` in ``[0.5, 1)``; ``e = x - 1`` when ``m == 0.5`` else ``x``). ``amax`` is a BF16 value
+    (the largest magnitude of a BF16 block), so ``ue8m0_scale_table`` checks this statement against native's torch
+    program (``torch.log2`` / ``ceil`` / ``exp2``, and CUDA's reciprocal multiply for a division by a scalar) on every
+    BF16 value."""
+    a = amax.detach().cpu().float()
+    s = torch.where(a > 0, a / _f32(q), torch.ones_like(a))                        # binary32 division, RN
+    s = s.clamp(min=2.0 ** -127, max=2.0 ** 127).double()
+    m, x = torch.frexp(s)
+    return torch.where(m == 0.5, x - 1, x).long()
+
+
+def _requant_blocks(master: torch.Tensor, rows: int, q: float):
+    """``master [..., N, K]`` (BF16 values; native converts the BF16 parameter to binary32 exactly) -> (``n`` binary32
+    ``[..., N, K]`` = ``x / 2^e`` with native's binary32 division, UE8M0 bytes ``[..., N / rows, K / 32]``)."""
+    w = master.detach().cpu().float()
+    if not bool(torch.isfinite(w).all()):
         raise ValueError("non-finite master")
-    *lead, n, k = m.shape
-    if n % block_rows or k % block_cols:
-        raise ValueError("whole blocks")
-    blocks = m.reshape(*lead, n // block_rows, block_rows, k // block_cols, block_cols)
-    a = blocks.abs().amax(dim=(-3, -1))
-    e_new = _ceil_exponent(torch.where(a > 0, a, torch.ones_like(a)), q_mantissa, q_exponent)
-    q = q_mantissa * 2.0 ** q_exponent
-    keep = torch.zeros_like(a, dtype=torch.bool)
-    if e_prev is not None:
-        prev = e_prev.detach().cpu().long()
-        keep = (a == 0) | ((a >= (q / 2) * pow2(prev)) & (a <= q * pow2(prev)))
-        e = torch.where(keep, prev, e_new)
-    else:
-        e = torch.where(a > 0, e_new, torch.zeros_like(e_new))
-    if bool(((e < -127) | (e > 127)).any()):
-        raise ValueError("scale outside UE8M0")
-    scaled = blocks * pow2(-e)[..., :, None, :, None]
-    return encode(scaled).reshape(m.shape), (e + 127).to(torch.uint8)
+    *lead, n, k = w.shape
+    if n % rows or k % 32:
+        raise ValueError(f"whole {rows} x 32 blocks")
+    blocks = w.reshape(*lead, n // rows, rows, k // 32, 32)
+    e = ue8m0_ceil_exponent(blocks.abs().amax(dim=(-3, -1)), q)
+    scale = pow2(e).float()                                                         # 2^e, exact in binary32
+    scaled = blocks / scale[..., :, None, :, None]                                  # binary32 division, RN
+    return scaled.reshape(w.shape), (e + 127).to(torch.uint8)
 
 
-def requant_fp8_32x32(master: torch.Tensor, scale_prev: torch.Tensor | None = None):
-    """``ue8m0_pow2_sticky_v1`` for FP8 weights (32 x 32 blocks of ``[N, K]``, Q = 448): (E4M3 bytes ``[N, K]``, UE8M0
-    bytes ``[N / 32, K / 32]``). ``scale_prev``: the current UE8M0 bytes (the sticky clause keeps a still-valid scale,
-    which makes ``requant(decode(release)) == release``)."""
-    prev = None if scale_prev is None else scale_prev.view(torch.uint8).long() - 127
-    return _requant(master, prev, 32, 32, 1.75, 8, rn_e4m3)
+def requant_fp8_32x32(master: torch.Tensor):
+    """Native SkyRL's FP8 export of a BF16 weight (megatron-bridge ``quantize_fp8_e4m3fn_like_scale`` with 32 x 32
+    blocks and an E8M0 scale): (E4M3 bytes ``[N, K]``, UE8M0 bytes ``[N / 32, K / 32]``). Per block: the scale of
+    ``ue8m0_ceil_exponent(amax, 448)``, codes ``e4m3_rn(x / 2^e)`` (PyTorch's cast: nearest even, saturating at 448,
+    sign of zero kept). A fresh scale: a released block whose largest code is 224 gets half its scale and code 448."""
+    scaled, scale = _requant_blocks(master, 32, 448.0)
+    return rn_e4m3(scaled.double()), scale
 
 
-def requant_fp4_1x32(master: torch.Tensor, scale_prev: torch.Tensor | None = None):
-    """``ue8m0_pow2_sticky_v1`` for FP4 weights (1 x 32 blocks along K, Q = 6): (packed E2M1 bytes ``[..., N, K / 2]``,
-    low nibble = even K, UE8M0 bytes ``[..., N, K / 32]``)."""
-    prev = None if scale_prev is None else scale_prev.view(torch.uint8).long() - 127
-    nibbles, scale = _requant(master, prev, 1, 32, 1.5, 2, rn_e2m1)
-    return pack_e2m1(nibbles), scale
+def bucket_e2m1(n: torch.Tensor) -> torch.Tensor:
+    """binary32 -> E2M1 nibble (one per byte) as native's export encodes it: the magnitude by ``E2M1_BOUNDARIES``
+    (ties to the smaller value, 6 above 5), the sign bit only for ``n < 0`` (``-0`` becomes ``+0``)."""
+    n = n.detach().cpu().float()
+    mag = sum((n.abs() > b).long() for b in E2M1_BOUNDARIES)
+    return (mag | ((n < 0).long() << 3)).to(torch.uint8)
+
+
+def requant_fp4_1x32(master: torch.Tensor):
+    """Native SkyRL's MXFP4 export of a BF16 expert weight (megatron-bridge ``quantize_mxfp4_e2m1_like_scale`` with an
+    E8M0 scale): (packed E2M1 bytes ``[..., N, K / 2]``, low nibble = even K, UE8M0 bytes ``[..., N, K / 32]``). Per
+    1 x 32 block: the scale of ``ue8m0_ceil_exponent(amax, 6)``, codes ``bucket_e2m1(x / 2^e)``."""
+    scaled, scale = _requant_blocks(master, 1, 6.0)
+    return pack_e2m1(bucket_e2m1(scaled)), scale
 
 
 def decode_fp8_32x32(codes: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
