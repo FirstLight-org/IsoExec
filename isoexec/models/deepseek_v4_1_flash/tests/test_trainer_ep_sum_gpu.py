@@ -1,7 +1,7 @@
 """The V4.1 trainer's MoE row over NCCL ranks in Megatron's layout (TP groups inside EP groups, ETP 1), on the SM100
 kernels: the gates of ``test_trainer_ep_sum_cpu`` (``_trainer_ep_case``) at E 256 / top-6 / H 512 / I 256. Each
 layout needs ``world`` visible GPUs; skipped otherwise. Writes each rank's report to ``$ISOEXEC_TRAINER_EP_REPORT``
-(``.<layout>.<rank>.json``) when set."""
+(``.w<world>_tp<tp>_ep<ep>.<rank>.json``) when set."""
 from __future__ import annotations
 
 import json
@@ -34,8 +34,8 @@ def _rank(rank, world, tp, ep, port, out):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world,tp,ep", [(2, 1, 2), (4, 2, 2), (4, 2, 4), (4, 1, 4)],
-                         ids=["tp1_ep2", "tp2_ep2", "tp2_ep4", "tp1_ep4"])
+@pytest.mark.parametrize("world,tp,ep", [(2, 1, 2), (2, 2, 2), (4, 2, 2), (4, 2, 4), (4, 1, 4)],
+                         ids=["tp1_ep2", "w2_tp2_ep2", "tp2_ep2", "tp2_ep4", "tp1_ep4"])
 def test_per_step_ep_sum_over_nccl(tmp_path, world, tp, ep):
     if torch.cuda.device_count() < world:
         pytest.skip(f"requires a {world}-GPU lease")
@@ -48,7 +48,7 @@ def test_per_step_ep_sum_over_nccl(tmp_path, world, tp, ep):
     for rank in range(world):
         result = json.loads((tmp_path / f"result.{rank}").read_text())
         if keep:
-            with open(f"{keep}.tp{tp}_ep{ep}.{rank}.json", "w") as f:
+            with open(f"{keep}.w{world}_tp{tp}_ep{ep}.{rank}.json", "w") as f:
                 json.dump(result, f)
         failed = [gate for gate, passed in result["ok"].items() if not passed]
         assert not failed, (rank, failed, result["report"])
