@@ -3,6 +3,8 @@
 Use the IsoExec-enabled SkyRL environment on every node. Checkpoint and GSM8K
 paths must be visible to every worker. Pass --validate-only to check the
 configuration before connecting to Ray. Extra key=value arguments go to SkyRL.
+--native runs stock SkyRL on the same checkpoint: Megatron through megatron-bridge
+(which decodes the release's FP8/FP4 codes to BF16) and vLLM's own V4.1 model.
 """
 import argparse
 import json
@@ -10,12 +12,33 @@ import os
 from pathlib import Path
 import sys
 
+# Worker environment the run's processes carry to every Ray worker (when set on the driver).
+WORKER_ENV = ("ISOEXEC_DS_FREEZE_ROUTED_EXPERTS", "ISOEXEC_PREBUILT_DIR", "ISOEXEC_PREBUILT_ONLY", "ISOEXEC_DG_JIT_SEAL",
+              "ISOEXEC_LOAD_TIMERS_DIR", "ISOEXEC_RUN_RECEIPTS", "SKYRL_FROZEN_OFFLOAD_DIR", "SKYRL_ROLLOUT_AUDIT_LOG",
+              "SKYRL_STEP_METRICS_JSONL", "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL", "SKYRL_WORKER_NCCL_TIMEOUT_IN_S",
+              "SKYRL_DSV41_ENGRAM_TABLE_DEVICE", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+              "CUDA_DEVICE_MAX_CONNECTIONS", "NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "VLLM_ALLOW_INSECURE_SERIALIZATION",
+              "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "WANDB_ENTITY", "WANDB_RUN_GROUP", "WANDB_DIR", "WANDB_MODE")
+
+
+def native_vllm_plugins():
+    """The vLLM plugins a stock SkyRL install loads: every installed one except IsoExec's."""
+    from importlib.metadata import entry_points
+
+    found = entry_points()
+    names = sorted({e.name for group in found.groups if group.startswith("vllm.") for e in found.select(group=group)
+                    if e.value.split(":")[0].split(".")[0] != "isoexec"})
+    return ",".join(names)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--native", action="store_true", help="stock SkyRL (Megatron + vLLM) on the same checkpoint")
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--record-config", type=Path, metavar="PATH",
+                        help="write the validated SkyRL configuration (JSON) before launching or exiting")
     parser.add_argument("overrides", metavar="key=value", nargs="*")
     args = parser.parse_args()
     model = str(args.checkpoint.resolve())
@@ -91,16 +114,50 @@ def main():
         "generator.sampling_params.max_generate_length": 1024,
         "environment.env_class": "gsm8k",
     }
+    os.environ.setdefault("NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "512")
+    worker_env = {name: os.environ[name] for name in WORKER_ENV if name in os.environ}
+    config["trainer.extra_runtime_env_vars"] = worker_env
+    if args.native:
+        # Native SkyRL's V4.1 Megatron settings: the stock MoE layer (grouped GEMM, all-to-all dispatch), selective
+        # recompute, sequences padded per microbatch (remove_microbatch_padding=false).
+        native = {
+            "mtp_num_layers": 0, "moe_grouped_gemm": True, "moe_token_dispatcher_type": "alltoall",
+            "transformer_config_kwargs.recompute_granularity": "selective",
+            "transformer_config_kwargs.recompute_modules": ["moe", "mhc", "layernorm"],
+            "transformer_config_kwargs.recompute_method": None, "transformer_config_kwargs.recompute_num_layers": None,
+            "transformer_config_kwargs.mlp_chunks_for_training": 64,
+            "transformer_config_kwargs.gradient_accumulation_fusion": False,
+            "transformer_config_kwargs.disable_parameter_transpose_cache": True,
+            "transformer_config_kwargs.deterministic_mode": False,
+        }
+        config.update({"trainer.policy.megatron_config." + k: v for k, v in native.items()})
+        config.update({"trainer.gradient_checkpointing": False, "trainer.remove_microbatch_padding": False,
+                       "trainer.use_expandable_segments": True,
+                       "generator.inference_engine.enable_return_routed_experts": False})
+        del config["isoexec"]
+        # Stock SkyRL: no IsoExec variable reaches this process or what it starts, and vLLM loads every installed
+        # plugin except IsoExec's.
+        for name in [name for name in os.environ if name.startswith("ISOEXEC_")]:
+            del os.environ[name]
+        worker_env = {k: v for k, v in worker_env.items() if not k.startswith("ISOEXEC_")}
+        os.environ["VLLM_PLUGINS"] = worker_env["VLLM_PLUGINS"] = native_vllm_plugins()
+        os.environ["VLLM_ISOEXEC_REGISTERED"] = worker_env["VLLM_ISOEXEC_REGISTERED"] = "0"
+        config["trainer.extra_runtime_env_vars"] = worker_env
     overrides = [f"{key}={json.dumps(value, separators=(',', ':'))}" for key, value in config.items()]
     overrides.extend(args.overrides)
-    os.environ.setdefault("NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "512")
-    if args.validate_only:
+    if args.validate_only or args.record_config:
+        from dataclasses import asdict
+
         from skyrl.train.config import SkyRLTrainConfig
         from skyrl.train.utils import validate_cfg
 
-        validate_cfg(SkyRLTrainConfig.from_cli_overrides(overrides))
+        cfg = SkyRLTrainConfig.from_cli_overrides(overrides)
+        validate_cfg(cfg)
+        if args.record_config:
+            args.record_config.write_text(json.dumps(asdict(cfg), indent=1, sort_keys=True, default=str) + "\n")
         print("SkyRL configuration validated")
-        return
+        if args.validate_only:
+            return
     os.environ.setdefault("RAY_ADDRESS", "auto")
     os.execv(sys.executable, [sys.executable, "-m", "skyrl.train.entrypoints.main_base", *overrides])
 
