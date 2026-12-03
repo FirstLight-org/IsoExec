@@ -17,16 +17,19 @@ def test_the_tree_is_exactly_its_manifest_cpu():
     listed = {rec["file"] for rec in json.loads((TREE / "SOURCES.json").read_text())["files"]}
     on_disk = {str(p.relative_to(KERNELS)) for p in KERNELS.rglob("*") if p.is_file()}
     assert listed == on_disk
-    assert {f.split("/")[0] for f in listed} == {"core", "core_sm90", "conv", "reference", "RECIPE.md"}
+    assert {f.split("/")[0] for f in listed} == {"core", "core_sm90", "core_sm100", "conv", "reference", "RECIPE.md"}
 
 
 def test_every_built_source_is_listed_cpu():
     from isoexec.ops.gdn.hetero_gdn import _extension
 
     listed = {rec["file"] for rec in _derive.manifest()["files"]}
-    for src in (*_extension.CORE_SOURCES, *_extension.HOPPER_SOURCES, *_extension.CONV_SOURCES,
-                *_extension.REFERENCE_SOURCES):
+    for src in (*_extension.CORE_SOURCES, *_extension.HOPPER_SOURCES, *_extension.TC_SOURCES,
+                *_extension.CONV_SOURCES, *_extension.REFERENCE_SOURCES):
         assert src in listed, src
+    # the Blackwell build is the Hopper sources with exactly the authored core_sm100 files in place of theirs
+    swapped = {h: t for h, t in zip(_extension.HOPPER_SOURCES, _extension.TC_SOURCES) if h != t}
+    assert swapped == {v: f"core_sm100/{k}" for k, v in _derive.BLACKWELL_AUTHORED.items()}
 
 
 def test_the_manifest_records_the_commit_of_every_origin_cpu():
@@ -42,7 +45,7 @@ def test_the_manifest_records_the_commit_of_every_origin_cpu():
     seen = {key: 0 for key in want}
     for rec in man["files"]:
         top = rec["file"].split("/")[0]
-        authored = top in ("reference", "RECIPE.md") or rec["file"] in {f"core_sm90/{n}" for n in _derive.HOPPER_AUTHORED}
+        authored = top in ("reference", "RECIPE.md", "core_sm100") or rec["file"] in {f"core_sm90/{n}" for n in _derive.HOPPER_AUTHORED}
         if authored:    # written for the class: the literal reference, the stated programs, the tcgen05 primitives
             assert rec["origin"] is None and rec["origin_commit"] is None
             continue

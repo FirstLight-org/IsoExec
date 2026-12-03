@@ -2,6 +2,7 @@
  "_README": [
   "The heterogeneous op class's GDN sources, compiled by ops/_hetero_build: ONE numerical program per operator (kernels/RECIPE.md), bound by gdn_sm90_100 / conv_sm90_100 on Hopper and gdn_sm100_90 / conv_sm100_90 on Blackwell.",
   "core/ is the portable execution (mma.sync only; sm_90a and sm_100a), derived from ops/gdn/gdn_cpr_sm100/csrc. core_sm90/ is the Hopper-side execution of the same program (wgmma chunk form; sm_90a only), derived from ops/gdn/gdn_cpr_sm90/csrc. conv/ is derived from ops/gdn/conv_sm90/csrc (scalar; conv_sm100's source uses f32x2 PTX and does not assemble for sm_90a). Each by the mechanical edits listed in isoexec_edits (ops/gdn/hetero_gdn/_derive.py) from the file at origin_commit; origin_sha256 is that file. ops/gdn/tests/test_hetero_gdn_vendor_cpu.py re-derives every file where the commit is available.",
+  "core_sm100/ is authored for the class (no origin): Blackwell-only executions of core_sm90's programs (pass 1 and the sequential sweep), compiled for sm_100a in place of core_sm90/wy.cu and sweep.cu; the sm_90a build does not read them.",
   "reference/ is this class's own literal reference and RECIPE.md the stated programs (no origin).",
   "A change to any file here is a recipe change on BOTH devices: the recipe digests cover this tree."
  ],
@@ -251,8 +252,22 @@
    "origin_sha256": null
   },
   {
+   "file": "core_sm100/pass2.cu",
+   "sha256": "c0d97cf17bac17393cc9c9dcca62294d7ca2947925ad092f0068471518649b07",
+   "origin": null,
+   "origin_commit": null,
+   "origin_sha256": null
+  },
+  {
+   "file": "core_sm100/wy.cu",
+   "sha256": "617a749e4cc9f0590cf1125bad106e20a8824f44265d5ca6a2b3225694913dde",
+   "origin": null,
+   "origin_commit": null,
+   "origin_sha256": null
+  },
+  {
    "file": "RECIPE.md",
-   "sha256": "7c9b92bedf997a085fbdf237bf2806713296b637e78efc1882ebf79ffc1e8d3b",
+   "sha256": "ea1d2c8a7801a6a27894075fcc519cf28290f9095f6396aeb432014034fd835b",
    "origin": null,
    "origin_commit": null,
    "origin_sha256": null

@@ -7,6 +7,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -224,10 +225,40 @@ std::tuple<at::Tensor, at::Tensor> tc_run(const at::Tensor &A, const at::Tensor 
 #endif
 }
 
+// ------------------------------------------------------------------------------------ packed RN narrowing
+// core_sm100 narrows accumulator pairs with one cvt.rn.bf16x2.f32 where the recipe states two rn()
+// (__float2bfloat16_rn): thread t takes the words [t * per, (t + 1) * per) as the high operand and their
+// complements as the low one, so every fp32 bit pattern meets both halves; out[t] counts the halves that
+// differ from the scalar narrowing (no atomics: the host sums the counts).
+__global__ void packed_rn_kernel(int *out, int per) {
+  const uint64_t t = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
+  int bad = 0;
+  for (int k = 0; k < per; ++k) {
+    const uint32_t ux = uint32_t(t * per + k), uy = ~ux;
+    const float x = __uint_as_float(ux), y = __uint_as_float(uy);
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(x), "f"(y));   // high half rn(x), low half rn(y)
+    bad += (r >> 16) != uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(x)));
+    bad += (r & 0xffffu) != uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(y)));
+  }
+  out[t] = bad;
+}
+
+int64_t packed_rn(int64_t device) {
+  const c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+  constexpr int THREADS = 256, PER = 4096;
+  constexpr int64_t WORKERS = (int64_t(1) << 32) / PER;
+  at::Tensor out = at::empty({WORKERS}, at::TensorOptions().device(at::kCUDA, device).dtype(at::kInt));
+  packed_rn_kernel<<<unsigned(WORKERS / THREADS), THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(out.data_ptr<int>(), PER);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out.sum().item<int64_t>();
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mma_chain", &mma_chain);
   m.def("tc_chain", &tc_run);
   m.def("has_tcgen05", &has_tcgen05);
+  m.def("packed_rn", &packed_rn);
 }

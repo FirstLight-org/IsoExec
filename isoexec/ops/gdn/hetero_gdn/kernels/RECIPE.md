@@ -7,13 +7,14 @@ Two programs, bound by `gdn_sm90_100` / `conv_sm90_100` on Hopper (sm_90a) and b
 |---|---|---|---|---|
 | `hetero_gdn_cpr_v1` | `gdn.core` (owns `gdn.l2norm`, `gdn.gating`) | `core/` (portable execution: `mma.sync` only) | sm_90a, sm_100a | `ops/gdn/gdn_cpr_sm100/csrc` |
 | | | `core_sm90/` (chunk-form execution: the chunk chains on `wgmma` for sm_90a, on `tcgen05` for sm_100a (`-DGDN_CHAINS_TCGEN05=1`, `core_sm90/tc.cuh`); `mma.sync` decode, Gram rows and solve) | sm_90a, sm_100a | `ops/gdn/gdn_cpr_sm90/csrc` at branch `sm90-policy-gdn`; the tcgen05 alternatives and `tc.cuh` are written here |
+| | | `core_sm100/` (Blackwell only: pass 1 `wy.cu` and the sequential sweep `pass2.cu`, built in place of `core_sm90/wy.cu` and `sweep.cu`; their chains on `mma.sync`) | sm_100a | written here |
 | `hetero_conv_v1` | `conv.short` | `conv/` | sm_90a, sm_100a | `ops/gdn/conv_sm90/csrc` at branch `sm90-policy-gdn` |
 
 The program is ONE per operator. `hetero_gdn_cpr_v1` has three executions (§1, "Executions"): the Hopper side
 runs `core_sm90/` with the chunk chains on `wgmma`, the Blackwell side runs the SAME sources with the chunk
-chains on `tcgen05`, and `core/` (portable, `mma.sync` only) is the witness both sides compare against and
-never the deployed path. `../SOURCES.json` records the commit and hash of every origin file and the edits
-made to it (`../_derive.py`).
+chains on `tcgen05` except pass 1 and the sequential sweep, which it runs from `core_sm100/` on `mma.sync`, and
+`core/` (portable, `mma.sync` only) is the witness both sides compare against and never the deployed path.
+`../SOURCES.json` records the commit and hash of every origin file and the edits made to it (`../_derive.py`).
 
 `reference/prims.cu` holds the primitives of the literal reference (`../reference.py`), which is the executable
 form of §1 and §2 and shares no code with the fast kernels. The recipe modules (`ops/gdn/hetero_recipe.py`,
@@ -90,9 +91,9 @@ without them and each loaded module reports them back (`schedule()`).
 
 ### Executions
 
-| | Hopper side: `core_sm90/`, sm_90a | Blackwell side: `core_sm90/` with `-DGDN_CHAINS_TCGEN05=1`, sm_100a | witness: portable `core/`, both arches |
+| | Hopper side: `core_sm90/`, sm_90a | Blackwell side: `core_sm90/` with `-DGDN_CHAINS_TCGEN05=1` and `core_sm100/`, sm_100a | witness: portable `core/`, both arches |
 |---|---|---|---|
-| chunk chains (prefill, chunked and stateful prefill, trainer forward) | `wgmma.mma_async.m64nNk16.f32.bf16.bf16` (N = 16, 32, 64, 128): one instruction is one K16 step for a 64 x N accumulator held in registers | `tcgen05.mma.cta_group::1.kind::f16`, M = 64, the same N: one instruction is the same K16 step for the same 64 x N accumulator held in tensor memory | `mma.sync.m16n8k16`, one K16 step per instruction |
+| chunk chains (prefill, chunked and stateful prefill, trainer forward) | `wgmma.mma_async.m64nNk16.f32.bf16.bf16` (N = 16, 32, 64, 128): one instruction is one K16 step for a 64 x N accumulator held in registers | `tcgen05.mma.cta_group::1.kind::f16`, M = 64, the same N: one instruction is the same K16 step for the same 64 x N accumulator held in tensor memory (`core_sm90/` sites); `mma.sync.m16n8k16` K16 steps on register accumulators (`core_sm100/`: the `w` and `u` chains of pass 1, which the two-pass and prepared plans share, and the delta and boundary chains of the two-pass sweep) | `mma.sync.m16n8k16`, one K16 step per instruction |
 | Gram rows, solve | `mma.sync.m16n8k16`, `fma_rn` trees | the same source lines | the same recipe |
 | decode | `mma.sync.m16n8k16`; K-step skip (steps `0 .. j div 16`), coefficients past the row stored as literal `+0` | the same source lines | the same form |
 | engine state record | format 3: `S` as its bf16 rounding, low 16 bits and a tie bit (exact), open-chunk rows as wide tiles | the same bytes (`state.cuh` is one file) | fp32 `S` and its bf16 image |
@@ -101,6 +102,19 @@ All three state the same recipe header (`recipe.cuh`: every scalar operation, FO
 of `rn`). The Blackwell execution is the Hopper execution's source: the tcgen05 form of each chain is an
 `#if GDN_CHAINS_TCGEN05` alternative beside the wgmma statements it stands for (`../_derive.py::TC_EDITS`), with the
 same operand tiles, the same descriptors' meaning, the same step order and the same fragment layout on return.
+
+**`core_sm100/` (Blackwell only).** Pass 1 (`wy.cu`, shared by the two-pass and prepared plans) and the
+two-pass plan's sequential sweep (`pass2.cu`) are rewritten for sm_100a and replace `core_sm90/wy.cu` and
+`sweep.cu` in the Blackwell build (`../_extension.py::TC_SOURCES`; the sm_90a build never reads them). They run
+the chains, trees and rounding points `recipe.cuh` states, on the same operands; only the execution differs.
+Their chains are the recipe's own `mma.sync.m16n8k16` K16 steps on register accumulators, so they need no
+tensor-memory fact. A pair of `rn` is one packed `cvt.rn.bf16x2.f32`, which equals two scalar `rn` on every
+fp32 input (`../tc_facts`: `cvt.bf16x2_is_two_rn`, all 2^32 words on a B200). The sweep splits a head's 16-row
+slabs over warps and CTAs (`ms_sweep<WPS, NS>`, chosen per call by an estimate of its length). FOLD32 keeps four
+of its 32 leaves in a lane, whose first two levels are the lane's own adds of the same pairs. The solve evaluates
+the earlier-block entries per column (a column of X depends on that column only) and skips their leading `+0`
+block sums only when every L entry it reads is finite; otherwise it evaluates them, keeping a NaN where the
+stated sum has one.
 
 **How each chunk chain starts.** The recipe's chains start from a register seed. `wgmma` realises a `+0` seed
 as a first step with scale-d = 0 (the origin's form; equal to the seeded `mma.sync` chain on H100 by the
@@ -208,4 +222,4 @@ literal reference on that device; the fast kernels against the Hopper hashes; th
 
 Any edit under `kernels/` changes the tree digest and both recipe digests, and is a recipe change on both
 devices: the oracle must be rewritten on Hopper and reproduced on Blackwell. `core/`, `core_sm90/` and `conv/`
-are derived (`../_derive.py`); edit the derivation, not the files.
+are derived (`../_derive.py`); edit the derivation, not the files. `core_sm100/` is written here (no origin).

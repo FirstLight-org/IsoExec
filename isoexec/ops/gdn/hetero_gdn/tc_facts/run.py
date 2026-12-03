@@ -421,6 +421,15 @@ def report_fresh(f, engine, mma, cases):
 TC_ONLY = ("tmem.roundtrip", "tmem.fragment_is_the_mma_layout", "step.equals_mma_sync", "fresh_vs_seeded_plus_zero (--report)")
 
 
+def fact_packed_rn(f, ext):
+    """core_sm100's packed narrowing: cvt.rn.bf16x2.f32 is two scalar RN narrowings (rn, __float2bfloat16_rn)
+    on every fp32 bit pattern, in both halves (2^33 comparisons). Not a chain fact; any sm_80+ device."""
+    bad = ext.packed_rn(torch.cuda.current_device())
+    ok = bad == 0
+    f._say("PASS" if ok else "FAIL", "cvt.bf16x2_is_two_rn", "cvt", f"words=2^32 halves=2^33 differing={bad}")
+    f.rows.append({"fact": "cvt.bf16x2_is_two_rn", "engine": "cvt", "ok": ok, "elements": 2 ** 33, "differing": bad})
+
+
 def run(report: bool = False, cases: int = 16, out=sys.stdout) -> dict:
     arch = device_arch()
     ext = extension(arch)
@@ -447,6 +456,7 @@ def run(report: bool = False, cases: int = 16, out=sys.stdout) -> dict:
             report_underflow(f, engine, cases)
             if engine.tc:
                 report_fresh(f, engine, mma, cases)
+    fact_packed_rn(f, ext)
     if not ext.has_tcgen05():
         for name in TC_ONLY:
             f.note("SKIP", name, "tcgen05", f"needs an sm_100a device; this is {arch}")

@@ -1,6 +1,7 @@
 """Derive the heterogeneous class's GDN sources from the in-tree arch families at recorded commits.
 
     python -m isoexec.ops.gdn.hetero_gdn._derive write    # (re)create kernels/{core,core_sm90,conv} and SOURCES.json
+                                                          # (kernels/core_sm100 is authored: listed, not derived)
     python -m isoexec.ops.gdn.hetero_gdn._derive check    # exit 1 if the tree is not what this module derives
 
     kernels/core       <-  ops/gdn/gdn_cpr_sm100/csrc @ PORTABLE_COMMIT   mma.sync only: compiles for sm_90a and sm_100a
@@ -420,6 +421,9 @@ TC_EDITS = [
 ]
 #: files of kernels/core_sm90 written here, not derived (the tcgen05 primitives)
 HOPPER_AUTHORED = ("tc.cuh",)
+#: kernels/core_sm100, written here: Blackwell-only executions of core_sm90's programs, built for sm_100a in place
+#: of the core_sm90 file they name (_extension.TC_SOURCES); the Hopper build never reads them
+BLACKWELL_AUTHORED = {"wy.cu": "core_sm90/wy.cu", "pass2.cu": "core_sm90/sweep.cu"}
 
 
 EDITS = [
@@ -558,6 +562,9 @@ def write() -> int:
     for name in HOPPER_AUTHORED:
         files.append({"file": f"core_sm90/{name}", "sha256": sha((K / "core_sm90" / name).read_bytes()), "origin": None,
                       "origin_commit": None, "origin_sha256": None})
+    for name in sorted(BLACKWELL_AUTHORED):
+        files.append({"file": f"core_sm100/{name}", "sha256": sha((K / "core_sm100" / name).read_bytes()), "origin": None,
+                      "origin_commit": None, "origin_sha256": None})
     if (K / "RECIPE.md").is_file():      # the stated programs: part of the tree, so part of both digests
         files.append({"file": "RECIPE.md", "sha256": sha((K / "RECIPE.md").read_bytes()), "origin": None,
                       "origin_commit": None, "origin_sha256": None})
@@ -573,6 +580,9 @@ def write() -> int:
             "edits listed in isoexec_edits (ops/gdn/hetero_gdn/_derive.py) from the file at origin_commit; "
             "origin_sha256 is that file. ops/gdn/tests/test_hetero_gdn_vendor_cpu.py re-derives every file where "
             "the commit is available.",
+            "core_sm100/ is authored for the class (no origin): Blackwell-only executions of core_sm90's programs "
+            "(pass 1 and the sequential sweep), compiled for sm_100a in place of core_sm90/wy.cu and sweep.cu; the "
+            "sm_90a build does not read them.",
             "reference/ is this class's own literal reference and RECIPE.md the stated programs (no origin).",
             "A change to any file here is a recipe change on BOTH devices: the recipe digests cover this tree.",
         ],

@@ -22,6 +22,9 @@ from isoexec.ops.gdn.hetero_gdn import TREE
 CORE_SOURCES = ("core/bindings.cu", "core/core.cu", "core/prepared.cu", "core/decode.cu", "core/rows.cu")
 HOPPER_SOURCES = tuple(f"core_sm90/{n}" for n in ("bindings.cpp", "prefill.cu", "wy.cu", "sweep.cu", "fused.cu",
                                                    "decode.cu", "backward.cu", "rows.cu"))
+#: the Blackwell build: core_sm90's sources with the Blackwell-only executions of kernels/core_sm100 in their place
+_TC_OWN = {"core_sm90/wy.cu": "core_sm100/wy.cu", "core_sm90/sweep.cu": "core_sm100/pass2.cu"}
+TC_SOURCES = tuple(_TC_OWN.get(s, s) for s in HOPPER_SOURCES)
 CONV_SOURCES = ("conv/bindings.cpp", "conv/conv_fwd.cu", "conv/conv_bwd.cu")
 REFERENCE_SOURCES = ("reference/prims.cu",)
 DIAGNOSTIC_FLAGS = ("-Xptxas=-v,-warn-spills",)
@@ -105,10 +108,11 @@ TCGEN05_FLAG = "-DGDN_CHAINS_TCGEN05=1"
 @lru_cache(None)
 def core_tc():
     """The loaded Blackwell-side module: ``kernels/core_sm90`` compiled for sm_100a with the chunk chains on
-    tcgen05 (``tc.cuh``) -- the same sources, record layout, decode and Gram rows as ``core_hopper``; refuses a
-    module compiled with another schedule."""
+    tcgen05 (``tc.cuh``), pass 1 and the sequential sweep from ``kernels/core_sm100`` (``TC_SOURCES``) -- the same
+    programs, record layout, decode and Gram rows as ``core_hopper``; refuses a module compiled with another
+    schedule."""
     require_toolkit()
-    mod = hb.build("gdn_core_tc", "sm100", TREE, HOPPER_SOURCES, include_dirs=("core_sm90", *_cccl()),
+    mod = hb.build("gdn_core_tc", "sm100", TREE, TC_SOURCES, include_dirs=("core_sm100", "core_sm90", *_cccl()),
                    extra_cuda_flags=(*recipe.cuda_defines(), TCGEN05_FLAG, *DIAGNOSTIC_FLAGS), cutlass=True)
     got = dict(mod.schedule())
     if got != recipe.module_schedule():
