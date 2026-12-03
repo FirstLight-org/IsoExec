@@ -232,6 +232,8 @@ void launch_pdl(Kern kern, dim3 grid, dim3 block, size_t smem, cudaStream_t stre
 //:   (a sequence above T0 has a leaf latency, ~1.5 us a tile with a second CTA on its SM, above alpha times the
 //:   call's throughput time, ~0.75 SM-us a tile);  T = the smallest T' >= T0 with at most cap / Hkv sequences
 //:   above it (the split clusters fit the SMs at once);  long(s) = tiles(s) > T;  off when none is long.
+//: alpha = 1.2: a long item the leaf grid starts late ends after the rest even below twice the throughput time
+//: (e2e lengths, 1024 leaf items: alpha 2.0 left a 3200-key sequence in the leaf at 1.23x the call's native time).
 //: Ownership only: an item's bits are the leaf's on either grid.
 constexpr int kHybMinTiles = 16;
 constexpr int kHybOff = 0x7fffffff;
@@ -1381,7 +1383,7 @@ int g_split = 0;
 int g_hybrid = 1;
 //: Plan constants: alpha x10 and the most split clusters (cap / Hkv long sequences; 32 clusters of 4 CTAs fit the
 //: SMs at once, so the split grid releases the leaf grid as soon as it starts).
-int g_hyb_alpha10 = 20, g_hyb_cap = 32;
+int g_hyb_alpha10 = 12, g_hyb_cap = 32;
 
 int cc_major(int device) {
   static int major[64] = {0};
@@ -1694,7 +1696,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "ownership switch for the relations: 0 auto, 1 = warpgroup leaf, 2 = row-owner leaf (any rows)");
 #if DECODE_BLACKWELL
   m.def("set_hybrid", &hetero_attn_decode::set_hybrid, "hybrid launch on/off, plan alpha x10, cluster cap (ownership only)",
-        pybind11::arg("on"), pybind11::arg("alpha10") = 20, pybind11::arg("cap") = 32);
+        pybind11::arg("on"), pybind11::arg("alpha10") = 12, pybind11::arg("cap") = 32);
   m.def("set_split", &hetero_attn_decode::set_split,
         "ownership switch for the relations (head dim 256, sm_100a): -1 never, 0 auto, 2 / 4 / 8 / 16 = a cluster of that\n"
         "many CTAs per work item (split leaf) on every call");

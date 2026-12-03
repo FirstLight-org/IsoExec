@@ -752,7 +752,7 @@ def skewed_lens(B: int, seed: int) -> list[int]:
     return lens
 
 
-def hybrid_long(k_lens, Hkv: int, sms: int, *, alpha10: int = 20, cap: int = 32, min_tiles: int = 16) -> int:
+def hybrid_long(k_lens, Hkv: int, sms: int, *, alpha10: int = 12, cap: int = 32, min_tiles: int = 16) -> int:
     """How many sequences the sm_100a hybrid plan (decode/ext.cu hybrid_threshold, default constants) gives the
     split clusters, for a one-query-per-row decode step at head dim 256 (key tile 64) under one segment; for the
     record only (the plan is ownership)."""
