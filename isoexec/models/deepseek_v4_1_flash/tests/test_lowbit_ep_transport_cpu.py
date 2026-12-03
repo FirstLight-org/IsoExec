@@ -24,7 +24,7 @@ def _row(group, rank, world=2, cuda=True):
     p = NS(l1=[NS(is_cuda=cuda, device="cuda" if cuda else "cpu")])
     return NS(index=3, cfg=cfg, lowbit=True, placement=NS(side="engine"), lowbit_experts=lambda: p,
               ep=NS(size=world, rank=rank, group=group, expert_map=ExpertMap.contiguous(E, world), mega=None,
-                    partitioned=False, mega_replicated=None))
+                    partitioned=False, replicated_rows=world > 1, mega_replicated=None))
 
 
 def _prepare(row):
@@ -104,6 +104,58 @@ def test_workspace_refusal_keeps_the_fixed_order_exchange(monkeypatch):
     assert providers.TRANSPORT_RECEIPTS["ep_exchange"][repr(group)] == "fixed_order:NodeLocalityError"
     monkeypatch.undo()                                       # host-resident operands: nothing to compile
     assert providers.prepare_lowbit_fixed_order(_row(object(), 0, cuda=False)) is None
+
+
+def _train_seam_body(rank, world, out, init_method):
+    """The trainer's MoE seam on two ranks whose calls hold different row counts across ``REPLICATED_ROWS``."""
+    import torch.distributed as dist
+
+    from isoexec.models.deepseek_v4_1_flash import providers as pv
+    from isoexec.ops.collectives import parallel_autograd
+    from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
+    group = dist.group.WORLD
+
+    def transport(x, router_w, bias, gu, dn, packed, ws, **kw):
+        if ws == "ws":                                  # the dispatch transport agrees its width, as the real one
+            LT._agreed_width(x.shape[0], group, x.device)
+        return x
+
+    LT.ep_moe_train_lowbit = transport
+    parallel_autograd.scatter_home_rows = lambda rows, spans, g: rows[slice(*spans[rank])]
+    parallel_autograd.gather_home_rows = lambda y, spans, g: y
+
+    def block(partitioned, replicated):
+        cfg = NS(num_experts_per_tok=6, routed_scaling_factor=1.5, swiglu_limit=10.0)
+        return NS(cfg=cfg, ffn=NS(gate=NS(weight=None, bias=None)), lowbit_masters=lambda: (None, None),
+                  lowbit_codes=lambda: (), lowbit_experts=lambda: "packed", expert_path=None,
+                  ep=NS(size=world, rank=rank, group=group, home=None, partitioned=partitioned, expert_map="emap",
+                        comm=lambda: "comm", mega="ws", mega_replicated="rws" if replicated else None))
+
+    res = {}
+    for name, partitioned, replicated, rows in (("partitioned", True, False, (100, 200)),
+                                                ("replicated_small", False, True, (100, 100)),
+                                                ("replicated_large", False, True, (200, 200)),
+                                                ("replicated_split", False, True, (100, 200))):
+        b = block(partitioned, replicated)
+        try:
+            pv._lowbit_train_moe(b, torch.zeros(rows[rank], 8))
+            res[name] = b.expert_path
+        except RuntimeError as exc:
+            res[name] = str(exc).split(":")[0]
+    dist.destroy_process_group()
+    out[rank] = res
+
+
+def test_trainer_seam_takes_one_transport_on_every_rank_whatever_the_row_counts():
+    """100 rows on one rank and 200 on the other: partitioned ranks both dispatch; where every rank holds every row
+    (the replicated-input workspace exists) the count is agreed, and counts that differ are refused on both ranks
+    instead of one rank taking the replicated-input workspace and its peer the dispatch one."""
+    from isoexec.ops.collectives.tests._gloo_harness import run_world
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+        res = run_world(_train_seam_body, world=2, rendezvous=os.path.join(d, "rdv"))
+    assert res[0] == res[1] == {"partitioned": "mega_lowbit", "replicated_small": "mega_lowbit_replicated",
+                                "replicated_large": "mega_lowbit", "replicated_split": "ISOEXEC_EP_TRANSPORT_SPLIT"}
 
 
 # ------------------------------------------------------------------------------------------- the MoE seam

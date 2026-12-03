@@ -541,6 +541,22 @@ def _lowbit_fixed_order_moe(block, rows):
 _lowbit_ep_moe.graph_capturable = True
 
 
+def _replicated_row_count(n: int, group, device) -> int:
+    """The row count of a trainer call whose rows every EP rank holds whole (``ep.replicated_rows``, TP = EP), agreed
+    over the EP group where the transport is chosen. The choice reads it (replicated-input workspace at most
+    ``REPLICATED_ROWS`` rows, else the dispatch one), so a rank-local count would put one rank on each workspace and
+    leave both waiting on the other. Counts that differ mean the placement's premise does not hold: refused by name
+    on every rank alike. One all-reduce of (n, -n)."""
+    import torch.distributed as dist
+    t = torch.tensor([n, -n], dtype=torch.int64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
+    hi, lo = int(t[0]), -int(t[1])
+    if hi != lo:
+        raise RuntimeError(f"ISOEXEC_EP_TRANSPORT_SPLIT: the EP ranks hold {lo} to {hi} rows of a call whose rows "
+                           f"every rank holds whole (replicated rows, TP = EP); the transport choice would split")
+    return n
+
+
 def _lowbit_train_moe(block, rows):
     """Trainer: the low-bit MegaMoE with the straight-through backward (``moe/deepseek_v41_sm100/lowbit_training``:
     the forward is the engine's program, the backward differentiates at the decoded codes, ``V41Layer.lowbit_codes``,
@@ -548,7 +564,9 @@ def _lowbit_train_moe(block, rows):
     (``V41Layer.prepare_trainer_execution``) and with the engine's rule: EP = 1 the single-rank workspace; EP > 1 a call
     of at most ``REPLICATED_ROWS`` rows that every EP rank holds whole on the replicated-input workspace, else this
     rank's canonical home slice (the TP homes, or its own rows when partitioned) on the group's dispatch workspace or,
-    where the admission refused one (several hosts), the fixed-order exchange. Every transport gives the same bits."""
+    where the admission refused one (several hosts), the fixed-order exchange. Every transport gives the same bits.
+    The choice is group-agreed: the workspaces are fixed at preparation, the replicated-input one exists only where
+    every rank holds every row, and its row count is checked across the group (``_replicated_row_count``)."""
     from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
     from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
     ep, gate = block.ep, block.ffn.gate
@@ -566,7 +584,8 @@ def _lowbit_train_moe(block, rows):
     homes = ep.home
     home_size, home_group = (ep.size, ep.group) if homes is None else (homes.size, homes.group)
     spans = home_rows(rows.shape[0], home_size)
-    if ep.mega_replicated is not None and 1 <= rows.shape[0] <= ml.REPLICATED_ROWS:
+    if (ep.mega_replicated is not None
+            and 1 <= _replicated_row_count(rows.shape[0], ep.group, rows.device) <= ml.REPLICATED_ROWS):
         block.expert_path = "mega_lowbit_replicated"
         return LT.ep_moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ep.mega_replicated,
                                       homes=(spans, dist.get_rank(home_group), home_group), **kw)
