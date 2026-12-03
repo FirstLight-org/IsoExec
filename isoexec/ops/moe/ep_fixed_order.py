@@ -5,9 +5,8 @@ global expert id, the shared expert id ``E`` included -- owned by one rank, or `
 every rank on its own tokens). One rank's forward:
 
 1. route at home (the recipe's router: ids ``[T, k+1]`` in ascending global expert id, shared last);
-2. ship every route's bf16 token row, its owner-local expert id and its route weight to the owner
-   in ONE ``all_to_all_single`` (each route's bytes packed into one wire row; integer splits
-   exchanged first);
+2. ship every route's bf16 token row to the owner (``all_to_all_single``), and its owner-local
+   expert id and route weight packed into one more (integer splits exchanged first);
 3. the owner runs the recipe's single-rank expert program on what it received as a k = 1 batch over
    its local experts, rows of an expert in receive order = (source rank, source token) = the global
    token order of the concatenated batch, and returns fp32 (or exact bf16) roots;
@@ -381,7 +380,7 @@ def dispatch(rt: _Routes, comm, *payloads):
 
 def _wire(parts) -> torch.Tensor:
     """One wire buffer of per-route parts (each ``[n, ...]``): ``[n, B]`` uint8, row i = part 0's row i bytes, then
-    part 1's, ... -- so several payloads travel in one all-to-all. A single part is sent as it is."""
+    part 1's, ... -- so several small payloads travel in one all-to-all. A single part is sent as it is."""
     if len(parts) == 1:
         return parts[0]
     return torch.cat([p.reshape(p.size(0), math.prod(p.shape[1:])).contiguous().view(torch.uint8) for p in parts], 1)
@@ -402,12 +401,17 @@ def _unwire(buf: torch.Tensor, like) -> list[torch.Tensor]:
 
 
 def dispatch_all(rt: _Routes, comm, x: torch.Tensor, *payloads):
-    """``dispatch_rows(x)`` and ``dispatch(*payloads)`` in ONE all-to-all: each route's token row and its payloads
-    packed into one wire row (``_wire``), gathered and packed BEFORE the route plan's host count sync so that work
-    overlaps the count exchange; returns the parts unpacked, the same bytes as the separate calls."""
+    """``dispatch_rows(x)`` and ``dispatch(*payloads)``: the token rows in one all-to-all and every per-route payload
+    (ids, weights) packed into ONE more (``_wire``; the rows travel alone, since packing them with a few bytes would
+    copy every row at both ends), each send buffer gathered BEFORE the route plan's host count sync so that work
+    overlaps the count exchange; the same bytes as the separate calls."""
     tok = torch.div(rt.order, rt.S, rounding_mode="floor")
-    parts = [x.index_select(0, tok)] + [p.index_select(0, rt.order) for p in payloads]
-    return _unwire(comm.a2a(_mask_send(rt, _wire(parts)), rt.send, rt.recv), parts)
+    rows = _mask_send(rt, x.index_select(0, tok))
+    if not payloads:
+        return [comm.a2a(rows, rt.send, rt.recv)]
+    parts = [p.index_select(0, rt.order) for p in payloads]
+    meta = _mask_send(rt, _wire(parts))
+    return [comm.a2a(rows, rt.send, rt.recv), *_unwire(comm.a2a(meta, rt.send, rt.recv), parts)]
 
 
 def dispatch_rows(rt: _Routes, comm, x: torch.Tensor) -> torch.Tensor:
@@ -424,12 +428,6 @@ def send_ordered(rt: _Routes, comm, t: torch.Tensor) -> torch.Tensor:
 def ret(rt: _Routes, comm, local: torch.Tensor) -> torch.Tensor:
     """Return owner rows (receive order) home, left in send-buffer order (read via ``home_rows``)."""
     return comm.a2a(local, rt.recv, rt.send)
-
-
-def ret_all(rt: _Routes, comm, *locals_):
-    """``ret`` of several per-route parts (receive order) in ONE all-to-all (``_wire``); the parts come back
-    unpacked in send-buffer order, the same bytes as separate ``ret`` calls."""
-    return _unwire(comm.a2a(_wire(locals_), rt.recv, rt.send), locals_)
 
 
 def collect(rt: _Routes, comm, local: torch.Tensor) -> torch.Tensor:
@@ -461,8 +459,8 @@ def to_grouped(recv_rows: torch.Tensor, plan) -> torch.Tensor:
 
 
 __all__ = ["SUM_HERE", "Deferral", "DistComm", "ExpertMap", "SimComm", "SimWorld", "collect", "deferral", "dispatch",
-           "dispatch_all", "dispatch_rows", "owner_plan", "reduce_replicated_grads", "ret", "ret_all", "run_sim",
-           "send_ordered", "to_grouped", "to_receive_order"]
+           "dispatch_all", "dispatch_rows", "owner_plan", "reduce_replicated_grads", "ret", "run_sim", "send_ordered",
+           "to_grouped", "to_receive_order"]
 
 
 def static_route_budget(tokens, slots, world, hidden, storage):

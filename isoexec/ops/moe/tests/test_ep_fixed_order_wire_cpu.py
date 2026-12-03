@@ -27,7 +27,7 @@ def test_wire_round_trip_keeps_every_payload_byte(n):
     assert epf._wire(one) is parts[0] and epf._unwire(parts[0], one)[0] is parts[0]
 
 
-def test_dispatch_all_and_ret_all_equal_separate_exchanges():
+def test_dispatch_all_equals_separate_exchanges():
     W, T, S, H = 3, 5, 3, 4
 
     def body(comm):
@@ -38,13 +38,10 @@ def test_dispatch_all_and_ret_all_equal_separate_exchanges():
         rt = epf._plan_routes(ids, owner_tab, comm)
         assert rt.send == torch.bincount(owner_tab[ids.reshape(-1)], minlength=W).tolist()
         x, lid, w = torch.randn(T, H, generator=g).bfloat16(), ids.reshape(-1).int(), torch.rand(T * S, generator=g)
-        rows, lids, ws = epf.dispatch_all(rt, comm, x, lid, w)
-        alone = [epf.dispatch_rows(rt, comm, x), *epf.dispatch(rt, comm, lid, w)]
-        back = epf.ret_all(rt, comm, rows, ws)
-        return [rows, lids, ws], alone, back, [epf.ret(rt, comm, rows), epf.ret(rt, comm, ws)]
+        return epf.dispatch_all(rt, comm, x, lid, w), [epf.dispatch_rows(rt, comm, x), *epf.dispatch(rt, comm, lid, w)]
 
-    for packed, alone, back, back_alone in _run_cpu(W, body):
-        for a, b in zip(packed + back, alone + back_alone):
+    for packed, alone in _run_cpu(W, body):
+        for a, b in zip(packed, alone):
             assert a.dtype == b.dtype and torch.equal(_bytes(a), _bytes(b))
 
 
