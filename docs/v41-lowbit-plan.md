@@ -515,8 +515,21 @@ L0b native profile (GPU) ─────┤                          │        
   host plumbing), which `5081f85` does not have, so `wo_a` writes `wo_b`'s MXFP8 input directly (row 23). Reuse:
   `_grouped_out`'s call site and the grouped weight cache, with the column permutation of row 22i.
 - **Gates:** 288 B records byte-equal to vLLM's writer; leaf outputs (codes, scale bytes, lse) == the CPU oracle built
-  from contract rows 22a-22i; equal to native mega attention at decode on recorded inputs; prefill == decode bitwise
-  for the same token (native fails this); invariance across batch and TP head counts; time vs native mega attention.
+  from contract rows 22a-22i; equal to native mega attention at decode on recorded inputs; invariance across batch and
+  TP head counts; time vs native mega attention. Prefill against decode is three engine checks on the six-layer slice
+  (`/raid/user_data/akj2/v41-lowbit-bench/int/cu130/slice_pd.py`): (a) under the `full_decoder` CED program, a
+  whole-sequence prefill of a prompt and its first k generated tokens samples decode step k's token with the same
+  log-prob bits; (b) under the release program (`bounded_replay`), the decode rows are bitwise the same at prefill chunk
+  budgets 64, 256 and 2048; (c) the trainer's logprobs equal the engine's on every response token, including prompts
+  longer than the 128-token replay window. On the slice at `23a0b205` with CUDA 13.2, (a) passes 24/24, (b) gives
+  bit-identical decode rows for all 8 prompts (9 to 700 tokens) at budgets 64 and 2048 against 256, and (c) matches
+  3072/3072 tokens with prompts of 170 to 226 tokens. Check (a) is not defined under `bounded_replay`. There the decoder
+  runs from `s = max(0, prompt_len - 128)`, so its bits are a function of the token prefix and `s`, and prefilling a
+  prompt and k generated tokens as a new request moves `s` and changes every check whose sequence passes 128 tokens.
+  `slice_pd.py` therefore runs (a) under `full_decoder` and refuses the release program.
+- **Multi-turn.** `s` comes from each turn's prompt length, so multi-turn RL, where a later turn's prompt holds earlier
+  generated tokens, has to pass the trainer `s` per turn. Single-turn GSM8K does not depend on it, but a multi-turn
+  recipe must.
 - **7.4:** covered as is: rule 1, one continued chain per (query token, head) over the selected keys in one fixed
   order, `G = 1`; not FlashMLA's split-KV, nothing pinned. `wo_a`: rule 3, K = 4096 per group unsharded, `G = 1`.
   Design-gaps G3 asks the design text to name the key order and the lazy policy as part of the reducer.
