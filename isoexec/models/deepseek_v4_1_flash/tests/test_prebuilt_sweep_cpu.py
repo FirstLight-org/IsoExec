@@ -54,7 +54,14 @@ def test_trainer_side_runs_unpacked_projections_in_grad_mode():
     assert [dict(r) for r in rows_of(need, "v41_fp8_codes")] == [
         {"n": 5120, "k": 8192, "segments": 8, "out_dtype": "bfloat16"}]
     assert not any(json.loads(k).get("inference", False) for k in need)
-    assert max(need.values()) == 1536
+    # the MoE straight-through backward's FC1 recompute quantizes its routes: both warp layouts, whatever the bound
+    quant = rows_of(need, "v41_fp8_quant")
+    assert [(dict(r), m) for r, m in quant.items()] == [({"k": 5120, "rule": "fi"}, 2048)]
+    assert ps.grid({"kind": "v41_fp8_quant"}, 2048) == [16, 2048]
+    assert max(m for k, m in need.items() if json.loads(k)["kind"] != "v41_fp8_quant") == 1536
+    small = ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=1, ep=4, rows=768)
+    assert rows_of(small, "v41_fp8_quant") == quant
+    assert not rows_of(ps.signatures(cfg, C.LOWBIT_RECIPE, side="engine", tp=4, ep=4, rows=4096), "v41_fp8_quant")
 
 
 def test_bf16_recipe_derives_nothing_here():
