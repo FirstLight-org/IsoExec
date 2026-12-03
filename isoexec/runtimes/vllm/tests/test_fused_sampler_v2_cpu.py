@@ -245,3 +245,84 @@ def test_disabled_by_flag_installs_nothing(monkeypatch):
     monkeypatch.setenv("ISOEXEC_FUSED_SAMPLER", "0")
     assert patches.patch_vllm_v2_fused_sampler() is False
     assert Sampler.__call__ is before_call and Sampler.add_request is before_add
+
+
+def _jit_config(enabled=True, fp64=False):
+    return SimpleNamespace(kernel_config=SimpleNamespace(enable_jit_warmup=enabled),
+                           model_config=SimpleNamespace(use_fp64_gumbel=fp64))
+
+
+def test_sampler_warmups_register_the_kernels_only_handed_back_steps_reach():
+    """Inside the runner's warmup registry, the head registers V2's Gumbel-max draw at its vocabulary and both row
+    strides V2 samples (padded head output, contiguous FP32 copy) and the top-k/top-p Triton kernels (as vLLM itself
+    registers them on ROCm), so ``kernel_warmup`` compiles them before the warm-up; with the warmup off, or outside
+    a registry, nothing."""
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.sample.ops.topk_topp_sampler import register_top_k_top_p_warmups
+
+    config = _jit_config()
+    native = JitWarmupRegistry(config)
+    with native.activate():
+        register_top_k_top_p_warmups()
+    registry = JitWarmupRegistry(config)
+    with registry.activate():
+        patches.register_v2_sampler_warmups(config, SimpleNamespace(vocab=129280, padded_vocab=129408))
+    gumbel = patches._v2_gumbel_warmup()
+    assert gumbel is patches._v2_gumbel_warmup()
+    assert set(registry._registrations) == {gumbel, *native._registrations}
+    assert registry._registrations[gumbel] == [
+        ((), {"vocab_size": 129280, "logits_strides": (129408, 129280), "use_fp64": False})]
+
+    plain = JitWarmupRegistry(config)
+    head = SimpleNamespace(vocab=64, padded_vocab=64)
+    patches.register_v2_sampler_warmups(config, head)
+    with plain.activate():
+        patches.register_v2_sampler_warmups(_jit_config(enabled=False), head)
+    assert plain._registrations == {}
+
+
+class _Launches:
+    """Stands in for ``_gumbel_sample_kernel``: records ``kernel[grid](*args, **kwargs)``."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getitem__(self, grid):
+        return lambda *args, **kwargs: self.calls.append((args, kwargs))
+
+
+def _specialization(value):
+    """The part of an argument Triton's JIT key holds: a pointer's dtype and 16-byte alignment, an int's class."""
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import triton_scalar_specialization_rep
+
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return ("int", triton_scalar_specialization_rep(value))
+    return ("ptr", value.dtype, value.data_ptr() % 16 == 0)
+
+
+@pytest.mark.parametrize("fp64", [False, True])
+def test_gumbel_warmup_is_the_launch_v2s_sampler_makes(monkeypatch, fp64):
+    """Each launch ``Sampler._sample_random`` makes on a handed-back step (FP32 rows of the head's padded stride, or
+    V2's contiguous FP32 copy) is one of the warmup's cases, argument for argument as Triton keys it."""
+    from vllm.v1.worker.gpu.sample import gumbel
+
+    vocab, padded = 1000, 1024           # strides in different Triton classes (1000 % 16 != 0)
+    names = gumbel._gumbel_sample_kernel.arg_names
+    launches = _Launches()
+    monkeypatch.setattr(gumbel, "_gumbel_sample_kernel", launches)
+    states = SimpleNamespace(temperature=SimpleNamespace(gpu=torch.ones(SLOTS)),
+                             seeds=SimpleNamespace(gpu=torch.zeros(SLOTS, dtype=torch.int64)))
+    v2 = SimpleNamespace(sampling_states=states, use_fp64_gumbel=fp64, use_flashinfer=False)
+    rows = torch.tensor([1, 0, 2])
+    pos = torch.tensor([5, 9, 3])
+    for logits in (torch.zeros(3, padded)[:, :vocab], torch.zeros(3, vocab)):
+        Sampler._sample_random(v2, logits, rows, rows.numpy(), pos, None, None, False, False)
+
+    cases = [{k: _specialization(v) for k, v in case.items() if k != "grid"}
+             for case in patches._v2_gumbel_warmup_inputs(vocab, (padded, vocab), fp64)]
+    assert len(launches.calls) == 2 and len(cases) == 2
+    for args, kwargs in launches.calls:
+        launch = {name: _specialization(v) for name, v in {**dict(zip(names, args)), **kwargs}.items()}
+        assert set(launch) == set(names) and launch in cases
