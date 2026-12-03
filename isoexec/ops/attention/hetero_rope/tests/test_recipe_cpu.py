@@ -115,7 +115,7 @@ def test_the_table_is_defined_by_correct_rounding_and_pinned():
             assert T.pow_double(M["theta"], 64)[j] == float(exact)
 
 
-def test_the_class_table_path_makes_no_device_call():
+def test_the_class_table_path_makes_no_device_call(monkeypatch):
     """``Side.build_table`` is the CPU builder moved to the device: the family's device table kernel
     (``extension().table``, fp64 libdevice cos / sin -- not the same rounded operations on sm_90a and sm_100a,
     ``rope_sm100_90/tests/test_compile_cpu.py``) is never reached, on either side."""
@@ -128,7 +128,7 @@ def test_the_class_table_path_makes_no_device_call():
             raise AssertionError("the class built its table through the device extension")
 
         s.ext = no_extension                      # any use of the kernel extension fails the test
-        s.ops.extension = no_extension
+        monkeypatch.setattr(s.ops, "extension", no_extension)     # s.ops is the shared family module: restore it
         tab = s.build_table(1e7, 64, 512, "cpu", mrope_section=(11, 11, 10), mrope_interleaved=True)
         assert tab.table.shape == (512, 64) and tab.table.dtype == torch.float32
         assert C.same(tab.table, binding.cpu_table(1e7, 64, 512))
