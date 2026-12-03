@@ -284,7 +284,7 @@ def _ep_round_trip(rank, rendezvous, results):
         for key in [k for k in trainer.layers[0].ffn.experts._modules if int(k) // 2 != rank]:
             del trainer.layers[0].ffn.experts._modules[key]
         assert _binding.mark_declared_experts(trainer) == 6
-        trainer.layers[0].ffn.mark_ep_summed()       # block._place at trainer TP1 x EP > 1 (token-disjoint EP)
+        trainer.layers[0].ffn.mark_ep_summed(dist.group.WORLD)       # block._place at trainer EP > 1
         one = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
         source = _source(trainer, weight_source, SimpleNamespace(tp=one, pp=one, ep=dist.group.WORLD))
         names = [m.name for m in source.metadata]

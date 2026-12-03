@@ -239,15 +239,18 @@ def home_rows(tokens: int, world: int) -> list[tuple[int, int]]:
 
 def _ep_moe(block, rows):
     """EP > 1: each replicated row has one home rank; the fixed-order exchange runs the routed experts and
-    completed BF16 rows travel back without arithmetic. Static routes (graph buckets, no autograd) use the
-    prepared capacity, else host-counted routes."""
+    completed BF16 rows travel back without arithmetic. Rows are replicated over ``ep.home`` (the trainer's TP
+    group, inside an EP group of whole TP groups) or, without it, over the EP group (EP = TP). Static routes (graph
+    buckets, no autograd) use the prepared capacity, else host-counted routes."""
     from isoexec.ops.collectives.parallel_autograd import gather_home_rows, scatter_home_rows
     from isoexec.ops.moe.deepseek_v41_sm100.ep import ep_moe_forward, ep_moe_train
     ep = block.ep
     comm = ep.comm()
     gate, (gate_up, down) = block.ffn.gate, block.packed_experts()
-    spans = home_rows(rows.shape[0], ep.size)
-    home = rows if ep.partitioned else scatter_home_rows(rows, spans, ep.group)
+    homes = getattr(ep, "home", None)
+    home_size, home_group = (ep.size, ep.group) if homes is None else (homes.size, homes.group)
+    spans = home_rows(rows.shape[0], home_size)
+    home = rows if ep.partitioned else scatter_home_rows(rows, spans, home_group)
     kw = dict(_kw(block.cfg), emap=ep.expert_map, comm=comm)
     if not getattr(comm, "static_routes", False) and rows.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("a captured EP step must run the static-capacity routes (host-counted routes sync)")
@@ -260,7 +263,7 @@ def _ep_moe(block, rows):
         if not ep.partitioned:
             # every EP peer derives the same bucket capacity from the agreed padded token count
             # (ceil(T / ep) bounds every canonical home), bounded by the prepared one
-            capacity = min(capacity, -(-rows.shape[0] // ep.size))
+            capacity = min(capacity, -(-rows.shape[0] // home_size))
         count = home.shape[0]
         if count > capacity:
             raise ValueError("BF16 EP home rows exceed prepared graph capacity")
@@ -268,7 +271,7 @@ def _ep_moe(block, rows):
         result = ep_moe_forward(home, gate.weight, gate.bias, gate_up, down, **kw)[:count]
     else:
         result = ep_moe_train(home, gate.weight, gate.bias, gate_up, down, **kw)
-    return result if ep.partitioned else gather_home_rows(result, spans, ep.group)
+    return result if ep.partitioned else gather_home_rows(result, spans, home_group)
 
 
 @dataclass(frozen=True)

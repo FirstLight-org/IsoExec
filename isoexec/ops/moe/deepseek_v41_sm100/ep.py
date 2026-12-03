@@ -6,8 +6,10 @@
   no host sync).
 
 Outputs, dx and owned experts' gradients are bitwise the single-rank recipe on the concatenated batch.
-Replicated router and shared-at-home gradients are summed in fixed EP-rank order here; callers
-must not reduce them over the same EP group again.
+Replicated router and shared-at-home gradients are summed in fixed EP-rank order -- here, or once per
+optimizer step by the trainer's finalizer when it registered them (``collectives/ep_step_sum``; the
+router's FP32 partial then goes straight into its FP32 ``main_grad``, the shared expert's BF16 partial
+to autograd); callers must not reduce them over the same EP group again.
 Local operands are this rank's experts in ``ExpertMap.local_experts(rank)`` order.
 """
 from __future__ import annotations
@@ -82,6 +84,8 @@ class _EPTrain(torch.autograd.Function):
                                                        limit=limit, emap=emap, comm=comm, return_logits=True)
             y = _fold_f32(buf, rt.home_rows()) if T else x.new_empty((0, H))
         ctx.cfg, ctx.rt, ctx.state, ctx.logits = cfg, rt, state, logits
+        # the replicated gradients the trainer sums once per step (read from the stacked copies' parameters here)
+        ctx.deferral = epf.deferral(comm, emap, router_w, gu, dn)
         # a trainer's stacked expert copies are saved as their parameters and re-stacked in backward
         save_operands(ctx, x, router_w, bias, gu, dn)
         return y
@@ -124,7 +128,7 @@ class _EPTrain(torch.autograd.Function):
                 dx = cs_training.fold_rows(rows, torch.cat((hr, tail), 1).contiguous())
             else:
                 dx, dwr = torch.empty_like(x), torch.zeros_like(router_w, dtype=torch.float32)
-            dwr, d_gu, d_dn = epf.reduce_replicated_grads(comm, emap, dwr, d_gu, d_dn)
+            dwr, d_gu, d_dn = epf.reduce_replicated_grads(comm, emap, dwr, d_gu, d_dn, deferral=ctx.deferral)
             dwr = dwr.to(router_w.dtype)
         return dx, dwr, None, d_gu, d_dn, None
 

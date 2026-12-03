@@ -25,8 +25,11 @@ the weight sits before the down projection); the home rank places and folds them
 dx exactly as the single-rank backward does. No atomics, nothing reduced in transit.
 
 Replicated router and shared-at-home expert gradients are summed over the EP group in fixed rank
-order before returning to autograd. Do not reduce these gradients over that same EP group again.
-These sums are deterministic for a fixed layout; they need not be bitwise EP-invariant.
+order: in each backward before returning to autograd, or -- when the trainer registered them for its
+per-step sum (``collectives/ep_step_sum``; resolved in forward by :func:`deferral`) -- once per
+optimizer step over the FP32 ``main_grad`` each rank accumulated over the step's microbatches. Do not
+reduce these gradients over that same EP group again. These sums are deterministic for a fixed
+layout; they need not be bitwise EP-invariant.
 """
 from __future__ import annotations
 
@@ -121,16 +124,73 @@ class SimComm:
         return sum_partials(self._exchange([x.clone() for _ in range(self.size)]))
 
 
-def reduce_replicated_grads(comm, emap, router, gate_up, down):
-    """Complete replicated gradients, including zero-token ranks; owned experts stay local."""
+@dataclass(frozen=True)
+class Deferral:
+    """Which EP-replicated gradients of one MoE call the trainer's per-step sum completes (``ep_step_sum``) instead of
+    the call's backward. ``router_sink``: the router's FP32 partial goes straight into its FP32 ``main_grad``
+    (``wgrad.direct_sink``), unrounded, and autograd receives a placeholder."""
+
+    router: bool = False
+    shared: bool = False
+    router_sink: object = None
+    router_param: object = None
+
+
+#: Sum every replicated gradient in this backward (EP 1, inference, tests without a trainer).
+SUM_HERE = Deferral()
+
+
+def _stacked_shared(t):
+    """The shared expert's parameters of a stacked expert operand (``packing.stacked``: the last expert), or ()."""
+    from isoexec.ops.mm.wgrad import EXPERT_PARAMS_ATTR
+
+    experts = getattr(t, EXPERT_PARAMS_ATTR, None)
+    return tuple(experts[-1]) if experts else ()
+
+
+def deferral(comm, emap, router_w, gate_up, down) -> Deferral:
+    """Resolve, in the forward of an EP training call (collective-free), whether the trainer sums this call's
+    replicated router and shared-at-home expert gradients once per step (``ep_step_sum.deferred`` on the router
+    Parameter and on the shared expert's Parameters, which ``gate_up`` / ``down`` carry as stacked copies). The
+    plan marks all of them or none, identically on every rank, so every rank enters the same collectives."""
+    if comm.size == 1:
+        return SUM_HERE
+    from isoexec.ops.collectives import ep_step_sum
+
+    router = ep_step_sum.deferred(router_w)
+    shared_params = _stacked_shared(gate_up) + _stacked_shared(down)
+    shared = bool(emap.shared_home and shared_params and all(ep_step_sum.deferred(p) for p in shared_params))
+    sink = None
+    if router and router_w.requires_grad:
+        from isoexec.ops.mm import wgrad
+
+        sink = wgrad.direct_sink(router_w)
+    return Deferral(router, shared, sink, router_w if sink is not None else None)
+
+
+def reduce_replicated_grads(comm, emap, router, gate_up, down, *, deferral):
+    """Complete replicated gradients, including zero-token ranks; owned experts stay local. ``deferral`` (from
+    :func:`deferral` in forward, or :data:`SUM_HERE`): the gradients the trainer sums once per step leave as this
+    rank's partial (the router's FP32 partial into its ``main_grad``); the rest are summed here over the EP group in
+    rank order. Keyword-only and required, so a backward that predates the per-step sum cannot sum twice."""
     if comm.size == 1:
         return router, gate_up, down
-    router = comm.sum(router)
-    if emap.shared_home:
+    if deferral.router_sink is not None:
+        router = accumulate_router(deferral, router)
+    elif not deferral.router:
+        router = comm.sum(router)
+    if emap.shared_home and not deferral.shared:
         # local_experts puts the replicated shared expert last on every rank.
         gate_up[-1].copy_(comm.sum(gate_up[-1]))
         down[-1].copy_(comm.sum(down[-1]))
     return router, gate_up, down
+
+
+def accumulate_router(deferral: Deferral, router: torch.Tensor) -> torch.Tensor:
+    """The router's FP32 partial added to its ``main_grad`` (summed at the step's end); autograd's placeholder."""
+    from isoexec.ops.mm import wgrad
+
+    return wgrad.accumulate_into(deferral.router_sink, router, deferral.router_param)
 
 
 def run_sim(size: int, fn):
@@ -357,8 +417,9 @@ def to_grouped(recv_rows: torch.Tensor, plan) -> torch.Tensor:
     return recv_rows.index_select(0, plan.inverse.long())
 
 
-__all__ = ["DistComm", "ExpertMap", "SimComm", "SimWorld", "collect", "dispatch", "dispatch_all", "dispatch_rows", "owner_plan", "ret",
-           "run_sim", "send_ordered", "to_grouped", "to_receive_order"]
+__all__ = ["SUM_HERE", "Deferral", "DistComm", "ExpertMap", "SimComm", "SimWorld", "collect", "deferral", "dispatch",
+           "dispatch_all", "dispatch_rows", "owner_plan", "reduce_replicated_grads", "ret", "run_sim", "send_ordered",
+           "to_grouped", "to_receive_order"]
 
 
 def static_route_budget(tokens, slots, world, hidden, storage):

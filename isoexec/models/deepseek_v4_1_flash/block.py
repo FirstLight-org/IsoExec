@@ -183,6 +183,7 @@ class _EP:
     rank: int = 0
     group: Any = None
     partitioned: bool = False
+    home: Any = None            # trainer TP > 1: the TP axis, whose ranks hold the same rows; each homes 1/TP of them
     expert_map: Any = None
     local: tuple[int, ...] = ()
     static_home_rows: int | None = None
@@ -402,14 +403,16 @@ class V41Layer(_StageMember, Component):
             # transport's workspace, shared by every row of the group
             self.tp.reducer().prepare(torch.device("cuda", torch.cuda.current_device()))
         emap = ExpertMap.contiguous(cfg.n_routed_experts, ep) if ep > 1 else None
-        self.ep = _EP(ep, placement.ep.rank, placement.ep.group, partitioned=ep > 1 and tp == 1, expert_map=emap,
+        trainer = placement.side == "trainer"
+        self.ep = _EP(ep, placement.ep.rank, placement.ep.group, partitioned=ep > 1 and tp == 1,
+                      home=placement.tp if trainer and ep > 1 and tp > 1 else None, expert_map=emap,
                       local=tuple(e for e in emap.local_experts(placement.ep.rank) if e < cfg.n_routed_experts)
                       if emap is not None else tuple(range(cfg.n_routed_experts)))
-        if placement.side == "trainer" and self.ep.partitioned:
-            # Token-disjoint EP training: ep_moe_train already sums the router's and the shared expert's
-            # gradients over the EP group (ordered, every rank the same bits); Megatron must not reduce them over
-            # it again, so they are reduced as expert tensors (over the expert data-parallel group).
-            self.ffn.mark_ep_summed()
+        if trainer and ep > 1:
+            # EP training (token-disjoint, or TP homes inside an EP group of whole TP groups): the router's and the
+            # shared expert's gradients are summed over the EP group once per step (ordered, every rank the same
+            # bits; ep_step_sum); Megatron must not reduce them over it again, so they are expert tensors.
+            self.ffn.mark_ep_summed(placement.ep.group)
         if self.ffn.held_experts() != self.ep.local:
             raise PlacementError(f"{site}: held experts {self.ffn.held_experts()[:4]}... differ from the EP map")
 
