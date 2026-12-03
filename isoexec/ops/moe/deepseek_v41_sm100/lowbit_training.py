@@ -51,6 +51,8 @@ the single-rank program on the concatenated batch (owner rows keep global token 
 """
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from isoexec.ops.moe import ep_fixed_order as epf
@@ -101,19 +103,47 @@ def decode(weight, scale):
     return decode_checkpoint_weight(weight, scale.view(torch.float8_e8m0fnu), storage).to(torch.bfloat16)
 
 
+DECODE_EXPERTS = 8          #: packed E2M1 experts decoded per batch (bounds the FP32 and index temporaries)
+
+
+@functools.lru_cache(maxsize=None)
+def _e2m1_values(device):
+    """The 16 E2M1 code values in FP32 (``checkpoint_quant``'s table), resident once per device."""
+    from isoexec.core.checkpoint_quant import _FP4_MAGNITUDES
+    return torch.tensor((*_FP4_MAGNITUDES, *(-v for v in _FP4_MAGNITUDES)), dtype=torch.float32, device=device)
+
+
+def _decode_batch(pairs):
+    """``torch.stack([decode(w, s) for w, s in pairs])`` with the same values: packed E2M1 projections of one geometry
+    decoded as one batch (the same per-element products in FP32, one rounding to BF16), anything else one at a time."""
+    if pairs[0][0].dtype not in (torch.int8, torch.uint8) or len(pairs) == 1:
+        return torch.stack([decode(w, s) for w, s in pairs])
+    w = torch.stack([w.view(torch.uint8) for w, _ in pairs])                                    # [n, N, K / 2]
+    s = torch.stack([s.view(torch.uint8) for _, s in pairs]).view(torch.float8_e8m0fnu).float()  # [n, N, K / 32]
+    k = torch.stack((w & 15, w >> 4), dim=-1).flatten(-2).long()                                # low nibble = even k
+    return (_e2m1_values(w.device)[k] * s.repeat_interleave(32, -1)).to(torch.bfloat16)
+
+
 def decoded_experts(codes):
     """``(gate_up [G, 2I, H], down [G, H, I])`` bf16: ``W_deq`` of ``codes`` (``G`` experts in stacking order, each
-    ``((w1, s1), (w3, s3), (w2, s2))``), one projection at a time."""
+    ``((w1, s1), (w3, s3), (w2, s2))``): the routed (packed E2M1) experts ``DECODE_EXPERTS`` at a time, the shared
+    (E4M3) one projection at a time; every value is ``decode``'s."""
+    G, spans, lo = len(codes), [], 0
+    for g in range(1, G + 1):
+        if g == G or g - lo == DECODE_EXPERTS or codes[g][0][0].dtype != codes[lo][0][0].dtype:
+            spans.append((lo, g))
+            lo = g
     gu = dn = None
-    for g, ((w1, s1), (w3, s3), (w2, s2)) in enumerate(codes):
-        a = decode(w1, s1)
+    for lo, hi in spans:
+        a = _decode_batch([e[0] for e in codes[lo:hi]])
         if gu is None:
-            I, H = a.shape
-            gu = a.new_empty((len(codes), 2 * I, H))
-            dn = a.new_empty((len(codes), H, I))
-        gu[g, :I].copy_(a)
-        gu[g, I:].copy_(decode(w3, s3))
-        dn[g].copy_(decode(w2, s2))
+            I, H = a.shape[1:]
+            gu = a.new_empty((G, 2 * I, H))
+            dn = a.new_empty((G, H, I))
+        gu[lo:hi, :I].copy_(a)
+        del a
+        gu[lo:hi, I:].copy_(_decode_batch([e[1] for e in codes[lo:hi]]))
+        dn[lo:hi].copy_(_decode_batch([e[2] for e in codes[lo:hi]]))
     return gu, dn
 
 
