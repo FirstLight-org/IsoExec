@@ -172,6 +172,23 @@ def _install_vllm_v2_token_logprobs(logprob_module, rowinv_full_logprobs, prepar
     return True
 
 
+def _refuse_declined_rows_under_class() -> None:
+    """Under the heterogeneous class a declined full row refuses: vLLM's own kernel would score it otherwise."""
+    from isoexec.ops import _op_class
+
+    if _op_class.requested() is not None:
+        raise _op_class.OpClassRefusal(
+            f"{_op_class.env.CLASS_ENV}={_op_class.requested()}: the class's log-softmax declined these logits "
+            f"({_logprobs_decline_reason()}); vLLM's own logprob kernel is no recipe of the class, so the step is "
+            f"refused rather than scored by it")
+
+
+def _logprobs_decline_reason() -> str:
+    from isoexec.ops import logprobs
+
+    return str(logprobs.stats().get("decline_reason") or "see the logprobs integration census")
+
+
 def patch_vllm_v2_sampler_logprobs_rowinv() -> bool:
     """Install the fixed-recipe full-row producer on vLLM Model Runner V2's logprob gather."""
     try:
@@ -191,7 +208,10 @@ def patch_vllm_v2_sampler_logprobs_rowinv() -> bool:
         # CUDA context. This function is installed in the PARENT (plugin registration, before vLLM forks its
         # workers), so the seam is read on the first call -- in the worker -- and never at registration
         # (ops/tests/test_fork_safety_cpu.py).
-        return _logprobs_family.integration.full_logprobs(*args, **kwargs)
+        rows = _logprobs_family.integration.full_logprobs(*args, **kwargs)
+        if rows is None:
+            _refuse_declined_rows_under_class()
+        return rows
 
     if not _install_vllm_v2_token_logprobs(v2_logprob, _rowinv_full_logprobs, prepare_logits, temperature_tensor):
         logger.warning("[isoexec] vLLM Model Runner V2 has no compute_token_logprobs; hook not installed")
@@ -952,15 +972,14 @@ def patch_vllm_v2_fused_sampler() -> bool:
     return True
 
 
-#: What the shard head's noise was verified against (tests/test_shard_sample_gpu.py): Triton's lowering of
-#: libdevice logf (major.minor) and the source of vLLM's Gumbel-max path (the functions below, hashed). Any
-#: other version declines the head at install, so a vLLM or Triton bump cannot silently change served bits.
-SHARD_SAMPLER_TRITON = "3.8"
-SHARD_SAMPLER_GUMBEL_FUNCTIONS = (
-    "_murmur3_rotl32", "_murmur3_mix", "_murmur3_fmix32", "murmur3_hash32", "murmur3_uniform32",
-    "_log1p_neg_stable", "gumbel_noised_argmax", "gumbel_block_argmax", "_gumbel_sample_kernel", "gumbel_sample",
-)
-SHARD_SAMPLER_GUMBEL_SHA256 = "cf04a7443ff342cf4877c720103552b9f5d7546636185c3e274cd2b5ae40f3c6"
+#: What the shard head's noise was verified against (logprobs_sm90/tests/test_shard_sample_gpu.py, and on both sides
+#: of the heterogeneous class hetero_logprobs/draw_battery.py): Triton's lowering of libdevice logf (major.minor) and
+#: the source of vLLM's Gumbel-max path (the functions below, hashed). Any other version declines the head at
+#: install (and refuses an engine under the class), so a vLLM or Triton bump cannot silently change served bits.
+#: One definition: the class's draw recipe states them (its digest covers them).
+from isoexec.ops.logprobs.hetero_recipe_draw import GATHERED_GUMBEL_FUNCTIONS as SHARD_SAMPLER_GUMBEL_FUNCTIONS
+from isoexec.ops.logprobs.hetero_recipe_draw import GATHERED_GUMBEL_SHA256 as SHARD_SAMPLER_GUMBEL_SHA256
+from isoexec.ops.logprobs.hetero_recipe_draw import GATHERED_TRITON as SHARD_SAMPLER_TRITON
 
 
 def _gumbel_source_digest(gumbel_module) -> str:
@@ -1030,15 +1049,19 @@ def _shard_head_local_check(head, world: int) -> tuple[bool, int, str]:
     if not installed:
         return False, 0, "head not installed"
     try:
-        from isoexec.ops.logprobs import supports
+        from isoexec.ops import logprobs as _logprobs
+        from isoexec.ops._dispatch import ArchSelectionError, selected
 
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
-            return False, 0, "not SM90"
-        if head.padded_vocab != head.vocab or not supports(head.vocab, world):
+        if not torch.cuda.is_available():
+            return False, 0, "no CUDA device"
+        if head.padded_vocab != head.vocab or not _logprobs.supports(head.vocab, world):
             return False, 0, "head geometry (padding / vocab split)"
-        from isoexec.ops import logprobs as _logprobs  # SM90-only export, reached after the capability check
-
-        _logprobs.shard_sample_build()
+        # The head is an export of the selected logprobs package (logprobs_sm90, and both sides of the
+        # heterogeneous class); another package (logprobs_sm100: another log-softmax recipe) has none.
+        try:
+            _logprobs.shard_sample_build()
+        except ArchSelectionError:
+            return False, 0, f"the selected logprobs package (ops/{selected('logprobs')}) has no vocab-parallel head"
         col = vllm_all_nan_column(head.vocab, torch.device("cuda", torch.cuda.current_device()))
         if col is None:
             return False, 0, "vLLM's all-NaN token is not one column"
@@ -1073,13 +1096,24 @@ def prepare_v2_shard_head(model) -> int | None:
     Once the head is installed in this process, the agreement runs whatever this rank's own verdict is (build
     or probe failures are per rank). Sets and returns ``model.isoexec_shard_nan_col``
     (None = the head is declined for the run).
+
+    Also sets ``model.isoexec_op_class`` (the heterogeneous class this process runs, or None), which arms the
+    per-step guard of ``patch_vllm_v2_class_draw``; under the class an engine whose draw or scoring would leave
+    the class's recipes refuses here, at construction (``class_draw_init_refusal``).
     """
+    from isoexec.ops import _op_class
+
     model.isoexec_shard_nan_col = None
+    model.isoexec_op_class = _op_class.requested()
     head = getattr(model, "head", None)
     if head is None:
         return None
     group = getattr(model, "_tp_group", None)
     world = 1 if group is None else group.size()
+    if model.isoexec_op_class is not None:
+        refusal = class_draw_init_refusal(head, world)
+        if refusal is not None:
+            raise _op_class.OpClassRefusal(f"{_op_class.env.CLASS_ENV}={model.isoexec_op_class}: {refusal}")
     ok, nan_col, why = _shard_head_local_check(head, world)
     if why == "head not installed":
         # Installation is decided identically on every rank (one flag, one vLLM/Triton install, one hook): a
@@ -1117,6 +1151,115 @@ def _shard_decline(reason: str):
     return None
 
 
+def _draw_off_recipe(runner, input_batch, grammar_output, sampler_cls) -> str | None:
+    """The first reason this step's tokens are not drawn by the draw recipe (``ops/logprobs/hetero_recipe_draw``:
+    argmax / Gumbel-max of the raw row, lowest column on ties), else None. Host-side checks only.
+
+    Both implementations of the recipe serve exactly these steps: the vocab-parallel head and vLLM's
+    ``gumbel_sample`` on the gathered row (fp32 noise, no processed logits)."""
+    import numpy as np
+
+    if grammar_output is not None:
+        return "structured output (the grammar bitmask rewrites the row)"
+    if getattr(runner, "batch_sharder", None) is not None:
+        return "batch-sharded sampling"
+    if input_batch.num_draft_tokens != 0 or input_batch.logits_indices.shape[0] != input_batch.num_reqs:
+        return "speculative decoding (the rejection sampler draws)"
+    sampler = runner.sampler
+    if type(sampler) is not sampler_cls:
+        return f"sampler {type(sampler).__name__} (it draws its own way)"
+    if sampler.use_fp64_gumbel:
+        return "fp64 Gumbel noise"
+    idx_np = input_batch.idx_mapping_np
+    if np.any(sampler.needs_logits_processing[idx_np]):
+        return ("logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, "
+                "allowed tokens, bad words, min_tokens, thinking budget, a custom processor)")
+    states = sampler.sampling_states
+    # A greedy row may carry top-k/top-p without needing processing; vLLM still masks the batch then.
+    if np.any(states.top_k.np[idx_np] != states.vocab_size) or np.any(states.top_p.np[idx_np] != 1.0):
+        return "top-k/top-p masking"
+    return None
+
+
+def class_draw_refusal(runner, input_batch, grammar_output, *, sampler_cls) -> str | None:
+    """Why an engine under the heterogeneous class must refuse this step, or None (host-side checks only).
+
+    The class draws tokens by ``hetero_recipe_draw`` and nothing else: a step whose draw leaves it would run
+    vLLM kernels no recipe of the class states, so the two devices could silently disagree. A sampled row
+    (temperature 1) also needs the request's explicit seed: vLLM seeds the others from each engine process's
+    NumPy stream, which is not a function of the request."""
+    import numpy as np
+
+    if input_batch.num_reqs == 0:
+        return None
+    off = _draw_off_recipe(runner, input_batch, grammar_output, sampler_cls)
+    if off is not None:
+        return off
+    states = runner.sampler.sampling_states
+    idx_np = input_batch.idx_mapping_np
+    unseeded = (states.temperature.np[idx_np] != 0.0) & ~states.seeds_set[idx_np]
+    if np.any(unseeded):
+        return (f"{int(unseeded.sum())} sampled request(s) without an explicit seed (SamplingParams.seed; vLLM "
+                f"draws theirs from the engine process's NumPy stream)")
+    return None
+
+
+def class_draw_init_refusal(head, world: int) -> str | None:
+    """Why an engine under the heterogeneous class cannot draw and score by the class's recipes, or None.
+
+    Checked once at model construction on every rank of the final PP stage: vLLM's gathered draw must be the
+    version the draw recipe pins, the V2 full-row hook must score with the class's log-softmax, and that
+    log-softmax must split this vocabulary at this TP degree."""
+    refusal = shard_sampler_version_refusal()
+    if refusal is not None:
+        return f"vLLM's gathered draw is not the one the draw recipe (hetero_recipe_draw) pins: {refusal}"
+    try:
+        from vllm.v1.worker.gpu.sample import logprob as v2_logprob
+    except ImportError as e:  # pragma: no cover - import surface moved
+        return f"cannot import vLLM Model Runner V2's logprob module ({e!r})"
+    if not getattr(getattr(v2_logprob, "compute_token_logprobs", None), "_isoexec_v2_full_row_hook", False):
+        return "the V2 full-row logprob hook is not installed: vLLM's own kernel would score the rows"
+    from isoexec.ops import logprobs as _logprobs
+
+    if not _logprobs.supports(head.vocab, world):
+        return f"the class's log-softmax does not split vocabulary {head.vocab} over TP {world}"
+    return None
+
+
+def patch_vllm_v2_class_draw() -> bool:
+    """Guard Model Runner V2's ``sample`` under the heterogeneous class: a step ``class_draw_refusal`` names
+    raises ``OpClassRefusal`` before anything is drawn. No class (``model.isoexec_op_class`` None, set at model
+    construction by ``prepare_v2_shard_head``): one attribute read per step, nothing else. Installed outermost,
+    after the vocab-parallel head, whatever ``ISOEXEC_SHARD_SAMPLER`` says."""
+    try:
+        from vllm.v1.worker.gpu import model_runner as v2_runner
+        from vllm.v1.worker.gpu.sample.sampler import Sampler
+    except ImportError as e:
+        logger.warning("[isoexec] cannot guard vLLM Model Runner V2 sampling for the op class: %s", e)
+        return False
+    runner_cls = v2_runner.GPUModelRunner
+    if getattr(runner_cls, "_isoexec_class_draw", False):
+        return True
+    inner = runner_cls.sample
+
+    def sample(self, hidden_states, input_batch, grammar_output):
+        op_class = getattr(self.model, "isoexec_op_class", None)
+        if op_class is not None:
+            why = class_draw_refusal(self, input_batch, grammar_output, sampler_cls=Sampler)
+            if why is not None:
+                from isoexec.ops._op_class import OpClassRefusal, env
+
+                raise OpClassRefusal(
+                    f"{env.CLASS_ENV}={op_class}: this step's token draw is outside the class: {why}. The class "
+                    f"draws temperature-0 and seeded temperature-1 rows of the raw head logits only "
+                    f"(ops/logprobs/hetero_recipe_draw.py); refusing rather than running an unproven sampler.")
+        return inner(self, hidden_states, input_batch, grammar_output)
+
+    runner_cls.sample = sample
+    runner_cls._isoexec_class_draw = True
+    return True
+
+
 def _v2_shard_sample(runner, hidden_states, input_batch, grammar_output, *, sampler_cls, sampler_output_cls,
                      logprobs_tensors_cls, get_num_sampled_and_rejected, temperature_tensor):
     """Model Runner V2 ``sample`` on this rank's vocab shard, or None to run vLLM's gathered path.
@@ -1124,37 +1267,26 @@ def _v2_shard_sample(runner, hidden_states, input_batch, grammar_output, *, samp
     Serves exactly the steps whose gathered path is: logits -> (no processor) -> ``gumbel_sample(...,
     apply_temperature=False)`` -> optional sampled-token logprob (the hooked leaf8 full-row producer) and
     rank. Bitwise equal outputs (logprobs_sm90.ops.shard_sample; tests/test_shard_sample_gpu.py)."""
-    import numpy as np
-
-    if grammar_output is not None or getattr(runner, "batch_sharder", None) is not None:
-        return _shard_decline("structured output / batch-sharded sampling")
-    if input_batch.num_reqs == 0 or input_batch.num_draft_tokens != 0:
-        return _shard_decline("no requests / speculative step")
-    sampler = runner.sampler
-    if type(sampler) is not sampler_cls:
-        return _shard_decline(f"sampler {type(sampler).__name__}")
-    if (sampler.compute_nans or sampler.trace_replay_state is not None or sampler.return_sampling_mask
-            or sampler.use_fp64_gumbel):
-        return _shard_decline("nan census / trace replay / sampling mask / fp64 gumbel")
-    idx_np = input_batch.idx_mapping_np
-    if np.any(sampler.needs_logits_processing[idx_np]):
-        return _shard_decline("logits processing (temperature != 0/1, min_p, top-k/top-p, penalties, ...)")
-    states = sampler.sampling_states
-    # A greedy row may carry top-k/top-p without needing processing; vLLM still masks the batch then.
-    if np.any(states.top_k.np[idx_np] != states.vocab_size) or np.any(states.top_p.np[idx_np] != 1.0):
-        return _shard_decline("top-k/top-p masking")
-    dims = sampler.get_logprobs_dims(idx_np)
-    if dims is not None and (tuple(dims) != (0, 0) or sampler.logprobs_mode not in ("raw_logprobs",
-                                                                                    "processed_logprobs")):
-        return _shard_decline(f"logprobs dims {dims} / mode {sampler.logprobs_mode}")
-    if input_batch.logits_indices.shape[0] != input_batch.num_reqs:
-        return _shard_decline("expanded logits")
-    shard_logits = getattr(runner.model, "isoexec_shard_logits", None)
-    if shard_logits is None:
-        return _shard_decline("model has no shard head")
+    # A process that declined the head at init (another logprobs package, a failed build) pays one read per step.
     nan_col = getattr(runner.model, "isoexec_shard_nan_col", None)
     if nan_col is None:
         return _shard_decline("shard head not prepared at init (see the init line)")
+    if input_batch.num_reqs == 0:
+        return _shard_decline("no requests")
+    off = _draw_off_recipe(runner, input_batch, grammar_output, sampler_cls)
+    if off is not None:
+        return _shard_decline(off)
+    sampler = runner.sampler
+    states = sampler.sampling_states
+    if sampler.compute_nans or sampler.trace_replay_state is not None or sampler.return_sampling_mask:
+        return _shard_decline("nan census / trace replay / sampling mask")
+    dims = sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+    if dims is not None and (tuple(dims) != (0, 0) or sampler.logprobs_mode not in ("raw_logprobs",
+                                                                                    "processed_logprobs")):
+        return _shard_decline(f"logprobs dims {dims} / mode {sampler.logprobs_mode}")
+    shard_logits = getattr(runner.model, "isoexec_shard_logits", None)
+    if shard_logits is None:
+        return _shard_decline("model has no shard head")
     local = shard_logits(hidden_states[input_batch.logits_indices])
     if local is None:
         return _shard_decline("head geometry (padding / vocab split)")
@@ -1207,8 +1339,6 @@ def patch_vllm_v2_shard_sampler() -> bool:
         print("[ISOEXEC-SHARD-SAMPLER] NOT INSTALLED: the V2 leaf8 logprob hook is not active; every step gathers "
               "the vocabulary", flush=True)
         return False
-    import torch
-
     runner_cls = v2_runner.GPUModelRunner
     if getattr(runner_cls, "_isoexec_shard_sampler", False):
         return True
@@ -1216,15 +1346,14 @@ def patch_vllm_v2_shard_sampler() -> bool:
     from .scoring_temperature import temperature_tensor
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        if torch.cuda.get_device_capability(hidden_states.device) == (9, 0):
-            got = _v2_shard_sample(self, hidden_states, input_batch, grammar_output, sampler_cls=Sampler,
-                                   sampler_output_cls=SamplerOutput, logprobs_tensors_cls=LogprobsTensors,
-                                   get_num_sampled_and_rejected=get_num_sampled_and_rejected,
-                                   temperature_tensor=temperature_tensor)
-            if got is not None:
-                return got
-        else:
-            _shard_decline("not SM90")
+        # Whether this process serves the head was decided at model construction (prepare_v2_shard_head: the
+        # selected logprobs package exports it, the build and the all-NaN probe agreed over TP).
+        got = _v2_shard_sample(self, hidden_states, input_batch, grammar_output, sampler_cls=Sampler,
+                               sampler_output_cls=SamplerOutput, logprobs_tensors_cls=LogprobsTensors,
+                               get_num_sampled_and_rejected=get_num_sampled_and_rejected,
+                               temperature_tensor=temperature_tensor)
+        if got is not None:
+            return got
         return original(self, hidden_states, input_batch, grammar_output)
 
     runner_cls.sample = sample

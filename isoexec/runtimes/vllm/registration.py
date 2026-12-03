@@ -278,6 +278,7 @@ def register_plugin() -> None:
         patch_vllm_full_vocabulary_logprobs,
         patch_vllm_kernel_warmup,
         patch_vllm_load_timers,
+        patch_vllm_v2_class_draw,
         patch_vllm_v2_cudagraph_census,
         patch_vllm_v2_fused_sampler,
         patch_vllm_v2_request_census,
@@ -291,6 +292,8 @@ def register_plugin() -> None:
     patch_vllm_v2_request_census()
     # Eligible V2 sampling steps run on each rank's vocab shard (O(rows) exchange, same bits).
     patch_vllm_v2_shard_sampler()
+    # Under the heterogeneous op class, a step whose token draw leaves the class's draw recipe refuses (outermost).
+    patch_vllm_v2_class_draw()
     # LogprobsProcessor lives in the API server and holds each logprobs=-1 row until the
     # response finishes, so this hook has to be installed there, not only in the workers.
     patch_vllm_full_vocabulary_logprobs()

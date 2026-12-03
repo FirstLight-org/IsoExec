@@ -27,8 +27,9 @@ class _Sampler:
             vocab_size=vocab,
             top_k=SimpleNamespace(np=np.full(nreq, vocab)),
             top_p=SimpleNamespace(np=np.ones(nreq, dtype=np.float32)),
-            temperature=SimpleNamespace(gpu=torch.ones(nreq)),
+            temperature=SimpleNamespace(gpu=torch.ones(nreq), np=np.ones(nreq, dtype=np.float32)),
             seeds=SimpleNamespace(gpu=torch.arange(nreq, dtype=torch.int64)),
+            seeds_set=np.ones(nreq, dtype=bool),
         )
         self.req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.zeros(nreq, dtype=torch.int64)))
 
@@ -89,7 +90,7 @@ def test_no_logprobs_skips_the_rank_reduction(monkeypatch):
 
 
 @pytest.mark.parametrize("breaker", [
-    "grammar", "batch_sharder", "draft", "processing", "top_k", "top_p", "topk_logprobs", "logits_mode",
+    "grammar", "batch_sharder", "draft", "expanded", "processing", "top_k", "top_p", "topk_logprobs", "logits_mode",
     "nans", "fp64", "mask", "no_model_head", "head_declines", "not_prepared", "subclass",
 ])
 def test_ineligible_steps_decline(monkeypatch, breaker):
@@ -102,6 +103,8 @@ def test_ineligible_steps_decline(monkeypatch, breaker):
         runner.batch_sharder = object()
     elif breaker == "draft":
         batch.num_draft_tokens = 1
+    elif breaker == "expanded":
+        batch.logits_indices = torch.tensor([1, 2, 4, 7])
     elif breaker == "processing":
         s.needs_logits_processing[2] = True
     elif breaker == "top_k":
@@ -198,3 +201,222 @@ def test_no_init_collective_when_the_head_is_not_installed(monkeypatch):
     monkeypatch.setattr(vp, "agree_shard_head", lambda *a: pytest.fail("collective issued"))
     model = SimpleNamespace(head=SimpleNamespace(vocab=64, padded_vocab=64), _tp_group=SimpleNamespace(size=lambda: 2))
     assert vp.prepare_v2_shard_head(model) is None and model.isoexec_shard_nan_col is None
+
+
+# ------------------------------------------------------------------------- the heterogeneous class's draw
+@pytest.fixture
+def pinned(monkeypatch):
+    """``pinned(arch, op_class=None)``: the device arch and ISOEXEC_OP_CLASS, as ops/tests/test_op_class_cpu.py."""
+    from isoexec.core import op_class_env as env
+    from isoexec.ops import _dispatch, _op_class, _resolve
+
+    def clear():
+        _dispatch._assert_proven.cache_clear()
+        _resolve._registry.cache_clear()
+        _op_class._reset_for_tests()
+
+    def pin(arch, op_class=None):
+        monkeypatch.setattr(_dispatch, "ARCH", arch)
+        monkeypatch.delenv(env.INCOMPLETE_ENV, raising=False)
+        if op_class is None:
+            monkeypatch.delenv(env.CLASS_ENV, raising=False)
+        else:
+            monkeypatch.setenv(env.CLASS_ENV, op_class)
+        clear()
+
+    yield pin
+    clear()
+
+
+def _class_refusal(runner, batch, grammar=None):
+    return vp.class_draw_refusal(runner, batch, grammar, sampler_cls=_Sampler)
+
+
+def test_class_admits_greedy_and_seeded_temperature_one(monkeypatch):
+    runner, batch, _ = _setup(monkeypatch)
+    states = runner.sampler.sampling_states
+    states.temperature.np[:] = [0.0, 1.0, 0.0, 1.0]
+    states.seeds_set[:] = [False, True, False, True]  # greedy rows need no seed
+    assert _class_refusal(runner, batch) is None
+    batch.num_reqs = 0
+    assert _class_refusal(runner, batch) is None  # nothing drawn
+
+
+@pytest.mark.parametrize("keeps", ["topk_logprobs", "logits_mode", "nans", "mask", "trace_replay"])
+def test_class_admits_steps_the_gathered_path_draws_by_the_recipe(monkeypatch, keeps):
+    """Logprob columns, a NaN census, a sampling mask, a replayed trace: the head declines them, vLLM's gathered
+    ``gumbel_sample`` (the recipe's other implementation, same bits) draws them, so the class serves them."""
+    runner, batch, _ = _setup(monkeypatch)
+    s = runner.sampler
+    if keeps == "topk_logprobs":
+        s.dims = (5, 0)
+    elif keeps == "logits_mode":
+        s.logprobs_mode = "raw_logits"
+    elif keeps == "nans":
+        s.compute_nans = True
+    elif keeps == "mask":
+        s.return_sampling_mask = True
+    elif keeps == "trace_replay":
+        s.trace_replay_state = object()
+    assert _call(runner, batch) is None
+    assert _class_refusal(runner, batch) is None
+
+
+@pytest.mark.parametrize("breaker", ["grammar", "batch_sharder", "draft", "expanded", "processing", "top_k", "top_p",
+                                     "fp64", "subclass", "unseeded"])
+def test_class_refuses_a_draw_outside_the_recipe(monkeypatch, breaker):
+    runner, batch, _ = _setup(monkeypatch)
+    s = runner.sampler
+    grammar = None
+    if breaker == "grammar":
+        grammar = object()
+    elif breaker == "batch_sharder":
+        runner.batch_sharder = object()
+    elif breaker == "draft":
+        batch.num_draft_tokens = 1
+    elif breaker == "expanded":
+        batch.logits_indices = torch.tensor([1, 2, 4, 7])
+    elif breaker == "processing":
+        s.needs_logits_processing[3] = True
+    elif breaker == "top_k":
+        s.sampling_states.top_k.np[0] = 5
+    elif breaker == "top_p":
+        s.sampling_states.top_p.np[2] = 0.9
+    elif breaker == "fp64":
+        s.use_fp64_gumbel = True
+    elif breaker == "subclass":
+        runner.sampler = type("Watermark", (_Sampler,), {})()
+    elif breaker == "unseeded":
+        s.sampling_states.seeds_set[2] = False
+    why = _class_refusal(runner, batch, grammar)
+    assert why is not None
+    if breaker == "unseeded":
+        assert "explicit seed" in why
+    # a slot outside the step does not count
+    if breaker in ("processing", "top_k", "unseeded"):
+        runner2, batch2, _ = _setup(monkeypatch)
+        batch2.idx_mapping_np = np.array([1])
+        batch2.num_reqs, batch2.logits_indices = 1, torch.tensor([3])
+        runner2.sampler.sampling_states.seeds_set[0] = False
+        runner2.sampler.needs_logits_processing[3] = True
+        runner2.sampler.sampling_states.top_k.np[0] = 5
+        assert _class_refusal(runner2, batch2) is None
+
+
+def _guarded_runner(monkeypatch):
+    """A stand-in GPUModelRunner with the class guard installed over a recording ``sample``."""
+    v2_runner = pytest.importorskip("vllm.v1.worker.gpu.model_runner")
+    sampler_mod = pytest.importorskip("vllm.v1.worker.gpu.sample.sampler")
+    seen = []
+
+    class Runner:
+        def sample(self, hidden_states, input_batch, grammar_output):
+            seen.append(input_batch)
+            return "inner"
+
+    monkeypatch.setattr(v2_runner, "GPUModelRunner", Runner)
+    monkeypatch.setattr(sampler_mod, "Sampler", _Sampler)
+    assert vp.patch_vllm_v2_class_draw() is True and Runner._isoexec_class_draw
+    assert vp.patch_vllm_v2_class_draw() is True  # idempotent
+    return Runner, seen
+
+
+@pytest.mark.parametrize("op_class", [None, "sm100_90"])
+def test_class_guard_wraps_the_runner(monkeypatch, op_class):
+    from isoexec.ops._op_class import OpClassRefusal
+
+    Runner, seen = _guarded_runner(monkeypatch)
+    base, batch, _ = _setup(monkeypatch)
+    runner = Runner()
+    runner.sampler, runner.batch_sharder = base.sampler, None
+    runner.model = SimpleNamespace(isoexec_op_class=op_class)
+    assert runner.sample(None, batch, None) == "inner"
+    runner.sampler.needs_logits_processing[2] = True  # temperature 0.7 on one request
+    if op_class is None:
+        assert runner.sample(None, batch, None) == "inner" and len(seen) == 2
+    else:
+        with pytest.raises(OpClassRefusal, match="sm100_90.*logits processing"):
+            runner.sample(None, batch, None)
+        assert len(seen) == 1
+
+
+def test_init_under_the_class_refuses_an_unpinned_draw(monkeypatch, pinned):
+    from isoexec.ops._op_class import OpClassRefusal
+
+    pinned("sm100", "sm100_90")
+    monkeypatch.setattr(vp, "class_draw_init_refusal", lambda head, world: "Triton 9.9 (the noise reproduces 3.8)")
+    monkeypatch.setattr(vp, "_shard_head_local_check", lambda head, w: pytest.fail("checked past a refusal"))
+    model = SimpleNamespace(head=SimpleNamespace(vocab=248320, padded_vocab=248320), _tp_group=None)
+    with pytest.raises(OpClassRefusal, match="ISOEXEC_OP_CLASS=sm100_90: Triton 9.9"):
+        vp.prepare_v2_shard_head(model)
+    assert model.isoexec_op_class == "sm100_90"
+
+
+def test_init_records_the_class_and_no_class(monkeypatch, pinned):
+    monkeypatch.setattr(vp, "_shard_head_local_check", lambda head, w: (True, 1023, ""))
+    monkeypatch.setattr(vp, "class_draw_init_refusal", lambda head, world: None)
+    for arch, op_class in (("sm100", None), ("sm100", "sm100_90"), ("sm90", "hetero")):
+        pinned(arch, op_class)
+        model = SimpleNamespace(head=SimpleNamespace(vocab=248320, padded_vocab=248320), _tp_group=None)
+        assert vp.prepare_v2_shard_head(model) == 1023
+        assert model.isoexec_op_class == {None: None, "sm100_90": "sm100_90", "hetero": "sm90_100"}[op_class]
+
+
+def _local_check(monkeypatch):
+    v2_runner = pytest.importorskip("vllm.v1.worker.gpu.model_runner")
+    monkeypatch.setattr(v2_runner.GPUModelRunner, "_isoexec_shard_sampler", True, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(vp, "vllm_all_nan_column", lambda vocab, device: 1023)
+    return vp._shard_head_local_check(SimpleNamespace(vocab=248320, padded_vocab=248320), 2)
+
+
+def test_blackwell_class_engine_installs_the_head(monkeypatch, pinned):
+    """The head is the selected logprobs package's export, not an SM90 capability: under sm100_90 the B200 engine
+    builds its side's head (logprobs_sm100_90.shard) and serves it; the sm100 family has none and declines."""
+    from isoexec.ops.logprobs.logprobs_sm100_90 import shard as class_shard
+
+    built = []
+    monkeypatch.setattr(class_shard, "build", lambda: built.append("sm100_90"))
+    pinned("sm100", "sm100_90")
+    assert _local_check(monkeypatch) == (True, 1023, "") and built == ["sm100_90"]
+    pinned("sm100")
+    ok, _, why = _local_check(monkeypatch)
+    assert not ok and "logprobs.logprobs_sm100" in why and "no vocab-parallel head" in why and len(built) == 1
+
+
+def test_a_declined_full_row_refuses_under_the_class(monkeypatch, pinned):
+    from isoexec.ops._op_class import OpClassRefusal
+
+    pinned("sm100")
+    vp._refuse_declined_rows_under_class()  # no class: vLLM's kernel scores, as before
+    pinned("sm100", "sm100_90")
+    with pytest.raises(OpClassRefusal, match="log-softmax declined"):
+        vp._refuse_declined_rows_under_class()
+
+
+def test_the_pins_are_the_draw_recipe():
+    from isoexec.ops.logprobs import hetero_recipe_draw as draw
+
+    assert vp.SHARD_SAMPLER_TRITON == draw.GATHERED_TRITON
+    assert vp.SHARD_SAMPLER_GUMBEL_SHA256 == draw.GATHERED_GUMBEL_SHA256
+    assert vp.SHARD_SAMPLER_GUMBEL_FUNCTIONS == draw.GATHERED_GUMBEL_FUNCTIONS
+
+
+def test_class_init_refusal_names_what_leaves_the_recipes(monkeypatch):
+    v2_logprob = pytest.importorskip("vllm.v1.worker.gpu.sample.logprob")
+    head = SimpleNamespace(vocab=248320, padded_vocab=248320)
+    monkeypatch.setattr(vp, "shard_sampler_version_refusal", lambda: "Triton 9.9.0 (...)")
+    assert "draw recipe (hetero_recipe_draw) pins: Triton 9.9.0" in vp.class_draw_init_refusal(head, 2)
+    monkeypatch.setattr(vp, "shard_sampler_version_refusal", lambda: None)
+    monkeypatch.setattr(v2_logprob, "compute_token_logprobs", lambda logits, ids: None)
+    assert "full-row logprob hook is not installed" in vp.class_draw_init_refusal(head, 2)
+
+    def hooked(logits, ids):
+        return None
+
+    hooked._isoexec_v2_full_row_hook = True
+    monkeypatch.setattr(v2_logprob, "compute_token_logprobs", hooked)
+    assert vp.class_draw_init_refusal(head, 2) is None
+    assert "does not split vocabulary 248320 over TP 3" in vp.class_draw_init_refusal(head, 3)
+    assert "does not split vocabulary 1000" in vp.class_draw_init_refusal(SimpleNamespace(vocab=1000, padded_vocab=1024), 1)

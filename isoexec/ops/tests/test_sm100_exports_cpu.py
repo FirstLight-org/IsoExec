@@ -39,8 +39,8 @@ SM90_ONLY = {
         "route_to_permuted_rows",  # SM90 fused permute; SM100 dispatches with moe_sm100.ops.route
     },
     "rope": {"rope_apply_eager"},  # Megatron's bf16 rope; rope_sm100 is a different recipe
-    # The vocab-parallel sampling head engages only on sm90 (vllm_patches checks capability (9, 0));
-    # SM100 keeps the gathered-vocabulary sampler path.
+    # The vocab-parallel sampling head is an export of logprobs_sm90 and of both sides of the heterogeneous
+    # class; the sm100 family (another log-softmax recipe) has none, and its engine keeps the gathered path.
     "logprobs": {"shard_sample", "shard_sample_build"},
 }
 
