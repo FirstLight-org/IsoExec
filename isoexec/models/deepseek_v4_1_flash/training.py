@@ -132,6 +132,13 @@ def requant_operands(component: torch.nn.Module):
     return ops
 
 
+def weight_operands(module: torch.nn.Module) -> list:
+    """``(path, Operands)`` of every component of ``module`` that holds masters, in module order: the operands
+    ``requant_operands`` built and ``derive_masters`` adopted (operand names relative to ``path``). The weight source
+    checks them before it ships the codes."""
+    return [(path, c.__dict__["_requant"]) for path, c in module.named_modules() if "_requant" in c.__dict__]
+
+
 def refresh_codes(component: torch.nn.Module) -> int:
     """Trainer, after an optimizer step (its parameter gather complete): requantize the component's changed masters
     into their codes, in place. Returns the number requantized (0 without masters)."""
@@ -341,4 +348,5 @@ def release_trainer_state(module: torch.nn.Module) -> dict:
 __all__ = ["FREEZE_ROUTED_EXPERTS_ENV", "FROZEN_PARTS", "FROZEN_SUFFIXES", "ROUTED_EXPERTS_PART",
            "TRAINED_SET_ACTOR", "TRAINED_SET_ROUTED_FROZEN", "SequenceRows", "add_masters", "bind_trainer_state",
            "derive_masters", "frozen_parts", "mark_trainable", "refresh_codes", "release_trainer_state",
-           "requant_operands", "routed_experts_frozen", "sequence_rows", "trainable", "trained_set"]
+           "requant_operands", "routed_experts_frozen", "sequence_rows", "trainable", "trained_set",
+           "weight_operands"]

@@ -88,6 +88,9 @@ def test_masters_are_the_decode_and_refresh_reencodes_changed_ones():
         assert torch.equal(m.master.view(torch.int16), want.view(torch.int16)), name
         held[name] = (m, m.weight.detach().clone(), m.scale.detach().clone())
     assert training.refresh_codes(blk) == 0                             # adopted: the release's bytes stay
+    (path, ops), = training.weight_operands(blk)                         # the weight source's view
+    assert path == "" and ops is training.requant_operands(blk)
+    assert sorted(op.name for op in ops.operands) == sorted(n[:-len(".master")] for n in names)
     for m, w, s in held.values():
         assert torch.equal(m.weight.view(torch.uint8), w.view(torch.uint8))
     proj = blk.attn.wq_a
