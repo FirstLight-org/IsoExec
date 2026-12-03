@@ -10,7 +10,11 @@ every rank, at each M (ragged and empty home slices):
 * every owned routed expert's gradient == EP = 1's, bit for bit (the owner's rows keep global token order);
 * the replicated router and shared-expert gradients (fixed EP-rank order sum) are identical on every rank, and close to
   EP = 1's (a different reduction tree over the token axis);
-* a second backward repeats every gradient bit for bit.
+* a second backward repeats every gradient bit for bit;
+* the trainer's per-step EP sum (``ep_step_sum``: the router and shared-expert Parameters registered and planned
+  per step, the masters' stacked copies as operands): y, dx and the owned experts unchanged;
+  the router's FP32 partial lands in its ``main_grad``, the shared expert's BF16 partial goes to autograd, and after
+  ``sum_main_grads`` both are the rank-ordered FP32 sums whose one BF16 rounding is the in-backward sum's bits.
 Exit status 1 on any mismatch; the JSON receipt lists every failure and the relative errors.
 """
 from __future__ import annotations
@@ -82,6 +86,40 @@ def main():
         y.backward(dy)
         return (y.detach(), *(t.grad for t in leaves))
 
+    def epw_per_step(x, dy):
+        """One microbatch as the trainer runs it with the per-step EP sum: every local expert's masters as
+        Parameters, the operands their stacked copies (``packing.stacked``), the router and the shared expert
+        registered and planned per step. ``(y, dx, d_gu, d_dn, partials, sums)``: the masters' gradients restacked,
+        and the FP32 main_grads of router, shared w1, w3, w2 before and after the step's sum."""
+        from isoexec.ops.collectives import ep_step_sum
+        from isoexec.ops.moe.deepseek_v41_sm100.packing import stacked
+
+        experts = [tuple(torch.nn.Parameter(t.detach().clone()) for t in (gu_loc[e, :I], gu_loc[e, I:], dn_loc[e]))
+                   for e in range(n + 1)]
+        router = torch.nn.Parameter(rw.detach().clone())
+        params = [router, *experts[-1]]
+        for p in params:
+            p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device=dev)
+            p.grad_added_to_main_grad = False
+        holder = torch.nn.Module()
+        holder.params = torch.nn.ParameterList(params)
+        ep_step_sum.register(params, group)
+        plan = ep_step_sum.plan([holder])
+        if plan.mode != ep_step_sum.PER_STEP:
+            raise RuntimeError(f"per-step plan did not resolve: {plan}")
+        gl = stacked([p for w1, w3, _ in experts for p in (w1, w3)], tuple(gu_loc.shape), 2)
+        dl = stacked([w2 for _, _, w2 in experts], tuple(dn_loc.shape), 1)
+        xl = x.detach().clone().requires_grad_(True)
+        y = LT.ep_moe_train_lowbit(xl, router, rb, gl, dl, p_loc, wsW, emap=emap, comm=comm, **KW)
+        y.backward(dy)
+        for p in experts[-1]:
+            p.main_grad.add_(p.grad)                 # DDP's hook: the shared expert's BF16 partial, widened
+        partials = [p.main_grad.clone() for p in params]
+        ep_step_sum.sum_main_grads(plan.sites)
+        d_gu = torch.stack([torch.cat((w1.grad, w3.grad)) for w1, w3, _ in experts])
+        d_dn = torch.stack([w2.grad for _, _, w2 in experts])
+        return y.detach(), xl.grad, d_gu, d_dn, partials, [p.main_grad for p in params]
+
     def epw(x, dy):
         leaves = [t.detach().clone().requires_grad_(True) for t in (x, rw, gu_loc, dn_loc)]
         y = LT.ep_moe_train_lowbit(leaves[0], leaves[1], rb, leaves[2], leaves[3], p_loc, wsW, emap=emap, comm=comm,
@@ -110,6 +148,21 @@ def main():
             again = epw(x[lo:hi].contiguous(), dy[lo:hi].contiguous())
             for name, a, b in zip(("dx", "router", "gate_up", "down"), again[1:], (dx, drw, dgu, ddn)):
                 check(f"M={M} repeat {name}", a, b)
+            py, pdx, pgu, pdn, partials, sums = epw_per_step(x[lo:hi].contiguous(), dy[lo:hi].contiguous())
+            check(f"M={M} per-step y", py, y)
+            check(f"M={M} per-step dx", pdx, dx)
+            check(f"M={M} per-step routed gate_up", pgu[:n], dgu[:n])
+            check(f"M={M} per-step routed down", pdn[:n], ddn[:n])
+            for name, t, ref in zip(("router", "shared w1", "shared w3", "shared w2"), sums,
+                                    (drw, dgu[n, :I], dgu[n, I:], ddn[n])):
+                same_everywhere(f"M={M} per-step {name}", t)
+                # + 0 equates the zeros' signs: main_grad starts at +0, the in-backward sum at the first partial
+                check(f"M={M} per-step {name} rounded once", t.to(torch.bfloat16) + 0, ref + 0)
+            from isoexec.ops.collectives.ordered_sum import sum_partials
+            for name, part, t in zip(("router", "shared w1", "shared w3", "shared w2"), partials, sums):
+                got = [torch.empty_like(part) for _ in range(W)]
+                dist.all_gather(got, part)
+                check(f"M={M} per-step {name} = rank-ordered FP32 sum of the partials", t, sum_partials(got))
             torch.cuda.synchronize()
     except Exception as exc:
         failures.append(f"{type(exc).__name__}: {exc}")
