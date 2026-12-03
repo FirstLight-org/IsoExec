@@ -163,7 +163,9 @@ class Operands:
 
     @torch.no_grad()
     def refresh(self) -> list[str]:
-        """Re-quantize the changed masters into their operands (in place); returns their names."""
+        """Re-quantize the changed masters into their operands (in place); returns their names. A pure requant: the
+        masters are read, never written (the STE backward decodes its weight from the operand's codes). Call it after
+        the step's distributed-optimizer parameter all-gather, so every master it reads is the step's final value."""
         if self._digests is None:
             raise RuntimeError("Operands.adopt() records the operands' masters before the first refresh")
         now = self._digest([op.master for op in self.operands])
