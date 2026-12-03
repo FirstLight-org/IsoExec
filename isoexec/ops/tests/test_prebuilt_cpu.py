@@ -228,6 +228,33 @@ def test_a_seal_without_load_arms_both_halves_at_one_point_as_before(monkeypatch
                 assert unsealed.triton_seal_point() == before, calls
 
 
+
+def test_a_seal_refusal_passes_through_a_transport_fallback(monkeypatch):
+    """pik falls back from its P2P all-reduce to the NCCL transport on any ``Exception``; a seal refusal raised by a
+    P2P kernel's compile is not one, so the sealed process fails instead of switching transport."""
+    import torch
+
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+
+    ensure_pik()
+    from pik import allreduce
+
+    monkeypatch.setattr(allreduce.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(allreduce, "_tree_all_reduce_nccl", lambda partial, group, out, root_dtype: "nccl")
+    partial = torch.zeros(8)
+
+    def p2p_raising(error):
+        def p2p(partial, group, out, root_dtype):
+            raise error
+        return p2p
+
+    monkeypatch.setattr(allreduce, "_tree_all_reduce_p2p", p2p_raising(RuntimeError("no symmetric memory")))
+    assert allreduce._tree_all_reduce_legacy(partial, None, None, "p2p", None) == "nccl"
+    monkeypatch.setattr(allreduce, "_tree_all_reduce_p2p", p2p_raising(prebuilt.JitSealed("triton kernel _p2p")))
+    with pytest.raises(prebuilt.JitSealed, match="triton kernel _p2p"):
+        allreduce._tree_all_reduce_legacy(partial, None, None, "p2p", None)
+
+
 def test_manifest_and_verify_detect_a_changed_artefact(tmp_path, monkeypatch, store):
     import torch.utils.cpp_extension as cpp
 

@@ -75,7 +75,10 @@ def _nvcc_refusal_shim(where: str) -> str:
 #: key is unchanged), and a torch extension build fails the same way. A Triton compile fails in the cache manager,
 #: before the compiler runs, from the process's Triton point: ``serve`` in an engine sealed at ``load`` or ``serve``
 #: (vLLM compiles its own Triton kernels between the two, in its memory profile, kernel warm-up and graph capture, and
-#: arms its own JIT monitor at the end of the warm-up), ``train`` in a trainer.
+#: arms its own JIT monitor at the end of the warm-up), ``train`` in a trainer. A Triton or extension refusal is
+#: ``prebuilt.JitSealed``, which no ``except Exception`` fallback absorbs; a DeepGEMM refusal reaches Python as the
+#: JIT's own ``RuntimeError`` (nvcc exited non-zero), so a fallback that caught ``Exception`` around a DeepGEMM call
+#: would hide it and run its other path.
 ENV_SEAL = "ISOEXEC_DG_JIT_SEAL"
 SEALED = "ISOEXEC_DG_JIT_SEALED"
 SEAL_POINTS = ("load", "serve", "train")
