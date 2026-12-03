@@ -38,9 +38,6 @@ struct ParamsVL : Params {
   // Token coordinate past the K/V map's token axis: a sequence WITHOUT keys loads this (all-zero,
   // out-of-bounds) tile instead of reading a block-table entry it does not have.
   int kv_oob_token = 0;
-  // VL: 1 = the rows of a sequence's last V tile at or past its k_len are overwritten with +0 in
-  // shared memory before the tile is published to the MMA issuer (zero_v_tail below).
-  int vl_zero_v_tail = 0;
   // VL: index space of the grid (hetero_varlen_items.cuh): 0 rectangle (m_blocks x nseq x Hkv),
   // 1 compact ((T / cta tokens + nseq) x Hkv). Chosen on the host from the bounds.
   int vl_compact = 0;
@@ -67,27 +64,13 @@ __device__ __forceinline__ hetero_attn::SeqInfo vl_seq(const ParamsVL& params, i
 constexpr uint32_t kVlPoisonBf16x2 = 0x7FC07FC0u;
 __device__ __forceinline__ float vl_poison_f32() { return __uint_as_float(0x7FC00000u); }
 
-/**
- * IsoExec, variable-length calls: rows [first_row, rows) of a V tile := +0 (all `chunks` 64-feature
- * chunks). RECIPE §2.1 reads V at or past a sequence's keys as +0; the dense entries get that from
- * the TMA out-of-bounds fill, a tile read from a page or from the packed tensor holds whatever
- * follows the sequence there. Its P is +0 either way; only the SIGN of an all-zero P V sum can see
- * the difference. Layout: a chunk is `rows` lines of 128 B (64 BF16); the 128 B swizzle permutes
- * 16 B units inside a line, so row r of a chunk is exactly the line at 128 r. Called by the
- * completion publisher between the tile's TMA completion and its values_ready arrival; the proxy
- * fence orders these generic-proxy stores before the MMA's reads of the tile.
- */
-__device__ __forceinline__ void zero_v_tail(uint16_t* tile, int chunks, int rows, int first_row) {
-  if (first_row >= rows) return;
-  if (first_row < 0) first_row = 0;
-  #pragma unroll 1
-  for (int chunk = 0; chunk < chunks; ++chunk) {
-    uint4* const line = reinterpret_cast<uint4*>(tile + chunk * rows * 64);
-    #pragma unroll 1
-    for (int i = first_row * 8; i < rows * 8; ++i) line[i] = make_uint4(0u, 0u, 0u, 0u);
-  }
-  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-}
+// IsoExec, variable-length calls: the V rows of a sequence's last tile at or past its k_len are used
+// as read (the next sequence's rows, stale cache rows; finite by the caller's contract,
+// hetero_varlen.cuh). RECIPE §2.1 reads them as +0, the dense entries get that from the TMA
+// out-of-bounds fill. Their P is +0, so their products are signed zeros, and on B200 a tcgen05 K16
+// update is bit-identical whether such rows hold finite garbage or +0 (RECIPE §2.7, measured on both
+// PV forms of these kernels, accumulate off and on, any seed: every exactly-zero result is +0, as with
+// mma.sync and its +0 seed). Nothing is zeroed.
 
 /** SegFold (hetero_attn_sm100.cuh) with the backing-slot size as a template parameter: kSlotQuads =
  *  float4 per slot = (head dim / 4) x 128 rows. A COPY of that struct, identical but for
@@ -650,11 +633,6 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_vl_ker
           arrive_local(&keys_ready[slot]);
         } else {
           wait(&loaded_v[slot], phase);
-          if constexpr (VL) {
-            // §2.1: V at or past the sequence's keys reads +0 (VL: no descending order, the tile
-            // of `update` starts at key 128 update).
-            if (params.vl_zero_v_tail) zero_v_tail(s.v[slot], 2, 128, Sk - update * 128);
-          }
           arrive_local(&values_ready[slot]);
         }
       }
@@ -1388,9 +1366,6 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_persis
             arrive_local(&keys_ready[slot]);
           } else {
             wait(&loaded_v[slot], phase);
-            if constexpr (VL) {
-              if (params.vl_zero_v_tail) zero_v_tail(s.v[slot], 2, 128, item_sk - u * 128);
-            }
             arrive_local(&values_ready[slot]);
           }
         }

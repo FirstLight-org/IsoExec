@@ -193,9 +193,14 @@ could show the difference (the open cross-check of §2.3 step 8):
   as `mma.sync` does with a `+0` seed, so no kernel changes a bit (value columns entirely `−0` under
   all-negative garbage, borders of 1 and 2 keys: `battery.in_kernel`, `corpus.signed_zero_values`,
   `corpus.paged(garbage="hostile")`).
-- *Blackwell, NOT measured*: `tcgen05` accumulate-off on such a column. The sm_100a kernel therefore zeroes
-  the value rows past `k_b` of an item's last tile in shared memory by default (`set_varlen_zero_v_tail`),
-  which is exactly the dense kernel's input; the same battery with the switch off answers the question.
+- *Blackwell, measured 2026-12-03*: `tcgen05.mma.kind::f16` returns `+0` for every exactly-zero K16 result,
+  accumulate off or on, any seed (`+0`, `−0`, finite), as `mma.sync` does: the B200 kernels' two PV forms
+  (`A` = P from TMEM, `B` = V MN-major, `M = 128`, `N = 128` and `N = 256`) gave the same bits with the tail
+  keys' value rows holding finite garbage (either sign, magnitudes to ~1e36) or `+0`, and the same bits as
+  `mma.sync` with its `+0` seed, on 59 M outputs (22 M of them zero; tail widths 0..16 keys of a step,
+  value columns of `+0` / `−0`, probabilities underflowing to `+0`). So no kernel changes a bit and the
+  sm_100a kernels read the tail as it is (they no longer zero it in shared memory); the battery above with
+  hostile garbage and signed-zero columns covers it end to end.
 The literal reference keeps writing `+0` rows (it gathers each tile), so every kernel that reads garbage is
 tested against the dense semantics. NaN/Inf in K/V memory that a tile load can touch is out of scope, as
 NaN/Inf inputs are (§2.1).

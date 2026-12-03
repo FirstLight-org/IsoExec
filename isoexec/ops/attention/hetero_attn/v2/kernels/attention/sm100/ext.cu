@@ -498,10 +498,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "cluster-launch-control kernel. 0 off (default), 1 the dense rule on the host bounds\n"
         "(max_seqlen_q >= 256/G and max_seqlen_k <= 8192), 2 every such launch. Bits must not change.");
   m.def("get_varlen_persist_causal", []() { return g_vl_persist_causal; });
-  m.def("set_varlen_zero_v_tail", [](bool on) { g_vl_zero_v_tail = on ? 1 : 0; },
-        "variable-length entry: zero the V rows at or past a sequence's keys in shared memory\n"
-        "(default on = RECIPE 2.1 literally). Off: only the sign of an all-zero P V sum may differ.");
-  m.def("get_varlen_zero_v_tail", []() { return g_vl_zero_v_tail != 0; });
   m.def("set_varlen_compact", [](int mode) {
           TORCH_CHECK(mode >= 0 && mode <= 2, "varlen compact mode 0-2"); g_vl_compact = mode; },
         "ownership switch: grid index space of a variable-length launch. 0 rectangle\n"

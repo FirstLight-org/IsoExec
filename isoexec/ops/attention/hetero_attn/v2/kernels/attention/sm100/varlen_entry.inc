@@ -16,11 +16,6 @@ int g_vl_max_group = 16;
 // is the smaller change), 1 = the dense rule on the HOST BOUNDS (max_seqlen_q >= 256 / G and
 // max_seqlen_k <= kPersistCausalMaxSk), 2 = every causal variant A launch.
 int g_vl_persist_causal = 0;
-// 1 (default) = V rows at or past a sequence's keys are zeroed in shared memory (RECIPE 2.1 "V past
-// the keys reads +0", what the dense entries get from the TMA out-of-bounds fill); 0 = the tile is
-// used as read from the page / packed tensor (P there is +0: only the sign of an all-zero P V sum
-// can differ). Costs one single-thread pass over the tail rows of each item's last V tile.
-int g_vl_zero_v_tail = 1;
 // Ownership switch: the grid's index space (hetero_varlen_items.cuh). 0 = rectangle
 // (ceil(max_seqlen_q / ct) x nseq x Hkv items, the dense order; a short sequence leaves items
 // without work), 2 = compact ((T / ct + nseq) x Hkv items, at most nseq x Hkv without work),
@@ -150,7 +145,6 @@ void launch_d256(const VarlenCall& c, int hq_off, const SegArgs& sa) {
   p.hq_off = hq_off;
   p.kv_oob_token = c.kv_tokens;
   p.vl_max_k = c.max_k;
-  p.vl_zero_v_tail = g_vl_zero_v_tail;
   TORCH_CHECK(SEG == (sa.ws != nullptr), "SEG needs its workspace");
   // Q: the packed [T, Hq, 256] tensor; a tile = 128 / G tokens x G heads, four 64-feature chunks.
   const CUtensorMap mq = make_map_vl(c.q, 256, c.Hq, c.T, 1, 256, int64_t(c.Hq) * 256,
@@ -226,7 +220,6 @@ void launch_varlen(const VarlenCall& c, int hq_off, const SegArgs& sa) {
   p.hq_off = hq_off;
   p.kv_oob_token = c.kv_tokens;
   p.vl_max_k = c.max_k;
-  p.vl_zero_v_tail = g_vl_zero_v_tail;
   TORCH_CHECK(((OPT & kOptSeg) != 0) == (sa.ws != nullptr), "kOptSeg needs its workspace");
   // Q: the packed [T, Hq, 128] tensor as one "batch" of T tokens; a tile = 128 / G tokens x G heads.
   const CUtensorMap mq = make_map_vl(c.q, 128, c.Hq, c.T, 1, 128, int64_t(c.Hq) * 128,
@@ -271,7 +264,6 @@ void launch_varlen_persistent(const VarlenCall& c, int hq_off, const SegArgs& sa
   p.hq_off = hq_off;
   p.kv_oob_token = c.kv_tokens;
   p.vl_max_k = c.max_k;
-  p.vl_zero_v_tail = g_vl_zero_v_tail;
   TORCH_CHECK(((OPT & kOptSeg) != 0) == (sa.ws != nullptr), "kOptSeg needs its workspace");
   const CUtensorMap mq = make_map_vl(c.q, 128, c.Hq, c.T, 1, 128, int64_t(c.Hq) * 128,
                                      c.T * int64_t(c.Hq) * 128, G, 128 / G);

@@ -20,7 +20,7 @@
  "files": [
   {
    "file": "RECIPE.md",
-   "sha256": "3300421b5ef82730a4e8e7fcbdd652d73f3ee570591518e0d2741f275b60bd4d",
+   "sha256": "abdaf51d38d9ad862fcb629a41f3254788ed2c1f4a9c1c904327d9a217c46302",
    "upstream_path": "kernels/RECIPE.md",
    "upstream_sha256": "85f87ef19749078e700bfdc4c83db90c9909e59b8b0e0342d54ed20e78fff8a9",
    "status": "modified",
@@ -86,7 +86,7 @@
   },
   {
    "file": "attention/sm100/ext.cu",
-   "sha256": "102d9634fe79662e0ffdf35f8ef624ee759ef13f9dd371c5a8618790d00aac99",
+   "sha256": "4aded4682a0cec76d9c6a29273aa4f6d04be14e80a5645d66e6b1862879288e7",
    "upstream_path": "kernels/attention/sm100/ext.cu",
    "upstream_sha256": "e2e21c842fa7627f84ef54658ca0ae98db7675192ae0d086a593fc3f0cc50bab",
    "status": "modified",
@@ -101,15 +101,15 @@
   },
   {
    "file": "attention/sm100/hetero_attn_sm100_d256.cuh",
-   "sha256": "58b20429ff70ae09236ec1e2f3a59a79611c83f4a53124ccb037a1e5060e4c4b",
+   "sha256": "ab18f118749466210c802772b1a5ed33af614caa1e31872255ff68c637ab3169",
    "status": "new",
    "reason": "IsoExec addition: sm_100a kernel for head dim 256 with the extended recipe's 64-key numerical tile (QK = 16 ascending K16 tcgen05.mma N=64, PV = 4 ascending K16 tcgen05.mma N=256, one 128-row wave per CTA, 192 KiB shared memory), variable-length entry only. Not yet executed on any device A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm100/hetero_attn_sm100_vl.cuh",
-   "sha256": "d594bf7a7aaad64613838636a062b3091beb1a5bc7588bc2eae3ca1301a0d933",
+   "sha256": "4296baca4f6dca08fa2e4497c0acfe02d8cc370eb58e4b459bb4055e9702150d",
    "status": "new",
-   "reason": "IsoExec addition: the sm_100a grid kernel and persistent causal kernel on a variable-length call, as COPIES of the two functions of hetero_attn_sm100.cuh (which stays the upstream file byte for byte, so the dense kernels keep their device code): work item = (query block, sequence, kv head) from hetero_varlen_items.cuh, lengths / offsets / block table read on the device, Q from the packed tensor, K/V tiles by TMA from the paged cache or the packed tensor, token-major out / lse clipped to the sequence, V rows past a sequence's keys zeroed in shared memory (RECIPE 2.1). Addressing only; every numerical statement is the shared code of hetero_attn_sm100.cuh. Also ParamsVL, zero_v_tail and SegFoldT (SegFold with the slot size as a template parameter, for head dim 256). Not yet executed on any device A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
+   "reason": "IsoExec addition: the sm_100a grid kernel and persistent causal kernel on a variable-length call, as COPIES of the two functions of hetero_attn_sm100.cuh (which stays the upstream file byte for byte, so the dense kernels keep their device code): work item = (query block, sequence, kv head) from hetero_varlen_items.cuh, lengths / offsets / block table read on the device, Q from the packed tensor, K/V tiles by TMA from the paged cache or the packed tensor, token-major out / lse clipped to the sequence, V rows past a sequence's keys used as read (RECIPE 2.7: a B200 tcgen05 K16 update gives the same bits for finite garbage there as for +0, measured). Addressing only; every numerical statement is the shared code of hetero_attn_sm100.cuh. Also ParamsVL and SegFoldT (SegFold with the slot size as a template parameter, for head dim 256). Not yet executed on any device A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm100/hetero_varlen_items.cuh",
@@ -119,7 +119,7 @@
   },
   {
    "file": "attention/sm100/varlen_entry.inc",
-   "sha256": "fbfaba55f7409f604bd5f793a4dc186743d305a656b9f126393b9749c9da7c8f",
+   "sha256": "ec380ee6822d9a2a659373ea9dba6d0a7f4662e2d928453ac0e3e03a32c6295b",
    "status": "new",
    "reason": "IsoExec addition: host side of hetero_attn_fwd_varlen for sm_100a (shape-only checks, TMA descriptors over the paged cache, segment workspace that survives CUDA-graph replay, launches per query-head group) A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },

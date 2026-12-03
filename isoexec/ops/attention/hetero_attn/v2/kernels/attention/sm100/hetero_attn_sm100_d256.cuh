@@ -370,8 +370,6 @@ __global__ __launch_bounds__(kThreads256, 1) void hetero_attn_sm100_d256_kernel(
           arrive_local(&keys_ready[slot]);
         } else {
           wait(&loaded_v[slot], phase);
-          // §2.1: V at or past the sequence's keys reads +0.
-          if (params.vl_zero_v_tail) zero_v_tail(s.v[slot], 4, 64, Sk - update * kTile256);
           arrive_local(&values_ready[slot]);
         }
       }
