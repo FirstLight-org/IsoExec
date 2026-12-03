@@ -54,6 +54,9 @@ if [[ $recipe != fp8-control ]]; then
   # The declaration's shared part, and so the IsoExec program digest, is the same as the 4x8 one.
   if [[ -n ${GLM53_DEPLOYMENT:-} ]]; then dep=$GLM53_DEPLOYMENT; fi
   if [[ -n ${GLM53_TRAIN_PROMPTS:-} ]]; then prompts=$GLM53_TRAIN_PROMPTS; fi
+  # Site override: engine memory utilization for both arms (the native trainer keeps more GPU memory resident
+  # at the post-sync KV-cache wake than the 0.88 recipe leaves free on 3x8).
+  if [[ -n ${GLM53_ENGINE_UTIL:-} ]]; then util=$GLM53_ENGINE_UTIL; fi
 fi
 run="$RUN_ROOT/$mode"
 validating=$(( ${#validate[@]} > 0 ))
