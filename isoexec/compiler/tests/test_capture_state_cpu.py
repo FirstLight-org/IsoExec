@@ -265,9 +265,12 @@ def test_supported_container_and_tensor_aliases_are_isolated_and_readonly_captur
     assert clone.config is clone.alias and clone.config is not model.config
     assert clone.config['nested'] is not model.config['nested']
     assert getattr(clone.tick, '__self__') is clone
-    assert clone.get_parameter('lexicon.weight') is clone.get_parameter('readout.weight')
-    assert clone.get_parameter('lexicon.weight') is not model.get_parameter('lexicon.weight')
+    # Components are opaque boundaries on the clone: they register none of their state (the tie lives on the
+    # original components, which normalize restores).
+    assert not list(clone.lexicon.parameters()) and not list(clone.readout.parameters())
     result = capture(model, example_inputs())
+    assert result.program.get_parameter('lexicon.weight') is model.get_parameter('lexicon.weight')
+    assert result.program.get_parameter('readout.weight') is model.get_parameter('lexicon.weight')
     assert result.inventory.ties[0].aliases == ('readout.weight',)
 
 

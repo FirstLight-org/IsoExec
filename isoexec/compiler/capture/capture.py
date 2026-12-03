@@ -179,7 +179,6 @@ def capture(
             model, op_ids=build_registry().ops,
             inference_registry=STATE_SPECS_BY_OP, op_facts_registry=OP_FACTS_BY_OP,
         )
-        root = ExportRoot(model, session)
         export_shapes = session.export_shapes(dynamic_shapes)
         tensor_inputs = [value for value in session.export_values if isinstance(value, torch.Tensor)]
         if not tensor_inputs:
@@ -191,15 +190,29 @@ def capture(
         existing_modes = {value.fake_mode for value in tensor_inputs if isinstance(value, FakeTensor)}
         if len(existing_modes) > 1:
             raise ValueError("Export inputs must share one FakeTensorMode")
-        mode = next(iter(existing_modes)) if existing_modes else FakeTensorMode(shape_env=ShapeEnv())
+        while True:
+            # A trace that reads a component's state outside its call records the component and is redone with
+            # its state registered (once per such component). A fresh mode keeps the discarded trace's shape
+            # guards out of the program.
+            reads = len(session.state_reads)
+            root = ExportRoot(model, session)
+            mode = next(iter(existing_modes)) if existing_modes else FakeTensorMode(shape_env=ShapeEnv())
+            with mode:
+                project_export_meta(root, logical_device)
+                fake_values = tuple(mode.from_tensor(value, static_shapes=False) if isinstance(value, torch.Tensor)
+                                    else value for value in session.export_values)
+                try:
+                    exported = torch.export.export(
+                        root, fake_values, strict=False,
+                        dynamic_shapes=None if export_shapes is None else {"values": export_shapes},
+                    )
+                except Exception:
+                    if len(session.state_reads) == reads:
+                        raise
+                    continue
+            if len(session.state_reads) == reads:
+                break
         with mode:
-            project_export_meta(root, logical_device)
-            fake_values = tuple(mode.from_tensor(value, static_shapes=False) if isinstance(value, torch.Tensor)
-                                else value for value in session.export_values)
-            exported = torch.export.export(
-                root, fake_values, strict=False,
-                dynamic_shapes=None if export_shapes is None else {"values": export_shapes},
-            )
             # Functionalization can delete unused draws, changing later RNG values.
             # Reject their effects in the raw graph, before any decomposition/DCE.
             for node in exported.graph.nodes:
