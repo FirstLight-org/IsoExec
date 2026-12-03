@@ -18,6 +18,7 @@ import statistics
 
 from glm53_flash_observer.check_events import check
 from glm53_flash_observer.check_placement import read as actual_placement
+from isoexec.runtimes.environment import NODE_ENVIRONMENT
 
 
 BF16_INDEX = "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f"
@@ -61,6 +62,9 @@ CONFIG_DIFFERENCES = (
      r"|TORCH_EXTENSIONS_DIR|XDG_CACHE_HOME|HF_HOME|TMPDIR|CUDA_CACHE_PATH)",
      "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the "
      "caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"),
+    (r"trainer\.extra_runtime_env_vars\.(" + "|".join(map(re.escape, NODE_ENVIRONMENT)) + ")",
+     "a name IsoExec's workers take as it is from the node environment both arms launch from (library path, caches, "
+     "build parallelism, W&B directory: isoexec.runtimes.environment.NODE_ENVIRONMENT); no numerics"),
     (r"trainer\.extra_runtime_env_vars\.VLLM_PLUGINS",
      "IsoExec loads its own vLLM plugins; native loads every installed plugin except IsoExec's"),
     (r"generator\.inference_engine\.engine_init_kwargs\.(kv_cache_dtype|prefix_match_unit)",

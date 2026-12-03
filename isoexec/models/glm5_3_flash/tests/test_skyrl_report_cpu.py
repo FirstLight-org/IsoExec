@@ -397,3 +397,16 @@ def test_a_trainer_without_the_per_step_ep_sum_fails(recorded, arm, modes):
         write_receipts(root / arm, modes)
     got = report.compare(root, "bf16")
     assert not got["valid_measurement"] and not got[arm]["complete_five_steps"]
+
+
+def test_a_node_environment_name_only_isoexec_forwards_is_justified(recorded):
+    """An operator shell exporting e.g. MAX_JOBS reaches only IsoExec's resolved worker environment."""
+    report, root = recorded
+    path = root / "isoexec/resolved-config.json"
+    config = json.loads(path.read_text())
+    config["trainer"]["extra_runtime_env_vars"]["MAX_JOBS"] = "2"
+    path.write_text(json.dumps(config))
+    got = report.compare(root, "bf16")
+    assert got["accepted"], (got["native"].get("error"), got["isoexec"].get("error"))
+    entry = next(d for d in got["config_differences"] if d["key"] == "trainer.extra_runtime_env_vars.MAX_JOBS")
+    assert entry["native"] == "<absent>" and "node environment" in entry["justification"]
