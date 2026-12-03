@@ -75,7 +75,7 @@
   "impl_id": "hetero_conv_v1",
   "policy": "7.4",
   "recipe": "hetero_conv_v1",
-  "recipe_digest": "f1cd88969042d412d3424ec1",
+  "recipe_digest": "871690b53edd73ab2c349fbe",
   "version": 1,
   "width": 4
  },
@@ -285,7 +285,7 @@
   "impl_id": "hetero_gdn_cpr_v1",
   "policy": "7.4",
   "recipe": "hetero_gdn_cpr_v1",
-  "recipe_digest": "9f4e506e12a4f98caf3df0e7",
+  "recipe_digest": "f72e8ae267b89637981bfafc",
   "version": 1
  },
  "sweeps": {
@@ -304,14 +304,14 @@
    9,
    0
   ],
-  "conv_recipe_digest": "f1cd88969042d412d3424ec1",
-  "core_built_from": "/mnt/local_storage/work/hetero-gdn-run/build/torch_ext/isoexec/hetero/gdn_core-sm90-torch-2.14.0+cu130-py312-1bbf0730b329b1ce/isoexec_hetero_gdn_core_sm90.so",
+  "conv_recipe_digest": "871690b53edd73ab2c349fbe",
+  "core_built_from": "/mnt/local_storage/work/hetero-gdn-run/build/torch_ext/isoexec/hetero/gdn_core-sm90-torch-2.14.0+cu130-py312-c42d32881de18ddc/isoexec_hetero_gdn_core_sm90.so",
   "device": "NVIDIA H100 80GB HBM3",
   "executions": [
    "hopper",
    "portable"
   ],
-  "recipe_digest": "9f4e506e12a4f98caf3df0e7",
+  "recipe_digest": "f72e8ae267b89637981bfafc",
   "toolkit": "13.0.88",
   "torch": "2.14.0+cu130"
  }
