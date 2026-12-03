@@ -95,6 +95,74 @@ def test_warm_trainer_is_off_without_a_gpu_or_by_flag(monkeypatch):
     assert ps.warm_trainer(geom, dep) is None
 
 
+
+def test_tp_grad_sum_ladder_is_powers_of_two_and_the_bound():
+    assert ps.tp_grad_sum_ladder(1) == [1]
+    assert ps.tp_grad_sum_ladder(4096) == [1 << i for i in range(13)]
+    assert ps.tp_grad_sum_ladder(8192) == [1 << i for i in range(14)]
+    assert ps.tp_grad_sum_ladder(6144) == [1 << i for i in range(13)] + [6144]
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+@pytest.mark.parametrize("bound", [85, 768, 1536, 4096, 4097, 6144, 8192, 9000])
+def test_tp_grad_sum_ladder_takes_every_branch_a_microbatch_can(world, bound):
+    """The head's input-gradient sum of a T-token microbatch (BF16 [T, hidden]) takes one-shot P2P, two-shot push, or
+    NCCL above the trainer's P2P cap; the warm's ladder takes every branch some T in 1..bound takes."""
+    pytest.importorskip("triton")
+    from isoexec.ops.collectives.pik import allreduce as AR
+    from isoexec.ops.collectives.pik import lane
+
+    width = _bf16_geometry().hidden
+    cap = lane._local_p2p_max_bytes()
+
+    def branch(t):
+        n = t * width
+        if cap and n * 2 > cap:
+            return "nccl"
+        return "push" if AR._p2p_shot(n, 2, world) else "local"
+
+    every = {branch(t) for t in range(1, bound + 1)}
+    assert {branch(t) for t in ps.tp_grad_sum_ladder(bound)} == every
+
+
+def test_warm_trainer_tp_sums_the_ladder_on_every_rank_once(monkeypatch):
+    """Collective: every TP rank sums the same ladder of BF16 [rows, hidden] partials, in order, on the TP group, once
+    per process; the partials are non-zero and differ by rank. TP 1, a multiplexed stand-in transport, a process
+    without a process group and the warm switched off sum nothing."""
+    import torch
+    import torch.distributed as dist
+
+    from isoexec.ops.collectives import tp_bytes
+
+    group, calls = object(), {}
+    monkeypatch.setattr(ps, "_WARMED", set())
+    monkeypatch.delenv(ps.WARM_ENV, raising=False)
+    assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu") is None         # no process group
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    for rank in (0, 1):
+        seen = calls.setdefault(rank, [])
+        monkeypatch.setattr(ps, "_WARMED", set())          # each rank is its own process
+        monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2)
+        monkeypatch.setattr(dist, "get_rank", lambda g=None, r=rank: r)
+        monkeypatch.setattr(tp_bytes, "tree_grad_sum", lambda g, grp, seen=seen: seen.append((g.clone(), grp)) or g)
+        done = ps.warm_trainer_tp(group, width=64, rows=40, device="cpu", log=lambda *a, **k: None)
+        assert done["sums"] == 7
+        assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu", log=lambda *a, **k: None) is None
+    for rank, seen in calls.items():
+        assert [tuple(g.shape) for g, _ in seen] == [(r, 64) for r in (1, 2, 4, 8, 16, 32, 40)]
+        assert all(grp is group and g.dtype == torch.bfloat16 and g.is_contiguous() for g, grp in seen)
+        assert bool(seen[-1][0].ne(0).any())
+    assert not torch.equal(calls[0][-1][0], calls[1][-1][0])
+    monkeypatch.setattr(ps, "_WARMED", set())
+    stand_in = type("Multiplexed", (), {"gather": None, "merge": None, "sum": None})()
+    assert ps.warm_trainer_tp(stand_in, width=64, rows=40, device="cpu") is None
+    monkeypatch.setenv(ps.WARM_ENV, "0")
+    assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu") is None
+    monkeypatch.delenv(ps.WARM_ENV)
+    monkeypatch.setattr(dist, "get_world_size", lambda g=None: 1)
+    assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu") is None
+
+
 def _clean(monkeypatch):
     for name in (prebuilt_env.SEALED, prebuilt_env.ENV_ONLY, prebuilt_env.ENV_DIR, "TRITON_CACHE_MANAGER"):
         monkeypatch.setenv(name, "")                          # recorded, so the teardown removes what seal() sets

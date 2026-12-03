@@ -18,7 +18,8 @@ The engine needs no sweep to serve without compiling: ``warm_engine`` launches i
 lacks there. A swept store only makes that warm a load. ``ISOEXEC_DG_JIT_SEAL=load`` proves it: a DeepGEMM compile
 after the worker's ``load_model`` fails, naming the kernel (``ops/prebuilt_env.seal``). The trainer is the same:
 ``warm_trainer`` launches the trainer side's list when the first layer is placed (``GlmLayer._place``), before the
-first training step, and ``ISOEXEC_DG_JIT_SEAL=train`` then refuses any DeepGEMM or Triton compile in that process.
+first training step, at TP > 1 with the head's input-gradient TP sum on the TP group (``warm_trainer_tp``), and
+``ISOEXEC_DG_JIT_SEAL=train`` then refuses any DeepGEMM or Triton compile in that process.
 
 What is derived (``signatures``): every DeepGEMM JIT signature (the rows of ``ops/mm/deepgemm_sm100/jit_warm``:
 kernel kind, static shape, segment count, output dtype, inference / grad mode) and every shape-specialised Triton
@@ -730,6 +731,58 @@ def warm_trainer(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, log=print) -> 
         log(f"[glm53-warm] {dep.name}: trainer tp {dep.trainer.tp} / ep {dep.trainer.ep}, rows <= "
             f"{dep.trainer_max_tokens}: {done['signatures']} kernel signatures, {done['launches']} launches in "
             f"{done['seconds']} s", flush=True)
+    return done
+
+
+
+def tp_grad_sum_ladder(rows: int) -> list:
+    """The row counts ``warm_trainer_tp`` sums at: every power of two up to ``rows``, and ``rows``. The sum's
+    transport branch is monotone in the payload (one-shot P2P, then two-shot push, then NCCL above the trainer's P2P
+    cap), and its kernels specialise on nothing else a multiple of the width can change, so a microbatch of any
+    1..rows tokens takes a branch one of these took."""
+    rows = int(rows)
+    return sorted({1 << i for i in range(rows.bit_length()) if 1 << i <= rows} | ({rows} if rows > 0 else set()))
+
+
+def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> dict | None:
+    """TRAINER side, TP > 1, at the placement of the first layer and before the ``train`` seal: the head's input-gradient
+    TP sum (``LMHead``'s ``tp_copy`` backward, ``tp_bytes.tree_grad_sum``) once per ``tp_grad_sum_ladder(rows)`` row
+    count, on BF16 ``[rows, width]`` partials that differ by rank. Its Triton kernels (pik's P2P tree one-shot and
+    two-shot at each vec layout the group admits, the NCCL transport's tree above the P2P cap) are generated at first
+    use of each branch, which without this is the first backward. Collective over ``group``: every TP rank runs the
+    same ladder in the same order; once per process. Returns ``{"sums", "seconds"}`` (None: TP 1, a multiplexed
+    stand-in transport, no process group, no GPU, inside a capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or
+    already warmed)."""
+    import torch
+    import torch.distributed as dist
+
+    from isoexec.ops.collectives.tp_bytes import tree_grad_sum
+
+    if os.environ.get(WARM_ENV, "1") == "0" or group is None or all(hasattr(group, name) for name in
+                                                                    ("gather", "merge", "sum")):
+        return None
+    if device is None:
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return None
+        device = torch.device("cuda", torch.cuda.current_device())
+    if not dist.is_initialized() or dist.get_world_size(group) == 1:
+        return None
+    key = ("trainer_tp", str(device), dist.get_world_size(group), int(width), int(rows))
+    if key in _WARMED:
+        return None
+    ladder = tp_grad_sum_ladder(rows)
+    rank = dist.get_rank(group)
+    t0 = time.time()
+    # Non-zero partials that differ by rank, so each vec layout's admission compares real sums.
+    flat = (torch.arange(ladder[-1] * width, device=device, dtype=torch.float32).remainder(251).sub(125)
+            .mul(2.0 ** -7 * (rank + 1)).to(torch.bfloat16))
+    for r in ladder:
+        tree_grad_sum(flat[: r * width].view(r, width), group)
+    del flat
+    _WARMED.add(key)
+    done = {"sums": len(ladder), "seconds": round(time.time() - t0, 1)}
+    log(f"[glm53-warm] trainer tp {dist.get_world_size(group)} grad sum, rows <= {rows}: {done['sums']} sums "
+        f"in {done['seconds']} s", flush=True)
     return done
 
 
