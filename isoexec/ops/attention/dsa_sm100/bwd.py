@@ -54,9 +54,14 @@ def _bmm_f32(a, b):
 
 
 def dsa_sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_length=None, chunk=None,
-                        recompute_delta=False):
+                        recompute_delta=False, return_delta=False):
+    """``recompute_delta``: Delta = sum_p P dP from the recomputed scores (``score_delta``) instead of rowsum(out * dO);
+    ``out`` is then not read and may be None (a forward that never forms a BF16 output: the low-bit leaf).
+    ``return_delta``: also return the fp32 [T, h] Delta (``(dq, dkv, delta)``), e.g. for a sink gradient."""
     if recompute_delta and topk_length is not None:
         raise ValueError("sink score-delta requires explicit trailing list pads")
+    if out is None and not recompute_delta:
+        raise ValueError("Delta = rowsum(out * dO) needs the forward output (or recompute_delta=True)")
     T, h, dqk = q.shape
     K = lists.shape[-1]
     lists = lists.reshape(T, K)
@@ -64,12 +69,11 @@ def dsa_sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_lengt
         raise ValueError("lists: int32")
     ext = extension("bwd")
     dv = dO.shape[-1]
-    out = out.contiguous()
     dO = dO.contiguous()
     lse = lse.reshape(T, h).contiguous().float()
     delta = torch.empty((T, h), dtype=torch.float32, device=q.device)
     if not recompute_delta:
-        ext.delta(out, dO, delta)
+        ext.delta(out.contiguous(), dO, delta)
     dq = torch.empty((T, h, dqk), dtype=torch.bfloat16, device=q.device)
     acc = torch.zeros((kv.shape[0], dqk), dtype=torch.float32, device=q.device)
     gathered = h % 64 == 0 and dqk % 64 == 0 and K % 64 == 0 and lists.is_contiguous()
@@ -111,4 +115,6 @@ def dsa_sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale, *, topk_lengt
         del A, Kg
         ext.reduce(rows, ic, topk_length, t0, acc)
         del rows
+    if return_delta:
+        return dq, acc.to(torch.bfloat16), delta
     return dq, acc.to(torch.bfloat16)
