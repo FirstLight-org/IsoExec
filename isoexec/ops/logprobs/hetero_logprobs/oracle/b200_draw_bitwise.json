@@ -6,11 +6,15 @@
   "torch": "2.14.0+cu130"
  },
  "recipe": {
-  "digest": "20c4f2ee7fac58106b59998b",
+  "digest": "e3ab87a13928d0cea46213a0",
   "recipe": "hetero_gumbel_lowcol_v1",
   "version": 1
  },
  "records": {
+  "alternatives|V=248320|rows=48|ties|k=1,5,20,V": {
+   "in": "0c3504be9f6abe72733c6710f1d01505057a65daa7687fe7a0d285c6c0dcf835",
+   "out": "f0051f237da282f9c5f1e8c2a600bdf7d242366a88c8cbc42564297099eec24f"
+  },
   "gathered|V=248320|all-nan column": {
    "in": "902cfbc012476211b10fc4aede80ddb4142eda22cfc0922dc464e0044bf6062c",
    "out": "ac1f758cc63143b8dcf93d39b06823b445002653a873f752d591f69ab2c23d89"

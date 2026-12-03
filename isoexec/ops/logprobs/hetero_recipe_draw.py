@@ -35,6 +35,13 @@ t = 0 or t = 1 with no logits processing (min_p, top-k / top-p, penalties, logit
 min_tokens, thinking budget, custom processors), no structured output, no speculative decoding, no batch-sharded
 sampling, vLLM's own ``Sampler`` with fp32 noise, and an explicit seed on every t = 1 row. Temperature, top-k / top-p
 and min_p are vLLM kernels (a Triton divide, sorts, a FlashInfer sampler with its own RNG) no recipe states.
+
+Not drawn, recorded here: the top-N alternative columns a request with ``logprobs=N`` gets (vLLM
+``compute_topk_scores``: ``torch.topk`` of the raw fp32 row; their values are the log-softmax recipe's full row at
+those columns). Among equal values the ORDER and the membership at the N boundary are torch's sort, which states
+no tie rule (measured on B200: not lowest-column first; the same for a row alone and in batches of 2 to 512). The
+class carries them across devices by the bundle hash only (``draw_battery.alternatives``). ``logprobs=-1``
+consumers index the row by column (``integrations/full_distribution.py``), so its order does not reach them.
 """
 
 from __future__ import annotations
@@ -67,7 +74,8 @@ GATHERED_GUMBEL_SHA256 = "cf04a7443ff342cf4877c720103552b9f5d7546636185c3e274cd2
 def constants() -> dict:
     return {"recipe": RECIPE_ID, "impl": IMPL_ID, "version": VERSION, "tie_break": TIE_BREAK,
             "temperatures": list(TEMPERATURES), "noise": NOISE, "seed": "explicit per request",
-            "partial_nan_rows": "no claim", "head": logprobs_recipe.SHARD_SAMPLE_IMPL,
+            "partial_nan_rows": "no claim", "alternatives": "torch.topk of the raw fp32 row; ties: torch's order",
+            "head": logprobs_recipe.SHARD_SAMPLE_IMPL,
             "gathered": {"triton": GATHERED_TRITON, "vllm_gumbel_sha256": GATHERED_GUMBEL_SHA256}}
 
 

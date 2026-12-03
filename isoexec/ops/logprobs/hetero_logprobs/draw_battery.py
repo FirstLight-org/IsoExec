@@ -11,8 +11,9 @@ recipe's vocab-parallel head, ``logprobs_sm90/csrc/shard_sample.cu``, built per 
                across batch sizes (needs ``ISOEXEC_OP_CLASS`` set: the GEMM is the class's ``mm``)
 ``scenarios``  hashes of a fixed corpus at the 27B vocabulary -- the head's (token, logprob, rank) with every TP world
                asserted equal first, the noise over all 2^32 hash outputs, and vLLM's gathered draw on rows the recipe
-               makes no claim for (some columns NaN) with its all-NaN column -- compared with the other device's
-               bundle, or written to this device's.
+               makes no claim for (some columns NaN) with its all-NaN column, and the top-N alternative columns of
+               ``logprobs=N`` on tied rows (``alternatives``) -- compared with the other device's bundle, or written
+               to this device's.
 
 Bundles (``oracle/``): ``b200_draw_bitwise.json`` written on a B200, ``h100_draw_isoexec.json`` written on an H100
 (``write_bundle(side, path)``). Each side's test compares its records with the OTHER device's file.
@@ -78,6 +79,19 @@ def gathered(side: Side, x: torch.Tensor, req, rtemp, seed, pos, temperature=Non
     ranks = torch.empty(x.shape[0], dtype=torch.int64, device="cuda")
     vlp._ranks_kernel[(x.shape[0],)](ranks, xf, xf.stride(0), tok, x.shape[1], BLOCK_SIZE=8192)
     return tok, lp, ranks
+
+
+def alternatives(x: torch.Tensor, ks=(1, 5, 20, V)) -> list[torch.Tensor]:
+    """The top-N alternative columns vLLM returns with ``logprobs=N`` (``compute_topk_scores``: ``torch.topk`` of the
+    fp32 row), for each N in ``ks``; each row's columns are asserted the same when the row is ranked alone (batch
+    composition). Among equal values the order and the membership at the N boundary are torch's, not the recipe's."""
+    xf, out = x.float(), []
+    for k in ks:
+        ids = torch.topk(xf, k, dim=-1).indices
+        for r in (0, x.shape[0] - 1):
+            assert C.same(torch.topk(xf[r:r + 1], k, dim=-1).indices[0], ids[r]), ("alternatives vs batch", k, r)
+        out.append(ids)
+    return out
 
 
 def nan_column(vocab: int = V) -> int:
@@ -330,6 +344,8 @@ def run_records(side: Side) -> dict:
         records[f"head|V={V}|rows=16|partial-nan"] = {"in": C.sha(x, *rq), "out": C.sha(*head(side, x.cuda(), 1, *_cuda(*rq), nan_col))}
         records[f"gathered|V={V}|rows=16|partial-nan"] = {"in": C.sha(x, *rq),
                                                           "out": C.sha(*gathered(side, x.cuda(), *_cuda(*rq)))}
+        x = _ties("sc-ties", 48)
+        records[f"alternatives|V={V}|rows=48|ties|k=1,5,20,V"] = {"in": C.sha(x), "out": C.sha(*alternatives(x.cuda()))}
     records[f"gathered|V={V}|all-nan column"] = {"in": C.sha(torch.tensor([V])), "out": C.sha(torch.tensor([nan_col]))}
     table, _ = noise_table(side)
     records["noise|x=0|every uint32 hash output"] = {"in": C.sha(torch.tensor([0, 1 << 32])), "out": table}
@@ -354,5 +370,5 @@ def write_bundle(side: Side, path) -> dict:
     return {"records": len(records), "path": str(path)}
 
 
-__all__ = ["gathered", "head", "head_chain", "nan_column", "noise_table", "recipe_record", "requests", "run_records",
+__all__ = ["alternatives", "gathered", "head", "head_chain", "nan_column", "noise_table", "recipe_record", "requests", "run_records",
            "scenarios", "vs_vllm", "write_bundle"]
