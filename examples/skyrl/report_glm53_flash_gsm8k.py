@@ -15,10 +15,14 @@ import math
 from pathlib import Path
 import re
 import statistics
+import sys
 
 from glm53_flash_observer.check_events import check
 from glm53_flash_observer.check_placement import read as actual_placement
-from isoexec.runtimes.environment import NODE_ENVIRONMENT
+
+# The report judges a comparison with the IsoExec checkout it ships in, never another isoexec the runtime may resolve.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from isoexec.runtimes.environment import NODE_ENVIRONMENT  # noqa: E402
 
 
 BF16_INDEX = "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f"
