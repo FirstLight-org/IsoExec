@@ -121,10 +121,9 @@ by nothing.
 
 That `wgmma`'s K16 step is the `mma.sync` K16 step is a fact about H100 (held by the battery: the Hopper and
 the portable execution each reproduce the literal reference on the whole corpus and each other on every entry
-of the side). That `tcgen05`'s accumulating K16 step is the `mma.sync` K16 step is a fact about B200 that NO
-RUN HAS MEASURED YET: `../tc_facts` measures it first, then the Blackwell battery requires the tcgen05
-execution to equal the literal reference, the portable source and the Hopper-written bundle
-(`gdn_sm100_90/tests/test_tcgen05_gpu.py`).
+of the side). That `tcgen05`'s accumulating K16 step is the `mma.sync` K16 step is a fact about B200, measured
+there by `../tc_facts` (every fact passes); the Blackwell battery then requires the tcgen05 execution to equal
+the literal reference, the portable source and the Hopper-written bundle (`gdn_sm100_90/tests/test_tcgen05_gpu.py`).
 
 ## 2. `hetero_conv_v1`
 
@@ -159,7 +158,7 @@ tree; "this tree" = produced by `../battery.py` on an H100 and written to `../or
 |---|---|---|---|
 | `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` | every `CHAIN` | the instruction of the literal reference, of decode, the Gram rows and the solve on both sides, and of every chain of the portable witness; the same PTX on both arches | Committed: `ops/mm/hetero_gemm/oracle/b200_gemm_bitwise.json` holds 557 records written on a B200, each with the hash of the `mma.sync` K16-chain reference (`gemm/reference/ref_gemm.cu`, this exact instruction) run there; `ops/mm/mm_sm90_100/tests/test_b200_oracle_gpu.py` requires the sm_90a build of that reference to reproduce every one on Hopper (kinds: 489 normal, 34 wide, 34 zeros_neg). `ops/attention/hetero_attn/oracle/b200_attn_bitwise.json` (152 records) does the same for the attention reference and decode kernels. `ops/mm/hetero_gemm/kernels/RECIPE.md` cites A2-B (wgmma = tcgen05 on ~2.47 M seeded K16 updates; `mma.sync` matches both). |
 | `wgmma.mma_async.sync.aligned.m64nNk16.f32.bf16.bf16` | chunk-form `CHAIN`s of the Hopper execution | Hopper only: never compared across devices. It must equal the `mma.sync` chain it stands for ON H100 | This tree: the Hopper execution and the portable execution each reproduce the literal reference (which executes `mma.sync`) on the whole corpus on an H100, and each other on every entry of the side (`battery.cross_execution`). Committed: the hetero GEMM's sm_90a `wgmma` kernel and its `mma.sync` reference agree with each other and with the B200 records on Hopper (`ops/mm/mm_sm90_100/tests/test_b200_oracle_gpu.py`). |
-| `tcgen05.mma.cta_group::1.kind::f16` (M 64, N 16/32/64/128, accumulating; `tcgen05.st` / `tcgen05.ld` 16x256b) | chunk chains of the Blackwell execution | Blackwell only. It must equal the `mma.sync` chain it stands for ON B200; the Hopper side's `wgmma` chain equals the same `mma.sync` chain on H100, and `mma.sync` is the instruction with cross-device evidence | NONE YET. Written and compiled for sm_100a on a Hopper host; `../tc_facts/run.py` (lane map, fragment layout, three descriptor forms, accumulating step == `mma.sync` step on five operand kinds and four seed kinds, swap, zero pair, zero step, no `-0`) and `gdn_sm100_90/tests/test_tcgen05_gpu.py` are the Blackwell host's first runs. Committed precedent for the instruction itself: the hetero GEMM and attention sm100 kernels issue `tcgen05.mma kind::f16` K16 steps (accumulate-off first step) and agree with their `mma.sync` references on a B200 |
+| `tcgen05.mma.cta_group::1.kind::f16` (M 64, N 16/32/64/128, accumulating; `tcgen05.st` / `tcgen05.ld` 16x256b) | chunk chains of the Blackwell execution | Blackwell only. It must equal the `mma.sync` chain it stands for ON B200; the Hopper side's `wgmma` chain equals the same `mma.sync` chain on H100, and `mma.sync` is the instruction with cross-device evidence | This tree, on a B200: `../tc_facts/run.py` (lane map, fragment layout, three descriptor forms, accumulating step == `mma.sync` step on five operand kinds and four seed kinds, swap, zero pair, zero step, no `-0`) passes every fact, and `gdn_sm100_90/tests/test_tcgen05_gpu.py` holds the tcgen05 execution equal to the literal reference on the corpus and to the portable source on every entry of the side, with its invariance matrix at the full tier. Committed precedent for the instruction itself: the hetero GEMM and attention sm100 kernels issue `tcgen05.mma kind::f16` K16 steps (accumulate-off first step) and agree with their `mma.sync` references on a B200 |
 | fp32 `add_rn` / `mul_rn` / `fma_rn` / `div_rn`, bf16 narrowing | scalar steps | IEEE operations with an explicit rounding mode: one correct result. `--fmad=false` (no contraction), no FTZ, `-prec-div=true` | by definition (`div_rn` is lowered through `MUFU.RCP` plus a correction and is also swept, as the sigmoid) |
 | `__frsqrt_rn`, `expf`, `log1pf`, `__fdividef` | l2 norm, gates, decays, SiLU | not IEEE operations: compiler / libdevice sequences over `MUFU.RSQ`, `MUFU.EX2`, `MUFU.RCP` plus IEEE operations; the sequence is the toolkit's, the units are the device's | Committed outside this repository (`project-x-het/alloy-portable-numerics/results/SFU-X/report.md`): 56 of 56 functions, among them `rsqrt`, libdevice `expf` / `log1pf`, `__fdividef`, identical on H100 and B200 on all 2^32 inputs, at CUDA 13.2.51. This tree: exhaustive 2^32 sweeps of `exp`, `log1p`, `rsqrt`, softplus, sigmoid, SiLU, reciprocal and a paired `__fdividef`, fingerprints in the oracle for the Blackwell host to reproduce. |
 
@@ -170,14 +169,16 @@ literal reference on that device; the fast kernels against the Hopper hashes; th
 
 ### Not covered
 
-1. **Nothing in this tree has run on a Blackwell device.** The sm_100a extensions compile and load; every
-   statement about B200 behaviour of these kernels is inference from the evidence above until the Blackwell
-   battery has run. This holds with more weight for the tcgen05 execution, the Blackwell side's deployed
-   path: its tensor-memory lane map for M = 64, the 16x256b fragment layout, the three descriptor forms and
-   the chain protocol (seed stores of four warps, one issuing thread, a commit barrier, loads of four warps)
-   were written from the pinned CUTLASS headers and the vendored sm100 GEMM / attention kernels and have never
-   executed. `tc.cuh` lists them (A1-A5) and `../tc_facts/run.py` measures each. Its speed is unknown: one
-   tensor-memory store and load per chain, and a 256-column allocation per chunk CTA, are correctness-first.
+1. **The B200 evidence is the Blackwell battery's.** The tcgen05 execution, the Blackwell side's deployed path,
+   was written from the pinned CUTLASS headers and the vendored sm100 GEMM / attention kernels: its
+   tensor-memory lane map for M = 64, the 16x256b fragment layout, the three descriptor forms and the chain
+   protocol (seed stores of four warps, one issuing thread, a commit barrier, loads of four warps). `tc.cuh`
+   lists them (A1-A5); `../tc_facts/run.py` measures each on a B200 and the Blackwell battery
+   (`gdn_sm100_90/tests`) holds the kernels to the literal reference, the portable source and the invariance
+   matrix there. The protocol as first written hung every chunk-form launch on its first B200 run (the commit's
+   full-warp elect reached by one thread; a completion barrier re-initialised for every chain): it now commits
+   from the issuing thread and carries each warpgroup's barrier phase. One tensor-memory store and load per
+   chain, and a 256-column allocation per chunk CTA, are correctness-first.
 2. **Operand classes of the K16 evidence.** The committed cross-device records are GEMM and attention operands
    (dense, a few zero / wide-exponent kinds). GDN adds seeded chains on arbitrary fp32 accumulators, triangular
    operands with many exact `+0`, subnormal bf16 operands and cancelling products. On H100 these are exercised

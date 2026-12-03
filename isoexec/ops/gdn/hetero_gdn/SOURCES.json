@@ -245,14 +245,14 @@
   },
   {
    "file": "core_sm90/tc.cuh",
-   "sha256": "fde584202e795b0ebeeff19a15ffb3749af75c573b4f5c03e9166719904a9336",
+   "sha256": "1dcbd5645795d1a8c9fcd5ba00a2dd1214e2c1b7768d54d87529e597b1e7991e",
    "origin": null,
    "origin_commit": null,
    "origin_sha256": null
   },
   {
    "file": "RECIPE.md",
-   "sha256": "dbb327bbab2299ac5bcba5f49bc4c3fabc75d2c8cca6774689ffc4339de0df1c",
+   "sha256": "7c9b92bedf997a085fbdf237bf2806713296b637e78efc1882ebf79ffc1e8d3b",
    "origin": null,
    "origin_commit": null,
    "origin_sha256": null

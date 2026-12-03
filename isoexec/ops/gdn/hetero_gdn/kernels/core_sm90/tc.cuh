@@ -12,15 +12,18 @@
 // (core_sm90/tile.cuh): a [ROWS][64] bf16 tile with a 1024-byte aligned base whose row r keeps 16-byte chunk c at
 // chunk position c ^ (r & 7) is the hardware's 128-byte-swizzle layout.
 //
-// ASSUMPTIONS a Blackwell device must confirm before anything built on this header is trusted (tc_facts/run.py
-// measures each; nothing here has executed on the host that wrote it):
+// ASSUMPTIONS a Blackwell device must confirm before anything built on this header is trusted. tc_facts/run.py
+// measures A1-A4 and one chain of A5 on a B200; the kernels' many chains per CTA (A5 with the carried phase) are
+// held by the Blackwell battery (gdn_sm100_90/tests). The first B200 run of the protocol as first written hung
+// (see tc_commit and tc_cta_begin):
 //   A1  M = 64 accumulator rows: row r is tensor-memory lane 32 (r / 16) + r % 16, i.e. warp q of the issuing
 //       warpgroup owns rows 16 q .. 16 q + 15 in its lanes 0 .. 15 (`tc_lane_of_row`); column n is column n.
 //   A2  the three descriptor forms below are read by tcgen05.mma as wgmma reads their Hopper counterparts.
 //   A3  one accumulating tcgen05.mma step is one mma.sync.m16n8k16 step on the same accumulator, per element.
 //   A4  tcgen05.st / tcgen05.ld in the 16x256b shape move the mma.sync accumulator fragment (`tc_st_frag`).
 //   A5  the chain protocol (`TcChain`): seed stores of four warps -> one issuing thread -> loads of four warps,
-//       ordered by the fences, a named barrier of the warpgroup and the issuing thread's commit barrier.
+//       ordered by the fences, a named barrier of the warpgroup and the issuing thread's commit barrier (one
+//       per warpgroup, initialised once per CTA, its phase parity carried from chain to chain).
 #pragma once
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -82,9 +85,12 @@ __device__ __forceinline__ void tc_mma(uint32_t taddr, uint64_t adesc, uint64_t 
                "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n\t}\n" ::"r"(taddr),
                "l"(adesc), "l"(bdesc), "r"(idesc_hi), "r"(uint32_t(accumulate)) : "memory");
 }
-// The issuing thread announces every step issued so far on `barrier` (one arrival).
+// The issuing thread announces every step it has issued so far on `barrier` (one arrival, once they complete).
+// Issued by that ONE thread alone: cutlass::arch::umma_arrive wraps the same instruction in elect_one_sync(), a
+// full-warp elect.sync that a single active lane never completes (every chain hung on a B200).
 __device__ __forceinline__ void tc_commit(cutlass::arch::ClusterTransactionBarrier *barrier) {
-  cutlass::arch::umma_arrive(reinterpret_cast<uint64_t *>(barrier));
+  asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(tc_smem_u32(barrier))
+               : "memory");
 }
 
 // A warp reads / writes the 32 tensor-memory lanes of its quarter (warp index mod 4), 16 columns a call.
@@ -152,8 +158,13 @@ __device__ __forceinline__ void tc_ld_frag(uint32_t taddr, float (&d)[NR]) {
 // ------------------------------------------------------------------------------------------ the chain protocol
 // A warpgroup's chain: every thread stores its seed fragment, ONE thread (the warpgroup's thread 0) issues the
 // K16 steps, every thread loads the result fragment. A warpgroup shares its CTA with other warps, so its threads
-// meet at a named barrier of their own (8 + warpgroup, 128 threads), not at a CTA-wide one. Only the issuing
-// thread touches the completion barrier, which it re-initialises for every chain: no phase is carried.
+// meet at a named barrier of their own (8 + warpgroup, 128 threads), not at a CTA-wide one. Each warpgroup has
+// ONE completion barrier (expected arrivals 1), initialised once at kernel entry (`tc_cta_begin`); only its
+// issuing thread commits to it and waits on it, and that thread carries the parity of the next phase
+// (`TcCta::phase`): chain k of a warpgroup completes the barrier's phase k, and its wait is for parity k & 1.
+// Every `tc_issued` is therefore followed by the same warpgroup's `tc_finish` before its next chain starts --
+// a chain is skipped whole or not at all (fused.cu's zero-start chunk skips both) -- so at most one phase is
+// ever pending and the parity cannot alias an older one.
 //
 //   tc_seed(c, col, d) ...   every thread: the seed(s) of the chain's accumulator(s) -> tensor memory
 //   tc_seeded(c)             every thread: the stores are complete and visible to the issuing thread
@@ -165,19 +176,29 @@ using TcBarrier = cutlass::arch::ClusterTransactionBarrier;
 struct TcCta {            // per CTA, static shared memory
   uint64_t done[2];       // one completion barrier (a TcBarrier's storage) per warpgroup
   uint32_t base;          // the CTA's tensor-memory allocation
+  uint32_t phase[2];      // per warpgroup: the parity its next chain's completion waits for (its issuer's only)
 };
 static_assert(sizeof(TcBarrier) == sizeof(uint64_t), "a barrier is one 64-bit word of shared memory");
 __device__ __forceinline__ TcCta &tc_cta() {
   __shared__ TcCta cta;
   return cta;
 }
-// Kernel entry (every thread of the CTA, before any chain): `cols` tensor-memory columns, a power of two >= 32.
-// Warpgroup g's chains use columns [128 g, 128 g + 128).
+// Kernel entry (every thread of the CTA, before any chain): `cols` tensor-memory columns, a power of two >= 32,
+// and both warpgroups' completion barriers, initialised here ONCE (re-initialising the barrier before every chain
+// left an issuing thread waiting forever in kernels with several chains per CTA on a B200). Warpgroup g's chains
+// use columns [128 g, 128 g + 128).
 __device__ __forceinline__ void tc_cta_begin(int cols) {
   if ((threadIdx.x >> 5) == 0) {
     cute::TMEM::Allocator1Sm().allocate(cols, &tc_cta().base);
     cute::TMEM::Allocator1Sm().release_allocation_lock();
     tc_fence_before_sync();
+  }
+  if (threadIdx.x == 0) {
+    reinterpret_cast<TcBarrier *>(&tc_cta().done[0])->init(1);
+    reinterpret_cast<TcBarrier *>(&tc_cta().done[1])->init(1);
+    tc_cta().phase[0] = 0;
+    tc_cta().phase[1] = 0;
+    cutlass::arch::fence_barrier_init();
   }
   __syncthreads();
   tc_fence_after_sync();
@@ -214,11 +235,7 @@ __device__ __forceinline__ void tc_seeded(const TcChain &c) {
   tc_wait_st();
   tc_fence_before_sync();
   tc_wg_sync(c.wg);
-  if (c.issuer) {
-    tc_fence_after_sync();
-    c.done->init(1);
-    cutlass::arch::fence_barrier_init();
-  }
+  if (c.issuer) tc_fence_after_sync();
 }
 __device__ __forceinline__ void tc_step(const TcChain &c, int col, uint64_t adesc, uint64_t bdesc, uint32_t idesc_hi) {
   tc_mma(c.taddr + col, adesc, bdesc, idesc_hi, true);   // the class's rule: every step accumulates
@@ -228,7 +245,9 @@ __device__ __forceinline__ void tc_issued(const TcChain &c) {
 }
 __device__ __forceinline__ void tc_finish(const TcChain &c) {
   if (c.issuer) {
-    c.done->wait(0);
+    const uint32_t parity = tc_cta().phase[c.wg];
+    c.done->wait(parity);
+    tc_cta().phase[c.wg] = parity ^ 1u;
     tc_fence_before_sync();
   }
   tc_wg_sync(c.wg);
