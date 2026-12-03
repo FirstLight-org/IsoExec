@@ -336,3 +336,47 @@ def test_package_components_place_once_beside_a_release_moe(monkeypatch, side):
     if side == "trainer":      # without a placement the trainer still refuses an unknown kind
         with pytest.raises(Exception, match="trainer binding does not support"):
             _binding.bind_trainer_ops(_graph_module(_Own(), "x"), tp_group=one)
+
+
+def test_ep_replicas_contribute_once_to_megatron_optimizer_norm():
+    from megatron.core.optimizer.optimizer import MegatronOptimizer, copy_optimizer_param_metadata
+    from megatron.core.optimizer.optimizer_config import OptimizerConfig
+    from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
+
+    def optimizer_view(p):
+        shard = torch.nn.Parameter(p.detach().float().clone())
+        copy_tensor_model_parallel_attributes(shard, p)
+        copy_optimizer_param_metadata(shard, p)
+        shard.grad = p.grad.float().clone()
+        return shard
+
+    # TP4 / EP32 / ETP1 on 32 ranks (the four-node trainer): every EP rank holds one routed expert and the same
+    # summed gradient of an EP-replicated tensor (router, shared expert). The pinned optimizer's norm filter sees
+    # the FP32 main shards; the replicated tensor must enter the global norm once, the routed experts once each.
+    old_squared = corrected_squared = canonical_squared = 0.
+    for rank in range(32):
+        layer = torch.nn.Module()
+        layer.router = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+        layer.expert = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+        layer.router.ep_replicated = True
+        for p in layer.parameters():
+            p.allreduce = False
+        layer.router.grad = torch.tensor([3.], dtype=torch.bfloat16)
+        layer.expert.grad = torch.tensor([1.], dtype=torch.bfloat16)
+        opt = SimpleNamespace(config=OptimizerConfig(),
+                              tp_group=dist.ProcessGroup(rank % 4, 4), expert_tp_group=dist.ProcessGroup(0, 1))
+
+        def squared():
+            shards = [optimizer_view(p) for p in layer.parameters()]
+            grads = MegatronOptimizer._filter_grads_for_norm(opt, shards)
+            return sum(g.double().square().sum().item() for g in grads)
+
+        old_squared += squared()
+        _binding.set_expert_parallel_attributes(layer, ep_rank=rank)
+        corrected_squared += squared()
+        canonical_squared += 1. + (9. if rank == 0 else 0.)
+        assert layer.router.requires_grad and layer.router.allreduce is False
+        assert torch.equal(layer.router.grad, torch.tensor([3.], dtype=torch.bfloat16))
+        assert not getattr(layer.expert, "shared", False)
+    assert old_squared == 320.
+    assert corrected_squared == canonical_squared == 41.

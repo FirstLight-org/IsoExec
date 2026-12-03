@@ -297,7 +297,7 @@ def set_sequence_parallel_attributes(graph_module: fx.GraphModule) -> None:
                 parameter.sequence_parallel = True
 
 
-def set_expert_parallel_attributes(graph_module: fx.GraphModule) -> None:
+def set_expert_parallel_attributes(graph_module: fx.GraphModule, *, ep_rank: int) -> None:
     """Mark held experts so Megatron DDP reduces them over the expert DP group.
 
     Megatron treats ``allreduce=False`` Parameters as expert-parallel; set it
@@ -311,6 +311,14 @@ def set_expert_parallel_attributes(graph_module: fx.GraphModule) -> None:
                 parameter.allreduce = False
     for _, owner in _placement_bound(graph_module):
         mark_declared_experts(owner)
+    # DDP already receives the complete gradient at each EP replica. At ETP=1
+    # its default expert-TP duplicate filter keeps every copy in the global
+    # norm. Megatron's shared-parameter marker excludes redundant norm entries
+    # while retaining local gradients, clipping, updates, checkpoint and sync.
+    if ep_rank != 0:
+        for parameter in graph_module.parameters():
+            if getattr(parameter, "ep_replicated", False):
+                parameter.shared = True
 
 
 def verify_ep_marks(graph_module: torch.nn.Module) -> int:

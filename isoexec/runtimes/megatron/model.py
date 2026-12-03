@@ -256,7 +256,7 @@ class MegatronModel(MegatronModule):
         if sp:
             set_sequence_parallel_attributes(self.graph_module)
         if placement is not None and placement.ep.size > 1:
-            set_expert_parallel_attributes(self.graph_module)
+            set_expert_parallel_attributes(self.graph_module, ep_rank=placement.ep.rank)
         verify_ep_marks(self.graph_module)
         self.training = self.graph_module.training
         self._activation_checkpoint_regions: tuple = ()
