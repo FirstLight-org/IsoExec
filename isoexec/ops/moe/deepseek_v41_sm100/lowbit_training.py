@@ -1,0 +1,274 @@
+"""Trainer form of the V4.1 low-bit MoE (``mega_lowbit``): the forward IS the rollout's kernel, the backward is the BF16
+recipe's straight-through backward on the exact decodes, no atomics.
+
+Forward (bits unchanged): router_sm100 ``route_fused`` (the same ids and weights as the engine's ``route`` / MegaGate
+under the same weight rule ``renorm``, default native's) and the canonical FP8 x FP4 MegaMoE (``mega_lowbit.experts``,
+one call per workspace chunk). After each call the per-slot UNWEIGHTED BF16 routed outputs ``y_e`` (``expert_outputs``)
+are copied out: the routing weight applies after FC2, so ``d w[t, s] = <g[t], y_e[s, t]>`` needs no recompute.
+
+Backward (straight-through at every quantizer: ``q_fi`` of x, the routed FC2 input's rule, the shared FC2 input's
+``q_fi``, every BF16 rounding of the forward; ``docs/v41-lowbit-plan.md`` section 5 L3):
+
+* routing plan (moe_sm100 ``route``) over the saved ids, the shared expert as slot k (id E, weight 1.0);
+* FC1 RECOMPUTE: gate | up = ``x_q`` @ W13_deq^T in FP32 (``rows.dgrad``: mm_sm100/general, one ascending K chain per
+  output), ``x_q`` = the decoded ``q_fi(x)`` the forward's FC1 read (``mx_quantize`` rule fi: FlashInfer's bytes),
+  so the SwiGLU derivative is taken at the forward's point up to the FP32 accumulation order;
+* each route's expert-output gradient ``dE = bf16(w g)`` (the weight applies after FC2; shared rows ``w = 1``: g), then
+  the BF16 recipe's backward body (``training._Train``) on the masters with weight 1: ``dh = dE W2`` (``rows.dgrad``),
+  ``act_backward_weighted(dh, gate|up, 1)`` (the clamp masks; ``h = bf16`` of the UNWEIGHTED pre-quantization SwiGLU),
+  ``dW2 = dE^T h``, ``dW13 = (dg | du)^T x`` on the pre-quantization BF16 rows (``rows.wgrad``: mm_sm100/general's
+  K-segment tree over the token axis), FC1 dgrad, router_sm100 ``route_backward(renorm)`` from ``dp = <g, y_e>``, and
+  the token gradient as moe_sm100's fixed-order fold over (routed rows in ascending expert id, shared row, router dx),
+  one BF16 rounding.
+
+The masters ``gate_up [E + 1, 2I, H]`` / ``down [E + 1, H, I]`` (shared last) are ``W_deq``: the caller's ``packed``
+operands must encode exactly their values (a decoded release, or L4's requantization written back as the decode); the
+gradient of ``W_deq`` is the masters' (``dL/dmaster = dL/dW_deq``).
+
+EP > 1 (``ep_moe_train_lowbit``): the forward is the low-bit MegaMoE over the EP group on this rank's home rows; the
+backward rebuilds the fixed-order exchange plan (``moe/ep_fixed_order``) from the saved ids, ships each route's BF16 x
+row and g row to its owner, the owner recomputes ``q_fi`` (row-local, so the same bytes) and FC1 and runs the same body
+on its local experts; dX and dp return home, the router backward and the fold run at home, and the replicated router and
+shared-expert gradients are summed in fixed EP-rank order (``reduce_replicated_grads``). dx and every owned expert's
+gradients are those of the single-rank program on the concatenated batch (owner rows keep global token order).
+"""
+from __future__ import annotations
+
+import torch
+
+from . import mega_lowbit as ml
+from . import rows as cs
+from .mega import chunks
+from .packing import save_operands, saved_operands
+from .spec import ROUTING
+
+RECIPE = "deepseek_v41_moe_lowbit_ste_v1"
+#: router_sm100's weight rule; the rollout's selection (``mega.route_select``) must use the same one.
+RENORM = "native"
+
+
+def _router():
+    from isoexec.ops.moe.router_sm100 import ops as router
+    return router
+
+
+def route(x, router_w, bias, *, top_k, routed_scale, renorm=RENORM):
+    """``(ids [T, k+1] int32 (shared id E last), weights [T, k+1] fp32, logits [T, E] fp32)``: router_sm100's fused
+    selection (``route``'s table: the same logits program) with the logits its backward recomputes the selection
+    from."""
+    with torch.no_grad():
+        return _router().route_fused(x.contiguous(), router_w, routing=ROUTING, top_k=top_k, expert_bias=bias,
+                                     routed_scale=routed_scale, num_shared=1, return_logits=True, renorm=renorm)
+
+
+def fi_decode(x):
+    """``q_fi(x)`` decoded to BF16 (exact: an E4M3 code times its block's power of two): the values the forward's FC1
+    multiplied (FlashInfer ``mxfp8_quantize``'s bytes, ``mm/deepseek_fp8_sm100.ops.quantize(rule="fi")``)."""
+    from isoexec.ops.mm.deepseek_fp8_sm100 import ops as dense
+    M, K = x.shape
+    if M == 0:
+        return x.clone()
+    codes, packed = dense.quantize(x.contiguous(), "fi")
+    s = torch.exp2(dense.scale_bytes(packed, K).float() - 127.0)              # UE8M0 [M, K / 32]: exact powers of two
+    return (codes.view(M, K // 32, 32).float() * s.unsqueeze(-1)).view(M, K).to(torch.bfloat16)
+
+
+def experts_with_outputs(ws, x, ids, weights, packed, *, limit, width=None):
+    """``mega_lowbit.experts`` over ``x [n, H]`` (one call per workspace chunk; every EP rank passes the same
+    ``width``), returning ``(y [n, H] bf16, y_e [k, n, H] bf16)``: the output and each routed slot's unweighted BF16
+    expert output, copied from the combine buffer after each chunk (``expert_outputs``)."""
+    n, H, k = x.size(0), ws.hidden, ws.top_k
+    width = n if width is None else int(width)
+    y = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
+    ye = torch.empty((k, n, H), dtype=torch.bfloat16, device=x.device)
+    start = 0
+    for per in chunks(width, ws.cap):
+        take = max(0, min(n, start + per) - start)
+        sl = slice(start, start + take)
+        out = ml.experts(ws, x[sl], ids[sl], weights[sl], packed, limit=limit, width=per)
+        if take:
+            y[sl].copy_(out[:take])
+            ye[:, sl].copy_(ml.expert_outputs(ws, take)[:k])
+        start += per
+    return y, ye
+
+
+def weight_grads(dy, ye):
+    """``dp [T, k]`` fp32: ``<g[t], y_e[s, t]>`` per routed slot, one batched mm_sm100/general GEMM (batch = token,
+    ``[1, H] x [H, k]``): one ascending K chain per output, so each token's value is independent of the batch (EP
+    homes give the single-rank bits); no atomics."""
+    T, k = dy.size(0), ye.size(0)
+    if T == 0:
+        return torch.empty((0, k), dtype=torch.float32, device=dy.device)
+    return cs._general().bmm(dy.unsqueeze(1), ye.permute(1, 2, 0), out_dtype=torch.float32).view(T, k)
+
+
+def expert_backward(x_rows, dY, gp, gu, dn, offsets, limit):
+    """The routed / shared experts' straight-through backward on grouped rows: ``x_rows [R, H]`` the pre-quantization
+    BF16 rows, ``dY [R, H]`` bf16 the output gradient g of each route's token, ``gp [R]`` fp32 the route weights (shared
+    rows 1.0), masters ``gu [G, 2I, H]`` / ``dn [G, H, I]``. Returns ``(dx_rows fp32 [R, H], d_gu, d_dn)``."""
+    G = gu.size(0)
+    dE = torch.mul(dY.float(), gp.view(-1, 1)).to(torch.bfloat16)            # d(expert out) = w g
+    proj = cs.dgrad(fi_decode(x_rows), gu.transpose(1, 2), offsets)          # FC1 recompute, FP32 [R, 2I]
+    dgu, h, _ = cs.act_backward_weighted(cs.dgrad(dE, dn, offsets), proj, torch.ones_like(gp), limit)
+    del proj
+    d_dn = cs.wgrad_into(dE, h, offsets, G, dn.dtype)
+    d_gu = cs.wgrad_into(dgu, x_rows, offsets, G, gu.dtype)
+    return cs.dgrad(dgu, gu, offsets), d_gu, d_dn
+
+
+def _check(x, gate_up, down, packed, ws):
+    from .ops import check
+    check(x, gate_up, down)
+    if not isinstance(packed, ml.Packed) or not isinstance(ws, ml.Workspace):
+        raise TypeError("the low-bit MoE trainer takes mega_lowbit.Packed operands and a mega_lowbit.Workspace")
+
+
+class _LowbitTrain(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, router_w, bias, gate_up, down, cfg):
+        packed, ws, top_k, routed_scale, limit, renorm = cfg
+        T, H = x.shape
+        with torch.no_grad():
+            x = x.contiguous()
+            if T:
+                ids, w, logits = route(x, router_w, bias, top_k=top_k, routed_scale=routed_scale, renorm=renorm)
+                y, ye = experts_with_outputs(ws, x, ids, w, packed, limit=limit)
+            else:
+                ids = w = logits = ye = None
+                y = x.new_empty((0, H))
+        ctx.cfg = (top_k, routed_scale, limit, renorm)
+        ctx.state = (ids, w, logits, ye)
+        save_operands(ctx, x, router_w, bias, gate_up, down)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        from isoexec.ops.moe.moe_sm100 import ops as base
+        x, router_w, bias, gu, dn = saved_operands(ctx)
+        top_k, routed_scale, limit, renorm = ctx.cfg
+        ids, w, logits, ye = ctx.state
+        T, H = x.shape
+        if T == 0:
+            return (torch.zeros_like(x), torch.zeros_like(router_w), None, torch.zeros_like(gu), torch.zeros_like(dn),
+                    None)
+        cs.bind_device(dy)
+        with torch.no_grad():
+            dy = dy.to(torch.bfloat16).contiguous()
+            plan = base.route(ids, gu.size(0))
+            offsets, R = plan.grouped.offsets, plan.grouped.rows
+            x_rows, gp = base.dispatch(x, w, plan)
+            dY, _ = base.dispatch(dy, torch.ones_like(w), plan)              # g of each route row (bytes)
+            rows = torch.empty((R + T, H), dtype=torch.float32, device=x.device)
+            dxe, d_gu, d_dn = expert_backward(x_rows, dY, gp, gu, dn, offsets, limit)
+            rows[:R].copy_(dxe)
+            del dxe, x_rows, dY
+            dxr, dwr, _, _ = _router().route_backward(weight_grads(dy, ye), x, router_w, logits, routing=ROUTING,
+                                                      top_k=top_k, expert_bias=bias, routed_scale=routed_scale,
+                                                      num_shared=1, renorm=renorm)
+            rows[R:].copy_(dxr)                                               # exact bf16 -> fp32 widening
+            tail = torch.arange(R, R + T, dtype=torch.int32, device=x.device)[:, None]
+            dx = cs.fold_rows(rows, torch.cat((plan.combine_rows, tail), 1).contiguous())
+        return dx, dwr.to(router_w.dtype), None, d_gu, d_dn, None
+
+
+def moe_train_lowbit(x, router_w, bias, gate_up, down, packed, ws, *, top_k, routed_scale, limit, renorm=RENORM):
+    """EP = 1: ``[T, H]`` bf16 -> ``[T, H]`` bf16, the rollout's low-bit MegaMoE bits, with the straight-through
+    backward of the module docstring. ``packed`` (``mega_lowbit.pack``) encodes the masters ``gate_up`` / ``down``
+    exactly; ``ws`` a ``mega_lowbit.Workspace`` of this geometry."""
+    _check(x, gate_up, down, packed, ws)
+    if ws.world != 1:
+        raise ValueError("moe_train_lowbit is the EP = 1 form; EP > 1 is ep_moe_train_lowbit")
+    cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm)
+    return _LowbitTrain.apply(x, router_w, bias, gate_up, down, cfg)
+
+
+# ----------------------------------------------------------------------------------------------------- EP > 1
+def _agreed_width(n, group, device):
+    import torch.distributed as dist
+    t = torch.tensor([n], dtype=torch.int64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
+    return int(t.item())
+
+
+class _LowbitEPTrain(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, router_w, bias, gu, dn, cfg):
+        packed, ws, top_k, routed_scale, limit, renorm, emap, comm = cfg
+        T, H = x.shape
+        with torch.no_grad():
+            x = x.contiguous()
+            width = _agreed_width(T, ws.group, x.device)
+            if T:
+                ids, w, logits = route(x, router_w, bias, top_k=top_k, routed_scale=routed_scale, renorm=renorm)
+            else:
+                ids = torch.empty((0, top_k + 1), dtype=torch.int32, device=x.device)
+                w = torch.empty((0, top_k + 1), dtype=torch.float32, device=x.device)
+                logits = None
+            y, ye = experts_with_outputs(ws, x, ids, w, packed, limit=limit, width=width)
+        ctx.cfg = (top_k, routed_scale, limit, renorm, emap, comm)
+        ctx.state = (ids, w, logits, ye)
+        save_operands(ctx, x, router_w, bias, gu, dn)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        from isoexec.ops.moe import ep_fixed_order as epf
+        x, router_w, bias, gu, dn = saved_operands(ctx)
+        top_k, routed_scale, limit, renorm, emap, comm = ctx.cfg
+        ids, w, logits, ye = ctx.state
+        cs.bind_device(dy)
+        T, H = x.shape
+        S = top_k + 1
+        dev = x.device
+        with torch.no_grad():
+            dy = dy.to(torch.bfloat16).contiguous()
+            owner_tab, local_tab = emap.tables(comm.rank, dev)
+            rt = epf._plan_routes(ids, owner_tab, comm)
+            rows_x, lids, probs = epf.dispatch_all(rt, comm, x, local_tab.index_select(0, ids.reshape(-1).long()),
+                                                   w.reshape(-1))
+            r_dY = epf.dispatch_rows(rt, comm, dy)
+            n, G = rows_x.size(0), gu.size(0)
+            l_dx = torch.empty((n, H), dtype=torch.float32, device=dev)
+            d_gu, d_dn = torch.zeros_like(gu), torch.zeros_like(dn)
+            if n:
+                plan = epf.owner_plan(lids, G)
+                x_rows, gp = epf.to_grouped(rows_x, plan), epf.to_grouped(probs, plan)
+                dxe, d_gu, d_dn = expert_backward(x_rows, epf.to_grouped(r_dY, plan), gp, gu, dn,
+                                                  plan.grouped.offsets, limit)
+                l_dx = epf.to_receive_order(dxe, plan)
+                del dxe, x_rows
+            dX = epf.ret(rt, comm, l_dx)
+            if T:
+                hr = rt.home_rows()
+                dxr, dwr, _, _ = _router().route_backward(weight_grads(dy, ye), x, router_w, logits, routing=ROUTING,
+                                                          top_k=top_k, expert_bias=bias, routed_scale=routed_scale,
+                                                          num_shared=1, renorm=renorm)
+                rows = torch.cat((dX, dxr.float()), 0)
+                tail = torch.arange(T * S, T * S + T, dtype=torch.int32, device=dev)[:, None]
+                dx = cs.fold_rows(rows, torch.cat((hr, tail), 1).contiguous())
+            else:
+                dx, dwr = torch.empty_like(x), torch.zeros_like(router_w, dtype=torch.float32)
+            dwr, d_gu, d_dn = epf.reduce_replicated_grads(comm, emap, dwr, d_gu, d_dn)
+            dwr = dwr.to(router_w.dtype)
+        return dx, dwr, None, d_gu, d_dn, None
+
+
+def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws, *, top_k, routed_scale, limit, emap,
+                        comm, renorm=RENORM):
+    """EP = ``ws.world``: this rank's home rows ``x [n, H]`` -> their outputs, the low-bit MegaMoE over the EP group
+    (collective: every rank calls it), with the straight-through backward over the fixed-order exchange (``comm``, a
+    ``moe/ep_fixed_order.DistComm`` of the same group). Local masters / ``packed``: this rank's contiguous experts,
+    shared last (``mega.check_expert_map``). Replicated router and shared gradients are complete on return (summed in
+    fixed EP-rank order); callers must not reduce them over the EP group again."""
+    from .mega import check_expert_map
+    _check(x, gate_up_local, down_local, packed, ws)
+    check_expert_map(emap, ws.world, ws.rank)
+    if comm.size != ws.world or comm.rank != ws.rank:
+        raise ValueError("the exchange and the MegaMoE workspace must be the same EP group")
+    cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, emap, comm)
+    return _LowbitEPTrain.apply(x, router_w, bias, gate_up_local, down_local, cfg)
+
+
+__all__ = ["RECIPE", "RENORM", "ep_moe_train_lowbit", "experts_with_outputs", "expert_backward", "fi_decode",
+           "moe_train_lowbit", "route", "weight_grads"]

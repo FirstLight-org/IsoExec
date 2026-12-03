@@ -65,6 +65,40 @@ def pack(ck):
     return mega_lowbit.pack(ck["w13"], ck["s13"], ck["w2"], ck["s2"], ck["sw13"], ck["ss13"], ck["sw2"], ck["ss2"])
 
 
+def decoded_masters(ck):
+    """The exact BF16 decodes of the checkpoint-layout operands (the trainer's masters ``W_deq``): ``gate_up [E + 1, 2I,
+    H]``, ``down [E + 1, H, I]``, shared last, on ``ck``'s device (an E2M1 / E4M3 value times a power of two: exact in
+    FP32 and in BF16; one expert at a time)."""
+    dev = ck["w13"].device
+    lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0.0, -.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32,
+                       device=dev)
+
+    def exact(v):
+        out = v.to(torch.bfloat16)
+        if not torch.equal(out.float(), v):
+            raise AssertionError("the checkpoint's values are not exact in BF16")
+        return out
+
+    def fp4(w, s):
+        b = w.view(torch.uint8).long()
+        v = torch.stack((lut[b & 15], lut[b >> 4]), -1).flatten(-2)          # the low nibble is the even K index
+        return exact(v * torch.exp2(s.float() - 127).repeat_interleave(32, -1))
+
+    def fp8(w, s):
+        sc = torch.exp2(s.float() - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
+        return exact(w.float() * sc[:w.shape[0], :w.shape[1]])
+
+    E, I2, H = ck["w13"].shape[0], ck["w13"].shape[1], ck["w13"].shape[2] * 2
+    gu = torch.empty((E + 1, I2, H), dtype=torch.bfloat16, device=dev)
+    dn = torch.empty((E + 1, H, I2 // 2), dtype=torch.bfloat16, device=dev)
+    for e in range(E):
+        gu[e] = fp4(ck["w13"][e], ck["s13"][e])
+        dn[e] = fp4(ck["w2"][e], ck["s2"][e])
+    gu[E] = fp8(ck["sw13"], ck["ss13"])
+    dn[E] = fp8(ck["sw2"], ck["ss2"])
+    return gu, dn
+
+
 def rows(T, H, seed, device="cuda", scale=1.0):
     g = torch.Generator(device=device).manual_seed(seed)
     return (torch.randn(T, H, generator=g, device=device) * scale).to(torch.bfloat16)
