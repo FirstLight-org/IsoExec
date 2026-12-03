@@ -65,6 +65,10 @@ if ((wandb)); then
 fi
 export PYTHONPATH="$root:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym${PYTHONPATH:+:$PYTHONPATH}"
 export SKYRL_PYTHONPATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 RAY_DEDUP_LOGS=0
+# Ray counts every /dev/vfio/<N> group as a TPU chip and takes the first accelerator family it finds in a set whose order
+# changes with the process's hash seed. On a GPU host with a VFIO group, about one start in three then registers TPU: 1
+# and no GPU, and the placement group never forms. No TPU chips are visible to this run.
+export TPU_VISIBLE_CHIPS=${TPU_VISIBLE_CHIPS-}
 export RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=${RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES:-2147483648}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8} MKL_NUM_THREADS=${MKL_NUM_THREADS:-8} OPENBLAS_NUM_THREADS=1
 export NVTE_TENSOR_HANDLE_POOL_SIZE_MB=512 VLLM_ALLOW_INSECURE_SERIALIZATION=1 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
