@@ -18,14 +18,15 @@ tokens (native: its sequence-parallel chunk) and routes it with the same synthet
 Per MoE layer and microbatch:
 
 * IsoExec: the fixed-order exchange that ``moe/deepseek_v41_sm100/ep.py`` runs, through ``ep_fixed_order`` as it
-  is. Forward is ``_plan_routes`` (the counts all-to-all), ``dispatch_all`` (BF16 rows, int64 owner-local ids, FP32
-  route weights; the shared slot goes to the home rank itself) and ``ret`` (BF16 roots). Backward is
-  ``dispatch_rows`` (BF16 dY), ``ret`` (BF16 dX rows, the precision native's dispatcher carries them in) and ``ret``
-  (FP32 route-weight gradients). With ``fp8`` in ``--payloads`` the low-bit trainer's exchange
-  (``lowbit_training.ep_moe_train_lowbit`` over ``ep_lowbit.FixedOrder``) is timed too: the forward with E4M3 codes
-  and UE8M0 1x32 scales in place of the BF16 rows, and its straight-through backward, which rebuilds the plan (the
-  counts all-to-all), dispatches the BF16 x rows again with their ids and weights (the owners recompute FC1),
-  dispatches BF16 dY and returns BF16 dX rows (the route-weight gradient is computed at home).
+  is. Forward is ``_plan_routes`` (the counts all-to-all), ``dispatch_all`` (one all-to-all: each route's BF16 row,
+  int32 owner-local id and FP32 route weight packed in one wire row; the shared slot goes to the home rank itself)
+  and ``ret`` (BF16 roots). Backward is ``dispatch_rows`` (BF16 dY) and ``ret_all`` (one all-to-all: BF16 dX rows,
+  the precision native's dispatcher carries them in, with the FP32 route-weight gradients). With ``lowbit`` in
+  ``--payloads`` the low-bit trainer's exchange (``lowbit_training.ep_moe_train_lowbit`` over
+  ``ep_lowbit.FixedOrder``) is timed too: the forward's ``ep_lowbit.route_rows`` over the k routed slots (the shared
+  expert runs at home; the counts all-to-all, then one all-to-all of BF16 rows with int32 owner-local ids) and
+  ``ret`` (BF16 expert outputs); its straight-through backward keeps what each owner received in the forward, so it
+  sends only BF16 ``dE = bf16(w g)`` along the kept routes (``send_ordered``) and returns BF16 dX rows (``ret``).
 * native: Megatron-Core's ``MoEAlltoAllTokenDispatcher`` (SkyRL's ``moe_token_dispatcher_type=alltoall``) with
   identity experts that apply the route weight. Forward is preprocess (the counts all-gather), permute, the token
   and probability all-to-alls and the sort by local expert, then the unsort, the combine all-to-all and the
@@ -89,8 +90,8 @@ def parse(argv=None):
                     help="sequences per optimizer step; microbatches per DP rank = this / DP unless --microbatches")
     ap.add_argument("--microbatches", type=int, default=None, help="one-sequence microbatches per DP rank per step")
     ap.add_argument("--logprob-passes", type=int, default=1, help="forward-only passes per step (old log probs)")
-    ap.add_argument("--payloads", nargs="+", choices=("bf16", "fp8"), default=["bf16", "fp8"],
-                    help="IsoExec forward dispatch payloads (bf16 is always timed)")
+    ap.add_argument("--payloads", nargs="+", choices=("bf16", "lowbit"), default=["bf16", "lowbit"],
+                    help="IsoExec recipes whose exchange is timed (bf16 always)")
     ap.add_argument("--native", choices=("auto", "megatron", "nccl"), default="auto",
                     help="native arm: Megatron's alltoall dispatcher, or plain NCCL collectives of its splits")
     ap.add_argument("--skew-sigma", type=float, default=0.5,
@@ -151,14 +152,15 @@ def default_microbatches(sequences_per_step, dp):
     return -(-sequences_per_step // dp)
 
 
-def wire(hidden, experts, *, fp8=False):
+def wire(hidden, experts):
     """Bytes per row (and per peer for the counts) each pass sends. ``out`` goes home -> owner along the send splits,
     ``back`` owner -> home along the receive splits."""
-    rows = hidden + hidden // 32 if fp8 else 2 * hidden          # E4M3 codes + UE8M0 1x32 scales, or BF16
-    return {"isoexec_forward": {"out": rows + 8 + 4, "back": 2 * hidden, "counts": 8},
-            "isoexec_backward": {"out": 2 * hidden, "back": 2 * hidden + 4, "counts": 0},
-            # low-bit STE: the plan again, x rows + ids + weights and dY out, dX back (dp at home)
-            "isoexec_lowbit_backward": {"out": 4 * hidden + 8 + 4, "back": 2 * hidden, "counts": 8},
+    return {"isoexec_forward": {"out": 2 * hidden + 4 + 4, "back": 2 * hidden, "counts": 8},     # row, id, weight
+            "isoexec_backward": {"out": 2 * hidden, "back": 2 * hidden + 4, "counts": 0},       # dY; dX, dp
+            # low-bit: k routed slots out with an id (the shared expert at home); the STE backward keeps the
+            # forward's rows at each owner: dE out, dX back (dp at home)
+            "isoexec_lowbit_forward": {"out": 2 * hidden + 4, "back": 2 * hidden, "counts": 8},
+            "isoexec_lowbit_backward": {"out": 2 * hidden, "back": 2 * hidden, "counts": 0},
             "native_forward": {"out": 2 * hidden + 4, "back": 2 * hidden, "counts": 8 * experts},
             "native_backward": {"out": 2 * hidden, "back": 2 * hidden + 4, "counts": 0}}
 
@@ -198,16 +200,16 @@ def project(exchange, sums, *, microbatches, moe_layers, logprob_passes):
     for e in exchange:
         p = {"tokens": e["tokens"]}
         arms = [("isoexec", e["isoexec"], iso_sum), ("native", e["native"], nat_sum)]
-        if "isoexec_fp8" in e:
-            arms.insert(1, ("isoexec_fp8", e["isoexec_fp8"], iso_sum))
+        if "isoexec_lowbit" in e:
+            arms.insert(1, ("isoexec_lowbit", e["isoexec_lowbit"], iso_sum))
         for arm, x, rs in arms:
             fwd, bwd = x["forward"]["median_ms"], x["backward"]["median_ms"]
             q = {"exchange": m_l * (fwd + bwd) / 1e3, "forward_only_pass": m_l * fwd / 1e3, "replicated_sum": rs}
             q["step"] = q["exchange"] + logprob_passes * q["forward_only_pass"] + q["replicated_sum"]
             p[arm] = q
         p["ratio"] = _ratio(p["isoexec"]["step"], p["native"]["step"])
-        if "isoexec_fp8" in p:
-            p["ratio_fp8"] = _ratio(p["isoexec_fp8"]["step"], p["native"]["step"])
+        if "isoexec_lowbit" in p:
+            p["ratio_lowbit"] = _ratio(p["isoexec_lowbit"]["step"], p["native"]["step"])
         out.append(p)
     return out
 
@@ -232,10 +234,10 @@ def compare(exchange, projection, max_ratio):
         add(f"exchange_backward@{t}", i["backward"]["median_ms"], n["backward"]["median_ms"], "ms per MoE layer")
         add(f"exchange_layer@{t}", i["forward"]["median_ms"] + i["backward"]["median_ms"],
             n["forward"]["median_ms"] + n["backward"]["median_ms"], "ms per MoE layer")
-        if "isoexec_fp8" in e:
-            add(f"exchange_forward_fp8@{t}", e["isoexec_fp8"]["forward"]["median_ms"], n["forward"]["median_ms"],
-                "ms per MoE layer")
-            add(f"exchange_backward_lowbit@{t}", e["isoexec_fp8"]["backward"]["median_ms"],
+        if "isoexec_lowbit" in e:
+            add(f"exchange_forward_lowbit@{t}", e["isoexec_lowbit"]["forward"]["median_ms"],
+                n["forward"]["median_ms"], "ms per MoE layer")
+            add(f"exchange_backward_lowbit@{t}", e["isoexec_lowbit"]["backward"]["median_ms"],
                 n["backward"]["median_ms"], "ms per MoE layer")
         for phase in ("forward", "backward"):          # the collectives alone, without each arm's local work
             if "a2a_median_ms" in i[phase] and "a2a_median_ms" in n[phase]:
@@ -245,8 +247,9 @@ def compare(exchange, projection, max_ratio):
     add("replicated_grads_per_step", p0["isoexec"]["replicated_sum"], p0["native"]["replicated_sum"], "s per step")
     for p in projection:
         add(f"projected_step@{p['tokens']}", p["isoexec"]["step"], p["native"]["step"], "s per step")
-        if "isoexec_fp8" in p:
-            add(f"projected_step_fp8@{p['tokens']}", p["isoexec_fp8"]["step"], p["native"]["step"], "s per step")
+        if "isoexec_lowbit" in p:
+            add(f"projected_step_lowbit@{p['tokens']}", p["isoexec_lowbit"]["step"], p["native"]["step"],
+                "s per step")
     return rows
 
 
@@ -467,8 +470,6 @@ def exchange(a, shapes, ctx, tokens):
     ids_ext = torch.cat((ids, torch.full((T, 1), E, dtype=ids.dtype)), 1).to(dev)
     probs_ext = torch.cat((w, torch.ones(T, 1)), 1).to(dev)
     x = torch.randn(T, H, device=dev, dtype=torch.bfloat16)
-    codes = torch.randint(0, 255, (T, H), device=dev, dtype=torch.uint8)           # E4M3 bytes
-    scales = torch.randint(118, 136, (T, H // 32), device=dev, dtype=torch.uint8)  # UE8M0 exponents
     rt0 = epf._plan_routes(ids_ext, owner_tab, comm)
     send, recv = list(rt0.send), list(rt0.recv)
     n = sum(recv)
@@ -477,26 +478,38 @@ def exchange(a, shapes, ctx, tokens):
     l_dx = torch.randn(n, H, device=dev, dtype=torch.bfloat16)
     l_dp = torch.randn(n, device=dev, dtype=torch.float32)
 
-    def iso_forward(_, fp8=False):
+    def iso_forward(_):                     # ep.py's _exchange_forward without the router and the experts
         rt = epf._plan_routes(ids_ext, owner_tab, comm)
-        lids = local_tab.index_select(0, ids_ext.reshape(-1))
-        epf.dispatch_all(rt, comm, codes if fp8 else x, lids, probs_ext.reshape(-1))
-        if fp8:
-            epf.dispatch_rows(rt, comm, scales)
+        lids = local_tab.index_select(0, ids_ext.reshape(-1)).int()
+        epf.dispatch_all(rt, comm, x, lids, probs_ext.reshape(-1))
         epf.ret(rt, comm, roots)
         return rt
 
     def iso_backward(rt):
         epf.dispatch_rows(rt, comm, dy)
-        epf.ret(rt, comm, l_dx)
-        epf.ret(rt, comm, l_dp)
+        epf.ret_all(rt, comm, l_dx, l_dp)
 
-    def iso_backward_lowbit(_):
-        rt = epf._plan_routes(ids_ext, owner_tab, comm)
-        lids = local_tab.index_select(0, ids_ext.reshape(-1))
-        epf.dispatch_all(rt, comm, x, lids, probs_ext.reshape(-1))
-        epf.dispatch_rows(rt, comm, dy)
-        epf.ret(rt, comm, l_dx)
+    # low-bit: ep_lowbit.route_rows over the k routed slots (all live here), the outputs back; the STE backward
+    # forms dE = bf16(w g) at home (lowbit_training.expert_grad) and sends it along the kept routes, dX back
+    ids_k, w_k = ids.to(dev), w.to(dev)
+    lid1 = (local_tab.index_select(0, ids_k.reshape(-1)) + 1).to(torch.int32)
+    rtk0 = epf._plan_routes(ids_k, owner_tab, comm)
+    ksend, krecv = list(rtk0.send), list(rtk0.recv)
+    nk = sum(krecv)
+    roots_k = torch.randn(nk, H, device=dev, dtype=torch.bfloat16)
+    l_dx_k = torch.randn(nk, H, device=dev, dtype=torch.bfloat16)
+
+    def low_forward(_):
+        rt = epf._plan_routes(ids_k, owner_tab, comm)
+        epf.dispatch_all(rt, comm, x, lid1)
+        epf.ret(rt, comm, roots_k)
+        return rt
+
+    def low_backward(rt):
+        tok = torch.div(rt.order, rt.S, rounding_mode="floor")
+        dE = torch.mul(dy.index_select(0, tok).float(), w_k.reshape(-1).index_select(0, rt.order).view(-1, 1))
+        epf.send_ordered(rt, comm, dE.to(torch.bfloat16))
+        epf.ret(rt, comm, l_dx_k)
 
     # native: the same routing as a [T, E] map; its splits are IsoExec's without the shared slot at home
     nsend, nrecv = list(send), list(recv)
@@ -551,16 +564,17 @@ def exchange(a, shapes, ctx, tokens):
         rt = iso_forward(None)
         out["isoexec"] = {"forward": timed(iso_forward, a, clock=clock),
                           "backward": timed(iso_backward, a, pre=lambda: rt, clock=clock)}
-        if "fp8" in a.payloads:
-            out["isoexec_fp8"] = {"forward": timed(lambda s: iso_forward(s, fp8=True), a, clock=clock),
-                                  "backward": timed(iso_backward_lowbit, a, clock=clock)}
+        if "lowbit" in a.payloads:
+            rtk = low_forward(None)
+            out["isoexec_lowbit"] = {"forward": timed(low_forward, a, clock=clock),
+                                     "backward": timed(low_backward, a, pre=lambda: rtk, clock=clock)}
         out["native"] = {"forward": timed(native_fwd, a, clock=clock),
                          "backward": timed(native_bwd, a, pre=native_bwd_pre, clock=clock)}
-    bf16, fp8 = wire(H, E), wire(H, E, fp8=True)
-    spec = {"isoexec": (bf16["isoexec_forward"], bf16["isoexec_backward"]),
-            "isoexec_fp8": (fp8["isoexec_forward"], fp8["isoexec_lowbit_backward"]),
-            "native": (bf16["native_forward"], bf16["native_backward"])}
-    for arm, splits in (("isoexec", (send, recv)), ("isoexec_fp8", (send, recv)), ("native", (nsend, nrecv))):
+    w8 = wire(H, E)
+    spec = {"isoexec": (w8["isoexec_forward"], w8["isoexec_backward"]),
+            "isoexec_lowbit": (w8["isoexec_lowbit_forward"], w8["isoexec_lowbit_backward"]),
+            "native": (w8["native_forward"], w8["native_backward"])}
+    for arm, splits in (("isoexec", (send, recv)), ("isoexec_lowbit", (ksend, krecv)), ("native", (nsend, nrecv))):
         if arm not in out:
             continue
         for phase, pass_spec in zip(("forward", "backward"), spec[arm]):
@@ -777,9 +791,9 @@ def report(r, a):
                 f"IsoExec {_mib(i['forward'], i['backward'])}, fwd {_ms(i['forward'])} + bwd {_ms(i['backward'])} = "
                 f"{i['GBps']:.1f} GB/s; native {_mib(n['forward'], n['backward'])}, fwd {_ms(n['forward'])} + bwd "
                 f"{_ms(n['backward'])} = {n['GBps']:.1f} GB/s")
-        if "isoexec_fp8" in e:
-            f, g = e["isoexec_fp8"]["forward"], e["isoexec_fp8"]["backward"]
-            line += f"; IsoExec low-bit {_mib(f, g)}, FP8 fwd {_ms(f)} + STE bwd {_ms(g)}"
+        if "isoexec_lowbit" in e:
+            f, g = e["isoexec_lowbit"]["forward"], e["isoexec_lowbit"]["backward"]
+            line += f"; IsoExec low-bit {_mib(f, g)}, fwd {_ms(f)} + STE bwd {_ms(g)}"
         print(line, flush=True)
     s = r["replicated_grads"]
     i, d, n = s["isoexec"], s["isoexec_edp"], s["native"]
@@ -795,8 +809,8 @@ def report(r, a):
                 f"{i['replicated_sum']:.2f}), native "
                 f"{n['step']:.2f} s (F+B exchange {n['exchange']:.2f} + {a.logprob_passes} logprob pass "
                 f"{n['forward_only_pass']:.2f} + all_reduce {n['replicated_sum']:.2f}); IsoExec/native {ratio}")
-        if p.get("ratio_fp8") is not None:
-            line += f" (FP8 dispatch {p['ratio_fp8']:.3f})"
+        if p.get("ratio_lowbit") is not None:
+            line += f" (low-bit {p['ratio_lowbit']:.3f})"
         print(line, flush=True)
     v = r["verdict"]
     fabric = ("fabric not judged on one host" if v["fabric_ok"] is None else

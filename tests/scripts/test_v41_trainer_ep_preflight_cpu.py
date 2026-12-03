@@ -50,11 +50,11 @@ def test_home_rows_and_microbatches():
 def test_wire_and_pass_bytes():
     H, E = 5120, 384
     w = pre.wire(H, E)
-    assert w["isoexec_forward"] == {"out": 2 * H + 12, "back": 2 * H, "counts": 8}
+    assert w["isoexec_forward"] == {"out": 2 * H + 8, "back": 2 * H, "counts": 8}     # BF16 row, int32 id, FP32 w
     assert w["isoexec_backward"]["back"] == 2 * H + 4               # BF16 dX rows and FP32 route-weight gradients
-    assert w["isoexec_lowbit_backward"] == {"out": 4 * H + 12, "back": 2 * H, "counts": 8}   # x again, dY; dX
-    assert w["native_backward"]["back"] == 2 * H + 4
-    assert pre.wire(H, E, fp8=True)["isoexec_forward"]["out"] == H + H // 32 + 12
+    assert w["isoexec_lowbit_forward"] == {"out": 2 * H + 4, "back": 2 * H, "counts": 8}
+    assert w["isoexec_lowbit_backward"] == {"out": 2 * H, "back": 2 * H, "counts": 0}  # kept rows: dE out, dX back
+    assert w["native_backward"] == {"out": 2 * H, "back": 2 * H + 4, "counts": 0}
     hosts = ["a", "a", "b", "b"]
     send, recv = [5, 1, 2, 3], [4, 0, 6, 1]
     spec = {"out": 10, "back": 100, "counts": 1}
@@ -78,16 +78,16 @@ def _t(ms):
     return {"median_ms": ms, "p90_ms": ms * 1.2}
 
 
-def _exchange(tokens, iso_f, iso_b, nat_f, nat_b, fp8=None):
+def _exchange(tokens, iso_f, iso_b, nat_f, nat_b, lowbit=None):
     e = {"tokens": tokens, "isoexec": {"forward": _t(iso_f), "backward": _t(iso_b)},
          "native": {"forward": _t(nat_f), "backward": _t(nat_b), "GBps": 20.0}}
-    if fp8 is not None:
-        e["isoexec_fp8"] = {"forward": _t(fp8[0]), "backward": _t(fp8[1])}
+    if lowbit is not None:
+        e["isoexec_lowbit"] = {"forward": _t(lowbit[0]), "backward": _t(lowbit[1])}
     return e
 
 
 def test_projection_items_and_verdict():
-    exchange = [_exchange(512, 1.0, 2.0, 1.0, 1.5, fp8=(0.6, 2.5)), _exchange(1536, 3.0, 4.5, 3.0, 4.0)]
+    exchange = [_exchange(512, 1.0, 2.0, 1.0, 1.5, lowbit=(0.6, 2.5)), _exchange(1536, 3.0, 4.5, 3.0, 4.0)]
     for e, (iso_f, iso_b, nat_f, nat_b) in zip(exchange, ((0.5, 1.2, 0.5, 0.8), (2.0, 3.0, 2.0, 2.0))):
         e["isoexec"]["forward"]["a2a_median_ms"], e["isoexec"]["backward"]["a2a_median_ms"] = iso_f, iso_b
         e["native"]["forward"]["a2a_median_ms"], e["native"]["backward"]["a2a_median_ms"] = nat_f, nat_b
@@ -102,8 +102,9 @@ def test_projection_items_and_verdict():
     nat = 64 * 40 * 2.5 / 1e3 + 2.56 + 0.4
     assert p["isoexec"]["step"] == pytest.approx(iso) and p["native"]["step"] == pytest.approx(nat)
     assert p["ratio"] == pytest.approx(iso / nat)
-    fp8 = 64 * 40 * (0.6 + 2.5) / 1e3 + 64 * 40 * 0.6 / 1e3 + 0.5                     # its own STE backward
-    assert p["isoexec_fp8"]["step"] == pytest.approx(fp8) and "isoexec_fp8" not in proj[1]
+    low = 64 * 40 * (0.6 + 2.5) / 1e3 + 64 * 40 * 0.6 / 1e3 + 0.5                     # its own STE backward
+    assert p["isoexec_lowbit"]["step"] == pytest.approx(low) and "isoexec_lowbit" not in proj[1]
+    assert p["ratio_lowbit"] == pytest.approx(low / nat)
 
     items = {c["item"]: c for c in pre.compare(exchange, proj, 1.10)}
     assert not items["exchange_forward@512"]["flag"] and items["exchange_forward@512"]["ratio"] == 1.0
@@ -111,7 +112,8 @@ def test_projection_items_and_verdict():
     assert row["flag"] and row["ratio"] == pytest.approx(2.0 / 1.5)
     assert items["exchange_backward@1536"]["flag"] and items["exchange_backward@1536"]["ratio"] == 1.125
     assert not items["exchange_forward@1536"]["flag"]
-    assert items["exchange_forward_fp8@512"]["ratio"] == pytest.approx(0.6)
+    assert items["exchange_forward_lowbit@512"]["ratio"] == pytest.approx(0.6)
+    assert items["projected_step_lowbit@512"]["ratio"] == pytest.approx(low / nat)
     assert items["exchange_backward_lowbit@512"]["ratio"] == pytest.approx(2.5 / 1.5)
     assert not items["exchange_forward_a2a@512"]["flag"]
     assert items["exchange_backward_a2a@512"]["ratio"] == pytest.approx(1.5)

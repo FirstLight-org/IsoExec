@@ -56,7 +56,8 @@ def _exchange_forward(x, router_w, bias, gu, dn, *, top_k, routed_scale, limit, 
     owner_tab, local_tab = emap.tables(comm.rank, x.device)
     ids_ext, probs_ext, logits = _route(x, router_w, bias, top_k, routed_scale, emap.E, return_logits)
     rt = epf._plan_routes(ids_ext, owner_tab, comm)
-    rows, lids, probs = epf.dispatch_all(rt, comm, x, local_tab.index_select(0, ids_ext.reshape(-1).long()),
+    # one all-to-all: each route's BF16 row, int32 owner-local expert id and FP32 weight in one wire row
+    rows, lids, probs = epf.dispatch_all(rt, comm, x, local_tab.index_select(0, ids_ext.reshape(-1).long()).int(),
                                          probs_ext.reshape(-1))
     roots, state = _owner_forward(rows, lids, probs, gu, dn, limit)
     buf = epf.ret(rt, comm, roots)                    # send-buffer order, read through rt.home_rows()
@@ -117,8 +118,7 @@ class _EPTrain(torch.autograd.Function):
                 # each route row's dX in BF16 (training._Train rounds it the same way): it travels home as BF16
                 l_dx = epf.to_receive_order(cs_training.dgrad(dgu, gu, off).to(torch.bfloat16), plan)
                 l_dp = epf.to_receive_order(dw, plan)
-            dX = epf.ret(rt, comm, l_dx)
-            dp_rows = epf.ret(rt, comm, l_dp)
+            dX, dp_rows = epf.ret_all(rt, comm, l_dx, l_dp)                  # one all-to-all home
             if T:
                 hr = rt.home_rows()
                 dp = dp_rows.index_select(0, hr[:, :top_k].reshape(-1).long()).view(T, top_k)
