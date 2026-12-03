@@ -152,14 +152,23 @@ def deferral(comm, emap, router_w, gate_up, down) -> Deferral:
     """Resolve, in the forward of an EP training call (collective-free), whether the trainer sums this call's
     replicated router and shared-at-home expert gradients once per step (``ep_step_sum.deferred`` on the router
     Parameter and on the shared expert's Parameters, which ``gate_up`` / ``down`` carry as stacked copies). The
-    plan marks all of them or none, identically on every rank, so every rank enters the same collectives."""
+    plan marks all of them or none, identically on every rank, so every rank enters the same collectives; a call
+    that sees only part of that decision refuses (``ISOEXEC_EP_GRAD_SUM_SPLIT``) instead of summing a gradient
+    twice or never."""
     if comm.size == 1:
         return SUM_HERE
     from isoexec.ops.collectives import ep_step_sum
 
     router = ep_step_sum.deferred(router_w)
     shared_params = _stacked_shared(gate_up) + _stacked_shared(down)
-    shared = bool(emap.shared_home and shared_params and all(ep_step_sum.deferred(p) for p in shared_params))
+    flags = {ep_step_sum.deferred(p) for p in shared_params if p.requires_grad}
+    if emap.shared_home and (len(flags) > 1 or (router and not shared_params)):
+        # summing the shared expert here as well as at the step's end, or at neither, would be silent
+        raise RuntimeError("ISOEXEC_EP_GRAD_SUM_SPLIT: the per-step EP sum defers the router and the shared expert "
+                           "together; this MoE call " + ("sees the shared expert's Parameters only partly deferred"
+                                                         if len(flags) > 1 else "cannot see the shared expert's "
+                                                         "Parameters (expert operands without wgrad.EXPERT_PARAMS_ATTR)"))
+    shared = bool(emap.shared_home and flags == {True})
     sink = None
     if router and router_w.requires_grad:
         from isoexec.ops.mm import wgrad

@@ -104,3 +104,40 @@ def test_the_mode_is_logged_receipted_and_required(monkeypatch, tmp_path):
         ep_step_sum.require(per_microbatch)
     ep_step_sum.require(ep_step_sum.Plan(ep_step_sum.PER_STEP, "ok"))
     ep_step_sum.require(ep_step_sum.Plan(ep_step_sum.NONE, "nothing registered"))
+
+
+def test_an_ep_call_reads_the_plan_and_refuses_a_split_decision():
+    """``ep_fixed_order.deferral`` (an EP training call's forward) follows the plan: nothing registered sums in the
+    backward; a per-step plan defers the router (its FP32 partial sinks into ``main_grad``) and the shared expert
+    (read from the stacked operands' Parameters). An operand that hides the shared expert's Parameters while the
+    router is deferred, or a partly deferred shared expert, is refused rather than summed twice or never."""
+    from types import SimpleNamespace
+
+    from isoexec.ops.mm import wgrad
+    from isoexec.ops.moe import ep_fixed_order as epf
+
+    comm, emap = SimpleNamespace(size=2, rank=0), epf.ExpertMap.contiguous(4, 2)
+
+    def row():
+        router = torch.nn.Parameter(torch.zeros(4, 8, dtype=torch.bfloat16))
+        shared = [torch.nn.Parameter(torch.zeros(s, dtype=torch.bfloat16)) for s in ((6, 8), (6, 8), (8, 6))]
+        for p in (router, *shared):
+            p.main_grad = torch.zeros(p.shape, dtype=torch.float32)
+            p.grad_added_to_main_grad = False
+        gate_up, down = torch.zeros(3, 12, 8, dtype=torch.bfloat16), torch.zeros(3, 8, 6, dtype=torch.bfloat16)
+        setattr(gate_up, wgrad.EXPERT_PARAMS_ATTR, [(), (), tuple(shared[:2])])
+        setattr(down, wgrad.EXPERT_PARAMS_ATTR, [(), (), (shared[2],)])
+        return router, shared, gate_up, down
+
+    router, shared, gate_up, down = row()
+    assert epf.deferral(comm, emap, router, gate_up, down) == epf.SUM_HERE
+    ep_step_sum.register([router, *shared], "ep-group")
+    assert ep_step_sum.plan([_holder(router, *shared)]).mode == ep_step_sum.PER_STEP
+    d = epf.deferral(comm, emap, router, gate_up, down)
+    assert d.router and d.shared and d.router_sink[0] is router.main_grad and d.router_param is router
+    assert epf.deferral(SimpleNamespace(size=1, rank=0), emap, router, gate_up, down) is epf.SUM_HERE
+    with pytest.raises(RuntimeError, match="cannot see the shared expert"):
+        epf.deferral(comm, emap, router, gate_up.clone(), down.clone())
+    setattr(shared[2], ep_step_sum.DEFERRED_ATTR, False)
+    with pytest.raises(RuntimeError, match="only partly deferred"):
+        epf.deferral(comm, emap, router, gate_up, down)
