@@ -146,6 +146,9 @@ class CaptureSession:
         self.roots: dict[int, int] = {}
         self.sequence: SequenceContext | None = None
         self.modes = _modes()
+        # Components whose state (parameter, buffer or child) authored dataflow reads outside their call. Their
+        # export boundaries register it, so export lifts it as ordinary dataflow. Kept across export traces.
+        self.state_reads: set[int] = set()
 
     @property
     def export_values(self) -> tuple[Any, ...]:
@@ -256,6 +259,43 @@ class _Boundary(nn.Module):
         self.description = (original, session)
         self.training = original.training
 
+    # Authored dataflow that reads a component's state outside its call, by name or by enumerating it (directly
+    # or through an ancestor: parameters, buffers, modules, children, state_dict), records the component. Capture
+    # then exports again with that state registered on this boundary, so the read sees exactly what it saw on a
+    # clone that registers every component's state. Enumeration outside authored forward code (export lifting
+    # the clone's state, capture's own bookkeeping) records nothing.
+    def _read_state(self, name: str | None = None) -> None:
+        description = self.__dict__.get("description")
+        if description is None:
+            return
+        original, session = description
+        owned = (original._parameters, original._buffers, original._modules)
+        if (name is None and session.authored and any(owned)) or (name is not None and any(name in o for o in owned)):
+            session.state_reads.add(id(original))
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            self._read_state(name)
+            raise
+
+    def _named_members(self, *args: Any, **kwargs: Any) -> Any:
+        self._read_state()
+        return super()._named_members(*args, **kwargs)
+
+    def named_modules(self, *args: Any, **kwargs: Any) -> Any:
+        self._read_state()
+        return super().named_modules(*args, **kwargs)
+
+    def named_children(self) -> Any:
+        self._read_state()
+        return super().named_children()
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> Any:
+        self._read_state()
+        return super().state_dict(*args, **kwargs)
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         original, session = self.description
         if _modes() != session.modes:
@@ -278,7 +318,9 @@ class _Boundary(nn.Module):
         leaves, call.output_spec = pytree.tree_flatten_with_path(output)
         call.output_paths = tuple(path for path, _ in leaves)
         call.output_dtype = leaves[0][1].dtype
-        marked = [component_marker(tensors, list(self.parameters()), list(value.shape), value.dtype, call.index,
+        # The marker carries the call's tensor inputs only: normalize restores the original component, which holds
+        # its own state, and reads nothing else from the marker.
+        marked = [component_marker(tensors, [], list(value.shape), value.dtype, call.index,
                                    list(value.stride()), value.device, index)
                   for index, (_, value) in enumerate(leaves)]
         return pytree.tree_unflatten(marked, call.output_spec)
@@ -303,11 +345,16 @@ def clone_for_export(model: nn.Module, session: CaptureSession, *, path: str = "
     if id(model) in copier.memo:
         return copier.memo[id(model)]
     if is_capture_component(model):
+        # A boundary is opaque to export: its forward evaluates the component's abstract contract on the original,
+        # never its children, and normalize restores the original component with its own parameters, buffers and
+        # children. So the boundary registers them only when authored dataflow reads them outside the call
+        # (session.state_reads): export lifts that state alone, never the state components merely own.
         result: nn.Module = _Boundary(model, session)
         copier.memo[id(model)] = result
-        result._parameters = copier.value(model._parameters)
-        result._buffers = copier.value(model._buffers)
-        result._modules = copier.value(model._modules)
+        if id(model) in session.state_reads:
+            result._parameters = copier.value(model._parameters)
+            result._buffers = copier.value(model._buffers)
+            result._modules = copier.value(model._modules)
     else:
         if isinstance(model, inn.Component):
             raise ValueError("Component export requires an unchanged exact class registered with register_capture_component()")
@@ -348,6 +395,8 @@ class ExportRoot(nn.Module):
             return output
         finally:
             self.session.sequence = None
+            # A trace that raised leaves no module active: export's own module walks after it are not authored.
+            self.session.active.clear()
 
 
 def project_export_meta(model: nn.Module, device: torch.device) -> None:

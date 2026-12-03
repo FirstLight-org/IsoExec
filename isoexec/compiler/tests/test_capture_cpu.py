@@ -78,6 +78,106 @@ def example_inputs(tokens=4):
     return ids, seq
 
 
+class FinishRead(Model):
+    """Authored dataflow reads a component's parameter outside the component's call."""
+
+    def forward(self, input_ids, seq):
+        hidden = self.lexicon(input_ids)
+        for unit in self.units:
+            hidden = unit(hidden, seq)
+        return self.readout(self.finish(hidden) * self.finish.weight, replicated_tokens=False)
+
+
+def _lifted_state(monkeypatch, model, *args):
+    """The parameter and buffer targets export lifted while capturing ``model``."""
+    from isoexec.compiler.capture import export_inputs, export_normalize
+    seen = []
+
+    class Recording(export_inputs.ExportInputGuard):
+        def __init__(self, exported, session):
+            seen.append(exported)
+            super().__init__(exported, session)
+
+    monkeypatch.setattr(export_normalize, "ExportInputGuard", Recording)
+    captured = capture(model, args)
+    (exported,) = seen
+    return captured, {spec.target for spec in exported.graph_signature.input_specs
+                      if spec.kind.name in ("PARAMETER", "BUFFER")}
+
+
+def test_capture_lifts_only_component_state_read_outside_the_component(monkeypatch):
+    """Components are opaque on the export clone: export lifts none of their state unless authored dataflow reads
+    it outside the call. Such a read registers that component's state and the capture exports again, so the read
+    traces as an ordinary parameter (a get_attr of the original's parameter)."""
+    _, lifted = _lifted_state(monkeypatch, Model(), *example_inputs())
+    assert lifted == set()
+    captured, lifted = _lifted_state(monkeypatch, FinishRead(), *example_inputs())
+    assert lifted == {"model.finish.weight"}
+    reads = [n for n in captured.program.graph.nodes if n.op == "get_attr" and n.target == "finish.weight"]
+    assert len(reads) == 1 and all(user.op == "call_function" for user in reads[0].users)
+
+
+ENUMERATIONS = {
+    "root_named_parameters": lambda m: len(list(m.named_parameters())),
+    "ancestor_parameters": lambda m: len(list(m.units[0].parameters())),
+    "ancestor_state_dict": lambda m: len(m.units[0].state_dict()),
+    "component_parameters": lambda m: len(list(m.units[0].ffn.parameters(recurse=False))),
+    "component_named_parameters": lambda m: len(dict(m.units[0].ffn.named_parameters())),
+}
+
+
+@pytest.mark.parametrize("enumerate_state", list(ENUMERATIONS))
+def test_enumerating_component_state_sees_the_same_state_as_eager(enumerate_state):
+    """Authored dataflow that enumerates a component's state outside its call, directly or through an ancestor,
+    counts what eager counts: the enumerated components register their state and the capture exports again."""
+    count = ENUMERATIONS[enumerate_state]
+
+    class Enumerates(Model):
+        def forward(self, input_ids, seq):
+            hidden = self.lexicon(input_ids)
+            for unit in self.units:
+                hidden = unit(hidden, seq)
+            return self.readout(self.finish(hidden) * count(self), replicated_tokens=False)
+
+    model = Enumerates(device="cpu")
+    generator = torch.Generator().manual_seed(43)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.1)
+    assert count(model) > 1
+    ids, seq = example_inputs()
+    captured = capture(model, (ids, seq))
+    inn.place(model, trivial_placement(side="trainer"), op_table=OpTable(mode="reference"))
+    assert torch.equal(captured.program(ids, seq), model(ids, seq))
+
+
+def test_component_parameter_read_remains_live_after_capture():
+    model = FinishRead(device="cpu")
+    model.requires_grad_(False)
+    trainable = model.units[0].norm.weight.requires_grad_()
+    generator = torch.Generator().manual_seed(41)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.1)
+    ids, seq = example_inputs()
+    captured = capture(model, (ids, seq))
+    assert captured.program.get_submodule("finish").weight is model.finish.weight
+    inn.place(model, trivial_placement(side="trainer"), op_table=OpTable(mode="reference"))
+    previous = None
+    for _ in range(2):
+        eager = model(ids, seq)
+        replay = captured.program(ids, seq)
+        assert torch.equal(eager, replay)
+        eager_grad, = torch.autograd.grad(eager.sum(), trainable)
+        replay_grad, = torch.autograd.grad(replay.sum(), trainable)
+        assert torch.equal(eager_grad, replay_grad)
+        if previous is not None:
+            assert not torch.equal(previous, replay)
+        previous = replay.detach()
+        with torch.no_grad():
+            model.finish.weight.mul_(2)
+
+
 @pytest.mark.parametrize("inplace", [False, True], ids=["plain", "whole_tensor_iadd"])
 def test_capture_preserves_forward_gradients_ties_and_op_table(inplace):
     model = Model(device="cpu")
@@ -389,7 +489,7 @@ def test_export_input_guard_is_the_unlifted_programs_guard(monkeypatch, dynamic)
             super().__init__(exported, session)
 
     monkeypatch.setattr(export_normalize, "ExportInputGuard", Recording)
-    model = Model()
+    model = FinishRead()     # lifts finish.weight: the view drops lifted state
     if dynamic:
         from isoexec.compiler.text import text_inputs
         examples = text_inputs(model, device="cpu", max_tokens=8)
