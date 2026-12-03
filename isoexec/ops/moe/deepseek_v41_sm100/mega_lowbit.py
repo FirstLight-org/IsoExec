@@ -28,8 +28,9 @@ placement or the top-k slot order, so outputs are bitwise equal across batch siz
 
 Weights (``pack``): the checkpoint's bytes, re-laid for MegaMoE (gate/up interleave of granularity 8 for L1, UE8M0
 packed 4 per int32 MN-major and transposed for UTCCP). Routed: E2M1 [E, N, K/2] + UE8M0 1x32 [E, N, K/32]; shared:
-E4M3 [N, K] + UE8M0 32x32 [N/32, K/32], broadcast to 1x32 per row (exact). ``pack(..., out=...)`` rewrites persistent
-tensors in place (weight sync: CUDA graph addresses stay valid).
+E4M3 [N, K] + UE8M0 32x32 [N/32, K/32], broadcast to 1x32 per row (exact). Weight sync rewrites the operands in place,
+so CUDA graph addresses stay valid: ``RoutedSlot`` writes (and reads back) one routed expert projection's checkpoint
+codes or scales at the rows the re-layout gives them, and ``pack_shared`` re-derives the shared expert's operands.
 
 Backward hooks (the trainer lane builds the backward; nothing here is differentiable): after a call,
 ``expert_outputs(ws, n)`` is the combine buffer's per-(slot, row) BF16 UNWEIGHTED expert outputs ``y_e`` of this
@@ -51,7 +52,6 @@ barrier, so it never launches that protocol); larger calls run the dispatch prot
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
 
@@ -148,25 +148,80 @@ def _rows(s: torch.Tensor, n: int) -> torch.Tensor:
     return s.view(torch.uint8).repeat_interleave(32, dim=0)[:n]
 
 
-def pack(w13, s13, w2, s2, sw13, ss13, sw2, ss2, out: Optional[Packed] = None) -> Packed:
-    """Checkpoint bytes -> MegaMoE operands. Routed ``w13`` [n, 2I, H/2] / ``w2`` [n, H, I/2] packed E2M1 (int8 or
-    uint8; low nibble = even k) with UE8M0 ``s13`` [n, 2I, H/32] / ``s2`` [n, H, I/32] (uint8 or float8_e8m0fnu);
-    shared ``sw13`` [2I, H] / ``sw2`` [H, I] E4M3 with UE8M0 32x32 ``ss13`` [2I/32, H/32] / ``ss2`` [H/32, I/32].
-    With ``out``, the result is copied into its tensors (same addresses)."""
-    dg = _dg()
-    l1, l2 = dg.transform_weights_for_mega_moe((w13.view(torch.int8), _sf_words(s13)),
-                                               (w2.view(torch.int8), _sf_words(s2)))
-    sl1, sl2 = dg.transform_weights_for_mega_moe(
+def pack_shared(sw13, ss13, sw2, ss2) -> tuple:
+    """The shared expert's operands ``(sl1 codes, sl1 SF, sl2 codes, sl2 SF)``: E4M3 ``sw13`` [2I, H] / ``sw2`` [H, I]
+    with UE8M0 32x32 ``ss13`` [2I/32, H/32] / ``ss2`` [H/32, I/32], scales broadcast to 1x32 rows, re-laid by
+    ``transform_weights_for_mega_moe``."""
+    sl1, sl2 = _dg().transform_weights_for_mega_moe(
         (sw13.view(torch.float8_e4m3fn), _sf_words(_rows(ss13, sw13.size(0)))),
         (sw2.view(torch.float8_e4m3fn), _sf_words(_rows(ss2, sw2.size(0)))))
-    packed = Packed(l1, l2, sl1, sl2)
-    if out is None:
-        return packed
-    for dst, src in zip((*out.l1, *out.l2, *out.sl1, *out.sl2), (*l1, *l2, *sl1, *sl2)):
-        if dst.shape != src.shape or dst.stride() != src.stride() or dst.dtype != src.dtype:
-            raise ValueError("pack(out=...) needs operands of the same geometry")
-        dst.copy_(src)
-    return out
+    return (*sl1, *sl2)
+
+
+def pack(w13, s13, w2, s2, sw13, ss13, sw2, ss2) -> Packed:
+    """Checkpoint bytes -> MegaMoE operands. Routed ``w13`` [n, 2I, H/2] / ``w2`` [n, H, I/2] packed E2M1 (int8 or
+    uint8; low nibble = even k) with UE8M0 ``s13`` [n, 2I, H/32] / ``s2`` [n, H, I/32] (uint8 or float8_e8m0fnu);
+    shared ``sw13`` [2I, H] / ``sw2`` [H, I] E4M3 with UE8M0 32x32 ``ss13`` [2I/32, H/32] / ``ss2`` [H/32, I/32]."""
+    l1, l2 = _dg().transform_weights_for_mega_moe((w13.view(torch.int8), _sf_words(s13)),
+                                                  (w2.view(torch.int8), _sf_words(s2)))
+    shared = pack_shared(sw13, ss13, sw2, ss2)
+    return Packed(l1, l2, shared[:2], shared[2:])
+
+
+_ROUTED_ROWS: dict = {}
+
+
+def _routed_rows(I: int, H: int, device) -> dict:
+    """Where ``pack`` puts each checkpoint row of a routed expert: ``{proj: (code rows, SF rows)}``, int64 packed row
+    of every row of ``w1`` / ``w3`` [I, .] and ``w2`` [H, .]. Read off ``transform_weights_for_mega_moe`` itself
+    applied to row numbers (the gate / up interleave and the UTCCP reorder are row permutations of each expert)."""
+    key = (I, H, str(device))
+    rows = _ROUTED_ROWS.get(key)
+    if rows is None:
+        n13 = torch.arange(2 * I, dtype=torch.int32, device=device).view(1, 2 * I, 1)
+        n2 = torch.arange(H, dtype=torch.int32, device=device).view(1, H, 1)
+        (w13, sf13), (w2, sf2) = _dg().transform_weights_for_mega_moe((n13, n13), (n2, n2))
+
+        def placed(src):            # packed row r holds checkpoint row src[r] -> the packed row of each checkpoint row
+            src = src.reshape(-1).long()
+            out = torch.empty_like(src)
+            out[src] = torch.arange(src.numel(), device=src.device)
+            return out
+        w13, sf13, w2, sf2 = (placed(t) for t in (w13, sf13, w2, sf2))
+        rows = _ROUTED_ROWS[key] = {"w1": (w13[:I], sf13[:I]), "w3": (w13[I:], sf13[I:]), "w2": (w2, sf2)}
+    return rows
+
+
+class RoutedSlot:
+    """One routed expert projection's checkpoint tensor inside packed operands ``p``: local expert ``i``, ``proj``
+    ``w1`` / ``w3`` / ``w2``, ``leaf`` ``weight`` (packed E2M1 int8 ``[N, K/2]``) or ``scale`` (UE8M0 ``[N, K/32]``).
+    ``write`` puts checkpoint bytes at the rows ``pack`` gives them (in place: the operands keep their addresses) and
+    ``read`` returns them, so a weight update of a holder whose codes live only in ``p`` is a copy."""
+
+    def __init__(self, p: Packed, i: int, proj: str, leaf: str, dtype: torch.dtype):
+        if proj not in ("w1", "w3", "w2") or leaf not in ("weight", "scale"):
+            raise ValueError(f"no routed slot {proj}.{leaf}")
+        codes, sf = p.l2 if proj == "w2" else p.l1
+        H, I = p.l2[0].shape[1], p.l2[0].shape[2] * 2
+        self.target = (codes if leaf == "weight" else sf)[i]
+        self.rows = _routed_rows(I, H, codes.device)[proj][leaf == "scale"]
+        n, k = (H, I) if proj == "w2" else (I, H)
+        self.shape = (n, k // 2) if leaf == "weight" else (n, k // 32)
+        self.dtype = dtype
+
+    @torch.no_grad()
+    def write(self, tensor: torch.Tensor) -> None:
+        if tuple(tensor.shape) != self.shape or tensor.element_size() != 1:
+            raise ValueError(f"a routed slot takes {self.shape} bytes, got {tuple(tensor.shape)} {tensor.dtype}")
+        src = tensor.to(self.target.device).contiguous().view(torch.uint8)
+        if self.target.dtype == torch.int32:                  # UE8M0 words: byte j of word c is group 4c + j
+            src = src.view(self.shape[0], -1, 4).view(torch.int32).squeeze(-1)
+        self.target.index_copy_(0, self.rows, src.view(self.target.dtype))
+
+    @torch.no_grad()
+    def read(self) -> torch.Tensor:
+        out = self.target.index_select(0, self.rows).contiguous()
+        return out.view(torch.uint8).view(self.shape).view(self.dtype)
 
 
 def _check_ops(ws: Workspace, p: Packed):
@@ -349,6 +404,7 @@ def expert_outputs(ws: Workspace, n: int) -> torch.Tensor:
     return buf[total - nbytes:total].view(torch.bfloat16).view(k + s, cap, H)[:, :n]
 
 
-__all__ = ["IMPLEMENTATION", "MMA_TYPE", "Packed", "REPLICATED_ROWS", "ROUTED_ACTS", "ReplicatedWorkspace", "Workspace",
-           "check_expert_map", "check_geometry", "check_no_grad_pass", "chunks", "expert_outputs", "experts",
-           "experts_replicated", "max_rows_per_rank", "pack", "route_select", "skip_rows", "warm", "warm_replicated"]
+__all__ = ["IMPLEMENTATION", "MMA_TYPE", "Packed", "REPLICATED_ROWS", "ROUTED_ACTS", "ReplicatedWorkspace", "RoutedSlot",
+           "Workspace", "check_expert_map", "check_geometry", "check_no_grad_pass", "chunks", "expert_outputs", "experts",
+           "experts_replicated", "max_rows_per_rank", "pack", "pack_shared", "route_select", "skip_rows", "warm",
+           "warm_replicated"]

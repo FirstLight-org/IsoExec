@@ -222,11 +222,11 @@ deterministic requantization at sync.
 
 | op | have (`v4.1`) | (a) rollout | (b) trainer fwd | (c) backward | (d) requant | base to fork | effort | perf risk |
 |---|---|---|---|---|---|---|---|---|
-| FP8 `wq_a`+`wkv` (fused), `wq_b`, indexer `wq_b`, Engram `wkv` | BF16 decode, `mm_sm100` | FP8 x FP8 block-scaled GEMM, weight 32x32 scale broadcast to (1,32) rows, activations `q_fi` (FlashInfer's rule, contract row 6); one segment (no K sharding) | same kernel and quantizer from the trainer's provider; quantizer fused where the actor fuses (RMSNorm -> `q_fi`) | STE: dgrad on `W_deq` (exact BF16 decode), wgrad on the pre-quantization BF16 input, existing `mm_sm100` | `requant_fp8_32x32` (sticky) on the block's owner | DeepGEMM `sm100_fp8_fp4_gemm_1d1d` `5081f85` + segment tree (A1) with A2's (1,32) SF packing; FlashInfer `gemm.mxfp8.kfold` (A5) as fallback | L1, 7-9 d | low at M >= 64; **medium at M <= 32**, where native switches to split-K kernels |
+| FP8 `wq_a`+`wkv` (fused), `wq_b`, indexer `wq_b`, Engram `wkv` | BF16 decode, `mm_sm100` | FP8 x FP8 block-scaled GEMM, weight 32x32 scale broadcast to (1,32) rows, activations `q_fi` (FlashInfer's rule, contract row 6); one segment (no K sharding) | same kernel and quantizer from the trainer's provider; quantizer fused where the actor fuses (RMSNorm -> `q_fi`) | STE: dgrad on `W_deq` (exact BF16 decode), wgrad on the pre-quantization BF16 input, existing `mm_sm100` | `requant_fp8_32x32` (native SkyRL's export rule) on the block's owner | DeepGEMM `sm100_fp8_fp4_gemm_1d1d` `5081f85` + segment tree (A1) with A2's (1,32) SF packing; FlashInfer `gemm.mxfp8.kfold` (A5) as fallback | L1, 7-9 d | low at M >= 64; **medium at M <= 32**, where native switches to split-K kernels |
 | `wo_b` (K = 8192, row-parallel) | BF16, segments + `detreduce` | FP8 on `wo_a`'s `q_dg` bytes (contract rows 23-24, from L7), `d_max = 8` segments of 1024, FP32 adjacent-pair tree, FP32 roots into the TP tree | same | as above | as above | same | in L1 | GLM: two segments run at 1.04-1.08x native speed at decode, 0.92-0.96x at M = 8192 (`PAPER/experiments.tex:36-38`) |
 | `wo_a` | BF16 grouped `sm100_tcgen05_v1` on the decode | **FP8 (L7, required)**: `fp8_einsum` (1,1,32) on the attention's FP8 output, BF16 accumulator rounding, then DeepGEMM `QuantizeToFP8` for `wo_b`'s input (contract row 23) | same | STE: BF16 grouped backward on the weight decode | codes are the version | DeepGEMM `fp8_einsum` (`5081f85`) on L1's kernel + 2.8.1's `QuantizeToFP8` epilogue | in L7 | low (FP8 reads half of BF16's bytes) |
 | shared expert | BF16 in canonical BF16 MegaMoE | native's dense MXFP8 chain (contract rows 34-36): `q_fi` -> w13 -> BF16, SwiGLU rounded twice in BF16, `q_fi` -> w2 -> BF16; outside MegaMoE on L1's kernel, or in MegaMoE's shared phases with the same casts | same | STE, actor's expert backward | `requant_fp8_32x32` | L1 kernel, or the MegaMoE shared phases | in L1 / L2 | low |
-| routed experts FC1 / FC2 | BF16 canonical MegaMoE | TRT-LLM-gen's semantics (contract rows 27-33): `q_fi` at FC1; FC1 FP32 into the clamped SwiGLU, **unweighted**; `q_fi`'s rule on the FP32 `h` at FC2; FC2 rounded to BF16 per (token, expert); E4M3 x E2M1 one K chain per row (`mxchain32.e4m3_e2m1.ue8m0`); combine `fma(w_k, float(bf16_k), acc)` by rule 2, BF16, then `+ shared` and BF16 again | the same MegaMoE in the trainer (residency as the actor) or A2's authored grouped path, proven bitwise to it | lprl `ckpt_training` with the weight moved after FC2 (L3) | `requant_fp4_1x32` (keeps `-0`) | DeepGEMM `sm100_fp8_fp4_mega_moe` at `5081f85` (the release's vendored revision) with the release's canonical edits; weight placement from 2.8.1's `sm100_nvfp4_mega_moe` | L2, 9-13 d | **R1**: native default is a closed cubin |
+| routed experts FC1 / FC2 | BF16 canonical MegaMoE | TRT-LLM-gen's semantics (contract rows 27-33): `q_fi` at FC1; FC1 FP32 into the clamped SwiGLU, **unweighted**; `q_fi`'s rule on the FP32 `h` at FC2; FC2 rounded to BF16 per (token, expert); E4M3 x E2M1 one K chain per row (`mxchain32.e4m3_e2m1.ue8m0`); combine `fma(w_k, float(bf16_k), acc)` by rule 2, BF16, then `+ shared` and BF16 again | the same MegaMoE in the trainer (residency as the actor) or A2's authored grouped path, proven bitwise to it | lprl `ckpt_training` with the weight moved after FC2 (L3) | `requant_fp4_1x32` (native's export: `-0` becomes `+0`) | DeepGEMM `sm100_fp8_fp4_mega_moe` at `5081f85` (the release's vendored revision) with the release's canonical edits; weight placement from 2.8.1's `sm100_nvfp4_mega_moe` | L2, 9-13 d | **R1**: native default is a closed cubin |
 | router, routing | FP32 `router_sm100` | weights `s_k * fl(1.5 / sum)` as native (today `(s_k / (sum + 1e-20)) * 1.5`) | same | unchanged | none | `router_sm100/csrc/select.cuh` | in L2 | none |
 | attention, indexer, KV records | FP8 records, FP8 index keys / queries | **L7 (required)**: NVFP4 288 B compressed record, the mega attention's rounding points (BF16 P, inverse RoPE in FP32, FP8 output cast with the normalization folded in; contract rows 16, 22a-22i); window KV and indexer unchanged | the same writer and leaf | STE through the NVFP4 and FP8 casts (L3) | none | IsoExec `dsa_sm100` dual-rail leaf + `deepseek_v41_cache_sm100` writer | L7, 8-11 d | **R4** |
 | Engram tables; embed, norms | as released | unchanged | unchanged | unchanged | none | - | 0 | none |
@@ -421,7 +421,7 @@ L0b native profile (GPU) ─────┤                          │        
   - `q_attn` (row 22h: the mega attention's output cast; 1e-4 floor, IEEE division, normalization folded in);
   - `q_dg` (row 23: DeepGEMM `QuantizeToFP8` on the BF16-rounded accumulator, exponent floor 2^-22);
   - `q_nvfp4_kv` (row 16);
-  - `requant_fp8_32x32` and `requant_fp4_1x32` (`ue8m0_pow2_sticky_v1`);
+  - `requant_fp8_32x32` and `requant_fp4_1x32` (native SkyRL's export rule, `quant/deepseek_v41_native/requant.py`);
   - the reducers `mxchain32.e4m3_e4m3.ue8m0`, `mxchain32.e4m3_e2m1.ue8m0` with CPU step oracles (port `tc05_step`), and
     the attention reducer of rule 1 (key order [window ; compressed], 64-key blocks, two rails, per-row lazy rescale).
 - The small precision fixes as definitions: `fn` rounded RN-even to TF32 and fed to the existing mHC kernel as two
@@ -429,7 +429,7 @@ L0b native profile (GPU) ─────┤                          │        
 - Write the deployment declaration: `b = 128`, `G = 1` except `wo_b` (`d_max = 8`), experts local, the target batch
   as the release declares it.
 - Gates:
-  - `requant(decode(release)) == release` on all 40 layers (lprl checked six);
+  - `requant(master) ==` native SkyRL's export bytes on every class of weight (L4 gate a);
   - every named quantizer byte-equal to its native producer on recorded activations (the probe scripts under
     `/raid/user_data/akj2/v41-lowbit-bench/probes/` are the oracles' starting point).
 - 7.4: this lane ports it.
@@ -548,13 +548,21 @@ L0b native profile (GPU) ─────┤                          │        
 - **Gate:** trainer logprobs == rollout logprobs, diff 0, on the 6-layer slice.
 - **7.4:** n/a (backward; fixed-order sums).
 
-**L4: requantization and sync (4-6 d; code after L0, integration after L3).** Unchanged.
-- **Port** lprl `requant.py`. The trainer requantizes the changed masters after each step, on the owner of each block
-  (32-aligned TP shards, whole experts). The wire carries codes + E8M0 in checkpoint layout with FP8 / E8M0 dtypes
-  preserved. The engine writes bytes and re-derives the SF / MegaMoE layouts in place, and refuses to requantize (the
-  `GLM_ENGINE_REQUANTIZE` precedent).
-- **Gates:** v0 trainer bytes == release; v1 engine bytes == trainer bytes; trainer TP / EP layouts give identical bytes.
-- **7.4:** n/a (per-block functions).
+**L4: requantization and sync (4-6 d; code after L0, integration after L3).**
+- The requantizer is native SkyRL's export rule (user decision): megatron-bridge `quantize_fp8_e4m3fn_like_scale`
+  (32 x 32 blocks) for every scaled weight but the routed experts, `quantize_mxfp4_e2m1_like_scale` for those, run as
+  the same torch program (`quant/deepseek_v41_native/requant.py`; `reference.py` states it exactly on the CPU). It is
+  deterministic and layout-independent but not the release's own encoding, so the trainer requantizes only the masters
+  that changed since their operand was set (`requant.Operands`, digest per master), after the step's parameter
+  all-gather; untouched weights keep the release's bytes. The wire carries codes + E8M0 in checkpoint layout with FP8 /
+  E8M0 dtypes preserved.
+- The engine writes the shipped bytes and never quantizes. Its routed experts live only in the packed MegaMoE
+  operands, so each released holder names its rows there (`mega_lowbit.RoutedSlot`, the runtime's
+  `_isoexec_update_target`) and the update writes them in place; the shared expert's operands, the FP8 providers and
+  every other derived weight re-derive in place at the commit (`refresh_derived_weights`).
+- **Gates:** (a) requant bytes == native export bytes; (b) a step-0 update leaves the engine bit-identical; (c) an
+  update with moved masters == a fresh engine on a checkpoint holding the requantized bytes (EP 1, EP 2); (d) no
+  compile after the serve seal, graphs replay without recapture; (e) sync time against native SkyRL's.
 
 **L5: model gates (5-8 d + GPU time).**
 1. Trainer (no-grad and grad-enabled) logprobs == rollout logprobs with **diff 0**, on the 6-layer slice and the full

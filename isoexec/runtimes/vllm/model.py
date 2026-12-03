@@ -653,9 +653,15 @@ class VllmModel(nn.Module):
     def _copy_parameter_update(
         self, logical_name: str, parameter: nn.Parameter, tensor: torch.Tensor, loaded: set[nn.Parameter],
     ) -> None:
-        """Copy this rank's slice of one full logical tensor into its local Parameter."""
+        """Copy this rank's slice of one full logical tensor into its local Parameter.
+
+        A Parameter whose bytes the engine keeps elsewhere (released after packing, e.g. the V4.1 low-bit routed
+        experts) names that storage as ``_isoexec_update_target`` (``shape``, ``write``, ``read``): the slice is
+        written there."""
         tp_group = self._tp_group
-        expected = global_shape(self, logical_name, parameter, tp_size=tp_group.size(), side="engine",
+        target = getattr(parameter, "_isoexec_update_target", None)
+        local = parameter if target is None else torch.empty(target.shape, dtype=parameter.dtype, device="meta")
+        expected = global_shape(self, logical_name, local, tp_size=tp_group.size(), side="engine",
                                 etp_size=self._etp_size)
         if tensor.is_meta or tuple(tensor.shape) != expected or tensor.dtype != parameter.dtype:
             raise ValueError(f"{logical_name}: update requires the full tensor shape and registered dtype")
@@ -663,12 +669,15 @@ class VllmModel(nn.Module):
                               side="engine", etp_size=self._etp_size)
         if parameter in loaded:
             incoming = tensor.contiguous().reshape(-1).view(torch.uint8)
-            current = parameter.detach().to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
+            current = parameter.detach() if target is None else target.read()
+            current = current.to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
             if not torch.equal(incoming, current):
                 raise ValueError(f"{logical_name}: conflicting values for a shared Parameter")
             self._compared_weights.add(parameter)
-        else:
+        elif target is None:
             parameter.copy_(tensor)
+        else:
+            target.write(tensor)
         loaded.add(parameter)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

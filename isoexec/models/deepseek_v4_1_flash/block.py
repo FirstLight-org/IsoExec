@@ -577,7 +577,8 @@ class V41Layer(_StageMember, Component):
         1 x 32 UE8M0 scales) and FP8 shared expert (codes and 32 x 32 scales) of the held experts, re-laid for the
         kernel (``mega_lowbit.pack``: gate / up interleave, scale words; the same bytes). Engine rows pack once in
         ``prepare_engine_execution`` and then release the routed holders' codes (the operands are their only copy on
-        the device); every other caller packs once per version of the holders' tensors."""
+        the device; weight updates write into them, ``_release_routed_codes``); every other caller packs once per
+        version of the holders' tensors."""
         if not self.lowbit:
             raise RuntimeError(f"layer {self.index}: low-bit operands of a {self.recipe} row")
         cached = self._lowbit_packed
@@ -602,8 +603,8 @@ class V41Layer(_StageMember, Component):
         experts = [self.ffn.experts[str(e)] for e in self.ep.local]
         sh = self.ffn.shared_experts
         if any(m.weight.numel() == 0 for e in experts for m in (e.w1, e.w3, e.w2)):
-            raise RuntimeError(f"layer {self.index}: the routed experts' codes were released after packing; a weight "
-                               "update of a low-bit engine row re-packs them (not served yet)")
+            raise RuntimeError(f"layer {self.index}: the routed experts' codes were released after packing (the "
+                               "engine row's packed operands hold them; updates write there)")
         n, I, H = len(experts), self.cfg.moe_intermediate_size, self.cfg.hidden_size
         dev = sh.w1.weight.device
         w13 = torch.empty((n, 2 * I, H // 2), dtype=torch.int8, device=dev)
@@ -623,14 +624,31 @@ class V41Layer(_StageMember, Component):
 
     def _release_routed_codes(self) -> None:
         """Engine, after ``lowbit_experts`` packed: release the routed holders' codes and scales (the packed operands
-        are their only device copy; ~1.8 GB per layer at EP 4). The parameters stay, empty."""
-        for e in self.ep.local:
-            for m in (self.ffn.experts[str(e)].w1, self.ffn.experts[str(e)].w3, self.ffn.experts[str(e)].w2):
+        are their only device copy; ~1.8 GB per layer at EP 4). The parameters stay, empty, each naming its rows in
+        the packed operands as the target of a weight update (``_isoexec_update_target``, ``mega_lowbit.RoutedSlot``:
+        the update writes the checkpoint bytes there, in place). The shared expert's operands become a derived weight
+        of its holders: re-derived in place at an update commit (``refresh_derived_weights``) and checked by the
+        derived-weight guard."""
+        from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import _cache
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+        p, _ = self._lowbit_packed
+        for i, e in enumerate(self.ep.local):
+            for proj in ("w1", "w3", "w2"):
+                m = getattr(self.ffn.experts[str(e)], proj)
                 for leaf in ("weight", "scale"):
                     t = m._parameters[leaf]
+                    t._isoexec_update_target = mega_lowbit.RoutedSlot(p, i, proj, leaf, t.dtype)
                     t.data = torch.empty((0,), dtype=t.dtype, device=t.device)
-        p, _ = self._lowbit_packed
-        self._lowbit_packed = (p, None)
+        sh = self.ffn.shared_experts
+
+        def shared():
+            return mega_lowbit.pack_shared(
+                torch.cat((sh.w1.weight, sh.w3.weight), 0),
+                torch.cat((sh.w1.scale.view(torch.uint8), sh.w3.scale.view(torch.uint8)), 0), sh.w2.weight,
+                sh.w2.scale)
+        sl = _cache(self).get("mega_lowbit_shared", [t for m in (sh.w1, sh.w3, sh.w2) for t in (m.weight, m.scale)],
+                              shared)
+        self._lowbit_packed = (mega_lowbit.Packed(p.l1, p.l2, tuple(sl[:2]), tuple(sl[2:])), None)
 
     def prepare_engine_execution(self) -> None:
         """After the checkpoint load (``VllmModel`` load hook, collective, outside capture): launch the engine's derived
@@ -818,9 +836,6 @@ class V41Layer(_StageMember, Component):
         their addresses). Call after a weight update, before replay; refuses a layout change. An engine row
         also clears its cache pages (no request is in flight across an update)."""
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import refresh_derived_weights
-        if self.lowbit and self._lowbit_packed is not None and self._lowbit_packed[1] is None:
-            raise NotImplementedError(f"layer {self.index}: a weight update of a low-bit engine row (its routed codes "
-                                      "live only in the packed MegaMoE operands) is not served yet")
         self._packed = None
         moved = self.moved_parameters()
         if moved:
