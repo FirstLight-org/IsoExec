@@ -21,7 +21,8 @@ The driver is `isoexec/runtimes/vllm/e2e/run.py` and the comparer is `isoexec/ru
 * library and toolkit versions (torch, vLLM, FlashInfer, Triton, transformers, `nvcc` under `CUDA_HOME`,
   the driver);
 * the checkpoint: its config files and the SHA-256 of every safetensors shard;
-* the prompt manifest's SHA-256, the sampling settings, the engine kwargs and the engine's resolved config;
+* the prompt manifest's SHA-256, each check's draw and logprob mode, the engine kwargs and the engine's
+  resolved config;
 * the GPUs before and after the run, with every process on them (a process that is not ours is marked
   `foreign`), plus the bench results when `--bench` is given.
 
@@ -63,7 +64,7 @@ requests.
 | draws | greedy (temperature 0) and seeded temperature 1 (seed `20261203 + i`); 256 tokens per request, EOS ignored, no detokenization |
 | logprobs | `-1` (full rows) or `0` (the chosen token) per check; `0` for the bench (greedy) |
 | engine | Model Runner V2, `max_model_len` 4096, `max_num_seqs` 128, `max_num_batched_tokens` 8192, chunked prefill off, prefix caching off, seed 0, BF16 |
-| KV cache | `kv_cache_memory_bytes` = 24 GiB / TP per GPU; `gpu_memory_utilization` 0.5 |
+| KV cache | `kv_cache_memory_bytes` = 24 GiB / TP per GPU (`--kv-gib`); `gpu_memory_utilization` 0.5 |
 | graphs | IsoExec: `FULL_AND_PIECEWISE` without torch.compile (`--eager`: `NONE`); native: vLLM's default (torch.compile + `FULL_AND_PIECEWISE`; `--eager`: `enforce_eager`) |
 | check concurrency | 128 in flight (`--concurrency`), closed loop: a finished request admits the next |
 | toolkit | `CUDA_HOME=/usr/local/cuda-13.0` (the recipes name the toolkit; libdevice `expf`/`log1pf` are part of them) |
@@ -135,6 +136,11 @@ Each gate compares two isoexec-arm directories and must print `IDENTICAL`:
 python -m isoexec.runtimes.vllm.e2e.run --arm isoexec --model $CKPT --tp 2 --out b200-iso-bench --skip-check --bench 1,16,64,128
 python -m isoexec.runtimes.vllm.e2e.run --arm native  --model $CKPT --tp 2 --out b200-nat-bench --skip-check --bench 1,16,64,128
 ```
+
+The IsoExec engine keeps its GDN state outside the KV budget (the CPR pool, sized by `max_num_seqs`), while
+stock vLLM pages that state inside it. At 24 GiB stock vLLM therefore holds only about 117 of the 128
+sequences at c=128, so the c=128 comparison also runs the native arm with `--kv-gib 40`, which holds all of
+them and still uses less memory than the IsoExec engine.
 
 Each bench point warms up once, then runs a closed loop at concurrency `c` over `BENCH_REQUESTS[c]`
 requests (16, 64, 128 and 256 for c = 1, 16, 64 and 128) and records output tokens per second, GPU

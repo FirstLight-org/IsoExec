@@ -40,8 +40,11 @@ import time
 from collections import deque
 from pathlib import Path
 
-#: Engine settings both arms pin (per GPU KV bytes: ``KV_GIB / tp``). Chunked prefill is off because the IsoExec
-#: engine runs without it (``register_native``); max_num_batched_tokens >= max_model_len then.
+#: Engine settings both arms pin (per GPU KV bytes: ``KV_GIB / tp``, ``--kv-gib``). Chunked prefill is off because the
+#: IsoExec engine runs without it (``register_native``); max_num_batched_tokens >= max_model_len then. The IsoExec
+#: engine keeps its GDN state outside this budget (the CPR pool, sized by max_num_seqs) while stock vLLM pages it
+#: inside, so at 24 GiB stock vLLM holds about 117 of 128 sequences: compare throughput at c=128 with a native
+#: ``--kv-gib`` that holds all of them (40).
 ENGINE = {"max_model_len": 4096, "max_num_seqs": 128, "max_num_batched_tokens": 8192, "enable_prefix_caching": False,
           "enable_chunked_prefill": False, "seed": 0, "dtype": "bfloat16", "gpu_memory_utilization": 0.5,
           "language_model_only": True}
@@ -206,7 +209,7 @@ def worker_record(_worker=None) -> dict:
 def build_engine(args):
     model = args.model
     raw = json.loads(Path(model, "config.json").read_text())
-    kw = dict(ENGINE, tensor_parallel_size=args.tp, kv_cache_memory_bytes=int(KV_GIB * 2**30) // args.tp,
+    kw = dict(ENGINE, tensor_parallel_size=args.tp, kv_cache_memory_bytes=int(args.kv_gib * 2**30) // args.tp,
               max_logprobs=-1 if args.rows else 20)
     graph = "FULL_AND_PIECEWISE" if args.graphs else "NONE"
     if args.arm == "isoexec":
@@ -352,6 +355,7 @@ def main(argv=None) -> int:
                     help="comma-separated checks run in turn in this engine: <greedy|t1>:<rows|ids>")
     ap.add_argument("--requests", type=int, default=0, help="check only the first N manifest prompts (0: all)")
     ap.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
+    ap.add_argument("--kv-gib", type=float, default=KV_GIB, help="KV cache GiB over all TP ranks (each gets 1/tp)")
     ap.add_argument("--skip-check", action="store_true", help="bench only")
     ap.add_argument("--bench", default="", help="comma-separated concurrencies to time after the check")
     ap.add_argument("--profile-dir", default="", help="torch-profile the bench runs at --profile-concurrency")
