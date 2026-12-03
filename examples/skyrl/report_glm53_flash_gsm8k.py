@@ -544,7 +544,8 @@ def compare(root, required_profile=None):
             paired_steps.append(paired)
     median_ratio = iso["median_step_seconds_2_to_5"] / native["median_step_seconds_2_to_5"] if valid else None
     target = len(targets) == 3 and all(targets.values()) if valid and profile == "bf16" else None
-    return dict(model="GLM-5.3-Flash", nodes=4, gpus_per_node=8, profile=profile, required_profile=required_profile,
+    declared = (manifests[0] or manifests[1] or {}).get("deployment") or {}
+    return dict(model="GLM-5.3-Flash", nodes=declared.get("nodes", 4), gpus_per_node=declared.get("gpus_per_node", 8), profile=profile, required_profile=required_profile,
                 same_comparison_inputs=same_inputs, valid_measurement=bool(valid),
                 iso_over_native_time_steps_2_to_5=ratios.get("step"), iso_over_native_median_steps_2_to_5=median_ratio,
                 iso_over_native_generate_time_steps_2_to_5=ratios.get("generate"),
