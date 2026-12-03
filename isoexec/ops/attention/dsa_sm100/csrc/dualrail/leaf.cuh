@@ -41,6 +41,7 @@
 #include "cuda_kernels/sm100/dequant_utils.cuh"
 #include "cuda_kernels/sm100/kv_cache_utils.cuh"
 #include "fused_rope.cuh"
+#include "lowbit.cuh"
 
 namespace dsa_sm100::dualrail {
 
@@ -66,22 +67,27 @@ struct Params {
     float *lse;                     // [rows, h_q] contiguous rows of lse_row_stride
     int64_t lse_row_stride;
     RopeParams rope;                // optional fused Q RoPE / output inverse RoPE (fused_rope.cuh)
+    LowbitOut lowbit;               // LOWBIT: the FP8 output + UE8M0 scales (lowbit.cuh) in place of out
 };
 
 enum NamedBarriers : uint32_t { wg0_sync = 1, wg0_warp02_sync = 2, wg0_warp13_sync = 3 };
 
-// KV_BF16: the cache is a bf16 [S, 512]; else the V4.1 fp8 cache (and, EXTRA, a second V4.1 fp8 cache: the compressed
-// KV, read through its own tensor map and list).
-template<bool KV_BF16, bool EXTRA>
+// KV_BF16: the cache is a bf16 [S, 512]; else the V4.1 fp8 cache (and, EXTRA, a second cache: the compressed KV, read
+// through its own tensor map and list -- V4.1 fp8 528 B records, or with LOWBIT the V4.1 NVFP4 288 B records).
+// LOWBIT: recipe sm100_dsa_sparse_dualrail_lowbit_v1 (lowbit.cuh): the mega kernel's non-FTZ softmax forms, FMA Q RoPE,
+// and its FP8 output (inverse RoPE in FP32 on the unnormalized O, cast per 32 dims) instead of the bf16 output.
+template<bool KV_BF16, bool EXTRA, bool LOWBIT_ = false>
 struct Leaf {
+    static constexpr bool LOWBIT = LOWBIT_;
     static constexpr int MMA_M = 64;
     static constexpr int D_Q = 512, D_V = 512, D_FP8 = 512;
     using OrigKVFormat = KVCacheFormat<ModelType::V41>;
-    using ExtraKVFormat = KVCacheFormat<ModelType::V41>;
+    using ExtraKVFormat = KVCacheFormat<LOWBIT ? ModelType::V41_FP4 : ModelType::V41>;
     static constexpr int B_TOPK = 64;
     static constexpr int NUM_BUFS = KV_BF16 ? 3 : 2;    // bf16: no raw buffers, so a third K/V tile fits
     static constexpr int NUM_INDEX_BUFS = 4;
-    template<typename F> static constexpr int RAW_TOKEN_SMEM_STRIDE = F::QUANT_BYTES + 64;
+    // FlashMLA head64 config.h: fp8 rows 576 B (LDS.64 conflict-free), fp4 rows the 288 B record (LDS.32 conflict-free)
+    template<typename F> static constexpr int RAW_TOKEN_SMEM_STRIDE = F::IS_FP4 ? F::BYTES_PER_TOKEN : F::QUANT_BYTES + 64;
     static constexpr int RAW_BLOCK_SMEM_BYTES = KV_BF16 ? 128 : B_TOPK * std::max(RAW_TOKEN_SMEM_STRIDE<OrigKVFormat>, RAW_TOKEN_SMEM_STRIDE<ExtraKVFormat>);
     template<typename F> using Dequantizer = KVBlockDequantizer<F, D_FP8, B_TOPK, RAW_TOKEN_SMEM_STRIDE<F>, RAW_TOKEN_SMEM_STRIDE<F>>;
     static constexpr int NUM_THREADS = 128 * 3;
@@ -153,6 +159,7 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
     constexpr int MMA_M = L::MMA_M, B_TOPK = L::B_TOPK, NUM_BUFS = L::NUM_BUFS, NUM_INDEX_BUFS = L::NUM_INDEX_BUFS;
     constexpr int D_Q = L::D_Q, D_V = L::D_V, PV_GEMM_N = L::PV_GEMM_N;
     using tmem_cols = typename L::tmem_cols;
+    using A = Ar<L::LOWBIT>;
     const int row = blockIdx.x;
     const int warpgroup_idx = cutlass::canonical_warp_group_idx();
     const int idx_in_warpgroup = threadIdx.x % 128;
@@ -227,7 +234,7 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
         bf16 *sS_base = plan.s_p.s.data() + lane_idx*8 + (warp_idx&1)*(MMA_M/2)*8 + (warp_idx/2)*MMA_M*(B_TOPK/2);
         // padding rows (head >= h_q) read no sink; their output is never stored
         const float attn_sink = (params.sink == nullptr || idx_in_warpgroup % MMA_M >= params.h_q)
-            ? -CUDART_INF_F : __ldg(params.sink + (idx_in_warpgroup % MMA_M)) * CUDART_L2E_F;
+            ? -CUDART_INF_F : A::mul(__ldg(params.sink + (idx_in_warpgroup % MMA_M)), CUDART_L2E_F);
         constexpr int NUM_ELEMS_PER_THREAD = B_TOPK / (128 / MMA_M);
 
         float mi = L::MAX_INIT_VAL;
@@ -245,22 +252,22 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
             retrieve_mask_and_reduce_p<MMA_M, NUM_ELEMS_PER_THREAD, NamedBarriers::wg0_warp02_sync, NamedBarriers::wg0_warp13_sync>(
                 tmem_cols::P, plan.is_token_valid[rs.index_buf_idx], warp_idx, lane_idx, [&]() {}, plan.s_p.p_exchange_buf, p);
 
-            float cur_pi_max = get_max<NUM_ELEMS_PER_THREAD>(p);
-            cur_pi_max *= params.scale_log2;
+            float cur_pi_max = L::LOWBIT ? get_max_nf<NUM_ELEMS_PER_THREAD>(p) : get_max<NUM_ELEMS_PER_THREAD>(p);
+            cur_pi_max = A::mul(cur_pi_max, params.scale_log2);
             plan.rowwise_max_buf[idx_in_warpgroup] = cur_pi_max;
             NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
             plan.bar_valid_coord_free[rs.index_buf_idx].arrive();
-            cur_pi_max = max(cur_pi_max, plan.rowwise_max_buf[idx_in_warpgroup ^ 64]);
-            real_mi = max(real_mi, cur_pi_max);
+            cur_pi_max = A::max(cur_pi_max, plan.rowwise_max_buf[idx_in_warpgroup ^ 64]);
+            real_mi = A::max(real_mi, cur_pi_max);
             // IsoExec: the lazy-rescale decision is the ROW's (identical in the row's two threads)
-            const bool row_scale = cur_pi_max - mi > L::RESCALE_THRESHOLD;
+            const bool row_scale = A::sub(cur_pi_max, mi) > L::RESCALE_THRESHOLD;
             float new_max, scale_for_old;
             if (!row_scale) {
                 scale_for_old = 1.0f;
                 new_max = mi;
             } else {
-                new_max = max(cur_pi_max, mi);
-                scale_for_old = exp2f(mi - new_max);
+                new_max = A::max(cur_pi_max, mi);
+                scale_for_old = A::ex2(A::sub(mi, new_max));
             }
             mi = new_max;
 
@@ -270,12 +277,12 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
             CUTE_UNROLL
             for (int i = 0; i < NUM_ELEMS_PER_THREAD/2; i += 1) {
                 float2 d = ku::float2_fma(float2{p[i*2], p[i*2+1]}, scale, neg_new_max);
-                d.x = exp2f(d.x);
-                d.y = exp2f(d.y);
+                d.x = A::ex2(d.x);
+                d.y = A::ex2(d.y);
                 cur_sum = ku::float2_add(cur_sum, d);
                 s[i] = __float22bfloat162_rn(d);
             }
-            li = fma(li, scale_for_old, (cur_sum.x + cur_sum.y));
+            li = A::fma(li, scale_for_old, A::add(cur_sum.x, cur_sum.y));
 
             CUTE_UNROLL
             for (int i = 0; i < NUM_ELEMS_PER_THREAD/8; i += 1)
@@ -302,11 +309,11 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
         NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
         plan.rowwise_max_buf[idx_in_warpgroup] = li;
         NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
-        li += plan.rowwise_max_buf[idx_in_warpgroup ^ 64];
+        li = A::add(li, plan.rowwise_max_buf[idx_in_warpgroup ^ 64]);
 
         // denominator with the zero-value sink (sink = -inf without one); lse is sink-inclusive (dsa_sm100 README.md): an
         // empty row has out = 0 and lse = sink (+inf without a sink)
-        const float denom = li + exp2f(attn_sink - mi);
+        const float denom = A::add(li, A::ex2(A::sub(attn_sink, mi)));
         if (idx_in_warpgroup < params.h_q) {
             float cur_lse;
             if (li == 0.0f) cur_lse = params.sink ? __ldg(params.sink + idx_in_warpgroup) : +CUDART_INF_F;
@@ -318,6 +325,28 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
         ku::tcgen05_after_thread_sync();
 
         static constexpr int O_FOLD = 128 / MMA_M;
+        if constexpr (L::LOWBIT) {
+            // the mega kernel's epilogue (lowbit.cuh): per 32-dim tile, inverse RoPE in FP32 on the unnormalized O, then the
+            // FP8 cast with the normalization folded in; this thread's columns are [half*128, +128) and [256 + half*128, +128)
+            const float o_scale = li == 0.0f ? 0.0f : A::rcp(denom);
+            const int h = idx_in_warpgroup % MMA_M, half = idx_in_warpgroup / MMA_M;
+            float o[B_EPI];
+            CUTE_UNROLL
+            for (int i = 0; i < (D_V/O_FOLD) / B_EPI; ++i) {
+                ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + i*B_EPI, o);
+                cutlass::arch::fence_view_async_tmem_load();
+                const int col0 = half * (PV_GEMM_N / O_FOLD) + (i >= PV_GEMM_N/O_FOLD/B_EPI ? D_V/2 : 0) + (i*B_EPI % (PV_GEMM_N/O_FOLD));
+                if (h < params.h_q) {
+                    CUTE_UNROLL
+                    for (int b = 0; b < B_EPI / 32; ++b)
+                        lowbit_tile32(o + 32 * b, col0 + 32 * b, o_scale, params.lowbit, params.rope, row, h);
+                }
+            }
+            ku::tcgen05_before_thread_sync();
+            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);     // every TMEM load done before the free
+            if (warp_idx == 0) cute::TMEM::Allocator1Sm().free(0, 512);
+            return;
+        }
         Tensor tma_gO = flat_divide(tma_params.tma_O.get_tma_tensor(tma_params.shape_O)(_, _, row), Shape<Int<MMA_M>, Int<64>>{})(_, _, _0{}, _);
         auto thr_tma = tma_params.tma_O.get_slice(_0{});
         Tensor tma_sO = flat_divide(sO, Shape<Int<MMA_M>, Int<64>>{})(_, _, _0{}, _);
@@ -432,9 +461,10 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
         } else if (warp_idx == 6) {
             // ======================= fused Q RoPE (fused_rope.cuh), before the UTCCP into TMEM =======================
             if (params.rope.q) {
+                const RopeQPair cs = rope_q_load(params.rope, row, lane_idx);
                 plan.bar_q_tma.wait(bar_phase_batch_rel);
                 Tensor sQ = make_tensor(make_smem_ptr(plan.u.qo.q.data()), typename L::SmemLayoutQ_SW128{});
-                rope_q_tile(sQ, params.h_q, params.rope, row, lane_idx);
+                rope_q_tile(sQ, params.h_q, params.rope, cs, lane_idx);
                 fence_view_async_shared();          // generic-proxy writes -> the tcgen05.cp reads
                 plan.bar_q_roped.arrive();
             }

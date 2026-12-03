@@ -1,0 +1,247 @@
+"""DeepSeek V4.1 Flash low-bit MoE forward at native vLLM 0.33 precision, on vendored DeepGEMM FP8xFP4 MegaMoE
+(``fp8_fp4_mega_moe(..., isoexec_canonical=True)``).
+
+Native (vLLM 0.33 on SM100, ``docs/v41-native-precision.md`` rows 6, 26-37): routed experts on FlashInfer TRT-LLM-gen
+``trtllm_fp4_block_scale_routed_moe`` (MXFP8 activations x MXFP4 weights), the shared expert on FlashInfer
+``mm_mxfp8``. This module runs the same formats, quantization points, scale rules and roundings in one persistent
+kernel; only the reduction schedule differs. Program, in order:
+
+* x quant    FlashInfer ``mxfp8_quantize`` of the BF16 rows (E4M3 + UE8M0 per 1x32, no amax floor; ``prep_mxfp8`` in
+             ``moe/deepgemm_sm100/csrc/mega_ep_io.cu``), shared by the routed and the shared experts (native row 6)
+* FC1        ``tcgen05.mma.kind::mxf8f6f4.block_scale``: one chain over K per output (G = 1, ascending K32 steps,
+             FP32 accumulator in tensor memory; reducer ``mxchain32.e4m3_e2m1.ue8m0``), no split-K
+* act        routed: TRT-LLM-gen's FC1 epilogue (probe a): FP32 g / u from the accumulator, gate clamped above, up on
+             both sides, ``silu = g * rcp.approx.ftz(ex2.approx.ftz(-(g * log2e)) + 1)``, ``h = (u + 0) * silu`` in
+             FP32; shared: vLLM ``silu_and_mul_with_clamp`` on the BF16 FC1 output, BF16 twice (row 35). Unweighted:
+             the routing weight applies after FC2.
+* h quant    routed: TRT-LLM-gen's rule on the FP32 h (FTZ amax, zero amax -> 448, ``cvt.rp`` UE8M0 of
+             fl(amax * fl(1/448)), codes e4m3(h * 2^-e)); shared: FlashInfer ``mxfp8_quantize`` of the BF16 h (row 36)
+* FC2        one K chain over I per output, rounded once RNE to BF16 per (token, expert)
+* combine    policy rule 2: one segment per expert, ascending GLOBAL expert id: ``acc = fma.rn.ftz(w, y_e, acc)`` from
+             +0 in FP32 (native's finalize FFMA.FTZ), ``routed = bf16(acc)``, then ``bf16(routed + shared)`` (the
+             runner's BF16 add, row 37). The FP32 weights carry the routed scale (``dsv4_topk``, row 26).
+
+Every rounding point has one CPU reference (``lowbit_reference.py``). Per output element nothing depends on block_m,
+the 2-CTA tile, a row's pool position (integer atomics place rows, they never order sums), the EP degree, the expert
+placement or the top-k slot order, so outputs are bitwise equal across batch sizes and EP degrees
+(``tests/test_lowbit_mega_gpu.py``).
+
+Weights (``pack``): the checkpoint's bytes, re-laid for MegaMoE (gate/up interleave of granularity 8 for L1, UE8M0
+packed 4 per int32 MN-major and transposed for UTCCP). Routed: E2M1 [E, N, K/2] + UE8M0 1x32 [E, N, K/32]; shared:
+E4M3 [N, K] + UE8M0 32x32 [N/32, K/32], broadcast to 1x32 per row (exact). ``pack(..., out=...)`` rewrites persistent
+tensors in place (weight sync: CUDA graph addresses stay valid).
+
+Backward hooks (the trainer lane builds the backward; nothing here is differentiable): after a call,
+``expert_outputs(ws, n)`` is the combine buffer's per-(slot, row) BF16 UNWEIGHTED expert outputs ``y_e`` of this
+rank's rows (slot k = shared), so ``d(weight)[t, s] = <g[t], y_e[s, t]>`` needs no recompute. The FC2 input h lives
+only in a ring buffer the kernel reuses; the straight-through backward recomputes the unweighted pre-quant SwiGLU.
+
+EP, chunking, padding rows, warmup and the progress rule are those of ``mega.py`` (same ``Workspace``, MMA type
+``fp8xfp4``).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+
+from . import mega as _mega
+from .mega import _LocalGroup, check_expert_map, check_no_grad_pass, chunks, max_rows_per_rank, route_select, skip_rows
+
+IMPLEMENTATION = "vendored_deepgemm_sm100_canonical_lowbit_mega_v1"
+MMA_TYPE = "fp8xfp4"
+PDL = False
+
+#: Routed FC1 epilogue programs (kernel template ``kIsoexecRoutedAct``; one CPU reference each in
+#: ``lowbit_reference``):
+#:   native    TRT-LLM-gen's (the contract; see the module docstring)
+#:   deepgemm  upstream DeepGEMM's epilogue without the weight (g, u rounded to BF16, h = silu(g) * u in FP32, UE8M0 of
+#:             the FP32 amax with DeepGEMM's 2^-22 floor): NOT native; it exists to compare the GEMMs bit for bit with
+#:             unmodified DeepGEMM
+ROUTED_ACTS = {"deepgemm": 0, "native": 1}
+
+
+def _dg():
+    return _mega._dg()
+
+
+def _io():
+    return _mega._io()
+
+
+def check_geometry(E, H, I):
+    _mega.check_geometry(E, H, I)
+    if H % 128 or I % 128:
+        raise ValueError("FP8xFP4 MegaMoE needs H % 128 == 0 and I % 128 == 0 (UE8M0 words of 4 x 32 columns)")
+
+
+class Workspace(_mega.Workspace):
+    """``mega.Workspace`` with an ``fp8xfp4`` symmetric buffer (own pool: the pool key has no MMA type)."""
+
+    _POOLS: dict = {}
+    mma_type = MMA_TYPE
+
+    def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate):
+        check_geometry(num_experts, hidden, intermediate)
+        super().__init__(group, device, num_experts, rows_per_rank, top_k, hidden, intermediate)
+
+
+@dataclass
+class Packed:
+    """MegaMoE operands: (weights, UE8M0 SF) per layer; routed ``l1`` [n, 2I, H/2] int8 (interleaved) / ``l2``
+    [n, H, I/2]; shared ``sl1`` [2I, H] / ``sl2`` [H, I] E4M3. SF int32 MN-major, UTCCP-transposed."""
+    l1: tuple
+    l2: tuple
+    sl1: tuple
+    sl2: tuple
+
+
+def _sf_words(s: torch.Tensor) -> torch.Tensor:
+    """UE8M0 bytes [..., N, K/32] -> int32 [..., N, K/128] MN-major (byte j of word (n, c) is group 4c + j)."""
+    s = s.view(torch.uint8)
+    *outer, n, g = s.shape
+    if g % 4:
+        raise ValueError("UE8M0 scales must cover K in multiples of 128")
+    w = s.reshape(*outer, n, g // 4, 4).movedim(-2, -3).contiguous()       # [..., K/128, N, 4]
+    return w.view(torch.int32).squeeze(-1).transpose(-1, -2)
+
+
+def _rows(s: torch.Tensor, n: int) -> torch.Tensor:
+    """32x32 block scales [N/32, K/32] -> 1x32 per row [N, K/32] (each row repeats its block's byte: exact)."""
+    return s.view(torch.uint8).repeat_interleave(32, dim=0)[:n]
+
+
+def pack(w13, s13, w2, s2, sw13, ss13, sw2, ss2, out: Optional[Packed] = None) -> Packed:
+    """Checkpoint bytes -> MegaMoE operands. Routed ``w13`` [n, 2I, H/2] / ``w2`` [n, H, I/2] packed E2M1 (int8 or
+    uint8; low nibble = even k) with UE8M0 ``s13`` [n, 2I, H/32] / ``s2`` [n, H, I/32] (uint8 or float8_e8m0fnu);
+    shared ``sw13`` [2I, H] / ``sw2`` [H, I] E4M3 with UE8M0 32x32 ``ss13`` [2I/32, H/32] / ``ss2`` [H/32, I/32].
+    With ``out``, the result is copied into its tensors (same addresses)."""
+    dg = _dg()
+    l1, l2 = dg.transform_weights_for_mega_moe((w13.view(torch.int8), _sf_words(s13)),
+                                               (w2.view(torch.int8), _sf_words(s2)))
+    sl1, sl2 = dg.transform_weights_for_mega_moe(
+        (sw13.view(torch.float8_e4m3fn), _sf_words(_rows(ss13, sw13.size(0)))),
+        (sw2.view(torch.float8_e4m3fn), _sf_words(_rows(ss2, sw2.size(0)))))
+    packed = Packed(l1, l2, sl1, sl2)
+    if out is None:
+        return packed
+    for dst, src in zip((*out.l1, *out.l2, *out.sl1, *out.sl2), (*l1, *l2, *sl1, *sl2)):
+        if dst.shape != src.shape or dst.stride() != src.stride() or dst.dtype != src.dtype:
+            raise ValueError("pack(out=...) needs operands of the same geometry")
+        dst.copy_(src)
+    return out
+
+
+def _check_ops(ws: Workspace, p: Packed):
+    nl, I, H = ws.E // ws.world, ws.intermediate, ws.hidden
+    if tuple(p.l1[0].shape) != (nl, 2 * I, H // 2) or tuple(p.l2[0].shape) != (nl, H, I // 2):
+        raise ValueError(f"routed operands must be E2M1 [{nl}, 2I, H/2] / [{nl}, H, I/2]")
+    if tuple(p.sl1[0].shape) != (2 * I, H) or tuple(p.sl2[0].shape) != (H, I):
+        raise ValueError("shared operands must be E4M3 [2I, H] / [H, I]")
+    for t in (*p.l1, *p.l2, *p.sl1, *p.sl2):
+        if t.device != ws.device or t.data_ptr() % 16:
+            raise ValueError("MegaMoE operands must be 16-byte aligned, on the workspace device")
+
+
+def _routed_act(routed_act) -> int:
+    if routed_act not in ROUTED_ACTS:
+        raise ValueError(f"routed_act must name a program of ROUTED_ACTS {sorted(ROUTED_ACTS)}, got {routed_act!r}")
+    return ROUTED_ACTS[routed_act]
+
+
+def _call(ws: Workspace, rows_n, x, ids, weights, p: Packed, limit, act: int, y=None):
+    """One MegaMoE launch on exactly ``rows_n`` rows per rank (real rows first, then padding) into ``y [rows_n, H]``."""
+    dg, buf = _dg(), ws.buffer
+    real = x.size(0)
+    block = ws.block_m(rows_n)
+    key = (block, act)
+    if key not in ws.compiled and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(f"low-bit MegaMoE: warm the block_m={block} geometry ({rows_n} rows) before CUDA graph "
+                           "capture")
+    if y is None:
+        y = torch.empty((rows_n, ws.hidden), dtype=torch.bfloat16, device=ws.device)
+    if real and ids.dtype != torch.int32:
+        raise TypeError("low-bit MegaMoE prep takes the router's int32 ids")
+    if not real:
+        x = torch.empty((0, ws.hidden), dtype=torch.bfloat16, device=ws.device)
+        ids, weights = buf.x[:0], buf.x[:0]
+    _io().prep_mxfp8(x, ids, weights, ws.top_k, rows_n, block, buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights,
+                     buf.shared_l1_acts_sf, ws.counter, PDL)
+    prev = dg.get_pdl()
+    dg.set_pdl(PDL)
+    try:
+        dg.fp8_fp4_mega_moe(y, p.l1, p.l2, buf, shared_l1_weights=p.sl1, shared_l2_weights=p.sl2,
+                            activation_clamp=float(limit), isoexec_canonical=True, isoexec_routed_act=act)
+    finally:
+        dg.set_pdl(prev)
+    ws.compiled.add(key)
+    return y
+
+
+def warm(ws: Workspace, p: Packed, limit, *, routed_act="native"):
+    """Compile every tile geometry outside capture on all-padding rows (COLLECTIVE at EP > 1, like ``mega.warm``)."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("warm low-bit MegaMoE outside CUDA graph capture")
+    act = _routed_act(routed_act)
+    _check_ops(ws, p)
+    with torch.no_grad():
+        for n in ws.geometries():
+            if (ws.block_m(n), act) not in ws.compiled:
+                _call(ws, n, ws.buffer.x[:0], None, None, p, limit, act)
+    torch.cuda.synchronize(ws.device)
+    ws.warmed = True
+
+
+def experts(ws: Workspace, x, ids, weights, p: Packed, *, limit, routed_act="native", width=None, out_rows=None):
+    """MegaMoE over routed rows: ``x [n, H]`` bf16, ``ids [n, >= k]`` int32 global routed expert ids (first k columns),
+    ``weights [n, >= k]`` fp32 (routed scale included); ``p`` this rank's operands (``pack``). Every EP rank passes the
+    same ``width >= n``. Returns ``[n, H]`` bf16, or with ``out_rows=M`` (EP > 1, replicated rows) the reassembled
+    ``[M, H]`` (``mega.experts``)."""
+    act = _routed_act(routed_act)
+    n = x.size(0)
+    width = n if width is None else int(width)
+    if width < n or (ws.world > 1 and width < 1):
+        raise ValueError("MegaMoE width must cover this rank's rows")
+    if x.dtype != torch.bfloat16 or x.size(-1) != ws.hidden or (n and ids.size(1) < ws.top_k):
+        raise ValueError("MegaMoE call disagrees with its prepared geometry")
+    _check_ops(ws, p)
+    gather = out_rows is not None
+    if gather and ws.world == 1:
+        raise ValueError("the replicated gather reassembles home slices at EP > 1")
+    if width == 0:
+        return x.new_empty((0, ws.hidden))
+    x = x.contiguous()
+    out = torch.empty((out_rows, ws.hidden), dtype=torch.bfloat16, device=ws.device) if gather else None
+    outs, start = [], 0
+    for per in chunks(width, ws.cap):
+        take = max(0, min(n, start + per) - start)
+        sl = slice(start, start + take)
+        y = _call(ws, per, x[sl], ids[sl] if take else None, weights[sl] if take else None, p, limit, act,
+                  y=ws.out.y[:per] if gather else None)
+        if gather:
+            _io().gather(ws.out.ptrs, ws.rank, ws.out.flags_off, ws.out.y_off, ws.counter, start, per, out, PDL)
+        else:
+            outs.append(y[:take])
+        start += per
+    if gather:
+        return out
+    return outs[0] if len(outs) == 1 else torch.cat(outs, 0)
+
+
+def expert_outputs(ws: Workspace, n: int) -> torch.Tensor:
+    """The last call's per-(slot, row) BF16 unweighted expert outputs of this rank's first ``n`` rows: a view
+    ``[k + 1, n, H]`` of MegaMoE's combine buffer (slot k = the shared expert; a slot with id -1 holds stale bytes).
+    Valid until the next call on this workspace (single-chunk calls only)."""
+    buf, k, H, cap = ws.buffer.buffer, ws.top_k, ws.hidden, ws.cap
+    nbytes = (k + 1) * cap * H * 2
+    total = int(_dg()._C.get_symm_buffer_size_for_mega_moe(ws.world, ws.E, cap, k, H, ws.intermediate, MMA_TYPE,
+                                                            "swiglu", 1)[0])
+    if n > cap or total > buf.numel():
+        raise ValueError("expert_outputs: the call exceeds the workspace")
+    return buf[total - nbytes:total].view(torch.bfloat16).view(k + 1, cap, H)[:, :n]
+
+
+__all__ = ["IMPLEMENTATION", "MMA_TYPE", "Packed", "ROUTED_ACTS", "Workspace", "check_expert_map", "check_geometry",
+           "check_no_grad_pass", "chunks", "expert_outputs", "experts", "max_rows_per_rank", "pack", "route_select",
+           "skip_rows", "warm"]

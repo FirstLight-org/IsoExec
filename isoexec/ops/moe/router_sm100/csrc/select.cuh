@@ -18,9 +18,12 @@
 //              keys of the group (a max and a second max, exact), then one __fadd_rn of two operands
 //              (order-free). Groups ranked by (G desc, g asc); the first topk_group survive.
 //   weights    s_j = score(logit[e_j]) for the selected experts in SELECTION-RANK order j;
-//              denom = halffold(s_0..s_{K-1}) + 1e-20f; w_j = (s_j / denom) * scale, each op one
-//              IEEE round-to-nearest. halffold: while n > 1 { m = ceil(n/2); a[i] += a[i+m] for
-//              i + m < n; n = m } -- for a power-of-two K exactly moe_sm100's half-fold.
+//              sum = halffold(s_0..s_{K-1}). renorm 0: denom = sum + 1e-20f, w_j = (s_j / denom) * scale;
+//              renorm 1 (DeepSeek-V4.1's native vLLM 0.33 rule, `dsv4_topk`): f = div.full.f32(scale,
+//              sum > 0 ? sum : 1) -- Triton's fp32 `/`, fl(scale * MUFU.RCP(d)) with operand range scaling, NOT
+//              round-to-nearest -- then w_j = s_j * f. Every other op one IEEE round-to-nearest. halffold:
+//              while n > 1 { m = ceil(n/2); a[i] += a[i+m] for i + m < n; n = m } -- for a power-of-two K
+//              exactly moe_sm100's half-fold.
 //   slots      emitted in ASCENDING GLOBAL EXPERT ID (exact integer rank of <= 16 distinct ids);
 //              routing B's shared slots E..E+S-1 follow with weight 1.0; a masked token writes
 //              id -1 and weight 0 in every slot.
@@ -58,6 +61,14 @@ template <int MODE> __device__ __forceinline__ float score(float x) {
 }
 
 __device__ __forceinline__ float canon(float r) { return r != r ? -INFINITY : r; }
+
+//: Triton's fp32 `/` (div.full.f32: fl(a * MUFU.RCP(d)), operands pre-scaled by 1/4 when |d| > 2^126 and by 2^24
+//: when |d| < 2^-126; at most 2 ulp from a / d), the divide of DeepSeek-V4.1's native weight rule.
+__device__ __forceinline__ float div_full(float a, float d) {
+  float r;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(d));
+  return r;
+}
 
 //: the ORDERED-INTEGER image of a canonical (non-NaN) key: u(a) > u(b) iff a > b, with -0.0 folded
 //: into +0.0 first (the float compare treats them as equal, so must the image). Every real key maps
@@ -97,6 +108,7 @@ struct SelectArgs {
   float scale;
   int *out_idx;   //: [T, K+S] int32
   float *out_w;   //: [T, K+S] fp32
+  int renorm;     //: 0: (s / (sum + 1e-20)) * scale; 1: s * (scale / (sum > 0 ? sum : 1)) (V4.1 native)
 };
 
 //: load this lane's EPL consecutive entries of a row (global or shared), vectorised when aligned.
@@ -283,7 +295,9 @@ __device__ __forceinline__ void select_warp_n(const float (&v)[TPW][EPL], const 
   for (int t = 0; t < TPW; ++t) {
     if (!valid[t])
       continue;
-    const float denom = __fadd_rn(halffold<K, K>(sw[t]), 1e-20f);
+    const float sum = halffold<K, K>(sw[t]);
+    const float denom = __fadd_rn(sum, 1e-20f);
+    const float factor = div_full(a.scale, sum > 0.f ? sum : 1.f);
     const bool active = a.mask ? (a.mask[tok[t]] != 0) : true;
     if (lane < K) {
       uint32_t mine = 0u;
@@ -297,7 +311,7 @@ __device__ __forceinline__ void select_warp_n(const float (&v)[TPW][EPL], const 
 #pragma unroll
       for (int l = 0; l < K; ++l)
         slot += win[t][l] < mine;
-      const float w = __fmul_rn(smine / denom, a.scale);
+      const float w = a.renorm ? __fmul_rn(smine, factor) : __fmul_rn(smine / denom, a.scale);
       a.out_idx[tok[t] * KS + slot] = active ? int(mine) : -1;
       a.out_w[tok[t] * KS + slot] = active ? w : 0.f;
     } else if (lane < KS) {

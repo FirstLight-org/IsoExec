@@ -718,6 +718,8 @@ void select_cuda(const at::Tensor &logits, const c10::optional<at::Tensor> &bias
                  const c10::optional<at::Tensor> &mask, int64_t mode, int64_t K, int64_t S,
                  int64_t n_group, int64_t topk_group, double scale, at::Tensor out_idx,
                  at::Tensor out_w) {
+  const int renorm = int(mode >> 4) & 1;   // mode bit 4: the V4.1 native weight rule
+  mode &= 15;
   TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kFloat && logits.dim() == 2 &&
                   logits.stride(1) == 1,
               "router_sm100: logits must be CUDA fp32 [T, E] with unit inner stride");
@@ -728,7 +730,7 @@ void select_cuda(const at::Tensor &logits, const c10::optional<at::Tensor> &bias
   SelectArgs a{bias ? bias->data_ptr<float>() : nullptr,
                mask ? reinterpret_cast<const uint8_t *>(mask->data_ptr<bool>()) : nullptr,
                E, int(n_group), int(topk_group), int(S), float(scale),
-               out_idx.data_ptr<int>(), out_w.data_ptr<float>()};
+               out_idx.data_ptr<int>(), out_w.data_ptr<float>(), renorm};
   if (!T)
     return;
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -753,6 +755,8 @@ void select_tree_cuda(const at::Tensor &parts, const c10::optional<at::Tensor> &
                       const c10::optional<at::Tensor> &mask, int64_t mode, int64_t K, int64_t S,
                       int64_t n_group, int64_t topk_group, double scale, at::Tensor out_idx,
                       at::Tensor out_w) {
+  const int renorm = int(mode >> 4) & 1;   // mode bit 4: the V4.1 native weight rule
+  mode &= 15;
   TORCH_CHECK(parts.is_cuda() && parts.scalar_type() == at::kFloat && parts.dim() == 3 && parts.is_contiguous() &&
                   parts.size(0) == 4,
               "router_sm100: segment roots must be contiguous CUDA fp32 [4, T, E]");
@@ -763,7 +767,7 @@ void select_tree_cuda(const at::Tensor &parts, const c10::optional<at::Tensor> &
   SelectArgs a{bias ? bias->data_ptr<float>() : nullptr,
                mask ? reinterpret_cast<const uint8_t *>(mask->data_ptr<bool>()) : nullptr,
                E, int(n_group), int(topk_group), int(S), float(scale),
-               out_idx.data_ptr<int>(), out_w.data_ptr<float>()};
+               out_idx.data_ptr<int>(), out_w.data_ptr<float>(), renorm};
   if (!T)
     return;
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -875,6 +879,8 @@ void fused_cuda(const at::Tensor &x, const at::Tensor &w, const c10::optional<at
                 const c10::optional<at::Tensor> &mask, int64_t mode, int64_t K, int64_t S_,
                 int64_t n_group, int64_t topk_group, double scale, at::Tensor out_idx,
                 at::Tensor out_w, const c10::optional<at::Tensor> &logits_out) {
+  const int renorm = int(mode >> 4) & 1;   // mode bit 4: the V4.1 native weight rule
+  mode &= 15;
   TORCH_CHECK(x.is_cuda() && w.is_cuda() && x.scalar_type() == at::kBFloat16 &&
                   w.scalar_type() == at::kBFloat16 && x.dim() == 2 && w.dim() == 2 &&
                   x.stride(1) == 1 && w.stride(1) == 1 && x.size(1) == w.size(1),
@@ -898,7 +904,7 @@ void fused_cuda(const at::Tensor &x, const at::Tensor &w, const c10::optional<at
   SelectArgs a{bias ? bias->data_ptr<float>() : nullptr,
                mask ? reinterpret_cast<const uint8_t *>(mask->data_ptr<bool>()) : nullptr,
                E, int(n_group), int(topk_group), int(S_), float(scale),
-               out_idx.data_ptr<int>(), out_w.data_ptr<float>()};
+               out_idx.data_ptr<int>(), out_w.data_ptr<float>(), renorm};
   if (!T)
     return;
   const int S = declared_segments(H);

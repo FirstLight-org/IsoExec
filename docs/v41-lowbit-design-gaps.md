@@ -46,3 +46,22 @@ primitives:
 
 The NVFP4 compressed-KV scale (`e4m3_rn(amax / 6)`, a non-power-of-two scale with an RN division) is a quantize
 function like the others: a pure function of a 16-element block, so it is constants, not design.
+
+**L2 (MoE FP8 x FP4 forward, `lane/v41-lowbit-moe`, 2026-12-02): no new item.** The canonical low-bit MegaMoE
+(`isoexec/ops/moe/deepseek_v41_sm100/mega_lowbit.py`) needed nothing beyond regions, casts and Policy 7.4:
+
+- every FC1 and FC2 output is one ascending `kind::mxf8f6f4.block_scale` chain over K from zero (rule 1, `G = 1`);
+  block_m (16-192 by token count), the 2-CTA tile and a row's pool slot are ownership only, and the shared expert's
+  scale-row map depends on block_m as placement only;
+- the combine is rule 2 on GLOBAL expert ids: one FP32 `fma.rn.ftz` segment per selected expert from +0 in ascending
+  id, the BF16 cast of the routed partial, then the shared term and its cast; the weights are read on the token's home
+  rank, so the order is independent of the top-k slot order, EP size, placement and batch. Native's finalize
+  (slot order, a `T <= 59` small-batch variant, split-K at `T = 1`) is its own batch-dependent schedule and is not
+  copied;
+- G1-G3 are not triggered: every quantization block lies in one token (x 1x32 per token, `h` 1x32 per (token,
+  expert), the shared `h` per token), and the FC1 epilogue requantizes complete FC1 rows, never a partial;
+- the integer atomics assign pool slots only.
+
+Batch prefixes (141 sizes), slot permutations, skewed routing, repeats and CUDA graph replays are bitwise equal at
+the real geometry, and EP 2 and EP 3 runs (eager, chunked, skewed, CUDA graphs) are bitwise equal to EP 1. Constants
+and their native sources are in `lowbit_reference.py` and the kernel's `isoexec_lowbit` namespace, not here.

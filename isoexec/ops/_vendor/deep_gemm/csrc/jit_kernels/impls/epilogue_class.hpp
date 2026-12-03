@@ -114,6 +114,36 @@ public:
     std::optional<torch::Tensor> output_sfd() const override { return sfd; }
 };
 
+// IsoExec (port of DeepGEMM 2.8.1, vllm-project/DeepGEMM 82ca617): the FP8 output pair's epilogue of 2.8.1
+// (`epilogue::operators::QuantizeToFP8`, no clamping), with the 128x4 SFD option
+class FP8QuantizationEpilogue final: public EpilogueClass {
+    torch::Tensor sfd;
+    bool is_sfd_128x4;
+
+public:
+    // `is_sfd_128x4` selects the `(ceil_div(m, 128), num_words, 128)` tiled SFD over the MN-major one
+    explicit FP8QuantizationEpilogue(const torch::Tensor& sfd, const bool& is_sfd_128x4 = false):
+        sfd(sfd), is_sfd_128x4(is_sfd_128x4) {}
+
+    std::string get_epilogue_operator_type() const override {
+        return "epilogue::operators::QuantizeToFP8";
+    }
+
+    EpilogueOperatorArgs make_epilogue_operator_args(const int& m, const int& n) const override {
+        return {.sfd = static_cast<uint32_t*>(sfd.data_ptr()),
+                .sfd_stride = static_cast<uint32_t>(is_sfd_128x4 ? sfd.stride(0) : sfd.stride(-1)),
+                .shape_m = static_cast<uint32_t>(m), .shape_n = static_cast<uint32_t>(n),
+                .is_sfd_128x4 = is_sfd_128x4};
+    }
+
+    void check(const std::optional<torch::Tensor>& c, const torch::Tensor& d) const override {
+        DG_HOST_ASSERT(not c.has_value() and d.scalar_type() == torch::kFloat8_e4m3fn and
+                       "FP8 quantization requires a direct E4M3 output");
+    }
+
+    std::optional<torch::Tensor> output_sfd() const override { return sfd; }
+};
+
 class BF16StochasticRoundingEpilogue final: public EpilogueClass {
 public:
     std::string get_epilogue_operator_type() const override {

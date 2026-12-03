@@ -57,6 +57,8 @@ _DSA: tuple[ImplSpec, ...] = (
     # the dual-rail leaf (FlashMLA-derived, no split) and its learned-sink form; their own bits.
     ImplSpec(op="attention.dsa.sparse", impl_id="sm100_dsa_sparse_dualrail_v1", version=1, supported_archs=_SM100),
     ImplSpec(op="attention.dsa.sparse", impl_id="sm100_dsa_sparse_dualrail_sink_v1", version=1, supported_archs=_SM100),
+    # the dual-rail leaf with vLLM 0.33 mega attention's precision (V41_FP4 compressed KV, FP8 output); its own bits.
+    ImplSpec(op="attention.dsa.sparse", impl_id="sm100_dsa_sparse_dualrail_lowbit_v1", version=1, supported_archs=_SM100),
     ImplSpec(op="attention.dsa.sparse_bwd", impl_id="sm100_dsa_sparse_bwd_v1", version=1, supported_archs=_SM100),
     ImplSpec(op="attention.dsa.indexer_bwd", impl_id="sm100_dsa_indexer_bwd_v1", version=1, supported_archs=_SM100),
 )

@@ -243,14 +243,17 @@ __global__ void __launch_bounds__(128) proj_kernel(const SplitParams p, int ntil
           float4 fv = Bf[ks][n];
           // opaque: re-split every tile instead of hoisting 180 registers of pieces out of the tile loop
           asm volatile("" : "+f"(fv.x), "+f"(fv.y), "+f"(fv.z), "+f"(fv.w));
+          if constexpr (NP == 2) {   // the TF32 fn: round to nearest even, as the kind::tf32 MMA reads FP32 operands
+            fv.x = tf32_rn(fv.x); fv.y = tf32_rn(fv.y); fv.z = tf32_rn(fv.z); fv.w = tf32_rn(fv.w);
+          }
           uint32_t lo[3], hi[3];
           split3_trunc_pair(fv.x, fv.y, lo);
           split3_trunc_pair(fv.z, fv.w, hi);
 #pragma unroll
           for (int pc = 0; pc < 3; ++pc) { B[n][pc][0] = lo[pc]; B[n][pc][1] = hi[pc]; }
         }
-        // NP = 3: the exact FP32 fn (hi, mid, lo); NP = 2 (the TF32-fn variant): the fn was rounded to TF32 by the
-        // caller, so its lo piece is exactly zero and the two pieces are its exact value
+        // NP = 3: the exact FP32 fn (hi, mid, lo); NP = 2 (the TF32 fn, DeepSeek-V4.1's native precision): fn was
+        // rounded to TF32 above, so its lo piece is exactly zero and the two pieces are its exact value
 #pragma unroll
         for (int pc = 0; pc < NP; ++pc)
 #pragma unroll
@@ -533,13 +536,15 @@ using namespace mhc;
 std::vector<at::Tensor> split_forward_cuda(const at::Tensor &x, const at::Tensor &fn, const at::Tensor &scale,
                                            const at::Tensor &base, const c10::optional<at::Tensor> &ext_pre,
                                            int64_t collapse_mode, double rms_eps, double eps, int64_t iters,
-                                           bool want_stats, int64_t mt, int64_t groups) {
+                                           bool want_stats, int64_t mt, int64_t groups, int64_t pieces) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 3 && x.size(1) == 4 &&
                   x.scalar_type() == at::kBFloat16, "x must be contiguous CUDA bf16 [T, 4, H]");
   const int64_t T = x.size(0), H = x.size(2);
   TORCH_CHECK(fn.is_cuda() && fn.is_contiguous() && fn.sizes() == at::IntArrayRef({24, 4 * H}), "fn must be [24, 4H]");
   const bool fn32 = fn.scalar_type() == at::kFloat;
   TORCH_CHECK(fn32 || fn.scalar_type() == at::kBFloat16, "fn must be fp32 or bf16");
+  TORCH_CHECK(pieces == 3 || (pieces == 2 && fn32 && H == 5120 && (mt == 0 || mt == 1)),
+              "pieces 3 (exact fn) or 2 (fp32 fn read as TF32, DeepSeek H = 5120)");
   TORCH_CHECK(scale.scalar_type() == at::kFloat && scale.numel() == 3 && base.scalar_type() == at::kFloat &&
                   base.numel() == 24, "scale [3] and base [24] must be fp32");
   TORCH_CHECK(iters >= 1 && collapse_mode >= 0 && collapse_mode <= 2, "bad iters / collapse mode");
@@ -566,6 +571,7 @@ std::vector<at::Tensor> split_forward_cuda(const at::Tensor &x, const at::Tensor
     const int ntiles = (int)((T + 16 * MTV - 1) / (16 * MTV));                                              \
     fn32 ? launch_proj<HSV, MTV, true, 2>(p, ntiles, st, (int)groups) : launch_proj<HSV, MTV, false, 2>(p, ntiles, st, (int)groups); \
   } else
+  if (pieces == 2) launch_proj<160, 1, true, 2, false, 2>(p, (int)((T + 15) / 16), st, (int)groups); else
   LAUNCH(128, 1) LAUNCH(128, 2) LAUNCH(160, 1) { TORCH_CHECK(false, "unsupported H / mt"); }
 #undef LAUNCH
   TailParams tp{};
@@ -608,7 +614,7 @@ at::Tensor split_proj_cuda(const at::Tensor &x, const at::Tensor &fn, int64_t gr
   p.fn = fn.data_ptr();
   p.ws = ws.data_ptr<float>();
   p.T = (int)T; p.H = (int)H;
-  TORCH_CHECK(pieces == 2 || pieces == 3, "split_proj: pieces 3 (exact FP32 fn) or 2 (TF32-rounded fn)");
+  TORCH_CHECK(pieces == 2 || pieces == 3, "split_proj: pieces 3 (exact FP32 fn) or 2 (fn read as TF32)");
   if (pieces == 3) launch_proj<160, 1, true, 2>(p, (int)((T + 15) / 16), st, (int)groups);
   else launch_proj<160, 1, true, 2, false, 2>(p, (int)((T + 15) / 16), st, (int)groups);
   C10_CUDA_KERNEL_LAUNCH_CHECK();

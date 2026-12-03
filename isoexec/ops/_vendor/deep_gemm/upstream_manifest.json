@@ -36,10 +36,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/einsum.hpp",
    "upstream_sha256": "4cf93429a767add7ae1acf3a3660ea309e314aec29350c831ef245f8464d89a2",
-   "sha256": "74a15f7f1e2a3c6fb46d52619a49735c7303dfb62b1152db3de18bd4befe548c",
+   "sha256": "fba05aa27ba3bbd4c2f4ed9cebbd717e2a610ef2e5205b1371de46aa2b9c3e66",
    "modified": true,
    "modifications": [
-    "Pruned to BF16: keep only the BF16 bhr,hdr->bhd expression on the SM100 BF16 GEMM (the SM90 and cuBLASLt branches are removed; cuBLASLt was reached only outside deterministic mode); remove bmk,bnk->mn, bhd,hdr->bhr, bhd,bhr->hdr, fp8_bmm and fp8_einsum and their includes."
+    "Pruned to BF16: keep only the BF16 bhr,hdr->bhd expression on the SM100 BF16 GEMM (the SM90 and cuBLASLt branches are removed; cuBLASLt was reached only outside deterministic mode); remove bmk,bnk->mn, bhd,hdr->bhr, bhd,bhr->hdr and their includes.",
+    "IsoExec V4.1 FP8 wo_a (lane L7): re-add upstream's fp8_bmm and fp8_einsum for bhr,hdr->bhd only, SM100 branch only (the SM90 branch and the bhd,hdr->bhr / bhd,bhr->hdr expressions stay removed), with the FP8 output pair of DeepGEMM 2.8.1 (vllm-project/DeepGEMM 82ca617): the pair selects FP8QuantizationEpilogue (2.8.1's QuantizeToFP8) and the use_128x4_sfd_layout argument (binding default false) checks and selects the 128x4 tiled SFD; includes jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp and apis/layout.hpp."
    ]
   },
   {
@@ -58,12 +59,14 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/gemm.hpp",
    "upstream_sha256": "7cfdbdcf9fcc524bc715bc744f49f74b8fbab4b91e590cf7eeb3c0946d35770d",
-   "sha256": "9ce41195822784c720cda9af2dcc99e04b4a554574e071fd6a1eece13694a82b",
+   "sha256": "7e9e5ca04f8cdbc1952153385761b6f6f08a46778cdbe69783f8f0b7b2714093",
    "modified": true,
    "modifications": [
     "Add bf16_gemm_nt_leaves: SM100 deterministic BF16 GEMM whose K is cut into L equal leaves (each one ascending chain from +0, own FP32 accumulator), folded by the balanced adjacent-pair tree in the epilogue (IsoExec mm_sm100 leaf-tree program).",
-    "Pruned to BF16: keep only bf16_gemm_nt (SM100 dispatch; the SM90 and cuBLASLt branches are removed, the latter was reached only outside deterministic mode) and bf16_gemm_nt_leaves; remove the FP8/FP4 GEMMs and aliases, the other BF16 layouts (nn/tn/tt) and M/K-grouped BF16 GEMMs, the cuBLASLt/NVFP4/batched syrk-symm bindings and their includes; early_return drops the FP8 output (sfd) parameter, unchanged for BF16/FP32 D. The earlier SM100 grouped FP32-output edit is gone with the grouped bindings.",
-    "Re-expose the upstream SM100 BF16 grouped GEMM bindings (m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous with check_k_grouped_args; SM90 branches removed) for the MoE trainer's forward, dgrad and wgrad (k-grouped with the psum layout reads the device group ends: no host counts, no per-layer host sync)."
+    "Pruned to BF16: keep only bf16_gemm_nt (SM100 dispatch; the SM90 and cuBLASLt branches are removed, the latter was reached only outside deterministic mode) and bf16_gemm_nt_leaves; remove the FP8/FP4 GEMMs and aliases, the other BF16 layouts (nn/tn/tt) and M/K-grouped BF16 GEMMs, the cuBLASLt/NVFP4/batched syrk-symm bindings and their includes. The earlier SM100 grouped FP32-output edit is gone with the grouped bindings.",
+    "Re-expose the upstream SM100 BF16 grouped GEMM bindings (m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous with check_k_grouped_args; SM90 branches removed) for the MoE trainer's forward, dgrad and wgrad (k-grouped with the psum layout reads the device group ends: no host counts, no per-layer host sync).",
+    "IsoExec block-scaled chain GEMM for the V4.1 dense FP8 projection (IsoExec mm/deepseek_fp8_sm100): binding fp8_ue8m0_gemm_nt (E4M3 operands, pre-packed UE8M0 scales with K granularity 32 or 128, normal and m-grouped contiguous layouts, per-launch token alignment, segment count) on the restored SM100 FP8 launchers (ported from IsoExec GLM-5.3, IsoExec-FL pr/glm53-fp8-kernels).",
+    "IsoExec V4.1 FP8 wo_a (lane L7): early_return keeps upstream's FP8 output (sfd) parameter (restored verbatim; fp8_bmm passes its SFD)."
    ]
   },
   {
@@ -80,11 +83,12 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_gate.hpp",
    "upstream_sha256": "1e0cfc3361a1551476d10dbd9a9f11b7121851d956ce6ad7cb3ad0a529fae186",
-   "sha256": "5aa703b6c36c33edba6d60a6e07200cd43f309825a0d616c72a6ac05eb5939ea",
+   "sha256": "64e4cd23175f6896074d7abfa4de99d9fd12c015892611db992e5a2d6782256e",
    "modified": true,
    "modifications": [
     "IsoExec router program (bf16_mega_gate_isoexec): the binding takes the router's selection arguments (mode 0 sigmoid grouped / 1 sqrt-softplus, top_k in {1,2,4,6,8,16}, shared-as-routed slots, groups, routed scale, optional FP32 bias and bool mask) and caller-allocated int32 ids / FP32 weights [T, K+S] in isoexec.ops.moe.router_sm100's table format, and checks the router's geometry (check_geometry; upstream's H % 256 == 0 is also the router logits program's 4 whole-K-block segments); upstream's bf16_mega_gate scoring and its image-bias, fixed-routing, random-routing and physical-map options are not part of this copy. Optional forced_num_split_k / forced_num_mma_ctas restrict the launch plan's ownership for tests (never the bits).",
-    "Add get_mega_gate_isoexec_config (the launch plan the heuristic picks for a shape: ownership only) for tests and benchmarks."
+    "Add get_mega_gate_isoexec_config (the launch plan the heuristic picks for a shape: ownership only) for tests and benchmarks.",
+    "V4.1 native weight rule: select_mode 17 (sqrt-softplus with bit 16 set) selects DeepSeek-V4.1's native renormalization w = s * div_full(scale, sum > 0 ? sum : 1) (div.full.f32) (router_sm100 ops.RENORM['native']); modes 0 and 1 keep the 1e-20 rule."
    ]
   },
   {
@@ -92,11 +96,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_moe.hpp",
    "upstream_sha256": "b52f852760daf2e3a54c20920b8d5dc2f88320daa05c9b0ca21331108c8625c7",
-   "sha256": "36e45b8dc1c4c987740450ce57385e8a5bc2d8a119192e1a175dadff809325d3",
+   "sha256": "c70164a19bde6f51860d90d889775bdd828e598f0834029465516f2afc9f8611",
    "modified": true,
    "modifications": [
     "Add optional canonical BF16 MegaMoE specialization (bf16_mega_moe_isoexec: one shared expert, non-localized master-layout L1 weights, precise activation arithmetic); preserve upstream default binding.",
-    "Pruned to BF16: remove the FP8xFP4 MegaMoE (fp8_fp4_mega_moe and its IsoExec canonical fp8_fp4_mega_moe_isoexec specialization), its bindings and include. Buffer sizing and block-m helpers are unchanged."
+    "Add the canonical low-bit FP8xFP4 MegaMoE specialization (fp8_fp4_mega_moe_isoexec: at most one shared expert, packed FP4 routed weights, routed FC1 epilogue program argument, precise activation arithmetic); upstream fp8_fp4_mega_moe binding unchanged."
    ]
   },
   {
@@ -113,10 +117,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/heuristics/config.hpp",
    "upstream_sha256": "3e8173e4dd49a3dd3f7d305fa663741b16f32f7ff5c11efa702d09448bf3ca98",
-   "sha256": "9d44ee027984c71f77537fdda166cd63da68379ffdf38aec5b413ea3c4f78c1a",
+   "sha256": "212816c17fb0ff5ad5dd0726331f8a99afff8facbc4c5a4f3bcba0cf187bb8dc",
    "modified": true,
    "modifications": [
-    "GemmDesc.num_leaves (default 1) for the IsoExec leaf-tree GEMM."
+    "GemmDesc.num_leaves (default 1) for the IsoExec leaf-tree GEMM.",
+    "IsoExec FP8 segment tree: GemmDesc::fp8_segments (default 1)."
    ]
   },
   {
@@ -157,14 +162,15 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/heuristics/sm100.hpp",
    "upstream_sha256": "0d658df9eacacbc3648bde7c3ab895ca64eac2618ce8e98791926cee246da6eb",
-   "sha256": "9534e7740bbaab1fececb66064442d5742a54021eb30c788b9c91f14949a66e5",
+   "sha256": "efa8f9ab391d96f9f9100394c58d7afd3aec2e629a34fe35d7711d4eb3d16993",
    "modified": true,
    "modifications": [
     "Leaf-tree GEMMs: non-swapped layouts only, one accumulator per leaf must fit tensor memory.",
     "IsoExec progressive leaf fold: leaf-tree layouts need (2 + log2(L/2)) x UMMA_N tensor-memory columns instead of L x UMMA_N.",
     "IsoExec leaf trees: an explicit block-N multiple steps by 16 (wave-filling widths such as 80); default candidates unchanged.",
     "IsoExec padded swap-AB tile: the 64-row swap candidate on explicit request (block-N multiple 64), 1-CTA; the B stage counted at 128 rows. The CD staging is counted at 128 columns too (the kernel's STORE_BLOCK_N).",
-    "IsoExec register partials: leaf-tree filter with two TMEM slots, UMMA N <= 96, store halves of 16-column multiples; 384-thread launch config on request."
+    "IsoExec register partials: leaf-tree filter with two TMEM slots, UMMA N <= 96, store halves of 16-column multiples; 384-thread launch config on request.",
+    "IsoExec FP8 segment tree (fp8_segments > 1): log2(S) + 1 accumulator slots and the SF columns must fit tensor memory without overlap; barrier bytes for up to four accumulator slots."
    ]
   },
   {
@@ -181,9 +187,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/jit_kernels/impls/epilogue_class.hpp",
    "upstream_sha256": "72f461a20f81fe877e22803020742c37d99bc1cf51c08ea50df11ee0428f8261",
-   "sha256": "72f461a20f81fe877e22803020742c37d99bc1cf51c08ea50df11ee0428f8261",
-   "modified": false,
-   "modifications": []
+   "sha256": "6da11283bba9dbd2e2e12cff1d2ca3a8298d1417661ca14aff2d72f1d1830174",
+   "modified": true,
+   "modifications": [
+    "IsoExec V4.1 FP8 wo_a (lane L7): add FP8QuantizationEpilogue (DeepGEMM 2.8.1, vllm-project/DeepGEMM 82ca617, torch::Tensor API): operator QuantizeToFP8, sfd_stride = sfd.stride(0) for the 128x4 SFD else sfd.stride(-1), is_sfd_128x4."
+   ]
   },
   {
    "path": "csrc/jit_kernels/impls/runtime_utils.hpp",
@@ -244,10 +252,11 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/python_api.cpp",
    "upstream_sha256": "d38bbae0b8850103b56e3a058c7098708b2e0390b7ba87172e6505d672bbf8ab",
-   "sha256": "bbc4ed259f419dc9f158a5fd0f7352ba66382c2993041fa3c6f30428f5af4260",
+   "sha256": "da43a96ae0c891590715cbca32d98a38eaf4480e2b005c60897ddc39a4828c77",
    "modified": true,
    "modifications": [
-    "Pruned to BF16: register only the config, locality-domain, epilogue-class, einsum, GEMM, MegaMoE and MegaGate (IsoExec router program) APIs; the attention (MQA logits), hyperconnection, scaling-factor layout and MegaMHC registrations and includes are removed."
+    "Pruned to BF16: register only the config, locality-domain, epilogue-class, einsum, GEMM, MegaMoE and MegaGate (IsoExec router program) APIs; the attention (MQA logits), hyperconnection, scaling-factor layout and MegaMHC registrations and includes are removed.",
+    "Register the IsoExec MXFP8 activation quantizer binding (apis/mx_quant.hpp) of the V4.1 dense FP8 projection (IsoExec mm/deepseek_fp8_sm100)."
    ]
   },
   {
@@ -398,9 +407,11 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/common/types.cuh",
    "upstream_sha256": "0382bf27efb6deea5dc21a4f8ae21296494e513166c2682c63e498c70cefa6b2",
-   "sha256": "0382bf27efb6deea5dc21a4f8ae21296494e513166c2682c63e498c70cefa6b2",
-   "modified": false,
-   "modifications": []
+   "sha256": "65899cffbf04c023c576f44dc21030ec654b99833528accc24d0588fb4038a81",
+   "modified": true,
+   "modifications": [
+    "IsoExec V4.1 FP8 wo_a (lane L7): EpilogueOperatorArgs gains is_sfd_128x4 (default false), DeepGEMM 2.8.1's field (vllm-project/DeepGEMM 82ca617) selecting the 128x4 tiled SFD of the FP8 output."
+   ]
   },
   {
    "path": "include/deep_gemm/common/utils.cuh",
@@ -416,19 +427,22 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/epilogue/operators.cuh",
    "upstream_sha256": "4e916eab753dcc06eee8fe8664a8f1ba412a4724119cdbb04de52e01c12f7bf3",
-   "sha256": "4e916eab753dcc06eee8fe8664a8f1ba412a4724119cdbb04de52e01c12f7bf3",
-   "modified": false,
-   "modifications": []
+   "sha256": "f4e01e335c62a17b257828b90248be4952176e572c4a8fb232a69a51cdebcaf6",
+   "modified": true,
+   "modifications": [
+    "IsoExec V4.1 FP8 wo_a (lane L7): add epilogue::operators::QuantizeToFP8, DeepGEMM 2.8.1's FP8 output epilogue (upstream 057ca59 + vllm-project/DeepGEMM 82ca617; replaced upstream by CastToFP8WithClamp in 1fc9c66) in this revision's operator interface (prepare_fp8 / cast_fp8 / store_sf, kIsFP8CastWithClamp): BF16 rounding, packed amax, get_ue8m0_sf_exp, codes __nv_fp8x4_e4m3(__hmul2(bf16x2, sf_inv), ..) (2.8.1's scale_bf16x2_into_fp8x4), no clamp and no clamped count; store_sf with 2.8.1's 128x4 word addressing. CastToFP8WithClamp is unchanged."
+   ]
   },
   {
    "path": "include/deep_gemm/epilogue/sm100_mega_gate.cuh",
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/epilogue/sm100_mega_gate.cuh",
    "upstream_sha256": "e6122684592ce0abd15dbd6f85eb4cb12d81ca07a3e249832aa9c367e009e222",
-   "sha256": "d2b43b179ef1e2abf1e8e814fac053f4b3414988fdf4fcc03dbee1910845363e",
+   "sha256": "41de34f6e026c1b3d156c1f7fcdde8b89e9f8f7d5059d63b89beb11a096fd09c",
    "modified": true,
    "modifications": [
-    "IsoExec gate: replace upstream's sqrt_softplus, sort4/select_warp_topk, select_warp_expert_value, store_token_outputs, store_topk_token and store_random_topk_token by verbatim copies of isoexec/ops/moe/router_sm100/csrc/select.cuh (namespace rt100) and router.cu's segment_tree (byte-compared by router_sm100/tests/test_route_mega_cpu.py), plus sm100_store_tmem_partials_to_global (upstream's TMEM-to-scratch drain over SL segment accumulators folded by the segment tree) and select_token (the router's select_tree body over the split partials)."
+    "IsoExec gate: replace upstream's sqrt_softplus, sort4/select_warp_topk, select_warp_expert_value, store_token_outputs, store_topk_token and store_random_topk_token by verbatim copies of isoexec/ops/moe/router_sm100/csrc/select.cuh (namespace rt100) and router.cu's segment_tree (byte-compared by router_sm100/tests/test_route_mega_cpu.py), plus sm100_store_tmem_partials_to_global (upstream's TMEM-to-scratch drain over SL segment accumulators folded by the segment tree) and select_token (the router's select_tree body over the split partials).",
+    "V4.1 native weight rule: the verbatim select.cuh copy carries SelectArgs.renorm (0: s / fl(sum + 1e-20) * scale; 1: s * div_full(scale, sum > 0 ? sum : 1), div_full = inline div.full.f32, the divide Triton emits for native vLLM's dsv4_topk)."
    ]
   },
   {
@@ -482,11 +496,12 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_gate.cuh",
    "upstream_sha256": "0fbf34534703aef9c1567be4b9b057ebf30c4ebc305ab36c4c60b2d23d7a0400",
-   "sha256": "98440d638ad54c88660daa676ef34bd74a6400aafcef555ce3430c74f3e55ba3",
+   "sha256": "db93f809ded23cfd0c782b87c6381acd4000c5ce750390454e9fd8452d2bf770",
    "modified": true,
    "modifications": [
     "IsoExec logits program: the K loop of a slice runs its kNumSegmentsPerCta segments in order, each ONE ascending tcgen05 chain from zero (accumulate flag off on the segment's first UMMA) into its own TMEM accumulator ((stage * SL + segment) * kAccumCols, kAccumCols = 256 / SL); never split, never re-associated. A device assert bounds the token block by the TMEM budget.",
-    "IsoExec gate: the epilogue stores the slice's FP32 partial logits (its segments folded by the segment tree, no scoring) and, after upstream's score barrier, each gate warp evaluates one token with router_sm100's select_tree program (segment tree over the split partials, then rt100::select_warp). Upstream's sqrt-softplus-on-store, bias/image-bias/logical-count shared-memory cache, top-k network, fixed/random routing, physical map and finite-score trap are removed (route() emits a table for non-finite logits)."
+    "IsoExec gate: the epilogue stores the slice's FP32 partial logits (its segments folded by the segment tree, no scoring) and, after upstream's score barrier, each gate warp evaluates one token with router_sm100's select_tree program (segment tree over the split partials, then rt100::select_warp). Upstream's sqrt-softplus-on-store, bias/image-bias/logical-count shared-memory cache, top-k network, fixed/random routing, physical map and finite-score trap are removed (route() emits a table for non-finite logits).",
+    "V4.1 native weight rule: kSelectMode's bit 16 is SelectArgs.renorm; select_token is keyed by kSelectMode & 15."
    ]
   },
   {
@@ -2051,12 +2066,13 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/mega/__init__.py",
    "upstream_sha256": "76ca530af15eaace8f868e091cd8562c93a0266e8d6ae9febed1ef778c95b1ce",
-   "sha256": "adcd04ac84fec598d14ecc347da2690eaf9c3ebfe2e2166a5b9aded25ef14553",
+   "sha256": "4319a334d36a3d091e60a62adfcb1e90b37a67a436b6f93cf29f6b7b6c92d161",
    "modified": true,
    "modifications": [
     "bf16_mega_moe: optional isoexec_canonical flag selecting the canonical BF16 binding; upstream default unchanged.",
-    "Pruned to BF16: remove fp8_fp4_mega_moe (with its isoexec_canonical keyword), get_symm_buffer_for_mega_moe, transform_weights_for_mega_moe and its FP8/FP4 SF helpers; SymmBuffer defaults to mma_type 'bf16xbf16'.",
-    "SymmBuffer: the symmetric-memory rendezvous (group size > 1) goes through isoexec.ops.moe.symm_rendezvous.rendezvous instead of torch.distributed._symmetric_memory.rendezvous: torch numbers handle exchanges per process, so a rank that set up a buffer its peers did not would hang the next shared rendezvous; the entry point gathers the group's setup counts first and raises RendezvousSkewError on every rank instead. Same buffer, same handle otherwise."
+    "Pruned: remove get_symm_buffer_for_mega_moe (callers construct SymmBuffer); SymmBuffer defaults to mma_type 'bf16xbf16'.",
+    "SymmBuffer: the symmetric-memory rendezvous (group size > 1) goes through isoexec.ops.moe.symm_rendezvous.rendezvous instead of torch.distributed._symmetric_memory.rendezvous: torch numbers handle exchanges per process, so a rank that set up a buffer its peers did not would hang the next shared rendezvous; the entry point gathers the group's setup counts first and raises RendezvousSkewError on every rank instead. Same buffer, same handle otherwise.",
+    "fp8_fp4_mega_moe: optional isoexec_canonical / isoexec_routed_act selecting the canonical low-bit binding; upstream default unchanged."
    ]
   },
   {
@@ -2104,17 +2120,20 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/__init__.py",
    "upstream_sha256": "2b57dde0bc7707eb1f98a9d499618f9e47605fb715a85d91d4fe6716aa9b941e",
-   "sha256": "9e8ce720708f72b18c673e68f0e9112d392036771076e3c40b8415c1cd860c2f",
+   "sha256": "cee26bafe65e8935da686c5fd682c9bc29c16322b64a67360340aac863b305c6",
    "modified": true,
    "modifications": [
     "Omit upstream testing/legacy imports; public runtime API and initialization retained.",
     "IsoExec isolation: initialize with the include-digest cache signature, default the private JIT cache to <XDG_CACHE_HOME>/isoexec/deep_gemm_jit (ISOEXEC_DG_JIT_CACHE_DIR), and fail closed unless the JIT identity is this package's.",
     "Export the IsoExec leaf-tree BF16 GEMM binding bf16_gemm_nt_leaves.",
-    "Pruned to BF16: import only the BF16 entry points IsoExec calls (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum, get_block_m_for_mega_moe, SymmBuffer, bf16_mega_moe, bf16_mega_gate_isoexec, get_mega_gate_isoexec_config) besides config, epilogue and locality-domain helpers; drop the FP8/FP4, cuBLASLt, attention, hyperconnection, upstream MegaGate, MegaMHC, layout and other BF16 GEMM imports.",
+    "Pruned: import only the entry points IsoExec calls (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum, get_block_m_for_mega_moe, SymmBuffer, bf16_mega_moe, bf16_mega_gate_isoexec, get_mega_gate_isoexec_config, and the DeepSeek-V4.1 low-bit entry points fp8_ue8m0_gemm_nt, mx_quantize, fp8_einsum, fp8_fp4_mega_moe, transform_weights_for_mega_moe) besides config, epilogue and locality-domain helpers; drop the other FP8/FP4 GEMMs, cuBLASLt, attention, hyperconnection, upstream MegaGate, MegaMHC, layout and other BF16 GEMM imports.",
     "Export the three SM100 BF16 grouped GEMM bindings.",
     "IsoExec early launch: export set_early_launch / get_early_launch.",
     "IsoExec register partials: set/get_leaf_register_partials exported.",
-    "Export the IsoExec router program on the BF16 MegaGate (bf16_mega_gate_isoexec, get_mega_gate_isoexec_config)."
+    "Export the IsoExec router program on the BF16 MegaGate (bf16_mega_gate_isoexec, get_mega_gate_isoexec_config).",
+    "Export fp8_ue8m0_gemm_nt and mx_quantize (V4.1 dense FP8 projection, IsoExec mm/deepseek_fp8_sm100).",
+    "IsoExec V4.1 FP8 wo_a (lane L7): export fp8_einsum (bhr,hdr->bhd, SM100; DeepGEMM 2.8.1's call signature incl. use_128x4_sfd_layout).",
+    "Export fp8_fp4_mega_moe and transform_weights_for_mega_moe (V4.1 low-bit MoE, IsoExec moe/deepseek_v41_sm100 mega_lowbit)."
    ]
   },
   {
@@ -2195,10 +2214,100 @@
     "A request run's context is the MAX of its tokens' context lengths (RequestInfo::from_q_token and the metadata kernel's cost pass), not the last token's: IsoExec's runs (rows with one sequence index) may end with padded rows of context 0 (CUDA-graph padding), which would otherwise leave the run's other rows unscored. The per-SM boundary pass reads only the run's token count. Schedule only: every key is still scored by the same per-key program.",
     "The block-table row of a run is indices[q_token_start] (IsoExec's row -> sequence map) instead of q_token_start: IsoExec's block table has one row per sequence, vLLM's one per token. Addressing only."
    ]
+  },
+  {
+   "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
+   "upstream_sha256": "d54e0149ea3e6eee497c118f6466e7bb57ae11ceccfc674ddda86212eae38f4b",
+   "sha256": "6b8d2b88a72bc9198811ef613afd64e533aee6edc1a721c7218c53e545796719",
+   "modified": true,
+   "modifications": [
+    "Include the canonical low-bit mode and its routed FC1 epilogue program in the generated template/JIT key and compile that mode without fast math, with --fmad=false --ftz=false --prec-div=true --prec-sqrt=true."
+   ]
+  },
+  {
+   "path": "include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
+   "source": "deep_gemm",
+   "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh",
+   "upstream_sha256": "9d577f200e482fb2deed3e9d8a8b6ec0f71d15df2782d4b8f0a5321102ccc970",
+   "sha256": "e06b6e87bd963007f507b73df3a0c099fceb4a34026f015971736f51964db6ac",
+   "modified": true,
+   "modifications": [
+    "IsoExec canonical low-bit specialization (kIsoexecCanonical, DeepSeek V4.1 Flash at vLLM 0.33's SM100 precision; constants and native sources in isoexec/ops/moe/deepseek_v41_sm100/lowbit_reference.py): the routing weight is not dispatched or applied in L1 (weight placement of DeepGEMM 2.8.1's sm100_nvfp4_mega_moe: the combine reads the token's top-k weights on its home rank and exchanges them per slot); routed FC1 epilogue program kIsoexecRoutedAct (1 = TRT-LLM-gen's: FP32 accumulators, clamp, ex2.approx.ftz / rcp.approx.ftz SiLU, FP32 h, UE8M0 cvt.rp of amax/448 with zero amax -> 448, E4M3 RN satfinite; 0 = upstream's arithmetic without the weight); the shared expert follows vLLM's dense path (BF16 FC1 output, BF16 SiLU and product, FlashInfer mxfp8_quantize); the combine is one fma.rn.ftz chain from +0 over the routed slots in ascending global expert id (independent of top-k slot order, EP size and batch), rounded to BF16, then the shared expert's BF16 output added and rounded; per-launch combine-readiness tag from MegaMoESignals::isoexec_launch_epoch. Each expert GEMM row stays one ascending tcgen05 block-scaled chain over K (upstream's). Upstream default path preserved."
+   ]
+  },
+  {
+   "path": "csrc/apis/mx_quant.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/apis/locality_domain.hpp",
+   "upstream_sha256": "9ba4d8cd931a19094569c52daf67629bf201ee9c6e3b5ea5ef30cce025e7079f",
+   "sha256": "98b8fc3e62deb27b0ef5bf7571393e787401fa8c5d6b98c6c2a5dd090a825797",
+   "modified": true,
+   "modifications": [
+    "IsoExec file (V4.1 dense FP8 projection, IsoExec mm/deepseek_fp8_sm100: the MXFP8 activation quantizer, BF16 rows to E4M3 codes and packed UE8M0 scales per 32 channels by FlashInfer mxfp8_quantize's rule or DeepGEMM QuantizeToFP8's rule); only the JIT compile-and-launch pattern follows the named upstream file."
+   ]
+  },
+  {
+   "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
+   "upstream_sha256": "cc9d1099e6ccca0e1adc5df0e931c60d53bd163ae57953dc0b8f8cfb8bdf8481",
+   "sha256": "a083ab980e9e14145b0993ec997e83ec89556cc1ebf96cf5bd637f69d008dc63",
+   "modified": true,
+   "modifications": [
+    "Restored from upstream for the V4.1 low-bit program (the copy was pruned to BF16): the normal and m-grouped contiguous launchers (dense FP8 projection, IsoExec mm/deepseek_fp8_sm100) and the batched launcher sm100_fp8_bmm (fp8_einsum, the FP8 wo_a; upstream's bytes); the masked, k-grouped and FP4 launchers are not vendored.",
+    "IsoExec segment tree: the normal and m-grouped contiguous launchers take the segment count (GemmDesc::fp8_segments) and every launch passes it as the last template argument (1 for the batched launcher = upstream's program)."
+   ]
+  },
+  {
+   "path": "csrc/jit_kernels/impls/sm100_mx_quant.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/jit_kernels/impls/sm100_locality_domain.hpp",
+   "upstream_sha256": "70994abac23fce62264d09621022680074351de477ce407d379bd097becc91c0",
+   "sha256": "07adcc1b36c5a5fee91022b198abb1036e90329414e516d56e24fac44440c738",
+   "modified": true,
+   "modifications": [
+    "IsoExec file (V4.1 dense FP8 projection, IsoExec mm/deepseek_fp8_sm100: the MXFP8 activation quantizer, BF16 rows to E4M3 codes and packed UE8M0 scales per 32 channels by FlashInfer mxfp8_quantize's rule or DeepGEMM QuantizeToFP8's rule); only the JIT compile-and-launch pattern follows the named upstream file."
+   ]
+  },
+  {
+   "path": "include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh",
+   "source": "deep_gemm",
+   "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh",
+   "upstream_sha256": "f567031e4f6e2b86b0ee99560c3eaff0160623a82e01aff0559fbeb3c2ec17b4",
+   "sha256": "b77720d18301ec24822287a3ec0acfd3be337f969dbd40ad512d1818413c9c32",
+   "modified": true,
+   "modifications": [
+    "Restored from upstream for the V4.1 low-bit program (the copy was pruned to BF16): the dense FP8 projection (IsoExec mm/deepseek_fp8_sm100, fp8_ue8m0_gemm_nt) and the FP8 wo_a (fp8_einsum, IsoExec attention/deepseek_v41_cache_sm100, one segment).",
+    "IsoExec segment tree (template argument kNumSegments, default 1 = upstream's program): K cut into equal segments, each one block-scaled UMMA chain in its own tensor-memory accumulator slot (log2(S) + 1 slots, deterministic slot bookkeeping shared by the UMMA warp and the epilogue), merged by the adjacent-pair FP32 tree in the epilogue before upstream's store; the UMMA warp runs upstream's K loop once per segment."
+   ]
+  },
+  {
+   "path": "include/deep_gemm/impls/sm100_mx_quant.cuh",
+   "source": "deep_gemm",
+   "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_locality_domain.cuh",
+   "upstream_sha256": "a94bd377d69954fa5f0f0046a9c90fc204ef68a8ac188e73b7ef37370c56ffef",
+   "sha256": "dc38eefc1c1a22f082360154bae6a7665d5b1fbc1dd88fb0ad297bd30dd23194",
+   "modified": true,
+   "modifications": [
+    "IsoExec file (V4.1 dense FP8 projection, IsoExec mm/deepseek_fp8_sm100: the MXFP8 activation quantizer, BF16 rows to E4M3 codes and packed UE8M0 scales per 32 channels by FlashInfer mxfp8_quantize's rule or DeepGEMM QuantizeToFP8's rule); only the JIT compile-and-launch pattern follows the named upstream file."
+   ]
+  },
+  {
+   "path": "csrc/apis/layout.hpp",
+   "source": "deep_gemm",
+   "upstream_path": "csrc/apis/layout.hpp",
+   "upstream_sha256": "63ec154c971aae1d014e5c9ebfda93af983a0e695d6dc8c5897382642d240c2c",
+   "sha256": "5c7a1ebf7e60a79293bb9f18f00a1bfac54a9a4fb4fa2a5dd93eaff46a1e50ee",
+   "modified": true,
+   "modifications": [
+    "IsoExec V4.1 FP8 wo_a (lane L7): keep transform_sf_into_required_layout (recipe parsing, shape check and the SM100 check path of pre-packed (INT, 1, gran_k) TMA-aligned MN-major SFs) and transform_sf_pair_into_required_layout for fp8_bmm; the FP32 SF transforms (SM90 alignment, SM100 UE8M0 packing; they need the smxx_layout kernels, not vendored), transform_k_grouped_sf_into_required_layout and the layout bindings are removed."
+   ]
   }
  ],
  "pruned_to_bf16": {
-  "rule": "IsoExec carries no FP8/FP4 material except the FP8 index-score kernel of the V4.1 cache program (port/CACHE-SPEC.md: FP8 index keys and queries): only what the BF16 model calls is vendored (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum bhr,hdr->bhd, the BF16 MegaMoE with its canonical specialization and SymmBuffer, the BF16 MegaGate as IsoExec's router program (bf16_mega_gate_isoexec), the locality-domain probe, the config setters) plus the SM100 FP8 MQA logits kernel headers, which attention/dsa_sm100 compiles ahead of time (no JIT host code). Removed upstream files are listed here with their pinned upstream identity.",
+  "rule": "IsoExec carries no FP8/FP4 material except the FP8 index-score kernel of the V4.1 cache program (port/CACHE-SPEC.md: FP8 index keys and queries) and the DeepSeek-V4.1 low-bit program: only what the BF16 model and that program call is vendored (bf16_gemm_nt, bf16_gemm_nt_leaves, einsum bhr,hdr->bhd, the BF16 MegaMoE with its canonical specialization and SymmBuffer, the FP8xFP4 MegaMoE with its canonical low-bit specialization (fp8_fp4_mega_moe_isoexec) and transform_weights_for_mega_moe, the SM100 FP8 block-scaled GEMM (normal and m-grouped contiguous launchers with the segment tree, bound as fp8_ue8m0_gemm_nt; the batched launcher behind fp8_einsum bhr,hdr->bhd with DeepGEMM 2.8.1's QuantizeToFP8 output) and the MXFP8 activation quantizer mx_quantize, the BF16 MegaGate as IsoExec's router program (bf16_mega_gate_isoexec), the locality-domain probe, the config setters) plus the SM100 FP8 MQA logits kernel headers, which attention/dsa_sm100 compiles ahead of time (no JIT host code). Removed upstream files are listed here with their pinned upstream identity.",
   "removed": [
    {
     "path": "csrc/apis/attention.hpp",
@@ -2213,13 +2322,6 @@
     "upstream_path": "csrc/apis/hyperconnection.hpp",
     "upstream_sha256": "0c73a4ad3f96d7ce59b8801aee423b715629b856e3845f87602e631fd3248dae",
     "reason": "not called by the BF16 model: TF32 hyperconnection pre-norm GEMM (SM90/SM100) bindings"
-   },
-   {
-    "path": "csrc/apis/layout.hpp",
-    "source": "deep_gemm",
-    "upstream_path": "csrc/apis/layout.hpp",
-    "upstream_sha256": "63ec154c971aae1d014e5c9ebfda93af983a0e695d6dc8c5897382642d240c2c",
-    "reason": "FP8/FP4: scaling-factor layout transforms (FP32 SF transpose, UE8M0 packing) for the FP8/FP4 GEMMs"
    },
    {
     "path": "csrc/apis/mega_mhc.hpp",
@@ -2241,20 +2343,6 @@
     "upstream_path": "csrc/jit_kernels/impls/sm100_bmk_bnk_mn.hpp",
     "upstream_sha256": "02e180967718a6264b3d0ef7f0d6de5b70105ccbf438df47fe3d933ab86cf96e",
     "reason": "not called by the BF16 model: einsum bmk,bnk->mn (SM100)"
-   },
-   {
-    "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
-    "source": "deep_gemm",
-    "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp",
-    "upstream_sha256": "cc9d1099e6ccca0e1adc5df0e931c60d53bd163ae57953dc0b8f8cfb8bdf8481",
-    "reason": "FP8/FP4: SM100 FP8xFP4 GEMM family"
-   },
-   {
-    "path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
-    "source": "deep_gemm",
-    "upstream_path": "csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp",
-    "upstream_sha256": "d54e0149ea3e6eee497c118f6466e7bb57ae11ceccfc674ddda86212eae38f4b",
-    "reason": "FP8/FP4: SM100 FP8xFP4 MegaMoE (incl. its IsoExec canonical specialization)"
    },
    {
     "path": "csrc/jit_kernels/impls/sm100_mega_mhc.hpp",

@@ -344,3 +344,38 @@ def test_cast_boundaries_are_witnessed():
     ds = ops.expand(out, x, post, comb)
     glm = G.merge_forward(x, out, post, comb, cast=True)
     assert torch.equal(ds, R.expand_declared(out, x, post, comb)) and not torch.equal(ds, glm)
+
+
+# ------------------------------------------------------------------------------- TF32 fn (native precision, N1)
+@pytest.mark.parametrize("T", [1, 33, 513])
+def test_tf32_fn_pieces_is_the_tf32_weights_program(T):
+    """``fn_pieces=2`` is the exact-fn program on ``tf32_fn(fn)``: forward bits on every entry point, and the backward
+    (dx for the TF32 weight, dfn straight through to the fp32 master)."""
+    from isoexec.ops.residual.mhc_sm100.ops import tf32_fn
+    x, w, scale, base = make(T)
+    t = tf32_fn(w)
+    pre = torch.rand(*x.shape[:-2], 4, device=x.device)
+    eq = lambda a, b: all(torch.equal(u.view(torch.int16 if u.dtype == torch.bfloat16 else torch.int32),  # noqa: E731
+                                      v.view(torch.int16 if v.dtype == torch.bfloat16 else torch.int32))
+                          for u, v in zip(a, b))
+    with torch.no_grad():
+        assert eq(ops.mhc_params(x, w, scale, base, fn_pieces=2, **KW), ops.mhc_params(x, t, scale, base, **KW))
+        assert eq(ops.mhc_split_shifted(x, w, scale, base, pre, fn_pieces=2, **KW),
+                  ops.mhc_split_shifted(x, t, scale, base, pre, **KW))
+        assert eq(ops.mhc_params_async(x, w, scale, base, fn_pieces=2, **KW)[:3],
+                  ops.mhc_params(x, t, scale, base, **KW))
+        assert eq(ops._params_tail_overlapped(x, w, scale, base, RMS_EPS, EPS, ITERS, 2)[:3],
+                  ops.mhc_params(x, t, scale, base, **KW))
+        assert not eq(ops.mhc_params(x, w, scale, base, fn_pieces=2, **KW)[:1], ops.mhc_params(x, w, scale, base, **KW)[:1])
+    grads = []
+    for weight, pieces in ((w, 2), (t, 3)):
+        xs = x.clone().requires_grad_(True)
+        ws = weight.clone().requires_grad_(True)
+        out = ops.mhc_split_shifted(xs, ws, scale, base, pre, fn_pieces=pieces, **KW)
+        g = torch.Generator(device=x.device).manual_seed(T)
+        loss = sum((o.float() * torch.randn(o.shape, generator=g, device=x.device)).sum() for o in out)
+        loss.backward()
+        grads.append((xs.grad, ws.grad))
+    assert eq(grads[0], grads[1])
+    with pytest.raises(ValueError):
+        ops.mhc_params(x, w.bfloat16(), scale, base, fn_pieces=2, **KW)

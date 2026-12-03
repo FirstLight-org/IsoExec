@@ -4,7 +4,9 @@
 // * paged_quant_write: the window-KV / compressed-KV row programs of rows.cu (same scalar graph,
 //   numerics.cuh), emitting the V4.1 cache record the dual-rail sink leaf reads for both pools: FP8 528 B
 //   tokens (512 e4m3 codes, 16 UE8M0 bytes, block 32; port/CACHE-SPEC.md), at a physical row given per token.
-//   The window record quantizes the BF16-rounded RoPE output, the compressed record the FP32 one.
+//   The window record quantizes the BF16-rounded RoPE output, the compressed record the FP32 one. A compressed
+//   pool of 288 B records instead receives vLLM's NVFP4 record (numerics.cuh Q_NVFP4_B16_E4M3), selected by the
+//   pool's record width as vLLM selects it (kind 1 and comp_post).
 // * pool_varlen: complete compression groups of a packed varlen batch (prefill chunks and decode rows
 //   mixed), each group from [FP32 partial-group state | new FP32 projections] in ascending token
 //   order with the pool.cu scalar graph, then BF16 and RMSNorm; and state_update (the new tail).
@@ -66,37 +68,48 @@ __device__ __forceinline__ void paged_quant_write_row(
 #pragma unroll
         for (int i = 0; i < E; ++i) v[i] = bf16r(__fmul_rn(__fmul_rn(v[i], inv), w[lane * E + i]));
     }
-    if (lane * E >= 448) {
+    if constexpr (Q == Q_NVFP4_B16_E4M3) {            // compressed KV, NVFP4 288 B record: lane l = tile l
+        static_assert(!NORM, "the NVFP4 record is the compressed-KV record");
         const int64_t position = pos[r];
-        const float *c = cosv + position * 32, *s = sinv + position * 32;
+        nvfp4_rotate_lane(v, lane, cosv + position * 32, sinv + position * 32);
+        uint32_t codes[2];
+        const uint8_t byte = nvfp4_quant_lane<false>(v, codes);
+        uint8_t *rec = pool + d * NVFP4_RECORD_BYTES;
+        *reinterpret_cast<uint2 *>(rec + lane * 8) = make_uint2(codes[0], codes[1]);
+        rec[256 + lane] = byte;
+    } else {                                          // FP8 528 B record
+        if (lane * E >= 448) {
+            const int64_t position = pos[r];
+            const float *c = cosv + position * 32, *s = sinv + position * 32;
 #pragma unroll
-        for (int i = 0; i < E; i += 2) {
-            const int j = (lane * E + i - 448) / 2;
-            rope_pair(v[i], v[i + 1], c[j], s[j], false);
-            if constexpr (!QuantTraits<Q>::F32_IN) {
-                v[i] = bf16r(v[i]);
-                v[i + 1] = bf16r(v[i + 1]);
+            for (int i = 0; i < E; i += 2) {
+                const int j = (lane * E + i - 448) / 2;
+                rope_pair(v[i], v[i + 1], c[j], s[j], false);
+                if constexpr (!QuantTraits<Q>::F32_IN) {
+                    v[i] = bf16r(v[i]);
+                    v[i + 1] = bf16r(v[i + 1]);
+                }
             }
         }
+        static_assert(Q == Q_FP8_B32_UE8M0 || Q == Q_FP8_B32_UE8M0_F32, "paged KV records");
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < E; ++i) amax = fmaxf(amax, fabsf(v[i]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));     // group 32 = lanes (2g, 2g+1)
+        uint8_t byte;
+        const float scale = quant_scale<Q>(amax, byte);
+        uint8_t *rec = pool + d * 528;
+        uint32_t words[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t wv = 0;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) wv |= uint32_t(quant_code(v[4 * k + b], scale)) << (8 * b);
+            words[k] = wv;
+        }
+        *reinterpret_cast<uint4 *>(rec + lane * 16) = make_uint4(words[0], words[1], words[2], words[3]);
+        if (!(lane & 1)) rec[512 + lane / 2] = byte;
     }
-    static_assert(Q == Q_FP8_B32_UE8M0 || Q == Q_FP8_B32_UE8M0_F32, "paged KV records");
-    float amax = 0.f;
-#pragma unroll
-    for (int i = 0; i < E; ++i) amax = fmaxf(amax, fabsf(v[i]));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));     // group 32 = lanes (2g, 2g+1)
-    uint8_t byte;
-    const float scale = quant_scale<Q>(amax, byte);
-    uint8_t *rec = pool + d * 528;
-    uint32_t words[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        uint32_t wv = 0;
-#pragma unroll
-        for (int b = 0; b < 4; ++b) wv |= uint32_t(quant_code(v[4 * k + b], scale)) << (8 * b);
-        words[k] = wv;
-    }
-    *reinterpret_cast<uint4 *>(rec + lane * 16) = make_uint4(words[0], words[1], words[2], words[3]);
-    if (!(lane & 1)) rec[512 + lane / 2] = byte;
 }
 
 // group slot g of sequence s = g_seq[g], k = g_k[g]: tokens base + k*ratio + [0, ratio) with
@@ -737,12 +750,13 @@ __global__ void __launch_bounds__(512) pool_varlen_wide_kernel(
 //    row is zero, as the torch.zeros buffer the separate form pools into);
 //  * gpos[g] = cidx * ratio and the record rows dest[g] / idest[g] of paged_rows (block table entry
 //    bt[seq, cidx / 64] * per + cidx % 64, -1 when invalid);
-//  * the compressed-KV record of the latent row (paged_quant_write kind 1: paged_quant_write_row<false, FP8_F32>
-//    by warp 0 on the BF16 row as stored, position gpos);
+//  * the compressed-KV record of the latent row (paged_quant_write kind 1: paged_quant_write_row<false, Q> by warp 0
+//    on the BF16 row as stored, position gpos; Q = the pool's record format, FP8 528 B or NVFP4 288 B);
 //  * state_update of sequence s by the CTA of its slot k == 0, after every read of that slot's state (only slot
 //    k == 0 reads state rows: q = base + k * ratio + j < p0 needs k == 0), so the tail rows it writes are read
 //    by no other CTA of this launch.
 // Every output byte is computed by the same per-element program as the separate kernels.
+template <int Q>
 __global__ void __launch_bounds__(512) comp_post_kernel(
         const float *proj, const int *cu_q, const int *p0s, float *state, const int *slot, const int *g_seq,
         const int *g_k, int64_t groups, int ratio, const float *w, float eps, bf16 *out, int *valid, int *cidx,
@@ -798,8 +812,7 @@ __global__ void __launch_bounds__(512) comp_post_kernel(
         row_bf[c] = y;
         __syncthreads();
         if (c < 32)
-            paged_quant_write_row<false, Q_FP8_B32_UE8M0_F32>(row_bf, 0, 0, nullptr, 0.f, cosv, sinv, gpos + g, dest + g,
-                                                        pool, c);
+            paged_quant_write_row<false, Q>(row_bf, 0, 0, nullptr, 0.f, cosv, sinv, gpos + g, dest + g, pool, c);
     } else {
         out[g * 512 + c] = __float2bfloat16_rn(0.f);
     }
@@ -828,6 +841,15 @@ __global__ void index_bounds_kernel(const int *pos, const bool *valid, int ratio
 
 using namespace v41;
 
+// The record format of a compressed-KV pool, by its record width as vLLM 0.33's rope_quant_insert selects it
+// (kv_cache.shape[-1]): 528 -> FP8 (Q_FP8_B32_UE8M0_F32), 288 -> NVFP4 (Q_NVFP4_B16_E4M3). Returns true for NVFP4.
+static bool compressed_pool_nvfp4(const torch::Tensor &pool) {
+    TORCH_CHECK(pool.scalar_type() == at::kByte && pool.is_contiguous() && pool.dim() >= 1 &&
+                (pool.size(-1) == 528 || pool.size(-1) == NVFP4_RECORD_BYTES),
+                "compressed KV pool: contiguous uint8 [.., 528] (FP8) or [.., 288] (NVFP4) records");
+    return pool.size(-1) == NVFP4_RECORD_BYTES;
+}
+
 void paged_quant_write(int64_t kind, const torch::Tensor &x, const c10::optional<torch::Tensor> &w, double eps,
                        const torch::Tensor &cosv, const torch::Tensor &sinv, const torch::Tensor &pos,
                        const torch::Tensor &dest, torch::Tensor &pool) {
@@ -846,9 +868,11 @@ void paged_quant_write(int64_t kind, const torch::Tensor &x, const c10::optional
         TORCH_CHECK(w && w->scalar_type() == at::kFloat && w->numel() == 512 && pool.numel() % 528 == 0);
         pdl::launch(paged_quant_write_kernel<true, Q_FP8_B32_UE8M0>, dim3(blocks), dim3(256), size_t(0), stream, xp, x.stride(0), rows, w->data_ptr<float>(), float(eps), cosv.data_ptr<float>(), sinv.data_ptr<float>(),
             pos.data_ptr<int>(), dest.data_ptr<int64_t>(), pool.data_ptr<uint8_t>());
-    } else {                  // compressed KV: RoPE (FP32) -> FP8 528 B record
-        TORCH_CHECK(kind == 1 && pool.numel() % 528 == 0);
-        pdl::launch(paged_quant_write_kernel<false, Q_FP8_B32_UE8M0_F32>, dim3(blocks), dim3(256), size_t(0), stream, xp, x.stride(0), rows, nullptr, 0.f, cosv.data_ptr<float>(), sinv.data_ptr<float>(), pos.data_ptr<int>(),
+    } else {                  // compressed KV: RoPE (FP32) -> the pool's record: FP8 528 B or NVFP4 288 B
+        TORCH_CHECK(kind == 1);
+        const auto kernel = compressed_pool_nvfp4(pool) ? paged_quant_write_kernel<false, Q_NVFP4_B16_E4M3>
+                                                        : paged_quant_write_kernel<false, Q_FP8_B32_UE8M0_F32>;
+        pdl::launch(kernel, dim3(blocks), dim3(256), size_t(0), stream, xp, x.stride(0), rows, nullptr, 0.f, cosv.data_ptr<float>(), sinv.data_ptr<float>(), pos.data_ptr<int>(),
             dest.data_ptr<int64_t>(), pool.data_ptr<uint8_t>());
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -910,10 +934,10 @@ void comp_post(const torch::Tensor &proj, const torch::Tensor &cu_q, const torch
         istride = ibt->stride(0);
         idp = idest->data_ptr<int64_t>();
     }
-    TORCH_CHECK(pool.scalar_type() == at::kByte && pool.is_contiguous() && pool.numel() % 528 == 0);
+    const auto kernel = compressed_pool_nvfp4(pool) ? comp_post_kernel<Q_NVFP4_B16_E4M3> : comp_post_kernel<Q_FP8_B32_UE8M0_F32>;
     if (!groups) return;
     const c10::cuda::CUDAGuard guard(proj.device());
-    pdl::launch(comp_post_kernel, dim3(unsigned(groups)), dim3(512), size_t(0), at::cuda::getCurrentCUDAStream(),
+    pdl::launch(kernel, dim3(unsigned(groups)), dim3(512), size_t(0), at::cuda::getCurrentCUDAStream(),
         proj.data_ptr<float>(), cu_q.data_ptr<int>(), p0.data_ptr<int>(), state.data_ptr<float>(), slot.data_ptr<int>(),
         g_seq.data_ptr<int>(), g_k.data_ptr<int>(), groups, int(ratio), w.data_ptr<float>(), float(eps),
         reinterpret_cast<bf16 *>(out.data_ptr()), valid.data_ptr<int>(), cidx.data_ptr<int>(), state.stride(0),

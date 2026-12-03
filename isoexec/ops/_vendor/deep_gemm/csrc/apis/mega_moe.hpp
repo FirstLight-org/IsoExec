@@ -9,6 +9,7 @@
 
 #include "../runtime/runtime.hpp"
 #include "../jit_kernels/impls/sm100_bf16_mega_moe.hpp"
+#include "../jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp"
 #include "locality_domain.hpp"
 
 namespace deep_gemm::mega {
@@ -151,7 +152,150 @@ get_symm_buffer_size_for_mega_moe(
     return {mega_buffer.get_num_bytes(), slice_input_buffers};
 }
 
-// IsoExec (pruned to BF16): the FP8xFP4 MegaMoE (`fp8_fp4_mega_moe`, `fp8_fp4_mega_moe_isoexec`) is not part of this copy.
+// IsoExec adaptation: canonical low-bit forward specialization (DeepSeek V4.1 Flash at vLLM 0.33's precision):
+// unweighted SwiGLU with a named routed FC1 epilogue program, FlashInfer MXFP8 rule for the shared expert, routing
+// weights applied in the combine (native's finalize), ascending-expert / shared-last combine, per-launch readiness tag.
+// Upstream default remains false.
+template <bool kIsoexecCanonical = false>
+static void fp8_fp4_mega_moe(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1_weights_tuple_opt,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2_weights_tuple_opt,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const std::tuple<int, int, int>& recipe,
+    const std::string& activation,
+    const std::optional<float>& activation_clamp_opt,
+    const bool& fast_math,
+    const int& isoexec_routed_act
+) {
+    const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
+    const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
+
+    // Config checks
+    const auto num_tokens = static_cast<int>(y.size(0));
+    const auto [rm, rn, rk] = recipe;
+    DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
+    DG_HOST_ASSERT(activation == "swiglu");
+    DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
+
+    // Activation checks
+    const auto activation_clamp =
+        activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
+    DG_HOST_ASSERT(activation_clamp >= 0);
+
+    // Tensor checks
+    const auto arch_major = jit->device.get_arch_major();
+    const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = check_weights_layout_3d(l1_weights);
+    const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
+    DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
+    const auto weight_dtype = l1_weights.scalar_type();
+    DG_HOST_ASSERT(weight_dtype == torch::kFloat8_e4m3fn or weight_dtype == kPackedFP4);
+    DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
+    DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+    DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
+    DG_HOST_ASSERT(hidden == hidden_);
+    DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
+
+    // Check weight SF layout for UE8M0 packing, MN-major, and TMA alignment
+    constexpr int kGranMN = 1, kGranK = 32;
+    check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
+                    num_experts_per_rank, true, false, torch::kInt);
+    check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
+                    num_experts_per_rank, true, false, torch::kInt);
+
+    int num_shared_experts = 0, shared_intermediate_hidden = 0;
+    torch::Tensor shared_l1_weights, shared_l1_weights_sf, shared_l2_weights, shared_l2_weights_sf;
+    if (shared_l1_weights_tuple_opt.has_value()) {
+        std::tie(shared_l1_weights, shared_l1_weights_sf) = shared_l1_weights_tuple_opt.value();
+        std::tie(shared_l2_weights, shared_l2_weights_sf) = shared_l2_weights_tuple_opt.value();
+        const auto [shared_l1_n, shared_l1_k] = check_weights_layout_2d(shared_l1_weights);
+        const auto [shared_l2_n, shared_l2_k] = check_weights_layout_2d(shared_l2_weights);
+        DG_HOST_ASSERT(is_localized(shared_l1_weights) == is_localized(l1_weights));
+        DG_HOST_ASSERT(is_localized(shared_l2_weights) == is_localized(l2_weights));
+        shared_intermediate_hidden = shared_l2_k;
+        num_shared_experts = shared_intermediate_hidden / intermediate_hidden;
+
+        DG_HOST_ASSERT(shared_intermediate_hidden % intermediate_hidden == 0);
+        DG_HOST_ASSERT(shared_l1_n == shared_intermediate_hidden * 2);
+        DG_HOST_ASSERT(shared_l1_k == hidden);
+        DG_HOST_ASSERT(shared_l2_n == hidden);
+        DG_HOST_ASSERT(shared_l1_weights.scalar_type() == torch::kFloat8_e4m3fn);
+        DG_HOST_ASSERT(shared_l2_weights.scalar_type() == torch::kFloat8_e4m3fn);
+        check_sf_layout(shared_l1_weights_sf, shared_intermediate_hidden * 2, hidden, kGranMN, kGranK,
+                        std::nullopt, true, false, torch::kInt);
+        check_sf_layout(shared_l2_weights_sf, hidden, shared_intermediate_hidden, kGranMN, kGranK,
+                        std::nullopt, true, false, torch::kInt);
+    }
+
+    if constexpr (kIsoexecCanonical) {
+        DG_HOST_ASSERT(num_shared_experts <= 1);
+        DG_HOST_ASSERT(weight_dtype == kPackedFP4);
+        DG_HOST_ASSERT(isoexec_routed_act == 0 or isoexec_routed_act == 1);
+    } else {
+        DG_HOST_ASSERT(isoexec_routed_act == 0);
+    }
+
+    // Check stats counter
+    if (cumulative_local_expert_recv_stats.has_value()) {
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::kInt);
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() == num_experts_per_rank);
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
+    }
+
+    // Check buffer bytes
+    const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    const auto num_experts_ = num_experts_per_rank * num_ranks;
+    const auto [num_required_bytes, slice] = get_symm_buffer_size_for_mega_moe(
+        num_ranks, num_experts,
+        num_max_tokens_per_rank, num_topk,
+        hidden, intermediate_hidden,
+        weight_dtype == torch::kFloat8_e4m3fn ? "fp8xfp8" : "fp8xfp4",
+        activation, num_shared_experts
+    );
+    DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
+    DG_HOST_ASSERT(num_experts == num_experts_);
+
+    // Already registered tensors
+    const auto [x, x_sf, topk_idx, topk_weights,
+                shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
+                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
+
+    // Dispatch into different architectures
+    if (arch_major == 10) {
+        sm100_fp8_fp4_mega_moe(y,
+                               l1_acts, l1_acts_sf,
+                               l2_acts, l2_acts_sf,
+                               shared_l1_acts, shared_l1_acts_sf,
+                               shared_l2_acts, shared_l2_acts_sf,
+                               l1_weights, l2_weights,
+                               l1_weights_sf, l2_weights_sf,
+                               shared_l1_weights, shared_l2_weights,
+                               shared_l1_weights_sf, shared_l2_weights_sf,
+                               locality_domain::get_balanced_sm_locality_domains(),
+                               cumulative_local_expert_recv_stats,
+                               sym_buffer_ptrs,
+                               rank_idx, num_max_tokens_per_rank,
+                               num_experts_per_rank,
+                               num_shared_experts,
+                               num_tokens, num_topk,
+                               hidden, intermediate_hidden,
+                               activation_clamp, kIsoexecCanonical ? false : fast_math,
+                               kIsoexecCanonical, isoexec_routed_act);
+    } else {
+        DG_HOST_UNREACHABLE("Unsupported architecture");
+    }
+
+    // Zero the entire symmetric buffer for debug mode
+    // NOTES: caller must re-copy inputs into the buffer before each kernel call
+    if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG"))
+        sym_buffer.zero_();
+}
 
 // IsoExec adaptation: explicit canonical BF16 forward specialization (``deepseek_v41_bf16_actor_v1``): L1 weights in
 // the master [gate | up] layout (no interleaved copy), canonical weighted SwiGLU, ascending-expert / shared-last combine
@@ -274,6 +418,26 @@ static void register_apis(pybind11::module_& m) {
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_block_m_for_mega_moe", &get_block_m_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe);
+    m.def("fp8_fp4_mega_moe", [](const torch::Tensor& y,
+                                 const std::tuple<torch::Tensor, torch::Tensor>& l1_weights,
+                                 const std::tuple<torch::Tensor, torch::Tensor>& l2_weights,
+                                 const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1_weights,
+                                 const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2_weights,
+                                 const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+                                 const torch::Tensor& sym_buffer,
+                                 const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+                                 const int& num_max_tokens_per_rank,
+                                 const int& num_experts, const int& num_topk,
+                                 const std::tuple<int, int, int>& recipe,
+                                 const std::string& activation,
+                                 const std::optional<float>& activation_clamp,
+                                 const bool& fast_math) {
+        fp8_fp4_mega_moe<false>(y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights,
+                                cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx,
+                                num_max_tokens_per_rank, num_experts, num_topk, recipe, activation,
+                                activation_clamp, fast_math, 0);
+    });
+    m.def("fp8_fp4_mega_moe_isoexec", &fp8_fp4_mega_moe<true>);
     m.def("bf16_mega_moe", &bf16_mega_moe<false>);
     m.def("bf16_mega_moe_isoexec", &bf16_mega_moe<true>);
 }

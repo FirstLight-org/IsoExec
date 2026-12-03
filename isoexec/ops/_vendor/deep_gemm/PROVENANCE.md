@@ -16,12 +16,13 @@ and license notices remain in the source and in `licenses/`.
 
 ## Scope of the copy
 
-The copy is pruned to what the IsoExec BF16 model calls (see "Pruned to BF16"
-below). `include/` holds only the headers in the include closure of what this
-package compiles: the host extension (`csrc/python_api.cpp`) and the BF16 JIT
-kernel families on SM100 (`sm100_bf16_gemm`, `sm100_bf16_mega_moe`,
-`sm100_bf16_mega_gate` and the locality-domain probe), plus the SM100 FP8 MQA logits headers that
-`attention/dsa_sm100` compiles ahead of time (section "Pruned to BF16"). The closure was computed with the compiler's own
+The copy is pruned to what the IsoExec BF16 model and the DeepSeek-V4.1 low-bit program (MoE, dense FP8
+projections, FP8 `wo_a`) call (see "Pruned to BF16" below). `include/` holds only the headers in the include closure
+of what this package compiles: the host extension (`csrc/python_api.cpp`) and the JIT
+kernel families on SM100 (`sm100_bf16_gemm`, `sm100_bf16_mega_moe`, `sm100_fp8_fp4_mega_moe`,
+`sm100_fp8_fp4_gemm_1d1d` (the dense FP8 projections and `fp8_einsum`), `sm100_mx_quant`, `sm100_bf16_mega_gate` and
+the locality-domain probe), plus the SM100 FP8 MQA logits headers that `attention/dsa_sm100` compiles ahead of time
+(section "Pruned to BF16"). The closure was computed with the compiler's own
 dependency output (`-M`) for the host build and for the device pass of each
 family's kernel header (`nvcc --cubin -M` at `sm_100a`). `csrc/` holds the host
 code of those families and the shared runtime; the standalone
@@ -150,6 +151,10 @@ Upstream files changed locally (each listed with its edit in the manifest):
     `forced_num_split_k` / `forced_num_mma_ctas` restrict the ownership for tests, and
     `get_mega_gate_isoexec_config` reports the plan. Upstream's `bf16_mega_gate` program is
     not part of this copy.
+  - `select_mode` 17 (sqrt-softplus with bit 16 set) is DeepSeek-V4.1's native weight rule
+    `w = s * div_full(scale, sum > 0 ? sum : 1)` (`div.full.f32`, Triton's fp32 `/` in native vLLM's
+    `dsv4_topk`; `SelectArgs.renorm`, `router_sm100`
+    `RENORM["native"]`); modes 0 and 1 keep the `s / fl(sum + 1e-20) * scale` rule.
 - `mega/__init__.py` `SymmBuffer` rendezvouses its symmetric buffer through IsoExec's
   `isoexec/ops/moe/symm_rendezvous.py` `rendezvous` instead of torch's
   `_symmetric_memory.rendezvous`. torch numbers rendezvous handle exchanges per process,
@@ -158,18 +163,47 @@ Upstream files changed locally (each listed with its edit in the manifest):
   entry point first gathers the group's setup counts and buffer sizes and, on a skew,
   raises `RendezvousSkewError` on every rank (the caller keeps the NCCL realization).
   The buffer, its handle and the single-rank path are otherwise upstream's.
+- The FP8xFP4 MegaMoE (`sm100_fp8_fp4_mega_moe`, restored 2026-12-02 from the pinned revision for the V4.1 low-bit
+  MoE, `isoexec/ops/moe/deepseek_v41_sm100/mega_lowbit.py`) takes an optional `isoexec_canonical=True`
+  specialization (`fp8_fp4_mega_moe_isoexec`; `impls/sm100_fp8_fp4_mega_moe.cuh`, its JIT host code
+  `jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp`, the binding in `apis/mega_moe.hpp` and `mega/__init__.py`) that
+  computes the MoE at native's precision (vLLM 0.33 on SM100: TRT-LLM-gen MXFP8 x MXFP4 routed experts, FlashInfer
+  `mm_mxfp8` shared expert) under IsoExec's schedule. It reuses the canonical BF16 edits: the routing weight moves out
+  of L1 into the combine (the weight placement of DeepGEMM 2.8.1's `sm100_nvfp4_mega_moe`: weights are not dispatched;
+  the combine reads the token's top-k weights on its home rank and exchanges them per slot), the combine is one FP32
+  `fma.rn.ftz` chain from +0 over the routed slots in ascending global expert id, rounded to BF16, then the shared
+  expert's BF16 output is added and rounded (`bf16(bf16(routed) + shared)`), and combine readiness uses the
+  per-launch epoch tag above. The L1 epilogue runs a fixed program: routed experts TRT-LLM-gen's FC1 epilogue (FP32
+  accumulators, clamped gate and up, `ex2.approx.ftz` / `rcp.approx.ftz` SiLU, FP32 product, UE8M0 scale
+  `cvt.rp` of `amax / 448` with a zero amax read as 448, E4M3 RN satfinite codes; `isoexec_routed_act=1`) or, for
+  the equality gate against upstream, upstream's arithmetic without the weight (`isoexec_routed_act=0`); the shared
+  expert vLLM's dense path (BF16 FC1 output, `silu_and_mul_with_clamp`'s two BF16 roundings, FlashInfer
+  `mxfp8_quantize`). Every expert GEMM row stays upstream's one ascending block-scaled `tcgen05` chain over K. The
+  mode compiles without fast math and with `--fmad=false --ftz=false --prec-div=true --prec-sqrt=true`, and has its
+  own JIT key. Constants and their native sources: `moe/deepseek_v41_sm100/lowbit_reference.py`. Upstream's
+  FP8xFP4 default is unchanged.
+- The V4.1 dense FP8 projection (section "DeepSeek-V4.1 dense FP8 projection"): upstream's SM100 FP8 block-scaled
+  GEMM with IsoExec's segment tree, bound as `fp8_ue8m0_gemm_nt`, and the activation quantizer `mx_quantize`.
+- The V4.1 attention's FP8 `wo_a` (section "Kept for the V4.1 FP8 `wo_a`"): upstream's `fp8_einsum` for
+  `bhr,hdr->bhd` on SM100, on the same kernel at one segment, with DeepGEMM 2.8.1's FP8 output pair
+  (`QuantizeToFP8`, the 128x4 SFD layout).
 - The pruning edits listed in "Pruned to BF16".
 
 ## Pruned to BF16
 
-IsoExec carries no FP8/FP4 material. This copy keeps only what the BF16 model
-calls and deletes the rest instead of carrying it for later. The callers are
+IsoExec carries no FP8/FP4 material beyond the DeepSeek-V4.1 low-bit program (the FP8xFP4 MegaMoE; the SM100 FP8
+block-scaled GEMM family behind the dense FP8 projections and `fp8_einsum`; the MXFP8 activation quantizer) and the
+FP8 index kernels of the cache program. This copy keeps only what those callers use
+and deletes the rest instead of carrying it for later. The callers are
 `isoexec/ops/mm/deepgemm_sm100` (`bf16_gemm_nt`, `bf16_gemm_nt_leaves`, `einsum`
 with `bhr,hdr->bhd`, `set_block_size_multiple_of`, `use_deterministic_algorithms`,
 `get_pdl`/`set_pdl`) and `isoexec/ops/moe/deepseek_v41_sm100/mega.py`
 (`SymmBuffer` with `mma_type="bf16xbf16"`, `get_block_m_for_mega_moe`,
-`bf16_mega_moe(..., isoexec_canonical=True)`) and `isoexec/ops/moe/router_sm100`
-(`bf16_mega_gate_isoexec`, `get_mega_gate_isoexec_config`). The manifest's `pruned_to_bf16`
+`bf16_mega_moe(..., isoexec_canonical=True)`), `isoexec/ops/moe/deepseek_v41_sm100/mega_lowbit.py`
+(`SymmBuffer` with `mma_type="fp8xfp4"`, `transform_weights_for_mega_moe`,
+`fp8_fp4_mega_moe(..., isoexec_canonical=True)`), `isoexec/ops/moe/router_sm100`
+(`bf16_mega_gate_isoexec`, `get_mega_gate_isoexec_config`), `isoexec/ops/mm/deepseek_fp8_sm100` (`fp8_ue8m0_gemm_nt`,
+`mx_quantize`) and `isoexec/ops/attention/deepseek_v41_cache_sm100` (`fp8_einsum`). The manifest's `pruned_to_bf16`
 block lists every removed upstream file with its pinned upstream hash and reason.
 
 Kept:
@@ -183,6 +217,13 @@ Kept:
   scheduler, symmetric-buffer and barrier headers), bound as `bf16_mega_moe` and
   `bf16_mega_moe_isoexec`, with `get_symm_buffer_size_for_mega_moe`,
   `get_token_alignment_for_mega_moe` and `get_block_m_for_mega_moe`.
+- The SM100 FP8xFP4 MegaMoE (`jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp`,
+  `impls/sm100_fp8_fp4_mega_moe.cuh`, sharing the MegaMoE headers above), bound as `fp8_fp4_mega_moe` and
+  `fp8_fp4_mega_moe_isoexec`, with `transform_weights_for_mega_moe` and its SF helpers (see "Local changes").
+- The SM100 FP8 block-scaled GEMM family (`impls/sm100_fp8_fp4_gemm_1d1d.cuh` with IsoExec's segment tree; the
+  normal, m-grouped contiguous and batched launchers of `jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp`), bound as
+  `fp8_ue8m0_gemm_nt` and `fp8_einsum`, and the MXFP8 activation quantizer `mx_quantize` (IsoExec code; see
+  "DeepSeek-V4.1 dense FP8 projection" and "Kept for the V4.1 FP8 `wo_a`").
 - The SM100 BF16 MegaGate as IsoExec's router program
   (`jit_kernels/impls/sm100_bf16_mega_gate.hpp`, `heuristics/mega_gate.hpp`,
   `apis/mega_gate.hpp`, `impls/sm100_bf16_mega_gate.cuh`, `epilogue/sm100_mega_gate.cuh`,
@@ -198,19 +239,17 @@ Kept:
 
 Dropped because they are FP8/FP4:
 
-- The FP8xFP4 GEMMs on SM100 (`sm100_fp8_fp4_gemm_1d1d`) and FP8 GEMMs on SM90
-  (`sm90_fp8_gemm_1d1d`, `sm90_fp8_gemm_1d2d`) with every `fp8_*`/`fp4_*` GEMM
-  binding and alias, and `fp8_einsum`.
-- The FP8xFP4 MegaMoE (`sm100_fp8_fp4_mega_moe`, `fp8_fp4_mega_moe` and its
-  IsoExec canonical `fp8_fp4_mega_moe_isoexec` specialization),
-  `transform_weights_for_mega_moe` and its SF helpers.
+- The FP8 GEMMs on SM90 (`sm90_fp8_gemm_1d1d`, `sm90_fp8_gemm_1d2d`), the masked, k-grouped and FP4 launchers of
+  the SM100 FP8xFP4 GEMM family, and every other `fp8_*`/`fp4_*` GEMM binding and alias. The SM100 family itself is
+  kept for the dense FP8 projections (`fp8_ue8m0_gemm_nt`, normal and m-grouped contiguous launchers) and for
+  `fp8_einsum` (batched launcher); see "DeepSeek-V4.1 dense FP8 projection" and "Kept for the V4.1 FP8 `wo_a`".
 - The FP8/FP4 MQA logits bindings and JIT host code (`apis/attention.hpp`,
   `jit_kernels/impls/sm100_mqa_logits.hpp`), the sparse and SM90 variants
   (`sm100_sparse_mqa_logits`, `sm90_fp8_mqa_logits`, `layout/sparse_mqa_logits.cuh`).
   The SM100 FP8 kernel headers themselves are kept (next section).
-- The scaling-factor layout kernels (`smxx_layout`, `apis/layout.hpp`,
-  `utils/layout.py`), which only transpose FP32 scaling factors or pack them into
-  UE8M0 for the FP8/FP4 kernels.
+- The scaling-factor layout kernels (`smxx_layout`, `utils/layout.py`, the transforms and bindings of
+  `apis/layout.hpp`), which only transpose FP32 scaling factors or pack them into
+  UE8M0 for the FP8/FP4 kernels. `apis/layout.hpp` keeps the check path of pre-packed SM100 SFs for `fp8_einsum`.
 - The cuBLASLt GEMMs (`smxx_cublaslt`, including `cublaslt_nvfp4_gemm_nt`). The BF16
   GEMM and einsum reached cuBLASLt only outside deterministic mode, which IsoExec
   always sets, so those dispatches are removed and the SM100 kernel serves both modes.
@@ -250,6 +289,36 @@ Kept for the V4.1 cache program's one FP8 exception (FP8 index keys and queries,
   block. No edit is needed for it; a re-vendor must keep that store contract
   (`deepseek_v41_cache_sm100/tests/test_index_gather_route_gpu.py`).
 
+Kept for the V4.1 FP8 `wo_a` (`docs/v41-native-precision.md` row 23; native: vLLM 0.33's `_o_proj` calls its
+bundled DeepGEMM 2.8.1 `fp8_einsum("bhr,hdr->bhd", (attn_fp8, attn_sf), (wo_a, wo_a_sf), (z, z_sf),
+recipe=(1, 1, 32), use_128x4_sfd_layout=True)`):
+
+- The kernel `impls/sm100_fp8_fp4_gemm_1d1d.cuh` (its include closure was already part of this copy) and the batched
+  launcher `sm100_fp8_bmm` of its JIT host code `jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp`, from the pinned
+  revision. The kernel carries IsoExec's segment tree for the dense projections ("DeepSeek-V4.1 dense FP8
+  projection"); `fp8_einsum` launches it with one segment, which is upstream's program, and the batched launcher is
+  upstream's bytes.
+- `apis/einsum.hpp`: upstream's `fp8_bmm` / `fp8_einsum`, `bhr,hdr->bhd` and the SM100 branch only; `apis/gemm.hpp`:
+  upstream's `early_return` with the FP8 output's SFD; `apis/layout.hpp`: `transform_sf_pair_into_required_layout`
+  with the check path of pre-packed (INT, 1, gran_k) SFs only. Callers pass both SFs as packed UE8M0 int32,
+  TMA-aligned and MN-major: the activation's `[T, G, K / 128]` with T stride 1 (`alloc_mega_attn_output`), the
+  weight's 32x32 block scales broadcast to rows, `[G, N, K / 128]` (what 2.8.1's load-time
+  `transform_sf_into_required_layout(.., recipe=(1, 32, 32))` produces).
+- Ported from DeepGEMM 2.8.1 (= upstream `057ca59` plus vllm-project/DeepGEMM `82ca617`, the fork vLLM 0.33 bundles):
+  the FP8 output pair's epilogue `FP8QuantizationEpilogue` / `epilogue::operators::QuantizeToFP8` and the
+  `use_128x4_sfd_layout` option (`EpilogueOperatorArgs::is_sfd_128x4`; SF words `(ceil(m / 128), num_words, 128)`, word
+  `(r / 128, s / 4, (r % 32) * 4 + (r % 128) / 32)`, byte `s % 4`; rows past `m` are not written). Upstream `1fc9c66`
+  replaced `QuantizeToFP8` by `CastToFP8WithClamp`, which this revision keeps unchanged and does not bind. The ported
+  operator implements this revision's operator interface (`prepare_fp8` / `cast_fp8` / `store_sf`), so the store
+  functions (`sm100_store_cd`, `sm100_store_cd_swap_ab`) are not edited. Its arithmetic is 2.8.1's: the FP32
+  accumulator rounded to BF16, the BF16 amax per row and 32 columns, `get_ue8m0_sf_exp` (exact ceiling of
+  `amax / 448`, exponent floored at 2^-22), codes `__nv_fp8x4_e4m3(__hmul2(x, 2^-e))` (RN, satfinite), no clamp.
+  `CastToFP8WithClamp` with clamping off gives the same bits, but its clamp, clamped count and float2 conversion cost
+  4-10% of kernel time on the non-swapped tiles (T = 256 .. 1536 at 8 groups).
+- Gates (`attention/deepseek_v41_cache_sm100/tests/test_woa_fp8_{cpu,gpu}.py`): codes and SF bytes equal the CPU bit
+  model (`woa_fp8_reference.py`) and vLLM 0.33's DeepGEMM 2.8.1 bit for bit (T 1 .. 8192, 8 and 2 groups, released
+  layer-0 weights); same template arguments (tile, stages, cluster, swap-AB) as 2.8.1 on every gated shape.
+
 Dropped because the BF16 model does not call them:
 
 - Every SM90 family (`sm90_bf16_gemm`, `sm90_bmk_bnk_mn`,
@@ -264,9 +333,13 @@ Dropped because the BF16 model does not call them:
   `bhd,bhr->hdr`), `get_symm_buffer_for_mega_moe`, and `utils/dist.py`.
 
 Edited upstream files (manifest entries carry the details): `csrc/python_api.cpp`,
-`csrc/apis/gemm.hpp`, `csrc/apis/einsum.hpp`, `csrc/apis/mega_moe.hpp`, the MegaGate
+`csrc/apis/gemm.hpp`, `csrc/apis/einsum.hpp`, `csrc/apis/layout.hpp`, `csrc/apis/mega_moe.hpp`, the FP8 `wo_a` port
+(`common/types.cuh`, `epilogue/operators.cuh`, `jit_kernels/impls/epilogue_class.hpp`), the FP8 GEMM segment tree
+(`impls/sm100_fp8_fp4_gemm_1d1d.cuh`, `jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp`, `heuristics/config.hpp`,
+`heuristics/sm100.hpp`), the MegaGate
 files above (all but `scheduler/mega_gate.cuh`, which keeps upstream bytes),
-`csrc/apis/epilogue_class.hpp`, `csrc/jit_kernels/impls/runtime_utils.hpp`
+`csrc/apis/epilogue_class.hpp`, `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp`,
+`include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh`, `csrc/jit_kernels/impls/runtime_utils.hpp`
 (includes the shared `heuristics/utils.hpp` instead of the removed
 `heuristics/sm90.hpp`), `_api.py`, `mega/__init__.py` (`SymmBuffer` defaults to
 `bf16xbf16` and rendezvouses through `symm_rendezvous`), `utils/__init__.py` and
@@ -276,12 +349,12 @@ Shared code on the BF16 path keeps upstream bytes, so FP8/FP4 type support
 remains inside files the BF16 kernels and host code need. These are the CUTLASS
 numeric types (`cutlass/float8.h`, `float_subbyte.h`, `exmy_base.h`), the
 dtype-generic epilogue operators and store code (`epilogue/operators.cuh`
-`CastToFP8WithClamp`, `sm100_store_cd*.cuh`), the UE8M0 helpers of
-`common/math.cuh`, the FP8/FP4 cases of the shared host helpers
+`CastToFP8WithClamp`, `sm100_store_cd*.cuh`; the FP8 `wo_a` reaches their FP8 paths through `QuantizeToFP8`),
+the UE8M0 helpers of `common/math.cuh`, the FP8/FP4 cases of the shared host helpers
 (`runtime_utils.hpp`, `utils/layout.hpp`, `heuristics/config.hpp`,
 `heuristics/mega_moe.hpp`, `jit_kernels/impls/epilogue_class.hpp`) and the
-scaling-factor sizing branch of `get_symm_buffer_size_for_mega_moe`, which BF16
-calls with `bf16xbf16` and so never takes. No binding reaches them.
+scaling-factor sizing branch of `get_symm_buffer_size_for_mega_moe` (taken by the
+FP8xFP4 MegaMoE). Apart from that MegaMoE, `fp8_ue8m0_gemm_nt` and `fp8_einsum`, no binding reaches them.
 
 ## Isolation from other DeepGEMM copies in the process
 
@@ -308,7 +381,7 @@ construction:
 ## Build and run-time requirements
 
 The host extension (`csrc/python_api.cpp`) is built by IsoExec's own extension build (`_extension.py`, torch's
-`cpp_extension` with the shared SM100 profile) on first import; the BF16 kernels are JIT-compiled by the vendored
+`cpp_extension` with the shared SM100 profile) on first import; the GEMM kernels are JIT-compiled by the vendored
 DeepJIT runtime at first call with the CUDA toolkit's `nvcc` (`CUDA_HOME`), as every IsoExec SM100 extension already
 requires. Nothing is imported from an installed `deep_gemm` or from vLLM's bundled copy
 (`tests/test_deepgemm_vendor_isolation_cpu.py`, both load orders).
@@ -320,10 +393,41 @@ requires. Nothing is imported from an installed `deep_gemm` or from vLLM's bundl
 2. Copy the include closure of the kept entry points (compute it with `nvcc --cubin -M` at `sm_100a` for each kept
    kernel family's header and `-M` for the host build), plus `csrc/` of those families, preserving paths.
 3. Re-apply the local changes listed under "Local changes" (the leaf-count GEMM, the canonical BF16 MegaMoE
-   specialization and its launch epoch, the `SymmBuffer` rendezvous through `symm_rendezvous`, the MegaGate router program with the verbatim `select.cuh` / `segment_tree`
-   copies taken from `router_sm100/csrc`, the import and diagnostic edits, the BF16 prune) and regenerate
+   specialization and its launch epoch, the canonical low-bit FP8xFP4 MegaMoE specialization, the `SymmBuffer`
+   rendezvous through `symm_rendezvous`, the MegaGate router program with the verbatim `select.cuh` / `segment_tree`
+   copies taken from `router_sm100/csrc`, the FP8 GEMM segment tree, `fp8_ue8m0_gemm_nt` and `mx_quantize`, the FP8
+   `wo_a` port (2.8.1's `QuantizeToFP8` and 128x4 SFD from vllm-project/DeepGEMM 82ca617, unless the new revision has
+   them), the import and diagnostic edits, the BF16 prune) and regenerate
    `upstream_manifest.json` (original and local SHA-256 per file, the pruned list with reasons).
 4. Run `isoexec/ops/tests/test_deepgemm_vendor_{provenance,isolation}_cpu.py` and
    `moe/router_sm100/tests/test_route_mega_cpu.py`, then the GPU batteries of `mm/deepgemm_sm100`,
-   `moe/deepseek_v41_sm100` and `moe/router_sm100` (`test_route_mega_gpu.py`; bits equal to the previous copy and to
-   `route()` on every gated shape).
+   `moe/deepseek_v41_sm100` (including `test_lowbit_mega_gpu.py`) and `moe/router_sm100` (`test_route_mega_gpu.py`;
+   bits equal to the previous copy and to `route()` on every gated shape), `mm/deepseek_fp8_sm100`
+   (`test_ops_gpu.py`, `test_linear_gpu.py`: the segment-tree GEMM equal to its CPU reducer oracle, `mx_quantize` equal
+   to FlashInfer `mxfp8_quantize`), and `attention/deepseek_v41_cache_sm100/tests/test_woa_fp8_{cpu,gpu}.py` (FP8
+   `wo_a` equal to its CPU bit model and to vLLM's DeepGEMM).
+
+## DeepSeek-V4.1 dense FP8 projection
+
+Caller: IsoExec `mm/deepseek_fp8_sm100/ops.py` (recipe `sm100_ckpt_actor`, native vLLM 0.33 MXFP8 precision,
+`docs/v41-native-precision.md`). Ported from GLM-5.3's GPU-validated copy (IsoExec-FL `pr/glm53-fp8-kernels`
+272c0302, commit 7d21f9b0) onto this revision; every edit is listed in the manifest.
+
+- Upstream's SM100 FP8 block-scaled GEMM (`impls/sm100_fp8_fp4_gemm_1d1d.cuh` and the normal / m-grouped contiguous
+  launchers of `jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp`) is restored from the pinned revision with IsoExec's
+  segment tree (`kNumSegments` in {1, 2, 4, 8}, `GemmDesc::fp8_segments`; one segment is upstream's program): each
+  policy segment is one block-scaled UMMA chain over ascending K from +0 in its own tensor-memory slot (log2(S) + 1
+  slots, progressive fold), and the segment roots are merged by the adjacent-pair FP32 tree (`__fadd_rn`) in the
+  epilogue before the one rounding of the store. The layout filter (`heuristics/sm100.hpp`) keeps only layouts whose
+  segment slots and SF columns fit tensor memory, and sizes the barriers for up to four slots.
+- Binding `fp8_ue8m0_gemm_nt(a, sfa, b, sfb, d, num_segments, grouped_layout, m_alignment, ensure_zero_padding,
+  compiled_dims, gran_k)` (`apis/gemm.hpp`, `_api.py`) takes pre-packed UE8M0 scales (int32, four bytes of ascending
+  K groups per word, MN-major, TMA-aligned) with a K granularity of 32 (V4.1's MXFP8, the default) or 128 (GLM).
+  Without `grouped_layout` it is the normal GEMM; with it, the m-grouped contiguous one.
+- `mx_quantize(x, rule, out)` (`apis/mx_quant.hpp`, `jit_kernels/impls/sm100_mx_quant.hpp`,
+  `impls/sm100_mx_quant.cuh`) is an IsoExec kernel derived from GLM's activation quantizer: BF16 rows to E4M3 codes and
+  packed UE8M0 scales per 32 channels, by rule 0 (FlashInfer `mxfp8_quantize`'s scale and code arithmetic, byte for
+  byte) or rule 1 (DeepGEMM's `QuantizeToFP8` epilogue rule on BF16 values). It follows upstream's JIT launch pattern
+  and compiles without fast math (`--fmad=false --ftz=false --prec-div=true --prec-sqrt=true`).
+- GLM's expert program (`impls/sm100_glm_fp8_moe.cuh`, its host file, `apis/glm_moe.hpp`) and its `config_k` edit of
+  the BF16 k-grouped GEMM are not part of this copy.

@@ -32,7 +32,8 @@ from ._C import (
 )
 
 # DeepGEMM Kernels
-# IsoExec (pruned to BF16): only the entry points the IsoExec BF16 model calls are vendored. The FP8/FP4
+# IsoExec (pruned to BF16): only the entry points the IsoExec BF16 model and the DeepSeek-V4.1 low-bit program
+# (``fp8_ue8m0_gemm_nt``, ``mx_quantize``, ``fp8_einsum``, ``fp8_fp4_mega_moe``) call are vendored. The other FP8/FP4
 # GEMM, einsum and MegaMoE bindings, the other BF16 GEMM layouts and groupings, and the cuBLASLt, attention
 # (MQA logits), hyperconnection, MegaMHC and scaling-factor layout bindings are not part of this copy (see
 # PROVENANCE.md, "Pruned to BF16"). MegaGate is vendored only as IsoExec's router program
@@ -40,6 +41,9 @@ from ._C import (
 from ._C import (
     # BF16 GEMMs
     bf16_gemm_nt, bf16_gemm_nt_leaves,
+    # MXFP8 block-scaled chain GEMM (upstream's SM100 FP8 kernel with the IsoExec segment tree) and the native
+    # activation quantizers that feed it (DeepSeek-V4.1 low-bit)
+    fp8_ue8m0_gemm_nt, mx_quantize,
     m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous,
     # Einsum kernels (``bhr,hdr->bhd``)
     einsum,
@@ -49,10 +53,19 @@ from ._C import (
     bf16_mega_gate_isoexec, get_mega_gate_isoexec_config,
 )
 
-# Mega kernels
+# IsoExec (V4.1 FP8 ``wo_a``): ``fp8_einsum("bhr,hdr->bhd", (a, sfa), (b, sfb), d_or_(d, sfd), c=None,
+# recipe=(1, 128, 128), epilogue=None, use_128x4_sfd_layout=False)`` on the SM100 FP8 GEMM family (the batched
+# launcher; the dense projections use ``fp8_ue8m0_gemm_nt`` above). SFs pre-packed UE8M0 int32; see PROVENANCE.md,
+# "Kept for the V4.1 FP8 wo_a"
+from ._C import fp8_einsum
+
+# Mega kernels (the FP8xFP4 MegaMoE is restored for the V4.1 low-bit MoE: ``fp8_fp4_mega_moe`` with its IsoExec
+# canonical specialization, and ``transform_weights_for_mega_moe``)
 from .mega import (
     SymmBuffer,
     bf16_mega_moe,
+    fp8_fp4_mega_moe,
+    transform_weights_for_mega_moe,
 )
 
 # Epilogue classes

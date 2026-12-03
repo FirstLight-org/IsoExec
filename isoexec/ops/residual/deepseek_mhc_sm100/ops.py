@@ -11,74 +11,86 @@ import os
 
 import torch
 
-from isoexec.ops.residual.deepseek_mhc_sm100.spec import HIDDEN, IMPL_ID  # noqa: F401
+from isoexec.ops.residual.deepseek_mhc_sm100.spec import FN_PIECES, FN_PIECES_TF32, HIDDEN, IMPL_ID  # noqa: F401
 from isoexec.ops.residual.mhc_sm100 import ops as _g
 from isoexec.ops.residual.mhc_sm100._extension import extension
 
 
-def _check(x, weight, scale, base):
+def _check(x, weight, scale, base, fn_pieces=FN_PIECES):
     if x.shape[-1] != HIDDEN:
         raise ValueError(f"DeepSeek mHC serves H = {HIDDEN}")
     if scale.dtype != torch.float32 or base.dtype != torch.float32:
         raise ValueError("DeepSeek mHC scale/base are fp32 checkpoint parameters")
+    if fn_pieces not in (FN_PIECES, FN_PIECES_TF32) or (fn_pieces == FN_PIECES_TF32 and weight.dtype != torch.float32):
+        raise ValueError("fn_pieces is 3 (exact fn) or 2 (the fp32 fn read as TF32)")
+
+
+def _bwd_weight(weight, fn_pieces):
+    """The fn the forward multiplied with: the TF32 fn for ``fn_pieces = 2`` (dx is exact for it; dfn passes straight
+    through the rounding to the fp32 master)."""
+    return _g.tf32_fn(weight) if fn_pieces == FN_PIECES_TF32 else weight
 
 
 # ---------------------------------------------------------------------------------------------------- parameters
 class _Params(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, scale, base, rms_eps, eps, iters):
+    def forward(ctx, x, weight, scale, base, rms_eps, eps, iters, fn_pieces):
         pre, post, comb, _, (proj, rstd) = _g.split_forward(x, weight, scale, base, rms_eps=rms_eps, eps=eps,
-                                                            iters=iters, collapse=None, stats=True)
+                                                            iters=iters, collapse=None, stats=True, pieces=fn_pieces)
         ctx.save_for_backward(x, weight, scale, base, proj, rstd)
-        ctx.cfg = (eps, iters)
+        ctx.cfg = (eps, iters, fn_pieces)
         return pre, post, comb
 
     @staticmethod
     def backward(ctx, dpre, dpost, dcomb):
         x, weight, scale, base, proj, rstd = ctx.saved_tensors
-        eps, iters = ctx.cfg
-        dx, dw, dscale, dbase, _ = _g.split_backward(x, weight, scale, base, proj, rstd, dpost, dcomb, eps=eps,
-                                                     iters=iters, dpre=dpre)
-        return dx, dw.to(weight.dtype), dscale, dbase, None, None, None
+        eps, iters, fn_pieces = ctx.cfg
+        dx, dw, dscale, dbase, _ = _g.split_backward(x, _bwd_weight(weight, fn_pieces), scale, base, proj, rstd, dpost,
+                                                     dcomb, eps=eps, iters=iters, dpre=dpre)
+        return dx, dw.to(weight.dtype), dscale, dbase, None, None, None, None
 
 
-def mhc_params(x, weight, scale, base, *, rms_eps, sinkhorn_eps, iterations):
-    """``(pre, post, comb)`` for streams ``x [..., 4, H]`` (bf16): the V4.1 coefficients, differentiable."""
-    _check(x, weight, scale, base)
+def mhc_params(x, weight, scale, base, *, rms_eps, sinkhorn_eps, iterations, fn_pieces=FN_PIECES):
+    """``(pre, post, comb)`` for streams ``x [..., 4, H]`` (bf16): the V4.1 coefficients, differentiable.
+    ``fn_pieces``: 3 = the exact fp32 fn; 2 = the fp32 fn read as TF32 (native's precision, ``spec.FN_PIECES_TF32``)."""
+    _check(x, weight, scale, base, fn_pieces)
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, weight, scale, base)):
-        return _Params.apply(x, weight, scale, base, float(rms_eps), float(sinkhorn_eps), int(iterations))
+        return _Params.apply(x, weight, scale, base, float(rms_eps), float(sinkhorn_eps), int(iterations),
+                             int(fn_pieces))
     pre, post, comb, _ = _g.split_forward(x, weight, scale, base, rms_eps=rms_eps, eps=sinkhorn_eps,
-                                          iters=iterations, collapse=None)
+                                          iters=iterations, collapse=None, pieces=fn_pieces)
     return pre, post, comb
 
 
 class _SplitShifted(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, scale, base, shifted_pre, rms_eps, eps, iters):
+    def forward(ctx, x, weight, scale, base, shifted_pre, rms_eps, eps, iters, fn_pieces):
         pre, post, comb, col, (proj, rstd) = _g.split_forward(x, weight, scale, base, rms_eps=rms_eps, eps=eps,
                                                               iters=iters, collapse="shifted", shifted_pre=shifted_pre,
-                                                              stats=True)
+                                                              stats=True, pieces=fn_pieces)
         ctx.save_for_backward(x, weight, scale, base, proj, rstd, shifted_pre)
-        ctx.cfg = (eps, iters)
+        ctx.cfg = (eps, iters, fn_pieces)
         return pre, post, comb, col
 
     @staticmethod
     def backward(ctx, dpre, dpost, dcomb, dcol):
         x, weight, scale, base, proj, rstd, shifted_pre = ctx.saved_tensors
-        eps, iters = ctx.cfg
-        dx, dw, dscale, dbase, dsp = _g.split_backward(x, weight, scale, base, proj, rstd, dpost, dcomb, eps=eps,
-                                                       iters=iters, dpre=dpre, dcol=dcol, shifted_pre=shifted_pre)
-        return dx, dw.to(weight.dtype), dscale, dbase, dsp, None, None, None
+        eps, iters, fn_pieces = ctx.cfg
+        dx, dw, dscale, dbase, dsp = _g.split_backward(x, _bwd_weight(weight, fn_pieces), scale, base, proj, rstd,
+                                                       dpost, dcomb, eps=eps, iters=iters, dpre=dpre, dcol=dcol,
+                                                       shifted_pre=shifted_pre)
+        return dx, dw.to(weight.dtype), dscale, dbase, dsp, None, None, None, None
 
 
-def mhc_split_shifted(x, weight, scale, base, shifted_pre, *, rms_eps, sinkhorn_eps, iterations):
+def mhc_split_shifted(x, weight, scale, base, shifted_pre, *, rms_eps, sinkhorn_eps, iterations, fn_pieces=FN_PIECES):
     """Fused: ``(pre, post, comb, collapse(x, shifted_pre))`` in one pass over the streams (the collapse uses the
-    caller's shifted ``pre``; ``pre`` returned here feeds the NEXT collapse)."""
-    _check(x, weight, scale, base)
+    caller's shifted ``pre``; ``pre`` returned here feeds the NEXT collapse). ``fn_pieces``: as ``mhc_params``."""
+    _check(x, weight, scale, base, fn_pieces)
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, weight, scale, base, shifted_pre)):
-        return _SplitShifted.apply(x, weight, scale, base, shifted_pre, float(rms_eps), float(sinkhorn_eps), int(iterations))
+        return _SplitShifted.apply(x, weight, scale, base, shifted_pre, float(rms_eps), float(sinkhorn_eps),
+                                   int(iterations), int(fn_pieces))
     pre, post, comb, col = _g.split_forward(x, weight, scale, base, rms_eps=rms_eps, eps=sinkhorn_eps, iters=iterations,
-                                            collapse="shifted", shifted_pre=shifted_pre)
+                                            collapse="shifted", shifted_pre=shifted_pre, pieces=fn_pieces)
     return pre, post, comb, col
 
 
@@ -235,7 +247,8 @@ def _side_stream(device):
     return stream
 
 
-def mhc_params_async(x, weight, scale, base, *, rms_eps, sinkhorn_eps, iterations, overlap=None, sublayer=None):
+def mhc_params_async(x, weight, scale, base, *, rms_eps, sinkhorn_eps, iterations, overlap=None, sublayer=None,
+                     fn_pieces=FN_PIECES):
     """Inference ``mhc_params`` that may run on a side stream: ``(pre, post, comb, event)``. When ``event`` is
     not None the coefficients are produced on the side stream and a consumer must ``wait_event(event)`` on its
     own stream first (``join``); the side stream waited for every prior op of the caller's stream, and the
@@ -245,7 +258,7 @@ def mhc_params_async(x, weight, scale, base, *, rms_eps, sinkhorn_eps, iteration
     rows = x.numel() // (4 * HIDDEN) if x.shape[-1] == HIDDEN else 0
     if "mhc" not in _side_streams_on():     # the mature single-stream order (same kernels, same bits)
         return (*mhc_params(x, weight, scale, base, rms_eps=rms_eps, sinkhorn_eps=sinkhorn_eps,
-                            iterations=iterations), None)
+                            iterations=iterations, fn_pieces=fn_pieces), None)
     if overlap is None:
         limit = max(OVERLAP_MAX_ROWS, OVERLAP_ATTN_MAX_ROWS) if sublayer == "attn" else OVERLAP_MAX_ROWS
         overlap = (x.is_cuda and not torch.is_grad_enabled() and 0 < rows <= limit
@@ -253,15 +266,15 @@ def mhc_params_async(x, weight, scale, base, *, rms_eps, sinkhorn_eps, iteration
     if not overlap:
         if (0 < rows <= OVERLAP_TAIL_MAX_ROWS and x.is_cuda and not torch.is_grad_enabled()
                 and weight.dtype == torch.float32 and (sublayer is None or sublayer in OVERLAP_SUBLAYERS)):
-            return _params_tail_overlapped(x, weight, scale, base, rms_eps, sinkhorn_eps, iterations)
+            return _params_tail_overlapped(x, weight, scale, base, rms_eps, sinkhorn_eps, iterations, fn_pieces)
         return (*mhc_params(x, weight, scale, base, rms_eps=rms_eps, sinkhorn_eps=sinkhorn_eps,
-                            iterations=iterations), None)
+                            iterations=iterations, fn_pieces=fn_pieces), None)
     main = torch.cuda.current_stream(x.device)
     side = _side_stream(x.device)
     side.wait_stream(main)
     with torch.cuda.stream(side):
         pre, post, comb = mhc_params(x, weight, scale, base, rms_eps=rms_eps, sinkhorn_eps=sinkhorn_eps,
-                                     iterations=iterations)
+                                     iterations=iterations, fn_pieces=fn_pieces)
         event = torch.cuda.Event()
         event.record(side)
     x.record_stream(side)
@@ -270,13 +283,13 @@ def mhc_params_async(x, weight, scale, base, *, rms_eps, sinkhorn_eps, iteration
     return pre, post, comb, event
 
 
-def _params_tail_overlapped(x, weight, scale, base, rms_eps, eps, iters):
+def _params_tail_overlapped(x, weight, scale, base, rms_eps, eps, iters, fn_pieces=FN_PIECES):
     """Large batches: the projection in order on the caller's stream (``split_proj``), only the latency-bound Sinkhorn
     tail (``split_tail``) on the side stream: bit for bit ``mhc_params`` (the same two kernels on the same inputs)."""
-    _check(x, weight, scale, base)
+    _check(x, weight, scale, base, fn_pieces)
     lead = x.shape[:-2]
     xs = x.contiguous().view(-1, 4, HIDDEN)
-    ws = extension().split_proj(xs, weight.contiguous(), 0)
+    ws = extension().split_proj(xs, weight.contiguous(), 0, int(fn_pieces))
     main = torch.cuda.current_stream(x.device)
     side = _side_stream(x.device)
     side.wait_stream(main)
