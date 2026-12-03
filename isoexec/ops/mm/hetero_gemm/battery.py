@@ -70,7 +70,7 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
     recs = corpus.oracle()
     ops = corpus.Operands()
     t = _Tally("B200 oracle (gemm)")
-    n = entry_mm = entry_row = entry_dmax = tp_checks = fam_records = 0
+    n = entry_mm = entry_row = entry_dmax = tp_checks = fam_records = f32_tile_checks = 0
     fam = side.family_ext() if side.arch == "sm90" else None
     fam_kinds, fam_tried = set(), set()
     for cid in corpus.oracle_order():
@@ -116,6 +116,14 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
                         break
                 fam_tried.clear()
                 fam_records += bool(ran) and not f32
+                if f32 and fam is not None and plans.family_ok(N, K, S, True):
+                    # the owned FP32-node tiles over the same template (``f<id>``), whatever the M
+                    for i in range(side.family_f32_ext().num_tiles()):
+                        got = torch.zeros((M, N), dtype=torch.float32, device=a.device)
+                        if plans.run(side, f"f{i}", a, w, got, S):
+                            t.eq(got, want, f"{cid}:family_f32_plan[f{i}]")
+                            fam_kinds.add(f"f{i}")
+                            f32_tile_checks += 1
         if S == recipe.ROW_LEAVES and K % (recipe.K_STEP * S) == 0:
             entry_row += 1
             root = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
@@ -142,7 +150,8 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
             progress(f"  gemm oracle: {n} records, {t.checks} checks, {len(t.bad)} failed")
     return t.done(records=n, records_in_bundle=len(recs), entry_mm_records=entry_mm, entry_row_records=entry_row,
                   entry_row_other_dmax_records=entry_dmax, tp_emulations=tp_checks,
-                  family_plan_records=fam_records, family_plan_configs=len(fam_kinds))
+                  family_plan_records=fam_records, family_plan_configs=len(fam_kinds),
+                  family_f32_tile_checks=f32_tile_checks)
 
 
 # ----------------------------------------------------------------------------- invariance on one device
@@ -258,6 +267,7 @@ def launch_plans(side: Side) -> dict:
         return t.done(plans=0)
     ext = side.arch_ext()
     fam = side.family_ext()
+    f32ext = side.family_f32_ext()
     for N, K, S in PLAN_SHAPES:
         w = _rand((N, K), 4000 + N + K, K ** -0.5)
         for M in PLAN_MS:
@@ -269,9 +279,10 @@ def launch_plans(side: Side) -> dict:
                 t.eq(side.gemm(a, w, dt, segments=S), ref, f"{tag}:pick={plans.pick(M, N, K, S, f32)}")
                 if N % (4 if f32 else 8):
                     continue  # an unaligned N is served by Side.gemm's padded path (pick is None), checked above
-                cands = plans.candidates(M, N, K, S, f32, ext, fam)[1:]
+                cands = plans.candidates(M, N, K, S, f32, ext, fam, f32ext)[1:]
                 if M == max(PLAN_MS):
-                    cands += [k for p in plans.family_candidates(M, N, K, S, f32, fam) for k in plans.family_knobs(p, fam)]
+                    cands += [k for p in plans.family_candidates(M, N, K, S, f32, fam)
+                              + plans.family_f32_candidates(M, N, K, S, f32, f32ext) for k in plans.family_knobs(p, fam)]
                 for plan in cands:
                     out = torch.zeros((M, N), dtype=dt, device=a.device)
                     if plans.run(side, plan, a, w, out, S):

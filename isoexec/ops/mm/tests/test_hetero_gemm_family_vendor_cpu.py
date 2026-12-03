@@ -104,3 +104,23 @@ def test_family_plans_are_one_segment_on_whole_k_tiles():
     assert plans.family_candidates(64, 16480, 5120, 2, False, object()) == []
     assert plans.family_candidates(64, 16480, 5120, 1, False, None) == []
 
+
+def test_the_owned_fp32_tiles_use_the_vendored_template_unchanged():
+    """``f<id>`` plans: IsoExec-owned FP32-node builds of family tiles (``csrc/plan_family_f32.cu``). The source
+    instantiates the vendored ``Gemm<>`` with ElementD = float and defines no kernel of its own."""
+    src = (binding.CSRC / binding.FAMILY_F32_SOURCE).read_text()
+    assert '#include "mm_sm90/mm_sm90_config.cuh"' in src
+    assert "Gemm<128, 128, 2, 1, KPP, EPP, float, 0>" in src and "Gemm<128, 128, 1, 1, KPP, EPP, float, 0>" in src
+    assert "__global__" not in src and "wgmma" not in src and "__fadd_rn" not in src
+    assert binding.FAMILY_F32_SOURCE not in {rec["file"] for rec in binding.family_manifest()["files"]}
+    assert plans.parse("f0") == ("family_f32", 0, 1, 0) and plans.parse("f1:1:2") == ("family_f32", 1, 1, 2)
+
+    class Two:
+        @staticmethod
+        def num_tiles():
+            return 2
+
+    assert plans.family_f32_candidates(8192, 5120, 1536, 1, True, Two) == ["f0", "f1"]
+    assert plans.family_f32_candidates(8192, 5120, 1536, 1, False, Two) == []     # an FP32 node only
+    assert plans.family_f32_candidates(8192, 5120, 1536, 2, True, Two) == []      # one segment only
+    assert plans.family_f32_candidates(64, 5120, 1536, 1, True, Two) == []        # 128-row tiles: not decode M

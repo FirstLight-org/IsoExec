@@ -88,6 +88,7 @@ def tune(only: str, margin: float, m_grid=M_GRID, *, labels=(), segments=None, c
     side = binding.side("sm90")
     ext = side.arch_ext()
     fam = side.family_ext()
+    f32ext = side.family_f32_ext()
     result, bad = {}, []
 
     def done():
@@ -117,9 +118,10 @@ def tune(only: str, margin: float, m_grid=M_GRID, *, labels=(), segments=None, c
 
             current = plans.pick(M, N, K, S, f32) or "auto"
             if challenge:
-                todo = list(dict.fromkeys(["auto", current, *plans.family_candidates(M, N, K, S, f32, fam)]))
+                todo = list(dict.fromkeys(["auto", current, *plans.family_candidates(M, N, K, S, f32, fam),
+                                           *plans.family_f32_candidates(M, N, K, S, f32, f32ext)]))
             else:
-                todo = plans.candidates(M, N, K, S, f32, ext, fam)
+                todo = plans.candidates(M, N, K, S, f32, ext, fam, f32ext)
 
             def measure(plan):
                 try:
@@ -139,7 +141,7 @@ def tune(only: str, margin: float, m_grid=M_GRID, *, labels=(), segments=None, c
             for plan in todo:
                 measure(plan)
             if M >= 512:  # tile-order knobs on the two fastest persistent family tiles
-                fastest = sorted((p for p in times if p.startswith("m")), key=times.get)[:2]
+                fastest = sorted((p for p in times if p[0] in "mf"), key=times.get)[:2]
                 for plan in [k for p in fastest for k in plans.family_knobs(p, fam)]:
                     measure(plan)
             best = min(times, key=times.get)

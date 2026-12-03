@@ -37,6 +37,7 @@ def test_every_launch_plan_writes_the_reference_bits():
     assert {"p20", "p21", "p22", "p23", "dec"} <= set(out["plan_kinds"]) and out["checks"] > 1000
     # the vendored SM90 family kernel's configurations (bf16 single-chain and FP32-node tiles) ran too
     assert sum(k.startswith("m") for k in out["plan_kinds"]) >= 20
+    assert {"f0", "f1"} <= set(out["plan_kinds"])   # the owned FP32-node tiles over the family template
 
 
 def test_the_family_kernel_is_built_from_the_vendored_copy():
@@ -54,6 +55,12 @@ def test_the_family_kernel_is_built_from_the_vendored_copy():
     names = [fam.config_info(i)["name"] for i in range(fam.num_configs())]
     assert len(names) == len(set(names)) == 50 and "co_128x256_c2" in names and "co_128x256_f32" in names
     print(f"\n[mm_sm90_100] vendored SM90 family kernel ({len(names)} configurations) from {path}")
+    f32 = side.family_f32_ext()
+    path = side.build_family_f32()
+    assert f"gemm_family_f32_{binding.family_digest()}" in path and "-owned-" in path
+    tiles = [f32.tile_name(i) for i in range(f32.num_tiles())]
+    assert tiles == ["pp_128x128_c2_f32", "pp_128x128_f32"] and not set(tiles) & set(names)   # not in the family's table
+    print(f"[mm_sm90_100] owned FP32-node tiles {tiles} from {path}")
 
 
 def test_family_plans_equal_the_class_and_the_live_family_on_the_column_shapes():
@@ -82,6 +89,9 @@ def test_the_tuned_table_names_only_runnable_plans():
                 assert args[0] in plans.OWNED and plans.owned_ok(int(K), int(S)), (key, plan)
             elif what == "vendored" and args[1]:
                 assert ext.config_cannot(args[0], int(K), int(S), args[1]) == "", (key, plan)
+            elif what == "family_f32":
+                assert kind == "f32" and plans.family_ok(int(N), int(K), int(S), True), (key, plan)
+                assert 0 <= args[0] < binding.side("sm90").family_f32_ext().num_tiles(), (key, plan)
             elif what == "family":
                 fam = binding.side("sm90").family_ext()
                 assert plans.family_ok(int(N), int(K), int(S), kind == "f32"), (key, plan)

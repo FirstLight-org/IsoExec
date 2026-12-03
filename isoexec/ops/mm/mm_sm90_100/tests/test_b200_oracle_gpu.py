@@ -44,3 +44,4 @@ def test_reproduces_the_committed_b200_hashes():
     assert out["entry_mm_records"] > 300 and out["entry_row_records"] >= 40 and out["tp_emulations"] >= 160
     # the vendored SM90 family kernel as a launch plan (plans.py ``m<cfg>``) reproduces the B200 hashes too
     assert out["family_plan_records"] >= 250 and out["family_plan_configs"] >= 40
+    assert out["family_f32_tile_checks"] >= 400   # both owned FP32-node tiles on every record they take

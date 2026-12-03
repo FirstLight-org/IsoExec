@@ -16,6 +16,9 @@ A plan is a string:
                              a configuration of the plain SM90 family's kernel, VENDORED at one commit
                              (``csrc/mm_sm90``, ``SOURCES.json`` there): S = 1 only -- one ascending FP32 K16 chain
                              and one rounding, the recipe's program at S = 1 -- bf16 root or FP32 node
+    ``f<id>[:<swizzle>[:<raster>]]``
+                             an IsoExec-owned FP32-node build of a vendored-family tile
+                             (``csrc/plan_family_f32.cu``: the family template unchanged, ElementD = float; S = 1)
     ``dec``                  the shared mma.sync decode kernel (grid.z = S)
     ``auto``                 upstream's heuristic
 
@@ -110,6 +113,11 @@ def parse(plan: str):
         if not 1 <= len(parts) <= 3:
             raise ValueError(f"unknown hetero GEMM plan {plan!r}")
         return ("family", *(parts + [1, 0][len(parts) - 1:]))
+    if plan.startswith("f"):
+        parts = [int(x) for x in plan[1:].split(":")]
+        if not 1 <= len(parts) <= 3:
+            raise ValueError(f"unknown hetero GEMM plan {plan!r}")
+        return ("family_f32", *(parts + [1, 0][len(parts) - 1:]))
     raise ValueError(f"unknown hetero GEMM plan {plan!r}")
 
 
@@ -135,6 +143,18 @@ def run(side, plan: str, a, w, out, S: int) -> bool:
             if FAMILY_REFUSAL not in str(exc):
                 raise
             return False  # this tile does not take the shape (CUTLASS can_implement): a capacity answer
+        return True
+    if kind == "family_f32":
+        M, K = a.shape
+        N = w.shape[0]
+        if out.dtype != torch_float32() or not family_ok(N, K, S, True):
+            return False
+        try:
+            side.family_f32_ext().run(args[0], a, w, out, M, N, K, args[1], args[2])
+        except RuntimeError as exc:
+            if FAMILY_REFUSAL not in str(exc):
+                raise
+            return False
         return True
     cfg, splits, swizzle, raster = args
     ext = side.arch_ext()
@@ -169,16 +189,32 @@ def family_candidates(M: int, N: int, K: int, S: int, f32: bool, fam) -> list[st
 
 def family_knobs(plan: str, fam) -> list[str]:
     """Scheduler-knob variants of a family plan (persistent schedules only; the one-tile-per-CTA schedule has
-    no tile order to choose)."""
+    no tile order to choose). The owned FP32 tiles (``f<id>``) are all pingpong."""
     kind, cid, *_ = parse(plan)
+    if kind == "family_f32":
+        return [f"f{cid}:{sw}:{ra}" for sw, ra in KNOBS]
     if kind != "family" or fam.config_info(cid)["schedule"] == "ws":
         return []
     return [f"m{cid}:{sw}:{ra}" for sw, ra in KNOBS]
 
 
-def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None, fam=None) -> list[str]:
+def family_f32_candidates(M: int, N: int, K: int, S: int, f32: bool, f32ext) -> list[str]:
+    """The owned FP32-node tiles (128-row pingpong: mid and tall M)."""
+    if f32ext is None or not f32 or M < 512 or not family_ok(N, K, S, True):
+        return []
+    return [f"f{i}" for i in range(f32ext.num_tiles())]
+
+
+def torch_float32():
+    import torch
+
+    return torch.float32
+
+
+def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None, fam=None, f32ext=None) -> list[str]:
     """Every plan worth timing on this shape (the tuner's and the plan battery's list). ``fam``: the vendored
-    family extension (``Side.family_ext()``), whose configurations are listed last."""
+    family extension (``Side.family_ext()``), whose configurations are listed last; ``f32ext``: the owned
+    FP32-node tiles over the same template (``Side.family_f32_ext()``)."""
     out = ["auto"]
     if owned_ok(K, S):
         out += [f"p{i}" for i in OWNED]
@@ -202,8 +238,8 @@ def candidates(M: int, N: int, K: int, S: int, f32: bool, ext=None, fam=None) ->
                 base = next((c for c in out if c.startswith(f"v{cfg}:")), None)
                 if base is not None:
                     out += [f"{base}:{sw}:{ra}" for sw, ra in knobs]
-    return out + family_candidates(M, N, K, S, f32, fam)
+    return out + family_candidates(M, N, K, S, f32, fam) + family_f32_candidates(M, N, K, S, f32, f32ext)
 
 
-__all__ = ["FAMILY_K_TILE", "KNOBS", "OWNED", "TABLE", "candidates", "default", "family_candidates", "family_knobs",
-           "family_launch", "family_ok", "key", "owned_ok", "parse", "pick", "run", "table"]
+__all__ = ["FAMILY_K_TILE", "KNOBS", "OWNED", "TABLE", "candidates", "default", "family_candidates", "family_f32_candidates",
+           "family_knobs", "family_launch", "family_ok", "key", "owned_ok", "parse", "pick", "run", "table"]

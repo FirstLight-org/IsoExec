@@ -34,6 +34,9 @@ SM90_PLAN_SOURCES = ("plan_sm90.cu", *(f"plan_cfg_{i}.cu" for i in (20, 21, 22, 
 #: the class's bits; ``ops/mm/mm_sm90`` itself is never loaded here.
 FAMILY = CSRC / "mm_sm90"
 FAMILY_FLAGS = ("-DNDEBUG", "-Xptxas=-warn-spills", "-DCUTLASS_ENABLE_GDC_FOR_SM90")
+#: IsoExec-owned FP32-node builds of family tiles the family's table has with a bf16 root only (``f<id>`` plans):
+#: the vendored template unchanged, ElementD = float.
+FAMILY_F32_SOURCE = "plan_family_f32.cu"
 
 
 @lru_cache(None)
@@ -118,6 +121,17 @@ class Side:
                         owned=tuple(FAMILY / f for f in family_manifest()["build"]["sources"]))
 
     @lru_cache(None)
+    def family_f32_ext(self):
+        """IsoExec-owned FP32-node builds of vendored-family tiles (``csrc/plan_family_f32.cu``; sm90 only)."""
+        if self.arch != "sm90":
+            raise ValueError("the vendored SM90 family kernel is a launch plan of the sm90 side only")
+        bad = verify_family()
+        if bad:
+            raise RuntimeError(f"{FAMILY}: vendored family kernel files differ from SOURCES.json: {bad[:8]}")
+        return hb.build(f"gemm_family_f32_{family_digest()}", "sm90", TREE, (), extra_cuda_flags=FAMILY_FLAGS,
+                        owned=(CSRC / FAMILY_F32_SOURCE,))
+
+    @lru_cache(None)
     def decode_ext(self):
         """mma.sync decode GEMM: one source, built for this side's arch."""
         return hb.build("gemm_decode", self.arch, TREE, DECODE_SOURCES, extra_cuda_flags=("-Xptxas=-warn-spills",))
@@ -139,6 +153,10 @@ class Side:
     def build_family(self) -> str:
         """Compile and load the vendored SM90 family kernel of this side (sm90); the shared object path."""
         return hb.built_from(self.family_ext())
+
+    def build_family_f32(self) -> str:
+        """Compile and load the owned FP32-node tiles over the vendored family template; the shared object path."""
+        return hb.built_from(self.family_f32_ext())
 
     def require_device(self, device=None) -> None:
         from isoexec.core.arch import _arch_tag
@@ -255,6 +273,18 @@ class Side:
                     auto(a, w, out, N, -1, 0, 0, S, 0)
 
             return family
+        if kind == "family_f32" and f32 and plans.family_ok(N, K, S, True):
+            run, (tid, swizzle, raster), auto = self.family_f32_ext().run, args, ext.gemm
+
+            def family_f32(a, w, out):
+                try:
+                    run(tid, a, w, out, M, N, K, swizzle, raster)
+                except RuntimeError as exc:
+                    if plans.FAMILY_REFUSAL not in str(exc):
+                        raise
+                    auto(a, w, out, N, -1, 0, 0, S, 0)
+
+            return family_f32
         cfg, splits, swizzle, raster = args if kind == "vendored" else (-1, 0, 0, 0)
         if kind == "vendored" and splits and ext.config_cannot(cfg, K, S, splits):
             cfg, splits, swizzle, raster = -1, 0, 0, 0
