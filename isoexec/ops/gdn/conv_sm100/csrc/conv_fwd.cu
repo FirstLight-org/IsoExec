@@ -44,7 +44,11 @@ __device__ __forceinline__ void emit(packv<T, CPTv> *dst, const float (&h3)[CPTv
                                      const float (&w2)[CPTv], const float (&w3)[CPTv],
                                      const float (&b)[CPTv]) {
   packv<T, CPTv> o;
-  if constexpr (RECIPE == 1 && CPTv % 2 == 0) {
+  // The packed-pair form below is disabled: with CUDA 13.0 ptxas the `mul.rn.f32x2` / `add.rn.f32x2` pair
+  // is emitted as FFMA2 (one rounding per tap instead of common.cuh's two), which departs from recipe v1
+  // whenever a product is inexact (FP32 taps off the BF16 grid, i.e. after the first optimizer step) and
+  // then disagrees with the decode kernel (update_fwd, scalar preact). Every path runs the scalar graph.
+  if constexpr (false && RECIPE == 1 && CPTv % 2 == 0) {
     // Recipe v1 on channel PAIRS with packed fp32 (`mul/add.rn.f32x2`, vec.cuh): two independent
     // IEEE RN operations per instruction, so every rounding point of common.cuh's graph is the same
     // and only the issue count halves. `expf` (libdevice) and `__fdividef` stay scalar per lane.
