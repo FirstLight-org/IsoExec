@@ -182,6 +182,18 @@ Upstream files changed locally (each listed with its edit in the manifest):
   mode compiles without fast math and with `--fmad=false --ftz=false --prec-div=true --prec-sqrt=true`, and has its
   own JIT key. Constants and their native sources: `moe/deepseek_v41_sm100/lowbit_reference.py`. Upstream's
   FP8xFP4 default is unchanged.
+- The canonical FP8xFP4 MegaMoE has a replicated-input protocol (`isoexec_replicated=True`, template parameter
+  `kIsoexecReplicated`, 2026-12-03; caller `mega_lowbit.experts_replicated`, decode-size steps of colocated TP = EP
+  rows, where every rank already holds every row). It changes data movement only; every arithmetic statement is the
+  dispatch protocol's, and the output bytes are equal (`tests/_lowbit_mega_ep_child.py`). Every rank passes all rows
+  and all routes; a rank pools only the (row, slot) pairs of its own experts, from its own input buffer (no source
+  indices, counts or rows cross ranks; the scheduler is instantiated for one rank; the NVLink barrier before the
+  pull becomes a grid sync); each routed FC2 output is written to the combine buffer of every rank; the shared
+  expert runs on every rank for every row; every rank folds every row into `y`, waiting for the launch tag
+  (`isoexec_launch_epoch + 1`, equal on all ranks, so no tag is pushed); the final NVLink barrier is entered only
+  after the rank's combine has read its last row (dispatch warps wait on the dispatch/epilogue barrier), which
+  orders a launch's fold before the next launch's peer writes. The JIT host passes `ceil(rows / ranks)` to the
+  tile heuristic so the tile matches the dispatch protocol's at the same step. There is no separate gather.
 - The V4.1 dense FP8 projection (section "DeepSeek-V4.1 dense FP8 projection"): upstream's SM100 FP8 block-scaled
   GEMM with IsoExec's segment tree, bound as `fp8_ue8m0_gemm_nt`, and the activation quantizer `mx_quantize`.
 - The V4.1 attention's FP8 `wo_a` (section "Kept for the V4.1 FP8 `wo_a`"): upstream's `fp8_einsum` for

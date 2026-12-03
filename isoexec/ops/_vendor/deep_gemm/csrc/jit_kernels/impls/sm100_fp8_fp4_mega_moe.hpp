@@ -34,7 +34,8 @@ static void sm100_fp8_fp4_mega_moe(
     const float& activation_clamp,
     const bool& fast_math,
     const bool& isoexec_canonical = false,
-    const int& isoexec_routed_act = 0
+    const int& isoexec_routed_act = 0,
+    const bool& isoexec_replicated = false
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -43,9 +44,12 @@ static void sm100_fp8_fp4_mega_moe(
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
 
     // Heuristics
+    // IsoExec replicated: `num_tokens` is every rank's copy of ALL rows, so an expert pools the pairs of
+    // `num_tokens / num_ranks` rows per rank in the heuristic's terms (the dispatch protocol's tile at these rows)
     const auto config = get_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, isoexec_replicated ? (num_tokens + num_ranks - 1) / num_ranks : num_tokens,
+        num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
         MmaKind::MXFP8FP4);
 
@@ -171,7 +175,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {}, {}
+        {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -190,7 +194,8 @@ static void __instantiate_kernel() {{
         to_string(activation_clamp),
         fast_math ? "true" : "false",
         to_string(l1_weights.scalar_type()),
-        isoexec_canonical ? "true" : "false", isoexec_routed_act),
+        isoexec_canonical ? "true" : "false", isoexec_routed_act,
+        isoexec_replicated ? "true" : "false"),
         // Canonical arithmetic must not inherit contraction/FTZ overrides.
         isoexec_canonical ? deep_jit::cuda::CompilerOptions{
             .fast_math = false,

@@ -187,6 +187,7 @@ class _EP:
     local: tuple[int, ...] = ()
     static_home_rows: int | None = None
     mega: Any = field(default=None, repr=False)       # the engine's BF16 MegaMoE workspace (EP > 1)
+    mega_replicated: Any = field(default=None, repr=False)   # low-bit recipe: the replicated-input workspace
     _comm: Any = field(default=None, repr=False)
 
     def comm(self):
@@ -493,7 +494,8 @@ class V41Layer(_StageMember, Component):
         from isoexec.ops.collectives.node_local import symmetric_admission
         from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
 
-        from .providers import note_transport_choice, prepare_expert_workspace, record_transport
+        from .providers import (note_transport_choice, prepare_expert_workspace, prepare_replicated_workspace,
+                                record_transport)
         p = self.lowbit_experts()
         verdict = symmetric_admission(self.ep.group)
         if not verdict.symmetric:
@@ -504,6 +506,9 @@ class V41Layer(_StageMember, Component):
         if not ws.warmed:
             mega_lowbit.warm(ws, p, self.cfg.swiglu_limit)
         self.ep.mega = ws
+        if not self.ep.partitioned:
+            # replicated rows (colocated TP = EP): decode-size calls run the replicated-input protocol
+            self.ep.mega_replicated = prepare_replicated_workspace(self.ep.group, p.l1[0].device, self.cfg, p)
         if record_transport("ep_exchange", self.ep.group, "mega_lowbit"):
             note_transport_choice("EP exchange", self.ep.group, f"low-bit MegaMoE symmetric memory ({verdict.reason})")
         return True

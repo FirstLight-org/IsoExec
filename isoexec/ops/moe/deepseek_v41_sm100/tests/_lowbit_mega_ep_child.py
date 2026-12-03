@@ -11,7 +11,11 @@ reference and across batch sizes by ``test_lowbit_mega_gpu.py``). Checked bitwis
   (``--ms``), with routing in random slot order;
 * skewed routing (every route on the last rank's experts), chunked calls on a small-capacity workspace, a mixed-M
   stress;
-* CUDA graph chains with three changed-input replays each (combine-readiness and gather tags across replays).
+* CUDA graph chains with three changed-input replays each (combine-readiness and gather tags across replays);
+* the replicated-input protocol (``experts_replicated``, every rank holds every row) == EP = 1 at every M up to
+  ``REPLICATED_ROWS``, with skewed routes and rows routed to no expert, interleaved with dispatch-protocol calls, and
+  as back-to-back launches inside CUDA graphs replayed on changed inputs (no host sync between launches: the tail
+  barrier alone orders a launch's fold before the next launch's peer writes).
 Exit status 1 on any mismatch; the JSON receipt lists every failure.
 """
 from __future__ import annotations
@@ -59,6 +63,11 @@ def main():
     t0 = time.time()
     ml.warm(wsW, p_loc, L)
     log(f"warm EP={W}: {len(wsW.compiled)} geometries in {time.time() - t0:.1f}s, cap {wsW.cap}")
+    wsR = None
+    if W > 1:
+        wsR = ml.ReplicatedWorkspace.prepare(group, dev, E, K, H, I, rows_per_rank=ml.REPLICATED_ROWS)
+        ml.warm_replicated(wsR, p_loc, L)
+        log(f"warm replicated: {len(wsR.compiled)} geometries, cap {wsR.cap}")
 
     def inputs(M, seed, owner=None):
         x = C.rows(M, H, seed, device=dev, scale=2.0)
@@ -80,6 +89,9 @@ def main():
         lo, hi = spans[R]
         return ml.experts(workspace, x[lo:hi], ids[lo:hi], w[lo:hi], p_loc, limit=L,
                           width=max(q1 - q0 for q0, q1 in spans), out_rows=M)
+
+    def repl(x, ids, w):
+        return ml.experts_replicated(wsR, x, ids, w, p_loc, limit=L)
 
     failures, errors = [], []
     counts = {"checked_elements": 0, "checks": 0}
@@ -123,10 +135,64 @@ def main():
                 y = epw(x, ids, w)
                 if j % 6 == 0:
                     check(f"stress call {j} M={M}", y, ep1(x, ids, w))
+            if wsR is not None:                         # replicated-input protocol
+                for M in sorted({1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127,
+                                 ml.REPLICATED_ROWS}):
+                    x, ids, w = inputs(M, 300 + M)
+                    want = ep1(x, ids, w).clone()
+                    y = repl(x, ids, w)
+                    torch.cuda.synchronize()
+                    check(f"replicated M={M}", y, want)
+                    same_everywhere(f"replicated M={M}", y)
+                for owner in range(W):                  # every route on one rank's experts
+                    x, ids, w = inputs(48, 40 + owner, owner=owner)
+                    check(f"replicated skew owner={owner}", repl(x, ids, w), ep1(x, ids, w))
+                x, ids, w = inputs(33, 51)              # rows routed to no expert (the engine's padding rows)
+                ids[::3] = -1
+                w[::3] = 0.0
+                check("replicated skipped rows", repl(x, ids, w), ep1(x, ids, w))
+                for j in range(args.stress):            # both protocols interleaved, mixed M
+                    M = int(torch.randint(1, ml.REPLICATED_ROWS + 1, (1,), generator=g2))
+                    x, ids, w = inputs(M, 9000 + j)
+                    y = repl(x, ids, w) if j % 3 else epw(x, ids, w)
+                    if j % 5 == 0:
+                        check(f"replicated stress call {j} M={M}", y, ep1(x, ids, w))
         log(f"eager: {counts}, failures so far {len(failures)}")
     except Exception as exc:
         errors.append(f"eager: {type(exc).__name__}: {exc}")
         traceback.print_exc()
+
+    if not errors and wsR is not None:
+        try:
+            with torch.no_grad():
+                for chain in ([1] * 8, [128] * 6, [1, 128, 3, 64, 2, 17, 128, 1, 5, 32], [16, 8, 4, 2, 1] * 4):
+                    bufs = [tuple(t.clone() for t in inputs(M, 400 + M + j)) for j, M in enumerate(chain)]
+                    for b in bufs:
+                        repl(*b)
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    gr = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(gr):
+                        ys = [repl(*b) for b in bufs]
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    for rep in range(4):
+                        fresh = [inputs(M, 2000 * rep + M + 31 * j) for j, M in enumerate(chain)]
+                        for b, f in zip(bufs, fresh):
+                            for dst, src in zip(b, f):
+                                dst.copy_(src)
+                        for _ in range(1 + 20 * (rep == 3)):        # the last inputs: 21 back-to-back replays
+                            gr.replay()
+                        torch.cuda.synchronize()
+                        for j, (M, y, f) in enumerate(zip(chain, ys, fresh)):
+                            check(f"replicated graph chain={chain} call {j} M={M} replay {rep}", y, ep1(*f))
+                    del gr, ys
+                    torch.cuda.synchronize()
+                    dist.barrier()
+            log(f"replicated graphs: {counts}, failures so far {len(failures)}")
+        except Exception as exc:
+            errors.append(f"replicated graphs: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
 
     if not errors:
         try:

@@ -375,6 +375,18 @@ def prepare_expert_workspace(group, device, cfg, *, lowbit=False):
                        cfg.moe_intermediate_size)
 
 
+def prepare_replicated_workspace(group, device, cfg, packed):
+    """The low-bit recipe's replicated-input MegaMoE workspace of an EP group whose ranks all hold every row
+    (``mega_lowbit.ReplicatedWorkspace``, pooled and warmed once). Collective, like ``prepare_expert_workspace``."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+    ws = mega_lowbit.ReplicatedWorkspace.prepare(group, device, cfg.n_routed_experts, cfg.num_experts_per_tok,
+                                                 cfg.hidden_size, cfg.moe_intermediate_size,
+                                                 rows_per_rank=mega_lowbit.REPLICATED_ROWS)
+    if not ws.warmed:
+        mega_lowbit.warm_replicated(ws, packed, cfg.swiglu_limit)
+    return ws
+
+
 # ----------------------------------------------------------------------------------- low-bit MoE
 def _lowbit_forward_only(rows):
     if torch.is_grad_enabled() and rows.requires_grad:
@@ -417,7 +429,8 @@ def _lowbit_local_moe(block, rows):
 
 def _lowbit_ep_moe(block, rows):
     """EP > 1: the low-bit MegaMoE over NVLink once the row's workspace is prepared (``prepare_expert_workspace``,
-    collective, after the load): partitioned rows feed themselves; replicated rows feed this rank's canonical home
+    collective, after the load): partitioned rows feed themselves; replicated rows of a decode-size step run the
+    replicated-input protocol (``mega_lowbit.experts_replicated``), larger steps feed this rank's canonical home
     slice and get every slice back through the fused gather (``_engine_ep_moe``'s protocol). There is no fixed-order
     exchange of the low-bit experts: an unprepared row refuses. Forward only."""
     from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
@@ -435,11 +448,17 @@ def _lowbit_ep_moe(block, rows):
             return ml.experts(ep.mega, x, ids, weights, p, limit=cfg.swiglu_limit, width=_mega_width(block, x))
         if rows.shape[0] == 0:
             return rows.new_empty((0, rows.shape[-1]))      # every EP rank holds the same (empty) rows
+        skip = _lowbit_skip(block, rows.shape[0])
+        if ep.mega_replicated is not None and rows.shape[0] <= ml.REPLICATED_ROWS:
+            # decode-size steps: every rank routes every row and runs its own experts on its own copy
+            x = rows.contiguous()
+            ids, weights = _lowbit_route(block, x)
+            ml.skip_rows(ids, weights, skip, k)
+            return ml.experts_replicated(ep.mega_replicated, x, ids, weights, p, limit=cfg.swiglu_limit)
         spans = home_rows(rows.shape[0], ep.size)
         lo, hi = spans[ep.rank]
         x = rows[lo:hi].contiguous()
         ids, weights = _lowbit_route(block, x) if hi > lo else (None, None)
-        skip = _lowbit_skip(block, rows.shape[0])
         ml.skip_rows(ids, weights, None if skip is None else skip[lo:hi], k)
         return ml.experts(ep.mega, x, ids, weights, p, limit=cfg.swiglu_limit, width=max(b - a for a, b in spans),
                           out_rows=rows.shape[0])

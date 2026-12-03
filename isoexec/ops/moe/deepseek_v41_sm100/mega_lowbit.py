@@ -38,6 +38,15 @@ only in a ring buffer the kernel reuses; the straight-through backward recompute
 
 EP, chunking, padding rows, warmup and the progress rule are those of ``mega.py`` (same ``Workspace``, MMA type
 ``fp8xfp4``).
+
+Replicated-input protocol (``experts_replicated``; colocated TP = EP, where every EP rank already holds every row of
+a step). Every rank routes all rows (the router is row-independent: the same ids / weights on every rank), runs ITS
+experts on its own copy of the rows, writes each routed (row, expert) BF16 output to every rank's combine buffer, and
+folds every row itself; the shared expert runs on every rank. No source indices, counts or rows cross ranks, there
+is no NVLink barrier before the experts start and no gather launch. The arithmetic statements are the dispatch
+protocol's, so the bytes are (``tests/_lowbit_mega_ep_child.py``). It serves decode-size calls (``REPLICATED_ROWS``)
+on its own workspace (``ReplicatedWorkspace``: its combine buffer is written by peers without the dispatch protocol's
+barrier, so it never launches that protocol); larger calls run the dispatch protocol.
 """
 from __future__ import annotations
 
@@ -60,6 +69,10 @@ PDL = False
 #:             the FP32 amax with DeepGEMM's 2^-22 floor): NOT native; it exists to compare the GEMMs bit for bit with
 #:             unmodified DeepGEMM
 ROUTED_ACTS = {"deepgemm": 0, "native": 1}
+#: Calls of at most this many rows (all ranks' rows together) run the replicated-input protocol where the engine
+#: prepared it; every rank then folds every row and runs the shared expert on every row, which larger calls leave to
+#: each row's home rank (the dispatch protocol). Placement only: the same bytes either way.
+REPLICATED_ROWS = 128
 
 
 def _dg():
@@ -85,6 +98,29 @@ class Workspace(_mega.Workspace):
     def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate):
         check_geometry(num_experts, hidden, intermediate)
         super().__init__(group, device, num_experts, rows_per_rank, top_k, hidden, intermediate)
+
+
+class ReplicatedWorkspace(Workspace):
+    """The replicated-input protocol's workspace (EP > 1): its own symmetric buffer (peers write its combine buffer
+    with no barrier before the experts, which is safe only between replicated launches) and no gather region. Rows per
+    rank here are ALL rows of a call (``REPLICATED_ROWS`` at most)."""
+
+    _POOLS: dict = {}
+    out_region = False
+
+    def replicated_block_m(self, rows: int) -> int:
+        """The tile of a call of ``rows`` rows: the dispatch protocol's at the same rows (``rows / world`` per rank)."""
+        return self.block_m(-(-rows // self.world))
+
+    def replicated_geometries(self) -> list[int]:
+        """The first row count of each distinct tile over the calls this workspace serves."""
+        seen, out = set(), []
+        for rows in range(1, min(REPLICATED_ROWS, self.cap) + 1):
+            b = self.replicated_block_m(rows)
+            if b not in seen:
+                seen.add(b)
+                out.append(rows)
+        return out
 
 
 @dataclass
@@ -229,6 +265,65 @@ def experts(ws: Workspace, x, ids, weights, p: Packed, *, limit, routed_act="nat
     return outs[0] if len(outs) == 1 else torch.cat(outs, 0)
 
 
+def _call_replicated(ws: ReplicatedWorkspace, x, ids, weights, p: Packed, limit, act: int):
+    """One replicated-input launch on ALL ``x [m, H]`` rows of the call (the same rows on every rank) -> ``[m, H]``."""
+    dg, buf = _dg(), ws.buffer
+    m = x.size(0)
+    block = ws.replicated_block_m(m)
+    key = (block, act)
+    if key not in ws.compiled and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(f"low-bit MegaMoE: warm the replicated block_m={block} geometry ({m} rows) before CUDA "
+                           "graph capture")
+    if ids.dtype != torch.int32:
+        raise TypeError("low-bit MegaMoE prep takes the router's int32 ids")
+    y = torch.empty((m, ws.hidden), dtype=torch.bfloat16, device=ws.device)
+    _io().prep_mxfp8(x, ids, weights, ws.top_k, m, block, buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights,
+                     buf.shared_l1_acts_sf, ws.counter, PDL)
+    prev = dg.get_pdl()
+    dg.set_pdl(PDL)
+    try:
+        dg.fp8_fp4_mega_moe(y, p.l1, p.l2, buf, shared_l1_weights=p.sl1, shared_l2_weights=p.sl2,
+                            activation_clamp=float(limit), isoexec_canonical=True, isoexec_routed_act=act,
+                            isoexec_replicated=True)
+    finally:
+        dg.set_pdl(prev)
+    ws.compiled.add(key)
+    return y
+
+
+def warm_replicated(ws: ReplicatedWorkspace, p: Packed, limit, *, routed_act="native"):
+    """``warm`` for the replicated-input protocol: every tile geometry on rows routed to no expert. COLLECTIVE."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("warm low-bit MegaMoE outside CUDA graph capture")
+    act = _routed_act(routed_act)
+    _check_ops(ws, p)
+    with torch.no_grad():
+        for m in ws.replicated_geometries():
+            if (ws.replicated_block_m(m), act) not in ws.compiled:
+                x = torch.zeros((m, ws.hidden), dtype=torch.bfloat16, device=ws.device)
+                ids = torch.full((m, ws.top_k), -1, dtype=torch.int32, device=ws.device)
+                _call_replicated(ws, x, ids, torch.zeros((m, ws.top_k), device=ws.device), p, limit, act)
+    torch.cuda.synchronize(ws.device)
+    ws.warmed = True
+
+
+def experts_replicated(ws: ReplicatedWorkspace, x, ids, weights, p: Packed, *, limit, routed_act="native"):
+    """Replicated-input MegaMoE: ``x [m, H]`` bf16 holds EVERY row of the call on every EP rank, ``ids`` int32 /
+    ``weights`` fp32 ``[m, >= k]`` the router's output for all of them (computed on every rank: the same bits);
+    ``p`` this rank's operands. ``1 <= m <= REPLICATED_ROWS``. Returns the replicated ``[m, H]`` bf16 output, bitwise
+    ``experts(..., out_rows=m)`` on the home slices."""
+    act = _routed_act(routed_act)
+    m = x.size(0)
+    if not isinstance(ws, ReplicatedWorkspace) or ws.world < 2:
+        raise ValueError("experts_replicated needs a replicated-input workspace of an EP group")
+    if not 1 <= m <= min(REPLICATED_ROWS, ws.cap):
+        raise ValueError(f"the replicated-input protocol serves 1..{min(REPLICATED_ROWS, ws.cap)} rows, got {m}")
+    if x.dtype != torch.bfloat16 or x.size(-1) != ws.hidden or ids.size(0) != m or ids.size(1) < ws.top_k:
+        raise ValueError("MegaMoE call disagrees with its prepared geometry")
+    _check_ops(ws, p)
+    return _call_replicated(ws, x.contiguous(), ids, weights, p, limit, act)
+
+
 def expert_outputs(ws: Workspace, n: int) -> torch.Tensor:
     """The last call's per-(slot, row) BF16 unweighted expert outputs of this rank's first ``n`` rows: a view
     ``[k + 1, n, H]`` of MegaMoE's combine buffer (slot k = the shared expert; a slot with id -1 holds stale bytes).
@@ -242,6 +337,6 @@ def expert_outputs(ws: Workspace, n: int) -> torch.Tensor:
     return buf[total - nbytes:total].view(torch.bfloat16).view(k + 1, cap, H)[:, :n]
 
 
-__all__ = ["IMPLEMENTATION", "MMA_TYPE", "Packed", "ROUTED_ACTS", "Workspace", "check_expert_map", "check_geometry",
-           "check_no_grad_pass", "chunks", "expert_outputs", "experts", "max_rows_per_rank", "pack", "route_select",
-           "skip_rows", "warm"]
+__all__ = ["IMPLEMENTATION", "MMA_TYPE", "Packed", "REPLICATED_ROWS", "ROUTED_ACTS", "ReplicatedWorkspace", "Workspace",
+           "check_expert_map", "check_geometry", "check_no_grad_pass", "chunks", "expert_outputs", "experts",
+           "experts_replicated", "max_rows_per_rank", "pack", "route_select", "skip_rows", "warm", "warm_replicated"]
