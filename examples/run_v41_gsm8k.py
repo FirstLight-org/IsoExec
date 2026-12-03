@@ -42,7 +42,11 @@ def main():
         "trainer.policy.megatron_config.optimizer_config_kwargs.optimizer_offload_fraction": 1.0,
         "trainer.policy.megatron_config.optimizer_config_kwargs.overlap_cpu_optimizer_d2h_h2d": False,
         "trainer.policy.megatron_config.optimizer_config_kwargs.use_precision_aware_optimizer": False,
-        "trainer.policy.megatron_config.ddp_config.grad_reduce_in_fp32": False,
+        # FP32 main grads and no overlapped DP reduction: the EP-replicated router and shared-expert gradients
+        # accumulate over the step's microbatches and are summed over the EP group once per step (ep_step_sum);
+        # the trainer refuses EP > 1 without them.
+        "trainer.policy.megatron_config.ddp_config.grad_reduce_in_fp32": True,
+        "trainer.policy.megatron_config.ddp_config.overlap_grad_reduce": False,
         "trainer.policy.megatron_config.empty_cuda_cache": True,
         "trainer.policy.optimizer_config.lr": 1e-6,
         "trainer.policy.optimizer_config.max_grad_norm": 1.0,

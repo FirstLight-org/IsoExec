@@ -202,10 +202,16 @@ def test_partial_gradient_sums_complete_the_replicated_attention_tensors_in_rank
 
 def test_expert_tensors_reduce_over_expert_data_parallel_only(debug_model):
     graph, _ = _graph(debug_model, 2, 1, 2)
-    _binding.set_expert_parallel_attributes(graph)
+    _binding.set_expert_parallel_attributes(graph, ep_rank=1)
     marked = {name for name, p in graph.named_parameters() if getattr(p, "allreduce", True) is False}
-    assert marked == {name for name, _ in graph.named_parameters() if ".ffn.experts." in name}
-    assert all(int(name.split(".experts.")[1].split(".")[0]) >= 128 for name in marked)
+    experts = {name for name, _ in graph.named_parameters() if ".ffn.experts." in name}
+    assert all(int(name.split(".experts.")[1].split(".")[0]) >= 128 for name in experts)
+    # the router and the shared expert: summed over the EP group once per step (ep_step_sum), then reduced as expert
+    # tensors; on EP rank 1 a replica (Megatron's ``shared``) enters the global norm through EP rank 0 only
+    replicated = {name for name, p in graph.named_parameters() if getattr(p, "ep_replicated", False)}
+    assert replicated and all(".ffn.gate." in n or ".ffn.shared_experts." in n for n in replicated)
+    assert marked == experts | replicated
+    assert all(p.shared for name, p in graph.named_parameters() if name in replicated)
 
 
 def test_megatron_config_takes_the_bound_rows_dimensions(debug_model):
@@ -284,7 +290,7 @@ def _ep_round_trip(rank, rendezvous, results):
         for key in [k for k in trainer.layers[0].ffn.experts._modules if int(k) // 2 != rank]:
             del trainer.layers[0].ffn.experts._modules[key]
         assert _binding.mark_declared_experts(trainer) == 6
-        trainer.layers[0].ffn.mark_ep_summed()       # block._place at trainer TP1 x EP > 1 (token-disjoint EP)
+        trainer.layers[0].ffn.mark_ep_summed(dist.group.WORLD)       # block._place at trainer EP > 1
         one = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
         source = _source(trainer, weight_source, SimpleNamespace(tp=one, pp=one, ep=dist.group.WORLD))
         names = [m.name for m in source.metadata]

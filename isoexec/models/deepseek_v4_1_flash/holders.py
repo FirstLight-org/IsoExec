@@ -196,14 +196,19 @@ class MoEWeights(nn.Module):
     def held_experts(self) -> tuple[int, ...]:
         return tuple(sorted(int(e) for e in self.experts))
 
-    def mark_ep_summed(self) -> None:
-        """Token-disjoint EP training: the router's and the shared expert's gradients are already summed over the EP
-        group (``ep_moe_train``, every rank the same bits), so Megatron reduces them as expert tensors
-        (``allreduce=False``: over the expert data-parallel group). They stay whole replicas on every EP rank:
-        ``ep_replicated`` tells the weight stream to send them as they are, not as EP-held experts."""
-        for p in (*self.gate.parameters(), *self.shared_experts.parameters()):
-            p.allreduce = False
-            p.ep_replicated = True
+    def mark_ep_summed(self, group) -> None:
+        """EP > 1 on the trainer: the router's and the shared expert's gradients are summed over the EP group
+        ``group`` in rank order (every rank the same bits) once per optimizer step, by the trainer's finalizer
+        (``ep_step_sum``: registered here; ``ep_moe_train`` / ``ep_moe_train_lowbit`` hand autograd each rank's
+        partial), so Megatron must not reduce them over the ranks of that group again: they are reduced as expert
+        tensors (``allreduce=False``: over the expert data-parallel group, the replicas of the EP group). They stay
+        whole replicas on every EP rank: ``ep_replicated`` tells the weight stream to send them as they are, not as
+        EP-held experts."""
+        from isoexec.ops.collectives import ep_marks, ep_step_sum
+
+        ep_marks.mark_replicated(self, (*self.gate.named_parameters(prefix="gate"),
+                                        *self.shared_experts.named_parameters(prefix="shared_experts")),
+                                 {ep_step_sum.GROUP_ATTR: group})
 
 
 class EngramTable(nn.Module):

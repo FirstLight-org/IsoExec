@@ -183,14 +183,39 @@ def test_placement_binding_on_meta(debug_model):
     model = copy.deepcopy(debug_model)
     with pytest.raises(Exception, match="TP = 3"):
         model.layers()[0].apply_placement(placement(3, 0), site="layers.0")
-    # token-disjoint EP training (the recipe's trainer layout, GPU pending): the router and the shared expert are
-    # summed over the EP group inside ep_moe_train, so Megatron reduces them as expert tensors, not again over EP
+    # EP training: the router and the shared expert are summed over the EP group once per step (ep_step_sum), so
+    # Megatron reduces them as expert tensors, not again over EP
     from isoexec.models.deepseek_v4_1_flash.providers import _ep_moe
     disjoint = copy.deepcopy(debug_model).layers()[0]
     disjoint.apply_placement(placement(1, 0, 2, 1), site="layers.0")
     assert disjoint.ep.partitioned and disjoint.moe_forward is _ep_moe
     marked = {n for n, p in disjoint.named_parameters() if getattr(p, "allreduce", True) is False}
     assert marked == {n for n, _ in disjoint.named_parameters() if n.startswith(("ffn.gate.", "ffn.shared_experts."))}
+    # the trainer allocates after placement: the allocated tensors keep the marks, and its build checks them
+    from isoexec.compiler.realization.storage import allocate_tensors
+    from isoexec.ops.collectives import ep_marks
+    from isoexec.runtimes.megatron._binding import verify_ep_marks
+    for part in (disjoint.ffn.gate, disjoint.ffn.shared_experts):
+        allocate_tensors(part, device=torch.device("cpu"))
+    assert {n for n, p in disjoint.named_parameters() if not p.is_meta and getattr(p, "allreduce", True) is False
+            and getattr(p, "ep_replicated", False)} == marked
+    assert ep_marks.missing_marks(disjoint.ffn) == [] and verify_ep_marks(disjoint) == 1
+    # an EP group of whole TP groups (TP2 inside EP4, the four-node TP4 / EP32 form): rows replicated over TP, each
+    # TP rank homes 1/TP of them (ep.home), the per-step EP sum registered over the EP group
+    from isoexec.ops.collectives import ep_step_sum
+    tp_group, ep_group, one = object(), object(), Axis(1, 0, None)
+    general = copy.deepcopy(debug_model).layers()[0]
+    general.apply_placement(Placement(tp=Axis(2, 1, tp_group), ep=Axis(4, 3, ep_group), dp=Axis(2, 1, object()),
+                                      pp=one, etp=one, cp=one, side="trainer", leaves=8), site="layers.0")
+    assert not general.ep.partitioned and general.ep.home.group is tp_group and general.moe_forward is _ep_moe
+    assert general.ffn.held_experts() == tuple(range(3 * E // 4, E)) == general.ep.local
+    assert {n for n, p in general.named_parameters() if getattr(p, ep_step_sum.GROUP_ATTR, None) is ep_group} == marked
+    assert {n for n, p in disjoint.named_parameters() if getattr(p, ep_step_sum.GROUP_ATTR, None) is not None} == marked
+    # EP = TP on the trainer: the same marks (the EP group is the TP group's ranks)
+    same = copy.deepcopy(debug_model).layers()[0]
+    same.apply_placement(placement(2, 1, 2, 1), site="layers.0")
+    assert {n for n, p in same.named_parameters() if getattr(p, "allreduce", True) is False} == marked
+    assert same.ep.home is not None and not same.ep.partitioned
     # pipeline stages need declared, admissible starts
     one = Axis(1, 0, None)
     staged = Placement(tp=one, ep=one, dp=one, pp=Axis(2, 0, object()), etp=one, cp=one, side="trainer", leaves=8)

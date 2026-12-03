@@ -45,8 +45,9 @@ import os
 
 import torch
 
-__all__ = ["COUNTS", "EXPERT_PARAMS_ATTR", "OPT_OUT_ATTR", "SINK_ATTR", "enabled", "expert_sink",
-           "expert_weight_grads", "fusable", "install_column_assembler", "is_placeholder", "weight_grad"]
+__all__ = ["COUNTS", "EXPERT_PARAMS_ATTR", "OPT_OUT_ATTR", "SINK_ATTR", "accumulate_into", "direct_sink", "enabled",
+           "expert_sink", "expert_weight_grads", "fusable", "install_column_assembler", "is_placeholder",
+           "weight_grad"]
 
 #: On a stacked expert operand (``[E, rows, K]``): per expert, the parameters whose rows it stacks, in order.
 EXPERT_PARAMS_ATTR = "_isoexec_expert_params"
@@ -69,13 +70,13 @@ def enabled() -> bool:
     return os.environ.get("ISOEXEC_WGRAD_FUSION", "1") != "0"
 
 
-def _param_sink(w: torch.Tensor):
+def _param_sink(w: torch.Tensor, *, kernel: bool = True):
     if not isinstance(w, torch.nn.Parameter) or getattr(w, OPT_OUT_ATTR, False):
         return None
     if not hasattr(w, "grad_added_to_main_grad"):
         return None
     mg = getattr(w, "main_grad", None)
-    if mg is None or mg.dtype is not torch.float32 or mg.shape != w.shape or not mg.is_cuda:
+    if mg is None or mg.dtype is not torch.float32 or mg.shape != w.shape or (kernel and not mg.is_cuda):
         return None
     return mg, (w,)
 
@@ -98,6 +99,26 @@ def fusable(w: torch.Tensor):
     for p in sink[1]:
         _arm(p)
     return sink
+
+
+def direct_sink(w: torch.Tensor):
+    """``(main_grad, params)`` of a parameter whose gradient is ALREADY an FP32 tensor that must reach ``main_grad``
+    unrounded (no GEMM is fused, so ``ISOEXEC_WGRAD_FUSION`` does not apply), else ``None``. Call in forward, as
+    :func:`fusable`; hand the gradient over with :func:`accumulate_into` in backward."""
+    sink = getattr(w, SINK_ATTR, None) or _param_sink(w, kernel=False)
+    if sink is not None:
+        for p in sink[1]:
+            _arm(p)
+    return sink
+
+
+def accumulate_into(sink, grad: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``main_grad += grad`` (FP32), mark the sink's parameters, and return the placeholder autograd hands ``w``."""
+    main_grad, params = sink
+    main_grad.add_(grad.view_as(main_grad))
+    for p in params:
+        p.grad_added_to_main_grad = True
+    return _dummy(w.shape, w.dtype, w.device)
 
 
 def _arm(p: torch.nn.Parameter) -> None:
