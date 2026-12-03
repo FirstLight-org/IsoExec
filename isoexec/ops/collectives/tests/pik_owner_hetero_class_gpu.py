@@ -1,17 +1,19 @@
 #!/usr/bin/env python
-"""The row-parallel owner collective under the heterogeneous op class (``ISOEXEC_OP_CLASS=sm90_100``): its leaves
-are the class GEMM's FP32 nodes (``ops/mm/hetero_recipe``), and its fused residual-add + RMSNorm epilogue is
-admitted for the class norm (``ops/norms/hetero_recipe.ADD_RMS_IMPL``) by the owner path's own bit compare.
+"""The row-parallel owner collective under the heterogeneous op class (``ISOEXEC_OP_CLASS``: ``sm90_100`` on a Hopper
+device, ``sm100_90`` on a Blackwell device -- the side of the live device): its leaves are the class GEMM's FP32
+nodes (``ops/mm/hetero_recipe``), and its fused residual-add + RMSNorm epilogue is admitted for the class norm
+(``ops/norms/hetero_recipe.ADD_RMS_IMPL``) by the owner path's own bit compare. On Blackwell the protocol modes run
+the row kernel (``owner._rows``), on Hopper the block kernel; both are checked against the same references.
 
 ``--sim`` (ONE GPU): for simulated worlds W in {2, 4, 8} (and every declared d_max in {2, 4, 8, 16}), the Lamport
 kernel's arithmetic over the class GEMM's per-rank FP32 nodes equals the class's one-device root, and with the
 fused epilogue equals that root followed by the CLASS add + RMSNorm kernel (h and y), plain / zero-centred,
-bf16 / fp32 gamma, raw-bit residuals. Also: the class norm kernel == ``norms_sm90``'s on the same operands.
+bf16 / fp32 gamma, raw-bit residuals. Also (Hopper): the class norm kernel == ``norms_sm90``'s on the same operands.
 
 ``--world N`` (one GPU per rank): the live deferred pair (``row_parallel_deferred`` -> ``add_norm_deferred``)
 with the class impl id is ADMITTED by ``_lamport_admit`` (group-agreed compare against the legacy tree followed
-by the bound class add+norm), runs fused, and equals TP 1; launches per decode site and site time, class vs the
-sm90 family, fused vs unfused.
+by the bound class add+norm), runs fused, and equals TP 1 (both Lamport branches, ``--leaves`` = the declared d_max);
+launches per decode site and site time, class vs the arch family (Hopper), fused vs unfused.
 
     CUDA_VISIBLE_DEVICES=0 python isoexec/ops/collectives/tests/pik_owner_hetero_class_gpu.py --sim
     CUDA_VISIBLE_DEVICES=0,1 python isoexec/ops/collectives/tests/pik_owner_hetero_class_gpu.py --world 2
@@ -35,7 +37,14 @@ import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 import torch.multiprocessing as mp  # noqa: E402
 
-CLASS = "sm90_100"
+
+def _side() -> tuple[str, str]:
+    """(op class, device arch tag) of the live device: the class side this process can run."""
+    major = torch.cuda.get_device_capability()[0]
+    return ("sm100_90", "sm100") if major >= 10 else ("sm90_100", "sm90")
+
+
+CLASS, ARCH = "", ""
 SHAPES = {"o_proj": (6144, 5120), "fc2": (17408, 5120), "w1024": (2048, 1024)}
 EPS = 1e-6
 
@@ -74,7 +83,7 @@ def _class_norm():
     from isoexec.ops.norms import hetero_recipe as norm_recipe
     from isoexec.ops.norms.hetero_norms import binding as norm_binding
 
-    return norm_binding.side("sm90").add_rms, norm_recipe.ADD_RMS_IMPL
+    return norm_binding.side(ARCH).add_rms, norm_recipe.ADD_RMS_IMPL
 
 
 def _pik():
@@ -89,12 +98,20 @@ def _pik():
     return owner, ti_gemm, row_parallel_linear, ReductionPlan
 
 
-def sim() -> int:
+def _set_side() -> None:
+    global CLASS, ARCH
+    CLASS, ARCH = _side()
     os.environ["ISOEXEC_OP_CLASS"] = CLASS
+
+
+def sim() -> int:
+    _set_side()
     owner, ti_gemm, row_parallel_linear, ReductionPlan = _pik()
     add_rms, impl = _class_norm()
     assert owner.fuses_norm_impl(impl) and impl not in owner._NORM_IMPLS and impl in owner._CLASS_NORM_IMPLS
-    from isoexec.ops.norms.norms_sm90.ops import add_rms_norm_fused as sm90_add_rms
+    sm90_add_rms = None
+    if ARCH == "sm90":  # the arch family's norm runs on Hopper only
+        from isoexec.ops.norms.norms_sm90.ops import add_rms_norm_fused as sm90_add_rms
 
     dev = torch.device("cuda", 0)
     torch.cuda.set_device(dev)
@@ -137,9 +154,10 @@ def sim() -> int:
                                 tag = f"sim-norm {sname} d_max={d_max} M={M} W={W} zc={zc} w={wt} raw={raw}"
                                 check(tag + " h", h, rh)
                                 check(tag + " y", y, ry)
-                                sy, sh = sm90_add_rms(ref, r, g, EPS, zc)
-                                check(tag + " class-norm==sm90-norm h", rh, sh)
-                                check(tag + " class-norm==sm90-norm y", ry, sy)
+                                if sm90_add_rms is not None:
+                                    sy, sh = sm90_add_rms(ref, r, g, EPS, zc)
+                                    check(tag + " class-norm==sm90-norm h", rh, sh)
+                                    check(tag + " class-norm==sm90-norm y", ry, sy)
                     W *= 2
         print(f"sim {sname}: {checks - fails}/{checks} bitwise", flush=True)
     print(f"SIM RESULT (class {CLASS}): {checks - fails}/{checks} bitwise-equal checks", flush=True)
@@ -148,21 +166,27 @@ def sim() -> int:
 
 def worker(rank: int, world: int, port: int, args) -> None:
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    os.environ["ISOEXEC_OP_CLASS"] = CLASS
     dev = torch.device("cuda", rank)
     torch.cuda.set_device(dev)
     dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)
     group = dist.group.WORLD
+    _set_side()
     owner, ti_gemm, row_parallel_linear, ReductionPlan = _pik()
     add_rms, impl = _class_norm()
-    from isoexec.ops.norms.norms_sm90.integration import ADD_RMS_IMPL as SM90_IMPL
-    from isoexec.ops.norms.norms_sm90.ops import add_rms_norm_fused as sm90_add_rms
+    family = ARCH == "sm90"  # the arch family's site (bf16 leaves, norms_sm90) is timed on Hopper only
+    if family:
+        from isoexec.ops.norms.norms_sm90.integration import ADD_RMS_IMPL as SM90_IMPL
+        from isoexec.ops.norms.norms_sm90.ops import add_rms_norm_fused as sm90_add_rms
 
     owner.set_enabled(True)
     owner.reset()
     st = owner.state(group, dev)
     assert st is not None and st.transport == "p2p", "owner p2p path did not engage"
-    assert owner.lamport_state(st, group, dev) is not None, "Lamport path did not engage"
+    cfg = owner.lamport_state(st, group, dev)
+    assert cfg is not None, "Lamport path did not engage"
+    if rank == 0:
+        print(f"class {CLASS}: Lamport kernel = {'row' if owner._rows(cfg, 5120) else 'block'} (N = 5120), "
+              f"blocks <= {cfg.blocks}, one-shot <= {cfg.oneshot_bytes} B/rank", flush=True)
     fails = checks = 0
 
     def check(tag, got, ref):
@@ -199,22 +223,28 @@ def worker(rank: int, world: int, port: int, args) -> None:
     cplan = ReductionPlan(num_leaves=args.leaves, leaf_dtype=None)  # the class: FP32 nodes, declared d_max
     nplan = ReductionPlan(num_leaves=8, leaf_dtype=torch.bfloat16)  # the sm90 family's default plan
 
-    # 1. bits: the fused class site == the unfused class site == TP 1 followed by the class add+norm
-    for sname, (K, N) in SHAPES.items():
-        for M in (1, 3, 26, 64, 128, 256, 300, 2048):
-            x, w = _operands(K, N, M, 99 + M, dev)
-            xs, ws = shard(x, w, K)
-            zc = M % 2 == 1
-            r, g = _norm_operands(M, N, 31 + M, dev, torch.float32 if M == 26 else torch.bfloat16)
-            ref1 = row_parallel_linear(x, w, None, plan=cplan, tp_size=1, k_full=K, out_dtype=torch.bfloat16)
-            ry, rh = add_rms(zc)(ref1, r, g, EPS)
-            for rep in range(2):
-                y, h = site(xs, ws, cplan, K, r, g, zc, norm=add_rms(zc), norm_impl=impl)
-                check(f"class fused {sname} M={M} rep={rep} y", y, ry)
-                check(f"class fused {sname} M={M} rep={rep} h", h, rh)
-            y, h = site(xs, ws, cplan, K, r, g, zc, norm=add_rms(zc), norm_impl=impl, fuse=False)
-            check(f"class unfused {sname} M={M} y", y, ry)
-            check(f"class unfused {sname} M={M} h", h, rh)
+    # 1. bits: the fused class site == the unfused class site == TP 1 followed by the class add+norm. On Blackwell
+    # both Lamport kernels: the row kernel (what runs) and the block kernel (what Hopper runs), each admitted apart.
+    kernels = (True, False) if cfg.rows else (False,)
+    for kern in kernels:
+        cfg.rows = kern
+        for sname, (K, N) in SHAPES.items():
+            for M in (1, 3, 26, 64, 128, 256, 300, 2048):
+                x, w = _operands(K, N, M, 99 + M, dev)
+                xs, ws = shard(x, w, K)
+                zc = M % 2 == 1
+                r, g = _norm_operands(M, N, 31 + M, dev, torch.float32 if M == 26 else torch.bfloat16)
+                ref1 = row_parallel_linear(x, w, None, plan=cplan, tp_size=1, k_full=K, out_dtype=torch.bfloat16)
+                ry, rh = add_rms(zc)(ref1, r, g, EPS)
+                tag = "row" if kern else "block"
+                for rep in range(2):
+                    y, h = site(xs, ws, cplan, K, r, g, zc, norm=add_rms(zc), norm_impl=impl)
+                    check(f"class fused ({tag}) {sname} M={M} rep={rep} y", y, ry)
+                    check(f"class fused ({tag}) {sname} M={M} rep={rep} h", h, rh)
+                y, h = site(xs, ws, cplan, K, r, g, zc, norm=add_rms(zc), norm_impl=impl, fuse=False)
+                check(f"class unfused ({tag}) {sname} M={M} y", y, ry)
+                check(f"class unfused ({tag}) {sname} M={M} h", h, rh)
+    cfg.rows = kernels[0]
     counts = owner.lamport_counts()
     if rank == 0:
         print(f"lamport counts after the bit battery (rank 0): {counts}", flush=True)
@@ -263,20 +293,23 @@ def worker(rank: int, world: int, port: int, args) -> None:
                 return site(xs, ws, cplan, K, r, g, True, norm=add_rms(True), norm_impl=impl, fuse=kind == "class")
 
             row = {"site": sname, "M": M}
-            for kind in ("sm90", "class", "class_unfused"):
+            kinds = ("sm90", "class", "class_unfused") if family else ("class", "class_unfused")
+            for kind in kinds:
                 row[kind] = census(lambda: run(kind))
             for rnd in range(2):  # interleaved
-                for kind in ("sm90", "class", "class_unfused"):
+                for kind in kinds:
                     row.setdefault(kind + "_us", []).append(bench(lambda: run(kind)))
             rows.append(row)
             if rank == 0:
                 def launches(c):  # one GEMM launch (the rank's leaves / node) + collective + standalone norm
                     return 1 + c["collective"] + c["standalone_norm"]
-                print(f"SITE world={world} d_max={args.leaves} {sname:6s} M={M:4d}: launches sm90 {launches(row['sm90']):.0f} "
+                fam = (f"sm90 {launches(row['sm90']):.0f} " if family else "")
+                famt = (f"sm90 {min(row['sm90_us']):7.1f} " if family else "")
+                print(f"SITE world={world} d_max={args.leaves} {sname:6s} M={M:4d}: launches {fam}"
                       f"class {launches(row['class']):.0f} class-unfused {launches(row['class_unfused']):.0f} | "
-                      f"us sm90 {min(row['sm90_us']):7.1f} class {min(row['class_us']):7.1f} "
-                      f"class-unfused {min(row['class_unfused_us']):7.1f} | fused_norm/site sm90 "
-                      f"{row['sm90']['fused_norm']:.0f} class {row['class']['fused_norm']:.0f}", flush=True)
+                      f"us (eager) {famt}class {min(row['class_us']):7.1f} "
+                      f"class-unfused {min(row['class_unfused_us']):7.1f} | fused_norm/site "
+                      f"class {row['class']['fused_norm']:.0f}", flush=True)
 
     t = torch.tensor([fails, checks], device=dev)
     dist.all_reduce(t)

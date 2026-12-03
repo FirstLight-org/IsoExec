@@ -676,6 +676,10 @@ ENV_PDL = "ISOEXEC_PIK_OWNER_PDL"
 _LAMPORT_THREADS = 512
 _DEFAULT_LAMPORT_KB = 16 << 10  # one generation of the wire receive area: covers M <= 409 at N=5120, 2 bf16 planes
 _DEFAULT_LAMPORT_ONESHOT_BYTES = {2: 512 << 10, 4: 128 << 10, 8: 64 << 10, 16: 32 << 10}
+#: The row kernel's one-shot threshold (wire bytes per rank). Measured on 2x B200 (fused o_proj / fc2 decode sites,
+#: N = 5120, one fp32 node plane = 20 KiB per row): one-shot is ~1 us faster at 32 and 64 rows, two-shot is as fast
+#: or faster at 128. Other world sizes keep the block kernel's (unmeasured for the row kernel).
+_ROWS_ONESHOT_BYTES = {2: 2 << 20}
 _NORM_IMPLS = frozenset({"sm90_add_rms_v1"})  # unfused programs the fused epilogue reproduces (recipe v1, L=32)
 # The heterogeneous op class's add+RMSNorm (``ops/norms/hetero_recipe.ADD_RMS_IMPL``): ``norms_sm90``'s source
 # built for each side's device, 32 lanes at every N % 256 == 0 (the only widths a pair defers at) -- the program
@@ -701,15 +705,19 @@ def _lext():
     from isoexec.core.paths import pik_cache_dir
 
     here = os.path.dirname(os.path.abspath(__file__))
-    build = pik_cache_dir() / "ext_owner_lamport"
+    # Hopper: sm_90 SASS plus compute_90 PTX (the protocol and arithmetic are arch-neutral). Blackwell: its own
+    # sm_100a SASS, which the row kernel (``_rows``) is tuned on; the arithmetic is explicit-rounding intrinsics
+    # under --fmad=false either way, and every class is still admitted by the live bit compare.
+    blackwell = torch.cuda.get_device_capability()[0] >= 10
+    tag, gencode = (("_sm100a", "-gencode=arch=compute_100a,code=sm_100a") if blackwell
+                    else ("", "-gencode=arch=compute_90,code=[sm_90,compute_90]"))
+    build = pik_cache_dir() / f"ext_owner_lamport{tag}"
     build.mkdir(parents=True, exist_ok=True)
-    # sm_90 SASS plus compute_90 PTX: the protocol and arithmetic are arch-neutral, and sm_100 JITs the PTX.
     return load(
-        name="pik_owner_lamport",
+        name=f"pik_owner_lamport{tag}",
         sources=[os.path.join(here, "csrc", "owner_lamport.cu")],
         extra_cflags=["-O3"],
-        extra_cuda_cflags=["-O3", "-gencode=arch=compute_90,code=[sm_90,compute_90]", "--fmad=false",
-                           "--ftz=false", "--prec-div=true", "--prec-sqrt=true"],
+        extra_cuda_cflags=["-O3", gencode, "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"],
         build_directory=str(build),
         verbose=bool(os.environ.get("PIK_VERBOSE")),
     )
@@ -763,9 +771,13 @@ class _LamportBuffers:
 
 
 class _LamportCfg:
-    def __init__(self, on, arnorm, gen_bytes, blocks, oneshot_bytes, pdl, bufs):
+    def __init__(self, on, arnorm, gen_bytes, blocks, oneshot_bytes, pdl, bufs, rows=False, rows_oneshot_bytes=0,
+                 sms=1):
         self.on, self.arnorm, self.gen_bytes, self.blocks = on, arnorm, gen_bytes, blocks
         self.oneshot_bytes, self.pdl, self.bufs = oneshot_bytes, pdl, bufs
+        #: every rank is a Blackwell device: the protocol modes run the row kernel where it applies (``_rows``),
+        #: with its own one-shot threshold and one CTA per row up to ``sms`` (the group's smallest SM count)
+        self.rows, self.rows_oneshot_bytes, self.sms = rows, rows_oneshot_bytes, sms
 
 
 def _sm_count(device) -> int:
@@ -798,8 +810,9 @@ def lamport_state(st, group, device):
     # channel) cannot keep part of the grid queued. Rank-uniform: the minimum over the group is used.
     blocks = max(1, min(_sm_count(device), _env_int(ENV_LAMPORT_BLOCKS, _default_lamport_blocks(device))))
     pdl = _env_on(ENV_PDL, "1")
-    mine = torch.tensor([int(lamport_enabled()), int(arnorm_enabled()), gen_bytes, oneshot_bytes, int(pdl), blocks],
-                        dtype=torch.int64, device=device)
+    blackwell = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 10
+    mine = torch.tensor([int(lamport_enabled()), int(arnorm_enabled()), gen_bytes, oneshot_bytes, int(pdl), blocks,
+                         int(blackwell), _sm_count(device)], dtype=torch.int64, device=device)
     allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
     dist.all_gather_into_tensor(allv, mine, group=group)
     rows = allv.cpu().tolist()
@@ -834,8 +847,12 @@ def lamport_state(st, group, device):
             on = _ar._agree(ok, group, device)
         if not on:
             bufs = None
+    # The row kernel (every rank Blackwell): a CTA waits only on the same-index CTA of each peer, which pushes
+    # before it waits, never on another CTA of its own grid, so its grid may span every SM (one row per CTA).
+    rows_oneshot = ob << 10 if ob >= 0 else _ROWS_ONESHOT_BYTES.get(world, oneshot_bytes)
     cfg = _LamportCfg(on, on and bool(rows[0][1]), gen_bytes, min(r[5] for r in rows), oneshot_bytes,
-                      bool(rows[0][4]), bufs)
+                      bool(rows[0][4]), bufs, rows=all(r[6] for r in rows), rows_oneshot_bytes=rows_oneshot,
+                      sms=max(1, min(r[7] for r in rows)))
     st.lamport = cfg
     if on:
         _say(f"[ISOEXEC-PIK] owner Lamport all-reduce ENABLED for group {_group_key(group)} (world={world}, "
@@ -844,15 +861,26 @@ def lamport_state(st, group, device):
     return cfg if on else None
 
 
+def _oneshot_bytes(cfg, N: int) -> int:
+    """The one-shot threshold of the kernel that serves width N (``_rows``). Rank-uniform."""
+    return cfg.rows_oneshot_bytes if _rows(cfg, N) else cfg.oneshot_bytes
+
+
 def _lamport_mode(cfg, world: int, M: int, N: int, planes: int, elt: int, root_elt: int) -> int:
     """1 = one-shot, 2 = two-shot, 0 = does not fit one generation (the barrier owner path serves it)."""
     wire = M * planes * N * elt
     slot = lambda m: -(-(m * planes * N * elt) // 16) * 16  # noqa: E731
-    if wire <= cfg.oneshot_bytes and world * slot(M) <= cfg.bufs.gen1:
+    if wire <= _oneshot_bytes(cfg, N) and world * slot(M) <= cfg.bufs.gen1:
         return 1
     if world * slot(-(-M // world)) <= cfg.bufs.gen1 and M * N * root_elt <= cfg.bufs.gen2:
         return 2
     return 0
+
+
+def _rows(cfg, N: int) -> bool:
+    """Whether a protocol-mode call of width N runs the row kernel: Blackwell group, one thread per 8 columns of a
+    row (N % 256 == 0: whole warps, the recipe-v1 lanes; N <= 8192: one CTA). Rank-uniform."""
+    return bool(cfg.rows) and N % 256 == 0 and N // 8 <= 1024
 
 
 def _lamport_grid(cfg, mode: int, M: int, N: int, planes: int, world: int) -> int:
@@ -874,10 +902,12 @@ def _run_lamport(cfg, staged, root_dtype, mode, *, resid=None, weight=None, eps=
     out = torch.empty((M, N), dtype=root_dtype, device=staged.device) if out is None else out
     if norm_mode and y is None:
         y = torch.empty((M, N), dtype=torch.bfloat16, device=staged.device)
+    rows = _rows(cfg, N)
     _lext().lamport_allreduce(
         [staged.data_ptr()], b.recv1, b.recv2, b.ctl, resid, weight, out, y, M, N, M * N, b.gen1, b.gen2, b.rank,
         b.world, mode, planes, staged.dtype == torch.bfloat16, int(norm_mode), float(eps),
-        _lamport_grid(cfg, mode, M, N, planes, b.world), _LAMPORT_THREADS, cfg.pdl,
+        max(1, min(M, cfg.sms)) if rows else _lamport_grid(cfg, mode, M, N, planes, b.world), _LAMPORT_THREADS,
+        cfg.pdl, rows=rows,
     )
     LAMPORT_COUNTS["calls"] += 1
     LAMPORT_COUNTS["oneshot" if mode == 1 else "twoshot"] += 1
@@ -944,7 +974,7 @@ def _lamport_key(cfg, staged, root_dtype, mode, norm_args, impl):
     nm = 0 if norm_args is None else norm_args[3]
     wdt = None if norm_args is None else str(norm_args[1].dtype)
     return ("lamport", cfg.bufs.world, staged.shape[0], str(staged.dtype), str(root_dtype), mode, nm, wdt, impl,
-            cfg.pdl)
+            cfg.pdl, _rows(cfg, staged.shape[-1]))
 
 
 def _lamport_verdict(cfg, st, staged, group, root_dtype, mode, ref_norm=None, norm_args=None, impl=None):
@@ -968,7 +998,7 @@ def _lamport_preadmit(cfg, st, staged, group, root_dtype, ref_norm=None, norm_ar
     planes, M, N = staged.shape
     world, elt = cfg.bufs.world, staged.element_size()
     per_row = planes * N * elt
-    one = max(1, min(cfg.oneshot_bytes // per_row, 64))
+    one = max(1, min(_oneshot_bytes(cfg, N) // per_row, 64))
     for m in (one, max(one + 1, 2 * world + 1)):
         mode = _lamport_mode(cfg, world, m, N, planes, elt, _ELT[root_dtype])
         if mode == 0 or _ADMIT.get(_lamport_key(cfg, staged, root_dtype, mode, norm_args, impl)) is not None:

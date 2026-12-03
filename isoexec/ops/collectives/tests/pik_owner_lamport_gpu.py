@@ -14,7 +14,9 @@ Multi-rank (``--world N``, one GPU per rank): row-parallel sites through the Lam
 two-shot) equal the legacy pik path and TP=1; the deferred root + fused add+norm pair equals the unfused site;
 NaN patterns equal to the sentinel cross the wire exactly; CUDA-graph capture/replay interleaved with eager
 calls of other sizes (generations rotate through graph and eager launches); rank skew; a randomized stress loop;
-PDL on and off; handoff misuse raises; a split Lamport flag disables it on every rank instead of hanging.
+PDL on and off; handoff misuse raises; a split Lamport flag disables it on every rank instead of hanging. On
+Blackwell every protocol leg runs the row kernel (``owner._rows``) and the block kernel, and the add + RMSNorm
+reference is the heterogeneous class's kernel (the same recipe-v1 program; ``norms_sm90`` is built for sm_90a).
 
     CUDA_VISIBLE_DEVICES=0 python isoexec/ops/collectives/tests/pik_owner_lamport_gpu.py --sim
     CUDA_VISIBLE_DEVICES=0,1,2,3 python isoexec/ops/collectives/tests/pik_owner_lamport_gpu.py --world 4
@@ -89,10 +91,23 @@ def _norm_operands(M, N, seed, dev, wdt=torch.bfloat16, raw=False):
     return r.contiguous(), w
 
 
-def _add_rms(x, r, w, zc):
+def _norm_impl():
+    """(add + RMSNorm ``fn(x, r, w, eps, zc) -> (y, h)``, its impl id) of the live device: ``norms_sm90`` on
+    Hopper; on Blackwell the heterogeneous class's sm100 side, the same recipe-v1 program
+    (pik_owner_hetero_class_gpu ``--sim`` checks the two equal on Hopper)."""
+    if torch.cuda.get_device_capability()[0] >= 10:
+        from isoexec.ops.norms import hetero_recipe
+        from isoexec.ops.norms.hetero_norms import binding
+
+        return binding.side("sm100").ops.add_rms_norm_fused, hetero_recipe.ADD_RMS_IMPL
+    from isoexec.ops.norms.norms_sm90.integration import ADD_RMS_IMPL
     from isoexec.ops.norms.norms_sm90.ops import add_rms_norm_fused
 
-    y, h = add_rms_norm_fused(x, r, w, EPS, zc)
+    return add_rms_norm_fused, ADD_RMS_IMPL
+
+
+def _add_rms(x, r, w, zc):
+    y, h = _norm_impl()[0](x, r, w, EPS, zc)
     return y, h
 
 
@@ -238,6 +253,18 @@ def worker(rank: int, world: int, port: int, args) -> None:
     CFG = owner.lamport_state(ST, group, dev)
     assert CFG is not None, "Lamport path did not engage"
     OFF = owner._LamportCfg(False, False, 0, 0, 0, False, None)
+    NORM_IMPL = _norm_impl()[1]
+    ROWS = bool(CFG.rows)  # Blackwell: the row kernel serves the protocol modes (owner._rows)
+    DEFAULTS = (CFG.oneshot_bytes, CFG.rows_oneshot_bytes, CFG.pdl, CFG.rows)
+
+    def use(ob, pdl, rows):
+        """One protocol leg: one-shot threshold (both kernels' policies), PDL, row or block kernel."""
+        CFG.oneshot_bytes = CFG.rows_oneshot_bytes = ob
+        CFG.pdl, CFG.rows = pdl, rows
+
+    def restore():
+        CFG.oneshot_bytes, CFG.rows_oneshot_bytes, CFG.pdl, CFG.rows = DEFAULTS
+
     fails = checks = 0
 
     def check(tag, got, ref):
@@ -260,7 +287,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                                         group=group, out_dtype=torch.bfloat16, handoff=handoff)
         if x is None:
             x = site(xs, ws, plan, K)
-        return owner.add_norm_deferred(x, r, g, EPS, norm_mode=nm, impl="sm90_add_rms_v1",
+        return owner.add_norm_deferred(x, r, g, EPS, norm_mode=nm, impl=NORM_IMPL,
                                        unfused=lambda a, b, c, d: _add_rms(a, b, c, zc), handoff=handoff)
 
     def shard(x, w, K):
@@ -275,7 +302,10 @@ def worker(rank: int, world: int, port: int, args) -> None:
             ST.on = True
 
     big = 1 << 62
-    legs = [("lamport_1shot", big, True), ("lamport_2shot", 0, True), ("lamport_2shot_nopdl", 0, False)]
+    legs = [("lamport_1shot", big, True, ROWS), ("lamport_2shot", 0, True, ROWS),
+            ("lamport_2shot_nopdl", 0, False, ROWS)]
+    if ROWS:  # the block kernel too
+        legs += [("block_1shot", big, True, False), ("block_2shot", 0, True, False)]
     m_points = M_POINTS if not args.quick else (1, 175, 2048)
 
     # 1. roots and fused add+norm: Lamport (each leg) == legacy == TP=1, with skew
@@ -294,8 +324,8 @@ def worker(rank: int, world: int, port: int, args) -> None:
                     zc = M % 2 == 1
                     r, g = _norm_operands(M, N, 31 + M, dev, torch.float32 if M == 26 else torch.bfloat16)
                     ry, rh = _add_rms(ref1, r, g, zc)
-                for lname, ob, pdl in legs:
-                    CFG.oneshot_bytes, CFG.pdl = ob, pdl
+                for lname, ob, pdl, rows in legs:
+                    use(ob, pdl, rows)
                     for jit in (0.0, 0.02, -0.02):
                         _skew(rank, world, jit)
                         got = site(xs, ws, plan, K)
@@ -308,7 +338,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
             if rank == 0:
                 print(f"{sname} {pname}: {checks - fails}/{checks} bitwise; lamport {owner.lamport_counts()}",
                       flush=True)
-    CFG.oneshot_bytes, CFG.pdl = owner._DEFAULT_LAMPORT_ONESHOT_BYTES.get(world, 1 << 15), True
+    restore()
 
     # 2. the sentinel and other NaN payloads cross the wire exactly (raw planes straight into the protocol)
     gen = torch.Generator(device=dev).manual_seed(1000 + rank)
@@ -323,15 +353,15 @@ def worker(rank: int, world: int, port: int, args) -> None:
                 # admit each class on clean operands first (admission compares with the legacy path, whose NaN
                 # root pattern is torch's, not the kernels'), then push raw patterns through the admitted class
                 staged.copy_(torch.randn(C, M, N, device=dev).to(dt))
-                for lname, ob, pdl in legs:
-                    CFG.oneshot_bytes, CFG.pdl = ob, pdl
+                for lname, ob, pdl, rows in legs:
+                    use(ob, pdl, rows)
                     owner.lamport_all_reduce(staged, group, rd, st=ST)
                 staged.copy_(raw.view(dt))
                 # the barrier owner kernel (production bits; its NaN root is the cvt.rn canonical 0x7FFF, which
                 # torch's own bf16 cast does not produce, so the legacy path is not an exact NaN reference)
                 ref = owner._run_p2p(ST, staged.reshape(C, -1), rd, 3).view(M, N).clone()
-                for lname, ob, pdl in legs:
-                    CFG.oneshot_bytes, CFG.pdl = ob, pdl
+                for lname, ob, pdl, rows in legs:
+                    use(ob, pdl, rows)
                     got = owner.lamport_all_reduce(staged, group, rd, st=ST)
                     if got is None:
                         checks += 1
@@ -339,7 +369,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                         print(f"[rank {rank}] FAIL raw[{lname}] C={C} {dt} M={M} N={N}: Lamport refused", flush=True)
                         continue
                     check(f"raw[{lname}] C={C} {dt} M={M} N={N} root={rd}", got, ref)
-    CFG.oneshot_bytes, CFG.pdl = owner._DEFAULT_LAMPORT_ONESHOT_BYTES.get(world, 1 << 15), True
+    restore()
 
     # 3. CUDA graphs: fused and root sites of several sizes (both branches) captured together, replayed with
     #    fresh data a number of times not divisible by 3, interleaved with eager calls of other sizes.
@@ -418,8 +448,9 @@ def worker(rank: int, world: int, port: int, args) -> None:
     outs = []
     for it in range(args.stress):
         M = shared_rng.choice(sorted(refs))
-        CFG.oneshot_bytes = shared_rng.choice((0, 1 << 20, owner._DEFAULT_LAMPORT_ONESHOT_BYTES.get(world, 1 << 15)))
-        CFG.pdl = shared_rng.random() < 0.8
+        ob = shared_rng.choice((0, 1 << 20, DEFAULTS[1] if ROWS else DEFAULTS[0]))
+        pdl = shared_rng.random() < 0.8
+        use(ob, pdl, ROWS and shared_rng.random() < 0.75)
         if local_rng.random() < 0.3:
             torch.cuda._sleep(local_rng.randint(0, 200_000))
         (xs, ws), ref, r, g, _ = refs[M]
@@ -436,7 +467,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
     if bad:
         fails += 1
         print(f"[rank {rank}] FAIL stress: {bad}/{len(outs)} calls differ", flush=True)
-    CFG.oneshot_bytes, CFG.pdl = owner._DEFAULT_LAMPORT_ONESHOT_BYTES.get(world, 1 << 15), True
+    restore()
 
     # 5. handoff misuse is a wiring error, never silent garbage
     (xs, ws), ref, r, g, _ = refs[8]
@@ -445,7 +476,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                                 out_dtype=torch.bfloat16, handoff=ho)
     checks += 1
     try:
-        owner.add_norm_deferred(ref.clone(), r, g, EPS, norm_mode=2, impl="sm90_add_rms_v1",
+        owner.add_norm_deferred(ref.clone(), r, g, EPS, norm_mode=2, impl=NORM_IMPL,
                                 unfused=lambda a, b, c, d: _add_rms(a, b, c, True), handoff=ho)
         fails += 1
         print(f"[rank {rank}] FAIL handoff misuse did not raise", flush=True)

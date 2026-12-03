@@ -37,8 +37,13 @@
 //                    norm epilogue every rank then normalizes every row from its own area (the norm is per row,
 //                    so it is the same program wherever it runs), staging each row in shared memory.
 //
-// PDL: launched with programmatic stream serialization; nothing is read or written before griddepcontrol.wait,
-// and the kernel triggers its dependents once its data movement is done (their prologue overlaps its tail).
+// KERNELS  lamport_kernel (every device; the only one on Hopper): grid-stride passes over the rows, a row's h handed
+//          between blocks through the receive area. rows_kernel (Blackwell, owner._rows): one CTA per row, one
+//          thread per 8 columns, no hand-off between CTAs of a grid. Same protocol, same arithmetic, same bits.
+//
+// PDL: launched with programmatic stream serialization; nothing is read or written before griddepcontrol.wait.
+// lamport_kernel triggers its dependents once its data movement is done, rows_kernel once its pushes are issued
+// (their prologue overlaps its tail; their own griddepcontrol.wait still waits for its completion).
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -559,47 +564,232 @@ __global__ void __launch_bounds__(512) lamport_kernel(const __grid_constant__ Ar
   }
 }
 
+// ------------------------------------------------------------------------------------------ the row kernel
+//
+// The same protocol (generations, sentinel, extents, slot layout) and the same arithmetic (Kern::reduce8 for the
+// root and the residual join; norm_row's program for the norm), decomposed by ROW: a CTA owns whole rows (rows
+// strided over the grid) and one thread owns 8 columns of a row (blockDim = N / 8), so every row is finished by
+// one CTA with no hand-off between CTAs of a grid. Per CTA: push its rows (one-shot: to every peer; two-shot: to
+// each row's owner), then per row: owned -> reduce (+ join), two-shot pushes the finished row to every peer's
+// root/h area; not owned (two-shot) -> poll the owner's finished row; then (EPI_ADD_RMS) the row's norm by the
+// whole CTA. A CTA waits only on the SAME-index CTA of each peer, which pushes before it waits, never on another
+// CTA of its own grid, so the grid may span every SM. Blackwell only (owner._rows); Hopper runs lamport_kernel.
+//
+// The norm's sum of squares is norm_row's chain, unchanged: lane l (= thread % 32) of 32 accumulates
+// add.rn(acc, mul.rn(v, v)) over k (= thread / 32) ascending, j ascending, from +0, then the butterfly. Each
+// thread forms the products of its 8 columns (k*256 + 8l + j), they go through shared memory, and warp 0 runs the
+// 32 chains; then the same rstd, (1 + w) and output product.
+//
+// Latency (a decode site is one row per CTA): the pushes go out before the sentinel re-fill, and dependents are
+// released once the pushes are issued (their prologue overlaps the receive and the norm; their griddepcontrol.wait
+// still waits for this grid's completion). The generation advance is lamport_kernel's (every CTA counted, the last
+// advances), except that a one-CTA grid -- every decode site at M = 1 -- advances it after its barrier with no
+// count. PDL: nothing touches memory before griddepcontrol.wait.
+template <int W, int C, typename Tin, typename Tout, int EPI>
+__global__ void __launch_bounds__(1024) rows_kernel(const __grid_constant__ Args a) {
+  using K = Kern<W, C, Tin, Tout, EPI>;
+  extern __shared__ float sq_smem[];  // EPI_ADD_RMS: [N] squares, then [N]: rstd
+  pdl_wait();
+  const int t = threadIdx.x;
+  const int64_t c = int64_t(t) * 8;
+  float g[8];
+  if constexpr (EPI == EPI_ADD_RMS) {  // gamma (consumed after the receive: its latency hides behind it)
+    if (a.w_fp32) {
+      const uint4 gu[2] = {reinterpret_cast<const uint4*>(static_cast<const float*>(a.w) + c)[0],
+                           reinterpret_cast<const uint4*>(static_cast<const float*>(a.w) + c)[1]};
+      widen8<float>(g, gu);
+    } else {
+      const uint4 gu[1] = {*reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(a.w) + c)};
+      widen8<__nv_bfloat16>(g, gu);
+    }
+    if (a.norm_mode == 2) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) g[j] = __fadd_rn(1.f, g[j]);
+    }
+  }
+  // 1. The generation: every thread reads it before the generation advance at the end.
+  const unsigned long long call = __ldcg(a.ctl);
+  const int gen = int(call % kGens), prev = int((call + kGens - 1) % kGens);
+  const int64_t slot = slot_bytes<Tin, C>(a.M, a.N, W, a.mode);
+  char* rx = a.recv1[a.rank] + gen * a.gen1;
+  char* r2 = a.recv2[a.rank] + gen * a.gen2;
+  const int64_t tid = int64_t(blockIdx.x) * blockDim.x + t, nth = int64_t(gridDim.x) * blockDim.x;
+
+  // 2. Push this CTA's rows: one-shot to every peer, two-shot to each row's owner.
+  for (int64_t row = blockIdx.x; row < a.M; row += gridDim.x) {
+    const int owner = int(row % W);
+    if (a.mode == 2 && owner == a.rank) continue;
+    const int64_t li = a.mode == 2 ? row / W : row;
+    uint4 u[C][K::UIN];
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+      const Tin* src = reinterpret_cast<const Tin*>(a.in[0]) + j * a.plane_stride + row * a.N + c;
+#pragma unroll
+      for (int q = 0; q < K::UIN; ++q) u[j][q] = desentinel<Tin>(reinterpret_cast<const uint4*>(src)[q]);
+    }
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+      const int64_t off = gen * a.gen1 + a.rank * slot + ((li * C + j) * a.N + c) * int64_t(sizeof(Tin));
+      if (a.mode == 2) {
+#pragma unroll
+        for (int q = 0; q < K::UIN; ++q) st_volatile16(a.recv1[owner] + off + 16 * q, u[j][q]);
+      } else {
+#pragma unroll
+        for (int p = 0; p < W; ++p) {
+          if (p == a.rank) continue;
+#pragma unroll
+          for (int q = 0; q < K::UIN; ++q) st_volatile16(a.recv1[p] + off + 16 * q, u[j][q]);
+        }
+      }
+    }
+  }
+
+  // 3. Re-fill the generation call k-1 consumed (this rank's own areas) with the sentinel; record this call's
+  //    extents for call k+1's re-fill.
+  {
+    const uint4 ones = make_uint4(~0u, ~0u, ~0u, ~0u);
+    uint4* p1 = reinterpret_cast<uint4*>(a.recv1[a.rank] + prev * a.gen1);
+    const int64_t n1 = int64_t(__ldcg(a.ctl + 2 + prev)) / 16;
+    for (int64_t i = tid; i < n1; i += nth) p1[i] = ones;
+    uint4* p2 = reinterpret_cast<uint4*>(a.recv2[a.rank] + prev * a.gen2);
+    const int64_t n2 = int64_t(__ldcg(a.ctl + 5 + prev)) / 16;
+    for (int64_t i = tid; i < n2; i += nth) p2[i] = ones;
+    if (tid == 0) {
+      a.ctl[2 + gen] = (unsigned long long)(W * slot);
+      a.ctl[5 + gen] = a.mode == 2 ? (unsigned long long)(a.M * a.N * int64_t(sizeof(Tout))) : 0ull;
+    }
+  }
+  pdl_trigger();
+
+  // 4. Every row of the CTA: reduce (owned) or receive (two-shot, not owned); then the norm.
+  for (int64_t row = blockIdx.x; row < a.M; row += gridDim.x) {
+    const bool owned = a.mode != 2 || int(row % W) == a.rank;
+    uint4 res[K::UOUT];
+    if (owned) {
+      K::reduce8(a, rx, slot, a.mode == 2 ? row / W : row, row, c, res);
+      if (a.mode == 2) {
+#pragma unroll
+        for (int p = 0; p < W; ++p) {
+          if (p == a.rank) continue;
+          char* dst = a.recv2[p] + gen * a.gen2 + (row * a.N + c) * int64_t(sizeof(Tout));
+#pragma unroll
+          for (int q = 0; q < K::UOUT; ++q) st_volatile16(dst + 16 * q, res[q]);
+        }
+      }
+    } else {
+      const char* src = r2 + (row * a.N + c) * int64_t(sizeof(Tout));
+#pragma unroll
+      for (int q = 0; q < K::UOUT; ++q) res[q] = poll16(src + 16 * q, sizeof(Tout) == 2);
+    }
+    Tout* orow = reinterpret_cast<Tout*>(a.out) + row * a.N + c;
+#pragma unroll
+    for (int q = 0; q < K::UOUT; ++q) reinterpret_cast<uint4*>(orow)[q] = res[q];
+    if constexpr (EPI == EPI_ADD_RMS) {
+      float v[8];
+      {
+        const uint4 hu[1] = {res[0]};
+        widen8<__nv_bfloat16>(v, hu);
+      }
+      {
+        float sq[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sq[j] = __fmul_rn(v[j], v[j]);
+        float4* s4 = reinterpret_cast<float4*>(sq_smem + 8 * t);
+        s4[0] = make_float4(sq[0], sq[1], sq[2], sq[3]);
+        s4[1] = make_float4(sq[4], sq[5], sq[6], sq[7]);
+      }
+      __syncthreads();
+      if (t < kLanes) {
+        const int Kc = int(a.N / (8 * kLanes));
+        float acc = 0.f;
+        for (int k = 0; k < Kc; ++k) {
+          const float4* p = reinterpret_cast<const float4*>(sq_smem + 8 * (k * kLanes + t));
+          const float4 x0 = p[0], x1 = p[1];
+          const float sq[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc = __fadd_rn(acc, sq[j]);
+        }
+#pragma unroll
+        for (int s = kLanes >> 1; s > 0; s >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, s));
+        if (t == 0) sq_smem[a.N] = __frsqrt_rn(__fadd_rn(__fdiv_rn(acc, float(a.N)), a.eps));
+      }
+      __syncthreads();
+      const float rs = sq_smem[a.N];
+      float o[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) o[j] = __fmul_rn(__fmul_rn(v[j], rs), g[j]);
+      uint4 ou[1];
+      pack8<__nv_bfloat16>(ou, o);
+      *reinterpret_cast<uint4*>(a.y + row * a.N + c) = ou[0];
+      if (row + gridDim.x < a.M) __syncthreads();  // the next row reuses the squares
+    }
+  }
+
+  // 5. Advance the generation once every CTA has read it: a one-CTA grid's readers are ordered by the barrier;
+  //    otherwise lamport_kernel's count, the last CTA advances.
+  __syncthreads();
+  if (t == 0) {
+    if (gridDim.x == 1) {
+      a.ctl[0] = call + 1ull;
+    } else {
+      __threadfence();
+      const unsigned long long done = atomicAdd(&a.ctl[1], 1ull);
+      if (done == gridDim.x - 1) {
+        a.ctl[1] = 0ull;
+        a.ctl[0] = call + 1ull;
+      }
+    }
+  }
+}
+
 // ------------------------------------------------------------------------------------------------- launch
 
+// `rows`: rows_kernel (`blocks` CTAs of N / 8 threads, one thread per 8 columns of a row); else lamport_kernel.
 template <int W, int C, typename Tin, typename Tout, int EPI>
-void launch(const Args& a, int blocks, int threads, bool pdl, cudaStream_t s) {
+void launch(const Args& a, int blocks, int threads, bool pdl, bool rows, cudaStream_t s) {
   cudaLaunchConfig_t cfg;
   std::memset(&cfg, 0, sizeof(cfg));
   cfg.gridDim = dim3(blocks);
-  cfg.blockDim = dim3(threads);
-  cfg.dynamicSmemBytes = EPI == EPI_ADD_RMS ? Kern<W, C, Tin, Tout, EPI>::kSmemBytes : 0;
   cfg.stream = s;
   cudaLaunchAttribute attr[1];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
   cfg.numAttrs = pdl ? 1 : 0;
+  if (rows) {
+    cfg.blockDim = dim3(unsigned(a.N / 8));
+    cfg.dynamicSmemBytes = EPI == EPI_ADD_RMS ? size_t(a.N + 4) * sizeof(float) : 0;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, rows_kernel<W, C, Tin, Tout, EPI>, a));
+    return;
+  }
+  cfg.blockDim = dim3(threads);
+  cfg.dynamicSmemBytes = EPI == EPI_ADD_RMS ? Kern<W, C, Tin, Tout, EPI>::kSmemBytes : 0;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, lamport_kernel<W, C, Tin, Tout, EPI>, a));
 }
 
 template <int W, int C, typename Tin>
-void by_out(const Args& a, bool out_bf16, int epi, int blocks, int threads, bool pdl, cudaStream_t s) {
+void by_out(const Args& a, bool out_bf16, int epi, int blocks, int threads, bool pdl, bool rows, cudaStream_t s) {
   if (epi == EPI_ADD_RMS) {
     TORCH_CHECK(out_bf16, "pik lamport: the add+RMSNorm epilogue needs a bf16 root");
-    launch<W, C, Tin, __nv_bfloat16, EPI_ADD_RMS>(a, blocks, threads, pdl, s);
+    launch<W, C, Tin, __nv_bfloat16, EPI_ADD_RMS>(a, blocks, threads, pdl, rows, s);
   } else if (out_bf16) {
-    launch<W, C, Tin, __nv_bfloat16, EPI_ROOT>(a, blocks, threads, pdl, s);
+    launch<W, C, Tin, __nv_bfloat16, EPI_ROOT>(a, blocks, threads, pdl, rows, s);
   } else {
-    launch<W, C, Tin, float, EPI_ROOT>(a, blocks, threads, pdl, s);
+    launch<W, C, Tin, float, EPI_ROOT>(a, blocks, threads, pdl, rows, s);
   }
 }
 
 template <int W>
 void by_planes(const Args& a, int C, bool in_bf16, bool out_bf16, int epi, int blocks, int threads, bool pdl,
-               cudaStream_t s) {
+               bool rows, cudaStream_t s) {
   if (!in_bf16) {
     TORCH_CHECK(C == 1, "pik lamport: fp32 operands are internal nodes, one plane per rank");
-    by_out<W, 1, float>(a, out_bf16, epi, blocks, threads, pdl, s);
+    by_out<W, 1, float>(a, out_bf16, epi, blocks, threads, pdl, rows, s);
     return;
   }
-  if (C == 1) return by_out<W, 1, __nv_bfloat16>(a, out_bf16, epi, blocks, threads, pdl, s);
+  if (C == 1) return by_out<W, 1, __nv_bfloat16>(a, out_bf16, epi, blocks, threads, pdl, rows, s);
   if constexpr (W <= 8) {
-    if (C == 2) return by_out<W, 2, __nv_bfloat16>(a, out_bf16, epi, blocks, threads, pdl, s);
+    if (C == 2) return by_out<W, 2, __nv_bfloat16>(a, out_bf16, epi, blocks, threads, pdl, rows, s);
   }
   TORCH_CHECK(false, "pik lamport: unsupported (world, planes) = (", W, ", ", C, ")");
 }
@@ -613,7 +803,7 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
                        c10::optional<torch::Tensor> weight, torch::Tensor out, c10::optional<torch::Tensor> y,
                        int64_t M, int64_t N, int64_t plane_stride, int64_t gen1, int64_t gen2, int64_t rank,
                        int64_t world, int64_t mode, int64_t planes, bool in_bf16, int64_t norm_mode, double eps,
-                       int64_t blocks, int64_t threads, bool pdl) {
+                       int64_t blocks, int64_t threads, bool pdl, bool rows) {
   const int W = int(world);
   TORCH_CHECK(W >= 2 && W <= kMaxWorld && (W & (W - 1)) == 0, "pik lamport: world must be a power of two in [2, 16]");
   TORCH_CHECK(mode >= 0 && mode <= 2, "pik lamport: mode must be 0..2");
@@ -622,6 +812,8 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
   TORCH_CHECK(N % 8 == 0 && plane_stride % 8 == 0, "pik lamport: N and the plane stride must be multiples of 8");
   TORCH_CHECK(blocks >= 1 && threads >= 32 && threads <= 512 && threads % 32 == 0, "bad launch geometry");
   TORCH_CHECK(int64_t(in_ptrs.size()) == (mode == 0 ? W : 1), "pik lamport: operand pointer count");
+  TORCH_CHECK(!rows || (mode != 0 && N % 256 == 0 && N / 8 <= 1024),
+              "pik lamport: the row kernel serves the protocol modes at N % 256 == 0, N <= 8192");
   const int epi = norm_mode > 0 ? EPI_ADD_RMS : EPI_ROOT;
   Args a;
   std::memset(&a, 0, sizeof(a));
@@ -678,10 +870,10 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
   const bool out_bf16 = out.scalar_type() == torch::kBFloat16;
   const int C = int(planes);
   switch (W) {
-    case 2: by_planes<2>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, s); break;
-    case 4: by_planes<4>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, s); break;
-    case 8: by_planes<8>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, s); break;
-    case 16: by_planes<16>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, s); break;
+    case 2: by_planes<2>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, rows, s); break;
+    case 4: by_planes<4>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, rows, s); break;
+    case 8: by_planes<8>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, rows, s); break;
+    case 16: by_planes<16>(a, C, in_bf16, out_bf16, epi, int(blocks), int(threads), pdl, rows, s); break;
     default: TORCH_CHECK(false, "pik lamport: world");
   }
 }
@@ -693,6 +885,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("in_ptrs"), py::arg("recv1"), py::arg("recv2"), py::arg("ctl"), py::arg("resid"), py::arg("weight"),
         py::arg("out"), py::arg("y"), py::arg("M"), py::arg("N"), py::arg("plane_stride"), py::arg("gen1"),
         py::arg("gen2"), py::arg("rank"), py::arg("world"), py::arg("mode"), py::arg("planes"), py::arg("in_bf16"),
-        py::arg("norm_mode"), py::arg("eps"), py::arg("blocks"), py::arg("threads"), py::arg("pdl"));
+        py::arg("norm_mode"), py::arg("eps"), py::arg("blocks"), py::arg("threads"), py::arg("pdl"),
+        py::arg("rows") = false);
   m.def("wire_slot_bytes", &pik_lamport::wire_slot_bytes);
 }
