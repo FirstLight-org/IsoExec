@@ -36,10 +36,27 @@ def _gather_tp_to_full(shard: torch.Tensor, dim: int, stride: int, tp_group) -> 
     return torch.cat(pieces, dim=dim)
 
 
+def _byte_view(t: torch.Tensor) -> torch.Tensor | None:
+    """A 1-byte float tensor (FP8 codes, E8M0 scales) as uint8, for collectives (NCCL has no E8M0); else None."""
+    return t.view(torch.uint8) if t.element_size() == 1 and t.is_floating_point() else None
+
+
+def trainer_only(module: torch.nn.Module, logical_name: str) -> bool:
+    """Whether the registered tensor ``logical_name`` of ``module`` is held by the trainer alone and therefore not
+    part of a weight stream: its holder module names the role in ``trainer_only_roles`` (e.g. the BF16 master of
+    an FP8 tensor whose engines run the streamed operand bytes and register no master)."""
+    owner_path, _, role = logical_name.rpartition(".")
+    owner = module.get_submodule(owner_path) if owner_path else module
+    return role in getattr(owner, "trainer_only_roles", ())
+
+
 def gather_full(local: torch.Tensor, spec: LocalSpec, group) -> torch.Tensor:
     """The FULL logical tensor from this rank's shard, identical on every rank of ``group``."""
     if not spec.sharded:
         return local
+    raw = _byte_view(local)
+    if raw is not None:
+        return gather_full(raw, spec, group).view(local.dtype)
     if group is None:
         raise ShardError(f"{spec.name}: gathering a tp={spec.tp} shard needs the Placement's group handle")
     import torch.distributed as dist
@@ -57,14 +74,17 @@ def gather_full(local: torch.Tensor, spec: LocalSpec, group) -> torch.Tensor:
 
 
 def gather_expert_stack(held: Sequence[torch.Tensor], group) -> torch.Tensor:
-    """All-gather each EP rank's contiguous held experts into one stack in global expert order."""
+    """All-gather each EP rank's contiguous held experts into one stack in global expert order (1-byte float codes
+    and scales as their bytes)."""
     import torch.distributed as dist
 
-    local = torch.stack(held)
-    out = torch.empty((dist.get_world_size(group) * local.shape[0], *local.shape[1:]),
-                      dtype=local.dtype, device=local.device)
-    dist.all_gather_into_tensor(out, local.contiguous(), group=group)
-    return out
+    dtype = held[0].dtype
+    raw = _byte_view(held[0]) is not None
+    local = torch.stack([t.view(torch.uint8) for t in held] if raw else list(held)).contiguous()
+    out = torch.empty((dist.get_world_size(group) * local.shape[0], *local.shape[1:]), dtype=local.dtype,
+                      device=local.device)
+    dist.all_gather_into_tensor(out, local, group=group)
+    return out.view(dtype) if raw else out
 
 
-__all__ = ["gather_expert_stack", "gather_full"]
+__all__ = ["gather_expert_stack", "gather_full", "trainer_only"]

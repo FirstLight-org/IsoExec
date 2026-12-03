@@ -26,7 +26,7 @@ SWEEP=(-m isoexec.models.deepseek_v4_1_flash.prebuilt_sweep --config "$CKPT/conf
        --engine 4:4 --max-num-batched-tokens 4096 --max-num-seqs 128      # engine TP:EP and its step bound
        --trainer 1:32 --trainer-max-tokens 1536)                         # trainer TP:EP and its rows per launch
 # the torch extensions the V4.1 engine and trainer load (python -m isoexec.ops.prebuilt list: every label)
-LABELS=deep_gemm_C,deepgemm_mega_ep_io,deepseek_v41_rows,detreduce_sm100,dsa_attn,dsa_bwd,dsa_dualrail,dsa_indexer
+LABELS=deep_gemm_C,deepgemm_mega_ep_io,deepseek_v41_rows,detreduce_sm100,digest_sm100,dsa_attn,dsa_bwd,dsa_dualrail,dsa_indexer
 LABELS=$LABELS,dsa_mqa,dsa_prims,dsa_topk,engram_sm100,fused_sm100,logprobs_sm100,logprobs_sm100_sampler,mhc_sm100
 LABELS=$LABELS,mm_sm100,mmgen_sm100,moe_sm100,norms_sm100,router_sm100
 ```
