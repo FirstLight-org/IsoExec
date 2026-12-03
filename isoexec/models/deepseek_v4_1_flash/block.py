@@ -487,25 +487,41 @@ class V41Layer(_StageMember, Component):
         return True
 
     def _prepare_lowbit_workspace(self) -> bool:
-        """``prepare_expert_workspace`` of the low-bit recipe: its experts run the FP8 x FP4 MegaMoE only (there is no
-        fixed-order exchange of the release's codes), so a group the peer admission does not admit is refused by
-        name instead of falling back. Collective, like the BF16 recipe's."""
-        from isoexec.ops.collectives.node_local import symmetric_admission
+        """``prepare_expert_workspace`` of the low-bit recipe, in the BF16 recipe's shape: the FP8 x FP4 MegaMoE over
+        symmetric memory when the whole EP group agrees it (device operands, no ``ISOEXEC_DS_EP_EXCHANGE=fixed_order``
+        on any rank) and the group-agreed peer admission admits it (one host, distinct GPUs); otherwise the fixed-order
+        NCCL exchange of the same program (``providers.prepare_lowbit_fixed_order``: its EP = 1 workspaces warmed here;
+        the same bits), recorded in the transport receipt by the named reason. Collective, like the BF16 recipe's."""
+        from isoexec.ops.collectives.node_local import NodeLocalityError, symmetric_admission
+        from isoexec.ops.collectives.symm_setup import SymmetricSetupSkew
         from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
 
-        from .providers import note_transport_choice, prepare_expert_workspace, record_transport
-        p = self.lowbit_experts()
-        verdict = symmetric_admission(self.ep.group)
+        from .providers import (EP_EXCHANGE_ENV, fallback_forced, note_transport_choice, prepare_expert_workspace,
+                                prepare_lowbit_fixed_order, record_transport)
+        p, group = self.lowbit_experts(), self.ep.group
+
+        def fixed_order(reason: str, detail: str | None) -> bool:
+            if record_transport("ep_exchange", group, f"fixed_order:{reason}") and detail is not None:
+                note_transport_choice("EP exchange", group, f"low-bit fixed-order NCCL exchange ({detail})")
+            prepare_lowbit_fixed_order(self)
+            return False
+
+        if not _group_agrees(group, p.l1[0].is_cuda and not fallback_forced(EP_EXCHANGE_ENV)):
+            return fixed_order(f"{EP_EXCHANGE_ENV}|host_masters", None)
+        verdict = symmetric_admission(group)
         if not verdict.symmetric:
-            raise PlacementError(f"layer {self.index}: the low-bit recipe's EP experts run MegaMoE over symmetric "
-                                 f"memory, which this EP group does not admit ({verdict.reason}: {verdict.detail})")
-        ws = prepare_expert_workspace(self.ep.group, p.l1[0].device, self.cfg, lowbit=True)
+            return fixed_order(verdict.reason, f"{verdict.reason}: {verdict.detail}")
+        try:
+            ws = prepare_expert_workspace(group, p.l1[0].device, self.cfg, lowbit=True)
+        except (NodeLocalityError, SymmetricSetupSkew) as exc:
+            # raised on every rank alike (the workspace's own peer refusal, or symm_setup's count agreement)
+            return fixed_order(type(exc).__name__, str(exc))
         mega_lowbit.check_expert_map(self.ep.expert_map, ws.world, ws.rank)
         if not ws.warmed:
             mega_lowbit.warm(ws, p, self.cfg.swiglu_limit)
         self.ep.mega = ws
-        if record_transport("ep_exchange", self.ep.group, "mega_lowbit"):
-            note_transport_choice("EP exchange", self.ep.group, f"low-bit MegaMoE symmetric memory ({verdict.reason})")
+        if record_transport("ep_exchange", group, "mega_lowbit"):
+            note_transport_choice("EP exchange", group, f"low-bit MegaMoE symmetric memory ({verdict.reason})")
         return True
 
     def lowbit_experts(self):

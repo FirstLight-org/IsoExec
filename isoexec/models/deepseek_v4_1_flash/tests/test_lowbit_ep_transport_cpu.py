@@ -1,0 +1,174 @@
+"""The low-bit recipe's EP transport choice (CPU), the BF16 recipe's shape: the FP8 x FP4 MegaMoE over symmetric memory
+when the EP group agrees it and the group-agreed peer admission admits it (one host, distinct GPUs), the fixed-order
+NCCL exchange of the same program otherwise (``moe/deepseek_v41_sm100/ep_lowbit``), recorded in the transport receipt
+by the named reason; and the MoE seam's home-row protocol on the fixed-order path (replicated / partitioned rows,
+static-capacity graph buckets, padding rows). The bits are GPU-gated (``_lowbit_fixed_order_child.py``)."""
+from __future__ import annotations
+
+import os
+import tempfile
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+
+from isoexec.models.deepseek_v4_1_flash import providers
+from isoexec.ops.moe.ep_fixed_order import ExpertMap
+
+E = 16
+
+
+def _row(group, rank, world=2, cuda=True):
+    """A low-bit engine row stand-in for ``V41Layer._prepare_lowbit_workspace``."""
+    cfg = NS(n_routed_experts=E, num_experts_per_tok=6, hidden_size=256, moe_intermediate_size=128, swiglu_limit=10.0)
+    p = NS(l1=[NS(is_cuda=cuda, device="cuda" if cuda else "cpu")])
+    return NS(index=3, cfg=cfg, lowbit=True, placement=NS(side="engine"), lowbit_experts=lambda: p,
+              ep=NS(size=world, rank=rank, group=group, expert_map=ExpertMap.contiguous(E, world), mega=None))
+
+
+def _prepare(row):
+    from isoexec.models.deepseek_v4_1_flash.block import V41Layer
+    row._prepare_lowbit_workspace = lambda: V41Layer._prepare_lowbit_workspace(row)
+    return V41Layer.prepare_expert_workspace(row)
+
+
+# --------------------------------------------------------------------- real two-process world (gloo, CPU)
+def _body(rank, world, out, init_method):
+    import torch.distributed as dist
+
+    from isoexec.models.deepseek_v4_1_flash import providers as pv
+    from isoexec.ops.collectives import node_local as nl
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
+    scenarios = {
+        "multi_host": (lambda r: (f"node-{r}/b", f"GPU-{r}", 0, False), None),
+        "shared_device": (lambda r: ("node-a/b", "GPU-7", 7, False), None),
+        "overlapping_ordinals": (lambda r: ("node-a/b", f"GPU-{r}", 0, False), None),
+        "distinct": (lambda r: ("node-a/b", f"GPU-{r}", r, False), None),
+        "switch_on_rank_1": (lambda r: ("node-a/b", f"GPU-{r}", r, False), 1),
+    }
+    res = {}
+    for name, (row_of, switch_rank) in scenarios.items():
+        nl._ADMISSION.clear()
+        nl.peer_row = lambda device=None, row_of=row_of: row_of(rank)
+        if switch_rank == rank:
+            os.environ[pv.EP_EXCHANGE_ENV] = "fixed_order"
+        else:
+            os.environ.pop(pv.EP_EXCHANGE_ENV, None)
+        mega, fixed = [], []
+        pv.prepare_expert_workspace = lambda *a, **k: mega.append(a) or NS(world=world, rank=rank, warmed=True)
+        pv.prepare_lowbit_fixed_order = lambda block: fixed.append(block.index)
+        mega_lowbit.warm = lambda *a, **k: None
+        pv.TRANSPORT_RECEIPTS["ep_exchange"].clear()
+        row = _row(dist.group.WORLD, rank, world)
+        took_mega = _prepare(row)
+        res[name] = (took_mega, row.ep.mega is not None, len(mega), len(fixed),
+                     list(pv.TRANSPORT_RECEIPTS["ep_exchange"].values()))
+    os.environ.pop(pv.EP_EXCHANGE_ENV, None)
+    dist.destroy_process_group()
+    out[rank] = res
+
+
+def test_two_ranks_choose_the_transport_by_the_agreed_admission():
+    from isoexec.ops.collectives.tests._gloo_harness import run_world
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+        res = run_world(_body, world=2, rendezvous=os.path.join(d, "rdv"))
+    assert res[0] == res[1]                                      # every rank: the same transport and receipt
+    for reason in ("multi_host", "shared_device", "overlapping_ordinals"):
+        assert res[0][reason] == (False, False, 0, 1, [f"fixed_order:{reason}"]), reason
+    assert res[0]["distinct"] == (True, True, 1, 0, ["mega_lowbit"])
+    # the switch on one rank keeps the whole group on the fixed-order exchange, before any admission or workspace
+    assert res[0]["switch_on_rank_1"] == (False, False, 0, 1, [f"fixed_order:{providers.EP_EXCHANGE_ENV}|host_masters"])
+
+
+def test_workspace_refusal_keeps_the_fixed_order_exchange(monkeypatch):
+    from isoexec.models.deepseek_v4_1_flash import block as block_mod
+    from isoexec.ops.collectives import node_local
+    monkeypatch.delenv(providers.EP_EXCHANGE_ENV, raising=False)
+    monkeypatch.setattr(block_mod, "_group_agrees", lambda group, flag: flag)
+    monkeypatch.setattr(node_local, "symmetric_admission",
+                        lambda group: node_local.PeerAdmission(True, "one_host_distinct_gpus", "stand-in"))
+
+    def refuse(*a, **k):
+        raise node_local.NodeLocalityError("stand-in: ranks on two hosts")
+    fixed = []
+    monkeypatch.setattr(providers, "prepare_expert_workspace", refuse)
+    monkeypatch.setattr(providers, "prepare_lowbit_fixed_order", lambda block: fixed.append(block.index))
+    group = object()
+    row = _row(group, 0)
+    assert _prepare(row) is False and row.ep.mega is None and fixed == [3]
+    assert providers.TRANSPORT_RECEIPTS["ep_exchange"][repr(group)] == "fixed_order:NodeLocalityError"
+    monkeypatch.undo()                                       # host-resident operands: nothing to compile
+    assert providers.prepare_lowbit_fixed_order(_row(object(), 0, cuda=False)) is None
+
+
+# ------------------------------------------------------------------------------------------- the MoE seam
+def _block(ep=2, rank=1, partitioned=False, mega=None, static=False, static_rows=None, side="engine"):
+    cfg = NS(num_experts_per_tok=6, routed_scaling_factor=1.5, swiglu_limit=10.0, n_routed_experts=E,
+             hidden_size=8, moe_intermediate_size=4)
+    comm = NS(static_routes=static, rank=rank, size=ep)
+    return NS(cfg=cfg, placement=NS(side=side), lowbit_experts=lambda: "packed", expert_path=None,
+              ep=NS(size=ep, rank=rank, group=None, partitioned=partitioned, expert_map=ExpertMap.contiguous(E, ep),
+                    mega=mega, static_home_rows=static_rows, comm=lambda: comm))
+
+
+@pytest.fixture
+def seam(monkeypatch):
+    from isoexec.ops.collectives import parallel_autograd
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    calls = []
+
+    class FO:
+        routed = shared = NS(warmed=True)
+
+        def experts(self, x, ids, weights, packed, *, limit):
+            calls.append(("fixed_order", x.shape[0], None if ids is None else ids[:, :6].clone()))
+            return x + 1
+
+    def route(block, x):
+        n = x.shape[0]
+        ids = torch.arange(7, dtype=torch.int32).repeat(n, 1)
+        return ids, torch.ones(n, 7)
+
+    monkeypatch.setattr(providers, "lowbit_fixed_order", lambda block: FO())
+    monkeypatch.setattr(providers, "_lowbit_route", route)
+    monkeypatch.setattr(providers, "_lowbit_skip", lambda block, tokens: None)
+    monkeypatch.setattr(parallel_autograd, "gather_home_rows",
+                        lambda y, spans, group: calls.append(("gather", y.shape[0], tuple(spans))) or y)
+    monkeypatch.setattr(ml, "experts", lambda ws, x, *a, **k: calls.append(("mega", x.shape[0], k.get("width"))) or x)
+    return calls
+
+
+def test_seam_takes_megamoe_with_a_workspace_else_the_fixed_order_exchange(seam):
+    rows = torch.zeros(7, 8)
+    with torch.no_grad():
+        b = _block(mega=None)
+        providers._lowbit_ep_moe(b, rows)                     # no workspace: fixed order on the home slice [3, 7)
+        assert b.expert_path == "fixed_order_lowbit"
+        b = _block(mega="ws")
+        providers._lowbit_ep_moe(b, rows)
+        assert b.expert_path == "mega_lowbit"
+        trainer = _block(mega=None, partitioned=True, side="trainer")
+        providers._lowbit_ep_moe(trainer, rows[:5])           # the trainer's forward: fixed order, its own rows
+    assert seam[0][:2] == ("fixed_order", 4) and seam[1][0] == "gather" and seam[1][2] == ((0, 3), (3, 7))
+    assert seam[2] == ("mega", 4, 4)
+    assert seam[3][:2] == ("fixed_order", 5) and len(seam) == 4
+    with pytest.raises(NotImplementedError, match="forward only"):
+        providers._lowbit_ep_moe(_block(), torch.zeros(3, 8, requires_grad=True))
+
+
+def test_seam_static_bucket_routes_its_padded_rows_nowhere(seam):
+    with torch.no_grad():
+        y = providers._lowbit_ep_moe(_block(rank=0, static=True, static_rows=5), torch.zeros(7, 8))
+        assert y.shape == (3, 8)                             # gather_home_rows stand-in returns the home rows
+        # replicated rows: capacity min(5, ceil(7 / 2)) = 4, the home slice holds 3 real rows
+        kind, n, ids = seam[0]
+        assert (kind, n) == ("fixed_order", 4) and bool((ids[:3] >= 0).all()) and bool((ids[3] == -1).all())
+        seam.clear()
+        providers._lowbit_ep_moe(_block(static=True, static_rows=5, partitioned=True), torch.zeros(2, 8))
+        kind, n, ids = seam[0]
+        assert (kind, n) == ("fixed_order", 5) and bool((ids[2:] == -1).all()) and bool((ids[:2] >= 0).all())
+        with pytest.raises(ValueError, match="capacity"):
+            providers._lowbit_ep_moe(_block(static=True, static_rows=1, partitioned=True), torch.zeros(2, 8))
+        seam.clear()
+        assert providers._lowbit_ep_moe(_block(), torch.zeros(0, 8)).shape == (0, 8) and seam == []

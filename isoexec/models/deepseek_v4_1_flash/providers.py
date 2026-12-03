@@ -31,7 +31,8 @@ The low-bit recipe (``LOWBIT_RECIPE``, forward only, on the release's FP8 / FP4 
 MXFP8 projection (``mm/deepseek_fp8_sm100/linear.Fp8Linear``: the release's codes, native's activation rules, the
 Policy 7.4 schedule; ``wo_b`` reads wo_a's MXFP8 output as produced); ``moe`` is the low-bit MegaMoE
 (``moe/deepseek_v41_sm100/mega_lowbit``: FP8 x FP4 routed experts, the FP8 shared expert, native's router weight rule)
-on both sides, under EP once the row's workspace is prepared.
+on both sides: under EP over symmetric memory once the row's workspace is prepared (one host), otherwise over the
+fixed-order NCCL exchange of the same program (``moe/deepseek_v41_sm100/ep_lowbit``: any hosts; same bits).
 
 Another recipe plugs in by adding its entry; components read nothing recipe-specific beyond this table.
 """
@@ -418,14 +419,15 @@ def _lowbit_local_moe(block, rows):
 def _lowbit_ep_moe(block, rows):
     """EP > 1: the low-bit MegaMoE over NVLink once the row's workspace is prepared (``prepare_expert_workspace``,
     collective, after the load): partitioned rows feed themselves; replicated rows feed this rank's canonical home
-    slice and get every slice back through the fused gather (``_engine_ep_moe``'s protocol). There is no fixed-order
-    exchange of the low-bit experts: an unprepared row refuses. Forward only."""
+    slice and get every slice back through the fused gather (``_engine_ep_moe``'s protocol). A row without a workspace
+    (an EP group the peer admission refuses: several hosts, a shared GPU; ``ISOEXEC_DS_EP_EXCHANGE=fixed_order``; the
+    trainer's forward) runs the fixed-order exchange of the same program (``_lowbit_fixed_order_moe``; same bits).
+    Forward only."""
     from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
     ep = block.ep
     _lowbit_forward_only(rows)
     if ep.mega is None:
-        raise RuntimeError("the low-bit recipe's EP experts run MegaMoE only, and this row's workspace is not prepared "
-                           "(prepare_expert_workspace: engine rows after the load, on one host)")
+        return _lowbit_fixed_order_moe(block, rows)
     block.expert_path = "mega_lowbit"
     cfg, p, k = block.cfg, block.lowbit_experts(), block.cfg.num_experts_per_tok
     with torch.no_grad():
@@ -445,7 +447,74 @@ def _lowbit_ep_moe(block, rows):
                           out_rows=rows.shape[0])
 
 
-_lowbit_ep_moe.graph_capturable = True       # MegaMoE agrees its width on the device (as ``_engine_ep_moe``)
+def lowbit_fixed_order(block):
+    """The row's fixed-order low-bit transport (``moe/deepseek_v41_sm100/ep_lowbit.FixedOrder``): the block's EP
+    exchange (``ep_comm``) and expert map, and this rank's EP = 1 MegaMoE workspaces (pooled per device and geometry,
+    shared by every row)."""
+    from isoexec.ops.moe.deepseek_v41_sm100.ep_lowbit import FixedOrder
+    cfg, ep = block.cfg, block.ep
+    return FixedOrder.prepare(ep.comm(), ep.expert_map, cfg.num_experts_per_tok, block.lowbit_experts().l1[0].device,
+                              cfg.hidden_size, cfg.moe_intermediate_size)
+
+
+def prepare_lowbit_fixed_order(block):
+    """An engine row on the fixed-order path: its EP = 1 workspaces created and every tile geometry compiled now
+    (outside capture; local, not a collective), so captured steps find them. Host-resident operands: nothing."""
+    p = block.lowbit_experts()
+    if not p.l1[0].is_cuda:
+        return None
+    fo = lowbit_fixed_order(block)
+    fo.warm(p, block.cfg.swiglu_limit)
+    return fo
+
+
+def _lowbit_fixed_order_moe(block, rows):
+    """EP > 1 without a MegaMoE workspace: the low-bit MegaMoE's function over the fixed-order NCCL exchange
+    (``ep_lowbit``: each route's row to its expert's owner, the kernel at EP = 1 there, the expert outputs back home,
+    the shared expert and MegaMoE's canonical combine at home), on any hosts. Partitioned rows feed themselves;
+    replicated rows feed this rank's canonical home slice and the outputs are all-gathered (NCCL) in rank order. Padding
+    rows get no routed expert exactly where the MegaMoE path drops them (vLLM's flags on replicated rows). Captured steps
+    run the static-capacity routes over the bucket's padded home rows (``_ep_moe``'s protocol; the padded rows are
+    routed nowhere); host-counted routes refuse a capture. Same bits as ``_lowbit_ep_moe`` with a workspace."""
+    from isoexec.ops.collectives.parallel_autograd import gather_home_rows
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    ep, cfg, k = block.ep, block.cfg, block.cfg.num_experts_per_tok
+    static = bool(getattr(ep.comm(), "static_routes", False))
+    if not static and rows.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("a captured EP step must run the static-capacity routes (host-counted routes sync)")
+    block.expert_path = "fixed_order_lowbit"
+    if not ep.partitioned and rows.shape[0] == 0:
+        return rows.new_empty((0, rows.shape[-1]))          # every EP rank holds the same (empty) rows
+    p = block.lowbit_experts()
+    with torch.no_grad():
+        fo = lowbit_fixed_order(block)
+        if not (fo.routed.warmed and fo.shared.warmed) and not torch.cuda.is_current_stream_capturing():
+            fo.warm(p, cfg.swiglu_limit)                    # every tile geometry, so any later capture size is ready
+        spans = home_rows(rows.shape[0], ep.size)
+        lo, hi = (0, rows.shape[0]) if ep.partitioned else spans[ep.rank]
+        x, count = rows[lo:hi].contiguous(), hi - lo
+        skip = None if ep.partitioned else _lowbit_skip(block, rows.shape[0])
+        skip = None if skip is None else skip[lo:hi]
+        if static:
+            capacity = ep.static_home_rows
+            if capacity is None:
+                raise RuntimeError("static EP routes need prepare_static_ep(max_home_rows=...)")
+            if not ep.partitioned:
+                capacity = min(capacity, -(-rows.shape[0] // ep.size))
+            if count > capacity:
+                raise ValueError("low-bit EP home rows exceed prepared graph capacity")
+            x = torch.cat((x, x.new_zeros((capacity - count, x.shape[1]))), 0)
+            flags = torch.ones(capacity, dtype=torch.bool, device=x.device)      # the bucket's padded rows
+            flags[:count] = False if skip is None else skip
+            skip = flags
+        ids, weights = _lowbit_route(block, x) if x.shape[0] else (None, None)
+        ml.skip_rows(ids, weights, skip, k)
+        y = fo.experts(x, ids, weights, p, limit=cfg.swiglu_limit)[:count]
+        return y if ep.partitioned else gather_home_rows(y, spans, ep.group)
+
+
+# MegaMoE agrees its width on the device (as ``_engine_ep_moe``); the fixed-order path runs the static-capacity routes
+_lowbit_ep_moe.graph_capturable = True
 
 
 def _lowbit_moe(side: str, ep: int) -> Callable:
@@ -707,5 +776,5 @@ def engram_hash_constants(cfg):
 
 
 __all__ = ["ActorTPReducer", "TreeScopeNotHeld", "BF16Linear", "PROVIDERS", "Providers", "SHARED_INPUT", "adjacent_rows",
-           "engram_hash_constants", "ep_comm", "home_rows", "install_projection_gemm", "pack_rows",
-           "prepare_expert_workspace", "tp_reducer", "vocab_shard_is_bit_neutral"]
+           "engram_hash_constants", "ep_comm", "home_rows", "install_projection_gemm", "lowbit_fixed_order", "pack_rows",
+           "prepare_expert_workspace", "prepare_lowbit_fixed_order", "tp_reducer", "vocab_shard_is_bit_neutral"]
