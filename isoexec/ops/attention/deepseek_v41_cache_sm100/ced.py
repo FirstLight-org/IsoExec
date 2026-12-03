@@ -26,6 +26,12 @@ program bit for bit.
 Every op here is row-local: a query row's bits are a function of its own inputs, its position, its floor and its
 sequence's keys, never of which other rows are in the call (row subsets == the same rows of the full computation;
 tests/test_ced_gpu.py). The index path runs without gradient (the selector is frozen in the actor recipe).
+
+The low-bit recipe (``ops.LOWBIT_RECIPE``, forward only): engine pools ``PagedPools(lowbit=True)`` select it for
+``entry_projection_paged`` / ``query_paged_gen`` (and ``paged.attention_paged_gen`` after b); the trainer's
+``entry_projection(lowbit=True)`` / ``decoder_attention_gen(lowbit=True)`` / ``attention_rows_gen(lowbit=True)`` are its
+contiguous form: native's RoPE table, the NVFP4 compressed entries, the low-bit leaf on the un-roped queries and
+``ops.output_projection_lowbit``, bit for bit the engine (tests/test_ced_lowbit_gpu.py).
 """
 from __future__ import annotations
 
@@ -60,7 +66,7 @@ def _decoder_layer(cfg, index):
 
 
 # ---------------------------------------------------------------------------------------------- model-facing
-def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None):
+def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None, lowbit=False):
     """``decoder.entry``'s token-wise projection of the boundary ``layer`` on EVERY token (model/REQUESTS.md R1(a)).
 
     ``holder``: ``wkv``, ``kv_norm``, ``compressor.{wkv, norm}`` (ratio 1), ``indexer.{wk, k_norm}``
@@ -71,28 +77,35 @@ def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None):
     returns None. Trainer: returns ``(main_kv [T, 512], index_k, window_kv [T, 512])``: the compressed entries and
     the window keys as the leaf reads them from their records (dequant(Q_cmp), dequant(Q_win); straight-through
     differentiable) and ``index_k = (codes [Tp, 128] uint8, exponent words [Tp] int32)`` (``Tp`` = T rounded up to
-    128; no gradient), row ``t`` = packed token ``t``. The arithmetic of ``ops.attention_full_gen`` at the boundary."""
+    128; no gradient), row ``t`` = packed token ``t``. The arithmetic of ``ops.attention_full_gen`` at the boundary.
+    ``lowbit``: the low-bit recipe (the engine's pools must be ``lowbit``; trainer: native's RoPE table, the compressed
+    entries dequant(the NVFP4 record), forward only)."""
     check_boundary(cfg, layer)
     if step is not None:
+        if bool(getattr(step.pools, "lowbit", False)) != bool(lowbit):
+            raise ValueError("entry_projection: the engine's pools are not of the requested recipe")
         entry_projection_paged(holder, h, cfg, layer, step.pools, step.batch, linear_fn=linear_fn)
         return None
     if h.ndim != 2 or h.dtype != torch.bfloat16 or not h.is_cuda or positions.numel() != h.shape[0]:
         raise ValueError("entry projection expects CUDA BF16 [tokens, hidden] and one position per token")
+    if lowbit:
+        ops.refuse_lowbit_grad(holder, h)
     T, hid = h.shape
     D, eps = cfg.head_dim, cfg.rms_norm_eps
-    table = ops.rope_table(cfg, 1, max(T, 1), h.device)            # every position of a packed sequence is < T
+    table = ops.rope_table(cfg, 1, max(T, 1), h.device, native=lowbit)   # every position of a packed sequence is < T
     pos = positions.to(device=h.device, dtype=torch.int32).contiguous()
     kvr = linear_fn(holder.wkv, h.view(1, T, hid)).reshape(T, D).contiguous()
     window = ops._row(kvr, holder.kv_norm.weight, spec.ROW_WINDOW_KV, 512, eps=eps, table=table, pos=ops.Pos(pos=pos))
     latent, _ = ops.compressor_full(holder.compressor, h, 1, T, 1, eps)
     with torch.no_grad():
         codes, sf = ops.index_keys(holder.indexer, latent.detach(), cfg, 1, table, ops.Pos(pos=pos), 1, T)
-    comp = ops._row(latent, None, spec.ROW_COMPRESSED_KV, 512, table=table, pos=ops.Pos(pos=pos))
+    comp = ops._row(latent, None, spec.ROW_COMPRESSED_KV_NVFP4 if lowbit else spec.ROW_COMPRESSED_KV, 512, table=table,
+                    pos=ops.Pos(pos=pos))
     return comp, (codes[0], sf[0]), window
 
 
 def decoder_attention_gen(holder, h, cfg, layer, rows, decoder_kv, shared, *, linear_fn, dequant_fn, tp=1, step=None,
-                          recipe=None):
+                          recipe=None, lowbit=False):
     """Decoder layer ``layer >= b`` on the decoder rows (model/REQUESTS.md R1(b), R2, R3), in the TP generator
     protocol (returns this rank's ``wo_b`` root ``[R, hidden]``; nothing is yielded).
 
@@ -105,7 +118,8 @@ def decoder_attention_gen(holder, h, cfg, layer, rows, decoder_kv, shared, *, li
     window; the layers after it: their window truncated at ``window_floor``.
     Engine (``step``): ``query_paged_gen`` / ``paged.attention_paged_gen`` on the decoder-row batch of the step
     (``PagedBatch.rows_subset(rows.index, window_floor=rows.window_floor)``). Trainer: ``attention_rows_gen`` over
-    ``DecoderGlobal.packed``. ``recipe``: the sparse-attention recipe, default the engine's (dual rail, 3)."""
+    ``DecoderGlobal.packed``. ``recipe``: the sparse-attention recipe, default the engine's (dual rail, 3).
+    ``lowbit``: the low-bit recipe (engine: the pools' recipe must match; trainer: ``attention_rows_gen(lowbit=True)``)."""
     from . import paged
     b = _decoder_layer(cfg, layer)
     recipe = paged.RECIPE if recipe is None else recipe
@@ -116,6 +130,8 @@ def decoder_attention_gen(holder, h, cfg, layer, rows, decoder_kv, shared, *, li
     if step is not None:
         if recipe != paged.RECIPE:
             raise ValueError(f"the paged engine runs sparse-attention recipe {paged.RECIPE}")
+        if bool(getattr(step.pools, "lowbit", False)) != bool(lowbit):
+            raise ValueError("decoder_attention_gen: the engine's pools are not of the requested recipe")
         batch = _engine_rows(step, rows, shared, layer)
         if layer == b:
             return (yield from query_paged_gen(holder, h, cfg, layer, step.pools, batch, linear_fn=linear_fn,
@@ -130,7 +146,7 @@ def decoder_attention_gen(holder, h, cfg, layer, rows, decoder_kv, shared, *, li
     if qrows is None:
         qrows = shared["_ced_rows"] = QueryRows.from_decoder_rows(rows, cfg.sliding_window)
     return (yield from attention_rows_gen(holder, h, cfg, layer, shared, glob, qrows, linear_fn=linear_fn,
-                                          dequant_fn=dequant_fn, recipe=recipe, tp=tp))
+                                          dequant_fn=dequant_fn, recipe=recipe, tp=tp, lowbit=lowbit))
 
 
 def _engine_rows(step, rows, shared, layer):
@@ -303,12 +319,13 @@ def _put(dst, sel, v):
         dst.index_copy_(0, sel, v)
 
 
-def attention_rows(module, x, cfg, index, state, glob, rows, *, linear_fn, dequant_fn, recipe=None):
+def attention_rows(module, x, cfg, index, state, glob, rows, *, linear_fn, dequant_fn, recipe=None, lowbit=False):
     return ops.drive(attention_rows_gen(module, x, cfg, index, state, glob, rows, linear_fn=linear_fn,
-                                        dequant_fn=dequant_fn, recipe=recipe))
+                                        dequant_fn=dequant_fn, recipe=recipe, lowbit=lowbit))
 
 
-def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, dequant_fn, recipe=None, tp=1):
+def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, dequant_fn, recipe=None, tp=1,
+                       lowbit=False):
     """Decoder layer ``index >= b`` of the trainer on the query rows ``rows`` (``QueryRows``), ``x [R, hidden]`` BF16
     (the layer's attention input at those rows); returns ``[R, hidden]`` (this rank's ``wo_b`` root, FP32 subtree
     root when ``tp > 1``, as ``ops.attention_full_gen``).
@@ -323,7 +340,10 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
     a Reuse layer reads ``state["topk_rows"]``. ``state`` is shared by the decoder layers of one call (same rows).
 
     Index path detached (no gradient: the selector is frozen); gradients reach ``glob.window_kv`` / ``glob.comp_kv``
-    (and through them ``entry_projection``) straight through."""
+    (and through them ``entry_projection``) straight through.
+
+    ``lowbit``: the low-bit recipe (``glob`` from ``entry_projection(lowbit=True)``): native's RoPE table, the low-bit
+    leaf on the un-roped queries over the BF16 [window ; global] keys, ``ops.output_projection_lowbit``; forward only."""
     yield from ()          # host protocol (tp.py, TreeReducer.run, drive): no intermediate reduction
     b = _decoder_layer(cfg, index)
     ops.supported_config(cfg)
@@ -331,18 +351,24 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
         raise ValueError(f"the global KV of layer {glob.layer} is not the boundary {b}'s")
     if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda or x.shape[0] != len(rows):
         raise ValueError("decoder rows expect CUDA BF16 [rows, hidden], one row per QueryRows entry")
+    if lowbit:
+        ops.lowbit_supported(cfg, tp)
+        if recipe not in (None, 3):
+            raise ValueError(f"the low-bit recipe is the dual-rail leaf's (recipe 3), not recipe {recipe}")
+        ops.refuse_lowbit_grad(module, x)
     R, hid = x.shape
     H, D, W, eps = cfg.num_attention_heads // tp, cfg.head_dim, cfg.sliding_window, cfg.rms_norm_eps
     dev = x.device
     if R == 0:
         return torch.empty((0, hid), dtype=torch.bfloat16 if tp == 1 else torch.float32, device=dev)
-    table = ops.rope_table(cfg, 1, glob.max_len, dev)
+    table = ops.rope_table(cfg, 1, glob.max_len, dev, native=lowbit)
     pos = rows.pos
     x3 = x.view(1, R, hid)
     qa = linear_fn(module.wq_a, x3).reshape(R, -1)
     qr = ops._row(qa, module.q_norm.weight, spec.ROW_Q_NORM, cfg.q_lora_rank, eps=eps)
     q = linear_fn(module.wq_b, qr.view(1, R, -1)).reshape(R * H, D)
-    q = ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
+    if not lowbit:                          # the low-bit leaf rotates the query itself
+        q = ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
 
     if index in cfg.index_source_layer_ids:
         from isoexec.ops.attention.dsa_sm100 import topk as dsa_topk
@@ -390,7 +416,13 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
     kv2 = torch.cat((win, glob.comp_kv), 0)
     cbase = (win.shape[0] + glob.kv_base.index_select(0, rows.seq.long())).to(torch.int32).contiguous()
     lists = torch.empty((R, W + cfg.index_topk), dtype=torch.int32, device=dev)
-    extension().build_lists(topk, pos, R, max(R, 1), 0, 0, 0, W, ops.list_mode(recipe), lists, floor, wend, cbase)
+    extension().build_lists(topk, pos, R, max(R, 1), 0, 0, 0, W, ops.list_mode(3 if lowbit else recipe), lists, floor,
+                            wend, cbase)
+    if lowbit:
+        from isoexec.ops.attention.dsa_sm100.dualrail import dualrail_attn_lowbit
+        o, _ = dualrail_attn_lowbit(q.view(R, H, D), kv2, lists, D ** -0.5, rope=(table[0], table[1], pos),
+                                    sink=module.attn_sink)
+        return ops.output_projection_lowbit(module, o, cfg, R, linear_fn, dequant_fn, tp=tp).view(R, -1)
     o = ops.sink_attention(q.view(R, H, D), kv2, lists, module.attn_sink, D ** -0.5, recipe)
     return ops.output_projection(module, o, cfg, table, ops.Pos(pos=pos, div=H), 1, R, linear_fn, dequant_fn,
                                  tp=tp).view(R, -1)
@@ -438,7 +470,8 @@ def entry_projection_paged(module, x, cfg, index, pools, batch, *, linear_fn):
     D, eps, dev = cfg.head_dim, cfg.rms_norm_eps, x.device
     _layer_order(batch, index)
     _refuse_raw(linear_fn, module.wkv.weight)
-    table = ops.rope_table(cfg, 1, pools.max_len, dev)
+    lowbit = paged._lowbit(pools, cfg, index, 1, module, x)   # the writers select the compressed record by its width
+    table = ops.rope_table(cfg, 1, pools.max_len, dev, native=lowbit)
     cos, sin = table
     pos = batch.tok_pos
     x3 = x.view(1, N, hid)
@@ -500,15 +533,17 @@ def query_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequant_f
     dev = x.device
     _layer_order(batch, index)
     _refuse_raw(linear_fn, module.wq_a.weight, module.wq_b.weight)
+    lowbit = paged._lowbit(pools, cfg, index, tp, module, x)
     if R == 0:          # a step without decoder rows (a prefill chunk below the segment start)
         return torch.empty((0, hid), dtype=torch.bfloat16 if tp == 1 else torch.float32, device=dev)
-    table = ops.rope_table(cfg, 1, pools.max_len, dev)
+    table = ops.rope_table(cfg, 1, pools.max_len, dev, native=lowbit)
     pos = batch.tok_pos
     x3 = x.view(1, R, hid)
     qa = linear_fn(module.wq_a, x3).reshape(R, -1)
     qr = ops._row(qa, module.q_norm.weight, spec.ROW_Q_NORM, cfg.q_lora_rank, eps=eps)
     q = linear_fn(module.wq_b, qr.view(1, R, -1)).reshape(R * H, D)
-    q = ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
+    if not lowbit:                          # the low-bit leaf rotates the query itself
+        q = ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
     key, cbt, ckey, ibt = _tables(cfg, index, batch)
 
     def make_ke():
@@ -557,6 +592,11 @@ def query_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequant_f
             return m, e
         # the floor-free key: shared with the layers after b only when the batch carries no window floor
         main, extra = paged._per_step(batch, ("lists", window_key, ckey, gen, None), make_lists)
+    if lowbit:
+        from isoexec.ops.attention.dsa_sm100.dualrail import dualrail_attn_lowbit
+        o, _ = dualrail_attn_lowbit(q.view(R, H, D), pools.window[index], main, D ** -0.5, rope=(table[0], table[1], pos),
+                                    sink=module.attn_sink, extra_kv=pools.comp[key], extra_lists=extra)
+        return ops.output_projection_lowbit(module, o, cfg, R, linear_fn, dequant_fn, tp=tp).view(R, -1)
     o, _ = dualrail_attn(q.view(R, H, D), pools.window[index], main, D ** -0.5, sink=module.attn_sink,
                          extra_kv=pools.comp[key], extra_lists=extra)
     return ops.output_projection(module, o, cfg, table, ops.Pos(pos=pos, div=H), 1, R, linear_fn, dequant_fn,
