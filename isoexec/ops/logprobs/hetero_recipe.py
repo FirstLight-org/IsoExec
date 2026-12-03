@@ -36,7 +36,9 @@ Reducer interior (fixed DAG, fp32, round-to-nearest, no fma; ``expf`` is libdevi
 
 The entropy partial and the sampled path's backward ride the same leaf pass; they are metrics / trainer
 gradients, not part of the twin statement. ``logprobs.head`` is the class's ``mm`` (its own recipe and digest)
-widened to fp32, and ``logprobs.lm_head_slice`` selects rows: neither has arithmetic of its own.
+widened to fp32, and ``logprobs.lm_head_slice`` selects rows: neither has arithmetic of its own. The TOKEN the
+engine selects (the head's candidates, or vLLM's sampler on the gathered row) is the draw recipe's,
+``hetero_recipe_draw.py``: its own statement and digest, so this recipe's is unchanged by it.
 """
 
 from __future__ import annotations

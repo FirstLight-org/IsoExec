@@ -239,6 +239,26 @@ def test_the_incomplete_switch_falls_back_loudly_and_is_recorded(live, capsys):
 # ----------------------------------------------------------------------------- the twin record
 
 
+def test_the_token_draw_is_its_own_recipe_in_the_record(live):
+    """The engine's token draw (argmax / Gumbel-max, lowest column) is a recipe of the class with its own digest,
+    next to the log-softmax's, which it leaves unchanged; both sides record it."""
+    from isoexec.core.registry import TWIN_PROOFS
+    from isoexec.ops.logprobs import hetero_recipe as lp_recipe
+    from isoexec.ops.logprobs import hetero_recipe_draw as draw_recipe
+
+    assert _op_class.recipe("logprobs.draw") is draw_recipe
+    assert _op_class.recipe("logprobs.log_softmax") is lp_recipe and _op_class.recipe("logprobs.shard_sample") is lp_recipe
+    batteries = TWIN_PROOFS[draw_recipe.TWIN_CLASS]
+    assert any("sm90_100" in b for b in batteries) and any("sm100_90" in b for b in batteries)
+    assert draw_recipe.constants()["head"] == lp_recipe.SHARD_SAMPLE_IMPL
+    assert draw_recipe.constants()["temperatures"] == [0.0, 1.0]
+    for arch, cls in (("sm90", "sm90_100"), ("sm100", "sm100_90")):
+        live(arch, op_class=cls)
+        assert _op_class.record()["recipes"]["logprobs.draw"] == {
+            "recipe": draw_recipe.RECIPE_ID, "impl": draw_recipe.IMPL_ID, "version": draw_recipe.VERSION,
+            "digest": draw_recipe.digest()}
+
+
 def test_the_two_sides_report_the_same_record(live):
     live("sm90", op_class="sm90_100")
     hopper, hopper_side = _op_class.record(), _op_class.side_record()

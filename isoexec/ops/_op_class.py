@@ -41,7 +41,10 @@ RECIPES: dict[str, str] = {
     "mlp.act": "isoexec.ops.mlp.hetero_recipe",
     "attention.gate": "isoexec.ops.attention.hetero_recipe_gate",
     "logprobs": "isoexec.ops.logprobs.hetero_recipe",
-    "rope.apply": "isoexec.ops.attention.hetero_recipe_rope",
+    # The engine's token draw from a head row (argmax / Gumbel-max, lowest column on ties): a statement, no op of
+    # its own; an engine under the class refuses a step it does not cover (runtimes/vllm/vllm_patches).
+    "logprobs.draw": "isoexec.ops.logprobs.hetero_recipe_draw",
+    "rope.apply":"isoexec.ops.attention.hetero_recipe_rope",
     "norms.qk": "isoexec.ops.attention.hetero_recipe_rope",
     # Order-free eager bindings shared by both arch families (statement + battery, no kernel of the class).
     "residual.add": "isoexec.ops.residual.hetero_recipe",

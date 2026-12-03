@@ -1,5 +1,6 @@
 """The engine's vocab-parallel sampling head on the class kernels (``ops.shard_sample``): its logprob is
-this recipe's ``full_logprobs(...)[row, token]``; the token draw is engine-side and is no twin statement."""
+this recipe's ``full_logprobs(...)[row, token]``; its token is the class's draw recipe
+(``ops/logprobs/hetero_recipe_draw.py``)."""
 
 from __future__ import annotations
 
