@@ -10,6 +10,8 @@ raised together at the end (``Failures``), so one run names every broken case.
 
 from __future__ import annotations
 
+import itertools
+
 import torch
 
 from isoexec.ops.mm import hetero_recipe as recipe
@@ -343,7 +345,8 @@ def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
                     if plans_sm100.run(side, plan, a, w, out, S):
                         ran.add(plan)
                         t.eq(out, ref, f"{tag}:{plan}")
-    # the segment-fused decode launch (csrc/sm100/segdec_sm100.cu): every tile at every row-block count that holds M
+    # the segment-fused decode launch (csrc/sm100/segdec_sm100.cu): every tile at every row-block count that holds M,
+    # per-atom and one-box stages
     seg_ran = 0
     for N, K, S in PLAN_SHAPES:
         if S not in (1, 2, 4):
@@ -356,8 +359,8 @@ def _launch_plans_sm100(side: Side, t: _Tally) -> dict:
                 ref = side.reference(a, w, dt, segments=S)
                 tag = f"seg[M={M},N={N},K={K},S={S},{'f32' if f32 else 'bf16'}]"
                 for mt in (1, 2, 4, 8):
-                    for bn, j in plans_sm100.SEG_TILES:
-                        plan = f"s{mt}:{bn}:{j}"
+                    for (bn, j), box in itertools.product(plans_sm100.SEG_TILES, ("", ":1")):
+                        plan = f"s{mt}:{bn}:{j}{box}"
                         out = torch.full((M, N), float("nan"), dtype=dt, device=a.device)
                         if plans_sm100.run(side, plan, a, w, out, S):
                             ran.add(plan)

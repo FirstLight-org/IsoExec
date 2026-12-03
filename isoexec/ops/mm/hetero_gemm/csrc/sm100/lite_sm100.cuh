@@ -12,15 +12,21 @@
 //     (two CTAs fit the 512); the epilogue of one CTA overlaps the mainloop of the other;
 //   * SPLIT > 1: the S segments of an output tile are spread over a cluster of SPLIT CTAs (spc = S / SPLIT
 //     adjacent segments each, on SPLIT SMs at once): each CTA evaluates the subtree over its own spc segments
-//     (subtree32, the vendored on-chip tree), parks the FP32 subtree root in its shared memory, and after a
-//     cluster barrier CTA z evaluates the remaining levels (hetero_segtree::reduce<SPLIT> over the SPLIT roots in
-//     index order, read through distributed shared memory) for rows [z * 128 / SPLIT, (z + 1) * 128 / SPLIT) of the
-//     tile and rounds once. No workspace, no arrival counter, no global round trip.
+//     (subtree32, the vendored on-chip tree) and CTA z evaluates the remaining levels (hetero_segtree::reduce<SPLIT>
+//     over the SPLIT roots in index order) for rows [z * 128 / SPLIT, (z + 1) * 128 / SPLIT) of the tile and
+//     rounds once. Each CTA writes the FP32 subtree roots of the rows a peer folds straight into that peer's shared
+//     memory (st.async, the bytes completing on the peer's barrier) once the peer has announced its stage ring
+//     free, and its own rows into its own ring; the fold then reads local shared memory only. No workspace, no
+//     arrival counter, no global round trip, no cluster barrier after the prologue.
 //   * CL = 2: a CTA pair (cta_group::2, the vendored kernel's 2-SM UMMA, M = 256) per segment group: CTA r of the
 //     pair holds AR rows of A (r * AR.. of the pair's 2 * AR-row tile; AR = 64: the short-A stage, rows AR..127 of
 //     its UMMA half are never stored) and BN / 2 rows of B, so each SM receives half of the weight tile. The pair
 //     is ranks (2 z, 2 z + 1) of the cluster (CL * SPLIT CTAs); the fold above runs over the SPLIT CTAs of one
 //     pair rank. Every output is still one CTA's TMEM lane, accumulated by the same UMMA chain.
+//   * ring (SPLIT = 1, spc = 4, 4 x BN TMEM columns > 512 >= 3 x BN): segment sg accumulates in slot sg % 2; the
+//     epilogue copies segment 0 into a node slot, adds segment 1 into it (the left subtree root s0 + s1) and frees
+//     each slot as it goes, so the UMMAs of segments 2 and 3 overlap that work; the root is
+//     add(node, add(s2, s3)) = hetero_segtree::reduce<4>, exactly subtree32<4>'s tree.
 //
 // NUMERICAL PROGRAM (unchanged, kernels/RECIPE.md §1, §1.1): per segment of K / S, one ascending chain of
 // ceil(seg_k / 16) `tcgen05.mma.kind::f16` K16 steps into an FP32 TMEM accumulator, the first with the accumulate
@@ -47,13 +53,24 @@ __device__ __forceinline__ uint32_t cluster_addr(uint32_t local, uint32_t rank) 
   asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(local), "r"(rank));
   return r;
 }
-// (volatile, no memory clobber: ordered after the cluster barrier's asm, free to overlap each other)
-__device__ __forceinline__ float4 ld_cluster_f4(uint32_t addr) {
-  float4 v;
-  asm volatile("ld.shared::cluster.v4.f32 {%0, %1, %2, %3}, [%4];"
-               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-               : "r"(addr));
-  return v;
+//: 32 consecutive TMEM columns of this warp's 32 lanes <- registers (completion: tmem_st_wait).
+__device__ __forceinline__ void tmem_st32(uint32_t addr, const uint32_t (&v)[32]) {
+  asm volatile(
+      "tcgen05.st.sync.aligned.32x32b.x32.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, "
+      "%15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32};\n" ::"r"(addr),
+      "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]), "r"(v[4]), "r"(v[5]), "r"(v[6]), "r"(v[7]), "r"(v[8]), "r"(v[9]),
+      "r"(v[10]), "r"(v[11]), "r"(v[12]), "r"(v[13]), "r"(v[14]), "r"(v[15]), "r"(v[16]), "r"(v[17]), "r"(v[18]),
+      "r"(v[19]), "r"(v[20]), "r"(v[21]), "r"(v[22]), "r"(v[23]), "r"(v[24]), "r"(v[25]), "r"(v[26]), "r"(v[27]),
+      "r"(v[28]), "r"(v[29]), "r"(v[30]), "r"(v[31]));
+}
+__device__ __forceinline__ void tmem_st_wait() { asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory"); }
+
+//: 16 bytes into a peer CTA's shared memory; the bytes complete on the peer's barrier `mbar` (both addresses
+//: shared::cluster).
+__device__ __forceinline__ void st_async_v4(uint32_t addr, uint32_t mbar, const uint32_t *v) {
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(addr),
+               "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]), "r"(mbar)
+               : "memory");
 }
 
 template <uint32_t BN, uint32_t KA, uint32_t AR, uint32_t SPLIT, uint32_t BUDGET_KB, uint32_t CL = 1>
@@ -76,7 +93,7 @@ struct Geometry {
   static_assert(kStages >= 2, "pipeline depth");
   static_assert(kBytes <= 227u * 1024u, "shared memory per block");
   static_assert(kPerStage % 1024 == 0, "stage alignment");
-  static_assert(8 * (2 * kStages + 1) + 16 <= 1024, "barrier block");
+  static_assert(8 * (2 * kStages + 7) + 16 <= 1024, "barrier block");
 };
 
 //: ``BN``: UMMA N (multiple of 16, <= 256). ``KA``: 64-wide K atoms per stage. ``AR``: A rows per stage (128, or
@@ -111,6 +128,15 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
   auto empty = [&](uint32_t s) { return bar + STAGES + s; };
   Barrier *acc_full = bar + 2 * STAGES;
   auto tmem_slot = reinterpret_cast<uint32_t *>(bar + 2 * STAGES + 1);
+  // ring (S = 4 in one CTA, 3 x BN TMEM columns): slot 1's full barrier, the two slots' empty barriers (the
+  // epilogue warps of both CTAs of a pair arrive on the leader's)
+  Barrier *acc_full1 = bar + 2 * STAGES + 2;
+  auto acc_empty = [&](uint32_t q) { return bar + 2 * STAGES + 3 + q; };
+  const bool ring = p.ring != 0u;
+  // SPLIT > 1: peers_free completes once every fold peer's ring is free (its last UMMA retired); rx_full once
+  // every peer's share of this CTA's rows has landed in its ring
+  Barrier *peers_free = bar + 2 * STAGES + 5;
+  Barrier *rx_full = bar + 2 * STAGES + 6;
 
   const uint32_t warp = __shfl_sync(0xffffffffu, threadIdx.x / 32u, 0);
   const uint32_t lane = lane_id();
@@ -145,8 +171,18 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
       empty(i)->init(1);
     }
     acc_full->init(1);
+    acc_full1->init(1);
+    acc_empty(0)->init(4 * CL);
+    acc_empty(1)->init(4 * CL);
+    if constexpr (SPLIT > 1) {
+      peers_free->init(SPLIT - 1);
+      rx_full->init(1);
+    }
     cutlass::arch::fence_barrier_init();
   }
+  if constexpr (CL == 1 && SPLIT > 1)
+    cute::cluster_arrive_relaxed();   // every peer's barriers initialised before the first remote arrive (waited
+                                      // below, after the TMEM allocation)
   if constexpr (CL == 2) {
     // the peer's barriers are initialised before any remote arrive; a cta_group::2 allocation is a pair protocol
     // defined only once both CTAs have started
@@ -165,6 +201,8 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     tmem_base = ld_shared_u32(tmem_slot);
   }
+  if constexpr (CL == 1 && SPLIT > 1)
+    cute::cluster_wait();
   // Everything above touched only shared memory, TMEM and the kernel parameters.
   grid_dependency_wait();
   grid_dependents_launch();
@@ -204,6 +242,13 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
           }
         }
       }
+      if constexpr (SPLIT > 1) {
+        acc_full->wait(0);   // every UMMA of this CTA (pair) retired: its ring is free for the peers' shares
+#pragma unroll
+        for (uint32_t q = 0; q < SPLIT; ++q)
+          if (q != z)
+            peers_free->arrive(q * CL + prank);
+      }
     }
   } else if (warp == 1) {
     if (!leader)
@@ -225,7 +270,13 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
     constexpr uint32_t kStep = 32u >> 4;   // one K16 step moves 32 B along the swizzled row
     uint32_t slot = 0, phase = 0;
     for (uint32_t sg = 0; sg < p.spc; ++sg) {
-      const uint32_t acc = tmem_base + sg * BN;   // segment sg's own accumulator
+      // segment sg's own accumulator; ring: slot sg % 2, reused once the epilogue has taken segment sg - 2 out
+      const uint32_t q = ring ? (sg & 1u) : sg;
+      if (ring && sg >= 2) {
+        acc_empty(q)->wait(0);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+      }
+      const uint32_t acc = tmem_base + q * BN;
       for (uint32_t ks = 0; ks < kstages; ++ks) {
         full(slot)->wait(phase);
         asm volatile("tcgen05.fence::after_thread_sync;");
@@ -253,8 +304,11 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
           phase ^= 1u;
         }
       }
+      if (ring)
+        commit((sg & 1u) ? acc_full1 : acc_full);
     }
-    commit(acc_full);
+    if (!ring)
+      commit(acc_full);
     }
   mma_done:;
   } else {
@@ -262,22 +316,89 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
     // Every UMMA has completed once acc_full fires, so every stage has been consumed: the ring is free for the
     // epilogue's staging tiles (SPLIT = 1, 4 KB per warp) or the parked subtree roots (SPLIT > 1).
     const uint32_t quarter = warp & 3u;
-    if (quarter * 32u >= kRowsCta)
+    const uint32_t leader_rank = crank & ~1u;
+    auto release = [&](uint32_t q) {   // this warp no longer reads ring slot q
+      __syncwarp();
+      if (lane == 0) {
+        if constexpr (CL == 1)
+          acc_empty(q)->arrive();
+        else
+          acc_empty(q)->arrive(leader_rank);
+      }
+    };
+    if (quarter * 32u >= kRowsCta) {
+      if (ring) {
+        release(0);
+        release(1);
+      }
       goto epi_done;   // CL = 2 short-A: lanes AR..127 of the UMMA half hold rows that are never stored
-    acc_full->wait(0);
-    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    }
     {
     const uint32_t lr = quarter * 32u + lane;   // accumulator row (TMEM lane) of this thread
     const uint32_t rbase = row0 + quarter * 32u;
     const uint32_t row = rbase + lane;
     const uint32_t tmem_row = tmem_base + ((quarter * 32u) << 16);
+    const uint32_t node = tmem_row + 2u * BN;   // ring: the node (s0 + s1) of every output of the tile
+    if (ring) {
+      // segment 0 -> node; segment 1: node = add(node, s1), i.e. the left subtree root s0 + s1 of reduce<4>
+#pragma unroll 1
+      for (uint32_t h = 0; h < 2; ++h) {
+        (h ? acc_full1 : acc_full)->wait(0);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+#pragma unroll 1
+        for (uint32_t c = 0; c < BN; c += 32u) {
+          uint32_t v[32];
+          tmem_ld32(tmem_row + h * BN + c, v);
+          if (h) {
+            uint32_t n[32];
+            tmem_ld32(node + c, n);
+            cutlass::arch::fence_view_async_tmem_load();
+#pragma unroll
+            for (uint32_t i = 0; i < 32; ++i)
+              v[i] = __float_as_uint(hetero_segtree::add(__uint_as_float(n[i]), __uint_as_float(v[i])));
+          } else {
+            cutlass::arch::fence_view_async_tmem_load();
+          }
+          tmem_st32(node + c, v);
+        }
+        tmem_st_wait();
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+        release(h);
+      }
+      acc_full1->wait(1);
+    }
+    acc_full->wait(ring ? 1u : 0u);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     uint8_t *const epi_buf = smem + (warp - kEpi0) * kEpiBuf;
-    float *const park = reinterpret_cast<float *>(smem) + lr * G::kFoldPitch;
+    // SPLIT > 1: row lr is folded by peer q = lr / kRowsZ, into slot z (this CTA's segment group) of q's rows
+    constexpr uint32_t kRowsZ = kRowsCta / SPLIT;
+    const uint32_t valid = row0 >= p.M ? 0u : (p.M - row0 < kRowsCta ? p.M - row0 : kRowsCta);
+    const uint32_t owner = lr / kRowsZ;
+    const uint32_t slot_off = ((z * kRowsZ + (lr - owner * kRowsZ)) * G::kFoldPitch) * 4u;   // bytes
+    float *const park = reinterpret_cast<float *>(smem + slot_off);
+    uint32_t dst = 0, dst_bar = 0;
+    if constexpr (SPLIT > 1) {
+      if (owner != z && lr < valid) {
+        dst = cluster_addr(static_cast<uint32_t>(__cvta_generic_to_shared(smem)) + slot_off, owner * CL + prank);
+        dst_bar = cluster_addr(static_cast<uint32_t>(__cvta_generic_to_shared(rx_full)), owner * CL + prank);
+      }
+    }
 #pragma unroll 1
     for (uint32_t c = 0; c < BN; c += 32u) {
       const uint32_t lim = BN - c < 32u ? BN - c : 32u;
       uint32_t raw[32];
-      if (p.spc == 1) {
+      if (ring) {
+        // root = add(node, add(s2, s3)): reduce<4> over (s0, s1, s2, s3)
+        uint32_t n[32], a[32], b[32];
+        tmem_ld32(node + c, n);
+        tmem_ld32(tmem_row + c, a);
+        tmem_ld32(tmem_row + BN + c, b);
+        cutlass::arch::fence_view_async_tmem_load();
+#pragma unroll
+        for (uint32_t i = 0; i < 32; ++i)
+          raw[i] = __float_as_uint(hetero_segtree::add(
+              __uint_as_float(n[i]), hetero_segtree::add(__uint_as_float(a[i]), __uint_as_float(b[i]))));
+      } else if (p.spc == 1) {
         tmem_ld32(tmem_row + c, raw);
         cutlass::arch::fence_view_async_tmem_load();
       } else if (p.spc == 2) {
@@ -287,12 +408,21 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
       }
       if constexpr (SPLIT == 1) {
         emit_slice(p, &cm, epi_buf, lane, raw, n0 + c, rbase, row, lim);
-      } else {
+      } else if (lr < valid) {   // rows >= M are never folded
+        if (owner == z) {
 #pragma unroll
-        for (uint32_t j = 0; j < 8; ++j)
-          if (4u * j < lim)
-            *reinterpret_cast<uint4 *>(park + c + 4u * j) =
-                make_uint4(raw[4 * j], raw[4 * j + 1], raw[4 * j + 2], raw[4 * j + 3]);
+          for (uint32_t j = 0; j < 8; ++j)
+            if (4u * j < lim)
+              *reinterpret_cast<uint4 *>(park + c + 4u * j) =
+                  make_uint4(raw[4 * j], raw[4 * j + 1], raw[4 * j + 2], raw[4 * j + 3]);
+        } else {
+          if (c == 0)
+            peers_free->wait(0);   // the owner's ring is free (its UMMAs retired)
+#pragma unroll
+          for (uint32_t j = 0; j < 8; ++j)
+            if (4u * j < lim)
+              st_async_v4(dst + (c + 4u * j) * 4u, dst_bar, raw + 4 * j);
+        }
       }
     }
     asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
@@ -304,88 +434,74 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
 
   __syncwarp();
   if constexpr (SPLIT > 1) {
-    // The SPLIT subtree roots of every output of the tile are parked; CTA z evaluates the top levels for its share
-    // of the rows (index order over the cluster ranks), then waits until every peer has read its park.
-    cute::cluster_arrive();
-    cute::cluster_wait();
+    // Slot q of this CTA's rows holds peer q's subtree roots (q = z: written above by this CTA's epilogue): CTA z
+    // evaluates the top levels for rows [z * 128 / SPLIT, ...) of its accumulator (index order over the ranks).
     constexpr uint32_t kRows = kRowsCta / SPLIT;
     constexpr uint32_t kChunks = BN / 4u;
     const uint32_t valid = row0 >= p.M ? 0u : (p.M - row0 < kRowsCta ? p.M - row0 : kRowsCta);
     const uint32_t r_lo = z * kRows;
-    const uint32_t r_hi = min(r_lo + kRows, valid);
-    const uint32_t park0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    uint32_t peer[SPLIT];   // the parks of this pair rank's CTAs, in segment-group order
-#pragma unroll
-    for (uint32_t q = 0; q < SPLIT; ++q) peer[q] = cluster_addr(park0, q * CL + prank);
+    const uint32_t nz = valid > r_lo ? (valid - r_lo < kRows ? valid - r_lo : kRows) : 0u;
+    if (threadIdx.x == 0)
+      rx_full->arrive_and_expect_tx((SPLIT - 1) * nz * BN * 4u);
+    __syncthreads();      // this CTA's own slot is written
+    peers_free->wait(0);  // (every peer's remote arrive on this CTA has landed before it can exit)
+    if (nz)
+      rx_full->wait(0);
+    const float *const rx = reinterpret_cast<const float *>(smem);
     const bool f32 = p.f32out != 0u;
     const bool vec = p.vec_store != 0u;
-    // U chunks per thread per pass: every distributed-shared load of the pass is issued before the first reduce
-    constexpr uint32_t U = SPLIT == 2 ? 4u : 2u;
-    const uint32_t it_end = r_hi * kChunks;
 #pragma unroll 1
-    for (uint32_t it0 = r_lo * kChunks + threadIdx.x; it0 < it_end; it0 += U * kThreads) {
-      float4 v[U][SPLIT];
+    for (uint32_t it = threadIdx.x; it < nz * kChunks; it += kThreads) {
+      const uint32_t r = it / kChunks, ch = it - r * kChunks;
+      const uint32_t col = n0 + 4u * ch;
+      if (col >= p.N)
+        continue;
+      float x[SPLIT], y[SPLIT], uu[SPLIT], w[SPLIT];
 #pragma unroll
-      for (uint32_t u = 0; u < U; ++u) {
-        const uint32_t it = it0 + u * kThreads;
-        if (it < it_end) {
-          const uint32_t r = it / kChunks, ch = it - r * kChunks;
-          const uint32_t off = (r * G::kFoldPitch + 4u * ch) * 4u;
-#pragma unroll
-          for (uint32_t q = 0; q < SPLIT; ++q) v[u][q] = ld_cluster_f4(peer[q] + off);
-        }
+      for (uint32_t q = 0; q < SPLIT; ++q) {
+        const float4 v = *reinterpret_cast<const float4 *>(rx + (q * kRows + r) * G::kFoldPitch + 4u * ch);
+        x[q] = v.x;
+        y[q] = v.y;
+        uu[q] = v.z;
+        w[q] = v.w;
       }
-#pragma unroll
-      for (uint32_t u = 0; u < U; ++u) {
-        const uint32_t it = it0 + u * kThreads;
-        if (it >= it_end)
-          continue;
-        const uint32_t r = it / kChunks, ch = it - r * kChunks;
-        const uint32_t col = n0 + 4u * ch;
-        if (col >= p.N)
-          continue;
-        float x[SPLIT], y[SPLIT], uu[SPLIT], w[SPLIT];
-#pragma unroll
-        for (uint32_t q = 0; q < SPLIT; ++q) {
-          x[q] = v[u][q].x;
-          y[q] = v[u][q].y;
-          uu[q] = v[u][q].z;
-          w[q] = v[u][q].w;
-        }
-        const float o0 = hetero_segtree::reduce<SPLIT>(x), o1 = hetero_segtree::reduce<SPLIT>(y);
-        const float o2 = hetero_segtree::reduce<SPLIT>(uu), o3 = hetero_segtree::reduce<SPLIT>(w);
-        const uint64_t g = uint64_t(row0 + r) * p.ldc + col;
-        const uint32_t end = min(4u, p.N - col);
-        if (f32) {
-          float *dst = static_cast<float *>(p.out) + g;
-          if (vec && end == 4u) {
-            *reinterpret_cast<float4 *>(dst) = make_float4(o0, o1, o2, o3);
-          } else {
-            const float o[4] = {o0, o1, o2, o3};
-#pragma unroll
-            for (uint32_t i = 0; i < 4; ++i)
-              if (i < end)
-                dst[i] = o[i];
-          }
+      const float o0 = hetero_segtree::reduce<SPLIT>(x), o1 = hetero_segtree::reduce<SPLIT>(y);
+      const float o2 = hetero_segtree::reduce<SPLIT>(uu), o3 = hetero_segtree::reduce<SPLIT>(w);
+      const uint64_t g = uint64_t(row0 + r_lo + r) * p.ldc + col;
+      const uint32_t end = min(4u, p.N - col);
+      if (f32) {
+        float *dst = static_cast<float *>(p.out) + g;
+        if (vec && end == 4u) {
+          *reinterpret_cast<float4 *>(dst) = make_float4(o0, o1, o2, o3);
         } else {
-          const uint32_t w0 = bf16x2(__float_as_uint(o0), __float_as_uint(o1));
-          const uint32_t w1 = bf16x2(__float_as_uint(o2), __float_as_uint(o3));
-          __nv_bfloat16 *dst = static_cast<__nv_bfloat16 *>(p.out) + g;
-          if (vec && end == 4u) {
-            *reinterpret_cast<uint2 *>(dst) = make_uint2(w0, w1);
-          } else {
-            unsigned short *d16 = reinterpret_cast<unsigned short *>(dst);
-            const uint32_t wv[2] = {w0, w1};
+          const float o[4] = {o0, o1, o2, o3};
 #pragma unroll
-            for (uint32_t i = 0; i < 4; ++i)
-              if (i < end)
-                d16[i] = (unsigned short)((i & 1u) ? (wv[i / 2] >> 16) : (wv[i / 2] & 0xffffu));
-          }
+          for (uint32_t i = 0; i < 4; ++i)
+            if (i < end)
+              dst[i] = o[i];
+        }
+      } else {
+        const uint32_t w0 = bf16x2(__float_as_uint(o0), __float_as_uint(o1));
+        const uint32_t w1 = bf16x2(__float_as_uint(o2), __float_as_uint(o3));
+        __nv_bfloat16 *dst = static_cast<__nv_bfloat16 *>(p.out) + g;
+        if (vec && end == 4u) {
+          *reinterpret_cast<uint2 *>(dst) = make_uint2(w0, w1);
+        } else {
+          unsigned short *d16 = reinterpret_cast<unsigned short *>(dst);
+          const uint32_t wv[2] = {w0, w1};
+#pragma unroll
+          for (uint32_t i = 0; i < 4; ++i)
+            if (i < end)
+              d16[i] = (unsigned short)((i & 1u) ? (wv[i / 2] >> 16) : (wv[i / 2] & 0xffffu));
         }
       }
     }
-    cute::cluster_arrive();
-    cute::cluster_wait();
+    if constexpr (CL == 2) {
+      // every TMEM access of both CTAs of each pair is ordered before the pair's dealloc
+      asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+      cute::cluster_arrive();
+      cute::cluster_wait();
+    }
   } else if constexpr (CL == 2) {
     // every TMEM access of both CTAs is ordered before the pair's dealloc
     asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");

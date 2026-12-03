@@ -126,6 +126,11 @@ uint32_t tmem_cols_for(int64_t spc, int64_t bn) {
   return cols;
 }
 
+//: S = 4 in one CTA whose four accumulators exceed the TMEM columns: the ring (3 x BN columns, one CTA per SM).
+bool uses_ring(int64_t spc, int64_t bn, int64_t budget) {
+  return spc == 4 && budget > 110 && tmem_cols_for(4, bn) > 512u && tmem_cols_for(3, bn) <= 512u;
+}
+
 std::string cannot(int64_t bn, int64_t cl, int64_t ka, int64_t ar, int64_t split, int64_t budget, int64_t S,
                    int64_t M) {
   if (!find(int(bn), int(cl), int(ka), int(ar), int(split), int(budget)))
@@ -137,8 +142,10 @@ std::string cannot(int64_t bn, int64_t cl, int64_t ka, int64_t ar, int64_t split
   const int64_t spc = S / split;
   if (spc > 4)
     return "at most 4 segments per CTA";
-  // two CTAs of a small-budget configuration share an SM's 512 columns
-  if (tmem_cols_for(spc, bn) > (budget <= 110 ? kMaxCols : 512u))
+  // two CTAs of a small-budget configuration share an SM's 512 columns; four segments of a wide tile take the
+  // ring (two segment slots and a node slot)
+  if (tmem_cols_for(spc, bn) > (budget <= 110 ? kMaxCols : 512u) &&
+      !(uses_ring(spc, bn, budget) && split == 1))
     return "segments per CTA x tile width exceed the TMEM columns of the configuration";
   if (cl == 1 && ar < int64_t(kBM) && M > ar)
     return "short-A stages of one CTA need M <= ar";
@@ -188,7 +195,8 @@ std::vector<int64_t> run(const at::Tensor &a, const at::Tensor &b, at::Tensor &o
   p.splits = uint32_t(split);
   p.lsplits = uint32_t(hetero_segtree::ilog2(int(split)));
   p.gens = 1;
-  p.tmem_cols = tmem_cols_for(spc, bn);
+  p.ring = (split == 1 && uses_ring(spc, bn, budget)) ? 1u : 0u;
+  p.tmem_cols = tmem_cols_for(p.ring ? 3 : spc, bn);
   p.m_tiles = uint32_t((M + tile_m - 1) / tile_m);
   p.n_tiles = uint32_t((N + bn - 1) / bn);
   p.ldc = uint64_t(out.stride(0));

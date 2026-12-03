@@ -127,6 +127,7 @@ struct Params {
   int seg_k;        // K / S (K for S = 1)
   float *ws;        // S > 1: [S, gridDim.y * BM, gridDim.x * BN] FP32 segment results (padded: no bounds)
   int *counters;    // S > 1: one arrival counter per (blockIdx.x, blockIdx.y), zero between launches
+  int box;          // 1: one 3-D TMA box per operand and segment per stage (whole boxes of BM rows; OOB -> zero)
 };
 
 //: Last-arriving CTA: for every output this thread owns in the mma fragment layout (rows < M), read the S
@@ -246,9 +247,20 @@ __global__ void __launch_bounds__(32 * (SG * BN / (8 * J) + 1))
         const int slot = kt % STAGES;
         if (kt >= STAGES) empty[slot].wait(((kt / STAGES) - 1) & 1);
         uint8_t *st = smem + slot * kStage;
+        auto *fb = reinterpret_cast<uint64_t *>(&full[slot]);
+        if (p.box) {   // the stage's atoms of each operand in one box (atoms past the segment: never consumed)
+          full[slot].arrive_and_expect_tx(uint32_t(SG * kAtomsPerStage) * uint32_t(kAtomA + kAtomB));
+          for (int sg = 0; sg < SG; ++sg) {
+            const int at0 = (kbase + sg * p.seg_k) / kAtom + kt * kAtomsPerStage;
+            cute::SM90_TMA_LOAD_3D::copy(&am, fb, uint64_t(cute::TMA::CacheHintSm90::EVICT_LAST), st + sg * kSub, 0,
+                                         m0, at0);
+            cute::SM90_TMA_LOAD_3D::copy(&bm, fb, uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST),
+                                         st + sg * kSub + kAtomsPerStage * kAtomA, 0, n0, at0);
+          }
+          continue;
+        }
         const int na = min(kAtomsPerStage, atoms - kt * kAtomsPerStage);   // atoms wholly past K: not fetched
         full[slot].arrive_and_expect_tx(uint32_t(SG * na) * uint32_t(p.a_box_rows * 128 + kAtomB));
-        auto *fb = reinterpret_cast<uint64_t *>(&full[slot]);
         for (int sg = 0; sg < SG; ++sg)   // SG > 1: segment sg's atoms at K offset sg * K / S
           for (int at = 0; at < na; ++at) {
             const int k = kbase + sg * p.seg_k + (kt * kAtomsPerStage + at) * kAtom;
@@ -460,21 +472,24 @@ struct MapHash {
 };
 
 //: bf16 [outer, inner] with row pitch `pitch` elements; box {64, rows}, 128B swizzle, OOB -> zero. Host-cached.
-CUtensorMap make_map(const void *base, uint64_t inner, uint64_t outer, uint64_t pitch, uint32_t rows) {
+//: atoms > 0: the 3-D view [inner / 64][outer][64] (inner % 64 == 0), box {64, rows, atoms}: `atoms` consecutive
+//: 64-wide atoms in one copy, landing exactly as `atoms` 2-D boxes would.
+CUtensorMap make_map(const void *base, uint64_t inner, uint64_t outer, uint64_t pitch, uint32_t rows,
+                     uint32_t atoms = 0) {
   static std::unordered_map<MapKey, CUtensorMap, MapHash> cache;
   static std::mutex mu;
-  const MapKey key{{uint64_t(reinterpret_cast<uintptr_t>(base)), inner, outer, pitch, rows}};
+  const MapKey key{{uint64_t(reinterpret_cast<uintptr_t>(base)), inner, outer, pitch, uint64_t(rows) | (uint64_t(atoms) << 32)}};
   {
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
   }
   CUtensorMap map{};
-  const uint64_t dims[2] = {inner, outer};
-  const uint64_t strides[1] = {pitch * 2};
-  const uint32_t box[2] = {uint32_t(kAtom), rows};
-  const uint32_t es[2] = {1, 1};
-  CUresult rc = encode_fn()(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void *>(base), dims, strides, box, es,
+  const uint64_t dims[3] = {atoms ? uint64_t(kAtom) : inner, outer, inner / kAtom};
+  const uint64_t strides[2] = {pitch * 2, uint64_t(kAtom) * 2};
+  const uint32_t box[3] = {uint32_t(kAtom), rows, atoms};
+  const uint32_t es[3] = {1, 1, 1};
+  CUresult rc = encode_fn()(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, atoms ? 3 : 2, const_cast<void *>(base), dims, strides, box, es,
                             CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
                             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   TORCH_CHECK(rc == CUDA_SUCCESS, "decode: tensor map rejected (", int(rc), ")");
@@ -502,7 +517,7 @@ int *tile_counters(const at::Tensor &like, int64_t tiles) {
 }
 
 template <int MT, int BN, int J, int SG>
-void launch_t(const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int nseg, cudaStream_t st) {
+void launch_t(const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int nseg, bool box, cudaStream_t st) {
   constexpr int S = stages_for<MT, BN, J, SG>();
   constexpr int WARPS = SG * (BN / (8 * J));
   constexpr int smem = S * SG * atoms_per_stage<MT, BN, SG>() * (16 * MT + BN) * 128 + 2 * S * 8 + 1024;
@@ -511,11 +526,13 @@ void launch_t(const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int nse
   p.K = int(a.size(1));
   p.N = int(b.size(0));
   p.ldc = out.stride(0);
-  p.a_box_rows = p.M >= 16 * MT ? 16 * MT : (p.M + 7) / 8 * 8;
   p.S = nseg;
   p.seg_k = p.K / nseg;
-  const CUtensorMap am = make_map(a.data_ptr(), p.K, p.M, a.stride(0), uint32_t(p.a_box_rows));
-  const CUtensorMap bm = make_map(b.data_ptr(), p.K, p.N, b.stride(0), uint32_t(BN));
+  p.box = box && p.seg_k % kAtom == 0;   // (elsewhere: per-atom boxes; the same bytes land either way)
+  p.a_box_rows = (p.M >= 16 * MT || p.box) ? 16 * MT : (p.M + 7) / 8 * 8;
+  const uint32_t atoms = p.box ? uint32_t(atoms_per_stage<MT, BN, SG>()) : 0u;
+  const CUtensorMap am = make_map(a.data_ptr(), p.K, p.M, a.stride(0), uint32_t(p.a_box_rows), atoms);
+  const CUtensorMap bm = make_map(b.data_ptr(), p.K, p.N, b.stride(0), uint32_t(BN), atoms);
   dim3 grid((p.N + BN - 1) / BN, (p.M + 16 * MT - 1) / (16 * MT), unsigned(SG > 1 ? 1 : nseg));
   at::Tensor ws;
   if (SG == 1 && nseg > 1) {
@@ -557,11 +574,12 @@ void launch_t(const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int nse
 #define HETERO_DECODE_TILES(X) X(8, 1) X(16, 1) X(16, 2) X(32, 1) X(32, 2) X(64, 2) X(64, 4) X(128, 4)
 
 template <int MT, int SG>
-bool launch_mt(int bn, int j, const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int S, cudaStream_t st) {
-#define X(BN_, J_)                                \
-  if (bn == BN_ && j == J_) {                     \
-    launch_t<MT, BN_, J_, SG>(a, b, out, S, st);  \
-    return true;                                  \
+bool launch_mt(int bn, int j, const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int S, bool box,
+               cudaStream_t st) {
+#define X(BN_, J_)                                     \
+  if (bn == BN_ && j == J_) {                          \
+    launch_t<MT, BN_, J_, SG>(a, b, out, S, box, st);  \
+    return true;                                       \
   }
   HETERO_DECODE_TILES(X)
 #undef X
@@ -570,10 +588,11 @@ bool launch_mt(int bn, int j, const at::Tensor &a, const at::Tensor &b, at::Tens
 
 //: Segment-fused instantiations: S in {2, 4} with one or two m16 row blocks (the decode Ms the row node meets).
 template <int MT>
-bool launch_fused(int bn, int j, const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int S, cudaStream_t st) {
+bool launch_fused(int bn, int j, const at::Tensor &a, const at::Tensor &b, at::Tensor &out, int S, bool box,
+                  cudaStream_t st) {
   if constexpr (MT <= 2) {
-    if (S == 2) return launch_mt<MT, 2>(bn, j, a, b, out, S, st);
-    if (S == 4) return launch_mt<MT, 4>(bn, j, a, b, out, S, st);
+    if (S == 2) return launch_mt<MT, 2>(bn, j, a, b, out, S, box, st);
+    if (S == 4) return launch_mt<MT, 4>(bn, j, a, b, out, S, box, st);
   }
   return false;
 }
@@ -600,9 +619,10 @@ std::vector<int64_t> plan(int64_t M, int64_t N, int64_t K, int64_t sms, int64_t 
 }
 
 //: a [M, K], b [N, K] bf16 (unit inner stride, 16-byte aligned rows), out [M, N] bf16 / fp32 (unit inner
-//: stride). mt / bn / j <= 0: heuristic. Returns the (mt, bn, j) used.
+//: stride). mt / bn / j <= 0: heuristic. box: one TMA box per operand per stage (K % (64 S) == 0; else per-atom
+//: boxes). Returns the (mt, bn, j) used.
 std::vector<int64_t> gemm(const at::Tensor &a, const at::Tensor &b, at::Tensor out, int64_t mt, int64_t bn,
-                          int64_t j, int64_t S, int64_t fused) {
+                          int64_t j, int64_t S, int64_t fused, int64_t box) {
   TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && out.dim() == 2, "decode: 2-D");
   TORCH_CHECK(a.scalar_type() == at::kBFloat16 && b.scalar_type() == at::kBFloat16, "decode: bf16 in");
   TORCH_CHECK(out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat, "decode: bf16/fp32 out");
@@ -629,16 +649,16 @@ std::vector<int64_t> gemm(const at::Tensor &a, const at::Tensor &b, at::Tensor o
   const bool fuse = fused && S > 1;
   if (fuse) {
     switch (mt) {
-    case 1: ok = launch_fused<1>(int(bn), int(j), a, b, out, int(S), st); break;
-    case 2: ok = launch_fused<2>(int(bn), int(j), a, b, out, int(S), st); break;
+    case 1: ok = launch_fused<1>(int(bn), int(j), a, b, out, int(S), box != 0, st); break;
+    case 2: ok = launch_fused<2>(int(bn), int(j), a, b, out, int(S), box != 0, st); break;
     default: break;
     }
   } else {
     switch (mt) {
-    case 1: ok = launch_mt<1, 1>(int(bn), int(j), a, b, out, int(S), st); break;
-    case 2: ok = launch_mt<2, 1>(int(bn), int(j), a, b, out, int(S), st); break;
-    case 4: ok = launch_mt<4, 1>(int(bn), int(j), a, b, out, int(S), st); break;
-    case 8: ok = launch_mt<8, 1>(int(bn), int(j), a, b, out, int(S), st); break;
+    case 1: ok = launch_mt<1, 1>(int(bn), int(j), a, b, out, int(S), box != 0, st); break;
+    case 2: ok = launch_mt<2, 1>(int(bn), int(j), a, b, out, int(S), box != 0, st); break;
+    case 4: ok = launch_mt<4, 1>(int(bn), int(j), a, b, out, int(S), box != 0, st); break;
+    case 8: ok = launch_mt<8, 1>(int(bn), int(j), a, b, out, int(S), box != 0, st); break;
     default: break;
     }
   }
@@ -652,7 +672,7 @@ std::vector<int64_t> gemm(const at::Tensor &a, const at::Tensor &b, at::Tensor o
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemm", &hetero_gemm_segdec::gemm, "hetero_gemm_chain_v1 / segtree_v1 segment-fused mma.sync decode GEMM; returns (mt, bn, j, sg)",
         py::arg("a"), py::arg("b"), py::arg("out"), py::arg("mt") = 0, py::arg("bn") = 0, py::arg("j") = 0,
-        py::arg("S") = 1, py::arg("fused") = 1);
+        py::arg("S") = 1, py::arg("fused") = 1, py::arg("box") = 0);
   m.def("plan", &hetero_gemm_segdec::plan, py::arg("M"), py::arg("N"), py::arg("K"), py::arg("sms"),
         py::arg("S") = 1);
 }

@@ -88,6 +88,7 @@ struct Problem {
   uint32_t f32out;     // 1: raw FP32 accumulator out
   uint32_t a_rows;     // rows the A TMA box delivers (M < 128 with cta_group::1: M rounded up to 8)
   uint32_t group;      // tile raster: groups of `group` m tiles, m fastest inside a group (L2 reuse)
+  uint32_t ring;       // light launch, S = 4 in one CTA: two segment slots + a node slot in TMEM (3 x BN columns)
 };
 
 __device__ __forceinline__ uint32_t lane_id() {

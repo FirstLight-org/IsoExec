@@ -69,8 +69,8 @@ def test_the_tuned_table_names_only_runnable_plans():
                 assert plans_sm100.holds(M, cl, ar), (key, M, plan)
                 assert ext.cannot(bn, cl, ka, int(S), splits, ar) == "", (key, plan)
             elif what == "seg":
-                mt, bn, j = args
-                assert plans_sm100.seg_ok(M, mt, int(S)) and (bn, j) in plans_sm100.SEG_TILES, (key, M, plan)
+                mt, bn, j, box = args
+                assert box in (0, 1) and plans_sm100.seg_ok(M, mt, int(S)) and (bn, j) in plans_sm100.SEG_TILES, (key, M, plan)
             elif what == "lite":
                 bn, cl, ka, ar, split, budget, _ = args
                 if cl == 1 and ar < 128:   # serves up to the next row: above ar, its full-height twin
