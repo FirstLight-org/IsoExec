@@ -23,7 +23,8 @@ def _row(group, rank, world=2, cuda=True):
     cfg = NS(n_routed_experts=E, num_experts_per_tok=6, hidden_size=256, moe_intermediate_size=128, swiglu_limit=10.0)
     p = NS(l1=[NS(is_cuda=cuda, device="cuda" if cuda else "cpu")])
     return NS(index=3, cfg=cfg, lowbit=True, placement=NS(side="engine"), lowbit_experts=lambda: p,
-              ep=NS(size=world, rank=rank, group=group, expert_map=ExpertMap.contiguous(E, world), mega=None))
+              ep=NS(size=world, rank=rank, group=group, expert_map=ExpertMap.contiguous(E, world), mega=None,
+                    partitioned=False, mega_replicated=None))
 
 
 def _prepare(row):
@@ -55,15 +56,16 @@ def _body(rank, world, out, init_method):
             os.environ[pv.EP_EXCHANGE_ENV] = "fixed_order"
         else:
             os.environ.pop(pv.EP_EXCHANGE_ENV, None)
-        mega, fixed = [], []
+        mega, fixed, replicated = [], [], []
         pv.prepare_expert_workspace = lambda *a, **k: mega.append(a) or NS(world=world, rank=rank, warmed=True)
+        pv.prepare_replicated_workspace = lambda *a, **k: replicated.append(a) or "replicated workspace"
         pv.prepare_lowbit_fixed_order = lambda block: fixed.append(block.index)
         mega_lowbit.warm = lambda *a, **k: None
         pv.TRANSPORT_RECEIPTS["ep_exchange"].clear()
         row = _row(dist.group.WORLD, rank, world)
         took_mega = _prepare(row)
         res[name] = (took_mega, row.ep.mega is not None, len(mega), len(fixed),
-                     list(pv.TRANSPORT_RECEIPTS["ep_exchange"].values()))
+                     list(pv.TRANSPORT_RECEIPTS["ep_exchange"].values()), len(replicated))
     os.environ.pop(pv.EP_EXCHANGE_ENV, None)
     dist.destroy_process_group()
     out[rank] = res
@@ -75,10 +77,12 @@ def test_two_ranks_choose_the_transport_by_the_agreed_admission():
         res = run_world(_body, world=2, rendezvous=os.path.join(d, "rdv"))
     assert res[0] == res[1]                                      # every rank: the same transport and receipt
     for reason in ("multi_host", "shared_device", "overlapping_ordinals"):
-        assert res[0][reason] == (False, False, 0, 1, [f"fixed_order:{reason}"]), reason
-    assert res[0]["distinct"] == (True, True, 1, 0, ["mega_lowbit"])
+        assert res[0][reason] == (False, False, 0, 1, [f"fixed_order:{reason}"], 0), reason
+    # admitted, replicated rows: the dispatch workspace and the replicated-input one for decode-size steps
+    assert res[0]["distinct"] == (True, True, 1, 0, ["mega_lowbit"], 1)
     # the switch on one rank keeps the whole group on the fixed-order exchange, before any admission or workspace
-    assert res[0]["switch_on_rank_1"] == (False, False, 0, 1, [f"fixed_order:{providers.EP_EXCHANGE_ENV}|host_masters"])
+    assert res[0]["switch_on_rank_1"] == (False, False, 0, 1,
+                                          [f"fixed_order:{providers.EP_EXCHANGE_ENV}|host_masters"], 0)
 
 
 def test_workspace_refusal_keeps_the_fixed_order_exchange(monkeypatch):
@@ -103,13 +107,14 @@ def test_workspace_refusal_keeps_the_fixed_order_exchange(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------- the MoE seam
-def _block(ep=2, rank=1, partitioned=False, mega=None, static=False, static_rows=None, side="engine"):
+def _block(ep=2, rank=1, partitioned=False, mega=None, static=False, static_rows=None, side="engine",
+           mega_replicated=None):
     cfg = NS(num_experts_per_tok=6, routed_scaling_factor=1.5, swiglu_limit=10.0, n_routed_experts=E,
              hidden_size=8, moe_intermediate_size=4)
     comm = NS(static_routes=static, rank=rank, size=ep)
     return NS(cfg=cfg, placement=NS(side=side), lowbit_experts=lambda: "packed", expert_path=None,
               ep=NS(size=ep, rank=rank, group=None, partitioned=partitioned, expert_map=ExpertMap.contiguous(E, ep),
-                    mega=mega, static_home_rows=static_rows, comm=lambda: comm))
+                    mega=mega, mega_replicated=mega_replicated, static_home_rows=static_rows, comm=lambda: comm))
 
 
 @pytest.fixture
@@ -136,6 +141,7 @@ def seam(monkeypatch):
     monkeypatch.setattr(parallel_autograd, "gather_home_rows",
                         lambda y, spans, group: calls.append(("gather", y.shape[0], tuple(spans))) or y)
     monkeypatch.setattr(ml, "experts", lambda ws, x, *a, **k: calls.append(("mega", x.shape[0], k.get("width"))) or x)
+    monkeypatch.setattr(ml, "experts_replicated", lambda ws, x, *a, **k: calls.append(("replicated", x.shape[0], ws)) or x)
     return calls
 
 
@@ -153,6 +159,13 @@ def test_seam_takes_megamoe_with_a_workspace_else_the_fixed_order_exchange(seam)
     assert seam[0][:2] == ("fixed_order", 4) and seam[1][0] == "gather" and seam[1][2] == ((0, 3), (3, 7))
     assert seam[2] == ("mega", 4, 4)
     assert seam[3][:2] == ("fixed_order", 5) and len(seam) == 4
+    seam.clear()
+    with torch.no_grad():
+        # one host, replicated rows: decode-size steps take the replicated-input workspace, larger steps dispatch
+        b = _block(mega="ws", mega_replicated="rws")
+        providers._lowbit_ep_moe(b, rows)
+        providers._lowbit_ep_moe(b, torch.zeros(129, 8))
+    assert seam == [("replicated", 7, "rws"), ("mega", 65, 65)]
     with pytest.raises(NotImplementedError, match="forward only"):
         providers._lowbit_ep_moe(_block(), torch.zeros(3, 8, requires_grad=True))
 
