@@ -293,6 +293,10 @@ def test_class_routes_temperature_top_k_top_p_to_the_draw_kernel(monkeypatch, cl
     st.min_p.np[0] = 0.1  # min_p on a sampled row: refused; on a greedy row it cannot change the argmax
     assert _plan(runner, batch) == ("refuse", "min_p") or change == "greedy_top_k"
     st.min_p.np[0] = 0.0
+    vocab = st.vocab_size  # past the draw kernel's staged keys: refused, not crashed
+    st.vocab_size = vp.DRAW_MAX_VOCAB + 64
+    assert _plan(runner, batch)[0] == "refuse" and "the draw kernel stages at most" in _plan(runner, batch)[1]
+    st.vocab_size = vocab
     # outside the step: no effect
     batch.idx_mapping_np = np.array([1])
     batch.num_reqs, batch.logits_indices = 1, torch.tensor([3])

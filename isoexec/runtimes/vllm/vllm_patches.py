@@ -998,6 +998,7 @@ def patch_vllm_v2_fused_sampler() -> bool:
 #: the source of vLLM's Gumbel-max path (the functions below, hashed). Any other version declines the head at
 #: install (and refuses an engine under the class), so a vLLM or Triton bump cannot silently change served bits.
 #: One definition: the class's draw recipe states them (its digest covers them).
+from isoexec.ops.logprobs.hetero_recipe_draw import DRAW_MAX_VOCAB
 from isoexec.ops.logprobs.hetero_recipe_draw import GATHERED_GUMBEL_FUNCTIONS as SHARD_SAMPLER_GUMBEL_FUNCTIONS
 from isoexec.ops.logprobs.hetero_recipe_draw import GATHERED_GUMBEL_SHA256 as SHARD_SAMPLER_GUMBEL_SHA256
 from isoexec.ops.logprobs.hetero_recipe_draw import GATHERED_TRITON as SHARD_SAMPLER_TRITON
@@ -1259,6 +1260,9 @@ def class_draw_plan(runner, input_batch, grammar_output, *, sampler_cls) -> tupl
         return "v1", None
     if not _CLASS_DRAW["sample_hooked"] or _CLASS_DRAW["nan_col"] is None:
         return "refuse", "temperature / top-k / top-p: the class's draw kernel was not prepared at engine init"
+    if states.vocab_size > DRAW_MAX_VOCAB:
+        return "refuse", (f"temperature / top-k / top-p over {states.vocab_size} columns (the draw kernel stages at most "
+                          f"{DRAW_MAX_VOCAB})")
     if np.any(masked) and not _CLASS_DRAW["bf16_logits"]:
         return "refuse", "top-k / top-p on fp32 head logits (the draw recipe selects on the bf16 key)"
     if sampler.return_sampling_mask:

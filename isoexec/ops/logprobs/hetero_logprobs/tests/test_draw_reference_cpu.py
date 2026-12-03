@@ -26,6 +26,7 @@ def test_the_kernel_source_states_the_recipe_constants():
     assert "if (!(d >= -80.f)) return 0ull;" in body and recipe.MASS_CUTOFF == -80.0
     assert "fmaf" not in body and "__expf" not in body and "exp2f" not in body  # separate RN multiply and add only
     assert "__fdiv_rn(x, t)" in SRC and "atomic" not in SRC.lower().replace("no atomics", "")
+    assert "constexpr int MAX_LEAF = 1 << 16;" in SRC and recipe.DRAW_MAX_VOCAB == 8 << 16  # 8 CTAs, 2^16 keys each
     lo, hi = recipe.NOISE_BOUNDS
     assert f"constexpr float NOISE_LO = {lo:g}.f;" in SRC and f"constexpr float NOISE_HI = {hi:g}.f;" in SRC
     for i, b in enumerate(reversed(recipe.EXP2_COEFFS_BITS)):  # fl32(ln2^i / i!)

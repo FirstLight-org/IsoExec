@@ -56,16 +56,41 @@ asked, else vLLM's ``gumbel_sample`` (fp32 noise, ``apply_temperature=False``) o
 ``GATHERED_TRITON`` and ``GATHERED_GUMBEL_SHA256``. Any other admitted step: the draw kernel (``logprobs.topkp_draw``)
 on the gathered row, every row of the step (one cluster of CTAs per row, each a contiguous slice of the row: 16 when
 the step's rows fill at most two CTAs per SM, else 8, the same tokens either way; the slice's 16-bit keys of x staged
-in shared memory, exact integer radix selection 4 bits per level, no atomics; V <= 2^19; the noise is computed only
+in shared memory, exact integer radix selection 4 bits per level, no atomics; V <= DRAW_MAX_VOCAB; the noise is computed only
 for columns that can still be drawn, by ``NOISE_BOUNDS``). Each side's battery proves them equal to each other and to
 the CPU reference (``hetero_logprobs/draw_reference.py``) on its own device; the twin bundles carry the hashes across.
 
-Admitted steps (an engine under the class refuses any other, ``vllm_patches.class_draw_refusal``): every row with
-temperature, top-k and top-p only (no min_p on a row with t > 0, no penalties, logit bias, allowed tokens, bad words,
-live min_tokens mask, thinking budget or custom processor), no structured output, no speculative decoding, no
-batch-sharded sampling, vLLM's own ``Sampler`` with fp32 noise, no sampling mask or trace replay, an explicit seed
-on every t > 0 row, raw logprobs (or raw logits) when the step has a processed row, and bf16 head logits (an fp32
-head refuses top-k / top-p: the selection keys are bf16).
+Refused request shapes. An engine under the class refuses a step (``OpClassRefusal``; ``vllm_patches.class_draw_plan``)
+when any of its rows has one of the shapes below. Each one would have vLLM draw or rewrite the row with code no recipe
+of the class states, so two devices, two TP degrees or two runs could silently pick different tokens. In the order a
+user is most likely to meet them:
+
+  1. Temperature above 0 without an explicit seed (``SamplingParams.seed`` unset). vLLM gives such a request a seed
+     from each engine process's NumPy stream (``SamplingStates.add_request``), and the request id the worker sees
+     carries a random suffix (``InputProcessor``), so no seed is a function of the request: the same request would
+     draw different noise on every run, engine and device. Set ``seed``. Greedy requests (t = 0) need none.
+  2. ``min_p`` on a row with t > 0. vLLM keeps the columns whose fp32 softmax probability is at least min_p times
+     the largest, with its own exp and sums; this recipe states no such rule. (On a greedy row min_p cannot change
+     the token and is admitted.)
+  3. A logits processor that rewrites the row this step: repetition, frequency or presence penalties, logit bias,
+     allowed token ids, bad words, a ``min_tokens`` mask while it is live, the thinking budget, or a custom logits
+     processor. vLLM applies each as a dense fp32 pass over its own copy of the row.
+  4. Structured output (a grammar, JSON schema, regex or choice). The grammar's bitmask rewrites the row before the
+     draw.
+  5. Speculative decoding. The rejection sampler accepts and draws tokens by its own rule.
+  6. Top-k or top-p when the head emits fp32 logits. The selection keys are bf16 (the class's head GEMM emits bf16
+     logits, so a class engine admits them).
+  7. Temperature other than 0 or 1, top-k or top-p with a vocabulary above ``DRAW_MAX_VOCAB`` (2^19) columns. The
+     draw kernel stages a row's keys in shared memory.
+  8. ``logprobs_mode`` = processed_logprobs or processed_logits on a step that asks for logprobs and has a row with
+     temperature other than 0 or 1, top-k or top-p. vLLM reports its own processed row (its divide and masks), not
+     this recipe's; raw_logprobs and raw_logits are admitted.
+  9. Engine-wide: a sampler other than vLLM's own ``Sampler``, fp64 Gumbel noise, batch-sharded sampling, a sampling
+     mask (``return_sampling_mask``), a vLLM or Triton whose gathered draw differs from ``GATHERED_TRITON`` and
+     ``GATHERED_GUMBEL_SHA256``, or a draw kernel that did not build at engine init.
+
+Admitted: t = 0 with any top-k, top-p or min_p (none of them can change the largest column); t > 0 with an explicit
+seed and any top-k, any top-p or both; ``logprobs=N`` with raw logprobs.
 
 Not drawn, recorded here: the top-N alternative columns a request with ``logprobs=N`` gets (vLLM
 ``compute_topk_scores``: ``torch.topk`` of the RAW fp32 row, whatever t, k and p are; their values are the log-softmax
@@ -102,6 +127,8 @@ MASS_CUTOFF = -80.0
 LOG2E_BITS = 0x3FB8AA3B
 EXP2_COEFFS_BITS = (0x39218489, 0x3AAEC3FF, 0x3C1D955B, 0x3D635847, 0x3E75FDF0, 0x3F317218, 0x3F800000)
 DRAW_KERNEL = "hetero_topkp_cluster8or16_smemkeys_radix4_pruned_v1"
+#: The draw kernel's largest vocabulary: 8 CTAs per row, at most 2^16 staged 16-bit keys each.
+DRAW_MAX_VOCAB = 1 << 19
 #: Bounds on every Gumbel term -L the head computes (all 2^32 hash outputs, ``draw_battery.conformance``): the draw
 #: kernel computes no noise for a column with fl(y + hi) < fl(M + lo), which cannot be drawn whatever its noise.
 NOISE_BOUNDS = (-3.0, 23.0)
@@ -160,7 +187,7 @@ def digest() -> str:
 #: ``gumbel_sample`` at the pins above.
 IMPLS: tuple[ImplSpec, ...] = ()
 
-__all__ = ["DRAW_CSRC", "DRAW_KERNEL", "DRAW_SOURCES", "EXP2_COEFFS_BITS", "GATHERED_GUMBEL_FUNCTIONS",
+__all__ = ["DRAW_CSRC", "DRAW_KERNEL", "DRAW_MAX_VOCAB", "DRAW_SOURCES", "EXP2_COEFFS_BITS", "GATHERED_GUMBEL_FUNCTIONS",
            "GATHERED_GUMBEL_SHA256", "GATHERED_TRITON", "IMPLS", "IMPL_ID", "LOG2E_BITS", "MASS_CUTOFF",
            "MASS_SCALE_LOG2", "NOISE", "NOISE_BOUNDS", "ORDER", "RECIPE_ID", "TEMPERATURE", "TIE_BREAK", "TOP_K",
            "TOP_P", "TWIN_CLASS", "VERSION", "constants", "digest", "draw_source_digest", "draw_source_files"]
