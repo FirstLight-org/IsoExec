@@ -126,5 +126,64 @@ def dualrail_attn(q, kv, lists, softmax_scale, *, sink=None, topk_length=None, e
     return out, lse
 
 
-__all__ = ["IMPL", "IMPL_SINK", "MAX_LIST_SLOTS", "PERSIST_MIN_ROWS", "dualrail_attn", "persist_admissible", "split_plan",
-           "SPLIT_MAX_ROWS"]
+#: The low-bit recipe of the same leaf (csrc/dualrail/lowbit.cuh, PROVENANCE.md "Low-bit recipe"): vLLM 0.33 mega
+#: attention's precision (NVFP4 compressed KV, FMA Q RoPE, non-FTZ softmax, FP32 inverse RoPE + FP8 output per 32 dims for
+#: ``wo_a``'s ``fp8_einsum``) on the leaf's schedule.
+IMPL_LOWBIT = "sm100_dsa_sparse_dualrail_lowbit_v1"
+QUANT_BYTES_FP4 = 288
+
+
+def alloc_lowbit_out(rows: int, heads: int, device):
+    """The low-bit leaf's output pair, vLLM's ``alloc_mega_attn_output`` layout: codes e4m3 ``[rows, heads/8, 4096]``
+    ((head h of a group, dim 32c + j) at ``c*256 + h*32 + j``) and UE8M0 scale words int32 ``[rows, heads/8, 32]``,
+    MN-major (stride 1 along rows over a ``ceil4(rows)`` allocation; byte ``h + 8c`` of the group's 128 bytes)."""
+    g = heads // 8
+    data = torch.empty((rows, g, 4096), dtype=torch.float8_e4m3fn, device=device)
+    aligned = (rows + 3) // 4 * 4
+    scale = torch.empty((g, 32, aligned), dtype=torch.int32, device=device).permute(2, 0, 1)[:rows]
+    return data, scale
+
+
+def dualrail_attn_lowbit(q, kv, lists, softmax_scale, *, rope, sink=None, topk_length=None, extra_kv=None,
+                         extra_lists=None, extra_topk_length=None, out=None, lse=None):
+    """``((codes, scales), lse)`` of the low-bit leaf (``IMPL_LOWBIT``): the per-row program of :func:`dualrail_attn`
+    (one chain per row over [window ; compressed] in list order, 64-slot tiles, rails, per-row lazy rescale; the
+    same plan selection, execution only) with the mega kernel's rounding points.
+
+    ``q`` bf16 [R, H, 512] with the RoPE tail NOT rotated (the leaf rotates it in the mega kernel's FMA form; H % 8 == 0);
+    ``kv`` the V4.1 FP8 window cache (uint8, 528-byte records) or bf16 [S, 512] (the decoded values, trainer forward);
+    ``extra_kv`` the compressed cache as V4.1 NVFP4 288-byte records (fp8 ``kv`` only); ``rope = (cos, sin, pos)``
+    always applied (the output's inverse RoPE in FP32 before the cast). ``out`` = :func:`alloc_lowbit_out`'s pair."""
+    r, h = q.shape[:2]
+    width = lists.shape[1] + (0 if extra_lists is None else extra_lists.shape[1])
+    if width > MAX_LIST_SLOTS:
+        raise ValueError(f"dual-rail leaf ({IMPL_LOWBIT}): a row list of {width} slots exceeds the declared single-chain "
+                         f"width {MAX_LIST_SLOTS}")
+    data, scale = alloc_lowbit_out(r, h, q.device) if out is None else out
+    lse = torch.empty((r, h), dtype=torch.float32, device=q.device) if lse is None else lse
+    if r == 0:
+        return (data, scale), lse
+    kvc = kv if kv.dtype == torch.bfloat16 else kv.reshape(-1)
+    ex = None if extra_kv is None else extra_kv.reshape(-1)
+    s = None if sink is None else sink.detach().float().contiguous()
+    tiles = lists.shape[1] // 64 + (0 if extra_lists is None else extra_lists.shape[1] // 64)
+    force = os.environ.get("ISOEXEC_DUALRAIL_PLAN")
+    persist = persist_admissible(lists, topk_length, True, True, extra_lists) and (
+        force == "persist" or (force is None and PERSIST_MIN_ROWS is not None and r >= PERSIST_MIN_ROWS))
+    split = None if (persist or force == "persist") else split_plan(r, tiles, h, kv.dtype != torch.bfloat16)
+    rc, rs, rpos = rope
+    rpos = rpos if (rpos.dtype == torch.int32 and rpos.is_contiguous()) else rpos.to(torch.int32).contiguous()
+    p_scr = v_scr = None
+    plan, tpc, nc = (2, 1, 4) if persist else ((0, 1, 4) if split is None else (1, split[0], split[1]))
+    if plan == 1:
+        p_scr = torch.empty((r, tiles, 4096), dtype=torch.float32, device=q.device)
+        v_scr = torch.empty((r, tiles, 65536), dtype=torch.uint8, device=q.device)
+    with torch.cuda.device(q.device):
+        extension("dualrail").dualrail_lowbit_fwd(q, kvc, lists, topk_length, ex, extra_lists, extra_topk_length, s,
+                                                  float(softmax_scale), data, scale, lse, rc, rs, rpos, plan, p_scr,
+                                                  v_scr, int(tpc), int(nc))
+    return (data, scale), lse
+
+
+__all__ = ["IMPL", "IMPL_SINK", "IMPL_LOWBIT", "MAX_LIST_SLOTS", "PERSIST_MIN_ROWS", "alloc_lowbit_out", "dualrail_attn",
+           "dualrail_attn_lowbit", "persist_admissible", "split_plan", "SPLIT_MAX_ROWS"]

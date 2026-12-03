@@ -26,6 +26,9 @@ RESCALE_THRESHOLD_V2 = 8.0
 #: one CTA per query row, no split; with the learned sink in its epilogue the sink form. Separate ids, no twin.
 IMPL_ID_SPARSE_DUALRAIL = "sm100_dsa_sparse_dualrail_v1"
 IMPL_ID_SPARSE_DUALRAIL_SINK = "sm100_dsa_sparse_dualrail_sink_v1"
+#: The low-bit form (csrc/dualrail/lowbit.cuh, PROVENANCE "Low-bit recipe"): the sink leaf's per-row program with the
+#: precision of vLLM 0.33's FLASHMLA_MEGA_ATTN_DSV41 (NVFP4 compressed KV, FP8 output in fp8_einsum's layout).
+IMPL_ID_SPARSE_DUALRAIL_LOWBIT = "sm100_dsa_sparse_dualrail_lowbit_v1"
 RESCALE_THRESHOLD_DUALRAIL = 6.0
 #: No twin class for any of them: nothing else implements these recipes (README.md preamble).
 TWIN_CLASS = ""
