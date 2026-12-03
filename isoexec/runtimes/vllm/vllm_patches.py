@@ -180,14 +180,18 @@ def patch_vllm_v2_sampler_logprobs_rowinv() -> bool:
         logger.warning("[isoexec] cannot hook vLLM Model Runner V2 compute_token_logprobs: %s", e)
         return False
     try:
-        from isoexec.ops.logprobs import integration as _rowinv_module
+        from isoexec.ops import logprobs as _logprobs_family
     except ImportError as e:
         print(f"[ISOEXEC-ROWINV-LOGPROB] V2 hook REFUSED: logprobs provider import failed ({e!r})", flush=True)
         return False
     from .scoring_temperature import prepare_logits, temperature_tensor
 
     def _rowinv_full_logprobs(*args, **kwargs):
-        return _rowinv_module.full_logprobs(*args, **kwargs)
+        # ``integration`` is a dispatched seam: reading it asks the device its capability, which creates a
+        # CUDA context. This function is installed in the PARENT (plugin registration, before vLLM forks its
+        # workers), so the seam is read on the first call -- in the worker -- and never at registration
+        # (ops/tests/test_fork_safety_cpu.py).
+        return _logprobs_family.integration.full_logprobs(*args, **kwargs)
 
     if not _install_vllm_v2_token_logprobs(v2_logprob, _rowinv_full_logprobs, prepare_logits, temperature_tensor):
         logger.warning("[isoexec] vLLM Model Runner V2 has no compute_token_logprobs; hook not installed")
