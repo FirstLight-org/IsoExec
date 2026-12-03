@@ -158,7 +158,8 @@ Upstream files changed locally (each listed with its edit in the manifest):
   entry point first gathers the group's setup counts and buffer sizes and, on a skew,
   raises `RendezvousSkewError` on every rank (the caller keeps the NCCL realization).
   The buffer, its handle and the single-rank path are otherwise upstream's.
-- The pruning edits listed in "Pruned to BF16".
+- The pruning edits listed in "Pruned to BF16" (the one FP8 GEMM of this copy is the restored block-scaled GEMM, see
+  "DeepSeek-V4.1 dense FP8 projection" below).
 
 ## Pruned to BF16
 
@@ -198,7 +199,8 @@ Kept:
 
 Dropped because they are FP8/FP4:
 
-- The FP8xFP4 GEMMs on SM100 (`sm100_fp8_fp4_gemm_1d1d`) and FP8 GEMMs on SM90
+- The FP8xFP4 GEMMs on SM100 (`sm100_fp8_fp4_gemm_1d1d`; its normal and m-grouped contiguous launchers are restored
+  for the V4.1 dense FP8 projection, see the end of this file) and FP8 GEMMs on SM90
   (`sm90_fp8_gemm_1d1d`, `sm90_fp8_gemm_1d2d`) with every `fp8_*`/`fp4_*` GEMM
   binding and alias, and `fp8_einsum`.
 - The FP8xFP4 MegaMoE (`sm100_fp8_fp4_mega_moe`, `fp8_fp4_mega_moe` and its
@@ -327,3 +329,28 @@ requires. Nothing is imported from an installed `deep_gemm` or from vLLM's bundl
    `moe/router_sm100/tests/test_route_mega_cpu.py`, then the GPU batteries of `mm/deepgemm_sm100`,
    `moe/deepseek_v41_sm100` and `moe/router_sm100` (`test_route_mega_gpu.py`; bits equal to the previous copy and to
    `route()` on every gated shape).
+
+## DeepSeek-V4.1 dense FP8 projection
+
+Caller: IsoExec `mm/deepseek_fp8_sm100/ops.py` (recipe `sm100_ckpt_actor`, native vLLM 0.33 MXFP8 precision,
+`docs/v41-native-precision.md`). Ported from GLM-5.3's GPU-validated copy (IsoExec-FL `pr/glm53-fp8-kernels`
+272c0302, commit 7d21f9b0) onto this revision; every edit is listed in the manifest.
+
+- Upstream's SM100 FP8 block-scaled GEMM (`impls/sm100_fp8_fp4_gemm_1d1d.cuh` and the normal / m-grouped contiguous
+  launchers of `jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp`) is restored from the pinned revision with IsoExec's
+  segment tree (`kNumSegments` in {1, 2, 4, 8}, `GemmDesc::fp8_segments`; one segment is upstream's program): each
+  policy segment is one block-scaled UMMA chain over ascending K from +0 in its own tensor-memory slot (log2(S) + 1
+  slots, progressive fold), and the segment roots are merged by the adjacent-pair FP32 tree (`__fadd_rn`) in the
+  epilogue before the one rounding of the store. The layout filter (`heuristics/sm100.hpp`) keeps only layouts whose
+  segment slots and SF columns fit tensor memory, and sizes the barriers for up to four slots.
+- Binding `fp8_ue8m0_gemm_nt(a, sfa, b, sfb, d, num_segments, grouped_layout, m_alignment, ensure_zero_padding,
+  compiled_dims, gran_k)` (`apis/gemm.hpp`, `_api.py`) takes pre-packed UE8M0 scales (int32, four bytes of ascending
+  K groups per word, MN-major, TMA-aligned) with a K granularity of 32 (V4.1's MXFP8, the default) or 128 (GLM).
+  Without `grouped_layout` it is the normal GEMM; with it, the m-grouped contiguous one.
+- `mx_quantize(x, rule, out)` (`apis/mx_quant.hpp`, `jit_kernels/impls/sm100_mx_quant.hpp`,
+  `impls/sm100_mx_quant.cuh`) is an IsoExec kernel derived from GLM's activation quantizer: BF16 rows to E4M3 codes and
+  packed UE8M0 scales per 32 channels, by rule 0 (FlashInfer `mxfp8_quantize`'s scale and code arithmetic, byte for
+  byte) or rule 1 (DeepGEMM's `QuantizeToFP8` epilogue rule on BF16 values). It follows upstream's JIT launch pattern
+  and compiles without fast math (`--fmad=false --ftz=false --prec-div=true --prec-sqrt=true`).
+- GLM's expert program (`impls/sm100_glm_fp8_moe.cuh`, its host file, `apis/glm_moe.hpp`) and its `config_k` edit of
+  the BF16 k-grouped GEMM are not part of this copy.

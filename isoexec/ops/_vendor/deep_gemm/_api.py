@@ -40,6 +40,9 @@ from ._C import (
 from ._C import (
     # BF16 GEMMs
     bf16_gemm_nt, bf16_gemm_nt_leaves,
+    # MXFP8 block-scaled chain GEMM (upstream's SM100 FP8 kernel with the IsoExec segment tree) and the native
+    # activation quantizers that feed it (DeepSeek-V4.1 low-bit)
+    fp8_ue8m0_gemm_nt, mx_quantize,
     m_grouped_bf16_gemm_nt_contiguous, m_grouped_bf16_gemm_nn_contiguous, k_grouped_bf16_gemm_tn_contiguous,
     # Einsum kernels (``bhr,hdr->bhd``)
     einsum,
