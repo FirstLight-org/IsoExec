@@ -180,29 +180,37 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
     }
     cutlass::arch::fence_barrier_init();
   }
-  if constexpr (CL == 1 && SPLIT > 1)
-    cute::cluster_arrive_relaxed();   // every peer's barriers initialised before the first remote arrive (waited
-                                      // below, after the TMEM allocation)
-  if constexpr (CL == 2) {
-    // the peer's barriers are initialised before any remote arrive; a cta_group::2 allocation is a pair protocol
-    // defined only once both CTAs have started
-    cute::cluster_arrive();
+  // Barrier init, then the cluster rendezvous: every peer's barriers are initialised (fence_barrier_init) before
+  // any remote arrive or 2-SM load, and a cta_group::2 allocation is a pair protocol defined only once both CTAs
+  // have started. CL = 2: every thread waits for it here. CL = 1 (SPLIT > 1): the loads are local, and the first
+  // remote operations are the producer's peers_free arrives after its last load and the epilogue's pushes; those
+  // warps wait just before them (fold_rendezvous, whole warps: a single lane's unaligned wait hangs). The producer
+  // then loads at once; the MMA warp allocates TMEM meanwhile and hands the base to the epilogue warps through
+  // named barrier 1 (its first UMMA waits for data).
+  if constexpr (CLS > 1)
+    cute::cluster_arrive_relaxed();
+  __syncthreads();
+  if constexpr (CL == 2)
     cute::cluster_wait();
-  }
+  auto fold_rendezvous = [] {   // every thread of the calling warp (.aligned)
+    if constexpr (CL == 1 && SPLIT > 1)
+      cute::cluster_wait();
+  };
+  uint32_t tmem_base = 0;
   if (warp == 1) {
-    __syncwarp();
     Allocator().allocate(int(p.tmem_cols), tmem_slot);
     Allocator().release_allocation_lock();
     asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
-  }
-  __syncthreads();
-  uint32_t tmem_base = 0;
-  if (warp >= 1) {
+    asm volatile("bar.arrive 1, %0;" ::"n"(32 * (kWarps - 1)) : "memory");   // warp 1 + the epilogue warps
+    __syncwarp();
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     tmem_base = ld_shared_u32(tmem_slot);
+  } else if (warp >= kEpi0) {
+    asm volatile("bar.sync 1, %0;" ::"n"(32 * (kWarps - 1)) : "memory");
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    tmem_base = ld_shared_u32(tmem_slot);
+    fold_rendezvous();
   }
-  if constexpr (CL == 1 && SPLIT > 1)
-    cute::cluster_wait();
   // Everything above touched only shared memory, TMEM and the kernel parameters.
   grid_dependency_wait();
   grid_dependents_launch();
@@ -242,7 +250,11 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
           }
         }
       }
-      if constexpr (SPLIT > 1) {
+    }
+    __syncwarp();
+    if constexpr (SPLIT > 1) {
+      fold_rendezvous();
+      if (lane == 0) {
         acc_full->wait(0);   // every UMMA of this CTA (pair) retired: its ring is free for the peers' shares
 #pragma unroll
         for (uint32_t q = 0; q < SPLIT; ++q)
@@ -369,7 +381,11 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
     }
     acc_full->wait(ring ? 1u : 0u);
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-    uint8_t *const epi_buf = smem + (warp - kEpi0) * kEpiBuf;
+    // SPLIT = 1: one staging buffer per (warp, 32-column slice) where they fit in the (consumed) ring, so no
+    // slice waits for the previous slice's TMA store to finish reading its buffer
+    constexpr uint32_t kSlices = (BN + 31u) / 32u;
+    constexpr bool kFresh = 4u * kSlices * kEpiBuf <= G::kRing;
+    uint8_t *const epi_buf = smem + (warp - kEpi0) * (kFresh ? kSlices * kEpiBuf : kEpiBuf);
     // SPLIT > 1: row lr is folded by peer q = lr / kRowsZ, into slot z (this CTA's segment group) of q's rows
     constexpr uint32_t kRowsZ = kRowsCta / SPLIT;
     const uint32_t valid = row0 >= p.M ? 0u : (p.M - row0 < kRowsCta ? p.M - row0 : kRowsCta);
@@ -407,7 +423,8 @@ __global__ void __maxnreg__(128) lite_kernel(Problem p, const __grid_constant__ 
         subtree32<4>(tmem_row + c, BN, raw);
       }
       if constexpr (SPLIT == 1) {
-        emit_slice(p, &cm, epi_buf, lane, raw, n0 + c, rbase, row, lim);
+        emit_slice(p, &cm, kFresh ? epi_buf + (c / 32u) * kEpiBuf : epi_buf, lane, raw, n0 + c, rbase, row, lim,
+                   !kFresh);
       } else if (lr < valid) {   // rows >= M are never folded
         if (owner == z) {
 #pragma unroll

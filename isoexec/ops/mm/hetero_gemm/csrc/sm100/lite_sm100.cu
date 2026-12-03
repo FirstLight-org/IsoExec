@@ -108,6 +108,10 @@ const std::vector<Config> &table() {
       HETERO_LITE_CFG(80, 2, 1, 32, 1, 200),   HETERO_LITE_CFG(96, 2, 1, 32, 1, 200),
       HETERO_LITE_CFG(160, 2, 1, 32, 1, 200),  HETERO_LITE_CFG(160, 2, 1, 32, 2, 200),
       HETERO_LITE_CFG(128, 2, 1, 32, 2, 200),
+      // narrow pair tiles for S = 1 columns of N <= 4352 (one K chain per output: more pairs, deep stages)
+      HETERO_LITE_CFG(32, 2, 1, 64, 1, 200),   HETERO_LITE_CFG(64, 2, 1, 64, 1, 200),
+      HETERO_LITE_CFG(32, 2, 1, 128, 1, 200),  HETERO_LITE_CFG(64, 2, 1, 128, 1, 200),
+      HETERO_LITE_CFG(64, 2, 1, 32, 1, 200),
   };
   return t;
 }

@@ -220,11 +220,12 @@ __device__ __forceinline__ uint32_t bf16x2(uint32_t lo, uint32_t hi) {
 //: leave through one TMA store; the rest are direct stores of the columns that exist.
 __device__ __forceinline__ void emit_slice(const Problem &p, const CUtensorMap *cm, uint8_t *buf, uint32_t lane,
                                            uint32_t (&raw)[32], uint32_t col, uint32_t rbase, uint32_t row,
-                                           uint32_t lim) {
+                                           uint32_t lim, bool reuse = true) {
   if (p.tma_store && lim == 32u) {
     // Stage this warp's 32 x 32 sub-tile in shared memory (lane = row, swizzled to the map's pattern) and let one
-    // TMA store write it; the map clips rows past M and columns past N.
-    if (lane == 0)
+    // TMA store write it; the map clips rows past M and columns past N. reuse: the buffer may still be read by
+    // this warp's previous store (false: a buffer of its own).
+    if (reuse && lane == 0)
       cute::tma_store_wait<0>();   // the previous store has finished reading the buffer
     __syncwarp();
     if (!p.f32out) {
