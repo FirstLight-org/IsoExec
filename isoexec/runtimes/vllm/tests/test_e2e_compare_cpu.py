@@ -1,0 +1,90 @@
+"""The end-to-end harness without an engine: the prompt manifest is fixed, and the comparer refuses a contract
+difference before it counts bits, and counts every kind of bit difference."""
+
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+from isoexec.runtimes.vllm.e2e import compare, prompts
+
+#: The manifest's SHA-256 at format 1: a change of the prompts is a change of every recorded result.
+MANIFEST_SHA256 = "b56daec05a07e366b720b5c9fd8434dedcc5734413fef2add28a965a17e58ecf"
+
+
+def test_the_manifest_is_fixed():
+    rows = prompts.prompts()
+    assert len(rows) == prompts.GSM8K_COUNT + prompts.RANDOM_COUNT
+    assert prompts.manifest_sha256(rows) == MANIFEST_SHA256
+    lens = sorted(len(r["ids"]) for r in rows if r["source"] == "random")
+    assert (lens[0], lens[-1]) == (prompts.RANDOM_MIN_LEN, prompts.RANDOM_MAX_LEN)
+    assert all(prompts.RANDOM_LOW <= t < prompts.RANDOM_HIGH for r in rows if r["source"] == "random" for t in r["ids"])
+    assert {r["source"] for r in rows[:16]} == {"gsm8k", "random"}       # every wave mixes the two halves
+
+
+def _side(tmp_path, name, reqs, **over):
+    worker = {"op_class_record": {"twin_class": "t", "recipes": {"mm": {"digest": "a"}}, "d_max": 4, "incomplete": False},
+              "switches": {"ISOEXEC_PIK_LEAVES": "4"}, "device": {"name": "B200", "uuid": "GPU-1"}}
+    meta = {"arm": "isoexec", "workers": [worker, copy.deepcopy(worker)], "checkpoint": {"shards": {"a": "1"}, "files": {}},
+            "prompts": {"sha256": "p"}, "sampling": {"max_tokens": 3, "logprobs": -1}, "engine": {},
+            "tree": {"commit": "c", "dirty_digest": None}, "check": {"concurrency": 128, "run_sha256": "r"},
+            "versions": {}}
+    for k, v in over.items():
+        meta[k] = v
+    d = tmp_path / name
+    d.mkdir()
+    (d / "manifest.json").write_text(json.dumps(meta))
+    (d / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in reqs))
+    return str(d)
+
+
+def _req(i, ids, lp, rows, sha):
+    return {"i": i, "source": "random", "index": i, "prompt_sha256": f"p{i}", "ids": ids, "lp_bits": lp,
+            "row_sha256": rows, "sha256": sha}
+
+
+def test_identical_sides_pass(tmp_path):
+    reqs = [_req(0, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s0")]
+    assert compare.main([_side(tmp_path, "a", reqs), _side(tmp_path, "b", reqs)]) == 0
+
+
+def test_every_kind_of_difference_is_counted(tmp_path):
+    a = [_req(0, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s0"), _req(1, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s1"),
+         _req(2, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s2")]
+    b = [_req(0, [1, 5, 3], [7, 6, 9], ["a", "x", "c"], "t0"),                      # tokens diverge at 1
+         _req(1, [1, 2, 3], [7, 8, 0], ["a", "b", "c"], "t1"),                      # one logprob bit pattern
+         _req(2, [1, 2, 3], [7, 8, 9], ["a", "b", "z"], "t2")]                      # one row hash only
+    out = tmp_path / "r.json"
+    assert compare.main([_side(tmp_path, "a", a), _side(tmp_path, "b", b), "--json", str(out)]) == 1
+    r = json.loads(out.read_text())["bits"]
+    assert [d["first"] for d in r["token_diverged"]] == [1]
+    assert (r["lp_mismatch_positions"], r["row_mismatch_positions"], r["equal_requests"]) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("arm", "native", "arm"),
+    ("checkpoint", {"shards": {"a": "2"}, "files": {}}, "checkpoint shards"),
+    ("prompts", {"sha256": "q"}, "prompt manifests"),
+])
+def test_a_contract_difference_is_refused_before_bits(tmp_path, field, value, reason):
+    reqs = [_req(0, [1], [7], ["a"], "s0")]
+    out = tmp_path / "r.json"
+    assert compare.main([_side(tmp_path, "a", reqs), _side(tmp_path, "b", reqs, **{field: value}),
+                         "--json", str(out)]) == 2
+    assert reason in json.loads(out.read_text())["refused"]
+
+
+def test_a_record_or_switch_difference_is_refused(tmp_path):
+    reqs = [_req(0, [1], [7], ["a"], "s0")]
+    base = _side(tmp_path, "a", reqs)
+    meta = json.loads((tmp_path / "a" / "manifest.json").read_text())
+    for name, edit, reason in (("d", lambda w: w["op_class_record"].update(d_max=8), "op_class.d_max"),
+                               ("s", lambda w: w["switches"].update(ISOEXEC_PIK_LEAVES="8"), "switches")):
+        workers = copy.deepcopy(meta["workers"])
+        for w in workers:
+            edit(w)
+        out = tmp_path / f"{name}.json"
+        assert compare.main([base, _side(tmp_path, name, reqs, workers=workers), "--json", str(out)]) == 2
+        assert reason in json.loads(out.read_text())["refused"]
