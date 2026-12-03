@@ -38,32 +38,106 @@ def test_sm100_extensions_compile_and_load():
     # (record_layout() asks the driver for occupancy and needs a device: not called here)
     for fn in ("prefill", "prefill_prepared", "decode", "decode_rows", "record_layout"):
         assert hasattr(core, fn), fn
-    # the deployed path of this side: the chunk-form sources with their chains on tcgen05, the policy's schedule,
-    # the Hopper execution's call surface -- and, instruction for instruction, the Hopper build's census with
-    # every wgmma replaced by one tcgen05.mma (UTCHMMA) and the mma.sync count unchanged
+    # the deployed path of this side: the chunk-form sources with their chains on tcgen05, the policy's schedule
+    # and the Hopper execution's call surface
     tc = _extension.core_tc()
     assert dict(tc.schedule()) == recipe.module_schedule() and "gdn_core_tc" in built["core_tc"]
     for fn in ("prefill", "decode", "record_layout", "schedule"):
         assert hasattr(tc, fn), fn
     cuobjdump = shutil.which("cuobjdump", path=os.path.join(cpp.CUDA_HOME, "bin"))
-    if cuobjdump:
-        import collections
-        import re
-        import subprocess
-
-        def census(path):
-            sass = subprocess.run([cuobjdump, "-sass", path], capture_output=True, text=True, check=True).stdout
-            return collections.Counter(re.findall(r"\b(HGMMA|UTCHMMA|HMMA\.16816\.F32\.BF16)\b", sass))
-
-        got = census(built["core_tc"])
-        assert got["HGMMA"] == 0 and got["UTCHMMA"] > 0 and got["HMMA.16816.F32.BF16"] > 0, got
-        try:
-            hop = census(hb.built_from(_extension.core_hopper()))
-        except Exception:  # noqa: BLE001 -- the sm_90a build is another test's subject
-            hop = None
-        if hop is not None:
-            assert got["UTCHMMA"] == hop["HGMMA"] and got["HMMA.16816.F32.BF16"] == hop["HMMA.16816.F32.BF16"], (got, hop)
+    cufilt = shutil.which("cu++filt", path=os.path.join(cpp.CUDA_HOME, "bin"))
+    if cuobjdump and cufilt:
+        _check_mma_census(cuobjdump, cufilt, hb, _extension, built["core_tc"])
     for fn in ("dot", "ew", "rn", "sweep"):
         assert hasattr(_extension.reference("sm100"), fn), fn
     print(f"\n[gdn sm_100a] compiled and loaded: {built}")
 
+
+#: The MMA census of the Blackwell-only translation units (kernels/core_sm100: ``_extension.TC_SOURCES`` minus
+#: ``HOPPER_SOURCES``), per kernel: ``census_of`` names the Hopper unit whose every kernel the unit also holds with
+#: the same census (each wgmma one tcgen05.mma, the mma.sync count unchanged); ``own`` lists every other kernel
+#: and its exact counts. A change of these kernels' MMA instructions is deliberate and updates this table.
+BLACKWELL_ONLY = {
+    # pass 1: the w and u chains as mma.sync K16 steps on register accumulators, no tensor-memory chain
+    "core_sm100/wy.cu": {"census_of": None, "own": {
+        f"wy_kernel<{save}, {full}>": {"HMMA": 128} for save in ("false", "true") for full in ("false", "true")}},
+    # the two-pass sweep: core_sm90/sweep.cu's state and output kernels (included as they are) and the register
+    # sweep ms_state_kernel<WPS, NS>, its delta and boundary chains on mma.sync
+    "core_sm100/pass2.cu": {"census_of": "core_sm90/sweep.cu", "own": {
+        "ms_state_kernel<4, 1>": {"HMMA": 32}, "ms_state_kernel<2, 2>": {"HMMA": 64},
+        "ms_state_kernel<1, 4>": {"HMMA": 128}}},
+}
+
+
+def _check_mma_census(cuobjdump, cufilt, hb, _extension, tc_path):
+    """Per translation unit and kernel: the units both builds share hold the Hopper build's kernels with every
+    wgmma (HGMMA) replaced by one tcgen05.mma (UTCHMMA) and the mma.sync (HMMA) count unchanged; the
+    Blackwell-only units hold exactly what BLACKWELL_ONLY states; the Blackwell build has no wgmma at all."""
+    import collections
+    import re
+    import subprocess
+    import tempfile
+
+    names = {"HGMMA": "HGMMA", "UTCHMMA": "UTCHMMA", "HMMA.16816.F32.BF16": "HMMA"}
+    pat = re.compile(r"\b(HGMMA|UTCHMMA|HMMA\.16816\.F32\.BF16)\b")
+
+    def kernel(mangled):
+        demangled = subprocess.run([cufilt, mangled], capture_output=True, text=True, check=True).stdout.strip()
+        name = demangled.removeprefix("void ")
+        name = name[:name.rindex("(")].split("::")[-1]           # drop the parameters and namespaces
+        name = name.replace("(bool)0", "false").replace("(bool)1", "true")
+        return name.replace("(int)", "")                          # e.g. ms_state_kernel<4, 1>
+
+    def census(so):        # {unit (source stem): {kernel: Counter}}
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run([cuobjdump, "-xelf", "all", so], cwd=d, capture_output=True, check=True)
+            out = {}
+            for cubin in sorted(os.listdir(d)):
+                sass = subprocess.run([cuobjdump, "-sass", os.path.join(d, cubin)], capture_output=True, text=True,
+                                      check=True).stdout
+                parts = re.split(r"\n\s*Function : (\S+)\n", sass)
+                out[cubin.split(".")[0]] = {
+                    kernel(f): collections.Counter(names[m] for m in pat.findall(body))
+                    for f, body in zip(parts[1::2], parts[2::2])}
+            return out
+
+    def stem(src):
+        return os.path.splitext(os.path.basename(src))[0]
+
+    tc_units = [s for s in _extension.TC_SOURCES if s.endswith(".cu")]
+    hop_units = [s for s in _extension.HOPPER_SOURCES if s.endswith(".cu")]
+    assert len({stem(s) for s in tc_units}) == len(tc_units), tc_units
+    only = [s for s in tc_units if s not in hop_units]
+    assert set(only) == set(BLACKWELL_ONLY), (only, sorted(BLACKWELL_ONLY))
+    got = census(tc_path)
+    assert set(got) == {stem(s) for s in tc_units}, sorted(got)
+    total = sum((c for unit in got.values() for c in unit.values()), collections.Counter())
+    assert total["HGMMA"] == 0 and total["UTCHMMA"] > 0 and total["HMMA"] > 0, total
+
+    def as_hopper(c):      # the Hopper census a Blackwell kernel stands for
+        return {"HGMMA": c["UTCHMMA"], "HMMA": c["HMMA"]}
+
+    def hop_view(c):
+        return {"HGMMA": c["HGMMA"], "HMMA": c["HMMA"]}
+
+    for src, want in BLACKWELL_ONLY.items():
+        unit = got[stem(src)]
+        own = {k: v for k, v in unit.items() if k in want["own"]}
+        assert {k: dict(v) for k, v in own.items()} == {k: dict(v) for k, v in want["own"].items()}, (src, own)
+    try:
+        hop = census(hb.built_from(_extension.core_hopper()))
+    except Exception:  # noqa: BLE001 -- the sm_90a build is another test's subject
+        return
+    for src in tc_units:
+        if src in hop_units:     # shared: kernel for kernel, the Hopper census with each wgmma one tcgen05.mma
+            mine, theirs = got[stem(src)], hop[stem(src)]
+            assert set(mine) == set(theirs), (src, sorted(set(mine) ^ set(theirs)))
+            for k in mine:
+                assert as_hopper(mine[k]) == hop_view(theirs[k]), (src, k, mine[k], theirs[k])
+        else:                    # Blackwell-only: the stated Hopper unit's kernels plus its own, nothing else
+            want = BLACKWELL_ONLY[src]
+            base = hop[stem(want["census_of"])] if want["census_of"] else {}
+            mine = got[stem(src)]
+            assert set(mine) == set(base) | set(want["own"]), (src, sorted(mine))
+            for k in base:
+                assert as_hopper(mine[k]) == hop_view(base[k]), (src, k, mine[k], base[k])
