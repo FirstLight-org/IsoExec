@@ -186,6 +186,14 @@ def _routed_act(routed_act) -> int:
     return ROUTED_ACTS[routed_act]
 
 
+def _no_shared_sf(ws: Workspace) -> torch.Tensor:
+    """prep's shared-expert SF operand of a workspace without the shared expert: empty, MN-major ``[0, H/128]``."""
+    t = ws.__dict__.get("_no_shared_sf")
+    if t is None:
+        t = ws.__dict__["_no_shared_sf"] = torch.empty((ws.hidden // 128, 0), dtype=torch.int32, device=ws.device).t()
+    return t
+
+
 def _call(ws: Workspace, rows_n, x, ids, weights, p: Packed, limit, act: int, y=None):
     """One MegaMoE launch on exactly ``rows_n`` rows per rank (real rows first, then padding) into ``y [rows_n, H]``."""
     dg, buf = _dg(), ws.buffer
@@ -202,12 +210,14 @@ def _call(ws: Workspace, rows_n, x, ids, weights, p: Packed, limit, act: int, y=
     if not real:
         x = torch.empty((0, ws.hidden), dtype=torch.bfloat16, device=ws.device)
         ids, weights = buf.x[:0], buf.x[:0]
+    shared = ws.num_shared > 0
     _io().prep_mxfp8(x, ids, weights, ws.top_k, rows_n, block, buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights,
-                     buf.shared_l1_acts_sf, ws.counter, PDL)
+                     buf.shared_l1_acts_sf if shared else _no_shared_sf(ws), ws.counter, PDL)
     prev = dg.get_pdl()
     dg.set_pdl(PDL)
     try:
-        dg.fp8_fp4_mega_moe(y, p.l1, p.l2, buf, shared_l1_weights=p.sl1, shared_l2_weights=p.sl2,
+        dg.fp8_fp4_mega_moe(y, p.l1, p.l2, buf, shared_l1_weights=p.sl1 if shared else None,
+                            shared_l2_weights=p.sl2 if shared else None,
                             activation_clamp=float(limit), isoexec_canonical=True, isoexec_routed_act=act)
     finally:
         dg.set_pdl(prev)
@@ -326,15 +336,15 @@ def experts_replicated(ws: ReplicatedWorkspace, x, ids, weights, p: Packed, *, l
 
 def expert_outputs(ws: Workspace, n: int) -> torch.Tensor:
     """The last call's per-(slot, row) BF16 unweighted expert outputs of this rank's first ``n`` rows: a view
-    ``[k + 1, n, H]`` of MegaMoE's combine buffer (slot k = the shared expert; a slot with id -1 holds stale bytes).
-    Valid until the next call on this workspace (single-chunk calls only)."""
-    buf, k, H, cap = ws.buffer.buffer, ws.top_k, ws.hidden, ws.cap
-    nbytes = (k + 1) * cap * H * 2
+    ``[k + s, n, H]`` of MegaMoE's combine buffer, ``s = ws.num_shared`` (slot k = the shared expert; a slot with id -1
+    holds stale bytes). Valid until the next call on this workspace (single-chunk calls only)."""
+    buf, k, H, cap, s = ws.buffer.buffer, ws.top_k, ws.hidden, ws.cap, ws.num_shared
+    nbytes = (k + s) * cap * H * 2
     total = int(_dg()._C.get_symm_buffer_size_for_mega_moe(ws.world, ws.E, cap, k, H, ws.intermediate, MMA_TYPE,
-                                                            "swiglu", 1)[0])
+                                                            "swiglu", s)[0])
     if n > cap or total > buf.numel():
         raise ValueError("expert_outputs: the call exceeds the workspace")
-    return buf[total - nbytes:total].view(torch.bfloat16).view(k + 1, cap, H)[:, :n]
+    return buf[total - nbytes:total].view(torch.bfloat16).view(k + s, cap, H)[:, :n]
 
 
 __all__ = ["IMPLEMENTATION", "MMA_TYPE", "Packed", "REPLICATED_ROWS", "ROUTED_ACTS", "ReplicatedWorkspace", "Workspace",

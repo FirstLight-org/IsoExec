@@ -300,6 +300,19 @@ def combine(rows, plan: RoutePlan, *, dtype=torch.bfloat16, out=None):
     return out
 
 
+def combine_lowbit(rows, index, ids, weights, shared, *, out=None):
+    """The weighted variant of ``combine``: the low-bit MegaMoE's canonical combine over rows read through ``index``
+    (``deepseek_v41_sm100.ep_lowbit``). Per token the live slots (``ids >= 0``) in ascending global expert id (equal
+    ids in slot order), ``acc = fma.rn.ftz(w, y, acc)`` from +0 in FP32, then ``bf16(bf16(acc) + shared)``.
+    ``rows [N, H]`` bf16, ``index [T, k]`` int32 (each slot's row), ``ids`` int32 / ``weights`` fp32 ``[T, >= k]``
+    (the first k columns, unit column stride), ``shared [T, H]`` bf16; returns ``[T, H]`` bf16."""
+    T, k = index.shape
+    if out is None:
+        out = torch.empty((T, shared.size(1)), dtype=torch.bfloat16, device=rows.device)
+    extension().combine_lowbit(rows, index, ids, weights, shared, out)
+    return out
+
+
 def shared_expert(x, gate, up, down, expert_gate=None):
     """The always-on expert: one fused gate/up projection, the GLU epilogue, then down.
 
@@ -354,6 +367,7 @@ __all__ = [
     "RoutePlan",
     "activation",
     "combine",
+    "combine_lowbit",
     "dispatch",
     "experts",
     "fc1",
