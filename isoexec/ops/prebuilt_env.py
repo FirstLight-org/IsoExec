@@ -73,7 +73,10 @@ def _nvcc_refusal_shim(where: str) -> str:
 #: list (``load,train`` for a run whose engine and trainer share one environment). :func:`seal` marks the point
 #: (``SEALED`` in the process environment); after it a DeepGEMM compile fails with ``SEALED`` naming the kernel,
 #: through a gate in front of nvcc that the JIT runs for every compile (``--version`` passes through, so every cache
-#: key is unchanged), and a Triton compile fails the same way in the cache manager, before the compiler runs.
+#: key is unchanged), and a Triton compile fails the same way in the cache manager, before the compiler runs. A
+#: Triton or torch extension refusal is ``prebuilt.JitSealed``, which no ``except Exception`` fallback absorbs; a
+#: DeepGEMM refusal reaches Python as the JIT's own ``RuntimeError`` (nvcc exited non-zero), so a fallback that
+#: caught ``Exception`` around a DeepGEMM call would hide it and run its other path.
 ENV_SEAL = "ISOEXEC_DG_JIT_SEAL"
 SEALED = "ISOEXEC_DG_JIT_SEALED"
 SEAL_POINTS = ("load", "serve", "train")

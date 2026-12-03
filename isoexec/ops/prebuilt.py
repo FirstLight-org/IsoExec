@@ -123,8 +123,11 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
-class JitSealed(RuntimeError):
-    """A Triton kernel or torch extension compiled after the process's ``ISOEXEC_DG_JIT_SEAL`` point."""
+class JitSealed(BaseException):
+    """A Triton kernel or torch extension compiled after the process's ``ISOEXEC_DG_JIT_SEAL`` point. Not an
+    ``Exception``: code that falls back when a kernel fails (pik's P2P transport to NCCL, its vec and fused-kernel
+    admissions, schedule benches) catches ``Exception``, and a sealed run that absorbed a refusal would run another
+    path than the unsealed one instead of failing. The process dies naming the kernel."""
 
 
 def _triton_sealed():
