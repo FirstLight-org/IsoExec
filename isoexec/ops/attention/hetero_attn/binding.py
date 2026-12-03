@@ -132,11 +132,11 @@ class Side:
         return ok and G >= 2 and -(-Sq * G // 128) * Hkv < -(-Sq // 128) * Hq
 
     def prefer_decode(self, B: int, Sq: int, Sk: int, Hq: int, Hkv: int) -> bool:
-        """upstream ``prefer_decode`` at causal, SEG = recipe.SEG_KEYS (its measured route tables, both devices)."""
+        """upstream ``prefer_decode`` at causal and the bound SEG (its measured route tables, both devices)."""
         rows = Sq * (Hq // Hkv)
         if rows > DECODE_MAX_ROWS:
             return False
-        seg, border, items = recipe.SEG_KEYS, Sk, B * Hkv
+        seg, border, items = recipe.segment_span(recipe.HEAD_DIM), Sk, B * Hkv
         if self.arch == "sm90":
             if items > 8 and self.sm90_pack(Sq, Hq, Hkv) and (rows >= 128 or (rows >= 64 and items >= 256)):
                 return False
@@ -157,13 +157,13 @@ class Side:
     # ------------------------------------------------------------------ the call
     def attention(self, q, k, v, *, scale: float, impl: str = "auto", out=None, lse=None, seg_keys: int | None = None,
                   causal: bool = True, variant: int | None = None):
-        """One rectangle -> ``(out, lse)``. ``seg_keys`` / ``variant`` / ``causal`` default to the recipe's
+        """One rectangle -> ``(out, lse)``. ``seg_keys`` (default: the bound span, ``recipe.segment_span``) / ``variant`` / ``causal`` default to the recipe's
         (the overrides exist for the cross-device hash corpus, which also covers SEG = 0 and variant B)."""
         check_operands(q, k, v, impl)
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
         B, Sq, Hq, _ = q.shape
         Sk, Hkv = k.shape[1], k.shape[2]
-        seg = recipe.SEG_KEYS if seg_keys is None else int(seg_keys)
+        seg = recipe.segment_span(recipe.HEAD_DIM) if seg_keys is None else int(seg_keys)
         if seg < 0 or seg % recipe.KEY_TILE:
             raise UnsupportedAttention(f"seg_keys must be 0 or a positive multiple of {recipe.KEY_TILE} (got {seg})")
         var = recipe.VARIANT_ARG if variant is None else int(variant)
@@ -218,7 +218,7 @@ class Side:
         T, Hq, D = q.shape
         Hkv = k.shape[-2]
         nseq = int(cu_seqlens_q.shape[0]) - 1
-        seg = recipe.SEG_KEYS if seg_keys is None else int(seg_keys)
+        seg = recipe.segment_span(D) if seg_keys is None else int(seg_keys)
         tile = recipe.KEY_TILES.get(D, recipe.KEY_TILE)
         if seg < 0 or seg % tile:
             raise UnsupportedAttention(f"seg_keys must be 0 or a positive multiple of the {tile}-key tile (got {seg})")

@@ -139,9 +139,10 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
     """Reproduce the committed B200 hashes on this device.
 
     Per record: the reference, the arch prefill kernel, the decode kernel (where it applies) and ``auto``, at the
-    record's SEG, mask and exp variant. Records that are the recipe's configuration (causal, variant ``mufu``, and
+    record's SEG, mask and exp variant. Records that are upstream's configuration (causal, variant ``mufu``, and
     SEG 8192 or no row past 8192 keys, where SEG 8192 and SEG infinity are the same program) also go through
-    IsoExec's cores: the paged core as a prefill of B sequences (shuffled 16-token pages), as a chunked prefill,
+    IsoExec's cores, bound to upstream's span (``recipe.bound_span(recipe.SEG_KEYS)``: the deployment's span is
+    the schedule policy's, which no B200 has hashed yet): the paged core as a prefill of B sequences (shuffled 16-token pages), as a chunked prefill,
     as a decode step (the last query row of each sequence), and the packed core when Sq == Sk.
     """
     recs = corpus.oracle()
@@ -189,35 +190,40 @@ def oracle(side: Side, *, select=None, progress=None) -> dict:
         recipe_config = (r["causal"] and r["variant"] == recipe.VARIANT and Sq <= Sk
                          and (r["seg_keys"] == recipe.SEG_KEYS or (r["seg_keys"] == 0 and Sk <= recipe.SEG_KEYS)))
         if recipe_config:
-            via_paged += 1
-            o = ref[0]
-            kc, vc, table = corpus.paged(k.reshape(B * Sk, Hkv, D), v.reshape(B * Sk, Hkv, D), [Sk] * B, 16, seed=n)
-            got = paged_call(side, q.reshape(B * Sq, Hq, D), kc, vc, table, [Sq] * B, [Sk] * B, r["softmax_scale"])
-            t.eq(got.view(B, Sq, Hq, D), o, f"{cid}:paged_core")
-            t.eq(got.view(B, Sq, Hq, D), r["out_o"], f"{cid}:paged_core_hash")
-            cut = Sq // 3                                           # chunked prefill: the last Sq - cut queries
-            got = paged_call(side, q[:, cut:].reshape(-1, Hq, D), kc, vc, table, [Sq - cut] * B, [Sk] * B,
-                             r["softmax_scale"])
-            t.eq(got.view(B, Sq - cut, Hq, D), o[:, cut:], f"{cid}:paged_core_chunked")
-            got = paged_call(side, q[:, -1].contiguous(), kc, vc, table, [1] * B, [Sk] * B, r["softmax_scale"])
-            t.eq(got, o[:, -1], f"{cid}:paged_core_decode")
-            # the same three engine calls over whole-tile pages: the kernels read the cache in place
-            kc, vc, table = corpus.paged(k.reshape(B * Sk, Hkv, D), v.reshape(B * Sk, Hkv, D), [Sk] * B,
-                                         recipe.PAGE_MULTIPLE, seed=n, garbage="hostile", stacked=True)
-            got = paged_call(side, q.reshape(B * Sq, Hq, D), kc, vc, table, [Sq] * B, [Sk] * B, r["softmax_scale"])
-            t.eq(got.view(B, Sq, Hq, D), r["out_o"], f"{cid}:paged_core_in_kernel_hash")
-            got = paged_call(side, q[:, cut:].reshape(-1, Hq, D), kc, vc, table, [Sq - cut] * B, [Sk] * B,
-                             r["softmax_scale"])
-            t.eq(got.view(B, Sq - cut, Hq, D), o[:, cut:], f"{cid}:paged_core_in_kernel_chunked")
-            got = paged_call(side, q[:, -1].contiguous(), kc, vc, table, [1] * B, [Sk] * B, r["softmax_scale"])
-            t.eq(got, o[:, -1], f"{cid}:paged_core_in_kernel_decode")
-            if Sq == Sk:
-                via_packed += 1
-                po, pl = cores.packed_fwd(side, q.reshape(B * Sq, Hq, D), k.reshape(B * Sk, Hkv, D),
-                                          v.reshape(B * Sk, Hkv, D), _cu([Sq] * B, q.device), r["softmax_scale"])
-                t.eq(po.view(B, Sq, Hq, D), r["out_o"], f"{cid}:packed_core_hash")
-                t.eq(pl.view(B, Sq, Hq).permute(0, 2, 1), r["out_lse"], f"{cid}:packed_core_lse_hash")
-            del kc, vc
+            span = recipe.bound_span(recipe.SEG_KEYS)
+            span.__enter__()
+            try:
+                via_paged += 1
+                o = ref[0]
+                kc, vc, table = corpus.paged(k.reshape(B * Sk, Hkv, D), v.reshape(B * Sk, Hkv, D), [Sk] * B, 16, seed=n)
+                got = paged_call(side, q.reshape(B * Sq, Hq, D), kc, vc, table, [Sq] * B, [Sk] * B, r["softmax_scale"])
+                t.eq(got.view(B, Sq, Hq, D), o, f"{cid}:paged_core")
+                t.eq(got.view(B, Sq, Hq, D), r["out_o"], f"{cid}:paged_core_hash")
+                cut = Sq // 3                                           # chunked prefill: the last Sq - cut queries
+                got = paged_call(side, q[:, cut:].reshape(-1, Hq, D), kc, vc, table, [Sq - cut] * B, [Sk] * B,
+                                 r["softmax_scale"])
+                t.eq(got.view(B, Sq - cut, Hq, D), o[:, cut:], f"{cid}:paged_core_chunked")
+                got = paged_call(side, q[:, -1].contiguous(), kc, vc, table, [1] * B, [Sk] * B, r["softmax_scale"])
+                t.eq(got, o[:, -1], f"{cid}:paged_core_decode")
+                # the same three engine calls over whole-tile pages: the kernels read the cache in place
+                kc, vc, table = corpus.paged(k.reshape(B * Sk, Hkv, D), v.reshape(B * Sk, Hkv, D), [Sk] * B,
+                                             recipe.PAGE_MULTIPLE, seed=n, garbage="hostile", stacked=True)
+                got = paged_call(side, q.reshape(B * Sq, Hq, D), kc, vc, table, [Sq] * B, [Sk] * B, r["softmax_scale"])
+                t.eq(got.view(B, Sq, Hq, D), r["out_o"], f"{cid}:paged_core_in_kernel_hash")
+                got = paged_call(side, q[:, cut:].reshape(-1, Hq, D), kc, vc, table, [Sq - cut] * B, [Sk] * B,
+                                 r["softmax_scale"])
+                t.eq(got.view(B, Sq - cut, Hq, D), o[:, cut:], f"{cid}:paged_core_in_kernel_chunked")
+                got = paged_call(side, q[:, -1].contiguous(), kc, vc, table, [1] * B, [Sk] * B, r["softmax_scale"])
+                t.eq(got, o[:, -1], f"{cid}:paged_core_in_kernel_decode")
+                if Sq == Sk:
+                    via_packed += 1
+                    po, pl = cores.packed_fwd(side, q.reshape(B * Sq, Hq, D), k.reshape(B * Sk, Hkv, D),
+                                              v.reshape(B * Sk, Hkv, D), _cu([Sq] * B, q.device), r["softmax_scale"])
+                    t.eq(po.view(B, Sq, Hq, D), r["out_o"], f"{cid}:packed_core_hash")
+                    t.eq(pl.view(B, Sq, Hq).permute(0, 2, 1), r["out_lse"], f"{cid}:packed_core_lse_hash")
+                del kc, vc
+            finally:
+                span.__exit__(None, None, None)
         if progress is not None and n % 20 == 0:
             progress(f"  attention oracle: {n} records, {t.checks} checks, {len(t.bad)} failed")
     return t.done(records=n, records_in_bundle=len(recs), records_through_paged_core=via_paged,
@@ -246,6 +252,8 @@ INVARIANCE_GEOMETRIES = ((8, 2, corpus.BOUNDARY_LENS), (4, 4, corpus.SHORT_LENS)
 INVARIANCE_GEOMETRIES_27B = ((24, 4, corpus.SHORT_LENS_64, 256), (12, 2, corpus.SHORT_LENS_64, 256),
                              (6, 1, corpus.BOUNDARY_LENS + (63, 64, 65), 256))
 #: ratios that are not powers of two at head dim 128, and head dim 256 at power-of-two ratios
+#: lengths one below / at / one past the segment boundaries of every policy span: run under each ``bound_span``
+INVARIANCE_GEOMETRIES_SPANS = ((8, 2, corpus.POLICY_LENS), (12, 2, corpus.POLICY_LENS, 256))
 INVARIANCE_GEOMETRIES_V2 = ((12, 2, corpus.SHORT_LENS), (6, 2, corpus.SHORT_LENS), (8, 8, corpus.SHORT_LENS_64, 256),
                             (16, 4, corpus.SHORT_LENS_64, 256), (8, 1, corpus.SHORT_LENS_64, 256))
 
@@ -257,6 +265,7 @@ def invariance(side: Side, *, geometries=INVARIANCE_GEOMETRIES, progress=None, s
         dim = rest[0] if rest else D
         scale = dim ** -0.5
         tile = recipe.KEY_TILES[dim]
+        span = recipe.segment_span(dim)                                      # the bound SEG (policy, or a test binding)
         rectangles = recipe.rectangle_refuse_reason(dim, Hq, Hkv) is None    # the vendored dense kernels' geometry
         tag = f"h{Hq}x{Hkv}" + ("" if dim == D else f"d{dim}")
         lens = list(lens)
@@ -316,8 +325,8 @@ def invariance(side: Side, *, geometries=INVARIANCE_GEOMETRIES, progress=None, s
             t.eq(paged_call(side, q, kc, vc, table, lens, lens, scale), ref, f"{tp}:prefill")
             # chunked prefill / prefix-cache continuation: the first `cut` tokens are already cached
             for name, cut_of in (("third", lambda L: L // 3), ("all_but_last", lambda L: L - 1),
-                                 ("after_first", lambda L: min(1, L - 1)), ("seg_minus_1", lambda L: min(L - 1, 8191)),
-                                 ("seg", lambda L: min(L - 1, 8192)), ("seg_plus_1", lambda L: min(L - 1, 8193)),
+                                 ("after_first", lambda L: min(1, L - 1)), ("seg_minus_1", lambda L: min(L - 1, span - 1)),
+                                 ("seg", lambda L: min(L - 1, span)), ("seg_plus_1", lambda L: min(L - 1, span + 1)),
                                  ("tile", lambda L: min(L - 1, tile)), ("page_multiple", lambda L: (L - 1) // page * page)):
                 cuts = [cut_of(L) for L in lens]
                 idx = torch.cat([torch.arange(starts[b] + cuts[b], starts[b + 1]) for b in range(B)]).to(dev)
@@ -616,6 +625,102 @@ def capture(side: Side, *, Hq: int = 8, Hkv: int = 2, head_dim: int = D, progres
     return t.done(replays=replays)
 
 
+def bounds(side: Side, *, geometries=((8, 2, 128), (16, 4, 128), (12, 2, 256), (6, 1, 256)),
+           k_lens=(300, 1000, 2100, 129, 5000), understated_impls=("arch", "decode"), progress=None) -> dict:
+    """The host bounds ``max_seqlen_q`` / ``max_seqlen_k`` size grids and workspaces only.
+
+    * OVERSTATING them changes no bit (exact, 2x, the engine's ``max_model_len`` at capture, 131072), for every
+      kernel, packed and paged, prefill and decode.
+    * UNDERSTATING ``max_seqlen_k`` is loud and memory safe: the rows (out and lse) of a sequence with more keys
+      than the bound are NaN -- never the attention over a truncated prefix -- and every other sequence of the
+      batch keeps its bits."""
+    t = _Tally("host bounds (attention)")
+    k_lens = list(k_lens)
+    for gi, (Hq, Hkv, dim) in enumerate(geometries):
+        scale = dim ** -0.5
+        tag = f"h{Hq}x{Hkv}d{dim}"
+        _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=8_000_009 * (gi + 1), D=dim)
+        dev = k.device
+        kc, vc, table = corpus.paged(k, v, k_lens, recipe.PAGE_MULTIPLE, seed=gi, garbage="hostile", stacked=True)
+        for name, q_lens in (("prefill", k_lens), ("decode", [1] * len(k_lens)), ("continuation", [min(L, 70) for L in k_lens])):
+            T = int(sum(q_lens))
+            q = corpus.packed([T], Hq, Hkv, seed=8_100_009 * (gi + 1), D=dim)[0]
+            want_o, want_l = dense_reference(side, q, k, v, q_lens, k_lens, scale)
+            cu_q, cu_k, used = _cu(q_lens, dev), _cu(k_lens, dev), _i32(k_lens, dev)
+            starts = np.concatenate([[0], np.cumsum(q_lens)])
+            for impl in varlen_impls(max(q_lens), Hq, Hkv):
+                for mk in (max(k_lens), 2 * max(k_lens), 16384, 131072):
+                    for mq in (max(q_lens), 4 * max(q_lens)):
+                        if impl in ("decode", "auto") and mq * (Hq // Hkv) > DECODE_MAX_ROWS and name != "prefill":
+                            continue                      # (the bound, not the data, decides the decode kernel's limit)
+                        o, lse = side.varlen(q, k, v, cu_q, cu_k, None, scale=scale, max_seqlen_q=mq, max_seqlen_k=mk, impl=impl)
+                        t.eq(o, want_o, f"{tag}:{name}:{impl}:packed:mq{mq}:mk{mk}:out")
+                        t.eq(lse, want_l, f"{tag}:{name}:{impl}:packed:mq{mq}:mk{mk}:lse")
+                        o, lse = side.varlen(q, kc, vc, cu_q, used, table, scale=scale, max_seqlen_q=mq, max_seqlen_k=mk, impl=impl)
+                        t.eq(o, want_o, f"{tag}:{name}:{impl}:paged:mq{mq}:mk{mk}:out")
+                        t.eq(lse, want_l, f"{tag}:{name}:{impl}:paged:mq{mq}:mk{mk}:lse")
+                if impl not in understated_impls:
+                    continue
+                for mk in (1000, 2048, 128):
+                    o, lse = side.varlen(q, kc, vc, cu_q, used, table, scale=scale, max_seqlen_q=max(q_lens), max_seqlen_k=mk,
+                                         impl=impl)
+                    for b, L in enumerate(k_lens):
+                        rows = slice(int(starts[b]), int(starts[b + 1]))
+                        what = f"{tag}:{name}:{impl}:understated_mk{mk}:seq{b}(L={L})"
+                        t.checks += 1
+                        if L > mk:
+                            if not (bool(torch.isnan(o[rows].float()).all()) and bool(torch.isnan(lse[rows]).all())):
+                                t.bad.append(f"{what}:not_all_nan")
+                        elif not (torch.equal(o[rows].view(torch.int16), want_o[rows].view(torch.int16))
+                                  and torch.equal(lse[rows].view(torch.int32), want_l[rows].view(torch.int32))):
+                            t.bad.append(f"{what}:other_sequence_changed")
+            del q
+        if progress is not None:
+            progress(f"  attention bounds {tag}: {t.checks} checks so far, {len(t.bad)} failed")
+        del k, v, kc, vc
+        torch.cuda.empty_cache()
+    return t.done(geometries=len(geometries))
+
+
+#: (head dims' prefill module switch, value, default): every one is OWNERSHIP -- how rows are grouped into work tiles
+#: (PackGQA), whether a row's segments run in one CTA or one CTA each (fold / split), how O is stored, how items map
+#: to CTAs. None may change a bit.
+OWNERSHIP_SWITCHES = {
+    "sm90": (("set_pack", 0, -1), ("set_pack", 1, -1), ("set_split", 0, -1), ("set_split", 1, -1), ("set_tma_store", False, True)),
+    "sm100": (("set_varlen_compact", 0, 1), ("set_varlen_compact", 2, 1), ("set_varlen_max_group", 2, 16),
+              ("set_varlen_persist_causal", 2, 0)),
+}
+OWNERSHIP_GEOMETRIES = ((8, 2, VARLEN_SHORT, True), (12, 2, VARLEN_SHORT, False), (12, 2, VARLEN_SHORT, True, 256),
+                        (6, 1, VARLEN_SHORT, False, 256), (8, 2, VARLEN_LENS, False), (6, 1, VARLEN_LENS, False, 256))
+
+
+def ownership(side: Side, *, geometries=OWNERSHIP_GEOMETRIES, progress=None) -> dict:
+    """``in_kernel`` (kernel == literal reference, bitwise) again with each ownership switch of this side's prefill
+    kernel forced away from its default: unpacked and packed GQA, fold and split of multi-segment rows, the
+    per-row O store, the CTA mappings."""
+    t = _Tally("ownership switches (attention)")
+    mod = side.arch_ext_v2()
+    done = []
+    for name, value, default in OWNERSHIP_SWITCHES[side.arch]:
+        if not hasattr(mod, name):
+            t.bad.append(f"{name}:missing_from_the_module")
+            continue
+        getattr(mod, name)(value)
+        try:
+            try:
+                out = in_kernel(side, geometries=geometries)
+                t.checks += out["checks"]
+            except Failures as e:
+                t.checks += 1
+                t.bad.append(f"{name}({value}): {str(e)[:600]}")
+        finally:
+            getattr(mod, name)(default)
+        done.append(f"{name}({value})")
+        if progress is not None:
+            progress(f"  attention ownership {name}({value}): {t.checks} checks so far, {len(t.bad)} failed")
+    return t.done(switches=done)
+
+
 def accuracy(side: Side, *, geometries=((8, 2, 128), (12, 2, 128), (24, 4, 256), (12, 2, 256), (6, 1, 256), (8, 8, 256)),
              lens=(1, 5, 63, 64, 65, 129, 300, 1000), tol_out: float = 0.02, tol_lse: float = 2e-3) -> dict:
     """The literal reference against float64 softmax attention (tolerance, not bits): what makes the head-dim-256
@@ -652,32 +757,49 @@ def accuracy(side: Side, *, geometries=((8, 2, 128), (12, 2, 128), (24, 4, 256),
 # ----------------------------------------------------------------------------- IsoExec scenarios
 
 
-def scenarios(side: Side, *, only=None) -> dict:
+def scenarios(side: Side, *, only=None, spans=None) -> dict:
+    """The IsoExec scenarios (trainer packed forward; mixed decode step over the paged cache) on this device, at
+    the bound span (``spans=None``) or at each of ``spans`` (``"bundle"``: every span the twin bundle holds --
+    the schedule policy's for every declarable target batch, and upstream's 8192), compared with the hashes the
+    Hopper side committed for that span."""
     t = _Tally("scenarios (attention)")
-    got = corpus.run_scenarios(side, only=only)
-    for sid, rec in got.items():
-        t.checks += 1
-        if not rec["decode_equals_packed_rows"]:
-            t.bad.append(f"{sid}:decode_step_vs_packed_rows")
-        t.checks += 1
-        if not rec.get("decode_rectangles_equal_packed_rows", True):
-            t.bad.append(f"{sid}:decode_step_on_rectangles_vs_packed_rows")
     bundle = corpus.twin_bundle()
-    compared = 0
-    if bundle is not None:
-        if bundle["recipe"] != recipe.record():
-            raise Failures(f"the twin bundle was written under recipe {bundle['recipe']}, this tree is "
-                           f"{recipe.record()}; rewrite it on Hopper (hetero_attn/corpus.py --write)")
+    if bundle is not None and bundle.get("recipe") != recipe.numerics_record():
+        raise Failures(f"the twin bundle was written under recipe {bundle.get('recipe')}, this tree is "
+                       f"{recipe.numerics_record()}; rewrite it on Hopper (hetero_attn/corpus.py --write)")
+    if spans == "bundle":
+        spans = corpus.bundle_spans()
+    compared = records = 0
+    done = []
+    for span in ([None] if spans is None else spans):
+        if span is None:
+            got = corpus.run_scenarios(side, only=only)
+        else:
+            with recipe.bound_span(span):
+                got = corpus.run_scenarios(side, only=only)
+        records += len(got)
         for sid, rec in got.items():
-            want = bundle["records"].get(sid)
+            at = recipe.segment_span(rec["head_dim"]) if span is None else span
+            tag = f"span{at}:{sid}"
+            done.append(at)
+            t.checks += 1
+            if not rec["decode_equals_packed_rows"]:
+                t.bad.append(f"{tag}:decode_step_vs_packed_rows")
+            t.checks += 1
+            if not rec.get("decode_rectangles_equal_packed_rows", True):
+                t.bad.append(f"{tag}:decode_step_on_rectangles_vs_packed_rows")
+            if bundle is None:
+                continue
+            want = bundle["spans"].get(str(at), {}).get(sid)
             if want is None:
-                t.bad.append(f"{sid}:missing_from_twin_bundle")
+                t.bad.append(f"{tag}:missing_from_twin_bundle")
                 continue
             for key, value in rec.items():
                 compared += 1
-                t.eq(str(value), str(want.get(key)), f"{sid}:{key}_vs_h100_bundle")
-    return t.done(records=len(got), twin_bundle_hashes_compared=compared, twin_bundle_present=bundle is not None)
+                t.eq(str(value), str(want.get(key)), f"{tag}:{key}_vs_h100_bundle")
+    return t.done(records=records, spans=sorted(set(done)), twin_bundle_hashes_compared=compared,
+                  twin_bundle_present=bundle is not None)
 
 
-__all__ = ["Failures", "accuracy", "capture", "dense_reference", "in_kernel", "invariance", "oracle", "paged_call", "scenarios",
+__all__ = ["Failures", "accuracy", "bounds", "capture", "ownership", "dense_reference", "in_kernel", "invariance", "oracle", "paged_call", "scenarios",
            "varlen_packed", "varlen_paged"]

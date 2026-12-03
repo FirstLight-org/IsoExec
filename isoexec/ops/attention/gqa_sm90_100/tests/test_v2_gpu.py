@@ -57,6 +57,16 @@ def test_kernels_equal_the_reference_bitwise(name):
     assert out["checks"] > 1500
 
 
+def test_ownership_switches_change_no_bit():
+    """PackGQA on / off at every ratio (6 and 3 included) and both head dims, fold / split of multi-segment rows,
+    the per-row output store: kernel == literal reference under each."""
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.ownership(_side(), progress=print)
+    print(f"\n[gqa_sm90_100] OWNERSHIP: {out}")
+    assert len(out["switches"]) == 5 and out["checks"] > 5 * 2000
+
+
 @pytest.mark.parametrize("name", ["27B", "V2"])
 def test_invariance_matrix_v2(name):
     """trainer rows == paged prefill == chunked prefill == continuation == decode rows; batch size, row
@@ -68,6 +78,36 @@ def test_invariance_matrix_v2(name):
     assert out["checks"] > (150 if name == "27B" else 250)
     if name == "27B":
         assert {"h24x4d256:tp2", "h24x4d256:tp4", "h12x2d256:tp2"} <= set(out["head_shard_tp_cases"])
+
+
+@pytest.mark.parametrize("span", [640, 1280, 2560, 5120, 10240, 8192])
+def test_invariance_at_every_policy_span(span):
+    """Every span the schedule policy can bind (target batch 1-4 ... none / >= 64) and upstream's 8192: lengths
+    one below / at / one past each segment boundary, 1 to 33 segments per row, both head dims."""
+    from isoexec.ops.attention import hetero_recipe as recipe
+    from isoexec.ops.attention.hetero_attn import battery
+
+    with recipe.bound_span(span):
+        out = battery.invariance(_side(), geometries=battery.INVARIANCE_GEOMETRIES_SPANS, seed0=span)
+    print(f"\n[gqa_sm90_100] INVARIANCE span {span}: {out}")
+    assert out["checks"] > 120
+
+
+def test_scenarios_at_every_span_equal_the_committed_bundle():
+    from isoexec.ops.attention.hetero_attn import battery, corpus
+
+    out = battery.scenarios(_side(), spans="bundle")
+    print(f"\n[gqa_sm90_100] SCENARIOS per span: {out}")
+    assert out["spans"] == list(corpus.bundle_spans()) and out["twin_bundle_present"]
+    assert out["twin_bundle_hashes_compared"] >= 6 * len(corpus.SCENARIOS) * 8
+
+
+def test_host_bounds_change_no_bit_and_an_understated_bound_is_loud():
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.bounds(_side(), progress=print)
+    print(f"\n[gqa_sm90_100] BOUNDS: {out}")
+    assert out["checks"] > 700
 
 
 @pytest.mark.parametrize("hq,hk", [(12, 2), (6, 1)])
@@ -107,12 +147,28 @@ def test_the_class_serves_the_27b_attention(monkeypatch, hq, hk):
                          block_table=table, max_seqlen_q=max(lens), max_seqlen_k=max(lens), scale=scale, out=eng)
         assert _eq(eng, want)
         assert not _op_class.fell_back()
-        qg, kg, vg = (t.clone().requires_grad_(True) for t in (q, k, v))
-        out = bound.fn(qg, kg, vg, cu, max(lens), scale)
-        assert _eq(out.detach(), want)
-        out.float().square().sum().backward()
-        for grad in (qg.grad, kg.grad, vg.grad):
-            assert grad is not None and torch.isfinite(grad.float()).all() and grad.float().abs().sum() > 0
+        # backward (FA3's, on the saved out and lse; not a cross-device twin) vs float64 autograd, on short rows
+        short = [5, 65, 129, 300, 1]
+        qs, ks, vs, cus = corpus.packed(short, hq, hk, seed=2728, D=256)
+        qg, kg, vg = (t.clone().requires_grad_(True) for t in (qs, ks, vs))
+        out = bound.fn(qg, kg, vg, cus, max(short), scale)
+        assert _eq(out.detach(), battery.dense_reference(_side(), qs, ks, vs, short, short, scale)[0])
+        dout = torch.randn(out.shape, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16).cuda()
+        out.backward(dout)
+        qd, kd, vd = (t.double().requires_grad_(True) for t in (qs, ks, vs))
+        outs, at, rep = [], 0, hq // hk
+        for L in short:
+            a = qd[at:at + L].permute(1, 0, 2)
+            b = kd[at:at + L].repeat_interleave(rep, dim=1).permute(1, 0, 2)
+            c = vd[at:at + L].repeat_interleave(rep, dim=1).permute(1, 0, 2)
+            sc = torch.matmul(a, b.transpose(-1, -2)) * scale
+            sc = sc.masked_fill(torch.triu(torch.ones(L, L, dtype=torch.bool, device="cuda"), 1), float("-inf"))
+            outs.append(torch.matmul(torch.softmax(sc, dim=-1), c).permute(1, 0, 2))
+            at += L
+        (torch.cat(outs) * dout.double()).sum().backward()
+        for name, got, exact in zip("qkv", (qg.grad, kg.grad, vg.grad), (qd.grad, kd.grad, vd.grad)):
+            rel = (got.double() - exact).norm().item() / exact.norm().item()
+            assert rel < 2e-2, (name, rel)
     finally:
         _dispatch._assert_proven.cache_clear()
         _resolve._registry.cache_clear()

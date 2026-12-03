@@ -179,7 +179,9 @@ packed token-major in `Q [T, Hq, D]`, and `k_b` keys; its queries are right-alig
 at token `j mod page` of block `table[b][j / page]`; `page` a multiple of the key tile, so a tile is one
 contiguous run). Lengths, borders and block ids are read on the device; the host passes upper bounds only
 (they size grids and workspaces and change no bit; a sequence whose key count exceeds the bound it was
-given is written as NaN, never truncated), so a call is recordable in a CUDA graph. `lse` is `[T, Hq]`.
+given is written as NaN, never truncated: the Hopper prefill kernel and the decode kernel, tested; the
+sm_100a prefill kernel clamps the bound to what the tables can address and does not write NaN yet), so a
+call is recordable in a CUDA graph. `lse` is `[T, Hq]`.
 
 A row's program is §2 on (its query, its keys `[0, B)`, `scale_log2`, SEG), unchanged. What changes is the
 memory behind the columns of a row's last tile at and past `k_b`: §2.1 lets a dense call read value rows
@@ -234,11 +236,46 @@ Cost: 25 % more max / rescale points per key than FA3's 80 on Hopper (the measur
 `gqa_sm90` is in the integration's STATUS).
 
 GQA packing stays ownership (§2.5) at every `Hq / Hkv`: a ratio that is not a power of two (the 27B
-model's 6) runs the same per-row program. The decode kernel and Hopper's unpacked prefill take any ratio;
-the Blackwell prefill kernel serves it as several launches over the same KV head (6 = 4 + 2).
+model's 6) runs the same per-row program. The decode kernel takes any ratio; Hopper's prefill kernel packs
+any ratio 2…16 into its 128-row work tiles through a row map (or runs unpacked: a switch, same bits); the
+Blackwell prefill kernel serves a ratio as head-group launches over the same KV head (6 = 4 + 2).
+
+### 2.9 SEG is the schedule policy's (IsoExec, 2026-12-02; part of `hetero_attn_segtree_v2`)
+In an IsoExec deployment SEG is not §2.6's policy 2 constant. It is the output of IsoExec's numerical
+schedule policy (`isoexec/ops/schedule_policy.py`, rule 3) for the softmax reducer, evaluated once per
+process from **one reducer specification shared by both architectures** and the launch's declarations
+(`isoexec/ops/attention/hetero_recipe.py`); the kernels still take SEG as a parameter and are unchanged.
+
+| reducer specification (both devices) | value | why |
+|---|---|---|
+| block `b` | the key tile `T(D)` (128; 64 at head dim 256) | the unit of §2.3 |
+| workers | **132 SMs** = min(H100 132, B200 148) | the policy: "the deployment takes the minimum over its devices" |
+| `min_segment` | 512 keys | H100, decode kernel, lone 10240-key row: 512 and 640 equal, 256 1.1–1.3× slower, 128 1.6–2.1× slower; B200: `gqa_sm100`'s measured value for its own kernels (not measured for this class there) |
+| `max_segments` | 16 | `gqa_sm100`'s B200 cap; does not bind on H100 at the declared context |
+| occupancy | `target batch × model KV heads × 1 SM` | the decode kernel runs one CTA per (sequence, KV head, segment) |
+| lanes | 8 | the row sum's eight streams (§2.3 step 7) |
+| merge | adjacent tree | §2.6 step 3 is that tree (CPU test: the counter's parenthesization == the level tree, n = 1…129) |
+
+Declarations: longest context `n = 10240` keys, model KV heads 2 (the smallest release model), and the
+optional target batch (`ISOEXEC_TARGET_BATCH`). Then `p = max(1, 132 // occupancy)` (1 with no target
+batch), `G = pow2floor(min(p, 16, n // 512))`, `SEG = b · ceil(n / (b·G))`:
+
+| target batch | none, or ≥ 64 (deployment: 512) | 32 | 16 | 8 | 1–4 |
+|---|---|---|---|---|---|
+| G | 1 | 2 | 4 | 8 | 16 |
+| SEG (both head dims) | 10240 | 5120 | 2560 | 1280 | 640 |
+
+Rows longer than the declared context are served exactly, with more segments of the same SEG (§2.6 step
+1). The bound SEG is in the recipe digest and the op-class record, so an engine and a trainer launched
+with different declarations refuse each other instead of disagreeing in bits. What §2.6 gave as the
+reason for a constant (raising a context limit never changes bits) is given up deliberately: the
+declared context and target batch are now part of what two parties must agree on, as for every other
+IsoExec reducer. `SEG = 8192` stays reachable as a test binding (`hetero_recipe.bound_span(8192)`), under
+which upstream's B200 bundle validates the kernels and cores; no B200 has hashed the policy spans yet
+(the H100-written twin bundle `oracle/h100_attn_isoexec.json` holds every span of the table and 8192).
 
 ## 3. Change control
 Any change to a row of §1–§2 is a recipe version bump and must be landed in this file, in the
 reference kernels (`gemm/reference`, `attention/reference`) and in both arch kernels in the same commit.
-IsoExec's copy of this file (`hetero_attn/v2/kernels/RECIPE.md`) adds §2.7–§2.8; the upstream text is
+IsoExec's copy of this file (`hetero_attn/v2/kernels/RECIPE.md`) adds §2.7–§2.9; the upstream text is
 `hetero_attn/kernels/RECIPE.md`, byte for byte.

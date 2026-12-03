@@ -156,6 +156,8 @@ def signed_zero_values(v: torch.Tensor, lens) -> torch.Tensor:
 #: segment (1 and 2 of them)
 BOUNDARY_LENS = (1, 2, 5, 127, 128, 129, 1000, 4097, 8191, 8192, 8193, 16383, 16384, 16385)
 SHORT_LENS = (1, 3, 127, 129, 300, 2000, 8200)
+#: one below / at / one past a segment boundary of each policy span (640, 1280, 2560, 5120, 10240), 1 to 3 segments
+POLICY_LENS = (1, 639, 640, 641, 1279, 1280, 1281, 1921, 2559, 2560, 2561, 5119, 5120, 5121, 10239, 10240, 10241)
 SHORT_LENS_64 = (1, 3, 63, 64, 65, 127, 129, 300, 2000, 8200)
 #: (id, Hq, Hkv, lens, softmax scale[, head dim = 128]). New scenarios are appended: a scenario's inputs are seeded
 #: by its index, so the hashes of the earlier ones are comparable across bundle rewrites.
@@ -175,10 +177,13 @@ SCENARIOS = (
     ("d256_h8x8", 8, 8, SHORT_LENS_64, 256 ** -0.5, 256),
     ("d256_h8x2", 8, 2, SHORT_LENS_64, 256 ** -0.5, 256),
     ("d256_h8x1_scale_0p05", 8, 1, SHORT_LENS_64, 0.05, 256),
+    # lengths around the segment boundaries of every span the schedule policy yields (640 ... 10240)
+    ("h8x2_policy_spans", 8, 2, POLICY_LENS, D ** -0.5),
+    ("d256_h12x2_policy_spans", 12, 2, POLICY_LENS, 256 ** -0.5, 256),
 )
 #: decode steps hashed per scenario: for each sequence, the query at these positions (clipped to the sequence)
-DECODE_POSITIONS = (0, 126, 127, 128, 8190, 8191, 8192, 16383, 16384)
-DECODE_POSITIONS_64 = (0, 62, 63, 64, 126, 127, 128, 8190, 8191, 8192, 16383, 16384)
+DECODE_POSITIONS = (0, 126, 127, 128, 638, 639, 640, 5119, 5120, 8190, 8191, 8192, 10238, 10239, 10240, 16383, 16384)
+DECODE_POSITIONS_64 = (0, 62, 63, 64) + DECODE_POSITIONS[1:]
 
 
 def decode_batch(lens, positions=DECODE_POSITIONS):
@@ -234,20 +239,32 @@ def run_scenarios(side, only=None) -> dict:
     return out
 
 
-def write_twin_bundle() -> dict:
-    """Hash the scenarios on this Hopper device and write ``TWIN_BUNDLE``."""
+def bundle_spans() -> tuple[int, ...]:
+    """The spans the twin bundle holds: every span the schedule policy yields over the target batches a launch
+    may declare, and upstream's 8192 (the test binding the B200 bundle was hashed at)."""
+    return tuple(sorted({s for d in recipe.HEAD_DIMS for s in recipe.policy_spans(d)} | {recipe.SEG_KEYS}))
+
+
+def write_twin_bundle(progress=print) -> dict:
+    """Hash the scenarios on this Hopper device at every span of ``bundle_spans()`` and write ``TWIN_BUNDLE``."""
     from isoexec.ops.attention.hetero_attn import binding
 
     side = binding.side("sm90")
     side.require_device()
     props = torch.cuda.get_device_properties(0)
+    spans = {}
+    for span in bundle_spans():
+        with recipe.bound_span(span):
+            spans[str(span)] = run_scenarios(side)
+        progress(f"  span {span}: {len(spans[str(span)])} scenarios hashed")
     bundle = {
         "suite": "isoexec_hetero_attn_scenarios",
         "written_by": "gqa_sm90_100 (python -m isoexec.ops.attention.hetero_attn.corpus --write)",
         "env": {"gpu": props.name, "sm": f"{props.major}{props.minor}", "torch": torch.__version__,
                 "torch_cuda": torch.version.cuda},
-        "recipe": recipe.record(),
-        "records": run_scenarios(side),
+        "recipe": recipe.numerics_record(),
+        "schedule": {k: v for k, v in recipe.schedule().items() if k not in ("seg_keys", "target_batch")},
+        "spans": spans,
     }
     TWIN_BUNDLE.write_text(json.dumps(bundle, indent=0, sort_keys=True) + "\n")
     return bundle
@@ -263,4 +280,5 @@ if __name__ == "__main__":
     if sys.argv[1:] != ["--write"]:
         raise SystemExit("usage: python -m isoexec.ops.attention.hetero_attn.corpus --write   (on an sm90 device)")
     written = write_twin_bundle()
-    print(f"wrote {TWIN_BUNDLE} ({len(written['records'])} records, recipe digest {written['recipe']['recipe_digest']})")
+    print(f"wrote {TWIN_BUNDLE} (spans {list(written['spans'])}, {sum(len(r) for r in written['spans'].values())} "
+          f"records, recipe {written['recipe']})")

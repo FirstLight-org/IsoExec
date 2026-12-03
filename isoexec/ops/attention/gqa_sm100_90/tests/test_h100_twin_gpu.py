@@ -87,6 +87,14 @@ def test_kernels_equal_the_reference_bitwise_v2(name):
     assert out["checks"] > 1500
 
 
+def test_ownership_switches_change_no_bit():
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.ownership(_side(), progress=print)
+    print(f"\n[gqa_sm100_90] OWNERSHIP: {out}")
+    assert len(out["switches"]) == 4 and out["checks"] > 4 * 2000
+
+
 @pytest.mark.parametrize("name", ["27B", "V2"])
 def test_invariance_matrix_v2(name):
     from isoexec.ops.attention.hetero_attn import battery
@@ -105,13 +113,34 @@ def test_capture_at_the_27b_rank_geometries(hq, hk):
     assert out["replays"] >= 15
 
 
+@pytest.mark.parametrize("span", [640, 1280, 2560, 5120, 10240, 8192])
+def test_invariance_at_every_policy_span(span):
+    from isoexec.ops.attention import hetero_recipe as recipe
+    from isoexec.ops.attention.hetero_attn import battery
+
+    with recipe.bound_span(span):
+        out = battery.invariance(_side(), geometries=battery.INVARIANCE_GEOMETRIES_SPANS, seed0=span)
+    print(f"\n[gqa_sm100_90] INVARIANCE span {span}: {out}")
+    assert out["checks"] > 120
+
+
+def test_host_bounds_change_no_bit_and_an_understated_bound_is_loud():
+    from isoexec.ops.attention.hetero_attn import battery
+
+    # (the sm_100a prefill kernel does not write NaN for an understated bound yet: RECIPE 2.7; the decode kernel does)
+    out = battery.bounds(_side(), understated_impls=("decode",), progress=print)
+    print(f"\n[gqa_sm100_90] BOUNDS: {out}")
+    assert out["checks"] > 600
+
+
 def test_scenarios_equal_the_hopper_written_bundle():
     from isoexec.ops.attention.hetero_attn import battery, corpus
 
     assert corpus.twin_bundle() is not None, "oracle/h100_attn_isoexec.json is missing: nothing to be a twin of"
-    out = battery.scenarios(_side())
+    out = battery.scenarios(_side(), spans="bundle")       # every policy span, and upstream's 8192
     print(f"\n[gqa_sm100_90] SCENARIOS vs H100: {out}")
-    assert out["twin_bundle_hashes_compared"] >= 100
+    assert out["spans"] == list(corpus.bundle_spans())
+    assert out["twin_bundle_hashes_compared"] >= 6 * len(corpus.SCENARIOS) * 8
 
 
 def test_the_seam_resolves_and_backward_runs(monkeypatch):

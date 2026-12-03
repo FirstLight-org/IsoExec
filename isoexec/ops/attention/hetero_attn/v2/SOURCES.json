@@ -20,11 +20,11 @@
  "files": [
   {
    "file": "RECIPE.md",
-   "sha256": "b047685ebc993b62044f28f5655ddfea817c628d5567b87f74f757d8d50f2017",
+   "sha256": "e02c2e80997c6b6cb0b436cca96ff54d2f7b80d54b7fb34c8f3e91906ab1df0d",
    "upstream_path": "kernels/RECIPE.md",
    "upstream_sha256": "85f87ef19749078e700bfdc4c83db90c9909e59b8b0e0342d54ed20e78fff8a9",
    "status": "modified",
-   "reason": "IsoExec: adds 2.7 (variable-length / paged calls: ownership; what the columns past a sequence's keys hold) and 2.8 (recipe hetero_attn_segtree_v2: head dim 256 with a 64-key numerical tile, the decision and its reasons; any Hq / Hkv). Sections 1-2.6 and 3 are upstream's text with cross-references added."
+   "reason": "IsoExec: adds 2.7 (variable-length / paged calls: ownership; what the columns past a sequence's keys hold), 2.8 (recipe hetero_attn_segtree_v2: head dim 256 with a 64-key numerical tile, the decision and its reasons; any Hq / Hkv) and 2.9 (SEG from IsoExec's schedule policy at one reducer specification for both devices). Sections 1-2.6 and 3 are upstream's text with cross-references added."
   },
   {
    "file": "attention/common/hetero_segtree.cuh",
@@ -49,11 +49,11 @@
   },
   {
    "file": "attention/decode/ext.cu",
-   "sha256": "ff2c0fcbb56808cbb0a35659368267481bdfb6fc5934f8381409e3f304b9916a",
+   "sha256": "fd4cef6d4f85195acf1ad69efaefbd03e7fab84fdf94b452cbfe6091ac290af7",
    "upstream_path": "kernels/attention/decode/ext.cu",
    "upstream_sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
    "status": "modified",
-   "reason": "IsoExec: variable-length entry point hetero_attn_fwd_varlen (work item = sequence x kv head x segment, K/V tiles by TMA straight from the paged or packed cache, lengths read on the device, CUDA-graph capturable) and head dim 256 (key tile 64). Dense entries kept as wrappers."
+   "reason": "IsoExec: variable-length entry point hetero_attn_fwd_varlen (work item = sequence x kv head x segment, K/V tiles by TMA straight from the paged or packed cache, lengths read on the device, CUDA-graph capturable) and head dim 256 (key tile 64). Dense entries kept as wrappers. A sequence with more keys than the host bound max_seqlen_k gets NaN rows (out and lse) instead of a result over truncated segments."
   },
   {
    "file": "attention/reference/ext.cu",

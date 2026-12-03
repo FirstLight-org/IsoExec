@@ -65,7 +65,8 @@
 //       q, out [T, Hq, D] bf16; lse [T, Hq] fp32; int32 metadata on the device
 //       paged   k, v [blocks, page, Hkv, D], block_table [nseq, nb], seq_k [nseq] keys per sequence
 //       packed  k, v [Tk, Hkv, D], block_table None, seq_k [nseq + 1] cumulative key offsets
-//       max_seqlen_q / max_seqlen_k: host upper bounds (grid, workspace); overstating them changes no bit.
+//       max_seqlen_q / max_seqlen_k: host upper bounds (grid, workspace); overstating them changes no bit. A
+//       sequence with more keys than max_seqlen_k gets NaN rows (out and lse): loud, never a truncated result.
 //   hetero_attn_fwd(q, k, v, out, lse, causal, scale_log2_bits, variant)              == seg_keys 0 (v1), dense
 //   hetero_attn_fwd_seg(q, k, v, out, lse, causal, scale_log2_bits, variant, seg_keys)                   dense
 // Requires (query tokens of a sequence) * (Hq / Hkv) <= 256 (decode / spec-decode shapes).
@@ -131,6 +132,7 @@ struct Params {
   VarlenDesc vl;       // vl.cu_q == nullptr: dense rectangle (Sq, Sk below; block = batch index)
   int Sq, Sk;          // dense only
   int kcap;            // paged: keys a block-table row can address (memory safety of the table read)
+  int max_k;           // varlen: the host bound max_seqlen_k (sized nseg); a sequence with more keys is POISONED
   int Hq, Hkv, ratio;
   int seg_tiles;       // SEG / T, or a huge value for SEG = 0 (infinity)
   int nseg;            // workspace segment stride = segments of the longest possible row (host bound)
@@ -147,8 +149,16 @@ __device__ __forceinline__ SeqInfo item_seq(const Params& p, int b) {
     return s;
   }
   s = seq_info(p.vl, b);
-  if (s.k_len > p.kcap) s.k_len = p.kcap;
+  // The host understated max_seqlen_k for this sequence: its segments would not fit the workspace stride. Fail
+  // loudly instead of truncating: the sequence is served as one without keys (border 0: no key is read, the
+  // tested no-key path) and that path's store writes NaN instead of +0 / -inf (item_poisoned).
+  if (s.k_len > p.max_k) s.k_len = 0;
+  else if (s.k_len > p.kcap) s.k_len = p.kcap;
   return s;
+}
+/** The sequence has more keys than the host bound max_seqlen_k: its rows are NaN (out and lse). */
+__device__ __forceinline__ bool item_poisoned(const Params& p, int b) {
+  return p.vl.cu_q != nullptr && seq_info(p.vl, b).k_len > p.max_k;
 }
 /** TMA coordinates (key, block) of the sequence's keys [key0, key0 + n) (one box: never crosses a page). */
 __device__ __forceinline__ KvCoord item_coord(const Params& p, const SeqInfo& s, int b, int key0) {
@@ -242,6 +252,7 @@ __global__ void __launch_bounds__(Cfg<D, NWG, DEEP>::kThreads, Cfg<D, NWG, DEEP>
   // ---- work item (CTA-uniform; everything about its lengths is read here, on the device)
   const int ks = blockIdx.x, hkv = blockIdx.y / p.nrb, b = blockIdx.z;
   const SeqInfo si = item_seq(p, b);
+  const bool dead = item_poisoned(p, b);
   const int rows = si.q_len * p.ratio;               // packed rows of the item
   const int rb0 = (blockIdx.y % p.nrb) * 16 * NWG;   // this CTA's packed rows [rb0, rb0 + 16 NWG)
   if (rb0 >= rows) return;                           // no row of the sequence here
@@ -503,8 +514,10 @@ __global__ void __launch_bounds__(Cfg<D, NWG, DEEP>::kThreads, Cfg<D, NWG, DEEP>
       if (ks == 0) {
 #pragma unroll
         for (int nn = 0; nn < kNw; ++nn)
-          *reinterpret_cast<uint32_t*>(p.out + orow * D + 8 * (kNw * warp + nn) + 2 * qd) = 0u;
-        if (warp == 0 && qd == 0) p.lse[lse_index(p, si, b, i, h)] = -CUDART_INF_F;
+          *reinterpret_cast<uint32_t*>(p.out + orow * D + 8 * (kNw * warp + nn) + 2 * qd) =
+              dead ? 0x7FC07FC0u : 0u;  // poisoned sequence: bf16 NaN pair
+        if (warp == 0 && qd == 0)
+          p.lse[lse_index(p, si, b, i, h)] = dead ? __uint_as_float(0x7FC00000u) : -CUDART_INF_F;
       }
       continue;
     }
@@ -582,6 +595,7 @@ __global__ void __launch_bounds__(RCfg<D, NW, SLOTS, IPC>::kThreads, 1)
   const int ks = blockIdx.x, hkv = blockIdx.y / p.nrb, b = blockIdx.z * IPC + item;
   if (b >= p.nseq) return;
   const SeqInfo si = item_seq(p, b);
+  const bool dead = item_poisoned(p, b);
   const int rows = si.q_len * p.ratio;
   const int rb0 = (blockIdx.y % p.nrb) * 16 * NW;  // the item's packed rows [rb0, rb0 + 16 NW)
   if (rb0 >= rows) return;
@@ -852,8 +866,9 @@ __global__ void __launch_bounds__(RCfg<D, NW, SLOTS, IPC>::kThreads, 1)
     if (n_r == 0) {  // no valid key (§2.2): +0 / -inf, written by the k = 0 item
       if (ks == 0) {
 #pragma unroll
-        for (int nn = 0; nn < kNn; ++nn) *reinterpret_cast<uint32_t*>(p.out + orow * D + 8 * nn + 2 * qd) = 0u;
-        if (qd == 0) p.lse[lse_index(p, si, b, i, h)] = -CUDART_INF_F;
+        for (int nn = 0; nn < kNn; ++nn)
+          *reinterpret_cast<uint32_t*>(p.out + orow * D + 8 * nn + 2 * qd) = dead ? 0x7FC07FC0u : 0u;
+        if (qd == 0) p.lse[lse_index(p, si, b, i, h)] = dead ? __uint_as_float(0x7FC00000u) : -CUDART_INF_F;
       }
       continue;
     }
@@ -897,7 +912,7 @@ __global__ void __launch_bounds__(128) decode_combine_kernel(const Params p) {
   const int border = seq_border(si, i, p.vl.causal);
   int n_r = border <= 0 ? 0 : (border - 1) / kT / p.seg_tiles + 1;
   if (n_r <= 1) return;  // written by the leaf
-  if (n_r > p.nseg) n_r = p.nseg;  // only if the caller understated max_seqlen_k: stay inside the workspace
+  if (n_r > p.nseg) n_r = p.nseg;  // unreachable (item_seq serves such a sequence without keys); memory safety
   const float scale_log2 = p.scale_log2;
   auto merge = [scale_log2](LaneNode<D>& a, const LaneNode<D>& c) {
     const MergeScales s = merge_scales(a.M, c.M, scale_log2);
@@ -1189,6 +1204,7 @@ void hetero_attn_fwd_varlen(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   p.vl.nseq = int(nseq);
   p.vl.causal = causal ? 1 : 0;
   p.kcap = std::numeric_limits<int>::max();
+  p.max_k = int(std::min<int64_t>(max_seqlen_k, std::numeric_limits<int>::max()));
   if (paged) {
     const torch::Tensor& bt = *block_table;
     TORCH_CHECK(meta_ok(bt) && bt.dim() == 2 && bt.size(0) == nseq && (bt.size(1) <= 1 || bt.stride(1) == 1),
@@ -1251,7 +1267,7 @@ void hetero_attn_fwd_seg(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
   p.out = reinterpret_cast<uint16_t*>(out.data_ptr());
   p.lse = lse.data_ptr<float>();
   p.vl.nseq = B; p.vl.causal = causal ? 1 : 0;  // vl.cu_q == nullptr: dense
-  p.Sq = Sq; p.Sk = Sk; p.kcap = Sk;
+  p.Sq = Sq; p.Sk = Sk; p.kcap = Sk; p.max_k = std::numeric_limits<int>::max();
   p.nseq = B; p.Hq = Hq; p.Hkv = Hkv; p.ratio = ratio;
   p.seg_tiles = seg_keys == 0 ? (1 << 30) : int(seg_keys / tile);
   const int ntiles = (Sk + tile - 1) / tile;
