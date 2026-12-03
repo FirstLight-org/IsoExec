@@ -117,7 +117,7 @@ __device__ __forceinline__ void paged_quant_write_row(
 __global__ void __launch_bounds__(256) pool_varlen_kernel(
         const float *proj, const int *cu_q, const int *p0s, const float *state, const int *slot, const int *g_seq,
         const int *g_k, int64_t groups, int ratio, const float *w, float eps, bf16 *out, int *valid, int *cidx,
-        int64_t slot_stride) {
+        int64_t slot_stride, bool fp32_pool) {
     pdl::begin();
     constexpr int E = 16;
     const int lane = threadIdx.x & 31;
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(256) pool_varlen_kernel(
             const float pj = expf(rowp[j][512 + c] - maximum) / denominator;
             result += pj * rowp[j][c];
         }
-        v[i] = bf16r(result);
+        v[i] = fp32_pool ? result : bf16r(result);     // low-bit recipe: the FP32 pooled value (native)
     }
     const float inv = rms_inv<512>(row_sum_squares<E>(v), eps);
     bf16 *o = out + g * 512 + lane * E;
@@ -702,7 +702,7 @@ __global__ void __launch_bounds__(128) rms_quant_5120_kernel(
 __global__ void __launch_bounds__(512) pool_varlen_wide_kernel(
         const float *proj, const int *cu_q, const int *p0s, const float *state, const int *slot, const int *g_seq,
         const int *g_k, int64_t groups, int ratio, const float *w, float eps, bf16 *out, int *valid, int *cidx,
-        int64_t slot_stride) {
+        int64_t slot_stride, bool fp32_pool) {
     pdl::begin();
     constexpr int E = 16;
     const int64_t g = blockIdx.x;
@@ -732,7 +732,7 @@ __global__ void __launch_bounds__(512) pool_varlen_wide_kernel(
     }
     __shared__ float pooled[512];
     __shared__ float inv_sh;
-    pooled[c] = bf16r(result);
+    pooled[c] = fp32_pool ? result : bf16r(result);    // low-bit recipe: the FP32 pooled value (native)
     __syncthreads();
     if (c < 32) {
         float v[E];
@@ -761,7 +761,8 @@ __global__ void __launch_bounds__(512) comp_post_kernel(
         const float *proj, const int *cu_q, const int *p0s, float *state, const int *slot, const int *g_seq,
         const int *g_k, int64_t groups, int ratio, const float *w, float eps, bf16 *out, int *valid, int *cidx,
         int64_t slot_stride, int *gpos, const int *cbt, int64_t cbt_stride, int cper, int64_t *dest,
-        const int *ibt, int64_t ibt_stride, int64_t *idest, const float *cosv, const float *sinv, uint8_t *pool) {
+        const int *ibt, int64_t ibt_stride, int64_t *idest, const float *cosv, const float *sinv, uint8_t *pool,
+        bool fp32_pool) {
     pdl::begin();
     constexpr int E = 16;
     const int64_t g = blockIdx.x;
@@ -797,7 +798,7 @@ __global__ void __launch_bounds__(512) comp_post_kernel(
             const float pj = expf(row(j)[512 + c] - maximum) / denominator;
             result += pj * row(j)[c];
         }
-        pooled[c] = bf16r(result);
+        pooled[c] = fp32_pool ? result : bf16r(result);    // low-bit recipe: the FP32 pooled value (native)
         __syncthreads();
         if (c < 32) {
             float v[E];
@@ -881,7 +882,7 @@ void paged_quant_write(int64_t kind, const torch::Tensor &x, const c10::optional
 void pool_varlen(const torch::Tensor &proj, const torch::Tensor &cu_q, const torch::Tensor &p0, const torch::Tensor &state,
                  const torch::Tensor &slot, const torch::Tensor &g_seq, const torch::Tensor &g_k, int64_t ratio,
                  const torch::Tensor &w, double eps, torch::Tensor &out, torch::Tensor &valid, torch::Tensor &cidx,
-                 bool wide) {
+                 bool wide, bool fp32_pool) {
     TORCH_CHECK(proj.scalar_type() == at::kFloat && proj.is_contiguous() && proj.size(-1) == 1024);
     // slots may be strided (block-chunk KV placement); each slot's [ratio, 1024] rows are dense
     TORCH_CHECK(state.scalar_type() == at::kFloat && state.dim() == 3 && state.size(1) == ratio && state.size(2) == 1024 &&
@@ -894,13 +895,15 @@ void pool_varlen(const torch::Tensor &proj, const torch::Tensor &cu_q, const tor
     if (wide) {
         pdl::launch(pool_varlen_wide_kernel, dim3(unsigned(groups)), dim3(512), size_t(0), at::cuda::getCurrentCUDAStream(), proj.data_ptr<float>(), cu_q.data_ptr<int>(), p0.data_ptr<int>(), state.data_ptr<float>(), slot.data_ptr<int>(),
             g_seq.data_ptr<int>(), g_k.data_ptr<int>(), groups, int(ratio), w.data_ptr<float>(), float(eps),
-            reinterpret_cast<bf16 *>(out.data_ptr()), valid.data_ptr<int>(), cidx.data_ptr<int>(), state.stride(0));
+            reinterpret_cast<bf16 *>(out.data_ptr()), valid.data_ptr<int>(), cidx.data_ptr<int>(), state.stride(0),
+            fp32_pool);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
     pdl::launch(pool_varlen_kernel, dim3(unsigned((groups + 7) / 8)), dim3(256), size_t(0), at::cuda::getCurrentCUDAStream(), proj.data_ptr<float>(), cu_q.data_ptr<int>(), p0.data_ptr<int>(), state.data_ptr<float>(), slot.data_ptr<int>(),
         g_seq.data_ptr<int>(), g_k.data_ptr<int>(), groups, int(ratio), w.data_ptr<float>(), float(eps),
-        reinterpret_cast<bf16 *>(out.data_ptr()), valid.data_ptr<int>(), cidx.data_ptr<int>(), state.stride(0));
+        reinterpret_cast<bf16 *>(out.data_ptr()), valid.data_ptr<int>(), cidx.data_ptr<int>(), state.stride(0),
+        fp32_pool);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -909,7 +912,7 @@ void comp_post(const torch::Tensor &proj, const torch::Tensor &cu_q, const torch
                const torch::Tensor &w, double eps, torch::Tensor &out, torch::Tensor &valid, torch::Tensor &cidx,
                torch::Tensor &gpos, const torch::Tensor &cbt, int64_t cper, torch::Tensor &dest,
                const c10::optional<torch::Tensor> &ibt, const c10::optional<torch::Tensor> &idest,
-               const torch::Tensor &cosv, const torch::Tensor &sinv, torch::Tensor &pool) {
+               const torch::Tensor &cosv, const torch::Tensor &sinv, torch::Tensor &pool, bool fp32_pool) {
     TORCH_CHECK(proj.scalar_type() == at::kFloat && proj.is_contiguous() && proj.size(-1) == 1024);
     TORCH_CHECK(state.scalar_type() == at::kFloat && state.dim() == 3 && state.size(1) == ratio && state.size(2) == 1024 &&
                 state.stride(2) == 1 && state.stride(1) == 1024 && state.stride(0) >= ratio * 1024);
@@ -942,7 +945,7 @@ void comp_post(const torch::Tensor &proj, const torch::Tensor &cu_q, const torch
         g_seq.data_ptr<int>(), g_k.data_ptr<int>(), groups, int(ratio), w.data_ptr<float>(), float(eps),
         reinterpret_cast<bf16 *>(out.data_ptr()), valid.data_ptr<int>(), cidx.data_ptr<int>(), state.stride(0),
         gpos.data_ptr<int>(), cbt.data_ptr<int>(), cbt.stride(0), int(cper), dest.data_ptr<int64_t>(), ip, istride, idp,
-        cosv.data_ptr<float>(), sinv.data_ptr<float>(), pool.data_ptr<uint8_t>());
+        cosv.data_ptr<float>(), sinv.data_ptr<float>(), pool.data_ptr<uint8_t>(), fp32_pool);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

@@ -96,7 +96,7 @@ def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None, 
     pos = positions.to(device=h.device, dtype=torch.int32).contiguous()
     kvr = linear_fn(holder.wkv, h.view(1, T, hid)).reshape(T, D).contiguous()
     window = ops._row(kvr, holder.kv_norm.weight, spec.ROW_WINDOW_KV, 512, eps=eps, table=table, pos=ops.Pos(pos=pos))
-    latent, _ = ops.compressor_full(holder.compressor, h, 1, T, 1, eps)
+    latent, _ = ops.compressor_full(holder.compressor, h, 1, T, 1, eps, lowbit=lowbit)
     with torch.no_grad():
         codes, sf = ops.index_keys(holder.indexer, latent.detach(), cfg, 1, table, ops.Pos(pos=pos), 1, T)
     comp = ops._row(latent, None, spec.ROW_COMPRESSED_KV_NVFP4 if lowbit else spec.ROW_COMPRESSED_KV, 512, table=table,
@@ -442,6 +442,8 @@ def _refuse_raw(linear_fn, *weights):
     if getattr(linear_fn, "storage", None) in ("deepseek_fp8", "deepseek_fp4"):
         raise NotImplementedError("raw FP8/FP4 checkpoint projection providers are not served by this composition; "
                                   "load the checkpoint decoded to BF16 masters")
+    if getattr(linear_fn, "release_codes", False):
+        return
     for w in weights:
         ops._refuse_raw_checkpoint(w, "attention projection")
 
@@ -487,8 +489,7 @@ def entry_projection_paged(module, x, cfg, index, pools, batch, *, linear_fn):
                                   pools.window[index])
     key, cbt, ckey, ibt = _tables(cfg, index, batch)
     comp = module.compressor
-    lat = ops.mm(x.contiguous(), ops._bf16_weight(comp, "wkv", comp.wkv.weight, False))
-    latent = ops._row(lat, comp.norm.weight, spec.ROW_LATENT_NORM, 512, eps=eps)
+    latent = ops.ratio1_latent(comp, x.contiguous(), eps, lowbit=lowbit)
     dest = paged._per_step(batch, ("comp_rows", ckey),
                            lambda: paged._rows(cbt, batch.tok_seq, pos, batch.valid, batch.comp_per))
     idest = dest if ibt is cbt else paged._per_step(batch, ("index_rows", 1),

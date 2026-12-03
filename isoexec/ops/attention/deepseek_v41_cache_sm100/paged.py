@@ -369,11 +369,14 @@ class _Early:
 
 
 def _refuse_checkpoint_provider(linear_fn, module):
-    """Projections run through ``linear_fn`` on the layer's own weights: raw FP8/FP4 checkpoint providers and
-    weights are refused (the decoded BF16 masters are served)."""
+    """Projections run through ``linear_fn`` on the layer's own weights: raw FP8/FP4 checkpoint providers are refused,
+    and so are raw checkpoint weights unless the provider reads the release's codes as stored
+    (``linear_fn.release_codes``, the low-bit recipe's FP8 projection)."""
     if getattr(linear_fn, "storage", None) in ("deepseek_fp8", "deepseek_fp4"):
         raise NotImplementedError("raw FP8/FP4 checkpoint projection providers are not served by this composition; "
                                   "load the checkpoint decoded to BF16 masters")
+    if getattr(linear_fn, "release_codes", False):
+        return
     for p in (module.wq_a.weight, module.wkv.weight, module.wq_b.weight):
         ops._refuse_raw_checkpoint(p, "attention projection")
 
@@ -399,7 +402,7 @@ def _aux_stream(dev):
     return aux
 
 
-def _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=False):
+def _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=False, lowbit=False):
     """Issue the x-only projections on the auxiliary stream (see ``MULTI_STREAM_TOKENS``), or None.
 
     Ordering contract (MegaMoE, any collective): the region holds only finite compute kernels (mm_sm100 BF16
@@ -421,7 +424,7 @@ def _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=False):
         if kv_src:
             comp = module.compressor
             if r == 1:
-                values["comp"] = ops.mm(x2d, ops._bf16_weight(comp, "wkv", comp.wkv.weight, False))
+                values["comp"] = ops.mm(x2d, ops._bf16_weight(comp, "wkv", comp.wkv.weight, False), root_fp32=lowbit)
             else:
                 wcat = ops._cache(comp).get("wcat", (comp.wkv.weight, comp.wgate.weight),
                                             lambda: torch.cat((comp.wkv.weight, comp.wgate.weight), 0)
@@ -495,7 +498,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
         m3 = members + (ops.index_weights_holder(module.indexer, cfg),)
         if linear_fn.packs(m3):
             members = m3
-    early = _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=len(members) == 3)
+    early = _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=len(members) == 3, lowbit=lowbit)
     packed_weights = None
     win_bt = batch.win_bt[index] if isinstance(batch.win_bt, dict) else batch.win_bt
     window_key = win_bt.data_ptr() if isinstance(batch.win_bt, dict) else None
@@ -629,8 +632,8 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
             comp = module.compressor
             x2d = x.contiguous()
             if r == 1:
-                lat = early.take("comp") if early is not None else ops.mm(x2d, ops._bf16_weight(comp, "wkv", comp.wkv.weight, False))
-                latent = ops._row(lat, comp.norm.weight, spec.ROW_LATENT_NORM, 512, eps=eps)
+                latent = ops.ratio1_latent(comp, x2d, eps, lowbit=lowbit,
+                                           proj=early.take("comp") if early is not None else None)
                 gseq, cidx = batch.tok_seq, pos
                 dest = _per_step(batch, ("comp_rows", ckey), lambda: _rows(cbt, gseq, cidx, batch.valid, batch.comp_per))
                 idest = dest if ibt is cbt else _per_step(batch, ("index_rows", r), lambda: _rows(ibt, gseq, cidx, batch.valid))
@@ -655,11 +658,12 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
                     extension().comp_post(proj, batch.cu_q, batch.p0, st, batch.state_slot, gseq, gk, r,
                                           ops.f32_param(comp.norm.weight), float(eps), latent, valid, cidx, gpos,
                                           cbt, batch.comp_per, dest, None if ibt is cbt else ibt,
-                                          None if ibt is cbt else idest, cos, sin, pools.comp[key])
+                                          None if ibt is cbt else idest, cos, sin, pools.comp[key], lowbit)
                 else:
                     latent = (torch.zeros if batch.valid is not None else torch.empty)((G, 512), dtype=torch.bfloat16, device=dev)
                     extension().pool_varlen(proj, batch.cu_q, batch.p0, st, batch.state_slot, gseq, gk, r,
-                                            ops.f32_param(comp.norm.weight), float(eps), latent, valid, cidx, True)
+                                            ops.f32_param(comp.norm.weight), float(eps), latent, valid, cidx, True,
+                                            lowbit)
                     extension().state_update(proj, batch.cu_q, batch.p0, st, batch.state_slot, r)
                     dest = _rows(cbt, gseq, cidx, valid, batch.comp_per)
                     idest = dest if ibt is cbt else _rows(ibt, gseq, cidx, valid)

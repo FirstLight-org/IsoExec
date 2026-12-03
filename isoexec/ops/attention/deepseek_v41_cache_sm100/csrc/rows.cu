@@ -211,6 +211,8 @@ struct PoolParams {
     float *state;                   // decode: [B, ratio, 1024]
     const int *pos;                 // decode: [B]
     int *flag;                      // decode: [B] 1 if a group completed
+    int raw;                        // ratio 1, low-bit recipe: the FP32 row itself into the norm (no BF16 step)
+    int fp32_pool;                  // ratio > 1, low-bit recipe: the FP32 pooled value into the norm (no BF16 step)
 };
 
 template <bool DECODE>
@@ -246,12 +248,43 @@ __global__ void __launch_bounds__(256) pool_norm_kernel(PoolParams p) {
 #pragma unroll
     for (int i = 0; i < E; ++i) {
         const int c = lane * E + i;
-        v[i] = bf16r(pool_channel(kv + c, sc + c, stride, p.ratio));
+        if (p.raw) v[i] = kv[c];
+        else {
+            const float pooled = pool_channel(kv + c, sc + c, stride, p.ratio);
+            v[i] = p.fp32_pool ? pooled : bf16r(pooled);
+        }
     }
     const float inv = rms_inv<512>(row_sum_squares<E>(v), p.eps);
 #pragma unroll
     for (int i = 0; i < E; ++i) v[i] = bf16r(__fmul_rn(__fmul_rn(v[i], inv), p.w[lane * E + i]));
     store_row<E>(p.out + r * 512 + lane * E, v);
+}
+
+// ---- ratio-1 compressor latent of the low-bit recipe (contract row N4) -----------------------------------
+// Native's program: the RMSNorm reads the FP32 GEMM row ``proj [rows, 512]`` itself (not rounded to BF16 first);
+// the norm is the pool_norm kernel's (same sum-of-squares chain and tree, same expression), BF16 once.
+void latent_norm_f32(const torch::Tensor &proj, const torch::Tensor &w, double eps, torch::Tensor &out) {
+    TORCH_CHECK(proj.is_cuda() && proj.scalar_type() == at::kFloat && proj.dim() == 2 && proj.size(1) == 512 &&
+                proj.stride(1) == 1, "proj: fp32 [rows, 512]");
+    TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.dim() == 2 &&
+                out.size(0) == proj.size(0) && out.size(1) == 512, "out: bf16 [rows, 512]");
+    TORCH_CHECK(w.scalar_type() == at::kFloat && w.is_contiguous() && w.numel() == 512);
+    const c10::cuda::CUDAGuard guard(proj.device());
+    PoolParams p{};
+    p.proj = proj.data_ptr<float>();
+    p.proj_stride = proj.stride(0);
+    p.ratio = 1;
+    p.w = w.data_ptr<float>();
+    p.eps = float(eps);
+    p.out = reinterpret_cast<bf16 *>(out.data_ptr());
+    p.rows = proj.size(0);
+    p.groups = p.rows;              // row r = group r of batch 0: base = proj + r * stride
+    p.tokens = 0;
+    p.raw = 1;
+    if (!p.rows) return;
+    pdl::launch(pool_norm_kernel<false>, dim3(unsigned((p.rows + 7) / 8)), dim3(256), size_t(0),
+                at::cuda::getCurrentCUDAStream(), p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // ---- candidate blocks ------------------------------------------------------------------------------
@@ -707,10 +740,12 @@ void index_kq_store(const torch::Tensor &k, const torch::Tensor &w, double eps, 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// ``fp32_pool``: the low-bit recipe's (native's ``_store_latent``): the RMSNorm reads the FP32 pooled value; the BF16
+// recipe rounds it to BF16 first.
 void pool_norm(const torch::Tensor &proj, int64_t ratio, const torch::Tensor &w, double eps,
                torch::Tensor &out, int64_t groups, int64_t tokens,
                const c10::optional<torch::Tensor> &state, const c10::optional<torch::Tensor> &pos,
-               const c10::optional<torch::Tensor> &flag) {
+               const c10::optional<torch::Tensor> &flag, bool fp32_pool) {
     TORCH_CHECK(proj.is_cuda() && proj.scalar_type() == at::kFloat && proj.dim() == 2 && proj.size(1) == 1024 &&
                 proj.stride(1) == 1, "proj: fp32 [rows, 1024]");
     TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(-1) == 512);
@@ -723,6 +758,7 @@ void pool_norm(const torch::Tensor &proj, int64_t ratio, const torch::Tensor &w,
     p.w = w.data_ptr<float>();
     p.eps = float(eps);
     p.out = reinterpret_cast<bf16 *>(out.data_ptr());
+    p.fp32_pool = fp32_pool ? 1 : 0;
     const bool decode = state.has_value();
     if (decode) {
         TORCH_CHECK(pos && flag && state->scalar_type() == at::kFloat && state->is_contiguous() &&
@@ -914,13 +950,14 @@ void paged_quant_write(int64_t kind, const torch::Tensor &x, const c10::optional
                        const torch::Tensor &dest, torch::Tensor &pool);
 void pool_varlen(const torch::Tensor &proj, const torch::Tensor &cu_q, const torch::Tensor &p0, const torch::Tensor &state,
                  const torch::Tensor &slot, const torch::Tensor &g_seq, const torch::Tensor &g_k, int64_t ratio,
-                 const torch::Tensor &w, double eps, torch::Tensor &out, torch::Tensor &valid, torch::Tensor &cidx, bool wide);
+                 const torch::Tensor &w, double eps, torch::Tensor &out, torch::Tensor &valid, torch::Tensor &cidx, bool wide,
+                 bool fp32_pool);
 void comp_post(const torch::Tensor &proj, const torch::Tensor &cu_q, const torch::Tensor &p0, torch::Tensor &state,
                const torch::Tensor &slot, const torch::Tensor &g_seq, const torch::Tensor &g_k, int64_t ratio,
                const torch::Tensor &w, double eps, torch::Tensor &out, torch::Tensor &valid, torch::Tensor &cidx,
                torch::Tensor &gpos, const torch::Tensor &cbt, int64_t cper, torch::Tensor &dest,
                const c10::optional<torch::Tensor> &ibt, const c10::optional<torch::Tensor> &idest,
-               const torch::Tensor &cosv, const torch::Tensor &sinv, torch::Tensor &pool);
+               const torch::Tensor &cosv, const torch::Tensor &sinv, torch::Tensor &pool, bool fp32_pool);
 void state_update(const torch::Tensor &proj, const torch::Tensor &cu_q, const torch::Tensor &p0, torch::Tensor &state,
                   const torch::Tensor &slot, int64_t ratio);
 void paged_lists(const torch::Tensor &tok_seq, const torch::Tensor &tok_pos, const torch::Tensor &win_bt, int64_t W,
@@ -988,7 +1025,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("comp_bt"), pybind11::arg("main_list"), pybind11::arg("extra"), pybind11::arg("valid"), pybind11::arg("win_per") = 64, pybind11::arg("comp_per") = 64,
           pybind11::arg("floor") = pybind11::none());
     m.def("paged_quant_write", &paged_quant_write);
-    m.def("pool_varlen", &pool_varlen, pybind11::arg("proj"), pybind11::arg("cu_q"), pybind11::arg("p0"), pybind11::arg("state"), pybind11::arg("slot"), pybind11::arg("g_seq"), pybind11::arg("g_k"), pybind11::arg("ratio"), pybind11::arg("w"), pybind11::arg("eps"), pybind11::arg("out"), pybind11::arg("valid"), pybind11::arg("cidx"), pybind11::arg("wide") = false);
+    m.def("pool_varlen", &pool_varlen, pybind11::arg("proj"), pybind11::arg("cu_q"), pybind11::arg("p0"), pybind11::arg("state"), pybind11::arg("slot"), pybind11::arg("g_seq"), pybind11::arg("g_k"), pybind11::arg("ratio"), pybind11::arg("w"), pybind11::arg("eps"), pybind11::arg("out"), pybind11::arg("valid"), pybind11::arg("cidx"), pybind11::arg("wide") = false, pybind11::arg("fp32_pool") = false);
     m.def("state_update", &state_update);
     m.def("comp_post", &comp_post);
     m.def("index_k_store", &index_k_store);
@@ -996,7 +1033,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("paged_lists", &paged_lists, pybind11::arg("tok_seq"), pybind11::arg("tok_pos"), pybind11::arg("win_bt"), pybind11::arg("W"), pybind11::arg("topk"), pybind11::arg("comp_bt"),
           pybind11::arg("main_list"), pybind11::arg("extra"), pybind11::arg("win_per") = 64, pybind11::arg("comp_per") = 64);
     m.def("row_op", &row_op);
-    m.def("pool_norm", &pool_norm);
+    m.def("pool_norm", &pool_norm, pybind11::arg("proj"), pybind11::arg("ratio"), pybind11::arg("w"), pybind11::arg("eps"),
+          pybind11::arg("out"), pybind11::arg("groups"), pybind11::arg("tokens"), pybind11::arg("state"), pybind11::arg("pos"),
+          pybind11::arg("flag"), pybind11::arg("fp32_pool") = false);
+    m.def("latent_norm_f32", &latent_norm_f32);
     m.def("block_max", &block_max);
     m.def("candidate_mask", &candidate_mask);
     m.def("build_lists", &build_lists, pybind11::arg("topk"), pybind11::arg("pos"), pybind11::arg("rows"), pybind11::arg("T"),

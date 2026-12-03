@@ -630,9 +630,33 @@ class _PoolNormFn(torch.autograd.Function):
         return dproj, dw, None, None, None, None
 
 
-def compressor_full(comp, x2d, B, T, ratio, eps):
-    """Pre-RoPE latent ``[B*C, 512]`` bf16 and the FP32 projection (ratio > 1) for decode state."""
+def latent_norm_fp32(proj, w, eps):
+    """The low-bit recipe's ratio-1 compressor norm (contract row N4, native's program): RMSNorm of the FP32 GEMM row
+    ``proj [rows, 512]`` itself, BF16 once (``csrc/rows.cu`` ``latent_norm_f32``: the pool_norm kernel's norm)."""
+    out = torch.empty((proj.shape[0], 512), dtype=torch.bfloat16, device=proj.device)
+    if proj.shape[0]:
+        extension().latent_norm_f32(proj, f32_param(w), float(eps), out)
+    return out
+
+
+def ratio1_latent(comp, x2d, eps, *, lowbit=False, proj=None):
+    """The ratio-1 compressor's pre-RoPE latent ``[rows, 512]`` BF16 of the (no-grad) rows ``x2d``. BF16 recipe: the
+    GEMM rounded to BF16, then ``ROW_LATENT_NORM``. Low-bit recipe (N4): the GEMM's FP32 root, then the FP32-input norm
+    (``latent_norm_fp32``). ``proj``: the GEMM output already computed in the recipe's dtype (an auxiliary stream's)."""
+    if proj is None:
+        proj = mm(x2d, _bf16_weight(comp, "wkv", comp.wkv.weight, False), root_fp32=lowbit)
+    if lowbit:
+        return latent_norm_fp32(proj, comp.norm.weight, eps)
+    return _row(proj, comp.norm.weight, spec.ROW_LATENT_NORM, 512, eps=eps)
+
+
+def compressor_full(comp, x2d, B, T, ratio, eps, *, lowbit=False):
+    """Pre-RoPE latent ``[B*C, 512]`` bf16 and the FP32 projection (ratio > 1) for decode state. ``lowbit``: the
+    low-bit recipe (forward only): the ratio-1 latent of ``ratio1_latent``, and at ratio > 1 the RMSNorm of the FP32
+    pooled value (native's ``_store_latent``; the BF16 recipe rounds the pooled value to BF16 first)."""
     grad = torch.is_grad_enabled()
+    if ratio == 1 and lowbit:
+        return ratio1_latent(comp, x2d, eps, lowbit=True), None
     if ratio == 1:
         lat = linear(x2d, _bf16_weight(comp, "wkv", comp.wkv.weight, grad))
         return _row(lat, comp.norm.weight, spec.ROW_LATENT_NORM, 512, eps=eps), None
@@ -649,7 +673,7 @@ def compressor_full(comp, x2d, B, T, ratio, eps):
         return _PoolNormFn.apply(proj, comp.norm.weight, ratio, eps, B, T), proj
     out = torch.empty((B * (T // ratio), 512), dtype=torch.bfloat16, device=x2d.device)
     extension().pool_norm(proj, ratio, f32_param(comp.norm.weight), float(eps), out,
-                          T // ratio, T, None, None, None)
+                          T // ratio, T, None, None, None, lowbit)
     return out, proj
 
 
@@ -1382,7 +1406,7 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
     if ratio:
         latent = None
         if index in cfg.kv_source_layer_ids:
-            latent, proj = compressor_full(module.compressor, x2d, B, T, ratio, eps)
+            latent, proj = compressor_full(module.compressor, x2d, B, T, ratio, eps, lowbit=lowbit)
             state["compressor_proj"] = proj
         if index in cfg.index_source_layer_ids:
             if C == 0:
@@ -1724,20 +1748,26 @@ def _dg():
     return load()
 
 
-def woa_fp8(module, out, cfg, rows, dequant_fn, tp=1):
+def woa_fp8(module, out, cfg, rows, dequant_fn, tp=1, *, gemm_scales=False):
     """The FP8 wo_a on the low-bit leaf's output pair ``out = (codes [rows, G, 4096], scale words [rows, G, 32])``
-    (``dualrail.alloc_lowbit_out``'s layout, read as it is): ``fp8_einsum("bhr,hdr->bhd", recipe=(1, 1, 32),
-    use_128x4_sfd_layout=True)`` -> (E4M3 z [rows, G, o_lora_rank], UE8M0 words int32 [ceil(rows / 128),
-    G * o_lora_rank / 128, 128] in the 128x4 tiled layout: wo_b's MXFP8 input). Bit model: ``woa_fp8_reference``."""
+    (``dualrail.alloc_lowbit_out``'s layout, read as it is): ``fp8_einsum("bhr,hdr->bhd", recipe=(1, 1, 32))`` ->
+    (E4M3 z [rows, G, o_lora_rank], UE8M0 words int32: wo_b's MXFP8 input). The scale words are in the 128x4 tiled
+    layout ``[ceil(rows / 128), G * o_lora_rank / 128, 128]`` (``use_128x4_sfd_layout``), or with ``gemm_scales`` in
+    the FP8 GEMM's A-operand layout (``mm.deepseek_fp8_sm100.ops.packed_scales(rows, G * o_lora_rank)``: wo_b reads
+    them as they are). Same bytes either way; bit model: ``woa_fp8_reference``."""
     data, scale = out
     G, R = cfg.o_groups // tp, cfg.o_lora_rank
     w, wsf = woa_fp8_weight(module, dequant_fn, cfg, G)
     z = torch.empty((rows, G, R), dtype=torch.float8_e4m3fn, device=data.device)
-    zs = torch.empty(((rows + 127) // 128, G * R // 128, 128), dtype=torch.int32, device=data.device)
+    if gemm_scales:
+        from isoexec.ops.mm.deepseek_fp8_sm100.ops import packed_scales
+        zs = packed_scales(rows, G * R, data.device)
+    else:
+        zs = torch.empty(((rows + 127) // 128, G * R // 128, 128), dtype=torch.int32, device=data.device)
     if rows:
         with torch.cuda.device(data.device):
             _dg().fp8_einsum("bhr,hdr->bhd", (data, scale), (w, wsf), (z, zs), recipe=(1, 1, 32),
-                             use_128x4_sfd_layout=True)
+                             use_128x4_sfd_layout=not gemm_scales)
     return z, zs
 
 
@@ -1755,8 +1785,13 @@ def mxfp8_to_bf16(z, zs):
 
 def output_projection_lowbit(module, out, cfg, rows, linear_fn, dequant_fn, tp=1):
     """The low-bit recipe's output projection of the leaf's ``out`` pair (``rows`` query rows): FP8 wo_a
-    (``woa_fp8``), its MXFP8 output decoded to BF16 exactly (``mxfp8_to_bf16``), then the BF16 recipe's wo_b
-    (``output_projection``'s leaf tree). Returns ``[rows, hidden]``: this rank's wo_b root (FP32 subtree root at
-    tp > 1)."""
-    z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp)
-    return _wo_b(module, mxfp8_to_bf16(z, zs), linear_fn, tp)
+    (``woa_fp8``), then wo_b on its MXFP8 output. A provider with ``codes`` (the FP8 projection) reads the E4M3 codes
+    and UE8M0 scales as produced (native's path: no decode, no re-quantization); any other provider gets them decoded to
+    BF16 exactly (``mxfp8_to_bf16``) through ``output_projection``'s leaf tree. Returns ``[rows, hidden]``: this rank's
+    wo_b root (FP32 subtree root at tp > 1)."""
+    codes = getattr(linear_fn, "codes", None)
+    if codes is None:
+        z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp)
+        return _wo_b(module, mxfp8_to_bf16(z, zs), linear_fn, tp)
+    z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp, gemm_scales=True)
+    return codes(module.wo_b, z.view(rows, -1), zs, leaves=spec.TP_LEAVES // tp, fp32_root=tp > 1)

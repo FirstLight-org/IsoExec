@@ -210,7 +210,7 @@ def test_comp_post_288_equals_separate_launches_vllm_and_reference(ratio, graph_
     dest = torch.empty(G, dtype=torch.int64, device="cuda")
     pool = pool0.clone()
     extension().comp_post(d["proj"], d["cu"], d["p0"], st, d["slot"], d["gs"], d["gk"], ratio, w, eps, lat, val, cid,
-                          gpos, d["cbt"], per, dest, None, None, cos, sin, pool)
+                          gpos, d["cbt"], per, dest, None, None, cos, sin, pool, False)
     assert torch.equal(lat.view(torch.int16), lat_ref.view(torch.int16)) and torch.equal(st, st_ref)
     assert torch.equal(val, val_ref) and torch.equal(cid, cid_ref) and torch.equal(gpos, gpos_ref)
     assert torch.equal(dest, dest_ref)

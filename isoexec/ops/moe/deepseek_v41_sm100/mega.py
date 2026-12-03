@@ -211,14 +211,15 @@ def _io():
     return extension()
 
 
-def route_select(x, router_w, bias, *, top_k, routed_scale):
+def route_select(x, router_w, bias, *, top_k, routed_scale, renorm="eps"):
     """``(ids int32 [T, k + 1], weights fp32 [T, k + 1])``: ``ops.route``'s router kernel alone (the shared expert as
-    slot k, id E, weight 1.0); MegaMoE consumes the first k columns. No grouped plan (MegaMoE does not use it)."""
+    slot k, id E, weight 1.0); MegaMoE consumes the first k columns. No grouped plan (MegaMoE does not use it).
+    ``renorm``: the router's weight rule (``router_sm100``; ``"native"`` = the low-bit recipe's, N9)."""
     from isoexec.ops.moe.router_sm100 import ops as router
     from .spec import ROUTING
     with torch.no_grad():
         return router.route(x, router_w, routing=ROUTING, top_k=top_k, expert_bias=bias,
-                            routed_scale=routed_scale, num_shared=1)
+                            routed_scale=routed_scale, num_shared=1, renorm=renorm)
 
 
 def skip_rows(ids, weights, skip, top_k):
