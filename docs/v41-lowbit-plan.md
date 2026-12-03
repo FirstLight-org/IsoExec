@@ -562,7 +562,9 @@ L0b native profile (GPU) ─────┤                          │        
   every other derived weight re-derive in place at the commit (`refresh_derived_weights`).
 - **Gates:** (a) requant bytes == native export bytes; (b) a step-0 update leaves the engine bit-identical; (c) an
   update with moved masters == a fresh engine on a checkpoint holding the requantized bytes (EP 1, EP 2); (d) no
-  compile after the serve seal, graphs replay without recapture; (e) sync time against native SkyRL's.
+  compile after the serve seal, graphs replay without recapture; (e) sync time against native SkyRL's. Gates (a)-(e)
+  pass at EP 1 and EP 2 on B14 (EP 4 runs with the 4-node rehearsal); the protocol, the gate numbers and the
+  per-step timing against native are in `v41-lowbit-sync.md`.
 
 **L5: model gates (5-8 d + GPU time).**
 1. Trainer (no-grad and grad-enabled) logprobs == rollout logprobs with **diff 0**, on the 6-layer slice and the full
