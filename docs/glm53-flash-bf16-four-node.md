@@ -185,11 +185,12 @@ The production run does not set `ISOEXEC_DG_JIT_SEAL`. The replay has already sh
 
 ### 9. Run the IsoExec arm
 
-On every node, stop any running Ray and start it from the IsoExec node environment, which adds only the store to the common environment.
+On every node, stop any running Ray and start it from the IsoExec node environment, which adds only the store to the common environment. Every `ray start` here and in step 10 makes no TPU chip visible, because Ray counts each `/dev/vfio` group as a TPU chip and, on a host that has one, can otherwise take the node's accelerator to be a TPU.
 
 ```bash
 ray stop --force
 export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt"
+export TPU_VISIBLE_CHIPS=
 # Node 0
 ray start --head --node-ip-address="$NODE_IP" --port=6379 --num-gpus=8
 # Each of nodes 1-3
@@ -215,6 +216,7 @@ On every node, stop the IsoExec cluster and start Ray from the native node envir
 ```bash
 ray stop --force
 unset $(compgen -e | grep '^ISOEXEC_')
+export TPU_VISIBLE_CHIPS=
 # Node 0
 ray start --head --node-ip-address="$NODE_IP" --port=6379 --num-gpus=8
 # Each of nodes 1-3
