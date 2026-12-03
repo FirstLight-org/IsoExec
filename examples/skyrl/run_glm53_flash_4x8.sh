@@ -27,7 +27,7 @@ else
   checkpoint=${FP8_MODEL:?official FP8 release checkpoint}
 fi
 if [[ $mode == native ]]; then extra+=(--native); fi
-for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME CHECKPOINT_MANIFEST ISOEXEC_PREBUILT_DIR; do
+for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME CHECKPOINT_MANIFEST ISOEXEC_PREBUILT_DIR GLM53_DEPLOYMENT; do
   if [[ -n ${!name:-} && ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
 dep="$root/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k.json"
@@ -50,6 +50,13 @@ if [[ $recipe != fp8-control ]]; then
     response=1024
     token_budget=1536
   fi
+  # Site override (e.g. a 3x8 allocation): another BF16 declaration and a prompt count its DP degree divides.
+  # The declaration's shared part, and so the IsoExec program digest, is the same as the 4x8 one.
+  if [[ -n ${GLM53_DEPLOYMENT:-} ]]; then dep=$GLM53_DEPLOYMENT; fi
+  if [[ -n ${GLM53_TRAIN_PROMPTS:-} ]]; then prompts=$GLM53_TRAIN_PROMPTS; fi
+  # Site override: engine memory utilization for both arms (the native trainer keeps more GPU memory resident
+  # at the post-sync KV-cache wake than the 0.88 recipe leaves free on 3x8).
+  if [[ -n ${GLM53_ENGINE_UTIL:-} ]]; then util=$GLM53_ENGINE_UTIL; fi
 fi
 run="$RUN_ROOT/$mode"
 validating=$(( ${#validate[@]} > 0 ))

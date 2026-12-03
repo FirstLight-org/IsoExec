@@ -39,7 +39,7 @@ import torch
 import torch.distributed as dist
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPLOYMENT = ROOT / "isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json"
+DEPLOYMENT = Path(os.environ.get("GLM53_DEPLOYMENT") or ROOT / "isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k_bf16.json")
 
 
 def args():
