@@ -204,8 +204,14 @@ def test_expert_tensors_reduce_over_expert_data_parallel_only(debug_model):
     graph, _ = _graph(debug_model, 2, 1, 2)
     _binding.set_expert_parallel_attributes(graph, ep_rank=1)
     marked = {name for name, p in graph.named_parameters() if getattr(p, "allreduce", True) is False}
-    assert marked == {name for name, _ in graph.named_parameters() if ".ffn.experts." in name}
-    assert all(int(name.split(".experts.")[1].split(".")[0]) >= 128 for name in marked)
+    experts = {name for name, _ in graph.named_parameters() if ".ffn.experts." in name}
+    assert all(int(name.split(".experts.")[1].split(".")[0]) >= 128 for name in experts)
+    # the router and the shared expert: summed over the EP group once per step (ep_step_sum), then reduced as expert
+    # tensors; on EP rank 1 a replica (Megatron's ``shared``) enters the global norm through EP rank 0 only
+    replicated = {name for name, p in graph.named_parameters() if getattr(p, "ep_replicated", False)}
+    assert replicated and all(".ffn.gate." in n or ".ffn.shared_experts." in n for n in replicated)
+    assert marked == experts | replicated
+    assert all(p.shared for name, p in graph.named_parameters() if name in replicated)
 
 
 def test_megatron_config_takes_the_bound_rows_dimensions(debug_model):
