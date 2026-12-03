@@ -23,7 +23,7 @@ STILL_REFUSED = {"gdn.core", "conv.short", "seam:gdn", "seam:conv"}
 #: op id -> (impl, provider suffix) the class binds; ``{side}`` is the device's side.
 CLASS_BOUND = {
     "mm": ("hetero_gemm_segtree_v1", "ops.mm.mm_{side}"),
-    "attention.core.gqa": ("hetero_attn_segtree_v1_varlen", "ops.attention.gqa_{side}"),
+    "attention.core.gqa": ("hetero_attn_segtree_v2_varlen", "ops.attention.gqa_{side}"),
     "attention.gate": ("hetero_sigmoid_gate_v1", "ops.attention.gate_{side}"),
     "norms.qk": ("hetero_qk_norm_rope_v1", "ops.attention.rope_{side}"),
     "norms.rms.pre_attn": ("hetero_rms_v1", "ops.norms.norms_{side}"),
