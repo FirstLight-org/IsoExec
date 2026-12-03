@@ -1226,6 +1226,36 @@ def class_draw_init_refusal(head, world: int) -> str | None:
     return None
 
 
+def _mark_v2_kernel_warmup() -> None:
+    """Mark the runner while vLLM's JIT kernel warmup (``gpu/warmup.warmup_kernels``) runs.
+
+    Before graph capture that warmup draws one synthetic batch with every sampling feature
+    (``SamplingParams.for_sampler_warmup``) and an all-allowed grammar bitmask, only to compile vLLM's kernels; the
+    draws are discarded with the ``_warmup_`` requests, so no request ever receives them. The class guard lets
+    exactly that call through (``model_runner._isoexec_kernel_warmup``) and refuses everything else as before."""
+    try:
+        from vllm.v1.worker import gpu_worker
+        from vllm.v1.worker.gpu import warmup
+    except ImportError:  # pragma: no cover - vLLM without the V2 warmup: nothing to mark
+        return
+    original = warmup.warmup_kernels
+    if getattr(original, "_isoexec_marks_warmup", False):
+        return
+
+    def warmup_kernels(model_runner, *args, **kwargs):
+        model_runner._isoexec_kernel_warmup = True
+        try:
+            return original(model_runner, *args, **kwargs)
+        finally:
+            model_runner._isoexec_kernel_warmup = False
+
+    warmup_kernels._isoexec_marks_warmup = True
+    warmup_kernels.__wrapped__ = original
+    warmup.warmup_kernels = warmup_kernels
+    if getattr(gpu_worker, "warmup_kernels", None) is original:  # bound by name at gpu_worker's import
+        gpu_worker.warmup_kernels = warmup_kernels
+
+
 def patch_vllm_v2_class_draw() -> bool:
     """Guard Model Runner V2's ``sample`` under the heterogeneous class: a step ``class_draw_refusal`` names
     raises ``OpClassRefusal`` before anything is drawn. No class (``model.isoexec_op_class`` None, set at model
@@ -1237,6 +1267,7 @@ def patch_vllm_v2_class_draw() -> bool:
     except ImportError as e:
         logger.warning("[isoexec] cannot guard vLLM Model Runner V2 sampling for the op class: %s", e)
         return False
+    _mark_v2_kernel_warmup()
     runner_cls = v2_runner.GPUModelRunner
     if getattr(runner_cls, "_isoexec_class_draw", False):
         return True
@@ -1244,7 +1275,7 @@ def patch_vllm_v2_class_draw() -> bool:
 
     def sample(self, hidden_states, input_batch, grammar_output):
         op_class = getattr(self.model, "isoexec_op_class", None)
-        if op_class is not None:
+        if op_class is not None and not getattr(self, "_isoexec_kernel_warmup", False):
             why = class_draw_refusal(self, input_batch, grammar_output, sampler_cls=Sampler)
             if why is not None:
                 from isoexec.ops._op_class import OpClassRefusal, env

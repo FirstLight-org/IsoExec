@@ -340,6 +340,32 @@ def test_class_guard_wraps_the_runner(monkeypatch, op_class):
         assert len(seen) == 1
 
 
+def test_class_guard_lets_vllm_kernel_warmup_through(monkeypatch):
+    """vLLM's JIT warmup (before graph capture) draws a synthetic batch with every sampling feature and a grammar
+    bitmask, discarded with its requests: the guard lets exactly that call through and refuses the same step outside."""
+    from isoexec.ops._op_class import OpClassRefusal
+
+    warmup = pytest.importorskip("vllm.v1.worker.gpu.warmup")
+    gpu_worker = pytest.importorskip("vllm.v1.worker.gpu_worker")
+
+    def fake_warmup(model_runner, execute_model, sample_tokens):
+        return model_runner.sample(None, batch, "grammar")
+
+    monkeypatch.setattr(warmup, "warmup_kernels", fake_warmup)
+    monkeypatch.setattr(gpu_worker, "warmup_kernels", fake_warmup)
+    Runner, seen = _guarded_runner(monkeypatch)
+    base, batch, _ = _setup(monkeypatch)
+    runner = Runner()
+    runner.sampler, runner.batch_sharder = base.sampler, None
+    runner.model = SimpleNamespace(isoexec_op_class="sm100_90")
+    runner.sampler.needs_logits_processing[2] = True  # temperature 0.7 on one request
+    assert gpu_worker.warmup_kernels is warmup.warmup_kernels is not fake_warmup
+    assert gpu_worker.warmup_kernels(runner, None, None) == "inner" and len(seen) == 1
+    assert runner._isoexec_kernel_warmup is False
+    with pytest.raises(OpClassRefusal, match="sm100_90.*logits processing"):
+        runner.sample(None, batch, None)
+
+
 def test_init_under_the_class_refuses_an_unpinned_draw(monkeypatch, pinned):
     from isoexec.ops._op_class import OpClassRefusal
 
