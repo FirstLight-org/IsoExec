@@ -171,8 +171,9 @@ def _call(row: dict, m: int, pool: dict, device):
             return
         from isoexec.ops.mm.glm_fp8_sm100 import ue8m0
         rows = torch.zeros((1, row["slots"]), dtype=torch.int32, device=device)
-        ue8m0._dg().glm_fp8_combine(torch.zeros((1, row["width"]), device=device), rows,
-                                    torch.zeros((1, row["top_k"]), device=device))
+        # The kernel takes FP32 roots and route weights; an engine builds under vLLM's BF16 default dtype.
+        ue8m0._dg().glm_fp8_combine(torch.zeros((1, row["width"]), dtype=torch.float32, device=device), rows,
+                                    torch.zeros((1, row["top_k"]), dtype=torch.float32, device=device))
     else:
         raise ValueError(f"unknown DeepGEMM signature kind {kind!r}")
 
