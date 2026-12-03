@@ -32,14 +32,14 @@ The comparison runs the IsoExec arm first and the native arm second, each on its
 
 ### 1. Set the node environment
 
-Write these exports into a file on the shared mount and source it in every shell on every node, including the shells that start Ray, build the prebuilt store and launch the arms. Substitute the allocation's paths, addresses and interconnect settings. Use a CUDA 13 toolkit compatible with the installed driver. This checkout targets SM100 and was exercised with CUDA 13.2, GCC 13 and driver 595.58.03 on B200. The hosts need Git, uv, GNU Make, patch, CUDA headers and driver stubs, and libnuma.
+Write these exports into a file on the shared mount and source it in every shell on every node, including the shells that start Ray, build the prebuilt store and launch the arms. Substitute the allocation's paths, addresses and interconnect settings. The supported CUDA toolkits are 13.0 and 13.2, with a driver that supports the chosen one. This checkout targets SM100 and was exercised with CUDA 13.0.88 and 13.2.51, GCC 13 and driver 595.58.03 on B200. The two toolkits give the same engine output bits on a six-layer slice of the model, and every kernel of the deployment's forward passes compiles to the same floating-point operations under both. Only the short-convolution backward differs, because CUDA 13.0 fuses its multiply-add pairs, so trainer gradients can differ between toolkits but never between the nodes of one run. Set `CUDA_HOME` to the toolkit's root on every node and put its `bin` after the runtime's on `PATH`, as the exports below do. The torch extensions and the DeepGEMM kernels compile with `$CUDA_HOME/bin/nvcc`, Triton and CuTe DSL kernels use the compilers bundled with their wheels, and the runtime's `nvidia-cuda-nvcc` wheel is not used. The prebuilt store of step 8 is keyed by the nvcc version, so build it under the same `CUDA_HOME` as the arms; the launcher also refuses a cluster whose nodes report different nvcc versions. The hosts need Git, uv, GNU Make, patch, CUDA headers and driver stubs, and libnuma.
 
 ```bash
 export CODE=/shared/project/glm53-code RUNTIME=/local/glm53-runtime
 export BF16_MODEL=/shared/models/GLM-5.3-Flash-BF16 DATA_DIR=/shared/data/gsm8k
 export CHECKPOINT_MANIFEST=/shared/models/GLM-5.3-Flash-BF16.manifest.json
 export RUN_ROOT=/shared/results/glm53-bf16-production-01 ADAM_ROOT=/local/nvme/glm53-adam
-export CUDA_HOME=/usr/local/cuda-13.2 CXX=g++-13 TORCH_CUDA_ARCH_LIST=10.0a
+export CUDA_HOME=/usr/local/cuda-13.2 CXX=g++-13 TORCH_CUDA_ARCH_LIST=10.0a   # or /usr/local/cuda-13.0
 export PY="$RUNTIME/venv/bin/python" PATH="$RUNTIME/venv/bin:$CUDA_HOME/bin:$PATH"
 export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym" RAY_DEDUP_LOGS=0
 export PINNED_ISOEXEC_COMMIT=FILL_IN_FULL_SHA_OF_IsoExec_glm5.3    # placeholder: the handoff's full commit SHA
