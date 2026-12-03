@@ -28,7 +28,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 : "${CUDA_VISIBLE_DEVICES:?GPUs of this run}"
 gpus=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | grep -c .)
 prompts=${PROMPTS:-16} samples=${SAMPLES:-4} response=${RESPONSE:-256} steps=${STEPS:-5}
-ttp=${TRAINER_TP:-4} tep=${TRAINER_EP:-$gpus} etp=${ENGINE_TP:-$gpus}
+# Native SkyRL's V4.1 attention runs at TP1 only (its Megatron attention asserts it); IsoExec trains at TP4.
+if [[ $mode == native ]]; then ttp=${TRAINER_TP:-1}; else ttp=${TRAINER_TP:-4}; fi
+tep=${TRAINER_EP:-$gpus} etp=${ENGINE_TP:-$gpus}
 kv=${KV_BYTES:-8589934592} batched=${MAX_BATCHED_TOKENS:-4096}
 run="$RUN_ROOT/$mode"
 py="$RUNTIME/venv/bin/python"
