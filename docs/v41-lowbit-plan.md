@@ -4,6 +4,12 @@ Status: research and plan only, written 2026-12-02 on branch `v4.1_lowbit` (base
 written and no GPU was used; every number below is either read from source, computed on the CPU, or quoted from an
 earlier measured report that is cited. Claims that could not be checked are marked UNVERIFIED.
 
+**Revised the same day for the native-precision rule** (user, 2026-12-02): IsoExec low-bit uses exactly native vLLM
+0.33's precision (formats, quantization points, scale rules, BF16 / FP8 / FP4 rounding places); only the reduction
+schedule may differ, and keeping more precision than native is a gap too. The contract and the gap list are in
+`docs/v41-native-precision.md` (GPU-probed); what the design must add is in `docs/v41-lowbit-design-gaps.md`. Sections
+0 (Q5), 3.2, 4.2-4.4, 5 and 6 below are updated; where an older sentence disagrees, the contract doc wins.
+
 Use case: RL with rollout in vLLM 0.33 and training in Megatron through SkyRL, on B200 (SM100) only, with IsoExec's
 contract (bitwise equality between trainer and rollout, invariance to batch and parallel layout), against the native
 baseline of stock vLLM 0.33 plus upstream SkyRL Megatron.
@@ -32,15 +38,18 @@ baseline of stock vLLM 0.33 plus upstream SkyRL Megatron.
   FP32 adjacent-pair tree. Native's FlashInfer GEMMs are batch-dependent (warp split-K on FP16 HMMA for M <= 16,
   autotuned cluster split-K for M <= 32), and so is TRT-LLM-gen's finalize. IsoExec fixes this by forking the open
   DeepGEMM kernels with a declared `G`. One segment can equal native bits only where native runs a single tcgen05 K
-  chain. The reducer naming covers FP8 x FP8 and FP8 x FP4 as two instances of `mxchain32`. NVFP4 (E4M3 scales per
-  16, global scale) and eight further details, most of them about quantize functions, are not covered by the design
-  text (section 4.4).
-- **Q5, plan.** There are seven lanes: L0 is the definition and policy port, L0b the native profile on the release
-  checkpoint, L1 dense FP8, L2 the FP8 x FP4 MoE, L3 the trainer forward and STE backward, L4 requantization and
-  sync, and L5 the model gates. Two more, L6 (NVFP4 experts) and L7 (NVFP4 KV and FP8 `wo_a`), are deferred and
-  conditional.
-  The estimate is about 35-50 engineer-days plus GPU time. The gates are bitwise CPU oracles, trainer == rollout
-  logprob diff 0 across TP / EP / batch / graphs, and per-op and end-to-end speed within 10 % of native.
+  chain. The reducer naming covers FP8 x FP8 and FP8 x FP4 as two instances of `mxchain32`. Of section 4.4's items,
+  only three bear on determinism or invariance (`docs/v41-lowbit-design-gaps.md`): a batch-spanning quantization block
+  and stochastic rounding (V4.1 native uses neither), and a rounding inside a reduction that depends on the running
+  partial (the attention's BF16 P, which native uses and 7.4 rule 1 already expresses).
+- **Q5, plan (revised).** Eight lanes: L0 the definition (native's quantizers by name, the small precision fixes) and
+  the policy port; L0b the native profile; L1 dense FP8; L2 the FP8 x FP4 MoE with TRT-LLM-gen's semantics (unweighted
+  FC2 input, weight in the combine, `bf16(bf16(routed) + bf16(shared))`); **L7, now required**: NVFP4 compressed KV,
+  the mega attention's FP8 output and FP8 `wo_a`; L3 the trainer forward and the STE backward; L4 requantization and
+  sync; L5 the model gates. L6 (NVFP4 experts) stays deferred. Every lane modifies an existing kernel, named with its
+  revision, and every schedule is Policy 7.4 as written. The estimate is about 45-63 engineer-days plus GPU time. The
+  gates are bitwise CPU oracles, every quantizer byte-equal to native's producer, trainer == rollout logprob diff 0
+  across TP / EP / batch / graphs, and per-op and end-to-end speed within 10 % of native.
 
 Path abbreviations used below:
 
@@ -213,14 +222,15 @@ deterministic requantization at sync.
 
 | op | have (`v4.1`) | (a) rollout | (b) trainer fwd | (c) backward | (d) requant | base to fork | effort | perf risk |
 |---|---|---|---|---|---|---|---|---|
-| FP8 `wq_a`+`wkv` (fused), `wq_b`, indexer `wq_b`, Engram `wkv` | BF16 decode, `mm_sm100` | FP8 x FP8 block-scaled GEMM, weight 32x32 scale broadcast to (1,32) rows, activations `q_act32`; one segment (no K sharding) | same kernel and quantizer from the trainer's provider; quantizer fused where the actor fuses (RMSNorm -> `q_act32`) | STE: dgrad on `W_deq` (exact BF16 decode), wgrad on the pre-quantization BF16 input, existing `mm_sm100` | `requant_fp8_32x32` (sticky) on the block's owner | DeepGEMM `sm100_fp8_fp4_gemm_1d1d` + segment tree (A1) with A2's (1,32) SF packing; FlashInfer `gemm.mxfp8.kfold` (A5) as fallback | L1, 6-8 d | low at M >= 64; **medium at M <= 32**, where native switches to split-K kernels |
-| `wo_b` (K = 8192, row-parallel) | BF16, segments + `detreduce` | FP8, `d_max = 8` segments of 1024, FP32 adjacent-pair tree, FP32 roots into the TP tree | same | as above | as above | same | in L1 | GLM: two segments run at 1.04-1.08x native speed at decode, 0.92-0.96x at M = 8192 (`PAPER/experiments.tex:36-38`) |
-| `wo_a` | BF16 grouped `sm100_tcgen05_v1` on the decode | keep BF16 (the official program); FP8 only via L7 | same | existing | codes are the version; BF16 is their decode | existing | 0 | small at RL batches: BF16 `wo_a` reads 8.4 MB more per layer per rank than FP8 at TP 4, about 0.5 % of a layer's weight bytes at batch 128 (about 330 of 384 experts active) but about 11 % at batch 1 |
-| shared expert | BF16 in canonical BF16 MegaMoE | FP8 x FP8 inside the FP8 x FP4 MegaMoE | same | STE, actor's expert backward | `requant_fp8_32x32` | DeepGEMM MegaMoE (A2) | in L2 | low |
-| routed experts FC1 / FC2 | BF16 canonical MegaMoE | `q_act32` at FC1, `q_h32` on the weighted clamped SwiGLU at FC2, E4M3 x E2M1 one K chain per row (`mxchain32.e4m3_e2m1.ue8m0`), combine by rule 2 | the same MegaMoE in the trainer (residency as the actor) or A2's authored grouped path, proven bitwise to it | lprl `ckpt_training`: FC1 recompute on the forward kernels, actor's BF16 backward on exact decodes, fixed-order EP reduce, no atomics | `requant_fp4_1x32` (keeps `-0`) | DeepGEMM `sm100_fp8_fp4_mega_moe` (native opt-in backend) re-vendored at 2.8.1 with A2's canonical edits | L2, 8-12 d | **R1**: native default is a closed cubin |
-| router, routing | FP32 `router_sm100` | unchanged | unchanged | unchanged | none | - | 0 | none |
-| attention, indexer, KV records | FP8 records, FP8 index keys / queries | unchanged in phase 1 (equal to native's `FLASHMLA_SPARSE_DSV41`) | trainer quantize-dequantize ops exist | STE, existing | none | IsoExec `deepseek_v41_cache_sm100`, `dsa_sm100` | 0 (L7 if needed) | **R4** |
-| Engram tables; embed, head, mHC, norms, compressor | as released | unchanged | unchanged | unchanged | none | - | 0 | none |
+| FP8 `wq_a`+`wkv` (fused), `wq_b`, indexer `wq_b`, Engram `wkv` | BF16 decode, `mm_sm100` | FP8 x FP8 block-scaled GEMM, weight 32x32 scale broadcast to (1,32) rows, activations `q_fi` (FlashInfer's rule, contract row 6); one segment (no K sharding) | same kernel and quantizer from the trainer's provider; quantizer fused where the actor fuses (RMSNorm -> `q_fi`) | STE: dgrad on `W_deq` (exact BF16 decode), wgrad on the pre-quantization BF16 input, existing `mm_sm100` | `requant_fp8_32x32` (sticky) on the block's owner | DeepGEMM `sm100_fp8_fp4_gemm_1d1d` `5081f85` + segment tree (A1) with A2's (1,32) SF packing; FlashInfer `gemm.mxfp8.kfold` (A5) as fallback | L1, 7-9 d | low at M >= 64; **medium at M <= 32**, where native switches to split-K kernels |
+| `wo_b` (K = 8192, row-parallel) | BF16, segments + `detreduce` | FP8 on `wo_a`'s `q_dg` bytes (contract rows 23-24, from L7), `d_max = 8` segments of 1024, FP32 adjacent-pair tree, FP32 roots into the TP tree | same | as above | as above | same | in L1 | GLM: two segments run at 1.04-1.08x native speed at decode, 0.92-0.96x at M = 8192 (`PAPER/experiments.tex:36-38`) |
+| `wo_a` | BF16 grouped `sm100_tcgen05_v1` on the decode | **FP8 (L7, required)**: `fp8_einsum` (1,1,32) on the attention's FP8 output, BF16 accumulator rounding, then DeepGEMM `QuantizeToFP8` for `wo_b`'s input (contract row 23) | same | STE: BF16 grouped backward on the weight decode | codes are the version | DeepGEMM `fp8_einsum` (`5081f85`) on L1's kernel + 2.8.1's `QuantizeToFP8` epilogue | in L7 | low (FP8 reads half of BF16's bytes) |
+| shared expert | BF16 in canonical BF16 MegaMoE | native's dense MXFP8 chain (contract rows 34-36): `q_fi` -> w13 -> BF16, SwiGLU rounded twice in BF16, `q_fi` -> w2 -> BF16; outside MegaMoE on L1's kernel, or in MegaMoE's shared phases with the same casts | same | STE, actor's expert backward | `requant_fp8_32x32` | L1 kernel, or the MegaMoE shared phases | in L1 / L2 | low |
+| routed experts FC1 / FC2 | BF16 canonical MegaMoE | TRT-LLM-gen's semantics (contract rows 27-33): `q_fi` at FC1; FC1 FP32 into the clamped SwiGLU, **unweighted**; `q_fi`'s rule on the FP32 `h` at FC2; FC2 rounded to BF16 per (token, expert); E4M3 x E2M1 one K chain per row (`mxchain32.e4m3_e2m1.ue8m0`); combine `fma(w_k, float(bf16_k), acc)` by rule 2, BF16, then `+ shared` and BF16 again | the same MegaMoE in the trainer (residency as the actor) or A2's authored grouped path, proven bitwise to it | lprl `ckpt_training` with the weight moved after FC2 (L3) | `requant_fp4_1x32` (keeps `-0`) | DeepGEMM `sm100_fp8_fp4_mega_moe` at `5081f85` (the release's vendored revision) with the release's canonical edits; weight placement from 2.8.1's `sm100_nvfp4_mega_moe` | L2, 9-13 d | **R1**: native default is a closed cubin |
+| router, routing | FP32 `router_sm100` | weights `s_k * fl(1.5 / sum)` as native (today `(s_k / (sum + 1e-20)) * 1.5`) | same | unchanged | none | `router_sm100/csrc/select.cuh` | in L2 | none |
+| attention, indexer, KV records | FP8 records, FP8 index keys / queries | **L7 (required)**: NVFP4 288 B compressed record, the mega attention's rounding points (BF16 P, inverse RoPE in FP32, FP8 output cast with the normalization folded in; contract rows 16, 22a-22i); window KV and indexer unchanged | the same writer and leaf | STE through the NVFP4 and FP8 casts (L3) | none | IsoExec `dsa_sm100` dual-rail leaf + `deepseek_v41_cache_sm100` writer | L7, 8-11 d | **R4** |
+| Engram tables; embed, norms | as released | unchanged | unchanged | unchanged | none | - | 0 | none |
+| mHC mix, compressor ratio 1, head | FP32 `fn`; BF16 ratio-1 GEMM root; FP32 logits | `fn` rounded RN-even to TF32 (existing kernel, two pieces); FP32 ratio-1 root into the norm; BF16 logits (contract N1, N4, N13) | same | unchanged | none | existing kernels | in L0 / L1 | none |
 | MTP / DSpark, vision | not served | out of scope (no speculative decoding in the RL recipe; text only) | - | - | - | - | - | - |
 
 Notes:
@@ -275,9 +285,10 @@ Its rules:
 |---|---|---|---|---|---|
 | unsharded FP8 projections (K 1280-6144) | K | `mxchain32.e4m3_e4m3.ue8m0`; FP32 adjacent-pair tree | 1 | FlashInfer: warp split-K on FP16 HMMA (M <= 16), autotuned cluster split-K {2, 4} (M <= 32), tile per M bucket | one chain at every M; tile, swap-AB, cluster and multicast only change ownership (DeepGEMM has no split-K) |
 | `wo_b` (K 8192, TP-sharded) | K, across TP ranks | same; tree | `d_max = 8` | per-rank chain over K / TP, BF16 partial, all-reduce by size-selected backend | 8 fixed segments of 1024 and a fixed tree independent of TP (the paper's GLM `o_proj` program) |
-| expert FC1 (K 5120), FC2 (K 2304) | K per (token, expert) row | `mxchain32.e4m3_e2m1.ue8m0` | 1 | TRT-LLM-gen: tile_N from tokens per expert, autotuned config; FC1 requant inside the cubin | one chain per row; `block_m` from the rank's token count is ownership only, with EP slices padded to one width (`LPRL/moe-4.md`) |
-| MoE combine (6 routed + 1 shared) | contributions of a token | rule 2: one segment per expert, FP32 chain in ascending expert id, shared last | - | TRT-LLM-gen finalize switches to a split top-k sum for T <= 59; DeepGEMM: top-k slot order | the canonical combine (A2) |
-| activation quantizers, weight requantization | 32 channels; 32x32 or 1x32 blocks | max (exact) | - | none (per-row / per-block functions) | name every constant (4.4) |
+| expert FC1 (K 5120), FC2 (K 2304) | K per (token, expert) row | `mxchain32.e4m3_e2m1.ue8m0` | 1 | TRT-LLM-gen: tile_N from tokens per expert, autotuned config, split-K 2 at T = 1 with 384 local experts (probe a) | one chain per row; `block_m` from the rank's token count is ownership only, with EP slices padded to one width (`LPRL/moe-4.md`) |
+| MoE combine (6 routed, then the shared output) | contributions of a token | rule 2: one segment per expert, FP32 FMA chain `fma(w_k, float(bf16_k), acc)` from +0 in ascending expert id, BF16; then `+ shared` and BF16 (two casts, contract rows 33, 37) | - | TRT-LLM-gen finalize: slot order, two chains for T <= 59 | the combine of L2 |
+| sparse attention (selected keys of a query) | keys | rule 1: one continued chain over the selected keys in the fixed order [window ; compressed], 64-key blocks, two rails for QK, per-row lazy rescale (threshold 6), BF16 P | 1 | none at decode (no split-KV); the key order differs between native prefill and decode | the release dual-rail leaf as is (L7 changes records and epilogue only) |
+| activation quantizers, weight requantization | 32 channels; 32x32 or 1x32 blocks; 16 for NVFP4 KV | max (exact) | - | none (per-row / per-block functions) | the named native quantizers (L0) |
 
 **Can 7.4 apply to the native kernels?**
 
@@ -300,8 +311,8 @@ GLM two-segment figure (0.92-0.96x at M = 8192).
 Yes, where native runs one tcgen05 K chain, under three conditions:
 
 1. **Same operand bytes.** The weight codes and scales are the release's, or the requantizer's, which are identical
-   on both sides. The activation codes come from the same quantize function. For this to hold against native, IsoExec's
-   `q_act32` must equal FlashInfer's `mxfp8_quantize` bytes. The official `1e-4` amax floor is absent there, so it
+   on both sides. The activation codes come from the same quantize function: IsoExec's `q_fi` equals FlashInfer's
+   `mxfp8_quantize` bytes (probe c: 4382 blocks, 100 %). The official `1e-4` amax floor is absent there, so it
    differs from the reference only on blocks with amax < 1e-4.
 2. **One segment is upstream's program.** The segment-tree kernel runs upstream's K loop when `kNumSegments == 1`
    (`sm100_fp8_fp4_gemm_1d1d.cuh:24-29`). The earlier checkpoint kernels were bitwise equal to DeepGEMM
@@ -317,10 +328,17 @@ Per family:
   large M, so no fixed program can match all of them; IsoExec defines one.
 - **`wo_b` under TP: never, by construction** (fixed segments and tree vs per-rank chains and an all-reduce).
 - **Expert GEMMs vs DeepGEMM MegaMoE (opt-in): yes, per expert.** The combine differs.
-- **Expert GEMMs vs TRT-LLM-gen (default): cannot be checked**, because there is no source and the FC1 epilogue
-  requantization rule is unknown. The oracle is IsoExec's reference.
+- **Expert GEMMs vs TRT-LLM-gen (default): per row, where TRT-LLM-gen runs one K chain** (every T but T = 1 with 384
+  local experts). Probe (a) settled the FC1 epilogue, the FC2-input requantization and the finalize
+  (`docs/v41-native-precision.md` section 2.1); the remaining unknown is the bit-exact `ex2.approx` / `rcp.approx` of
+  the SiLU, which an emulator needs and IsoExec's kernel gets by using the same instructions.
 
 ### 4.4 Reducer coverage and what the design does not cover
+
+**Rescoped (2026-12-02).** The eight items below were re-examined against what the abstraction exists for
+(determinism and invariance) in `docs/v41-lowbit-design-gaps.md`. Items 1, 2, 4, 6, 7 and 8 are not design gaps
+(constants, weight versioning, expression or reducer choices, placement-only atomics); item 3 is G1 there, item 5 is
+G2, and a new G3 covers the attention's BF16 P rounded against a running max. The list is kept for its facts.
 
 | case | instruction | reducer | covered? |
 |---|---|---|---|
@@ -370,137 +388,214 @@ maximum magnitude" (`design.tex:107-111`). That leaves the following uncovered.
 ## 5. Work plan (Q5)
 
 Recipe `sm100_ckpt_actor` (the lprl name), arithmetic id `deepseek_v41_ckpt_actor_v2`. `sm100_bf16_actor` stays the
-default until L5 passes.
+default until L5 passes. The precision target is native vLLM 0.33 (`docs/v41-native-precision.md`; rows `N1`-`N13` of
+its section 3 are cited below as `N#`).
+
+**Rules for every lane** (user, 2026-12-02). Modify what exists; nothing is written from scratch, attention included.
+Each lane names the kernel it modifies (file and revision), its edits, and what it reuses from the BF16 release.
+Determinism comes from a declared schedule (Policy 7.4), never from pinning one of native's dynamic choices.
+
+**Vendored base.** Stay on the release's vendored DeepGEMM `5081f85` (`isoexec/ops/_vendor/deep_gemm`, which carries the
+canonical BF16 MegaMoE, the leaf tree and the mega gate) and re-add the upstream `5081f85` files that the BF16 pruning
+dropped (`sm100_fp8_fp4_gemm_1d1d` with `GLM`'s segment tree at the same revision, `fp8_einsum`,
+`sm100_fp8_fp4_mega_moe`). Port from 2.8.1 only what `5081f85` lacks: the `QuantizeToFP8` epilogue (`kWithOutputSF`) and
+the weight-in-combine pattern of `sm100_nvfp4_mega_moe`. A full re-vendor to 2.8.1 would redo the release's canonical
+edits for no precision or speed need.
 
 ```
-L0 definition + policy port ──┬─> L1 dense FP8 ───────┬─> L3 trainer fwd + STE bwd ─┬─> L5 model gates
-L0b native profile (GPU) ─────┤                       │                             │   (diff 0, perf)
-                              ├─> L2 MoE FP8 x FP4 ───┘                             │
-                              └─> L4 requant + sync ────────────────────────────────┘
-                                  L6 NVFP4 experts, L7 NVFP4 KV / FP8 wo_a: deferred, gated on L0b and decisions
+L0 definition + policy port ──┬─> L1 dense FP8 ──────────┬─> L3 trainer fwd + STE bwd ─┬─> L5 model gates
+L0b native profile (GPU) ─────┤                          │                             │   (diff 0, perf)
+                              ├─> L2 MoE FP8 x FP4 ──────┤                             │
+                              ├─> L7 NVFP4 KV, FP8 attn ─┘  (wo_a on L1's kernel)      │
+                              └─> L4 requant + sync ───────────────────────────────────┘
+                                  L6 NVFP4 experts: deferred
 ```
 
-**L0: definition, quantizers, declaration (2-3 d, CPU; prerequisite).**
+**L0: definition, quantizers, declaration (3-4 d, CPU; prerequisite).**
 - Preserve A2 first: the `OLD` packages and the vendored DeepGEMM are untracked files on a flash-stack checkout.
   Commit them to a dedicated branch before anything else touches that tree. This needs the user's go-ahead.
 - Port `isoexec/ops/schedule_policy.py` (7.4) from `GLM` to the release line.
-- Write the V4.1 low-bit definition as named functions with every constant:
-  - `q_act32` (BF16 row to E4M3 + UE8M0 per 32, chosen equal to FlashInfer `mxfp8_quantize` bytes);
-  - `q_h32` (the MoE intermediate, A2's canonical `sf_exp`);
+- Write the V4.1 definition as named functions with every constant, one per native producer:
+  - `q_fi` (contract row 6: FlashInfer `mxfp8_quantize`; dense inputs, the routed FC1 input, and on FP32 values the
+    routed FC2 input, row 30);
+  - `q_attn` (row 22h: the mega attention's output cast; 1e-4 floor, IEEE division, normalization folded in);
+  - `q_dg` (row 23: DeepGEMM `QuantizeToFP8` on the BF16-rounded accumulator, exponent floor 2^-22);
+  - `q_nvfp4_kv` (row 16);
   - `requant_fp8_32x32` and `requant_fp4_1x32` (`ue8m0_pow2_sticky_v1`);
-  - the reducers `mxchain32.e4m3_e4m3.ue8m0` and `mxchain32.e4m3_e2m1.ue8m0`, with CPU step oracles (port `tc05_step`).
+  - the reducers `mxchain32.e4m3_e4m3.ue8m0`, `mxchain32.e4m3_e2m1.ue8m0` with CPU step oracles (port `tc05_step`), and
+    the attention reducer of rule 1 (key order [window ; compressed], 64-key blocks, two rails, per-row lazy rescale).
+- The small precision fixes as definitions: `fn` rounded RN-even to TF32 and fed to the existing mHC kernel as two
+  BF16 pieces (N1); router weights `s_k * fl(1.5 / sum)` (N9).
 - Write the deployment declaration: `b = 128`, `G = 1` except `wo_b` (`d_max = 8`), experts local, the target batch
   as the release declares it.
 - Gates:
   - `requant(decode(release)) == release` on all 40 layers (lprl checked six);
-  - `q_act32` byte-equal to a CPU emulation of FlashInfer's quantizer on recorded activations.
+  - every named quantizer byte-equal to its native producer on recorded activations (the probe scripts under
+    `/raid/user_data/akj2/v41-lowbit-bench/probes/` are the oracles' starting point).
+- 7.4: this lane ports it.
 
-**L0b: native profile on the official checkpoint (1-2 d GPU, after today's handoff).** This lane is measurement
-only.
+**L0b: native profile on the official checkpoint (1-2 d GPU).** Measurement only.
 - Per-op times for native vLLM 0.33 at batch 1-512 decode and 8192 prefill, at TP 4 and TP 8.
-- Run three configurations:
-  - (i) the default (mega attention, TRT-LLM MoE, FlashInfer MXFP8);
-  - (ii) `FLASHMLA_SPARSE_DSV41`;
-  - (iii) `moe_backend=deep_gemm_mega_moe` with EP.
-- This sets the bars for L1 and L2 and decides L7.
+- Configurations: (i) the default (mega attention, TRT-LLM MoE, FlashInfer MXFP8); (ii) `FLASHMLA_SPARSE_DSV41`;
+  (iii) `moe_backend=deep_gemm_mega_moe` with EP. This sets the bars for L1, L2 and L7.
 
-**L1: dense FP8 forward (6-8 d).**
-- **Base:** `GLM`'s segment-tree `sm100_fp8_fp4_gemm_1d1d`, re-vendored at DeepGEMM 2.8.1 (vLLM's revision; the
-  diff is epilogue plumbing only), with V4.1's (1,32) activation / 32x32-broadcast weight scale packing from A2.
-  **Fallback if it trails native by more than 10 % at large M:** FlashInfer upstream `gemm.mxfp8.kfold` (A5), the
-  batch-invariant class of native's own kernel family.
-- **Sites:** fused `wq_a`+`wkv`, `wq_b`, indexer `wq_b`, Engram `wkv` (one segment) and `wo_b` (8 segments, one
-  launch, FP32 roots into `detreduce` at TP > 1). Quantizers are fused where the BF16 actor already fuses a norm or
-  activation.
+**L1: dense FP8 forward (7-9 d).**
+- **Base:** `sm100_fp8_fp4_gemm_1d1d.cuh` at DeepGEMM `5081f85` with IsoExec's segment tree, as on `GLM` (`272c0302`),
+  re-added to the release's vendored copy. **Edits:** V4.1's (1, 32) activation SF and 32x32 weight SF broadcast (A2's
+  packing); host plumbing shared with the release `bf16_gemm`'s leaf count (`GemmDesc.num_leaves`, the layout filter),
+  so one leaf / segment API serves both. **Reuse:** `ops.mm(..., split=, root_fp32=)` call sites, the weight cache,
+  `detreduce`. **Fallback** if it trails native by more than 10 % at large M: FlashInfer upstream `gemm.mxfp8.kfold`
+  (A5).
+- **Sites:** fused `wq_a`+`wkv`, `wq_b`, indexer `wq_b`, the shared expert's w13 / w2 if it runs outside MegaMoE (N11;
+  with an elementwise SwiGLU that rounds twice in BF16, as native), and `wo_b` (8 segments, one launch, FP32 roots into
+  `detreduce` at TP > 1). Engram `wkv` is precision-equal already (N3 note); move it only for speed.
+- **Quantizer:** `q_fi`, fused after the BF16 rounding where the actor already fuses a norm (N2).
+- **Small fixes:** ratio-1 compressor with an FP32 GEMM root into an FP32-input norm (N4, five call sites); head
+  logits in BF16, logprobs in FP32 from them (N13).
 - **Gates:**
   - bitwise against the CPU reducer oracle on every compiled config;
   - one segment == FlashInfer's non-split tactic on identical operands (M >= 64);
-  - rows invariant across batch 1/16/64/1024 and CUDA graphs;
-  - `wo_b` bitwise across TP 1/2/4/8;
+  - `q_fi` bytes == FlashInfer `mxfp8_quantize` on the GPU;
+  - rows invariant across batch 1/16/64/1024 and CUDA graphs; `wo_b` bitwise across TP 1/2/4/8;
   - SASS has no float atomics;
   - per-site time within 10 % of native at the L0b batches.
+- **7.4:** covered as is: rule 3, `G = 1` for unsharded K; `wo_b` `d_max = 8` with the declared target batch.
 
-**L2: MoE FP8 x FP4 forward (8-12 d).**
-- **Base:** DeepGEMM `sm100_fp8_fp4_mega_moe`, the native opt-in backend. Rebase A2's canonical variant onto 2.8.1:
-  `q_h32`, the weighted clamped SwiGLU, ascending-expert / shared-last combine, launch-epoch tags as in the release
-  BF16 MegaMoE.
+**L2: MoE FP8 x FP4 forward (9-13 d).** Runs in `/tmp/akj2-v41-lowbit-moe` (`lane/v41-lowbit-moe`).
+- **Base:** upstream DeepGEMM `sm100_fp8_fp4_mega_moe` at `5081f85` (the release's vendored revision; dropped by the
+  BF16 pruning), re-added with the canonical edits the release made to `sm100_bf16_mega_moe.cuh`: launch-epoch tags,
+  the canonical combine order, integer-atomic pool placement only. `5081f85` is the better base than 2.8.1 because those
+  edits, the binding and the release's MegaMoE integration already live there.
+- **Edits, to TRT-LLM-gen's semantics (contract rows 27-33, 37):**
+  - FC1 input `q_fi` (the bytes the shared expert's w13 also reads);
+  - L1 epilogue: gate and up kept FP32 (upstream rounds them to BF16), `g = min(gate, 10)`, `u = clamp(up, +-10) + 0`,
+    SwiGLU in FP32 with native's `ex2.approx` / `rcp.approx` form, **no routing weight**, then `q_fi`'s rule on the FP32
+    `h` (amax in FP32, no floor; upstream uses `get_ue8m0_sf_exp` and multiplies the weight in);
+  - FC2 output rounded to BF16 per (token, expert) row;
+  - weight placement ported from 2.8.1's `sm100_nvfp4_mega_moe.cuh` (`:697`, `:1256`) and `mega/nvfp4.py:98-121`:
+    weights stay on the source rank and the combine applies them, `acc = fma(w_k, float(bf16_k), acc)` from +0 in
+    ascending expert id, rounded to BF16; then the BF16 shared output is added in FP32 and rounded again (N12);
+  - router weight formula (N9) in `router_sm100/csrc/select.cuh`.
+- **Shared expert:** either L1's dense path, or MegaMoE's shared phases with native's casts (E4M3 x E4M3, the SwiGLU
+  rounded twice, FC2 output BF16, added after the routed rounding). Choose by time; both meet the contract (N11).
+- **Do not reuse A2's binding:** A2's old canonical FP8 x FP4 MegaMoE aborted in the smoke run with a torch
+  `intrusive_ptr` refcount assert in `_isoexec_deep_gemm_C` (`/raid/user_data/akj2/v41-lowbit-bench/logs/smoke_moe.log:51`).
+  The new kernel goes through the release BF16 MegaMoE's binding and buffer management.
 - **TP without EP:** the same kernel without the symmetric-memory exchange, or A2's grouped path.
-- **Router:** unchanged.
 - **Gates:**
-  - per-expert FC1 / FC2 bytes == CPU oracle;
-  - whole MoE == the authored grouped path bitwise;
-  - EP 1/2/4/8 and batch prefixes bitwise;
-  - graph replay;
+  - per-expert FC1 / `h` codes / FC2 bytes == the CPU oracle of contract rows 27-31;
+  - against TRT-LLM-gen on recorded inputs at T >= 2: FC2-input bytes and the routed output bitwise where the SiLU's
+    approximate instructions agree (they are the same instructions);
+  - whole MoE == the authored grouped path bitwise; EP 1/2/4/8 and batch prefixes bitwise; graph replay;
   - time vs native TRT-LLM-gen and vs native DeepGEMM MegaMoE at 64-2048 tokens.
+- **7.4:** covered as is: rule 1 per FC row (one chain, `G = 1`), rule 2 for the combine; the integer slot atomics
+  assign placement only (`requirements.tex:54` requires the combine order to be independent of placement).
 
-**L3: trainer forward + straight-through backward (6-8 d; after L1 / L2 forward).**
-- **Port the lprl seams to the release providers.**
-  - `linear` gets the FP8 provider with an autograd node.
-  - `moe_forward` gets the FP8 x FP4 forward with lprl's `ckpt_training` backward.
-- **Backward:**
-  - STE at every quantizer: dgrad on `W_deq`, wgrad on the pre-quantization BF16 operands;
-  - existing BF16 kernels (`mm_sm100`, `moe_sm100` grouped, k-grouped wgrad);
-  - fixed-order sums for replicated parameters; no atomics;
-  - no TP-invariant gradient requirement (lprl decision 1).
-- **Keep:** Megatron's `fp8*` refusal.
+**L7: NVFP4 compressed KV, FP8 attention output, FP8 `wo_a` (8-11 d; required).**
+- **Writer.** Base: the release cache program `isoexec/ops/attention/deepseek_v41_cache_sm100`, row kernel
+  `ROW_COMPRESSED_KV` (`csrc/rows.cu`, `spec.py:28`). Edit: emit the 288 B record by contract row 16 (FP32 RoPE not
+  rounded, E4M3 scale per 16 `e4m3_rn(clamp(fl(amax * fl(1/6)), 2^-9, 448))`, `div_rn`, `cvt.rn.satfinite.e2m1x2`);
+  vLLM's Triton writer is the oracle. Reuse: page tables, the state ring, the CED path; the window record and the
+  indexer are unchanged.
+- **Attention leaf.** Base: the release dual-rail leaf `isoexec/ops/attention/dsa_sm100/csrc/dualrail/leaf.cuh`
+  (from `deepseek-ai/FlashMLA` `395cb3a` head64). Edits:
+  1. restore the `V41_FP4` extra-cache format the vendoring removed (`kv_cache_format.h`, the FP4 branches of
+     `helpers.h` / `dequant_utils.cuh`, `ModelType::V41_FP4`; each removal is listed in `dualrail/PROVENANCE.md`) and
+     set `ExtraKVFormat` to it;
+  2. replace the epilogue (`bf16(O * os)`, then inverse RoPE on BF16 values) by the mega kernel's
+     (`vllm-project/FlashMLA` `e2afa5fd`, `core_attn/kernel.cuh:729-797`, MIT): inverse RoPE in FP32 on the
+     unnormalized O, the per-32 FP8 cast of row 22h in explicit non-FTZ PTX (the leaf builds with `--ftz=true`;
+     `fused_rope.cuh` already writes non-FTZ PTX), the (1, 1, 32) layout of row 22i;
+  3. Q RoPE prologue in native's FMA form (row 22b).
+  Keep: no split-KV, the per-row lazy rescale (threshold 6.0, native's constant), the two rails, and the key order
+  [window ; compressed] (native's decode order) for prefill, decode and the trainer. Reuse: the whole leaf (TMA gathers,
+  rails, softmax, PV, sinks), its persistent and split execution plans.
+- **`wo_a`.** Base: upstream `fp8_einsum` at `5081f85` (as in `OLD/isoexec/ops/_vendor/deep_gemm/csrc/apis/einsum.hpp:251`)
+  on L1's `1d1d` kernel. Edit: port 2.8.1's `QuantizeToFP8` epilogue (`operators.cuh:64-95`, `sm100_store_cd.cuh:144-160`,
+  host plumbing), which `5081f85` does not have, so `wo_a` writes `wo_b`'s MXFP8 input directly (row 23). Reuse:
+  `_grouped_out`'s call site and the grouped weight cache, with the column permutation of row 22i.
+- **Gates:** 288 B records byte-equal to vLLM's writer; leaf outputs (codes, scale bytes, lse) == the CPU oracle built
+  from contract rows 22a-22i; equal to native mega attention at decode on recorded inputs; prefill == decode bitwise
+  for the same token (native fails this); invariance across batch and TP head counts; time vs native mega attention.
+- **7.4:** covered as is: rule 1, one continued chain per (query token, head) over the selected keys in one fixed
+  order, `G = 1`; not FlashMLA's split-KV, nothing pinned. `wo_a`: rule 3, K = 4096 per group unsharded, `G = 1`.
+  Design-gaps G3 asks the design text to name the key order and the lazy policy as part of the reducer.
+
+**L3: trainer forward + straight-through backward (8-10 d; after L1, L2, L7 forward).**
+- **Port the lprl seams to the release providers.** `linear` gets the FP8 provider with an autograd node;
+  `moe_forward` gets the FP8 x FP4 forward with lprl's `ckpt_training` backward, changed as below.
+- **Backward rule (unchanged):** STE at every quantizer (dgrad on `W_deq`, wgrad on the pre-quantization BF16
+  operand), the existing BF16 kernels (`mm_sm100`, `moe_sm100` grouped, k-grouped wgrad), fixed-order sums for
+  replicated parameters, no TP-invariant gradient requirement (lprl decision 1). Megatron's `fp8*` stays refused.
+- **What the native-precision forward changes:**
+  - **MoE seam.** The weight now sits after FC2: `y = sum_k w_k * bf16(FC2_k(q(h_k)))`, `h_k` the unweighted SwiGLU.
+    So `dW2_k` uses the unweighted pre-quantization `h_k` with the gradient `w_k * g`, `dh_k = w_k * (g W2_k)`, and
+    `d w_k = <g, bf16 FC2_k output>`. lprl's `ckpt_training` seam assumed the weight before FC2 (`h = w * SwiGLU`,
+    `d w` from the SwiGLU side); that graph is rewritten.
+  - **NVFP4 KV and the FP8 attention output.** The trainer forward runs the same writer and leaf (the quantize-dequantize
+    is the real one). STE through both casts: the attention backward runs on the exact BF16 decode of the records, the
+    latent's gradient passes the NVFP4 quantizer as identity, and the output cast passes `dO` as identity. The backward
+    needs O in the attention frame: rotate the incoming gradient back by the forward RoPE and take O from a side output
+    written only in grad mode (forward bits unchanged).
+  - **`wo_a`.** Backward on its BF16 weight decode with the existing grouped BF16 kernels; wgrad on the decoded FP8
+    attention output (the forward never materializes a BF16 one).
+- **Atomics.** The release's BF16 backward kernels have no float atomics. The only atomics on the V4.1 path are
+  integer: tile counters (`mm_sm100_leaf.cuh:1161`, `:1198`), routing counts (`moe_sm100/csrc/route.cu:579`, `:708`,
+  `:801`), CTA counts (`detreduce.cu:150`, `:749`, `:1034`), an error-claim CAS (`tp_exchange.cu:306`), forward
+  histograms / max (`dsa_sm100/csrc/topk/topk.cu`, `mqa/gather.cu`) and MegaMoE slot placement
+  (`sm100_bf16_mega_moe.cuh:344`, `:353`, `:360`, `:388`). The attention backward, mHC, norms, Engram and the vendored
+  `bf16_gemm` (grouped dgrad / wgrad) have none.
 - **Gate:** trainer logprobs == rollout logprobs, diff 0, on the 6-layer slice.
+- **7.4:** n/a (backward; fixed-order sums).
 
-**L4: requantization and sync (4-6 d; code after L0, integration after L3).**
-- **Port** lprl `requant.py`.
-  - The trainer requantizes the changed masters after each step, on the owner of each block (32-aligned TP shards,
-    whole experts).
-  - The wire carries codes + E8M0 in checkpoint layout with FP8 / E8M0 dtypes preserved.
-  - The engine writes bytes and re-derives the SF / MegaMoE layouts in place, and refuses to requantize (the
-    `GLM_ENGINE_REQUANTIZE` precedent).
-- **Gates:**
-  - v0 trainer bytes == release;
-  - v1 engine bytes == trainer bytes;
-  - trainer TP / EP layouts give identical bytes.
+**L4: requantization and sync (4-6 d; code after L0, integration after L3).** Unchanged.
+- **Port** lprl `requant.py`. The trainer requantizes the changed masters after each step, on the owner of each block
+  (32-aligned TP shards, whole experts). The wire carries codes + E8M0 in checkpoint layout with FP8 / E8M0 dtypes
+  preserved. The engine writes bytes and re-derives the SF / MegaMoE layouts in place, and refuses to requantize (the
+  `GLM_ENGINE_REQUANTIZE` precedent).
+- **Gates:** v0 trainer bytes == release; v1 engine bytes == trainer bytes; trainer TP / EP layouts give identical bytes.
+- **7.4:** n/a (per-block functions).
 
 **L5: model gates (5-8 d + GPU time).**
 1. Trainer (no-grad and grad-enabled) logprobs == rollout logprobs with **diff 0**, on the 6-layer slice and the full
    checkpoint, across TP 1/2/4, EP 1/2/4/8, batch 1/8/128/1024, CUDA graphs on/off and prefix caching on/off.
 2. After one optimizer step and sync, rollout v1 == trainer v1 with diff 0.
 3. Gradients are bitwise run to run, dx and expert grads are EP-invariant, and the SASS gate finds no float atomics.
-4. Performance against native vLLM 0.33 on the official checkpoint (the L0b configuration that is fastest): per-op,
-   decode step and end-to-end tok/s within 10 % at batch >= 128, with the small-M tail reported separately. Trainer
-   step is reported against SkyRL's BF16 step.
+4. Precision audit: every row of the contract doc's section 3 closed, each quantizer byte-equal to native's producer.
+5. Performance against native vLLM 0.33 on the official checkpoint (the fastest L0b configuration): per-op, decode
+   step and end-to-end tok/s within 10 % at batch >= 128, with the small-M tail reported separately. Trainer step is
+   reported against SkyRL's BF16 step.
 
-**L6 (deferred, needs a decision): NVFP4 experts.** This lane applies only if the RL recipe adopts NVFP4 experts
-(`moe_quant_algo: "NVFP4"` checkpoints or SkyRL `expert_nvfp4`, which is not wired for V4.1). It needs:
-- the design extension in 4.4, items 3-5;
-- a characterized `nvchain64` step;
-- a base kernel: DeepGEMM `sm100_nvfp4_mega_moe` (bundled) or FlashInfer's batch-invariant `moe.nvfp4` class.
+**L6 (deferred, needs a decision): NVFP4 experts.** Applies only if the RL recipe adopts NVFP4 experts
+(`moe_quant_algo: "NVFP4"` checkpoints or SkyRL `expert_nvfp4`, which is not wired for V4.1). It needs a characterized
+`nvchain64` step and a base kernel (DeepGEMM `sm100_nvfp4_mega_moe`, bundled, or FlashInfer's batch-invariant
+`moe.nvfp4`); design-gaps G1 / G2 decide which global scales and roundings are admissible.
 
-**L7 (conditional on L0b): NVFP4 compressed KV + FP8 attention output / FP8 `wo_a`.** Adopt this only if native
-mega attention beats IsoExec's attention block by more than 10 % at the RL batch.
-- The 288 B record decodes exactly to BF16 (E2M1 x E4M3 has at most 6 significant bits), so IsoExec's attention leaf
-  can read it with a new writer and an unpack.
-- The FP8 `wo_a` would reuse L1's kernel.
-- Effort: 6-10 d.
-
-| lane | effort | base (open source) | perf risk vs native |
-|---|---|---|---|
-| L0 | 2-3 d | - | none |
-| L0b | 1-2 d GPU | - | - |
-| L1 | 6-8 d | DeepGEMM `sm100_fp8_fp4_gemm_1d1d` (MIT) + IsoExec segment tree; fallback FlashInfer `gemm.mxfp8.kfold` (Apache-2.0) | low at M >= 64; medium at M <= 32 |
-| L2 | 8-12 d | DeepGEMM `sm100_fp8_fp4_mega_moe` (MIT), canonical | medium (closed TRT-LLM-gen default) |
-| L3 | 6-8 d | existing BF16 backward kernels | trainer only |
-| L4 | 4-6 d | - | sync time only |
-| L5 | 5-8 d + GPU | - | - |
-| L6 / L7 | deferred | DeepGEMM NVFP4 MegaMoE / IsoExec attention | - |
+| lane | effort | base (open source, revision) | 7.4 | perf risk vs native |
+|---|---|---|---|---|
+| L0 | 3-4 d | - | ports it | none |
+| L0b | 1-2 d GPU | - | - | - |
+| L1 | 7-9 d | DeepGEMM `sm100_fp8_fp4_gemm_1d1d` `5081f85` + `GLM` segment tree (MIT); fallback FlashInfer `gemm.mxfp8.kfold` (Apache-2.0) | as is (rule 3) | low at M >= 64; medium at M <= 32 |
+| L2 | 9-13 d | DeepGEMM `sm100_fp8_fp4_mega_moe` `5081f85` + release canonical edits; 2.8.1 `sm100_nvfp4_mega_moe` weight placement (MIT) | as is (rules 1, 2) | medium (closed TRT-LLM-gen default) |
+| L7 | 8-11 d | release dual-rail leaf (FlashMLA `395cb3a`) + `V41_FP4` restored + `vllm-project/FlashMLA` `e2afa5fd` epilogue (MIT); `fp8_einsum` `5081f85` + 2.8.1 `QuantizeToFP8` | as is (rule 1; rule 3 for `wo_a`) | medium (mega attention fuses more) |
+| L3 | 8-10 d | existing BF16 backward kernels | n/a | trainer only |
+| L4 | 4-6 d | - | n/a | sync time only |
+| L5 | 5-8 d + GPU | - | - | - |
+| L6 | deferred | DeepGEMM NVFP4 MegaMoE | - | - |
+| total | **45-63 d** + GPU | | | |
 
 ## 6. Risks
 
 | # | risk | mitigation |
 |---|---|---|
-| R1 | **The native routed-expert kernel is a closed TRT-LLM-gen cubin**, possibly faster than the open DeepGEMM base, and not checkable bit for bit. IsoExec's earlier open FP8 x FP4 MoE took 1.08x its time at 256 tokens, 1.06x at 1024, 1.04x at 4096 and 0.98x at 16384 (`OLD/isoexec/ops/mm/checkpoint_tc_sm100/README.md:141-143`), so it is close but behind at decode sizes. | L0b measures both native backends before kernel work; the remedy for a gap is a better schedule of the open kernel, never pinning. |
+| R1 | **The native routed-expert kernel is a closed TRT-LLM-gen cubin**, possibly faster than the open DeepGEMM base. Its precision is now known (probe a: FC1 epilogue, FC2-input requantization, finalize), except the bit-exact `ex2.approx` / `rcp.approx` results of its SiLU. IsoExec's earlier open FP8 x FP4 MoE took 1.08x its time at 256 tokens, 1.06x at 1024, 1.04x at 4096 and 0.98x at 16384 (`OLD/isoexec/ops/mm/checkpoint_tc_sm100/README.md:141-143`), so it is close but behind at decode sizes. | L0b measures both native backends before kernel work; the remedy for a gap is a better schedule of the open kernel, never pinning. L2 uses the same approximate instructions as the cubin's SASS. |
 | R2 | **Quantizer and step bit-exactness.** The amax floor, `rcp` vs exact ceil, `log2f`, `-0` and saturation differ between the reference, DeepGEMM, vLLM's Triton / CUDA writers and FlashInfer, and FP8 x FP4 is its own step. | L0's named quantizers and CPU oracles. IsoExec owns both sides, so engine == trainer holds even where a constant differs from native. |
 | R3 | **Assets are untracked, paused or never GPU-run.** A2 is untracked on the flash stack; lprl's trainer seams never ran on a GPU; MegaMoE residency in the trainer, in-place re-derivation under CUDA graphs and EP backward recompute are new on the release line. | Preserve A2 first; per-lane GPU gates; reuse the release BF16 MegaMoE integration. |
-| R4 | **Native attention for this checkpoint is FlashMLA mega attention** (NVFP4 compressed cache, FP8 output into an FP8 `wo_a`), whose source is not shipped; IsoExec matches the other native backend. | L0b measures; L7 only if the gap exceeds 10 %. |
+| R4 | **Native attention for this checkpoint is FlashMLA mega attention** (NVFP4 compressed cache, FP8 output into an FP8 `wo_a`). Its source is public (`vllm-project/FlashMLA` `e2afa5fd`) and probe (b) matched every rounding point; it fuses Q RoPE, attention, inverse RoPE and the FP8 cast in one kernel, so IsoExec's leaf plus separate writer may trail it. | L7 is required by the precision rule; it ports the mega kernel's epilogue into the release leaf, so the fused work is the same. L0b sets the bar. |
 | R5 | **Small-M dense GEMMs.** Native uses split-K kernels below M = 32. A one-chain IsoExec GEMM may trail there (the RL decode tail). | A declared, shape-only `G` for the affected weights (4.2). |
-| R6 | **Integer atomics** in MegaMoE slot allocation. | Placement only, already in the release BF16 MegaMoE; flagged for a decision. |
-| R7 | **NVFP4 is not in the design.** | L6 deferred until the design extension is written. |
+| R6 | **Integer atomics** in MegaMoE slot allocation. | Not a design gap: the requirement is a combine order independent of placement (`requirements.tex:54`), which the canonical combine keeps. |
+| R7 | **NVFP4 is not in the design.** | L6 deferred; design-gaps G1 / G2 state what an NVFP4 activation path must satisfy. The NVFP4 KV record (L7) has no global scale and is a per-16 function, already expressible. |
+| R8 | **Elementwise implementations** (`rsqrtf` approx, `expf` / `tl.exp` / `__expf`, FMA forms, FTZ, the router's `tl.log(1 + tl.exp)`) are not rounding points but change bits relative to native. | IsoExec owns both sides, so trainer == rollout holds either way. Copy native's form where the edit is local (L7's RoPE and epilogue, L2's SiLU); the rest is a recorded decision (contract doc, section 3 note). |
 
 ## 7. Evidence index
 
@@ -515,4 +610,6 @@ mega attention beats IsoExec's attention block by more than 10 % at the RL batch
 - IsoExec: this branch (`3f00cf50`), `GLM` (`272c0302`), `staging/glm53-bf16-perf` (`13919192`), `OLD` (`944cbdc5`,
   untracked packages), `LPRL`, `/home/akj2/project-x/reviews/v41-release-dev/port/CACHE-SPEC.md`.
 - Paper: `PAPER/design.tex:107-111`, `:311-314`, `:326-327`, `:384`, `:494-495`; `PAPER/experiments.tex:29-38`.
+- Native precision contract and probes: `docs/v41-native-precision.md`; `/raid/user_data/akj2/v41-lowbit-bench/probes/`
+  (`mm_mxfp8/`, `mhc_tf32/`, `trtllm_moe/`, `flashmla/`); design items: `docs/v41-lowbit-design-gaps.md`.
 - Upstream FlashInfer `FIU` (`25fab9d95`): `flashinfer/gemm/batch_invariant/{spec.py, schedule.py, blocks/*}`.
