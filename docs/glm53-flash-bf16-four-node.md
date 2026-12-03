@@ -148,7 +148,7 @@ Node 0 prints six lines and writes `ep-preflight.json`. The byte counts follow f
 [EP-PREFLIGHT] world 32 (TP 4 / DP 8 / EP 32), 42 MoE layers, 64 microbatches per step
 [EP-PREFLIGHT] exchange per MoE layer, 512 tokens/microbatch (max home rows 128, routed 1024, owner ~1100): IsoExec ~32 MiB in … ms (fwd …, bwd …) = … GB/s; native all_to_all ~34 MiB in … ms = … GB/s
 [EP-PREFLIGHT] exchange per MoE layer, 1536 tokens/microbatch (max home rows 384, routed 3072, owner ~3200): IsoExec ~95 MiB in … ms (fwd …, bwd …) = … GB/s; native all_to_all ~97 MiB in … ms = … GB/s
-[EP-PREFLIGHT] replicated grads per step: IsoExec ordered EP32 sum of 1106.5M FP32 (21 sums) 8.58 GB in … ms = … GB/s; native DP8 all_reduce of 313.8M FP32 2.20 GB in … ms = … GB/s
+[EP-PREFLIGHT] replicated grads per step: IsoExec ordered EP32 sum of 1106.5M FP32 (18 sums) 8.58 GB in … ms = … GB/s; native DP8 all_reduce of 313.8M FP32 2.20 GB in … ms = … GB/s
 [EP-PREFLIGHT] projected per step at 512 tokens/microbatch: IsoExec … s (F+B exchange … + 1 logprob pass … + sum …), native … s (…); IsoExec/native …
 [EP-PREFLIGHT] projected per step at 1536 tokens/microbatch: …
 [EP-PREFLIGHT] verdict OK: native all_to_all … GB/s at 1536 tokens (floor 8), IsoExec/native per-step communication … (bound 1.1)
