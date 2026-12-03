@@ -127,10 +127,9 @@ def test_invariance_at_every_policy_span(span):
 def test_host_bounds_change_no_bit_and_an_understated_bound_is_loud():
     from isoexec.ops.attention.hetero_attn import battery
 
-    # (the sm_100a prefill kernel does not write NaN for an understated bound yet: RECIPE 2.7; the decode kernel does)
-    out = battery.bounds(_side(), understated_impls=("decode",), progress=print)
+    out = battery.bounds(_side(), progress=print)
     print(f"\n[gqa_sm100_90] BOUNDS: {out}")
-    assert out["checks"] > 600
+    assert out["checks"] > 700
 
 
 def test_scenarios_equal_the_hopper_written_bundle():

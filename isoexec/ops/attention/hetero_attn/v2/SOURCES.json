@@ -20,7 +20,7 @@
  "files": [
   {
    "file": "RECIPE.md",
-   "sha256": "e02c2e80997c6b6cb0b436cca96ff54d2f7b80d54b7fb34c8f3e91906ab1df0d",
+   "sha256": "3300421b5ef82730a4e8e7fcbdd652d73f3ee570591518e0d2741f275b60bd4d",
    "upstream_path": "kernels/RECIPE.md",
    "upstream_sha256": "85f87ef19749078e700bfdc4c83db90c9909e59b8b0e0342d54ed20e78fff8a9",
    "status": "modified",
@@ -101,15 +101,15 @@
   },
   {
    "file": "attention/sm100/hetero_attn_sm100_d256.cuh",
-   "sha256": "2f72c514f76497f7706bac48eb9576cccd3e68df1757f2d82afca3b9324dfdfd",
+   "sha256": "58b20429ff70ae09236ec1e2f3a59a79611c83f4a53124ccb037a1e5060e4c4b",
    "status": "new",
-   "reason": "IsoExec addition: sm_100a kernel for head dim 256 with the extended recipe's 64-key numerical tile (QK = 16 ascending K16 tcgen05.mma N=64, PV = 4 ascending K16 tcgen05.mma N=256, one 128-row wave per CTA, 192 KiB shared memory), variable-length entry only. Not yet executed on any device"
+   "reason": "IsoExec addition: sm_100a kernel for head dim 256 with the extended recipe's 64-key numerical tile (QK = 16 ascending K16 tcgen05.mma N=64, PV = 4 ascending K16 tcgen05.mma N=256, one 128-row wave per CTA, 192 KiB shared memory), variable-length entry only. Not yet executed on any device A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm100/hetero_attn_sm100_vl.cuh",
-   "sha256": "353e705478e5d05d3ef779b6691eb4a941239baef3e0d92fd03ca35f19afe1cd",
+   "sha256": "d594bf7a7aaad64613838636a062b3091beb1a5bc7588bc2eae3ca1301a0d933",
    "status": "new",
-   "reason": "IsoExec addition: the sm_100a grid kernel and persistent causal kernel on a variable-length call, as COPIES of the two functions of hetero_attn_sm100.cuh (which stays the upstream file byte for byte, so the dense kernels keep their device code): work item = (query block, sequence, kv head) from hetero_varlen_items.cuh, lengths / offsets / block table read on the device, Q from the packed tensor, K/V tiles by TMA from the paged cache or the packed tensor, token-major out / lse clipped to the sequence, V rows past a sequence's keys zeroed in shared memory (RECIPE 2.1). Addressing only; every numerical statement is the shared code of hetero_attn_sm100.cuh. Also ParamsVL, zero_v_tail and SegFoldT (SegFold with the slot size as a template parameter, for head dim 256). Not yet executed on any device"
+   "reason": "IsoExec addition: the sm_100a grid kernel and persistent causal kernel on a variable-length call, as COPIES of the two functions of hetero_attn_sm100.cuh (which stays the upstream file byte for byte, so the dense kernels keep their device code): work item = (query block, sequence, kv head) from hetero_varlen_items.cuh, lengths / offsets / block table read on the device, Q from the packed tensor, K/V tiles by TMA from the paged cache or the packed tensor, token-major out / lse clipped to the sequence, V rows past a sequence's keys zeroed in shared memory (RECIPE 2.1). Addressing only; every numerical statement is the shared code of hetero_attn_sm100.cuh. Also ParamsVL, zero_v_tail and SegFoldT (SegFold with the slot size as a template parameter, for head dim 256). Not yet executed on any device A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm100/hetero_varlen_items.cuh",
@@ -119,9 +119,9 @@
   },
   {
    "file": "attention/sm100/varlen_entry.inc",
-   "sha256": "ebcabc45d2015de296bb5f5e72e359d80c2aff1e5193723a4d0dde368106d56d",
+   "sha256": "fbfaba55f7409f604bd5f793a4dc186743d305a656b9f126393b9749c9da7c8f",
    "status": "new",
-   "reason": "IsoExec addition: host side of hetero_attn_fwd_varlen for sm_100a (shape-only checks, TMA descriptors over the paged cache, segment workspace that survives CUDA-graph replay, launches per query-head group)"
+   "reason": "IsoExec addition: host side of hetero_attn_fwd_varlen for sm_100a (shape-only checks, TMA descriptors over the paged cache, segment workspace that survives CUDA-graph replay, launches per query-head group) A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm90/ext.cu",

@@ -261,7 +261,8 @@ __global__ __launch_bounds__(kThreads256, 1) void hetero_attn_sm100_d256_kernel(
                             int(blockIdx.x));
   if (vw.block < 0) return;
   const int seq = vw.seq, kv_head = vw.kv_head;
-  const SeqInfo vseq = seq_info(params.vl, seq);
+  bool vdead;  // more keys than the host bound (vl_seq): served without keys, stored as NaN
+  const SeqInfo vseq = vl_seq(params, seq, vdead);
   const int Sq = vseq.q_len, Sk = vseq.k_len;
   const int token_begin = vw.block * cta_tokens;
   if (token_begin >= Sq) return;
@@ -494,14 +495,14 @@ __global__ __launch_bounds__(kThreads256, 1) void hetero_attn_sm100_d256_kernel(
         for (int j = 0; j < 4; ++j) {
           float lo = values[block * 8 + 2 * j], hi = values[block * 8 + 2 * j + 1];
           multiply_pair<false>(lo, hi, inverse);
-          words[j] = inverse == 0.0f ? 0u : pack_bf16x2(lo, hi);   // §2.2: explicit +0
+          words[j] = vdead ? kVlPoisonBf16x2 : inverse == 0.0f ? 0u : pack_bf16x2(lo, hi);   // §2.2: explicit +0
         }
         *reinterpret_cast<uint4*>(stage + row * kStagePitch256 + col + block * 8) = line;
       }
     }
     if (token < Sq)
       params.lse[int64_t(vseq.q0 + token) * params.Hq + head] =
-          finalize_lse(maximum, denominator, params.scale_log2);
+          vdead ? vl_poison_f32() : finalize_lse(maximum, denominator, params.scale_log2);
     __syncwarp();
     // Coalesced store: the warp's 32 rows, one row per step, 16 B per lane. Rows past the
     // sequence's last query (the next sequence's rows) were computed and are NOT stored.

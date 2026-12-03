@@ -149,6 +149,7 @@ void launch_d256(const VarlenCall& c, int hq_off, const SegArgs& sa) {
   p.hq_ratio = c.Hq / c.Hkv;
   p.hq_off = hq_off;
   p.kv_oob_token = c.kv_tokens;
+  p.vl_max_k = c.max_k;
   p.vl_zero_v_tail = g_vl_zero_v_tail;
   TORCH_CHECK(SEG == (sa.ws != nullptr), "SEG needs its workspace");
   // Q: the packed [T, Hq, 256] tensor; a tile = 128 / G tokens x G heads, four 64-feature chunks.
@@ -224,6 +225,7 @@ void launch_varlen(const VarlenCall& c, int hq_off, const SegArgs& sa) {
   p.hq_ratio = c.Hq / c.Hkv;
   p.hq_off = hq_off;
   p.kv_oob_token = c.kv_tokens;
+  p.vl_max_k = c.max_k;
   p.vl_zero_v_tail = g_vl_zero_v_tail;
   TORCH_CHECK(((OPT & kOptSeg) != 0) == (sa.ws != nullptr), "kOptSeg needs its workspace");
   // Q: the packed [T, Hq, 128] tensor as one "batch" of T tokens; a tile = 128 / G tokens x G heads.
@@ -268,6 +270,7 @@ void launch_varlen_persistent(const VarlenCall& c, int hq_off, const SegArgs& sa
   p.hq_ratio = c.Hq / c.Hkv;
   p.hq_off = hq_off;
   p.kv_oob_token = c.kv_tokens;
+  p.vl_max_k = c.max_k;
   p.vl_zero_v_tail = g_vl_zero_v_tail;
   TORCH_CHECK(((OPT & kOptSeg) != 0) == (sa.ws != nullptr), "kOptSeg needs its workspace");
   const CUtensorMap mq = make_map_vl(c.q, 128, c.Hq, c.T, 1, 128, int64_t(c.Hq) * 128,
@@ -402,7 +405,8 @@ void hetero_attn_fwd_varlen(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor
     k_sh = k.stride(1); k_ss = k.stride(0); k_sb = kS * k_ss;
     v_sh = v.stride(1); v_ss = v.stride(0); v_sb = kS * v_ss;
   }
-  // Overstated bounds change no bit; clamp them to what the tensors can hold (smaller grids).
+  // Overstated bounds change no bit; clamp them to what the tensors can hold (smaller grids). A sequence with
+  // more keys than c.max_k is POISONED on the device (ParamsVL::vl_max_k, vl_seq): NaN rows, like sm_90a / decode.
   c.max_q = int(std::min<int64_t>(max_seqlen_q, T));
   c.max_k = int(std::min<int64_t>(max_seqlen_k, k_capacity));
   if (T == 0 || nseq == 0 || c.max_q == 0) return;

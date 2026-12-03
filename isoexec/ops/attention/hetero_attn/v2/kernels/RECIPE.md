@@ -179,9 +179,9 @@ packed token-major in `Q [T, Hq, D]`, and `k_b` keys; its queries are right-alig
 at token `j mod page` of block `table[b][j / page]`; `page` a multiple of the key tile, so a tile is one
 contiguous run). Lengths, borders and block ids are read on the device; the host passes upper bounds only
 (they size grids and workspaces and change no bit; a sequence whose key count exceeds the bound it was
-given is written as NaN, never truncated: the Hopper prefill kernel and the decode kernel, tested; the
-sm_100a prefill kernel clamps the bound to what the tables can address and does not write NaN yet), so a
-call is recordable in a CUDA graph. `lse` is `[T, Hq]`.
+given is written as NaN, never truncated, by every kernel: out and lse of all its rows, the other
+sequences of the call unchanged. Tested on Hopper (prefill and decode kernels); the sm_100a prefill kernel
+has the same rule as code that compiles and has not run), so a call is recordable in a CUDA graph. `lse` is `[T, Hq]`.
 
 A row's program is §2 on (its query, its keys `[0, B)`, `scale_log2`, SEG), unchanged. What changes is the
 memory behind the columns of a row's last tile at and past `k_b`: §2.1 lets a dense call read value rows

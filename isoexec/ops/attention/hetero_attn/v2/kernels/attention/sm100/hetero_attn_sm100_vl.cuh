@@ -44,7 +44,28 @@ struct ParamsVL : Params {
   // VL: index space of the grid (hetero_varlen_items.cuh): 0 rectangle (m_blocks x nseq x Hkv),
   // 1 compact ((T / cta tokens + nseq) x Hkv). Chosen on the host from the bounds.
   int vl_compact = 0;
+  // VL: min(the host bound max_seqlen_k, the keys the K/V tensors or a block-table row can address). A sequence
+  // with more keys is POISONED (vl_seq below): the grids, segment counts and fold workspaces were sized for at
+  // most this many keys.
+  int vl_max_k = 0x7fffffff;
 };
+
+/**
+ * IsoExec, variable-length calls: sequence b's lengths. A sequence whose key count exceeds `vl_max_k` (the caller
+ * understated max_seqlen_k) fails loudly instead of being served from grids sized for fewer keys: `dead` is set,
+ * the sequence is run as one WITHOUT keys (k_len = 0: no block-table entry and no K/V row of it is read -- the
+ * existing no-key route) and its rows are stored as NaN (out and lse) by the epilogues. Same result as the
+ * sm_90a kernel (fa3/tile_scheduler.hpp) and the decode kernel (decode/ext.cu: item_poisoned).
+ */
+__device__ __forceinline__ hetero_attn::SeqInfo vl_seq(const ParamsVL& params, int b, bool& dead) {
+  hetero_attn::SeqInfo s = hetero_attn::seq_info(params.vl, b);
+  dead = s.k_len > params.vl_max_k;
+  if (dead) s.k_len = 0;
+  return s;
+}
+/** A poisoned sequence's stored words: two bf16 quiet NaNs / one f32 quiet NaN. */
+constexpr uint32_t kVlPoisonBf16x2 = 0x7FC07FC0u;
+__device__ __forceinline__ float vl_poison_f32() { return __uint_as_float(0x7FC00000u); }
 
 /**
  * IsoExec, variable-length calls: rows [first_row, rows) of a V tile := +0 (all `chunks` 64-feature
@@ -260,13 +281,14 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_vl_ker
   // (every thread of the CTA: nothing was initialized, allocated or written).
   VlWork vw = {0, 0, 0};
   SeqInfo vseq = {0, 0, 0, 0};
+  bool vdead = false;  // VL: the sequence has more keys than the host bound (vl_seq): NaN rows
   int vl_q_head0 = 0;
   if constexpr (VL) {
     vw = vl_work(params.vl, params.vl_compact, params.m_blocks, params.Hkv, cta_tokens,
                  int(blockIdx.x));
     if (vw.block < 0) return;
     // The sequence's lengths and offsets, read here once per thread.
-    vseq = seq_info(params.vl, vw.seq);
+    vseq = vl_seq(params, vw.seq, vdead);
     vl_q_head0 = vw.kv_head * params.hq_ratio + params.hq_off;
   }
   const int m_block = VL ? vw.block
@@ -498,7 +520,7 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_vl_ker
         for (int j = 0; j < 4; ++j) {
           float lo = values[block * 8 + 2 * j], hi = values[block * 8 + 2 * j + 1];
           multiply_pair<(OPT & kOptFtzRescale) != 0>(lo, hi, inverse);
-          words[j] = (!fast_final && inverse == 0.0f) ? 0u : pack_bf16x2(lo, hi);
+          words[j] = vdead ? kVlPoisonBf16x2 : (!fast_final && inverse == 0.0f) ? 0u : pack_bf16x2(lo, hi);
         }
         *reinterpret_cast<uint4*>(stage + prow * 136 + col + block * 8) = line;
       }
@@ -508,7 +530,7 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_vl_ker
         // dense: lse [B, Hq, Sq]; VL: lse [T, Hq], row q0 + token of the packed call
         const int64_t at = VL ? int64_t(q_token0 + token) * params.Hq + head
                               : (int64_t(batch) * params.Hq + head) * Sq + token;
-        params.lse[at] = finalize_lse(maximum, denominator, params.scale_log2);
+        params.lse[at] = vdead ? vl_poison_f32() : finalize_lse(maximum, denominator, params.scale_log2);
       }
     }
     __syncwarp();
@@ -1167,18 +1189,19 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_persis
   constexpr bool skip0 = CAUSAL && skip_wave0_ok<G, OPT>();
   // Sq / Sk: the query / key counts the item's rows see (dense: the call's; VL: its sequence's);
   // q0 / sk: VL only, the sequence's first packed query row and its SeqInfo::k0.
-  struct Item { int token_begin, batch, kv_head, U, idx, U0, Sq, Sk, q0, sk; };
+  struct Item { int token_begin, batch, kv_head, U, idx, U0, Sq, Sk, q0, sk, dead; };
   auto item_from = [&](int item) {
     int m_block = params.m_blocks - 1 - item / bh_count;
     const int bh = item % bh_count;
     int batch = bh / params.Hkv, kv_head = bh % params.Hkv;
     int Sq = params.Sq, Sk = params.Sk, q0 = 0, sk = 0;
+    bool dead = false;  // VL: more keys than the host bound (vl_seq): served without keys, stored as NaN
     if constexpr (VL) {
       // (Only called for an item that runs: block >= 0.)
       const VlWork vw = vl_work(params.vl, params.vl_compact, params.m_blocks, params.Hkv,
                                 cta_tokens, item);
       m_block = vw.block; batch = vw.seq; kv_head = vw.kv_head;
-      const SeqInfo v = seq_info(params.vl, batch);
+      const SeqInfo v = vl_seq(params, batch, dead);
       Sq = v.q_len; Sk = v.k_len; q0 = v.q0; sk = v.k0;
     }
     const int tb = m_block * cta_tokens, U = tiles_of(tb, Sq, Sk);
@@ -1187,7 +1210,7 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_persis
       const int lk = last_key<CAUSAL>(min(tb + wave_tokens - 1, Sq - 1), Sq, Sk);
       U0 = min(U, lk < 0 ? 1 : lk / 128 + 1);
     }
-    return Item{tb, batch, kv_head, U, item, U0, Sq, Sk, q0, sk};
+    return Item{tb, batch, kv_head, U, item, U0, Sq, Sk, q0, sk, dead ? 1 : 0};
   };
   // VL: a grid index without work (hetero_varlen_items.cuh).
   auto item_empty = [&](int item) {
@@ -1491,7 +1514,7 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_persis
         for (int j = 0; j < 8; ++j) {
           float lo = values[2 * j], hi = values[2 * j + 1];
           multiply_pair<(OPT & kOptFtzRescale) != 0>(lo, hi, inverse);
-          words[j] = (!fast_final && inverse == 0.0f) ? 0u : pack_bf16x2(lo, hi);
+          words[j] = w.dead ? kVlPoisonBf16x2 : (!fast_final && inverse == 0.0f) ? 0u : pack_bf16x2(lo, hi);
         }
         if (live)
           asm volatile("st.global.v8.b32 [%0],{%1,%2,%3,%4,%5,%6,%7,%8};"
@@ -1503,7 +1526,7 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_persis
         if (live) {
           const int64_t at = VL ? (int64_t(w.q0) + token) * params.Hq + head
                                 : (int64_t(w.batch) * params.Hq + head) * Sq + token;
-          params.lse[at] = finalize_lse(maximum, denominator, params.scale_log2);
+          params.lse[at] = w.dead ? vl_poison_f32() : finalize_lse(maximum, denominator, params.scale_log2);
         }
       }
     };
