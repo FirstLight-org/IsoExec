@@ -90,7 +90,6 @@ def main():
     overrides = [f"{key}={json.dumps(value, separators=(',', ':'))}" for key, value in config.items()]
     overrides.extend(args.overrides)
     os.environ.setdefault("NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "512")
-    os.environ.setdefault("ISOEXEC_V41_PIECEWISE_BREAKS", "core")
     if args.validate_only:
         from skyrl.train.config import SkyRLTrainConfig
         from skyrl.train.utils import validate_cfg

@@ -370,11 +370,6 @@ def _dummy(input_batch) -> bool:
     return is_dummy_batch(input_batch)
 
 
-def _pw_core() -> bool:
-    from .piecewise import mode
-    return mode() == "core"
-
-
 def model_state_class():
     """``DeepSeekV41EngineState``: vLLM's ``DeepseekV41ModelState`` with this package's host steps."""
     if _CLASS:
@@ -467,10 +462,10 @@ def model_state_class():
 
         def prepare_attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings, attn_groups,
                          kv_cache_config, for_capture=False, *args, **kwargs):
-            # captured graphs read the weights in place: FULL decode graphs and, under the ``core`` break structure,
-            # the PIECEWISE segments (``piecewise``); both get the guards and the replay receipt
+            # captured graphs read the weights in place: FULL decode graphs and the PIECEWISE segments
+            # (``piecewise``); both get the guards and the replay receipt
             replay = not for_capture and (cudagraph_mode == CUDAGraphMode.FULL
-                                          or (cudagraph_mode == CUDAGraphMode.PIECEWISE and _pw_core()
+                                          or (cudagraph_mode == CUDAGraphMode.PIECEWISE
                                               and not _dummy(input_batch)))      # vLLM passes no for_capture there
             if replay:
                 check = self._model.derived_weight_check()

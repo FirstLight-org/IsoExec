@@ -1367,14 +1367,6 @@ FLAGS: List[Flag] = [
         "only, the same rows and lists either way (tests/test_window_glue_gpu.py).",
     ),
     Flag(
-        "ISOEXEC_V41_PIECEWISE_BREAKS", "component", ("engine",),
-        "V4.1 breaks of vLLM's breakable PIECEWISE graphs: component = every V4.1 component one eager break, core = "
-        "breaks at the attention cores (mHC, norms, experts captured)",
-        DEPLOYMENT, (ENGINE,),
-        notes="models/deepseek_v4_1_flash/piecewise.py; agreed over the TP group at bind (core only when every rank "
-        "asks for it). Launch structure only: the same kernels on the same operands, rows independent.",
-    ),
-    Flag(
         "ISOEXEC_QKV_POST_SPLIT_ROWS", "256", ("both",),
         "row bound of the column-split qkv_post launch of the V4.1 paged step",
         DEPLOYMENT, (TRAIN, ENGINE),
@@ -1717,8 +1709,6 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_DS_MULTI_STREAM_TOKENS": "auxiliary-stream placement of the x-only projections; the same GEMMs",
     "ISOEXEC_DUALRAIL_PLAN": "dual-rail sparse-attention plan; plans are bitwise equal (ownership only)",
     "ISOEXEC_V41_WINDOW_GLUE": "launch structure of the V4.1 engine window rows / lists; the same integers",
-    "ISOEXEC_V41_PIECEWISE_BREAKS": "graph-break structure of the V4.1 engine's PIECEWISE graphs; the same kernels on "
-                                    "the same operands either way",
     "ISOEXEC_DETREDUCE_TREE_LAMPORT_CAP": "tree all-reduce workspace capacity; the reduction is elementwise",
     "ISOEXEC_DEEPGEMM_PDL": "launch attribute of the DeepGEMM projection launches; the same kernels and bits",
     "ISOEXEC_DEEPGEMM_EARLY": "early-launch mode of the DeepGEMM BF16 projection under PDL (trigger point, weight "

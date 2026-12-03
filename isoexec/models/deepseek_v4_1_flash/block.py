@@ -242,14 +242,6 @@ def _tp_sum_backward(h, placement):
     return copy_to_parallel(h, placement.tp.group)
 
 
-def _agree_break_mode(placement) -> str:
-    """The piecewise break structure (``piecewise.agree_mode``), agreed over this stage's TP group at bind time
-    (collective; the first bound row of every rank, outside capture)."""
-    from .piecewise import agree_mode
-    tp = placement.tp
-    return agree_mode(tp.group if tp.size > 1 else None)
-
-
 def _join_before_break(ev):
     """A side stream forked inside a recorded segment must be joined before the segment ends at a break."""
     if ev is not None:
@@ -425,7 +417,6 @@ class V41Layer(_StageMember, Component):
             self.engine_state = bind_row_caches(self.cfg, self.index, vllm_config,
                                                 canonical_prefix(layer_prefix, self.index), lowbit=self.lowbit)
             graphs = self.engine_state.graphs
-        _agree_break_mode(self.placement)
         if self.ep.size > 1 and graphs:
             sizes = list(getattr(vllm_config.compilation_config, "cudagraph_capture_sizes", None) or ())
             largest = max(sizes) if sizes else getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", 0)
@@ -934,8 +925,8 @@ class V41Layer(_StageMember, Component):
         if self.placement.side == "engine":
             if self.engine_state is None:
                 raise RuntimeError("bind_engine_state has not run for this engine row")
-            from .piecewise import core_capturing
-            core = core_capturing()
+            from .piecewise import capturing
+            core = capturing()
             if core:            # recording a PIECEWISE segment: the step's metadata is read inside the attention break
                 self._capture_routes()
             else:
@@ -1060,11 +1051,8 @@ class EncoderBlock(V41Layer):
 
     def forward(self, x, pre, out=None, post=None, comb=None, hashes=None, kv=None, index_codes=None,
                 index_sf=None, topk=None, candidates=None, seq=None):
-        from .piecewise import core_capturing, run
-        args = (x, pre, out, post, comb, hashes, kv, index_codes, index_sf, topk, candidates, seq)
-        if core_capturing():         # attention-core breaks inside the row (piecewise ``core``)
-            return self._composed_forward(*args)
-        return run(self, self._composed_forward, args, {})
+        # recording a PIECEWISE segment, the row breaks inside at its attention core (``piecewise``)
+        return self._composed_forward(x, pre, out, post, comb, hashes, kv, index_codes, index_sf, topk, candidates, seq)
 
 
 def ced_ops():
@@ -1175,8 +1163,8 @@ class DecoderBlock(V41Layer):
         return ()
 
     def forward(self, x, pre, out, post, comb, main_kv, index_codes, index_sf, window_kv, seq=None):
-        from .piecewise import DECODER_ALL_ROWS_MAX, core_capturing, run
-        if core_capturing() and x.shape[-3] <= DECODER_ALL_ROWS_MAX:
+        from .piecewise import DECODER_ALL_ROWS_MAX, capturing, run
+        if capturing() and x.shape[-3] <= DECODER_ALL_ROWS_MAX:
             return self._forward_all_rows(x, pre, out, post, comb, main_kv, index_codes, index_sf, window_kv, seq)
         return run(self, self._forward_impl, (x, pre, out, post, comb, main_kv, index_codes, index_sf, window_kv),
                    {"seq": seq})
@@ -1385,7 +1373,6 @@ class DecoderEntry(_StageMember, Component):
             raise PlacementError(f"{layer_prefix}: engine state binds an engine-placed entry")
         self.engine_state = bind_row_caches(self.cfg, self.index, vllm_config,
                                             canonical_prefix(layer_prefix, self.index), lowbit=self.lowbit)
-        _agree_break_mode(self.placement)
 
     def refresh_derived_weights(self) -> int:
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import refresh_derived_weights
@@ -1397,8 +1384,8 @@ class DecoderEntry(_StageMember, Component):
         return _zero_engine_caches(getattr(self, "engine_state", None))
 
     def forward(self, x, pre, out=None, post=None, comb=None, seq=None):
-        from .piecewise import core_capturing, run
-        if core_capturing():
+        from .piecewise import capturing, run
+        if capturing():
             return self._forward_core(x, pre, out, post, comb, seq)
         return run(self, self._forward_impl, (x, pre, out, post, comb), {"seq": seq})
 
