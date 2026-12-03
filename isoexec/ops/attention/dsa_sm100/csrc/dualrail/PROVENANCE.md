@@ -64,7 +64,10 @@ P4. The leaf's epilogue (sink-inclusive lse, empty row out 0 / lse = sink, O alw
 P5. PDL wait before any global access.
 P6. The leaf's fused RoPE (IsoExec `fused_rope.cuh`, fp8 launches): warp 10 (idle upstream) rotates the Q tile's tail in
     its ring slot between the Q TMA and the UTCCP (new barrier `bar_q_roped`, warp 10 joins the CLC worker count);
-    the epilogue applies the inverse rotation to each bf16 output chunk before the store.
+    the epilogue applies the inverse rotation to each bf16 output chunk before the store. The rotating warp (here and
+    in `leaf.cuh` / `split.cuh`) loads its table pair before it waits for the Q tile and maps lane j to pair j of
+    every head (conflict-free rows): the same per-pair arithmetic, off the row's critical path (2026-12-02; R = 4096
+    prefill: 578 -> 529 us paged, 504 -> 445 us bf16-kv, low-bit recipe).
 Per row the result is bit-identical to `leaf.cuh` (relation `tests/test_dualrail_persist_gpu.py`, also the prefill
 row-invariance relation: chunking, order, one-row decode launches). Built under the same profile (change 5).
 

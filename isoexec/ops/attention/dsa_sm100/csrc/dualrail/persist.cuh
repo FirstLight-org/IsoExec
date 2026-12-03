@@ -650,9 +650,10 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
             run_outer_loop([&](const OuterloopArgs &args) {
                 if (params.rope.q) {
                     const int q_slot_idx = rs.offset_by(+1).get<NUM_BUFS>().first;
+                    const RopeQPair cs = rope_q_load(params.rope, args.row, lane_idx);
                     plan.bar_prologue_q.wait(args.outer_loop_phase);
                     Tensor sQ = make_tensor(make_smem_ptr(plan.qko_slots[q_slot_idx].data()), typename L::SmemLayoutQ{});
-                    rope_q_tile(sQ, params.h_q, params.rope, args.row, lane_idx);
+                    rope_q_tile(sQ, params.h_q, params.rope, cs, lane_idx);
                     fence_view_async_shared();      // generic-proxy writes -> the tcgen05.cp reads
                     plan.bar_q_roped.arrive();
                 }

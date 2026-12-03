@@ -461,9 +461,10 @@ dualrail_kernel(__grid_constant__ const Params params, __grid_constant__ const T
         } else if (warp_idx == 6) {
             // ======================= fused Q RoPE (fused_rope.cuh), before the UTCCP into TMEM =======================
             if (params.rope.q) {
+                const RopeQPair cs = rope_q_load(params.rope, row, lane_idx);
                 plan.bar_q_tma.wait(bar_phase_batch_rel);
                 Tensor sQ = make_tensor(make_smem_ptr(plan.u.qo.q.data()), typename L::SmemLayoutQ_SW128{});
-                rope_q_tile(sQ, params.h_q, params.rope, row, lane_idx);
+                rope_q_tile(sQ, params.h_q, params.rope, cs, lane_idx);
                 fence_view_async_shared();          // generic-proxy writes -> the tcgen05.cp reads
                 plan.bar_q_roped.arrive();
             }

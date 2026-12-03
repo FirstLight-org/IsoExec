@@ -55,18 +55,31 @@ __device__ __forceinline__ __nv_bfloat162 rope_pair_bf16_fma(__nv_bfloat162 x, f
 }
 
 // Q RoPE of a Q tile in shared memory: one warp, lane l rotates heads l and l + 32 (< h_q) over the 32 tail pairs.
-// sQ: a cute tensor (heads, 512) over the swizzled tile (element access resolves the swizzle).
-template<typename SQ>
-__device__ __forceinline__ void rope_q_tile(SQ &sQ, int h_q, const RopeParams &rp, int row, int lane) {
+// The row's table entries of pair `lane` (dims 448 + 2 lane, 449 + 2 lane): loaded by the rotating warp BEFORE it waits
+// for the Q tile, so the table's load latency is off the row's critical path (Q TMA -> rotation -> UTCCP -> QK).
+struct RopeQPair { float c, s; };
+__device__ __forceinline__ RopeQPair rope_q_load(const RopeParams &rp, int row, int lane) {
     const int64_t position = __ldg(rp.pos + row);
-    const float *c = rp.cosv + position * 32, *s = rp.sinv + position * 32;
-    for (int h = lane; h < h_q; h += 32) {
-#pragma unroll 4
-        for (int j = 0; j < 32; ++j) {
-            // an adjacent pair never straddles a 16-byte swizzle chunk: one 4-byte word
-            __nv_bfloat162 *w = reinterpret_cast<__nv_bfloat162 *>(&sQ(h, 448 + 2 * j));
-            *w = rp.fma ? rope_pair_bf16_fma(*w, __ldg(c + j), __ldg(s + j))
-                        : rope_pair_bf16(*w, __ldg(c + j), __ldg(s + j), false);
+    return RopeQPair{__ldg(rp.cosv + position * 32 + lane), __ldg(rp.sinv + position * 32 + lane)};
+}
+
+// sQ: a cute tensor (heads, 512) over the swizzled tile (element access resolves the swizzle). Lane j rotates pair j of
+// every head: per head the warp touches the 128 tail bytes of one row (one SW128 atom row: conflict-free), and the
+// heads are independent iterations. Each pair's arithmetic is rope_pair_bf16(_fma) as before (same bits).
+template<typename SQ>
+__device__ __forceinline__ void rope_q_tile(SQ &sQ, int h_q, const RopeParams &rp, RopeQPair cs, int lane) {
+    // an adjacent pair never straddles a 16-byte swizzle chunk: one 4-byte word
+    if (rp.fma) {
+#pragma unroll 8
+        for (int h = 0; h < h_q; ++h) {
+            __nv_bfloat162 *w = reinterpret_cast<__nv_bfloat162 *>(&sQ(h, 448 + 2 * lane));
+            *w = rope_pair_bf16_fma(*w, cs.c, cs.s);
+        }
+    } else {
+#pragma unroll 8
+        for (int h = 0; h < h_q; ++h) {
+            __nv_bfloat162 *w = reinterpret_cast<__nv_bfloat162 *>(&sQ(h, 448 + 2 * lane));
+            *w = rope_pair_bf16(*w, cs.c, cs.s, false);
         }
     }
 }

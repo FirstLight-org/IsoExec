@@ -227,9 +227,10 @@ qk_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
         } else if (warp_idx == 6) {
             // the fused Q RoPE first (leaf.cuh warp 6), then the tile copies
             if (params.rope.q) {
+                const RopeQPair cs = rope_q_load(params.rope, row, lane_idx);
                 plan.bar_q_tma.wait(0);
                 Tensor sQ = make_tensor(make_smem_ptr(plan.q.data), typename L::SmemLayoutQ_SW128{});
-                rope_q_tile(sQ, params.h_q, params.rope, row, lane_idx);
+                rope_q_tile(sQ, params.h_q, params.rope, cs, lane_idx);
                 fence_view_async_shared();
                 plan.bar_q_roped.arrive();
             }
