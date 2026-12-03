@@ -112,6 +112,8 @@ class Workspace:
     _POOLS: dict = {}
     #: MegaMoE MMA type of this workspace's symmetric buffer (``mega_lowbit.Workspace``: ``"fp8xfp4"``)
     mma_type = MMA_TYPE
+    #: shared experts the kernel fuses (1; ``deepseek_v41_sm100.ep_lowbit.RoutedWorkspace``: 0, routed rows only)
+    num_shared = 1
 
     def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate):
         dg = _dg()
@@ -133,7 +135,7 @@ class Workspace:
         self.E, self.top_k, self.hidden, self.intermediate = num_experts, top_k, hidden, intermediate
         with torch.cuda.device(self.device):
             self.buffer = dg.SymmBuffer(group, num_experts, rows_per_rank, top_k, hidden, intermediate,
-                                        num_shared_experts=1, mma_type=self.mma_type)
+                                        num_shared_experts=self.num_shared, mma_type=self.mma_type)
         self.cap = int(self.buffer.num_max_tokens_per_rank)
         self.compiled: set[int] = set()       # block_m geometries whose JIT kernel exists in this process
         self.warmed = False
