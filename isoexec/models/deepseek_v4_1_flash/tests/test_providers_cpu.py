@@ -186,7 +186,7 @@ def test_fallback_switches_force_the_nccl_forms_on_every_rank(monkeypatch):
     monkeypatch.setenv(providers.EP_EXCHANGE_ENV, "fixed_order")
     seen = []
     monkeypatch.setattr(block_mod, "_group_agrees", lambda group, flag: seen.append(flag) or flag)
-    row = NS(ep=NS(size=2, group=object()), placement=NS(side="engine"),
+    row = NS(ep=NS(size=2, group=object()), placement=NS(side="engine"), lowbit=False,
              packed_experts=lambda: (NS(is_cuda=True), None))
     assert block_mod.V41Layer.prepare_expert_workspace(row) is False and seen == [False]
 
@@ -312,10 +312,17 @@ def test_expert_workspace_keeps_the_fixed_order_exchange_by_the_agreed_peer_reas
     monkeypatch.setattr(providers, "prepare_expert_workspace",
                         lambda *a: (_ for _ in ()).throw(AssertionError("workspace prepared")))
     group = object()
-    row = NS(ep=NS(size=2, group=group), placement=NS(side="engine"),
+    row = NS(ep=NS(size=2, group=group), placement=NS(side="engine"), lowbit=False,
              packed_experts=lambda: (NS(is_cuda=True, device="cuda"), None))
     assert block_mod.V41Layer.prepare_expert_workspace(row) is False
     assert providers.TRANSPORT_RECEIPTS["ep_exchange"][repr(group)] == "fixed_order:shared_device"
+    # the low-bit recipe has no fixed-order exchange of the release's experts: the same group is refused by name
+    from isoexec.nn.component import PlacementError
+    low = NS(ep=NS(size=2, group=group), placement=NS(side="engine"), lowbit=True, index=3,
+             lowbit_experts=lambda: NS(l1=[NS(device="cuda")]))
+    low._prepare_lowbit_workspace = lambda: block_mod.V41Layer._prepare_lowbit_workspace(low)
+    with pytest.raises(PlacementError, match="shared_device"):
+        block_mod.V41Layer.prepare_expert_workspace(low)
 
 def test_padding_rows_get_no_routed_expert_and_real_rows_are_untouched(monkeypatch):
     """``mega.skip_rows``: flagged rows' first k ids -> -1, weights -> 0 (never dispatched), the shared-expert column

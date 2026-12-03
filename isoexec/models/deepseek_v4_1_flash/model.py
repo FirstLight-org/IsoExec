@@ -1,7 +1,9 @@
 """DeepSeek V4.1 Flash text tower: the tech report's Causal Encoder-Decoder (Fig. 3) with IsoExec components.
 
 ``embed -> CausalEncoder (every token) -> EncoderOutput (the handoff) -> Decoder: entry (the decoder global-KV
-projection, every token) + blocks (the decoder segments' rows) -> final collapse + RMSNorm -> LMHead (FP32)``.
+projection, every token) + blocks (the decoder segments' rows) -> final collapse + RMSNorm -> LMHead`` (FP32 logits
+under the BF16-actor recipe; BF16 logits under the low-bit recipe, whose logprobs are FP32 of them, as native's
+sampler computes them).
 
 The CED prefill program is part of the model's identity (``config.CED_PREFILL_MODES``): ``bounded_replay``
 (release; the decoder on the last ``replay_window`` prompt tokens and on generated tokens) or ``full_decoder``
@@ -19,7 +21,8 @@ from isoexec.compiler.capture.component_capture import register_capture_componen
 
 from .admission import admit_pipeline
 from .block import DecoderBlock, DecoderEntry, EncoderBlock, V41Layer
-from .config import CED_PREFILL_MODES, RECIPE, RELEASE_CED_PREFILL, DeepseekV41Config, ced_geometry, program_identity
+from .config import (CED_PREFILL_MODES, LOWBIT_RECIPE, RELEASE_CED_PREFILL, DeepseekV41Config, ced_geometry,
+                     program_identity, recipe_of)
 from .embed import DeepSeekV41Embed
 from .head import DeepSeekV41HeadStage
 from .program import ced_states
@@ -39,7 +42,7 @@ register_capture_component(DeepSeekV41HeadStage)
 class CausalEncoder(nn.Module):
     """The causal encoder (layers ``[0, b)``), on every token."""
 
-    def __init__(self, cfg, *, recipe: str = RECIPE, device="meta") -> None:
+    def __init__(self, cfg, *, recipe: str, device="meta") -> None:
         super().__init__()
         self.blocks = nn.ModuleList(EncoderBlock(cfg, k.layer, recipe=recipe, device=device) for k in cfg.encoder)
         # Cross-layer attention state inside each CSA2 group (FULL -> its REUSE layers), fixed by the config.
@@ -50,7 +53,7 @@ class Decoder(nn.Module):
     """The decoder (layers ``[b, L)``): ``entry`` projects the decoder global KV from the handoff for every token
     and opens the decoder forward; ``blocks`` compute the decoder segments' rows."""
 
-    def __init__(self, cfg, *, recipe: str = RECIPE, device="meta") -> None:
+    def __init__(self, cfg, *, recipe: str, device="meta") -> None:
         super().__init__()
         self.entry = DecoderEntry(cfg, recipe=recipe, device=device)
         self.blocks = nn.ModuleList(DecoderBlock(cfg, k.layer, recipe=recipe, device=device) for k in cfg.decoder)
@@ -66,8 +69,10 @@ class Decoder(nn.Module):
 class DeepseekV41ForCausalLM(nn.Module):
     """The CED program over packed tokens: ``input_ids [T]`` (or ``[1, T]``) -> FP32 logits at the decoder rows.
 
-    The recipe is ``sm100_bf16_actor``: every FP8/FP4 checkpoint tensor is decoded exactly to a BF16 master at
-    load, and rollout and trainer run the same components and the same program (``ced_prefill``).
+    The recipe is the config's (``config.recipe_of``): ``sm100_bf16_actor`` decodes every FP8/FP4 checkpoint tensor
+    exactly to a BF16 master at load; ``sm100_lowbit_native`` (declared by ``isoexec_recipe``) holds the release's
+    codes and scales as stored and runs native's precision (forward only). Rollout and trainer run the same
+    components and the same program (``recipe``, ``ced_prefill``).
     """
 
     def __init__(self, hf_config, *, device: str | torch.device = "meta", ced_prefill: str = RELEASE_CED_PREFILL,
@@ -77,13 +82,15 @@ class DeepseekV41ForCausalLM(nn.Module):
             raise ValueError(f"ced_prefill must be one of {CED_PREFILL_MODES}, got {ced_prefill!r}")
         self.config = hf_config
         cfg = self.cfg = ced_geometry(hf_config, native=native)
-        self.recipe = RECIPE
+        self.recipe = recipe = recipe_of(hf_config)
         self.ced_prefill = ced_prefill
         self.embed = DeepSeekV41Embed(cfg, device=device)
-        self.encoder = CausalEncoder(cfg, recipe=RECIPE, device=device)
-        self.decoder = Decoder(cfg, recipe=RECIPE, device=device)
+        self.encoder = CausalEncoder(cfg, recipe=recipe, device=device)
+        self.decoder = Decoder(cfg, recipe=recipe, device=device)
         self.norm = DeepSeekV41HeadStage(cfg, device=device)
-        self.head = inn.LMHead(vocab=cfg.vocab_size, hidden=cfg.hidden_size, logits_dtype="fp32", device=device)
+        # N13: native's logits are BF16 (its sampler takes FP32 logprobs of them); the BF16 recipe's are the FP32 root
+        self.head = inn.LMHead(vocab=cfg.vocab_size, hidden=cfg.hidden_size,
+                               logits_dtype="bf16" if recipe == LOWBIT_RECIPE else "fp32", device=device)
         for member in self.members():
             member.ced_prefill = ced_prefill
 
@@ -97,7 +104,7 @@ class DeepseekV41ForCausalLM(nn.Module):
         return [*self.encoder.blocks, self.decoder.entry, *self.decoder.blocks]
 
     def program_identity(self) -> dict:
-        return program_identity(self.cfg, self.ced_prefill)
+        return program_identity(self.cfg, self.ced_prefill, self.recipe)
 
     def program_recorded(self) -> dict:
         from .config import program_recorded
@@ -155,16 +162,17 @@ class DeepseekV41ForCausalLM(nn.Module):
         return self.head(h)
 
     # ---------------------------------------------------------------------------------- engine (vLLM)
-    @staticmethod
-    def engine_settings() -> dict:
-        """vLLM settings of the native V4.1 cache layers (``engine.bind_row_caches``).
+    def engine_settings(self) -> dict:
+        """vLLM settings of the native V4.1 cache layers (``engine.bind_row_caches``): the recipe's records
+        (``engine.cache_records``: ``fp8_ds_mla``, or native's ``nvfp4_ds_mla`` under the low-bit recipe).
 
         ``prefix_cache_retention_interval`` = one cache block: with prefix caching on, vLLM keeps the window
         blocks of every block boundary hash-addressable, not only the tail a resend of the same prompt resumes
         at. A request whose prompt shares a prefix with an earlier one under another decoder segment start
         resumes below that start (``engine_ced``, "Prefix caching"), where vLLM's default keeps no window."""
-        from .engine import BLOCK_SIZE, KV_CACHE_DTYPE
-        return {"kv_cache_dtype": KV_CACHE_DTYPE, "block_size": BLOCK_SIZE, "enable_chunked_prefill": True,
+        from .engine import BLOCK_SIZE, cache_records
+        return {"kv_cache_dtype": cache_records(self.recipe == LOWBIT_RECIPE)[0], "block_size": BLOCK_SIZE,
+                "enable_chunked_prefill": True,
                 "attention_backend": None, "prefix_cache_retention_interval": BLOCK_SIZE}
 
     def engine_prefix_cache_key(self):
@@ -199,8 +207,9 @@ class DeepseekV41ForCausalLM(nn.Module):
         return any([layer.use_static_ep(enabled) for layer in self.layers()])
 
     def prepare_expert_workspace(self) -> bool:
-        """Engine, EP > 1: the canonical BF16 MegaMoE workspace of every block (collective, after the weights
-        load, outside capture, on every EP rank). Returns whether the blocks run MegaMoE."""
+        """Engine, EP > 1: the MegaMoE workspace of every block (canonical BF16, or the low-bit recipe's FP8 x FP4;
+        collective, after the weights load, outside capture, on every EP rank). Returns whether the blocks run
+        MegaMoE."""
         return all([layer.prepare_expert_workspace() for layer in self.layers()])
 
     def refresh_derived_weights(self) -> int:

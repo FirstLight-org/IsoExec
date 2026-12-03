@@ -60,7 +60,7 @@ def test_trainer_packed_experts_are_stacked_copies_not_repointed():
         p.data.normal_()
         p.requires_grad_(True)
     block = SimpleNamespace(ffn=ffn, ep=SimpleNamespace(local=(2, 3)), placement=SimpleNamespace(side="trainer"),
-                            _packed=None)
+                            _packed=None, lowbit=False)
     from isoexec.models.deepseek_v4_1_flash.block import V41Layer
     pointers = [p.data_ptr() for p in ffn.parameters()]
     gate_up, down = V41Layer.packed_experts(block)

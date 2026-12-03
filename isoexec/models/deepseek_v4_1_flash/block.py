@@ -42,7 +42,7 @@ from isoexec.nn.component import Component, PlacementError
 from isoexec.schema import Placement, ShardAxis, replicated
 
 from .admission import admit
-from .config import MOE_RECIPE, RECIPE, SINK_RECIPE, CedGeometry
+from .config import LOWBIT_RECIPE, MOE_RECIPE, RECIPE, SINK_RECIPE, CedGeometry
 from .holders import AttentionWeights, EngramWeights, EntryProjection, MoEWeights, Norm
 from .providers import PROVIDERS, ep_comm, tp_reducer
 
@@ -123,12 +123,14 @@ def _padded_rows(out, rows: int):
     return torch.nn.functional.pad(out, (0, 0) * (out.dim() - 1) + (0, rows - out.shape[0]))
 
 
-def boundary(cfg, fn, scale, base, norm_weight, carry, *, sublayer):
+def boundary(cfg, fn, scale, base, norm_weight, carry, *, sublayer, fn_pieces):
     """``carry`` -> ``(streams, (pre, post, comb, event), h)``. Inference at H = 5120 on CUDA: one launch for
     [expand +] collapse + RMSNorm, the coefficients on a side stream at decode sizes; otherwise the deferred
-    expand, the fused split-with-collapse and the RMSNorm (autograd-capable)."""
+    expand, the fused split-with-collapse and the RMSNorm (autograd-capable). ``fn_pieces``: how the mix GEMM reads
+    the FP32 ``fn`` (``mhc_fn_pieces``: exact, or as TF32 under the low-bit recipe)."""
     from isoexec.ops.residual.deepseek_mhc_sm100.ops import mhc_params, mhc_params_async, mhc_split_shifted
-    kw = dict(rms_eps=cfg.rms_norm_eps, sinkhorn_eps=cfg.hc_eps, iterations=cfg.hc_sinkhorn_iters)
+    kw = dict(rms_eps=cfg.rms_norm_eps, sinkhorn_eps=cfg.hc_eps, iterations=cfg.hc_sinkhorn_iters,
+              fn_pieces=fn_pieces)
     if not torch.is_grad_enabled() and carry.x.shape[-1] == 5120 and carry.x.is_cuda:
         from isoexec.ops.residual.deepseek_mhc_sm100.ops import boundary_rows
         carry.join()
@@ -148,6 +150,13 @@ def boundary(cfg, fn, scale, base, norm_weight, carry, *, sublayer):
             return x, (new_pre, post, comb, None), h
     new_pre, post, comb, col = mhc_split_shifted(x, fn, scale, base, shifted_pre, **kw)
     return x, (new_pre, post, comb, None), _rms_norm(norm_weight, col, cfg.rms_norm_eps)
+
+
+def mhc_fn_pieces(recipe: str) -> int:
+    """How a recipe's mHC mix GEMM reads the FP32 ``fn`` (``residual/deepseek_mhc_sm100``): the BF16 recipe exactly (three
+    BF16 pieces), the low-bit recipe as native's tensor core does (RN-even TF32, two exact BF16 pieces; N1)."""
+    from isoexec.ops.residual.deepseek_mhc_sm100.spec import FN_PIECES, FN_PIECES_TF32
+    return FN_PIECES_TF32 if recipe == LOWBIT_RECIPE else FN_PIECES
 
 
 @dataclass
@@ -271,15 +280,17 @@ class V41Layer(_StageMember, Component):
             raise ValueError(f"DeepSeek V4.1 block recipe must be one of {sorted(PROVIDERS)}, got {recipe!r}")
         super().__init__()
         self.cfg, self.index, self.recipe = cfg, index, recipe
+        self.lowbit, self.fn_pieces = recipe == LOWBIT_RECIPE, mhc_fn_pieces(recipe)
         self.kind = cfg.kind(index)
         entry = self.kind.is_entry
         _mhc_parameters(self, cfg, ("ffn",) if entry else ("attn", "ffn"), device)
         if not entry:
             self.attn_norm = Norm(cfg.hidden_size, device=device)
-        self.attn = AttentionWeights(cfg, index, device, projection=not entry)
+        self.attn = AttentionWeights(cfg, index, device, projection=not entry, lowbit=self.lowbit)
         self.ffn_norm = Norm(cfg.hidden_size, device=device)
-        self.ffn = MoEWeights(cfg, device)
-        self.engram = EngramWeights(cfg, index, device) if self.kind.engram is not None else None
+        self.ffn = MoEWeights(cfg, device, lowbit=self.lowbit)
+        self.engram = (EngramWeights(cfg, index, device, lowbit=self.lowbit) if self.kind.engram is not None
+                       else None)
         self.tp, self.ep = _TP(), _EP()
         self.linear = self.moe_forward = None
         self.engine_state = None
@@ -287,6 +298,7 @@ class V41Layer(_StageMember, Component):
         self._graph_reads = None          # (name, address, shape, dtype) of the parameters graphs read in place
         self._graph_slots = ()            # (name, owner's parameter dict, leaf, parameter, address) of the same
         self._packed = None               # engine: (gate_up, down, anchors) of ``packed_experts`` (see there)
+        self._lowbit_packed = None        # low-bit recipe: (operands, source versions | None) of ``lowbit_experts``
 
     # ------------------------------------------------------------------------------ structure
     @property
@@ -335,7 +347,7 @@ class V41Layer(_StageMember, Component):
     def facts(self) -> Mapping[str, Any]:
         cfg, k = self.cfg, self.kind
         return {"kind": f"deepseek_v41_{k.stack}_block", "recipe": self.recipe,
-                "program": PROVIDERS[self.recipe].program, "moe": MOE_RECIPE, "stack": k.stack,
+                "program": PROVIDERS[self.recipe].program, "moe": self.moe_recipe(), "stack": k.stack,
                 "mode": k.mode.value, "kv_source": k.kv_source, "index_source": k.index_source,
                 "candidate": k.candidate, "window_clamp": k.window_clamp, "ced_prefill": self.ced_prefill,
                 "sink_recipe": SINK_RECIPE, "layer": self.index, "checkpoint_layer": cfg.layer_sources[self.index],
@@ -344,7 +356,15 @@ class V41Layer(_StageMember, Component):
                 "o_groups": cfg.o_groups, "experts": cfg.n_routed_experts, "top_k": cfg.num_experts_per_tok,
                 "intermediate": cfg.moe_intermediate_size, "routed_scale": cfg.routed_scaling_factor,
                 "swiglu_limit": cfg.swiglu_limit, "rms_eps": cfg.rms_norm_eps, "hc_eps": cfg.hc_eps,
-                "hc_iterations": cfg.hc_sinkhorn_iters, "consumes": self.consumes(), "produces": self.produces()}
+                "hc_iterations": cfg.hc_sinkhorn_iters, "fn_pieces": self.fn_pieces, "consumes": self.consumes(),
+                "produces": self.produces()}
+
+    def moe_recipe(self) -> str:
+        """The MoE program: the BF16 recipe's rounding program, or the low-bit MegaMoE's (native's precision)."""
+        if self.lowbit:
+            from isoexec.ops.moe.deepseek_v41_sm100.mega_lowbit import IMPLEMENTATION
+            return IMPLEMENTATION
+        return MOE_RECIPE
 
     # ------------------------------------------------------------------------------ placement
     def narrow_held(self, placement: Placement, *, site: str) -> int:
@@ -403,7 +423,7 @@ class V41Layer(_StageMember, Component):
             self.engine_state, graphs = None, graphs_enabled(vllm_config)
         else:
             self.engine_state = bind_row_caches(self.cfg, self.index, vllm_config,
-                                                canonical_prefix(layer_prefix, self.index))
+                                                canonical_prefix(layer_prefix, self.index), lowbit=self.lowbit)
             graphs = self.engine_state.graphs
         _agree_break_mode(self.placement)
         if self.ep.size > 1 and graphs:
@@ -426,6 +446,8 @@ class V41Layer(_StageMember, Component):
         order; the first row of a group compiles every tile geometry. Returns whether the row runs MegaMoE."""
         if self.ep.size == 1 or self.placement is None or self.placement.side != "engine":
             return False
+        if self.lowbit:
+            return self._prepare_lowbit_workspace()
         gate_up, down = self.packed_experts()
         # Every predicate in front of the collective setup is agreed by the whole EP group: a rank that skipped the
         # setup alone would leave its peers waiting in the rendezvous (no setup counter can catch that).
@@ -464,6 +486,88 @@ class V41Layer(_StageMember, Component):
             note_transport_choice("EP exchange", self.ep.group, f"MegaMoE symmetric memory ({verdict.reason})")
         return True
 
+    def _prepare_lowbit_workspace(self) -> bool:
+        """``prepare_expert_workspace`` of the low-bit recipe: its experts run the FP8 x FP4 MegaMoE only (there is no
+        fixed-order exchange of the release's codes), so a group the peer admission does not admit is refused by
+        name instead of falling back. Collective, like the BF16 recipe's."""
+        from isoexec.ops.collectives.node_local import symmetric_admission
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+
+        from .providers import note_transport_choice, prepare_expert_workspace, record_transport
+        p = self.lowbit_experts()
+        verdict = symmetric_admission(self.ep.group)
+        if not verdict.symmetric:
+            raise PlacementError(f"layer {self.index}: the low-bit recipe's EP experts run MegaMoE over symmetric "
+                                 f"memory, which this EP group does not admit ({verdict.reason}: {verdict.detail})")
+        ws = prepare_expert_workspace(self.ep.group, p.l1[0].device, self.cfg, lowbit=True)
+        mega_lowbit.check_expert_map(self.ep.expert_map, ws.world, ws.rank)
+        if not ws.warmed:
+            mega_lowbit.warm(ws, p, self.cfg.swiglu_limit)
+        self.ep.mega = ws
+        if record_transport("ep_exchange", self.ep.group, "mega_lowbit"):
+            note_transport_choice("EP exchange", self.ep.group, f"low-bit MegaMoE symmetric memory ({verdict.reason})")
+        return True
+
+    def lowbit_experts(self):
+        """This rank's low-bit MegaMoE operands (``mega_lowbit.Packed``): the release's FP4 routed experts (codes and
+        1 x 32 UE8M0 scales) and FP8 shared expert (codes and 32 x 32 scales) of the held experts, re-laid for the
+        kernel (``mega_lowbit.pack``: gate / up interleave, scale words; the same bytes). Engine rows pack once in
+        ``prepare_engine_execution`` and then release the routed holders' codes (the operands are their only copy on
+        the device); every other caller packs once per version of the holders' tensors."""
+        if not self.lowbit:
+            raise RuntimeError(f"layer {self.index}: low-bit operands of a {self.recipe} row")
+        cached = self._lowbit_packed
+        if cached is not None:
+            p, versions = cached
+            if versions is None or versions == self._lowbit_versions():
+                return p
+        p = self._pack_lowbit_experts()
+        self._lowbit_packed = (p, self._lowbit_versions())
+        return p
+
+    def _lowbit_sources(self):
+        experts = [self.ffn.experts[str(e)] for e in self.ep.local] + [self.ffn.shared_experts]
+        return [t for e in experts for m in (e.w1, e.w3, e.w2) for t in (m.weight, m.scale)]
+
+    def _lowbit_versions(self):
+        return tuple((t.data_ptr(), t._version) for t in self._lowbit_sources())
+
+    @torch.no_grad()
+    def _pack_lowbit_experts(self):
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+        experts = [self.ffn.experts[str(e)] for e in self.ep.local]
+        sh = self.ffn.shared_experts
+        if any(m.weight.numel() == 0 for e in experts for m in (e.w1, e.w3, e.w2)):
+            raise RuntimeError(f"layer {self.index}: the routed experts' codes were released after packing; a weight "
+                               "update of a low-bit engine row re-packs them (not served yet)")
+        n, I, H = len(experts), self.cfg.moe_intermediate_size, self.cfg.hidden_size
+        dev = sh.w1.weight.device
+        w13 = torch.empty((n, 2 * I, H // 2), dtype=torch.int8, device=dev)
+        s13 = torch.empty((n, 2 * I, H // 32), dtype=torch.uint8, device=dev)
+        w2 = torch.empty((n, H, I // 2), dtype=torch.int8, device=dev)
+        s2 = torch.empty((n, H, I // 32), dtype=torch.uint8, device=dev)
+        for i, e in enumerate(experts):
+            w13[i, :I].copy_(e.w1.weight)
+            w13[i, I:].copy_(e.w3.weight)
+            s13[i, :I].copy_(e.w1.scale.view(torch.uint8))
+            s13[i, I:].copy_(e.w3.scale.view(torch.uint8))
+            w2[i].copy_(e.w2.weight)
+            s2[i].copy_(e.w2.scale.view(torch.uint8))
+        sw13 = torch.cat((sh.w1.weight, sh.w3.weight), 0)
+        ss13 = torch.cat((sh.w1.scale.view(torch.uint8), sh.w3.scale.view(torch.uint8)), 0)
+        return mega_lowbit.pack(w13, s13, w2, s2, sw13, ss13, sh.w2.weight, sh.w2.scale)
+
+    def _release_routed_codes(self) -> None:
+        """Engine, after ``lowbit_experts`` packed: release the routed holders' codes and scales (the packed operands
+        are their only device copy; ~1.8 GB per layer at EP 4). The parameters stay, empty."""
+        for e in self.ep.local:
+            for m in (self.ffn.experts[str(e)].w1, self.ffn.experts[str(e)].w3, self.ffn.experts[str(e)].w2):
+                for leaf in ("weight", "scale"):
+                    t = m._parameters[leaf]
+                    t.data = torch.empty((0,), dtype=t.dtype, device=t.device)
+        p, _ = self._lowbit_packed
+        self._lowbit_packed = (p, None)
+
     def prepare_engine_execution(self) -> None:
         """After the checkpoint load (``VllmModel`` load hook, collective, outside capture): pack the experts into
         their expert-major storage, prepare the MegaMoE workspace (EP > 1), and record the address of every
@@ -473,7 +577,12 @@ class V41Layer(_StageMember, Component):
         if self.placement is None or self.placement.side != "engine":
             raise PlacementError(f"{type(self).__name__}: engine execution prepares an engine-placed row")
         self._packed = None
-        self.packed_experts()
+        if self.lowbit:
+            if self.ffn.shared_experts.w1.weight.is_cuda:
+                self.lowbit_experts()
+                self._release_routed_codes()
+        else:
+            self.packed_experts()
         self.pack_shared_input()
         self.prepare_expert_workspace()
         self._graph_reads = self._read_addresses()
@@ -585,6 +694,9 @@ class V41Layer(_StageMember, Component):
         the aliases at every update commit, and each call checks the anchors (first and last master of each
         operand: replaced in its owner or rebound) and re-derives on a mismatch. The trainer has no cache (its
         operands are stacked copies of parameters the optimizer changes every step)."""
+        if self.lowbit:
+            raise RuntimeError(f"layer {self.index}: the low-bit recipe runs the release's expert bytes "
+                               "(lowbit_experts); it has no BF16 expert operands")
         cached = self._packed
         if cached is not None and not torch.is_grad_enabled():
             gate_up, down, anchors = cached
@@ -613,7 +725,7 @@ class V41Layer(_StageMember, Component):
     def _cache_packed_experts(self) -> None:
         """Record the engine's packed expert aliases (``packed_experts``) and their anchor masters."""
         self._packed = None
-        if self.placement is None or self.placement.side != "engine":
+        if self.placement is None or self.placement.side != "engine" or self.lowbit:
             return
         from isoexec.ops.moe.clamped_swiglu_sm100.packing import alias_slices
         experts = [self.ffn.experts[str(e)] for e in self.ep.local] + [self.ffn.shared_experts]
@@ -634,6 +746,9 @@ class V41Layer(_StageMember, Component):
         their addresses). Call after a weight update, before replay; refuses a layout change. An engine row
         also clears its cache pages (no request is in flight across an update)."""
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import refresh_derived_weights
+        if self.lowbit and self._lowbit_packed is not None and self._lowbit_packed[1] is None:
+            raise NotImplementedError(f"layer {self.index}: a weight update of a low-bit engine row (its routed codes "
+                                      "live only in the packed MegaMoE operands) is not served yet")
         self._packed = None
         moved = self.moved_parameters()
         if moved:
@@ -731,7 +846,7 @@ class V41Layer(_StageMember, Component):
         if training and tp.size > 1:
             h = copy_to_parallel(h, tp.group)
         gen = attention_full_gen(self.attn, h, self.cfg, self.index, state, linear_fn=lin, dequant_fn=lin.dequant_fn,
-                                 recipe=SINK_RECIPE, tp=tp.size)
+                                 recipe=SINK_RECIPE, tp=tp.size, lowbit=self.lowbit)
         if tp.size == 1:
             return drive(gen)
         reducer = tp.reducer()
@@ -838,7 +953,7 @@ class V41Layer(_StageMember, Component):
             xs, shifted = carry.settle()
             carry = _Carry(self._engram(xs, hashes), shifted)
         x, (pre_a, post, comb, ev), h = boundary(cfg, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
-                                                 self.attn_norm.weight, carry, sublayer="attn")
+                                                 self.attn_norm.weight, carry, sublayer="attn", fn_pieces=self.fn_pieces)
         # A packed trainer forward attends per sequence: the right-padded view of its rows (``training``).
         layout = None
         if self.placement.side == "trainer":
@@ -858,7 +973,7 @@ class V41Layer(_StageMember, Component):
             a = layout.unpad(a)
         x, (pre_f, post, comb, ev), h = boundary(cfg, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
                                                  self.ffn_norm.weight, _Carry(x, pre_a, ev, (a, post, comb)),
-                                                 sublayer="ffn")
+                                                 sublayer="ffn", fn_pieces=self.fn_pieces)
         rows = h.reshape(-1, h.shape[-1])
         y = self.moe_forward(self, rows).view(h.shape)
         _Carry(x, pre_f, ev).join()       # the coefficients' side stream overlapped the MoE
@@ -1089,14 +1204,14 @@ class DecoderBlock(V41Layer):
         else:
             xr, (pre_a, post, comb, ev), h = boundary(cfg, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                                                       self.attn_norm.weight, _Carry(xr, pr, None, (outr, postr, combr)),
-                                                      sublayer="attn")
+                                                      sublayer="attn", fn_pieces=self.fn_pieces)
         ev = _join_before_break(ev)
         from .piecewise import core
         a = torch.empty_like(h)
         core(self._decoder_core, (h, main_kv, index_codes, index_sf, window_kv, seq), (a,))
         xr, (pre_f, post_f, comb_f, ev), h2 = boundary(cfg, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
                                                        self.ffn_norm.weight, _Carry(xr, pre_a, ev, (a, post, comb)),
-                                                       sublayer="ffn")
+                                                       sublayer="ffn", fn_pieces=self.fn_pieces)
         y = self.moe_forward(self, h2.reshape(-1, H)).view(h2.shape)
         _Carry(xr, pre_f, ev).join()
         lead = x.shape[:-2]
@@ -1152,12 +1267,12 @@ class DecoderBlock(V41Layer):
         else:
             xr, (pre_a, post, comb, ev), h = boundary(cfg, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                                                       self.attn_norm.weight, _Carry(xr, pr, None, (outr, postr, combr)),
-                                                      sublayer="attn")
+                                                      sublayer="attn", fn_pieces=self.fn_pieces)
         decoder_kv = DecoderGlobalKV(main_kv=main_kv, index_k=(index_codes, index_sf), window_kv=window_kv, rows={})
         a = self._decoder_attention(ops, h, ctx.rows, decoder_kv, ctx.shared, step)
         xr, (pre_f, post_f, comb_f, ev), h2 = boundary(cfg, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
                                                        self.ffn_norm.weight, _Carry(xr, pre_a, ev, (a, post, comb)),
-                                                       sublayer="ffn")
+                                                       sublayer="ffn", fn_pieces=self.fn_pieces)
         y = self.moe_forward(self, h2.reshape(-1, H)).view(h2.shape)
         _Carry(xr, pre_f, ev).join()
         if step is not None:
@@ -1188,7 +1303,7 @@ class DecoderBlock(V41Layer):
         if training and tp.size > 1:
             h = copy_to_parallel(h, tp.group)
         gen = ops.decoder_attention_gen(self.attn, h, self.cfg, self.index, rows, decoder_kv, shared, linear_fn=lin,
-                                        dequant_fn=lin.dequant_fn, tp=tp.size, step=step)
+                                        dequant_fn=lin.dequant_fn, tp=tp.size, step=step, lowbit=self.lowbit)
         if tp.size == 1:
             return drive(gen)
         reducer = tp.reducer()
@@ -1232,9 +1347,10 @@ class DecoderEntry(_StageMember, Component):
     def __init__(self, cfg: CedGeometry, *, recipe: str = RECIPE, device="meta") -> None:
         super().__init__()
         self.cfg, self.index, self.recipe = cfg, cfg.boundary, recipe
+        self.lowbit, self.fn_pieces = recipe == LOWBIT_RECIPE, mhc_fn_pieces(recipe)
         _mhc_parameters(self, cfg, ("attn",), device)
         self.attn_norm = Norm(cfg.hidden_size, device=device)
-        self.attn = EntryProjection(cfg, cfg.boundary, device)
+        self.attn = EntryProjection(cfg, cfg.boundary, device, lowbit=self.lowbit)
         self.engine_state = None
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
@@ -1246,7 +1362,8 @@ class DecoderEntry(_StageMember, Component):
 
     def facts(self) -> Mapping[str, Any]:
         cfg = self.cfg
-        return {"kind": "deepseek_v41_decoder_entry", "recipe": self.recipe, "layer": cfg.boundary,
+        return {"kind": "deepseek_v41_decoder_entry", "recipe": self.recipe, "fn_pieces": self.fn_pieces,
+                "layer": cfg.boundary,
                 "checkpoint_layer": cfg.layer_sources[cfg.boundary], "ced_prefill": self.ced_prefill,
                 "hidden": cfg.hidden_size, "heads": cfg.num_attention_heads, "head_dim": cfg.head_dim,
                 "index_head_dim": cfg.index_head_dim, "experts": cfg.n_routed_experts,
@@ -1267,7 +1384,7 @@ class DecoderEntry(_StageMember, Component):
         if self.placement is None or self.placement.side != "engine":
             raise PlacementError(f"{layer_prefix}: engine state binds an engine-placed entry")
         self.engine_state = bind_row_caches(self.cfg, self.index, vllm_config,
-                                            canonical_prefix(layer_prefix, self.index))
+                                            canonical_prefix(layer_prefix, self.index), lowbit=self.lowbit)
         _agree_break_mode(self.placement)
 
     def refresh_derived_weights(self) -> int:
@@ -1299,7 +1416,7 @@ class DecoderEntry(_StageMember, Component):
         xs, (pre_a, post_a, comb_a, ev), h = boundary(cfg, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                                                       self.attn_norm.weight,
                                                       _Carry(x.reshape(-1, S, H), pre.reshape(-1, S), None, deferred),
-                                                      sublayer="attn")
+                                                      sublayer="attn", fn_pieces=self.fn_pieces)
         _Carry(xs, pre_a, ev).join()
         from .piecewise import core
         core(self._entry_core, (x, h, seq), ())
@@ -1317,7 +1434,7 @@ class DecoderEntry(_StageMember, Component):
         step = engine_step(cfg, self.index, self.engine_state, seq)       # binds layer b's window
         positions = seq.positions.reshape(-1)[:h.shape[0]]
         proj = ops.entry_projection(self.attn, _step_rows(step, h), cfg, self.index, positions, linear_fn=self._lin,
-                                    step=step)
+                                    step=step, lowbit=self.lowbit)
         if proj is not None:
             raise RuntimeError("the engine's decoder.entry projection writes the pages and returns nothing")
         rows, all_rows = _decoder_rows(cfg, x, seq, step, self.ced_prefill, self.placement.side)
@@ -1344,12 +1461,13 @@ class DecoderEntry(_StageMember, Component):
         xs, (pre_a, post_a, comb_a, ev), h = boundary(cfg, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                                                       self.attn_norm.weight,
                                                       _Carry(x.reshape(-1, S, H), pre.reshape(-1, S), None, deferred),
-                                                      sublayer="attn")
+                                                      sublayer="attn", fn_pieces=self.fn_pieces)
         _Carry(xs, pre_a, ev).join()             # the coefficients exist before the segment gather (R10)
         T = xs.shape[0]
         positions = seq.positions.reshape(-1)[:T]
         rows_in = _step_rows(step, h) if step is not None else _tp_sum_backward(h, self.placement)
-        proj = ops.entry_projection(self.attn, rows_in, cfg, self.index, positions, linear_fn=self._lin, step=step)
+        proj = ops.entry_projection(self.attn, rows_in, cfg, self.index, positions, linear_fn=self._lin, step=step,
+                                    lowbit=self.lowbit)
         rows, all_rows = _decoder_rows(cfg, x, seq, step, self.ced_prefill, self.placement.side)
         _CedForward.current = _CedForward(rows, step, all_rows)
         if proj is None:

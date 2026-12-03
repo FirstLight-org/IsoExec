@@ -1,4 +1,5 @@
-"""Operation providers of the ``sm100_bf16_actor`` recipe, selected once at placement.
+"""Operation providers of the recipes (``sm100_bf16_actor``; ``sm100_lowbit_native``, native's FP8 / FP4 precision),
+selected once at placement.
 
 A block resolves its seams from ``PROVIDERS[recipe]``:
 
@@ -26,6 +27,12 @@ A block resolves its seams from ``PROVIDERS[recipe]``:
   (``collectives/detreduce_sm100``) whenever autograd does not track them, the rank-ordered all-gather
   otherwise; both are ``leaf_tree(stack(all_gather(root)))`` bit for bit.
 
+The low-bit recipe (``LOWBIT_RECIPE``, forward only, on the release's FP8 / FP4 bytes as stored): ``linear`` is the
+MXFP8 projection (``mm/deepseek_fp8_sm100/linear.Fp8Linear``: the release's codes, native's activation rules, the
+Policy 7.4 schedule; ``wo_b`` reads wo_a's MXFP8 output as produced); ``moe`` is the low-bit MegaMoE
+(``moe/deepseek_v41_sm100/mega_lowbit``: FP8 x FP4 routed experts, the FP8 shared expert, native's router weight rule)
+on both sides, under EP once the row's workspace is prepared.
+
 Another recipe plugs in by adding its entry; components read nothing recipe-specific beyond this table.
 """
 from __future__ import annotations
@@ -37,7 +44,7 @@ from typing import Any, Callable
 
 import torch
 
-from .config import FORWARD_PROGRAM, RECIPE
+from .config import FORWARD_PROGRAM, LOWBIT_FORWARD_PROGRAM, LOWBIT_RECIPE, RECIPE
 
 _GEMM_LIB = None
 
@@ -358,15 +365,101 @@ def _actor_moe(side: str, ep: int) -> Callable:
     return _local_moe if ep == 1 else _ep_moe
 
 
-def prepare_expert_workspace(group, device, cfg):
-    """The BF16 MegaMoE workspace of an EP group (pooled per group, device and geometry). Collective at EP > 1:
-    every EP rank calls it outside capture, in the same order."""
+def prepare_expert_workspace(group, device, cfg, *, lowbit=False):
+    """The MegaMoE workspace of an EP group (pooled per group, device and geometry): BF16 (``mega``) or, for the
+    low-bit recipe, FP8 x FP4 (``mega_lowbit``). Collective at EP > 1: every EP rank calls it outside capture, in the
+    same order."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega, mega_lowbit
+    cls = mega_lowbit.Workspace if lowbit else mega.Workspace
+    return cls.prepare(group, device, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.hidden_size,
+                       cfg.moe_intermediate_size)
+
+
+# ----------------------------------------------------------------------------------- low-bit MoE
+def _lowbit_forward_only(rows):
+    if torch.is_grad_enabled() and rows.requires_grad:
+        raise NotImplementedError("the low-bit recipe's MoE is forward only; run it under torch.no_grad()")
+
+
+def _lowbit_route(block, x):
+    """``(ids, weights)`` of the rows ``x``: the engine's router kernel with native's weight rule (N9,
+    ``quant/deepseek_v41_native`` ``ROUTER_RENORM``)."""
     from isoexec.ops.moe.deepseek_v41_sm100 import mega
-    return mega.Workspace.prepare(group, device, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.hidden_size,
-                                  cfg.moe_intermediate_size)
+    from isoexec.ops.quant.deepseek_v41_native.spec import ROUTER_RENORM
+    gate, cfg = block.ffn.gate, block.cfg
+    return mega.route_select(x, gate.weight, gate.bias, top_k=cfg.num_experts_per_tok,
+                             routed_scale=cfg.routed_scaling_factor, renorm=ROUTER_RENORM)
 
 
-PROVIDERS = {RECIPE: Providers(program=FORWARD_PROGRAM, linear=BF16Linear, moe=_actor_moe)}
+def _lowbit_skip(block, tokens):
+    return padding_rows(tokens) if block.placement is not None and block.placement.side == "engine" else None
+
+
+def _lowbit_local_moe(block, rows):
+    """EP = 1: the low-bit MegaMoE (``moe/deepseek_v41_sm100/mega_lowbit``: FP8 x FP4 routed experts, the FP8 shared
+    expert, native's program) on the release's bytes (``V41Layer.lowbit_experts``); the single-rank workspace is
+    created and warmed on the first eager call. Forward only."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    _lowbit_forward_only(rows)
+    block.expert_path = "mega_lowbit"
+    if rows.shape[0] == 0:
+        return torch.empty_like(rows)
+    cfg, p = block.cfg, block.lowbit_experts()
+    with torch.no_grad():
+        ws = prepare_expert_workspace(None, rows.device, cfg, lowbit=True)
+        if not ws.warmed and not torch.cuda.is_current_stream_capturing():
+            ml.warm(ws, p, cfg.swiglu_limit)          # every tile geometry, so any later capture size is ready
+        x = rows.contiguous()
+        ids, weights = _lowbit_route(block, x)
+        ml.skip_rows(ids, weights, _lowbit_skip(block, x.shape[0]), cfg.num_experts_per_tok)
+        return ml.experts(ws, x, ids, weights, p, limit=cfg.swiglu_limit)
+
+
+def _lowbit_ep_moe(block, rows):
+    """EP > 1: the low-bit MegaMoE over NVLink once the row's workspace is prepared (``prepare_expert_workspace``,
+    collective, after the load): partitioned rows feed themselves; replicated rows feed this rank's canonical home
+    slice and get every slice back through the fused gather (``_engine_ep_moe``'s protocol). There is no fixed-order
+    exchange of the low-bit experts: an unprepared row refuses. Forward only."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    ep = block.ep
+    _lowbit_forward_only(rows)
+    if ep.mega is None:
+        raise RuntimeError("the low-bit recipe's EP experts run MegaMoE only, and this row's workspace is not prepared "
+                           "(prepare_expert_workspace: engine rows after the load, on one host)")
+    block.expert_path = "mega_lowbit"
+    cfg, p, k = block.cfg, block.lowbit_experts(), block.cfg.num_experts_per_tok
+    with torch.no_grad():
+        if ep.partitioned:
+            x = rows.contiguous()
+            ids, weights = _lowbit_route(block, x) if x.shape[0] else (None, None)
+            return ml.experts(ep.mega, x, ids, weights, p, limit=cfg.swiglu_limit, width=_mega_width(block, x))
+        if rows.shape[0] == 0:
+            return rows.new_empty((0, rows.shape[-1]))      # every EP rank holds the same (empty) rows
+        spans = home_rows(rows.shape[0], ep.size)
+        lo, hi = spans[ep.rank]
+        x = rows[lo:hi].contiguous()
+        ids, weights = _lowbit_route(block, x) if hi > lo else (None, None)
+        skip = _lowbit_skip(block, rows.shape[0])
+        ml.skip_rows(ids, weights, None if skip is None else skip[lo:hi], k)
+        return ml.experts(ep.mega, x, ids, weights, p, limit=cfg.swiglu_limit, width=max(b - a for a, b in spans),
+                          out_rows=rows.shape[0])
+
+
+_lowbit_ep_moe.graph_capturable = True       # MegaMoE agrees its width on the device (as ``_engine_ep_moe``)
+
+
+def _lowbit_moe(side: str, ep: int) -> Callable:
+    # one program on both sides (forward only): the trainer's forward runs the engine's experts
+    return _lowbit_local_moe if ep == 1 else _lowbit_ep_moe
+
+
+def _fp8_linear():
+    from isoexec.ops.mm.deepseek_fp8_sm100.linear import Fp8Linear
+    return Fp8Linear()
+
+
+PROVIDERS = {RECIPE: Providers(program=FORWARD_PROGRAM, linear=BF16Linear, moe=_actor_moe),
+             LOWBIT_RECIPE: Providers(program=LOWBIT_FORWARD_PROGRAM, linear=_fp8_linear, moe=_lowbit_moe)}
 
 
 def vocab_shard_is_bit_neutral(cfg, tp: int) -> bool:

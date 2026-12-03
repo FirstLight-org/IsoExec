@@ -62,11 +62,17 @@ def trainable(name: str) -> bool:
     return not (any(part in qualified for part in frozen_parts()) or qualified.endswith(FROZEN_SUFFIXES))
 
 
+#: Parameter dtypes that hold an encoding (the low-bit recipe's release codes and UE8M0 scales): never trainable
+#: (no gradient is defined on them; the low-bit trainer forward is forward-only).
+ENCODED_DTYPES = (torch.float8_e4m3fn, torch.float8_e8m0fnu, torch.int8, torch.uint8)
+
+
 def mark_trainable(module: torch.nn.Module) -> int:
-    """Set ``requires_grad`` of ``module``'s parameters by ``trainable``; returns the trainable count."""
+    """Set ``requires_grad`` of ``module``'s parameters by ``trainable`` (encoded parameters, ``ENCODED_DTYPES``, stay
+    frozen); returns the trainable count."""
     count = 0
     for name, parameter in module.named_parameters():
-        train = trainable(name)
+        train = trainable(name) and parameter.dtype not in ENCODED_DTYPES
         parameter.requires_grad_(train)
         count += train
     return count

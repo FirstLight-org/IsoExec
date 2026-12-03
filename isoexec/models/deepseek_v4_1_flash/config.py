@@ -11,8 +11,9 @@ kernel reads (``cfg.num_attention_heads``, ``cfg.encoder``, ``cfg.decoder``, ``c
 A reduced-depth checkpoint declares itself with a root ``isoexec_subset`` mapping
 ``{"layer_sources": [production layer of each row, ...], "layout": "physical" | "renamed"}``; it is
 accepted only if it is still a CED whose boundary row is production layer 20. A checkpoint without a
-``quantization_config`` stores BF16 tensors; the released one stores FP8/FP4 blocks decoded exactly to
-BF16 masters at load.
+``quantization_config`` stores BF16 tensors; the released one stores FP8/FP4 blocks, decoded exactly to BF16
+masters at load under the BF16-actor recipe (``RECIPE``) and held as stored under the low-bit recipe a config
+declares with a root ``isoexec_recipe`` (``LOWBIT_RECIPE``, native's precision; ``recipe_of``).
 
 Excluded by declaration (text-only RL): the vision tower and DSpark (the "MTP" rows). Their config
 fields are accepted and recorded in ``CedGeometry.excluded``; nothing of them is built.
@@ -29,10 +30,20 @@ from transformers import PretrainedConfig
 
 MODEL_TYPE = "deepseek_v41"
 ARCHITECTURE = "DeepseekV41ForCausalLM"
-#: The one recipe this package ships: BF16 masters, rollout and trainer on one program.
+#: The BF16-actor recipe: every FP8/FP4 checkpoint tensor decoded exactly to a BF16 master at load, rollout and
+#: trainer on one program. The recipe of a checkpoint stored in BF16.
 RECIPE = "sm100_bf16_actor"
 #: The forward program of the CED definition (bumped from the flat 40-row ``deepseek_v41_bf16_actor_v1``).
 FORWARD_PROGRAM = "deepseek_v41_ced_bf16_actor_v2"
+#: The low-bit recipe: native vLLM 0.33's precision (``docs/v41-native-precision.md``, contract rows N1-N13) on the
+#: release's FP8 / FP4 codes and UE8M0 scales, held as stored, under IsoExec's reduction schedule (Policy 7.4). Only
+#: the reduction schedule differs from native. Declared on the released FP8/FP4 checkpoint (``recipe_of``), for
+#: rollout and the trainer's forward (the backward is the trainer lane's).
+LOWBIT_RECIPE = "sm100_lowbit_native"
+LOWBIT_FORWARD_PROGRAM = "deepseek_v41_ced_lowbit_native_v1"
+RECIPES = (RECIPE, LOWBIT_RECIPE)
+#: The forward program of each recipe.
+PROGRAMS = MappingProxyType({RECIPE: FORWARD_PROGRAM, LOWBIT_RECIPE: LOWBIT_FORWARD_PROGRAM})
 #: Learned-sink sparse attention recipe (``deepseek_v41_cache_sm100.ops.sink_forward``): dual rail.
 SINK_RECIPE = 3
 #: The one MoE rounding program (user decision 2026-11-17, = the official reference's): each routed expert's
@@ -95,10 +106,11 @@ class DeepseekV41Config(PretrainedConfig):
     model_type = MODEL_TYPE
 
     def __init__(self, text_config: dict | None = None, vision_config: dict | None = None,
-                 isoexec_subset: dict | None = None, **kwargs: Any) -> None:
+                 isoexec_subset: dict | None = None, isoexec_recipe: str | None = None, **kwargs: Any) -> None:
         self.text_config = dict(text_config or {})
         self.vision_config = dict(vision_config or {})
         self.isoexec_subset = None if isoexec_subset is None else dict(isoexec_subset)
+        self.isoexec_recipe = isoexec_recipe
         super().__init__(**kwargs)
 
 
@@ -493,7 +505,26 @@ def text_geometry(config: Any) -> CedGeometry:
     return ced_geometry(config)
 
 
-def program_identity(cfg: CedGeometry, ced_prefill: str) -> dict:
+def recipe_of(config: Any) -> str:
+    """The recipe a config executes: the declared ``isoexec_recipe`` (root field, e.g. an ``hf_overrides`` entry of
+    the engine or the trainer's config), else ``RECIPE``. A declaration, not a switch: the recipe is part of the
+    program identity (``program_identity``), so trainer and engine agree on it. The low-bit recipe reads the
+    release's FP8/FP4 codes and scales, so a checkpoint stored in BF16 cannot declare it."""
+    if isinstance(config, PretrainedConfig):
+        declared, quant = getattr(config, "isoexec_recipe", None), getattr(config, "quantization_config", None)
+    else:
+        declared, quant = config.get("isoexec_recipe"), config.get("quantization_config")
+    if declared is None:
+        return RECIPE
+    if declared not in RECIPES:
+        raise ValueError(f"isoexec_recipe must be one of {RECIPES}, got {declared!r}")
+    if declared == LOWBIT_RECIPE and quant is None:
+        raise ValueError(f"{LOWBIT_RECIPE} runs the release FP8/FP4 codes and scales: a checkpoint stored in BF16 "
+                         "has none")
+    return declared
+
+
+def program_identity(cfg: CedGeometry, ced_prefill: str, recipe: str = RECIPE) -> dict:
     """Everything that defines the computed FORWARD function besides the weights. The trainer streams it with
     every weight update and the engine refuses a mismatch (``isoexec.sync.identity``).
 
@@ -507,17 +538,26 @@ def program_identity(cfg: CedGeometry, ced_prefill: str) -> dict:
 
     if ced_prefill not in CED_PREFILL_MODES:
         raise ValueError(f"ced_prefill must be one of {CED_PREFILL_MODES}, got {ced_prefill!r}")
+    if recipe not in RECIPES:
+        raise ValueError(f"recipe must be one of {RECIPES}, got {recipe!r}")
     index_scores = spec.INDEXER_TREE_RECIPE if spec.INDEX_FOLD == "fp32_tree" else spec.SUB_RECIPES["indexer"]
     forward = {name: tag for name, tag in spec.SUB_RECIPES.items() if not name.endswith("_bwd")}
     forward["indexer"] = index_scores
-    return {"program": FORWARD_PROGRAM, "recipe": RECIPE, "ced_prefill": ced_prefill,
-            "index_scores": index_scores, "attention_forward": forward,
-            "replay_window": cfg.replay_window, "boundary": cfg.boundary,
-            "encoder_layers": len(cfg.encoder), "decoder_layers": len(cfg.decoder),
-            "layer_sources": tuple(cfg.layer_sources), "moe": MOE_RECIPE, "attention": spec.RECIPE,
-            "sink_recipe": SINK_RECIPE, "index_query_format": spec.INDEX_QUERY_FORMAT,
-            "cache_records": {"kv": spec.KV_RECORD_BYTES, "index_key": spec.INDEX_RECORD_BYTES},
-            "excluded": tuple(sorted(cfg.excluded))}
+    identity = {"program": PROGRAMS[recipe], "recipe": recipe, "ced_prefill": ced_prefill,
+                "index_scores": index_scores, "attention_forward": forward,
+                "replay_window": cfg.replay_window, "boundary": cfg.boundary,
+                "encoder_layers": len(cfg.encoder), "decoder_layers": len(cfg.decoder),
+                "layer_sources": tuple(cfg.layer_sources), "moe": MOE_RECIPE, "attention": spec.RECIPE,
+                "sink_recipe": SINK_RECIPE, "index_query_format": spec.INDEX_QUERY_FORMAT,
+                "cache_records": {"kv": spec.KV_RECORD_BYTES, "index_key": spec.INDEX_RECORD_BYTES},
+                "excluded": tuple(sorted(cfg.excluded))}
+    if recipe == LOWBIT_RECIPE:
+        from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import LOWBIT_RECIPE as ATTENTION_LOWBIT
+        from isoexec.ops.moe.deepseek_v41_sm100.mega_lowbit import IMPLEMENTATION as MOE_LOWBIT
+        identity.update(moe=MOE_LOWBIT, attention=ATTENTION_LOWBIT, logits="bf16", mhc_fn="tf32",
+                        cache_records={"kv": spec.KV_RECORD_BYTES, "compressed_kv": spec.KV_RECORD_BYTES_NVFP4,
+                                       "index_key": spec.INDEX_RECORD_BYTES})
+    return identity
 
 
 def program_recorded() -> dict:
@@ -538,9 +578,13 @@ __all__ = [
     "CED_PREFILL_MODES",
     "FORWARD_PROGRAM",
     "FULL_DECODER",
+    "LOWBIT_FORWARD_PROGRAM",
+    "LOWBIT_RECIPE",
     "MODEL_TYPE",
     "MOE_RECIPE",
+    "PROGRAMS",
     "RECIPE",
+    "RECIPES",
     "RELEASE_CED_PREFILL",
     "SINK_RECIPE",
     "CedError",
@@ -552,6 +596,7 @@ __all__ = [
     "ced_geometry",
     "program_identity",
     "program_recorded",
+    "recipe_of",
     "register",
     "text_geometry",
     "validate_ced",
