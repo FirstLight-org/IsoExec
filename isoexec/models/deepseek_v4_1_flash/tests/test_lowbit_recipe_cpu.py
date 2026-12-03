@@ -129,6 +129,22 @@ def test_lowbit_tp4_ep4_engine_placement_shards_codes_with_their_scales():
         assert tuple(attn.wo_b.weight.shape) == (cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank // 4)
 
 
+def test_lowbit_model_captures_with_its_encodings_held():
+    """The engine's and trainer's capture of the low-bit model: the inventory holds the release encodings by name
+    (E4M3 codes, UE8M0 scales, packed E2M1 pairs) next to the BF16 / FP32 tensors."""
+    from isoexec.compiler.capture.capture import capture
+    from isoexec.compiler.text import text_inputs
+    from isoexec.nn.inspect import inventory
+    model = SOURCE.build_meta(raw("debug_config.json", C.LOWBIT_RECIPE))
+    held = {t.dtype for t in inventory(model).tensors.values()}
+    assert {"fp8_e4m3", "ue8m0", "int8", "bf16", "fp32"} <= held
+    inputs = text_inputs(model, device="cpu", max_tokens=16, profile="trainer")
+    captured = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes,
+                       root_layouts=inputs.root_layouts, seq=inputs.seq)
+    names = set(dict(captured.program.named_parameters(remove_duplicate=False)))
+    assert any(n.endswith("attn.wq_a.scale") for n in names) and any(".experts." in n for n in names)
+
+
 def test_lowbit_identity_settings_and_providers():
     from isoexec.models.deepseek_v4_1_flash import providers
     from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import LOWBIT_RECIPE as ATTN_LOWBIT
