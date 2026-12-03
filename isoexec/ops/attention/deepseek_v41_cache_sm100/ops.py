@@ -23,7 +23,9 @@ one exact power-of-two scaling.
 
 The low-bit recipe (``LOWBIT_RECIPE``, vLLM 0.33's precision; ``attention_full(lowbit=True)``, the paged form
 ``paged.PagedPools(lowbit=True)``) swaps the compressed-KV record (NVFP4 288 B), the leaf (dsa_sm100's low-bit dual
-rail: FP8 output for wo_a), wo_a (DeepGEMM ``fp8_einsum``) and the RoPE table (native's CUDA-built one); forward only.
+rail: FP8 output for wo_a), wo_a (DeepGEMM ``fp8_einsum``) and the RoPE table (native's CUDA-built one). Its trainer
+backward is straight-through at every quantizer on the BF16 recipe's backward kernels (``attention_lowbit``,
+``_LowbitOutFn``; the NVFP4 compressed-KV row's backward is row kind 5's).
 """
 from __future__ import annotations
 
@@ -39,7 +41,8 @@ from ._extension import extension
 __all__ = ["attention_full", "rope_table", "row_op", "compressor_full", "attention_full_gen", "drive",
            "sink_attention", "supported_config", "DerivedWeightGuard", "WeightCache", "window_kv_qdq",
            "compressed_kv_qdq", "LOWBIT_RECIPE", "lowbit_supported", "output_projection_lowbit", "woa_fp8",
-           "woa_fp8_weight", "mxfp8_to_bf16"]
+           "woa_fp8_weight", "mxfp8_to_bf16", "attention_lowbit", "grouped_out_grads", "q_rope_fma",
+           "lowbit_out_bf16", "woa_weight_deq", "LOWBIT_BWD_PROGRAM", "LOWBIT_BACKWARD_RECIPE"]
 
 _HUGE = 1 << 40
 
@@ -1254,28 +1257,35 @@ class _GroupedOutFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        """dO_g = dY_g Wa_g, dWa_g = dY_g^T O_g by mm_sm100/general ``bmm`` reading the token-major dY as
-        [G, M, R] (row pitch G*R), Wa as [G, R, Dg] and O as [G, M, Dg] in place (ksegtree recipe)."""
-        from isoexec.ops.mm.mm_sm100.general import ops as gen
         og, wa = ctx.saved_tensors
         G, R = ctx.meta
-        M, Dg = og.shape[1], og.shape[2]
-        dyb = dy.to(torch.bfloat16)
-        if dyb.stride(-1) != 1 or dyb.stride(0) != G * R:
-            dyb = dyb.contiguous()
-        dyg = dyb.view(M, G, R).transpose(0, 1)                                         # [G, M, R] view
-        wg = wa.reshape(G, R, Dg)
-        dog = dwa = None
-        if ctx.needs_input_grad[0]:
-            dog = gen.bmm(dyg, wg)
-        if ctx.needs_input_grad[1]:
-            a, o = dyg, og
-            if M % 64:
-                pad = (-M) % 64
-                a = torch.nn.functional.pad(dyg, (0, 0, 0, pad))
-                o = torch.nn.functional.pad(og, (0, 0, 0, pad))
-            dwa = gen.bmm(a.transpose(1, 2), o).reshape(G * R, Dg).to(wa.dtype)
-        return dog, dwa, None, None, None
+        dog, dwa = grouped_out_grads(dy, og, wa, G, R, need_og=ctx.needs_input_grad[0],
+                                     need_wa=ctx.needs_input_grad[1])
+        return dog, (None if dwa is None else dwa.to(wa.dtype)), None, None, None
+
+
+def grouped_out_grads(dy, og, wa, G, R, *, need_og=True, need_wa=True):
+    """Backward of ``y[:, g*R:(g+1)*R] = o_g @ Wa_g^T``: dO_g = dY_g Wa_g and dWa_g = dY_g^T O_g (FP32 ``[G * R, Dg]``)
+    by mm_sm100/general ``bmm`` reading the token-major dY as [G, M, R] (row pitch G*R), Wa as [G, R, Dg] and O as
+    [G, M, Dg] in place (ksegtree recipe; dWa's token axis zero-padded to the 64 multiple: exact zero products)."""
+    from isoexec.ops.mm.mm_sm100.general import ops as gen
+    M, Dg = og.shape[1], og.shape[2]
+    dyb = dy.to(torch.bfloat16)
+    if dyb.stride(-1) != 1 or dyb.stride(0) != G * R:
+        dyb = dyb.contiguous()
+    dyg = dyb.view(M, G, R).transpose(0, 1)                                         # [G, M, R] view
+    wg = wa.reshape(G, R, Dg)
+    dog = dwa = None
+    if need_og:
+        dog = gen.bmm(dyg, wg)
+    if need_wa:
+        a, o = dyg, og
+        if M % 64:
+            pad = (-M) % 64
+            a = torch.nn.functional.pad(dyg, (0, 0, 0, pad))
+            o = torch.nn.functional.pad(og, (0, 0, 0, pad))
+        dwa = gen.bmm(a.transpose(1, 2), o).reshape(G * R, Dg)
+    return dog, dwa
 
 
 #: wo_a with one output group per rank (TP8) on mm_sm100's dense GEMM instead of the grouped einsum (dense lane D5).
@@ -1350,8 +1360,8 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
     bit: the compressed KV as the NVFP4 288 B record's values (row kind ``ROW_COMPRESSED_KV_NVFP4``, published in
     ``state["compress_kv_native"]`` like the BF16 recipe's), the BF16 KV buffer [window ; compressed] with the
     fixed-slot lists of the dual-rail recipe, the low-bit leaf on the UN-roped queries (it applies the query RoPE and
-    the output's inverse RoPE itself) and ``output_projection_lowbit``. Forward only (no autograd: refused when a
-    gradient would be recorded); no ``cache``; ``recipe`` None or 3.
+    the output's inverse RoPE itself) and ``output_projection_lowbit`` (``attention_lowbit``). Under autograd the same
+    forward records the straight-through backward (``_LowbitOutFn``); no ``cache``; ``recipe`` None or 3.
     """
     yield from ()          # host protocol (tp.py, TreeReducer.run, drive): no intermediate reduction
     supported_config(cfg)
@@ -1364,7 +1374,6 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
         if cache is not None:
             raise NotImplementedError("the contiguous decode cache holds the BF16 recipe's records; the low-bit recipe's "
                                       "engine form is paged.PagedPools(lowbit=True)")
-        refuse_lowbit_grad(module, x)
     B, T, hid = x.shape
     H, D = cfg.num_attention_heads // tp, cfg.head_dim
     ratio, W, eps = cfg.compress_ratios[index], cfg.sliding_window, cfg.rms_norm_eps
@@ -1417,11 +1426,9 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
     lists = torch.empty((B * T, K), dtype=torch.int32, device=x.device)
     extension().build_lists(topk, None, B * T, T, S, 0, T, W, list_mode(3 if lowbit else recipe), lists)
     if lowbit:
-        from isoexec.ops.attention.dsa_sm100.dualrail import dualrail_attn_lowbit
         pos = torch.arange(B * T, dtype=torch.int32, device=x.device) % T
-        o, _ = dualrail_attn_lowbit(q.view(B * T, H, D), kvbuf, lists, D ** -0.5, rope=(table[0], table[1], pos),
-                                    sink=module.attn_sink)
-        return output_projection_lowbit(module, o, cfg, B * T, linear_fn, dequant_fn, tp=tp).view(B, T, -1)
+        return attention_lowbit(module, q.view(B * T, H, D), kvbuf, lists, cfg, table, pos, linear_fn, dequant_fn,
+                                tp=tp).view(B, T, -1)
     o = sink_attention(q.view(B * T, H, D), kvbuf, lists, module.attn_sink, D ** -0.5, recipe)
     if cache is not None:
         cache.write_prefill(module, index, kvbuf, state, B, T, C, cache_rows)
@@ -1760,3 +1767,153 @@ def output_projection_lowbit(module, out, cfg, rows, linear_fn, dequant_fn, tp=1
     tp > 1)."""
     z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp)
     return _wo_b(module, mxfp8_to_bf16(z, zs), linear_fn, tp)
+
+
+# ---------------------------------------------------------------------------------------------
+# the low-bit recipe's trainer backward (straight-through; BF16 backward kernels of the BF16 recipe)
+#: The program of the low-bit leaf's backward: dsa_sm100's atomics-free sparse-attention backward with Delta recomputed
+#: from the scores (``dsa_sparse_attn_bwd(recompute_delta=True)``). The low-bit forward never forms a BF16 attention
+#: output (it casts the FP32 O to FP8), and a Delta = rowsum(O * dO) on the FP8 output would put its quantization error
+#: into every dS = P (dP - Delta); the recomputed Delta is the exact derivative's sum_p P dP at the forward's scores.
+LOWBIT_BWD_PROGRAM = BWD_PROGRAM_TAGS["isoexec"]
+LOWBIT_BACKWARD_RECIPE = "deepseek_v41_attn_lowbit_ste_bwd_v1"
+
+
+def _fma32(a, b, c):
+    """FP32 ``fma(a, b, c)`` (one rounding) of fp32 tensors on their device: the product is exact in binary64, the
+    sum is rounded to odd in binary64 (TwoSum; each step its own torch op, so nothing is contracted), and the
+    rounding to binary32 is then the correctly rounded fma (finite inputs)."""
+    a, b, c = a.double(), b.double(), c.double()
+    p = a * b
+    s = p + c
+    bb = s - p
+    e = (p - (s - bb)) + (c - bb)
+    odd = (s.view(torch.int64) & 1).bool()
+    fix = torch.isfinite(s) & (e != 0) & ~odd
+    s = torch.where(fix, torch.nextafter(s, torch.where(e > 0, torch.full_like(s, math.inf),
+                                                        torch.full_like(s, -math.inf))), s)
+    return s.float()
+
+
+def q_rope_fma(q, table, pos):
+    """The low-bit leaf's Q RoPE on the host (the QK operand it forms in shared memory, bit for bit): ``q`` BF16
+    ``[R, H, 512]`` un-roped, ``pos`` int32 ``[R]``; per tail pair ``re = fma(a, c, -(b s))``, ``im = fma(a, s, b c)``,
+    BF16 RNE (dsa_sm100 ``fused_rope.cuh`` ``rope_pair_bf16_fma``, ``lowbit_reference.q_rope_fma``)."""
+    cos, sin = table
+    c = cos.index_select(0, pos.long())[:, None, :]
+    s_ = sin.index_select(0, pos.long())[:, None, :]
+    a, b = q[..., 448::2].float(), q[..., 449::2].float()
+    re = _fma32(a, c.expand_as(a), -(b * s_))
+    im = _fma32(a, s_.expand_as(a), b * c)
+    out = q.clone()
+    out[..., 448::2] = re.to(torch.bfloat16)
+    out[..., 449::2] = im.to(torch.bfloat16)
+    return out
+
+
+def lowbit_out_bf16(codes, scale):
+    """The low-bit leaf's output pair (``dualrail.alloc_lowbit_out``: codes ``[R, G, 4096]`` in the leaf's order, scale
+    words ``[R, G, 32]``) decoded exactly to BF16 head-major ``[G, R, 8 * 512]`` (group-major: head h of group g, dim
+    32c + j at ``h * 512 + 32c + j``): the attention output in the un-roped frame as ``wo_a`` reads it."""
+    R, G = codes.shape[0], codes.shape[1]
+    e = scale.contiguous().view(torch.uint8).view(R, G, 16, 8).permute(1, 0, 3, 2)       # byte h + 8c -> [G, R, h, c]
+    s = (e.to(torch.int16) << 7).view(torch.bfloat16)                                    # 2^(e - 127), exact
+    v = codes.view(R, G, 16, 8, 32).permute(1, 0, 3, 2, 4).to(torch.bfloat16)           # [G, R, h, c, j]
+    return (v * s.unsqueeze(-1)).reshape(G, R, 8 * 512)
+
+
+def woa_weight_deq(module, dequant_fn, cfg, groups):
+    """The values ``woa_fp8_weight``'s codes carry, head-major BF16 ``[groups * o_lora_rank, 8 * 512]`` (exact): the
+    weight the straight-through dgrad of ``wo_a`` multiplies with (``W_deq``; the BF16 master itself when the master is
+    an FP8 32 x 32 block weight)."""
+    wa = module.wo_a
+    w, scale = wa.weight, getattr(wa, "scale", None)
+    if w.dtype == torch.float8_e4m3fn and scale is not None:
+        codes, sf = w.detach(), scale.detach().contiguous().view(torch.uint8)
+    else:
+        codes, sf = _e4m3_blocks_32x32(dequant_fn(wa).detach())
+    N, K = codes.shape
+    e = (sf.to(torch.int16) << 7).view(torch.bfloat16)                                  # 2^(e - 127) per block
+    v = codes.to(torch.bfloat16).view(N // 32, 32, K // 32, 32) * e[:, None, :, None]
+    return v.view(N, K)
+
+
+class _LowbitOutFn(torch.autograd.Function):
+    """The low-bit leaf and the FP8 ``wo_a`` (``output_projection_lowbit`` up to ``wo_b``), forward bits unchanged, with
+    the straight-through backward:
+
+    * ``wo_b``'s input ``y`` is ``wo_a``'s MXFP8 output decoded exactly; ``q_dg`` and the BF16 rounding of the
+      accumulator pass ``dy`` unchanged (STE), so ``dZ = dy``;
+    * ``wo_a`` on the BF16 decodes, head-major: ``dA = dZ W_deq`` and ``dW = dZ^T A`` (``grouped_out_grads``, the BF16
+      recipe's grouped backward), ``A`` the leaf's FP8 output decoded (the forward never forms a BF16 one) and
+      ``W_deq`` the weight's FP8 values (``woa_weight_deq``) permuted back to head-major; ``dW`` reaches the master;
+    * the leaf's FP8 cast and its scale are straight-through; the output's FP32 inverse RoPE is a rotation, so
+      ``dO = RoPE(dA)`` (``row_bwd(ROW_OUT_INV_ROPE)``, the group-major gradient back to token-major rows);
+    * the sparse attention: ``LOWBIT_BWD_PROGRAM`` on the leaf's QK operands (the query rotated in the leaf's FMA form,
+      ``q_rope_fma``; the BF16 KV buffer), the leaf's sink-inclusive ``lse`` and the forward's lists (compacted);
+      ``d sink[h] = -sum_t exp(sink[h] - lse[t, h]) Delta[t, h]`` (``segment_sum``: fixed 256-row segments, each
+      head's chain independent of the head count, so TP shards give TP 1's bits);
+    * the FMA-form Q RoPE is a rotation: ``dq = RoPE^T(dq_roped)`` (``row_bwd(ROW_Q_ROPE)``).
+
+    Saved: the un-roped q, the KV buffer, the lists, lse and the leaf's FP8 output pair (codes + scales)."""
+
+    @staticmethod
+    def forward(ctx, q, kv, sink, wa, lists, meta):
+        from isoexec.ops.attention.dsa_sm100.dualrail import dualrail_attn_lowbit
+        module, cfg, table, pos, dequant_fn, tp, rows = meta
+        out, lse = dualrail_attn_lowbit(q, kv, lists, cfg.head_dim ** -0.5, rope=(table[0], table[1], pos), sink=sink)
+        z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp)
+        ctx.save_for_backward(q, kv, lists, lse, out[0], out[1], sink, pos)
+        ctx.meta = (module, cfg, table, dequant_fn, tp, wa.dtype, sink.dtype)
+        return mxfp8_to_bf16(z, zs)
+
+    @staticmethod
+    def backward(ctx, dy):
+        from isoexec.ops.attention.dsa_sm100.bwd import dsa_sparse_attn_bwd
+        q, kv, lists, lse, codes, scale, sink, pos = ctx.saved_tensors
+        module, cfg, table, dequant_fn, tp, wa_dtype, sink_dtype = ctx.meta
+        need_q, need_kv, need_sink, need_wa = ctx.needs_input_grad[:4]
+        R, H, D = q.shape
+        G, Ro = cfg.o_groups // tp, cfg.o_lora_rank
+        a = lowbit_out_bf16(codes, scale)                                        # [G, R, 8 * 512] head-major
+        w_deq = woa_weight_deq(module, dequant_fn, cfg, G)
+        need_attn = need_q or need_kv or need_sink
+        da, dwa = grouped_out_grads(dy, a, w_deq, G, Ro, need_og=need_attn, need_wa=need_wa)
+        del a
+        dq = dkv = dsink = None
+        if need_attn:
+            rpos = Pos(pos=pos, div=H)
+            do = row_bwd(spec.ROW_OUT_INV_ROPE, q.view(R * H, D), da.reshape(R * H, D), D, table=table, pos=rpos,
+                         group_major=(R, H, H // G)).view(R, H, D)
+            del da
+            with torch.cuda.device(q.device):
+                dq_r, dkv, delta = dsa_sparse_attn_bwd(q_rope_fma(q, table, pos), kv, extension().compact_lists(lists),
+                                                       None, lse, do, cfg.head_dim ** -0.5, recompute_delta=True,
+                                                       return_delta=True)
+            BACKWARD_PROGRAMS_USED.add(LOWBIT_BWD_PROGRAM)
+            if need_sink:
+                p_sink = torch.exp(torch.sub(sink.detach().float()[None, :], lse))
+                dsink = torch.neg(segment_sum(torch.mul(p_sink, delta))).to(sink_dtype)
+            if need_q:
+                dq = row_bwd(spec.ROW_Q_ROPE, q.view(R * H, D), dq_r.view(R * H, D), D, table=table,
+                             pos=rpos).view(R, H, D)
+        return (dq, dkv if need_kv else None, dsink, None if dwa is None else dwa.to(wa_dtype), None, None)
+
+
+def attention_lowbit(module, q, kv, lists, cfg, table, pos, linear_fn, dequant_fn, tp=1):
+    """The low-bit recipe's attention after the projections: the leaf (``dsa_sm100.dualrail_attn_lowbit``) on the
+    UN-roped ``q [R, H, 512]`` over the BF16 KV rows ``kv`` (``lists [R, K]``, row positions ``pos [R]``), the FP8 wo_a,
+    the exact decode, then ``wo_b`` (``linear_fn``'s fixed leaf tree). Returns ``[R, hidden]`` (this rank's root at
+    tp > 1). Grad-tracked operands (q, kv, the sink, wo_a's master) record ``_LowbitOutFn``; otherwise this is
+    ``output_projection_lowbit`` of the leaf, the same bits."""
+    R = q.shape[0]
+    sink = module.attn_sink
+    pos = pos if (pos.dtype == torch.int32 and pos.is_contiguous()) else pos.to(torch.int32).contiguous()
+    if torch.is_grad_enabled():
+        wa = dequant_fn(module.wo_a)
+        if q.requires_grad or kv.requires_grad or sink.requires_grad or wa.requires_grad:
+            y = _LowbitOutFn.apply(q, kv, sink, wa, lists, (module, cfg, table, pos, dequant_fn, tp, R))
+            return _wo_b(module, y, linear_fn, tp)
+    from isoexec.ops.attention.dsa_sm100.dualrail import dualrail_attn_lowbit
+    o, _ = dualrail_attn_lowbit(q, kv, lists, cfg.head_dim ** -0.5, rope=(table[0], table[1], pos), sink=sink)
+    return output_projection_lowbit(module, o, cfg, R, linear_fn, dequant_fn, tp=tp)

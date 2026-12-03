@@ -205,6 +205,10 @@ void row_bwd(int64_t kind, const torch::Tensor &x, const torch::Tensor &dy, int6
         case 4: row_bwd_kernel<512, true, 0><<<blocks, 256, 0, stream>>>(p); break;
         case 5: row_bwd_kernel<512, false, 1><<<blocks, 256, 0, stream>>>(p); break;
         case 8: row_bwd_kernel<512, true, 1><<<blocks, 256, 0, stream>>>(p); break;
+        // ROW_COMPRESSED_KV_NVFP4 (the low-bit recipe's Q/DQ): the NVFP4 quantizer is straight-through and the forward
+        // rotates every pair, the NoPE pairs by (1, +0) (the identity) and the RoPE tail by the row's table entry, so
+        // the backward is kind 5's: the transpose of the tail rotation with the caller's (native) table
+        case 10: row_bwd_kernel<512, false, 1><<<blocks, 256, 0, stream>>>(p); break;
         default: TORCH_CHECK(false, "row kind has no backward");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
