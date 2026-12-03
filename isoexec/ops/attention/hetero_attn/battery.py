@@ -512,7 +512,7 @@ def in_kernel(side: Side, *, geometries=VARLEN_GEOMETRIES, progress=None) -> dic
                 ql, kl = [q_lens[0], 3] + q_lens[1:], [k_lens[0], 0] + k_lens[1:]
                 tb = torch.cat([table[:1], torch.full_like(table[:1], -1), table[1:]])
                 w_o = torch.cat([want_o[:qs[1]], torch.zeros_like(extra), want_o[qs[1]:]])
-                w_l = torch.cat([want_l[:qs[1]], torch.full((3, Hq), float("-inf"), device=dev), want_l[qs[1]:]])
+                w_l = torch.cat([want_l[:qs[1]], torch.full((3, Hq), float("-inf"), dtype=torch.float32, device=dev), want_l[qs[1]:]])
                 for impl in varlen_impls(max(ql), Hq, Hkv)[1:]:
                     o, lse = varlen_paged(side, q2, kc, vc, tb, ql, kl, scale, impl=impl, **kw)
                     calls += 1
