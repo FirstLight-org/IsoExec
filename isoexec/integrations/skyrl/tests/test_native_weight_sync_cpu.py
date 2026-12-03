@@ -171,7 +171,7 @@ def test_tied_values_must_agree_across_chunks(pair):
 
 
 @pytest.fixture
-def verify_weight_updates(vllm_config):
+def verify_weight_updates(framework, vllm_config):   # framework first: its cuda:0 stand-in must not override vllm_config's cuda:3
     vllm_config.additional_config = {"isoexec": {"verify_weight_updates": True}}
 
 
