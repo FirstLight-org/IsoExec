@@ -149,6 +149,29 @@ bool varlen_pack(int64_t hq, int64_t hkv, int64_t max_seqlen_q, int64_t D = 128)
   return kVlBlockM % (hq / hkv) <= kVlBlockM / 16;
 }
 
+// The PackGQA choice of ONE call (ownership only: same bits either way; set_pack overrides). The geometry rule
+// above, refined for a ratio with padding rows (128 % G != 0: 3, 5, 6, 7, ...). There a packed tile holds
+// floor(128 / G) tokens, so when the sequences bring a multiple of 128 query tokens each (the chunk of a chunked
+// prefill) the UNPACKED grid is the smaller one: at Hq / Hkv = 6 and 512 tokens, 4 * Hq = 24 tiles a (sequence, kv
+// head) against ceil(512 / 21) = 25 packed. Equal work tiles run in whole waves of num_sm (the persistent
+// scheduler), so a tile more than a wave holds costs a whole wave. From host statics only (T query rows over nseq
+// sequences, taken as equal: lengths are device data): unpacked when that saves a whole wave of a call of at most
+// kPackWaveMax waves. Measured on H100 against gqa_sm90 (retime r1, 11 interleaved rounds): 24 x 4 heads of 256,
+// 4 x 512 tokens over 10240 keys, 400 packed tiles = 4 waves 0.95 ms, 384 unpacked = 3 waves 0.74 ms (gqa_sm90
+// 0.82); 12 x 2, 8 x 512 over 2048: 0.178 / 0.156 ms (0.171). Longer calls measured within +-5 % either way and
+// keep the geometry rule; ragged calls (continuation) have far fewer packed tiles and stay packed by this count.
+constexpr int64_t kPackWaveMax = 8;
+bool varlen_pack_call(int64_t hq, int64_t hkv, int64_t tq, int64_t nseq, int64_t max_seqlen_q, int64_t D, int64_t num_sm) {
+  if (!varlen_pack(hq, hkv, max_seqlen_q, D)) return false;
+  const int64_t g = hq / hkv;
+  if (g_varlen_pack_mode >= 0 || kVlBlockM % g == 0 || nseq <= 0 || num_sm <= 0) return true;
+  const int64_t tok = kVlBlockM / g;
+  const int64_t t = (tq + nseq - 1) / nseq;  // tokens a sequence if they were equal
+  const int64_t packed = nseq * hkv * ((t + tok - 1) / tok), unpacked = nseq * hq * ((t + kVlBlockM - 1) / kVlBlockM);
+  const int64_t wp = (packed + num_sm - 1) / num_sm, wu = (unpacked + num_sm - 1) / num_sm;
+  return !(wu < wp && wp <= kPackWaveMax);
+}
+
 template <bool Seg>
 cudaError_t launch_varlen(int D, int variant, bool causal, bool pack, const HeteroAttnSm90VarlenParams& p, cudaStream_t stream) {
   if (D == 256) {
@@ -277,7 +300,7 @@ void hetero_attn_fwd_varlen(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   p.num_sm = env_int("HETERO_SM90_NUM_SM", props->multiProcessorCount);
   p.device = q.get_device();
   p.tma_full_tiles = g_varlen_tma_full;
-  const bool pack = varlen_pack(Hq, Hkv, max_seqlen_q, D);
+  const bool pack = varlen_pack_call(Hq, Hkv, T, nseq, max_seqlen_q, D, p.num_sm);
   p.pack_g = pack ? int(Hq / Hkv) : 1;
 
   // one zeroed claim counter per launch (inside a CUDA graph capture the fill is a recorded node)

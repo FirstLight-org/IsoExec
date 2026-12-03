@@ -125,11 +125,11 @@
   },
   {
    "file": "attention/sm90/ext.cu",
-   "sha256": "6f08ece4235bb5c25e48061872e887e697ebdd06f98cb51552b9cdc77d3b5871",
+   "sha256": "72f67d776cc83ef52409017d406e79b32d37e0f7f50ff9799f3d7627ca47fa11",
    "upstream_path": "kernels/attention/sm90/ext.cu",
    "upstream_sha256": "5c5aca2ff8813e8da0bd2fed5529ebc343fceab3fb2c87f32a628879e770f09b",
    "status": "modified",
-   "reason": "IsoExec: the v2 sm90 extension exposes the variable-length entry point hetero_attn_fwd_varlen only (token-packed Q/O, paged or packed K/V, lengths and block table read on the device, CUDA-graph capturable) plus set_pack / varlen_pack / varlen_smem_bytes; upstream's dense entries (and the 2-CTA cluster units inst_*_cl2*.cu, deleted from this tree) stay in the vendored tree, which is the comparator."
+   "reason": "IsoExec: the v2 sm90 extension exposes the variable-length entry point hetero_attn_fwd_varlen only (token-packed Q/O, paged or packed K/V, lengths and block table read on the device, CUDA-graph capturable) plus set_pack / varlen_pack / varlen_smem_bytes; upstream's dense entries (and the 2-CTA cluster units inst_*_cl2*.cu, deleted from this tree) stay in the vendored tree, which is the comparator. The PackGQA choice of a call is refined from host statics: a ratio with padding rows runs unpacked when that saves a whole wave of work tiles (ownership only)."
   },
   {
    "file": "attention/sm90/fa3/LICENSE",
