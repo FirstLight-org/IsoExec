@@ -133,3 +133,34 @@ def test_ratio2_latent_norms_the_fp32_pooled_value(T):
     assert err_bf < 2 ** -6, err_bf          # the FP32 pooled value's BF16 rounding may sit one ulp from the model's
     if T >= 64:
         assert not _eq(low, bf)
+
+
+@pytest.mark.parametrize("ratio,T", [(1, 37), (1, 1030), (2, 64), (2, 1030)])
+def test_lowbit_compressor_under_autograd_is_the_forward_bits(ratio, T):
+    """The trainer's grad-mode compressor (``compressor_full(lowbit=True)`` with grad-tracked operands) returns the
+    no-grad latent bit for bit (ratio 1: the FP32 GEMM root and the FP32-input norm; ratio 2: the FP32 pooled norm),
+    and its backward reaches the rows and every compressor weight; at ratio 1 the gradient is the FP64 formula's
+    within BF16 tolerance."""
+    comp = _compressor(T + ratio)
+    g = torch.Generator(device="cuda").manual_seed(11 + T)
+    if ratio > 1:
+        comp.wgate = h.Lin(5120, 512, g)
+    x = torch.randn((T, 5120), generator=g, device="cuda").to(torch.bfloat16)
+    eps = 1e-6
+    with torch.no_grad():
+        want, _ = ops.compressor_full(comp, x, 1, T, ratio, eps, lowbit=True)
+    xg = x.clone().requires_grad_(True)
+    got, _ = ops.compressor_full(comp, xg, 1, T, ratio, eps, lowbit=True)
+    assert got.requires_grad and _eq(got.detach(), want)
+    dy = torch.randn(got.shape, generator=g, device="cuda").to(torch.bfloat16)
+    got.backward(dy)
+    weights = [comp.wkv.weight, comp.norm.weight] + ([comp.wgate.weight] if ratio > 1 else [])
+    for t in [xg] + weights:
+        assert t.grad is not None and bool(torch.isfinite(t.grad).all()) and bool(t.grad.abs().sum() > 0)
+    if ratio == 1:
+        xd, wd, nd = (t.detach().double().requires_grad_(True) for t in (x, comp.wkv.weight, comp.norm.weight))
+        p = xd @ wd.t()
+        (p * torch.rsqrt(p.pow(2).mean(-1, keepdim=True) + eps) * nd).backward(dy.double())
+        for mine, ref in ((xg.grad, xd.grad), (comp.wkv.weight.grad, wd.grad), (comp.norm.weight.grad, nd.grad)):
+            err = ((mine.double() - ref).norm() / ref.norm()).item()
+            assert err < 2 ** -6, err

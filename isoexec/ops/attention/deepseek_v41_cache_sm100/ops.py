@@ -610,12 +610,15 @@ def _bf16_weight(module, name, p, grad):
 # ---------------------------------------------------------------------------------------------
 # compressor
 class _PoolNormFn(torch.autograd.Function):
+    """``pool_norm`` with its owned backward; ``fp32_pool``: the low-bit recipe's norm of the FP32 pooled value (the
+    forward of ``compressor_full``'s no-grad path, bit for bit); the backward is the BF16 recipe's."""
+
     @staticmethod
-    def forward(ctx, proj, w, ratio, eps, B, T):
+    def forward(ctx, proj, w, ratio, eps, B, T, fp32_pool=False):
         C = T // ratio
         out = torch.empty((B * C, 512), dtype=torch.bfloat16, device=proj.device)
         wf = f32_param(w)
-        extension().pool_norm(proj, ratio, wf, float(eps), out, C, T, None, None, None)
+        extension().pool_norm(proj, ratio, wf, float(eps), out, C, T, None, None, None, bool(fp32_pool))
         ctx.save_for_backward(proj, wf)
         ctx.meta = (ratio, eps, B, T, w.requires_grad, w.dtype)
         return out
@@ -630,7 +633,35 @@ class _PoolNormFn(torch.autograd.Function):
         extension().pool_norm_bwd(proj, ratio, wf, float(eps), dy.contiguous().to(torch.bfloat16), C, T,
                                   dproj, dw_rows)
         dw = segment_sum(dw_rows).to(wdtype) if need_dw else None
-        return dproj, dw, None, None, None, None
+        return dproj, dw, None, None, None, None, None
+
+
+class _LatentNormF32Fn(torch.autograd.Function):
+    """``latent_norm_fp32`` (forward bits unchanged) with a straight-through backward: the RMSNorm gradient at the
+    FP32 row ``proj``, the output's one BF16 rounding passed through; ``dw`` by the fixed segment sum."""
+
+    @staticmethod
+    def forward(ctx, proj, w, eps):
+        wf = f32_param(w)
+        out = torch.empty((proj.shape[0], 512), dtype=torch.bfloat16, device=proj.device)
+        if proj.shape[0]:
+            extension().latent_norm_f32(proj, wf, float(eps), out)
+        ctx.save_for_backward(proj, wf)
+        ctx.meta = (eps, w.requires_grad, w.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        proj, wf = ctx.saved_tensors
+        eps, need_dw, wdtype = ctx.meta
+        r = torch.rsqrt(proj.square().mean(-1, keepdim=True) + eps)
+        n = proj * r
+        g = dy.float() * wf
+        dproj = r * (g - n * (g * n).mean(-1, keepdim=True))
+        dw = None
+        if need_dw:
+            dw = (segment_sum(dy.float() * n) if proj.shape[0] else torch.zeros_like(wf)).to(wdtype)
+        return dproj, dw, None
 
 
 def latent_norm_fp32(proj, w, eps):
@@ -655,10 +686,15 @@ def ratio1_latent(comp, x2d, eps, *, lowbit=False, proj=None):
 
 def compressor_full(comp, x2d, B, T, ratio, eps, *, lowbit=False):
     """Pre-RoPE latent ``[B*C, 512]`` bf16 and the FP32 projection (ratio > 1) for decode state. ``lowbit``: the
-    low-bit recipe (forward only): the ratio-1 latent of ``ratio1_latent``, and at ratio > 1 the RMSNorm of the FP32
-    pooled value (native's ``_store_latent``; the BF16 recipe rounds the pooled value to BF16 first)."""
+    low-bit recipe: the ratio-1 latent of ``ratio1_latent``, and at ratio > 1 the RMSNorm of the FP32 pooled value
+    (native's ``_store_latent``; the BF16 recipe rounds the pooled value to BF16 first). Under autograd the low-bit
+    forward is the same bits (the FP32 GEMM root through ``_MmFn``, ``_LatentNormF32Fn``, ``_PoolNormFn(fp32_pool)``)
+    and the backward the BF16 recipe's."""
     grad = torch.is_grad_enabled()
     if ratio == 1 and lowbit:
+        if grad and (x2d.requires_grad or comp.wkv.weight.requires_grad or comp.norm.weight.requires_grad):
+            proj = linear(x2d, _bf16_weight(comp, "wkv", comp.wkv.weight, True), root_fp32=True)
+            return _LatentNormF32Fn.apply(proj, comp.norm.weight, eps), None
         return ratio1_latent(comp, x2d, eps, lowbit=True), None
     if ratio == 1:
         lat = linear(x2d, _bf16_weight(comp, "wkv", comp.wkv.weight, grad))
@@ -673,7 +709,7 @@ def compressor_full(comp, x2d, B, T, ratio, eps, *, lowbit=False):
     if B * (T // ratio) == 0:
         return torch.empty((0, 512), dtype=torch.bfloat16, device=x2d.device), proj
     if grad and (proj.requires_grad or comp.norm.weight.requires_grad):
-        return _PoolNormFn.apply(proj, comp.norm.weight, ratio, eps, B, T), proj
+        return _PoolNormFn.apply(proj, comp.norm.weight, ratio, eps, B, T, lowbit), proj
     out = torch.empty((B * (T // ratio), 512), dtype=torch.bfloat16, device=x2d.device)
     extension().pool_norm(proj, ratio, f32_param(comp.norm.weight), float(eps), out,
                           T // ratio, T, None, None, None, lowbit)
