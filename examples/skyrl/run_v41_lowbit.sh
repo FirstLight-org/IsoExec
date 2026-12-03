@@ -55,6 +55,8 @@ export NVTE_TENSOR_HANDLE_POOL_SIZE_MB=512 VLLM_ALLOW_INSECURE_SERIALIZATION=1 V
 export SKYRL_DSV41_ENGRAM_TABLE_DEVICE=cpu SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL=16000000
 export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=3600 SKYRL_WORKER_NCCL_TIMEOUT_IN_S=5400
 export SKYRL_STEP_METRICS_JSONL="$run/steps.jsonl" SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log"
+# vLLM's per-iteration stats (iteration details, CUDA-graph mode) of the engines, for the runtime-stall rule
+export SKYRL_VLLM_STEPS_DIR="$run/vllm-steps"
 # Frozen parameters (the IsoExec codes, the native indexer) leave the GPU for unlinked files here between phases.
 export SKYRL_FROZEN_OFFLOAD_DIR="${FROZEN_ROOT:-$ADAM_ROOT}/$(basename "$RUN_ROOT")/$mode/frozen"
 adam="$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode/optimizer"
@@ -90,6 +92,7 @@ cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DA
   generator.inference_engine.engine_init_kwargs.max_num_seqs=128
   'generator.inference_engine.engine_init_kwargs.compilation_config.max_cudagraph_capture_size=128'
   generator.inference_engine.engine_init_kwargs.cudagraph_metrics=true
+  generator.inference_engine.engine_init_kwargs.enable_logging_iteration_details=true
   trainer.policy.megatron_config.optimizer_config_kwargs.optimizer_cpu_offload=false
   trainer.policy.megatron_config.optimizer_config_kwargs.optimizer_offload_fraction=0.0
   trainer.policy.megatron_config.ddp_config.grad_reduce_in_fp32=true
