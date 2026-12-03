@@ -46,7 +46,7 @@ You may fix site and environment problems yourself. Fix code as new commits on `
 | `ISOEXEC_EP_GRAD_SUM_REFUSED` | The DDP settings no longer allow the per-step EP sum (`grad_reduce_in_fp32` must be true, `overlap_grad_reduce` false). Do not override the launcher's trainer settings. |
 | EP preflight `FABRIC` (exit 1) | NCCL is not using the inter-node fabric. Fix the NCCL/InfiniBand settings and repeat runbook steps 6–7. |
 | EP preflight `REVIEW` | Continue and keep `ep-preflight.json`. Its native baseline uses equal all-to-all splits, so it overstates IsoExec's relative cost. |
-| A kernel compiled during a run (`prebuilt-after.tsv`, or a refusal that names the kernel) | The prebuilt store is incomplete. Repeat runbook step 8. |
+| A kernel compiled during a run (`prebuilt-after.tsv`, or a refusal that names the kernel) | A DeepGEMM kernel or a torch extension means the prebuilt store is incomplete. Repeat runbook step 8. Triton kernels of vLLM's own (its model runner, attention metadata and sampler kernels) are expected under `triton/` after the first IsoExec arm on a fresh store, because the engines compile them in their warm-up and the sweep runs no vLLM engine. |
 | CUDA out of memory at engine wake-up | Another process used the GPU memory. Make sure the hosts are exclusive and rerun the arm. |
 
 ## Report back
