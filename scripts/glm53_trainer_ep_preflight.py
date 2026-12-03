@@ -11,7 +11,7 @@ Per MoE layer and microbatch of ``--tokens`` tokens per DP rank (each TP rank ho
 
 * IsoExec: the counts exchange and the four BF16 payload all-to-alls of its EP exchange (``ep_fixed_order.DistComm``,
   uneven splits): forward dispatch and return, and the two backward directions;
-* native-equivalent: four plain NCCL all-to-alls of the same bytes with equal splits.
+* native-equivalent: four plain NCCL all-to-alls with equal splits, every rank moving the busiest rank's rows.
 
 Per optimizer step:
 
@@ -85,10 +85,17 @@ def timed(fn, warmup, iters):
     return float(worst)
 
 
-def worst_int(value: int) -> int:
-    t = torch.tensor([value], device="cuda", dtype=torch.int64)
+def worst_int(value: int, device="cuda") -> int:
+    t = torch.tensor([value], device=device, dtype=torch.int64)
     dist.all_reduce(t, op=dist.ReduceOp.MAX)
     return int(t)
+
+
+def equal_split_rows(rows_out: int, rows_in: int, world: int, device="cuda") -> int:
+    """Rows per peer of the native-equivalent all-to-all. Equal splits must be one size on every rank (a rank's
+    receive split is its peer's send split; NCCL waits forever on a mismatch), so the busiest rank's larger
+    direction sets them for all: every rank moves what the slowest rank of the uneven exchange moves."""
+    return -(-worst_int(max(rows_out, rows_in), device) // world)
 
 
 def exchange(a, rank, world, tp, tokens):
@@ -119,8 +126,8 @@ def exchange(a, rank, world, tp, tokens):
         comm.a2a(x_home, send, recv)            # the slots' gradients to the owners
         comm.a2a(x_owner, recv, send)           # the rows' gradients home
 
-    # native-equivalent: the same bytes with equal splits
-    per = -(-max(rows_out, rows_in) // world)
+    # native-equivalent: the busiest rank's bytes with equal splits
+    per = equal_split_rows(rows_out, rows_in, world)
     y = torch.randn(per * world, h, device="cuda", dtype=torch.bfloat16)
     y_out = torch.empty_like(y)
 
