@@ -150,6 +150,10 @@ Upstream files changed locally (each listed with its edit in the manifest):
     `forced_num_split_k` / `forced_num_mma_ctas` restrict the ownership for tests, and
     `get_mega_gate_isoexec_config` reports the plan. Upstream's `bf16_mega_gate` program is
     not part of this copy.
+  - `select_mode` 17 (sqrt-softplus with bit 16 set) is DeepSeek-V4.1's native weight rule
+    `w = s * div_full(scale, sum > 0 ? sum : 1)` (`div.full.f32`, Triton's fp32 `/` in native vLLM's
+    `dsv4_topk`; `SelectArgs.renorm`, `router_sm100`
+    `RENORM["native"]`); modes 0 and 1 keep the `s / fl(sum + 1e-20) * scale` rule.
 - `mega/__init__.py` `SymmBuffer` rendezvouses its symmetric buffer through IsoExec's
   `isoexec/ops/moe/symm_rendezvous.py` `rendezvous` instead of torch's
   `_symmetric_memory.rendezvous`. torch numbers rendezvous handle exchanges per process,

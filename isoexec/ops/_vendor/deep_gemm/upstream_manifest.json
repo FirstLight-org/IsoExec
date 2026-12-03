@@ -81,11 +81,12 @@
    "source": "deep_gemm",
    "upstream_path": "csrc/apis/mega_gate.hpp",
    "upstream_sha256": "1e0cfc3361a1551476d10dbd9a9f11b7121851d956ce6ad7cb3ad0a529fae186",
-   "sha256": "5aa703b6c36c33edba6d60a6e07200cd43f309825a0d616c72a6ac05eb5939ea",
+   "sha256": "64e4cd23175f6896074d7abfa4de99d9fd12c015892611db992e5a2d6782256e",
    "modified": true,
    "modifications": [
     "IsoExec router program (bf16_mega_gate_isoexec): the binding takes the router's selection arguments (mode 0 sigmoid grouped / 1 sqrt-softplus, top_k in {1,2,4,6,8,16}, shared-as-routed slots, groups, routed scale, optional FP32 bias and bool mask) and caller-allocated int32 ids / FP32 weights [T, K+S] in isoexec.ops.moe.router_sm100's table format, and checks the router's geometry (check_geometry; upstream's H % 256 == 0 is also the router logits program's 4 whole-K-block segments); upstream's bf16_mega_gate scoring and its image-bias, fixed-routing, random-routing and physical-map options are not part of this copy. Optional forced_num_split_k / forced_num_mma_ctas restrict the launch plan's ownership for tests (never the bits).",
-    "Add get_mega_gate_isoexec_config (the launch plan the heuristic picks for a shape: ownership only) for tests and benchmarks."
+    "Add get_mega_gate_isoexec_config (the launch plan the heuristic picks for a shape: ownership only) for tests and benchmarks.",
+    "V4.1 native weight rule: select_mode 17 (sqrt-softplus with bit 16 set) selects DeepSeek-V4.1's native renormalization w = s * div_full(scale, sum > 0 ? sum : 1) (div.full.f32) (router_sm100 ops.RENORM['native']); modes 0 and 1 keep the 1e-20 rule."
    ]
   },
   {
@@ -429,10 +430,11 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/epilogue/sm100_mega_gate.cuh",
    "upstream_sha256": "e6122684592ce0abd15dbd6f85eb4cb12d81ca07a3e249832aa9c367e009e222",
-   "sha256": "d2b43b179ef1e2abf1e8e814fac053f4b3414988fdf4fcc03dbee1910845363e",
+   "sha256": "41de34f6e026c1b3d156c1f7fcdde8b89e9f8f7d5059d63b89beb11a096fd09c",
    "modified": true,
    "modifications": [
-    "IsoExec gate: replace upstream's sqrt_softplus, sort4/select_warp_topk, select_warp_expert_value, store_token_outputs, store_topk_token and store_random_topk_token by verbatim copies of isoexec/ops/moe/router_sm100/csrc/select.cuh (namespace rt100) and router.cu's segment_tree (byte-compared by router_sm100/tests/test_route_mega_cpu.py), plus sm100_store_tmem_partials_to_global (upstream's TMEM-to-scratch drain over SL segment accumulators folded by the segment tree) and select_token (the router's select_tree body over the split partials)."
+    "IsoExec gate: replace upstream's sqrt_softplus, sort4/select_warp_topk, select_warp_expert_value, store_token_outputs, store_topk_token and store_random_topk_token by verbatim copies of isoexec/ops/moe/router_sm100/csrc/select.cuh (namespace rt100) and router.cu's segment_tree (byte-compared by router_sm100/tests/test_route_mega_cpu.py), plus sm100_store_tmem_partials_to_global (upstream's TMEM-to-scratch drain over SL segment accumulators folded by the segment tree) and select_token (the router's select_tree body over the split partials).",
+    "V4.1 native weight rule: the verbatim select.cuh copy carries SelectArgs.renorm (0: s / fl(sum + 1e-20) * scale; 1: s * div_full(scale, sum > 0 ? sum : 1), div_full = inline div.full.f32, the divide Triton emits for native vLLM's dsv4_topk)."
    ]
   },
   {
@@ -486,11 +488,12 @@
    "source": "deep_gemm",
    "upstream_path": "deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_gate.cuh",
    "upstream_sha256": "0fbf34534703aef9c1567be4b9b057ebf30c4ebc305ab36c4c60b2d23d7a0400",
-   "sha256": "98440d638ad54c88660daa676ef34bd74a6400aafcef555ce3430c74f3e55ba3",
+   "sha256": "db93f809ded23cfd0c782b87c6381acd4000c5ce750390454e9fd8452d2bf770",
    "modified": true,
    "modifications": [
     "IsoExec logits program: the K loop of a slice runs its kNumSegmentsPerCta segments in order, each ONE ascending tcgen05 chain from zero (accumulate flag off on the segment's first UMMA) into its own TMEM accumulator ((stage * SL + segment) * kAccumCols, kAccumCols = 256 / SL); never split, never re-associated. A device assert bounds the token block by the TMEM budget.",
-    "IsoExec gate: the epilogue stores the slice's FP32 partial logits (its segments folded by the segment tree, no scoring) and, after upstream's score barrier, each gate warp evaluates one token with router_sm100's select_tree program (segment tree over the split partials, then rt100::select_warp). Upstream's sqrt-softplus-on-store, bias/image-bias/logical-count shared-memory cache, top-k network, fixed/random routing, physical map and finite-score trap are removed (route() emits a table for non-finite logits)."
+    "IsoExec gate: the epilogue stores the slice's FP32 partial logits (its segments folded by the segment tree, no scoring) and, after upstream's score barrier, each gate warp evaluates one token with router_sm100's select_tree program (segment tree over the split partials, then rt100::select_warp). Upstream's sqrt-softplus-on-store, bias/image-bias/logical-count shared-memory cache, top-k network, fixed/random routing, physical map and finite-score trap are removed (route() emits a table for non-finite logits).",
+    "V4.1 native weight rule: kSelectMode's bit 16 is SelectArgs.renorm; select_token is keyed by kSelectMode & 15."
    ]
   },
   {

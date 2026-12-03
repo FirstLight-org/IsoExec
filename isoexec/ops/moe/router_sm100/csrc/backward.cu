@@ -91,8 +91,9 @@ __global__ __launch_bounds__(256) void bwd_select_kernel(const float *__restrict
     lq[q] = logits[t * stride + id];
     dq[q] = dp[t * K + q];
   }
-  // D: the forward's renormaliser, bit for bit (half-fold in RANK order, + 1e-20)
-  const float D = __fadd_rn(halffold<K, K>(sw[0]), 1e-20f);
+  // D: the forward's renormaliser, bit for bit (half-fold in RANK order, + 1e-20; renorm 1: the sum, 1 if not > 0)
+  const float sum = halffold<K, K>(sw[0]);
+  const float D = a.renorm ? (sum > 0.f ? sum : 1.f) : __fadd_rn(sum, 1e-20f);
   // A = sum_q RN(dp_q * s_q), an ascending chain in slot order from +0.0
   float A = 0.f;
 #pragma unroll
@@ -332,6 +333,8 @@ void bwd_select_cuda(const at::Tensor &logits, const c10::optional<at::Tensor> &
                      const c10::optional<at::Tensor> &mask, int64_t mode, int64_t K, int64_t S,
                      int64_t n_group, int64_t topk_group, double scale, const at::Tensor &dp,
                      at::Tensor dl, at::Tensor oidx) {
+  const int renorm = int(mode >> 4) & 1;   // mode bit 4: the V4.1 native weight rule
+  mode &= 15;
   TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kFloat && logits.stride(1) == 1 &&
                   dp.is_contiguous() && dl.is_contiguous(),
               "router_sm100 bwd: fp32 logits, contiguous dp and dl");
@@ -339,7 +342,7 @@ void bwd_select_cuda(const at::Tensor &logits, const c10::optional<at::Tensor> &
   const int T = int(logits.size(0)), E = int(logits.size(1));
   SelectArgs a{bias ? bias->data_ptr<float>() : nullptr,
                mask ? reinterpret_cast<const uint8_t *>(mask->data_ptr<bool>()) : nullptr,
-               E, int(n_group), int(topk_group), int(S), float(scale), nullptr, nullptr};
+               E, int(n_group), int(topk_group), int(S), float(scale), nullptr, nullptr, renorm};
   if (!T)
     return;
   const int blocks = (T + 7) / 8;

@@ -84,3 +84,11 @@ DENSE_INPUTS = {
     "ffn.shared_experts.w2": "q_fi",       # on the double-rounded BF16 SwiGLU
     "engram.wkv": "table",                 # the Engram table row is already MXFP8 (release bytes)
 }
+
+#: The two other L0 rounding points of the native program (``docs/v41-native-precision.md`` N1, N9).
+#: Row 2: the mHC mix GEMM reads ``fn`` as TF32, rounded to nearest-even from FP32 by the MMA's B-operand read; IsoExec
+#: rounds ``fn`` once the same way (``residual/mhc_sm100`` ``tf32_fn``) and feeds it as two exact BF16 pieces.
+MHC_FN = "tf32_rn_even_as_2_bf16_pieces"
+#: Row 26: router weights ``w_k = s_k * div_full(1.5, sum > 0 ? sum : 1)`` (``dsv4_topk``; Triton's fp32 ``/`` is
+#: ``div.full.f32``), ``moe/router_sm100`` ``renorm="native"``. The six-term sum's order is schedule (half-fold).
+ROUTER_RENORM = "native"

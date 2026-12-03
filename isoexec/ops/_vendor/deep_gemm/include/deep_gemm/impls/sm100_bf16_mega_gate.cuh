@@ -24,7 +24,8 @@ namespace mega_gate_layout = layout::mega_gate;
 
 // IsoExec router program (`router_sm100.route()` bit for bit): the logits are the 4-segment tree of ascending tcgen05
 // chains (`layout::mega_gate::kNumSegments`), each segment in its own TMEM accumulator, and the gate is the router's
-// selection (`kSelectMode`: 0 = sigmoid grouped, 1 = sqrt-softplus; `kNumExpertsPerLane` = the router's EPL), writing
+// selection (`kSelectMode`: 0 = sigmoid grouped, 1 = sqrt-softplus, + 16 = the V4.1 native weight rule (select.cuh
+// `renorm`); `kNumExpertsPerLane` = the router's EPL), writing
 // int32 ids and FP32 weights `[T, K + S]` in ascending expert id with the shared slots last.
 template <uint32_t SHAPE_K, uint32_t kNumRoutedExperts,
           uint32_t kNumGateThreads,
@@ -262,7 +263,8 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
         const rt100::SelectArgs select_args{bias, mask,
                                             static_cast<int>(num_routed_experts), static_cast<int>(num_groups),
                                             static_cast<int>(num_topk_groups), static_cast<int>(num_shared_experts),
-                                            routed_scaling_factor, out_idx, out_w};
+                                            routed_scaling_factor, out_idx, out_w,
+                                            static_cast<int>(kSelectMode >> 4)};
         for (auto token_block_idx = worker_group_idx, iter_idx = 0u; token_block_idx < num_token_blocks;
              token_block_idx += num_worker_groups, ++ iter_idx) {
             const auto token_base_idx = token_block_idx * block_tokens;
@@ -309,7 +311,7 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
             for (uint32_t global_token_idx = token_base_idx + gate_warp_idx * kNumLogicalCtas + logical_cta_rank;
                  global_token_idx < token_end_idx;
                  global_token_idx += kNumGateWarps * kNumLogicalCtas) {
-                epilogue::mega_gate::select_token<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk),
+                epilogue::mega_gate::select_token<static_cast<int>(kSelectMode & 15u), static_cast<int>(kNumTopk),
                                                   static_cast<int>(kNumExpertsPerLane), kNumSplitK, kNumRoutedExperts>(
                     workspace.get_score_ptr(global_token_idx), static_cast<int64_t>(global_token_idx), select_args);
             }
