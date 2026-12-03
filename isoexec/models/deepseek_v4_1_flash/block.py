@@ -295,6 +295,8 @@ class V41Layer(_StageMember, Component):
         self.linear = self.moe_forward = None
         self.engine_state = None
         self.expert_path = None           # the expert execution the last forward took (set by the MoE seam)
+        self.padded_rows = None           # trainer: the rows its kernels are warmed to (warm_trainer_kernels); a
+        #                                   packed forward's padded view above it attends in runs (training.SequenceRows)
         self._graph_reads = None          # (name, address, shape, dtype) of the parameters graphs read in place
         self._graph_slots = ()            # (name, owner's parameter dict, leaf, parameter, address) of the same
         self._packed = None               # engine: (gate_up, down, anchors) of ``packed_experts`` (see there)
@@ -1050,23 +1052,28 @@ class V41Layer(_StageMember, Component):
             carry = _Carry(self._engram(xs, hashes), shifted)
         x, (pre_a, post, comb, ev), h = boundary(cfg, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                                                  self.attn_norm.weight, carry, sublayer="attn", fn_pieces=self.fn_pieces)
-        # A packed trainer forward attends per sequence: the right-padded view of its rows (``training``).
-        layout = None
+        # A packed trainer forward attends per sequence: the right-padded view of its rows (``training``), in
+        # contiguous runs of its sequences when the view exceeds the rows the trainer's kernels are warmed to.
+        layout = runs = None
         if self.placement.side == "trainer":
             from .training import sequence_rows
             layout = sequence_rows(seq, h)
-        h_att = h if layout is None else layout.pad(h)
+            runs = None if layout is None else layout.runs(self.padded_rows)
         given = dict(kv=kv, index_codes=index_codes, index_sf=index_sf, topk=topk, candidates=candidates)
-        if layout is not None:
-            given = layout.unpack_state(given, self.ratio)
-        state = {} if step is not None or core else self._state_in(given, h_att.shape[0])
-        if core:
-            ev = _join_before_break(ev)
-            a = self._attention_break(h_att, seq)
+        if runs is not None:
+            a, produced = layout.attend_in_runs(runs, h, given, self.ratio, self.produces(), self._attend_padded)
         else:
-            a = self._attention(h_att, state, step)
-        if layout is not None:
-            a = layout.unpad(a)
+            h_att = h if layout is None else layout.pad(h)
+            if layout is not None:
+                given = layout.unpack_state(given, self.ratio)
+            state = {} if step is not None or core else self._state_in(given, h_att.shape[0])
+            if core:
+                ev = _join_before_break(ev)
+                a = self._attention_break(h_att, seq)
+            else:
+                a = self._attention(h_att, state, step)
+            if layout is not None:
+                a = layout.unpad(a)
         x, (pre_f, post, comb, ev), h = boundary(cfg, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
                                                  self.ffn_norm.weight, _Carry(x, pre_a, ev, (a, post, comb)),
                                                  sublayer="ffn", fn_pieces=self.fn_pieces)
@@ -1084,10 +1091,18 @@ class V41Layer(_StageMember, Component):
                 record_program(step)
             # the produced state lives in the pages and the step: unwritten tensors of the captured shapes
             return (x, pre_f, y, post, comb, *self._placeholders(x, step))
-        produced = self._state_out(state, h_att)
-        if layout is not None:     # the captured packed geometry between rows
-            produced = layout.pack_state(self.produces(), produced, self.ratio)
+        if runs is None:
+            produced = self._state_out(state, h_att)
+            if layout is not None:     # the captured packed geometry between rows
+                produced = layout.pack_state(self.produces(), produced, self.ratio)
         return (x, pre_f, y, post, comb, *produced)
+
+    def _attend_padded(self, h_att, given):
+        """A trainer run's attention on its padded view ``[B, L, hidden]`` (``training.SequenceRows.attend_in_runs``):
+        the output and the produced state in that view."""
+        state = self._state_in(given, h_att.shape[0])
+        a = self._attention(h_att, state, None)
+        return a, self._state_out(state, h_att)
 
     def _placeholders(self, x, step) -> tuple:
         """The produced-state outputs of an engine forward: never written, never read (consumers read the pages),

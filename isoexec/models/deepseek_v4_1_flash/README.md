@@ -218,6 +218,22 @@ Engram residual, FP32 head root).
   each sequence; the attention runs on the right-padded `[sequences, longest]` view of the rows
   (`training.SequenceRows`, a gather each way) and the cross-row state stays in that view. The
   logits of a sequence are bit for bit the validated trainer's padded batch.
+- Padded rows: the attention's projections run at M = sequences x longest of the padded view, and the
+  trainer warms its JIT kernels for launches of up to the capture bound (`max_tokens` of the factory:
+  `isoexec.trainer_capture_max_tokens`, else SkyRL's derived bound, count x longest without a token
+  budget and max(budget x alignment, longest) with `trainer.max_tokens_per_microbatch`). A token budget
+  caps the packed sum, not the padded view. One long sequence beside many short ones pads to about
+  budget^2 / (4 x shortest) rows, above the bound. Each row therefore bounds its view by the same number
+  (`V41Layer.padded_rows`, set by the warm). A microbatch whose view exceeds it attends in contiguous
+  runs of its sequences, greedy in packed order with each run's count x longest within the bound, and
+  the cross-row state is cut from and joined back into the packed geometry (`SequenceRows.runs`,
+  `attend_in_runs`). The bits are the whole view's, because a row's attention reads only its own
+  sequence and the projections' row bits do not depend on M. SkyRL forms the same microbatches as
+  native, so nothing changes there and no compile follows the `train` seal for any microbatch it can
+  form. The four-node template sets `max_tokens_per_microbatch=1536` at TP4 (bound 6,144 rows), which
+  is why the runs exist. Projections over the packed rows with padding only inside the attention core
+  would remove the padded FLOPs too; that waits until the step profile shows they matter, since native
+  SkyRL pads every layer of V4.1 to the minibatch-wide longest sequence.
 - Trainable: every BF16/FP32 parameter except the indexer and the router's selection biases
   (`training.trainable`); the Engram FP8 tables are frozen checkpoint buffers held in host memory
   and read through a device mapping, as on the engine (`bind_trainer_state`, after loading; each

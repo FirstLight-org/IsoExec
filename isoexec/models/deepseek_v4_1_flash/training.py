@@ -7,7 +7,10 @@ packed rows; the attention of a row reads its own sequence only, so it runs on t
 trainer. The produced cross-row state (compressed KV, index keys, top-k, candidates) stays in that
 layout between rows of one forward. Padding positions follow every real token of their row, so no real
 token reads them (causal attention, complete compressed blocks only); their rows are zeros and their
-gradients are dropped.
+gradients are dropped. The view's ``sequences x longest`` rows are the M of the attention's projections, so the
+trainer's warm bound (the capture bound, ``V41Layer.padded_rows``) caps it: a microbatch whose view exceeds the
+bound attends in contiguous runs of its sequences (``SequenceRows.runs``), each within the bound, with the bits of
+the whole view (a row's attention reads only its own sequence, and the kernels' row bits do not depend on M).
 
 Trainable tensors of the ``sm100_bf16_actor`` recipe: every BF16/FP32 parameter except the indexer (the
 frozen selector) and the router's selection biases; the Engram FP8 tables are checkpoint buffers. The low-bit recipe
@@ -25,7 +28,7 @@ frozen run is not mistaken for the recipe. Every trainer rank must use the same 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -147,6 +150,14 @@ def refresh_codes(component: torch.nn.Module) -> int:
     return 0 if ops is None else len(ops.refresh())
 
 
+def _width(t: torch.Tensor) -> int:
+    """Elements per dim-0 row (also of an empty tensor, whose ``reshape(0, -1)`` is ambiguous)."""
+    width = 1
+    for d in t.shape[1:]:
+        width *= int(d)
+    return width
+
+
 class _Gather(torch.autograd.Function):
     """``out = [src; 0][index]`` along dim 0 with ``inverse`` the out position of each src row (or the zero
     row): every src row appears at most once in ``index``, so both directions are pure gathers."""
@@ -154,14 +165,14 @@ class _Gather(torch.autograd.Function):
     @staticmethod
     def forward(ctx, src, index, inverse):
         ctx.save_for_backward(inverse)
-        flat = src.reshape(src.shape[0], -1)
+        flat = src.reshape(src.shape[0], _width(src))
         out = torch.cat((flat, flat.new_zeros((1, flat.shape[1]))), 0).index_select(0, index)
         return out.view(index.numel(), *src.shape[1:])
 
     @staticmethod
     def backward(ctx, grad):
         inverse, = ctx.saved_tensors
-        flat = grad.reshape(grad.shape[0], -1)
+        flat = grad.reshape(grad.shape[0], _width(grad))
         back = torch.cat((flat, flat.new_zeros((1, flat.shape[1]))), 0).index_select(0, inverse)
         return back.view(inverse.numel(), *grad.shape[1:]), None, None
 
@@ -169,7 +180,7 @@ class _Gather(torch.autograd.Function):
 def _gather(src, index, inverse):
     if src.is_floating_point():
         return _Gather.apply(src, index, inverse)
-    flat = src.reshape(src.shape[0], -1)
+    flat = src.reshape(src.shape[0], _width(src))
     out = torch.cat((flat, flat.new_zeros((1, flat.shape[1]))), 0).index_select(0, index)
     return out.view(index.numel(), *src.shape[1:])
 
@@ -182,7 +193,11 @@ class SequenceRows:
     Cross-row state crosses the component boundary in the packed geometry the graph captured (``N`` token
     rows; ``N // ratio`` compressed entries and their 128-padded index keys): each sequence's own entries,
     in order, then zeros. Inside a row it is the padded view again; a padding row of ``topk`` /
-    ``candidates`` repeats its sequence's last token row (it reads only that sequence's entries)."""
+    ``candidates`` repeats its sequence's last token row (it reads only that sequence's entries).
+
+    A run (``runs``) is the view of a contiguous span of the forward's sequences; its cross-row state is
+    exactly its sequences' entries (``whole`` False: no zero tail), which ``split_state`` / ``join_state``
+    cut from and lay into the forward's packed geometry."""
 
     sequences: int
     longest: int
@@ -192,9 +207,11 @@ class SequenceRows:
     source: torch.Tensor
     last: torch.Tensor
     entries: dict
+    whole: bool = True
+    split: dict = field(default_factory=dict)
 
     @classmethod
-    def from_boundaries(cls, boundaries, device) -> "SequenceRows":
+    def from_boundaries(cls, boundaries, device, *, whole: bool = True) -> "SequenceRows":
         bounds = [int(b) for b in boundaries]
         lengths = tuple(b - a for a, b in zip(bounds[:-1], bounds[1:]))
         if len(bounds) < 2 or bounds[0] != 0 or any(n <= 0 for n in lengths):
@@ -209,7 +226,7 @@ class SequenceRows:
                     source[b * L + t] = start + t
         as_index = dict(dtype=torch.int64, device=device)
         return cls(B, L, N, lengths, torch.tensor(rows, **as_index), torch.tensor(source, **as_index),
-                   torch.tensor(last, **as_index), {})
+                   torch.tensor(last, **as_index), {}, whole)
 
     def pad(self, x: torch.Tensor) -> torch.Tensor:
         """``[1, N, ...]`` packed rows -> ``[B, L, ...]``, zeros at padding; the gradient is a gather."""
@@ -233,7 +250,8 @@ class SequenceRows:
         if hit is not None:
             return hit
         per = self._entry_rows(self.longest // ratio, index_keys)
-        packed = self._entry_rows(self.tokens // ratio, index_keys)
+        packed = (self._entry_rows(self.tokens // ratio, index_keys) if self.whole
+                  else sum(min(n // ratio, per) for n in self.lengths))
         slots, sources, offset = [], [], 0
         for b, n in enumerate(self.lengths):
             for c in range(min(n // ratio, per)):
@@ -292,6 +310,86 @@ class SequenceRows:
             got = _gather(rows, index, inverse)
             out[key] = got.view(self.sequences, per, *value.shape[2:]) if index_keys else got
         return out
+
+    # ------------------------------------------------------------------ runs within the warm bound
+    def runs(self, bound: int | None) -> "tuple[SequenceRows, ...] | None":
+        """The view as contiguous runs of the sequences, each run's ``count x longest`` rows within ``bound``,
+        or None when the whole view fits (or there is no bound). Greedy in packed order: the fewest contiguous
+        runs, since a span that fits stays within the bound when it shrinks. A single sequence always fits: the
+        bound is the trainer's capture bound, which caps the packed rows."""
+        if not bound or self.sequences * self.longest <= bound:
+            return None
+        hit = self.split.get(bound)
+        if hit is not None:
+            return hit
+        if self.longest > bound:
+            raise ValueError(f"a {self.longest}-token sequence exceeds the trainer's {bound} padded rows")
+        spans, top = [[]], 0
+        for n in self.lengths:
+            if spans[-1] and (len(spans[-1]) + 1) * max(top, n) > bound:
+                spans.append([])
+                top = 0
+            spans[-1].append(n)
+            top = max(top, n)
+        runs = []
+        for span in spans:
+            bounds = [0]
+            for n in span:
+                bounds.append(bounds[-1] + n)
+            runs.append(SequenceRows.from_boundaries(bounds, self.rows.device, whole=False))
+        hit = self.split[bound] = tuple(runs)
+        return hit
+
+    @staticmethod
+    def _state_dim(key: str) -> int:
+        """The row dim of a state tensor in the packed geometry: ``kv [entries, ...]``, ``topk [tokens, ...]``,
+        index keys ``[1, entries, ...]`` and ``candidates [1, tokens, ...]``."""
+        return 0 if key in ("kv", "topk") else 1
+
+    def split_state(self, given: dict, runs, ratio: int) -> list[dict]:
+        """The forward's packed state inputs -> each run's: its tokens' ``topk`` / ``candidates`` rows and its
+        sequences' compressed entries (the zero tail is dropped)."""
+        out = [dict(given) for _ in runs]
+        for key, value in given.items():
+            if value is None:
+                continue
+            dim = self._state_dim(key)
+            if key in ("topk", "candidates"):
+                sizes = [run.tokens for run in runs]
+            else:
+                sizes = [run._entries(ratio, key != "kv")[1] for run in runs]
+                sizes.append(value.shape[dim] - sum(sizes))
+            for piece, dest in zip(value.split(sizes, dim), out):
+                dest[key] = piece
+        return out
+
+    def join_state(self, keys, made, ratio: int) -> tuple:
+        """Each run's produced state (``pack_state`` of the run) -> the forward's packed geometry: the runs'
+        rows in order, then the zero tail of the compressed entries."""
+        out = []
+        for i, key in enumerate(keys):
+            parts = [m[i] for m in made]
+            dim = self._state_dim(key)
+            if key not in ("topk", "candidates"):
+                tail = self._entry_rows(self.tokens // ratio, key != "kv") - sum(p.shape[dim] for p in parts)
+                shape = list(parts[0].shape)
+                shape[dim] = tail
+                parts.append(parts[0].new_zeros(shape))
+            out.append(torch.cat(parts, dim))
+        return tuple(out)
+
+    def attend_in_runs(self, runs, h, given: dict, ratio: int, produces, attend) -> tuple:
+        """``attend(h_padded, given_padded) -> (a_padded, produced_padded)`` on each run's view in turn: the
+        packed attention output ``[1, N, ...]`` and the produced state in the forward's packed geometry, the bits
+        of one ``attend`` on the whole view."""
+        outs, made = [], []
+        for run, piece, mine in zip(runs, h.split([run.tokens for run in runs], 1),
+                                    self.split_state(given, runs, ratio)):
+            h_att = run.pad(piece)
+            a, produced = attend(h_att, run.unpack_state(mine, ratio))
+            outs.append(run.unpad(a))
+            made.append(run.pack_state(produces, produced, ratio))
+        return torch.cat(outs, 1), self.join_state(produces, made, ratio)
 
 
 def sequence_rows(seq, x: torch.Tensor) -> SequenceRows | None:

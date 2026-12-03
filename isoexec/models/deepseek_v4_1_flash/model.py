@@ -195,10 +195,14 @@ class DeepseekV41ForCausalLM(nn.Module):
     def warm_trainer_kernels(module: nn.Module, max_tokens: int) -> None:
         """At trainer placement (the Megatron factory, before the load and the first step): launch the trainer side's
         derived JIT kernels once at this placement, ``max_tokens`` rows per launch (``prebuilt_sweep.warm_trainer``).
-        The ``train`` seal point follows the load (``bind_trainer_state``)."""
+        The ``train`` seal point follows the load (``bind_trainer_state``). ``max_tokens`` also bounds each row's
+        padded attention view (``V41Layer.padded_rows``): a microbatch whose ``sequences x longest`` exceeds it
+        attends in contiguous runs of its sequences, the same bits (``training.SequenceRows.runs``)."""
         from . import prebuilt_sweep
         from .block import V41Layer
         rows = [m for m in module.modules() if isinstance(m, V41Layer) and m.placement is not None]
+        for m in rows:
+            m.padded_rows = int(max_tokens)
         if rows:
             first = rows[0]
             prebuilt_sweep.warm_trainer(first.cfg, first.recipe, tp=first.placement.tp.size,
