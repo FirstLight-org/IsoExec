@@ -312,7 +312,9 @@ def warm_replicated(ws: ReplicatedWorkspace, p: Packed, limit, *, routed_act="na
             if (ws.replicated_block_m(m), act) not in ws.compiled:
                 x = torch.zeros((m, ws.hidden), dtype=torch.bfloat16, device=ws.device)
                 ids = torch.full((m, ws.top_k), -1, dtype=torch.int32, device=ws.device)
-                _call_replicated(ws, x, ids, torch.zeros((m, ws.top_k), device=ws.device), p, limit, act)
+                # explicit FP32: vLLM loads the model under a BF16 default dtype
+                weights = torch.zeros((m, ws.top_k), dtype=torch.float32, device=ws.device)
+                _call_replicated(ws, x, ids, weights, p, limit, act)
     torch.cuda.synchronize(ws.device)
     ws.warmed = True
 

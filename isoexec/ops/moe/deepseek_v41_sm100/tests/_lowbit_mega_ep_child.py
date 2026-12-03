@@ -61,13 +61,18 @@ def main():
     ws1 = ml.Workspace.prepare(None, dev, E, K, H, I)
     wsW = ml.Workspace.prepare(group, dev, E, K, H, I) if W > 1 else ws1
     t0 = time.time()
-    ml.warm(wsW, p_loc, L)
-    log(f"warm EP={W}: {len(wsW.compiled)} geometries in {time.time() - t0:.1f}s, cap {wsW.cap}")
     wsR = None
-    if W > 1:
-        wsR = ml.ReplicatedWorkspace.prepare(group, dev, E, K, H, I, rows_per_rank=ml.REPLICATED_ROWS)
-        ml.warm_replicated(wsR, p_loc, L)
-        log(f"warm replicated: {len(wsR.compiled)} geometries, cap {wsR.cap}")
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)          # the engine warms while vLLM loads under a BF16 default dtype
+    try:
+        ml.warm(wsW, p_loc, L)
+        log(f"warm EP={W}: {len(wsW.compiled)} geometries in {time.time() - t0:.1f}s, cap {wsW.cap}")
+        if W > 1:
+            wsR = ml.ReplicatedWorkspace.prepare(group, dev, E, K, H, I, rows_per_rank=ml.REPLICATED_ROWS)
+            ml.warm_replicated(wsR, p_loc, L)
+            log(f"warm replicated: {len(wsR.compiled)} geometries, cap {wsR.cap}")
+    finally:
+        torch.set_default_dtype(default)
 
     def inputs(M, seed, owner=None):
         x = C.rows(M, H, seed, device=dev, scale=2.0)
