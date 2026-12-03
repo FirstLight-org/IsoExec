@@ -202,10 +202,16 @@ def test_partial_gradient_sums_complete_the_replicated_attention_tensors_in_rank
 
 def test_expert_tensors_reduce_over_expert_data_parallel_only(debug_model):
     graph, _ = _graph(debug_model, 2, 1, 2)
-    _binding.set_expert_parallel_attributes(graph)
+    _binding.set_expert_parallel_attributes(graph, ep_rank=1)
     marked = {name for name, p in graph.named_parameters() if getattr(p, "allreduce", True) is False}
-    assert marked == {name for name, _ in graph.named_parameters() if ".ffn.experts." in name}
-    assert all(int(name.split(".experts.")[1].split(".")[0]) >= 128 for name in marked)
+    experts = {name for name, _ in graph.named_parameters() if ".ffn.experts." in name}
+    assert all(int(name.split(".experts.")[1].split(".")[0]) >= 128 for name in experts)
+    # the router and the shared expert: summed over the EP group once per step (ep_step_sum), then reduced as expert
+    # tensors; on EP rank 1 a replica (Megatron's ``shared``) enters the global norm through EP rank 0 only
+    replicated = {name for name, p in graph.named_parameters() if getattr(p, "ep_replicated", False)}
+    assert replicated and all(".ffn.gate." in n or ".ffn.shared_experts." in n for n in replicated)
+    assert marked == experts | replicated
+    assert all(p.shared for name, p in graph.named_parameters() if name in replicated)
 
 
 def test_megatron_config_takes_the_bound_rows_dimensions(debug_model):
@@ -247,6 +253,7 @@ def _source(module, weight_source, groups):
     src = weight_source.IsoExecWeightSource.__new__(weight_source.IsoExecWeightSource)
     src._module, src._groups, src._tp_group, src._pp_group = module, groups, groups.tp, groups.pp
     src._head_name = "head" if hasattr(module, "head") else None
+    src._verify = False
     return src
 
 
@@ -284,7 +291,7 @@ def _ep_round_trip(rank, rendezvous, results):
         for key in [k for k in trainer.layers[0].ffn.experts._modules if int(k) // 2 != rank]:
             del trainer.layers[0].ffn.experts._modules[key]
         assert _binding.mark_declared_experts(trainer) == 6
-        trainer.layers[0].ffn.mark_ep_summed()       # block._place at trainer TP1 x EP > 1 (token-disjoint EP)
+        trainer.layers[0].ffn.mark_ep_summed(dist.group.WORLD)       # block._place at trainer EP > 1
         one = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
         source = _source(trainer, weight_source, SimpleNamespace(tp=one, pp=one, ep=dist.group.WORLD))
         names = [m.name for m in source.metadata]
@@ -331,3 +338,79 @@ def test_cross_row_state_crosses_rows_in_the_captured_packed_geometry():
     assert torch.equal(back["topk"][1 * L + 3], topk[1 * L + 0])     # padding repeats the last token row
     back["kv"].sum().backward()
     assert kv.grad[valid].eq(1).all() and not kv.grad[[2, 3, 4, 5]].any()
+
+
+def test_padded_view_runs_cover_the_sequences_within_the_bound():
+    layout = training.SequenceRows.from_boundaries([0, 5, 6, 13, 16, 25, 27], torch.device("cpu"))  # 5 1 7 3 9 2
+    assert layout.runs(None) is None and layout.runs(6 * 9) is None              # the whole view fits
+    runs = layout.runs(16)
+    assert [r.lengths for r in runs] == [(5, 1), (7, 3), (9,), (2,)]            # greedy, contiguous, in order
+    assert all(r.sequences * r.longest <= 16 and not r.whole for r in runs)
+    assert layout.runs(16) is runs                                               # one split per forward and bound
+    with pytest.raises(ValueError, match="exceeds the trainer's 8 padded rows"):
+        layout.runs(8)
+
+
+def _attend_per_sequence(ratio, D, k):
+    """A stand-in for the row's attention on a padded view that reads only its own sequence (causal prefix, its
+    own entries and top-k rows) and produces every cross-row state kind, so the runs' bits can be compared with
+    the whole view's."""
+    def attend(h, given):
+        B, L, _ = h.shape
+        per = L // ratio
+        per128 = -(-per // 128) * 128
+        blocks = h[:, :per * ratio].reshape(B, per, ratio, D).sum(2)
+        kv = blocks.reshape(B * per, D) + given["kv"]
+        entries = given["kv"].view(B, per, D).cumsum(1)
+        reach = (torch.arange(L) + 1) // ratio                                  # entries complete at each token
+        seen = torch.cat((torch.zeros(B, 1, D), entries), 1)[:, reach.clamp(max=per)]
+        a = h.cumsum(1) * 0.5 + seen + given["topk"].view(B, L, k).float().sum(-1, keepdim=True)
+        a = a + given["candidates"].float().mean(-1, keepdim=True)
+        codes = torch.zeros(B, per128, 8, dtype=torch.uint8)
+        codes[:, :per] = (blocks[..., :8].abs() * 7).to(torch.uint8) ^ given["index_codes"][:, :per]
+        sf = torch.zeros(B, per128, dtype=torch.int32)
+        sf[:, :per] = blocks.sum(-1).floor().to(torch.int32) + given["index_sf"][:, :per]
+        topk = (torch.arange(L).repeat(B, 1) // ratio).reshape(B * L, 1).expand(B * L, k).to(torch.int32)
+        cands = given["candidates"] + 1
+        return a, (kv, codes, sf, topk.contiguous(), cands)
+    return attend
+
+
+def test_padded_view_runs_have_the_bits_of_the_whole_view():
+    bounds = [0, 5, 6, 13, 16, 25, 27]
+    layout = training.SequenceRows.from_boundaries(bounds, torch.device("cpu"))
+    N, r, D, k = 27, 2, 8, 3
+    keys = ("kv", "index_codes", "index_sf", "topk", "candidates")
+    g = torch.Generator().manual_seed(0)
+    h = torch.randn(1, N, D, generator=g, requires_grad=True)
+    entries, entries128 = N // r, 128
+    given = dict(kv=torch.randn(entries, D, generator=g).requires_grad_(True),
+                 index_codes=torch.randint(0, 255, (1, entries128, 8), generator=g, dtype=torch.uint8),
+                 index_sf=torch.randint(0, 9, (1, entries128), generator=g, dtype=torch.int32),
+                 topk=torch.randint(0, 9, (N, k), generator=g, dtype=torch.int32),
+                 candidates=torch.randint(0, 9, (1, N, k), generator=g, dtype=torch.int32))
+    attend = _attend_per_sequence(r, D, k)
+
+    def whole():
+        a, made = attend(layout.pad(h), layout.unpack_state(given, r))
+        return layout.unpad(a), layout.pack_state(keys, made, r)
+
+    def split(bound):
+        runs = layout.runs(bound)
+        assert len(runs) > 1
+        return layout.attend_in_runs(runs, h, given, r, keys, attend)
+
+    weights = [torch.randn(N, D, generator=g), torch.randn(entries, D, generator=g)]
+    results = []
+    for run in (whole, lambda: split(16), lambda: split(9)):
+        a, made = run()
+        (a[0] * weights[0]).sum().add((made[0] * weights[1]).sum()).backward()
+        results.append((a, made, h.grad.clone(), given["kv"].grad.clone()))
+        h.grad, given["kv"].grad = None, None
+    (a0, made0, gh0, gkv0) = results[0]
+    for a, made, gh, gkv in results[1:]:
+        assert torch.equal(a.view(torch.int32), a0.view(torch.int32))
+        assert [t.shape for t in made] == [t.shape for t in made0]
+        for t, t0 in zip(made, made0):
+            assert torch.equal(t.view(torch.uint8), t0.view(torch.uint8))
+        assert torch.equal(gh, gh0) and torch.equal(gkv, gkv0)

@@ -27,12 +27,14 @@ A block resolves its seams from ``PROVIDERS[recipe]``:
   (``collectives/detreduce_sm100``) whenever autograd does not track them, the rank-ordered all-gather
   otherwise; both are ``leaf_tree(stack(all_gather(root)))`` bit for bit.
 
-The low-bit recipe (``LOWBIT_RECIPE``, forward only, on the release's FP8 / FP4 bytes as stored): ``linear`` is the
-MXFP8 projection (``mm/deepseek_fp8_sm100/linear.Fp8Linear``: the release's codes, native's activation rules, the
-Policy 7.4 schedule; ``wo_b`` reads wo_a's MXFP8 output as produced); ``moe`` is the low-bit MegaMoE
+The low-bit recipe (``LOWBIT_RECIPE``, on the release's FP8 / FP4 bytes as stored): ``linear`` is the MXFP8
+projection (``mm/deepseek_fp8_sm100/linear.Fp8Linear``: the release's codes, native's activation rules, the Policy 7.4
+schedule; ``wo_b`` reads wo_a's MXFP8 output as produced); ``moe`` is the low-bit MegaMoE
 (``moe/deepseek_v41_sm100/mega_lowbit``: FP8 x FP4 routed experts, the FP8 shared expert, native's router weight rule)
 on both sides: under EP over symmetric memory once the row's workspace is prepared (one host), otherwise over the
-fixed-order NCCL exchange of the same program (``moe/deepseek_v41_sm100/ep_lowbit``: any hosts; same bits).
+fixed-order NCCL exchange of the same program (``moe/deepseek_v41_sm100/ep_lowbit``: any hosts; same bits). The trainer
+runs the same forwards with the straight-through backward into each projection's BF16 master (``Fp8Linear``;
+``_lowbit_train_moe``); the engine's are forward only.
 
 Another recipe plugs in by adding its entry; components read nothing recipe-specific beyond this table.
 """
@@ -240,15 +242,18 @@ def home_rows(tokens: int, world: int) -> list[tuple[int, int]]:
 
 def _ep_moe(block, rows):
     """EP > 1: each replicated row has one home rank; the fixed-order exchange runs the routed experts and
-    completed BF16 rows travel back without arithmetic. Static routes (graph buckets, no autograd) use the
-    prepared capacity, else host-counted routes."""
+    completed BF16 rows travel back without arithmetic. Rows are replicated over ``ep.home`` (the trainer's TP
+    group, inside an EP group of whole TP groups) or, without it, over the EP group (EP = TP). Static routes (graph
+    buckets, no autograd) use the prepared capacity, else host-counted routes."""
     from isoexec.ops.collectives.parallel_autograd import gather_home_rows, scatter_home_rows
     from isoexec.ops.moe.deepseek_v41_sm100.ep import ep_moe_forward, ep_moe_train
     ep = block.ep
     comm = ep.comm()
     gate, (gate_up, down) = block.ffn.gate, block.packed_experts()
-    spans = home_rows(rows.shape[0], ep.size)
-    home = rows if ep.partitioned else scatter_home_rows(rows, spans, ep.group)
+    homes = getattr(ep, "home", None)
+    home_size, home_group = (ep.size, ep.group) if homes is None else (homes.size, homes.group)
+    spans = home_rows(rows.shape[0], home_size)
+    home = rows if ep.partitioned else scatter_home_rows(rows, spans, home_group)
     kw = dict(_kw(block.cfg), emap=ep.expert_map, comm=comm)
     if not getattr(comm, "static_routes", False) and rows.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("a captured EP step must run the static-capacity routes (host-counted routes sync)")
@@ -261,7 +266,7 @@ def _ep_moe(block, rows):
         if not ep.partitioned:
             # every EP peer derives the same bucket capacity from the agreed padded token count
             # (ceil(T / ep) bounds every canonical home), bounded by the prepared one
-            capacity = min(capacity, -(-rows.shape[0] // ep.size))
+            capacity = min(capacity, -(-rows.shape[0] // home_size))
         count = home.shape[0]
         if count > capacity:
             raise ValueError("BF16 EP home rows exceed prepared graph capacity")
@@ -269,7 +274,7 @@ def _ep_moe(block, rows):
         result = ep_moe_forward(home, gate.weight, gate.bias, gate_up, down, **kw)[:count]
     else:
         result = ep_moe_train(home, gate.weight, gate.bias, gate_up, down, **kw)
-    return result if ep.partitioned else gather_home_rows(result, spans, ep.group)
+    return result if ep.partitioned else gather_home_rows(result, spans, home_group)
 
 
 @dataclass(frozen=True)
@@ -536,8 +541,67 @@ def _lowbit_fixed_order_moe(block, rows):
 _lowbit_ep_moe.graph_capturable = True
 
 
+def _replicated_row_count(n: int, group, device) -> int:
+    """The row count of a trainer call whose rows every EP rank holds whole (``ep.replicated_rows``, TP = EP), agreed
+    over the EP group where the transport is chosen. The choice reads it (replicated-input workspace at most
+    ``REPLICATED_ROWS`` rows, else the dispatch one), so a rank-local count would put one rank on each workspace and
+    leave both waiting on the other. Counts that differ mean the placement's premise does not hold: refused by name
+    on every rank alike. One all-reduce of (n, -n)."""
+    import torch.distributed as dist
+    t = torch.tensor([n, -n], dtype=torch.int64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
+    hi, lo = int(t[0]), -int(t[1])
+    if hi != lo:
+        raise RuntimeError(f"ISOEXEC_EP_TRANSPORT_SPLIT: the EP ranks hold {lo} to {hi} rows of a call whose rows "
+                           f"every rank holds whole (replicated rows, TP = EP); the transport choice would split")
+    return n
+
+
+def _lowbit_train_moe(block, rows):
+    """Trainer: the low-bit MegaMoE with the straight-through backward (``moe/deepseek_v41_sm100/lowbit_training``:
+    the forward is the engine's program, the backward differentiates at the decoded codes, ``V41Layer.lowbit_codes``,
+    into the BF16 masters, ``lowbit_masters``), on the transport the row prepared after the load
+    (``V41Layer.prepare_trainer_execution``) and with the engine's rule: EP = 1 the single-rank workspace; EP > 1 a call
+    of at most ``REPLICATED_ROWS`` rows that every EP rank holds whole on the replicated-input workspace, else this
+    rank's canonical home slice (the TP homes, or its own rows when partitioned) on the group's dispatch workspace or,
+    where the admission refused one (several hosts), the fixed-order exchange. Every transport gives the same bits.
+    The choice is group-agreed: the workspaces are fixed at preparation, the replicated-input one exists only where
+    every rank holds every row, and its row count is checked across the group (``_replicated_row_count``)."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    ep, gate = block.ep, block.ffn.gate
+    gate_up, down = block.lowbit_masters()
+    kw = dict(_kw(block.cfg), codes=block.lowbit_codes())
+    p = block.lowbit_experts()
+    if ep.size == 1:
+        block.expert_path = "mega_lowbit"
+        ws = prepare_expert_workspace(None, rows.device, block.cfg, lowbit=True)
+        return LT.moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ws, **kw)
+    import torch.distributed as dist
+
+    from isoexec.ops.collectives.parallel_autograd import gather_home_rows, scatter_home_rows
+    kw.update(emap=ep.expert_map, comm=ep.comm())
+    homes = ep.home
+    home_size, home_group = (ep.size, ep.group) if homes is None else (homes.size, homes.group)
+    spans = home_rows(rows.shape[0], home_size)
+    if (ep.mega_replicated is not None
+            and 1 <= _replicated_row_count(rows.shape[0], ep.group, rows.device) <= ml.REPLICATED_ROWS):
+        block.expert_path = "mega_lowbit_replicated"
+        return LT.ep_moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ep.mega_replicated,
+                                      homes=(spans, dist.get_rank(home_group), home_group), **kw)
+    if ep.mega is not None:
+        block.expert_path, ws = "mega_lowbit", ep.mega
+    else:
+        block.expert_path, ws = "fixed_order_lowbit", lowbit_fixed_order(block)
+    home = rows if ep.partitioned else scatter_home_rows(rows, spans, home_group)
+    y = LT.ep_moe_train_lowbit(home, gate.weight, gate.bias, gate_up, down, p, ws, **kw)
+    return y if ep.partitioned else gather_home_rows(y, spans, home_group)
+
+
 def _lowbit_moe(side: str, ep: int) -> Callable:
-    # one program on both sides (forward only): the trainer's forward runs the engine's experts
+    # one program on both sides: the trainer's forward runs the engine's experts and has the straight-through backward
+    if side == "trainer":
+        return _lowbit_train_moe
     return _lowbit_local_moe if ep == 1 else _lowbit_ep_moe
 
 

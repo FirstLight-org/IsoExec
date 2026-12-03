@@ -70,6 +70,28 @@ class Proj(Holder):
         self._axis = axis
         self.expert_id, self.num_experts = expert_id, num_experts
 
+    #: Parameters the trainer holds and the weight stream does not send (``master``, once added).
+    trainer_only_roles: tuple = ()
+
+    def add_master(self) -> None:
+        """Trainer, low-bit recipe: a BF16 ``master [N, K]`` beside the release's codes, this rank's shard on the
+        codes' axis (added at placement, before allocation). After the load it holds the exact decode of the codes
+        (``training.derive_masters``); the straight-through backward writes its gradient (dgrad at the decoded
+        codes), the optimizer moves it, and the requantization re-encodes it into ``weight`` / ``scale`` after each
+        step (``quant/deepseek_v41_native.requant``). The engine holds none, so the stream skips it."""
+        if self.storage == "bf16":
+            raise ValueError("a BF16 projection is its own master")
+        n, k = self.weight.shape[0], self.weight.shape[1] * (2 if self.storage == "fp4" else 1)
+        self.master = _p((n, k), torch.bfloat16, self.weight.device)
+        self.trainer_only_roles = ("master",)
+
+    def decoded(self) -> torch.Tensor:
+        """The exact BF16 values of the held codes (``core/checkpoint_quant.decode_checkpoint_weight``: every value
+        is representable in BF16)."""
+        from isoexec.core.checkpoint_quant import decode_checkpoint_weight
+        storage = {"fp8": "deepseek_fp8", "fp4": "deepseek_fp4"}[self.storage]
+        return decode_checkpoint_weight(self.weight, self.scale, storage).to(torch.bfloat16)
+
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         return {name: self._axis or replicated() for name, p in self._parameters.items() if p is not None}
 
@@ -196,14 +218,19 @@ class MoEWeights(nn.Module):
     def held_experts(self) -> tuple[int, ...]:
         return tuple(sorted(int(e) for e in self.experts))
 
-    def mark_ep_summed(self) -> None:
-        """Token-disjoint EP training: the router's and the shared expert's gradients are already summed over the EP
-        group (``ep_moe_train``, every rank the same bits), so Megatron reduces them as expert tensors
-        (``allreduce=False``: over the expert data-parallel group). They stay whole replicas on every EP rank:
-        ``ep_replicated`` tells the weight stream to send them as they are, not as EP-held experts."""
-        for p in (*self.gate.parameters(), *self.shared_experts.parameters()):
-            p.allreduce = False
-            p.ep_replicated = True
+    def mark_ep_summed(self, group) -> None:
+        """EP > 1 on the trainer: the router's and the shared expert's gradients are summed over the EP group
+        ``group`` in rank order (every rank the same bits) once per optimizer step, by the trainer's finalizer
+        (``ep_step_sum``: registered here; ``ep_moe_train`` / ``ep_moe_train_lowbit`` hand autograd each rank's
+        partial), so Megatron must not reduce them over the ranks of that group again: they are reduced as expert
+        tensors (``allreduce=False``: over the expert data-parallel group, the replicas of the EP group). They stay
+        whole replicas on every EP rank: ``ep_replicated`` tells the weight stream to send them as they are, not as
+        EP-held experts."""
+        from isoexec.ops.collectives import ep_marks, ep_step_sum
+
+        ep_marks.mark_replicated(self, (*self.gate.named_parameters(prefix="gate"),
+                                        *self.shared_experts.named_parameters(prefix="shared_experts")),
+                                 {ep_step_sum.GROUP_ATTR: group})
 
 
 class EngramTable(nn.Module):

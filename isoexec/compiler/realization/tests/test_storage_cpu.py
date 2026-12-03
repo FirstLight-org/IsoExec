@@ -93,3 +93,26 @@ def test_allocation_refuses_parameters_that_already_have_storage():
         allocate_tensors(target, device=torch.device("cpu"))
 
     assert target.linear.weight is parameter and torch.equal(parameter, before)
+
+
+def test_allocation_carries_the_marks_a_binding_set_on_meta_parameters():
+    """A trainer binding marks meta Parameters before allocation (Megatron's ``allreduce``, ``ep_replicated``, the
+    per-step EP sum group): the allocated Parameters carry them, tied or not, with the same objects."""
+    group = object()
+    module = nn.Module()
+    for name in ("router", "shared", "plain", "banked"):
+        module.register_parameter(name, nn.Parameter(torch.empty((3, 5), device="meta")))
+    module.tied = module.router
+    module.router.allreduce = False
+    module.router.ep_replicated = True
+    module.router._isoexec_ep_sum_group = group
+    module.shared.allreduce = False
+    module.banked.sequence_parallel = True
+    module.router.register_hook(lambda g: g)
+    allocate_tensors(module, device=torch.device("cpu"))
+    assert module.tied is module.router and not module.router.is_meta and not module.banked.is_meta
+    assert module.router.allreduce is False and module.router.ep_replicated is True
+    assert module.router._isoexec_ep_sum_group is group
+    assert module.shared.allreduce is False and not hasattr(module.shared, "ep_replicated")
+    assert module.banked.sequence_parallel is True
+    assert module.plain.__dict__ == {}

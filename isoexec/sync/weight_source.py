@@ -11,10 +11,10 @@ from typing import Any
 import torch
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 
-from isoexec.compiler.realization.tp import gather_weight, global_shape
+from isoexec.compiler.realization.tp import gather_weight, global_shape, slice_weight
 from isoexec.sync.pp_gather import broadcast_stage_stream, stage_schedule
 from isoexec.sync import identity
-from isoexec.sync.weights import gather_expert_stack
+from isoexec.sync.weights import gather_expert_stack, trainer_only
 from isoexec.nn import LMHead
 
 
@@ -24,10 +24,17 @@ class IsoExecWeightSource(WeightSource):
     ``metadata`` and ``iter_full()`` (vLLM 0.33's WeightSource contract) use the same logical names, order, dtypes and shapes.
     Tied parameters are emitted once. Every model-parallel rank must iterate in
     the same order. A model that states a program identity streams it first (``isoexec.sync.identity``). Each EP-held expert role is streamed as every global expert, in order.
-    The caller must finish optimizer writes before transfer begins.
+    The caller must finish optimizer writes before transfer begins. Tensors a holder names in ``trainer_only_roles``
+    (the BF16 masters of low-bit operands) stay on the trainer.
+
+    Shipped bytes: a component that keeps low-bit operands beside BF16 masters states them (``weight_operands()``, a
+    ``quant/deepseek_v41_native/requant.Operands``); before the first tensor leaves, every rank checks that each
+    operand holds the export of its current master and was not written since (``check_current``). With ``verify``
+    (the full comparison), every operand is also re-quantized from its master and compared byte for byte, and each
+    rank's own rows of every gathered tensor are compared with the Parameters its forward reads.
     """
 
-    def __init__(self, module: Any, dtype: torch.dtype) -> None:
+    def __init__(self, module: Any, dtype: torch.dtype, *, verify: bool = False) -> None:
         from megatron.core.utils import unwrap_model
 
         from isoexec.runtimes.megatron.model import MegatronModel
@@ -38,6 +45,7 @@ class IsoExecWeightSource(WeightSource):
         if len(models) != 1 or not isinstance(models[0], MegatronModel):
             raise ValueError("IsoExec weight sync requires one native MegatronModel")
         self._module = models[0].graph_module
+        self._verify = bool(verify)
         self._groups = models[0].pg_collection
         self._tp_group = self._groups.tp
         self._pp_group = self._groups.pp
@@ -54,6 +62,8 @@ class IsoExecWeightSource(WeightSource):
         for logical_name, parameter in self._module.named_parameters():
             # The final stage's PP-tied head replicates the first stage's embedding.
             if getattr(parameter, "shared", False):
+                continue
+            if trainer_only(self._module, logical_name):
                 continue
             name = ("head." + logical_name.removeprefix(prefix) if prefix and logical_name.startswith(prefix)
                     else "body." + logical_name)
@@ -111,6 +121,8 @@ class IsoExecWeightSource(WeightSource):
         order on every rank."""
         entries = self._local_entries()
         device = next(self._module.parameters()).device
+        self._check_operands()
+        verify = self._verify
 
         def local_stream() -> Iterator[tuple[str, torch.Tensor]]:
             stack, stack_role = None, None
@@ -120,15 +132,24 @@ class IsoExecWeightSource(WeightSource):
                     continue
                 if isinstance(source, str):
                     parameter = self._module.get_parameter(source).detach()
-                    yield name, gather_weight(self._module, source, parameter, tp_group=self._tp_group, side="trainer")
+                    full = gather_weight(self._module, source, parameter, tp_group=self._tp_group, side="trainer")
+                    if verify:
+                        own = slice_weight(self._module, source, full, tp_size=self._tp_group.size(),
+                                           tp_rank=self._tp_group.rank(), side="trainer")
+                        _same_bytes(name, own, parameter)
+                    yield name, full
                     continue
                 moe_path, role, index = source
                 if stack_role != (moe_path, role):
                     # Each EP rank holds a contiguous ascending expert range, so one gather orders them globally.
-                    held = _held_experts(self._module.get_submodule(moe_path))
-                    stack = gather_expert_stack([expert.get_parameter(role).detach() for expert in held],
-                                                self._groups.ep)
+                    held = [expert.get_parameter(role).detach()
+                            for expert in _held_experts(self._module.get_submodule(moe_path))]
+                    stack = gather_expert_stack(held, self._groups.ep)
                     stack_role = (moe_path, role)
+                    if verify:
+                        start = self._groups.ep.rank() * len(held)
+                        for k, local in enumerate(held):
+                            _same_bytes(f"{moe_path}.experts.{start + k}.{role}", stack[start + k], local)
                 yield name, stack[index]
 
         if self._pp_group.size() == 1:
@@ -137,6 +158,40 @@ class IsoExecWeightSource(WeightSource):
         schedule = stage_schedule(self._stage_metadata(entries))
         for _, name, tensor in broadcast_stage_stream(schedule, local_stream(), group=self._pp_group, device=device):
             yield name, tensor
+
+
+    def _operands(self) -> list:
+        """``(path, registry)`` of the low-bit operand registries the trainer's components state
+        (``weight_operands()``), in module order."""
+        out = []
+        for path, module in self._module.named_modules():
+            state = getattr(module, "weight_operands", None)
+            registry = state() if callable(state) else None
+            if registry is not None:
+                out.append((path, registry))
+        return out
+
+    def _check_operands(self) -> None:
+        """Every rank, before the first tensor leaves: the operands it ships are the export of its current masters
+        (``requant.check_current``, one digest pass); with ``verify`` also re-quantized and compared."""
+        found = self._operands()
+        if not found:
+            return
+        from isoexec.ops.quant.deepseek_v41_native.requant import check_current
+
+        paths, registries = zip(*found)
+        check_current(registries, paths)
+        if self._verify:
+            for path, registry in found:
+                registry.verify(path)
+
+
+def _same_bytes(name: str, shipped: torch.Tensor, local: torch.Tensor) -> None:
+    a = shipped.contiguous().reshape(-1).view(torch.uint8)
+    b = local.contiguous().reshape(-1).view(torch.uint8)
+    if a.numel() != b.numel() or not torch.equal(a, b):
+        raise ValueError(f"WEIGHT_STREAM_MISMATCH: {name}: the gathered tensor's own rows differ from the Parameter "
+                         "this rank's forward reads")
 
 
 def _expert_role(logical_name: str) -> tuple[str, str]:

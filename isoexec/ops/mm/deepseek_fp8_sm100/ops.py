@@ -107,11 +107,12 @@ class Fp8Weight:
 
     @classmethod
     def from_master(cls, master: torch.Tensor) -> "Fp8Weight":
-        """The FP8 weight whose values are the BF16 master's, encoded by the fresh ``ue8m0_pow2_sticky_v1`` scale
-        (the least power of two with ``amax <= 448 * 2^e`` per 32 x 32 block). Defined for masters that ARE FP8 blocks
+        """The FP8 weight whose values are the BF16 master's, encoded by the fresh scale (the least power of two with
+        ``amax <= 448 * 2^e`` per 32 x 32 block). Defined for masters that ARE FP8 blocks
         (a decoded release weight): the encoding is then exact, which is checked; the projection reads values only,
         so it equals the release bytes' projection bit for bit where the release kept a larger scale (3.5% of V4.1's
-        blocks; ``tests/test_ops_gpu.py``). A trained master is requantized by L4's sticky rule instead."""
+        blocks; ``tests/test_ops_gpu.py``). A trained master is requantized by native's export rule instead
+        (``quant/deepseek_v41_native/requant.py``)."""
         if master.dtype != torch.bfloat16 or master.ndim != 2 or master.shape[1] % 128:
             raise ValueError("expected a BF16 master [N, K] with K a multiple of 128")
         n, k = master.shape

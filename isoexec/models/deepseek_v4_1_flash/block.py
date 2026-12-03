@@ -183,6 +183,7 @@ class _EP:
     rank: int = 0
     group: Any = None
     partitioned: bool = False
+    home: Any = None            # trainer TP > 1: the TP axis, whose ranks hold the same rows; each homes 1/TP of them
     expert_map: Any = None
     local: tuple[int, ...] = ()
     static_home_rows: int | None = None
@@ -194,6 +195,12 @@ class _EP:
         if self._comm is None:
             self._comm = ep_comm(self.group)
         return self._comm
+
+    @property
+    def replicated_rows(self) -> bool:
+        """Every rank of the EP group holds every row (EP = TP: the engine's TP group, or the trainer's TP homes
+        spanning the whole EP group), the replicated-input MegaMoE's premise."""
+        return self.size > 1 and not self.partitioned and (self.home is None or self.home.size == self.size)
 
 
 def _mhc_parameters(module, cfg, parts, device) -> None:
@@ -288,6 +295,8 @@ class V41Layer(_StageMember, Component):
         self.linear = self.moe_forward = None
         self.engine_state = None
         self.expert_path = None           # the expert execution the last forward took (set by the MoE seam)
+        self.padded_rows = None           # trainer: the rows its kernels are warmed to (warm_trainer_kernels); a
+        #                                   packed forward's padded view above it attends in runs (training.SequenceRows)
         self._graph_reads = None          # (name, address, shape, dtype) of the parameters graphs read in place
         self._graph_slots = ()            # (name, owner's parameter dict, leaf, parameter, address) of the same
         self._packed = None               # engine: (gate_up, down, anchors) of ``packed_experts`` (see there)
@@ -384,7 +393,9 @@ class V41Layer(_StageMember, Component):
         self._admit(placement, site)
         self.narrow_held(placement, site=site)
         if placement.side == "trainer":
-            from .training import mark_trainable
+            from .training import add_masters, mark_trainable
+            if self.lowbit:
+                add_masters(self)         # before the marks below: the masters are the trained tensors
             mark_trainable(self)
         providers = PROVIDERS[self.recipe]
         self.linear = {kind: providers.linear() for kind in ("attention", "indexer", "engram")}
@@ -395,14 +406,16 @@ class V41Layer(_StageMember, Component):
             # transport's workspace, shared by every row of the group
             self.tp.reducer().prepare(torch.device("cuda", torch.cuda.current_device()))
         emap = ExpertMap.contiguous(cfg.n_routed_experts, ep) if ep > 1 else None
-        self.ep = _EP(ep, placement.ep.rank, placement.ep.group, partitioned=ep > 1 and tp == 1, expert_map=emap,
+        trainer = placement.side == "trainer"
+        self.ep = _EP(ep, placement.ep.rank, placement.ep.group, partitioned=ep > 1 and tp == 1,
+                      home=placement.tp if trainer and ep > 1 and tp > 1 else None, expert_map=emap,
                       local=tuple(e for e in emap.local_experts(placement.ep.rank) if e < cfg.n_routed_experts)
                       if emap is not None else tuple(range(cfg.n_routed_experts)))
-        if placement.side == "trainer" and self.ep.partitioned:
-            # Token-disjoint EP training: ep_moe_train already sums the router's and the shared expert's
-            # gradients over the EP group (ordered, every rank the same bits); Megatron must not reduce them over
-            # it again, so they are reduced as expert tensors (over the expert data-parallel group).
-            self.ffn.mark_ep_summed()
+        if trainer and ep > 1:
+            # EP training (token-disjoint, or TP homes inside an EP group of whole TP groups): the router's and the
+            # shared expert's gradients are summed over the EP group once per step (ordered, every rank the same
+            # bits; ep_step_sum); Megatron must not reduce them over it again, so they are expert tensors.
+            self.ffn.mark_ep_summed(placement.ep.group)
         if self.ffn.held_experts() != self.ep.local:
             raise PlacementError(f"{site}: held experts {self.ffn.held_experts()[:4]}... differ from the EP map")
 
@@ -515,19 +528,59 @@ class V41Layer(_StageMember, Component):
         if not ws.warmed:
             mega_lowbit.warm(ws, p, self.cfg.swiglu_limit)
         self.ep.mega = ws
-        if not self.ep.partitioned:
+        if self.ep.replicated_rows:
             # replicated rows (colocated TP = EP): decode-size calls run the replicated-input protocol
             self.ep.mega_replicated = prepare_replicated_workspace(group, p.l1[0].device, self.cfg, p)
         if record_transport("ep_exchange", group, "mega_lowbit"):
             note_transport_choice("EP exchange", group, f"low-bit MegaMoE symmetric memory ({verdict.reason})")
         return True
 
+    def prepare_trainer_execution(self) -> None:
+        """Trainer, low-bit recipe, after the load (``bind_trainer_state``, before the ``train`` seal): every MegaMoE
+        workspace the trainer's MoE runs, created and compiled at every tile geometry now. EP = 1: the single-rank
+        workspace; EP > 1 (collective, every EP rank in the same row order): the group's dispatch workspace and, when
+        every rank holds every row, the replicated-input one, or the fixed-order exchange's single-rank workspaces
+        (``_prepare_lowbit_workspace``: the engine's admission). A BF16 row prepares nothing."""
+        if not self.lowbit or self.placement is None or self.placement.side != "trainer":
+            return
+        if self.ep.size > 1:
+            self._prepare_lowbit_workspace()
+            return
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+
+        from .providers import prepare_expert_workspace
+        p = self.lowbit_experts()
+        ws = prepare_expert_workspace(None, p.l1[0].device, self.cfg, lowbit=True)
+        if not ws.warmed:
+            mega_lowbit.warm(ws, p, self.cfg.swiglu_limit)
+
+    def _lowbit_held(self):
+        return [self.ffn.experts[str(e)] for e in self.ep.local] + [self.ffn.shared_experts]
+
+    def lowbit_codes(self):
+        """The release bytes ``lowbit_experts`` packs, per held expert in stacking order, shared last:
+        ``((w1.weight, w1.scale), (w3...), (w2...))`` (the parameters themselves). The trainer's straight-through MoE
+        backward decodes them (``lowbit_training``'s ``codes``)."""
+        return [tuple((m.weight, m.scale) for m in (e.w1, e.w3, e.w2)) for e in self._lowbit_held()]
+
+    def lowbit_masters(self):
+        """Trainer, low-bit recipe: the held experts' BF16 masters as the MoE trainer's ``gate_up [E_local + 1, 2I,
+        H]`` / ``down [E_local + 1, H, I]`` (shared last): the gradient's destination, never read
+        (``packing.gradient_sink``: no copy; the backward differentiates at ``lowbit_codes``' decode)."""
+        from isoexec.ops.moe.deepseek_v41_sm100.packing import gradient_sink
+        experts = self._lowbit_held()
+        gu = [p for e in experts for p in (e.w1.master, e.w3.master)]
+        dn = [e.w2.master for e in experts]
+        G, (I, H) = len(experts), gu[0].shape
+        return gradient_sink(gu, (G, 2 * I, H), 2), gradient_sink(dn, (G, H, I), 1)
+
     def lowbit_experts(self):
         """This rank's low-bit MegaMoE operands (``mega_lowbit.Packed``): the release's FP4 routed experts (codes and
         1 x 32 UE8M0 scales) and FP8 shared expert (codes and 32 x 32 scales) of the held experts, re-laid for the
         kernel (``mega_lowbit.pack``: gate / up interleave, scale words; the same bytes). Engine rows pack once in
         ``prepare_engine_execution`` and then release the routed holders' codes (the operands are their only copy on
-        the device); every other caller packs once per version of the holders' tensors."""
+        the device; weight updates write into them, ``_release_routed_codes``); every other caller packs once per
+        version of the holders' tensors."""
         if not self.lowbit:
             raise RuntimeError(f"layer {self.index}: low-bit operands of a {self.recipe} row")
         cached = self._lowbit_packed
@@ -552,8 +605,8 @@ class V41Layer(_StageMember, Component):
         experts = [self.ffn.experts[str(e)] for e in self.ep.local]
         sh = self.ffn.shared_experts
         if any(m.weight.numel() == 0 for e in experts for m in (e.w1, e.w3, e.w2)):
-            raise RuntimeError(f"layer {self.index}: the routed experts' codes were released after packing; a weight "
-                               "update of a low-bit engine row re-packs them (not served yet)")
+            raise RuntimeError(f"layer {self.index}: the routed experts' codes were released after packing (the "
+                               "engine row's packed operands hold them; updates write there)")
         n, I, H = len(experts), self.cfg.moe_intermediate_size, self.cfg.hidden_size
         dev = sh.w1.weight.device
         w13 = torch.empty((n, 2 * I, H // 2), dtype=torch.int8, device=dev)
@@ -573,14 +626,31 @@ class V41Layer(_StageMember, Component):
 
     def _release_routed_codes(self) -> None:
         """Engine, after ``lowbit_experts`` packed: release the routed holders' codes and scales (the packed operands
-        are their only device copy; ~1.8 GB per layer at EP 4). The parameters stay, empty."""
-        for e in self.ep.local:
-            for m in (self.ffn.experts[str(e)].w1, self.ffn.experts[str(e)].w3, self.ffn.experts[str(e)].w2):
+        are their only device copy; ~1.8 GB per layer at EP 4). The parameters stay, empty, each naming its rows in
+        the packed operands as the target of a weight update (``_isoexec_update_target``, ``mega_lowbit.RoutedSlot``:
+        the update writes the checkpoint bytes there, in place). The shared expert's operands become a derived weight
+        of its holders: re-derived in place at an update commit (``refresh_derived_weights``) and checked by the
+        derived-weight guard."""
+        from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import _cache
+        from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+        p, _ = self._lowbit_packed
+        for i, e in enumerate(self.ep.local):
+            for proj in ("w1", "w3", "w2"):
+                m = getattr(self.ffn.experts[str(e)], proj)
                 for leaf in ("weight", "scale"):
                     t = m._parameters[leaf]
+                    t._isoexec_update_target = mega_lowbit.RoutedSlot(p, i, proj, leaf, t.dtype)
                     t.data = torch.empty((0,), dtype=t.dtype, device=t.device)
-        p, _ = self._lowbit_packed
-        self._lowbit_packed = (p, None)
+        sh = self.ffn.shared_experts
+
+        def shared():
+            return mega_lowbit.pack_shared(
+                torch.cat((sh.w1.weight, sh.w3.weight), 0),
+                torch.cat((sh.w1.scale.view(torch.uint8), sh.w3.scale.view(torch.uint8)), 0), sh.w2.weight,
+                sh.w2.scale)
+        sl = _cache(self).get("mega_lowbit_shared", [t for m in (sh.w1, sh.w3, sh.w2) for t in (m.weight, m.scale)],
+                              shared)
+        self._lowbit_packed = (mega_lowbit.Packed(p.l1, p.l2, tuple(sl[:2]), tuple(sl[2:])), None)
 
     def prepare_engine_execution(self) -> None:
         """After the checkpoint load (``VllmModel`` load hook, collective, outside capture): launch the engine's derived
@@ -763,20 +833,26 @@ class V41Layer(_StageMember, Component):
                         for m, leaf in owners)
         self._packed = (gate_up, down, anchors)
 
+    def weight_operands(self):
+        """The trainer's requantization operands of this component's FP8 / FP4 projections (``requant.Operands``:
+        master, codes, scale; adopted at the load, refreshed after each step's parameter gather), or ``None`` (an
+        engine row, or no masters). The weight source checks them before it ships the codes."""
+        return self.__dict__.get("_requant")
+
     def refresh_derived_weights(self) -> int:
         """Re-derive every cached copy of this block's weights into its existing storage (captured graphs keep
         their addresses). Call after a weight update, before replay; refuses a layout change. An engine row
         also clears its cache pages (no request is in flight across an update)."""
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import refresh_derived_weights
-        if self.lowbit and self._lowbit_packed is not None and self._lowbit_packed[1] is None:
-            raise NotImplementedError(f"layer {self.index}: a weight update of a low-bit engine row (its routed codes "
-                                      "live only in the packed MegaMoE operands) is not served yet")
         self._packed = None
         moved = self.moved_parameters()
         if moved:
             raise RuntimeError(f"layer {self.index}: a weight update moved {moved[:4]}; the kernels and captured "
                                "graphs read these parameters in place (update in place, or rebuild the engine)")
-        n = refresh_derived_weights(self)
+        from .training import refresh_codes
+        # trainer, low-bit recipe: the step's changed masters re-encoded into the codes first, so the copies below
+        # and the packed experts (re-packed on the codes' new versions) derive from them
+        n = refresh_codes(self) + refresh_derived_weights(self)
         if self._graph_reads is not None:
             self._cache_packed_experts()
         if self.engine_state is not None:
@@ -976,23 +1052,28 @@ class V41Layer(_StageMember, Component):
             carry = _Carry(self._engram(xs, hashes), shifted)
         x, (pre_a, post, comb, ev), h = boundary(cfg, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                                                  self.attn_norm.weight, carry, sublayer="attn", fn_pieces=self.fn_pieces)
-        # A packed trainer forward attends per sequence: the right-padded view of its rows (``training``).
-        layout = None
+        # A packed trainer forward attends per sequence: the right-padded view of its rows (``training``), in
+        # contiguous runs of its sequences when the view exceeds the rows the trainer's kernels are warmed to.
+        layout = runs = None
         if self.placement.side == "trainer":
             from .training import sequence_rows
             layout = sequence_rows(seq, h)
-        h_att = h if layout is None else layout.pad(h)
+            runs = None if layout is None else layout.runs(self.padded_rows)
         given = dict(kv=kv, index_codes=index_codes, index_sf=index_sf, topk=topk, candidates=candidates)
-        if layout is not None:
-            given = layout.unpack_state(given, self.ratio)
-        state = {} if step is not None or core else self._state_in(given, h_att.shape[0])
-        if core:
-            ev = _join_before_break(ev)
-            a = self._attention_break(h_att, seq)
+        if runs is not None:
+            a, produced = layout.attend_in_runs(runs, h, given, self.ratio, self.produces(), self._attend_padded)
         else:
-            a = self._attention(h_att, state, step)
-        if layout is not None:
-            a = layout.unpad(a)
+            h_att = h if layout is None else layout.pad(h)
+            if layout is not None:
+                given = layout.unpack_state(given, self.ratio)
+            state = {} if step is not None or core else self._state_in(given, h_att.shape[0])
+            if core:
+                ev = _join_before_break(ev)
+                a = self._attention_break(h_att, seq)
+            else:
+                a = self._attention(h_att, state, step)
+            if layout is not None:
+                a = layout.unpad(a)
         x, (pre_f, post, comb, ev), h = boundary(cfg, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
                                                  self.ffn_norm.weight, _Carry(x, pre_a, ev, (a, post, comb)),
                                                  sublayer="ffn", fn_pieces=self.fn_pieces)
@@ -1010,10 +1091,18 @@ class V41Layer(_StageMember, Component):
                 record_program(step)
             # the produced state lives in the pages and the step: unwritten tensors of the captured shapes
             return (x, pre_f, y, post, comb, *self._placeholders(x, step))
-        produced = self._state_out(state, h_att)
-        if layout is not None:     # the captured packed geometry between rows
-            produced = layout.pack_state(self.produces(), produced, self.ratio)
+        if runs is None:
+            produced = self._state_out(state, h_att)
+            if layout is not None:     # the captured packed geometry between rows
+                produced = layout.pack_state(self.produces(), produced, self.ratio)
         return (x, pre_f, y, post, comb, *produced)
+
+    def _attend_padded(self, h_att, given):
+        """A trainer run's attention on its padded view ``[B, L, hidden]`` (``training.SequenceRows.attend_in_runs``):
+        the output and the produced state in that view."""
+        state = self._state_in(given, h_att.shape[0])
+        a = self._attention(h_att, state, None)
+        return a, self._state_out(state, h_att)
 
     def _placeholders(self, x, step) -> tuple:
         """The produced-state outputs of an engine forward: never written, never read (consumers read the pages),
@@ -1394,7 +1483,9 @@ class DecoderEntry(_StageMember, Component):
         self._admit(placement, site)
         self._lin = PROVIDERS[self.recipe].linear()
         if placement.side == "trainer":
-            from .training import mark_trainable
+            from .training import add_masters, mark_trainable
+            if self.lowbit:
+                add_masters(self)
             mark_trainable(self)
 
     def bind_engine_state(self, *, vllm_config: Any, layer_prefix: str) -> None:
@@ -1405,9 +1496,17 @@ class DecoderEntry(_StageMember, Component):
         self.engine_state = bind_row_caches(self.cfg, self.index, vllm_config,
                                             canonical_prefix(layer_prefix, self.index), lowbit=self.lowbit)
 
+    def weight_operands(self):
+        """The trainer's requantization operands of this component's FP8 / FP4 projections (``requant.Operands``:
+        master, codes, scale; adopted at the load, refreshed after each step's parameter gather), or ``None`` (an
+        engine row, or no masters). The weight source checks them before it ships the codes."""
+        return self.__dict__.get("_requant")
+
     def refresh_derived_weights(self) -> int:
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import refresh_derived_weights
-        n = refresh_derived_weights(self)
+
+        from .training import refresh_codes
+        n = refresh_codes(self) + refresh_derived_weights(self)
         self.zero_engine_caches()          # as every row does at an update commit
         return n
 

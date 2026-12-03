@@ -27,11 +27,12 @@ Every op here is row-local: a query row's bits are a function of its own inputs,
 sequence's keys, never of which other rows are in the call (row subsets == the same rows of the full computation;
 tests/test_ced_gpu.py). The index path runs without gradient (the selector is frozen in the actor recipe).
 
-The low-bit recipe (``ops.LOWBIT_RECIPE``, forward only): engine pools ``PagedPools(lowbit=True)`` select it for
-``entry_projection_paged`` / ``query_paged_gen`` (and ``paged.attention_paged_gen`` after b); the trainer's
-``entry_projection(lowbit=True)`` / ``decoder_attention_gen(lowbit=True)`` / ``attention_rows_gen(lowbit=True)`` are its
-contiguous form: the NVFP4 compressed entries, the low-bit leaf on the un-roped queries and
-``ops.output_projection_lowbit``, bit for bit the engine (tests/test_ced_lowbit_gpu.py).
+The low-bit recipe (``ops.LOWBIT_RECIPE``; the trainer forms straight-through differentiable): engine pools
+``PagedPools(lowbit=True)`` select it for ``entry_projection_paged`` / ``query_paged_gen`` (and
+``paged.attention_paged_gen`` after b); the trainer's ``entry_projection(lowbit=True)`` /
+``decoder_attention_gen(lowbit=True)`` / ``attention_rows_gen(lowbit=True)`` are its contiguous form: the NVFP4
+compressed entries, the low-bit leaf on the un-roped queries and ``ops.output_projection_lowbit``, bit for bit the engine
+(tests/test_ced_lowbit_gpu.py).
 """
 from __future__ import annotations
 
@@ -79,7 +80,7 @@ def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None, 
     differentiable) and ``index_k = (codes [Tp, 128] uint8, exponent words [Tp] int32)`` (``Tp`` = T rounded up to
     128; no gradient), row ``t`` = packed token ``t``. The arithmetic of ``ops.attention_full_gen`` at the boundary.
     ``lowbit``: the low-bit recipe (the engine's pools must be ``lowbit``; trainer: the compressed entries
-    dequant(the NVFP4 record), forward only)."""
+    dequant(the NVFP4 record), straight-through differentiable: row kind 10's backward)."""
     check_boundary(cfg, layer)
     if step is not None:
         if bool(getattr(step.pools, "lowbit", False)) != bool(lowbit):
@@ -88,8 +89,6 @@ def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None, 
         return None
     if h.ndim != 2 or h.dtype != torch.bfloat16 or not h.is_cuda or positions.numel() != h.shape[0]:
         raise ValueError("entry projection expects CUDA BF16 [tokens, hidden] and one position per token")
-    if lowbit:
-        ops.refuse_lowbit_grad(holder, h)
     T, hid = h.shape
     D, eps = cfg.head_dim, cfg.rms_norm_eps
     table = ops.rope_table(cfg, 1, max(T, 1), h.device)   # every position of a packed sequence is < T
@@ -342,8 +341,9 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
     Index path detached (no gradient: the selector is frozen); gradients reach ``glob.window_kv`` / ``glob.comp_kv``
     (and through them ``entry_projection``) straight through.
 
-    ``lowbit``: the low-bit recipe (``glob`` from ``entry_projection(lowbit=True)``): the low-bit
-    leaf on the un-roped queries over the BF16 [window ; global] keys, ``ops.output_projection_lowbit``; forward only."""
+    ``lowbit``: the low-bit recipe (``glob`` from ``entry_projection(lowbit=True)``): the low-bit leaf on the un-roped
+    queries over the BF16 [window ; global] keys, ``ops.output_projection_lowbit`` (``ops.attention_lowbit``: under
+    autograd the straight-through backward)."""
     yield from ()          # host protocol (tp.py, TreeReducer.run, drive): no intermediate reduction
     b = _decoder_layer(cfg, index)
     ops.supported_config(cfg)
@@ -355,7 +355,6 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
         ops.lowbit_supported(cfg, tp)
         if recipe not in (None, 3):
             raise ValueError(f"the low-bit recipe is the dual-rail leaf's (recipe 3), not recipe {recipe}")
-        ops.refuse_lowbit_grad(module, x)
     R, hid = x.shape
     H, D, W, eps = cfg.num_attention_heads // tp, cfg.head_dim, cfg.sliding_window, cfg.rms_norm_eps
     dev = x.device
@@ -419,10 +418,8 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
     extension().build_lists(topk, pos, R, max(R, 1), 0, 0, 0, W, ops.list_mode(3 if lowbit else recipe), lists, floor,
                             wend, cbase)
     if lowbit:
-        from isoexec.ops.attention.dsa_sm100.dualrail import dualrail_attn_lowbit
-        o, _ = dualrail_attn_lowbit(q.view(R, H, D), kv2, lists, D ** -0.5, rope=(table[0], table[1], pos),
-                                    sink=module.attn_sink)
-        return ops.output_projection_lowbit(module, o, cfg, R, linear_fn, dequant_fn, tp=tp).view(R, -1)
+        return ops.attention_lowbit(module, q.view(R, H, D), kv2, lists, cfg, table, pos, linear_fn, dequant_fn,
+                                    tp=tp).view(R, -1)
     o = ops.sink_attention(q.view(R, H, D), kv2, lists, module.attn_sink, D ** -0.5, recipe)
     return ops.output_projection(module, o, cfg, table, ops.Pos(pos=pos, div=H), 1, R, linear_fn, dequant_fn,
                                  tp=tp).view(R, -1)

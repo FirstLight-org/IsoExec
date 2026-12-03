@@ -75,6 +75,22 @@ def _dg():
     return mm._dg()
 
 
+def _resolve_sm_locality(dg, device) -> None:
+    """MegaMoE places its tiles by a map of SMs to locality domains that DeepGEMM probes once per process (a latency
+    chase summarized by a median); the map decides which SM runs a tile, never what it computes. Torch refuses that
+    median under ``use_deterministic_algorithms(True)`` (the trainer's deterministic mode), so a workspace resolves the
+    map at construction, outside capture, with the policy lifted for that one probe."""
+    if not torch.are_deterministic_algorithms_enabled():
+        return
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(False)
+    try:
+        with torch.cuda.device(device):
+            dg.locality_domain.get_balanced_sm_locality_domains()
+    finally:
+        torch.use_deterministic_algorithms(True, warn_only=warn_only)
+
+
 class _LocalGroup:
     """Single-rank SymmBuffer protocol (EP = 1): no process-global distributed group."""
 
@@ -121,6 +137,7 @@ class Workspace:
         dg = _dg()
         check_geometry(num_experts, hidden, intermediate)
         self.group, self.device = group, torch.device(device)
+        _resolve_sm_locality(dg, self.device)
         if isinstance(group, _LocalGroup):
             self.world, self.rank = 1, 0
         else:

@@ -275,11 +275,16 @@ def test_admission_names_every_refusal_and_admits_the_ced_cuts():
     admission.admit(cfg, _placement(tp=8, ep=8, side="engine"), "m")
     admission.admit(cfg, _placement(tp=1, ep=8, side="engine"), "m")
     admission.admit(cfg, _placement(tp=1, ep=8, side="trainer"), "m")       # the recipe's trainer layout
+    # the trainer's EP groups of whole TP groups (Megatron's order): the four-node TP4 / DP8 / EP32 / ETP1 layout
+    for tp, ep in ((4, 32), (2, 4), (4, 8), (8, 64), (2, 2), (8, 8)):
+        admission.admit(cfg, _placement(tp=tp, ep=ep, side="trainer"), "m")
     for starts in ((0, 20), (0, 2, 8, 14, 20), (0, 1), (0, 14)):
         admission.admit(cfg, _placement(tp=8, pp=len(starts), side="engine"), "m", stage_starts=starts)
     cases = [
         (admission.TP_TREE, dict(placement=_placement(tp=3))),
-        (admission.EP_GROUP, dict(placement=_placement(tp=2, ep=4))),
+        (admission.EP_GROUP, dict(placement=_placement(tp=2, ep=4, side="engine"))),
+        (admission.EP_GROUP, dict(placement=_placement(tp=4, ep=2))),     # an EP group inside a TP group
+        (admission.EP_GROUP, dict(placement=_placement(tp=4, ep=6))),     # not whole TP groups
         (admission.EP_EXPERT_SPLIT, dict(placement=_placement(ep=5, side="engine"))),
         (admission.CONTEXT_PARALLEL, dict(placement=_placement(cp=2))),
         (admission.PP_STAGES_UNDECLARED, dict(placement=_placement(pp=2))),

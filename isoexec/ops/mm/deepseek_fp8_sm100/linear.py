@@ -12,7 +12,14 @@ recipe's loader) is read as stored (``Fp8Weight.from_release``: the codes in pla
 BF16 master that IS an FP8 block weight (the BF16 recipe's exact decode) is encoded once per parameter version by
 ``Fp8Weight.from_master``. The GEMM reads values only, so both are the release bytes' projection bit for bit.
 
-Forward only: a grad-tracked call raises (L3 adds the straight-through backward on ``dequant_fn``).
+Backward (``_Fp8LinearFn``, the trainer's straight-through estimator): the activation quantizer (``q_fi`` / ``q_dg``) is
+the identity and the weight is ``dequant_fn``'s decoded BF16 value ``W_deq`` (the values the forward multiplied), so
+``dX = dY W_deq`` and ``dW = dY^T X`` on the pre-quantization BF16 input, both by the composition's BF16 backward GEMMs
+(``attention/deepseek_v41_cache_sm100/ops.mm_grads``: mm_sm100/general, ``sm100_tcgen05_ksegtree_v1``, no atomics,
+deterministic run to run). ``dW`` reaches the holder's master unchanged (``dL/dmaster = dL/dW_deq``): on the trainer a
+holder of the release's encoding carries the BF16 master the optimizer updates beside its codes (``master``,
+``holders.Proj.add_master``); a BF16 holder is its own master. ``wo_b``'s segment tree is a sum of K slices of one
+GEMM, so its backward is the same linear's. The forward bits do not change under autograd.
 """
 from __future__ import annotations
 
@@ -44,9 +51,56 @@ def _cached_weight(owner, name, holders):
     return ops.Fp8Weight(*_cache(owner).get(name, _sources(holders), make))
 
 
-def _forward_only(x, *weights):
-    if torch.is_grad_enabled() and (x.requires_grad or any(w.requires_grad for w in weights)):
-        raise NotImplementedError("the FP8 projection is forward-only until L3's straight-through backward")
+def master(holder):
+    """The parameter a weight gradient reaches: the trainer's BF16 master of a holder of the release's encoding
+    (``holders.Proj.add_master``; None where the holder has none, e.g. on an engine), else the BF16 weight itself."""
+    return getattr(holder, "master", None) if holds_release(holder) else holder.weight
+
+
+def _tracked(x, *weights):
+    return torch.is_grad_enabled() and (x.requires_grad or any(w is not None and w.requires_grad for w in weights))
+
+
+def _project(x, w, segments, fp32_root):
+    if segments is None:
+        return ops.project(x, w, 1, rule="fi")
+    return ops.project(x, w, segments, rule="dg", out_dtype=torch.float32 if fp32_root else torch.bfloat16)
+
+
+class _Fp8LinearFn(torch.autograd.Function):
+    """``ops.project`` (forward bits unchanged) with the straight-through backward of the module docstring.
+
+    ``master`` is the parameter the gradient reaches (None: no weight gradient); ``w_deq`` (a detached tensor equal in
+    value to the encoded weight) is what dgrad multiplies with. The FP8 encoding ``w`` is non-differentiable state."""
+
+    @staticmethod
+    def forward(ctx, x, master, w_deq, w, segments, fp32_root):
+        ctx.save_for_backward(x, w_deq)
+        ctx.master_dtype = None if master is None else master.dtype
+        return _project(x, w, segments, fp32_root)
+
+    @staticmethod
+    def backward(ctx, dy):
+        from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import mm_grads
+        x, w_deq = ctx.saved_tensors
+        need_dx, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        k = x.shape[-1]
+        dx2, dw = mm_grads(dy.reshape(-1, w_deq.shape[0]), x.reshape(-1, k), w_deq, need_da=need_dx, need_dw=need_dw)
+        dx = None if dx2 is None else dx2.to(x.dtype).view(x.shape)
+        return dx, (None if dw is None else dw.to(ctx.master_dtype)), None, None, None, None
+
+
+class _SteValues(torch.autograd.Function):
+    """``values`` (the exact BF16 decode of a holder's codes) forward; the gradient reaches ``master`` unchanged."""
+
+    @staticmethod
+    def forward(ctx, master, values):
+        ctx.master_dtype = master.dtype
+        return values.view_as(values)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.to(ctx.master_dtype), None
 
 
 def _wo_b_segments(w, leaves):
@@ -67,25 +121,36 @@ class Fp8Linear:
     release_codes = True
 
     def __call__(self, holder, x, *, leaves=None, fp32_root=False):
-        _forward_only(x, holder.weight)
         w = _cached_weight(holder, "mxfp8", [holder])
-        if leaves is None:
-            return ops.project(x, w, 1, rule="fi")
-        segments = _wo_b_segments(w, leaves)
-        return ops.project(x, w, segments, rule="dg", out_dtype=torch.float32 if fp32_root else torch.bfloat16)
+        segments = None if leaves is None else _wo_b_segments(w, leaves)
+        m = master(holder)
+        if _tracked(x, m):
+            return _Fp8LinearFn.apply(x, m, self._values(holder).detach(), w, segments, bool(fp32_root))
+        return _project(x, w, segments, fp32_root)
 
     def codes(self, holder, codes, scales, *, leaves, fp32_root=False):
         """``wo_b`` on its MXFP8 input as produced (wo_a's ``fp8_einsum`` epilogue: E4M3 ``codes [rows, K]`` and the
         packed UE8M0 ``scales [rows, K / 128]`` in the GEMM's MN-major layout, ``ops.packed_scales``): the declared
         segments without re-quantizing; == ``self(holder, decode(codes, scales), leaves=...)`` bit for bit."""
-        _forward_only(codes, holder.weight)
+        if _tracked(codes, master(holder)):
+            raise NotImplementedError("wo_b on wo_a's codes is forward only; under autograd the composition hands "
+                                      "the linear wo_a's decoded output (ops.attention_lowbit)")
         w = _cached_weight(holder, "mxfp8", [holder])
         segments = _wo_b_segments(w, leaves)
         return ops.project_codes(codes, scales, w, segments,
                                  out_dtype=torch.float32 if fp32_root else torch.bfloat16)
 
     def dequant_fn(self, holder):
-        """The weight's values (BF16, exact): the decoded release codes, or the BF16 master."""
+        """The weight's values (BF16, exact): the decoded release codes, or the BF16 master. Under autograd a holder's
+        trainable master receives the gradient of the decoded values unchanged (straight-through)."""
+        values = self._values(holder)
+        m = master(holder)
+        if values is not m and m is not None and torch.is_grad_enabled() and m.requires_grad:
+            return _SteValues.apply(m, values)
+        return values
+
+    @staticmethod
+    def _values(holder):
         if not holds_release(holder):
             return holder.weight
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import _cache
@@ -104,11 +169,11 @@ class Fp8Linear:
     def packed(self, holders, x):
         """``tuple(self(h, x) for h in holders)`` as one projection over the stacked weight: every output column is its
         own chain over K, so column block i is member i's output bit for bit."""
-        _forward_only(x, *(h.weight for h in holders))
-        if not self.packs(holders):
+        if _tracked(x, *(master(h) for h in holders)) or not self.packs(holders):
+            # training: one autograd node per member (the same bits: every output column is its own chain over K)
             return tuple(self(h, x) for h in holders)
         w = _cached_weight(holders[0], "mxfp8_packed", list(holders))
         return ops.project(x, w, 1, rule="fi").split([h.weight.shape[0] for h in holders], dim=-1)
 
 
-__all__ = ["Fp8Linear", "holds_release"]
+__all__ = ["Fp8Linear", "holds_release", "master"]

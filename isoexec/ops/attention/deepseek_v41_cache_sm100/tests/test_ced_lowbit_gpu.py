@@ -156,3 +156,46 @@ def test_engine_replay_rows_equal_trainer_segments():
             assert _eq(eng[key][i], tr[i][r]) and _eq(eng2[key][i], tr[i][r]), (key, i)
     print(f"\nCED bounded replay engine == trainer (low-bit): {2 * len(DEC) * seq.numel()} token-layer outputs, "
           "0 mismatches")
+
+
+def test_trainer_backward_deterministic_and_equal_to_boundary_layer():
+    """The low-bit recipe under autograd (straight-through: ``ops.attention_lowbit``, row kind 10): the CED split's
+    outputs == the unsplit layers'; gradients repeat bit for bit; parameter gradients == the unsplit layers'."""
+    B, T = 2, 256
+    cfg, layers, xs = _setup(B, T, seed=13)
+    for m in layers.values():
+        m.requires_grad_(True)
+    g = torch.Generator(device="cuda").manual_seed(5)
+    dy = {i: torch.randn((B * T, cfg.hidden_size), generator=g, device="cuda").to(torch.bfloat16) for i in (4, 5)}
+    seq, pos = torch.arange(B).repeat_interleave(T), torch.arange(T).repeat(B)
+
+    def run(split):
+        xg = {i: xs[i].clone().requires_grad_(True) for i in (4, 5)}
+        for m in layers.values():
+            m.zero_grad(set_to_none=True)
+        if split:
+            hp = xg[4].reshape(B * T, -1)
+            main, index_k, window = ced.entry_projection(layers[4], hp, cfg, 4, torch.arange(T).repeat(B).cuda(),
+                                                         linear_fn=h.native_linear, lowbit=True)
+            dkv = SimpleNamespace(main_kv=main, index_k=index_k, window_kv=window)
+            out, _ = _decode(cfg, layers, xs, dkv, C._decoder_rows(seq, pos, [0, T, 2 * T]), layers_run=(4, 5),
+                             xin={i: xg[i].reshape(B * T, -1) for i in (4, 5)})
+        else:
+            state = {}
+            out = {i: ops.attention_full(layers[i], xg[i], cfg, i, state, lowbit=True, **KW).reshape(B * T, -1)
+                   for i in (4, 5)}
+        sum((out[i].float() * dy[i].float()).sum() for i in (4, 5)).backward()
+        grads = [xg[4].grad, xg[5].grad] + [p.grad for i in (4, 5) for p in layers[i].parameters()]
+        return [None if t is None else t.clone() for t in grads], {i: o.detach() for i, o in out.items()}
+
+    a, oa = run(True)
+    b, _ = run(True)
+    c, oc = run(False)
+    for i in (4, 5):
+        assert _eq(oa[i], oc[i])
+    assert all((x is None) == (y is None) for x, y in zip(a, b))
+    assert all(x is None or _eq(x, y) for x, y in zip(a, b))           # run to run
+    names = ["x4", "x5"] + [f"{i}.{n}" for i in (4, 5) for n, _ in layers[i].named_parameters()]
+    diff = [n for n, x, y in zip(names, a, c) if (x is None) != (y is None) or (x is not None and not _eq(x, y))]
+    print("\nlow-bit CED trainer backward: gradients differing from the unsplit layers:", diff)
+    assert not [n for n in diff if not n.startswith("x")], diff

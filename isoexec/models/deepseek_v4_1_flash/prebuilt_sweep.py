@@ -41,9 +41,16 @@ Shapes at TP ``tp`` (``holders.py``, ``ops/attention/deepseek_v41_cache_sm100``,
                     and the window KV), the engine's packed ``wq_a | wkv`` [q_lora + D, H] (``pack_shared_input_rows``),
                     ``wq_b`` (column shard) [heads D / tp, q_lora], the indexer's ``wq_b`` [index heads 128, q_lora]
                     (replicated), the engine's packed ``wq_b | indexer wq_b`` (``pack_qr_rows``), Engram's ``wkv``
-                    [H (hc + 1), engram width] (Engram rows only)
+                    [H (hc + 1), engram width] (Engram rows only); on the TRAINER also ``wo_b`` at its segments and
+                    root (below) by rule ``dg``: under autograd wo_b reads wo_a's exact BF16 decode (``ops.
+                    attention_lowbit``), the same bits as the codes (``Fp8Linear.codes``) and its own quantizer
     v41_fp8_codes   ``wo_b`` on wo_a's MXFP8 output as produced (``project_codes``): [H, o_groups o_lora / tp] at the
                     declared ``8 / tp`` segments, FP32 root at tp > 1 (the composition's cross-rank tree adds the rest)
+    v41_fp8_quant   the TRAINER's MoE straight-through backward recomputes FC1 on ``q_fi`` of its routed rows
+                    (``moe/deepseek_v41_sm100/lowbit_training.fi_decode``): the activation quantizer alone,
+                    ``mx_quantize<H, fi, rows-per-warp>``, on a route count that is not the projections' row bound
+                    (every route of a call, shared rows included, and under EP the routes an owner receives), so
+                    both of its warp layouts
     v41_woa_fp8     ``wo_a`` (``ops.woa_fp8``: DeepGEMM ``fp8_einsum("bhr,hdr->bhd", recipe (1, 1, 32))``, kernel
                     ``sm100_fp8_gemm_1d1d``) over the rank's ``o_groups / tp`` groups, in wo_b's operand layout
     v41_bf16_mm     ``ops.mm``'s decode-row path (``deepgemm_sm100.segtree``: the published-S tree's segments on
@@ -91,6 +98,8 @@ from pathlib import Path
 RECORD = "v41_sweep.json"
 GRID = 16                                    #: the layout of a plain GEMM is a function of ceil(M / GRID)
 M_DEPENDENT = ("v41_fp8_proj", "v41_fp8_codes", "v41_woa_fp8", "v41_bf16_mm", "seg_partials")
+QUANT_WIDE_ROWS = 2048                       #: ``mx_quantize`` runs four rows a warp from this row count, one below
+WARP_LAYOUTS = ("v41_fp8_quant",)            #: launched once per warp layout (its only M dependence)
 EVERY_M = ("v41_router",)                    #: launched at every row count (no class theory)
 SIDES = ("engine", "trainer")
 #: the experts' router segments (``router_sm100.declared_segments``: 4 for every H % 256 == 0)
@@ -152,8 +161,12 @@ def signatures(cfg, recipe: str, *, side: str, tp: int, ep: int, rows: int) -> d
         proj(q_lora + D, H)                                                           # wq_a | wkv
     if any(k.engram is not None for k in kinds):
         proj(H * (cfg.hc_mult + 1), cfg.engram_width())                               # Engram wkv
-    add({"kind": "v41_fp8_codes", "n": H, "k": cfg.o_groups * cfg.o_lora_rank // tp, "segments": TP_LEAVES // tp,
-         "out_dtype": "float32" if tp > 1 else "bfloat16"}, rows)                     # wo_b
+    wo_b = {"n": H, "k": cfg.o_groups * cfg.o_lora_rank // tp, "segments": TP_LEAVES // tp,
+            "out_dtype": "float32" if tp > 1 else "bfloat16"}
+    add({"kind": "v41_fp8_codes", **wo_b}, rows)                                     # wo_b (no grad)
+    if not engine:
+        add({"kind": "v41_fp8_proj", **wo_b, "rule": "dg"}, rows)                    # wo_b under autograd
+        add({"kind": "v41_fp8_quant", "k": H, "rule": "fi"}, QUANT_WIDE_ROWS)        # MoE backward's FC1 recompute
     add({"kind": "v41_woa_fp8", "groups": cfg.o_groups // tp, "rank": cfg.o_lora_rank,
          "k": heads // cfg.o_groups * D}, rows)                                       # wo_a
 
@@ -188,6 +201,8 @@ def grid(row: dict, m: int, *, every: bool = False) -> list:
     """One representative row count for every row class up to covered(m) (``every``: every row count instead)."""
     if row["kind"] in EVERY_M:
         return list(range(1, m + 1))
+    if row["kind"] in WARP_LAYOUTS:
+        return [r for r in (GRID, QUANT_WIDE_ROWS) if r <= m]
     if row["kind"] not in M_DEPENDENT:
         return [1]
     if every:
@@ -267,6 +282,10 @@ def _launch(row: dict, m: int, pool: dict, device, cfg) -> None:
         else:
             fp8.project_codes(zeros(m, k, dtype=torch.float8_e4m3fn), fp8.packed_scales(m, k, device), w,
                               row["segments"], out_dtype=out_dtype)
+        return
+    if kind == "v41_fp8_quant":
+        from isoexec.ops.mm.deepseek_fp8_sm100 import ops as fp8
+        fp8.quantize(zeros(m, row["k"]), row["rule"])
         return
     if kind == "v41_woa_fp8":
         from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops as aops

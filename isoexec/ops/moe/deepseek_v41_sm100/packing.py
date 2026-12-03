@@ -9,7 +9,8 @@ form: per-holder masters -> their packed alias, the gradient returned as per-hol
 Holders that another owner placed (a trainer's data-parallel buffer slices) are not re-pointed: ``stacked``
 gives the operand as a stacked copy that carries its source parameters, and a training op saves it with
 ``save_operands`` (the parameters, not the copy; ``saved_operands`` re-stacks the same bytes in backward), so
-no layer keeps a copy of its experts from its forward until its backward.
+no layer keeps a copy of its experts from its forward until its backward. An op that never reads the masters' values
+(the low-bit trainer differentiates at the decoded codes) takes ``gradient_sink`` instead: no copy at all.
 """
 from __future__ import annotations
 
@@ -75,6 +76,18 @@ class Stack(torch.autograd.Function):
         return (None, *out)
 
 
+class _Sink(torch.autograd.Function):
+    """Per-holder masters -> an operand of ``shape`` whose values nothing reads (zero strides, no copy); the gradient
+    returns as per-holder slices, as ``Stack``'s."""
+
+    @staticmethod
+    def forward(ctx, shape, *params):
+        ctx.shapes = [p.shape for p in params]
+        return params[0].new_zeros(()).expand(shape)
+
+    backward = Stack.backward
+
+
 #: Provenance of a stacked expert operand: per expert, the parameters it was stacked from, in stacking order (the
 #: attribute Qwen's grouped experts set on their stacked operand, ``nn/moe.py`` ``expert_weight_views``).
 EXPERT_PARAMS_ATTR = "_isoexec_expert_params"
@@ -122,5 +135,15 @@ def saved_operands(ctx):
     return out
 
 
-__all__ = ["EXPERT_PARAMS_ATTR", "Stack", "alias_slices", "packed_slices", "save_operands", "saved_operands",
-           "stacked"]
+def gradient_sink(params, shape, per_expert):
+    """The expert operand of an op that differentiates at other values (the low-bit MoE trainer: the decoded release
+    codes) and never reads ``params``: zero strides, no copy, differentiable to ``params`` (their gradients as
+    slices) and tagged with them like ``stacked``."""
+    out = _Sink.apply(tuple(shape), *params)
+    setattr(out, EXPERT_PARAMS_ATTR,
+            tuple(tuple(params[i:i + per_expert]) for i in range(0, len(params), per_expert)))
+    return out
+
+
+__all__ = ["EXPERT_PARAMS_ATTR", "Stack", "alias_slices", "gradient_sink", "packed_slices", "save_operands",
+           "saved_operands", "stacked"]
