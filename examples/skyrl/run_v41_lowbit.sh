@@ -14,7 +14,8 @@
 # GPUS_PER_NODE with expert parallelism, trainer TP1 and EP over every GPU. Both arms run this layout: native SkyRL's
 # V4.1 attention admits TP1 only. TRAINER_TP > 1 runs IsoExec alone (the sealed rehearsal).
 # Workload (defaults are the four-GPU rehearsal): PROMPTS, SAMPLES, RESPONSE, STEPS, TRAINER_TP, TRAINER_EP, ENGINES,
-# ENGINE_TP, KV_BYTES, MAX_BATCHED_TOKENS.
+# ENGINE_TP, KV_BYTES, MAX_BATCHED_TOKENS. The KV cache is KV_BYTES whatever GPU_MEMORY_UTILIZATION (default 0.8) is;
+# vLLM refuses to start an engine on a card with less free memory than that fraction of it.
 set -euo pipefail
 mode=${1:?expected native or isoexec}
 shift
@@ -45,7 +46,7 @@ ttp=${TRAINER_TP:-1} tep=${TRAINER_EP:-$((nodes * per_node))} engines=${ENGINES:
 if [[ $mode == native ]] && ((ttp != 1)); then
   echo "native SkyRL's DeepSeek-V4.1 attention runs at TP1 only (TRAINER_TP=$ttp)" >&2; exit 2
 fi
-kv=${KV_BYTES:-8589934592} batched=${MAX_BATCHED_TOKENS:-4096}
+kv=${KV_BYTES:-8589934592} batched=${MAX_BATCHED_TOKENS:-4096} util=${GPU_MEMORY_UTILIZATION:-0.8}
 run="$RUN_ROOT/$mode"
 py="$RUNTIME/venv/bin/python"
 if [[ $mode == isoexec ]]; then
@@ -104,7 +105,7 @@ cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DA
   "generator.n_samples_per_prompt=$samples" "generator.sampling_params.max_generate_length=$response"
   "generator.inference_engine.num_engines=$engines" "generator.inference_engine.tensor_parallel_size=$etp"
   generator.inference_engine.pipeline_parallel_size=1 generator.inference_engine.expert_parallel_size=1
-  generator.inference_engine.gpu_memory_utilization=0.8 "generator.inference_engine.max_num_batched_tokens=$batched"
+  "generator.inference_engine.gpu_memory_utilization=$util" "generator.inference_engine.max_num_batched_tokens=$batched"
   generator.inference_engine.enable_prefix_caching=true
   "generator.inference_engine.engine_init_kwargs.kv_cache_memory_bytes=$kv"
   generator.inference_engine.engine_init_kwargs.max_num_seqs=128
