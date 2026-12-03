@@ -363,3 +363,20 @@ def test_verify_on_load_catches_a_changed_object_and_toolchain_header(fake_build
     header.write_text("v2")                                        # a toolchain header edited in place
     with pytest.raises(prebuilt.PrebuiltMissing, match="fails the load check"):
         prebuilt.load_extension(**_args(pkg))
+
+
+def test_the_seal_moves_inductor_compiles_into_the_sealed_process(monkeypatch):
+    """Inductor's compile workers keep the environment their pool started with, so a pool started before the seal
+    would compile past it; the seal makes inductor compile in the process that holds the seal."""
+    from torch._inductor import config as inductor_config
+
+    from isoexec.ops import prebuilt_env
+
+    monkeypatch.setenv(prebuilt_env.ENV_SEAL, "train")
+    monkeypatch.setenv(prebuilt_env.SEALED, "")    # unsealed, and restored after the test
+    monkeypatch.setattr(inductor_config, "compile_threads", 32)
+    assert not prebuilt_env.seal("serve")
+    assert inductor_config.compile_threads == 32
+    assert prebuilt_env.seal("train")
+    assert os.environ[prebuilt_env.SEALED] == "train"
+    assert inductor_config.compile_threads == 1

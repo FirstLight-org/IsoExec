@@ -113,10 +113,15 @@ def seal_points() -> tuple:
 
 def seal(point: str) -> bool:
     """Forbid DeepGEMM and Triton JIT compiles from here on when ``ISOEXEC_DG_JIT_SEAL`` names ``point`` (no-op
-    otherwise)."""
+    otherwise). Inductor compiles a ``torch.compile`` region's Triton kernels in a pool of worker processes, which
+    keep the environment they started with. A pool started before this point would compile past the seal, so from
+    here on inductor compiles in this process, where the cache manager refuses the kernel."""
     if point not in seal_points() or os.environ.get(SEALED):
         return False
     os.environ[SEALED] = point
+    from torch._inductor import config as inductor_config
+
+    inductor_config.compile_threads = 1
     return True
 
 
