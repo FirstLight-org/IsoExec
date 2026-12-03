@@ -9,12 +9,50 @@
 // Backward (trainer; not part of the twin recipe):
 //   dx = rn_bf16( mul.rn(dy, sg) )
 //   dg = rn_bf16( mul.rn(mul.rn(dy, x), mul.rn(sg, sub.rn(1, sg))) )
+//
+// Launch (execution only). The Blackwell build (sm_100a: __CUDA_ARCH_LIST__ names the build's single -gencode
+// family in the host and the device pass) launches the forward kernels as programmatic dependents: a CTA may
+// become resident while the stream's previous kernel still runs, and its first instruction waits for that
+// kernel's completion and the visibility of its writes (griddepcontrol.wait), then lets the next kernel launch.
+// The sm_90a build compiles none of it.
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1000
+#define GATE_PDL 1
+#include <c10/cuda/CUDAException.h>
+#else
+#define GATE_PDL 0
+#endif
+
 namespace hetero_gate {
 namespace {
+
+#if GATE_PDL
+__device__ __forceinline__ void pdl_begin() {  // the previous grid's writes are visible from here on
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+#endif
+
+template <class... Params, class... Args>
+void launch_fwd(void (*kernel)(Params...), int blocks, int threads, cudaStream_t stream, Args... args) {
+#if GATE_PDL
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(blocks);
+  cfg.blockDim = dim3(threads);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, args...));
+#else
+  kernel<<<blocks, threads, 0, stream>>>(args...);
+#endif
+}
 
 __device__ __forceinline__ float lo(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
@@ -35,6 +73,9 @@ __device__ __forceinline__ uint32_t gate_pair(uint32_t xw, uint32_t gw) {
 // rows x cols8 groups of 8 bf16; row r's group c of an operand is at r * ld8 + c. Output contiguous.
 __global__ void gate_rows_vec8(const uint4 *__restrict__ x8, const uint4 *__restrict__ g8, uint4 *__restrict__ o8,
                                int64_t rows, int64_t cols8, int64_t ldx8, int64_t ldg8) {
+#if GATE_PDL
+  pdl_begin();
+#endif
   const int64_t n8 = rows * cols8;
   const int64_t stride = int64_t(blockDim.x) * gridDim.x;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += stride) {
@@ -51,6 +92,9 @@ __global__ void gate_rows_vec8(const uint4 *__restrict__ x8, const uint4 *__rest
 
 __global__ void gate_scalar(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ g,
                             __nv_bfloat16 *__restrict__ out, int64_t n) {
+#if GATE_PDL
+  pdl_begin();
+#endif
   const int64_t stride = int64_t(blockDim.x) * gridDim.x;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
     out[i] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(x[i]), sigmoid_rn(__bfloat162float(g[i]))));
@@ -119,16 +163,15 @@ bool launch_gate_rows(const __nv_bfloat16 *x, const __nv_bfloat16 *g, __nv_bfloa
     return false;
   if (rows <= 0 || cols <= 0)
     return true;
-  gate_rows_vec8<<<blocks_for(rows * (cols / 8)), kThreads, 0, stream>>>(
-      reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(g), reinterpret_cast<uint4 *>(out), rows,
-      cols / 8, ldx / 8, ldg / 8);
+  launch_fwd(gate_rows_vec8, blocks_for(rows * (cols / 8)), kThreads, stream, reinterpret_cast<const uint4 *>(x),
+             reinterpret_cast<const uint4 *>(g), reinterpret_cast<uint4 *>(out), rows, cols / 8, ldx / 8, ldg / 8);
   return true;
 }
 
 void launch_gate(const __nv_bfloat16 *x, const __nv_bfloat16 *g, __nv_bfloat16 *out, int64_t n,
                  cudaStream_t stream) {
   if (n > 0)
-    gate_scalar<<<blocks_for(n), kThreads, 0, stream>>>(x, g, out, n);
+    launch_fwd(gate_scalar, blocks_for(n), kThreads, stream, x, g, out, n);
 }
 
 bool launch_gate_bwd_rows(const __nv_bfloat16 *dy, const __nv_bfloat16 *x, const __nv_bfloat16 *g,

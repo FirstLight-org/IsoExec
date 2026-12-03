@@ -3,6 +3,8 @@ Elementwise: the schedule policy has nothing to schedule (asserted as a statemen
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from isoexec.core import op_class_env as env
@@ -38,6 +40,10 @@ def test_the_source_states_every_rounding_point_and_is_arch_portable():
     code = "\n".join(line.split("//")[0] for line in cu.splitlines())
     for banned in ("wgmma", "tcgen05", "mma.sync", "__fdividef", "__CUDA_ARCH__", "fmaf("):
         assert banned not in code, banned
+    # the one arch-conditional part is the launch (PDL on the sm_100a build): nothing numeric inside it
+    for block in re.findall(r"#if \w+_PDL\n(.*?)#(?:else|endif)", code, re.S):
+        assert "_rn(" not in block and "exp" not in block and any(
+            k in block for k in ("griddepcontrol", "cudaLaunchKernelEx", "pdl_begin();")), block
     assert "__fdiv_rn(g, __fadd_rn(1.0f, expf(-g)))" in code and "__fmul_rn(" in code and "__fadd_rn(" in code
     assert len(recipe.digest()) == 24 and recipe.digest() == hs.recipe_digest(recipe.constants(), recipe.source_digest())
 

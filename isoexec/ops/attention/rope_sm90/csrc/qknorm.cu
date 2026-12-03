@@ -17,6 +17,12 @@
 // a segment tree in the row leader.
 //
 // Backward v2 keeps the dInput calculus and uses a fixed FP32 dWeight fold.
+//
+// Launch (execution only). The Blackwell build (sm_100a: __CUDA_ARCH_LIST__ names the build's single -gencode
+// family in the host and the device pass) launches the forward kernel as a programmatic dependent: a CTA may
+// become resident while the stream's previous kernel still runs, and its first instruction waits for that
+// kernel's completion and the visibility of its writes (griddepcontrol.wait), then lets the next kernel launch.
+// The sm_90a build compiles none of it.
 #include "common.cuh"
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -28,7 +34,38 @@
 
 using namespace rope_sm90;
 
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1000
+#define QKNORM_PDL 1
+#else
+#define QKNORM_PDL 0
+#endif
+
 namespace {
+
+#if QKNORM_PDL
+__device__ __forceinline__ void pdl_begin() {  // the previous grid's writes are visible from here on
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+#endif
+
+template <class... Params, class... Args>
+void launch_fwd(void (*kernel)(Params...), dim3 grid, int threads, cudaStream_t stream, Args... args) {
+#if QKNORM_PDL
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = dim3(threads);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, args...));
+#else
+  kernel<<<grid, threads, 0, stream>>>(args...);
+#endif
+}
 
 constexpr int DW_GROUP_SHIFT = 4;
 
@@ -81,6 +118,9 @@ __global__ void qknorm_fwd(const T *q, const T *k, T *qo, T *ko, const W *wq,
                            const __grid_constant__ Rows rk,
                            const __grid_constant__ Positions P, int rot,
                            float eps) {
+#if QKNORM_PDL
+  pdl_begin();
+#endif
   constexpr int U = 1 << LOGU, D = 2 * U, SEGS = U / 32;
   constexpr int RPB = LOGU >= 7 ? 1 : (128 >> LOGU);
   const int heads = rq.heads + rk.heads;
@@ -385,10 +425,10 @@ qknorm_rope_forward(const at::Tensor &q_in, const at::Tensor &k_in,
   const bool w32 = wq.scalar_type() == at::kFloat;
   float eps32 = float(eps);
 #define FWD(TT, WW, ZC, L)                                                     \
-  qknorm_fwd<TT, WW, ZC, L, MR><<<grid, 128, 0, stream>>>(                     \
-      ptr<const TT>(q), ptr<const TT>(k), ptr<TT>(qo), ptr<TT>(ko),            \
-      ptr<const WW>(wq), ptr<const WW>(wk), ptr<float>(inv), rq, rk, P,        \
-      int(rot), eps32)
+  launch_fwd(qknorm_fwd<TT, WW, ZC, L, MR>, grid, 128, stream,                 \
+             ptr<const TT>(q), ptr<const TT>(k), ptr<TT>(qo), ptr<TT>(ko),     \
+             ptr<const WW>(wq), ptr<const WW>(wk), ptr<float>(inv), rq, rk, P, \
+             int(rot), eps32)
 #define BY_MR(TT, WW, ZC, L)                                                   \
   do {                                                                         \
     if (mrope) {                                                               \

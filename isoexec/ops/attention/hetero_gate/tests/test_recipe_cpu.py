@@ -3,6 +3,8 @@ digest. Elementwise: the schedule policy has nothing to schedule. Builds nothing
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from isoexec.core import op_class_env as env
@@ -38,10 +40,13 @@ def test_the_source_states_every_rounding_point_and_is_arch_portable():
     code = "\n".join(line.split("//")[0] for line in cu.splitlines())
     for banned in ("wgmma", "tcgen05", "mma.sync", "__fdividef", "__CUDA_ARCH__", "fmaf", " / (", "132"):
         assert banned not in code, banned
+    # the one arch-conditional part is the launch (PDL on the sm_100a build): nothing numeric inside it
+    for block in re.findall(r"#if \w+_PDL\n(.*?)#(?:else|endif)", code, re.S):
+        assert "_rn(" not in block and "exp" not in block and any(
+            k in block for k in ("griddepcontrol", "cudaLaunchKernelEx", "pdl_begin();")), block
     assert "__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g)))" in code
     assert "__fmul_rn(lo(xw), sigmoid_rn(lo(gw)))" in code
     # no bare float operator on a value path: every float product / sum / quotient is an intrinsic
-    import re
     assert not re.search(r"\b(?:sg|dy|x|g|dx|dg)\s*[*+/-]\s*(?:sg|dy|x|g|1\.0f)\b", code)
     assert len(recipe.digest()) == 24 and recipe.digest() == hs.recipe_digest(recipe.constants(), recipe.source_digest())
     assert recipe.BINDING in recipe.source_files()

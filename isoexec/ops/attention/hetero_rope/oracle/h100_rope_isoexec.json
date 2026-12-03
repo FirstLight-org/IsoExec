@@ -6,7 +6,7 @@
   "torch": "2.14.0+cu130"
  },
  "recipe": {
-  "digest": "89e4693e0d38b7a007ea9162",
+  "digest": "d06f4d1c99f05371f8585bd5",
   "recipe": "hetero_qk_norm_rope_v1",
   "version": 1
  },

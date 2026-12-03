@@ -6,7 +6,7 @@
   "torch": "2.14.0+cu130"
  },
  "recipe": {
-  "digest": "a9ea0641ce0edb437b4d4b6a",
+  "digest": "d42880162430aba3aa441077",
   "recipe": "hetero_silu_mul_v1",
   "version": 1
  },

@@ -9,6 +9,25 @@
 namespace norms_sm90 {
 namespace {
 
+// One CTA launch; on the Blackwell build a programmatic dependent (fwd.cuh, "Launch").
+template <class... Params, class... Args>
+void launch(void (*kernel)(Params...), int64_t blocks, int threads, cudaStream_t stream, Args... args) {
+#if NORMS_PDL
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(blocks);
+  cfg.blockDim = dim3(threads);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, args...));
+#else
+  kernel<<<dim3(blocks), threads, 0, stream>>>(args...);
+#endif
+}
+
 struct FwdArgs {
   const __nv_bfloat16 *x, *r;
   int64_t sx, sr;
@@ -23,12 +42,13 @@ template <int K, int L, int MODE, bool WF, bool RES>
 void run_rms(const FwdArgs &a) {
   int th = fwd_threads({L, K}, a.M), rpb = th / L;
   int64_t blocks = (a.M + rpb - 1) / rpb;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if constexpr (RES)
-    add_rms_fwd<K, L, MODE, WF, true><<<dim3(blocks), th, 0, at::cuda::getCurrentCUDAStream()>>>(
-        a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
+    launch(add_rms_fwd<K, L, MODE, WF, true>, blocks, th, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out,
+           a.rstd, a.M, rpb, a.eps);
   else
-    rms_fwd<K, L, MODE, WF, RES, true><<<dim3(blocks), th, 0, at::cuda::getCurrentCUDAStream()>>>(
-        a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
+    launch(rms_fwd<K, L, MODE, WF, RES, true>, blocks, th, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out,
+           a.rstd, a.M, rpb, a.eps);
 }
 
 struct GatedArgs {
@@ -47,13 +67,13 @@ template <int K, int L, int MODE, bool WF>
 void run_gated(const GatedArgs &a) {
   int th = fwd_threads({L, K}, a.M), rpb = th / L;
   int64_t blocks = (a.M + rpb - 1) / rpb;
-  auto stream = at::cuda::getCurrentCUDAStream();
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (a.zaligned)
-    gated_fwd<K, L, MODE, WF, true, true><<<dim3(blocks), th, 0, stream>>>(
-        a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, rpb, a.eps);
+    launch(gated_fwd<K, L, MODE, WF, true, true>, blocks, th, stream, a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out,
+           a.rstd, a.M, a.hv, rpb, a.eps);
   else
-    gated_fwd<K, L, MODE, WF, true, false><<<dim3(blocks), th, 0, stream>>>(
-        a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, rpb, a.eps);
+    launch(gated_fwd<K, L, MODE, WF, true, false>, blocks, th, stream, a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out,
+           a.rstd, a.M, a.hv, rpb, a.eps);
 }
 
 // Instantiated widths: L=32 for N in {256,512,768,1024,2048,4096,5120,6144,8192}; L=16 for {128,384}.

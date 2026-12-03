@@ -102,6 +102,10 @@ def test_the_source_is_arch_portable_and_digested():
     text = "".join(p.read_text() for p in recipe.source_files() if p.suffix != ".py")
     for banned in ("wgmma", "tcgen05", "mma.sync", "__fdividef", "__CUDA_ARCH__", "cutlass", "fmaf("):
         assert banned not in text, banned
+    # the one arch-conditional part is the launch (PDL on the sm_100a build): nothing numeric inside it
+    for block in re.findall(r"#if \w+_PDL\n(.*?)#(?:else|endif)", text, re.S):
+        assert "_rn(" not in block and "exp" not in block and any(
+            k in block for k in ("griddepcontrol", "cudaLaunchKernelEx", "pdl_begin();")), block
     assert len(recipe.digest()) == 24 and recipe.digest() == hs.recipe_digest(recipe.constants(), recipe.source_digest())
     assert recipe.source_digest() == hs.files_digest(recipe.source_files())
     assert hs.recipe_digest({**recipe.constants(), "accumulators": 128}, recipe.source_digest()) != recipe.digest()

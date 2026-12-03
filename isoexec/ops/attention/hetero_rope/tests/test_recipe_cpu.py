@@ -4,6 +4,8 @@ source == the stated tree, registration on both sides. Builds nothing."""
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pytest
 import torch
@@ -72,6 +74,10 @@ def test_the_bound_kernel_source_is_the_stated_program():
         code = "\n".join(line.split("//")[0] for line in (recipe.CSRC / name).read_text().splitlines())
         for banned in ("wgmma", "tcgen05", "mma.sync", "__fdividef", "__CUDA_ARCH__", "cutlass", "expf", "fmaf"):
             assert banned not in code, (name, banned)
+        # the one arch-conditional part is the launch (PDL on the sm_100a build): nothing numeric inside it
+        for block in re.findall(r"#if \w+_PDL\n(.*?)#(?:else|endif)", code, re.S):
+            assert "_rn(" not in block and "exp" not in block and any(
+                k in block for k in ("griddepcontrol", "cudaLaunchKernelEx", "pdl_begin();")), block
 
 
 def test_the_literal_reference_is_the_stated_dag():

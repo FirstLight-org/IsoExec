@@ -9,10 +9,29 @@
 //   y           = rnd_T(mul.rn(mul.rn(v, rstd), g)),  g = w | add.rn(1, w) | (none: y = rnd_T(mul.rn(v, rstd)))
 // L and K depend on N only (the host picks them from a fixed table). Rows, blocks, threads per CTA
 // and graph shape are execution choices and never enter the arithmetic above.
+//
+// Launch (execution only). The Blackwell build (sm_100a: __CUDA_ARCH_LIST__ names the build's single -gencode
+// family in the host and the device pass) launches these kernels as programmatic dependents: a CTA may become
+// resident while the stream's previous kernel still runs, and its first instruction waits for that kernel's
+// completion and the visibility of its writes (griddepcontrol.wait), then lets the next kernel launch. The
+// sm_90a build compiles none of it.
 #pragma once
 #include "common.cuh"
 
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1000
+#define NORMS_PDL 1
+#else
+#define NORMS_PDL 0
+#endif
+
 namespace norms_sm90 {
+
+#if NORMS_PDL
+__device__ __forceinline__ void pdl_begin() {  // the previous grid's writes are visible from here on
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+#endif
 
 // Weight chunk in fp32 (g), from a bf16 or fp32 weight row.
 template <int MODE, bool WF>
@@ -36,6 +55,9 @@ rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__
         int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
         __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, int64_t M, int rpb,
         float eps) {
+#if NORMS_PDL
+  pdl_begin();
+#endif
   constexpr int C = 8 * K, N = 8 * L * K;
   int64_t row = int64_t(blockIdx.x) * rpb + threadIdx.x / L;
   row = row < M ? row : M - 1; // tail rows of the last block recompute row M-1 (same bits)
@@ -110,6 +132,9 @@ __global__ void
 add_rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
             int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
             __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, int64_t M, int rpb, float eps) {
+#if NORMS_PDL
+  pdl_begin();
+#endif
   constexpr int N = 8 * L * K;
   int64_t row = int64_t(blockIdx.x) * rpb + threadIdx.x / L;
   row = row < M ? row : M - 1;
@@ -177,6 +202,9 @@ __global__ void
 gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ z,
           int64_t szt, int64_t szh, const void *__restrict__ w, __nv_bfloat16 *__restrict__ out,
           float *__restrict__ rstd, int64_t M, int hv, int rpb, float eps) {
+#if NORMS_PDL
+  pdl_begin();
+#endif
   constexpr int C = 8 * K, N = 8 * L * K;
   int64_t row = int64_t(blockIdx.x) * rpb + threadIdx.x / L;
   row = row < M ? row : M - 1;

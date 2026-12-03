@@ -5,12 +5,50 @@
 //   out = rn_bf16( mul.rn(fl32(s), uf) )                 bf16 * bf16 in fp32 opmath, one bf16 round
 // Every op is an explicit round-to-nearest intrinsic (the build passes --fmad=false --ftz=false), and expf
 // is libdevice's, as in ATen. Grid/block shape is an execution choice and never enters the arithmetic.
+//
+// Launch (execution only). The Blackwell build (sm_100a: __CUDA_ARCH_LIST__ names the build's single -gencode
+// family in the host and the device pass) launches the forward kernels as programmatic dependents: a CTA may
+// become resident while the stream's previous kernel still runs, and its first instruction waits for that
+// kernel's completion and the visibility of its writes (griddepcontrol.wait), then lets the next kernel launch.
+// The sm_90a build compiles none of it.
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1000
+#define MLP_PDL 1
+#include <c10/cuda/CUDAException.h>
+#else
+#define MLP_PDL 0
+#endif
+
 namespace mlp_sm90 {
 namespace {
+
+#if MLP_PDL
+__device__ __forceinline__ void pdl_begin() {  // the previous grid's writes are visible from here on
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+#endif
+
+template <class... Params, class... Args>
+void launch_fwd(void (*kernel)(Params...), int blocks, int threads, cudaStream_t stream, Args... args) {
+#if MLP_PDL
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(blocks);
+  cfg.blockDim = dim3(threads);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, args...));
+#else
+  kernel<<<blocks, threads, 0, stream>>>(args...);
+#endif
+}
 
 __device__ __forceinline__ float lo(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
@@ -32,6 +70,9 @@ __device__ __forceinline__ uint32_t silu_mul_pair(uint32_t gw, uint32_t uw) {
 
 __global__ void silu_mul_vec8(const uint4 *__restrict__ g8, const uint4 *__restrict__ u8,
                               uint4 *__restrict__ o8, int64_t n8) {
+#if MLP_PDL
+  pdl_begin();
+#endif
   const int64_t stride = int64_t(blockDim.x) * gridDim.x;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += stride) {
     const uint4 g = __ldg(g8 + i), u = __ldg(u8 + i);
@@ -46,6 +87,9 @@ __global__ void silu_mul_vec8(const uint4 *__restrict__ g8, const uint4 *__restr
 
 __global__ void silu_mul_scalar(const __nv_bfloat16 *__restrict__ g, const __nv_bfloat16 *__restrict__ u,
                                 __nv_bfloat16 *__restrict__ out, int64_t n) {
+#if MLP_PDL
+  pdl_begin();
+#endif
   const int64_t stride = int64_t(blockDim.x) * gridDim.x;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
     const __nv_bfloat16 s = __float2bfloat16_rn(silu_rn(__bfloat162float(g[i])));
@@ -58,6 +102,9 @@ __global__ void silu_mul_scalar(const __nv_bfloat16 *__restrict__ g, const __nv_
 __global__ void silu_mul_rows_vec8(const uint4 *__restrict__ g8, const uint4 *__restrict__ u8,
                                    uint4 *__restrict__ o8, int64_t rows, int64_t cols8, int64_t ldg8,
                                    int64_t ldu8) {
+#if MLP_PDL
+  pdl_begin();
+#endif
   const int64_t n8 = rows * cols8;
   const int64_t stride = int64_t(blockDim.x) * gridDim.x;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += stride) {
@@ -150,14 +197,13 @@ void launch_silu_mul(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_bfloat
     const int64_t n8 = n / 8;
     int64_t blocks = (n8 + kThreads - 1) / kThreads;
     blocks = blocks < kMaxBlocks ? blocks : kMaxBlocks;
-    silu_mul_vec8<<<int(blocks), kThreads, 0, stream>>>(reinterpret_cast<const uint4 *>(g),
-                                                       reinterpret_cast<const uint4 *>(u),
-                                                       reinterpret_cast<uint4 *>(out), n8);
+    launch_fwd(silu_mul_vec8, int(blocks), kThreads, stream, reinterpret_cast<const uint4 *>(g),
+               reinterpret_cast<const uint4 *>(u), reinterpret_cast<uint4 *>(out), n8);
     return;
   }
   int64_t blocks = (n + kThreads - 1) / kThreads;
   blocks = blocks < kMaxBlocks ? blocks : kMaxBlocks;
-  silu_mul_scalar<<<int(blocks), kThreads, 0, stream>>>(g, u, out, n);
+  launch_fwd(silu_mul_scalar, int(blocks), kThreads, stream, g, u, out, n);
 }
 
 bool launch_silu_mul_rows(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_bfloat16 *out, int64_t rows,
@@ -169,10 +215,8 @@ bool launch_silu_mul_rows(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_b
   const int64_t cols8 = cols / 8, n8 = rows * cols8;
   int64_t blocks = (n8 + kThreads - 1) / kThreads;
   blocks = blocks < kMaxBlocks ? blocks : kMaxBlocks;
-  silu_mul_rows_vec8<<<int(blocks), kThreads, 0, stream>>>(reinterpret_cast<const uint4 *>(g),
-                                                          reinterpret_cast<const uint4 *>(u),
-                                                          reinterpret_cast<uint4 *>(out), rows, cols8,
-                                                          ldg / 8, ldu / 8);
+  launch_fwd(silu_mul_rows_vec8, int(blocks), kThreads, stream, reinterpret_cast<const uint4 *>(g),
+             reinterpret_cast<const uint4 *>(u), reinterpret_cast<uint4 *>(out), rows, cols8, ldg / 8, ldu / 8);
   return true;
 }
 
