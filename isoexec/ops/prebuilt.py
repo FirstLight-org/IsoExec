@@ -45,6 +45,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -647,7 +648,15 @@ def _build_one(label: str) -> dict:
                 "seconds": round(time.monotonic() - start, 1), "timers": load_timers.snapshot()}
     except Exception as exc:  # noqa: BLE001 -- reported per extension
         return {"label": label, "state": "FAILED", "seconds": round(time.monotonic() - start, 1),
-                "error": f"{type(exc).__name__}: {str(exc)[-1500:]}"}
+                "error": build_error(exc)}
+
+
+def build_error(exc: BaseException) -> str:
+    """A failed build in a line: the compiler's ``error`` lines and ninja's ``FAILED:`` targets when the message
+    has any (the tail of a ninja log is often another file's warning), else the message's tail."""
+    text = str(exc)
+    lines = [ln.strip() for ln in text.splitlines() if re.search(r"\berror\b|^FAILED:", ln.strip())]
+    return f"{type(exc).__name__}: {' | '.join(lines[:4]) if lines else text[-1500:]}"
 
 
 # ----------------------------------------------------------------------------------------------- manifest

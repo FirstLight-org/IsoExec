@@ -363,3 +363,15 @@ def test_verify_on_load_catches_a_changed_object_and_toolchain_header(fake_build
     header.write_text("v2")                                        # a toolchain header edited in place
     with pytest.raises(prebuilt.PrebuiltMissing, match="fails the load check"):
         prebuilt.load_extension(**_args(pkg))
+
+
+def test_a_failed_build_reports_the_compiler_error_not_the_log_tail():
+    log = ("Error building extension 'isoexec_dsa_attn_sm100_cuda': [1/4] nvcc ... leaf_h64.cu\n"
+           "FAILED: [code=255] leaf_h64.cuda.o\n"
+           "ptxas /tmp/x.ptx, line 48282; error   : Unexpected instruction types specified for 'cvt'\n"
+           "[2/4] nvcc ... sink.cu\n"
+           "nvcc warning : incompatible redefinition for option 'ftz', the last value of this option was used\n")
+    msg = prebuilt.build_error(RuntimeError(log))
+    assert msg.startswith("RuntimeError: FAILED: [code=255] leaf_h64.cuda.o | ptxas /tmp/x.ptx")
+    assert "Unexpected instruction types" in msg and "ftz" not in msg
+    assert prebuilt.build_error(ValueError("no compiler output")) == "ValueError: no compiler output"
