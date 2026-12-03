@@ -55,15 +55,17 @@ Q_NVFP4_KV = Quantizer(
 
 REQUANT_FP8_32X32 = Quantizer(
     "requant_fp8_32x32", 32 * 32, "e4m3", "ue8m0",
-    "ue8m0_pow2_sticky_v1, Q = 448: e_new = min{e : amax <= Q 2^e}; keep e_prev when amax == 0 or "
-    "Q/2 2^e_prev <= amax <= Q 2^e_prev; code = rn_e4m3(m * 2^-e)",
-    "the release's FP8 weight bytes (requant(decode(release)) == release)",
+    "native SkyRL's export of the BF16 weight, Q = 448: s = 2^ceil(log2(clamp(amax / Q, 2^-127, 2^127))) (1 for a zero "
+    "block); code = e4m3(x / s) (PyTorch's cast: nearest even, saturating, -0 kept)",
+    "megatron-bridge quantize_fp8_e4m3fn_like_scale (block 32, E8M0 scale) as SkyRL's V4.1 bridge calls it at weight sync",
     ())
 
 REQUANT_FP4_1X32 = Quantizer(
     "requant_fp4_1x32", 32, "e2m1", "ue8m0",
-    "ue8m0_pow2_sticky_v1, Q = 6; codes keep the sign of zero; low nibble = even K",
-    "the release's FP4 expert bytes",
+    "native SkyRL's export of the BF16 weight, Q = 6, the same scale rule per 1 x 32 block along K; code = "
+    "bucketize(|x / s|, [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5]) (ties to the smaller magnitude), sign for x / s < 0 "
+    "(-0 -> +0); low nibble = even K",
+    "megatron-bridge quantize_mxfp4_e2m1_like_scale (E8M0 scale) as SkyRL's V4.1 bridge calls it for routed experts",
     ())
 
 QUANTIZERS = {q.name: q for q in (Q_FI, Q_DG, Q_ATTN, Q_NVFP4_KV, REQUANT_FP8_32X32, REQUANT_FP4_1X32)}
