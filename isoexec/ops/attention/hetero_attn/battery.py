@@ -11,6 +11,8 @@ raised together at the end (``Failures``).
                 mixed lengths, paged caches with hostile garbage, signed-zero values, q_len </>/= k_len, SEG and
                 exp-variant sweeps, batch composition
 ``capture``     CUDA-graph capture of the two cores, replayed over other lengths and block tables
+``decode_skewed`` large decode steps with a few long sequences among many short ones (the engine's), head dim
+                256, against the vendored reference: on sm_100a the hybrid launch's ownership and its switches
 ``scenarios``   IsoExec's variable-length scenarios; compared with the Hopper-written twin bundle when present
 """
 
@@ -690,6 +692,14 @@ OWNERSHIP_SWITCHES = {
     "sm100": (("set_varlen_compact", 0, 1), ("set_varlen_compact", 2, 1), ("set_varlen_max_group", 2, 16),
               ("set_varlen_persist_causal", 2, 0)),
 }
+#: (decode module switch, value, default), the same contract for the decode module (one source for sm_90a and
+#: sm_100a): on sm_100a, whether a head-dim-256 work item runs in one CTA (the leaf) or in a cluster of 2 / 4 / 8 / 16
+#: CTAs (the split leaf: tiles' S and P by owner, O by feature slice); the default (0) picks by work-item count.
+DECODE_OWNERSHIP_SWITCHES = {
+    "sm90": (),
+    "sm100": (("set_split", -1, 0), ("set_split", 2, 0), ("set_split", 4, 0), ("set_split", 8, 0),
+              ("set_split", 16, 0)),
+}
 OWNERSHIP_GEOMETRIES = ((8, 2, VARLEN_SHORT, True), (12, 2, VARLEN_SHORT, False), (12, 2, VARLEN_SHORT, True, 256),
                         (6, 1, VARLEN_SHORT, False, 256), (8, 2, VARLEN_LENS, False), (6, 1, VARLEN_LENS, False, 256))
 
@@ -697,13 +707,15 @@ OWNERSHIP_GEOMETRIES = ((8, 2, VARLEN_SHORT, True), (12, 2, VARLEN_SHORT, False)
 def ownership(side: Side, *, geometries=OWNERSHIP_GEOMETRIES, progress=None) -> dict:
     """``in_kernel`` (kernel == literal reference, bitwise) again with each ownership switch of this side's prefill
     kernel forced away from its default: unpacked and packed GQA, fold and split of multi-segment rows, the
-    per-row O store, the CTA mappings."""
+    per-row O store, the CTA mappings; then each of the decode module's (DECODE_OWNERSHIP_SWITCHES)."""
     t = _Tally("ownership switches (attention)")
-    mod = side.arch_ext_v2()
     done = []
-    for name, value, default in OWNERSHIP_SWITCHES[side.arch]:
+    switches = [("", side.arch_ext_v2, sw) for sw in OWNERSHIP_SWITCHES[side.arch]]
+    switches += [("decode.", side.decode_ext_v2, sw) for sw in DECODE_OWNERSHIP_SWITCHES[side.arch]]
+    for prefix, module, (name, value, default) in switches:
+        mod = module()
         if not hasattr(mod, name):
-            t.bad.append(f"{name}:missing_from_the_module")
+            t.bad.append(f"{prefix}{name}:missing_from_the_module")
             continue
         getattr(mod, name)(value)
         try:
@@ -712,13 +724,87 @@ def ownership(side: Side, *, geometries=OWNERSHIP_GEOMETRIES, progress=None) -> 
                 t.checks += out["checks"]
             except Failures as e:
                 t.checks += 1
-                t.bad.append(f"{name}({value}): {str(e)[:600]}")
+                t.bad.append(f"{prefix}{name}({value}): {str(e)[:600]}")
         finally:
             getattr(mod, name)(default)
-        done.append(f"{name}({value})")
+        done.append(f"{prefix}{name}({value})")
         if progress is not None:
-            progress(f"  attention ownership {name}({value}): {t.checks} checks so far, {len(t.bad)} failed")
+            progress(f"  attention ownership {prefix}{name}({value}): {t.checks} checks so far, {len(t.bad)} failed")
     return t.done(switches=done)
+
+
+#: Large skewed decode steps, head dim 256 at the 27B rank geometries: (Hq, Hkv, batch, query tokens per sequence).
+#: On sm_100a the decode module serves such a step with the hybrid launch (decode/ext.cu hybrid_threshold: the
+#: longest sequences in split-leaf clusters, the rest in the leaf, as two grids at once); elsewhere with the leaf.
+DECODE_SKEWED_GEOMETRIES = ((24, 4, 128, 1), (12, 2, 128, 1), (6, 1, 128, 1), (12, 2, 200, 1), (12, 2, 96, 2),
+                            (6, 1, 160, 2))
+#: decode module switches each step also runs under, forced away from the default: (switch, value, default)
+DECODE_SKEWED_SWITCHES = {"sm90": (), "sm100": (("set_hybrid", 0, 1), ("set_split", -1, 0))}
+
+
+def skewed_lens(B: int, seed: int) -> list[int]:
+    """Key counts of a skewed decode step: log-uniform over 16 .. 3200 keys (an engine's prompt lengths plus the
+    generated tokens), in shuffled order, with a few at the key-tile borders and the hybrid plan's 16-tile floor."""
+    rng = np.random.default_rng(seed)
+    lens = [int(16 * 200 ** u) for u in rng.random(B)]
+    for i, L in enumerate((3200, 1024, 1025, 1, 64, 65, 2111)):
+        lens[(7 * i + seed) % B] = L
+    return lens
+
+
+def hybrid_long(k_lens, Hkv: int, sms: int, *, alpha10: int = 20, cap: int = 32, min_tiles: int = 16) -> int:
+    """How many sequences the sm_100a hybrid plan (decode/ext.cu hybrid_threshold, default constants) gives the
+    split clusters, for a one-query-per-row decode step at head dim 256 (key tile 64) under one segment; for the
+    record only (the plan is ownership)."""
+    tiles = [-(-int(L) // 64) for L in k_lens]
+    tot, mx = sum(tiles), max(tiles)
+    T0 = max(min_tiles, -(-(alpha10 * tot * Hkv) // (20 * sms)))
+    K = cap // Hkv
+    if mx <= T0 or K <= 0:
+        return 0
+    T = next(T for T in range(T0, mx + 1) if sum(t > T for t in tiles) <= K)
+    return sum(t > T for t in tiles) if T < mx else 0
+
+
+def decode_skewed(side: Side, *, geometries=DECODE_SKEWED_GEOMETRIES, progress=None) -> dict:
+    """Skewed decode steps (``skewed_lens``; one or two queries per sequence) through the decode kernel and ``auto``
+    over a paged cache with hostile garbage == the vendored reference, bitwise, ``out`` and ``lse``, under the
+    default dispatch and each of ``DECODE_SKEWED_SWITCHES`` (hybrid launch off; the leaf only)."""
+    t = _Tally("skewed decode batches (attention)")
+    dim, scale = 256, 256 ** -0.5
+    dec = side.decode_ext_v2()
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    calls = long_seqs = 0
+    for gi, (Hq, Hkv, B, ql) in enumerate(geometries):
+        k_lens = [max(ql, L) for L in skewed_lens(B, seed=gi)]
+        q_lens = [ql] * B
+        _, k, v, _ = corpus.packed(k_lens, Hq, Hkv, seed=7_500_003 * (gi + 1), D=dim)
+        q = corpus.packed([sum(q_lens)], Hq, Hkv, seed=7_600_003 * (gi + 1), D=dim)[0]
+        want_o, want_l = dense_reference(side, q, k, v, q_lens, k_lens, scale)
+        kc, vc, table = corpus.paged(k, v, k_lens, 128, seed=gi, garbage="hostile", stacked=True)
+        if side.arch == "sm100":
+            long_seqs += hybrid_long(k_lens, Hkv, sms)
+        for name, value, default in ((None, None, None),) + DECODE_SKEWED_SWITCHES[side.arch]:
+            if name is not None:
+                if not hasattr(dec, name):
+                    t.bad.append(f"decode.{name}:missing_from_the_module")
+                    continue
+                getattr(dec, name)(value)
+            try:
+                for impl in ("decode", "auto"):
+                    o, lse = varlen_paged(side, q, kc, vc, table, q_lens, k_lens, scale, impl=impl)
+                    calls += 1
+                    label = f"h{Hq}x{Hkv}:B{B}:q{ql}:{name or 'default'}{'' if name is None else f'({value})'}:{impl}"
+                    t.eq(o, want_o, f"{label}:out")
+                    t.eq(lse, want_l, f"{label}:lse")
+            finally:
+                if name is not None:
+                    getattr(dec, name)(default)
+        if progress is not None:
+            progress(f"  attention skewed decode h{Hq}x{Hkv} B{B} q{ql}: {t.checks} checks so far, {len(t.bad)} failed")
+        del k, v, q, kc, vc, table
+        torch.cuda.empty_cache()
+    return t.done(geometries=len(geometries), kernel_calls=calls, hybrid_long_sequences=long_seqs)
 
 
 def accuracy(side: Side, *, geometries=((8, 2, 128), (12, 2, 128), (24, 4, 256), (12, 2, 256), (6, 1, 256), (8, 8, 256)),

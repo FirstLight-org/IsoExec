@@ -49,11 +49,17 @@
   },
   {
    "file": "attention/decode/ext.cu",
-   "sha256": "fd4cef6d4f85195acf1ad69efaefbd03e7fab84fdf94b452cbfe6091ac290af7",
+   "sha256": "f0e03ebbfb35d99b5736123b061879c2da9e660797a036706e826fe98eea412c",
    "upstream_path": "kernels/attention/decode/ext.cu",
    "upstream_sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
    "status": "modified",
-   "reason": "IsoExec: variable-length entry point hetero_attn_fwd_varlen (work item = sequence x kv head x segment, K/V tiles by TMA straight from the paged or packed cache, lengths read on the device, CUDA-graph capturable) and head dim 256 (key tile 64). Dense entries kept as wrappers. A sequence with more keys than the host bound max_seqlen_k gets NaN rows (out and lse) instead of a result over truncated segments."
+   "reason": "IsoExec: variable-length entry point hetero_attn_fwd_varlen (work item = sequence x kv head x segment, K/V tiles by TMA straight from the paged or packed cache, lengths read on the device, CUDA-graph capturable) and head dim 256 (key tile 64). Dense entries kept as wrappers. A sequence with more keys than the host bound max_seqlen_k gets NaN rows (out and lse) instead of a result over truncated segments. On sm_100a at head dim 256 (ownership only): the split leaf (split.cuh) when the work items would leave SMs idle, and for a large one-segment step the hybrid launch -- the plan's longest sequences in split-leaf clusters (a programmatic dependent grid of the leaf grid), the rest in the leaf; every CTA derives the plan from the lengths on the device in integer arithmetic (hybrid_threshold)."
+  },
+  {
+   "file": "attention/decode/split.cuh",
+   "sha256": "b844b7984274e531b0a8c9255bc6aa529a25d7d3f8e4fde3ea75f359bead378a",
+   "status": "new",
+   "reason": "IsoExec addition (ownership only): the decode path's split leaf for head dim 256 on sm_100a, used when a call has fewer work items than the SMs, and by the hybrid launch for a large step's longest sequences (cluster z = the plan's z-th long sequence). A work item is served by a cluster of C CTAs: rank r computes S, the row maxima, p / P and the row sums of the tiles u = r mod C (the leaf's operations for those tiles) and the O chain of features [r D/C, (r+1) D/C) over every tile; every CTA runs the lazy-max chain of every row. Row maxima and P with the row sums cross between the cluster's CTAs by bulk copies into a shared-memory ring (integer mbarrier arrivals only); the PV warps meet once per batch of tiles. Same per-element operations and order as the leaf (RECIPE 2.3, 2.4)."
   },
   {
    "file": "attention/reference/ext.cu",

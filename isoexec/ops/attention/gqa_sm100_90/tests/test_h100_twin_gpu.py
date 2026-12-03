@@ -92,7 +92,18 @@ def test_ownership_switches_change_no_bit():
 
     out = battery.ownership(_side(), progress=print)
     print(f"\n[gqa_sm100_90] OWNERSHIP: {out}")
-    assert len(out["switches"]) == 4 and out["checks"] > 4 * 2000
+    assert len(out["switches"]) == 9 and out["checks"] > 9 * 2000
+
+
+def test_skewed_decode_steps_equal_the_reference_under_the_hybrid_launch():
+    """The engine's large decode steps (a few long sequences among many short ones) at the 27B rank geometries:
+    on sm_100a the hybrid launch serves the longest in split-leaf clusters; == the reference, also with it off."""
+    from isoexec.ops.attention.hetero_attn import battery
+
+    out = battery.decode_skewed(_side(), progress=print)
+    print(f"\n[gqa_sm100_90] SKEWED DECODE: {out}")
+    assert out["checks"] == 2 * 2 * 3 * len(battery.DECODE_SKEWED_GEOMETRIES)
+    assert out["hybrid_long_sequences"] >= len(battery.DECODE_SKEWED_GEOMETRIES)
 
 
 @pytest.mark.parametrize("name", ["27B", "V2"])
