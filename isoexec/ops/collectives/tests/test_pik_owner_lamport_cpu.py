@@ -205,6 +205,31 @@ def test_mode_and_capacity(world, rows):
             assert 1 <= g <= cfg.blocks
 
 
+def test_wire_layout_is_the_kernels_addressing():
+    """``wire_layout`` / ``wire_offset`` (for a producer that writes recv1 itself) restate the kernel's addressing:
+    the push and reduce8 offsets, slot_bytes, the generation from ctl[0] modulo kGens."""
+    one = re.sub(r"\s+", " ", CODE)
+    off = "gen * a.gen1 + a.rank * slot + ((li * C + j) * a.N + c) * int64_t(sizeof(Tin))"
+    assert one.count(off) == 2  # lamport_kernel's push and rows_kernel's push
+    assert "rx + r * slot + ((li * C + j) * a.N + c) * int64_t(sizeof(Tin))" in one  # reduce8, rx = recv1 + gen*gen1
+    assert "return mode == 2 ? (M + W - 1) / W : M;" in one
+    assert "return align16(slot_rows(M, W, mode) * C * N * int64_t(sizeof(Tin)));" in one
+    assert "const int gen = int(call % kGens)" in one and "const unsigned long long call = __ldcg(a.ctl);" in one
+    bufs = type("B", (), {"world": 2, "rank": 1, "gen1": 1 << 20, "recv1": [4096, 8192],
+                          "ctl": torch.zeros(8, dtype=torch.int64)})()
+    cfg = type("C", (), {"bufs": bufs})()
+    for mode in (1, 2):
+        lay = OWNER.wire_layout(cfg, 7, 5120, 1, 4, mode)
+        rows = -(-7 // 2) if mode == 2 else 7
+        assert lay["slot_rows"] == rows and lay["slot_bytes"] == -(-(rows * 5120 * 4) // 16) * 16
+        for gen, sender, row, col in ((0, 0, 0, 0), (2, 1, 6, 5112), (1, 0, 5, 8)):
+            li = row // 2 if mode == 2 else row
+            assert OWNER.wire_offset(lay, gen, sender, row, 0, col) == (
+                gen * bufs.gen1 + sender * lay["slot_bytes"] + ((li * 1 + 0) * 5120 + col) * 4)
+    with pytest.raises(ValueError):
+        OWNER.wire_layout(cfg, 7, 5120, 1, 4, 0)
+
+
 def test_decode_batches_fit_the_default_generation():
     cfg = _Cfg(gen=OWNER._DEFAULT_LAMPORT_KB << 10, oneshot=OWNER._DEFAULT_LAMPORT_ONESHOT_BYTES[4])
     for M in (1, 26, 175, 256, 400):

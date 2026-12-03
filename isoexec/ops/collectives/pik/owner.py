@@ -878,6 +878,46 @@ def _lamport_mode(cfg, world: int, M: int, N: int, planes: int, elt: int, root_e
     return 0
 
 
+def wire_layout(cfg, M: int, N: int, planes: int, elt: int, mode: int) -> dict:
+    """The wire receive area (recv1) of one Lamport call of ``mode`` (1 one-shot, 2 two-shot), as a producer other
+    than the kernel's push phase would write it: a row-parallel GEMM epilogue storing the rows a peer reduces
+    straight into that peer's area (the GEMM lane's direct-write proposal). The kernel's own addressing
+    (``csrc/owner_lamport.cu``: ``slot_bytes`` and the push / ``reduce8`` offsets); nothing here is a new protocol.
+
+    - ``recv1[p]``: base of rank p's area, ``generations`` x ``gen_bytes``, symmetric (peer-writable).
+    - ``ctl``: this rank's LOCAL uint64 control words; ``ctl[0]`` counts calls and the call's generation is
+      ``ctl[0] % generations``. The previous Lamport call advances it at its end, so a producer reads it after
+      ``griddepcontrol.wait`` (or plain stream order) behind that call and never writes it. Every rank advances it
+      in lockstep (rank-uniform launches), so the value is the same on every rank.
+    - ``wire_offset(layout, gen, sender, row, plane, col)``: the byte offset, within the RECEIVING rank's area, of
+      sender's element (plane, row, col): ``gen * gen_bytes + sender * slot_bytes + ((li * planes + plane) * N +
+      col) * elt``, ``li = row // world`` (two-shot) or ``row`` (one-shot); ``slot_bytes`` = ``slot_rows * planes
+      * N * elt`` rounded up to 16, ``slot_rows`` = ceil(M / world) (two-shot) or M (one-shot).
+    - Receivers: two-shot, rank ``row % world`` only; one-shot, every peer. A rank never sends to itself: the kernel
+      reads its own rows from its local staged planes ([planes, M, N]).
+    - Stores: whole 16-byte vectors (8 bf16 / 4 fp32 columns), volatile (relaxed.sys) over NVLink; an element whose
+      bits are the sentinel (all ones) is stored as the canonical NaN (fp32 0x7FFFFFFF, bf16 0x7FFF), which the
+      root's first add makes the same NaN.
+
+    The kernel has no receive-only launch yet (one whose push phase the producer replaced); it comes with a
+    producer that shows the end-to-end gain."""
+    b = cfg.bufs
+    if mode not in (1, 2):
+        raise ValueError(f"wire_layout: mode {mode} is not a protocol mode (1 one-shot, 2 two-shot)")
+    slot_rows = -(-M // b.world) if mode == 2 else M
+    return {"world": b.world, "rank": b.rank, "mode": mode, "M": M, "N": N, "planes": planes, "elt": elt,
+            "recv1": list(b.recv1), "ctl": b.ctl.data_ptr(), "generations": 3, "gen_bytes": b.gen1,
+            "slot_rows": slot_rows, "slot_bytes": -(-(slot_rows * planes * N * elt) // 16) * 16,
+            "sentinel": 0xFF, "canonical_nan": {4: 0x7FFFFFFF, 2: 0x7FFF}[elt]}
+
+
+def wire_offset(layout: dict, gen: int, sender: int, row: int, plane: int, col: int) -> int:
+    """Byte offset of ``sender``'s wire element (plane, row, col) in the receiving rank's recv1 (``wire_layout``)."""
+    li = row // layout["world"] if layout["mode"] == 2 else row
+    return (gen * layout["gen_bytes"] + sender * layout["slot_bytes"]
+            + ((li * layout["planes"] + plane) * layout["N"] + col) * layout["elt"])
+
+
 def _rows(cfg, N: int) -> bool:
     """Whether a protocol-mode call of width N runs the row kernel: Blackwell group, one thread per 8 columns of a
     row (N % 256 == 0: whole warps, the recipe-v1 lanes; N <= 8192: one CTA). Rank-uniform."""
