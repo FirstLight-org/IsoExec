@@ -82,3 +82,39 @@ def test_listing_cli_names_what_the_store_lacks(tmp_path, capsys):
     with pytest.raises(SystemExit):
         ps.main(["--config", str(FIXTURES / "config.json"), "--engine", "4:4", "--max-num-batched-tokens", "4096",
                  "--max-num-seqs", "128", "--dir", str(tmp_path)])        # undeclared: the BF16 actor recipe
+
+
+
+def test_a_signature_runs_and_frees_its_operands_inside_the_scratch_scope(monkeypatch):
+    """Each signature's launches allocate inside the runtime's scratch scope and free their operands before it exits
+    (vLLM's sleep-mode load gives a pool's memory back only once nothing allocates from it)."""
+    import weakref
+
+    import torch
+
+    from isoexec.core import scratch
+
+    log, refs = [], []
+
+    class Operand:
+        pass
+
+    class Scope:
+        def __enter__(self):
+            log.append("enter")
+
+        def __exit__(self, *exc):
+            log.append(("exit", [r() is None for r in refs]))
+            return False
+
+    def launch(row, m, pool, device, cfg):
+        pool[m] = Operand()
+        refs.append(weakref.ref(pool[m]))
+        log.append(("launch", m))
+
+    monkeypatch.setattr(scratch, "_SCOPE", Scope)
+    monkeypatch.setattr(ps, "_launch", launch)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: log.append("empty_cache"))
+    ps._run({"inference": True}, [1, 8], torch.device("cpu"), None)
+    assert log == ["enter", ("launch", 1), ("launch", 8), ("exit", [True, True]), "empty_cache"]

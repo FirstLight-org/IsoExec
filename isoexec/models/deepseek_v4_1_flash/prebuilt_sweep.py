@@ -301,17 +301,21 @@ def _launch(row: dict, m: int, pool: dict, device, cfg) -> None:
 def _run(row: dict, launches: list, device, cfg) -> None:
     """Launch ``row`` at each row count of ``launches`` on zero operands, through the production entry point in the
     signature's own mode (inference mode where the row says so), one launch at a time; the operands are freed after
-    the last one and the allocator's blocks handed back to the driver."""
+    the last one and the allocator's blocks handed back to the driver (inside a scratch scope: also when the runtime
+    routes the load's allocations to a pool, e.g. vLLM's sleep mode)."""
     import torch
+
+    from isoexec.core.scratch import scratch_scope
 
     mode = torch.inference_mode() if row.get("inference", True) else contextlib.nullcontext()
     pool: dict = {}
-    with mode, torch.no_grad():
-        for rows in launches:
-            _launch(row, rows, pool, device, cfg)
-            torch.cuda.synchronize(device)          # a kernel compiled here runs for the first time: one at a time
-    torch.cuda.synchronize(device)
-    pool.clear()
+    with scratch_scope():
+        with mode, torch.no_grad():
+            for rows in launches:
+                _launch(row, rows, pool, device, cfg)
+                torch.cuda.synchronize(device)      # a kernel compiled here runs for the first time: one at a time
+        torch.cuda.synchronize(device)
+        pool.clear()
     torch.cuda.empty_cache()
 
 

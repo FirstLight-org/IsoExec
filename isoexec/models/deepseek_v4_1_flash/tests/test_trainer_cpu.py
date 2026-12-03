@@ -247,6 +247,7 @@ def _source(module, weight_source, groups):
     src = weight_source.IsoExecWeightSource.__new__(weight_source.IsoExecWeightSource)
     src._module, src._groups, src._tp_group, src._pp_group = module, groups, groups.tp, groups.pp
     src._head_name = "head" if hasattr(module, "head") else None
+    src._verify = False
     return src
 
 

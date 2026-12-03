@@ -804,6 +804,18 @@ class V41Layer(_StageMember, Component):
                 commit_weights()
         return n
 
+    def update_rewritten_tensors(self) -> list:
+        """Engine tensors besides the Parameters that a full weight update rewrites before its commit returns (a
+        level-2 sleep discards them instead of saving them): the derived copies ``refresh_derived_weights``
+        re-derives and, once the routed holders are released, the packed routed operands, whose every row the
+        holders' update targets write (``mega_lowbit.RoutedSlot``)."""
+        from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import derived_weight_tensors
+        out = derived_weight_tensors(self)
+        if self.lowbit and self._lowbit_packed is not None and self._lowbit_packed[1] is None:
+            p = self._lowbit_packed[0]
+            out += [*p.l1, *p.l2]
+        return out
+
     def zero_engine_caches(self) -> int:
         return _zero_engine_caches(self.engine_state)
 
@@ -1425,6 +1437,11 @@ class DecoderEntry(_StageMember, Component):
         n = refresh_derived_weights(self)
         self.zero_engine_caches()          # as every row does at an update commit
         return n
+
+    def update_rewritten_tensors(self) -> list:
+        """The derived copies ``refresh_derived_weights`` re-derives at an update commit (``V41Layer``'s)."""
+        from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import derived_weight_tensors
+        return derived_weight_tensors(self)
 
     def zero_engine_caches(self) -> int:
         return _zero_engine_caches(getattr(self, "engine_state", None))

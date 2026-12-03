@@ -4,19 +4,23 @@ vLLM's level-1 sleep copies every byte of the ``weights`` pool to pinned host me
 discards the pool and ``.cpu().clone()``s every ``named_buffer`` instead. Neither fits an IsoExec model:
 
 * the weight stream rewrites every registered Parameter on each update (``VllmModel.finish_weight_update``
-  refuses an update that misses one), so backing those bytes up (level 1) is pure waste -- 98% of the pool;
+  refuses an update that misses one), and the update's commit re-derives the model's derived copies (packed
+  operands, cached weight layouts), so backing those bytes up (level 1) is pure waste -- 98% of the pool;
 * the packed projection / packed expert buffers ARE the Parameters' storage, so stock level 2 copies them
   (pageable, synchronously) although the stream rewrites them, while bytes that no buffer names (tensors held
   by extensions, slot maps allocated outside a module, gaps of mixed segments) are lost.
 
 This module makes level 2 exact. It wraps ``Worker.sleep``/``wake_up``: at a level-2 sleep it computes, per
-``weights``-tagged cumem allocation, the bytes NOT covered by a contiguous registered Parameter of the
-``VllmModel`` (the complement is derived from storage addresses, not from names) and copies exactly those to a
-persistent pinned stash; vLLM's own buffer snapshot is suppressed. At the wake that maps ``weights`` back they
-are restored, so every non-Parameter byte holds what a level-1 sleep would have restored, and every Parameter
-byte is undefined until the next coverage-checked update rewrites it. Until that update finishes, the worker
-refuses to run a forward over scheduled tokens (``check_weights_live``) instead of sampling from discarded
-weights.
+``weights``-tagged cumem allocation, the bytes NOT rewritten by the next full update -- neither a contiguous
+registered Parameter of the ``VllmModel`` nor a tensor the model declares rewritten before the update's commit
+returns (``VllmModel.update_rewritten_tensors``: derived copies, operands that update targets write), less any
+named buffer -- and copies exactly those to a persistent pinned stash (the complement is derived from storage
+addresses, not from names); vLLM's own buffer snapshot is suppressed. The allocations keep their virtual
+addresses (vLLM's cumem unmap / remap), so captured graphs stay valid. At the wake that maps ``weights`` back
+the stash is restored, so every byte the update does not rewrite holds what a level-1 sleep would have restored,
+and every discarded byte is undefined until the next coverage-checked update rewrites it. Until that update
+finishes, the worker refuses to run a forward over scheduled tokens (``check_weights_live``) instead of sampling
+from discarded weights.
 
 Allocations outside the ``weights`` tag keep vLLM's policy (``runtime``/``cudagraph`` backed up, ``kv_cache``,
 ``workspace`` and IsoExec's CPR arena discarded); PIK symmetric memory and NCCL buffers are not in the cumem pool.
@@ -125,6 +129,54 @@ def parameter_ranges(parameters: Iterable[Any]) -> list[tuple[int, int]]:
         lo = int(p.data_ptr())
         ranges.append((lo, lo + p.numel() * p.element_size()))
     return merge_ranges(ranges)
+
+
+def dense_ranges(tensors: Iterable[Any]) -> list[tuple[int, int]]:
+    """Byte ranges of CUDA tensors whose elements fill their span exactly (contiguous in some order of their dims,
+    e.g. a transpose of a contiguous tensor); a tensor with holes or overlaps covers nothing."""
+    ranges = []
+    for t in tensors:
+        if not getattr(t, "is_cuda", False) or t.numel() == 0:
+            continue
+        step = 1
+        for stride, size in sorted((st, sz) for st, sz in zip(t.stride(), t.shape) if sz != 1):
+            if stride != step:
+                break
+            step *= size
+        else:
+            lo = int(t.data_ptr())
+            ranges.append((lo, lo + t.numel() * t.element_size()))
+    return merge_ranges(ranges)
+
+
+def subtract_ranges(ranges: Sequence[tuple[int, int]], minus: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``ranges`` less every byte of ``minus`` (both half-open)."""
+    out, minus = [], merge_ranges(minus)
+    for lo, hi in merge_ranges(ranges):
+        for mlo, mhi in minus:
+            if mhi <= lo or mlo >= hi:
+                continue
+            if mlo > lo:
+                out.append((lo, mlo))
+            lo = max(lo, mhi)
+            if lo >= hi:
+                break
+        if lo < hi:
+            out.append((lo, hi))
+    return out
+
+
+def rewritten_ranges(model) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """``(Parameter ranges, other rewritten ranges)`` of the next full update: contiguous Parameters, and the
+    tensors the model declares rewritten before the update's commit returns, less any byte of a named buffer
+    (which no update writes)."""
+    params = parameter_ranges(p for _n, p in model.named_parameters())
+    declare = getattr(model, "update_rewritten_tensors", None)
+    if not callable(declare):
+        return params, []
+    buffers = dense_ranges(b for _n, b in model.named_buffers())
+    derived = subtract_ranges(dense_ranges(declare()), buffers)
+    return params, subtract_ranges(derived, params)
 
 
 def backup_ranges(allocations: Sequence[tuple[int, int]], covered: Sequence[tuple[int, int]],
@@ -279,9 +331,9 @@ class WeightsDiscardedError(RuntimeError):
 def check_weights_live(model) -> None:
     if weights_discarded(model):
         raise WeightsDiscardedError(
-            "IsoExec engine: the Parameters were discarded by a level-2 sleep and no complete weight update has "
-            "finished since; refusing to run a forward on undefined weights (start_weight_update -> load_weights "
-            "-> finish_weight_update first)")
+            "WEIGHTS_DISCARDED: IsoExec engine: the Parameters, derived copies and packed operands were discarded "
+            "by a level-2 sleep and no complete weight update has finished since; refusing to run a forward on "
+            "undefined weights (start_weight_update -> load_weights -> finish_weight_update first)")
 
 
 def _discard_only_storages() -> set[int]:
@@ -290,6 +342,72 @@ def _discard_only_storages() -> set[int]:
         return discard_only_storages()
     except Exception:  # pragma: no cover
         return set()
+
+
+# ------------------------------------------------------------------------------------ load-time pools
+def _weights_context_allocator():
+    """vLLM's cumem allocator while a ``weights`` pool context is open (sleep mode, inside ``load_model``), else
+    None."""
+    try:
+        from vllm.device_allocator.cumem import CuMemAllocator
+    except Exception:  # pragma: no cover - vLLM absent
+        return None
+    alloc = CuMemAllocator.instance
+    if alloc is None or getattr(alloc, "current_tag", None) != WEIGHTS_TAG:
+        return None
+    return alloc
+
+
+class weights_subpool:
+    """Inside vLLM's ``weights`` context (sleep mode), route the allocations of the block to a fresh pool of the
+    same tag (vLLM's own nested ``use_memory_pool``), which nothing allocates from after the block exits.
+
+    Inside ``load_model`` vLLM routes every allocation to one pool, and PyTorch returns none of a pool's memory to
+    the driver while allocations are routed to it: a load that frees what it allocated (the V4.1 engine releases its
+    routed holders once their packed operands exist; packing and the kernel warm-up allocate temporaries) holds the
+    freed memory until ``load_model`` returns. A pool that is no longer allocated from can give its free segments
+    back at once (vLLM's ``_trim``, which ``use_memory_pool`` runs at exit and ``trim`` runs later), so the load
+    peaks near what it keeps. Outside sleep mode this is a no-op (``pool`` is None).
+    """
+
+    def __init__(self) -> None:
+        self.pool = None
+        self._alloc = None
+        self._ctx = None
+
+    def __enter__(self) -> "weights_subpool":
+        alloc = _weights_context_allocator()
+        if alloc is not None:
+            self._alloc = alloc
+            self._ctx = alloc.use_memory_pool(tag=WEIGHTS_TAG)
+            self._ctx.__enter__()
+            pools = alloc.allocator_and_pools[WEIGHTS_TAG]
+            self.pool = pools[-1][0] if isinstance(pools, list) else pools[0]
+        return self
+
+    def __exit__(self, *exc):
+        if self._ctx is not None:
+            import torch
+
+            torch.cuda.synchronize()        # the exit unmaps free segments; no queued kernel may still use them
+            self._ctx.__exit__(*exc)
+            self._ctx = None
+        return False
+
+    def trim(self) -> int:
+        """Return to the driver the segments of this closed pool whose tensors were all freed; returns their
+        count."""
+        alloc = self._alloc
+        if self.pool is None or alloc is None:
+            return 0
+        if self._ctx is not None:
+            raise RuntimeError("weights_subpool.trim inside its own block: the pool is still allocated from")
+        import torch
+
+        torch.cuda.synchronize()            # a freed tensor may still be read by a queued kernel
+        before = len(alloc.pointer_to_data)
+        alloc._trim(self.pool)
+        return before - len(alloc.pointer_to_data)
 
 
 # ---------------------------------------------------------------------------------------------- hooks
@@ -337,7 +455,8 @@ def _exact_sleep(worker, orig_sleep, level: int):
     gc.collect()
     torch.cuda.empty_cache()
     allocations = _weights_allocations(alloc)
-    covered = parameter_ranges(p for _n, p in model.named_parameters())
+    params, derived = rewritten_ranges(model)
+    covered = merge_ranges(params + derived)
     ranges = backup_ranges(list(allocations.items()), covered)
     device = torch.device("cuda", torch.cuda.current_device())
     saved = stash.save(ranges, allocations, device)
@@ -349,9 +468,10 @@ def _exact_sleep(worker, orig_sleep, level: int):
     mark_discarded(model)
     # One line per sleep / wake: the receipt of what was discarded and what was kept.
     _say(f"level-2 sleep: weights pool {pool / 2**30:.3f} GiB in {len(allocations)} allocations; "
-         f"{sum(h - l for l, h in covered) / 2**30:.3f} GiB Parameter-covered (rewritten by the next update, "
-         f"discarded); {saved / 2**20:.1f} MiB in {len(ranges)} ranges backed up to a pinned stash in "
-         f"{t_save:.3f}s; total sleep {time.perf_counter() - t0:.3f}s")
+         f"{sum(h - l for l, h in params) / 2**30:.3f} GiB of Parameters and {sum(h - l for l, h in derived) / 2**30:.3f}"
+         f" GiB of derived copies and packed operands discarded (rewritten by the next update); "
+         f"{saved / 2**20:.1f} MiB in {len(ranges)} ranges backed up to a pinned stash in {t_save:.3f}s; "
+         f"total sleep {time.perf_counter() - t0:.3f}s")
     return out
 
 
@@ -367,9 +487,8 @@ def _exact_wake(worker, out_tags) -> None:
     t0 = time.perf_counter()
     device = torch.device("cuda", torch.cuda.current_device())
     done, skipped = stash.restore(live, device)
-    _say(f"wake(weights): restored {done / 2**20:.1f} MiB of non-Parameter bytes in "
-         f"{time.perf_counter() - t0:.3f}s ({skipped} ranges of freed allocations skipped); Parameters await "
-         f"the weight update")
+    _say(f"wake(weights): restored {done / 2**20:.1f} MiB of stashed bytes in {time.perf_counter() - t0:.3f}s "
+         f"({skipped} ranges of freed allocations skipped); Parameters and derived copies await the weight update")
 
 
 def _sleep_level(args, kwargs) -> int:
@@ -522,8 +641,9 @@ def install_exact_sleep_hooks() -> bool:
     _gw.Worker.sleep, _gw.Worker.wake_up, _gw.Worker.execute_model = sleep, wake_up, execute_model
     _gw.Worker._ix_exact_sleep = True
     _installed = True
-    _say("INSTALLED: level-2 sleep keeps non-Parameter weights-pool bytes in a pinned stash; Parameters are "
-         "discarded and must be rewritten by a coverage-checked update before the next forward")
+    _say("INSTALLED: level-2 sleep discards the Parameters and the tensors the next update rewrites (derived copies, "
+         "packed operands) and keeps every other weights-pool byte in a pinned stash; a coverage-checked update must "
+         "rewrite them before the next forward")
     return True
 
 
@@ -531,5 +651,6 @@ __all__ = [
     "COALESCE_BYTES", "FLAG", "KV_CACHE_TAG", "cumem_asleep", "install_cache_wake_hook", "Stash", "WeightsDiscardedError", "backup_ranges", "check_weights_live",
     "exact_sleep_enabled", "install_exact_sleep_hooks", "mark_discarded", "mark_restored", "merge_ranges",
     "narrowed_named_buffers",
-    "parameter_ranges", "weights_discarded",
+    "dense_ranges", "parameter_ranges", "rewritten_ranges", "subtract_ranges", "weights_discarded",
+    "weights_subpool",
 ]
