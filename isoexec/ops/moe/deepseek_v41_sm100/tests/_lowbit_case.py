@@ -65,6 +65,17 @@ def pack(ck):
     return mega_lowbit.pack(ck["w13"], ck["s13"], ck["w2"], ck["s2"], ck["sw13"], ck["ss13"], ck["sw2"], ck["ss2"])
 
 
+def codes(ck):
+    """The checkpoint-layout operands per expert in stacking order, shared last, as the low-bit MoE trainer takes them
+    (``lowbit_training``'s ``codes``: ``((w1, s1), (w3, s3), (w2, s2))``, views of ``ck``)."""
+    I = ck["w13"].shape[1] // 2
+    out = [((ck["w13"][e, :I], ck["s13"][e, :I]), (ck["w13"][e, I:], ck["s13"][e, I:]), (ck["w2"][e], ck["s2"][e]))
+           for e in range(ck["w13"].shape[0])]
+    out.append(((ck["sw13"][:I], ck["ss13"][:I // 32]), (ck["sw13"][I:], ck["ss13"][I // 32:]),
+                (ck["sw2"], ck["ss2"])))
+    return out
+
+
 def decoded_masters(ck):
     """The exact BF16 decodes of the checkpoint-layout operands (the trainer's masters ``W_deq``): ``gate_up [E + 1, 2I,
     H]``, ``down [E + 1, H, I]``, shared last, on ``ck``'s device (an E2M1 / E4M3 value times a power of two: exact in

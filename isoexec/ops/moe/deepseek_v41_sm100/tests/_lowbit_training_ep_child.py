@@ -10,6 +10,8 @@ every rank, at each M (ragged and empty home slices):
 * every owned routed expert's gradient == EP = 1's, bit for bit (the owner's rows keep global token order);
 * the replicated router and shared-expert gradients (fixed EP-rank order sum) are identical on every rank, and close to
   EP = 1's (a different reduction tree over the token axis);
+* the replicated-input transport (``mega_lowbit.ReplicatedWorkspace``, M <= REPLICATED_ROWS: every row on every rank)
+  == the dispatch transport on the home slices, bit for bit: y, dx, the router, routed and shared gradients;
 * a second backward repeats every gradient bit for bit;
 * the trainer's per-step EP sum (``ep_step_sum``: the router and shared-expert Parameters registered and planned
   per step, the masters' stacked copies as operands): y, dx and the owned experts unchanged;
@@ -55,12 +57,14 @@ def main():
     gu, dn = C.decoded_masters(ck)
     loc = list(range(R * n, (R + 1) * n)) + [E]
     gu_loc, dn_loc = gu[loc].contiguous(), dn[loc].contiguous()
+    codes_all, codes_loc = C.codes(ck), C.codes(C.local(ck, R, W))
     del ck
     g = torch.Generator(device=dev).manual_seed(9)
     rw = (torch.randn(E, H, generator=g, device=dev) * 0.05).bfloat16()
     rb = torch.randn(E, generator=g, device=dev) * 0.01
     ws1 = ml.Workspace.prepare(None, dev, E, K, H, I, rows_per_rank=1024)
     wsW = ml.Workspace.prepare(group, dev, E, K, H, I, rows_per_rank=512)
+    wsR = ml.ReplicatedWorkspace.prepare(group, dev, E, K, H, I, rows_per_rank=ml.REPLICATED_ROWS)
     comm, emap = epf.DistComm(group), epf.ExpertMap.contiguous(E, W)
 
     failures, errs = [], {}
@@ -82,7 +86,7 @@ def main():
 
     def ep1(x, dy):
         leaves = [t.detach().clone().requires_grad_(True) for t in (x, rw, gu, dn)]
-        y = LT.moe_train_lowbit(leaves[0], leaves[1], rb, leaves[2], leaves[3], p_all, ws1, **KW)
+        y = LT.moe_train_lowbit(leaves[0], leaves[1], rb, leaves[2], leaves[3], p_all, ws1, codes=codes_all, **KW)
         y.backward(dy)
         return (y.detach(), *(t.grad for t in leaves))
 
@@ -110,7 +114,7 @@ def main():
         gl = stacked([p for w1, w3, _ in experts for p in (w1, w3)], tuple(gu_loc.shape), 2)
         dl = stacked([w2 for _, _, w2 in experts], tuple(dn_loc.shape), 1)
         xl = x.detach().clone().requires_grad_(True)
-        y = LT.ep_moe_train_lowbit(xl, router, rb, gl, dl, p_loc, wsW, emap=emap, comm=comm, **KW)
+        y = LT.ep_moe_train_lowbit(xl, router, rb, gl, dl, p_loc, wsW, codes=codes_loc, emap=emap, comm=comm, **KW)
         y.backward(dy)
         for p in experts[-1]:
             p.main_grad.add_(p.grad)                 # DDP's hook: the shared expert's BF16 partial, widened
@@ -120,10 +124,10 @@ def main():
         d_dn = torch.stack([w2.grad for _, _, w2 in experts])
         return y.detach(), xl.grad, d_gu, d_dn, partials, [p.main_grad for p in params]
 
-    def epw(x, dy):
+    def epw(x, dy, ws=None, homes=None):
         leaves = [t.detach().clone().requires_grad_(True) for t in (x, rw, gu_loc, dn_loc)]
-        y = LT.ep_moe_train_lowbit(leaves[0], leaves[1], rb, leaves[2], leaves[3], p_loc, wsW, emap=emap, comm=comm,
-                                   **KW)
+        y = LT.ep_moe_train_lowbit(leaves[0], leaves[1], rb, leaves[2], leaves[3], p_loc, ws or wsW, codes=codes_loc,
+                                   emap=emap, comm=comm, homes=homes, **KW)
         y.backward(dy)
         return (y.detach(), *(t.grad for t in leaves))
 
@@ -145,6 +149,16 @@ def main():
             errs[M] = dict(router=rel(drw, drw1), shared_gate_up=rel(dgu[n], dgu1[E]), shared_down=rel(ddn[n], ddn1[E]))
             if max(errs[M].values()) > 1e-2:
                 failures.append(f"M={M} replicated gradients far from EP = 1: {errs[M]}")
+            if 1 <= M <= ml.REPLICATED_ROWS:
+                # the replicated-input transport: every row on every rank, the backward on this rank's home slice
+                spans = [home_slice(M, W, r) for r in range(W)]
+                ry, rdx, rrw, rgu, rdn = epw(x, dy, wsR, (spans, R, group))
+                check(f"M={M} replicated y", ry[lo:hi], y)
+                check(f"M={M} replicated dx", rdx[lo:hi], dx)
+                for name, a, b in (("router", rrw, drw), ("gate_up", rgu, dgu), ("down", rdn, ddn)):
+                    check(f"M={M} replicated {name}", a, b)
+                same_everywhere(f"M={M} replicated y", ry)
+                same_everywhere(f"M={M} replicated dx", rdx)
             again = epw(x[lo:hi].contiguous(), dy[lo:hi].contiguous())
             for name, a, b in zip(("dx", "router", "gate_up", "down"), again[1:], (dx, drw, dgu, ddn)):
                 check(f"M={M} repeat {name}", a, b)

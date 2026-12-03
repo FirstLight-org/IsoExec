@@ -47,20 +47,21 @@ def case():
     g = torch.Generator(device=DEV).manual_seed(9)
     rw = (torch.randn(E, H, generator=g, device=DEV) * 0.05).bfloat16()
     rb = torch.randn(E, generator=g, device=DEV) * 0.01
-    return p, ws, gu, dn, rw, rb
+    return p, ws, gu, dn, rw, rb, C.codes(ck)
 
 
-def _train(case, x, dy, T=None):
-    p, ws, gu, dn, rw, rb = case
+def _train(case, x, dy, T=None, masters=None):
+    p, ws, gu, dn, rw, rb, codes = case
+    gu, dn = (gu, dn) if masters is None else masters
     leaves = [t.detach().clone().requires_grad_(True) for t in (x, rw, gu, dn)]
-    y = LT.moe_train_lowbit(leaves[0], leaves[1], rb, leaves[2], leaves[3], p, ws, **KW)
+    y = LT.moe_train_lowbit(leaves[0], leaves[1], rb, leaves[2], leaves[3], p, ws, codes=codes, **KW)
     y.backward(dy)
     return (y.detach(), *(t.grad for t in leaves))
 
 
 def _reference(case, x, dy, ids, ye):
     """float64 gradients of the straight-through program."""
-    _, _, gu, dn, rw, rb = case
+    _, _, gu, dn, rw, rb, _ = case
     x64, rw64, gu64, dn64 = (t.detach().double().requires_grad_(True) for t in (x, rw, gu, dn))
     xq = LT.fi_decode(x).double()
     s = F.softplus(F.linear(x64, rw64)).sqrt().gather(-1, ids.long())
@@ -91,7 +92,7 @@ def test_fi_decode_is_the_reference_quantizer():
 
 @pytest.mark.parametrize("T", [1, 77, 300])
 def test_forward_bits_and_backward_vs_float64_ste(case, T):
-    p, ws, gu, dn, rw, rb = case
+    p, ws, gu, dn, rw, rb, _ = case
     g = torch.Generator(device=DEV).manual_seed(T)
     x = (torch.randn(T, H, generator=g, device=DEV) * 2).bfloat16()
     dy = torch.randn(T, H, generator=g, device=DEV).bfloat16()
@@ -118,7 +119,7 @@ def test_forward_bits_and_backward_vs_float64_ste(case, T):
 
 def test_chunked_forward_and_empty_batch(case):
     """Rows beyond one workspace chunk (copies of each chunk's expert outputs); T = 0 defined."""
-    p, ws, gu, dn, rw, rb = case
+    p, ws, gu, dn, rw, rb, _ = case
     T = ws.cap + 100
     g = torch.Generator(device=DEV).manual_seed(1)
     x = (torch.randn(T, H, generator=g, device=DEV) * 2).bfloat16()
@@ -129,3 +130,17 @@ def test_chunked_forward_and_empty_batch(case):
     assert torch.isfinite(dx).all() and torch.isfinite(dgu).all()
     z = _train(case, x[:0], dy[:0])
     assert z[1].shape == (0, H) and not z[2].any() and not z[3].any()
+
+
+def test_backward_decodes_the_codes_not_the_masters(case):
+    """The straight-through weight is the decode of the codes the forward ran: masters an optimizer moved away from
+    them (the requantization comes at the next sync) change no gradient bit; the decode is the exact one."""
+    p, ws, gu, dn, rw, rb, codes = case
+    g = torch.Generator(device=DEV).manual_seed(4)
+    x = (torch.randn(77, H, generator=g, device=DEV) * 2).bfloat16()
+    dy = torch.randn(77, H, generator=g, device=DEV).bfloat16()
+    want = _train(case, x, dy)
+    moved = _train(case, x, dy, masters=(gu * 1.5 + 0.25, dn - 0.5))
+    assert all(torch.equal(_bits(a), _bits(b)) for a, b in zip(moved, want))
+    dgu, ddn = LT.decoded_experts(codes)
+    assert torch.equal(_bits(dgu), _bits(gu)) and torch.equal(_bits(ddn), _bits(dn))

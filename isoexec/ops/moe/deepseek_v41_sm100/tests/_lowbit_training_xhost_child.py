@@ -70,9 +70,11 @@ def main():
     ck_loc = C.local(ck, R, W)
     p_loc = C.pack(ck_loc)
     gu_loc, dn_loc = C.decoded_masters(ck_loc)          # [n + 1, ...]: this rank's experts, shared last
+    codes_loc = C.codes({k: v.clone() for k, v in ck_loc.items()})     # the backward's bytes (this rank's only)
     if not real:
         p_all = C.pack(ck)
         gu, dn = C.decoded_masters(ck)
+        codes_all = C.codes(ck)
         ws1 = ml.Workspace.prepare(None, dev, E, K, H, I, rows_per_rank=1024)
     del ck, ck_loc
     torch.cuda.empty_cache()
@@ -97,7 +99,8 @@ def main():
         xl = x.detach().clone().requires_grad_(True)
         for t in leaves:
             t.grad = None
-        y = LT.ep_moe_train_lowbit(xl, leaves[0], bias, leaves[1], leaves[2], p_loc, ws, emap=emap, comm=comm, **KW)
+        y = LT.ep_moe_train_lowbit(xl, leaves[0], bias, leaves[1], leaves[2], p_loc, ws, codes=codes_loc, emap=emap,
+                                   comm=comm, **KW)
         y.backward(dy)
         out = (y.detach(), xl.grad, *(t.grad for t in leaves))
         for t in leaves:
@@ -106,7 +109,7 @@ def main():
 
     def ep1(x, dy, bias):
         ls = [t.detach().clone().requires_grad_(True) for t in (x, rw, gu, dn)]
-        y = LT.moe_train_lowbit(ls[0], ls[1], bias, ls[2], ls[3], p_all, ws1, **KW)
+        y = LT.moe_train_lowbit(ls[0], ls[1], bias, ls[2], ls[3], p_all, ws1, codes=codes_all, **KW)
         y.backward(dy)
         return (y.detach(), *(t.grad for t in ls))
 

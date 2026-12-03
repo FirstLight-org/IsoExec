@@ -24,6 +24,11 @@ def _operands(rows=3):
     return x, gu, dn
 
 
+def _codes(experts=E // W + 1):
+    fp4 = lambda n, k: (torch.zeros(n, k // 2, dtype=torch.int8), torch.zeros(n, k // 32, dtype=torch.uint8))  # noqa
+    return [(fp4(I, H), fp4(I, H), fp4(H, I))] * experts
+
+
 def _fixed_order(rank=1, emap=None, top_k=6):
     ws = NS(E=E // W, hidden=H)
     return ep_lowbit.FixedOrder(NS(rank=rank, size=W), emap or epf.ExpertMap.contiguous(E, W), top_k, ws, ws)
@@ -36,7 +41,7 @@ def test_ep_entry_takes_the_fixed_order_transport(monkeypatch):
     packed = ml.Packed(None, None, None, None)
     emap = epf.ExpertMap.contiguous(E, W)
     fo = _fixed_order(emap=emap)
-    kw = dict(top_k=6, routed_scale=1.5, limit=10.0, emap=emap, comm=NS(rank=1, size=W))
+    kw = dict(top_k=6, routed_scale=1.5, limit=10.0, emap=emap, comm=NS(rank=1, size=W), codes=_codes())
     assert LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, fo, **kw) == "y"
     assert seen[0][1] is fo                                        # the forward's transport is the one passed
     with pytest.raises(ValueError, match="same EP group"):
@@ -49,5 +54,41 @@ def test_ep_entry_takes_the_fixed_order_transport(monkeypatch):
     with pytest.raises(TypeError, match="FixedOrder"):
         LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, object(), **kw)
     with pytest.raises(TypeError, match="Workspace"):                # EP = 1 stays on the MegaMoE workspace
-        LT.moe_train_lowbit(x, None, None, gu, dn, packed, fo, top_k=6, routed_scale=1.5, limit=10.0)
+        LT.moe_train_lowbit(x, None, None, gu, dn, packed, fo, top_k=6, routed_scale=1.5, limit=10.0,
+                            codes=_codes())
+    with pytest.raises(ValueError, match="codes"):                 # one entry per master expert
+        LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, fo, **dict(kw, codes=_codes(2)))
     assert len(seen) == 1
+
+
+def test_replicated_transport_needs_its_home_slices(monkeypatch):
+    """The replicated-input transport takes every row of the call (1..REPLICATED_ROWS) with the home slices over the EP
+    group, and hands the forward both."""
+    seen = []
+    monkeypatch.setattr(LT._LowbitEPTrain, "apply", lambda *a: seen.append(a[-1]) or "y")
+    x, gu, dn = _operands(rows=5)
+    emap = epf.ExpertMap.contiguous(E, W)
+    rep = ml.ReplicatedWorkspace.__new__(ml.ReplicatedWorkspace)
+    rep.world, rep.rank = W, 1
+    kw = dict(top_k=6, routed_scale=1.5, limit=10.0, emap=emap, comm=NS(rank=1, size=W), codes=_codes())
+    homes = ([(0, 2), (2, 5)], 1, None)
+    packed = ml.Packed(None, None, None, None)
+    assert LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, rep, homes=homes, **kw) == "y"
+    assert seen[0][1] is rep and seen[0][-1] == homes
+    with pytest.raises(ValueError, match="home slices"):
+        LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, rep, **kw)
+    with pytest.raises(ValueError, match="home slices"):
+        LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, rep, homes=([(0, 2), (2, 4)], 1, None), **kw)
+    big = torch.zeros(ml.REPLICATED_ROWS + 1, H, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="serves"):
+        LT.ep_moe_train_lowbit(big, None, None, gu, dn, packed, rep, homes=([(0, 64), (64, 129)], 1, None), **kw)
+
+
+def test_decode_is_the_exact_checkpoint_decode():
+    """``decoded_experts`` (the backward's straight-through weight) == the gates' exact decode of the same bytes."""
+    from isoexec.ops.moe.deepseek_v41_sm100.tests import _lowbit_case as C
+    ck = C.ckpt(4, 128, 64, 3, device="cpu")
+    gu, dn = LT.decoded_experts(C.codes(ck))
+    want_gu, want_dn = C.decoded_masters(ck)
+    assert torch.equal(gu.view(torch.int16), want_gu.view(torch.int16))
+    assert torch.equal(dn.view(torch.int16), want_dn.view(torch.int16))
