@@ -1,7 +1,8 @@
 """CPU contract of the low-bit fixed-order exchange (``ep_lowbit``), without the kernel:
 
-* ``combine`` is MegaMoE's canonical combine as ``lowbit_reference.combine`` states it, bit for bit, including slot
-  orders, skipped slots, subnormal products and sums (FTZ), signed zeros and FP32 midpoints of the FMA;
+* ``combine`` (on the host: ``combine_statement``) is MegaMoE's canonical combine as ``lowbit_reference.combine``
+  states it, bit for bit, including slot orders, skipped slots, subnormal products and sums (FTZ), signed zeros and
+  FP32 midpoints of the FMA (the device kernel ``moe_sm100.combine_lowbit``: ``test_lowbit_combine_gpu.py``);
 * the exchange (dynamic host-counted routes and static-capacity routes) delivers every route's row to its expert's
   owner and every expert output back to its (token, slot): with a stand-in expert program (``routed_outputs`` /
   ``shared_outputs`` replaced by a row-local function of (row, global expert id)), every rank's output is the
@@ -46,7 +47,7 @@ def test_combine_is_the_reference_statement():
     shared[2, :4] = torch.tensor([-0.0, 0.0, -0.0, 1e-40]).bfloat16()
     rows = y.reshape(T * k, H)
     index = torch.arange(T * k, dtype=torch.int32).view(T, k)
-    got = ep_lowbit.combine(ids, w, rows, index, shared, block=8)
+    got = ep_lowbit.combine_statement(ids, w, rows, index, shared, block=8)
     want = ref.combine(ids, w, y.float(), shared.float()).bfloat16()
     assert torch.equal(_bits(got), _bits(want))
     perm = torch.argsort(torch.rand(T, k, generator=g), dim=1)          # slot order never orders sums

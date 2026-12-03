@@ -20,11 +20,12 @@ One rank's forward over its home rows ``x [T, H]`` and the router's table (``ids
 5. home computes the shared expert of its rows with the same kernel (``ml.Workspace`` with k = 1 and every routed id -1:
    the shared slot of the combine buffer) and folds MegaMoE's canonical combine (``combine``: policy rule 2,
    ``acc = fma.rn.ftz(w, y_e, acc)`` from +0 in ascending GLOBAL expert id, ``bf16(acc)``, then ``bf16(routed +
-   shared)``), each step the rounding statement the kernel is gated against (``lowbit_reference.fma_rn_ftz``)
-   evaluated by torch's IEEE device ops.
+   shared)``) with the kernel's own instructions in its order (``moe_sm100.combine_lowbit``, the weighted variant of
+   the SM100 fixed-order fold; on the host, ``combine_statement``: the same rounding statement evaluated by torch's
+   IEEE ops, ``lowbit_reference.fma_rn_ftz``).
 
 Outputs are bitwise ``mega_lowbit.experts`` at EP = 1 on the same rows and at EP = W over symmetric memory
-(``tests/_lowbit_fixed_order_child.py``). No atomics, nothing reduced in transit, no new kernel. Forward only; the
+(``tests/_lowbit_fixed_order_child.py``). No atomics, nothing reduced in transit. Forward only; the
 trainer's straight-through backward (``lowbit_training``) takes this transport through ``FixedOrder`` (its per-slot
 ``y_e`` are those of ``experts_with_outputs``).
 
@@ -46,7 +47,7 @@ from .mega import chunks
 #: The function computed: the low-bit MegaMoE's (the transport is not part of the program identity).
 IMPLEMENTATION = ml.IMPLEMENTATION
 TRANSPORT = "fixed_order_nccl"
-#: Home rows per step of the device combine (bounds its FP64 temporaries, about 8 x rows x H x 8 bytes); rows are
+#: Home rows per step of ``combine_statement`` (bounds its FP64 temporaries, about 8 x rows x H x 8 bytes); rows are
 #: independent, so the step size never changes bits.
 COMBINE_ROWS = 1024
 
@@ -140,11 +141,12 @@ def experts(fo: FixedOrder, x, ids, weights, packed, *, limit, with_slots=False)
     x = x.contiguous()
     with torch.no_grad():
         if T:
-            rid = ids[:, :k].long()
+            cid = ids[:, :k] if ids.dtype == torch.int32 else ids[:, :k].to(torch.int32)
             w = weights[:, :k]
         else:
-            rid = torch.empty((0, k), dtype=torch.int64, device=dev)
+            cid = torch.empty((0, k), dtype=torch.int32, device=dev)
             w = torch.empty((0, k), dtype=torch.float32, device=dev)
+        rid = cid.long()
         owner_tab, local_tab = emap.tables(comm.rank, dev)
         live = rid >= 0
         plan = torch.where(live, rid, torch.full_like(rid, emap.E))     # no expert: planned home, computed nowhere
@@ -156,7 +158,7 @@ def experts(fo: FixedOrder, x, ids, weights, packed, *, limit, with_slots=False)
         back = epf.ret(rt, comm, mine)                                  # send-buffer order, read via home_rows
         index = rt.home_rows()
         shared = shared_outputs(fo.shared, x, packed, limit=limit, routed_act=fo.routed_act)
-        y = combine(rid, w, back, index, shared)
+        y = combine(cid, w, back, index, shared)
         if not with_slots:
             return y
         ye = back.index_select(0, index.reshape(-1).long()).view(T, k, H).transpose(0, 1).contiguous()
@@ -205,14 +207,26 @@ def shared_outputs(ws: ml.Workspace, x, packed, *, limit, routed_act="native"):
     return out
 
 
-def combine(ids, weights, rows, index, shared, *, block=COMBINE_ROWS):
-    """MegaMoE's canonical combine on the device (policy rule 2; native's finalize, then the runner's add): per token,
-    the routed slots in ascending GLOBAL expert id (id -1 skipped, equal ids in slot order: the kernel's lane order),
+def combine(ids, weights, rows, index, shared):
+    """MegaMoE's canonical combine (policy rule 2; native's finalize, then the runner's add): per token, the routed
+    slots in ascending GLOBAL expert id (id -1 skipped, equal ids in slot order: the kernel's lane order),
     ``acc = fma.rn.ftz(w, y_e, acc)`` from +0 in FP32, ``routed = bf16(acc)``, ``out = bf16(routed + shared)``.
     ``ids [T, k]`` global expert ids, ``weights [T, k]`` fp32, ``rows [N, H]`` bf16 expert outputs read through
-    ``index [T, k]`` (the row of each slot), ``shared [T, H]`` bf16. Each FMA is ``lowbit_reference.fma_rn_ftz`` (the
-    exact FP64 product of an FP32 weight and a BF16 value, the TwoSum-repaired RN32 sum, FTZ in and out): the statement
-    the kernel is gated against, evaluated by torch's IEEE device ops (one op per kernel: no contraction, no FTZ)."""
+    ``index [T, k]`` (the row of each slot), ``shared [T, H]`` bf16. On the device: one launch of
+    ``moe_sm100.combine_lowbit`` (the kernel's instructions in its order); on the host: ``combine_statement``."""
+    if not rows.is_cuda:
+        return combine_statement(ids, weights, rows, index, shared)
+    from isoexec.ops.moe.moe_sm100.ops import combine_lowbit
+    ids = ids if ids.dtype == torch.int32 else ids.to(torch.int32)
+    weights = weights if weights.stride(-1) == 1 else weights.contiguous()
+    index = index if index.dtype == torch.int32 and index.is_contiguous() else index.to(torch.int32).contiguous()
+    return combine_lowbit(rows.contiguous(), index, ids, weights.float(), shared.contiguous())
+
+
+def combine_statement(ids, weights, rows, index, shared, *, block=COMBINE_ROWS):
+    """``combine`` as torch IEEE ops: each FMA is ``lowbit_reference.fma_rn_ftz`` (the exact FP64 product of an FP32
+    weight and a BF16 value, the TwoSum-repaired RN32 sum, FTZ in and out), one op per kernel (no contraction, no
+    FTZ): the rounding statement, runnable on the host and the device (the kernel's cross-check)."""
     from .lowbit_reference import fma_rn_ftz
     T, k = ids.shape
     H = shared.size(1)
@@ -233,5 +247,5 @@ def combine(ids, weights, rows, index, shared, *, block=COMBINE_ROWS):
     return out
 
 
-__all__ = ["COMBINE_ROWS", "FixedOrder", "IMPLEMENTATION", "RoutedWorkspace", "TRANSPORT", "combine", "experts",
-           "routed_outputs", "shared_outputs", "workspaces"]
+__all__ = ["COMBINE_ROWS", "FixedOrder", "IMPLEMENTATION", "RoutedWorkspace", "TRANSPORT", "combine",
+           "combine_statement", "experts", "routed_outputs", "shared_outputs", "workspaces"]

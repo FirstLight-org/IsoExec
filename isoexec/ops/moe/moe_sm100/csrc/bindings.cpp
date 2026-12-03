@@ -12,6 +12,8 @@ void gather_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &, at:
                  at::Tensor, int64_t);
 void activation_cuda(const at::Tensor &, const at::Tensor &, at::Tensor);
 void combine_cuda(const at::Tensor &, const at::Tensor &, at::Tensor);
+void combine_lowbit_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
+                         const at::Tensor &, const at::Tensor &, at::Tensor);
 void fc1_glu_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                   const at::Tensor &, const at::Tensor &, at::Tensor);
 void fc1_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
@@ -28,6 +30,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gather", &moe100::gather_cuda);
   m.def("activation", &moe100::activation_cuda);
   m.def("combine", &moe100::combine_cuda);
+  m.def("combine_lowbit", &moe100::combine_lowbit_cuda);
   m.def("fc1_glu", &moe100::fc1_glu_cuda);
   m.def("fc1", &moe100::fc1_cuda);
   m.def("fc2", &moe100::fc2_cuda);
