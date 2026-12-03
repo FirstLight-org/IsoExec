@@ -91,3 +91,56 @@ def test_listing_cli_names_what_the_store_lacks(tmp_path, capsys):
     with pytest.raises(SystemExit):
         ps.main(["--config", str(FIXTURES / "config.json"), "--engine", "4:4", "--max-num-batched-tokens", "4096",
                  "--max-num-seqs", "128", "--dir", str(tmp_path)])        # undeclared: the BF16 actor recipe
+
+
+def test_tp_grad_sum_ladder_is_powers_of_two_and_the_bound():
+    assert ps.tp_grad_sum_ladder(1) == [1]
+    assert ps.tp_grad_sum_ladder(4096) == [1 << i for i in range(13)]
+    assert ps.tp_grad_sum_ladder(6144) == [1 << i for i in range(13)] + [6144]
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+@pytest.mark.parametrize("bound", [85, 768, 1536, 4096, 4097, 6144, 9000])
+def test_tp_grad_sum_ladder_takes_every_branch_a_microbatch_can(world, bound):
+    """The head's input-gradient sum of a T-token microbatch (BF16 [T, hidden]) takes one-shot P2P, two-shot push, or
+    NCCL above the trainer's P2P cap; the warm's ladder takes every branch some T in 1..bound takes."""
+    pytest.importorskip("triton")
+    from isoexec.ops.collectives.pik import allreduce as AR
+    from isoexec.ops.collectives.pik import lane
+
+    width = C.text_geometry(release()).hidden_size
+    cap = lane._local_p2p_max_bytes()
+
+    def branch(t):
+        n = t * width
+        if cap and n * 2 > cap:
+            return "nccl"
+        return "push" if AR._p2p_shot(n, 2, world) else "local"
+
+    every = {branch(t) for t in range(1, bound + 1)}
+    assert {branch(t) for t in ps.tp_grad_sum_ladder(bound)} == every
+
+
+def test_warm_trainer_tp_sums_the_ladder_on_every_rank(monkeypatch):
+    """Collective: every TP rank sums the same ladder of BF16 [rows, hidden] partials, in order, on the TP group;
+    the partials are non-zero and differ by rank. TP 1 sums nothing."""
+    import torch
+    import torch.distributed as dist
+
+    from isoexec.ops.collectives import tp_bytes
+
+    group, calls = object(), {}
+    for rank in (0, 1):
+        seen = calls.setdefault(rank, [])
+        monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2)
+        monkeypatch.setattr(dist, "get_rank", lambda g=None, r=rank: r)
+        monkeypatch.setattr(tp_bytes, "tree_grad_sum", lambda g, grp, seen=seen: seen.append((g.clone(), grp)) or g)
+        done = ps.warm_trainer_tp(group, width=64, rows=40, device="cpu", log=lambda *a, **k: None)
+        assert done["sums"] == 7
+    for rank, seen in calls.items():
+        assert [tuple(g.shape) for g, _ in seen] == [(r, 64) for r in (1, 2, 4, 8, 16, 32, 40)]
+        assert all(grp is group and g.dtype == torch.bfloat16 and g.is_contiguous() for g, grp in seen)
+        assert bool(seen[-1][0].ne(0).any())
+    assert not torch.equal(calls[0][-1][0], calls[1][-1][0])
+    monkeypatch.setattr(dist, "get_world_size", lambda g=None: 1)
+    assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu") is None
