@@ -51,6 +51,8 @@ the single-rank program on the concatenated batch (owner rows keep global token 
 """
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from isoexec.ops.moe import ep_fixed_order as epf
@@ -101,19 +103,47 @@ def decode(weight, scale):
     return decode_checkpoint_weight(weight, scale.view(torch.float8_e8m0fnu), storage).to(torch.bfloat16)
 
 
+DECODE_EXPERTS = 8          #: packed E2M1 experts decoded per batch (bounds the FP32 and index temporaries)
+
+
+@functools.lru_cache(maxsize=None)
+def _e2m1_values(device):
+    """The 16 E2M1 code values in FP32 (``checkpoint_quant``'s table), resident once per device."""
+    from isoexec.core.checkpoint_quant import _FP4_MAGNITUDES
+    return torch.tensor((*_FP4_MAGNITUDES, *(-v for v in _FP4_MAGNITUDES)), dtype=torch.float32, device=device)
+
+
+def _decode_batch(pairs):
+    """``torch.stack([decode(w, s) for w, s in pairs])`` with the same values: packed E2M1 projections of one geometry
+    decoded as one batch (the same per-element products in FP32, one rounding to BF16), anything else one at a time."""
+    if pairs[0][0].dtype not in (torch.int8, torch.uint8) or len(pairs) == 1:
+        return torch.stack([decode(w, s) for w, s in pairs])
+    w = torch.stack([w.view(torch.uint8) for w, _ in pairs])                                    # [n, N, K / 2]
+    s = torch.stack([s.view(torch.uint8) for _, s in pairs]).view(torch.float8_e8m0fnu).float()  # [n, N, K / 32]
+    k = torch.stack((w & 15, w >> 4), dim=-1).flatten(-2).long()                                # low nibble = even k
+    return (_e2m1_values(w.device)[k] * s.repeat_interleave(32, -1)).to(torch.bfloat16)
+
+
 def decoded_experts(codes):
     """``(gate_up [G, 2I, H], down [G, H, I])`` bf16: ``W_deq`` of ``codes`` (``G`` experts in stacking order, each
-    ``((w1, s1), (w3, s3), (w2, s2))``), one projection at a time."""
+    ``((w1, s1), (w3, s3), (w2, s2))``): the routed (packed E2M1) experts ``DECODE_EXPERTS`` at a time, the shared
+    (E4M3) one projection at a time; every value is ``decode``'s."""
+    G, spans, lo = len(codes), [], 0
+    for g in range(1, G + 1):
+        if g == G or g - lo == DECODE_EXPERTS or codes[g][0][0].dtype != codes[lo][0][0].dtype:
+            spans.append((lo, g))
+            lo = g
     gu = dn = None
-    for g, ((w1, s1), (w3, s3), (w2, s2)) in enumerate(codes):
-        a = decode(w1, s1)
+    for lo, hi in spans:
+        a = _decode_batch([e[0] for e in codes[lo:hi]])
         if gu is None:
-            I, H = a.shape
-            gu = a.new_empty((len(codes), 2 * I, H))
-            dn = a.new_empty((len(codes), H, I))
-        gu[g, :I].copy_(a)
-        gu[g, I:].copy_(decode(w3, s3))
-        dn[g].copy_(decode(w2, s2))
+            I, H = a.shape[1:]
+            gu = a.new_empty((G, 2 * I, H))
+            dn = a.new_empty((G, H, I))
+        gu[lo:hi, :I].copy_(a)
+        del a
+        gu[lo:hi, I:].copy_(_decode_batch([e[1] for e in codes[lo:hi]]))
+        dn[lo:hi].copy_(_decode_batch([e[2] for e in codes[lo:hi]]))
     return gu, dn
 
 
@@ -266,12 +296,17 @@ def _agreed_width(n, group, device):
 class _LowbitEPTrain(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, router_w, bias, gu, dn, cfg):
-        packed, ws, top_k, routed_scale, limit, renorm, emap, comm, codes, homes = cfg
+        packed, ws, top_k, routed_scale, limit, renorm, emap, comm, codes, homes, width = cfg
         replicated = isinstance(ws, ml.ReplicatedWorkspace)
         with torch.no_grad():
             x = x.contiguous()
             T, H = x.shape
-            width = None if isinstance(ws, FixedOrder) or replicated else _agreed_width(T, ws.group, x.device)
+            if isinstance(ws, FixedOrder) or replicated:
+                width = None
+            elif width is None:
+                width = _agreed_width(T, ws.group, x.device)
+            elif width < T:
+                raise ValueError(f"the agreed MegaMoE width {width} does not cover this rank's {T} rows")
             if T:
                 ids, w, logits = route(x, router_w, bias, top_k=top_k, routed_scale=routed_scale, renorm=renorm)
             else:
@@ -361,7 +396,7 @@ class _LowbitEPTrain(torch.autograd.Function):
 
 
 def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws, *, codes, top_k, routed_scale,
-                        limit, emap, comm, homes=None, renorm=RENORM):
+                        limit, emap, comm, homes=None, renorm=RENORM, width=None):
     """EP = ``ws.world``: this rank's home rows ``x [n, H]`` -> their outputs, the low-bit MegaMoE over the EP group
     (collective: every rank calls it; ``ws`` the group's MegaMoE workspace or its ``ep_lowbit.FixedOrder``, the same
     bits), with the straight-through backward over the fixed-order exchange (``comm``, a ``moe/ep_fixed_order.DistComm``
@@ -372,7 +407,10 @@ def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws
     ``ws`` a ``mega_lowbit.ReplicatedWorkspace``: ``x`` holds EVERY row of the call on every EP rank (at most
     ``REPLICATED_ROWS``) and so does the output; ``homes = (spans, index, group)`` names the canonical home slices of
     those rows over the EP group's ranks (``spans[index]`` this rank's), whose backward this rank runs as the
-    dispatch transport's would, and the group whose rank-ordered all-gather returns the replicated dx."""
+    dispatch transport's would, and the group whose rank-ordered all-gather returns the replicated dx.
+
+    ``width``: on the dispatch workspace, the row count every EP rank launches (the group's largest ``n``); None: agreed
+    here (``_agreed_width``, a collective with a host read). A caller that has agreed it already passes it."""
     from .mega import check_expert_map
     _check(x, gate_up_local, down_local, packed, ws, codes, (ml.Workspace, FixedOrder))
     check_expert_map(emap, ws.world, ws.rank)
@@ -388,7 +426,7 @@ def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws
         if not 1 <= x.size(0) <= ml.REPLICATED_ROWS:
             raise ValueError(f"the replicated-input transport serves 1..{ml.REPLICATED_ROWS} rows")
     cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, emap, comm, tuple(codes),
-           homes if isinstance(ws, ml.ReplicatedWorkspace) else None)
+           homes if isinstance(ws, ml.ReplicatedWorkspace) else None, None if width is None else int(width))
     return _LowbitEPTrain.apply(x, router_w, bias, gate_up_local, down_local, cfg)
 
 

@@ -1090,7 +1090,7 @@ class V41Layer(_StageMember, Component):
                                                  self.ffn_norm.weight, _Carry(x, pre_a, ev, (a, post, comb)),
                                                  sublayer="ffn", fn_pieces=self.fn_pieces)
         rows = h.reshape(-1, h.shape[-1])
-        y = self.moe_forward(self, rows).view(h.shape)
+        y = self.moe_forward(self, rows, seq=seq).view(h.shape)
         _Carry(x, pre_f, ev).join()       # the coefficients' side stream overlapped the MoE
         if core:
             return (x, pre_f, y, post, comb, *self._placeholders(x, None))

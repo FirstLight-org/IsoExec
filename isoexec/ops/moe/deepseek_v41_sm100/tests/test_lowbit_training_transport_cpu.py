@@ -74,7 +74,7 @@ def test_replicated_transport_needs_its_home_slices(monkeypatch):
     homes = ([(0, 2), (2, 5)], 1, None)
     packed = ml.Packed(None, None, None, None)
     assert LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, rep, homes=homes, **kw) == "y"
-    assert seen[0][1] is rep and seen[0][-1] == homes
+    assert seen[0][1] is rep and seen[0][-2] == homes and seen[0][-1] is None
     with pytest.raises(ValueError, match="home slices"):
         LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, rep, **kw)
     with pytest.raises(ValueError, match="home slices"):
@@ -92,3 +92,20 @@ def test_decode_is_the_exact_checkpoint_decode():
     want_gu, want_dn = C.decoded_masters(ck)
     assert torch.equal(gu.view(torch.int16), want_gu.view(torch.int16))
     assert torch.equal(dn.view(torch.int16), want_dn.view(torch.int16))
+
+
+def test_batched_decode_has_every_projections_bits():
+    """``decoded_experts`` decodes the routed experts in batches (``DECODE_EXPERTS``), crossing batch edges and the
+    shared expert's E4M3 at the end: the same bits as ``decode`` per projection, every scale byte included."""
+    g = torch.Generator().manual_seed(7)
+    I, H, G = 64, 96, 11
+    fp4 = lambda n, k: (torch.randint(0, 256, (n, k // 2), generator=g, dtype=torch.uint8),
+                        torch.randint(0, 256, (n, k // 32), generator=g, dtype=torch.uint8))
+    fp8 = lambda n, k: (torch.randint(0, 256, (n, k), generator=g, dtype=torch.uint8).view(torch.float8_e4m3fn),
+                        torch.randint(100, 150, (n // 32, k // 32), generator=g, dtype=torch.uint8))
+    codes = [(fp4(I, H), fp4(I, H), fp4(H, I)) for _ in range(G - 1)] + [(fp8(I, H), fp8(I, H), fp8(H, I))]
+    gu, dn = LT.decoded_experts(codes)
+    for e, ((w1, s1), (w3, s3), (w2, s2)) in enumerate(codes):
+        assert torch.equal(gu[e, :I].view(torch.int16), LT.decode(w1, s1).view(torch.int16))
+        assert torch.equal(gu[e, I:].view(torch.int16), LT.decode(w3, s3).view(torch.int16))
+        assert torch.equal(dn[e].view(torch.int16), LT.decode(w2, s2).view(torch.int16))

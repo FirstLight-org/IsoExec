@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
+import torch
 
 from isoexec.compiler.realization.weights import _conversion_mapping, _find_mapping, package_ignored_patterns
 from isoexec.compiler.source import ModelSource
@@ -412,3 +413,23 @@ def test_engine_capture_hands_the_head_one_row_per_token():
     head_in = calls["head"].args[0].meta["val"]
     assert tuple(head_in.shape) == (T, model.cfg.hidden_size)
     assert tuple(calls["head"].meta["val"].shape) == (T, model.cfg.vocab_size)
+
+
+@pytest.mark.parametrize("window", [0, 1, 3, 8, 40])
+def test_window_rows_is_each_rows_truncated_window(window):
+    """``DecoderSegments.window_rows`` (one tensor expression) == its definition, slot ``j`` of decoder row ``r`` holds
+    row ``r - window + 1 + j`` when that row is in ``r``'s segment, else -1; over several segments per sequence
+    (bounded replay) of lengths around the window."""
+    from isoexec.models.deepseek_v4_1_flash.program import Segment
+    cu = [0, 9, 9 + 23, 9 + 23 + 2]
+    segs = DecoderSegments([Segment(0, 0, 4), Segment(0, 4, 9), Segment(1, 0, 23), Segment(1, 5, 20),
+                            Segment(2, 1, 2)], cu)
+    got = segs.window_rows(window)
+    want = torch.full((len(segs), window), -1, dtype=torch.int64)
+    for g in range(len(segs.segments)):
+        a, z = int(segs.cu_rows[g]), int(segs.cu_rows[g + 1])
+        for r in range(a, z):
+            for j in range(window):
+                if r - window + 1 + j >= a:
+                    want[r, j] = r - window + 1 + j
+    assert got.dtype == torch.int64 and torch.equal(got, want)

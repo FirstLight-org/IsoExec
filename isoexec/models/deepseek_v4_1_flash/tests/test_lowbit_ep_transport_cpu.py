@@ -117,8 +117,8 @@ def _train_seam_body(rank, world, out, init_method):
     group = dist.group.WORLD
 
     def transport(x, router_w, bias, gu, dn, packed, ws, **kw):
-        if ws == "ws":                                  # the dispatch transport agrees its width, as the real one
-            LT._agreed_width(x.shape[0], group, x.device)
+        if ws == "ws":                                  # the dispatch transport takes the width the seam agreed
+            assert kw["width"] >= x.shape[0]
         return x
 
     LT.ep_moe_train_lowbit = transport
@@ -237,3 +237,53 @@ def test_seam_static_bucket_routes_its_padded_rows_nowhere(seam):
             providers._lowbit_ep_moe(_block(static=True, static_rows=1, partitioned=True), torch.zeros(2, 8))
         seam.clear()
         assert providers._lowbit_ep_moe(_block(), torch.zeros(0, 8)).shape == (0, 8) and seam == []
+
+
+def _per_forward_body(rank, world, out, init_method):
+    """Three rows of one trainer forward on two ranks holding 100 and 200 rows: the dispatch width is agreed once per
+    forward (the forward's context keeps it), a new forward agrees again, and a row of the forward with other rows is
+    refused by name."""
+    import torch.distributed as dist
+
+    from isoexec.models.deepseek_v4_1_flash import providers as pv
+    from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
+    group, widths, reduces = dist.group.WORLD, [], [0]
+    real = dist.all_reduce
+
+    def counted(*a, **k):
+        reduces[0] += 1
+        return real(*a, **k)
+
+    dist.all_reduce = counted
+    LT.ep_moe_train_lowbit = lambda x, *a, width=None, **kw: widths.append(width) or x
+    cfg = NS(num_experts_per_tok=6, routed_scaling_factor=1.5, swiglu_limit=10.0)
+    b = NS(cfg=cfg, ffn=NS(gate=NS(weight=None, bias=None)), lowbit_masters=lambda: (None, None),
+           lowbit_codes=lambda: (), lowbit_experts=lambda: "packed", expert_path=None,
+           ep=NS(size=world, rank=rank, group=group, home=None, partitioned=True, expert_map="emap",
+                 comm=lambda: "comm", mega="ws", mega_replicated=None))
+    rows = torch.zeros((100, 200)[rank], 8)
+    res = {}
+    for forward in range(2):
+        seq = NS()
+        for _ in range(3):
+            pv._lowbit_train_moe(b, rows, seq=seq)
+        res[f"forward{forward}"] = (list(widths), reduces[0])
+    for _ in range(2):
+        pv._lowbit_train_moe(b, rows)                      # no context: every row agrees
+    res["no_context"] = reduces[0]
+    try:
+        pv._lowbit_train_moe(b, rows[:50], seq=seq)
+    except RuntimeError as exc:
+        res["other_rows"] = str(exc).split(":")[0]
+    dist.all_reduce = real
+    dist.destroy_process_group()
+    out[rank] = res
+
+
+def test_trainer_seam_agrees_its_width_once_per_forward():
+    from isoexec.ops.collectives.tests._gloo_harness import run_world
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+        res = run_world(_per_forward_body, world=2, rendezvous=os.path.join(d, "rdv"))
+    assert res[0] == res[1] == {"forward0": ([200] * 3, 1), "forward1": ([200] * 6, 2), "no_context": 4,
+                                "other_rows": "ISOEXEC_EP_FORWARD_ROWS"}
