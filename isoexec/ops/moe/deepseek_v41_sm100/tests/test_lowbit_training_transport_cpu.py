@@ -74,7 +74,7 @@ def test_replicated_transport_needs_its_home_slices(monkeypatch):
     homes = ([(0, 2), (2, 5)], 1, None)
     packed = ml.Packed(None, None, None, None)
     assert LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, rep, homes=homes, **kw) == "y"
-    assert seen[0][1] is rep and seen[0][-1] == homes
+    assert seen[0][1] is rep and seen[0][-2] == homes and seen[0][-1] is None
     with pytest.raises(ValueError, match="home slices"):
         LT.ep_moe_train_lowbit(x, None, None, gu, dn, packed, rep, **kw)
     with pytest.raises(ValueError, match="home slices"):

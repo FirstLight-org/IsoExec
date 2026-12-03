@@ -296,12 +296,17 @@ def _agreed_width(n, group, device):
 class _LowbitEPTrain(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, router_w, bias, gu, dn, cfg):
-        packed, ws, top_k, routed_scale, limit, renorm, emap, comm, codes, homes = cfg
+        packed, ws, top_k, routed_scale, limit, renorm, emap, comm, codes, homes, width = cfg
         replicated = isinstance(ws, ml.ReplicatedWorkspace)
         with torch.no_grad():
             x = x.contiguous()
             T, H = x.shape
-            width = None if isinstance(ws, FixedOrder) or replicated else _agreed_width(T, ws.group, x.device)
+            if isinstance(ws, FixedOrder) or replicated:
+                width = None
+            elif width is None:
+                width = _agreed_width(T, ws.group, x.device)
+            elif width < T:
+                raise ValueError(f"the agreed MegaMoE width {width} does not cover this rank's {T} rows")
             if T:
                 ids, w, logits = route(x, router_w, bias, top_k=top_k, routed_scale=routed_scale, renorm=renorm)
             else:
@@ -391,7 +396,7 @@ class _LowbitEPTrain(torch.autograd.Function):
 
 
 def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws, *, codes, top_k, routed_scale,
-                        limit, emap, comm, homes=None, renorm=RENORM):
+                        limit, emap, comm, homes=None, renorm=RENORM, width=None):
     """EP = ``ws.world``: this rank's home rows ``x [n, H]`` -> their outputs, the low-bit MegaMoE over the EP group
     (collective: every rank calls it; ``ws`` the group's MegaMoE workspace or its ``ep_lowbit.FixedOrder``, the same
     bits), with the straight-through backward over the fixed-order exchange (``comm``, a ``moe/ep_fixed_order.DistComm``
@@ -402,7 +407,10 @@ def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws
     ``ws`` a ``mega_lowbit.ReplicatedWorkspace``: ``x`` holds EVERY row of the call on every EP rank (at most
     ``REPLICATED_ROWS``) and so does the output; ``homes = (spans, index, group)`` names the canonical home slices of
     those rows over the EP group's ranks (``spans[index]`` this rank's), whose backward this rank runs as the
-    dispatch transport's would, and the group whose rank-ordered all-gather returns the replicated dx."""
+    dispatch transport's would, and the group whose rank-ordered all-gather returns the replicated dx.
+
+    ``width``: on the dispatch workspace, the row count every EP rank launches (the group's largest ``n``); None: agreed
+    here (``_agreed_width``, a collective with a host read). A caller that has agreed it already passes it."""
     from .mega import check_expert_map
     _check(x, gate_up_local, down_local, packed, ws, codes, (ml.Workspace, FixedOrder))
     check_expert_map(emap, ws.world, ws.rank)
@@ -418,7 +426,7 @@ def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws
         if not 1 <= x.size(0) <= ml.REPLICATED_ROWS:
             raise ValueError(f"the replicated-input transport serves 1..{ml.REPLICATED_ROWS} rows")
     cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, emap, comm, tuple(codes),
-           homes if isinstance(ws, ml.ReplicatedWorkspace) else None)
+           homes if isinstance(ws, ml.ReplicatedWorkspace) else None, None if width is None else int(width))
     return _LowbitEPTrain.apply(x, router_w, bias, gate_up_local, down_local, cfg)
 
 
