@@ -198,14 +198,27 @@ __forceinline__ __device__ void tma_prefetch_gather4(const void *desc, int col, 
 //: 2 x e4m3 (low byte = element 0) -> 2 x bf16 (exact: cvt.rn.bf16x2.e4m3x2 is ONE native F2FP on
 //: sm_100a), times the ue8m0 scale `s2` (bf16x2 (2^e, 2^e)) with mul.rn.bf16x2 (exact in range).
 //: The same values as e4m3 -> f16 -> f32 -> bf16 (FlashMLA's sequence, 5 instructions a pair; measured
-//: 3.75K busy dequant cycles a tile with it).
+//: 3.75K busy dequant cycles a tile with it).  The bf16x2 destination needs PTX ISA 9.2 (CUDA 13.2); an older
+//: toolkit compiles that sequence instead, as dualrail's helpers.h does.
 __forceinline__ __device__ uint32_t dq2(uint16_t x, uint32_t s2) {
     uint32_t out;
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
     asm("{\n\t.reg .b32 t;\n\t"
         "cvt.rn.bf16x2.e4m3x2 t, %1;\n\t"
         "mul.rn.bf16x2 %0, t, %2;\n\t"
         "}\n"
         : "=r"(out) : "h"(x), "r"(s2));
+#else   // e4m3 -> f16 -> f32 -> bf16, each step exact
+    asm("{\n\t.reg .b32 t;\n\t.reg .b16 h0, h1;\n\t.reg .f32 f0, f1;\n\t"
+        "cvt.rn.f16x2.e4m3x2 t, %1;\n\t"
+        "mov.b32 {h0, h1}, t;\n\t"
+        "cvt.f32.f16 f0, h0;\n\t"
+        "cvt.f32.f16 f1, h1;\n\t"
+        "cvt.rn.bf16x2.f32 t, f1, f0;\n\t"
+        "mul.rn.bf16x2 %0, t, %2;\n\t"
+        "}\n"
+        : "=r"(out) : "h"(x), "r"(s2));
+#endif
     return out;
 }
 __forceinline__ __device__ uint32_t ue8m0_bf16x2(uint32_t e) {
