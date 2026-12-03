@@ -481,7 +481,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
     if last is not None and index <= last:
         batch.step.clear()
     batch.step["_layer"] = index
-    table = ops.rope_table(cfg, r, pools.max_len, dev, native=lowbit)   # the low-bit recipe: native's CUDA table
+    table = ops.rope_table(cfg, r, pools.max_len, dev)
     cos, sin = table
     x3 = x.view(1, N, hid)
     pos = batch.tok_pos

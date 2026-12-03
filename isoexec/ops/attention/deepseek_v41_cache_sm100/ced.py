@@ -30,7 +30,7 @@ tests/test_ced_gpu.py). The index path runs without gradient (the selector is fr
 The low-bit recipe (``ops.LOWBIT_RECIPE``, forward only): engine pools ``PagedPools(lowbit=True)`` select it for
 ``entry_projection_paged`` / ``query_paged_gen`` (and ``paged.attention_paged_gen`` after b); the trainer's
 ``entry_projection(lowbit=True)`` / ``decoder_attention_gen(lowbit=True)`` / ``attention_rows_gen(lowbit=True)`` are its
-contiguous form: native's RoPE table, the NVFP4 compressed entries, the low-bit leaf on the un-roped queries and
+contiguous form: the NVFP4 compressed entries, the low-bit leaf on the un-roped queries and
 ``ops.output_projection_lowbit``, bit for bit the engine (tests/test_ced_lowbit_gpu.py).
 """
 from __future__ import annotations
@@ -78,8 +78,8 @@ def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None, 
     the window keys as the leaf reads them from their records (dequant(Q_cmp), dequant(Q_win); straight-through
     differentiable) and ``index_k = (codes [Tp, 128] uint8, exponent words [Tp] int32)`` (``Tp`` = T rounded up to
     128; no gradient), row ``t`` = packed token ``t``. The arithmetic of ``ops.attention_full_gen`` at the boundary.
-    ``lowbit``: the low-bit recipe (the engine's pools must be ``lowbit``; trainer: native's RoPE table, the compressed
-    entries dequant(the NVFP4 record), forward only)."""
+    ``lowbit``: the low-bit recipe (the engine's pools must be ``lowbit``; trainer: the compressed entries
+    dequant(the NVFP4 record), forward only)."""
     check_boundary(cfg, layer)
     if step is not None:
         if bool(getattr(step.pools, "lowbit", False)) != bool(lowbit):
@@ -92,7 +92,7 @@ def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None, 
         ops.refuse_lowbit_grad(holder, h)
     T, hid = h.shape
     D, eps = cfg.head_dim, cfg.rms_norm_eps
-    table = ops.rope_table(cfg, 1, max(T, 1), h.device, native=lowbit)   # every position of a packed sequence is < T
+    table = ops.rope_table(cfg, 1, max(T, 1), h.device)   # every position of a packed sequence is < T
     pos = positions.to(device=h.device, dtype=torch.int32).contiguous()
     kvr = linear_fn(holder.wkv, h.view(1, T, hid)).reshape(T, D).contiguous()
     window = ops._row(kvr, holder.kv_norm.weight, spec.ROW_WINDOW_KV, 512, eps=eps, table=table, pos=ops.Pos(pos=pos))
@@ -342,7 +342,7 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
     Index path detached (no gradient: the selector is frozen); gradients reach ``glob.window_kv`` / ``glob.comp_kv``
     (and through them ``entry_projection``) straight through.
 
-    ``lowbit``: the low-bit recipe (``glob`` from ``entry_projection(lowbit=True)``): native's RoPE table, the low-bit
+    ``lowbit``: the low-bit recipe (``glob`` from ``entry_projection(lowbit=True)``): the low-bit
     leaf on the un-roped queries over the BF16 [window ; global] keys, ``ops.output_projection_lowbit``; forward only."""
     yield from ()          # host protocol (tp.py, TreeReducer.run, drive): no intermediate reduction
     b = _decoder_layer(cfg, index)
@@ -361,7 +361,7 @@ def attention_rows_gen(module, x, cfg, index, state, glob, rows, *, linear_fn, d
     dev = x.device
     if R == 0:
         return torch.empty((0, hid), dtype=torch.bfloat16 if tp == 1 else torch.float32, device=dev)
-    table = ops.rope_table(cfg, 1, glob.max_len, dev, native=lowbit)
+    table = ops.rope_table(cfg, 1, glob.max_len, dev)
     pos = rows.pos
     x3 = x.view(1, R, hid)
     qa = linear_fn(module.wq_a, x3).reshape(R, -1)
@@ -471,7 +471,7 @@ def entry_projection_paged(module, x, cfg, index, pools, batch, *, linear_fn):
     _layer_order(batch, index)
     _refuse_raw(linear_fn, module.wkv.weight)
     lowbit = paged._lowbit(pools, cfg, index, 1, module, x)   # the writers select the compressed record by its width
-    table = ops.rope_table(cfg, 1, pools.max_len, dev, native=lowbit)
+    table = ops.rope_table(cfg, 1, pools.max_len, dev)
     cos, sin = table
     pos = batch.tok_pos
     x3 = x.view(1, N, hid)
@@ -536,7 +536,7 @@ def query_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequant_f
     lowbit = paged._lowbit(pools, cfg, index, tp, module, x)
     if R == 0:          # a step without decoder rows (a prefill chunk below the segment start)
         return torch.empty((0, hid), dtype=torch.bfloat16 if tp == 1 else torch.float32, device=dev)
-    table = ops.rope_table(cfg, 1, pools.max_len, dev, native=lowbit)
+    table = ops.rope_table(cfg, 1, pools.max_len, dev)
     pos = batch.tok_pos
     x3 = x.view(1, R, hid)
     qa = linear_fn(module.wq_a, x3).reshape(R, -1)

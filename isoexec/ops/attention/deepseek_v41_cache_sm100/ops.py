@@ -23,11 +23,11 @@ one exact power-of-two scaling.
 
 The low-bit recipe (``LOWBIT_RECIPE``, vLLM 0.33's precision; ``attention_full(lowbit=True)``, the paged form
 ``paged.PagedPools(lowbit=True)``) swaps the compressed-KV record (NVFP4 288 B), the leaf (dsa_sm100's low-bit dual
-rail: FP8 output for wo_a), wo_a (DeepGEMM ``fp8_einsum``) and the RoPE table (native's CUDA-built one); forward only.
+rail: FP8 output for wo_a), wo_a (DeepGEMM ``fp8_einsum``) and wo_b's input (wo_a's MXFP8 output); forward only.
+Every recipe reads native's CUDA-built RoPE table (``rope_table``).
 """
 from __future__ import annotations
 
-import contextlib
 import math
 from dataclasses import dataclass
 
@@ -58,39 +58,39 @@ def _rope_key(cfg, ratio):
     return (cfg.qk_rope_head_dim, float(cfg.rope_theta), None)
 
 
-def rope_table(cfg, ratio, length, device, native=False):
-    """(cos, sin) fp32 ``[P >= length, rd/2]``: the official ``precompute_freqs_cis`` on the CPU.
+def rope_table(cfg, ratio, length, device):
+    """(cos, sin) fp32 ``[P >= length, rd/2]``: the official ``precompute_freqs_cis`` evaluated on the CUDA ``device``,
+    the table native serving reads.
+
+    vLLM 0.33 builds its ``cos_sin_cache`` on the GPU (the model is constructed under ``torch.device(cuda)``) and the
+    official generate.py runs ``precompute_freqs_cis`` on CUDA: CUDA's ``powf``, the YaRN ramp's division by a scalar
+    as a reciprocal multiply and CUDA's ``cosf`` / ``sinf`` differ from a CPU evaluation in the last bits of millions
+    of entries, so every recipe (BF16 and low-bit) reads this one table; there is no CPU table.
+    tests/test_paged_lowbit_gpu.py: == vLLM's ``build_deepseek_v4_rope`` cache at every position.
 
     Compressed layers use ``compress_rope_theta`` with YaRN, window-only layers ``rope_theta`` without.
     Row p is independent of the table length (``outer(arange, freqs)`` per row), so the table grows by
     recomputation without changing any existing row.
-
-    ``native``: the table native serving reads -- the same ``precompute_freqs_cis`` evaluated on the CUDA ``device``
-    (vLLM 0.33 builds its ``cos_sin_cache`` on the GPU, the model being constructed under ``torch.device(cuda)``, and the
-    official generate.py runs it on CUDA): CUDA's ``powf``, the YaRN ramp's division by a scalar as a reciprocal
-    multiply and CUDA's ``cosf`` / ``sinf`` differ from the CPU table in the last bits of millions of entries. The
-    low-bit recipe's table (every RoPE consumer of ``attention_full(lowbit=True)`` / ``PagedPools(lowbit=True)``); the
-    BF16 recipe keeps the CPU table. tests/test_paged_lowbit_gpu.py: == vLLM's ``build_deepseek_v4_rope`` cache.
     """
     from .reference import rope_frequencies
 
-    native = bool(native)
-    if native and torch.device(device).type != "cuda":
-        raise ValueError("the native RoPE table is the CUDA evaluation of precompute_freqs_cis")
-    key = (_rope_key(cfg, ratio), str(device), native)
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("the RoPE table is native's CUDA evaluation of precompute_freqs_cis: pass a CUDA device")
+    key = (_rope_key(cfg, ratio), str(device))
     hit = _TABLES.get(key)
     if hit is not None and hit[2] >= length:
         return hit[0], hit[1]
     cap = max(1024, 1 << max(0, int(length - 1).bit_length()))
     rd, base, scaling = key[0]
-    with (torch.device(device) if native else contextlib.nullcontext()):
+    with torch.device(device):
         if scaling is None:
             f = rope_frequencies(rd, cap, 0, base, 1.0, 1.0, 1.0)
         else:
             f = rope_frequencies(rd, cap, scaling[3], base, scaling[0], scaling[1], scaling[2])
     real = torch.view_as_real(f)
-    cos = real[..., 0].contiguous().to(device)
-    sin = real[..., 1].contiguous().to(device)
+    cos = real[..., 0].contiguous()
+    sin = real[..., 1].contiguous()
     _TABLES[key] = (cos, sin, cap)
     return cos, sin
 
@@ -1368,7 +1368,7 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
     B, T, hid = x.shape
     H, D = cfg.num_attention_heads // tp, cfg.head_dim
     ratio, W, eps = cfg.compress_ratios[index], cfg.sliding_window, cfg.rms_norm_eps
-    table = rope_table(cfg, ratio, T, x.device, native=lowbit)
+    table = rope_table(cfg, ratio, T, x.device)
     x2d = x.reshape(B * T, hid)
     qa = linear_fn(module.wq_a, x).reshape(B * T, -1)
     qr = _row(qa, module.q_norm.weight, spec.ROW_Q_NORM, cfg.q_lora_rank, eps=eps)

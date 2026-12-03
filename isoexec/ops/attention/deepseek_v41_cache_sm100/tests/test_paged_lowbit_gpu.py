@@ -295,7 +295,7 @@ def test_woa_reads_the_leaf_pair_and_the_module_weight(monkeypatch):
 
 
 def test_native_rope_table_is_vllms():
-    """The low-bit recipe's table (``rope_table(native=True)``) == vLLM 0.33's GPU-built ``cos_sin_cache``
+    """The RoPE table every recipe reads (``rope_table``) == vLLM 0.33's GPU-built ``cos_sin_cache``
     (``build_deepseek_v4_rope``) for window-only and compressed layers at every position below 2^20; without vLLM,
     == ``precompute_freqs_cis`` evaluated on CUDA."""
     from isoexec.ops.attention.deepseek_v41_cache_sm100.reference import rope_frequencies
@@ -307,7 +307,7 @@ def test_native_rope_table_is_vllms():
     except Exception:  # noqa: BLE001 -- vLLM absent: the official program on CUDA
         build_deepseek_v4_rope = None
     for ratio in (0, 2, 1):
-        cos, sin = ops.rope_table(cfg, ratio, P, "cuda", native=True)
+        cos, sin = ops.rope_table(cfg, ratio, P, "cuda")
         if build_deepseek_v4_rope is not None:
             import types
             sc = dict(cfg.rope_scaling)
@@ -338,7 +338,5 @@ def test_native_rope_table_is_vllms():
                                   sc["factor"], sc["beta_fast"], sc["beta_slow"]))
         assert torch.equal(f.real.view(torch.int32), cos[:1024].view(torch.int32))
         assert torch.equal(f.imag.view(torch.int32), sin[:1024].view(torch.int32))
-    # the BF16 recipe keeps the CPU table, and it is not the native one
-    cpu_c, _ = ops.rope_table(cfg, 2, 1 << 16, "cuda")
-    nat_c, _ = ops.rope_table(cfg, 2, 1 << 16, "cuda", native=True)
-    assert not torch.equal(cpu_c[:1 << 16], nat_c[:1 << 16])
+    with pytest.raises(ValueError):          # there is no CPU table
+        ops.rope_table(cfg, 2, 64, "cpu")
