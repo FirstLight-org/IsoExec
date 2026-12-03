@@ -28,6 +28,9 @@ HIDDEN = 5120
 #: an fp32 ``fn`` consumed as three exact bf16 pieces (hi, mid, lo) per step.
 NUM_SLICES = _mhc.NUM_SLICES
 FN_PIECES = 3
+#: DeepSeek-V4.1's native precision (low-bit recipe ``sm100_ckpt_actor``; ``docs/v41-native-precision.md`` N1): the fp32
+#: fn read as TF32, rounded to nearest even in the kernel (as native's kind::tf32 MMA reads it), two exact bf16 pieces.
+FN_PIECES_TF32 = 2
 SEG_ROWS = _mhc.SEG_ROWS
 #: Boundaries:
 #:   params : mix = (x . fn) * rstd ; pre = sigmoid(mix*s0 + b) + eps ; post = 2 sigmoid(...) ; comb = Sinkhorn(softmax+eps)

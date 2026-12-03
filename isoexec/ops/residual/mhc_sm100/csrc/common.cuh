@@ -70,6 +70,13 @@ __device__ __forceinline__ void split3_trunc_pair(float a, float b, uint32_t (&o
   asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(out[2]) : "r"(__float_as_uint(a2)), "r"(__float_as_uint(b2)));
 }
 
+//: FP32 -> TF32, round to nearest even (cvt.rn.tf32.f32: low 13 bits zero), as the kind::tf32 MMA rounds its operands.
+__device__ __forceinline__ float tf32_rn(float a) {
+  uint32_t r;
+  asm("cvt.rn.tf32.f32 %0, %1;" : "=r"(r) : "f"(a));
+  return __uint_as_float(r);
+}
+
 __device__ __forceinline__ float sigmoid_rn(float a) {
   return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-a)));
 }

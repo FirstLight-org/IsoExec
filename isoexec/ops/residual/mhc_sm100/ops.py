@@ -27,13 +27,15 @@ def _check_split(x, fn, scale, base):
 
 
 def split_forward(streams, fn, scale, base, *, rms_eps, eps, iters, collapse="own", shifted_pre=None,
-                  stats=False, mt=0, groups=0):
+                  stats=False, mt=0, groups=0, pieces=3):
     """``streams [..., 4, H]`` -> ``(pre [...,4], post [...,4], comb [...,4,4], collapsed [..., H] | None[, (proj, rstd)])``.
 
     ``collapse``: ``"own"`` (collapse with this call's pre), ``"shifted"`` (with ``shifted_pre`` fp32 [...,4]
     -- DeepSeek shifted mixing) or ``None``. ``stats=True`` also returns ``(proj [...,24], rstd [...])`` for backward.
     ``mt`` (0 = automatic) selects rows per tile and ``groups`` (0 = automatic) the number of persistent CTA groups; both are
-    ownership only and never change a value (tests hold them to the same bits).
+    ownership only and never change a value (tests hold them to the same bits). ``pieces=3``: ``fn`` as given (an fp32
+    fn exactly, as three BF16 pieces); ``pieces=2``: an fp32 ``fn`` read as TF32, rounded to nearest even in the kernel
+    (``tf32_fn``; DeepSeek-V4.1's native precision, H = 5120), as two exact BF16 pieces.
     """
     _check_split(streams, fn, scale, base)
     lead, H = streams.shape[:-2], streams.shape[-1]
@@ -46,7 +48,7 @@ def split_forward(streams, fn, scale, base, *, rms_eps, eps, iters, collapse="ow
         ext = shifted_pre.contiguous().view(-1, 4)
     pre, post, comb, proj, rstd, col = extension().split_forward(
         x, fn.contiguous(), scale.contiguous(), base.contiguous(), ext, mode, float(rms_eps), float(eps),
-        int(iters), bool(stats), int(mt), int(groups))
+        int(iters), bool(stats), int(mt), int(groups), int(pieces))
     out = (pre.view(*lead, 4), post.view(*lead, 4), comb.view(*lead, 4, 4),
            col.view(*lead, H) if mode else None)
     if stats:
@@ -124,21 +126,21 @@ def gather_rows(index, tensors):
 
 
 def tf32_fn(fn):
-    """The coefficient weight rounded to TF32 (round to nearest, ties away from zero: ``cvt.rna.tf32.f32``), the
-    precision native ``mega_mhc`` multiplies with. Its value is exactly two BF16 pieces, so the projection with
-    ``pieces=2`` is the exact product of the TF32 weight (the PROTOTYPE of the TF32-fn recipe option; not a default).
-    Finite inputs only."""
+    """The coefficient weight rounded to TF32, to nearest with ties to even (``cvt.rn.tf32.f32``): the precision
+    native ``mega_mhc`` / ``tf32_hc_prenorm_gemm`` multiply with (their kind::tf32 MMA reads the FP32 fn so; probe
+    ``mhc_tf32``: RN-even 1536 / 1536, RNA 1404). ``pieces=2`` applies this rounding in the kernel; this host form is
+    its statement. Its value is exactly two BF16 pieces. Finite inputs only."""
     if fn.dtype != torch.float32:
         raise ValueError("fn must be fp32")
     u = fn.contiguous().view(torch.int32)
-    r = ((u + 0x1000) & ~0x1FFF).view(torch.float32)
+    r = ((u + 0xFFF + ((u >> 13) & 1)) & ~0x1FFF).view(torch.float32)
     return torch.where(torch.isfinite(fn), r, fn)
 
 
 def split_proj(x, fn, *, groups=0, pieces=3):
     """The DeepSeek coefficient projection's slice-partial workspace ``[32, T, 32]`` (``split_forward``'s projection
-    launch). ``pieces=3``: the exact FP32 fn (the recipe); ``pieces=2``: two BF16 pieces of ``fn`` -- exact only for a
-    TF32 ``fn`` (``tf32_fn``), the prototype of the TF32 option."""
+    launch). ``pieces=3``: the exact FP32 fn; ``pieces=2``: ``fn`` read as TF32 (``tf32_fn``, rounded in the kernel)
+    as two exact BF16 pieces."""
     return extension().split_proj(x.contiguous(), fn.contiguous(), int(groups), int(pieces))
 
 

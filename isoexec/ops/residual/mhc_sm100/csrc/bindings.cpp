@@ -4,7 +4,7 @@
 namespace mhc_host {
 std::vector<at::Tensor> split_forward_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                                            const at::Tensor &, const c10::optional<at::Tensor> &, int64_t, double,
-                                           double, int64_t, bool, int64_t, int64_t);
+                                           double, int64_t, bool, int64_t, int64_t, int64_t);
 std::vector<at::Tensor> split_norm_forward_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                                                 const at::Tensor &, const at::Tensor &, double, double, int64_t, double,
                                                 const c10::optional<at::Tensor> &, const c10::optional<at::Tensor> &,
