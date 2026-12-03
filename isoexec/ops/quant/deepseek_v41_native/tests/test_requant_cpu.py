@@ -171,3 +171,28 @@ def test_released_tensors_equal_native_export(name):
         if i == 0:
             # the decoded release re-exports to the release's values (the rule is value-exact on FP8 / FP4 blocks)
             assert torch.equal(decoded(name, *got), master)
+
+
+def test_shipped_operands_are_checked_against_their_masters():
+    g = torch.Generator().manual_seed(11)
+    masters = [(torch.randn(64, 128, generator=g) * 0.02).bfloat16() for _ in range(2)]
+    ops = []
+    for i, m in enumerate(masters):
+        codes, scale = requant.requant_fp4_1x32(m)
+        ops.append(requant.Operand(f"w{i}", "fp4", m, codes, scale))
+    registry = requant.Operands(ops)
+    registry.adopt()
+    requant.check_current([registry], ["layers.0"])
+    masters[0].mul_(1.5)                                        # a step the sync did not requantize
+    with pytest.raises(ValueError, match=r"WEIGHT_OPERANDS_STALE.*layers\.0\.w0"):
+        requant.check_current([registry], ["layers.0"])
+    assert registry.refresh() == ["w0"]
+    registry.verify("layers.0")
+    ops[1].codes.view(torch.uint8)[0, 0] ^= 1                   # a write besides refresh
+    with pytest.raises(ValueError, match=r"WEIGHT_OPERANDS_STALE.*'w1'"):
+        registry.check_current()
+    ops[1].codes.view(torch.uint8)[0, 0] ^= 1
+    ops[0].codes.view(torch.uint8)[3, 5] ^= 16                  # bytes that are not the export, digests re-recorded
+    registry._written = registry._bytes()
+    with pytest.raises(ValueError, match=r"WEIGHT_OPERANDS_MISMATCH.*w0"):
+        registry.verify()

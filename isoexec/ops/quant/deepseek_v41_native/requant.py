@@ -143,23 +143,36 @@ class Operands:
     digest when its operand is set (the release's bytes at load); ``refresh`` re-quantizes, in place, exactly the masters
     whose digest changed since (an optimizer step), by native's export rule, and records the new digests. A master the
     step left unchanged keeps its operand's bytes (the release's, at step 0), so the stream carries native's export of
-    every trained weight and the release's bytes of every other."""
+    every trained weight and the release's bytes of every other.
+
+    The weight stream checks what it ships (``check_current``, every sync; ``verify``, the strict form): the codes and
+    scales the forward reads are the ones ``refresh`` wrote from the masters as they are now."""
 
     def __init__(self, operands: Sequence[Operand]):
         for op in operands:
             if op.kind not in KINDS:
                 raise ValueError(f"{op.name}: kind must be one of {KINDS}")
         self.operands = list(operands)
-        self._digests: list | None = None
+        self._digests: list | None = None           # per operand: the master's digest its codes encode
+        self._written: list | None = None           # per operand: the digests of (codes, scale) as last set
+        self._refreshed: set[int] = set()           # operands refresh wrote at least once
         self.last = {"requantized": 0, "kept": 0}
 
-    def _digest(self, masters):
+    def _digest(self, tensors):
         from isoexec.ops.digest.ops import digest_terms
-        return digest_terms([m.detach() for m in masters]) if masters else []
+        return digest_terms([t.detach() for t in tensors]) if tensors else []
+
+    def _masters(self):
+        return self._digest([op.master for op in self.operands])
+
+    def _bytes(self):
+        terms = self._digest([t for op in self.operands for t in (op.codes, op.scale)])
+        return [tuple(terms[2 * i:2 * i + 2]) for i in range(len(self.operands))]
 
     def adopt(self) -> None:
         """Record every master's digest as the state its operand encodes (after the load, before the first step)."""
-        self._digests = self._digest([op.master for op in self.operands])
+        self._digests, self._written = self._masters(), self._bytes()
+        self._refreshed = set()
 
     @torch.no_grad()
     def refresh(self) -> list[str]:
@@ -168,15 +181,67 @@ class Operands:
         the step's distributed-optimizer parameter all-gather, so every master it reads is the step's final value."""
         if self._digests is None:
             raise RuntimeError("Operands.adopt() records the operands' masters before the first refresh")
-        now = self._digest([op.master for op in self.operands])
-        changed = [op for op, a, b in zip(self.operands, now, self._digests) if a != b]
-        for op in changed:
+        now = self._masters()
+        changed = [i for i, (a, b) in enumerate(zip(now, self._digests)) if a != b]
+        for i in changed:
+            op = self.operands[i]
             fn = requant_fp8_32x32 if op.kind == "fp8" else requant_fp4_1x32
             fn(op.master.detach(), op.codes.detach(), op.scale.detach())
-        self._digests = now
+        self._digests, self._written = now, self._bytes()
+        self._refreshed.update(changed)
         self.last = {"requantized": len(changed), "kept": len(self.operands) - len(changed)}
-        return [op.name for op in changed]
+        return [self.operands[i].name for i in changed]
+
+    def _tensors(self):
+        return [t for op in self.operands for t in (op.master, op.codes, op.scale)]
+
+    def _stale(self, terms, path: str = "") -> list[str]:
+        if self._digests is None:
+            raise RuntimeError("Operands.adopt() records the operands' masters before a sync")
+        prefix = f"{path}." if path else ""
+        return [prefix + op.name for i, op in enumerate(self.operands)
+                if terms[3 * i] != self._digests[i] or tuple(terms[3 * i + 1:3 * i + 3]) != self._written[i]]
+
+    def check_current(self) -> None:
+        """Before a sync ships the operands: every master is the one its codes were set from, and no codes / scale were
+        written since (refresh ran after the last master change, and nothing else wrote the operands). Raises
+        ``WEIGHT_OPERANDS_STALE`` naming them. One digest pass over masters and operands."""
+        check_current([self])
+
+    @torch.no_grad()
+    def verify(self, path: str = "") -> None:
+        """``check_current``, then every operand refresh wrote is re-quantized from its master into scratch and compared
+        byte for byte (``WEIGHT_OPERANDS_MISMATCH``). Operands refresh never wrote hold the release's bytes, which are
+        not this rule's export of their decode; ``check_current`` holds them to the bytes adopted at load."""
+        check_current([self], [path])
+        bad = []
+        for i in sorted(self._refreshed):
+            op = self.operands[i]
+            codes, scale = (requant_fp8_32x32 if op.kind == "fp8" else requant_fp4_1x32)(op.master.detach())
+            if not (torch.equal(codes.view(torch.uint8), op.codes.detach().view(torch.uint8))
+                    and torch.equal(scale.view(torch.uint8), op.scale.detach().view(torch.uint8))):
+                bad.append(f"{path}.{op.name}" if path else op.name)
+        if bad:
+            raise ValueError(f"WEIGHT_OPERANDS_MISMATCH: {len(bad)} operands differ from the export of their master: "
+                             f"{bad[:8]}")
 
 
-__all__ = ["E2M1_BOUNDARIES", "FP4_MAX", "FP8_MAX", "KINDS", "Operand", "Operands", "requant_fp4_1x32",
+def check_current(registries: Sequence[Operands], paths: Sequence[str] | None = None) -> None:
+    """``Operands.check_current`` of several registries (a model's components, named by ``paths``) in one digest
+    pass."""
+    named = [(r, p) for r, p in zip(registries, paths or [""] * len(registries)) if r.operands]
+    if not named:
+        return
+    terms = named[0][0]._digest([t for r, _ in named for t in r._tensors()])
+    stale, at = [], 0
+    for r, p in named:
+        n = 3 * len(r.operands)
+        stale += r._stale(terms[at:at + n], p)
+        at += n
+    if stale:
+        raise ValueError(f"WEIGHT_OPERANDS_STALE: {len(stale)} operands do not hold the export of their current master "
+                         f"(refresh after the step's parameter all-gather): {stale[:8]}")
+
+
+__all__ = ["E2M1_BOUNDARIES", "FP4_MAX", "FP8_MAX", "KINDS", "Operand", "Operands", "check_current", "requant_fp4_1x32",
            "requant_fp8_32x32", "scale_table"]
