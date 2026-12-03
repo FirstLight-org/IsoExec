@@ -7,7 +7,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from isoexec.ops.collectives.ordered_sum import ordered_sum, sum_partials
-from isoexec.ops.moe.ep_fixed_order import DistComm, ExpertMap, reduce_replicated_grads
+from isoexec.ops.moe.ep_fixed_order import SUM_HERE, DistComm, ExpertMap, reduce_replicated_grads
 
 
 def _worker(rank, rendezvous):
@@ -44,7 +44,7 @@ def _worker(rank, rendezvous):
             router = torch.full((2, 3), float(contribution))
             gu = torch.full((groups, 4, 3), float(contribution))
             dn = torch.full((groups, 3, 2), float(contribution))
-            result, gu, dn = reduce_replicated_grads(comm, emap, router, gu, dn)
+            result, gu, dn = reduce_replicated_grads(comm, emap, router, gu, dn, deferral=SUM_HERE)
             assert torch.equal(result, torch.full_like(router, 4))
             assert torch.equal(gu[:2], torch.full_like(gu[:2], contribution))
             assert torch.equal(dn[:2], torch.full_like(dn[:2], contribution))
