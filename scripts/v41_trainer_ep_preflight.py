@@ -18,13 +18,13 @@ tokens (native: its sequence-parallel chunk) and routes it with the same synthet
 Per MoE layer and microbatch:
 
 * IsoExec: the fixed-order exchange that ``moe/deepseek_v41_sm100/ep.py`` runs, through ``ep_fixed_order`` as it
-  is. Forward is ``_plan_routes`` (the counts all-to-all), ``dispatch_all`` (one all-to-all: each route's BF16 row,
-  int32 owner-local id and FP32 route weight packed in one wire row; the shared slot goes to the home rank itself)
-  and ``ret`` (BF16 roots). Backward is ``dispatch_rows`` (BF16 dY) and ``ret_all`` (one all-to-all: BF16 dX rows,
-  the precision native's dispatcher carries them in, with the FP32 route-weight gradients). With ``lowbit`` in
+  is. Forward is ``_plan_routes`` (the counts all-to-all), ``dispatch_all`` (the BF16 rows, then each route's int32
+  owner-local id and FP32 route weight packed in one more all-to-all; the shared slot goes to the home rank itself)
+  and ``ret`` (BF16 roots). Backward is ``dispatch_rows`` (BF16 dY), ``ret`` (BF16 dX rows, the precision native's
+  dispatcher carries them in) and ``ret`` (FP32 route-weight gradients). With ``lowbit`` in
   ``--payloads`` the low-bit trainer's exchange (``lowbit_training.ep_moe_train_lowbit`` over
   ``ep_lowbit.FixedOrder``) is timed too: the forward's ``ep_lowbit.route_rows`` over the k routed slots (the shared
-  expert runs at home; the counts all-to-all, then one all-to-all of BF16 rows with int32 owner-local ids) and
+  expert runs at home; the counts all-to-all, the BF16 rows and their int32 owner-local ids) and
   ``ret`` (BF16 expert outputs); its straight-through backward keeps what each owner received in the forward, so it
   sends only BF16 ``dE = bf16(w g)`` along the kept routes (``send_ordered``) and returns BF16 dX rows (``ret``).
 * native: Megatron-Core's ``MoEAlltoAllTokenDispatcher`` (SkyRL's ``moe_token_dispatcher_type=alltoall``) with
@@ -487,7 +487,8 @@ def exchange(a, shapes, ctx, tokens):
 
     def iso_backward(rt):
         epf.dispatch_rows(rt, comm, dy)
-        epf.ret_all(rt, comm, l_dx, l_dp)
+        epf.ret(rt, comm, l_dx)
+        epf.ret(rt, comm, l_dp)
 
     # low-bit: ep_lowbit.route_rows over the k routed slots (all live here), the outputs back; the STE backward
     # forms dE = bf16(w g) at home (lowbit_training.expert_grad) and sends it along the kept routes, dX back
