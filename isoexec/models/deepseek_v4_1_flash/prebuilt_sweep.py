@@ -70,7 +70,9 @@ the same preparation, before the seal: on one host the dispatch workspace (``meg
 rows, the replicated-input one (``mega_lowbit.warm_replicated``), both collective; a group the admission refuses its
 fixed-order path's single-rank workspaces (``providers.prepare_lowbit_fixed_order``). At EP 1 the first eager call
 warms the single-rank workspace (``providers._lowbit_local_moe``). The low-bit layers launch no Triton kernel and
-no other JIT kernel (the rest are the AOT extensions ``ops.prebuilt`` builds).
+no other JIT kernel (the rest are the AOT extensions ``ops.prebuilt`` builds). At trainer TP > 1 the head's
+input-gradient TP sum does (pik's tree all-reduce, generated per transport branch): ``warm_trainer_tp`` runs that sum
+on the TP group at placement, collective, so no branch a microbatch reaches is first taken after the seal.
 
 How a DeepGEMM kernel depends on M (the GLM sweep's argument, ``glm5_3_flash/prebuilt_sweep.py``): the JIT key is the
 generated source, M is never compiled in (``compiled_dims`` "nk"), and the heuristic's layout (block M, multicast,
@@ -360,6 +362,48 @@ def warm_trainer(cfg, recipe: str, *, tp: int, ep: int, rows: int, log=print) ->
     if done is not None:
         log(f"[v41-warm] trainer tp {tp} / ep {ep}, rows <= {rows}: {done['signatures']} kernel signatures, "
             f"{done['launches']} launches in {done['seconds']} s", flush=True)
+    return done
+
+
+def tp_grad_sum_ladder(rows: int) -> list:
+    """The row counts ``warm_trainer_tp`` sums at: every power of two up to ``rows``, and ``rows``. The sum's
+    transport branch is monotone in the payload (one-shot P2P, then two-shot push, then NCCL above the trainer's P2P
+    cap), and its kernels specialise on nothing else a multiple of the width can change, so a microbatch of any
+    1..rows tokens takes a branch one of these took."""
+    rows = int(rows)
+    return sorted({1 << i for i in range(rows.bit_length()) if 1 << i <= rows} | ({rows} if rows > 0 else set()))
+
+
+def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> dict | None:
+    """TRAINER side, TP > 1, at its placement and before the ``train`` seal: the head's input-gradient TP sum (the
+    Megatron-bound ``tp_copy`` backward, ``tp_bytes.tree_grad_sum``) once per ``tp_grad_sum_ladder(rows)`` row count,
+    on BF16 ``[rows, width]`` partials that differ by rank. Its Triton kernels (pik's P2P tree one-shot and two-shot at
+    each vec layout the group admits, the NCCL transport's tree above the P2P cap) are generated at first use of each
+    branch, which without this is the first backward. Collective over ``group``: every TP rank runs the same ladder
+    in the same order. Returns ``{"sums", "seconds"}`` (None: TP 1, no GPU, or inside a capture)."""
+    import torch
+    import torch.distributed as dist
+
+    from isoexec.ops.collectives.tp_bytes import tree_grad_sum
+
+    if group is None or dist.get_world_size(group) == 1:
+        return None
+    if device is None:
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return None
+        device = torch.device("cuda", torch.cuda.current_device())
+    ladder = tp_grad_sum_ladder(rows)
+    rank = dist.get_rank(group)
+    t0 = time.time()
+    # Non-zero partials that differ by rank, so each vec layout's admission compares real sums.
+    flat = (torch.arange(ladder[-1] * width, device=device, dtype=torch.float32).remainder(251).sub(125)
+            .mul(2.0 ** -7 * (rank + 1)).to(torch.bfloat16))
+    for r in ladder:
+        tree_grad_sum(flat[: r * width].view(r, width), group)
+    del flat
+    done = {"sums": len(ladder), "seconds": round(time.time() - t0, 1)}
+    log(f"[v41-warm] trainer tp {dist.get_world_size(group)} grad sum, rows <= {rows}: {done['sums']} sums "
+        f"in {done['seconds']} s", flush=True)
     return done
 
 

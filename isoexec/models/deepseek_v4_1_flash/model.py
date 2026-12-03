@@ -194,8 +194,9 @@ class DeepseekV41ForCausalLM(nn.Module):
     @staticmethod
     def warm_trainer_kernels(module: nn.Module, max_tokens: int) -> None:
         """At trainer placement (the Megatron factory, before the load and the first step): launch the trainer side's
-        derived JIT kernels once at this placement, ``max_tokens`` rows per launch (``prebuilt_sweep.warm_trainer``).
-        The ``train`` seal point follows the load (``bind_trainer_state``). ``max_tokens`` also bounds each row's
+        derived JIT kernels once at this placement, ``max_tokens`` rows per launch (``prebuilt_sweep.warm_trainer``),
+        and at TP > 1 the head's input-gradient TP sum over the TP group (``prebuilt_sweep.warm_trainer_tp``,
+        collective). The ``train`` seal point follows the load (``bind_trainer_state``). ``max_tokens`` also bounds each row's
         padded attention view (``V41Layer.padded_rows``): a microbatch whose ``sequences x longest`` exceeds it
         attends in contiguous runs of its sequences, the same bits (``training.SequenceRows.runs``)."""
         from . import prebuilt_sweep
@@ -207,6 +208,9 @@ class DeepseekV41ForCausalLM(nn.Module):
             first = rows[0]
             prebuilt_sweep.warm_trainer(first.cfg, first.recipe, tp=first.placement.tp.size,
                                         ep=first.placement.ep.size, rows=int(max_tokens))
+            if first.placement.tp.size > 1:
+                prebuilt_sweep.warm_trainer_tp(first.placement.tp.group, width=first.cfg.hidden_size,
+                                               rows=int(max_tokens))
 
     @staticmethod
     def derive_trainer_parameters(module: nn.Module) -> list[str]:
