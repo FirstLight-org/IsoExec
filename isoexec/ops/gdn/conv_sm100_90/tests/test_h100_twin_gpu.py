@@ -1,6 +1,7 @@
 """The Blackwell side's battery for ``hetero_conv_v1``. GPU-only: skips without an sm100 device.
 
-NOT YET EXECUTED ANYWHERE: written on a Hopper node; nothing in this package has run on a Blackwell device.
+Written on a Hopper node; passes on a B200 (first run at kernel tree 3453bb3ccc0c07b9: every SiLU / divide sweep
+and every conv hash of the H100 bundle reproduced).
 
 The convolution's whole numerical risk across devices is its scalar tail: ``expf`` (libdevice: ``MUFU.EX2``) and
 ``__fdividef`` (``MUFU.RCP``), neither an IEEE-specified operation. So the first test is the exhaustive sweep of

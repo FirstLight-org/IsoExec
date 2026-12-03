@@ -114,8 +114,8 @@ EXECUTIONS = {
                                TENSOR_CORE_INSTRUCTION)},
     # The Hopper execution's sources compiled for sm_100a with -DGDN_CHAINS_TCGEN05=1: every wgmma chain of the chunk
     # form is the same K16 chain on tcgen05 (seed stored into tensor memory, every step accumulating); the
-    # record, decode, Gram rows and solve are the Hopper execution's. Compiled and loaded only where it was
-    # written; its first execution is on the Blackwell host.
+    # record, decode, Gram rows and solve are the Hopper execution's. Written on a Hopper host; it runs on the
+    # Blackwell host (gdn_sm100_90/tests/test_tcgen05_gpu.py).
     "tcgen05": {"dir": "core_sm90", "archs": ("sm100",),
                 "tensor_core": ("tcgen05.mma.cta_group::1.kind::f16 (M 64, N {16,32,64,128}, K 16; fp32 accumulator "
                                 "in tensor memory)", TENSOR_CORE_INSTRUCTION)},

@@ -1,11 +1,13 @@
 """The Blackwell side's battery for ``gdn_sm100_90``. GPU-only: skips without an sm100 device.
 
-NOT YET EXECUTED ANYWHERE: this file was written on a Hopper node (8xH100); nothing in this package has run on
-a Blackwell device. What a Hopper node could check is that the sm_100a extensions compile and load
-(``test_compile_cpu.py``) and that the SAME source, built for sm_90a, passes the same battery there.
+Written on a Hopper node (8xH100), where the sm_100a extensions compile and load (``test_compile_cpu.py``) and the
+SAME source, built for sm_90a, passes the same battery. First run on a B200 at kernel tree 3453bb3ccc0c07b9, the
+full tier: steps 1, 2 and 4 pass; step 3 refused the committed bundle only because it names the previous tree's
+recipe digests (the tree moved by a Blackwell-only fix in ``tc.cuh``), and with that one check set aside every
+hash of it was reproduced. The H100 rewrites the bundle for this tree.
 
 It runs the battery ``gdn_sm90_100`` runs (``hetero_gdn/battery.py``, one code path for both sides) on the
-kernels built for sm_100a, in the order a first run on a B200 should be read:
+kernels built for sm_100a, in the order a run on a B200 should be read:
 
 1. the K16 instruction alone on ten operand classes, then the scalar sweeps (every scalar function of the
    recipes on all 2^32 bit patterns), against the Hopper fingerprints -- ``mma.sync.m16n8k16``, libdevice

@@ -1,10 +1,13 @@
 """The Blackwell side's deployed GDN path: the chunk-form execution with its chains on tcgen05. GPU-only: skips
 without an sm100 device.
 
-NOT YET EXECUTED ANYWHERE: written on a Hopper node (8xH100). There the sources compile and load for sm_100a
-(``test_compile_cpu.py``) and the SAME sources with the chains on wgmma pass these batteries on an H100.
+Written on a Hopper node (8xH100), where the sources compile and load for sm_100a (``test_compile_cpu.py``) and the
+SAME sources with the chains on wgmma pass these batteries on an H100. On a B200 the chain protocol as first
+written hung every chunk-form launch (``hetero_gdn/kernels/core_sm90/tc.cuh``: the commit's full-warp elect, a
+completion barrier re-initialised per chain); with it fixed (kernel tree 3453bb3ccc0c07b9) every test here passes
+on a B200 at the full tier.
 
-Read a first run on a B200 in this order (each step assumes the ones before it):
+Read a run on a B200 in this order (each step assumes the ones before it):
 
 0. ``python -m isoexec.ops.gdn.hetero_gdn.tc_facts.run --report`` -- the device facts the tcgen05 chains rest
    on, one PASS/FAIL line each with the failing operands (the first test below runs the same thing);
