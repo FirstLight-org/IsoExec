@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import copy
 from dataclasses import dataclass, fields, is_dataclass
 import operator
 from typing import TYPE_CHECKING, Any
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import fx, nn
 from torch.export import ExportedProgram
-from torch.export.graph_signature import InputKind
+from torch.export.graph_signature import ExportGraphSignature, InputKind
 from torch.utils import _pytree as pytree
 
 from isoexec.nn.capture_state import scalar_identity
@@ -214,6 +215,33 @@ def _check_metadata(values: list[Any], metadata: tuple[Any, ...]) -> None:
             raise ValueError(f"Export input {index} changed its specialized stride layout")
 
 
+def _user_input_program(exported: ExportedProgram) -> ExportedProgram:
+    """``exported`` reduced to what its generated input guards read, for ``module()``.
+
+    The view keeps the user-input placeholders (with their metadata), the input and output signature, the example
+    inputs, the range constraints and the recorded guards code. It drops the lifted state and the body. ``module()``
+    on it therefore generates the same ``_guards_fn`` over the same placeholders, without unlifting every lifted
+    parameter of the model (for a 93k-parameter model, minutes of CPU spent rewriting the graph's uses of each one).
+    The output returns one user input once per output spec: the guard graph drops it, and unlifting only counts it.
+    """
+    user = [spec for spec in exported.graph_signature.input_specs if spec.kind == InputKind.USER_INPUT]
+    names = [spec.arg.name for spec in user]
+    placeholders = {node.name: node for node in exported.graph.nodes if node.op == "placeholder"}
+    if not names or any(name not in placeholders for name in names):
+        raise ValueError("Export input guards need every user input as a graph placeholder")
+    graph = fx.Graph()
+    kept = [graph.node_copy(placeholders[name]) for name in names]
+    graph.output(tuple(kept[0] for _ in exported.graph_signature.output_specs))
+    root = fx.GraphModule(nn.Module(), graph)
+    root.meta.update(exported.graph_module.meta)
+    view = copy.copy(exported)
+    view._graph_module = root
+    view._graph_signature = ExportGraphSignature(user, list(exported.graph_signature.output_specs))
+    view._state_dict = {}
+    view._constants = {}
+    return view
+
+
 def _guard_only_graph(module: fx.GraphModule) -> fx.GraphModule | None:
     guards = [node for node in module.graph.nodes if node.op == "call_module" and node.target == "_guards_fn"]
     if not guards:
@@ -279,7 +307,7 @@ class ExportInputGuard(nn.Module):
         self._input_paths = tuple(path for path, _ in leaves)
         self._metadata = _input_metadata(exported, list(session.export_values))
         self._ranges = tuple((str(symbol), str(bounds)) for symbol, bounds in exported.range_constraints.items())
-        self.constraints = _guard_only_graph(exported.module())
+        self.constraints = _guard_only_graph(_user_input_program(exported).module())
         if self.constraints is None:
             # The placeholder/range checker does not evaluate extra predicates
             # recorded by capture. It is a complete fallback only without those.

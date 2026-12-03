@@ -373,6 +373,45 @@ def test_export_shape_guard_rejects_inputs_before_unplaced_components_execute():
         dynamic.program(*too_long.args, **too_long.kwargs)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_export_input_guard_is_the_unlifted_programs_guard(monkeypatch, dynamic):
+    """The input guard comes from a user-input view of the exported program (no lifted state to unlift). It is the
+    guard subgraph of the full program's ``module()``: the same placeholders and code, and the same generated
+    ``_guards_fn`` (every guard expression and its message)."""
+    import inspect
+
+    from isoexec.compiler.capture import export_inputs, export_normalize
+    seen = []
+
+    class Recording(export_inputs.ExportInputGuard):
+        def __init__(self, exported, session):
+            seen.append(exported)
+            super().__init__(exported, session)
+
+    monkeypatch.setattr(export_normalize, "ExportInputGuard", Recording)
+    model = Model()
+    if dynamic:
+        from isoexec.compiler.text import text_inputs
+        examples = text_inputs(model, device="cpu", max_tokens=8)
+        capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
+    else:
+        capture(model, example_inputs())
+    (exported,) = seen
+    assert any(spec.kind.name == "PARAMETER" for spec in exported.graph_signature.input_specs)
+    full = export_inputs._guard_only_graph(exported.module())
+    view = export_inputs._guard_only_graph(export_inputs._user_input_program(exported).module())
+    assert full is not None and view is not None
+    assert view.code == full.code
+    assert [n.name for n in view.graph.nodes] == [n.name for n in full.graph.nodes]
+
+    def body(module):
+        code = inspect.unwrap(module._guards_fn.forward).__code__
+        return code.co_code, code.co_consts, code.co_names
+
+    assert body(view) == body(full)
+    assert not list(view.parameters()) and not list(view.buffers())
+
+
 @pytest.mark.parametrize("duplicate_at_capture", [False, True])
 def test_export_guard_preserves_tensor_identity_specialization(duplicate_at_capture):
     ids, seq = example_inputs()
