@@ -1,0 +1,261 @@
+{
+ "_README": [
+  "The heterogeneous op class's GDN sources, compiled by ops/_hetero_build: ONE numerical program per operator (kernels/RECIPE.md), bound by gdn_sm90_100 / conv_sm90_100 on Hopper and gdn_sm100_90 / conv_sm100_90 on Blackwell.",
+  "core/ is the portable execution (mma.sync only; sm_90a and sm_100a), derived from ops/gdn/gdn_cpr_sm100/csrc. core_sm90/ is the Hopper-side execution of the same program (wgmma chunk form; sm_90a only), derived from ops/gdn/gdn_cpr_sm90/csrc. conv/ is derived from ops/gdn/conv_sm90/csrc (scalar; conv_sm100's source uses f32x2 PTX and does not assemble for sm_90a). Each by the mechanical edits listed in isoexec_edits (ops/gdn/hetero_gdn/_derive.py) from the file at origin_commit; origin_sha256 is that file. ops/gdn/tests/test_hetero_gdn_vendor_cpu.py re-derives every file where the commit is available.",
+  "reference/ is this class's own literal reference and RECIPE.md the stated programs (no origin).",
+  "A change to any file here is a recipe change on BOTH devices: the recipe digests cover this tree."
+ ],
+ "origin": {
+  "tree": "isoexec",
+  "portable": {
+   "branch": "hetero-sm90-100",
+   "commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0"
+  },
+  "policy": {
+   "branch": "sm90-policy-gdn",
+   "commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "changes": [
+    "6ad605ce conv_sm90: tap chain seeded with +0",
+    "d1c4892d gdn_cpr_sm90 decode: literal +0 coefficients past the row",
+    "b3845bc1 gdn_cpr_sm90 prefill: the record's state moved as whole fragments (ownership; no atomics)",
+    "58731172 gdn_cpr_sm90 decode: the K-step skip restored as a stated step program"
+   ]
+  },
+  "captured": "2026-12-02"
+ },
+ "isoexec_edits": [
+  "core/*: every `gdn_cpr_sm100` -> `gdn_hetero` (namespace and message prefixes); no other token changes",
+  "core/recipe.cuh, core_sm90/recipe.cuh: C, NC and the k step come from -DGDN_HET_CHUNK / -DGDN_HET_L2_LANES / -DGDN_HET_K_STEP (#error without them; static_asserts pin the layout the source is built for); CE = D / NC",
+  "core/bindings.cu: adds the `schedule()` readback",
+  "core/decode.cu: the coefficients xu, xw past the row are stored as literal +0 (the design's kernel_next C2, as gdn_cpr_sm90 at 58731172); the origin's K-step skip of the u, w and o chains is kept (the schedule reference's proved step program prog.chain64.prune)",
+  "core_sm90/*: `gdn_cpr_sm90` -> `gdn_hetero_sm90` (message prefixes), `gdn_cpr` -> `gdn_hsm90` (namespace and symbol prefix); core_sm90/prefill.cu + bindings.cpp: adds the `schedule()` readback; no other token changes",
+  "conv/*: every `conv_sm90` -> `conv_hetero`; no other token changes",
+  "core_sm90/{tile.cuh,wy_chunk.cuh,wy.cu,sweep.cu,fused.cu}: each wgmma chain site and the kernels' entry/exit gain an `#if GDN_CHAINS_TCGEN05` alternative (TC_EDITS: the tcgen05 realisation of the same K16 chains, built for sm_100a with -DGDN_CHAINS_TCGEN05=1); without the flag the origin's statements compile unchanged. core_sm90/tc.cuh is authored here (origin null)"
+ ],
+ "files": [
+  {
+   "file": "conv/bindings.cpp",
+   "sha256": "289bd4abbf97b360b78c1ab7eec2f7cce8509788a744dceb10552f7d5d20b80f",
+   "origin": "isoexec/ops/gdn/conv_sm90/csrc/bindings.cpp",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "289bd4abbf97b360b78c1ab7eec2f7cce8509788a744dceb10552f7d5d20b80f"
+  },
+  {
+   "file": "conv/common.cuh",
+   "sha256": "6bcbfa42ddba10d3acbf5c77499f4c2b0f3c97758fa3281bd8417c5ae35a0fb1",
+   "origin": "isoexec/ops/gdn/conv_sm90/csrc/common.cuh",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "222cc20176d035b636ec7d910cdfbb9aad2eb3a8c5b6af38652a7e2b874ae3d4"
+  },
+  {
+   "file": "conv/conv_bwd.cu",
+   "sha256": "14e3df00855d2b71f2ba773ea5ce91ab99c1d6d543300e475f4269ae3195819a",
+   "origin": "isoexec/ops/gdn/conv_sm90/csrc/conv_bwd.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "707fa8d95f77cf38627cd4025199fa4f5cfd667999722efa41b52a30313d475f"
+  },
+  {
+   "file": "conv/conv_fwd.cu",
+   "sha256": "adeb3bee066d39b4bcfe5fe14c5998a7ab4251ae40a3ece1d6e6b8afbd23c666",
+   "origin": "isoexec/ops/gdn/conv_sm90/csrc/conv_fwd.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "e145fd8968e26660638dba2519d6b2525a328c87361fec51ff662753d6de47f4"
+  },
+  {
+   "file": "core/bindings.cu",
+   "sha256": "4bd02a021cc9af406bde02fa3521d96386f44ca71990f41a309638f76e38296f",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/bindings.cu",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "f2c78d69fb0742f7d40212a8e0078115542bf983e902b2a1f7b9894a49e6f0ce"
+  },
+  {
+   "file": "core/chunk.cuh",
+   "sha256": "eb8d0fb83ba6b5470dd1bdc85012e494bc0e968eab8e8db3a6566c0983ace1c6",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/chunk.cuh",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "ce8ca25ac6d47a40838432c89c8fd4f968cc577ca898ff428fa4f1fbb2f25518"
+  },
+  {
+   "file": "core/core.cu",
+   "sha256": "20ae19b35e71cf5e7a910a29140e903628538e3755bf92cc88a177b273c90786",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/core.cu",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "da23fb602bd86f0b71bd38b802f0058c1ada67f04275424c28bfb3f47577f976"
+  },
+  {
+   "file": "core/decode.cu",
+   "sha256": "e0403d746725374d119df68587ddf8ac4436eea519e2063d6c9fc5a33d65a009",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/decode.cu",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "7db0e35194bbe0caf08e33b43adb57de06a30df04647edbb5c1f0fd237c1fc86"
+  },
+  {
+   "file": "core/params.cuh",
+   "sha256": "6ff7a2a91fa5dec2b8a252e772b69b118ad205fbf6ac24566c2c4e3f1f1bca8b",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/params.cuh",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "36d6b685cd310c2004c6585d5cd125822689d587f3050645bcf5f98be681b012"
+  },
+  {
+   "file": "core/prepared.cu",
+   "sha256": "65006c782f12137715aaf0f87a0ea5240f5509c848c16aa8ae30b0f1b5b65672",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/prepared.cu",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "720408a43fdf6feb7f354cccc9aafc06d91e50e197dcc4d6841981ca508e1720"
+  },
+  {
+   "file": "core/recipe.cuh",
+   "sha256": "64128647469efce90bb1b8c1ba86feca1db2468154557d0119fb92328b5129d1",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/recipe.cuh",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "18ee2cd388d9a0bac947589f954da5d94534ce10eea5f01408269ab5222883b6"
+  },
+  {
+   "file": "core/rows.cu",
+   "sha256": "aca95a0dbe8e4bc25340078e44995a2c63d52e21e49b5695ce9ca83de24b77ad",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/rows.cu",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "d65f3d9e4fcd6e04159567843bbce38cea2d5070cba0dfa4737bf9eea5a174d9"
+  },
+  {
+   "file": "core/slab.cuh",
+   "sha256": "2eec119f8b1bf070f497dcd67cd918bc21c4e189f6871cc58dbef10b5e01df06",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/slab.cuh",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "c34f5b21c070b490804d94ebbf04eec29c066272828938776855b8184f773108"
+  },
+  {
+   "file": "core/state.cuh",
+   "sha256": "c3b8cae673f273485bcc62e95e221c5de600dd37b08862e32f38f6d9f522ccfb",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/state.cuh",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "1d18f90cb86ae3f6967987ade190aa78b1ebf8454462ba4820501b14a09ba326"
+  },
+  {
+   "file": "core/tile.cuh",
+   "sha256": "97fab5e2abe1e4f3ce252474d6e555c80477c4ddf9bf0203533b2790f3d36d57",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm100/csrc/tile.cuh",
+   "origin_commit": "0f86f863e8a5b71a879a7fe4fa82414b093a55a0",
+   "origin_sha256": "774d0bb0a253d7766a91d58e4e2f4faeecd9806d2ec2d8eb2cac8336bcff36eb"
+  },
+  {
+   "file": "core_sm90/backward.cu",
+   "sha256": "da19dc166fa2b5efb6161d8fa0920343770ce97382dea2b05544f0711954a893",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/backward.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "8674e4c7b47ee76f35738734471f328288aa476302b40c28961dfaa79ebce449"
+  },
+  {
+   "file": "core_sm90/bindings.cpp",
+   "sha256": "6faaaa17e3551ca4b2a296c5057acdfd0c595d9442fad0e32b89e4a695808c90",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/bindings.cpp",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "c83dc75ba4644e3bc1ed04e648888db8b794f91dd5938ef067e79d70c2d76553"
+  },
+  {
+   "file": "core_sm90/decode.cu",
+   "sha256": "2e4a932e1e5a1942c37204c488bfcf8e0510cc4eb0a7ff9242bb43b8342014e0",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/decode.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "a99d47fdd420f764af86738373fe2ec4b9f340c7453615a63ad7da88e79f65fa"
+  },
+  {
+   "file": "core_sm90/fused.cu",
+   "sha256": "17476b146e1259b68be461c1498080bcd55a8479c1055e7675089476a4f35653",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/fused.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "2b6a9be65e7dd781c4e41e441a7a3e6468d45ba30dbf3f17bc2c2b6cb3a998c3"
+  },
+  {
+   "file": "core_sm90/launch.h",
+   "sha256": "c9be9cadcc4c5951b5b88acb42010682b1c0a581309f742a3d411dd86e5bc386",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/launch.h",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "203f1544e0df02f527fbeb5617153024046795ebe837539173e15009004c918e"
+  },
+  {
+   "file": "core_sm90/prefill.cu",
+   "sha256": "45f293e82b4254b613236d1df04e49e845e66770ba54a042ad59443244d5c99e",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/prefill.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "0ced7c6ad7b9042f4c7cfb3ea37ee760679831c55f408fc3dfa3e3670d0371da"
+  },
+  {
+   "file": "core_sm90/prefill.cuh",
+   "sha256": "36483a14ab47ad8f19a51c706641753099cef9c2046f21515c23fcab03a7daab",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/prefill.cuh",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "f931889e6b657642f96e445f80766ce0c61277283c59319ca65d913daf1a9abd"
+  },
+  {
+   "file": "core_sm90/recipe.cuh",
+   "sha256": "d6a4b17860498ea7e3a591cab1425f7c679fcafb47031da587d96e2121788818",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/recipe.cuh",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "86cfd8e159aeaabb88fc9fa76d63fb89c67e01fea4bd94335ba833224092abbd"
+  },
+  {
+   "file": "core_sm90/rows.cu",
+   "sha256": "dd84f817fa398ea2996bba4c94a24efa4a65be173cdb97b0c611e61d66e63623",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/rows.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "da81497d539d7f48e40b1c45de9bafb759e755bbb3027cb5343e46261501724a"
+  },
+  {
+   "file": "core_sm90/state.cuh",
+   "sha256": "7c1715a0f70cb2484e68c22a1ba6326f277b79286cd3d34a2cdecb002bcd9586",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/state.cuh",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "f1766f104060cad23420c5952885b0a86d31a5635852bde3222f1ea31bf8be54"
+  },
+  {
+   "file": "core_sm90/sweep.cu",
+   "sha256": "e6f6b8bb7a3bb0a2060ec65fd5175cf0ecd9965716c7218496e336bdce9451ca",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/sweep.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "01b35ed7f4f0eac79e7800d3ed00f00c351345f948a3109ea0effc92da0416d9"
+  },
+  {
+   "file": "core_sm90/tile.cuh",
+   "sha256": "f19258171e6619432d5aef02ce93d73480eea5e284457efd605de7d6f4c29c5e",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/tile.cuh",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "6a40a45242689c6ad2af7f59567239cb469960a82968e219e66fb429c2728c5f"
+  },
+  {
+   "file": "core_sm90/wy.cu",
+   "sha256": "0ab890f6d9fc88329156fd5d8a6cac14b0d4d1f39df9cb3748fda4ffba86c9be",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/wy.cu",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "82672e6385ee31eff2f60eb25b3327cb2fd4f36520636abcfb56031da95501ed"
+  },
+  {
+   "file": "core_sm90/wy_chunk.cuh",
+   "sha256": "c6199a16a03989719c1db4bc83bd95d8f2fb6e24a29fd74dea8d9146f5588c9f",
+   "origin": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/wy_chunk.cuh",
+   "origin_commit": "5873117229a702ce2e27636a141c604635d2fcb4",
+   "origin_sha256": "68c300bff55f753c61c7e0856fad7fe564633714d334a691953062c5944ff141"
+  },
+  {
+   "file": "reference/prims.cu",
+   "sha256": "c705929b67af0256ef181f6e5212e2699836aad27022345de1366beb32e13a06",
+   "origin": null,
+   "origin_commit": null,
+   "origin_sha256": null
+  },
+  {
+   "file": "core_sm90/tc.cuh",
+   "sha256": "fde584202e795b0ebeeff19a15ffb3749af75c573b4f5c03e9166719904a9336",
+   "origin": null,
+   "origin_commit": null,
+   "origin_sha256": null
+  },
+  {
+   "file": "RECIPE.md",
+   "sha256": "dbb327bbab2299ac5bcba5f49bc4c3fabc75d2c8cca6774689ffc4339de0df1c",
+   "origin": null,
+   "origin_commit": null,
+   "origin_sha256": null
+  }
+ ]
+}

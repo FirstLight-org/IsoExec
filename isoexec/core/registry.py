@@ -27,6 +27,15 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/attention/gqa_sm90_100/tests/test_varlen_gpu.py",
         "isoexec/ops/attention/gqa_sm100_90/tests/test_h100_twin_gpu.py",
     ),
+    "gdn.hetero_gdn_cpr_v1": (
+        "isoexec/ops/gdn/gdn_sm90_100/tests/test_reference_gpu.py",
+        "isoexec/ops/gdn/gdn_sm90_100/tests/test_invariance_gpu.py",
+        "isoexec/ops/gdn/gdn_sm100_90/tests/test_h100_twin_gpu.py",
+    ),
+    "conv.hetero_conv_v1": (
+        "isoexec/ops/gdn/conv_sm90_100/tests/test_conv_gpu.py",
+        "isoexec/ops/gdn/conv_sm100_90/tests/test_h100_twin_gpu.py",
+    ),
     # Portable single-source operators of the class (ops/_hetero_source.py): each battery is one code path run
     # by both sides; the Blackwell file compares with the Hopper-written bundle (hetero_*/oracle).
     "norms.hetero_rms_lanes32_v1": (

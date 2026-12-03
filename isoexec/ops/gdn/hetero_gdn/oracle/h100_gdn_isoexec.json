@@ -1,0 +1,318 @@
+{
+ "_README": [
+  "Twin bundle of the heterogeneous GDN operators (ops/gdn/hetero_gdn). Written on the device named in `written_by` by `python -m isoexec.ops.gdn.hetero_gdn.battery write-bundle`; the other side's battery (`battery.compare`) regenerates the corpus, checks every input hash and must reproduce every hash.",
+  "gdn[case].out / .S: bf16 outputs [T, hv, 128] and fp32 boundary states [N, hv, 128, 128] of the stateful one-call prefill. conv[case].out / .state: bf16 outputs and carried states. sweeps[fn]: SHA-256 of 4096 block sums over all 2^32 fp32 bit patterns (kernels/reference/prims.cu::sweep). mma[class].out: fp32 results of 2^17 seeded K16 chains of the tensor-core instruction alone (battery.mma_probe; class raw-any is the only one with non-finite operands)."
+ ],
+ "conv": {
+  "conv/boundary/denormal": {
+   "in": "755652b2170623c1f03bb8fb4bd3dad2589aeee42695b4e9da06c704ebbf8297",
+   "out": "9303fac2d9d6f254b2f9f8d546b350c63fa220a4cbab617dca45e26b5c4c6ae5"
+  },
+  "conv/boundary/large": {
+   "in": "c7f2d6675530feac9b8e767793fa1b5a9b055dc4719ca17f94230595d17afd3a",
+   "out": "9bd8dfadddb64fd979ea0fdd2d91e11ef64ec9d2bff6368f7bf914acd9540812"
+  },
+  "conv/boundary/mixed": {
+   "in": "037997409bb0392375d7732aad5562499901898257254f610404f13da6304aa6",
+   "out": "cb00691802157bb8139c8ee41338e53f2a1419396b2acafb311c1a8838898817"
+  },
+  "conv/boundary/normal": {
+   "in": "78d6e0412a24c7bb618961662294d41ae5848373bcc0cb30478fc0e2a28bb084",
+   "out": "9e983554017dd3c6d6eec868e232bf0baffe8ff7c3fd812757c8d1706c4c2a34"
+  },
+  "conv/boundary/zeros": {
+   "in": "1075e2ceebf6f7bf1b04dd9557ae0a0d1fbf7058efeae250624052291d1953f7",
+   "out": "1fc5565224540da8ea5e16ef27a8f39dfe302d03275914de7ab585bebf6aca4e"
+  },
+  "conv/fp32-weight": {
+   "in": "8a5d8d8eea24481a2a1ff3f8bf35eec6580f3fee8aac2013a992442d09aea4b4",
+   "out": "ad5c803784e9adaf7527572257da14fcc24478f32759f7fd80d2d2bea44021b4"
+  },
+  "conv/geometry/tp1": {
+   "in": "d924599778aa7dacb861a854b026ade6be6725784e6769f975664143fb9899bb",
+   "out": "85680bcf12c972165648d420b70758ca0c8d2863fbb6957f34b3ec73b4b3340c"
+  },
+  "conv/geometry/tp2": {
+   "in": "f1ff3b16fbbdaf7fd8c735639fc6b7a69b7174fe0df8f8098b948049474c7ede",
+   "out": "bda123a4f419312e01e7aae46b9dddf0f07b259783ddc9202f8d852bd66b3604"
+  },
+  "conv/geometry/tp4": {
+   "in": "d37fca3613ae02a79faf19b255f2a2e1715b76575972b3af2240baaaea872729",
+   "out": "d9cbdcbab1e5e1d6aae0e9ca1905b47be0de5faac625eae52b44688fa393f8fc"
+  },
+  "conv/geometry/tp8": {
+   "in": "b8192ea91b8efbb1b14c1eb9edd39e4866dad4fed76836fc0af2c2b788cf8ac9",
+   "out": "ab6ebe99821657746fe4e5a33fe1deaaac0573c880145a51098cb7a7e40fbbe4"
+  },
+  "conv/state/denormal": {
+   "in": "4fe721454f25088085b56da121595716799c3d0748de99bc5df836d4bd18f73c",
+   "out": "1479697bd9a8b317a867004d7c56132c05afa80366f45b7d414a55cb1c9e484c",
+   "state": "2dd916f845b7410aeb30a18f4c47f38bd4fc89ad0670055793950223141374be"
+  },
+  "conv/state/large": {
+   "in": "1d4994e3da9b22d444ed87889b7db0a276219560258fc2f5380abf45da810005",
+   "out": "03826a74516e041202415f54cbe1459ea5197774ba2d2443897c606c9d4101a6",
+   "state": "5905750bea857e3de2219ad8921baba07a7c099edc7a6def3b8325068f41ddcd"
+  },
+  "conv/state/mixed": {
+   "in": "7b383db864861da33a95e5eb63fb5bf35ce508dc55aea1c3aac543e55edce9d3",
+   "out": "d1adca60e2bdcc55cc8809346ffb3f1ddf10c20d0bf1b010fd842f9ded18ef6e",
+   "state": "2002168d7dfbbe34037122385ccc9bb5e0748d6a0cd1ce228754712505626438"
+  },
+  "conv/state/normal": {
+   "in": "592a45dedffed4ebf73d85b66165b5bf972931e37b25d3d6904a4b0a31c8e862",
+   "out": "b8fcc987ceec3ce224839af5b56df01b0d1cc5b4edbb83683ebb792393575356",
+   "state": "eb70ea63f8e4ff1dc46c3c78f1f38427c86fc720e7344eeb81886bf631fba3bb"
+  },
+  "conv/state/zeros": {
+   "in": "adf1cd04527c3c54b99964338de458d0e0efcfb668a999dfd4b471c85aad0677",
+   "out": "ce68559141786f0576a0433b0d564c0465f32521036e92b7b184542c99b55e6b",
+   "state": "fe3af6da95af63e93d4d305fe4a26475539ebcfccf331498e4867eef96deccb5"
+  }
+ },
+ "conv_recipe": {
+  "cuda_toolkit": "13.0.88",
+  "impl_id": "hetero_conv_v1",
+  "policy": "7.4",
+  "recipe": "hetero_conv_v1",
+  "recipe_digest": "f1cd88969042d412d3424ec1",
+  "version": 1,
+  "width": 4
+ },
+ "gdn": {
+  "boundary/denormal": {
+   "S": "6d326ac330bb4001ce71d49728028730c0393e5e6ef06236d4b000489e48f671",
+   "in": "416af11f3f413b0a141b96528f0f878a4eb75f2086717ff3f3b82f9fea97b010",
+   "out": "ded74a71b5e4343c7e7500d51d4464891e6f43dc167863a53a3326cca39de5f5"
+  },
+  "boundary/gates": {
+   "S": "ecbfe6423124205ca22c3f93b300eff93b47c6a6098cdddad4405fa76e8cea07",
+   "in": "668062bc5dc4c91936666aa58eb84e1a71ff67cb1345e2f5d5a61e1935c2c978",
+   "out": "4f1ee1a821a5a783694816d5e32b2e56c3700ee1185ae878b558ea085e309809"
+  },
+  "boundary/large": {
+   "S": "1702453bfc39ec2fc46c89c9fd688e86ac08dfe1c9aac45911b842b520ff590b",
+   "in": "f81b5b3c4422398591665a42eeda40a11d329da83aa934c0b35a27537db26c4b",
+   "out": "bbeee6e815bdfa65c2369c58fd709c3b4afa33164058e282b373aadd7c0193e7"
+  },
+  "boundary/mixed": {
+   "S": "0a0eae3605f1e326440405d93cf056460b4fd8772497baae0f69cf8f14039e45",
+   "in": "7568e609910bca7543d4523c70aceb5fb197991ffbffb6229402e80781340ec7",
+   "out": "d0087c6d4387195d6c5ac0c97ed9599ed4aa159735e70d60c4145b6949f4c9b3"
+  },
+  "boundary/normal": {
+   "S": "c086eb5d186073819c27cdce3a2ec2cd4e886e68c831b932ba29543875669f90",
+   "in": "ac5250e2ec34a8019c11dcd737b9ef14afa26b62ed4ecde6c7dc7ab1fb66919a",
+   "out": "5d0259be1632130601b899257a1c90090a081d7407c706f53368072c4c52d168"
+  },
+  "boundary/zeros": {
+   "S": "d587fc90f42821aefaf3fe3e1f1e231570099a9bcb3d7bf595af2ed86dde3e9a",
+   "in": "403702a143b7c4094c3eebbe6c8fd949909aa29f29e732b282177e1561e21933",
+   "out": "01584bb5fabef6296f3a240065ed8c4e317729bc024c60d1bdacb464ebc30214"
+  },
+  "geometry/tp1/mixed": {
+   "S": "2f81157c25ff2490b999a6ac189ab2535ef1732b126e24bf4f909a8add84a9df",
+   "in": "4dc3d82e9dd29df34326a5797a6075bdf253100189ca2313fb1fc4c9a272cdf8",
+   "out": "64cea0f97c0056227eed7d38fe1d42f5a3babc596f8137f7c677a46e42a7c999"
+  },
+  "geometry/tp1/normal": {
+   "S": "5e358ea8ff709719008773606caa3acf9e7b13181e9fbbe9f4324927160808b8",
+   "in": "396118de52a90e926f51cb3812f5b1d1e816b8ed7ff58bb21088f6e86065296f",
+   "out": "32dc1bbea71c67c63d66a58c7841a0c073490454794e164c4d1ef627c2e465ea"
+  },
+  "geometry/tp2/mixed": {
+   "S": "ae3aafd7cb81a506ef164d6aad1dcc126b40f8eb6e1cda552de787e82ece7190",
+   "in": "ee2fd103b4e3f80b66778957e30b0bd25af5545085a0374d6f10b849622d8e81",
+   "out": "ebc91b607c4a7dc2763f87c03bdfbfdced83be94323c41e1e8575439594c9bfc"
+  },
+  "geometry/tp2/normal": {
+   "S": "09d44c44e65de531ff0032e7175bc4fe539b3da3c34f17d33abc0b20cbf67d0d",
+   "in": "aef41c849a1dcacd3a17757cdbca3ede5c8493a8c5cd1205dcdca57942801d3c",
+   "out": "f448d00ae66a041385890d14c3cfd623cb6a9ac30ceb7615837d3e599b8e8a9a"
+  },
+  "geometry/tp4/mixed": {
+   "S": "fa2256e13615d000755dc8342f1371166026560dfff1e36095374bd48c141bea",
+   "in": "8ba720bc63f517841a2b99759c24972fd570f9049bb5e2325619c012ab35d51f",
+   "out": "5caabe2f359b500f66c105156f8f81d66a25db20e4dbc73ddf3588581913b993"
+  },
+  "geometry/tp4/normal": {
+   "S": "3e9cd317e5e943ee6629c01f1ef51e6b3826a276a30c0448111b6c16fb19e9a1",
+   "in": "eaf58f5282d7d64ba62dd3c5cc642d9d36649b6f5f680171f99095c24d2617e4",
+   "out": "34da189b22a6112ba83aabbb7fb1d34fe7ed393ff537ee6bff9667141387de61"
+  },
+  "geometry/tp8/mixed": {
+   "S": "57b66020da64e4e8092ee07772d0976838bc6602a802a872ab783fd7e036ef65",
+   "in": "987f85e4bc12c698908bf7ac8fbac64c21366cf44ec06f2b93b2791bbe27bfb6",
+   "out": "0d13a046fcf12616b85da12002ded383631fe522b63a0be523d269b5999216bc"
+  },
+  "geometry/tp8/normal": {
+   "S": "c574736c1daa9c18f3b902cdd8c9e256a914ff500f041f3f95e1def176c009f7",
+   "in": "6c2eaf4fdeadcc6df8c3a0ceafd80b77840cd2f48d3f3143771f9ee06efd6e94",
+   "out": "30da3c4d9445df48bd119005d6bf4a22e68f4da0f24b9cec477f87e666a89bcc"
+  },
+  "long/gates/1301": {
+   "S": "3a5e954092f28619b4417f48df73eb5a8775127bd0198326f1c64de055d75752",
+   "in": "0b4017ffd1515d04797498908ef6aa962f6b0ad84fdfe91c9902b0525fc95dcb",
+   "out": "fd508815ee63916c724f9a37bbbf8c958facfd81acb86fda1165835acfad0431"
+  },
+  "long/mixed/1153": {
+   "S": "69b3640d0dac2e0c7fe32031fcd26f1519307e7ea3173c3c678dfd04aa8a22b4",
+   "in": "bb741eeeb7c3a7242c15d06f8b9a942a7ec30ceb63b79112c8d9e4cbc26f2534",
+   "out": "cf875d08dc7fd91597ce7a98ebdde3907da431369db9a34fa0f3b693b011e7f0"
+  },
+  "long/normal/2085": {
+   "S": "55a4fc2169f275e5c68335cce07bcef0134834faa45ef7eb954ba510b3fdcb39",
+   "in": "072c0151457e0ac68930acc4da109eb152df78831a2797eb54e25efb38d97d1c",
+   "out": "29c8cd19ce02255b4e14e58a4618539c108d852038785f0460cc15d8e6f264ff"
+  },
+  "long/normal/4133": {
+   "S": "b037d11eb9e1158b7c479416aee97b5cdb645df1f4e856f564be2a4c7d847d38",
+   "in": "3b42a92f5f8b700da52a975b9d480fdc37376c276cc84b9e6cfd7d8dbf66c22f",
+   "out": "1eb14d56d1c6831624f3d5d20508f213a10828b89cd936d280267290692d147b"
+  },
+  "params/bf16": {
+   "S": "fec0a1f48bd33e9833166eb2e77319eafb319356c8a4f4952ec96809c905717d",
+   "in": "4453f16e85403e79916cf806563311aafb309f006aa6fe7f84bbb27db6465c8f",
+   "out": "dca66142c6924d9dc051aafc302430b079683bc80fe5842cd98ca516009004fc"
+  },
+  "ragged/denormal": {
+   "S": "02dd3c2ecb88438ee4230d2c612da27f613517bd713db290dad71e531c51be53",
+   "in": "fe80a1fd4dc399540e454babfad1ca9e8acf02477fbac773fb84ac1a583ca3ea",
+   "out": "c206b11c2c8bef84fcf13e3ccdffa8f4db19156b557b208f14e34975f30d9d98"
+  },
+  "ragged/gates": {
+   "S": "5ffe5a9ba77446d7c428e3d8be9409a0a7253b1015d7ff440368e0780d96aef3",
+   "in": "5400ebf39a1ee94c13e5bba4e489bfeb8892876a0de80fe5cb9314c6ae20bb5a",
+   "out": "1623b17b168395c40a3e6577b8c137e126d43f871a6d48d4befdd97281e62111"
+  },
+  "ragged/large": {
+   "S": "a687d34fb323c85e32464cae340f02e1361eea0bf338e40472210cad2d5561f3",
+   "in": "8e5067cf26a6d683fe334377d1e5f50d9dd3a5c7c1c91818b76a59413f0cced7",
+   "out": "56acedada55783c99b1522152e779ae7fc6abfe0fe04e98cc52d2dd783a78153"
+  },
+  "ragged/mixed": {
+   "S": "0364542f1f49b482987b8d8c440ddeff7abd8f0e19e31372e2eaaa4ceb47ed98",
+   "in": "8ef0d3c001e94371a15aba58c0078145605cc3738b58d63ab3fb1db45b09e057",
+   "out": "66b9aca2ad5b7112d849a88779203fbe57379674c2d8a534c40f839cb6c3ce5c"
+  },
+  "ragged/normal": {
+   "S": "9362f8db5a7f7326f76e9efed6f067fe3d6ea54248f4de567ea3463392d4008a",
+   "in": "4679fd4f5af714ed342a2d01982905cfca63e813b981fe060f56a1d6e880ab0f",
+   "out": "29a13c5d16e6b4007cd7c724de33333f83fbdd40a8e3588f3a57033aea9e2468"
+  },
+  "ragged/zeros": {
+   "S": "b008fd1c5a920841686212b4bf9152a7b4227d22d73ef35269cf3f3ca5dd5d53",
+   "in": "11226afb1423f17d63d2471cc08ee8c07306db7eca38f945c07c8f2ba44e897f",
+   "out": "aa0db864b4841ec40fa08f4831c2c02268bd49254a45ddf31bb120ceb59cfa6f"
+  },
+  "single/1": {
+   "S": "a6619f482fee91a315f76cdcd8705d39b6ce11077c435ccc696142e130c27762",
+   "in": "e981f43f4cd4c45cc3215d71a4c304526b1851821e93f9d78091979cd4e3b4d8",
+   "out": "085e677f5a2fd7dc58fb9666aa297d1ddaa7144ebbe805a981824efdf819c83e"
+  },
+  "single/zeros": {
+   "S": "16142e5c9c655ada37de81d754b37e2d63afadca45389385b0056d4e169057d7",
+   "in": "c0ba6d067a5f54c6935d693a1a0c339dd3501cfe051a78c51241b2f02b7fb3b5",
+   "out": "6fb23f86e7d0652693a8f6ba93fc25f6afe03df3089bf0cac0e695fdaaaa9a7a"
+  }
+ },
+ "mma": {
+  "cancelling": {
+   "chains": 131072,
+   "in": "a5890bd3ceafd999bd8e4d5a76ea92a61f23d52b615d1a51f586d07d32650cdc",
+   "nonfinite_results": 0,
+   "out": "ce64f2eccd8608f5cd702339161e51dffe39c8d3c669c4653487f42c40430614"
+  },
+  "huge": {
+   "chains": 131072,
+   "in": "3faae624fdbfda22e1cdfea52264b2ad8f8c6676e47b1a9ac63ef0a89a9dd7a8",
+   "nonfinite_results": 54394,
+   "out": "38647948022e09da6ca586f5c7712fd465df252e9a72cd79b45da141b9ddd21c"
+  },
+  "normal": {
+   "chains": 131072,
+   "in": "e689c4f1cb0e6407dbbedf823d2e755820645ced9189ffe8589801a077e26126",
+   "nonfinite_results": 0,
+   "out": "9c78f1321645707f681d26318f0707b8cd0d35762634a8826dbb01e5013b79d7"
+  },
+  "raw-any": {
+   "chains": 131072,
+   "in": "93491193a18ed5121d268e290260b85621d1e3f23ed221e1f14e20b4d0d5195f",
+   "nonfinite_results": 127639,
+   "out": "eff27004d190579fc0715a88b130fc4d3a546e5d30413cf1c27f6bec21dac703"
+  },
+  "raw-finite": {
+   "chains": 131072,
+   "in": "6641c9ddf68dc1bdeb7c45b15e0bc73baf2d95772e1e6261de553bee86379814",
+   "nonfinite_results": 127542,
+   "out": "de126f0e0b6be33fc4cb2ea2baa7e9e34f90b6b39798da4d23d11a5775e1b791"
+  },
+  "raw-mantissa": {
+   "chains": 131072,
+   "in": "45230d3e326456640e1ae9c1d3c2f878277769f5758cf31763d20fe5e74c6099",
+   "nonfinite_results": 0,
+   "out": "1f7325ce49960f6c8c5f67c04b27305e4d3780934ff20d4655daf0ecb53d2aca"
+  },
+  "seeded-finite": {
+   "chains": 131072,
+   "in": "85368c8c2318003d1613332b4c86b1996f47b0e501c2547279f2e79286bdd414",
+   "nonfinite_results": 0,
+   "out": "ef303fded274826beadc428ef212f698098126615141e32833b1c1eca5d21586"
+  },
+  "subnormal-operands": {
+   "chains": 131072,
+   "in": "ec9864a242722fe1614f7893269733745b228e1b7f14262a797f75efc4b78c0d",
+   "nonfinite_results": 0,
+   "out": "ce564b723d1b41267db570695d9354a6c5b36caa86b8006df6047be7e8457e69"
+  },
+  "wide-exponents": {
+   "chains": 131072,
+   "in": "f561cf4836e4e862e81028f90533e34a3ded9f239a54cfd272f1e163bbe8dca7",
+   "nonfinite_results": 0,
+   "out": "989c85c2da2a331138c8e9c3e5cc154caa06f29c899b79e6bb31dfed21c936f6"
+  },
+  "zeros": {
+   "chains": 131072,
+   "in": "03f51cc09f81065941bf0ef71b338d37966a69e7162b3872b7d96f250f5db767",
+   "nonfinite_results": 0,
+   "out": "c039f3713b43f75662c810c47e5c6ed5697d1ef0829fd57d2bbefc6ae9091d4c"
+  }
+ },
+ "recipe": {
+  "block": 64,
+  "cuda_toolkit": "13.0.88",
+  "head_dim": 128,
+  "impl_id": "hetero_gdn_cpr_v1",
+  "policy": "7.4",
+  "recipe": "hetero_gdn_cpr_v1",
+  "recipe_digest": "9f4e506e12a4f98caf3df0e7",
+  "version": 1
+ },
+ "sweeps": {
+  "exp": "dc3c01dede97541e80ffe038edae0760669e8872d9dfcbe19476646756d676bf",
+  "fdividef_pair": "1c77056f7d42766d4f5320f996be9f91866e644b6fa7ef86a3c1da0b263eb019",
+  "log1p": "355be432c43c190275e94709cd197ef9521ce70566fd0c2c0457ad186a22ce49",
+  "rcp": "b1629dbd6ae25891d5c18f2ef0ff1371a3cc8c206c660c8f9f00caea82fabb6b",
+  "rsqrt": "890a875c2f696a04ed56cf3a0b5039922a54604eb38dbc32828d195b4844d764",
+  "sigmoid": "411a7ee93a98d5b48be954c7ecea083ad08a5fcf3eb7329f156cb782727cd285",
+  "silu": "0dcb9d6ed054a9c699b5900e3e028213a40f0c6dabf89f656510209e423becf0",
+  "softplus": "14135d2f19d73075e605b48c88ef36d3fd9ba90cf7a939b70626a0941f4170c2"
+ },
+ "written_by": {
+  "arch": "sm90",
+  "capability": [
+   9,
+   0
+  ],
+  "conv_recipe_digest": "f1cd88969042d412d3424ec1",
+  "core_built_from": "/mnt/local_storage/work/hetero-gdn-run/build/torch_ext/isoexec/hetero/gdn_core-sm90-torch-2.14.0+cu130-py312-1bbf0730b329b1ce/isoexec_hetero_gdn_core_sm90.so",
+  "device": "NVIDIA H100 80GB HBM3",
+  "executions": [
+   "hopper",
+   "portable"
+  ],
+  "recipe_digest": "9f4e506e12a4f98caf3df0e7",
+  "toolkit": "13.0.88",
+  "torch": "2.14.0+cu130"
+ }
+}

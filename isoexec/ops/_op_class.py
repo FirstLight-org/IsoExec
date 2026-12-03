@@ -31,6 +31,10 @@ from isoexec.core import op_class_env as env
 RECIPES: dict[str, str] = {
     "mm": "isoexec.ops.mm.hetero_recipe",
     "attention.core.gqa": "isoexec.ops.attention.hetero_recipe",
+    # The GatedDeltaNet layer: the gated delta rule with its input l2 norm and gates (gdn.core, gdn.l2norm,
+    # gdn.gating), and the short causal convolution in front of it.
+    "gdn": "isoexec.ops.gdn.hetero_recipe",
+    "conv.short": "isoexec.ops.gdn.hetero_recipe_conv",
     # Portable single-source operators (ops/_hetero_source.py): one csrc compiled for both device arches.
     "norms.rms": "isoexec.ops.norms.hetero_recipe",
     "norms.gated_out": "isoexec.ops.norms.hetero_recipe",
@@ -47,6 +51,8 @@ RECIPES: dict[str, str] = {
 #: ``ops/_dispatch`` seam -> {class: kernel package under ``isoexec.ops``}.
 SEAM_PACKAGES: dict[str, dict[str, str]] = {
     "gqa": {env.HOPPER_SIDE: "attention.gqa_sm90_100", env.BLACKWELL_SIDE: "attention.gqa_sm100_90"},
+    "gdn": {env.HOPPER_SIDE: "gdn.gdn_sm90_100", env.BLACKWELL_SIDE: "gdn.gdn_sm100_90"},
+    "conv": {env.HOPPER_SIDE: "gdn.conv_sm90_100", env.BLACKWELL_SIDE: "gdn.conv_sm100_90"},
     "norms": {env.HOPPER_SIDE: "norms.norms_sm90_100", env.BLACKWELL_SIDE: "norms.norms_sm100_90"},
     "logprobs": {env.HOPPER_SIDE: "logprobs.logprobs_sm90_100", env.BLACKWELL_SIDE: "logprobs.logprobs_sm100_90"},
     "rope": {env.HOPPER_SIDE: "attention.rope_sm90_100", env.BLACKWELL_SIDE: "attention.rope_sm100_90"},

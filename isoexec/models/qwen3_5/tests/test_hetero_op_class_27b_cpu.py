@@ -16,9 +16,9 @@ from isoexec.ops import _dispatch, _op_class, _resolve
 
 SIDE = {"sm90": "sm90_100", "sm100": "sm100_90"}
 
-#: What the class does not implement for this model yet (the GDN core and its short convolution: another
-#: change). The test fails when this list is wrong in either direction for the ops this change covers.
-STILL_REFUSED = {"gdn.core", "conv.short", "seam:gdn", "seam:conv"}
+#: What the class does not implement for this model: nothing since the GDN core and its short convolution joined
+#: it. The test fails when this list is wrong in either direction.
+STILL_REFUSED = set()
 
 #: op id -> (impl, provider suffix) the class binds; ``{side}`` is the device's side.
 CLASS_BOUND = {
@@ -36,6 +36,9 @@ CLASS_BOUND = {
     "logprobs.head": ("eager", "ops.logprobs"),
     "logprobs.lm_head_slice": ("identity", "ops.logprobs"),
     "embed.lookup": ("eager", "ops.embed"),
+    # the GatedDeltaNet layer: one recipe id for both sides (ops/gdn/hetero_recipe.py, hetero_recipe_conv.py)
+    "gdn.core": ("hetero_gdn_cpr_v1", "ops.gdn.gdn_{side}"),
+    "conv.short": ("hetero_conv_v1", "ops.gdn.conv_{side}"),
 }
 
 
@@ -97,8 +100,7 @@ def test_the_trainer_op_set_of_the_27b_model_under_the_class(place_27b, arch, ca
     # what fell back to the arch family is exactly what the class still refuses for this model
     assert set(_op_class.fell_back()) == STILL_REFUSED
     uncovered = {op for op in bound if not op.startswith("collectives.") and op not in CLASS_BOUND}
-    assert uncovered == {"gdn.core", "conv.short"}
-    assert all(provider.endswith(arch) for op in uncovered for _, provider in bound[op])
+    assert uncovered == set()
 
 
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])
@@ -114,11 +116,16 @@ def test_the_engine_op_set_of_the_27b_model_under_the_class(place_27b, arch):
 
 
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])
-def test_without_the_development_switch_the_model_refuses_at_the_gdn_layer(place_27b, arch):
-    with pytest.raises(_op_class.OpClassRefusal) as err:
-        place_27b(arch, "trainer", incomplete=False)
-    assert any(f"'{what}'" in str(err.value) for what in STILL_REFUSED)
+def test_without_the_development_switch_the_27b_op_set_resolves_completely(place_27b, arch):
+    """No op of the 27B trainer walk is refused by the class and none falls back to an arch family: every bound
+    op (collectives aside) is the class's, with the impl id both devices bind."""
+    bound = place_27b(arch, "trainer", incomplete=False)
     assert _op_class.fell_back() == {}
+    ops = {op for op in bound if not op.startswith("collectives.")}
+    assert ops == set(CLASS_BOUND)
+    for op in ops:
+        impl, provider = CLASS_BOUND[op]
+        assert bound[op] == {(impl, provider.format(side=SIDE[arch]))}, op
 
 
 def test_both_sides_bind_the_same_impls_and_report_the_same_record(place_27b):
@@ -129,6 +136,8 @@ def test_both_sides_bind_the_same_impls_and_report_the_same_record(place_27b):
     covered = set(CLASS_BOUND)
     assert {op: {i for i, _ in hopper[op]} for op in covered} == {op: {i for i, _ in blackwell[op]} for op in covered}
     assert rec_h["recipes"] == rec_b["recipes"]
+    for key in ("gdn", "conv.short"):
+        assert len(rec_h["recipes"][key]["digest"]) == 24, key
     for key in ("norms.rms", "norms.gated_out", "norms.qk", "rope.apply", "mlp.act", "attention.gate", "logprobs",
                 "residual.add", "embed.lookup", "mm", "attention.core.gqa"):
         assert len(rec_h["recipes"][key]["digest"]) == 24, key

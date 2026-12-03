@@ -124,14 +124,18 @@ def test_the_incomplete_switch_is_zero_or_one(live):
 def test_covered_ops_have_one_recipe_for_both_sides():
     assert _op_class.covers("mm") and _op_class.covers("attention.core.gqa")
     assert _op_class.recipe("mm") is mm_recipe and _op_class.recipe("attention.core.gqa") is attn_recipe
-    for op in ("attention.core.mla", "norms.mla", "gdn.core", "conv.causal", "moe.route", "embedding.lookup", "mmx"):
+    for op in ("attention.core.mla", "norms.mla", "conv.causal", "moe.route", "embedding.lookup", "mmx"):
         assert not _op_class.covers(op), op
+    # the GatedDeltaNet layer joined the class (ops/gdn/hetero_recipe*.py; ops/tests/test_op_class_gdn_cpu.py holds
+    # that both sides bind one recipe id and digest for each)
+    for op in ("gdn.core", "gdn.l2norm", "gdn.gating", "conv.short"):
+        assert _op_class.covers(op), op
     # the sequence operators of the 27B model (ops/*/hetero_recipe*.py; each has its own recipe test)
     for op in ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final", "norms.gated_out", "norms.qk", "rope.apply",
                "mlp.act", "attention.gate", "logprobs.head", "logprobs.lm_head_slice", "logprobs.log_softmax",
                "residual.add.attn", "residual.add.mlp", "embed.lookup"):
         assert _op_class.covers(op), op
-    assert set(_op_class.SEAM_PACKAGES) == {"gqa", "norms", "logprobs", "rope"}
+    assert set(_op_class.SEAM_PACKAGES) == {"gqa", "norms", "logprobs", "rope", "gdn", "conv"}
     for seam in _op_class.SEAM_PACKAGES:
         assert set(_op_class.SEAM_PACKAGES[seam]) == set(env.CLASSES)
         assert seam in _dispatch.FAMILIES
@@ -171,7 +175,7 @@ def test_the_registry_declares_the_class_impls(live, arch):
 
 # ----------------------------------------------------------------------------- refusal, no silent fallback
 
-UNCOVERED_OPS = ("norms.mla", "gdn.core", "attention.core.mla", "moe.route")
+UNCOVERED_OPS = ("norms.mla", "attention.core.mla", "moe.route")
 
 
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])
@@ -200,10 +204,19 @@ def test_an_uncovered_seam_refuses_where_it_is_used(live, arch):
 def test_process_wide_installs_of_uncovered_seams_are_not_applied(live, monkeypatch):
     live("sm90", op_class="sm90_100")
     called = []
-    monkeypatch.setattr(_dispatch, "_integration", lambda pkg: called.append(pkg) or pytest.fail(f"installed {pkg}"))
+    covered = {"gdn.conv_sm90_100"}     # the class's own install seam: applied (test_op_class_gdn_cpu.py)
+
+    def integration(pkg):
+        called.append(pkg)
+        if pkg not in covered:
+            pytest.fail(f"installed {pkg}")
+        return type("_Integration", (), {"install": staticmethod(lambda: True)})
+
+    monkeypatch.setattr(_dispatch, "_integration", integration)
     out = _dispatch.install_arch_impls()
-    assert called == [] and out and not any(out.values())
-    assert all("90_100" not in pkg for pkg in out)
+    assert set(called) == covered and out
+    assert {pkg for pkg, active in out.items() if active} == covered      # no arch family's install is applied
+    assert {pkg for pkg in out if "90_100" in pkg} == covered
 
 
 def test_the_incomplete_switch_falls_back_loudly_and_is_recorded(live, capsys):
