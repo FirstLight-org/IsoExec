@@ -54,7 +54,7 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/logprobs/logprobs_sm90_100/tests/test_battery_gpu.py",
         "isoexec/ops/logprobs/logprobs_sm100_90/tests/test_h100_twin_gpu.py",
     ),
-    "logprobs.hetero_gumbel_lowcol_v1": (
+    "logprobs.hetero_gumbel_lowcol_v2": (
         "isoexec/ops/logprobs/logprobs_sm90_100/tests/test_draw_gpu.py",
         "isoexec/ops/logprobs/logprobs_sm100_90/tests/test_draw_gpu.py",
     ),

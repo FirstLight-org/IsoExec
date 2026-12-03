@@ -77,6 +77,21 @@ def test_a_check_is_selected_by_index_and_format_1_reads_the_same(tmp_path):
     assert compare.main([d, old]) == 0
 
 
+def test_a_top_k_top_p_draw_is_part_of_the_contract(tmp_path):
+    """A check without top-k / top-p fields (written before they existed) drew with both off; a draw with other
+    top-k / top-p values is another draw."""
+    reqs = [_req(0, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s0")]
+    base = {"label": "t07:rows", "temperature": 0.7, "seed_base": 5, "logprobs": -1, "max_tokens": 3,
+            "concurrency": 128, "run_sha256": "r"}
+    a = _side(tmp_path, "a", reqs, checks=[base])
+    b = _side(tmp_path, "b", reqs, checks=[dict(base, top_k=0, top_p=1.0)])
+    assert compare.main([a, b]) == 0
+    c = _side(tmp_path, "c", reqs, checks=[dict(base, label="t07k50p09:rows", top_k=50, top_p=0.9)])
+    out = tmp_path / "r.json"
+    assert compare.main([a, c, "--json", str(out)]) == 2
+    assert "top_k, top_p" in json.loads(out.read_text())["refused"]
+
+
 def test_every_kind_of_difference_is_counted(tmp_path):
     a = [_req(0, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s0"), _req(1, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s1"),
          _req(2, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s2")]

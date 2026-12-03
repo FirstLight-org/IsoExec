@@ -240,8 +240,8 @@ def test_the_incomplete_switch_falls_back_loudly_and_is_recorded(live, capsys):
 
 
 def test_the_token_draw_is_its_own_recipe_in_the_record(live):
-    """The engine's token draw (argmax / Gumbel-max, lowest column) is a recipe of the class with its own digest,
-    next to the log-softmax's, which it leaves unchanged; both sides record it."""
+    """The engine's token draw (temperature, top-k, top-p, Gumbel-max, lowest column) is a recipe of the class with its
+    own digest, next to the log-softmax's, which it leaves unchanged; both sides record it."""
     from isoexec.core.registry import TWIN_PROOFS
     from isoexec.ops.logprobs import hetero_recipe as lp_recipe
     from isoexec.ops.logprobs import hetero_recipe_draw as draw_recipe
@@ -251,7 +251,9 @@ def test_the_token_draw_is_its_own_recipe_in_the_record(live):
     batteries = TWIN_PROOFS[draw_recipe.TWIN_CLASS]
     assert any("sm90_100" in b for b in batteries) and any("sm100_90" in b for b in batteries)
     assert draw_recipe.constants()["head"] == lp_recipe.SHARD_SAMPLE_IMPL
-    assert draw_recipe.constants()["temperatures"] == [0.0, 1.0]
+    assert draw_recipe.VERSION == 2 and draw_recipe.constants()["draw_kernel"] == draw_recipe.DRAW_KERNEL
+    # the draw kernel's sources are its own: the log-softmax recipe's files (and digest) do not include them
+    assert not set(draw_recipe.draw_source_files()) & set(lp_recipe.source_files())
     for arch, cls in (("sm90", "sm90_100"), ("sm100", "sm100_90")):
         live(arch, op_class=cls)
         assert _op_class.record()["recipes"]["logprobs.draw"] == {

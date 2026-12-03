@@ -5,7 +5,7 @@
 1. The contract, refused on any difference: the op-class record of every worker of both sides
    (``ops/_op_class.require_same_record``; all workers of one side must agree first), the determinism switches
    (``core/flags.NUMERICS_SWITCHES``) of every worker, the checkpoint (shard SHA-256s and config files), the prompt
-   manifest SHA-256, the draw (temperature, seed base, max_tokens), and the arm. Everything else (commit, TP, graph
+   manifest SHA-256, the draw (temperature, top-k, top-p, seed base, max_tokens), and the arm. Everything else (commit, TP, graph
    mode, GPUs, concurrency, logprobs=-1 vs 0, versions) is listed as a difference, not refused: a gate varies exactly
    those.
 2. The bits, per request in manifest order: token divergence (the first differing position), and on the common
@@ -25,7 +25,7 @@ from pathlib import Path
 
 def load(spec: str) -> tuple[dict, list[dict]]:
     """``DIR`` (check 0) or ``DIR:K`` (check K of ``--checks``, in the same engine). ``meta["check"]`` is that check:
-    label, temperature, seed_base, logprobs, max_tokens, concurrency, run_sha256 (format 1, a greedy-only run with
+    label, temperature, top_k, top_p, seed_base, logprobs, max_tokens, concurrency, run_sha256 (format 1, a greedy-only run with
     ``--check-repeats``, reads the same way)."""
     d, _, k = spec.rpartition(":") if not Path(spec).exists() and ":" in spec else (spec, "", "0")
     k = int(k or 0)
@@ -39,6 +39,9 @@ def load(spec: str) -> tuple[dict, list[dict]]:
         check = {"label": "greedy:rows" if s["logprobs"] == -1 else "greedy:ids", "temperature": s["temperature"],
                  "seed_base": None, "logprobs": s["logprobs"], "max_tokens": s["max_tokens"],
                  "concurrency": c["concurrency"], **(c.get("repeats") or [c])[k]}
+    if check:  # manifests before top-k / top-p checks drew with both off
+        check.setdefault("top_k", 0)
+        check.setdefault("top_p", 1.0)
     return dict(meta, check=check), reqs
 
 
@@ -75,9 +78,9 @@ def contract(a: dict, b: dict) -> list[str]:
             raise ContractRefusal(f"checkpoint {key} differ: {diff}")
     if a["prompts"]["sha256"] != b["prompts"]["sha256"]:
         raise ContractRefusal(f"prompt manifests differ: {a['prompts']} vs {b['prompts']}")
-    draw = ("temperature", "seed_base", "max_tokens")
+    draw = ("temperature", "top_k", "top_p", "seed_base", "max_tokens")
     if [a["check"].get(x) for x in draw] != [b["check"].get(x) for x in draw]:
-        raise ContractRefusal(f"the draw differs (temperature, seed_base, max_tokens): "
+        raise ContractRefusal(f"the draw differs (temperature, top_k, top_p, seed_base, max_tokens): "
                               f"{[a['check'].get(x) for x in draw]} vs {[b['check'].get(x) for x in draw]}")
     notes = []
     ea, eb = a.get("engine", {}), b.get("engine", {})

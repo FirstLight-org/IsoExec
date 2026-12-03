@@ -13,8 +13,9 @@ pinned engine settings (``ENGINE``) and the same requests.
 
 A check: the whole manifest, ``--concurrency`` requests in flight (closed loop: a finished request admits the next),
 ``MAX_TOKENS`` tokens each (EOS ignored). ``--checks`` lists the checks one engine runs in turn, each
-``<draw>:<logprobs>``: ``greedy`` (temperature 0) or ``t1`` (temperature 1, request i seeded ``SEED_BASE + i``, i its
-manifest position), and ``rows`` (``logprobs=-1``: every full row, which vLLM's gathered path scores) or ``ids``
+``<draw>:<logprobs>``: ``greedy`` (temperature 0), ``t1`` (temperature 1) or a draw with temperature / top-k / top-p
+(``t07``, ``t07k50``, ``t1p095``, ``t07k50p09``: ``DRAWS``), every sampled request i seeded ``SEED_BASE + i``, i its
+manifest position; and ``rows`` (``logprobs=-1``: every full row, which vLLM's gathered path scores) or ``ids``
 (``logprobs=0``: the chosen token's logprob, the step an engine's vocab-parallel head serves). Per request it keeps
 the token ids, the float32 bits of each chosen token's logprob, the SHA-256 of each full float32 logprob row (rows)
 and a SHA-256 over those; a run SHA-256 over the requests in manifest order. ``--bench`` then times closed-loop runs
@@ -52,7 +53,10 @@ KV_GIB = 24
 MAX_TOKENS = 256
 #: Request i of a ``t1`` check draws with seed ``SEED_BASE + i`` (i: manifest position, so a subset keeps its seeds).
 SEED_BASE = 20261203
-DRAWS = {"greedy": 0.0, "t1": 1.0}
+#: Each draw: (temperature, top_k, top_p); top_k 0 and top_p 1.0 are vLLM's "off". The last four are the class's draw
+#: kernel (temperature other than 1, top-k, top-p, and the three together); greedy and t1 are version 1 of the recipe.
+DRAWS = {"greedy": (0.0, 0, 1.0), "t1": (1.0, 0, 1.0), "t07": (0.7, 0, 1.0), "t07k50": (0.7, 50, 1.0),
+         "t1p095": (1.0, 0, 0.95), "t07k50p09": (0.7, 50, 0.9)}
 LOGPROBS = {"rows": -1, "ids": 0}
 #: Requests per closed-loop bench run at concurrency c (each prompt of the manifest in turn).
 BENCH_REQUESTS = {1: 16, 16: 64, 64: 128, 128: 256}
@@ -258,15 +262,16 @@ def engine_view(llm) -> dict:
     return view
 
 
-def sampling(logprobs: int, max_tokens: int = MAX_TOKENS, temperature: float = 0.0):
-    """The request parameters; ``params(i)`` for request i (a seeded draw at temperature 1, none when greedy)."""
+def sampling(logprobs: int, max_tokens: int = MAX_TOKENS, temperature: float = 0.0, top_k: int = 0,
+             top_p: float = 1.0):
+    """The request parameters; ``params(i)`` for request i (seeded ``SEED_BASE + i`` when sampled, none when greedy)."""
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
     def params(i: int):
-        return SamplingParams(temperature=temperature, seed=SEED_BASE + i if temperature else None,
-                              max_tokens=max_tokens, ignore_eos=True, logprobs=logprobs, detokenize=False,
-                              output_kind=RequestOutputKind.DELTA)
+        return SamplingParams(temperature=temperature, top_k=top_k, top_p=top_p,
+                              seed=SEED_BASE + i if temperature else None, max_tokens=max_tokens, ignore_eos=True,
+                              logprobs=logprobs, detokenize=False, output_kind=RequestOutputKind.DELTA)
 
     return params
 
@@ -397,12 +402,14 @@ def main(argv=None) -> int:
 
     for k, (draw, lp) in enumerate(checks):
         col = Collector(len(check), vocab, lp == "rows")
-        wall = drive(llm, [r["ids"] for r in check], sampling(LOGPROBS[lp], args.max_tokens, DRAWS[draw]),
+        temperature, top_k, top_p = DRAWS[draw]
+        wall = drive(llm, [r["ids"] for r in check],
+                     sampling(LOGPROBS[lp], args.max_tokens, temperature, top_k, top_p),
                      args.concurrency, f"check{k}", col)
         recs, run_sha = request_records(check, col)
         ntok = sum(len(r["ids"]) for r in recs)
-        meta["checks"].append({"label": f"{draw}:{lp}", "temperature": DRAWS[draw],
-                               "seed_base": SEED_BASE if DRAWS[draw] else None, "logprobs": LOGPROBS[lp],
+        meta["checks"].append({"label": f"{draw}:{lp}", "temperature": temperature, "top_k": top_k, "top_p": top_p,
+                               "seed_base": SEED_BASE if temperature else None, "logprobs": LOGPROBS[lp],
                                "max_tokens": args.max_tokens, "ignore_eos": True, "concurrency": args.concurrency,
                                "requests": len(recs), "tokens": ntok, "wall_s": wall, "run_sha256": run_sha})
         with open(out / ("requests.jsonl" if k == 0 else f"requests.r{k}.jsonl"), "w") as f:

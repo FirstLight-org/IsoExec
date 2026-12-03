@@ -3,8 +3,10 @@ sm100 device; needs vLLM and Triton at the recipe's pins.
 
 On this device the vocabulary-parallel head equals vLLM's gathered draw (every 2^32 noise value, block winners, token /
 logprob / rank at TP 1, 2, 4, 8, ties, all-NaN rows, graph capture); the class's head GEMM on the 27B vocabulary shards
-feeds it the TP1 logits; the 27B scenarios reproduce this device's committed bundle (``oracle/b200_draw_bitwise.json``)
-and equal the Hopper-written one (``oracle/h100_draw_isoexec.json``) once the H100 run has written it.
+feeds it the TP1 logits; the draw kernel (temperature, top-k, top-p) equals the CPU reference (its integer mass and P
+too) and the head on temperature 0 / 1 rows; the 27B scenarios reproduce this device's committed bundle
+(``oracle/b200_draw_bitwise.json``) and equal the Hopper-written one (``oracle/h100_draw_isoexec.json``) once the H100
+run has written it.
 
 Write the B200 bundle (after a deliberate recipe change only):
 ``CUDA_VISIBLE_DEVICES=<gpu> PYTHONPATH=. $PY -c "from isoexec.ops.logprobs.hetero_logprobs import DRAW_ORACLE_B200 as P, draw_battery as D, binding as B; print(D.write_bundle(B.side('sm100'), P))"``
@@ -65,7 +67,7 @@ def test_27b_draw_scenarios_reproduce_the_b200_bundle():
     assert C.read_bundle(DRAW_ORACLE_B200) is not None, f"{DRAW_ORACLE_B200} is missing"
     out = draw_battery.scenarios(_side(), DRAW_ORACLE_B200)
     print(f"\n[logprobs_sm100_90] DRAW SCENARIOS vs B200 bundle: {out}")
-    assert out["twin_bundle_hashes_compared"] == out["records"] >= 11
+    assert out["twin_bundle_hashes_compared"] == out["records"] >= 17
 
 
 def test_27b_draw_scenarios_equal_the_hopper_written_bundle():
@@ -77,4 +79,29 @@ def test_27b_draw_scenarios_equal_the_hopper_written_bundle():
                     f"logprobs_sm90_100/tests/test_draw_gpu.py, then draw_battery.write_bundle)")
     out = draw_battery.scenarios(_side(), DRAW_ORACLE_H100)
     print(f"\n[logprobs_sm100_90] DRAW SCENARIOS vs H100: {out}")
-    assert out["twin_bundle_hashes_compared"] == out["records"] >= 11
+    assert out["twin_bundle_hashes_compared"] == out["records"] >= 17
+
+def test_draw_kernel_mass_and_target_equal_the_cpu_reference():
+    from isoexec.ops.logprobs.hetero_logprobs import draw_battery
+
+    out = draw_battery.conformance(_side())
+    print(f"\n[logprobs_sm100_90] DRAW KERNEL CONFORMANCE: {out}")
+    assert out["checks"] >= 45
+
+
+def test_draw_kernel_equals_the_cpu_reference_and_the_head():
+    from isoexec.ops.logprobs.hetero_logprobs import draw_battery
+
+    out = draw_battery.topkp_vs_reference(_side())
+    print(f"\n[logprobs_sm100_90] DRAW KERNEL vs REFERENCE: {out}")
+    assert out["checks"] >= 50
+
+
+def test_draw_kernel_against_vllms_seeded_path_is_measured():
+    from isoexec.ops.logprobs.hetero_logprobs import draw_battery
+
+    out = draw_battery.topkp_vs_vllm(_side())
+    print(f"\n[logprobs_sm100_90] DRAW KERNEL vs vLLM seeded path (measured): {out}")
+    # top-k alone at t = 1: vLLM's Qrita keeps exactly k, boundary ties lowest column first, as the recipe
+    for name in ("peaked", "flat"):
+        assert out[f"{name}|t=1|kept_sets_equal"].split("/")[0] != "0"

@@ -1,5 +1,6 @@
 """The token draw's battery both sides run (recipe ``ops/logprobs/hetero_recipe_draw.py``; kernels: the log-softmax
-recipe's vocab-parallel head, ``logprobs_sm90/csrc/shard_sample.cu``, built per side by ``binding.Side``).
+recipe's vocab-parallel head, ``logprobs_sm90/csrc/shard_sample.cu``, and the draw kernel, ``csrc/draw.cu``, built per
+side by ``binding.Side``).
 
 ``vs_vllm``    on THIS device, the head equals vLLM's gathered implementation at the recipe's pins: the Gumbel value of
                all 2^32 hash outputs against Triton's compile of vLLM's expression, vLLM's per-block winners, the
@@ -9,11 +10,18 @@ recipe's vocab-parallel head, ``logprobs_sm90/csrc/shard_sample.cu``, built per 
 ``head_chain`` hidden states -> the class's head GEMM (``logprobs.head``) on the vocabulary shards of TP 1, 2, 4 ->
                the head == the TP1 logits -> vLLM's gathered draw, at the 27B head (hidden 5120, vocabulary 248320),
                across batch sizes (needs ``ISOEXEC_OP_CLASS`` set: the GEMM is the class's ``mm``)
+``conformance`` the draw kernel's integer mass (every bf16 value at six temperatures and six maxima, a sweep of d over
+               [-80, 0]) and its P = ceil(p * Z) (random and edge (p, Z)) == ``draw_reference`` (numpy, Python integers)
+``topkp_vs_reference`` the draw kernel's token == the CPU reference on a corpus of peaked, flat, dense, tied, masked
+               and special rows (NaN / inf / all -inf / huge) over a grid of (temperature, top-k, top-p), bf16 and fp32
+               inputs; the same token for a row alone, in a reversed batch, next to padding; temperature 0 / 1 rows
+               == the head at TP 1, 2, 4, 8 and vLLM's gathered draw; ties at the k and P boundaries across leaves
+``topkp_vs_vllm`` measured, not asserted: how often vLLM 0.33's seeded path draws the class's token, and keeps its set
 ``scenarios``  hashes of a fixed corpus at the 27B vocabulary -- the head's (token, logprob, rank) with every TP world
                asserted equal first, the noise over all 2^32 hash outputs, and vLLM's gathered draw on rows the recipe
                makes no claim for (some columns NaN) with its all-NaN column, and the top-N alternative columns of
-               ``logprobs=N`` on tied rows (``alternatives``) -- compared with the other device's bundle, or written
-               to this device's.
+               ``logprobs=N`` on tied rows (``alternatives``), and the draw kernel's tokens on its corpus -- compared
+               with the other device's bundle, or written to this device's.
 
 Bundles (``oracle/``): ``b200_draw_bitwise.json`` written on a B200, ``h100_draw_isoexec.json`` written on an H100
 (``write_bundle(side, path)``). Each side's test compares its records with the OTHER device's file.
@@ -23,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 
+import numpy as np
 import torch
 
 from isoexec.ops import _hetero_corpus as C
@@ -296,6 +305,228 @@ def head_chain(side: Side, rows_list=(1, 3, 64, 130, 256)) -> dict:
     return t.done()
 
 
+# ----------------------------------------------------------------------------- the draw kernel (version 2)
+#: (temperature, top_k, top_p) per request, cycled over a corpus's rows: off values, small and large k, p near 0
+#: and 1, k and p together, t tiny (x / t overflows) and huge, greedy rows carrying k and p.
+TOPKP_GRID = (
+    (1.0, V, 1.0), (0.7, V, 1.0), (0.7, 50, 1.0), (0.7, V, 0.9), (0.7, 50, 0.9), (1.3, 1000, 0.5), (1.0, 1, 1.0),
+    (1.0, 20, 0.95), (0.0, 50, 0.9), (0.6, V, 1e-7), (0.9, 7, 0.99999994), (1.0, V - 1, 0.95), (1e-3, 20, 0.8),
+    (50.0, 100000, 0.97), (0.7, 200000, 0.999), (2.0, 5, 0.3), (0.0, V, 1.0), (1.0, 2, 1.0), (0.25, 64, 0.6),
+    (1e-30, V, 0.9),
+)
+
+
+def topkp_requests(tag: str, rows: int, *, pad_every: int = 0, grid=TOPKP_GRID):
+    """(req_of_row int32, temperature fp32, top_k int32, top_p fp32, seed int64, position int64), CPU; request i has
+    the grid's entry i, rows map to a permutation of the requests (``pad_every``: every n-th row is padding, -1)."""
+    nreq = rows + 2
+    perm = torch.argsort(C.ints(f"topkp|perm|{tag}|{rows}", (nreq,), 0, 1 << 30), stable=True)[:rows].to(torch.int32)
+    if pad_every:
+        perm[::pad_every] = -1
+    g = [grid[i % len(grid)] for i in range(nreq)]
+    temp = torch.tensor([e[0] for e in g], dtype=torch.float32)
+    top_k = torch.tensor([e[1] for e in g], dtype=torch.int32)
+    top_p = torch.tensor([e[2] for e in g], dtype=torch.float32)
+    seed = C.ints(f"topkp|seed|{tag}|{rows}", (nreq,), -(2 ** 63), 2 ** 63 - 1)
+    pos = C.ints(f"topkp|pos|{tag}|{rows}", (rows,), 0, 1 << 20)
+    return perm, temp, top_k, top_p, seed, pos
+
+
+def _peaked(tag: str, rows: int) -> torch.Tensor:
+    """A language model's shape: N(0, 3) with 64 boosted columns per row (a few dominate the mass)."""
+    x = C.normal(f"topkp|x|{tag}|{rows}", (rows, V), 3.0)
+    cols = C.ints(f"topkp|boost|{tag}|{rows}", (rows, 64), 0, V)
+    boost = C.normal(f"topkp|bv|{tag}|{rows}", (rows, 64), 1.0).abs() * 6.0 + 6.0
+    x.scatter_add_(1, cols, boost)
+    return x.to(torch.bfloat16)
+
+
+def _specials(tag: str, rows: int) -> torch.Tensor:
+    """NaN columns, +-inf, rows of -inf with few finite columns, an all -inf row, an all-NaN row, huge values."""
+    x = _logits(tag, rows).float()
+    x[0, 5::97] = NAN
+    x[1, : V // 2] = float("-inf")
+    x[2] = float("-inf")
+    x[2, [3, V - 3, 77777]] = torch.tensor([1.5, 1.5, -2.0])
+    x[3] = float("-inf")
+    x[4, [10, 200000]] = float("inf")
+    x[5] = NAN
+    x[6, ::5] = 3.0e38
+    x[7, 1000:1100] = -0.0
+    x[7, 1100:1200] = 0.0
+    return x.to(torch.bfloat16)
+
+
+def topkp_corpus():
+    """(name, logits CPU bf16, request kwargs) of the draw kernel's corpus at the 27B vocabulary."""
+    return [
+        ("peaked", _peaked("pk", 60), {}),
+        ("flat", _logits("flat", 40, 0.25), {}),
+        ("dense", _logits("dense", 40, 4.0), {"pad_every": 7}),
+        ("ties", _ties("ties-k", 40), {}),
+        ("masked", _masked("masked-k", 20), {}),
+        ("specials", _specials("sp", 20), {}),
+    ]
+
+
+def neg_noise(side: Side, seed: torch.Tensor, pos: torch.Tensor, req: torch.Tensor) -> np.ndarray:
+    """-G(r) of every (row, column) (the head's Gumbel value at x = 0), fp32 [rows, V] on the CPU; padding rows 0."""
+    ext, rows = side.shard_ext(), req.shape[0]
+    out = np.zeros((rows, V), dtype=np.float32)
+    zeros, cols = torch.zeros(V, device="cuda"), torch.arange(V, device="cuda")
+    for r in range(rows):
+        q = int(req[r])
+        if q >= 0:
+            out[r] = ext.gumbel_probe(zeros, torch.full((V,), int(seed[q]), dtype=torch.int64, device="cuda"),
+                                      torch.full((V,), int(pos[r]), dtype=torch.int64, device="cuda"), cols).cpu().numpy()
+    return out
+
+
+def reference_tokens(x: torch.Tensor, rq, noise: np.ndarray, nan_col: int) -> torch.Tensor:
+    """``draw_reference`` for a batch (padding rows: temperature 0, k and p off, as the kernel reads them)."""
+    from isoexec.ops.logprobs.hetero_logprobs import draw_reference as R
+
+    req, temp, top_k, top_p, _, _ = rq
+    xs = x.float().numpy()
+    out = []
+    for r in range(x.shape[0]):
+        q = int(req[r])
+        t, k, p = (float(temp[q]), int(top_k[q]), float(top_p[q])) if q >= 0 else (0.0, 0, 1.0)
+        out.append(R.draw_row(xs[r], t, k, p, noise[r], nan_col))
+    return torch.tensor(out, dtype=torch.int64)
+
+
+def topkp(side: Side, x: torch.Tensor, rq, nan_col: int) -> torch.Tensor:
+    req, temp, top_k, top_p, seed, pos = rq
+    return side.topkp_draw(x, req, temp, top_k, top_p, seed, pos, nan_col)
+
+
+def conformance(side: Side) -> dict:
+    """The kernel's mass and P against ``draw_reference`` (numpy / Python integers): every bf16 value at several
+    temperatures and maxima, a sweep of d over [-80, 0], and P over random and edge (p, Z)."""
+    from isoexec.ops.logprobs.hetero_logprobs import draw_reference as R
+
+    t = C.Tally("draw: mass and P == the CPU reference")
+    ext = side.draw_ext()
+    xs = C.all_bf16().float()
+    xs = xs[~torch.isnan(xs)]
+    for temp in (1.0, 0.7, 0.3, 1.7, 1e-3, 1e3):
+        y = torch.from_numpy(R.processed(xs.numpy(), temp))
+        finite = y[torch.isfinite(y)]
+        for M in (float(finite.max()), 0.0, 1.0, 50.0, float("inf"), float(finite.min())):
+            Mt = torch.full_like(y, M)
+            got = ext.mass_probe(y.cuda(), Mt.cuda()).cpu()
+            want = torch.from_numpy(R.mass(y.numpy(), np.float32(M)).astype(np.int64))
+            t.eq(got, want, f"mass: every bf16 value / {temp}, M = {M}")
+    lo, hi = np.float32(-80.0).view(np.uint32), np.uint32(0x80000000)
+    d = (np.arange(int(hi), int(lo) + 1, 61, dtype=np.int64).astype(np.uint32)).view(np.float32)
+    for part in np.array_split(d, 8):
+        y = torch.from_numpy(part.copy())
+        got = ext.mass_probe(y.cuda(), torch.zeros_like(y).cuda()).cpu()
+        t.eq(got, torch.from_numpy(R.mass(part, np.float32(0.0)).astype(np.int64)), f"mass: d sweep ({part.size})")
+    from fractions import Fraction
+    from math import ceil
+
+    p = (C.ints("topkp|p", (20000,), 1, 1 << 24).double() / float(1 << 24)).float()
+    p = torch.cat([p, torch.tensor([1e-45, 1e-38, 1e-7, 0.5, 0.9, 0.99999994, 2.0 ** -24, 0.75], dtype=torch.float32)])
+    Z = torch.cat([C.ints("topkp|Z", (20000,), 1, 1 << 58),
+                   torch.tensor([1, 2, 3, 1 << 40, (1 << 58) - 1, 248320 << 40, 7, 1 << 62], dtype=torch.int64)])
+    got = ext.target_probe(p.cuda(), Z.cuda()).cpu()
+    want = torch.tensor([ceil(Fraction(a) * b) for a, b in zip(p.tolist(), Z.tolist())], dtype=torch.int64)
+    t.eq(got, want, f"P = ceil(p * Z), exact, over {p.numel()} (p, Z)")
+    return t.done()
+
+
+def topkp_vs_reference(side: Side) -> dict:
+    """The draw kernel == the CPU reference on every corpus row (bf16 and fp32 inputs), and the same token for the row
+    alone, in a reversed batch and next to padding rows (batch composition); rows of version 1 == the head."""
+    t = C.Tally("draw: kernel == CPU reference; batch composition; version 1 rows == the head")
+    nan_col = nan_column()
+    with torch.no_grad():
+        for name, x, kw in topkp_corpus():
+            rq = topkp_requests(name, x.shape[0], **kw)
+            rqd, xd = _cuda(*rq), x.cuda()
+            noise = neg_noise(side, rq[4], rq[5], rq[0])
+            want = reference_tokens(x, rq, noise, nan_col)
+            got = topkp(side, xd, rqd, nan_col)
+            t.eq(got.cpu(), want, f"{name}: bf16 rows == reference")
+            t.eq(topkp(side, xd.float(), rqd, nan_col), got, f"{name}: fp32 rows of the same values == bf16 rows")
+            rev = torch.arange(x.shape[0] - 1, -1, -1, device="cuda")
+            req, temp, top_k, top_p, seed, pos = rqd
+            t.eq(topkp(side, xd[rev], (req[rev].contiguous(), temp, top_k, top_p, seed, pos[rev].contiguous()), nan_col),
+                 got[rev], f"{name}: reversed batch")
+            for r in range(0, x.shape[0], max(1, x.shape[0] // 6)):
+                one = topkp(side, xd[r:r + 1], (req[r:r + 1], temp, top_k, top_p, seed, pos[r:r + 1]), nan_col)
+                t.eq(one, got[r:r + 1], f"{name}: row {r} alone")
+        # version 1 rows: temperature 0 / 1, no k or p -> the head at every TP world, vLLM's gathered draw
+        x = _logits("v1rows", 48)
+        rq = requests("v1rows", 48, pad_every=11)
+        req, rtemp, seed, pos = _cuda(*rq)
+        ones = torch.full_like(rtemp, 1.0)
+        vk = torch.full(rtemp.shape, V, dtype=torch.int32, device="cuda")
+        tok = side.topkp_draw(x.cuda(), req, rtemp, vk, ones, seed, pos, nan_col)
+        for world in WORLDS:
+            t.eq(tok, head(side, x.cuda(), world, req, rtemp, seed, pos, nan_col)[0], f"version 1 rows == head TP{world}")
+        t.eq(tok, gathered(side, x.cuda(), req, rtemp, seed, pos)[0], "version 1 rows == vLLM's gathered draw")
+        # ties of the k-th and the P boundary straddling the leaves: lowest columns first
+        x = torch.zeros(4, V, dtype=torch.bfloat16)
+        x[:, 1000:1010] = 2.0
+        for g in range(G):
+            x[:, g * (V // G) + 5: g * (V // G) + 9] = 1.0
+        grid = ((0.7, 10 + 13, 1.0), (1.0, V, 0.6), (0.7, 12, 0.99), (1.0, 40, 1.0))
+        rq = topkp_requests("straddle", 4, grid=grid)
+        rq = (torch.arange(4, dtype=torch.int32), *rq[1:])
+        rqd = _cuda(*rq)
+        noise = neg_noise(side, rq[4], rq[5], rq[0])
+        t.eq(topkp(side, x.cuda(), rqd, nan_col).cpu(), reference_tokens(x, rq, noise, nan_col),
+             "ties straddling the leaves at the k and P boundaries == reference")
+        from isoexec.ops.logprobs.hetero_logprobs import draw_reference as R
+        kept = R.kept_set(x[0].float().numpy(), 0.7, 23, 1.0)
+        W = V // G
+        t.true(list(kept) == list(range(1000, 1010)) + [g * W + c for g in range(3) for c in (5, 6, 7, 8)] + [3 * W + 5],
+               "reference: k = 23 keeps the 10 maxima, then the 13 lowest columns of the tied 1.0s (4 leaves)")
+    return t.done(nan_column=nan_col)
+
+
+def topkp_vs_vllm(side: Side) -> dict:
+    """Counts, on this device, how often the class's token is vLLM 0.33's seeded path's (Triton temperature,
+    ``apply_top_k_top_p``, ``gumbel_sample``) on the peaked and flat corpora, and how often the kept sets agree at
+    t = 1 (where y is x on both). Agreement is measured, not asserted: the recipe states where they differ."""
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+    from vllm.v1.worker.gpu.sample import gumbel
+
+    from isoexec.ops.logprobs.hetero_logprobs import draw_reference as R
+
+    nan_col = nan_column()
+    out = {}
+    with torch.no_grad():
+        for name, x in (("peaked", _peaked("vv-pk", 64)), ("flat", _logits("vv-flat", 64, 0.25))):
+            for t1 in (True, False):
+                grid = tuple((1.0 if t1 else 0.7, k, p) for k, p in ((50, 1.0), (V, 0.9), (50, 0.9), (1000, 0.95)))
+                rq = topkp_requests(f"vv|{name}|{t1}", x.shape[0], grid=grid)
+                rqd = _cuda(*rq)
+                req, temp, top_k, top_p, seed, pos = rqd
+                xf = x.cuda().float()
+                mine = topkp(side, x.cuda(), rqd, nan_col)
+                y = xf.clone()
+                if not t1:
+                    gumbel.apply_temperature(y, req, temp)
+                r = req.long()
+                yk = apply_top_k_top_p(y, top_k[r], top_p[r])
+                theirs = gumbel.gumbel_sample(yk, req, temp, seed, pos, apply_temperature=False, is_drafting=False)
+                key = f"{name}|t={'1' if t1 else '0.7'}"
+                out[f"{key}|tokens_equal"] = f"{int((mine == theirs).sum())}/{x.shape[0]}"
+                if t1:
+                    xs, kept_ok = x.float().numpy(), 0
+                    fin = torch.isfinite(yk).cpu().numpy()
+                    for i in range(x.shape[0]):
+                        q = int(rq[0][i])
+                        want = set(R.kept_set(xs[i], 1.0, int(rq[2][q]), float(rq[3][q])).tolist())
+                        kept_ok += set(np.nonzero(fin[i])[0].tolist()) == want
+                    out[f"{key}|kept_sets_equal"] = f"{kept_ok}/{x.shape[0]}"
+    return out
+
+
 # ----------------------------------------------------------------------------- cross-device hashes
 def _cases():
     """(case, logits CPU, request kwargs, scoring temperature)."""
@@ -346,6 +577,10 @@ def run_records(side: Side) -> dict:
                                                           "out": C.sha(*gathered(side, x.cuda(), *_cuda(*rq)))}
         x = _ties("sc-ties", 48)
         records[f"alternatives|V={V}|rows=48|ties|k=1,5,20,V"] = {"in": C.sha(x), "out": C.sha(*alternatives(x.cuda()))}
+        for name, x, kw in topkp_corpus():       # the draw kernel (temperature, top-k, top-p)
+            rq = topkp_requests(name, x.shape[0], **kw)
+            records[f"topkp|V={V}|{name}|rows={x.shape[0]}"] = {
+                "in": C.sha(x, *rq), "out": C.sha(topkp(side, x.cuda(), _cuda(*rq), nan_col))}
     records[f"gathered|V={V}|all-nan column"] = {"in": C.sha(torch.tensor([V])), "out": C.sha(torch.tensor([nan_col]))}
     table, _ = noise_table(side)
     records["noise|x=0|every uint32 hash output"] = {"in": C.sha(torch.tensor([0, 1 << 32])), "out": table}
@@ -370,5 +605,6 @@ def write_bundle(side: Side, path) -> dict:
     return {"records": len(records), "path": str(path)}
 
 
-__all__ = ["alternatives", "gathered", "head", "head_chain", "nan_column", "noise_table", "recipe_record", "requests", "run_records",
-           "scenarios", "vs_vllm", "write_bundle"]
+__all__ = ["TOPKP_GRID", "alternatives", "conformance", "gathered", "head", "head_chain", "nan_column", "neg_noise",
+           "noise_table", "recipe_record", "reference_tokens", "requests", "run_records", "scenarios", "topkp",
+           "topkp_corpus", "topkp_requests", "topkp_vs_reference", "topkp_vs_vllm", "vs_vllm", "write_bundle"]

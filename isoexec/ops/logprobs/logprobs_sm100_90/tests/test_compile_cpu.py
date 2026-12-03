@@ -30,7 +30,38 @@ def test_sm100_extensions_compile_and_load():
     assert os.path.isfile(path) and "sm100" in path and recipe.source_digest()[:16] in path
     shard = side("sm100").build_shard().__file__
     assert os.path.isfile(shard) and "logprobs_shard-sm100" in shard
-    print(f"\n[logprobs sm_100a] compiled and loaded: {path} ; {shard}")
+    draw = side("sm100").build_draw().__file__
+    assert os.path.isfile(draw) and "logprobs_draw-sm100" in draw
+    print(f"\n[logprobs sm_100a] compiled and loaded: {path} ; {shard} ; {draw}")
+
+
+def test_the_draw_kernel_compiles_for_both_targets_with_one_floating_point_vocabulary():
+    """The draw kernel (``hetero_logprobs/csrc/draw.cu``): per kernel the same set of rounded instructions on sm_90a and
+    sm_100a; the draw kernel itself has no hardware-approximate instruction and no atomic (the approximate ones in the
+    unit are the included log-softmax kernels'). Static counts differ: nvcc inlines the mass sequence at 9 sites on
+    sm_90a and 6 on sm_100a (same instructions per copy). The equality claim rests on the twin bundles."""
+    _toolkit()
+    from isoexec.ops import _hetero_source as hs
+    from isoexec.ops.logprobs import hetero_recipe_draw as draw
+
+    out = hs.compare_targets(draw.DRAW_CSRC, ["draw.cu"], include_cccl=True)
+    print(f"\n[logprobs draw.cu sm_90a vs sm_100a PTX] kernels={out['kernels']} fp_instructions={out['fp_instructions']} "
+          f"approx={out['approx']} differing_counts={len(out['differing'])} differing_kinds={out['differing_kinds']}")
+    assert out["differing_kinds"] == [] and set(out["approx"]) <= hs.MUFU_IDENTICAL
+    for arch in ("sm90", "sm100"):
+        text = hs.ptx(arch, draw.DRAW_CSRC, "draw.cu", include_cccl=True)
+        census = {k: v for k, v in hs.fp_census(text).items() if "topkp_draw" in k}
+        assert len(census) == 2, census  # the bf16 and fp32 instantiations
+        for ops in census.values():
+            assert not any(".approx" in op or ".full" in op for op in ops), ops
+            assert "div.rn.f32" in ops and "fma.rn.ftz.f32" in ops  # the one divide; the noise's logf
+        import re
+
+        entries = list(re.finditer(r"\.entry\s+(\S*topkp_draw\S*)\(", text))
+        assert len(entries) == 2
+        for m in entries:
+            body = text[m.end():text.index("\n}\n", m.end())]
+            assert "barrier.cluster" in body and not re.search(r"\batom\.|\bred\.", body), m.group(1)
 
 
 def test_both_targets_do_the_same_floating_point_work():

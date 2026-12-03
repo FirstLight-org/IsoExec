@@ -28,6 +28,7 @@ class _Sampler:
             top_k=SimpleNamespace(np=np.full(nreq, vocab)),
             top_p=SimpleNamespace(np=np.ones(nreq, dtype=np.float32)),
             temperature=SimpleNamespace(gpu=torch.ones(nreq), np=np.ones(nreq, dtype=np.float32)),
+            min_p=SimpleNamespace(np=np.zeros(nreq, dtype=np.float32)),
             seeds=SimpleNamespace(gpu=torch.arange(nreq, dtype=torch.int64)),
             seeds_set=np.ones(nreq, dtype=bool),
         )
@@ -45,7 +46,7 @@ def _setup(monkeypatch):
         n = local.shape[0]
         return torch.arange(n), torch.zeros(n), torch.ones(n, dtype=torch.int64)
 
-    import isoexec.ops.logprobs as logprobs
+    from isoexec.ops import logprobs
 
     monkeypatch.setattr(logprobs, "shard_sample", fake_shard_sample, raising=False)
     sampler = _Sampler()
@@ -262,9 +263,87 @@ def test_class_admits_steps_the_gathered_path_draws_by_the_recipe(monkeypatch, k
     assert _class_refusal(runner, batch) is None
 
 
-@pytest.mark.parametrize("breaker", ["grammar", "batch_sharder", "draft", "expanded", "processing", "top_k", "top_p",
-                                     "fp64", "subclass", "unseeded"])
-def test_class_refuses_a_draw_outside_the_recipe(monkeypatch, breaker):
+@pytest.fixture
+def class_draw(monkeypatch):
+    """The class's draw kernel as engine init leaves it (``_prepare_class_draw`` + the ``Sampler.sample`` hook)."""
+    monkeypatch.setitem(vp._CLASS_DRAW, "nan_col", 1023)
+    monkeypatch.setitem(vp._CLASS_DRAW, "bf16_logits", True)
+    monkeypatch.setitem(vp._CLASS_DRAW, "sample_hooked", True)
+    return vp._CLASS_DRAW
+
+
+def _plan(runner, batch, grammar=None):
+    return vp.class_draw_plan(runner, batch, grammar, sampler_cls=_Sampler)
+
+
+@pytest.mark.parametrize("change", ["temperature", "top_k", "top_p", "greedy_top_k", "all"])
+def test_class_routes_temperature_top_k_top_p_to_the_draw_kernel(monkeypatch, class_draw, change):
+    runner, batch, _ = _setup(monkeypatch)
+    st = runner.sampler.sampling_states
+    assert _plan(runner, batch) == ("v1", None)
+    if change in ("temperature", "all"):
+        st.temperature.np[2] = 0.7
+    if change in ("top_k", "all"):
+        st.top_k.np[3] = 50
+    if change in ("top_p", "all"):
+        st.top_p.np[0] = 0.9
+    if change == "greedy_top_k":  # vLLM masks the whole batch then; the argmax keeps, the kernel draws it so
+        st.temperature.np[0], st.seeds_set[0], st.top_k.np[0] = 0.0, False, 20
+    assert _plan(runner, batch) == ("draw", None)
+    st.min_p.np[0] = 0.1  # min_p on a sampled row: refused; on a greedy row it cannot change the argmax
+    assert _plan(runner, batch) == ("refuse", "min_p") or change == "greedy_top_k"
+    st.min_p.np[0] = 0.0
+    # outside the step: no effect
+    batch.idx_mapping_np = np.array([1])
+    batch.num_reqs, batch.logits_indices = 1, torch.tensor([3])
+    assert _plan(runner, batch) == ("v1", None)
+
+
+@pytest.mark.parametrize("breaker", ["unprepared", "unhooked", "fp32_head", "mask", "processed_mode", "unseeded"])
+def test_class_refuses_a_draw_step_it_cannot_state(monkeypatch, class_draw, breaker):
+    runner, batch, _ = _setup(monkeypatch)
+    s = runner.sampler
+    s.sampling_states.top_p.np[2] = 0.9
+    if breaker == "unprepared":
+        class_draw["nan_col"] = None
+    elif breaker == "unhooked":
+        class_draw["sample_hooked"] = False
+    elif breaker == "fp32_head":
+        class_draw["bf16_logits"] = False
+    elif breaker == "mask":
+        s.return_sampling_mask = True
+    elif breaker == "processed_mode":
+        s.logprobs_mode, s.dims = "processed_logprobs", (5, 0)
+    elif breaker == "unseeded":
+        s.sampling_states.seeds_set[2] = False
+    plan, why = _plan(runner, batch)
+    assert plan == "refuse" and why
+    if breaker == "fp32_head":  # temperature alone needs no bf16 key
+        s.sampling_states.top_p.np[2] = 1.0
+        s.sampling_states.temperature.np[2] = 0.7
+        assert _plan(runner, batch) == ("draw", None)
+    if breaker == "processed_mode":  # no logprobs asked: the processed row is not read
+        s.dims = None
+        assert _plan(runner, batch) == ("draw", None)
+
+
+def test_class_admits_a_min_tokens_mask_past_its_length(monkeypatch, class_draw):
+    runner, batch, _ = _setup(monkeypatch)
+    s = runner.sampler
+    vp._v2_processed_flags(s)[2] = True
+    vp._v2_min_only_lens(s)[2] = 4
+    batch.num_computed_tokens_np = np.array([5, 2, 9])
+    batch.num_scheduled_tokens = np.array([1, 1, 1])
+    assert _plan(runner, batch)[0] == "refuse"  # row 1 (slot 2) samples position 3 < 4: the mask is live
+    batch.num_computed_tokens_np = np.array([5, 3, 9])
+    assert _plan(runner, batch) == ("v1", None)
+    s.sampling_states.temperature.np[2] = 0.7
+    assert _plan(runner, batch) == ("draw", None)
+
+
+@pytest.mark.parametrize("breaker", ["grammar", "batch_sharder", "draft", "expanded", "processing", "fp64", "subclass",
+                                     "unseeded"])
+def test_class_refuses_a_draw_outside_the_recipe(monkeypatch, class_draw, breaker):
     runner, batch, _ = _setup(monkeypatch)
     s = runner.sampler
     grammar = None
@@ -278,10 +357,6 @@ def test_class_refuses_a_draw_outside_the_recipe(monkeypatch, breaker):
         batch.logits_indices = torch.tensor([1, 2, 4, 7])
     elif breaker == "processing":
         s.needs_logits_processing[3] = True
-    elif breaker == "top_k":
-        s.sampling_states.top_k.np[0] = 5
-    elif breaker == "top_p":
-        s.sampling_states.top_p.np[2] = 0.9
     elif breaker == "fp64":
         s.use_fp64_gumbel = True
     elif breaker == "subclass":
@@ -293,7 +368,7 @@ def test_class_refuses_a_draw_outside_the_recipe(monkeypatch, breaker):
     if breaker == "unseeded":
         assert "explicit seed" in why
     # a slot outside the step does not count
-    if breaker in ("processing", "top_k", "unseeded"):
+    if breaker in ("processing", "unseeded"):
         runner2, batch2, _ = _setup(monkeypatch)
         batch2.idx_mapping_np = np.array([1])
         batch2.num_reqs, batch2.logits_indices = 1, torch.tensor([3])
@@ -311,7 +386,7 @@ def _guarded_runner(monkeypatch):
 
     class Runner:
         def sample(self, hidden_states, input_batch, grammar_output):
-            seen.append(input_batch)
+            seen.append((input_batch, self.sampler.__dict__.get("_isoexec_class_v2", False)))
             return "inner"
 
     monkeypatch.setattr(v2_runner, "GPUModelRunner", Runner)
@@ -330,14 +405,98 @@ def test_class_guard_wraps_the_runner(monkeypatch, op_class):
     runner = Runner()
     runner.sampler, runner.batch_sharder = base.sampler, None
     runner.model = SimpleNamespace(isoexec_op_class=op_class)
-    assert runner.sample(None, batch, None) == "inner"
-    runner.sampler.needs_logits_processing[2] = True  # temperature 0.7 on one request
+    assert runner.sample(None, batch, None) == "inner" and not seen[-1][1]
+    vp._v2_processed_flags(runner.sampler)[2] = True  # a penalty on one request (as the add_request hook records)
     if op_class is None:
         assert runner.sample(None, batch, None) == "inner" and len(seen) == 2
     else:
         with pytest.raises(OpClassRefusal, match="sm100_90.*logits processing"):
             runner.sample(None, batch, None)
         assert len(seen) == 1
+
+
+def test_class_guard_marks_a_draw_step_for_the_call(monkeypatch, class_draw):
+    from isoexec.ops._op_class import OpClassRefusal
+
+    Runner, seen = _guarded_runner(monkeypatch)
+    class_draw["sample_hooked"] = True  # the stand-in Sampler has no ``sample`` for the patch to hook
+    base, batch, _ = _setup(monkeypatch)
+    runner = Runner()
+    runner.sampler, runner.batch_sharder = base.sampler, None
+    runner.model = SimpleNamespace(isoexec_op_class="sm100_90")
+    runner.sampler.sampling_states.temperature.np[2] = 0.7
+    runner.sampler.sampling_states.top_k.np[3] = 40
+    assert runner.sample(None, batch, None) == "inner" and seen[-1][1] is True
+    assert runner.sampler._isoexec_class_v2 is False  # only for the call
+    class_draw["nan_col"] = None
+    with pytest.raises(OpClassRefusal, match="draw kernel was not prepared"):
+        runner.sample(None, batch, None)
+
+
+def test_shard_head_declines_a_class_draw_step(monkeypatch):
+    runner, batch, calls = _setup(monkeypatch)
+    runner.sampler._isoexec_class_v2 = True
+    assert _call(runner, batch) is None and not calls
+
+
+class _V2Sampler:
+    """vLLM 0.33's ``Sampler.sample`` signature, recording what it was called with."""
+
+    def __init__(self):
+        self.sampling_states = SimpleNamespace(
+            temperature=SimpleNamespace(gpu=torch.tensor([0.7, 1.0])), top_k=SimpleNamespace(gpu=torch.tensor([5, 9])),
+            top_p=SimpleNamespace(gpu=torch.tensor([0.9, 1.0])), seeds=SimpleNamespace(gpu=torch.tensor([3, 4])))
+
+    def sample(self, logits, expanded_idx_mapping, idx_mapping, idx_mapping_np, pos, input_ids, expanded_local_pos,
+               seq_lens_upper_bound_np, return_logprobs=False):
+        return "vllm", return_logprobs
+
+
+def test_class_sample_hook_draws_only_marked_steps(monkeypatch, class_draw):
+    from isoexec.ops import logprobs
+
+    got = []
+
+    def fake_draw(logits, req, temp, top_k, top_p, seed, pos, nan_col):
+        got.append((req.dtype, temp, top_k, top_p, seed, pos, nan_col))
+        return torch.full((logits.shape[0],), 7, dtype=torch.int64)
+
+    monkeypatch.setattr(logprobs, "topkp_draw", fake_draw, raising=False)
+    cls = type("S", (_V2Sampler,), {})
+    assert vp._hook_v2_class_sample(cls) and vp._hook_v2_class_sample(cls)  # idempotent
+    s = cls()
+    logits, req, pos = torch.zeros(2, 64), torch.tensor([1, 0], dtype=torch.int64), torch.tensor([11, 12])
+    assert s.sample(logits, req, None, None, pos, None, None, None, return_logprobs=True) == ("vllm", True)
+    s._isoexec_class_v2 = True
+    tokens, rows = s.sample(logits, req, None, None, pos, None, None, None)
+    assert tokens.tolist() == [7, 7] and rows is logits and len(got) == 1
+    dtype, temp, top_k, top_p, seed, p, nan_col = got[0]
+    st = s.sampling_states
+    assert dtype == torch.int32 and temp is st.temperature.gpu and top_k is st.top_k.gpu and top_p is st.top_p.gpu
+    assert seed is st.seeds.gpu and p is pos and nan_col == 1023
+
+    def other(self, logits, idx, pos):
+        return None
+
+    assert vp._hook_v2_class_sample(type("T", (), {"sample": other})) is False  # another signature: not hooked
+
+
+def test_prepare_class_draw_builds_probes_and_records(monkeypatch):
+    from isoexec.ops import logprobs
+    from isoexec.ops._op_class import OpClassRefusal
+
+    monkeypatch.setitem(vp._CLASS_DRAW, "nan_col", None)
+    built = []
+    monkeypatch.setattr(logprobs, "topkp_draw_build", lambda: built.append(1), raising=False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(vp, "vllm_all_nan_column", lambda vocab, device: 1023)
+    vp._prepare_class_draw(SimpleNamespace(vocab=248320, logits_dtype="bf16"), 1, None)
+    assert built == [1] and vp._CLASS_DRAW["nan_col"] == 1023 and vp._CLASS_DRAW["bf16_logits"] is True
+    vp._prepare_class_draw(SimpleNamespace(vocab=248320, logits_dtype="fp32"), 1, None)
+    assert vp._CLASS_DRAW["bf16_logits"] is False
+    monkeypatch.setattr(vp, "vllm_all_nan_column", lambda vocab, device: None)
+    with pytest.raises(OpClassRefusal, match="draw kernel is not ready"):
+        vp._prepare_class_draw(SimpleNamespace(vocab=248320), 1, None)
 
 
 def test_class_guard_lets_vllm_kernel_warmup_through(monkeypatch):
@@ -358,7 +517,7 @@ def test_class_guard_lets_vllm_kernel_warmup_through(monkeypatch):
     runner = Runner()
     runner.sampler, runner.batch_sharder = base.sampler, None
     runner.model = SimpleNamespace(isoexec_op_class="sm100_90")
-    runner.sampler.needs_logits_processing[2] = True  # temperature 0.7 on one request
+    runner.sampler.needs_logits_processing[2] = True  # a penalty on one request
     assert gpu_worker.warmup_kernels is warmup.warmup_kernels is not fake_warmup
     assert gpu_worker.warmup_kernels(runner, None, None) == "inner" and len(seen) == 1
     assert runner._isoexec_kernel_warmup is False
@@ -381,11 +540,14 @@ def test_init_under_the_class_refuses_an_unpinned_draw(monkeypatch, pinned):
 def test_init_records_the_class_and_no_class(monkeypatch, pinned):
     monkeypatch.setattr(vp, "_shard_head_local_check", lambda head, w: (True, 1023, ""))
     monkeypatch.setattr(vp, "class_draw_init_refusal", lambda head, world: None)
+    prepared = []
+    monkeypatch.setattr(vp, "_prepare_class_draw", lambda head, world, group: prepared.append(world))
     for arch, op_class in (("sm100", None), ("sm100", "sm100_90"), ("sm90", "hetero")):
         pinned(arch, op_class)
         model = SimpleNamespace(head=SimpleNamespace(vocab=248320, padded_vocab=248320), _tp_group=None)
         assert vp.prepare_v2_shard_head(model) == 1023
         assert model.isoexec_op_class == {None: None, "sm100_90": "sm100_90", "hetero": "sm90_100"}[op_class]
+    assert prepared == [1, 1]  # under the class only
 
 
 def _local_check(monkeypatch):

@@ -17,4 +17,14 @@ def build():
     return side(ARCH).shard_ext()
 
 
-__all__ = ["build", "shard_sample"]
+def topkp_draw(*args, **kwargs):
+    """The class's draw with temperature / top-k / top-p on gathered rows (recipe ``hetero_recipe_draw``)."""
+    return side(ARCH).topkp_draw(*args, **kwargs)
+
+
+def draw_build():
+    """Compile and load the draw kernel's extension now (the engine calls this at model init, not mid-step)."""
+    return side(ARCH).draw_ext()
+
+
+__all__ = ["build", "draw_build", "shard_sample", "topkp_draw"]

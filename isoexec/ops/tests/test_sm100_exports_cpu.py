@@ -44,6 +44,12 @@ SM90_ONLY = {
     "logprobs": {"shard_sample", "shard_sample_build"},
 }
 
+#: Exports only the heterogeneous class's two sides provide: refused by both arch families, served under the class.
+CLASS_ONLY = {
+    # the class's draw kernel (temperature / top-k / top-p, recipe ops/logprobs/hetero_recipe_draw.py)
+    "logprobs": {"topkp_draw", "topkp_draw_build"},
+}
+
 
 def _names(module) -> dict[str, tuple]:
     return {**module._EXPORTS, **getattr(module, "_SHARED_EXPORTS", {})}
@@ -57,7 +63,7 @@ def test_facades_cover_the_arch_table():
 def test_every_export_resolves_on_sm100(monkeypatch, family):
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
     facade = importlib.import_module(FACADES[family])
-    refused = SM90_ONLY.get(family, set())
+    refused = SM90_ONLY.get(family, set()) | CLASS_ONLY.get(family, set())
     assert refused <= set(facade._EXPORTS), "an SM90-only name must be a kernel-package export"
     for name in sorted(_names(facade)):
         if name in refused:
@@ -73,6 +79,35 @@ def test_sm90_only_exports_still_resolve_on_sm90(monkeypatch, family):
     facade = importlib.import_module(FACADES[family])
     for name in sorted(SM90_ONLY[family]):
         assert facade.__getattr__(name) is not None, name
+
+
+@pytest.mark.parametrize("family", sorted(CLASS_ONLY))
+def test_class_only_exports_resolve_under_the_class_only(monkeypatch, family):
+    from isoexec.core import op_class_env as env
+    from isoexec.ops import _op_class, _resolve
+
+    facade = importlib.import_module(FACADES[family])
+    try:
+        for arch, side in (("sm90", "sm90_100"), ("sm100", "sm100_90")):
+            monkeypatch.setattr(_dispatch, "ARCH", arch)
+            monkeypatch.delenv(env.INCOMPLETE_ENV, raising=False)
+            monkeypatch.delenv(env.CLASS_ENV, raising=False)
+            _dispatch._assert_proven.cache_clear()
+            _resolve._registry.cache_clear()
+            _op_class._reset_for_tests()
+            for name in sorted(CLASS_ONLY[family]):  # sm100 has no such module; sm90's has no such name
+                with pytest.raises((_dispatch.ArchSelectionError, AttributeError)):
+                    facade.__getattr__(name)
+            monkeypatch.setenv(env.CLASS_ENV, side)
+            _dispatch._assert_proven.cache_clear()
+            _resolve._registry.cache_clear()
+            _op_class._reset_for_tests()
+            for name in sorted(CLASS_ONLY[family]):
+                assert callable(facade.__getattr__(name)), (arch, name)
+    finally:
+        _dispatch._assert_proven.cache_clear()
+        _resolve._registry.cache_clear()
+        _op_class._reset_for_tests()
 
 
 def test_shared_exports_have_one_owner_on_every_arch(monkeypatch):

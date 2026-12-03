@@ -816,7 +816,34 @@ def _make_vllm_v2_add_request(original):
                     and not sampling_params.allowed_token_ids and not sampling_params.logit_bias)
         _v2_min_only_lens(self)[req_idx] = int(active[0].min_lens.np[req_idx]) if min_only else -1
 
+    add_request._isoexec_add_request = True
     return add_request
+
+
+def _install_v2_add_request(sampler_cls) -> None:
+    """Wrap ``sampler_cls.add_request`` once (the decode sampler and the class's draw both read its flags)."""
+    original = getattr(sampler_cls, "add_request", None)
+    if original is not None and not getattr(original, "_isoexec_add_request", False):
+        sampler_cls.add_request = _make_vllm_v2_add_request(original)
+
+
+def _v2_live_processors(sampler, idx_mapping_np, next_lens=None) -> bool:
+    """Whether a logits processor rewrites any of these rows this step (logit bias, allowed tokens, min_tokens,
+    penalties, bad words, thinking budget, custom). A slot processed only by a ``min_tokens`` mask counts while the
+    sampled position (``next_lens``, per batch row: computed + scheduled tokens) is below its mask length, as vLLM's
+    own kernel decides it; without ``next_lens`` it always counts."""
+    import numpy as np
+
+    processed = _v2_processed_flags(sampler)[idx_mapping_np]
+    if not np.any(processed):
+        return False
+    min_len = _v2_min_only_lens(sampler)[idx_mapping_np]
+    live = processed & (min_len < 0)
+    if next_lens is None:
+        live |= processed
+    else:
+        live |= processed & (np.asarray(next_lens) < min_len)
+    return bool(np.any(live))
 
 
 def _v2_fused_sampler_plan(sampler, logits, idx_mapping_np, supports, override=None, next_lens=None):
@@ -854,16 +881,8 @@ def _v2_fused_sampler_plan(sampler, logits, idx_mapping_np, supports, override=N
         return None, "trace_replay"
     if sampler.return_sampling_mask:
         return None, "sampling_mask"
-    processed = _v2_processed_flags(sampler)[idx_mapping_np]
-    if np.any(processed):
-        min_len = _v2_min_only_lens(sampler)[idx_mapping_np]
-        live = processed & (min_len < 0)
-        if next_lens is None:
-            live |= processed
-        else:
-            live |= processed & (np.asarray(next_lens) < min_len)
-        if np.any(live):
-            return None, "logits_processors"
+    if _v2_live_processors(sampler, idx_mapping_np, next_lens):
+        return None, "logits_processors"
     if not supports(logits):
         return None, "layout"
     import torch
@@ -912,6 +931,8 @@ def _make_vllm_v2_fused_sampler_call(original, base, resolve_sampler, temperatur
 
     @wraps(original, updated=())
     def call(self, logits, input_batch):
+        if self.__dict__.get("_isoexec_class_v2", False):
+            return original(self, logits, input_batch)  # the class's draw kernel serves this step's sample
         fs = decode_sampler()
         idx = input_batch.idx_mapping_np
         mode, detail = (None, "arch") if fs is None else _v2_fused_sampler_plan(
@@ -964,7 +985,7 @@ def patch_vllm_v2_fused_sampler() -> bool:
         return True
     from .scoring_temperature import temperature_tensor
 
-    Sampler.add_request = _make_vllm_v2_add_request(Sampler.add_request)
+    _install_v2_add_request(Sampler)
     Sampler.__call__ = _make_vllm_v2_fused_sampler_call(
         Sampler.__call__, Sampler, _resolve_decode_sampler, temperature_tensor,
     )
@@ -1114,6 +1135,7 @@ def prepare_v2_shard_head(model) -> int | None:
         refusal = class_draw_init_refusal(head, world)
         if refusal is not None:
             raise _op_class.OpClassRefusal(f"{_op_class.env.CLASS_ENV}={model.isoexec_op_class}: {refusal}")
+        _prepare_class_draw(head, world, group)
     ok, nan_col, why = _shard_head_local_check(head, world)
     if why == "head not installed":
         # Installation is decided identically on every rank (one flag, one vLLM/Triton install, one hook): a
@@ -1181,27 +1203,110 @@ def _draw_off_recipe(runner, input_batch, grammar_output, sampler_cls) -> str | 
     return None
 
 
-def class_draw_refusal(runner, input_batch, grammar_output, *, sampler_cls) -> str | None:
-    """Why an engine under the heterogeneous class must refuse this step, or None (host-side checks only).
+#: The class's draw kernel in this process (``prepare_v2_shard_head`` under the class): the all-NaN token agreed over
+#: TP, whether the head's logits are bf16 (top-k / top-p select on the bf16 key), and whether ``Sampler.sample`` is
+#: hooked (``patch_vllm_v2_class_draw``). One engine per process.
+_CLASS_DRAW: dict = {"nan_col": None, "bf16_logits": False, "sample_hooked": False}
 
-    The class draws tokens by ``hetero_recipe_draw`` and nothing else: a step whose draw leaves it would run
-    vLLM kernels no recipe of the class states, so the two devices could silently disagree. A sampled row
-    (temperature 1) also needs the request's explicit seed: vLLM seeds the others from each engine process's
-    NumPy stream, which is not a function of the request."""
+#: vLLM 0.33's ``Sampler.sample`` parameters, in order: the class's hook takes exactly these.
+_V2_SAMPLE_PARAMS = ("self", "logits", "expanded_idx_mapping", "idx_mapping", "idx_mapping_np", "pos", "input_ids",
+                     "expanded_local_pos", "seq_lens_upper_bound_np", "return_logprobs")
+
+
+def class_draw_plan(runner, input_batch, grammar_output, *, sampler_cls) -> tuple[str, str | None]:
+    """How an engine under the heterogeneous class draws this step (host-side checks only, no device sync):
+
+    ``("v1", None)``   every row at temperature 0 or 1 with neither top-k nor top-p: vLLM's gathered ``gumbel_sample``
+                       or the vocab-parallel head, as version 1 of the draw recipe;
+    ``("draw", None)`` a row at another temperature, or with top-k / top-p: the class's draw kernel on the gathered
+                       rows (``Sampler.sample`` hooked by ``patch_vllm_v2_class_draw``), every row of the step;
+    ``("refuse", why)`` anything else (``hetero_recipe_draw``: admitted steps).
+    """
     import numpy as np
 
     if input_batch.num_reqs == 0:
-        return None
-    off = _draw_off_recipe(runner, input_batch, grammar_output, sampler_cls)
-    if off is not None:
-        return off
-    states = runner.sampler.sampling_states
+        return "v1", None
+    if grammar_output is not None:
+        return "refuse", "structured output (the grammar bitmask rewrites the row)"
+    if getattr(runner, "batch_sharder", None) is not None:
+        return "refuse", "batch-sharded sampling"
+    if input_batch.num_draft_tokens != 0 or input_batch.logits_indices.shape[0] != input_batch.num_reqs:
+        return "refuse", "speculative decoding (the rejection sampler draws)"
+    sampler = runner.sampler
+    if type(sampler) is not sampler_cls:
+        return "refuse", f"sampler {type(sampler).__name__} (it draws its own way)"
+    if sampler.use_fp64_gumbel:
+        return "refuse", "fp64 Gumbel noise"
+    states = sampler.sampling_states
     idx_np = input_batch.idx_mapping_np
-    unseeded = (states.temperature.np[idx_np] != 0.0) & ~states.seeds_set[idx_np]
+    temp = states.temperature.np[idx_np]
+    noisy = temp != 0.0
+    unseeded = noisy & ~states.seeds_set[idx_np]
     if np.any(unseeded):
-        return (f"{int(unseeded.sum())} sampled request(s) without an explicit seed (SamplingParams.seed; vLLM "
-                f"draws theirs from the engine process's NumPy stream)")
-    return None
+        return "refuse", (f"{int(unseeded.sum())} sampled request(s) without an explicit seed (SamplingParams.seed; "
+                          f"vLLM draws theirs from the engine process's NumPy stream, and the request id the worker "
+                          f"sees carries a random suffix, so no default seed is a function of the request)")
+    next_lens = None
+    if getattr(input_batch, "num_computed_tokens_np", None) is not None:
+        next_lens = input_batch.num_computed_tokens_np + input_batch.num_scheduled_tokens
+    if _v2_live_processors(sampler, idx_np, next_lens):
+        return "refuse", ("logits processing (penalties, logit bias, allowed tokens, bad words, a live min_tokens "
+                          "mask, thinking budget, a custom processor)")
+    if np.any(noisy & (states.min_p.np[idx_np] != 0.0)):
+        return "refuse", "min_p"
+    masked = (states.top_k.np[idx_np] != states.vocab_size) | (states.top_p.np[idx_np] != 1.0)
+    if not (np.any(noisy & (temp != 1.0)) or np.any(masked)):
+        return "v1", None
+    if not _CLASS_DRAW["sample_hooked"] or _CLASS_DRAW["nan_col"] is None:
+        return "refuse", "temperature / top-k / top-p: the class's draw kernel was not prepared at engine init"
+    if np.any(masked) and not _CLASS_DRAW["bf16_logits"]:
+        return "refuse", "top-k / top-p on fp32 head logits (the draw recipe selects on the bf16 key)"
+    if sampler.return_sampling_mask:
+        return "refuse", "a sampling mask (vLLM builds it from its own processed row)"
+    if (sampler.get_logprobs_dims(idx_np) is not None
+            and sampler.logprobs_mode in ("processed_logprobs", "processed_logits")):
+        return "refuse", (f"logprobs_mode {sampler.logprobs_mode} with temperature / top-k / top-p (vLLM's processed "
+                          f"row: its own divide and masks)")
+    return "draw", None
+
+
+def class_draw_refusal(runner, input_batch, grammar_output, *, sampler_cls) -> str | None:
+    """Why an engine under the heterogeneous class must refuse this step, or None (``class_draw_plan``).
+
+    The class draws tokens by ``hetero_recipe_draw`` and nothing else: a step whose draw leaves it would run
+    vLLM kernels no recipe of the class states, so the two devices could silently disagree."""
+    plan, why = class_draw_plan(runner, input_batch, grammar_output, sampler_cls=sampler_cls)
+    return why if plan == "refuse" else None
+
+
+def _prepare_class_draw(head, world: int, group) -> None:
+    """Engine init under the class: build the draw kernel, probe vLLM's all-NaN token and agree it over TP.
+
+    Raises ``OpClassRefusal`` when the kernel cannot be built or the ranks disagree (a class engine must be able to
+    draw every admitted step; a failure on one rank refuses on every rank through the agreement)."""
+    import torch
+
+    from isoexec.ops import _op_class
+    from isoexec.ops import logprobs as _logprobs
+
+    ok, col, why = True, 0, ""
+    try:
+        _logprobs.topkp_draw_build()
+        probed = vllm_all_nan_column(head.vocab, torch.device("cuda", torch.cuda.current_device()))
+        if probed is None:
+            ok, why = False, "vLLM's all-NaN token is not one column"
+        else:
+            col = probed
+    except Exception as e:  # noqa: BLE001 -- any build, device or probe failure on this rank refuses the class
+        ok, why = False, f"build/probe failed: {e!r}"
+    if world > 1:
+        ok, col, why_group = agree_shard_head(ok, col, group)
+        why = why or why_group
+    if not ok:
+        raise _op_class.OpClassRefusal(
+            f"{_op_class.env.CLASS_ENV}={_op_class.requested()}: the class's draw kernel is not ready: {why}")
+    _CLASS_DRAW["nan_col"] = int(col)
+    _CLASS_DRAW["bf16_logits"] = getattr(head, "logits_dtype", "bf16") == "bf16"
 
 
 def class_draw_init_refusal(head, world: int) -> str | None:
@@ -1256,9 +1361,56 @@ def _mark_v2_kernel_warmup() -> None:
         gpu_worker.warmup_kernels = warmup_kernels
 
 
+def _class_draw_tokens(sampler, logits, expanded_idx_mapping, pos):
+    """The class's draw kernel on this step's gathered rows: int64 [rows] (``logprobs.topkp_draw``)."""
+    import torch
+
+    from isoexec.ops import logprobs as _logprobs
+
+    states = sampler.sampling_states
+    req = expanded_idx_mapping if expanded_idx_mapping.dtype == torch.int32 else expanded_idx_mapping.to(torch.int32)
+    return _logprobs.topkp_draw(logits, req, states.temperature.gpu, states.top_k.gpu, states.top_p.gpu,
+                                states.seeds.gpu, pos, _CLASS_DRAW["nan_col"])
+
+
+def _make_v2_class_sample(original):
+    """Wrap V2's ``Sampler.sample``: a step the class guard marked (``_isoexec_class_v2``) is drawn by the class's
+    draw kernel from the raw rows, every other call is vLLM's. Returns ``(sampled, logits)``: the processed row
+    vLLM would return is read only by processed logprob modes and sampling masks, which the guard refuses then."""
+    from functools import wraps
+
+    @wraps(original)
+    def sample(self, logits, expanded_idx_mapping, idx_mapping, idx_mapping_np, pos, input_ids, expanded_local_pos,
+               seq_lens_upper_bound_np, return_logprobs=False):
+        if not self.__dict__.get("_isoexec_class_v2", False):
+            return original(self, logits, expanded_idx_mapping, idx_mapping, idx_mapping_np, pos, input_ids,
+                            expanded_local_pos, seq_lens_upper_bound_np, return_logprobs=return_logprobs)
+        return _class_draw_tokens(self, logits, expanded_idx_mapping, pos), logits
+
+    sample._isoexec_class_sample = True
+    return sample
+
+
+def _hook_v2_class_sample(sampler_cls) -> bool:
+    """Install the class's ``Sampler.sample`` hook once; False when vLLM's signature is not the one it takes."""
+    import inspect
+
+    original = getattr(sampler_cls, "sample", None)
+    if original is None:
+        return False
+    if getattr(original, "_isoexec_class_sample", False):
+        return True
+    if tuple(inspect.signature(original).parameters) != _V2_SAMPLE_PARAMS:
+        logger.warning("[isoexec] vLLM Sampler.sample signature moved: the class's draw kernel is not hooked")
+        return False
+    sampler_cls.sample = _make_v2_class_sample(sampler_cls.sample)
+    return True
+
+
 def patch_vllm_v2_class_draw() -> bool:
-    """Guard Model Runner V2's ``sample`` under the heterogeneous class: a step ``class_draw_refusal`` names
-    raises ``OpClassRefusal`` before anything is drawn. No class (``model.isoexec_op_class`` None, set at model
+    """Guard Model Runner V2's ``sample`` under the heterogeneous class: a step ``class_draw_plan`` refuses raises
+    ``OpClassRefusal`` before anything is drawn; a step it routes to the class's draw kernel is marked on the
+    sampler for the call (``Sampler.sample`` hooked here). No class (``model.isoexec_op_class`` None, set at model
     construction by ``prepare_v2_shard_head``): one attribute read per step, nothing else. Installed outermost,
     after the vocab-parallel head, whatever ``ISOEXEC_SHARD_SAMPLER`` says."""
     try:
@@ -1268,6 +1420,8 @@ def patch_vllm_v2_class_draw() -> bool:
         logger.warning("[isoexec] cannot guard vLLM Model Runner V2 sampling for the op class: %s", e)
         return False
     _mark_v2_kernel_warmup()
+    _install_v2_add_request(Sampler)
+    _CLASS_DRAW["sample_hooked"] = _hook_v2_class_sample(Sampler)
     runner_cls = v2_runner.GPUModelRunner
     if getattr(runner_cls, "_isoexec_class_draw", False):
         return True
@@ -1275,16 +1429,24 @@ def patch_vllm_v2_class_draw() -> bool:
 
     def sample(self, hidden_states, input_batch, grammar_output):
         op_class = getattr(self.model, "isoexec_op_class", None)
-        if op_class is not None and not getattr(self, "_isoexec_kernel_warmup", False):
-            why = class_draw_refusal(self, input_batch, grammar_output, sampler_cls=Sampler)
-            if why is not None:
-                from isoexec.ops._op_class import OpClassRefusal, env
+        if op_class is None or getattr(self, "_isoexec_kernel_warmup", False):
+            return inner(self, hidden_states, input_batch, grammar_output)
+        plan, why = class_draw_plan(self, input_batch, grammar_output, sampler_cls=Sampler)
+        if plan == "refuse":
+            from isoexec.ops._op_class import OpClassRefusal, env
 
-                raise OpClassRefusal(
-                    f"{env.CLASS_ENV}={op_class}: this step's token draw is outside the class: {why}. The class "
-                    f"draws temperature-0 and seeded temperature-1 rows of the raw head logits only "
-                    f"(ops/logprobs/hetero_recipe_draw.py); refusing rather than running an unproven sampler.")
-        return inner(self, hidden_states, input_batch, grammar_output)
+            raise OpClassRefusal(
+                f"{env.CLASS_ENV}={op_class}: this step's token draw is outside the class: {why}. The class draws "
+                f"by temperature, top-k and top-p with an explicit seed on every sampled row "
+                f"(ops/logprobs/hetero_recipe_draw.py); refusing rather than running an unproven sampler.")
+        if plan == "v1":
+            return inner(self, hidden_states, input_batch, grammar_output)
+        sampler = self.sampler
+        sampler._isoexec_class_v2 = True
+        try:
+            return inner(self, hidden_states, input_batch, grammar_output)
+        finally:
+            sampler._isoexec_class_v2 = False
 
     runner_cls.sample = sample
     runner_cls._isoexec_class_draw = True
@@ -1302,6 +1464,8 @@ def _v2_shard_sample(runner, hidden_states, input_batch, grammar_output, *, samp
     nan_col = getattr(runner.model, "isoexec_shard_nan_col", None)
     if nan_col is None:
         return _shard_decline("shard head not prepared at init (see the init line)")
+    if runner.sampler.__dict__.get("_isoexec_class_v2", False):
+        return _shard_decline("the class's draw kernel serves this step (temperature / top-k / top-p)")
     if input_batch.num_reqs == 0:
         return _shard_decline("no requests")
     off = _draw_off_recipe(runner, input_batch, grammar_output, sampler_cls)
