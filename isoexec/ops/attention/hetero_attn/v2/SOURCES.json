@@ -49,17 +49,17 @@
   },
   {
    "file": "attention/decode/ext.cu",
-   "sha256": "dd00760f6fc63269b961401e32b07cbf2ce651221bea5462639d8c12d87f1801",
+   "sha256": "7502d983a0b864000a7d1f3f98ad4f64d5f43e45a13de55e69cd052aa724a07c",
    "upstream_path": "kernels/attention/decode/ext.cu",
    "upstream_sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
    "status": "modified",
-   "reason": "IsoExec: variable-length entry point hetero_attn_fwd_varlen (work item = sequence x kv head x segment, K/V tiles by TMA straight from the paged or packed cache, lengths read on the device, CUDA-graph capturable) and head dim 256 (key tile 64). Dense entries kept as wrappers. A sequence with more keys than the host bound max_seqlen_k gets NaN rows (out and lse) instead of a result over truncated segments. On sm_100a at head dim 256 (ownership only): the split leaf (split.cuh) when the work items would leave SMs idle, and for a large one-segment step the hybrid launch -- the plan's longest sequences in split-leaf clusters (a programmatic dependent grid of the leaf grid), the rest in the leaf; every CTA derives the plan from the lengths on the device in integer arithmetic (hybrid_threshold)."
+   "reason": "IsoExec: variable-length entry point hetero_attn_fwd_varlen (work item = sequence x kv head x segment, K/V tiles by TMA straight from the paged or packed cache, lengths read on the device, CUDA-graph capturable) and head dim 256 (key tile 64). Dense entries kept as wrappers. A sequence with more keys than the host bound max_seqlen_k gets NaN rows (out and lse) instead of a result over truncated segments. On sm_100a at head dim 256 (ownership only): the split leaf (split.cuh) when the work items would leave SMs idle, and for a large one-segment step the hybrid launch -- the plan's longest sequences in split-leaf clusters (a programmatic dependent grid of the leaf grid), the rest in the leaf; every CTA derives the plan from the lengths on the device in integer arithmetic (hybrid_threshold). sm_100a build only (DECODE_BLACKWELL; the sm_90a build compiles the code unchanged): every launch carries programmatic stream serialization (PDL: a kernel waits for the previous grid before any global access and releases the next at once), and 17..64 rows get one warpgroup per CTA (16-row blocks over CTAs) when those CTAs fit the SMs."
   },
   {
    "file": "attention/decode/split.cuh",
-   "sha256": "b844b7984274e531b0a8c9255bc6aa529a25d7d3f8e4fde3ea75f359bead378a",
+   "sha256": "1d3acc53ed69164a12ee6f462ec7bf849d3f955e6f614dc8e437e2eccf040f20",
    "status": "new",
-   "reason": "IsoExec addition (ownership only): the decode path's split leaf for head dim 256 on sm_100a, used when a call has fewer work items than the SMs, and by the hybrid launch for a large step's longest sequences (cluster z = the plan's z-th long sequence). A work item is served by a cluster of C CTAs: rank r computes S, the row maxima, p / P and the row sums of the tiles u = r mod C (the leaf's operations for those tiles) and the O chain of features [r D/C, (r+1) D/C) over every tile; every CTA runs the lazy-max chain of every row. Row maxima and P with the row sums cross between the cluster's CTAs by bulk copies into a shared-memory ring (integer mbarrier arrivals only); the PV warps meet once per batch of tiles. Same per-element operations and order as the leaf (RECIPE 2.3, 2.4)."
+   "reason": "IsoExec addition (ownership only): the decode path's split leaf for head dim 256 on sm_100a, used when a call has fewer work items than the SMs, and by the hybrid launch for a large step's longest sequences (cluster z = the plan's z-th long sequence). A work item is served by a cluster of C CTAs: rank r computes S, the row maxima, p / P and the row sums of the tiles u = r mod C (the leaf's operations for those tiles) and the O chain of features [r D/C, (r+1) D/C) over every tile; every CTA runs the lazy-max chain of every row. The K warp combines the S warps' partial row maxima and broadcasts them; the M warp takes the lazy steps in batches of the tiles whose maxima have landed. Row maxima and P with the row sums cross between the cluster's CTAs by bulk copies into a shared-memory ring (integer mbarrier arrivals only); the PV warps meet once per batch of tiles. Same per-element operations and order as the leaf (RECIPE 2.3, 2.4)."
   },
   {
    "file": "attention/reference/ext.cu",
@@ -107,15 +107,15 @@
   },
   {
    "file": "attention/sm100/hetero_attn_sm100_d256.cuh",
-   "sha256": "ab18f118749466210c802772b1a5ed33af614caa1e31872255ff68c637ab3169",
+   "sha256": "321570f94c11d480e7115dddf57e76398c51a54d93bb163c99f3fdea5f6a2ba0",
    "status": "new",
-   "reason": "IsoExec addition: sm_100a kernel for head dim 256 with the extended recipe's 64-key numerical tile (QK = 16 ascending K16 tcgen05.mma N=64, PV = 4 ascending K16 tcgen05.mma N=256, one 128-row wave per CTA, 192 KiB shared memory), variable-length entry only. Not yet executed on any device A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
+   "reason": "IsoExec addition: sm_100a kernel for head dim 256 with the extended recipe's 64-key numerical tile (QK = 16 ascending K16 tcgen05.mma N=64, PV = 4 ascending K16 tcgen05.mma N=256, one 128-row wave per CTA, 192 KiB shared memory), variable-length entry only; one launch serves all query-head groups of the call (hq_groups); PDL (waits for the previous grid at the top, releases the next at once). A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm100/hetero_attn_sm100_vl.cuh",
-   "sha256": "4296baca4f6dca08fa2e4497c0acfe02d8cc370eb58e4b459bb4055e9702150d",
+   "sha256": "41d9150f1f6a28c186faa0b3e785827bfb539f0ec6bf7781836566219213c3f4",
    "status": "new",
-   "reason": "IsoExec addition: the sm_100a grid kernel and persistent causal kernel on a variable-length call, as COPIES of the two functions of hetero_attn_sm100.cuh (which stays the upstream file byte for byte, so the dense kernels keep their device code): work item = (query block, sequence, kv head) from hetero_varlen_items.cuh, lengths / offsets / block table read on the device, Q from the packed tensor, K/V tiles by TMA from the paged cache or the packed tensor, token-major out / lse clipped to the sequence, V rows past a sequence's keys used as read (RECIPE 2.7: a B200 tcgen05 K16 update gives the same bits for finite garbage there as for +0, measured). Addressing only; every numerical statement is the shared code of hetero_attn_sm100.cuh. Also ParamsVL and SegFoldT (SegFold with the slot size as a template parameter, for head dim 256). Not yet executed on any device A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
+   "reason": "IsoExec addition: the sm_100a grid kernel and persistent causal kernel on a variable-length call, as COPIES of the two functions of hetero_attn_sm100.cuh (which stays the upstream file byte for byte, so the dense kernels keep their device code): work item = (query block, sequence, kv head) from hetero_varlen_items.cuh, lengths / offsets / block table read on the device, Q from the packed tensor, K/V tiles by TMA from the paged cache or the packed tensor, token-major out / lse clipped to the sequence, V rows past a sequence's keys used as read (RECIPE 2.7: a B200 tcgen05 K16 update gives the same bits for finite garbage there as for +0, measured). Addressing only; every numerical statement is the shared code of hetero_attn_sm100.cuh. Also ParamsVL (with hq_groups, the head dim 256 kernel's query-head groups per launch) and SegFoldT (SegFold with the slot size as a template parameter, for head dim 256). Both kernels are launched with PDL (wait for the previous grid before any global access, release the next at once). A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm100/hetero_varlen_items.cuh",
@@ -125,9 +125,9 @@
   },
   {
    "file": "attention/sm100/varlen_entry.inc",
-   "sha256": "ec380ee6822d9a2a659373ea9dba6d0a7f4662e2d928453ac0e3e03a32c6295b",
+   "sha256": "7802b3f9f197d925d28b9fd780a7a37f40e7b608f55f97012169f7ac1bb81b39",
    "status": "new",
-   "reason": "IsoExec addition: host side of hetero_attn_fwd_varlen for sm_100a (shape-only checks, TMA descriptors over the paged cache, segment workspace that survives CUDA-graph replay, launches per query-head group) A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
+   "reason": "IsoExec addition: host side of hetero_attn_fwd_varlen for sm_100a (shape-only checks, TMA descriptors over the paged cache, segment workspace that survives CUDA-graph replay, launches per query-head group at head dim 128, one launch over all groups at head dim 256; every launch with programmatic stream serialization (PDL), launch_pdl). A sequence with more keys than the host bound max_seqlen_k is served without keys and stored as NaN rows (out and lse), as the sm_90a and decode kernels do."
   },
   {
    "file": "attention/sm90/ext.cu",

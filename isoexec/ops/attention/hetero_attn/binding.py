@@ -145,10 +145,10 @@ class Side:
             return not (rows >= 32 and items <= 8 and border <= seg and border <= 8192)
         if rows > 64:
             return False
-        if rows <= 16:
+        # sm_100a, 17..64 rows within one segment (spec decode 3..10 queries, 1..128 sequences, 1 to 4 kv heads):
+        # the decode path (split / one-warpgroup leaf) is ahead of the 128-row tile or within 2% of it.
+        if rows <= 16 or border <= seg:
             return True
-        if border <= seg:
-            return False
         return rows <= 32 or items <= 32
 
     def choose_impl(self, B: int, Sq: int, Sk: int, Hq: int, Hkv: int) -> str:

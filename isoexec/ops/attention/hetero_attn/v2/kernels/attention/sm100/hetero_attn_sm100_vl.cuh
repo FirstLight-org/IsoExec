@@ -35,6 +35,9 @@ struct ParamsVL : Params {
   // call's Hq / Hkv; a ratio that is not one of the kernel's packings is served as several launches
   // over disjoint query-head groups [hq_off, hq_off + G) (ownership only, RECIPE §2.5).
   int hq_ratio = 0, hq_off = 0;
+  // Head dim 256: query-head groups one launch serves, CTA x -> (item x / hq_groups, group x % hq_groups) (the
+  // group's heads [hq_off + G group, + G)); every group's items run in one grid (ownership only, RECIPE §2.5).
+  int hq_groups = 1;
   // Token coordinate past the K/V map's token axis: a sequence WITHOUT keys loads this (all-zero,
   // out-of-bounds) tile instead of reading a block-table entry it does not have.
   int kv_oob_token = 0;
@@ -227,6 +230,11 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_vl_ker
   static_assert(!two || (!CAUSAL && !(OPT & (kOptPair | kOptDescending | kOptNoKVLoad |
                                               kOptSeq | kOptProfile)) && (OPT & kOptFlatVote)),
                 "kOpt2Cta: non-causal production-style schedules only");
+  // PDL (IsoExec: launched with programmatic stream serialization): no global memory is read or written before the
+  // previous grid has completed; the next grid is released at once (its own wait still waits for this grid).
+  // Schedule only.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   // K/V slot base: full 128 x 128 tiles, or (kOpt2Cta) this CTA's 16 KB halves, 4 stages.
   auto kslot = [&](int slot) { return two ? s.k[0] + slot * 64 * 128 : s.k[slot]; };
   constexpr bool seg = (OPT & kOptSeg) != 0;
@@ -1095,6 +1103,11 @@ __global__ __launch_bounds__(threads_of<OPT>(), 1) void hetero_attn_sm100_persis
   constexpr int cta_tokens = 2 * wave_tokens;
   extern __shared__ __align__(1024) unsigned char storage[];
   auto& s = *reinterpret_cast<Shared*>(storage);
+  // PDL (IsoExec: launched with programmatic stream serialization): no global memory is read or written before the
+  // previous grid has completed; the next grid is released at once (its own wait still waits for this grid).
+  // Schedule only.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   __shared__ __align__(8) uint64_t loaded_q[2], loaded_k[kKVMax], loaded_v[kKVMax];
   __shared__ __align__(8) uint64_t keys_ready[kKVMax], values_ready[kKVMax];
   __shared__ __align__(8) uint64_t qk_done[2][kKVMax], pv_done[2][kKVMax];

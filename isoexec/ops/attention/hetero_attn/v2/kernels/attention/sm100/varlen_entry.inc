@@ -2,7 +2,8 @@
 // Included by ext.cu inside its anonymous namespace. Host side of `hetero_attn_fwd_varlen`: checks
 // that read only shapes / strides / dtypes (never a length: no device-to-host copy, no
 // synchronization, so the call is capturable in a CUDA graph), the TMA descriptors over the paged
-// cache or the packed tensors, and one grid-kernel launch per query-head group.
+// cache or the packed tensors, and one grid-kernel launch per query-head group (head dim 256: one
+// launch over all groups).
 //
 // OWNERSHIP ONLY. The numerical program is the dense entries': hetero_attn_sm100_vl.cuh holds copies
 // of the dense kernels in which only addressing changes (hetero_attn_sm100.cuh itself is the
@@ -71,6 +72,24 @@ struct VarlenCall {
   int device = 0;
 };
 
+/** Every grid kernel of the variable-length entry is launched with programmatic stream serialization (PDL): it
+ *  may start while the previous grid in the stream runs, waits for it (griddepcontrol.wait) before any global
+ *  access, and releases the next grid at once. Schedule only. */
+template <typename Kern, typename... Args>
+void launch_pdl(Kern kernel, unsigned grid, unsigned threads, size_t smem, Args... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(grid);
+  cfg.blockDim = dim3(threads);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = at::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, args...));
+}
+
 /** 0 / 1 for Params::vl_compact from the host bounds; ct = query tokens per CTA. */
 int vl_compact_for(const VarlenCall& c, int m_blocks, int ct) {
   if (g_vl_compact == 0) return 0;
@@ -117,7 +136,7 @@ float4* seg_workspace_vl(int device, int depth, int64_t slot_floats) {
 
 // ---- head dim 256 (hetero_attn_sm100_d256.cuh): 64-key tiles, one wave of 128 rows per CTA
 template <int G, uint64_t EMU, bool CAUSAL, bool SEG>
-void launch_d256(const VarlenCall& c, int hq_off, const SegArgs& sa) {
+void launch_d256(const VarlenCall& c, int hq_off, int groups, const SegArgs& sa) {
   auto kernel = hetero_attn_sm100_d256_kernel<G, EMU, CAUSAL, SEG>;
   static bool configured = false;
   if (!configured) {
@@ -143,6 +162,7 @@ void launch_d256(const VarlenCall& c, int hq_off, const SegArgs& sa) {
   p.vl.causal = CAUSAL ? 1 : 0;
   p.hq_ratio = c.Hq / c.Hkv;
   p.hq_off = hq_off;
+  p.hq_groups = groups;
   p.kv_oob_token = c.kv_tokens;
   p.vl_max_k = c.max_k;
   TORCH_CHECK(SEG == (sa.ws != nullptr), "SEG needs its workspace");
@@ -150,44 +170,44 @@ void launch_d256(const VarlenCall& c, int hq_off, const SegArgs& sa) {
   const CUtensorMap mq = make_map_vl(c.q, 256, c.Hq, c.T, 1, 256, int64_t(c.Hq) * 256,
                                      c.T * int64_t(c.Hq) * 256, G, 128 / G);
   p.vl_compact = vl_compact_for(c, p.m_blocks, cta_tokens);
-  const int64_t grid = vl_grid_items(p.vl_compact, c.T, c.nseq, p.m_blocks, c.Hkv, cta_tokens);
+  const int64_t grid = vl_grid_items(p.vl_compact, c.T, c.nseq, p.m_blocks, c.Hkv, cta_tokens) * groups;
   TORCH_CHECK(grid < (1ll << 31), "grid too large");
   if (grid == 0) return;
-  kernel<<<dim3(unsigned(grid)), dim3(kThreads256), sizeof(Shared256),
-           at::cuda::getCurrentCUDAStream()>>>(mq, c.mk64, c.mv64, p);
+  launch_pdl(kernel, unsigned(grid), kThreads256, sizeof(Shared256), mq, c.mk64, c.mv64, p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <int G>
-void dispatch_d256(const VarlenCall& c, bool causal, int64_t variant, int hq_off, const SegArgs& sa) {
+void dispatch_d256(const VarlenCall& c, bool causal, int64_t variant, int hq_off, int groups,
+                   const SegArgs& sa) {
   const bool seg = sa.ws != nullptr;
   if (variant == 0) {
     if (seg) {
-      if (causal) launch_d256<G, kEmuNone, true, true>(c, hq_off, sa);
-      else launch_d256<G, kEmuNone, false, true>(c, hq_off, sa);
+      if (causal) launch_d256<G, kEmuNone, true, true>(c, hq_off, groups, sa);
+      else launch_d256<G, kEmuNone, false, true>(c, hq_off, groups, sa);
     } else {
-      if (causal) launch_d256<G, kEmuNone, true, false>(c, hq_off, sa);
-      else launch_d256<G, kEmuNone, false, false>(c, hq_off, sa);
+      if (causal) launch_d256<G, kEmuNone, true, false>(c, hq_off, groups, sa);
+      else launch_d256<G, kEmuNone, false, false>(c, hq_off, groups, sa);
     }
   } else {
     if (seg) {
-      if (causal) launch_d256<G, kEmuVariantB, true, true>(c, hq_off, sa);
-      else launch_d256<G, kEmuVariantB, false, true>(c, hq_off, sa);
+      if (causal) launch_d256<G, kEmuVariantB, true, true>(c, hq_off, groups, sa);
+      else launch_d256<G, kEmuVariantB, false, true>(c, hq_off, groups, sa);
     } else {
-      if (causal) launch_d256<G, kEmuVariantB, true, false>(c, hq_off, sa);
-      else launch_d256<G, kEmuVariantB, false, false>(c, hq_off, sa);
+      if (causal) launch_d256<G, kEmuVariantB, true, false>(c, hq_off, groups, sa);
+      else launch_d256<G, kEmuVariantB, false, false>(c, hq_off, groups, sa);
     }
   }
 }
 
-void launch_varlen_d256(const VarlenCall& c, bool causal, int64_t variant, int g, int hq_off,
+void launch_varlen_d256(const VarlenCall& c, bool causal, int64_t variant, int g, int hq_off, int groups,
                         const SegArgs& sa) {
   switch (g) {
-    case 1: return dispatch_d256<1>(c, causal, variant, hq_off, sa);
-    case 2: return dispatch_d256<2>(c, causal, variant, hq_off, sa);
-    case 4: return dispatch_d256<4>(c, causal, variant, hq_off, sa);
-    case 8: return dispatch_d256<8>(c, causal, variant, hq_off, sa);
-    default: return dispatch_d256<16>(c, causal, variant, hq_off, sa);
+    case 1: return dispatch_d256<1>(c, causal, variant, hq_off, groups, sa);
+    case 2: return dispatch_d256<2>(c, causal, variant, hq_off, groups, sa);
+    case 4: return dispatch_d256<4>(c, causal, variant, hq_off, groups, sa);
+    case 8: return dispatch_d256<8>(c, causal, variant, hq_off, groups, sa);
+    default: return dispatch_d256<16>(c, causal, variant, hq_off, groups, sa);
   }
 }
 
@@ -228,8 +248,7 @@ void launch_varlen(const VarlenCall& c, int hq_off, const SegArgs& sa) {
   const int64_t grid = vl_grid_items(p.vl_compact, c.T, c.nseq, p.m_blocks, c.Hkv, cta_tokens);
   TORCH_CHECK(grid < (1ll << 31), "grid too large");
   if (grid == 0) return;
-  kernel<<<dim3(unsigned(grid)), dim3(threads_of<OPT>()), sizeof(Shared),
-           at::cuda::getCurrentCUDAStream()>>>(mq, c.mk128, c.mv128, p);
+  launch_pdl(kernel, unsigned(grid), threads_of<OPT>(), sizeof(Shared), mq, c.mk128, c.mv128, p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -271,8 +290,7 @@ void launch_varlen_persistent(const VarlenCall& c, int hq_off, const SegArgs& sa
   const int64_t items = vl_grid_items(p.vl_compact, c.T, c.nseq, p.m_blocks, c.Hkv, cta_tokens);
   TORCH_CHECK(items < (1ll << 31), "grid too large");
   if (items == 0) return;
-  kernel<<<dim3(unsigned(items)), dim3(threads_of<OPT>()), kPersistSmem,
-           at::cuda::getCurrentCUDAStream()>>>(mq, c.mk128, c.mv128, p);
+  launch_pdl(kernel, unsigned(items), threads_of<OPT>(), kPersistSmem, mq, c.mk128, c.mv128, p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -427,22 +445,27 @@ void hetero_attn_fwd_varlen(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor
     sa.ws = seg_workspace_vl(c.device, depth, int64_t(D / 4) * 128 * 4);
   }
 
+  const int ratio = int(Hq / Hkv);
+  if (D == 256) {
+    // Head dim 256: ONE launch over ratio / g groups of g query heads, g = the largest power of two (<=
+    // g_vl_max_group) dividing the ratio (ratio 6: three groups of 2), so every group's items share one grid and
+    // its waves (ownership only).
+    int g = 1;
+    while (ratio % (2 * g) == 0 && 2 * g <= g_vl_max_group) g *= 2;
+    launch_varlen_d256(c, causal, variant, g, 0, ratio / g, sa);
+    return;
+  }
   // Query-head groups: Hq / Hkv = sum of powers of two (each <= g_vl_max_group), largest first.
   // Group [off, off + g) of every kv head is one launch packing g query heads per token.
-  const int ratio = int(Hq / Hkv);
   for (int off = 0; off < ratio;) {
     int g = 1;
     while (2 * g <= ratio - off && 2 * g <= g_vl_max_group) g *= 2;
-    if (D == 256) {
-      launch_varlen_d256(c, causal, variant, g, off, sa);
-    } else {
-      switch (g) {
-        case 1: dispatch_varlen<1>(c, causal, variant, off, sa); break;
-        case 2: dispatch_varlen<2>(c, causal, variant, off, sa); break;
-        case 4: dispatch_varlen<4>(c, causal, variant, off, sa); break;
-        case 8: dispatch_varlen<8>(c, causal, variant, off, sa); break;
-        default: dispatch_varlen<16>(c, causal, variant, off, sa); break;
-      }
+    switch (g) {
+      case 1: dispatch_varlen<1>(c, causal, variant, off, sa); break;
+      case 2: dispatch_varlen<2>(c, causal, variant, off, sa); break;
+      case 4: dispatch_varlen<4>(c, causal, variant, off, sa); break;
+      case 8: dispatch_varlen<8>(c, causal, variant, off, sa); break;
+      default: dispatch_varlen<16>(c, causal, variant, off, sa); break;
     }
     off += g;
   }

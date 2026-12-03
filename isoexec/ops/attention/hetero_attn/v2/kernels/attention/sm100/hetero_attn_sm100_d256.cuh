@@ -232,8 +232,8 @@ static_assert([] {
 }(), "variant-1 pair mask on a 64-column tile must equal the oracle's predicate");
 
 /**
- * G = query heads packed per token in this launch (1, 2, 4, 8 or 16; the head group is
- * [Params::hq_off, hq_off + G) of every kv head). EMU: kEmuNone (variant A) or kEmuVariantB.
+ * G = query heads packed per token in this launch (1, 2, 4, 8 or 16; CTA x serves head group
+ * [hq_off + G (x % hq_groups), + G) of every kv head). EMU: kEmuNone (variant A) or kEmuVariantB.
  * SEG: recipe hetero_attn_segtree (§2.6) with Params::seg_tiles 64-key tiles per segment.
  */
 template <int G, uint64_t EMU, bool CAUSAL, bool SEG>
@@ -253,12 +253,17 @@ __global__ __launch_bounds__(kThreads256, 1) void hetero_attn_sm100_d256_kernel(
   __shared__ __align__(8) uint64_t probabilities[2], output_ready;
   __shared__ uint32_t tmem_slot;
 
+  // PDL (launched with programmatic stream serialization): no global memory is read or written before the previous
+  // grid has completed; the next grid is released at once (its own wait still waits for this grid). Schedule only.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   const int thread = threadIdx.x;
   const int row = thread & 127;
   // Work item (hetero_varlen_items.cuh). The grid is sized from the host bounds: an index without
   // work leaves here (every thread; nothing was initialized, allocated or written).
+  const int hq_group = int(blockIdx.x) % params.hq_groups;
   const VlWork vw = vl_work(params.vl, params.vl_compact, params.m_blocks, params.Hkv, cta_tokens,
-                            int(blockIdx.x));
+                            int(blockIdx.x) / params.hq_groups);
   if (vw.block < 0) return;
   const int seq = vw.seq, kv_head = vw.kv_head;
   bool vdead;  // more keys than the host bound (vl_seq): served without keys, stored as NaN
@@ -266,7 +271,7 @@ __global__ __launch_bounds__(kThreads256, 1) void hetero_attn_sm100_d256_kernel(
   const int Sq = vseq.q_len, Sk = vseq.k_len;
   const int token_begin = vw.block * cta_tokens;
   if (token_begin >= Sq) return;
-  const int q_head0 = kv_head * params.hq_ratio + params.hq_off;
+  const int q_head0 = kv_head * params.hq_ratio + params.hq_off + hq_group * G;
   // Tiles the CTA runs: up to the last tile with a valid key for its last live token (§2.2); a
   // block without any valid key runs one (fully masked) tile.
   const int lk_last = last_key<CAUSAL>(min(token_begin + cta_tokens - 1, Sq - 1), Sq, Sk);

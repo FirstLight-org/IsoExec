@@ -199,6 +199,28 @@ __device__ __forceinline__ int row_border(const Params& p, const SeqInfo& s, int
   return seq_border(s, r / p.ratio, p.vl.causal);
 }
 #if DECODE_BLACKWELL
+// ------------------------------------------------------------------------------------------------ PDL
+//: Every decode grid is launched with programmatic stream serialization (sm_100a build): it may start while the
+//: previous grid in the stream runs. Its CTAs read and write NO global memory before griddepcontrol.wait (which
+//: returns once that grid has completed and its writes are visible), then release their own dependents at once
+//: (whose griddepcontrol.wait in turn waits for this grid's completion). Schedule only: no bit depends on it.
+__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
+__device__ __forceinline__ void pdl_release() { asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory"); }
+template <typename Kern, typename... Args>
+void launch_pdl(Kern kern, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kern, args...));
+}
+
 // ------------------------------------------------------------------------------------------------ hybrid plan
 //: A large decode grid (more items than the SMs serve as clusters) lasts as long as its longest item: a lone
 //: 3328-key item takes 50 us in the leaf, while the whole call's bytes need about 20. The hybrid launch serves the
@@ -379,9 +401,10 @@ __global__ void __launch_bounds__(Cfg<D, NWG, DEEP>::kThreads, Cfg<D, NWG, DEEP>
   static_assert(kQk % kPv == 0, "interleave");
 
 #if DECODE_BLACKWELL
-  // Hybrid launch: the split grid (a programmatic dependent of this one, released here) serves the plan's long
-  // sequences on the SMs this grid leaves free.
-  if (p.hybrid > 0) asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+  // PDL: the previous grid has completed past this wait. The release lets the next grid start; with the hybrid
+  // launch that is the split grid, which serves the plan's long sequences on the SMs this grid leaves free.
+  pdl_wait();
+  pdl_release();
 #endif
 
   // ---- work item (CTA-uniform; everything about its lengths is read here, on the device)
@@ -736,6 +759,10 @@ __global__ void __launch_bounds__(RCfg<D, NW, SLOTS, IPC>::kThreads, 1)
   constexpr int kSteps = 32;
   constexpr bool kQreg = D == 128;
   static_assert(kQk * kNph == kSteps && kPvh * kNp == kSteps, "phase steps");
+#if DECODE_BLACKWELL
+  pdl_wait();  // PDL (see pdl_wait)
+  pdl_release();
+#endif
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem_base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
 
@@ -1062,6 +1089,10 @@ struct LaneNode {
 template <int D>
 __global__ void __launch_bounds__(128) decode_combine_kernel(const Params p) {
   constexpr int kT = Geo<D>::kT, kF = D / 32;
+#if DECODE_BLACKWELL
+  pdl_wait();  // PDL (see pdl_wait): the leaf grid's nodes are visible past this wait
+  pdl_release();
+#endif
   const int b = blockIdx.y, rr = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   const SeqInfo si = item_seq(p, b);
   const int i = rr / p.Hq, h = rr % p.Hq;
@@ -1250,7 +1281,11 @@ void launch_leaf(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, 
     C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
     attr_device = dev;
   }
+#if DECODE_BLACKWELL
+  launch_pdl(kern, grid, dim3(Cfg<D, NWG, DEEP>::kThreads), smem, stream, p, km, vm);
+#else
   kern<<<grid, Cfg<D, NWG, DEEP>::kThreads, smem, stream>>>(p, km, vm);
+#endif
 }
 
 template <int V, int D, int NW, int SLOTS, int IPC>
@@ -1267,7 +1302,11 @@ void launch_rows(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, 
     C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
     attr_device = dev;
   }
+#if DECODE_BLACKWELL
+  launch_pdl(kern, grid, dim3(C::kThreads), smem, stream, p, km, vm);
+#else
   kern<<<grid, C::kThreads, smem, stream>>>(p, km, vm);
+#endif
 }
 
 #if DECODE_BLACKWELL
@@ -1294,10 +1333,10 @@ void launch_split(const Params& p, const CUtensorMap& km, const CUtensorMap& vm,
   attr[0].val.clusterDim.x = C;
   attr[0].val.clusterDim.y = 1;
   attr[0].val.clusterDim.z = 1;
-  attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;  // hybrid: starts while the leaf grid runs
+  attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;  // PDL; hybrid: starts while the leaf grid runs
   attr[1].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
-  cfg.numAttrs = p.hybrid > 0 ? 2 : 1;
+  cfg.numAttrs = 2;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kern, p, km, vm));
 }
 
@@ -1409,7 +1448,7 @@ void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, 
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         if (p.nseg > 1) {
           const dim3 cgrid((int64_t(max_q) * p.Hq + 3) / 4, p.nseq);
-          decode_combine_kernel<D><<<cgrid, 128, 0, stream>>>(p);
+          launch_pdl(decode_combine_kernel<D>, cgrid, dim3(128), 0, stream, p);
           C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
         return;
@@ -1432,7 +1471,14 @@ void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, 
     launch_rows<V, D, kRowsNW, kRowsSlots, kRowsIpc>(p, km, vm, grid, stream);
   } else {
     // Warpgroups per CTA (ownership only): every 16 packed rows get a warpgroup, all sharing the CTA's K/V stream.
+#if DECODE_BLACKWELL
+    // sm_100a: 17..64 rows also get one warpgroup per CTA (16-row blocks over CTAs) when those CTAs all fit on the
+    // SMs at once (spec decode, 48 rows, 96 one-warpgroup CTAs: 1.4x faster than 64 CTAs of two warpgroups).
+    const int64_t wg1_ctas = int64_t(p.nseg) * p.Hkv * ((rows_max + 15) / 16) * p.nseq;
+    const int NWG = g_force_wg1 || rows_max <= 16 || (g_layout == 0 && wg1_ctas <= sm_count(device)) ? 1 : 2;
+#else
     const int NWG = g_force_wg1 ? 1 : (rows_max <= 16 ? 1 : 2);
+#endif
     p.nrb = (rows_max + 16 * NWG - 1) / (16 * NWG);
     const dim3 grid(p.nseg, p.Hkv * p.nrb, p.nseq);
     const CUtensorMap km = make_kv_map(kw, kT), vm = make_kv_map(vw, kT);
@@ -1457,7 +1503,11 @@ void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (p.nseg > 1) {
     const dim3 grid((int64_t(max_q) * p.Hq + 3) / 4, p.nseq);
+#if DECODE_BLACKWELL
+    launch_pdl(decode_combine_kernel<D>, grid, dim3(128), 0, stream, p);
+#else
     decode_combine_kernel<D><<<grid, 128, 0, stream>>>(p);
+#endif
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
