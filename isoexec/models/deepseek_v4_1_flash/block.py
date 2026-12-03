@@ -831,6 +831,12 @@ class V41Layer(_StageMember, Component):
                         for m, leaf in owners)
         self._packed = (gate_up, down, anchors)
 
+    def weight_operands(self):
+        """The trainer's requantization operands of this component's FP8 / FP4 projections (``requant.Operands``:
+        master, codes, scale; adopted at the load, refreshed after each step's parameter gather), or ``None`` (an
+        engine row, or no masters). The weight source checks them before it ships the codes."""
+        return self.__dict__.get("_requant")
+
     def refresh_derived_weights(self) -> int:
         """Re-derive every cached copy of this block's weights into its existing storage (captured graphs keep
         their addresses). Call after a weight update, before replay; refuses a layout change. An engine row
@@ -1474,6 +1480,12 @@ class DecoderEntry(_StageMember, Component):
             raise PlacementError(f"{layer_prefix}: engine state binds an engine-placed entry")
         self.engine_state = bind_row_caches(self.cfg, self.index, vllm_config,
                                             canonical_prefix(layer_prefix, self.index), lowbit=self.lowbit)
+
+    def weight_operands(self):
+        """The trainer's requantization operands of this component's FP8 / FP4 projections (``requant.Operands``:
+        master, codes, scale; adopted at the load, refreshed after each step's parameter gather), or ``None`` (an
+        engine row, or no masters). The weight source checks them before it ships the codes."""
+        return self.__dict__.get("_requant")
 
     def refresh_derived_weights(self) -> int:
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import refresh_derived_weights

@@ -52,6 +52,7 @@ def test_trainer_holds_a_master_beside_each_trained_encoding(tp, ep):
     engine = _trainer(tp, 1 % tp, ep, 1 % ep, side="engine")
     assert not any(m._parameters.get("master") is not None for _, m in _encoded(engine))
     assert all(m.trainer_only_roles == () for _, m in _encoded(engine))
+    assert all(b.weight_operands() is None for b in (*engine.layers(), engine.decoder.entry))
 
 
 def _fill(module, seed=0):

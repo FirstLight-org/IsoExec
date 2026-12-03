@@ -133,10 +133,11 @@ def requant_operands(component: torch.nn.Module):
 
 
 def weight_operands(module: torch.nn.Module) -> list:
-    """``(path, Operands)`` of every component of ``module`` that holds masters, in module order: the operands
-    ``requant_operands`` built and ``derive_masters`` adopted (operand names relative to ``path``). The weight source
-    checks them before it ships the codes."""
-    return [(path, c.__dict__["_requant"]) for path, c in module.named_modules() if "_requant" in c.__dict__]
+    """``(path, Operands)`` of every component of ``module`` that holds masters, in module order (each component's
+    ``weight_operands()``: the operands ``requant_operands`` built and ``derive_masters`` adopted; operand names relative
+    to ``path``)."""
+    found = ((path, getattr(c, "weight_operands", None)) for path, c in module.named_modules())
+    return [(path, ops) for path, get in found if callable(get) and (ops := get()) is not None]
 
 
 def refresh_codes(component: torch.nn.Module) -> int:
