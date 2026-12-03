@@ -5,8 +5,9 @@
 1. The contract, refused on any difference: the op-class record of every worker of both sides
    (``ops/_op_class.require_same_record``; all workers of one side must agree first), the determinism switches
    (``core/flags.NUMERICS_SWITCHES``) of every worker, the checkpoint (shard SHA-256s and config files), the prompt
-   manifest SHA-256, the sampling settings, and the arm. Everything else (commit, TP, graph mode, GPUs, concurrency,
-   versions) is listed as a difference, not refused: a gate varies exactly those.
+   manifest SHA-256, the draw (temperature, seed base, max_tokens), and the arm. Everything else (commit, TP, graph
+   mode, GPUs, concurrency, logprobs=-1 vs 0, versions) is listed as a difference, not refused: a gate varies exactly
+   those.
 2. The bits, per request in manifest order: token divergence (the first differing position), and on the common
    prefix before it, positions whose chosen-token logprob bits differ and positions whose full-row SHA-256 differ
    (rows only when both sides kept them).
@@ -23,14 +24,22 @@ from pathlib import Path
 
 
 def load(spec: str) -> tuple[dict, list[dict]]:
-    """``DIR`` (the first check) or ``DIR:K`` (repeat K of ``--check-repeats``, in the same engine)."""
-    d, _, k = spec.partition(":") if not Path(spec).exists() else (spec, "", "")
+    """``DIR`` (check 0) or ``DIR:K`` (check K of ``--checks``, in the same engine). ``meta["check"]`` is that check:
+    label, temperature, seed_base, logprobs, max_tokens, concurrency, run_sha256 (format 1, a greedy-only run with
+    ``--check-repeats``, reads the same way)."""
+    d, _, k = spec.rpartition(":") if not Path(spec).exists() and ":" in spec else (spec, "", "0")
+    k = int(k or 0)
     meta = json.loads(Path(d, "manifest.json").read_text())
-    reqs_file = Path(d, f"requests.r{k}.jsonl" if k not in ("", "0") else "requests.jsonl")
+    reqs_file = Path(d, f"requests.r{k}.jsonl" if k else "requests.jsonl")
     reqs = [json.loads(line) for line in reqs_file.read_text().splitlines()] if reqs_file.exists() else []
-    if k not in ("", "0"):
-        meta = dict(meta, check=dict(meta["check"], **meta["check"]["repeats"][int(k)]))
-    return meta, reqs
+    if meta.get("format", 1) >= 2:
+        check = dict(meta["checks"][k]) if meta.get("checks") else {}
+    else:
+        s, c = meta["sampling"], meta["check"]
+        check = {"label": "greedy:rows" if s["logprobs"] == -1 else "greedy:ids", "temperature": s["temperature"],
+                 "seed_base": None, "logprobs": s["logprobs"], "max_tokens": s["max_tokens"],
+                 "concurrency": c["concurrency"], **(c.get("repeats") or [c])[k]}
+    return dict(meta, check=check), reqs
 
 
 class ContractRefusal(RuntimeError):
@@ -66,8 +75,10 @@ def contract(a: dict, b: dict) -> list[str]:
             raise ContractRefusal(f"checkpoint {key} differ: {diff}")
     if a["prompts"]["sha256"] != b["prompts"]["sha256"]:
         raise ContractRefusal(f"prompt manifests differ: {a['prompts']} vs {b['prompts']}")
-    if a["sampling"]["max_tokens"] != b["sampling"]["max_tokens"]:
-        raise ContractRefusal(f"sampling differs: {a['sampling']} vs {b['sampling']}")
+    draw = ("temperature", "seed_base", "max_tokens")
+    if [a["check"].get(x) for x in draw] != [b["check"].get(x) for x in draw]:
+        raise ContractRefusal(f"the draw differs (temperature, seed_base, max_tokens): "
+                              f"{[a['check'].get(x) for x in draw]} vs {[b['check'].get(x) for x in draw]}")
     notes = []
     ea, eb = a.get("engine", {}), b.get("engine", {})
     for k in sorted(set(ea) | set(eb)):
@@ -85,8 +96,9 @@ def contract(a: dict, b: dict) -> list[str]:
     for k in sorted(set(a["versions"]) | set(b["versions"])):
         if a["versions"].get(k) != b["versions"].get(k):
             notes.append(f"versions.{k}: {a['versions'].get(k)} | {b['versions'].get(k)}")
-    if a["sampling"]["logprobs"] != b["sampling"]["logprobs"]:
-        notes.append(f"logprobs: {a['sampling']['logprobs']} | {b['sampling']['logprobs']} (rows compared only if both kept)")
+    if a["check"]["logprobs"] != b["check"]["logprobs"]:
+        notes.append(f"logprobs: {a['check']['logprobs']} | {b['check']['logprobs']} (rows compared only if both kept; "
+                     f"under the class, -1 is vLLM's gathered path and 0 the vocab-parallel head)")
     return notes
 
 
@@ -118,7 +130,7 @@ def bits(ra: list[dict], rb: list[dict]) -> dict:
         out["lp_mismatch_requests"] += bool(lp)
         out["row_mismatch_positions"] += rows
         out["row_mismatch_requests"] += bool(rows)
-        out["equal_requests"] += x["sha256"] == y["sha256"]
+        out["equal_requests"] += first is None and not lp and not rows
     return out
 
 
@@ -140,11 +152,11 @@ def main(argv=None) -> int:
             Path(args.json).write_text(json.dumps(result, indent=1) + "\n")
         return 2
     r = result["bits"]
-    clean = (not r["token_diverged"] and not r["lp_mismatch_positions"] and not r["row_mismatch_positions"]
-             and r["equal_requests"] == r["requests"])
+    clean = r["equal_requests"] == r["requests"]
     result["verdict"] = "IDENTICAL" if clean else "MISMATCH"
-    print(f"A={args.a} [{ma['arm']} tp{ma['engine'].get('tensor_parallel_size')} {ma['engine'].get('cudagraph_mode')}]")
-    print(f"B={args.b} [{mb['arm']} tp{mb['engine'].get('tensor_parallel_size')} {mb['engine'].get('cudagraph_mode')}]")
+    for name, m in (("A", ma), ("B", mb)):
+        print(f"{name}={args.a if name == 'A' else args.b} [{m['arm']} tp{m['engine'].get('tensor_parallel_size')} "
+              f"{m['engine'].get('cudagraph_mode')} {m['check'].get('label')} c={m['check'].get('concurrency')}]")
     for note in result["differences"]:
         print(f"  differs (allowed): {note}")
     print(f"run_sha256 equal: {ma['check'].get('run_sha256') == mb['check'].get('run_sha256')}")

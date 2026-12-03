@@ -11,15 +11,19 @@ this (front-end) process, which keeps a ``logprobs=-1`` row as its float32 array
 (output formatting only; it refuses a row whose sampled bits differ from its own entry). Both arms run the same
 pinned engine settings (``ENGINE``) and the same requests.
 
-The check (always): the whole manifest, ``--concurrency`` requests in flight (closed loop: a finished request admits
-the next), ``MAX_TOKENS`` greedy tokens each (EOS ignored), ``logprobs=-1`` (``--no-rows``: ``0``). Per request it
-keeps the token ids, the float32 bits of each chosen token's logprob, the SHA-256 of each full float32 logprob row
+A check: the whole manifest, ``--concurrency`` requests in flight (closed loop: a finished request admits the next),
+``MAX_TOKENS`` tokens each (EOS ignored). ``--checks`` lists the checks one engine runs in turn, each
+``<draw>:<logprobs>``: ``greedy`` (temperature 0) or ``t1`` (temperature 1, request i seeded ``SEED_BASE + i``, i its
+manifest position), and ``rows`` (``logprobs=-1``: every full row, which vLLM's gathered path scores) or ``ids``
+(``logprobs=0``: the chosen token's logprob, the step an engine's vocab-parallel head serves). Per request it keeps
+the token ids, the float32 bits of each chosen token's logprob, the SHA-256 of each full float32 logprob row (rows)
 and a SHA-256 over those; a run SHA-256 over the requests in manifest order. ``--bench`` then times closed-loop runs
-at each concurrency (``logprobs=0``, no rows) after one warm-up.
+at each concurrency (greedy, ``logprobs=0``) after one warm-up.
 
 Writes ``DIR/manifest.json`` (what ran: commit + dirty-tree digest, the op-class record and side record of every
 worker, the determinism switches, versions, the checkpoint's shard SHA-256s, the prompt manifest SHA-256, the engine
-settings, the GPUs and any foreign process on them) and ``DIR/requests.jsonl``; ``compare.py`` compares two DIRs.
+settings, the GPUs and any foreign process on them) and per check ``DIR/requests.jsonl`` (check 0) or
+``DIR/requests.r<K>.jsonl``; ``compare.py`` compares two of them.
 """
 
 from __future__ import annotations
@@ -43,6 +47,10 @@ ENGINE = {"max_model_len": 4096, "max_num_seqs": 128, "max_num_batched_tokens": 
           "language_model_only": True}
 KV_GIB = 24
 MAX_TOKENS = 256
+#: Request i of a ``t1`` check draws with seed ``SEED_BASE + i`` (i: manifest position, so a subset keeps its seeds).
+SEED_BASE = 20261203
+DRAWS = {"greedy": 0.0, "t1": 1.0}
+LOGPROBS = {"rows": -1, "ids": 0}
 #: Requests per closed-loop bench run at concurrency c (each prompt of the manifest in turn).
 BENCH_REQUESTS = {1: 16, 16: 64, 64: 128, 128: 256}
 #: Removed from a native arm's environment (on top of every ``ISOEXEC*`` key): IsoExec's engine/trainer defaults.
@@ -247,12 +255,17 @@ def engine_view(llm) -> dict:
     return view
 
 
-def sampling(logprobs: int, max_tokens: int = MAX_TOKENS):
+def sampling(logprobs: int, max_tokens: int = MAX_TOKENS, temperature: float = 0.0):
+    """The request parameters; ``params(i)`` for request i (a seeded draw at temperature 1, none when greedy)."""
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
-    return SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=True, logprobs=logprobs, detokenize=False,
-                          output_kind=RequestOutputKind.DELTA)
+    def params(i: int):
+        return SamplingParams(temperature=temperature, seed=SEED_BASE + i if temperature else None,
+                              max_tokens=max_tokens, ignore_eos=True, logprobs=logprobs, detokenize=False,
+                              output_kind=RequestOutputKind.DELTA)
+
+    return params
 
 
 def drive(llm, prompts: list[list[int]], params, concurrency: int, tag: str, consume) -> float:
@@ -264,7 +277,7 @@ def drive(llm, prompts: list[list[int]], params, concurrency: int, tag: str, con
     while queue or inflight:
         while queue and inflight < concurrency:
             i = queue.popleft()
-            engine.add_request(f"{tag}-{i}", {"prompt_token_ids": prompts[i]}, params)
+            engine.add_request(f"{tag}-{i}", {"prompt_token_ids": prompts[i]}, params(i))
             inflight += 1
         for out in engine.step():
             i = int(out.request_id.rsplit("-", 1)[1])
@@ -334,18 +347,22 @@ def main(argv=None) -> int:
     ap.add_argument("--tp", type=int, default=2)
     ap.add_argument("--out", required=True)
     ap.add_argument("--eager", dest="graphs", action="store_false", help="no CUDA graphs (and no torch.compile)")
-    ap.add_argument("--concurrency", type=int, default=128, help="requests in flight during the check")
-    ap.add_argument("--no-rows", dest="rows", action="store_false", help="logprobs=0: no full-row hashes")
+    ap.add_argument("--concurrency", type=int, default=128, help="requests in flight during a check")
+    ap.add_argument("--checks", default="greedy:rows",
+                    help="comma-separated checks run in turn in this engine: <greedy|t1>:<rows|ids>")
     ap.add_argument("--requests", type=int, default=0, help="check only the first N manifest prompts (0: all)")
     ap.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
-    ap.add_argument("--check-repeats", type=int, default=1,
-                    help="run the check this many times in the same engine (requests.jsonl, requests.r1.jsonl, ..)")
     ap.add_argument("--skip-check", action="store_true", help="bench only")
     ap.add_argument("--bench", default="", help="comma-separated concurrencies to time after the check")
     ap.add_argument("--profile-dir", default="", help="torch-profile the bench runs at --profile-concurrency")
     ap.add_argument("--profile-concurrency", default="", help="comma-separated bench concurrencies to profile")
     ap.add_argument("--profile-steps", type=int, default=0, help="worker iterations to profile (0: the whole run)")
     args = ap.parse_args(argv)
+    checks = [] if args.skip_check else [tuple(c.split(":")) for c in args.checks.split(",") if c]
+    for c in checks:
+        if len(c) != 2 or c[0] not in DRAWS or c[1] not in LOGPROBS:
+            ap.error(f"--checks entry {':'.join(c)!r}: expected <{'|'.join(DRAWS)}>:<{'|'.join(LOGPROBS)}>")
+    args.rows = any(c[1] == "rows" for c in checks)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -355,13 +372,11 @@ def main(argv=None) -> int:
     check = manifest[: args.requests] if args.requests else manifest
     raw = json.loads(Path(args.model, "config.json").read_text())
     vocab = int(raw.get("text_config", raw)["vocab_size"])
-    meta: dict = {"format": 1, "arm": args.arm, "argv": sys.argv, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    meta: dict = {"format": 2, "arm": args.arm, "argv": sys.argv, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                   "host": {"hostname": os.uname().nodename}, "tree": tree_state(),
                   "prompts": {"sha256": P.manifest_sha256(manifest), "count": len(manifest),
                               "checked_sha256": P.manifest_sha256(check), "checked": len(check)},
-                  "sampling": {"temperature": 0.0, "max_tokens": args.max_tokens, "ignore_eos": True,
-                               "logprobs": -1 if args.rows else 0},
-                  "check": {"concurrency": args.concurrency, "rows": args.rows}}
+                  "checks": []}
     ckpt, hashing = checkpoint_state(args.model)
     meta["gpus_before"] = gpu_state()
     t = time.time()
@@ -376,22 +391,21 @@ def main(argv=None) -> int:
     print(f"[e2e] engine up in {meta['build_s']:.0f}s; op class record "
           f"{'none' if meta['workers'][0]['op_class_record'] is None else 'present'}", flush=True)
 
-    if not args.skip_check:
-        meta["check"]["repeats"] = []
-        for k in range(args.check_repeats):
-            col = Collector(len(check), vocab, args.rows)
-            wall = drive(llm, [r["ids"] for r in check], sampling(-1 if args.rows else 0, args.max_tokens),
-                         args.concurrency, f"check{k}", col)
-            recs, run_sha = request_records(check, col)
-            ntok = sum(len(r["ids"]) for r in recs)
-            meta["check"]["repeats"].append({"wall_s": wall, "tokens": ntok, "run_sha256": run_sha})
-            if k == 0:
-                meta["check"].update(wall_s=wall, tokens=ntok, out_tok_s=ntok / wall, run_sha256=run_sha)
-            with open(out / ("requests.jsonl" if k == 0 else f"requests.r{k}.jsonl"), "w") as f:
-                for r in recs:
-                    f.write(json.dumps(r, separators=(",", ":")) + "\n")
-            print(f"[e2e] check {k}: {len(recs)} requests, {ntok} tokens in {wall:.1f}s, run_sha256={run_sha}",
-                  flush=True)
+    for k, (draw, lp) in enumerate(checks):
+        col = Collector(len(check), vocab, lp == "rows")
+        wall = drive(llm, [r["ids"] for r in check], sampling(LOGPROBS[lp], args.max_tokens, DRAWS[draw]),
+                     args.concurrency, f"check{k}", col)
+        recs, run_sha = request_records(check, col)
+        ntok = sum(len(r["ids"]) for r in recs)
+        meta["checks"].append({"label": f"{draw}:{lp}", "temperature": DRAWS[draw],
+                               "seed_base": SEED_BASE if DRAWS[draw] else None, "logprobs": LOGPROBS[lp],
+                               "max_tokens": args.max_tokens, "ignore_eos": True, "concurrency": args.concurrency,
+                               "requests": len(recs), "tokens": ntok, "wall_s": wall, "run_sha256": run_sha})
+        with open(out / ("requests.jsonl" if k == 0 else f"requests.r{k}.jsonl"), "w") as f:
+            for r in recs:
+                f.write(json.dumps(r, separators=(",", ":")) + "\n")
+        print(f"[e2e] check {k} {draw}:{lp}: {len(recs)} requests, {ntok} tokens in {wall:.1f}s, "
+              f"run_sha256={run_sha}", flush=True)
 
     if args.bench:
         meta["bench"] = []

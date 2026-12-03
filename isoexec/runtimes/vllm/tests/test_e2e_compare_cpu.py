@@ -28,9 +28,9 @@ def _side(tmp_path, name, reqs, **over):
     worker = {"op_class_record": {"twin_class": "t", "recipes": {"mm": {"digest": "a"}}, "d_max": 4, "incomplete": False},
               "switches": {"ISOEXEC_PIK_LEAVES": "4"}, "device": {"name": "B200", "uuid": "GPU-1"}}
     meta = {"arm": "isoexec", "workers": [worker, copy.deepcopy(worker)], "checkpoint": {"shards": {"a": "1"}, "files": {}},
-            "prompts": {"sha256": "p"}, "sampling": {"max_tokens": 3, "logprobs": -1}, "engine": {},
-            "tree": {"commit": "c", "dirty_digest": None}, "check": {"concurrency": 128, "run_sha256": "r"},
-            "versions": {}}
+            "prompts": {"sha256": "p"}, "engine": {}, "tree": {"commit": "c", "dirty_digest": None}, "versions": {},
+            "format": 2, "checks": [{"label": "greedy:rows", "temperature": 0.0, "seed_base": None, "logprobs": -1,
+                                     "max_tokens": 3, "concurrency": 128, "run_sha256": "r"}]}
     for k, v in over.items():
         meta[k] = v
     d = tmp_path / name
@@ -48,6 +48,33 @@ def _req(i, ids, lp, rows, sha):
 def test_identical_sides_pass(tmp_path):
     reqs = [_req(0, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s0")]
     assert compare.main([_side(tmp_path, "a", reqs), _side(tmp_path, "b", reqs)]) == 0
+
+
+def test_a_rows_check_equals_an_ids_check_on_tokens_and_bits(tmp_path):
+    """logprobs=-1 (gathered path) against logprobs=0 (the head): rows are not compared, tokens and bits are."""
+    ids_check = [{"label": "greedy:ids", "temperature": 0.0, "seed_base": None, "logprobs": 0, "max_tokens": 3,
+                  "concurrency": 128, "run_sha256": "q"}]
+    rows = _side(tmp_path, "a", [_req(0, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s0")])
+    ids = _side(tmp_path, "b", [_req(0, [1, 2, 3], [7, 8, 9], None, "t0")], checks=ids_check)
+    assert compare.main([rows, ids]) == 0
+    flipped = _side(tmp_path, "c", [_req(0, [1, 2, 3], [7, 8, 1], None, "t0")], checks=ids_check)
+    assert compare.main([rows, flipped]) == 1
+
+
+def test_a_check_is_selected_by_index_and_format_1_reads_the_same(tmp_path):
+    reqs = [_req(0, [1, 2, 3], [7, 8, 9], ["a", "b", "c"], "s0")]
+    two = [{"label": "greedy:rows", "temperature": 0.0, "seed_base": None, "logprobs": -1, "max_tokens": 3,
+            "concurrency": 128, "run_sha256": "r"},
+           {"label": "t1:rows", "temperature": 1.0, "seed_base": 5, "logprobs": -1, "max_tokens": 3,
+            "concurrency": 128, "run_sha256": "u"}]
+    d = _side(tmp_path, "a", reqs, checks=two)
+    (tmp_path / "a" / "requests.r1.jsonl").write_text(json.dumps(reqs[0]) + "\n")
+    out = tmp_path / "r.json"
+    assert compare.main([d, d + ":1", "--json", str(out)]) == 2          # greedy against a seeded T=1 draw
+    assert "the draw differs" in json.loads(out.read_text())["refused"]
+    old = _side(tmp_path, "old", reqs, format=1, checks=None, sampling={"temperature": 0.0, "max_tokens": 3, "logprobs": -1},
+                check={"concurrency": 128, "run_sha256": "r", "repeats": [{"run_sha256": "r"}]})
+    assert compare.main([d, old]) == 0
 
 
 def test_every_kind_of_difference_is_counted(tmp_path):

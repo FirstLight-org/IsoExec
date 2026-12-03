@@ -25,8 +25,12 @@ The driver is `isoexec/runtimes/vllm/e2e/run.py` and the comparer is `isoexec/ru
 * the GPUs before and after the run, with every process on them (a process that is not ours is marked
   `foreign`), plus the bench results when `--bench` is given.
 
-`OUT/requests.jsonl` has one line per request in manifest order. Each line holds the prompt SHA-256, the
-generated token ids, the float32 bits of each chosen token's logprob, the SHA-256 of each position's full
+Each check (`--checks`, a list run in turn in one engine, default `greedy:rows`) writes `OUT/requests.jsonl`
+(check 0) or `OUT/requests.r<K>.jsonl` with one line per request in manifest order. A check is a draw and a
+logprob mode: `greedy` (temperature 0) or `t1` (temperature 1, request `i` seeded `SEED_BASE + i`, `i` its
+manifest position), and `rows` (`logprobs=-1`) or `ids` (`logprobs=0`). Under the class a `rows` step is scored
+by vLLM's gathered path through IsoExec's full-row producer, while an `ids` step is served by the vocab-parallel
+head, so `rows` against `ids` checks that the two paths agree. Each line holds the prompt SHA-256, the generated token ids, the float32 bits of each chosen token's logprob, the SHA-256 of each position's full
 float32 logprob row (all 248,320 entries, in token-id order) and a SHA-256 over all of those. The manifest
 also carries a run SHA-256 over the requests. Rows are hashed as they arrive and are never stored. The
 directory is about 5 MB.
@@ -35,7 +39,8 @@ directory is about 5 MB.
 
 `python -m isoexec.runtimes.vllm.e2e.compare A B` first checks the contract and refuses (exit 2) on any
 difference in the arm, the op-class record of any worker (`require_same_record`, which covers `d_max`), the
-determinism switches, the checkpoint shards, the prompt manifest or `max_tokens`. TP, graph mode, devices,
+determinism switches, the checkpoint shards, the prompt manifest or the draw (temperature, seed base,
+`max_tokens`). TP, graph mode, devices,
 concurrency, commit and versions are listed as differences but not refused, because the gates vary exactly
 those. It then counts:
 
@@ -43,8 +48,7 @@ those. It then counts:
 * positions, before any divergence, whose chosen-token logprob bits differ;
 * positions whose full-row hash differs (only when both sides kept rows).
 
-It exits 0 only when every request is bit-identical. `A:K` selects repeat `K` of a `--check-repeats` run,
-which repeats the check in the same engine. A side that checked `--requests N` is compared on the first `N`
+It exits 0 only when every request is bit-identical. `A:K` selects check `K` of a `--checks` run. A side that checked `--requests N` is compared on the first `N`
 requests.
 
 ## Pinned settings
@@ -56,8 +60,8 @@ requests.
 | declared `d_max` | `ISOEXEC_PIK_LEAVES=4` (engine TP2, trainer TP4) |
 | GDN core | `ISOEXEC_GDN_KERNEL=cpr` (set by the driver; the class refuses anything else) |
 | prompts | 64 GSM8K test questions (chat template, committed token ids) + 64 random-token prompts of 16..3072 tokens; SHA-256 `b56daec0...` |
-| sampling | greedy (temperature 0), 256 tokens per request, EOS ignored, no detokenization |
-| logprobs | `-1` (full rows) for the check; `0` (the chosen token) for the bench |
+| draws | greedy (temperature 0) and seeded temperature 1 (seed `20261203 + i`); 256 tokens per request, EOS ignored, no detokenization |
+| logprobs | `-1` (full rows) or `0` (the chosen token) per check; `0` for the bench (greedy) |
 | engine | Model Runner V2, `max_model_len` 4096, `max_num_seqs` 128, `max_num_batched_tokens` 8192, chunked prefill off, prefix caching off, seed 0, BF16 |
 | KV cache | `kv_cache_memory_bytes` = 24 GiB / TP per GPU; `gpu_memory_utilization` 0.5 |
 | graphs | IsoExec: `FULL_AND_PIECEWISE` without torch.compile (`--eager`: `NONE`); native: vLLM's default (torch.compile + `FULL_AND_PIECEWISE`; `--eager`: `enforce_eager`) |
@@ -86,23 +90,27 @@ H100 (two GPUs):
 
 ```bash
 ISOEXEC_OP_CLASS=sm90_100 ISOEXEC_PIK_LEAVES=4 CUDA_VISIBLE_DEVICES=0,1 \
-  python -m isoexec.runtimes.vllm.e2e.run --arm isoexec --model $CKPT --tp 2 --out h100-iso-tp2
-CUDA_VISIBLE_DEVICES=0,1 python -m isoexec.runtimes.vllm.e2e.run --arm native --model $CKPT --tp 2 --out h100-native-tp2
+  python -m isoexec.runtimes.vllm.e2e.run --arm isoexec --model $CKPT --tp 2 --out h100-iso-tp2 \
+  --checks greedy:rows,greedy:ids,t1:rows,t1:ids
+CUDA_VISIBLE_DEVICES=0,1 python -m isoexec.runtimes.vllm.e2e.run --arm native --model $CKPT --tp 2 --out h100-native-tp2 \
+  --checks greedy:rows,t1:ids
 ```
 
 B200 (the same, with `ISOEXEC_OP_CLASS=sm100_90`; TP1 also fits on one B200):
 
 ```bash
 ISOEXEC_OP_CLASS=sm100_90 ISOEXEC_PIK_LEAVES=4 CUDA_VISIBLE_DEVICES=1,2 \
-  python -m isoexec.runtimes.vllm.e2e.run --arm isoexec --model $CKPT --tp 2 --out b200-iso-tp2
-CUDA_VISIBLE_DEVICES=1,2 python -m isoexec.runtimes.vllm.e2e.run --arm native --model $CKPT --tp 2 --out b200-native-tp2
+  python -m isoexec.runtimes.vllm.e2e.run --arm isoexec --model $CKPT --tp 2 --out b200-iso-tp2 \
+  --checks greedy:rows,greedy:ids,t1:rows,t1:ids
+CUDA_VISIBLE_DEVICES=1,2 python -m isoexec.runtimes.vllm.e2e.run --arm native --model $CKPT --tp 2 --out b200-native-tp2 \
+  --checks greedy:rows,t1:ids
 ```
 
 Compare on either host:
 
 ```bash
-python -m isoexec.runtimes.vllm.e2e.compare b200-iso-tp2 h100-iso-tp2        # goal: IDENTICAL
-python -m isoexec.runtimes.vllm.e2e.compare b200-native-tp2 h100-native-tp2  # the native engine's cross-hardware rate
+for k in 0 1 2 3; do python -m isoexec.runtimes.vllm.e2e.compare b200-iso-tp2:$k h100-iso-tp2:$k; done  # goal: IDENTICAL
+for k in 0 1; do python -m isoexec.runtimes.vllm.e2e.compare b200-native-tp2:$k h100-native-tp2:$k; done  # native rate
 ```
 
 Send the whole `OUT` directories (`manifest.json` + `requests.jsonl`). The first run on a host compiles the
@@ -114,7 +122,8 @@ workers to the front end, so it runs slower than generation alone.
 Each gate compares two isoexec-arm directories and must print `IDENTICAL`:
 
 * across a restart: the same command twice;
-* within an engine: `--check-repeats 2`, then `compare OUT OUT:1`;
+* within an engine: the same check twice in `--checks`, then `compare OUT:0 OUT:K`;
+* the head against the gathered path: `greedy:rows` against `greedy:ids` (and `t1:rows` against `t1:ids`);
 * TP: `--tp 1` against `--tp 2`;
 * devices: a different GPU or GPU order (`CUDA_VISIBLE_DEVICES=2,1`);
 * batch composition: `--concurrency 16` and `--concurrency 1 --requests 32` against the default 128;
