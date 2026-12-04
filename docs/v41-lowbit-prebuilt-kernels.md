@@ -17,7 +17,7 @@ At TP4/EP4 with 4,096 rows per launch, the engine's list holds 15 signatures and
 
 Add these exports to the IsoExec node environment on every node, and substitute the run's values. The engine values are the engines' `tensor_parallel_size`, EP degree, `max_num_batched_tokens` and `max_num_seqs`. The store is keyed by toolchain and source bytes, never by host or path, so the four nodes share one store on the shared mount.
 
-**The trainer's side applies after the trainer-int merge.** Until the low-bit trainer lands in `v4.1_lowbit_int`, leave the trainer line below commented out, and seal only the `serve` point in step 4. The trainer values are the trainer's Megatron TP and EP degrees (4:32 on the four nodes) and the bound the trainer runs with, which is the largest number of rows it warms its kernels to. Leave that bound derived. SkyRL derives it as max(budget × align(tp, cp), longest). Here the budget is `trainer.max_tokens_per_microbatch`, align(tp, cp) is SkyRL's per-sequence THD alignment (4 at TP4 without context parallelism), and longest is the aligned prompt plus generation length. At TP4 with a budget of 1,536 tokens the bound is 6,144 rows. The budget caps the tokens a microbatch packs, but the alignment pads each of its sequences by up to align − 1 tokens. A bound declared with `isoexec.trainer_capture_max_tokens` must therefore be at least the budget plus (align − 1) times the largest number of sequences in a microbatch, or the trainer's export guard refuses a full microbatch. Pass the same bound to the sweep as `--trainer-max-tokens`. The trainer's attention projections run on the right-padded view of a microbatch (its sequences times the longest of them), which the budget does not cap. A view above the bound attends in contiguous runs of its sequences, each within the bound and with the same bits, so no microbatch that SkyRL forms compiles after the warm.
+**The trainer's side.** The trainer values are the trainer's Megatron TP and EP degrees (4:32 on the four nodes) and the bound the trainer runs with, which is the largest number of rows it warms its kernels to. Leave that bound derived. SkyRL derives it as max(budget × align(tp, cp), longest). Here the budget is `trainer.max_tokens_per_microbatch`, align(tp, cp) is SkyRL's per-sequence THD alignment (4 at TP4 without context parallelism), and longest is the aligned prompt plus generation length. At TP4 with a budget of 1,536 tokens the bound is 6,144 rows. The budget caps the tokens a microbatch packs, but the alignment pads each of its sequences by up to align − 1 tokens. A bound declared with `isoexec.trainer_capture_max_tokens` must therefore be at least the budget plus (align − 1) times the largest number of sequences in a microbatch, or the trainer's export guard refuses a full microbatch. Pass the same bound to the sweep as `--trainer-max-tokens`. The trainer's attention projections run on the right-padded view of a microbatch (its sequences times the longest of them), which the budget does not cap. A view above the bound attends in contiguous runs of its sequences, each within the bound and with the same bits, so no microbatch that SkyRL forms compiles after the warm.
 
 ```bash
 export CODE=/shared/project/v41-code/IsoExec PY=/local/isoexec-runtime/venv/bin/python
@@ -26,8 +26,8 @@ export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt"
 SWEEP=(-m isoexec.models.deepseek_v4_1_flash.prebuilt_sweep --config "$CKPT/config.json"
        --recipe sm100_lowbit_native --dir "$ISOEXEC_PREBUILT_DIR"
        --engine 4:4 --max-num-batched-tokens 4096 --max-num-seqs 128)    # engine TP:EP and its step bound
-# after the trainer-int merge only: the trainer's TP:EP and the bound it runs with (derived, 1536 x 4 at TP4)
-# SWEEP+=(--trainer 4:32 --trainer-max-tokens 6144)
+# the trainer's TP:EP and the bound it runs with (derived, 1536 x 4 at TP4)
+SWEEP+=(--trainer 4:32 --trainer-max-tokens 6144)
 # the torch extensions the V4.1 engine and trainer load (python -m isoexec.ops.prebuilt list: every label)
 LABELS=deep_gemm_C,deepgemm_mega_ep_io,deepseek_v41_rows,detreduce_sm100,digest_sm100,dsa_attn,dsa_bwd,dsa_dualrail,dsa_indexer
 LABELS=$LABELS,dsa_mqa,dsa_prims,dsa_topk,engram_sm100,fused_sm100,logprobs_sm100,logprobs_sm100_sampler,mhc_sm100
@@ -62,7 +62,7 @@ CUDA_VISIBLE_DEVICES=0 ISOEXEC_PREBUILT_ONLY=1 "$PY" "${SWEEP[@]}" --replay
 Before the real run, export `ISOEXEC_DG_JIT_SEAL=serve,train` in the IsoExec node environment before `ray start`. Then run one short IsoExec launch of the recipe, for example one update at a small batch, and remove the export afterwards. The seal sets two points:
 
 - **`serve`:** an engine refuses any DeepGEMM or Triton compile after vLLM's warm-up and graph capture.
-- **`train`:** a trainer refuses any compile after its preparation, that is, after its kernel warm and its checkpoint load. This point applies after the trainer-int merge; until then, export `ISOEXEC_DG_JIT_SEAL=serve`.
+- **`train`:** a trainer refuses any compile after its preparation, that is, after its kernel warm and its checkpoint load.
 
 A refused compile fails with `ISOEXEC_DG_JIT_SEALED` and names the kernel. Such a failure means the derived lists miss that kernel: report it, with the log line, before the real run.
 
