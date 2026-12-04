@@ -1701,6 +1701,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "ownership switch for the relations (head dim 256, sm_100a): -1 never, 0 auto, 2 / 4 / 8 / 16 = a cluster of that\n"
         "many CTAs per work item (split leaf) on every call");
 #endif
+#if DECODE_BLACKWELL && defined(HETERO_SPLIT_STRESS)
+  m.def("set_split_stress", [](int64_t mask, int64_t seed) {  // test builds: split.cuh SPLIT_DELAY roles, seed
+    const unsigned v[2] = {unsigned(mask), unsigned(seed)};
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(hetero_attn_decode::split::g_split_stress, v, sizeof(v)));
+  });
+#endif
 #if DECODE_BLACKWELL && defined(HETERO_SPLIT_PROF)
   m.def("split_prof", []() {
     auto t = torch::empty({12, 16, 256}, torch::dtype(torch::kInt64));

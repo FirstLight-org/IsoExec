@@ -7,7 +7,7 @@
 },
 "provenance": {
 "basis": {
-"b200_twin_hashes_equal": "1098/1098 (B200 at 54ba3ecc = 47d9f5cd before its rebase, kernel-tree digest 957415bf9c626d2ed6b70bbf, digest guard lifted, against these H100 hashes at all 6 spans)",
+"b200_twin_hashes_equal": "1098/1098 (B200 at het/attn-perf after 5fdaf292, kernel-tree digest aa15907827513404f8aae55d: test_h100_twin_gpu scenarios against these H100 hashes at all 6 spans, 1290 checks, 0 failed)",
 "built_on": "the B200 host without a GPU (CUDA_VISIBLE_DEVICES empty): each tree's three sm_90a extensions",
 "claim": "sm_90a SASS identical",
 "functions": 62,
@@ -16,12 +16,12 @@
 "sass_identical_functions": 62,
 "toolkit": "CUDA 13.0 (nvcc V13.0.88), torch 2.14.0+cu130",
 "tree_a": "41df70e4: its kernel-tree digest 088bf74aa25f40dcfffd5002 (recipe digest 24c9d09d61daddfc58a27393) is the one the H100 bundle was written under (attn2_wgmma 34, attn2_decode 18, attn2_reference 10 functions)",
-"tree_b": "79379f75: the kernel trees of 47d9f5cd and fe06739d, kernel-tree digest 957415bf9c626d2ed6b70bbf (recipe digest 06c3abd517c49faac75e6cf0)"
+"tree_b": "het/attn-perf after 5fdaf292 (split leaf: max-slot free with the mready ring sized by the M warp's lead, parallel max tests, 8-tile PV batches at C = 16, parallel barrier init, the stress build), kernel-tree digest aa15907827513404f8aae55d (recipe digest 0cbb9cf2b96d33367d21238c)"
 },
 "hashes_rerun_on_h100": false,
-"note": "RE-KEYED, NOT RE-RUN ON H100. The output hashes in `spans` (every policy span and 8192) were written on H100 under kernel-tree digest `written_under_digest` (`recipe.sources`); on 2026-12-03 only `recipe.sources` was changed, on the B200 host, to the digest of the trees after the sm_100a-only decode / prefill changes (028cbb6b, aed480d9, 6adc26c1, 1820d99a, 47d9f5cd; recipe digest 06c3abd517c49faac75e6cf0), which compile none of those changes into the sm_90a build. The hashes stand on `basis`. A Hopper run of hetero_attn/corpus.py --write replaces the bundle and drops this note.",
+"note": "RE-KEYED, NOT RE-RUN ON H100. The output hashes in `spans` (every policy span and 8192) were written on H100 under kernel-tree digest `written_under_digest` (`recipe.sources`); on 2026-12-03 only `recipe.sources` was changed, on the B200 host, to the digest of the trees after the sm_100a-only decode / prefill changes (028cbb6b, aed480d9, 6adc26c1, 1820d99a, 47d9f5cd, then the split leaf's ring changes on het/attn-perf after 5fdaf292; recipe digest 0cbb9cf2b96d33367d21238c), which compile none of those changes into the sm_90a build. The hashes stand on `basis`. A Hopper run of hetero_attn/corpus.py --write replaces the bundle and drops this note.",
 "rekeyed_on": "2026-12-03",
-"rekeyed_to_digest": "957415bf9c626d2ed6b70bbf",
+"rekeyed_to_digest": "aa15907827513404f8aae55d",
 "written_under_digest": "088bf74aa25f40dcfffd5002"
 },
 "recipe": {
@@ -34,7 +34,7 @@
 "256": 64
 },
 "recipe": "hetero_attn_segtree_v2",
-"sources": "957415bf9c626d2ed6b70bbf",
+"sources": "aa15907827513404f8aae55d",
 "variant": "mufu",
 "version": 2
 },

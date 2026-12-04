@@ -24,19 +24,21 @@
 // Per tile u, its owner broadcasts the row maxima (64 B, slot u % kRM of every CTA's max ring), then the row sums,
 // alpha and the block's rows of P (128 B + 144 B per row, slot u % kR of every CTA's exchange ring),
 // as cp.async.bulk shared::cta -> shared::cluster with completion on the receiver's mbarrier. Each CTA frees an
-// exchange slot by one arrival per PV warp on the owner's mbarrier once they are done with the tile; the owner
-// writes tile u's maxima only once tile u - kR is free everywhere, which also bounds every reader of the
-// max ring (kRM = 2 kR >= kR + C). Integer arrivals only; no value is ever combined across CTAs.
+// exchange slot by one arrival per PV warp on the owner's mbarrier once they are done with the tile, and a max ring
+// slot by one arrival of its M warp once it has read the maxima; the owner writes tile u's maxima once every CTA has
+// read tile u - kRM's, so the lazy-max chain (and the owners' p, P) run up to kRM tiles ahead of the PV warps, which
+// wait only for the exchange ring. Integer arrivals only; no value is ever combined across CTAs.
 //
-// The PV warps meet a barrier once per batch of kBt tiles: the R warp waits for a batch's exchange slots and V
-// slices and arrives on its `ready` barrier; after a batch the PV warps arrive on its `pvdone` barrier (the V warp
+// The PV warps meet a barrier once per batch of kBt tiles (8 at C = 16, 4 at C = 4 and 8, 2 at C = 2): the R warp
+// waits for a batch's exchange slots and V slices and arrives on its `ready` barrier; after a batch the PV warps arrive on its `pvdone` barrier (the V warp
 // then refills the batch's V slots, a lane per tile) and free its exchange slots at their owners (remote arrivals).
 // Inside a batch the PV warps run a software pipeline: while tile u's four K16 updates are in flight they load tile
 // u + 1's P, V fragments, alpha and row sums.
 //
 // Warps: 0-3 S and 4-7 E (columns [16 w, 16 w + 16) of an own tile, as the leaf's warp w), 8-11 PV (feature blocks
-// of the CTA's slice), 12 M (lazy-max chain, in batches of the tiles whose maxima have landed), 13 K (TMA of the
-// own tiles' K; their row maxima, sent before the next K load), 14 V TMA, 15 R (batch readiness).
+// of the CTA's slice), 12 M (lazy-max chain, in batches of the tiles whose maxima have landed, tested a lane per
+// tile), 13 K (TMA of the own tiles' K; their row maxima, sent before the next K load), 14 V TMA, 15 R (batch
+// readiness). Every ring's capacity, and why no wait can hang, is argued at SCfg's static_asserts.
 #pragma once
 
 namespace split {
@@ -56,12 +58,13 @@ struct SCfg {
   static constexpr int kPvWarps = NB >= 4 ? 4 : NB;       // PV warps with work
   static constexpr int kNbw = NB / kPvWarps;              // n8 blocks per PV warp
   static constexpr int kVBytes = kT * FS * 2;             // one tile's V slice
-  static constexpr int kBt = C >= 4 ? 4 : 2;              // tiles per PV batch
-  static constexpr int kVS = C >= 16 ? 28 : C == 8 ? 20 : C == 4 ? 12 : 6;  // V ring slots (kVB batches)
+  static constexpr int kBt = C >= 16 ? 8 : C >= 4 ? 4 : 2;  // tiles per PV batch
+  static constexpr int kVS = C >= 16 ? 24 : C == 8 ? 20 : C == 4 ? 12 : 6;  // V ring slots (kVB batches)
   static constexpr int kVB = kVS / kBt;                   // V ring / pvdone ring, in batches
   static constexpr int kKS = 2;                           // K ring (32 KiB slots, own tiles)
   static constexpr int kR = C >= 16 ? 32 : C == 8 ? 24 : 16;  // exchange ring slots (a multiple of C and kBt)
-  static constexpr int kRM = 2 * kR;                      // max ring slots (>= kR + C)
+  static constexpr int kRM = 2 * kR;                      // max ring slots; bias / alpha slots
+  static constexpr int kMR = kR / C > kQ ? kR : kRM;      // mready slots (more than kQ per owner: see below)
   static constexpr int kG = 8;                            // M warp batch (most tiles per batch)
   // V slice layout: FS >= 64: FS / 64 boxes [64 keys][64 dims] 128-byte swizzle (kv_off); FS = 32 / 16: one box
   // [64 keys][FS dims], 64- / 32-byte swizzle.
@@ -76,20 +79,67 @@ struct SCfg {
   static constexpr size_t kOffA = kOffB + size_t(kRM) * 16 * 4;          // alpha [kRM][16] (own tiles)
   static constexpr size_t kOffMf = kOffA + size_t(kRM) * 16 * 4;         // final M [16] (M warp -> PV warps)
 #ifdef HETERO_SPLIT_PROF
-  static constexpr int kProfE = 12, kProfT = C >= 8 ? 24 : 64;  // profile stamps [kProfE][kProfT tiles] u32 (prof builds)
+  // profile stamps [kProfE][kProfT tiles] u32 (prof builds; C = 8 has 128 bytes to spare)
+  static constexpr int kProfE = 12, kProfT = C == 8 ? 2 : C == 16 ? 24 : 64;
   static constexpr size_t kOffProf = kOffMf + 16 * 4;
   static constexpr size_t kOffBar = kOffProf + kProfE * kProfT * 4;
 #else
   static constexpr size_t kOffBar = kOffMf + 16 * 4;
 #endif
-  // kfull[kKS] kempty[kKS] vfull[kVS] pvdone[kVB] ready[kVB] xmx[kRM] xp[kR] xfree[kR] mready[kR]
-  // sfull[kQ] sempty[kQ] redfull[2 kKS]
-  static constexpr int kBars = 2 * kKS + kVS + 2 * kVB + kRM + 3 * kR + 2 * kQ + 2 * kKS;
+  // kfull[kKS] kempty[kKS] vfull[kVS] pvdone[kVB] ready[kVB] xmx[kRM] xp[kR] xfree[kR] mready[kMR]
+  // sfull[kQ] sempty[kQ] redfull[2 kKS] mfree[kRM / C] (the max ring slots of the own tiles)
+  static constexpr int kBars = 2 * kKS + kVS + 2 * kVB + kRM + 2 * kR + kMR + 2 * kQ + 2 * kKS + kRM / C;
+  /** Arrivals that complete a phase of barrier i (layout order above): thread i initialises barrier i. */
+  __host__ __device__ static constexpr int bar_count(int i) {
+    constexpr int a = 2 * kKS, b = a + kVS, c = b + kVB, d = c + kVB + kRM + kR, e = d + kR, f = e + kMR;
+    return i < kKS ? 1 : i < a ? 4 : i < b ? 1 : i < c ? kPvWarps : i < d ? 1 : i < e ? C * kPvWarps : i < f ? 1
+         : i < f + 2 * kQ + 2 * kKS ? 4 : C;
+  }
   static constexpr size_t kSmem = kOffBar + 8 * kBars + 1024;
-  static_assert(kSmem <= 232448, "split leaf shared memory");
-  static_assert(kBt % 2 == 0 && kR % C == 0 && kR > kG && kR >= 2 * kBt && kR % kBt == 0 && kVS % kBt == 0 &&
-                    kVB >= 2 && kR >= kQ * C,
-                "exchange / V rings");
+  // the opt-in limit (227 KiB) less the kernel's static shared memory (hyb_red): launches above 231424 bytes fail
+  static_assert(kSmem <= 232448 - 1024, "split leaf shared memory");
+  static_assert(kBars <= kThreads, "one barrier per initialising thread");
+  // ---- Ring capacities. Each ring is a slot array with one "full" mbarrier per slot (phase k of slot s completes
+  //      for the k-th use of the slot) and, where it has one, a "free" mbarrier. A parity wait is exact only if the
+  //      slot's next phase cannot complete before the waiter has waited for this one, and a slot may be rewritten
+  //      only after its last reader is done. Below, for every producer -> consumer pair, the bound that gives both.
+  //      Tiles u are the item's; own tile i of a CTA is u = rank + i C.
+  //   K (kKS slots, kfull / kempty; K warp TMA -> S warps): own tile i + kKS goes into slot i % kKS after kempty(i),
+  //     which the S warps arrive on after kfull(i) and their last read of the slot.
+  //   partial maxima (2 kKS, redfull; S warps -> K warp): own tile i + 2 kKS's maxima need its K, which the K warp
+  //     loads in its iteration i + kKS, after it read slot i % (2 kKS) in iteration i.
+  //   S stash (kQ, sfull / sempty; S warps -> E warps): own tile i's S is written after sempty(i - kQ), which the E
+  //     warps arrive on once they have read tile i - kQ's S, bias and alpha.
+  //   max ring (kRM, xmx in every CTA, mfree at the owner; the owner's K warp -> every CTA's M warp): tile u's maxima
+  //     are written (locally and into every peer) only after all C M warps arrived on mfree for tile u - kRM, which
+  //     each does after reading it; the M warp tests at most kG - 1 tiles past the one it waits for, whose previous
+  //     uses (kRM > kG tiles earlier) it has read already.
+  //   lead of the M warp over its CTA's E warps (no PV warp in between): the M warp steps own tile i only once
+  //     tile i's maxima exist; the S warps post them in their iteration i, after their iteration i - 1 waited for
+  //     sempty(i - 1 - kQ), i.e. after the E warps read own tile i - 1 - kQ's bias and alpha. So the M warp is at most
+  //     kQ + 1 own tiles ahead of the E warps' reads, which bounds the two rings it feeds them through:
+  //   mready (kMR, M warp -> E warps, one arrival): own tile i's arrival must follow the E warps' wait for own tile
+  //     i - kMR / C: kMR / C > kQ (kMR / C = kQ lets a phase complete twice before the E warps wait for it: a hang).
+  //   bias / alpha (kRM slots; M warp -> E warps): rewritten for own tile i + kRM / C after the E warps read own
+  //     tile i: kRM / C > kQ.
+  //   exchange (kR, xp in every CTA, xfree at the owner; the owner's E warps -> every CTA's PV warps): tile u's P is
+  //     written after xfree(u - kR), which every PV warp of every CTA arrives on after the batch holding tile u - kR;
+  //     xp(u)'s next phase needs xfree(u), i.e. comes after the R warp's wait for xp(u).
+  //   V (kVS = kVB batches, vfull / pvdone; V warp TMA -> PV warps): tile u + kVS is loaded after pvdone of tile u's
+  //     batch, after the R warp's wait for vfull(u). ready (kVB, R warp -> PV warps): batch j + kVB is ready only
+  //     with V slices loaded after pvdone(j), i.e. after the PV warps waited for ready(j).
+  //   PV look-ahead (kBt tiles a batch): in batch j the PV warps wait for batch j + 1 before they arrive on
+  //     pvdone(j) and free batch j's exchange slots, so batch j + 1 may need neither: its V slices need
+  //     pvdone(j + 1 - kVB) (kVB >= 2), its P need xfree for batch j + 1 - kR / kBt (kR >= 2 kBt). The rings hold
+  //     whole batches (kVS, kR multiples of kBt; kBt even: fragment buffers alternate across batches).
+  //   Every other wait (maxima, mready, P, V, K) is for an earlier tile than any its producer waits for, so no wait
+  //   cycle remains. hetero_attn/split_stress.py runs every C under random per-role delays (HETERO_SPLIT_STRESS),
+  //   with a watchdog on every wait.
+  static_assert(kKS >= 1 && kQ >= 1 && kRM % C == 0 && kRM > kG && kG <= 32, "K, stash and max rings");
+  static_assert(kMR % C == 0 && kMR / C > kQ && kRM / C > kQ, "mready and bias / alpha rings (the M warp's lead)");
+  static_assert(kBt % 2 == 0 && 2 * kBt <= 32 && kR % C == 0 && kR % kBt == 0 && kR >= 2 * kBt && kVS % kBt == 0 &&
+                    kVB >= 2,
+                "exchange and V rings (PV batches)");
 };
 
 __device__ __forceinline__ uint32_t cta_rank() {
@@ -140,15 +190,8 @@ __device__ __forceinline__ float lds_f32(uint32_t a) {
   asm volatile("ld.shared.f32 %0, [%1];\n" : "=f"(v) : "r"(a));
   return v;
 }
-/** Blocking wait for the phase of parity `par` of local mbarrier `bar`. The suspend-time hint lets a waiting warp
- *  sleep until the phase completes instead of re-polling: 15 warps poll otherwise, and their polls queue in front of
- *  the PV warps' barrier operations. */
-__device__ __forceinline__ void swait(uint32_t bar, uint32_t par) {
-  asm volatile(
-      "{\n\t.reg .pred P;\n"
-      "SW_%=:\n\t"
-      "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1, %2;\n\t"
-      "@!P bra SW_%=;\n}\n" ::"r"(bar), "r"(par), "r"(0x989680u) : "memory");
+__device__ __forceinline__ void sts_f32(uint32_t a, float v) {
+  asm volatile("st.shared.f32 [%0], %1;\n" ::"r"(a), "f"(v) : "memory");
 }
 /** Non-blocking: the phase of parity `par` of local mbarrier `bar` has completed (1) or not (0). */
 __device__ __forceinline__ uint32_t mbar_test1(uint32_t bar, uint32_t par) {
@@ -160,6 +203,48 @@ __device__ __forceinline__ uint32_t mbar_test1(uint32_t bar, uint32_t par) {
       : "=r"(ok) : "r"(bar), "r"(par) : "memory");
   return ok;
 }
+#ifdef HETERO_SPLIT_STRESS
+// Test builds only (hetero_attn/split_stress.py; never the shipped extension): every wait has a watchdog, and each
+// role can be held back by pseudo-random delays, so the rings run to their bounds in every combination (SCfg).
+// Roles (bits of the mask): 0 S warps, 1 E warps before mready, 2 E warps before xfree, 3 M warp, 4 K warp, 5 PV
+// warps at a batch's end, 6 R and V warps.
+__device__ unsigned g_split_stress[2];  // [0] mask of delayed roles (SPLIT_DELAY), [1] seed
+/** Wait with a watchdog: a phase that has not completed after 2^32 cycles traps the grid (a hang, reported). */
+__device__ __forceinline__ void swait(uint32_t bar, uint32_t par) {
+  const long long t0 = clock64();
+  while (!mbar_test1(bar, par)) {
+    if (clock64() - t0 > (1ll << 32)) {
+      printf("split leaf watchdog: block (%d,%d,%d) thread %d, barrier +%u parity %u\n", int(blockIdx.x),
+             int(blockIdx.y), int(blockIdx.z), int(threadIdx.x), bar & 0x3ffffu, par);
+      asm volatile("trap;");
+    }
+  }
+}
+/** Delay role `role` (bit of g_split_stress[0]) at tile `u`: mostly 0-255 cycles, one in eight up to 16383. */
+__device__ __forceinline__ void stress_delay(int role, int u) {
+  if (!((g_split_stress[0] >> role) & 1u)) return;
+  unsigned h = g_split_stress[1] ^ (unsigned(role) * 0x9E3779B9u) ^ (unsigned(u) * 0x85EBCA6Bu) ^
+               (unsigned(blockIdx.x) * 0xC2B2AE35u) ^ (unsigned(blockIdx.y) * 0x27D4EB2Fu) ^
+               (unsigned(blockIdx.z) * 0x165667B1u);
+  h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+  const long long cyc = (h & 7u) == 0 ? (h >> 3) & 16383u : (h >> 3) & 255u;
+  const long long t = clock64();
+  while (clock64() - t < cyc) {}
+}
+#define SPLIT_DELAY(role, u) stress_delay(role, u)
+#else
+/** Blocking wait for the phase of parity `par` of local mbarrier `bar`. The suspend-time hint lets a waiting warp
+ *  sleep until the phase completes instead of re-polling: 15 warps poll otherwise, and their polls queue in front of
+ *  the PV warps' barrier operations. */
+__device__ __forceinline__ void swait(uint32_t bar, uint32_t par) {
+  asm volatile(
+      "{\n\t.reg .pred P;\n"
+      "SW_%=:\n\t"
+      "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1, %2;\n\t"
+      "@!P bra SW_%=;\n}\n" ::"r"(bar), "r"(par), "r"(0x989680u) : "memory");
+}
+#define SPLIT_DELAY(role, u) do { } while (0)
+#endif
 #ifdef HETERO_SPLIT_PROF
 __device__ long long g_split_prof[12][16][256];  // [event][rank][tile] clock64 (cluster 0 only)
 // Stamps go to shared memory (a global store before an mbarrier arrive would stall the arrive's release) and
@@ -229,22 +314,16 @@ __global__ void __launch_bounds__(kThreads, 1)
   const uint32_t kfull = bar0, kempty = kfull + 8 * kKS, vfull = kempty + 8 * kKS, pvdone = vfull + 8 * kVS;
   const uint32_t ready = pvdone + 8 * kVB, xmx = ready + 8 * kVB, xp = xmx + 8 * kRM, xfree = xp + 8 * kR;
   const uint32_t mready = xfree + 8 * kR;
-  const uint32_t sfull = mready + 8 * kR, sempty = sfull + 8 * kQ, redfull = sempty + 8 * kQ;
+  const uint32_t sfull = mready + 8 * S::kMR, sempty = sfull + 8 * kQ, redfull = sempty + 8 * kQ;
+  const uint32_t mfree = redfull + 8 * (2 * kKS);  // own tile u's max ring slot: mfree[(u % kRM) / C]
   auto xslot = [&](int s) { return smem + S::kOffX + size_t(s) * kXBytes; };
 
   const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31, g = lane >> 2, qd = lane & 3;
-  if (tid == 0) {
-    for (int i = 0; i < kKS; ++i) { mbar_init(kfull + 8 * i, 1); mbar_init(kempty + 8 * i, 4); }
-    for (int i = 0; i < kVS; ++i) mbar_init(vfull + 8 * i, 1);
-    for (int i = 0; i < kVB; ++i) { mbar_init(pvdone + 8 * i, S::kPvWarps); mbar_init(ready + 8 * i, 1); }
-    for (int i = 0; i < kRM; ++i) mbar_init(xmx + 8 * i, 1);
-    for (int i = 0; i < kR; ++i) {
-      mbar_init(xp + 8 * i, 1);
-      mbar_init(xfree + 8 * i, C * S::kPvWarps);  // one arrival per PV warp of every CTA
-      mbar_init(mready + 8 * i, 1);
-    }
-    for (int i = 0; i < kQ; ++i) { mbar_init(sfull + 8 * i, 4); mbar_init(sempty + 8 * i, 4); }
-    for (int i = 0; i < 2 * kKS; ++i) mbar_init(redfull + 8 * i, 4);  // one arrival per S warp
+  // Thread i initialises barrier i (S::bar_count: one arrival per S / E warp, per PV warp (pvdone), per PV warp of
+  // every CTA (xfree), per CTA's M warp (mfree), else one): in parallel, as one thread's ~200 serial inits took
+  // ~3500 cycles at C = 16.
+  if (tid < S::kBars) {
+    mbar_init(bar0 + 8 * tid, S::bar_count(tid));
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
 #ifdef HETERO_SPLIT_PROF
@@ -275,13 +354,13 @@ __global__ void __launch_bounds__(kThreads, 1)
         //      -> every CTA. The S warps write partial-maxima slot i % (2 kKS) again for own tile i + 2 kKS, whose
         //      K this warp loads (iteration i + kKS) after it has read the slot here.
         const int sm = u % kRM, rs = i % (2 * kKS);
+        SPLIT_DELAY(4, u);
         swait(redfull + 8 * rs, uint32_t((i / (2 * kKS)) & 1));
-        // Every CTA's M warp has read tile u - kRM's maxima (max ring slot u % kRM): implied once every PV warp is
-        // done with own tile u - kR (its xfree arrivals come here; the E warps wait for the same phase). A CTA's PV
-        // warps need the P of that CTA's own tiles <= u - kR, whose E warps waited for its M warp, which reads the
-        // maxima in order: it is past tile u - kR - C + 1 >= u - kRM. The slot's next phase is tile u's, which
-        // cannot complete before these maxima exist, so the parity wait never sees a later phase.
-        if (u >= kR) swait(xfree + 8 * (u % kR), uint32_t(((u / kR) - 1) & 1));
+        // Every CTA's M warp has read tile u - kRM's maxima (max ring slot u % kRM; tile u - kRM is an own tile
+        // too): their C arrivals on mfree[(u % kRM) / C]. The slot's next phase is tile u's, which cannot complete
+        // before these maxima exist, so the parity wait never sees a later phase. No PV warp is waited for here: the
+        // M warp's lead over the E warps is bounded by the S stash instead (SCfg: "lead of the M warp").
+        if (u >= kRM) swait(mfree + 8 * (sm / C), uint32_t(((u / kRM) - 1) & 1));
         const uint32_t ms = m_a + uint32_t(sm) * 64;
         if (lane < 16) {
           const float* rd = red + 64 * rs;
@@ -327,6 +406,7 @@ __global__ void __launch_bounds__(kThreads, 1)
           const int u = j * kBt + lane;
           KvCoord kc{};
           if (u + kVS < nt) kc = item_coord(p, si, b, (t0 + u + kVS) * kT);  // overlaps the wait
+          SPLIT_DELAY(6, u);
           swait(pvdone + 8 * (j % kVB), uint32_t((j / kVB) & 1));
           if (u + kVS < nt) load_v(u + kVS, kc);
         }
@@ -357,6 +437,7 @@ __global__ void __launch_bounds__(kThreads, 1)
       float sacc[kJw][4];
 #pragma unroll
       for (int jj = 0; jj < kJw; ++jj) sacc[jj][0] = sacc[jj][1] = sacc[jj][2] = sacc[jj][3] = 0.0f;
+      SPLIT_DELAY(0, u);
       swait(kfull + 8 * (i % kKS), uint32_t((i / kKS) & 1));
       if (tid == 0) SPLIT_STAMP(0, u);
       {
@@ -434,9 +515,10 @@ __global__ void __launch_bounds__(kThreads, 1)
                      "=f"(sacc[1][3]) : "r"(sa + 16) : "memory");
       }
       // ---- p, P for this warp's columns once the tile's lazy step is known (this CTA's M warp: bias and alpha,
-      //      slot u % kRM). The stash slot is released only after they are read: the M warp can then be at most
-      //      kQ C tiles ahead of this read (kRM, kR >= kQ C).
-      swait(mready + 8 * s, uint32_t((u / kR) & 1));
+      //      slot u % kRM). The stash slot is released only after they are read: the M warp is then at most kQ + 1
+      //      own tiles ahead of this read (SCfg: kMR / C, kRM / C > kQ).
+      SPLIT_DELAY(1, u);
+      swait(mready + 8 * (u % S::kMR), uint32_t((u / S::kMR) & 1));
       if (et == 0) SPLIT_STAMP(3, u);
       const float bias[2] = {bias_s[(u % kRM) * 16 + g], bias_s[(u % kRM) * 16 + g + 8]};
       const float alpha = et < 16 ? alpha_s[(u % kRM) * 16 + et] : 0.0f;
@@ -467,6 +549,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         sk = add_ftz(sk, __shfl_xor_sync(0xffffffffu, sk, 2));
         sk = add_ftz(sk, __shfl_xor_sync(0xffffffffu, sk, 4));
         // ---- exchange slot u % kR: free once every PV warp of every CTA is done with tile u - kR
+        SPLIT_DELAY(2, u);
         if (u >= kR) swait(xfree + 8 * s, uint32_t(((u / kR) - 1) & 1));
         uint16_t* pb = reinterpret_cast<uint16_t*>(xslot(s) + kXP);
 #pragma unroll
@@ -500,6 +583,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
       }
       __syncwarp();
+      SPLIT_DELAY(6, j * kBt);
       if (lane == 0) mbar_arrive(ready + 8 * (j % kVB));
     }
   } else if (warp_id == kWM) {  // ---- M warp: the lazy-max chain (lane = row) -> bias and alpha of the own tiles
@@ -507,16 +591,25 @@ __global__ void __launch_bounds__(kThreads, 1)
     st.init();
     const int rl = lane & 15;  // lanes 16..31 repeat rows 0..15 and store nothing
     // Batches: tile u0 (blocking), then the following tiles whose maxima have already landed (non-blocking, at most
-    // kG): a step is never held back by a later tile's maxima, and landed maxima are read together.
+    // kG): a step is never held back by a later tile's maxima, and landed maxima are read together. The landed
+    // tiles are tested at once, lane j testing tile u0 + 1 + j (one test costs about as much as a lazy step, and
+    // tested one after another they paced the chain at C = 16).
     for (int u0 = 0; u0 < nt;) {
+      SPLIT_DELAY(3, u0);
       swait(xmx + 8 * (unsigned(u0) % kRM), (unsigned(u0) / kRM) & 1u);
-      int n = 1;
-      while (n < S::kG && u0 + n < nt &&
-             mbar_test1(xmx + 8 * (unsigned(u0 + n) % kRM), (unsigned(u0 + n) / kRM) & 1u))
-        ++n;
+      int n;
+      {
+        const int uj = u0 + 1 + lane;
+        const bool landed = lane < S::kG - 1 && uj < nt &&
+                            mbar_test1(xmx + 8 * (unsigned(uj) % kRM), (unsigned(uj) / kRM) & 1u);
+        n = __ffs(~__ballot_sync(0xffffffffu, landed));  // 1 + the leading run of landed tiles
+      }
+      __syncwarp();  // memory ordering: every lane reads maxima whose landing another lane observed
       float mx[S::kG];
 #pragma unroll
-      for (int j = 0; j < S::kG; ++j) mx[j] = j < n ? mring[(unsigned(u0 + j) % kRM) * 16 + rl] : 0.0f;
+      for (int j = 0; j < S::kG; ++j) mx[j] = j < n ? lds_f32(m_a + 4 * ((unsigned(u0 + j) % kRM) * 16 + rl)) : 0.0f;
+      __syncwarp();  // every lane has read the batch's maxima: lane j frees tile u0 + j's max ring slot at its owner
+      if (lane < n) arrive_remote(mapa(mfree + 8 * (((unsigned(u0) + lane) % kRM) / C), (unsigned(u0) + lane) % C));
       if (lane == 0) SPLIT_STAMP(5, u0);
 #pragma unroll
       for (int j = 0; j < S::kG; ++j) {
@@ -525,12 +618,12 @@ __global__ void __launch_bounds__(kThreads, 1)
           const TileStep ts = lazy_step(st, mx[j], p.scale_log2);
           if (u % C == unsigned(rank)) {  // own tile: its E warps send alpha with the tile's P
             if (lane < 16) {
-              bias_s[(u % kRM) * 16 + lane] = ts.bias;
-              alpha_s[(u % kRM) * 16 + lane] = ts.alpha;
+              sts_f32(base + uint32_t(S::kOffB) + 4 * ((u % kRM) * 16 + lane), ts.bias);
+              sts_f32(base + uint32_t(S::kOffA) + 4 * ((u % kRM) * 16 + lane), ts.alpha);
             }
             __syncwarp();
             if (lane == 0) {
-              mbar_arrive(mready + 8 * (u % kR));
+              mbar_arrive(mready + 8 * (u % S::kMR));
               SPLIT_STAMP(8, u);
             }
           }
@@ -644,6 +737,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         lr[1] = add_ftz(mul_ftz(lr[1], cur.a[1]), cur.t[1]);
         mma_k(cur, 3);
       }
+      SPLIT_DELAY(5, j * kBt);
       __syncwarp();  // batch j is done (its fragments were consumed above): the V warp refills the batch's V slots;
                      // lane t frees tile t's exchange slot at its owner (after the local arrival, which would
                      // otherwise wait for the remote ones to complete)
