@@ -1,0 +1,508 @@
+{
+ "format": "isoexec-hetero-trace",
+ "version": 1,
+ "created_at": "2026-12-04T01:51:55Z",
+ "host": "k-8323a1e90000",
+ "model": {
+  "name": "Qwen3.6-27B-8f33b989",
+  "model_type": "qwen3_5",
+  "vocab": 248320,
+  "config_sha256": "69db4eb7196bc8190813231b3018ca05d8c2e3abc7b1af19d55c157af44a9d9c",
+  "weights_sha256": "453c0ca014d5dde12dc03983c0d985bed5a99ce83ee59a25eda467d58e175071",
+  "weights_bytes": 55563006400,
+  "weights_files": {
+   "model-00001-of-00015.safetensors": {
+    "size": 3968861352,
+    "sha256": "5f21d4e349aef6c74bedef7b3835dc8c11a16dd5ce72f4437e2284f1e83736e9"
+   },
+   "model-00002-of-00015.safetensors": {
+    "size": 3921677136,
+    "sha256": "03de44dc7e933025498d72f8d7ea32d5cde16eb7a85b35ff1fa49a737f4b2242"
+   },
+   "model-00003-of-00015.safetensors": {
+    "size": 3921677128,
+    "sha256": "5c3a68304dabeaa5a0eb70a5e383d2b8134997ef6d5c1e8afdcd236091c847f2"
+   },
+   "model-00004-of-00015.safetensors": {
+    "size": 3921677128,
+    "sha256": "ba8b0849cb4c4c97e674709bfe56a9c008d7563a68ac57120ceb2855a73a9944"
+   },
+   "model-00005-of-00015.safetensors": {
+    "size": 3921677112,
+    "sha256": "a5abc1d5e9583409193e2cd58a671a4ed98467a6eaf883cd4377e3cc02021c22"
+   },
+   "model-00006-of-00015.safetensors": {
+    "size": 3900710888,
+    "sha256": "160d914e2e4704a401a3eab9e9eec3380e5723a35981c9169bedfb82ea32e6d6"
+   },
+   "model-00007-of-00015.safetensors": {
+    "size": 3994391976,
+    "sha256": "0bcd0ce28c7d2cc6f5ab2c21902cd032fec0cc5f29e0897e3bb0967add388e47"
+   },
+   "model-00008-of-00015.safetensors": {
+    "size": 3879219776,
+    "sha256": "584a0ed8018d3b19ce8e533d08a460454650027901be6323b50b591da143dca6"
+   },
+   "model-00009-of-00015.safetensors": {
+    "size": 3921677136,
+    "sha256": "e7e3e1a17a2673340eb6bba95c3c6f07b12e7746ee738dde56551cbde27656f5"
+   },
+   "model-00010-of-00015.safetensors": {
+    "size": 3921677128,
+    "sha256": "e8934789f4742c11da88f937da84bdbb8764c8a7f7ebe9e7b056bcbd41b14285"
+   },
+   "model-00011-of-00015.safetensors": {
+    "size": 3921677136,
+    "sha256": "44e8fe06d2d609bf20b16b1d2f42348ca2dc99179721f76035ff50db678f9a8a"
+   },
+   "model-00012-of-00015.safetensors": {
+    "size": 3921677136,
+    "sha256": "33c5d7d18e1b3f661334dff736fc7d00561f1f1bb9d2970c669b40d2e582974e"
+   },
+   "model-00013-of-00015.safetensors": {
+    "size": 3995081848,
+    "sha256": "68db2ebb03231238c2a114f3642df967a970a1d96b029adc427838cb5cf7f27a"
+   },
+   "model-00014-of-00015.safetensors": {
+    "size": 3942652952,
+    "sha256": "26c114fb6d5d4131ab227552d489d7a97c8c958a9ed94f6d3d1584f6cfe4b9fb"
+   },
+   "model-00015-of-00015.safetensors": {
+    "size": 508670568,
+    "sha256": "b84b5b1315e865c9a19a444045d422a73e3e2e31ce3766797cffd3507c68c9c9"
+   }
+  }
+ },
+ "tokenizer": {
+  "files": {
+   "tokenizer.json": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+   "tokenizer_config.json": "a39230de929388c748904265340616449f3bdeeb324d99385c6243d0577f98ed",
+   "chat_template.jinja": "1b8361565cc35d47551d342214cff341c0f1a9685ce529c7ce31de0ed3616248",
+   "vocab.json": "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003",
+   "merges.txt": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+  },
+  "sha256": "90e95a142bb9f2b5b0e8f60aba45fcf7c8a117e0444c82c99f6e3515d24e1ff1"
+ },
+ "engine": {
+  "side": "sm90_100",
+  "twin_side": "sm100_90",
+  "fell_back": {},
+  "op_class_record": {
+   "twin_class": "hetero.sm90_100+sm100_90",
+   "recipes": {
+    "attention.core.gqa": {
+     "recipe": "hetero_attn_segtree_v2",
+     "impl": "hetero_attn_segtree_v2",
+     "version": 2,
+     "digest": "24c9d09d61daddfc58a27393"
+    },
+    "attention.gate": {
+     "recipe": "hetero_sigmoid_gate_v1",
+     "impl": "hetero_sigmoid_gate_v1",
+     "version": 1,
+     "digest": "5d5a652d59a5151d800c7ee6"
+    },
+    "conv.short": {
+     "recipe": "hetero_conv_v1",
+     "impl": "hetero_conv_v1",
+     "version": 1,
+     "digest": "f20d2284016c750b48240d5c"
+    },
+    "embed.lookup": {
+     "recipe": "hetero_embed_lookup_eager_v1",
+     "impl": "eager",
+     "version": 1,
+     "digest": "94404201bc800219a91f490e"
+    },
+    "gdn": {
+     "recipe": "hetero_gdn_cpr_v1",
+     "impl": "hetero_gdn_cpr_v1",
+     "version": 1,
+     "digest": "455ee363c51fbe3aae5163af"
+    },
+    "logprobs": {
+     "recipe": "hetero_online_leaf8_v1",
+     "impl": "hetero_online_leaf8_v1",
+     "version": 1,
+     "digest": "1fca7c2e071bee4ae5119001"
+    },
+    "logprobs.draw": {
+     "recipe": "hetero_gumbel_lowcol_v1",
+     "impl": "hetero_gumbel_lowcol_v1",
+     "version": 1,
+     "digest": "e3ab87a13928d0cea46213a0"
+    },
+    "mlp.act": {
+     "recipe": "hetero_silu_mul_v1",
+     "impl": "hetero_silu_mul_v1",
+     "version": 1,
+     "digest": "a9ea0641ce0edb437b4d4b6a"
+    },
+    "mm": {
+     "recipe": "hetero_gemm_segtree_v1",
+     "impl": "hetero_gemm_segtree_v1",
+     "version": 1,
+     "digest": "b146c86d2b940aaad7f1a46f"
+    },
+    "norms.gated_out": {
+     "recipe": "hetero_rms_lanes32_v1",
+     "impl": "hetero_rms_v1",
+     "version": 1,
+     "digest": "0f933acc7bdd365a6f16cb9b"
+    },
+    "norms.qk": {
+     "recipe": "hetero_qk_norm_rope_v1",
+     "impl": "hetero_qk_norm_rope_v1",
+     "version": 1,
+     "digest": "89e4693e0d38b7a007ea9162"
+    },
+    "norms.rms": {
+     "recipe": "hetero_rms_lanes32_v1",
+     "impl": "hetero_rms_v1",
+     "version": 1,
+     "digest": "0f933acc7bdd365a6f16cb9b"
+    },
+    "residual.add": {
+     "recipe": "hetero_residual_add_eager_v1",
+     "impl": "eager",
+     "version": 1,
+     "digest": "3b156b8425a522bac82c794e"
+    },
+    "rope.apply": {
+     "recipe": "hetero_qk_norm_rope_v1",
+     "impl": "hetero_qk_norm_rope_v1",
+     "version": 1,
+     "digest": "89e4693e0d38b7a007ea9162"
+    }
+   },
+   "d_max": 4,
+   "incomplete": false
+  },
+  "function_flags": {
+   "ISOEXEC": "1",
+   "VLLM_BATCH_INVARIANT": "1",
+   "ISOEXEC_GDN": "1",
+   "ISOEXEC_GDN_KERNEL": "cpr",
+   "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+   "ISOEXEC_PIK": "1",
+   "ISOEXEC_PIK_LEAVES": "4",
+   "ISOEXEC_OP_CLASS_INCOMPLETE": "0",
+   "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+   "CUBLASLT_WORKSPACE_SIZE": "1"
+  },
+  "isoexec": {
+   "commit": "c18300fecaed7810c65966ad3c0e55170f74ef62",
+   "isoexec_tree": "066c3f356b0d71d3f7b788e77c307c8c49786243",
+   "isoexec_dirty": true,
+   "root": "/mnt/local_storage/work/hetero-trace"
+  },
+  "vllm_version": "0.33.0",
+  "versions": {
+   "torch": "2.14.0+cu130",
+   "vllm": "0.33.0",
+   "megatron-core": "0.21.0+ed9c2c8c1",
+   "megatron-bridge": "0.8.0+7171584b",
+   "transformer-engine": "2.19.0",
+   "transformers": "5.22.0",
+   "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+   "numpy": "2.3.5",
+   "triton": "3.8.0",
+   "nvidia-nccl-cu13": "2.30.7"
+  },
+  "parallelism": {
+   "tensor_parallel_size": 2,
+   "pipeline_parallel_size": 1,
+   "data_parallel_size": 1,
+   "enable_expert_parallel": false,
+   "prefill_context_parallel_size": 1,
+   "decode_context_parallel_size": 1,
+   "distributed_executor_backend": "mp",
+   "world_size": 2
+  },
+  "resolved": {
+   "parallel": {
+    "tensor_parallel_size": 2,
+    "pipeline_parallel_size": 1,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": false,
+    "prefill_context_parallel_size": 1,
+    "decode_context_parallel_size": 1,
+    "distributed_executor_backend": "mp",
+    "world_size": 2
+   },
+   "use_v2_model_runner": true,
+   "compilation": {
+    "mode": "0",
+    "cudagraph_mode": "FULL_AND_PIECEWISE",
+    "cudagraph_capture_sizes": [
+     1,
+     2,
+     4,
+     8,
+     16,
+     24,
+     32,
+     40,
+     48,
+     56,
+     64,
+     72,
+     80,
+     88,
+     96,
+     104,
+     112,
+     120,
+     128,
+     136,
+     144,
+     152,
+     160,
+     168,
+     176,
+     184,
+     192,
+     200,
+     208,
+     216,
+     224,
+     232,
+     240,
+     248,
+     256
+    ]
+   },
+   "model": {
+    "architectures": [
+     "VllmModel"
+    ],
+    "max_model_len": 1164,
+    "logprobs_mode": "raw_logprobs",
+    "dtype": "torch.bfloat16"
+   },
+   "cache": {
+    "enable_prefix_caching": false
+   },
+   "scheduler": {
+    "enable_chunked_prefill": false,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 128
+   },
+   "attention_backend": "AttentionBackendEnum.CUSTOM"
+  },
+  "devices": [
+   "NVIDIA H100 80GB HBM3"
+  ],
+  "workers": [
+   {
+    "host": "k-8323a1e90000",
+    "pid": 2589951,
+    "device": "NVIDIA H100 80GB HBM3",
+    "capability": [
+     9,
+     0
+    ],
+    "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+    "isoexec_module_count": 335,
+    "isoexec_file": "/mnt/local_storage/work/hetero-trace/isoexec/__init__.py",
+    "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+   },
+   {
+    "host": "k-8323a1e90000",
+    "pid": 2589952,
+    "device": "NVIDIA H100 80GB HBM3",
+    "capability": [
+     9,
+     0
+    ],
+    "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+    "isoexec_module_count": 335,
+    "isoexec_file": "/mnt/local_storage/work/hetero-trace/isoexec/__init__.py",
+    "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+   }
+  ],
+  "logprob_path": [
+   {
+    "logprobs": {
+     "full_calls": 0,
+     "full_rows": 0,
+     "sampled_calls": 0,
+     "tokens": 0,
+     "declined": 0
+    },
+    "v2_gather": {
+     "calls": 0,
+     "full_rows": 0,
+     "rowinv_owned": 0,
+     "incumbent": 0,
+     "partial": 0,
+     "reported": 0
+    },
+    "shard_head": {
+     "served": 3078,
+     "declined": 0,
+     "reported": 2016
+    },
+    "fused_sampler": {
+     "served": 0,
+     "fallback": 0,
+     "reported": 0
+    }
+   },
+   {
+    "logprobs": {
+     "full_calls": 0,
+     "full_rows": 0,
+     "sampled_calls": 0,
+     "tokens": 0,
+     "declined": 0
+    },
+    "v2_gather": {
+     "calls": 0,
+     "full_rows": 0,
+     "rowinv_owned": 0,
+     "incumbent": 0,
+     "partial": 0,
+     "reported": 0
+    },
+    "shard_head": {
+     "served": 3078,
+     "declined": 0,
+     "reported": 2016
+    },
+    "fused_sampler": {
+     "served": 0,
+     "fallback": 0,
+     "reported": 0
+    }
+   }
+  ],
+  "shard_head_last_decline": [
+   "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)",
+   "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+  ],
+  "env": {
+   "ISOEXEC": "1",
+   "ISOEXEC_GDN": "1",
+   "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
+   "ISOEXEC_GDN_CHUNKED_PREFILL": "1",
+   "ISOEXEC_GDN_CPR_MIN_PAGES": "1",
+   "ISOEXEC_GDN_CPR_SLEEP": "1",
+   "ISOEXEC_GDN_FLA_BACKWARD": "1",
+   "ISOEXEC_GDN_KERNEL": "cpr",
+   "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+   "ISOEXEC_HETERO_BUILD_DIR": "/mnt/local_storage/work/hetero-trace-run/cache/hetero",
+   "ISOEXEC_MM_FWD_ONLY": "1",
+   "ISOEXEC_MM_FWD_ONLY_BMM": "1",
+   "ISOEXEC_MODEL_PATH": "/mnt/local_storage/models/Qwen3.6-27B-8f33b989",
+   "ISOEXEC_MOE_COMBINE_SORT": "1",
+   "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
+   "ISOEXEC_MOE_ROUTER_O2": "1",
+   "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
+   "ISOEXEC_NATIVE_NORM_MEMO": "1",
+   "ISOEXEC_OP_CLASS": "sm90_100",
+   "ISOEXEC_OP_CLASS_INCOMPLETE": "0",
+   "ISOEXEC_PIK": "1",
+   "ISOEXEC_PIK_FASTLAUNCH": "1",
+   "ISOEXEC_PIK_LEAVES": "4",
+   "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+   "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
+   "VLLM_BATCH_INVARIANT": "1",
+   "VLLM_CACHE_ROOT": "/mnt/local_storage/work/hetero-trace-run/cache/vllm",
+   "VLLM_CUSTOM_ALLREDUCE_ALGO": "1stage",
+   "VLLM_ISOEXEC_REGISTERED": "1",
+   "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME": "vllm_mm_FMAkdfXpTQKmaP2z_MSSLg",
+   "VLLM_OMP_NUM_THREADS_SET_BY_VLLM": "1",
+   "VLLM_PLUGINS": "isoexec",
+   "VLLM_USE_AOT_COMPILE": "0",
+   "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
+   "VLLM_USE_V2_MODEL_RUNNER": "1",
+   "VLLM_WORKER_MULTIPROC_METHOD": "spawn"
+  }
+ },
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "top_k": 0,
+  "logprobs": 0,
+  "logprobs_mode": "raw_logprobs",
+  "score_temperature": 1.0,
+  "seed": "seed_base + sequence index",
+  "seed_base": 0,
+  "max_tokens": 1024,
+  "ignore_eos": false,
+  "stop_token_ids": [
+   248044,
+   248046
+  ],
+  "max_num_seqs": 128
+ },
+ "counts": {
+  "sequences": 320,
+  "prompt_tokens": 28450,
+  "generated_tokens": 324342,
+  "max_prompt_tokens": 140,
+  "max_generated_tokens": 1024,
+  "prompts": 64,
+  "samples_per_prompt": 5
+ },
+ "prompts_file": {
+  "name": "prompts-gsm8k-64.jsonl",
+  "sha256": "290281d46de133af7bbfe5305b31e6e5697a501098d79f8584b76e14e4b31286"
+ },
+ "finish_reasons": [
+  "stop",
+  "length"
+ ],
+ "files": {
+  "prompt_ids.npy": {
+   "sha256": "93a7b9e18d8833f8d70b33c4707e44fa1e8101a67bc348656ea358b1bafa4c63",
+   "dtype": "<i4",
+   "shape": [
+    28450
+   ]
+  },
+  "prompt_offsets.npy": {
+   "sha256": "285765849e05991365a74af52a961a5bf7971fffeb9b2be391df753ee5ce3d5c",
+   "dtype": "<i8",
+   "shape": [
+    321
+   ]
+  },
+  "generated_ids.npy": {
+   "sha256": "398f8b0d2d63a7f425aaf588e57ea2b59d46f5aeaa54a22ad1740ab8b94a6fba",
+   "dtype": "<i4",
+   "shape": [
+    324342
+   ]
+  },
+  "generated_offsets.npy": {
+   "sha256": "a8bbb5337fe9f613d27b7200bc00749154a15f5389a312bf3e35c267bea9526f",
+   "dtype": "<i8",
+   "shape": [
+    321
+   ]
+  },
+  "logprobs.npy": {
+   "sha256": "a538b012aacf14d4a88116f1d9baed9213528af630f15c8bdcedd4addc63c4d5",
+   "dtype": "<f4",
+   "shape": [
+    324342
+   ]
+  },
+  "finish_reason.npy": {
+   "sha256": "0aee76cfade79352482b33971a1f3c2b7a823f207d1d7bc663cf916807e5fa5b",
+   "dtype": "|u1",
+   "shape": [
+    320
+   ]
+  },
+  "prompt_index.npy": {
+   "sha256": "fccf403a0d4694f9a91e4b316e4670f1a0ead776a59a5e29a172e76c0323b0ed",
+   "dtype": "<i4",
+   "shape": [
+    320
+   ]
+  }
+ }
+}
