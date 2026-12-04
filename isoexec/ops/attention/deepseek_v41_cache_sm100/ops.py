@@ -1786,7 +1786,8 @@ def _e4m3_blocks_32x32(w):
 
 def woa_fp8_weight(module, dequant_fn, cfg, groups):
     """wo_a as ``fp8_einsum``'s B operand: (E4M3 [groups, o_lora_rank, 4096], UE8M0 words int32 [groups, o_lora_rank,
-    32] MN-major), derived once per weight version (``_cache``).
+    32] MN-major), derived once per weight version (``_cache``). A trainer's holder (its BF16 ``master`` beside the codes)
+    derives it on each call and keeps none: the operand is a second layout of codes the trainer holds.
 
     The bytes: the module's own FP8 checkpoint bytes when it holds them (``wo_a.weight`` E4M3 with its UE8M0 32 x 32
     ``wo_a.scale``), else ``_e4m3_blocks_32x32`` of ``dequant_fn(wo_a)`` (the BF16 master). K is permuted to the leaf's
@@ -1809,6 +1810,9 @@ def woa_fp8_weight(module, dequant_fn, cfg, groups):
         codes = codes.reshape(groups * R, hg, D // 32, 32).transpose(1, 2).reshape(groups, R, hg * D).contiguous()
         sf = sf.reshape(groups * R // 32, hg, D // 32).transpose(1, 2).reshape(groups * R // 32, hg * D // 32)
         return codes, pack_mn_major(weight_row_sf(sf, groups, R))
+    if getattr(wa, "master", None) is not None:
+        with torch.no_grad():
+            return make()
     return _cache(module).get("wo_a_fp8", (*wa.parameters(), *wa.buffers()), make)
 
 

@@ -79,6 +79,26 @@ def test_k_permutation_is_the_leaf_order():
     assert torch.equal(wdec, master.view(G, RK, HG * D)[..., perm])
 
 
+def test_trainer_holder_derives_the_operand_per_call():
+    """A trainer's wo_a (codes and scale with the BF16 master beside them) gets the engine's operand bytes on each call
+    and keeps none; the engine's holder keeps its operand."""
+    codes, scale, master = _checkpoint(G * RK, HG * D, 4)
+    engine = _module(codes, scale.view(torch.float8_e8m0fnu))
+    trainer = _module(codes.clone(), scale.view(torch.float8_e8m0fnu).clone())
+    trainer.wo_a.master = nn.Parameter(master.to(torch.bfloat16))
+
+    def no_dequant(m):
+        raise AssertionError("dequant_fn called")
+    want = ops.woa_fp8_weight(engine, no_dequant, _cfg(), G)
+    assert ops.woa_fp8_weight(engine, no_dequant, _cfg(), G)[0] is want[0]
+    first = ops.woa_fp8_weight(trainer, no_dequant, _cfg(), G)
+    second = ops.woa_fp8_weight(trainer, no_dequant, _cfg(), G)
+    assert first[0].data_ptr() != second[0].data_ptr() and "_v41_weight_cache" not in trainer.__dict__
+    for got in (first, second):
+        assert torch.equal(got[0].view(torch.uint8), want[0].view(torch.uint8)) and torch.equal(got[1], want[1])
+        assert got[1].stride() == want[1].stride()
+
+
 def test_mxfp8_decode_is_exact():
     T, C = 300, 2048
     g = torch.Generator().manual_seed(5)
