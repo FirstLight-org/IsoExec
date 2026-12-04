@@ -1095,7 +1095,8 @@ def sink_forward(q3, kv2, lists, sink, scale, recipe):
 #: Selected by ``ISOEXEC_DSA_BWD`` or ``BWD_PROVIDER``; every backward records its program tag in
 #: ``BACKWARD_PROGRAMS_USED`` (``backward_programs_used()``).
 BWD_PROVIDER = None
-#: TP degree of the trainer's attention, set by the caller when known (else read from Megatron's parallel state)
+#: TP degree of the trainer's attention, set by the caller when known (else Megatron's parallel state, read through
+#: ``isoexec.runtimes.megatron.parallel``)
 BWD_TP_DEGREE = None
 BWD_PROGRAM_TAGS = {"cudnn_det": "cudnn_dsa_bwd_det", "isoexec": "sm100_dsa_sparse_bwd_v1",
                     "cudnn": "cudnn_dsa_bwd_nondet_DIAGNOSTIC"}
@@ -1124,9 +1125,10 @@ def _tp_degree():
     if BWD_TP_DEGREE is not None:
         return int(BWD_TP_DEGREE)
     try:
-        from megatron.core import parallel_state as ps
-        if ps.model_parallel_is_initialized():
-            return int(ps.get_tensor_model_parallel_world_size())
+        from isoexec.runtimes.megatron.parallel import tensor_parallel_degree
+        tp = tensor_parallel_degree()
+        if tp is not None:
+            return tp
     except Exception:  # noqa: BLE001
         pass
     if torch.distributed.is_available() and torch.distributed.is_initialized() and \
