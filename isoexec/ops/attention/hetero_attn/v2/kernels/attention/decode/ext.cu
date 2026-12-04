@@ -1312,9 +1312,9 @@ void launch_rows(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, 
 }
 
 #if DECODE_BLACKWELL
-template <int V, int C>
+template <int V, int C, bool HYB = false>
 void launch_split(const Params& p, const CUtensorMap& km, const CUtensorMap& vm, dim3 grid, cudaStream_t stream) {
-  auto kern = split::decode_split_kernel<V, C>;
+  auto kern = split::decode_split_kernel<V, C, HYB>;
   constexpr size_t smem = split::SCfg<C>::kSmem;
   static int attr_device = -1;
   int dev = 0;
@@ -1348,7 +1348,7 @@ int split_capacity(int device) {
   static int cap[64];
   static bool done[64] = {false};
   if (!done[device]) {
-    auto kern = split::decode_split_kernel<V, C>;
+    auto kern = split::decode_split_kernel<V, C, false>;
     constexpr size_t smem = split::SCfg<C>::kSmem;
     C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
     if (C > 8) C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -1494,7 +1494,7 @@ void run(Params p, const KvView& kw, const KvView& vw, int rows_max, int max_q, 
         if (p.hybrid > 0) {  // the plan's long sequences: split grid, cluster z = the z-th long sequence
           C10_CUDA_KERNEL_LAUNCH_CHECK();
           const dim3 sgrid(1, p.Hkv * p.nrb, (p.hyb_cap + p.Hkv - 1) / p.Hkv);
-          launch_split<V, 4>(p, make_kv_map(kw, kT), make_kv_map(vw, kT, 64), sgrid, stream);
+          launch_split<V, 4, true>(p, make_kv_map(kw, kT), make_kv_map(vw, kT, 64), sgrid, stream);
         }
       }
 #endif

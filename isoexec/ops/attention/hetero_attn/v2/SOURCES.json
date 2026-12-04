@@ -49,7 +49,7 @@
   },
   {
    "file": "attention/decode/ext.cu",
-   "sha256": "4b5c9864f01f9182843743e814e7b5f2e97494dcc287832c26fd08f62d061ef2",
+   "sha256": "bb25b91b18a12151482da21bb90203b4008be8a8909cacd151fc417b7b1737e4",
    "upstream_path": "kernels/attention/decode/ext.cu",
    "upstream_sha256": "7264a859ec0e750e28ee7d8b40dbd30967ad043f901cdbb95f2fbefb3ff89d33",
    "status": "modified",
@@ -57,7 +57,7 @@
   },
   {
    "file": "attention/decode/split.cuh",
-   "sha256": "cca5277a939a6a155d74bdfe60537da0caaefb3ab44b2e9e6032441748b20586",
+   "sha256": "3ca4c1384934e775caeb99bbb07a505c7449627cca6f827e1043e29d43605161",
    "status": "new",
    "reason": "IsoExec addition (ownership only): the decode path's split leaf for head dim 256 on sm_100a, used when a call has fewer work items than the SMs, and by the hybrid launch for a large step's longest sequences (cluster z = the plan's z-th long sequence). A work item is served by a cluster of C CTAs: rank r computes S, the row maxima, p / P and the row sums of the tiles u = r mod C (the leaf's operations for those tiles) and the O chain of features [r D/C, (r+1) D/C) over every tile; every CTA runs the lazy-max chain of every row. The K warp combines the S warps' partial row maxima and broadcasts them; the M warp takes the lazy steps in batches of the tiles whose maxima have landed (tested a lane per tile) and frees each max ring slot at its owner once it has read it. Row maxima and P with the row sums cross between the cluster's CTAs by bulk copies into a shared-memory ring (integer mbarrier arrivals only); the PV warps meet once per batch of tiles. Every ring's capacity is argued at SCfg; a test build (HETERO_SPLIT_STRESS: random per-role delays, a watchdog on every wait) runs it under stress (hetero_attn/split_stress.py). Same per-element operations and order as the leaf (RECIPE 2.3, 2.4)."
   },

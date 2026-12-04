@@ -254,7 +254,12 @@ __device__ long long g_split_prof[12][16][256];  // [event][rank][tile] clock64 
 #define SPLIT_STAMP(ev, u) do { } while (0)
 #endif
 
-template <int V, int C>
+/** HYB: the hybrid launch's split grid (p.hybrid > 0), else a split grid of its own (p.hybrid == 0). Two kernels, not
+ *  one with a branch: the hybrid's choice of items is ~26 KB of code, and in front of the split's own code it moves
+ *  that code away from the kernel's entry. Between the layers of a model step the kernel's code is not in the caches;
+ *  measured on B200 in the engine's setting (L2 cleared between calls), the split's own grid at B = 1 took 0.9 to
+ *  3.9 us more with it there, at 43 to 10240 keys. */
+template <int V, int C, bool HYB>
 __global__ void __launch_bounds__(kThreads, 1)
     decode_split_kernel(const __grid_constant__ Params p, const __grid_constant__ CUtensorMap kmap,
                         const __grid_constant__ CUtensorMap vmap) {
@@ -272,12 +277,12 @@ __global__ void __launch_bounds__(kThreads, 1)
   struct HybridExit {
     bool on;
     __device__ ~HybridExit() { if (on) asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
-  } hybrid_exit{p.hybrid > 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0};
+  } hybrid_exit{HYB && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0};
   // PDL (ext.cu pdl_wait): a split grid of its own waits for the previous grid here. The hybrid's split grid does
   // not: the leaf grid released it only after every leaf CTA had passed that wait.
-  if (p.hybrid == 0) pdl_wait();
+  if constexpr (!HYB) pdl_wait();
   pdl_release();
-  if (p.hybrid > 0) {
+  if constexpr (HYB) {
     __shared__ int hyb_red[2 * (kThreads / 32) + 1];
     const int t0 = int(threadIdx.x) < p.nseq ? hyb_tiles(p, threadIdx.x) : 0;
     const int T = hybrid_threshold<kThreads>(p, t0, hyb_red);
