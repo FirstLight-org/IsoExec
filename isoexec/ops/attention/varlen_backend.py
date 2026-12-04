@@ -23,7 +23,7 @@ because vLLM asks for them while it is still configuring the engine.
 """
 
 import importlib
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -35,10 +35,12 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
-from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from isoexec.ops.attention.paged_kv import split_paged_kv_cache
+
+if TYPE_CHECKING:     # an annotation only: the spec type is vLLM's, and nothing here constructs or inspects one
+    from vllm.v1.kv_cache_interface import KVCacheSpec
 
 
 def paged_cache_contract():
@@ -102,7 +104,7 @@ class PyTorchVarlenAttentionBackend(FlashAttentionBackend):
         return PyTorchVarlenAttentionMetadataBuilder
 
     @classmethod
-    def get_supported_kernel_block_sizes(cls, kv_cache_spec: KVCacheSpec | None = None) -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(cls, kv_cache_spec: "KVCacheSpec | None" = None) -> list[int | MultipleOf]:
         multiple = _page_multiple()
         return super().get_supported_kernel_block_sizes(kv_cache_spec) if multiple is None else [MultipleOf(multiple)]
 
