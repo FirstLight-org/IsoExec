@@ -1,0 +1,104 @@
+"""The multi-node low-bit GSM8K declarations (``deployment``, CPU): both shapes admit, name one program, and derive
+the SkyRL settings and the prebuilt store's placements; the refusals are named."""
+import json
+from pathlib import Path
+
+import pytest
+
+from isoexec.models.deepseek_v4_1_flash import config as C
+from isoexec.models.deepseek_v4_1_flash import deployment as D
+from isoexec.models.deepseek_v4_1_flash import prebuilt_sweep as ps
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SHAPES = {"node4x8_gsm8k_lowbit.json": (4, 32), "node3x8_gsm8k_lowbit.json": (3, 24)}
+
+
+def release(recipe=C.LOWBIT_RECIPE):
+    raw = json.loads((FIXTURES / "config.json").read_text())
+    if recipe is not None:
+        raw["isoexec_recipe"] = recipe
+    return raw
+
+
+def raw_of(name="node4x8_gsm8k_lowbit.json"):
+    return json.loads((D.DEPLOY / name).read_text())
+
+
+@pytest.mark.parametrize("name", sorted(SHAPES))
+def test_declarations_admit_one_program(name):
+    nodes, ep = SHAPES[name]
+    dep = D.load(D.DEPLOY / name)
+    D.admit(dep, release())
+    assert (dep.nodes, dep.engine.count, dep.engine.tp, dep.engine.ep) == (nodes, nodes, 8, 8)
+    assert (dep.trainer.tp, dep.trainer.ep, dep.trainer.dp) == (1, ep, ep)
+    assert C.text_geometry(release()).n_routed_experts % ep == 0
+    # the shared part, and so the program both sides run, is the same in every declaration
+    assert dep.shared() == D.load(D.DEFAULT).shared()
+    assert D.program_digest(dep, release()) == D.program_digest(D.load(D.DEFAULT), release())
+
+
+def test_declarations_differ_only_in_placement():
+    a, b = raw_of("node4x8_gsm8k_lowbit.json"), raw_of("node3x8_gsm8k_lowbit.json")
+    placement = {"name", "nodes", "engine", "trainer"}
+    assert {k for k in a if a[k] != b[k]} == placement
+    assert {k: v for k, v in a["engine"].items() if v != b["engine"][k]} == {"count": 4}
+    assert {k: v for k, v in a["trainer"].items() if v != b["trainer"][k]} == {"dp": 32, "ep": 32}
+
+
+@pytest.mark.parametrize("edit, code", [
+    (lambda r: r["trainer"].update(tp=4, dp=8), "DEPLOYMENT_TRAINER"),
+    (lambda r: r["engine"].update(tp=4, ep=4), "DEPLOYMENT_ENGINE"),
+    (lambda r: r["engine"].update(ep=1), "DEPLOYMENT_ENGINE"),
+    (lambda r: r.update(cudagraph_mode="FULL_DECODE_ONLY"), "DEPLOYMENT_GRAPHS"),
+    (lambda r: r["shared"].update(recipe="fp8"), "DEPLOYMENT_PROGRAM"),
+    (lambda r: r.update(rendezvous_timeout_s=300), "DEPLOYMENT_FORMAT"),
+    (lambda r: r["shared"].pop("ced_prefill"), "DEPLOYMENT_FORMAT"),
+])
+def test_refusals_are_named(edit, code):
+    raw = raw_of()
+    edit(raw)
+    with pytest.raises(D.DeploymentError) as got:
+        D.admit(D.parse(raw), release())
+    assert got.value.code == code
+
+
+def test_checkpoint_must_declare_the_recipe():
+    with pytest.raises(D.DeploymentError) as got:
+        D.admit(D.load(D.DEFAULT), release(recipe=None))
+    assert got.value.code == "DEPLOYMENT_RECIPE"
+
+
+def test_two_tp4_engines_per_node_admit():
+    raw = raw_of()
+    raw["engine"].update(count=8, per_node=2, tp=4, ep=4)
+    D.admit(D.parse(raw), release())
+
+
+def test_skyrl_overrides_and_sweep_args():
+    dep = D.load(D.DEFAULT)
+    got = dict(line.split("=", 1) for line in D.skyrl_overrides(dep))
+    assert got["trainer.policy.megatron_config.tensor_model_parallel_size"] == "1"
+    assert got["trainer.policy.megatron_config.expert_model_parallel_size"] == "32"
+    assert got["generator.inference_engine.num_engines"] == "4"
+    assert got["generator.inference_engine.tensor_parallel_size"] == "8"
+    assert got["generator.inference_engine.engine_init_kwargs.enable_expert_parallel"] == "true"
+    graphs = "generator.inference_engine.engine_init_kwargs.compilation_config.cudagraph_mode"
+    assert got[graphs] == "FULL_AND_PIECEWISE"
+    assert D.sweep_args(dep) == ["--recipe", C.LOWBIT_RECIPE, "--engine", "8:8", "--max-num-batched-tokens", "4096",
+                                 "--max-num-seqs", "128", "--trainer", "1:32", "--trainer-max-tokens", "1536"]
+
+
+def test_tp8_engine_signatures():
+    """The TP8 engine's list: wq_b (64 heads x 512 / 8) has the indexer wq_b's N, wo_a holds one group and wo_b one
+    segment of K 1024 -- the two signatures a TP4 store lacks."""
+    cfg = C.text_geometry(release())
+    rows = ps.bounds(max_num_batched_tokens=4096, max_num_seqs=128)["engine"]
+    tp8 = ps.signatures(cfg, C.LOWBIT_RECIPE, side="engine", tp=8, ep=8, rows=rows)
+    tp4 = ps.signatures(cfg, C.LOWBIT_RECIPE, side="engine", tp=4, ep=4, rows=rows)
+    new = sorted(json.loads(k)["kind"] for k in set(tp8) - set(tp4))
+    assert len(tp8) == 14 and new == ["v41_fp8_codes", "v41_woa_fp8"]
+    assert {(json.loads(k)["n"], json.loads(k)["k"]) for k in tp8 if json.loads(k)["kind"] == "v41_fp8_proj"} == {
+        (1792, 5120), (1280, 5120), (512, 5120), (4096, 1280), (8192, 1280), (25600, 6144)}
+    trainer = ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=1, ep=32, rows=1536)
+    assert trainer == ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=1, ep=24, rows=1536)
+    assert len(set(tp8) | set(trainer)) == 25

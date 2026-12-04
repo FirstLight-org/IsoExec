@@ -1,0 +1,238 @@
+"""Multi-node deployments of the DeepSeek-V4.1-Flash low-bit GSM8K comparison (``deploy/*.json``), in GLM-5.3's file
+form: each side's placement, the program both sides run, and the run switches. The launcher
+(``examples/skyrl/run_v41_flash_4x8.sh``), the trainer EP preflight and the capacity estimate read them.
+
+    {"name", "nodes", "gpus_per_node",
+     "engine": {"count", "per_node", "tp", "ep", "dp"}, "trainer": {"tp", "ep", "dp", "etp"},
+     "shared": {"recipe", "ced_prefill"}, switches}
+
+* ``engine`` / ``trainer``: the placement of each side. Engines fill every GPU (colocated with the trainer), each at
+  TP = EP over its own ranks; the trainer runs TP1 with EP over every GPU, the only trainer layout native SkyRL's V4.1
+  attention admits, so both arms run it.
+* ``shared``: the program (``config.program_identity`` of the recipe and the CED prefill program). Every declaration
+  of the comparison holds the same one; ``program_digest`` hashes it.
+* switches: the engine's scheduler bounds and graphs, and the trainer's rows per launch (``trainer_max_tokens``).
+  The latter is the one source of three numbers that must agree: SkyRL's ``trainer.max_tokens_per_microbatch``,
+  ``isoexec.trainer_capture_max_tokens`` (the launcher passes both) and the sweep's ``--trainer-max-tokens``
+  (``sweep_args``). At trainer TP1 SkyRL aligns no packed sequence, so the budget is the bound; it must cover the
+  longest sequence. The row bounds are the prebuilt store's (``prebuilt_sweep.bounds``).
+
+    python -m isoexec.models.deepseek_v4_1_flash.deployment check DEPLOYMENT [--config CKPT/config.json]
+    python -m isoexec.models.deepseek_v4_1_flash.deployment overrides DEPLOYMENT     SkyRL key=value, one per line
+    python -m isoexec.models.deepseek_v4_1_flash.deployment sweep-args DEPLOYMENT    prebuilt_sweep's placement args
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+DEPLOY = Path(__file__).parent / "deploy"
+DEFAULT = DEPLOY / "node4x8_gsm8k_lowbit.json"
+#: the torch extensions the V4.1 engine and trainer load (docs/v41-lowbit-prebuilt-kernels.md); the store must hold
+#: every one of them, built with the cluster's toolkit
+PREBUILT_LABELS = ("deep_gemm_C", "deepgemm_mega_ep_io", "deepseek_v41_rows", "detreduce_sm100", "digest_sm100",
+                   "dsa_attn", "dsa_bwd", "dsa_dualrail", "dsa_indexer", "dsa_mqa", "dsa_prims", "dsa_topk",
+                   "engram_sm100", "fused_sm100", "logprobs_sm100", "logprobs_sm100_sampler", "mhc_sm100", "mm_sm100",
+                   "mmgen_sm100", "moe_sm100", "norms_sm100", "router_sm100")
+
+
+class DeploymentError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
+@dataclass(frozen=True)
+class EnginePlacement:
+    count: int
+    per_node: int
+    tp: int
+    ep: int
+    dp: int = 1
+
+
+@dataclass(frozen=True)
+class TrainerPlacement:
+    tp: int
+    ep: int
+    dp: int
+    etp: int = 1
+
+
+@dataclass(frozen=True)
+class Deployment:
+    name: str
+    nodes: int
+    gpus_per_node: int
+    engine: EnginePlacement
+    trainer: TrainerPlacement
+    recipe: str
+    ced_prefill: str
+    prefix_caching: bool
+    chunked_prefill: bool
+    cudagraph_mode: str
+    max_cudagraph_capture_size: int
+    max_model_len: int
+    max_num_batched_tokens: int
+    max_num_seqs: int
+    trainer_max_tokens: int
+
+    @property
+    def ranks(self) -> int:
+        return self.nodes * self.gpus_per_node
+
+    def shared(self) -> dict:
+        return {"recipe": self.recipe, "ced_prefill": self.ced_prefill}
+
+
+SHARED_FIELDS = ("recipe", "ced_prefill")
+
+
+def _side(cls, raw, side):
+    names = {f.name for f in fields(cls)}
+    if not isinstance(raw, dict) or set(raw) - names:
+        raise DeploymentError("DEPLOYMENT_FORMAT", f"{side}: keys {sorted(raw) if isinstance(raw, dict) else raw!r}, "
+                                                   f"known {sorted(names)}")
+    try:
+        return cls(**raw)
+    except TypeError as exc:
+        raise DeploymentError("DEPLOYMENT_FORMAT", f"{side}: {exc}") from None
+
+
+def parse(raw: dict) -> Deployment:
+    raw = dict(raw)
+    engine = _side(EnginePlacement, raw.pop("engine", None), "engine")
+    trainer = _side(TrainerPlacement, raw.pop("trainer", None), "trainer")
+    shared = raw.pop("shared", None)
+    if not isinstance(shared, dict) or set(shared) != set(SHARED_FIELDS):
+        raise DeploymentError("DEPLOYMENT_FORMAT", f"shared: {shared!r}, expected exactly {SHARED_FIELDS}")
+    rest = {f.name for f in fields(Deployment)} - {"engine", "trainer", *SHARED_FIELDS}
+    if set(raw) != rest:
+        raise DeploymentError("DEPLOYMENT_FORMAT", f"unknown {sorted(set(raw) - rest)}, "
+                                                   f"missing {sorted(rest - set(raw))}")
+    return Deployment(engine=engine, trainer=trainer, **shared, **raw)
+
+
+def load(path) -> Deployment:
+    return parse(json.loads(Path(path).read_text()))
+
+
+def _placement(side: str, tp: int, ep: int):
+    from isoexec.schema import Axis, Placement
+
+    one = Axis(1, 0, None)
+    return Placement(tp=Axis(tp, 0, None), ep=Axis(ep, 0, None), dp=one, pp=one, etp=one, cp=one, side=side, leaves=8)
+
+
+def admit(dep: Deployment, config: dict | None = None) -> None:
+    """Refuse, by name, a declaration this comparison does not run. With ``config`` (the checkpoint's config.json),
+    also the model's own admission of both placements and the checkpoint's recipe declaration."""
+    from .config import CED_PREFILL_MODES, RECIPES
+
+    e, t = dep.engine, dep.trainer
+    if dep.recipe not in RECIPES or dep.ced_prefill not in CED_PREFILL_MODES:
+        raise DeploymentError("DEPLOYMENT_PROGRAM", f"recipe {dep.recipe!r} / ced_prefill {dep.ced_prefill!r}; one of "
+                                                    f"{RECIPES} / {CED_PREFILL_MODES}")
+    if e.dp != 1 or e.ep != e.tp or e.per_node * e.tp != dep.gpus_per_node or e.count != dep.nodes * e.per_node:
+        raise DeploymentError("DEPLOYMENT_ENGINE", f"engines at TP = EP within a node, filling every GPU: {e} on "
+                                                   f"{dep.nodes} x {dep.gpus_per_node}")
+    if t.tp != 1 or t.etp != 1 or t.dp != dep.ranks or t.ep != dep.ranks:
+        raise DeploymentError("DEPLOYMENT_TRAINER", f"the trainer runs TP1 / ETP1 with DP = EP = every GPU (native "
+                                                    f"SkyRL's V4.1 attention admits TP1 only): {t} on {dep.ranks} GPUs")
+    if dep.cudagraph_mode != "FULL_AND_PIECEWISE" or dep.max_cudagraph_capture_size > dep.max_num_seqs:
+        raise DeploymentError("DEPLOYMENT_GRAPHS", f"{dep.cudagraph_mode}, capture to {dep.max_cudagraph_capture_size} "
+                                                   f"of {dep.max_num_seqs} seats")
+    if config is None:
+        return
+    from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import lowbit_supported
+
+    from . import admission
+    from .config import LOWBIT_RECIPE, recipe_of, text_geometry
+
+    declared = recipe_of(config)
+    if declared != dep.recipe:
+        raise DeploymentError("DEPLOYMENT_RECIPE", f"the checkpoint declares {declared} (isoexec_recipe), the "
+                                                   f"deployment {dep.recipe}")
+    cfg = text_geometry(config)
+    for side, tp, ep in (("engine", e.tp, e.ep), ("trainer", t.tp, t.ep)):
+        admission.admit(cfg, _placement(side, tp, ep), f"{dep.name}.{side}", program=dep.ced_prefill)
+        if dep.recipe == LOWBIT_RECIPE:
+            lowbit_supported(cfg, tp)
+
+
+def program_digest(dep: Deployment, config: dict) -> str:
+    """SHA-256 of the canonical JSON (``isoexec.sync.identity``'s) of the program identity both sides of ``dep`` run:
+    independent of the placement, so the 4x8 and 3x8 declarations name one program."""
+    from isoexec.sync.identity import _plain
+
+    from .config import program_identity, text_geometry
+
+    identity = program_identity(text_geometry(config), dep.ced_prefill, dep.recipe)
+    return hashlib.sha256(json.dumps(_plain(identity), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def skyrl_overrides(dep: Deployment) -> list[str]:
+    """The SkyRL settings the declaration fixes (``examples/run_v41_gsm8k.py`` key=value overrides). The engines take
+    EP through ``enable_expert_parallel`` over their TP ranks (``expert_parallel_size`` stays 1, as in
+    ``run_v41_lowbit.sh``)."""
+    e, t = dep.engine, dep.trainer
+    mc, ie = "trainer.policy.megatron_config", "generator.inference_engine"
+    kw = f"{ie}.engine_init_kwargs"
+    flag = lambda value: "true" if value else "false"  # noqa: E731
+    return [f"trainer.placement.policy_num_nodes={dep.nodes}",
+            f"trainer.placement.policy_num_gpus_per_node={dep.gpus_per_node}",
+            f"{mc}.tensor_model_parallel_size={t.tp}", f"{mc}.expert_model_parallel_size={t.ep}",
+            f"{mc}.expert_tensor_parallel_size={t.etp}", f"{mc}.pipeline_model_parallel_size=1",
+            f"{ie}.num_engines={e.count}", f"{ie}.tensor_parallel_size={e.tp}", f"{ie}.pipeline_parallel_size=1",
+            f"{ie}.expert_parallel_size=1", f"{ie}.max_num_batched_tokens={dep.max_num_batched_tokens}",
+            f"{ie}.enable_prefix_caching={flag(dep.prefix_caching)}",
+            f"{kw}.enable_expert_parallel={flag(e.ep > 1)}", f"{kw}.enable_chunked_prefill={flag(dep.chunked_prefill)}",
+            f"{kw}.max_num_seqs={dep.max_num_seqs}", f"{kw}.max_model_len={dep.max_model_len}",
+            f"{kw}.compilation_config.cudagraph_mode={dep.cudagraph_mode}",
+            f"{kw}.compilation_config.max_cudagraph_capture_size={dep.max_cudagraph_capture_size}"]
+
+
+def sweep_args(dep: Deployment) -> list[str]:
+    """``prebuilt_sweep``'s recipe, placements and row bounds of both sides."""
+    e, t = dep.engine, dep.trainer
+    return ["--recipe", dep.recipe, "--engine", f"{e.tp}:{e.ep}", "--max-num-batched-tokens",
+            str(dep.max_num_batched_tokens), "--max-num-seqs", str(dep.max_num_seqs), "--trainer", f"{t.tp}:{t.ep}",
+            "--trainer-max-tokens", str(dep.trainer_max_tokens)]
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="deepseek_v4_1_flash.deployment", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=("check", "overrides", "sweep-args"))
+    ap.add_argument("deployment", type=Path, nargs="?", default=DEFAULT)
+    ap.add_argument("--config", type=Path, help="check: the checkpoint's config.json (or its directory)")
+    args = ap.parse_args(argv)
+    try:
+        dep = load(args.deployment)
+        config = None
+        if args.config is not None:
+            path = args.config / "config.json" if args.config.is_dir() else args.config
+            config = json.loads(path.read_text())
+        admit(dep, config)
+    except (DeploymentError, ValueError) as exc:
+        print(f"{args.deployment}: {exc}", file=sys.stderr)
+        return 1
+    if args.command == "overrides":
+        print("\n".join(skyrl_overrides(dep)))
+    elif args.command == "sweep-args":
+        print("\n".join(sweep_args(dep)))
+    else:
+        record = dict(name=dep.name, nodes=dep.nodes, gpus_per_node=dep.gpus_per_node, shared=dep.shared(),
+                      engine=vars(dep.engine), trainer=vars(dep.trainer))
+        if config is not None:
+            record["program_sha256"] = program_digest(dep, config)
+        print(json.dumps(record, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
