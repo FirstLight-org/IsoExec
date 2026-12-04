@@ -1,0 +1,66 @@
+# DeepSeek-V4.1-Flash low-bit on four B200 nodes: instructions for the operating agent
+
+You run the paper's V4.1 training comparison on a 4 × 8 B200 allocation. Native SkyRL (stock vLLM V4.1 model + Megatron) runs five GSM8K GRPO updates, and SkyRL + IsoExec runs the same five updates on the same hosts, back to back. Both arms use the official FP8/FP4 release and the GLM-5.3-Flash pair's recipe and metrics. The results go into a paper, so a run either meets every criterion below or is reported as failed with its evidence. Do not weaken a check to get a run through.
+
+## Before you start
+
+- **Shape.** Use four nodes (`deploy/node4x8_gsm8k_lowbit.json`). Three nodes fit neither arm's trainer in HBM ([capacity](v41-flash-lowbit-training-capacity.md)). Do not run 3×8 unless the coordinator asks for it after a memory change.
+- **IsoExec memory.** At 4×8, the IsoExec trainer has 3.4 GiB of HBM left before activations, because of its BF16 decode cache and packed MegaMoE operands. Ask the coordinator whether the pinned IsoExec commit already frees them. If it does not, run everything up to and including the native timed arm, and report the IsoExec arm as blocked on that change rather than shrinking the workload.
+- **Pins.** IsoExec must be at or after `v4.1_lowbit_e2e` `4720d839`, which carries the SkyRL offload fix `5424ce84` and the trainer speedups `41396452` and `4720d839`. The recipe's branch sits on `7863a192`. SkyRL must carry the e2e lane's native overlay fix for vLLM's level-2 sleep (`TODO(native-l2-sleep)` in the runbook, step 2). Ask the coordinator for that commit if the runbook still says `FILL_IN`. Both arms run at sleep level 2.
+- **CUDA toolkit.** Only 13.0 and 13.2 are supported, and the launcher refuses others. Build the prebuilt store under the same `CUDA_HOME` as the arms. Under 13.0, the pinned IsoExec commit must also contain `v4.1_lowbit_int` `b4a4dc60` and `23a0b205`; 13.2 needs neither.
+- **Rows per microbatch.** The declaration's `trainer_max_tokens` (1,536) is the only source: the launcher derives SkyRL's token budget, IsoExec's `trainer_capture_max_tokens` and the sweep's `--trainer-max-tokens` from it. Change the declaration, never one of the three.
+- **Exclusive hosts.** The cluster check rejects GPUs held by other processes, clock slowdowns and ECC errors.
+
+## Procedure
+
+Follow the [runbook](v41-flash-lowbit-multinode.md) in order:
+
+1. Node environment (step 1). Export `TPU_VISIBLE_CHIPS=` and `RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=2147483648` before every `ray start`, and keep one node-local `VLLM_CACHE_ROOT` for the whole comparison.
+2. Sources, runtime, checkpoint staging with `isoexec_recipe`, manifest and GSM8K (steps 2–3).
+3. `--validate-only` for both arms and `--diff-configs` (step 4).
+4. EP preflight on the fabric (step 5).
+5. Prebuilt store: build, sweep, verify and replay on every node, then the listing (step 6).
+6. Rehearsals (step 7): the sealed IsoExec rehearsal first, then the native rehearsal, which fills the FlashInfer autotune cache in 30–48 minutes. Run `v41_greps` on both.
+7. Timed IsoExec arm (step 8), then the timed native arm right after it (step 9). Each arm gets its own Ray cluster, started from that arm's node environment.
+8. The report and greps (step 10).
+
+## Acceptance
+
+- Both timed arms exit 0 after five updates (`{native,isoexec}/rc.txt`).
+- IsoExec, at every step: zero differing rollout/trainer log-probability bits on every audited token (`coordinator.log`, `steps.jsonl`). Every one of the 32 trainer ranks writes a `per_step` EP gradient-sum receipt.
+- IsoExec logs: no `WEIGHTS_DISCARDED`, `ISOEXEC_DG_JIT_SEALED`/`JitSealed`, `ISOEXEC_PREBUILT_MISSING` or `ISOEXEC_EP_GRAD_SUM_REFUSED`, and no PIK fallback. `prebuilt-after.tsv` adds no DeepGEMM kernel or extension to `prebuilt-before.tsv`.
+- Native logs: the reload patch line from all 32 engine workers (`RayWorkerProc`), no `[ISOEXEC-` line, no IsoExec receipt, and no `Running FlashInfer autotune with` (the rehearsal's cache was reused).
+- `report_v41_flash_gsm8k.py "$RUN_ROOT"` prints `accepted: true`. Its `input_checks` must show one program digest, checkpoint, commit pair, launcher and entry script. The IsoExec/native ratios of the step-2–5 means for the step, generation and policy training must each be below 1.10.
+
+## When something fails
+
+You may fix site and environment problems yourself. Code fixes go in as new commits on the IsoExec or SkyRL branch. Rerun both arms at the new pins, because the report compares only arms of one commit and launcher. Record every commit and every deviation from the runbook.
+
+| Signal | Meaning and action |
+| --- | --- |
+| `INPUT CHECK FAILED` or `CLUSTER CHECK FAILED`, arm moved to `<arm>.rejected-<time>` | Read the listed problems: pins, manifest, host memory, `/dev/shm`, `ADAM_ROOT` space, GPU processes, a Ray `TPU` registration. Fix them and rerun the same command. |
+| Ray shows `TPU: 1` and no GPU on a node | `TPU_VISIBLE_CHIPS=` was not exported before `ray start`. Stop Ray on that node, export it and start again. |
+| `ISOEXEC_PREBUILT_MISSING` in the replay or a run | The store lacks a kernel of this declaration. Repeat runbook step 6 with the cluster toolkit. |
+| `ISOEXEC_DG_JIT_SEALED …` / `JitSealed` in the IsoExec rehearsal | The derived kernel list misses the named kernel. Keep the log line and the store's `triton/` listing and report them. A refusal naming `_gumbel_sample_kernel` or `topk_topp` is the sampler's warm-up registration. Do not run the timed arm sealed. |
+| `WEIGHTS_DISCARDED` | The stale guard fired: an IsoExec engine was asked for a forward after a level-2 sleep discarded its weights and before a complete weight update finished. This is a code or ordering bug. Report it with the engine log. |
+| PIK fallback or `unavailable`/`DISABLED` lines | The IsoExec transport fell back, which changes timing and possibly bits. Check P2P and NVLink on that node. Report it, and do not count the run. |
+| `ISOEXEC_EP_FORWARD_ROWS` | The EP ranks disagree on forwarded rows. This is a code bug. Report it. |
+| IsoExec audit refusal or nonzero differing tokens | By design the audit stops the arm. Keep the logs and rerun it with `ISOEXEC_AUDIT_DUMP=<dir>` to save the tensors. Report both. |
+| `ISOEXEC_EP_GRAD_SUM_REFUSED` | The DDP settings no longer allow the per-step EP sum. Do not override the launcher's trainer settings. |
+| Native engine fails at the first weight-sync chunk | The engine did not go through SkyRL's worker extension (no reload patch line from that worker). Check the SkyRL pin and the native `VLLM_PLUGINS`. |
+| `Running FlashInfer autotune with` in the timed native arm | The rehearsal's cache was not reused: a different `VLLM_CACHE_ROOT`, engine setting or vLLM/FlashInfer version on some node. Fix it, rerun the native rehearsal, then the timed native arm. |
+| Engine-health timeout (7,200 s) at the first start | Loading 476 GB plus the native autotune took too long. Check checkpoint read bandwidth on each node. |
+| CUDA out of memory in the trainer | Keep `steps.jsonl` (`policy/peak_mem_allocated_gb_max`) and `memory/<host>.jsonl` and report them. IsoExec at 4×8 is expected to fail this way until its caches are freed. Do not lower `max_tokens_per_microbatch`, the batch or the utilization for one arm. |
+| A card is still held by the previous phase's process | A process that ran IsoExec's trainer kernels stays in uninterruptible sleep for about four minutes after its last output (DeepGEMM's MLOPart MPS teardown). Wait for it to exit, and do not kill it, because it ignores signals. The launcher's cluster check waits up to ten minutes. |
+| CUDA out of memory at engine wake-up | Another process holds GPU memory, or the trainer left memory on the device. Compare `gpu_used_mib` in the `generate` phase of `memory/<host>.jsonl` with the engine's budget (0.8 × 179 GiB). |
+| Host memory near 100% | In `memory/<host>.jsonl`, separate `Cached`/`Dirty` (the Adam files' page cache, reclaimable) from `Shmem` (the Engram segments) and the rest (pinned). Report the peaks with the result. |
+| EP preflight `FABRIC` | NCCL is not on the inter-node fabric. Fix the NCCL/InfiniBand settings before starting Ray. |
+| GPU clock slowdown in `cluster.json` | A throttled GPU skews the arm. Get a replacement host or wait until it recovers. Never run one arm on different hosts from the other. |
+
+## Report back
+
+- `$RUN_ROOT/comparison.json`, `paper-table.md`, `paper-table.csv`, `config-differences.json`, `ep-preflight.json`.
+- For each timed arm and each rehearsal: `inputs.json`, `cluster.json`, `resolved-config.json`, `rc.txt`, `steps.jsonl`, `coordinator.log`, `greps.txt`, `memory/*.jsonl`, `storage-released.json`. IsoExec also: `prebuilt-before.tsv`, `prebuilt-after.tsv`, `receipts/`, `load-timers/`.
+- The per-node peaks: host memory in use, Shmem, page cache, and each GPU's peak in generation and in training (from `comparison.json`'s `memory`).
+- The W&B URLs (project `osdi-isoexec-v41-flash-lowbit-4x8`, group = `RUN_ROOT` basename).
+- Every commit you made, every deviation from the runbook, and the hosts and GPU UUIDs used.
