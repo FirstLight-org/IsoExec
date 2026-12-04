@@ -136,7 +136,7 @@ def test_warm_trainer_tp_sums_the_ladder_on_every_rank_once(monkeypatch):
     from isoexec.models.glm5_3_flash import parallel
     from isoexec.ops.collectives import tp_bytes
 
-    group, calls, merges = object(), {}, {}
+    group, calls, merges, input_sums = object(), {}, {}, {}
     monkeypatch.setattr(ps, "_WARMED", set())
     monkeypatch.delenv(ps.WARM_ENV, raising=False)
     assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu") is None         # no process group
@@ -150,8 +150,11 @@ def test_warm_trainer_tp_sums_the_ladder_on_every_rank_once(monkeypatch):
         merged = merges.setdefault(rank, [])
         monkeypatch.setattr(parallel.DistTp, "merge_bf16_root",
                             lambda self, root, merged=merged: merged.append((root, self.group)) or root.bfloat16())
+        summed = input_sums.setdefault(rank, [])
+        monkeypatch.setattr(parallel.DistTp, "sum",
+                            lambda self, x, summed=summed: summed.append((x.clone(), self.group)) or x)
         done = ps.warm_trainer_tp(group, width=64, rows=40, device="cpu", log=lambda *a, **k: None)
-        assert done["sums"] == 7 and done["merges"] == 7
+        assert done["sums"] == 7 and done["merges"] == 7 and done["input_sums"] == 7
         assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu", log=lambda *a, **k: None) is None
     for rank, seen in calls.items():
         assert [tuple(g.shape) for g, _ in seen] == [(r, 64) for r in (1, 2, 4, 8, 16, 32, 40)]
@@ -165,6 +168,10 @@ def test_warm_trainer_tp_sums_the_ladder_on_every_rank_once(monkeypatch):
         assert all(root.requires_grad and torch.equal(root.grad, torch.ones_like(root)) for root, _ in merged)
         assert bool(merged[-1][0].ne(0).any())
     assert not torch.equal(merges[0][-1][0], merges[1][-1][0])
+    for rank, summed in input_sums.items():
+        assert [tuple(x.shape) for x, _ in summed] == [(r, 64) for r in (1, 2, 4, 8, 16, 32, 40)]
+        assert all(grp is group and x.dtype == torch.float32 for x, grp in summed)
+    assert not torch.equal(input_sums[0][-1][0], input_sums[1][-1][0])
     monkeypatch.setattr(ps, "_WARMED", set())
     stand_in = type("Multiplexed", (), {"gather": None, "merge": None, "sum": None})()
     assert ps.warm_trainer_tp(stand_in, width=64, rows=40, device="cpu") is None
@@ -173,6 +180,46 @@ def test_warm_trainer_tp_sums_the_ladder_on_every_rank_once(monkeypatch):
     monkeypatch.delenv(ps.WARM_ENV)
     monkeypatch.setattr(dist, "get_world_size", lambda g=None: 1)
     assert ps.warm_trainer_tp(group, width=64, rows=40, device="cpu") is None
+
+
+def test_warm_trainer_ep_sums_the_ladder_on_every_rank_once(monkeypatch):
+    """Collective: every EP rank sums the same ladder of FP32 [rows, hidden] partials through the EP transport's sum
+    (``ep_fixed_order.DistComm.sum``), in order, on the EP group, once per process; the partials are non-zero and
+    differ by rank. EP 1, a multiplexed stand-in transport, a process without a process group and the warm switched off
+    sum nothing."""
+    import torch
+    import torch.distributed as dist
+
+    from isoexec.ops.moe import ep_fixed_order
+
+    group, calls = object(), {}
+    monkeypatch.setattr(ps, "_WARMED", set())
+    monkeypatch.delenv(ps.WARM_ENV, raising=False)
+    assert ps.warm_trainer_ep(group, width=64, rows=40, device="cpu") is None          # no process group
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    for rank in (0, 1):
+        seen = calls.setdefault(rank, [])
+        monkeypatch.setattr(ps, "_WARMED", set())
+        monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2)
+        monkeypatch.setattr(dist, "get_rank", lambda g=None, r=rank: r)
+        monkeypatch.setattr(ep_fixed_order.DistComm, "sum",
+                            lambda self, x, seen=seen: seen.append((x.clone(), self.group)) or x)
+        done = ps.warm_trainer_ep(group, width=64, rows=40, device="cpu", log=lambda *a, **k: None)
+        assert done["sums"] == 7
+        assert ps.warm_trainer_ep(group, width=64, rows=40, device="cpu", log=lambda *a, **k: None) is None
+    for rank, seen in calls.items():
+        assert [tuple(x.shape) for x, _ in seen] == [(r, 64) for r in (1, 2, 4, 8, 16, 32, 40)]
+        assert all(grp is group and x.dtype == torch.float32 for x, grp in seen)
+        assert bool(seen[-1][0].ne(0).any())
+    assert not torch.equal(calls[0][-1][0], calls[1][-1][0])
+    monkeypatch.setattr(ps, "_WARMED", set())
+    stand_in = type("Multiplexed", (), {"a2a": None, "counts": None, "sum": None})()
+    assert ps.warm_trainer_ep(stand_in, width=64, rows=40, device="cpu") is None
+    monkeypatch.setenv(ps.WARM_ENV, "0")
+    assert ps.warm_trainer_ep(group, width=64, rows=40, device="cpu") is None
+    monkeypatch.delenv(ps.WARM_ENV)
+    monkeypatch.setattr(dist, "get_world_size", lambda g=None: 1)
+    assert ps.warm_trainer_ep(group, width=64, rows=40, device="cpu") is None
 
 
 def _clean(monkeypatch):

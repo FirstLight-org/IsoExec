@@ -18,9 +18,9 @@ The engine needs no sweep to serve without compiling: ``warm_engine`` launches i
 lacks there. A swept store only makes that warm a load. ``ISOEXEC_DG_JIT_SEAL=load`` proves it: a DeepGEMM compile
 after the worker's ``load_model`` fails, naming the kernel (``ops/prebuilt_env.seal``). The trainer is the same:
 ``warm_trainer`` launches the trainer side's list when the first layer is placed (``GlmLayer._place``), before the
-first training step, at TP > 1 with the head's input-gradient TP sum and the attention output's TP merge on the TP
-group (``warm_trainer_tp``), and ``ISOEXEC_DG_JIT_SEAL=train`` then refuses any DeepGEMM or Triton compile in that
-process.
+first training step, at TP > 1 with the TP group's sums and the attention output's TP merge (``warm_trainer_tp``),
+at EP > 1 with the EP group's sum of replicated gradients (``warm_trainer_ep``), and ``ISOEXEC_DG_JIT_SEAL=train``
+then refuses any DeepGEMM or Triton compile in that process.
 
 What is derived (``signatures``): every DeepGEMM JIT signature (the rows of ``ops/mm/deepgemm_sm100/jit_warm``:
 kernel kind, static shape, segment count, output dtype, inference / grad mode) and every shape-specialised Triton
@@ -758,10 +758,13 @@ def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> 
       mode is admitted by a bit compare against pik's legacy P2P tree on the FP32 roots, which generates that tree's
       FP32 kernels; without this that is the first forward. Only TP > 1 has the merge (at TP 1 the root completes on
       the rank).
+    * the TP sum of FP32 partial input gradients (``DistTp.sum``: ``collectives.ordered_sum``, the backward of the
+      column-parallel inputs) on the same roots. On a two-rank NCCL group it is pik's Lamport all-reduce with an FP32
+      root, admitted the same way per mode.
 
     Collective over ``group``: every TP rank runs the same ladder in the same order; once per process. Returns
-    ``{"sums", "merges", "seconds"}`` (None: TP 1, a multiplexed stand-in transport, no process group, no GPU, inside a
-    capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or already warmed)."""
+    ``{"sums", "merges", "input_sums", "seconds"}`` (None: TP 1, a multiplexed stand-in transport, no process group,
+    no GPU, inside a capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or already warmed)."""
     import torch
     import torch.distributed as dist
 
@@ -797,11 +800,59 @@ def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> 
         root = roots[: r * width].view(r, width).clone().requires_grad_(True)
         out = parallel.leaf_tree(root, tp)
         out.backward(torch.ones_like(out))
+    for r in ladder:
+        tp.sum(roots[: r * width].view(r, width))
     del roots
     _WARMED.add(key)
-    done = {"sums": len(ladder), "merges": len(ladder), "seconds": round(time.time() - t0, 1)}
-    log(f"[glm53-warm] trainer tp {dist.get_world_size(group)} grad sum and attention merge, rows <= {rows}: "
-        f"{done['sums']} sums, {done['merges']} merges in {done['seconds']} s", flush=True)
+    done = {"sums": len(ladder), "merges": len(ladder), "input_sums": len(ladder),
+            "seconds": round(time.time() - t0, 1)}
+    log(f"[glm53-warm] trainer tp {dist.get_world_size(group)} grad sum, attention merge and input-gradient sum, rows "
+        f"<= {rows}: {len(ladder)} rungs each in {done['seconds']} s", flush=True)
+    return done
+
+
+def warm_trainer_ep(group, *, width: int, rows: int, device=None, log=print) -> dict | None:
+    """TRAINER side, EP > 1, at the placement of the first layer (dense or not) and before the ``train`` seal: the EP
+    group's ordered sum of the replicated parameters' gradients (``ep_fixed_order.DistComm.sum``:
+    ``collectives.ordered_sum``, the router's and the shared expert's weight gradients in the MoE backward) once per
+    ``tp_grad_sum_ladder(rows)`` row count, on FP32 ``[rows, width]`` partials that differ by rank. On a two-rank NCCL
+    group the sum is pik's Lamport all-reduce with an FP32 root, whose first call of each mode is admitted by a bit
+    compare against pik's legacy P2P tree on FP32 operands (that tree's FP32 kernels); without this that is the first
+    backward. Collective over ``group``: every EP rank runs the same ladder in the same order; once per process.
+    Returns ``{"sums", "seconds"}`` (None: EP 1, a multiplexed stand-in transport, no process group, no GPU, inside a
+    capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or already warmed)."""
+    import torch
+    import torch.distributed as dist
+
+    from isoexec.ops.moe.ep_fixed_order import DistComm
+
+    from . import parallel
+
+    if os.environ.get(WARM_ENV, "1") == "0" or group is None or all(hasattr(group, name)
+                                                                    for name in parallel._EP_TRANSPORT):
+        return None
+    if device is None:
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return None
+        device = torch.device("cuda", torch.cuda.current_device())
+    if not dist.is_initialized() or dist.get_world_size(group) == 1:
+        return None
+    key = ("trainer_ep", str(device), dist.get_world_size(group), int(width), int(rows))
+    if key in _WARMED:
+        return None
+    ladder = tp_grad_sum_ladder(rows)
+    rank = dist.get_rank(group)
+    t0 = time.time()
+    comm = DistComm(group)
+    partials = (torch.arange(ladder[-1] * width, device=device, dtype=torch.float32).remainder(251).sub(125)
+                .mul(2.0 ** -9 * (rank + 1)))
+    for r in ladder:
+        comm.sum(partials[: r * width].view(r, width))
+    del partials
+    _WARMED.add(key)
+    done = {"sums": len(ladder), "seconds": round(time.time() - t0, 1)}
+    log(f"[glm53-warm] trainer ep {dist.get_world_size(group)} replicated-gradient sum, rows <= {rows}: "
+        f"{done['sums']} sums in {done['seconds']} s", flush=True)
     return done
 
 

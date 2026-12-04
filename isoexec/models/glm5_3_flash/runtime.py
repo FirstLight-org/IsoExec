@@ -559,8 +559,8 @@ class GlmLayer(_Member, Component):
                 for _, proj in self.fp8_projections():
                     proj.trainer_only_roles = ("weight",)
             # The first layer placed in the process launches every row class of the trainer's derived DeepGEMM and
-            # Triton kernels once (rank-local), and at TP > 1 the head's input-gradient TP sum and the attention
-            # output's TP merge over the TP group (collective), so none compiles in a training step;
+            # Triton kernels once (rank-local), at TP > 1 the TP group's sums and the attention output's TP merge, and
+            # at EP > 1 the EP group's sum of replicated gradients (collective), so none compiles in a training step;
             # ``ISOEXEC_DG_JIT_SEAL=train`` then refuses any later compile, naming the kernel.
             from isoexec.ops import prebuilt_env
 
@@ -571,6 +571,8 @@ class GlmLayer(_Member, Component):
             prebuilt_sweep.warm_trainer(self.geom, dep)
             if placement.tp.size > 1:
                 prebuilt_sweep.warm_trainer_tp(placement.tp.group, width=self.geom.hidden, rows=dep.trainer_max_tokens)
+            if placement.ep.size > 1:
+                prebuilt_sweep.warm_trainer_ep(placement.ep.group, width=self.geom.hidden, rows=dep.trainer_max_tokens)
             prebuilt_env.seal("train")
         self._body = None
 
