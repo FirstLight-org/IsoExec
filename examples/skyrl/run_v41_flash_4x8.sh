@@ -11,11 +11,11 @@
 # RUN_ROOT (new shared directory per comparison), ADAM_ROOT (node-local disk for the optimizer and frozen tensors),
 # RUNTIME (the IsoExec runtime with its venv), SKYRL_SRC (the IsoExec-enabled SkyRL checkout), CUDA_HOME (the
 # cluster's CUDA 13.0 or 13.2 toolkit, the one the prebuilt store was built with). IsoExec: ISOEXEC_PREBUILT_DIR.
-# Timed arms: CHECKPOINT_MANIFEST, PINNED_ISOEXEC_COMMIT (at or after v4.1_lowbit_e2e 4720d839, which carries the
-# offload fix 5424ce84), PINNED_SKYRL_COMMIT (v41-lowbit-e2e-skyrl at or after 5b52cc05: the native engines' three
-# level-2 sleep fixes, b2e5cf2d's MegaAttn host perm and MXFP4 permute-cache clear and 5b52cc05's record / rebind of
-# the MoE kernel constants the FULL decode graphs captured). Both arms sleep at level 2, SkyRL's default for a
-# full-weight sync, as for GLM.
+# Timed arms: CHECKPOINT_MANIFEST, PINNED_ISOEXEC_COMMIT (at or after v4.1_lowbit_e2e 111b46fb: the offload fix
+# 5424ce84, the CUDA 13.0 DSA builds and the trainer that keeps no derived copies), PINNED_SKYRL_COMMIT
+# (v41-lowbit-e2e-skyrl at or after 5b52cc05: the native engines' three level-2 sleep fixes, b2e5cf2d's MegaAttn host
+# perm and MXFP4 permute-cache clear and 5b52cc05's record / rebind of the MoE kernel constants the FULL decode graphs
+# captured). Both arms sleep at level 2, SkyRL's default for a full-weight sync, as for GLM.
 # Site overrides: V41_DEPLOYMENT (default deploy/node4x8_gsm8k_lowbit.json, the one shape V4.1 runs: the launcher
 # refuses 3x8, which fits neither arm), V41_TRAIN_PROMPTS (default 96, a multiple of the trainer DP degree over 4
 # samples), V41_ENGINE_UTIL (default 0.8, both arms).
@@ -38,9 +38,6 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 : "${CKPT:?release-format checkpoint}" "${DATA_DIR:?GSM8K parquet directory}" "${RUN_ROOT:?new shared directory}"
 : "${ADAM_ROOT:?node-local optimizer storage}" "${RUNTIME:?IsoExec runtime}" "${SKYRL_SRC:?IsoExec-enabled SkyRL}"
 # CUDA_HOME is the toolkit of the arms and of the prebuilt store (keyed by nvcc's version): CUDA 13.0 or 13.2.
-# TODO(cuda-13.0): under 13.0, run only a checkout that carries the int lane's fixes, v4.1_lowbit_int b4a4dc60 (dsa
-# leaf: e4m3 -> bf16 without the PTX 9.2 cvt) and 23a0b205 (dsa indexer and leaf: the mul-then-add pairs as scalar
-# RN ops, which 13.0's ptxas contracts into one FFMA2); 13.2 needs neither.
 : "${CUDA_HOME:?the cluster CUDA toolkit}"
 case $("$CUDA_HOME/bin/nvcc" --version 2>/dev/null) in
   *"release 13.0,"*|*"release 13.2,"*) ;;

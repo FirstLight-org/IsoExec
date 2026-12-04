@@ -7,10 +7,10 @@ CONFIG is the checkpoint's config.json (default: the release fixture, with the l
 
 IsoExec: the model built on meta tensors with the recipe's holders, placed as the trainer places it (TP1, this rank's
 EP share of the routed experts, BF16 masters beside the frozen codes), its expert tensors marked as the Megatron
-binding marks them. Counted per rank: the Megatron buffers of the trainable tensors (parameter + FP32 main gradient),
-the frozen codes and scales, and the two persistent derived copies the low-bit trainer keeps on the device: the BF16
-decode of every FP8 projection with a master (``Fp8Linear._values``, cached under autograd) and the MegaMoE operands
-packed from the local routed experts' and the shared expert's codes (``V41Layer.lowbit_experts``).
+binding marks them. Counted per rank: the Megatron buffers of the trainable tensors (parameter + FP32 main gradient)
+and the frozen codes and scales. The low-bit trainer keeps no persistent derived copy on the device (``derived`` is 0):
+the call that uses them derives the BF16 decodes, the MegaMoE operands and wo_a's FP8 operand (cb77edcf, f54dc3b6),
+so they are a transient per-layer set among the activations, which this estimate excludes.
 
 Native: SkyRL's Megatron model is counted from the checkpoint's tensors (tests/fixtures/checkpoint_index.json, the
 release's header census) by the rule that reproduces the parameter count Megatron logged for the three-layer slice
@@ -140,7 +140,7 @@ def isoexec_storage(tensors: list, ep: int) -> dict:
 
     size = lambda dtype: torch.empty((), dtype=dtype).element_size()  # noqa: E731
     gpu, adam, el = Counter(), 0, Counter()
-    for name, role, dtype, n, trainable, expert in tensors:
+    for _, role, dtype, n, trainable, expert in tensors:
         el[f"{role}.{'trainable' if trainable else 'frozen'}"] += n
         if role == "engram_table":
             el["engram_table_rows"] += n // 256 if dtype == torch.float8_e4m3fn else 0
@@ -152,12 +152,7 @@ def isoexec_storage(tensors: list, ep: int) -> dict:
             adam += n * state if expert else n * state // ep
             continue
         gpu["frozen"] += n * size(dtype)
-        leaf = name.rsplit(".", 1)[-1]
-        if role in ("attention", "engram") and dtype == torch.float8_e4m3fn and leaf == "weight":
-            gpu["derived"] += n * 2                           # the cached BF16 decode under autograd
-        if role in ("routed", "shared") and leaf in ("weight", "scale"):
-            gpu["derived"] += n * size(dtype)                 # the packed MegaMoE operands (the same bytes)
-    return dict(elements=dict(el), gpu=dict(gpu), pinned_params=gpu["params"], frozen_to_file=gpu["frozen"],
+    return dict(elements=dict(el), gpu=dict(gpu, derived=0), pinned_params=gpu["params"], frozen_to_file=gpu["frozen"],
                 adam_per_rank=adam)
 
 

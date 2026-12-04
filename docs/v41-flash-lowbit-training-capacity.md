@@ -7,11 +7,11 @@ The multi-node GSM8K comparison ([runbook](v41-flash-lowbit-multinode.md)) coloc
 | Shape | Arm | Static HBM per trainer GPU | Left of 179.06 GiB before activations | Host static per node (of 2,015.5 GiB) | Adam files per node | Fits |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | 4×8 | native | 141.21 GiB | **37.85 GiB** | 755.4 GiB (1,260 GiB left) | 1,541.8 GiB | Statically yes; the activation peak at 1,536 tokens needs a GPU check |
-| 4×8 | IsoExec | 175.65 GiB | **3.41 GiB** | 755.4 GiB (1,260 GiB left; +118 GiB page cache) | 1,671.2 GiB | **No.** Fits only after the trainer drops or offloads its derived weight caches |
+| 4×8 | IsoExec | 155.91 GiB | **23.15 GiB** | 755.4 GiB (1,260 GiB left; +118 GiB page cache) | 1,671.2 GiB | Statically yes; the activation peak at 1,536 tokens needs a GPU check |
 | 3×8 | native | 172.85 GiB | **6.21 GiB** | 839.8 GiB (1,176 GiB left) | 2,055.7 GiB | **No** |
-| 3×8 | IsoExec | 212.89 GiB | **−33.83 GiB** | 839.8 GiB (1,176 GiB left; +141 GiB page cache) | 2,183.7 GiB | **No** |
+| 3×8 | IsoExec | 190.35 GiB | **−11.29 GiB** | 839.8 GiB (1,176 GiB left; +141 GiB page cache) | 2,183.7 GiB | **No** |
 
-Use 4×8. Three nodes do not fit either arm. At TP1 and EP24, every rank holds 16 of each layer's 384 routed experts instead of 12, which adds 10.5 GiB of parameters and 21.1 GiB of FP32 main gradients per GPU. Native SkyRL's V4.1 attention admits only trainer TP1, so a wider TP cannot recover the space. The 4×8 IsoExec arm also fails until the trainer stops keeping two derived copies of its frozen codes on the device (see below). Host memory is not the constraint in any shape: about 1.2 TiB per node stays free during rollout before page cache.
+Use 4×8. Three nodes do not fit either arm. At TP1 and EP24, every rank holds 16 of each layer's 384 routed experts instead of 12, which adds 10.5 GiB of parameters and 21.1 GiB of FP32 main gradients per GPU. Native SkyRL's V4.1 attention admits only trainer TP1, so a wider TP cannot recover the space. At 4×8 both arms fit statically. IsoExec has 23.15 GiB left against native's 37.85, and the 14.7 GiB between them are the low-bit codes and scales the IsoExec trainer keeps beside its masters. It keeps no derived copy of them on the device (see below). Host memory is not the constraint in any shape: about 1.2 TiB per node stays free during rollout before page cache.
 
 ## Per trainer GPU
 
@@ -20,8 +20,8 @@ Use 4×8. Three nodes do not fit either arm. At TP1 and EP24, every rank holds 1
 | Trainable parameters (BF16, FP32 for mHC and attention sinks) | 47.09 | 47.09 | 57.64 | 57.64 |
 | FP32 main gradients | 94.04 | 94.04 | 115.13 | 115.13 |
 | Frozen tensors | 0.08 | 14.78 | 0.08 | 17.58 |
-| Derived copies kept on the device | 0 | 19.74 | 0 | 22.55 |
-| **Static total** | **141.21** | **175.65** | **172.85** | **212.89** |
+| Derived copies kept on the device | 0 | 0 | 0 | 0 |
+| **Static total** | **141.21** | **155.91** | **172.85** | **190.35** |
 
 The two arms train the same elements per rank: 8,216,163,328 dense BF16, 39,326,320 FP32 and 16,986,931,200 routed-expert elements at EP32 (22,649,241,600 at EP24). Native SkyRL decodes the release's FP8 and FP4 tensors into BF16 Megatron parameters. It ships them to vLLM, which quantizes them again on reload. Its only frozen tensor is the sparse indexer (43.5M BF16 elements). IsoExec trains the same BF16 masters, but the rollout and the trainer's forward both read the native low-bit codes. The trainer therefore keeps the codes and scales beside the masters and re-encodes them after each step, which costs 14.78 GiB at EP32:
 
@@ -32,20 +32,20 @@ The two arms train the same elements per rank: 8,216,163,328 dense BF16, 39,326,
 | Shared experts' FP8 codes | 1.32 |
 | Engram projection FP8 codes, indexer | 0.29 + 0.04 |
 
-The low-bit trainer also keeps two derived copies on the device for the whole run. Neither is a parameter, and neither is freed when SkyRL offloads the model for rollout:
+The low-bit trainer keeps no derived copy of its codes on the device (IsoExec `cb77edcf`, `f54dc3b6` and `1499f2c9`). The BF16 decode of each FP8 projection that the straight-through backward multiplies with, the MegaMoE operands of the rank's routed experts and shared expert, and `wo_a`'s FP8 operand permuted for `fp8_einsum` are each derived by the call that uses them, and no module keeps them. Before these commits the trainer held them for the whole run: a BF16 decode cache of 10.02 GiB and packed MegaMoE operands of 9.73 GiB per GPU at EP32, which left 3.41 GiB at 4×8, and 1.29 GiB more for `wo_a`'s operand, which this estimate did not count. What remains is a transient per-layer set, part of the activation peak rather than the static total:
 
-| IsoExec derived per GPU at EP32 | GiB | Code site |
+| IsoExec transient per GPU at EP32 | GiB | Lives |
 | --- | ---: | --- |
-| BF16 decode of every FP8 projection with a master (attention 9.43, Engram 0.59), cached under autograd | 10.02 | `Fp8Linear._values`, `isoexec/ops/mm/deepseek_fp8_sm100/linear.py:153` |
-| MegaMoE operands packed from the local routed experts' and the shared expert's codes and scales | 9.73 | `V41Layer._lowbit_packed` / `lowbit_experts`, `isoexec/models/deepseek_v4_1_flash/block.py:575-592` |
+| One layer's BF16 decodes | about 0.25 | from the layer's recompute through its backward (layer recompute, `trainer.gradient_checkpointing`) |
+| One MoE call's packed operands (12 routed experts and the shared expert) | about 0.26 | for that call |
 
-`IsoExecPolicyWorker.offload_to_cpu` (`isoexec/integrations/skyrl/workers.py:74`) calls Megatron's offload and then only `residency.release`, and `refresh_derived_weights` re-derives both caches in place after each update. Dropping the decode cache would leave 13.4 GiB at 4×8. Dropping both would leave 23.2 GiB, still 14.8 GiB (the codes) short of native. That would match the native arm's margin in kind, but its size must be checked against the measured activation peak. The change belongs to the low-bit integration lane, not to this recipe.
+Deriving them per call costs time instead. Per rank and step at 4×8 (6 training microbatches, 40 layers, 12 experts), the trainer makes about 720 packs, 240 layer decodes and 720 `wo_a` operands. Timed one by one at the full model's sizes, they take about 0.55 s of device time when the host runs ahead of the device, and at most about 1.0 s when it does not. The trainer lane puts this at about 1 to 1.5 percent of the step. Logprobs, gradients, post-step parameters and the weight stream are bitwise those of the trainer that kept the copies. The measurements are in `docs/v41-lowbit-e2e.md` ("Trainer memory") and in the trainer lane's `analysis/transient_cost_new.json`.
 
-Activations are excluded. On the native three-layer slice (release layers 0, 1, 20 at EP4, ≤768 tokens per microbatch), the trainer's peak allocation was 84.03 GiB against 68.0 GiB of static buffers, about 16 GiB of dynamic memory. IsoExec recomputes each layer (full, uniform, one layer) and native recomputes selectively (MoE, mHC, layer norm). The full model's peak at 1,536 tokens per microbatch is the first GPU measurement to take: the trainer reports `policy/peak_mem_allocated_gb_max` every step, and the report includes it in the paper table.
+Activations are excluded. On the native three-layer slice (release layers 0, 1, 20 at EP4, ≤768 tokens per microbatch), the trainer's peak allocation was 84.03 GiB against 68.0 GiB of static buffers, about 16 GiB of dynamic memory. IsoExec recomputes each layer (full, uniform, one layer) and native recomputes selectively (MoE, mHC, layer norm), so IsoExec keeps fewer activations, with 14.7 GiB less room for them. The full model's peak at 1,536 tokens per microbatch is the first GPU measurement to take: the trainer reports `policy/peak_mem_allocated_gb_max` every step, and the report includes it in the paper table.
 
 ## Rollout on the same GPUs
 
-During rollout the trainer has offloaded its parameters to pinned host memory and released its gradients, and SkyRL has written its frozen tensors to unlinked files. Each engine rank holds about 34.8 GiB of weights at TP8 (dense text 9.17 GiB and routed experts 268.95 GiB per engine, split eight ways), about 10% more for IsoExec. With 0.8 utilization (143.2 GiB per GPU), that leaves roughly 100 GiB for KV cache and CUDA graphs. A TP4 engine would hold 69.5 GiB per rank. If the IsoExec trainer's 19.74 GiB of derived caches stay resident through rollout, as the code reads, they sit beside the engine's 143.2 GiB and leave about 16 GiB. SkyRL starts the engines and puts them to sleep before it builds the trainer, so vLLM's start-up check does not see these caches. The run's per-node GPU samples show whether they persist.
+During rollout the trainer has offloaded its parameters to pinned host memory and released its gradients, and SkyRL has written its frozen tensors to unlinked files. Each engine rank holds about 34.8 GiB of weights at TP8 (dense text 9.17 GiB and routed experts 268.95 GiB per engine, split eight ways), about 10% more for IsoExec. With 0.8 utilization (143.2 GiB per GPU), that leaves roughly 100 GiB for KV cache and CUDA graphs. A TP4 engine would hold 69.5 GiB per rank. The IsoExec trainer keeps no derived copy of its codes, so none sits beside the engine during rollout. The run's per-node GPU samples show what the asleep engine and the offloaded trainer actually leave.
 
 ## Host memory per node
 
@@ -84,6 +84,6 @@ It reads the release's header census (`isoexec/models/deepseek_v4_1_flash/tests/
 ## Open GPU measurements
 
 - The trainer's per-microbatch activation peak at 1,536 tokens with each arm's recomputation, measured first on the release slice (layers 0, 1, 20) and scaled to the 40 layers.
-- Whether the IsoExec trainer's decode and packed caches stay resident during rollout, and what the asleep engine and the offloaded trainer leave on each GPU.
+- What the asleep engine and the offloaded trainer leave on each GPU during rollout.
 - Peak HBM and host memory of the first full step on the allocation, from `policy/peak_mem_allocated_gb_max` and `memory/<host>.jsonl`.
 - The sustained read-plus-write rate of `ADAM_ROOT` on each node.

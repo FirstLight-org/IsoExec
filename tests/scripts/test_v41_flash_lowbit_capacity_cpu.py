@@ -44,4 +44,4 @@ def test_isoexec_rank_census():
     assert all(e for _, r, _, _, t, e in held if r in ("routed", "shared") and t)   # expert tensors: expert DP 1
     s = cap.isoexec_storage(held, ep=32)
     assert s["gpu"]["main_grads"] == 4 * sum(n for *_, n, t, _ in held if t)
-    assert s["gpu"]["derived"] > 0
+    assert s["gpu"]["derived"] == 0                                 # no resident decode or MegaMoE pack
