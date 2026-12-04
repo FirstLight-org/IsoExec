@@ -165,15 +165,34 @@ class GlmSparseAttention:
     # ------------------------------------------------------------------ trainer
     def forward_train(self, x, mask=None, *, project_out=True):
         """``x`` bf16 [B, T, hidden], ``mask`` bool [B, T] (contiguous span) -> [B, T, hidden] (or the attention rows
-        [B, T, heads, 256] with ``project_out=False``). Differentiable in x and the trainable weights."""
+        [B, T, heads, 256] with ``project_out=False``). Differentiable in x and the trainable weights. Every row of
+        the padded batch is projected; the trainer's layers run ``forward_packed``."""
         b, t, _ = x.shape
         q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x.reshape(b * t, -1))
+        o = self._attend(b, t, mask, q, parallel.copy(latent, self.tp), q_idx, k_idx, gate, w_idx)
+        return self._out(o).view(b, t, -1) if project_out else o.view(b, t, -1, self.g.v_head_dim)
+
+    def forward_packed(self, x, seq):
+        """``x`` bf16 [N, hidden]: the valid tokens of ``seq`` (``model.Packed``) in row-major order -> [N, hidden].
+        The token-wise projections and o_proj run on the N packed rows, the rows the trainer's declared bound counts
+        (``trainer_max_tokens``); only the selector and the attention run on the padded [B, T] layout, where a valid
+        query reads only positions of its own sequence at or before its own, so padding is never read."""
+        q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x)
+        latent = parallel.copy(latent, self.tp)
+        b, t = seq.b, seq.t
+        q, latent, q_idx, k_idx, gate, w_idx = (seq.scatter(v).view(b * t, *v.shape[1:])
+                                                 for v in (q, latent, q_idx, k_idx, gate, w_idx))
+        o = self._attend(b, t, seq.mask, q, latent, q_idx, k_idx, gate, w_idx)
+        return self._out(seq.gather(o.view(b, t, *o.shape[1:])))
+
+    def _attend(self, b, t, mask, q, latent, q_idx, k_idx, gate, w_idx):
+        """The selector and the absorbed attention on the padded rows of ``tokens`` (``b * t`` each; ``latent`` after
+        ``parallel.copy``) -> the attention rows [b * t, heads, 256]."""
         _, lists = sel.glm_kpool_select(q_idx.view(b, t, *q_idx.shape[1:]), k_idx.view(b, t, -1), gate.view(b, t, -1),
                                         self.w.ape, w_idx.view(b, t, -1), mask, topk=self.g.index_topk,
                                         pool_size=self.g.index_kpool, abs_list_stride=t)
-        o = ab.glm_abs_attention(q.contiguous(), parallel.copy(latent, self.tp).contiguous(), self._weight(),
-                                 lists.view(b * t, -1), fp8=self.fp8, max_members=t, causal_sequence_length=t)
-        return self._out(o).view(b, t, -1) if project_out else o.view(b, t, -1, self.g.v_head_dim)
+        return ab.glm_abs_attention(q.contiguous(), latent.contiguous(), self._weight(), lists.view(b * t, -1),
+                                    fp8=self.fp8, max_members=t, causal_sequence_length=t)
 
     # ------------------------------------------------------------------ engine
     def allocate(self, num_blocks: int, device="cuda") -> eng.PagedCache:

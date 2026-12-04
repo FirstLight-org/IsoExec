@@ -470,7 +470,7 @@ class GlmBlock:
     def forward_train(self, streams, seq):
         if self.kda:
             return self.body(streams, lambda x: self.attn.forward_train(x, seq.cu))
-        return self.body(streams, lambda x: seq.gather(self.attn.forward_train(seq.scatter(x), seq.mask)))
+        return self.body(streams, lambda x: self.attn.forward_packed(x, seq))
 
     # ---- engine: rows of prefill chunks and decode tokens (``call``: model.EngineCall)
     def allocate(self, requests: int, blocks: int, device="cuda"):
