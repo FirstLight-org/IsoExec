@@ -1604,6 +1604,9 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_RUN_RECEIPTS": "a directory for per-rank JSON receipts (the trainer's resolved EP gradient-sum mode, "
+                            "ops/collectives/ep_step_sum.report); diagnostics output only, selects no numerical "
+                            "recipe, so processes may differ",
     "ISOEXEC_GDN_CPR_DECODE_TUNE": "engine-only execution choice (decode CTAs per head, measured per process); "
                                    "every split gives the same bits, so processes and ranks may differ",
     "ISOEXEC_VLLM_EXACT_SLEEP": "engine sleep level / host-backup policy; the bytes a forward reads after the "
