@@ -1,0 +1,190 @@
+"""The V4.1 multi-node comparison's record and report on CPU (``examples/skyrl/v41_flash_run_record.py``,
+``examples/skyrl/report_v41_flash_gsm8k.py``): the input and host checks, and a synthetic two-arm RUN_ROOT read back
+into the GLM report's metrics, per-node memory and log evidence."""
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = ROOT / "isoexec/models/deepseek_v4_1_flash/deploy"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rec = load("v41_flash_run_record", "examples/skyrl/v41_flash_run_record.py")
+rep = load("report_v41_flash_gsm8k", "examples/skyrl/report_v41_flash_gsm8k.py")
+SETTINGS = {"seed": 42, "steps": 5, "max_prompt_length": 512, "train_batch_size": 96, "samples_per_prompt": 4,
+            "max_generate_length": 1024, "max_tokens_per_microbatch": 1536, "engine_gpu_memory_utilization": 0.8}
+
+
+def declared(name="node4x8_gsm8k_lowbit.json"):
+    return json.loads((DEPLOY / name).read_text())
+
+
+def test_trainer_rows_cover_the_budget_and_the_longest_sequence():
+    assert rec.packed_row_problems(declared(), "4x8", SETTINGS) == []
+    assert rec.packed_row_problems(declared("node3x8_gsm8k_lowbit.json"), "3x8", SETTINGS) == []
+    short = dict(declared(), trainer_max_tokens=1024)
+    assert rec.packed_row_problems(short, "4x8", SETTINGS)
+    assert rec.packed_row_problems(declared(), "4x8", dict(SETTINGS, max_generate_length=2048))
+
+
+def node(host, available=1900.0, shm_free=1000.0):
+    return dict(host=host, gpus=[dict(index=str(i), name="NVIDIA B200", driver_version="580",
+                                      clock_slowdown_reasons="0x0") for i in range(8)],
+                gpu_processes=[], environment={}, packages={}, python="3.12", prefix="/rt",
+                sources={"isoexec": {}, "skyrl": {}}, nvcc=["13.0"], storage=dict(writable=True, free_gib=3000.0,
+                                                                                    path="/nvme"),
+                run_root_writable=True, data_sha256={}, checkpoint=dict(config=True, shards=48),
+                wandb_reachable=None, limits={}, infiniband={}, memory=dict(MemAvailable=available),
+                dev_shm_free_gib=shm_free, vllm_plugin_load=dict(isoexec_modules=[]), isoexec_in_task=[])
+
+
+def test_cluster_checks_host_memory_shm_and_disk():
+    nodes = [node(f"n{i}") for i in range(4)]
+    assert rec.cluster_problems(nodes, nodes[0], arm="isoexec", gpus_per_node=8, node_count=4, ep=32,
+                                launcher_env={}) == []
+    nodes[1] = node("n1", available=500.0, shm_free=300.0)
+    nodes[2]["storage"]["free_gib"] = 1600.0
+    found = rec.cluster_problems(nodes, nodes[0], arm="isoexec", gpus_per_node=8, node_count=4, ep=32,
+                                 launcher_env={})
+    assert any("n1: 500 GiB of host memory" in p for p in found)
+    assert any("n1: /dev/shm has 300 GiB free" in p for p in found)
+    assert any("n2: optimizer storage" in p for p in found)
+    # native keeps its Engram copies in pinned memory, not /dev/shm; 1600 GiB holds its Adam files at EP32
+    assert not any("/dev/shm" in p or "optimizer" in p for p in rec.cluster_problems(
+        [node("n0", shm_free=0.0)] + [node(f"n{i}") for i in range(1, 4)], node("n0"), arm="native",
+        gpus_per_node=8, node_count=4, ep=32, launcher_env={}))
+
+
+def test_memory_sampler_stops_on_the_stop_file(tmp_path):
+    (tmp_path / "memory").mkdir()
+    (tmp_path / "memory" / "stop").touch()
+    assert rec.sample_memory(str(tmp_path), 0.01)["samples"] == 0
+    assert rec.meminfo()["MemTotal"] > 0
+
+
+# ---------------------------------------------------------------------------------------------------- report
+
+
+def step_record(step, iso):
+    return {"step": step, "timing/step": 100.0 + step + (5 if iso else 0), "timing/generate": 40.0,
+            "timing/fwd_logprobs_values_reward": 10.0, "timing/policy_logprob_forward": 9.0,
+            "timing/policy_forward_backward": 30.0, "timing/policy_optim_step": 8.0, "timing/policy_train": 40.0,
+            "timing/sync_weights": 5.0, "timing/sync_weights_only_transfer": 4.0,
+            "generate/returned_response_tokens": 384 * 200, "generate/returned_response_count": 384,
+            "generate/min_num_tokens": 100, "generate/max_num_tokens": 300, "generate/response_length_max": 300,
+            "generate/response_length_p50": 200, "generate/response_length_p90": 280,
+            "generate/responses_at_length_cap": 0, "generate/responses_stopped_by_length": 0,
+            "generate/tokens_per_second": 1920.0, "trainer/policy_train_tokens": 100000,
+            "trainer/policy_train_tokens_per_second": 2500.0, "reward/avg_raw_reward": 0.8,
+            "policy/rollout_train_logprobs_abs_diff_max": 0.0 if iso else 0.25,
+            "policy/rollout_train_logprobs_abs_diff_mean": 0.0 if iso else 0.01,
+            "policy/rollout_train_mismatched_tokens": 0 if iso else 70000,
+            "policy/rollout_train_audited_tokens": 76800, "policy/grad_norm": 0.5,
+            "policy/peak_mem_allocated_gb_max": 150.0}
+
+
+def write_arm(root, arm, *, log_extra="", capture=1536):
+    iso = arm == "isoexec"
+    path = root / arm
+    (path / "logs").mkdir(parents=True)
+    records = [step_record(s, iso) for s in range(1, 6)]
+    (path / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (path / "rc.txt").write_text("0\n")
+    audit = "".join(f"Rollout audit step {r['step']}: {r['policy/rollout_train_mismatched_tokens']} of 76800 differ; "
+                    f"mean={r['policy/rollout_train_logprobs_abs_diff_mean']} "
+                    f"max={r['policy/rollout_train_logprobs_abs_diff_max']}\n" for r in records)
+    (path / "coordinator.log").write_text(audit)
+    timers = "".join(f"2026-12-04 10:0{s}:00.000 | INFO | Started: 'generate'\n"
+                     f"2026-12-04 10:0{s}:40.000 | INFO | Finished: 'generate', time cost: 40.00s\n" for s in range(5))
+    patch = "INFO Installed DeepSeek-V4/V4.1 weight-sync reload patch (vllm#64357 finalize)\n"  # the driver, either arm
+    (path / "skyrl.log").write_text(timers + patch + log_extra)
+    if not iso:   # one line per engine worker: 4 engines x TP8, a node each
+        (path / "logs" / "infra-1.log").write_text("".join(
+            f"(RayWorkerProc pid={100 + w % 8}, ip=10.0.0.{w // 8}) INFO {patch}" for w in range(32)))
+    deployment = declared()
+    inputs = dict(profile="lowbit", settings=SETTINGS, deployment=deployment, data_sha256={"train.parquet": "d"},
+                  launcher_sha256="l", entry_sha256="e", deployment_sha256="ds", model_index_sha256="i",
+                  model_config_sha256="c", program_sha256="p", checkpoint={"manifest_sha256": "m"},
+                  code={"isoexec": {"commit": "a" * 40}, "skyrl": {"commit": "b" * 40}},
+                  runtime={"packages": {}, "torch": "2.14"}, problems=[])
+    (path / "inputs.json").write_text(json.dumps(inputs))
+    (path / "cluster.json").write_text(json.dumps({"nodes": [{"host": f"n{i}"} for i in range(4)], "problems": []}))
+    config = {"trainer": {"run_name": f"group-{arm}", "ckpt_path": f"/runs/{arm}/checkpoints",
+                          "gradient_checkpointing": iso, "remove_microbatch_padding": iso,
+                          "max_tokens_per_microbatch": 1536},
+              "isoexec": {"model_package": "isoexec.models.deepseek_v4_1_flash",
+                          "trainer_capture_max_tokens": capture} if iso else None}
+    (path / "resolved-config.json").write_text(json.dumps(config))
+    if iso:
+        (path / "receipts").mkdir()
+        for r in range(32):
+            (path / "receipts" / f"trainer-ep-grad-sum-rank{r:05d}.json").write_text(
+                json.dumps({"ep_grad_sum": "per_step", "reason": "fp32 main grads", "sums_per_step": 40}))
+    (path / "memory").mkdir()
+    t0 = rep.dt.datetime.strptime("2026-12-04 10:00:00.000", "%Y-%m-%d %H:%M:%S.%f").timestamp()
+    for host in ("n0", "n1"):
+        rows = [dict(t=t0 + dt, MemTotal=2015.5, MemAvailable=1300.0 - dt, Shmem=380.0, Cached=100.0,
+                     gpu_used_mib=[100000 + dt] * 8) for dt in (10, 50, 70)]
+        (path / "memory" / f"{host}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+@pytest.fixture
+def comparison(tmp_path):
+    write_arm(tmp_path, "native")
+    write_arm(tmp_path, "isoexec")
+    return tmp_path
+
+
+def test_report_reads_both_arms(comparison):
+    result = rep.compare(comparison)
+    errors = {k: result[k].get("error") for k in ("native", "isoexec")}
+    assert result["valid_measurement"] and result["accepted"], errors
+    iso, native = result["isoexec"], result["native"]
+    assert iso["log_evidence"]["counts"]["refusals"] == 0
+    assert native["log_evidence"]["reload_patched_engine_workers"] == 32
+    assert iso["ep_gradient_sum"]["mode"] == "per_step" and iso["ep_gradient_sum"]["ranks"] == 32
+    assert [r["differing_tokens"] for r in iso["paper_table"]] == [0] * 5
+    assert result["iso_over_native_time_steps_2_on"] == pytest.approx(sum(105.0 + s for s in range(2, 6))
+                                                                       / sum(100.0 + s for s in range(2, 6)))
+    memory = iso["memory"]["n0"]
+    assert memory["whole_arm"]["host_used_gib"] == pytest.approx(2015.5 - 1230.0)
+    assert memory["phases"]["generate"]["samples"] == 2 and memory["whole_arm"]["gpu_used_mib"] == [100070] * 8
+    assert all(d["justification"] for d in result["config_differences"])
+
+
+@pytest.mark.parametrize("arm, line", [("isoexec", "RuntimeError: WEIGHTS_DISCARDED: layer 3\n"),
+                                       ("isoexec", "ISOEXEC_DG_JIT_SEALED: kernel sm100_fp8\n"),
+                                       ("native", "[ISOEXEC-EP-SUM] mode=per_step\n"),
+                                       ("native", "INFO Running FlashInfer autotune with 1 dummy runs\n")])
+def test_report_refuses_a_flagged_log(tmp_path, arm, line):
+    for name in ("native", "isoexec"):
+        write_arm(tmp_path, name, log_extra=line if name == arm else "")
+    result = rep.compare(tmp_path)
+    assert not result[arm]["complete_steps"] and not result["accepted"]
+
+
+@pytest.mark.parametrize("workers", [0, 31])
+def test_report_refuses_a_native_engine_without_skyrls_reload_patch(comparison, workers):
+    """The driver's own line does not count: every engine worker must have installed the patch."""
+    log = comparison / "native" / "logs" / "infra-1.log"
+    log.write_text("".join(log.read_text().splitlines(keepends=True)[:workers]))
+    result = rep.compare(comparison)
+    assert result["native"]["log_evidence"]["reload_patched_engine_workers"] == workers and not result["accepted"]
+
+
+@pytest.mark.parametrize("capture", [None, 6144])
+def test_report_refuses_an_isoexec_capture_bound_other_than_the_declared_rows(tmp_path, capture):
+    """The capture bound is the declaration's trainer_max_tokens, the token budget and the sweep's bound."""
+    write_arm(tmp_path, "native")
+    write_arm(tmp_path, "isoexec", capture=capture)
+    result = rep.compare(tmp_path)
+    assert not result["isoexec"]["complete_steps"] and not result["accepted"]
