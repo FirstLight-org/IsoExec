@@ -102,6 +102,54 @@
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
+    },
+    {
+      "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",
+      "prefix": "vllm.v1.kv_cache_interface",
+      "category": "gate",
+      "reason": "Gate test: builds the pinned wheel's own FullAttentionSpec to drive the V1 engine's cache planning through the CUSTOM backend, the caller the backend must satisfy. Assertions only."
+    },
+    {
+      "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",
+      "prefix": "vllm.v1.worker.utils",
+      "category": "gate",
+      "reason": "Gate test: calls the pinned wheel's customize_attention_spec and select_common_block_size, the engine's real spec-bearing block selection, on the CUSTOM backend. Assertions only."
+    },
+    {
+      "path": "ops/logprobs/logprobs_sm90/tests/test_shard_sample_gpu.py",
+      "prefix": "vllm.v1.worker.gpu.sample",
+      "category": "gate",
+      "reason": "Gate test: vLLM's own gumbel_sample and _ranks_kernel are the gathered-path reference the sharded sampler must equal bitwise. Comparator only; production sampling does not import them from here."
+    },
+    {
+      "path": "ops/moe/tests/ep_matrix_gpu.py",
+      "prefix": "megatron.core.parallel_state.RankGenerator",
+      "category": "gate",
+      "reason": "Gate test: Megatron's own RankGenerator (order tp-cp-ep-dp-pp) states the dense and expert rank groups the EP battery must reproduce, so a change in Megatron's ordering fails here. Comparator only."
+    },
+    {
+      "path": "ops/moe/tests/test_ep_mesh_dispatch_cpu.py",
+      "prefix": "megatron.core.parallel_state.RankGenerator",
+      "category": "gate",
+      "reason": "Gate test: Megatron's own RankGenerator (order tp-cp-ep-dp-pp) states the dense and expert rank groups the EP mesh must reproduce, so a change in Megatron's ordering fails here. Comparator only."
+    },
+    {
+      "path": "ops/attention/deepseek_v41_cache_sm100/tests/test_paged_lowbit_gpu.py",
+      "prefix": "vllm.models.deepseek_v41.common.rope",
+      "category": "gate",
+      "reason": "Gate test: vLLM 0.33's own build_deepseek_v4_rope cache is the comparator for rope_table, the one RoPE table every V4.1 recipe reads, at every position. Skipped without vLLM (then precompute_freqs_cis on CUDA)."
+    },
+    {
+      "path": "ops/attention/deepseek_v41_cache_sm100/tests/test_paged_lowbit_gpu.py",
+      "prefix": "vllm.config",
+      "category": "gate",
+      "reason": "Gate test: the VllmConfig context vLLM requires to build that RoPE comparator, as vLLM builds its model. Comparator setup only."
+    },
+    {
+      "path": "ops/attention/dsa_sm100/tests/test_dualrail_lowbit_gpu.py",
+      "prefix": "vllm._flashmla_C",
+      "category": "gate",
+      "reason": "Gate test: loads vLLM's FlashMLA extension to run native's fused_norm_rope_attn_rope_cast_decode, the comparator the low-bit dual-rail leaf must match bit for bit. Production attention does not import it."
     }
   ]
 }
