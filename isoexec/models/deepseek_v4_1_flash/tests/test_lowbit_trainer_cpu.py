@@ -150,12 +150,32 @@ def _old_pack_inputs(block):
             torch.cat((sh.w1.scale.view(torch.uint8), sh.w3.scale.view(torch.uint8)), 0), sh.w2.weight, sh.w2.scale)
 
 
+def _vendored_transform():
+    """The vendored DeepGEMM's ``transform_weights_for_mega_moe`` and its two helpers, run from their source (importing
+    their module loads the CUDA extension)."""
+    import ast
+    import types
+    import typing
+    from pathlib import Path
+
+    from isoexec.ops._vendor import deep_gemm
+    tree = ast.parse((Path(deep_gemm.__file__).parent / "mega" / "__init__.py").read_text())
+    keep = {"_interleave_weights", "_transpose_sf_for_utccp", "transform_weights_for_mega_moe"}
+    body = [f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name in keep]
+    assert {f.name for f in body} == keep
+    ns = {"torch": torch, "Tuple": typing.Tuple, "Union": typing.Union}
+    exec(compile(ast.Module(body, []), "deep_gemm/mega/__init__.py", "exec"), ns)
+    return types.SimpleNamespace(transform_weights_for_mega_moe=ns["transform_weights_for_mega_moe"])
+
+
 @pytest.mark.parametrize("side", ["trainer", "engine"])
 def test_trainer_row_packs_its_expert_operands_per_call_and_keeps_none(monkeypatch, side):
     """A trainer row's MegaMoE operands are packed on every call and never kept (the codes are their only resident
-    form); an engine row packs once per version. The pack's input is the holders' bytes, expert-major, as before."""
+    form); an engine row packs once per version. The operands are the vendored DeepGEMM transform of the holders'
+    bytes, expert-major, as the pack built them before (one copy per expert projection, the codes moved as bytes)."""
     from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
-    monkeypatch.setattr(mega_lowbit, "pack", lambda *operands: operands)
+    dg = _vendored_transform()
+    monkeypatch.setattr(mega_lowbit, "_dg", lambda: dg)
     block = next(iter(_trainer(1, 0, 32, 3, side=side).layers()))
     g = torch.Generator().manual_seed(7)
     for e in [block.ffn.experts[str(x)] for x in block.ep.local] + [block.ffn.shared_experts]:
@@ -169,5 +189,12 @@ def test_trainer_row_packs_its_expert_operands_per_call_and_keeps_none(monkeypat
         assert first is not second and block._lowbit_packed is None
     else:
         assert first is second and block._lowbit_packed is not None
-    for got, want in zip(first, _old_pack_inputs(block), strict=True):
-        assert got.shape == want.shape and torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+    w13, s13, w2, s2, *shared = _old_pack_inputs(block)
+    l1, l2 = dg.transform_weights_for_mega_moe((w13, mega_lowbit._sf_words(s13)), (w2, mega_lowbit._sf_words(s2)))
+    want = (*l1, *l2, *mega_lowbit.pack_shared(*shared))
+    for packed in (first, second):
+        got = (*packed.l1, *packed.l2, *packed.sl1, *packed.sl2)
+        assert packed.l1[0].dtype == torch.int8 and len(got) == len(want)
+        for a, b in zip(got, want):
+            assert a.shape == b.shape and a.stride() == b.stride() and a.dtype == b.dtype
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)) if a.element_size() == 1 else torch.equal(a, b)

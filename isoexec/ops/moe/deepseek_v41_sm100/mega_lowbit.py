@@ -161,11 +161,13 @@ def pack_shared(sw13, ss13, sw2, ss2) -> tuple:
 def pack(w13, s13, w2, s2, sw13, ss13, sw2, ss2) -> Packed:
     """Checkpoint bytes -> MegaMoE operands. Routed ``w13`` [n, 2I, H/2] / ``w2`` [n, H, I/2] packed E2M1 (int8 or
     uint8; low nibble = even k) with UE8M0 ``s13`` [n, 2I, H/32] / ``s2`` [n, H, I/32] (uint8 or float8_e8m0fnu);
-    shared ``sw13`` [2I, H] / ``sw2`` [H, I] E4M3 with UE8M0 32x32 ``ss13`` [2I/32, H/32] / ``ss2`` [H/32, I/32]."""
-    l1, l2 = _dg().transform_weights_for_mega_moe((w13.view(torch.int8), _sf_words(s13)),
-                                                  (w2.view(torch.int8), _sf_words(s2)))
+    shared ``sw13`` [2I, H] / ``sw2`` [H, I] E4M3 with UE8M0 32x32 ``ss13`` [2I/32, H/32] / ``ss2`` [H/32, I/32].
+    The L1 interleave moves whole rows, so the codes go through it as int64 (eight codes bytes per element, the same
+    bytes at a fraction of the byte-wise copy's time)."""
+    (l1w, l1s), l2 = _dg().transform_weights_for_mega_moe((w13.view(torch.int8).view(torch.int64), _sf_words(s13)),
+                                                          (w2.view(torch.int8), _sf_words(s2)))
     shared = pack_shared(sw13, ss13, sw2, ss2)
-    return Packed(l1, l2, shared[:2], shared[2:])
+    return Packed((l1w.view(torch.int8), l1s), l2, shared[:2], shared[2:])
 
 
 _ROUTED_ROWS: dict = {}
