@@ -1,0 +1,173 @@
+{
+ "kind": "engine",
+ "mode": "native",
+ "host": "k-8323a1e90000",
+ "python": "3.12.13",
+ "versions": {
+  "torch": "2.14.0+cu130",
+  "vllm": "0.33.0",
+  "megatron-core": "0.21.0+ed9c2c8c1",
+  "megatron-bridge": "0.8.0+7171584b",
+  "transformer-engine": "2.19.0",
+  "transformers": "5.22.0",
+  "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+  "numpy": "2.3.5",
+  "triton": "3.8.0",
+  "nvidia-nccl-cu13": "2.30.7"
+ },
+ "model": "Qwen3.6-27B-8f33b989",
+ "devices": [
+  "NVIDIA H100 80GB HBM3"
+ ],
+ "tp": 2,
+ "max_num_seqs": 128,
+ "prompts": 64,
+ "samples_per_prompt": 5,
+ "max_tokens": 1024,
+ "temperature": 1.0,
+ "ignore_eos": false,
+ "seed": 0,
+ "prompt_tokens": 28450,
+ "requests": 320,
+ "generated_tokens": 324015,
+ "generate_wall_s": 65.03737834095955,
+ "tokens_per_s": 4981.98125855175,
+ "finish_reasons": {
+  "stop": 26,
+  "length": 294
+ },
+ "generated_tokens_per_request": {
+  "min": 604,
+  "median": 1024.0,
+  "max": 1024
+ },
+ "first_token_s": {
+  "median": 23.65004143025726,
+  "max": 47.35107875429094
+ },
+ "decode_step": {
+  "outputs": 300282,
+  "median_s": 0.021876689977943897,
+  "mean_s": 0.02258760353669616,
+  "p10_s": 0.01735206414014101,
+  "p90_s": 0.022735053673386574
+ },
+ "engine_init_s": 118.00025102123618,
+ "warmup": {
+  "max_tokens": 8,
+  "wall_s": 4.648165998980403
+ },
+ "engine_kwargs": {
+  "distributed_executor_backend": "mp",
+  "dtype": "bfloat16",
+  "enable_prefix_caching": false,
+  "generation_config": "vllm",
+  "gpu_memory_utilization": 0.9,
+  "language_model_only": true,
+  "max_model_len": 1164,
+  "max_num_seqs": 128,
+  "model": "/mnt/local_storage/models/Qwen3.6-27B-8f33b989",
+  "seed": 0,
+  "tensor_parallel_size": 2,
+  "tokenizer": "/mnt/local_storage/models/Qwen3.6-27B-8f33b989"
+ },
+ "resolved": {
+  "parallel": {
+   "tensor_parallel_size": 2,
+   "pipeline_parallel_size": 1,
+   "data_parallel_size": 1,
+   "enable_expert_parallel": false,
+   "prefill_context_parallel_size": 1,
+   "decode_context_parallel_size": 1,
+   "distributed_executor_backend": "mp",
+   "world_size": 2
+  },
+  "use_v2_model_runner": true,
+  "compilation": {
+   "mode": "3",
+   "cudagraph_mode": "FULL_AND_PIECEWISE",
+   "cudagraph_capture_sizes": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    72,
+    80,
+    88,
+    96,
+    104,
+    112,
+    120,
+    128,
+    136,
+    144,
+    152,
+    160,
+    168,
+    176,
+    184,
+    192,
+    200,
+    208,
+    216,
+    224,
+    232,
+    240,
+    248,
+    256
+   ]
+  },
+  "model": {
+   "architectures": [
+    "Qwen3_5ForConditionalGeneration"
+   ],
+   "max_model_len": 1164,
+   "logprobs_mode": "raw_logprobs",
+   "dtype": "torch.bfloat16"
+  },
+  "cache": {
+   "enable_prefix_caching": false
+  },
+  "scheduler": {
+   "enable_chunked_prefill": true,
+   "max_num_batched_tokens": 2048,
+   "max_num_seqs": 128
+  },
+  "attention_backend": "None"
+ },
+ "workers": [
+  {
+   "host": "k-8323a1e90000",
+   "pid": 2635984,
+   "device": "NVIDIA H100 80GB HBM3",
+   "capability": [
+    9,
+    0
+   ],
+   "model_type": "vllm.model_executor.models.qwen3_5.Qwen3_5ForConditionalGeneration",
+   "isoexec_module_count": 0
+  },
+  {
+   "host": "k-8323a1e90000",
+   "pid": 2635985,
+   "device": "NVIDIA H100 80GB HBM3",
+   "capability": [
+    9,
+    0
+   ],
+   "model_type": "vllm.model_executor.models.qwen3_5.Qwen3_5ForConditionalGeneration",
+   "isoexec_module_count": 0
+  }
+ ],
+ "isoexec_modules_in_workers": [
+  0,
+  0
+ ]
+}
