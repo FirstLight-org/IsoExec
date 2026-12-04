@@ -106,30 +106,48 @@ cumem pool of their own, every component prepares its engine execution in anothe
 Parameters' pool returns what that component released (`weights_sleep.weights_subpool`, built on vLLM's nested
 `use_memory_pool` and its `_trim`). The warm-up runs each signature in a scratch scope (`core/scratch.py`) that
 the vLLM plugin sets to the same pool, so each signature's operands go back when it ends. With both, B14 loads at
-EP 1 in sleep mode. The engine process peaks at 129 GiB on the device during the warm-up, and its live memory stays
-at about 99 GiB while the rows pack, each row adding 6.7 GiB of packed operands and releasing 6.7 GiB of holders.
+EP 1 in sleep mode in 981 s. The engine process peaks at 138.6 GiB on the device during the warm-up, and its live
+memory stays at about 99 GiB while the rows pack, each row adding 6.7 GiB of packed operands and releasing 6.7 GiB of
+holders. About 17 GiB of that peak is free memory in the Parameters' pool, which holds 116.3 GiB of segments for
+99.2 GiB of tensors when the first component starts to prepare. The pool gives free memory back only at a trim, and
+the first trim follows the warm-up.
 
-The level-2 gates on B14 at EP 1 run on one card. Before every sleep the harness overwrites each byte the sleep may
+The level-2 gates ran on B14 at EP 1 on one card. Before every sleep the harness overwrites each byte the sleep may
 discard with 0xFF, so a byte the update failed to rewrite would show in the digests whether or not the remapped pages
-kept their old contents. The gates are (1) sleep, wake, update with the release's bytes, then probes bitwise equal to
-the fresh engine, 33,207 of 33,207 digests equal, no address moved, no capture and the serve seal held, (2) the same
-with the moved bytes against a fresh engine on the moved checkpoint, and (3) a wake without an update, after which
-serving must be refused by name. Their results and the IsoExec side of the timing below are pending a free card.
+kept their old contents. Each sleep found a 100.44 GiB weights pool in 247 allocations. It discarded 5.04 GiB of
+Parameters and 95.33 GiB of derived copies and packed operands, and it kept the other 970 MiB (220 ranges) in the
+pinned stash.
 
-Native vLLM 0.33's level 2 on B14 at EP 1, two SkyRL cycles (sleep, wake the weights, the update of gate e, wake the
-KV cache):
+1. Sleep, wake and an update with the release's bytes gave probes bitwise equal to the fresh engine's, with 33,207
+   of 33,207 digests equal and no address moved.
+2. The same cycle with the moved bytes gave probes bitwise equal to a fresh engine on the moved checkpoint and to an
+   in-place update without a sleep. All 33,207 digests equal the in-place update's, and no address moved.
+3. A wake without an update, then a request, made the worker raise `WeightsDiscardedError` (`WEIGHTS_DISCARDED`) in
+   its first forward. vLLM reports the failure to the client as `EngineDeadError`.
 
-| | cycle 1 | cycle 2 |
+Neither cycle captured a graph (the replay count rose from 62 to 124 and then 186), and every phase after the fresh
+engine's probes ran under the serve seal without a JIT compile. The fresh probes ran unsealed. This branch lacks the
+int lane's V2 sampler warm-up (65518896), so vLLM's `_gumbel_sample_kernel` compiles at the first sampled token.
+
+Level 2 on B14 at EP 1, SkyRL's cycle (sleep, wake the weights, the update of gate e, wake the KV cache). The update
+rows exclude the disk read that stands in for the wire (21-22 s per IsoExec update).
+
+| | IsoExec, cycles 1-3 | native vLLM 0.33, cycles 1-2 |
 |---|---|---|
-| sleep | 0.85 s | 1.37 s |
-| wake weights | 0.22 s | 1.11 s |
-| update | 8.9 s | 7.5 s |
-| wake KV cache | 0.22 s | 0.36 s |
-| host memory | 0.5 GiB of named buffers copied per sleep | the same |
+| sleep | 0.89, 0.63, 1.83 s | 0.85, 1.37 s |
+| wake weights | 0.25, 0.34, 0.24 s | 0.22, 1.11 s |
+| update | load 5.3 s + finish 0.5 s = 5.8 s, 5.8 s | 8.9, 7.5 s |
+| wake KV cache | 2.56, 0.10, 0.11 s | 0.22, 0.36 s |
+| device memory the sleep frees | 108.5 GiB | 108.5 GiB |
+| host memory | a 0.95 GiB pinned stash, allocated at the first sleep and reused | 0.5 GiB of named buffers copied per sleep |
+
+The update after a wake costs what an update without a sleep costs (load 5.1 s + finish 0.6 s on the same engine).
+The third IsoExec cycle is the refusal of gate 3, so it has no update.
 
 ## Left for the 4-node run
 
 - EP 4 gates (b) and (c).
+- The level-2 gates at more than one rank. The e2e run's IsoExec arm sleeps at level 2 every step at EP 4.
 - vLLM's `reload_weights` after a level-2 discard fails for the released routed holders. The weight-update path
   (start, load, finish) is the supported one.
 - The prebuilt kernel store must be built with `digest_sm100` (the operand digests of `check_current`; the prebuilt

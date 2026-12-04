@@ -515,8 +515,21 @@ L0b native profile (GPU) ─────┤                          │        
   host plumbing), which `5081f85` does not have, so `wo_a` writes `wo_b`'s MXFP8 input directly (row 23). Reuse:
   `_grouped_out`'s call site and the grouped weight cache, with the column permutation of row 22i.
 - **Gates:** 288 B records byte-equal to vLLM's writer; leaf outputs (codes, scale bytes, lse) == the CPU oracle built
-  from contract rows 22a-22i; equal to native mega attention at decode on recorded inputs; prefill == decode bitwise
-  for the same token (native fails this); invariance across batch and TP head counts; time vs native mega attention.
+  from contract rows 22a-22i; equal to native mega attention at decode on recorded inputs; invariance across batch and
+  TP head counts; time vs native mega attention. Prefill against decode is three engine checks on the six-layer slice
+  (`/raid/user_data/akj2/v41-lowbit-bench/int/cu130/slice_pd.py`): (a) under the `full_decoder` CED program, a
+  whole-sequence prefill of a prompt and its first k generated tokens samples decode step k's token with the same
+  log-prob bits; (b) under the release program (`bounded_replay`), the decode rows are bitwise the same at prefill chunk
+  budgets 64, 256 and 2048; (c) the trainer's logprobs equal the engine's on every response token, including prompts
+  longer than the 128-token replay window. On the slice at `23a0b205` with CUDA 13.2, (a) passes 24/24, (b) gives
+  bit-identical decode rows for all 8 prompts (9 to 700 tokens) at budgets 64 and 2048 against 256, and (c) matches
+  3072/3072 tokens with prompts of 170 to 226 tokens. Check (a) is not defined under `bounded_replay`. There the decoder
+  runs from `s = max(0, prompt_len - 128)`, so its bits are a function of the token prefix and `s`, and prefilling a
+  prompt and k generated tokens as a new request moves `s` and changes every check whose sequence passes 128 tokens.
+  `slice_pd.py` therefore runs (a) under `full_decoder` and refuses the release program.
+- **Multi-turn.** `s` comes from each turn's prompt length, so multi-turn RL, where a later turn's prompt holds earlier
+  generated tokens, has to pass the trainer `s` per turn. Single-turn GSM8K does not depend on it, but a multi-turn
+  recipe must.
 - **7.4:** covered as is: rule 1, one continued chain per (query token, head) over the selected keys in one fixed
   order, `G = 1`; not FlashMLA's split-KV, nothing pinned. `wo_a`: rule 3, K = 4096 per group unsharded, `G = 1`.
   Design-gaps G3 asks the design text to name the key order and the lazy policy as part of the reducer.
@@ -606,6 +619,7 @@ L0b native profile (GPU) ─────┤                          │        
 | R6 | **Integer atomics** in MegaMoE slot allocation. | Not a design gap: the requirement is a combine order independent of placement (`requirements.tex:54`), which the canonical combine keeps. |
 | R7 | **NVFP4 is not in the design.** | L6 deferred; design-gaps G1 / G2 state what an NVFP4 activation path must satisfy. The NVFP4 KV record (L7) has no global scale and is a per-16 function, already expressible. |
 | R8 | **Elementwise implementations** (`rsqrtf` approx, `expf` / `tl.exp` / `__expf`, FMA forms, FTZ, the router's `tl.log(1 + tl.exp)`) are not rounding points but change bits relative to native. | IsoExec owns both sides, so trainer == rollout holds either way. Copy native's form where the edit is local (L7's RoPE and epilogue, L2's SiLU); the rest is a recorded decision (contract doc, section 3 note). |
+| R9 | **The CUDA toolkit changes compiled bits.** The 4-node cluster has CUDA 13.0, while the lanes build with 13.5 (`/usr/local/cuda`). CUDA 13.0's ptxas fuses a packed `mul.rn.f32x2` that feeds an `add.rn.f32x2` into one FFMA2 even under `--fmad=false`, which 13.1 through 13.5 do not, and the leaf's `cvt.rn.bf16x2.e4m3x2` needs PTX ISA 9.2 (CUDA 13.2). Under 13.0 the indexer's two-row blocks fused their score pairs while its one-row blocks did not, so a row's score depended on its pairing, which differs between prefill, decode and the trainer. | The DSA indexer and the BF16-KV leaf compute each multiply-then-add pair as scalar `__fmul_rn` / `__fadd_rn`, which no toolkit fuses, and below 13.2 the leaf converts E4M3 to BF16 through FP16 and FP32 as dual-rail does. Every V4.1 extension and DeepGEMM kernel then compiles to the same floating-point operations under 13.0 and 13.2, the six-layer slice gives the same bits under both as before the change, and the trainer's logprobs equal the engine's on every token under both. The extensions also compile to the same packed operations under 13.5. For the 4-node runbook, set `CUDA_HOME` to the cluster's toolkit on every node, put `$CUDA_HOME/bin` on `PATH` and build the prebuilt store under it. The store is keyed by the nvcc version, so a store built with another toolkit misses every extension and DeepGEMM kernel. Triton and CuTe DSL use their bundled compilers whatever `CUDA_HOME` is. |
 
 ## 7. Evidence index
 

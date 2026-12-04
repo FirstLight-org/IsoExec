@@ -179,6 +179,14 @@ __device__ __forceinline__ float2 ieee_add2(float2 a, float2 b) {
     return make_float2(ieee_add(a.x, b.x), ieee_add(a.y, b.y));
 }
 
+//: acc + r * w per lane, the multiply and then the add each rounded (RN, this TU's FTZ): the one-row fold's
+//: `a + r * w`.  Scalar __fmul_rn / __fadd_rn, never the packed __fmul2_rn / __fadd2_rn pair: CUDA 13.0's ptxas
+//: contracts a mul.rn.f32x2 feeding an add.rn.f32x2 into one FFMA2 (a single rounding), which made a two-row
+//: block's scores differ from a one-row block's.  Neither ptxas contracts the scalar pair.
+__device__ __forceinline__ float2 mul_add2(float2 acc, float2 r, float2 w) {
+    return make_float2(__fadd_rn(acc.x, __fmul_rn(r.x, w.x)), __fadd_rn(acc.y, __fmul_rn(r.y, w.y)));
+}
+
 __device__ __forceinline__ uint64_t smem_desc_sw128(const void *ptr) {
     cute::UMMA::SmemDescriptor d;
     d.desc_ = 0;
@@ -523,9 +531,9 @@ dsa_indexer_kernel(const __grid_constant__ IndexerParams p,
                                     const float4 ww = w4[(c * 16 + i) / 2];
                                     const int l = (c * 16 + i) / 4;
                                     const float2 ra = make_float2(fmaxf(v0[i], 0.0f), fmaxf(v1[i], 0.0f));
-                                    acc[l] = __fadd2_rn(acc[l], __fmul2_rn(ra, make_float2(ww.x, ww.y)));
+                                    acc[l] = mul_add2(acc[l], ra, make_float2(ww.x, ww.y));
                                     const float2 rb = make_float2(fmaxf(v0[i + 1], 0.0f), fmaxf(v1[i + 1], 0.0f));
-                                    acc[l] = __fadd2_rn(acc[l], __fmul2_rn(rb, make_float2(ww.z, ww.w)));
+                                    acc[l] = mul_add2(acc[l], rb, make_float2(ww.z, ww.w));
                                 }
                             }
                         }
@@ -570,8 +578,8 @@ dsa_indexer_kernel(const __grid_constant__ IndexerParams p,
                     s1 = acc[0].y;
                 } else
                 if (item.nq == 2) {
-                    // two independent chains (row 0 and row 1 of the block) packed per head: the same
-                    // per-element fmaxf, RN multiply and RN add as the scalar fold.  The weights come
+                    // two independent chains (row 0 and row 1 of the block) per head: the same
+                    // per-element fmaxf, RN multiply and RN add as the scalar fold (mul_add2).  The weights come
                     // two heads per 16-byte shared load (one per head was 64 LDS per thread per tile
                     // and starved the UMMA's operand reads: measured, README "Step 3").
                     float2 s = make_float2(0.0f, 0.0f);
@@ -586,9 +594,9 @@ dsa_indexer_kernel(const __grid_constant__ IndexerParams p,
                         for (int i = 0; i < 16; i += 2) {
                             const float4 ww = w4[(c * 16 + i) / 2];
                             const float2 ra = make_float2(fmaxf(v0[i], 0.0f), fmaxf(v1[i], 0.0f));
-                            s = __fadd2_rn(s, __fmul2_rn(ra, make_float2(ww.x, ww.y)));
+                            s = mul_add2(s, ra, make_float2(ww.x, ww.y));
                             const float2 rb = make_float2(fmaxf(v0[i + 1], 0.0f), fmaxf(v1[i + 1], 0.0f));
-                            s = __fadd2_rn(s, __fmul2_rn(rb, make_float2(ww.z, ww.w)));
+                            s = mul_add2(s, rb, make_float2(ww.z, ww.w));
                         }
                     }
                     s0 = s.x; s1 = s.y;
