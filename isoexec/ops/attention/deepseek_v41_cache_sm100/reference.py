@@ -119,7 +119,7 @@ def index_q_emul(q, cos, sin, positions):
 
 # ---- NVFP4 compressed-KV record (numerics.cuh Q_NVFP4_B16_E4M3; vLLM 0.33 _rope_quant_insert_nvfp4_kernel) ----------
 _INV6 = float(torch.tensor(1.0 / 6.0, dtype=torch.float32))        # fl(1/6) = 0x3E2AAAAB
-_E2M1_CODE = torch.zeros(13, dtype=torch.int64)                     # 2 * |value| -> magnitude code
+_E2M1_CODE = torch.zeros(13, dtype=torch.int64, device="cpu")       # 2 * |value| -> magnitude code
 for _code, _twice in enumerate((0, 1, 2, 3, 4, 6, 8, 12)):
     _E2M1_CODE[_twice] = _code
 
