@@ -6,7 +6,7 @@
   "torch": "2.14.0+cu130"
  },
  "recipe": {
-  "digest": "1b5e0fb9ae0aaed3f5dd94bd",
+  "digest": "1d774fe9426f61366a9b3d25",
   "recipe": "hetero_gumbel_lowcol_v2",
   "version": 2
  },

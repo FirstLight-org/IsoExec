@@ -50,15 +50,15 @@ def test_the_draw_kernel_compiles_for_both_targets_with_one_floating_point_vocab
     assert out["differing_kinds"] == [] and set(out["approx"]) <= hs.MUFU_IDENTICAL
     for arch in ("sm90", "sm100"):
         text = hs.ptx(arch, draw.DRAW_CSRC, "draw.cu", include_cccl=True)
-        census = {k: v for k, v in hs.fp_census(text).items() if "topkp_draw" in k}
-        assert len(census) == 2, census  # the bf16 and fp32 instantiations
+        census = {k: v for k, v in hs.fp_census(text).items() if "topkp_d" in k}
+        assert len(census) == 6, census  # topkp_draw and topkp_direct (256, 1024 threads), bf16 and fp32
         for ops in census.values():
             assert not any(".approx" in op or ".full" in op for op in ops), ops
             assert "div.rn.f32" in ops and "fma.rn.ftz.f32" in ops  # the one divide; the noise's logf
         import re
 
-        entries = list(re.finditer(r"\.entry\s+(\S*topkp_draw\S*)\(", text))
-        assert len(entries) == 2
+        entries = list(re.finditer(r"\.entry\s+(\S*topkp_d(?:raw|irect)\S*)\(", text))
+        assert len(entries) == 6
         for m in entries:
             body = text[m.end():text.index("\n}\n", m.end())]
             assert "barrier.cluster" in body and not re.search(r"\batom\.|\bred\.", body), m.group(1)

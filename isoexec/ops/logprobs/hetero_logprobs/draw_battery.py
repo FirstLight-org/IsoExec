@@ -190,8 +190,9 @@ def noise_table(side: Side, *, against_triton: bool = False, chunk: int = 1 << 2
                 bounds: list | None = None) -> tuple[str, int]:
     """SHA-256 of the head's Gumbel value at x = 0 for every uint32 hash output, in order (fp32 bytes); with
     ``against_triton`` also the count of values that differ from Triton's compile of vLLM's expression. ``bounds``
-    (a list) receives the smallest and the largest of the 2^32 values instead of the hash ("")."""
-    ext, h, bad = side.shard_ext(), hashlib.sha256(), 0
+    (a list) receives the smallest and the largest of the 2^32 values, then the largest of each 2^24 consecutive ones
+    (a tensor), instead of the hash ("")."""
+    ext, h, bad, top = side.shard_ext(), hashlib.sha256(), 0, []
     a = torch.empty(chunk, device="cuda", dtype=torch.float32)
     b = torch.empty_like(a) if against_triton else None
     lo, hi = float("inf"), -float("inf")
@@ -202,10 +203,11 @@ def noise_table(side: Side, *, against_triton: bool = False, chunk: int = 1 << 2
             bad += int((a.view(torch.int32) != b.view(torch.int32)).sum())
         if bounds is not None:
             lo, hi = min(lo, float(a.min())), max(hi, float(a.max()))
+            top.append(a.view(-1, 1 << 24).amax(1).cpu())
         else:
             h.update(a.cpu().numpy().tobytes())
     if bounds is not None:
-        bounds[:] = [lo, hi]
+        bounds[:] = [lo, hi, torch.cat(top)]
         return "", bad
     return h.hexdigest(), bad
 
@@ -449,7 +451,11 @@ def conformance(side: Side) -> dict:
     t.true(draw.NOISE_BOUNDS[0] <= bounds[0] and bounds[1] <= draw.NOISE_BOUNDS[1],
            f"every Gumbel term of the 2^32 hash outputs, [{bounds[0]!r}, {bounds[1]!r}], lies in the kernel's "
            f"pruning bounds {draw.NOISE_BOUNDS}")
-    return t.done(noise_range=bounds)
+    bucket = ext.bucket_probe(Z.cuda()).cpu()  # the kernel's bound per 2^24 hash outputs (r >> 24)
+    over = int((bounds[2] > bucket).sum())
+    t.true(bucket.numel() == bounds[2].numel() and over == 0,
+           f"every Gumbel term lies under its hash bucket's bound ({bucket.numel()} buckets, {over} over)")
+    return t.done(noise_range=bounds[:2], bucket_slack_min=float((bucket - bounds[2]).min()))
 
 
 def topkp_vs_reference(side: Side) -> dict:

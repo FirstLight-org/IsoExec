@@ -54,11 +54,17 @@ Implementations. A step whose rows are all at t in {0, 1} with neither top-k nor
 vocab-parallel head (``logprobs.shard_sample``: per-leaf candidates on each rank's shard) when no logprob columns are
 asked, else vLLM's ``gumbel_sample`` (fp32 noise, ``apply_temperature=False``) on the gathered row, admitted only at
 ``GATHERED_TRITON`` and ``GATHERED_GUMBEL_SHA256``. Any other admitted step: the draw kernel (``logprobs.topkp_draw``)
-on the gathered row, every row of the step (one cluster of CTAs per row, each a contiguous slice of the row: 16 when
-the step's rows fill at most two CTAs per SM, else 8, the same tokens either way; the slice's 16-bit keys of x staged
-in shared memory, exact integer radix selection 4 bits per level, no atomics; V <= DRAW_MAX_VOCAB; the noise is computed only
-for columns that can still be drawn, by ``NOISE_BOUNDS``). Each side's battery proves them equal to each other and to
-the CPU reference (``hetero_logprobs/draw_reference.py``) on its own device; the twin bundles carry the hashes across.
+on the gathered row, every row of the step, one cluster of CTAs per row, each CTA a contiguous slice of the row; no
+atomics; V <= DRAW_MAX_VOCAB. A step where no row has top-k or top-p takes the direct kernel, one pass over the
+logits: 1024 threads per CTA in clusters of 16 while the device holds every row's cluster at once, else 256 threads in
+clusters of 16 (when the rows fill at most two CTAs per SM) or 8. A step where some row selects stages the slice's
+16-bit keys of x in shared memory (clusters of 16 or 8 by the same rule) and selects by exact integer radix search, 4
+bits per level. The same tokens at every launch shape. Both compute a column's noise only when the column can still
+be drawn: the selecting kernel first drops the keys that ``NOISE_BOUNDS`` puts below the row's largest y, and both
+skip a column whose y plus the bound of its hash bucket (2^24 consecutive hash outputs; ``draw_battery.conformance``
+checks every one of the 2^32 terms against it) is already below a value drawn in the row. Each side's battery proves
+them equal to each other and to the CPU reference (``hetero_logprobs/draw_reference.py``) on its own device; the twin
+bundles carry the hashes across.
 
 Refused request shapes. An engine under the class refuses a step (``OpClassRefusal``; ``vllm_patches.class_draw_plan``)
 when any of its rows has one of the shapes below. Each one would have vLLM draw or rewrite the row with code no recipe
@@ -126,7 +132,7 @@ MASS_CUTOFF = -80.0
 #: fl32(log2 e) and fl32(ln2^i / i!) for i = 6 .. 0 (Horner order), as fp32 bit patterns.
 LOG2E_BITS = 0x3FB8AA3B
 EXP2_COEFFS_BITS = (0x39218489, 0x3AAEC3FF, 0x3C1D955B, 0x3D635847, 0x3E75FDF0, 0x3F317218, 0x3F800000)
-DRAW_KERNEL = "hetero_topkp_cluster8or16_smemkeys_radix4_pruned_v1"
+DRAW_KERNEL = "hetero_topkp_cluster_direct_or_smemkeys_radix4_bucketpruned_v2"
 #: The draw kernel's largest vocabulary: 8 CTAs per row, at most 2^16 staged 16-bit keys each.
 DRAW_MAX_VOCAB = 1 << 19
 #: Bounds on every Gumbel term -L the head computes (all 2^32 hash outputs, ``draw_battery.conformance``): the draw
