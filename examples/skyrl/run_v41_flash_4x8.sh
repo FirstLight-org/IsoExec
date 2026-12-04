@@ -12,13 +12,13 @@
 # RUNTIME (the IsoExec runtime with its venv), SKYRL_SRC (the IsoExec-enabled SkyRL checkout), CUDA_HOME (the
 # cluster's CUDA 13.0 or 13.2 toolkit, the one the prebuilt store was built with). IsoExec: ISOEXEC_PREBUILT_DIR.
 # Timed arms: CHECKPOINT_MANIFEST, PINNED_ISOEXEC_COMMIT (at or after v4.1_lowbit_e2e 4720d839, which carries the
-# offload fix 5424ce84), PINNED_SKYRL_COMMIT.
-# TODO(native-l2-sleep): PINNED_SKYRL_COMMIT must carry the e2e lane's native overlay fix for vLLM's level-2 sleep
-# (clear Mxfp4 _cache_permute_indices before each full update; the MegaAttn permutation closes over a host copy).
-# SkyRL branch / commit: FILL_IN. Both arms sleep at level 2, SkyRL's default for a full-weight sync, as for GLM.
-# Site overrides: V41_DEPLOYMENT (default deploy/node4x8_gsm8k_lowbit.json; deploy/node3x8_gsm8k_lowbit.json on three
-# nodes), V41_TRAIN_PROMPTS (default 96, a multiple of the trainer DP degree over 4 samples), V41_ENGINE_UTIL
-# (default 0.8, both arms).
+# offload fix 5424ce84), PINNED_SKYRL_COMMIT (v41-lowbit-e2e-skyrl at or after 5b52cc05: the native engines' three
+# level-2 sleep fixes, b2e5cf2d's MegaAttn host perm and MXFP4 permute-cache clear and 5b52cc05's record / rebind of
+# the MoE kernel constants the FULL decode graphs captured). Both arms sleep at level 2, SkyRL's default for a
+# full-weight sync, as for GLM.
+# Site overrides: V41_DEPLOYMENT (default deploy/node4x8_gsm8k_lowbit.json, the one shape V4.1 runs: the launcher
+# refuses 3x8, which fits neither arm), V41_TRAIN_PROMPTS (default 96, a multiple of the trainer DP degree over 4
+# samples), V41_ENGINE_UTIL (default 0.8, both arms).
 set -euo pipefail
 mode=${1:?expected native or isoexec}
 shift
@@ -65,9 +65,14 @@ mapfile -t placement <<< "$overrides"
 # The trainer's rows per microbatch have one source, the declaration's trainer_max_tokens: SkyRL's token budget, the
 # IsoExec trainer's capture bound (isoexec.trainer_capture_max_tokens) and the prebuilt sweep's --trainer-max-tokens.
 # At trainer TP1 (the declaration's admission) SkyRL pads no sequence, so the budget is the bound.
-read -r trainer_dp token_budget < <("$py" -c 'import sys; from isoexec.models.deepseek_v4_1_flash import deployment as D
-d = D.load(sys.argv[1]); print(d.trainer.dp, d.trainer_max_tokens)' "$dep")
+read -r nodes trainer_dp token_budget < <("$py" -c 'import sys; from isoexec.models.deepseek_v4_1_flash import deployment as D
+d = D.load(sys.argv[1]); print(d.nodes, d.trainer.dp, d.trainer_max_tokens)' "$dep")
 : "${token_budget:?could not read the declaration $dep}"
+if ((nodes != 4)); then
+  echo "$(basename "$dep"): $nodes nodes. 3x8 does not fit for either arm (docs/v41-flash-lowbit-training-capacity.md);" \
+    "V4.1 uses 4x8" >&2
+  exit 2
+fi
 profile=lowbit
 run="$RUN_ROOT/$mode"
 if ((rehearsal)); then

@@ -8,10 +8,10 @@ This comparison runs native SkyRL and SkyRL + IsoExec back to back on the same h
 | Maximum prompt and generated lengths | 512 and 1,024 | same |
 | Updates per arm | 5 | 2 |
 | Rollout | one TP8/EP8 engine per node | same |
-| Trainer | TP1, DP = EP = 32 (EP24 on 3×8), ETP1; 1,536 tokens per microbatch (`trainer_max_tokens`) | same |
+| Trainer | TP1, DP = EP = 32, ETP1; 1,536 tokens per microbatch (`trainer_max_tokens`) | same |
 | Seal | none | `ISOEXEC_DG_JIT_SEAL=serve,train` (IsoExec) |
 
-Both arms use GRPO with SkyRL's `dppo` loss, seed 42, learning rate 1e-6, one mini-batch per update and temperature 1 with top-p 1. The engines run with chunked prefill, prefix caching, a 4,096-token chunk budget, 128 sequence slots, 2,048-token contexts, FULL_AND_PIECEWISE graphs up to 128 tokens and 0.8 memory utilization. Placement is `colocate_all` with level-2 sleep. The disk Adam optimizer keeps FP32 moments on node-local NVMe with 64 MiB of staging and offloads after each step, and gradients reduce in FP32. The launcher is `examples/skyrl/run_v41_flash_4x8.sh`, and it reads the shape from a declaration: `isoexec/models/deepseek_v4_1_flash/deploy/node4x8_gsm8k_lowbit.json` (the default) or `node3x8_gsm8k_lowbit.json`. The two declarations differ only in node count, engine count and trainer DP/EP. They produce the same program digest, `6e39a960…` (`python -m isoexec.models.deepseek_v4_1_flash.deployment check`).
+Both arms use GRPO with SkyRL's `dppo` loss, seed 42, learning rate 1e-6, one mini-batch per update and temperature 1 with top-p 1. The engines run with chunked prefill, prefix caching, a 4,096-token chunk budget, 128 sequence slots, 2,048-token contexts, FULL_AND_PIECEWISE graphs up to 128 tokens and 0.8 memory utilization. Placement is `colocate_all` with level-2 sleep. The disk Adam optimizer keeps FP32 moments on node-local NVMe with 64 MiB of staging and offloads after each step, and gradients reduce in FP32. The launcher is `examples/skyrl/run_v41_flash_4x8.sh`. It reads the shape from the declaration `isoexec/models/deepseek_v4_1_flash/deploy/node4x8_gsm8k_lowbit.json`, which hashes to program digest `6e39a960…` (`python -m isoexec.models.deepseek_v4_1_flash.deployment check`). A 3×8 declaration (`node3x8_gsm8k_lowbit.json`) produces the same digest and stays as the capacity record, but the launcher refuses it.
 
 The trainer's rows per microbatch have one source, the declaration's `trainer_max_tokens` (1,536). The launcher passes it as SkyRL's `trainer.max_tokens_per_microbatch` in both arms and as `isoexec.trainer_capture_max_tokens` in the IsoExec arm, and `deployment sweep-args` passes it to the prebuilt sweep as `--trainer-max-tokens`. At trainer TP1, SkyRL pads no packed sequence, so the budget is the bound, and the longest sequence (512 + 1,024) fits it. A microbatch above the capture bound would compile after the train seal, and the seal would refuse it. The report rejects an arm whose resolved budget or capture bound differs from the declaration.
 
@@ -21,7 +21,7 @@ The release CED prefill program is `bounded_replay`. For a turn whose prompt end
 
 [Training capacity](v41-flash-lowbit-training-capacity.md) gives the static bytes per trainer GPU, per node and per node's disk. **Three nodes fit neither arm**: native would have 6.2 GiB of HBM left before activations, and IsoExec would be 33.8 GiB short. Native SkyRL's V4.1 attention admits only trainer TP1, so more TP cannot free the space. **Four nodes fit native** with 37.9 GiB left before activations, but **not yet IsoExec**: it has 3.4 GiB left, because its low-bit trainer keeps a BF16 decode cache (10.0 GiB) and packed MegaMoE operands (9.7 GiB) on the device beside the frozen codes. Run the IsoExec timed arm only from a checkout whose trainer frees or drops those caches; see the capacity page for the code sites. Host memory is ample in both shapes, with about 1.2 TiB free per node during rollout.
 
-The rest of this page assumes 4×8. For 3×8, export `V41_DEPLOYMENT=$CODE/IsoExec/isoexec/models/deepseek_v4_1_flash/deploy/node3x8_gsm8k_lowbit.json`, start three nodes, and use `--trainer 1:24` wherever the sweep arguments appear (`deployment sweep-args` prints them).
+**V4.1 uses 4×8.** 3×8 does not fit for either arm, and the launcher refuses its declaration with that reason. Do not take it to a cluster.
 
 ## 1. Node environment
 
@@ -35,7 +35,8 @@ export RUN_ROOT=/shared/results/v41-lowbit-4x8-01 ADAM_ROOT=/local/nvme/v41-adam
 export CUDA_HOME=/usr/local/cuda-13.0 TORCH_CUDA_ARCH_LIST=10.0a       # or /usr/local/cuda-13.2
 export PY="$RUNTIME/venv/bin/python" PATH="$RUNTIME/venv/bin:$CUDA_HOME/bin:$PATH"
 export PYTHONPATH="$CODE/IsoExec:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym" RAY_DEDUP_LOGS=0
-export PINNED_ISOEXEC_COMMIT=FILL_IN_FULL_SHA PINNED_SKYRL_COMMIT=FILL_IN_FULL_SHA
+export PINNED_ISOEXEC_COMMIT=FILL_IN_FULL_SHA                       # the recipe's branch on the final e2e head
+export PINNED_SKYRL_COMMIT=5b52cc0518cc2a4bfa4f991f547049fd79d20061  # v41-lowbit-e2e-skyrl (or a later head)
 export HEAD_IP=10.0.0.10 NODE_IP=10.0.0.10 NODE_RANK=0          # node 0's address; this node's address and rank
 # Before every `ray start`: hosts with VFIO groups otherwise register as TPU:1 with no GPU (about one start in three),
 # and Ray's object store would otherwise claim 30% of RAM in /dev/shm, which IsoExec's Engram segments need.
@@ -53,7 +54,18 @@ export VLLM_CACHE_ROOT=/local/nvme/v41-vllm-cache
 
 IsoExec comes from FirstLight-org/IsoExec, at the commit that carries this recipe (branch `v41-multinode-recipe`, on `v4.1_lowbit_e2e` at `7863a192`), plus the CUDA 13.0 fixes above when running under 13.0. Do not pin a head older than `4720d839`. Older heads lack `5424ce84`, the SkyRL offload fix: SkyRL's offload otherwise restores the load-time host copy of the FP8/FP4 codes at every backload, so from step 2 on the trainer would score with codes the engine no longer holds. They also lack the bit-neutral trainer speedups `41396452` and `4720d839`.
 
-SkyRL comes from the V4.1 low-bit e2e lane: Future-Outlier/SkyRL, branch `v41-lowbit-e2e-skyrl` (`52a8328b` at the time of writing). Its `uv.lock` matches `environments/default.toml` (`lock_sha256 27f07903…`). **TODO(native-l2-sleep)**: the native arm also needs the e2e lane's SkyRL native overlay fix for vLLM's level-2 sleep. That fix clears Mxfp4 `_cache_permute_indices` before each full update, and the MegaAttn permutation closes over a host copy. Pin a SkyRL commit that contains it: branch/commit `FILL_IN` (being written by the e2e lane). Both arms run SkyRL's default level-2 sleep for a full-weight sync, as GLM does, and the recipe does not change it.
+SkyRL comes from the V4.1 low-bit e2e lane: Future-Outlier/SkyRL, branch `v41-lowbit-e2e-skyrl`, at or after `5b52cc05` (`5b52cc0518cc2a4bfa4f991f547049fd79d20061`). Its `uv.lock` matches `environments/default.toml` (`lock_sha256 27f07903…`). Both arms run SkyRL's default level-2 sleep for a full-weight sync, as GLM does, and the recipe does not change it. The native engines need three level-2 sleep fixes from this branch. A level-2 sleep discards the weights pool, and these fixes keep the load-time device state that vLLM's V4.1 reload reads valid across that discard:
+
+- `b2e5cf2d`: the MegaAttn `wq_b` / `wo_a` loaders close over a host copy of their permutation.
+- `b2e5cf2d`: each receiving engine empties the MXFP4 TRT-LLM cache of device permute indices (`_cache_permute_indices`) before every full update.
+- `5b52cc05`: each receiving engine records each MoE quant method's experts constants (`gemm1_alpha`, `gemm1_beta`, `gemm1_clamp_limit`) once, at the addresses the FULL decode graphs captured. After every reload it copies the rebuilt object's values into those tensors and rebinds the object to them.
+
+Without them, every weight sync after the first level-2 sleep loads a permutation of the trained weights. The decode graphs then read garbage in place of the SwiGLU clamp limit, which in the native e2e arm was the whole 1.5-nat trainer-against-rollout gap. These functions write no log line. (SkyRL's older `restore_moe_kernel_constants` logs only when it refills FlashInfer CUTLASS constants, which V4.1's TRT-LLM MXFP4 path may never do.) Check them through the pin, which each arm's `inputs.json` records, and through their CPU tests at that pin. At `5b52cc05` these tests pass 13 of 13 with no GPU:
+
+```bash
+cd "$SKYRL_SRC" && CUDA_VISIBLE_DEVICES= PYTHONPATH="$SKYRL_SRC:$SKYRL_SRC/skyrl-gym" \
+  "$PY" -m pytest -q tests/backends/skyrl_train/patches/vllm/test_reload_index_tensors.py
+```
 
 Pin both repositories as full SHAs. Both arms run the same two commits, and the timed arms refuse a pin that is not a full SHA, a checkout at another commit, or uncommitted changes.
 
@@ -158,7 +170,7 @@ v41_greps "$RUN_ROOT/rehearsal-isoexec" | tee "$RUN_ROOT/rehearsal-isoexec/greps
 v41_greps "$RUN_ROOT/rehearsal-native" | tee "$RUN_ROOT/rehearsal-native/greps.txt"
 ```
 
-The IsoExec rehearsal passes when every IsoExec count is zero and `rc.txt` is 0. The native rehearsal passes when the reload patch line appears on every engine worker (8 per node) and `rc.txt` is 0. The reload patch is SkyRL's `apply_deepseek_v4_reload_patch` (vllm#64357), installed through SkyRL's worker extension. A bare vLLM engine crashes at the first weight-sync chunk.
+The IsoExec rehearsal passes when every IsoExec count is zero and `rc.txt` is 0. The native rehearsal passes when the reload patch line appears on every engine worker (8 per node) and `rc.txt` is 0. The reload patch is SkyRL's `apply_deepseek_v4_reload_patch` (vllm#64357), installed through SkyRL's worker extension. A bare vLLM engine crashes at the first weight-sync chunk. The three level-2 sleep fixes (step 2) write no log line, so for them the evidence is the SkyRL pin and their CPU tests. A native arm without them shows the symptom instead: a large rollout-against-trainer log-probability gap from step 2 on, in `coordinator.log`.
 
 ## 8. Timed IsoExec arm
 
@@ -208,7 +220,7 @@ The report exits with 1 unless the comparison is accepted. That requires both ar
 
 | Setting | GLM-5.3-Flash BF16 | This recipe | Reason |
 | --- | --- | --- | --- |
-| Trainer layout | TP4 / DP8 / EP32 | TP1 / DP32 / EP32 (DP24 / EP24 on 3×8) | Native SkyRL's V4.1 attention admits trainer TP1 only. Both arms use one layout. |
+| Trainer layout | TP4 / DP8 / EP32 | TP1 / DP32 / EP32 | Native SkyRL's V4.1 attention admits trainer TP1 only. Both arms use one layout. |
 | Prompts per update | 128 | 96 (384 sequences) | 96 × 4 divides both DP32 and DP24. |
 | Engine memory utilization | 0.88 | 0.8 | Site setting (`V41_ENGINE_UTIL`), the same in both arms. |
 | CUDA graph sizes | 1–256 | up to 128 (= sequence slots) | The V4.1 driver's capture bound. |
@@ -232,4 +244,4 @@ IsoExec adds `prebuilt-verify.txt`, `prebuilt-check.txt`, `prebuilt-before.tsv`,
 
 ## Weights & Biases
 
-`--wandb` logs to entity `zander-jiang`, project `osdi-isoexec-v41-flash-lowbit-4x8` (`-3x8` with that declaration). The runs are `<RUN_ROOT basename>-<arm>` (and `-rehearsal-<arm>`) in group `<RUN_ROOT basename>`. The launcher sources the key from `~/.config/isoexec/wandb.env` (override `WANDB_ENV_FILE`) when `WANDB_API_KEY` is unset. Never print or commit it.
+`--wandb` logs to entity `zander-jiang`, project `osdi-isoexec-v41-flash-lowbit-4x8`. The runs are `<RUN_ROOT basename>-<arm>` (and `-rehearsal-<arm>`) in group `<RUN_ROOT basename>`. The launcher sources the key from `~/.config/isoexec/wandb.env` (override `WANDB_ENV_FILE`) when `WANDB_API_KEY` is unset. Never print or commit it.

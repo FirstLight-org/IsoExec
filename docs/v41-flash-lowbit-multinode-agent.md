@@ -4,9 +4,9 @@ You run the paper's V4.1 training comparison on a 4 × 8 B200 allocation. Native
 
 ## Before you start
 
-- **Shape.** Use four nodes (`deploy/node4x8_gsm8k_lowbit.json`). Three nodes fit neither arm's trainer in HBM ([capacity](v41-flash-lowbit-training-capacity.md)). Do not run 3×8 unless the coordinator asks for it after a memory change.
+- **Shape.** V4.1 uses four nodes (`deploy/node4x8_gsm8k_lowbit.json`). 3×8 does not fit for either arm ([capacity](v41-flash-lowbit-training-capacity.md)), and the launcher refuses it.
 - **IsoExec memory.** At 4×8, the IsoExec trainer has 3.4 GiB of HBM left before activations, because of its BF16 decode cache and packed MegaMoE operands. Ask the coordinator whether the pinned IsoExec commit already frees them. If it does not, run everything up to and including the native timed arm, and report the IsoExec arm as blocked on that change rather than shrinking the workload.
-- **Pins.** IsoExec must be at or after `v4.1_lowbit_e2e` `4720d839`, which carries the SkyRL offload fix `5424ce84` and the trainer speedups `41396452` and `4720d839`. The recipe's branch sits on `7863a192`. SkyRL must carry the e2e lane's native overlay fix for vLLM's level-2 sleep (`TODO(native-l2-sleep)` in the runbook, step 2). Ask the coordinator for that commit if the runbook still says `FILL_IN`. Both arms run at sleep level 2.
+- **Pins.** IsoExec must be at or after `v4.1_lowbit_e2e` `4720d839`, which carries the SkyRL offload fix `5424ce84` and the trainer speedups `41396452` and `4720d839`. The recipe's branch sits on `7863a192`. SkyRL must be `v41-lowbit-e2e-skyrl` at or after `5b52cc05`, which carries the native engines' three level-2 sleep fixes (runbook, step 2). Those fixes log nothing, so run their CPU tests at the pin (13 pass). Both arms run at sleep level 2.
 - **CUDA toolkit.** Only 13.0 and 13.2 are supported, and the launcher refuses others. Build the prebuilt store under the same `CUDA_HOME` as the arms. Under 13.0, the pinned IsoExec commit must also contain `v4.1_lowbit_int` `b4a4dc60` and `23a0b205`; 13.2 needs neither.
 - **Rows per microbatch.** The declaration's `trainer_max_tokens` (1,536) is the only source: the launcher derives SkyRL's token budget, IsoExec's `trainer_capture_max_tokens` and the sweep's `--trainer-max-tokens` from it. Change the declaration, never one of the three.
 - **Exclusive hosts.** The cluster check rejects GPUs held by other processes, clock slowdowns and ECC errors.
@@ -47,6 +47,7 @@ You may fix site and environment problems yourself. Code fixes go in as new comm
 | `ISOEXEC_EP_FORWARD_ROWS` | The EP ranks disagree on forwarded rows. This is a code bug. Report it. |
 | IsoExec audit refusal or nonzero differing tokens | By design the audit stops the arm. Keep the logs and rerun it with `ISOEXEC_AUDIT_DUMP=<dir>` to save the tensors. Report both. |
 | `ISOEXEC_EP_GRAD_SUM_REFUSED` | The DDP settings no longer allow the per-step EP sum. Do not override the launcher's trainer settings. |
+| Native rollout-against-trainer log-probability gap jumps from step 2 on | The engines lost load-time device state at the first level-2 sleep: the MegaAttn perm, the MXFP4 permute cache or the MoE kernel constants. Check that the SkyRL pin contains `5b52cc05` and that `test_reload_index_tensors.py` passes there. |
 | Native engine fails at the first weight-sync chunk | The engine did not go through SkyRL's worker extension (no reload patch line from that worker). Check the SkyRL pin and the native `VLLM_PLUGINS`. |
 | `Running FlashInfer autotune with` in the timed native arm | The rehearsal's cache was not reused: a different `VLLM_CACHE_ROOT`, engine setting or vLLM/FlashInfer version on some node. Fix it, rerun the native rehearsal, then the timed native arm. |
 | Engine-health timeout (7,200 s) at the first start | Loading 476 GB plus the native autotune took too long. Check checkpoint read bandwidth on each node. |
