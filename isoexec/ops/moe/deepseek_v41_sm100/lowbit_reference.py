@@ -196,7 +196,7 @@ def chain(a_codes, a_sf, w_values, w_fmt, w_sf):
     sa = a_sf.view(torch.uint8).to(torch.int64) - 127
     sb = w_sf.view(torch.uint8).to(torch.int64) - 127
     fa, fb = exponent_field(a, "e4m3"), exponent_field(w_values, w_fmt)
-    d = torch.zeros(a.shape[0], w_values.shape[0], dtype=F64)
+    d = torch.zeros(a.shape[0], w_values.shape[0], dtype=F64, device="cpu")
     for st in range(a.shape[1] // 32):
         s = slice(32 * st, 32 * st + 32)
         d = tc05_step(d, a[:, s], w_values[:, s], fa[:, s], fb[:, s], sa[:, st, None] + sb[None, :, st])
@@ -270,7 +270,7 @@ def combine(ids, weights, expert_out, shared_out=None):
     acc = fma.rn.ftz(w, y, acc) from +0; routed = bf16(acc); out = bf16(routed + shared)."""
     T, k, H = expert_out.shape
     order = torch.argsort(torch.where(ids < 0, torch.iinfo(torch.int64).max, ids.to(torch.int64)), dim=1, stable=True)
-    acc = torch.zeros(T, H, dtype=F32)
+    acc = torch.zeros(T, H, dtype=F32, device="cpu")
     for j in range(k):
         slot = order[:, j]
         live = ids.gather(1, slot[:, None])[:, 0] >= 0
@@ -287,7 +287,7 @@ def moe(x, ids, weights, ckpt, limit, prims=CpuPrims, program="native", with_sha
     x_codes, x_sf = q_fi(bf16(x))
     T, k = ids.shape
     H = x.shape[1]
-    y = torch.zeros(T, k, H, dtype=F32)
+    y = torch.zeros(T, k, H, dtype=F32, device="cpu")
     for e in torch.unique(ids[ids >= 0]).tolist():
         t, s = torch.nonzero(ids == e, as_tuple=True)
         ye, _, _ = routed_expert(x_codes[t], x_sf[t], ckpt["w13"][e], ckpt["s13"][e], ckpt["w2"][e], ckpt["s2"][e],

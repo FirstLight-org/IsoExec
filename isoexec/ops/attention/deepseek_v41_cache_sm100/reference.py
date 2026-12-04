@@ -162,8 +162,8 @@ def compressed_kv_nvfp4_emul(latent: torch.Tensor, cos: torch.Tensor, sin: torch
     R = v.shape[0]
     pos = positions.cpu().long()
     even, odd = v[:, 0::2], v[:, 1::2]                              # [R, 256]
-    c = torch.ones((R, 256), dtype=torch.float32)
-    s = torch.zeros((R, 256), dtype=torch.float32)
+    c = torch.ones((R, 256), dtype=torch.float32, device="cpu")
+    s = torch.zeros((R, 256), dtype=torch.float32, device="cpu")
     c[:, 224:] = cos.cpu().float()[pos]
     s[:, 224:] = sin.cpu().float()[pos]
     odd_s = _rn32(odd.double() * s.double())
@@ -176,7 +176,7 @@ def compressed_kv_nvfp4_emul(latent: torch.Tensor, cos: torch.Tensor, sin: torch
     e2 = _rn_grid(q.double(), 0, 1, 6.0)
     code = _E2M1_CODE[(e2.abs() * 2).long()] | (torch.signbit(e2).long() << 3)
     code = code.reshape(R, 256, 2)
-    records = torch.empty((R, 288), dtype=torch.uint8)
+    records = torch.empty((R, 288), dtype=torch.uint8, device="cpu")
     records[:, :256] = (code[..., 0] | (code[..., 1] << 4)).to(torch.uint8)
     records[:, 256:] = scale.to(torch.float32).to(torch.float8_e4m3fn).view(torch.uint8)
     qdq = (e2 * scale[..., None]).reshape(R, 512).to(torch.bfloat16)

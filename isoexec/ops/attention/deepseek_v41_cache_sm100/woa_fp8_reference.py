@@ -126,7 +126,7 @@ def chain_reference(a_codes: torch.Tensor, a_sf: torch.Tensor, w_codes: torch.Te
         fa, fb = exponent_field(a64), exponent_field(w64)
     else:
         fa, fb = _e4m3_fields(a64), _e4m3_fields(w64)
-    d = torch.zeros(G, T, w64.shape[1], dtype=torch.float64)
+    d = torch.zeros(G, T, w64.shape[1], dtype=torch.float64, device="cpu")
     step = tc05_step if oracle else fast_step
     for j in range(K // K_BLOCK):
         s = slice(K_BLOCK * j, K_BLOCK * (j + 1))

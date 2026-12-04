@@ -88,7 +88,7 @@ def segment(a, ea, b, eb, *, b_fmt="e4m3"):
     va, fa = _operand(a, "e4m3")
     vb, fb = _operand(b, b_fmt)
     m, length = va.shape
-    d = torch.zeros((m, vb.shape[0]), dtype=torch.float64)
+    d = torch.zeros((m, vb.shape[0]), dtype=torch.float64, device="cpu")
     for s in range(length // 32):
         k = slice(32 * s, 32 * s + 32)
         se = ea[:, s, None] + eb[None, :, s]
