@@ -34,6 +34,7 @@ from isoexec.ops.gdn.shared.gdn_decode_group import DecodeGroup
 from isoexec.ops.gdn.shared.gdn_recurrent_state import RecurrentGDN, chunked_prefill_enabled, native_state_enabled
 
 _NOTED = False
+_SPLITS_STATED: set = set()
 
 
 def _say(msg: str) -> None:
@@ -289,7 +290,15 @@ class HopperGDN(HeteroGDN):
             raise RuntimeError(f"[isoexec-gdn] hetero_gdn (hopper) record format {layout['format']} ({layout['bytes']} "
                                f"B) does not match ops_hopper.RECORD_FORMAT {hop.RECORD_FORMAT} ({hop.RECORD_BYTES} B): "
                                "a stale extension build")
-        # measure the decode split per batch size once per process, before any graph captures a decode
+        if hop._blackwell_device(dev.index):
+            # sm_100a: the decode split is a fixed table of the shard shape, the same on every rank; stated once
+            shape = (self.num_v_heads, self.num_k_heads)
+            if shape not in _SPLITS_STATED:
+                _SPLITS_STATED.add(shape)
+                _say(f"decode split (sm_100a, fixed table, hv={shape[0]} hk={shape[1]}): "
+                     f"{hop.decode_split_table(*shape)}")
+            return
+        # Hopper: measure the decode split per batch size once per process, before any graph captures a decode
         hop.tune_decode_split(self.num_v_heads, self.num_k_heads, dev)
 
     @staticmethod

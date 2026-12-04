@@ -349,7 +349,9 @@ FLAGS: List[Flag] = [
         (ENGINE,),
         notes="Execution only: every split of gdn_cpr_sm90's decode gives the same bits (csrc/decode.cu; the "
         "battery runs every split), so the measured table may differ between processes, ranks and devices. Run "
-        "once per (device, value heads, key heads) outside graph capture; 0 keeps the shape heuristic.",
+        "once per (device, value heads, key heads) outside graph capture; 0 keeps the shape heuristic. Hopper "
+        "only: the Blackwell side of the heterogeneous class (sm100_90) reads no switch and measures nothing; its "
+        "split is a fixed table of the shard shape (hetero_gdn/ops_hopper._BLACKWELL_SPLITS).",
     ),
     Flag(
         "ISOEXEC_GDN_CPR_FUSED_ROWS",

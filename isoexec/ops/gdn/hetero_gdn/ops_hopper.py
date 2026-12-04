@@ -493,17 +493,64 @@ def _heuristic_split(num_seqs: int, hv: int) -> int:
     return 1
 
 
-#: Measured best split per (device, hv, hk): sorted [(max sequences, split)] (``tune_decode_split``).
+#: Measured best split per (device, hv, hk): sorted [(max sequences, split)] (``tune_decode_split``; Hopper).
 _SPLIT_TABLE: dict = {}
 _TUNE_NS = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 320, 384, 512)
+
+#: The Blackwell (sm_100a) decode split: ONE fixed table per shard shape (hv, hk) -- rows (max sequences, split),
+#: past the last row its split -- so every rank of a tensor-parallel step and every process runs the same launch
+#: and no rank waits in the all-reduce for a slower pick (a per-rank timing tune picked 8 on one rank and 4 on the
+#: other at TP2 N = 16, and different splits in every engine start). Nothing is measured when a pool binds.
+#: From an offline tune on a B200 (the decode inside a CUDA graph between the engine's neighbours: in_proj GEMM,
+#: the class's conv update, decode, the class's gated norm, out_proj GEMM; 16 layers with their own pools and
+#: weights, lanes at mixed chunk rows; splits interleaved, median over rounds and clean passes; the in-situ cost
+#: of a split is the graph time with it less the graph time without the decode). The Qwen3.6-27B shard shapes:
+#: TP1 (48, 16), TP2 (24, 8), TP4 (12, 4); measured at N = 1, 2, 3, 4, 6, 8, 12, 16, 24, ..., 256 and 320 .. 512,
+#: a row ends at a measured N, and a split within 2% of the best keeps its neighbours' choice. Split 1 holds 3 CTAs an SM (its
+#: shared memory), splits 2..8 hold 4: TP1 N = 7..8 (336..384 heads) is one wave at split 1 and two at split 2.
+_BLACKWELL_SPLITS: dict = {
+    (48, 16): ((6, 2), (8, 1), (48, 2), (1 << 30, 1)),
+    (24, 8): ((128, 2), (1 << 30, 1)),
+    (12, 4): ((384, 2), (1 << 30, 1)),
+}
+
+
+def _blackwell_split(num_seqs: int, hv: int, hk: int | None) -> int:
+    """The sm_100a split of a decode step: the fixed table of its shard shape. A shape without a table reads the
+    table of the measured shape nearest in value heads, at the sequence count that puts as many value heads in
+    flight (sequences x hv, rounded up) -- a fixed function of the shape and N as well."""
+    table = _BLACKWELL_SPLITS.get((hv, hk))
+    n = num_seqs
+    if table is None:
+        hv0, hk0 = min(_BLACKWELL_SPLITS, key=lambda s: (abs(s[0] - hv), s))
+        table, n = _BLACKWELL_SPLITS[(hv0, hk0)], max(1, (num_seqs * hv + hv0 - 1) // hv0)
+    for n_max, split in table:
+        if n <= n_max:
+            return split
+    return table[-1][1]
+
+
+def decode_split_table(hv: int, hk: int) -> str:
+    """The sm_100a decode splits of shard shape (hv, hk), as the bind log states them."""
+    table = _BLACKWELL_SPLITS.get((hv, hk))
+    rows, lo = [], 1
+    if table is None:
+        return f"no table for (hv={hv}, hk={hk}): the rows of the nearest measured shape, scaled by heads in flight"
+    for n_max, split in table:
+        rows.append(f"N {lo}..{n_max if n_max < 1 << 30 else ''}: {split}")
+        lo = n_max + 1
+    return ", ".join(rows)
 
 
 def choose_decode_split(num_seqs: int, hv: int, hk: int | None = None) -> int:
     """CTAs per head for a decode step (execution only; every split is bitwise identical).
 
-    The split measured fastest on this device for the step's sequence count (``tune_decode_split``, run when a
-    pool binds), else a heuristic: few heads in flight want a head's rows spread over several SMs; from ~128
-    heads the grid fills the machine and repeating the key-side work per CTA adds overhead."""
+    Blackwell (sm_100a): the fixed table of the shard shape (``_BLACKWELL_SPLITS``), the same on every rank.
+    Hopper: the split measured fastest on this device for the step's sequence count (``tune_decode_split``, run
+    when a pool binds), else a heuristic: few heads in flight want a head's rows spread over several SMs; from
+    ~128 heads the grid fills the machine and repeating the key-side work per CTA adds overhead."""
+    if _blackwell():
+        return _blackwell_split(num_seqs, hv, hk)
     if hk is not None and torch.cuda.is_available():
         table = _SPLIT_TABLE.get((torch.cuda.current_device(), hv, hk))
         if table:
@@ -518,12 +565,15 @@ def tune_decode_split(hv: int, hk: int, device=None, *, reps: int = 8) -> list:
     """Measure every decode split at a grid of sequence counts on synthetic records whose open chunks sit at
     every row (a boundary resync included), and keep the fastest per count. Execution only: every split gives
     the same bits, so the choice may differ between devices or ranks. Runs once per (device, hv, hk), outside
-    graph capture (pools call it when they bind). ``ISOEXEC_GDN_CPR_DECODE_TUNE=0`` keeps the heuristic."""
+    graph capture (pools call it when they bind). ``ISOEXEC_GDN_CPR_DECODE_TUNE=0`` keeps the heuristic.
+    Hopper only: a Blackwell device measures nothing and reads no switch (its split is ``_BLACKWELL_SPLITS``)."""
     import os
 
+    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    if _blackwell_device(dev.index):
+        return []
     if os.environ.get("ISOEXEC_GDN_CPR_DECODE_TUNE", "1").lower() in ("0", "false", "no"):
         return []
-    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
     key = (dev.index, hv, hk)
     if key in _SPLIT_TABLE:
         return _SPLIT_TABLE[key]

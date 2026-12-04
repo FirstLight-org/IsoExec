@@ -28,11 +28,11 @@ from isoexec.ops.gdn.hetero_gdn.ops_hopper import (  # noqa: F401 -- this side's
     census,
     choose_decode_split,
     decode,
+    decode_split_table,
     extension,
     prefill,
     record_layout,
     trainer_forward,
-    tune_decode_split,
 )
 
 ARCH = "sm100"
@@ -57,5 +57,5 @@ def available() -> bool:
 
 
 __all__ = ["ARCH", "C", "CprState", "D", "EXECUTIONS", "NPOS", "RECORD_BYTES", "RECORD_FORMAT", "SCALE", "available",
-           "build_all", "census", "choose_decode_split", "decode", "extension", "prefill", "record_layout",
-           "trainer_forward", "tune_decode_split"]
+           "build_all", "census", "choose_decode_split", "decode", "decode_split_table", "extension", "prefill",
+           "record_layout", "trainer_forward"]

@@ -125,7 +125,10 @@ is allocated before vLLM profiles memory, so it comes out of the `gpu_memory_uti
 The sm90 decode kernel splits each value head over 1, 2, 4 or 8 CTAs; every split gives the same bits. When a
 pool binds, the engine measures each split at a grid of batch sizes on the device and uses the fastest
 (`ISOEXEC_GDN_CPR_DECODE_TUNE=1`, the default; `0` keeps a shape heuristic). It is side-local: ranks and
-processes may pick differently.
+processes may pick differently. The Blackwell side of the heterogeneous class (`sm100_90`) measures nothing
+and reads no switch: its split is a fixed table of the shard shape and batch size
+(`hetero_gdn/ops_hopper._BLACKWELL_SPLITS`, from an offline in-graph tune on B200), the same on every rank,
+and the pool states it in the engine log when it binds.
 
 ### Async scheduling
 
