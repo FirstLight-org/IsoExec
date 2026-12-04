@@ -75,7 +75,7 @@
   "impl_id": "hetero_conv_v1",
   "policy": "7.4",
   "recipe": "hetero_conv_v1",
-  "recipe_digest": "871690b53edd73ab2c349fbe",
+  "recipe_digest": "7a17770fd6d235b96354dfe7",
   "version": 1,
   "width": 4
  },
@@ -278,6 +278,29 @@
    "out": "c039f3713b43f75662c810c47e5c6ed5697d1ef0829fd57d2bbefc6ae9091d4c"
   }
  },
+ "provenance": {
+  "basis": {
+   "b200_twin_hashes_equal": "164/164 (B200 at tree_b, digest guard ON: test_the_kernels_equal_the_hopper_written_bundle, against these H100 hashes)",
+   "built_on": "the B200 host without a GPU (CUDA_VISIBLE_DEVICES empty): each tree's four sm_90a extensions",
+   "claim": "sm_90a SASS identical",
+   "functions": 395,
+   "method": "cuobjdump -sass and -res-usage of the four extensions: every function's SASS and resource usage identical; the SASS listings byte-identical once build paths and the anonymous-namespace id are normalised",
+   "op": "gdn.core (hetero_gdn_cpr_v1) and conv.short (hetero_conv_v1): the four sm_90a extensions of _extension.build_all('sm90') -- gdn_core (portable execution), gdn_core_wg (Hopper execution), gdn_conv, gdn_reference",
+   "sass_identical_functions": 395,
+   "toolkit": "CUDA 13.0 (nvcc V13.0.88), torch 2.14.0+cu130",
+   "tree_a": "66a344c8: kernel-tree digest c42d32881de18ddc (recipe digests f72e8ae267b89637981bfafc gdn, 871690b53edd73ab2c349fbe conv), the tree the H100 bundle was written under (gdn_core 31, gdn_core_wg 24, gdn_conv 321, gdn_reference 19 functions)",
+   "tree_b": "b0c1cae7 (heterogeneous; the kernel tree of het/gdn3's split-table commit, which changes Python only): kernel-tree digest 99b1a4a71c3e865a (recipe digests cd7230dd85ad8fe9c24755e6 gdn, 7a17770fd6d235b96354dfe7 conv)"
+  },
+  "conv": {
+   "rekeyed_to_digest": "7a17770fd6d235b96354dfe7",
+   "written_under_digest": "871690b53edd73ab2c349fbe"
+  },
+  "hashes_rerun_on_h100": false,
+  "note": "RE-KEYED, NOT RE-RUN ON H100. The hashes in `gdn`, `conv`, `sweeps` and `mma` were written on H100 under recipe digest `written_under_digest` (hetero_gdn_cpr_v1) and conv recipe digest `conv.written_under_digest` (hetero_conv_v1), both over kernel tree c42d32881de18ddc (66a344c8). On 2026-12-03 only `recipe.recipe_digest` and `conv_recipe.recipe_digest` were changed, on the B200 host, to the digests of the tree after adc7c93a (tcgen05 chains: kernels/core_sm90/tc.cuh, compiled only under GDN_CHAINS_TCGEN05) and 0406657a (kernels/core_sm100: Blackwell-only pass 1 and sweep), which compile none of those changes into the sm_90a build. `written_by` still names the H100 run. The hashes stand on `basis`. A Hopper run of `python -m isoexec.ops.gdn.hetero_gdn.battery write-bundle` replaces the bundle and drops this note.",
+  "rekeyed_on": "2026-12-03",
+  "rekeyed_to_digest": "cd7230dd85ad8fe9c24755e6",
+  "written_under_digest": "f72e8ae267b89637981bfafc"
+ },
  "recipe": {
   "block": 64,
   "cuda_toolkit": "13.0.88",
@@ -285,7 +308,7 @@
   "impl_id": "hetero_gdn_cpr_v1",
   "policy": "7.4",
   "recipe": "hetero_gdn_cpr_v1",
-  "recipe_digest": "f72e8ae267b89637981bfafc",
+  "recipe_digest": "cd7230dd85ad8fe9c24755e6",
   "version": 1
  },
  "sweeps": {

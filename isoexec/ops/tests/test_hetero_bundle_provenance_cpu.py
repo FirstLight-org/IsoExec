@@ -2,8 +2,10 @@
 
 The H100 bundles of the portable ops (``_hetero_corpus.write_bundle``: suite, recipe, env, records) are keyed by the
 recipe digest of the source they were written under; the GQA twin bundle (``hetero_attn/corpus.write_twin_bundle``:
-suite, recipe, schedule, spans) by ``recipe.sources``, the digest of its two kernel trees, one bundle for every span.
-When a later change provably leaves the sm_90a build's
+suite, recipe, schedule, spans) by ``recipe.sources``, the digest of its two kernel trees, one bundle for every span;
+the GDN twin bundle (``hetero_gdn/battery.write_bundle``: recipe, conv_recipe, gdn, conv, sweeps, mma) by
+``recipe.recipe_digest``, and it names a second recipe, the short convolution's ``conv_recipe.recipe_digest`` (both
+hash the one kernel tree), whose re-key its note carries in ``conv``. When a later change provably leaves the sm_90a build's
 machine code alone (sm_90a SASS identical between the two trees), the bundle may be re-keyed to the new digest
 without re-running it on H100, and then it carries a top-level ``provenance`` note: the digest the H100 run was
 written under, the digest it was re-keyed to, the date, that the hashes were not re-run on H100, and the basis.
@@ -25,12 +27,23 @@ HEX24 = r"[0-9a-f]{24}"
 
 
 def _key(doc):
-    """The digest a bundle is keyed by: ``recipe.digest`` (records), ``recipe.sources`` (spans: the GQA twin bundle)."""
+    """The digest a bundle is keyed by: ``recipe.digest`` (records), ``recipe.sources`` (spans: the GQA twin bundle),
+    ``recipe.recipe_digest`` (the GDN twin bundle)."""
     if {"suite", "recipe", "records"} <= set(doc) and "digest" in doc["recipe"]:
         return doc["recipe"]["digest"]
     if {"suite", "recipe", "spans"} <= set(doc) and "sources" in doc["recipe"]:
         return doc["recipe"]["sources"]
+    if _GDN <= set(doc) and "recipe_digest" in doc["recipe"]:
+        return doc["recipe"]["recipe_digest"]
     return None
+
+
+_GDN = {"recipe", "conv_recipe", "gdn", "conv", "sweeps", "mma"}
+
+
+def _second_key(doc):
+    """The GDN twin bundle's second recipe digest (the short convolution's), else None."""
+    return doc["conv_recipe"]["recipe_digest"] if _GDN <= set(doc) else None
 
 
 def _corpus_bundles():
@@ -42,7 +55,8 @@ def _corpus_bundles():
 
 def test_the_scan_sees_the_corpus_bundles():
     names = {path.name for path, _ in _corpus_bundles()}
-    assert {"h100_norms_isoexec.json", "h100_mlp_act_isoexec.json", "h100_attn_isoexec.json"} <= names, sorted(names)
+    assert {"h100_norms_isoexec.json", "h100_mlp_act_isoexec.json", "h100_attn_isoexec.json",
+            "h100_gdn_isoexec.json"} <= names, sorted(names)
 
 
 def test_a_rekeyed_bundle_carries_a_complete_note():
@@ -51,9 +65,17 @@ def test_a_rekeyed_bundle_carries_a_complete_note():
         if note is None:
             continue
         where = path.relative_to(OPS)
-        assert NOTE <= set(note) <= NOTE | {"previous_rekeys"}, (where, sorted(set(note) ^ NOTE))
+        assert NOTE <= set(note) <= NOTE | {"previous_rekeys", "conv"}, (where, sorted(set(note) ^ NOTE))
         assert note["hashes_rerun_on_h100"] is False, where
         assert note["rekeyed_to_digest"] == _key(doc), f"{where}: re-keyed again without updating the note"
+        second = _second_key(doc)
+        assert ("conv" in note) == (second is not None), f"{where}: the conv digest's re-key belongs in note.conv"
+        if second is not None:
+            conv = note["conv"]
+            assert set(conv) == {"written_under_digest", "rekeyed_to_digest"}, (where, sorted(conv))
+            assert conv["rekeyed_to_digest"] == second, f"{where}: conv re-keyed again without updating the note"
+            assert re.fullmatch(HEX24, conv["written_under_digest"]), where
+            assert conv["written_under_digest"] != conv["rekeyed_to_digest"], where
         assert re.fullmatch(HEX24, note["written_under_digest"]), where
         assert note["written_under_digest"] != note["rekeyed_to_digest"], where
         chain = [note["written_under_digest"]] + [r["digest"] for r in note.get("previous_rekeys", [])]
