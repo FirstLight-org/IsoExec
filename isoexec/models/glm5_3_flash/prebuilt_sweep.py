@@ -18,8 +18,9 @@ The engine needs no sweep to serve without compiling: ``warm_engine`` launches i
 lacks there. A swept store only makes that warm a load. ``ISOEXEC_DG_JIT_SEAL=load`` proves it: a DeepGEMM compile
 after the worker's ``load_model`` fails, naming the kernel (``ops/prebuilt_env.seal``). The trainer is the same:
 ``warm_trainer`` launches the trainer side's list when the first layer is placed (``GlmLayer._place``), before the
-first training step, at TP > 1 with the head's input-gradient TP sum on the TP group (``warm_trainer_tp``), and
-``ISOEXEC_DG_JIT_SEAL=train`` then refuses any DeepGEMM or Triton compile in that process.
+first training step, at TP > 1 with the head's input-gradient TP sum and the attention output's TP merge on the TP
+group (``warm_trainer_tp``), and ``ISOEXEC_DG_JIT_SEAL=train`` then refuses any DeepGEMM or Triton compile in that
+process.
 
 What is derived (``signatures``): every DeepGEMM JIT signature (the rows of ``ops/mm/deepgemm_sm100/jit_warm``:
 kernel kind, static shape, segment count, output dtype, inference / grad mode) and every shape-specialised Triton
@@ -736,27 +737,37 @@ def warm_trainer(geom: gcfg.GlmGeometry, dep: gcfg.Deployment, *, log=print) -> 
 
 
 def tp_grad_sum_ladder(rows: int) -> list:
-    """The row counts ``warm_trainer_tp`` sums at: every power of two up to ``rows``, and ``rows``. The sum's
-    transport branch is monotone in the payload (one-shot P2P, then two-shot push, then NCCL above the trainer's P2P
-    cap), and its kernels specialise on nothing else a multiple of the width can change, so a microbatch of any
-    1..rows tokens takes a branch one of these took."""
+    """The row counts ``warm_trainer_tp`` sums and merges at: every power of two up to ``rows``, and ``rows``. The
+    sum's transport branch is monotone in the payload (one-shot P2P, then two-shot push, then NCCL above the trainer's
+    P2P cap), as is the merge's Lamport mode, and their kernels specialise on nothing else a multiple of the width can
+    change, so a microbatch of any 1..rows tokens takes a branch one of these took."""
     rows = int(rows)
     return sorted({1 << i for i in range(rows.bit_length()) if 1 << i <= rows} | ({rows} if rows > 0 else set()))
 
 
 def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> dict | None:
-    """TRAINER side, TP > 1, at the placement of the first layer and before the ``train`` seal: the head's input-gradient
-    TP sum (``LMHead``'s ``tp_copy`` backward, ``tp_bytes.tree_grad_sum``) once per ``tp_grad_sum_ladder(rows)`` row
-    count, on BF16 ``[rows, width]`` partials that differ by rank. Its Triton kernels (pik's P2P tree one-shot and
-    two-shot at each vec layout the group admits, the NCCL transport's tree above the P2P cap) are generated at first
-    use of each branch, which without this is the first backward. Collective over ``group``: every TP rank runs the
-    same ladder in the same order; once per process. Returns ``{"sums", "seconds"}`` (None: TP 1, a multiplexed
-    stand-in transport, no process group, no GPU, inside a capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or
-    already warmed)."""
+    """TRAINER side, TP > 1, at the placement of the first layer and before the ``train`` seal, once per
+    ``tp_grad_sum_ladder(rows)`` row count, through the entry points a training step calls:
+
+    * the head's input-gradient TP sum (``LMHead``'s ``tp_copy`` backward, ``tp_bytes.tree_grad_sum``) on BF16
+      ``[rows, width]`` partials that differ by rank. Its Triton kernels (pik's P2P tree one-shot and two-shot at each
+      vec layout the group admits, the NCCL transport's tree above the P2P cap) are generated at first use of each
+      branch, which without this is the first backward.
+    * the attention output's TP merge (``parallel.leaf_tree``: ``DistTp.merge_bf16_root``, pik's Lamport all-reduce)
+      on FP32 ``[rows, width]`` subtree roots that differ by rank, forward and backward. The first call of each Lamport
+      mode is admitted by a bit compare against pik's legacy P2P tree on the FP32 roots, which generates that tree's
+      FP32 kernels; without this that is the first forward. Only TP > 1 has the merge (at TP 1 the root completes on
+      the rank).
+
+    Collective over ``group``: every TP rank runs the same ladder in the same order; once per process. Returns
+    ``{"sums", "merges", "seconds"}`` (None: TP 1, a multiplexed stand-in transport, no process group, no GPU, inside a
+    capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or already warmed)."""
     import torch
     import torch.distributed as dist
 
     from isoexec.ops.collectives.tp_bytes import tree_grad_sum
+
+    from . import parallel
 
     if os.environ.get(WARM_ENV, "1") == "0" or group is None or all(hasattr(group, name) for name in
                                                                     ("gather", "merge", "sum")):
@@ -779,10 +790,18 @@ def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> 
     for r in ladder:
         tree_grad_sum(flat[: r * width].view(r, width), group)
     del flat
+    tp = parallel.DistTp(group)
+    roots = (torch.arange(ladder[-1] * width, device=device, dtype=torch.float32).remainder(251).sub(125)
+             .mul(2.0 ** -9 * (rank + 1)))
+    for r in ladder:
+        root = roots[: r * width].view(r, width).clone().requires_grad_(True)
+        out = parallel.leaf_tree(root, tp)
+        out.backward(torch.ones_like(out))
+    del roots
     _WARMED.add(key)
-    done = {"sums": len(ladder), "seconds": round(time.time() - t0, 1)}
-    log(f"[glm53-warm] trainer tp {dist.get_world_size(group)} grad sum, rows <= {rows}: {done['sums']} sums "
-        f"in {done['seconds']} s", flush=True)
+    done = {"sums": len(ladder), "merges": len(ladder), "seconds": round(time.time() - t0, 1)}
+    log(f"[glm53-warm] trainer tp {dist.get_world_size(group)} grad sum and attention merge, rows <= {rows}: "
+        f"{done['sums']} sums, {done['merges']} merges in {done['seconds']} s", flush=True)
     return done
 
 
