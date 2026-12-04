@@ -41,14 +41,18 @@ export HEAD_IP=10.0.0.10 NODE_IP=10.0.0.10 NODE_RANK=0          # node 0's addre
 # Before every `ray start`: hosts with VFIO groups otherwise register as TPU:1 with no GPU (about one start in three),
 # and Ray's object store would otherwise claim 30% of RAM in /dev/shm, which IsoExec's Engram segments need.
 export TPU_VISIBLE_CHIPS= RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=2147483648
-# vLLM's FlashInfer autotune cache: the same node-local path in the rehearsal and the timed native arm.
-export VLLM_CACHE_ROOT=/local/nvme/v41-vllm-cache
+# Persistent and per node: vLLM's cache, with the native engines' FlashInfer autotune results, is $XDG_CACHE_HOME/vllm.
+export XDG_CACHE_HOME=/local/nvme/v41-xdg-cache   # leave VLLM_CACHE_ROOT and VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR unset
 # The site's NCCL and InfiniBand settings, identical on every node.
 ```
 
 **TODO(cuda-13.0)**: under CUDA 13.0 the pinned IsoExec commit must contain `v4.1_lowbit_int` commits `b4a4dc60` and `23a0b205`. The first (DSA leaf: e4m3 → BF16 without the PTX 9.2 `cvt`) is needed because, without it, the DSA leaf does not build under 13.0. The second (DSA indexer and leaf: the mul-then-add pairs as scalar round-to-nearest ops) is needed because 13.0's ptxas otherwise contracts them into one FFMA2, which rounds differently. CUDA 13.2 needs neither. Until both are merged into the recipe's branch, run under 13.2 or pin a merge that contains both.
 
 `RUN_ROOT` must be on shared storage, because every node writes into it. Give each comparison a fresh basename, which also names the W&B group. `ADAM_ROOT` must be node-local and hold 1,672 GiB × 1.05 free on every node (IsoExec; 1,542 GiB × 1.05 for native). The check before each arm enforces this, and each arm deletes its own files when it ends.
+
+`XDG_CACHE_HOME` must be on persistent storage and must not change on any node between the native rehearsal and the timed native arm. The first start of a native engine autotunes FlashInfer's kernels for about 30 minutes. It saves the results per rank under `$XDG_CACHE_HOME/vllm/flashinfer_autotune_cache/0.7.2.post1/100a/<config hash>/`; the 4-card e2e lane saved 140 configurations per rank, and its engine initialization took 38.6 minutes without the cache and 5.8 with it. The timed native arm must load these files, and the report rejects a timed native arm that autotuned. The entry script forwards `XDG_CACHE_HOME` to IsoExec's workers, but the native engines inherit it only from the Ray daemon, so export it before every `ray start` (sourcing this file does). Leave `VLLM_CACHE_ROOT` and `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` unset, because either would move the autotune results away from `$XDG_CACHE_HOME/vllm`. Each node's engine writes the same eight file names, so do not point all nodes at one directory. If local disks do not survive between allocations, use a per-host directory on the shared mount.
+
+`V41_ENGINE_UTIL` (default 0.8) is vLLM's start-up budget, and in this recipe it also sizes the KV cache, because the recipe sets no `kv_cache_memory_bytes` (as for GLM). Both arms must use the same value, and the report refuses arms whose settings differ. 0.8 suits a dedicated allocation; for shared hosts, see "Free-memory failures" in step 9.
 
 ## 2. Sources and runtime
 
@@ -60,7 +64,7 @@ SkyRL comes from the V4.1 low-bit e2e lane: Future-Outlier/SkyRL, branch `v41-lo
 - `b2e5cf2d`: each receiving engine empties the MXFP4 TRT-LLM cache of device permute indices (`_cache_permute_indices`) before every full update.
 - `5b52cc05`: each receiving engine records each MoE quant method's experts constants (`gemm1_alpha`, `gemm1_beta`, `gemm1_clamp_limit`) once, at the addresses the FULL decode graphs captured. After every reload it copies the rebuilt object's values into those tensors and rebinds the object to them.
 
-Without them, every weight sync after the first level-2 sleep loads a permutation of the trained weights. The decode graphs then read garbage in place of the SwiGLU clamp limit, which in the native e2e arm was the whole 1.5-nat trainer-against-rollout gap. These functions write no log line. (SkyRL's older `restore_moe_kernel_constants` logs only when it refills FlashInfer CUTLASS constants, which V4.1's TRT-LLM MXFP4 path may never do.) Check them through the pin, which each arm's `inputs.json` records, and through their CPU tests at that pin. At `5b52cc05` these tests pass 13 of 13 with no GPU:
+In the colocated recipe every weight sync follows a level-2 sleep, the first one included. Without `b2e5cf2d`, each sync loads a permutation of the trained weights, and the 4-card e2e lane measured a mean trainer-against-rollout gap of 10 nats. Without `5b52cc05`, the decode graphs read garbage in place of the SwiGLU clamp limit (1.50, 1.53 and 1.45 nats at steps 1–3), so `b2e5cf2d` alone is not enough. With all three fixes, native at trainer TP1/EP4 measured 0.312, 0.310 and 0.305 nats, which is native's own precision gap: a BF16 Megatron forward against the engine's FP8/FP4 decode with its NVFP4 KV cache. IsoExec measured 0 at every step. These functions write no log line. (SkyRL's older `restore_moe_kernel_constants` logs only when it refills FlashInfer CUTLASS constants, which V4.1's TRT-LLM MXFP4 path may never do.) Check them through the pin, which each arm's `inputs.json` records, and through their CPU tests at that pin. At `5b52cc05` these tests pass 13 of 13 with no GPU:
 
 ```bash
 cd "$SKYRL_SRC" && CUDA_VISIBLE_DEVICES= PYTHONPATH="$SKYRL_SRC:$SKYRL_SRC/skyrl-gym" \
@@ -118,6 +122,8 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" --master-addr="$
 
 The engines (TP8, 4,096 rows) and the trainer (TP1, 1,536 rows) derive their DeepGEMM lists from the declaration. The TP8 engine adds two signature kinds over the 4-card TP4 store, `v41_fp8_codes` and `v41_woa_fp8`, and its projection shapes are new. A store swept for the 4-card e2e lane does not cover them, so sweep this declaration. The torch extensions include `digest_sm100`.
 
+Sweep at the pinned IsoExec commit under the cluster's `CUDA_HOME`, into a new directory. The store's keys cover each kernel's sources and the toolkit, so a store from another commit or toolkit does not serve this one. The 4-card lane's store, in particular, was swept before the DSA kernel changes `b4a4dc60` and `23a0b205`, and its DSA entries would miss with `ISOEXEC_PREBUILT_MISSING`.
+
 ```bash
 cd "$CODE/IsoExec"
 export ISOEXEC_PREBUILT_DIR="$RUN_ROOT/prebuilt"
@@ -145,8 +151,8 @@ A replay that refuses with `ISOEXEC_PREBUILT_MISSING` names the missing artefact
 
 The rehearsals run two updates at one sequence per trainer rank, with the timed arms' engine configuration, into `$RUN_ROOT/rehearsal-<arm>`. Run each on its own Ray cluster, exactly as for the timed arms (steps 8 and 9).
 
-- **IsoExec, sealed.** The launcher exports `ISOEXEC_DG_JIT_SEAL=serve,train`. An engine compile after vLLM's warm-up and capture, or a trainer compile after its preparation, then fails with `ISOEXEC_DG_JIT_SEALED` and names the kernel. A clean sealed rehearsal proves the store covers both sides at this geometry. Do not export the seal before `ray start`. The timed arm's check refuses a Ray daemon that carries an IsoExec setting the launcher does not use.
-- **Native, autotune pre-warm.** The first start of a native engine autotunes FlashInfer's TRT-LLM FP4 MoE for 30–48 minutes. It writes per-rank tactics to `$VLLM_CACHE_ROOT/flashinfer_autotune_cache/<flashinfer workspace>/<config hash>/autotune_configs_dp0_rank{0..7}.json`. The hash covers the engine configuration but not the memory utilization or KV size, so the rehearsal's files serve the timed arm. Its engines log `Running FlashInfer autotune with …` and `[Autotuner]: Saved N configs to …`. A timed native arm that loads the cache logs only `Using FlashInfer autotune cache file: …`, and the report rejects a timed native arm that autotuned. The engine-health timeout is 7,200 s to cover this first start. IsoExec engines log the same autotune line on a cold cache, but they have no FlashInfer MoE to tune, so it takes about a second (the 4-card e2e lane: native 30 min, IsoExec 1 s).
+- **IsoExec, sealed.** The launcher exports `ISOEXEC_DG_JIT_SEAL=serve,train`. An engine compile after vLLM's warm-up and capture, or a trainer compile after its preparation, then fails with `ISOEXEC_DG_JIT_SEALED` and names the kernel. A clean sealed rehearsal proves the store covers both sides at this geometry. The seal holds with an empty inductor cache, so no shared `TORCHINDUCTOR_CACHE_DIR` is needed. Every IsoExec trainer compiles SkyRL's entropy before its seal point (`7863a192`), and once sealed, inductor compiles in the sealed process, where the seal refuses the kernel (`ea24fa24`). Do not export the seal before `ray start`. The timed arm's check refuses a Ray daemon that carries an IsoExec setting the launcher does not use.
+- **Native, autotune pre-warm.** The first start of a native engine autotunes FlashInfer's kernels for about 30 minutes. It writes per-rank tactics to `$XDG_CACHE_HOME/vllm/flashinfer_autotune_cache/0.7.2.post1/100a/<config hash>/autotune_configs_dp0_rank{0..7}.json` on each node (step 1). The hash covers the engine configuration but not the memory utilization or KV size, so the rehearsal's files serve the timed arm. Its engines log `Running FlashInfer autotune with …` and `[Autotuner]: Saved N configs to …`. A timed native arm that loads the cache logs only `Using FlashInfer autotune cache file: …`, and the report rejects a timed native arm that autotuned. The engine-health timeout is 7,200 s to cover this first start. IsoExec engines log the same autotune line on a cold cache, but they have no FlashInfer MoE to tune, so it takes about a second (the 4-card e2e lane: native 30 min, IsoExec 1 s).
 
 ```bash
 bash examples/skyrl/run_v41_flash_4x8.sh isoexec --rehearsal     # on the IsoExec Ray cluster
@@ -170,7 +176,7 @@ v41_greps "$RUN_ROOT/rehearsal-isoexec" | tee "$RUN_ROOT/rehearsal-isoexec/greps
 v41_greps "$RUN_ROOT/rehearsal-native" | tee "$RUN_ROOT/rehearsal-native/greps.txt"
 ```
 
-The IsoExec rehearsal passes when every IsoExec count is zero and `rc.txt` is 0. The native rehearsal passes when the reload patch line appears on every engine worker (8 per node) and `rc.txt` is 0. The reload patch is SkyRL's `apply_deepseek_v4_reload_patch` (vllm#64357), installed through SkyRL's worker extension. A bare vLLM engine crashes at the first weight-sync chunk. The three level-2 sleep fixes (step 2) write no log line, so for them the evidence is the SkyRL pin and their CPU tests. A native arm without them shows the symptom instead: a large rollout-against-trainer log-probability gap from step 2 on, in `coordinator.log`.
+The IsoExec rehearsal passes when every IsoExec count is zero and `rc.txt` is 0. The native rehearsal passes when the reload patch line appears on every engine worker (8 per node) and `rc.txt` is 0. The reload patch is SkyRL's `apply_deepseek_v4_reload_patch` (vllm#64357), installed through SkyRL's worker extension. A bare vLLM engine crashes at the first weight-sync chunk. The three level-2 sleep fixes (step 2) write no log line, so for them the evidence is the SkyRL pin and their CPU tests. A native arm without them shows the symptom instead, from step 1 on: a mean trainer-against-rollout gap near 10 nats without `b2e5cf2d`, or near 1.5 without `5b52cc05`, against about 0.31 with all three (`steps.jsonl`, `coordinator.log`).
 
 ## 8. Timed IsoExec arm
 
@@ -196,7 +202,7 @@ Before taking the GPUs, the launcher writes `inputs.json` and refuses a mismatch
 
 ```bash
 ray stop --force
-unset $(compgen -e | grep '^ISOEXEC_')
+unset $(compgen -e | grep '^ISOEXEC_')                     # the step-1 environment stays, XDG_CACHE_HOME with it
 export TPU_VISIBLE_CHIPS= RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES=2147483648
 ray start --head --node-ip-address="$NODE_IP" --port=6379 --num-gpus=8              # node 0
 ray start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" --num-gpus=8      # nodes 1-3
@@ -204,7 +210,15 @@ ray start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" --num-gpus=8   
 bash examples/skyrl/run_v41_flash_4x8.sh native --wandb
 ```
 
-The native arm is stock SkyRL with megatron-bridge and vLLM's own V4.1 model on vLLM's stock runner. The launcher removes every IsoExec setting from its environment, and the cluster check refuses a Ray daemon that holds one, or a plugin selection that imports `isoexec`. Keep `VLLM_CACHE_ROOT` as in the rehearsal.
+The native arm is stock SkyRL with megatron-bridge and vLLM's own V4.1 model on vLLM's stock runner. The launcher removes every IsoExec setting from its environment, and the cluster check refuses a Ray daemon that holds one, or a plugin selection that imports `isoexec`. Its Ray daemons must carry the native rehearsal's `XDG_CACHE_HOME` on every node (step 1), so that the engines load the rehearsal's autotune results.
+
+**Free-memory failures.** Two of vLLM's checks read the device's free memory. One is the engine's start-up check (`… on startup is less than desired GPU memory utilization …`), and the other is the level-2 sleep's assert (`Memory usage increased after sleeping`, `vllm/v1/worker/gpu_worker.py:334`). Another process on the card can fail either one while the run itself is sound, and the 4-card e2e lane's co-tenants failed each of them once. On a dedicated allocation neither should fire. If one does, find what held the memory (`gpu_used_mib` in `memory/<host>.jsonl`, `nvidia-smi` on that node) and report it with the engine log. If the nodes may be shared, count either failure as host contamination, not a code bug, and retry the arm:
+
+1. Move its directory aside: `mv "$RUN_ROOT/<arm>" "$RUN_ROOT/<arm>.contaminated-$(date +%Y%m%dT%H%M%S)"`.
+2. Make sure the arm's optimizer and frozen-tensor directory, `$ADAM_ROOT/<RUN_ROOT basename>/<arm>`, is gone on every node. The launcher's release removes it and writes `storage-released.json`; remove it by hand where that did not happen.
+3. Wait 90 seconds, restart Ray from the arm's node environment as in step 8 or 9, and run the same command again.
+
+The e2e lane allowed up to four tries. Retry no other failure this way, and list every retry with the results. Do not lower `V41_ENGINE_UTIL` for one arm or between arms. If co-tenants are expected, lower it in the step-1 environment before the first rehearsal, so that every run of the comparison uses the same value.
 
 ## 10. Compare
 
@@ -214,7 +228,7 @@ The native arm is stock SkyRL with megatron-bridge and vLLM's own V4.1 model on 
 v41_greps "$RUN_ROOT/isoexec" > "$RUN_ROOT/isoexec/greps.txt"; v41_greps "$RUN_ROOT/native" > "$RUN_ROOT/native/greps.txt"
 ```
 
-The report exits with 1 unless the comparison is accepted. That requires both arms to have exit code 0 and five audited updates with every paper metric present. IsoExec must show zero differing tokens at every step, no refusal or PIK fallback, and a `per_step` EP gradient-sum receipt from every trainer rank. Native must show the reload patch, no IsoExec log line or receipt, and no FlashInfer autotune. The two arms must share the inputs (profile `lowbit`, program digest, checkpoint, commits, launcher and entry script), and every configuration difference must be justified. The ratios of the step-2–5 means of the step, generation and policy-training times must be below 1.10. The paper table also gives `trainer_peak_allocated_gb`. For each arm and node, `comparison.json` holds the peak host memory in use, the peak Shmem and page cache, and each GPU's peak memory, both over the whole arm and per phase (generation, policy training, weight sync). The Markdown ends with each node's whole-arm peaks.
+The report exits with 1 unless the comparison is accepted. That requires both arms to have exit code 0 and five audited updates with every paper metric present. IsoExec must show zero differing tokens at every step, no refusal or PIK fallback, and a `per_step` EP gradient-sum receipt from every trainer rank. Native must show the reload patch, no IsoExec log line or receipt, and no FlashInfer autotune. The report does not gate native's trainer-against-rollout gap; expect about 0.31 nats at every step (step 2). The two arms must share the inputs (profile `lowbit`, program digest, checkpoint, commits, launcher and entry script), and every configuration difference must be justified. The ratios of the step-2–5 means of the step, generation and policy-training times must be below 1.10. The paper table also gives `trainer_peak_allocated_gb`. For each arm and node, `comparison.json` holds the peak host memory in use, the peak Shmem and page cache, and each GPU's peak memory, both over the whole arm and per phase (generation, policy training, weight sync). The Markdown ends with each node's whole-arm peaks.
 
 ## Forced differences from the GLM pair
 

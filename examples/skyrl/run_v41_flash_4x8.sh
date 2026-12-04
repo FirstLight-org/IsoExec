@@ -134,8 +134,9 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8} MKL_NUM_THREADS=${MKL_NUM_THREADS:-
 export CUDA_DEVICE_MAX_CONNECTIONS=1 NVTE_TENSOR_HANDLE_POOL_SIZE_MB=512
 export VLLM_ALLOW_INSECURE_SERIALIZATION=1 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 export SKYRL_DSV41_ENGRAM_TABLE_DEVICE=cpu SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL=16000000
-# An engine's first start on a node loads 476 GB and, in the native rehearsal, autotunes FlashInfer's FP4 MoE
-# (30-48 min on four cards); a hang still ends here.
+# An engine's first start on a node loads 476 GB and, in the native rehearsal, autotunes FlashInfer's kernels (about
+# 30 min in the four-card lane); a hang still ends here. The timed native engines then load the rehearsal's results
+# from $XDG_CACHE_HOME/vllm, which they inherit from the Ray daemons (the runbook, step 1).
 export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=7200 SKYRL_WORKER_NCCL_TIMEOUT_IN_S=5400
 export SKYRL_STEP_METRICS_JSONL="$run/steps.jsonl" SKYRL_ROLLOUT_AUDIT_LOG="$run/coordinator.log"
 export SKYRL_VLLM_STEPS_DIR="$run/vllm-steps"
