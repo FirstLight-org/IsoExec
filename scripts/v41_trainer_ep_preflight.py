@@ -4,7 +4,10 @@ beside native Megatron, at the trainer's shapes with synthetic tensors (no check
 Run concurrently on every node of the allocation while the GPUs are idle (about a minute at 4x8):
 
     torchrun --nnodes=4 --nproc-per-node=8 --node-rank=$NODE_RANK --master-addr=$HEAD_IP --master-port=29653 \\
-        scripts/v41_trainer_ep_preflight.py --tp 4 --output $RUN_ROOT/v41-ep-preflight-tp4.json
+        scripts/v41_trainer_ep_preflight.py --deployment $DEPLOYMENT --output $RUN_ROOT/v41-ep-preflight.json
+
+The trainer layout is the declaration's (``--deployment``, default ``deploy/node4x8_gsm8k_lowbit.json``: TP1 / EP32;
+``node3x8_gsm8k_lowbit.json``: TP1 / EP24); ``--tp`` / ``--ep`` time another layout on the same ranks.
 
 Shapes come from the model config (``--config``; the default is the released ``config.json`` that the model tests
 pin, byte for byte the checkpoint's). Every one of the 40 backbone rows carries an MoE with the learned
@@ -72,8 +75,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))       # time this checkout's isoexec (its commit is the receipt's git_commit)
 CONFIG = ROOT / "isoexec/models/deepseek_v4_1_flash/tests/fixtures/config.json"
-#: GLM's step: 128 prompts x 4 samples, one sequence per microbatch (64 microbatches per DP8 rank)
-SEQUENCES_PER_STEP = 512
+#: the GLM-5.3-Flash four-node recipe's step: 96 prompts x 4 samples, one sequence per microbatch (12 per DP32 rank)
+SEQUENCES_PER_STEP = 384
+DEPLOYMENT = ROOT / "isoexec/models/deepseek_v4_1_flash/deploy/node4x8_gsm8k_lowbit.json"
 SINGLE_HOST_NOTE = ("every rank ran on one host: these are intra-node (NVLink) timings and say nothing about the "
                     "inter-node fabric; only a run that spans the allocation's hosts is evidence for it")
 HASH_ROUTING_KEYS = ("num_hash_layers", "n_hash_layers", "hash_layers", "num_hash_routed_layers")
@@ -82,8 +86,11 @@ HASH_ROUTING_KEYS = ("num_hash_layers", "n_hash_layers", "hash_layers", "num_has
 def parse(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", type=Path, default=CONFIG, help="model config.json (a checkpoint's or the pinned one)")
-    ap.add_argument("--tp", type=int, default=4, help="trainer TP (native: with sequence parallelism)")
-    ap.add_argument("--ep", type=int, default=None, help="trainer EP, consecutive ranks (default: the world)")
+    ap.add_argument("--deployment", type=Path, default=DEPLOYMENT,
+                    help="the run's declaration (deploy/*.json): the trainer's TP and EP")
+    ap.add_argument("--tp", type=int, default=None, help="trainer TP (native: with sequence parallelism; default: "
+                                                         "the declaration's)")
+    ap.add_argument("--ep", type=int, default=None, help="trainer EP, consecutive ranks (default: the declaration's)")
     ap.add_argument("--tokens", type=int, nargs="+", default=[512, 1536],
                     help="tokens of one DP rank's microbatch (one sequence)")
     ap.add_argument("--sequences-per-step", type=int, default=SEQUENCES_PER_STEP,
@@ -104,6 +111,13 @@ def parse(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--output", type=Path, default=None)
     a = ap.parse_args(argv)
+    from isoexec.models.deepseek_v4_1_flash import deployment as D
+
+    declared = D.load(a.deployment)
+    D.admit(declared)
+    a.tp = declared.trainer.tp if a.tp is None else a.tp
+    a.ep = declared.trainer.ep if a.ep is None else a.ep
+    a.world = declared.ranks
     if "bf16" not in a.payloads:
         a.payloads = ["bf16", *a.payloads]
     return a
@@ -674,7 +688,9 @@ def main(argv=None):
     torch.cuda.set_device(local)
     dist.init_process_group("nccl", device_id=torch.device("cuda", local))
     rank, world = dist.get_rank(), dist.get_world_size()
-    tp, ep = a.tp, a.ep or world
+    if world != a.world and a.ep > world:
+        raise SystemExit(f"{world} ranks run, {a.deployment.name} declares {a.world}: pass --ep for this world")
+    tp, ep = a.tp, a.ep
     cfg, shapes = model_shapes(a.config)
     groups = layout(world, tp, ep)
     if ep < 2 or shapes["experts"] % ep:
@@ -732,7 +748,8 @@ def main(argv=None):
         "script": "scripts/v41_trainer_ep_preflight.py", "git_commit": git_commit(),
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
         "single_host": single_host, **({"single_host_note": SINGLE_HOST_NOTE} if single_host else {}),
-        "world": world, "nodes": len(set(hosts)), "tp": tp, "dp": dp, "ep": ep, "edp": edp, "etp": 1,
+        "deployment": a.deployment.name, "world": world, "nodes": len(set(hosts)), "tp": tp, "dp": dp, "ep": ep,
+        "edp": edp, "etp": 1,
         "native_sequence_parallel": tp > 1, "isoexec_admission": isoexec_admission(cfg, tp, ep, dp),
         "model": shapes, "microbatches": microbatches, "sequences_per_step": a.sequences_per_step,
         "logprob_passes": a.logprob_passes, "payloads": a.payloads,

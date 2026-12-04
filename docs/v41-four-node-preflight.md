@@ -1,6 +1,6 @@
 # Time the DeepSeek V4.1 Flash trainer's inter-node expert traffic
 
-Every V4.1 trainer number so far comes from one host, where the expert-parallel exchange and the gradient reductions run over NVLink. On four nodes the same traffic crosses InfiniBand, and IsoExec's share of it could turn out much slower than native's. Run this preflight on the four reserved nodes before the end-to-end run. It uses synthetic tensors at the trainer's shapes, needs no checkpoint and finishes in about a minute per layout. It times IsoExec's expert exchange and replicated-gradient reductions beside native Megatron's, projects each arm's communication per optimizer step and flags every item where IsoExec is more than 1.10 times native.
+Every V4.1 trainer number so far comes from one host, where the expert-parallel exchange and the gradient reductions run over NVLink. On four nodes the same traffic crosses InfiniBand, and IsoExec's share of it could turn out much slower than native's. Run this preflight on the reserved nodes (four, or three for the 3x8 declaration) before the end-to-end run. It uses synthetic tensors at the trainer's shapes, needs no checkpoint and finishes in about a minute per layout. It times IsoExec's expert exchange and replicated-gradient reductions beside native Megatron's, projects each arm's communication per optimizer step and flags every item where IsoExec is more than 1.10 times native.
 
 ## What it times
 
@@ -11,13 +11,15 @@ Each TP rank homes its contiguous 1/TP share of a one-sequence microbatch, which
 - **IsoExec** runs the fixed-order exchange of `isoexec/ops/moe/deepseek_v41_sm100/ep.py` through `ep_fixed_order` unchanged. The forward plans the routes with a counts all-to-all, sends the BF16 rows and then each route's int32 owner-local expert id and FP32 route weight packed into one more all-to-all, and returns BF16 roots. The backward dispatches BF16 output gradients and returns BF16 input-gradient rows, the precision native's dispatcher carries them in, and FP32 route-weight gradients. The low-bit trainer's exchange is timed as well. Its forward sends only the routed slots, each a BF16 row with its int32 owner-local id, and runs the shared expert at home. Each owner keeps the rows it received for the backward, as native's dispatcher keeps its permuted tokens, so the straight-through backward sends only the BF16 expert-output gradients along the kept routes and returns BF16 input-gradient rows, and it computes the route-weight gradients at home.
 - **Native** runs Megatron-Core's own `MoEAlltoAllTokenDispatcher`, SkyRL's default `alltoall` dispatcher, at ETP1 with identity experts. Autograd through the dispatcher gives its backward. The dispatcher uses Transformer Engine's fused permute, as the DeepSeek V4 bridge configures native, whenever the runtime provides it, and the receipt says which permute ran. If the dispatcher cannot be built, the script falls back to plain NCCL collectives with the dispatcher's splits and dtypes and says so in the receipt.
 
-It also times the reductions of the replicated router and shared-expert gradients. Each IsoExec rank accumulates its FP32 partial of the router and shared-expert gradients over the step's microbatches, and the trainer's finalizer sums them once per step over the EP group in fixed rank order (`ep_step_sum`, one site per MoE layer, `ordered_sum`'s owner form of one all-to-all, FP32 adds at each column's owner and one all-gather). The script times that call itself on the 40 layers' FP32 gradients. Native Megatron all-reduces its per-rank shard of the same tensors over DP once per step, the whole router and a 1/TP share of the shared expert in FP32. From these timings the script projects each arm's communication per optimizer step. The projection counts 512 one-sequence microbatches per step split over the DP ranks, the forward and backward exchange of all 40 MoE layers, one old-logprob forward pass and the gradient reductions.
+It also times the reductions of the replicated router and shared-expert gradients. Each IsoExec rank accumulates its FP32 partial of the router and shared-expert gradients over the step's microbatches, and the trainer's finalizer sums them once per step over the EP group in fixed rank order (`ep_step_sum`, one site per MoE layer, `ordered_sum`'s owner form of one all-to-all, FP32 adds at each column's owner and one all-gather). The script times that call itself on the 40 layers' FP32 gradients. Native Megatron all-reduces its per-rank shard of the same tensors over DP once per step, the whole router and a 1/TP share of the shared expert in FP32. From these timings the script projects each arm's communication per optimizer step. The projection counts 384 one-sequence microbatches per step (the recipe's 96 prompts with 4 samples each) split over the DP ranks, the forward and backward exchange of all 40 MoE layers, one old-logprob forward pass and the gradient reductions.
 
 ## Layouts
 
-The default layout is TP4/DP8/EP32/ETP1, the trainer layout of the GLM-5.3 four-node runs, with native using sequence parallelism at TP4. The V4.1 definition admits it. On the trainer an EP group may be any run of whole TP groups in Megatron's order, and each TP rank homes its contiguous 1/TP of the rows. TP1 with EP over all GPUs (token-disjoint) is admitted too. Run both layouts. The receipt records the admission result for its layout. `--ep 8` and `--ep 16` time smaller EP groups of consecutive ranks; EP8 then stays inside one host and EP16 spans two.
+The layout is the run's declaration (`--deployment`, `isoexec/models/deepseek_v4_1_flash/deploy/*.json`). Both multi-node declarations train at TP1 with EP over every GPU, because native SkyRL's V4.1 attention admits TP1 only: TP1/DP32/EP32/ETP1 on four nodes (`node4x8_gsm8k_lowbit.json`, the default) and TP1/DP24/EP24/ETP1 on three (`node3x8_gsm8k_lowbit.json`). `--tp` and `--ep` override the declaration to time another layout on the same ranks. TP4/DP8/EP32, the trainer layout of the GLM-5.3 four-node runs, with native using sequence parallelism at TP4, is admitted by the V4.1 definition and stays useful as a comparison: on the trainer an EP group may be any run of whole TP groups in Megatron's order, and each TP rank homes its contiguous 1/TP of the rows. The receipt records the declaration and the admission result for its layout. `--ep 8` and `--ep 16` time smaller EP groups of consecutive ranks; EP8 then stays inside one host and EP16 spans two.
 
-## Run it on the four nodes
+This preflight answers a different question from the equal-split fix of the GLM-5.3 preflight (`b473f3db`, one equal split per rank for native's all-to-all). Here the native arm already sends the dispatcher's real splits of the shared synthetic routing, the same rows IsoExec's plan routes, so there is no equal split to correct.
+
+## Run it on the reserved nodes
 
 ### 1. Set the node environment
 
@@ -32,16 +34,17 @@ export HEAD_IP=10.0.0.10 NODE_RANK=0       # node 0's address; this node's rank 
 mkdir -p "$RUN_ROOT"
 ```
 
-### 2. Time both layouts
+### 2. Time the declared layout, then TP4
 
-Launch each command concurrently on all four nodes, the first layout on every node before the second. Each launch takes about a minute.
+Launch each command concurrently on every node, the first layout on every node before the second. Each launch takes about a minute. On three nodes use `NODES=3` and `node3x8_gsm8k_lowbit.json`; the TP4 comparison then needs `--ep 24`.
 
 ```bash
 cd "$CODE"
-for TP in 4 1; do
-  "$PY" -m torch.distributed.run --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+NODES=4 DEPLOYMENT="$CODE/isoexec/models/deepseek_v4_1_flash/deploy/node4x8_gsm8k_lowbit.json"
+for TP in 1 4; do
+  "$PY" -m torch.distributed.run --nnodes="$NODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
     --master-addr="$HEAD_IP" --master-port=$((29650 + TP)) scripts/v41_trainer_ep_preflight.py \
-    --tp "$TP" --output "$RUN_ROOT/v41-ep-preflight-tp$TP.json" \
+    --deployment "$DEPLOYMENT" --tp "$TP" --output "$RUN_ROOT/v41-ep-preflight-tp$TP.json" \
     2>&1 | tee "$RUN_ROOT/v41-ep-preflight-tp$TP.node$NODE_RANK.log"
 done
 ```

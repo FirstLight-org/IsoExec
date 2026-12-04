@@ -152,3 +152,14 @@ def test_model_shapes_and_admission_from_the_released_config():
     assert pre.isoexec_admission(cfg, 4, 32, 8) == {"admitted": True}           # TP4 / DP8 / EP32 / ETP1
     refused = pre.isoexec_admission(cfg, 4, 2, 8)                               # an EP group inside a TP group
     assert not refused["admitted"] and refused["code"] == "EP_GROUP"
+
+
+def test_layout_comes_from_the_declaration():
+    a = pre.parse([])
+    assert (a.deployment.name, a.tp, a.ep, a.world) == ("node4x8_gsm8k_lowbit.json", 1, 32, 32)
+    assert pre.default_microbatches(a.sequences_per_step, 32) == 12           # 96 prompts x 4 samples over DP32
+    three = pre.DEPLOYMENT.with_name("node3x8_gsm8k_lowbit.json")
+    a = pre.parse(["--deployment", str(three)])
+    assert (a.tp, a.ep, a.world) == (1, 24, 24) and pre.default_microbatches(a.sequences_per_step, 24) == 16
+    a = pre.parse(["--deployment", str(three), "--tp", "4"])
+    assert (a.tp, a.ep) == (4, 24) and pre.layout(24, 4, 24)["dp"][0] == list(range(0, 24, 4))
