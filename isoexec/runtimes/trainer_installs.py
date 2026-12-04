@@ -77,11 +77,14 @@ def apply_trainer_env(model_path: str | None) -> dict[str, str]:
 
 
 def enable_trainer_batch_invariant() -> bool:
-    """Install owned batch-invariant reductions and forward-scoped GEMMs."""
-    from isoexec.ops.mm.batch_invariant_install import install
+    """Install owned batch-invariant reductions and forward-scoped GEMMs, and compile the reductions' Triton kernels
+    for every operand class (``batch_invariant_install.warm``) before the model build, whose trainer preparation is
+    the ``train`` seal point."""
+    from isoexec.ops.mm.batch_invariant_install import install, warm
     from isoexec.ops.mm.mm_fwd_scope import install_bmm_scope
 
     install()
+    warm()
     install_bmm_scope()
     return True
 
