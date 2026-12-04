@@ -102,6 +102,24 @@
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
+    },
+    {
+      "path": "ops/logprobs/hetero_logprobs/draw_battery.py",
+      "prefix": "vllm.v1.worker.gpu.sample.gumbel",
+      "category": "gate",
+      "reason": "Battery-only comparator: the heterogeneous class admits vLLM's own gumbel_sample for gathered rows (pinned by hetero_recipe_draw.GATHERED_GUMBEL_SHA256), and the draw battery calls it to prove the class head's token equals vLLM's gathered draw bit for bit on the same device (vs_vllm), and to measure the seeded path's tokens (topkp_vs_vllm). No engine or trainer path imports draw_battery."
+    },
+    {
+      "path": "ops/logprobs/hetero_logprobs/draw_battery.py",
+      "prefix": "vllm.v1.worker.gpu.sample.logprob",
+      "category": "gate",
+      "reason": "Battery-only comparator: vLLM's _ranks_kernel, which the gathered path uses for a token's rank; the draw battery compares the class's rank with it bit for bit (vs_vllm). No engine or trainer path imports draw_battery."
+    },
+    {
+      "path": "ops/logprobs/hetero_logprobs/draw_battery.py",
+      "prefix": "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p",
+      "category": "gate",
+      "reason": "Battery-only comparator: stock vLLM 0.33's top-k / top-p masking, the seeded path the class's draw kernel replaces. topkp_vs_vllm counts how often the class's token and kept set equal that path's on this device; the counts are measured and reported, not asserted, because recipe v2 states where the two differ. No engine or trainer path imports draw_battery."
     }
   ]
 }

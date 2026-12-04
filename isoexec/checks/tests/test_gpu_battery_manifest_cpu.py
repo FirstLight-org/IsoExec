@@ -172,6 +172,10 @@ NOT_RUN_HERE: dict[str, str] = {
         "multi-rank Lamport protocol + fused add+RMSNorm epilogue battery (--world N spawns N ranks); its "
         "single-GPU half (--sim) needs no peers but shares the script"
     ),
+    "isoexec/ops/collectives/tests/pik_owner_hetero_class_gpu.py": (
+        "the owner collective under the heterogeneous op class: --world N spawns N NCCL ranks and needs that many "
+        "visible GPUs; its single-GPU half (--sim) needs no peers but shares the script"
+    ),
     "isoexec/ops/collectives/tests/pik_overlap_gpu.py": (
         "spawns --world NCCL ranks itself (optionally one visible GPU per rank, --ray-sim) or --sim on one GPU"
     ),

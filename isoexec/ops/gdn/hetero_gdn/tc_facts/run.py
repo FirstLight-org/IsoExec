@@ -116,9 +116,9 @@ def operands(kind: str, cases: int, steps: int, n: int, seed: int):
 def seeds(kind: str, cases: int, n: int, seed: int):
     g = torch.Generator().manual_seed(seed + 7919)
     if kind == "+0":
-        return torch.zeros(cases, 64, n)
+        return torch.zeros(cases, 64, n, dtype=torch.float32, device="cpu")
     if kind == "-0":
-        return -torch.zeros(cases, 64, n)
+        return -torch.zeros(cases, 64, n, dtype=torch.float32, device="cpu")
     if kind == "ints":
         return torch.randint(-64, 65, (cases, 64, n), generator=g).float()
     x = torch.randn(cases, 64, n, generator=g)
@@ -224,15 +224,15 @@ def fact_tmem_roundtrip(f, engine, cases):
         seed = torch.randint(-2 ** 31, 2 ** 31 - 1, (cases, 64, n), generator=g, dtype=torch.int64).to(torch.int32)
         seed[0, :, 0::4], seed[0, :, 1::4] = 0, NEG_ZERO
         seed = seed.view(torch.float32)
-        A = torch.zeros(cases, 0, 64, 16, dtype=torch.bfloat16)
-        B = torch.zeros(cases, 0, 16, n, dtype=torch.bfloat16)
+        A = torch.zeros(cases, 0, 64, 16, dtype=torch.bfloat16, device="cpu")
+        B = torch.zeros(cases, 0, 16, n, dtype=torch.bfloat16, device="cpu")
         out, raw = engine.both(A, B, seed)
         f.check("tmem.roundtrip", engine.name, raw[:, list(LANE_OF_ROW), :].contiguous(), bits(seed), A, B, seed, tally)
         f.check("tmem.roundtrip.fragment", engine.name, out, bits(seed), A, B, seed, tally)
         other = [lane for lane in range(128) if lane not in LANE_OF_ROW]
         beside = raw[:, other, :].contiguous()
         f.check("tmem.roundtrip.unowned_lanes", engine.name, beside, torch.full_like(beside, SENTINEL), A, B,
-                torch.zeros(cases, 64, n), tally)
+                torch.zeros(cases, 64, n, dtype=torch.float32, device="cpu"), tally)
     f.close(tally)
 
 
@@ -240,12 +240,13 @@ def fact_layout(f, engine, cases):
     """Row r, column c and k position of every operand layout, on sums that are exact in any order."""
     tally = {}
     for n in _widths(engine):
-        A = torch.zeros(16, 1, 64, 16)
-        B = torch.zeros(16, 1, 16, n)
+        A = torch.zeros(16, 1, 64, 16, dtype=torch.float32, device="cpu")
+        B = torch.zeros(16, 1, 16, n, dtype=torch.float32, device="cpu")
         for k in range(16):
             A[k, 0, :, k] = torch.arange(1, 65).float()
             B[k, 0, k, :] = torch.arange(1, n + 1).float()
-        A, B, seed = A.to(torch.bfloat16), B.to(torch.bfloat16), torch.zeros(16, 64, n)
+        A, B = A.to(torch.bfloat16), B.to(torch.bfloat16)
+        seed = torch.zeros(16, 64, n, dtype=torch.float32, device="cpu")
         want = bits(torch.arange(1, 65).float()[:, None] * torch.arange(1, n + 1).float()[None, :]).expand(16, 64, n)
         got = engine.chain(A, B, seed)
         f.check("layout.rows_cols", engine.name, got, want.contiguous(), A, B, seed, tally)
@@ -344,12 +345,14 @@ def fact_zero_step(f, engine, cases):
 
 def _zero_products(pattern: str, cases, steps, n, seed):
     if pattern == "all -0":      # (-1) * (+0)
-        A, B = -torch.ones(cases, steps, 64, 16), torch.zeros(cases, steps, 16, n)
+        A = -torch.ones(cases, steps, 64, 16, dtype=torch.float32, device="cpu")
+        B = torch.zeros(cases, steps, 16, n, dtype=torch.float32, device="cpu")
     elif pattern == "all +0":
-        A, B = torch.zeros(cases, steps, 64, 16), torch.zeros(cases, steps, 16, n)
+        A = torch.zeros(cases, steps, 64, 16, dtype=torch.float32, device="cpu")
+        B = torch.zeros(cases, steps, 16, n, dtype=torch.float32, device="cpu")
     elif pattern == "+0 coefficients":   # the decode step past the row: +0 coefficients, finite values of either sign
         _, B = operands("normal", cases, steps, n, seed)
-        return torch.zeros(cases, steps, 64, 16, dtype=torch.bfloat16), B
+        return torch.zeros(cases, steps, 64, 16, dtype=torch.bfloat16, device="cpu"), B
     else:
         return operands(pattern, cases, steps, n, seed)
     return A.to(torch.bfloat16), B.to(torch.bfloat16)
@@ -387,8 +390,8 @@ def fact_placement(f, engine, cases):
 def report_underflow(f, engine, cases):
     """Measured, not relied on: does a step whose products are all negative and underflow fp32 return -0?"""
     for n in (16, 128):
-        A = torch.full((cases, 1, 64, 16), -(2.0 ** -80)).to(torch.bfloat16)
-        B = torch.full((cases, 1, 16, n), 2.0 ** -80).to(torch.bfloat16)
+        A = torch.full((cases, 1, 64, 16), -(2.0 ** -80), dtype=torch.float32, device="cpu").to(torch.bfloat16)
+        B = torch.full((cases, 1, 16, n), 2.0 ** -80, dtype=torch.float32, device="cpu").to(torch.bfloat16)
         for sk in ("+0", "-0"):
             got = engine.chain(A, B, seeds(sk, cases, n, 0))
             values = sorted({v & 0xFFFFFFFF for v in got.unique().tolist()})

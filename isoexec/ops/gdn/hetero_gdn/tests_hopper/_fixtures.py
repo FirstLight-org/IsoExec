@@ -28,7 +28,7 @@ def make(lanes, hk, hv, seed=0, scale=1.0):
     T = sum(lanes)
     r = lambda *s: (torch.randn(*s, device=DEV, generator=g) * scale).to(BF)
     d = dict(q=r(T, hk, 128), k=r(T, hk, 128), v=r(T, hv, 128), a=r(T, hv), b=r(T, hv),
-             A_log=torch.log(torch.empty(hv, device=DEV).uniform_(1, 16, generator=g)),
+             A_log=torch.log(torch.empty(hv, dtype=torch.float32, device=DEV).uniform_(1, 16, generator=g)),
              dt_bias=torch.randn(hv, device=DEV, generator=g) * 0.5)
     cu = [0]
     for L in lanes:

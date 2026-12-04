@@ -121,9 +121,9 @@ def requests(tag: str, rows: int, *, greedy: str = "alternate", pad_every: int =
     if greedy == "alternate":
         rtemp = (torch.arange(nreq) % 2).to(torch.float32)
     elif greedy == "all":
-        rtemp = torch.zeros(nreq, dtype=torch.float32)
+        rtemp = torch.zeros(nreq, dtype=torch.float32, device="cpu")
     else:
-        rtemp = torch.ones(nreq, dtype=torch.float32)
+        rtemp = torch.ones(nreq, dtype=torch.float32, device="cpu")
     seed = C.ints(f"draw|seed|{tag}|{rows}", (nreq,), -(2 ** 63), 2 ** 63 - 1)
     pos = C.ints(f"draw|pos|{tag}|{rows}", (rows,), 0, 1 << 20)
     return perm, rtemp, seed, pos
@@ -260,7 +260,8 @@ def vs_vllm(side: Side) -> dict:
             t.true(bool((tok == 70000).all()), f"tie across shards at TP{world}: lowest column")
             t.true(bool((head(side, torch.zeros_like(x), world, req, rtemp, seed, pos, nan_col)[0] == 0).all()),
                    f"constant row at TP{world}: column 0")
-        t.eq(gathered(side, x, req, rtemp, seed, pos)[0], torch.full((8,), 70000, device="cuda"), "vLLM: lowest column")
+        lowest = torch.full((8,), 70000, dtype=torch.int64, device="cuda")
+        t.eq(gathered(side, x, req, rtemp, seed, pos)[0], lowest, "vLLM: lowest column")
         # rows NaN in every column, next to ordinary rows
         x = _logits("vs-nan", 8).cuda()
         x[1] = NAN
@@ -273,9 +274,9 @@ def vs_vllm(side: Side) -> dict:
         # the head under CUDA graph capture
         x = _logits("vs-graph", 16).cuda()
         req, rtemp, seed, pos = _cuda(*requests("vs|graph", 16))
-        p = torch.empty(5 * 16 * G, device="cuda")
+        p = torch.empty(5 * 16 * G, dtype=torch.float32, device="cuda")
         s, c = torch.empty(16, device="cuda", dtype=torch.int64), torch.empty(16, device="cuda", dtype=torch.int64)
-        lp = torch.empty(16, device="cuda")
+        lp = torch.empty(16, dtype=torch.float32, device="cuda")
         ext.shard_pass(x, G, 0, req, rtemp, seed, pos, p, None)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
@@ -384,7 +385,8 @@ def neg_noise(side: Side, seed: torch.Tensor, pos: torch.Tensor, req: torch.Tens
     """-G(r) of every (row, column) (the head's Gumbel value at x = 0), fp32 [rows, V] on the CPU; padding rows 0."""
     ext, rows = side.shard_ext(), req.shape[0]
     out = np.zeros((rows, V), dtype=np.float32)
-    zeros, cols = torch.zeros(V, device="cuda"), torch.arange(V, device="cuda")
+    zeros = torch.zeros(V, dtype=torch.float32, device="cuda")
+    cols = torch.arange(V, device="cuda")
     for r in range(rows):
         q = int(req[r])
         if q >= 0:
@@ -492,7 +494,7 @@ def topkp_vs_reference(side: Side) -> dict:
         # ties of the k-th and the P boundary straddling the kernel's slices (16 per row for a small batch, 8 for a
         # large one; groups of 4 tied 1.0s at every sixteenth of the row): lowest columns first, either slicing
         S = 16
-        x = torch.zeros(4, V, dtype=torch.bfloat16)
+        x = torch.zeros(4, V, dtype=torch.bfloat16, device="cpu")
         x[:, 1000:1010] = 2.0
         for g in range(S):
             x[:, g * (V // S) + 5: g * (V // S) + 9] = 1.0

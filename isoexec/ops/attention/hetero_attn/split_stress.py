@@ -68,7 +68,7 @@ def inputs(Hq, Hkv, q_lens, k_lens, gen):
 
 def call(ext, q, k, v, cu, seqk, table, q_lens, k_lens):
     out = torch.full_like(q.view(torch.int16), 0x7FC1).view(torch.bfloat16)
-    lse = torch.full((q.shape[0], q.shape[1]), float("nan"), device=q.device)
+    lse = torch.full((q.shape[0], q.shape[1]), float("nan"), dtype=torch.float32, device=q.device)
     ext.hetero_attn_fwd_varlen(q, k, v, out, lse, cu, seqk, table, True, recipe.scale_log2_bits(D ** -0.5), 0, 0,
                                max(q_lens), 10240)
     torch.cuda.synchronize()

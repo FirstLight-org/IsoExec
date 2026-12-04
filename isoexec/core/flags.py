@@ -1698,6 +1698,16 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "VLLM_USE_V2_MODEL_RUNNER": "engine-only runner selection; the IsoExec engine runs only on Model Runner V2, while trainers use their own execution owner",
+    "VLLM_ALLOW_INSECURE_SERIALIZATION": (
+        "written (=1), not read, by the vLLM end-to-end driver (runtimes/vllm/e2e/run.py) in both arms, so "
+        "collective_rpc may return the workers' records as pickled results; driver-to-worker result transport, "
+        "selects no kernel"
+    ),
+    "VLLM_PLUGINS": (
+        "written (empty), not read, by the vLLM end-to-end driver's native arm only (runtimes/vllm/e2e/run.py): "
+        "stock vLLM then loads no general plugin (IsoExec's, SkyRL's), so that arm is the stock baseline the "
+        "comparison measures and makes no IsoExec claim; an IsoExec process never sets it"
+    ),
     "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR": (
         "an evidence directory: turns on the [ISOEXEC-MOE-EP] routing census printout; selects no kernel"
     ),

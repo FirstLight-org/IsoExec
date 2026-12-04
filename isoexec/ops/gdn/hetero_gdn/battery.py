@@ -768,7 +768,7 @@ def scalar_sweeps(progress=None, selfcheck: bool = True) -> dict:
     recomputes five blocks of every function on the host (zero, a subnormal block, 1.0's block, the last
     finite positives, a NaN block) and raises if the kernel's sums are not those."""
     prims = _extension.reference(_extension.live_arch())
-    like = torch.zeros(1, device="cuda")
+    like = torch.zeros(1, dtype=torch.float32, device="cuda")
     out = {}
     for fn in SWEEPS:
         t0 = time.time()

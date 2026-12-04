@@ -174,15 +174,15 @@ def solve(lit: Lit, L: torch.Tensor) -> torch.Tensor:
     of a block's earlier-block part side by side); every element is still its own chain of single operations.
     """
     hv, dev, nb = L.size(0), L.device, C // BLK
-    f32 = dict(dtype=torch.float32, device=dev)
-    X = torch.zeros(hv, C, C, **f32)
+    f32 = torch.float32
+    X = torch.zeros(hv, C, C, dtype=f32, device=dev)
     # ---- own blocks: row r of every block reads rows < r of its block
     Lb = torch.stack([L[:, BLK * B:BLK * B + BLK, BLK * B:BLK * B + BLK] for B in range(nb)], 1)   # [hv, B, r, e]
-    Xb = torch.zeros(hv, nb, BLK, BLK, **f32)                                                    # [hv, B, r, m]
+    Xb = torch.zeros(hv, nb, BLK, BLK, dtype=f32, device=dev)                                    # [hv, B, r, m]
     m = torch.arange(BLK, device=dev)
     for r in range(BLK):
         l = [Lb[:, :, r, e].unsqueeze(-1) for e in range(BLK)]
-        xb = [(Xb[:, :, e, :] if e < r else torch.zeros(hv, nb, BLK, **f32)) for e in range(BLK)]
+        xb = [(Xb[:, :, e, :] if e < r else torch.zeros(hv, nb, BLK, dtype=f32, device=dev)) for e in range(BLK)]
         x = _x_block(lit, l, xb)
         Xb[:, :, r, :] = torch.where(m < r, x, (m == r).float().expand(hv, nb, BLK))
     for B in range(nb):
@@ -193,7 +193,7 @@ def solve(lit: Lit, L: torch.Tensor) -> torch.Tensor:
         lo = BLK * B
         leaves = []
         for c in range(BLK):
-            acc = torch.zeros(hv, BLK, lo, **f32)
+            acc = torch.zeros(hv, BLK, lo, dtype=f32, device=dev)
             if c < 4 * B:
                 for e in range(XLEAF):
                     i = XLEAF * c + e
@@ -201,7 +201,7 @@ def solve(lit: Lit, L: torch.Tensor) -> torch.Tensor:
             leaves.append(acc)
         P = _tree(lit, leaves)                                                       # [hv, r, m < lo]
         y = [X[:, lo:lo + BLK, lo + e].unsqueeze(-1) for e in range(BLK)]            # [hv, r, 1]
-        pc = [torch.where(e <= rr, P[:, e, :].unsqueeze(1), torch.zeros((), **f32)) for e in range(BLK)]
+        pc = [torch.where(e <= rr, P[:, e, :].unsqueeze(1), torch.zeros((), dtype=f32, device=dev)) for e in range(BLK)]
         X[:, lo:lo + BLK, :lo] = _x_block(lit, y, pc)
     return X
 
@@ -238,8 +238,9 @@ def chunk(lit: Lit, q, k, v, a, b, A_log, dt_bias, S, n: int, *, scale: float = 
     KK = KK.repeat_interleave(rep, 0)                                # value head h reads key head h // rep
     KQ = KQ.repeat_interleave(rep, 0)
     jj, ii = torch.meshgrid(ar(C), ar(C), indexing="ij")
-    L = torch.where(ii < jj, lit.mul(lit.mul(KK, beta.unsqueeze(2)), dec), torch.zeros((), device=dev))
-    M = lit.rn(torch.where(ii <= jj, lit.mul(KQ, dec), torch.zeros((), device=dev)))     # bf16 [hv, j, i]
+    zero = torch.zeros((), dtype=torch.float32, device=dev)
+    L = torch.where(ii < jj, lit.mul(lit.mul(KK, beta.unsqueeze(2)), dec), zero)
+    M = lit.rn(torch.where(ii <= jj, lit.mul(KQ, dec), zero))                          # bf16 [hv, j, i]
 
     # ---- 3. X = (I + L)^-1; xu, xw
     X = solve(lit, L)
