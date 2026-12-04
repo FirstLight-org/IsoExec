@@ -478,8 +478,8 @@ def lowbit_fixed_order(block):
     shared by every row)."""
     from isoexec.ops.moe.deepseek_v41_sm100.ep_lowbit import FixedOrder
     cfg, ep = block.cfg, block.ep
-    return FixedOrder.prepare(ep.comm(), ep.expert_map, cfg.num_experts_per_tok, block.lowbit_experts().l1[0].device,
-                              cfg.hidden_size, cfg.moe_intermediate_size)
+    return FixedOrder.prepare(ep.comm(), ep.expert_map, cfg.num_experts_per_tok,
+                              block.ffn.shared_experts.w1.weight.device, cfg.hidden_size, cfg.moe_intermediate_size)
 
 
 def prepare_lowbit_fixed_order(block):

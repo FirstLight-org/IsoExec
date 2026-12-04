@@ -579,10 +579,14 @@ class V41Layer(_StageMember, Component):
         1 x 32 UE8M0 scales) and FP8 shared expert (codes and 32 x 32 scales) of the held experts, re-laid for the
         kernel (``mega_lowbit.pack``: gate / up interleave, scale words; the same bytes). Engine rows pack once in
         ``prepare_engine_execution`` and then release the routed holders' codes (the operands are their only copy on
-        the device; weight updates write into them, ``_release_routed_codes``); every other caller packs once per
+        the device; weight updates write into them, ``_release_routed_codes``). A trainer row packs on every call and
+        keeps nothing: the operands are a second layout of the codes it holds, so each MoE call holds its layer's pack
+        for that call only, and none stays across layers, recomputes or steps. Every other caller packs once per
         version of the holders' tensors."""
         if not self.lowbit:
             raise RuntimeError(f"layer {self.index}: low-bit operands of a {self.recipe} row")
+        if self.placement is not None and self.placement.side == "trainer":
+            return self._pack_lowbit_experts()
         cached = self._lowbit_packed
         if cached is not None:
             p, versions = cached
@@ -609,17 +613,15 @@ class V41Layer(_StageMember, Component):
                                "engine row's packed operands hold them; updates write there)")
         n, I, H = len(experts), self.cfg.moe_intermediate_size, self.cfg.hidden_size
         dev = sh.w1.weight.device
-        w13 = torch.empty((n, 2 * I, H // 2), dtype=torch.int8, device=dev)
-        s13 = torch.empty((n, 2 * I, H // 32), dtype=torch.uint8, device=dev)
-        w2 = torch.empty((n, H, I // 2), dtype=torch.int8, device=dev)
-        s2 = torch.empty((n, H, I // 32), dtype=torch.uint8, device=dev)
-        for i, e in enumerate(experts):
-            w13[i, :I].copy_(e.w1.weight)
-            w13[i, I:].copy_(e.w3.weight)
-            s13[i, :I].copy_(e.w1.scale.view(torch.uint8))
-            s13[i, I:].copy_(e.w3.scale.view(torch.uint8))
-            w2[i].copy_(e.w2.weight)
-            s2[i].copy_(e.w2.scale.view(torch.uint8))
+
+        def stacked(tensors, shape):        # the holders' bytes, expert-major, in one batched copy
+            if not tensors:
+                return torch.empty(shape, dtype=torch.uint8, device=dev)
+            return torch.cat([t.view(torch.uint8).reshape(-1) for t in tensors]).view(shape)
+        w13 = stacked([m.weight for e in experts for m in (e.w1, e.w3)], (n, 2 * I, H // 2)).view(torch.int8)
+        s13 = stacked([m.scale for e in experts for m in (e.w1, e.w3)], (n, 2 * I, H // 32))
+        w2 = stacked([e.w2.weight for e in experts], (n, H, I // 2)).view(torch.int8)
+        s2 = stacked([e.w2.scale for e in experts], (n, H, I // 32))
         sw13 = torch.cat((sh.w1.weight, sh.w3.weight), 0)
         ss13 = torch.cat((sh.w1.scale.view(torch.uint8), sh.w3.scale.view(torch.uint8)), 0)
         return mega_lowbit.pack(w13, s13, w2, s2, sw13, ss13, sh.w2.weight, sh.w2.scale)

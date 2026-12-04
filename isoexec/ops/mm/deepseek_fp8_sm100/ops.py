@@ -38,6 +38,17 @@ def _device(*ts):
             raise RuntimeError("deepseek_fp8_sm100 requires SM100 (B200)")
 
 
+def decode_release(codes: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """E4M3 ``codes [N, K]`` times their UE8M0 32 x 32 block ``scale [ceil(N / 32), K / 32]`` as BF16 ``[N, K]``:
+    ``torch.ldexp(codes.float(), e).bfloat16()`` bit for bit. Every E4M3 value and every ``2^e`` of a UE8M0 byte is a
+    BF16 value, so the BF16 product (FP32 opmath, one rounding) is that FP32 product rounded once, at a fifth of its
+    memory traffic (no FP32 [N, K] operands)."""
+    n, k = codes.shape
+    s = torch.pow(2.0, (scale.view(torch.uint8).int() - 127).float()).to(torch.bfloat16)   # [ceil(N / 32), K / 32]
+    s = s.repeat_interleave(32, 0)[:n].unsqueeze(-1)                                         # [N, K / 32, 1]
+    return (codes.to(torch.bfloat16).reshape(n, k // 32, 32) * s).view(n, k)
+
+
 # --------------------------------------------------------------------------------------------- scale layouts
 def packed_scales(rows: int, k: int, device) -> torch.Tensor:
     """Zeroed int32 ``[rows, ceil(K / 128)]`` in the kernel's layout: four UE8M0 bytes of ascending 32-channel groups
@@ -162,8 +173,7 @@ class Fp8Weight:
 
     def dequantized(self) -> torch.Tensor:
         """``code * 2^e`` as BF16 ``[N, K]`` (exact): the weight a straight-through backward differentiates."""
-        e = (self.block_scale.int() - 127).repeat_interleave(32, 0)[:self.n].repeat_interleave(32, 1)
-        return torch.ldexp(self.codes.float(), e.float()).bfloat16()
+        return decode_release(self.codes, self.block_scale)
 
 
 # --------------------------------------------------------------------------------------------- projections

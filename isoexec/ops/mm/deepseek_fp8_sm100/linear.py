@@ -151,11 +151,12 @@ class Fp8Linear:
 
     @staticmethod
     def _values(holder):
+        """The holder's BF16 values, decoded on each call and never kept: a call under autograd holds its copy until its
+        layer's backward (one layer's at a time under the trainer's layer recompute), and none outlives a step."""
         if not holds_release(holder):
             return holder.weight
-        from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import _cache
-        return _cache(holder).get("bf16", (holder.weight, holder.scale),
-                                  lambda: ops.Fp8Weight.from_release(holder.weight, holder.scale).dequantized())
+        with torch.no_grad():
+            return ops.decode_release(holder.weight, holder.scale)
 
     def packs(self, holders) -> bool:
         """The members run as ONE projection: release projections (modules; a derived BF16 operand such as the indexer's

@@ -130,3 +130,44 @@ def test_trainer_moe_seam_and_gradient_sink():
     sink.backward(grad)
     for i, p_ in enumerate(params):
         assert torch.equal(p_.grad, grad.reshape(4, 3, 4)[i])
+
+
+def _old_pack_inputs(block):
+    """The expert-major operands as the pack built them before (one copy per expert projection), for comparison."""
+    experts = [block.ffn.experts[str(e)] for e in block.ep.local]
+    sh, n = block.ffn.shared_experts, len(experts)
+    I, H = block.cfg.moe_intermediate_size, block.cfg.hidden_size
+    w13, w2 = torch.empty((n, 2 * I, H // 2), dtype=torch.int8), torch.empty((n, H, I // 2), dtype=torch.int8)
+    s13, s2 = torch.empty((n, 2 * I, H // 32), dtype=torch.uint8), torch.empty((n, H, I // 32), dtype=torch.uint8)
+    for i, e in enumerate(experts):
+        w13[i, :I].copy_(e.w1.weight)
+        w13[i, I:].copy_(e.w3.weight)
+        s13[i, :I].copy_(e.w1.scale.view(torch.uint8))
+        s13[i, I:].copy_(e.w3.scale.view(torch.uint8))
+        w2[i].copy_(e.w2.weight)
+        s2[i].copy_(e.w2.scale.view(torch.uint8))
+    return (w13, s13, w2, s2, torch.cat((sh.w1.weight, sh.w3.weight), 0),
+            torch.cat((sh.w1.scale.view(torch.uint8), sh.w3.scale.view(torch.uint8)), 0), sh.w2.weight, sh.w2.scale)
+
+
+@pytest.mark.parametrize("side", ["trainer", "engine"])
+def test_trainer_row_packs_its_expert_operands_per_call_and_keeps_none(monkeypatch, side):
+    """A trainer row's MegaMoE operands are packed on every call and never kept (the codes are their only resident
+    form); an engine row packs once per version. The pack's input is the holders' bytes, expert-major, as before."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+    monkeypatch.setattr(mega_lowbit, "pack", lambda *operands: operands)
+    block = next(iter(_trainer(1, 0, 32, 3, side=side).layers()))
+    g = torch.Generator().manual_seed(7)
+    for e in [block.ffn.experts[str(x)] for x in block.ep.local] + [block.ffn.shared_experts]:
+        for m in (e.w1, e.w3, e.w2):
+            for leaf in ("weight", "scale"):
+                t = m._parameters[leaf]
+                m._parameters[leaf] = torch.nn.Parameter(
+                    torch.randint(0, 256, t.shape, dtype=torch.uint8, generator=g).view(t.dtype), requires_grad=False)
+    first, second = block.lowbit_experts(), block.lowbit_experts()
+    if side == "trainer":
+        assert first is not second and block._lowbit_packed is None
+    else:
+        assert first is second and block._lowbit_packed is not None
+    for got, want in zip(first, _old_pack_inputs(block), strict=True):
+        assert got.shape == want.shape and torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
