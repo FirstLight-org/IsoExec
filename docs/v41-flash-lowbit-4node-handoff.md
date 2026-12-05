@@ -7,12 +7,12 @@ This is the entry point for the agent that runs the DeepSeek-V4.1-Flash comparis
 | Repository | Branch | Commit | Contains |
 | --- | --- | --- | --- |
 | FirstLight-org/IsoExec | `v41-multinode-recipe` | the branch head (on `111b46fb17158e2e91ee59751dcf6bc534f314df`) | the recipe, launcher, report, this page; `v4.1_lowbit_e2e` up to `111b46fb` |
-| Future-Outlier/SkyRL | `v41-lowbit-e2e-skyrl` | `5b52cc0518cc2a4bfa4f991f547049fd79d20061` | the native engines' three level-2 sleep fixes (`b2e5cf2d`, `5b52cc05`) and the V4.1 SkyRL integration |
+| zanderjiang/SkyRL | `v41-lowbit-e2e-skyrl` | `5b52cc0518cc2a4bfa4f991f547049fd79d20061` | the native engines' three level-2 sleep fixes (`b2e5cf2d`, `5b52cc05`) and the V4.1 SkyRL integration |
 
 ```bash
 git clone https://github.com/FirstLight-org/IsoExec.git "$CODE/IsoExec"
 git -C "$CODE/IsoExec" checkout v41-multinode-recipe
-git clone https://github.com/Future-Outlier/SkyRL.git "$CODE/SkyRL"
+git clone https://github.com/zanderjiang/SkyRL.git "$CODE/SkyRL"
 git -C "$CODE/SkyRL" checkout v41-lowbit-e2e-skyrl
 export PINNED_ISOEXEC_COMMIT=$(git -C "$CODE/IsoExec" rev-parse HEAD)
 export PINNED_SKYRL_COMMIT=$(git -C "$CODE/SkyRL" rev-parse HEAD)   # 5b52cc05… or a later head of the branch

@@ -62,7 +62,7 @@ IsoExec comes from FirstLight-org/IsoExec, at the commit that carries this recip
 - `cb77edcf`, `f54dc3b6` and `1499f2c9`, the trainer that keeps no derived copy of its codes on the device. Without them the IsoExec trainer has 3.4 GiB left at 4×8 ([capacity](v41-flash-lowbit-training-capacity.md)).
 - The bit-neutral trainer speedups `41396452` and `4720d839`.
 
-SkyRL comes from the V4.1 low-bit e2e lane: Future-Outlier/SkyRL, branch `v41-lowbit-e2e-skyrl`, at or after `5b52cc05` (`5b52cc0518cc2a4bfa4f991f547049fd79d20061`). Its `uv.lock` matches `environments/default.toml` (`lock_sha256 27f07903…`). Both arms run SkyRL's default level-2 sleep for a full-weight sync, as GLM does, and the recipe does not change it. The native engines need three level-2 sleep fixes from this branch. A level-2 sleep discards the weights pool, and these fixes keep the load-time device state that vLLM's V4.1 reload reads valid across that discard:
+SkyRL comes from the V4.1 low-bit e2e lane: zanderjiang/SkyRL, branch `v41-lowbit-e2e-skyrl`, at or after `5b52cc05` (`5b52cc0518cc2a4bfa4f991f547049fd79d20061`). Its `uv.lock` matches `environments/default.toml` (`lock_sha256 27f07903…`). Both arms run SkyRL's default level-2 sleep for a full-weight sync, as GLM does, and the recipe does not change it. The native engines need three level-2 sleep fixes from this branch. A level-2 sleep discards the weights pool, and these fixes keep the load-time device state that vLLM's V4.1 reload reads valid across that discard:
 
 - `b2e5cf2d`: the MegaAttn `wq_b` / `wo_a` loaders close over a host copy of their permutation.
 - `b2e5cf2d`: each receiving engine empties the MXFP4 TRT-LLM cache of device permute indices (`_cache_permute_indices`) before every full update.
