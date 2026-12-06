@@ -13,8 +13,9 @@ execution. It eliminates training-inference mismatch by introducing:
   logprobs and ensure zero mismatch.
 
 DeepSeek-V4.1-Flash text training and inference on B200 are available in the
-[V4.1 model package](isoexec/models/deepseek_v4_1_flash/README.md). The
-[four-B200 SkyRL guide](docs/v41-six-layer-skyrl.md) reproduces the six-layer GRPO experiment.
+[V4.1 model package](isoexec/models/deepseek_v4_1_flash/README.md). GLM-5.3-Flash is available in the
+[GLM-5.3-Flash model package](isoexec/models/glm5_3_flash/README.md), and the
+[four-node B200 runbook](docs/glm53-flash-bf16-four-node.md) runs its BF16 GSM8K GRPO comparison with native SkyRL.
 
 ## Quickstart
 
