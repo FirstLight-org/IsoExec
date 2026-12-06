@@ -3,13 +3,12 @@ starting from the first term taken as is (the native combine kernel; ``_program.
 declared program). That is moe_sm90's fold too (``fused_combine``, the owner exchange's ``_unified_owner_core``),
 so a channel whose terms are all -0 sums to -0 on every path, and the SM100 engine binds the owner exchange: with
 deferred fc2 trees (EP = 1, ETP > 1) ``ISOEXEC_MOE_AFTER_FC2_OWNER=1`` serves the same bits as the reference
-composition. No CUDA: the owner kernel is its generated source, interpreted
+composition (the binding through nn's owner seam: ``nn/tests/test_sm100_combine_owner_seam_cpu.py``). No CUDA: the
+owner kernel is its generated source, interpreted
 (``moe_sm90/tests/test_after_fc2_owner_cpu.run_emitted``); the native kernel's source is pinned by
 ``test_contract_cpu.py`` and its bits by the GPU batteries."""
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -87,44 +86,3 @@ def test_every_fold_is_the_first_term_chain_also_on_an_all_negative_zero_channel
     assert torch.equal(_bits(owner), _bits(combine_reference(terms_owner, rows, torch.bfloat16)))
     assert (_bits(owner)[:, 0] == -0x8000).all() and (_bits(owner)[:, 1] == 0).all()
 
-
-def _deferred():
-    return ExpertOutputs(torch.ones(2, 8), "permuted_partial",
-                         RoutingResult(torch.tensor([[2, 1]]), torch.ones(1, 2), None),
-                         reduce=lambda rows: rows, weight_after_fc2=True)
-
-
-@pytest.mark.parametrize("flag", [None, "0", "1"])
-def test_the_sm100_engine_combine_binds_the_owner_exchange(monkeypatch, flag):
-    from isoexec.nn import _seams
-    from isoexec.nn.moe import SEAM_OWNER_GROUP
-    from isoexec.ops.moe import sm100
-
-    modes = []
-    monkeypatch.setattr(OC, "_engine_reference", lambda routed, shared, eager_fn: ("reference", eager_fn))
-    monkeypatch.setattr(OC, "_engine_owner_dispatch",
-                        lambda routed, shared, group, eager_fn: ("exchange", eager_fn))
-    monkeypatch.setattr(OC, "_negotiate_owner_mode", lambda mode, group, device: modes.append(mode))
-    if flag is None:
-        monkeypatch.delenv("ISOEXEC_MOE_AFTER_FC2_OWNER", raising=False)
-    else:
-        monkeypatch.setenv("ISOEXEC_MOE_AFTER_FC2_OWNER", flag)
-    # the binder's choice only: the registry of a CPU process holds the sm90 records, not this arch's
-    monkeypatch.setattr(sm100, "resolution", lambda op, impl, fn, **kw: SimpleNamespace(impl=impl, fn=fn))
-    engine = sm100.resolve_sm100("moe.combine", site="test.moe", routing="softmax_renorm", side="engine",
-                                 weight_after_fc2=True)
-    trainer = sm100.resolve_sm100("moe.combine", site="test.moe", routing="softmax_renorm", side="trainer",
-                                  weight_after_fc2=True)
-    assert engine.impl == trainer.impl == "sm100_after_fc2_combine_v1"
-    assert trainer.fn is sm100.combine_trainable
-    # production engine ETP needs the seam (nn.MoE._combine_owns_reductions)
-    assert _seams.accepts_kw(engine.fn, SEAM_OWNER_GROUP)
-    # deferred pieces: the owner exchange when opted in, else the reference composition; either way the eager
-    # fold handed down is the trainer's own callable, the native kernel
-    group = object()
-    path = "exchange" if flag == "1" else "reference"
-    assert engine.fn(_deferred(), None, owner_group=group) == (path, sm100.combine_trainable)
-    assert engine.fn(_deferred(), None, owner_group=group) == (path, sm100.combine_trainable)
-    assert modes == [(flag == "1", True)]          # negotiated once per group: (opted in, weights after fc2)
-    with pytest.raises(RuntimeError, match="half a seam"):
-        engine.fn(_deferred(), None)
