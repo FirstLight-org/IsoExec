@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 import torch
 
@@ -515,16 +516,33 @@ _MAMBA_GROUP: list[int] = []  # resolved lazily from kv_cache_config; [-1] = no 
 _ALIGN_BS: list[int] = []  # mamba block size under align mode; [0] = fixed column 0
 
 
+def _layer_index(name: str) -> int:
+    match = re.search(r"\.layers\.(\d+)\.", name)
+    return int(match.group(1)) if match else 1 << 30
+
+
 def _mamba_group_index(runner) -> int:
+    """The MambaSpec KV-cache group ``_slot_ids`` reads block ids from: the group holding the canonical
+    GDN layer (the first GDN layer this process fetches metadata for, i.e. its lowest-numbered one).
+
+    vLLM interleaves a hybrid model's mamba layers over several groups, so on a later pipeline stage the
+    first MambaSpec group need not hold the stage's first GDN layer (Qwen3.5-35B-A3B at PP4: stage 1's
+    layer 10 is outside group 1). Selecting by the canonical layer keeps the metadata alias and the slot
+    ids on one block table on every stage; ``resolve_gdn_groups`` still verifies it.
+    """
     if not _MAMBA_GROUP:
         gi = -1
         try:
             from vllm.v1.kv_cache_interface import MambaSpec
 
-            for j, grp in enumerate(runner.kv_cache_config.kv_cache_groups):
-                if isinstance(grp.kv_cache_spec, MambaSpec):
-                    gi = j
-                    break
+            mamba = [(j, list(grp.layer_names)) for j, grp in enumerate(runner.kv_cache_config.kv_cache_groups)
+                     if isinstance(grp.kv_cache_spec, MambaSpec)]
+            if mamba:
+                if _GDN_CANON_PREFIX:
+                    owners = [j for j, names in mamba if _GDN_CANON_PREFIX[0] in names]
+                    gi = owners[0] if owners else -1
+                else:
+                    gi = min(mamba, key=lambda item: min(map(_layer_index, item[1]), default=1 << 30))[0]
         except Exception:  # pragma: no cover - config shape drift fails loud below
             pass
         _MAMBA_GROUP.append(gi)
