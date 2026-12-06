@@ -13,6 +13,7 @@ and batch composition.
 
 from __future__ import annotations
 
+import functools
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,7 +54,13 @@ class ModelWeights:
 # ------------------------------------------------------------------------------------------------ trainer layout
 class Packed:
     """The valid tokens of a padded ``[B, T]`` batch in row-major order (each sequence's tokens contiguous, from its
-    first valid column = its position 0). ``mask`` rows are contiguous spans."""
+    first valid column = its position 0). ``mask`` rows are contiguous spans.
+
+    ``gather`` and ``scatter`` move rows with ``index_select`` (a row gather, no sort) by two index vectors: the padded
+    row of each packed row, and the packed row of each padded position (its running count of valid positions). They
+    give the bits of ``padded[rows, cols]`` and of ``index_put`` into zeros, forward and backward, without the sorted
+    ``index_put`` deterministic mode runs (a NaN keeps its payload, where that path's FP32 round trip wrote the device's
+    canonical NaN)."""
 
     def __init__(self, mask):
         self.mask = mask
@@ -64,12 +71,59 @@ class Packed:
         self.cu = torch.zeros(self.seqs.numel() + 1, dtype=torch.int32, device=mask.device)
         self.cu[1:] = counts[self.seqs].cumsum(0).to(torch.int32)
 
+    @functools.cached_property
+    def _rows(self):
+        """(padded row of each packed row [N], packed row of each padded position [B * T] (padding: any valid row),
+        padding [B * T] bool)."""
+        valid = self.mask.reshape(-1)
+        return self.rows * self.t + self.cols, (valid.cumsum(0) - 1).clamp_(min=0), ~valid
+
+    def _pad(self, packed):
+        """[N, ...] -> [B * T, ...], zeros at padding."""
+        _, src, pad = self._rows
+        out = packed.index_select(0, src)
+        return out.masked_fill_(pad.view(-1, *(1,) * (packed.ndim - 1)), 0)
+
     def gather(self, padded):
-        return padded[self.rows, self.cols]
+        if torch.is_grad_enabled() and padded.requires_grad:
+            return _FromPadded.apply(padded, self)
+        return padded.reshape(self.b * self.t, *padded.shape[2:]).index_select(0, self._rows[0])
 
     def scatter(self, packed):
-        out = packed.new_zeros((self.b, self.t, *packed.shape[1:]))
-        return out.index_put((self.rows, self.cols), packed)
+        if not packed.shape[0]:
+            return packed.new_zeros((self.b, self.t, *packed.shape[1:]))
+        if torch.is_grad_enabled() and packed.requires_grad:
+            return _ToPadded.apply(packed, self)
+        return self._pad(packed).view(self.b, self.t, *packed.shape[1:])
+
+
+class _FromPadded(torch.autograd.Function):
+    """``Packed.gather``. Backward: the gradient rows at their padded rows, zeros at padding, plus 0 (the bits of
+    ``padded[rows, cols]``'s backward, an accumulating ``index_put`` into zeros: a -0.0 becomes +0.0)."""
+
+    @staticmethod
+    def forward(ctx, padded, seq):
+        ctx.seq = seq
+        return padded.reshape(seq.b * seq.t, *padded.shape[2:]).index_select(0, seq._rows[0])
+
+    @staticmethod
+    def backward(ctx, grad):
+        seq = ctx.seq
+        return seq._pad(grad).add_(0).view(seq.b, seq.t, *grad.shape[1:]), None
+
+
+class _ToPadded(torch.autograd.Function):
+    """``Packed.scatter``. Backward: the gradient's rows at the packed rows (``index_put``'s)."""
+
+    @staticmethod
+    def forward(ctx, packed, seq):
+        ctx.seq = seq
+        return seq._pad(packed).view(seq.b, seq.t, *packed.shape[1:])
+
+    @staticmethod
+    def backward(ctx, grad):
+        seq = ctx.seq
+        return grad.reshape(seq.b * seq.t, *grad.shape[2:]).index_select(0, seq._rows[0]), None
 
 
 @dataclass
