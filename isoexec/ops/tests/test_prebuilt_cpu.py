@@ -166,6 +166,30 @@ def test_activate_places_the_jit_caches_under_the_root(tmp_path, monkeypatch):
     assert os.access(os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"], os.X_OK)
 
 
+def test_a_seal_gate_inherited_from_another_host_is_rewritten_here(tmp_path, monkeypatch):
+    """A worker on another node inherits the driver's ISOEXEC_DG_JIT_NVCC_COMPILER, a gate in the driver host's
+    TMPDIR that does not exist here: activate writes this host's own gate in front of the real nvcc."""
+    fake = tmp_path / "cuda" / "bin" / "nvcc"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("#!/bin/sh\necho 'Cuda compilation tools, release 13.0, V13.0.88'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path / "cuda"))
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ.get('PATH', '')}")
+    monkeypatch.delenv(prebuilt.ENV_DIR, raising=False)
+    monkeypatch.delenv(prebuilt.ENV_ONLY, raising=False)
+    monkeypatch.delenv("TRITON_CACHE_MANAGER", raising=False)
+    monkeypatch.setenv("ISOEXEC_DG_JIT_SEAL", "serve,train")
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "here"))
+    monkeypatch.setenv("ISOEXEC_DG_JIT_NVCC_COMPILER", str(tmp_path / "elsewhere" / "nvcc-seal-0123456789ab"))
+    prebuilt.activate()
+    gate = os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"]
+    assert gate.startswith(str(tmp_path / "here")) and "nvcc-seal-" in gate and os.access(gate, os.X_OK)
+    out = subprocess.run([gate, "--version"], capture_output=True, text=True)
+    assert out.returncode == 0 and "release 13.0" in out.stdout
+    prebuilt.activate()                                 # an existing local gate is kept
+    assert os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"] == gate
+
+
 def test_triton_manager_refuses_a_missing_kernel(tmp_path, monkeypatch):
     pytest.importorskip("triton")
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))

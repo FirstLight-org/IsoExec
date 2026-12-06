@@ -134,8 +134,12 @@ def activate() -> None:
     if any(p not in SEAL_POINTS for p in points):
         raise ValueError(f"{ENV_SEAL}={os.environ.get(ENV_SEAL)!r}: a comma list of {SEAL_POINTS} (or unset)")
     compiler = os.environ.get("ISOEXEC_DG_JIT_NVCC_COMPILER", "")
-    if points and not prebuilt_only() and "nvcc-seal-" not in compiler:    # prebuilt-only already refuses all
-        os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"] = _nvcc_gate(compiler or _real_nvcc() or "nvcc")
+    # A gate path inherited from another host (the driver's environment forwarded to a worker on another node) names
+    # a file in that host's TMPDIR: write this host's own gate in front of the real nvcc (the same text and path when
+    # the toolkit path is the same, as the cluster check requires).
+    inherited = "nvcc-seal-" in compiler and not os.access(compiler, os.X_OK)
+    if points and not prebuilt_only() and ("nvcc-seal-" not in compiler or inherited):   # prebuilt-only refuses all
+        os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"] = _nvcc_gate(("" if inherited else compiler) or _real_nvcc() or "nvcc")
     if points and not prebuilt_only() and not os.environ.get("TRITON_CACHE_MANAGER"):
         os.environ["TRITON_CACHE_MANAGER"] = "isoexec.ops.prebuilt:TritonSealed"
 
