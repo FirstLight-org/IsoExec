@@ -121,6 +121,50 @@ BATTERIES: tuple[Battery, ...] = (
         "to batch, ownership point and graph replay; the backward equals its reference op for op.",
         timeout_s=1800,
     ),
+    Battery(
+        "isoexec/models/glm5_3_flash/tests/bf16_post_down_mega_gpu.py",
+        "post-down BF16 MegaMoE on one SM100 (mega.experts, no EP) equals an independently evaluated oracle "
+        "(per-expert BF16 MLP roots, FP32 slot fold weighted after the down projection, shared expert last, one BF16 "
+        "rounding) bit for bit at 1/8/32/128 rows, eager and in CUDA-graph replays with changed rows and routes.",
+        timeout_s=1800,
+    ),
+    Battery(
+        "isoexec/models/glm5_3_flash/tests/bf16_direct_slots_gpu.py",
+        "the direct BF16 slot projections (moe_sm100.sparse_slots.SlotProjections) equal the dense expert oracle bit "
+        "for bit at 1-15 tokens under declarations 37 and 211, eager and in CUDA-graph replays that change rows, "
+        "routes, scores and weight rows in place (one SM100).",
+        timeout_s=1800,
+    ),
+    Battery(
+        "isoexec/models/glm5_3_flash/tests/bf16_direct_slot_fold_stress_gpu.py",
+        "the ordered local completion fold of the direct slot projections stays bit-exact against the oracle over "
+        "64 rounds of two CUDA graphs (1 and 7 rows) replayed on independent streams with changing inputs and expert "
+        "ids (one SM100).",
+        timeout_s=1800,
+    ),
+    Battery(
+        "isoexec/models/glm5_3_flash/tests/bf16_direct_slot_refresh_gpu.py",
+        "a persistent BF16 expert binding (Bf16CheckpointProjections.prepare_engine_experts) captured before its "
+        "first eager call replays the ungrouped reference's bits, keeps its buffer addresses when the router, bias "
+        "and named expert weights are replaced and re-prepared, and then replays the new weights' bits; pooled eager "
+        "calls match too (declarations 37 and 211, one SM100).",
+        timeout_s=1800,
+    ),
+    Battery(
+        "isoexec/models/glm5_3_flash/tests/bf16_mega_serving_gpu.py",
+        "engine preparation through the BF16 provider at one rank (64 experts): MoE outputs at 1/7/128 rows equal the "
+        "ungrouped oracle bit for bit, and graphs captured before an in-place and a fresh-storage weight update "
+        "(persistent.refresh) replay the updated weights' bits without moving the persistent buffers (one SM100).",
+        timeout_s=1800,
+    ),
+    Battery(
+        "isoexec/models/glm5_3_flash/tests/prefix_cache_engine_gpu.py",
+        "the GLM prefix-cache page move (prefix.move over bind_pages) copies a KDA record and convolution window to "
+        "the next page and zeroes a fresh sequence's first page, is a no-op off a page boundary, and does the same "
+        "from a CUDA-graph replay with changed positions. The micro mode only: the four-layer APC run needs the "
+        "slice named by ISOEXEC_GLM53_SLICE and is not driven from here.",
+        argv=("micro",),
+    ),
 )
 
 NOT_RUN_HERE: dict[str, str] = {
@@ -184,6 +228,60 @@ NOT_RUN_HERE: dict[str, str] = {
     ),
     "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py": (
         "needs a built vLLM engine and its cumem allocator; belongs to the engine gate"
+    ),
+    "isoexec/models/deepseek_v4_1_flash/tests/prefix_cache_engine_gpu.py": (
+        "builds vLLM engines (nine starts, each in a child process) from a DeepSeek V4.1 checkpoint named by "
+        "ISOEXEC_TEST_V41_MODEL_PATH, which no CPU-lane run provides; without it its pytest cases skip and exit 0, "
+        "which would witness nothing"
+    ),
+    "isoexec/models/glm5_3_flash/tests/engine_check_gpu.py": (
+        "builds an in-process vLLM engine of the GLM-5.3-Flash slice named by ISOEXEC_GLM53_SLICE (read at import), "
+        "which no CPU-lane run provides; belongs to the engine gate"
+    ),
+    "isoexec/models/glm5_3_flash/tests/sync_check_gpu.py": (
+        "builds an in-process vLLM engine and a Megatron trainer of the slice named by ISOEXEC_GLM53_SLICE; belongs "
+        "to the weight-sync gate"
+    ),
+    "isoexec/models/glm5_3_flash/tests/trainer_check_gpu.py": (
+        "builds the Megatron trainer of the slice named by ISOEXEC_GLM53_SLICE on one GPU; belongs to the trainer gate"
+    ),
+    "isoexec/models/glm5_3_flash/tests/trainer_ep_sum_check_gpu.py": (
+        "torchrun --nproc-per-node 2 (its docstring) over the BF16 slice named by ISOEXEC_GLM53_SLICE: the Megatron "
+        "trainer's per-step EP gradient sum; a single-process pytest worker cannot launch it"
+    ),
+    "isoexec/models/glm5_3_flash/tests/bf16_published_owner_serving_gpu.py": (
+        "takes a GLM-5.3 checkpoint directory as its argument (layer 3's published weights), which no CPU-lane run "
+        "provides"
+    ),
+    "isoexec/models/glm5_3_flash/tests/bf16_trainer_ep_gpu.py": (
+        "torchrun with --checkpoint naming the published GLM-5.3 BF16 checkpoint (its first MoE layer at physical "
+        "TP/EP); needs both the ranks and the checkpoint"
+    ),
+    "isoexec/models/glm5_3_flash/tests/bf16_post_down_peer_gpu.py": (
+        "torchrun on 2 or 4 ranks (it asserts the world size): FP32 NVLink expert returns and the ordered post-down "
+        "home fold"
+    ),
+    "isoexec/models/glm5_3_flash/tests/bf16_replicated_gpu.py": (
+        "torchrun (reads LOCAL_RANK, initializes NCCL): the two FP32 expert-root transports exist only at EP > 1"
+    ),
+    "isoexec/models/glm5_3_flash/tests/bf16_replicated_mega_gpu.py": (
+        "torchrun (reads LOCAL_RANK, initializes NCCL): replicated-input MegaMoE across ranks vs the oracle and the "
+        "dispatch protocol, with optional --stress replays"
+    ),
+    "isoexec/models/glm5_3_flash/tests/bf16_replicated_mega_geometry_gpu.py": (
+        "torchrun --nproc-per-node 4 (its docstring): replicated MegaMoE across alternating tile geometries at the "
+        "GLM-5.3 shape; a hang exits 3"
+    ),
+    "isoexec/models/glm5_3_flash/tests/bf16_tp_subtree_gpu.py": (
+        "torchrun (reads LOCAL_RANK, initializes NCCL): the physical TP KDA subtree transport and its rank order "
+        "need TP >= 2"
+    ),
+    "isoexec/ops/collectives/tests/ordered_two_peer_gpu.py": (
+        "torchrun on exactly two ranks (it asserts world size 2): the two-rank FP32 gradient chain on NCCL"
+    ),
+    "isoexec/ops/moe/router_sm100/tests/concurrent_graphs_gpu.py": (
+        "takes a GLM-5.3 checkpoint directory as its argument (layer 3's router weight and bias), which no CPU-lane "
+        "run provides"
     ),
 }
 
