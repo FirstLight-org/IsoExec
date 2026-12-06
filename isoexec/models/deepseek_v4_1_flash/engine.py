@@ -123,7 +123,7 @@ def compressed_kv_source_class():
                                     state_content_bytes=COMP_BYTES)
 
         def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-            self.kv_cache = kv_cache.squeeze(1)          # [blocks, 1, records, 288] -> [blocks, records, 288]
+            self.kv_cache = kv_cache.squeeze(1)          # drop the single head axis; record_rows views the 528 B records
 
         def get_attn_backend(self):
             return metadata_only(native_attention().backend_cls)

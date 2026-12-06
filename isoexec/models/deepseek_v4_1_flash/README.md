@@ -157,7 +157,7 @@ prefill, no global attention backend) and its per-step host state (`engine_model
 
 - Cache memory and per-step metadata are vLLM's own V4.1 ones. `bind_engine_state` registers, under the
   row's `.attn` prefix, the layers native vLLM registers: `swa_cache` (`DeepseekV4SWACache`, 32-token
-  blocks of FP8 records), the compressed-KV source (`CompressedKVSource`, native's `MLAAttentionSpec`, FP4
+  blocks of FP8 records), the compressed-KV source (`CompressedKVSource`, native's `MLAAttentionSpec`, FP8
   records), `indexer.k_cache` (`DeepseekV4IndexerCache`) and `compressor.state_cache`
   (`CompressorStateCache`), with native's specs and metadata backends (FlashMLA sparse family), so vLLM
   groups, allocates and shares the pages as for its own model; consumer rows read their source's pages.
