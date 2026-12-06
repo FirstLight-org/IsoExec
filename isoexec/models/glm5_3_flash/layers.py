@@ -338,11 +338,21 @@ class GlmKda:
                     if old.data_ptr() != value.data_ptr():
                         old.copy_(value)
 
-    def forward_train(self, x, cu):
-        """``x`` bf16 [N, hidden] packed whole sequences split by int32 ``cu`` -> [N, hidden]."""
+    def forward_train(self, x, cu, *, sp=False):
+        """``x`` bf16 [N, hidden] packed whole sequences split by int32 ``cu`` -> [N, hidden].
+
+        ``sp`` (sequence parallelism, TP > 1): ``x`` is this rank's chunk of the N rows and so is the output. The
+        rows are gathered (bytes) for the recurrence, whose backward sums the ranks' partial dx into this rank's
+        rows in rank order (``parallel.sp_gather``, in place of ``copy``), and the o_proj tree keeps this rank's
+        rows (``parallel.leaf_tree_scattered``). Every row has the bits of ``sp=False``."""
         from isoexec.ops.kda.glm_sm100 import engine as E
 
         live = torch.is_grad_enabled() and (x.requires_grad or any(t.requires_grad for t in vars(self.w).values()))
+        if sp:
+            if self.tp is None:
+                raise ValueError("KDA sequence parallelism needs a TP group")
+            x = parallel.sp_gather(x, self.tp)
+            return parallel.leaf_tree_scattered(E.forward(self._shard(live), x, cu_seqlens=cu), self.tp)
         if live:
             x = parallel.copy(x, self.tp)          # read by this rank's heads: the ranks' partial dx are summed
         return self._out(E.forward(self._shard(live), x, cu_seqlens=cu))
@@ -410,13 +420,25 @@ class GlmBlock:
     attention and KDA hold this rank's heads, the dense MLP this rank's features of gate / up and its K shard of
     down, the sparse layer's o_proj its K shard (``attention.py``, ``GlmKda``, ``seams.py``); mHC, the norms, the
     sparse layer's token-wise projections and selector, the router and the experts a rank holds are whole on it
-    (``seams.STAND_INS["tp.replicated_compute"]``)."""
+    (``seams.STAND_INS["tp.replicated_compute"]``).
+
+    ``sp`` (the trainer under sequence parallelism, TP > 1, EP a multiple of TP): the streams in and out are this
+    rank's contiguous chunk of the packed rows (``parallel.sp_span``). mHC and the norms run on the chunk; the
+    attention and the dense MLP gather the normed rows and keep this rank's rows of their TP reduction (KDA's leaf
+    tree, the row-parallel o_proj / down_proj); the MoE's home rows ARE the chunk, so its exchange is entered without
+    the TP split and gather. Every row has the bits of the replicated block; the row-wise tensors' (mHC, norms)
+    gradients become this rank's partials (``GlmLayer.sequence_partial_parameters``)."""
 
     def __init__(self, geom: GlmGeometry, layer: int, weights: BlockWeights, projections, *, latent_cache="bf16",
-                 tp=None, ep=None):
+                 tp=None, ep=None, sp=False):
         self.g, self.w, self.p, self.layer = geom, weights, projections, layer
         self.mhc_region = getattr(projections, "mhc_region", None)
         self.tp, self.ep = tp, ep
+        if sp and tp is None:
+            raise ValueError("sequence parallelism shards the streams over a TP group of at least two ranks")
+        if sp and not geom.mlp_layers[layer] == "dense" and ep is None:
+            raise ValueError("GLM sequence parallelism needs EP > 1: at EP 1 the MoE's tensors would see one chunk")
+        self.sp = sp
         self.kda = geom.layers[layer] == LAYER_KDA
         self.dense = geom.mlp_layers[layer] == "dense"
         self.attn = (GlmKda(geom, weights.attn, tp=tp) if self.kda
@@ -424,6 +446,10 @@ class GlmBlock:
 
     def ffn(self, x, decode=False):
         """``decode``: the rows are a decode step of the engine (EP > 1: the fixed-capacity exchange)."""
+        if self.sp:
+            if self.dense:
+                return self.p.mlp(x, self.w.ffn, tp=self.tp, sp=True)
+            return self.p.moe(x, self.w.ffn, ep=self.ep, tp=self.tp, sp=True)
         if self.dense:
             return self.p.mlp(x, self.w.ffn, tp=self.tp)
         return self.p.moe(x, self.w.ffn, ep=self.ep, tp=self.tp, decode=decode)
@@ -468,9 +494,10 @@ class GlmBlock:
 
     # ---- trainer: packed whole sequences (``seq``: model.Packed)
     def forward_train(self, streams, seq):
+        """``seq`` (``model.Packed``) describes every packed row; under ``sp`` ``streams`` is this rank's chunk."""
         if self.kda:
-            return self.body(streams, lambda x: self.attn.forward_train(x, seq.cu))
-        return self.body(streams, lambda x: self.attn.forward_packed(x, seq))
+            return self.body(streams, lambda x: self.attn.forward_train(x, seq.cu, sp=self.sp))
+        return self.body(streams, lambda x: self.attn.forward_packed(x, seq, sp=self.sp))
 
     # ---- engine: rows of prefill chunks and decode tokens (``call``: model.EngineCall)
     def allocate(self, requests: int, blocks: int, device="cuda"):

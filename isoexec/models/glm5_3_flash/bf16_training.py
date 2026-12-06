@@ -134,12 +134,19 @@ def owner_view(w, experts):
     return replace(w, experts=experts, cache={"training_projection_maps": store})
 
 
-def train_moe(binding, x, w, ep, tp):
+def train_moe(binding, x, w, ep, tp, sp=False):
+    """``sp``: ``x`` is this rank's sequence-parallel chunk, which is its home rows (``train_spans`` at a token
+    count TP divides); the output is the same chunk."""
     distributed_experts = ep is not None
+    if sp and not distributed_experts:
+        raise ValueError("GLM sequence parallelism needs EP > 1: at EP 1 the experts would see one chunk")
     ep = ep if distributed_experts else _single_group(w.count)
     if w.ids != ep.local:
         raise ValueError("GLM BF16 expert weights disagree with the EP ownership map")
-    home, finish = parallel.train_home(x, tp if distributed_experts else None)
+    if sp:
+        home, finish = x, (lambda out: out)
+    else:
+        home, finish = parallel.train_home(x, tp if distributed_experts else None)
     projections = [p for expert in w.experts for p in (expert.gate, expert.up, expert.down)]
     rows, lids, scores, shared_x, layout, *aliases = _Home.apply(
         ep, w.top_k, home, w.bias, w.router, *(p.master for p in projections))

@@ -19,6 +19,29 @@ from isoexec.nn import GDN, MLP, Attention, Embedding, LMHead, MoE, RMSNorm
 _CHUNKED = (RMSNorm, Attention, GDN, MLP, MoE)
 
 
+def sequence_parallel_role(owner) -> str | None:
+    """How the native SP pass carries ``owner``: ``"source"`` (its output is the whole stream, scattered once),
+    ``"chunked"`` (reads and returns this rank's chunk), ``"head"`` (reads the chunk, returns gathered rows) or None
+    (refused). The release kinds are listed here; a package's own kind states its form with ``NATIVE_LAYOUT``
+    (EMBEDDING, DECODER, PRESERVE) and implements it under ``Placement.sp``."""
+    import isoexec.nn as inn
+    from isoexec.schema.token_layout import TokenLayoutEffect
+
+    if isinstance(owner, Embedding):
+        return "source"
+    if isinstance(owner, LMHead):
+        return "head"
+    if isinstance(owner, _CHUNKED):
+        return "chunked"
+    if isinstance(owner, tuple(getattr(inn, name) for name in inn.COMPONENTS)):
+        return None
+    layout = getattr(owner, "NATIVE_LAYOUT", None)
+    if layout is None or layout.token_axis != 0:
+        return None
+    return {TokenLayoutEffect.EMBEDDING: "source", TokenLayoutEffect.DECODER: "chunked",
+            TokenLayoutEffect.PRESERVE: "chunked"}.get(layout.effect)
+
+
 def prepare_sequence_parallel_graph(
     module: fx.GraphModule, *, tp_size: int, scatter: Callable[[torch.Tensor], torch.Tensor],
 ) -> None:
@@ -26,8 +49,9 @@ def prepare_sequence_parallel_graph(
 
     The first PP stage scatters its Embedding output once; a later stage receives the chunk as
     ``hidden_states`` as a ``[T // TP, hidden]`` stream. From there to the LMHead,
-    the stream may pass only through RMSNorm, Attention, GDN, MLP, and MoE calls, their tuple
-    outputs, and ``aten.add.Tensor`` of two chunks; other operations on it are refused. Checks of
+    the stream may pass only through RMSNorm, Attention, GDN, MLP, and MoE calls (and a package component
+    declaring a chunk-to-chunk ``NATIVE_LAYOUT``, ``sequence_parallel_role``), their tuple outputs, and
+    ``aten.add.Tensor`` of two chunks; other operations on it are refused. Checks of
     chunked outputs expect ``T // tp_size`` rows and the gathered LMHead output expects ``T``. A
     stage with an LMHead must return its output; a stage without one returns the chunk.
     """
@@ -36,7 +60,8 @@ def prepare_sequence_parallel_graph(
 
     graph = module.graph
     owners = {node: module.get_submodule(str(node.target)) for node in graph.nodes if node.op == "call_module"}
-    embeddings = [node for node, owner in owners.items() if isinstance(owner, Embedding)]
+    roles = {node: sequence_parallel_role(owner) for node, owner in owners.items()}
+    embeddings = [node for node, role in roles.items() if role == "source"]
     if len(embeddings) > 1:
         raise ValueError(f"Native SP requires at most one Embedding call in the stage, got {len(embeddings)}")
     if embeddings:
@@ -61,7 +86,7 @@ def prepare_sequence_parallel_graph(
         with graph.inserting_after(local):
             tokens = start = graph.call_function(operator.mul, (local, tp_size))
 
-    has_head = any(isinstance(owner, LMHead) for owner in owners.values())
+    has_head = any(role == "head" for role in roles.values())
     chunked = {chunk}
     nodes = list(graph.nodes)
     for node in nodes[nodes.index(start) + 1:]:
@@ -69,10 +94,10 @@ def prepare_sequence_parallel_graph(
         if not inputs:
             continue
         if node.op == "call_module":
-            owner = owners[node]
-            if not isinstance(owner, (*_CHUNKED, LMHead)) or inputs != [node.args[0]]:
+            owner, role = owners[node], roles[node]
+            if role not in ("chunked", "head") or inputs != [node.args[0]]:
                 raise ValueError(f"{node.name}: native SP cannot pass the token chunk to {type(owner).__name__}")
-            if not isinstance(owner, LMHead):
+            if role == "chunked":
                 chunked.add(node)
         elif node.op == "call_function" and node.target is _checked_output:
             shape = list(node.args[3])

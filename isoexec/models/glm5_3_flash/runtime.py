@@ -42,6 +42,7 @@ import isoexec.nn as inn
 from isoexec.compiler.capture.component_capture import register_capture_component
 from isoexec.nn.component import Component, PlacementError
 from isoexec.schema import Placement, ShardAxis, TensorPlanMetadata, col, replicated, row
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 from . import config as gcfg
 from . import profile
@@ -390,7 +391,8 @@ class _Member:
 def admit_placement(geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, placement: Placement, site: str) -> None:
     """Refuse, by name, a placement this package's runtime hosting does not execute: the deployment's own admission,
     the runtime's degrees against the ones the deployment declares for THIS side, and what the hosted bodies do not
-    serve (pipeline, context and sequence parallelism)."""
+    serve (pipeline and context parallelism; sequence parallelism on an engine, or on a trainer whose deployment
+    does not declare it -- ``config.admit_trainer`` states where the trainer serves it)."""
     gcfg.admit(geom, deployment)
     declared = deployment.side(placement.side)
     got = {"tp": placement.tp.size, "ep": placement.ep.size, "dp": placement.dp.size}
@@ -399,9 +401,14 @@ def admit_placement(geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, placeme
             raise GlmConfigError("GLM_DEPLOYMENT_PLACEMENT",
                                  f"{site}: the runtime places the {placement.side} at {axis} = {size}, the deployment "
                                  f"{deployment.name!r} declares {placement.side} {axis} = {getattr(declared, axis)}")
-    if placement.pp.size > 1 or placement.cp.size > 1 or placement.sp:
-        raise GlmConfigError("GLM_RUNTIME_PP_CP", f"{site}: pp = {placement.pp.size}, cp = {placement.cp.size}, "
-                             f"sp = {placement.sp}: pipeline, context and sequence parallelism are not admitted")
+    if placement.pp.size > 1 or placement.cp.size > 1:
+        raise GlmConfigError("GLM_RUNTIME_PP_CP", f"{site}: pp = {placement.pp.size}, cp = {placement.cp.size}: "
+                             f"pipeline and context parallelism are not admitted")
+    if placement.sp != declared.sequence_parallel:
+        raise GlmConfigError("GLM_DEPLOYMENT_PLACEMENT",
+                             f"{site}: the runtime places the {placement.side} with sp = {placement.sp}, the "
+                             f"deployment {deployment.name!r} declares {placement.side} sequence_parallel = "
+                             f"{declared.sequence_parallel}")
 
 
 def packed_rows(seq, tokens: int, device):
@@ -422,7 +429,10 @@ def packed_rows(seq, tokens: int, device):
 
 
 class GlmEmbed(_Member, Component):
-    """``input_ids [T]`` -> the residual streams bf16 ``[T, hc_mult, hidden]`` (``layers.embed``)."""
+    """``input_ids [T]`` -> the residual streams bf16 ``[T, hc_mult, hidden]`` (``layers.embed``). Under sequence
+    parallelism the native SP pass scatters its output once to this rank's chunk (``NATIVE_LAYOUT``)."""
+
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.EMBEDDING)
 
     def __init__(self, geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, *, device="meta") -> None:
         super().__init__()
@@ -460,6 +470,11 @@ class GlmLayer(_Member, Component):
     prefill chunks and decode tokens against per-request state (``engine.LayerState``)."""
 
     PLACEMENT_BOUND = True
+    #: under the trainer's sequence parallelism the streams in and out are this rank's token chunk (``GlmBlock(sp)``)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
+    #: the row-wise tensors (mHC mixers, the two norms) whose gradient is a per-chunk partial under SP
+    SEQUENCE_PARTIAL = ("hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
+                        "input_layernorm.weight", "post_attention_layernorm.weight")
     #: ``narrow_held`` is called before allocation at EVERY EP degree (``runtimes/vllm/_binding.narrow_held_experts``):
     #: besides the experts other EP ranks own it drops what a side does not hold at all (an engine's FP8 masters)
     NARROW_ALWAYS = True
@@ -503,6 +518,17 @@ class GlmLayer(_Member, Component):
                 "kda_head_dim": g.linear_head_dim, "index_topk": g.index_topk, "index_kpool": g.index_kpool,
                 "latent_cache": d.latent_cache, "pooled_keys": d.pooled_keys, "projection": d.projection,
                 "routed_scale": g.routed_scaling_factor, "swiglu_limit": g.swiglu_limit}
+
+    def sequence_partial_parameters(self) -> tuple[str, ...]:
+        """Under SP the mHC split / merge and the two norms run on this rank's chunk: their tensors' gradients are
+        partials over the chunk (Megatron's finalize sums them over TP). Everything else reads every row (the
+        gathered attention and dense-MLP input) or is summed by its own exchange (the MoE's EP sums)."""
+        return self.SEQUENCE_PARTIAL
+
+    def sequence_parallel(self) -> bool:
+        """Whether this layer runs the trainer's sequence-parallel form (``GlmBlock(sp=True)``)."""
+        p = self.placement
+        return p is not None and p.side == "trainer" and p.sp and p.tp.size > 1
 
     # ---- placement
     def narrow_held(self, placement: Placement, *, site: str) -> int:
@@ -570,7 +596,8 @@ class GlmLayer(_Member, Component):
             dep = replace(self.deployment, trainer=trainer)
             prebuilt_sweep.warm_trainer(self.geom, dep)
             if placement.tp.size > 1:
-                prebuilt_sweep.warm_trainer_tp(placement.tp.group, width=self.geom.hidden, rows=dep.trainer_max_tokens)
+                prebuilt_sweep.warm_trainer_tp(placement.tp.group, width=self.geom.hidden, rows=dep.trainer_max_tokens,
+                                               sp=placement.sp)
             if placement.ep.size > 1:
                 prebuilt_sweep.warm_trainer_ep(placement.ep.group, width=self.geom.hidden, rows=dep.trainer_max_tokens)
             prebuilt_env.seal("train")
@@ -613,7 +640,7 @@ class GlmLayer(_Member, Component):
         if self._body is None or self._body[1] is not anchor:
             tp, ep = self.transports()
             block = GlmBlock(self.geom, self.index, self.weights(), projections(self.deployment, geom=self.geom, placement=self.placement),
-                             latent_cache=self.deployment.latent_cache, tp=tp, ep=ep)
+                             latent_cache=self.deployment.latent_cache, tp=tp, ep=ep, sp=self.sequence_parallel())
             # the loaded operands as they are (the released codes); a side that derives (not an engine) records
             # the masters' state, the baseline of "this tensor's master was updated"
             block.adopt(digest=self.placement is None or self.placement.side != "engine")
@@ -842,14 +869,21 @@ class GlmLayer(_Member, Component):
             from . import engine as glm_engine
 
             return glm_engine.layer_step(self, x, seq)
-        return self.body().forward_train(x, packed_rows(seq, x.shape[0], x.device))
+        # Under sequence parallelism ``x`` is this rank's chunk; ``seq`` describes every packed row.
+        tokens = x.shape[0] * (self.placement.tp.size if self.sequence_parallel() else 1)
+        return self.body().forward_train(x, packed_rows(seq, tokens, x.device))
 
     def abstract_output(self, x, seq=None):
         return torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
 
 
 class GlmFinal(_Member, Component):
-    """Stream mean and the final GLM RMSNorm: streams ``[T, hc_mult, hidden]`` -> hidden rows bf16 ``[T, hidden]``."""
+    """Stream mean and the final GLM RMSNorm: streams ``[T, hc_mult, hidden]`` -> hidden rows bf16 ``[T, hidden]``.
+    Row-wise: under sequence parallelism it maps this rank's chunk to its chunk (the head gathers), and the norm
+    weight's gradient is a per-chunk partial."""
+
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.PRESERVE)
+    SEQUENCE_GRADIENT_REDUCTION = True
 
     def __init__(self, geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, *, device="meta") -> None:
         super().__init__()
