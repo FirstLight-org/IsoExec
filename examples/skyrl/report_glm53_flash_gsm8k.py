@@ -11,6 +11,7 @@ import csv
 from decimal import Decimal
 import io
 import json
+import os
 import math
 from pathlib import Path
 import re
@@ -59,6 +60,8 @@ PAPER_COLUMNS = (
     ("grad_norm", "policy/grad_norm"),
 )
 # Resolved SkyRL configuration keys that may differ between the arms, and why. Everything else must be equal.
+# Updates per arm (the recipe's five; a site may run more with GLM53_STEPS, the same value as its launcher).
+STEPS = int(os.environ.get("GLM53_STEPS", "5"))
 CONFIG_DIFFERENCES = (
     (r"isoexec(\..*)?", "the IsoExec plugin's own configuration (None in stock SkyRL)"),
     (r"trainer\.extra_runtime_env_vars\.(ISOEXEC.*|VLLM_ISOEXEC_REGISTERED|VLLM_BATCH_INVARIANT|CUBLAS_WORKSPACE_CONFIG"
@@ -112,7 +115,7 @@ def step_measurements(log, production):
     # combined with rounded legacy timings from different update indices.
     records = re.findall(r"Rollout step metrics (\d+): ([^\r\n]*)", log, flags=re.MULTILINE)
     if "Rollout step metrics" in log:
-        if [int(step) for step, _ in records] != list(range(1, 6)):
+        if [int(step) for step, _ in records] != list(range(1, STEPS + 1)):
             raise ValueError("Expected one coordinator metrics record for each update 1 through 5")
         return from_records([json.loads(payload) for _, payload in records], production) + ("coordinator_json",)
     return legacy_measurements(log, production)
@@ -148,7 +151,7 @@ def legacy_measurements(log, production):
         means = re.findall(r"avg_response_length: (" + NUMBER + r")", log)
         extrema = [[int(v) for v in re.findall(r"'generate/" + key + r"_num_tokens': (\d+)", log)]
                    for key in ("min", "max")]
-        if len(counts) != 5 or len(means) != 5 or any(v and len(v) != 5 for v in extrema):
+        if len(counts) != STEPS or len(means) != STEPS or any(v and len(v) != STEPS for v in extrema):
             raise ValueError("Missing or ambiguous actual returned response lengths in the BF16 coordinator log")
         for i, (n, avg) in enumerate(zip(counts, means, strict=True)):
             total = Decimal(avg) * int(n)
@@ -175,7 +178,7 @@ def response_length(tokens, responses, low, high):
 def read_steps(path):
     """SkyRL's per-step JSONL (SKYRL_STEP_METRICS_JSONL): the tracker payload of updates 1 through 5."""
     data = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    if [r.get("step") for r in data] != list(range(1, 6)):
+    if [r.get("step") for r in data] != list(range(1, STEPS + 1)):
         raise ValueError(f"Expected one record for each update 1 through 5 in {path}")
     return data
 
@@ -333,7 +336,7 @@ def read_arm(path, iso):
         source = "steps_jsonl"
         logged = re.findall(r"Rollout step metrics (\d+): ([^\r\n]*)", log, flags=re.MULTILINE)
         for step, payload in logged:
-            row = records[int(step) - 1] if 0 < int(step) <= 5 else {}
+            row = records[int(step) - 1] if 0 < int(step) <= STEPS else {}
             if any(row.get(k) != v for k, v in json.loads(payload).items()):
                 raise ValueError(f"Coordinator metrics for update {step} disagree with the step records")
     else:
@@ -341,8 +344,8 @@ def read_arm(path, iso):
     rows = audit_rows(log, records)
     # Five step records exist only if the loop finished its fifth update; an older run's log must say so.
     finished = records is not None or "Training done!" in log
-    approved = (rc == 0 and finished and len(times) == len(gradients) == len(rows) == 5
-                and [r["step"] for r in rows] == list(range(1, 6))
+    approved = (rc == 0 and finished and len(times) == len(gradients) == len(rows) == STEPS
+                and [r["step"] for r in rows] == list(range(1, STEPS + 1))
                 and all(t > 0 for t in times)
                 and all(0 <= r["different_tokens"] <= r["audited_tokens"] and r["audited_tokens"] > 0
                         and 0 <= r["mean_abs_diff_nats"] <= r["max_abs_diff_nats"] for r in rows))
@@ -376,7 +379,7 @@ def read_arm(path, iso):
             placement = dict(verified=True, **actual_placement(path / "events", inputs["deployment"]))
         except (OSError, ValueError, KeyError) as exc:
             placement = dict(verified=False, error=str(exc))
-        approved = approved and all(len(v) == 5 and all(t > 0 for t in v) for v in components.values())
+        approved = approved and all(len(v) == STEPS and all(t > 0 for t in v) for v in components.values())
     workload = None
     if lengths and len(lengths) == len(rows) and all(r is not None for r in lengths):
         for row, measured in zip(rows, lengths, strict=True):
@@ -392,14 +395,14 @@ def read_arm(path, iso):
                 r["returned_responses"] == expected and r["generated_response_tokens"] <= expected * limit
                 and (r["max_response_tokens"] is None or r["max_response_tokens"] <= limit)
                 and r["audited_tokens"] <= r["generated_response_tokens"] for r in rows))
-        if approved and len(components["generate"]) == 5 and sum(components["generate"][1:]) > 0:
+        if approved and len(components["generate"]) == STEPS and sum(components["generate"][1:]) > 0:
             workload = dict(generated_response_tokens=tokens, returned_responses=samples,
                             mean_generated_tokens_per_step=tokens / 4, mean_tokens_per_response=tokens / samples,
                             generated_response_tokens_per_generate_second=tokens / sum(components["generate"][1:]))
     series = {"step": times, **components}
     for i, row in enumerate(rows):
-        row["timing_seconds"] = {key: values[i] for key, values in series.items() if len(values) == 5}
-    mean_seconds = {key: statistics.mean(values[1:]) for key, values in series.items() if len(values) == 5}
+        row["timing_seconds"] = {key: values[i] for key, values in series.items() if len(values) == STEPS}
+    mean_seconds = {key: statistics.mean(values[1:]) for key, values in series.items() if len(values) == STEPS}
     backend = set()
     for f in (path / "logs").glob("infra-*.log"):
         with f.open(errors="replace") as stream:
@@ -528,7 +531,7 @@ def compare(root, required_profile=None):
     paired_steps = []
     if valid:
         def compare_time(name, a, b):
-            if len(a) != 5 or len(b) != 5 or not all(t > 0 for t in (*a, *b)):
+            if len(a) != STEPS or len(b) != STEPS or not all(t > 0 for t in (*a, *b)):
                 return
             # Strict decimal comparison distinguishes exactly 10 percent from a pass
             # even when the binary float quotient rounds to a neighboring value.
@@ -539,7 +542,7 @@ def compare(root, required_profile=None):
         compare_time("step", iso["step_seconds"], native["step_seconds"])
         for k in ("generate", "policy_train"):
             compare_time(k, iso["step_components_seconds"][k], native["step_components_seconds"][k])
-        for i in range(1, 5):
+        for i in range(1, STEPS):
             iso_step, native_step = iso["steps"][i], native["steps"][i]
             by_phase = {name: iso_step["timing_seconds"][name] / native_step["timing_seconds"][name]
                         for name in ratios}
