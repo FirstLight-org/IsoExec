@@ -121,16 +121,18 @@ class IsoExecWorkerExtension(vLLMColocateWorkerExtension):
             model.finish_weight_update()
         torch.cuda.synchronize(self.device)
         self._isoexec_version += 1
+        from isoexec.ops._dispatch import current_arch
         from isoexec.ops.attention.target_batch import schedule_record
 
         ack = {
             **self.isoexec_runtime_identity(),
             "event": "weight_ack", "version": self._isoexec_version, "tensors_received": received,
             "parameter_sha256": local_parameter_sha256(model), "wall_time": time.time(),
+        }
+        if current_arch() != "sm90":    # SM90 keeps main's ack, without a schedule record
             # the attention schedules this worker bound (policy version, optional target batch, spans); the
             # sync compares it with what the training workers bound before the first rollout (schedule.py)
-            "attention_schedule": schedule_record(),
-        }
+            ack["attention_schedule"] = schedule_record()
         from .full_distribution import run_root
 
         directory = ack_directory(run_root(), self._isoexec_version)

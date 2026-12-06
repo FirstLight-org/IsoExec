@@ -325,14 +325,18 @@ def register_plugin() -> None:
     patch_vllm_cumem_sleep()
     # IsoExec models own their kernels: vLLM's SM100 CuTe-DSL router warmup has nothing to build.
     patch_vllm_kernel_warmup()
-    # The engine core's Mamba prefill split plans with the Mamba block, so prompt checkpoints are published.
-    from isoexec.runtimes.vllm.vllm_patches import patch_vllm_mamba_split_block_size
+    from isoexec.core.sm90_main import sm90_device
 
-    patch_vllm_mamba_split_block_size()
-    # Prefix-cache copy-on-write runs vLLM's own copy over chunks of pairs, so its gathered temporary stays bounded.
-    from isoexec.runtimes.vllm.kv_block_copies import install as install_kv_block_copies
+    if not sm90_device():    # SM90 keeps main's engine stack
+        # The engine core's Mamba prefill split plans with the Mamba block, so prompt checkpoints are published.
+        from isoexec.runtimes.vllm.vllm_patches import patch_vllm_mamba_split_block_size
 
-    install_kv_block_copies()
+        patch_vllm_mamba_split_block_size()
+        # Prefix-cache copy-on-write runs vLLM's own copy over chunks of pairs, so its gathered temporary stays
+        # bounded.
+        from isoexec.runtimes.vllm.kv_block_copies import install as install_kv_block_copies
+
+        install_kv_block_copies()
     # Per-component cold-start timers of the worker (core/load_timers), emitted once after the first step.
     patch_vllm_load_timers()
 
@@ -359,7 +363,8 @@ def register_plugin() -> None:
     # the engine core (inert for every other model and without prefix caching).
     from isoexec.runtimes.vllm.prefix_keys import install_block_hash_keys
 
-    install_block_hash_keys()
+    if not sm90_device():    # SM90 keeps main's engine stack
+        install_block_hash_keys()
 
     # Publish readiness only after every installer succeeds; failed attempts retry.
     _PLUGIN_INSTALLED = True

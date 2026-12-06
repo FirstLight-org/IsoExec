@@ -89,7 +89,7 @@ def test_binding_uses_declared_facts_without_placement_materialization_or_execut
         module = target.get_submodule(site.removesuffix(".row_parallel"))
         assert group is tp_group
         assert module.slots.resolved()["row_parallel"] is bound
-        assert bound.impl == "policy_segtree" and bound.fn is _must_not_execute
+        assert bound.impl == "pik_tree" and bound.fn is _must_not_execute
     assert str(source.graph) == str(target.graph) == graph_before
     assert target.get_parameter("lexicon.weight") is target.get_parameter("readout.weight")
     for name, parameter in parameters.items():

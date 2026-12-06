@@ -174,7 +174,7 @@ def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(o
 
     placement = F.placement()
     live = Seams(placement, F.SITE).row_parallel()
-    assert (live.impl, live.provider) == ("policy_segtree", _seams.PROVIDER)
+    assert (live.impl, live.provider) == ("pik_tree", _seams.PROVIDER)
     assert live.version == 1
 
     monkey = _dispatch.ARCH
@@ -196,7 +196,7 @@ def test_the_sequence_parallel_form_of_the_tree_is_the_kernel_here_and_a_refusal
 
     placement = MF.placement(tp=2, sp=True)  # the SP degree lives on the mixture fixture's placement
     live = Seams(placement, F.SITE).row_parallel()
-    assert (live.impl, live.provider, live.version) == ("policy_segtree_rs", _seams.PROVIDER, 1)
+    assert (live.impl, live.provider, live.version) == ("pik_tree_rs", _seams.PROVIDER, 1)
 
     monkey = _dispatch.ARCH
     _dispatch.ARCH = NON_ACCELERATOR_ARCH

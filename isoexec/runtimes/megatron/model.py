@@ -405,11 +405,13 @@ class MegatronModel(MegatronModule):
         with context:
             if self.__dict__.get("_first_forward_timed"):
                 return self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
+            from isoexec.core import load_timers
+
+            if load_timers.sm90_untimed():    # SM90 keeps main's forward: no timed first forward
+                return self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
             # The process's first forward (lazy kernel loads and JIT included) is a cold-start component; one
             # device synchronisation closes it.
             self.__dict__["_first_forward_timed"] = True
-            from isoexec.core import load_timers
-
             with load_timers.phase("trainer.first_forward"):
                 out = self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
                 if torch.cuda.is_initialized():
