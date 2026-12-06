@@ -30,8 +30,8 @@ export RUN_ROOT=/shared/results/glm53-bf16-production-01 ADAM_ROOT=/local/nvme/g
 export CUDA_HOME=/usr/local/cuda-13.2 CXX=g++-13 TORCH_CUDA_ARCH_LIST=10.0a   # or /usr/local/cuda-13.0
 export PY="$RUNTIME/venv/bin/python" PATH="$RUNTIME/venv/bin:$CUDA_HOME/bin:$PATH"
 export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym" RAY_DEDUP_LOGS=0
-export PINNED_ISOEXEC_COMMIT=FILL_IN_FULL_SHA_OF_IsoExec_glm5.3    # placeholder: the full commit SHA to run
-export PINNED_SKYRL_COMMIT=FILL_IN_FULL_SHA_OF_SkyRL_fl-integration # placeholder: the full commit SHA to run
+export PINNED_ISOEXEC_COMMIT=FILL_IN_FULL_SHA_OF_IsoExec_main       # placeholder: the full commit SHA to run
+export PINNED_SKYRL_COMMIT=b3f1dcfa1166a1a067dbd94a6b5ae967d053915a   # SkyRL fl-integration; or a later head of that branch
 export HEAD_IP=10.0.0.10 NODE_IP=10.0.0.10 NODE_RANK=0     # node 0's address; this node's address and rank (0-3)
 # The site's NCCL and InfiniBand settings, identical on every node (for example NCCL_IB_HCA, NCCL_SOCKET_IFNAME).
 ```
@@ -40,11 +40,11 @@ Model, data, source trees and run outputs can reside on shared storage, and `RUN
 
 ### 2. Fetch and pin the sources
 
-Fetch the sources once on the shared mount. IsoExec comes from the `glm5.3` branch of FirstLight-org/IsoExec and SkyRL from the `fl-integration` branch of zanderjiang/SkyRL, each checked out at the full commit SHA that the environment file pins.
+Fetch the sources once on the shared mount. IsoExec comes from the `main` branch of FirstLight-org/IsoExec and SkyRL from the `fl-integration` branch of zanderjiang/SkyRL, each checked out at a full commit SHA. The SkyRL commit must carry the `uv.lock` that `environments/default.toml` pins, which `fl-integration` keeps unchanged.
 
 ```bash
 mkdir -p "$CODE" && cd "$CODE"
-git clone --branch glm5.3 https://github.com/FirstLight-org/IsoExec.git
+git clone --branch main https://github.com/FirstLight-org/IsoExec.git
 git clone --branch fl-integration https://github.com/zanderjiang/SkyRL.git
 git -C IsoExec checkout --detach "$PINNED_ISOEXEC_COMMIT"
 git -C SkyRL checkout --detach "$PINNED_SKYRL_COMMIT"
