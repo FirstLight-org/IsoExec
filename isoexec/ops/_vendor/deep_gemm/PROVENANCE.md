@@ -62,7 +62,7 @@ Upstream files changed locally (each listed with its edit in the manifest):
   for 128 and the MMA keeps UMMA M = 128; rows 64-127 land in tensor-memory lanes the store never
   writes out (`sm100_store_cd_swap_ab` stores the valid columns only). Twice the working CTAs at
   decode sizes, half the weight bytes each; every output element's chain is unchanged. Reason: the
-  short-K projections stream twice cuBLAS's bytes per working CTA (dense lane r26). The edit spans
+  short-K projections stream twice cuBLAS's bytes per working CTA. The edit spans
   `impls/sm100_bf16_gemm.cuh`, `epilogue/sm100_store_cd_swap_ab.cuh` and `heuristics/sm100.hpp`.
 - Early launch of the SM100 BF16 GEMM (`set_early_launch`, Normal and Batched GEMMs, PDL
   launches only; off by default): mode 1 triggers the dependent launch
@@ -73,8 +73,8 @@ Upstream files changed locally (each listed with its edit in the manifest):
   Tensor memory is addressed relative to the allocated base (a co-resident dependent CTA
   may hold other columns; the upstream `tmem_ptr == 0` assumption is replaced).
   Operands, MMAs and their order are unchanged, so every bit is. Reason: the short-K
-  projections start after their predecessor ends while cuBLAS starts 1-2 us before it
-  (dense lane r20). The edit spans `impls/sm100_bf16_gemm.cuh`, the template argument in
+  projections start after their predecessor ends while cuBLAS starts 1-2 us before it.
+  The edit spans `impls/sm100_bf16_gemm.cuh`, the template argument in
   `jit_kernels/impls/sm100_bf16_gemm.hpp`, `runtime/runtime.hpp`, `apis/config.hpp` and
   `_api.py`.
   Mode bit 64 (on top of a mode >= 1; opt-in) is the lean post-wait path: the TMEM base, the
@@ -82,16 +82,15 @@ Upstream files changed locally (each listed with its edit in the manifest):
   the cluster sync, blockIdx and the shape) are formed before the wait, and the TMA producer
   (lane 0 of warp 0) triggers only after its first stage is issued; every other thread
   triggers right after the wait. Reason: a per-CTA trace measured 0.35 us between the wait's
-  release and the first TMA issue on every call (dense lane r33).
+  release and the first TMA issue on every call.
   Mode bit 128 (opt-in) is the lean tail: the final barrier becomes one split-phase cluster barrier
   (`barrier.cluster.arrive` / `.wait`, an implicit one-CTA cluster when not clustered); the epilogue
   threads arrive from inside the store right after the CTA's last tensor-memory read (an optional
   `tail_arrive` argument of `sm100_store_cd` / `sm100_store_cd_swap_ab`, default off), every other
   thread at the end, and warp 0 frees tensor memory once all have arrived, overlapping the last
-  shared-memory writes and TMA store issue. Reason: r33 traced cluster sync + free (0.26 us) after
+  shared-memory writes and TMA store issue. Reason: the same trace measured cluster sync + free (0.26 us) after
   the last store on every call.
-- Register partials for leaf trees (`set_leaf_register_partials(True)`, opt-in; dense lane WOB-DESIGN
-  round 33 step (a)): the launch takes two epilogue warpgroups (384 threads); the binary counter's
+- Register partials for leaf trees (`set_leaf_register_partials(True)`, opt-in): the launch takes two epilogue warpgroups (384 threads); the binary counter's
   partials of the progressive fold live in the epilogue threads' registers (`sm100_fold_leaf_pair_regs`,
   `sm100_store_cd_leaf_regs` in `epilogue/sm100_store_cd.cuh`; warpgroup h owns half of every store
   block's columns, warp w reads lane quadrant w % 4), so tensor memory holds the leaf ring only. Each
@@ -226,8 +225,7 @@ Dropped because they are FP8/FP4:
 - The FP8 output epilogue binding (`epilogue.FP8CastWithClamp`) and the FP8/FP4
   cast helpers of `utils/math.py`.
 
-Kept for the V4.1 cache program's one FP8 exception (FP8 index keys and queries,
-`port/CACHE-SPEC.md` sections 3-4; executor rules section 2):
+Kept for the V4.1 cache program's one FP8 exception (FP8 index keys and queries):
 
 - The SM100 MQA logits kernels (`impls/sm100_mqa_logits.cuh`,
   `scheduler/sm100_mqa_logits.cuh`, `scheduler/sm100_paged_mqa_logits.cuh`,

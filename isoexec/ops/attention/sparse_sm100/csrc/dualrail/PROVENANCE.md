@@ -70,7 +70,7 @@ Audit: no global / floating-point atomics (SASS gate `tests/test_dualrail_sass_c
 atomics only in the TMEM allocator); approximate intrinsics in the numerical path: `exp2f`, `__fdividef`, `logf`
 (declared in the recipe; engine decode and trainer replay run this one kernel).
 
-Host binding (`dualrail.cu`, 2026-11-20, defect 13b): the FP8 caches are accepted at any whole number of 528 B records,
+Host binding (`dualrail.cu`): the FP8 caches are accepted at any whole number of 528 B records,
 not only whole 64-token pages. `quant_kv_map` builds the same 2-D gather map `{token words, rows}` (box height 1) with
 `rows = tokens` instead of `pages * 64`; for whole pages the call and the map are unchanged. Every slot is a single-row
 gather and an invalid slot's coordinate is -1 (out of bounds, zero fill) either way, so the bytes at every valid
