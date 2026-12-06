@@ -280,12 +280,21 @@ class GlmKda:
             raise ValueError(f"KDA at tp {self.world}: this rank's share is {heads} heads ({hk} channels); held "
                              f"{ {k: v for k, v in held.items() if v != hk} }")
 
-    def _shard(self, live: bool):
+    def _replicated(self):
+        """The tensors whole on every rank and read by this rank's heads only (their gradient is a per-rank partial
+        summed over TP): f_a, g_a, the output-norm weight."""
+        return self.w.f_a_proj, self.w.g_a_proj, self.w.o_norm
+
+    def _shard(self, live: bool, whole=None):
+        """``whole``: the live replicated tensors already behind their TP sum (``parallel.sp_gather_copy``); else
+        ``parallel.copy_many`` sums the three by one exchange."""
         if not live and self._held is not None:
             return self._held
         if live:
-            # replicated tensors read by this rank's heads only: their gradient is a per-rank partial
-            return self._build(lambda t: t, lambda t: parallel.copy(t, self.tp))
+            if whole is None:
+                whole = parallel.copy_many(self._replicated(), self.tp)
+            whole = dict(zip(map(id, self._replicated()), whole))
+            return self._build(lambda t: t, lambda t: whole[id(t)])
         # held operands are derived at the first forward (the engine's runs under ``torch.inference_mode``) and
         # rewritten in place at every weight update (outside it): ordinary tensors (``seams._plain``)
         from .seams import _plain
@@ -343,16 +352,21 @@ class GlmKda:
 
         ``sp`` (sequence parallelism, TP > 1): ``x`` is this rank's chunk of the N rows and so is the output. The
         rows are gathered (bytes) for the recurrence, whose backward sums the ranks' partial dx into this rank's
-        rows in rank order (``parallel.sp_gather``, in place of ``copy``), and the o_proj tree keeps this rank's
-        rows (``parallel.leaf_tree_scattered``). Every row has the bits of ``sp=False``."""
+        rows in rank order (``parallel.sp_gather``, in place of ``copy``; ``sp_gather_copy``: the same exchange
+        carries the f_a / g_a / output-norm partials), and the o_proj tree keeps this rank's rows
+        (``parallel.leaf_tree_scattered``). Every row has the bits of ``sp=False``."""
         from isoexec.ops.kda.glm_sm100 import engine as E
 
         live = torch.is_grad_enabled() and (x.requires_grad or any(t.requires_grad for t in vars(self.w).values()))
         if sp:
             if self.tp is None:
                 raise ValueError("KDA sequence parallelism needs a TP group")
-            x = parallel.sp_gather(x, self.tp)
-            return parallel.leaf_tree_scattered(E.forward(self._shard(live), x, cu_seqlens=cu), self.tp)
+            whole = None
+            if live:      # one backward exchange: this rank's rows of dx and the replicated tensors' whole sums
+                x, whole = parallel.sp_gather_copy(x, self._replicated(), self.tp)
+            else:
+                x = parallel.sp_gather(x, self.tp)
+            return parallel.leaf_tree_scattered(E.forward(self._shard(live, whole), x, cu_seqlens=cu), self.tp)
         if live:
             x = parallel.copy(x, self.tp)          # read by this rank's heads: the ranks' partial dx are summed
         return self._out(E.forward(self._shard(live), x, cu_seqlens=cu))

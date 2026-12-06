@@ -354,9 +354,12 @@ def test_glm_blocks_sequence_parallel_match_replicated_tp(world, tmp_path):
 
 def test_sp_transport_pieces_are_rows_of_the_replicated_ones(tmp_path):
     """``sum_scatter``, ``sp_gather`` and ``leaf_tree_scattered`` are this rank's rows of ``sum`` / ``copy`` /
-    ``leaf_tree`` (forward and backward), and ``ordered_sum_scatter`` refuses rows TP does not divide."""
+    ``leaf_tree`` (forward and backward), ``copy_many`` gives each tensor its own ``copy``'s gradient and
+    ``sp_gather_copy`` the gradients of ``sp_gather`` and ``copy``, and
+    ``ordered_sum_scatter`` refuses rows TP does not divide."""
     results = run_world(_pieces, world=4, rendezvous=tmp_path / "rendezvous", timeout_s=240)
-    for claim in ("sum_scatter", "gather", "gather_backward", "leaf_tree", "leaf_tree_backward", "refuses"):
+    for claim in ("sum_scatter", "gather", "gather_backward", "leaf_tree", "leaf_tree_backward", "copy_many",
+                  "sp_gather_copy", "refuses"):
         assert_claim(results, claim, 4)
 
 
@@ -398,6 +401,27 @@ def _pieces(rank: int, world: int, out: dict, init_method: str) -> None:
         scattered.backward(grad[a:b])
         merged.backward(grad)
         res["leaf_tree_backward"] = torch.equal(_bits(root.grad), _bits(root_ref.grad))
+        # copy_many: one exchange, each tensor's gradient the bits of its own copy (KDA's f_a, g_a, output norm)
+        shapes = ((5, 7), (5, 7), (3,))
+        grads = [torch.randn(*s, generator=gen).to(torch.bfloat16) for s in shapes]
+        many = [torch.randn(*s, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16).requires_grad_()
+                for s in shapes]
+        one = [t.detach().clone().requires_grad_() for t in many]
+        torch.autograd.backward(parallel.copy_many(many, tp), grads)
+        torch.autograd.backward([parallel.copy(t, tp) for t in one], grads)
+        res["copy_many"] = all(torch.equal(_bits(a.grad), _bits(b.grad)) for a, b in zip(many, one))
+        # sp_gather_copy: one exchange for this rank's rows of dx and the whole weight sums, the bits of sp_gather
+        # and copy each
+        chunk2 = full[a:b].clone().requires_grad_()
+        chunk1 = full[a:b].clone().requires_grad_()
+        both, apart = ([t.detach().clone().requires_grad_() for t in many] for _ in range(2))
+        rows2, ws2 = parallel.sp_gather_copy(chunk2, both, tp)
+        torch.autograd.backward([rows2, *ws2], [upstream, *grads])
+        rows1 = parallel.sp_gather(chunk1, tp)
+        torch.autograd.backward([rows1, *[parallel.copy(t, tp) for t in apart]], [upstream, *grads])
+        res["sp_gather_copy"] = (torch.equal(_bits(rows2), _bits(full))
+                                 and torch.equal(_bits(chunk2.grad), _bits(chunk1.grad))
+                                 and all(torch.equal(_bits(x.grad), _bits(y.grad)) for x, y in zip(both, apart)))
         try:
             ordered_sum_scatter(torch.zeros(6, 2), dist.group.WORLD)
             res["refuses"] = False
