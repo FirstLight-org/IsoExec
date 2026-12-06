@@ -102,10 +102,12 @@ def test_row_parallel_ranks_fold_to_the_tp1_root(site):
     from pik.gemm import ti_gemm  # type: ignore
     from pik.linear import row_parallel_linear  # type: ignore
 
-    plan = get_plan()
+    from isoexec.ops.collectives.tp_tree import site_plan
+
     (member,) = site.members
     w = _weight(member.shape, seed=29)
     K = site.K
+    plan = site_plan(get_plan(), K, int(w.shape[0]))      # the row-parallel recipe's plan for this site
     for M in MS:
         x = _activations(M, K, seed=1000 + M)
         ref = row_parallel_linear(x, w, None, plan=plan, tp_size=1, tp_rank=0, k_full=K, group=None,

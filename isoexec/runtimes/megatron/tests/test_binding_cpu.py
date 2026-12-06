@@ -254,3 +254,126 @@ def test_tp2_ep2_moe_binding_holds_whole_experts(monkeypatch, rank):
     assert held == [2 * rank, 2 * rank + 1]
     assert target.layer.slots.resolved()["combine"].impl in combine_twin_members()
     assert target.layer.slots.resolved()["expert_mlp"].inputs["dispatch_shard"] == 2
+
+
+def test_placement_bound_components_bind_themselves_on_the_trainer(tp_group):
+    from isoexec.runtimes.vllm.tests.test_definition_cpu import _Bound
+    from isoexec.schema import Axis, Placement
+
+    target = _graph_module(_Bound(), "x")
+    with pytest.raises(OpResolutionError, match="requires a placement"):
+        bind_trainer_ops(target, tp_group=tp_group)
+    one = Axis(1, 0, None)
+    placement = Placement(tp=Axis(1, 0, tp_group), ep=one, dp=one, pp=one, etp=one, cp=one, side="trainer", leaves=1)
+    target = _graph_module(_Bound(), "x")
+    bind_trainer_ops(target, tp_group=tp_group, placement=placement)
+    assert target.layer.placed_with is placement and target.layer.site == "layer"
+    assert target.layer.norm.site is None
+
+
+class _Own(inn.Component):
+    """A package's own (not placement-bound) component."""
+
+    def __init__(self):
+        super().__init__()
+        self.placed_with = None
+
+    def facts(self):
+        return {"kind": "own"}
+
+    def _place(self, placement):
+        self.placed_with = placement
+
+    def forward(self, x):
+        return x
+
+
+def _two(first, second):
+    root = nn.Module()
+    root.first, root.second = first, second
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(graph.call_module("second", (graph.call_module("first", (x,)),)))
+    return fx.GraphModule(root, graph)
+
+
+@pytest.mark.parametrize("side", ["trainer", "engine"])
+def test_package_components_place_once_beside_a_release_moe(monkeypatch, side):
+    """Under a placement a package's own component places itself; the release MoE and its children bind
+    exactly as they do without it (nothing placed twice, the same resolved ops)."""
+    from isoexec.runtimes.vllm import _binding as engine
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    one = dist.ProcessGroup(0, 1)
+    placement = _binding.placement_from_groups(SimpleNamespace(tp=one, ep=one, dp=one, pp=one, cp=one, expt_tp=one))
+    if side == "engine":
+        placement = replace(placement, side="engine")
+    calls = []
+    original = inn.Component.apply_placement
+
+    def record(self, *args, **kwargs):
+        calls.append(id(self))
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(inn.Component, "apply_placement", record)
+
+    def moe():
+        return inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=6, shared_intermediate=4)
+
+    def bind(target):
+        if side == "trainer":
+            _binding.bind_trainer_ops(target, tp_group=one, placement=placement)
+        else:
+            engine.bind_body_ops(target, tp_group=one, placement=placement)
+
+    alone = _graph_module(moe(), "x")
+    bind(alone)
+    calls.clear()
+    target = _two(moe(), _Own())
+    bind(target)
+    assert len(calls) == len(set(calls)) and target.second.placed_with is placement
+    want = {k: v.impl for k, v in alone.layer.slots.resolved().items()}
+    assert {k: v.impl for k, v in target.first.slots.resolved().items()} == want
+    if side == "trainer":      # without a placement the trainer still refuses an unknown kind
+        with pytest.raises(Exception, match="trainer binding does not support"):
+            _binding.bind_trainer_ops(_graph_module(_Own(), "x"), tp_group=one)
+
+def test_ep_replicas_contribute_once_to_megatron_optimizer_norm():
+    from megatron.core.optimizer.optimizer import MegatronOptimizer, copy_optimizer_param_metadata
+    from megatron.core.optimizer.optimizer_config import OptimizerConfig
+    from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
+
+    def optimizer_view(p):
+        shard = torch.nn.Parameter(p.detach().float().clone())
+        copy_tensor_model_parallel_attributes(shard, p)
+        copy_optimizer_param_metadata(shard, p)
+        shard.grad = p.grad.float().clone()
+        return shard
+
+    # Every EP rank holds one routed expert and the same gradient for a shared
+    # parameter. The pinned optimizer's norm filter sees the FP32 main shards.
+    old_squared = corrected_squared = canonical_squared = 0.
+    for rank in range(32):
+        layer = torch.nn.Module()
+        layer.router = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+        layer.expert = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+        layer.router.ep_replicated = True
+        for p in layer.parameters():
+            p.allreduce = False
+        layer.router.grad = torch.tensor([3.], dtype=torch.bfloat16)
+        layer.expert.grad = torch.tensor([1.], dtype=torch.bfloat16)
+        opt = SimpleNamespace(config=OptimizerConfig(),
+                              tp_group=dist.ProcessGroup(rank % 4, 4), expert_tp_group=dist.ProcessGroup(0, 1))
+        def squared():
+            shards = [optimizer_view(p) for p in layer.parameters()]
+            grads = MegatronOptimizer._filter_grads_for_norm(opt, shards)
+            return sum(g.double().square().sum().item() for g in grads)
+
+        old_squared += squared()
+        _binding.set_expert_parallel_attributes(layer, ep_rank=rank)
+        corrected_squared += squared()
+        canonical_squared += 1. + (9. if rank == 0 else 0.)
+        assert layer.router.requires_grad and layer.router.allreduce is False
+        assert torch.equal(layer.router.grad, torch.tensor([3.], dtype=torch.bfloat16))
+        assert not getattr(layer.expert, "shared", False)
+    assert old_squared == 320.
+    assert corrected_squared == canonical_squared == 41.

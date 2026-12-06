@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.abc
 import logging
 import os
+import sys
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -429,6 +432,49 @@ def patch_vllm_cumem_sleep() -> bool:
     return True
 
 
+class _SchedulerBlockSize:
+    """``cache_config`` as the Mamba split reads it: every field but ``block_size``, which is the scheduler's."""
+
+    def __init__(self, cache_config, block_size: int) -> None:
+        self._cache_config = cache_config
+        self.block_size = block_size
+
+    def __getattr__(self, name):
+        return getattr(self._cache_config, name)
+
+
+def patch_vllm_mamba_split_block_size() -> bool:
+    """Give vLLM's Mamba align prefill split the Mamba block it plans for.
+
+    ``Scheduler._mamba_block_aligned_split`` reads the Mamba block from ``cache_config.block_size``, which the engine
+    core sets to the smallest prefix-cacheable group's block. When an attention group pages finer than the Mamba
+    state (GLM-5.3-Flash: 64-token sparse pages beside a 3,072-token KDA block) the split decides that the backend
+    exports the prompt checkpoint inside the chunk, while the Mamba manager, at its own block, reserves no checkpoint
+    block. No prompt checkpoint is published, and of a GRPO prompt's samples only those resuming at a later
+    shared-prefix junction reuse it. The patched split reads the scheduler's block, the resolved Mamba alignment
+    (equal to ``cache_config.block_size`` whenever the groups share one block, as in stock hybrid models)."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    original = Scheduler._mamba_block_aligned_split
+    if getattr(original, "_isoexec_block_size", False):
+        return True
+
+    def split(self, request, *args, **kwargs):
+        cache_config = self.cache_config
+        if cache_config.block_size == self.block_size:
+            return original(self, request, *args, **kwargs)
+        self.cache_config = _SchedulerBlockSize(cache_config, self.block_size)
+        try:
+            return original(self, request, *args, **kwargs)
+        finally:
+            self.cache_config = cache_config
+
+    split._isoexec_block_size = True
+    split.__wrapped__ = original
+    Scheduler._mamba_block_aligned_split = split
+    return True
+
+
 def patch_vllm_kernel_warmup() -> bool:
     """Skip vLLM's CuTe-DSL MoE-router GEMM warmup for an IsoExec model; other models keep it.
 
@@ -457,6 +503,161 @@ def patch_vllm_kernel_warmup() -> bool:
 
     _warmup_bf16x3_router_gemm._isoexec_skips_native = True  # type: ignore[attr-defined]
     kernel_warmup._warmup_bf16x3_router_gemm = _warmup_bf16x3_router_gemm
+    return True
+
+
+#: vLLM GPU worker lifecycle methods timed as ``engine.<label>`` (``core/load_timers``), in call order.
+_WORKER_PHASES = (("init_device", "init_device"), ("load_model", "load_model"),
+                  ("determine_available_memory", "profile"), ("initialize_from_config", "kv_cache"),
+                  ("compile_or_warm_up_model", "warmup"))
+
+
+_GPU_WORKER = "vllm.v1.worker.gpu_worker"
+
+
+class _AfterImport:
+    """A one-shot meta-path finder: run ``hook`` right after ``name`` is first imported (a process that never
+    imports the GPU worker, such as the API server, pays nothing)."""
+
+    def __init__(self, name, hook):
+        self.name, self.hook = name, hook
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != self.name:
+            return None
+        import importlib.util
+
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(fullname)
+        if spec is None or spec.loader is None:
+            return spec
+        loader, hook = spec.loader, self.hook
+
+        class _Loader(importlib.abc.Loader):
+            def create_module(self, spec):
+                return loader.create_module(spec)
+
+            def exec_module(self, module):
+                loader.exec_module(module)
+                hook()
+
+        spec.loader = _Loader()
+        return spec
+
+
+def patch_vllm_load_timers() -> bool:
+    """Cold-start timers in every vLLM worker: one ``engine.<phase>`` record per lifecycle method, the graph capture
+    per bucket (``engine.graph_capture.<MODE>.<tokens>``), and the first real step (``engine.first_step``: the first
+    ``execute_model`` after warm-up through its ``sample_tokens``, closed by ONE device synchronisation), after which
+    the worker emits its record once (``ISOEXEC_LOAD_TIMERS``). Host clock reads only, otherwise. Installed when the
+    GPU worker module is imported (now, if it already is). The same lifecycle hooks mark the DeepGEMM JIT seal points
+    (``ISOEXEC_DG_JIT_SEAL``: the end of ``load_model`` or of the warm-up), also with the timers off."""
+    from isoexec.core import load_timers
+    from isoexec.ops import prebuilt_env
+
+    if not (load_timers.enabled() or os.environ.get(prebuilt_env.ENV_SEAL)):
+        return False
+    if _GPU_WORKER in sys.modules:
+        return _install_load_timers()
+    if not any(isinstance(f, _AfterImport) for f in sys.meta_path):
+        sys.meta_path.insert(0, _AfterImport(_GPU_WORKER, _install_load_timers))
+    return True
+
+
+def _install_load_timers() -> bool:
+    try:
+        from vllm.v1.worker import gpu_worker
+        from vllm.v1.worker.gpu import cudagraph_utils
+    except Exception as e:  # pragma: no cover - vLLM without the V1 GPU worker / Model Runner V2
+        logger.warning("[isoexec] cannot install load timers: %s", e)
+        return False
+    from isoexec.core import load_timers
+    from isoexec.ops import prebuilt_env
+
+    worker = gpu_worker.Worker
+    if getattr(worker, "_isoexec_load_timers", False):
+        return True
+    state = {"warm": False, "first": None, "done": False}
+
+    def timed(name, label):
+        original = getattr(worker, name)
+
+        def method(self, *args, **kwargs):
+            if label == "init_device":
+                load_timers.mark("init_device")
+                load_timers.emit_at_exit("engine")
+            with load_timers.phase(f"engine.{label}"):
+                result = original(self, *args, **kwargs)
+            if label == "load_model":
+                load_timers.install_triton_listener()
+                prebuilt_env.seal("load")
+            if label == "warmup":
+                state["warm"] = True
+                load_timers.mark("ready")
+                prebuilt_env.seal("serve")
+            return result
+
+        method.__wrapped__ = original
+        setattr(worker, name, method)
+
+    for name, label in _WORKER_PHASES:
+        if hasattr(worker, name):
+            timed(name, label)
+
+    def finish_first_step():
+        import torch
+
+        torch.cuda.synchronize()
+        load_timers.add("engine.first_step", time.monotonic() - state["first"])
+        load_timers.mark("first_step")
+        state["done"] = True
+        load_timers.emit("engine")
+
+    execute = worker.execute_model
+
+    def execute_model(self, *args, **kwargs):
+        if state["warm"] and state["first"] is None:
+            state["first"] = time.monotonic()
+        result = execute(self, *args, **kwargs)
+        if state["first"] is not None and not state["done"] and result is not None:
+            finish_first_step()        # the step returned its output here (no separate sample_tokens)
+        return result
+
+    execute_model.__wrapped__ = execute
+    worker.execute_model = execute_model
+    if hasattr(worker, "sample_tokens"):
+        sample = worker.sample_tokens
+
+        def sample_tokens(self, *args, **kwargs):
+            result = sample(self, *args, **kwargs)
+            if state["first"] is not None and not state["done"]:
+                finish_first_step()
+            return result
+
+        sample_tokens.__wrapped__ = sample
+        worker.sample_tokens = sample_tokens
+
+    manager = cudagraph_utils.CudaGraphManager
+    capture = manager.capture
+
+    def capture_timed(self, create_forward_fn, *args, **kwargs):
+        marks = []
+
+        def create(desc, warmup):
+            if warmup:
+                marks.append((f"{desc.cg_mode.name}.{desc.num_tokens}", time.monotonic()))
+            return create_forward_fn(desc, warmup=warmup)
+
+        with load_timers.phase("engine.graph_capture"):
+            result = capture(self, create, *args, **kwargs)
+        end = time.monotonic()
+        for (label, start), nxt in zip(marks, [m[1] for m in marks[1:]] + [end]):
+            load_timers.add(f"engine.graph_capture.{label}", nxt - start)
+        return result
+
+    capture_timed.__wrapped__ = capture
+    manager.capture = capture_timed
+    worker._isoexec_load_timers = True
     return True
 
 
@@ -795,6 +996,82 @@ def patch_vllm_v2_fused_sampler() -> bool:
     return True
 
 
+def _v2_gumbel_warmup_inputs(vocab_size: int, logits_strides: tuple[int, ...], use_fp64: bool) -> list[dict]:
+    """V2's ``_gumbel_sample_kernel`` launch as ``Sampler._sample_random`` makes it, once per logits row stride.
+
+    The rows are FP32: an IsoExec head returns FP32 logits, and a processed row is V2's FP32 copy. The sampler
+    applies temperature before the draw and passes no draft-logits cache; ``gumbel_sample`` fixes 1024-column blocks.
+    """
+    import torch
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
+    from vllm.triton_utils import triton
+
+    block = 1024
+    blocks = triton.cdiv(vocab_size, block)
+    return [dict(
+        grid=(1, blocks),
+        local_argmax_ptr=TritonWarmupTensor(torch.int64, shape=(1, blocks)),
+        local_argmax_stride=blocks,
+        local_max_ptr=TritonWarmupTensor(torch.float64 if use_fp64 else torch.float32, shape=(1, blocks)),
+        local_max_stride=blocks,
+        logits_cache_ptr=None,
+        logits_cache_stride_0=0,
+        logits_cache_stride_1=0,
+        logits_cache_col_ptr=None,
+        logits_cache_source_ptr=None,
+        logits_cache_source_stride=0,
+        logits_ptr=TritonWarmupTensor(torch.float32, shape=(1, vocab_size), strides=(stride, 1)),
+        logits_stride=stride,
+        expanded_idx_mapping_ptr=TritonWarmupTensor(torch.int64),
+        seeds_ptr=TritonWarmupTensor(torch.int64),
+        pos_ptr=TritonWarmupTensor(torch.int64),
+        temp_ptr=TritonWarmupTensor(torch.float32),
+        vocab_size=vocab_size,
+        BLOCK_SIZE=block,
+        IS_DRAFTING=False,
+        APPLY_TEMPERATURE=False,
+        USE_FP64=use_fp64,
+        PER_TOKEN_COL=False,
+    ) for stride in dict.fromkeys(logits_strides)]
+
+
+_V2_GUMBEL_WARMUP = []
+
+
+def _v2_gumbel_warmup():
+    """vLLM's own ``_gumbel_sample_kernel`` under a JIT-warmup owner (one per process: the registry keys on it)."""
+    if not _V2_GUMBEL_WARMUP:
+        from vllm.model_executor.warmup.jit_warmup_triton_helper import triton_kernel_dispatcher_with_warmup
+        from vllm.v1.worker.gpu.sample.gumbel import _gumbel_sample_kernel
+
+        _V2_GUMBEL_WARMUP.append(
+            triton_kernel_dispatcher_with_warmup(warmup_inputs=_v2_gumbel_warmup_inputs)(_gumbel_sample_kernel))
+    return _V2_GUMBEL_WARMUP[0]
+
+
+def register_v2_sampler_warmups(vllm_config, head) -> None:
+    """Register with vLLM's JIT warmup the Triton kernels V2's sampler launches only on steps vLLM's warm-up never
+    draws on, so ``kernel_warmup`` compiles them before the warm-up and no served step compiles one.
+
+    vLLM compiles V2's Gumbel-max draw in its dummy sampler run's default pass; on an IsoExec engine the decode
+    sampler serves that pass (``patch_vllm_v2_fused_sampler``), and the warm-up's other passes carry top-k/top-p
+    with no seed, which V2 hands to FlashInfer. A step the decode sampler hands back and FlashInfer does not take (a
+    per-request seed, a logits processor such as SkyRL's ``min_tokens`` on a request's first token, min_p, more
+    logprobs than 1) draws with ``_gumbel_sample_kernel``; one that also carries top-k/top-p (seeded, or beside a
+    greedy row) masks first with the Triton top-k/top-p kernels, which vLLM registers on ROCm and under speculative
+    decoding only. ``head``: the final stage's LM head; the sampled rows are its trimmed output (row stride: the padded
+    vocabulary) or V2's contiguous FP32 copy (row stride: the vocabulary). Outside a registry (tests, the trainer):
+    no-op."""
+    if not vllm_config.kernel_config.enable_jit_warmup:
+        return
+    from vllm.v1.sample.ops.topk_topp_sampler import register_top_k_top_p_warmups
+
+    _v2_gumbel_warmup().register_warmup(vocab_size=int(head.vocab),
+                                        logits_strides=(int(head.padded_vocab), int(head.vocab)),
+                                        use_fp64=bool(vllm_config.model_config.use_fp64_gumbel))
+    register_top_k_top_p_warmups()
+
+
 #: What the shard head's noise was verified against (tests/test_shard_sample_gpu.py): Triton's lowering of
 #: libdevice logf (major.minor) and the source of vLLM's Gumbel-max path (the functions below, hashed). Any
 #: other version declines the head at install, so a vLLM or Triton bump cannot silently change served bits.
@@ -1073,4 +1350,47 @@ def patch_vllm_v2_shard_sampler() -> bool:
     runner_cls.sample = sample
     runner_cls._isoexec_shard_sampler = True
     print("[ISOEXEC-SHARD-SAMPLER] Model Runner V2 vocab-parallel sampling head INSTALLED", flush=True)
+    return True
+
+
+def _local_kv_cache_tensors(config):
+    """``config`` with the KV cache tensors of layers this worker does not hold removed.
+
+    vLLM 0.33 projects the global KV cache groups onto a pipeline stage (``_project_kv_cache_groups_to_worker``)
+    and keeps a group none of whose layers is on the stage with its full ``UniformTypeKVCacheSpecs`` (models with
+    packed per-layer specs, e.g. DeepSeek V4.1), so the per-worker config lists tensors of other stages' layers and
+    the worker's ``allocate_kv_cache`` finds no group for them (``StopIteration``). Such a tensor names only
+    layers of no group of this worker; it is dropped. Every other tensor is kept unchanged (offsets and strides
+    are absolute), so a config without such tensors -- every single-stage config, every model without packed
+    group specs -- is returned as it was."""
+    held = {name for group in config.kv_cache_groups for name in group.layer_names}
+    kept = [t for t in config.kv_cache_tensors if any(name in held for name in t.layers)]
+    if len(kept) == len(config.kv_cache_tensors):
+        return config
+    mixed = [t for t in kept if not all(name in held for name in t.layers)]
+    if mixed:
+        raise ValueError(f"a KV cache tensor mixes held and foreign layers: {mixed[0].layers}")
+    config.kv_cache_tensors = kept
+    return config
+
+
+def patch_vllm_pp_kv_cache_tensors() -> bool:
+    """Wrap the engine core's ``get_kv_cache_configs`` with ``_local_kv_cache_tensors`` per worker (idempotent)."""
+    try:
+        from vllm.v1.engine import core
+    except Exception:  # pragma: no cover - vLLM absent
+        return False
+    original = getattr(core, "get_kv_cache_configs", None)
+    if original is None:
+        return False
+    if getattr(original, "_isoexec_orig", None) is not None:
+        return True
+    from functools import wraps
+
+    @wraps(original)
+    def wrapped(*args, **kwargs):
+        return [_local_kv_cache_tensors(config) for config in original(*args, **kwargs)]
+
+    wrapped._isoexec_orig = original
+    core.get_kv_cache_configs = wrapped
     return True

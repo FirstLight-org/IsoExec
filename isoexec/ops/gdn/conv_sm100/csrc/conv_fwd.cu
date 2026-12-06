@@ -44,7 +44,11 @@ __device__ __forceinline__ void emit(packv<T, CPTv> *dst, const float (&h3)[CPTv
                                      const float (&w2)[CPTv], const float (&w3)[CPTv],
                                      const float (&b)[CPTv]) {
   packv<T, CPTv> o;
-  if constexpr (RECIPE == 1 && CPTv % 2 == 0) {
+  // The packed-pair form below is disabled: with CUDA 13.0 ptxas the `mul.rn.f32x2` / `add.rn.f32x2` pair
+  // is emitted as FFMA2 (one rounding per tap instead of common.cuh's two), which departs from recipe v1
+  // whenever a product is inexact (FP32 taps off the BF16 grid, i.e. after the first optimizer step) and
+  // then disagrees with the decode kernel (update_fwd, scalar preact). Every path runs the scalar graph.
+  if constexpr (false && RECIPE == 1 && CPTv % 2 == 0) {
     // Recipe v1 on channel PAIRS with packed fp32 (`mul/add.rn.f32x2`, vec.cuh): two independent
     // IEEE RN operations per instruction, so every rounding point of common.cuh's graph is the same
     // and only the issue count halves. `expf` (libdevice) and `__fdividef` stay scalar per lane.
@@ -82,7 +86,7 @@ template <class T, class TW, int BT, int CPT, bool BIAS, int SILU, bool STATE, i
 __global__ __launch_bounds__(BT) void varlen_fwd(
     T *__restrict__ out, const T *__restrict__ x, const TW *__restrict__ w,
     const TW *__restrict__ bias, const int *__restrict__ cu, int nseq, int total, int D, int tile,
-    const __grid_constant__ StateMap sm) {
+    int64_t input_pitch, const __grid_constant__ StateMap sm) {
   const int a = blockIdx.x * tile;
   if (a >= total)
     return;
@@ -103,10 +107,10 @@ __global__ __launch_bounds__(BT) void varlen_fwd(
   }
 
   using vec = packv<T, CPT>;
-  const int64_t row = D / CPT;  // vector rows per token
+  const int64_t row = D / CPT, input_row = input_pitch / CPT;
   const auto *xp = reinterpret_cast<const vec *>(x) + c0 / CPT;
   auto *op = reinterpret_cast<vec *>(out) + c0 / CPT;
-  auto ld = [&](int t, float (&dst)[CPT]) { widen_vec<T, CPT>(xp[int64_t(t) * row], dst); };
+  auto ld = [&](int t, float (&dst)[CPT]) { widen_vec<T, CPT>(xp[int64_t(t) * input_row], dst); };
 
   int s = seq_of(cu, nseq, a);
   int start = cu[s], end = cu[s + 1];
@@ -257,7 +261,7 @@ __global__ __launch_bounds__(BT) void varlen_fwd(
         const int t = en - 3 + k;
         T v[CPT];
         if (t >= st) {
-          vec p = xp[int64_t(t) * row];
+          vec p = xp[int64_t(t) * input_row];
 #pragma unroll
           for (int j = 0; j < CPT; ++j)
             v[j] = p.v[j];
@@ -425,7 +429,7 @@ void launch_varlen(at::Tensor &out, const at::Tensor &x, const at::Tensor &w,
       reinterpret_cast<T *>(out.data_ptr()), reinterpret_cast<const T *>(x.data_ptr()),
       reinterpret_cast<const TW *>(w.data_ptr()),
       BIAS ? reinterpret_cast<const TW *>(bias->data_ptr()) : nullptr, cu.data_ptr<int>(), nseq,
-      total, D, tile, sm);
+      total, D, tile, x.stride(0), sm);
 }
 
 template <class T, class TW, int BT, int CPT, int RECIPE>

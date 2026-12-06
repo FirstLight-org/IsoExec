@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
+
 import torch
 from torch import nn
 
 
-def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
+def allocate_tensors(module: nn.Module, *, device: torch.device,
+                     parameter_banks: Iterable[Sequence[nn.Parameter]] = ()) -> None:
     """Allocate registered parameters and buffers using their current shapes.
 
     Registered names sharing one tensor still share one physical tensor. Dtype,
-    trainability, buffer values, and per-name persistence are preserved. Note
-    that this function does not constrain later registry changes.
+    trainability, the Parameter's Python attributes, buffer values, and per-name
+    persistence are preserved. A binding marks Parameters before allocation (for
+    example Megatron's ``allreduce`` / ``shared``, ``ep_replicated``, the per-step
+    EP gradient-sum group), and the allocated Parameter carries those marks.
+    Note that this function does not constrain later registry changes.
 
     Megatron's ``to_empty_if_meta_device`` delegates to ``Module._apply``. This
     materializes a tied embedding/head separately across submodules. See:
@@ -23,11 +29,26 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
     Args:
         module: Module to allocate tensors.
         device: Device where the tensor is allocated.
+        parameter_banks: Disjoint groups of named parameters to allocate as adjacent slices, in group order.
     """
-    if any(not parameter.is_meta for parameter in module.parameters()):
+    registered = set(module.parameters())
+    if any(not parameter.is_meta for parameter in registered):
         raise ValueError("Tensor allocation requires meta parameters")
 
     allocated: dict[torch.Tensor, torch.Tensor] = {}
+    for bank in parameter_banks:
+        if not bank:
+            continue
+        dtype = bank[0].dtype
+        if any(p not in registered or p.dtype != dtype or not p.is_contiguous() for p in bank):
+            raise ValueError("Parameter bank requires contiguous registered parameters of a common dtype")
+        sizes = [p.numel() for p in bank]
+        flat = torch.empty(sum(sizes), dtype=dtype, device=device)
+        for parameter, view in zip(bank, flat.split(sizes), strict=True):
+            if parameter in allocated:
+                raise ValueError("A parameter cannot occupy two bank slices")
+            allocated[parameter] = _carry(parameter, nn.Parameter(view.view_as(parameter),
+                                                                  requires_grad=parameter.requires_grad))
     for child in module.modules():
         for name, meta_param in child._parameters.items():
             if meta_param is None:
@@ -36,7 +57,8 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
             # only embedding/head tie now.
             tensor = allocated.get(meta_param)
             if tensor is None:
-                tensor = nn.Parameter(torch.empty_like(meta_param, device=device), requires_grad=meta_param.requires_grad)
+                tensor = _carry(meta_param, nn.Parameter(torch.empty_like(meta_param, device=device),
+                                                         requires_grad=meta_param.requires_grad))
                 allocated[meta_param] = tensor
             child._parameters[name] = tensor
 
@@ -50,3 +72,34 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
                 tensor = torch.empty_like(buffer, device=device) if buffer.is_meta else buffer.to(device=device)
                 allocated[buffer] = tensor
             child._buffers[name] = tensor
+
+
+def _carry(meta: nn.Parameter, allocated: nn.Parameter) -> nn.Parameter:
+    """``allocated`` with ``meta``'s Python attributes (its ``__dict__``; autograd hooks are not attributes)."""
+    allocated.__dict__.update(meta.__dict__)
+    return allocated
+
+
+def take_host_resident_buffers(module: nn.Module) -> list[tuple[nn.Module, str, torch.Tensor]]:
+    """Detach the meta buffers a module keeps in host memory (``HOST_RESIDENT_BUFFERS``: tables too large
+    for the device that kernels read through mapped host memory) before ``allocate_tensors``."""
+    taken = []
+    for child in module.modules():
+        for name in getattr(child, "HOST_RESIDENT_BUFFERS", ()):
+            buffer = child._buffers.get(name)
+            if buffer is not None and buffer.is_meta:
+                taken.append((child, name, buffer))
+                child._buffers[name] = None
+    return taken
+
+
+def place_host_resident_buffers(taken: list[tuple[nn.Module, str, torch.Tensor]]) -> None:
+    """Allocate each taken buffer as page-aligned host memory (an anonymous mapping the loader fills)."""
+    import mmap
+
+    for child, name, meta in taken:
+        nbytes = meta.numel() * meta.element_size()
+        mapping = mmap.mmap(-1, max(nbytes, mmap.PAGESIZE), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        tensor = torch.frombuffer(mapping, dtype=torch.uint8, count=nbytes).view(meta.dtype).view(meta.shape)
+        child.__dict__.setdefault("_host_mappings", {})[name] = mapping
+        child._buffers[name] = tensor

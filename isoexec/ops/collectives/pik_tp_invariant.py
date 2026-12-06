@@ -175,7 +175,7 @@ def select_trainer_transport(side: str = "TRAINER") -> str:
 
 
 # Which transport actually ran: a silent P2P->NCCL degradation costs latency with no other symptom.
-# impl_id stays `pik_tree` either way, since both transports evaluate the same tree.
+# The impl id is the recipe's either way, since both transports evaluate the same tree.
 def pik_transport_status() -> dict:
     """Counts of which transport pik's tree all-reduce ran on in THIS process.
 

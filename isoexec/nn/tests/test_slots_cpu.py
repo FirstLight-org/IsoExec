@@ -173,12 +173,12 @@ def test_the_row_parallel_seam_resolves_the_leaf_tree_at_every_tp(tp):
     assert seam.op == "collectives.row_parallel"
     assert attn.slots.resolved()["mm"].impl == "ref.mm" and seam.impl != "ref.mm"  # never mm under this id
     assert seam.fn is not attn.slots.mm
-    assert dict(seam.inputs) == {"tp": tp, "leaves": placement.leaves, "leaf_dtype": placement.leaf_dtype}
-    # The CPU reference retains ref.leaf_tree with no version; claiming pik_tree
+    assert dict(seam.inputs) == {"tp": tp, "leaves": placement.leaves, "leaf_dtype": "fp32"}
+    # The CPU reference retains ref.leaf_tree with no version; claiming policy_segtree
     # would falsely match the declared SM90 twin class.
     assert seam.provider == "ops.reference" and seam.version is None
     assert seam.impl == "ref.leaf_tree"
-    assert seam.impl != "pik_tree"
+    assert seam.impl != "policy_segtree"
 
 
 def test_an_unplaced_component_is_refused_by_the_inspection_walk():

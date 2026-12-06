@@ -76,6 +76,9 @@ struct FwdOut {
 
 FwdOut rms_forward(const Tensor &x, const std::optional<Tensor> &r, const std::optional<Tensor> &w,
                    double eps, int mode) {
+  // The RMS kernels have no no-weight instance (launch_rms_fwd takes modes 1..3, each reads w): refuse
+  // here, before any launch, as the public rms_norm / add_rms_norm do. (Gated norm has mode 0.)
+  TORCH_CHECK(w.has_value() && w->defined(), "norms_sm100: rms norm requires a weight (got None)");
   int64_t n = x.size(-1);
   const c10::cuda::CUDAGuard guard(x.device());
   Tensor x2 = rows(x, n, "x"), r2, w2 = weight(w, n);
@@ -98,6 +101,8 @@ FwdOut rms_forward(const Tensor &x, const std::optional<Tensor> &r, const std::o
 std::pair<Tensor, Tensor> rms_backward(const Tensor &dy, const Tensor &x, const Tensor &rstd,
                                        const Tensor &w, const Tensor &dres, int mode,
                                        int64_t max_bands) {
+  // launch_rms_bwd takes modes 1..2, each reads w: refuse a missing weight before any launch.
+  TORCH_CHECK(w.defined(), "norms_sm100: rms norm backward requires a weight (got None)");
   int64_t n = x.size(-1);
   const c10::cuda::CUDAGuard guard(x.device());
   activate(x);
@@ -251,6 +256,32 @@ Tensor rms_norm(const Tensor &x, const std::optional<Tensor> &w, double eps, boo
   return rms_forward(x, std::nullopt, w, eps, int(mode)).out;
 }
 
+std::vector<Tensor> dual_rms_round_scale(const Tensor &left, const Tensor &right, const Tensor &wl,
+                                          const Tensor &wr, double eps, bool save) {
+  TORCH_CHECK(left.dim() == 2 && right.dim() == 2 && left.size(0) == right.size(0),
+              "dual RMS expects two matrices with the same number of rows");
+  TORCH_CHECK(left.is_cuda() && right.device() == left.device() && wl.device() == left.device() &&
+              wr.device() == left.device(), "dual RMS tensors must be on the same CUDA device");
+  const c10::cuda::CUDAGuard guard(left.device());
+  const Tensor inputs[2] = {left, right}, weights[2] = {wl, wr};
+  Tensor x[2], w[2], y[2], unit[2], rstd[2];
+  for (int i = 0; i < 2; ++i) {
+    const int64_t n = inputs[i].size(1);
+    TORCH_CHECK(n > 0 && weights[i].dim() == 1 && weights[i].scalar_type() == at::kBFloat16,
+                "dual RMS expects nonempty feature dimensions and one BF16 weight vector per operand");
+    x[i] = rows(inputs[i], n, "x");
+    w[i] = weight(weights[i], n);
+    y[i] = at::empty(inputs[i].sizes(), inputs[i].options());
+    if (save) {
+      unit[i] = at::empty_like(y[i]);
+      rstd[i] = at::empty({inputs[i].size(0)}, inputs[i].options().dtype(at::kFloat));
+    }
+  }
+  if (left.size(0)) launch_dual_rms(x, w, y, unit, rstd, eps, save);
+  if (save) return {y[0],y[1],unit[0],unit[1],rstd[0],rstd[1]};
+  return {y[0],y[1]};
+}
+
 Tensor rms_norm_round_scale(const Tensor &x, const Tensor &w, double eps) {
   TORCH_CHECK(w.scalar_type() == at::kBFloat16, "norms_sm100.rms_norm_round_scale: bf16 weight");
   TORCH_CHECK(!(at::GradMode::is_enabled() && (x.requires_grad() || w.requires_grad())),
@@ -340,6 +371,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("RECIPE_VERSION") = 1;             // v1, the forward/backward recipe this package shipped
   m.attr("RECIPE_VERSIONS") = py::make_tuple(1, 2); // both declared forward recipes (plan.h)
   m.def("rms_norm", &rms_norm, py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("zero_centered"));
+  m.def("dual_rms_round_scale", &dual_rms_round_scale);
   m.def("rms_norm_round_scale", &rms_norm_round_scale, py::arg("x"), py::arg("weight"), py::arg("eps"));
   m.def("add_rms_norm", &add_rms_norm, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("eps"),
         py::arg("zero_centered"));

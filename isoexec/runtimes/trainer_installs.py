@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 
+from isoexec.core import load_timers
 from isoexec.ops.logprobs.temperature import temperature_divide
 
 if TYPE_CHECKING:
@@ -76,11 +77,16 @@ def apply_trainer_env(model_path: str | None) -> dict[str, str]:
 
 
 def enable_trainer_batch_invariant() -> bool:
-    """Install owned batch-invariant reductions and forward-scoped GEMMs."""
-    from isoexec.ops.mm.batch_invariant_install import install
+    """Install owned batch-invariant reductions and forward-scoped GEMMs, and compile the reductions' Triton kernels
+    for every operand class (``batch_invariant_install.warm``) before the model build, whose trainer preparation is
+    the ``train`` seal point."""
+    from isoexec.ops._dispatch import current_arch
+    from isoexec.ops.mm.batch_invariant_install import install, warm
     from isoexec.ops.mm.mm_fwd_scope import install_bmm_scope
 
     install()
+    if current_arch() != "sm90":    # SM90 keeps main's install: its reductions compile on first use
+        warm()
     install_bmm_scope()
     return True
 
@@ -142,6 +148,20 @@ def install_trainer_process(model_path: str, *, source: Any, raw_config: Mapping
     return installs
 
 
+def _trainer_timers_start() -> None:
+    from isoexec.core import load_timers
+
+    load_timers.mark("install_kernels")
+    load_timers.emit_at_exit("trainer")
+
+
+def _trainer_timers_end() -> None:
+    from isoexec.core import load_timers
+
+    load_timers.install_triton_listener()
+
+
+@load_timers.timed("trainer.install_kernels", before=_trainer_timers_start, after=_trainer_timers_end)
 def install_trainer_kernels(
     model_path: str | None = None,
     *,
@@ -150,6 +170,9 @@ def install_trainer_kernels(
     deterministic_attention_backward: bool = False,
 ) -> dict[str, Any]:
     """Perform the trainer's process-wide kernel installs once and return what was installed.
+
+    Timed as ``trainer.install_kernels`` (``core/load_timers``); the trainer's cold-start record is emitted after its
+    first backward, or at exit.
 
     ``source`` and ``raw_config`` (the effective HF config the model is built from) select the
     model whose GEMM census the installed GEMM providers report coverage against; ``model_path`` labels it. A process

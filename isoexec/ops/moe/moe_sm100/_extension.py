@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from isoexec.ops.build_cache import DIAGNOSTIC_FLAGS, build_sm100_extension, sm100_profile_digest
+from isoexec.ops.build_cache import DIAGNOSTIC_FLAGS, SM100_COMMON, build_sm100_extension, sm100_profile_digest
 
 SOURCES = ("bindings.cpp", "experts.cu", "route.cu")
 
@@ -17,6 +17,7 @@ def extension():
         include_csrc=True,
         include_cccl=True,
         include_cutlass=True,
+        extra_sources=(SM100_COMMON,),
         extra_cuda_flags=DIAGNOSTIC_FLAGS,
     )
 
@@ -26,4 +27,4 @@ def profile_digest() -> str:
     """Flags + CUTLASS identity + source bytes: the identity of the compiled program."""
     from pathlib import Path
 
-    return sm100_profile_digest("moe", Path(__file__).parent / "csrc", extra_cuda_flags=DIAGNOSTIC_FLAGS)
+    return sm100_profile_digest("moe", Path(__file__).parent / "csrc", extra_sources=(SM100_COMMON,), extra_cuda_flags=DIAGNOSTIC_FLAGS)

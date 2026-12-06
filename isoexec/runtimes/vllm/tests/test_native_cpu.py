@@ -12,7 +12,7 @@ import torch
 
 from isoexec.compiler.realization.tests import test_weights_cpu
 from isoexec.compiler.source import ModelSource
-from isoexec.runtimes.vllm import registration, scoring_temperature
+from isoexec.runtimes.vllm import prefix_keys, registration, scoring_temperature
 from isoexec.runtimes.vllm.model import VllmModel
 from isoexec.runtimes.vllm.tests import _gdn_fixtures, test_definition_cpu
 
@@ -68,6 +68,10 @@ def native_registry(monkeypatch, vllm_config):
     vllm_config.model_config.model = "configured/checkpoint"
 
     monkeypatch.setattr(native, "install_arch_impls", dict)
+    # production_bindings selects the sm90 op table on any host. The engine's segment-tree GEMM provider then
+    # builds and self-checks its CUDA extension on the live device, which must be an sm90 GPU, and patches
+    # vLLM's batch-invariant matmul for the whole process; it has its own tests (isoexec/ops/mm/mm_sm90).
+    monkeypatch.setattr(import_module("isoexec.ops.mm.segtree"), "install_mm_segtree", lambda: False)
     return models, configs
 
 
@@ -250,3 +254,71 @@ def test_native_registration_piecewise_selects_breakable_graphs(native_registry,
     monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
     with pytest.raises(ValueError, match="requires VLLM_USE_BREAKABLE_CUDAGRAPH=1"):
         registration.register_native(model_source, raw, checkpoint="checkpoint", cudagraph_mode="FULL_AND_PIECEWISE")
+
+
+def test_native_registration_applies_engine_settings_the_model_declares(native_registry, qwen_config, model_source,
+                                                                         monkeypatch):
+    raw = json.loads(qwen_config.to_json_string())
+    pinned = registration.register_native(model_source, raw, checkpoint="checkpoint",
+                                          engine_kwargs={"block_size": 64})
+    assert pinned["attention_backend"] == "CUSTOM" and pinned["enable_chunked_prefill"] is False
+    assert pinned["block_size"] == 64 and "kv_cache_dtype" not in pinned
+
+    meta = model_source.build_meta(raw)
+    declared = {"enable_chunked_prefill": True, "attention_backend": None, "kv_cache_dtype": "fp8_ds_mla",
+                "block_size": 128}
+    monkeypatch.setattr(type(meta), "engine_settings", lambda self: declared, raising=False)
+    monkeypatch.setattr(ModelSource, "build_meta", lambda self, config: meta)
+    kwargs = registration.register_native(model_source, raw, checkpoint="checkpoint",
+                                          engine_kwargs={"attention_backend": "FLASH_ATTN", "block_size": 64})
+    assert kwargs["enable_chunked_prefill"] is True and kwargs["kv_cache_dtype"] == "fp8_ds_mla"
+    assert kwargs["block_size"] == 128 and "attention_backend" not in kwargs
+    # The engine contract itself is not model-selectable.
+    monkeypatch.setattr(type(meta), "engine_settings", lambda self: {"enable_prefix_caching": True})
+    with pytest.raises(ValueError, match="not model-selectable"):
+        registration.register_native(model_source, raw, checkpoint="checkpoint")
+
+
+PREFIX_DECLARED = {"enable_chunked_prefill": True, "attention_backend": None, "kv_cache_dtype": "fp8_ds_mla",
+                   "block_size": 128}
+
+
+@pytest.mark.parametrize("asked,keyed,want", [
+    (None, True, True), (True, True, True), (False, True, False),            # the model's key: the caller decides
+    (None, False, False), (True, False, False), (False, False, False),       # no key: off, whatever was asked
+])
+def test_registration_turns_prefix_caching_on_only_under_a_declared_key(native_registry, qwen_config,
+                                                                        model_source, monkeypatch, capsys,
+                                                                        asked, keyed, want):
+    raw = json.loads(qwen_config.to_json_string())
+    meta = model_source.build_meta(raw)
+    monkeypatch.setattr(type(meta), "engine_settings", lambda self: dict(PREFIX_DECLARED), raising=False)
+    if keyed:
+        monkeypatch.setattr(type(meta), "engine_prefix_cache_key", lambda self: (lambda p, s, e: None), raising=False)
+    monkeypatch.setattr(ModelSource, "build_meta", lambda self, config: meta)
+    engine_kwargs = {} if asked is None else {"enable_prefix_caching": asked}
+    kwargs = registration.register_native(model_source, raw, checkpoint="checkpoint", engine_kwargs=engine_kwargs)
+    assert kwargs["enable_prefix_caching"] is want
+    out = capsys.readouterr().out
+    assert (prefix_keys.PREFIX_CACHING_NOT_DECLARED in out) == (bool(asked) and not keyed)
+    assert "GDN composition" not in out            # the GDN gate is not asked about a model with its own caches
+
+
+def test_registration_leaves_models_without_their_own_caches_to_the_gdn_gate(native_registry, qwen_config,
+                                                                             model_source):
+    raw = json.loads(qwen_config.to_json_string())
+    kwargs = registration.register_native(model_source, raw, checkpoint="checkpoint",
+                                          engine_kwargs={"enable_prefix_caching": True})
+    assert kwargs["enable_prefix_caching"] is False            # unchanged: the default composition resumes nothing
+
+
+def test_native_registration_keeps_vllm_from_quantizing_a_self_decoding_checkpoint(native_registry, qwen_config,
+                                                                                    model_source):
+    raw = json.loads(qwen_config.to_json_string())
+    assert "quantization_config" not in registration.register_native(
+        model_source, raw, checkpoint="checkpoint")["hf_overrides"]
+    encoded = {**raw, "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32]}}
+    kwargs = registration.register_native(model_source, encoded, checkpoint="checkpoint")
+    assert kwargs["hf_overrides"]["quantization_config"] is None
+    # the package still reads the stored encoding declaration
+    assert kwargs["additional_config"]["isoexec"]["raw_model_config"]["quantization_config"]["quant_method"] == "fp8"

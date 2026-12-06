@@ -102,6 +102,54 @@
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
+    },
+    {
+      "path": "ops/attention/varlen_backend.py",
+      "prefix": "vllm.v1.kv_cache_interface",
+      "category": "c",
+      "reason": "The KVCacheSpec type the CUSTOM backend's spec hooks take and return when vLLM plans the cache pages. Plumbing for the same registration."
+    },
+    {
+      "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",
+      "prefix": "vllm.v1.kv_cache_interface",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Builds the engine's own FullAttentionSpec so the test drives vLLM's real cache-planning caller."
+    },
+    {
+      "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",
+      "prefix": "vllm.v1.worker.utils",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Calls vLLM's own customize_attention_spec / select_common_block_size, the caller whose block selection the backend must satisfy."
+    },
+    {
+      "path": "ops/logprobs/logprobs_sm90/tests/test_shard_sample_gpu.py",
+      "prefix": "vllm.v1.worker.gpu.sample",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. The gathered reference is vLLM's gumbel sampler and rank kernel; the sharded path must equal it."
+    },
+    {
+      "path": "ops/moe/tests/ep_matrix_gpu.py",
+      "prefix": "megatron.core.parallel_state",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Megatron's RankGenerator builds the dense and expert groups, so the EP mesh under test is Megatron's own."
+    },
+    {
+      "path": "ops/moe/tests/test_ep_mesh_dispatch_cpu.py",
+      "prefix": "megatron.core.parallel_state",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Megatron's RankGenerator builds the dense and expert groups, so the EP mesh under test is Megatron's own."
+    },
+    {
+      "path": "ops/attention/deepseek_v41_cache_sm100/ops.py",
+      "prefix": "megatron.core.parallel_state",
+      "category": "c",
+      "reason": "Reads the trainer's TP degree when Megatron's model parallel state is initialized, to admit or refuse the non-default cudnn sparse-attention backward. Plumbing; no numerics."
+    },
+    {
+      "path": "ops/kda/glm_sm100/engine.py",
+      "prefix": "vllm.model_executor.layers.mamba.checkpoint",
+      "category": "c",
+      "reason": "vLLM's prefix-cache checkpoint exporter copies the pre-convolution windows into the vLLM-owned Mamba pages it allocated. Plumbing for vLLM's prefix caching; the recurrence state is published by our kernel."
     }
   ]
 }

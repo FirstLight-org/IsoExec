@@ -138,7 +138,9 @@ def varlen(
         has_initial_state = has_initial_state.to(dtype=torch.bool).contiguous()
         if cache_indices.shape[0] < nseq or has_initial_state.shape[0] < nseq:
             raise ValueError("conv_sm100: cache_indices/has_initial_state shorter than the batch")
-    xa = _aligned(x)
+    # Output-backed calls retain the existing input snapshot and alias checks.
+    # A packed projection can otherwise be read in place at its token pitch.
+    xa = x if out is None and _rows_aligned(x) else _aligned(x)
     if out is not None and out.data_ptr() == x.data_ptr():
         # Forward is not in-place safe and never was: a tile reads three halo rows belonging to the
         # previous tile and, when it owns a sequence's cache line, reads that sequence's last three
@@ -147,7 +149,7 @@ def varlen(
         # rather than racing.
         raise ValueError("conv_sm100: varlen cannot write into its own input (out aliases x)")
     dst = out if out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0 and out.dtype == x.dtype else None
-    y = dst if dst is not None else torch.empty_like(xa)
+    y = dst if dst is not None else torch.empty(x.shape, device=x.device, dtype=x.dtype)
     if T == 0 or nseq <= 0:
         return y if out is None else out
     cfg = tuple(plan) if plan else fwd_plan(T, D)
@@ -162,9 +164,9 @@ def varlen(
     return y
 
 
-def decode_plan(N: int, D: int = 2048) -> tuple[int, int]:
+def decode_plan(N: int, D: int = 2048, *, packed_fp32_taps: bool = False) -> tuple[int, int]:
     """(threads per block, channels per thread) for the decode kernel."""
-    if N < 64:
+    if packed_fp32_taps or N < 64:
         return 128, 2
     return 32, 8
 
@@ -188,7 +190,15 @@ def update(
     rec = _recipe(recipe)
     N, D = x.shape
     if threads is None or cpt is None:
-        dt, dc = decode_plan(N, D)
+        # In a packed (channel, tap) BF16 window with FP32 weights the 2-channel
+        # path needs fewer live tap values per thread. Both plans own 256 channels
+        # per CTA and use the same four multiply/add and activation decisions.
+        packed_fp32_taps = (
+            threads is None and cpt is None and rec == RECIPE_VERSION and
+            x.dtype == torch.bfloat16 and weight.dtype == torch.float32 and
+            conv_state.stride()[-2:] == (WIDTH - 1, 1)
+        )
+        dt, dc = decode_plan(N, D, packed_fp32_taps=packed_fp32_taps)
         threads = dt if threads is None else threads
         cpt = dc if cpt is None else cpt
     if D % cpt:

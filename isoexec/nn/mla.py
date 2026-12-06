@@ -121,6 +121,7 @@ class LatentAttention(Component):
         #: Local activation head count; the global one until apply_placement narrows it.
         self.heads_local = heads
 
+        self._region_out_features = q_lora_rank + heads * self.head_dim + kv_lora_rank + qk_rope_head_dim
         dtype = torch_dtype(HELD_DTYPE)
         shapes: tuple[tuple[str, tuple[int, ...]], ...] = (
             ("q_down", (q_lora_rank, hidden)),
@@ -184,6 +185,14 @@ class LatentAttention(Component):
             ),
         )
 
+    @property
+    def region_out_features(self) -> int:
+        """The declared output width of this component's column-parallel GEMM region: the sum of the LOGICAL
+        output widths of the projections its ``mm`` site serves (q_down, q_up and kv_down), packed or not, on every rank and on trainer
+        and engine alike. It is what the schedule policy's occupancy reads (``ops/mm/mm_sm100/segments.schedule``);
+        a rank's shard and a pack's alias never enter it."""
+        return self._region_out_features
+
     def facts(self) -> Mapping[str, Any]:
         return {
             "kind": "mla",
@@ -227,7 +236,7 @@ class LatentAttention(Component):
         self.slots.row_parallel = seams.row_parallel()
 
         # Stateless arithmetic, through the family facades. Arch selection happens here.
-        self.slots.mm = self.bind_op("mm", site=f"{site}.projections")
+        self.slots.mm = self.bind_op("mm", site=f"{site}.projections", facts={"out_features": self.region_out_features})
         # Width selects an admitted kernel; model configuration already records the shape.
         def latent_norm(role: str, width: int) -> BoundOp:
             return self.bind_op(

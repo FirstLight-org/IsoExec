@@ -243,7 +243,11 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
     //: round trip on the issue path of every KV tile.
     __shared__ int key_slots[MAX_KEY_SLOTS];
     __shared__ __align__(8) uint64_t loaded_q, loaded_k[KV], loaded_v[KV];
-    __shared__ __align__(8) uint64_t query_ready, keys_ready[KV], values_ready[KV];
+    // Both CTAs' K/V copies complete on rank 0's loaded_k / loaded_v barrier.
+    // Rank 0 arms it for the pair's bytes and waits before issuing the MMA.
+    // A partial V tile must zero rows beyond seqused_k. Its CTA-local load and
+    // generic-proxy writes are published separately through values_ready.
+    __shared__ __align__(8) uint64_t query_ready, loaded_tail, values_ready;
     __shared__ __align__(8) uint64_t qk_done[KV], pv_done[KV];
     __shared__ __align__(8) uint64_t statistics_ready[KV];
     __shared__ __align__(8) uint64_t probabilities_low[KV], probabilities_ready[KV];
@@ -302,12 +306,13 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
         asm volatile("mbarrier.init.shared::cta.b64 [%0],2;" :: "r"(shared_address(&query_ready)));
         // One elected lane per correction warp, both CTAs: 4 x 2.
         asm volatile("mbarrier.init.shared::cta.b64 [%0],8;" :: "r"(shared_address(&output_ready)));
+        // A partial value tile: this CTA's own copy, then one release arrival from each CTA's publisher.
+        asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" :: "r"(shared_address(&loaded_tail)));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0],2;" :: "r"(shared_address(&values_ready)));
         #pragma unroll
         for (int j = 0; j < KV; ++j) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" :: "r"(shared_address(&loaded_k[j])));
             asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" :: "r"(shared_address(&loaded_v[j])));
-            asm volatile("mbarrier.init.shared::cta.b64 [%0],2;" :: "r"(shared_address(&keys_ready[j])));
-            asm volatile("mbarrier.init.shared::cta.b64 [%0],2;" :: "r"(shared_address(&values_ready[j])));
             // One retire barrier per KV slot: each generation is armed exactly once per slot cycle
             // and waited exactly once, so `try_wait.parity` can never meet a producer that has
             // advanced an EVEN number of generations. The UMMA commit
@@ -357,6 +362,16 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
     };
 #endif /* GQA_D256_FOLD */
 
+    //: Keys of tile ordinal `g` below `seqused_k`. A tile with fewer than KEY_TILE is PARTIAL: its
+    //: value rows at or past `seqused_k` are unwritten cache slots and are zeroed before the PV.
+    auto valid_of = [&](int g) {
+#ifndef GQA_D256_FOLD
+        return min(KEY_TILE, max(0, sc.used - (sc.seg_begin + g * KEY_TILE)));
+#else /* GQA_D256_FOLD */
+        return min(KEY_TILE, max(0, sc.used - key_base_of(g)));
+#endif /* GQA_D256_FOLD */
+    };
+
     //: Every read of `sc` below sits INSIDE the block that uses it, so no item scalar is live across
     //: a role boundary. Segments are consumed in ascending order and an item holds exactly one, so
     //: the tile ordinal is the only thing the TMA pipeline needs to know about the item's shape:
@@ -394,8 +409,9 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
         #pragma unroll 1
         for (int g = 0; g < 2; ++g) {
             if (g >= total) break;
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;"
-                         :: "r"(shared_address(&loaded_k[g])), "r"(64 * DIM256 * 2) : "memory");
+            if (rank == 0)
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;"
+                             :: "r"(shared_address(&loaded_k[g])), "r"(2 * 64 * DIM256 * 2) : "memory");
             // The key-slot cache is published by the cluster join that follows tcgen05.alloc, which
             // every role passes before its steady state; these two copies precede it, so they read
             // the address function directly.
@@ -404,10 +420,11 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
 #else /* GQA_D256_FOLD */
             const int ks = key_slot_256(p, req, key_base_of(g));
 #endif /* GQA_D256_FOLD */
+            const uint32_t pair_barrier = rank0_address(&loaded_k[g]);
             #pragma unroll
             for (int chunk = 0; chunk < 4; ++chunk)
-                load_tile(mapk, s.k[g] + chunk * 64 * 64, &loaded_k[g], chunk, kv_head,
-                          ks + rank * 64);
+                load_tile_pair(mapk, s.k[g] + chunk * 64 * 64, pair_barrier, chunk, kv_head,
+                               ks + rank * 64);
         }
     }
     if (thread < 32)
@@ -450,6 +467,7 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
         };
         if (thread == SUBMIT_THREAD) {
             const int kv_head = sc.kv_head;
+            int tails = 0;
             // FA4 load order: K0, K1, V0, K2, V1, ..., Vlast, across the whole item.
             for (int ordinal = (total > 1 ? 2 : 1); ordinal < 2 * total; ++ordinal) {
                 const bool is_key = (ordinal & 1) != 0 && ordinal < 2 * total - 1;
@@ -459,82 +477,87 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
                 if (is_key) {
                     // Retire the QK that read this slot's K before overwriting it.
                     if (g >= KV) bar_wait(&qk_done[slot], (cycle - 1) & 1);
-                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;"
-                                 :: "r"(shared_address(&loaded_k[slot])), "r"(64 * DIM256 * 2)
-                                 : "memory");
+                    // The leader arms the pair's bytes. Its order against the PEER's copy is free
+                    // (CUTLASS's PipelineTmaUmma leaves it free too: the leader arms, both issue).
+                    if (rank == 0)
+                        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;"
+                                     :: "r"(shared_address(&loaded_k[slot])),
+                                        "r"(2 * 64 * DIM256 * 2) : "memory");
+                    const uint32_t pair_barrier = rank0_address(&loaded_k[slot]);
                     #pragma unroll
                     for (int chunk = 0; chunk < 4; ++chunk)
-                        load_tile(mapk, s.k[slot] + chunk * 64 * 64, &loaded_k[slot], chunk,
-                                  kv_head, ks + rank * 64);
+                        load_tile_pair(mapk, s.k[slot] + chunk * 64 * 64, pair_barrier, chunk,
+                                       kv_head, ks + rank * 64);
                 } else {
                     if (g >= KV) bar_wait(&pv_done[slot], (cycle - 1) & 1);
-                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;"
-                                 :: "r"(shared_address(&loaded_v[slot])), "r"(128 * 128 * 2)
-                                 : "memory");
                     // This CTA owns features [rank*128, rank*128+128) of the 256: chunks rank*2 and
                     // rank*2 + 1 of the four 64-feature chunks the tensor map exposes.
-                    #pragma unroll
-                    for (int chunk = 0; chunk < 2; ++chunk)
-                        load_tile(mapv, s.v[slot] + chunk * 128 * 64, &loaded_v[slot],
-                                  rank * 2 + chunk, kv_head, ks);
+                    if (valid_of(g) < KEY_TILE) {
+                        //: A partial tile: a CTA-local copy this CTA's publisher zeroes and releases.
+                        //: Rank 0 still completes this generation of `loaded_v[slot]` (which nobody
+                        //: waits), so the slot barrier's parity stays `(g / KV) & 1` for every tile.
+                        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;"
+                                     :: "r"(shared_address(&loaded_tail)), "r"(128 * 128 * 2)
+                                     : "memory");
+                        #pragma unroll
+                        for (int chunk = 0; chunk < 2; ++chunk)
+                            load_tile(mapv, s.v[slot] + chunk * 128 * 64, &loaded_tail,
+                                      rank * 2 + chunk, kv_head, ks);
+                        if (rank == 0) arrive_local(&loaded_v[slot]);
+                        ++tails;
+                    } else {
+                        if (rank == 0)
+                            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;"
+                                         :: "r"(shared_address(&loaded_v[slot])),
+                                            "r"(2 * 128 * 128 * 2) : "memory");
+                        const uint32_t pair_barrier = rank0_address(&loaded_v[slot]);
+                        #pragma unroll
+                        for (int chunk = 0; chunk < 2; ++chunk)
+                            load_tile_pair(mapv, s.v[slot] + chunk * 128 * 64, pair_barrier,
+                                           rank * 2 + chunk, kv_head, ks);
+                    }
                 }
             }
         } else if (thread >= PUBLISH_THREAD && thread < PUBLISH_THREAD + 32) {
             const int lane = thread - PUBLISH_THREAD;
-            // Fixed publication order Q, K0, K1, V0, K2, V1, ...: because ONE thread publishes in
-            // this order, values_ready[slot] for tile g transitively implies K(g+1) has landed, so
-            // the MMA issuer waits only on values_ready in the steady state.
+            // Q once per item, then only the PARTIAL value tiles (in tile order).
             if (lane == 0) {
                 bar_wait(&loaded_q, 0);
-                arrive_cluster(&query_ready);
-                bar_wait(&loaded_k[0], 0);
-                arrive_cluster(&keys_ready[0]);
+                arrive_cluster_release(&query_ready);
             }
-            for (int ordinal = 1; ordinal < 2 * total; ++ordinal) {
-                const bool is_key = (ordinal & 1) != 0 && ordinal < 2 * total - 1;
-                const int g = is_key ? (ordinal + 1) / 2 : (ordinal - 1) / 2;
-                const int slot = g % KV, phase = (g / KV) & 1;
-                if (is_key) {
-                    if (lane == 0) {
-                        bar_wait(&loaded_k[slot], phase);
-                        arrive_cluster(&keys_ready[slot]);
-                    }
-                    continue;
-                }
-                if (lane == 0) bar_wait(&loaded_v[slot], phase);
+            int tails = 0;
+            for (int g = 0; g < total; ++g) {
+                const int valid = valid_of(g);
+                if (valid == KEY_TILE) continue;
+                const int slot = g % KV;
+                if (lane == 0) bar_wait(&loaded_tail, tails & 1);
+                ++tails;
                 __syncwarp();
                 // Keys at or past seqused_k are unwritten cache slots. Their probabilities are
                 // exactly +0.0, but 0 * NaN is NaN, so the value rows they would feed the PV MMA are
                 // zeroed here instead of being trusted. Only a segment's last tile can be partial.
                 // With the feature split each CTA zeroes the 128 features it owns.
-                const int valid = min(KEY_TILE,
-#ifndef GQA_D256_FOLD
-                                      max(0, sc.used - (seg_begin + g * KEY_TILE)));  // logical
-#else /* GQA_D256_FOLD */
-                                      max(0, sc.used - key_base_of(g)));  // logical
-#endif /* GQA_D256_FOLD */
-                if (valid < KEY_TILE) {
-                    const int words = (KEY_TILE - valid) * 64;   // 64 features per chunk row
-                    #pragma unroll 1
-                    for (int chunk = 0; chunk < 2; ++chunk) {
-                        uint16_t* rows = s.v[slot] + chunk * 128 * 64 + valid * 64;
-                        for (int i = lane * 8; i < words; i += 32 * 8)
-                            *reinterpret_cast<uint4*>(rows + i) = make_uint4(0, 0, 0, 0);
-                    }
+                const int words = (KEY_TILE - valid) * 64;   // 64 features per chunk row
+                #pragma unroll 1
+                for (int chunk = 0; chunk < 2; ++chunk) {
+                    uint16_t* rows = s.v[slot] + chunk * 128 * 64 + valid * 64;
+                    for (int i = lane * 8; i < words; i += 32 * 8)
+                        *reinterpret_cast<uint4*>(rows + i) = make_uint4(0, 0, 0, 0);
                 }
                 // The consumer is the rank-0 MMA thread, which may be in the OTHER CTA, so the fence
                 // and the arrival are both cluster-scoped.
                 fence_async_cluster();
                 __syncwarp();
-                if (lane == 0) arrive_cluster_release(&values_ready[slot]);
+                if (lane == 0) arrive_cluster_release(&values_ready);
             }
         } else if (thread == MMA_THREAD && rank == 0) {
-            bar_wait(&query_ready, 0);
+            bar_wait_cluster(&query_ready, 0);
 #ifdef GQA_D256_FOLD
             //: (segment, tile in segment) carried incrementally: the accumulator RESET is at every
             //: SEGMENT start (an item may hold a run of segments in this build).
             int seg_j = 0, seg_u = 0;
 #endif /* GQA_D256_FOLD */
+            int tails = 0;
             for (int g = 0; g < total; ++g) {
                 // QK(g) in the prologue, then one QK ahead per tile. The score slot QK(g+1) writes
                 // is the one PV(g-1) read: the issuer waited `probabilities_ready[(g-1)&1]` one
@@ -544,7 +567,8 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
                     const int u = g + ahead;
                     if (u >= total) continue;
                     const int slot = u % KV, phase = (u / KV) & 1;
-                    bar_wait(&keys_ready[slot], phase);
+                    bar_wait(&loaded_k[slot], phase);
+                    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
                     qk_sequence256(tmem + uint32_t(slot * 128), descriptor(s.q, false),
                                    descriptor(s.k[slot], false), qk_instruction);
                     commit_pair(&qk_done[slot]);
@@ -555,8 +579,9 @@ __global__ __launch_bounds__(THREADS_256, 1) void gqa_leaf_d256(
                 // warps, which published it with fence::before_thread_sync.
                 asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
                 bar_wait(&output_ready, g & 1);
+                if (valid_of(g) < KEY_TILE) bar_wait_cluster(&values_ready, tails++ & 1);
+                else bar_wait(&loaded_v[slot], phase);
                 asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-                bar_wait_cluster(&values_ready[slot], phase);
                 const uint32_t probability = tmem + uint32_t(slot * 128);
                 const uint64_t values = descriptor(s.v[slot], true);
 #ifndef GQA_D256_FOLD

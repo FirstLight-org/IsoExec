@@ -231,6 +231,51 @@ def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torc
         out.copy_(node)
         return out
 
+    if sched == "sm100dg":
+        from isoexec.ops.mm.deepgemm_sm100 import segtree
+
+        if not _on_sm100() or leaf_dtype != torch.float32 or m_leaves not in (1, 2, 4, 8):
+            raise ValueError("the SM100 on-chip row tree requires 1, 2, 4 or 8 FP32 leaves")
+        if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or out.dtype not in (torch.float32, torch.bfloat16):
+            raise TypeError("the SM100 on-chip row tree requires BF16 operands and a BF16 or FP32 root")
+        if not segtree.serves(N, x.shape[1], m_leaves) or x.shape[1] != leaf_k * m_leaves:
+            raise ValueError("unsupported SM100 on-chip row-tree geometry")
+        # Same ascending tcgen05 K16 chains and adjacent FP32 tree. Store the root straight to
+        # the caller's BF16 output or FP32 peer-visible transport buffer.
+        return segtree.leaf_linear(_sm100_operand(x), _sm100_operand(w), m_leaves,
+                                   out_dtype=out.dtype, out=out, mutable_weight=True)
+
+    if sched != "sm100seg" and sched != "sm90seg" and _on_sm100():
+        raise ValueError(f"pik: the Triton leaf schedule {sched!r} is not a Blackwell schedule; the leaf tree is "
+                         f"produced by the sm100 segment-tree GEMM (sm100seg) there")
+
+    if sched == "sm100seg":
+        # ops/mm/mm_sm100 (Blackwell): each segment one ascending tcgen05 K16 chain from zero over its leaf_k
+        # slice, FP32, mm_sm100's own adjacent tree over them, rounded once where the root is stored.
+        from isoexec.ops.mm.mm_sm100 import ops as mm100
+
+        if M == 0:
+            return out
+        x, w = _sm100_operand(x), _sm100_operand(w)
+        wt = w.t()
+        if leaf_dtype == torch.bfloat16:
+            raise ValueError("pik: a bf16-leaf tree is not a Blackwell program; the row-parallel recipe keeps FP32 "
+                             "partial sums and rounds once at the root")
+        if out.dtype == torch.bfloat16:
+            return mm100.run_plan(x, wt, _sm100_tree_plan(M, x.shape[1], N, m_leaves), out=out)
+        plan = _sm100_root_plan(M, x.shape[1], N, m_leaves)
+        if plan.groups == 1:
+            return mm100.run_plan(x, wt, plan, out=out, root_dtype=torch.float32)
+        # an fp32 node from a cut launch: the groups' fp32 subtree roots, folded by the tree-reduce launch
+        from .codegen import tree_reduce_kernel
+
+        p = _workspace(plan.groups, M, N, x.device, dtype=torch.float32)
+        mm100.run_plan(x, wt, plan, workspace=p, combine=False)
+        n_elem = M * N
+        launch(tree_reduce_kernel(plan.groups, in_bf16=False, out_bf16=False),
+               (triton.cdiv(n_elem, 1024),), p, out, n_elem, p.stride(0), BLOCK=1024, num_warps=4)
+        return out
+
     if sched == "fused":
         from .codegen import fused_tree_kernel
 
@@ -333,6 +378,112 @@ def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
     return (m_leaves in (1, 2, 4, 8) and leaf_k % seg.EXECUTION_ALIGN == 0 and sm90.available())
 
 
+def _on_sm100() -> bool:
+    """Whether the leaf tree is produced on Blackwell, where the segment-tree GEMM is its one producer."""
+    try:
+        from isoexec.ops._dispatch import current_arch
+
+        return current_arch() == "sm100"
+    except Exception:  # noqa: BLE001 -- no arch resolved (a CPU-only import)
+        return False
+
+
+def _sm100seg_refusal(x, w, m_leaves: int, leaf_k: int) -> str | None:
+    """Why the sm100 segment-tree GEMM cannot produce this leaf tree, or ``None`` when it can: bf16 2-D operands,
+    a power of two (at most 32) of local segments of whole K16 blocks, a weight at least one tile wide with whole 16-byte rows."""
+    from isoexec.ops.mm.mm_sm100 import segments as seg
+
+    K, N = x.shape[1], w.shape[0]
+    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or x.dim() != 2 or w.dim() != 2:
+        return f"operands must be 2-D bf16 (got {x.dtype} {tuple(x.shape)}, {w.dtype} {tuple(w.shape)})"
+    if m_leaves not in (1, 2, 4, 8, 16, 32):
+        return f"{m_leaves} local segments (a power of two up to 32 is compiled)"
+    if not seg.execution_supported(K, N, leaf_k) or N % seg.PITCH_ALIGN_N:
+        return (f"K_local={K}, N={N}, leaf_k={leaf_k}: a leaf is whole {seg.EXECUTION_ALIGN}-term blocks and the "
+                f"weight at least {seg.DECODE_TILE_N} columns, a multiple of {seg.PITCH_ALIGN_N}")
+    return None
+
+
+def _sm100_operand(t: torch.Tensor) -> torch.Tensor:
+    """The operand as the leaf reads it: row-major, dense along K, 16-byte aligned. A strided or offset view is
+    copied (bytes move; the leaf tree does not)."""
+    if t.stride(1) == 1 and t.stride(0) == t.shape[1] and t.data_ptr() % 16 == 0:
+        return t
+    return torch.empty(t.shape, dtype=t.dtype, device=t.device).copy_(t)
+
+
+def _resident_leaf_wave(rows, width, leaves, leaf_k, sm_count):
+    """Use the resident tree when two independent K partitions cannot fit in one wave
+    (``segments.resident_leaf_wave``)."""
+    from isoexec.ops.mm.mm_sm100 import segments as seg
+
+    return seg.resident_leaf_wave(rows, width, leaves, leaf_k, sm_count)
+
+
+def _sm100_cut(M: int, N: int, split: int) -> tuple[str, int]:
+    """(tile family, CTA groups) for an FP32 tree of ``split`` segments: ``segments.cut_for``'s rule with the waves a
+    tile needs counted (a 128 x 64 launch that needs two waves runs its chain twice as long)."""
+    from isoexec.ops.mm.mm_sm100 import segments as seg
+
+    slots = seg.TARGET_SM_COUNT // 2
+    best = None
+    for fam in ("narrow", "wide"):
+        bm, bn, ctas = seg._TILE_GEOM[fam]
+        items = -(-M // (bm * ctas)) * -(-N // bn)
+        groups = 1
+        while groups * 2 <= min(split, 8) and groups * 2 * items <= slots:
+            groups *= 2
+        waves = -(-items * groups // slots)
+        cost = waves * (split // groups) * seg._CUT_STEP_NS[fam]
+        if best is None or cost < best[0]:
+            best = (cost, fam, groups)
+    return best[1], best[2]
+
+
+def _sm100_root_plan(M: int, K: int, N: int, m_leaves: int):
+    """Select the kernel that publishes a rank's FP32 subtree root. A narrow CTA pair
+    publishes one or two segments in a single launch while it fits within two waves.
+    """
+    from isoexec.ops.mm.mm_sm100 import segments as seg
+
+    if m_leaves > 2:
+        return _sm100_tree_plan(M, K, N, m_leaves)
+    bm, bn, ctas = seg._TILE_GEOM["narrow"]
+    items = -(-M // (bm * ctas)) * -(-N // bn)
+    name = seg._CONFIGS.get(("narrow", 0, m_leaves, seg.ONCHIP))
+    if M > seg.DECODE_M_MAX and name is not None and items <= 2 * (seg.TARGET_SM_COUNT // 2):
+        return seg.Plan(config=name, segment_k=K // m_leaves, split=m_leaves, spc=m_leaves, mode=seg.ONCHIP)
+    return _sm100_tree_plan(M, K, N, m_leaves, cut=False)
+
+
+def _sm100_tree_plan(M: int, K: int, N: int, m_leaves: int, *, cut: bool = True):
+    """Select a launch for the fixed FP32 tree. Split across CTA groups when the cut
+    fits in one wave. Larger launches prefer an on-chip tree to limit root traffic.
+    """
+    from isoexec.ops.mm.mm_sm100 import segments as seg
+
+    if m_leaves == 1:
+        return seg.plan_for(M, K, N, "bf16")
+    fam, groups = _sm100_cut(M, N, m_leaves) if cut else ("narrow", 1)
+    if groups > 1 and (fam, 0, m_leaves // groups, seg.COMBINE) in seg._CONFIGS:
+        return seg.Plan(config=seg._CONFIGS[(fam, 0, m_leaves // groups, seg.COMBINE)], segment_k=K // m_leaves,
+                        split=m_leaves, spc=m_leaves // groups, mode=seg.COMBINE)
+    if M <= seg.DECODE_M_MAX:
+        fams = ["narrow", "wide"]
+    else:
+        pf = seg._prefill_family(M, N, min(m_leaves, 4), K)
+        fams = [pf if pf in ("wide", "vwide") else "wide", "wide"]   # eight: two groups of four, below
+    for f in fams:
+        name = seg._CONFIGS.get((f, 0, m_leaves, seg.ONCHIP))
+        if name is not None:
+            return seg.Plan(config=name, segment_k=K // m_leaves, split=m_leaves, spc=m_leaves, mode=seg.ONCHIP)
+    for f, spc in (("wide", 4), ("narrow", 4), ("wide", 2), ("narrow", 2), ("wide", 1), ("narrow", 1)):
+        name = seg._CONFIGS.get((f, 0, spc, seg.COMBINE))
+        if name is not None and m_leaves % spc == 0 and m_leaves // spc in (2, 4, 8):
+            return seg.Plan(config=name, segment_k=K // m_leaves, split=m_leaves, spc=spc, mode=seg.COMBINE)
+    raise ValueError(f"pik: no mm_sm100 plan for {m_leaves} fp32 leaves")
+
+
 def _sched_candidates(m_leaves: int, leaf_k: int) -> list[str]:
     """Every schedule the picker may choose from, in bench order.
 
@@ -344,6 +495,8 @@ def _sched_candidates(m_leaves: int, leaf_k: int) -> list[str]:
     leaf to its K block -- so it is the only candidate there, and where it is unavailable this raises
     instead of returning a schedule that computes nothing.
     """
+    if _on_sm100():
+        return ["sm100seg"]
     cands = []
     if triton_leaf_ok(leaf_k):
         cands = ["fused"] + [f"split{s}" for s in (1, 2, 4, 8, 16, 32) if s <= m_leaves and m_leaves % s == 0]
@@ -489,6 +642,17 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     small M favours split-K, whose leaf parallelism fills the machine.
     """
 
+    if _on_sm100():
+        # Both producers execute the declared K16 chains and adjacent FP32 tree.
+        why = _sm100seg_refusal(x, w, m_leaves, leaf_k)
+        if why is not None:
+            raise ValueError(f"pik: no Blackwell leaf-tree producer for this call: {why}")
+        if (m_leaves in (2, 4, 8) and leaf_dtype == torch.float32 and out.dtype in (torch.float32, torch.bfloat16)
+                and out.is_contiguous() and out.data_ptr() % 16 == 0
+                and _resident_leaf_wave(x.shape[0], w.shape[0], m_leaves, leaf_k,
+                                              torch.cuda.get_device_properties(x.device).multi_processor_count)):
+            return "sm100dg"
+        return "sm100seg"
     if leaf_dtype is None:
         leaf_dtype = out.dtype if out.dtype == torch.bfloat16 else torch.float32
     # The output of multiple BF16 leaves is FP32; output dtype alone does not identify the plan.
@@ -597,6 +761,9 @@ def ti_gemm_leaves(
         if sm90.leaf_supported(k_local, N, leaf_k) and x.stride(1) == 1 and w.stride(1) == 1 \
                 and x.stride(0) % 8 == 0 and w.stride(0) % 8 == 0:
             return sm90.leaves(x, w, leaf_k, out)
+    if _on_sm100():
+        raise ValueError("pik: bf16 leaf planes are not a Blackwell program; a rank hands over the FP32 root of its "
+                         "shard (ti_gemm)")
     for j in range(m):
         sl = slice(j * leaf_k, (j + 1) * leaf_k)
         _dispatch(x[:, sl], w[:, sl], out[j], leaf_k, 1, "fused", torch.bfloat16)

@@ -236,11 +236,12 @@ def test_tp_tree_handoff_clears_a_leftover_root_when_it_does_not_defer(monkeypat
 
     ensure_pik()
     import pik.owner as owner  # type: ignore
+    from pik import ReductionPlan  # type: ignore
 
     linear = types.ModuleType("pik.linear")  # the real one autotunes on a GPU at import
     linear.row_parallel_linear = lambda x, w, b, **kw: x @ w.t()
     monkeypatch.setitem(sys.modules, "pik.linear", linear)
-    rp = tp_tree._make_row_parallel(tp=1, rank=0, group=None, get_plan=lambda: None)
+    rp = tp_tree._make_row_parallel(tp=1, rank=0, group=None, get_plan=lambda: ReductionPlan(num_leaves=1, leaf_dtype=torch.float32))
     h = owner.RootHandoff("site")
     h.pending = {"out": object()}
     x, w = torch.randn(3, 8), torch.randn(4, 8)

@@ -88,6 +88,11 @@ def set_enabled(on: bool) -> None:
 # --------------------------------------------------------------------------------------------- extension
 
 
+def _owner_arch():
+    major, minor = torch.cuda.get_device_capability()
+    return f"{major}{minor}" + ("a" if major >= 9 else "")
+
+
 @functools.lru_cache(maxsize=1)
 def _ext():
     from torch.utils.cpp_extension import load
@@ -97,8 +102,7 @@ def _ext():
     here = os.path.dirname(os.path.abspath(__file__))
     # Built for the live device: a Hopper-only image refuses every launch on Blackwell, and the refusal
     # sends each row-parallel site to the legacy NCCL path. One build directory and module per arch.
-    major, minor = torch.cuda.get_device_capability()
-    arch = f"{major}{minor}" + ("a" if major >= 9 else "")
+    arch = _owner_arch()
     build = pik_cache_dir() / f"ext_owner_sm{arch}"
     build.mkdir(parents=True, exist_ok=True)
     return load(
@@ -694,14 +698,21 @@ def _lext():
     from isoexec.core.paths import pik_cache_dir
 
     here = os.path.dirname(os.path.abspath(__file__))
-    build = pik_cache_dir() / "ext_owner_lamport"
+    arch = _owner_arch()
+    if arch == "90a":
+        # SM90 keeps main's image: sm_90 SASS plus compute_90 PTX, in main's build directory.
+        name, gencode = "pik_owner_lamport", "-gencode=arch=compute_90,code=[sm_90,compute_90]"
+        build = pik_cache_dir() / "ext_owner_lamport"
+    else:
+        name, gencode = f"pik_owner_lamport_sm{arch}", f"-gencode=arch=compute_{arch},code=sm_{arch}"
+        build = pik_cache_dir() / f"ext_owner_lamport_sm{arch}"
     build.mkdir(parents=True, exist_ok=True)
-    # sm_90 SASS plus compute_90 PTX: the protocol and arithmetic are arch-neutral, and sm_100 JITs the PTX.
+    # A native image avoids a driver PTX JIT on Blackwell and keeps the Hopper and Blackwell caches distinct.
     return load(
-        name="pik_owner_lamport",
+        name=name,
         sources=[os.path.join(here, "csrc", "owner_lamport.cu")],
         extra_cflags=["-O3"],
-        extra_cuda_cflags=["-O3", "-gencode=arch=compute_90,code=[sm_90,compute_90]", "--fmad=false",
+        extra_cuda_cflags=["-O3", gencode, "--fmad=false",
                            "--ftz=false", "--prec-div=true", "--prec-sqrt=true"],
         build_directory=str(build),
         verbose=bool(os.environ.get("PIK_VERBOSE")),

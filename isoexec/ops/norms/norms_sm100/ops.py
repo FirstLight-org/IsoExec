@@ -20,6 +20,54 @@ def rms_norm_round_scale(x, weight, eps: float):
     return extension().rms_norm_round_scale(x, weight, eps)
 
 
+def dual_rms_norm_round_scale(left, right, left_weight, right_weight, eps: float):
+    """Two independent round-before-scale RMS norms over equal-count BF16 rows.
+
+    The matrices may be views of one wider projection or rows in two allocations.
+    A tracked call retains the rounded unit values used by the original BF16 scale
+    adjoint and sends each input gradient through its own RMS backward program.
+    """
+    import torch
+
+    args = (left, right, left_weight, right_weight)
+    if torch.is_grad_enabled() and any(t.requires_grad for t in args):
+        return _DualRoundScale.get().apply(*args, eps)
+    return tuple(extension().dual_rms_round_scale(*args, eps, False))
+
+
+class _DualRoundScale:
+    _fn = None
+
+    @classmethod
+    def get(cls):
+        if cls._fn is None:
+            import torch
+
+            class Fn(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, left, right, lw, rw, eps):
+                    y0, y1, u0, u1, r0, r1 = extension().dual_rms_round_scale(left, right, lw, rw, eps, True)
+                    ctx.set_materialize_grads(False)
+                    ctx.save_for_backward(left, right, lw, rw, u0, u1, r0, r1)
+                    return y0, y1
+
+                @staticmethod
+                def backward(ctx, dy0, dy1):
+                    left, right, lw, rw, u0, u1, r0, r1 = ctx.saved_tensors
+                    grad = [None] * 4
+                    for i, (dy, x, w, unit, rstd) in enumerate(((dy0, left, lw, u0, r0), (dy1, right, rw, u1, r1))):
+                        if dy is None:
+                            continue
+                        if ctx.needs_input_grad[i]:
+                            grad[i], _ = extension().raw_rms_bwd(dy * w, x, rstd, torch.ones_like(w), None, False, 0)
+                        if ctx.needs_input_grad[i + 2]:
+                            grad[i + 2] = (dy * unit).sum_to_size(w.shape)
+                    return *grad, None
+
+            cls._fn = Fn
+        return cls._fn
+
+
 def add_rms_norm(x, residual, weight, eps: float, zero_centered: bool):
     return extension().add_rms_norm(x, residual, weight, eps, zero_centered)
 
@@ -76,6 +124,8 @@ def add_rms_norm_fused(x, residual, weight, eps: float, zero_centered: bool):
     """
     import torch
 
+    if weight is None:  # the RMS kernels have no no-weight mode (rms_norm / add_rms_norm refuse it too)
+        raise ValueError("norms_sm100.add_rms_norm_fused requires a weight (got None)")
     if not (
         isinstance(x, torch.Tensor) and isinstance(residual, torch.Tensor)
         and x.dtype == torch.bfloat16 and residual.dtype == torch.bfloat16
@@ -110,4 +160,4 @@ def recipe_default(n: int) -> int:
 
 
 __all__ = ["RECIPE_VERSION", "RECIPE_VERSIONS", "active_recipe", "add_rms_norm", "add_rms_norm_fused", "gated_rms_norm",
-           "recipe", "recipe_default", "rms_norm", "rms_norm_round_scale", "supported_width"]
+           "dual_rms_norm_round_scale", "recipe", "recipe_default", "rms_norm", "rms_norm_round_scale", "supported_width"]

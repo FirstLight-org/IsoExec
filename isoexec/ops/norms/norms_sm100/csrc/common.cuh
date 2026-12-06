@@ -90,9 +90,9 @@ __device__ __forceinline__ float warp_fold(float acc, int L) {
 }
 
 // One `__syncthreads` per call and no reuse of the buffer: forward folds each row once.
-template <int L> __device__ __forceinline__ float wide_fold(float acc) {
+template <int L, bool MULTI = false> __device__ __forceinline__ float wide_fold(float acc) {
   constexpr int W = L / 32;
-  __shared__ float sh[L];
+  __shared__ float sh[MULTI ? 512 : L];
   int t = threadIdx.x;
   sh[t] = acc;
   __syncthreads();
@@ -100,7 +100,7 @@ template <int L> __device__ __forceinline__ float wide_fold(float acc) {
   float v[W];
 #pragma unroll
   for (int w = 0; w < W; ++w)
-    v[w] = sh[w * 32 + j];
+    v[w] = sh[(MULTI ? (t / L) * L : 0) + w * 32 + j];
 #pragma unroll
   for (int s = W >> 1; s > 0; s >>= 1)
 #pragma unroll

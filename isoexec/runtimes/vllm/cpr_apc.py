@@ -8,7 +8,7 @@ prefix, and otherwise recompute:
 * **Checkpoints (workers).** At the start of each step the lifecycle driver captures, for every request
   whose computed prefix ``p`` (where its previous chunk ended) is a positive multiple of the checkpoint
   grid and lies inside its prefill tokens, the request's boundary record at ``p`` -- the encoded boundary
-  state of every GDN layer, the conv windows and ``p`` (``gdn_cpr_sm90.engine_state.capture_boundaries``)
+  state of every GDN layer, the conv windows and ``p`` (the selected pool's ``capture_boundaries``)
   -- into the boundary store (``gdn_cpr_state.CprBoundaryStore``) under the digest of tokens ``[0, p)``
   (``gdn_cpr_state.cpr_apc_key``). The grid is lcm(64, vLLM's mamba block size), and the GDN layer asks
   vLLM to make that block size a multiple of 64 (``_gdn.GDNStateLayer.get_prefill_checkpoint_alignment``),
@@ -320,6 +320,11 @@ def install_scheduler_admission() -> bool:
         orig_sched_init(self, *args, **kw)
         if not (self.cache_config.enable_prefix_caching and getattr(self.kv_cache_config, "has_mamba_layers", False)):
             return
+        layout = (self.vllm_config.additional_config or {}).get("isoexec", {}).get("mamba_state_layout") or {}
+        if layout.get("checkpoint_owner") == "vllm":
+            # The native manager owns and copies all recurrent bytes. A worker
+            # advertises private CPR keys only when it actually holds such a pool.
+            return
         # The engine core may not have inherited the flags register_native exported (an engine started in another
         # Ray actor), so it turns them on from its own configuration, as each worker does (_binding._bind_gdn_core).
         enable_state_features(["enable_prefix_caching"])
@@ -398,7 +403,7 @@ class WorkerApc:
         kinds = {type(ly) for ly in layers}
         if len(kinds) != 1 or not hasattr(next(iter(kinds)), "install_boundaries"):
             raise RuntimeError("[isoexec-gdn] CPR prefix caching needs a GDN pool that captures and installs "
-                               "boundary checkpoints (gdn_cpr_sm90); this engine's GDN pools are "
+                               "boundary checkpoints; this engine's GDN pools are "
                                f"{sorted(k.__name__ for k in kinds)}")
         self.pool_cls = next(iter(kinds))
         C = int(layers[0].chunk_size)

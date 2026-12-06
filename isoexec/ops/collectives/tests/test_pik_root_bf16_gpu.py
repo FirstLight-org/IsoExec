@@ -41,6 +41,8 @@ def _bits(t):
 @pytest.mark.parametrize("k,n", SHAPES)
 @pytest.mark.parametrize("m", MS)
 def test_every_schedule_rounds_the_root_at_its_store(m, k, n, leaf_dtype):
+    if leaf_dtype is torch.bfloat16 and torch.cuda.get_device_capability()[0] >= 10:
+        pytest.skip("bf16 leaves are not a Blackwell program: the row-parallel recipe keeps FP32 partial sums")
     pik = _pik()
     from pik.gemm import _sched_candidates, ti_gemm  # type: ignore
 
@@ -60,6 +62,8 @@ def test_every_schedule_rounds_the_root_at_its_store(m, k, n, leaf_dtype):
 @pytest.mark.parametrize("k,n", SHAPES)
 @pytest.mark.parametrize("m", MS)
 def test_row_parallel_linear_is_the_fp32_root_cast(m, k, n, leaf_dtype):
+    if leaf_dtype is torch.bfloat16 and torch.cuda.get_device_capability()[0] >= 10:
+        pytest.skip("bf16 leaves are not a Blackwell program: the row-parallel recipe keeps FP32 partial sums")
     pik = _pik()
     from pik.gemm import ti_gemm  # type: ignore
     from pik.linear import row_parallel_linear  # type: ignore

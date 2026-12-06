@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 import inspect
 import operator
 from typing import Any, Callable, cast
 
 import torch
 from torch import fx, nn
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.export import ExportedProgram
-from torch.export.graph_signature import InputKind, OutputKind
+from torch.export.graph_signature import ExportGraphSignature, InputKind, OutputKind
 from torch.utils import _pytree as pytree
 
 from .export_boundary import Argument, CaptureSession, Invocation, MARKER_OP
@@ -85,6 +87,40 @@ def _ancestors(call: Invocation, invocations: Sequence[Invocation]) -> tuple[int
     return tuple(reversed(result))
 
 
+def omit_unread_parameters(exported: ExportedProgram) -> ExportedProgram:
+    """Keep the functional export proportional to the state read by its FX graph.
+
+    The original component owns all of its parameters. Export lifts even parameters
+    with no graph consumers, and functionalization materializes every lifted input.
+    Retain all forward inputs, state mutations and explicit submodule signatures.
+    """
+    signature = exported.graph_signature
+    named = {arg.name for entry in exported.module_call_graph if entry.signature
+             for arg in (*entry.signature.inputs, *entry.signature.outputs)}
+    written = {spec.target for spec in signature.output_specs if spec.target is not None}
+    inputs = list(zip(exported.graph.find_nodes(op="placeholder"), signature.input_specs, strict=True))
+    dead = {node for node, spec in inputs if spec.kind == InputKind.PARAMETER and not node.users
+            and node.name not in named and spec.target not in written}
+    if not dead:
+        return exported
+    graph = fx.Graph()
+    copied: dict[fx.Node, fx.Node] = {}
+    for node in exported.graph.nodes:
+        if node not in dead:
+            copied[node] = graph.node_copy(node, copied.__getitem__)
+    remaining = ExportGraphSignature([spec for node, spec in inputs if node not in dead], signature.output_specs)
+    # Export owns its FakeTensorMode, including the symbolic environment used for guards.
+    with unset_fake_temporarily():
+        reduced = ExportedProgram(
+            root=exported.graph_module, graph=graph, graph_signature=remaining, state_dict=exported.state_dict,
+            range_constraints=exported.range_constraints, module_call_graph=deepcopy(exported.module_call_graph),
+            example_inputs=exported.example_inputs, constants=exported.constants, verifiers=exported.verifiers,
+        )
+    if reduced._guards_code != exported._guards_code:
+        return exported
+    return reduced
+
+
 def normalize(
     model: nn.Module, exported: ExportedProgram, session: CaptureSession,
 ) -> tuple[fx.GraphModule, tuple[ModuleCall, ...]]:
@@ -114,9 +150,14 @@ def normalize(
     seen_markers: set[int] = set()
     components: dict[int, fx.Node] = {}
     output_meta: dict[int, list[Any]] = {call.index: [None] * len(call.output_paths) for call in session.calls}
+    # Only the original Component owns the parameters passed through the marker's second
+    # argument. Retain any parameter also read by authored dataflow or used as an actual
+    # component argument. This avoids constructing then removing one FX attribute per expert weight.
+    marker_arguments: set[fx.Node] = set()
     for node in exported.graph.nodes:
         if node.target == MARKER_OP:
             arguments = cast(Sequence[Any], node.args)
+            fx.map_arg((arguments[0], arguments[2:]), marker_arguments.add)
             output_meta[arguments[4]][arguments[7] if len(arguments) > 7 else 0] = node.meta.get("val")
 
     for node in exported.graph.nodes:
@@ -126,6 +167,8 @@ def normalize(
                 env[node] = graph_value_at_path(graph, roots, session.leaf_paths[user_index])
                 user_index += 1
             elif spec.kind in (InputKind.PARAMETER, InputKind.BUFFER):
+                if node not in marker_arguments and all(user.target == MARKER_OP for user in node.users):
+                    continue
                 path = _original_path(cast(str, spec.target))
                 root_objects[path] = model.get_parameter(path) if spec.kind == InputKind.PARAMETER else model.get_buffer(path)
                 env[node] = graph.get_attr(path)

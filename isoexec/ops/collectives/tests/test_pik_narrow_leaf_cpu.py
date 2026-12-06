@@ -393,3 +393,26 @@ def test_register_seeds_only_what_the_current_pruner_would_have_produced(tmp_pat
 
     kern = ac.register("k", _Autotuner())
     assert [k for k in kern.cache] == [(256, 256, 128, 8)]
+
+
+def test_resident_leaf_fold_uses_hardware_wave_and_declared_program(gemm):
+    select = gemm._resident_leaf_wave
+    # For N=4096 a 256-row band has 32 two-CTA jobs. A B200 can run two
+    # independent cuts of that band in its 74 cluster slots.
+    for rows in (1, 37, 255, 256, 384, 513, 640, 1537):
+        assert not select(rows, 4096, 8, 1536, 148)
+    for rows in (385, 389, 512, 641, 768, 1024, 1536, 4096):
+        assert select(rows, 4096, 8, 1536, 148)
+    assert not select(37, 16384, 8, 1536, 148)
+    assert not select(65536, 16, 8, 1536, 148)
+    assert select(256, 4096, 8, 1536, 112)
+    assert not select(256, 4096, 8, 1536, 128)  # two groups exactly fit
+    assert select(389, 4096, 8, 1536, 112)
+    assert not select(257, 8176, 8, 1024, 148)
+    assert select(385, 8176, 8, 1024, 148)
+    assert not select(1024, 4096, 8, 1536, 147)
+    assert select(641, 4096, 2, 1536, 148)
+    assert select(641, 4096, 4, 1536, 148)
+    assert not select(641, 4096, 1, 1536, 148)
+    assert not select(641, 4096, 16, 1536, 148)
+    assert not select(641, 4096, 8, 1552, 148)

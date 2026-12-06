@@ -38,6 +38,23 @@ def _fn_body(src: str, signature: str) -> str:
     return body[: body.index("\n}\n")]
 
 
+@pytest.mark.parametrize(("cap", "arch"), [((9, 0), "90a"), ((10, 0), "100a")])
+def test_lamport_build_contains_a_native_device_image(monkeypatch, tmp_path, cap, arch):
+    from torch.utils import cpp_extension
+    monkeypatch.setenv("PIK_CACHE", str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: cap)
+    monkeypatch.setattr(cpp_extension, "load", lambda **kw: kw)
+    kwargs = OWNER._lext.__wrapped__()
+    if arch == "90a":   # SM90 keeps main's image (sm_90 SASS + compute_90 PTX) in main's directory
+        assert "-gencode=arch=compute_90,code=[sm_90,compute_90]" in kwargs["extra_cuda_cflags"]
+        assert kwargs["name"] == "pik_owner_lamport"
+        assert pathlib.Path(kwargs["build_directory"]).name == "ext_owner_lamport"
+        return
+    assert f"-gencode=arch=compute_{arch},code=sm_{arch}" in kwargs["extra_cuda_cflags"]
+    assert kwargs["name"].endswith("_sm" + arch)
+    assert pathlib.Path(kwargs["build_directory"]).name.endswith("_sm" + arch)
+
+
 def test_tree_is_the_barrier_kernels_tree():
     sig = "__device__ __forceinline__ float tree("
     norm = lambda s: re.sub(r"\s+", " ", _fn_body(s, sig))  # noqa: E731

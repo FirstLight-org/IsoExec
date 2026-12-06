@@ -92,7 +92,7 @@ launch; on sm90 the segment-tree GEMM's segmentation reads K alone (``mm_sm90/se
 ``mm_sm90/tests/test_mm_sm90_gpu.py`` checks packed against unpacked bit for bit. That is the
 argument ``8ef83c9`` used for the GDN one-GEMM in_proj; ``ops/mm/tests/mm_column_slice_gpu.py``
 proves the column-slice half on the live providers. On SM100 the same holds because the
-``mm_sm100`` segment rule reads K alone (``mm_sm100/segments.py``, policy v4): the packed weight and
+``mm_sm100`` schedule reads K alone (``mm_sm100/segments.py``: the schedule policy's one segment per shard): the packed weight and
 each member share K, so they share every output column's K reduction. Under grad the read routes through
 :class:`_PackedProj`, which returns the buffer as a free alias and hands each member parameter
 exactly the row block ``torch.cat`` would have -- same values, same order, so weight gradients are
@@ -787,6 +787,26 @@ def attach(model) -> int:
 # packed weight-gradient GEMM accumulates straight into all members' main_grads.
 
 _BUCKET_REPORTED = [False, False]  # (active reported, fallback reported): one line each per process
+
+
+@torch.no_grad()
+def restore_packed_views(sources, destinations):
+    """Publish live named weights into captured views, preserving aliases when a loader rebinds storage."""
+    pairs = list(zip(sources, destinations, strict=True))
+    if any(src is None or (src.shape, src.dtype, src.device) != (dst.shape, dst.dtype, dst.device)
+           for src, dst in pairs):
+        raise ValueError("weight layout changed across a packed engine update")
+    copies = [(src, dst) for src, dst in pairs
+              if src.data_ptr() != dst.data_ptr() or src.stride() != dst.stride()]
+    if copies:
+        banks = {dst.untyped_storage().data_ptr() for _, dst in pairs}
+        # A loader can put two sources in each other's destinations. Save both before writing either.
+        values = [src.detach().clone() if src.untyped_storage().data_ptr() in banks else src.detach()
+                  for src, _ in copies]
+        for (src, dst), value in zip(copies, values, strict=True):
+            dst.copy_(value)
+            src.data = dst
+    return len(copies)
 
 
 def adjacent_rows(tensors) -> torch.Tensor | None:

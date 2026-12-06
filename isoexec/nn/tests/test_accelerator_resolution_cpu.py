@@ -159,8 +159,11 @@ def test_single_rank_row_parallel_binds_the_tree_on_sm100(monkeypatch, side):
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
     placement = F.placement(side=side)
     bound = Seams(placement, F.SITE).row_parallel()
-    assert (bound.op, bound.impl, bound.provider, bound.version) == ("collectives.row_parallel", "pik_tree", _seams.PROVIDER, 1)
-    assert bound.inputs == {"tp": 1, "leaves": 8, "leaf_dtype": placement.leaf_dtype}
+    assert (bound.op, bound.impl, bound.provider, bound.version) == ("collectives.row_parallel", "policy_segtree", _seams.PROVIDER, 1)
+    from isoexec.ops.collectives.tp_tree import recipe_record
+
+    assert bound.inputs == {"tp": 1, "leaves": 8, "leaf_dtype": "fp32",
+                            "schedule_digest": recipe_record(8)["schedule_digest"]}
 
 
 def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(on_accelerator):

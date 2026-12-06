@@ -1,0 +1,10 @@
+{
+  "name": "glm53-slice-1x4-b200",
+  "nodes": 1, "gpus_per_node": 4,
+  "engine":  {"count": 1, "per_node": 1, "tp": 4, "ep": 4, "dp": 1, "sequence_parallel": false},
+  "trainer": {"tp": 2, "ep": 4, "etp": 1, "dp": 2, "sequence_parallel": false},
+  "shared":  {"target_batch": 128, "latent_cache": "bf16", "pooled_keys": "bf16", "projection": "fp8_checkpoint"},
+  "prefix_caching": false, "chunked_prefill": true, "cuda_graphs": true,
+  "max_num_batched_tokens": 512, "max_num_seqs": 16, "rendezvous_timeout_s": 120,
+  "env": {"NCCL_IB_DISABLE": "1"}
+}

@@ -66,7 +66,7 @@ def config_info(name: str) -> dict:
 
 
 def require_sm100() -> None:
-    """Refuse anywhere but a Blackwell device whose SM count the segment policy was written for."""
+    """Refuse anywhere but a Blackwell device whose SM count the planner was written for."""
     from isoexec.core.arch import live_device_arch
 
     arch = live_device_arch()
@@ -75,8 +75,8 @@ def require_sm100() -> None:
     live = extension().sm_count()
     if live != seg.TARGET_SM_COUNT:
         raise RuntimeError(
-            f"the sm100 mm segment policy is published for {seg.TARGET_SM_COUNT} SMs and this "
-            f"device has {live}; S would differ, so this is refused rather than served"
+            f"the sm100 mm planner is written for {seg.TARGET_SM_COUNT} SMs and this "
+            f"device has {live}; this is refused rather than served"
         )
 
 
@@ -216,9 +216,13 @@ def _empty_ws(device: torch.device) -> torch.Tensor:
     return t
 
 
-def mm_sm100(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
-    """``a[M,K] @ b[K,N]`` with ``b = W.t()``; bf16 in, fp32 accumulate, bf16 out."""
-    key = (a.shape, b.shape, a.stride(), b.stride(), a.dtype, b.dtype, a.device, b.device)
+def mm_sm100(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor | None = None,
+             out_features: int | seg.Region | None = None) -> torch.Tensor:
+    """``a[M,K] @ b[K,N]`` with ``b = W.t()``; bf16 in, fp32 accumulate, bf16 out.
+
+    ``out_features`` is the region's declared output width (``segments.schedule``): the logical weight's, the same
+    on every rank and at every batch size. Left out, the K reduction is one segment per shard."""
+    key = (a.shape, b.shape, a.stride(), b.stride(), a.dtype, b.dtype, a.device, b.device, out_features)
     ent = _FAST.get(key)
     if ent is not None and out is None:
         cid, segk, groups = ent
@@ -240,7 +244,7 @@ def mm_sm100(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor | None = Non
         )
     M, K = a.shape
     N = b.shape[1]
-    plan = seg.plan_for(M, K, N, a.dtype)
+    plan = seg.plan_for(M, K, N, a.dtype, out_features=out_features)
     if (plan.mode == seg.ONCHIP and plan.groups == 1 or plan.mode == seg.COMBINE) and \
             extension().counter_words(config_ids()[plan.config], M, N) == 0:
         _FAST[key] = (config_ids()[plan.config], plan.segment_k, plan.groups)
