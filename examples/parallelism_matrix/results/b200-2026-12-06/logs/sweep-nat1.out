@@ -1,0 +1,4 @@
+[sweep] start vllm-native-base on GPUs [7]
+[run_case] vllm-native-base attempt=b01 phase=inference gpus=1 devices=7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-native-base.b01.log
+[run_case] vllm-native-base attempt=b01 exit=0
+[sweep] done 2026-12-06T09:42:50+00:00	vllm-native-base	b01	0	150s	7

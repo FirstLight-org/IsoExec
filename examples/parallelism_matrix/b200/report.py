@@ -66,7 +66,9 @@ def main(argv: list[str] | None = None) -> int:
             "status": cell.get("status", "not run"), "reason": cell.get("reason"),
             "positions_compared": cell.get("positions_compared"),
             "bit_mismatch_elements": cell.get("bit_mismatch_elements"),
-            "bit_mismatch_rows": cell.get("bit_mismatch_rows"),
+            # consistency.json records mismatched values only; zero mismatched values means zero mismatched rows.
+            "bit_mismatch_rows": cell.get("bit_mismatch_rows",
+                                          0 if cell.get("bit_mismatch_elements") == 0 else None),
             "abs_diff_max": (cell.get("abs_diff") or {}).get("max"),
             "pass": bool(cell.get("enabled_pass")) and cell.get("status") == "compared",
         })

@@ -1,0 +1,44 @@
+{
+  "vocab": 248320,
+  "positions": 558,
+  "shards": [
+    {
+      "file": "shard-00000.npy",
+      "start": 0,
+      "stop": 256,
+      "shape": [
+        256,
+        248320
+      ],
+      "dtype": "float32",
+      "bytes": 254279808,
+      "sha256": "2580503aa84006b16e6b29f88c1c67758d10670b67dec9abb6fb98a0cd718c91"
+    },
+    {
+      "file": "shard-00001.npy",
+      "start": 256,
+      "stop": 512,
+      "shape": [
+        256,
+        248320
+      ],
+      "dtype": "float32",
+      "bytes": 254279808,
+      "sha256": "886d28f4f8625e9e74cb4c5c2aa8de730e7296ea8100bdf3ff0db81dbe511eb7"
+    },
+    {
+      "file": "shard-00002.npy",
+      "start": 512,
+      "stop": 558,
+      "shape": [
+        46,
+        248320
+      ],
+      "dtype": "float32",
+      "bytes": 45691008,
+      "sha256": "696d2e0f5614bfc2b33394696436a23e43c4dc4806def681d0166ed7487d3728"
+    }
+  ],
+  "complete": true,
+  "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-native-base.b01"
+}
