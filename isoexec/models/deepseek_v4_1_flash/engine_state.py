@@ -289,6 +289,20 @@ class StepGuard:
         self.pending = (event, len(tables), low, digest)
 
 
+def cache_key(vllm_config, attn_groups) -> tuple | None:
+    """``(address, pages)`` of the step's first cache layer: it changes when vLLM allocates the caches again."""
+    context = vllm_config.compilation_config.static_forward_context
+    for groups in attn_groups:
+        for group in groups:
+            for name in group.layer_names:
+                cache = getattr(context.get(name), "kv_cache", None)
+                if isinstance(cache, (list, tuple)):
+                    cache = cache[0] if cache else None
+                if isinstance(cache, torch.Tensor) and cache.dim() and cache.numel():
+                    return cache.data_ptr(), int(cache.shape[0])
+    return None
+
+
 def cache_page_limit(vllm_config, attn_groups) -> int | None:
     """The largest leading (page) dimension of the step's cache layers: no block-table id reaches it."""
     context = vllm_config.compilation_config.static_forward_context
@@ -397,6 +411,7 @@ def model_state_class():
                 raise ValueError(f"{CHECK_INTERVAL_KEY} must be a nonnegative integer")
             self._checks = StepChecks(interval, device)
             self._guard = None                  # StepGuard, built at the first step (the caches are allocated)
+            self._guard_key = None              # the caches its page bound was taken from (cache_key)
             self._content = DeferredFlag("derived weight differs from its sources without the update commit "
                                          "(sampled re-derivation)")
             rows = _rows(model)
@@ -492,11 +507,19 @@ def model_state_class():
                 T = input_batch.num_tokens_after_padding
                 record_replay(T if cudagraph_mode == CUDAGraphMode.FULL else f"pw{T}")
             if not for_capture:
+                key = cache_key(self.vllm_config, attn_groups)
                 if self._guard is None:
                     from vllm.distributed import get_tp_group
                     tp = get_tp_group()
                     self._guard = StepGuard(DIGEST_INTERVAL, tp.device_group if tp.world_size > 1 else None,
                                             cache_page_limit(self.vllm_config, attn_groups))
+                elif key != self._guard_key:
+                    # The caches were allocated again (vLLM's CUDA graph memory profile runs its warm-up steps on
+                    # small temporary caches before it allocates the real ones): check the packet in flight against
+                    # the caches it was taken on, then bound the ids by the caches the steps use now.
+                    self._guard.resolve(wait=True)
+                    self._guard.limit = cache_page_limit(self.vllm_config, attn_groups)
+                self._guard_key = key
                 if self.step_guard:
                     self._guard.step(input_batch, block_tables, slot_mappings)
                 self._checks.resolve()

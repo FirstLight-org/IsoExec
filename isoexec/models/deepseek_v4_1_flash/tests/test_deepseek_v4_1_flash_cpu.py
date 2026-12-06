@@ -700,6 +700,20 @@ def test_cache_page_limit_is_the_largest_cache_page_count():
     assert cache_page_limit(cfg, groups) == 9 and cache_page_limit(cfg, []) is None
 
 
+def test_cache_key_changes_when_the_caches_are_allocated_again():
+    """vLLM's CUDA graph memory profile runs warm-up steps on small temporary caches before it allocates the real
+    ones; the step guard's page bound follows the key (address, pages) of the first cache layer."""
+    from isoexec.models.deepseek_v4_1_flash.engine_state import cache_key, cache_page_limit
+    context = {"a": SimpleNamespace(kv_cache=torch.tensor([])), "b": SimpleNamespace(kv_cache=torch.empty(128, 2))}
+    cfg = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
+    groups = [[SimpleNamespace(layer_names=["a", "b"])]]
+    profiled = cache_key(cfg, groups)
+    assert profiled == (context["b"].kv_cache.data_ptr(), 128) and cache_page_limit(cfg, groups) == 128
+    context["b"].kv_cache = torch.empty(40960, 2)
+    assert cache_key(cfg, groups) != profiled and cache_page_limit(cfg, groups) == 40960
+    assert cache_key(cfg, []) is None
+
+
 def test_small_fp32_root_gemm_pads_into_a_persistent_buffer_with_zero_tail(monkeypatch):
     """The decode head's padded A: the same values as concatenating zeros, rows a longer call wrote cleared."""
     from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops as attn_ops
