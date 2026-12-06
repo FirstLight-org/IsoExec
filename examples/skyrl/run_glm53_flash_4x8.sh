@@ -58,6 +58,9 @@ if [[ $recipe != fp8-control ]]; then
   # at the post-sync KV-cache wake than the 0.88 recipe leaves free on 3x8).
   if [[ -n ${GLM53_ENGINE_UTIL:-} ]]; then util=$GLM53_ENGINE_UTIL; fi
 fi
+# Site override: number of GRPO updates per arm (the recipe's five by default). Both arms must use the same value.
+steps=${GLM53_STEPS:-5}
+[[ $steps =~ ^[1-9][0-9]*$ ]] || { echo "GLM53_STEPS must be a positive integer" >&2; exit 2; }
 run="$RUN_ROOT/$mode"
 validating=$(( ${#validate[@]} > 0 ))
 py="$RUNTIME/venv/bin/python"
@@ -134,8 +137,8 @@ else
     exit 1
   }
   config="$run/resolved-config.json"
-  settings=$(printf '{"seed":42,"steps":5,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d}' \
-    "$prompts" "$samples" "$response" "$token_budget")
+  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d}' \
+    "$steps" "$prompts" "$samples" "$response" "$token_budget")
   pinned=(--expect-isoexec-commit "${PINNED_ISOEXEC_COMMIT:-}" --expect-skyrl-commit "${PINNED_SKYRL_COMMIT:-}")
   if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then pinned+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
   "${record[@]}" inputs --run "$run" --arm "$mode" --profile "$recipe" --root "$root" --checkpoint "$checkpoint" \
@@ -159,7 +162,7 @@ fi
 cmd=("$py" -u "$root/examples/run_glm53_flash_gsm8k.py"
   --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" --gpus 8 "${extra[@]}" "${validate[@]}"
   --record-config "$config"
-  trainer.seed=42 trainer.max_training_steps=5 trainer.eval_interval=-1 trainer.ckpt_interval=-1
+  trainer.seed=42 trainer.max_training_steps="$steps" trainer.eval_interval=-1 trainer.ckpt_interval=-1
   trainer.train_batch_size="$prompts" trainer.policy_mini_batch_size="$prompts"
   trainer.micro_train_batch_size_per_gpu=1 trainer.micro_forward_batch_size_per_gpu=1
   trainer.max_prompt_length=512 trainer.max_tokens_per_microbatch="$token_budget" trainer.algorithm.use_entropy_loss=true
