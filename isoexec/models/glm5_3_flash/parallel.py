@@ -93,6 +93,13 @@ class DistTp:
 
         return ordered_sum(x, self.group)
 
+    def sum_once(self, x):
+        """``sum(x)`` in one exchange round: the owners' element ranges span the tensor (the bits are ``sum``'s --
+        the chunking of ``ordered_sum`` only bounds its scratch). For the small concatenations of ``copy_many``."""
+        from isoexec.ops.collectives.ordered_sum import ordered_sum
+
+        return ordered_sum(x, self.group, chunk_elements=max(1, x.numel()))
+
     # ---- sequence parallelism: this rank keeps rows [rank T / size, (rank + 1) T / size)
     def gather_rows(self, x):
         """Every rank's chunk concatenated in rank order along rows (bytes: P2P staging or NCCL all-gather)."""
@@ -107,6 +114,25 @@ class DistTp:
 
         sp_rows(x.shape[0], self.size, "sum_scatter")
         return ordered_sum_scatter(x, self.group)
+
+    def sum_scatter_and_sum(self, x, flat):
+        """``(sum_scatter(x), sum(flat))`` from ONE all-to-all: rank ``r`` receives every rank's partial of its rows
+        of ``x`` and every rank's whole ``flat`` (one dtype), and sums each in rank order (``sum_partials``: the bits
+        of ``sum_scatter`` and of ``sum``, element by element, one rounding) -- the whole ``flat`` on every rank
+        alike, no all-gather. For a small ``flat`` beside the rows (KDA's f_a / g_a / output-norm partials)."""
+        import torch.distributed as dist
+
+        from isoexec.ops.collectives.ordered_sum import sum_partials
+
+        rows = sp_rows(x.shape[0], self.size, "sum_scatter")
+        if not x.numel() or x.dtype != flat.dtype:
+            return self.sum_scatter(x), self.sum(flat)
+        flat = flat.reshape(1, -1)
+        send = torch.cat([x.contiguous().view(self.size, -1), flat.expand(self.size, -1)], 1)
+        received = torch.empty_like(send)
+        dist.all_to_all_single(received, send, group=self.group)  # received[r]: rank r's partials for this rank
+        own, whole = sum_partials(received.unbind(0)).split([send.shape[1] - flat.shape[1], flat.shape[1]])
+        return own.view(rows, *x.shape[1:]), whole
 
     def merge_bf16_root_scattered(self, root):
         """This rank's rows of ``merge_bf16_root(root)``: the ranks' FP32 subtree roots of its rows completed by the
@@ -457,6 +483,38 @@ def copy(x, tp):
     return _Copy.apply(x, tp)
 
 
+class _CopyMany(torch.autograd.Function):
+    """``copy`` of several replicated tensors of one dtype that enter the same per-rank consumers (KDA's f_a, g_a
+    and output-norm weight): identity forward; backward: ONE rank-ordered sum of the gradients' concatenation
+    (``tp.sum_once``). The sum is elementwise, so each tensor receives the bits its own ``copy`` gives, from one
+    exchange instead of one per tensor."""
+
+    @staticmethod
+    def forward(ctx, tp, *xs):
+        ctx.tp = tp
+        return tuple(x.view_as(x) for x in xs)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, *grads):
+        flat = torch.cat([g.reshape(-1) for g in grads])
+        total = getattr(ctx.tp, "sum_once", ctx.tp.sum)(flat)
+        return (None, *(part.view(g.shape) for part, g in zip(total.split([g.numel() for g in grads]), grads)))
+
+
+def copy_many(xs, tp):
+    """``[copy(x, tp) for x in xs]`` with one exchange in backward for the tensors that need a gradient (one dtype)."""
+    xs = list(xs)
+    if tp is None or not torch.is_grad_enabled():
+        return xs
+    live = [i for i, x in enumerate(xs) if x.requires_grad]
+    if len(live) < 2 or len({xs[i].dtype for i in live}) != 1:
+        return [copy(x, tp) for x in xs]
+    for i, y in zip(live, _CopyMany.apply(tp, *(xs[i] for i in live))):
+        xs[i] = y
+    return xs
+
+
 class _LeafTree(torch.autograd.Function):
     """The ranks' FP32 subtree roots of KDA's row-parallel o_proj (``kda/glm_sm100/engine``: eight fixed leaves, a
     rank holds ``8 / tp`` aligned ones) -> the BF16 layer output on every rank: the roots gathered in rank order
@@ -546,6 +604,39 @@ class _SpGatherReplicated(torch.autograd.Function):
     def backward(ctx, grad):
         a, b = sp_span(grad.shape[0], ctx.tp)
         return grad[a:b].contiguous(), None
+
+
+class _SpGatherCopy(torch.autograd.Function):
+    """``sp_gather(x)`` and ``copy_many(ws)`` of one stage (KDA: the rows its heads read, and f_a, g_a and the
+    output-norm weight): forward the gathered rows and the tensors unchanged; backward ONE exchange
+    (``tp.sum_scatter_and_sum``) gives this rank's rows of the summed input gradient and the whole summed gradient
+    of each tensor -- the bits ``sp_gather`` and ``copy`` give them."""
+
+    @staticmethod
+    def forward(ctx, tp, x, *ws):
+        ctx.tp = tp
+        return (tp.gather_rows(x), *(w.view_as(w) for w in ws))
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, dx, *dws):
+        flat = torch.cat([g.reshape(-1) for g in dws])
+        rows, whole = ctx.tp.sum_scatter_and_sum(dx, flat)
+        return (None, rows, *(part.view(g.shape) for part, g in zip(whole.split([g.numel() for g in dws]), dws)))
+
+
+def sp_gather_copy(x, ws, tp):
+    """``(sp_gather(x, tp), copy_many(ws, tp))``: one exchange in backward when ``x`` and the tensors of ``ws`` that
+    take a gradient share x's dtype and the transport sums both at once (``DistTp``); otherwise the two apart."""
+    ws = list(ws)
+    live = [i for i, w in enumerate(ws) if w.requires_grad]
+    if (torch.is_grad_enabled() and x.requires_grad and live and hasattr(tp, "sum_scatter_and_sum")
+            and all(ws[i].dtype == x.dtype for i in live)):
+        out = _SpGatherCopy.apply(tp, x, *(ws[i] for i in live))
+        for i, y in zip(live, out[1:]):
+            ws[i] = y
+        return out[0], ws
+    return sp_gather(x, tp), copy_many(ws, tp)
 
 
 def sp_gather_replicated(x, tp):

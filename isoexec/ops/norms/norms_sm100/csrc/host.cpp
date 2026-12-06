@@ -98,9 +98,10 @@ FwdOut rms_forward(const Tensor &x, const std::optional<Tensor> &r, const std::o
   return o;
 }
 
+// ``want_dw`` false (the weight takes no gradient): the band partials are not folded and dw is undefined.
 std::pair<Tensor, Tensor> rms_backward(const Tensor &dy, const Tensor &x, const Tensor &rstd,
                                        const Tensor &w, const Tensor &dres, int mode,
-                                       int64_t max_bands) {
+                                       int64_t max_bands, bool want_dw = true) {
   // launch_rms_bwd takes modes 1..2, each reads w: refuse a missing weight before any launch.
   TORCH_CHECK(w.defined(), "norms_sm100: rms norm backward requires a weight (got None)");
   int64_t n = x.size(-1);
@@ -120,7 +121,7 @@ std::pair<Tensor, Tensor> rms_backward(const Tensor &dy, const Tensor &x, const 
     b = override_bands(bwd_lanes(n), m, max_bands);
   Tensor dwp = at::empty({b.bands, n}, x2.options().dtype(at::kFloat));
   launch_rms_bwd(dy2, x2, rstd.reshape({m}), w, dr2, dx, dwp, mode, b.bands, b.iters);
-  if (w.defined()) {
+  if (w.defined() && want_dw) {
     Tensor folded = at::empty({n}, dwp.options());
     launch_dw_fold(dwp, folded);
     dw = w.scalar_type() == at::kFloat ? folded : folded.to(w.scalar_type());
@@ -189,8 +190,9 @@ struct RMSNormFn : public torch::autograd::Function<RMSNormFn> {
     auto s = ctx->get_saved_variables();
     if (!grads[0].defined())
       return {Tensor(), Tensor(), Tensor(), Tensor()};
-    auto [dx, dw] =
-        rms_backward(grads[0], s[0], s[2], s[1], Tensor(), int(ctx->saved_data["mode"].toInt()), kMaxBands);
+    // GLM's tracked round-before-scale form normalizes with a ones weight that takes no gradient: no dw fold.
+    auto [dx, dw] = rms_backward(grads[0], s[0], s[2], s[1], Tensor(), int(ctx->saved_data["mode"].toInt()),
+                                 kMaxBands, ctx->needs_input_grad(1));
     return {dx, dw, Tensor(), Tensor()};
   }
 };
