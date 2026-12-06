@@ -1,0 +1,12 @@
+[sweep] start megatron-enabled-cp4 on GPUs [0, 1, 2, 3]
+[run_case] megatron-enabled-cp4 attempt=b02 phase=scoring gpus=4 devices=0,1,2,3 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-cp4.b02.log
+[sweep] start megatron-enabled-ep2-cp4 on GPUs [4, 5, 6, 7]
+[run_case] megatron-enabled-ep2-cp4 attempt=b02 phase=scoring gpus=4 devices=4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-ep2-cp4.b02.log
+[run_case] megatron-enabled-cp4 attempt=b02 exit=0
+[sweep] done 2026-12-06T10:36:34+00:00	megatron-enabled-cp4	b02	0	190s	0,1,2,3
+[sweep] start megatron-enabled-ep4-cp4 on GPUs [0, 1, 2, 3]
+[run_case] megatron-enabled-ep4-cp4 attempt=b02 phase=scoring gpus=4 devices=0,1,2,3 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-ep4-cp4.b02.log
+[run_case] megatron-enabled-ep2-cp4 attempt=b02 exit=0
+[sweep] done 2026-12-06T10:36:54+00:00	megatron-enabled-ep2-cp4	b02	0	190s	4,5,6,7
+[run_case] megatron-enabled-ep4-cp4 attempt=b02 exit=0
+[sweep] done 2026-12-06T10:39:34+00:00	megatron-enabled-ep4-cp4	b02	0	180s	0,1,2,3

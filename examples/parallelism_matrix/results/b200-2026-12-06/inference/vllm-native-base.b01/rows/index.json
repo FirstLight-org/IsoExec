@@ -1,0 +1,43 @@
+{
+  "vocab": 248320,
+  "positions": 558,
+  "shards": [
+    {
+      "file": "shard-00000.npy",
+      "start": 0,
+      "stop": 256,
+      "shape": [
+        256,
+        248320
+      ],
+      "dtype": "float32",
+      "bytes": 254279808,
+      "sha256": "db004c35af7df7ea72a98171af90e91dae1d2600e54ba779126fad7069947e90"
+    },
+    {
+      "file": "shard-00001.npy",
+      "start": 256,
+      "stop": 512,
+      "shape": [
+        256,
+        248320
+      ],
+      "dtype": "float32",
+      "bytes": 254279808,
+      "sha256": "ee10f19fef4b1e9d07f785c3fddfc778f117c3cb8b8feb75d4ff0c9fcbf6d826"
+    },
+    {
+      "file": "shard-00002.npy",
+      "start": 512,
+      "stop": 558,
+      "shape": [
+        46,
+        248320
+      ],
+      "dtype": "float32",
+      "bytes": 45691008,
+      "sha256": "8cc76aa03cee380a63d0bf41d386745d000ab6f7ec0f138d6c5a4166309298e8"
+    }
+  ],
+  "complete": true
+}

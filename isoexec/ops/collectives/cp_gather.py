@@ -73,11 +73,8 @@ def layout_for(cu_seqlens: torch.Tensor, cp: int, rank: int) -> CpLayout:
 
 def _cp_axis(placement: Placement):
     axis = placement.cp
-    if axis.size != 2:
-        raise CpGatherError(
-            f"context-parallel gather at cp={axis.size}: the adjoint's SUM is order-free only for two "
-            "contributors (one commutative add per element); other degrees need a fixed-order reduction"
-        )
+    if axis.size < 2:
+        raise CpGatherError(f"context-parallel gather needs cp >= 2, got cp={axis.size}")
     if axis.group is None:
         raise CpGatherError("Placement.cp carries no process group; the host must hand in the live CP group")
     return axis
@@ -85,7 +82,9 @@ def _cp_axis(placement: Placement):
 
 class _GatherGlobal(torch.autograd.Function):
     """``[T_local, ...]`` on every CP rank -> the GLOBAL packed ``[T, ...]`` (bytes), adjoint: un-permute
-    and reduce-scatter SUM (one add per element at cp=2)."""
+    and sum the CP contributions to each rank's rows. At cp=2 that is a reduce-scatter SUM (one commutative
+    add per element, order-free). At cp>2 a reduce-scatter's summation order is the backend's choice, so the
+    contributions move by all-to-all and are summed on the owner in ascending source-rank order (fixed)."""
 
     @staticmethod
     def forward(ctx, x, group, layout: CpLayout):  # noqa: D102
@@ -105,8 +104,16 @@ class _GatherGlobal(torch.autograd.Function):
 
         layout = ctx.layout
         ordered = grad.index_select(0, layout.inv_perm).contiguous()  # back to rank order, rank r's chunk at r
-        out = torch.empty((layout.local, *grad.shape[1:]), dtype=grad.dtype, device=grad.device)
-        dist.reduce_scatter_tensor(out, ordered, op=dist.ReduceOp.SUM, group=ctx.group)
+        if layout.cp == 2:
+            out = torch.empty((layout.local, *grad.shape[1:]), dtype=grad.dtype, device=grad.device)
+            dist.reduce_scatter_tensor(out, ordered, op=dist.ReduceOp.SUM, group=ctx.group)
+            return out, None, None
+        received = torch.empty_like(ordered)  # chunk s = rank s's contribution to this rank's rows
+        dist.all_to_all_single(received, ordered, group=ctx.group)
+        parts = received.view(layout.cp, layout.local, *grad.shape[1:])
+        out = parts[0].clone()
+        for s in range(1, layout.cp):
+            out.add_(parts[s])
         return out, None, None
 
 

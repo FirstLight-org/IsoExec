@@ -1,0 +1,8 @@
+[sweep] start vllm-enabled-tp2-ep2-pp4 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp2-ep2-pp4 attempt=b02 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp2-ep2-pp4.b02.log
+[run_case] vllm-enabled-tp2-ep2-pp4 attempt=b02 exit=0
+[sweep] done 2026-12-06T10:43:09+00:00	vllm-enabled-tp2-ep2-pp4	b02	0	360s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-pp4 on GPUs [0, 1, 2, 3]
+[run_case] vllm-enabled-pp4 attempt=b02 phase=inference gpus=4 devices=0,1,2,3 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-pp4.b02.log
+[run_case] vllm-enabled-pp4 attempt=b02 exit=0
+[sweep] done 2026-12-06T10:46:19+00:00	vllm-enabled-pp4	b02	0	190s	0,1,2,3

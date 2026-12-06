@@ -134,7 +134,7 @@ def test_context_parallel_wire(results, claim):
     assert_claim(results, claim, WORLD)
 
 
-def test_other_degrees_and_a_missing_group_refuse_before_any_collective():
+def test_cp1_and_a_missing_group_refuse_before_any_collective():
     from isoexec.ops.collectives.cp_gather import CpGatherError, make_cp_attention_core, make_cp_gather
     from isoexec.schema import Axis, Placement
 
@@ -147,7 +147,8 @@ def test_other_degrees_and_a_missing_group_refuse_before_any_collective():
             object.__setattr__(p, name, value)
         return p
 
-    with pytest.raises(CpGatherError, match="order-free only for two"):
-        make_cp_gather(placement(Axis(4, 0, object())))
+    assert callable(make_cp_gather(placement(Axis(4, 0, object()))))  # cp>2: fixed-order adjoint
+    with pytest.raises(CpGatherError, match="needs cp >= 2"):
+        make_cp_gather(placement(one))
     with pytest.raises(CpGatherError, match="no process group"):
         make_cp_attention_core(lambda *a: None, placement(Axis(2, 0, None)))

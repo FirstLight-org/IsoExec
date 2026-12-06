@@ -525,6 +525,11 @@ def engine_expert_dispatch(
         return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
 
     f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_engine_static"
+    # Device-sized by construction (fixed ``capacity`` blocks, no split-size exchange; the census reads
+    # counts on the host only outside capture), so vLLM may capture it into decode graphs
+    # (runtimes/vllm/_binding.refuse_uncapturable_expert_parallel). The SM100 expert kernels it wraps
+    # (moe_sm100 route/fc1_glu/fc2) take a host-known tile bound and a device-side total.
+    f.graph_capturable = True
     return f
 
 

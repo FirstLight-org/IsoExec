@@ -1,0 +1,4 @@
+[sweep] start megatron-native-base on GPUs [7]
+[run_case] megatron-native-base attempt=b01 phase=scoring gpus=1 devices=7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-native-base.b01.log
+[run_case] megatron-native-base attempt=b01 exit=0
+[sweep] done 2026-12-06T09:46:52+00:00	megatron-native-base	b01	0	190s	7

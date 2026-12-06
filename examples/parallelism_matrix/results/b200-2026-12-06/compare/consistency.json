@@ -1,0 +1,604 @@
+{
+  "reference": "vllm-enabled-base",
+  "rows": {
+    "vllm-enabled-base": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-ep2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-ep2-dp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-pp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-dp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp4-ep4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-ep4-dp4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-ep4-dp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-pp4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-pp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-ep2-pp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-ep2-dp2-pp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-dp4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp8": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp8-ep8": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-ep8-dp8": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-ep8-dp4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp4-ep8-dp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-pp8": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-pp4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp4-pp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp4-ep4-pp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-ep2-pp4": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-tp2-ep4-dp2-pp2": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    },
+    "vllm-enabled-dp8": {
+      "status": "compared",
+      "reason": null,
+      "bit_equal": true,
+      "valid_measurement": true,
+      "enabled_pass": true,
+      "bit_mismatch_elements": 0,
+      "positions_compared": 575,
+      "abs_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      },
+      "signed_diff": {
+        "mean": 0.0,
+        "max": 0.0,
+        "min": 0.0,
+        "std": 0.0
+      }
+    }
+  },
+  "missing": [],
+  "status": "consistent",
+  "common_output": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+  "attempts": {
+    "vllm-enabled-base": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+    "vllm-enabled-tp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2.b01",
+    "vllm-enabled-tp2-ep2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-ep2.b01",
+    "vllm-enabled-ep2-dp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-ep2-dp2.b01",
+    "vllm-enabled-pp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-pp2.b01",
+    "vllm-enabled-dp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-dp2.b01",
+    "vllm-enabled-tp4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp4.b01",
+    "vllm-enabled-tp4-ep4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp4-ep4.b01",
+    "vllm-enabled-ep4-dp4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-ep4-dp4.b01",
+    "vllm-enabled-tp2-ep4-dp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-ep4-dp2.b01",
+    "vllm-enabled-pp4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-pp4.b02",
+    "vllm-enabled-tp2-pp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-pp2.b01",
+    "vllm-enabled-tp2-ep2-pp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-ep2-pp2.b01",
+    "vllm-enabled-ep2-dp2-pp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-ep2-dp2-pp2.b01",
+    "vllm-enabled-dp4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-dp4.b01",
+    "vllm-enabled-tp8": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp8.b01",
+    "vllm-enabled-tp8-ep8": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp8-ep8.b01",
+    "vllm-enabled-ep8-dp8": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-ep8-dp8.b01",
+    "vllm-enabled-tp2-ep8-dp4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-ep8-dp4.b01",
+    "vllm-enabled-tp4-ep8-dp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp4-ep8-dp2.b01",
+    "vllm-enabled-pp8": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-pp8.b02",
+    "vllm-enabled-tp2-pp4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-pp4.b02",
+    "vllm-enabled-tp4-pp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp4-pp2.b01",
+    "vllm-enabled-tp4-ep4-pp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp4-ep4-pp2.b01",
+    "vllm-enabled-tp2-ep2-pp4": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-ep2-pp4.b02",
+    "vllm-enabled-tp2-ep4-dp2-pp2": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-tp2-ep4-dp2-pp2.b01",
+    "vllm-enabled-dp8": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-dp8.b01"
+  }
+}
