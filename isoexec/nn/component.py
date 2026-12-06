@@ -54,8 +54,13 @@ class Component(nn.Module):
     # The planner uses this only for tensors this component directly owns. Subclasses
     # with a different below-units rule state their kind here.
     TENSOR_PLAN_KIND = "other"
-    # Native adapters require an explicit token-layout rule under SP.
+    # Native adapters require an explicit token-layout rule under SP. A package's own kind (not a release kind of
+    # ``isoexec.nn``) that declares EMBEDDING, DECODER or PRESERVE is carried by the native SP pass
+    # (``compiler/realization/sp.py``) as an embedding or a chunk-to-chunk component, and must implement that form
+    # when placed with ``Placement.sp``.
     NATIVE_LAYOUT: TokenLayoutContract | None = None
+    # Under SP the parameters ``sequence_partial_parameters`` names receive a gradient partial over this rank's
+    # token chunk; Megatron's finalize sums them over TP (``runtimes/megatron/_binding.set_sequence_parallel_attributes``).
     SEQUENCE_GRADIENT_REDUCTION = False
 
     # Optional arithmetic-specific reason appended to the CP refusal.
@@ -93,6 +98,14 @@ class Component(nn.Module):
         """
         roles = (*self.tensor_axes(), *self.synced_buffers())
         return {role: TensorPlanMetadata(kind=self.TENSOR_PLAN_KIND) for role in roles}
+
+    def sequence_partial_parameters(self) -> tuple[str, ...]:
+        """Names (relative to this component) of the parameters whose gradient is a partial over this rank's token
+        chunk under SP: every parameter of a kind that states ``SEQUENCE_GRADIENT_REDUCTION``, none otherwise. A
+        kind that reduces over tokens for only some of its tensors overrides this."""
+        if not self.SEQUENCE_GRADIENT_REDUCTION:
+            return ()
+        return tuple(name for name, _ in self.named_parameters())
 
     def validate_tensor_plan(self) -> None:
         """Validate owner-specific global structure before PP cutting or EP pruning."""
