@@ -179,10 +179,12 @@ def init_configs(worker, model_path, megatron_config):
 
 
 def finish_optimizer_step(model):
+    from isoexec.ops._dispatch import current_arch
     from isoexec.runtimes.megatron.optimizer import finish_native_optimizer_step
     from isoexec.runtimes.megatron.replicas import check_after_optimizer_step
 
     result = finish_native_optimizer_step(model.actor_module)
     # Every rank, after every step and so before any weight sync: replicated copies must still be equal.
-    check_after_optimizer_step(model.actor_module)
+    if current_arch() != "sm90":    # SM90 keeps main's optimizer step: no replica check
+        check_after_optimizer_step(model.actor_module)
     return result

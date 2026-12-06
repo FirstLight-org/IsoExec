@@ -18,7 +18,6 @@ import os
 import torch
 
 from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as conv
-from isoexec.ops.gdn.shared import record_boundary
 from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_layer
 from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, _dev_idx, cpr_apc_enabled
 from isoexec.ops.gdn.shared.gdn_decode_group import DecodeGroup
@@ -256,13 +255,58 @@ def boundary_bytes() -> int:
     return int(layout["kb"])
 
 
-def capture_boundaries(layers, rows, positions):
-    return record_boundary.capture(layers, rows, positions, boundary_bytes=boundary_bytes, chunk_size=ops.C)
+@torch.no_grad()
+def capture_boundaries(layers: list[CprSm90GDN], rows: list[int], positions: list[int]):
+    """Boundary checkpoints of ``rows`` across the whole stack, one per row: ``[(rec, conv)]`` with ``rec``
+    uint8 ``[L, HV, boundary_bytes()]`` and ``conv`` ``[L, *conv_state.shape[1:]]``, fresh tensors.
+
+    Every position must be a positive multiple of the chunk. Enqueued on the current stream after every kernel
+    already issued for these rows, so it reads the state they leave."""
+    if any(p <= 0 or p % ops.C for p in positions):
+        raise ValueError(f"[isoexec-gdn] boundary checkpoints exist only at positive multiples of {ops.C}: {positions}")
+    if not rows:
+        return []
+    l0 = layers[0]
+    dev = l0.ssm_state.device
+    kb = boundary_bytes()
+    m = len(rows)
+    rows_t = _dev_idx(rows, torch.long, dev)
+    rec = torch.empty(m, len(layers), l0.num_v_heads, kb, dtype=torch.uint8, device=dev)
+    win = torch.empty(m, len(layers), *l0.conv_state.shape[1:], dtype=l0.conv_state.dtype, device=dev)
+    for j, ly in enumerate(layers):
+        rec[:, j] = ly.ssm_state[:, :, :kb].index_select(0, rows_t)
+        win[:, j] = ly.conv_state.index_select(0, rows_t)
+    return [(rec[i].clone(), win[i].clone()) for i in range(m)] if m > 1 else [(rec[0], win[0])]
 
 
-def install_boundaries(layers, rows, positions, checkpoints):
-    return record_boundary.install(layers, rows, positions, checkpoints, boundary_bytes=boundary_bytes, chunk_size=ops.C)
+@torch.no_grad()
+def install_boundaries(layers: list[CprSm90GDN], rows: list[int], positions: list[int], checkpoints) -> None:
+    """Make each row of ``rows`` the state its checkpoint was captured from: boundary bytes, conv window and
+    position (every copy of ``pos``) in every layer. The rows' other record bytes are past ``pos mod 64 == 0``
+    and are never read."""
+    if any(p <= 0 or p % ops.C for p in positions):
+        raise ValueError(f"[isoexec-gdn] boundary checkpoints exist only at positive multiples of {ops.C}: {positions}")
+    if not rows:
+        return
+    l0 = layers[0]
+    dev = l0.ssm_state.device
+    kb = boundary_bytes()
+    for rec, win in checkpoints:
+        if rec.shape != (len(layers), l0.num_v_heads, kb) or win.shape[0] != len(layers):
+            raise RuntimeError(f"[isoexec-gdn] a boundary checkpoint of shape {tuple(rec.shape)} does not fit this "
+                               f"stack ({len(layers)} layers, {l0.num_v_heads} heads, {kb} bytes)")
+    rows_t = _dev_idx(rows, torch.long, dev)
+    rec = torch.stack([c[0] for c in checkpoints], dim=1)    # [L, M, HV, kb]
+    win = torch.stack([c[1] for c in checkpoints], dim=1)    # [L, M, ...]
+    pos = _dev_idx(positions, torch.int32, dev).view(-1, 1, 1).expand(len(rows), l0.num_v_heads, ops.NPOS)
+    for j, ly in enumerate(layers):
+        ly.ssm_state[rows_t, :, :kb] = rec[j]
+        ly.conv_state[rows_t] = win[j]
+        ly.records.pos[rows_t] = pos
+        for row, p in zip(rows, positions):
+            ly._row_pos[int(row)] = int(p)
 
 
+# The engine reaches these through the pool's class (runtimes/vllm/cpr_apc.py), never by importing this family.
 CprSm90GDN.capture_boundaries = staticmethod(capture_boundaries)
 CprSm90GDN.install_boundaries = staticmethod(install_boundaries)

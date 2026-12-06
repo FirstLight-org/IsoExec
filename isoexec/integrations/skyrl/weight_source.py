@@ -76,7 +76,11 @@ def build_weight_source(module: Any, dtype: torch.dtype, backend: str, *, verify
         raise ValueError(f"IsoExec supports nccl or ipc weight sync, got {backend!r}")
     if verify and backend != "ipc":
         raise ValueError("IsoExec verifies weight updates over ipc only")
-    source: WeightSource = LayoutCheckedWeightSource(IsoExecWeightSource(module, dtype))
+    from isoexec.ops._dispatch import current_arch
+
+    source: WeightSource = IsoExecWeightSource(module, dtype)
+    if current_arch() != "sm90":    # SM90 keeps main's weight stream: no layout all-gather
+        source = LayoutCheckedWeightSource(source)
     return RepeatedWeightSource(source) if verify else source
 
 

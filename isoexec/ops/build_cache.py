@@ -81,9 +81,7 @@ def build_sm90_extension(
     is folded into the build directory so a different checkout never reuses another's objects.
     """
     import torch
-    from torch.utils.cpp_extension import CUDA_HOME
-
-    from isoexec.ops.prebuilt import load_extension
+    from torch.utils.cpp_extension import CUDA_HOME, load
 
     upper = family.upper()
     src = Path(module_file).resolve().parent / "csrc"
@@ -109,7 +107,7 @@ def build_sm90_extension(
             includes.append(str(cccl))
 
     with _BUILD_LOCK, patch.dict(os.environ, {"TORCH_CUDA_ARCH_LIST": "9.0a"}):
-        return load_extension(
+        return load(
             name=f"isoexec_{family}_sm90_cuda",
             sources=[str(src / f) for f in sources],
             build_directory=str(build),

@@ -47,7 +47,19 @@ _T0_WALL = time.time()
 
 
 def enabled() -> bool:
-    return os.environ.get("ISOEXEC_LOAD_TIMERS", "1") != "0"
+    flag = os.environ.get("ISOEXEC_LOAD_TIMERS")
+    if flag is None:
+        from isoexec.core.sm90_main import sm90_device
+
+        return not sm90_device()    # SM90 keeps main's program: no timers unless asked for
+    return flag != "0"
+
+
+def sm90_untimed() -> bool:
+    """SM90 with the timers off keeps main's program: no first-call wrappers or synchronisations."""
+    from isoexec.core.sm90_main import sm90_device
+
+    return not enabled() and sm90_device()
 
 
 def add(name: str, seconds: float, count: int = 1) -> None:
@@ -136,6 +148,8 @@ def first_call(fn, name: str, *, emit_side: str | None = None):
     backward. A ``functools.partial`` stays a partial with the same arguments (callers read ``.keywords``)."""
     import functools
 
+    if sm90_untimed():
+        return fn
     if isinstance(fn, functools.partial):
         return functools.partial(_FirstCall(fn.func, name, emit_side), *fn.args, **fn.keywords)
     return functools.wraps(fn)(_FirstCall(fn, name, emit_side))

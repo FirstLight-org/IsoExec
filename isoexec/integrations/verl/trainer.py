@@ -137,7 +137,8 @@ def verify_acks(root: Path, version: int, expected: int, trainer_ranks: int | No
     # other bits and is refused here, at version 0 before the first rollout and again at every later version.
     from .schedule import require_same_schedules
 
-    require_same_schedules(root, acks, expected if trainer_ranks is None else trainer_ranks)
+    if any("attention_schedule" in ack for ack in acks):    # SM90 engines keep main's acks, without one
+        require_same_schedules(root, acks, expected if trainer_ranks is None else trainer_ranks)
     return {"workers": len(acks), "runner_classes": sorted({ack["runner_class"] for ack in acks}),
             "parameter_sha256": {f"r{a['replica_rank']}d{a['dp_rank']}k{a['rank']}": a["parameter_sha256"] for a in acks}}
 

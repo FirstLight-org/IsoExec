@@ -80,11 +80,13 @@ def enable_trainer_batch_invariant() -> bool:
     """Install owned batch-invariant reductions and forward-scoped GEMMs, and compile the reductions' Triton kernels
     for every operand class (``batch_invariant_install.warm``) before the model build, whose trainer preparation is
     the ``train`` seal point."""
+    from isoexec.ops._dispatch import current_arch
     from isoexec.ops.mm.batch_invariant_install import install, warm
     from isoexec.ops.mm.mm_fwd_scope import install_bmm_scope
 
     install()
-    warm()
+    if current_arch() != "sm90":    # SM90 keeps main's install: its reductions compile on first use
+        warm()
     install_bmm_scope()
     return True
 
