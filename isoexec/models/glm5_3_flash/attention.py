@@ -157,9 +157,12 @@ class GlmSparseAttention:
     def _weight(self):
         return self.w.kv_b_proj
 
-    def _out(self, o):
+    def _out(self, o, *, scatter=False):
         """o_proj: this rank's heads are its K shard; the ranks' FP32 roots are merged in rank order (TP = 1: the
-        whole projection, the same segments merged inside the kernel)."""
+        whole projection, the same segments merged inside the kernel). ``scatter`` (sequence parallelism): the same
+        tree keeps this rank's rows (``seams.Bf16MasterProjections`` subclasses: ``linear(..., scatter=True)``)."""
+        if scatter:
+            return self.p.linear(o.reshape(o.shape[0], -1), self.w.o_proj, tp=self.tp, scatter=True)
         return self.p.linear(o.reshape(o.shape[0], -1), self.w.o_proj, tp=self.tp)
 
     # ------------------------------------------------------------------ trainer
@@ -172,18 +175,27 @@ class GlmSparseAttention:
         o = self._attend(b, t, mask, q, parallel.copy(latent, self.tp), q_idx, k_idx, gate, w_idx)
         return self._out(o).view(b, t, -1) if project_out else o.view(b, t, -1, self.g.v_head_dim)
 
-    def forward_packed(self, x, seq):
+    def forward_packed(self, x, seq, *, sp=False):
         """``x`` bf16 [N, hidden]: the valid tokens of ``seq`` (``model.Packed``) in row-major order -> [N, hidden].
         The token-wise projections and o_proj run on the N packed rows, the rows the trainer's declared bound counts
         (``trainer_max_tokens``); only the selector and the attention run on the padded [B, T] layout, where a valid
-        query reads only positions of its own sequence at or before its own, so padding is never read."""
+        query reads only positions of its own sequence at or before its own, so padding is never read.
+
+        ``sp`` (sequence parallelism, TP > 1): ``x`` and the output are this rank's chunk of the N rows. The rows are
+        gathered (bytes) for the replicated token-wise part; its input gradient is already complete on every rank
+        (q_a / kv_a are whole, the head-local partials are summed through ``copy``), so the gather's backward keeps
+        this rank's rows (``parallel.sp_gather_replicated``). o_proj's tree keeps this rank's rows."""
+        if sp:
+            if self.tp is None:
+                raise ValueError("sparse-attention sequence parallelism needs a TP group")
+            x = parallel.sp_gather_replicated(x, self.tp)
         q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x)
         latent = parallel.copy(latent, self.tp)
         b, t = seq.b, seq.t
         q, latent, q_idx, k_idx, gate, w_idx = (seq.scatter(v).view(b * t, *v.shape[1:])
                                                  for v in (q, latent, q_idx, k_idx, gate, w_idx))
         o = self._attend(b, t, seq.mask, q, latent, q_idx, k_idx, gate, w_idx)
-        return self._out(seq.gather(o.view(b, t, *o.shape[1:])))
+        return self._out(seq.gather(o.view(b, t, *o.shape[1:])), scatter=sp)
 
     def _attend(self, b, t, mask, q, latent, q_idx, k_idx, gate, w_idx):
         """The selector and the absorbed attention on the padded rows of ``tokens`` (``b * t`` each; ``latent`` after
