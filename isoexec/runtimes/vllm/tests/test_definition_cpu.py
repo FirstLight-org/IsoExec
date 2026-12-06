@@ -557,8 +557,7 @@ def test_engine_expert_parallel_holds_whole_experts_and_follows_the_tp_ranks(mon
         _binding.engine_expert_group(tp_group)
 
 
-def test_decode_graphs_refuse_a_host_sized_expert_exchange(monkeypatch):
-    monkeypatch.setattr(_dispatch, "ARCH", "sm100")    # SM90 keeps main's engine, which refuses none
+def test_decode_graphs_refuse_a_host_sized_expert_exchange():
     moe = inn.MoE(hidden=8, num_experts=2, top_k=1, intermediate=4, routing="softmax_renorm", device="meta")
     host_sized = BoundOp("moe.expert_mlp", "impl", 1, "test", {}, lambda *a, **k: None)
     moe.slots.expert_mlp = host_sized
