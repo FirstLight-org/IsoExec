@@ -36,7 +36,7 @@ else
   checkpoint=${FP8_MODEL:?official FP8 release checkpoint}
 fi
 if [[ $mode == native ]]; then extra+=(--native); fi
-for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME CHECKPOINT_MANIFEST ISOEXEC_PREBUILT_DIR; do
+for name in checkpoint DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME CHECKPOINT_MANIFEST ISOEXEC_PREBUILT_DIR GLM53_DEPLOYMENT; do
   if [[ -n ${!name:-} && ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
 dep="$root/isoexec/models/glm5_3_flash/deploy/node4x8_gsm8k.json"
@@ -59,7 +59,17 @@ if [[ $recipe != fp8-control ]]; then
     response=1024
     token_budget=1536
   fi
+  # Site override (e.g. a 3x8 allocation): another BF16 declaration and a prompt count its DP degree divides.
+  # The declaration's shared part, and so the IsoExec program digest, is the same as the 4x8 one.
+  if [[ -n ${GLM53_DEPLOYMENT:-} ]]; then dep=$GLM53_DEPLOYMENT; fi
+  if [[ -n ${GLM53_TRAIN_PROMPTS:-} ]]; then prompts=$GLM53_TRAIN_PROMPTS; fi
+  # Site override: engine memory utilization for both arms (the native trainer keeps more GPU memory resident
+  # at the post-sync KV-cache wake than the 0.88 recipe leaves free on 3x8).
+  if [[ -n ${GLM53_ENGINE_UTIL:-} ]]; then util=$GLM53_ENGINE_UTIL; fi
 fi
+# Site override: number of GRPO updates per arm (the recipe's five by default). Both arms must use the same value.
+steps=${GLM53_STEPS:-5}
+[[ $steps =~ ^[1-9][0-9]*$ ]] || { echo "GLM53_STEPS must be a positive integer" >&2; exit 2; }
 run="$RUN_ROOT/$mode"
 validating=$(( ${#validate[@]} > 0 ))
 py="$RUNTIME/venv/bin/python"
@@ -136,8 +146,8 @@ else
     exit 1
   }
   config="$run/resolved-config.json"
-  settings=$(printf '{"seed":42,"steps":5,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d}' \
-    "$prompts" "$samples" "$response" "$token_budget")
+  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d}' \
+    "$steps" "$prompts" "$samples" "$response" "$token_budget")
   "$py" - "$checkpoint" "$dep" "$DATA_DIR" "$recipe" "$run" "$settings" "$root" "$mode" <<'PYCHK' || reject
 from hashlib import file_digest, sha256
 import json
@@ -205,7 +215,7 @@ fi
 cmd=("$py" -u "$root/examples/run_glm53_flash_gsm8k.py"
   --checkpoint "$checkpoint" --data "$DATA_DIR" --deployment "$dep" --gpus 4 "${extra[@]}" "${validate[@]}"
   --record-config "$config"
-  trainer.seed=42 trainer.max_training_steps=5 trainer.eval_interval=-1 trainer.ckpt_interval=-1
+  trainer.seed=42 trainer.max_training_steps="$steps" trainer.eval_interval=-1 trainer.ckpt_interval=-1
   trainer.train_batch_size="$prompts" trainer.policy_mini_batch_size="$prompts"
   trainer.micro_train_batch_size_per_gpu=1 trainer.micro_forward_batch_size_per_gpu=1
   trainer.max_prompt_length=512 trainer.max_tokens_per_microbatch="$token_budget" trainer.algorithm.use_entropy_loss=true

@@ -91,8 +91,6 @@ CONFIG_DIFFERENCES = (
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.recompute_(granularity|method|num_layers)",
      "no recomputation in either arm: trainer.gradient_checkpointing=false clears these in stock SkyRL and IsoExec "
      "builds without recomputation from the same flag"),
-    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.sequence_parallel",
-     "stock MoELayer requires sequence parallelism at TP4; IsoExec keeps its declared replicated token rows"),
 )
 NUMBER = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
 
