@@ -53,7 +53,7 @@ def _value(v, dev):
     return v
 
 
-def build(meta, ints, dev, group=None, params=None):
+def build(meta, ints, dev, group=None, params=None, tp=None):
     if "shape" in meta:
         dtype = getattr(torch, meta["dtype"])
         real = (params or {}).get(meta.get("param"))
@@ -75,13 +75,19 @@ def build(meta, ints, dev, group=None, params=None):
             base = torch.zeros(n, dtype=dtype, device=where)
         return base.as_strided(shape, stride)
     if "seq" in meta:
-        return [build(v, ints, dev, group, params) for v in meta["seq"]]
+        return [build(v, ints, dev, group, params, tp) for v in meta["seq"]]
     if "v" in meta:
         return _value(meta["v"], dev)
     if "group" in meta:
         if group is None:
             raise Unreplayable("a process group outside a collective replay")
         return group
+    if meta.get("type") == "DistTp" and tp is not None:
+        return tp
+    if meta.get("type") == "RedOpType":  # the step's all-reduces are sums (log-prob normalizer, SP grads)
+        import torch.distributed as dist
+
+        return dist.ReduceOp.SUM
     raise Unreplayable(f"argument of type {meta.get('type')}")
 
 
@@ -146,8 +152,8 @@ def make_call(sig, ints, dev, group=None, tp=None, params=None, projections=()):
         raise Unreplayable(f"no call recorded (innermost CPU op {name})")
     if kind == "triton":
         raise Unreplayable("a Triton launch outside any logged call")
-    a = [build(m, ints, dev, group, params) for m in sig["args"]]
-    k = {kk: build(m, ints, dev, group, params) for kk, m in sig["kwargs"].items()}
+    a = [build(m, ints, dev, group, params, tp) for m in sig["args"]]
+    k = {kk: build(m, ints, dev, group, params, tp) for kk, m in sig["kwargs"].items()}
     if kind == "aten":
         ns, op, overload = name.split(".")
         fn = getattr(getattr(getattr(torch.ops, ns), op), overload)
@@ -164,8 +170,6 @@ def make_call(sig, ints, dev, group=None, tp=None, params=None, projections=()):
         fn = getattr(owner, attr)
     elif kind == "coll":
         fn = _resolve(name)
-        if sig["args"] and sig["args"][0].get("type") == "DistTp":
-            a[0] = tp
     else:
         raise Unreplayable(kind)
     return lambda: fn(*a, **k)
@@ -235,7 +239,18 @@ def time_single(site, fn, iters, warm=5):
     return dict(median_us=statistics.median(ts), min_us=min(ts), host_us=host)
 
 
+def _pointer_like(meta) -> bool:
+    """An integer argument that looks like a device address (a raw pointer the step passed): not replayable."""
+    if "seq" in meta:
+        return any(_pointer_like(v) for v in meta["seq"])
+    v = meta.get("v")
+    return isinstance(v, int) and not isinstance(v, bool) and v > 1 << 40
+
+
 def single(args):
+    """Replay the units from ``--start``, one JSON line per unit in ``replay-...jsonl`` (a 'start' line first, so a
+    unit that kills the CUDA context is known: the driver restarts past it). With every unit done, one profiled call
+    of each unit that replayed checks its kernels, and the JSON is written."""
     inv_dir = Path(args.single)
     inv = json.loads((inv_dir / f"inventory-{args.arm}-rank{args.rank}.json").read_text())
     ints_all = torch.load(inv_dir / f"inventory-{args.arm}-rank{args.rank}-ints.pt")
@@ -246,51 +261,85 @@ def single(args):
     units = [u for u in inv["units"] if not u["comm"]]
     if args.only:
         units = [u for u in units if args.only in u["site"] or args.only in u["name"]]
-    print(f"[SP-REPLAY] {args.arm} rank {args.rank}: {len(units)} single-GPU units "
-          f"({sum(1 for u in inv['units'] if u['comm'])} collective units left to --coll)", flush=True)
-    out, calls = [], {}
-    for i, u in enumerate(units):
-        sig = inv["sigs"][u["sig"]]
-        rec = dict(site=u["site"], sig=u["sig"], kind=u["kind"], name=u["name"], count=u["count"],
-                   profile_us=u["profile_us"], kernels={k: v["count"] / u["count"] for k, v in u["kernels"].items()})
-        try:
-            fn = make_call(sig, ints_all.get(u["sig"]), dev)
-            rec.update(time_single(u["site"], fn, args.iters))
-            calls[i] = fn
-        except Exception as exc:  # noqa: BLE001 -- a unit that cannot replay keeps its profile time, flagged
-            rec["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-            torch.cuda.synchronize()
-        out.append(rec)
-        if (i + 1) % 50 == 0:
-            print(f"[SP-REPLAY] {i + 1}/{len(units)}", flush=True)
-    # one profiled call of each unit: did the replay launch the step's kernels?
+    stem = inv_dir / f"replay-{args.arm}-rank{args.rank}{args.tag}"
+    log = Path(f"{stem}.jsonl")
+    done = {}
+    if args.start and log.exists():
+        for line in log.read_text().splitlines():
+            r = json.loads(line)
+            if "unit" in r and "start" not in r:
+                done[r["unit"]] = r
+        crashed = [json.loads(x)["unit"] for x in log.read_text().splitlines() if '"start"' in x]
+        for i in crashed:
+            if i not in done and i < args.start:
+                done[i] = dict(unit=i, error="killed the CUDA context (illegal access) in an earlier pass")
+    elif log.exists():
+        log.unlink()
+    print(f"[SP-REPLAY] {args.arm} rank {args.rank}: {len(units)} single-GPU units from {args.start} "
+          f"({sum(1 for u in inv['units'] if u['comm'])} collective units left to the collective replay)", flush=True)
+
+    def record(u):
+        return dict(site=u["site"], sig=u["sig"], kind=u["kind"], name=u["name"], count=u["count"],
+                    profile_us=u["profile_us"], kernels={k: v["count"] / u["count"] for k, v in u["kernels"].items()})
+
+    with log.open("a") as fh:
+        for i, u in enumerate(units):
+            if i < args.start or i in done:
+                continue
+            fh.write(json.dumps(dict(unit=i, start=True)) + "\n")
+            fh.flush()
+            rec = dict(unit=i)
+            sig = inv["sigs"][u["sig"]]
+            try:
+                if any(_pointer_like(m) for m in sig.get("args", []) + list(sig.get("kwargs", {}).values())):
+                    raise Unreplayable("a raw device-pointer argument")
+                fn = make_call(sig, ints_all.get(u["sig"]), dev)
+                rec.update(time_single(u["site"], fn, args.iters))
+            except Exception as exc:  # noqa: BLE001 -- a unit that cannot replay keeps its profile time, flagged
+                rec["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+                torch.cuda.synchronize()
+            done[i] = rec
+            fh.write(json.dumps(rec) + "\n")
+            fh.flush()
+            if (i + 1) % 100 == 0:
+                print(f"[SP-REPLAY] {i + 1}/{len(units)}", flush=True)
+    # one profiled call of each unit that replayed: did it launch the step's kernels?
     from torch.profiler import ProfilerActivity, profile
 
+    from isoexec.models.glm5_3_flash.tests.trainer_sp_profile_gpu import _device_work, _launchers
+
+    calls = {}
+    for i, u in enumerate(units):
+        if "median_us" in done.get(i, {}):
+            calls[i] = make_call(inv["sigs"][u["sig"]], ints_all.get(u["sig"]), dev)
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
         for i, fn in calls.items():
             def labelled(i=i, fn=fn):  # the label opens on the thread that runs the unit (autograd's, for bwd)
                 with torch.profiler.record_function(f"unit:{i}"):
                     return fn()
-            in_scope(out[i]["site"], labelled)
+            in_scope(units[i]["site"], labelled)
         torch.cuda.synchronize()
-    cpu_t = torch.autograd.DeviceType.CPU
     events = list(prof.events())
-    frontend = {e.id: e for e in events if e.device_type == cpu_t and not e.linked_correlation_id}
+    _, launcher = _launchers(events)
     seen = {}
     for e in events:
-        if e.device_type == cpu_t or getattr(e, "is_user_annotation", False) or e.name.startswith(("unit:", "sleep")):
+        if not _device_work(e) or e.name.startswith("unit:"):
             continue
-        p = frontend.get(e.linked_correlation_id)
+        p = launcher(e)
         while p is not None and not p.name.startswith("unit:"):
             p = p.cpu_parent
         if p is not None:
             d = seen.setdefault(int(p.name[5:]), {})
             d[e.name] = d.get(e.name, 0) + 1
-    for i in calls:
-        got, want = seen.get(i, {}), out[i]["kernels"]
-        out[i]["replay_kernels"] = got
-        out[i]["same_kernels"] = {k: round(v) for k, v in want.items()} == got
-    path = inv_dir / f"replay-{args.arm}-rank{args.rank}.json"
+    out = []
+    for i, u in enumerate(units):
+        rec = dict(record(u), **{k: v for k, v in done.get(i, dict(error="not run")).items() if k != "unit"})
+        if i in calls:
+            got = seen.get(i, {})
+            rec["replay_kernels"] = got
+            rec["same_kernels"] = {k: round(v) for k, v in rec["kernels"].items()} == got
+        out.append(rec)
+    path = Path(f"{stem}.json")
     path.write_text(json.dumps(dict(arm=args.arm, rank=args.rank, iters=args.iters,
                                     device=torch.cuda.get_device_name(), visible=os.environ.get("CUDA_VISIBLE_DEVICES"),
                                     units=out)))
@@ -318,7 +367,7 @@ def replay_collectives(inv_dir: Path, arm: str, iters: int, model=None):
     group = mpu.get_tensor_model_parallel_group()
     tp = DistTp(group)
     params = {n: p for n, p in model.named_parameters()} if model is not None else {}
-    projections = [o for o in gc.get_objects() if isinstance(o, bf16.Bf16CheckpointProjections)]
+    projections = [o for o in gc.get_objects() if issubclass(type(o), bf16.Bf16CheckpointProjections)]
     mine = json.loads((inv_dir / f"inventory-{arm}-rank{rank}.json").read_text())
     ints = torch.load(inv_dir / f"inventory-{arm}-rank{rank}-ints.pt")
     first = json.loads((inv_dir / f"inventory-{arm}-rank0.json").read_text())
@@ -375,7 +424,7 @@ def replay_collectives(inv_dir: Path, arm: str, iters: int, model=None):
                 m["wire_us"] = min(m["rank_median_us"])
                 m["skew_us"] = max(m["rank_median_us"]) - min(m["rank_median_us"])
             merged.append(m)
-        path = inv_dir / f"coll-{arm}.json"
+        path = inv_dir / f"coll-{arm}{os.environ.get('ISOEXEC_SP_REPLAY_TAG', '')}.json"
         path.write_text(json.dumps(dict(arm=arm, world=world, iters=iters, visible=os.environ.get("CUDA_VISIBLE_DEVICES"),
                                         collectives=merged)))
         bad = sum(1 for m in merged if "error" in m)
@@ -443,49 +492,100 @@ def inventory_table(inv_dir: Path, rank: int):
 
 # ---------------------------------------------------------------------------------------------------- model
 def model(inv_dir: Path, rank: int):
+    """count x per-call time, summed per site. Per-call time: single-GPU units, the min over the replay repeats of each
+    repeat's median; collectives, the min over repeats of the wire time (min over ranks of the per-rank median).
+    A unit that did not replay keeps its inventory-step profile time (flagged). The harness's own step barrier is
+    left out."""
     arms = ("tp", "sp")
-    rep = {a: json.loads((inv_dir / f"replay-{a}-rank{rank}.json").read_text()) for a in arms
-           if (inv_dir / f"replay-{a}-rank{rank}.json").exists()}
-    col = {a: json.loads((inv_dir / f"coll-{a}.json").read_text()) for a in arms if (inv_dir / f"coll-{a}.json").exists()}
     inv = {a: json.loads((inv_dir / f"inventory-{a}-rank{rank}.json").read_text()) for a in arms}
-    site_t = {a: {} for a in arms}
-    notes = {a: dict(fallback=0, fallback_us=0.0, other_kernels=0) for a in arms}
+    reps = {a: [json.loads(f.read_text()) for f in sorted(inv_dir.glob(f"replay-{a}-rank{rank}*.json"))] for a in arms}
+    cols = {a: [json.loads(f.read_text()) for f in sorted(inv_dir.glob(f"coll-{a}*.json"))] for a in arms}
+    rows = {a: {} for a in arms}
     for a in arms:
-        for r in rep.get(a, {}).get("units", []):
-            per = r.get("median_us")
-            if per is None:
-                per = r["profile_us"] / r["count"]
-                notes[a]["fallback"] += 1
-                notes[a]["fallback_us"] += r["profile_us"]
-            if r.get("same_kernels") is False:
-                notes[a]["other_kernels"] += 1
-            s = site_t[a].setdefault(r["site"], [0.0, 0.0])
-            s[0] += r["count"] * per
-        # collectives: by the site of the step's unit for that signature
-        coll_site = {u["sig"]: u["site"] for u in inv[a]["units"] if u["kind"] == "coll"}
-        for c in col.get(a, {}).get("collectives", []):
-            per = c.get("wire_us")
-            site = coll_site.get(c["sig0"], "~collective " + c["name"].rsplit(".", 1)[-1])
-            s = site_t[a].setdefault(site, [0.0, 0.0])
-            if per is None:
-                notes[a]["fallback"] += 1
+        rep = {}
+        for r in reps[a]:
+            for u in r["units"]:
+                rep.setdefault((u["site"], u["sig"]), []).append(u)
+        for u in inv[a]["units"]:
+            if u["comm"] or u["site"] == "fwd ~STEP":
                 continue
-            s[1] += c["count"] * per
-    print(f"# step model, rank {rank}: sum over units of count x replay median (single GPU) + count x wire time "
-          f"(collectives, min over ranks)\n")
-    print("| site | TP compute ms | TP coll ms | SP compute ms | SP coll ms | SP - TP ms |\n|---|---:|---:|---:|---:|---:|")
-    rows = []
+            got = [x for x in rep.get((u["site"], u["sig"]), []) if "median_us" in x]
+            row = dict(site=u["site"], sig=u["sig"], kind=u["kind"], name=u["name"], count=u["count"], coll=False)
+            if got:
+                row.update(per=min(x["median_us"] for x in got), src="replay",
+                           other_kernels=any(x.get("same_kernels") is False for x in got))
+            else:
+                row.update(per=u["profile_us"] / u["count"], src="profile")
+            rows[a][(u["site"], u["sig"])] = row
+        best = {}
+        for c in (c for r in cols[a] for c in r["collectives"]):
+            b = best.setdefault(c["sig0"], dict(c, wires=[]))
+            if "wire_us" in c:
+                b["wires"].append(c["wire_us"])
+        prof_of = {}
+        for u in inv[a]["units"]:
+            if u["kind"] == "coll":
+                prof_of.setdefault(u["sig"], [0.0, 0])
+                prof_of[u["sig"]][0] += u["profile_us"]
+                prof_of[u["sig"]][1] += u["count"]
+        for sig, c in best.items():
+            if c["site"] == "fwd ~STEP":
+                continue
+            row = dict(site=c["site"], sig=sig, kind="coll", name=c["name"], count=c["count"], coll=True,
+                       arguments=c.get("arguments", ""))
+            if c["wires"]:
+                row.update(per=min(c["wires"]), src="replay", skew=c.get("skew_us"))
+            else:
+                pu, pn = prof_of.get(sig, [0.0, 1])
+                row.update(per=pu / max(pn, 1), src="profile", error=c.get("error"))
+            rows[a][(c["site"], sig)] = row
+    same = {k for k in rows["tp"] if k in rows["sp"] and rows["tp"][k]["count"] == rows["sp"][k]["count"]}
+    site_t = {a: {} for a in arms}
+    for a in arms:
+        for k, r in rows[a].items():
+            t = site_t[a].setdefault(r["site"], [0.0, 0.0])
+            t[1 if r["coll"] else 0] += r["count"] * r["per"]
+    print(f"# step model, rank {rank}: count x per-call time (single-GPU units: min over {len(reps['tp'])} / "
+          f"{len(reps['sp'])} replay repeats of the median; collectives: min over {len(cols['tp'])} / "
+          f"{len(cols['sp'])} repeats of the wire time)\n")
+    print("| site | TP compute ms | TP collective ms | SP compute ms | SP collective ms | SP - TP ms |\n"
+          "|---|---:|---:|---:|---:|---:|")
+    out = []
     for site in set(site_t["tp"]) | set(site_t["sp"]):
-        t, s = site_t["tp"].get(site, [0.0, 0.0]), site_t["sp"].get(site, [0.0, 0.0])
-        rows.append((site, t, s, sum(s) - sum(t)))
-    for site, t, s, d in sorted(rows, key=lambda r: -abs(r[3])):
-        if max(sum(t), sum(s)) < 20 and abs(d) < 20:
+        t, s_ = site_t["tp"].get(site, [0.0, 0.0]), site_t["sp"].get(site, [0.0, 0.0])
+        out.append((site, t, s_, sum(s_) - sum(t)))
+    for site, t, s_, d in sorted(out, key=lambda r: -abs(r[3])):
+        if abs(d) < 10 and max(sum(t), sum(s_)) < 300:
             continue
-        print(f"| {site} | {t[0] / 1000:.3f} | {t[1] / 1000:.3f} | {s[0] / 1000:.3f} | {s[1] / 1000:.3f} | {d / 1000:+.3f} |")
+        print(f"| {site} | {t[0] / 1000:.3f} | {t[1] / 1000:.3f} | {s_[0] / 1000:.3f} | {s_[1] / 1000:.3f} | "
+              f"{d / 1000:+.3f} |")
     tot = {a: [sum(v[0] for v in site_t[a].values()), sum(v[1] for v in site_t[a].values())] for a in arms}
     print(f"| **total** | {tot['tp'][0] / 1000:.2f} | {tot['tp'][1] / 1000:.2f} | {tot['sp'][0] / 1000:.2f} | "
           f"{tot['sp'][1] / 1000:.2f} | {(sum(tot['sp']) - sum(tot['tp'])) / 1000:+.2f} |")
-    print(f"\nTP {sum(tot['tp']) / 1000:.2f} ms, SP {sum(tot['sp']) / 1000:.2f} ms; notes {notes}")
+    same_t = {a: sum(rows[a][k]["count"] * rows[a][k]["per"] for k in same) for a in arms}
+    print(f"\nTP {sum(tot['tp']) / 1000:.2f} ms, SP {sum(tot['sp']) / 1000:.2f} ms per step (device time, no host "
+          f"gaps). Units with the same signature and calls in both arms: TP {same_t['tp'] / 1000:.2f} ms, SP "
+          f"{same_t['sp'] / 1000:.2f} ms (the same work; the difference is the replay repeats' noise).")
+    for a in arms:
+        fb = [r for r in rows[a].values() if r["src"] == "profile"]
+        ok = [r for r in rows[a].values() if r["src"] == "replay"]
+        ok_t = sum(r['count'] * r['per'] for r in ok)
+        fb_t = sum(r['count'] * r['per'] for r in fb)
+        bad = sum(1 for r in ok if r.get("other_kernels"))
+        print(f"{a}: {len(ok)} rows replayed ({ok_t / 1000:.2f} ms; {bad} launched other kernels than the step), "
+              f"{len(fb)} rows on profile time ({fb_t / 1000:.2f} ms)")
+    print("\n## the rows only one arm has, or with other calls per step (the TP - SP difference), by per-step time\n")
+    print("| arm | site | unit | arguments | calls | us per call | ms per step | source |\n|---|---|---|---|---:|---:|---:|---|")
+    diff = [(a, r) for a in arms for k, r in rows[a].items() if k not in same]
+    for a, r in sorted(diff, key=lambda x: -x[1]["count"] * x[1]["per"]):
+        if r["count"] * r["per"] < 20:
+            continue
+        sig = inv[a]["sigs"].get(r["sig"])
+        args = r.get("arguments") or (describe(sig) if sig else "")
+        print(f"| {a} | {r['site']} | {r['kind']} {r['name'].rsplit('.', 2 if r['kind'] == 'aten' else 1)[-2 if r['kind'] == 'aten' else -1]} "
+              f"| {args[:110]} | {r['count']} | {r['per']:.1f} | {r['count'] * r['per'] / 1000:.3f} | {r['src']} |")
+    (inv_dir / f"model-rank{rank}.json").write_text(json.dumps(
+        {a: [dict(r, key=list(k), same=k in same) for k, r in rows[a].items()] for a in arms}))
 
 
 def main():
@@ -497,6 +597,8 @@ def main():
     ap.add_argument("--rank", type=int, default=0)
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--only", default="", help="replay only units whose site or name contains this")
+    ap.add_argument("--tag", default="", help="suffix of the output file name (one per repeat)")
+    ap.add_argument("--start", type=int, default=0, help="resume the single replay at this unit (after a crash)")
     args = ap.parse_args()
     if args.single:
         single(args)

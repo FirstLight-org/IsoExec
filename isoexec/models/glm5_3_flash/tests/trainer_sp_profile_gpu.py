@@ -178,6 +178,23 @@ def _site_of(events, main_thread):
     return site, path
 
 
+def _launchers(events):
+    """The CPU event a device event belongs to: the scope that enclosed its launch (the CUDA runtime / driver call
+    with the device event's correlation id; its parent, so a launch from a C extension inside a user scope lands in
+    that scope); else the frontend op the profiler linked it to."""
+    cpu_t = torch.autograd.DeviceType.CPU
+    frontend = {e.id: e for e in events if e.device_type == cpu_t and not e.linked_correlation_id}
+    runtime = {e.id: e for e in events if e.device_type == cpu_t and e.name.startswith("cu")}
+
+    def launcher(e):
+        r = runtime.get(e.id)
+        if r is not None and r.cpu_parent is not None:
+            return r.cpu_parent
+        return frontend.get(e.linked_correlation_id)
+
+    return frontend, launcher
+
+
 def _device_work(e) -> bool:
     return not (e.device_type == torch.autograd.DeviceType.CPU or getattr(e, "is_user_annotation", False)
                 or e.name.startswith(ANNOTATION) or "annotation" in str(getattr(e, "activity_type", "")))
@@ -190,12 +207,12 @@ def analyze(prof, main_thread):
     trace_start = prof.profiler.kineto_results.trace_start_ns()
     events = list(prof.events())
     site, path = _site_of(events, main_thread)
-    frontend = {e.id: e for e in events if e.device_type == cpu_t and not e.linked_correlation_id}
+    frontend, launcher = _launchers(events)
     kernels = []
     for e in events:
         if not _device_work(e):
             continue
-        op = frontend.get(e.linked_correlation_id)
+        op = launcher(e)
         s = site(op) if op is not None else "~unattributed"
         kernels.append([s, e.name[:110], trace_start + int(e.time_range.start * 1000),
                         int(e.time_range.elapsed_us() * 1000)])
@@ -425,26 +442,28 @@ class Inventory:
         import types
 
         exts, seen = [], set()
-        mods = [m for m in gc.get_objects() if isinstance(m, types.ModuleType)] + list(sys.modules.values())
+        # type() and vars() only: lazy-import proxies (wandb's) import their target on any attribute access
+        mods = [m for m in gc.get_objects() if issubclass(type(m), types.ModuleType)] + list(sys.modules.values())
         for mod in mods:
-            f = getattr(mod, "__file__", None) or ""
+            f = (vars(mod).get("__file__") if issubclass(type(mod), types.ModuleType) else None) or ""
+            if not isinstance(f, str):
+                continue
             if id(mod) in seen or not f.endswith(".so") or "site-packages" in f or "dist-packages" in f:
                 continue
             seen.add(id(mod))
             count = 0
-            for n in dir(mod):
-                fn = getattr(mod, n, None)
+            for n, fn in list(vars(mod).items()):
                 if not n.startswith("_") and type(fn).__name__ == "builtin_function_or_method":
-                    setattr(mod, n, wrap("ext", f"{mod.__name__}.{n}", fn))
+                    setattr(mod, n, wrap("ext", f"{vars(mod)['__name__']}.{n}", fn))
                     count += 1
             if count:
-                exts.append(dict(module=mod.__name__, file=f, functions=count))
+                exts.append(dict(module=vars(mod)["__name__"], file=f, functions=count))
         # the row-parallel projections (GEMM + all-reduce, or + reduce-scatter under SP) are one collective unit:
         # the closures each projection set holds
         from isoexec.models.glm5_3_flash import bf16
 
         for obj in gc.get_objects():
-            if isinstance(obj, bf16.Bf16CheckpointProjections):
+            if issubclass(type(obj), bf16.Bf16CheckpointProjections):
                 for attr in ("row_linear", "row_linear_rs"):
                     fn = getattr(obj, attr, None)
                     if fn is not None and not getattr(fn, "__isoexec_inventory__", False):
@@ -478,12 +497,12 @@ def inventory_rows(prof, main_thread, inv):
     cpu_t = torch.autograd.DeviceType.CPU
     events = list(prof.events())
     site, _ = _site_of(events, main_thread)
-    frontend = {e.id: e for e in events if e.device_type == cpu_t and not e.linked_correlation_id}
+    frontend, launcher = _launchers(events)
     units, kernels = {}, {}
     for e in events:
         if not _device_work(e):
             continue
-        op = frontend.get(e.linked_correlation_id)
+        op = launcher(e)
         coll = call = shaped = None
         p = op
         while p is not None:
