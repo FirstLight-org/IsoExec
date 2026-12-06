@@ -19,7 +19,7 @@ schedule only when every call starts at a multiple of 64 (`tests/test_relations_
 A second reducer exists (`kda/glm_rec_sm100`, per token, block 1). A deployment that wants it selects it explicitly
 (`schedule.select(schedule.TOKEN)`); its manifest differs and its state pool is refused by this package's engine.
 
-The GLM-5.3-Flash model (`isoexec/models/glm5_3_flash`) builds its KDA layers on `engine.py` and `vllm_cache.py`.
+The GLM-5.3-Flash model (`isoexec/models/glm5_3_flash`) builds its KDA layers on `engine.py` and on `isoexec/runtimes/vllm/glm_kda_cache.py`, which places the KDA state in vLLM-owned Mamba pages.
 The `isoexec.nn` modules `GLMKimiDeltaRule` / `GLMKimiDeltaAttention` that `integration.py` binds as
 `backend="sm100"` are not part of this repository; the sections below that name them describe that binding.
 

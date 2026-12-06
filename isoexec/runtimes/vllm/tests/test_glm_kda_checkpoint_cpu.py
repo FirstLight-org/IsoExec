@@ -14,7 +14,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MLAAtten
 from vllm.v1.request import Request
 
 from isoexec.ops.kda.glm_sm100 import engine, ops, record_layout
-from isoexec.ops.kda.glm_sm100.vllm_cache import ScheduledKdaStateLayer
+from isoexec.runtimes.vllm.glm_kda_cache import ScheduledKdaStateLayer
 
 
 def cache_setup(heads, physical=128, blocks=32):
@@ -278,10 +278,10 @@ def test_decode_metadata_reads_the_aligned_slots_without_staging(padded, real, m
     from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
     from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 
-    from isoexec.ops.kda.glm_sm100.vllm_cache import ScheduledKdaMetadataBuilder
+    from isoexec.runtimes.vllm.glm_kda_cache import ScheduledKdaMetadataBuilder
 
     monkeypatch.setattr(vllm_torch, "PIN_MEMORY", False)
-    fixture = Path(__file__).parents[4] / "models/glm5_3_flash/tests/fixtures/slice_l4_config.json"
+    fixture = Path(__file__).parents[3] / "models/glm5_3_flash/tests/fixtures/slice_l4_config.json"
     if not fixture.is_file():
         pytest.skip("four-layer GLM config fixture unavailable")
     raw = json.loads(fixture.read_text())

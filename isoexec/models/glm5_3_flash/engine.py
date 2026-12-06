@@ -283,7 +283,7 @@ def bind_layer_state(layer, vllm_config, layer_prefix: str) -> LayerState:
                   for name, (rows, width, dtype) in shapes.items()}
         cache = planes["latent"]
     elif native_mamba:
-        from isoexec.ops.kda.glm_sm100.vllm_cache import ScheduledKdaStateLayer
+        from isoexec.runtimes.vllm.glm_kda_cache import ScheduledKdaStateLayer
 
         tp = vllm_config.parallel_config.tensor_parallel_size
         cache = ScheduledKdaStateLayer(f"{layer_prefix}.kda.state", layer.geom.linear_num_heads // tp, comp)

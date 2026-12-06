@@ -13,8 +13,8 @@ from vllm.v1.attention.backends.gdn_attn import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from .engine import KdaStatePool
-from .spec import CHUNK_LENGTH
+from isoexec.ops.kda.glm_sm100.engine import KdaStatePool
+from isoexec.ops.kda.glm_sm100.spec import CHUNK_LENGTH
 
 
 def native_state_shapes(local_heads):

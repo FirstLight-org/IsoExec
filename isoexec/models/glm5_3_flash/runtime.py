@@ -922,7 +922,7 @@ class Glm5NextForConditionalGeneration(_Member, nn.Module):
     def engine_mamba_state_layout(self, tp):
         if gcfg.kda_state_cache(self.geom, self.deployment) != "mamba_align":
             return None
-        from isoexec.ops.kda.glm_sm100.vllm_cache import native_state_shapes
+        from isoexec.runtimes.vllm.glm_kda_cache import native_state_shapes
 
         return {"shapes": native_state_shapes(self.geom.linear_num_heads // tp),
                 "dtypes": ["bfloat16", "uint8"], "hash_block_size": 64, "checkpoint_owner": "vllm"}
