@@ -1,4 +1,4 @@
-"""Summarize a multi-node, five-update DeepSeek-V4.1-Flash low-bit GSM8K comparison (the GLM-5.3-Flash four-node
+"""Summarize a multi-node, ten-update DeepSeek-V4.1-Flash low-bit GSM8K comparison (the GLM-5.3-Flash four-node
 report's metrics and checks, on V4.1's records).
 
     report_v41_flash_gsm8k.py RUN_ROOT [--csv steps.csv] [--markdown steps.md] [--output comparison.json]
@@ -143,7 +143,7 @@ def response_length(tokens, responses, low, high):
                 mean_response_tokens=tokens / responses, min_response_tokens=low, max_response_tokens=high)
 
 
-def read_steps(path, steps=5):
+def read_steps(path, steps=10):
     """SkyRL's per-step JSONL (SKYRL_STEP_METRICS_JSONL): the tracker payload of updates 1 through ``steps``."""
     data = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     if [r.get("step") for r in data] != list(range(1, steps + 1)):
@@ -570,7 +570,7 @@ def write_tables(result, csv_path=None, markdown_path=None):
                  "| --- |" + " ---: |" * len(TABLE)]
         lines += ["| " + r["arm"] + " | " + " | ".join(cell(r.get(key)) for _, key in TABLE) + " |" for r in rows]
         summary = result.get("paper_means_steps_2_on") or {}
-        for label, field in (("native mean 2-5", "native_mean_2_on"), ("isoexec mean 2-5", "isoexec_mean_2_on"),
+        for label, field in (("native mean from step 2", "native_mean_2_on"), ("isoexec mean from step 2", "isoexec_mean_2_on"),
                              ("IsoExec / native", "iso_over_native")):
             values = (cell((summary.get(key) or {}).get(field)) for _, key in TABLE[1:])
             lines.append(f"| {label} | | " + " | ".join(values) + " |")

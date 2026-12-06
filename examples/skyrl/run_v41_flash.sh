@@ -53,13 +53,13 @@ done
 prompts=${V41_TRAIN_PROMPTS:-96}
 samples=4
 response=1024
-steps=5
+steps=10
 token_budget=1536
 util=${V41_ENGINE_UTIL:-0.8}
 # Native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16
-# straight-through backward (SKYRL_DSV41_FAKE_QUANT). PLACEHOLDER: the value is the one the native fake-quant lane
-# defines; until it is filled in, only --validate-only runs the native arm.
-native_fake_quant=PLACEHOLDER_SKYRL_DSV41_FAKE_QUANT
+# straight-through backward (SKYRL_DSV41_FAKE_QUANT=vllm_sm100: vLLM 0.33's SM100 formats, blocks and scale rules at
+# every quantization point, zanderjiang/SkyRL v41-lowbit-e2e-skyrl at or after 6639a4dc).
+native_fake_quant=vllm_sm100
 py="$RUNTIME/venv/bin/python"
 export PYTHONPATH="$root:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_HOME PATH="$CUDA_HOME/bin:$PATH"
