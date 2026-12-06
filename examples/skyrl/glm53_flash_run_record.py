@@ -354,6 +354,13 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
     except OSError as exc:
         storage.update(writable=False, error=str(exc))
     marker = Path(run_dir) / "nodes" / socket.gethostname()
+    if os.environ.get("GLM53_NODE_LOCAL_RUN_ROOT") == "1":
+        # Every node's processes write the arm's per-process records under its own copy of the run directory.
+        for sub in ("events", "receipts", "load-timers", "logs"):
+            try:
+                (Path(run_dir) / sub).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(socket.gethostname() + "\n")
