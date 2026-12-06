@@ -1,5 +1,6 @@
-"""The multi-node low-bit GSM8K declarations (``deployment``, CPU): both shapes admit, name one program, and derive
-the SkyRL settings and the prebuilt store's placements; the refusals are named."""
+"""The multi-node low-bit GSM8K declarations (``deployment``, CPU): both shapes admit at trainer TP4 (the GLM-5.3
+pair's layout), name one program, and derive the SkyRL settings and the prebuilt store's placements; the refusals are
+named."""
 import json
 from pathlib import Path
 
@@ -10,7 +11,8 @@ from isoexec.models.deepseek_v4_1_flash import deployment as D
 from isoexec.models.deepseek_v4_1_flash import prebuilt_sweep as ps
 
 FIXTURES = Path(__file__).parent / "fixtures"
-SHAPES = {"node4x8_gsm8k_lowbit.json": (4, 32), "node3x8_gsm8k_lowbit.json": (3, 24)}
+#: declaration: (nodes, EP = GPUs, trainer DP at TP4, trainer_max_tokens = 1,536 + (TP - 1) x 384 / DP sequences)
+SHAPES = {"node4x8_gsm8k_lowbit.json": (4, 32, 8, 1680), "node3x8_gsm8k_lowbit.json": (3, 24, 6, 1728)}
 
 
 def release(recipe=C.LOWBIT_RECIPE):
@@ -20,17 +22,18 @@ def release(recipe=C.LOWBIT_RECIPE):
     return raw
 
 
-def raw_of(name="node4x8_gsm8k_lowbit.json"):
+def raw_of(name="node3x8_gsm8k_lowbit.json"):
     return json.loads((D.DEPLOY / name).read_text())
 
 
 @pytest.mark.parametrize("name", sorted(SHAPES))
 def test_declarations_admit_one_program(name):
-    nodes, ep = SHAPES[name]
+    nodes, ep, dp, rows = SHAPES[name]
     dep = D.load(D.DEPLOY / name)
     D.admit(dep, release())
     assert (dep.nodes, dep.engine.count, dep.engine.tp, dep.engine.ep) == (nodes, nodes, 8, 8)
-    assert (dep.trainer.tp, dep.trainer.ep, dep.trainer.dp) == (1, ep, ep)
+    assert (dep.trainer.tp, dep.trainer.ep, dep.trainer.dp, dep.trainer.etp) == (4, ep, dp, 1)
+    assert dep.trainer_max_tokens == rows
     assert C.text_geometry(release()).n_routed_experts % ep == 0
     # the shared part, and so the program both sides run, is the same in every declaration
     assert dep.shared() == D.load(D.DEFAULT).shared()
@@ -39,14 +42,25 @@ def test_declarations_admit_one_program(name):
 
 def test_declarations_differ_only_in_placement():
     a, b = raw_of("node4x8_gsm8k_lowbit.json"), raw_of("node3x8_gsm8k_lowbit.json")
-    placement = {"name", "nodes", "engine", "trainer"}
+    placement = {"name", "nodes", "engine", "trainer", "trainer_max_tokens"}
     assert {k for k in a if a[k] != b[k]} == placement
     assert {k: v for k, v in a["engine"].items() if v != b["engine"][k]} == {"count": 4}
-    assert {k: v for k, v in a["trainer"].items() if v != b["trainer"][k]} == {"dp": 32, "ep": 32}
+    assert {k: v for k, v in a["trainer"].items() if v != b["trainer"][k]} == {"dp": 8, "ep": 32}
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_trainer_tp_inside_a_node_admits(tp):
+    raw = raw_of()
+    raw["trainer"].update(tp=tp, dp=24 // tp)
+    D.admit(D.parse(raw), release())
 
 
 @pytest.mark.parametrize("edit, code", [
-    (lambda r: r["trainer"].update(tp=4, dp=8), "DEPLOYMENT_TRAINER"),
+    (lambda r: r["trainer"].update(tp=4, dp=24), "DEPLOYMENT_TRAINER"),      # DP x TP must be every GPU
+    (lambda r: r["trainer"].update(tp=8, dp=3), "DEPLOYMENT_TRAINER"),       # TP8: not a recipe layout
+    (lambda r: r["trainer"].update(tp=3, dp=8), "DEPLOYMENT_TRAINER"),
+    (lambda r: r["trainer"].update(ep=12), "DEPLOYMENT_TRAINER"),            # EP over every GPU
+    (lambda r: r["trainer"].update(etp=2), "DEPLOYMENT_TRAINER"),
     (lambda r: r["engine"].update(tp=4, ep=4), "DEPLOYMENT_ENGINE"),
     (lambda r: r["engine"].update(ep=1), "DEPLOYMENT_ENGINE"),
     (lambda r: r.update(cudagraph_mode="FULL_DECODE_ONLY"), "DEPLOYMENT_GRAPHS"),
@@ -70,22 +84,25 @@ def test_checkpoint_must_declare_the_recipe():
 
 def test_two_tp4_engines_per_node_admit():
     raw = raw_of()
-    raw["engine"].update(count=8, per_node=2, tp=4, ep=4)
+    raw["engine"].update(count=6, per_node=2, tp=4, ep=4)
     D.admit(D.parse(raw), release())
 
 
 def test_skyrl_overrides_and_sweep_args():
     dep = D.load(D.DEFAULT)
+    assert D.DEFAULT.name == "node3x8_gsm8k_lowbit.json"
     got = dict(line.split("=", 1) for line in D.skyrl_overrides(dep))
-    assert got["trainer.policy.megatron_config.tensor_model_parallel_size"] == "1"
-    assert got["trainer.policy.megatron_config.expert_model_parallel_size"] == "32"
-    assert got["generator.inference_engine.num_engines"] == "4"
+    assert got["trainer.placement.policy_num_nodes"] == "3"
+    assert got["trainer.policy.megatron_config.tensor_model_parallel_size"] == "4"
+    assert got["trainer.policy.megatron_config.expert_model_parallel_size"] == "24"
+    assert got["trainer.policy.megatron_config.expert_tensor_parallel_size"] == "1"
+    assert got["generator.inference_engine.num_engines"] == "3"
     assert got["generator.inference_engine.tensor_parallel_size"] == "8"
     assert got["generator.inference_engine.engine_init_kwargs.enable_expert_parallel"] == "true"
     graphs = "generator.inference_engine.engine_init_kwargs.compilation_config.cudagraph_mode"
     assert got[graphs] == "FULL_AND_PIECEWISE"
     assert D.sweep_args(dep) == ["--recipe", C.LOWBIT_RECIPE, "--engine", "8:8", "--max-num-batched-tokens", "4096",
-                                 "--max-num-seqs", "128", "--trainer", "1:32", "--trainer-max-tokens", "1536"]
+                                 "--max-num-seqs", "128", "--trainer", "4:24", "--trainer-max-tokens", "1728"]
 
 
 def test_tp8_engine_signatures():
@@ -102,3 +119,16 @@ def test_tp8_engine_signatures():
     trainer = ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=1, ep=32, rows=1536)
     assert trainer == ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=1, ep=24, rows=1536)
     assert len(set(tp8) | set(trainer)) == 25
+
+
+def test_tp4_trainer_signatures():
+    """The TP4 trainer's list: wq_b holds 16 heads (N 8192), wo_a two groups, and wo_b a quarter of K as two FP32
+    segments that the TP tree adds (the TP1 trainer: one BF16 projection of eight segments)."""
+    cfg = C.text_geometry(release())
+    tp1 = ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=1, ep=24, rows=1728)
+    tp4 = ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=4, ep=24, rows=1728)
+    assert len(tp4) == len(tp1) == 15
+    new = sorted((json.loads(k)["kind"], json.loads(k).get("n"), json.loads(k)["k"]) for k in set(tp4) - set(tp1))
+    assert new == [("v41_fp8_codes", 5120, 2048), ("v41_fp8_proj", 5120, 2048), ("v41_fp8_proj", 8192, 1280),
+                   ("v41_woa_fp8", None, 4096)]
+    assert tp4 == ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=4, ep=32, rows=1728)

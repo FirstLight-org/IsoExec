@@ -1,6 +1,6 @@
 # Time the DeepSeek V4.1 Flash trainer's inter-node expert traffic
 
-Every V4.1 trainer number so far comes from one host, where the expert-parallel exchange and the gradient reductions run over NVLink. On four nodes the same traffic crosses InfiniBand, and IsoExec's share of it could turn out much slower than native's. Run this preflight on the reserved nodes (four, or three for the 3x8 declaration) before the end-to-end run. It uses synthetic tensors at the trainer's shapes, needs no checkpoint and finishes in about a minute per layout. It times IsoExec's expert exchange and replicated-gradient reductions beside native Megatron's, projects each arm's communication per optimizer step and flags every item where IsoExec is more than 1.10 times native.
+Every V4.1 trainer number so far comes from one host, where the expert-parallel exchange and the gradient reductions run over NVLink. On several nodes the same traffic crosses InfiniBand, and IsoExec's share of it could turn out much slower than native's. Run this preflight on the reserved nodes (three for the recipe's 3x8 declaration, four for 4x8) before the end-to-end run. It uses synthetic tensors at the trainer's shapes, needs no checkpoint and finishes in about a minute per layout. It times IsoExec's expert exchange and replicated-gradient reductions beside native Megatron's, projects each arm's communication per optimizer step and flags every item where IsoExec is more than 1.10 times native.
 
 ## What it times
 
@@ -15,7 +15,7 @@ It also times the reductions of the replicated router and shared-expert gradient
 
 ## Layouts
 
-The layout is the run's declaration (`--deployment`, `isoexec/models/deepseek_v4_1_flash/deploy/*.json`). Both multi-node declarations train at TP1 with EP over every GPU, because native SkyRL's V4.1 attention admits TP1 only: TP1/DP32/EP32/ETP1 on four nodes (`node4x8_gsm8k_lowbit.json`, the default) and TP1/DP24/EP24/ETP1 on three (`node3x8_gsm8k_lowbit.json`). `--tp` and `--ep` override the declaration to time another layout on the same ranks. TP4/DP8/EP32, the trainer layout of the GLM-5.3 four-node runs, with native using sequence parallelism at TP4, is admitted by the V4.1 definition and stays useful as a comparison: on the trainer an EP group may be any run of whole TP groups in Megatron's order, and each TP rank homes its contiguous 1/TP of the rows. The receipt records the declaration and the admission result for its layout. `--ep 8` and `--ep 16` time smaller EP groups of consecutive ranks; EP8 then stays inside one host and EP16 spans two.
+The layout is the run's declaration (`--deployment`, `isoexec/models/deepseek_v4_1_flash/deploy/*.json`). Both multi-node declarations train at TP4 with EP over every GPU, the trainer layout of the GLM-5.3 four-node runs, with native using sequence parallelism at TP4: TP4/DP6/EP24/ETP1 on three nodes (`node3x8_gsm8k_lowbit.json`, the default) and TP4/DP8/EP32/ETP1 on four (`node4x8_gsm8k_lowbit.json`). On the trainer an EP group may be any run of whole TP groups in Megatron's order, and each TP rank homes its contiguous 1/TP of the rows. `--tp` and `--ep` override the declaration to time another layout on the same ranks; `--tp 1` times the TP1 layout the declarations used before native SkyRL's V4.1 attention gained TP. The receipt records the declaration and the admission result for its layout. `--ep 8` and `--ep 16` time smaller EP groups of consecutive ranks; EP8 then stays inside one host and EP16 spans two.
 
 This preflight answers a different question from the equal-split fix of the GLM-5.3 preflight (`b473f3db`, one equal split per rank for native's all-to-all). Here the native arm already sends the dispatcher's real splits of the shared synthetic routing, the same rows IsoExec's plan routes, so there is no equal split to correct.
 
@@ -27,21 +27,21 @@ Source the same environment file on every node. Use the IsoExec runtime that the
 
 ```bash
 export CODE=/shared/project/v41-code/IsoExec RUNTIME=/local/isoexec-runtime
-export PY="$RUNTIME/venv/bin/python" RUN_ROOT=/shared/results/v41-four-node-preflight-01
-export HEAD_IP=10.0.0.10 NODE_RANK=0       # node 0's address; this node's rank (0-3)
+export PY="$RUNTIME/venv/bin/python" RUN_ROOT=/shared/results/v41-3x8-preflight-01
+export HEAD_IP=10.0.0.10 NODE_RANK=0       # node 0's address; this node's rank (0-2)
 # The site's NCCL and InfiniBand settings, identical on every node (for example NCCL_IB_HCA,
 # NCCL_SOCKET_IFNAME, NCCL_IB_GID_INDEX). The receipt records every NCCL_* variable.
 mkdir -p "$RUN_ROOT"
 ```
 
-### 2. Time the declared layout, then TP4
+### 2. Time the declared layout, then TP1
 
-Launch each command concurrently on every node, the first layout on every node before the second. Each launch takes about a minute. On three nodes use `NODES=3` and `node3x8_gsm8k_lowbit.json`; the TP4 comparison then needs `--ep 24`.
+Launch each command concurrently on every node, the first layout on every node before the second. Each launch takes about a minute. On four nodes use `NODES=4` and `node4x8_gsm8k_lowbit.json`.
 
 ```bash
 cd "$CODE"
-NODES=4 DEPLOYMENT="$CODE/isoexec/models/deepseek_v4_1_flash/deploy/node4x8_gsm8k_lowbit.json"
-for TP in 1 4; do
+NODES=3 DEPLOYMENT="$CODE/isoexec/models/deepseek_v4_1_flash/deploy/node3x8_gsm8k_lowbit.json"
+for TP in 4 1; do
   "$PY" -m torch.distributed.run --nnodes="$NODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
     --master-addr="$HEAD_IP" --master-port=$((29650 + TP)) scripts/v41_trainer_ep_preflight.py \
     --deployment "$DEPLOYMENT" --tp "$TP" --output "$RUN_ROOT/v41-ep-preflight-tp$TP.json" \
@@ -49,7 +49,7 @@ for TP in 1 4; do
 done
 ```
 
-The byte counts follow from the shapes and the seeded routing, so they are the same on every cluster, and a CPU computation of the same routing reproduces the receipts' counts exactly. At TP4/EP32 node 0 should print one exchange line per sequence length with these totals per MoE layer. The times, rates and verdict belong to the fabric.
+The byte counts follow from the shapes and the seeded routing, so they are the same on every cluster, and a CPU computation of the same routing reproduces the receipts' counts exactly. At TP4/EP32 (the 4×8 declaration) node 0 should print one exchange line per sequence length with these totals per MoE layer; the 3×8 receipts carry their own counts. The times, rates and verdict belong to the fabric.
 
 | Layout, tokens | IsoExec forward + backward | IsoExec low-bit | Native forward + backward | Busiest owner rank |
 | --- | ---: | ---: | ---: | ---: |
@@ -58,7 +58,7 @@ The byte counts follow from the shapes and the seeded routing, so they are the s
 | TP1/EP32, 512 | 68.5 + 68.5 MiB | 68.5 + 68.5 MiB | 68.6 + 68.5 MiB | 4,207 rows |
 | TP1/EP32, 1,536 | 206.4 + 206.4 MiB | 206.4 + 206.4 MiB | 206.5 + 206.4 MiB | 12,721 rows |
 
-A byte is counted when the busiest rank sends it to another rank, and about 78% of these bytes cross hosts at EP32. IsoExec's per-step EP sum sends 10.78 GiB per rank per step (40 sites, 1.49 billion FP32 elements), at both layouts. Native's per-step all-reduce sends 2.82 GiB per rank at TP4/DP8 and 10.78 GiB at TP1/DP32. At TP4 native sums a quarter of the shared expert, because its shared expert is TP-sharded, while each IsoExec rank holds a whole partial of it.
+A byte is counted when the busiest rank sends it to another rank, and about 78% of these bytes cross hosts at EP32. IsoExec's per-step EP sum sends 10.67 GiB per rank per step at EP24 and 10.78 GiB at EP32 (40 sites, 1.49 billion FP32 elements), at every TP. Native's per-step all-reduce sends 2.69 GiB per rank at TP4/DP6, 2.82 GiB at TP4/DP8, and as much as IsoExec's sum at TP1. At TP4 native sums a quarter of the shared expert, because its shared expert is TP-sharded, while each IsoExec rank holds a whole partial of it.
 
 ### 3. Send back
 
@@ -70,7 +70,7 @@ Flag every item where IsoExec takes more than 1.10 times native. The receipt lis
 
 ## Reading the receipt
 
-Every timing in `exchange` and `replicated_grads` is the median and 90th percentile over ten iterations of the slowest rank's CUDA-event time after a barrier. `a2a_median_ms` is the part spent inside the all-to-all and all-gather calls, and the rest is each arm's local permutation and indexing work. Each exchange pass also records the busiest rank's bytes to other ranks and to other hosts. `pairs` counts the directed rank pairs inside the EP, DP, TP and EDP groups and how many of them join two hosts. At EP32 on four hosts the EP group has 992 directed pairs, 768 of them between hosts. `routing` gives the home, routed and owner rows and the expert and owner-rank imbalance for each sequence length. `projection_s` gives each arm's per-step seconds of exchange, old-logprob forward and gradient reduction. `isoexec_admission` says whether the V4.1 definition at the receipt's `git_commit` admits the layout, and `native_impl` names the native implementation that ran.
+Every timing in `exchange` and `replicated_grads` is the median and 90th percentile over ten iterations of the slowest rank's CUDA-event time after a barrier. `a2a_median_ms` is the part spent inside the all-to-all and all-gather calls, and the rest is each arm's local permutation and indexing work. Each exchange pass also records the busiest rank's bytes to other ranks and to other hosts. `pairs` counts the directed rank pairs inside the EP, DP, TP and EDP groups and how many of them join two hosts. At EP24 on three hosts the EP group has 552 directed pairs, 384 of them between hosts (EP32 on four: 992 and 768). `routing` gives the home, routed and owner rows and the expert and owner-rank imbalance for each sequence length. `projection_s` gives each arm's per-step seconds of exchange, old-logprob forward and gradient reduction. `isoexec_admission` says whether the V4.1 definition at the receipt's `git_commit` admits the layout, and `native_impl` names the native implementation that ran.
 
 ## Single-host check
 

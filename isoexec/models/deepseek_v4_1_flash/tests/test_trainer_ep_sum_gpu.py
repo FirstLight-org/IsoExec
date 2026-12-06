@@ -34,8 +34,8 @@ def _rank(rank, world, tp, ep, port, out):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world,tp,ep", [(2, 1, 2), (2, 2, 2), (4, 2, 2), (4, 2, 4), (4, 1, 4)],
-                         ids=["tp1_ep2", "w2_tp2_ep2", "tp2_ep2", "tp2_ep4", "tp1_ep4"])
+@pytest.mark.parametrize("world,tp,ep", [(2, 1, 2), (2, 2, 2), (4, 2, 2), (4, 2, 4), (4, 1, 4), (4, 4, 4)],
+                         ids=["tp1_ep2", "w2_tp2_ep2", "tp2_ep2", "tp2_ep4", "tp1_ep4", "tp4_ep4"])
 def test_per_step_ep_sum_over_nccl(tmp_path, world, tp, ep):
     if torch.cuda.device_count() < world:
         pytest.skip(f"requires a {world}-GPU lease")

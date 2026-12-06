@@ -47,12 +47,16 @@ def runtime_lock(root: Path) -> str:
 
     return tomllib.loads((root / "environments" / "default.toml").read_text())["skyrl"]["lock_sha256"]
 GIB = 1 << 30
-# Per eight-GPU node, by trainer EP degree (docs/v41-flash-lowbit-training-capacity.md): the free optimizer storage
-# one arm needs (FP32 Adam files, with headroom for bucket alignment and the frozen-tensor files), and the host memory
-# the arm pins during rollout (two Engram table copies, Megatron's pinned parameter copy, the disk optimizer's staging).
-ADAM_GIB = {("native", 32): 1542 * 1.05, ("isoexec", 32): 1672 * 1.05,
-            ("native", 24): 2056 * 1.05, ("isoexec", 24): 2184 * 1.05}
-HOST_GIB = {32: 756, 24: 840}
+# Per eight-GPU node, by arm and trainer (TP, EP) (docs/v41-flash-lowbit-training-capacity.md): the free optimizer
+# storage one arm needs (FP32 Adam files, with headroom for bucket alignment and the frozen-tensor files), and the host
+# memory the arm pins during rollout (two Engram table copies, Megatron's pinned parameter copy, the disk optimizer's
+# staging). TP4: the recipe's 3x8 (EP24) and 4x8 (EP32) declarations; TP1: the earlier layouts.
+ADAM_GIB = {("native", 4, 24): 2065 * 1.05, ("isoexec", 4, 24): 2200 * 1.05,
+            ("native", 4, 32): 1549 * 1.05, ("isoexec", 4, 32): 1683 * 1.05,
+            ("native", 1, 32): 1542 * 1.05, ("isoexec", 1, 32): 1672 * 1.05,
+            ("native", 1, 24): 2056 * 1.05, ("isoexec", 1, 24): 2184 * 1.05}
+HOST_GIB = {("native", 4, 24): 757, ("isoexec", 4, 24): 780, ("native", 4, 32): 673, ("isoexec", 4, 32): 696,
+            ("native", 1, 32): 756, ("isoexec", 1, 32): 756, ("native", 1, 24): 840, ("isoexec", 1, 24): 840}
 # One copy of the two Engram hash tables (FP8 rows and scales); the IsoExec arm keeps the engine's and the trainer's
 # copy in /dev/shm, one segment per node and stage.
 ENGRAM_COPY_GIB = 188.9
@@ -266,7 +270,7 @@ def inputs(args) -> int:
     manifest = dict(
         profile=args.profile, arm=args.arm, recorded_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         host=socket.gethostname(), settings=settings, ep_grad_sum=ep_grad_sum,
-        launcher_sha256=sha256_file(root / "examples/skyrl/run_v41_flash_4x8.sh"),
+        launcher_sha256=sha256_file(root / "examples/skyrl/run_v41_flash.sh"),
         entry_sha256=sha256_file(root / "examples/run_v41_gsm8k.py"),
         model=str(model), model_index_sha256=hashlib.sha256(index).hexdigest(),
         model_config_sha256=sha256_file(model / "config.json"), program_sha256=program,
@@ -393,7 +397,7 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
 
 
 def cluster_problems(nodes: list[dict], head: dict, *, arm: str, gpus_per_node: int, node_count: int, ep: int,
-                     launcher_env: dict | None = None) -> list[str]:
+                     tp: int = 4, launcher_env: dict | None = None) -> list[str]:
     """``launcher_env`` is the launcher's environment (after its exports), which the IsoExec arm's Ray daemons
     may repeat but not extend."""
     launcher_env = os.environ if launcher_env is None else launcher_env
@@ -460,7 +464,7 @@ def cluster_problems(nodes: list[dict], head: dict, *, arm: str, gpus_per_node: 
         if drivers != head_drivers:
             problems.append(f"{name}: driver {sorted(drivers)}, the head {sorted(head_drivers)}")
         storage = n["storage"]
-        need = ADAM_GIB[arm, ep]
+        need = ADAM_GIB[arm, tp, ep]
         if not storage.get("writable"):
             problems.append(f"{name}: optimizer storage {storage['path']} is not writable ({storage.get('error')})")
         elif storage["free_gib"] < need:
@@ -475,9 +479,10 @@ def cluster_problems(nodes: list[dict], head: dict, *, arm: str, gpus_per_node: 
         if n["wandb_reachable"] is False:
             problems.append(f"{name}: api.wandb.ai:443 is unreachable")
         available = n.get("memory", {}).get("MemAvailable", 0)
-        if available < HOST_GIB[ep]:
+        if available < HOST_GIB[arm, tp, ep]:
             problems.append(f"{name}: {available:.0f} GiB of host memory available, the arm pins about "
-                            f"{HOST_GIB[ep]} GiB during rollout (two Engram copies, the trainer's parameter copy)")
+                            f"{HOST_GIB[arm, tp, ep]} GiB during rollout (two Engram copies, the trainer's parameter "
+                            f"copy)")
         if arm == "isoexec" and (n.get("dev_shm_free_gib") or 0) < 2 * ENGRAM_COPY_GIB:
             problems.append(f"{name}: /dev/shm has {n.get('dev_shm_free_gib') or 0:.0f} GiB free, the IsoExec engine's "
                             f"and trainer's Engram segments take {2 * ENGRAM_COPY_GIB:.0f} GiB")
@@ -559,7 +564,8 @@ def cluster(args) -> int:
                 node["object_store_gib"] = stores[ray_node["NodeManagerAddress"]]
             head = host_record(str(args.adam_root), str(args.run), str(args.checkpoint), str(args.data), False)
             problems = cluster_problems(nodes, head, arm=args.arm, gpus_per_node=deployment["gpus_per_node"],
-                                        node_count=deployment["nodes"], ep=deployment["trainer"]["ep"])
+                                        node_count=deployment["nodes"], ep=deployment["trainer"]["ep"],
+                                        tp=deployment["trainer"]["tp"])
             tpu = sorted(n["NodeManagerAddress"] for n in ray.nodes() if n["Alive"] and n["Resources"].get("TPU"))
             if tpu:
                 problems.append(f"Ray registered a TPU on {tpu} (a /dev/vfio group): export TPU_VISIBLE_CHIPS= "

@@ -42,6 +42,32 @@ def test_isoexec_rank_census():
     assert count("routed", True) == 40 * 12 * 3 * 2304 * 5120       # the BF16 masters of the 12 local experts
     assert count("indexer", True) == 0                              # the indexer is frozen
     assert all(e for _, r, _, _, t, e in held if r in ("routed", "shared") and t)   # expert tensors: expert DP 1
-    s = cap.isoexec_storage(held, ep=32)
+    s = cap.isoexec_storage(held, dp=32)
     assert s["gpu"]["main_grads"] == 4 * sum(n for *_, n, t, _ in held if t)
     assert s["gpu"]["derived"] == 0                                 # no resident decode or MegaMoE pack
+
+
+def test_native_tp4_shards_megatron_and_the_v41_port(tensors):
+    # wq_b / attn_sink by heads, wo_a by head groups, wo_b row-parallel, the shared expert column / row-parallel, the
+    # embedding and the output layer by vocabulary: 7,437,027,840 of the 8,255,489,648 dense elements
+    c1, c4 = cap.native_rank(tensors, ep=24), cap.native_rank(tensors, ep=24, tp=4)
+    assert c4["tp_sharded"] * 4 == 7437027840
+    assert c1["dense_bf16"] + c1["fp32"] - (c4["dense_bf16"] + c4["fp32"]) == 7437027840 * 3 // 4
+    assert c4["routed"] == c1["routed"] and c4["frozen_bf16"] == c1["frozen_bf16"]
+
+
+def test_isoexec_tp4_shards_heads_groups_and_the_head_only():
+    """IsoExec's holders split wq_b, attn_sink, wo_a and wo_b (codes, scales and masters) and the FP32 head; the
+    embedding and the shared expert stay whole on each rank (its rows run at home)."""
+    import re
+
+    raw = json.loads((cap.FIXTURES / "config.json").read_text())
+    raw["isoexec_recipe"] = "sm100_lowbit_native"
+    one = {n: k for n, _, _, k, _, _ in cap.isoexec_rank(raw, ep=24)}
+    four = {n: k for n, _, _, k, _, _ in cap.isoexec_rank(raw, ep=24, tp=4)}
+    assert one.keys() == four.keys()
+    shrunk = {n for n in one if one[n] != four[n]}
+    assert all(one[n] == 4 * four[n] for n in shrunk)
+    assert shrunk == {n for n in one if re.search(r"\.attn\.(w(q_b|o_a|o_b)\.(weight|scale|master)|attn_sink)$", n)
+                      or n == "head.weight"}
+    assert not any(".shared_experts." in n or n.startswith("embed.") for n in shrunk)

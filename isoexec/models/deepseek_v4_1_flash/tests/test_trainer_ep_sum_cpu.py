@@ -29,8 +29,8 @@ def _worker(rank, world, tp, ep, rendezvous, out):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world,tp,ep", [(2, 1, 2), (2, 2, 2), (4, 1, 4), (4, 2, 2), (4, 2, 4)],
-                         ids=["tp1_ep2", "w2_tp2_ep2", "tp1_ep4", "tp2_ep2", "tp2_ep4"])
+@pytest.mark.parametrize("world,tp,ep", [(2, 1, 2), (2, 2, 2), (4, 1, 4), (4, 2, 2), (4, 2, 4), (4, 4, 4)],
+                         ids=["tp1_ep2", "w2_tp2_ep2", "tp1_ep4", "tp2_ep2", "tp2_ep4", "tp4_ep4"])
 def test_per_step_ep_sum_reproduces_the_single_copy_gradients(tmp_path, world, tp, ep):
     """Every rank, both modes: forward and input gradient bitwise the single-rank recipe on the EP group's rows;
     owned experts' gradients bitwise its gradients (per step = per microbatch there); the router's FP32 partial is

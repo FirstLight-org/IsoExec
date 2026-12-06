@@ -92,7 +92,7 @@ def step_record(step, iso):
             "policy/peak_mem_allocated_gb_max": 150.0}
 
 
-def write_arm(root, arm, *, log_extra="", capture=1536):
+def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-quant-recipe"):
     iso = arm == "isoexec"
     path = root / arm
     (path / "logs").mkdir(parents=True)
@@ -118,9 +118,15 @@ def write_arm(root, arm, *, log_extra="", capture=1536):
                   runtime={"packages": {}, "torch": "2.14"}, problems=[])
     (path / "inputs.json").write_text(json.dumps(inputs))
     (path / "cluster.json").write_text(json.dumps({"nodes": [{"host": f"n{i}"} for i in range(4)], "problems": []}))
+    env = {"OMP_NUM_THREADS": "8"}
+    if iso:
+        env["ISOEXEC_RUN_RECEIPTS"] = f"/runs/{arm}/receipts"
+    elif fake_quant is not None:
+        env["SKYRL_DSV41_FAKE_QUANT"] = fake_quant
+    sp = {"policy": {"megatron_config": {"transformer_config_kwargs": {"sequence_parallel": not iso}}}}
     config = {"trainer": {"run_name": f"group-{arm}", "ckpt_path": f"/runs/{arm}/checkpoints",
                           "gradient_checkpointing": iso, "remove_microbatch_padding": iso,
-                          "max_tokens_per_microbatch": 1536},
+                          "max_tokens_per_microbatch": 1536, "extra_runtime_env_vars": env, **sp},
               "isoexec": {"model_package": "isoexec.models.deepseek_v4_1_flash",
                           "trainer_capture_max_tokens": capture} if iso else None}
     (path / "resolved-config.json").write_text(json.dumps(config))
@@ -181,10 +187,27 @@ def test_report_refuses_a_native_engine_without_skyrls_reload_patch(comparison, 
     assert result["native"]["log_evidence"]["reload_patched_engine_workers"] == workers and not result["accepted"]
 
 
-@pytest.mark.parametrize("capture", [None, 6144])
+@pytest.mark.parametrize("capture", [None, 1536, 6144])
 def test_report_refuses_an_isoexec_capture_bound_other_than_the_declared_rows(tmp_path, capture):
-    """The capture bound is the declaration's trainer_max_tokens, the token budget and the sweep's bound."""
+    """The capture bound is the declaration's trainer_max_tokens (the sweep's bound), which at TP4 is the token budget
+    plus three alignment rows per packed sequence, not the budget."""
     write_arm(tmp_path, "native")
     write_arm(tmp_path, "isoexec", capture=capture)
     result = rep.compare(tmp_path)
     assert not result["isoexec"]["complete_steps"] and not result["accepted"]
+
+
+@pytest.mark.parametrize("fake_quant", [None, "PLACEHOLDER_SKYRL_DSV41_FAKE_QUANT"])
+def test_report_refuses_a_native_arm_without_its_fake_quant_recipe(tmp_path, fake_quant):
+    """Native's precision recipe (SKYRL_DSV41_FAKE_QUANT) must reach its workers, with the fake-quant lane's value."""
+    write_arm(tmp_path, "native", fake_quant=fake_quant)
+    write_arm(tmp_path, "isoexec")
+    result = rep.compare(tmp_path)
+    assert not result["native"]["complete_steps"] and not result["accepted"]
+
+
+def test_sequence_parallel_and_fake_quant_differences_are_justified(comparison):
+    found = {d["key"]: d for d in rep.compare(comparison)["config_differences"]}
+    sp = "trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel"
+    assert (found[sp]["native"], found[sp]["isoexec"]) == (True, False) and found[sp]["justification"]
+    assert found["trainer.extra_runtime_env_vars.SKYRL_DSV41_FAKE_QUANT"]["justification"]

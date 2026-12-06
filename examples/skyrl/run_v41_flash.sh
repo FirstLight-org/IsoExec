@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # One arm of the multi-node DeepSeek-V4.1-Flash low-bit GSM8K comparison, native SkyRL (Megatron through
-# megatron-bridge, vLLM's own V4.1 model) or IsoExec, on the release-format checkpoint, with the GLM-5.3-Flash
-# four-node recipe (docs/v41-flash-lowbit-multinode.md). Run on the Ray head; run the two arms back to back.
-#   run_v41_flash_4x8.sh native|isoexec [--rehearsal] [--validate-only] [--wandb]
-# --rehearsal: two updates at one sequence per trainer rank into RUN_ROOT/rehearsal-<arm>, with the engine
+# megatron-bridge, vLLM's own V4.1 model, fake quant at the engine's quantization points) or IsoExec, on the
+# release-format checkpoint, with the GLM-5.3-Flash multi-node recipe (docs/v41-flash-lowbit-multinode.md), on the
+# shape the declaration gives (3x8 by default). Run on the Ray head; run the two arms back to back.
+#   run_v41_flash.sh native|isoexec [--rehearsal] [--validate-only] [--wandb]
+# --rehearsal: two updates at the fewest sequences that split over the trainer's DP ranks (lcm(DP, 4) / 4 prompts x
+# 4 samples) into RUN_ROOT/rehearsal-<arm>, with the engine
 # configuration of the timed arm: it fills the native engines' FlashInfer autotune cache, and the IsoExec arm runs
 # sealed (ISOEXEC_DG_JIT_SEAL=serve,train: an engine compile after vLLM's warm-up and capture, or a trainer compile
 # after its preparation, fails naming the kernel). The timed arms run unsealed.
@@ -16,9 +18,9 @@
 # (v41-lowbit-e2e-skyrl at or after 5b52cc05: the native engines' three level-2 sleep fixes, b2e5cf2d's MegaAttn host
 # perm and MXFP4 permute-cache clear and 5b52cc05's record / rebind of the MoE kernel constants the FULL decode graphs
 # captured). Both arms sleep at level 2, SkyRL's default for a full-weight sync, as for GLM.
-# Site overrides: V41_DEPLOYMENT (default deploy/node4x8_gsm8k_lowbit.json, the one shape V4.1 runs: the launcher
-# refuses 3x8, which fits neither arm), V41_TRAIN_PROMPTS (default 96, a multiple of the trainer DP degree over 4
-# samples), V41_ENGINE_UTIL (default 0.8, both arms).
+# Site overrides: V41_DEPLOYMENT (default deploy/node3x8_gsm8k_lowbit.json, TP4 / DP6 / EP24; node4x8_gsm8k_lowbit.json
+# is TP4 / DP8 / EP32), V41_TRAIN_PROMPTS (default 96: 384 sequences split over DP6 and DP8), V41_ENGINE_UTIL
+# (default 0.8, both arms).
 set -euo pipefail
 mode=${1:?expected native or isoexec}
 shift
@@ -43,38 +45,38 @@ case $("$CUDA_HOME/bin/nvcc" --version 2>/dev/null) in
   *"release 13.0,"*|*"release 13.2,"*) ;;
   *) echo "CUDA_HOME=$CUDA_HOME is not CUDA 13.0 or 13.2 (the supported toolkits)" >&2; exit 2;;
 esac
-dep=${V41_DEPLOYMENT:-$root/isoexec/models/deepseek_v4_1_flash/deploy/node4x8_gsm8k_lowbit.json}
+dep=${V41_DEPLOYMENT:-$root/isoexec/models/deepseek_v4_1_flash/deploy/node3x8_gsm8k_lowbit.json}
 for name in CKPT DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME SKYRL_SRC CUDA_HOME dep CHECKPOINT_MANIFEST ISOEXEC_PREBUILT_DIR; do
   if [[ -n ${!name:-} && ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
-# The GLM-5.3-Flash four-node recipe.
+# The GLM-5.3-Flash multi-node recipe; token_budget is SkyRL's max_tokens_per_microbatch in both arms (real tokens).
 prompts=${V41_TRAIN_PROMPTS:-96}
 samples=4
 response=1024
 steps=5
+token_budget=1536
 util=${V41_ENGINE_UTIL:-0.8}
+# Native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16
+# straight-through backward (SKYRL_DSV41_FAKE_QUANT). PLACEHOLDER: the value is the one the native fake-quant lane
+# defines; until it is filled in, only --validate-only runs the native arm.
+native_fake_quant=PLACEHOLDER_SKYRL_DSV41_FAKE_QUANT
 py="$RUNTIME/venv/bin/python"
 export PYTHONPATH="$root:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_HOME PATH="$CUDA_HOME/bin:$PATH"
 # The declaration's placement and engine switches (a refused declaration stops here).
 overrides=$("$py" -m isoexec.models.deepseek_v4_1_flash.deployment overrides "$dep")
 mapfile -t placement <<< "$overrides"
-# The trainer's rows per microbatch have one source, the declaration's trainer_max_tokens: SkyRL's token budget, the
-# IsoExec trainer's capture bound (isoexec.trainer_capture_max_tokens) and the prebuilt sweep's --trainer-max-tokens.
-# At trainer TP1 (the declaration's admission) SkyRL pads no sequence, so the budget is the bound.
-read -r nodes trainer_dp token_budget < <("$py" -c 'import sys; from isoexec.models.deepseek_v4_1_flash import deployment as D
-d = D.load(sys.argv[1]); print(d.nodes, d.trainer.dp, d.trainer_max_tokens)' "$dep")
-: "${token_budget:?could not read the declaration $dep}"
-if ((nodes != 4)); then
-  echo "$(basename "$dep"): $nodes nodes. 3x8 does not fit for either arm (docs/v41-flash-lowbit-training-capacity.md);" \
-    "V4.1 uses 4x8" >&2
-  exit 2
-fi
+# The trainer's rows per launch have one source, the declaration's trainer_max_tokens: the IsoExec trainer's capture
+# bound (isoexec.trainer_capture_max_tokens) and the prebuilt sweep's --trainer-max-tokens. SkyRL pads each packed
+# sequence to a multiple of TP, so it covers the token budget plus TP - 1 rows per packed sequence (the inputs check).
+read -r trainer_tp trainer_dp capture < <("$py" -c 'import sys; from isoexec.models.deepseek_v4_1_flash import deployment as D
+d = D.load(sys.argv[1]); print(d.trainer.tp, d.trainer.dp, d.trainer_max_tokens)' "$dep")
+: "${capture:?could not read the declaration $dep}"
 profile=lowbit
 run="$RUN_ROOT/$mode"
 if ((rehearsal)); then
   profile=rehearsal
-  prompts=$((trainer_dp / samples))
+  prompts=$("$py" -c 'import math, sys; dp, n = map(int, sys.argv[1:]); print(math.lcm(dp, n) // n)' "$trainer_dp" "$samples")
   steps=2
   run="$RUN_ROOT/rehearsal-$mode"
 fi
@@ -88,9 +90,19 @@ if [[ $mode == native ]]; then
   while IFS= read -r name; do unset "$name"; done < <(compgen -e | grep '^ISOEXEC_' || true)
   unset VLLM_ISOEXEC_REGISTERED VLLM_BATCH_INVARIANT VLLM_PLUGINS
   unset VLLM_USE_V2_MODEL_RUNNER VLLM_USE_BREAKABLE_CUDAGRAPH VLLM_USE_AOT_COMPILE
+  if [[ $native_fake_quant == PLACEHOLDER* && ${#validate[@]} -eq 0 ]]; then
+    echo "native_fake_quant is still the placeholder: fill in native SkyRL's SKYRL_DSV41_FAKE_QUANT recipe value" >&2
+    exit 2
+  fi
+  export SKYRL_DSV41_FAKE_QUANT=$native_fake_quant
   extra=(--native)
   arm_overrides=()
+  # megatron-core's MoE layer trains at TP > 1 only with sequence parallelism (moe_layer.py)
+  if ((trainer_tp > 1)); then
+    arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel=true)
+  fi
 else
+  unset SKYRL_DSV41_FAKE_QUANT
   export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=1 VLLM_USE_AOT_COMPILE=0
   export ISOEXEC_DS_FREEZE_ROUTED_EXPERTS=0
   # Each IsoExec engine and trainer process writes its cold-start record here (extension builds, DeepGEMM and
@@ -100,7 +112,7 @@ else
   if ((rehearsal)); then export ISOEXEC_DG_JIT_SEAL=serve,train; fi
   if ((! validating)); then : "${ISOEXEC_PREBUILT_DIR:?the swept and replayed prebuilt kernel store (see the runbook)}"; fi
   extra=()
-  arm_overrides=("isoexec.trainer_capture_max_tokens=$token_budget")
+  arm_overrides=("isoexec.trainer_capture_max_tokens=$capture")
 fi
 group=$(basename "$RUN_ROOT")
 label=$(basename "$run")                    # native, isoexec, rehearsal-native, rehearsal-isoexec

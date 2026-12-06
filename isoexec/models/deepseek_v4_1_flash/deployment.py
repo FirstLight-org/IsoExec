@@ -1,21 +1,23 @@
 """Multi-node deployments of the DeepSeek-V4.1-Flash low-bit GSM8K comparison (``deploy/*.json``), in GLM-5.3's file
 form: each side's placement, the program both sides run, and the run switches. The launcher
-(``examples/skyrl/run_v41_flash_4x8.sh``), the trainer EP preflight and the capacity estimate read them.
+(``examples/skyrl/run_v41_flash.sh``), the trainer EP preflight and the capacity estimate read them.
 
     {"name", "nodes", "gpus_per_node",
      "engine": {"count", "per_node", "tp", "ep", "dp"}, "trainer": {"tp", "ep", "dp", "etp"},
      "shared": {"recipe", "ced_prefill"}, switches}
 
 * ``engine`` / ``trainer``: the placement of each side. Engines fill every GPU (colocated with the trainer), each at
-  TP = EP over its own ranks; the trainer runs TP1 with EP over every GPU, the only trainer layout native SkyRL's V4.1
-  attention admits, so both arms run it.
+  TP = EP over its own ranks. The trainer runs ETP1 with EP over every GPU and TP in ``TRAINER_TP`` inside one node
+  (DP = GPUs / TP; Megatron's grid: the EP group is whole TP groups), the GLM-5.3 pair's layout; both arms run it.
 * ``shared``: the program (``config.program_identity`` of the recipe and the CED prefill program). Every declaration
   of the comparison holds the same one; ``program_digest`` hashes it.
-* switches: the engine's scheduler bounds and graphs, and the trainer's rows per launch (``trainer_max_tokens``).
-  The latter is the one source of three numbers that must agree: SkyRL's ``trainer.max_tokens_per_microbatch``,
-  ``isoexec.trainer_capture_max_tokens`` (the launcher passes both) and the sweep's ``--trainer-max-tokens``
-  (``sweep_args``). At trainer TP1 SkyRL aligns no packed sequence, so the budget is the bound; it must cover the
-  longest sequence. The row bounds are the prebuilt store's (``prebuilt_sweep.bounds``).
+* switches: the engine's scheduler bounds and graphs, and the trainer's rows per launch (``trainer_max_tokens``),
+  the one source of two numbers that must agree: ``isoexec.trainer_capture_max_tokens`` (the launcher passes it) and
+  the sweep's ``--trainer-max-tokens`` (``sweep_args``). SkyRL's token budget (``trainer.max_tokens_per_microbatch``,
+  the recipe's 1,536) caps a microbatch's real tokens; SkyRL pads each packed sequence to a multiple of TP, so the
+  rows per launch reach the budget plus (TP - 1) per packed sequence, and the declaration must cover that and the
+  longest sequence (the launcher's inputs check, ``v41_flash_run_record.packed_row_problems``). At TP1 the bound is
+  the budget. The row bounds are the prebuilt store's (``prebuilt_sweep.bounds``).
 
     python -m isoexec.models.deepseek_v4_1_flash.deployment check DEPLOYMENT [--config CKPT/config.json]
     python -m isoexec.models.deepseek_v4_1_flash.deployment overrides DEPLOYMENT     SkyRL key=value, one per line
@@ -31,7 +33,9 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 
 DEPLOY = Path(__file__).parent / "deploy"
-DEFAULT = DEPLOY / "node4x8_gsm8k_lowbit.json"
+DEFAULT = DEPLOY / "node3x8_gsm8k_lowbit.json"
+#: The trainer TP degrees this comparison runs (inside one node; the GLM-5.3 pair's TP4, and TP2 / TP1).
+TRAINER_TP = (1, 2, 4)
 #: the torch extensions the V4.1 engine and trainer load (docs/v41-lowbit-prebuilt-kernels.md); the store must hold
 #: every one of them, built with the cluster's toolkit
 PREBUILT_LABELS = ("deep_gemm_C", "deepgemm_mega_ep_io", "deepseek_v41_rows", "detreduce_sm100", "digest_sm100",
@@ -140,9 +144,10 @@ def admit(dep: Deployment, config: dict | None = None) -> None:
     if e.dp != 1 or e.ep != e.tp or e.per_node * e.tp != dep.gpus_per_node or e.count != dep.nodes * e.per_node:
         raise DeploymentError("DEPLOYMENT_ENGINE", f"engines at TP = EP within a node, filling every GPU: {e} on "
                                                    f"{dep.nodes} x {dep.gpus_per_node}")
-    if t.tp != 1 or t.etp != 1 or t.dp != dep.ranks or t.ep != dep.ranks:
-        raise DeploymentError("DEPLOYMENT_TRAINER", f"the trainer runs TP1 / ETP1 with DP = EP = every GPU (native "
-                                                    f"SkyRL's V4.1 attention admits TP1 only): {t} on {dep.ranks} GPUs")
+    if (t.tp not in TRAINER_TP or dep.gpus_per_node % t.tp or t.etp != 1 or t.ep != dep.ranks
+            or t.dp * t.tp != dep.ranks):
+        raise DeploymentError("DEPLOYMENT_TRAINER", f"the trainer runs TP in {TRAINER_TP} inside a node, ETP1, EP = "
+                                                    f"every GPU and DP = GPUs / TP: {t} on {dep.ranks} GPUs")
     if dep.cudagraph_mode != "FULL_AND_PIECEWISE" or dep.max_cudagraph_capture_size > dep.max_num_seqs:
         raise DeploymentError("DEPLOYMENT_GRAPHS", f"{dep.cudagraph_mode}, capture to {dep.max_cudagraph_capture_size} "
                                                    f"of {dep.max_num_seqs} seats")

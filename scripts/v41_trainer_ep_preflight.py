@@ -1,13 +1,13 @@
 """Cluster preflight: the inter-node cost of the DeepSeek V4.1 Flash trainer's expert-parallel traffic, IsoExec
 beside native Megatron, at the trainer's shapes with synthetic tensors (no checkpoint).
 
-Run concurrently on every node of the allocation while the GPUs are idle (about a minute at 4x8):
+Run concurrently on every node of the allocation while the GPUs are idle (about a minute at 3x8):
 
-    torchrun --nnodes=4 --nproc-per-node=8 --node-rank=$NODE_RANK --master-addr=$HEAD_IP --master-port=29653 \\
+    torchrun --nnodes=3 --nproc-per-node=8 --node-rank=$NODE_RANK --master-addr=$HEAD_IP --master-port=29653 \\
         scripts/v41_trainer_ep_preflight.py --deployment $DEPLOYMENT --output $RUN_ROOT/v41-ep-preflight.json
 
-The trainer layout is the declaration's (``--deployment``, default ``deploy/node4x8_gsm8k_lowbit.json``: TP1 / EP32;
-``node3x8_gsm8k_lowbit.json``: TP1 / EP24); ``--tp`` / ``--ep`` time another layout on the same ranks.
+The trainer layout is the declaration's (``--deployment``, default ``deploy/node3x8_gsm8k_lowbit.json``: TP4 / DP6 /
+EP24; ``node4x8_gsm8k_lowbit.json``: TP4 / DP8 / EP32); ``--tp`` / ``--ep`` time another layout on the same ranks.
 
 Shapes come from the model config (``--config``; the default is the released ``config.json`` that the model tests
 pin, byte for byte the checkpoint's). Every one of the 40 backbone rows carries an MoE with the learned
@@ -75,9 +75,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))       # time this checkout's isoexec (its commit is the receipt's git_commit)
 CONFIG = ROOT / "isoexec/models/deepseek_v4_1_flash/tests/fixtures/config.json"
-#: the GLM-5.3-Flash four-node recipe's step: 96 prompts x 4 samples, one sequence per microbatch (12 per DP32 rank)
+#: the GLM-5.3-Flash recipe's step: 96 prompts x 4 samples, one sequence per microbatch (64 per DP6 rank at 3x8 TP4)
 SEQUENCES_PER_STEP = 384
-DEPLOYMENT = ROOT / "isoexec/models/deepseek_v4_1_flash/deploy/node4x8_gsm8k_lowbit.json"
+DEPLOYMENT = ROOT / "isoexec/models/deepseek_v4_1_flash/deploy/node3x8_gsm8k_lowbit.json"
 SINGLE_HOST_NOTE = ("every rank ran on one host: these are intra-node (NVLink) timings and say nothing about the "
                     "inter-node fabric; only a run that spans the allocation's hosts is evidence for it")
 HASH_ROUTING_KEYS = ("num_hash_layers", "n_hash_layers", "hash_layers", "num_hash_routed_layers")

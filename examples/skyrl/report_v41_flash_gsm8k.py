@@ -77,7 +77,15 @@ CONFIG_DIFFERENCES = (
      "stock Megatron runs native SkyRL's V4.1 default (off); IsoExec builds its own modules"),
     (r"trainer\.remove_microbatch_padding",
      "native SkyRL's V4.1 pads sequences per microbatch; IsoExec packs them (THD)"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.sequence_parallel",
+     "megatron-core's MoE layer trains at TP > 1 only with sequence parallelism, so native runs it; IsoExec's V4.1 "
+     "trainer has no SP (its admission refuses it) and spreads each MoE's rows over the TP ranks itself (each rank "
+     "homes 1/TP of them), so its attention, mHC and norms run on the TP group's replicated rows"),
+    (r"trainer\.extra_runtime_env_vars\.SKYRL_DSV41_FAKE_QUANT",
+     "native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16 "
+     "straight-through backward; IsoExec's trainer reads the release's codes with the engine's program"),
 )
+FAKE_QUANT_ENV = "SKYRL_DSV41_FAKE_QUANT"
 REFUSALS = ("WEIGHTS_DISCARDED", "ISOEXEC_DG_JIT_SEALED", "JitSealed", "ISOEXEC_PREBUILT_MISSING",
             "ISOEXEC_EP_GRAD_SUM_REFUSED")
 # The sealed rehearsal's greps (TP4 / EP4): transport fallbacks, EP row agreement, sampler kernels V2 draws itself.
@@ -358,12 +366,18 @@ def read_arm(path, iso):
     config = json.loads((path / "resolved-config.json").read_bytes())
     approved = (approved and not inputs.get("problems") and not cluster.get("problems") and not missing
                 and all(len(v) == steps and all(t > 0 for t in v) for v in components.values()))
-    # One source for the rows per microbatch: the declaration's trainer_max_tokens is SkyRL's token budget and the
-    # IsoExec trainer's capture bound (the prebuilt sweep's --trainer-max-tokens).
-    bounds = {inputs["deployment"]["trainer_max_tokens"], config["trainer"]["max_tokens_per_microbatch"]}
+    # The rows per microbatch: SkyRL's token budget is the recipe's (the launcher's settings), and the IsoExec
+    # trainer's capture bound is the declaration's trainer_max_tokens (the prebuilt sweep's --trainer-max-tokens),
+    # which covers the budget plus TP - 1 alignment rows per packed sequence (the inputs check).
+    approved = approved and config["trainer"]["max_tokens_per_microbatch"] == inputs["settings"].get(
+        "max_tokens_per_microbatch")
     if iso:
-        bounds.add((config.get("isoexec") or {}).get("trainer_capture_max_tokens"))
-    approved = approved and len(bounds) == 1
+        approved = approved and ((config.get("isoexec") or {}).get("trainer_capture_max_tokens")
+                                 == inputs["deployment"]["trainer_max_tokens"])
+    # Native's precision recipe (fake quant at the engine's quantization points) reaches its workers; IsoExec has none.
+    fake_quant = (config["trainer"].get("extra_runtime_env_vars") or {}).get(FAKE_QUANT_ENV)
+    approved = approved and (fake_quant is None if iso else bool(fake_quant)
+                             and not str(fake_quant).startswith("PLACEHOLDER"))
     ep_sum = ep_gradient_sum(path, iso)
     world = inputs["deployment"]["nodes"] * inputs["deployment"]["gpus_per_node"]
     approved = approved and (ep_sum["mode"] == "per_step" and ep_sum["ranks"] == world if iso else ep_sum["ranks"] == 0)
