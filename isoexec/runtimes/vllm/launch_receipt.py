@@ -321,11 +321,11 @@ def warm_groups() -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     tp = get_tp_group()
     if tp.world_size > 1:
-        t = torch.ones(1, device=device)
+        t = torch.ones(1, dtype=torch.float32, device=device)
         dist.all_reduce(t, group=tp.device_group)
     pp = get_pp_group()
     if pp.world_size > 1:
-        buf = torch.zeros(1, device=device)
+        buf = torch.zeros(1, dtype=torch.float32, device=device)
         ops = []
         if not pp.is_last_rank:
             ops.append(dist.P2POp(dist.isend, buf, pp.ranks[pp.rank_in_group + 1], group=pp.device_group))

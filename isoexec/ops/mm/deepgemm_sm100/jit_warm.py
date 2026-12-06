@@ -160,7 +160,8 @@ def _call(row: dict, m: int, pool: dict, device):
         layout = torch.full((g,), 128, dtype=torch.int32, device=device)
         layout[0] = 5                                              # psum ends: five rows in group 0, the rest empty
         for grad_dtype in (torch.float32, torch.bfloat16):         # FP32 masters / BF16 masters
-            moe.expert_rows_backward(zeros(9, h), lids, torch.zeros((9, h), device=device), packed, grad_dtype=grad_dtype)
+            moe.expert_rows_backward(zeros(9, h), lids, torch.zeros((9, h), dtype=torch.float32, device=device), packed,
+                                     grad_dtype=grad_dtype)
             for rows_m, rows_n in ((2 * i, h), (h, i)):            # d_gate_up [G, 2I, H], d_down [G, H, I]
                 out = torch.empty((g, rows_m, rows_n), dtype=grad_dtype, device=device)
                 for bucket in dg.glm_bf16_wgrad_buckets():
