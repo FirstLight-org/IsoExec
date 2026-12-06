@@ -130,9 +130,12 @@ class GlmSparseAttention:
                              f"this rank's share at tp = {degree} is {self.heads}")
 
     # ------------------------------------------------------------------ token-wise part
-    def tokens(self, x, *, need_scores=True):
+    def tokens(self, x, *, need_scores=True, sp=False):
         """``x`` bf16 [R, hidden] -> (q [R, this rank's heads, 256], latent [R, 512], q_idx [R, 32, 128], k_idx,
-        gate [R, 128], w_idx [R, 32]). Each row a function of its own token."""
+        gate [R, 128], w_idx [R, 32]). Each row a function of its own token. ``sp`` (sequence parallelism, the rows of
+        every rank gathered): the latent comes back already entered into this rank's heads -- its and ``q_resid``'s
+        per-rank partial gradients are summed by ONE ``parallel.sp_copy`` (a reduce-scatter and a gather of both, the
+        bits of the two ``copy`` sums)."""
         g, w, lin = self.g, self.w, self.p.linear
         if self.qkv_a is not None and not torch.is_grad_enabled():
             q_a, kv_a = self.qkv_a(x)
@@ -145,7 +148,12 @@ class GlmSparseAttention:
         else:
             q_resid = _rms(q_a, w.q_a_norm, g.rms_norm_eps)
             latent = _rms(kv_a, w.kv_a_norm, g.rms_norm_eps)
-        q = self.p.linear_heads(q_resid, w.q_b_proj, self.tp).view(-1, self.heads, g.qk_nope_head_dim)
+        if sp:
+            q_resid, latent = parallel.sp_copy(self.tp, q_resid, latent)
+            q = lin(q_resid, w.q_b_proj)
+        else:
+            q = self.p.linear_heads(q_resid, w.q_b_proj, self.tp)
+        q = q.view(-1, self.heads, g.qk_nope_head_dim)
         with torch.no_grad():
             xd, qd = x.detach(), q_resid.detach()
             q_idx = lin(qd, w.wq_b).view(-1, g.index_n_heads, g.index_head_dim) if need_scores else None
@@ -183,14 +191,16 @@ class GlmSparseAttention:
 
         ``sp`` (sequence parallelism, TP > 1): ``x`` and the output are this rank's chunk of the N rows. The rows are
         gathered (bytes) for the replicated token-wise part; its input gradient is already complete on every rank
-        (q_a / kv_a are whole, the head-local partials are summed through ``copy``), so the gather's backward keeps
-        this rank's rows (``parallel.sp_gather_replicated``). o_proj's tree keeps this rank's rows."""
+        (q_a / kv_a are whole, the head-local partials are summed through ``parallel.sp_copy``), so the gather's
+        backward keeps this rank's rows (``parallel.sp_gather_replicated``). o_proj's tree keeps this rank's rows."""
         if sp:
             if self.tp is None:
                 raise ValueError("sparse-attention sequence parallelism needs a TP group")
             x = parallel.sp_gather_replicated(x, self.tp)
-        q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x)
-        latent = parallel.copy(latent, self.tp)
+            q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x, sp=True)
+        else:
+            q, latent, q_idx, k_idx, gate, w_idx = self.tokens(x)
+            latent = parallel.copy(latent, self.tp)
         b, t = seq.b, seq.t
         q, latent, q_idx, k_idx, gate, w_idx = (seq.scatter(v).view(b * t, *v.shape[1:])
                                                  for v in (q, latent, q_idx, k_idx, gate, w_idx))

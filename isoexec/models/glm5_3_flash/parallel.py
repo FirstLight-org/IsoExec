@@ -554,6 +554,40 @@ def sp_gather_replicated(x, tp):
     return tp.gather_rows(x)
 
 
+class _SpCopy(torch.autograd.Function):
+    """``copy`` of several replicated activations of every row under SP (the rows a TP group divides): identity
+    forward. Backward: the per-rank partial gradients side by side along the last dim, this rank's rows of their
+    rank-ordered sum (``tp.sum_scatter``) and every rank's rows gathered as bytes (``tp.gather_rows``). Each element
+    is ``tp.sum``'s: the same partials added in the same rank order in FP32, one rounding. One reduce-scatter and one
+    gather for all the tensors, in place of an all-reduce for each."""
+
+    @staticmethod
+    def forward(ctx, tp, *xs):
+        ctx.tp, ctx.like = tp, [(x.shape[1], x.dtype, x.device) for x in xs]
+        ctx.set_materialize_grads(False)
+        return tuple(x.view_as(x) for x in xs)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        rows = next(g.shape[0] for g in grads if g is not None)
+        parts = [g if g is not None else torch.zeros((rows, w), dtype=dt, device=dev)
+                 for g, (w, dt, dev) in zip(grads, ctx.like)]
+        both = parts[0] if len(parts) == 1 else torch.cat(parts, 1)
+        full = ctx.tp.gather_rows(ctx.tp.sum_scatter(both))
+        return None, *full.split([w for w, _, _ in ctx.like], 1)
+
+
+def sp_copy(tp, *xs):
+    """``copy`` of 2-D activations of every row that per-rank consumers read under SP (``_SpCopy``): one reduce-scatter
+    and one gather in backward for all of them. The row count must split into equal TP chunks (``sp_rows``)."""
+    if not (torch.is_grad_enabled() and any(x.requires_grad for x in xs)):
+        return xs
+    if any(x.ndim != 2 or x.shape[0] != xs[0].shape[0] or x.dtype != xs[0].dtype for x in xs):
+        raise ValueError("sp_copy: 2-D tensors of one row count and dtype")
+    sp_rows(xs[0].shape[0], tp.size, "sp_copy")
+    return _SpCopy.apply(tp, *xs)
+
+
 class _LeafTreeScattered(torch.autograd.Function):
     """``_LeafTree`` keeping this rank's rows: the ranks' FP32 subtree roots of those rows completed by the same
     tree, one rounding. Backward: the complete root is a sum of per-rank addends whose rows every rank read, so each
