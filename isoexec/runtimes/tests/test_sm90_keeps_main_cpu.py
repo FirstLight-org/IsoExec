@@ -6,6 +6,7 @@ The row-parallel recipe is ``ops/collectives/tests/test_sm90_row_parallel_cpu.py
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from types import ModuleType, SimpleNamespace
@@ -142,11 +143,8 @@ def _verl_stubs(monkeypatch):
 
 @pytest.mark.parametrize("with_schedule", [False, True])
 def test_verl_acks_compare_schedules_only_when_engines_record_one(with_schedule, tmp_path, monkeypatch):
-    if "verl" not in sys.modules:
-        try:
-            import verl  # noqa: F401
-        except ImportError:
-            _verl_stubs(monkeypatch)
+    if "verl" not in sys.modules and importlib.util.find_spec("verl") is None:
+        _verl_stubs(monkeypatch)
     from isoexec.integrations.verl import schedule, trainer
     from isoexec.integrations.verl.worker_extension import ack_directory
 
