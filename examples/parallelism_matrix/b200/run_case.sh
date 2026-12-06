@@ -21,7 +21,7 @@ print(case["phase"], case["runtime"], case["mode"], case["gpus"], case["nodes"],
 ' "$case_id")
 read -r phase runtime mode gpus nodes dp missing <<<"$info"
 [[ $missing == - ]] || { echo "$case_id is blocked by: $missing" >&2; exit 2; }
-(( nodes == 1 && dp == 1 )) || { echo "$case_id needs $nodes node(s), dp=$dp; this launcher runs one node, dp=1" >&2; exit 2; }
+(( nodes == 1 )) || { echo "$case_id needs $nodes node(s); this launcher runs one node" >&2; exit 2; }
 IFS=, read -r -a visible <<<"$CUDA_VISIBLE_DEVICES"
 (( ${#visible[@]} == gpus )) || { echo "$case_id needs $gpus GPUs, CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES" >&2; exit 2; }
 out="$run/$phase/$case_id.$attempt"
@@ -32,8 +32,26 @@ echo "[run_case] $case_id attempt=$attempt phase=$phase gpus=$gpus devices=$CUDA
 set +e
 case $runtime in
   vllm)
-    pm_exec "$stage" "$mode" "$PM_PY" "$stage/harness/infer_vllm.py" --case "$case_id" \
-      --fixture "$PM_FIXTURE" --model-path "$PM_MODEL" --out "$out" >"$log" 2>&1
+    if (( dp == 1 )); then
+      pm_exec "$stage" "$mode" "$PM_PY" "$stage/harness/infer_vllm.py" --case "$case_id" \
+        --fixture "$PM_FIXTURE" --model-path "$PM_MODEL" --out "$out" >"$log" 2>&1
+    else
+      # vLLM offline data parallelism (examples/offline_inference/data_parallel.py): one process per DP
+      # rank, each seeing every GPU of the case; vLLM places rank k's TP x PP workers at device offset
+      # k x TP x PP. Every rank gets the same prompt; rank 0 publishes, rank k writes dp-rank-k/.
+      port=$(( 20000 + RANDOM % 20000 ))
+      pids=()
+      for (( r = 0; r < dp; r++ )); do
+        VLLM_DP_RANK=$r VLLM_DP_RANK_LOCAL=$r VLLM_DP_SIZE=$dp VLLM_DP_MASTER_IP=127.0.0.1 VLLM_DP_MASTER_PORT=$port \
+          pm_exec "$stage" "$mode" "$PM_PY" "$stage/harness/infer_vllm.py" --case "$case_id" \
+          --fixture "$PM_FIXTURE" --model-path "$PM_MODEL" --out "$out" >"$log.dp$r" 2>&1 &
+        pids+=($!)
+      done
+      step_rc=0
+      for pid in "${pids[@]}"; do wait "$pid" || step_rc=$?; done
+      cat "$log".dp* > "$log"
+      (exit $step_rc)
+    fi
     ;;
   megatron)
     inputs=()

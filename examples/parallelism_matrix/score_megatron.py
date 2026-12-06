@@ -63,14 +63,18 @@ def init_distributed(p: cases.Parallel):
     return parallel_state
 
 
-CP_CALLS = {"all_gather": 0, "p2p": 0, "a2a": 0, "gdn_all_gather": 0}
+CP_CALLS = {"kv_gather": 0, "gdn_heads_a2a": 0}
 
 
 def install_cp_observer() -> None:
-    """Count the trainer CP transports that actually execute (evidence only; values unchanged)."""
-    from isoexec.ops.collectives import cp_attention
+    """Count FirstLight's SM100 zigzag CP movements that actually execute (evidence only; values
+    unchanged): the attention K/V all-gather (gqa_sm100/context_parallel._gather_global) and GDN's
+    head-wise all-to-all (ops/collectives/cp_heads._all_to_all). Both are module globals looked up at
+    call time."""
+    from isoexec.ops.attention.gqa_sm100 import context_parallel as attention_cp
+    from isoexec.ops.collectives import cp_heads
 
-    if getattr(cp_attention, "_pm_observed", False):
+    if getattr(cp_heads, "_pm_observed", False):
         return
 
     def counted(name, operation):
@@ -79,16 +83,9 @@ def install_cp_observer() -> None:
             return operation(*args, **kwargs)
         return wrapped
 
-    gather_factory = cp_attention.make_cp_gather
-    cp_attention.make_cp_gather = lambda *a, **k: counted("all_gather", gather_factory(*a, **k))
-    cp_attention.ring_gather = counted("p2p", cp_attention.ring_gather)
-    cp_attention.scatter_heads = counted("a2a", cp_attention.scatter_heads)
-    # GDN restores the global sequence through cp_gather, imported by name into the binding.
-    from isoexec.runtimes.megatron import _binding
-
-    gdn_factory = _binding.make_cp_gather
-    _binding.make_cp_gather = lambda *a, **k: counted("gdn_all_gather", gdn_factory(*a, **k))
-    cp_attention._pm_observed = True
+    attention_cp._gather_global = counted("kv_gather", attention_cp._gather_global)
+    cp_heads._all_to_all = counted("gdn_heads_a2a", cp_heads._all_to_all)
+    cp_heads._pm_observed = True
 
 
 def build_enabled(case: cases.Case, model_path: str, max_tokens: int):
@@ -101,20 +98,9 @@ def build_enabled(case: cases.Case, model_path: str, max_tokens: int):
     p = case.parallel
     source = ModelSource(MODEL_PACKAGE)
     raw_config = json.loads((Path(model_path) / "config.json").read_text())
-    # Same trainer setup as the PR's CP qualification (ordered softmax, deterministic backward).
     apply_trainer_env(model_path)
     installs = install_trainer_kernels(model_path, source=source, raw_config=raw_config,
-                                       deterministic_attention_backward=True, ordered_softmax=True)
-    if case.nodes > 1:
-        # pik's symmetric-memory P2P transport checks only the group size (pik/allreduce.py
-        # p2p_available). In megatron-enabled-tp8-sp.b01 the TP group spanned two nodes and the run
-        # deadlocked: six ranks blocked in the symmetric-memory rendezvous while two fell back to NCCL. As
-        # infer_vllm.py does for two-node engines, move the same fixed tree's bytes over NCCL.
-        # Selected after the installs, as the SkyRL trainer integration does.
-        from isoexec.ops.collectives.pik_tp_invariant import select_engine_transport
-
-        os.environ["ISOEXEC_PIK_P2P"] = "0"
-        installs["pik_transport_intent"] = select_engine_transport("TRAINER")
+                                       deterministic_attention_backward=True)
     install_cp_observer()
     model = build_model(
         source, raw_config, checkpoint_path=model_path, training=False,
@@ -126,10 +112,11 @@ def build_enabled(case: cases.Case, model_path: str, max_tokens: int):
             "deterministic_mode": True, "recompute_granularity": None, "recompute_method": None,
             "recompute_num_layers": None,
         },
-        # Always bind the ordered-softmax core, including CP=1, so trainer attention arithmetic is
-        # the same at every CP size (isoexec/runtimes/megatron/_binding.py). Degree 1 adds no comm.
-        cp_comm_type=cases.CP_COMM_TYPE,
+        # FirstLight: the host declares its CP row layout; this harness shards zigzag rows
+        # (cp_layout.local_to_global), the layout SM100 binds.
+        cp_layout="zigzag" if p.cp > 1 else None,
     )
+    installs["cp_layout"] = model.cp_layout
     model.eval()
     return model, {k: repr(v) for k, v in installs.items()}
 
@@ -365,8 +352,10 @@ def score_one(model, mode: str, ps, tokens: dict, case: cases.Case, writer: RowW
     def read_engagement():
         if mode == "enabled":
             calls = {k: CP_CALLS[k] - cp_before[k] for k in CP_CALLS}
-            if cp_size > 1 and calls[cases.CP_COMM_TYPE] <= 0:
-                raise RuntimeError(f"trainer CP transport {cases.CP_COMM_TYPE} did not execute: {calls}")
+            if cp_size > 1 and (calls["kv_gather"] <= 0 or calls["gdn_heads_a2a"] <= 0):
+                raise RuntimeError(f"trainer zigzag CP movement did not execute: {calls}")
+            if cp_size == 1 and any(calls.values()):
+                raise RuntimeError(f"trainer CP movement ran at CP=1: {calls}")
             from isoexec.ops.moe.expert_parallel import ep_routing_census_state
 
             assert ep_before is not None
@@ -382,7 +371,7 @@ def score_one(model, mode: str, ps, tokens: dict, case: cases.Case, writer: RowW
                 raise RuntimeError(f"trainer expert parallelism moved no routes across ranks: "
                                    f"{ep_calls=} {sent=} {received=} {ep_rank=}")
             return {"model_type": f"{type(model).__module__}.{type(model).__qualname__}",
-                    "cp_transport_calls": calls, "cp_comm_type": getattr(model, "cp_comm_type", None),
+                    "cp_transport_calls": calls, "cp_layout": getattr(model, "cp_layout", None),
                     "ep_dispatch_calls": ep_calls, "ep_routes_sent": sent, "ep_routes_received": received,
                     "ep_rank": ep_rank}
         if any(m == "isoexec" or m.startswith("isoexec.") for m in sys.modules):
@@ -522,23 +511,6 @@ def run(args) -> int:
                 results.append({"input": str(source), "replicas": replicas, **info})
                 dist.barrier()
             receipt.update(results=results, peak_torch_allocated=torch.cuda.max_memory_allocated())
-            if case.mode == "enabled" and case.nodes > 1:
-                # Which transport the forced-NCCL two-node run actually used (counts per process).
-                from isoexec.ops.collectives.pik_tp_invariant import pik_transport_status
-                from isoexec.ops.collectives.tp_bytes import seq_gather_transport_counts
-
-                transports = {"pik_transport": pik_transport_status(),
-                              "seq_gather_transport": seq_gather_transport_counts()}
-                receipt.update(**transports)
-
-                def require_nccl(transports=transports):
-                    # The selection is an intent: refuse a two-node run in which any collective used or
-                    # tried symmetric-memory P2P. An unreadable status fails too.
-                    if any(counts.get(key) != 0 for counts in transports.values()
-                           for key in ("p2p_calls", "p2p_fallbacks")):
-                        raise RuntimeError(f"two-node Enabled scoring used pik P2P: {transports}")
-
-                rank_local(require_nccl)
         dist.barrier()
         dist.destroy_process_group()
         receipt.finish("ok", peak_gpu_memory_mib=memory.peak)

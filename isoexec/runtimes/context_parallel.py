@@ -102,6 +102,13 @@ def _has(seam: str, op: str, attribute: str) -> bool:
         return False
 
 
+#: CP degrees the zigzag layout is admitted at. cp=2 is FirstLight's qualification; cp=4 is admitted for
+#: evaluation by examples/parallelism_matrix on B200 (Qwen3.5-35B-A3B scoring vs the 1-GPU vLLM rows). The
+#: zigzag forms are written for any degree: gqa_sm100/context_parallel.py all-gathers K/V and runs the CP=1
+#: kernel on chunks r and 2*cp-1-r, and cp_heads re-cuts GDN by heads (refusing a cp that does not divide them).
+ZIGZAG_CP_DEGREES = (2, 4)
+
+
 def select_cp_layout(graph_module, *, cp: int, required: str | None = None) -> str:
     """The one CP row layout a model binds and its host shards with.
 
@@ -121,9 +128,10 @@ def select_cp_layout(graph_module, *, cp: int, required: str | None = None) -> s
     if required not in (None, "contiguous", "zigzag"):
         raise ContextParallelBindingError(f"cp_layout must be 'contiguous' or 'zigzag', got {required!r}")
     if required == "zigzag":
-        if cp != 2:
+        if cp not in ZIGZAG_CP_DEGREES:
             raise ContextParallelBindingError(
-                f"context parallelism cp={cp}: the host shards zigzag rows, which are qualified at cp=2 only")
+                f"context parallelism cp={cp}: the host shards zigzag rows, which are admitted at cp in "
+                f"{ZIGZAG_CP_DEGREES} only")
         return "zigzag"
     from isoexec.nn import GDN, Attention, Component
     from isoexec.nn.inspect import executed_modules
@@ -142,11 +150,11 @@ def select_cp_layout(graph_module, *, cp: int, required: str | None = None) -> s
         raise ContextParallelBindingError(
             f"context parallelism cp={cp}: the host shards contiguous rows, but this arch's attention/GDN kernels "
             "have no contiguous CP form (trainer_core_qk / gdn_core_stateful)")
-    if cp == 2:
+    if cp in ZIGZAG_CP_DEGREES:
         return "zigzag"
     raise ContextParallelBindingError(
         f"context parallelism cp={cp}: this arch's attention/GDN kernels have no contiguous CP form "
-        "(trainer_core_qk / gdn_core_stateful), and the zigzag form is qualified at cp=2 only"
+        f"(trainer_core_qk / gdn_core_stateful), and the zigzag form is admitted at cp in {ZIGZAG_CP_DEGREES} only"
     )
 
 

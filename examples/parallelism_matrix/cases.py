@@ -53,70 +53,37 @@ STOP_AT_EOS = True
 
 # Work items a case can depend on. A case whose requirements are not all in IMPLEMENTED is refused
 # by every launcher instead of running in a degraded form.
+#
+# FirstLight-org/IsoExec port (B200, one node): FirstLight refuses vLLM prefill/decode context
+# parallelism for IsoExec models (isoexec/runtimes/vllm/validation.py) and has no vLLM engine sequence
+# parallelism, so the PCP/DCP/SP rows of zanderjiang/IsoExec#171 are not declared here. Their place in
+# the 27 vLLM layouts is taken by attention DP (vLLM EP = TP x DP) and PP layouts.
 REQUIREMENTS = {
     "megatron_sp_padding": "Scoring pads the packed input to a multiple of TP for SP, keeps every real "
                            "token, and compares only the original response rows.",
-    "megatron_cp": "IsoExec MegatronModel with context_parallel_size>1 for Qwen3.5 GDN/MoE "
-                   "(ordered context parallelism, zanderjiang/IsoExec#170).",
-    "megatron_cp_ep": "IsoExec MegatronModel with CP>1 and EP>1 together "
-                      "(PR #170 refused it only because it was not implemented then).",
-    "vllm_ep": "IsoExec VllmModel with enable_expert_parallel=True.",
-    "vllm_runner_v2": "IsoExec vLLM integration on Model Runner V2 (the IsoExec default since "
-                      "zanderjiang/IsoExec#170; vLLM refuses Model Runner V1 with PCP>1).",
-    "vllm_pcp": "Prefill context parallel in the IsoExec Model Runner V2 path (ordered context "
-                "parallelism, zanderjiang/IsoExec#170).",
-    "vllm_dcp": "Decode context parallel in the IsoExec Model Runner V2 path (ordered context "
-                "parallelism, zanderjiang/IsoExec#170).",
-    "vllm_native_cp": "Stock vLLM PCP/DCP support for the Qwen3.5 hybrid GDN model at the pinned "
-                      "revision (unverified; upstream tests cover MLA models).",
-    "vllm_native_pcp_non_mla": "Stock vLLM v0.33.0 Model Runner V2 PCP supports MLA models only "
-                               "(vllm/v1/worker/gpu/pcp_manager.py:164-165); Qwen3.5 is GQA, so "
-                               "Native PCP shapes are not run (user decision 2026-11-13).",
-    "vllm_engine_sp": "IsoExec engine sequence parallelism on vLLM Model Runner V2 "
-                      "(additional_config.isoexec.engine_sp): zero-padded ceil(T/TP) token chunks between "
-                      "components and the fixed-tree reduce-scatter (isoexec/runtimes/vllm/sequence_parallel.py).",
-    "vllm_native_sp_compile": "Stock vLLM sequence parallelism is an Inductor compilation pass "
-                              "(compilation_config.pass_config.enable_sp), and the matrix pins compilation "
-                              "mode 0, so Native SP shapes are not run.",
+    "megatron_cp": "IsoExec MegatronModel with context_parallel_size>1 (FirstLight: zigzag layout on SM100).",
+    "megatron_cp_ep": "IsoExec MegatronModel with CP>1 and EP>1 together.",
+    "megatron_cp4_sm100": "Zigzag CP at cp=4 on SM100: FirstLight's select_cp_layout admitted cp=2 only; this "
+                          "branch admits cp=4 (isoexec/runtimes/context_parallel.py ZIGZAG_CP_DEGREES).",
+    "vllm_ep": "IsoExec VllmModel with enable_expert_parallel=True and FULL_DECODE_ONLY decode graphs.",
+    "vllm_dp": "IsoExec VllmModel with vLLM attention data parallelism (one engine process per DP rank).",
+    "vllm_pp": "IsoExec VllmModel with pipeline_parallel_size>1.",
     "native_full_rows_vllm": "Full-vocabulary FP32 rows from stock vLLM without IsoExec kernels "
                              "or normalization.",
     "megatron_native_scoring": "Stock Megatron (Megatron-Bridge) Qwen3.5 MoE forward that returns "
                                "full FP32 rows without IsoExec.",
 }
 
-# Requirements whose code exists and has passed Codex review. Launchers run a case only when every
-# requirement is here. A key here but not in VERIFIED has not been evaluated on GPU yet: its case
-# runs as an evaluation and the receipt says so.
-IMPLEMENTED: frozenset[str] = frozenset({
-    "megatron_sp_padding",       # score_megatron.packed_inputs
-    "megatron_cp",               # isoexec/runtimes/megatron/model.py (zanderjiang/IsoExec#170)
-    "vllm_ep",                   # isoexec/runtimes/vllm/model.py accepts EP for MoE layers
-    "vllm_runner_v2",            # isoexec/runtimes/vllm/vllm_patches.apply_vllm_isoexec_env
-    "vllm_pcp",                  # isoexec/runtimes/vllm/context_parallel.py
-    "vllm_dcp",                  # isoexec/runtimes/vllm/context_parallel.py
-    "megatron_cp_ep",            # CP>1 with EP>1 admitted in isoexec/runtimes/megatron/model.py
-                                 # (user decision 2026-11-13); first evaluated on GPU here
-    "native_full_rows_vllm",     # infer_vllm.install_native_full_rows
-    "vllm_native_cp",            # stock vLLM runs as configured; a refusal is a recorded result
-    "megatron_native_scoring",   # score_megatron.build_native
-    "vllm_engine_sp",            # isoexec/runtimes/vllm/sequence_parallel.py; Codex and Claude reviewed,
-                                 # not yet evaluated on GPU
-})
+# Requirements whose code exists. Every one is evaluated on GPU by this sweep.
+IMPLEMENTED: frozenset[str] = frozenset(REQUIREMENTS)
 # Runtimes in the current run: vLLM inference and Megatron scoring. Launchers skip inactive runtimes.
 ACTIVE_RUNTIMES: frozenset[str] = frozenset({"vllm", "megatron"})
-# Modes in the current run (user decision 2026-11-13): the Enabled block first, then Native
-# (IsoExec disabled). Native runs every vLLM shape stock vLLM accepts, then every Native Megatron
-# case scores every successful Native vLLM output; shapes stock vLLM refuses are not run.
+# Modes: the 43 Enabled layouts (+3 CP4 evaluations) and the single-GPU IsoExec-off control.
 ACTIVE_MODES: frozenset[str] = frozenset({"enabled", "native"})
-# Largest case the current allocation tier runs. 8-GPU cases need two DeltaAI nodes; until such an
-# allocation exists, launch with PM_MAX_GPUS=4 so consistency and scoring cover the 1/2/4-GPU tier
-# only. The value is recorded in every receipt by the launcher's environment.
 ACTIVE_MAX_GPUS = int(os.environ.get("PM_MAX_GPUS", str(MAX_GPUS)))
-# Context-parallel transport for every CP/PCP/DCP case in this run (user decision 2026-11-13: p2p
-# only; all_gather, a2a and a2a+p2p are tested later).
-CP_COMM_TYPE = "p2p"
-# Attention heads of the pinned model (text_config). vLLM v0.33.0 vllm/config/model.py checks DCP
-# against them for GQA models.
+# Trainer CP transport label recorded in receipts. FirstLight's SM100 zigzag CP all-gathers K/V for
+# attention and re-cuts GDN by heads with an all-to-all; it has no p2p/a2a choice.
+CP_COMM_TYPE = "zigzag"
 NUM_ATTENTION_HEADS = 16
 NUM_KV_HEADS = 2
 
@@ -204,8 +171,10 @@ def inference_world(p: Parallel) -> int:
     return p.tp * p.pcp * p.pp * p.dp
 
 
-# Megatron runs SP whenever TP>1 (user decision 2026-11-13), so the plain TP rows would duplicate
-# the TP+SP rows and are not listed twice.
+# Megatron runs SP whenever TP>1, so plain TP rows would duplicate the TP+SP rows.
+# The 13 #171 layouts FirstLight admits on SM100, then three replacements for #171's CP4, CP4+EP2 and
+# CP4+EP4 (FirstLight admits zigzag CP at cp=2 only), then those three CP4 layouts as separate
+# evaluations of this branch's cp=4 admission.
 MEGATRON_SHAPES: tuple[tuple[str, Parallel, tuple[str, ...]], ...] = (
     ("base", Parallel(), ()),
     ("tp_sp", Parallel(tp=2, sp=True), ()),
@@ -215,110 +184,70 @@ MEGATRON_SHAPES: tuple[tuple[str, Parallel, tuple[str, ...]], ...] = (
     ("ep", Parallel(ep=4), ("Implicit DP=4 (ETP=1).",)),
     ("ep", Parallel(ep=8), ("Implicit DP=8 (ETP=1).",)),
     ("cp", Parallel(cp=2), ()),
-    ("combo", Parallel(tp=2, sp=True, cp=2), (("User listed TP2+CP2 as the common non-MoE trainer shape; it "
-                                               "runs on the same MoE model with EP=1 (ETP=TP=2) and SP on."),)),
+    ("combo", Parallel(tp=2, sp=True, cp=2), ()),
     ("combo", Parallel(tp=2, sp=True, ep=8), ("Implicit DP=4.",)),
     ("combo", Parallel(tp=4, sp=True, ep=8), ("Implicit DP=2.",)),
-    # Degrees may only grow, never be cut (user decision 2026-11-13): the all-on shape runs as
-    # requested and needs CP+EP support in MegatronModel.
     ("full", Parallel(tp=2, sp=True, ep=2, cp=2), ()),
-)
-# CP and EP at degrees 1, 2 and 4: appended so the earlier layouts run first in their tier.
-MEGATRON_SHAPES += (
-    ("cp", Parallel(cp=4), ()),
     ("combo", Parallel(cp=2, ep=4), ("Implicit DP=2, ETP=1; EP spans both CP and DP ranks.",)),
-    ("combo", Parallel(cp=4, ep=2), ("Implicit DP=1, ETP=1; two replicas of each expert shard.",)),
-    ("combo", Parallel(cp=4, ep=4), ("Implicit DP=1, ETP=1; CP and EP use the same four ranks.",)),
+    ("replacement", Parallel(cp=2, ep=2), ("Replaces #171 CP4+EP2.",)),
+    ("replacement", Parallel(tp=2, sp=True, ep=4), ("Replaces #171 CP4+EP4; implicit DP=2.",)),
+    ("replacement", Parallel(tp=4, sp=True, cp=2), ("Replaces #171 CP4.",)),
+)
+# Evaluations outside the 16: zigzag cp=4 on SM100 (this branch's admission change).
+MEGATRON_CP4_SHAPES: tuple[tuple[str, Parallel, tuple[str, ...]], ...] = (
+    ("cp4_eval", Parallel(cp=4), ()),
+    ("cp4_eval", Parallel(cp=4, ep=2), ("Implicit DP=1, ETP=1.",)),
+    ("cp4_eval", Parallel(cp=4, ep=4), ("Implicit DP=1, ETP=1; CP and EP use the same four ranks.",)),
 )
 
-
-# vLLM v0.33.0 builds EP from the flattened DP x PCP x TP ranks
-# (vllm/distributed/parallel_state.py:2327-2336, fused_moe/config.py:1198-1231), so the EP size is
-# derived. Requested shapes that vLLM cannot express were redesigned (user decision 2026-11-13):
-#   EPn (TP1)            -> TPn + enable_expert_parallel (EP=n); every rank serves the one request
-#   TP1+DCP2, TP2+DCP2   -> TP4+DCP2 (PCP=1 needs TP % DCP == 0 and, for GQA, TP > KV heads)
-#   TP1+DCP4             -> TP8+DCP4
-#   TP2+EP2+PCP2+DCP2    -> TP2+PCP2+DCP2 with EP on (EP=4)
+# vLLM v0.33.0 builds EP from the flattened DP x PCP x TP ranks, so EP = TP x DP here (PCP=1).
+# The 7 #171 layouts without PCP/DCP/SP, then 20 DP/PP layouts in place of #171's 14 PCP/DCP and 6 SP rows.
 VLLM_SHAPES: tuple[tuple[str, Parallel, tuple[str, ...]], ...] = (
     ("base", Parallel(), ()),
     ("tp", Parallel(tp=2), ()),
     ("tp", Parallel(tp=4), ()),
-    ("tp", Parallel(tp=8), ("Two nodes; tp8 > num_key_value_heads=2.",)),
-    ("ep", Parallel(tp=2, ep=2), ("Requested EP2 (TP1); vLLM EP = TP2 with EP on.",)),
-    ("ep", Parallel(tp=4, ep=4), ("Requested EP4 (TP1); vLLM EP = TP4 with EP on.",)),
-    ("ep", Parallel(tp=8, ep=8), ("Requested EP8 (TP1); vLLM EP = TP8 with EP on; two nodes.",)),
-    ("cp", Parallel(tp=1, pcp=2), ()),
-    ("cp", Parallel(tp=1, pcp=4), ()),
-    ("cp", Parallel(tp=4, dcp=2), ("Requested TP1+DCP2 and TP2+DCP2; GQA DCP needs TP > 2 KV heads.",)),
-    ("cp", Parallel(tp=8, dcp=4), ("Requested TP1+DCP4; two nodes.",)),
-    # Requested TP4+EP8 needs DP2 in vLLM; the user chose TP8+EP8 instead, which is the EP8 row
-    # above, so it is not listed twice (user decision 2026-11-13).
-    ("combo", Parallel(tp=2, pcp=2, ep=4), ("EP4 = TP2 x PCP2.",)),
-    # Preserve the original TP4+PCP2+DCP2 degrees, with and without EP. Their DCP spans PCP and they
-    # pass the stock GQA DCP check, so they do not depend on IsoExec's PCP=DCP admission; the
-    # Enabled-only rows below do.
-    ("combo", Parallel(tp=4, pcp=2, dcp=2), ("Requested TP2+PCP2+DCP2; GQA DCP2 needs TP4; two nodes.",)),
-    ("full", Parallel(tp=4, ep=8, pcp=2, dcp=2),
-     ("Requested TP2+EP2+PCP2+DCP2; GQA DCP2 needs TP4, so vLLM EP = TP4 x PCP2 = 8; two nodes.",)),
-    # IsoExec engine SP (additional_config.isoexec.engine_sp). Stock vLLM SP is an Inductor pass that
-    # compilation mode 0 never runs, so the Native rows of these shapes stay blocked.
-    ("tp_sp", Parallel(tp=2, sp=True), ()),
-    ("tp_sp", Parallel(tp=4, sp=True), ()),
-    ("tp_sp", Parallel(tp=8, sp=True), ("Two nodes.",)),
-    ("combo", Parallel(tp=2, sp=True, pcp=2), ()),
-    ("combo", Parallel(tp=2, sp=True, ep=4, pcp=2), ("EP4 = TP2 x PCP2.",)),
-    ("combo", Parallel(tp=8, sp=True, ep=8), ("vLLM EP = TP8 with EP on; two nodes.",)),
+    ("tp", Parallel(tp=8), ()),
+    ("ep", Parallel(tp=2, ep=2), ("vLLM EP = TP2 with EP on.",)),
+    ("ep", Parallel(tp=4, ep=4), ("vLLM EP = TP4 with EP on.",)),
+    ("ep", Parallel(tp=8, ep=8), ("vLLM EP = TP8 with EP on.",)),
+    ("dp_ep", Parallel(dp=2, ep=2), ()),
+    ("dp_ep", Parallel(dp=4, ep=4), ()),
+    ("dp_ep", Parallel(dp=8, ep=8), ()),
+    ("dp_ep", Parallel(tp=2, dp=2, ep=4), ()),
+    ("dp_ep", Parallel(tp=2, dp=4, ep=8), ()),
+    ("dp_ep", Parallel(tp=4, dp=2, ep=8), ()),
+    ("pp", Parallel(pp=2), ()),
+    ("pp", Parallel(pp=4), ()),
+    ("pp", Parallel(pp=8), ()),
+    ("pp", Parallel(tp=2, pp=2), ()),
+    ("pp", Parallel(tp=2, pp=4), ()),
+    ("pp", Parallel(tp=4, pp=2), ()),
+    ("pp_ep", Parallel(tp=2, pp=2, ep=2), ()),
+    ("pp_ep", Parallel(tp=4, pp=2, ep=4), ()),
+    ("pp_ep", Parallel(tp=2, pp=4, ep=2), ()),
+    ("dp_pp_ep", Parallel(dp=2, pp=2, ep=2), ()),
+    ("dp_pp_ep", Parallel(tp=2, dp=2, pp=2, ep=4), ()),
+    ("dp", Parallel(dp=2), ("Attention DP without EP: every DP rank holds all experts.",)),
+    ("dp", Parallel(dp=4), ()),
+    ("dp", Parallel(dp=8), ()),
 )
-
-# This addition satisfies stock vLLM's GQA DCP admission in both modes.
-VLLM_SHAPES += (
-    ("combo", Parallel(tp=4, ep=4, dcp=2), ("EP4 = TP4; DCP2 spans TP ranks.",)),
-)
-# Preserve all existing Native declarations, including the blocked PCP/SP rows.
-VLLM_NATIVE_SHAPES = VLLM_SHAPES
-
-# These additions require IsoExec. Stock MRV2 refuses PCP for this non-MLA model.
-VLLM_SHAPES += (
-    ("combo", Parallel(pcp=2, ep=2), ("EP2 = PCP2 at TP1.",)),
-    ("combo", Parallel(pcp=4, ep=4), ("EP4 = PCP4 at TP1.",)),
-    ("combo", Parallel(pcp=2, dcp=2, ep=2),
-     ("EP2 = PCP2 at TP1; DCP2 spans PCP ranks.",)),
-    ("combo", Parallel(tp=2, pcp=2, dcp=2, ep=4),
-     ("EP4 = TP2 x PCP2; DCP2 spans PCP ranks.",)),
-    ("combo", Parallel(pcp=4, dcp=4),
-     ("TP1; DCP4 spans PCP4 ranks with EP disabled.",)),
-    ("combo", Parallel(pcp=4, dcp=4, ep=4),
-     ("EP4 = PCP4 at TP1; DCP4 spans PCP ranks.",)),
-)
+# Native (IsoExec off): the single-GPU control only.
+VLLM_NATIVE_SHAPES: tuple[tuple[str, Parallel, tuple[str, ...]], ...] = (("base", Parallel(), ()),)
 
 
 def _vllm_requires(mode: str, p: Parallel) -> tuple[str, ...]:
-    req: list[str] = []
     if mode == "native":
-        req.append("native_full_rows_vllm")
-        if p.pcp > 1 or p.dcp > 1:
-            req.append("vllm_native_cp")
-        if p.pcp > 1:
-            req.append("vllm_native_pcp_non_mla")  # never implemented: stock vLLM refuses it
-        if p.sp:
-            req.append("vllm_native_sp_compile")  # never implemented: mode 0 runs no Inductor pass
-        return tuple(req)
+        return ("native_full_rows_vllm",)
+    req: list[str] = []
     if p.ep > 1:
         req.append("vllm_ep")
-    if p.pcp > 1 or p.dcp > 1 or p.sp:
-        req.append("vllm_runner_v2")
-    if p.pcp > 1:
-        req.append("vllm_pcp")
-    if p.dcp > 1:
-        req.append("vllm_dcp")
-    if p.sp:
-        req.append("vllm_engine_sp")
+    if p.dp > 1:
+        req.append("vllm_dp")
+    if p.pp > 1:
+        req.append("vllm_pp")
     return tuple(req)
 
 
-# Native pairing (user decision 2026-11-13): Native Megatron runs the same parallel layout as each
-# Native vLLM shape stock vLLM accepts and scores only that shape's output. Megatron has no PCP or
-# DCP (DCP shards only the decode KV cache), and it runs SP whenever TP>1.
 def megatron_mirror(p: Parallel) -> Parallel:
     return Parallel(tp=p.tp, sp=p.tp > 1, ep=p.ep)
 
@@ -334,14 +263,8 @@ def build_vllm_native() -> tuple["Case", ...]:
 
 
 def native_megatron_shapes() -> tuple[tuple[str, Parallel, tuple[str, ...]], ...]:
-    shapes: dict[Parallel, tuple[str, tuple[str, ...]]] = {}
-    for c in build_vllm_native():
-        if c.missing():
-            continue
-        mirror = megatron_mirror(c.parallel)
-        group, notes = shapes.get(mirror, (c.group, ()))
-        shapes[mirror] = (group, notes + (f"Scores Native {c.case_id}.",))
-    return tuple((group, mirror, notes) for mirror, (group, notes) in shapes.items())
+    return tuple((c.group, megatron_mirror(c.parallel), (f"Scores Native {c.case_id}.",))
+                 for c in build_vllm_native())
 
 
 def _megatron_requires(mode: str, p: Parallel) -> tuple[str, ...]:
@@ -352,6 +275,8 @@ def _megatron_requires(mode: str, p: Parallel) -> tuple[str, ...]:
         req.append("megatron_cp")
         if p.ep > 1:
             req.append("megatron_cp_ep")
+        if p.cp > 2:
+            req.append("megatron_cp4_sm100")
     if p.sp:
         req.append("megatron_sp_padding")
     return tuple(req)
@@ -364,7 +289,7 @@ def build_cases() -> tuple[Case, ...]:
         for group, p, notes in vllm:
             cases.append(Case("inference", "vllm", mode, group, p, inference_world(p),
                               _vllm_requires(mode, p), notes))
-        megatron = MEGATRON_SHAPES if mode == "enabled" else native_megatron_shapes()
+        megatron = MEGATRON_SHAPES + MEGATRON_CP4_SHAPES if mode == "enabled" else native_megatron_shapes()
         for group, p, notes in megatron:
             cases.append(Case("scoring", "megatron", mode, group, p, megatron_world(p),
                               _megatron_requires(mode, p), notes))

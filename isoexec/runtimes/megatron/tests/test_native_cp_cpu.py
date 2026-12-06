@@ -145,7 +145,7 @@ def test_gdn_core_without_a_state_hand_off_is_refused():
 
 
 @pytest.mark.parametrize("arch,cp,expected", [("sm90", 2, "contiguous"), ("sm90", 8, "contiguous"),
-                                              ("sm100", 2, "zigzag"), ("sm100", 4, None)])
+                                              ("sm100", 2, "zigzag"), ("sm100", 4, "zigzag"), ("sm100", 8, None)])
 def test_one_cp_layout_per_model(monkeypatch, arch, cp, expected):
     """Contiguous wherever every attention/GDN kernel has its contiguous form (sm90: trainer_core_qk and the
     recurrent state hand-off), else #190's zigzag at CP=2 (gqa_sm100 owner tiles + head-wise GDN)."""
@@ -161,7 +161,7 @@ def test_one_cp_layout_per_model(monkeypatch, arch, cp, expected):
     graph.output(graph.call_module("gdn", (graph.call_module("attn", (h, s)), s)))
     gm = fx.GraphModule(root, graph)
     if expected is None:
-        with pytest.raises(ContextParallelBindingError, match="cp=2 only"):
+        with pytest.raises(ContextParallelBindingError, match=r"admitted at cp in \(2, 4\) only"):
             select_cp_layout(gm, cp=cp)
     else:
         assert select_cp_layout(gm, cp=cp) == expected
@@ -170,7 +170,8 @@ def test_one_cp_layout_per_model(monkeypatch, arch, cp, expected):
 @pytest.mark.parametrize("arch,cp,required,expected", [
     ("sm90", 2, "zigzag", "zigzag"),        # SkyRL on sm90: the host's zigzag rows, not the model's preference
     ("sm100", 2, "zigzag", "zigzag"),
-    ("sm90", 4, "zigzag", "cp=2 only"),
+    ("sm90", 4, "zigzag", "zigzag"),
+    ("sm100", 8, "zigzag", r"admitted at cp in \(2, 4\) only"),
     ("sm90", 4, "contiguous", "contiguous"),
     ("sm100", 2, "contiguous", "no contiguous CP form"),
     ("sm90", 2, "ring", "must be 'contiguous' or 'zigzag'"),

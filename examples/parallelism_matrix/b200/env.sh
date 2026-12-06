@@ -2,7 +2,7 @@
 # not execute. Mirrors deltaai/env.sh: pm_exec STAGE MODE CMD... runs CMD with the staged harness,
 # and Enabled puts the staged IsoExec first on PYTHONPATH.
 PM_ROOT=${PM_ROOT:-/mnt/local_storage/psweep}
-PM_RUNTIME=${PM_RUNTIME:-$PM_ROOT/runtime}          # make setup-dev ISOEXEC_ROOT=$PM_RUNTIME
+PM_RUNTIME=${PM_RUNTIME:-$PM_ROOT/runtime-fl}       # make setup-dev ISOEXEC_ROOT=$PM_RUNTIME (FirstLight checkout)
 PM_MODEL=${PM_MODEL:-$PM_ROOT/models/Qwen3.5-35B-A3B-59d61f3ce65a6d9863b86d2e96597125219dc754}
 PM_FIXTURE=${PM_FIXTURE:-$PM_ROOT/fixture.json}
 PM_RESULTS=${PM_RESULTS:-$PM_ROOT/results}

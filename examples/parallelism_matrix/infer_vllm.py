@@ -56,10 +56,6 @@ def engine_kwargs(case: cases.Case, fixture: dict, model_path: str) -> dict:
     }
     if p.ep > 1:
         kwargs["enable_expert_parallel"] = True
-    if p.pcp > 1:
-        kwargs["prefill_context_parallel_size"] = p.pcp
-    if p.dcp > 1:
-        kwargs["decode_context_parallel_size"] = p.dcp
     if case.nodes > 1 and p.dp == 1:
         kwargs["distributed_executor_backend"] = "ray"  # the launcher starts a 2-node Ray cluster
     return kwargs
@@ -123,56 +119,39 @@ def _probe_install(self, enabled=False):
         graph._pm_counted = True
     self._pm_graph_floor = graph._pm_replays
     if enabled:
-        from isoexec.ops.logprobs.logprobs_sm90.integration import stats
-        from isoexec.runtimes.vllm import context_parallel
         from isoexec.runtimes.vllm.model import VllmModel
         from isoexec.runtimes.vllm.vllm_patches import _V2_GRAPH_STATE, _V2_STATE
 
         model = self.get_model()
         if not isinstance(model, VllmModel):
             raise RuntimeError(f"Enabled worker has {type(model)!r}")
-        self._pm_logprobs = stats()
+        self._pm_logprobs = _logprob_stats()
         self._pm_sampler = dict(_V2_STATE)
         self._pm_v2_graphs = dict(_V2_GRAPH_STATE)
-        self._pm_cp = dict(context_parallel.STATS)
-        from isoexec.ops.moe.expert_parallel import engine_ep_census_state
-        from isoexec.runtimes.vllm import sequence_parallel
-
-        self._pm_ep = engine_ep_census_state()
-        self._pm_sp = dict(sequence_parallel.STATS)
+        self._pm_ep = _engine_ep_census()
     return True
 
 
-SP_SEAMS = ("gathers", "scatters", "reduce_scatters")
+def _logprob_stats() -> dict:
+    """The arch-selected IsoExec logprob producer's counters (logprobs_sm100 on B200)."""
+    import importlib
+
+    from isoexec.ops._dispatch import current_arch
+
+    return importlib.import_module(f"isoexec.ops.logprobs.logprobs_{current_arch()}.integration").stats()
 
 
-def sequence_parallel_engagement(now: dict, before: dict, *, sp: bool) -> dict:
-    """Check that engine SP ran on this worker exactly when the case asks for it.
+def _engine_ep_census() -> dict:
+    """FirstLight's engine EP census (``expert_parallel._ENGINE_EP_CENSUS``; eager routes are counted
+    when ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR is set, captured dispatches as calls only)."""
+    from isoexec.ops.moe import expert_parallel
 
-    Eager forwards (prefill) run every bound seam each time. Decode replays a CUDA graph whose
-    Python, seams included, ran once at capture, so the captured counters must show at least one
-    captured forward that ran every bound seam over a padded stream (T=1 < TP).
-    """
-    delta = {k: now[k] - before.get(k, 0) for k in now if not k.startswith(("bound_", "captured_"))}
-    report = {"bound": {k: now[f"bound_{k}"] for k in SP_SEAMS}, "eager": delta,
-              "captured": {k: now[k] for k in now if k.startswith("captured_")}}
-    if not sp:
-        if now["forwards"] or now["captured_forwards"] or any(report["bound"].values()):
-            raise RuntimeError(f"engine SP ran in a case without SP: {report}")
-        return report
-    bound = report["bound"]
-    if min(bound.values()) <= 0:
-        raise RuntimeError(f"engine SP bound no seams on this worker: {report}")
-    if delta["forwards"] <= 0 or any(delta[k] != delta["forwards"] * bound[k] for k in SP_SEAMS):
-        raise RuntimeError(f"engine SP did not run every bound seam in each eager forward: {report}")
-    captured = now["captured_forwards"]
-    if (captured <= 0 or now["captured_padded_forwards"] <= 0
-            or any(now[f"captured_{k}"] != captured * bound[k] for k in SP_SEAMS)):
-        raise RuntimeError(f"engine SP was not recorded into a padded decode CUDA graph: {report}")
-    return report
+    state = dict(expert_parallel._ENGINE_EP_CENSUS)
+    state["routes_sent"] = list(state["routes_sent"]) if state["routes_sent"] is not None else None
+    return state
 
 
-def _probe_read(self, enabled=False, expected_rows=0, pcp=1, dcp=1, comm="", ep=1, sp=False):
+def _probe_read(self, enabled=False, expected_rows=0, ep=1):
     import socket
 
     import torch
@@ -188,38 +167,21 @@ def _probe_read(self, enabled=False, expected_rows=0, pcp=1, dcp=1, comm="", ep=
                                                      "VLLM_ALLREDUCE_USE_SYMM_MEM")},
     }
     if enabled:
-        from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
+        from vllm.distributed import get_pp_group, get_tp_group
 
-        from isoexec.ops.logprobs.logprobs_sm90.integration import stats
-        from isoexec.runtimes.vllm import context_parallel
         from isoexec.runtimes.vllm.vllm_patches import _V2_GRAPH_STATE, _V2_STATE
 
-        current = stats()
+        current = _logprob_stats()
         delta = {k: current[k] - self._pm_logprobs[k] for k in ("full_rows", "declined")}
         sampler = {k: _V2_STATE[k] - self._pm_sampler[k]
                    for k in ("rowinv_owned", "incumbent", "partial", "full_rows")}
         v2 = {k: _V2_GRAPH_STATE[k] - self._pm_v2_graphs[k] for k in ("captures", "replays")}
-        cp_stats = {k: v - self._pm_cp.get(k, 0) for k, v in context_parallel.STATS.items()}
-        ranks = {"tp": get_tp_group().rank_in_group, "pcp": get_pcp_group().rank_in_group,
-                 "dcp": get_dcp_group().rank_in_group}
+        ranks = {"tp": get_tp_group().rank_in_group, "pp": get_pp_group().rank_in_group}
         # Only the last PP stage and the TP rank that samples produce rows; every worker must still
-        # replay decode graphs and, under CP, run the selected transport in both phases.
+        # replay decode graphs (FULL_DECODE_ONLY).
         if v2["replays"] <= 0:
             raise RuntimeError(f"Model Runner V2 decode graphs did not replay on this worker: {v2}")
-        if pcp > 1 and cp_stats.get(f"prefill_{comm}", 0) <= 0:
-            raise RuntimeError(f"PCP prefill did not use {comm}: {cp_stats}")
-        # The transport counter also advances for prefills replicated on every PCP rank; a PCP pass
-        # requires rows that DualChunkSwap actually split across ranks on this worker.
-        if pcp > 1 and cp_stats.get("prefill_partitioned_rows", 0) <= 0:
-            raise RuntimeError(f"PCP prefill was never partitioned on this worker: {cp_stats}")
-        # Decode runs from CUDA graph replay, which does not re-enter Python counters; require that
-        # the selected transport was recorded into the captured decode graph instead.
-        captured_p2p = getattr(self, "_pm_captured_p2p", 0)
-        if dcp > 1 and (comm != "p2p" or captured_p2p <= 0 or _V2_GRAPH_STATE["captures"] <= 0):
-            raise RuntimeError(f"DCP p2p was not recorded in a decode CUDA graph: {captured_p2p=}")
-        from isoexec.ops.moe.expert_parallel import engine_ep_census_state
-
-        ep_now = engine_ep_census_state()
+        ep_now = _engine_ep_census()
         ep_calls = ep_now["calls"] - self._pm_ep["calls"]
         before = self._pm_ep["routes_sent"] or [0] * ep
         ep_sent = [a - b for a, b in zip(ep_now["routes_sent"] or [0] * ep, before)]
@@ -229,24 +191,17 @@ def _probe_read(self, enabled=False, expected_rows=0, pcp=1, dcp=1, comm="", ep=
 
             ep_rank = get_ep_group().rank_in_group
         # Prefill runs eagerly, so dispatch must execute and send routes to other EP ranks on this
-        # worker; decode replays the dispatch recorded at capture (cumulative count, set before
-        # the probe baseline).
+        # worker; decode replays the dispatch recorded at capture (cumulative count).
         if ep > 1 and (ep_calls <= 0 or len(ep_sent) != ep or sum(ep_sent) - ep_sent[ep_rank] <= 0
                        or ep_now["captured_calls"] <= 0):
             raise RuntimeError(f"Expert-parallel dispatch moved no routes across ranks on this worker: "
                                f"{ep_calls=} {ep_sent=} {ep_rank=} captured={ep_now['captured_calls']}")
-        from isoexec.runtimes.vllm import sequence_parallel
-
-        sp_stats = sequence_parallel_engagement(dict(sequence_parallel.STATS), self._pm_sp, sp=sp)
         if delta["declined"] != 0 or sampler["incumbent"] != 0 or sampler["partial"] != 0:
             raise RuntimeError(f"Enabled logprob producer declined rows: {delta=}, {sampler=}")
         report["engagement"] = {"logprobs": delta, "sampler": sampler, "v2_graphs": v2,
-                                "context_parallel": cp_stats, "captured_p2p": captured_p2p,
                                 "ep_dispatch_calls": ep_calls, "ep_routes_sent": ep_sent, "ep_rank": ep_rank,
                                 "ep_captured_calls": ep_now["captured_calls"],
-                                "sequence_parallel": sp_stats,
-                                "ranks": ranks,
-                                "expected_rows": expected_rows}
+                                "ranks": ranks, "expected_rows": expected_rows}
     return report
 
 
@@ -257,9 +212,7 @@ def resolved_config(llm) -> dict:
     names = ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size", "data_parallel_rank",
              "enable_expert_parallel", "prefill_context_parallel_size", "decode_context_parallel_size",
              "distributed_executor_backend", "world_size")
-    isoexec = (getattr(config, "additional_config", None) or {}).get("isoexec") or {}
     return {"parallel": {n: getattr(par, n, None) for n in names},
-            "isoexec_engine_sp": isoexec.get("engine_sp", False),
             "use_v2_model_runner": getattr(config, "use_v2_model_runner", None),
             "compilation": {"mode": str(getattr(comp, "mode", None)), "cudagraph_mode": str(getattr(comp, "cudagraph_mode", None)),
                             "cudagraph_capture_sizes": getattr(comp, "cudagraph_capture_sizes", None)},
@@ -342,27 +295,13 @@ def run(args) -> int:
                         raise RuntimeError("IsoExec did not select Model Runner V2")
                     os.environ["VLLM_PLUGINS"] = "isoexec"
                     # IsoExec's evidence switch: the engine EP census then counts each eager dispatch's
-                    # routes per destination (flags.py: it selects no kernel). Workers inherit it.
+                    # routes per destination (expert_parallel._EP_CENSUS_ENV; it selects no kernel).
                     os.environ["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(out)
-                    p = case.parallel
-                    # Always select the ordered-softmax attention core, including CP=1, so every case
-                    # uses the same attention arithmetic (otherwise CP=1 binds the FA3 paged core,
-                    # isoexec/runtimes/vllm/_binding.py). Degree 1 adds no communication.
-                    isoexec_settings = {"pcp_comm_type": cases.CP_COMM_TYPE, "dcp_comm_type": cases.CP_COMM_TYPE}
-                    if p.sp:
-                        # IsoExec engine SP (isoexec/runtimes/vllm/sequence_parallel.py); vLLM's own
-                        # pass_config.enable_sp stays off.
-                        isoexec_settings["engine_sp"] = True
-                    if case.nodes > 1:
-                        # A TP group that spans nodes moves the same fixed tree's bytes over NCCL, for
-                        # SP and TP-only cases alike (pik's P2P checks only the group size).
-                        os.environ["ISOEXEC_PIK_P2P"] = "0"
                     raw_config = json.loads((Path(args.model_path) / "config.json").read_text())
+                    # FirstLight: no engine PCP/DCP/SP settings; the default attention core per arch.
                     kwargs = register_native(ModelSource(MODEL_PACKAGE), raw_config, checkpoint=args.model_path,
-                                             engine_kwargs={**kwargs, "additional_config": {"isoexec": isoexec_settings}},
-                                             cudagraph_mode=CUDAGRAPH_MODE)
-                    kwargs["enable_chunked_prefill"] = True
-                    kwargs["worker_cls"] = "probe_worker.ProbeWorker"
+                                             engine_kwargs=kwargs, cudagraph_mode=CUDAGRAPH_MODE,
+                                             enable_chunked_prefill=True)
                 receipt.update(engine_kwargs=kwargs,
                                pik_p2p=os.environ.get("ISOEXEC_PIK_P2P", "default"),
                                # The driver's launch value; each probe rank records its own, and Enabled
@@ -377,7 +316,7 @@ def run(args) -> int:
                 receipt.update(resolved=resolved)
                 p = case.parallel
                 want = {"tensor_parallel_size": p.tp, "pipeline_parallel_size": p.pp, "data_parallel_size": p.dp,
-                        "prefill_context_parallel_size": p.pcp, "decode_context_parallel_size": p.dcp,
+                        "prefill_context_parallel_size": 1, "decode_context_parallel_size": 1,
                         "enable_expert_parallel": p.ep > 1}
                 got = {k: resolved["parallel"][k] for k in want}
                 if got != want:
@@ -386,8 +325,6 @@ def run(args) -> int:
                     raise RuntimeError("the case requires vLLM Model Runner V2")
                 if case.mode == "enabled" and not llm.llm_engine.vllm_config.use_v2_model_runner:
                     raise RuntimeError("Enabled requires Model Runner V2")
-                if resolved["isoexec_engine_sp"] is not (case.mode == "enabled" and p.sp):
-                    raise RuntimeError(f"resolved engine_sp={resolved['isoexec_engine_sp']!r} does not match the case")
                 llm.collective_rpc(_probe_install, args=(case.mode == "enabled",))
             params = SamplingParams(temperature=0.0, max_tokens=fixture["max_new_tokens"], logprobs=-1,
                                     ignore_eos=not cases.STOP_AT_EOS, detokenize=False, seed=0)
@@ -397,8 +334,7 @@ def run(args) -> int:
             output_ids = [int(t) for t in completion.token_ids]
             p = case.parallel
             probes = llm.collective_rpc(
-                _probe_read, args=(case.mode == "enabled", len(output_ids), p.pcp, p.dcp, cases.CP_COMM_TYPE, p.ep,
-                                   p.sp))
+                _probe_read, args=(case.mode == "enabled", len(output_ids), p.ep))
             if case.mode == "native":
                 rows = _NATIVE_ROWS
                 if any(p["isoexec_modules"] for p in probes):
