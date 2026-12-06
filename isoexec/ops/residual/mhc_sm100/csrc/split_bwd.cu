@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // mHC split backward. Kernels (all atomic-free; every cross-thread/CTA reduction is a fixed tree):
-//   bwd_dcolx   : d_pre_collapse[row][s] = sum_h dcol[h] * x_s[h]       (tree over h; README "Backward")
+//   bwd_dcolx   : d_pre_collapse[row][s] = sum_h dcol[h] * x_s[h]       (tree over h)
 //   bwd_tail    : per row, recompute the scalar tail from (proj, rstd), back-propagate Sinkhorn / softmax / sigmoid,
 //                 emit dproj (three exact bf16 pieces), per-row scale/base gradients, c1 = d_rstd * rstd^3 / (4H)
 //   bwd_main    : tensor-core dgrad  dx = dproj . fn  (+ pre*dcol - c1*x)  and the d_fn token reduction

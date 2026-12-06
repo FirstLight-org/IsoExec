@@ -321,8 +321,8 @@ def test_launch_width_is_execution_only(fp8):
 
 def test_head_gemm_tc_from_a_thread_without_a_cuda_context():
     """The tcgen05 head GEMM encodes TMA descriptors through the driver API; a thread that has issued no CUDA call
-    yet (autograd's device thread at the first backward node) has no current context. Regression test of the
-    CUDA_ERROR_INVALID_CONTEXT (201) this raised: the binding binds the primary context itself."""
+    yet (autograd's device thread at the first backward node) has no current context, and the encode fails there
+    with CUDA_ERROR_INVALID_CONTEXT (201) unless the binding binds the primary context itself, as it does."""
     import threading
 
     g = torch.Generator().manual_seed(21)

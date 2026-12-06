@@ -165,7 +165,7 @@ def test_ra5_ra8_bf16_kv_pads_refusal_repeat():
 
 @pytest.mark.parametrize("h_q,K", [(64, 2048), (128, 640)])
 def test_ra1_ra2_bf16_kv_576(h_q, K):
-    """The training geometry (SPEC 6): D_QK = 576 bf16 kv (latent 0..511 then rope 512..575, V = the
+    """The training geometry: D_QK = 576 bf16 kv (latent 0..511 then rope 512..575, V = the
     first 512), the QK chain over 576 dims ascending -- bit-exact against the emulation."""
     g = torch.Generator(device="cuda").manual_seed(40 + h_q)
     S, T = 3000, 5

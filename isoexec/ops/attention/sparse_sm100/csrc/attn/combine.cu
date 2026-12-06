@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// IsoExec sparse_sm100: the group-tree combine of the sparse attention (README.md 4.3-4.4).
+// IsoExec sparse_sm100: the group-tree combine of the sparse attention.
 //
 // One warp per (token, head): the G fp32 partials (O[512], L, M) of that row are folded by the
 // canonical adjacent-pair tree in ascending group index, unpaired nodes carried up verbatim -- the same

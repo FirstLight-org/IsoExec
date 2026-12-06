@@ -1,7 +1,7 @@
 """Engine pipeline stages of the CED definition (CPU): the admitted stage layout is the one vLLM builds, each
 stage registers its rows' caches and builds its paged step from its own layers only, and the values crossing a
-cut are the single-stage program's (defect 13: an even split that vLLM placed inside a CSA2 group was admitted
-by a re-derived partition and failed at cache registration on the second stage).
+cut are the single-stage program's (a partition re-derived apart from vLLM's could admit a split that vLLM places
+inside a CSA2 group, which fails at cache registration on the second stage).
 
 Native vLLM (``vllm/models/deepseek_v41/attention.py``, ``DeepseekV4Attention.__init__``) refuses a PP split
 inside a KV-sharing group (``NotImplementedError``); nothing of a source layer's caches or per-step top-k is
@@ -112,7 +112,7 @@ def test_admitted_stages_are_the_stages_vllm_builds(name, no_partition):
 
 def test_qwen_stage_split_is_unchanged_by_the_author_hook(no_partition):
     """The factory's split: an author without ``pipeline_assignments`` (every Qwen model) takes get_pp_indices over
-    its captured layers exactly as before; the V4.1 author takes its hook."""
+    its captured layers exactly as without the hook; the V4.1 author takes its hook."""
     from isoexec.runtimes.vllm.factory import stage_assignments
     from isoexec.compiler.realization.tests.test_weights_cpu import qwen_config
     from isoexec.models.qwen3_5.model import Qwen3_5ForConditionalGeneration
@@ -285,10 +285,10 @@ def _layouts():
     return out
 
 
-# Defect 13b: vLLM's allocation of a stage holding only the SWA layer 0 (cut 1) or only the SWA prefix and ONE
-# encoder group (cut at the second group start) can end within a page after a layer's last record: no whole 64-record
-# page view of it exists at most block counts. ``record_rows`` then gives the row-bounded view (the dual-rail map is
-# bounded at its last row). Every other layout, PP1 included, keeps its whole-page view (unchanged).
+# vLLM's allocation of a stage holding only the SWA layer 0 (cut 1) or only the SWA prefix and ONE encoder group
+# (cut at the second group start) can end within a page after a layer's last record: no whole 64-record page view
+# of it exists at most block counts. ``record_rows`` then gives the row-bounded view (the dual-rail map is bounded
+# at its last row). Every other layout, PP1 included, keeps its whole-page view.
 ROW_BOUNDED = {(name, cut, 0) for name, cut in (("debug_config.json", 1), ("debug_config.json", 4),
                                                 ("b14_bf16_config.json", 1), ("b14_bf16_config.json", 4),
                                                 ("config.json", 1), ("config.json", 8))}
@@ -325,7 +325,7 @@ def test_stage_cache_views_address_every_record_at_every_block_count(vllm_config
 
 @pytest.mark.parametrize("name", CONFIGS)
 def test_single_stage_views_keep_whole_pages(vllm_config, sm100, name):
-    """PP1 never takes the row-bounded form: its views (and so its kernels' maps) are the ones it always had."""
+    """PP1 never takes the row-bounded form: its views (and so its kernels' maps) are whole 64-record pages."""
     cfg = text_geometry(raw(name))
     for blocks in range(2, 2 + 64 * 2, 3):
         views = _views(register(vllm_config, cfg, range(cfg.num_hidden_layers), blocks))
@@ -442,8 +442,8 @@ def _captured(name):
 def test_every_stage_owns_skips_or_aliases_every_checkpoint_tensor(name):
     """Every global tensor name (Parameters AND checkpoint buffers, e.g. the frozen Engram tables) is registered on
     the stage, aliased, or remote, at every stage of every admissible cut; and every checkpoint key of the released
-    index maps on each stage to names it registers or skips (the GPU failure: ``layers.2.engram.embed.scale`` on the
-    stage without layer 2 was neither)."""
+    index maps on each stage to names it registers or skips (including checkpoint buffers such as
+    ``layers.2.engram.embed.scale`` on a stage without layer 2)."""
     from isoexec.compiler.partition import define_stage
     import re
 
@@ -482,7 +482,7 @@ def test_every_stage_owns_skips_or_aliases_every_checkpoint_tensor(name):
 
 
 def test_qwen_stages_keep_their_parameter_only_remote_sets():
-    """Qwen registers no buffers: its remote sets are the Parameters of the other stages, as before."""
+    """Qwen registers no buffers: its remote sets are the Parameters of the other stages."""
     from isoexec.compiler.capture.capture import capture
     from isoexec.compiler.partition import define_stage
     from isoexec.compiler.realization.tests.test_weights_cpu import qwen_config
@@ -505,10 +505,10 @@ def test_qwen_stages_keep_their_parameter_only_remote_sets():
 @pytest.mark.parametrize("name", ["debug_config.json", "b14_bf16_config.json"])
 def test_every_stage_resolves_one_layout_and_allocates_only_its_caches(vllm_config, sm100, name):
     """vLLM's engine-core planning across stages (as ``EngineCore._initialize_kv_caches``): every stage declares
-    the same cache layouts (an SWA-only stage used to declare all of them: "Workers disagree"), the global groups
-    projected per stage allocate only that stage's tensors (vLLM 0.33 listed other stages' tensors of packed
-    groups: StopIteration in ``allocate_kv_cache``; ``vllm_patches._local_kv_cache_tensors``), and every pool view
-    addresses its records. Single stage: the patch returns the config unchanged."""
+    the same cache layouts (an SWA-only stage would otherwise declare all of them: "Workers disagree"), the global
+    groups projected per stage allocate only that stage's tensors (unpatched vLLM 0.33 lists other stages' tensors
+    of packed groups: StopIteration in ``allocate_kv_cache``; ``vllm_patches._local_kv_cache_tensors``), and every
+    pool view addresses its records. Single stage: the patch returns the config unchanged."""
     from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts, resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups, get_kv_cache_configs
@@ -553,7 +553,8 @@ def test_every_stage_resolves_one_layout_and_allocates_only_its_caches(vllm_conf
 # ------------------------------------------------------------------------------------------ per-stage host state
 def test_a_stage_without_the_embedding_plans_with_the_replay_window():
     """The engine model state of a later stage (no embedding, only rows) reads the geometry from its rows: the
-    decoder plan's replay window is the model's (it was 0 there: PP2 logits differed from PP1 at every cut)."""
+    decoder plan's replay window is the model's (read from the embedding alone it would be 0 there, and PP2 logits
+    would differ from PP1 at every cut)."""
     import copy
 
     from torch import nn
@@ -576,7 +577,8 @@ def test_a_stage_without_the_embedding_plans_with_the_replay_window():
 
 def test_replicated_expert_rows_of_an_empty_step_skip_the_collective(monkeypatch):
     """EP > 1 with replicated rows: a step with no rows for a block returns no rows on every rank (the same count
-    everywhere) instead of calling MegaMoE with width 0 (refused: TP2 x PP2 crashed on one rank and hung)."""
+    everywhere) instead of calling MegaMoE with width 0 (which MegaMoE refuses: one rank would fail while its peers
+    hang)."""
     from types import SimpleNamespace
 
     from isoexec.models.deepseek_v4_1_flash import providers

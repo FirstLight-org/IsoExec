@@ -9,7 +9,6 @@
 //               the policy's default for a 32-term reduction with 8 accumulators: ONE segment of 32 heads on
 //               8 interleaved lanes (lane l = heads l, l + 8, l + 16, l + 24, a chain from +0), the lanes
 //               folded by the adjacent tree ((u0+u1)+(u2+u3))+((u4+u5)+(u6+u7)), then + 0.
-//               (v1 of the recipe ran two 16-head segments; that program is gone.)
 //   3. topk   : per query, the top index_topk/P complete visible pools by the composite total order
 //               (score descending with -0 == +0 and NaN highest, then pool index ascending), radix
 //               select over warp-private histograms (match_any, no atomics) + ordered compaction,

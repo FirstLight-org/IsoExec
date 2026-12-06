@@ -2,7 +2,7 @@
 
 The vendored kernels are JIT-compiled per (shape, launch configuration), and the configuration is chosen per call
 from the row count M (tile sizes, swap-AB, cluster): which kernels a run compiles depends on which M its scheduler
-happens to produce, so a cache filled by one run can miss a kernel another run of the same model needs (seen:
+happens to produce, so a cache filled by one run can miss a kernel another run of the same model needs (e.g.
 ``bhr_hdr_bhd`` at a decode row count the recording run never formed). The weight shapes are fixed by the model and
 layout; only M varies. Hence:
 
@@ -196,7 +196,7 @@ def sweep(root, max_m: int, *, max_m_grad: int | None = None, device=None, log=p
                 _call(row, m, pool, device)
         torch.cuda.synchronize(device)
         pool.clear()
-        torch.cuda.empty_cache()           # outputs of every M otherwise pile up in the caching allocator (130 GiB seen)
+        torch.cuda.empty_cache()           # outputs of every M otherwise pile up in the caching allocator
         done[json.dumps(row, sort_keys=True)] = limit
         log(f"[dg-sweep] {row} M=1..{limit}")
     return done

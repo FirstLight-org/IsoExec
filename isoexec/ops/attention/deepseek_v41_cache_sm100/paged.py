@@ -6,7 +6,7 @@ Pools (engine-owned memory; ``PagedPools`` allocates them for tests and simple h
   block 32) indexed by absolute position through ``win_bt`` (the engine may free pages that left the
   window);
 * compressed KV, one pool per KV producer layer: the same V4.1 FP8 records ``[pages, 64, 528]`` (quantized from
-  the FP32 RoPE output, port/CACHE-SPEC.md section 2) indexed by compressed position through ``comp_bt[ratio]``;
+  the FP32 RoPE output) indexed by compressed position through ``comp_bt[ratio]``;
 * index keys, one pool per KV producer: the DeepGEMM paged FP8 layout ``[pages, 64, 1, 132]`` (128 E4M3 codes per
   key, then one exponent word per key: four equal UE8M0 bytes), same page ids as the producer's compressed pool;
 * partial-group compressor state, one pool per ratio > 1 producer: FP32 ``[slots, ratio, 1024]`` addressed
@@ -121,7 +121,7 @@ class PagedBatch:
 
     def rows_subset(self, sel, *, window_floor=None, windows=True):
         """The batch of the rows ``sel`` ([R] int64 device indices into this step's tokens, ascending): the CED
-        decoder rows of a step (``model/REQUESTS.md`` R3). Token metadata (``tok_seq``, ``tok_pos``, ``valid``, the
+        decoder rows of a step. Token metadata (``tok_seq``, ``tok_pos``, ``valid``, the
         engine's per-layer ``window_rows`` / ``window_lists``) is gathered at ``sel``; block tables, page geometry and
         ``state_slot`` are shared (the same sequences' pages); ``cu_q`` / ``p0`` / ``groups`` (the ratio > 1
         compressor's packing) are not defined for a subset: the batch serves ratio-1 / window layers only. A fresh
@@ -426,7 +426,7 @@ def _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=False):
     ``_Early.join`` before the attention lists (``attention_paged_gen``), i.e. before wo_a / wo_b, the TP
     reduction of the layer output and the MoE that follow on that stream."""
     kv_src = bool(r) and index in cfg.kv_source_layer_ids
-    idx_src = bool(r) and index in cfg.index_source_layer_ids and not weights_packed   # D2: weights in the one GEMM
+    idx_src = bool(r) and index in cfg.index_source_layer_ids and not weights_packed   # weights in the packed GEMM
     if not (kv_src or idx_src) or dev.type != "cuda" or torch.is_grad_enabled():
         return None
     aux = _aux_stream(dev)                 # created on the first eager source layer, whatever N is
@@ -490,7 +490,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
     pos = batch.tok_pos
     fused_post = _bf16_q_kv_post(module, cfg)
     # the projections that read x as ONE GEMM when the provider packed them (``ops.pack_shared_input_rows``): wq_a |
-    # wkv, and on index-source layers | the derived indexer weights (dense-lane D2: the weights are then a [N, 64]
+    # wkv, and on index-source layers | the derived indexer weights (the weights are then a [N, 64]
     # column view, row stride 1856, read in place by the index-score kernel)
     packs = getattr(linear_fn, "packs", None) is not None and fused_post and not torch.is_grad_enabled()
     members = (module.wq_a, module.wkv)
@@ -585,7 +585,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
     qr_linear = linear_fn
     # the leaf's fused RoPE: inference on the fp8 pools (always, on this path) with int32 positions
     # Only with one output group per rank (TP8: 8 heads): there both RoPE launches go and the Q tile is small; at 64
-    # heads the leaf's warp-6 Q RoPE delays the UTCCP more than the launch it saves (runs/r5-1: +0.05-0.15 ms per step
+    # heads the leaf's warp-6 Q RoPE delays the UTCCP more than the launch it saves (+0.05-0.15 ms per step
     # at H 64, -0.02-0.10 ms at H 8), and the inverse RoPE stays a launch anyway (group-major permutation).
     leaf_rope = LEAF_ROPE and not torch.is_grad_enabled() and N > 0 and cfg.o_groups // tp == 1
     rope_o = leaf_rope
@@ -595,7 +595,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
     from isoexec.ops.residual.deepseek_mhc_sm100.ops import _side_streams_on
     side = _side_stream(dev) if ("side" in _side_streams_on() and index in cfg.index_source_layer_ids and dev.type == "cuda"
                                  and not torch.is_grad_enabled()) else None
-    # dense-lane D3: wq_b | the indexer's wq_b as ONE projection when the provider packed them (``ops.pack_qr_rows``);
+    # wq_b | the indexer's wq_b as ONE projection when the provider packed them (``ops.pack_qr_rows``);
     # the queries and the index queries are then column views (row stride H*D + index heads*128), read in place by the
     # leaf (fused RoPE) and the index-query row kernels; without the fused RoPE the query tails are rotated in a copy
     packed_iq = None

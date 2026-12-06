@@ -108,7 +108,7 @@ def test_reciprocal_path_equals_the_modulo_path():
 @pytest.mark.parametrize("B,T", [(1, 1), (64, 1), (77, 1), (1, 37), (2, 2100), (3, 5000)])
 def test_raw_state_is_the_mapped_state(B, T):
     """``raw_state`` (the engine's raw lookback: int32 token ids, newest first, -1 none) gives exactly the hashes of
-    ``state = where(h >= 0, tmap[h.clamp(min=0)], -1)`` with ``h = raw.flip(-1)`` (the engine glue it replaces), on
+    ``state = where(h >= 0, tmap[h.clamp(min=0)], -1)`` with ``h = raw.flip(-1)`` (the same mapping in torch), on
     the per-column and the tiled kernel."""
     primes, offsets, mult, tmap = _consts(B * 1000 + T)
     g = torch.Generator().manual_seed(T)

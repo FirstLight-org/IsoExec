@@ -8,7 +8,7 @@ ARCH = "sm100"
 RECIPE = "deepseek_v41_attn_sm100_v3"
 ROWS_RECIPE = "deepseek_v41_attn_rows_v2"
 SUB_RECIPES = {
-    "quant": "deepseek_v41_cache_record_quant_v1",        # quant/checkpoint_sm100 (port/CACHE-SPEC)
+    "quant": "deepseek_v41_cache_record_quant_v1",        # quant/checkpoint_sm100
     "pool": "deepseek_channel_softmax_pool_fp32_v1",     # channel_pool_sm100 scalar graph
     "mm": "sm100_tcgen05_segtree_v1",                     # mm/mm_sm100 (compressor, index k/weights)
     "grouped": "sm100_tcgen05_v1",                        # moe/moe_sm100 fc1: grouped wo_a (one K chain)
@@ -37,14 +37,14 @@ KV_RECORD_BYTES = 528
 INDEX_RECORD_BYTES = 132
 
 #: Index-query format. "fp8_b128" = vLLM's query quantizer (E4M3, one power-of-two scale per head, carried as four
-#: equal UE8M0 bytes in the query's scale word). PENDING USER DECISION (port/CACHE-SPEC.md section 4): the alternative
-#: "bf16" (no query quantization) needs a BF16 x FP8 index-score kernel that does not exist yet.
+#: equal UE8M0 bytes in the query's scale word). The alternative "bf16" (no query
+#: quantization) would need a BF16 x FP8 index-score kernel, which this package does not have.
 INDEX_QUERY_FORMAT = "fp8_b128"
 
 #: The index-score fold. "bf16_dg" (the recipe, SUB_RECIPES["indexer"]): DeepGEMM's SM100 MQA logits program --
 #: per head bf16(relu(d)) of the FP32 MMA accumulator, four BF16 fma chains over the heads 4i + c, (c0 + c2,
-#: c1 + c3), low + high -- over the model's index heads (32 or 64), vLLM's own fold (port/CACHE-SPEC D8).
-#: "fp32_tree": the former sm100_dsa_indexer_tree_v1 (FP32 8-leaf tree over heads padded to 64), kept selectable for
+#: c1 + c3), low + high -- over the model's index heads (32 or 64), vLLM's own fold.
+#: "fp32_tree": sm100_dsa_indexer_tree_v1 (FP32 8-leaf tree over heads padded to 64), kept selectable for
 #: comparison only.
 INDEX_FOLD = "bf16_dg"
 
@@ -67,8 +67,8 @@ INDEXER_TREE_RECIPE = "sm100_dsa_indexer_tree_v1"       # INDEX_FOLD == "fp32_tr
 #: The index-score tree is evaluated on EVERY rank over all TP_LEAVES leaves (the indexer is replicated
 #: across TP: no score collective). Its top INDEX_TREE_IEEE_LEVELS levels use IEEE FP32 adds (subnormals
 #: kept), the leaf chains and the level below them the indexer kernel's FTZ adds: bit for bit the program
-#: a TP = 4 host evaluated across ranks before the indexer was replicated (each rank one FTZ subtree of 2 leaves, the 4
-#: FP32 roots completed by leaf_tree / detreduce, built --ftz=false), now at every TP degree. The two
+#: of the tree split across 4 TP ranks (each rank one FTZ subtree of 2 leaves, the 4 FP32 roots completed by
+#: leaf_tree / detreduce, built --ftz=false), at every TP degree. The two
 #: forms differ from a fully FTZ tree only when a top-level partial sum is an FP32 subnormal.
 INDEX_TREE_IEEE_LEVELS = 2
 

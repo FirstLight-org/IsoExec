@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // IsoExec sparse_sm100: the deterministic lightning indexer of DSA (recipe sm100_dsa_indexer_v1).
 //
-// Numerical program (README.md section 2):
+// Numerical program:
 //   1. d[t,h,j] = sum_c q[t,h,c] k[j,c] by tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale,
 //      e4m3 x e4m3 with hardware ue8m0 block-32 scales, UMMA_K = 32, the four k-steps c = 0, 32, 64,
 //      96 in ascending order, the first with ScaleOut::Zero, fp32 TMEM accumulator (spec.py
@@ -298,8 +298,8 @@ dsa_indexer_kernel(const __grid_constant__ IndexerParams p,
     if (warp == 0 || warp == 3) {
         // ================================ TMA producers ================================
         // Two producer warps: warp 0 issues the Q tiles, the weights and the K value tiles; warp 3 the
-        // scale words.  One issuing thread was the bottleneck: with no fold and no MMA at all the kernel
-        // ran at 4.7 TB/s with that thread never waiting (README "Step 3").
+        // scale words.  A single issuing thread is the bottleneck: with no fold and no MMA at all it holds the
+        // kernel to 4.7 TB/s without ever waiting.
         const bool sf_role = warp == 3;
         // The whole warp walks the items: lane l fetches the page id of the item's l-th page (an item
         // spans at most 16 tiles = 32 pages), so no TMA waits on a dependent block-table load; lane 0
@@ -471,12 +471,12 @@ dsa_indexer_kernel(const __grid_constant__ IndexerParams p,
             // synchronized in an item where it has no tile. Without this barrier a fast warp of the
             // group credits item qi, the producer reloads the stage for item qi + QS, and a slow
             // warp of the same group that has not yet polled q_full for item qi sees the barrier two
-            // phases ahead -- its parity wait never succeeds and the CTA deadlocks (production TP4
-            // "lamport word timeout"). The same bar.sync also orders the previous
-            // item's reads of ss.w[g] before the copy below. Synchronization only: no bits change.
+            // phases ahead -- its parity wait never succeeds and the CTA deadlocks. The same bar.sync also
+            // orders the previous item's reads of ss.w[g] before the copy below. Synchronization only: no
+            // bits change.
             asm volatile("bar.sync %0, 128;" :: "r"(1 + g));
             if (first < ntiles) {
-                // the item's weights, fp32 once (SPEC 2 item 3), from the Q stage into this warpgroup's copy
+                // the item's weights, fp32 once, from the Q stage into this warpgroup's copy
                 for (int h = wtid; h < H; h += 128) {
                     const float w0 = __bfloat162float(ss.wq[qs][0][h]);
                     const float w1 = item.nq > 1 ? __bfloat162float(ss.wq[qs][1][h]) : 0.0f;
@@ -572,8 +572,8 @@ dsa_indexer_kernel(const __grid_constant__ IndexerParams p,
                 if (item.nq == 2) {
                     // two independent chains (row 0 and row 1 of the block) packed per head: the same
                     // per-element fmaxf, RN multiply and RN add as the scalar fold.  The weights come
-                    // two heads per 16-byte shared load (one per head was 64 LDS per thread per tile
-                    // and starved the UMMA's operand reads: measured, README "Step 3").
+                    // two heads per 16-byte shared load (one per head is 64 LDS per thread per tile
+                    // and starves the UMMA's operand reads).
                     float2 s = make_float2(0.0f, 0.0f);
                     const float4 *w4 = reinterpret_cast<const float4 *>(&ss.w[g][0]);
                     #pragma unroll

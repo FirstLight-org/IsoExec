@@ -32,9 +32,9 @@ TWIN_CLAIMS = {
 #: The EP 1/2/4 battery for ``KORDER`` on SM100 (NCCL, the 35B layer).
 EP_BATTERY = "isoexec/ops/moe/moe_sm100/tests/test_ep_korder_gpu.py"
 
-#: Classes whose other member is SM90's, recorded in TWIN_PROOFS instead of on the record. None since
-#: ``sm100_fused_topk_v2``: its selected-set sum is the schedule policy's ascending-id chain, sm90's is
-#: the half fold, so the two routers' weights are not one program and the claim was withdrawn.
+#: Classes whose other member is SM90's, recorded in TWIN_PROOFS instead of on the record. None:
+#: ``sm100_fused_topk_v2``'s selected-set sum is the schedule policy's ascending-id chain, sm90's is
+#: the half fold, so the two routers' weights are not one program.
 CROSS_ARCH_CLAIMS: dict = {}
 
 
@@ -313,8 +313,8 @@ def test_the_schedule_is_the_schedule_policy_on_the_deployed_shapes():
 
 
 def test_the_kernel_source_runs_the_rule_2_chain():
-    """``csrc/route.cu``: the selected-set sum is a chain in ascending expert id (from +0; the half fold of v1
-    is gone) and the combine a chain in canonical slot order that starts from the first slot, taken as is. A
+    """``csrc/route.cu``: the selected-set sum is a chain in ascending expert id (from +0, not v1's half
+    fold) and the combine a chain in canonical slot order that starts from the first slot, taken as is. A
     source check, because the order is code and not a parameter; the bits are gated by ``moe_relations_gpu.py``
     (router phase, combine phase)."""
     with open(os.path.join(_REPO_ROOT, "isoexec/ops/moe/moe_sm100/csrc/route.cu")) as fh:

@@ -1,5 +1,5 @@
 """Token-disjoint EP training over real NCCL ranks (``DistComm``; the cross-host realization, here on 2 GPUs): ragged
-per-rank token counts, an encoder layer on T rows then a decoder layer on R gathered rows (model-lane R7 / R8); outputs,
+per-rank token counts, an encoder layer on T rows then a decoder layer on R gathered rows; outputs,
 dx and owned experts' gradients are the single-rank recipe's bits on the concatenated batch, the replicated router and
 shared-expert gradients are identical on every rank. Skipped without a two-GPU lease."""
 from __future__ import annotations

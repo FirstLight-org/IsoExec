@@ -158,10 +158,11 @@ def test_every_declaration_follows_rule_3(d, hk):
 
 
 def test_the_policy_at_a_target_batch_of_one_is_the_span_the_table_had():
-    """The removed max-context table was this rule at a target batch of 1 (max_segments 16 binding)."""
+    """At a target batch of 1 (max_segments 16 binding) the rule gives 512, 2048 and 8192 keys at contexts of
+    8192, 32768 and 131072."""
     for d in (128, 256):
         assert [ops.seg_for(d, n, target_batch=1) for n in (8192, 32768, 131072)] == [512, 2048, 8192]
-        assert ops.seg_for(d, 2048, target_batch=1) == 512   # the table had 128: below min_segment, dropped
+        assert ops.seg_for(d, 2048, target_batch=1) == 512   # never below min_segment
 
 
 def test_the_span_fits_the_decode_leafs_tile_cache(declare):
@@ -206,7 +207,7 @@ def test_two_parties_with_different_target_batches_refuse_to_start(declare):
         engine = json.loads(json.dumps(target_batch.schedule_record()))
         with pytest.raises(Refusal, match=f"attention_schedule.{field}"):
             target_batch.require_same_schedule(trainer, engine, who="engine")
-    # 128 and none give the same span today and are still refused: the declaration itself is compared
+    # 128 and none give the same span here and are still refused: the declaration itself is compared
     with pytest.raises(Refusal, match="attention_schedule.missing"):
         target_batch.require_same_schedule(trainer, None, who="engine")
 

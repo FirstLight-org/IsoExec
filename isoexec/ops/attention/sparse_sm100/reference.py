@@ -1,4 +1,4 @@
-"""Reference programs of the three DSA recipes (README.md sections 2-4), numpy, no CUDA required.
+"""Reference programs of the three DSA recipes (indexer, top-k, sparse attention), numpy, no CUDA required.
 
 Two kinds of reference per sub-op:
 
@@ -10,14 +10,14 @@ Two kinds of reference per sub-op:
 Four device primitives cannot be re-derived in numpy bit for bit, because their bits are defined by
 the hardware: ``exp2f`` (MUFU.EX2 under ``--ftz=true``), ``logf``, the ``--prec-div=false`` division
 (``div.full.f32``) and the tensor-core accumulation of one UMMA k-step.  The emulation takes them from
-a ``Prims`` object.  ``CpuPrims`` is the numpy stand-in (close, not bit-exact: used by the CPU lane to
+a ``Prims`` object.  ``CpuPrims`` is the numpy stand-in (close, not bit-exact: used by the CPU tests to
 check structure); the GPU tests pass ``DevicePrims`` (``tests/_prims.py``), which evaluates exactly
 those four primitives on the device under this package's profile.  Everything ELSE -- the order of
 the k-steps, the masks, the max, the row-sum order, the correction, the fold over heads, the merge,
 the tree, the root -- is this file's own statement and is what the bit comparison proves.
 
 The tensor-core accumulation model (``mma_*``) is a hypothesis about the hardware, validated on the
-device by ``tests/test_prims_gpu.py`` (README "Tensor-core accumulation model"): one k-step's block
+device against the one-instruction oracle ``csrc/prims/mma_probe.cu``: one k-step's block
 dot product is formed exactly and added to the fp32 accumulator with one round-to-nearest.
 """
 
@@ -109,7 +109,7 @@ class CpuPrims:
     def mma_f16(acc, A, B):
         """One tcgen05 kind::f16 k-step, D = acc + A.B^T (A [M, 16], B [N, 16] bf16 values as float64;
         acc fp32 [M, N] or None for ScaleOut::Zero).  The model FITTED EXACTLY to the hardware by the
-        one-instruction oracle ``csrc/prims/mma_probe.cu`` (``tools/fit_mma_model.py``: 0 mismatches over
+        one-instruction oracle ``csrc/prims/mma_probe.cu`` (0 mismatches over
         196,608 outputs, single and accumulating steps, wide and cancellation-heavy data): every
         product and the accumulator are aligned to ``E = max(max_k(e(a_k) + e(b_k)), e(acc)) + 1``
         (e = floor(log2|x|), the products' exponents taken from their factors, before the mantissa
@@ -147,7 +147,7 @@ class CpuPrims:
 
 
 # =================================================================================================
-# SPEC section 3: the top-k key map, order and output
+# The top-k key map, order and output
 # =================================================================================================
 
 def key_bf16(bits: np.ndarray) -> np.ndarray:
@@ -168,7 +168,7 @@ def key_f32(x: np.ndarray) -> np.ndarray:
 
 
 def topk_ref(scores: np.ndarray, ks: np.ndarray, ke: np.ndarray, k: int, dtype: str = "bf16") -> np.ndarray:
-    """SPEC section 3: per row, the K largest under (kappa desc, j asc), output ascending j, -1 pad.
+    """Per row, the K largest under (kappa desc, j asc), output ascending j, -1 pad.
 
     ``scores``: bf16 bits (uint16) or float32, ``[rows, width]``; ``ks``/``ke``: the window."""
     rows = scores.shape[0]
@@ -188,7 +188,7 @@ def topk_ref(scores: np.ndarray, ks: np.ndarray, ke: np.ndarray, k: int, dtype: 
 
 def topk_radix_emul(scores: np.ndarray, ks: np.ndarray, ke: np.ndarray, k: int, dtype: str = "bf16",
                     digit_bits: int = 8, ctas: int = 1) -> np.ndarray:
-    """The ALGORITHM CLASS of SPEC section 3 item 4 (radix select + ascending scan compaction),
+    """The top-k ALGORITHM CLASS (radix select + ascending scan compaction),
     written the way the kernel does it: integer histograms per digit (optionally split over ``ctas``
     key ranges and summed -- R-T8's claim), exact threshold, then a scan in ascending j where every
     key above the threshold and the first ``K - c_gt`` keys equal to it are emitted at their prefix
@@ -237,7 +237,7 @@ def topk_radix_emul(scores: np.ndarray, ks: np.ndarray, ke: np.ndarray, k: int, 
 
 
 # =================================================================================================
-# SPEC section 2: the indexer
+# The indexer
 # =================================================================================================
 
 def indexer_dots_exact(q_fp8, q_sf, k_fp8, k_sf) -> np.ndarray:
@@ -260,7 +260,7 @@ def indexer_dots_exact(q_fp8, q_sf, k_fp8, k_sf) -> np.ndarray:
 
 
 def indexer_dot_emul(blocks: np.ndarray, prims=CpuPrims) -> np.ndarray:
-    """The tensor-core accumulation of SPEC section 2 item 1: four k-steps of 32 in ascending c, the
+    """The indexer's tensor-core accumulation: four k-steps of 32 in ascending c, the
     first with ScaleOut::Zero, fp32 accumulator.  ``[T, H, S]`` float32."""
     acc = None
     for b in range(blocks.shape[-1]):
@@ -269,7 +269,7 @@ def indexer_dot_emul(blocks: np.ndarray, prims=CpuPrims) -> np.ndarray:
 
 
 def indexer_fold_emul(d: np.ndarray, w_bf16_bits: np.ndarray) -> np.ndarray:
-    """SPEC section 2 items 2-4: ``r = max(d, 0)``; ``s = ((0 + r0*w0) + r1*w1) + ...`` over the
+    """The indexer fold: ``r = max(d, 0)``; ``s = ((0 + r0*w0) + r1*w1) + ...`` over the
     ascending logical head index in fp32, multiply and add as two roundings; ``bf16_rne(s)``.
     ``d`` float32 ``[T, H, S]``; returns bf16 bits ``[T, S]``."""
     T, H, S = d.shape
@@ -285,7 +285,7 @@ def indexer_fold_emul(d: np.ndarray, w_bf16_bits: np.ndarray) -> np.ndarray:
 def indexer_emul(q_fp8, q_sf, k_fp8, k_sf, w_bits, ks, ke, prims=CpuPrims) -> np.ndarray:
     """The whole indexer program (bf16 bits ``[T, S]``), SCORE_PAD outside ``[ks, ke)``.  Keys
     outside a row's window never reach the fold: their dot is computed (the MMA may read them) and
-    replaced before the relu, exactly as SPEC item 7 states."""
+    replaced before the relu."""
     blocks = indexer_dots_exact(q_fp8, q_sf, k_fp8, k_sf)
     d = indexer_dot_emul(blocks, prims)
     j = np.arange(d.shape[2])
@@ -306,7 +306,7 @@ def indexer_fp64(q_fp8, q_sf, k_fp8, k_sf, w_bits, ks, ke) -> np.ndarray:
 
 
 # =================================================================================================
-# SPEC section 4: the sparse attention (leaf, merge, root, group tree)
+# The sparse attention (leaf, merge, root, group tree)
 # =================================================================================================
 
 @dataclass
@@ -347,7 +347,7 @@ def pv_exact_blocks(p: np.ndarray, v: np.ndarray, kstep: int = 16) -> np.ndarray
 
 
 def lane_row_sum(p: np.ndarray) -> np.ndarray:
-    """SPEC section 4.2: the tile's full row sum.  The 16dp256b8x fragment gives lane quad c
+    """The tile's full row sum.  The 16dp256b8x fragment gives lane quad c
     (c = lane % 4) the columns {8r + 2c, 8r + 2c + 1 : r = 0..7}; each lane sums them as ascending
     adjacent pairs, ``part = ((0 + (p0 + p1)) + (p8 + p9)) + ...``, then ``shfl_xor 1`` and
     ``shfl_xor 2``: ``row = (part0 + part1) + (part2 + part3)``.  ``p`` float32 ``[H, 64]``."""
@@ -365,7 +365,7 @@ def lane_row_sum(p: np.ndarray) -> np.ndarray:
 
 def leaf_emul(q: np.ndarray, rows: np.ndarray, valid: np.ndarray, scale_log2: np.float32,
               prims=CpuPrims, tile: int = spec.TILE_SLOTS, lazy: bool = False) -> State:
-    """One segment of SPEC section 4.2, fp32, operation by operation.
+    """One segment (the leaf), fp32, operation by operation.
 
     ``q``: bf16 values as float32 ``[H, 512]``; ``rows``: the segment's gathered K/V rows AFTER the
     declared conversion (bf16 values as float32) ``[P, 512]`` in list order (P a multiple of the
@@ -413,7 +413,7 @@ def leaf_emul(q: np.ndarray, rows: np.ndarray, valid: np.ndarray, scale_log2: np
         else:                                           # O *= scale_old (x * 1.0f == x: the skip is free)
             acc = (O * scale_old[:, None]).astype(np.float32)
             # ... except under --ftz=true: the device multiplies a 16-row warp's rows whenever ANY of
-            # them rescales, and a multiply flushes a denormal product to +-0 (Fable review item 12).
+            # them rescales, and a multiply flushes a denormal product to +-0.
             # Rows of a warp that skipped keep their denormals.
             warp_rescales = np.repeat((scale_old.reshape(-1, 16) != np.float32(1)).any(axis=1), 16) \
                 if scale_old.size % 16 == 0 else np.zeros(scale_old.size, bool)
@@ -429,7 +429,7 @@ def leaf_emul(q: np.ndarray, rows: np.ndarray, valid: np.ndarray, scale_log2: np
 
 
 def merge(a: State, b: State, prims=CpuPrims) -> State:
-    """SPEC section 4.3, ``a`` the lower group index: ``M = max``, ``sa = exp2f(a.M - M)``,
+    """The group merge, ``a`` the lower group index: ``M = max``, ``sa = exp2f(a.M - M)``,
     ``sb = exp2f(b.M - M)``, ``O = a.O*sa + b.O*sb`` and ``L = a.L*sa + b.L*sb`` (two products, one add).
     An EMPTY operand (``L == 0``, the exact emptiness test) is bypassed verbatim: the result is the
     other operand's bits, per row."""
@@ -511,7 +511,7 @@ def tree_fold_stack(states, prims=CpuPrims, combine=None, trace=None):
 
 def sparse_attn_emul(q: np.ndarray, rows: np.ndarray, valid: np.ndarray, softmax_scale: float,
                      groups: int = 1, prims=CpuPrims, one_worker: bool = False, lazy: bool = False):
-    """SPEC section 4 for one query row: ``groups`` fixed groups of ``K/G`` list positions, each a
+    """The sparse attention for one query row: ``groups`` fixed groups of ``K/G`` list positions, each a
     leaf; the group tree; the root.  Returns (out bf16 bits, lse, root State)."""
     P = rows.shape[0]
     assert P % groups == 0 and (P // groups) % spec.TILE_SLOTS == 0

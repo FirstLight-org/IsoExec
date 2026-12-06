@@ -295,7 +295,7 @@ def test_device_kv_len_cuda_graph_decode_equals_eager():
 def test_score_schedule_bitwise_vs_cpu_interpreter():
     """The generated schedule (idot: one K16 chain from +0; iscore: ONE segment of 32 heads on 8 lanes, adjacent
     tree, + 0) executed on the CPU == the score kernel, bit for bit, including adversarial terms (-0 weights, exact
-    cancellation, wide magnitudes) that separate it from the old two-segment sum."""
+    cancellation, wide magnitudes) that separate it from a two-segment sum."""
     import numpy as np
 
     b, t, topk = 2, 420, 64
@@ -324,8 +324,8 @@ def test_score_schedule_bitwise_vs_cpu_interpreter():
 
 def test_head_sum_is_one_segment_of_32_on_8_lanes():
     """Structure probe through the kernel: with dots made exact powers of two (q = e_0 * 2^a_h, pooled key = e_0),
-    the score is a pure function of the 32 terms; terms chosen so that the policy's order and the old order (two
-    segments of 16) round differently."""
+    the score is a pure function of the 32 terms; terms chosen so that the policy's order and a two-segment order
+    (two halves of 16 heads) round differently."""
     import numpy as np
 
     t = 8
@@ -345,7 +345,7 @@ def test_head_sum_is_one_segment_of_32_on_8_lanes():
         want = ref.score_interpreter(q[0, i], w[0, i], pooled[0, :(i + 1) // P])
         got = scores[0, i, :(i + 1) // P].cpu().numpy()
         assert (want.view(np.int32) == got.view(np.int32)).all()
-        # the old program: two 16-head halves, each 8 lanes of pairs + tree, then half0 + half1
+        # the two-segment order: two 16-head halves, each 8 lanes of pairs + tree, then half0 + half1
         hs, ds = np.float32(32 ** -0.5), np.float32(128 ** -0.5)
         dot = (q[0, i, :, 0].float() * pooled[0, 0, 0].float()).cpu().numpy()
         v = ((w[0, i].float().cpu().numpy() * hs).astype(np.float32) * np.maximum(dot * ds, 0).astype(np.float32)).astype(np.float32)

@@ -1,12 +1,12 @@
 """Backward of ``deepseek_v41_bf16_actor_v1``: the exact derivative of the forward program with
 straight-through bf16 roundings, no atomics.
 
-dY_r = dO_t (the combine is unweighted); dh = dY @ W_down (bf16 x bf16 -> fp32, ``rows.dgrad``: placeholder on mm_sm100/general);
-``act_backward_weighted`` (dh * w, torch.clamp masks, dw = fixed per-row tree of dh * silu(g') * u');
-wgrad (``rows.wgrad``: placeholder, mm_sm100/general's K-segment tree over the token axis) (operands: dY with the forward's h,
-(dg | du) with the dispatched bf16 rows); FC1 dgrad; router_sm100 sqrt-softplus backward through the
-selected uncorrected scores (no bias gradient); token gradient one fp32 chain over (routed rows in
-ascending expert id, shared row, router dx), one bf16 rounding.
+dY_r = dO_t (the combine is unweighted); dh = dY @ W_down (bf16 x bf16 -> fp32, ``rows.dgrad``: per-expert
+mm_sm100/general); ``act_backward_weighted`` (dh * w, torch.clamp masks, dw = fixed per-row tree of
+dh * silu(g') * u'); wgrad (``rows.wgrad``: per expert, mm_sm100/general's K-segment tree over the token axis)
+(operands: dY with the forward's h, (dg | du) with the dispatched bf16 rows); FC1 dgrad; router_sm100
+sqrt-softplus backward through the selected uncorrected scores (no bias gradient); token gradient one fp32
+chain over (routed rows in ascending expert id, shared row, router dx), one bf16 rounding.
 """
 from __future__ import annotations
 

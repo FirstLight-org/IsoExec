@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// DeepSeek-V4.1 Engram, native SM100. See ../README.md for the declared numerical program.
-// Compiled with --fmad=false --ftz=false; every float operation below is spelled out in the order
-// the README declares. No float atomics anywhere (integer CUB primitives only in table_grad).
+// DeepSeek-V4.1 Engram, native SM100. The numbered sections below state the declared numerical program.
+// Compiled with --fmad=false --ftz=false; every float operation below is spelled out in the declared
+// order. No float atomics anywhere (integer CUB primitives only in table_grad).
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cub/cub.cuh>
@@ -21,8 +21,8 @@ constexpr int kMaxNgram = 8;
 // N-1 positions before this call, oldest first, -1 = dead/absent). primes [L,N-1,H], offsets [L,(N-1)H],
 // mult [L,N]. out [B,T,L,(N-1)H].
 // The history id of position q < 0 of row b from the engine's RAW lookback (``raw [B, N-1]`` int32 token ids, newest
-// first, -1 none): the compressed id tmap[raw] (-1 for none), the value engine glue used to build as the int64
-// oldest-first ``state`` (flip, map through tmap, -1 kept): oldest-first slot (N - 1) + q is newest-first slot -q - 1.
+// first, -1 none): the compressed id tmap[raw] (-1 for none), the value of the int64 oldest-first ``state`` built
+// from it (flip, map through tmap, -1 kept): oldest-first slot (N - 1) + q is newest-first slot -q - 1.
 // A raw id outside the vocabulary raises the error word (the torch glue's index would fault) and reads as -1.
 __device__ __forceinline__ int64_t raw_history(const int* raw, int64_t b, int64_t q, int N, const int64_t* tmap,
                                                int64_t V, int* err) {
@@ -225,8 +225,8 @@ void hash_cuda(const at::Tensor& ids, const at::Tensor& tmap, const c10::optiona
     seg = seg_start->data_ptr<int64_t>();
   }
   const size_t tile_smem = sizeof(int64_t) * (size_t)kHashTileTokens * (N + (size_t)L * (N - 1));
-  // The token tile pays off once there are enough tokens to fill the GPU with tiles (r21: 8192 rows 5.9 vs 10.1 us; at
-  // <= 2048 rows the per-column kernel is as fast or faster). A pure function of the shape; the same integers either way.
+  // The token tile pays off once there are enough tokens to fill the GPU with tiles (5.9 vs 10.1 us at 8192 rows on
+  // B200; at <= 2048 rows the per-column kernel is as fast or faster). A pure function of the shape; the same integers either way.
   if (total > 0 && B * T >= kHashTileMinTokens && tile_smem <= 48 * 1024) {
     const int64_t BT = B * T;
     hash_tile_kernel<<<(unsigned)((BT + kHashTileTokens - 1) / kHashTileTokens), kHashTileThreads, tile_smem, stream>>>(
@@ -352,7 +352,7 @@ void lookup_fp8_cuda(const at::Tensor& w, const at::Tensor& sc, const at::Tensor
 // of two, code = e4m3(clamp(div_rn(x, scale), +-448))). Looked-up rows are D (multiple of 32) wide, so every 32-group of
 // the quantiser lies inside one row: the fused kernel decodes (fp8 * 2^e, one narrowing to bf16 -- the bf16 that the
 // unfused lookup would have stored) and quantises in registers, writing E4M3 codes [N, D] and UE8M0 scales [N, D/32]
-// directly in the layout `mm/checkpoint_tc_sm100` consumes. No bf16 intermediate, no second pass; bitwise equal to
+// directly in the layout the checkpoint FP8 GEMMs consume. No bf16 intermediate, no second pass; bitwise equal to
 // quantize(fp8_rowwise_lookup(...)).
 constexpr float kActFloor = 1.0e-4f;                           // quant/checkpoint_sm100 floor (activations)
 constexpr float kTableFloor = 448.0f * 1.1754943508222875e-38f;  // 448 * 2^-126: a table scale is never subnormal
@@ -1280,7 +1280,7 @@ static at::Tensor scratch(int64_t bytes, const at::Device& dev) {
   return at::empty({std::max<int64_t>(bytes, 1)}, at::TensorOptions().dtype(at::kByte).device(dev));
 }
 
-// returns number of bytes of temp storage needed? No: allocate inside via torch's caching allocator.
+// Temporary storage (sort, run-length encode, scan) comes from torch's caching allocator inside the call.
 void table_grad_cuda(const at::Tensor& idx, const at::Tensor& grad, int64_t num_rows, at::Tensor rows_out,
                      at::Tensor g_out, at::Tensor nruns, at::Tensor err) {
   c10::cuda::CUDAGuard g(idx.device());

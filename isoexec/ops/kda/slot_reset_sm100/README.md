@@ -34,7 +34,6 @@ division through floating-point reciprocal and conversion instructions, which ac
   sharing the step's slots and positions; it refuses mixed geometries. Its stores are those of one
   `reset_fresh_slots` per layer.
 * One CUDA device; bf16 convolution windows and byte records only.
-* The package is not connected to a serving adapter in this tree: nothing calls it but its tests.
 
 ## Evidence
 

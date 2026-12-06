@@ -99,7 +99,7 @@ def fp8_cache_random(seed: int, num_pages: int, device="cuda", scale_exp: int = 
 def quantize_v41(x: torch.Tensor) -> torch.Tensor:
     """bf16 ``[num_pages, 64, 512]`` -> V4.1 fp8 cache ``[num_pages, 64, 1, 528]`` uint8.
 
-    The V4.1 window-record quantizer (vLLM 0.33 FLASHMLA_SPARSE_DSV41 on SM100; port/CACHE-SPEC.md section 1): per
+    The V4.1 window-record quantizer (vLLM 0.33 FLASHMLA_SPARSE_DSV41 on SM100): per
     32-block scale = 2^ceil(log2(max(amax, 1e-4) * fl(1/448))) (exact ceiling: the input is BF16), e4m3 = x / scale
     (RNE; |x / scale| <= 448)."""
     n_pages, page, d = x.shape
@@ -119,7 +119,7 @@ def quantize_v41(x: torch.Tensor) -> torch.Tensor:
 def dequantize_v41(cache: torch.Tensor) -> torch.Tensor:
     """V4.1 fp8 cache -> bf16 ``[num_pages, 64, 512]``: ``bf16(float(e4m3) * 2^(e8m0 - 127))``.
 
-    The declared conversion point of SPEC section 4.2 (exact in bf16 for every finite in-range code:
+    The leaf's declared conversion point (exact in bf16 for every finite in-range code:
     e4m3 has 3 mantissa bits and the scale is a power of two)."""
     n_pages = cache.shape[0]
     c = cache.view(n_pages, PAGE, KV_BYTES)
@@ -198,7 +198,7 @@ def attn_prefill_inputs(seed: int, tokens: int, h_q: int, topk: int, ctx: int | 
 
 def attn_train_inputs(seed: int, tokens: int, h_q: int, topk: int, ctx: int | None = None,
                       d_qk: int = 576, d_v: int = 512, device="cuda"):
-    """The training geometry (SPEC 6, GLM-5 / V3.2 layout): bf16 ``q [T, h_q, 576]``, bf16
+    """The training geometry (GLM-5 / V3.2 layout): bf16 ``q [T, h_q, 576]``, bf16
     ``kv [ctx, 576]`` (latent 0..511 then rope 512..575; V = the first 512), causal ascending lists
     ``[T, 1, K]`` (-1 padded) and the upstream gradient ``dO [T, h_q, 512]`` bf16."""
     ctx = tokens if ctx is None else ctx
@@ -236,7 +236,7 @@ def pack_ue8m0(exp_bytes: torch.Tensor) -> torch.Tensor:
 
 def fp8_row_quantize(x: torch.Tensor):
     """float ``[..., 128]`` -> (e4m3 ``[..., 128]``, packed int32 ``[...]``): the V4.1 index-key/query quantizer
-    (vLLM 0.33 FLASHMLA_SPARSE_DSV41 on SM100; port/CACHE-SPEC.md section 3): one power-of-two scale per 128-value
+    (vLLM 0.33 FLASHMLA_SPARSE_DSV41 on SM100): one power-of-two scale per 128-value
     row, 2^ceil(log2(max(amax, 1e-4) * fl(1/448))), carried as four equal ue8m0 bytes."""
     shp = x.shape
     xv = x.float().reshape(-1, IDX_D)

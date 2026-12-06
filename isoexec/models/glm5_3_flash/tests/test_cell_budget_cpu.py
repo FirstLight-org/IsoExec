@@ -32,7 +32,7 @@ def test_every_cell_of_the_four_layer_slice_that_ran_is_admitted():
 
 @needs_x6
 def test_the_cell_that_exhausted_the_card_is_refused_and_the_two_that_passed_are_admitted():
-    passed = [budget.engine_cell(2, 1, "bf16"), budget.engine_cell(4, 4, "bf16")]         # ran: 0 differ
+    passed = [budget.engine_cell(2, 1, "bf16"), budget.engine_cell(4, 4, "bf16")]
     for cell in passed:
         v = budget.verdict(cell, X6)
         assert v["fits"], v
@@ -57,7 +57,7 @@ def test_the_cell_that_exhausted_the_card_is_refused_and_the_two_that_passed_are
 
 @needs_x6
 def test_the_extended_slices_verdicts_are_stated_for_every_cell():
-    """The whole list (what ``scripts/run_cells.sh`` iterates): engine and captured cells with EP = TP and
+    """The whole list (what the one-cell-per-process runner iterates): engine and captured cells with EP = TP and
     TP 2 / EP 1 are admitted; EP 1 under TP 4 / 8 and every trainer cell are refused (the oracle's pass alone:
     gradients of 22.5e9 FP8 parameters beside 109 GiB of weights and operands)."""
     got = {cell.id: budget.verdict(cell, X6)["fits"] for _, cell in budget.all_cells()}

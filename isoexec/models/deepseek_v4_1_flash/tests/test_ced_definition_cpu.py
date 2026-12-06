@@ -385,7 +385,7 @@ def test_vllm_partitions_map_to_stage_starts():
 ])
 def test_native_admission_asks_every_op_package(edit, refuser):
     """``ced_geometry`` refuses a geometry any SM100 op package does not serve, naming that package's own rule
-    (the tiny smoke checkpoint at hidden 256 passed the attention check alone and failed in the mHC kernel)."""
+    (a geometry at hidden 256 passes the attention check alone and fails in the mHC kernel)."""
     config = copy.deepcopy(raw("config.json"))
     edit(config["text_config"])
     with pytest.raises(ValueError, match=refuser):
@@ -395,8 +395,8 @@ def test_native_admission_asks_every_op_package(edit, refuser):
 
 def test_engine_capture_hands_the_head_one_row_per_token():
     """The engine passes packed ids ``[T]``; vLLM picks its sampled rows from the body output's leading axis, so the
-    head's input must be ``[T, H]`` (a ``[1, T, H]`` body output made vLLM gather ``[R, T, H]`` and the head run on
-    R x T rows: smoke2, defect 5)."""
+    head's input must be ``[T, H]`` (a ``[1, T, H]`` body output would make vLLM gather ``[R, T, H]`` and run the
+    head on R x T rows)."""
     import torch
 
     from isoexec.compiler.capture.capture import capture
@@ -404,7 +404,7 @@ def test_engine_capture_hands_the_head_one_row_per_token():
     T = 16
     graph = capture(model, (torch.zeros(T, dtype=torch.long),))
     calls = {str(n.target): n for n in graph.program.graph.nodes if n.op == "call_module"}
-    # every sequence-context component receives the root seq (the embed's Engram hash needs it: smoke5)
+    # every sequence-context component receives the root seq (the embed's Engram hash needs it)
     for name in ("embed", "encoder.blocks.0", "decoder.entry", "decoder.blocks.0"):
         node = calls[name]
         assert "seq" in node.kwargs or any("seq" in str(a) for a in node.args), (name, node.args, node.kwargs)

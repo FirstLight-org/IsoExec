@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// IsoExec sparse_sm100: gather-GEMMs of the sparse-attention backward (recipe sm100_sparse_bwd_v1 is unchanged in
-// meaning: the backward is fp64-accurate and run-to-run deterministic, not bitwise-pinned; README "Step 10").
+// IsoExec sparse_sm100: gather-GEMMs of the sparse-attention backward (recipe sm100_sparse_bwd_v1:
+// the backward is fp64-accurate and run-to-run deterministic, not bitwise-pinned).
 //
 // The key rows of a token are never materialised: the B operand is TMA-gathered (gather4) straight from kv by the
 // token's list, as the forward leaf does.

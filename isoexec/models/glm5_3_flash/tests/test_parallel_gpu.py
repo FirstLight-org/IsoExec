@@ -277,8 +277,7 @@ def test_dense_mlp_under_tp_is_the_tp1_program_forward_and_backward(world, tp):
     down projection (the same features: its K shard): the output is the TP 1 bits on every rank; the gradients of
     gate / up are this rank's ROWS of the TP 1 gradients and the gradient of down its K slice, bit for bit; dx is a
     sum over all features -- the ranks' FP32 partials summed in rank order, where TP 1 runs one chain over them:
-    the same bits on every rank, repeat-run bitwise, equal to TP 1 up to the order of that sum (the
-    gate / up rows are no longer computed tp times; before, dx and whole d_gate / d_up were the TP 1 bits)."""
+    the same bits on every rank, repeat-run bitwise, equal to TP 1 up to the order of that sum."""
     _admit(budget.unit_cell("dense_mlp", tp, rows=(0,)))
     base = oracle(world, "bf16")
     g = torch.Generator().manual_seed(100 + tp)
@@ -732,8 +731,8 @@ def test_engine_under_tp_and_ep_with_captured_decode_steps_equals_the_oracle(wor
 
 @pytest.mark.parametrize("tp,ep", budget.FINE_CELLS)
 def test_engine_under_tp_and_ep_decode_steps_cross_the_rungs_of_a_fine_ladder(world, tp, ep, monkeypatch):
-    """The same run on a ladder with a capacity every 4 rows from the mean route count per owner up to the kernel
-    lane's full capacity (every rank states the same ladder): decode steps of one capture size land on different
+    """The same run on a ladder with a capacity every 4 rows from the mean route count per owner up to the kernel's
+    full capacity (every rank states the same ladder): decode steps of one capture size land on different
     capacities, each a different captured graph of the exchange; the bits do not move."""
     def fine(rows, top_k, size):
         full = rows * top_k
@@ -853,7 +852,7 @@ def _trainer_pass(world, m, ids, mask, targets, seq, keep=lambda name: True):
 TRAINER_CELLS = budget.TRAINER_CELLS        # [(2, 1, 1), (4, 4, 1), (2, 4, 2), (4, 8, 2), (8, 8, 1), (1, 5, 5)]
 LENGTHS = budget.TRAINER_LENGTHS            # {1: [[70, 33]], 2: [[70, 33], [41, 58]], 5: [[37], [52, 9], [24], [45], [18, 31]]}
 #: TP 8 / EP 8: 256 tokens, 32 home rows per rank. With the 103 tokens of the other cells a rank has 12 - 13 home
-#: rows, and below 16 home rows ``ep_moe_train``'s dx is not the EP 1 bits (the test below; a kernel-lane item)
+#: rows, and below 16 home rows ``ep_moe_train``'s dx is not the EP 1 bits (the test below)
 CELL_LENGTHS = budget.TRAINER_CELL_LENGTHS  # {(8, 8, 1): [[150, 106]]}
 
 

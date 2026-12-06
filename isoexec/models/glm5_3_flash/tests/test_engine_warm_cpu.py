@@ -60,7 +60,7 @@ def _mega(ranks, capacity=1920, replicated=True):
                 capacity=capacity, replicated=replicated, gate_segments=2, weight_after_down=True, limit=10.0)
 
 
-#: The official 1 x 4 slice the GRPO rehearsal runs (``slice_1x4_gsm8k_bf16``): rollout_1x4_bf16's engine, the trainer
+#: The official 1 x 4 GRPO slice (``slice_1x4_gsm8k_bf16``): rollout_1x4_bf16's engine, the trainer
 #: at TP 2 / DP 2 / EP 4
 SLICE = {"name": "glm53-flash-l4-1x4-b200-bf16-gsm8k", "nodes": 1, "gpus_per_node": 4,
          "engine": {"count": 1, "per_node": 1, "tp": 4, "ep": 4, "dp": 1, "sequence_parallel": False},

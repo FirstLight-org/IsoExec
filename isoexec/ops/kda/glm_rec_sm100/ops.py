@@ -41,7 +41,7 @@ def _shape(N: int, H: int, decode: bool):
     """(lanes per column, columns per lane group NC, columns per CTA VB): tuned for the work available. Execution
     only: columns never meet and the 8/16/32-lane mappings are bit-identical (recipe.cuh)."""
     if decode:
-        # N counts the padded graph batch (null lanes still launch CTAs): the in-model GLM decode is N = 128, 58 of them null
+        # N counts the padded graph batch (null lanes still launch CTAs), e.g. a 128-lane decode bucket partly null
         return (8, 4, 32) if N * H >= 2048 else (8, 4, 16) if N * H >= 128 else (8, 2, 8)
     return (8, 4, 64) if N * H >= 64 else (8, 2, 32)
 

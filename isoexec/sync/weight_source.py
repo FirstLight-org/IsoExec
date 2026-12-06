@@ -55,7 +55,7 @@ class IsoExecWeightSource(WeightSource):
             # The final stage's PP-tied head replicates the first stage's embedding (Megatron's ``shared`` with
             # ``shared_embedding``). ``shared`` alone does not exclude a tensor: the trainer also sets it on the
             # EP-replicated router and shared expert of every EP rank but the first, only to count them once in the
-            # gradient norm, and they stay in every rank's stream (skipping them there broke trainer == engine).
+            # gradient norm, and they stay in every rank's stream (skipping them there would break trainer == engine).
             if getattr(parameter, "shared", False) and getattr(parameter, "shared_embedding", False):
                 continue
             # A tensor only the trainer holds is not part of the stream: its holder module names the role in

@@ -149,7 +149,7 @@ def test_a_real_request_with_an_empty_prompt_is_still_refused():
 
 def test_vllm_warmup_requests_are_not_refused_but_real_ones_are():
     """vLLM's graph-mode kernel warm-up submits requests ``_warmup_{i}_`` with ``SamplingParams.for_sampler_warmup()``
-    (prompt logprobs on): smoke3 g2048 died on the prompt-logprob refusal (defect 6)."""
+    (prompt logprobs on): the prompt-logprob refusal excepts them and still refuses a real request."""
     import inspect
     pytest.importorskip("vllm")
     from vllm.sampling_params import SamplingParams
@@ -178,8 +178,8 @@ def _engine_embed():
 
 
 def test_engine_embed_refuses_to_hash_without_the_step_sequence_context():
-    """smoke5: every real engine step hashed the packed batch as ONE sequence (seq was None), so Engram n-grams
-    crossed requests and chunks (defects 7 and 9). An engine forward without seq is now a named refusal."""
+    """Without ``seq`` an engine step would hash the packed batch as ONE sequence, so Engram n-grams would cross
+    requests and chunks: an engine forward without seq is a named refusal."""
     embed = _engine_embed()
     with pytest.raises(ValueError, match="ENGRAM_NO_SEQUENCE_CONTEXT"):
         embed(torch.zeros((1, 4), dtype=torch.long))

@@ -347,7 +347,7 @@ class MoeHolder(Holder):
         (``allreduce = False``: over the expert data-parallel group, the replicas of the EP group). They stay whole
         on every EP rank (``ep_replicated``: the weight stream sends them as they are, not as EP-held experts).
         ``per_step``: register them for the finalizer's sum -- only for a binding whose backward honours the
-        deferral (``bf16_training._Home``); the FP8 lane's ``ep_moe_train`` sums them in every backward."""
+        deferral (``bf16_training._Home``); the FP8 kernel's ``ep_moe_train`` sums them in every backward."""
         from isoexec.ops.collectives import ep_marks, ep_step_sum
 
         ep_marks.mark_replicated(self, (*self.gate.named_parameters(prefix="gate"),

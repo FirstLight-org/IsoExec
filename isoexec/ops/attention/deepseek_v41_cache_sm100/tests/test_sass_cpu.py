@@ -1,6 +1,7 @@
 """SASS gate (no GPU needed): no atomic or reduction instruction of any kind in any kernel of this
 package's extension -- forward row kernels, cache writes, candidate masks, and every backward kernel.
-The reused sparse_sm100 sink/backward kernels carry their own scans (sparse_sm100/tests).
+The reused extensions (sparse_sm100 attention / backward, mm, moe, indexer) are scanned for
+floating-point atomics by ``test_reused_kernels_have_no_float_atomics_cpu``.
 """
 import re
 
@@ -43,8 +44,6 @@ def test_reused_kernels_have_no_float_atomics_cpu():
     from isoexec.ops.attention.sparse_sm100._extension import extension as dsa
     from isoexec.ops.mm.mm_sm100._extension import extension as mm
     from isoexec.ops.moe.moe_sm100._extension import extension as moe
-    # extension() is lru_cached, and other packages' "importing builds nothing" tests read that
-    # cache: restore each cache to its prior (empty) state so this test does not leak a build.
     from isoexec.ops._testing import kernel_sass
     # extension() is lru_cached, and other packages' "importing builds nothing" tests read that
     # cache: restore each cache to its prior (empty) state so this test does not leak a build.

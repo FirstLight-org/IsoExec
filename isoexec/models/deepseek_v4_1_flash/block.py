@@ -16,12 +16,11 @@ Inside the encoder the cross-layer attention state of a CSA2 group is explicit: 
 ``index_codes`` / ``index_sf`` and ``topk``; its REUSE layers take them (``EncoderBlock.consumes``). In the
 decoder every block reads ``decoder.entry``'s global KV and the decoder chain's top-k / candidate pool.
 
-GPU execution: the encoder blocks run the confirmed composition of the attention package (the same kernels and
-order as the validated ``deepseek_v41_bf16_actor_v1`` rows). The decoder components' GPU composition (the
-entry's projection split from the FULL layer's attention call, segment-row attention with the window truncated
-at the segment start) needs op entry points the attention lane has not delivered (``model/REQUESTS.md``);
-until then they refuse a CUDA forward by name and the CPU reference program (``reference.py``) states the
-arithmetic.
+GPU execution: the encoder blocks run the composition of the attention package (the same kernels and order as
+the ``deepseek_v41_bf16_actor_v1`` rows). The decoder components run the package's CED entry points
+(``deepseek_v41_cache_sm100.ced``: the entry's projection split from the FULL layer's attention call,
+segment-row attention with the window truncated at the segment start). The CPU reference program
+(``reference.py``) states the arithmetic.
 
 Seams resolved once at placement (``providers.PROVIDERS[recipe]``): ``linear`` (one provider per projection
 kind), ``moe_forward`` (per side and EP degree), the TP reducer (prepared at placement; its reductions run in
@@ -218,7 +217,7 @@ class _StageMember:
         if starts is None and placement.pp.size > 1 and placement.side == "engine":
             # vLLM's own layer partition (the engine has no other place to declare it): the ranges the model's
             # ``pipeline_assignments`` hands the vLLM factory, so the admitted starts are the stages vLLM builds
-            # (defect 13: a re-derived split disagreed with it)
+            # (a split re-derived here could disagree with it)
             from .admission import vllm_layer_partition
             starts = tuple(lo for lo, _ in vllm_layer_partition(self.cfg, placement.pp.size))
         admit(self.cfg, placement, site, program=self.ced_prefill, stage_starts=starts)
@@ -487,8 +486,8 @@ class V41Layer(_StageMember, Component):
         """Pack this row's projections that read the same input into one storage each, through the attention
         ops (values unchanged; weight updates write through the parameters into it; the consumer runs one GEMM
         when the members are adjacent rows): ``wq_a | wkv`` (| the derived indexer weights on index-source layers,
-        ``ops.pack_shared_input_rows``, attention request M-D2) and, on index-source layers, ``wq_b | indexer
-        wq_b`` (``ops.pack_qr_rows``, M-D3). Engine CUDA weights only, after the rank's TP shard is in place: the
+        ``ops.pack_shared_input_rows``) and, on index-source layers, ``wq_b | indexer wq_b``
+        (``ops.pack_qr_rows``). Engine CUDA weights only, after the rank's TP shard is in place: the
         trainer's parameters live in its data-parallel buffers (unpacked: separate projections, the same bits).
         Returns the number of packed groups."""
         from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops as v41_ops
@@ -950,7 +949,7 @@ class EncoderBlock(V41Layer):
 
 
 def ced_ops():
-    """The attention package's CED entry points (model/REQUESTS.md R1-R3), or a named refusal until they land:
+    """The attention package's CED entry points (``deepseek_v41_cache_sm100.ced``), or a named refusal without them:
     ``entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None)`` and
     ``decoder_attention_gen(holder, h, cfg, layer, rows, decoder_kv, shared, *, linear_fn, dequant_fn, tp=1,
     step=None)`` (signatures in ``DecoderBlock.forward`` / ``DecoderEntry.forward``)."""
@@ -1342,7 +1341,7 @@ class DecoderEntry(_StageMember, Component):
                                                       self.attn_norm.weight,
                                                       _Carry(x.reshape(-1, S, H), pre.reshape(-1, S), None, deferred),
                                                       sublayer="attn")
-        _Carry(xs, pre_a, ev).join()             # the coefficients exist before the segment gather (R10)
+        _Carry(xs, pre_a, ev).join()             # the coefficients exist before the segment gather
         T = xs.shape[0]
         positions = seq.positions.reshape(-1)[:T]
         rows_in = _step_rows(step, h) if step is not None else _tp_sum_backward(h, self.placement)

@@ -90,7 +90,7 @@ __device__ __forceinline__ void store_row(bf16 *dst, const float (&v)[E]) {
 
 // ROPE: 0 none, 1 forward, 2 inverse.  Q: QuantKind.  CODES: emit e4m3 codes + the packed exponent word (FP8_B128).
 // The RoPE output is rounded to BF16 except for Q_FP8_B32_UE8M0_F32 (the compressed-KV record quantizes the FP32
-// rotation, CACHE-SPEC section 2).
+// rotation).
 //: The row program of row r (one warp, lane-contiguous elements); row_kernel and the paired index_kq launch run it.
 template <int D, bool NORM, int ROPE, int Q, bool CODES>
 __device__ __forceinline__ void row_body(const RowParams &p, int64_t r, int lane) {
@@ -365,7 +365,7 @@ __global__ void compact_lists_kernel(const int *input, int *output, int64_t rows
 // Optional per-row int32 operands (prefill only):
 //   floor[r]: absolute position f >= 0 below which the window holds no key (the CED decoder segment start): n =
 //             min(p + 1 - f, W), the window positions [p - n + 1, p] = [max(f, p - W + 1), p]; absent: f = 0, the
-//             same integers as before the operand existed;
+//             same integers as without the operand;
 //   wend[r]:  the row of position p's own window key (the window rows are [wend - n + 1, wend]: positions
 //             [p - n + 1, p] at consecutive rows); absent: b*S + win_off + p;
 //   cbase[r]: the row of compressed entry 0 of the row's sequence; absent: b*S + comp_off.

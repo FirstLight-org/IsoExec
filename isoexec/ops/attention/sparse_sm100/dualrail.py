@@ -1,10 +1,10 @@
-"""The dual-rail sparse-attention leaf (recipes ``sm100_sparse_dualrail_v1`` / ``_sink_v1``; README "Dual-rail").
+"""The dual-rail sparse-attention leaf (recipes ``sm100_sparse_dualrail_v1`` / ``_sink_v1``).
 
 One CTA per query row x 64 heads (more heads: one launch per 64-head block; fewer: padded inside the CTA), the
 whole list in list order, no split: a row's bits depend only on its own q, list and keys. Derived from FlashMLA
 395cb3a's sm100 head-64 decode kernel (MIT; csrc/dualrail/PROVENANCE.md).
 
-Execution plans (README "Dual-rail split plan"): the one-CTA plan above, and for small decode batches the SPLIT plan
+Execution plans: the one-CTA plan above, and for small decode batches the SPLIT plan
 (``csrc/dualrail/split.cuh``): the row's tiles' QK in parallel CTAs, then its output columns in parallel CTAs, each
 running the leaf's own per-row program. Both plans give identical bits for every row (``tests/test_dualrail_split_gpu.py``);
 the plan is chosen from the launch shape only and never enters the numerical program. The PERSISTENT plan
@@ -41,7 +41,7 @@ _SMS = 148
 #: 2048 + 3 slots in whole blocks = 2112 (33 blocks; glm_kpool_sm100/schedule.py derives it). Wider lists are refused by name.
 MAX_LIST_SLOTS = 2112
 #: The persistent plan runs from this many rows where it is admissible (``ISOEXEC_DUALRAIL_PLAN=persist`` / ``one`` force
-#: a plan). B200, fp8 window + compressed lists (attn lane runs/r10-2): decode B 64 / 128 / 256 one-CTA 24.9 / 26.7 /
+#: a plan). B200, fp8 window + compressed lists: decode B 64 / 128 / 256 one-CTA 24.9 / 26.7 /
 #: 52.1 us vs persistent 21.7 / 23.2 / 42.4 (H 64; H 8 23.9 / 24.5 / 47.3 vs 21.2 / 22.0 / 39.4); prefill T 1024-8192
 #: 0.73-0.80 of the one-CTA plan. Below 64 rows the split / one-CTA plans (not measured against it). Execution only.
 PERSIST_MIN_ROWS = 64

@@ -803,14 +803,14 @@ struct Tile {
   int N, MR, CS, KA, OCC;   //: OCC: CTAs a multiprocessor (2 halves the smem and TMEM budget)
   int PERSIST;              //: 1 = the persistent prefill schedule (N = 128, MR = 128, CS = 1)
 };
-//: CS (segment CTAs a cluster) in the rungs below was measured for the 4-segment program this kernel ran before
-//: the schedule policy. It is ownership only and is clamped to a divisor of the policy's S by the caller, so at
-//: S = 1 every rung runs CS = 1; the (N, MR, KA) of the rungs are kept as measured.
+//: CS (segment CTAs a cluster) in the rungs below comes from sweeps of a 4-segment logits program. It is
+//: ownership only and is clamped to a divisor of the policy's S by the caller, so at S = 1 every rung runs
+//: CS = 1; the (N, MR, KA) of the rungs are kept as measured.
 
 Tile pick_tile(int T, int E, int H, int S) {
-  // THE MEASURED RULE (sweep_tiles.py, README "Ownership sweep"): per expert-count class, the
-  // fastest (N, MR, CS, KA) at each production row, chosen on the same GPU in one lease. T between
-  // rows takes the bucket that contains it. Ownership only -- every point is gated bit-equal.
+  // THE MEASURED RULE: per expert-count class, the fastest (N, MR, CS, KA) at each production row,
+  // every point timed on the same GPU. T between rows takes the bucket that contains it. Ownership
+  // only -- every point is gated bit-equal.
   (void)H;
   (void)S;
   struct Rung {
@@ -820,16 +820,16 @@ Tile pick_tile(int T, int E, int H, int S) {
   static const Rung e64[] = {{512, {16, 64, 4, 4, 1, 0}},   {1024, {32, 64, 4, 4, 1, 0}},
                              {2048, {32, 64, 2, 4, 1, 0}},  {4096, {64, 64, 2, 4, 1, 0}},
                              {8192, {128, 64, 2, 2, 1, 0}}, {1 << 30, {128, 64, 1, 2, 1, 0}}};
-  // e256 / e384 / e512: KA in {1, 2} rungs from a re-sweep (README "Ownership sweep",
-  // KA ladder): a rung moved only where the mean gain over the bucket's geometries was >= 2 % and no
-  // geometry regressed. Ownership only -- the sweep gated every point bit-equal.
+  // e256 / e384 / e512: KA in {1, 2} rungs from a second sweep (KA ladder): a rung takes its choice
+  // only where the mean gain over the bucket's geometries was >= 2 % and no geometry regressed.
+  // Ownership only -- the sweep gated every point bit-equal.
   static const Rung e256[] = {{256, {32, 128, 4, 4, 1, 0}},   {512, {64, 128, 4, 4, 1, 0}},
                               {1024, {32, 128, 2, 2, 1, 0}},  {2048, {64, 128, 2, 2, 1, 0}},
                               {4096, {128, 128, 2, 2, 1, 0}}, {8192, {128, 128, 1, 1, 1, 0}},
                               {1 << 30, {128, 128, 1, 1, 1, 1}}};
-  // e384v4 (DeepSeek V4-class, E in (288, 384]): re-measured at ONE segment (CS = 1) on B200, H 5120, top-6 + shared
-  // (every (N, KA, persistent) point checked bit-equal to the previous rung, then timed). With one segment a cluster is CE = 3 CTAs, so the small token tile carries
-  // the parallelism the segment CTAs used to: N = 16 up to 1024 rows, 64 up to 2048, 128 above.
+  // e384v4 (DeepSeek V4-class, E in (288, 384]): measured at ONE segment (CS = 1) on B200, H 5120, top-6 + shared
+  // (every (N, KA, persistent) point checked bit-equal, then timed). With one segment a cluster is CE = 3 CTAs, so
+  // the token tile carries the parallelism: N = 16 up to 1024 rows, 64 up to 2048, 128 above.
   static const Rung e384v4[] = {{1024, {16, 128, 1, 4, 1, 0}},  {2048, {64, 128, 1, 2, 1, 0}},
                                 {4096, {128, 128, 1, 1, 1, 0}}, {1 << 30, {128, 128, 1, 1, 1, 1}}};
   static const Rung e384[] = {{256, {16, 128, 2, 4, 1, 0}},   {512, {32, 128, 2, 2, 1, 0}},
@@ -839,8 +839,8 @@ Tile pick_tile(int T, int E, int H, int S) {
                               {1024, {32, 128, 1, 2, 1, 0}},  {2048, {64, 128, 1, 2, 1, 0}},
                               {4096, {128, 128, 1, 1, 1, 0}}, {8192, {128, 128, 1, 1, 1, 0}},
                               {1 << 30, {128, 128, 1, 1, 1, 1}}};
-  // E in (288, 384] (DeepSeek V4-class) takes the ladder re-measured at one segment; the other classes keep the
-  // (N, MR, KA) of their 4-segment sweeps with CS clamped to 1 (not re-measured).
+  // E in (288, 384] (DeepSeek V4-class) takes the ladder measured at one segment; the other classes keep the
+  // (N, MR, KA) of their 4-segment sweeps with CS clamped to 1 (not measured at one segment).
   const Rung *r = E <= 64 ? e64 : E <= 256 ? e256 : E <= 288 ? e384 : E <= 384 ? e384v4 : e512;
   while (T > r->tmax)
     ++r;
@@ -1027,7 +1027,7 @@ void fused_cuda(const at::Tensor &x, const at::Tensor &w, const c10::optional<at
 #define RT_FUSED(N_, MR_, CE_, CS_, SL_, MODE_, K_, EPL_)                                    \
   RT_FUSED_O(N_, MR_, CE_, CS_, SL_, MODE_, K_, EPL_, 1)
   // The ownership ladder per served geometry at the policy's S = 1 (CS = SL = 1): N in {16, 32, 64, 128},
-  // MR in {64, 128}. The (CS, SL) splits of the 4-segment program are no longer instantiated.
+  // MR in {64, 128}; no other (CS, SL) split is instantiated.
 #define RT_NS(MR_, CE_, CS_, SL_, MODE_, K_, EPL_)                                           \
   RT_FUSED(16, MR_, CE_, CS_, SL_, MODE_, K_, EPL_)                                          \
   RT_FUSED(32, MR_, CE_, CS_, SL_, MODE_, K_, EPL_)                                          \

@@ -28,9 +28,8 @@ AUDITED = {
     "before the alloc and after it; same at teardown",
 }
 
-#: Base kernels that still store a sentinel into a pair-allocation slot (R2). The fix (deepseek-v41-int 6edd9a69:
-#: no sentinel, read the own slot after the fences) touches the Qwen path's GEMM and is tracked as a separate base
-#: change; this set must shrink to empty when it lands, and nothing may join it.
+#: Kernels allowed to store a sentinel into a pair-allocation slot (R2): none, and nothing may join. A pair
+#: allocation stores no sentinel and reads its own slot after the fences.
 KNOWN_R2_PENDING: set = set()
 SENTINEL = re.compile(r"tmem\w*\s*\)\s*\)\s*,\s*\"r\"\s*\(\s*0xffffffff", re.I)
 SOURCES = (".cu", ".cuh", ".h", ".hpp", ".inl")

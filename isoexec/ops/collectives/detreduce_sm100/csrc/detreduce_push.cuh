@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Producer-side push of symm_tree_allreduce_v1's tagged one-shot (DESIGN.md section 1). A kernel that
+// Producer-side push of symm_tree_allreduce_v1's tagged one-shot (detreduce.cu). A kernel that
 // produces this rank's FP32 subtree root (for example a row-parallel GEMM epilogue) may push it straight to
 // every peer with push4(); the reduction is then launched in "prepushed" mode (poll + tree only), so the
 // push overlaps the producer instead of sitting on the collective's critical path.

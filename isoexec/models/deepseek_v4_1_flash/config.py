@@ -31,19 +31,19 @@ MODEL_TYPE = "deepseek_v41"
 ARCHITECTURE = "DeepseekV41ForCausalLM"
 #: The one recipe this package ships: BF16 masters, rollout and trainer on one program.
 RECIPE = "sm100_bf16_actor"
-#: The forward program of the CED definition (bumped from the flat 40-row ``deepseek_v41_bf16_actor_v1``).
+#: The forward program of the CED definition (the CED form of the flat 40-row ``deepseek_v41_bf16_actor_v1``).
 FORWARD_PROGRAM = "deepseek_v41_ced_bf16_actor_v2"
 #: Learned-sink sparse attention recipe (``deepseek_v41_cache_sm100.ops.sink_forward``): dual rail.
 SINK_RECIPE = 3
-#: The one MoE rounding program (user decision 2026-11-17, = the official reference's): each routed expert's
-#: weight multiplied into its activation before FC2, an FP32 add chain over the selected experts in ascending
-#: expert id, the shared expert added last, one BF16 rounding.
+#: The one MoE rounding program (the official reference's): each routed expert's weight multiplied into its
+#: activation before FC2, an FP32 add chain over the selected experts in ascending expert id, the shared expert
+#: added last, one BF16 rounding.
 MOE_RECIPE = "deepseek_v41_moe_reference_order_v1"
 
-#: CED prefill programs (``DecoderSegments``). ``bounded_replay`` is the release program (user decision
-#: 2026-11-17): the decoder runs on the last ``replay_window`` prompt tokens and on generated tokens, the rule
-#: a function of the prompt length only. ``full_decoder`` runs the decoder on every token (the official
-#: reference code's program); it is a declared mode for reference-parity gates only.
+#: CED prefill programs (``DecoderSegments``). ``bounded_replay`` is the release program: the decoder runs on
+#: the last ``replay_window`` prompt tokens and on generated tokens, the rule a function of the prompt length
+#: only. ``full_decoder`` runs the decoder on every token (the official reference code's program); it is a
+#: declared mode for reference-parity gates only.
 BOUNDED_REPLAY = "bounded_replay"
 FULL_DECODER = "full_decoder"
 CED_PREFILL_MODES = (BOUNDED_REPLAY, FULL_DECODER)
@@ -357,7 +357,7 @@ def _base_geometry(config: Any) -> tuple[Geometry, str, str]:
 def validate_ced(g: Geometry) -> tuple[tuple[LayerKind, ...], tuple[LayerKind, ...], int]:
     """The Causal Encoder-Decoder invariants of ``g``; returns ``(encoder kinds, decoder kinds, boundary)``.
 
-    Raises ``CedError`` naming the first violated invariant (report pages in ``debug-model/ARCHITECTURE.md``):
+    Raises ``CedError`` naming the first violated invariant (page numbers of the tech report):
     the boundary is the last KV source and the candidate source (p.11-12); at production depth it is ``L/2``
     (p.9, p.21); a subset maps its boundary to production layer 20 and keeps encoder rows below it; encoder
     layers are a non-empty SWA-only prefix then compressed layers of one ratio > 1 whose groups start at a FULL

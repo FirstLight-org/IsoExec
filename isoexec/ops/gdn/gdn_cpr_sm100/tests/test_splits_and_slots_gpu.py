@@ -39,11 +39,11 @@ def _pb_rows_past_their_block(st, slots):
 def test_a_record_out_of_a_zeroed_pool_is_a_function_of_the_calls(plan):
     """EVERY byte of a pool, and so the 16 x 64 `pb` section too, repeats when the calls repeat.
 
-    A P row of block B has 16 B columns and is stored 64 wide. The columns past 16 B used to be copied
-    out of shared memory nobody had written, so `pb` differed between two runs on identical inputs while
-    every output and every other section agreed. Nothing reads those columns (`state_equal` never
-    compared them); they are stored as +0 now, which is asserted directly as well as through the repeat,
-    after a prefill, after decode steps in place and after a decode step that moves every slot.
+    A P row of block B has 16 B columns and is stored 64 wide. The columns past 16 B are stored as +0, not
+    copied out of shared memory nobody wrote (which would make `pb` differ between two runs on identical
+    inputs while every output and every other section agrees). Nothing reads those columns (`state_equal`
+    does not compare them); the +0 is asserted directly as well as through the repeat, after a prefill,
+    after decode steps in place and after a decode step that moves every slot.
     """
     hk, hv = 4, 8
     lanes = [17, 37, 63, 95, 126, 191, 64, 5]          # open-chunk offsets in every row block, and none

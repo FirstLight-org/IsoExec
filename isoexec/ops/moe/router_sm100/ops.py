@@ -1,6 +1,6 @@
 """Python entry points for the SM100 DeepSeek-class routers.
 
-Two routing names, each one numerical identity (DESIGN.md "Numerical program"):
+Two routing names, each one numerical identity:
 
 * ``sigmoid_noaux_bias_select_grouped`` -- DeepSeek V3-class (and GLM-5-class, GLM-4.7-Flash at
   ``n_group = topk_group = 1``): sigmoid scores, selection on ``score + bias`` limited to the top
@@ -9,18 +9,18 @@ Two routing names, each one numerical identity (DESIGN.md "Numerical program"):
   ``score + bias``, optional shared-as-routed slots and token mask.
 
 Both return ``(indices int32 [T, k+S], weights fp32 [T, k+S])`` with the routed slots in ASCENDING
-GLOBAL EXPERT ID -- the table ``moe_sm100``'s dispatch (``ops.route`` / ``ops.dispatch``) and
-``moe_fp8_sm100`` consume, with ``routed_scaling_factor`` already applied, exactly where
+GLOBAL EXPERT ID -- the table ``moe_sm100``'s dispatch (``ops.route`` / ``ops.dispatch``)
+consumes, with ``routed_scaling_factor`` already applied, exactly where
 ``moe_sm100.ops.route_mechanics`` applies it.
 
 ``route_select_only`` runs the selection over caller-supplied fp32 logits. ``route_fused`` runs the
-router GEMM (bf16 operands, tcgen05 fp32 accumulation, see DESIGN.md "The logits program") and the
+router GEMM (bf16 operands, tcgen05 fp32 accumulation; ``csrc/router.cu`` states the logits program) and the
 same selection in one kernel; ``return_logits=True`` also writes the fp32 logits it selected on.
 ``route_select_tree`` runs the selection over the logits program's fp32 segment roots (the tree folded in
 the selection launch), and ``route`` is ``route_fused`` for inference that takes that form (the segments on
 DeepGEMM): the same logits program, so the same table. ``route_mega`` is the same program in one launch on the
 vendored DeepGEMM MegaGate (the segments in tensor memory, the tree in its epilogue and gate, ``select.cuh`` as the
-gate); not yet ``route``'s default.
+gate); ``route`` takes it at row counts outside ``MEGA_SKIP``.
 
 Schedule (``isoexec/ops/schedule_policy.py``). The logits program is a tensor-core sum over the hidden axis: rule 3
 with the reducer's block 16 and no published shortest segment, so ONE segment (``declared_segments``); every path
@@ -151,7 +151,7 @@ def route_select_tree(parts: torch.Tensor, *, routing: str, top_k: int, n_group:
 SEGTREE_ROWS = 1 << 30
 
 
-#: rows where the one-launch ``route_mega`` is the measured default (B200, E 384, H 5120, r4o: 9.4 / 10.0 / 10.0 / 10.0 /
+#: rows where the one-launch ``route_mega`` is the measured default (B200, E 384, H 5120: 9.4 / 10.0 / 10.0 / 10.0 /
 #: 10.6 / 12.1 / 46.7 us at T = 1 / 8 / 32 / 64 / 128 / 512 / 8192 vs the two-launch 9.4 / 10.7 / 10.7 / 10.2 / 10.8 /
 #: 12.2 / 55.5; the two-launch path stays at 1024 < T <= 4096: 17.9 vs 18.7 at 2048). Bits are identical either way
 #: (``tests/test_route_mega_gpu.py``), so the choice is placement only.
@@ -287,9 +287,9 @@ __all__ = ["GROUPED", "LOGITS_REDUCER_BLOCK", "LOGITS_REDUCER_SHORTEST", "RENORM
            "route_select_only", "route_select_tree"]
 
 
-#: the token-segment length of dW's fixed segment tree (moe_fp8_sm100/SPEC.md §8.3's SEG_T): a
+#: the token-segment length of dW's fixed segment tree (SEG_T): a
 #: deployment-fixed constant published per (op, shape) -- here a function of E only, never of T.
-#: Measured (README "Backward"): 512 wins at E = 64 (shorter chains, more CTAs), 1024 at E >= 256.
+#: Measured on B200: 512 wins at E = 64 (shorter chains, more CTAs), 1024 at E >= 256.
 #: The backward runs only in the trainer and is not scheduled by the policy (the policy covers the
 #: forward pass). dW's sum over the tokens that selected an expert keeps this kernel's own fixed order:
 #: segments of exactly ``seg_t_for(E)`` tokens counted from token 0, the last one short, merged by a tree.

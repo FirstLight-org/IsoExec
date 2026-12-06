@@ -65,7 +65,7 @@ def decode_checkpoint_weight(weight, scale, storage):
 def _scale(amax, maximum, scale_format):
     # This epsilon/rounding is deliberately named as a reference training recipe.
     # A materialized divisor: torch evaluates tensor / Python-scalar on CUDA as a multiplication by
-    # the reciprocal but on the CPU as an IEEE division, so the scalar form made the encoded scales
+    # the reciprocal but on the CPU as an IEEE division, so the scalar form would make the encoded scales
     # device-dependent. Tensor / tensor is an IEEE division on every device (what native encoders,
     # e.g. ops/moe/clamped_swiglu_sm100 weight_quant, compute).
     raw = (amax / torch.full_like(amax, maximum)).clamp_min(1e-12)

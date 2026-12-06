@@ -5,7 +5,7 @@ The decoder's FULL layer ``b`` (the boundary, ``b = max(kv_source_layer_ids)``, 
 
 * the **entry projection** (``decoder.entry``), token-wise in the encoder output and run on EVERY token: layer b's
   window-KV record (``Q_win``), the decoder global compressed record (``Q_cmp``, one entry per token) and the index
-  key (``Q_idx``) (port/CACHE-SPEC.md sections 1-3). Engine: ``entry_projection_paged`` writes the paged records of
+  key (``Q_idx``). Engine: ``entry_projection_paged`` writes the paged records of
   every scheduled token, including tokens whose decoder rows are not run. Trainer: ``entry_projection`` returns the
   quantize-then-dequantize rows (straight-through) and the FP8 index keys as tensors (``DecoderGlobal``);
 * the **query side** on the decoder rows ``R``: index queries (FP8, ``spec.INDEX_QUERY_FORMAT``), index scores over
@@ -13,15 +13,15 @@ The decoder's FULL layer ``b`` (the boundary, ``b = max(kv_source_layer_ids)``, 
   ``[layer b's unclamped window ; selected global entries]``, ``wo_a``, ``wo_b``. Engine: ``query_paged_gen`` on a
   decoder-row batch (``PagedBatch.rows_subset``); trainer: ``attention_rows_gen`` at ``index == b``.
 
-Projection + query side on all rows is today's layer-b program, bit for bit (``ops.attention_full_gen`` /
+Projection + query side on all rows is the unsplit layer-b program, bit for bit (``ops.attention_full_gen`` /
 ``paged.attention_paged_gen`` at the boundary; tests/test_ced_gpu.py).
 
 The decoder layers after ``b`` (Reuse / Reindex, ratio 1) run on the decoder rows only. Their window is truncated at
 the row's decoder segment start ``s`` (bounded replay): keys at positions ``[max(s, p - W + 1), p]``; layer b's own
 window and the encoder are never truncated. Engine: ``paged.attention_paged_gen`` on the decoder-row batch with
 ``PagedBatch.window_floor``; trainer: ``attention_rows_gen`` at ``index > b`` with ``QueryRows.floor``, the window
-indexing the decoder rows of the same segment only (``QueryRows.window_end``). ``floor = 0`` (or None) is today's
-program bit for bit.
+indexing the decoder rows of the same segment only (``QueryRows.window_end``). ``floor = 0`` (or None) is the
+unfloored program bit for bit.
 
 Every op here is row-local: a query row's bits are a function of its own inputs, its position, its floor and its
 sequence's keys, never of which other rows are in the call (row subsets == the same rows of the full computation;
@@ -61,7 +61,7 @@ def _decoder_layer(cfg, index):
 
 # ---------------------------------------------------------------------------------------------- model-facing
 def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None):
-    """``decoder.entry``'s token-wise projection of the boundary ``layer`` on EVERY token (model/REQUESTS.md R1(a)).
+    """``decoder.entry``'s token-wise projection of the boundary ``layer`` on EVERY token.
 
     ``holder``: ``wkv``, ``kv_norm``, ``compressor.{wkv, norm}`` (ratio 1), ``indexer.{wk, k_norm}``
     (``EntryProjection``); ``h [T, hidden]`` BF16 the boundary layer's attention input of the packed tokens at absolute
@@ -93,7 +93,7 @@ def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None):
 
 def decoder_attention_gen(holder, h, cfg, layer, rows, decoder_kv, shared, *, linear_fn, dequant_fn, tp=1, step=None,
                           recipe=None):
-    """Decoder layer ``layer >= b`` on the decoder rows (model/REQUESTS.md R1(b), R2, R3), in the TP generator
+    """Decoder layer ``layer >= b`` on the decoder rows, in the TP generator
     protocol (returns this rank's ``wo_b`` root ``[R, hidden]``; nothing is yielded).
 
     ``h [R, hidden]`` BF16: the layer's attention input at the decoder rows; ``rows``: ``program.DecoderRows``

@@ -4,9 +4,9 @@ the bits do not depend on it (vendored BI class guarantee; ``tests/test_bi_tp_gp
 
 Keys ``(tp, tokens, gemm)`` with gemm 1 = FC1 (N = 2 I / tp, K = H, the ``v41_actor`` chain) and 2 = FC2 (N = H / tp,
 K = I); values the ``Knobs`` fields. Shapes and token counts not listed take the dispatcher's first record
-(``schedule.rank_grouped``), also deterministic. Produced by timing the dispatcher's top-ranked records (plus the 2-CTA
-256-row records at 8192 tokens; r4c-q1 added 512 / 2048 and re-measured 8192 with 2-CTA 256-row tiles of N 64 / 128 / 256) on one B200 at H 5120, I 2304, 384 + 1 experts, 7 slots, and keeping the fastest;
-``BiTPExperts.tune(sizes)`` regenerates entries in this format.
+(``schedule.rank_grouped``), also deterministic. Produced by timing the dispatcher's top-ranked records (plus 2-CTA
+256-row records of N 64 / 128 / 256 at 512, 2048 and 8192 tokens) on one B200 at H 5120, I 2304, 384 + 1 experts,
+7 slots, and keeping the fastest; ``BiTPExperts.tune(sizes)`` regenerates entries in this format.
 """
 from __future__ import annotations
 

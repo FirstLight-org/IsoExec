@@ -39,7 +39,7 @@ DEFAULT_MODE = "component"
 #: eager break on its decoder rows (the wasted decoder work on rows below the segment start stays bounded).
 DECODER_ALL_ROWS_MAX = 256
 
-#: Host seconds and calls per break body (``impl.__qualname__``), capture and replay alike (evidence: light checks).
+#: Host seconds and calls per break body (``impl.__qualname__``), capture and replay alike.
 BREAK_HOST: dict = {}
 
 _MODE: dict = {}

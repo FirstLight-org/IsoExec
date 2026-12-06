@@ -19,7 +19,7 @@ def _module():
 def _worker(rank, init):
     dist.init_process_group('gloo', rank=rank, world_size=2, init_method=init)
     try:
-        # Executable old-pattern failure: both collectives have the same shape,
+        # The per-parameter-hook failure, executed: both collectives have the same shape,
         # but rank 0 enters a's hook while rank 1 enters b's. They silently sum
         # different logical parameters. The unused parameter gets no gradient.
         old = _module()

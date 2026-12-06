@@ -58,7 +58,7 @@ def oracle(x, w, region):
     root = mm.run_plan(a, weight.T, plan, root_dtype=torch.float32)[:rows, :24].contiguous()
     sums = norms.evaluate(x.flatten(1))
     rs = torch.ones_like(sums) / torch.sqrt(sums / (4 * hidden) + RMS_EPS)
-    # Isolate the pre-existing dual-row Sinkhorn kernel. Feed the already
+    # Isolate the dual-row Sinkhorn kernel of split_tail. Feed the already
     # normalized logit and choose its norm statistic so the extra scale is 1.
     ws = torch.zeros((32, rows, 32), device=x.device)
     ws[0, :, :24] = root * rs[:, None]

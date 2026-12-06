@@ -70,7 +70,7 @@ def test_fused_rope_equals_row_launches(plan, B, H, extra, ratio):
     q0 = q.clone()
     _plan(plan)
     try:
-        # the separate launches (paged.py / ops.output_projection before the fusion)
+        # the separate launches (paged.py / ops.output_projection without the fusion)
         qr = q.clone()
         ops.q_rope(qr.view(B * H, 512), 512, (cos, sin), ops.Pos(pos=pos, div=H))
         o_ref, l_ref = dualrail_attn(qr, main, lists, SCALE, sink=sink, **kw)

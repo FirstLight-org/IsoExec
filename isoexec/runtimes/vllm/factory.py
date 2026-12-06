@@ -51,7 +51,7 @@ def stage_assignments(author, count: int, pp: int) -> tuple[tuple[int, int], ...
     """Half-open pipeline-layer ranges per PP rank for ``define_stage``: vLLM's own layout over the ``count``
     captured pipeline layers (``get_pp_indices``, which honours ``VLLM_PP_LAYER_PARTITION``), unless the author
     model declares its own split (``pipeline_assignments(count, pp)``, e.g. a model whose pipeline layers are not
-    its backbone layers one to one). Authors without the hook (the Qwen models) take exactly the previous path."""
+    its backbone layers one to one). Authors without the hook (the Qwen models) take vLLM's own layout."""
     hook = getattr(author, "pipeline_assignments", None)
     if callable(hook):
         return tuple(tuple(r) for r in hook(count, pp))

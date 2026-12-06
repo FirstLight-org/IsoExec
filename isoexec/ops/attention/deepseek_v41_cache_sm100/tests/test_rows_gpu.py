@@ -254,9 +254,9 @@ def test_decode_prep_indices():
 
 
 def test_rms_emulation_sqrt_regression_and_many_weights():
-    """Regression: rows=513, w seed 13, row 97 col 138 sits 1 ulp above a BF16
-    tie; torch's CPU float32 sqrt is 1 ulp low there. The emulation now rounds sqrt/div correctly, and
-    the kernel (sqrt.rn) must match it for many weight draws (the previously unseeded case)."""
+    """Rows=513, w seed 13: row 97 col 138 sits 1 ulp above a BF16 tie, where torch's CPU float32
+    sqrt is 1 ulp low. The emulation rounds sqrt/div correctly, and the kernel (sqrt.rn) must match it
+    for many weight draws."""
     cfg = _cfg()
     x = _rand((513, 1280), 5, 2.0)
     for seed in [13] + list(range(100, 140)):

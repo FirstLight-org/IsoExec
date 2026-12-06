@@ -183,7 +183,7 @@ def test_placement_binding_on_meta(debug_model):
     model = copy.deepcopy(debug_model)
     with pytest.raises(Exception, match="TP = 3"):
         model.layers()[0].apply_placement(placement(3, 0), site="layers.0")
-    # token-disjoint EP training (the recipe's trainer layout, GPU pending): the router and the shared expert are
+    # token-disjoint EP training (the recipe's trainer layout): the router and the shared expert are
     # summed over the EP group inside ep_moe_train, so Megatron reduces them as expert tensors, not again over EP
     from isoexec.models.deepseek_v4_1_flash.providers import _ep_moe
     disjoint = copy.deepcopy(debug_model).layers()[0]
@@ -458,7 +458,7 @@ def test_a_trainer_host_table_is_registered_and_released_in_pieces(monkeypatch):
     """A trainer's own host Engram table is registered in ``REGISTER_CHUNK`` pieces (one device range per
     buffer) and released piece by piece, explicitly (``release_trainer_state``) or by its finalizer: a
     registration left to the context teardown is dropped in one driver critical section at process exit and
-    stalls every other driver client (first-4: ``nvidia-smi`` beyond 10 s after the trainer stage)."""
+    stalls every other driver client (``nvidia-smi`` beyond 10 s after the trainer stage)."""
     import gc
     import sys
     import types
@@ -622,9 +622,9 @@ def test_step_guard_reads_its_packet_a_step_later_and_fails_closed():
 
 
 def test_step_guard_never_skips_its_tp_collective_on_a_rank_local_in_flight_packet():
-    """Defect 12: at TP > 1 a step whose previous packet is still in flight WAITS for it and issues the digest
-    all-gather like every other rank (skipping is rank-local timing and mis-pairs the TP collectives); at TP = 1
-    the step is skipped without waiting, as before."""
+    """At TP > 1 a step whose previous packet is still in flight WAITS for it and issues the digest all-gather
+    like every other rank (skipping is rank-local timing and mis-pairs the TP collectives); at TP = 1 the step is
+    skipped without waiting."""
     from isoexec.models.deepseek_v4_1_flash.engine_state import StepGuard
 
     calls = {"sync": 0}
@@ -679,7 +679,7 @@ def test_small_fp32_root_gemm_pads_into_a_persistent_buffer_with_zero_tail(monke
 
 
 def test_engine_rows_pack_shared_inputs_through_the_attention_ops(monkeypatch):
-    """Attention requests M-D2 / M-D3: ``pack_shared_input`` packs ``wq_a | wkv (| indexer weights)`` with
+    """``pack_shared_input`` packs ``wq_a | wkv (| indexer weights)`` with
     ``ops.pack_shared_input_rows`` and ``wq_b | indexer wq_b`` with ``ops.pack_qr_rows`` for this row's layer id,
     counting the groups the ops packed; host (or trainer) weights are left alone."""
     from isoexec.models.deepseek_v4_1_flash.block import V41Layer

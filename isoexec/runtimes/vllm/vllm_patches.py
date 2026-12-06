@@ -451,8 +451,8 @@ def patch_vllm_mamba_split_block_size() -> bool:
     state (GLM-5.3-Flash: 64-token sparse pages beside a 3,072-token KDA block) the split decides that the backend
     exports the prompt checkpoint inside the chunk, while the Mamba manager, at its own block, reserves no checkpoint
     block. No prompt checkpoint is published, and of a GRPO prompt's samples only those resuming at a later
-    shared-prefix junction reuse it. The split now reads the scheduler's block, the resolved Mamba alignment (equal to
-    ``cache_config.block_size`` whenever the groups share one block, as in stock hybrid models)."""
+    shared-prefix junction reuse it. The patched split reads the scheduler's block, the resolved Mamba alignment
+    (equal to ``cache_config.block_size`` whenever the groups share one block, as in stock hybrid models)."""
     from vllm.v1.core.sched.scheduler import Scheduler
 
     original = Scheduler._mamba_block_aligned_split

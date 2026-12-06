@@ -1,4 +1,4 @@
-"""The deterministic top-k of DSA (recipe ``sm100_dsa_topk_v1``, README.md section 3).
+"""The deterministic top-k of DSA (recipe ``sm100_dsa_topk_v1``).
 
 ``dsa_topk(scores, ke, ks=None)`` returns int32 ``[rows, K]``: the K largest scores of each row's
 window ``[ks, ke)`` under the total order (key desc, index asc), NaN lowest, as ASCENDING logical
@@ -46,7 +46,7 @@ def default_plan(max_len: int, dtype=torch.bfloat16) -> dict:
     chunks = (max_len + 7) // 8 + 1
     cmax_bytes = (((chunks + cluster - 1) // cluster + 8 + 7) // 8 * 8) * 2
     # _OCC_MARGIN: the launch's own static shared memory and alignment, so the occupancy target really holds
-    # (at a 64K-key width the stash otherwise filled the budget exactly and left 1 CTA per SM). Execution only.
+    # (at a 64K-key width the stash would otherwise fill the budget exactly and leave 1 CTA per SM). Execution only.
     budget = (_SM_SMEM // _CTAS_PER_SM[threads] - _CTA_RESERVED - _fixed_smem(threads, cluster) - cmax_bytes
               - _OCC_MARGIN)
     key_bytes = 2 if dtype == torch.bfloat16 else 4

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// detreduce_sm100: one-round, TP/EP-size-invariant deterministic reductions over symmetric memory
-// (DESIGN.md). Transports only -- the arithmetic is the frozen recipes' arithmetic:
+// detreduce_sm100: one-round, TP/EP-size-invariant deterministic reductions over symmetric memory.
+// Transports only -- the arithmetic is the frozen recipes' arithmetic:
 //
 //   tree_allreduce   (symm_tree_allreduce_v1)  out = BF16(tree(root_0, .., root_{W-1})), the adjacent-pair
 //                    balanced FP32 tree of leaf_tree (kda/glm_sm100 layer.cu, deepseek_v41_cache_sm100

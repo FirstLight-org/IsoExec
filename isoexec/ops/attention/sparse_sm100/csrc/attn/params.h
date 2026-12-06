@@ -24,7 +24,7 @@ struct LeafParams {
     int64_t idx_stride;
     int topk;
     const int *topk_length;
-    // groups (SPEC 4.4): positions [g * seg, (g+1) * seg) form group g; G = topk / seg
+    // groups: positions [g * seg, (g+1) * seg) form group g; G = topk / seg
     int seg;
     float scale_log2;
     // outputs: root rows (G == 1) or fp32 partials (G > 1)

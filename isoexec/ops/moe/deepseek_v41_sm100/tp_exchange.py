@@ -132,10 +132,10 @@ class SymmExchange:
 # Multicast (Lamport) realization
 
 #: Default per-rank slice capacity of the multicast path by world size (vLLM's MNNVL all-gather limits); larger slices
-#: take the pull kernel. Provisional until the crossover is measured.
-# per-rank slice bytes up to which the Lamport push is used, else the pull: measured crossover ~1 MiB at world 2 (B200,
-# v5a-q1 / r4q-q7: h push 12.3 vs pull 12.8 us at 1.03 MB, 20.2 vs 14.1 at 2.06 MB; out push 9.8 vs pull 12.6 at
-# 0.66 MB, 24.7 vs 14.0 at 2.6 MB); world 4 / 8 provisional at the same value until measured. Placement only.
+#: take the pull kernel.
+# per-rank slice bytes up to which the Lamport push is used, else the pull: measured crossover ~1 MiB at world 2 (B200:
+# h push 12.3 vs pull 12.8 us at 1.03 MB, 20.2 vs 14.1 at 2.06 MB; out push 9.8 vs pull 12.6 at
+# 0.66 MB, 24.7 vs 14.0 at 2.6 MB); world 4 / 8 use the same value (not measured separately). Placement only.
 LAMPORT_MAX_BYTES = {2: 1 << 20, 4: 1 << 20, 8: 1 << 20}
 LAMPORT_MAX_BYTES_DEFAULT = 1 << 20
 LAMPORT_THREADS = 128

@@ -7,7 +7,7 @@ quantizer callback: the activation quantizers are fixed by the recipe). The chec
 are executed through ``linear_fn``; everything else is native:
 
 * row kernels of this package (csrc/rows.cu): RMSNorm, RoPE / inverse RoPE, the cache-record quantizer
-  (``deepseek_v41_cache_record_quant_v1``, port/CACHE-SPEC.md: FP8 528 B KV records, FP8 index keys) and its
+  (``deepseek_v41_cache_record_quant_v1``: FP8 528 B KV records, FP8 index keys) and its
   quantize-then-dequantize form for the trainer, compressor pooling + norm, candidate blocks, lists;
 * ``mm/mm_sm100`` (``sm100_tcgen05_segtree_v1``) for the BF16 projections inside the composition
   (compressor, index key/weights, grouped ``wo_a``), FP32 root for the ratio>1 compressor; at decode rows
@@ -222,7 +222,7 @@ def _row(x, w, kind, D, *, eps=0.0, table=None, pos=Pos(), out_rows=None, dst=(_
 
 
 def window_kv_qdq(kvr, w, eps, table, pos, out=None):
-    """Window KV as the sparse-attention leaf reads it back from its FP8 528 B record (CACHE-SPEC section 1): BF16
+    """Window KV as the sparse-attention leaf reads it back from its FP8 528 B record: BF16
     ``[R, 512]`` = dequant(quant(RoPE(RMSNorm(kvr)))), bit for bit the values the paged writer stores. The trainer
     side of the cache program; backward is straight-through (``row_bwd``)."""
     if out is None:
@@ -231,7 +231,7 @@ def window_kv_qdq(kvr, w, eps, table, pos, out=None):
 
 
 def compressed_kv_qdq(latent, table, pos):
-    """Compressed KV as the leaf reads it back from its FP8 528 B record (CACHE-SPEC section 2): BF16 ``[G, 512]`` =
+    """Compressed KV as the leaf reads it back from its FP8 528 B record: BF16 ``[G, 512]`` =
     dequant(quant(RoPE_fp32(latent))) at the group positions ``pos``. Differentiable (straight-through)."""
     return _row(latent, None, spec.ROW_COMPRESSED_KV, 512, table=table, pos=pos)
 
@@ -714,7 +714,7 @@ def bind_index_weight_rows(idx, cfg, rows):
 
 @torch.no_grad()
 def pack_shared_input_rows(module, cfg, index):
-    """Engine packing of the projections that read the attention input ``x`` (dense-lane D1 / D2): ``wq_a | wkv``, and
+    """Engine packing of the projections that read the attention input ``x``: ``wq_a | wkv``, and
     on index-source layers ``| index_weight_rows`` (the derived indexer weights as rows 1792..1855), as ONE contiguous
     BF16 storage: the parameters are re-pointed at their row blocks (values unchanged; later in-place updates land
     in it) and the derived rows are bound to theirs. Returns the packed [N, K] tensor, or None when the weights cannot
@@ -741,7 +741,7 @@ def pack_shared_input_rows(module, cfg, index):
 
 @torch.no_grad()
 def pack_qr_rows(module, cfg, index):
-    """Engine packing of the projections that read ``qr`` on index-source layers (dense-lane D3): this rank's ``wq_b``
+    """Engine packing of the projections that read ``qr`` on index-source layers: this rank's ``wq_b``
     rows | the indexer's ``wq_b`` (replicated) as ONE contiguous BF16 storage, the parameters re-pointed at their row
     blocks (values unchanged). The consumer then runs one projection and reads the attention queries and the index
     queries as column views (the leaf and the index-query row kernels take strided rows). Returns the packed tensor,
@@ -820,8 +820,8 @@ def indexer_tree(codes, sf, w, ke, *, width, leaves=spec.TP_LEAVES, f32=False, i
 
     The default is the canonical program every host runs (``index_scores``): all ``TP_LEAVES`` leaves
     local, the top ``spec.INDEX_TREE_IEEE_LEVELS`` tree levels in IEEE adds, BF16 of the root.
-    ``f32``: the FP32 subtree root of ``leaves`` leaves (all FTZ adds) -- the per-rank half of the
-    retired cross-rank form, kept for its qualification (tests/test_index_local_gpu.py).
+    ``f32``: the FP32 subtree root of ``leaves`` leaves (all FTZ adds) -- the per-rank half of a
+    TP-split form of the tree, kept for its qualification (tests/test_index_local_gpu.py).
     ``bt_rows`` (paged): query row r reads ``block_table`` row ``bt_rows[r]`` -- the same page ids as
     ``block_table.index_select(0, bt_rows)``, without the copy."""
     _, _, sparse_ext = _sparse()
@@ -890,7 +890,7 @@ def index_scores(codes, sf, w, ke, *, width, keys=None, cache=None, block_table=
     ``gather`` (paged): the gathered route instead of the paged kernel -- the keys of the rows' sequences packed
     contiguous and scored by the contiguous kernel (native's prefill form; the same bits, an execution choice);
     ``ranges``: ``index_key_ranges(ke, bt_rows, block_table.shape[0], width)`` of the step (computed here when None).
-    ``"fp32_tree"``: the former FP32 8-leaf tree (``indexer_tree``). Index heads, ``indexer.wq_b`` and
+    ``"fp32_tree"``: the FP32 8-leaf tree (``indexer_tree``). Index heads, ``indexer.wq_b`` and
     ``weights_proj`` are replicated (tp.shard_layer)."""
     if spec.INDEX_FOLD == "fp32_tree":
         return indexer_tree(codes, sf, w, ke, width=width, keys=keys, cache=cache, block_table=block_table,
@@ -985,9 +985,8 @@ def sink_forward(q3, kv2, lists, sink, scale, recipe):
     return out, lse
 
 
-#: Trainer sparse-attention BACKWARD provider (user rulings 2026-11-19, EXECUTOR-RULES addenda 19d / 19e and the
-#: correction of 2026-11-19: backward kernels must be deterministic run to run, because parameters replicated across
-#: TP ranks are updated per rank from gradients every rank must compute identically).
+#: Trainer sparse-attention BACKWARD provider. Backward kernels must be deterministic run to run, because parameters
+#: replicated across TP ranks are updated per rank from gradients every rank must compute identically.
 #:   "cudnn_det"  (DEFAULT) cuDNN-frontend ``DSA.sparse_attention_backward_wrapper(..., deterministic=True)``;
 #:   "isoexec"    IsoExec's own atomics-free backward (sparse_sm100.bwd): the FALLBACK where cuDNN's DSA namespace or
 #:                its ``deterministic`` argument is missing;
@@ -1224,7 +1223,7 @@ class _GroupedOutFn(torch.autograd.Function):
         if deepgemm and G == 1 and WOA_G1_DENSE and M:
             # one output group per rank (TP8): mm_sm100's dense GEMM on the same operands, the same per-output program
             # (one ascending-K chain, FP32 accumulator, one BF16 rounding): bitwise the grouped einsum
-            # (tests/test_woa_g1_gpu.py) and faster (dense lane r16-1: 7.7-8.9 vs 9.0-9.8 us at M 1-512). Placement only.
+            # (tests/test_woa_g1_gpu.py) and faster (7.7-8.9 vs 9.0-9.8 us at M 1-512). Placement only.
             from isoexec.ops.mm.mm_sm100 import ops as mm_ops
             a, b = og[0], wa.reshape(R, Dg).t()
             if mm_ops.supported_shape(a, b):
@@ -1266,7 +1265,7 @@ class _GroupedOutFn(torch.autograd.Function):
         return dog, dwa, None, None, None
 
 
-#: wo_a with one output group per rank (TP8) on mm_sm100's dense GEMM instead of the grouped einsum (dense lane D5).
+#: wo_a with one output group per rank (TP8) on mm_sm100's dense GEMM instead of the grouped einsum.
 #: Execution placement only: both evaluate the same per-output program.
 WOA_G1_DENSE = True
 

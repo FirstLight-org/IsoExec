@@ -44,7 +44,7 @@ def test_dequantize_is_exact_bf16():
 
 
 def test_bf16_input_rules_agree():
-    """For BF16 input the log2f rule never differs from the exact ceiling (CACHE-SPEC section 1)."""
+    """For BF16 input the log2f rule never differs from the exact ceiling."""
     v = torch.arange(1, 0x7F80, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
     x = torch.zeros(v.numel(), 32, dtype=torch.bfloat16)
     x[:, 0] = v
@@ -55,7 +55,7 @@ def test_bf16_input_rules_agree():
 
 @pytest.mark.parametrize("k,m", [(-6, 1), (-12, 2), (-20, 5), (-4, 0), (0, 0), (5, 1)])
 def test_log2f_rule_steps_down_just_above_a_power_of_two(k, m):
-    """log2f(2^k (1 + j 2^-23)) == k for j <= m (measured on SM100; CACHE-SPEC section 2)."""
+    """log2f(2^k (1 + j 2^-23)) == k for j <= m (verified on SM100)."""
     assert ref._log2f_exact_m(k) == m
     j = torch.arange(0, m + 3, dtype=torch.int32)
     r = (torch.tensor([2.0 ** k], dtype=torch.float32).view(torch.int32) + j).view(torch.float32)

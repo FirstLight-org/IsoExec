@@ -1,10 +1,10 @@
-"""The group table and the fold rule of the sparse attention (README.md section 4.4).
+"""The group table and the fold rule of the sparse attention.
 
 ``G = LIST_GROUPS[(H_Q, K)]`` is a table over deployment-fixed axes only: never over batch, list
 length, grid or SM count.  Execution may evaluate the G groups with G workers plus a combine, or with
 one worker folding in place; both evaluate ``reference.tree_shape(G)``.  A worker that continues its
 accumulator across a group boundary when G > 1 has produced the flat chain, which is a different
-program, and is refused here (dtir.md sections 3 and 4).
+program, and is refused here.
 """
 
 from __future__ import annotations

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
-// IsoExec sparse_sm100: the sparse-attention backward's own kernels (recipe sm100_sparse_bwd_v1, SPEC 6.1
-// under the backward rule: no atomics anywhere, not bitwise-required, fp64-accurate).
+// IsoExec sparse_sm100: the sparse-attention backward's own kernels (recipe sm100_sparse_bwd_v1:
+// no atomics anywhere, not bitwise-required, fp64-accurate).
 //
 // The backward runs over chunks of query rows.  Per chunk the five GEMM phases (S = q K^T, dP = dO V^T,
 // dQ = dS K, dKV_rows = [dS | P]^T [q | dO]) are cuBLAS batched GEMMs with fp32 outputs (cuBLAS's default
-// atomics mode is CUBLAS_ATOMICS_NOT_ALLOWED; README "Step 10" has the SASS scan of every kernel a call
-// launches).  This file holds the rest, each a plain owner-computes kernel:
+// atomics mode is CUBLAS_ATOMICS_NOT_ALLOWED).  This file holds the rest, each a plain owner-computes kernel:
 //   * delta:  Delta[t, h] = sum_c out[t, h, c] dO[t, h, c]       (one warp per (t, h), fixed tree)
 //   * grad:   P = exp2(S scale log2e - lse log2e) (pads 0), dS = scale P (dP - Delta); writes the
 //             concatenated A operand [dS ; P] (bf16) of the key-side GEMM and dS for dQ
@@ -27,7 +26,7 @@
 namespace {
 
 // One warp copies a selected key at a time; adjacent warps cover adjacent list slots.
-// The input is reused across query rows, and the packed scratch is consumed by unchanged GEMMs.
+// The input is reused across query rows, and the packed scratch is the operand of the batched GEMMs.
 constexpr int GATHER_WARPS = 8;
 constexpr int GATHER_SLOTS = 4 * GATHER_WARPS;
 __global__ void gather_keys_kernel(const uint4 *__restrict__ keys, const int *__restrict__ lists,

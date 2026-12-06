@@ -22,8 +22,8 @@ The segments of a chain share one memory pool, so a tensor of a later segment ma
 segment used for a temporary: its contents are valid from the segment that writes it until the chain's NEXT replay
 reaches that earlier segment, which is all the chain's own order needs. Anything outside the chain (another logical
 rank of the multiplexed transports) must therefore take what it reads before the owner runs on: the multiplexed
-exchange copies inside its barrier (``parallel.Multiplex``). (Measured: a rank that read its peer's K-shard root
-after the peer had begun its next replay got clobbered bytes.)
+exchange copies inside its barrier (``parallel.Multiplex``). (A rank that reads its peer's K-shard root after the
+peer has begun its next replay reads clobbered bytes.)
 
 During a capture nothing executes: a segment's kernels are only recorded, so the tensors a break would read hold no
 values yet. A break therefore states what it does at capture (``at_capture``: prepare, never read step data) and
@@ -58,14 +58,14 @@ pool byte it reads before reading it. The pool then holds the temporaries of ONE
 largest graph's (captured largest first, so later graphs fit the blocks already there), not the sum.
 
 NO CAPTURE AFTER AN OUT-OF-MEMORY (``GLM_CAPTURE_AFTER_OOM``). A process that has seen ``torch.OutOfMemoryError``
-never captures again: on 29 Nov a capture that began one test after the process had exhausted the card ended in
+never captures again: a capture that begins after the process has exhausted the card can end in
 ``CUDA error: unknown error``. The flag ``OOM_SEEN`` is process-wide and is never cleared; it is
 set by ``note_oom`` / ``observe`` wherever an out-of-memory is caught or passes by (every capture, break and replay
 of this module, ``parallel.Multiplex.run``, the tests' ``conftest.py``, the ``*_check_gpu`` runners through
 ``oom_watch``), and every capture entry point (``capture``, ``Chain.capture_begin``, every new segment,
 ``Rungs.capture_all``, vLLM's ``ModelCudaGraphManager.capture`` once ``guard_vllm_capture`` /
 ``chains_for_vllm`` wrapped it) raises ``CaptureRefused`` while it is set. Replays of graphs captured earlier are
-not refused (nothing new is recorded), and the chain runs the next cell in a NEW process (``scripts/run_cells.sh``).
+not refused (nothing new is recorded); the next test cell that captures runs in a NEW process.
 """
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
-"""The indexer backward (recipe ``sm100_dsa_indexer_bwd_v1``, SPEC 6.2; -- LOWEST
-priority: PR #2262 trains with the indexer FROZEN, ``autograd.INDEXER_FROZEN = True``, so this never
-runs on the training path).  Under the backward rule: no atomics, not bitwise-required.
+"""The indexer backward (recipe ``sm100_dsa_indexer_bwd_v1``).  The training recipes keep the indexer frozen
+(no gradient reaches it), so this does not run on the training path.  Under the backward rule: no atomics, not
+bitwise-required.
 
     dq, dw, dk = dsa_indexer_bwd(q_idx, w, k_idx, lists, d_scores)
 

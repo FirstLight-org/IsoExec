@@ -11,7 +11,7 @@ def extension():
 
 
 def reset_fresh_slots(conv, records, slots, positions, *, null_slot=0):
-    """Zero fresh live slots in place, including recycled slots and recompute at0.
+    """Zero fresh live slots in place, including recycled slots and recompute at position 0.
 
     Each decode row owns one distinct live slot. Null/negative slots are padding;
     invalid duplicate/out-of-range live ownership poisons the CUDA context and

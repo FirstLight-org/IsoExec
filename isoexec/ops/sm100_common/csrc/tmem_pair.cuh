@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tensor-memory allocation and CTA-pair handshake: the ONE ordering every sm100 kernel uses.
 //
-// Why this header exists. Two production failures were the same race:
-//  * DS SGLang TP4 hang: mm_sm100 / checkpoint_tc issued `tcgen05.alloc.cta_group::2` before the
-//    peer CTA was known to have started. ptxas lowers the pair allocation to a software protocol
-//    (SASS `UTCATOMSWS.2CTA.FIND_AND_SET`): the even CTA allocates for both SMs, stores its own
-//    slot, then does a remote mbarrier arrive + `STAS` into the PEER's driver-reserved shared
-//    window and slot. A DSMEM access is defined only once the peer has started; a peer that starts
-//    late re-initialises its window over the delivered handshake and waits in tcgen05.alloc forever.
-//  * GLM "misaligned address": mm_sm100/general pre-stored a 0xffffffff sentinel in the slot and
-//    allocated before a RELAXED cluster barrier; a late rank-1 CTA overwrote the delivered index
-//    with the sentinel and its half of the protocol scaled it to 0xffffffe0 -> LDTM fault, and the
-//    bogus dealloc corrupted the TPC's allocation state (later allocations spin = hang).
+// Why this header exists. A pair allocation that races its peer CTA fails in one of two ways:
+//  * a hang: `tcgen05.alloc.cta_group::2` issued before the peer CTA is known to have started.
+//    ptxas lowers the pair allocation to a software protocol (SASS `UTCATOMSWS.2CTA.FIND_AND_SET`):
+//    the even CTA allocates for both SMs, stores its own slot, then does a remote mbarrier arrive +
+//    `STAS` into the PEER's driver-reserved shared window and slot. A DSMEM access is defined only
+//    once the peer has started; a peer that starts late re-initialises its window over the delivered
+//    handshake and waits in tcgen05.alloc forever.
+//  * a "misaligned address" fault: a 0xffffffff sentinel pre-stored in the slot and the allocation
+//    issued before a RELAXED cluster barrier; a late rank-1 CTA overwrites the delivered index
+//    with the sentinel and its half of the protocol scales it to 0xffffffe0 -> LDTM fault, and the
+//    bogus dealloc corrupts the TPC's allocation state (later allocations spin = hang).
 //
 // THE RULES (a kernel that follows them cannot hit either failure):
 //   R1 peer started  -- a cta_group::2 allocation is issued only after a COMPLETED cluster barrier

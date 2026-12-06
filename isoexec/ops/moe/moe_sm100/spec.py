@@ -58,11 +58,10 @@ SM100_SCORE_MATCHES_SM90 = False
 #: so a registry holds one arch's members and the field never compares the two packages' members.
 #: ``core/registry.TWIN_PROOFS[KORDER]`` lists the batteries of both archs.
 #:
-#: ``SORTED_TOPK`` was claimed with moe_sm90 through ``core/registry.TWIN_PROOFS`` (never on a
+#: ``SORTED_TOPK`` is not claimed with moe_sm90: ``sm100_fused_topk_v2``'s weights are another program (its
+#: record below). A cross-arch class is recorded through ``core/registry.TWIN_PROOFS``, never on a
 #: ``twin_class`` field: with the sm90 sibling undeclarable here, the field would read as a one-member
-#: class, which ``core/tests/test_op_gate_alignment_cpu.py`` refuses); ``sm100_fused_topk_v2`` withdrew
-#: that claim (its record below). The reason a cross-arch class cannot be spelled on these records stays
-#: as stated.
+#: class, which ``core/tests/test_op_gate_alignment_cpu.py`` refuses.
 WHY_NO_TWIN_FIELD = "cross-arch class; the sibling cannot be declared in an arch-selected package"
 
 KORDER = "moe.combine.korder_fp32"
@@ -102,7 +101,7 @@ IMPLS: tuple[ImplSpec, ...] = (
     # Sorted top-k with the (score desc, index asc) tie rule: the SELECTION is ``SORTED_TOPK``'s. v2: the
     # weights divide by the selected-set sum taken as the schedule policy's chain (ascending expert id
     # from +0), not by sm90's half fold, so this impl is NOT a member of the cross-arch ``SORTED_TOPK``
-    # class any more and ``core/registry.TWIN_PROOFS[SORTED_TOPK]`` no longer names this package.
+    # class and ``core/registry.TWIN_PROOFS[SORTED_TOPK]`` does not name this package.
     ImplSpec(
         op="moe.route_mechanics",
         impl_id="sm100_fused_topk_v2",

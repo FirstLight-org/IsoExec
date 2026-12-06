@@ -1,4 +1,4 @@
-"""The projections that read the attention input as ONE GEMM (dense-lane D1 / D2): ``ops.pack_shared_input_rows`` packs
+"""The projections that read the attention input as ONE GEMM: ``ops.pack_shared_input_rows`` packs
 ``wq_a | wkv`` and, on index-source layers, the derived indexer weights (``index_weight_rows``) into one storage; a
 provider that runs one projection over adjacent members (``packs`` / ``packed``) then serves wq_a, wkv and the index
 weights with one GEMM. Relations: every paged layer output of a mixed prefill / decode schedule equals the unpacked
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or live_device_arc
 
 
 class PackingLinear:
-    """``h.native_linear`` plus the provider protocol of the dense lane's ``BF16Linear.packs / packed``."""
+    """``h.native_linear`` plus the provider protocol of ``BF16Linear.packs / packed`` (the model's providers)."""
 
     calls = 0
 
@@ -126,7 +126,7 @@ def test_row_kernels_read_strided_token_heads():
 
 @pytest.mark.parametrize("world", [1, 8])
 def test_packed_qr_and_x_layers_equal_unpacked(world):
-    """D1 + D2 + D3 packing (``pack_shared_input_rows``, ``pack_qr_rows``) on every rank's layers == unpacked, over a mixed
+    """The x and qr packing (``pack_shared_input_rows``, ``pack_qr_rows``) on every rank's layers == unpacked, over a mixed
     prefill / decode schedule; world 8 = one output group per rank (the leaf's fused RoPE reads the strided queries)."""
     from isoexec.ops.attention.deepseek_v41_cache_sm100 import paged, tp
     cfg, layers, xs = tp_._setup(3, seed=71)

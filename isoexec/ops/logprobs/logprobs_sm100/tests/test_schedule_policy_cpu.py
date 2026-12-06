@@ -69,8 +69,8 @@ def test_the_lane_count_equals_the_kernels_constants(version):
 
 
 def test_the_lane_count_is_the_policys_and_is_256_at_every_vocabulary():
-    """L = ``policy.lanes(ACCUMULATORS)``, ACCUMULATORS = 256 (one per thread, eight warps): 256, as before, on
-    every segment."""
+    """L = ``policy.lanes(ACCUMULATORS)``, ACCUMULATORS = 256 (one per thread, eight warps): 256 on every
+    segment."""
     assert schedule.ACCUMULATORS == 256
     assert schedule.LANES == policy.lanes(schedule.ACCUMULATORS) == policy.lanes(256) == 256
     for vocab in VOCABS:

@@ -12,7 +12,7 @@ components declare (``engine_execution_scopes``); this module makes vLLM's V2 mo
 * ``execute_model``: the runtime scope around every eager forward and every graph replay.
 
 The patch is installed once per process when a model with such scopes is built, and only acts for a runner
-whose model has ``execution_scope``; other models run as before.
+whose model has ``execution_scope``; other models are unaffected.
 """
 from __future__ import annotations
 

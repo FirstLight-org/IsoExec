@@ -1,5 +1,5 @@
 """The FP32-tree index fold (``spec.INDEX_FOLD == "fp32_tree"``, ``ops.indexer_tree``; kept for comparison with the
-recipe's DeepGEMM fold) == the retired TP-split form of the TP = 4 host, bitwise.
+recipe's DeepGEMM fold) == the TP-split form at TP = 4, bitwise.
 
 The split form at TP = t: rank r scores its 32/t index heads (8/t leaves) as one FP32 subtree root in the
 indexer kernel (``indexer_tree(leaves=8/t, f32=True)``, FTZ adds), the t roots are completed by

@@ -89,7 +89,7 @@ def make_operands(M, N, K, population, device, seed):
     return a.bfloat16().contiguous(), w.bfloat16().contiguous().t()
 
 
-#: Execution-plan segment sizes below the dispatch's 256-element alignment (README section 4.17):
+#: Execution-plan segment sizes below the dispatch's 256-element alignment:
 #: pik's `mimo7b_mlp_down` leaf (1376 = 21.5 x 64, shards 5504 / 2752), a 1040 = 16 x 65 probe that
 #: is a tail on every K block (64, 128 and 256), pik's `35b_shared_fc2` 64-wide leaf, and a 16-wide
 #: segment (one UMMA). (N, K, segment_k).

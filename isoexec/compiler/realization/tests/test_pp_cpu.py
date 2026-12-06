@@ -101,7 +101,7 @@ FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
 
 def test_single_tensor_cuts_keep_the_plan_they_had_before_named_carries(stages):
     """A single-tensor cut never takes the named-carry form, and its prepared stage code is byte for byte the
-    code the realization produced before named carries existed (fixtures written by that version)."""
+    recorded single-tensor code (``fixtures/pp_single_tensor_qwen_stage<rank>.txt``)."""
     from isoexec.compiler.realization.pp import crosses_several_tensors
     _, definitions = stages
     for rank, definition in enumerate(definitions):

@@ -1,4 +1,4 @@
-"""The dual-rail leaf on an fp8 cache view of any row count (defect 13b: an engine pipeline stage whose allocation ends
+"""The dual-rail leaf on an fp8 cache view of any row count (an engine pipeline stage whose allocation ends
 within a page after a layer's last record gets a row-bounded view, ``engine.record_rows``): every plan (one-CTA leaf,
 split, persistent) gives the bits of the same records held in whole 64-token pages, for the main and the extra
 (compressed) cache, with -1 pads and lists that reach the last row."""

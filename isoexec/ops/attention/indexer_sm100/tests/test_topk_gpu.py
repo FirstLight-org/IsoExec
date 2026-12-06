@@ -3,9 +3,9 @@
     python -m pytest isoexec/ops/attention/indexer_sm100/tests/test_topk_gpu.py -q
 
 Every test names its relation.  ``_battery`` counts relations / checks / mismatches into
-``tests/battery_topk.json`` (README "Battery").  The reference for large rows is an exact torch
+``tests/battery_topk.json``.  The reference for large rows is an exact torch
 selection on the composite integer key ``kappa * 2^20 + (2^20 - 1 - j)`` (a total order that IS
-SPEC section 3's), cross-checked against ``reference.topk_ref`` (numpy lexsort) on smaller rows.
+the recipe's), cross-checked against ``reference.topk_ref`` (numpy lexsort) on smaller rows.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def _count(rel: str, checks: int, mismatches: int):
 
 
 def _keys(scores: torch.Tensor) -> torch.Tensor:
-    """kappa as int64, torch (SPEC section 3 item 1)."""
+    """kappa (the recipe's key map) as int64, torch."""
     if scores.dtype == torch.bfloat16:
         x = scores.view(torch.int16).to(torch.int64) & 0xFFFF
         k = torch.where((x & 0x8000) != 0, (~x) & 0xFFFF, x ^ 0x8000)

@@ -209,8 +209,8 @@ def test_an_engine_sealed_at_load_refuses_triton_from_the_end_of_its_warm_up(tmp
 
 @pytest.mark.parametrize("points", ["serve", "train", "serve,train", "train,serve"])
 def test_a_seal_without_load_arms_both_halves_at_one_point_as_before(monkeypatch, unsealed, points):
-    """Without ``load`` (V4.1's ``serve,train``) every sequence of seal calls arms both halves at the point the seal
-    did before Triton had its own point: the first named point reached, with the same return values."""
+    """Without ``load`` (V4.1's ``serve,train``) every sequence of seal calls arms both halves at one point: the
+    first named point reached."""
     import itertools
 
     monkeypatch.setenv(unsealed.ENV_SEAL, points)
@@ -219,7 +219,7 @@ def test_a_seal_without_load_arms_both_halves_at_one_point_as_before(monkeypatch
         for calls in itertools.product(("load", "serve", "train"), repeat=length):
             monkeypatch.delenv(unsealed.SEALED, raising=False)
             unsealed._TRITON_POINT = None
-            before = None                                    # the seal before: one point, both halves
+            before = None                                    # the armed point: one point, both halves
             for point in calls:
                 expected = point in named and before is None
                 before = point if expected else before

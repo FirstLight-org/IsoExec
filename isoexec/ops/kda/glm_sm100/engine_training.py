@@ -2,7 +2,7 @@
 
 Backward uses BF16 operands and mm_sm100/general's deterministic reductions. The
 weight gradient reduces over tokens, padded with absent zero pairs to 64 for the
-native GEMM ABI; backward may depend on token count. No serving forward is changed.
+native GEMM ABI; backward may depend on token count. The forward is the serving program.
 """
 
 import torch

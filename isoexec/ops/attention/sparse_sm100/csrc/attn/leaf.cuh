@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // IsoExec sparse_sm100: the sparse-attention leaf on Blackwell (recipe sm100_sparse_segtree_v1).
 //
-// Numerical program (README.md section 4; mla_sm100's leaf / merge / root, re-stated):
+// Numerical program (mla_sm100's leaf / merge / root, re-stated):
 //   * one CTA = one query row t x 64 heads; the list idx[t, :] in ASCENDING list position, 64-slot
 //     tiles; G groups of `seg` positions (G = 1: the unsplit chain).
 //   * conversion point: each gathered token's 512 e4m3 values become bf16 in SMEM before any MMA:
@@ -70,10 +70,10 @@ struct TLeaf {
     // the SMEM translation table's capacity (list positions). 2048 for every sparse_sm100 recipe; 2112
     // (33 tiles) for glm_kpool_sm100's absorbed GLM recipe (2051-slot lists). Execution only.
     static constexpr int MAX_K = MAXK_;
-    static constexpr bool SM_SPLIT = 1 && BF16_ && DQK_ == 512;   // fp8 decode +1%, bf16-512 prefill -2.5%, bf16-576 +5% (README "Round 3")
-    static constexpr int NUM_DQ_WARPS = SM_SPLIT ? 4 : 8;   // dequant warps (4 or 8; README "Step 4" has both)
-    // round 3: the softmax split by columns over two warps per TMEM lane quadrant (warps w and
-    // WARP_SMB0 + w), the per-row fold order preserved exactly (README "Round 3")
+    static constexpr bool SM_SPLIT = 1 && BF16_ && DQK_ == 512;   // fp8 decode +1%, bf16-512 prefill -2.5%, bf16-576 +5%
+    static constexpr int NUM_DQ_WARPS = SM_SPLIT ? 4 : 8;   // dequant warps (4 or 8)
+    // SM_SPLIT: the softmax split by columns over two warps per TMEM lane quadrant (warps w and
+    // WARP_SMB0 + w), the per-row fold order preserved exactly
     static constexpr int NUM_WARPS = 8 + NUM_DQ_WARPS + (SM_SPLIT ? 4 : 0);
     static constexpr int WARP_SMB0 = 8 + NUM_DQ_WARPS;   // the second softmax half (w % 4 = its quadrant)
     static constexpr int SCOLS = SM_SPLIT ? 32 : 64;     // S columns per softmax warp
@@ -120,7 +120,7 @@ struct TLeaf {
         float xsum[4][32][2];                // SM_SPLIT: half 0's per-lane partial row sums, handed to half 1
         float xL[4][16];                     // SM_SPLIT: half 1's final L for half 0's epilogue
         int first_pos[MAX_K / TILE + 1], last_pos[MAX_K / TILE + 1], tail_valid[MAX_K / TILE + 1];   // per tile: first / last valid logical position
-        int bad;                             // the list is not ascending with trailing pads (SPEC 4.1)
+        int bad;                             // the list is not ascending with trailing pads
         uint32_t tmem_ptr;
     };
 };
@@ -259,8 +259,8 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     extern __shared__ __align__(1024) char smem_raw[];
     // align by POINTER arithmetic on the shared array: an integer round trip (uintptr_t & ~1023) loses
-    // the address space and turns every SMEM access of the kernel into a generic LD.E / ST.E (ncu:
-    // the dequant's stores were ST.E.128 with a MEMBAR.ALL.CTA per fence)
+    // the address space and turns every SMEM access of the kernel into a generic LD.E / ST.E (the
+    // dequant's stores become ST.E.128 with a MEMBAR.ALL.CTA per fence)
     const uint32_t mis = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw)) & 1023u;
     typename T::SharedStorage &ss = *reinterpret_cast<typename T::SharedStorage *>(smem_raw + ((1024u - mis) & 1023u));
     constexpr int TILE = T::TILE;
@@ -270,7 +270,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
     const int head0 = blockIdx.y * T::H;
     const int K = p.topk;
     const int klen = p.topk_length ? min(__ldg(p.topk_length + tok), K) : K;
-    // this CTA's group (SPEC 4.4): list positions [grp * seg, (grp + 1) * seg); G == 1 is the whole list
+    // this CTA's group: list positions [grp * seg, (grp + 1) * seg); G == 1 is the whole list
     const int grp = blockIdx.z;
     const int seg_tiles = p.seg / TILE;
     const int num_tiles = seg_tiles;
@@ -360,13 +360,13 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
                 const int r0 = pg[i].x < 0 ? -1 : flat ? ix[i].x : pg[i].x * 64 + (ix[i].x & 63);
                 const int r1 = pg[i].y < 0 ? -1 : flat ? ix[i].y : pg[i].y * 64 + (ix[i].y & 63);
                 *reinterpret_cast<int2 *>(&ss.rows[pos]) = make_int2(r0, r1);
-                // SPEC 4.1, checked here rather than by host kernels: valid entries strictly ascending,
+                // The list contract, checked here rather than by host kernels: valid entries strictly ascending,
                 // pads (idx < 0 or past topk_length) only trailing.  A violation poisons the row (NaN out).
                 {
                     const bool v0 = ix[i].x >= 0 && pos0 + pos < klen, v1 = ix[i].y >= 0 && pos0 + pos + 1 < klen;
                     const int nx = __shfl_down_sync(0xffffffffu, ix[i].x, 1);
                     const bool nv = __shfl_down_sync(0xffffffffu, (int)v0, 1) != 0;
-                    // a selected position whose block-table entry is negative is refused, not masked (review 11)
+                    // a selected position whose block-table entry is negative is refused, not masked
                     bool bad = (v0 && pg[i].x < 0) || (v1 && pg[i].y < 0) || (v1 && !v0) || (v0 && v1 && ix[i].y <= ix[i].x) ||
                                (lane < 31 && nv && (!v1 || nx <= ix[i].y));
                     if (__any_sync(0xffffffffu, bad) && lane == 0) ss.bad = 1;
@@ -384,8 +384,8 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
                 // the tile's validity word: lane l owns bits 2l (r0) and 2l + 1 (r1)
                 const uint32_t e = __ballot_sync(0xffffffffu, r0 >= 0), o = __ballot_sync(0xffffffffu, r1 >= 0);
                 if (lane == 0) {
-                    // interleave e (bits 2l) and o (bits 2l + 1) with the standard bit-spread (round 4:
-                    // the 32-iteration loop delayed tile_ready[0] by ~1.5K cycles)
+                    // interleave e (bits 2l) and o (bits 2l + 1) with the standard bit-spread (a
+                    // 32-iteration loop delays tile_ready[0] by ~1.5K cycles)
                     auto spread = [](uint64_t x) {
                         x = (x | (x << 16)) & 0x0000FFFF0000FFFFull;
                         x = (x | (x << 8)) & 0x00FF00FF00FF00FFull;
@@ -403,7 +403,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
             }
         }
     };
-    // the cross-tile half of SPEC 4.1's check (ascending across tiles and across this group's lower
+    // the cross-tile half of the list check (ascending across tiles and across this group's lower
     // boundary, pads trailing) -- one lane, over the per-tile summaries
     auto cross_check = [&]() {
         const int *lst = p.idx + (int64_t)tok * p.idx_stride + pos0;
@@ -424,7 +424,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
         }
         if (ss.bad && p.err) atomicOr(p.err, 1);           // an error flag: not a slot, not a merge
     };
-    // Round 3: the table is published PER TILE (tile_ready[t]) by ten translating warps (6, 7 and the eight
+    // The table is published PER TILE (tile_ready[t]) by ten translating warps (6, 7 and the eight
     // dequant warps, tile t by translator t % 10), so warp 5 gathers tile 0 as soon as it exists instead of
     // after the whole list; warp 6 then runs the cross-tile check and publishes check_done for the epilogue.
     if (warp > T::WARP_GATHER && warp < T::WARP_DQ0 + T::NUM_DQ_WARPS) {
@@ -478,8 +478,8 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
         }
     } else if (warp >= T::WARP_DQ0 && warp < T::WARP_DQ0 + T::NUM_DQ_WARPS && BF16KV) {
         // ======== bf16 kv: warps 8-11 gather rows straight into the SW128 K-major tile (identity) ========
-        // SPARSE_BF16_ISSUERS (bf16_issue_tile): 128 = every lane of warps 8-11 issues one gather4 a tile (shipped;
-        // README Step 6 has the A/B: one lane of warp 5 took 2.4x as long).
+        // SPARSE_BF16_ISSUERS (bf16_issue_tile): 128 = every lane of warps 8-11 issues one gather4 a tile (one lane
+        // of warp 5 takes 2.4x as long).
         const int w = warp - T::WARP_DQ0;
         if (128 == 128) {   // (every lane of every dequant warp)
             // every lane of warps 8-11 issues one gather4 a tile: (g, c) = lane-issuer 32 w + lane
@@ -515,7 +515,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
             const uint8_t *raw = ss.raw.data() + r * (TILE * T::RAW_STRIDE);
             // every raw word of this thread's rows first (one batch of independent shared loads), then
             // convert and store; a chunk group's arrival follows its stores (8 per-chunk fences and
-            // arrivals made each chunk a dependent load -> convert -> store -> fence chain: 3.2K cycles)
+            // arrivals would make each chunk a dependent load -> convert -> store -> fence chain: 3.2K cycles)
             uint32_t scw[RPT][4];
             uint2 v[RPT][T::CHUNKS];
             #pragma unroll
@@ -568,7 +568,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
         const uint32_t tq = tmem_base + T::TMEM_Q;
         ss.bar_q.wait(0);
         tcgen05_fence_after();
-        // the stages' UMMA descriptors, built once (review item 7): K of stage s, V's two 256-column halves
+        // the stages' UMMA descriptors, built once: K of stage s, V's two 256-column halves
         uint64_t dK[T::KV_STAGES], dV0[T::KV_STAGES], dV1[T::KV_STAGES];
         #pragma unroll
         for (int s = 0; s < T::KV_STAGES; ++s) {
@@ -610,7 +610,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
             umma_pv_half(tmem_base + T::TMEM_O + T::O_DP * TMEM_DP + T::PV_N, desc_p, pick(dV1, s), kIdescPV, acc);
             cutlass::arch::umma_arrive(reinterpret_cast<uint64_t *>(&ss.bar_pv[s]));
         };
-        // Issue order (Fable review item 1): QK(g+1) then PV(g), unless P(g) is already published, in
+        // Issue order: QK(g+1) then PV(g), unless P(g) is already published, in
         // which case PV(g) goes first -- its retirement frees stage g % 3 for the gather of g + 3,
         // and QK(g+1) may still be waiting for its dequant.  The order is chosen per tile from the
         // barrier state; both orders write the same TMEM cells with the same instructions (S(g+1) and
@@ -624,7 +624,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
         }
     } else if (warp < 4 || (T::SM_SPLIT && warp >= T::WARP_SMB0)) {
         const int qd = warp % 4;                                   // the TMEM lane quadrant = rows [16 qd, +16)
-        // round 4 softmax diet (packed f32x2 + full-tile mask skip): bit-identical; shipped on the bf16-kv
+        // kDiet (packed f32x2 + full-tile mask skip): bit-identical; enabled on the bf16-kv
         // instantiations only (prefill -1.4%; fp8 decode +1.6%: its softmax is not on the critical path)
         constexpr bool kDiet = 1 && T::BF16;
         const int half = (T::SM_SPLIT && warp >= T::WARP_SMB0) ? 1 : 0;   // S columns [SCOLS half, +SCOLS)
@@ -639,9 +639,9 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
             const bool q_lane = lane < 16 && head0 + m < p.h_q;
             const bf16 *qrow = reinterpret_cast<const bf16 *>(p.q) + (int64_t)tok * p.q_tok_stride +
                                (int64_t)(head0 + m) * p.q_head_stride;
-            // round 4: SPARSE_QFILL_BATCH k-step pairs' loads in flight before their STTMs (each STTM's asm
-            // memory clobber otherwise serialises 16+ load -> store rounds on full global latency: the MMA
-            // warp waited bar_q for 21% of its life, ncu round 4).  Same values, same TMEM cells.
+            // SPARSE_QFILL_BATCH k-step pairs' loads in flight before their STTMs (each STTM's asm memory
+            // clobber otherwise serialises 16+ load -> store rounds on full global latency, and the MMA warp
+            // waits on bar_q for 21% of its life).  Same values, same TMEM cells.
             constexpr int QB = ((T::DQK / 32) % 4 == 0) ? 4 : 3;   // 576: 18 pairs -> 3
             static_assert((T::DQK / 32) % QB == 0, "whole batches of k-step pairs");
             for (int k0 = 0; k0 < T::DQK / 16; k0 += 2 * QB) {
@@ -703,7 +703,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
             // the lane's columns are 8 r + 2 (lane % 4) + {0, 1}: shift the tile's validity word once, then
             // every bit test below is at a compile-time position
             const uint64_t vm = ss.vmask[g] >> (half * T::SCOLS + 2 * (lane % 4));
-            // round 4 (diet): a tile whose 64 slots are all real keys needs no mask (warp-uniform: one word per tile)
+            // kDiet: a tile whose 64 slots are all real keys needs no mask (warp-uniform: one word per tile)
             const bool full_tile = kDiet && ss.vmask[g] == ~0ull;
             if (!full_tile) {
                 CUTLASS_PRAGMA_UNROLL
@@ -752,7 +752,7 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
             uint32_t rP[kValsS / 2];
             float prs[kValsS / 2];                                   // the lane's pair sums p0 + p1, in order
 if constexpr (kDiet) {
-            // round 4: packed f32x2 (FMUL2.FTZ / FADD2.FTZ: the same per-element RN roundings as the scalar
+            // Packed f32x2 (FMUL2.FTZ / FADD2.FTZ: the same per-element RN roundings as the scalar
             // FMUL.FTZ / FADD.FTZ, so the same bits): x = s * scale_log2 then + (-new_max) (a - b == a + (-b)
             // exactly); the pair sums of rows a and b (elements i, i+2 of a 4-group) in one FADD2
             CUTLASS_PRAGMA_UNROLL
@@ -779,7 +779,7 @@ if constexpr (kDiet) {
                 rP[i / 2] = *(const uint32_t *)pair;
             }
 }
-            // SPEC 4.2's per-lane chain part = ((0 + pair_r0) + pair_r1) + ... over r ascending.  Split: half 0
+            // The per-lane chain part = ((0 + pair_r0) + pair_r1) + ... over r ascending.  Split: half 0
             // runs r = 0..3 and hands its partials to half 1, which CONTINUES the same chain over r = 4..7 --
             // the identical sequence of fp32 adds -- then the shfl_xor 1, 2 combine and L, exactly v1's.
             if (T::SM_SPLIT && half == 1) {
@@ -820,7 +820,7 @@ if constexpr (kDiet) {
             tcgen05_fence_after();
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < kValsS; i += 2) {
-                // an explicit st.shared (final review (b)(1): through cute's smem tensor these were generic ST.E)
+                // an explicit st.shared (through cute's smem tensor these compile to generic ST.E)
                 asm volatile("st.shared.b32 [%0], %1;" :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(
                                  &sP(qd * kRows + get<0>(cFragS(i)), half * T::SCOLS + get<1>(cFragS(i)))))), "r"(rP[i / 2]) : "memory");
             }
@@ -861,7 +861,7 @@ if constexpr (kDiet) {
             if (lane == 0) ss.bar_p.arrive();
         }
         // ---- the group's end.  G == 1: the root, out = bf16(O / L'), lse = logf(L') + M / log2(e).
-        // G > 1: the raw fp32 partial (O[512], L, M), never normalised (SPEC 4.2), for the combine.
+        // G > 1: the raw fp32 partial (O[512], L, M), never normalised, for the combine.
         if (num_tiles > 0) {
             const int gl = num_tiles - 1;
             ss.bar_pv[gl % T::KV_STAGES].wait((gl / T::KV_STAGES) & 1);

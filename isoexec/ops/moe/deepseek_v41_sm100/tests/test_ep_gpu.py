@@ -79,7 +79,7 @@ def test_bf16_actor_ep_is_ep1(ep_n):
 
 @pytest.mark.parametrize("ep_n", [2, 4])
 def test_per_stack_row_counts(ep_n):
-    """Model-lane R7: one forward runs an encoder MoE on T rows and a decoder MoE on R <= T gathered rows (ragged per
+    """One forward runs an encoder MoE on T rows and a decoder MoE on R <= T gathered rows (ragged per
     rank) through the same EP group; both layers' outputs, dx and expert gradients are the single-rank recipe's bits."""
     g = _gen(31 + ep_n)
     gu = (torch.randn(E + 1, 2 * I, H, generator=g, device=DEV) * 0.05).to(torch.bfloat16)

@@ -197,7 +197,7 @@ def require_symmetric_peers(group, mechanism: str) -> None:
     verdict = symmetric_admission(group)
     if verdict.symmetric:
         return
-    if verdict.reason == "multi_host":         # the historical error type for hosts (no second collective)
+    if verdict.reason == "multi_host":         # hosts: require_one_host's error type (no second collective)
         raise NodeLocalityError(f"{mechanism} is node-local (symmetric memory inside one NVLink domain), but "
                                 f"{verdict.detail}; use its NCCL realization for this group")
     raise SymmetricPeersError(f"{mechanism} needs symmetric memory between distinct GPUs, refused for this group "

@@ -61,7 +61,7 @@ def test_two_cta_handoff_one_process():
 
 
 def test_two_cta_handoff_processes_on_one_device():
-    """Several processes on the same device (how the V4.1 trainer EP backward first exposed the race)."""
+    """Several processes on the same device (the setting of a multi-process trainer, e.g. the V4.1 EP backward)."""
     code = ("import sys; sys.path.insert(0, %r); import torch; "
             "from isoexec.ops.mm.mm_sm100.tests.test_general_tmem_handoff_gpu import _stress; _stress(%d)"
             % (os.getcwd(), ITERS))
