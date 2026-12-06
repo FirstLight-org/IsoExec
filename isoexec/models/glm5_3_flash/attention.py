@@ -99,6 +99,9 @@ class SparseAttentionWeights:
         return {k: v for k, v in named.items() if v is not None}          # an engine holds no FP8 masters
 
 
+_UNIT = {}       #: (width, device) -> the BF16 ones weight of ``_rms``'s tracked form (never written)
+
+
 def _rms(x, weight, eps):
     """GLM's RMSNorm: ``weight * bf16(x * rstd)`` (two roundings), row-wise."""
     from isoexec.ops.norms.norms_sm100 import ops as norms
@@ -106,7 +109,9 @@ def _rms(x, weight, eps):
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
     if not (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)):
         return norms.rms_norm_round_scale(x2, weight, eps).view(x.shape)
-    unit = torch.ones(x.shape[-1], dtype=torch.bfloat16, device=x.device)
+    unit = _UNIT.get((x.shape[-1], x.device))
+    if unit is None:
+        unit = _UNIT[(x.shape[-1], x.device)] = torch.ones(x.shape[-1], dtype=torch.bfloat16, device=x.device)
     return (weight * norms.rms_norm(x2, unit, eps, False)).view(x.shape)
 
 
