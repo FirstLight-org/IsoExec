@@ -73,6 +73,18 @@ FUSED_ENV = "ISOEXEC_MHC_FUSED_SPLIT"
 FUSED_MAX_ROWS = int(os.environ.get("ISOEXEC_MHC_FUSED_MAX_ROWS", "1024"))
 
 
+#: Rows past which the projection runs 64-row CTA tiles (``policy_proj``'s ``row_block``; ownership only, every
+#: tile publishes the same words). The kernel's own choice keeps 16-row tiles up to 2368 rows, which is slower from
+#: here up (B200, H 4096, projection + tail: 432 rows 24.1 vs 32.3 us, 1728 rows 54.7 vs 89.2 us); below it the
+#: 16-row tiles keep more CTAs in flight.
+PROJ_WIDE_ROWS = 128
+
+
+def proj_row_block(rows: int) -> int:
+    """``row_block`` for :func:`fused_split` at ``rows`` (0: the kernel's own choice)."""
+    return 64 if rows > PROJ_WIDE_ROWS else 0
+
+
 def fused_available(hidden: int, groups: int, lanes: int, visits: int, rows: int = 1) -> bool:
     """The two-launch path (``csrc/policy_fused.cu``) evaluates the same program for these shapes: G K16 chains,
     the 32-lane sumsq with ``4H / 256`` visits and the 128-lane block norm."""
@@ -140,7 +152,7 @@ def split_forward(streams, fn, scale, base, *, region, rms_eps, eps, iters, stat
         defer = defer_comb and not stats
         pre, post, comb, col, root, rstd = fused_split(
             x, fn.contiguous(), scale, base, proj.G, rms_eps=rms_eps, eps=eps, iters=iters, stats=stats,
-            norm_weight=norm_weight, defer_comb=defer)
+            norm_weight=norm_weight, row_block=proj_row_block(x.shape[0]), defer_comb=defer)
         if defer:
             comb.comb = comb.comb.view(*lead, 4, 4)
         else:
