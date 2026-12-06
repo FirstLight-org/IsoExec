@@ -96,7 +96,7 @@ def test_paged_mixed_steps_equal_contiguous_full_sequence():
 
 
 def test_selected_lengths_are_passed_to_the_leaf_and_change_no_bit(monkeypatch):
-    """The schedule port: the engine path tells the leaf each row's occupied prefix of the selected list
+    """The engine path tells the leaf each row's occupied prefix of the selected list
     (``paged.selected_lengths``: min(k, visible compressed keys)), so blocks of empty positions are not run. The same
     steps with ``TRIM_SELECTED`` off (every block runs) give the same bits at every token, and the length is an
     upper bound of every row's occupied prefix."""

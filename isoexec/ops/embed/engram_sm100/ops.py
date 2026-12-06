@@ -1,4 +1,4 @@
-"""Python entry points for the native SM100 Engram kernels (numerical program: README.md).
+"""Python entry points for the native SM100 Engram kernels (numerical program: ``csrc/engram.cu``).
 
 Torch glue is allocation, views, dtype/shape validation and the optional host-side error-flag check
 (``validate=True`` costs one sync, exactly like the reference's out-of-range check; pass
@@ -11,7 +11,7 @@ import torch
 
 from isoexec.ops.embed.engram_sm100._extension import extension
 
-#: reduction program constants (README "Numerical program")
+#: reduction program constants (``csrc/engram.cu``)
 GATE_THREADS = 128
 GATE_CHUNK = 8
 DW_SEG_T = 64
@@ -69,7 +69,7 @@ def _hash_magic(primes):
         hit = torch.tensor([v - (1 << 64) if v >= (1 << 63) else v for v in vals], dtype=torch.int64,
                            device=primes.device).view(primes.shape)
         # the entry holds the primes tensor itself, so its memory cannot be freed and reused by another tensor at
-        # the same address (an address-keyed entry without the reference returned stale reciprocals, r21)
+        # the same address (an address-keyed entry without the reference could return stale reciprocals)
         _MAGIC[key] = (primes, hit)
     return hit
 
@@ -182,7 +182,7 @@ def _table_buffers(rows, dim, device, weight, scale):
 def quantize_table_fp8(master, *, weight=None, scale=None, validate=True):
     """Encode a dense fp32 master table ``[R, D]`` as the FP8 table ``(weight e4m3 [R, D], scale UE8M0 [R, D/32])``.
 
-    Program (README "Table re-encode"): per 32-group, ``amax`` floored at ``448 * 2^-126``, ``scale = amax * float(1/448)``
+    Program: per 32-group, ``amax`` floored at ``448 * 2^-126``, ``scale = amax * float(1/448)``
     rounded UP to a power of two, ``code = e4m3_rn(clamp(div_rn(x, scale), +-448))`` -- the activation quantiser's program on
     fp32 values. A pure function of each group, so the bytes do not depend on device, schedule or run."""
     _cuda(master, "master", torch.float32)
@@ -331,7 +331,7 @@ class _GateResidual(torch.autograd.Function):
 
 def engram_gate_residual(x, key, value, q_weight, k_weight, eps, token_mask=None):
     """``x + gate * value`` over the four streams; bf16 in/out, fp32 internal. Differentiable w.r.t.
-    x, key, value, q_weight, k_weight. See README for the declared reduction orders."""
+    x, key, value, q_weight, k_weight. ``csrc/engram.cu`` states the declared reduction orders."""
     return _GateResidual.apply(x, key, value, q_weight, k_weight, eps, token_mask)
 
 

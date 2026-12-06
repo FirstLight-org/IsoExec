@@ -1,14 +1,14 @@
-"""GPU battery of the sparse-attention backward (SPEC 6.1 under the backward
-rule: no atomics, not bitwise-required, accuracy against float64).
+"""GPU battery of the sparse-attention backward (no atomics, run-to-run deterministic but not
+bitwise-pinned, accuracy against float64).
 
     python -m pytest isoexec/ops/attention/sparse_sm100/tests/test_bwd_gpu.py -q
 
 R-B1 float64 autograd of the same forward (gather, softmax, PV) on the same bf16 inputs, with this
 package's own forward supplying out / lse exactly as training does.  Gate per output:
-max|g - g64| / max|g64| <= 1e-2 (dq, dkv).  R-B6 repeat x5 (bit-equal: the composition is
-deterministic though the rule does not require it).  R-B7 pads: K-1 / 1 / 0 valid slots, a key no
+max|g - g64| / max|g64| <= 1e-2 (dq, dkv).  R-B6 repeat x5 (bit-equal: the backward is
+run-to-run deterministic).  R-B7 pads: K-1 / 1 / 0 valid slots, a key no
 query selected gets exact zeros.  R-B3 batch composition (dq of row t alone == inside the batch).
-The no-atomics gate is the SASS scan in tools/scan_bwd_sass.py (README "Step 10").
+The no-atomics gate is the SASS scan in deepseek_v41_cache_sm100/tests/test_sass_cpu.py.
 """
 
 from __future__ import annotations

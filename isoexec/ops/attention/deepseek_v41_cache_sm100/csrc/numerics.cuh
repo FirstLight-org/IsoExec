@@ -15,7 +15,7 @@
 
 namespace v41 {
 
-// The V4.1 cache program (CACHE-SPEC: vLLM 0.33 FLASHMLA_SPARSE_DSV41 records). Every kind is FP8 E4M3 with a
+// The V4.1 cache program (vLLM 0.33 FLASHMLA_SPARSE_DSV41 records). Every kind is FP8 E4M3 with a
 // power-of-two (UE8M0) scale; they differ in the group width and in how the exponent is formed:
 //  * Q_FP8_B32_UE8M0      window KV, 32 per scale, BF16 input: e = exact ceil(log2(max(amax,1e-4) * fl(1/448)))
 //  * Q_FP8_B32_UE8M0_F32  compressed KV, 32 per scale, FP32 input (the RoPE output is not rounded to BF16):
@@ -57,7 +57,7 @@ __device__ __forceinline__ void rope_pair(float &a, float &b, float c, float s, 
     }
 }
 
-// ---- the V4.1 cache-record quantizer (port/CACHE-SPEC.md sections 1-3 and 6) ---------------------------
+// ---- the V4.1 cache-record quantizer ------------------------------------------------------------------
 template <int Q> struct QuantTraits;
 template <> struct QuantTraits<Q_NONE>            { static constexpr int G = 1;   static constexpr bool F32_IN = false; };
 template <> struct QuantTraits<Q_FP8_B32_UE8M0>     { static constexpr int G = 32;  static constexpr bool F32_IN = false; };

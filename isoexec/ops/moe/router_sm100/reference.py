@@ -1,5 +1,5 @@
-"""Torch programs for the two routing names, operation for operation the kernel's (DESIGN.md
-"Numerical program"), plus a float64 twin and the semantic references they are gated against.
+"""Torch programs for the two routing names, operation for operation the kernel's (``csrc/select.cuh``), plus a
+float64 twin and the semantic references they are gated against.
 
 ``route_reference`` IS the declared program: run on CUDA tensors it is bit-equal to
 ``ops.route_select_only`` (Gate 2) -- every rounding site is one torch fp32 op in the kernel's
@@ -10,8 +10,8 @@ every candidate gets one int64 sort key ``(allowed, key, -id)`` whose integer or
 order, so ``torch.sort``'s stability and its treatment of ``-0.0`` cannot enter.
 
 On CPU the scores come from torch's CPU ``exp``/``log1p``, which need not be CUDA's ``expf``/
-``log1pf`` to the last bit; the CPU lane therefore gates SELECTION against the semantic references
-(on the same CPU scores) and leaves weight bit-equality to the GPU lane.
+``log1pf`` to the last bit; the CPU tests therefore gate SELECTION against the semantic references
+(on the same CPU scores) and leave weight bit-equality to the GPU tests.
 
 Semantic references:
 
@@ -199,7 +199,7 @@ __all__ = ["GROUPED", "SQRTSOFTPLUS", "deepgemm_mega_gate", "group_scores",
 def route_backward_reference(dp, x, router_w, logits, *, routing, top_k, n_group=1, topk_group=1,
                              expert_bias=None, routed_scale=1.0, num_shared=0, mask=None,
                              seg_t=None):
-    """The declared backward, op for op (DESIGN.md "Backward"); bit-equal to ops.route_backward on
+    """The declared backward, op for op (``csrc/backward.cu``); bit-equal to ops.route_backward on
     CUDA. Returns (dx bf16, dw fp32, dl fp32 [T, k], idx int32 [T, k+S])."""
     T, E = logits.shape
     if seg_t is None:

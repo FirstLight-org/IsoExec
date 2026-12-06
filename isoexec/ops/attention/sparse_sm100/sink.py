@@ -1,15 +1,15 @@
 """Explicit learned-sink sparse-attention training path, ``sm100_sparse_sink_v1``.
 
-The frozen attention leaf exports its raw FP32 numerator/denominator. A new root
+The frozen attention leaf exports its raw FP32 numerator/denominator. The sink root
 adds exp(sink[h]) to the denominator before the sole BF16 output rounding.
 The returned natural-log normalizer includes the sink and is not differentiable.
-Backward uses ``sm100_sparse_sink_bwd_v2``: the existing no-atomic
+Backward uses ``sm100_sparse_sink_bwd_v2``: the no-atomic
 attention backward recomputes Delta from FP32 scores and dP rather than the
 BF16-rounded output, avoiding cancellation error for nearly one-hot rows.
-The forward leaf and its accumulator recipe are unchanged;
-its new sink gradient owns each head and visits tokens in ascending order.
+The forward leaf and its accumulator recipe are the no-sink recipe's;
+the sink gradient owns each head and visits tokens in ascending order.
 
-This is an experimental native path, not an op-table promotion. Lists must be
+This is an experimental native path, not registered in the op table. Lists must be
 strictly ascending with trailing -1 pads. Inputs and sink logits must be finite.
 """
 from __future__ import annotations

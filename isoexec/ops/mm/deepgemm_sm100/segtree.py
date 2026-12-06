@@ -31,7 +31,7 @@ NOSWAP = (512, 1)
 
 #: Leaf trees with the fold's counter partials in the registers of two epilogue warpgroups (vendored kernel
 #: ``sm100_fold_leaf_pair_regs`` / ``sm100_store_cd_leaf_regs``): tensor memory then holds the leaf ring only.
-#: Storage location only, the same tree nodes; opt-in (ISOEXEC_DEEPGEMM_LEAF_REGS=1) until measured.
+#: Storage location only, the same tree nodes; opt-in (ISOEXEC_DEEPGEMM_LEAF_REGS=1).
 LEAF_REGS = __import__("os").environ.get("ISOEXEC_DEEPGEMM_LEAF_REGS", "0") == "1"
 
 

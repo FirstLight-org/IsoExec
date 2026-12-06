@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// glm_kpool_sm100: the ABSORBED program's own kernels (recipe sm100_glm_kpool_abs_v1, README section 8).
+// glm_kpool_sm100: the ABSORBED program's own kernels (recipe sm100_glm_kpool_abs_v3, README section 3).
 //
 //   canon      table [R, S] (absolute key positions, -1) -> ascending, de-duplicated global latent rows
 //              (a membership bitmap compacted in order: set semantics)
-//              [R, KCAP] with trailing -1 (dsa_sm100's list contract), base[r] + position.
+//              [R, KCAP] with trailing -1 (sparse_sm100's list contract), base[r] + position.
 //   head_gemm  Y[r, h, n] = bf16( sum_k X[r, h, k] W_h(k, n) ): one mma.sync m16n8k16 chain per output
 //              element over k (ascending 16-steps from zero) -- a pure function of the row's own X and the
 //              weight, so the absorption is batch-invariant (placement invariance of mma.sync).
@@ -23,7 +23,7 @@ namespace glm_kpool {
 // ------------------------------------------------------------------------------------------------ canon
 // Set semantics: the members of [lo, hi) become bits of a shared-memory bitmap over [min, max] (in chunks
 // of CANON_BITS), and the bitmap is compacted in ascending order by a block scan.  The OR is an integer
-// shared-memory atomic (order-free, exact), the same pattern as attn.cu's bitmap_kernel.
+// shared-memory atomic (order-free, exact).
 constexpr int CANON_THREADS = 256;
 constexpr int CANON_N = 4096;                  // max table width
 constexpr int CANON_PER = CANON_N / CANON_THREADS;

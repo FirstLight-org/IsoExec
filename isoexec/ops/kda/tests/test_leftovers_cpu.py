@@ -1,6 +1,6 @@
 """Dead code and test helpers of the KDA packages (no GPU, no build).
 
-One shared test-helper module (the two packages' copies had diverged), no dead ``dtype``/``device`` dicts, no
+One shared test-helper module, no dead ``dtype``/``device`` dicts, no
 compile-time knob whose every other value is wrong, an import-builds-nothing check that can fail, and SASS gates that
 skip cleanly without the CUDA toolchain.
 """
@@ -50,14 +50,14 @@ def test_no_function_builds_a_dict_it_never_reads_cpu():
 
 def test_the_decode_state_pipeline_depth_is_not_a_knob_cpu():
     src = (KDA / "glm_sm100" / "csrc" / "decode_rec.cu").read_text()
-    assert "KDA_NSTAGE" not in src                         # no -D override: any value but 2 was wrong
+    assert "KDA_NSTAGE" not in src                         # no -D override: any value but 2 is wrong
     assert re.search(r"constexpr int NSTAGE = 2\b", src)
     assert 'static_assert(NSTAGE == 2' in src
 
 
 def test_the_import_check_can_fail_cpu():
     """``assert_imports_build_nothing`` fails when an import fills an extension cache (here with a fake build, so
-    nothing is compiled); the ``sys.modules`` check it replaced could not, since the module never enters it."""
+    nothing is compiled); a ``sys.modules`` check could not, since the module never enters it."""
     from isoexec.ops.kda.tests._fixtures import assert_imports_build_nothing
 
     assert_imports_build_nothing("import isoexec.ops.kda.glm_sm100.engine")

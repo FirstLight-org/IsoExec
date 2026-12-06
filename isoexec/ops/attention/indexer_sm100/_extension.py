@@ -1,5 +1,5 @@
 """Build and load the indexer_sm100 extensions (lightning indexer, index logits, top-k) under the SM100 numerical
-profile of attention/sparse_sm100 (the same flags, in the same order; the two packages were one until the split).
+profile of attention/sparse_sm100 (the same flags, in the same order).
 
 The profile is mla_sm100's, verbatim: ``build_cache.NUMERICS_FLAGS``
 (``--ftz=false --fmad=false``) then ``--ftz=true -DNDEBUG --prec-div=false`` -- the later

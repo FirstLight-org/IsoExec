@@ -72,10 +72,10 @@ def segment_count_by_policy(K: int, dtype_name: str = "bf16") -> int:
 REDUCER_BLOCK = 16
 
 # --- the hardware specifications of the K-major wgmma reducer (rule 3 of the schedule policy) ---------------
-# NOT MEASURED on an H100 yet. The policy gives a reducer without specifications G = 1 (one segment per shard),
-# which is what every schedule below is until an H100 session registers them: min_segment (the shortest segment
-# worth a partial result of its own), max_segments (partial results the kernel holds for one output; the tree
-# kernels compile 1, 2, 4 and 8) and the occupancy behind p.
+# None are registered for H100, and the policy gives a reducer without specifications G = 1 (one segment per
+# shard), so every schedule below is one segment per shard. The unregistered specifications are min_segment (the
+# shortest segment worth a partial result of its own), max_segments (partial results the kernel holds for one
+# output; the tree kernels compile 1, 2, 4 and 8) and the occupancy behind p.
 REDUCER_SHORTEST: int | None = None
 REDUCER_SEGMENT_CAP: int | None = None
 

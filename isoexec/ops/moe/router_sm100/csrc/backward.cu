@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The router backward (DESIGN.md "Backward"): no library GEMM, no atomics on a value, every
-// reduction a declared order.
+// The router backward: no library GEMM, no atomics on a value, every reduction a declared order.
 //
 //   bwd_select   one warp per token: the FORWARD's selection core recomputed from the logits (so the
 //                selection, the rank order and D are the forward's bits), then the scalar backward of

@@ -1,4 +1,4 @@
-"""Row-count contract of a padded PIECEWISE engine step (defect 17): vLLM builds the attention metadata of a breakable
+"""Row-count contract of a padded PIECEWISE engine step: vLLM builds the attention metadata of a breakable
 PIECEWISE step for its scheduled tokens while the model inputs are padded to the graph size. The step is its real
 tokens: every per-token tensor of ``EngineStep`` has the metadata's row count, equal to the unpadded step's values;
 the step is not a captured decode bucket; the attention runs on the real rows and the padding rows' output is zero."""

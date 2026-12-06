@@ -77,7 +77,7 @@ __global__ void probe_kernel(const bf16 *a0, const bf16 *b0, const bf16 *a1, con
 #endif
 }
 
-// round 4: the same two steps with tcgen05.mma.ws (weight-stationary, full rate at M = 64), dumping the
+// The same two steps with tcgen05.mma.ws (weight-stationary, full rate at M = 64), dumping the
 // RAW accumulator (128 lanes x 64 columns) so the test can recover the D layout and compare bits.
 __global__ void probe_ws_kernel(const bf16 *a0, const bf16 *b0, const bf16 *a1, const bf16 *b1, float *d, int steps) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -174,7 +174,7 @@ torch::Tensor mma_probe(const torch::Tensor &a0, const torch::Tensor &b0, const 
 }
 
 // ---------------------------------------------------------------------------------------------------
-// round 5: a K = 16 n chain (n k-steps, n % 4 == 0) of S = A.B^T, M = N = 64, into ONE fp32 accumulator,
+// A K = 16 n chain (n k-steps, n % 4 == 0) of S = A.B^T, M = N = 64, into ONE fp32 accumulator,
 // issued in one of several forms; the raw accumulator is dumped (128 lanes x 64 columns) and the test
 // compares bits after undoing the layout:
 //   mode 0: non-ws SS, one chain                     mode 1: non-ws SS, split n/2 + n/2 (second part accumulates)

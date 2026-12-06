@@ -35,7 +35,7 @@ def logit_segments(hidden: int) -> int:
 LOGIT_MERGE = "balanced_tree_lower_left"
 LOGIT_CHAIN = "tcgen05.mma.cta_group::1.kind::f16 bf16xbf16->fp32, K=16/instr, h ascending"
 
-#: The table contract both consumers read (moe_sm100 dispatch, moe_fp8_sm100 SPEC §3.3).
+#: The table contract the moe_sm100 dispatch reads.
 TABLE_SLOT_ORDER = "ascending_global_expert_id"
 TABLE_DTYPES = ("int32", "fp32")
 #: Rule 2 of the schedule policy: one segment per selected expert, a chain in ascending expert id from +0.

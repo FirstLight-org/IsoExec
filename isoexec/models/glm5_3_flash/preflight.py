@@ -271,8 +271,8 @@ def check_prebuilt(rep, root: Path | None, labels=PREBUILT_LABELS, jit_required=
             rep.ok("PREBUILT_JIT", f"{len(dg)} DeepGEMM kernels and {len(tri)} Triton kernels recorded and intact")
 
 
-#: the FP8 kernel's list of DeepGEMM signatures of the FP8 projection / MoE kernels for one declaration (their
-#: ``run/prebuilt_keys*.json``: {"deployment": declaration, "keys": [...]}), copied into the store under this name
+#: the FP8 kernel's list of DeepGEMM signatures of the FP8 projection / MoE kernels for one declaration
+#: (``{"deployment": declaration, "keys": [...]}``), copied into the store under this name
 FP8_KEYS = "glm_fp8_keys.json"
 
 
@@ -352,7 +352,7 @@ def check_memory(rep, geom, dep, inv: dict, max_tokens_per_gpu: int, side: str =
 
 #: PRIVATE pools (the shared pool uses ``EXCHANGE_POOL_MODEL``):
 #: device memory of the captured exchange graphs of the engine's EP decode path per row of per-peer capacity
-#: (measured, ``scripts/k_capture.py``, engine TP 8 / EP 8, the 51 capture sizes of 512 seats: the 256 graphs of one
+#: (measured at engine TP 8 / EP 8, the 51 capture sizes of 512 seats: the 256 graphs of one
 #: MoE layer and rank -- 30,040 capacity rows over all ladders -- hold 40.8 GiB of private pools; the seven graphs
 #: of size 512 alone, 1,488 rows, 1.84 GiB: small graphs carry a fixed part, so the layer total is the calibration).
 EXCHANGE_GRAPH_BYTES_PER_ROW = int(40.8 * 2 ** 30 / 30040)
@@ -367,9 +367,9 @@ def capture_sizes(max_num_seqs: int) -> list:
 
 
 #: THE MODEL of ONE rank's shared exchange pool, fitted to EXACT measurements of the pool
-#: (``scripts/aa_pool.py``: the allocator's own segments of the pool's token, ``graphs._pool_stats``; README "The
-#: pool model" has the table and the fit). Reserved bytes of the pool after its captures, LARGEST CAPTURE SIZE
-#: FIRST (vLLM's order; the FP8 kernel's ladder is captured largest capacity first by ``graphs.Rungs``):
+#: (the allocator's own segments of the pool's token, ``graphs._pool_stats``). Reserved bytes of the pool after
+#: its captures, LARGEST CAPTURE SIZE FIRST (vLLM's order; the FP8 kernel's ladder is captured largest capacity
+#: first by ``graphs.Rungs``):
 #:
 #:     pool = fixed + per_row * X + per_program_row * P + per_layer * (L - 1) + per_rung * (R - 1) + per_size * (S - 1)
 #:
@@ -379,9 +379,9 @@ def capture_sizes(max_num_seqs: int) -> list:
 #: expert). ``L``: MoE layers, ``R``: rungs captured per MoE layer (over all capture sizes), ``S``: capture sizes.
 #: Coefficients: non-negative least squares over 76 points of 42 runs (EP 2 / 4 / 8; 1, 3, 6 and 20 MoE layers and
 #: the extended slice's own 3; the FP8 kernel's ladder, a ladder with a capacity every 4 rows and the full capacity
-#: alone; 1 to 51 capture sizes up to 512 seats; ``scripts/aa_fit.py``). ``residual``: the largest
+#: alone; 1 to 51 capture sizes up to 512 seats). ``residual``: the largest
 #: |measured - model| of the coefficients AS WRITTEN HERE over every measured point -- the pool after each capture
-#: size of each run, 354 points (``scripts/aa_residual.py``; 32.5 MiB) -- the model's error bar, ADDED to the model
+#: size of each run, 354 points (32.5 MiB) -- the model's error bar, ADDED to the model
 #: wherever it is used as a bound (``exchange_pool_bytes``). What the terms are worth: the two row terms carry the pool (dropping either
 #: leaves a residual above 84 MiB); ``per_size`` is 0; ``per_layer`` and ``per_rung`` are the least-squares share
 #: of ONE allocator step that is not linear in either: in the runs that differ only in the number of MoE layers the
@@ -393,7 +393,7 @@ def capture_sizes(max_num_seqs: int) -> list:
 EXCHANGE_POOL_MODEL = {"fixed": 38684016.4, "per_row": 59307.6, "per_program_row": 26399.5, "per_layer": 1212528.0,
                        "per_rung": 53274.4, "per_size": 0.0, "residual": 34045485}
 #: Pools of the step chains (vLLM's ONE pool over its capture sizes; measured 0.85 - 1.6 GiB for the largest size
-#: of 512 seats on models of 1 - 5 MoE layers, extrapolated in the README to about 9 GiB for 42): per MoE layer and
+#: of 512 seats on models of 1 - 5 MoE layers, extrapolated linearly to about 9 GiB for 42): per MoE layer and
 #: seat, plus a fixed part.
 STEP_POOL_BYTES_PER_SEAT_AND_MOE_LAYER = int(9 * 2 ** 30 / (512 * 42))
 STEP_POOL_FIXED = int(0.75 * 2 ** 30)

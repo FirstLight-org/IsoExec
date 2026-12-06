@@ -19,16 +19,17 @@ schedule only when every call starts at a multiple of 64 (`tests/test_relations_
 A second reducer exists (`kda/glm_rec_sm100`, per token, block 1). A deployment that wants it selects it explicitly
 (`schedule.select(schedule.TOKEN)`); its manifest differs and its state pool is refused by this package's engine.
 
-On this tree the package is the operator only: there is no GLM model, `isoexec.nn.GLMKimiDeltaAttention` or serving
-adapter, and the sections below that name them describe the tree the package was written on.
+The GLM-5.3-Flash model (`isoexec/models/glm5_3_flash`) builds its KDA layers on `engine.py` and `vllm_cache.py`.
+The `isoexec.nn` modules `GLMKimiDeltaRule` / `GLMKimiDeltaAttention` that `integration.py` binds as
+`backend="sm100"` are not part of this repository; the sections below that name them describe that binding.
 
-Status (2026-10-08): **implemented** — chunked prefill (varlen, initial/final fp32 state), backward
-(q, k, v, log-decay, beta, initial state, including gradients through the returned final state), the GLM
-layer composition bound as `backend="sm100"` on the public `isoexec.nn` modules (reference default
-unchanged), and **engine records anchored at absolute position 0**: rollout (chunked prefill split
-anywhere + one-token decode steps, any batch composition) is bit for bit the trainer's single
-whole-sequence forward, outputs and final state. Every RL row is below FLA, including the exact engine
-decode (0.97 / 0.84 / 0.82x FLA's fused recurrent decode at B = 256 / 512 / 1024; table below).
+The package implements chunked prefill (varlen, initial/final fp32 state), the backward (q, k, v,
+log-decay, beta, initial state, including gradients through the returned final state), the GLM layer
+composition bound as `backend="sm100"` (`integration.py`), and **engine records anchored at absolute
+position 0**: rollout (chunked prefill split anywhere + one-token decode steps, any batch composition) is
+bit for bit the trainer's single whole-sequence forward, outputs and final state. Every RL row is below FLA,
+including the exact engine decode (0.97 / 0.84 / 0.82x FLA's fused recurrent decode at B = 256 / 512 / 1024;
+table below).
 
 ```python
 from isoexec.ops.kda.glm_sm100 import ops
@@ -46,7 +47,7 @@ GLMKimiDeltaRule(backend="sm100")(q, k, v, log_decay, beta, h0, return_state=Tru
 GLMKimiDeltaAttention(cfg, backend="sm100", dtype=torch.bfloat16)(x)                     # full layer, autograd
 ```
 
-## Contract (unchanged)
+## Contract
 
 Core inputs: Q/K/log-decay `[batch, time, heads, key_channels]`, V `[batch, time, heads, value_channels]`,
 beta `[batch, time, heads]`, optional FP32 initial state `[batch, heads, key_channels, value_channels]`. Q/K
@@ -62,8 +63,7 @@ output = sum(state * Q[..., :, None], key_axis)
 The state stays FP32; outputs cast to the query dtype; decay is per key channel. Oracles: the eager
 equation `isoexec.nn.GLMKimiDeltaRule(backend="reference")` (`reference.recurrence` is the same equation in
 float64, differentiable) and the pinned upstream chunk oracle
-`tests/upstream_kda.py` (vendored from HuggingFace Transformers, Apache-2.0; see NOTICE). The temporary `backend="upstream"` FLA adapter is
-untouched. Geometry: GLM-5.3-Flash `linear_num_heads = 64`, `linear_head_dim = 128` (published_config);
+`tests/upstream_kda.py` (vendored from HuggingFace Transformers, Apache-2.0; see NOTICE). Geometry: GLM-5.3-Flash `linear_num_heads = 64`, `linear_head_dim = 128` (published_config);
 the kernels take any head count with K = V = 128, bf16 q/k/v, fp32 or bf16 log decay and beta.
 
 ## Numerical recipe (`csrc/recipe.cuh` is the contract; version 1)
@@ -97,7 +97,7 @@ starts at row 0); the arithmetic of every row is the same. Functional decode: `d
 
 ## Engine records (`csrc/record.cuh`, `ops.KdaState`)
 
-Per (slot, head), 189,456 bytes (`record_layout.py` mirrors `csrc/record.cuh`; the legacy record was 220,944): the
+Per (slot, head), 189,456 bytes (`record_layout.py` mirrors `csrc/record.cuh`): the
 boundary state S_c as three **state planes** (SH = rn(S_c) bf16 `[v][k]`, the operand image every step reads; SL =
 the low 16 bits of S_c's fp32 pattern; SC = one carry bit per element, mma-fragment order, so that
 `S_c = ((SH - SC) << 16) | SL` bit for bit), and the open chunk's rows [0, pos mod 64): k^, v
@@ -133,7 +133,7 @@ Engine decode execution (free; never enters the bits), two launches a step:
   whole inside each column), so the split needs no cross-CTA reduction and every element's chains are the
   ones the trainer evaluates. At a close it applies S_{c+1} = CHAIN64(kd^T, d; S·E(G_63)) to its slice.
 
-**Record size audit (189,456 B per (slot, head); vLLM's fp32 state is 65,536 B; the record this replaces was 220,944 B).**
+**Record size (189,456 B per (slot, head); vLLM's fp32 state is 65,536 B).**
 
 | Section | Bytes | Why it must be stored |
 |---|---|---|
@@ -187,9 +187,7 @@ rollout.
   (forward, decode, backward, layer stages). Every output element has one writer; weight-gradient
   reductions (dt_bias, A_log, norm weight) use fixed 256-row segments folded in ascending order.
 * Battery: `python -m pytest isoexec/ops/kda/glm_sm100/tests isoexec/ops/kda/tests -q` on an SM100 device
-  (CPU contract, SASS, GPU accuracy, relations, engine records). On the tree the package was written on,
-  with its engine / TP layer and public layer tests, the battery gave **84 passed, 1 skipped**; the skip
-  was the two-process NCCL test, which needs two GPUs and passed on two.
+  (CPU contract, SASS, GPU accuracy, relations, engine records).
 
 ## Accuracy vs float64 oracles (measured; tests gate fwd 1e-2/2.5e-2, bwd 2e-2/5e-2 rel-L2/max-rel)
 
@@ -203,7 +201,7 @@ rollout.
 | full GLM layer (bf16) vs float64 reference module: y, dx, all parameter grads | 5.8e-3, 7.1e-3, ≤ 1.6e-2 | — |
 | pinned upstream oracle (`upstream_kda.py`) | within the forward gate | |
 
-## Performance vs FLA 0.4.2 (temporary baseline)
+## Performance vs FLA 0.4.2
 
 One B200, provider order alternating per row,
 CUPTI per-iteration kernel-time sum, median of 10 (20 for engine decode; spread < 1%, engine decode
@@ -221,12 +219,11 @@ positions 640..703, so every open-chunk row and the chunk closes are in the medi
 | decode (functional dense one-token call) B=256 / 512 / 1024 | 387.1 / 758.7 / 1491.1 | 401.9 / 894.2 / 1800.9 | 0.96 / 0.85 / 0.83 |
 | fwd+bwd T=4096 / 8192 / 16384 | 3148.9 / 6192.1 / 12272.7 | 3619.4 / 7077.7 / 14051.6 | 0.87 / 0.87 / 0.87 |
 
-Round history: round 2 had the exact engine decode at 1.79 / 1.60 / 1.58x and
-the record-aware chunk kernels costing 5-8% on the trainer forward; round 3 recovers the latter with the
-`REC` instantiations (trainer forward back to round 1's 0.79-0.82) and brings the engine decode under FLA.
+The `REC` instantiations keep the record and carry paths out of the trainer forward, which a record-aware
+instantiation would slow by 5-8%.
 Engine decode split at B=256 (kernel µs): row kernel ~185, state pass ~192. Both are latency bound, not
 bandwidth bound (~1.4 GB a step at B=256 against a measured 6.5-7 TB/s): the state pass reads S^ only
-(537 MB) in 171 µs at j = 0. Tried and rejected (slower): programmatic dependent launch between the two
+(537 MB) in 171 µs at j = 0. Slower alternatives, not used: programmatic dependent launch between the two
 kernels, 3- and 4-stage state pipelines, a producer warp for the state prefetch, and one mma carrying both
 the w and qg rows (a single dependent chain per warp).
 
@@ -248,30 +245,30 @@ Q/K/V causal width-4 SiLU convolutions on `gdn.conv_sm100` (its equation is GLM'
 current, SiLU, one bf16 rounding; bf16 activations with fp32 weights are supported in both directions),
 the bounded forget gate `lb·sigmoid(e^{A_log}(f + dt_bias))` (fp32), sigmoid beta (bf16 boundary), the KDA
 core, and the sigmoid-gated RMS output (`csrc/layer.cu`, fwd + bwd, deterministic segmented weight
-gradients). Outside this package only `isoexec/ops/kda/__init__.py` names it; the GLM model module that
-accepts `backend="sm100"` is not in this tree.
+gradients). The `isoexec.nn` module that accepts `backend="sm100"` is not part of this repository; the
+GLM-5.3-Flash model composes the layer through `engine.py`.
 
 ## Tensor parallelism and the engine layer (`engine.py`)
 
 `engine.forward(shard, x, batch, pool)` is the inference composition of one GLM KDA layer on packed tokens
 `[T, hidden]`, for engines (vLLM / SGLang) and Megatron-style TP. Mutable cache execution is
-inference-only. Functional whole-sequence execution has a new native autograd binding
-(`engine_training.py`, validation pending as of 2026-10-09); the older module composition
-(`integration.py`, `backend="sm100"`) remains a distinct forward program.
+inference-only. Functional whole-sequence execution has a native autograd binding
+(`engine_training.py`); the module composition (`integration.py`, `backend="sm100"`) is a distinct
+forward program.
 
 **Engine training contract.** The trainer evaluates all eight leaves on one rank and uses
-`shard_layer(module, trainable=True)` on each forward. Serving forward calls are unchanged:
-chain projections and the fixed FP32 eight-leaf tree round once to BF16. Backward calls the
+`shard_layer(module, trainable=True)` on each forward. Serving forward calls keep the chain
+projections and the fixed FP32 eight-leaf tree, rounded once to BF16. Backward calls the
 native convolution, KDA recurrence, gate and norm bindings. Projection gradients are dense
 BF16 `dY @ W` and `dY.T @ X` through `mm_sm100/general`; any backward reduction width not
 multiple of 64 receives paired zero padding for that native ABI. Its segmentation may depend
 on token count, as permitted for backward. Distributed backward and mutable-cache backward
-are explicitly refused. No new CUDA arithmetic or forward recipe is introduced.
+are explicitly refused. The binding adds no CUDA arithmetic and no forward recipe.
 
 GLM native `programs="engine"` also binds chain KV decompression and the checkpoint FP8
-leaf-tree output projection for training. The FP8 master gradient follows the existing
+leaf-tree output projection for training. The FP8 master gradient follows the
 `glm_clamped_fp8_master_dense_surrogate_v1` convention: BF16 master weights supply dX and
-unquantized BF16 inputs supply dW; quantization is straight-through. The forward still
+unquantized BF16 inputs supply dW; quantization is straight-through. The forward
 encodes the master and executes the frozen leaf-tree recipe. Training rebuilds live weight
 views/copies for gradient and no-grad scoring. After serving weight sync, call
 `NativeModel.refresh_engine_shards()` (or `engine.refresh_shard` for an adapter-owned shard)
@@ -279,11 +276,11 @@ before graph replay; refresh preserves captured tensor addresses. Adapter-specif
 shards must be refreshed at that same boundary.
 
 Its validation gates (projection float64 oracles, frozen-forward bitwise equality, repeated gradients,
-post-update weights, and a complete layer float64 gradient oracle using the existing tolerances) belong to
-the GLM model, which is not in this tree. GPU results are pending; the presence of these bindings is not a
-validated engine/trainer identity claim. The existing KDA, convolution and general GEMM SASS
-gates apply to the exact binaries used by this backward. Full-model post-optimizer identity
-and engine program/tag transport remain separate required gates.
+post-update weights, and a complete layer float64 gradient oracle using the package's tolerances) belong to
+the GLM model's native binding, which this repository does not ship; these bindings alone are not an
+engine/trainer identity claim. The KDA, convolution and general GEMM SASS gates apply to the exact
+binaries used by this backward. Full-model post-optimizer identity and engine program/tag transport are
+separate gates.
 
 **Head sharding (TP = 1, 2, 4, 8).** `shard_layer(module, rank, world)`: rank r owns heads
 `[r H/t, (r+1) H/t)`. Column-parallel (weight rows): q/k/v projections and their depthwise convolutions
@@ -311,7 +308,7 @@ the output-norm weight. Row-parallel: o_proj (columns of its weight).
   `KdaStatePool(..., records=, conv=)`.
 - q/k/v conv windows in vLLM's dim-first layout `[slots, 3 H_l 128, 3]`, model dtype.
 - `state_shapes(world, H)` / `state_dtypes()` mirror vLLM's `MambaStateShapeCalculator.kda_state_shape`.
-  The recurrent state is the record, not a `[H, 128, 128]` fp32 tensor: 2.89x the bytes (3.37x before the state planes). It carries the
+  The recurrent state is the record, not a `[H, 128, 128]` fp32 tensor: 2.89x the bytes. It carries the
   open chunk, which is what makes rollout == trainer bitwise.
 
 **Batches.** `EngineBatch(cu_seqlens, state_indices, has_initial_state, decode, null_block_id)`;
@@ -324,7 +321,9 @@ the output-norm weight. Row-parallel: o_proj (columns of its weight).
   fixed launch shapes; padded lanes are named by `null_block_id` (vLLM's `NULL_BLOCK_ID`) or a negative
   slot, and touch no state. It is CUDA-graph capturable.
 
-**Relations (bitwise).** Measured by the engine-layer tests of the GLM model, which are not in this tree:
+**Relations (bitwise).** Measured by engine-layer tests of the `isoexec.nn` GLM layer, which this repository does
+not ship; `isoexec/ops/kda/tests/test_schedule_invariance_gpu.py` gates the TP-degree, engine-call == trainer
+forward and padded-lane relations on a composed test layer.
 
 | Relation |
 |---|
@@ -339,16 +338,13 @@ the output-norm weight. Row-parallel: o_proj (columns of its weight).
 Composition check: the engine layer at TP = 1 is within 1e-2 rel-L2 of the module's own `backend="sm100"`
 forward (cuBLAS projections, a different GEMM program).
 
-## Owed
+## Limitations
 
 1. Engine decode margin at B=256 is ~3% (0.97x); the B=256 step sits at the per-item latency of both
    kernels (see Performance).
-2. vLLM / SGLang model-file integration (the `KimiGatedDeltaNetAttention`-style wrapper that owns the
-   layer's kv_cache tensors and calls `engine.forward`) is not written. `engine.py` is the seam it calls.
-   Speculative multi-token decode is not served.
+2. SGLang model-file integration (the `KimiGatedDeltaNetAttention`-style wrapper that owns the layer's
+   kv_cache tensors and calls `engine.forward`) is not written; `engine.py` is the seam it would call, as the
+   GLM-5.3-Flash model (`isoexec/models/glm5_3_flash`) does for vLLM serving. Speculative multi-token decode
+   is not served.
 3. FP8-checkpoint projections under TP: the mm seam's per-leaf FP32 GEMM (declined here).
 4. Registry: declared in `spec.py` (`kda.glm` / `sm100_kda_v1`); there is no central `kda` family table.
-
-## Cleanup-preserved development conclusion
-
-README records fixed recurrence recipe, engine state records, bitwise relations, FP64 accuracy and FLA 0.4.2 temporary-baseline measurements; trainer and engine backward are separate source paths. This records the historical experiment conclusion while standalone runs, logs and tuning scripts are removed. Existing numerical contract and measured tables above remain the source of detailed conditions; production selection is governed by the current resolver/model route.

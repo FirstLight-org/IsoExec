@@ -1,8 +1,8 @@
 """Every ``_MmFn`` provider leaves the autograd context as the shared ``_MmFn.backward`` reads it.
 
-``_SM100Mm`` (``ops/mm/sm100.py``) overrides ``forward`` to call the sm100 GEMM; it once saved only ``(x, w)``,
-and the shared backward then raised ``AttributeError: ... no attribute 'wsink'`` on every trainer backward
-through ``mm_linear``. These run each provider's forward and the shared backward on CPU, with the provider's
+``_SM100Mm`` (``ops/mm/sm100.py``) overrides ``forward`` to call the sm100 GEMM; a provider forward that saves
+only ``(x, w)`` makes the shared backward raise ``AttributeError: ... no attribute 'wsink'`` on every trainer
+backward through ``mm_linear``. These run each provider's forward and the shared backward on CPU, with the provider's
 kernel replaced by ``torch.mm`` (the context is what is under test, not the kernel's bits).
 """
 

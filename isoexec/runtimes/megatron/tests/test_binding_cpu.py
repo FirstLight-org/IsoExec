@@ -300,7 +300,7 @@ def _two(first, second):
 @pytest.mark.parametrize("side", ["trainer", "engine"])
 def test_package_components_place_once_beside_a_release_moe(monkeypatch, side):
     """Under a placement a package's own component places itself; the release MoE and its children bind
-    exactly as before (nothing placed twice, the same resolved ops)."""
+    exactly as they do without it (nothing placed twice, the same resolved ops)."""
     from isoexec.runtimes.vllm import _binding as engine
 
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")

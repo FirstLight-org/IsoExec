@@ -1,6 +1,6 @@
 """Geometry of the replicated-input BF16 MegaMoE at every engine EP degree (no GPU).
 
-The production engine is TP8/EP8 (36 experts per rank); the lanes that run on fewer cards measure EP2/EP4. These
+The production engine is TP8/EP8 (36 experts per rank); deployments on fewer cards run EP2/EP4. These
 checks mirror the kernel's compile-time constraints (``sm100_bf16_mega_moe.cuh``, replicated mode) for the GLM-5.3
 geometry at EP 1..8, the host row partition and chunking, and, with ``ISOEXEC_MEGA_COMPILE_TEST=1`` and a CUDA
 toolkit, compile the EP8 / EP4 / EP2 kernel instantiations offline so the static assertions themselves run.

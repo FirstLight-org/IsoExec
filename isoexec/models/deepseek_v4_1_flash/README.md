@@ -47,9 +47,9 @@ calls); one decoder global KV and index-key cache plus the boundary layer's wind
 request lifetime, every token); the window KV of decoder layers after the boundary (decoder-segment lifetime:
 rebuilt by every replay, never prefix-cached); the segment start; the Engram token history. Top-k, the
 candidate pool, mHC carries and routing never cross calls. Positions are absolute and no state assumes one
-rank holds a whole sequence (context parallelism is admitted later; `admission.CONTEXT_PARALLEL` until then).
+rank holds a whole sequence (context parallelism itself is refused: `admission.CONTEXT_PARALLEL`).
 
-Arithmetic: BF16 weights and activations; FP8 cache records as `port/CACHE-SPEC` (window and compressed KV as
+Arithmetic: BF16 weights and activations; FP8 cache records (window and compressed KV as
 528-byte records, FP8 index keys) with the trainer applying the same quantize/dequantize; index queries are
 FP8 as vLLM's engine quantizes them, through the same op on the trainer. The recipe gives the indexer no
 gradient (SkyRL's Megatron V4.1 selects top-k under `no_grad` on detached `qr` / `x`, and freezes the indexer
@@ -217,7 +217,7 @@ Engram residual, FP32 head root).
   runs row-wise through the embedding, boundaries, Engram, MoE and head. The Engram hash restarts at
   each sequence; the attention runs on the right-padded `[sequences, longest]` view of the rows
   (`training.SequenceRows`, a gather each way) and the cross-row state stays in that view. The
-  logits of a sequence are bit for bit the validated trainer's padded batch.
+  logits of a sequence are bit for bit those of the padded batch.
 - Trainable: every BF16/FP32 parameter except the indexer and the router's selection biases
   (`training.trainable`); the Engram FP8 tables are frozen checkpoint buffers held in host memory
   and read through a device mapping, as on the engine (`bind_trainer_state`, after loading; each

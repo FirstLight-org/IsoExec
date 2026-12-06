@@ -6,9 +6,9 @@ and DSA (V3.2 / GLM-5). Sub-ops, each with its own recipe id (``sparse_sm100.spe
 ``deepseek_v41_cache_sm100.spec.SUB_RECIPES``): index scores (``indexer``: the FP32 tree; ``index_logits``:
 DeepGEMM's SM100 MQA logits), the top-k (``topk``), and the indexer backward (``indexer_bwd``).
 
-Moved out of ``sparse_sm100`` without any arithmetic change. Still shared with it: the constants (``sparse_sm100.spec``),
-the numpy references (``sparse_sm100.reference``), the test inputs (``sparse_sm100.tests._inputs``) and one kernel,
-``reduce`` of the sparse attention's backward extension, which ``indexer_bwd`` calls.
+Shared with ``sparse_sm100``: the constants (``sparse_sm100.spec``), the numpy references
+(``sparse_sm100.reference``), the test inputs (``sparse_sm100.tests._inputs``) and one kernel, ``reduce`` of the
+sparse attention's backward extension, which ``indexer_bwd`` calls.
 Exports load lazily and nothing here builds a kernel on import.
 """
 

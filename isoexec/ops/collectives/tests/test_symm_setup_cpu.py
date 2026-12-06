@@ -13,7 +13,7 @@ from isoexec.ops.collectives import symm_setup
 ROOT = Path(__file__).resolve().parents[3]          # .../isoexec
 #: The counted primitive symm_setup delegates to (pik's process-wide counter): the one other direct caller.
 COUNTER = "ops/collectives/pik/allreduce.py"
-#: Sites not yet on the entry point, each with its owner. A new direct rendezvous anywhere else fails the scan.
+#: Direct rendezvous sites exempt from the entry point (none). A new direct rendezvous anywhere else fails the scan.
 PENDING: dict = {}
 
 

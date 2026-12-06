@@ -4,18 +4,18 @@ The replicated kernel keeps two sets of per-launch ring signals (by launch-tag p
 previous launch used, for the next one. Every tile geometry (BLOCK_M, chosen from the per-rank row count) shares one
 ring of ``num_ring_tokens`` rows, so a small-BLOCK_M call uses more ring blocks than a large-BLOCK_M call has. The
 GLM-5.3 shape (288 experts, top-8, 4 ranks; ring 3840 rows) gives BLOCK_M 16 up to 360 rows (240 ring blocks, about
-72 used: one per local expert), 32 up to about 870 rows (120), 64 above (60) and 128 for 2048+ rows (30). A call of
-<= 360 rows, then one large call, then another call of <= 360 rows (GRPO with chunked prefill and an engine of ONE
-MoE layer: the 4-layer slice) left the first call's ring signals past the large call's ring blocks uncleared, and
-the third call read them: an early TMA read, an early L2 release, and an L2-ring-empty wait that never ends
-(``replicated combine timeout ... producers=... expected=...`` and a trap after 60 s).
+72 used: one per local expert), 32 up to about 870 rows (120), 64 above (60) and 128 for 2048+ rows (30). In a call
+of <= 360 rows, then one large call, then another call of <= 360 rows (GRPO with chunked prefill and an engine of ONE
+MoE layer: the 4-layer slice), the first call's ring signals past the large call's ring blocks must be cleared before
+the third call: a stale signal there means an early TMA read, an early L2 release, and an L2-ring-empty wait that
+never ends (``replicated combine timeout ... producers=... expected=...`` and a trap after 60 s).
 
 Checks, every call bitwise against the independently evaluated expert oracle:
 
 * ``sequence``: eager calls whose geometries alternate (1..256 rows, 129-256 included, between 554-4096-row calls),
   with routes that activate every expert (the most ring blocks per small call) and random routes;
 * ``graphs``: CUDA graphs captured at vLLM's sizes 1..256 replayed with padded rows (routes of the padding rows as
-  the router writes them, or no expert) between eager large calls, in the failing GRPO step order.
+  the router writes them, or no expert) between eager large calls, in a GRPO step order that reaches that sequence.
 
   torchrun --nproc-per-node 4 -m isoexec.models.glm5_3_flash.tests.bf16_replicated_mega_geometry_gpu
 """
@@ -34,11 +34,11 @@ from isoexec.ops.moe.deepseek_v41_sm100 import mega
 
 #: vLLM's cudagraph capture sizes of the GRPO recipe (max 256)
 CAPTURE_SIZES = (1, 2, 4, 8, 16, 32, 64, 128, 256)
-#: (rows, mode): the 11 engine steps of the failing GRPO run before the trap, then a 12th step of <= 256 rows
+#: (rows, mode): the 11 engine steps of a GRPO run that reach the stale-signal sequence, then a 12th step of <= 256 rows
 GRPO_STEPS = ((192, "graph"), (189, "graph"), (775, "eager"), (190, "graph"), (128, "graph"), (70, "graph"),
               (612, "eager"), (220, "graph"), (554, "eager"), (118, "graph"), (925, "eager"), (200, "graph"),
               (4096, "eager"), (64, "graph"), (2048, "eager"), (256, "graph"), (925, "eager"), (129, "graph"))
-#: eager calls: small (BLOCK_M 16), medium (32), large (64, 128) in alternation; the first three are the minimal repro
+#: eager calls: small (BLOCK_M 16), medium (32), large (64, 128) in alternation; the first three form that sequence
 SEQUENCE = (128, 925, 200, 1, 925, 256, 554, 129, 2048, 189, 4096, 7, 64, 925, 220, 612, 256, 1024, 190, 925, 128)
 
 

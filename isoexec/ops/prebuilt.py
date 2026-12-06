@@ -19,8 +19,8 @@ isoexec/prebuilt/ext``), holds ``<name>/<key>/{<name>.so, entry.json, .committed
 directory renamed into place after ``.committed`` is written, as ``deep_jit``'s ``DiskCache`` publishes JIT
 kernels). A hit imports the stored shared object directly (``importlib``, as torch's own loader does), so neither
 ninja nor the build directory is consulted and a checkout at another path, or another host with the same
-toolchain, reuses it. A miss builds exactly as before (``torch.utils.cpp_extension.load``, same arguments) and
-publishes the result.
+toolchain, reuses it. A miss builds exactly as a direct load does (``torch.utils.cpp_extension.load``, same
+arguments) and publishes the result.
 
 ``ISOEXEC_PREBUILT_DIR=<dir>`` also places the DeepGEMM JIT cache (``<dir>/dg-jit``) and the Triton cache
 (``<dir>/triton``) under the same root, so one directory is the whole prebuilt cache.
@@ -71,7 +71,7 @@ from isoexec.ops.prebuilt_env import (  # noqa: F401  (re-exported)
     triton_seal_point,
 )
 
-#: v2 (2026-11-20): toolchain identity extended (torch git version, nvcc host compiler, glibc, compiler env), the
+#: v2: toolchain identity extended (torch git version, nvcc host compiler, glibc, compiler env), the
 #: include-path environment hashed, uncovered headers refused. Every v1 entry is a MISS under v2 (the schema is a key
 #: input), never a hit.
 SCHEMA = "isoexec-prebuilt-v2"

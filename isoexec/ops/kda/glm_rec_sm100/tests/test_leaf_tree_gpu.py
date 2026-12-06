@@ -1,8 +1,7 @@
 """The vectorized o_proj leaf tree of the recurrent recipe's engine is the chunkwise package's leaf program.
 
-This is the one model-independent test of the source tree's ``test_engine_rec_gpu.py`` (the others build an
-``isoexec.nn.GLMKimiDeltaAttention``, which this tree does not have, and ``ops/`` may not import ``isoexec.nn``
-here). The composed layer of both reducers is covered by ``isoexec/ops/kda/tests/test_schedule_invariance_gpu.py``.
+The composed layer of both reducers is covered by ``isoexec/ops/kda/tests/test_schedule_invariance_gpu.py`` (tests
+under ``ops/`` do not import ``isoexec.nn``).
 """
 
 from __future__ import annotations

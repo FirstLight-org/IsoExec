@@ -100,7 +100,7 @@ def router_relations(ops, device):
         rv, ri = stable_topk(clean, k)
         # The declared program: amax, exp, the selected-set sum as the schedule policy's rule-2 chain
         # (ascending expert id, from +0), one IEEE divide. NOT ``softmax_rows`` (torch.sum's half fold in
-        # selection order), which was this kernel's v1 program and is still sm90's.
+        # selection order), the program of this kernel's v1 and of sm90.
         ev = torch.exp(rv - torch.amax(rv, dim=-1, keepdim=True))
         rp = (ev / selected_sum_reference(ev, ri)).contiguous()
         check(f"selection E={E} k={k}", torch.equal(idx, ri))
@@ -109,7 +109,7 @@ def router_relations(ops, device):
         # any visible error, so when it disagrees say WHICH tree the kernel implemented. Naming
         # the disagreement is what turns a failure into a one-line fix.
         check(f"probabilities E={E} k={k} bitwise", ok, _sum_shape_diagnosis(rv, probs, ri))
-        # accuracy against the fp64 softmax over the selected, old (half fold) and new (id chain) programs
+        # accuracy against the fp64 softmax over the selected, v1 (half fold) and v2 (id chain) programs
         ref64 = torch.softmax(rv.double(), -1)
         fin = torch.isfinite(ref64).all(-1) & torch.isfinite(probs).all(-1)
         if bool(fin.any()):

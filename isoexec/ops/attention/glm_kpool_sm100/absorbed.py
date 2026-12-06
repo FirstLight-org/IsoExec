@@ -73,7 +73,7 @@ def _check(q, latent, weight):
 
 # ------------------------------------------------------------------ fp8 latent cache
 def quantize_latent(latent):
-    """bf16 ``[S, 512]`` -> the V4.1 fp8 records ``uint8 [S, 528]`` (FL's V4.1 window-record quantizer, vLLM 0.33
+    """bf16 ``[S, 512]`` -> the V4.1 fp8 records ``uint8 [S, 528]`` (the V4.1 window-record quantizer, vLLM 0.33
     FLASHMLA_SPARSE_DSV41: scale = 2^ceil(log2(max(amax, 1e-4) * fl(1/448))) per 32 dims; per token, so a token's
     bytes do not depend on its neighbours)."""
     return _abs().quant_v41(latent.contiguous())

@@ -1,6 +1,6 @@
 """BF16 row operations and grouped backward GEMMs of the V4.1 experts, on base kernels and torch.
 
-PLACEHOLDER (BF16 kernel items, ``BF16-SCOPE``): the clamped-SwiGLU rows, their weighted backward and the
+The clamped-SwiGLU rows, their weighted backward and the
 grouped dgrad / wgrad run as torch elementwise ops and per-expert ``mm_sm100/general`` GEMMs. They are
 deterministic run to run (fixed launch configurations, no floating-point atomics), correct, and slow (a
 host sync for the expert row offsets and one GEMM launch per expert). Each states its program:

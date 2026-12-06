@@ -3,7 +3,7 @@
 ``build_cache.NUMERICS_FLAGS`` (``--ftz=false --fmad=false``) with nothing appended: the same
 profile ``channel_pool_sm100`` and ``quant/checkpoint_sm100`` are built with, which is what makes
 the fused pool and quantizer scalar graphs bit-equal to theirs (tests/test_rows_gpu.py proves it).
-Compile OUTSIDE a GPU lease; importing this module builds nothing.
+Importing this module builds nothing.
 """
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""The V4.1 cache program (port/CACHE-SPEC.md): the FP8 528 B window / compressed records and the FP8 index keys the
+"""The V4.1 cache program: the FP8 528 B window / compressed records and the FP8 index keys the
 engine stores == the quantize-then-dequantize values the trainer computes, bit for bit; the records equal the CPU
 statement of the quantizer; a record's bytes depend on its own row only (batch composition, chunking, repeat, CUDA
 graph); the sparse-attention leaf reading the records == the leaf reading the trainer's BF16 rows."""
@@ -81,7 +81,7 @@ def test_compressed_record_equals_qdq(n, ratio):
 
 
 def test_compressed_record_quantizes_the_fp32_rotation():
-    """The compressed record is not the window quantizer on BF16-rounded RoPE output (CACHE-SPEC D3/D11)."""
+    """The compressed record is not the window quantizer on BF16-rounded RoPE output."""
     n = 4096
     cfg, cos, sin, pos, pages, dest, _ = _case(n, 5, 2)
     x = _rows(n, 77, 2.0)
@@ -207,7 +207,7 @@ def test_leaf_on_records_equals_leaf_on_qdq_rows(H):
 
 def _log2f_edge_rows(cos, sin, limit=8):
     """Latent rows whose FP32 rotation puts the block maximum just above 448 * 2^k, where libdevice log2f returns
-    exactly k (CACHE-SPEC section 2): one pair (a, 0) at frequency j of position p, every other element 0, so the
+    exactly k: one pair (a, 0) at frequency j of position p, every other element 0, so the
     block maximum is fl(a * cos) exactly. Searched on the CPU over BF16 a in [2, 16) and every (p, j)."""
     from isoexec.ops.quant.checkpoint_sm100 import reference as qref
     a_all = torch.arange(0x4000, 0x4180, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).float()   # [2, 16)

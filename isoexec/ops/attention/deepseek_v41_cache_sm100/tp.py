@@ -181,7 +181,7 @@ class DistributedReducer:
         self.world = dist.get_world_size(group)
 
     def gather_sum(self, x):
-        """Same transport and tree as before; the rank-ordered roots land directly in one stacked
+        """The class's transport and tree; the rank-ordered roots land directly in one stacked
         ``[world, ...]`` FP32 buffer (``all_gather_into_tensor``), so neither the per-rank copy-out of a
         tensor-list gather nor the stacking copy runs (graph glue)."""
         if x.dtype != torch.float32 or self.world == 1:

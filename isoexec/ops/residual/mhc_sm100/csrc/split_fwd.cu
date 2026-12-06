@@ -6,7 +6,7 @@
 //   tail_kernel     K2: per row, fixed-order tree over the slices, rstd, scalar tail (pre/post/comb)
 //   collapse_kernel K3: out[row][h] = bf16(sum_s pre[s] * x[s][h])
 //
-// NUMERICAL PROGRAM (README "Numerical program"; everything here is a function of H only, never of T):
+// NUMERICAL PROGRAM (everything here is a function of H only, never of T):
 //  * Flat reduction index k = stream*H + h over n*H = 4H elements. A K1 CTA owns h-slice [c*Hs, (c+1)*Hs) of ALL four
 //    streams (Hs = H/32, NSL = 32 slices) for RT rows.
 //  * Leaf = one warp = one stream over the CTA slice. A leaf accumulates, in ascending h order, 16 elements per

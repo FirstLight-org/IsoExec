@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // mHC merge (GLM recipe): res[i][h] = post[i] * out[h] + sum_s comb[s][i] * x[s][h]  in the STREAM dtype.
 //
-// NUMERICAL PROGRAM (cast boundaries are part of the contract, README "Numerical program"):
+// NUMERICAL PROGRAM (cast boundaries are part of the contract):
 //   post_b = bf16(post), comb_b = bf16(comb)                       (cast at the merge)
 //   t1     = bf16(post_b[i] * out[h])                              (one rounded bf16 product)
 //   t2     = bf16( ((comb_b[0][i]*x0 + comb_b[1][i]*x1) + comb_b[2][i]*x2) + comb_b[3][i]*x3 )   (fp32, rounded each op)

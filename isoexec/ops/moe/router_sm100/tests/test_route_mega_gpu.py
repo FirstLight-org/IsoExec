@@ -28,7 +28,7 @@ def _same(got, want, what):
 
 
 def _ref(x, w, **kw):
-    """The two-launch tree program (the committed router before route_mega became the default), else the fused kernel."""
+    """The two-launch tree program (``route``'s path inside ``MEGA_SKIP``), else the fused kernel."""
     from isoexec.ops.mm.deepgemm_sm100 import segtree
     H = x.shape[1]
     segments = ops.declared_segments(H)
@@ -174,7 +174,7 @@ def test_graph_replay_is_eager():
 
 
 def test_default_route_is_the_tree_program_and_capture_falls_back():
-    """route() now takes route_mega outside MEGA_SKIP: still the tree program's bits at every row count; inside a
+    """route() takes route_mega outside MEGA_SKIP, with the tree program's bits at every row count; inside a
     capture an unwarmed (stream, T) takes the two-launch path (no compile in capture), with the same bits."""
     from isoexec.ops.mm.deepgemm_sm100 import segtree
     for T in (1, 8, 64, 128, 512, 2048, 8192):

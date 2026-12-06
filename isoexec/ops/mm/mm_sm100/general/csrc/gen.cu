@@ -159,9 +159,9 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(Problem p, const __gr
     cutlass::arch::fence_barrier_init();
   }
   // TMEM base handoff (mature reference: mm_sm100_leaf.cuh, "No sentinel"): the allocating warp writes the slot through
-  // tcgen05.alloc and the readers take it after a RELEASING + ACQUIRING barrier. The former form stored a 0xffffffff
-  // sentinel and then crossed a RELAXED cluster arrive, which orders no memory: a reader could load the slot before the
-  // sentinel store was visible and take the stale shared-memory word a previous kernel left there as the TMEM base
+  // tcgen05.alloc and the readers take it after a RELEASING + ACQUIRING barrier. A 0xffffffff sentinel store followed
+  // by a RELAXED cluster arrive is not enough, since that arrive orders no memory: a reader could load the slot before
+  // the sentinel store was visible and take the stale shared-memory word a previous kernel left there as the TMEM base
   // (tcgen05.ld "misaligned address" in the epilogue), and under cta_group::2 the pair's allocation can land in this
   // CTA's slot before its own sentinel store, which would then overwrite the base. Synchronization only: no numerics.
   if (warp == 2) {

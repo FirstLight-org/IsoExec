@@ -11,7 +11,7 @@ the launch's placement and refuses by name (``LaunchRefusal``, a ``checks.Refusa
 The transport rule it enforces is the placement rule of ``multinode``: a communicator whose members are one TP group
 lies on ONE host (NCCL counts one node) and, unless the launch relaxes it, uses an intra-node transport (P2P / NVLS /
 SHM, not the network); a communicator that crosses hosts is a pipeline edge (its members belong to one PP group) and
-uses the network the launch names (``NET/IB`` on the target cluster). Any other communicator that crosses hosts is
+uses the network the launch names (e.g. ``NET/IB``). Any other communicator that crosses hosts is
 refused: at TP x PP with one stage per host the PP edge is the only cross-host NCCL traffic.
 """
 from __future__ import annotations

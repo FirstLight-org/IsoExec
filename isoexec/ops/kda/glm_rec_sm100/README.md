@@ -1,10 +1,10 @@
 # GLM KDA on SM100, recurrent-everywhere recipe (`sm100_kda_rec_v1`)
 
-On this tree: the per-token reducer of `isoexec/ops/kda/schedule.py` (`TOKEN`, block 1, rule 1 of the schedule policy:
+The per-token reducer of `isoexec/ops/kda/schedule.py` (`TOKEN`, block 1, rule 1 of the schedule policy:
 segments of one token, one continued chain). It is not the default. A deployment selects it explicitly with
 `schedule.select(schedule.TOKEN)` and uses it for engine and trainer alike; its manifest differs from the chunkwise
 reducer's (`schedule.manifest`), and each engine refuses the other's state pool. The vLLM / SGLang selection keys and
-the adapter tests named below belong to the tree the package was written on and are not present here.
+the adapter tests named below are not part of this repository.
 
 Companion of `kda/glm_sm100` (CPR recipe `sm100_kda_v1`, the default and frozen). Prefill, decode and the trainer forward are the SAME per-token
 fp32 update; the state is only vLLM's regular KDA cache (fp32 `[slots, H, 128 (v), 128 (k)]` + the conv window). `csrc/recipe.cuh` is the contract.
@@ -35,15 +35,15 @@ CPR recipe (o < 1e-2). Same bits under torch 2.13 and 2.14.
 Decode, L2 flushed, us/step: B=1/4/16/64/256/512/1024 rec 4.1/6.5/15.7/51/167/327/651; vLLM native fused_recurrent 4.0/7.0/16.2/52/190/372/740; FLA 8.5/10.7/20/54/188/381/768.
 Prefill, ms (rec | FlashKDA (vLLM native GLM prefill) | Triton chunk_kda | FLA fused_recurrent), one sequence, H=32:
 T=256 0.13|0.05|0.65|0.41; 2K 0.91|0.15|0.68|3.8; 8K 3.6|0.49|1.55|16.0; 32K 14.3|1.8|5.3|64.1 (H=64: 32K 14.7|2.1|9.5|66.2).
-Batched: 64x256 tokens 2.5|0.55|2.8|6.1; 256x256 9.8|3.0|10.5|23.0; 16x2048 5.6|0.84|4.9|14.2. (Before the warp-specialized prefill kernel: 32K 33.6 ms.)
+Batched: 64x256 tokens 2.5|0.55|2.8|6.1; 256x256 9.8|3.0|10.5|23.0; 16x2048 5.6|0.84|4.9|14.2.
 Decode kernel = the flat one-token kernel; prefill kernel = warp-specialized (below). Same arithmetic, bit-identical (tested).
 
 ## Prefill kernel (execution only, bits unchanged)
 Sequential over tokens, parallel over heads, sequences and value columns, the fp32 state of a CTA's columns in registers. CTA = consumer warps
 (column groups x 8 lanes) + 2 producer warps (token parity): producers cp.async each token's rows (prefetch distance 3), prepare k^, q^, a, beta ONCE per CTA
-(not per column group) and publish them through a 4-stage shared-memory ring with named FULL/EMPTY barriers; consumers only run the update. Measured per
-token (clock64, one head): 1.5k cycles -> 0.6k. Shapes by work: N*H >= 64 -> (8 lanes, 4 columns/lane group, 64 columns/CTA), else (8, 2, 32). Packed FFMA2 instructions
-(bit-identical, `ops.PACKED`) and a reformulated output (o = dq + delta kq) were tried and are not faster.
+(not per column group) and publish them through a 4-stage shared-memory ring with named FULL/EMPTY barriers; consumers only run the update. Per
+token (clock64, one head) this takes 0.6k cycles, against 1.5k without the producer warps. Shapes by work: N*H >= 64 -> (8 lanes, 4 columns/lane group, 64 columns/CTA), else (8, 2, 32). Packed FFMA2 instructions
+(bit-identical, `ops.PACKED`) and a reformulated output (o = dq + delta kq) are not faster.
 
 ## Backward (csrc/bwd.cu, `ops.forward_train` / `ops.backward` / `ops.core`; engine layer under autograd)
 Deterministic, no atomics, may depend on T. `forward_train` is `forward` plus the fp32 state entering every 64th token (exec-only stores; o and state bitwise `forward`'s).

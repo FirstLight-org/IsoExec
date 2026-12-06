@@ -23,8 +23,8 @@ segment is the reducer's own fixed DAG, which depends only on a term's position 
                 (``csrc/common.cuh::wide_fold``): the same DAG read at lane 0.
 
 Two reducers differ only in the accumulators behind the cap (:data:`V1`, :data:`V2`). Which one a width runs is a
-BINDING, not a schedule: :data:`BINDING` lists the base tree's choice (``csrc/plan.h::fwd_recipe_default``) and is
-not changed here. The GDN gated out-norm always runs :data:`V1` (``launch_gated_fwd``); it is not stated further here.
+BINDING, not a schedule: :data:`BINDING` restates the choice ``csrc/plan.h::fwd_recipe_default`` makes; this module
+does not make it. The GDN gated out-norm always runs :data:`V1` (``launch_gated_fwd``); it is not stated further here.
 
 The backward's weight-gradient sum is over the rows of a call, has no contract, and is not scheduled by the policy.
 """

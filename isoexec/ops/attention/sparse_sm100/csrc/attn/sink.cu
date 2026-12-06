@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Explicit sm100_sparse_sink_v1 recipe; frozen no-sink root is unchanged.
+// IsoExec sparse_sm100: recipe sm100_sparse_sink_v1, the learned-sink root over the frozen no-sink group
+// tree, and the sink gradient.
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
@@ -61,7 +62,7 @@ __global__ void __launch_bounds__(128) sparse_sink_combine_kernel(const float *p
         }
         cnt = (cnt + 1) / 2;
     }
-    // Add a zero-value sink AFTER the unchanged group tree, BEFORE output rounding.
+    // Add a zero-value sink AFTER the no-sink group tree (combine.cu's), BEFORE output rounding.
     // Treat an empty attention row as the sink alone; never evaluate -inf - -inf.
     const float sink_log2 = sink[head] * (float)M_LOG2E;
     const bool empty = n[0].L == 0.0f;
@@ -80,7 +81,7 @@ __global__ void __launch_bounds__(128) sparse_sink_combine_kernel(const float *p
 // d_sink[h] = sum over rows t, ascending, of v[t, h] = -exp(sink[h] - lse[t, h]) * Delta[t, h], with
 // Delta[t, h] = out . dO in each lane's fma order and the xor tree.  The per-row terms are independent: one warp
 // per (t, h) computes v (sink_term_kernel); the sum over t is the same ascending fp32 chain per head
-// (sink_sum_kernel, one thread per head), so the bits equal the former one-warp-per-head loop.  No atomics.
+// (sink_sum_kernel, one thread per head), so the bits equal a one-warp-per-head ascending loop.  No atomics.
 __global__ void sink_term_kernel(const __nv_bfloat16 *out, const __nv_bfloat16 *dout, const float *lse,
                                  const float *sink, float *v, int64_t TH, int H) {
     const int64_t row = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;

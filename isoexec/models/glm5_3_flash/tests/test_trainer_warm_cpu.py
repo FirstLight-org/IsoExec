@@ -282,8 +282,8 @@ def test_the_seal_refuses_a_torch_extension_build_after_its_point(monkeypatch, t
 
 def test_the_glm_store_labels_include_every_extension_either_side_loads():
     """The prebuilt store a GLM-5.3 run builds (``prebuilt build --only <PREBUILT_LABELS>``) must hold the trainer's
-    GQA package (installed by every SM100 trainer process) and the BF16 MoE / MegaMoE / sampler extensions: a GRPO
-    smoke on a store without gqa_sm100 built it inside the trainer's install (77 s)."""
+    GQA package (installed by every SM100 trainer process) and the BF16 MoE / MegaMoE / sampler extensions: on a
+    store without gqa_sm100 the trainer's install builds it."""
     from isoexec.models.glm5_3_flash.preflight import PREBUILT_LABELS
     from isoexec.ops.prebuilt import EXTENSIONS
 

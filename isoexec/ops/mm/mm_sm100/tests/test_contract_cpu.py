@@ -37,7 +37,7 @@ def _deployed_weights():
     return sorted({(K, N) for N, K, _label in RL_CENSUS} | set(_MODEL_SITES))
 
 
-#: The audited model forward weights (K, N) at their deployed shard (README section 4.32).
+#: The audited model forward weights (K, N) at their deployed shard.
 _MODEL_SITES = (
     (4096, 64), (4096, 128), (5120, 512), (5120, 1280), (1280, 4096), (1536, 4096),
     (8192, 4096), (4096, 8192), (512, 32768), (1280, 32768), (6144, 25600), (4096, 154880),
@@ -391,7 +391,7 @@ def test_the_compiled_table_and_the_planner_name_the_same_configurations():
 # ------------------------------------------------------------ round 5: the collectives entry points
 
 def test_the_execution_alignment_is_the_umma_k_and_the_dispatch_alignment_does_not_move():
-    """Section 4.17 (d): an EXECUTION segment is any multiple of 16 (the reducer's block); the
+    """An EXECUTION segment is any multiple of 16 (the reducer's block); the
     production dispatch serves K % 256 == 0."""
     assert seg.EXECUTION_ALIGN == seg.REDUCER_BLOCK == 16
     assert seg.SEGMENT_ALIGN == 256
@@ -525,7 +525,7 @@ def test_installed_provider_refuses_unrecorded_recipes(monkeypatch, supported, h
 def test_the_general_kernels_k_schedule_is_the_schedule_policy():
     """``mm_sm100/general`` (the backward layouts): its segment count and length are rule 3 on the constants the
     kernel publishes (min_segment = 8192, max_segments 16 for an MN-major operand; nothing for K-major x
-    K-major), and that is the schedule the kernel has always run."""
+    K-major), and that equals the kernel's rule stated independently."""
     from isoexec.ops import schedule_policy as P
     from isoexec.ops.mm.mm_sm100.general import ops as G
 
@@ -535,7 +535,7 @@ def test_the_general_kernels_k_schedule_is_the_schedule_policy():
         want = P.reduce(K, b=64, min_segment=8192, p=P.workers(148, 1), max_segments=16)
         for layout in ((True, False), (False, True), (True, True)):
             assert G.schedule(K, *layout) == want and G.split_for(K, *layout) == want.G
-        # the rule the kernel ran before the policy: largest power of two <= 16 with K / S >= 8192, ceil-sized
+        # the kernel's rule stated independently: largest power of two <= 16 with K / S >= 8192, ceil-sized
         s = 1
         while s * 2 <= 16 and K // (s * 2) >= 8192:
             s *= 2

@@ -2,7 +2,7 @@
 
 The chunk reducer's state pass (forward, prefill), backward state pass, decode row kernel and ``record_state`` put one
 sequence (decode lane, slot) per row of grid axis y; the token reducer's kernel puts them on axis z. CUDA caps both
-axes at 65535, and a launch over the cap launches nothing: the output stays uninitialised. Each entry point now
+axes at 65535, and a launch over the cap launches nothing: the output stays uninitialised. Each entry point
 refuses such a call before it allocates or launches anything.
 
 No call here can reach a kernel: the extensions are replaced by a stub that raises on any use, and every tensor is on

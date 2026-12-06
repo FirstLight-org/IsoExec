@@ -205,7 +205,7 @@ def build(tiles: int, warps: int = 2, rotating_pv: bool = False, table_barrier: 
         g.arrive("table_ready")
     extra = []
     if tile_ready:
-        # round 3 (SPARSE_TILE_READY): two translators publish alternate tiles; a checker (warp 6) waits all
+        # SPARSE_TILE_READY: two translators publish alternate tiles; a checker (warp 6) waits all
         # of them and publishes check_done; gather and softmax wait tile_ready per tile, the epilogue
         # waits check_done
         for k in range(2):
@@ -303,7 +303,7 @@ def test_cpu_leaf_protocol_deadlock_free(tiles, sep):
 @pytest.mark.parametrize("sep", [True, False])
 @pytest.mark.parametrize("tiles", [1, 2, 3, 4, 5])
 def test_cpu_leaf_protocol_tile_ready(tiles, sep):
-    """Round 3's shipped schedules: per-tile table publication on the separate-raw fp8 schedule (sep=True)
+    """The kernel's schedules: per-tile table publication on the separate-raw fp8 schedule (sep=True)
     and on the 3-stage bf16 structure (sep=False)."""
     states, dead = build(tiles, sep=sep, tile_ready=True).search()
     assert dead is None, dead
@@ -356,6 +356,6 @@ def test_cpu_table_ready_is_a_visibility_barrier():
 def test_cpu_leaf_protocol_split_softmax_arrivals(tiles):
     """SM_SPLIT: four softmax programs arriving bar_p / bar_q (count 4 here for the model's halved roles;
     the kernel's count 8).  The intra-pair named barriers (bar.sync 3 + qd, 64) are not mbarriers and are
-    not modelled: every half executes the same two per tile unconditionally (README "Round 3")."""
+    not modelled: every half executes the same two per tile unconditionally."""
     states, dead = build(tiles, warps=4, sep=False, tile_ready=True).search()
     assert dead is None, dead

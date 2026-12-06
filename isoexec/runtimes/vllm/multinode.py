@@ -53,7 +53,7 @@ LAUNCH_NODE_ENV = "ISOEXEC_LAUNCH_NODE"
 #: Format version of the resolved launch file.
 LAUNCH_FORMAT = 1
 #: Keys of the resolving shell the launch carries besides ``resolved_environment`` (cache roots and build identity the
-#: extension and JIT keys depend on; ``runtimes/environment`` does not forward them, COLD-START.md 1d).
+#: extension and JIT keys depend on; ``runtimes/environment`` does not forward them).
 CARRIED = ("PYTHONPATH", "CUTE_DSL_CACHE_DIR", "VLLM_CACHE_ROOT", "TORCH_CUDA_ARCH_LIST", "CXX", "PYTORCH_CUDA_ALLOC_CONF")
 #: Environment the launch needs for its own receipt: NCCL's per-process debug log (transport actually selected) and
 #: callables through ``collective_rpc``.
@@ -492,8 +492,8 @@ def run_dry(launch: dict, node_rank: int, *, timeout_s: float = 120.0) -> int:
 
 def abort_node(launch: Mapping, node_rank: int, reason: str, code: int = 5) -> None:
     """Leave after an engine failure without waiting on it: a worker whose peer host stopped sits in a NCCL
-    collective and vLLM's shutdown (and the interpreter's exit) then waits forever (seen on the fake hosts: the
-    leader logged EngineDeadError and never exited). Kill every process of the launch on THIS host, record why, exit."""
+    collective and vLLM's shutdown (and the interpreter's exit) then waits forever (the leader logs EngineDeadError
+    and does not exit). Kill every process of the launch on THIS host, record why, exit."""
     try:
         killed = kill_launch(launch["launch_id"], node=node_rank, grace=5.0)
     except Exception as e:  # noqa: BLE001

@@ -29,11 +29,11 @@ def serves(n: int, k: int) -> bool:
     return seg.segment_count(k, torch.bfloat16) == 1
 
 
-#: Measured per-shape launch table (dense lane r35 / r36 / r37: paired per-group ratios vs native, two runs for the
-#: early mode, bits equal in every arm): weight shape (N, K) -> [(M lo, M hi, early mode or None, block-size multiple
-#: or None)]. Keyed on the weight shape and M only; launch timing / tile ownership, never bits. The fused
-#: wq_b | idx wq_b weight: M 1-32 the lean post-wait path (0.98x of the default, both runs); M 64-128 the non-swapped
-#: layout (r36: 1.04 / 0.97 / 1.03 vs native, default 1.11 / 1.05 / 1.17). Rows outside the bands keep the default.
+#: Measured per-shape launch table (paired per-group ratios vs native on B200, bits equal in every arm): weight
+#: shape (N, K) -> [(M lo, M hi, early mode or None, block-size multiple or None)]. Keyed on the weight shape and M
+#: only; launch timing / tile ownership, never bits. The fused wq_b | idx wq_b weight: M 1-32 the lean post-wait
+#: path (0.98x of the default); M 64-128 the non-swapped layout (1.04 / 0.97 / 1.03 vs native, default
+#: 1.11 / 1.05 / 1.17). Rows outside the bands keep the default.
 SHAPE_TABLE = {(12288, 1280): ((1, 32, 65, None), (64, 128, None, (512, 1)))}
 
 

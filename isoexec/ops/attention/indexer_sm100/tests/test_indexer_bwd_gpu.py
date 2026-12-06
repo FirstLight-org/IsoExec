@@ -1,4 +1,4 @@
-"""(lowest priority; the indexer is frozen in training): the indexer backward vs float64."""
+"""The indexer backward vs float64 (the indexer is frozen in training)."""
 
 from __future__ import annotations
 

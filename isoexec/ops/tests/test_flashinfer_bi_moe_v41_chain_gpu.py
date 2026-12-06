@@ -180,7 +180,8 @@ def test_from_first_combine_keeps_a_negative_zero_row():
 @torch.no_grad()
 def test_unweighted_chains_unchanged(act, params, T):
     """The other chains take no row weights and keep their bits: the same rows across records and forms, the plain
-    combine unchanged by the new option's default, and the host FlashInfer's copy (when it ships the class) bit for bit."""
+    combine unchanged by the from-first option's default, and the host FlashInfer's copy (when it ships the class) bit
+    for bit."""
     api = _bi()
     H, I = 512, 288
     x, gate_up, down, ids, scales = _problem(T, H, I, seed=1)

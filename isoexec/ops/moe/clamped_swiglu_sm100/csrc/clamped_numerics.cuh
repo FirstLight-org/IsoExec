@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Scalar programs of the GLM clamped FP8 recipes (README "Numerical program"), written once and
+// Scalar programs of the GLM clamped FP8 recipes, written once and
 // called from every kernel that evaluates them, so that fused and unfused evaluations are one
 // program under the shared --ftz=false --fmad=false profile.
 #pragma once
@@ -65,7 +65,7 @@ __device__ __forceinline__ __nv_bfloat16 raw_up_bf16(float u, float limit) {
 
 // ---------------------------------------------------------------------------------------------
 // Activation quantizer: deepseek_v41_act_quant_v1, E4M3 codes with an FP32 per-row 1x128 scale
-// (ops/quant/checkpoint_sm100/csrc/quant.cu, SF == 0), applied to BF16 values:
+// (the FP32-scale form), applied to BF16 values:
 //   amax  = max_i |x_i|                     (exact; finite domain)
 //   scale = RN(max(amax, 1e-4) * RN(1/448))
 //   code  = e4m3_satfinite_rne(min(448, max(-448, x / scale)))   (IEEE division)

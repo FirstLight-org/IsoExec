@@ -5,7 +5,7 @@ Each logical rank in a multiplexed test holds its own weights and buffers on the
 from the checkpoint's shard headers and the placement (``estimate``; no constant per cell), and a cell above
 ``fraction`` of the card is refused: skipped with the named reason in an ordinary run, FAILED before any device
 allocation when the cell was asked for explicitly (``ISOEXEC_GLM53_CELL`` names it: the one-cell-per-process
-runner, ``scripts/run_cells.sh``).
+runner).
 
 What is on the card in a multiplexed test process (``test_parallel_gpu.py``: ``world``, ``oracle``, ``rank_model``):
 
@@ -26,9 +26,9 @@ What is on the card in a multiplexed test process (``test_parallel_gpu.py``: ``w
             the dequantized backward operands of one MoE layer per rank (2 B per expert parameter of its largest
             layer) and the activations saved for the backward.
 
-Calibration against what ran (CPU test ``test_cell_budget_cpu.py``): every cell of the four-layer slice that passed
-on a 178 GiB card is admitted; on the extended slice the two cells that passed (engine TP 2 / EP 1, TP 4 / EP 4) are
-admitted and the one that exhausted the card (engine TP 4 / EP 1) is refused.
+Calibration (CPU test ``test_cell_budget_cpu.py``): every cell of the four-layer slice that fits a 178 GiB card is
+admitted; on the extended slice the two cells that fit (engine TP 2 / EP 1, TP 4 / EP 4) are admitted and the one
+that exhausts the card (engine TP 4 / EP 1) is refused.
 """
 from __future__ import annotations
 
@@ -57,9 +57,9 @@ VOCAB = 154880
 #: gradient of the logits and of their widening on top (2 + 4).
 LOGIT_BYTES, LOGIT_GRAD_BYTES = 12, 6
 #: Step chains of the in-process engine (a private pool per capture size): measured 17 - 34 GiB over the 51 capture
-#: sizes of 512 seats (10,503 rows) on models of 1 - 5 MoE layers (README "CUDA graphs"): the largest figure per row.
+#: sizes of 512 seats (10,503 rows) on models of 1 - 5 MoE layers: the largest figure per row.
 STEP_CHAIN_BYTES_PER_ROW = int(34 * 2 ** 30 / 10503)
-#: Activations a trainer rank keeps for the backward of one MoE layer, per token (the brief's measured per-layer
+#: Activations a trainer rank keeps for the backward of one MoE layer, per token (the measured per-layer
 #: memory: 8.7 GB at 512 tokens and 30 GB at 8192 at EP 8 -> 2.8 MB per token above the fixed part).
 MOE_BACKWARD_BYTES_PER_TOKEN = int((30e9 - 8.7e9) / (8192 - 512))
 
@@ -240,7 +240,7 @@ def admit(cell: Cell, root) -> dict:
 
 
 def report(cell: Cell, v: dict, compared: int, mismatches: int, note: str = "") -> None:
-    """The cell's result line (read by ``scripts/run_cells.sh``): estimate, the process's peak device bytes, the
+    """The cell's result line (read by the one-cell-per-process runner): estimate, the process's peak device bytes, the
     values compared bit for bit and how many differed."""
     import torch
 

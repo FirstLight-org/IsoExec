@@ -80,6 +80,6 @@ def test_relation(sm100, relation, heads):
         # at the model's head count there, and at every head count under ``batch1``
         if heads != _spec.MODEL_HEADS and _spec.MODEL_HEADS in HEADS:
             pytest.skip(f"default span {seg}: run at the model's {_spec.MODEL_HEADS} heads; {heads} heads run under batch1")
-    # the relations' fixtures take long_ctx above their own S-relative lengths (2 S + 7, 3 S + 100): 8213 at the
-    # spans up to 2048 this module used to run, 4 S + 21 above
+    # the relations' fixtures take long_ctx above their own S-relative lengths (2 S + 7, 3 S + 100): 8213 at
+    # spans up to 2048, 4 S + 21 above
     _assert_outcome(_run(relation, sm100, Config(heads=heads, seg=seg, long_ctx=max(8192 + 21, 4 * seg + 21))))

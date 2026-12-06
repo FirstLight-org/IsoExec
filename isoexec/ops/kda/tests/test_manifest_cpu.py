@@ -1,9 +1,9 @@
 """The KDA manifest covers every KDA source its engine compiles and the flags that reach the arithmetic; the engine's
 o_proj leaf count is the GEMM's row-parallel tree (no GPU, no build).
 
-Two parties compare manifests before they exchange state or bits. The manifest used to hash only the reducer's own
-csrc tree, but the token engine also runs glm_sm100's extension (gated norm, leaf-tree fallback, trainer gate and
-beta: csrc/layer.cu), so two parties with different layer.cu compared equal.
+Two parties compare manifests before they exchange state or bits. The token engine also runs glm_sm100's extension
+(gated norm, leaf-tree fallback, trainer gate and beta: csrc/layer.cu), so a manifest that hashed only the reducer's
+own csrc tree would let two parties with different layer.cu compare equal.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ def test_changing_any_compiled_source_changes_the_manifest_of_every_engine_that_
 
 
 def test_the_token_engine_manifest_covers_the_chunk_packages_layer_stages_cpu(tree):
-    """The reviewed case: a different glm_sm100/csrc/layer.cu (which the token engine runs) is a different manifest."""
+    """A different glm_sm100/csrc/layer.cu (which the token engine runs) is a different manifest."""
     assert (KDA / "glm_sm100" / "csrc" / "layer.cu").is_file()
     before = schedule.manifest(schedule.TOKEN, root=tree)
     f = tree / "glm_sm100" / "csrc" / "layer.cu"

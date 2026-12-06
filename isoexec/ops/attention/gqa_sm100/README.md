@@ -109,7 +109,7 @@ declaration. Declared, the rule gives at the longest context of 10240:
 Two declarations with different SEG are two numerical programs. The trainer and every engine read the
 declaration from the one launch environment (`ops/attention/target_batch.py`); the verl engine workers
 report the schedule they bound in each weight acknowledgement, and the first sync refuses a difference.
-(The removed max-context table held 2048, this rule at a target batch of 1 and a context of 32768.)
+(A target batch of 1 at a context of 32768 gives `SEG = 2048`, the span of the measurements in section 6.)
 
 ### 1.4 The leaf program: one segment, one packed query tile
 
@@ -295,8 +295,8 @@ four causal sequences. The GPU was shared with small processes of other users (a
 idle) during the run, so read the numbers as indicative rather than as a gate. The head-dim-256
 decode rows were measured on the general leaf, before the decode leaf (section 2) took them.
 
-The numbers below were taken on 2026-11-07 at the earlier fixed span of `SEG = 2048` keys; the default
-is now one segment over the declared longest context (section 1.3).
+The numbers below were measured at a fixed span of `SEG = 2048` keys (a target batch of 1 at a context of
+32768); the default is one segment over the declared longest context (section 1.3).
 
 | geometry (Hq/Hkv, D) | shape | gqa_sm100 (us) | FA4 (us) | ratio |
 |---|---|---:|---:|---:|

@@ -178,8 +178,8 @@ def sum_main_grads(sites) -> int:
 
 def finalizer(finalize, sites):
     """``finalize`` (Megatron's ``finalize_model_grads``) preceded by the per-step EP sums of ``sites``: the sums
-    complete the replicated gradients before the data-parallel reduction and the token-count scaling see them, the
-    point where the per-microbatch sums used to leave them."""
+    complete the replicated gradients before the data-parallel reduction and the token-count scaling see them, as
+    the per-microbatch mode's backward sums do."""
     if not sites:
         return finalize
 

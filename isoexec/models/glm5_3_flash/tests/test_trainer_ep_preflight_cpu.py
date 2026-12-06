@@ -1,8 +1,8 @@
 """The trainer EP preflight's native-equivalent all-to-all uses one equal split on every rank (real Gloo ranks).
 
 Routing leaves each rank its own routed and owner row counts. A split taken from a rank's own counts differs between
-ranks, and an all_to_all_single whose ranks disagree on the split never completes on NCCL (the preflight hung in its
-first native timing). The split is the busiest rank's larger direction over the world, on every rank."""
+ranks, and an all_to_all_single whose ranks disagree on the split never completes on NCCL. The split is the busiest
+rank's larger direction over the world, on every rank."""
 from datetime import timedelta
 
 import pytest

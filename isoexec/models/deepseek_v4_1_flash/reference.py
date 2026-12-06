@@ -18,14 +18,13 @@ Three formulations of one arithmetic, on CPU tensors:
 Arithmetic (declared, CPU): BF16 activations and FP32 arithmetic in the official reference's order of
 operations; every reduction is a fixed pairwise tree over its own axis (``fsum``), every top-k a stable
 descending sort (ties to the lower index), so each row's value is a function of that row's inputs only (no
-dependence on batch size, chunking or packing). The cache records apply the decided quantizers of
-``port/CACHE-SPEC.md`` through the op package's CPU statements (window keys: RoPE, BF16, FP8 per 32 exact
-exponent; compressed KV: FP32 RoPE output, FP8 per 32 ``log2f`` exponent; index keys and index queries: FP8 per
-128). Differences from the GPU recipe and from the official reference (declared, not bugs): index scores fold
-in FP32 (the reference folds in BF16); Engram hashes are a synthetic integer hash of the same n-gram context
-(the released multipliers belong to the embed's hash op) over BF16 tables; the MoE is dense over experts with
-the ``MOE_RECIPE`` combine order. This module proves program-level equalities bitwise; it is not the GPU
-recipe's bit-exact emulation (that is gate G2 on real weights).
+dependence on batch size, chunking or packing). The cache records apply the cache quantizers through the op
+package's CPU statements (window keys: RoPE, BF16, FP8 per 32 exact exponent; compressed KV: FP32 RoPE output,
+FP8 per 32 ``log2f`` exponent; index keys and index queries: FP8 per 128). Differences from the GPU recipe and
+from the official reference (declared, not bugs): index scores fold in FP32 (the reference folds in BF16);
+Engram hashes are a synthetic integer hash of the same n-gram context (the released multipliers belong to the
+embed's hash op) over BF16 tables; the MoE is dense over experts with the ``MOE_RECIPE`` combine order. This
+module proves program-level equalities bitwise; it is not the GPU recipe's bit-exact emulation.
 """
 from __future__ import annotations
 
@@ -340,7 +339,7 @@ class Reference:
         return self.rope(L, q, pos), qr
 
     def window_keys(self, L, h, pos):
-        """The layer's window-KV records, dequantized (CACHE-SPEC section 1)."""
+        """The layer's window-KV records, dequantized."""
         kv = rms(lin(h, self.P(L, "attn.wkv.weight")), self.P(L, "attn.kv_norm.weight"), self.eps)
         return qdq(self.rope(L, kv, pos), 32)
 
@@ -359,8 +358,7 @@ class Reference:
         return rms(fsum(kv * p, 0).to(BF16), self.P(L, "attn.compressor.norm.weight"), self.eps)
 
     def compressed_entries(self, L, latent, first_pos):
-        """Compressed-KV records (CACHE-SPEC section 2) and index keys (section 3) of latents whose groups
-        start at ``first_pos``."""
+        """Compressed-KV records and index keys of latents whose groups start at ``first_pos``."""
         kv = qdq(self.rope(L, latent, first_pos, round_bf16=False), 32, "log2f")
         k = rms(lin(latent, self.P(L, "attn.indexer.wk.weight")), self.P(L, "attn.indexer.k_norm.weight"),
                 self.eps)
@@ -370,7 +368,7 @@ class Reference:
         """``[R, C]`` scores of query rows against index keys ``[C, 128]``, ``-inf`` where not yet visible."""
         cfg, ratio = self.cfg, self.cfg.kind(L).ratio
         q = lin(qr, self.P(L, "attn.indexer.wq_b.weight")).unflatten(-1, (cfg.index_n_heads, cfg.index_head_dim))
-        q = qdq(self.rope(L, q, pos), 128)          # FP8 queries (decided); the indexer has no gradient
+        q = qdq(self.rope(L, q, pos), 128)          # FP8 queries; the indexer has no gradient
         w = lin(h, self.P(L, "attn.indexer.weights_proj.weight")).float() * (
             cfg.index_head_dim ** -0.5 * cfg.index_n_heads ** -0.5)
         dots = fsum(q.float().unsqueeze(-2) * keys.float().unsqueeze(-3).unsqueeze(-3))        # [R, h, C]

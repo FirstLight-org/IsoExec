@@ -2,13 +2,13 @@
 
 ``admit(cfg, placement, site, ...)`` is called by every placed component of the model (encoder blocks,
 ``decoder.entry``, decoder blocks) and by the runtime bindings before they build anything. Each refusal is a
-``Refusal`` whose ``code`` names it; a lane that lifts a restriction edits this function only.
+``Refusal`` whose ``code`` names it; lifting a restriction edits this function only.
 
 Admitted: TP in {1, 2, 4, 8} (aligned subtrees of the fixed 8-leaf trees); EP dividing the routed experts,
 over the TP ranks (EP = TP) or token-disjoint at TP = 1 on the engine and on the trainer (the recipe's trainer
-layout, TP1 with EP over all GPUs; GPU pending: ``moe/deepseek_v41_sm100`` ``ep_moe_train`` sums the router's and
-the shared expert's gradients over the EP group, so Megatron reduces them as expert tensors); PP at the admissible stage starts of the
-geometry (``CedGeometry.admissible_pipeline_cuts``: the encoder's SWA layers and group starts, and the CED
+layout, TP1 with EP over all GPUs; ``moe/deepseek_v41_sm100`` ``ep_moe_train`` sums the router's and the shared
+expert's gradients over the EP group, so Megatron reduces them as expert tensors); PP at the admissible stage
+starts of the geometry (``CedGeometry.admissible_pipeline_cuts``: the encoder's SWA layers and group starts, and the CED
 boundary, where only the residual carry crosses); both CED prefill programs. Refused, by name: below.
 """
 from __future__ import annotations

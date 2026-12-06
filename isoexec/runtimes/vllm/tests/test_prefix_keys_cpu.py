@@ -14,7 +14,7 @@ DECLARED = {"enable_chunked_prefill": True, "attention_backend": None, "kv_cache
 
 
 class Owning:
-    """A model that owns its cache layers and declares no block key (GLM-5.3 today)."""
+    """A model that owns its cache layers and declares no block key."""
 
     def engine_settings(self):
         return dict(DECLARED)

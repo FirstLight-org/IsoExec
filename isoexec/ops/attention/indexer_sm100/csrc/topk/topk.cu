@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // IsoExec sparse_sm100: the deterministic top-k of DeepSeek Sparse Attention (recipe sm100_dsa_topk_v1).
 //
-// Numerical program (README.md section 3) -- a DECISION, so it is exact by construction:
+// Numerical program -- a DECISION, so it is exact by construction:
 //   * key map kappa: bf16 bits x -> (x & 0x8000) ? ~x : x ^ 0x8000, the NaN class -> 0 (NaN ranks
 //     below -inf, which ranks below every finite); fp32 the same on 32 bits.  Monotone and total.
 //   * selected = the K largest under (kappa desc, j asc); output = the selected logical positions in
@@ -376,7 +376,7 @@ dsa_topk_kernel(const TopkParams p) {
 // (top digit == d0) by its low 4 bits, which is exactly what each warp's slot base needs.
 // ------------------------------------------------------------------------------------------------
 
-//: kappa on two packed bf16 (SPEC 3 item 1), per 16-bit half: x ^ (neg ? 0xFFFF : 0x8000), NaN -> 0.
+//: kappa on two packed bf16, per 16-bit half: x ^ (neg ? 0xFFFF : 0x8000), NaN -> 0.
 //: `prmt` with selector 0xBB99 replicates the sign bit of byte 1 into bytes 0-1 and of byte 3 into
 //: bytes 2-3: the per-half sign mask in one instruction.
 __device__ __forceinline__ uint32_t sign_mask2(uint32_t x) {
@@ -507,10 +507,10 @@ dsa_topk_bf16_kernel(const TopkParams p) {
     __syncthreads();
 
     // ---- pass 0: the stash, the per-chunk max, and the histogram of the top 12 bits ----------------
-    // (MEASURED AND REJECTED: a sampled candidate bound -- histogram a 1/16 sample, then only keys
-    // above the sample's bin, with the full histogram as the identical fallback.  It removes ~90% of
-    // the atomics and is SLOWER: the phase went 9.3K -> 21.9K cycles at 32K keys, because the cost of a
-    // pass is its per-chunk instruction issue, not the atomics.  README "Rejected variants".)
+    // (Not a sampled candidate bound -- histogram a 1/16 sample, then only keys above the sample's bin,
+    // with the full histogram as the identical fallback.  It removes ~90% of the atomics and is SLOWER:
+    // this phase takes 21.9K instead of 9.3K cycles at 32K keys, because the cost of a pass is its
+    // per-chunk instruction issue, not the atomics.)
     #pragma unroll 4
     for (int u = tid; u < nchunks; u += THREADS) {
         const uint4 kk = load_keys(ca + u);

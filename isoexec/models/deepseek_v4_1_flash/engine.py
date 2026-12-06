@@ -33,7 +33,7 @@ from torch import nn
 from isoexec.ops.attention.deepseek_v41_cache_sm100.spec import INDEX_RECORD_BYTES, KV_RECORD_BYTES
 
 #: The engine settings this binding implements (``DeepseekV41ForCausalLM.engine_settings``).
-KV_CACHE_DTYPE = "fp8_ds_mla"         # vLLM FLASHMLA_SPARSE_DSV41's decided record program (CACHE-SPEC)
+KV_CACHE_DTYPE = "fp8_ds_mla"         # vLLM FLASHMLA_SPARSE_DSV41's record program
 BLOCK_SIZE = 128
 SWA_BLOCK = 32
 #: Record widths: the cache package's declared constants, never literals here (window and compressed KV share
@@ -253,7 +253,7 @@ def record_rows(cache: torch.Tensor, record: int) -> tuple[torch.Tensor, int]:
     ``j`` of block ``block`` is row ``offset + block * (stride / record) + j``. Whole 64-row pages
     ``[pages, 64, record]`` when the allocation has room for them: the view ends at the layer's last record when
     the bytes before the layer allow it, else on the first whole page after it. Otherwise (a pipeline stage whose
-    allocation ends within a page after the layer's last record, defect 13b) the row-bounded view
+    allocation ends within a page after the layer's last record) the row-bounded view
     ``[rows, record]`` from the layer's first record to its last: the kernels gather single rows by address
     (the dual-rail map is bounded at the view's last row), so both views give every record the same bytes. It
     never leaves the allocation."""
@@ -317,8 +317,8 @@ def split_pages(block_table: torch.Tensor, units: int) -> torch.Tensor:
     return (block_table.to(torch.int32)[..., None] * units + offsets).flatten(1).contiguous()
 
 
-#: Why steps fell back to the per-layer window glue (``_bind_windows`` exit site -> count): read by the counting runs
-#: and the tests; one stderr line the first time a site is hit.
+#: Why steps fell back to the per-layer window glue (``_bind_windows`` exit site -> count): read by the tests; one
+#: stderr line the first time a site is hit.
 WINDOW_GLUE_MISSES: dict = {}
 
 

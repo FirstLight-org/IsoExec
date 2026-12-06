@@ -3,7 +3,7 @@
     python -m pytest isoexec/ops/attention/sparse_sm100/tests/test_attn_gpu.py -q
 
 R-A2 is bit-exact against ``reference.sparse_attn_emul`` with ``tests/_prims.DevicePrims``: numpy
-float32 for every scalar step of SPEC section 4, the device's exp2f / division / lse expression under
+float32 for every scalar step of the leaf, merge and root, the device's exp2f / division / lse expression under
 this package's profile, and the tensor-core model (each K16 step's 16-term bf16 block dot formed
 exactly and added to the fp32 accumulator with one round-to-nearest).  R-A6 / R-A7 (prefill) and
 R-A9 / R-A10 (G > 1) are in their own files.  Counts go to

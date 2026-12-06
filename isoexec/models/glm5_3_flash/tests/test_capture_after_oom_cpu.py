@@ -73,7 +73,7 @@ def test_every_capture_entry_point_refuses_after_an_out_of_memory(device):
 
 
 def test_an_out_of_memory_inside_a_capture_ends_it_and_no_later_capture_runs(device):
-    """29 Nov in one process: the out-of-memory leaves the capture as itself (not masked), the open segment is
+    """In one process: the out-of-memory leaves the capture as itself (not masked), the open segment is
     ended, no new segment begins, and the next capture is refused."""
     with pytest.raises(OOM):
         with graphs.capture():
@@ -152,7 +152,7 @@ def test_the_test_runner_hook_records_an_out_of_memory_of_any_phase(device):
     except OOM as exc:
         conftest.pytest_runtest_makereport(item, SimpleNamespace(excinfo=SimpleNamespace(value=exc), when="call"))
     assert graphs.oom_seen()["where"] == "pytest tests/test_parallel_gpu.py::test_engine[fp8-4-1] (call)"
-    # the NEXT test of the same process (the capture of 29 Nov that ended in ``CUDA error: unknown error``)
+    # the NEXT test of the same process (a capture there can end in ``CUDA error: unknown error``)
     rungs, _, calls = _rungs(graphs.SharedPool("r0"), "moe", 8, (48,))
     with pytest.raises(graphs.CaptureRefused, match="GLM_CAPTURE_AFTER_OOM"):
         with graphs.capture():

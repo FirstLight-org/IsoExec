@@ -2,7 +2,7 @@
 only v2 needs.  The full R-A battery runs on v2 with ``SPARSE_TEST_RECIPE=2`` (test_attn_gpu.py,
 test_attn_groups_gpu.py, test_attn_prefill_gpu.py, against the lazy emulation).
 
-* ``lazy_rescale_branches`` (mla_sm100 round 5's witness): rows whose per-tile maximum is controlled
+* ``lazy_rescale_branches`` (mla_sm100's relation of the same name): rows whose per-tile maximum is controlled
   (q = e_0, so a score is key dim 0 exactly, bf16 kv so the conversion is the identity).  Every tile's
   max climbing by 12 log2 units -> v2 commits every tile and must be bitwise equal to v1; a falling
   max -> both keep, equal; climbing by 4 -> v2 keeps and must DIFFER (the lazy branch ran).

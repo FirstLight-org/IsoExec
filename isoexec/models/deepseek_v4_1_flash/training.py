@@ -3,8 +3,8 @@
 A Megatron trainer packs its sequences into one row (``input_ids [N]`` with the request boundaries in the
 ``SequenceContext``). Row-wise operations (embedding, mHC boundaries, norms, Engram, MoE, head) run on the
 packed rows; the attention of a row reads its own sequence only, so it runs on the right-padded
-``[sequences, longest]`` view of the packed rows (``SequenceRows``), the batch layout of the validated
-trainer. The produced cross-row state (compressed KV, index keys, top-k, candidates) stays in that
+``[sequences, longest]`` view of the packed rows (``SequenceRows``), the trainer's padded batch
+layout. The produced cross-row state (compressed KV, index keys, top-k, candidates) stays in that
 layout between rows of one forward. Padding positions follow every real token of their row, so no real
 token reads them (causal attention, complete compressed blocks only); their rows are zeros and their
 gradients are dropped.

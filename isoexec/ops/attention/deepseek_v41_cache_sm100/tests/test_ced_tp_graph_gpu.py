@@ -10,7 +10,7 @@
   rows) captured once, FULL_DECODE_ONLY style, at a BUCKET of rows larger than the live batch: the bucket's padded rows
   carry ``valid = False`` (they write no record and attend to nothing), positions, inputs and the per-row window FLOOR
   are device tensors updated in place between replays (the floor enters as data like ``tok_pos``, never as a captured
-  constant; model/REQUESTS.md R4). Every replay == the eager, unpadded step on its own pools, bit for bit (outputs of
+  constant). Every replay == the eager, unpadded step on its own pools, bit for bit (outputs of
   the live rows and every pool byte), with this package's window lists and with the engine's own (floored) lists.
 
 Layers of ``_harness.native_cfg``: 4 = the boundary, 5 = Reuse, 6 = Reindex (tests/test_ced_gpu.py)."""

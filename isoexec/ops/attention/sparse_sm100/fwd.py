@@ -1,12 +1,12 @@
-"""The deterministic sparse attention, segmented leaf (recipe ``sm100_sparse_segtree_v1``, README.md section 4).
+"""The deterministic sparse attention, segmented leaf (recipe ``sm100_sparse_segtree_v1``).
 
 ``sparse_attn_decode(q, cache, block_table, lists, softmax_scale)``:
   q bf16 ``[B, 1, h_q, 512]`` (or ``[T, h_q, 512]``), the V4.1 fp8 cache ``[pages, 64, 1, 528]``,
   ``block_table`` int32 ``[B, pages_per_req]``, ``lists`` int32 ``[B, 1, K]`` of ASCENDING logical
   positions, -1 padded.  Returns (out bf16 ``[B, 1, h_q, 512]``, lse fp32 ``[B, 1, h_q]``).
 
-A list that is not ascending over its valid prefix is REFUSED (SPEC 4.1): segment membership follows
-logical position, never arrival.  ``G = plan.groups_for(h_q, K)`` fixed groups (SPEC 4.4).
+A list that is not ascending over its valid prefix is REFUSED: segment membership follows
+logical position, never arrival.  ``G = plan.groups_for(h_q, K)`` fixed groups.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def sparse_attn(q, cache, block_table, lists, softmax_scale, *, bt_row=None, top
                     groups=None, check=False, out=None, lse=None, recipe=1):
     """Core entry over token rows: q ``[T, h_q, 512]``, lists ``[T, K]``.
 
-    The leaf checks every list on the device (SPEC 4.1: valid entries strictly ascending, pads only
+    The leaf checks every list on the device (valid entries strictly ascending, pads only
     trailing, every selected block-table entry >= 0) and poisons a refused row's out and lse with NaN;
     no host kernel or synchronisation is launched.  ``check=True`` adds the host-side refusal
     (``ValueError``, a device synchronisation) for callers that want an exception.

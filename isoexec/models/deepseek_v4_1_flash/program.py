@@ -98,7 +98,7 @@ class DecoderGlobalKV:
 
 @dataclass(eq=False)
 class DecoderRows:
-    """The decoder rows of one forward, as the decoder kernels take them (R2/R3 in model/REQUESTS.md).
+    """The decoder rows of one forward, as the decoder kernels take them (``deepseek_v41_cache_sm100.ced``).
 
     ``index [R]`` packed token row, ``positions [R]`` absolute, ``sequence [R]`` packed sequence (whose global
     KV the row reads over its whole causal prefix), ``window_floor [R]`` the lowest window position of the
@@ -292,8 +292,9 @@ def ced_states(cfg) -> tuple[CedState, ...]:
     return tuple(out)
 
 
-#: Context-parallel axes per region (declared now; the CP schedule is designed later): ``(query axis, key axis,
-#: values that would cross a cut at absolute position c)``. Every axis is anchored at absolute position 0.
+#: Context-parallel axes per region (declared; no CP schedule runs them, ``admission.CONTEXT_PARALLEL``):
+#: ``(query axis, key axis, values that would cross a cut at absolute position c)``. Every axis is anchored at
+#: absolute position 0.
 REGION_CP_AXES = {
     'embed': ('token', 'ngram context (previous N - 1 ids)',
         'N - 1 token ids'),

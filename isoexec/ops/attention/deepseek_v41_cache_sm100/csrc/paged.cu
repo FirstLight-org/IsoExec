@@ -3,7 +3,7 @@
 //
 // * paged_quant_write: the window-KV / compressed-KV row programs of rows.cu (same scalar graph,
 //   numerics.cuh), emitting the V4.1 cache record the dual-rail sink leaf reads for both pools: FP8 528 B
-//   tokens (512 e4m3 codes, 16 UE8M0 bytes, block 32; port/CACHE-SPEC.md), at a physical row given per token.
+//   tokens (512 e4m3 codes, 16 UE8M0 bytes, block 32), at a physical row given per token.
 //   The window record quantizes the BF16-rounded RoPE output, the compressed record the FP32 one.
 // * pool_varlen: complete compression groups of a packed varlen batch (prefill chunks and decode rows
 //   mixed), each group from [FP32 partial-group state | new FP32 projections] in ascending token
@@ -403,7 +403,7 @@ __device__ __forceinline__ void load_q8(const bf16 *qkv, int64_t off, float (&v)
     for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(h[k]);
 }
 
-// Fused post-projection of the stacked [wq_a | wkv] output (one launch for what were three):
+// Fused post-projection of the stacked [wq_a | wkv] output (one launch in place of three separate kernels):
 //  blockIdx.y == 0: q_norm (row_kernel<1280, NORM> scalar graph: same lane layout E = 40, same
 //    row_sum_squares / rms_inv, same bf16 roundings), then the checkpoint FP8 activation encoding of the
 //    normalized BF16 row (quant/checkpoint_sm100 quant_g32_vec4's per-group arithmetic: amax floor 1e-4,
@@ -1254,7 +1254,7 @@ void index_bounds(const torch::Tensor &pos, const c10::optional<torch::Tensor> &
 //   rows[l, r]     = slot_rows(slots_l[r])                                   (int64)
 //   lists[l, r, w] = valid[r] ? int32(slot_rows(src_l[r, w])) : -1
 // with slot_rows(s) = s >= 0 ? (s / block) * per_l + s % block + offset_l : -1 (s >= 0: C and floor division agree)
-// and src_l[r] = dec_l row r (decode-only step: every row reads the decode buffer, as the as_strided view did), or
+// and src_l[r] = dec_l row r (decode-only step: every row reads the decode buffer, as bind_window's as_strided view does), or
 // dec_l row r (r < nd) / pre_l row r - nd (r < nd + npf) / -1 (mixed step: torch.cat of the two plus a -1 tail).
 // The int32 list value is the int64 value truncated to 32 bits: exactly torch's int32 arithmetic (wrapping) on an int32
 // source and its .to(int32) on an int64 one. Integer index math only; no atomics; one thread per (layer, row).
@@ -1322,7 +1322,7 @@ void window_rows_lists(const std::vector<torch::Tensor> &slots, const std::vecto
         a.dec[l] = dec[l].data_ptr();
         a.dec_stride[l] = dec[l].stride(0);
         if (npf == 0) {
-            // every row reads the decode buffer (the old as_strided view over its storage): check the rows exist
+            // every row reads the decode buffer (bind_window's as_strided view over its storage): check the rows exist
             TORCH_CHECK(dec[l].storage_offset() + (rows - 1) * dec[l].stride(0) + W <=
                         int64_t(dec[l].storage().nbytes() / dec[l].element_size()),
                         "window_rows_lists: the decode list buffer has fewer rows than the step");

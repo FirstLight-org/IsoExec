@@ -1,4 +1,4 @@
-"""The index-score path needs no external kernel library (executor rules 2b).
+"""The index-score path needs no external kernel library.
 
 * In a child process whose import system refuses ``vllm``, ``deep_gemm``, ``flash_mla``, ``flashinfer`` and
   ``flash_attn`` (meta-path blocker, proven to block first), every module of sparse_sm100 and of the V4.1 cache

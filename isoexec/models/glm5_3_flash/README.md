@@ -25,7 +25,7 @@ digests depend on the shared declaration, including the latent-cache format and 
 These placements use UE8M0-scaled FP8 checkpoint operands and BF16 latent records. CUDA graphs cover uniform
 one-token decode batches. Prefill uses the same absorbed attention expression. Within a rank, all MoE
 layers share one exchange graph pool. The memory check includes that pool and counts master weights only
-on trainer ranks. The eight-node placement is a deployment target pending a full cluster run. The GSM8K example
+on trainer ranks. The eight-node placement has not been validated on a full cluster. The GSM8K example
 keeps its slice defaults for every placement, including a 512-token prompt limit, 1,024 generated
 tokens, and disabled gradient checkpointing. Selecting the eight-node JSON does not load the
 native DAPO recipe. The prebuilt sweep uses `trainer_max_tokens` to size the kernel cache.

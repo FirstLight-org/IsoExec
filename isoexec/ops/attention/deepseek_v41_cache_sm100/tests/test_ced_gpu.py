@@ -2,14 +2,15 @@
 ``decoder_attention_gen``): the boundary layer split into the entry projection (every token) and the query side
 (decoder rows), the window truncated at the segment start, query rows that are a subset of a sequence.
 
-* R1: entry projection + query side on all rows == today's boundary layer (trainer ``attention_full``, engine
-  ``attention_paged``), outputs, published state and pool bytes, bit for bit; the trainer backward is deterministic
-  and its parameter gradients are today's.
-* R2: ``floor`` = 0 reproduces today's lists and outputs (trainer and engine); the floored lists are the CPU
-  reference's ``_window(..., floor, W)`` keys in order, also when the engine supplies its own window lists.
-* R3: any subset of query rows == the same rows of the full-rows computation (trainer and engine), and the engine's
-  bounded-replay program (entry projection on every chunk token, decoder on the rows at positions >= s, chunked
-  prefill + decode, with this package's or the engine's window lists) == the trainer's segment program, bit for bit.
+* the split: entry projection + query side on all rows == the unsplit boundary layer (trainer ``attention_full``,
+  engine ``attention_paged``), outputs, published state and pool bytes, bit for bit; the trainer backward is
+  deterministic and its parameter gradients are the unsplit layer's.
+* the floor: ``floor`` = 0 reproduces the unfloored lists and outputs (trainer and engine); the floored lists are
+  the CPU reference's ``_window(..., floor, W)`` keys in order, also when the engine supplies its own window lists.
+* row subsets: any subset of query rows == the same rows of the full-rows computation (trainer and engine), and
+  the engine's bounded-replay program (entry projection on every chunk token, decoder on the rows at positions
+  >= s, chunked prefill + decode, with this package's or the engine's window lists) == the trainer's segment
+  program, bit for bit.
 
 Layers of ``_harness.native_cfg``: 4 = the boundary (ratio-1 KV + index + candidate source), 5 = Reuse,
 6 = Reindex (candidate consumer)."""
@@ -85,7 +86,7 @@ def _decode(cfg, layers, xs, dkv, rows, layers_run=DEC, step=None, xin=None):
     return out, shared
 
 
-# ---------------------------------------------------------------------------------------------- R2: lists
+# ---------------------------------------------------------------------------------------------- the floor: lists
 def _window_statement(pos, floor, wend):
     """The CPU reference's ``_window(rows_of_pos, pos, floor, W)`` valid keys in slot order, as rows ``wend - (p - q)``."""
     out = []
@@ -152,7 +153,7 @@ def test_paged_lists_floor_and_engine_lists_floor():
         assert M[r, :len(rows_)].tolist() == rows_ and bool((M[r, len(rows_):] == -1).all()), r
 
 
-# ---------------------------------------------------------------------------------------------- R1 / R2 / R3 trainer
+# ---------------------------------------------------------------------------------------------- trainer relations
 def _full(cfg, layers, xs):
     state, out = {}, {}
     for i in DEC:
@@ -253,7 +254,7 @@ def test_trainer_backward_deterministic_and_equal_to_boundary_layer():
     assert all(x is None or _eq(x, y) for x, y in zip(a, b))           # run to run
     names = ["x4", "x5"] + [f"{i}.{n}" for i in (4, 5) for n, _ in layers[i].named_parameters()]
     diff = [n for n, x, y in zip(names, a, c) if (x is None) != (y is None) or (x is not None and not _eq(x, y))]
-    # parameter gradients == today's boundary + reuse layers; an input gradient sums several BF16 contributions
+    # parameter gradients == the unsplit boundary + reuse layers; an input gradient sums several BF16 contributions
     # (wq_a, wkv, compressor) in autograd's accumulation order, which the split graph may order differently
     print("gradients differing from the unsplit layers:", diff)
     assert not [n for n in diff if not n.startswith("x")], diff
@@ -357,7 +358,7 @@ def _replay_engine(cfg, layers, xs, engine_lists):
         sel = keep.cuda()
         rows = _engine_rows(batch, sel, s_row[keep])
         out, _ = _decode(cfg, layers, xs, None, rows, step=step, xin={i: xin[i][sel].contiguous() for i in DEC})
-        assert _eq(out[4], all4[4][sel]), plan                                       # R3, engine
+        assert _eq(out[4], all4[4][sel]), plan                                       # row subset, engine
         for j, r in enumerate(keep.tolist()):
             eng[(int(seqs[r]), int(poss[r]))] = {i: out[i][j] for i in DEC}
     return eng, start

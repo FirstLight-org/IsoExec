@@ -16,7 +16,7 @@ stage, so rank ``r`` of ``t`` owns heads ``[r H/t, (r+1) H/t)``:
   FP32 tree rounded once to bf16. Rank r holds the aligned leaves ``[8r/t, 8(r+1)/t)`` and publishes its
   FP32 subtree root; the t roots complete the same tree in rank order (``tree_combine``; distributed:
   ``all_gather`` then the same kernel -- NCCL never adds). TP = 1 evaluates the whole tree. Hence the
-  layer output is TP-degree invariant (models/glm5_3_flash/tests/test_kda_engine_tp_gpu.py).
+  layer output is TP-degree invariant (``isoexec/ops/kda/tests/test_schedule_invariance_gpu.py``).
 
 **State pool.** Per slot: the KDA engine records (``ops.KdaState``, ``[slots, H_local, rec_bytes]``
 uint8; the slot stride is free, so an engine page may hold them) and the q/k/v convolution windows in
@@ -317,7 +317,7 @@ def _packed_gate_projections(shard, y):
 
 #: ``ISOEXEC_KDA_FUSED_DECODE_NORM=1`` evaluates the gated norm inside the decode state pass (four-CTA clusters) instead
 #: of the separate launch. Off by default: the cluster exchange costs more than the launch it saves at batch >= 32
-#: (state pass 32 -> 53 us at 16 heads x 128 requests; logs/final/kda_new_h16_b128.json of the small-kernel lane).
+#: (on B200 the state pass takes 53 us instead of 32 at 16 heads x 128 requests).
 FUSED_DECODE_NORM = __import__("os").environ.get("ISOEXEC_KDA_FUSED_DECODE_NORM", "0") == "1"
 
 

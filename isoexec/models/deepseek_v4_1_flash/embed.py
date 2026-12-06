@@ -106,7 +106,7 @@ class DeepSeekV41Embed(Component):
 
     def _packed_hashes(self, ids, seq):
         """Trainer: each packed sequence hashed from an empty history (no n-gram crosses a boundary), the
-        values of its own row of the validated trainer's padded batch."""
+        values of its own row of the padded batch."""
         from isoexec.ops.embed.engram_sm100.ops import ngram_hash
         token_map, primes, offsets, multipliers, pad = self._hash_tensors(ids.device)
         bounds = None if seq is None or seq.cu_seqlens_cpu is None else seq.cu_seqlens_cpu.tolist()

@@ -50,7 +50,7 @@ def _embed(model):
 def _geometry(model):
     """The served geometry from any component this rank holds: the embedding (first pipeline stage) or a row
     (every stage). A later pipeline stage holds no embedding; its decoder plan still needs the replay window
-    (taking it from the embedding alone gave window 0 there: PP2 logits differed from PP1, defect 13d)."""
+    (read from the embedding alone it would be 0 there, and PP2 logits would differ from PP1)."""
     holder = _embed(model) or next(iter(_rows(model)), None)
     return None if holder is None else holder.cfg
 
@@ -257,8 +257,8 @@ class StepGuard:
         # "Is my previous packet still in flight" (event.query()) is rank-local timing, so at TP > 1 the previous
         # packet is waited for (it was recorded at the previous step's input preparation, so this waits for that
         # point of the device stream, not for the previous forward); every rank then counts and issues the same
-        # steps. At TP = 1 nothing is collective and the in-flight skip stays (defect 12: one rank skipped the
-        # digest all-gather while the other issued it, so NCCL paired it with the next logits all-gather).
+        # steps. At TP = 1 nothing is collective and the in-flight skip stays (at TP > 1, a rank that skips the
+        # digest all-gather while another issues it lets NCCL pair it with the next logits all-gather).
         if not self.resolve(wait=self.group is not None and self.interval > 0):
             return
         R, n = input_batch.num_reqs, input_batch.num_tokens

@@ -12,7 +12,7 @@ ARCH = "sm100"
 OP_SELECT = "attention.dsa.glm_kpool_nope.select"
 OP_ATTN_ABS = "attention.dsa.glm_kpool_nope.attn_abs"
 
-#: v2: the index-head sum is the policy's ONE segment of 32 heads on 8 lanes (v1: two segments of 16).
+#: v2: the index-head sum is the policy's ONE segment of 32 heads on 8 lanes.
 IMPL_SELECT = "sm100_glm_kpool_select_v2"
 #: v3: the absorbed program on sparse_sm100's dual-rail leaf (2112-slot list), bf16 latent / V4.1 FP8 latent cache.
 IMPL_ATTN_ABS = "sm100_glm_kpool_abs_v3"

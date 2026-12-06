@@ -148,7 +148,7 @@ def _worker(rank: int, world: int, port: int, out_dir: str, timeout: float) -> N
         # a second group object over the same ranks, created by EVERY rank: with a device-bound default group torch
         # builds a subgroup's NCCL communicator eagerly by splitting the world communicator, a collective over all
         # ranks (non-members take a no-color split), so a members-only ``use_local_synchronization=True`` creation
-        # here deadlocked against the non-members' barrier at world 4 (ranks 0-1 in ncclCommSplit, 2-3 in barrier)
+        # here would deadlock against the non-members' barrier at world 4 (ranks 0-1 in ncclCommSplit, 2-3 in barrier)
         again = dist.new_group(after_ranks)
         if rank in after_ranks:
             red = _actor(after).prepare(dev)

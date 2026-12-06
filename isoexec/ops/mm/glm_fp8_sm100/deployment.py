@@ -1,6 +1,6 @@
 """The deployment declaration of the GLM FP8 ops and the schedules the policy gives for it (one place).
 
-The planned production deployment (SkyRL ``run_dapo_glm5p3_flash_fullft_sync_8node.sh``): 8 nodes x 8 B200 on
+The target production deployment (SkyRL ``run_dapo_glm5p3_flash_fullft_sync_8node.sh``): 8 nodes x 8 B200 on
 InfiniBand; the engine runs TP 8 inside a node (one engine per node, EP 8), the trainer TP 4 and EP up to 64 with
 exact routes. So the row-parallel projections (``mlp.down_proj``, ``self_attn.o_proj``) are declared ``d_max = 8``:
 eight equal K segments, one per rank at TP 8, two per rank at TP 4, merged by the adjacent-pair tree at every TP

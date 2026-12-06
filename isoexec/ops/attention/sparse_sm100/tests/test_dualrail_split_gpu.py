@@ -2,8 +2,8 @@
 
 Every plan parameter (tiles per qk CTA, column CTAs), V4.1 fp8 window cache with and without the fp8 extra (compressed) cache,
 8 / 16 / 64 heads, rows 1..64, lazy-rescale-heavy q scales, -1 padding (partial and empty lists), topk_length arrays,
-and inside a CUDA graph. The one-CTA plan's SASS is unchanged from the recipe's qualified build, so this is the
-plan-invariance relation of the recipe (README "Dual-rail split plan")."""
+and inside a CUDA graph. The split plan leaves the one-CTA plan's code untouched, so this is the
+plan-invariance relation of the recipe."""
 import os
 
 import pytest

@@ -5,8 +5,8 @@ Random weights at the released geometry; one B200.
 
 The tests that use ``layers`` run in a child process. ``install_trainer_kernels`` is the trainer's process-wide,
 one-way install (the aten::mm / addmm / bmm overrides, the trainer environment, the precision flags, the GEMM
-providers); in a shared pytest session it stayed installed for every later test, whose cuBLAS and fp64 references
-then reached the batch-invariant Triton override (``ops/mm``: 13 failures after this module, none alone).
+providers); in a shared pytest session it would stay installed for every later test, whose cuBLAS and fp64
+references would then reach the batch-invariant Triton override (``ops/mm``).
 """
 
 from __future__ import annotations

@@ -1,8 +1,8 @@
 """Entry-point validation of the KDA operators on device tensors.
 
-``decode_step`` wrote through a caller's ``out`` / ``workspace`` of any size, slot indices were never compared with
-the pool (``record_state`` dereferenced a negative slot), and the forget gate handed ``dt_bias`` / ``A_log`` of any
-dtype to a kernel that reads fp32. Each is now refused or converted on the host, as ``gdn_cpr_sm100`` does.
+``decode_step`` refuses a caller's ``out`` / ``workspace`` of the wrong size, slot indices are compared with the pool
+(``record_state`` never dereferences a negative slot), and the forget gate converts ``dt_bias`` / ``A_log`` of any
+dtype to the fp32 its kernel reads. Each is refused or converted on the host, as ``gdn_cpr_sm100`` does.
 
 No refused call can reach a kernel: every refusal is asserted with the extensions replaced by a stub that raises on
 use (a missing check fails at the stub). The two tests that then call the real kernels do so only after the stubbed

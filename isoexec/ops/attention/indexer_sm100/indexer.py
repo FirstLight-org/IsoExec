@@ -1,12 +1,12 @@
-"""The deterministic lightning indexer of DSA (recipe ``sm100_dsa_indexer_v1``, README.md section 2).
+"""The deterministic lightning indexer of DSA (recipe ``sm100_dsa_indexer_v1``).
 
 ``dsa_indexer_decode`` reads DeepGEMM's paged FP8 cache layout (``[pages, P, 1, 132]``: per page
 P x 128 e4m3 then P packed ue8m0 words (the V4.1 cache writes four equal bytes: one exponent per key), P = 64 or 128 entries per page -- vLLM's ratio-1 index pages
 hold 128 -- with any 16-byte multiple page stride; the block table holds one entry per P keys);
 ``dsa_indexer_prefill`` reads contiguous keys.  Both return
 bf16 logits ``[rows, width]`` indexed by LOGICAL key position; only the window ``[ks, ke)`` of each
-row is written (the entries outside it are not part of the output, and the top-k never reads them --
-README "Deviations" 3).  The key span per work item, the query block and the grid are execution: the
+row is written (the entries outside it are not part of the output, and the top-k never reads them).
+The key span per work item, the query block and the grid are execution: the
 bits of every in-window entry are a pure function of (q, k, w) at that (row, key).
 """
 

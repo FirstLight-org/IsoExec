@@ -55,8 +55,7 @@ PAGE = 64
 # they are declared here; the target batch is the launch's (``ISOEXEC_TARGET_BATCH``).
 
 #: The declared longest context, in keys: the production ``max_model_len`` of this tree's attention
-#: batteries (gqa_sm100/tests/test_seam_gpu.py), a row the removed SEG table also carried. Longer rows
-#: are served exactly, with more segments.
+#: batteries (gqa_sm100/tests/test_seam_gpu.py). Longer rows are served exactly, with more segments.
 LONGEST_CONTEXT = 10240
 
 #: The optional target batch: the decode batch (sequences per engine replica) the schedule is tuned for.
@@ -67,7 +66,6 @@ LONGEST_CONTEXT = 10240
 #: engine read it from the one launch environment (``attention/target_batch.py``, ``core/flags.py``).
 TARGET_BATCH: int | None = _target_batch.declared()
 
-#: Heads of the MODEL (never a rank's): GLM-4.7-Flash, the geometry the removed SEG table was keyed on
-#: (20 heads; 10 and 5 per rank at TP 2 and 4). Any head count up to 64 gives the same occupancy. It is
-#: read only when a target batch is declared.
+#: Heads of the MODEL (never a rank's): GLM-4.7-Flash (20 heads; 10 and 5 per rank at TP 2 and 4). Any
+#: head count up to 64 gives the same occupancy. It is read only when a target batch is declared.
 MODEL_HEADS = 20

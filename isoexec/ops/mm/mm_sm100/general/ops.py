@@ -29,8 +29,8 @@ CHAIN_SHORTEST = None
 #: the trainer's dgrad / wgrad): segments of at least 8192 terms, at most 16 of them. Measured on B200: with ONE
 #: segment instead, reductions of 16384-131072 terms took 1.05-1.13 of the time at the wide shapes and had 2-16
 #: times the error against float64. Occupancy: one worker per segment of one output (the split multiplies the
-#: launch's work items), so p = SMs, and max_segments binds first. With these constants rule 3 returns exactly the segment count and the
-#: ceil-sized segments this kernel has always run; nothing here is keyed on a weight or a table.
+#: launch's work items), so p = SMs, and max_segments binds first. With these constants rule 3 gives G = the
+#: largest power of two <= 16 with K / G >= 8192, in ceil-sized segments; nothing here is keyed on a weight or a table.
 SEGMENT_MIN_K = 8192        # min_segment
 MAX_SPLIT = 16              # max_segments
 SEGMENT_OCCUPANCY = 1

@@ -104,9 +104,9 @@ NARROW_N, NARROW_ROWS = 4096, 256
 
 #: Weights ``(N, K)`` that run on mm_sm100 at every row count: the packed ``wq_a | wkv``, measured faster there than
 #: on DeepGEMM at every M (B200, graphs, cold weights: 8.5 vs 10.6 us at M = 1, 10.2 vs 11.2 at M = 128, 115.4 vs
-#: 117.3 at M = 8192; dense lane round 1). The same one-chain program (the DeepGEMM gate), so the choice is a
-#: fixed placement by weight shape and bit-neutral. (1856, 5120) is wq_a | wkv | the indexer's padded weights_proj
-#: (index-source layers): 8.8 vs DeepGEMM 12.5 us at M = 1 and 113.2 us at M = 8192 (dense lane r4-1).
+#: 117.3 at M = 8192). The same one-chain program (the DeepGEMM gate), so the choice is a fixed placement by
+#: weight shape and bit-neutral. (1856, 5120) is wq_a | wkv | the indexer's padded weights_proj (index-source
+#: layers): 8.8 vs DeepGEMM 12.5 us at M = 1 and 113.2 us at M = 8192.
 MM_SM100_WEIGHTS = frozenset({(1792, 5120), (1856, 5120)})
 
 
@@ -560,8 +560,8 @@ class ActorTPReducer:
 
         Anything else, e.g. a reduction issued from a thread that does not own the scope while another thread
         does (vLLM's dual-batch-overlap micro-batch threads, an async helper thread), or a direct call outside any
-        scope, would let ranks pick different transports (DEFECT-12's failure class: a collective chosen by a
-        rank-local condition): it is refused by name (``TreeScopeNotHeld``) instead of silently taking NCCL."""
+        scope, would let ranks pick different transports (a collective chosen by a rank-local condition): it is
+        refused by name (``TreeScopeNotHeld``) instead of silently taking NCCL."""
         if ((torch.is_grad_enabled() and x.requires_grad) or x.dtype != torch.float32 or not x.is_cuda
                 or not self.tree_local):
             return self.gather.gather_sum(x)

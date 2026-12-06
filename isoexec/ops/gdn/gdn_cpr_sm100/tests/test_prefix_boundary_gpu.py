@@ -56,7 +56,7 @@ def test_adopt_republish_and_decode_after_row_reuse(monkeypatch):
     transfer(2, 3, 64)
     for layer, values, baseline in zip(layers, inputs, cold):
         assert biteq(prefill(layer, values, 3, 64, 127), baseline[64:127])
-        # The new decode kernel closes this chunk. Its state is the source of the next cache hit.
+        # The decode kernel closes this chunk. Its state is the source of the next cache hit.
         step = layer.decode(ids([3]), *(v[127:128].clone() for v in values))
         assert biteq(step, baseline[127:128])
     transfer(3, 4, 128)

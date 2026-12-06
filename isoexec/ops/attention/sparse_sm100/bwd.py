@@ -1,5 +1,5 @@
-"""The sparse-attention backward (recipe ``sm100_sparse_bwd_v1``, SPEC 6.1), under the user's
-backward rule: NO atomics anywhere, bitwise determinism not required, accuracy against float64.
+"""The sparse-attention backward (recipe ``sm100_sparse_bwd_v1``): NO atomics anywhere, run-to-run deterministic
+but not bitwise-pinned, accuracy against float64.
 
     dq, dkv = sparse_attn_bwd(q, kv, lists, out, lse, dO, softmax_scale)
 
@@ -21,7 +21,8 @@ Program, per chunk of query rows (the chunk is execution only: the bits do not d
 dKV is held in fp32 across chunks and rounded to bf16 once at the end.  Each key's sum is ONE fp32 chain over its
 sources in ascending (row, slot) order, carried across chunks: dKV, dq and Delta are row-local or chained in row
 order, so the gradient bits do not depend on the chunk size or on the other sequences of the call.  cuBLAS runs in its default
-CUBLAS_ATOMICS_NOT_ALLOWED mode; README "Step 10" has the SASS scan of every kernel a call launches.
+CUBLAS_ATOMICS_NOT_ALLOWED mode; ``deepseek_v41_cache_sm100/tests/test_sass_cpu.py`` scans this package's kernels
+for floating-point atomics.
 """
 
 from __future__ import annotations

@@ -197,12 +197,12 @@ def test_head_backward_is_the_runtime_heads(world):
     (``test_hosted_forward_is_the_oracles_trainer_pass``); here the backward: the head weight's gradient AND the
     gradient entering the body, bit for bit.
 
-    What differed before (``scripts/c_head.py``): only the input-gradient GEMM ``dY [T, 154880] @ W``. LMHead's
-    backward (``ops.mm.trainer._MmFn.backward``) calls ``aten::mm.out``, the overload the installed GEMM
-    providers do not register (stock cuBLAS BF16); the in-process model's ``DGLinearFn.backward`` called
-    ``torch.mm``, which the projection provider serves with ``mm_sm100/general`` (FP32 chain, one rounding): two
-    reduction orders over the 154,880 vocabulary rows, about 3,000 of 421,888 BF16 values one rounding apart.
-    Logits, log-probs, d(log-prob)/d(logit) (FP32) and dW were already equal. The old in-process program is
+    The seam's BF16 linear (``Bf16MasterProjections.linear``) as the head differs from LMHead only in the
+    input-gradient GEMM ``dY [T, 154880] @ W``. LMHead's backward (``ops.mm.trainer._MmFn.backward``) calls
+    ``aten::mm.out``, the overload the installed GEMM providers do not register (stock cuBLAS BF16); the seam's
+    ``DGLinearFn.backward`` calls ``torch.mm``, which the projection provider serves with ``mm_sm100/general`` (FP32
+    chain, one rounding): two reduction orders over the 154,880 vocabulary rows, about 3,000 of 421,888 BF16 values
+    one rounding apart. Logits, log-probs, d(log-prob)/d(logit) (FP32) and dW are equal. The seam's program is
     measured here too."""
     from isoexec.models.glm5_3_flash.seams import Bf16MasterProjections
 
@@ -220,7 +220,7 @@ def test_head_backward_is_the_runtime_heads(world):
     oracle.logprobs(oracle.head(hb), targets[mask]).sum().backward()
     dw = int((_bits(hosted.head.weight.grad) != _bits(w.grad)).sum())
     dh = int((_bits(ha.grad) != _bits(hb.grad)).sum())
-    # the previous in-process head program (the seam's BF16 linear), for the record
+    # the seam's BF16 linear as the head program, measured for comparison
     w.grad = None
     oracle.logprobs(Bf16MasterProjections().linear(hc, oracle.w.lm_head), targets[mask]).sum().backward()
     old = int((_bits(ha.grad) != _bits(hc.grad)).sum())
@@ -236,8 +236,8 @@ def test_head_backward_is_the_runtime_heads(world):
 
 
 def test_the_head_forward_did_not_move(world):
-    """The in-process head is now LMHead's GEMM; before, it was the seam's BF16 linear (``deepgemm_sm100.bf16``:
-    the one-chain DeepGEMM kernel, the incumbent kernel at up to 8 rows). Same logits, bit for bit, at every row
+    """The in-process head is LMHead's GEMM; the seam's BF16 linear (``deepgemm_sm100.bf16``: the one-chain
+    DeepGEMM kernel, the incumbent kernel at up to 8 rows) gives the same logits, bit for bit, at every row
     count tried (both kernels are one FP32 chain over the hidden axis per logit, rounded once)."""
     from isoexec.models.glm5_3_flash.seams import Bf16MasterProjections
 

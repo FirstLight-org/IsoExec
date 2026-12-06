@@ -1,7 +1,8 @@
 """Stress persistent query-stage generations with cold, independently addressed keys.
 
 The expected scores are analytic powers-of-two/integer products; no copy of the
-kernel supplies the oracle. The unfixed kernel failed this workload intermittently.
+kernel supplies the oracle. A kernel in which a math warpgroup credits a Q stage before all of its warps
+have observed that stage's generation fails this workload intermittently.
 Roughly 0.8 GiB peak allocation.
 """
 import pytest

@@ -11,7 +11,7 @@ from isoexec.ops.moe.shared import clamped_rows
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 
 
-# Old BF16 production training class, frozen at 09d42b4f.
+# The reference BF16 training activation; its source is pinned by the sha256 check below.
 stock = Bf16MasterProjections._swiglu
 
 

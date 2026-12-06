@@ -59,7 +59,7 @@ class GlmGeometry:
     routed_scaling_factor: float = 2.5
     intermediate_size: int = 0                  #: dense MLP width (0: not stated by the config)
     moe_intermediate_size: int = 0              #: expert width
-    #: a reduced-depth checkpoint (root ``isoexec_subset``, the FL convention of ``deepseek_v4_1_flash``): the
+    #: a reduced-depth checkpoint (root ``isoexec_subset``, the convention of ``deepseek_v4_1_flash``): the
     #: released layer each row was taken from, ascending; () = every row is its own layer. ``renamed`` layout: the
     #: checkpoint keeps the released keys (``layers.{source}``) and the weight conversion maps them to rows.
     sources: tuple[int, ...] = ()
@@ -392,7 +392,7 @@ def admit(g: GlmGeometry, d: Deployment) -> None:
 
 
 def kernel_lane_deployment(d: "Deployment | None" = None):
-    """The FP8 projection / MoE lane's deployment declaration (their ``deployment.PRODUCTION``) under the target batch
+    """The FP8 projection / MoE kernels' deployment declaration (their ``deployment.PRODUCTION``) under the target batch
     of the shared declaration ``d`` (None: the shared declaration's default, which is what ``PRODUCTION`` states).
     One source for the target batch: the shared part of the deployment file."""
     from isoexec.ops.mm.glm_fp8_sm100 import deployment as dep
@@ -401,7 +401,7 @@ def kernel_lane_deployment(d: "Deployment | None" = None):
 
 
 def kernel_lane_declaration(d: "Deployment | None" = None) -> dict:
-    """What the FP8 projection / MoE lane declares its schedules for, verbatim (``kernel_lane_deployment``)."""
+    """What the FP8 projection / MoE kernels declare their schedules for, verbatim (``kernel_lane_deployment``)."""
     return kernel_lane_deployment(d).declaration()
 
 

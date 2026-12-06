@@ -56,7 +56,7 @@ def test_the_schedule_is_the_schedule_policy_on_the_deployed_model_cpu():
 def test_the_kernel_sources_run_the_policys_schedule_cpu():
     """Order and start are code, not parameters: the ported sources carry the rule-2 chain in ascending expert id
     for the renormaliser (from +0) and for the combine (from the first term, taken as is, on every path), the
-    fused router instantiates one segment only, and nothing of the 4-segment / half-fold schedule is left. The
+    fused router instantiates one segment only, and no 4-segment / half-fold schedule is instantiated. The
     bits are GPU-gated (router_relations_gpu.py, test_route_mega_gpu.py, test_actor_mega_gpu.py,
     test_bi_tp_gpu.py)."""
     import re

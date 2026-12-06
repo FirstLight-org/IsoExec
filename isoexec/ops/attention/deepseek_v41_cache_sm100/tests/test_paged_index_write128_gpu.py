@@ -1,7 +1,7 @@
 """paged_index_write on P-entry index-key pages ([pages, P, 1, 132], P = 64 or 128 -- vLLM's ratio-1
 DeepseekV4IndexerCache holds 128): record dest = page * P + row lands at page * stride + row * 128 (codes)
 and page * stride + P * 128 + row * 4 (the ue8m0 word), at any 16-byte multiple page stride, and no
-other byte of the buffer changes. P = 64 is the unchanged default."""
+other byte of the buffer changes. P = 64 is the default."""
 import pytest
 import torch
 
@@ -9,7 +9,7 @@ from isoexec.ops.attention.deepseek_v41_cache_sm100._extension import extension
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-STRIDE = 110880   # the vLLM block stride of the probe
+STRIDE = 110880   # a vLLM block stride (bytes)
 
 
 def _reference(buf, codes, sf, dest, P, stride):

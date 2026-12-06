@@ -31,8 +31,8 @@ below the segment is the reducer's own fixed DAG, which depends only on a term's
 The entropy partial ``A`` (``leaf_state_ent``) runs on the same lanes with the same two chains; it is not
 transcribed in ``reference.py``.
 
-Which reducer a deployment runs is a BINDING, not a schedule: :data:`BINDING` lists the base tree's choice per
-(logits dtype, vocabulary) class (``spec.py::DEFAULT_RECIPE_BY_CLASS``) and is not changed here.
+Which reducer a deployment runs is a BINDING, not a schedule: :data:`BINDING` restates the choice per
+(logits dtype, vocabulary) class that ``spec.py::DEFAULT_RECIPE_BY_CLASS`` makes; this module does not make it.
 """
 
 from __future__ import annotations

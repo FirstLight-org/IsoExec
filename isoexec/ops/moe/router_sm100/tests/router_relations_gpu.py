@@ -20,7 +20,7 @@ Gate 3 -- ``route_fused``:
   fused_repeat / fused_graph_replay
   (the logits program is ONE segment, the schedule policy's count: no segment decomposition relation)
   fused_logits_accuracy    vs the float64 GEMM (report)
-Backward (DESIGN.md "Backward"):
+Backward:
   bwd_vs_reference         (dX, dW, dl, idx) == reference.route_backward_reference, op for op
   bwd_table                the backward's recomputed table == the forward fused table
   bwd_row_invariance       dl and dX rows alone == the same rows inside other batches, shuffled

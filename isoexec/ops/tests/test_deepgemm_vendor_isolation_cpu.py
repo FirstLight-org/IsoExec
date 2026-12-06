@@ -1,10 +1,11 @@
 """The vendored DeepGEMM must stay isolated from any other DeepGEMM loaded in the process.
 
-Regression for a warmup failure: vLLM's bundled upstream DeepGEMM and this vendored copy
-compile the same C++ namespaces. GCC emitted ``deep_gemm::jit`` (the JIT runtime holding the include
-root) as an STB_GNU_UNIQUE symbol, which the loader unified across both RTLD_LOCAL extensions, so
-the later ``_C.init`` chose the include root and cache for both: vendored kernels compiled against
-upstream headers. No GPU is needed: JIT identity is read without constructing the CUDA runtime.
+vLLM's bundled upstream DeepGEMM and this vendored copy compile the same C++ namespaces. Without
+the isolation flags GCC emits ``deep_gemm::jit`` (the JIT runtime holding the include root) as an
+STB_GNU_UNIQUE symbol, which the loader unifies across both RTLD_LOCAL extensions, so the later
+``_C.init`` chooses the include root and cache for both and vendored kernels compile against
+upstream headers (a warmup failure). No GPU is needed: JIT identity is read without constructing
+the CUDA runtime.
 
 The extension tests build the vendored extension, so they run only when TORCH_EXTENSIONS_DIR names
 an explicit (non-shared) build directory and a CUDA toolkit is present; the symbol-binding test
@@ -65,7 +66,7 @@ def test_isolation_flags_stop_the_loader_sharing_inline_globals(tmp_path, isolat
     a = ctypes.CDLL(str(vendored), mode=os.RTLD_LOCAL)
     b = ctypes.CDLL(str(upstream), mode=os.RTLD_LOCAL)
     a.toy_init(1)
-    b.toy_init(2)  # the later init, as vLLM's _C.init was in that failure
+    b.toy_init(2)  # the later init, as vLLM's _C.init is in that failure mode
     if isolated:
         assert violations == []
         assert (a.toy_root(), b.toy_root()) == (1, 2)

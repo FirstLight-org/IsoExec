@@ -64,5 +64,5 @@ def test_published_expert_all_gradients_repeat_graph(rows):
         metrics[name]=err
         assert err<.03,(name,err)
     print('PUBLISHED_EXPERT_FP64_REL_L2',rows,metrics,flush=True)
-    # The BF16 placeholder backward (rows.dgrad / wgrad) reads the expert offsets on the host, so it is not
+    # The BF16 per-expert backward (rows.dgrad / wgrad) reads the expert offsets on the host, so it is not
     # graph-capturable; the repeat check above is its determinism gate.

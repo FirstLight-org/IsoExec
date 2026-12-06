@@ -31,9 +31,7 @@ specification registered (one segment per shard for every rule-3 reduction):
 | `sel` | top-k by (key, pool index) | exact, no schedule | | | | | |
 
 List capacity: `reduce(2051, b=64).S = 2112` (33 blocks). `schedule.digest()` hashes the generated schedule with the
-recipe ids. Difference from the previous port: `iscore` was two segments of 16 heads (8 lanes each, then
-`half0 + half1`); it is now one segment of 32 heads on 8 lanes. `ol` ran the projected program's 64-key windows in
-key coordinates for prefill rows; that program is gone.
+recipe ids.
 
 ## 2. Selector
 
@@ -81,8 +79,8 @@ capturable.
 Compared values / mismatches (`ISOEXEC_GLM_BATTERY_DIR` collects the counts):
 
 * `test_selector_gpu.py` (35 tests): 26,958,349 / 0. Pool vs float64 and vs the recipe emulation; score vs float64;
-  **score kernel == CPU interpreter of the generated schedule** (580 scores, incl. a probe that separates it from the
-  old two-segment sum); top-k vs the declared order; ties, NaN; execution configs; repeat; batch invariance, left /
+  **score kernel == CPU interpreter of the generated schedule** (580 scores, incl. a probe that separates it from a
+  two-segment sum); top-k vs the declared order; ties, NaN; execution configs; repeat; batch invariance, left /
   right padding; decode == prefill; chunked prefill == prefill; CUDA-graph decode; incremental pooled cache == full;
   fused lists == sorted members with pools dropped (T = 2700).
 * `test_absorbed_gpu.py` (14 tests): 1.75e9 / 0. **Trainer full sequence == engine prefill == chunks of 1000 / 333 /
@@ -98,8 +96,7 @@ Compared values / mismatches (`ISOEXEC_GLM_BATTERY_DIR` collects the counts):
 
 ## 6. Not claimed
 
-* Output bits differ from the previous port (index-head sum; one attention program).
-* The FP8 latent records use FL's V4.1 window-record quantizer; native vLLM 0.33 stores a plain FP8 cache for
+* The FP8 latent records use the V4.1 window-record quantizer; native vLLM 0.33 stores a plain FP8 cache for
   GLM-5.3 on SM100, a different quantization.
 * Native vLLM's indexer cache holds FWHT-rotated FP8 pooled keys (`index_kpool_compress`); this selector scores bf16
   pooled keys, as the region declares.
