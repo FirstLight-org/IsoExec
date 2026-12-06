@@ -103,6 +103,35 @@ def test_one_copy_per_node_loaded_by_the_leader_and_mapped_read_only(shm, tmp_pa
     assert after0 == after1 == {"weight", "scale"}                   # a later load writes nothing
 
 
+def test_memfd_backing_shares_one_copy_and_leaves_no_file(shm, monkeypatch):
+    """ISOEXEC_HOST_BUFFERS=memfd: the leader's anonymous shmem file is opened by the other ranks through
+    /proc/<pid>/fd, nothing is created in SHM_DIR, and the memfd is closed once every rank mapped it."""
+    monkeypatch.setenv(host_tables.BACKING_ENV, "memfd")
+
+    def rank_fn(rank, cls):
+        table, items = taken()
+        shared = cls(items, checkpoint=None, stage="s", read_only_register=True)
+        if shared.leader:
+            table.weight.view(torch.uint8).fill_(7)
+            table.scale.view(torch.uint8).fill_(127)
+        shared.finish("cpu")
+        return (shared.leader, shared.path.startswith("/proc/"), shared.memfd,
+                int(table.weight.view(torch.uint8).sum()), int(table.scale.view(torch.uint8).sum()))
+
+    results, errors = run(2, rank_fn)
+    assert errors == [None, None]
+    assert [r[0] for r in results] == [True, False] and all(r[1] for r in results)
+    assert all(r[2] is None for r in results)                         # the leader closed its memfd
+    assert results[0][3:] == results[1][3:] == (7 * 3 * (4096 + 5), 127 * 6)
+    assert [p for p in os.listdir(shm) if p.startswith(host_tables.PREFIX)] == []
+
+
+def test_an_unknown_backing_is_refused(shm, monkeypatch):
+    monkeypatch.setenv(host_tables.BACKING_ENV, "hugetlb")
+    with pytest.raises(RuntimeError, match="shm or memfd"):
+        NodeSharedHostBuffers(taken()[1], checkpoint=None, stage="s")
+
+
 def test_a_rank_that_maps_another_identity_fails_closed(shm, monkeypatch):
     original = NodeSharedHostBuffers._create
 

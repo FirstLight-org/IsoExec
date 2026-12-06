@@ -60,6 +60,9 @@ HOST_GIB = {("native", 4, 24): 757, ("isoexec", 4, 24): 780, ("native", 4, 32): 
 # One copy of the two Engram hash tables (FP8 rows and scales); the IsoExec arm keeps the engine's and the trainer's
 # copy in /dev/shm, one segment per node and stage.
 ENGRAM_COPY_GIB = 188.9
+# Site setting for hosts without shared storage: every node writes RUN_ROOT on its own disk, and the operator gathers
+# the other nodes' arm directories into the head's after each arm (the cluster check records it as a warning).
+NODE_LOCAL_ENV = "V41_NODE_LOCAL_RUN_ROOT"
 EXPECTED_LAYERS = 40
 PACKAGES = ("torch", "vllm", "megatron-core", "megatron-bridge", "transformer-engine", "transformer_engine",
             "transformer-engine-cu13", "flashinfer-python", "flashinfer-cubin", "triton", "transformers", "ray",
@@ -349,6 +352,14 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
     except OSError as exc:
         storage.update(writable=False, error=str(exc))
     marker = Path(run_dir) / "nodes" / socket.gethostname()
+    if os.environ.get(NODE_LOCAL_ENV) == "1":
+        # Site without shared storage: every node's processes write the arm's per-process records under the node's
+        # own copy of the run directory (gathered into the head's after the arm), so create them here first.
+        for sub in ("logs", "receipts", "load-timers", "vllm-steps", "memory"):
+            try:
+                (Path(run_dir) / sub).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(socket.gethostname() + "\n")
@@ -401,6 +412,7 @@ def cluster_problems(nodes: list[dict], head: dict, *, arm: str, gpus_per_node: 
     """``launcher_env`` is the launcher's environment (after its exports), which the IsoExec arm's Ray daemons
     may repeat but not extend."""
     launcher_env = os.environ if launcher_env is None else launcher_env
+    memfd = launcher_env.get("ISOEXEC_HOST_BUFFERS") == "memfd"
     problems = []
     if len(nodes) != node_count:
         problems.append(f"{len(nodes)} Ray GPU nodes, the declaration has {node_count}")
@@ -483,7 +495,9 @@ def cluster_problems(nodes: list[dict], head: dict, *, arm: str, gpus_per_node: 
             problems.append(f"{name}: {available:.0f} GiB of host memory available, the arm pins about "
                             f"{HOST_GIB[arm, tp, ep]} GiB during rollout (two Engram copies, the trainer's parameter "
                             f"copy)")
-        if arm == "isoexec" and (n.get("dev_shm_free_gib") or 0) < 2 * ENGRAM_COPY_GIB:
+        # ISOEXEC_HOST_BUFFERS=memfd keeps the two Engram segments in memfds, bounded by host memory (checked above,
+        # with both copies counted), not by the /dev/shm mount.
+        if arm == "isoexec" and not memfd and (n.get("dev_shm_free_gib") or 0) < 2 * ENGRAM_COPY_GIB:
             problems.append(f"{name}: /dev/shm has {n.get('dev_shm_free_gib') or 0:.0f} GiB free, the IsoExec engine's "
                             f"and trainer's Engram segments take {2 * ENGRAM_COPY_GIB:.0f} GiB")
         memlock = n["limits"].get("RLIMIT_MEMLOCK")
@@ -538,7 +552,7 @@ def cluster(args) -> int:
         plugins = native_vllm_plugins()           # what the launcher hands the native engines
     # The task runs with the Ray daemon's own environment plus only the source path, so what it records is what
     # every worker inherits before the launcher's runtime env.
-    env = {k: os.environ[k] for k in ("PYTHONPATH", "LD_LIBRARY_PATH") if k in os.environ}
+    env = {k: os.environ[k] for k in ("PYTHONPATH", "LD_LIBRARY_PATH", NODE_LOCAL_ENV) if k in os.environ}
     here = str(Path(__file__).resolve().parent)         # this module, for a worker that unpickles host_record
     env["PYTHONPATH"] = here + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     ray.init(address=ray_address(), runtime_env=dict(env_vars=env), log_to_driver=False,
@@ -578,7 +592,10 @@ def cluster(args) -> int:
                 break
             time.sleep(15)         # the previous arm's processes may still be exiting
         missing = [n["host"] for n in nodes if not (args.run / "nodes" / n["host"]).is_file()]
-        if missing:
+        if missing and os.environ.get(NODE_LOCAL_ENV) == "1":
+            print(f"cluster warning: node-local RUN_ROOT ({NODE_LOCAL_ENV}=1); gather {missing}'s arm directories "
+                  f"after the run", file=sys.stderr)
+        elif missing:
             problems.append(f"{missing} wrote the run directory, but the head does not see it (not shared storage)")
     finally:
         ray.shutdown()
@@ -612,6 +629,13 @@ def sample_memory(run_dir: str, period: float) -> dict:
     return dict(host=socket.gethostname(), samples=samples)
 
 
+def touch_stop(run_dir: str) -> None:
+    """On one node: create RUN/memory/stop, which ends that node's sampler."""
+    folder = Path(run_dir) / "memory"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "stop").touch()
+
+
 def memory(args) -> int:
     """Sample every GPU node's host and GPU memory for the arm's duration (the launcher starts this beside SkyRL
     and touches RUN/memory/stop when the arm ends). The tasks take no CPU from the run's placement."""
@@ -624,8 +648,16 @@ def memory(args) -> int:
     try:
         task = ray.remote(num_cpus=0)(sample_memory)
         nodes = [n for n in ray.nodes() if n["Alive"] and n["Resources"].get("GPU")]
-        done = ray.get([task.options(scheduling_strategy=NodeAffinitySchedulingStrategy(n["NodeID"], soft=False))
-                        .remote(str(args.run), args.period) for n in nodes])
+        pinned = [NodeAffinitySchedulingStrategy(n["NodeID"], soft=False) for n in nodes]
+        refs = [task.options(scheduling_strategy=s).remote(str(args.run), args.period) for s in pinned]
+        # The launcher touches RUN/memory/stop on the head; a node-local RUN_ROOT (no shared storage) does not show it
+        # to the other nodes, so the head repeats it on every node (a no-op on shared storage).
+        stop = args.run / "memory" / "stop"
+        while not stop.exists():
+            time.sleep(2)
+        touch = ray.remote(num_cpus=0)(touch_stop)
+        ray.get([touch.options(scheduling_strategy=s).remote(str(args.run)) for s in pinned])
+        done = ray.get(refs)
     finally:
         ray.shutdown()
     (args.run / "memory" / "samplers.json").write_text(json.dumps(done, indent=2, sort_keys=True) + "\n")

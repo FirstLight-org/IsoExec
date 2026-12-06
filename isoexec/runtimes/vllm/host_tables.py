@@ -18,6 +18,13 @@ rank of a stage holds the same bytes, so one copy serves a node:
 Name: ``{PREFIX}{identity digest}-{leader pid}`` (the header holds the identity's SHA-256), where the identity covers the checkpoint fingerprint
 (path, sizes and modification times of its files), the buffer layout and the stage. A leader removes
 segments of the same digest whose creator no longer runs (a crashed load) before creating its own.
+
+``ISOEXEC_HOST_BUFFERS=memfd`` (site setting; default ``shm``): the leader creates the segment with
+``memfd_create`` instead of a file in ``SHM_DIR`` and publishes it as ``/proc/<leader pid>/fd/<fd>``, which the
+co-located ranks open as they would the file. A memfd is shmem like ``/dev/shm`` (same pages, same
+``cudaHostRegister`` and the same bytes), but it is not bounded by the size of the ``/dev/shm`` mount, which some
+container hosts cap below the two Engram copies; host memory bounds it instead. The leader closes the memfd once
+every co-located rank has mapped it, where the file would be unlinked, so no name outlives the load either way.
 """
 from __future__ import annotations
 
@@ -41,6 +48,16 @@ HEADER = 4096
 FILLING, READY = 0, 1
 #: Free space ``SHM_DIR`` must keep beyond the segment.
 SHM_MARGIN = 1 << 30
+#: Where the segment lives: ``shm`` (a file in ``SHM_DIR``) or ``memfd`` (an anonymous shmem file, see above).
+BACKING_ENV = "ISOEXEC_HOST_BUFFERS"
+
+
+def backing() -> str:
+    """The segment backing ``ISOEXEC_HOST_BUFFERS`` selects (``shm`` default, ``memfd``); raises on another value."""
+    value = os.environ.get(BACKING_ENV, "shm") or "shm"
+    if value not in ("shm", "memfd"):
+        raise ValueError(f"{BACKING_ENV} must be shm or memfd, got {value!r}")
+    return value
 
 
 def checkpoint_fingerprint(path: str | None) -> dict:
@@ -162,6 +179,7 @@ class NodeSharedHostBuffers:
                                               sort_keys=True))
         self.digest = _digest(self.identity)
         self.registered = None             # bases of the pieces registered with CUDA
+        self.memfd = None                  # the leader's memfd (ISOEXEC_HOST_BUFFERS=memfd) until every rank mapped it
         self.device_base = None
         self.ready = False
         host = socket.gethostname()
@@ -191,7 +209,10 @@ class NodeSharedHostBuffers:
         except Exception as exc:
             error = repr(exc)
         mapped = self._gather(error)
-        if self.leader and path is not None:
+        if self.leader and self.memfd is not None:
+            os.close(self.memfd)            # every co-located rank has mapped it (or failed); mappings persist
+            self.memfd = None
+        elif self.leader and path is not None:
             try:
                 os.unlink(path)             # every co-located rank has mapped it (or failed); mappings persist
             except OSError:
@@ -214,6 +235,8 @@ class NodeSharedHostBuffers:
 
     # ------------------------------------------------------------------------- segment
     def _create(self) -> str:
+        if backing() == "memfd":
+            return self._create_memfd()
         remove_stale(self.digest, self.directory)
         stat = os.statvfs(self.directory)
         if stat.f_bavail * stat.f_frsize < self.total + SHM_MARGIN:
@@ -234,6 +257,22 @@ class NodeSharedHostBuffers:
             os.close(fd)
         self.writable = True
         return path
+
+    def _create_memfd(self) -> str:
+        """The leader's segment as an anonymous shmem file; the other ranks open ``/proc/<pid>/fd/<fd>``."""
+        fd = os.memfd_create(f"{PREFIX}{self.digest}", os.MFD_CLOEXEC)
+        try:
+            os.ftruncate(fd, self.total)
+            self.mapping = mmap.mmap(fd, self.total, flags=mmap.MAP_SHARED)
+            self.array = np.frombuffer(self.mapping, dtype=np.uint8)
+            head = _header(self.identity, FILLING)
+            self.mapping[:len(head)] = head
+        except BaseException:
+            os.close(fd)
+            raise
+        self.memfd = fd
+        self.writable = True
+        return f"/proc/{os.getpid()}/fd/{fd}"
 
     def _map(self, path: str, *, writable: bool) -> None:
         fd = os.open(path, os.O_RDWR if writable else os.O_RDONLY)
@@ -389,5 +428,5 @@ def read_only_registration_supported(device) -> bool:
     return err == rt.cudaError_t.cudaSuccess and bool(value)
 
 
-__all__ = ["HEADER", "MAGIC", "NodeSharedHostBuffers", "PREFIX", "SHM_DIR", "checkpoint_fingerprint",
-           "identity_of", "identity_sha", "layout", "read_header", "read_only_registration_supported", "remove_stale"]
+__all__ = ["BACKING_ENV", "HEADER", "MAGIC", "NodeSharedHostBuffers", "PREFIX", "SHM_DIR", "checkpoint_fingerprint",
+           "identity_of", "identity_sha", "layout", "read_header", "read_only_registration_supported", "remove_stale", "backing"]

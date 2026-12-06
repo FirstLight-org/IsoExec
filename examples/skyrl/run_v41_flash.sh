@@ -20,7 +20,8 @@
 # captured). Both arms sleep at level 2, SkyRL's default for a full-weight sync, as for GLM.
 # Site overrides: V41_DEPLOYMENT (default deploy/node3x8_gsm8k_lowbit.json, TP4 / DP6 / EP24; node4x8_gsm8k_lowbit.json
 # is TP4 / DP8 / EP32), V41_TRAIN_PROMPTS (default 96: 384 sequences split over DP6 and DP8), V41_ENGINE_UTIL
-# (default 0.8, both arms).
+# (default 0.8, both arms), V41_HOST_BUFFERS (shm or memfd, IsoExec's Engram segments), V41_NODE_LOCAL_RUN_ROOT=1
+# (no shared storage: each node writes RUN_ROOT on its own disk; gather the other nodes' arm directories afterwards).
 set -euo pipefail
 mode=${1:?expected native or isoexec}
 shift
@@ -110,6 +111,14 @@ else
   export ISOEXEC_LOAD_TIMERS_DIR="$run/load-timers" ISOEXEC_RUN_RECEIPTS="$run/receipts"
   unset ISOEXEC_DG_JIT_SEAL
   if ((rehearsal)); then export ISOEXEC_DG_JIT_SEAL=serve,train; fi
+  # Site override: V41_HOST_BUFFERS=memfd keeps the node-shared Engram segments in memfds instead of /dev/shm files
+  # (hosts whose /dev/shm mount is smaller than the two copies); the same shmem pages and bytes.
+  unset ISOEXEC_HOST_BUFFERS
+  case ${V41_HOST_BUFFERS:-shm} in
+    shm) ;;
+    memfd) export ISOEXEC_HOST_BUFFERS=memfd;;
+    *) echo "V41_HOST_BUFFERS must be shm or memfd" >&2; exit 2;;
+  esac
   if ((! validating)); then : "${ISOEXEC_PREBUILT_DIR:?the swept and replayed prebuilt kernel store (see the runbook)}"; fi
   extra=()
   arm_overrides=("isoexec.trainer_capture_max_tokens=$capture")

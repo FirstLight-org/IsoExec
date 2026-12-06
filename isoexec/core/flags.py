@@ -1439,6 +1439,14 @@ FLAGS: List[Flag] = [
         notes="Selects no kernel: a hit loads the same bytes either way; only whether a miss may compile changes.",
     ),
     Flag(
+        "ISOEXEC_HOST_BUFFERS", "shm", ("both",),
+        "backing of the node-shared host-resident buffers (the V4.1 Engram tables): shm = a file in /dev/shm, "
+        "memfd = an anonymous shmem file the co-located ranks open through /proc/<pid>/fd",
+        DEPLOYMENT, (TRAIN, ENGINE),
+        notes="runtimes/vllm/host_tables.py. Selects no kernel: the same shmem pages, bytes and cudaHostRegister "
+        "either way; memfd is for hosts whose /dev/shm mount is smaller than the segments.",
+    ),
+    Flag(
         "ISOEXEC_PREBUILT_VERIFY", "0", ("both",),
         "re-hash each prebuilt extension and the toolchain headers its build read at every load (off: size check)",
         DIAGNOSTIC, (TRAIN, ENGINE),
@@ -1760,6 +1768,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "CUDNN_HOME": "include directories folded into the prebuilt store's key by content",
     "CUDNN_PATH": "include directories folded into the prebuilt store's key by content",
     "ISOEXEC_LOAD_TIMERS_DIR": "diagnostics: where cold-start timer records are written",
+    "ISOEXEC_HOST_BUFFERS": "where the node-shared host buffers live (a /dev/shm file or a memfd); the same shmem "
+                            "pages and bytes, selects no kernel",
     "ISOEXEC_DG_JIT_NVCC_COMPILER": "the compiler the vendored DeepGEMM JIT runs; prebuilt-only mode points it at a "
                                     "refusal that answers --version with the real nvcc, so every key is unchanged",
     "ISOEXEC_DG_JIT_SEAL": "diagnostics: refuse a JIT compile after the engine's load or warm-up or the trainer's "
