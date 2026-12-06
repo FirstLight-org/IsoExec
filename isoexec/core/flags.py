@@ -1486,6 +1486,42 @@ FLAGS: List[Flag] = [
         "ISOEXEC_DEEPGEMM_BUILD_VERBOSE", "0", ("both",),
         "vendored DeepGEMM host extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
+    # SM100 GLM-5.3 expert paths. Each selects between implementations that no statement or test makes bitwise
+    # equal for every value, so both are compared (NUMERICS_SWITCHES).
+    Flag(
+        "ISOEXEC_GLM53_EP_OVERLAP", "serial", ("both",),
+        "GLM-5.3 expert-parallel exchange: serial, split, dispatch, return, dispatch_dense, dispatch_packed, "
+        "dispatch_packed_full, or the colocated TP = EP paths replicated_decode / replicated_direct / replicated_nccl",
+        DEPLOYMENT, (TRAIN, ENGINE),
+        notes="ops/moe/glm_checkpoint_sm100/ep.py _exchange_mode and models/glm5_3_flash (bf16.py, seams.py, "
+        "prebuilt_sweep.py); unset reads as serial everywhere. The modes compute the shared expert through "
+        "different kernels (ep._shared_rows vs ep._dense_shared_rows) and the replicated modes run the replicated "
+        "expert kernels.",
+    ),
+    Flag(
+        "ISOEXEC_GROUPED_BF16_TOKEN_TILE", "", ("both",),
+        "force the sparse token tile (0, 16, 32, 64 or 128) of the grouped BF16 expert projections; unset: "
+        "models/glm5_3_flash/grouped_bf16 picks it per call (token_tile_for), ExpertLinear.bind without a tile takes 0",
+        DIAGNOSTIC, (TRAIN, ENGINE),
+        notes="ops/moe/moe_sm100/grouped_linear.py. A forced tile skips the measured_actor_projection qualification, "
+        "and a nonzero tile also selects the fused clamped-SwiGLU forward at inference (grouped_bf16.project_experts).",
+    ),
+    Flag(
+        "ISOEXEC_GROUPED_BF16_DGRAD", "", ("trainer",),
+        "input gradient of the grouped BF16 expert projections: 1 forces the grouped Triton kernel (grouped_dgrad), "
+        "any other value the per-expert torch.mm; unset: the projection layout decides",
+        DIAGNOSTIC, (TRAIN,),
+        notes="ops/moe/moe_sm100/grouped_linear.py _Linear.backward; backward only. A forced kernel skips the "
+        "measured_actor_projection qualification.",
+    ),
+    Flag(
+        "ISOEXEC_GROUPED_BF16_WGRAD", "", ("trainer",),
+        "weight gradients of the grouped BF16 expert projections: 1 forces the DeepGEMM grouped kernel "
+        "(grouped_wgrad), any other value the per-weight path; unset: the projection layout decides",
+        DIAGNOSTIC, (TRAIN,),
+        notes="ops/moe/moe_sm100/grouped_linear.py _Linear.backward; backward only. A forced kernel skips the "
+        "measured_actor_projection qualification.",
+    ),
 ]
 
 
@@ -1563,7 +1599,11 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_PIN_CONFIGS",
     "ISOEXEC_GDN_SEQ_META_CACHE",
     "ISOEXEC_GDN_SLOT_MAP_SIZE",
+    "ISOEXEC_GLM53_EP_OVERLAP",
     "ISOEXEC_GQA_SM90_CUTLASS",
+    "ISOEXEC_GROUPED_BF16_DGRAD",
+    "ISOEXEC_GROUPED_BF16_TOKEN_TILE",
+    "ISOEXEC_GROUPED_BF16_WGRAD",
     "ISOEXEC_MLA_SM90_CUDA_HOME",
     "ISOEXEC_MLA_SM90_CUTLASS",
     "ISOEXEC_MLA_SM90_PROFILE",
@@ -1761,6 +1801,25 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_DS_EP_EXCHANGE": "transport of the V4.1 engine experts (MegaMoE EP over NVLink vs the fixed-order NCCL "
                               "exchange); same bits, agreed across the EP group",
     "ISOEXEC_DS_ACTOR_MEGA_ROWS_PER_RANK": "BF16 MegaMoE workspace capacity; larger calls run in equal chunks",
+    "ISOEXEC_MEGA_PDL": "launch attribute of the replicated-input BF16 MegaMoE (programmatic dependent of the router); "
+                        "its route readers wait for the router's completion (moe/deepseek_v41_sm100/mega.py "
+                        "_call_replicated): the same kernel and bits",
+    "ISOEXEC_MEGA_BROADCAST": "row bound of the replicated MegaMoE's broadcast exchange (else home fold + push); "
+                              "\"Placement only: same bits either way\" (moe/deepseek_v41_sm100/mega.py). It selects "
+                              "the exchange of a call, so every rank of the call reads the same value",
+    "ISOEXEC_MEGA_SHARED_EARLY": "row bound up to which the replicated MegaMoE runs the shared expert's down "
+                                 "projection before the routed tasks; \"Placement only\" (moe/deepseek_v41_sm100/"
+                                 "mega.py): the combine order (ascending expert id, shared expert last) is fixed",
+    "ISOEXEC_KDA_FUSED_DECODE_NORM": "engine decode only: the KDA state pass also evaluates the gated norm, \"the same "
+                                     "program as gated_rms_norm\" (kda/glm_sm100/engine.py _decode_fused; csrc/"
+                                     "decode_rec.cu gn_partial / gn_finish keep layer.cu gnorm_fwd_kernel's order)",
+    "ISOEXEC_MHC_FUSED_SPLIT": "two-launch vs four-launch mHC split (residual/mhc_sm100/policy_split.py); both publish "
+                               "the same words (tests/test_policy_split_cpu.py "
+                               "test_two_launch_split_equals_four_launch_program)",
+    "ISOEXEC_MHC_FUSED_MAX_ROWS": "row bound of the two-launch mHC split; \"Ownership only: both paths publish the same "
+                                  "words\" (residual/mhc_sm100/policy_split.py; the same test)",
+    "ISOEXEC_RUN_RECEIPTS": "diagnostics: the directory collectives/ep_step_sum.report writes each trainer rank's EP "
+                            "gradient-sum receipt to; selects nothing",
     "ISOEXEC_DG_JIT_CACHE_DIR": "a filesystem cache location",
     "ISOEXEC_PREBUILT_DIR": "a filesystem cache location (ops/prebuilt.py)",
     "ISOEXEC_PREBUILT_ONLY": "whether a cache miss may compile; a hit loads the same bytes either way",
