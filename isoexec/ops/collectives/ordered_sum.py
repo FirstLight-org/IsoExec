@@ -67,3 +67,24 @@ def ordered_sum(tensor, group=None, *, chunk_elements=262144):
         dist.all_gather(parts, local, group=group)
         result[start:start + local.numel()].copy_(sum_partials(parts))
     return result.view_as(tensor)
+
+
+@torch.no_grad()
+def ordered_sum_scatter(tensor, group=None):
+    """This rank's equal dim-0 slice of ``ordered_sum(tensor, group)``: the same ascending-rank FP32/FP64 additions,
+    one rounding, element by element (``sum_partials``), at a reduce-scatter's cost -- one all-to-all of the row
+    chunks, no all-gather. The sequence-parallel adjoint of a gather whose consumers leave per-rank partials.
+
+    All ranks must enter; dim 0 must split into equal chunks (an empty tensor gives an empty chunk)."""
+    if not tensor.is_floating_point():
+        raise TypeError("ordered_sum_scatter expects a floating-point gradient")
+    world = dist.get_world_size(group) if dist.is_initialized() else 1
+    if tensor.shape[0] % world:
+        raise ValueError(f"ordered_sum_scatter: {tensor.shape[0]} rows do not split into {world} equal chunks")
+    if world == 1:
+        return tensor
+    tensor = tensor.contiguous()
+    received = torch.empty_like(tensor)
+    if tensor.numel():
+        dist.all_to_all_single(received, tensor, group=group)  # received[r] = rank r's partial of this rank's rows
+    return sum_partials(received.view(world, tensor.shape[0] // world, *tensor.shape[1:]).unbind(0))
