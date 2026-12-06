@@ -185,6 +185,18 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py": (
         "needs a built vLLM engine and its cumem allocator; belongs to the engine gate"
     ),
+    "isoexec/models/glm5_3_flash/tests/trainer_sp_check_gpu.py": (
+        "the GLM trainer's sequence-parallel gate: torchrun on 4 GPUs (one NCCL rank each), a --arm tp then a "
+        "--arm sp run on a BF16 slice checkpoint named by ISOEXEC_GLM53_SLICE (its docstring); SP's log-probs and "
+        "unmarked gradients equal TP's bit for bit"
+    ),
+    "isoexec/models/glm5_3_flash/tests/trainer_sp_profile_gpu.py": (
+        "a torchrun profiling harness (4 ranks, a slice checkpoint, one arm per run); it measures and asserts nothing"
+    ),
+    "isoexec/models/glm5_3_flash/tests/trainer_sp_replay_gpu.py": (
+        "replays the units of a trainer_sp_profile_gpu --inventory one at a time (one GPU; the collectives under "
+        "torchrun); needs that inventory, measures and asserts nothing"
+    ),
 }
 
 

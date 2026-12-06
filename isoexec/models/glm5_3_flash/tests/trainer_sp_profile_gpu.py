@@ -22,7 +22,9 @@ aligns the k-th launch of each collective kernel of a site across the ranks by i
 timestamps, one clock on one host) and counts only the time after the last rank arrived as cost, the rest as wait.
 """
 import argparse
+import collections
 import functools
+import hashlib
 import json
 import os
 import statistics
@@ -125,12 +127,10 @@ class SavedBySite:
 
 
 # ---------------------------------------------------------------------------------------------- profile parse
-def analyze(prof, main_thread):
-    """(kernel instances [site, name, start_ns, dur_ns] in host-clock ns, host time per site in us, the host's
-    blocking waits on the device per site [count, us])."""
+def _site_of(events, main_thread):
+    """The site of a CPU event: its labelled scopes on the forward thread; on an autograd thread, the scopes of the
+    forward op whose node it evaluates."""
     cpu_t = torch.autograd.DeviceType.CPU
-    trace_start = prof.profiler.kineto_results.trace_start_ns()
-    events = list(prof.events())
     paths = {}
 
     def path(e):
@@ -175,11 +175,25 @@ def analyze(prof, main_thread):
             return "bwd ~" + node.name[len(EVAL):][:40]
         return "bwd " + path(f)
 
+    return site, path
+
+
+def _device_work(e) -> bool:
+    return not (e.device_type == torch.autograd.DeviceType.CPU or getattr(e, "is_user_annotation", False)
+                or e.name.startswith(ANNOTATION) or "annotation" in str(getattr(e, "activity_type", "")))
+
+
+def analyze(prof, main_thread):
+    """(kernel instances [site, name, start_ns, dur_ns] in host-clock ns, host time per site in us, the host's
+    blocking waits on the device per site [count, us])."""
+    cpu_t = torch.autograd.DeviceType.CPU
+    trace_start = prof.profiler.kineto_results.trace_start_ns()
+    events = list(prof.events())
+    site, path = _site_of(events, main_thread)
     frontend = {e.id: e for e in events if e.device_type == cpu_t and not e.linked_correlation_id}
     kernels = []
     for e in events:
-        if (e.device_type == cpu_t or getattr(e, "is_user_annotation", False) or e.name.startswith(ANNOTATION)
-                or "annotation" in str(getattr(e, "activity_type", ""))):
+        if not _device_work(e):
             continue
         op = frontend.get(e.linked_correlation_id)
         s = site(op) if op is not None else "~unattributed"
@@ -293,6 +307,269 @@ def bench(model, tp_group, world, rows, width):
     return res
 
 
+# ----------------------------------------------------------------------------------------------- inventory
+#: Collective entry points: the outermost one on the stack is one collective unit (timed on the TP group, not alone).
+COLLECTIVES = (
+    ("isoexec.models.glm5_3_flash.parallel", "DistTp", ("gather", "merge_bf16_root", "merge", "sum", "gather_rows",
+                                                        "sum_scatter", "merge_bf16_root_scattered")),
+    ("pik.allreduce", None, ("tree_all_reduce", "tree_reduce_scatter", "tree_all_reduce_rounded", "gather_last_dim")),
+    ("isoexec.ops.collectives.pik.allreduce", None, ("tree_all_reduce", "tree_reduce_scatter",
+                                                     "tree_all_reduce_rounded", "gather_last_dim")),
+    ("pik.owner", None, ("lamport_all_reduce",)),
+    ("isoexec.ops.collectives.pik.owner", None, ("lamport_all_reduce",)),
+    ("isoexec.ops.collectives.ordered_sum", None, ("ordered_sum", "ordered_sum_scatter")),
+    ("isoexec.ops.collectives.tp_bytes", None, ("tree_grad_sum", "tree_grad_reduce_scatter", "_gather_dim0")),
+    ("torch.distributed", None, ("all_gather_into_tensor", "all_gather", "all_to_all_single", "all_to_all",
+                                 "all_reduce", "reduce_scatter_tensor", "broadcast", "barrier")),
+)
+
+
+class Inventory:
+    """The call log of the inventory step. Every aten op (through a dispatch mode), IsoExec C-extension entry, Triton
+    launch and collective entry point runs inside ``record_function('<kind>:<n>')``; ``calls[n]`` is its signature and
+    ``sigs[signature]`` its name and arguments (shape, dtype, stride of each tensor; scalars by value; parameters by
+    name). With ``keep`` set (a second, unprofiled step), the first call of each signature also keeps its integer and
+    bool tensors, so a replay indexes what the step indexed."""
+
+    def __init__(self, model):
+        import threading
+
+        self.params = {p.data_ptr(): n for n, p in model.named_parameters()}
+        self.calls, self.sigs, self.keep = [], {}, None
+        self.coll_seq = []  # (call id, signature) of every outermost collective call, in program order
+        self.on = False
+        self._mu, self._tls = threading.Lock(), threading.local()
+
+    def meta(self, x, ints):
+        if isinstance(x, torch.Tensor):
+            d = dict(shape=list(x.shape), dtype=str(x.dtype).replace("torch.", ""), stride=list(x.stride()),
+                     device=x.device.type)
+            try:
+                name = self.params.get(x.data_ptr()) if x.numel() else None
+            except RuntimeError:  # no storage (a tensor subclass)
+                return dict(d, nostorage=True)
+            if name is not None:
+                d["param"] = name
+            elif not (x.is_floating_point() or x.is_complex()) and x.numel() * x.element_size() <= 64 << 20:
+                d["int"] = len(ints)
+                ints.append(x)
+            return d
+        if isinstance(x, (list, tuple)):
+            return dict(seq=[self.meta(v, ints) for v in x]) if len(x) <= 512 else dict(seq_len=len(x))
+        if x is None or isinstance(x, (bool, int, float, str)):
+            return dict(v=x)
+        if isinstance(x, (torch.dtype, torch.device, torch.memory_format, torch.layout)):
+            return dict(v=str(x))
+        if isinstance(x, dist.ProcessGroup):
+            return dict(group=x.size())
+        return dict(type=type(x).__name__)
+
+    def call(self, kind, name, fn, a, k):
+        tls = self._tls
+        if not self.on or getattr(tls, "busy", False):
+            return fn(*a, **k)
+        tls.busy = True
+        try:
+            ints = []
+            m = dict(args=[self.meta(v, ints) for v in a], kwargs={kk: self.meta(v, ints) for kk, v in k.items()})
+            sig = hashlib.sha1(json.dumps([kind, name, m], sort_keys=True, default=str).encode()).hexdigest()[:16]
+            with self._mu:
+                n = len(self.calls)
+                self.calls.append(sig)
+                self.sigs.setdefault(sig, dict(kind=kind, name=name, **m))
+                if self.keep is not None and ints and sig not in self.keep:
+                    self.keep[sig] = [t.detach().clone() for t in ints]
+                if kind == "coll" and not getattr(tls, "coll", 0):
+                    self.coll_seq.append((n, sig))
+        finally:
+            tls.busy = False
+        outer = kind == "coll"
+        if outer:
+            tls.coll = getattr(tls, "coll", 0) + 1
+        try:
+            with torch.profiler.record_function(f"{kind}:{n}"):
+                return fn(*a, **k)
+        finally:
+            if outer:
+                tls.coll -= 1
+
+    def install(self):
+        """Wrap the collective entry points, every C-extension function outside site-packages, and Triton's launch;
+        returns the dispatch mode that logs the aten ops and the names of the wrapped extension modules."""
+        import importlib
+
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        inv = self
+
+        def wrap(kind, label, fn):
+            @functools.wraps(fn)
+            def wrapped(*a, **k):
+                return inv.call(kind, label, fn, a, k)
+            wrapped.__isoexec_inventory__ = True
+            return wrapped
+
+        for mod_name, cls_name, names in COLLECTIVES:
+            try:
+                mod = importlib.import_module(mod_name)
+            except ImportError:
+                continue
+            owner = getattr(mod, cls_name) if cls_name else mod
+            for n in names:
+                fn = getattr(owner, n, None)
+                if fn is not None and not getattr(fn, "__isoexec_inventory__", False):
+                    setattr(owner, n, wrap("coll", f"{mod_name}.{cls_name + '.' if cls_name else ''}{n}", fn))
+        # extension modules: IsoExec's prebuilt store loads them without registering them in sys.modules, so
+        # look for every loaded module object (gc), keyed by its own name (the one a replay loads it under)
+        import gc
+        import types
+
+        exts, seen = [], set()
+        mods = [m for m in gc.get_objects() if isinstance(m, types.ModuleType)] + list(sys.modules.values())
+        for mod in mods:
+            f = getattr(mod, "__file__", None) or ""
+            if id(mod) in seen or not f.endswith(".so") or "site-packages" in f or "dist-packages" in f:
+                continue
+            seen.add(id(mod))
+            count = 0
+            for n in dir(mod):
+                fn = getattr(mod, n, None)
+                if not n.startswith("_") and type(fn).__name__ == "builtin_function_or_method":
+                    setattr(mod, n, wrap("ext", f"{mod.__name__}.{n}", fn))
+                    count += 1
+            if count:
+                exts.append(dict(module=mod.__name__, file=f, functions=count))
+        # the row-parallel projections (GEMM + all-reduce, or + reduce-scatter under SP) are one collective unit:
+        # the closures each projection set holds
+        from isoexec.models.glm5_3_flash import bf16
+
+        for obj in gc.get_objects():
+            if isinstance(obj, bf16.Bf16CheckpointProjections):
+                for attr in ("row_linear", "row_linear_rs"):
+                    fn = getattr(obj, attr, None)
+                    if fn is not None and not getattr(fn, "__isoexec_inventory__", False):
+                        setattr(obj, attr, wrap("coll", f"Bf16CheckpointProjections.{attr}", fn))
+        try:
+            from triton.runtime.jit import JITFunction
+
+            orig = JITFunction.run
+            if not getattr(orig, "__isoexec_inventory__", False):
+                def run_kernel(self, *a, **k):
+                    return inv.call("triton", getattr(self.fn, "__qualname__", repr(self)),
+                                    lambda *a2, **k2: orig(self, *a2, **k2), a, k)
+                run_kernel.__isoexec_inventory__ = True
+                JITFunction.run = run_kernel
+        except ImportError:
+            pass
+
+        class Mode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func.namespace == "profiler":
+                    return func(*args, **(kwargs or {}))
+                return inv.call("aten", str(func), func, args, kwargs or {})
+
+        return Mode, exts
+
+
+def inventory_rows(prof, main_thread, inv):
+    """Every kernel of the profiled step with its site and its unit: the outermost collective entry on its stack if
+    any ('coll'), else the outermost logged call ('aten' / 'ext' / 'triton'), else the innermost profiler op with
+    recorded shapes ('prof'), else its innermost CPU op ('none'). Returns (units, kernels)."""
+    cpu_t = torch.autograd.DeviceType.CPU
+    events = list(prof.events())
+    site, _ = _site_of(events, main_thread)
+    frontend = {e.id: e for e in events if e.device_type == cpu_t and not e.linked_correlation_id}
+    units, kernels = {}, {}
+    for e in events:
+        if not _device_work(e):
+            continue
+        op = frontend.get(e.linked_correlation_id)
+        coll = call = shaped = None
+        p = op
+        while p is not None:
+            kind, _, n = p.name.partition(":")
+            if kind == "coll" and n.isdigit():
+                coll = int(n)
+            elif kind in ("aten", "ext", "triton") and n.isdigit():
+                call = int(n)
+            elif shaped is None and p.input_shapes and any(p.input_shapes):
+                shaped = p
+            p = p.cpu_parent
+        if coll is not None or call is not None:
+            n = coll if coll is not None else call
+            key, inst = inv.calls[n], n
+        elif shaped is not None:
+            sig = dict(kind="prof", name=shaped.name, shapes=shaped.input_shapes,
+                       dtypes=list(getattr(shaped, "input_dtypes", None) or []),
+                       concrete=[str(c) for c in (getattr(shaped, "concrete_inputs", None) or [])])
+            key = hashlib.sha1(json.dumps(sig, sort_keys=True, default=str).encode()).hexdigest()[:16]
+            inv.sigs.setdefault(key, sig)
+            inst = ("prof", shaped.id)
+        else:
+            name = op.name if op is not None else "~no CPU op"
+            key = hashlib.sha1(name.encode()).hexdigest()[:16]
+            inv.sigs.setdefault(key, dict(kind="none", name=name))
+            inst = ("none", op.id if op is not None else -1)
+        s = site(op) if op is not None else "~unattributed"
+        dur = e.time_range.elapsed_us()
+        u = units.setdefault((s, key), dict(site=s, sig=key, calls=set(), us=0.0, kernels={}))
+        u["calls"].add(inst)
+        u["us"] += dur
+        kc = u["kernels"].setdefault(e.name, [0, 0.0])
+        kc[0] += 1
+        kc[1] += dur
+        kr = kernels.setdefault((s, e.name, key), dict(site=s, kernel=e.name, sig=key, count=0, us=0.0))
+        kr["count"] += 1
+        kr["us"] += dur
+    out = []
+    for u in units.values():
+        sig = inv.sigs[u["sig"]]
+        out.append(dict(site=u["site"], sig=u["sig"], kind=sig["kind"], name=sig["name"], count=len(u["calls"]),
+                        profile_us=round(u["us"], 2), comm=sig["kind"] == "coll" or any(is_comm(k) for k in u["kernels"]),
+                        kernels={k: dict(count=c, profile_us=round(t, 2)) for k, (c, t) in u["kernels"].items()}))
+    out.sort(key=lambda r: (r["site"], -r["profile_us"]))
+    ks = sorted(kernels.values(), key=lambda r: (r["site"], -r["us"]))
+    for r in ks:
+        r["us"] = round(r["us"], 2)
+    return out, ks
+
+
+def take_inventory(args, model, step, out, rank, world, lengths, max_tokens):
+    from torch.profiler import ProfilerActivity, profile
+
+    inv = Inventory(model)
+    mode, exts = inv.install()
+    if rank == 0:
+        print(f"[SP-INVENTORY] wrapped extension modules: {exts}", flush=True)
+    inv.on = True
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True) as prof:
+        with torch.profiler.record_function("STEP"), mode():
+            step()
+    inv.on = False
+    main_thread = next(e.thread for e in prof.events() if e.name == "STEP")
+    units, kernels = inventory_rows(prof, main_thread, inv)
+    coll_seq = [sig for _, sig in inv.coll_seq]
+    # second pass, not profiled: the first call of each signature keeps its integer / bool tensors
+    inv.calls, inv.keep, inv.on = [], {}, True
+    with mode():
+        step()
+    inv.on = False
+    torch.cuda.synchronize()
+    used = {u["sig"] for u in units}
+    used |= set(coll_seq)
+    torch.save({s: [t.cpu() for t in ts] for s, ts in inv.keep.items() if s in used},
+               out / f"inventory-{args.arm}-rank{rank}-ints.pt")
+    rec = dict(arm=args.arm, rank=rank, world=world, lengths=lengths, max_tokens=max_tokens,
+               rows_per_rank=[sum(x) // world for x in lengths] if args.arm == "sp" else [sum(x) for x in lengths],
+               extensions=exts, units=units, kernels=kernels, coll_seq=coll_seq,
+               sigs={s: v for s, v in inv.sigs.items() if s in used or s in set(coll_seq)})
+    (out / f"inventory-{args.arm}-rank{rank}.json").write_text(json.dumps(rec, default=str))
+    nk = sum(k["count"] for k in kernels)
+    print(f"[SP-INVENTORY] rank {rank} arm {args.arm}: {nk} kernels, {len(units)} (site, unit) rows, "
+          f"{sum(u['count'] for u in units)} unit calls, {len(rec['sigs'])} signatures; by kind "
+          f"{dict(collections.Counter(u['kind'] for u in units))}", flush=True)
+
+
 # ------------------------------------------------------------------------------------------------- one arm
 def run(args):
     from isoexec.models.glm5_3_flash.tests import trainer_sp_check_gpu as chk
@@ -387,6 +664,16 @@ def run(args):
     for _ in range(2):
         step()
     torch.cuda.synchronize()
+    if args.inventory or args.coll_replay:
+        if args.inventory:
+            take_inventory(args, model, step, out, rank, world, lengths, max_tokens)
+        else:
+            from isoexec.models.glm5_3_flash.tests.trainer_sp_replay_gpu import replay_collectives
+
+            replay_collectives(out, args.arm, 50, model)
+        dist.barrier()
+        dist.destroy_process_group()
+        return
     static = torch.cuda.memory_allocated()
     mem = []
     ddp.zero_grad_buffer()
@@ -650,6 +937,13 @@ def main():
     ap.add_argument("--steps", type=int, default=8, help="unprofiled steps after the warm steps")
     ap.add_argument("--profiled", type=int, default=3)
     ap.add_argument("--bench", action="store_true", help="time each TP / SP collective alone as well")
+    ap.add_argument("--inventory", action="store_true",
+                    help="instead of timing: every kernel of one step with its site and its unit (the aten op, "
+                         "extension call, Triton launch or collective that launched it, with argument shapes); "
+                         "writes inventory-<arm>-rank<r>.json and the units' integer tensors")
+    ap.add_argument("--coll-replay", action="store_true",
+                    help="instead of timing: replay the inventory's collective calls (ISOEXEC_SP_CHECK_DIR = the "
+                         "inventory directory) on the TP group, with this arm's model built")
     ap.add_argument("--table", type=Path, help="print the tables of the runs in this directory")
     ap.add_argument("--min-us", type=float, default=200.0)
     args = ap.parse_args()
