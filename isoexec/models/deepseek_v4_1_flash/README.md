@@ -67,7 +67,6 @@ and logits.
 On SM100, the trainer runs the decoder entry projection over packed tokens. The engine writes the
 same projections into paged KV and index caches. Both execute decoder attention on the rows selected
 by bounded replay. These entry points are in `isoexec/ops/attention/deepseek_v41_cache_sm100/ced.py`.
-The [six-layer SkyRL run](../../../docs/v41-six-layer-skyrl.md) exercises both paths in one GRPO step.
 
 Kernels (all SM100, `isoexec/ops`): `fused_sm100.embed_expand`; `embed/engram_sm100` (hash, FP8 row
 lookup, gated residual); `residual/deepseek_mhc_sm100` (coefficients, fused boundary rows, expand,
@@ -166,8 +165,7 @@ prefill, no global attention backend) and its per-step host state (`engine_model
   from vLLM's sliding-window slots, the compressed rail as 64-record pages of a block, index keys as pages
   of `128 / ratio` entries, the compressor state in the request's ring block. Records are the kernels'
   own formats; `tests/test_engine_cache_cpu.py` checks byte-exclusive addressing on vLLM's allocator.
-- The [six-layer SkyRL run](../../../docs/v41-six-layer-skyrl.md#launch) captured full CUDA graphs
-  for decode and ran mixed batches eagerly. For runtimes using `FULL_AND_PIECEWISE`,
+- Decode runs in full CUDA graphs and mixed batches run eagerly. For runtimes using `FULL_AND_PIECEWISE`,
   `piecewise.py` declares the model's graph boundaries. A captured decode step scores at most
   `decode_graph_score_element_budget / tokens` context positions.
 - After the checkpoint load each row packs its experts, prepares the MegaMoE workspace (EP > 1) and records

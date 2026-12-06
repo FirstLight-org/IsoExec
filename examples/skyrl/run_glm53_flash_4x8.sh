@@ -94,7 +94,7 @@ if ((wandb)); then
     set +a
   fi
   : "${WANDB_API_KEY:?export WANDB_API_KEY from your private credential file}"
-  export WANDB_ENTITY=${WANDB_ENTITY:-zander-jiang}
+  if [[ -n ${WANDB_ENTITY:-} ]]; then export WANDB_ENTITY; fi
   export WANDB_RUN_GROUP=${WANDB_RUN_GROUP:-$(basename "$RUN_ROOT")}
   export WANDB_DIR="$run"
   tracking=(trainer.logger=wandb "trainer.project_name=${WANDB_PROJECT:-osdi-isoexec-glm53-flash-bf16-4x8}"

@@ -83,4 +83,4 @@ TP slices and expert IDs, so differing engine and trainer shard boundaries are c
 Gradient rounding can depend on batch or parallel placement. The engine retains separate buffers for model
 state indexed by vLLM block IDs. The Flash prefix/piecewise deployments publish immutable recurrent state at cache boundaries. The hosted trainer supports TP and EP. Sequence, context and pipeline parallelism and native selective recomputation fall outside this configuration.
 
-[Full-model four-node instructions](../../../docs/glm53-flash-four-node-gsm8k.md) · [Kernel timings and numerical schedules](../../../docs/glm53-flash-regions.md)
+[Full-model four-node instructions](../../../docs/glm53-flash-bf16-four-node.md)

@@ -4,7 +4,7 @@ import torch
 
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops
 
-pytestmark=pytest.mark.skipif(not torch.cuda.is_available(),reason='requires leased CUDA GPU')
+pytestmark=pytest.mark.skipif(not torch.cuda.is_available(),reason='requires a CUDA GPU')
 
 
 def test_sink3_internal_window_padding_all_gradients_and_exact_repeat():

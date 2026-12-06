@@ -167,8 +167,8 @@ def admit(cfg: CedGeometry, placement, site: str, *, program: str | None = None,
     if getattr(placement, "sp", False):
         raise Refusal(SEQUENCE_PARALLEL, site, "sequence parallelism is not part of the V4.1 recipe (TP1 trainer)")
     if placement.cp.size > 1:
-        raise Refusal(CONTEXT_PARALLEL, site, "the CP schedule of the encoder windows, compressed KV and indexer is "
-                                              "not designed yet (axes declared, briefs/CP.md)")
+        raise Refusal(CONTEXT_PARALLEL, site, "the encoder windows, compressed KV and indexer have no "
+                                              "context-parallel schedule")
 
 
 __all__ = ["Refusal", "admissible_partitions", "admit", "admit_pipeline", "even_partition", "layer_partition",

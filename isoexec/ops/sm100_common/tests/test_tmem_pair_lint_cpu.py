@@ -20,10 +20,9 @@ PAIR = re.compile(r"Allocator2Sm|tcgen05\.alloc\.cta_group::2|tmem::alloc<\s*(2|
 #: path (relative to isoexec/ops) -> how R1-R4 hold.
 AUDITED = {
     "moe/moe_sm100/csrc/expert_tile.cuh": "helper",
-    "mm/mm_sm100/csrc/mm_sm100_leaf.cuh": "base kernel (Qwen path), audited as it stands on release-blackwell; the "
-    "R1 ordering change of deepseek-v41-int 6edd9a69 (allocate after a completed cluster barrier) is a separate "
-    "base fix, not part of this tree",
-    "mm/mm_sm100/general/csrc/gen.cu": "no sentinel; the TMEM base is read after cluster_sync (CL 2) / __syncthreads (CL 1) and tcgen05.fence::after_thread_sync (defect 15 fix 26944d4f)",
+    "mm/mm_sm100/csrc/mm_sm100_leaf.cuh": "base kernel (Qwen path), audited as it stands; it does not yet allocate after a "
+    "completed cluster barrier",
+    "mm/mm_sm100/general/csrc/gen.cu": "no sentinel; the TMEM base is read after cluster_sync (CL 2) / __syncthreads (CL 1) and tcgen05.fence::after_thread_sync",
     "attention/gqa_sm100/csrc/leaf_d256.cu": "inline: synchronize_pair() (fence, arrive.release, wait.acquire, fence) "
     "before the alloc and after it; same at teardown",
 }

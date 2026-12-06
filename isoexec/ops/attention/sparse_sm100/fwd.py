@@ -26,7 +26,7 @@ def check_ascending(lists: torch.Tensor) -> None:
     bad_order = ((l2[:, 1:] <= l2[:, :-1]) & valid[:, 1:]).any()
     pad_then_valid = (valid[:, 1:] & ~valid[:, :-1]).any()
     if bool(bad_order) or bool(pad_then_valid):
-        raise ValueError("the sparse attention takes ascending lists with trailing -1 pads (SPEC 4.1); "
+        raise ValueError("the sparse attention takes ascending lists with trailing -1 pads ; "
                          "canonicalise with torch.sort first")
 
 

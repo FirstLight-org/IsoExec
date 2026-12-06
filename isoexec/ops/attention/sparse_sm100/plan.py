@@ -30,4 +30,4 @@ def check_fold(groups: int, fold: str) -> None:
     if fold == "chain" and groups > 1:
         raise ValueError(
             f"refusing a flat chain over G = {groups} groups: continuing one accumulator across a "
-            "group boundary is a different program from the declared group tree (README.md 4.4)")
+            "group boundary is a different program from the declared group tree")

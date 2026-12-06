@@ -256,7 +256,7 @@ class V41Layer(_StageMember, Component):
     (the decoder FULL layer's attention boundary and projection belong to ``DecoderEntry``)."""
 
     PLACEMENT_BOUND = True
-    NO_CONTEXT_PARALLEL = "CP schedule of the windows, compressed KV and indexer not designed yet (briefs/CP.md)"
+    NO_CONTEXT_PARALLEL = "no context-parallel schedule of the windows, compressed KV and indexer"
 
     def __init__(self, cfg: CedGeometry, index: int, *, recipe: str = RECIPE, device="meta") -> None:
         if recipe not in PROVIDERS:
@@ -962,7 +962,7 @@ def ced_ops():
 
 DECODER_GPU_PENDING = ("the decoder's GPU composition (entry projection split from the FULL layer's attention, "
                        "segment-row attention with the window truncated at the segment start, the replay tail) "
-                       "needs attention-lane entry points (model/REQUESTS.md R1-R3); CPU: reference.py")
+                       "is not served by this package's GPU entry points; CPU: reference.py")
 
 
 def canonical_prefix(layer_prefix: str, index: int) -> str:
@@ -1222,7 +1222,7 @@ class DecoderEntry(_StageMember, Component):
     forward (``_CedForward``): the decoder rows of the step (engine) or of the rollout's segments (trainer)."""
 
     PLACEMENT_BOUND = True
-    NO_CONTEXT_PARALLEL = "token-wise; admitted with the CP design of the decoder blocks (briefs/CP.md)"
+    NO_CONTEXT_PARALLEL = "token-wise; admitted together with context parallelism of the decoder blocks"
     READS_ROLLOUT_REQUESTS = True        # trainer: the decoder segments come from the rollout's engine requests
 
     def __init__(self, cfg: CedGeometry, *, recipe: str = RECIPE, device="meta") -> None:

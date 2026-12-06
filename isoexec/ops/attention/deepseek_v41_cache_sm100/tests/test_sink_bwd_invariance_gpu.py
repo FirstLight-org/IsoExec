@@ -68,7 +68,7 @@ def _bits(t):
     return t.contiguous().view(torch.int16) if t.dtype == torch.bfloat16 else t.contiguous().view(torch.int32)
 
 
-@pytest.mark.xfail(strict=False, reason="informational (user ruling 2026-11-19): backward kernels need run-to-run determinism only, not batch-composition invariance")
+@pytest.mark.xfail(strict=False, reason="informational: backward kernels need run-to-run determinism only, not batch-composition invariance")
 @pytest.mark.parametrize("ratio", [2, 1])
 def test_batch_composition(ratio):
     T = 300

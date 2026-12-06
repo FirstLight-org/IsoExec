@@ -9,7 +9,7 @@ from torch import nn
 
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a leased GPU")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
 def _round_bf16_ste(value):
