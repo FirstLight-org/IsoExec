@@ -1,0 +1,3468 @@
+{
+  "trainer": {
+    "hosts": {
+      "ray-worker-0": 8,
+      "ray-worker-1": 8,
+      "ray-worker-3": 8
+    },
+    "worlds": 1,
+    "ep_groups": [
+      {
+        "endpoint": "tcp://10.60.3.7:32999",
+        "members": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23
+        ],
+        "hosts": [
+          "ray-worker-0",
+          "ray-worker-1",
+          "ray-worker-3"
+        ]
+      }
+    ],
+    "rank_records": [
+      {
+        "time_ns": 1224562304894920,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420191,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "058382ec-2e93-b446-7d1e-d0331c767a8b",
+        "gpu_name": "NVIDIA B200",
+        "rank": 0,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "bd2faec90b8b25153e9073dc03000000"
+      },
+      {
+        "time_ns": 1224562424281940,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420754,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "22157dca-925f-2010-92b7-3369f9bca93e",
+        "gpu_name": "NVIDIA B200",
+        "rank": 1,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "c31bf9ef28bd1d420f47569503000000"
+      },
+      {
+        "time_ns": 1224562818877021,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420755,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "77ce7922-af20-4be1-5db3-4234fb8d4114",
+        "gpu_name": "NVIDIA B200",
+        "rank": 5,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "0d6de0b0618399cf628dae5003000000"
+      },
+      {
+        "time_ns": 1224562361089375,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420756,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "9ab690a2-f927-bf92-6020-f29fa6a61878",
+        "gpu_name": "NVIDIA B200",
+        "rank": 2,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "2a65111f8423adef442f6a2303000000"
+      },
+      {
+        "time_ns": 1224562491507861,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420758,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "613027db-bfe9-142b-5663-82e24a20af39",
+        "gpu_name": "NVIDIA B200",
+        "rank": 4,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "3364dd248bf67eb55e1d899003000000"
+      },
+      {
+        "time_ns": 1224562387379932,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420759,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "33eb3bdf-8ca3-3a8f-64bc-f5ac6b5b44eb",
+        "gpu_name": "NVIDIA B200",
+        "rank": 3,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "dae3766ba600a36a75e21b9103000000"
+      },
+      {
+        "time_ns": 1224562892728521,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420760,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "957b63a3-faf7-1605-e327-76a14575e2b3",
+        "gpu_name": "NVIDIA B200",
+        "rank": 7,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "e5ea8f289313213762fce0e503000000"
+      },
+      {
+        "time_ns": 1224562434974324,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1420761,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "25d7833c-3520-0981-d798-92ed1d87bf0b",
+        "gpu_name": "NVIDIA B200",
+        "rank": 6,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "83d9115a5e86cc07ae21004103000000"
+      },
+      {
+        "time_ns": 4551251157953478,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377124,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "f486839f-e0ae-595e-024f-f2bdcc74f219",
+        "gpu_name": "NVIDIA B200",
+        "rank": 9,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            8,
+            9,
+            10,
+            11
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "af24d0b31379fa22fe9f14a403000000"
+      },
+      {
+        "time_ns": 4551250444386938,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377125,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "8b105d0c-1301-bc60-b528-44c04e0b15fb",
+        "gpu_name": "NVIDIA B200",
+        "rank": 11,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            8,
+            9,
+            10,
+            11
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "37192df3ef7f7b84c31acb4d03000000"
+      },
+      {
+        "time_ns": 4551250427595562,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377126,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "3b37ca26-451c-0cc3-2fe4-8e17c1178fc3",
+        "gpu_name": "NVIDIA B200",
+        "rank": 15,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            12,
+            13,
+            14,
+            15
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "6d15c06a9d05437d29c2864a03000000"
+      },
+      {
+        "time_ns": 4551250400307272,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377127,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "3a6ede52-2b85-3c1b-bf97-7eb144148924",
+        "gpu_name": "NVIDIA B200",
+        "rank": 14,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            12,
+            13,
+            14,
+            15
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "fa9db26d3a6681cc213236bb03000000"
+      },
+      {
+        "time_ns": 4551250444724336,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377128,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "bcd55ad0-a27b-63f9-11e2-b93f04e60e55",
+        "gpu_name": "NVIDIA B200",
+        "rank": 10,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            8,
+            9,
+            10,
+            11
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "298997123ac80425d870d78a03000000"
+      },
+      {
+        "time_ns": 4551250042037798,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377129,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "d373cc64-4f02-c4a7-ff5a-40e82f9eff09",
+        "gpu_name": "NVIDIA B200",
+        "rank": 12,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            12,
+            13,
+            14,
+            15
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "7b2f1847119d360e828f138b03000000"
+      },
+      {
+        "time_ns": 4551250029952136,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377130,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "4a462bbe-8f2e-0237-af92-917ef4241aed",
+        "gpu_name": "NVIDIA B200",
+        "rank": 8,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            8,
+            9,
+            10,
+            11
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "d70a0e2798239d42f99a17d203000000"
+      },
+      {
+        "time_ns": 4551251613218628,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1377131,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "8721e341-5ab5-0b91-8728-a852491d0665",
+        "gpu_name": "NVIDIA B200",
+        "rank": 13,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            12,
+            13,
+            14,
+            15
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "0a19c943eca3e7af232972e403000000"
+      },
+      {
+        "time_ns": 1053243609632651,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510139,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "24513e76-cc09-4184-bc54-d28ec456cacd",
+        "gpu_name": "NVIDIA B200",
+        "rank": 23,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "b5be19c5a02036d13e0a413703000000"
+      },
+      {
+        "time_ns": 1053244264707902,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510140,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "4a41a269-351d-df88-91bd-053b57e2c57f",
+        "gpu_name": "NVIDIA B200",
+        "rank": 17,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            16,
+            17,
+            18,
+            19
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "09ddee2612e0354fee139cc503000000"
+      },
+      {
+        "time_ns": 1053244346089131,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510141,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "17a0d653-bfff-a9d7-eec8-bee241af3845",
+        "gpu_name": "NVIDIA B200",
+        "rank": 16,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            16,
+            17,
+            18,
+            19
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "7788dd5c121db8b78838cce303000000"
+      },
+      {
+        "time_ns": 1053244341609084,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510142,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "8b8b6126-bd79-ff67-ea70-f83bfbcbbabc",
+        "gpu_name": "NVIDIA B200",
+        "rank": 18,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            16,
+            17,
+            18,
+            19
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "caba439e75974b1907d98aec03000000"
+      },
+      {
+        "time_ns": 1053243965415879,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510143,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "fd50127b-ec0a-ed9e-27df-dbb2e7784013",
+        "gpu_name": "NVIDIA B200",
+        "rank": 21,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "4a6272eb6921c59f827da4d203000000"
+      },
+      {
+        "time_ns": 1053244341025177,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510144,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "dd0083e9-b674-e98a-dfea-023d321d10f3",
+        "gpu_name": "NVIDIA B200",
+        "rank": 19,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            16,
+            17,
+            18,
+            19
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "8658154bc6dee99e2eb6082b03000000"
+      },
+      {
+        "time_ns": 1053243967566636,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510145,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "a86a1e84-4cbc-acc0-d6b6-7a60b9a62a7a",
+        "gpu_name": "NVIDIA B200",
+        "rank": 20,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "f2a9bcd48074a202b752503003000000"
+      },
+      {
+        "time_ns": 1053245437163121,
+        "event": "runtime_placement",
+        "side": "trainer",
+        "pid": 1510146,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "d3d2bf52-01be-8bb8-fcd5-c03ae4c519b2",
+        "gpu_name": "NVIDIA B200",
+        "rank": 22,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:32999",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "869f50ea25d3f120b6463fd803000000"
+      }
+    ]
+  },
+  "engine": {
+    "hosts": {
+      "ray-worker-0": 8,
+      "ray-worker-1": 8,
+      "ray-worker-3": 8
+    },
+    "worlds": 3,
+    "ep_groups": [
+      {
+        "endpoint": "tcp://10.60.3.7:37875",
+        "members": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "hosts": [
+          "ray-worker-0"
+        ]
+      },
+      {
+        "endpoint": "tcp://10.60.4.7:40275",
+        "members": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "hosts": [
+          "ray-worker-1"
+        ]
+      },
+      {
+        "endpoint": "tcp://10.60.5.7:42237",
+        "members": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "hosts": [
+          "ray-worker-3"
+        ]
+      }
+    ],
+    "rank_records": [
+      {
+        "time_ns": 1224389906691432,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415334,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 0,
+        "gpu_uuid": "058382ec-2e93-b446-7d1e-d0331c767a8b",
+        "gpu_name": "NVIDIA B200",
+        "rank": 0,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "8743ebcd098047b0a68ea6cc05000000"
+      },
+      {
+        "time_ns": 1224389907773681,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415335,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 1,
+        "gpu_uuid": "22157dca-925f-2010-92b7-3369f9bca93e",
+        "gpu_name": "NVIDIA B200",
+        "rank": 1,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "ba843ccc1190f2cfc987f86d05000000"
+      },
+      {
+        "time_ns": 1224389977042727,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415336,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 7,
+        "gpu_uuid": "957b63a3-faf7-1605-e327-76a14575e2b3",
+        "gpu_name": "NVIDIA B200",
+        "rank": 7,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "032613ee1f32ce87584f3dac05000000"
+      },
+      {
+        "time_ns": 1224389925698455,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415337,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 3,
+        "gpu_uuid": "33eb3bdf-8ca3-3a8f-64bc-f5ac6b5b44eb",
+        "gpu_name": "NVIDIA B200",
+        "rank": 3,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "a628d04b720a013d1f37e7a105000000"
+      },
+      {
+        "time_ns": 1224390038482691,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415338,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 2,
+        "gpu_uuid": "9ab690a2-f927-bf92-6020-f29fa6a61878",
+        "gpu_name": "NVIDIA B200",
+        "rank": 2,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "cf16de8563445a4f16583f8a05000000"
+      },
+      {
+        "time_ns": 1224389962836848,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415339,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 5,
+        "gpu_uuid": "77ce7922-af20-4be1-5db3-4234fb8d4114",
+        "gpu_name": "NVIDIA B200",
+        "rank": 5,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "4dafc250a89604b044c0794f05000000"
+      },
+      {
+        "time_ns": 1224389952423755,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415340,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 6,
+        "gpu_uuid": "25d7833c-3520-0981-d798-92ed1d87bf0b",
+        "gpu_name": "NVIDIA B200",
+        "rank": 6,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "42f43c99d90102d5dc752bc905000000"
+      },
+      {
+        "time_ns": 1224389951070242,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1415341,
+        "hostname": "ray-worker-0",
+        "boot_id": "41113ca6-de2e-4548-a3a7-242a46597e09",
+        "cuda_device": 4,
+        "gpu_uuid": "613027db-bfe9-142b-5663-82e24a20af39",
+        "gpu_name": "NVIDIA B200",
+        "rank": 4,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.3.7:37875",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "1843e997ab0e566012ab55ab03af9eebea33119febcaaa95e1166577",
+        "ray_actor_id": "e5c4b26996f11bcf58f05fcf05000000"
+      },
+      {
+        "time_ns": 4551094043648985,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1369993,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 1,
+        "gpu_uuid": "f486839f-e0ae-595e-024f-f2bdcc74f219",
+        "gpu_name": "NVIDIA B200",
+        "rank": 1,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "833c62911a279e12fe46fbd606000000"
+      },
+      {
+        "time_ns": 4551093997128571,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1369994,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 0,
+        "gpu_uuid": "4a462bbe-8f2e-0237-af92-917ef4241aed",
+        "gpu_name": "NVIDIA B200",
+        "rank": 0,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "c52e784a6f16929fa3d6d86706000000"
+      },
+      {
+        "time_ns": 4551094063040531,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1369995,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 3,
+        "gpu_uuid": "8b105d0c-1301-bc60-b528-44c04e0b15fb",
+        "gpu_name": "NVIDIA B200",
+        "rank": 3,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "46c6218ca09fe77078f1904006000000"
+      },
+      {
+        "time_ns": 4551094048122412,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1369996,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 4,
+        "gpu_uuid": "d373cc64-4f02-c4a7-ff5a-40e82f9eff09",
+        "gpu_name": "NVIDIA B200",
+        "rank": 4,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "f813fd9de7bafa124cef8f4606000000"
+      },
+      {
+        "time_ns": 4551094127561663,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1369997,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 6,
+        "gpu_uuid": "3a6ede52-2b85-3c1b-bf97-7eb144148924",
+        "gpu_name": "NVIDIA B200",
+        "rank": 6,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "18f6bc738f4cb5691d21866306000000"
+      },
+      {
+        "time_ns": 4551094012460592,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1369998,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 2,
+        "gpu_uuid": "bcd55ad0-a27b-63f9-11e2-b93f04e60e55",
+        "gpu_name": "NVIDIA B200",
+        "rank": 2,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "33b508c7611256ba54f90e8b06000000"
+      },
+      {
+        "time_ns": 4551094019939217,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1369999,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 7,
+        "gpu_uuid": "3b37ca26-451c-0cc3-2fe4-8e17c1178fc3",
+        "gpu_name": "NVIDIA B200",
+        "rank": 7,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "aae9a2605d84d2e3cd1112a306000000"
+      },
+      {
+        "time_ns": 4551094079354021,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1370000,
+        "hostname": "ray-worker-1",
+        "boot_id": "b612b53a-8eb7-420a-8f50-f72e7e13bc4a",
+        "cuda_device": 5,
+        "gpu_uuid": "8721e341-5ab5-0b91-8728-a852491d0665",
+        "gpu_name": "NVIDIA B200",
+        "rank": 5,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.4.7:40275",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "97ed0865eddacd1743a1a81aeb33b4dd4821f1e74c552e8cf6f2ce12",
+        "ray_actor_id": "b872c0bfff7c62996230782c06000000"
+      },
+      {
+        "time_ns": 1053072453024102,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504902,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 0,
+        "gpu_uuid": "17a0d653-bfff-a9d7-eec8-bee241af3845",
+        "gpu_name": "NVIDIA B200",
+        "rank": 0,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "b9db3b35868f9fbbf5e6317e04000000"
+      },
+      {
+        "time_ns": 1053072155146367,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504903,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 1,
+        "gpu_uuid": "4a41a269-351d-df88-91bd-053b57e2c57f",
+        "gpu_name": "NVIDIA B200",
+        "rank": 1,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "3cf51f0c04e26f7597a6264604000000"
+      },
+      {
+        "time_ns": 1053072167436328,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504904,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 7,
+        "gpu_uuid": "24513e76-cc09-4184-bc54-d28ec456cacd",
+        "gpu_name": "NVIDIA B200",
+        "rank": 7,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "61fe0eb53738f0880ec17ee604000000"
+      },
+      {
+        "time_ns": 1053072165943731,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504905,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 3,
+        "gpu_uuid": "dd0083e9-b674-e98a-dfea-023d321d10f3",
+        "gpu_name": "NVIDIA B200",
+        "rank": 3,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "69d1ed5915745b422faf3e4404000000"
+      },
+      {
+        "time_ns": 1053072263699944,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504906,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 6,
+        "gpu_uuid": "d3d2bf52-01be-8bb8-fcd5-c03ae4c519b2",
+        "gpu_name": "NVIDIA B200",
+        "rank": 6,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "f91ff92f43294e6883a7df5704000000"
+      },
+      {
+        "time_ns": 1053072168566590,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504907,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 4,
+        "gpu_uuid": "a86a1e84-4cbc-acc0-d6b6-7a60b9a62a7a",
+        "gpu_name": "NVIDIA B200",
+        "rank": 4,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "8cf057a87dc33dc7ec3bb0ab04000000"
+      },
+      {
+        "time_ns": 1053072237418946,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504908,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 5,
+        "gpu_uuid": "fd50127b-ec0a-ed9e-27df-dbb2e7784013",
+        "gpu_name": "NVIDIA B200",
+        "rank": 5,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "deffe632576d4674c1f7f11c04000000"
+      },
+      {
+        "time_ns": 1053072258661591,
+        "event": "runtime_placement",
+        "side": "engine",
+        "pid": 1504909,
+        "hostname": "ray-worker-3",
+        "boot_id": "d0b8ffbb-6aec-4494-96b8-bab6f799d113",
+        "cuda_device": 2,
+        "gpu_uuid": "8b8b6126-bd79-ff67-ea70-f83bfbcbbabc",
+        "gpu_name": "NVIDIA B200",
+        "rank": 2,
+        "world": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "tp": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "ep": {
+          "members": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "source": "torch process group"
+        },
+        "endpoint": "tcp://10.60.5.7:42237",
+        "isoexec_modules": 0,
+        "isoexec_examples": [],
+        "ray_node_id": "e15b00080e074070c4d3553141fecf6f3ca0635af610bea59722dc8b",
+        "ray_actor_id": "ffae40cf444efc72ecc64b3404000000"
+      }
+    ]
+  }
+}

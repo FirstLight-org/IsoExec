@@ -1,0 +1,2 @@
+[glm53-sweep] glm53-flash-3x8-b200-bf16-gsm8k: engine tp 8 / ep 8, trainer tp 4 / ep 24; rows per launch {'trainer': 1728, 'engine': 4096, 'decode_rows': 128}; 20 signatures (engine, trainer)
+[glm53-sweep] union: 20 signatures {'seg_leaf': 4, 'seg_linear': 1, 'gemm': 6, 'seg_partials': 2, 'glm_bf16_mega_moe': 1, 'glm_router': 2, 'triton_bi_mm': 1, 'triton_clamped_swiglu': 1, 'glm_bf16_wgrad': 1, 'glm_bf16_owner_train': 1}; grid launches 7361; the record of /mnt/local_storage/glm53/results/glm53-bf16-3x8-run02/prebuilt lacks 0
