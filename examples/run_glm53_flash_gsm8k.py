@@ -97,6 +97,13 @@ def main():
         sizes.add(budget)
         compilation.update(cudagraph_mode=cudagraph_mode, cudagraph_capture_sizes=sorted(sizes))
         os.environ.update(VLLM_USE_V2_MODEL_RUNNER="1", VLLM_USE_BREAKABLE_CUDAGRAPH="1")
+    if args.native:
+        # Stock vLLM: its default torch.compile (VLLM_COMPILE) with the same FULL_AND_PIECEWISE graphs and capture
+        # sizes, its default model runner and compile caching. IsoExec's engines run mode 0 (its registration forces
+        # it: its own compiled program) on the breakable piecewise graphs of Model Runner V2.
+        compilation.pop("mode", None)
+        for name in ("VLLM_USE_V2_MODEL_RUNNER", "VLLM_USE_BREAKABLE_CUDAGRAPH", "VLLM_USE_AOT_COMPILE"):
+            os.environ.pop(name, None)
     print(f"[GLM-5.3-Flash] deployment {deployment.name}: {deployment.nodes} x {deployment.gpus_per_node} GPUs; engine "
           f"{engine.count} x (tp {engine.tp}, ep {engine.ep}, dp {engine.dp}); trainer tp {trainer.tp}, ep {trainer.ep}, "
           f"etp {trainer.etp}, dp {trainer.dp}, sp {trainer.tp > 1 if args.native else trainer.sequence_parallel}; engine cudagraph_mode {cudagraph_mode}; "
@@ -146,7 +153,6 @@ def main():
         "trainer.policy.megatron_config.optimizer_config_kwargs.overlap_cpu_optimizer_d2h_h2d": False,
         "trainer.policy.megatron_config.optimizer_config_kwargs.use_precision_aware_optimizer": False,
         "trainer.policy.megatron_config.ddp_config.grad_reduce_in_fp32": False,
-        "trainer.policy.megatron_config.empty_cuda_cache": True,
         "trainer.policy.optimizer_config.lr": 1e-6,
         "trainer.policy.optimizer_config.max_grad_norm": 1.0,
         "trainer.gradient_checkpointing": False,
@@ -197,8 +203,14 @@ def main():
         native_settings = {
             "mtp_num_layers": 0, "moe_grouped_gemm": True, "moe_token_dispatcher_type": "alltoall",
             "moe_router_score_function": "sigmoid", "moe_router_load_balancing_type": "none",
-            "transformer_config_kwargs.gradient_accumulation_fusion": False,
-            "transformer_config_kwargs.disable_parameter_transpose_cache": True,
+            # IsoExec accumulates weight gradients into the fp32 main_grad in the wgrad GEMM (ISOEXEC_WGRAD_FUSION,
+            # on by default); stock Megatron does the same with gradient accumulation fusion.
+            "transformer_config_kwargs.gradient_accumulation_fusion": True,
+            "transformer_config_kwargs.moe_permute_fusion": True,
+            # Determinism is IsoExec's contract (its cost belongs to IsoExec); the stock baseline runs without it.
+            "transformer_config_kwargs.deterministic_mode": False,
+            # IsoExec trains no indexer (upstream's no-grad selector); stock trains the same set.
+            "freeze_dsa_indexer": True,
             "transformer_config_kwargs.recompute_granularity": None,
             "transformer_config_kwargs.recompute_method": None,
             "transformer_config_kwargs.recompute_num_layers": None,

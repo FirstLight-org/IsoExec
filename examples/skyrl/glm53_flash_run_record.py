@@ -561,7 +561,12 @@ def cluster(args) -> int:
                 break
             time.sleep(15)         # the previous arm's processes may still be exiting
         missing = [n["host"] for n in nodes if not (args.run / "nodes" / n["host"]).is_file()]
-        if missing:
+        if missing and os.environ.get("GLM53_NODE_LOCAL_RUN_ROOT") == "1":
+            # Site without shared storage: every node writes the same RUN_ROOT path on its own disk, and the operator
+            # gathers the other nodes' arm directories into the head's after the arm (recorded as a warning).
+            print(f"cluster warning: node-local RUN_ROOT; gather {missing}'s arm directories after the run",
+                  file=sys.stderr)
+        elif missing:
             problems.append(f"{missing} wrote the run directory, but the head does not see it (not shared storage)")
     finally:
         ray.shutdown()
