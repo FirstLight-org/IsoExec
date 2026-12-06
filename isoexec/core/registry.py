@@ -46,6 +46,10 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/collectives/tests/test_tree_reduce_scatter_cpu.py",
         "isoexec/ops/collectives/tests/test_seq_parallel_cpu.py",
     ),
+    "collectives.row_parallel.pik_tree": (
+        "isoexec/ops/collectives/tests/test_tree_reduce_scatter_cpu.py",
+        "isoexec/ops/collectives/tests/test_seq_parallel_cpu.py",
+    ),
     "moe.combine.korder_fp32": (
         "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         "isoexec/ops/moe/moe_sm100/tests/test_ep_korder_gpu.py",
