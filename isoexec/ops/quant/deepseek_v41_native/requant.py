@@ -112,6 +112,35 @@ def requant_fp4_1x32(master: torch.Tensor, codes: torch.Tensor | None = None, sc
     return codes, scale
 
 
+@torch.no_grad()
+def export_scale_fp8_32x32(master: torch.Tensor, scale: torch.Tensor | None = None) -> torch.Tensor:
+    """The E8M0 scales ``requant_fp8_32x32`` writes, alone (the same operations on the same block maxima): the
+    trainer's refresh of an operand whose codes are derived on use (``derive.py``)."""
+    _check(master, FP8_BLOCK)
+    *lead, n, k = master.shape
+    m = master.reshape(-1, n // 32, 32, k // 32, 32)
+    if scale is None:
+        scale = torch.empty((*lead, n // 32, k // 32), dtype=torch.float8_e8m0fnu, device=master.device)
+    s = scale.view(-1, n // 32, k // 32)
+    for a, b in _chunks(m.shape[0], n * k):
+        s[a:b] = _scale(m[a:b].abs().amax(dim=(-3, -1)).float(), FP8_MAX).to(torch.float8_e8m0fnu)
+    return scale
+
+
+@torch.no_grad()
+def export_scale_fp4_1x32(master: torch.Tensor, scale: torch.Tensor | None = None) -> torch.Tensor:
+    """The E8M0 scales ``requant_fp4_1x32`` writes, alone (see ``export_scale_fp8_32x32``)."""
+    _check(master, 1)
+    *lead, n, k = master.shape
+    m = master.reshape(-1, n, k // 32, 32)
+    if scale is None:
+        scale = torch.empty((*lead, n, k // 32), dtype=torch.float8_e8m0fnu, device=master.device)
+    s = scale.view(-1, n, k // 32)
+    for a, b in _chunks(m.shape[0], n * k):
+        s[a:b] = _scale(m[a:b].abs().amax(dim=-1).float(), FP4_MAX).to(torch.float8_e8m0fnu)
+    return scale
+
+
 def scale_table(device, q: float) -> torch.Tensor:
     """``ue8m0`` byte of native's export scale for every BF16 block maximum: int16 ``[2^15]`` indexed by the BF16 bits
     of ``amax`` (sign cleared), computed by native's own operations on ``device`` (NaN / inf patterns: -1)."""
@@ -126,16 +155,28 @@ def scale_table(device, q: float) -> torch.Tensor:
 KINDS = ("fp8", "fp4")
 
 
-@dataclass
+@dataclass(eq=False)
 class Operand:
-    """One FP8 / FP4 weight of the trainer: its BF16 ``master`` and the registered operand the forward reads and the
-    weight stream ships (``codes`` and ``scale`` in checkpoint layout: E4M3 ``[N, K]`` + E8M0 ``[N / 32, K / 32]``, or
-    packed E2M1 int8 ``[N, K / 2]`` + E8M0 ``[N, K / 32]``)."""
+    """One FP8 / FP4 weight of the trainer: its BF16 ``master`` and the operand the forward reads and the weight stream
+    ships, in checkpoint layout: ``codes`` (E4M3 ``[N, K]`` or packed E2M1 int8 ``[N, K / 2]``) and ``scale`` (E8M0
+    ``[N / 32, K / 32]`` or ``[N, K / 32]``). ``codes`` None: not resident, derived on use from the master and the
+    scale (``derive.py``). ``native``: the codes are native's export of the master (``refresh`` wrote the operand),
+    else the release's bytes (the FP4 sign rule of a derivation, ``derive.Derived``)."""
     name: str
     kind: str
     master: torch.Tensor
-    codes: torch.Tensor
+    codes: torch.Tensor | None
     scale: torch.Tensor
+    native: bool = False
+
+    def stored(self) -> list:
+        """The tensors that hold the operand: codes (when resident) and scale."""
+        return [self.scale] if self.codes is None else [self.codes, self.scale]
+
+    def derived(self):
+        """The codes as a consumer reads them now (``derive.Derived``)."""
+        from .derive import Derived
+        return Derived.of(self.kind, self.master, self.scale, self.native)
 
 
 class Operands:
@@ -143,7 +184,9 @@ class Operands:
     digest when its operand is set (the release's bytes at load); ``refresh`` re-quantizes, in place, exactly the masters
     whose digest changed since (an optimizer step), by native's export rule, and records the new digests. A master the
     step left unchanged keeps its operand's bytes (the release's, at step 0), so the stream carries native's export of
-    every trained weight and the release's bytes of every other.
+    every trained weight and the release's bytes of every other. An operand without resident codes (``Operand.codes``
+    None) is refreshed by its scale alone and marked ``native``: its codes, derived on use with native's sign rule,
+    are then the export's.
 
     The weight stream checks what it ships (``check_current``, every sync; ``verify``, the strict form): the codes and
     scales the forward reads are the ones ``refresh`` wrote from the masters as they are now."""
@@ -154,8 +197,7 @@ class Operands:
                 raise ValueError(f"{op.name}: kind must be one of {KINDS}")
         self.operands = list(operands)
         self._digests: list | None = None           # per operand: the master's digest its codes encode
-        self._written: list | None = None           # per operand: the digests of (codes, scale) as last set
-        self._refreshed: set[int] = set()           # operands refresh wrote at least once
+        self._written: list | None = None           # per operand: the digests of its stored tensors as last set
         self.last = {"requantized": 0, "kept": 0}
 
     def _digest(self, tensors):
@@ -166,13 +208,19 @@ class Operands:
         return self._digest([op.master for op in self.operands])
 
     def _bytes(self):
-        terms = self._digest([t for op in self.operands for t in (op.codes, op.scale)])
-        return [tuple(terms[2 * i:2 * i + 2]) for i in range(len(self.operands))]
+        terms, out, at = self._digest([t for op in self.operands for t in op.stored()]), [], 0
+        for op in self.operands:
+            n = len(op.stored())
+            out.append(tuple(terms[at:at + n]))
+            at += n
+        return out
 
     def adopt(self) -> None:
-        """Record every master's digest as the state its operand encodes (after the load, before the first step)."""
+        """Record every master's digest as the state its operand encodes (after the load, before the first step): the
+        release's bytes."""
         self._digests, self._written = self._masters(), self._bytes()
-        self._refreshed = set()
+        for op in self.operands:
+            op.native = False
 
     @torch.no_grad()
     def refresh(self) -> list[str]:
@@ -185,22 +233,31 @@ class Operands:
         changed = [i for i, (a, b) in enumerate(zip(now, self._digests)) if a != b]
         for i in changed:
             op = self.operands[i]
-            fn = requant_fp8_32x32 if op.kind == "fp8" else requant_fp4_1x32
-            fn(op.master.detach(), op.codes.detach(), op.scale.detach())
+            if op.codes is None:
+                (export_scale_fp8_32x32 if op.kind == "fp8" else export_scale_fp4_1x32)(op.master.detach(),
+                                                                                          op.scale.detach())
+            else:
+                fn = requant_fp8_32x32 if op.kind == "fp8" else requant_fp4_1x32
+                fn(op.master.detach(), op.codes.detach(), op.scale.detach())
+            op.native = True
         self._digests, self._written = now, self._bytes()
-        self._refreshed.update(changed)
         self.last = {"requantized": len(changed), "kept": len(self.operands) - len(changed)}
         return [self.operands[i].name for i in changed]
 
     def _tensors(self):
-        return [t for op in self.operands for t in (op.master, op.codes, op.scale)]
+        return [t for op in self.operands for t in (op.master, *op.stored())]
 
     def _stale(self, terms, path: str = "") -> list[str]:
         if self._digests is None:
             raise RuntimeError("Operands.adopt() records the operands' masters before a sync")
         prefix = f"{path}." if path else ""
-        return [prefix + op.name for i, op in enumerate(self.operands)
-                if terms[3 * i] != self._digests[i] or tuple(terms[3 * i + 1:3 * i + 3]) != self._written[i]]
+        stale, at = [], 0
+        for i, op in enumerate(self.operands):
+            n = 1 + len(op.stored())
+            if terms[at] != self._digests[i] or tuple(terms[at + 1:at + n]) != self._written[i]:
+                stale.append(prefix + op.name)
+            at += n
+        return stale
 
     def check_current(self) -> None:
         """Before a sync ships the operands: every master is the one its codes were set from, and no codes / scale were
@@ -211,14 +268,17 @@ class Operands:
     @torch.no_grad()
     def verify(self, path: str = "") -> None:
         """``check_current``, then every operand refresh wrote is re-quantized from its master into scratch and compared
-        byte for byte (``WEIGHT_OPERANDS_MISMATCH``). Operands refresh never wrote hold the release's bytes, which are
-        not this rule's export of their decode; ``check_current`` holds them to the bytes adopted at load."""
+        byte for byte (``WEIGHT_OPERANDS_MISMATCH``): its scale, and its codes as held or as derived on use. Operands
+        refresh never wrote hold the release's bytes, which are not this rule's export of their decode;
+        ``check_current`` holds them to the bytes adopted at load."""
         check_current([self], [path])
         bad = []
-        for i in sorted(self._refreshed):
-            op = self.operands[i]
+        for op in self.operands:
+            if not op.native:
+                continue
             codes, scale = (requant_fp8_32x32 if op.kind == "fp8" else requant_fp4_1x32)(op.master.detach())
-            if not (torch.equal(codes.view(torch.uint8), op.codes.detach().view(torch.uint8))
+            held = op.codes.detach() if op.codes is not None else op.derived().codes()
+            if not (torch.equal(codes.view(torch.uint8), held.view(torch.uint8))
                     and torch.equal(scale.view(torch.uint8), op.scale.detach().view(torch.uint8))):
                 bad.append(f"{path}.{op.name}" if path else op.name)
         if bad:
@@ -235,7 +295,7 @@ def check_current(registries: Sequence[Operands], paths: Sequence[str] | None = 
     terms = named[0][0]._digest([t for r, _ in named for t in r._tensors()])
     stale, at = [], 0
     for r, p in named:
-        n = 3 * len(r.operands)
+        n = len(r._tensors())
         stale += r._stale(terms[at:at + n], p)
         at += n
     if stale:
@@ -243,5 +303,5 @@ def check_current(registries: Sequence[Operands], paths: Sequence[str] | None = 
                          f"(refresh after the step's parameter all-gather): {stale[:8]}")
 
 
-__all__ = ["E2M1_BOUNDARIES", "FP4_MAX", "FP8_MAX", "KINDS", "Operand", "Operands", "check_current", "requant_fp4_1x32",
-           "requant_fp8_32x32", "scale_table"]
+__all__ = ["E2M1_BOUNDARIES", "FP4_MAX", "FP8_MAX", "KINDS", "Operand", "Operands", "check_current",
+           "export_scale_fp4_1x32", "export_scale_fp8_32x32", "requant_fp4_1x32", "requant_fp8_32x32", "scale_table"]
