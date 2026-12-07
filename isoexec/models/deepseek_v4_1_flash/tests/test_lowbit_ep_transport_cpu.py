@@ -23,13 +23,14 @@ def _row(group, rank, world=2, cuda=True):
     cfg = NS(n_routed_experts=E, num_experts_per_tok=6, hidden_size=256, moe_intermediate_size=128, swiglu_limit=10.0)
     p = NS(l1=[NS(is_cuda=cuda, device="cuda" if cuda else "cpu")])
     return NS(index=3, cfg=cfg, lowbit=True, placement=NS(side="engine"), lowbit_experts=lambda: p,
-              ep=NS(size=world, rank=rank, group=group, expert_map=ExpertMap.contiguous(E, world), mega=None,
+              engine_token_capacity=4096, ep=NS(size=world, rank=rank, group=group, expert_map=ExpertMap.contiguous(E, world), mega=None,
                     partitioned=False, replicated_rows=world > 1, mega_replicated=None))
 
 
 def _prepare(row):
     from isoexec.models.deepseek_v4_1_flash.block import V41Layer
     row._prepare_lowbit_workspace = lambda: V41Layer._prepare_lowbit_workspace(row)
+    row.engine_rows_per_rank = lambda: V41Layer.engine_rows_per_rank(row)
     return V41Layer.prepare_expert_workspace(row)
 
 
@@ -58,14 +59,15 @@ def _body(rank, world, out, init_method):
         else:
             os.environ.pop(pv.EP_EXCHANGE_ENV, None)
         mega, fixed, replicated = [], [], []
-        pv.prepare_expert_workspace = lambda *a, **k: mega.append(a) or NS(world=world, rank=rank, warmed=True)
+        pv.prepare_expert_workspace = lambda *a, **k: mega.append(k.get("rows_per_rank")) or NS(world=world, rank=rank,
+                                                                                                 warmed=True)
         pv.prepare_replicated_workspace = lambda *a, **k: replicated.append(a) or "replicated workspace"
         pv.prepare_lowbit_fixed_order = lambda block: fixed.append(block.index)
         mega_lowbit.warm = lambda *a, **k: None
         pv.TRANSPORT_RECEIPTS["ep_exchange"].clear()
         row = _row(dist.group.WORLD, rank, world)
         took_mega = _prepare(row)
-        res[name] = (took_mega, row.ep.mega is not None, len(mega), len(fixed),
+        res[name] = (took_mega, row.ep.mega is not None, mega, len(fixed),
                      list(pv.TRANSPORT_RECEIPTS["ep_exchange"].values()), len(replicated))
     os.environ.pop(pv.EP_EXCHANGE_ENV, None)
     dist.destroy_process_group()
@@ -78,13 +80,14 @@ def test_two_ranks_choose_the_transport_by_the_agreed_admission():
         res = run_world(_body, world=2, rendezvous=os.path.join(d, "rdv"))
     assert res[0] == res[1]                                      # every rank: the same transport and receipt
     for reason in ("multi_host", "shared_device"):
-        assert res[0][reason] == (False, False, 0, 1, [f"fixed_order:{reason}"], 0), reason
-    # admitted, replicated rows: the dispatch workspace and the replicated-input one for decode-size steps; distinct
-    # GPUs behind colliding ordinals (Ray actors) are admitted alike
-    assert res[0]["distinct"] == (True, True, 1, 0, ["mega_lowbit"], 1)
-    assert res[0]["colliding_ordinals"] == (True, True, 1, 0, ["mega_lowbit"], 1)
+        assert res[0][reason] == (False, False, [], 1, [f"fixed_order:{reason}"], 0), reason
+    # admitted, replicated rows: the dispatch workspace (sized for the widest home slice of the engine's 4,096-row
+    # steps over EP 2) and the replicated-input one for decode-size steps; distinct GPUs behind colliding ordinals
+    # (Ray actors) are admitted alike
+    assert res[0]["distinct"] == (True, True, [2048], 0, ["mega_lowbit"], 1)
+    assert res[0]["colliding_ordinals"] == (True, True, [2048], 0, ["mega_lowbit"], 1)
     # the switch on one rank keeps the whole group on the fixed-order exchange, before any admission or workspace
-    assert res[0]["switch_on_rank_1"] == (False, False, 0, 1,
+    assert res[0]["switch_on_rank_1"] == (False, False, [], 1,
                                           [f"fixed_order:{providers.EP_EXCHANGE_ENV}|host_masters"], 0)
 
 
