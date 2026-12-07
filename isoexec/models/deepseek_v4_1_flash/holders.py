@@ -92,6 +92,54 @@ class Proj(Holder):
         storage = {"fp8": "deepseek_fp8", "fp4": "deepseek_fp4"}[self.storage]
         return decode_checkpoint_weight(self.weight, self.scale, storage).to(torch.bfloat16)
 
+    # ------------------------------------------------------------------ trainer: codes derived on use
+    #: Set by ``release_codes``: the codes are not resident; ``codes`` / ``values`` derive them.
+    derives_codes = False
+
+    @torch.no_grad()
+    def release_codes(self) -> None:
+        """Trainer, low-bit recipe, after ``training.derive_masters`` filled the master: free the loaded codes. From
+        here on the codes are derived on use from the master and the resident scale (``codes``;
+        ``quant/deepseek_v41_native/derive.py``), never held: the release's bytes under the release sign rule until
+        the requantizer first writes this operand, native's export after. Refuses (``LOWBIT_CODES_NOT_DERIVED``) a
+        tensor whose derivation differs from the bytes it loaded. ``weight`` stays a Parameter, empty (the stream
+        ships ``codes``: ``_isoexec_derived``)."""
+        from isoexec.ops.quant.deepseek_v41_native.derive import derive_codes
+        if self._parameters.get("master") is None or self.derives_codes:
+            raise RuntimeError("release_codes: a trainer projection with a master, once")
+        loaded = self.weight.detach()
+        got = derive_codes([self.master], [self.scale], self.storage, native=False)[0]
+        differ = int((got.view(torch.uint8) != loaded.view(torch.uint8)).sum())
+        if differ:
+            raise ValueError(f"LOWBIT_CODES_NOT_DERIVED: {differ} code bytes of a {tuple(loaded.shape)} {self.storage} "
+                             "projection are not derived from the decode of its codes at its scales")
+        self.code_shape = tuple(loaded.shape)
+        self.weight.data = torch.empty((0,), dtype=loaded.dtype, device=loaded.device)
+        self.weight._isoexec_derived = _DerivedCodes(self)
+        self.derives_codes = True
+
+    def _native(self) -> bool:
+        op = self.__dict__.get("requant_operand")
+        return bool(op is not None and op.native)
+
+    def derived(self):
+        """The operand as a consumer reads it now (``derive.Derived``: master, scale, sign rule): a forward's read,
+        whose backward re-derives ``W_deq`` from it."""
+        from isoexec.ops.quant.deepseek_v41_native.derive import Derived
+        return Derived.of(self.storage, self.master, self.scale, self._native())
+
+    def codes(self) -> torch.Tensor:
+        """The codes (``weight``'s layout and dtype): held, or derived now (a new tensor, kept by no one)."""
+        if not self.derives_codes:
+            return self.weight
+        return self.derived().codes().view(self.weight.dtype)
+
+    def values(self) -> torch.Tensor:
+        """``W_deq``: the codes' exact BF16 decode (the master itself under the release rule)."""
+        if not self.derives_codes:
+            return self.decoded()
+        return self.derived().values()
+
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         return {name: self._axis or replicated() for name, p in self._parameters.items() if p is not None}
 
@@ -100,6 +148,25 @@ class Proj(Holder):
             return {name: TensorPlanMetadata() for name in self.tensor_axes()}
         return {name: TensorPlanMetadata(kind="expert", expert_id=self.expert_id, num_experts=self.num_experts)
                 for name in self.tensor_axes()}
+
+
+class _DerivedCodes:
+    """A released ``weight``'s stand-in for the weight stream (``sync/weight_source``): the codes' local shape and
+    dtype, and the codes derived now."""
+
+    def __init__(self, proj: Proj) -> None:
+        self._proj = proj
+
+    @property
+    def shape(self) -> tuple:
+        return self._proj.code_shape
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._proj.weight.dtype
+
+    def __call__(self) -> torch.Tensor:
+        return self._proj.codes()
 
 
 class Norm(Holder):

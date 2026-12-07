@@ -26,11 +26,14 @@ The straight-through weight is ``W_deq``, the exact decode of the bytes the forw
 from (``codes``: per local expert in stacking order, shared last, the release's ``(weight, scale)`` of ``w1``, ``w3``,
 ``w2``; routed packed E2M1 with 1 x 32 UE8M0 blocks, shared E4M3 with 32 x 32 blocks), decoded in the backward
 (``decode``: ``core/checkpoint_quant.decode_checkpoint_weight``, every value exact in BF16), as ``Fp8Linear``
-differentiates the dense projections at ``decode(codes)``. The masters ``gate_up [E + 1, 2I, H]`` / ``down [E + 1, H,
+differentiates the dense projections at ``decode(codes)``. A projection whose codes the trainer derives on use is
+given as its operand read at the forward (``quant/deepseek_v41_native/derive.Derived``: master, scale, sign rule) and
+its ``W_deq`` is derived again in the backward (the decode of the same codes: the master itself under the release
+rule), so no layer's codes or decodes stay alive between its forward and its backward. The masters ``gate_up [E + 1, 2I, H]`` / ``down [E + 1, H,
 I]`` (shared last) are the gradient's destination only (``dL/dmaster = dL/dW_deq``); their values are not read, so a
 master the optimizer moved past its codes (the requantization at the next sync, ``quant/deepseek_v41_native.requant``)
 changes no gradient of this step. The codes are saved for the backward: an in-place requantization between the
-forward and its backward is refused by autograd's version check.
+forward and its backward is refused by autograd's version check (by ``Derived``'s own check for a derived operand).
 
 EP > 1 (``ep_moe_train_lowbit``): the forward is the low-bit MegaMoE's function over the EP group on this rank's home
 rows, by any of its transports with the same bits: the MegaMoE workspace over symmetric memory (``mega_lowbit.Workspace``,
@@ -116,11 +119,21 @@ def _e2m1_pairs(device):
     return torch.stack((values[byte & 15], values[byte >> 4]), dim=-1).to(torch.bfloat16).to(device)
 
 
+def _derived(entry) -> bool:
+    from isoexec.ops.quant.deepseek_v41_native.derive import Derived
+    return isinstance(entry, Derived)
+
+
 def _decode_into(out, pairs):
     """``out[i] = decode(*pairs[i])`` for a BF16 ``out [n, N, K]`` (a view of the stacked weights): packed E2M1
     projections of one geometry as one batch, each code byte's two values from a BF16 table times the block's UE8M0
     scale in BF16 and stored in place. An E2M1 value times a power of two is exact in FP32 and in BF16, so every
-    element has ``decode``'s bits. Anything else one projection at a time."""
+    element has ``decode``'s bits. Derived operands (``derive.Derived``): their ``W_deq`` (``derive_many``), the same
+    values. Anything else one projection at a time."""
+    if _derived(pairs[0]):
+        from isoexec.ops.quant.deepseek_v41_native.derive import derive_many
+        derive_many(pairs, list(out), values=True)
+        return
     if pairs[0][0].dtype not in (torch.int8, torch.uint8):
         for o, (w, s) in zip(out, pairs):
             o.copy_(decode(w, s))
@@ -136,15 +149,22 @@ def decoded_experts(codes):
     """``(gate_up [G, 2I, H], down [G, H, I])`` bf16: ``W_deq`` of ``codes`` (``G`` experts in stacking order, each
     ``((w1, s1), (w3, s3), (w2, s2))``): the routed (packed E2M1) experts ``DECODE_EXPERTS`` at a time, the shared
     (E4M3) one projection at a time, each stored straight into the stacked weights; every value is ``decode``'s."""
+    def kind(e):
+        return ("derived", e[0].kind, e[0].native) if _derived(e[0]) else e[0][0].dtype
+
     G, spans, lo = len(codes), [], 0
     for g in range(1, G + 1):
-        if g == G or g - lo == DECODE_EXPERTS or codes[g][0][0].dtype != codes[lo][0][0].dtype:
+        if g == G or g - lo == DECODE_EXPERTS or kind(codes[g]) != kind(codes[lo]):
             spans.append((lo, g))
             lo = g
-    w1 = codes[0][0][0]
-    I, H = w1.shape[0], w1.shape[1] * (2 if w1.dtype in (torch.int8, torch.uint8) else 1)
-    gu = torch.empty((G, 2 * I, H), dtype=torch.bfloat16, device=w1.device)
-    dn = torch.empty((G, H, I), dtype=torch.bfloat16, device=w1.device)
+    if _derived(codes[0][0]):
+        (I, H), device = codes[0][0].master.shape, codes[0][0].master.device
+    else:
+        w1 = codes[0][0][0]
+        I, H = w1.shape[0], w1.shape[1] * (2 if w1.dtype in (torch.int8, torch.uint8) else 1)
+        device = w1.device
+    gu = torch.empty((G, 2 * I, H), dtype=torch.bfloat16, device=device)
+    dn = torch.empty((G, H, I), dtype=torch.bfloat16, device=device)
     for lo, hi in spans:
         _decode_into(gu[lo:hi, :I], [e[0] for e in codes[lo:hi]])
         _decode_into(gu[lo:hi, I:], [e[1] for e in codes[lo:hi]])
@@ -153,14 +173,21 @@ def decoded_experts(codes):
 
 
 def _save(ctx, x, router_w, bias, gu, dn, codes):
-    """Save the rows, the router and the codes (not the masters: the backward reads only their geometry)."""
-    ctx.save_for_backward(x, router_w, bias, *(t for expert in codes for pair in expert for t in pair))
+    """Save the rows, the router and the codes (not the masters: the backward reads only their geometry); a derived
+    operand (``derive.Derived``) is kept as it is (its master and scale are parameters, its versions checked when the
+    backward derives ``W_deq``)."""
+    ctx.save_for_backward(x, router_w, bias, *(t for expert in codes for pair in expert if not _derived(pair)
+                                                for t in pair))
+    ctx.derived = [tuple(pair if _derived(pair) else None for pair in expert) for expert in codes]
     ctx.masters = (gu.shape, gu.dtype, dn.shape, dn.dtype)
 
 
 def _saved(ctx):
     x, router_w, bias, *flat = ctx.saved_tensors
-    codes = [tuple(tuple(flat[i + 2 * j:i + 2 * j + 2]) for j in range(3)) for i in range(0, len(flat), 6)]
+    held, codes = iter(flat), []
+    for expert in ctx.derived:
+        codes.append(tuple(pair if pair is not None else (next(held), next(held)) for pair in expert))
+    ctx.derived = None
     return x, router_w, bias, codes
 
 
@@ -247,8 +274,10 @@ def _check(x, gate_up, down, packed, ws, codes, transports=(ml.Workspace,)):
     if not isinstance(packed, ml.Packed) or not isinstance(ws, transports):
         raise TypeError("the low-bit MoE trainer takes mega_lowbit.Packed operands and a mega_lowbit.Workspace "
                         "(EP > 1: or an ep_lowbit.FixedOrder)")
-    if len(codes) != gate_up.size(0) or any(len(e) != 3 or any(len(p) != 2 for p in e) for e in codes):
-        raise ValueError("codes: per expert of the masters, ((w1, s1), (w3, s3), (w2, s2)), shared last")
+    if len(codes) != gate_up.size(0) or any(len(e) != 3 or any(not _derived(p) and len(p) != 2 for p in e)
+                                            for e in codes):
+        raise ValueError("codes: per expert of the masters, ((w1, s1), (w3, s3), (w2, s2)) or derived operands, "
+                         "shared last")
 
 
 class _LowbitTrain(torch.autograd.Function):

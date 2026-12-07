@@ -604,10 +604,12 @@ class V41Layer(_StageMember, Component):
         return [self.ffn.experts[str(e)] for e in self.ep.local] + [self.ffn.shared_experts]
 
     def lowbit_codes(self):
-        """The release bytes ``lowbit_experts`` packs, per held expert in stacking order, shared last:
-        ``((w1.weight, w1.scale), (w3...), (w2...))`` (the parameters themselves). The trainer's straight-through MoE
-        backward decodes them (``lowbit_training``'s ``codes``)."""
-        return [tuple((m.weight, m.scale) for m in (e.w1, e.w3, e.w2)) for e in self._lowbit_held()]
+        """The bytes ``lowbit_experts`` packs, per held expert in stacking order, shared last: ``((w1.weight,
+        w1.scale), (w3...), (w2...))`` (the parameters themselves), or for a projection whose codes the trainer derives
+        on use, its operand as read now (``Proj.derived``). The trainer's straight-through MoE backward decodes them
+        (``lowbit_training``'s ``codes``)."""
+        return [tuple(m.derived() if m.derives_codes else (m.weight, m.scale) for m in (e.w1, e.w3, e.w2))
+                for e in self._lowbit_held()]
 
     def lowbit_masters(self):
         """Trainer, low-bit recipe: the held experts' BF16 masters as the MoE trainer's ``gate_up [E_local + 1, 2I,
@@ -652,9 +654,10 @@ class V41Layer(_StageMember, Component):
     @torch.no_grad()
     def _pack_lowbit_experts(self):
         from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+        from isoexec.ops.quant.deepseek_v41_native.derive import derive_many
         experts = [self.ffn.experts[str(e)] for e in self.ep.local]
         sh = self.ffn.shared_experts
-        if any(m.weight.numel() == 0 for e in experts for m in (e.w1, e.w3, e.w2)):
+        if any(m.weight.numel() == 0 and not m.derives_codes for e in experts for m in (e.w1, e.w3, e.w2)):
             raise RuntimeError(f"layer {self.index}: the routed experts' codes were released after packing (the "
                                "engine row's packed operands hold them; updates write there)")
         n, I, H = len(experts), self.cfg.moe_intermediate_size, self.cfg.hidden_size
@@ -664,13 +667,24 @@ class V41Layer(_StageMember, Component):
             if not tensors:
                 return torch.empty(shape, dtype=torch.uint8, device=dev)
             return torch.cat([t.view(torch.uint8).reshape(-1) for t in tensors]).view(shape)
-        w13 = stacked([m.weight for e in experts for m in (e.w1, e.w3)], (n, 2 * I, H // 2)).view(torch.int8)
+
+        def stacked_codes(projs, shape):    # codes held are copied, codes derived on use are derived in place
+            out = torch.empty(shape, dtype=torch.uint8, device=dev)
+            parts = list(out.view(len(projs), -1)) if projs else []
+            derived = [(m.derived(), part) for m, part in zip(projs, parts) if m.derives_codes]
+            if derived:
+                derive_many(*zip(*derived), values=False)
+            for m, part in zip(projs, parts):
+                if not m.derives_codes:
+                    part.copy_(m.weight.view(torch.uint8).reshape(-1))
+            return out
+        w13 = stacked_codes([m for e in experts for m in (e.w1, e.w3)], (n, 2 * I, H // 2)).view(torch.int8)
         s13 = stacked([m.scale for e in experts for m in (e.w1, e.w3)], (n, 2 * I, H // 32))
-        w2 = stacked([e.w2.weight for e in experts], (n, H, I // 2)).view(torch.int8)
+        w2 = stacked_codes([e.w2 for e in experts], (n, H, I // 2)).view(torch.int8)
         s2 = stacked([e.w2.scale for e in experts], (n, H, I // 32))
-        sw13 = torch.cat((sh.w1.weight, sh.w3.weight), 0)
+        sw13 = torch.cat((sh.w1.codes(), sh.w3.codes()), 0)
         ss13 = torch.cat((sh.w1.scale.view(torch.uint8), sh.w3.scale.view(torch.uint8)), 0)
-        return mega_lowbit.pack(w13, s13, w2, s2, sw13, ss13, sh.w2.weight, sh.w2.scale)
+        return mega_lowbit.pack(w13, s13, w2, s2, sw13, ss13, sh.w2.codes(), sh.w2.scale)
 
     def _release_routed_codes(self) -> None:
         """Engine, after ``lowbit_experts`` packed: release the routed holders' codes and scales (the packed operands

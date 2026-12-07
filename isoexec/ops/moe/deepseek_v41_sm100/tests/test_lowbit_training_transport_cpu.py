@@ -125,3 +125,48 @@ def test_decode_has_decodes_bits_for_every_code_and_scale_byte():
         assert torch.equal(gu[e, :I].view(torch.int16), LT.decode(w1, s1).view(torch.int16))
         assert torch.equal(gu[e, I:].view(torch.int16), LT.decode(w3, s3).view(torch.int16))
         assert torch.equal(dn[e].view(torch.int16), LT.decode(w2, s2).view(torch.int16))
+
+
+def test_derived_operands_decode_to_the_held_codes_decode():
+    """Routed experts the trainer derives on use (``derive.Derived`` in ``codes``): ``decoded_experts`` gives the bits of
+    the held codes' decode, under the release rule (the master itself) and under native's (after a requantization);
+    the shared expert's held FP8 codes alongside. ``_save`` / ``_saved`` keep the derived operands and the held tensors
+    in their places."""
+    from isoexec.ops.quant.deepseek_v41_native import requant
+    from isoexec.ops.quant.deepseek_v41_native.derive import Derived
+    g = torch.Generator().manual_seed(8)
+    I, H, G = 64, 96, 5
+
+    def fp4(n, k):
+        return (torch.randint(0, 256, (n, k // 2), generator=g, dtype=torch.uint8).view(torch.int8),
+                torch.randint(110, 135, (n, k // 32), generator=g, dtype=torch.uint8).view(torch.float8_e8m0fnu))
+
+    fp8 = lambda n, k: (torch.randint(0, 120, (n, k), generator=g, dtype=torch.uint8).view(torch.float8_e4m3fn),  # noqa
+                        torch.randint(110, 135, (n // 32, k // 32), generator=g, dtype=torch.uint8))
+    held = [(fp4(I, H), fp4(I, H), fp4(H, I)) for _ in range(G - 1)] + [(fp8(I, H), fp8(I, H), fp8(H, I))]
+    derived, want = [], []
+    for e, expert in enumerate(held[:-1]):
+        ops, pairs = [], []
+        for j, (w, s) in enumerate(expert):
+            master = LT.decode(w, s)
+            native = (e + j) % 2 == 1
+            if native:                              # a requantized master: the codes are native's export
+                master = (master.float() * 1.03).bfloat16()
+                w, s = requant.requant_fp4_1x32(master)
+            ops.append(Derived.of("fp4", master, s, native))
+            pairs.append((w, s))
+        derived.append(tuple(ops))
+        want.append(tuple(pairs))
+    derived.append(held[-1])
+    want.append(held[-1])
+    gu, dn = LT.decoded_experts(derived)
+    ref_gu, ref_dn = LT.decoded_experts(want)
+    assert torch.equal(gu.view(torch.int16), ref_gu.view(torch.int16))
+    assert torch.equal(dn.view(torch.int16), ref_dn.view(torch.int16))
+    ctx = NS(save_for_backward=lambda *t: setattr(ctx, "saved_tensors", t))
+    x, w_, b_ = torch.zeros(2, H), torch.zeros(3, H), torch.zeros(3)
+    LT._save(ctx, x, w_, b_, gu, dn, derived)
+    assert len(ctx.saved_tensors) == 3 + 6                 # rows, router, bias and the shared expert's held bytes
+    _, _, _, back = LT._saved(ctx)
+    assert all(a is b for e, f in zip(back[:-1], derived[:-1]) for a, b in zip(e, f))
+    assert all(a is b for p, q in zip(back[-1], derived[-1]) for a, b in zip(p, q))
