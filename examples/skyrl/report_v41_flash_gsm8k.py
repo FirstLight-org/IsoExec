@@ -82,10 +82,6 @@ CONFIG_DIFFERENCES = (
      "stock Megatron runs native SkyRL's V4.1 default (off); IsoExec builds its own modules"),
     (r"trainer\.remove_microbatch_padding",
      "native SkyRL's V4.1 pads sequences per microbatch; IsoExec packs them (THD)"),
-    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.sequence_parallel",
-     "megatron-core's MoE layer trains at TP > 1 only with sequence parallelism, so native runs it; IsoExec's V4.1 "
-     "trainer has no SP (its admission refuses it) and spreads each MoE's rows over the TP ranks itself (each rank "
-     "homes 1/TP of them), so its attention, mHC and norms run on the TP group's replicated rows"),
     (r"trainer\.extra_runtime_env_vars\.SKYRL_DSV41_FAKE_QUANT",
      "native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16 "
      "straight-through backward; IsoExec's trainer reads the release's codes with the engine's program"),
@@ -235,19 +231,26 @@ def log_evidence(path, iso):
     return out
 
 
+# jit_warm's DeepGEMM signature log in the prebuilt store: an unsealed process appends the signatures it calls (a
+# record, not a compiled artifact).
+SIGNATURE_LOG = "dg-shapes.jsonl"
+
+
 def prebuilt_compiles(path):
-    """Kernels added to the prebuilt store while the arm ran (none when the swept store covered the run)."""
+    """Compiled artifacts the arm added to the prebuilt store or rewrote while it ran (none when the swept store covered
+    the run); the signature log is not one."""
     before, after = path / "prebuilt-before.tsv", path / "prebuilt-after.tsv"
     if not before.is_file():
         return None
     if not after.is_file():
         return dict(error="prebuilt-after.tsv missing")
-    names = lambda f: {line.split("\t")[0] for line in f.read_text().splitlines() if line}  # noqa: E731
-    added = sorted(names(after) - names(before))
+    entries = lambda f: dict(line.split("\t", 1) for line in f.read_text().splitlines() if "\t" in line)  # noqa: E731
+    old, new = entries(before), entries(after)
+    changed = sorted(name for name, size in new.items() if name != SIGNATURE_LOG and old.get(name) != size)
     by_kind = {}
-    for name in added:
+    for name in changed:
         by_kind[name.split("/")[0]] = by_kind.get(name.split("/")[0], 0) + 1
-    return dict(files_added=len(added), by_top_directory=by_kind, examples=added[:20])
+    return dict(files_added=len(changed), by_top_directory=by_kind, examples=changed[:20])
 
 
 def cold_start_compiles(folder):
@@ -424,6 +427,7 @@ def read_arm(path, iso):
                 ep_gradient_sum=ep_sum, prebuilt_compiles=prebuilt_compiles(path),
                 cold_start_compiles=cold_start_compiles(path / "load-timers"), memory=memory_summary(path),
                 resolved_config=config, hosts=sorted(n["host"] for n in cluster["nodes"]),
+                gate=verdict(path / "gate.json"), config_diff=verdict(path.parent / "config-diff.json"),
                 generated_workload_steps_2_on=workload, mean_seconds_steps_2_on=mean_seconds, inputs=inputs,
                 step_components_seconds=components, rollout_moe_backends=sorted(backend),
                 median_step_seconds_2_on=statistics.median(times[1:]) if approved and steps > 1 else None,
@@ -463,6 +467,14 @@ def config_differences(native, iso):
     return found
 
 
+def verdict(path):
+    """The verdict a JSON record holds (the arm's live gate, the cross-arm diff), None when it is missing."""
+    try:
+        return json.loads(path.read_text()).get("verdict")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def environment_checks(a, b, native, iso):
     """The two arms ran one code revision, runtime, checkpoint, program and host set."""
     ra, rb = a["runtime"], b["runtime"]
@@ -477,6 +489,11 @@ def environment_checks(a, b, native, iso):
         runtime=all(ra.get(k) == rb.get(k) for k in ("packages", "python", "torch", "torch_cuda", "nccl", "cudnn",
                                                       "vllm_cumem_allocator", "nvcc", "driver")),
         hosts=native.get("hosts") is not None and native.get("hosts") == iso.get("hosts"),
+        # each arm's live gate passed (examples/skyrl/v41_3arm/gate.py: it ran its launch on every node), and the
+        # cross-arm diff classified every difference (v41_3arm/config_diff.py RUN_ROOT --arms native,isoexec: no
+        # class c or d)
+        gate_native=native.get("gate") == "PASS", gate_isoexec=iso.get("gate") == "PASS",
+        cross_arm_diff=native.get("config_diff") == "PASS",
     )
     differences = config_differences(native["resolved_config"], iso["resolved_config"])
     checks["configuration"] = all(d["justification"] for d in differences)

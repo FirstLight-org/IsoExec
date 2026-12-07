@@ -9,12 +9,20 @@ four-node record, examples/skyrl/glm53_flash_run_record.py, on V4.1's checkpoint
         allocator), the checkpoint (config, index, and every file's size against the manifest), the declaration and
         the program digest both sides run, and the data hashes, into RUN/inputs.json
     cluster --run RUN ...     on the Ray head: one task on every Ray node records the host (GPUs, driver, clocks and
-        slowdown reasons, running GPU processes, InfiniBand ports, NCCL/UCX environment, host memory and /dev/shm,
-        locked-memory limit, free optimizer storage, imported source trees and package versions) into
-        RUN/cluster.json, and fails before any model loads if the nodes disagree, cannot hold the arm's host and disk
-        state (docs/v41-flash-lowbit-training-capacity.md) or would run something other than the declaration
-    memory --run RUN          on the Ray head, beside the arm: one task on every Ray node samples host memory
-        (MemAvailable, Shmem, page cache) and every GPU's used memory into RUN/memory/<host>.jsonl until
+        slowdown reasons, running GPU processes, InfiniBand ports, NCCL/UCX environment, host memory over a window
+        and the largest processes, /dev/shm, locked-memory limit, free optimizer storage, imported source trees and
+        package versions, every installed file against its wheel's RECORD, every checkpoint file's sha256 against
+        the manifest) into RUN/cluster.json, and fails before any model loads if the nodes disagree, cannot hold the
+        arm's host and disk state (docs/v41-flash-lowbit-training-capacity.md) or would run something other than the
+        declaration
+    launch --run RUN ...      on the Ray head, before the arm starts: RUN/launch.json, what the arm must build (the
+        declaration's placement and engine settings, the overrides it is launched with) for its live gate
+        (v41_3arm/gate.py) and the cross-arm diff (v41_3arm/config_diff.py); prints the run id
+    watch --run RUN           on the Ray head, beside the arm: one actor on every Ray node samples host memory
+        (MemAvailable, Shmem, page cache) and every GPU's used memory, reads the arm's processes (those carrying its
+        V41_3ARM_RUN_ID: executable, exec-time environment, mapped libraries) and the node's contamination (other
+        processes' GPU and CPU use, v41_3arm/contam_sampler.py), and hands them with the node's new probe records to
+        the head: RUN/memory/<host>.jsonl, RUN/nodes/<host>/{procs.json,contamination.jsonl}, RUN/probe; until
         RUN/memory/stop exists
     release --run RUN ...     after the arm: delete the arm's optimizer and frozen-tensor files on every node
 
@@ -72,10 +80,15 @@ PACKAGES = ("torch", "vllm", "megatron-core", "megatron-bridge", "transformer-en
 # looks like a credential is never written.
 ENV_PREFIXES = ("NCCL_", "UCX_", "CUDA_", "ISOEXEC_", "VLLM_", "TORCH", "TRITON_", "NVTE_", "SKYRL_", "RAY_",
                 "OMP_", "MKL_", "PYTORCH_", "GLOO_", "TP_SOCKET", "FI_", "HF_", "WANDB_")
-ENV_NAMES = ("PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "CXX", "CC", "TMPDIR", "XDG_CACHE_HOME", "HOME")
+ENV_NAMES = ("PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "CXX", "CC", "TMPDIR", "XDG_CACHE_HOME", "HOME",
+             "TPU_VISIBLE_CHIPS")
 SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
 # nvidia-smi clock event reasons that slow a GPU down: HW slowdown, SW/HW thermal slowdown, HW power brake.
 SLOWDOWN_BITS = 0x8 | 0x20 | 0x40 | 0x80
+# Host-RAM admission (the four-card comparison's rule, v41_3arm/timing_campaign.py): the arm's host memory must stay
+# available over a window, and no process on the node may hold this much resident memory before the arm starts.
+ADMIT_WINDOW_S, ADMIT_PERIOD_S, BIG_PROCESS_GIB = 60, 5, 600
+HARNESS = Path(__file__).resolve().parent / "v41_3arm"
 
 
 def sha256_file(path: Path, chunk: int = 16 << 20) -> str:
@@ -319,10 +332,80 @@ def meminfo() -> dict:
     return out
 
 
-def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool, plugins: str | None = None) -> dict:
+def hash_cache_dir(adam_root: str) -> Path:
+    """Where this node keeps its sha256 cache (provenance.HashCache: keyed by inode, size, mtime and ctime, so a file
+    that changed is read again): the node-local optimizer storage, which every arm already writes."""
+    return Path(adam_root) / ".v41-hash-cache"
+
+
+def venv_record(adam_root: str) -> dict:
+    """Every file this node's interpreter would import from its installed wheels, against the wheel's RECORD sha256
+    (v41_3arm/provenance.py: 0 modified and 0 missing expected, its named exceptions aside)."""
+    sys.path.insert(0, str(HARNESS))
+    import provenance
+
+    provenance.CACHE = hash_cache_dir(adam_root)
+    done = provenance.verify_records(sys.executable)
+    return dict(summary=done["summary"], problems=done["problems"], cache=done["cache"])
+
+
+def checkpoint_hashes(model: str, manifest: dict, adam_root: str) -> dict:
+    """This node's copy of the checkpoint against the manifest ({name: [size, sha256]}): every name, size and sha256.
+    The first check on a node reads every file (about 476 GB); the next ones hit the hash cache unless a file
+    changed."""
+    sys.path.insert(0, str(HARNESS))
+    import provenance
+
+    provenance.CACHE = hash_cache_dir(adam_root)
+    cache = provenance.HashCache("checkpoint")
+    root, t0 = Path(model), time.time()
+    local = {p.relative_to(root).as_posix(): p for p in checkpoint_files(root)}
+    problems = [f"checkpoint file {name} is missing" for name in sorted(set(manifest) - set(local))]
+    problems += [f"checkpoint file {name} is not in the manifest" for name in sorted(set(local) - set(manifest))]
+    names = sorted(set(manifest) & set(local))
+    problems += [f"checkpoint file {n} has {local[n].stat().st_size} bytes, the manifest {manifest[n][0]}"
+                 for n in names if local[n].stat().st_size != manifest[n][0]]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        digests = dict(zip(names, pool.map(lambda n: cache.digest(local[n]), names)))
+    cache.save()
+    problems += [f"checkpoint file {n} differs from the manifest (sha256)"
+                 for n in names if digests[n] != manifest[n][1]]
+    return dict(files=len(local), checked=len(names), hashed=cache.misses, cached=cache.hits,
+                seconds=round(time.time() - t0, 1), problems=problems)
+
+
+def host_ram(window: float = ADMIT_WINDOW_S, period: float = ADMIT_PERIOD_S) -> dict:
+    """MemAvailable's minimum over ``window`` seconds, and the node's processes that hold BIG_PROCESS_GIB or more
+    resident (a previous arm's leftover or another user's job)."""
+    low, end = None, time.time() + window
+    while True:
+        available = meminfo().get("MemAvailable", 0.0)
+        low = available if low is None else min(low, available)
+        if time.time() + period > end:
+            break
+        time.sleep(period)
+    big = []
+    for status in Path("/proc").glob("[0-9]*/status"):
+        try:
+            text = status.read_text()
+        except OSError:
+            continue
+        fields = dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
+        rss = int(fields.get("VmRSS", "0 kB").split()[0]) / (1 << 20)
+        if rss >= BIG_PROCESS_GIB:
+            big.append(dict(pid=int(status.parent.name), name=fields.get("Name", "").strip(),
+                            uid=fields.get("Uid", "").split()[:1], rss_gib=round(rss, 1)))
+    return dict(window_s=window, min_available_gib=low, big_processes=big)
+
+
+def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool, plugins: str | None = None,
+                manifest: dict | None = None, verify: bool = True) -> dict:
     """What one Ray node runs and holds. Executes in a Ray task on that node (the Ray daemon's environment).
 
-    ``plugins``, the native arm's ``VLLM_PLUGINS``, also loads those plugins here as an engine worker would."""
+    ``plugins``, the native arm's ``VLLM_PLUGINS``, also loads those plugins here as an engine worker would.
+    ``verify``: this node's venv against its wheels' RECORDs, its checkpoint against ``manifest`` (when given) and its
+    host memory over the admission window (the head's own record, which only names the reference values, skips them).
+    """
     gpus = []
     for reasons in ("clocks_event_reasons.active", "clocks_throttle_reasons.active"):    # new name, then the old
         query = ("index,uuid,name,pci.bus_id,driver_version,memory.used,memory.total,temperature.gpu,clocks.sm,"
@@ -355,7 +438,7 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
     if os.environ.get(NODE_LOCAL_ENV) == "1":
         # Site without shared storage: every node's processes write the arm's per-process records under the node's
         # own copy of the run directory (gathered into the head's after the arm), so create them here first.
-        for sub in ("logs", "receipts", "load-timers", "vllm-steps", "memory"):
+        for sub in ("logs", "receipts", "load-timers", "vllm-steps", "memory", "probe"):
             try:
                 (Path(run_dir) / sub).mkdir(parents=True, exist_ok=True)
             except OSError:
@@ -389,6 +472,7 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
         pass
     shm = shutil.disk_usage("/dev/shm") if Path("/dev/shm").is_dir() else None
     boot = Path("/proc/sys/kernel/random/boot_id")
+    vfio = sorted(n for n in os.listdir("/dev/vfio") if n != "vfio") if Path("/dev/vfio").is_dir() else []
     return dict(
         host=socket.gethostname(), boot_id=boot.read_text().strip() if boot.is_file() else None,
         kernel=platform.release(), cpus=os.cpu_count(), gpus=gpus, gpu_processes=[a for a in apps.splitlines() if a],
@@ -403,7 +487,10 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
         nvcc=run([str(Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")) / "bin" / "nvcc"),
                   "--version"]).splitlines()[-1:],
         isoexec_in_task=sorted(m for m in sys.modules if m == "isoexec" or m.startswith("isoexec.")),
-        vllm_plugin_load=plugin_imports(plugins) if plugins is not None else None,
+        vllm_plugin_load=plugin_imports(plugins) if plugins is not None else None, vfio_groups=vfio,
+        venv_record=venv_record(adam_root) if verify else None,
+        checkpoint_verified=checkpoint_hashes(model, manifest, adam_root) if verify and manifest else None,
+        host_ram=host_ram() if verify else None,
     )
 
 
@@ -437,6 +524,31 @@ def cluster_problems(nodes: list[dict], head: dict, *, arm: str, gpus_per_node: 
             if g.get("ecc.errors.uncorrected.volatile.total", "0") not in ("0", "[N/A]", "N/A"):
                 problems.append(f"{name} GPU {g['index']}: uncorrected ECC errors")
         daemon = n["environment"]
+        # Ray counts every /dev/vfio group as a TPU chip unless its daemons start with TPU_VISIBLE_CHIPS empty
+        if n.get("vfio_groups") and daemon.get("TPU_VISIBLE_CHIPS") != "":
+            problems.append(f"{name}: /dev/vfio groups {n['vfio_groups'][:4]} and a Ray daemon started without "
+                            f"TPU_VISIBLE_CHIPS= (export it empty before ray start)")
+        # native's fake-quant switch reaches the workers only through the launcher (the native fake_quant arm)
+        if "SKYRL_DSV41_FAKE_QUANT" in daemon:
+            problems.append(f"{name}: the Ray daemon's environment sets SKYRL_DSV41_FAKE_QUANT, which every worker "
+                            f"of either arm inherits unless the launcher sets it")
+        venv = n.get("venv_record")
+        if venv is not None:
+            problems += [f"{name}: venv RECORD: {p}" for p in venv["problems"]]
+            # the head node's (a GPU-less head runs no task: the first node's)
+            ref = next((m for m in nodes if m["host"] == head["host"] and m.get("venv_record")),
+                       next(m for m in nodes if m.get("venv_record")))
+            if venv["summary"] != ref["venv_record"]["summary"]:
+                problems.append(f"{name}: installed files {venv['summary']} differ from {ref['host']}'s "
+                                f"{ref['venv_record']['summary']}")
+        verified = n.get("checkpoint_verified")
+        if verified is not None:
+            problems += [f"{name}: {p}" for p in verified["problems"][:20]]
+        if n.get("host_ram") is not None:
+            ram = n["host_ram"]
+            if ram["big_processes"]:
+                problems.append(f"{name}: processes hold {BIG_PROCESS_GIB} GiB or more resident before the arm: "
+                                f"{ram['big_processes'][:3]}")
         if arm == "native":
             # A runtime env can override a variable but not unset it: the native cluster's daemons must not hold one.
             leaked = sorted(k for k in daemon if k.startswith("ISOEXEC_") or k == "VLLM_BATCH_INVARIANT"
@@ -491,6 +603,8 @@ def cluster_problems(nodes: list[dict], head: dict, *, arm: str, gpus_per_node: 
         if n["wandb_reachable"] is False:
             problems.append(f"{name}: api.wandb.ai:443 is unreachable")
         available = n.get("memory", {}).get("MemAvailable", 0)
+        if n.get("host_ram") is not None:
+            available = min(available, n["host_ram"]["min_available_gib"])
         if available < HOST_GIB[arm, tp, ep]:
             problems.append(f"{name}: {available:.0f} GiB of host memory available, the arm pins about "
                             f"{HOST_GIB[arm, tp, ep]} GiB during rollout (two Engram copies, the trainer's parameter "
@@ -544,6 +658,10 @@ def cluster(args) -> int:
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     deployment = json.loads(args.deployment.read_bytes())
+    manifest = None
+    if args.checkpoint_manifest:
+        files = json.loads(args.checkpoint_manifest.read_bytes())["files"]
+        manifest = {name: [entry["size"], entry["sha256"]] for name, entry in files.items()}
     plugins = None
     if args.arm == "native":
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -570,13 +688,15 @@ def cluster(args) -> int:
             capacity = sorted(n["Resources"]["GPU"] for n in alive)
             available = ray.available_resources().get("GPU", 0)
             refs = [record.options(scheduling_strategy=NodeAffinitySchedulingStrategy(n["NodeID"], soft=False)).remote(
-                str(args.adam_root), str(args.run), str(args.checkpoint), str(args.data), args.wandb, plugins)
-                for n in alive]
-            nodes = ray.get(refs, timeout=600)
+                str(args.adam_root), str(args.run), str(args.checkpoint), str(args.data), args.wandb, plugins,
+                manifest) for n in alive]
+            # a node's first check reads its whole checkpoint copy (its hash cache makes the next ones quick)
+            nodes = ray.get(refs, timeout=7200 if manifest else 900)
             stores = {n["NodeManagerAddress"]: n["Resources"].get("object_store_memory", 0) / GIB for n in alive}
             for node, ray_node in zip(nodes, alive, strict=True):
                 node["object_store_gib"] = stores[ray_node["NodeManagerAddress"]]
-            head = host_record(str(args.adam_root), str(args.run), str(args.checkpoint), str(args.data), False)
+            head = host_record(str(args.adam_root), str(args.run), str(args.checkpoint), str(args.data), False,
+                               verify=False)
             problems = cluster_problems(nodes, head, arm=args.arm, gpus_per_node=deployment["gpus_per_node"],
                                         node_count=deployment["nodes"], ep=deployment["trainer"]["ep"],
                                         tp=deployment["trainer"]["tp"])
@@ -612,55 +732,158 @@ def cluster(args) -> int:
     return 0
 
 
-def sample_memory(run_dir: str, period: float) -> dict:
-    """On one node: append host memory and every GPU's used memory to RUN/memory/<host>.jsonl every ``period``
-    seconds until RUN/memory/stop exists."""
-    folder = Path(run_dir) / "memory"
-    folder.mkdir(parents=True, exist_ok=True)
-    stop, samples = folder / "stop", 0
+def memory_sample() -> dict:
+    """Host memory and every GPU's used memory, now."""
     query = ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"]
-    with (folder / f"{socket.gethostname()}.jsonl").open("a") as out:
-        while not stop.exists():
-            gpus = [int(line.split(",")[1]) for line in run(query).splitlines() if line.count(",") == 1]
-            out.write(json.dumps(dict(t=round(time.time(), 1), gpu_used_mib=gpus, **meminfo())) + "\n")
-            out.flush()
-            samples += 1
-            time.sleep(period)
-    return dict(host=socket.gethostname(), samples=samples)
+    gpus = [int(line.split(",")[1]) for line in run(query).splitlines() if line.count(",") == 1]
+    return dict(t=round(time.time(), 1), gpu_used_mib=gpus, **meminfo())
 
 
-def touch_stop(run_dir: str) -> None:
-    """On one node: create RUN/memory/stop, which ends that node's sampler."""
-    folder = Path(run_dir) / "memory"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "stop").touch()
+class NodeWatch:
+    """One node's view of a running arm (the ``watch`` subcommand runs one per node as a Ray actor; ``poll`` hands
+    the head what is new): a memory sample, the arm's processes (every process carrying the run's V41_3ARM_RUN_ID,
+    as the gate reads them, v41_3arm/gate.py), the probe records its processes wrote into the node's RUN/probe, and the
+    contamination sampler's new lines."""
+
+    def __init__(self, run_dir: str, run_id: str, period: float):
+        import tempfile
+
+        sys.path.insert(0, str(HARNESS))
+        self.run, self.run_id, self.host = Path(run_dir), run_id, socket.gethostname()
+        self.sent: set[str] = set()
+        self.procs: dict[int, dict] = {}
+        fd, self.contamination = tempfile.mkstemp(prefix="v41-contamination-", suffix=".jsonl")
+        self.offset, self.stop = 0, self.contamination + ".stop"
+        cards = ",".join(str(i) for i in range(len(run(["nvidia-smi", "-L"]).splitlines())))
+        self.sampler = subprocess.Popen(
+            [sys.executable, str(HARNESS / "contam_sampler.py"), "--cards", cards, "--period", str(period),
+             "--stop", self.stop], stdout=fd, stderr=subprocess.DEVNULL) if cards else None
+        os.close(fd)
+
+    def poll(self) -> dict:
+        import gate
+
+        for pid in (int(d) for d in os.listdir("/proc") if d.isdigit()):
+            if pid not in self.procs and self.run_id and gate.run_id_of(pid) == self.run_id:
+                self.procs[pid] = dict(pid=pid, exe=gate.readlink(f"/proc/{pid}/exe"), cmd=gate.cmdline(pid),
+                                       env=gate.environ(pid), maps=set())
+        for pid, rec in self.procs.items():
+            if os.path.exists(f"/proc/{pid}"):
+                rec["cmd"] = gate.cmdline(pid) or rec["cmd"]
+                rec["maps"] |= gate.mapped(pid)
+        probe = {}
+        folder = self.run / "probe"
+        for path in sorted(folder.glob("*.json")) if folder.is_dir() else ():
+            if path.name not in self.sent:
+                try:
+                    probe[path.name] = path.read_text()
+                    self.sent.add(path.name)
+                except OSError:
+                    pass
+        with open(self.contamination) as f:
+            f.seek(self.offset)
+            text = f.read()
+        complete = text[:text.rfind("\n") + 1]
+        self.offset += len(complete.encode())
+        return dict(host=self.host, memory=memory_sample(), probe=probe, contamination=complete,
+                    procs=[dict(rec, maps=sorted(rec["maps"])) for rec in self.procs.values()])
+
+    def close(self) -> dict:
+        last = self.poll()
+        Path(self.stop).touch()
+        if self.sampler is not None:
+            try:
+                self.sampler.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.sampler.kill()
+        for path in (self.contamination, self.stop):
+            Path(path).unlink(missing_ok=True)
+        return last
 
 
-def memory(args) -> int:
-    """Sample every GPU node's host and GPU memory for the arm's duration (the launcher starts this beside SkyRL
-    and touches RUN/memory/stop when the arm ends). The tasks take no CPU from the run's placement."""
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def keep(run_dir: Path, got: dict) -> None:
+    """Write one node's poll on the head: memory and contamination appended, its processes rewritten whole, each new
+    probe record once (the names carry the host and pid; on shared storage they are already there)."""
+    host = got["host"]
+    (run_dir / "memory").mkdir(parents=True, exist_ok=True)
+    with (run_dir / "memory" / f"{host}.jsonl").open("a") as out:
+        out.write(json.dumps(got["memory"]) + "\n")
+    if got["contamination"]:
+        (run_dir / "nodes" / host).mkdir(parents=True, exist_ok=True)
+        with (run_dir / "nodes" / host / "contamination.jsonl").open("a") as out:
+            out.write(got["contamination"])
+    write_atomic(run_dir / "nodes" / host / "procs.json", json.dumps(got["procs"]) + "\n")
+    for name, text in got["probe"].items():
+        target = run_dir / "probe" / name
+        if not target.exists():
+            write_atomic(target, text)
+
+
+def watch(args) -> int:
+    """Watch every GPU node for the arm's duration (the launcher starts this beside SkyRL and touches
+    RUN/memory/stop when the arm ends). The actors take no CPU from the run's placement."""
     import ray
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+    run_id = json.loads((args.run / "launch.json").read_text())["run_id"]
     here = str(Path(__file__).resolve().parent)
     ray.init(address=ray_address(), runtime_env=dict(env_vars={"PYTHONPATH": here}),
              log_to_driver=False, logging_level="ERROR")
     try:
-        task = ray.remote(num_cpus=0)(sample_memory)
+        actor = ray.remote(num_cpus=0)(NodeWatch)
         nodes = [n for n in ray.nodes() if n["Alive"] and n["Resources"].get("GPU")]
-        pinned = [NodeAffinitySchedulingStrategy(n["NodeID"], soft=False) for n in nodes]
-        refs = [task.options(scheduling_strategy=s).remote(str(args.run), args.period) for s in pinned]
-        # The launcher touches RUN/memory/stop on the head; a node-local RUN_ROOT (no shared storage) does not show it
-        # to the other nodes, so the head repeats it on every node (a no-op on shared storage).
-        stop = args.run / "memory" / "stop"
+        watchers = [actor.options(scheduling_strategy=NodeAffinitySchedulingStrategy(n["NodeID"], soft=False))
+                    .remote(str(args.run), run_id, args.period) for n in nodes]
+        stop, polls = args.run / "memory" / "stop", 0
         while not stop.exists():
-            time.sleep(2)
-        touch = ray.remote(num_cpus=0)(touch_stop)
-        ray.get([touch.options(scheduling_strategy=s).remote(str(args.run)) for s in pinned])
-        done = ray.get(refs)
+            t0 = time.time()
+            for got in ray.get([w.poll.remote() for w in watchers], timeout=300):
+                keep(args.run, got)
+            polls += 1
+            time.sleep(max(0.0, args.period - (time.time() - t0)))
+        hosts = []
+        for got in ray.get([w.close.remote() for w in watchers], timeout=300):
+            keep(args.run, got)
+            hosts.append(dict(host=got["host"], processes=len(got["procs"])))
     finally:
         ray.shutdown()
-    (args.run / "memory" / "samplers.json").write_text(json.dumps(done, indent=2, sort_keys=True) + "\n")
+    (args.run / "memory" / "samplers.json").write_text(json.dumps(dict(polls=polls + 1, nodes=hosts), indent=2,
+                                                                  sort_keys=True) + "\n")
+    return 0
+
+
+def launch(args) -> int:
+    """RUN/launch.json: what the arm must build, for v41_3arm/gate.py and v41_3arm/config_diff.py, which name the
+    arms native-bf16, native-fq (native SkyRL with or without its fake quantization) and isoexec."""
+    import secrets
+
+    dep = json.loads(args.deployment.read_bytes())
+    t, e = dep["trainer"], dep["engine"]
+    arm = "isoexec" if args.arm == "isoexec" else "native-bf16" if args.native_precision == "bf16" else "native-fq"
+    manifest = sha256_file(args.checkpoint_manifest) if args.checkpoint_manifest else None
+    venv_site = run([sys.executable, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"])
+    record = dict(
+        arm=arm, mode=args.arm, native_precision=args.native_precision, deployment=str(args.deployment),
+        nodes=dep["nodes"], final=args.profile == "lowbit", pending=[], steps=args.steps, adam="disk",
+        engines=e["count"], engine_tp=e["tp"],
+        engine=dict(max_model_len=dep["max_model_len"], max_num_seqs=dep["max_num_seqs"],
+                    max_num_batched_tokens=dep["max_num_batched_tokens"], cudagraph_mode=dep["cudagraph_mode"],
+                    max_cudagraph_capture_size=dep["max_cudagraph_capture_size"], kv_cache_memory_bytes=None,
+                    gpu_memory_utilization=args.engine_util),
+        trainer=dict(tp=t["tp"], dp=t["dp"], ep=t["ep"], etp=t.get("etp", 1), pp=1, cp=1),
+        checkpoint=os.path.realpath(args.checkpoint), checkpoint_manifest=manifest,
+        isoexec_root=os.path.realpath(args.root), skyrl_src=os.path.realpath(args.skyrl),
+        python=os.path.realpath(sys.executable), venv_site=os.path.realpath(venv_site),
+        overrides=args.overrides, run_id=f"{time.strftime('%Y%m%dT%H%M%S')}-{arm}-{secrets.token_hex(4)}")
+    write_atomic(args.run / "launch.json", json.dumps(record, indent=1) + "\n")
+    print(record["run_id"])
     return 0
 
 
@@ -724,16 +947,30 @@ def main(argv=None) -> int:
     c.add_argument("--adam-root", type=Path, required=True)
     c.add_argument("--wandb", action="store_true")
     c.add_argument("--wait-idle", type=int, default=180, help="seconds to wait for busy GPUs to free")
-    s = sub.add_parser("memory")
+    c.add_argument("--checkpoint-manifest", type=Path, help="check every node's checkpoint copy against it")
+    s = sub.add_parser("watch")
     s.add_argument("--run", type=Path, required=True)
     s.add_argument("--period", type=float, default=5.0, help="seconds between samples")
+    la = sub.add_parser("launch")
+    la.add_argument("--run", type=Path, required=True)
+    la.add_argument("--arm", choices=("native", "isoexec"), required=True)
+    la.add_argument("--native-precision", choices=("fake_quant", "bf16"), required=True)
+    la.add_argument("--profile", choices=("lowbit", "rehearsal"), required=True)
+    la.add_argument("--deployment", type=Path, required=True)
+    la.add_argument("--checkpoint", type=Path, required=True)
+    la.add_argument("--checkpoint-manifest", type=Path)
+    la.add_argument("--root", type=Path, required=True)
+    la.add_argument("--skyrl", type=Path, required=True)
+    la.add_argument("--steps", type=int, required=True)
+    la.add_argument("--engine-util", type=float, required=True)
+    la.add_argument("overrides", nargs="*", help="every SkyRL override the arm is launched with")
     r = sub.add_parser("release")
     r.add_argument("--run", type=Path, required=True)
     r.add_argument("--adam-root", type=Path, required=True)
     r.add_argument("--dir", type=Path, required=True, help="the arm's directory inside --adam-root")
     args = parser.parse_args(argv)
-    return {"checkpoint-manifest": checkpoint_manifest, "inputs": inputs, "cluster": cluster, "memory": memory,
-            "release": release}[args.command](args)
+    return {"checkpoint-manifest": checkpoint_manifest, "inputs": inputs, "cluster": cluster, "watch": watch,
+            "launch": launch, "release": release}[args.command](args)
 
 
 if __name__ == "__main__":

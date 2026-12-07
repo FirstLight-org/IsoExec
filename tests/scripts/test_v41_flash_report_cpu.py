@@ -64,10 +64,7 @@ def test_cluster_checks_host_memory_shm_and_disk():
         gpus_per_node=8, node_count=4, ep=32, launcher_env={}))
 
 
-def test_memory_sampler_stops_on_the_stop_file(tmp_path):
-    (tmp_path / "memory").mkdir()
-    (tmp_path / "memory" / "stop").touch()
-    assert rec.sample_memory(str(tmp_path), 0.01)["samples"] == 0
+def test_meminfo_reads_the_host():
     assert rec.meminfo()["MemTotal"] > 0
 
 
@@ -92,7 +89,8 @@ def step_record(step, iso):
             "policy/peak_mem_allocated_gb_max": 150.0}
 
 
-def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-quant-recipe", settings=None):
+def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-quant-recipe", settings=None,
+              gate="PASS", sp=True):
     iso = arm == "isoexec"
     path = root / arm
     (path / "logs").mkdir(parents=True)
@@ -123,13 +121,16 @@ def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-qu
         env["ISOEXEC_RUN_RECEIPTS"] = f"/runs/{arm}/receipts"
     elif fake_quant is not None:
         env["SKYRL_DSV41_FAKE_QUANT"] = fake_quant
-    sp = {"policy": {"megatron_config": {"transformer_config_kwargs": {"sequence_parallel": not iso}}}}
+    sp = {"policy": {"megatron_config": {"transformer_config_kwargs": {"sequence_parallel": sp}}}}
     config = {"trainer": {"run_name": f"group-{arm}", "ckpt_path": f"/runs/{arm}/checkpoints",
                           "gradient_checkpointing": iso, "remove_microbatch_padding": iso,
                           "max_tokens_per_microbatch": 1536, "extra_runtime_env_vars": env, **sp},
               "isoexec": {"model_package": "isoexec.models.deepseek_v4_1_flash",
                           "trainer_capture_max_tokens": capture} if iso else None}
     (path / "resolved-config.json").write_text(json.dumps(config))
+    if gate:
+        (path / "gate.json").write_text(json.dumps({"verdict": gate}))
+    (root / "config-diff.json").write_text(json.dumps({"verdict": "PASS"}))
     if iso:
         (path / "receipts").mkdir()
         for r in range(32):
@@ -217,8 +218,38 @@ def test_a_bf16_native_variant_runs_without_fake_quant_and_is_labelled(tmp_path,
     assert result["native"]["complete_steps"] is accepted
 
 
-def test_sequence_parallel_and_fake_quant_differences_are_justified(comparison):
+def test_fake_quant_difference_is_justified_and_sequence_parallelism_is_shared(comparison):
     found = {d["key"]: d for d in rep.compare(comparison)["config_differences"]}
-    sp = "trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel"
-    assert (found[sp]["native"], found[sp]["isoexec"]) == (True, False) and found[sp]["justification"]
+    assert "trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel" not in found
     assert found["trainer.extra_runtime_env_vars.SKYRL_DSV41_FAKE_QUANT"]["justification"]
+
+
+def test_sequence_parallelism_in_one_arm_only_is_unexplained(tmp_path):
+    """Both arms take SP from the declaration (trainer.sequence_parallel): a difference is no longer justified."""
+    write_arm(tmp_path, "native")
+    write_arm(tmp_path, "isoexec", sp=False)
+    result = rep.compare(tmp_path)
+    assert not result["input_checks"]["configuration"] and not result["accepted"]
+
+
+@pytest.mark.parametrize("arm, gate", [("native", "FAIL"), ("isoexec", None)])
+def test_report_requires_each_arms_live_gate(tmp_path, arm, gate):
+    for name in ("native", "isoexec"):
+        write_arm(tmp_path, name, gate=gate if name == arm else "PASS")
+    result = rep.compare(tmp_path)
+    assert not result["input_checks"][f"gate_{arm}"] and not result["accepted"]
+
+
+def test_report_requires_the_cross_arm_diff(comparison):
+    (comparison / "config-diff.json").write_text(json.dumps({"verdict": "FAIL"}))
+    result = rep.compare(comparison)
+    assert not result["input_checks"]["cross_arm_diff"] and not result["accepted"]
+
+
+def test_compiled_artifacts_not_the_signature_log(tmp_path):
+    """jit_warm's signature log may grow in an unsealed arm; an added or rewritten compiled artifact is a compile."""
+    (tmp_path / "prebuilt-before.tsv").write_text("dg-shapes.jsonl\t100\ndeepgemm/a.cubin\t5\n")
+    (tmp_path / "prebuilt-after.tsv").write_text("dg-shapes.jsonl\t900\ndeepgemm/a.cubin\t5\n")
+    assert rep.prebuilt_compiles(tmp_path)["files_added"] == 0
+    (tmp_path / "prebuilt-after.tsv").write_text("dg-shapes.jsonl\t900\ndeepgemm/a.cubin\t7\ntriton/b.so\t1\n")
+    assert rep.prebuilt_compiles(tmp_path)["examples"] == ["deepgemm/a.cubin", "triton/b.so"]

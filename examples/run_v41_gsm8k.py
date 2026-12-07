@@ -19,7 +19,10 @@ WORKER_ENV = ("ISOEXEC_DS_FREEZE_ROUTED_EXPERTS", "ISOEXEC_HOST_BUFFERS", "ISOEX
               "SKYRL_WORKER_NCCL_TIMEOUT_IN_S", "SKYRL_DSV41_FAKE_QUANT",
               "SKYRL_DSV41_ENGRAM_TABLE_DEVICE", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
               "CUDA_DEVICE_MAX_CONNECTIONS", "NVTE_TENSOR_HANDLE_POOL_SIZE_MB", "VLLM_ALLOW_INSECURE_SERIALIZATION",
-              "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "WANDB_ENTITY", "WANDB_RUN_GROUP", "WANDB_DIR", "WANDB_MODE")
+              "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "WANDB_ENTITY", "WANDB_RUN_GROUP", "WANDB_DIR", "WANDB_MODE",
+              # the three-arm probe (examples/skyrl/v41_3arm/probe): where every worker records what it built, and
+              # the run id by which the gate, the node watchers and the contamination sampler know the arm's processes
+              "V41_3ARM_PROBE_DIR", "V41_3ARM_RUN_ID")
 
 
 def native_vllm_plugins():

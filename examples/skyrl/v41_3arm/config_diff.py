@@ -3,6 +3,9 @@
 
     config_diff.py RUN_ROOT [--arms native-bf16,isoexec,native-fq] [--output-dir DIR] [--final]
         RUN_ROOT/<arm>/ for each arm: resolved-config.json, probe/*.json, launch.json, provenance.json
+    config_diff.py RUN_ROOT --arms native,isoexec       the multi-node comparison (examples/skyrl/run_v41_flash.sh):
+        each arm's launch.json names it (native-bf16 or native-fq by its native precision, isoexec), its overrides
+        are the settings it fixes, and its inputs.json and cluster.json stand for provenance.json
         -> DIR/config-diff.json and DIR/config-diff.md (DIR defaults to RUN_ROOT); exit 1 if any difference is
            class c (a setting the SPEC fixes, accidentally different) or d (unexplained), or with --final any pending
 
@@ -18,7 +21,10 @@ fields every arm must share).
 Every key whose value differs between two arms gets a class per pair, in this order: volatile (run names, paths,
 pids: listed, not counted), pending (a relaxation of a setting a dev lane has not landed; only in non-final launches),
 spec.SPECIFIC (a or b with its reason, or fq for native-bf16 vs native-fq), c (a setting the SPEC fixes), spec.BROAD
-(a, pairs involving isoexec only), else d. native-bf16 vs native-fq may differ only by fq and volatile keys.
+(a, pairs involving isoexec only), else d. native-bf16 vs native-fq may differ only by fq and volatile keys. In the
+multi-node comparison a key that would be c or d is b when the comparison's report gives its written reason
+(report_v41_flash_gsm8k.py CONFIG_DIFFERENCES, the differences the comparison's owners decided), matched on the
+resolved configuration's key (cfg.*, wcfg.*, and tc.<field> as its transformer_config_kwargs key).
 """
 from __future__ import annotations
 
@@ -129,11 +135,41 @@ def arm_values(run: Path) -> tuple[dict, dict]:
         from provenance import SHARED, dig
         for field in SHARED:
             out[f"prov.{field}"] = dig(p, field)
+    elif (run / "inputs.json").is_file():
+        out.update(flash_provenance(run))
     kind = "isoexec" if launch.get("arm") == "isoexec" else "native"
     for name, holds, text in spec.BEHAVIOR:
         if holds(out):
             out[f"behavior.{name}"] = text[kind]
     return out, launch
+
+
+# The multi-node launcher's records of what every arm must share (v41_flash_run_record.py inputs and cluster).
+FLASH_SHARED = ("code.isoexec.commit", "code.isoexec.dirty", "code.skyrl.commit", "code.skyrl.dirty",
+                "checkpoint.manifest_sha256", "model_config_sha256", "model_index_sha256", "data_sha256",
+                "deployment_sha256", "program_sha256", "launcher_sha256", "entry_sha256", "runtime.packages",
+                "runtime.torch", "runtime.torch_cuda", "runtime.nccl", "runtime.cudnn", "runtime.nvcc", "runtime.driver",
+                "settings")
+
+
+def flash_provenance(run: Path) -> dict:
+    """prov.* of a multi-node arm: its inputs record's shared fields and, per node, the cluster record's source
+    trees, venv RECORD summary and checkpoint verification."""
+    from provenance import dig
+
+    inputs = json.loads((run / "inputs.json").read_text())
+    out = {f"prov.{field}": dig(inputs, field) for field in FLASH_SHARED}
+    out["prov.checkpoint.manifest_sha256"] = dig(inputs, "checkpoint.manifest_sha256")
+    cluster = json.loads((run / "cluster.json").read_text()) if (run / "cluster.json").is_file() else {}
+    for n in cluster.get("nodes", []):
+        host = n.get("host")
+        for module in ("isoexec", "skyrl"):
+            src = dig(n, f"sources.{module}") or {}
+            out[f"prov.nodes.{host}.{module}"] = [src.get("commit"), src.get("dirty")]
+        out[f"prov.nodes.{host}.venv_record"] = dig(n, "venv_record.summary")
+        out[f"prov.nodes.{host}.checkpoint_problems"] = len(dig(n, "checkpoint_verified.problems", None) or []) \
+            if n.get("checkpoint_verified") is not None else None
+    return out
 
 
 def asymmetry(records: list, prefix: str) -> str:
@@ -185,6 +221,28 @@ ISOEXEC_TC = re.compile(r"tc\.(sequence_parallel|recompute_(granularity|method|n
                         r"|pipeline_model_parallel_size|context_parallel_size)")
 
 
+def report_justifications() -> tuple:
+    """The multi-node comparison's justified configuration differences: (pattern on the resolved key, reason)."""
+    import importlib.util
+
+    path = HERE.parent / "report_v41_flash_gsm8k.py"
+    loader = importlib.util.spec_from_file_location("report_v41_flash_gsm8k", path)
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    return module.CONFIG_DIFFERENCES
+
+
+def resolved_key(key: str) -> str | None:
+    """The resolved SkyRL configuration's key a flattened key stands for (the report's patterns match these)."""
+    if key.startswith("cfg."):
+        return key[4:]
+    if key.startswith("wcfg."):
+        return "trainer." + key[5:]
+    if key.startswith("tc."):
+        return "trainer.policy.megatron_config.transformer_config_kwargs." + key[3:]
+    return None
+
+
 def is_spec_key(key: str, spec_cfg_keys: set, pair=()) -> bool:
     if key.startswith("cfg.") and key[4:] in spec_cfg_keys:
         return True
@@ -199,7 +257,7 @@ def is_spec_key(key: str, spec_cfg_keys: set, pair=()) -> bool:
     return bool(TRAINER_SPEC.fullmatch(key))
 
 
-def classify(key, pair, pend, spec_cfg_keys):
+def classify(key, pair, pend, spec_cfg_keys, justified=()):
     if re.fullmatch(spec.VOLATILE, key):
         return "volatile", "differs between any two launches"
     for arm in pair:
@@ -211,14 +269,20 @@ def classify(key, pair, pend, spec_cfg_keys):
         if re.fullmatch(pattern, match_key) or re.fullmatch(pattern, key):
             if arms is None and "isoexec" in pair or arms is not None and set(arms) == set(pair):
                 return cls, reason
-    if is_spec_key(key, spec_cfg_keys, pair):
-        return "c", "a setting the SPEC fixes differs"
+    fixed = is_spec_key(key, spec_cfg_keys, pair)
+    broad = None
     if "isoexec" in pair:
-        for pattern, cls, reason, arms in spec.BROAD:
-            if re.fullmatch(pattern, match_key) or re.fullmatch(pattern, key):
-                if arms is None or set(arms) == set(pair):
-                    return cls, reason
-    return "d", "unexplained"
+        broad = next(((cls, reason) for pattern, cls, reason, arms in spec.BROAD
+                      if (re.fullmatch(pattern, match_key) or re.fullmatch(pattern, key))
+                      and (arms is None or set(arms) == set(pair))), None)
+    resolved = resolved_key(key)
+    if justified and resolved and (fixed or broad is None):
+        for pattern, reason in justified:
+            if re.fullmatch(pattern, resolved):
+                return "b", f"the multi-node comparison's written reason (report_v41_flash_gsm8k.py): {reason}"
+    if fixed:
+        return "c", "a setting the SPEC fixes differs"
+    return broad or ("d", "unexplained")
 
 
 def short(v, n=120):
@@ -234,17 +298,29 @@ def main() -> int:
     ap.add_argument("--final", action="store_true")
     a = ap.parse_args()
     root = Path(a.run_root)
-    arms = [x for x in a.arms.split(",") if (root / x).is_dir()]
-    if len(arms) < 2:
+    dirs = [x for x in a.arms.split(",") if (root / x).is_dir()]
+    if len(dirs) < 2:
         print(f"need at least two arm directories under {root}", file=sys.stderr)
         return 2
     values, launches = {}, {}
-    for arm in arms:
-        values[arm], launches[arm] = arm_values(root / arm)
-    spec_cfg_keys = {item.lstrip("~+").partition("=")[0]
-                     for item in spec.launch_overrides(spec.STEPS, "cpu", "", "")} | {
-        f"trainer.policy.megatron_config.{k}" for k in ("transformer_config_kwargs.sequence_parallel",)}
+    for d in dirs:
+        v, launch = arm_values(root / d)
+        arm = launch.get("arm", d)       # the multi-node launcher's directory native holds native-bf16 or native-fq
+        values[arm], launches[arm] = v, launch
+    arms = list(values)
+    if len(arms) < len(dirs):
+        print(f"two of {dirs} are the same arm ({arms})", file=sys.stderr)
+        return 2
+    multinode = all("deployment" in launches[arm] for arm in arms)
+    if multinode:
+        # the settings every arm is launched with: each launch's overrides (the declaration's placement, the workload)
+        spec_cfg_keys = {item.lstrip("~+").partition("=")[0] for arm in arms for item in launches[arm]["overrides"]}
+    else:
+        spec_cfg_keys = {item.lstrip("~+").partition("=")[0]
+                         for item in spec.launch_overrides(spec.STEPS, "cpu", "", "")} | {
+            f"trainer.policy.megatron_config.{k}" for k in ("transformer_config_kwargs.sequence_parallel",)}
     pend = {arm: pending_keys(launches[arm]) for arm in arms}
+    justified = report_justifications() if multinode else ()
     keys = sorted(set().union(*[set(v) for v in values.values()]))
     rows, counts = [], {}
     for key in keys:
@@ -254,7 +330,7 @@ def main() -> int:
         classes = {}
         for x, y in itertools.combinations(arms, 2):
             if json.dumps(vals[x], sort_keys=True, default=str) != json.dumps(vals[y], sort_keys=True, default=str):
-                cls, reason = classify(key, (x, y), pend, spec_cfg_keys)
+                cls, reason = classify(key, (x, y), pend, spec_cfg_keys, justified)
                 classes[f"{x} vs {y}"] = dict(cls=cls, reason=reason)
                 counts[cls] = counts.get(cls, 0) + 1
         rows.append(dict(key=key, values=vals, classes=classes))
@@ -269,12 +345,15 @@ def main() -> int:
     # Every arm trains the pinned slice: a manifest other than spec.CHECKPOINT_MANIFEST is class d even when the arms
     # agree with each other.
     key = "prov.checkpoint.manifest_sha256"
-    off = {arm: values[arm].get(key) for arm in arms if values[arm].get(key) != spec.CHECKPOINT_MANIFEST}
+    pinned = {launches[arm].get("checkpoint_manifest") for arm in arms} if multinode else {spec.CHECKPOINT_MANIFEST}
+    expected = pinned.pop() if len(pinned) == 1 else None
+    off = {arm: values[arm].get(key) for arm in arms if expected is None or values[arm].get(key) != expected}
     if off:
-        rows.append(dict(key=f"{key} (expected {spec.CHECKPOINT_MANIFEST[:16]})",
+        rows.append(dict(key=f"{key} (expected {str(expected)[:16]})",
                          values={arm: values[arm].get(key) for arm in arms},
-                         classes={f"{arm} checkpoint": dict(cls="d", reason="not the pinned slice "
-                                                                           "(spec.CHECKPOINT_MANIFEST)") for arm in off}))
+                         classes={f"{arm} checkpoint": dict(cls="d", reason="not the pinned checkpoint "
+                                                                           "(launch.json or spec.CHECKPOINT_MANIFEST)")
+                                  for arm in off}))
         counts["d"] = counts.get("d", 0) + len(off)
     bad = [r for r in rows if any(c["cls"] in ("c", "d") for c in r["classes"].values())]
     pend_rows = [r for r in rows if any(c["cls"] == "pending" for c in r["classes"].values())]
@@ -299,7 +378,7 @@ def main() -> int:
     lines += ["", "Logging only, identical in every arm (not behavioral; spec.LOGGING):", ""]
     for name, text in spec.LOGGING:
         lines.append(f"- {name}: {text}")
-    dumped = {arm: len(list((root / arm / "rollouts").glob("step_*.npz"))) for arm in arms}
+    dumped = {arm: len(list((root / d / "rollouts").glob("step_*.npz"))) for arm, d in zip(arms, dirs)}
     lines += ["", "Rollout dumps per arm: " + ", ".join(f"{arm} {n} steps" for arm, n in dumped.items())]
     vol = sum(1 for r in rows if all(c["cls"] == "volatile" for c in r["classes"].values()))
     lines += ["", f"{vol} volatile keys (run names, paths, pids, ports) omitted; see config-diff.json."]

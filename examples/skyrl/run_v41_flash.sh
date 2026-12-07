@@ -22,6 +22,10 @@
 # is TP4 / DP8 / EP32), V41_TRAIN_PROMPTS (default 96: 384 sequences split over DP6 and DP8), V41_ENGINE_UTIL
 # (default 0.8, both arms), V41_HOST_BUFFERS (shm or memfd, IsoExec's Engram segments), V41_NODE_LOCAL_RUN_ROOT=1
 # (no shared storage: each node writes RUN_ROOT on its own disk; gather the other nodes' arm directories afterwards).
+# Every process of an arm runs the three-arm harness's probe (examples/skyrl/v41_3arm/probe: what each process built,
+# into RUN/probe), one watcher per node hands the head its processes' environments and libraries, its probe records
+# and its contamination, and the live gate (v41_3arm/gate.py) checks them beside the arm and ends an arm that runs
+# anything but its launch (RUN/gate.json). After both arms: v41_3arm/config_diff.py RUN_ROOT --arms native,isoexec.
 set -euo pipefail
 mode=${1:?expected native or isoexec}
 shift
@@ -108,10 +112,6 @@ if [[ $mode == native ]]; then
       exit 2
     fi
     export SKYRL_DSV41_FAKE_QUANT=$native_fake_quant
-  fi
-  # megatron-core's MoE layer trains at TP > 1 only with sequence parallelism (moe_layer.py)
-  if ((trainer_tp > 1)); then
-    arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel=true)
   fi
 else
   unset SKYRL_DSV41_FAKE_QUANT
@@ -213,11 +213,11 @@ print(",".join(PREBUILT_LABELS))')
   # MLOPart MPS daemon teardown, uninterruptible): the check waits up to ten minutes for busy GPUs to free.
   hosts=(--adam-root "$ADAM_ROOT" --wait-idle 600)
   if ((wandb)); then hosts+=(--wandb); fi
+  if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then hosts+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
   "${record[@]}" cluster --run "$run" --arm "$mode" --checkpoint "$CKPT" --data "$DATA_DIR" --deployment "$dep" \
     "${hosts[@]}" || reject
 fi
-cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DATA_DIR" "${extra[@]}" "${validate[@]}"
-  --record-config "$config" "${placement[@]}" "${arm_overrides[@]}"
+overrides=("${placement[@]}" "${arm_overrides[@]}"
   trainer.seed=42 "trainer.max_training_steps=$steps" trainer.eval_interval=-1 trainer.ckpt_interval=-1
   "trainer.train_batch_size=$prompts" "trainer.policy_mini_batch_size=$prompts"
   trainer.micro_train_batch_size_per_gpu=1 trainer.micro_forward_batch_size_per_gpu=1
@@ -236,20 +236,40 @@ cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DA
   trainer.policy.megatron_config.optimizer_offload_to_disk.staging_buffer_mb=64
   "trainer.ckpt_path=$run/checkpoints" "trainer.log_path=$run/logs" "trainer.export_path=$run/exports"
   "${tracking[@]}")
+cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DATA_DIR" "${extra[@]}" "${validate[@]}"
+  --record-config "$config" "${overrides[@]}")
 if ((validating)); then exec "${cmd[@]}"; fi
-# Every node's host and GPU memory, sampled beside the arm until it ends (RUN/memory/<host>.jsonl).
-"${record[@]}" memory --run "$run" > "$run/memory-sampler.log" 2>&1 &
-sampler=$!
+# What the arm must build (RUN/launch.json, for the gate and the cross-arm diff) and its run id, which every process of
+# the arm carries (the probe's records, the watchers' and the gate's process reads, the contamination sampler).
+launched=(launch --run "$run" --arm "$mode" --native-precision "$native_precision" --profile "$profile"
+  --deployment "$dep" --checkpoint "$CKPT" --root "$root" --skyrl "$SKYRL_SRC" --steps "$steps" --engine-util "$util")
+if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then launched+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
+run_id=$("${record[@]}" "${launched[@]}" -- "${overrides[@]}") || reject
+# Every node's host and GPU memory, the arm's processes, probe records and contamination, until the arm ends (started
+# before the run id is exported: the watcher is not one of the arm's processes).
+mkdir -p "$run/probe"
+"${record[@]}" watch --run "$run" > "$run/watch.log" 2>&1 &
+watcher=$!
+export PYTHONPATH="$root/examples/skyrl/v41_3arm/probe:$PYTHONPATH"
+export V41_3ARM_PROBE_DIR="$run/probe" V41_3ARM_RUN_ID="$run_id" V41_3ARM_LAUNCHER_PID=$$
 set +e
-"${cmd[@]}" 2>&1 | tee "$run/skyrl.log"
-codes=("${PIPESTATUS[@]}")
+"${cmd[@]}" > >(tee "$run/skyrl.log") 2>&1 &
+pid=$!
+# A full-model engine's first start loads 476 GB and, natively, autotunes FlashInfer (the 7200 s health timeout).
+"$py" "$root/examples/skyrl/v41_3arm/gate.py" live --run "$run" --pid "$pid" \
+  --deadlines '{"config": 1800, "engine": 7500, "sleep": 1800, "trainer": 5400, "runtime": 5400}' \
+  > "$run/gate.out" 2>&1 &
+gate=$!
+wait "$pid"
+rc=$?
+wait "$gate"
+gate_rc=$?
 set -e
-rc=${codes[0]}
-if ((rc == 0)); then rc=${codes[1]}; fi
 echo "$rc" > "$run/rc.txt"
+echo "gate: $(tail -n 1 "$run/gate.out") (rc $gate_rc)"
 mkdir -p "$run/memory"
 touch "$run/memory/stop"
-wait "$sampler" || echo "the memory sampler failed; see $run/memory-sampler.log" >&2
+wait "$watcher" || echo "the node watcher failed; see $run/watch.log" >&2
 if [[ -f $run/prebuilt-before.tsv ]]; then
   # Any kernel the run compiled instead of loading appears here (the report counts them).
   (cd "$ISOEXEC_PREBUILT_DIR" && find . -type f ! -name '*.lock' -printf '%P\t%s\n' | LC_ALL=C sort) > "$run/prebuilt-after.tsv"

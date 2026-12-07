@@ -17,7 +17,14 @@ Evidence, by stage (each stage has a deadline; a stage whose evidence never come
   runtime  the first forward_backward on each rank: activation-recompute calls and PackedSeqParams formats; in the
            isoexec arm the V4.1 TP reducer's transport receipt
 and throughout, every process of the arm's tree (and any process carrying the run's V41_3ARM_RUN_ID): its executable,
-its exec-time environment (/proc/PID/environ) and the shared objects it mapped (/proc/PID/maps).
+its exec-time environment (/proc/PID/environ) and the shared objects it mapped (/proc/PID/maps). On several nodes
+(the multi-node launcher, examples/skyrl/run_v41_flash.sh) each node's watcher ships its processes' records to
+RUN/nodes/<host>/procs.json and its probe records into RUN/probe, so the head's gate reads every node.
+
+What the arm must build comes from launch.json: the four-card harness's (spec.py launch) holds this SPEC's settings
+(spec.TRAINER, spec.ENGINE, spec.WORKLOAD); the multi-node launcher's (v41_flash_run_record.py launch) names its
+declaration's placement and engine settings, and its trainer settings are the arm's own resolved configuration, which
+the config stage holds to the launch overrides (``Gate.want``; the cross-arm alignment is config_diff's).
 
 A check that fails because a dev lane has not landed its feature yet is PENDING when the launch relaxed that setting
 (spec.PENDING, recorded in launch.json); a final launch has no relaxations, so the same check FAILs. The gate prints
@@ -89,7 +96,7 @@ class Evidence:
         """One record per engine worker process (each engine has its own ranks 0..TP-1)."""
         by_pid = {}
         for e in self.kind("engine_worker"):
-            by_pid[e.get("pid")] = e
+            by_pid[(e.get("host"), e.get("pid"))] = e
         return sorted(by_pid.values(), key=lambda e: (str(dig(e, "grid.cuda_uuid")), e.get("rank") or 0))
 
     def runtime(self) -> list[dict]:
@@ -124,6 +131,17 @@ class Evidence:
                                              env=environ(pid), maps=set())
             rec["cmd"] = cmdline(pid) or rec["cmd"]     # Ray workers retitle themselves after start
             rec["maps"] |= mapped(pid)
+
+    def remote(self) -> dict:
+        """The other nodes' processes of the arm, as their watchers recorded them (RUN/nodes/<host>/procs.json)."""
+        out = {}
+        for path in sorted(self.run.glob("nodes/*/procs.json")):
+            try:
+                for rec in json.loads(path.read_text()):
+                    out[f"{path.parent.name}:{rec['pid']}"] = dict(rec, host=path.parent.name)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass        # rewritten whole and renamed by the watcher: a read race only
+        return out
 
 
 def descendants(root, par):
@@ -296,6 +314,16 @@ def under(path, root) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
+def engine_count(launch: dict) -> tuple[int, int]:
+    """(engines, engine TP) of the launch."""
+    return int(launch.get("engines", spec.ENGINE["engines"])), int(launch.get("engine_tp", spec.ENGINE["tp"]))
+
+
+def trainer_ranks(launch: dict) -> int:
+    t = launch.get("trainer") or spec.TRAINER
+    return int(t["tp"]) * int(t["dp"]) * int(t.get("pp", 1)) * int(t.get("cp", 1))
+
+
 # ---------------------------------------------------------------------------------------------------- checks
 class Gate:
     def __init__(self, ev: Evidence, launch: dict, log):
@@ -309,6 +337,33 @@ class Gate:
             if self.arm in arms:
                 for c in checks:
                     self.excuses[c] = f"{key} (lane {lane}): {what}"
+
+    def want(self) -> dict:
+        """The settings the arm must have built (the module docstring): the SPEC's for the four-card harness, else the
+        declaration's placement and engine settings with the arm's resolved trainer settings."""
+        launch = self.launch
+        if "deployment" not in launch:
+            t = spec.TRAINER
+            return dict(trainer={k: t[k] for k in ("tp", "pp", "cp", "ep", "etp", "dp")}, ranks=trainer_ranks(launch),
+                        sequence_parallel=True, recompute=False, mlp_chunks=t["mlp_chunks_for_training"],
+                        native_gaf=True, remove_microbatch_padding=True, indexer_frozen=True,
+                        lr=spec.WORKLOAD["lr"], max_grad_norm=spec.WORKLOAD["max_grad_norm"],
+                        engine=dict(spec.ENGINE, gpu_memory_utilization=float(launch.get(
+                            "gpu_memory_utilization", spec.ENGINE["gpu_memory_utilization"]))),
+                        manifest=spec.CHECKPOINT_MANIFEST)
+        cfg = self.ev.config() or {}
+        mc = "trainer.policy.megatron_config"
+        tk = f"{mc}.transformer_config_kwargs"
+        return dict(trainer=launch["trainer"], ranks=trainer_ranks(launch),
+                    sequence_parallel=bool(dig(cfg, f"{tk}.sequence_parallel", False)),
+                    recompute=bool(dig(cfg, "trainer.gradient_checkpointing", False)),
+                    mlp_chunks=dig(cfg, f"{tk}.mlp_chunks_for_training", 1) or 1,
+                    native_gaf=dig(cfg, f"{tk}.gradient_accumulation_fusion", None),
+                    remove_microbatch_padding=bool(dig(cfg, "trainer.remove_microbatch_padding", False)),
+                    indexer_frozen=True if not self.native else bool(dig(cfg, f"{mc}.freeze_dsa_indexer", False)),
+                    lr=dig(cfg, "trainer.policy.optimizer_config.lr"),
+                    max_grad_norm=dig(cfg, "trainer.policy.optimizer_config.max_grad_norm"),
+                    engine=launch["engine"], manifest=launch.get("checkpoint_manifest"))
 
     def record(self, cid, ok, observed, expected, note=""):
         if ok is None:
@@ -360,13 +415,18 @@ class Gate:
     def check_checkpoint(self, cfg):
         """The arm trains the pinned slice: provenance's manifest is the expected one, and the trainer and the
         engines read the directory provenance hashed."""
-        prov_path = self.ev.run / "provenance.json"
-        prov = json.loads(prov_path.read_text()) if prov_path.is_file() else {}
+        # provenance.py's record (four cards) or the multi-node launcher's inputs record (v41_flash_run_record.py,
+        # every node's copy checked by its cluster record)
+        prov_path = next((p for p in (self.ev.run / "provenance.json", self.ev.run / "inputs.json") if p.is_file()), None)
+        prov = json.loads(prov_path.read_text()) if prov_path else {}
         got = dig(prov, "checkpoint.manifest_sha256", None)
-        self.record("checkpoint.manifest", got is not None and got == spec.CHECKPOINT_MANIFEST
-                    and got == self.launch.get("checkpoint_manifest"), got,
-                    f"{spec.CHECKPOINT_MANIFEST} (spec.CHECKPOINT_MANIFEST, as launched)")
-        where = dig(prov, "checkpoint.path", None)
+        want = self.want()["manifest"]
+        if want is None and not self.launch.get("final"):
+            self.record("checkpoint.manifest", True, got, "none pinned", note="a non-final launch without a manifest")
+        else:
+            self.record("checkpoint.manifest", got is not None and got == want
+                        and got == self.launch.get("checkpoint_manifest"), got, f"{want} (as launched)")
+        where = dig(prov, "checkpoint.path", None) or dig(prov, "model", None)
         paths = {k: dig(cfg, k, None) for k in ("trainer.policy.model.path", "trainer.ref.model.path",
                                                 "generator.inference_engine.model_path")}
         paths = {k: v for k, v in paths.items() if v is not None}
@@ -418,12 +478,12 @@ class Gate:
     # ------------------------------------------------------------------ engine
     def stage_engine(self):
         cores, workers = self.ev.kind("engine_kv_ready"), self.ev.workers()
-        n_eng, tp = int(self.launch.get("engines", spec.ENGINE["engines"])), int(self.launch.get("engine_tp", spec.ENGINE["tp"]))
-        pids = sorted({c.get("pid") for c in cores})
+        n_eng, tp = engine_count(self.launch)
+        pids = sorted({(c.get("host"), c.get("pid")) for c in cores})
         self.record("engine.count", len(pids) == n_eng, f"{len(pids)} engine cores (pids {pids})", n_eng)
         if not cores:
             return
-        for i, core in enumerate(sorted(cores, key=lambda c: c.get("pid"))):
+        for i, core in enumerate(sorted(cores, key=lambda c: (str(c.get("host")), c.get("pid")))):
             self.engine_settings(f"engine{i}", core, tp)
         self.check_env("engine.core_env", cores[-1].get("environment"), trainer=False)
         self.check_modules("engine.core_modules", cores, engine=True)
@@ -434,7 +494,7 @@ class Gate:
                     dict(ranks=ranks, distinct_cards=len(set(uuids))), dict(ranks=want_ranks, distinct_cards=n_eng * tp))
         if workers:
             root = self.launch["isoexec_root"]
-            files = {w.get("pid"): w.get("model_file") for w in workers}
+            files = {(w.get("host"), w.get("pid")): w.get("model_file") for w in workers}
             classes = sorted({w.get("model_cls") for w in workers})
             if self.native:
                 ok = all(f and not under(f, root) and "/vllm/" in f for f in files.values())
@@ -449,15 +509,14 @@ class Gate:
 
     def engine_settings(self, name, core, tp):
         vc = core["vllm_config"]
-        e = spec.ENGINE
+        e = self.want()["engine"]
         want = {
             "parallel_config.tensor_parallel_size": tp, "parallel_config.pipeline_parallel_size": 1,
             "parallel_config.data_parallel_size": 1, "parallel_config.enable_expert_parallel": True,
             "model_config.max_model_len": e["max_model_len"], "scheduler_config.max_num_seqs": e["max_num_seqs"],
             "scheduler_config.max_num_batched_tokens": e["max_num_batched_tokens"],
             "cache_config.enable_prefix_caching": True, "cache_config.kv_cache_memory_bytes": e["kv_cache_memory_bytes"],
-            "cache_config.gpu_memory_utilization": float(self.launch.get("gpu_memory_utilization",
-                                                                         e["gpu_memory_utilization"])),
+            "cache_config.gpu_memory_utilization": float(e["gpu_memory_utilization"]),
             "compilation_config.cudagraph_mode": e["cudagraph_mode"],
             "compilation_config.max_cudagraph_capture_size": e["max_cudagraph_capture_size"],
         }
@@ -470,10 +529,11 @@ class Gate:
 
     def stage_sleep(self):
         sleeps = self.ev.sleeps()
-        n = int(self.launch.get("engines", spec.ENGINE["engines"])) * int(self.launch.get("engine_tp", spec.ENGINE["tp"]))
+        n_eng, tp = engine_count(self.launch)
+        n = n_eng * tp
         levels = {}
         for s in sleeps:
-            levels.setdefault(s.get("pid"), set()).add(s.get("level"))
+            levels.setdefault(f"{s.get('host')}:{s.get('pid')}", set()).add(s.get("level"))
         slept = sorted(p for p, lv in levels.items() if 2 in lv)
         self.record("engine.sleep_level2", len(slept) == n if sleeps else None,
                     {str(p): sorted(lv, key=str) for p, lv in levels.items()}, f"level 2 in all {n} engine workers")
@@ -509,19 +569,22 @@ class Gate:
     def stage_trainer(self):
         ev = self.ev.policy()
         ranks = sorted(e.get("grid", {}).get("rank") for e in ev)
-        self.record("trainer.ranks", ranks == [0, 1, 2, 3], ranks, [0, 1, 2, 3])
+        w = self.want()
+        n = w["ranks"]
+        self.record("trainer.ranks", ranks == list(range(n)), ranks, list(range(n)))
         if not ev:
             return
-        t = spec.TRAINER
-        grid_want = dict(tensor_model_parallel=t["tp"], pipeline_model_parallel=t["pp"], context_parallel=t["cp"],
-                         expert_model_parallel=t["ep"], expert_tensor_parallel=t["etp"], data_parallel=t["dp"])
+        t = w["trainer"]
+        grid_want = dict(tensor_model_parallel=t["tp"], pipeline_model_parallel=t.get("pp", 1),
+                         context_parallel=t.get("cp", 1), expert_model_parallel=t["ep"],
+                         expert_tensor_parallel=t.get("etp", 1), data_parallel=t["dp"])
         bad = {}
         for e in ev:
             for name, size in grid_want.items():
                 got = dig(e, f"grid.{name}.size")
                 if got != size:
                     bad[f"rank{dig(e, 'grid.rank')}.{name}"] = got
-        self.record("trainer.grid", not bad, bad or "TP4 PP1 CP1 EP4 ETP1 DP1 on every rank", grid_want)
+        self.record("trainer.grid", not bad, bad or f"{grid_want} on every rank", grid_want)
         all_tcs = [tc for e in ev for tc in tcs(e)]
         if not all_tcs:
             self.record("trainer.transformer_config", None, None, "a built TransformerConfig")
@@ -532,23 +595,34 @@ class Gate:
             ok = all(same(tc.get(field, "<absent>"), want) for tc in all_tcs)
             return self.record(cid, ok, [json.loads(v) for v in vals], want, note)
 
-        every("sequence_parallel", True, "trainer.sequence_parallel")
+        every("sequence_parallel", w["sequence_parallel"], "trainer.sequence_parallel")
         fields = ("recompute_granularity", "recompute_method", "recompute_num_layers")
         rec = sorted({json.dumps({f: tc.get(f) for f in fields}) for tc in all_tcs})
         gc = {dig(e, "skyrl_cfg.gradient_checkpointing") for e in ev}
-        self.record("trainer.no_recompute_config",
-                    all(tc.get(f) is None for tc in all_tcs for f in fields) and gc == {False},
-                    dict(built=[json.loads(r) for r in rec], gradient_checkpointing=sorted(gc, key=str)),
-                    dict(built={f: None for f in fields}, gradient_checkpointing=[False]))
-        # ... and no module of the built model has recompute on (megatron-core's per-layer switches, IsoExec's regions)
         scans = {dig(e, "grid.rank"): e.get("recompute") for e in ev}
         active = {r: s["active"] for r, s in scans.items() if isinstance(s, dict) and s.get("active")}
         complete = all(isinstance(s, dict) and s.get("modules_scanned", 0) > 0 for s in scans.values())
-        self.record("trainer.no_recompute_built", complete and not active and len(scans) >= 4,
-                    dict(ranks=len(scans), modules_scanned={r: (s or {}).get("modules_scanned") for r, s in scans.items()},
-                         active=active),
-                    "no module of the built model on 4 ranks turns activation recompute on")
-        every("mlp_chunks_for_training", t["mlp_chunks_for_training"], "trainer.mlp_chunks_for_training")
+        observed = dict(ranks=len(scans), modules_scanned={r: (s or {}).get("modules_scanned") for r, s in scans.items()},
+                        active=active)
+        if not w["recompute"]:
+            self.record("trainer.no_recompute_config",
+                        all(tc.get(f) is None for tc in all_tcs for f in fields) and gc == {False},
+                        dict(built=[json.loads(r) for r in rec], gradient_checkpointing=sorted(gc, key=str)),
+                        dict(built={f: None for f in fields}, gradient_checkpointing=[False]))
+            # ... and no module of the built model has recompute on (megatron-core's per-layer switches, IsoExec's
+            # regions)
+            self.record("trainer.no_recompute_built", complete and not active and len(scans) >= n, observed,
+                        f"no module of the built model on {n} ranks turns activation recompute on")
+        else:
+            # gradient_checkpointing=true as resolved: every built config has a recompute granularity, and every
+            # rank's built model has modules (megatron-core's switches) or regions (IsoExec's) that recompute
+            self.record("trainer.recompute_config",
+                        all(tc.get("recompute_granularity") is not None for tc in all_tcs) and gc == {True},
+                        dict(built=[json.loads(r) for r in rec], gradient_checkpointing=sorted(gc, key=str)),
+                        dict(built="a recompute granularity", gradient_checkpointing=[True]))
+            self.record("trainer.recompute_built", complete and len(active) == len(scans) >= n, observed,
+                        f"activation recompute on in the built model of all {n} ranks")
+        every("mlp_chunks_for_training", w["mlp_chunks"], "trainer.mlp_chunks_for_training")
         # gradient-accumulation fusion: the built flag and the kernel it needs
         sw = [e.get("switches", {}) for e in ev]
         gaf = sorted({json.dumps(tc.get("gradient_accumulation_fusion")) for tc in all_tcs})
@@ -556,7 +630,8 @@ class Gate:
             # TE's linears fuse wgrad accumulation into main_grad themselves; megatron-core's own linears refuse to
             # build with the flag on and without their kernel, so a built model with the flag on honours it.
             kernel = {s.get("mcore_grad_accum_fusion_available") for s in sw}
-            ok = all(tc.get("gradient_accumulation_fusion") is True for tc in all_tcs)
+            want_gaf = w["native_gaf"]
+            ok = want_gaf is None or all(tc.get("gradient_accumulation_fusion") is want_gaf for tc in all_tcs)
             obs = dict(built=[json.loads(g) for g in gaf], mcore_kernel=sorted(kernel, key=str))
         else:
             # IsoExec's modules do not read megatron-core's flag (its admission refuses it on; spec.OWN launches the
@@ -569,8 +644,8 @@ class Gate:
             obs = dict(megatron_kwarg=sorted(asked, key=str), isoexec_wgrad_fusion=sorted(kernel, key=str),
                        built_megatron_flag=[json.loads(g) for g in gaf])
         self.record("trainer.gradient_accumulation_fusion", ok, obs,
-                    "on: native megatron-core's fusion requested and built; isoexec IsoExec's own resolved on "
-                    "(megatron-core's kwarg off)")
+                    f"native: megatron-core's fusion built as resolved ({w['native_gaf']}); isoexec: IsoExec's own "
+                    f"resolved on (megatron-core's kwarg off)")
         # The router bias moves only where megatron-core's router updates it: expert bias enabled and a nonzero rate.
         bias = sorted({json.dumps([tc.get("moe_router_enable_expert_bias"), tc.get("moe_router_bias_update_rate")])
                        for tc in all_tcs})
@@ -584,11 +659,13 @@ class Gate:
         idx_total = sum(dig(c, "by_category.indexer.total", 0) or 0 for c in census)
         idx_train = sum(dig(c, "by_category.indexer.trainable", 0) or 0 for c in census)
         idx_buf = sum(dig(c, "buffers.indexer.numel", 0) or 0 for c in census)
-        self.record("trainer.indexer_frozen", idx_train == 0 and (idx_total + idx_buf) > 0,
+        frozen = w["indexer_frozen"]
+        self.record("trainer.indexer_frozen", (idx_train == 0) is frozen and (idx_total + idx_buf) > 0,
                     dict(trainable=idx_train, frozen_params=idx_total - idx_train, buffers=idx_buf),
-                    "0 trainable indexer elements (and an indexer present)")
+                    f"{'0' if frozen else 'some'} trainable indexer elements (and an indexer present)")
         rmp = {dig(e, "skyrl_cfg.remove_microbatch_padding") for e in ev}
-        self.record("trainer.remove_microbatch_padding", rmp == {True}, sorted(rmp, key=str), [True])
+        want_rmp = w["remove_microbatch_padding"]
+        self.record("trainer.remove_microbatch_padding", rmp == {want_rmp}, sorted(rmp, key=str), [want_rmp])
         ecc = {dig(e, "skyrl_cfg.policy.megatron_config.empty_cuda_cache") for e in ev}
         resolved = sorted({json.dumps(e.get("worker_resolved", {}), sort_keys=True) for e in ev})
         self.record("trainer.empty_cuda_cache_default", ecc == {None},
@@ -603,7 +680,7 @@ class Gate:
                 problems.append(f"rank {dig(e, 'grid.rank')}: no OptimizerConfig")
             for o in opts:
                 c = o["config"]
-                checks = dict(optimizer="adam", lr=spec.WORKLOAD["lr"], clip_grad=spec.WORKLOAD["max_grad_norm"],
+                checks = dict(optimizer="adam", lr=w["lr"], clip_grad=w["max_grad_norm"],
                               use_precision_aware_optimizer=False, bf16=True,
                               optimizer_cpu_offload=(adam == "cpu"))
                 if adam == "cpu":
@@ -623,7 +700,7 @@ class Gate:
                                     f"{cfg.get('grad_reduce_in_fp32')}")
             if not e.get("ddp"):
                 problems.append(f"rank {dig(e, 'grid.rank')}: no DDP chunk")
-        self.record("trainer.optimizer", not problems, problems or f"Adam lr {spec.WORKLOAD['lr']} FP32 states, "
+        self.record("trainer.optimizer", not problems, problems or f"Adam lr {w['lr']} FP32 states, "
                     f"{adam} offload, FP32 grad reduce", f"SPEC optimizer row ({adam} Adam)")
         # fake quant as the trainer module resolved it
         fq = {json.dumps(dig(s, "skyrl_dsv41_fake_quant.ENABLED")) for s in sw}
@@ -649,32 +726,50 @@ class Gate:
 
     def stage_runtime(self):
         ev = self.ev.runtime()
+        w = self.want()
+        n = w["ranks"]
         if not ev:
-            return self.record("runtime.no_recompute_calls", None, None, "the first forward_backward on 4 ranks")
+            return self.record("runtime.first_forward_backward", None, None, f"the first forward_backward on {n} ranks")
         rc = {dig(e, "grid.rank"): dig(e, "counters.recompute", {}) for e in ev}
-        self.record("runtime.no_recompute_calls", all(not any(v.values()) for v in rc.values()) and len(rc) == 4,
-                    rc, "no recompute call on any of 4 ranks")
+        if not w["recompute"]:
+            self.record("runtime.no_recompute_calls", all(not any(v.values()) for v in rc.values()) and len(rc) == n,
+                        rc, f"no recompute call on any of {n} ranks")
+        else:      # the built model's recompute is asserted by trainer.recompute_built; the counted entry points vary
+            self.record("runtime.recompute_calls", len(rc) == n, rc, f"the counters of {n} ranks",
+                        note="recompute expected (gradient_checkpointing=true); counts recorded")
         ps = {dig(e, "grid.rank"): dig(e, "counters.packed_seq_params", {}) for e in ev}
-        ok = len(ps) == 4 and all(v.get("thd", 0) > 0 and set(v) == {"thd"} for v in ps.values())
-        self.record("runtime.thd", ok, ps, "packed THD microbatches only")
+        if w["remove_microbatch_padding"]:
+            ok = len(ps) == n and all(v.get("thd", 0) > 0 and set(v) == {"thd"} for v in ps.values())
+            self.record("runtime.thd", ok, ps, "packed THD microbatches only")
+        else:
+            self.record("runtime.padded", len(ps) == n and all(not v.get("thd") for v in ps.values()), ps,
+                        "padded microbatches (remove_microbatch_padding=false), no THD")
         if self.arm == "isoexec":
             # the receipt the trainer's ActorTPReducer recorded at prepare (providers.TRANSPORT_RECEIPTS): "tree" is
             # the symmetric-memory tree, "all_gather:<reason>" the NCCL form the group fell back to
             tp = {dig(e, "grid.rank"): dig(e, "transports.tp_reducer") for e in ev}
-            ok = len(tp) == 4 and all(v and set(v.values()) == {"tree"} for v in tp.values())
+            ok = len(tp) == n and all(v and set(v.values()) == {"tree"} for v in tp.values())
             self.record("runtime.tp_reducer_tree", ok, tp,
-                        "the trainer's V4.1 TP reducer receipt is \"tree\" for every group on all 4 ranks")
+                        f"the trainer's V4.1 TP reducer receipt is \"tree\" for every group on all {n} ranks")
 
     def proc_checks(self):
-        procs = list(self.ev.procs.values())
+        remote = self.ev.remote()
+        here = __import__("socket").gethostname()
+        local = {f"{here}:{p['pid']}": dict(p, host=here) for p in self.ev.procs.values()}
+        procs = list({**remote, **local}.values())
         if not procs:
             return self.record("procs.tree", None, None, "the arm's live processes")
+        if "deployment" in self.launch:
+            nodes = int(self.launch.get("nodes", 1))
+            hosts = sorted({p["host"] for p in procs})
+            self.record("procs.nodes", len(hosts) >= nodes, hosts, f"the arm's processes read on all {nodes} nodes")
         py = os.path.realpath(self.launch["python"])
         pythons = [p for p in procs if p["exe"] and os.path.basename(p["exe"]).startswith("python")]
         wrong = sorted({p["exe"] for p in pythons if p["exe"] != py})
         self.record("procs.python", not wrong, wrong or f"{len(pythons)} python processes on {py}", py)
         problems = []
         for p in procs:
+            p = dict(p, pid=f"{p['host']}:{p['pid']}")
             env = p.get("env") or {}
             fq = env.get(spec.FAKE_QUANT_ENV, "")
             if self.arm != "native-fq" and fq:
@@ -706,11 +801,12 @@ def short(v, n=400):
 
 STAGE_READY = {
     "config": lambda ev: ev.config() is not None,
-    "engine": lambda ev: len({c.get("pid") for c in ev.kind("engine_kv_ready")}) >= int(ev.launch.get("engines", 2))
-    and len(ev.workers()) >= 4,
-    "sleep": lambda ev: len({s.get("pid") for s in ev.sleeps()}) >= 4,
-    "trainer": lambda ev: len(ev.policy()) >= 4,
-    "runtime": lambda ev: len(ev.runtime()) >= 4,
+    "engine": lambda ev: len({(c.get("host"), c.get("pid")) for c in ev.kind("engine_kv_ready")})
+    >= engine_count(ev.launch)[0] and len(ev.workers()) >= engine_count(ev.launch)[0] * engine_count(ev.launch)[1],
+    "sleep": lambda ev: len({(s.get("host"), s.get("pid")) for s in ev.sleeps()})
+    >= engine_count(ev.launch)[0] * engine_count(ev.launch)[1],
+    "trainer": lambda ev: len(ev.policy()) >= trainer_ranks(ev.launch),
+    "runtime": lambda ev: len(ev.runtime()) >= trainer_ranks(ev.launch),
 }
 
 
@@ -932,8 +1028,8 @@ def accept(a) -> int:
             if (run / "receipts").is_dir() else []
         # ep_step_sum's per-rank receipt: {"ep_grad_sum": "per_step" | ..., "sums_per_step": N, ...}
         modes = sorted({str(json.loads(p.read_text()).get("ep_grad_sum")) for p in receipts})
-        rec("isoexec.ep_sum_receipts", len(receipts) >= 4 and modes == ["per_step"],
-            dict(receipts=len(receipts), modes=modes), "4 ranks, per_step")
+        rec("isoexec.ep_sum_receipts", len(receipts) >= trainer_ranks(launch) and modes == ["per_step"],
+            dict(receipts=len(receipts), modes=modes), f"{trainer_ranks(launch)} ranks, per_step")
         # Judged on the compiled artifacts: every store entry but jit_warm's signature log (dg-shapes.jsonl, which a
         # process running without ISOEXEC_PREBUILT_ONLY appends its DeepGEMM call signatures to) unchanged, no seal line.
         def entries(p):
