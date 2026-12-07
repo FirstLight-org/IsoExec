@@ -119,7 +119,8 @@ def main():
     config["trainer.extra_runtime_env_vars"] = worker_env
     if args.native:
         # Native SkyRL's V4.1 Megatron settings: the stock MoE layer (grouped GEMM, all-to-all dispatch, the bridge's
-        # fused permute), sequences padded per microbatch (remove_microbatch_padding=false). A stock baseline:
+        # fused permute), sequences packed per microbatch (THD, as IsoExec; SkyRL c3d08eb6 packs native V4.1). A stock
+        # baseline:
         # - no recomputation: trainer.gradient_checkpointing=false clears the recompute fields in SkyRL's worker,
         #   so the selective list (moe, mhc, layernorm) never applied; the fields say so now;
         # - one MLP call per microbatch (mlp_chunks_for_training=1), as IsoExec runs its MoE (developers and user, PR #16);
@@ -139,7 +140,7 @@ def main():
             "transformer_config_kwargs.deterministic_mode": False,
         }
         config.update({"trainer.policy.megatron_config." + k: v for k, v in native.items()})
-        config.update({"trainer.gradient_checkpointing": False, "trainer.remove_microbatch_padding": False,
+        config.update({"trainer.gradient_checkpointing": False,
                        "trainer.use_expandable_segments": True,
                        "generator.inference_engine.enable_return_routed_experts": False})
         del config["isoexec"]
