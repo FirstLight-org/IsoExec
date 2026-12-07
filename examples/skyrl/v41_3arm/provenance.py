@@ -254,6 +254,11 @@ def record(a) -> int:
     problems += [f"venv RECORD: {p}" for p in venv["problems"]]
     frozen = freeze(a.python)
     ck = manifest(Path(a.checkpoint))
+    refused = []
+    if a.expect_manifest and ck["manifest_sha256"] != a.expect_manifest:
+        refused.append(f"checkpoint {a.checkpoint} has manifest {ck['manifest_sha256']}, not the expected "
+                       f"{a.expect_manifest}")
+    problems += refused
     data = {name: sha256_file(Path(a.data) / name) for name in ("train.parquet", "validation.parquet")}
     harness = tree_sha256(HERE)
     deployment = Path(a.root) / "isoexec/models/deepseek_v4_1_flash/deploy/node1x4_gsm8k_lowbit.json"
@@ -261,7 +266,8 @@ def record(a) -> int:
         arm=a.arm, recorded_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), final=a.final,
         host=dict(name=socket.gethostname(), kernel=platform.release(),
                   boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip()),
-        code=dict(isoexec=iso, skyrl=sky, expected=dict(isoexec=a.expect_isoexec, skyrl=a.expect_skyrl)),
+        code=dict(isoexec=iso, skyrl=sky, expected=dict(isoexec=a.expect_isoexec, skyrl=a.expect_skyrl,
+                                                         manifest=a.expect_manifest)),
         venv=dict(python=a.python, record=venv, freeze=frozen,
                   freeze_sha256=hashlib.sha256("\n".join(frozen).encode()).hexdigest()),
         checkpoint=ck, data=dict(dir=a.data, sha256=data),
@@ -283,7 +289,7 @@ def record(a) -> int:
           f"({ck['hashing']['cache_misses']} hashed, {ck['hashing']['cache_hits']} cached)", flush=True)
     if problems:
         print("PROVENANCE PROBLEMS\n  " + "\n  ".join(problems), file=sys.stderr)
-        return 1 if a.final else 0
+        return 1 if a.final or refused else 0
     return 0
 
 
@@ -313,6 +319,7 @@ def main() -> int:
         r.add_argument(f"--{name}", required=True)
     r.add_argument("--expect-isoexec", default="")
     r.add_argument("--expect-skyrl", default="")
+    r.add_argument("--expect-manifest", default="", help="refuse the arm (final or not) unless the checkpoint has it")
     r.add_argument("--cards", default="1,2,4,5")
     r.add_argument("--final", action="store_true")
     m = sub.add_parser("manifest")
