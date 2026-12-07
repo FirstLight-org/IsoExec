@@ -280,6 +280,16 @@ def inputs(args) -> int:
                         f"(environments/default.toml)")
     settings = json.loads(args.settings)
     problems += packed_row_problems(declared, args.deployment.name, settings)
+    if program is not None:
+        work = D.workload(dep)
+        off = {k: settings.get(k) for k in D.RECIPE_WORKLOAD if settings.get(k) != work[k]}
+        if off or settings.get("workload") != (work["label"] or "recipe"):
+            problems.append(f"settings {off or settings.get('workload')} are not the declaration's workload {work}")
+        if args.arm == "native" and dep.trainer.remove_microbatch_padding and sky.get("root") and subprocess.run(
+                ["git", "-C", sky["root"], "merge-base", "--is-ancestor", D.NATIVE_THD_SKYRL, "HEAD"],
+                capture_output=True).returncode != 0:
+            problems.append(f"the declaration packs native's microbatches; SkyRL {sky.get('commit')} lacks "
+                            f"{D.NATIVE_THD_SKYRL} (native V4.1 attention on packed microbatches)")
     ep_grad_sum = {name: os.environ.get(name) for name in EP_GRAD_SUM_ENV}
     if args.arm == "isoexec" and not ep_grad_sum["ISOEXEC_RUN_RECEIPTS"]:
         problems.append(f"the IsoExec arm records its per-step EP gradient-sum receipts: {ep_grad_sum}")
@@ -864,6 +874,9 @@ def launch(args) -> int:
     arms native-bf16, native-fq (native SkyRL with or without its fake quantization) and isoexec."""
     import secrets
 
+    sys.path.insert(0, str(args.root))
+    from isoexec.models.deepseek_v4_1_flash import deployment as D
+
     dep = json.loads(args.deployment.read_bytes())
     t, e = dep["trainer"], dep["engine"]
     arm = "isoexec" if args.arm == "isoexec" else "native-bf16" if args.native_precision == "bf16" else "native-fq"
@@ -881,7 +894,8 @@ def launch(args) -> int:
         checkpoint=os.path.realpath(args.checkpoint), checkpoint_manifest=manifest,
         isoexec_root=os.path.realpath(args.root), skyrl_src=os.path.realpath(args.skyrl),
         python=os.path.realpath(sys.executable), venv_site=os.path.realpath(venv_site),
-        overrides=args.overrides, run_id=f"{time.strftime('%Y%m%dT%H%M%S')}-{arm}-{secrets.token_hex(4)}")
+        workload=D.workload(D.load(args.deployment)), overrides=args.overrides,
+        run_id=f"{time.strftime('%Y%m%dT%H%M%S')}-{arm}-{secrets.token_hex(4)}")
     write_atomic(args.run / "launch.json", json.dumps(record, indent=1) + "\n")
     print(record["run_id"])
     return 0

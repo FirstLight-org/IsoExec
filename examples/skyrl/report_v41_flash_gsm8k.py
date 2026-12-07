@@ -18,6 +18,7 @@ import math
 from pathlib import Path
 import re
 import statistics
+import sys
 
 PHASES = ("generate", "policy_train", "sync_weights")
 # The paper's per-step table: column, tracker key (SkyRL's step payload).
@@ -69,11 +70,14 @@ CONFIG_DIFFERENCES = (
     (r"trainer\.extra_runtime_env_vars\.VLLM_USE_(V2_MODEL_RUNNER|BREAKABLE_CUDAGRAPH|AOT_COMPILE)",
      "IsoExec's engines run vLLM's Model Runner V2; native runs stock vLLM's runner and compile defaults "
      "(run_v41_lowbit.sh's native arm)"),
-    (r"trainer\.gradient_checkpointing|trainer\.policy\.megatron_config\.transformer_config_kwargs\."
-     r"recompute_(granularity|method|modules|num_layers)",
+    (r"trainer\.gradient_checkpointing",
      "recomputation until the static-memory work (lane L7) lands: IsoExec checkpoints each of its own layers (full, "
-     "uniform, one layer; its HBM left for activations at 3x8 TP4), native runs none; the target is none in both. "
-     "Both arms run one MLP chunk (the declaration's mlp_chunks_for_training), not a justified difference"),
+     "uniform, one layer; its HBM left for activations at 3x8 TP4), native runs none; the target is none in both "
+     "(a declaration with trainer.recompute=false runs it). Both arms run one MLP chunk (the declaration's "
+     "mlp_chunks_for_training), not a justified difference"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.recompute_(granularity|method|modules|num_layers)",
+     "each arm's recompute fields, which apply only under trainer.gradient_checkpointing=true (SkyRL clears them "
+     "otherwise; IsoExec derives its own from it): native sets them None, IsoExec keeps SkyRL's full / uniform / 1"),
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.disable_parameter_transpose_cache",
      "native's transpose-cache option applies to megatron-core's TE layers, which IsoExec does not build"),
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.gradient_accumulation_fusion",
@@ -470,6 +474,26 @@ def config_differences(native, iso):
     return found
 
 
+def deployment_module():
+    """isoexec.models.deepseek_v4_1_flash.deployment, from this checkout."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from isoexec.models.deepseek_v4_1_flash import deployment
+
+    return deployment
+
+
+def workload_of(inputs):
+    """The workload the arm's declaration fixes: the recipe's, or its labelled deviation (deployment.workload)."""
+    D = deployment_module()
+    w = D.workload(D.parse(inputs["deployment"]))
+    return dict({k: w[k] for k in D.RECIPE_WORKLOAD}, workload=w["label"] or "recipe")
+
+
+def arm_workload(inputs):
+    D = deployment_module()
+    return {k: inputs["settings"].get(k) for k in (*D.RECIPE_WORKLOAD, "workload")}
+
+
 def verdict(path):
     """The verdict a JSON record holds (the arm's live gate, the cross-arm diff), None when it is missing."""
     try:
@@ -497,6 +521,8 @@ def environment_checks(a, b, native, iso):
         # class c or d)
         gate_native=native.get("gate") == "PASS", gate_isoexec=iso.get("gate") == "PASS",
         cross_arm_diff=native.get("config_diff") == "PASS",
+        # both arms ran the declaration's workload: the recipe's, or its labelled deviation (deployment.workload)
+        workload=all(arm_workload(x) == workload_of(x) for x in (a, b)),
     )
     differences = config_differences(native["resolved_config"], iso["resolved_config"])
     checks["configuration"] = all(d["justification"] for d in differences)
@@ -557,7 +583,14 @@ def compare(root):
                 native_generated_response_tokens=native_step["generated_response_tokens"]))
     declared = (native.get("inputs") or iso.get("inputs") or {}).get("deployment") or {}
     target = all(targets.values()) if valid else None
+    # A declaration's reduced workload is a labelled deviation from the recipe (its reason travels with the numbers).
+    deviation = None
+    if declared.get("workload"):
+        D = deployment_module()
+        w = D.workload(D.parse(declared))
+        deviation = dict(label=w["label"], reason=w["reason"], recipe_vs_declared=w["deviations"])
     return dict(model="DeepSeek-V4.1-Flash", recipe="sm100_lowbit_native", deployment=declared.get("name"),
+                workload_deviation=deviation,
                 nodes=declared.get("nodes"), gpus_per_node=declared.get("gpus_per_node"),
                 same_comparison_inputs=same_inputs, valid_measurement=bool(valid),
                 iso_over_native_time_steps_2_on=ratios.get("step"),
@@ -597,7 +630,11 @@ def write_tables(result, csv_path=None, markdown_path=None):
         writer.writerows(rows)
         Path(csv_path).write_text(buffer.getvalue())
     if markdown_path:
-        lines = ["| Arm | " + " | ".join(title for title, _ in TABLE) + " |",
+        deviation = result.get("workload_deviation")
+        lines = [f"Workload deviation from the recipe ({deviation['label']}): "
+                 + ", ".join(f"{k} {a} -> {b}" for k, (a, b) in deviation["recipe_vs_declared"].items())
+                 + f". {deviation['reason']}", ""] if deviation else []
+        lines += ["| Arm | " + " | ".join(title for title, _ in TABLE) + " |",
                  "| --- |" + " ---: |" * len(TABLE)]
         lines += ["| " + r["arm"] + " | " + " | ".join(cell(r.get(key)) for _, key in TABLE) + " |" for r in rows]
         summary = result.get("paper_means_steps_2_on") or {}

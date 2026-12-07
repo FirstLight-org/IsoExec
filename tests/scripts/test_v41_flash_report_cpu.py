@@ -21,7 +21,8 @@ def load(name, path):
 rec = load("v41_flash_run_record", "examples/skyrl/v41_flash_run_record.py")
 rep = load("report_v41_flash_gsm8k", "examples/skyrl/report_v41_flash_gsm8k.py")
 SETTINGS = {"seed": 42, "steps": 5, "max_prompt_length": 512, "train_batch_size": 96, "samples_per_prompt": 4,
-            "max_generate_length": 1024, "max_tokens_per_microbatch": 1536, "engine_gpu_memory_utilization": 0.8}
+            "max_generate_length": 1024, "max_tokens_per_microbatch": 1536, "engine_gpu_memory_utilization": 0.8,
+            "workload": "recipe"}
 
 
 def declared(name="node4x8_gsm8k_lowbit.json"):
@@ -31,6 +32,11 @@ def declared(name="node4x8_gsm8k_lowbit.json"):
 def test_trainer_rows_cover_the_budget_and_the_longest_sequence():
     assert rec.packed_row_problems(declared(), "4x8", SETTINGS) == []
     assert rec.packed_row_problems(declared("node3x8_gsm8k_lowbit.json"), "3x8", SETTINGS) == []
+    reduced = dict(SETTINGS, max_generate_length=512, max_tokens_per_microbatch=1024)
+    assert rec.packed_row_problems(declared("node3x8_gsm8k_lowbit_reduced.json"), "r", reduced) == []
+    fallback = dict(SETTINGS, max_generate_length=384, max_tokens_per_microbatch=768)
+    assert rec.packed_row_problems(declared("node3x8_gsm8k_lowbit_reduced_fallback.json"), "f", fallback) == []
+    assert rec.packed_row_problems(declared("node3x8_gsm8k_lowbit_reduced_fallback.json"), "f", reduced) != []
     short = dict(declared(), trainer_max_tokens=1024)
     assert rec.packed_row_problems(short, "4x8", SETTINGS)
     assert rec.packed_row_problems(declared(), "4x8", dict(SETTINGS, max_generate_length=2048))
@@ -90,9 +96,11 @@ def step_record(step, iso):
 
 
 def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-quant-recipe", settings=None,
-              gate="PASS", sp=True, chunks=1):
+              gate="PASS", sp=True, chunks=1, declaration="node4x8_gsm8k_lowbit.json", aligned=False):
     iso = arm == "isoexec"
     path = root / arm
+    deployment = declared(declaration)
+    workers, world = deployment["engine"]["count"] * deployment["engine"]["tp"], deployment["trainer"]["ep"]
     (path / "logs").mkdir(parents=True)
     records = [step_record(s, iso) for s in range(1, 6)]
     (path / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
@@ -105,10 +113,9 @@ def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-qu
                      f"2026-12-04 10:0{s}:40.000 | INFO | Finished: 'generate', time cost: 40.00s\n" for s in range(5))
     patch = "INFO Installed DeepSeek-V4/V4.1 weight-sync reload patch (vllm#64357 finalize)\n"  # the driver, either arm
     (path / "skyrl.log").write_text(timers + patch + log_extra)
-    if not iso:   # one line per engine worker: 4 engines x TP8, a node each
+    if not iso:   # one line per engine worker: engines x TP8, a node each
         (path / "logs" / "infra-1.log").write_text("".join(
-            f"(RayWorkerProc pid={100 + w % 8}, ip=10.0.0.{w // 8}) INFO {patch}" for w in range(32)))
-    deployment = declared()
+            f"(RayWorkerProc pid={100 + w % 8}, ip=10.0.0.{w // 8}) INFO {patch}" for w in range(workers)))
     inputs = dict(profile="lowbit", settings=settings or SETTINGS, deployment=deployment, data_sha256={"train.parquet": "d"},
                   launcher_sha256="l", entry_sha256="e", deployment_sha256="ds", model_index_sha256="i",
                   model_config_sha256="c", program_sha256="p", checkpoint={"manifest_sha256": "m"},
@@ -124,8 +131,9 @@ def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-qu
     sp = {"policy": {"megatron_config": {"transformer_config_kwargs": {"sequence_parallel": sp,
                                                                        "mlp_chunks_for_training": chunks}}}}
     config = {"trainer": {"run_name": f"group-{arm}", "ckpt_path": f"/runs/{arm}/checkpoints",
-                          "gradient_checkpointing": iso, "remove_microbatch_padding": iso,
-                          "max_tokens_per_microbatch": 1536, "extra_runtime_env_vars": env, **sp},
+                          "gradient_checkpointing": iso and not aligned, "remove_microbatch_padding": iso or aligned,
+                          "max_tokens_per_microbatch": (settings or SETTINGS)["max_tokens_per_microbatch"],
+                          "extra_runtime_env_vars": env, **sp},
               "isoexec": {"model_package": "isoexec.models.deepseek_v4_1_flash",
                           "trainer_capture_max_tokens": capture} if iso else None}
     (path / "resolved-config.json").write_text(json.dumps(config))
@@ -134,7 +142,7 @@ def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-qu
     (root / "config-diff.json").write_text(json.dumps({"verdict": "PASS"}))
     if iso:
         (path / "receipts").mkdir()
-        for r in range(32):
+        for r in range(world):
             (path / "receipts" / f"trainer-ep-grad-sum-rank{r:05d}.json").write_text(
                 json.dumps({"ep_grad_sum": "per_step", "reason": "fp32 main grads", "sums_per_step": 40}))
     (path / "memory").mkdir()
@@ -244,6 +252,36 @@ def test_mlp_chunks_differing_is_unexplained_and_recomputation_carries_its_reaso
     assert found[chunks]["native"] == 64 and not found[chunks]["justification"]
     assert "the target is none in both" in found["trainer.gradient_checkpointing"]["justification"]
     assert not result["input_checks"]["configuration"] and not result["accepted"]
+
+
+REDUCED = dict(SETTINGS, max_generate_length=512, max_tokens_per_microbatch=1024, workload="reduced")
+
+
+def test_reduced_workload_is_a_labelled_deviation(tmp_path):
+    """The reduced 3x8 declaration: both arms run its workload without recomputation and packed; the comparison is
+    accepted and labelled with the declaration's deviation from the recipe and its reason."""
+    for arm in ("native", "isoexec"):
+        write_arm(tmp_path, arm, settings=REDUCED, declaration="node3x8_gsm8k_lowbit_reduced.json", aligned=True,
+                  capture=1216)
+    result = rep.compare(tmp_path)
+    assert result["accepted"] and result["input_checks"]["workload"] and result["config_differences"] == [
+        d for d in result["config_differences"] if "gradient_checkpointing" not in d["key"]]
+    deviation = result["workload_deviation"]
+    assert deviation["label"] == "reduced" and deviation["recipe_vs_declared"] == {
+        "max_generate_length": [1024, 512], "max_tokens_per_microbatch": [1536, 1024]}
+    assert "without activation recomputation" in deviation["reason"]
+    rep.write_tables(result, markdown_path=tmp_path / "table.md")
+    assert (tmp_path / "table.md").read_text().startswith("Workload deviation from the recipe (reduced): "
+                                                         "max_generate_length 1024 -> 512")
+
+
+def test_an_arm_off_the_declared_workload_is_refused(tmp_path):
+    write_arm(tmp_path, "native", settings=REDUCED, declaration="node3x8_gsm8k_lowbit_reduced.json", aligned=True,
+              capture=1216)
+    write_arm(tmp_path, "isoexec", declaration="node3x8_gsm8k_lowbit_reduced.json", aligned=True, capture=1216)
+    result = rep.compare(tmp_path)
+    assert not result["accepted"] and result["input_checks"]["workload"] is False
+    assert rep.workload_of(json.loads((tmp_path / "isoexec/inputs.json").read_text()))["max_generate_length"] == 512
 
 
 @pytest.mark.parametrize("arm, gate", [("native", "FAIL"), ("isoexec", None)])

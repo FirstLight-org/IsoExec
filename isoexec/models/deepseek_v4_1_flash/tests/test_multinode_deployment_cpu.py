@@ -68,6 +68,13 @@ def test_trainer_tp_inside_a_node_admits(tp):
     (lambda r: r["engine"].update(sequence_parallel=True), "DEPLOYMENT_FORMAT"),    # the engine has no SP
     (lambda r: r["trainer"].update(mlp_chunks_for_training=0), "DEPLOYMENT_TRAINER"),
     (lambda r: r["trainer"].update(mlp_chunks_for_training=True), "DEPLOYMENT_TRAINER"),
+    (lambda r: r["trainer"].update(recompute=True), "DEPLOYMENT_TRAINER"),          # declared: none in every arm
+    (lambda r: r["trainer"].update(remove_microbatch_padding=False), "DEPLOYMENT_TRAINER"),   # declared: packed
+    (lambda r: r.update(workload={"label": "x", "max_generate_length": 512}), "DEPLOYMENT_FORMAT"),
+    (lambda r: r.update(workload={"label": " ", "reason": "r", "max_generate_length": 512,
+                                  "max_tokens_per_microbatch": 1024}), "DEPLOYMENT_WORKLOAD"),
+    (lambda r: r.update(workload={"label": "x", "reason": "r", "max_generate_length": 512,
+                                  "max_tokens_per_microbatch": 0}), "DEPLOYMENT_WORKLOAD"),
     (lambda r: r["engine"].update(tp=4, ep=4), "DEPLOYMENT_ENGINE"),
     (lambda r: r["engine"].update(ep=1), "DEPLOYMENT_ENGINE"),
     (lambda r: r.update(cudagraph_mode="FULL_DECODE_ONLY"), "DEPLOYMENT_GRAPHS"),
@@ -143,3 +150,38 @@ def test_tp4_trainer_signatures():
     assert new == [("v41_fp8_codes", 5120, 2048), ("v41_fp8_proj", 5120, 2048), ("v41_fp8_proj", 8192, 1280),
                    ("v41_woa_fp8", None, 4096)]
     assert tp4 == ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=4, ep=32, rows=1728)
+
+
+#: the reduced 3x8 declarations: (response length limit, token budget); trainer_max_tokens = budget + 3 x 64
+REDUCED = {"node3x8_gsm8k_lowbit_reduced.json": (512, 1024), "node3x8_gsm8k_lowbit_reduced_fallback.json": (384, 768)}
+
+
+@pytest.mark.parametrize("name", sorted(REDUCED))
+def test_reduced_declarations_are_labelled_variants_of_3x8(name):
+    """One switch (V41_DEPLOYMENT) for both arms: the 3x8 placement and program, a labelled workload, every arm
+    without recomputation and packed, and the trainer's rows for that budget."""
+    response, budget = REDUCED[name]
+    raw, base = raw_of(name), raw_of()
+    assert {k for k in raw.keys() | base.keys() if raw.get(k) != base.get(k)} == {
+        "name", "trainer", "trainer_max_tokens", "workload"}
+    assert {k: v for k, v in raw["trainer"].items() if base["trainer"].get(k) != v} == {
+        "recompute": False, "remove_microbatch_padding": True}
+    dep = D.load(D.DEPLOY / name)
+    D.admit(dep, release())
+    assert D.program_digest(dep, release()) == D.program_digest(D.load(D.DEFAULT), release())
+    assert dep.trainer_max_tokens == budget + (dep.trainer.tp - 1) * (96 * 4 // dep.trainer.dp)
+    work = D.workload(dep)
+    assert (work["max_generate_length"], work["max_tokens_per_microbatch"]) == (response, budget)
+    assert work["deviations"] == {"max_generate_length": [1024, response], "max_tokens_per_microbatch": [1536, budget]}
+    assert work["label"].startswith("reduced") and "without activation recomputation" in work["reason"]
+    got = D.skyrl_overrides(dep)
+    assert "trainer.gradient_checkpointing=false" in got and "trainer.remove_microbatch_padding=true" in got
+    assert D.sweep_args(dep)[-2:] == ["--trainer-max-tokens", str(dep.trainer_max_tokens)]
+
+
+@pytest.mark.parametrize("name", sorted(SHAPES))
+def test_default_declarations_run_the_recipe_workload(name):
+    dep = D.load(D.DEPLOY / name)
+    assert D.workload(dep) == dict(D.RECIPE_WORKLOAD, label=None, reason=None, deviations={})
+    assert not any(line.startswith(("trainer.gradient_checkpointing", "trainer.remove_microbatch_padding"))
+                   for line in D.skyrl_overrides(dep))

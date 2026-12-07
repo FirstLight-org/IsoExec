@@ -4,8 +4,9 @@ form: each side's placement, the program both sides run, and the run switches. T
 
     {"name", "nodes", "gpus_per_node",
      "engine": {"count", "per_node", "tp", "ep", "dp"},
-     "trainer": {"tp", "ep", "dp", "etp", "sequence_parallel", "mlp_chunks_for_training"},
-     "shared": {"recipe", "ced_prefill"}, switches}
+     "trainer": {"tp", "ep", "dp", "etp", "sequence_parallel", "mlp_chunks_for_training", "recompute",
+                 "remove_microbatch_padding"},
+     "shared": {"recipe", "ced_prefill"}, switches, "workload" (optional)}
 
 * ``engine`` / ``trainer``: the placement of each side. Engines fill every GPU (colocated with the trainer), each at
   TP = EP over its own ranks. The trainer runs ETP1 with EP over every GPU and TP in ``TRAINER_TP`` inside one node
@@ -14,6 +15,10 @@ form: each side's placement, the program both sides run, and the run switches. T
   MoE layer needs it at TP > 1; the IsoExec trainer's rows are bitwise those of its TP program without it).
   ``trainer.mlp_chunks_for_training`` (optional; when declared, every arm runs it) is megatron-core's MLP chunk count;
   IsoExec's components run their MLP and experts over exactly that many row pieces (``runtimes/megatron/_binding``).
+  ``trainer.recompute`` (optional, only ``false``) runs every arm without activation recomputation
+  (``trainer.gradient_checkpointing=false``); undeclared, each arm keeps its own (IsoExec full, native none).
+  ``trainer.remove_microbatch_padding`` (optional, only ``true``) packs every arm's microbatches (THD; IsoExec refuses
+  padded ones, native needs SkyRL's packed V4.1 attention, ``NATIVE_THD_SKYRL``); undeclared, native pads.
 * ``shared``: the program (``config.program_identity`` of the recipe and the CED prefill program). Every declaration
   of the comparison holds the same one; ``program_digest`` hashes it.
 * switches: the engine's scheduler bounds and graphs, and the trainer's rows per launch (``trainer_max_tokens``),
@@ -23,6 +28,10 @@ form: each side's placement, the program both sides run, and the run switches. T
   rows per launch reach the budget plus (TP - 1) per packed sequence, and the declaration must cover that and the
   longest sequence (the launcher's inputs check, ``v41_flash_run_record.packed_row_problems``). At TP1 the bound is
   the budget. The row bounds are the prebuilt store's (``prebuilt_sweep.bounds``).
+* ``workload`` (optional): a labelled deviation from the recipe's GSM8K workload (``RECIPE_WORKLOAD``),
+  ``{"label", "reason", "max_generate_length", "max_tokens_per_microbatch"}``, run identically by every arm; the
+  launcher reads both numbers from ``workload(dep)``, and the report and the cross-arm diff name the deviation with
+  its reason.
 
     python -m isoexec.models.deepseek_v4_1_flash.deployment check DEPLOYMENT [--config CKPT/config.json]
     python -m isoexec.models.deepseek_v4_1_flash.deployment overrides DEPLOYMENT     SkyRL key=value, one per line
@@ -72,6 +81,22 @@ class TrainerPlacement:
     etp: int = 1
     sequence_parallel: bool = False
     mlp_chunks_for_training: int | None = None
+    recompute: bool | None = None
+    remove_microbatch_padding: bool | None = None
+
+
+#: the recipe's GSM8K workload (the GLM-5.3 pair's): response length limit and SkyRL's token budget per microbatch
+RECIPE_WORKLOAD = {"max_generate_length": 1024, "max_tokens_per_microbatch": 1536}
+#: the SkyRL commit that runs native V4.1 attention on packed (THD) microbatches
+NATIVE_THD_SKYRL = "09340ef9"
+
+
+@dataclass(frozen=True)
+class Workload:
+    label: str
+    reason: str
+    max_generate_length: int
+    max_tokens_per_microbatch: int
 
 
 @dataclass(frozen=True)
@@ -91,6 +116,7 @@ class Deployment:
     max_num_batched_tokens: int
     max_num_seqs: int
     trainer_max_tokens: int
+    workload: Workload | None = None
 
     @property
     def ranks(self) -> int:
@@ -121,11 +147,14 @@ def parse(raw: dict) -> Deployment:
     shared = raw.pop("shared", None)
     if not isinstance(shared, dict) or set(shared) != set(SHARED_FIELDS):
         raise DeploymentError("DEPLOYMENT_FORMAT", f"shared: {shared!r}, expected exactly {SHARED_FIELDS}")
-    rest = {f.name for f in fields(Deployment)} - {"engine", "trainer", *SHARED_FIELDS}
+    workload = raw.pop("workload", None)
+    if workload is not None:
+        workload = _side(Workload, workload, "workload")
+    rest = {f.name for f in fields(Deployment)} - {"engine", "trainer", "workload", *SHARED_FIELDS}
     if set(raw) != rest:
         raise DeploymentError("DEPLOYMENT_FORMAT", f"unknown {sorted(set(raw) - rest)}, "
                                                    f"missing {sorted(rest - set(raw))}")
-    return Deployment(engine=engine, trainer=trainer, **shared, **raw)
+    return Deployment(engine=engine, trainer=trainer, workload=workload, **shared, **raw)
 
 
 def load(path) -> Deployment:
@@ -162,6 +191,18 @@ def admit(dep: Deployment, config: dict | None = None) -> None:
     chunks = t.mlp_chunks_for_training
     if chunks is not None and (type(chunks) is not int or chunks < 1):
         raise DeploymentError("DEPLOYMENT_TRAINER", f"trainer mlp_chunks_for_training is a positive int: {chunks!r}")
+    # Declared, every arm runs the same: no recomputation (the arms' recomputations differ: IsoExec's full uniform,
+    # megatron-core's selective on V4.1's mHC layers), packed microbatches (IsoExec refuses padded ones).
+    if t.recompute is not None and t.recompute is not False:
+        raise DeploymentError("DEPLOYMENT_TRAINER", f"trainer recompute, when declared, is false: {t.recompute!r}")
+    if t.remove_microbatch_padding is not None and t.remove_microbatch_padding is not True:
+        raise DeploymentError("DEPLOYMENT_TRAINER", f"trainer remove_microbatch_padding, when declared, is true: "
+                                                    f"{t.remove_microbatch_padding!r}")
+    w = dep.workload
+    if w is not None and (not all(type(x) is str and x.strip() for x in (w.label, w.reason))
+                          or not all(type(n) is int and n > 0
+                                     for n in (w.max_generate_length, w.max_tokens_per_microbatch))):
+        raise DeploymentError("DEPLOYMENT_WORKLOAD", f"workload: a label, a reason and positive token counts: {w}")
     if dep.cudagraph_mode != "FULL_AND_PIECEWISE" or dep.max_cudagraph_capture_size > dep.max_num_seqs:
         raise DeploymentError("DEPLOYMENT_GRAPHS", f"{dep.cudagraph_mode}, capture to {dep.max_cudagraph_capture_size} "
                                                    f"of {dep.max_num_seqs} seats")
@@ -209,6 +250,8 @@ def skyrl_overrides(dep: Deployment) -> list[str]:
             f"{mc}.transformer_config_kwargs.sequence_parallel={flag(t.sequence_parallel)}",
             *([f"{mc}.transformer_config_kwargs.mlp_chunks_for_training={t.mlp_chunks_for_training}"]
               if t.mlp_chunks_for_training is not None else []),
+            *(["trainer.gradient_checkpointing=false"] if t.recompute is False else []),
+            *(["trainer.remove_microbatch_padding=true"] if t.remove_microbatch_padding else []),
             f"{ie}.num_engines={e.count}", f"{ie}.tensor_parallel_size={e.tp}", f"{ie}.pipeline_parallel_size=1",
             f"{ie}.expert_parallel_size=1", f"{ie}.max_num_batched_tokens={dep.max_num_batched_tokens}",
             f"{ie}.enable_prefix_caching={flag(dep.prefix_caching)}",
@@ -216,6 +259,15 @@ def skyrl_overrides(dep: Deployment) -> list[str]:
             f"{kw}.max_num_seqs={dep.max_num_seqs}", f"{kw}.max_model_len={dep.max_model_len}",
             f"{kw}.compilation_config.cudagraph_mode={dep.cudagraph_mode}",
             f"{kw}.compilation_config.max_cudagraph_capture_size={dep.max_cudagraph_capture_size}"]
+
+
+def workload(dep: Deployment) -> dict:
+    """The GSM8K workload every arm of ``dep`` runs: the recipe's, or the declaration's labelled deviation from it
+    (``label``, ``reason``, ``deviations``: {setting: [recipe, declared]})."""
+    w = dep.workload
+    values = dict(RECIPE_WORKLOAD) if w is None else {k: getattr(w, k) for k in RECIPE_WORKLOAD}
+    return dict(values, label=w.label if w else None, reason=w.reason if w else None,
+                deviations={k: [RECIPE_WORKLOAD[k], v] for k, v in values.items() if v != RECIPE_WORKLOAD[k]})
 
 
 def sweep_args(dep: Deployment) -> list[str]:
@@ -249,7 +301,7 @@ def main(argv=None) -> int:
         print("\n".join(sweep_args(dep)))
     else:
         record = dict(name=dep.name, nodes=dep.nodes, gpus_per_node=dep.gpus_per_node, shared=dep.shared(),
-                      engine=vars(dep.engine), trainer=vars(dep.trainer))
+                      engine=vars(dep.engine), trainer=vars(dep.trainer), workload=workload(dep))
         if config is not None:
             record["program_sha256"] = program_digest(dep, config)
         print(json.dumps(record, sort_keys=True))

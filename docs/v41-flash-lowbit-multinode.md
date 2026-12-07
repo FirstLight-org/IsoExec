@@ -43,6 +43,18 @@ are estimates for 3×8 B200; the measured ones say where they come from.
 
 Both arms run the same layout, sequence parallelism included. Native's V4.1 attention runs at TP4 through the V4.1 TP port of native SkyRL, and megatron-core's MoE layer requires sequence parallelism at TP above 1. IsoExec's V4.1 trainer runs Megatron's sequence parallelism too (fb545c7b), with every row bitwise the TP program's without it. The declaration's `trainer.sequence_parallel` turns it on in both arms, as in GLM's `node3x8_gsm8k_bf16_sp.json`.
 
+### Reduced workload (one switch)
+
+If the full workload does not fit both arms without recomputation (the operator's measured trainer peaks, PR #16), run a reduced 3×8 declaration instead of the default, with `export V41_DEPLOYMENT=$CODE/IsoExec/isoexec/models/deepseek_v4_1_flash/deploy/node3x8_gsm8k_lowbit_reduced.json` in the step-1 environment, so that every step (sweep, rehearsals, timed arms) uses it:
+
+| Declaration | Responses | Token budget | `trainer_max_tokens` |
+| --- | --- | --- | --- |
+| `node3x8_gsm8k_lowbit.json` (the recipe) | 1,024 | 1,536 | 1,728 |
+| `node3x8_gsm8k_lowbit_reduced.json` | 512 | 1,024 | 1,216 |
+| `node3x8_gsm8k_lowbit_reduced_fallback.json` | 384 | 768 | 960 |
+
+Each reduced declaration is the 3×8 placement and program (digest `6e39a960…`) with a labelled `workload` and two trainer settings that every arm then runs: `recompute: false` (no activation recomputation, `trainer.gradient_checkpointing=false`) and `remove_microbatch_padding: true` (packed microbatches), beside SP and one MLP chunk. Its `trainer_max_tokens` is the budget plus TP − 1 rows for each of the 64 sequences a DP6 rank receives. The launcher takes the response length and token budget from the declaration, and the input check refuses settings that differ from it. The fallback's 768-token budget is below its longest sequence (512 + 384), which SkyRL's packer then trains alone in one over-budget microbatch; the bound covers it. The engines' configuration is unchanged. The sweep must cover the declaration's trainer rows (step 6, `sweep-args` derives them), and packing native's microbatches needs a SkyRL pin with `09340ef9` (native V4.1 attention on packed microbatches), which `5b52cc05` lacks: pin the aligned SkyRL branch's head, and the input check refuses a native arm without it. The report labels the comparison with the declaration's deviation from the recipe and its reason (`workload_deviation`, the Markdown's first line), and the cross-arm diff lists the deviation as class b with that reason in every arm.
+
 ## 1. Node environment
 
 Write these exports into a file on the shared mount and source it in every shell on every node: the shells that start Ray, build the store and launch the arms. The supported CUDA toolkits are **13.0 and 13.2**, and the launcher refuses any other `CUDA_HOME`. Set `CUDA_HOME` to the toolkit's root on every node, and put its `bin` after the runtime's on `PATH`. The torch extensions and DeepGEMM kernels compile with `$CUDA_HOME/bin/nvcc`, and the prebuilt store is keyed by nvcc's version, so **build the store under the same `CUDA_HOME` as the arms**. The cluster check also refuses nodes whose nvcc versions differ.

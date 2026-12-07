@@ -245,6 +245,39 @@ def resolved_key(key: str) -> str | None:
     return None
 
 
+# The recipe's workload settings (deployment.RECIPE_WORKLOAD) and their resolved keys.
+WORKLOAD_KEYS = {"max_generate_length": "cfg.generator.sampling_params.max_generate_length",
+                 "max_tokens_per_microbatch": "cfg.trainer.max_tokens_per_microbatch"}
+
+
+def workload_rows(arms, values, launches, counts) -> list:
+    """The multi-node arms against the recipe's workload. Every arm runs its launch's workload (the declaration's,
+    launch.json), the same in every arm, else class c; a declared deviation from the recipe is class b with the
+    declaration's label and reason."""
+    rows = []
+    works = {arm: launches[arm].get("workload") or {} for arm in arms}
+    agree = len({json.dumps(w, sort_keys=True) for w in works.values()}) == 1
+    for name, key in WORKLOAD_KEYS.items():
+        vals = {arm: values[arm].get(key, "<absent>") for arm in arms}
+        declared = [works[arm].get(name) for arm in arms]
+        classes = {}
+        for arm in arms:
+            w = works[arm]
+            if not agree or vals[arm] != w.get(name):
+                classes[f"{arm} workload"] = dict(cls="c", reason=f"the launches declare {declared}, the arm "
+                                                                    f"resolved {vals[arm]}")
+            elif name in (w.get("deviations") or {}):
+                classes[f"{arm} workload"] = dict(cls="b", reason=f"the declaration's labelled workload "
+                                                                    f"{w.get('label')!r}: {w.get('reason')}")
+        if classes:
+            recipe = sorted({str((works[arm].get("deviations") or {}).get(name, [works[arm].get(name)])[0])
+                             for arm in arms})
+            rows.append(dict(key=f"{key} (recipe {' / '.join(recipe)})", values=vals, classes=classes))
+            for c in classes.values():
+                counts[c["cls"]] = counts.get(c["cls"], 0) + 1
+    return rows
+
+
 def is_spec_key(key: str, spec_cfg_keys: set, pair=()) -> bool:
     if key.startswith("cfg.") and key[4:] in spec_cfg_keys:
         return True
@@ -259,13 +292,15 @@ def is_spec_key(key: str, spec_cfg_keys: set, pair=()) -> bool:
     return bool(TRAINER_SPEC.fullmatch(key))
 
 
-def classify(key, pair, pend, spec_cfg_keys, justified=()):
+def classify(key, pair, pend, spec_cfg_keys, justified=(), same_launch=frozenset()):
     if re.fullmatch(spec.VOLATILE, key):
         return "volatile", "differs between any two launches"
     for arm in pair:
         for pattern, label in pend.get(arm, {}).items():
             if re.fullmatch(pattern, key):
                 return "pending", f"{arm}: {label}"
+    if resolved_key(key) in same_launch:
+        return "c", "both arms are launched with the same value (the declaration, the launcher), yet it differs"
     match_key = "cfg.trainer." + key[5:] if key.startswith("wcfg.") else key
     for pattern, cls, reason, arms in spec.SPECIFIC:
         if justified and cls == "b":
@@ -325,6 +360,8 @@ def main() -> int:
             f"trainer.policy.megatron_config.{k}" for k in ("transformer_config_kwargs.sequence_parallel",)}
     pend = {arm: pending_keys(launches[arm]) for arm in arms}
     justified = report_justifications() if multinode else ()
+    launched = {arm: dict(item.lstrip("~+").partition("=")[::2] for item in launches[arm].get("overrides", []))
+                for arm in arms}
     keys = sorted(set().union(*[set(v) for v in values.values()]))
     rows, counts = [], {}
     for key in keys:
@@ -334,7 +371,8 @@ def main() -> int:
         classes = {}
         for x, y in itertools.combinations(arms, 2):
             if json.dumps(vals[x], sort_keys=True, default=str) != json.dumps(vals[y], sort_keys=True, default=str):
-                cls, reason = classify(key, (x, y), pend, spec_cfg_keys, justified)
+                same = {k for k, v in launched[x].items() if launched[y].get(k) == v} if multinode else set()
+                cls, reason = classify(key, (x, y), pend, spec_cfg_keys, justified, same)
                 classes[f"{x} vs {y}"] = dict(cls=cls, reason=reason)
                 counts[cls] = counts.get(cls, 0) + 1
         rows.append(dict(key=key, values=vals, classes=classes))
@@ -359,6 +397,8 @@ def main() -> int:
                                                                            "(launch.json or spec.CHECKPOINT_MANIFEST)")
                                   for arm in off}))
         counts["d"] = counts.get("d", 0) + len(off)
+    if multinode:
+        rows += workload_rows(arms, values, launches, counts)
     bad = [r for r in rows if any(c["cls"] in ("c", "d") for c in r["classes"].values())]
     pend_rows = [r for r in rows if any(c["cls"] == "pending" for c in r["classes"].values())]
     verdict = "FAIL" if bad or (a.final and pend_rows) else "PASS"

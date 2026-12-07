@@ -19,7 +19,8 @@
 # perm and MXFP4 permute-cache clear and 5b52cc05's record / rebind of the MoE kernel constants the FULL decode graphs
 # captured). Both arms sleep at level 2, SkyRL's default for a full-weight sync, as for GLM.
 # Site overrides: V41_DEPLOYMENT (default deploy/node3x8_gsm8k_lowbit.json, TP4 / DP6 / EP24; node4x8_gsm8k_lowbit.json
-# is TP4 / DP8 / EP32), V41_TRAIN_PROMPTS (default 96: 384 sequences split over DP6 and DP8), V41_ENGINE_UTIL
+# is TP4 / DP8 / EP32; node3x8_gsm8k_lowbit_reduced.json and its _fallback are the 3x8 shape with a labelled reduced
+# workload, both arms without recomputation and packed), V41_TRAIN_PROMPTS (default 96: 384 sequences split over DP6 and DP8), V41_ENGINE_UTIL
 # (default 0.8, both arms), V41_HOST_BUFFERS (shm or memfd, IsoExec's Engram segments), V41_NODE_LOCAL_RUN_ROOT=1
 # (no shared storage: each node writes RUN_ROOT on its own disk; gather the other nodes' arm directories afterwards).
 # Every process of an arm runs the three-arm harness's probe (examples/skyrl/v41_3arm/probe: what each process built,
@@ -54,12 +55,11 @@ dep=${V41_DEPLOYMENT:-$root/isoexec/models/deepseek_v4_1_flash/deploy/node3x8_gs
 for name in CKPT DATA_DIR RUN_ROOT ADAM_ROOT RUNTIME SKYRL_SRC CUDA_HOME dep CHECKPOINT_MANIFEST ISOEXEC_PREBUILT_DIR; do
   if [[ -n ${!name:-} && ${!name} != /* ]]; then echo "$name must be an absolute path" >&2; exit 2; fi
 done
-# The GLM-5.3-Flash multi-node recipe; token_budget is SkyRL's max_tokens_per_microbatch in both arms (real tokens).
+# The GLM-5.3-Flash multi-node recipe. The response length limit and token_budget (SkyRL's max_tokens_per_microbatch
+# in both arms, real tokens) are the declaration's workload: the recipe's 1,024 and 1,536, or its labelled deviation.
 prompts=${V41_TRAIN_PROMPTS:-96}
 samples=4
-response=1024
 steps=10
-token_budget=1536
 util=${V41_ENGINE_UTIL:-0.8}
 # Native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16
 # straight-through backward (SKYRL_DSV41_FAKE_QUANT=vllm_sm100: vLLM 0.33's SM100 formats, blocks and scale rules at
@@ -80,9 +80,12 @@ mapfile -t placement <<< "$overrides"
 # The trainer's rows per launch have one source, the declaration's trainer_max_tokens: the IsoExec trainer's capture
 # bound (isoexec.trainer_capture_max_tokens) and the prebuilt sweep's --trainer-max-tokens. SkyRL pads each packed
 # sequence to a multiple of TP, so it covers the token budget plus TP - 1 rows per packed sequence (the inputs check).
-read -r trainer_tp trainer_dp capture < <("$py" -c 'import sys; from isoexec.models.deepseek_v4_1_flash import deployment as D
-d = D.load(sys.argv[1]); print(d.trainer.tp, d.trainer.dp, d.trainer_max_tokens)' "$dep")
-: "${capture:?could not read the declaration $dep}"
+read -r trainer_tp trainer_dp capture response token_budget workload < <("$py" -c 'import sys
+from isoexec.models.deepseek_v4_1_flash import deployment as D
+d = D.load(sys.argv[1]); w = D.workload(d)
+print(d.trainer.tp, d.trainer.dp, d.trainer_max_tokens, w["max_generate_length"], w["max_tokens_per_microbatch"],
+      w["label"] or "recipe")' "$dep")
+: "${workload:?could not read the declaration $dep}"
 profile=lowbit
 run="$RUN_ROOT/$mode"
 if ((rehearsal)); then
@@ -188,8 +191,8 @@ else
     exit 1
   }
   config="$run/resolved-config.json"
-  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d,"engine_gpu_memory_utilization":%s,"native_precision":"%s"}' \
-    "$steps" "$prompts" "$samples" "$response" "$token_budget" "$util" "$native_precision")
+  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d,"engine_gpu_memory_utilization":%s,"native_precision":"%s","workload":"%s"}' \
+    "$steps" "$prompts" "$samples" "$response" "$token_budget" "$util" "$native_precision" "$workload")
   pinned=(--expect-isoexec-commit "${PINNED_ISOEXEC_COMMIT:-}" --expect-skyrl-commit "${PINNED_SKYRL_COMMIT:-}")
   if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then pinned+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
   "${record[@]}" inputs --run "$run" --arm "$mode" --profile "$profile" --root "$root" --checkpoint "$CKPT" \

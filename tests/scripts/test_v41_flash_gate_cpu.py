@@ -32,14 +32,15 @@ MC = "trainer.policy.megatron_config"
 TK = f"{MC}.transformer_config_kwargs"
 
 
-def launch(tmp_path, arm="native", precision="bf16", name="native", overrides=("trainer.seed=42",)):
+def launch(tmp_path, arm="native", precision="bf16", name="native", overrides=("trainer.seed=42",),
+           declaration="node3x8_gsm8k_lowbit.json"):
     run, ckpt = tmp_path / name, tmp_path / "ckpt"
     run.mkdir(parents=True, exist_ok=True)
     ckpt.mkdir(exist_ok=True)
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"files": {}}))
     assert rec.main(["launch", "--run", str(run), "--arm", arm, "--native-precision", precision, "--profile",
-                     "lowbit", "--deployment", str(DEPLOY / "node3x8_gsm8k_lowbit.json"), "--checkpoint", str(ckpt),
+                     "lowbit", "--deployment", str(DEPLOY / declaration), "--checkpoint", str(ckpt),
                      "--checkpoint-manifest", str(manifest), "--root", str(ROOT), "--skyrl", str(tmp_path),
                      "--steps", "10", "--engine-util", "0.8", "--", *overrides]) == 0
     return run, json.loads((run / "launch.json").read_text())
@@ -170,6 +171,37 @@ def tk(**kwargs):
     return {"policy": {"megatron_config": {"transformer_config_kwargs": dict(sequence_parallel=True, **kwargs)}}}
 
 
+def write_pair(tmp_path, declaration, native, iso, response=None):
+    """Both multi-node arms of ``declaration``, launched as run_v41_flash.sh does (the declaration's overrides, the
+    workload it fixes, each arm's scratch paths and IsoExec's own setting), with the given resolved configurations."""
+    from isoexec.models.deepseek_v4_1_flash import deployment as D
+
+    dep = D.load(DEPLOY / declaration)
+    work = D.workload(dep)
+    for name, arm, cfg in (("native", "native", native), ("isoexec", "isoexec", iso)):
+        own = ("isoexec.trainer_capture_max_tokens=1728",) if arm == "isoexec" else ()
+        cfg["trainer"]["extra_runtime_env_vars"] = {"SKYRL_FROZEN_OFFLOAD_DIR": f"/adam/{name}/frozen"}
+        cfg["trainer"]["max_tokens_per_microbatch"] = work["max_tokens_per_microbatch"]
+        cfg["generator"] = {"sampling_params": {"max_generate_length": (response or {}).get(
+            name, work["max_generate_length"])}}
+        run, _ = launch(tmp_path, arm, "bf16", name=name, declaration=declaration, overrides=(
+            *D.skyrl_overrides(dep), f"trainer.max_tokens_per_microbatch={work['max_tokens_per_microbatch']}",
+            f"generator.sampling_params.max_generate_length={work['max_generate_length']}",
+            f"{MC}.optimizer_offload_to_disk.dir=/adam/{name}", *own))
+        (run / "resolved-config.json").write_text(json.dumps(cfg))
+        manifest = json.loads((run / "launch.json").read_text())["checkpoint_manifest"]
+        (run / "inputs.json").write_text(json.dumps({"checkpoint": {"manifest_sha256": manifest}, "code": {},
+                                                     "runtime": {}}))
+
+
+def diff_rows(tmp_path, monkeypatch, verdict):
+    monkeypatch.setattr(sys, "argv", ["config_diff.py", str(tmp_path), "--arms", "native,isoexec"])
+    assert config_diff.main() == (0 if verdict == "PASS" else 1)
+    result = json.loads((tmp_path / "config-diff.json").read_text())
+    assert result["arms"] == ["native-bf16", "isoexec"] and result["verdict"] == verdict
+    return {r["key"]: r["classes"] for r in result["differences"]}
+
+
 @pytest.mark.parametrize("native_tk, iso_extra, verdict, cls", [
     ({}, {}, "PASS", {}),
     ({}, {"fused_lm_head_logprob": True}, "FAIL", {"cfg.trainer.fused_lm_head_logprob": "d"}),
@@ -181,23 +213,11 @@ def test_config_diff_classes_the_multinode_pair(tmp_path, monkeypatch, native_tk
     """Each arm is named by its launch.json. Recomputation (IsoExec full, native none until the static-memory work
     lands) is class b with the comparison's written reason, as is IsoExec's own launch setting; each arm's scratch
     paths are volatile; a declared setting that differs is c; anything else unexplained is d."""
-    chunk = f"{TK}.mlp_chunks_for_training"
     native = {"trainer": {"gradient_checkpointing": False, **tk(**{"mlp_chunks_for_training": 1, **native_tk})}}
     iso = {"trainer": {"gradient_checkpointing": True, **tk(mlp_chunks_for_training=1), **iso_extra}}
-    for name, arm, cfg in (("native", "native", native), ("isoexec", "isoexec", iso)):
-        own = ("isoexec.trainer_capture_max_tokens=1728",) if arm == "isoexec" else ()
-        cfg["trainer"]["extra_runtime_env_vars"] = {"SKYRL_FROZEN_OFFLOAD_DIR": f"/adam/{name}/frozen"}
-        run, _ = launch(tmp_path, arm, "bf16", name=name, overrides=(
-            f"{TK}.sequence_parallel=true", f"{chunk}=1", f"{MC}.optimizer_offload_to_disk.dir=/adam/{name}", *own))
-        (run / "resolved-config.json").write_text(json.dumps(cfg))
-        manifest = json.loads((run / "launch.json").read_text())["checkpoint_manifest"]
-        (run / "inputs.json").write_text(json.dumps({"checkpoint": {"manifest_sha256": manifest}, "code": {},
-                                                     "runtime": {}}))
-    monkeypatch.setattr(sys, "argv", ["config_diff.py", str(tmp_path), "--arms", "native,isoexec"])
-    assert config_diff.main() == (0 if verdict == "PASS" else 1)
-    result = json.loads((tmp_path / "config-diff.json").read_text())
-    assert result["arms"] == ["native-bf16", "isoexec"] and result["verdict"] == verdict
-    rows = {r["key"]: r["classes"]["native-bf16 vs isoexec"] for r in result["differences"]}
+    write_pair(tmp_path, "node3x8_gsm8k_lowbit.json", native, iso)
+    rows = {k: c["native-bf16 vs isoexec"] for k, c in diff_rows(tmp_path, monkeypatch, verdict).items()
+            if "native-bf16 vs isoexec" in c}
     recompute = rows["cfg.trainer.gradient_checkpointing"]
     assert recompute["cls"] == "b" and "the target is none in both" in recompute["reason"]
     assert rows["launch.overrides.isoexec.trainer_capture_max_tokens"]["cls"] == "b"
@@ -205,3 +225,25 @@ def test_config_diff_classes_the_multinode_pair(tmp_path, monkeypatch, native_tk
     assert rows["cfg.trainer.extra_runtime_env_vars.SKYRL_FROZEN_OFFLOAD_DIR"]["cls"] == "volatile"
     for key, want in cls.items():
         assert rows[key]["cls"] == want, (key, rows[key])
+
+
+@pytest.mark.parametrize("declaration", ["node3x8_gsm8k_lowbit_reduced.json",
+                                         "node3x8_gsm8k_lowbit_reduced_fallback.json"])
+@pytest.mark.parametrize("iso_gc, response, verdict", [(False, None, "PASS"), (True, None, "FAIL"),
+                                                       (False, {"isoexec": 1024}, "FAIL")])
+def test_config_diff_labels_the_reduced_workload(tmp_path, monkeypatch, declaration, iso_gc, response, verdict):
+    """The reduced declarations: the workload's deviation from the recipe is class b with the declaration's label
+    and reason in every arm; both arms are launched without recomputation and packed, so a recomputing arm is c (not
+    the recipe's written reason), and an arm off the declared workload is c."""
+    packed = {"gradient_checkpointing": False, "remove_microbatch_padding": True, **tk(mlp_chunks_for_training=1)}
+    iso = {"trainer": dict(packed, gradient_checkpointing=iso_gc)}
+    write_pair(tmp_path, declaration, {"trainer": dict(packed)}, iso, response)
+    rows = diff_rows(tmp_path, monkeypatch, verdict)
+    budget = next(v for k, v in rows.items() if k.startswith("cfg.trainer.max_tokens_per_microbatch (recipe 1536)"))
+    assert {c["cls"] for c in budget.values()} == {"b"}
+    assert all("labelled workload 'reduced" in c["reason"] for c in budget.values())
+    if iso_gc:
+        assert rows["cfg.trainer.gradient_checkpointing"]["native-bf16 vs isoexec"]["cls"] == "c"
+    if response:
+        length = next(v for k, v in rows.items() if k.startswith("cfg.generator.sampling_params.max_generate_length ("))
+        assert length["isoexec workload"]["cls"] == "c" and length["native-bf16 workload"]["cls"] == "b"
