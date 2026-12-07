@@ -475,8 +475,8 @@ def _patch_gpu_worker(mod) -> None:
     if not getattr(cls.compile_or_warm_up_model, "_v41_probe", False):
         original = cls.compile_or_warm_up_model
 
-        def compile_or_warm_up_model(self, *args, **kwargs):
-            result = original(self, *args, **kwargs)
+        def compile_or_warm_up_model(self, *args, _original=original, **kwargs):    # bound now: `original` is reused
+            result = _original(self, *args, **kwargs)
             _guarded("engine_worker", lambda: write("engine_worker", _engine_worker_record(self)))
             return result
 
