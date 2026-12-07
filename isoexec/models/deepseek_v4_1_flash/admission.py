@@ -193,8 +193,13 @@ def admit(cfg: CedGeometry, placement, site: str, *, program: str | None = None,
                                       f"EP = {ep} on the {placement.side}")
     if ep > 1 and tp > 1 and placement.side == "trainer":
         _admit_ep_of_tp_groups(placement, site)
-    if getattr(placement, "sp", False):
-        raise Refusal(SEQUENCE_PARALLEL, site, "sequence parallelism is not part of the V4.1 recipe (TP1 trainer)")
+    if getattr(placement, "sp", False) and (placement.side != "trainer" or tp == 1 or ep == 1
+                                            or placement.pp.size > 1):
+        # the chunk of each rank is its MoE home rows (EP > 1: the router's and shared expert's partials are summed
+        # over the EP group); one stage (the scatter at the embedding, the gather at the head)
+        raise Refusal(SEQUENCE_PARALLEL, site, f"sequence parallelism runs on the trainer at TP > 1, EP > 1 and PP = 1 "
+                                               f"(block/sequence_parallel), got TP = {tp}, EP = {ep}, "
+                                               f"PP = {placement.pp.size} on the {placement.side}")
     if placement.cp.size > 1:
         raise Refusal(CONTEXT_PARALLEL, site, "the CP schedule of the encoder windows, compressed KV and indexer is "
                                               "not designed yet (axes declared, briefs/CP.md)")

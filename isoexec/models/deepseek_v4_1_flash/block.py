@@ -40,6 +40,7 @@ from torch import nn
 
 from isoexec.nn.component import Component, PlacementError
 from isoexec.schema import Placement, ShardAxis, replicated
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 from .admission import admit
 from .config import LOWBIT_RECIPE, MOE_RECIPE, RECIPE, SINK_RECIPE, CedGeometry
@@ -164,6 +165,13 @@ class _TP:
     size: int = 1
     rank: int = 0
     group: Any = None
+    sp: bool = False            # trainer under sequence parallelism (``sequence_parallel``): per-token tensors hold
+    #                             this rank's chunk of the rows between components
+
+    def chunks(self, tokens: int):
+        """This rank's equal chunk of ``tokens`` packed rows (``sequence_parallel.SpRows``)."""
+        from .sequence_parallel import SpRows
+        return SpRows.chunks(tokens, self.size, self.rank)
 
     def reducer(self):
         return tp_reducer(self.group)
@@ -238,6 +246,18 @@ class _StageMember:
         admit(self.cfg, placement, site, program=self.ced_prefill, stage_starts=starts)
 
 
+def _sequence_parallel(placement) -> bool:
+    """The trainer under Megatron's ``sequence_parallel`` at TP > 1 (``sequence_parallel`` module)."""
+    return (placement is not None and placement.side == "trainer" and bool(getattr(placement, "sp", False))
+            and placement.tp.size > 1)
+
+
+#: Under SP the stage's per-token tensors travel along dim 1 (``[1, T, ...]``); the native SP pass carries the chunk
+#: of the outputs a component names (``sequence_parallel_outputs``) and leaves the cross-row state whole.
+_SP_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER, token_axis=1)
+_CARRY_OUTPUTS = (0, 1, 2, 3, 4)            # (x, pre, out, post, comb)
+
+
 def _tp_sum_backward(h, placement):
     """``h`` for a TP-sharded consumer on the trainer: identity forward, rank-ordered TP sum of its gradient backward
     (the column-parallel input seam, ``Seams.tp_copy``). The consumers behind it (attention heads split over TP, and
@@ -274,6 +294,7 @@ class V41Layer(_StageMember, Component):
 
     PLACEMENT_BOUND = True
     NO_CONTEXT_PARALLEL = "CP schedule of the windows, compressed KV and indexer not designed yet (briefs/CP.md)"
+    NATIVE_LAYOUT = _SP_LAYOUT
 
     def __init__(self, cfg: CedGeometry, index: int, *, recipe: str = RECIPE, device="meta") -> None:
         if recipe not in PROVIDERS:
@@ -338,6 +359,17 @@ class V41Layer(_StageMember, Component):
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         return {name: replicated() for name in self._parameters}
 
+    def sequence_parallel_outputs(self) -> tuple[int, ...]:
+        return _CARRY_OUTPUTS               # the carry; the produced cross-row state stays whole
+
+    def sequence_partial_parameters(self) -> tuple[str, ...]:
+        """Under SP the row-wise tensors (the mHC mixers, the norms, Engram) see this rank's chunk; the attention's
+        are summed over TP as without SP (``sum_over_tp``) and the MoE's over the EP group (``ep_step_sum``)."""
+        if not self.tp.sp:
+            return ()
+        return tuple(name for name, _ in self.named_parameters()
+                     if name.startswith(("hc_", "attn_norm.", "ffn_norm.", "engram.")))
+
     def state_specs(self):
         from .program import ced_states
         return _specs(ced_states(self.cfg), self.site_prefix())
@@ -400,15 +432,17 @@ class V41Layer(_StageMember, Component):
         providers = PROVIDERS[self.recipe]
         self.linear = {kind: providers.linear() for kind in ("attention", "indexer", "engram")}
         self.moe_forward = providers.moe(placement.side, ep)
-        self.tp = _TP(tp, placement.tp.rank, placement.tp.group)
+        sp = _sequence_parallel(placement)
+        self.tp = _TP(tp, placement.tp.rank, placement.tp.group, sp)
         if tp > 1 and torch.cuda.is_available():
             # collective (every TP rank places its rows in the same order, outside capture): the tree
             # transport's workspace, shared by every row of the group
             self.tp.reducer().prepare(torch.device("cuda", torch.cuda.current_device()))
         emap = ExpertMap.contiguous(cfg.n_routed_experts, ep) if ep > 1 else None
         trainer = placement.side == "trainer"
-        self.ep = _EP(ep, placement.ep.rank, placement.ep.group, partitioned=ep > 1 and tp == 1,
-                      home=placement.tp if trainer and ep > 1 and tp > 1 else None, expert_map=emap,
+        # token-disjoint rows: TP 1, or SP (each rank's chunk is its home rows); else the TP ranks' homes
+        self.ep = _EP(ep, placement.ep.rank, placement.ep.group, partitioned=ep > 1 and (tp == 1 or sp),
+                      home=placement.tp if trainer and ep > 1 and tp > 1 and not sp else None, expert_map=emap,
                       local=tuple(e for e in emap.local_experts(placement.ep.rank) if e < cfg.n_routed_experts)
                       if emap is not None else tuple(range(cfg.n_routed_experts)))
         if trainer and ep > 1:
@@ -920,7 +954,7 @@ class V41Layer(_StageMember, Component):
         computes it: the replicated bits.
         """
         lin, tp, w = self.linear["engram"], self.tp.size, eng.wkv.weight
-        if (tp == 1 or rows.numel() > ENGRAM_TP_SPLIT_ROWS * rows.shape[-1] or torch.is_grad_enabled()
+        if (tp == 1 or self.tp.sp or rows.numel() > ENGRAM_TP_SPLIT_ROWS * rows.shape[-1] or torch.is_grad_enabled()
                 or not rows.is_cuda or w.dtype != torch.bfloat16 or w.shape[0] % (16 * tp)):
             return lin(eng.wkv, rows)
         from isoexec.ops.mm.mm_sm100 import segments as seg
@@ -955,12 +989,12 @@ class V41Layer(_StageMember, Component):
             with tp.scope():
                 step.note("reducer", reducer.transport())
                 return _padded_rows(reducer.run(gen), rows.shape[0]).view(h.shape)
-        if training and tp.size > 1:
+        if training and tp.size > 1 and not tp.sp:
             h = copy_to_parallel(h, tp.group)
         gen = attention_full_gen(self.attn, h, self.cfg, self.index, state, linear_fn=lin, dequant_fn=lin.dequant_fn,
                                  recipe=SINK_RECIPE, tp=tp.size, lowbit=self.lowbit)
-        if tp.size == 1:
-            return drive(gen)
+        if tp.size == 1 or tp.sp:
+            return drive(gen)           # SP: this rank's FP32 wo_b root of every row (the caller's reduce_tokens)
         reducer = tp.reducer()
         with tp.scope():
             if not training:
@@ -1068,7 +1102,11 @@ class V41Layer(_StageMember, Component):
                                                  self.attn_norm.weight, carry, sublayer="attn", fn_pieces=self.fn_pieces)
         # A packed trainer forward attends per sequence: the right-padded view of its rows (``training``), in
         # contiguous runs of its sequences when the view exceeds the rows the trainer's kernels are warmed to.
-        layout = runs = None
+        layout = runs = chunks = None
+        if self.tp.sp:              # SP: the attention reads every row (``sequence_parallel``)
+            from .sequence_parallel import gather_tokens
+            chunks = self.tp.chunks(h.shape[1] * self.tp.size)
+            h = gather_tokens(h.reshape(-1, h.shape[-1]), chunks, self.tp.group).view(1, chunks.total, h.shape[-1])
         if self.placement.side == "trainer":
             from .training import sequence_rows
             layout = sequence_rows(seq, h)
@@ -1088,6 +1126,9 @@ class V41Layer(_StageMember, Component):
                 a = self._attention(h_att, state, step)
             if layout is not None:
                 a = layout.unpad(a)
+        if chunks is not None:      # this rank's rows of the completed wo_b tree
+            from .sequence_parallel import reduce_tokens
+            a = reduce_tokens(a.reshape(-1, a.shape[-1]), chunks, self.tp.group).view(1, chunks.mine, a.shape[-1])
         x, (pre_f, post, comb, ev), h = boundary(cfg, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
                                                  self.ffn_norm.weight, _Carry(x, pre_a, ev, (a, post, comb)),
                                                  sublayer="ffn", fn_pieces=self.fn_pieces)
@@ -1225,8 +1266,11 @@ class _CedForward:
 
     current = None
 
-    def __init__(self, rows, step, all_rows):
+    def __init__(self, rows, step, all_rows, sp=None):
         self.rows, self.step, self.all_rows, self.shared = rows, step, all_rows, {}
+        # SP (trainer): this rank's decoder rows inside its token chunk and every rank's count
+        # (``sequence_parallel.SpRows``; ``local`` None when every token is a decoder row)
+        self.sp = sp
 
 
 def _decoder_rows(cfg, x, seq, step, mode, side):
@@ -1268,10 +1312,14 @@ def _decoder_rows(cfg, x, seq, step, mode, side):
 
 
 def _gather(ctx, tensors):
-    if ctx.all_rows:
+    return _gather_local(ctx.rows.index, ctx.all_rows, tensors)
+
+
+def _gather_local(index, all_rows, tensors):
+    if all_rows:
         return tensors
     from isoexec.ops.residual.mhc_sm100.ops import gather_rows
-    return gather_rows(ctx.rows.index, tensors)
+    return gather_rows(index, tensors)
 
 
 class DecoderBlock(V41Layer):
@@ -1381,9 +1429,11 @@ class DecoderBlock(V41Layer):
             install_projection_gemm()
         S, H = cfg.hc_mult, cfg.hidden_size
         xt, pt = x.reshape(-1, S, H), pre.reshape(-1, S)
-        # the segment gather (G): one launch for the five per-token tensors (mhc_sm100.gather_rows)
-        xr, pr, outr, postr, combr = _gather(ctx, [xt, pt, out.reshape(-1, H), post.reshape(-1, S),
-                                                   comb.reshape(-1, S, S)])
+        # the segment gather (G): one launch for the five per-token tensors (mhc_sm100.gather_rows); under SP this
+        # rank's decoder rows of its chunk
+        local, all_rows = (ctx.rows.index, ctx.all_rows) if ctx.sp is None else (ctx.sp.local, ctx.sp.local is None)
+        xr, pr, outr, postr, combr = _gather_local(local, all_rows, [xt, pt, out.reshape(-1, H), post.reshape(-1, S),
+                                                                     comb.reshape(-1, S, S)])
         if self.kind.is_entry:
             pre_a, h, post, comb, ev = pr, outr, postr, combr, None
         else:
@@ -1391,7 +1441,7 @@ class DecoderBlock(V41Layer):
                                                       self.attn_norm.weight, _Carry(xr, pr, None, (outr, postr, combr)),
                                                       sublayer="attn", fn_pieces=self.fn_pieces)
         decoder_kv = DecoderGlobalKV(main_kv=main_kv, index_k=(index_codes, index_sf), window_kv=window_kv, rows={})
-        a = self._decoder_attention(ops, h, ctx.rows, decoder_kv, ctx.shared, step)
+        a = self._decoder_attention(ops, h, ctx.rows, decoder_kv, ctx.shared, step, ctx.sp)
         xr, (pre_f, post_f, comb_f, ev), h2 = boundary(cfg, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
                                                        self.ffn_norm.weight, _Carry(xr, pre_a, ev, (a, post, comb)),
                                                        sublayer="ffn", fn_pieces=self.fn_pieces)
@@ -1403,10 +1453,10 @@ class DecoderBlock(V41Layer):
                 from .engine import record_program
                 record_program(step)
         T = xt.shape[0]
-        if ctx.all_rows:
+        if all_rows:
             x_out, pre_out, y_out, post_out, comb_out = xr, pre_f, y, post_f, comb_f
         else:
-            idx = ctx.rows.index
+            idx = local
             x_out = xt.index_copy(0, idx, xr)
             pre_out = pt.index_copy(0, idx, pre_f)
             y_out = y.new_zeros((T, H)).index_copy(0, idx, y)
@@ -1417,15 +1467,22 @@ class DecoderBlock(V41Layer):
         return (x_out.view(*lead, S, H), pre_out.view(*lead, S), y_out.view(*lead, H), post_out.view(*lead, S),
                 comb_out.view(*lead, S, S))
 
-    def _decoder_attention(self, ops, h, rows, decoder_kv, shared, step):
+    def _decoder_attention(self, ops, h, rows, decoder_kv, shared, step, sp=None):
+        """``h`` this forward's decoder rows (under SP this rank's: ``sp``, gathered here in decoder-row order, and the
+        output is this rank's rows of the completed tree) -> the attention output."""
         from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import drive
         from isoexec.ops.collectives.parallel_autograd import copy_to_parallel, reduce_from_parallel
         lin, tp = self.linear["attention"], self.tp
         training = torch.is_grad_enabled()
-        if training and tp.size > 1:
+        if sp is not None:
+            from .sequence_parallel import gather_tokens, reduce_tokens
+            h = gather_tokens(h, sp, tp.group)
+        elif training and tp.size > 1:
             h = copy_to_parallel(h, tp.group)
         gen = ops.decoder_attention_gen(self.attn, h, self.cfg, self.index, rows, decoder_kv, shared, linear_fn=lin,
                                         dequant_fn=lin.dequant_fn, tp=tp.size, step=step, lowbit=self.lowbit)
+        if sp is not None:
+            return reduce_tokens(drive(gen), sp, tp.group)
         if tp.size == 1:
             return drive(gen)
         reducer = tp.reducer()
@@ -1465,6 +1522,7 @@ class DecoderEntry(_StageMember, Component):
     PLACEMENT_BOUND = True
     NO_CONTEXT_PARALLEL = "token-wise; admitted with the CP design of the decoder blocks (briefs/CP.md)"
     READS_ROLLOUT_REQUESTS = True        # trainer: the decoder segments come from the rollout's engine requests
+    NATIVE_LAYOUT = _SP_LAYOUT
 
     def __init__(self, cfg: CedGeometry, *, recipe: str = RECIPE, device="meta") -> None:
         super().__init__()
@@ -1474,9 +1532,20 @@ class DecoderEntry(_StageMember, Component):
         self.attn_norm = Norm(cfg.hidden_size, device=device)
         self.attn = EntryProjection(cfg, cfg.boundary, device, lowbit=self.lowbit)
         self.engine_state = None
+        self.sp = False
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         return {name: replicated() for name in self._parameters}
+
+    def sequence_parallel_outputs(self) -> tuple[int, ...]:
+        return _CARRY_OUTPUTS               # the carry; the decoder global KV stays whole
+
+    def sequence_partial_parameters(self) -> tuple[str, ...]:
+        """Under SP the attention boundary (mHC mixer, ``attn_norm``) sees this rank's chunk; the projection reads
+        every row (summed over TP as without SP)."""
+        if not self.sp:
+            return ()
+        return tuple(name for name, _ in self.named_parameters() if name.startswith(("hc_", "attn_norm.")))
 
     def state_specs(self):
         from .program import ced_states
@@ -1496,6 +1565,7 @@ class DecoderEntry(_StageMember, Component):
         site = self.require_placed("_place")
         self._admit(placement, site)
         self._lin = PROVIDERS[self.recipe].linear()
+        self.sp = _sequence_parallel(placement)
         if placement.side == "trainer":
             from .training import add_masters, mark_trainable
             if self.lowbit:
@@ -1600,12 +1670,24 @@ class DecoderEntry(_StageMember, Component):
                                                       sublayer="attn", fn_pieces=self.fn_pieces)
         _Carry(xs, pre_a, ev).join()             # the coefficients exist before the segment gather (R10)
         T = xs.shape[0]
+        chunks = None
+        if self.sp:                 # SP: the token-wise projection of every row (``sequence_parallel``)
+            from .sequence_parallel import SpRows, gather_tokens
+            tp = self.placement.tp
+            chunks = SpRows.chunks(T * tp.size, tp.size, tp.rank)
+            rows_in, T = gather_tokens(h, chunks, tp.group), chunks.total
+        else:
+            rows_in = _step_rows(step, h) if step is not None else _tp_sum_backward(h, self.placement)
         positions = seq.positions.reshape(-1)[:T]
-        rows_in = _step_rows(step, h) if step is not None else _tp_sum_backward(h, self.placement)
         proj = ops.entry_projection(self.attn, rows_in, cfg, self.index, positions, linear_fn=self._lin, step=step,
                                     lowbit=self.lowbit)
-        rows, all_rows = _decoder_rows(cfg, x, seq, step, self.ced_prefill, self.placement.side)
-        _CedForward.current = _CedForward(rows, step, all_rows)
+        # (under SP every rank's tokens: the gathered rows stand for the forward's [1, T, ...] tensors)
+        rows, all_rows = _decoder_rows(cfg, x if chunks is None else rows_in.unsqueeze(0), seq, step, self.ced_prefill,
+                                       self.placement.side)
+        sp = None
+        if chunks is not None:      # this rank's decoder rows: those inside its chunk
+            sp = chunks if all_rows else SpRows.subset(rows.index, T, chunks.size, chunks.rank)
+        _CedForward.current = _CedForward(rows, step, all_rows, sp)
         if proj is None:
             main_kv, (codes, sf), window_kv = self._placeholders(T, xs.device)
         else:

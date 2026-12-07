@@ -378,17 +378,20 @@ def tp_grad_sum_ladder(rows: int) -> list:
     return sorted({1 << i for i in range(rows.bit_length()) if 1 << i <= rows} | ({rows} if rows > 0 else set()))
 
 
-def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> dict | None:
+def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print, sp: bool = False) -> dict | None:
     """TRAINER side, TP > 1, at its placement and before the ``train`` seal: the head's input-gradient TP sum (the
     Megatron-bound ``tp_copy`` backward, ``tp_bytes.tree_grad_sum``) once per ``tp_grad_sum_ladder(rows)`` row count,
     on BF16 ``[rows, width]`` partials that differ by rank. Its Triton kernels (pik's P2P tree one-shot and two-shot at
     each vec layout the group admits, the NCCL transport's tree above the P2P cap) are generated at first use of each
-    branch, which without this is the first backward. Collective over ``group``: every TP rank runs the same ladder
-    in the same order. Returns ``{"sums", "seconds"}`` (None: TP 1, no GPU, or inside a capture)."""
+    branch, which without this is the first backward. Under SP (``sp``) the head's input seam is the sequence gather
+    instead (forward bytes, ``tp_bytes._gather_dim0``, the block's own equal-chunk gathers too; backward the fixed-tree
+    reduce-scatter, ``tree_grad_reduce_scatter``): both run at the ladder's row counts that TP divides, each rank
+    holding its chunk. Collective over ``group``: every TP rank runs the same ladder in the same order. Returns
+    ``{"sums", "seconds"}`` (None: TP 1, no GPU, or inside a capture)."""
     import torch
     import torch.distributed as dist
 
-    from isoexec.ops.collectives.tp_bytes import tree_grad_sum
+    from isoexec.ops.collectives.tp_bytes import _gather_dim0, tree_grad_reduce_scatter, tree_grad_sum
 
     if group is None or dist.get_world_size(group) == 1:
         return None
@@ -402,11 +405,19 @@ def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> 
     # Non-zero partials that differ by rank, so each vec layout's admission compares real sums.
     flat = (torch.arange(ladder[-1] * width, device=device, dtype=torch.float32).remainder(251).sub(125)
             .mul(2.0 ** -7 * (rank + 1)).to(torch.bfloat16))
+    world, sums = dist.get_world_size(group), 0
     for r in ladder:
-        tree_grad_sum(flat[: r * width].view(r, width), group)
+        if not sp:
+            tree_grad_sum(flat[: r * width].view(r, width), group)
+        elif r % world == 0:
+            tree_grad_reduce_scatter(flat[: r * width].view(r, width), group)
+            _gather_dim0(flat[: r // world * width].view(r // world, width), world, group)
+        else:
+            continue
+        sums += 1
     del flat
-    done = {"sums": len(ladder), "seconds": round(time.time() - t0, 1)}
-    log(f"[v41-warm] trainer tp {dist.get_world_size(group)} grad sum, rows <= {rows}: {done['sums']} sums "
+    done = {"sums": sums, "seconds": round(time.time() - t0, 1)}
+    log(f"[v41-warm] trainer tp {world}{' sp' if sp else ''} grad sum, rows <= {rows}: {done['sums']} sums "
         f"in {done['seconds']} s", flush=True)
     return done
 

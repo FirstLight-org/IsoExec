@@ -9,13 +9,18 @@ from torch import nn
 
 from isoexec.nn.component import Component
 from isoexec.schema import Placement, ShardAxis, replicated
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 from .config import Geometry
 
 
 class DeepSeekV41HeadStage(Component):
     """Settles the last row's deferred expand, collapses the streams with the shifted ``pre`` and applies the
-    final RMSNorm: ``(x, pre, out, post, comb)`` -> ``h [B, T, H]`` bf16."""
+    final RMSNorm: ``(x, pre, out, post, comb)`` -> ``h [B, T, H]`` bf16. Row-wise: under SP (trainer) this rank's
+    chunk in and out, its norm weight's gradient a partial that Megatron sums over TP."""
+
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.PRESERVE, token_axis=1)
+    SEQUENCE_GRADIENT_REDUCTION = True
 
     def __init__(self, cfg: Geometry, *, device="meta") -> None:
         super().__init__()
@@ -25,6 +30,9 @@ class DeepSeekV41HeadStage(Component):
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         return {"weight": replicated()}
+
+    def sequence_parallel_outputs(self) -> tuple[int, ...]:
+        return (0,)
 
     def facts(self) -> Mapping[str, Any]:
         return {"kind": "deepseek_v41_head_stage", "hidden": self.cfg.hidden_size, "rms_eps": self.cfg.rms_norm_eps}

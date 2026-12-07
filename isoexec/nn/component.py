@@ -107,6 +107,14 @@ class Component(nn.Module):
             return ()
         return tuple(name for name, _ in self.named_parameters())
 
+    def sequence_parallel_outputs(self) -> tuple[int, ...] | None:
+        """Under SP, the positions of this component's tuple outputs that hold this rank's token chunk (along
+        ``NATIVE_LAYOUT.token_axis``); its other outputs are complete on every rank (e.g. cross-row state). None
+        (default): the single-stream form, one chunk in (the first argument) and one out. A component that declares
+        positions takes chunks at any of its arguments and knows which ones they are
+        (``compiler/realization/sp.prepare_sequence_parallel_graph``)."""
+        return None
+
     def validate_tensor_plan(self) -> None:
         """Validate owner-specific global structure before PP cutting or EP pruning."""
 
