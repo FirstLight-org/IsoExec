@@ -363,8 +363,17 @@ def _dump_trainer(worker, role) -> None:
         counters=_snapshot_counters(), skyrl_cfg=skyrl_cfg))
 
 
+def _transports():
+    """This process's V4.1 symmetric-memory fast-path receipts (IsoExec's ``providers.TRANSPORT_RECEIPTS``:
+    ``tp_reducer`` / ``ep_exchange`` per group, "tree" / "mega..." or the NCCL form with its reason); None where
+    IsoExec's V4.1 providers are not loaded (the native arms)."""
+    table = getattr(sys.modules.get("isoexec.models.deepseek_v4_1_flash.providers"), "TRANSPORT_RECEIPTS", None)
+    return json.loads(json.dumps(table, default=str)) if table is not None else None
+
+
 def _dump_runtime(worker, call) -> None:
-    write("train_runtime", dict(call=call, grid=_grid(), counters=_snapshot_counters(), switches=_switches()))
+    write("train_runtime", dict(call=call, grid=_grid(), counters=_snapshot_counters(), switches=_switches(),
+                                transports=_transports()))
 
 
 def _snapshot_counters() -> dict:

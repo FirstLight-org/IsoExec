@@ -14,7 +14,8 @@ Evidence, by stage (each stage has a deadline; a stage whose evidence never come
   sleep    the four workers' level-2 sleep (colocate_all puts the engine to sleep before the trainer builds)
   trainer  the four policy ranks' trainer_built records: Megatron grid, every TransformerConfig the built model holds,
            DDP and optimizer configs, the trained-parameter census, wgrad fusion, fake quant, module paths, environment
-  runtime  the first forward_backward on each rank: activation-recompute calls and PackedSeqParams formats
+  runtime  the first forward_backward on each rank: activation-recompute calls and PackedSeqParams formats; in the
+           isoexec arm the V4.1 TP reducer's transport receipt
 and throughout, every process of the arm's tree (and any process carrying the run's V41_3ARM_RUN_ID): its executable,
 its exec-time environment (/proc/PID/environ) and the shared objects it mapped (/proc/PID/maps).
 
@@ -656,6 +657,13 @@ class Gate:
         ps = {dig(e, "grid.rank"): dig(e, "counters.packed_seq_params", {}) for e in ev}
         ok = len(ps) == 4 and all(v.get("thd", 0) > 0 and set(v) == {"thd"} for v in ps.values())
         self.record("runtime.thd", ok, ps, "packed THD microbatches only")
+        if self.arm == "isoexec":
+            # the receipt the trainer's ActorTPReducer recorded at prepare (providers.TRANSPORT_RECEIPTS): "tree" is
+            # the symmetric-memory tree, "all_gather:<reason>" the NCCL form the group fell back to
+            tp = {dig(e, "grid.rank"): dig(e, "transports.tp_reducer") for e in ev}
+            ok = len(tp) == 4 and all(v and set(v.values()) == {"tree"} for v in tp.values())
+            self.record("runtime.tp_reducer_tree", ok, tp,
+                        "the trainer's V4.1 TP reducer receipt is \"tree\" for every group on all 4 ranks")
 
     def proc_checks(self):
         procs = list(self.ev.procs.values())
@@ -898,13 +906,24 @@ def accept(a) -> int:
         differing = sum(int(g[1]) for g in audit)
         rec("isoexec.zero_differing_tokens", audit and differing == 0, f"{differing} of "
             f"{sum(int(g[2]) for g in audit)} over {len(audit)} audited steps", "0 differing")
-        bad = [l.strip()[:200] for l in log.splitlines()
-               if re.search(r"refus|PIK fallback|falls? back|fallback to", l, re.IGNORECASE)
-               and "isoexec" in l.lower()]
-        rec("isoexec.no_refusal_or_fallback", not bad, bad[:5] or "none", "no refusal or fallback line")
+        # every transport verdict IsoExec logs (engine and trainer): the form each symmetric-memory fast path and
+        # pik's tree all-reduce took. Records are matched anywhere in the text (two processes may share a line).
+        verdicts = {}
+        for kind, pattern, good in TRANSPORT_VERDICTS:
+            for m in re.finditer(pattern, log):
+                verdicts.setdefault(kind, {}).setdefault(m.group("form"), 0)
+                verdicts[kind][m.group("form")] += 1
+        bad = {k: {f: n for f, n in forms.items() if not re.fullmatch(good, f)}
+               for k, forms in verdicts.items()}
+        bad = {k: v for k, v in bad.items() if v}
+        rec("isoexec.transport_verdicts", "tp_reducer" in verdicts and not bad,
+            dict(verdicts=verdicts, not_symmetric=bad),
+            "every TP reducer verdict the symmetric-memory tree, every EP exchange MegaMoE symmetric memory, every "
+            "pik P2P peer verdict ADMITTED, every pik TRANSPORT RESOLVED p2p with 0 NCCL calls and 0 fallbacks")
         receipts = sorted((run / "receipts").glob("trainer-ep-grad-sum-rank*.json")) \
             if (run / "receipts").is_dir() else []
-        modes = sorted({json.loads(p.read_text()).get("mode") for p in receipts})
+        # ep_step_sum's per-rank receipt: {"ep_grad_sum": "per_step" | ..., "sums_per_step": N, ...}
+        modes = sorted({str(json.loads(p.read_text()).get("ep_grad_sum")) for p in receipts})
         rec("isoexec.ep_sum_receipts", len(receipts) >= 4 and modes == ["per_step"],
             dict(receipts=len(receipts), modes=modes), "4 ranks, per_step")
         before, after = run / "prebuilt-before.tsv", run / "prebuilt-after.tsv"
@@ -930,6 +949,19 @@ def accept(a) -> int:
     (run / "acceptance.json").write_text(json.dumps(out, indent=1, default=str) + "\n")
     print(f"ACCEPT VERDICT {out['verdict']}")
     return 0 if out["verdict"] == "PASS" else 1
+
+
+# IsoExec's transport verdict lines: (kind, pattern with a "form" group, the forms that are the fast path)
+_GROUP = r"for group \([0-9, ]*\)"
+TRANSPORT_VERDICTS = [
+    ("tp_reducer", rf"\[ISOEXEC-V41\] TP reducer {_GROUP}: (?P<form>symmetric-memory tree|NCCL all-gather form)",
+     r"symmetric-memory tree"),
+    ("ep_exchange", rf"\[ISOEXEC-V41\] EP exchange {_GROUP}: (?P<form>(low-bit )?(MegaMoE symmetric memory|"
+     r"fixed-order NCCL exchange))", r"(low-bit )?MegaMoE symmetric memory"),
+    ("pik_peers", rf"\[ISOEXEC-PIK\] P2P peers {_GROUP}: (?P<form>[A-Z]+)", r"ADMITTED"),
+    ("pik_resolved", r"\[ISOEXEC-[A-Z]+\] pik tree all-reduce TRANSPORT RESOLVED: (?P<form>\S+ via \S+ "
+     r"\(p2p=\d+ nccl=\d+ fallbacks=\d+\))", r"p2p via \S+ \(p2p=\d+ nccl=0 fallbacks=0\)"),
+]
 
 
 def main() -> int:
