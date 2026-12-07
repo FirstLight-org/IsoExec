@@ -4,7 +4,7 @@
 #
 #   prepare.sh data       GSM8K train/validation parquet with SkyRL's gsm8k_dataset.py -> $DATA_DIR
 #   prepare.sh manifest   the checkpoint manifest (every file, symlinks followed, bytes hashed; cached) -> prep/
-#   prepare.sh prebuilt   IsoExec's prebuilt store for this checkout under $V41_3ARM_ROOT/prebuilt/<sha12>: the torch
+#   prepare.sh prebuilt   IsoExec's prebuilt store of this isoexec/ tree, $V41_3ARM_ROOT/prebuilt/tree-<12>: the torch
 #                         extensions (CPU), the engine TP4/EP4 and trainer TP4/EP4 DeepGEMM sweep (one card, locked),
 #                         verify, the replay with compilation forbidden, the listing (exit 1 if anything is missing)
 #   prepare.sh autotune   warms native vLLM's FlashInfer autotune cache under $XDG_CACHE_HOME: one native-bf16 update
@@ -48,8 +48,8 @@ on_card() {   # on_card LOG CMD...: run on one locked card of 1 2 4 5, with a ha
 
 prebuilt() {
   local sha store labels
-  sha=$(git -C "$root" rev-parse HEAD)
-  store=${ISOEXEC_PREBUILT_DIR:-$V41_3ARM_ROOT/prebuilt/${sha:0:12}}
+  sha=$(git -C "$root" rev-parse HEAD:isoexec)       # the isoexec/ tree: a commit outside it serves the same store
+  store=${ISOEXEC_PREBUILT_DIR:-$V41_3ARM_ROOT/prebuilt/tree-${sha:0:12}}
   mkdir -p "$store"
   labels=$("$PY" -c 'from isoexec.models.deepseek_v4_1_flash.deployment import PREBUILT_LABELS; print(",".join(PREBUILT_LABELS))')
   mapfile -t sweep < <("$PY" -m isoexec.models.deepseek_v4_1_flash.deployment sweep-args "$dep")

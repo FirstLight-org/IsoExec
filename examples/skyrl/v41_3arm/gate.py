@@ -451,7 +451,7 @@ class Gate:
             if not self.native and not iso:
                 problems.append(f"pid {e.get('pid')}: isoexec not loaded")
             sk = key.get("skyrl")
-            if not engine and not under(sk, sky):
+            if (sk or not engine) and not under(sk, sky):
                 problems.append(f"pid {e.get('pid')}: skyrl from {sk}, not {sky}")
             for name in ("vllm", "megatron.core", "torch", "transformer_engine"):
                 p = key.get(name)
@@ -502,8 +502,10 @@ class Gate:
         sw = [e.get("switches", {}) for e in ev]
         gaf = sorted({json.dumps(tc.get("gradient_accumulation_fusion")) for tc in all_tcs})
         if self.native:
+            # TE's linears fuse wgrad accumulation into main_grad themselves; megatron-core's own linears refuse to
+            # build with the flag on and without their kernel, so a built model with the flag on honours it.
             kernel = {s.get("mcore_grad_accum_fusion_available") for s in sw}
-            ok = all(tc.get("gradient_accumulation_fusion") is True for tc in all_tcs) and kernel == {True}
+            ok = all(tc.get("gradient_accumulation_fusion") is True for tc in all_tcs)
             obs = dict(built=[json.loads(g) for g in gaf], mcore_kernel=sorted(kernel, key=str))
         else:
             kernel = {s.get("isoexec_wgrad_fusion_enabled") for s in sw}

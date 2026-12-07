@@ -86,8 +86,9 @@ case "$arm" in
   isoexec)
     export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=1 VLLM_USE_AOT_COMPILE=0
     export ISOEXEC_DS_FREEZE_ROUTED_EXPERTS=0 ISOEXEC_LOAD_TIMERS_DIR="$run/load-timers" ISOEXEC_RUN_RECEIPTS="$run/receipts"
-    isoexec_sha=$(git -C "$root" rev-parse HEAD)
-    export ISOEXEC_PREBUILT_DIR=${ISOEXEC_PREBUILT_DIR:-$V41_3ARM_ROOT/prebuilt/${isoexec_sha:0:12}}
+    # prepare.sh's store for this isoexec/ tree (its keys cover each kernel's sources and the toolkit)
+    isoexec_tree=$(git -C "$root" rev-parse HEAD:isoexec)
+    export ISOEXEC_PREBUILT_DIR=${ISOEXEC_PREBUILT_DIR:-$V41_3ARM_ROOT/prebuilt/tree-${isoexec_tree:0:12}}
     if ((final)); then export ISOEXEC_DG_JIT_SEAL=serve,train; fi
     capture=$("$PY" -c 'import sys; from isoexec.models.deepseek_v4_1_flash import deployment as D
 print(D.load(sys.argv[1]).trainer_max_tokens)' "$root/isoexec/models/deepseek_v4_1_flash/deploy/node1x4_gsm8k_lowbit.json")
@@ -104,7 +105,21 @@ if ((wandb)); then
     echo "no W&B key in $credentials: console logging only" >&2
   fi
 fi
-cmd=("${entry[@]}" --record-config "$run/resolved-config.json" "${overrides[@]}" "${arm_overrides[@]}" "${tracking[@]}")
+# Tests of the gate itself only (never in a final arm): V41_3ARM_GATE_TEST=override:KEY=VALUE appends an override the
+# launch record does not hold; =pythonpath:DIR puts DIR first on every process's PYTHONPATH. The gate must FAIL both.
+gate_test=()
+case "${V41_3ARM_GATE_TEST:-}" in
+  "") ;;
+  override:*) gate_test=("${V41_3ARM_GATE_TEST#override:}");;
+  pythonpath:*) export PYTHONPATH="${V41_3ARM_GATE_TEST#pythonpath:}:$PYTHONPATH";;
+  *) echo "V41_3ARM_GATE_TEST must be override:KEY=VALUE or pythonpath:DIR" >&2; exit 2;;
+esac
+if [[ -n ${V41_3ARM_GATE_TEST:-} ]]; then
+  ((final)) && { echo "a final arm takes no gate test" >&2; exit 2; }
+  echo "GATE TEST: deliberately misaligned launch ($V41_3ARM_GATE_TEST)" | tee "$run/gate-test.txt"
+fi
+cmd=("${entry[@]}" --record-config "$run/resolved-config.json" "${overrides[@]}" "${arm_overrides[@]}" "${tracking[@]}"
+     "${gate_test[@]}")
 printf '%s\n' "${cmd[@]}" > "$run/command.txt"
 if ((dry)); then
   set +e
