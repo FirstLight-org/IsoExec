@@ -150,11 +150,20 @@ def pending_keys(launch: dict) -> dict[str, str]:
     return out
 
 
-def is_spec_key(key: str, spec_cfg_keys: set) -> bool:
+# Built TransformerConfig fields IsoExec's own modules honour (the gate asserts them in every arm); its other megatron-
+# core flags (fusions, router bias rate) select megatron-core kernels its modules do not run.
+ISOEXEC_TC = re.compile(r"tc\.(sequence_parallel|recompute_(granularity|method|num_layers)|mlp_chunks_for_training"
+                        r"|tensor_model_parallel_size|expert_model_parallel_size|expert_tensor_parallel_size"
+                        r"|pipeline_model_parallel_size|context_parallel_size)")
+
+
+def is_spec_key(key: str, spec_cfg_keys: set, pair=()) -> bool:
     if key.startswith("cfg.") and key[4:] in spec_cfg_keys:
         return True
     if key.startswith("wcfg.") and ("trainer." + key[5:]) in spec_cfg_keys:
         return True
+    if key.startswith("tc.") and "isoexec" in pair:
+        return bool(ISOEXEC_TC.fullmatch(key))
     if key.startswith("tc.") and FLAG_FIELD.search(key[3:]):
         return True
     if key.startswith("engine.") and key[7:] in ENGINE_SPEC:
@@ -174,7 +183,7 @@ def classify(key, pair, pend, spec_cfg_keys):
         if re.fullmatch(pattern, match_key) or re.fullmatch(pattern, key):
             if arms is None and "isoexec" in pair or arms is not None and set(arms) == set(pair):
                 return cls, reason
-    if is_spec_key(key, spec_cfg_keys):
+    if is_spec_key(key, spec_cfg_keys, pair):
         return "c", "a setting the SPEC fixes differs"
     if "isoexec" in pair:
         for pattern, cls, reason, arms in spec.BROAD:

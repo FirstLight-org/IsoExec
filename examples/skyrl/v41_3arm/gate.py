@@ -510,11 +510,23 @@ class Gate:
             ok = all(tc.get("gradient_accumulation_fusion") is True for tc in all_tcs)
             obs = dict(built=[json.loads(g) for g in gaf], mcore_kernel=sorted(kernel, key=str))
         else:
+            # IsoExec's modules do not read megatron-core's flag (its model config hard-codes it off); its weight-
+            # gradient accumulation fusion is ISOEXEC_WGRAD_FUSION, resolved in the trainer process. The requested
+            # setting is the worker config's kwarg (refused by IsoExec's admission today: a pending relaxation).
             kernel = {s.get("isoexec_wgrad_fusion_enabled") for s in sw}
-            ok = all(tc.get("gradient_accumulation_fusion") is True for tc in all_tcs) and kernel == {True}
-            obs = dict(built=[json.loads(g) for g in gaf], isoexec_wgrad_fusion=sorted(kernel, key=str))
-        self.record("trainer.gradient_accumulation_fusion", ok, obs, "on (built flag and its kernel)")
-        every("moe_router_bias_update_rate", 0.0, "trainer.router_bias_frozen")
+            asked = {dig(e, "skyrl_cfg.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion")
+                     for e in ev}
+            ok = kernel == {True} and asked == {True}
+            obs = dict(requested=sorted(asked, key=str), isoexec_wgrad_fusion=sorted(kernel, key=str),
+                       built_megatron_flag=[json.loads(g) for g in gaf])
+        self.record("trainer.gradient_accumulation_fusion", ok, obs, "on (requested and resolved in the trainer)")
+        # The router bias moves only where megatron-core's router updates it: expert bias enabled and a nonzero rate.
+        bias = sorted({json.dumps([tc.get("moe_router_enable_expert_bias"), tc.get("moe_router_bias_update_rate")])
+                       for tc in all_tcs})
+        updates = [json.loads(b) for b in bias if json.loads(b)[0] and json.loads(b)[1] not in (0, 0.0, None)]
+        self.record("trainer.router_bias_frozen", not updates,
+                    dict(enable_expert_bias_and_update_rate=[json.loads(b) for b in bias]),
+                    "no TransformerConfig updates the expert bias (rate 0 where it is enabled)")
         census = [e.get("params", {}) for e in ev]
         rb = sum(dig(c, "by_category.router_bias.trainable", 0) or 0 for c in census)
         self.record("trainer.router_bias_not_trained", rb == 0, f"{rb} trainable router-bias elements", 0)
