@@ -71,7 +71,6 @@ def main():
         # the trainer refuses EP > 1 without them.
         "trainer.policy.megatron_config.ddp_config.grad_reduce_in_fp32": True,
         "trainer.policy.megatron_config.ddp_config.overlap_grad_reduce": False,
-        "trainer.policy.megatron_config.empty_cuda_cache": True,
         "trainer.policy.optimizer_config.lr": 1e-6,
         "trainer.policy.optimizer_config.max_grad_norm": 1.0,
         "trainer.gradient_checkpointing": True,
@@ -119,14 +118,21 @@ def main():
     worker_env = {name: os.environ[name] for name in WORKER_ENV if name in os.environ}
     config["trainer.extra_runtime_env_vars"] = worker_env
     if args.native:
-        # Native SkyRL's V4.1 Megatron settings: the stock MoE layer (grouped GEMM, all-to-all dispatch), selective
-        # recompute, sequences padded per microbatch (remove_microbatch_padding=false).
+        # Native SkyRL's V4.1 Megatron settings: the stock MoE layer (grouped GEMM, all-to-all dispatch, the bridge's
+        # fused permute), sequences padded per microbatch (remove_microbatch_padding=false). A stock baseline:
+        # - no recomputation: trainer.gradient_checkpointing=false clears the recompute fields in SkyRL's worker,
+        #   so the selective list (moe, mhc, layernorm) never applied; the fields say so now;
+        # - the router's selection biases frozen (no aux-loss-free bias update), as IsoExec's trained set keeps them;
+        # - gradient accumulation fusion off under fake quantization (its straight-through weights need it off); the
+        #   launcher turns it on for V41_NATIVE_PRECISION=bf16 (APEX fused_weight_gradient_mlp_cuda), as IsoExec fuses
+        #   its own wgrad accumulation (ISOEXEC_WGRAD_FUSION).
         native = {
             "mtp_num_layers": 0, "moe_grouped_gemm": True, "moe_token_dispatcher_type": "alltoall",
-            "transformer_config_kwargs.recompute_granularity": "selective",
-            "transformer_config_kwargs.recompute_modules": ["moe", "mhc", "layernorm"],
+            "transformer_config_kwargs.recompute_granularity": None,
+            "transformer_config_kwargs.recompute_modules": None,
             "transformer_config_kwargs.recompute_method": None, "transformer_config_kwargs.recompute_num_layers": None,
             "transformer_config_kwargs.mlp_chunks_for_training": 64,
+            "transformer_config_kwargs.moe_router_bias_update_rate": 0.0,
             "transformer_config_kwargs.gradient_accumulation_fusion": False,
             "transformer_config_kwargs.disable_parameter_transpose_cache": True,
             "transformer_config_kwargs.deterministic_mode": False,

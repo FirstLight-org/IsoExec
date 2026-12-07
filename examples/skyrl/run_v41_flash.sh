@@ -61,6 +61,12 @@ util=${V41_ENGINE_UTIL:-0.8}
 # straight-through backward (SKYRL_DSV41_FAKE_QUANT=vllm_sm100: vLLM 0.33's SM100 formats, blocks and scale rules at
 # every quantization point, zanderjiang/SkyRL v41-lowbit-e2e-skyrl at or after 6639a4dc).
 native_fake_quant=vllm_sm100
+# Site override V41_NATIVE_PRECISION: fake_quant (default: the recipe above) or bf16 (native trains its BF16 decode of
+# the release without fake quantization, a plain stock baseline: its trainer log probabilities then do not follow the
+# engine's low-bit formats, and Megatron's fused wgrad accumulation, which the fake quantization's straight-through
+# weights forbid, is on as in the GLM pair). Both arms record it in their settings; the report labels the comparison.
+native_precision=${V41_NATIVE_PRECISION:-fake_quant}
+case $native_precision in fake_quant|bf16) ;; *) echo "V41_NATIVE_PRECISION must be fake_quant or bf16" >&2; exit 2;; esac
 py="$RUNTIME/venv/bin/python"
 export PYTHONPATH="$root:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_HOME PATH="$CUDA_HOME/bin:$PATH"
@@ -91,13 +97,18 @@ if [[ $mode == native ]]; then
   while IFS= read -r name; do unset "$name"; done < <(compgen -e | grep '^ISOEXEC_' || true)
   unset VLLM_ISOEXEC_REGISTERED VLLM_BATCH_INVARIANT VLLM_PLUGINS
   unset VLLM_USE_V2_MODEL_RUNNER VLLM_USE_BREAKABLE_CUDAGRAPH VLLM_USE_AOT_COMPILE
-  if [[ $native_fake_quant == PLACEHOLDER* && ${#validate[@]} -eq 0 ]]; then
-    echo "native_fake_quant is still the placeholder: fill in native SkyRL's SKYRL_DSV41_FAKE_QUANT recipe value" >&2
-    exit 2
-  fi
-  export SKYRL_DSV41_FAKE_QUANT=$native_fake_quant
   extra=(--native)
   arm_overrides=()
+  if [[ $native_precision == bf16 ]]; then
+    unset SKYRL_DSV41_FAKE_QUANT
+    arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion=true)
+  else
+    if [[ $native_fake_quant == PLACEHOLDER* && ${#validate[@]} -eq 0 ]]; then
+      echo "native_fake_quant is still the placeholder: fill in native SkyRL's SKYRL_DSV41_FAKE_QUANT recipe value" >&2
+      exit 2
+    fi
+    export SKYRL_DSV41_FAKE_QUANT=$native_fake_quant
+  fi
   # megatron-core's MoE layer trains at TP > 1 only with sequence parallelism (moe_layer.py)
   if ((trainer_tp > 1)); then
     arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel=true)
@@ -177,8 +188,8 @@ else
     exit 1
   }
   config="$run/resolved-config.json"
-  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d,"engine_gpu_memory_utilization":%s}' \
-    "$steps" "$prompts" "$samples" "$response" "$token_budget" "$util")
+  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d,"engine_gpu_memory_utilization":%s,"native_precision":"%s"}' \
+    "$steps" "$prompts" "$samples" "$response" "$token_budget" "$util" "$native_precision")
   pinned=(--expect-isoexec-commit "${PINNED_ISOEXEC_COMMIT:-}" --expect-skyrl-commit "${PINNED_SKYRL_COMMIT:-}")
   if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then pinned+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
   "${record[@]}" inputs --run "$run" --arm "$mode" --profile "$profile" --root "$root" --checkpoint "$CKPT" \
