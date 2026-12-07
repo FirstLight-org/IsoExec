@@ -84,6 +84,8 @@ unset SKYRL_DSV41_FAKE_QUANT VLLM_USE_V2_MODEL_RUNNER VLLM_USE_BREAKABLE_CUDAGRA
 unset VLLM_ISOEXEC_REGISTERED VLLM_BATCH_INVARIANT VLLM_PLUGINS ISOEXEC_DG_JIT_SEAL ISOEXEC_PREBUILT_ONLY
 entry=("$PY" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DATA_DIR")
 arm_overrides=()
+# provenance checks the pinned IsoExec commit in every arm, after the native arms drop every ISOEXEC_ variable
+isoexec_pin=${ISOEXEC_PIN:-}
 case "$arm" in
   native-bf16|native-fq)
     while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep '^ISOEXEC_' || true)
@@ -141,7 +143,7 @@ fi
 
 # ---------------------------------------------------------------------------------------------- provenance
 pins=()
-[[ -n ${ISOEXEC_PIN:-} ]] && pins+=(--expect-isoexec "$ISOEXEC_PIN")
+[[ -n $isoexec_pin ]] && pins+=(--expect-isoexec "$isoexec_pin")
 [[ -n ${SKYRL_PIN:-} ]] && pins+=(--expect-skyrl "$SKYRL_PIN")
 pins+=(--expect-manifest "${CKPT_MANIFEST:?env.sh sets the expected checkpoint manifest}")
 CUDA_VISIBLE_DEVICES= "$PY" "$here/provenance.py" record --run "$run" --arm "$arm" --root "$root" --skyrl "$SKYRL_SRC" \
