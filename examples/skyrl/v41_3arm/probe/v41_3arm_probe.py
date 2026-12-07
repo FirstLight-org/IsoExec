@@ -343,34 +343,82 @@ def _bump(group, key):
         bucket[key] = bucket.get(key, 0) + 1
 
 
-def _patch_megatron_worker(mod) -> None:
-    for cls_name, role in (("MegatronPolicyWorkerBase", "policy"), ("MegatronRefWorkerBase", "ref")):
-        cls = getattr(mod, cls_name, None)
-        if cls is None or getattr(cls.init_model, "_v41_probe", False):
-            continue
-        original = cls.init_model
+def _install(cls, name, wrapper, original) -> None:
+    """Put ``wrapper`` on ``cls`` as ``name``, named where it now lives (``cls.__module__``, ``<cls>.<name>``), so a
+    pickler finds it by reference. Ray exports an actor class by value with the functions it cannot find by name, and
+    the wrapped original (no longer reachable under its own name) would drag its module's globals along, e.g. SkyRL's
+    loguru logger, whose queue of an enqueue=True sink refuses pickling."""
+    wrapper._v41_probe = True
+    wrapper.__wrapped__ = original
+    wrapper.__module__ = cls.__module__
+    wrapper.__name__ = name
+    wrapper.__qualname__ = f"{cls.__qualname__}.{name}"
+    wrapper.__doc__ = getattr(original, "__doc__", None)
+    setattr(cls, name, wrapper)
 
-        def init_model(self, *args, _original=original, _role=role, **kwargs):
-            result = _original(self, *args, **kwargs)
-            _guarded("trainer_built", lambda: _dump_trainer(self, _role))
+
+_WORKER_ROLES = {"MegatronPolicyWorkerBase": "policy", "MegatronRefWorkerBase": "ref"}
+
+
+def _worker_role(cls):
+    for base in getattr(cls, "__mro__", ()):
+        if base.__name__ in _WORKER_ROLES and "megatron_worker" in base.__module__:
+            return _WORKER_ROLES[base.__name__]
+    return None
+
+
+def _patch_worker_class(cls) -> None:
+    """Wrap a SkyRL Megatron worker class's init_model (and the policy's forward_backward) before Ray makes it an
+    actor class. Ray captures every method when ray.remote runs (its tracing wrappers close over them) and pickles
+    them with the actor class: a method replaced afterwards would be bypassed in the worker, and the replaced
+    original, no longer reachable by name, would be pickled by value with its module's globals (SkyRL's loguru
+    logger and its queue). Wrappers are named where they live, so they pickle by reference; nested calls (a subclass
+    calling super()) record once, from the outermost."""
+    role = _worker_role(cls)
+    if role is None:
+        return
+    names = ("init_model", "forward_backward") if role == "policy" else ("init_model",)
+    for name in names:
+        original = getattr(cls, name, None)
+        if original is None or getattr(original, "_v41_probe", False) and name not in vars(cls):
+            continue                     # inherited from a class already wrapped
+        if getattr(vars(cls).get(name), "_v41_probe", False):
+            continue                     # this class's own method is already wrapped
+
+        def wrapper(self, *args, _original=original, _name=name, _role=role, **kwargs):
+            depth = self.__dict__.get(f"_v41_depth_{_name}", 0)
+            self.__dict__[f"_v41_depth_{_name}"] = depth + 1
+            try:
+                result = _original(self, *args, **kwargs)
+            finally:
+                self.__dict__[f"_v41_depth_{_name}"] = depth
+            if depth == 0:
+                if _name == "init_model":
+                    _guarded("trainer_built", lambda: _dump_trainer(self, _role))
+                else:
+                    _fb_calls[0] += 1
+                    if _fb_calls[0] <= 2:
+                        call = _fb_calls[0]
+                        _guarded("train_runtime", lambda: _dump_runtime(self, call))
             return result
 
-        init_model._v41_probe = True
-        cls.init_model = init_model
-    cls = getattr(mod, "MegatronPolicyWorkerBase", None)
-    if cls is not None and not getattr(cls.forward_backward, "_v41_probe", False):
-        original_fb = cls.forward_backward
+        _install(cls, name, wrapper, original)
 
-        def forward_backward(self, *args, _original=original_fb, **kwargs):
-            result = _original(self, *args, **kwargs)
-            _fb_calls[0] += 1
-            if _fb_calls[0] <= 2:
-                call = _fb_calls[0]
-                _guarded("train_runtime", lambda: _dump_runtime(self, call))
-            return result
 
-        forward_backward._v41_probe = True
-        cls.forward_backward = forward_backward
+def _patch_ray_actor(mod) -> None:
+    original = getattr(mod, "_make_actor", None)
+    if original is None or getattr(original, "_v41_probe", False):
+        return
+
+    def _make_actor(cls, *args, **kwargs):
+        _guarded("ray_actor_patch", lambda: _patch_worker_class(cls))
+        return original(cls, *args, **kwargs)
+
+    _make_actor._v41_probe = True
+    _make_actor.__wrapped__ = original
+    _make_actor.__module__ = mod.__name__
+    _make_actor.__qualname__ = _make_actor.__name__ = "_make_actor"
+    mod._make_actor = _make_actor
 
 
 def _count_calls(owner, attr, label):
@@ -413,8 +461,7 @@ def _patch_packed_seq_params(mod) -> None:
         original(self, *args, **kwargs)
         _bump("packed_seq_params", str(getattr(self, "qkv_format", None)))
 
-    __init__._v41_probe = True
-    cls.__init__ = __init__
+    _install(cls, "__init__", __init__, original)
 
 
 # ---------------------------------------------------------------------------------------------------- engine
@@ -443,8 +490,7 @@ def _patch_engine_core(mod) -> None:
             vllm_config=_plain(vllm_config), kv_cache=_kv_summary(result))))
         return result
 
-    _initialize_kv_caches._v41_probe = True
-    cls._initialize_kv_caches = _initialize_kv_caches
+    _install(cls, "_initialize_kv_caches", _initialize_kv_caches, original)
 
 
 def _engine_worker_record(worker) -> dict:
@@ -480,8 +526,7 @@ def _patch_gpu_worker(mod) -> None:
             _guarded("engine_worker", lambda: write("engine_worker", _engine_worker_record(self)))
             return result
 
-        compile_or_warm_up_model._v41_probe = True
-        cls.compile_or_warm_up_model = compile_or_warm_up_model
+        _install(cls, "compile_or_warm_up_model", compile_or_warm_up_model, original)
     for name in ("update_weights", "finish_weight_update"):
         original = getattr(cls, name, None)
         if original is None or getattr(original, "_v41_probe", False):
@@ -496,8 +541,7 @@ def _patch_gpu_worker(mod) -> None:
                     cuda_uuid=_grid().get("cuda_uuid"))))
             return result
 
-        sync._v41_probe = True
-        setattr(cls, name, sync)
+        _install(cls, name, sync, original)
     for name in ("sleep", "wake_up"):
         original = getattr(cls, name, None)
         if original is None or getattr(original, "_v41_probe", False):
@@ -511,13 +555,12 @@ def _patch_gpu_worker(mod) -> None:
                 call=_name, level=_plain(level), tags=_plain(tags), rank=getattr(self, "rank", None))))
             return result
 
-        method._v41_probe = True
-        setattr(cls, name, method)
+        _install(cls, name, method, original)
 
 
 # ---------------------------------------------------------------------------------------------------- install
 TARGETS = {
-    "skyrl.backends.skyrl_train.workers.megatron.megatron_worker": _patch_megatron_worker,
+    "ray.actor": _patch_ray_actor,
     "megatron.core.tensor_parallel.random": _patch_mcore_random,
     "megatron.core.packed_seq_params": _patch_packed_seq_params,
     "transformer_engine.pytorch.distributed": _patch_te_checkpoint,
