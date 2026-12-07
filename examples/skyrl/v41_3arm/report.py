@@ -438,6 +438,12 @@ def main() -> int:
     for arm in arms:
         d = data[arm]
         L.append(f"| {arm} | {d['gate']} | {d['accept']} | {d['final']} | {', '.join(d['pending']) or '-'} |")
+    aside = sorted(d for d in root.iterdir() if d.is_dir() and d.name.split(".", 1)[0] in spec.ARMS and "." in d.name)
+    if aside:
+        L += ["", "## Runs set aside", "", "| run | cause |", "|---|---|"]
+        for d in aside:
+            cause = (d / "CAUSE.txt").read_text().strip() if (d / "CAUSE.txt").is_file() else "no CAUSE.txt"
+            L.append(f"| `{d.name}` | {' '.join(cause.split())} |")
     L += ["", "## Model slice", "", spec.SLICE_NOTE, "",
           f"Pinned: `{spec.CHECKPOINT}`, manifest `{spec.CHECKPOINT_MANIFEST}`.", "",
           "| arm | checkpoint | manifest | pinned |", "|---|---|---|---|"]
