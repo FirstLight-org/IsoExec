@@ -318,6 +318,7 @@ class V41Layer(_StageMember, Component):
         self.expert_path = None           # the expert execution the last forward took (set by the MoE seam)
         self.padded_rows = None           # trainer: the rows its kernels are warmed to (warm_trainer_kernels); a
         #                                   packed forward's padded view above it attends in runs (training.SequenceRows)
+        self.mlp_chunks = 1               # trainer: Megatron's mlp_chunks_for_training (set_mlp_chunks)
         self._graph_reads = None          # (name, address, shape, dtype) of the parameters graphs read in place
         self._graph_slots = ()            # (name, owner's parameter dict, leaf, parameter, address) of the same
         self._packed = None               # engine: (gate_up, down, anchors) of ``packed_experts`` (see there)
@@ -361,6 +362,17 @@ class V41Layer(_StageMember, Component):
 
     def sequence_parallel_outputs(self) -> tuple[int, ...]:
         return _CARRY_OUTPUTS               # the carry; the produced cross-row state stays whole
+
+    def set_mlp_chunks(self, chunks: int) -> bool:
+        """Training mode on the trainer: the forward's experts of each call run over exactly ``chunks`` row pieces
+        (``providers._lowbit_train_moe``: one MegaMoE call or exchange per piece on every EP rank, empty pieces
+        included, at the width agreed once for the call); the router and the backward run once per call, so each
+        row's output and the gradients are unchanged."""
+        if not self.lowbit:
+            raise PlacementError(f"{self.site}: mlp_chunks_for_training needs the low-bit recipe's trainer MoE "
+                                 f"(the {self.recipe} recipe's does not chunk)")
+        self.mlp_chunks = int(chunks)
+        return True
 
     def sequence_partial_parameters(self) -> tuple[str, ...]:
         """Under SP the row-wise tensors (the mHC mixers, the norms, Engram) see this rank's chunk; the attention's

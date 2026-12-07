@@ -115,6 +115,15 @@ class Component(nn.Module):
         (``compiler/realization/sp.prepare_sequence_parallel_graph``)."""
         return None
 
+    def set_mlp_chunks(self, chunks: int) -> bool:
+        """Megatron's ``mlp_chunks_for_training`` (> 1): run this component's MLP / experts over exactly ``chunks``
+        token chunks per call in training mode, the same count on every rank (an EP exchange per chunk), each token's
+        output unchanged. Returns True when this component runs an MLP that it chunks; the default (none) False. The
+        trainer refuses the setting for a stage with an MLP or MoE that does not chunk
+        (``runtimes/megatron/_binding.set_mlp_chunks``)."""
+        del chunks
+        return False
+
     def validate_tensor_plan(self) -> None:
         """Validate owner-specific global structure before PP cutting or EP pruning."""
 

@@ -86,3 +86,49 @@ def test_sp_is_admitted_on_the_trainer_with_ep_only():
     for refused in (placement(2, 0, 1, 0, "trainer"), placement(2, 0, 2, 0, "engine")):
         with pytest.raises(Refusal, match="sequence parallelism"):
             admit(cfg, replace(refused, sp=True), "decoder.blocks.0")
+
+
+def test_mlp_chunks_split_the_forward_experts_into_exactly_n_calls(monkeypatch):
+    """``lowbit_training.experts_with_outputs(parts=n)``: exactly n pieces (``tensor_split``'s sizes), each at
+    ``ceil(width / n)`` rows; an empty piece is still called at EP > 1 (every rank enters every exchange) and skipped
+    at EP 1; ``parts = 1`` is the unchunked call sequence (workspace chunks of ``width``)."""
+    from types import SimpleNamespace
+
+    from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
+    assert [hi - lo for lo, hi in LT.pieces(10, 4)] == [t.shape[0] for t in torch.arange(10).tensor_split(4)]
+    assert LT.pieces(5, 8) == [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 5), (5, 5), (5, 5)]
+    calls = []
+
+    def experts(ws, x, ids, w, packed, *, limit, width):
+        calls.append((x.shape[0], width))
+        ws.last = x
+        out = torch.zeros((max(width, x.shape[0]), x.shape[1]), dtype=x.dtype)
+        out[:x.shape[0]] = x * 2
+        return out
+    monkeypatch.setattr(LT.ml, "experts", experts)
+    monkeypatch.setattr(LT.ml, "expert_outputs", lambda ws, take: ws.last[:take].unsqueeze(0))
+    ws = SimpleNamespace(hidden=2, top_k=1, cap=4, world=2)
+    x = torch.arange(10.0).view(5, 2).to(torch.bfloat16)
+    ids, w = torch.zeros((5, 2), dtype=torch.int32), torch.zeros((5, 2))
+    y, ye = LT.experts_with_outputs(ws, x, ids, w, None, limit=1.0, width=7, parts=8)
+    assert torch.equal(y, x * 2) and torch.equal(ye[0], x)
+    assert calls == [(1, 1)] * 5 + [(0, 1)] * 3
+    calls.clear()
+    ws.world = 1
+    assert torch.equal(LT.experts_with_outputs(ws, x, ids, w, None, limit=1.0, parts=8)[0], x * 2)
+    assert calls == [(1, 1)] * 5
+    calls.clear()
+    assert torch.equal(LT.experts_with_outputs(ws, x, ids, w, None, limit=1.0, width=7)[0], x * 2)
+    assert calls == [(4, 4), (1, 4)]
+
+
+def test_mlp_chunks_are_refused_for_a_stage_whose_mlp_does_not_chunk():
+    from torch import fx, nn
+
+    from isoexec.runtimes.megatron._binding import set_mlp_chunks
+    module = fx.GraphModule(nn.Module(), fx.Graph())
+    assert set_mlp_chunks(module, 1) == 1
+    with pytest.raises(ValueError, match="no chunked MLP"):
+        set_mlp_chunks(module, 64)
+    with pytest.raises(ValueError, match="positive int"):
+        set_mlp_chunks(module, 0)

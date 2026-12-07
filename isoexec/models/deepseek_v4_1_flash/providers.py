@@ -590,21 +590,28 @@ def _lowbit_train_moe(block, rows, seq=None):
     into the BF16 masters, ``lowbit_masters``), on the transport the row prepared after the load
     (``V41Layer.prepare_trainer_execution``) and with the engine's rule: EP = 1 the single-rank workspace; EP > 1 a call
     of at most ``REPLICATED_ROWS`` rows that every EP rank holds whole on the replicated-input workspace, else this
-    rank's canonical home slice (the TP homes, or its own rows when partitioned) on the group's dispatch workspace or,
-    where the admission refused one (several hosts), the fixed-order exchange. Every transport gives the same bits.
-    The choice is group-agreed: the workspaces are fixed at preparation, the replicated-input one exists only where
-    every rank holds every row, and its row count is checked across the group (``_replicated_row_count``). Both group
-    agreements (that count, and the dispatch workspace's width) run once per forward (``_per_forward``)."""
+    rank's canonical home slice (the TP homes, or its own rows when partitioned: TP 1 or SP) on the group's dispatch
+    workspace or, where the admission refused one (several hosts), the fixed-order exchange. Every transport gives the
+    same bits. The choice is group-agreed: the workspaces are fixed at preparation, the replicated-input one exists only
+    where every rank holds every row, and its row count is checked across the group (``_replicated_row_count``). Both
+    group agreements (that count, and the dispatch workspace's width) run once per forward (``_per_forward``).
+
+    In training mode with ``mlp_chunks_for_training`` (``block.mlp_chunks`` > 1) the forward's experts run over exactly
+    that many pieces of the rows each rank feeds (``lowbit_training`` ``parts``): the same number of MegaMoE calls or
+    exchanges on every EP rank, empty pieces included, each at ``ceil(width / chunks)`` rows, which covers every rank's
+    piece; the replicated-input transport (one call) is not taken. The router and the backward run once per call, so
+    the forward bits and the gradients are those of one chunk."""
     from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
     from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
     ep, gate = block.ep, block.ffn.gate
     gate_up, down = block.lowbit_masters()
     kw = dict(_kw(block.cfg), codes=block.lowbit_codes())
     p = block.lowbit_experts()
+    n = getattr(block, "mlp_chunks", 1) if getattr(block, "training", False) else 1
     if ep.size == 1:
         block.expert_path = "mega_lowbit"
         ws = prepare_expert_workspace(None, rows.device, block.cfg, lowbit=True)
-        return LT.moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ws, **kw)
+        return LT.moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ws, parts=n, **kw)
     import torch.distributed as dist
 
     from isoexec.ops.collectives.parallel_autograd import gather_home_rows, scatter_home_rows
@@ -612,9 +619,9 @@ def _lowbit_train_moe(block, rows, seq=None):
     homes = ep.home
     home_size, home_group = (ep.size, ep.group) if homes is None else (homes.size, homes.group)
     spans = home_rows(rows.shape[0], home_size)
-    if (ep.mega_replicated is not None
+    if (ep.mega_replicated is not None and n == 1
             and 1 <= _per_forward(seq, ("replicated rows", id(ep.group)), rows.shape[0],
-                                  lambda n: _replicated_row_count(n, ep.group, rows.device)) <= ml.REPLICATED_ROWS):
+                                  lambda m: _replicated_row_count(m, ep.group, rows.device)) <= ml.REPLICATED_ROWS):
         block.expert_path = "mega_lowbit_replicated"
         return LT.ep_moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ep.mega_replicated,
                                       homes=(spans, dist.get_rank(home_group), home_group), **kw)
@@ -625,8 +632,8 @@ def _lowbit_train_moe(block, rows, seq=None):
     home = rows if ep.partitioned else scatter_home_rows(rows, spans, home_group)
     if ep.mega is not None:
         kw["width"] = _per_forward(seq, ("width", id(ep.group)), home.shape[0],
-                                   lambda n: LT._agreed_width(n, ep.group, home.device))
-    y = LT.ep_moe_train_lowbit(home, gate.weight, gate.bias, gate_up, down, p, ws, **kw)
+                                   lambda m: LT._agreed_width(m, ep.group, home.device))
+    y = LT.ep_moe_train_lowbit(home, gate.weight, gate.bias, gate_up, down, p, ws, parts=n, **kw)
     return y if ep.partitioned else gather_home_rows(y, spans, home_group)
 
 

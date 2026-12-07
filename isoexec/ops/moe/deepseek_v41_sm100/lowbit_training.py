@@ -169,23 +169,45 @@ def _zero_grads(ctx, device):
     return torch.zeros(gs, dtype=gd, device=device), torch.zeros(ds, dtype=dd, device=device)
 
 
-def experts_with_outputs(ws, x, ids, weights, packed, *, limit, width=None):
+def pieces(n: int, parts: int) -> list[tuple[int, int]]:
+    """The row ranges of ``n`` rows in exactly ``parts`` consecutive pieces (``Tensor.tensor_split``: the first
+    ``n % parts`` one row longer, empty pieces when ``parts > n``)."""
+    if parts < 1:
+        raise ValueError(f"parts must be >= 1, got {parts}")
+    q, r = divmod(n, parts)
+    out, lo = [], 0
+    for i in range(parts):
+        hi = lo + q + (i < r)
+        out.append((lo, hi))
+        lo = hi
+    return out
+
+
+def experts_with_outputs(ws, x, ids, weights, packed, *, limit, width=None, parts=1):
     """``mega_lowbit.experts`` over ``x [n, H]`` (one call per workspace chunk; every EP rank passes the same
     ``width``), returning ``(y [n, H] bf16, y_e [k, n, H] bf16)``: the output and each routed slot's unweighted BF16
-    expert output, copied from the combine buffer after each chunk (``expert_outputs``)."""
+    expert output, copied from the combine buffer after each chunk (``expert_outputs``).
+
+    ``parts`` (Megatron's ``mlp_chunks_for_training``): the rows run as exactly that many consecutive pieces
+    (``pieces``), each at ``ceil(width / parts)`` rows, so every EP rank makes the same calls, an empty piece included
+    (at EP 1 an empty piece is skipped). Each row's bits are those of one call."""
     n, H, k = x.size(0), ws.hidden, ws.top_k
     width = n if width is None else int(width)
     y = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
     ye = torch.empty((k, n, H), dtype=torch.bfloat16, device=x.device)
-    start = 0
-    for per in chunks(width, ws.cap):
-        take = max(0, min(n, start + per) - start)
-        sl = slice(start, start + take)
-        out = ml.experts(ws, x[sl], ids[sl], weights[sl], packed, limit=limit, width=per)
-        if take:
-            y[sl].copy_(out[:take])
-            ye[:, sl].copy_(ml.expert_outputs(ws, take)[:k])
-        start += per
+    per_piece = -(-width // parts)
+    for lo, hi in pieces(n, parts):
+        if parts > 1 and lo == hi and ws.world == 1:
+            continue
+        start = lo
+        for per in chunks(per_piece, ws.cap):
+            take = max(0, min(hi, start + per) - start)
+            sl = slice(start, start + take)
+            out = ml.experts(ws, x[sl], ids[sl], weights[sl], packed, limit=limit, width=per)
+            if take:
+                y[sl].copy_(out[:take])
+                ye[:, sl].copy_(ml.expert_outputs(ws, take)[:k])
+            start += per
     return y, ye
 
 
@@ -232,13 +254,13 @@ def _check(x, gate_up, down, packed, ws, codes, transports=(ml.Workspace,)):
 class _LowbitTrain(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, router_w, bias, gate_up, down, cfg):
-        packed, ws, top_k, routed_scale, limit, renorm, codes = cfg
+        packed, ws, top_k, routed_scale, limit, renorm, codes, parts = cfg
         T, H = x.shape
         with torch.no_grad():
             x = x.contiguous()
             if T:
                 ids, w, logits = route(x, router_w, bias, top_k=top_k, routed_scale=routed_scale, renorm=renorm)
-                y, ye = experts_with_outputs(ws, x, ids, w, packed, limit=limit)
+                y, ye = experts_with_outputs(ws, x, ids, w, packed, limit=limit, parts=parts)
             else:
                 ids = w = logits = ye = None
                 y = x.new_empty((0, H))
@@ -279,14 +301,15 @@ class _LowbitTrain(torch.autograd.Function):
 
 
 def moe_train_lowbit(x, router_w, bias, gate_up, down, packed, ws, *, codes, top_k, routed_scale, limit,
-                     renorm=RENORM):
+                     renorm=RENORM, parts=1):
     """EP = 1: ``[T, H]`` bf16 -> ``[T, H]`` bf16, the rollout's low-bit MegaMoE bits, with the straight-through
     backward of the module docstring. ``packed`` (``mega_lowbit.pack``) is made from ``codes``, the release bytes per
-    expert of the masters ``gate_up`` / ``down``; ``ws`` a ``mega_lowbit.Workspace`` of this geometry."""
+    expert of the masters ``gate_up`` / ``down``; ``ws`` a ``mega_lowbit.Workspace`` of this geometry. ``parts``: the
+    forward's experts run over that many row pieces (``experts_with_outputs``); the backward runs once."""
     _check(x, gate_up, down, packed, ws, codes)
     if ws.world != 1:
         raise ValueError("moe_train_lowbit is the EP = 1 form; EP > 1 is ep_moe_train_lowbit")
-    cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, tuple(codes))
+    cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, tuple(codes), int(parts))
     return _LowbitTrain.apply(x, router_w, bias, gate_up, down, cfg)
 
 
@@ -301,7 +324,7 @@ def _agreed_width(n, group, device):
 class _LowbitEPTrain(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, router_w, bias, gu, dn, cfg):
-        packed, ws, top_k, routed_scale, limit, renorm, emap, comm, codes, homes, width = cfg
+        packed, ws, top_k, routed_scale, limit, renorm, emap, comm, codes, parts, homes, width = cfg
         replicated = isinstance(ws, ml.ReplicatedWorkspace)
         with torch.no_grad():
             x = x.contiguous()
@@ -319,7 +342,13 @@ class _LowbitEPTrain(torch.autograd.Function):
                 w = torch.empty((0, top_k + 1), dtype=torch.float32, device=x.device)
                 logits = None
             kept = None
-            if isinstance(ws, FixedOrder):        # the fixed-order exchange: the same bits, any hosts
+            if isinstance(ws, FixedOrder) and parts > 1:
+                # one exchange per piece; the backward exchanges the call's rows once (kept None: route_rows)
+                outs = [ws.experts_with_outputs(x[lo:hi], ids[lo:hi], w[lo:hi], packed, limit=limit)
+                        for lo, hi in pieces(T, parts)]
+                y, ye = torch.cat([o[0] for o in outs], 0), torch.cat([o[1] for o in outs], 1)
+                del outs
+            elif isinstance(ws, FixedOrder):      # the fixed-order exchange: the same bits, any hosts
                 y, ye, kept = ws.experts_with_outputs(x, ids, w, packed, limit=limit, keep=True)
             elif replicated:
                 # every rank holds every row: all of them through the replicated-input protocol (the same bits per
@@ -329,7 +358,7 @@ class _LowbitEPTrain(torch.autograd.Function):
                 ye = ml.expert_outputs(ws, T)[:top_k, lo:hi].contiguous()
                 x, ids, w, logits = x[lo:hi], ids[lo:hi], w[lo:hi], logits[lo:hi]
             else:
-                y, ye = experts_with_outputs(ws, x, ids, w, packed, limit=limit, width=width)
+                y, ye = experts_with_outputs(ws, x, ids, w, packed, limit=limit, width=width, parts=parts)
         ctx.cfg = (top_k, routed_scale, limit, renorm, emap, comm, homes if replicated else None)
         ctx.state = (ids, w, logits, ye)
         ctx.kept = kept                           # what this rank received as an owner (ep_lowbit.Received)
@@ -401,7 +430,7 @@ class _LowbitEPTrain(torch.autograd.Function):
 
 
 def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws, *, codes, top_k, routed_scale,
-                        limit, emap, comm, homes=None, renorm=RENORM, width=None):
+                        limit, emap, comm, homes=None, renorm=RENORM, width=None, parts=1):
     """EP = ``ws.world``: this rank's home rows ``x [n, H]`` -> their outputs, the low-bit MegaMoE over the EP group
     (collective: every rank calls it; ``ws`` the group's MegaMoE workspace or its ``ep_lowbit.FixedOrder``, the same
     bits), with the straight-through backward over the fixed-order exchange (``comm``, a ``moe/ep_fixed_order.DistComm``
@@ -415,7 +444,13 @@ def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws
     dispatch transport's would, and the group whose rank-ordered all-gather returns the replicated dx.
 
     ``width``: on the dispatch workspace, the row count every EP rank launches (the group's largest ``n``); None: agreed
-    here (``_agreed_width``, a collective with a host read). A caller that has agreed it already passes it."""
+    here (``_agreed_width``, a collective with a host read). A caller that has agreed it already passes it.
+
+    ``parts`` (Megatron's ``mlp_chunks_for_training``): the forward's experts run over exactly that many row pieces,
+    one MegaMoE call (or exchange) each on every EP rank (``experts_with_outputs``; the replicated-input transport
+    takes one); the router (row-local) and the backward run once over the call's rows, so the forward bits and the
+    gradients are those of ``parts = 1``. The backward's transient is set by the local experts' decoded weights and
+    weight gradients, not by the rows, so running it per piece would repeat that work without lowering the peak."""
     from .mega import check_expert_map
     _check(x, gate_up_local, down_local, packed, ws, codes, (ml.Workspace, FixedOrder))
     check_expert_map(emap, ws.world, ws.rank)
@@ -430,10 +465,14 @@ def ep_moe_train_lowbit(x, router_w, bias, gate_up_local, down_local, packed, ws
             raise ValueError("the replicated-input transport needs the home slices of all its rows over the EP group")
         if not 1 <= x.size(0) <= ml.REPLICATED_ROWS:
             raise ValueError(f"the replicated-input transport serves 1..{ml.REPLICATED_ROWS} rows")
-    cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, emap, comm, tuple(codes),
+        if parts != 1:
+            raise ValueError("the replicated-input transport runs a call whole (parts = 1)")
+    if parts < 1:
+        raise ValueError(f"parts must be >= 1, got {parts}")
+    cfg = (packed, ws, int(top_k), float(routed_scale), float(limit), renorm, emap, comm, tuple(codes), int(parts),
            homes if isinstance(ws, ml.ReplicatedWorkspace) else None, None if width is None else int(width))
     return _LowbitEPTrain.apply(x, router_w, bias, gate_up_local, down_local, cfg)
 
 
 __all__ = ["RECIPE", "RENORM", "decode", "decoded_experts", "ep_moe_train_lowbit", "experts_with_outputs",
-           "expert_backward", "expert_grad", "fi_decode", "moe_train_lowbit", "route", "weight_grads"]
+           "expert_backward", "expert_grad", "fi_decode", "moe_train_lowbit", "pieces", "route", "weight_grads"]
