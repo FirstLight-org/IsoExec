@@ -105,15 +105,24 @@ def _masters(module: torch.nn.Module):
             if isinstance(holder, Proj) and holder._parameters.get("master") is not None]
 
 
+#: Projection storages whose codes the trainer does not hold after the load (``Proj.release_codes``): derived on use
+#: from the master and the resident scale. The routed experts' packed E2M1 (FP4); the FP8 projections keep theirs.
+DERIVED_STORAGES = ("fp4",)
+
+
 @torch.no_grad()
 def derive_masters(module: torch.nn.Module) -> list[str]:
-    """After the trainer's load: every master is the exact decode of its projection's codes (this rank's shard), and
-    each component that holds masters keeps their requantization operands (``requant_operands``), adopted at these
-    bytes. Returns the masters' names relative to ``module``."""
+    """After the trainer's load: every master is the exact decode of its projection's codes (this rank's shard); the
+    loaded codes of a ``DERIVED_STORAGES`` projection are freed (``Proj.release_codes``: derived on use from now on,
+    checked byte for byte against the loaded ones first, refusing the load on any difference); and each component that
+    holds masters keeps their requantization operands (``requant_operands``), adopted at these bytes. Returns the
+    masters' names relative to ``module``."""
     from .block import DecoderEntry, V41Layer
     names = []
     for name, holder in _masters(module):
         holder.master.copy_(holder.decoded())
+        if holder.storage in DERIVED_STORAGES:
+            holder.release_codes()
         names.append(f"{name}.master" if name else "master")
     for component in module.modules():
         if isinstance(component, (V41Layer, DecoderEntry)) and _masters(component):
@@ -123,15 +132,20 @@ def derive_masters(module: torch.nn.Module) -> list[str]:
 
 def requant_operands(component: torch.nn.Module):
     """The component's ``quant/deepseek_v41_native.requant.Operands`` over its masters (one per FP8 / FP4
-    projection: master, codes, scale), built once. ``refresh`` after each optimizer step re-encodes the masters the
-    step changed into the codes the next forward reads and the weight stream sends (``V41Layer`` /
-    ``DecoderEntry.refresh_derived_weights``)."""
+    projection: master, scale and, unless derived on use, codes), built once; each projection keeps its operand
+    (``requant_operand``: the sign rule of its derived codes). ``refresh`` after each optimizer step re-encodes the
+    masters the step changed into the scales (and held codes) the next forward reads and the weight stream sends
+    (``V41Layer`` / ``DecoderEntry.refresh_derived_weights``)."""
     ops = component.__dict__.get("_requant")
     if ops is None:
         from isoexec.ops.quant.deepseek_v41_native.requant import Operand, Operands
-        ops = component.__dict__["_requant"] = Operands(
-            [Operand(name, holder.storage, holder.master, holder.weight, holder.scale)
-             for name, holder in _masters(component)])
+        found = []
+        for name, holder in _masters(component):
+            op = Operand(name, holder.storage, holder.master, None if holder.derives_codes else holder.weight,
+                         holder.scale)
+            holder.__dict__["requant_operand"] = op
+            found.append(op)
+        ops = component.__dict__["_requant"] = Operands(found)
     return ops
 
 
@@ -444,7 +458,7 @@ def release_trainer_state(module: torch.nn.Module) -> dict:
     return {"host_tables": release_host_tables(module)}
 
 
-__all__ = ["FREEZE_ROUTED_EXPERTS_ENV", "FROZEN_PARTS", "FROZEN_SUFFIXES", "ROUTED_EXPERTS_PART",
+__all__ = ["DERIVED_STORAGES", "FREEZE_ROUTED_EXPERTS_ENV", "FROZEN_PARTS", "FROZEN_SUFFIXES", "ROUTED_EXPERTS_PART",
            "TRAINED_SET_ACTOR", "TRAINED_SET_ROUTED_FROZEN", "SequenceRows", "add_masters", "bind_trainer_state",
            "derive_masters", "frozen_parts", "mark_trainable", "refresh_codes", "release_trainer_state",
            "requant_operands", "routed_experts_frozen", "sequence_rows", "trainable", "trained_set",

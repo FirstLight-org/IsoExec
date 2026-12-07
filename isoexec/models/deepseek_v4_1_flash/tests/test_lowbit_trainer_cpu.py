@@ -77,6 +77,7 @@ def test_masters_are_the_decode_and_refresh_reencodes_changed_ones():
     blk = model.layers()[2]
     allocate_tensors(blk, device=torch.device("cpu"))
     _fill(blk)
+    loaded = {name: (m.weight.detach().clone(), m.scale.detach().clone()) for name, m in _encoded(blk)}
     names = DeepseekV41ForCausalLM.derive_trainer_parameters(blk)
     assert "attn.wq_a.master" in names and "ffn.shared_experts.w2.master" in names
     assert not any(".indexer." in n for n in names)
@@ -84,16 +85,23 @@ def test_masters_are_the_decode_and_refresh_reencodes_changed_ones():
     for name, m in _encoded(blk):
         if m._parameters.get("master") is None:
             continue
+        w, s = loaded[name]
         storage = "deepseek_fp4" if m.storage == "fp4" else "deepseek_fp8"
-        want = decode_checkpoint_weight(m.weight, m.scale, storage).to(torch.bfloat16)
+        want = decode_checkpoint_weight(w, s, storage).to(torch.bfloat16)
         assert torch.equal(m.master.view(torch.int16), want.view(torch.int16)), name
-        held[name] = (m, m.weight.detach().clone(), m.scale.detach().clone())
+        # the routed experts' FP4 codes are freed at the load and derived on use: the loaded bytes
+        assert m.derives_codes == (m.storage in training.DERIVED_STORAGES), name
+        assert m.weight.numel() == 0 if m.derives_codes else m.weight.shape == w.shape
+        assert torch.equal(m.codes().view(torch.uint8), w.view(torch.uint8)), name
+        assert torch.equal(m.values().view(torch.int16), want.view(torch.int16)), name
+        held[name] = (m, w, s)
+    assert any(m.derives_codes for m, _, _ in held.values())
     assert training.refresh_codes(blk) == 0                             # adopted: the release's bytes stay
     (path, ops), = training.weight_operands(blk)                         # the weight source's view
     assert path == "" and ops is training.requant_operands(blk)
     assert sorted(op.name for op in ops.operands) == sorted(n[:-len(".master")] for n in names)
     for m, w, s in held.values():
-        assert torch.equal(m.weight.view(torch.uint8), w.view(torch.uint8))
+        assert torch.equal(m.codes().view(torch.uint8), w.view(torch.uint8))
     proj = blk.attn.wq_a
     expert = blk.ffn.experts[str(blk.ep.local[0])].w2
     with torch.no_grad():                                               # an optimizer step on two masters
@@ -101,14 +109,16 @@ def test_masters_are_the_decode_and_refresh_reencodes_changed_ones():
         expert.master.mul_(1.25)
     assert blk.refresh_derived_weights() >= 2
     for m, fn in ((proj, requant.requant_fp8_32x32), (expert, requant.requant_fp4_1x32)):
-        codes, scale = torch.empty_like(m.weight), torch.empty_like(m.scale)
-        fn(m.master.detach(), codes, scale)
-        assert torch.equal(m.weight.view(torch.uint8), codes.view(torch.uint8))
+        codes, scale = fn(m.master.detach())
+        assert torch.equal(m.codes().view(torch.uint8), codes.view(torch.uint8))
         assert torch.equal(m.scale.view(torch.uint8), scale.view(torch.uint8))
+    assert expert.derives_codes and expert.requant_operand.native              # native's sign rule from now on
     for name, (m, w, s) in held.items():
         if m not in (proj, expert):
-            assert torch.equal(m.weight.view(torch.uint8), w.view(torch.uint8)), name
+            assert torch.equal(m.codes().view(torch.uint8), w.view(torch.uint8)), name
+            assert not m.derives_codes or not m.requant_operand.native
     assert training.refresh_codes(blk) == 0
+    ops.verify()
 
 
 def test_trainer_moe_seam_and_gradient_sink():
