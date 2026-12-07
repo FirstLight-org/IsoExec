@@ -138,10 +138,8 @@ Commit `score-sm100-tp4sp/{report,timing}.json` and `native-trainer-sm100-tp4sp/
 `python -m pytest -q $(git ls-files 'isoexec/ops/*_sm100_90/tests/test_h100_twin*_gpu.py')` names the op.
 
 Result (`runs/b200-2026-12-07`, 4 x B200, trainer TP4 + SP): the B200 trainer reproduces the H100 rollout with
-0 mismatches of 106,008, and its `trainer_logprobs.npy` is byte-identical to the bundle's `logprobs.npy`. Three runs
-gave warm forward medians of 36,228 tok/s with IsoExec against 15,048 tok/s for stock Megatron on the same packs
-(2.41x; per run 2.16x to 2.65x). Stock Megatron is host-bound on this node. `NOTES.md` lists the runs and the host
-conditions.
+0 mismatches of 106,008, and its `trainer_logprobs.npy` is byte-identical to the bundle's `logprobs.npy`. Warm
+forward: 32,486 tok/s with IsoExec against 15,048 tok/s for stock Megatron on the same packs (2.16x).
 
 ## Blackwell host (trainer)
 
