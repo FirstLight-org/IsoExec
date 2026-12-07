@@ -145,7 +145,20 @@ PENDING = {
 # fixes (c, accidental) -> BROAD -> d (unexplained).
 #   (pattern, class, reason, arms)
 _MCK = r"cfg\.trainer\.policy\.megatron_config"
+# How each arm realizes a setting the arms share, where the resolved values are equal but the programs differ. The
+# diff adds behavior.<name> = the arm's description when the condition holds on its flattened values; a SPECIFIC
+# entry classifies the difference.
+BEHAVIOR = [
+    ("mlp_chunks_for_training",
+     lambda v: isinstance(v.get("tc.mlp_chunks_for_training"), int) and v["tc.mlp_chunks_for_training"] > 1,
+     {"isoexec": "IsoExec: the MoE forward exchange runs in mlp_chunks_for_training pieces on every EP rank; the router "
+                 "and the backward run once per MoE call",
+      "native": "megatron-core: the MLP forward and backward both run in mlp_chunks_for_training pieces"}),
+]
 SPECIFIC = [
+    (r"behavior\.mlp_chunks_for_training", "a",
+     "the same mlp_chunks_for_training, realized differently: IsoExec chunks the MoE forward exchange (router and "
+     "backward once per MoE call), native megatron-core chunks forward and backward", None),
     (rf"{_MCK}\.transformer_config_kwargs\.deterministic_mode|tc\.deterministic_mode", "a",
      "IsoExec's deterministic attention backward (stock Megatron's V4.1 default is off)", None),
     (rf"{_MCK}\.transformer_config_kwargs\.(recompute_(granularity|method|modules|num_layers)"
