@@ -22,6 +22,10 @@
 # 806: the MemAvailable drop of each smoke; isoexec's is an estimate, its smoke was killed at Ray's threshold by a
 # foreign 1 TB process). Ray's memory threshold is left alone.
 #
+# Card holds: between arms (and while an arm waits for host RAM) hold_card.sh holds HOLD_GIB (150) GiB of each card
+# under its lane lock (a card another user is on is taken when they leave); right before an arm launches the driver
+# releases every hold and waits for the holders to exit, so a hold and an arm never share a card. HOLD=0 disables.
+#
 # Status: $V41_3ARM_ROOT/runs/NAME.status.json (phase, arm, state, the verdicts so far; rewritten at every change) and
 # NAME.status.log (one line per event). Exit 0 when all six arms passed, 1 at the first failure, 2 on bad usage.
 set -uo pipefail
@@ -147,6 +151,44 @@ admit() {   # admit PHASE ARM: wait until MemAvailable >= the arm's peak + margi
   done
 }
 
+HOLD=${HOLD:-1}
+HOLD_GIB=${HOLD_GIB:-150}
+HOLD_CARDS=${HOLD_CARDS:-1 2 4 5}
+export HOLD_DIR=${HOLD_DIR:-$V41_3ARM_ROOT/holds}
+hold_script=$(cd "$(dirname "$0")" && pwd)/hold_card.sh
+[[ -x $hold_script ]] || hold_script=$here/hold_card.sh
+
+holds_up() {   # (re)start a holder on every card that has none
+  ((HOLD)) || return 0
+  local c pidf
+  for c in $HOLD_CARDS; do
+    pidf=$HOLD_DIR/gpu$c/daemon.pid
+    rm -f "$HOLD_DIR/gpu$c/release"
+    if [[ -f $pidf ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; then continue; fi
+    mkdir -p "$HOLD_DIR/gpu$c"
+    setsid -f bash "$hold_script" "$c" "$HOLD_GIB" > /dev/null 2>&1 < /dev/null
+  done
+  note holds - UP "cards $HOLD_CARDS, $HOLD_GIB GiB each (holders take a card when it is free)"
+}
+
+holds_down() {   # release every hold and wait for its holder (and the memory and lock it held) to go
+  ((HOLD)) || return 0
+  local c pidf t=0 left
+  for c in $HOLD_CARDS; do mkdir -p "$HOLD_DIR/gpu$c"; touch "$HOLD_DIR/gpu$c/release"; done
+  while :; do
+    left=""
+    for c in $HOLD_CARDS; do
+      pidf=$HOLD_DIR/gpu$c/daemon.pid
+      if [[ -f $pidf ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; then left+=" $c"; fi
+    done
+    [[ -z $left ]] && break
+    ((t < 300)) || fail holds - "holders on cards$left did not exit within 300 s"
+    sleep 2; t=$((t + 2))
+  done
+  if pgrep -u "$(id -un)" -f "hold.py $HOLD_GIB $HOLD_DIR/" > /dev/null; then fail holds - "a hold.py of $HOLD_DIR is still running"; fi
+  note holds - RELEASED "after ${t} s"
+}
+
 same_as_first() {   # same_as_first RUN FIRST_RUN: what every arm must share with the first, unchanged
   "$PY" "$here/provenance.py" compare "$2" "$1" > "$1.provenance-compare.txt" 2>&1
 }
@@ -159,11 +201,13 @@ run_phase() {   # run_phase PHASE
     run="$runs/$where/$arm"
     if [[ -e $run ]]; then fail "$phase" "$arm" "$run exists (one directory per arm run: pick another --name)"; fi
     admit "$phase" "$arm"
+    holds_down
     args=(--name "$where" --wait-locks 3600 "${wandb[@]}")
     if [[ $phase == preflight ]]; then args+=(--steps 1 --hard-timeout 5400); else args+=(--final --hard-timeout 16200); fi
     note "$phase" "$arm" RUNNING "$run"
     "$here/run_v41_3arm.sh" "$arm" "${args[@]}" > "$runs/$where.$arm.launcher.log" 2>&1
     rc=$?
+    holds_up
     why=$(check_arm "$phase" "$arm" "$run") || fail "$phase" "$arm" "launcher rc $rc; $why"
     if [[ -z $first ]]; then
       first=$run
@@ -198,6 +242,7 @@ wait_sweep() {   # the sealed timed arms read the store: no sweep may still be w
 }
 
 note start - RUNNING "IsoExec $ISOEXEC_PIN, SkyRL $SKYRL_PIN, from $from; harness $here; analysis $analysis"
+holds_up
 [[ $from == preflight ]] && run_phase preflight
 wait_sweep
 run_phase timed
