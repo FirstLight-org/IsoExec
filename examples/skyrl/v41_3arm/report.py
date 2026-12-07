@@ -252,7 +252,10 @@ def contamination(samples, windows):
 
 
 def read_sampler(run: Path) -> list[dict]:
-    path = run / "sampler.jsonl"
+    return read_jsonl(run / "sampler.jsonl")
+
+
+def read_jsonl(path: Path) -> list[dict]:
     if not path.is_file():
         return []
     out = []
@@ -262,6 +265,109 @@ def read_sampler(run: Path) -> list[dict]:
         except ValueError:
             pass
     return out
+
+
+TIMED_PHASES = [  # (per-step timing column, the SkyRL timer whose windows it measures)
+    ("generate_s", "generate"),
+    ("score_s", "fwd_logprobs_values_reward"),
+    ("train_fwd_bwd_s", "policy_forward_backward"),
+    ("optimizer_s", "policy_optim_step"),
+    ("sync_s", "sync_weights"),
+    ("step_s", "step"),
+]
+FOREIGN_SM_FLAG = 5.0      # mean SM% of foreign processes on one of the arm's cards over a phase
+LOAD_FLAG = 0.75           # host 1-minute load average above this fraction of the CPUs
+ANON_FLAG_GIB = 32.0       # foreign anonymous memory grown within a phase
+NCPU = os.cpu_count() or 1
+
+
+def timer_spans(run: Path) -> dict[tuple[int, str], list[tuple[float, float]]]:
+    """(step, timer) -> its [start, end] windows (epoch seconds) from SkyRL's timer lines; step 0 is before step 1."""
+    path = run / "skyrl.log"
+    out, opened, step = {}, {}, 0
+    if not path.is_file():
+        return out
+    for line in path.read_text(errors="replace").splitlines():
+        m = TIMER.search(ANSI.sub("", line))
+        if not m:
+            continue
+        t = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f").timestamp()
+        name = m.group(3)
+        if m.group(2) == "Started":
+            step += name == "step"
+            opened[name] = (step, t)
+        elif name in opened:
+            s, a = opened.pop(name)
+            out.setdefault((s, name), []).append((a, t))
+    return out
+
+
+def phase_contamination(spans, side: list[dict], arm: list[dict], cards: list[str]) -> dict:
+    """Contamination over a phase's windows. NVML's per-process SM% and the CPU time are rates since the previous
+    sample, so the samples covering [a, b] are those in (a, b] and the first after b. From the node-wide sidecar
+    (contam_sampler.py): per card the mean SM% of foreign processes and their most at once, the host load average,
+    foreign CPU cores and the growth of foreign anonymous memory (largest covering value minus the last value before
+    a). A run older than the sidecar has only its own sampler: foreign processes per card, but neither their SM share
+    nor foreign memory or CPU (its host AnonPages mixes in the arm's own offloads)."""
+    def cover(samples):
+        got = []
+        for a, b in spans:
+            inside = [s for s in samples if a < s["t"] <= b]
+            after = next((s for s in samples if s["t"] > b), None)
+            got += inside + ([after] if after else [])
+        return got
+
+    def before(samples):
+        return next((s for s in reversed(samples) if s["t"] <= spans[0][0]), None)
+
+    out = dict(source=None, sm={}, n={}, churn=0, load_mean=None, load_max=None, cpu=None, anon_growth=None)
+    cs = cover(side)
+    if cs and side[0]["t"] <= spans[0][0]:
+        out["source"] = "sidecar"
+        for c in cards:
+            vals = [s["cards"][c] for s in cs if c in s.get("cards", {})]
+            out["sm"][c] = mean([v["foreign_sm"] for v in vals])
+            out["n"][c] = max((v["foreign_n"] for v in vals), default=0)
+            out["churn"] += sum(v["foreign_new"] for v in vals)
+        loads = [s["host"].get("loadavg") for s in cs if s["host"].get("loadavg") is not None]
+        out["cpu"] = mean([s.get("foreign_cpu") for s in cs])
+        pre = before(side)
+        if pre:
+            out["anon_growth"] = max(s["foreign_anon_gib"] for s in cs) - pre["foreign_anon_gib"]
+    else:
+        cs = cover(arm)
+        if not cs:
+            return out
+        out["source"] = "arm sampler"
+        for c in cards:
+            out["sm"][c] = None
+            out["n"][c] = max(sum(1 for p in s.get("procs", []) if p["kind"] == "foreign" and str(p["card"]) == c)
+                              for s in cs)
+            out["churn"] += sum((s.get("foreign_new") or {}).get(c, 0) for s in cs)
+        loads = [s["loadavg"] for s in cs if s.get("loadavg") is not None]
+    out["load_mean"], out["load_max"] = mean(loads), max(loads, default=None)
+    why = []
+    for c in cards:
+        if out["sm"][c] is not None and out["sm"][c] >= FOREIGN_SM_FLAG:
+            why.append(f"card {c} foreign SM {out['sm'][c]:.0f}%")
+        elif out["sm"][c] is None and out["n"][c]:
+            why.append(f"card {c} {out['n'][c]} foreign proc (SM share unknown)")
+    if out["churn"]:
+        why.append(f"{out['churn']} new foreign proc")
+    if out["load_max"] is not None and out["load_max"] > LOAD_FLAG * NCPU:
+        why.append(f"load {out['load_max']:.0f}")
+    if out["anon_growth"] is not None and out["anon_growth"] >= ANON_FLAG_GIB:
+        why.append(f"foreign anon +{out['anon_growth']:.0f} GiB")
+    out["why"] = why
+    return out
+
+
+def median(vals):
+    vals = sorted(v for v in vals if isinstance(v, (int, float)))
+    if not vals:
+        return None
+    k = len(vals) // 2
+    return vals[k] if len(vals) % 2 else (vals[k - 1] + vals[k]) / 2
 
 
 def per_phase(samples, windows):
@@ -421,9 +527,12 @@ def main() -> int:
     ap.add_argument("--arms", default=",".join(spec.ARMS))
     ap.add_argument("--output-dir")
     ap.add_argument("--first-step", type=int, default=2, help="first step of the means (default 2: step 1 is warm-up)")
+    ap.add_argument("--contam", help="the chain's contam_sampler.py output (default RUN_ROOT.contam.jsonl, without a "
+                                     "-preflight suffix)")
     ap.add_argument("--wandb", action="store_true")
     a = ap.parse_args()
     root = Path(a.run_root)
+    side = read_jsonl(Path(a.contam) if a.contam else root.with_name(root.name.removesuffix("-preflight") + ".contam.jsonl"))
     out = Path(a.output_dir) if a.output_dir else root
     out.mkdir(parents=True, exist_ok=True)
     arms = [x for x in a.arms.split(",") if (root / x).is_dir()]
@@ -435,17 +544,24 @@ def main() -> int:
         samples = read_sampler(run)
         mem, foreign = per_phase(samples, windows)
         dirty = contamination(samples, step_windows(run))
+        spans = timer_spans(run)
+        cards = sorted((samples[0].get("gpu_used_mib") or {}) if samples else (side[0]["cards"] if side else {}))
         for row in steps:
             c = dirty.get(row["step"], {})
             row["foreign_churn_per_min"], row["nvml_s_max"] = c.get("churn_per_min"), c.get("nvml_s_max")
-            row["contaminated"] = "yes" if c.get("flag") else ""
+            row["phase_contam"] = {col: phase_contamination(spans[(row["step"], timer)], side, samples, cards)
+                                   for col, timer in TIMED_PHASES if (row["step"], timer) in spans}
+            why = list((row["phase_contam"].get("step_s") or {}).get("why") or [])
+            if c.get("flag"):
+                why.append(f"churn {c['churn_per_min']}/min")
+            row["contaminated"] = "; ".join(why)
         gate = json.loads((run / "gate.json").read_text()) if (run / "gate.json").is_file() else {}
         acc = json.loads((run / "acceptance.json").read_text()) if (run / "acceptance.json").is_file() else {}
         launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
         data[arm] = dict(steps=steps, mem=mem, foreign=foreign, gate=gate.get("verdict"), accept=acc.get("verdict"),
                          final=launch.get("final"), pending=launch.get("pending", []), host=host_tables(run, samples),
                          engines=launch.get("engines"), checkpoint=checkpoint_of(run), rollouts=rollouts(run),
-                         params=params_of(run))
+                         params=params_of(run), cards=cards)
         data[arm]["breakdown"] = host_breakdown(run, samples, data[arm]["host"])
     cols = [c for c, _ in COLUMNS]
     with open(out / "steps.csv", "w", newline="") as f:
@@ -467,6 +583,18 @@ def main() -> int:
             s = summary[arm]
             ratios = [(s[c] / base[c]) if s[c] is not None and base.get(c) not in (None, 0) else None for c in cols]
             w.writerow([arm, s["steps_in_mean"]] + [s[c] for c in cols] + ratios)
+    with open(out / "contamination.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["arm", "step", "timing", "seconds", "source", "card", "foreign_sm_pct_mean", "foreign_procs_max",
+                    "load_mean", "load_max", "foreign_cpu_cores_mean", "foreign_anon_growth_gib", "phase_flag",
+                    "step_contaminated"])
+        for arm in arms:
+            for r in data[arm]["steps"]:
+                for col, pc in r["phase_contam"].items():
+                    for card in data[arm]["cards"]:
+                        w.writerow([arm, r["step"], col, r.get(col), pc["source"], card, pc["sm"].get(card),
+                                    pc["n"].get(card), pc["load_mean"], pc["load_max"], pc["cpu"], pc["anon_growth"],
+                                    "; ".join(pc["why"]), r["contaminated"]])
     with open(out / "memory.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["arm", "phase", "samples", "ours_card_mib_max", "card_used_mib_max", "ours_host_pss_gib_max",
@@ -537,10 +665,22 @@ def main() -> int:
                      f"{', '.join(f'`{c}`' for c in checks)} |")
     flagged = {arm: [r["step"] for r in data[arm]["steps"] if r.get("contaminated")] for arm in arms}
     L += ["", "## Contamination", "",
-          f"A step is flagged when, during it, more than {CHURN_FLAG_PER_MIN:g} foreign CUDA process per minute appeared "
-          "on one of the arm's cards (context churn slows every rank's driver calls: native-bf16 smoke2 step 2 spent "
-          "644 s in weight sync instead of 30 s under such churn). Flagged steps: "
-          + "; ".join(f"{arm} {flagged[arm] or 'none'}" for arm in arms) + "."]
+          "Other users' work shares the arms' cards and the host (the user's rule: run on the cards available and record "
+          "it, rather than wait for clean ones). Every timing below carries its phase's contamination, from the "
+          "node-wide sidecar (contam_sampler.py, 5 s: NVML's per-process SM utilization, so the foreign share of each "
+          "card; foreign CPU time and anonymous memory from /proc) or, for runs older than the sidecar, the arm's own "
+          "sampler (foreign processes per card, but neither their SM share nor foreign CPU or memory). A phase "
+          f"is flagged when a foreign process averaged >= {FOREIGN_SM_FLAG:g}% SM on one of the arm's cards (without the "
+          "sidecar: any foreign compute process on one), a foreign CUDA process appeared on one of the cards (context "
+          "churn slows every rank's driver calls: native-bf16 smoke2 step 2 spent 644 s in weight sync instead of 30 s "
+          f"under such churn), the host's 1-minute load average exceeded {LOAD_FLAG:g} x {NCPU} CPUs, or foreign "
+          f"anonymous memory grew >= {ANON_FLAG_GIB:g} GiB within the phase; a step is contaminated when its whole "
+          "window (step_s) is, or under the per-step churn rule (> "
+          f"{CHURN_FLAG_PER_MIN:g} new foreign CUDA process per minute). Contaminated steps: "
+          + "; ".join(f"{arm} {flagged[arm] or 'none'}" for arm in arms) + ".", "",
+          "Contamination changes timings only. It does not change what any kernel computes, so the curves (loss, grad "
+          "norm, reward, entropy, response length) and the trainer-vs-rollout log-prob mismatch are unaffected by it; "
+          "the native arms' run-to-run nondeterminism is there with or without foreign load."]
     signals = [x for x in (learning_signal(arm, data[arm]["steps"]) for arm in arms) if x]
     L += ["", "## Learning signal", ""] + ([f"- {x}" for x in signals] or
                                           ["Every arm had a non-zero reward (and advantage) in some update."])
@@ -548,6 +688,39 @@ def main() -> int:
     for arm in arms:
         for r in data[arm]["steps"]:
             L.append(f"| {arm} | {r['step']} | " + " | ".join(fmt(r[c]) for c in cols) + " |")
+    L += ["", "## Per-step timings and their contamination", "",
+          "Per timing: seconds; per card the foreign processes' mean SM% / most foreign processes at once over the "
+          "phase (SM '?' without the sidecar); the host load average mean / max; foreign CPU cores (mean); foreign "
+          "anonymous memory growth; the phase's flags. step_s covers the whole step.", ""]
+    for arm in arms:
+        cs = data[arm]["cards"]
+        L += [f"### {arm}", "", "| step | timing | s | " + " | ".join(f"card {c} fSM% / n" for c in cs)
+              + " | load mean / max | foreign CPU | foreign anon GiB | flags |", "|---|---|---|" + "---|" * len(cs)
+              + "---|---|---|---|"]
+        for r in data[arm]["steps"]:
+            for col, _ in TIMED_PHASES:
+                pc = r["phase_contam"].get(col)
+                if not pc or not pc["source"]:
+                    L.append(f"| {r['step']} | {col} | {fmt(r.get(col))} | " + " | ".join("-" for _ in cs)
+                             + " | - | - | - | no samples |")
+                    continue
+                sm = {c: "?" if pc["sm"][c] is None else f"{pc['sm'][c]:.0f}" for c in cs}
+                anon = "-" if pc["anon_growth"] is None else f"{pc['anon_growth']:+.1f}"
+                L.append(f"| {r['step']} | {col} | {fmt(r.get(col))} | "
+                         + " | ".join(f"{sm[c]} / {pc['n'][c]}" for c in cs)
+                         + f" | {fmt(pc['load_mean'])} / {fmt(pc['load_max'])} | {fmt(pc['cpu'])} | {anon} | "
+                         f"{'; '.join(pc['why']) or 'clean'} |")
+        L.append("")
+    timing_cols = [col for col, _ in TIMED_PHASES] + ["sync_transfer_s"]
+    L += [f"## Medians over steps {a.first_step}..: clean steps vs all steps", "",
+          "| arm | timing | median clean (steps) | median all (steps) | clean / all |", "|---|---|---|---|---|"]
+    for arm in arms:
+        rows = [r for r in data[arm]["steps"] if r["step"] >= a.first_step]
+        clean = [r for r in rows if not r["contaminated"]]
+        for col in timing_cols:
+            mc, ma = median([r[col] for r in clean]), median([r[col] for r in rows])
+            ratio = f"{mc / ma:.2f}" if mc is not None and ma else "-"
+            L.append(f"| {arm} | {col} | {fmt(mc)} ({len(clean)}) | {fmt(ma)} ({len(rows)}) | {ratio} |")
     L += ["", f"## Means over steps {a.first_step}.. and ratio to {spec.BASELINE}", "",
           "| arm | steps | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
     for arm in arms:
