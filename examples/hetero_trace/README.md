@@ -48,10 +48,9 @@ generation and writes no bundle if any step was scored by vLLM's own kernel inst
 ## Setup (both hosts)
 
 Both hosts need this commit of the repository, the same checkpoint files and the Python environment the
-IsoExec trainers run in (vLLM is needed on the engine host only). The branch is local; hand it over with
-`git bundle create hetero-trace.gitbundle origin/heterogeneous..hetero-trace` (or push it) and check out
-the same commit on the other host. The scorer refuses when the two trees bind different recipes, and
-reports `isoexec_tree_same_as_engine`.
+IsoExec trainers run in (vLLM is needed on the engine host only). The branch is on GitHub
+(`FirstLight-org/IsoExec`, `hetero-trace-b200`); check out the same commit on both hosts. The scorer refuses
+when the two trees bind different recipes, and reports `isoexec_tree_same_as_engine`.
 
 ```bash
 # Other hosts: export HT_RUN (scratch), HT_VENV (the venv) and HT_MODEL (the checkpoint) first.
@@ -107,6 +106,45 @@ Native vLLM samples its own tokens, so the two engine runs generate different te
 lengths. Compare `tokens_per_s` and `decode_step.median_s`; for a workload that is token-for-token the
 same size, run both modes once more with `--ignore-eos --max-tokens 512` (every request then generates
 exactly 512 tokens). The two trainer runs forward identical packs and are directly comparable.
+
+## The recorded trace and the 4 x B200 run (2026-12-07)
+
+`runs/h100-2026-12-07/trace` is the bundle to score: one step of the paper's 27B configuration (64 GSM8K
+prompts x 5 samples, temperature 1, at most 1024 tokens), Qwen3.8-27B, recorded on H100 at this branch with
+engine TP4 under `ISOEXEC_OP_CLASS=sm90_100` and `ISOEXEC_PIK_LEAVES=4`: 320 sequences, 106,008 generated
+tokens, 1.1 MB. Scored on the same host at the B200's layout (`score-sm90-tp4sp`, trainer TP4 + SP):
+0 mismatches of 106,008. Same workload, same host, stock runtimes (`native-engine`, `native-trainer-sm90-tp4sp`):
+engine 3,557 tok/s against stock vLLM's 4,029 (decode step median 16.2 ms against 13.1 ms); trainer warm
+forward 25,659 tok/s against stock Megatron's 14,204. On the B200 host, with this branch checked out and `HT_MODEL` pointing at the same checkpoint
+(the directory must be named `Qwen3.8-27B`: the scorer checks the directory name, `config.json` and
+the sha256 of every weight file):
+
+```bash
+export HT_RUN=/scratch/hetero-trace-run HT_VENV=/path/to/venv HT_MODEL=/path/to/Qwen3.8-27B
+source examples/hetero_trace/env.sh                 # ISOEXEC_PIK_LEAVES=4, ISOEXEC_OP_CLASS_INCOMPLETE=0
+E=$HT_TREE/examples/hetero_trace; T=$E/runs/h100-2026-12-07/trace
+python -m pytest -q -p no:cacheprovider $E/tests    # CPU
+
+# 0. Per-op twins first (each compares this device with the committed H100 hashes; a failure names the op).
+CUDA_VISIBLE_DEVICES=0 ISOEXEC_OP_CLASS=sm100_90 python -m pytest -q -p no:cacheprovider \
+    $(git ls-files 'isoexec/ops/*_sm100_90/tests/test_h100_twin*_gpu.py')
+
+# 1. CPU preflight: sha256s, model identity, function flags, twin op-class record.
+CUDA_VISIBLE_DEVICES= ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode enabled --model $HT_MODEL \
+    --bundle $T --tp 4 --sp --out $HT_RUN/score-sm100-tp4sp --check-only
+
+# 2. The cross-device score on 4 B200s (exit 0 = pass, 1 = mismatch, 2 = refused).
+CUDA_VISIBLE_DEVICES=0,1,2,3 ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode enabled --model $HT_MODEL \
+    --bundle $T --tp 4 --sp --out $HT_RUN/score-sm100-tp4sp
+
+# 3. Stock Megatron on the same packs, for the trainer overhead on Blackwell.
+CUDA_VISIBLE_DEVICES=0,1,2,3 python $E/score.py --mode native --model $HT_MODEL \
+    --bundle $T --tp 4 --sp --out $HT_RUN/native-trainer-sm100-tp4sp
+```
+
+Commit `score-sm100-tp4sp/{report,timing}.json` and `native-trainer-sm100-tp4sp/timing.json` under
+`runs/b200-<date>/` (keep `trainer_logprobs.npy` only on a mismatch), with the terminal output of any
+refused or failed command.
 
 ## Blackwell host (trainer)
 
