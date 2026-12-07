@@ -354,6 +354,25 @@ class Gate:
                     {k: w for k, _, w in hard} or "every launch override")
         env = dig(cfg, "trainer.extra_runtime_env_vars", {}) or {}
         self.check_env("config.worker_env", env)
+        self.check_checkpoint(cfg)
+
+    def check_checkpoint(self, cfg):
+        """The arm trains the pinned slice: provenance's manifest is the expected one, and the trainer and the
+        engines read the directory provenance hashed."""
+        prov_path = self.ev.run / "provenance.json"
+        prov = json.loads(prov_path.read_text()) if prov_path.is_file() else {}
+        got = dig(prov, "checkpoint.manifest_sha256", None)
+        self.record("checkpoint.manifest", got is not None and got == spec.CHECKPOINT_MANIFEST
+                    and got == self.launch.get("checkpoint_manifest"), got,
+                    f"{spec.CHECKPOINT_MANIFEST} (spec.CHECKPOINT_MANIFEST, as launched)")
+        where = dig(prov, "checkpoint.path", None)
+        paths = {k: dig(cfg, k, None) for k in ("trainer.policy.model.path", "trainer.ref.model.path",
+                                                "generator.inference_engine.model_path")}
+        paths = {k: v for k, v in paths.items() if v is not None}
+        real = {k: os.path.realpath(v) for k, v in paths.items()}
+        self.record("checkpoint.path", bool(where) and bool(real) and all(v == os.path.realpath(where)
+                                                                          for v in real.values()),
+                    real, f"every model path = {where} (hashed by provenance)")
 
     def pending_keys_for(self, wrong):
         """Config keys whose difference is a pending relaxation: they are recorded as their own checks."""

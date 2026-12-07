@@ -85,6 +85,12 @@ def learning_signal(arm: str, steps: list[dict]) -> str | None:
             "entropy-only update; reward curves carry no information.")
 
 
+def checkpoint_of(run: Path) -> dict:
+    prov = json.loads((run / "provenance.json").read_text()) if (run / "provenance.json").is_file() else {}
+    ck = prov.get("checkpoint") or {}
+    return dict(path=ck.get("path"), manifest=ck.get("manifest_sha256"))
+
+
 def read_steps(run: Path) -> list[dict]:
     path = run / "steps.jsonl"
     if not path.is_file():
@@ -256,7 +262,7 @@ def main() -> int:
         launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
         data[arm] = dict(steps=steps, mem=mem, foreign=foreign, gate=gate.get("verdict"), accept=acc.get("verdict"),
                          final=launch.get("final"), pending=launch.get("pending", []), host=host_tables(run, samples),
-                         engines=launch.get("engines"))
+                         engines=launch.get("engines"), checkpoint=checkpoint_of(run))
     cols = [c for c, _ in COLUMNS]
     with open(out / "steps.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -326,6 +332,13 @@ def main() -> int:
     for arm in arms:
         d = data[arm]
         L.append(f"| {arm} | {d['gate']} | {d['accept']} | {d['final']} | {', '.join(d['pending']) or '-'} |")
+    L += ["", "## Model slice", "", spec.SLICE_NOTE, "",
+          f"Pinned: `{spec.CHECKPOINT}`, manifest `{spec.CHECKPOINT_MANIFEST}`.", "",
+          "| arm | checkpoint | manifest | pinned |", "|---|---|---|---|"]
+    for arm in arms:
+        ck = data[arm]["checkpoint"]
+        L.append(f"| {arm} | `{ck['path']}` | `{(ck['manifest'] or '?')[:16]}` | "
+                 f"{'yes' if ck['manifest'] == spec.CHECKPOINT_MANIFEST else '**NO**'} |")
     signals = [x for x in (learning_signal(arm, data[arm]["steps"]) for arm in arms) if x]
     L += ["", "## Learning signal", ""] + ([f"- {x}" for x in signals] or
                                           ["Every arm had a non-zero reward (and advantage) in some update."])

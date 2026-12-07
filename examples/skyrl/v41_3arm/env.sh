@@ -2,7 +2,8 @@
 # the preparation and the reports source this one file, so every process of every arm starts from the same
 # environment; the launcher adds only the arm's own block. Override a path by exporting it before sourcing.
 #   V41_3ARM_ROOT   persistent scratch and run root (the FlashInfer autotune cache and the prebuilt stores live here)
-#   CKPT            the release-format checkpoint whose config.json declares isoexec_recipe (slice6e256)
+#   CKPT            the slice every arm trains (spec.CHECKPOINT); CKPT_MANIFEST its expected manifest (provenance refuses
+#                   any other; a final launch refuses an override of either)
 #   SKYRL_SRC       the SkyRL checkout every arm imports
 #   RUNTIME         the runtime whose venv every arm runs
 # Nothing here is arm specific, and nothing writes to / (full on this host): every cache, temp and Ray directory is
@@ -10,7 +11,8 @@
 export V41_3ARM_ROOT=${V41_3ARM_ROOT:-/raid/user_data/akj2/v41-3arm/scratch/l4}
 export RUNTIME=${RUNTIME:-/raid/user_data/akj2/isoexec-runtime-release-20261120}
 export PY="$RUNTIME/venv/bin/python"
-export CKPT=${CKPT:-/raid/user_data/akj2/v41-lowbit-bench/trainer-int/slice6e256}
+export CKPT=${CKPT:-/raid/user_data/akj2/v41-3arm/scratch/l4/ckpt/slice6be256n-decl}
+export CKPT_MANIFEST=${CKPT_MANIFEST:-2d44980dfc294d12ff41f5096c5e1ce8e422cf7ba34abc119f7ea9edfe23e4d4}
 export DATA_DIR=${DATA_DIR:-$V41_3ARM_ROOT/data/gsm8k}
 export SKYRL_SRC=${SKYRL_SRC:-/raid/user_data/akj2/v41-skyrl-merge-wt}
 # The toolkit of the runtime's receipt; the prebuilt store is keyed by its nvcc version (/usr/local/cuda is 13.5 here).

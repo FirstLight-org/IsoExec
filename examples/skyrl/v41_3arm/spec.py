@@ -42,6 +42,24 @@ ENGRAM_COPY_GIB = 188.83          # one host copy of the V4.1 Engram tables (the
 TRAINER = dict(tp=4, pp=1, dp=1, ep=4, etp=1, cp=1, sequence_parallel=True, mlp_chunks_for_training=64,
                gradient_accumulation_fusion=True, moe_router_bias_update_rate=0.0, remove_microbatch_padding=True,
                capture_max_tokens=1728)
+# The slice every arm trains (coordinator, 2026-12-07): L2's physical six-layer slice (release layers 0, 1, 2, 20, 24,
+# 25 stored as layers.0..5, routed experts 0..255 at their leading 256 channels, codes and scales copied byte for byte,
+# one Engram row: release layer 1, its table read from the release shard) with IsoExec's declaration in config.json
+# (isoexec_recipe sm100_lowbit_native; isoexec_subset with layout "physical"). Native reads neither field. SPEC named
+# slice6e256 (release layers 0, 1, 14, 20, 24, 25, two Engram rows); it is a config-level subset (the release's full
+# index plus isoexec_subset) that only IsoExec's loader resolves, so no native arm can read it. The choice was made
+# from the checkpoint layout, before any arm tried e256 (report.py states it).
+CHECKPOINT = "/raid/user_data/akj2/v41-3arm/scratch/l4/ckpt/slice6be256n-decl"
+CHECKPOINT_MANIFEST = "2d44980dfc294d12ff41f5096c5e1ce8e422cf7ba34abc119f7ea9edfe23e4d4"
+SLICE_NOTE = ("SPEC named slice6e256 (release layers [0, 1, 14, 20, 24, 25], two Engram rows). The arms train "
+              "slice6be256n-decl instead (release layers [0, 1, 2, 20, 24, 25], one Engram row: L2's physical slice, "
+              "IsoExec's recipe and physical-subset declaration added to its config.json, which native reads neither of). "
+              "This was decided from the checkpoint layout before any arm tried e256: slice6e256 is a config-level "
+              "subset (the release's full index, 96,085 keys under release names at full expert width, plus "
+              "isoexec_subset), which only IsoExec's loader resolves; SkyRL, vLLM, Megatron and transformers read no "
+              "isoexec_* field, so a native arm would load release layers 0..5 at full width. No native load of e256 "
+              "was attempted.")
+
 # Optimizer state placement, the same in every arm. /raid has ~45 GB free and slice6e256's FP32 Adam state is
 # ~100 GB (12 B per trained parameter), so the default is SkyRL's CPU offload (run_v41_gsm8k.py's base); "disk" is the
 # 3x8 recipe's node-local disk Adam, for when the coordinator has freed room (V41_ADAM=disk).
@@ -168,11 +186,11 @@ SPECIFIC = [
      "layers, which IsoExec does not build", None),
     (rf"{_MCK}\.freeze_dsa_indexer", "b", "IsoExec requires SkyRL's indexer hook off and freezes the indexer by name "
      "itself; the gate asserts 0 trainable indexer parameters in every arm", None),
-    (r"(cfg\.trainer\.extra_runtime_env_vars|env\.[a-z_]+)\.SKYRL_DSV41_FAKE_QUANT", "fq",
+    (r"(cfg\.trainer\.extra_runtime_env_vars|env\.[a-z_]+|engine\.parallel_config\.ray_runtime_env\.env_vars)\.SKYRL_DSV41_FAKE_QUANT", "fq",
      "the fake-quant switch (native-fq only)", ("native-bf16", "native-fq")),
     (r"switches\.skyrl_dsv41_(fake_quant|attention_switches)\..*", "fq",
      "the fake-quant switch as the trainer resolved it", ("native-bf16", "native-fq")),
-    (r"(cfg\.trainer\.extra_runtime_env_vars|env\.[a-z_]+)\.SKYRL_DSV41_FAKE_QUANT", "a",
+    (r"(cfg\.trainer\.extra_runtime_env_vars|env\.[a-z_]+|engine\.parallel_config\.ray_runtime_env\.env_vars)\.SKYRL_DSV41_FAKE_QUANT", "a",
      "IsoExec's trainer reads the release's codes (no fake quant)", ("isoexec", "native-fq")),
     (r"switches\.skyrl_dsv41_(fake_quant|attention_switches)\..*", "a", "IsoExec's trainer reads the release's codes",
      ("isoexec", "native-fq")),
@@ -207,7 +225,8 @@ BROAD = [
 VOLATILE = (r".*\.(RAY_.*|.*_PID|.*_PORT|PORT|HOSTNAME|PWD|OLDPWD|SHLVL|_|TERM.*|SSH_.*|WANDB_RUN_ID|WANDB_NAME"
             r"|CUDA_VISIBLE_DEVICES|RANK|LOCAL_RANK|WORLD_SIZE|MASTER_ADDR|MASTER_PORT|LOCAL_WORLD_SIZE"
             r"|GROUP_RANK|ROLE_RANK|NODE_RANK|VLLM_DP_.*|INVOCATION_ID|JOURNAL_STREAM|DISPLAY"
-            r"|VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME|VLLM_RAY_BUNDLE_INDICES)"
+            r"|VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME|VLLM_RAY_BUNDLE_INDICES|SKYRL_LOG_FILE)"
+            r"|engine\.instance_id|engine\.parallel_config\.assigned_physical_gpu_ids"
             r"|(cfg\.trainer|launch\.overrides\.trainer)\.(run_name|ckpt_path|log_path|export_path|project_name|logger)|wcfg\.(run_name|ckpt_path|log_path"
             r"|export_path|project_name|logger)|.*\.wandb.*|.*WANDB_.*|.*session.*|.*V41_3ARM_.*|.*SKYRL_(STEP_METRICS_JSONL"
             r"|ROLLOUT_AUDIT_LOG|VLLM_STEPS_DIR)|cfg\.trainer\.policy\.megatron_config\.optimizer_offload_to_disk\.dir"
@@ -260,6 +279,11 @@ def main(argv=None) -> int:
     if a.final and a.verify_sync:
         print("a final launch does not run the full-distribution weight-sync verification", file=sys.stderr)
         return 2
+    ckpt, manifest = os.environ.get("CKPT", ""), os.environ.get("CKPT_MANIFEST", "")
+    if a.final and (os.path.realpath(ckpt) != os.path.realpath(CHECKPOINT) or manifest != CHECKPOINT_MANIFEST):
+        print(f"a final launch trains {CHECKPOINT} (manifest {CHECKPOINT_MANIFEST[:8]}), got {ckpt} ({manifest[:8]})",
+              file=sys.stderr)
+        return 2
     if a.final and a.steps != STEPS:
         print(f"a final launch runs {STEPS} updates", file=sys.stderr)
         return 2
@@ -273,6 +297,7 @@ def main(argv=None) -> int:
                   relaxed={k: PENDING[k][2] for k in pending if a.arm in PENDING[k][0]},
                   overrides=overrides, dropped=sorted(dropped), engines=ENGINE["engines"], engine_tp=ENGINE["tp"], verify_sync=a.verify_sync,
                   gpu_memory_utilization=ENGINE["gpu_memory_utilization"], cards=list(CARDS),
+                  checkpoint=os.path.realpath(ckpt) if ckpt else None, checkpoint_manifest=manifest or None,
                   isoexec_root=os.path.realpath(a.isoexec_root), skyrl_src=os.path.realpath(a.skyrl_src),
                   python=os.path.realpath(a.python), venv_site=os.path.realpath(a.venv_site),
                   run_id=f"{time.strftime('%Y%m%dT%H%M%S')}-{a.arm}-{secrets.token_hex(4)}")

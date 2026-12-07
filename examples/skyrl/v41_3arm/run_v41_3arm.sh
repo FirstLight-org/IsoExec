@@ -143,6 +143,7 @@ fi
 pins=()
 [[ -n ${ISOEXEC_PIN:-} ]] && pins+=(--expect-isoexec "$ISOEXEC_PIN")
 [[ -n ${SKYRL_PIN:-} ]] && pins+=(--expect-skyrl "$SKYRL_PIN")
+pins+=(--expect-manifest "${CKPT_MANIFEST:?env.sh sets the expected checkpoint manifest}")
 CUDA_VISIBLE_DEVICES= "$PY" "$here/provenance.py" record --run "$run" --arm "$arm" --root "$root" --skyrl "$SKYRL_SRC" \
   --python "$PY" --checkpoint "$CKPT" --data "$DATA_DIR" "${pins[@]}" "${flags[@]}" > "$run/provenance.log" 2>&1 \
   || { cat "$run/provenance.log" >&2; echo "provenance refused the arm" >&2; exit 1; }

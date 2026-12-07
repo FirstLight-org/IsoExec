@@ -49,6 +49,9 @@ TRAINER_SPEC = re.compile(r"(tc\.(tensor_model_parallel_size|pipeline_model_para
                           r"|launch\.overrides\..*|prov\..*")
 
 
+ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
+
+
 def flatten(value, prefix, out, depth=0):
     if isinstance(value, dict) and depth < 12:
         if not value:
@@ -61,6 +64,8 @@ def flatten(value, prefix, out, depth=0):
     elif isinstance(value, list) and value and all(isinstance(v, dict) for v in value) and depth < 12:
         for i, v in enumerate(value[:64]):
             flatten(v, f"{prefix}[{i}]", out, depth + 1)
+    elif isinstance(value, str):
+        out[prefix] = ADDRESS.sub("", value)      # an object's repr carries its address: not a value
     else:
         out[prefix] = value
 
@@ -261,6 +266,16 @@ def main() -> int:
                              classes={f"{arm} engines": dict(cls="d", reason="the arm's engines differ from each other")
                                       for arm in odd}))
             counts["d"] = counts.get("d", 0) + len(odd)
+    # Every arm trains the pinned slice: a manifest other than spec.CHECKPOINT_MANIFEST is class d even when the arms
+    # agree with each other.
+    key = "prov.checkpoint.manifest_sha256"
+    off = {arm: values[arm].get(key) for arm in arms if values[arm].get(key) != spec.CHECKPOINT_MANIFEST}
+    if off:
+        rows.append(dict(key=f"{key} (expected {spec.CHECKPOINT_MANIFEST[:16]})",
+                         values={arm: values[arm].get(key) for arm in arms},
+                         classes={f"{arm} checkpoint": dict(cls="d", reason="not the pinned slice "
+                                                                           "(spec.CHECKPOINT_MANIFEST)") for arm in off}))
+        counts["d"] = counts.get("d", 0) + len(off)
     bad = [r for r in rows if any(c["cls"] in ("c", "d") for c in r["classes"].values())]
     pend_rows = [r for r in rows if any(c["cls"] == "pending" for c in r["classes"].values())]
     verdict = "FAIL" if bad or (a.final and pend_rows) else "PASS"
