@@ -404,6 +404,125 @@ def complete(rows: list[dict]) -> list[dict]:
     return [r for r in rows if not r.get("incomplete")]
 
 
+def flagged_steps(run: Path, side: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
+    """The run's steps (incomplete ones labelled), each with its phases' contamination and, in ``contaminated``, why
+    the step is flagged (empty: a clean step); with the arm's sampler records and its cards."""
+    steps = read_steps(run)
+    samples = read_sampler(run)
+    dirty = contamination(samples, step_windows(run))
+    spans = timer_spans(run)
+    steps += incomplete_steps(spans, {r["step"] for r in steps})
+    cards = sorted((samples[0].get("gpu_used_mib") or {}) if samples else (side[0]["cards"] if side else {}))
+    for row in steps:
+        c = dirty.get(row["step"], {})
+        row["foreign_churn_per_min"], row["nvml_s_max"] = c.get("churn_per_min"), c.get("nvml_s_max")
+        row["phase_contam"] = {col: phase_contamination(spans[(row["step"], timer)], side, samples, cards)
+                               for col, timer in TIMED_PHASES if (row["step"], timer) in spans}
+        why = list((row["phase_contam"].get("step_s") or {}).get("why") or [])
+        if c.get("flag"):
+            why.append(f"churn {c['churn_per_min']}/min")
+        row["contaminated"] = "; ".join(why)
+    return steps, samples, cards
+
+
+def quantile(vals, q):
+    vals = sorted(v for v in vals if isinstance(v, (int, float)))
+    if not vals:
+        return None
+    x = q * (len(vals) - 1)
+    lo = int(x)
+    return vals[lo] + (vals[min(lo + 1, len(vals) - 1)] - vals[lo]) * (x - lo)
+
+
+def run_verdict(run: Path) -> list[str]:
+    """Why a timed run does not pass (empty: it passed), by the chain driver's rule: rc 0, gate PASS, acceptance PASS
+    (isoexec.no_post_seal_compiles judged on the compiled artifacts: every prebuilt store entry but jit_warm's
+    signature log unchanged, no seal line), provenance without problems."""
+    def load(name):
+        return read_json(run / name)
+    problems = []
+    rc = (run / "rc.txt").read_text().strip() if (run / "rc.txt").is_file() else "missing"
+    if rc != "0":
+        problems.append(f"rc {rc}")
+    if load("gate.json").get("verdict") != "PASS":
+        problems.append(f"gate {load('gate.json').get('verdict')}")
+
+    def entries(name):
+        f = run / name
+        return {l.split("\t")[0]: l for l in f.read_text().splitlines() if l and not l.startswith("dg-shapes.jsonl\t")} \
+            if f.is_file() else None
+
+    def artifacts_unchanged(c):
+        return c.get("id") == "isoexec.no_post_seal_compiles" and not (c.get("observed") or {}).get("lines") \
+            and entries("prebuilt-before.tsv") is not None \
+            and entries("prebuilt-before.tsv") == entries("prebuilt-after.tsv")
+    acc = load("acceptance.json")
+    failed = [c.get("id", "?") for c in acc.get("checks", []) if c.get("status") == "FAIL" and not artifacts_unchanged(c)]
+    if not acc or failed:
+        problems.append("acceptance " + (", ".join(failed) or "missing"))
+    if load("provenance.json").get("problems"):
+        problems.append("provenance " + "; ".join(load("provenance.json")["problems"]))
+    return problems
+
+
+CLEAN_COLS = [col for col, _ in TIMED_PHASES] + ["sync_transfer_s", "rollout_tok_s"]
+
+
+def clean_steps(root: Path, arms: list[str], side: list[dict], first_step: int) -> dict:
+    """Per arm, the clean counted steps (step >= first_step, complete, no phase flagged) of its curve run (ROOT/ARM)
+    and of every timing-campaign run of it (ROOT's siblings timing-rNN/ARM) that passed: [(run label, row)], and the
+    runs considered: [(label, steps, clean, problems)]."""
+    out = {}
+    for arm in arms:
+        runs = [root / arm] + sorted(d / arm for d in root.parent.glob("timing-r*") if (d / arm).is_dir())
+        rows, seen = [], []
+        for run in runs:
+            if not run.is_dir():
+                continue
+            label = f"{run.parent.name}/{arm}"
+            problems = run_verdict(run)
+            steps = [] if problems else [r for r in complete(flagged_steps(run, side)[0]) if r["step"] >= first_step]
+            clean = [r for r in steps if not r["contaminated"]]
+            rows += [(label, r) for r in clean]
+            seen.append((label, len(steps), [r["step"] for r in clean], problems))
+        out[arm] = dict(rows=rows, runs=seen)
+    return out
+
+
+def clean_timing_section(root: Path, arms: list[str], side: list[dict], first_step: int, out: Path) -> list[str]:
+    if root.name.endswith("-preflight"):
+        return []
+    clean = clean_steps(root, arms, side, first_step)
+    with open(out / "clean-timing.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["arm", "run", "step"] + CLEAN_COLS)
+        for arm in arms:
+            for label, r in clean[arm]["rows"]:
+                w.writerow([arm, label, r["step"]] + [r.get(c) for c in CLEAN_COLS])
+    med = {arm: {c: median([r.get(c) for _, r in clean[arm]["rows"]]) for c in CLEAN_COLS} for arm in arms}
+    base = med.get(spec.BASELINE, {})
+    L = ["", f"## Clean timing: steps {first_step}.. with no phase flagged, curve and timing-campaign runs", "",
+         "Every passed run of an arm counts: its curve run and its timing-campaign runs (timing-rNN, the same launch "
+         "at the same pins, --final). A step counts when it is complete, not the warm-up, and none of its phases is "
+         "flagged (the flags of the per-step contamination table). Clean counted steps: "
+         + ", ".join(f"{arm} {len(clean[arm]['rows'])}" for arm in arms) + ".", "",
+         f"| arm | timing | n | median | IQR (q1 - q3) | median / {spec.BASELINE} |", "|---|---|---|---|---|---|"]
+    for arm in arms:
+        for c in CLEAN_COLS:
+            vals = [r.get(c) for _, r in clean[arm]["rows"]]
+            n = sum(isinstance(v, (int, float)) for v in vals)
+            q1, q3 = quantile(vals, 0.25), quantile(vals, 0.75)
+            ratio = f"{med[arm][c] / base[c]:.2f}" if med[arm][c] is not None and base.get(c) else "-"
+            L.append(f"| {arm} | {c} | {n} | {fmt(med[arm][c])} | "
+                     f"{fmt(q1)} - {fmt(q3)} | {ratio} |" if n else f"| {arm} | {c} | 0 | - | - | - |")
+    L += ["", "Runs considered (a run that did not pass contributes nothing):", "",
+          "| arm | run | counted steps | clean steps used | not passed |", "|---|---|---|---|---|"]
+    for arm in arms:
+        for label, n, used, problems in clean[arm]["runs"]:
+            L.append(f"| {arm} | `{label}` | {n} | {', '.join(map(str, used)) or '-'} | {'; '.join(problems) or '-'} |")
+    return L
+
+
 def median(vals):
     vals = sorted(v for v in vals if isinstance(v, (int, float)))
     if not vals:
@@ -675,23 +794,8 @@ def main() -> int:
     data = {}
     for arm in arms:
         run = root / arm
-        steps = read_steps(run)
-        windows = phase_windows(run)
-        samples = read_sampler(run)
-        mem, foreign = per_phase(samples, windows)
-        dirty = contamination(samples, step_windows(run))
-        spans = timer_spans(run)
-        steps += incomplete_steps(spans, {r["step"] for r in steps})
-        cards = sorted((samples[0].get("gpu_used_mib") or {}) if samples else (side[0]["cards"] if side else {}))
-        for row in steps:
-            c = dirty.get(row["step"], {})
-            row["foreign_churn_per_min"], row["nvml_s_max"] = c.get("churn_per_min"), c.get("nvml_s_max")
-            row["phase_contam"] = {col: phase_contamination(spans[(row["step"], timer)], side, samples, cards)
-                                   for col, timer in TIMED_PHASES if (row["step"], timer) in spans}
-            why = list((row["phase_contam"].get("step_s") or {}).get("why") or [])
-            if c.get("flag"):
-                why.append(f"churn {c['churn_per_min']}/min")
-            row["contaminated"] = "; ".join(why)
+        steps, samples, cards = flagged_steps(run, side)
+        mem, foreign = per_phase(samples, phase_windows(run))
         gate = json.loads((run / "gate.json").read_text()) if (run / "gate.json").is_file() else {}
         acc = json.loads((run / "acceptance.json").read_text()) if (run / "acceptance.json").is_file() else {}
         launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
@@ -871,6 +975,7 @@ def main() -> int:
             mc, ma = median([r[col] for r in clean]), median([r[col] for r in rows])
             ratio = f"{mc / ma:.2f}" if mc is not None and ma else "-"
             L.append(f"| {arm} | {col} | {fmt(mc)} ({len(clean)}) | {fmt(ma)} ({len(rows)}) | {ratio} |")
+    L += clean_timing_section(root, arms, side, a.first_step, out)
     L += ["", f"## Means over steps {a.first_step}.. and ratio to {spec.BASELINE}", "",
           "| arm | steps | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
     for arm in arms:
