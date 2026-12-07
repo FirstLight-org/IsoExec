@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -531,6 +532,60 @@ def mean(vals):
     return sum(vals) / len(vals) if vals else None
 
 
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def code_between_stages(root: Path, arms: list[str]) -> list[str]:
+    """The timed arms' IsoExec and SkyRL commits against the preflights' (the validation stage), from each arm's
+    provenance, and the diff between them when they moved (from the checkout provenance recorded)."""
+    if root.name.endswith("-preflight"):
+        return []
+
+    def commits(where: Path) -> dict:
+        out = {}
+        for arm in arms:
+            code = read_json(where / arm / "provenance.json").get("code") or {}
+            for key in ("isoexec", "skyrl"):
+                if (code.get(key) or {}).get("commit"):
+                    out.setdefault(key, set()).add((code[key]["commit"], code[key].get("path", "")))
+        return out
+
+    valid, timed = commits(root.with_name(root.name + "-preflight")), commits(root)
+    if not valid or not timed:
+        return []
+    L = ["", "## Code: the validation stage (preflights) against the timed arms", ""]
+    for key, name in (("isoexec", "IsoExec"), ("skyrl", "SkyRL")):
+        a, b = sorted(valid.get(key, ())), sorted(timed.get(key, ()))
+        if len(a) != 1 or len(b) != 1:
+            L.append(f"- {name}: preflights at {', '.join(c[:12] for c, _ in a) or '-'}, timed arms at "
+                     f"{', '.join(c[:12] for c, _ in b) or '-'} (not one commit per stage)")
+            continue
+        (old, _), (new, path) = a[0], b[0]
+        if old == new:
+            L.append(f"- {name}: {new[:12]} in both stages")
+            continue
+
+        def git(*args):
+            r = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+            return r.stdout.rstrip() if r.returncode == 0 else None
+
+        diff = git("diff", old, new)
+        stat = git("diff", "--shortstat", old, new)
+        line = f"- {name}: preflights at {old[:12]}, timed arms at {new[:12]} ({stat.strip() if stat else 'no diff'})"
+        if key == "isoexec":
+            same = git("rev-parse", f"{old}:isoexec") == git("rev-parse", f"{new}:isoexec")
+            line += "; the isoexec/ tree (the prebuilt store's key) is " + ("unchanged" if same else "CHANGED")
+        L.append(line)
+        if diff is None:
+            L.append(f"  (no diff: {path} does not hold both commits)")
+        else:
+            lines = diff.splitlines()
+            L += ["", "```diff"] + lines[:400] + ([f"... {len(lines) - 400} more lines"] if len(lines) > 400 else []) \
+                + ["```", ""]
+    return L
+
+
 def fmt(v, digits=3):
     if v is None:
         return "-"
@@ -663,12 +718,23 @@ def main() -> int:
     for arm in arms:
         d = data[arm]
         L.append(f"| {arm} | {d['gate']} | {d['accept']} | {d['final']} | {', '.join(d['pending']) or '-'} |")
+    L += code_between_stages(root, arms)
     aside = sorted(d for d in root.iterdir() if d.is_dir() and d.name.split(".", 1)[0] in spec.ARMS and "." in d.name)
     if aside:
-        L += ["", "## Runs set aside", "", "| run | cause |", "|---|---|"]
+        L += ["", "## Runs set aside", "", "Step 1 of each (its first update: warm-up, not in any mean); mismatch is "
+              "tokens differing of audited, mean |d|.", "",
+              "| run | IsoExec / SkyRL | updates | step 1 s | fwd-bwd s | sync s | mismatch | cause |",
+              "|---|---|---|---|---|---|---|---|"]
         for d in aside:
             cause = (d / "CAUSE.txt").read_text().strip() if (d / "CAUSE.txt").is_file() else "no CAUSE.txt"
-            L.append(f"| `{d.name}` | {' '.join(cause.split())} |")
+            code = (read_json(d / "provenance.json").get("code") or {})
+            pins = " / ".join((code.get(k) or {}).get("commit", "?")[:8] for k in ("isoexec", "skyrl"))
+            steps = read_steps(d)
+            s1 = next((r for r in steps if r["step"] == 1), {})
+            mm = (f"{s1['tokens_differing']}/{s1['tokens_audited']}, {fmt(s1.get('mismatch_mean'))}"
+                  if s1.get("tokens_audited") is not None else "-")
+            L.append(f"| `{d.name}` | {pins} | {len(steps)} | {fmt(s1.get('step_s'))} | "
+                     f"{fmt(s1.get('train_fwd_bwd_s'))} | {fmt(s1.get('sync_s'))} | {mm} | {' '.join(cause.split())} |")
     L += ["", "## Model slice", "", spec.SLICE_NOTE, "",
           f"Pinned: `{spec.CHECKPOINT}`, manifest `{spec.CHECKPOINT_MANIFEST}`.", "",
           "| arm | checkpoint | manifest | pinned |", "|---|---|---|---|"]
