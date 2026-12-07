@@ -689,8 +689,8 @@ EP_EXCHANGE_ENV = "ISOEXEC_DS_EP_EXCHANGE"      # "mega" (default: MegaMoE EP ov
 #: What each group's symmetric-memory fast path resolved to in this process (receipts for gates and logs):
 #: ``{"tp_reducer": {ranks: "tree" | "all_gather:<why>"}, "ep_exchange": {ranks: "mega" | "fixed_order:<why>"}}``;
 #: ``<why>`` is the group-agreed reason: the switch's env name, ``host_masters``, a peer-admission reason of
-#: ``collectives/node_local.symmetric_admission`` (``multi_host``, ``shared_device``, ``overlapping_ordinals``,
-#: ``no_cuda_device``) or ``SymmetricSetupSkew``. Every rank of a group records the same receipt.
+#: ``collectives/node_local.symmetric_admission`` (``multi_host``, ``shared_device``, ``no_cuda_device``) or
+#: ``SymmetricSetupSkew``. Every rank of a group records the same receipt.
 TRANSPORT_RECEIPTS: dict = {"tp_reducer": {}, "ep_exchange": {}}
 
 
@@ -757,8 +757,9 @@ class ActorTPReducer:
         The tree's workspace when the switch allows it on every rank and the peer admission admits the group;
         otherwise the all-gather form, by a named reason recorded in the receipt (``all_gather:<reason>``):
         ``ISOEXEC_DS_TP_REDUCER`` (the switch on some rank), ``multi_host`` / ``shared_device`` /
-        ``overlapping_ordinals`` / ``no_cuda_device`` (``node_local.symmetric_admission``: every rank decides from
-        the same gathered (host, device UUID, ordinal) rows, never from a local exception), or
+        ``no_cuda_device`` (``node_local.symmetric_admission``: every rank decides from the same gathered
+        (host, device UUID, ordinal) rows, never from a local exception; distinct GPUs behind colliding ordinals are
+        admitted), or
         ``SymmetricSetupSkew`` (raised on every rank alike by ``symm_setup``'s count agreement)."""
         from isoexec.ops.collectives.node_local import NodeLocalityError, symmetric_admission
         from isoexec.ops.collectives.symm_setup import SymmetricSetupSkew

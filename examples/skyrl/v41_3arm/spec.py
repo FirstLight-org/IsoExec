@@ -217,6 +217,11 @@ BEHAVIOR = [
       "native": "megatron-core: the MLP forward and backward both run in mlp_chunks_for_training pieces"}),
 ]
 SPECIFIC = [
+    (r"params\.(trainable|total|by_category\.[a-z_]+\.(total|trainable))", "a",
+     "IsoExec's parameter layout: it replicates the word embedding and the shared experts over the TP group where "
+     "native megatron-core shards them (vocab-parallel embedding, TP-sharded shared experts), so it trains 23% more "
+     "parameters per rank (more CPU Adam state, a longer optimizer step: the report gives both per arm); its "
+     "frozen release codes are parameters too", None),
     (r"behavior\.mlp_chunks_for_training", "a",
      "the same mlp_chunks_for_training, realized differently: IsoExec chunks the MoE forward exchange (router and "
      "backward once per MoE call), native megatron-core chunks forward and backward", None),
@@ -239,14 +244,30 @@ SPECIFIC = [
 ]
 BROAD = [
     (r"cfg\.isoexec(\..*)?|cfg\.trainer\._isoexec.*", "a", "IsoExec's configuration block (None in stock SkyRL)", None),
-    (r"(cfg\.trainer\.extra_runtime_env_vars|env\.[a-z_]+)\.(ISOEXEC(_.*)?|VLLM_ISOEXEC_REGISTERED|VLLM_BATCH_INVARIANT"
+    (r"(cfg\.trainer\.extra_runtime_env_vars|env\.[a-z_]+|engine\.parallel_config\.ray_runtime_env\.env_vars)\."
+     r"(ISOEXEC(_.*)?|VLLM_ISOEXEC_REGISTERED|VLLM_BATCH_INVARIANT|VLLM_ALLREDUCE_USE_SYMM_MEM|VLLM_CUSTOM_ALLREDUCE_ALGO"
+     r"|TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES"
      r"|VLLM_PLUGINS|VLLM_USE_V2_MODEL_RUNNER|VLLM_USE_BREAKABLE_CUDAGRAPH|VLLM_USE_AOT_COMPILE|CUBLAS_WORKSPACE_CONFIG"
      r"|CUBLASLT_WORKSPACE_SIZE|TRITON_CACHE_MANAGER|TRITON_CACHE_DIR|CUTE_DSL_CACHE_DIR|DG_JIT_.*|LD_LIBRARY_PATH"
      r"|CUDA_HOME|XDG_CACHE_HOME|HF_HOME|TMPDIR|TORCH_EXTENSIONS_DIR|TORCHINDUCTOR_CACHE_DIR|CUDA_CACHE_PATH"
      r"|FLASHINFER_WORKSPACE_BASE|MAX_JOBS|NCCL_.*|PYTORCH_CUDA_ALLOC_CONF|TORCH_NCCL_.*)",
      "a", "IsoExec's process environment: plugin registration, Model Runner V2, batch invariance (cuBLAS workspace, "
-     "fixed NCCL protocol/algorithm/channels), its prebuilt kernel store and seal, and the caches and toolkit it "
+     "fixed NCCL protocol/algorithm/channels, the engine's one-stage custom all-reduce without symmetric memory, the "
+     "trainer's symmetric-memory P2P transport), its prebuilt kernel store and seal, and the caches and toolkit it "
      "forwards to its workers from the node environment (the same values every arm's node environment holds)", None),
+    (r"env\.engine_core\.TRITON_PTXAS_BLACKWELL_PATH", "a",
+     "set by FlashInfer's triton package when native's engine core imports it (IsoExec's engine core does not); the "
+     "engine workers, which run the kernels, are compared separately", None),
+    (r"env\.[a-z_]+\.(NVTE_FLASH_ATTN|NVTE_UNFUSED_ATTN)", "a",
+     "native's Transformer Engine attention backend selection (IsoExec builds no Transformer Engine attention)", None),
+    (r"engine\.(cache_config\..*|kv_cache_built\..*|engram_config.*|quant_config.*)", "a",
+     "IsoExec's engine program: its KV cache layout (block 32, prefix-cache retention 128, no bounded-replay state "
+     "specs; the cache format nvfp4_ds_mla stated explicitly, which native's 'auto' resolves to as its log says), its "
+     "own Engram tables (node-shared segments, no vLLM EngramConfig) and its own low-bit recipe (no vLLM quant_config); "
+     "the SPEC's engine settings and KV cache bytes are asserted equal by the gate before this rule", None),
+    (r"modules\.engine_core\.key\.(skyrl|skyrl_gym)|modules\.[a-z_]+\.key\.fused_weight_gradient_mlp_cuda", "a",
+     "imports that are not IsoExec's: SkyRL's vLLM plugins in the engine core (IsoExec registers its own) and the "
+     "native trainer's gradient-accumulation-fusion shim module (IsoExec fuses through its own wgrad path)", None),
     (r"modules\.[a-z_]+\.(isoexec|isoexec_count|isoexec_examples(\..*)?|files_per_sys_path_entry\..*"
      r"|files_outside_sys_path.*|key\.isoexec)", "a", "the IsoExec arm loads isoexec (from the pinned checkout)", None),
     (r"engine\.(model_config\..*|additional_config.*|compilation_config\..*|kv_transfer_config.*"

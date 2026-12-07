@@ -1,6 +1,7 @@
 """Symmetric-memory peer admission (``node_local.symmetric_admission``): one gathered (host, device UUID, ordinal)
-row per rank, a pure decision every rank derives alike, a named reason; the tree reducer and the MegaMoE workspace
-refuse by name before any symmetric-memory call; a real two-process gloo world takes the same verdict on every rank."""
+row per rank, a pure decision every rank derives alike, a named reason; distinct GPUs behind colliding ordinals are
+admitted and torch's ordinal check relaxed in-process; the tree reducer and the MegaMoE workspace refuse by name
+before any symmetric-memory call; a real two-process gloo world takes the same verdict on every rank."""
 import os
 import tempfile
 
@@ -23,23 +24,29 @@ def _clear():
 H = "node-a/boot-1"
 
 
-@pytest.mark.parametrize("rows, symmetric, reason", [
-    ([(H, "GPU-0", 0, False)], True, "single_rank"),
-    ([(H, "GPU-0", 0, False), (H, "GPU-1", 1, False)], True, "one_host_distinct_gpus"),          # real ranks
-    ([(H, "GPU-1", 1, False), (H, "GPU-1", 1, False)], False, "shared_device"),                  # oversubscribed
+@pytest.mark.parametrize("rows, symmetric, reason, relax", [
+    ([(H, "GPU-0", 0, False)], True, "single_rank", False),
+    ([(H, "GPU-0", 0, False), (H, "GPU-1", 1, False)], True, "one_host_distinct_gpus", False),   # real ranks
+    ([(H, "GPU-1", 1, False), (H, "GPU-1", 1, False)], False, "shared_device", False),           # oversubscribed
     ([(H, "GPU-0", 0, False), (H, "GPU-0", 0, False), (H, "GPU-1", 1, False), (H, "GPU-1", 1, False)],
-     False, "shared_device"),                                                                     # 4 on 2 GPUs
-    ([(H, "GPU-0", 0, False), ("node-b/boot-2", "GPU-1", 0, False)], False, "multi_host"),       # fake nodes
-    ([(H, "GPU-0", 0, False), ("node-a/boot-2", "GPU-1", 1, False)], False, "multi_host"),       # same name, rebooted
-    ([(H, "GPU-0", 0, False), (H, "GPU-1", 0, False)], False, "overlapping_ordinals"),           # Ray: cuda:0 each
-    ([(H, "GPU-0", 0, True), (H, "GPU-1", 0, True)], True, "one_host_distinct_gpus"),            # overlap allowed
-    ([(H, "GPU-0", 0, True), (H, "GPU-1", 0, False)], False, "overlapping_ordinals"),            # allowed on one only
-    ([(H, "", -1, False), (H, "", -1, False)], False, "no_cuda_device"),
+     False, "shared_device", False),                                                              # 4 on 2 GPUs
+    ([(H, "GPU-0", 0, False), ("node-b/boot-2", "GPU-1", 0, False)], False, "multi_host", False), # fake nodes
+    ([(H, "GPU-0", 0, False), ("node-a/boot-2", "GPU-1", 1, False)], False, "multi_host", False), # same name, rebooted
+    ([(H, "GPU-0", 0, False), (H, "GPU-1", 0, False)], True, "one_host_distinct_gpus", True),    # Ray: cuda:0 each
+    ([(H, "GPU-0", 0, True), (H, "GPU-1", 0, True)], True, "one_host_distinct_gpus", True),      # overlap allowed
+    ([(H, "GPU-0", 0, True), (H, "GPU-1", 0, False)], True, "one_host_distinct_gpus", True),     # allowed on one only
+    ([(H, "GPU-0", 0, False), (H, "GPU-0", 0, False)], False, "shared_device", False),           # cuda:0, one GPU
+    ([(H, "", -1, False), (H, "", -1, False)], False, "no_cuda_device", False),
 ])
-def test_classify(rows, symmetric, reason):
+def test_classify(rows, symmetric, reason, relax):
     got = classify_peers(rows)
-    assert isinstance(got, PeerAdmission) and (got.symmetric, got.reason) == (symmetric, reason)
+    assert isinstance(got, PeerAdmission) and (got.symmetric, got.reason, got.relax_ordinals) == (symmetric, reason, relax)
     assert got.detail
+
+
+def test_colliding_ordinals_name_the_collision():
+    got = classify_peers([(H, "GPU-0", 0, False), (H, "GPU-1", 0, False), (H, "GPU-2", 0, False)])
+    assert "colliding device ordinals [0, 0, 0]" in got.detail and "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES" in got.detail
 
 
 def test_hosts_are_checked_before_devices():
@@ -76,6 +83,28 @@ def test_admission_is_one_cached_collective_per_group(monkeypatch):
     assert a == b and a.reason == "shared_device" and len(calls) == 1
     node_local.symmetric_admission(object())       # another group object: its own gather
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("rows, symmetric, reason, env", [
+    ([(H, "GPU-0", 0, False), (H, "GPU-1", 0, False)], True, "one_host_distinct_gpus", "1"),     # Ray: cuda:0 each
+    ([(H, "GPU-0", 0, False), (H, "GPU-1", 1, False)], True, "one_host_distinct_gpus", None),    # nothing to relax
+    ([(H, "GPU-1", 0, False), (H, "GPU-1", 0, False)], False, "shared_device", None),            # one GPU
+    ([(H, "GPU-0", 0, False), ("node-b/boot-2", "GPU-1", 0, False)], False, "multi_host", None), # two hosts
+    ([(H, "", -1, False), (H, "", -1, False)], False, "no_cuda_device", None),
+])
+def test_admission_relaxes_torchs_ordinal_check_only_for_distinct_gpus(monkeypatch, rows, symmetric, reason, env):
+    monkeypatch.delenv(node_local._OVERLAP_ALLOW, raising=False)
+    _fake_world(monkeypatch, rows)
+    got = node_local.symmetric_admission(object())
+    assert (got.symmetric, got.reason) == (symmetric, reason)
+    assert os.environ.get(node_local._OVERLAP_ALLOW) == env
+
+
+def test_require_admits_colliding_ordinals_of_distinct_gpus(monkeypatch):
+    monkeypatch.delenv(node_local._OVERLAP_ALLOW, raising=False)
+    _fake_world(monkeypatch, [(H, "GPU-0", 0, False), (H, "GPU-1", 0, False)])
+    node_local.require_symmetric_peers(object(), "mech W")               # no error
+    assert os.environ[node_local._OVERLAP_ALLOW] == "1"
 
 
 def test_admission_refuses_inside_capture(monkeypatch):
@@ -137,9 +166,11 @@ def _body(rank, world, out, init_method):
         "shared_device": lambda r: ("node-a/b", "GPU-7", 7, False),
         "distinct": lambda r: ("node-a/b", f"GPU-{r}", r, False),
         "multi_host": lambda r: (f"node-{r}/b", f"GPU-{r}", 0, False),
+        "colliding_ordinals": lambda r: ("node-a/b", f"GPU-{r}", 0, False),        # Ray actors: cuda:0 each
     }
     for name, row in scenarios.items():
         nl._ADMISSION.clear()
+        os.environ.pop(nl._OVERLAP_ALLOW, None)
         nl.peer_row = lambda device=None, row=row: row(rank)
         prepared = []
 
@@ -156,7 +187,7 @@ def _body(rank, world, out, init_method):
         red.prepare("cpu")
         red.prepare("cpu")                      # a second row of the group: already decided, no new collective
         res[name] = (red.tree_local, red.prepared, len(prepared),
-                     list(providers.TRANSPORT_RECEIPTS["tp_reducer"].values()))
+                     list(providers.TRANSPORT_RECEIPTS["tp_reducer"].values()), os.environ.get(nl._OVERLAP_ALLOW))
     dist.destroy_process_group()
     out[rank] = res
 
@@ -166,6 +197,7 @@ def test_two_ranks_agree_on_the_verdict_and_the_receipt():
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
         res = run_world(_body, world=2, rendezvous=os.path.join(d, "rdv"))
     assert res[0] == res[1]
-    assert res[0]["shared_device"] == (False, False, 0, ["all_gather:shared_device"])
-    assert res[0]["multi_host"] == (False, False, 0, ["all_gather:multi_host"])
-    assert res[0]["distinct"] == (True, True, 1, ["tree"])
+    assert res[0]["shared_device"] == (False, False, 0, ["all_gather:shared_device"], None)
+    assert res[0]["multi_host"] == (False, False, 0, ["all_gather:multi_host"], None)
+    assert res[0]["distinct"] == (True, True, 1, ["tree"], None)
+    assert res[0]["colliding_ordinals"] == (True, True, 1, ["tree"], "1")     # admitted; torch's check relaxed

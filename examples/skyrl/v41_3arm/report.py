@@ -31,6 +31,14 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import spec  # noqa: E402
 
+
+def dig(d, path, default=None):
+    for part in path.split("."):
+        if not isinstance(d, dict) or part not in d:
+            return default
+        d = d[part]
+    return d
+
 COLUMNS = [  # (column, steps.jsonl key or callable)
     ("generate_s", "timing/generate"),
     ("score_s", "timing/fwd_logprobs_values_reward"),
@@ -286,6 +294,18 @@ NATIVE_ENGRAM = re.compile(r"pid=(\d+)\)[^\n]*Engram table offloaded to pinned h
                            r"([\d.]+) GiB per rank")
 
 
+def params_of(run: Path) -> dict:
+    """Rank 0's parameter census from the probe: trainable and total, and the categories IsoExec lays out differently."""
+    for p in sorted((run / "probe").glob("*trainer_built*.json")) if (run / "probe").is_dir() else []:
+        e = json.loads(p.read_text())
+        par = e.get("params") or {}
+        if e.get("role", "policy") == "policy" and par and dig(e, "grid.rank") in (0, None):
+            cat = par.get("by_category", {})
+            return dict(trainable=par.get("trainable"), total=par.get("total"),
+                        embedding=dig(cat, "embedding.trainable"), shared_experts=dig(cat, "shared_experts.trainable"))
+    return {}
+
+
 def host_tables(run: Path, samples: list[dict]) -> dict:
     """Engine Engram host copies: native vLLM's per-rank pinned offload (its log lines, one per engine rank) and the
     arm's shared segments (/dev/shm, memfd: IsoExec's node-shared tables), the largest total over the run, with how
@@ -324,6 +344,62 @@ def host_tables(run: Path, samples: list[dict]) -> dict:
                 host_available_gib_min=round(min([h.get("MemAvailable", math.inf) for h in host] or [math.inf]), 1),
                 host_total_gib=round(max([h.get("MemTotal", 0) for h in host] or [0]), 1),
                 dev_shm_used_gib_max=round(max([smp.get("dev_shm_used_gib") or 0 for smp in samples] or [0]), 1))
+
+
+ADAM_BYTES_PER_PARAM = 12   # FP32 master + exp_avg + exp_avg_sq (CPU Adam, FP32 states)
+
+
+def _role(cmd: str) -> str:
+    return "trainer" if ("PolicyWorker" in cmd or "Megatron" in cmd) else "engine" if "RayWorkerProc" in cmd else "other"
+
+
+def host_breakdown(run: Path, samples: list[dict], host: dict) -> dict:
+    """Where the arm's host RAM goes at its largest PSS among the samples that list processes and mappings.
+
+    Measured: PSS, MemAvailable's drop from the first sample to its minimum, per role (trainer ranks, engine workers,
+    other) the summed RSS and pinned (/dev/zero, cudaHostAlloc) mapping sizes, the /dev/shm segments (IsoExec's
+    node-shared tables, Ray's plasma store) with how many processes map each. Inferred: the Engram copies (vLLM's
+    log lines or IsoExec's segments; the native trainer's pinned row shard, one copy over its ranks), the CPU Adam
+    state from the trainable parameter count, the rest of each role's pinned and private memory by difference."""
+    full = [s for s in samples if s.get("top_rss") and s.get("shared")]
+    hosts = [s.get("host", {}) for s in samples if s.get("host")]
+    if not full or not hosts:
+        return {}
+    s = max(full, key=lambda x: x.get("ours_pss_gib") or 0)
+    pid_role = {p["pid"]: _role(p["cmd"]) for p in s["top_rss"]}
+    roles = {}
+    for p in s["top_rss"]:
+        r = roles.setdefault(_role(p["cmd"]), dict(processes=0, rss_gib=0.0, pinned_gib=0.0))
+        r["processes"] += 1
+        r["rss_gib"] += p["rss_gib"]
+    shm = {}
+    for name, seg in s["shared"].items():
+        m = re.match(r"/dev/zero pid (\d+)", name)
+        if m:
+            r = pid_role.get(int(m.group(1)), "other")
+            roles.setdefault(r, dict(processes=0, rss_gib=0.0, pinned_gib=0.0))["pinned_gib"] += seg["gib"]
+        elif name.startswith("/dev/shm/") and seg["gib"] >= 1:
+            shm[re.sub(r" \(deleted\)$", "", name)] = dict(gib=seg["gib"], processes=seg["processes"])
+    census = {}
+    for p in sorted((run / "probe").glob("*trainer_built*.json")) if (run / "probe").is_dir() else []:
+        e = json.loads(p.read_text())
+        if e.get("role", "policy") == "policy" and e.get("params"):
+            census[dig(e, "grid.rank")] = e["params"]
+    trainable = sum(c.get("trainable") or 0 for c in census.values())
+    start = hosts[0].get("MemAvailable", 0)
+    low = min(h.get("MemAvailable", math.inf) for h in hosts)
+    iso_copies = [v["gib"] for k, v in shm.items() if "isoexec-host-" in k]
+    return dict(
+        at_min=round((s["t"] - samples[0]["t"]) / 60, 1), pss_gib=s.get("ours_pss_gib"),
+        pss_gib_max=host.get("ours_pss_gib_max"), available_drop_gib=round(start - low, 1),
+        host_shmem_gib=s.get("host", {}).get("Shmem"),
+        roles={k: {kk: round(vv, 1) for kk, vv in v.items()} for k, v in roles.items()}, shm_segments=shm,
+        engram_engine_gib=host.get("native_gib") or round(sum(v["gib"] for k, v in shm.items()
+                                                                 if "isoexec-host-" in k and v["processes"] != 4), 1),
+        engram_trainer_gib=(round(sum(v["gib"] for k, v in shm.items() if "isoexec-host-" in k and v["processes"] == 4), 1)
+                            if iso_copies else ((host.get("copies_gib") or [None])[0] if host.get("native_gib") else None)),
+        trainable_params=trainable, ranks=len(census),
+        adam_state_gib=round(trainable * ADAM_BYTES_PER_PARAM / 2**30, 1) if trainable else None)
 
 
 def mean(vals):
@@ -368,7 +444,9 @@ def main() -> int:
         launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
         data[arm] = dict(steps=steps, mem=mem, foreign=foreign, gate=gate.get("verdict"), accept=acc.get("verdict"),
                          final=launch.get("final"), pending=launch.get("pending", []), host=host_tables(run, samples),
-                         engines=launch.get("engines"), checkpoint=checkpoint_of(run), rollouts=rollouts(run))
+                         engines=launch.get("engines"), checkpoint=checkpoint_of(run), rollouts=rollouts(run),
+                         params=params_of(run))
+        data[arm]["breakdown"] = host_breakdown(run, samples, data[arm]["host"])
     cols = [c for c, _ in COLUMNS]
     with open(out / "steps.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -438,6 +516,12 @@ def main() -> int:
     for arm in arms:
         d = data[arm]
         L.append(f"| {arm} | {d['gate']} | {d['accept']} | {d['final']} | {', '.join(d['pending']) or '-'} |")
+    aside = sorted(d for d in root.iterdir() if d.is_dir() and d.name.split(".", 1)[0] in spec.ARMS and "." in d.name)
+    if aside:
+        L += ["", "## Runs set aside", "", "| run | cause |", "|---|---|"]
+        for d in aside:
+            cause = (d / "CAUSE.txt").read_text().strip() if (d / "CAUSE.txt").is_file() else "no CAUSE.txt"
+            L.append(f"| `{d.name}` | {' '.join(cause.split())} |")
     L += ["", "## Model slice", "", spec.SLICE_NOTE, "",
           f"Pinned: `{spec.CHECKPOINT}`, manifest `{spec.CHECKPOINT_MANIFEST}`.", "",
           "| arm | checkpoint | manifest | pinned |", "|---|---|---|---|"]
@@ -488,8 +572,48 @@ def main() -> int:
         L.append(f"| {arm} | {data[arm]['engines']} | {len(h['copies_gib'])} ({h['copies_gib']}) | {h['engram_gib']} | "
                  f"{h['full_table_units']} | {h['source']} | {h['pinned_anon_gib']} | {h['ours_pss_gib_max']} | "
                  f"{h['dev_shm_used_gib_max']} | {h['host_available_gib_min']} ({h['host_total_gib']}) |")
+    L += ["", "## Host memory: where each arm's RAM goes (at its largest PSS among samples listing processes)", "",
+          "Measured: PSS, MemAvailable's drop over the run, per role the summed RSS and the pinned (/dev/zero) "
+          "mapping sizes, the /dev/shm segments. Inferred (*): the Engram copies (vLLM's log lines; IsoExec's "
+          "segments, the trainer's being the one its 4 ranks map; the native trainer's pinned row shard, one copy over "
+          f"its ranks), the CPU Adam state = trainable parameters x {ADAM_BYTES_PER_PARAM} B, and what is left of "
+          "each role's pinned memory (SkyRL's colocate offload buffers; native's pinned allocations round to powers of "
+          "two, e.g. a 47.2 GiB Engram shard takes a 64 GiB block). MemAvailable's drop beyond PSS is kernel and "
+          "driver memory (page tables and bookkeeping of the pinned pages, slab) plus any foreign drift.", "",
+          "| arm | at min | PSS GiB | MemAvailable drop GiB | trainer RSS / pinned GiB | engine RSS / pinned GiB | "
+          "/dev/shm segments GiB (mappers) | Engram engine / trainer GiB* | CPU Adam GiB* (trainable params, all ranks) |",
+          "|---|---|---|---|---|---|---|---|---|"]
+    for arm in arms:
+        b = data[arm].get("breakdown") or {}
+        if not b:
+            L.append(f"| {arm} | - | - | - | - | - | - | - | - |")
+            continue
+        ro = b["roles"]
+        tr, en = ro.get("trainer", {}), ro.get("engine", {})
+        segs = "; ".join(f"{v['gib']:.1f} ({v['processes']})" for v in b["shm_segments"].values()) or "-"
+        L.append(f"| {arm} | {b['at_min']} | {b['pss_gib']:.0f} (max {b['pss_gib_max']}) | {b['available_drop_gib']:.0f} | "
+                 f"{tr.get('rss_gib', 0):.0f} / {tr.get('pinned_gib', 0):.0f} ({tr.get('processes', 0)}) | "
+                 f"{en.get('rss_gib', 0):.0f} / {en.get('pinned_gib', 0):.0f} ({en.get('processes', 0)}) | {segs} | "
+                 f"{b['engram_engine_gib']} / {b['engram_trainer_gib']} | {b['adam_state_gib']} "
+                 f"({b['trainable_params']:,}) |")
+    L += ["", "## Trainable parameters per trainer rank (diff class a)", "",
+          "IsoExec replicates the word embedding and the shared experts over the TP group where native megatron-core "
+          "shards them (vocab-parallel embedding, TP-sharded shared experts), so it trains more parameters per rank: "
+          "more CPU Adam state and a longer optimizer step. Optimizer-step time is the mean of timing/policy_optim_step "
+          f"over steps {a.first_step}.. (all steps if fewer).", "",
+          "| arm | trainable per rank | vs native-bf16 | embedding | shared experts | total per rank | optimizer step s |",
+          "|---|---|---|---|---|---|---|"]
+    base = (data.get("native-bf16") or {}).get("params") or {}
+    for arm in arms:
+        pr = data[arm].get("params") or {}
+        opt = [r["optimizer_s"] for r in data[arm]["steps"] if r["step"] >= a.first_step and r["optimizer_s"] is not None] \
+            or [r["optimizer_s"] for r in data[arm]["steps"] if r["optimizer_s"] is not None]
+        ratio = f"{pr['trainable'] / base['trainable']:.2f}x" if pr.get("trainable") and base.get("trainable") else "-"
+        L.append(f"| {arm} | {pr.get('trainable', 0):,} | {ratio} | {pr.get('embedding', 0):,} | "
+                 f"{pr.get('shared_experts', 0):,} | {pr.get('total', 0):,} | "
+                 f"{(sum(opt) / len(opt)) if opt else float('nan'):.1f} |")
     with open(out / "host-memory.json", "w") as f:
-        json.dump({arm: data[arm]["host"] for arm in arms}, f, indent=1)
+        json.dump({arm: dict(data[arm]["host"], breakdown=data[arm].get("breakdown")) for arm in arms}, f, indent=1)
     L += ["", "## Foreign processes on the cards per phase (5 s samples)", "",
           "| arm | phase | user | card | command | samples | MiB max |", "|---|---|---|---|---|---|---|"]
     for arm in arms:

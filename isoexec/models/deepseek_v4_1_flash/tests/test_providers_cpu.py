@@ -290,7 +290,7 @@ def test_tp_reducer_takes_the_all_gather_form_by_the_agreed_peer_reason(monkeypa
     from isoexec.ops.collectives import node_local
     from isoexec.models.deepseek_v4_1_flash import block as block_mod
     monkeypatch.setattr(block_mod, "_group_agrees", lambda group, flag: flag)
-    for reason in ("shared_device", "multi_host", "overlapping_ordinals"):
+    for reason in ("shared_device", "multi_host", "no_cuda_device"):
         monkeypatch.setattr(node_local, "symmetric_admission",
                             lambda group, reason=reason: node_local.PeerAdmission(False, reason, "stand-in"))
         tree, prepared = _R("tree"), []
