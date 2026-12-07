@@ -122,6 +122,7 @@ def main():
         # fused permute), sequences padded per microbatch (remove_microbatch_padding=false). A stock baseline:
         # - no recomputation: trainer.gradient_checkpointing=false clears the recompute fields in SkyRL's worker,
         #   so the selective list (moe, mhc, layernorm) never applied; the fields say so now;
+        # - one MLP call per microbatch (mlp_chunks_for_training=1), as IsoExec runs its MoE (developers and user, PR #16);
         # - the router's selection biases frozen (no aux-loss-free bias update), as IsoExec's trained set keeps them;
         # - gradient accumulation fusion off under fake quantization (its straight-through weights need it off); the
         #   launcher turns it on for V41_NATIVE_PRECISION=bf16 (APEX fused_weight_gradient_mlp_cuda), as IsoExec fuses
@@ -131,7 +132,7 @@ def main():
             "transformer_config_kwargs.recompute_granularity": None,
             "transformer_config_kwargs.recompute_modules": None,
             "transformer_config_kwargs.recompute_method": None, "transformer_config_kwargs.recompute_num_layers": None,
-            "transformer_config_kwargs.mlp_chunks_for_training": 64,
+            "transformer_config_kwargs.mlp_chunks_for_training": 1,
             "transformer_config_kwargs.moe_router_bias_update_rate": 0.0,
             "transformer_config_kwargs.gradient_accumulation_fusion": False,
             "transformer_config_kwargs.disable_parameter_transpose_cache": True,
