@@ -168,10 +168,22 @@ def host_tables(run: Path, samples: list[dict]) -> dict:
             if total > seg_total:
                 seg_total, segs = total, shared
     host = [smp.get("host", {}) for smp in samples]
-    engine_gib = sum(native.values()) if native else seg_total
+    launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
+    tp = int(launch.get("engine_tp") or 1)
+    # IsoExec's node-shared tables: one segment per engine (mapped by its TP ranks) and one per trainer stage
+    iso = {k: v for k, v in segs.items() if "isoexec-host-" in k}
+    if native:
+        copies = [round(sum(native.values()) / max(1, len(native) / tp), 2)] * round(len(native) / tp)
+        source = f"vLLM pinned offload: {len(native)} engine ranks x {sorted(set(native.values()))} GiB, one copy per engine"
+    else:
+        copies = [v["gib"] for v in iso.values()]
+        source = ("IsoExec shared segments: " + "; ".join(f"{v['gib']} GiB mapped by {v['processes']} processes"
+                                                          for v in iso.values())) if iso else "none seen"
     return dict(native_ranks=len(native), native_gib_per_rank=sorted(set(native.values())), native_gib=sum(native.values()),
-                segments_gib=round(seg_total, 2), segments={k: v for k, v in sorted(segs.items(), key=lambda kv: -kv[1]["gib"])[:6]},
-                engine_gib=round(engine_gib, 2), copies=round(engine_gib / spec.ENGRAM_COPY_GIB, 2),
+                segments_gib=round(seg_total, 2), segments={k: v for k, v in sorted(segs.items(), key=lambda kv: -kv[1]["gib"])[:8]},
+                copies_gib=copies, source=source, engram_gib=round(sum(copies), 2),
+                full_table_units=round(sum(copies) / spec.ENGRAM_COPY_GIB, 2),
+                pinned_anon_gib=round(sum(v["gib"] for k, v in segs.items() if k.startswith("/dev/zero")), 1),
                 ours_pss_gib_max=round(max([smp.get("ours_pss_gib") or 0 for smp in samples] or [0]), 1),
                 ours_rss_gib_max=round(max([smp.get("ours_rss_gib") or 0 for smp in samples] or [0]), 1),
                 host_available_gib_min=round(min([h.get("MemAvailable", math.inf) for h in host] or [math.inf]), 1),
@@ -305,17 +317,15 @@ def main() -> int:
         for phase, m in sorted(data[arm]["mem"].items()):
             L.append(f"| {arm} | {phase} | {m['samples']} | {m['ours_mib_max']} | {m['card_used_mib_max']} | "
                      f"{m['ours_pss_gib_max']:.1f} | {m['host_available_gib_min']:.0f} |")
-    L += ["", f"## Host memory: Engram copies (one copy = {spec.ENGRAM_COPY_GIB} GiB)", "",
-          "| arm | engines | engine Engram GiB | copies | source | arm's PSS GiB max | arm's RSS GiB max | /dev/shm used "
-          "GiB max | host MemAvailable GiB min (of total) |", "|---|---|---|---|---|---|---|---|---|"]
+    L += ["", f"## Host memory: Engram table copies (the release's two tables: {spec.ENGRAM_COPY_GIB} GiB)", "",
+          "| arm | engines | copies (GiB each) | Engram GiB | in release-table units | source | arm's pinned anonymous "
+          "GiB | arm's PSS GiB max | /dev/shm used GiB max | host MemAvailable GiB min (of total) |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
     for arm in arms:
         h = data[arm]["host"]
-        segs = "; ".join(f"`{k[-48:]}` {v['gib']} GiB x {v['processes']} processes" for k, v in h["segments"].items())
-        src = (f"vLLM pinned offload, {h['native_ranks']} ranks x {h['native_gib_per_rank']} GiB" if h["native_ranks"]
-               else f"shared segments: {segs}" if segs else "none seen")
-        L.append(f"| {arm} | {data[arm]['engines']} | {h['engine_gib']} | {h['copies']} | {src} | {h['ours_pss_gib_max']} "
-                 f"| {h['ours_rss_gib_max']} | {h['dev_shm_used_gib_max']} | {h['host_available_gib_min']} "
-                 f"({h['host_total_gib']}) |")
+        L.append(f"| {arm} | {data[arm]['engines']} | {len(h['copies_gib'])} ({h['copies_gib']}) | {h['engram_gib']} | "
+                 f"{h['full_table_units']} | {h['source']} | {h['pinned_anon_gib']} | {h['ours_pss_gib_max']} | "
+                 f"{h['dev_shm_used_gib_max']} | {h['host_available_gib_min']} ({h['host_total_gib']}) |")
     with open(out / "host-memory.json", "w") as f:
         json.dump({arm: data[arm]["host"] for arm in arms}, f, indent=1)
     L += ["", "## Foreign processes on the cards per phase (5 s samples)", "",
