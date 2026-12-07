@@ -16,10 +16,18 @@
 #                 trees, harness, venv, checkpoint, runtime, cards) must equal the phase's first arm's
 #                 (provenance.py compare). Then config_diff --final and the report over the three.
 #
+# Host RAM: before every arm the driver waits, without a timeout, until MemAvailable has stayed >= the arm's host-
+# memory peak + HOSTMEM_MARGIN_GIB (150) for 2 minutes (a status line every 10 min; every check, with the largest
+# foreign processes, in NAME.hostmem.log). Peaks (GiB): HOSTMEM_PEAK_<ARM> (isoexec 900, native-fq 811, native-bf16
+# 806: the MemAvailable drop of each smoke; isoexec's is an estimate, its smoke was killed at Ray's threshold by a
+# foreign 1 TB process). Ray's memory threshold is left alone.
+#
 # Status: $V41_3ARM_ROOT/runs/NAME.status.json (phase, arm, state, the verdicts so far; rewritten at every change) and
 # NAME.status.log (one line per event). Exit 0 when all six arms passed, 1 at the first failure, 2 on bad usage.
 set -uo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
+# HARNESS: the pinned checkout's harness directory, when this driver runs from a copy outside it (so a driver change
+# does not move the pin); default this script's directory.
+here=$(cd "${HARNESS:-$(dirname "$0")}" && pwd)
 root=$(cd "$here/../../.." && pwd)
 source "$here/env.sh"
 name="" from=preflight wandb=()
@@ -103,6 +111,39 @@ sys.exit(1 if problems else 0)
 EOF
 }
 
+declare -A PEAK=([isoexec]=${HOSTMEM_PEAK_ISOEXEC:-900} [native-fq]=${HOSTMEM_PEAK_NATIVE_FQ:-811}
+                 [native-bf16]=${HOSTMEM_PEAK_NATIVE_BF16:-806})
+MARGIN=${HOSTMEM_MARGIN_GIB:-150}
+
+avail_gib() { awk '/^MemAvailable:/ {printf "%d", $2 / 1048576}' /proc/meminfo; }
+
+foreign_top() {   # the largest processes of other users: user pid rss_gib etime command
+  ps -eo user:20,pid,rss,etime,args --sort=-rss --no-headers | awk -v me="$(id -un)" \
+    '$1 != me {printf "%s %s %.0fGiB %s %s; ", $1, $2, $3 / 1048576, $4, substr($5, 1, 60); if (++n == 3) exit}'
+}
+
+admit() {   # admit PHASE ARM: wait until MemAvailable >= the arm's peak + margin, continuously for 2 minutes
+  local phase=$1 arm=$2 need=$(( ${PEAK[$2]} + MARGIN )) since="" start=$SECONDS last=$SECONDS avail
+  while :; do
+    avail=$(avail_gib)
+    echo "$(date +%FT%T) $phase $arm need $need avail $avail | $(foreign_top)" >> "$runs/$name.hostmem.log"
+    if (( avail >= need )); then
+      since=${since:-$SECONDS}
+      if (( SECONDS - since >= 120 )); then
+        note "$phase" "$arm" ADMITTED "host RAM: MemAvailable ${avail} GiB >= ${need} for 2 min (waited $((SECONDS - start)) s)"
+        return 0
+      fi
+    else
+      since=""
+    fi
+    if (( SECONDS - last >= 600 )); then
+      last=$SECONDS
+      note "$phase" "$arm" WAITING "host RAM: MemAvailable ${avail} GiB < ${need} (peak ${PEAK[$arm]} + ${MARGIN}); top foreign: $(foreign_top)"
+    fi
+    sleep 10
+  done
+}
+
 same_as_first() {   # same_as_first RUN FIRST_RUN: what every arm must share with the first, unchanged
   "$PY" "$here/provenance.py" compare "$2" "$1" > "$1.provenance-compare.txt" 2>&1
 }
@@ -114,6 +155,7 @@ run_phase() {   # run_phase PHASE
   for arm in "${ARMS[@]}"; do
     run="$runs/$where/$arm"
     if [[ -e $run ]]; then fail "$phase" "$arm" "$run exists (one directory per arm run: pick another --name)"; fi
+    admit "$phase" "$arm"
     args=(--name "$where" --wait-locks 3600 "${wandb[@]}")
     if [[ $phase == preflight ]]; then args+=(--steps 1 --hard-timeout 5400); else args+=(--final --hard-timeout 16200); fi
     note "$phase" "$arm" RUNNING "$run"
