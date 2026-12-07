@@ -179,13 +179,16 @@ def tk(**kwargs):
 ])
 def test_config_diff_classes_the_multinode_pair(tmp_path, monkeypatch, native_tk, iso_extra, verdict, cls):
     """Each arm is named by its launch.json. Recomputation (IsoExec full, native none until the static-memory work
-    lands) is class b with the comparison's written reason; a declared setting that differs is c; anything else
-    unexplained is d."""
+    lands) is class b with the comparison's written reason, as is IsoExec's own launch setting; each arm's scratch
+    paths are volatile; a declared setting that differs is c; anything else unexplained is d."""
     chunk = f"{TK}.mlp_chunks_for_training"
     native = {"trainer": {"gradient_checkpointing": False, **tk(**{"mlp_chunks_for_training": 1, **native_tk})}}
     iso = {"trainer": {"gradient_checkpointing": True, **tk(mlp_chunks_for_training=1), **iso_extra}}
     for name, arm, cfg in (("native", "native", native), ("isoexec", "isoexec", iso)):
-        run, _ = launch(tmp_path, arm, "bf16", name=name, overrides=(f"{TK}.sequence_parallel=true", f"{chunk}=1"))
+        own = ("isoexec.trainer_capture_max_tokens=1728",) if arm == "isoexec" else ()
+        cfg["trainer"]["extra_runtime_env_vars"] = {"SKYRL_FROZEN_OFFLOAD_DIR": f"/adam/{name}/frozen"}
+        run, _ = launch(tmp_path, arm, "bf16", name=name, overrides=(
+            f"{TK}.sequence_parallel=true", f"{chunk}=1", f"{MC}.optimizer_offload_to_disk.dir=/adam/{name}", *own))
         (run / "resolved-config.json").write_text(json.dumps(cfg))
         manifest = json.loads((run / "launch.json").read_text())["checkpoint_manifest"]
         (run / "inputs.json").write_text(json.dumps({"checkpoint": {"manifest_sha256": manifest}, "code": {},
@@ -197,5 +200,8 @@ def test_config_diff_classes_the_multinode_pair(tmp_path, monkeypatch, native_tk
     rows = {r["key"]: r["classes"]["native-bf16 vs isoexec"] for r in result["differences"]}
     recompute = rows["cfg.trainer.gradient_checkpointing"]
     assert recompute["cls"] == "b" and "the target is none in both" in recompute["reason"]
+    assert rows["launch.overrides.isoexec.trainer_capture_max_tokens"]["cls"] == "b"
+    assert rows[f"launch.overrides.{MC}.optimizer_offload_to_disk.dir"]["cls"] == "volatile"
+    assert rows["cfg.trainer.extra_runtime_env_vars.SKYRL_FROZEN_OFFLOAD_DIR"]["cls"] == "volatile"
     for key, want in cls.items():
         assert rows[key]["cls"] == want, (key, rows[key])

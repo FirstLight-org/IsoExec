@@ -292,7 +292,8 @@ VOLATILE = (r".*\.(RAY_.*|.*_PID|.*_PORT|PORT|HOSTNAME|PWD|OLDPWD|SHLVL|_|TERM.*
             r"|engine\.instance_id|engine\.parallel_config\.assigned_physical_gpu_ids"
             r"|(cfg\.trainer|launch\.overrides\.trainer)\.(run_name|ckpt_path|log_path|export_path|project_name|logger)|wcfg\.(run_name|ckpt_path|log_path"
             r"|export_path|project_name|logger)|.*\.wandb.*|.*WANDB_.*|.*session.*|.*V41_3ARM_.*|.*SKYRL_(STEP_METRICS_JSONL"
-            r"|ROLLOUT_AUDIT_LOG|VLLM_STEPS_DIR)|cfg\.trainer\.policy\.megatron_config\.optimizer_offload_to_disk\.dir"
+            r"|ROLLOUT_AUDIT_LOG|VLLM_STEPS_DIR|FROZEN_OFFLOAD_DIR)"
+            r"|(cfg|launch\.overrides)\.trainer\.policy\.megatron_config\.optimizer_offload_to_disk\.dir"
             r"|.*\.(ISOEXEC_LOAD_TIMERS_DIR|ISOEXEC_RUN_RECEIPTS)|.*\.(pid|ppid|t|cmdline|cwd)")
 
 

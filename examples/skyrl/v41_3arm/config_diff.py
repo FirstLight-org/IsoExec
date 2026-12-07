@@ -24,7 +24,7 @@ spec.SPECIFIC (a or b with its reason, or fq for native-bf16 vs native-fq), c (a
 (a, pairs involving isoexec only), else d. native-bf16 vs native-fq may differ only by fq and volatile keys. In the
 multi-node comparison a key that would be c or d is b when the comparison's report gives its written reason
 (report_v41_flash_gsm8k.py CONFIG_DIFFERENCES, the differences the comparison's owners decided), matched on the
-resolved configuration's key (cfg.*, wcfg.*, and tc.<field> as its transformer_config_kwargs key).
+resolved configuration's key (cfg.*, wcfg.*, launch.overrides.*, and tc.<field> as its transformer_config_kwargs key).
 """
 from __future__ import annotations
 
@@ -240,6 +240,8 @@ def resolved_key(key: str) -> str | None:
         return "trainer." + key[5:]
     if key.startswith("tc."):
         return "trainer.policy.megatron_config.transformer_config_kwargs." + key[3:]
+    if key.startswith("launch.overrides."):
+        return key[len("launch.overrides."):]       # an arm's own launch setting (isoexec.*, the native precision)
     return None
 
 
