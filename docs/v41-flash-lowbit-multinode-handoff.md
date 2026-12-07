@@ -48,6 +48,8 @@ Differences from the GLM pair are forced, and the runbook justifies each ("Force
 - utilization 0.8 instead of 0.88;
 - graph sizes up to 128;
 - native runs vLLM's stock runner;
+- native freezes the router's selection biases (no aux-loss-free update), as IsoExec's trained set does;
+- site variant `V41_NATIVE_PRECISION=bf16` (recorded in both arms' settings, labelled by the report): native trains without fake quantization and with Megatron's fused wgrad accumulation (APEX `fused_weight_gradient_mlp_cuda`), so its log probabilities do not follow the engine's low-bit formats;
 - native fake-quantizes at the engine's quantization points (`SKYRL_DSV41_FAKE_QUANT=vllm_sm100`). Each fake-quantized point equals vLLM's own quantizer bit for bit (FlashInfer MXFP8, the NVFP4 compressed-KV writer, the window-KV writer, the indexer query). Its quantizers are separate kernels; on the 6-layer slice they cost 40% of the step, so report native's policy-training time with that in mind;
 - native trains with sequence parallelism at TP4, IsoExec without;
 - per-arm recomputation (IsoExec full per layer, native selective), still forced at TP4;
