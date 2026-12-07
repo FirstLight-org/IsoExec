@@ -36,7 +36,9 @@ COLUMNS = [  # (column, steps.jsonl key or callable)
     ("score_s", "timing/fwd_logprobs_values_reward"),
     ("train_fwd_bwd_s", "timing/policy_forward_backward"),
     ("optimizer_s", "timing/policy_optim_step"),
+    ("train_other_s", lambda d: _minus(d.get("timing/train_critic_and_policy"), d.get("timing/policy_train"))),
     ("sync_s", "timing/sync_weights"),
+    ("sync_transfer_s", "timing/sync_weights_only_transfer"),
     ("step_s", "timing/step"),
     ("rollout_tok_s", "generate/tokens_per_second"),
     ("mismatch_mean", "policy/rollout_train_logprobs_abs_diff_mean"),
@@ -46,6 +48,11 @@ COLUMNS = [  # (column, steps.jsonl key or callable)
     ("loss", "policy/final_loss"),
     ("grad_norm", "policy/grad_norm"),
     ("reward", "reward/avg_raw_reward"),
+    ("pass_at_k", "reward/avg_pass_at_4"),
+    ("advantage_abs", "loss/avg_raw_advantages_abs"),
+    ("policy_loss", "policy/policy_loss"),
+    ("responses_at_cap", "generate/responses_at_length_cap"),
+    ("responses", "generate/returned_response_count"),
     ("entropy", "policy/policy_entropy"),
     ("response_length", "generate/avg_num_tokens"),
     ("trainer_peak_alloc_gb", "policy/peak_mem_allocated_gb_max"),
@@ -59,6 +66,25 @@ PHASES = {"generate": "generate", "fwd_logprobs_values_reward": "score", "train_
           "sync_weights": "sync"}
 
 
+def _minus(a, b):
+    return a - b if isinstance(a, (int, float)) and isinstance(b, (int, float)) else None
+
+
+def learning_signal(arm: str, steps: list[dict]) -> str | None:
+    """A plain statement when the updates carried no reward signal (GRPO advantages all zero)."""
+    if not steps:
+        return None
+    zero = [r for r in steps if r.get("reward") == 0 and r.get("advantage_abs") == 0]
+    if len(zero) != len(steps):
+        return None
+    capped = sum(r.get("responses_at_cap") or 0 for r in steps)
+    total = sum(r.get("responses") or 0 for r in steps)
+    return (f"{arm}: in all {len(steps)} updates the reward is 0 for every response ({capped} of {total} responses "
+            "stopped at max_generate), so every GRPO advantage is 0 and policy_loss is 0: the update trains only the "
+            "entropy term (loss = -entropy coefficient x entropy). Losses, gradients and step times are those of an "
+            "entropy-only update; reward curves carry no information.")
+
+
 def read_steps(run: Path) -> list[dict]:
     path = run / "steps.jsonl"
     if not path.is_file():
@@ -69,7 +95,7 @@ def read_steps(run: Path) -> list[dict]:
             d = json.loads(line)
             row = {"step": int(d.get("step", d.get("trainer/global_step", len(rows) + 1)))}
             for col, key in COLUMNS:
-                row[col] = d.get(key)
+                row[col] = key(d) if callable(key) else d.get(key)
             rows.append(row)
     audit = {}
     if (run / "coordinator.log").is_file():
@@ -84,12 +110,12 @@ def read_steps(run: Path) -> list[dict]:
 
 
 def phase_windows(run: Path) -> list[tuple[str, float, float]]:
-    """(phase, start, end) in epoch seconds from SkyRL's timer lines (local time); init = start of log to step 1."""
+    """(phase@step, start, end) in epoch seconds from SkyRL's timer lines (local time); init = start of log to step 1."""
     path = run / "skyrl.log"
     if not path.is_file():
         return []
     opened, out = {}, []
-    first_t = None
+    first_t, step = None, 0
     for line in path.read_text(errors="replace").splitlines():
         m = TIMER.search(ANSI.sub("", line))
         if not m:
@@ -97,14 +123,16 @@ def phase_windows(run: Path) -> list[tuple[str, float, float]]:
         t = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f").timestamp()
         first_t = first_t or t
         name = m.group(3)
-        if name == "step" and m.group(2) == "Started" and not any(p == "init" for p, *_ in out):
-            out.append(("init", 0.0, t))
+        if name == "step" and m.group(2) == "Started":
+            step += 1
+            if not any(p == "init" for p, *_ in out):
+                out.append(("init", 0.0, t))
         if name not in PHASES:
             continue
         if m.group(2) == "Started":
             opened[name] = t
         elif name in opened:
-            out.append((PHASES[name], opened.pop(name), t))
+            out.append((f"{PHASES[name]}@{step}", opened.pop(name), t))     # sync@0: the sync before step 1
     return out
 
 
@@ -298,6 +326,9 @@ def main() -> int:
     for arm in arms:
         d = data[arm]
         L.append(f"| {arm} | {d['gate']} | {d['accept']} | {d['final']} | {', '.join(d['pending']) or '-'} |")
+    signals = [x for x in (learning_signal(arm, data[arm]["steps"]) for arm in arms) if x]
+    L += ["", "## Learning signal", ""] + ([f"- {x}" for x in signals] or
+                                          ["Every arm had a non-zero reward (and advantage) in some update."])
     L += ["", "## Per step", "", "| arm | step | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
     for arm in arms:
         for r in data[arm]["steps"]:
