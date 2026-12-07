@@ -31,7 +31,9 @@ class IsoExecWeightSource(WeightSource):
     ``quant/deepseek_v41_native/requant.Operands``); before the first tensor leaves, every rank checks that each
     operand holds the export of its current master and was not written since (``check_current``). With ``verify``
     (the full comparison), every operand is also re-quantized from its master and compared byte for byte, and each
-    rank's own rows of every gathered tensor are compared with the Parameters its forward reads.
+    rank's own rows of every gathered tensor are compared with the Parameters its forward reads. A Parameter whose
+    value the trainer derives on use instead of holding it (``_isoexec_derived``: the low-bit codes, derived from the
+    master and the resident scale) streams that value, derived when its entry is reached (``_local``).
     """
 
     def __init__(self, module: Any, dtype: torch.dtype, *, verify: bool = False) -> None:
@@ -84,9 +86,10 @@ class IsoExecWeightSource(WeightSource):
         for name, logical_name, parameter in self._parameters():
             # Megatron marks EP-held experts with allreduce=False; EP-summed replicas (the V4.1 router and shared
             # expert under token-disjoint EP) carry it too but are whole on every rank (``ep_replicated``).
+            local = _local_meta(parameter)
             if getattr(parameter, "allreduce", True) or getattr(parameter, "ep_replicated", False):
-                entries.append((name, parameter.dtype,
-                                global_shape(self._module, logical_name, parameter, tp_size=tp_size, side="trainer"),
+                entries.append((name, local.dtype,
+                                global_shape(self._module, logical_name, local, tp_size=tp_size, side="trainer"),
                                 logical_name))
                 continue
             moe_path, role = _expert_role(logical_name)
@@ -95,7 +98,7 @@ class IsoExecWeightSource(WeightSource):
             roles.add((moe_path, role))
             prefix = name[: len(name) - len(logical_name)]
             # EP>1 holds whole experts (ETP=1), so each global expert has the local shape.
-            entries += [(f"{prefix}{moe_path}.experts.{index}.{role}", parameter.dtype, tuple(parameter.shape),
+            entries += [(f"{prefix}{moe_path}.experts.{index}.{role}", local.dtype, tuple(local.shape),
                          (moe_path, role, index))
                         for index in range(self._module.get_submodule(moe_path).num_experts)]
         return entries
@@ -134,7 +137,7 @@ class IsoExecWeightSource(WeightSource):
                     yield name, source.to(device)
                     continue
                 if isinstance(source, str):
-                    parameter = self._module.get_parameter(source).detach()
+                    parameter = _local(self._module.get_parameter(source))
                     full = gather_weight(self._module, source, parameter, tp_group=self._tp_group, side="trainer")
                     if verify:
                         own = slice_weight(self._module, source, full, tp_size=self._tp_group.size(),
@@ -145,7 +148,7 @@ class IsoExecWeightSource(WeightSource):
                 moe_path, role, index = source
                 if stack_role != (moe_path, role):
                     # Each EP rank holds a contiguous ascending expert range, so one gather orders them globally.
-                    held = [expert.get_parameter(role).detach()
+                    held = [_local(expert.get_parameter(role))
                             for expert in _held_experts(self._module.get_submodule(moe_path))]
                     stack = gather_expert_stack(held, self._groups.ep)
                     stack_role = (moe_path, role)
@@ -187,6 +190,19 @@ class IsoExecWeightSource(WeightSource):
         if self._verify:
             for path, registry in found:
                 registry.verify(path)
+
+
+def _local(parameter: torch.nn.Parameter) -> torch.Tensor:
+    """The rank's tensor a stream entry ships for ``parameter``: the Parameter, or the value the trainer derives on use
+    for it (``_isoexec_derived()``, e.g. low-bit codes not held between uses; a new tensor)."""
+    derived = getattr(parameter, "_isoexec_derived", None)
+    return parameter.detach() if derived is None else derived().detach()
+
+
+def _local_meta(parameter: torch.nn.Parameter) -> torch.Tensor:
+    """``_local``'s shape and dtype without deriving it (a meta tensor for a derived value)."""
+    derived = getattr(parameter, "_isoexec_derived", None)
+    return parameter if derived is None else torch.empty(derived.shape, dtype=derived.dtype, device="meta")
 
 
 def _same_bytes(name: str, shipped: torch.Tensor, local: torch.Tensor) -> None:

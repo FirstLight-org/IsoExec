@@ -234,7 +234,7 @@ def drop_rewritten_host_copies(modules) -> int:
             get = getattr(component, "weight_operands", None)
             registry = get() if callable(get) else None
             for operand in getattr(registry, "operands", ()):
-                for parameter in (operand.codes, operand.scale):
+                for parameter in operand.stored():             # codes (when held) and scale
                     if "_offload_cpu_data" in vars(parameter):
                         del parameter._offload_cpu_data
                         dropped += 1
