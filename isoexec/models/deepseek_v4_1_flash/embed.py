@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from isoexec.nn.component import Component
-from isoexec.schema import Placement, ShardAxis, replicated
+from isoexec.schema import Placement, ShardAxis, col
 from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 from .config import Geometry
@@ -23,10 +23,17 @@ class DeepSeekV41Embed(Component):
     Without autograd one fused launch gathers, expands and writes ``pre`` (``fused_sm100.embed_expand``,
     bitwise the composed form); with a trainable table it is the embedding, the expand and the one-hot.
     The hash needs the tokenizer's compressed token map (``bind_token_map``); it is not a checkpoint tensor.
+
+    The table is one unit (``col(units=1)``, row kind ``vocab``): an engine keeps it whole, the trainer at TP > 1 holds
+    its rank's contiguous vocabulary rows and looks up through the release embedding's vocabulary-parallel select
+    (``ops/collectives/tp_bytes.make_vocab_parallel_embed``: each rank's local lookup gathered over TP, each token's
+    row copied from its owner, no arithmetic; the backward masks every non-owner's gradient), so the rows are the
+    whole table's lookup bit for bit.
     """
 
     # Under SP (trainer) every output is per token along dim 1: the native SP pass scatters each to this rank's chunk
     NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.EMBEDDING, token_axis=1)
+    BELOW_UNITS_KIND = "vocab"
 
     def __init__(self, cfg: Geometry, *, device="meta") -> None:
         super().__init__()
@@ -37,7 +44,7 @@ class DeepSeekV41Embed(Component):
         self._hash: dict = {}
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
-        return {"weight": replicated()}
+        return {"weight": col(dim=0, units=1)}
 
     def sequence_parallel_outputs(self) -> tuple[int, ...]:
         return (0, 1, 2) if self.hashing else (0, 1)
@@ -88,8 +95,9 @@ class DeepSeekV41Embed(Component):
                              "sequence context (seq); none was passed")
         lead = tuple(input_ids.shape)
         ids = input_ids.to(self.weight.device)
-        if torch.is_grad_enabled() and self.weight.requires_grad:
-            x = nn.functional.embedding(ids, self.weight)
+        if self.weight.shape[0] != cfg.vocab_size or (torch.is_grad_enabled() and self.weight.requires_grad):
+            x = nn.functional.embedding(ids, self.weight) if self.weight.shape[0] == cfg.vocab_size else \
+                self._vocab_parallel(ids)
             x = x.unsqueeze(-2).expand(*lead, cfg.hc_mult, cfg.hidden_size).contiguous()
             pre = torch.zeros(*lead, cfg.hc_mult, dtype=torch.float32, device=x.device)
             pre[..., 0] = 1
@@ -110,6 +118,17 @@ class DeepSeekV41Embed(Component):
                                  "only for vLLM's metadata-free profiling run")
             return x, pre, ngram_hash(ids, token_map, primes, offsets, multipliers, pad)
         return x, pre, self._engine_hashes(ids, *engine)
+
+    def _vocab_parallel(self, ids):
+        """The trainer's lookup from its rank's vocabulary rows: the whole table's rows, bit for bit (class
+        docstring)."""
+        from isoexec.ops.collectives.tp_bytes import make_vocab_parallel_embed
+        rows, p = self.weight.shape[0], self.placement
+        if p is None or p.tp.group is None or rows * p.tp.size != self.cfg.vocab_size:
+            raise RuntimeError(f"a {rows}-row vocabulary shard of {self.cfg.vocab_size} needs the trainer's TP "
+                               "placement")
+        x = make_vocab_parallel_embed(nn.functional.embedding, p)(ids.reshape(-1), self.weight)
+        return x.view(*ids.shape, x.shape[-1])
 
     def _packed_hashes(self, ids, seq):
         """Trainer: each packed sequence hashed from an empty history (no n-gram crosses a boundary), the

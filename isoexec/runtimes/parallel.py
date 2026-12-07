@@ -29,8 +29,10 @@ Ranges = tuple[tuple[int, int], ...]
 BELOW_UNITS_MODES = ("refuse", "replicate", "split")
 
 
-#: Distinguish row types that permit splitting below their declared unit size.
-BELOW_UNITS_ROW_KINDS = ("attn", "gdn", "other")
+#: Distinguish row types that permit splitting below their declared unit size. ``vocab``: a lookup table declared as
+#: one unit (its whole vocabulary) that the trainer splits like attention's KV units and reassembles itself (a masked
+#: lookup summed over TP); engines keep it whole.
+BELOW_UNITS_ROW_KINDS = ("attn", "gdn", "vocab", "other")
 
 
 def below_units_policy(side: str, row_kind: str) -> str:
@@ -41,7 +43,7 @@ def below_units_policy(side: str, row_kind: str) -> str:
         raise ShardError(f"below_units_policy: unknown row kind {row_kind!r} (vocabulary {BELOW_UNITS_ROW_KINDS})")
     if side == "engine":
         return "replicate"
-    return "split" if row_kind == "attn" else "refuse"
+    return "split" if row_kind in ("attn", "vocab") else "refuse"
 
 
 def colwise_ranges(

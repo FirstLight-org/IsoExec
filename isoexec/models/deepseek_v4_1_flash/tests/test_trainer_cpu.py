@@ -414,3 +414,48 @@ def test_padded_view_runs_have_the_bits_of_the_whole_view():
         for t, t0 in zip(made, made0):
             assert torch.equal(t.view(torch.uint8), t0.view(torch.uint8))
         assert torch.equal(gh, gh0) and torch.equal(gkv, gkv0)
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_trainer_embedding_is_vocab_parallel_and_bitwise_the_whole_tables_lookup(debug_model, tp, monkeypatch):
+    """The trainer holds its rank's contiguous vocabulary rows (an engine the whole table): planned, sliced and
+    gathered as one ``vocab`` unit. Through the release's vocabulary-parallel select each token's row is its owner's
+    local lookup, so the rows are the whole table's lookup bit for bit (``-0.0`` rows and ids at the shard edges
+    included), and each shard's gradient is its rows of the whole table's gradient."""
+    from isoexec.compiler.realization.tp import global_shape, slice_weight
+    from isoexec.ops.collectives import tp_bytes
+    V, H = debug_model.cfg.vocab_size, debug_model.cfg.hidden_size
+    rows = V // tp
+    shards = [_placed(debug_model, tp, r).embed for r in range(tp)]
+    assert all(tuple(m.weight.shape) == (rows, H) for m in shards)
+    engine = copy.deepcopy(debug_model)
+    shard_parameter_shapes(engine, tp_size=8, side="engine", etp_size=8)
+    assert tuple(engine.embed.weight.shape) == (V, H)
+    owner_model = _placed(debug_model, tp, 0)
+    assert global_shape(owner_model, "embed.weight", shards[0].weight, tp_size=tp, side="trainer") == (V, H)
+    g = torch.Generator().manual_seed(3)
+    table = torch.randn(V, H, generator=g).bfloat16()
+    table[5] = -0.0                                      # a row of signed zeros keeps its sign
+    for r, m in enumerate(shards):
+        own = slice_weight(owner_model, "embed.weight", table, tp_size=tp, tp_rank=r, side="trainer")
+        assert torch.equal(own, table[r * rows:(r + 1) * rows])
+        m.weight = torch.nn.Parameter(own.clone())
+    ids = torch.tensor([[0, 5, rows - 1, rows, V - 1, 2 * rows - 1, 7, rows + 3]])
+    locals_ = {}
+
+    def select(local, owner, rank, tp_, group):         # the gather and select, one rank's part of it
+        locals_[rank] = (local, owner)
+        return local * (owner == rank).unsqueeze(1).to(local.dtype)
+
+    monkeypatch.setattr(tp_bytes._OwnerSelect, "apply", staticmethod(select))
+    outs = [m._vocab_parallel(ids) for m in shards]
+    owner = locals_[0][1]
+    selected = torch.stack([locals_[r][0] for r in range(tp)])[owner, torch.arange(ids.numel())]
+    assert torch.equal(selected.view(torch.int16), table[ids[0]].view(torch.int16))
+    upstream = torch.randn(*outs[0].shape, generator=g).bfloat16()
+    full = torch.nn.Parameter(table.clone())
+    torch.nn.functional.embedding(ids, full).backward(upstream)
+    for r, (m, out) in enumerate(zip(shards, outs)):
+        assert out.shape == (1, ids.shape[1], H)
+        out.backward(upstream)
+        assert torch.equal(m.weight.grad.view(torch.int16), full.grad[r * rows:(r + 1) * rows].view(torch.int16))

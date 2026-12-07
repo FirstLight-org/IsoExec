@@ -69,6 +69,8 @@ def test_below_units_policy_replicates_whole_units():
     assert P.below_units_policy("trainer", "gdn") == "refuse"
     assert P.below_units_policy("engine", "attn") == "replicate"
     assert P.below_units_policy("engine", "gdn") == "replicate"
+    assert P.below_units_policy("trainer", "vocab") == "split"
+    assert P.below_units_policy("engine", "vocab") == "replicate"
     with pytest.raises(P.ShardError, match="unknown side"):
         P.below_units_policy("both", "attn")
     with pytest.raises(P.ShardError, match="unknown row kind"):
