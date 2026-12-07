@@ -71,3 +71,68 @@ def test_isoexec_tp4_shards_heads_groups_and_the_head_only():
     assert shrunk == {n for n in one if re.search(r"\.attn\.(w(q_b|o_a|o_b)\.(weight|scale|master)|attn_sink)$", n)
                       or n == "head.weight"}
     assert not any(".shared_experts." in n or n.startswith("embed.") for n in shrunk)
+
+
+def test_megamoe_workspace_bytes_reproduces_a_logged_buffer():
+    # the cross-host gate's log: "MegaMoE EP 649 MiB" for the low-bit EP = 2 dispatch workspace at cap 5760
+    # (v41-lowbit-bench/xhost/logs/gates2.log); the trainer's fixed-order EP = 1 buffers at EP24 (16 local experts)
+    assert round(cap.megamoe_workspace_bytes(2, 384, 5760, 6, 5120, 2304, num_shared=1) / 2**20) == 649
+    ws = cap.trainer_workspaces(dict(hidden_size=5120, moe_intermediate_size=2304, n_routed_experts=384,
+                                     num_experts_per_tok=6), tp=4, ep=24, gpus_per_node=8)
+    assert set(ws) == {"fixed_order_routed", "fixed_order_shared"} and 0.5 < sum(ws.values()) / 2**30 < 0.65
+
+
+def test_caching_allocator_rules():
+    a = cap.CachingAllocator()
+    for i in range(3):
+        a.alloc(i, 5_898_240)                       # 5.6 MiB: three per 20 MiB segment, 3.1 MiB left over
+    assert a.stats()["reserved"] == 20 << 20
+    a.alloc("big", 23_592_960)                      # > 10 MiB: its own segment, rounded to 2 MiB
+    a.free(0)
+    a.empty_cache()                                 # the code segment still holds live blocks
+    s = a.stats()
+    assert s["reserved"] == (20 << 20) + (24 << 20) and s["allocated"] == 2 * 5_898_240 + 23_592_960
+    a.free("big")
+    a.empty_cache()
+    assert a.stats()["reserved"] == 20 << 20
+
+
+@pytest.fixture(scope="module")
+def three_by_eight():
+    from isoexec.models.deepseek_v4_1_flash import deployment as D
+    raw = json.loads((cap.FIXTURES / "config.json").read_text())
+    raw["isoexec_recipe"] = "sm100_lowbit_native"
+    dep = D.load(D.DEPLOY / "node3x8_gsm8k_lowbit.json")
+    held = cap.isoexec_rank(raw, dep.trainer.ep, tp=dep.trainer.tp, dp=dep.trainer.dp)
+    return raw, dep, held, cap.lever_table(raw, dep, held, cap.MEASURED_3X8)
+
+
+def test_init_point_reproduces_the_3x8_operator(three_by_eight):
+    """The operator's measurement at the expert grad buffer (PR #16): 75.35 GiB allocated for a request of 89.94 GiB,
+    3.25 GiB reserved but free, about 0.5 GiB short."""
+    _, _, _, table = three_by_eight
+    as_is = table["rows"][0]
+    assert as_is["levers"] == []
+    init = as_is["init"]
+    assert abs(init["allocated"] / 2**30 - 75.35) < 0.01
+    assert abs(init["grad_request"] / 2**30 - 89.94) < 0.01
+    assert 2.5 < init["reserved_free"] / 2**30 <= 3.25
+    assert -0.6 < as_is["activation_room"] / 2**30 < -0.4
+
+
+def test_levers_bring_isoexec_to_natives_static(three_by_eight, tensors):
+    raw, dep, held, table = three_by_eight
+    rows = {tuple(r["levers"]): r for r in table["rows"]}
+    G = 2**30
+    base = rows[()]["static"]
+    assert abs((base - rows[("vocab_embed",)]["static"]) / G - 2.77) < 0.01
+    assert abs((base - rows[("derived_codes",)]["static"]) / G - 13.59) < 0.01
+    full = rows[("vocab_embed", "shared_tp", "derived_codes")]
+    native = sum(cap.native_storage(cap.native_rank(tensors, dep.trainer.ep, tp=dep.trainer.tp), dep.trainer.dp)
+                 ["gpu"].values())
+    assert 0 < (full["static"] - native) / G < 1                     # the E8M0 scales stay
+    assert full["init"]["reserved_free"] / G < 0.5                     # no FP4 codes left to fragment segments
+    derived = cap.apply_levers(held, ("derived_codes",), dep.trainer.tp)
+    frozen = {n for n, _, _, _, t, _ in derived if not t}
+    assert not any(n.endswith(".weight") and n[: -len("weight")] + "master" in frozen for n in frozen)
+    assert all(n.endswith((".scale", "gate.bias")) or ".indexer." in n or ".engram.embed." in n for n in frozen)

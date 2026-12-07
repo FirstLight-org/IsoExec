@@ -33,7 +33,14 @@ Disk: SkyRL's FP32 Adam files (12 bytes per BF16 element: main, first and second
 rank's dense tensors (its TP shard, or the whole replicated tensor) sharded over DP = ranks / TP, expert tensors whole
 on each rank (expert DP 1).
 
-Excluded: activations, workspaces, the allocator's slack, CUDA contexts, the asleep engine's residue, the loaders.
+Excluded from the static totals: activations, workspaces, the allocator's slack, CUDA contexts, the asleep engine's
+residue, the loaders.
+
+Init point and levers (``init_point``, ``lever_table``): the IsoExec trainer's torch allocator at the request of its
+expert DDP grad buffer, simulated from the same census (parameters in module order, the MoE workspaces of the load,
+Megatron's DDP buffers built from host-staged parameters; PyTorch's caching-allocator rules), as it is and under each
+memory lever (``apply_levers``). At 3x8 TP4 it reproduces the operator's measurement (``MEASURED_3X8``) and gives
+each combination's room for activations after init on that GPU.
 """
 import argparse
 import json
@@ -180,6 +187,249 @@ def isoexec_storage(tensors: list, dp: int) -> dict:
                 adam_per_rank=adam)
 
 
+# ---------------------------------------------------------------------------------------------------- init point
+
+#: The 3x8 operator's measurement at TP4/DP6/EP24 (IsoExec e3695f2e, SkyRL 6d23a242; PR #16), GiB per GPU, at the
+#: allocation of the expert DDP grad buffer (the host-staged DDP patch on): the trainer process held 80.8 (75.35
+#: allocated by torch, 3.25 reserved but free, the rest outside torch's allocator: context, NCCL, symmetric memory),
+#: the level-2-asleep engine on the same GPU 7.35, and 89.3 to 89.5 were free for a buffer of 89.94.
+MEASURED_3X8 = dict(trainer_process=80.8, trainer_allocated=75.35, trainer_reserved_free=3.25, engine_asleep=7.35,
+                    free=89.4, expert_grad_buffer=89.94)
+
+
+def megamoe_workspace_bytes(ranks: int, experts: int, rows: int, topk: int, hidden: int, inter: int, *,
+                            num_shared: int, with_sf: bool = True, num_sms: int = 148) -> int:
+    """Bytes of one MegaMoE buffer (DeepGEMM ``get_symm_buffer_size_for_mega_moe``, ``layout/mega_moe.cuh``
+    ``MegaMoEBuffer``, ``scheduler/mega_moe.cuh`` ring bound), ported line for line; B200 has 148 SMs. At EP = 1 the
+    buffer is a plain ``torch.empty`` (torch's allocator), at EP > 1 symmetric memory."""
+    cdiv = lambda a, b: -(-a // b)  # noqa: E731
+    align = lambda a, b: cdiv(a, b) * b  # noqa: E731
+    cand, lcm_m, max_m, min_m = (8, 16, 32, 64, 96, 128, 192, 240), 1920, 240, 8
+    rows = align(rows, lcm_m)
+    per_rank = experts // ranks
+    routed = rows * ranks * min(topk, per_rank)
+    clusters, n_l1, n_l2 = num_sms // 2, inter * 2 // 256, hidden // 256
+
+    def live_blocks(m_blocks):
+        first = cdiv(cdiv(clusters, n_l2) * n_l1, clusters)
+        interleave = cdiv(n_l1 + (m_blocks - 1) * max(n_l1 - n_l2, 0), clusters) + 1
+        waves = min(max(first, interleave), cdiv(m_blocks * n_l1, clusters))
+        after = cdiv(min(waves * clusters, m_blocks * n_l1), n_l1)
+        growth = cdiv(m_blocks * (n_l2 - n_l1), n_l2) if n_l2 > n_l1 else 0
+        return min(m_blocks, after + growth + cdiv(clusters, min(n_l1, n_l2)))
+
+    ring = align(max(live_blocks(cdiv(routed, m) + per_rank) * m for m in cand), lcm_m)
+    sf_ring = max((ring // m) * align(m, 128) for m in cand) if with_sf else 0
+    pool = align(rows * ranks * min(topk, per_rank) + per_rank * (max_m - 1), lcm_m)
+    # MegaMoESignals: 1,408 B of counters and per-rank grid indices, the per-expert counts, the 20 MiB ring signals
+    signals = align(1408 + 2 * 2048 * 8 + 512 * 8 + 20 * (1 << 20) + 4 * (1 << 15), 128)
+    nbytes = align(signals + experts * rows * 4 + pool * 12, 16)
+    elem = 1 if with_sf else 2
+    shared_sf = cdiv(rows, min_m) * 128 if with_sf else 0
+    sh_inter = inter * num_shared
+    nbytes += rows * hidden * elem + (rows * hidden // 32 if with_sf else 0) + rows * topk * 12      # input
+    if num_shared:
+        nbytes += shared_sf * hidden // 32 * with_sf + rows * sh_inter * elem + shared_sf * sh_inter // 32 * with_sf
+    nbytes += ring * hidden * elem + sf_ring * hidden // 32 * with_sf + ring * 4                     # L1 ring
+    nbytes += ring * inter * elem + sf_ring * inter // 32 * with_sf                                   # L2 ring
+    nbytes += (topk + (1 if num_shared else 0)) * rows * hidden * 2                                   # combine
+    return nbytes
+
+
+def trainer_workspaces(cfg: dict, tp: int, ep: int, gpus_per_node: int, *, home_rows: int | None = None) -> dict:
+    """Bytes of the persistent MoE workspaces the low-bit trainer prepares at the load
+    (``V41Layer.prepare_trainer_execution``), by torch's allocator: EP = 1 the single-rank FP8 x FP4 MegaMoE buffer;
+    an EP group across hosts the fixed-order exchange's two EP = 1 buffers (``ep_lowbit.workspaces``: routed experts
+    at k = 1, and the shared expert's, each over the rank's local experts), ``mega.MAX_ROWS_PER_RANK`` rows. A
+    one-host EP group (symmetric memory, outside torch's allocator) is not counted. ``home_rows``: size the shared
+    expert's buffer for the trainer's largest home slice instead (its calls run on home rows only)."""
+    H, I, E = cfg["hidden_size"], cfg["moe_intermediate_size"], cfg["n_routed_experts"]
+    rows = 8192                                    # mega.MAX_ROWS_PER_RANK
+    if ep == 1:
+        return {"mega_lowbit": megamoe_workspace_bytes(1, E, rows, cfg["num_experts_per_tok"], H, I, num_shared=1)}
+    if ep <= gpus_per_node:
+        return {}
+    local = E // ep
+    return {"fixed_order_routed": megamoe_workspace_bytes(1, local, rows, 1, H, I, num_shared=0),
+            "fixed_order_shared": megamoe_workspace_bytes(1, local, home_rows or rows, 1, H, I, num_shared=1)}
+
+
+class CachingAllocator:
+    """PyTorch's CUDA caching allocator (native segments, the default configuration) reduced to its placement rules:
+    sizes rounded to 512 B; requests up to 1 MiB from 2 MiB small-pool segments, up to 10 MiB from 20 MiB segments,
+    larger ones from their own segment rounded to 2 MiB; best fit (smallest free block, then lowest address) within
+    the pool; a block is split when the rest is at least 512 B (small pool) or more than 1 MiB (large pool); a freed
+    block merges with free neighbours; ``empty_cache`` releases only segments that are wholly free."""
+
+    def __init__(self):
+        self.segments: list[list[list]] = []            # per segment: blocks [start, size, live]; None = released
+        self.pools: list[bool] = []                     # per segment: small pool
+        self.live: dict = {}                            # key -> (segment, start)
+
+    @staticmethod
+    def _round(n: int) -> int:
+        return max(512, -(-n // 512) * 512)
+
+    def alloc(self, key, nbytes: int) -> None:
+        if nbytes == 0:
+            return
+        size = self._round(nbytes)
+        small = size <= 1 << 20
+        best = None
+        for s, blocks in enumerate(self.segments):
+            if blocks is None or self.pools[s] != small:
+                continue
+            for b in blocks:
+                if not b[2] and b[1] >= size and (best is None or (b[1], s, b[0]) < (best[1][1], best[0], best[1][0])):
+                    best = (s, b)
+        if best is None:
+            seg = 2 << 20 if small else 20 << 20 if size < 10 << 20 else -(-size // (2 << 20)) * (2 << 20)
+            self.segments.append([[0, seg, False]])
+            self.pools.append(small)
+            best = (len(self.segments) - 1, self.segments[-1][0])
+        s, b = best
+        rest = b[1] - size
+        if rest >= 512 if small else rest > 1 << 20:
+            blocks = self.segments[s]
+            blocks.insert(blocks.index(b) + 1, [b[0] + size, rest, False])
+            b[1] = size
+        b[2] = True
+        self.live[key] = (s, b[0])
+
+    def free(self, key) -> None:
+        if key not in self.live:
+            return
+        s, start = self.live.pop(key)
+        blocks = self.segments[s]
+        i = next(i for i, b in enumerate(blocks) if b[0] == start)
+        blocks[i][2] = False
+        if i + 1 < len(blocks) and not blocks[i + 1][2]:
+            blocks[i][1] += blocks.pop(i + 1)[1]
+        if i > 0 and not blocks[i - 1][2]:
+            blocks[i - 1][1] += blocks.pop(i)[1]
+
+    def empty_cache(self) -> None:
+        for s, blocks in enumerate(self.segments):
+            if blocks is not None and len(blocks) == 1 and not blocks[0][2]:
+                self.segments[s] = None
+
+    def stats(self) -> dict:
+        segs = [b for b in self.segments if b is not None]
+        reserved = sum(sum(x[1] for x in blocks) for blocks in segs)
+        allocated = sum(x[1] for blocks in segs for x in blocks if x[2])
+        return dict(allocated=allocated, reserved=reserved, reserved_free=reserved - allocated)
+
+
+def ddp_numel(tensors: list) -> int:
+    """Elements of a Megatron DDP buffer over ``tensors`` (each parameter starts on a 64-element boundary)."""
+    out = 0
+    for _, _, _, n, _, _ in tensors:
+        out = -(-out // 64) * 64 + n
+    return out
+
+
+def init_point(tensors: list, workspaces: dict) -> dict:
+    """The trainer's torch allocator at the allocation of its expert grad buffer: every parameter allocated in
+    module order (``storage.allocate_tensors``), the MoE workspaces after the load, then Megatron's DDP buffers built
+    from host-staged parameters (SkyRL ``patch_ddp_host_staged_params``), dense then expert, one buffer at a time:
+    its parameters staged out, ``empty_cache``, ``param_data`` and ``grad_data`` (FP32) allocated, the parameters
+    copied into ``param_data``. Returns bytes: allocated and reserved-but-free when the expert ``grad_data`` is
+    requested, and that request. Load temporaries are assumed released by the staging's ``empty_cache``."""
+    import torch
+
+    size = lambda dtype: torch.empty((), dtype=dtype).element_size()  # noqa: E731
+    a = CachingAllocator()
+    for name, role, dtype, n, _, _ in tensors:
+        if role != "engram_table":                                # host-resident (a device mapping)
+            a.alloc(name, n * size(dtype))
+    for key, nbytes in workspaces.items():
+        a.alloc(key, nbytes)
+    buffers: dict = {}
+    for t in tensors:
+        if t[4]:
+            buffers.setdefault((t[5], t[2]), []).append(t)       # (expert, dtype): Megatron's BufferKey
+    point = None
+    for (expert, dtype), members in sorted(buffers.items(), key=lambda kv: kv[0][0]):
+        for t in members:
+            a.free(t[0])
+        a.empty_cache()
+        numel = ddp_numel(members)
+        a.alloc(("param_data", expert, str(dtype)), numel * size(dtype))
+        if expert and point is None:
+            point = dict(a.stats(), grad_request=numel * 4)
+        a.alloc(("grad_data", expert, str(dtype)), numel * 4)
+    return dict(point or a.stats(), workspaces=sum(workspaces.values()))
+
+
+# ---------------------------------------------------------------------------------------------------- levers
+
+
+def _master_codes(tensors: list) -> set:
+    """Names of the FP8 / FP4 codes whose projection holds a BF16 master (the trained ones)."""
+    masters = {name[: -len(".master")] for name, *_ in tensors if name.endswith(".master")}
+    return {f"{p}.weight" for p in masters}
+
+
+def apply_levers(tensors: list, levers: tuple, tp: int) -> list:
+    """The trainer's tensors with ``levers`` applied (the same 6-tuples as ``isoexec_rank``):
+
+    * ``vocab_embed``: the embedding split by vocabulary over TP, as the head is (masters and gradients 1/TP);
+    * ``shared_tp``: the shared expert's master and codes held 1/TP per TP rank (gathered on use), its FP32
+      gradient a 1/TP shard;
+    * ``derived_codes``: no resident FP8 / FP4 codes for a projection with a master: the codes are derived on use
+      from the master and the resident scale (scales stay; the frozen indexer keeps its codes)."""
+    codes = _master_codes(tensors) if "derived_codes" in levers else set()
+    out = []
+    for name, role, dtype, n, trainable, expert in tensors:
+        if name in codes:
+            continue
+        if "vocab_embed" in levers and name == "embed.weight":
+            n //= tp
+        if "shared_tp" in levers and role == "shared" and name.endswith((".weight", ".master")):
+            n //= tp
+        out.append((name, role, dtype, n, trainable, expert))
+    return out
+
+
+#: The tensor levers, in the order the table applies them, and the workspace lever (``trim_shared_workspace``: the
+#: shared expert's fixed-order buffer sized for the trainer's home slice).
+LEVERS = ("vocab_embed", "shared_tp", "derived_codes")
+COMBOS = ((), ("vocab_embed",), ("shared_tp",), ("derived_codes",), ("trim_shared_workspace",),
+          ("vocab_embed", "shared_tp"), ("vocab_embed", "derived_codes"), ("vocab_embed", "shared_tp", "derived_codes"),
+          ("vocab_embed", "shared_tp", "derived_codes", "trim_shared_workspace"))
+
+
+def lever_table(raw: dict, dep, tensors: list, measured: dict | None = None) -> dict:
+    """Static bytes and the init point (``init_point``) of the trainer as it is and under each combination of levers
+    in ``COMBOS``. With ``measured`` (``MEASURED_3X8``, the declaration it was taken at): the allocator's budget on
+    that GPU (the trainer's process plus the free memory, less what the process holds outside torch's allocator), the
+    reserve the simulation does not explain (measured minus simulated, as is), and per combination the room left
+    after the expert grad buffer for activations and per-step transients (budget - allocated - grad buffer -
+    simulated reserve - the unexplained reserve)."""
+    tp, ep, dp = dep.trainer.tp, dep.trainer.ep, dep.trainer.dp
+    cfg = raw.get("text_config", raw)
+    home = -(-dep.trainer_max_tokens // tp) if dep.trainer_max_tokens else None
+    rows = []
+    for combo in COMBOS:
+        ws = trainer_workspaces(cfg, tp, ep, dep.gpus_per_node,
+                                home_rows=home if "trim_shared_workspace" in combo else None)
+        held = apply_levers(tensors, combo, tp)
+        storage = isoexec_storage(held, dp)
+        rows.append(dict(levers=list(combo), gpu=storage["gpu"], static=sum(storage["gpu"].values()),
+                         workspaces=ws, init=init_point(held, ws)))
+    out = dict(rows=rows)
+    if measured:
+        G = GIB
+        outside = measured["trainer_process"] - measured["trainer_allocated"] - measured["trainer_reserved_free"]
+        budget = (measured["trainer_process"] + measured["free"] - outside) * G
+        unexplained = measured["trainer_reserved_free"] * G - rows[0]["init"]["reserved_free"]
+        for r in rows:
+            i = r["init"]
+            r["activation_room"] = budget - i["allocated"] - i["grad_request"] - i["reserved_free"] - unexplained
+        out.update(budget=budget, outside_allocator=outside * G, unexplained_reserve=unexplained, measured=measured)
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------- report
 
 
@@ -212,8 +462,8 @@ def main():
         dep = D.load(path)
         D.admit(dep, raw)
         tp, ep, dp, gpus = dep.trainer.tp, dep.trainer.ep, dep.trainer.dp, dep.gpus_per_node
-        arms = {"native": native_storage(native_rank(tensors, ep, tp=tp), dp),
-                "isoexec": isoexec_storage(isoexec_rank(raw, ep, tp=tp, dp=dp), dp)}
+        held = isoexec_rank(raw, ep, tp=tp, dp=dp)
+        arms = {"native": native_storage(native_rank(tensors, ep, tp=tp), dp), "isoexec": isoexec_storage(held, dp)}
         for arm in arms.values():
             static = sum(arm["gpu"].values())
             arm["gpu_static_gib"] = static / GIB
@@ -222,7 +472,9 @@ def main():
             arm["host_static_gib"] = arm["host"]["static_total"] / GIB
             arm["host_left_gib"] = args.host_gib - arm["host_static_gib"]
             arm["adam_per_node_gib"] = gpus * arm["adam_per_rank"] / GIB
-        result["shapes"][dep.name] = dict(trainer=vars(dep.trainer), engine=vars(dep.engine), **arms)
+        measured = MEASURED_3X8 if (dep.nodes, tp, ep) == (3, 4, 24) else None
+        result["shapes"][dep.name] = dict(trainer=vars(dep.trainer), engine=vars(dep.engine), **arms,
+                                          levers=lever_table(raw, dep, held, measured))
     text = json.dumps(result, indent=1, sort_keys=True)
     if args.output:
         args.output.write_text(text + "\n")
@@ -234,6 +486,11 @@ def main():
             print(f"{name} {arm:7s} GPU {a['gpu_static_gib']:7.2f} GiB {g} left {a['gpu_left_gib']:6.2f}; host "
                   f"{a['host_static_gib']:7.1f} GiB left {a['host_left_gib']:7.1f} (+{cache:.0f} page cache); "
                   f"Adam {a['adam_per_node_gib']:7.1f} GiB per node")
+        for r in shape["levers"]["rows"]:
+            room = f", room after init {r['activation_room'] / GIB:6.2f}" if "activation_room" in r else ""
+            print(f"  isoexec {'+'.join(r['levers']) or 'as is':58s} static {r['static'] / GIB:7.2f} GiB; init: "
+                  f"allocated {r['init']['allocated'] / GIB:6.2f}, reserved free {r['init']['reserved_free'] / GIB:5.2f},"
+                  f" grad buffer {r['init']['grad_request'] / GIB:6.2f}{room}")
 
 
 if __name__ == "__main__":
