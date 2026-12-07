@@ -362,6 +362,24 @@ def phase_contamination(spans, side: list[dict], arm: list[dict], cards: list[st
     return out
 
 
+def incomplete_steps(spans, logged: set[int]) -> list[dict]:
+    """Rows for steps the timers show but steps.jsonl lacks (a step that failed before its metrics were logged): the
+    timings of the phases that finished, every other column empty, marked ``incomplete``. They are shown with their
+    contamination and left out of means, medians, curves and the learning-signal statement."""
+    rows = []
+    for step in sorted({s for s, _ in spans if s >= 1} - logged):
+        row = {"step": step, **{col: None for col, _ in COLUMNS}, "incomplete": True}
+        for col, timer in TIMED_PHASES:
+            if (step, timer) in spans:
+                row[col] = sum(b - a for a, b in spans[(step, timer)])
+        rows.append(row)
+    return rows
+
+
+def complete(rows: list[dict]) -> list[dict]:
+    return [r for r in rows if not r.get("incomplete")]
+
+
 def median(vals):
     vals = sorted(v for v in vals if isinstance(v, (int, float)))
     if not vals:
@@ -545,6 +563,7 @@ def main() -> int:
         mem, foreign = per_phase(samples, windows)
         dirty = contamination(samples, step_windows(run))
         spans = timer_spans(run)
+        steps += incomplete_steps(spans, {r["step"] for r in steps})
         cards = sorted((samples[0].get("gpu_used_mib") or {}) if samples else (side[0]["cards"] if side else {}))
         for row in steps:
             c = dirty.get(row["step"], {})
@@ -566,13 +585,13 @@ def main() -> int:
     cols = [c for c, _ in COLUMNS]
     with open(out / "steps.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["arm", "step"] + cols)
+        w.writerow(["arm", "step"] + cols + ["incomplete"])
         for arm in arms:
             for r in data[arm]["steps"]:
-                w.writerow([arm, r["step"]] + [r[c] for c in cols])
+                w.writerow([arm, r["step"]] + [r[c] for c in cols] + [bool(r.get("incomplete"))])
     summary = {}
     for arm in arms:
-        rows = [r for r in data[arm]["steps"] if r["step"] >= a.first_step]
+        rows = [r for r in complete(data[arm]["steps"]) if r["step"] >= a.first_step]
         summary[arm] = {c: mean([r[c] for r in rows]) for c in cols}
         summary[arm]["steps_in_mean"] = len(rows)
     base = summary.get(spec.BASELINE, {})
@@ -614,7 +633,7 @@ def main() -> int:
         w = csv.writer(f)
         w.writerow(["arm", "step"] + [c for c, _ in CURVES])
         for arm in arms:
-            for r in data[arm]["steps"]:
+            for r in complete(data[arm]["steps"]):
                 w.writerow([arm, r["step"]] + [r[c] for c, _ in CURVES])
     try:
         import matplotlib
@@ -626,8 +645,8 @@ def main() -> int:
         fig, axes = plt.subplots(2, 3, figsize=(15, 8), sharex=True)
         for ax, (col, title) in zip(axes.flat, CURVES):
             for arm in arms:
-                xs = [r["step"] for r in data[arm]["steps"] if r[col] is not None]
-                ys = [r[col] for r in data[arm]["steps"] if r[col] is not None]
+                xs = [r["step"] for r in complete(data[arm]["steps"]) if r[col] is not None]
+                ys = [r[col] for r in complete(data[arm]["steps"]) if r[col] is not None]
                 ax.plot(xs, ys, marker="o", ms=3, label=arm, color=colors.get(arm))
             ax.set_title(title)
             ax.set_xlabel("update")
@@ -681,13 +700,14 @@ def main() -> int:
           "Contamination changes timings only. It does not change what any kernel computes, so the curves (loss, grad "
           "norm, reward, entropy, response length) and the trainer-vs-rollout log-prob mismatch are unaffected by it; "
           "the native arms' run-to-run nondeterminism is there with or without foreign load."]
-    signals = [x for x in (learning_signal(arm, data[arm]["steps"]) for arm in arms) if x]
+    signals = [x for x in (learning_signal(arm, complete(data[arm]["steps"])) for arm in arms) if x]
     L += ["", "## Learning signal", ""] + ([f"- {x}" for x in signals] or
                                           ["Every arm had a non-zero reward (and advantage) in some update."])
     L += ["", "## Per step", "", "| arm | step | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
     for arm in arms:
         for r in data[arm]["steps"]:
-            L.append(f"| {arm} | {r['step']} | " + " | ".join(fmt(r[c]) for c in cols) + " |")
+            step = f"{r['step']} (incomplete)" if r.get("incomplete") else r["step"]
+            L.append(f"| {arm} | {step} | " + " | ".join(fmt(r[c]) for c in cols) + " |")
     L += ["", "## Per-step timings and their contamination", "",
           "Per timing: seconds; per card the foreign processes' mean SM% / most foreign processes at once over the "
           "phase (SM '?' without the sidecar); the host load average mean / max; foreign CPU cores (mean); foreign "
@@ -700,13 +720,14 @@ def main() -> int:
         for r in data[arm]["steps"]:
             for col, _ in TIMED_PHASES:
                 pc = r["phase_contam"].get(col)
+                label = f"{r['step']} (incomplete)" if r.get("incomplete") else r["step"]
                 if not pc or not pc["source"]:
-                    L.append(f"| {r['step']} | {col} | {fmt(r.get(col))} | " + " | ".join("-" for _ in cs)
-                             + " | - | - | - | no samples |")
+                    L.append(f"| {label} | {col} | {fmt(r.get(col))} | " + " | ".join("-" for _ in cs)
+                             + f" | - | - | - | {'no samples' if pc else 'not run'} |")
                     continue
                 sm = {c: "?" if pc["sm"][c] is None else f"{pc['sm'][c]:.0f}" for c in cs}
                 anon = "-" if pc["anon_growth"] is None else f"{pc['anon_growth']:+.1f}"
-                L.append(f"| {r['step']} | {col} | {fmt(r.get(col))} | "
+                L.append(f"| {label} | {col} | {fmt(r.get(col))} | "
                          + " | ".join(f"{sm[c]} / {pc['n'][c]}" for c in cs)
                          + f" | {fmt(pc['load_mean'])} / {fmt(pc['load_max'])} | {fmt(pc['cpu'])} | {anon} | "
                          f"{'; '.join(pc['why']) or 'clean'} |")
@@ -715,7 +736,7 @@ def main() -> int:
     L += [f"## Medians over steps {a.first_step}..: clean steps vs all steps", "",
           "| arm | timing | median clean (steps) | median all (steps) | clean / all |", "|---|---|---|---|---|"]
     for arm in arms:
-        rows = [r for r in data[arm]["steps"] if r["step"] >= a.first_step]
+        rows = [r for r in complete(data[arm]["steps"]) if r["step"] >= a.first_step]
         clean = [r for r in rows if not r["contaminated"]]
         for col in timing_cols:
             mc, ma = median([r[col] for r in clean]), median([r[col] for r in rows])
@@ -779,8 +800,9 @@ def main() -> int:
     base = (data.get("native-bf16") or {}).get("params") or {}
     for arm in arms:
         pr = data[arm].get("params") or {}
-        opt = [r["optimizer_s"] for r in data[arm]["steps"] if r["step"] >= a.first_step and r["optimizer_s"] is not None] \
-            or [r["optimizer_s"] for r in data[arm]["steps"] if r["optimizer_s"] is not None]
+        opt = [r["optimizer_s"] for r in complete(data[arm]["steps"]) if r["step"] >= a.first_step
+               and r["optimizer_s"] is not None] \
+            or [r["optimizer_s"] for r in complete(data[arm]["steps"]) if r["optimizer_s"] is not None]
         ratio = f"{pr['trainable'] / base['trainable']:.2f}x" if pr.get("trainable") and base.get("trainable") else "-"
         L.append(f"| {arm} | {pr.get('trainable', 0):,} | {ratio} | {pr.get('embedding', 0):,} | "
                  f"{pr.get('shared_experts', 0):,} | {pr.get('total', 0):,} | "
