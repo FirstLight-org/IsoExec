@@ -908,14 +908,15 @@ def accept(a) -> int:
             f"{sum(int(g[2]) for g in audit)} over {len(audit)} audited steps", "0 differing")
         # every transport verdict IsoExec logs (engine and trainer): the form each symmetric-memory fast path and
         # pik's tree all-reduce took. Records are matched anywhere in the text (two processes may share a line).
-        verdicts = {}
+        verdicts, bad = {}, {}
         for kind, pattern, good in TRANSPORT_VERDICTS:
             for m in re.finditer(pattern, log):
-                verdicts.setdefault(kind, {}).setdefault(m.group("form"), 0)
-                verdicts[kind][m.group("form")] += 1
-        bad = {k: {f: n for f, n in forms.items() if not re.fullmatch(good, f)}
-               for k, forms in verdicts.items()}
-        bad = {k: v for k, v in bad.items() if v}
+                form = m.group("form")
+                seen = verdicts.setdefault(kind, {})
+                seen[form] = seen.get(form, 0) + 1
+                if not re.fullmatch(good, form):       # this kind's fast-path forms
+                    off = bad.setdefault(kind, {})
+                    off[form] = off.get(form, 0) + 1
         rec("isoexec.transport_verdicts", "tp_reducer" in verdicts and not bad,
             dict(verdicts=verdicts, not_symmetric=bad),
             "every TP reducer verdict the symmetric-memory tree, every EP exchange MegaMoE symmetric memory, every "
