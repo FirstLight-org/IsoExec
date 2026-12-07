@@ -32,6 +32,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CACHE = Path(os.environ.get("V41_3ARM_ROOT", HERE)) / "cache" / "provenance"
 # Fields every arm of one comparison must share (compare); arm-specific fields are recorded but not compared.
+# Installed files that differ from their wheel's RECORD on this host's venv and that no arm imports, with the reason;
+# any other modified or missing file is a problem (a final arm refuses it).
+ACCEPTED_MODIFIED = {
+    "flashinfer_python-0.7.2.post1.dist-info": ({"build_backend.py"}, "the wheel's PEP 517 build hook, never imported"),
+    "pynvvideocodec-2.0.4.dist-info": ({"PyNvVideoCodec/PyNvVideoCodec_121.cpython-312-x86_64-linux-gnu.so",
+                                        "PyNvVideoCodec/PyNvVideoCodec_130.cpython-312-x86_64-linux-gnu.so"},
+                                       "NVIDIA's video codec bindings, not imported by SkyRL, vLLM or IsoExec"),
+}
 SHARED = ("code.isoexec.commit", "code.isoexec.dirty", "code.skyrl.commit", "code.skyrl.dirty",
           "venv.record.summary", "venv.freeze_sha256", "venv.python", "checkpoint.manifest_sha256",
           "checkpoint.files", "data.sha256", "harness.sha256", "runtime.driver", "runtime.nvcc", "runtime.torch",
@@ -132,8 +140,11 @@ def verify_records(python: str) -> dict:
                 got = base64.urlsafe_b64encode(bytes.fromhex(cache.digest(p))).rstrip(b"=").decode()
                 if got != row[1][7:]:
                     bad.append(row[0])
+            files, reason = ACCEPTED_MODIFIED.get(name, (set(), ""))
+            accepted = sorted(b for b in bad if b in files)
+            bad = [b for b in bad if b not in files]
             return name, dict(files=len(rows), modified=len(bad), missing=len(missing), modified_examples=bad[:10],
-                              missing_examples=missing[:10])
+                              missing_examples=missing[:10], accepted=accepted, accepted_reason=reason if accepted else "")
 
         with ThreadPoolExecutor(max_workers=16) as pool:
             for name, result in pool.map(check, jobs):
@@ -144,7 +155,8 @@ def verify_records(python: str) -> dict:
     cache.save()
     summary = dict(distributions=len(dists), files=sum(d.get("files", 0) for d in dists.values()),
                    modified=sum(d.get("modified", 0) for d in dists.values()),
-                   missing=sum(d.get("missing", 0) for d in dists.values()))
+                   missing=sum(d.get("missing", 0) for d in dists.values()),
+                   accepted={k: d["accepted"] for k, d in dists.items() if d.get("accepted")})
     return dict(paths=paths, summary=summary, problems=problems, distributions=dists,
                 cache=dict(hits=cache.hits, misses=cache.misses))
 

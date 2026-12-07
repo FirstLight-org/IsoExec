@@ -188,7 +188,9 @@ def kill_tree(root: int | None, run_id: str, log) -> list[int]:
                 try:
                     with open(f"/proc/{d}/stat") as f:
                         s = f.read()
-                    par[int(d)] = int(s[s.rfind(")") + 2:].split()[1])
+                    state, ppid = s[s.rfind(")") + 2:].split()[:2]
+                    if state not in ("Z", "X"):     # exited, waiting for its parent to reap it
+                        par[int(d)] = int(ppid)
                 except (OSError, ValueError, IndexError):
                     pass
         found = descendants(root, par) if root else set()

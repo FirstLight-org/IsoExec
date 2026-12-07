@@ -32,15 +32,17 @@ manifest() {
   CUDA_VISIBLE_DEVICES= "$PY" "$here/provenance.py" manifest "$CKPT" --output "$prep/$(basename "$CKPT").manifest.json"
 }
 
-on_card() {   # on_card LOG CMD...: run on one locked card of 1 2 4 5, with a hard timeout
+on_card() {   # on_card LOG CMD...: run on the first card of 1 2 4 5 whose lock is free (waits up to WAIT_LOCKS s)
   local log=$1; shift
-  local cards=${SWEEP_CARD:-1 2 4 5} n
-  for n in $cards; do
-    if flock -n "$LOCK_DIR/.gpu$n.lock" -c "true"; then
-      echo "card $n: $*" >> "$log"
-      CUDA_VISIBLE_DEVICES=$n flock -n "$LOCK_DIR/.gpu$n.lock" timeout 7200 "$@" >> "$log" 2>&1
-      return $?
-    fi
+  local cards=${SWEEP_CARD:-1 2 4 5} n rc deadline=$(( $(date +%s) + ${WAIT_LOCKS:-3600} ))
+  while (( $(date +%s) < deadline )); do
+    for n in $cards; do
+      echo "$(date +%FT%T) card $n: $*" >> "$log"
+      CUDA_VISIBLE_DEVICES=$n flock -n -E 75 "$LOCK_DIR/.gpu$n.lock" timeout 7200 "$@" >> "$log" 2>&1 && return 0
+      rc=$?
+      ((rc == 75)) || return $rc
+    done
+    sleep 20
   done
   echo "no free card among $cards" | tee -a "$log" >&2
   return 75
@@ -51,6 +53,7 @@ prebuilt() {
   sha=$(git -C "$root" rev-parse HEAD:isoexec)       # the isoexec/ tree: a commit outside it serves the same store
   store=${ISOEXEC_PREBUILT_DIR:-$V41_3ARM_ROOT/prebuilt/tree-${sha:0:12}}
   mkdir -p "$store"
+  export ISOEXEC_PREBUILT_DIR=$store          # the sweep and the replay bind the store at process start
   labels=$("$PY" -c 'from isoexec.models.deepseek_v4_1_flash.deployment import PREBUILT_LABELS; print(",".join(PREBUILT_LABELS))')
   mapfile -t sweep < <("$PY" -m isoexec.models.deepseek_v4_1_flash.deployment sweep-args "$dep")
   echo "store $store (IsoExec $sha); sweep ${sweep[*]}" | tee "$prep/prebuilt-${sha:0:12}.txt"

@@ -142,18 +142,21 @@ CUDA_VISIBLE_DEVICES= "$PY" "$here/provenance.py" record --run "$run" --arm "$ar
 tail -n 1 "$run/provenance.log"
 
 # ---------------------------------------------------------------------------------------------- the four cards
-locks=()
+# All four or none: a lane waiting for one card must not hold the others meanwhile.
 deadline=$(( $(date +%s) + wait_locks ))
-for n in 1 2 4 5; do
-  exec {fd}>"$LOCK_DIR/.gpu$n.lock"
-  until flock -n "$fd"; do
-    if (( $(date +%s) >= deadline )); then
-      echo "card $n is locked by another lane (waited ${wait_locks}s)" | tee "$run/rc.txt" >&2
-      exit 75
-    fi
-    sleep 10
+while :; do
+  locks=() busy=""
+  for n in 1 2 4 5; do
+    exec {fd}>"$LOCK_DIR/.gpu$n.lock"
+    if flock -n "$fd"; then locks+=("$fd"); else exec {fd}>&-; busy="$busy $n"; fi
   done
-  locks+=("$fd")
+  [[ -z $busy ]] && break
+  for fd in "${locks[@]}"; do flock -u "$fd"; exec {fd}>&-; done
+  if (( $(date +%s) >= deadline )); then
+    echo "cards$busy are locked by another lane (waited ${wait_locks}s)" | tee "$run/rc.txt" >&2
+    exit 75
+  fi
+  sleep 15
 done
 echo "$(date +%FT%T) took the locks of cards 1 2 4 5" | tee "$run/locks.txt"
 # The previous holder's trainer (DeepGEMM's MPS daemon) can hold a card for minutes after it exits.
