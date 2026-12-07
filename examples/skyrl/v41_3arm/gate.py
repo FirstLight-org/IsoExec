@@ -805,7 +805,9 @@ def accept(a) -> int:
         results.append(dict(id=cid, status=status, observed=observed, expected=expected))
         print(f"ACCEPT {status:4s} {cid}: observed {short(observed)}; expected {short(expected)}")
 
-    log = ANSI.sub("", (run / "skyrl.log").read_text(errors="replace")) if (run / "skyrl.log").is_file() else ""
+    # SkyRL's own output plus its infra logs (logs/infra-*.log), where the Ray workers' output (the engines') lands
+    log = "\n".join(ANSI.sub("", p.read_text(errors="replace")) for p in
+                    [run / "skyrl.log", *sorted((run / "logs").glob("*.log"))] if p.is_file())
     steps = [json.loads(l) for l in (run / "steps.jsonl").read_text().splitlines() if l.strip()] \
         if (run / "steps.jsonl").is_file() else []
     rc = (run / "rc.txt").read_text().strip() if (run / "rc.txt").is_file() else None
@@ -871,7 +873,8 @@ def accept(a) -> int:
         rec("native.reload_patch_active", reload_patch, reload_patch, True)
         iso = [l.strip()[:200] for l in log.splitlines() if "isoexec" in l.lower()
                and "VLLM_ISOEXEC_REGISTERED" not in l and "/isoexec-runtime" not in l.lower()
-               and "v41-3arm" not in l and "isoexec_root" not in l]
+               and "v41-3arm" not in l and "isoexec_root" not in l
+               and not re.search(r"\bisoexec: null\s*$", l)]          # SkyRL's config dump of the unset section
         rec("native.no_isoexec_line", not iso, iso[:5] or "none", "no IsoExec log line")
         tuned = "Running FlashInfer autotune with" in log or "[Autotuner]: Saved" in log
         cached = "Using FlashInfer autotune cache file" in log
