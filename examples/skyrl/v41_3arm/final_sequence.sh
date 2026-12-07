@@ -9,6 +9,8 @@
 #                 isoexec is the engine's first load of the slice; native-fq warms the FlashInfer autotune cache if the
 #                 pins moved it). Each needs rc 0, gate PASS, acceptance PASS (for the preflight a native arm may
 #                 autotune), provenance at the pins with no problem. Then config_diff over the three: PASS (no c/d).
+#   (between)     while $V41_3ARM_ROOT/prep/sweep.running exists (a prebuilt sweep of this tree writing the store), wait;
+#                 its prep/sweep.rc must then read 0.
 #   2. timed      run_v41_3arm.sh ARM --name NAME --final for isoexec, native-fq, native-bf16: rc 0, gate PASS,
 #                 acceptance PASS. Nothing may change between arms: each arm's provenance (IsoExec and SkyRL commits and
 #                 trees, harness, venv, checkpoint, runtime, cards) must equal the phase's first arm's
@@ -83,8 +85,14 @@ if gate.get("verdict") != "PASS":
                                                                  if c.get("status") == "FAIL")[:300])
 acc = load("acceptance.json")
 failed = [c for c in acc.get("checks", []) if c.get("status") == "FAIL"]
-if phase == "preflight":    # a preflight native arm may warm the autotune cache (the timed arm may not)
-    failed = [c for c in failed if c.get("id") != "native.autotune_cache_warm"]
+if phase == "preflight":
+    # A preflight may warm what the sealed timed arm only reads: native's autotune cache, IsoExec's prebuilt store
+    # (unsealed outside --final, so it compiles into the store rather than refusing; a seal line still fails).
+    def warmed(c):
+        if c.get("id") == "native.autotune_cache_warm":
+            return True
+        return c.get("id") == "isoexec.no_post_seal_compiles" and not (c.get("observed") or {}).get("lines")
+    failed = [c for c in failed if not warmed(c)]
 if not acc or failed:
     problems.append("acceptance " + (", ".join(c.get("id", "?") for c in failed) or "missing"))
 prov = load("provenance.json")
@@ -131,8 +139,22 @@ run_phase() {   # run_phase PHASE
   note "$phase" report DONE "$runs/$where/report.md"
 }
 
+wait_sweep() {   # the sealed timed arms read the store: no sweep may still be writing it, and the last one passed
+  local flag="$V41_3ARM_ROOT/prep/sweep.running" rcf="$V41_3ARM_ROOT/prep/sweep.rc" waited=0
+  [[ -e $flag ]] && note sweep - WAITING "$flag"
+  while [[ -e $flag ]]; do
+    sleep 30; waited=$((waited + 30))
+    ((waited < 14400)) || fail sweep - "still running after 4 h ($flag)"
+  done
+  if [[ -e $rcf ]]; then
+    [[ $(cat "$rcf") == 0 ]] || fail sweep - "prebuilt sweep rc $(cat "$rcf") (prep/prepare-prebuilt-sp.log)"
+    note sweep - PASSED "rc 0 after ${waited} s"
+  fi
+}
+
 note start - RUNNING "IsoExec $ISOEXEC_PIN, SkyRL $SKYRL_PIN, from $from"
 [[ $from == preflight ]] && run_phase preflight
+wait_sweep
 run_phase timed
 note done - PASSED "six arms passed; report $runs/$name/report.md"
 exit 0
