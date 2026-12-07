@@ -129,6 +129,8 @@ J4 ran the same build without SP at 1 and 64 chunks. These are the TP4 SP-versus
 
 Without SP the peak was 33.68 GiB and saved activations 3.00 GiB, against SP's 32.70 and 1.88. Attention, mHC and the norms then run on the TP group's replicated rows.
 
+J3 ran SP with full recompute (`--recompute 1`: uniform, span 1) at 1 and 64 chunks. The log-probs were again bitwise the rollout's, and every main_grad on every rank was bitwise J1's, before and after the finalizer, so recompute changes no bit. The seal held, the receipts were `per_step` and the replicas were equal. The peak fell to 31.61 GiB (2.98 GiB dynamic, against J1's 4.07), and saved activations to 0.25 GiB, the regions' inputs and the embedding and head.
+
 
 ### Projected to the 3×8 trainer at 1 chunk, SP4, no recompute
 
@@ -159,7 +161,7 @@ With full recompute (`trainer.gradient_checkpointing`, uniform, span 1) the chec
 | 1,552 | 0.39 | 0.28 | 4.81 | 3.89 | 0.55 | 9.9 GiB |
 | 1,728 | 0.43 | 0.32 | 5.35 | 3.91 | 0.57 | 10.6 GiB |
 
-Full recompute therefore saves about 3.6 GiB at 1,040 rows. If each decoder block were its own region, it would save about 6.2 GiB (a peak of about 5.4 GiB), but the decoder is one region. Before 524ad66a the trainer refused full recompute under SP at build ("Native full recompute requires layer inputs before their region"): the SP pass's stride nodes carried no layer.
+Full recompute therefore saves about 3.6 GiB at 1,040 rows. If each decoder block were its own region, it would save about 6.2 GiB (a peak of about 5.4 GiB), but the decoder is one region. Until the SP pass gave the strides it derives for a layer's chunked outputs that layer, the trainer refused full recompute under SP at build ("Native full recompute requires layer inputs before their region"). J3 checks it on the slice.
 
 ### Native BF16 at 3×8, from its source
 
