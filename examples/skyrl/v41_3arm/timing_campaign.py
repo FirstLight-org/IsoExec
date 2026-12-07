@@ -9,7 +9,7 @@ checkouts), HARNESS (the pinned checkout's harness directory: its run_v41_3arm.s
 It waits for the chain (PID gone, RUNS/NAME.status.log ending in "done - PASSED"; anything else: it does not start),
 then runs rounds rNN: isoexec, native-fq, native-bf16, each `run_v41_3arm.sh ARM --name timing-rNN --final`, the
 curve runs' own launch at the same pins (10 updates; step 1 is the warm-up), until RUNS/timing.stop exists (checked
-before every run). Before a run: / and /raid must have >= 20 GB free (else PAUSED until they do), then the chain's
+before every run); while RUNS/timing.hold exists it starts nothing (HELD lines every 10 min). Before a run: / and /raid must have >= 20 GB free (else PAUSED until they do), then the chain's
 host-RAM admission (MemAvailable >= the arm's peak + 150 GiB for 2 min, no other user's process >= 600 GiB RSS), then
 the card holds are released. After it: holds back up, the chain's verdict (report.run_verdict: rc 0, gate PASS,
 acceptance PASS judged on the compiled artifacts, provenance without problems) and provenance equal to the curve's
@@ -59,6 +59,7 @@ class Campaign:
         self.log_path = self.out / "timing.status.log"
         self.state_path = self.out / "timing.status.json"
         self.stop_path = self.runs / "timing.stop"
+        self.hold_path = self.runs / "timing.hold"
         self.hold_dir = Path(os.environ.get("HOLD_DIR") or Path(os.environ.get("V41_3ARM_ROOT", self.runs.parent)) / "holds")
         self.state = json.loads(self.state_path.read_text()) if self.state_path.is_file() else {}
         self.state.setdefault("milestones", {arm: [] for arm in ARMS})
@@ -91,6 +92,21 @@ class Campaign:
             self.note("chain", "-", "STOPPED", f"the chain did not pass, the campaign does not start (last line: {last[:200]})")
             return False
         return True
+
+    def wait_hold(self, what: str, arm: str):
+        """While RUNS/timing.hold exists (the coordinator lends the cards out), start nothing; a line every 10 min."""
+        if not self.hold_path.exists():
+            return
+        since = last = time.time()
+        self.note(what, arm, "HELD", f"{self.hold_path} exists: {self.hold_path.read_text().strip()[:200]}")
+        if self.a.dry:
+            return
+        while self.hold_path.exists() and not self.stop_path.exists():
+            time.sleep(30)
+            if time.time() - last >= 600:
+                last = time.time()
+                self.note(what, arm, "HELD", f"for {time.time() - since:.0f} s ({self.hold_path})")
+        self.note(what, arm, "RESUMED", f"{self.hold_path} gone after {time.time() - since:.0f} s")
 
     # ------------------------------------------------------------------------------------------- admission
     def disk_ok(self) -> bool:
@@ -275,6 +291,7 @@ class Campaign:
     def run(self) -> int:
         if not self.a.dry and not self.wait_for_chain():
             return 1
+        self.wait_hold("start", "-")
         self.note("start", "-", "RUNNING", f"IsoExec {os.environ.get('ISOEXEC_PIN')}, SkyRL {os.environ.get('SKYRL_PIN')}; "
                   f"curve {self.curve}; harness {self.harness}; analysis {HERE}; stop file {self.stop_path}")
         self.state["runs_this_start"] = 0
@@ -284,11 +301,16 @@ class Campaign:
         while not self.stop_path.exists():
             r, arm = self.next_slot()
             where = f"timing-r{r:02d}"
+            self.wait_hold(where, arm)
+            if self.a.dry and self.hold_path.exists():
+                break
             if not self.disk_ok():
                 if self.a.dry:
                     break
                 continue
             self.admit(arm, where)
+            if self.hold_path.exists() and not self.a.dry:
+                continue                                    # held while it waited for host RAM: wait, then admit again
             if self.stop_path.exists() or (self.a.max_runs is not None and self.state["runs_this_start"] >= self.a.max_runs):
                 break
             if not self.holds_down():
