@@ -315,6 +315,32 @@ def _switches() -> dict:
     return out
 
 
+# Module attributes that switch activation recompute on where they are True (megatron-core: TransformerLayer,
+# attention, MLA, MoE layer and experts, TransformerBlock's mHC), or that list the recomputed regions (IsoExec's
+# MegatronModel). Inert settings (recompute_modules without a granularity) are not module state, so they are not here.
+_RECOMPUTE_ATTR = __import__("re").compile(r"recompute|^checkpoint_core_attention$")
+_RECOMPUTE_REGIONS = ("activation_checkpoint_layers", "_activation_checkpoint_regions")
+
+
+def _recompute_active(chunks) -> dict:
+    """Every module attribute of the built model that turns activation recompute on, by attribute name."""
+    active: dict = {}
+    scanned = 0
+    for i, chunk in enumerate(chunks):
+        for path, module in chunk.named_modules():
+            scanned += 1
+            for name, value in vars(module).items():
+                if name not in _RECOMPUTE_REGIONS and not _RECOMPUTE_ATTR.search(name):
+                    continue
+                on = value is True if name not in _RECOMPUTE_REGIONS else bool(value)
+                if on:
+                    entry = active.setdefault(name, dict(count=0, examples=[]))
+                    entry["count"] += 1
+                    if len(entry["examples"]) < 3:
+                        entry["examples"].append(f"{i}:{path or '<root>'}")
+    return dict(modules_scanned=scanned, active=active)
+
+
 def _dump_trainer(worker, role) -> None:
     chunks = list(getattr(worker, "actor_module", None) or [])
     ddp = []
@@ -333,7 +359,8 @@ def _dump_trainer(worker, role) -> None:
         role=role, worker_cls=f"{type(worker).__module__}.{type(worker).__qualname__}", grid=_grid(),
         transformer_configs=_transformer_configs(worker, chunks), ddp=ddp,
         optimizers=_optimizer_configs(getattr(worker, "optimizer", None)), worker_resolved=resolved,
-        params=_census(chunks), switches=_switches(), counters=_snapshot_counters(), skyrl_cfg=skyrl_cfg))
+        params=_census(chunks), recompute=_recompute_active(chunks), switches=_switches(),
+        counters=_snapshot_counters(), skyrl_cfg=skyrl_cfg))
 
 
 def _dump_runtime(worker, call) -> None:

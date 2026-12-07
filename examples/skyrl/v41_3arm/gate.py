@@ -385,18 +385,11 @@ class Gate:
                        "trainer.gradient_accumulation_fusion",
                    "trainer.policy.megatron_config.transformer_config_kwargs.moe_router_bias_update_rate":
                        "trainer.router_bias_frozen",
-                   "trainer.remove_microbatch_padding": "trainer.remove_microbatch_padding",
-                   "trainer.policy.megatron_config.freeze_dsa_indexer": "config.freeze_dsa_indexer"}
+                   "trainer.remove_microbatch_padding": "trainer.remove_microbatch_padding"}
         for key, _, _ in wrong:
-            if mapping.get(key) in self.excuses or (key.endswith("freeze_dsa_indexer")
-                                                     and "isoexec-freeze-indexer-kwarg" in self.launch.get("pending", [])
-                                                     and self.arm == "isoexec"):
+            if mapping.get(key) in self.excuses:
                 out.add(key)
-                if key.endswith("freeze_dsa_indexer"):
-                    self.excuses[f"config.{key}"] = "isoexec-freeze-indexer-kwarg (new): IsoExec requires " \
-                                                     "freeze_dsa_indexer=false and freezes the indexer by name"
-                else:
-                    self.excuses[f"config.{key}"] = self.excuses[mapping[key]]
+                self.excuses[f"config.{key}"] = self.excuses[mapping[key]]
         return out
 
     def check_env(self, cid, env, *, trainer=True):
@@ -546,6 +539,14 @@ class Gate:
                     all(tc.get(f) is None for tc in all_tcs for f in fields) and gc == {False},
                     dict(built=[json.loads(r) for r in rec], gradient_checkpointing=sorted(gc, key=str)),
                     dict(built={f: None for f in fields}, gradient_checkpointing=[False]))
+        # ... and no module of the built model has recompute on (megatron-core's per-layer switches, IsoExec's regions)
+        scans = {dig(e, "grid.rank"): e.get("recompute") for e in ev}
+        active = {r: s["active"] for r, s in scans.items() if isinstance(s, dict) and s.get("active")}
+        complete = all(isinstance(s, dict) and s.get("modules_scanned", 0) > 0 for s in scans.values())
+        self.record("trainer.no_recompute_built", complete and not active and len(scans) >= 4,
+                    dict(ranks=len(scans), modules_scanned={r: (s or {}).get("modules_scanned") for r, s in scans.items()},
+                         active=active),
+                    "no module of the built model on 4 ranks turns activation recompute on")
         every("mlp_chunks_for_training", t["mlp_chunks_for_training"], "trainer.mlp_chunks_for_training")
         # gradient-accumulation fusion: the built flag and the kernel it needs
         sw = [e.get("switches", {}) for e in ev]
@@ -557,16 +558,18 @@ class Gate:
             ok = all(tc.get("gradient_accumulation_fusion") is True for tc in all_tcs)
             obs = dict(built=[json.loads(g) for g in gaf], mcore_kernel=sorted(kernel, key=str))
         else:
-            # IsoExec's modules do not read megatron-core's flag (its model config hard-codes it off); its weight-
-            # gradient accumulation fusion is ISOEXEC_WGRAD_FUSION, resolved in the trainer process. The requested
-            # setting is the worker config's kwarg (refused by IsoExec's admission today: a pending relaxation).
+            # IsoExec's modules do not read megatron-core's flag (its admission refuses it on; spec.OWN launches the
+            # arm with it off); its weight-gradient accumulation fusion is ISOEXEC_WGRAD_FUSION, resolved in the
+            # trainer process. Same behaviour as native's fusion: weight gradients accumulate into FP32 main_grad.
             kernel = {s.get("isoexec_wgrad_fusion_enabled") for s in sw}
             asked = {dig(e, "skyrl_cfg.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion")
                      for e in ev}
-            ok = kernel == {True} and asked == {True}
-            obs = dict(requested=sorted(asked, key=str), isoexec_wgrad_fusion=sorted(kernel, key=str),
+            ok = kernel == {True} and asked == {False}
+            obs = dict(megatron_kwarg=sorted(asked, key=str), isoexec_wgrad_fusion=sorted(kernel, key=str),
                        built_megatron_flag=[json.loads(g) for g in gaf])
-        self.record("trainer.gradient_accumulation_fusion", ok, obs, "on (requested and resolved in the trainer)")
+        self.record("trainer.gradient_accumulation_fusion", ok, obs,
+                    "on: native megatron-core's fusion requested and built; isoexec IsoExec's own resolved on "
+                    "(megatron-core's kwarg off)")
         # The router bias moves only where megatron-core's router updates it: expert bias enabled and a nonzero rate.
         bias = sorted({json.dumps([tc.get("moe_router_enable_expert_bias"), tc.get("moe_router_bias_update_rate")])
                        for tc in all_tcs})
@@ -710,7 +713,8 @@ def load_launch(run: Path, arm: str | None) -> dict:
     else:
         # an old run directory: judged against this harness's settings (CPU Adam, the default utilization)
         launch = dict(arm=arm, adam="cpu", final=True, pending=[],
-                      overrides=spec.launch_overrides(spec.STEPS, "cpu", "", str(run)),
+                      overrides=spec.compose(spec.launch_overrides(spec.STEPS, "cpu", "", str(run)),
+                                             spec.own_overrides(arm or ""))[0],
                       isoexec_root=str(HERE.parents[2]), skyrl_src=os.environ.get("SKYRL_SRC", ""),
                       python=os.environ.get("PY", sys.executable), replayed_without_launch_record=True)
     if arm:
