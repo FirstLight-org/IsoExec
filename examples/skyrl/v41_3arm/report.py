@@ -56,6 +56,9 @@ COLUMNS = [  # (column, steps.jsonl key or callable)
     ("entropy", "policy/policy_entropy"),
     ("response_length", "generate/avg_num_tokens"),
     ("trainer_peak_alloc_gb", "policy/peak_mem_allocated_gb_max"),
+    ("foreign_churn_per_min", lambda d: None),     # from the sampler (contamination): filled per step
+    ("nvml_s_max", lambda d: None),
+    ("contaminated", lambda d: None),
 ]
 CURVES = [("loss", "loss"), ("grad_norm", "grad norm"), ("reward", "reward"), ("entropy", "entropy"),
           ("mismatch_mean", "logprob mismatch mean |d|"), ("step_s", "step time (s)")]
@@ -83,6 +86,58 @@ def learning_signal(arm: str, steps: list[dict]) -> str | None:
             "stopped at max_generate), so every GRPO advantage is 0 and policy_loss is 0: the update trains only the "
             "entropy term (loss = -entropy coefficient x entropy). Losses, gradients and step times are those of an "
             "entropy-only update; reward curves carry no information.")
+
+
+MISMATCH_BINS = [("bitwise equal", None), ("<= 1e-6", 1e-6), ("<= 1e-4", 1e-4), ("<= 1e-2", 1e-2), ("<= 0.1", 0.1),
+                 ("<= 1", 1.0), ("> 1", math.inf)]
+
+
+def rollouts(run: Path) -> dict:
+    """RUN/rollouts (the probe's per-step dumps): per-token |trainer - rollout| log-prob histogram over loss-mask tokens,
+    the writer's cost, and decoded samples of the first and last step."""
+    import gzip
+
+    d = run / "rollouts"
+    steps = sorted(int(p.name[5:8]) for p in d.glob("step_*.npz")) if d.is_dir() else []
+    hist = {label: 0 for label, _ in MISMATCH_BINS}
+    tokens = 0
+    try:
+        import numpy as np
+
+        for s in steps:
+            z = np.load(d / f"step_{s:03d}.npz")
+            m = z["loss_mask"] > 0
+            tr, ro = z["trainer_logprobs"], z["rollout_logprobs"]
+            if tr.shape != m.shape or ro.shape != m.shape:
+                continue
+            tr, ro = tr[m], ro[m]
+            same = tr.view(np.int32) == ro.view(np.int32)
+            diff = np.abs(tr.astype(np.float64) - ro.astype(np.float64))[~same]
+            hist["bitwise equal"] += int(same.sum())
+            lo = 0.0
+            for label, hi in MISMATCH_BINS[1:]:
+                hist[label] += int(((diff > lo) & (diff <= hi)).sum())
+                lo = hi
+            tokens += int(m.sum())
+    except ImportError:
+        pass
+    timing = []
+    if (d / "timing.jsonl").is_file():
+        timing = [json.loads(x) for x in (d / "timing.jsonl").read_text().splitlines() if x.strip()]
+    samples = {}
+    for s in sorted({steps[0], steps[-1]}) if steps else []:
+        with gzip.open(d / f"step_{s:03d}.jsonl.gz", "rt") as f:
+            rows = [json.loads(x) for x in f]
+        seen, pick = set(), []
+        for r in rows:                      # one response of each of the first two prompts
+            if r.get("uid") not in seen:
+                seen.add(r.get("uid"))
+                pick.append(r)
+            if len(pick) == 2:
+                break
+        samples[s] = pick
+    return dict(steps=steps, hist=hist, tokens=tokens, timing=timing, samples=samples,
+                errors=[t["error"] for t in timing if "error" in t])
 
 
 def checkpoint_of(run: Path) -> dict:
@@ -139,6 +194,52 @@ def phase_windows(run: Path) -> list[tuple[str, float, float]]:
             opened[name] = t
         elif name in opened:
             out.append((f"{PHASES[name]}@{step}", opened.pop(name), t))     # sync@0: the sync before step 1
+    return out
+
+
+CHURN_FLAG_PER_MIN = 1.0      # foreign CUDA processes newly on one of the cards per minute that flag a step
+
+
+def step_windows(run: Path) -> dict[int, tuple[float, float]]:
+    """step -> (start, end), epoch seconds, from SkyRL's 'step' timer."""
+    path = run / "skyrl.log"
+    out, step, start = {}, 0, None
+    if not path.is_file():
+        return out
+    for line in path.read_text(errors="replace").splitlines():
+        m = TIMER.search(ANSI.sub("", line))
+        if not m or m.group(3) != "step":
+            continue
+        t = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f").timestamp()
+        if m.group(2) == "Started":
+            step, start = step + 1, t
+        elif start is not None:
+            out[step], start = (start, t), None
+    return out
+
+
+def contamination(samples, windows):
+    """Per step: the most foreign CUDA processes newly seen on one card per minute (context churn on any card slows the
+    driver calls of every rank, e.g. frees and weight transfers), the slowest NVML sample and the highest load."""
+    seen, first = {}, {}
+    for s in samples:
+        for p in s.get("procs", []):
+            if p["kind"] == "foreign" and (p["card"], p["pid"]) not in seen:
+                seen[(p["card"], p["pid"])] = s["t"]
+    t0 = samples[0]["t"] if samples else 0
+    for (card, pid), t in seen.items():
+        if t > t0:                           # processes present at the arm's start are not churn
+            first.setdefault(card, []).append(t)
+    out = {}
+    for step, (a, b) in windows.items():
+        minutes = max((b - a) / 60, 1 / 12)
+        rate = max((sum(1 for t in ts if a <= t <= b) / minutes for ts in first.values()), default=0.0)
+        inside = [s for s in samples if a <= s["t"] <= b]
+        gaps = [y["t"] - x["t"] for x, y in zip(inside, inside[1:])]
+        nvml = [s["nvml_s"] for s in inside if "nvml_s" in s] or [max(0.0, g - 5.0) for g in gaps]
+        out[step] = dict(churn_per_min=round(rate, 2), nvml_s_max=round(max(nvml, default=0.0), 2),
+                         loadavg_max=max((s.get("loadavg", 0.0) for s in inside), default=None),
+                         flag=rate > CHURN_FLAG_PER_MIN)
     return out
 
 
@@ -257,12 +358,17 @@ def main() -> int:
         windows = phase_windows(run)
         samples = read_sampler(run)
         mem, foreign = per_phase(samples, windows)
+        dirty = contamination(samples, step_windows(run))
+        for row in steps:
+            c = dirty.get(row["step"], {})
+            row["foreign_churn_per_min"], row["nvml_s_max"] = c.get("churn_per_min"), c.get("nvml_s_max")
+            row["contaminated"] = "yes" if c.get("flag") else ""
         gate = json.loads((run / "gate.json").read_text()) if (run / "gate.json").is_file() else {}
         acc = json.loads((run / "acceptance.json").read_text()) if (run / "acceptance.json").is_file() else {}
         launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
         data[arm] = dict(steps=steps, mem=mem, foreign=foreign, gate=gate.get("verdict"), accept=acc.get("verdict"),
                          final=launch.get("final"), pending=launch.get("pending", []), host=host_tables(run, samples),
-                         engines=launch.get("engines"), checkpoint=checkpoint_of(run))
+                         engines=launch.get("engines"), checkpoint=checkpoint_of(run), rollouts=rollouts(run))
     cols = [c for c, _ in COLUMNS]
     with open(out / "steps.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -339,6 +445,12 @@ def main() -> int:
         ck = data[arm]["checkpoint"]
         L.append(f"| {arm} | `{ck['path']}` | `{(ck['manifest'] or '?')[:16]}` | "
                  f"{'yes' if ck['manifest'] == spec.CHECKPOINT_MANIFEST else '**NO**'} |")
+    flagged = {arm: [r["step"] for r in data[arm]["steps"] if r.get("contaminated")] for arm in arms}
+    L += ["", "## Contamination", "",
+          f"A step is flagged when, during it, more than {CHURN_FLAG_PER_MIN:g} foreign CUDA process per minute appeared "
+          "on one of the arm's cards (context churn slows every rank's driver calls: native-bf16 smoke2 step 2 spent "
+          "644 s in weight sync instead of 30 s under such churn). Flagged steps: "
+          + "; ".join(f"{arm} {flagged[arm] or 'none'}" for arm in arms) + "."]
     signals = [x for x in (learning_signal(arm, data[arm]["steps"]) for arm in arms) if x]
     L += ["", "## Learning signal", ""] + ([f"- {x}" for x in signals] or
                                           ["Every arm had a non-zero reward (and advantage) in some update."])
@@ -377,7 +489,40 @@ def main() -> int:
     for arm in arms:
         for (phase, user, card, cmd), v in sorted(data[arm]["foreign"].items(), key=str):
             L.append(f"| {arm} | {phase} | {user} | {card} | `{cmd[:60]}` | {v['samples']} | {v['mib_max']} |")
-    L += ["", "Figures: curves.png (curves.csv). Tables: steps.csv, summary.csv, memory.csv, foreign.csv."]
+    L += ["", "## Per-token log-prob mismatch, trainer vs rollout (RUN/rollouts, loss-mask tokens, all steps)", "",
+          "| arm | steps dumped | tokens | " + " | ".join(label for label, _ in MISMATCH_BINS) + " |",
+          "|---|---|---|" + "---|" * len(MISMATCH_BINS)]
+    with open(out / "mismatch-hist.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["arm", "steps", "tokens"] + [label for label, _ in MISMATCH_BINS])
+        for arm in arms:
+            r = data[arm]["rollouts"]
+            w.writerow([arm, len(r["steps"]), r["tokens"]] + [r["hist"][label] for label, _ in MISMATCH_BINS])
+            pct = lambda n: f"{n} ({100 * n / r['tokens']:.1f}%)" if r["tokens"] else str(n)
+            L.append(f"| {arm} | {len(r['steps'])} | {r['tokens']} | "
+                     + " | ".join(pct(r["hist"][label]) for label, _ in MISMATCH_BINS) + " |")
+    L += ["", "Rollout dumps are logging only, alike in every arm: the driver captures the generator output, the scoring "
+              "forward's log-probs and the advantages (capture_s, inside the step) and a writer thread decodes and "
+              "writes them (write_s, concurrent with the next phase).", "",
+          "| arm | steps | capture_s max | write_s max | MB per step | errors |", "|---|---|---|---|---|---|"]
+    for arm in arms:
+        t = [x for x in data[arm]["rollouts"]["timing"] if "error" not in x]
+        e = data[arm]["rollouts"]["errors"]
+        L.append(f"| {arm} | {len(t)} | {fmt(max((x['capture_s'] for x in t), default=None))} | "
+                 f"{fmt(max((x['write_s'] for x in t), default=None))} | "
+                 f"{fmt(max((x['bytes'] for x in t), default=0) / 1e6)} | {'; '.join(e) or '-'} |")
+    L += ["", "## Decoded samples (first and last dumped step; one response of each of the first two prompts)", ""]
+    clip = lambda text, n: (text if len(text) <= n else text[:n] + f" [... {len(text) - n} more chars]")
+    fence = "~~~"
+    for arm in arms:
+        for step, rows in data[arm]["rollouts"]["samples"].items():
+            for r in rows:
+                L += [f"**{arm}, step {step}, response {r['i']}** (prompt {r.get('uid')}; finish {r.get('finish_reason')}; "
+                      f"{r.get('response_tokens')} tokens; reward {r.get('reward')})", "",
+                      fence + "text", clip(r.get("prompt", ""), 400).replace(fence, "~ ~ ~"), "--- response ---",
+                      clip(r.get("response", ""), 1200).replace(fence, "~ ~ ~"), fence, ""]
+    L += ["", "Figures: curves.png (curves.csv). Tables: steps.csv, summary.csv, memory.csv, foreign.csv, "
+              "mismatch-hist.csv."]
     (out / "report.md").write_text("\n".join(L) + "\n")
     print(f"report: {out / 'report.md'}")
     if a.wandb:

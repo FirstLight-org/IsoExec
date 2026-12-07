@@ -846,6 +846,13 @@ def accept(a) -> int:
     rc = (run / "rc.txt").read_text().strip() if (run / "rc.txt").is_file() else None
     rec("run.exit", rc == "0", rc, "0")
     rec("run.steps", len(steps) == launch.get("steps", spec.STEPS), len(steps), launch.get("steps", spec.STEPS))
+    dumps = run / "rollouts"
+    dumped = sorted(int(p.name[5:8]) for p in dumps.glob("step_*.jsonl.gz")) if dumps.is_dir() else []
+    notes = [json.loads(x) for x in (dumps / "timing.jsonl").read_text().splitlines() if x.strip()] \
+        if (dumps / "timing.jsonl").is_file() else []
+    errors = [n["error"] for n in notes if "error" in n]
+    rec("run.rollouts_every_step", dumped == list(range(1, len(steps) + 1)) and not errors,
+        dict(dumped=dumped, errors=errors[:3]), f"RUN/rollouts/step_<N>.npz + .jsonl.gz for steps 1..{len(steps)}, no error")
     gate = json.loads((run / "gate.json").read_text()) if (run / "gate.json").is_file() else {}
     rec("run.gate", gate.get("verdict") == "PASS", gate.get("verdict"), "PASS")
     audit = [m.groups() for m in AUDIT.finditer((run / "coordinator.log").read_text(errors="replace"))] \

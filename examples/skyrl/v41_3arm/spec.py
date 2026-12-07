@@ -163,6 +163,15 @@ PENDING = {
 # fixes (c, accidental) -> BROAD -> d (unexplained).
 #   (pattern, class, reason, arms)
 _MCK = r"cfg\.trainer\.policy\.megatron_config"
+# Instrumentation every arm carries alike: logging only, no setting or program differs (config_diff lists it).
+LOGGING = [
+    ("probe", "sitecustomize in every process: resolved configs, built Megatron/vLLM objects, call counters (probe/)"),
+    ("rollout dumps", "RUN/rollouts/step_<N>.npz + .jsonl.gz: prompt and response ids, decoded text, finish reason, "
+                      "rollout and trainer log-probs per token, reward, advantage; captured on the driver (copies, "
+                      "inside the step: capture_s), decoded and written by a thread (write_s); rollouts/timing.jsonl"),
+    ("sampler", "a separate process sampling cards and host every 5 s (sampler.jsonl)"),
+    ("step metrics", "SkyRL's step-metrics JSONL, rollout audit log and per-engine step files (env SKYRL_*)"),
+]
 # How each arm realizes a setting the arms share, where the resolved values are equal but the programs differ. The
 # diff adds behavior.<name> = the arm's description when the condition holds on its flattened values; a SPECIFIC
 # entry classifies the difference.

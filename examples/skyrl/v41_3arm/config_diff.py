@@ -296,6 +296,11 @@ def main() -> int:
         reasons = sorted({c["reason"] for c in r["classes"].values()})
         lines.append(f"| `{r['key']}` | " + " | ".join(short(r["values"][x], 60).replace("|", "\\|") for x in arms)
                      + f" | {cls} | {' / '.join(reasons)[:300]} |")
+    lines += ["", "Logging only, identical in every arm (not behavioral; spec.LOGGING):", ""]
+    for name, text in spec.LOGGING:
+        lines.append(f"- {name}: {text}")
+    dumped = {arm: len(list((root / arm / "rollouts").glob("step_*.npz"))) for arm in arms}
+    lines += ["", "Rollout dumps per arm: " + ", ".join(f"{arm} {n} steps" for arm, n in dumped.items())]
     vol = sum(1 for r in rows if all(c["cls"] == "volatile" for c in r["classes"].values()))
     lines += ["", f"{vol} volatile keys (run names, paths, pids, ports) omitted; see config-diff.json."]
     (out_dir / "config-diff.md").write_text("\n".join(lines) + "\n")

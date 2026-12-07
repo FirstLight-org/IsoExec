@@ -9,7 +9,10 @@ classed ``ours`` (a descendant of --root, or carrying the arm's V41_3ARM_RUN_ID)
 user and command); ``host`` (MemTotal, MemAvailable, Shmem, Cached, Dirty in GiB); ``ours_rss_gib`` and
 ``ours_pss_gib`` (the arm's process tree; PSS counts each shared page once over the tree, from smaps_rollup). Every
 minute also ``shared`` (the arm's shared /dev/shm, memfd and deleted-file mappings over 64 MiB: size and how many of
-its processes map each), ``top_rss`` (its eight largest processes) and ``dev_shm_used_gib``.
+its processes map each), ``top_rss`` (its eight largest processes) and ``dev_shm_used_gib``. Contamination per
+sample: ``foreign_new`` (per card, foreign compute processes not seen on that card before: CUDA-context churn, which slows
+every card's driver calls, e.g. a TP4 trainer's frees and weight transfers), ``nvml_s`` (the sample's NVML calls: their
+latency rises with that contention) and ``loadavg`` (1-minute).
 """
 import argparse
 import json
@@ -148,6 +151,7 @@ def main():
     pynvml.nvmlInit()
     cards = [int(c) for c in a.cards.split(",")]
     handles = {c: pynvml.nvmlDeviceGetHandleByIndex(c) for c in cards}
+    seen = {c: set() for c in cards}       # foreign pids seen per card
     n = 0
     while True:
         try:
@@ -157,8 +161,10 @@ def main():
         t = time.time()
         par = parents()
         ours = tree(a.root, par)
-        rec = {"t": round(t, 2), "gpu_used_mib": {}, "sm_util": {}, "procs": []}
+        rec = {"t": round(t, 2), "gpu_used_mib": {}, "sm_util": {}, "procs": [], "foreign_new": {}}
+        nvml_s = 0.0
         for c, h in handles.items():
+            t_nvml = time.perf_counter()
             try:
                 rec["gpu_used_mib"][str(c)] = pynvml.nvmlDeviceGetMemoryInfo(h).used >> 20
                 rec["sm_util"][str(c)] = pynvml.nvmlDeviceGetUtilizationRates(h).gpu
@@ -166,6 +172,8 @@ def main():
             except pynvml.NVMLError as exc:
                 rec.setdefault("errors", []).append(f"card {c}: {exc}")
                 running = []
+            nvml_s += time.perf_counter() - t_nvml
+            new = 0
             for r in running:
                 user, cmd = describe(r.pid)
                 mine = r.pid in ours or (RUN_ID and carries_run_id(r.pid))     # Ray workers may leave the tree
@@ -173,7 +181,16 @@ def main():
                 entry = {"card": c, "pid": r.pid, "mib": (r.usedGpuMemory or 0) >> 20, "kind": kind}
                 if kind != "ours":
                     entry.update(user=user, cmd=cmd)
+                if kind == "foreign" and r.pid not in seen[c]:
+                    seen[c].add(r.pid)
+                    new += 1 if n else 0          # the first sample's processes were there before the arm
                 rec["procs"].append(entry)
+            rec["foreign_new"][str(c)] = new
+        rec["nvml_s"] = round(nvml_s, 4)
+        try:
+            rec["loadavg"] = float(open("/proc/loadavg").read().split()[0])
+        except (OSError, ValueError):
+            pass
         rec["host"] = meminfo()
         rec["ours_rss_gib"], rec["ours_pss_gib"] = rss(ours)
         rec["ours_processes"] = len(ours)

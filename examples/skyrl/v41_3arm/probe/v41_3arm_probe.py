@@ -567,6 +567,140 @@ def _patch_gpu_worker(mod) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------- install
+# ---------------------------------------------------------------------------------------------------- rollouts
+ROLLOUTS = os.path.join(os.path.dirname(DIR.rstrip("/")), "rollouts") if DIR else ""
+_writers: list = []
+
+
+def _rollout_note(record: dict) -> None:
+    os.makedirs(ROLLOUTS, exist_ok=True)
+    with _lock, open(os.path.join(ROLLOUTS, "timing.jsonl"), "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def _right_aligned(t, lengths):
+    """Rows of a (batch, max_response) tensor whose responses are right-aligned (SkyRL's batch layout)."""
+    if t is None:
+        return None
+    t = t.detach().cpu()
+    width = t.shape[1]
+    return [t[i, width - n:] if n else t[i, :0] for i, n in enumerate(lengths)]
+
+
+def _write_rollouts(step, gen, uids, trainer_lp, rollout_lp, loss_mask, advantages, tokenizer, capture_s):
+    """RUN/rollouts/step_<N>.npz (token ids, both log-probs, loss mask, reward, advantage) and step_<N>.jsonl.gz (one
+    line per response: decoded prompt and response, finish reason, reward, per-response log-prob mismatch)."""
+    import gzip
+
+    import numpy as np
+    import torch
+
+    t0 = time.perf_counter()
+    prompts, responses = gen["prompt_token_ids"], gen["response_ids"]
+    lengths = [len(r) for r in responses]
+    rewards = [float(sum(r)) if isinstance(r, (list, tuple)) else float(r) for r in gen["rewards"]]
+    reasons = list(gen.get("stop_reasons") or [None] * len(responses))
+    tr, ro, lm, ad = (_right_aligned(x, lengths) for x in (trainer_lp, rollout_lp, loss_mask, advantages))
+    if ro is None and gen.get("rollout_logprobs") is not None:
+        ro = [torch.tensor(x, dtype=torch.float32) for x in gen["rollout_logprobs"]]
+    cat = lambda rows, dt: (np.concatenate([np.asarray(r.float() if dt == np.float32 else r, dtype=dt) for r in rows])
+                            if rows is not None and rows else np.zeros(0, dt))
+    offsets = lambda seqs: np.concatenate([[0], np.cumsum([len(x) for x in seqs])]).astype(np.int64)
+    adv = [float((a.float() * m.float()).sum() / max(1.0, float(m.float().sum()))) for a, m in zip(ad, lm)] \
+        if ad is not None and lm is not None else [float("nan")] * len(responses)
+    base = os.path.join(ROLLOUTS, f"step_{step:03d}")
+    os.makedirs(ROLLOUTS, exist_ok=True)
+    np.savez_compressed(
+        base + ".npz.tmp.npz", step=np.int64(step),
+        prompt_ids=np.concatenate([np.asarray(x, np.int32) for x in prompts]), prompt_offsets=offsets(prompts),
+        response_ids=np.concatenate([np.asarray(x, np.int32) for x in responses]), response_offsets=offsets(responses),
+        rollout_logprobs=cat(ro, np.float32), trainer_logprobs=cat(tr, np.float32), loss_mask=cat(lm, np.int8),
+        reward=np.asarray(rewards, np.float32), advantage=np.asarray(adv, np.float32))
+    os.replace(base + ".npz.tmp.npz", base + ".npz")
+    with gzip.open(base + ".jsonl.gz.tmp", "wt") as f:
+        for i, (p, r) in enumerate(zip(prompts, responses)):
+            row = dict(i=i, uid=uids[i] if i < len(uids) else None, finish_reason=reasons[i], reward=rewards[i],
+                       advantage=adv[i], prompt_tokens=len(p), response_tokens=len(r))
+            if tr is not None and ro is not None and lm is not None:
+                m = lm[i] > 0
+                a, b = tr[i].float()[m], ro[i].float()[m]
+                d = (a - b).abs()
+                row.update(lp_tokens=int(m.sum()), lp_abs_diff_mean=float(d.mean()) if d.numel() else 0.0,
+                           lp_abs_diff_max=float(d.max()) if d.numel() else 0.0,
+                           lp_bits_differ=int((a.contiguous().view(torch.int32) != b.contiguous().view(torch.int32))
+                                              .sum()))
+            row.update(prompt=tokenizer.decode(p, skip_special_tokens=False),
+                       response=tokenizer.decode(r, skip_special_tokens=False))
+            f.write(json.dumps(row) + "\n")
+    os.replace(base + ".jsonl.gz.tmp", base + ".jsonl.gz")
+    _rollout_note(dict(step=step, responses=len(responses), capture_s=round(capture_s, 4),
+                       write_s=round(time.perf_counter() - t0, 4),
+                       bytes=os.path.getsize(base + ".npz") + os.path.getsize(base + ".jsonl.gz")))
+
+
+def _patch_trainer(mod) -> None:
+    """Every update's rollouts, every arm alike (logging only): the generator output after reward post-processing,
+    the trainer's log-probs of the scoring forward, and the advantages are captured on the driver; a writer thread
+    decodes and writes them (RUN/rollouts), so the step waits only for the capture (timed in rollouts/timing.jsonl)."""
+    cls = getattr(mod, "RayPPOTrainer", None)
+    if cls is None or getattr(cls, "_v41_rollouts", False):
+        return
+    cls._v41_rollouts = True
+    post, score, advantages = (cls.postprocess_generator_output, cls.fwd_logprobs_values_reward,
+                               cls.compute_advantages_and_returns)
+
+    def postprocess_generator_output(self, generator_output, uids):
+        out = post(self, generator_output, uids)
+        try:
+            gen, ids = out
+            self.__dict__["_v41_rollout"] = dict(step=int(self.global_step), gen=gen, uids=list(ids))
+        except Exception as exc:  # noqa: BLE001 - logging only: never break the step
+            _rollout_note(dict(error=f"capture generator output: {exc!r}"))
+        return out
+
+    def fwd_logprobs_values_reward(self, training_input):
+        out = score(self, training_input)
+        try:
+            t0 = time.perf_counter()
+            r = self.__dict__.get("_v41_rollout")
+            if r is not None:
+                take = lambda k: None if out.get(k) is None else out[k].detach().to("cpu", copy=True)
+                r.update(trainer_lp=take("action_log_probs"), rollout_lp=take("rollout_logprobs"),
+                         loss_mask=take("loss_mask"), capture_s=time.perf_counter() - t0)
+        except Exception as exc:  # noqa: BLE001
+            _rollout_note(dict(error=f"capture log-probs: {exc!r}"))
+        return out
+
+    def compute_advantages_and_returns(self, data):
+        out = advantages(self, data)
+        try:
+            t0 = time.perf_counter()
+            r = self.__dict__.pop("_v41_rollout", None)
+            if r is not None:
+                adv = None if out.get("advantages") is None else out["advantages"].detach().to("cpu", copy=True)
+                capture_s = r.get("capture_s", 0.0) + time.perf_counter() - t0
+                args = (r["step"], r["gen"], r["uids"], r.get("trainer_lp"), r.get("rollout_lp"), r.get("loss_mask"),
+                        adv, self.tokenizer, capture_s)
+
+                def run(args=args):
+                    try:
+                        _write_rollouts(*args)
+                    except Exception as exc:  # noqa: BLE001
+                        _rollout_note(dict(step=args[0], error=f"write: {type(exc).__name__}: {exc}"))
+
+                th = threading.Thread(target=run, name=f"v41-rollouts-{r['step']}", daemon=False)
+                th.start()
+                _writers.append(th)
+        except Exception as exc:  # noqa: BLE001
+            _rollout_note(dict(error=f"capture advantages: {exc!r}"))
+        return out
+
+    for name, fn, orig in (("postprocess_generator_output", postprocess_generator_output, post),
+                           ("fwd_logprobs_values_reward", fwd_logprobs_values_reward, score),
+                           ("compute_advantages_and_returns", compute_advantages_and_returns, advantages)):
+        _install(cls, name, fn, orig)
+
+
 TARGETS = {
     "ray.actor": _patch_ray_actor,
     "megatron.core.tensor_parallel.random": _patch_mcore_random,
@@ -574,6 +708,7 @@ TARGETS = {
     "transformer_engine.pytorch.distributed": _patch_te_checkpoint,
     "vllm.v1.engine.core": _patch_engine_core,
     "vllm.v1.worker.gpu_worker": _patch_gpu_worker,
+    "skyrl.train.trainer": _patch_trainer,
 }
 
 
