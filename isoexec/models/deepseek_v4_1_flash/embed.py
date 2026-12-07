@@ -9,6 +9,7 @@ from torch import nn
 
 from isoexec.nn.component import Component
 from isoexec.schema import Placement, ShardAxis, replicated
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 from .config import Geometry
 from .providers import engram_hash_constants
@@ -24,6 +25,9 @@ class DeepSeekV41Embed(Component):
     The hash needs the tokenizer's compressed token map (``bind_token_map``); it is not a checkpoint tensor.
     """
 
+    # Under SP (trainer) every output is per token along dim 1: the native SP pass scatters each to this rank's chunk
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.EMBEDDING, token_axis=1)
+
     def __init__(self, cfg: Geometry, *, device="meta") -> None:
         super().__init__()
         self.cfg = cfg
@@ -34,6 +38,9 @@ class DeepSeekV41Embed(Component):
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         return {"weight": replicated()}
+
+    def sequence_parallel_outputs(self) -> tuple[int, ...]:
+        return (0, 1, 2) if self.hashing else (0, 1)
 
     def facts(self) -> Mapping[str, Any]:
         cfg = self.cfg

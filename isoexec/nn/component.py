@@ -54,8 +54,13 @@ class Component(nn.Module):
     # The planner uses this only for tensors this component directly owns. Subclasses
     # with a different below-units rule state their kind here.
     TENSOR_PLAN_KIND = "other"
-    # Native adapters require an explicit token-layout rule under SP.
+    # Native adapters require an explicit token-layout rule under SP. A package's own kind (not a release kind of
+    # ``isoexec.nn``) that declares EMBEDDING, DECODER or PRESERVE is carried by the native SP pass
+    # (``compiler/realization/sp.py``) as an embedding or a chunk-to-chunk component, and must implement that form
+    # when placed with ``Placement.sp``.
     NATIVE_LAYOUT: TokenLayoutContract | None = None
+    # Under SP the parameters ``sequence_partial_parameters`` names receive a gradient partial over this rank's
+    # token chunk; Megatron's finalize sums them over TP (``runtimes/megatron/_binding.set_sequence_parallel_attributes``).
     SEQUENCE_GRADIENT_REDUCTION = False
 
     # Optional arithmetic-specific reason appended to the CP refusal.
@@ -93,6 +98,31 @@ class Component(nn.Module):
         """
         roles = (*self.tensor_axes(), *self.synced_buffers())
         return {role: TensorPlanMetadata(kind=self.TENSOR_PLAN_KIND) for role in roles}
+
+    def sequence_partial_parameters(self) -> tuple[str, ...]:
+        """Names (relative to this component) of the parameters whose gradient is a partial over this rank's token
+        chunk under SP: every parameter of a kind that states ``SEQUENCE_GRADIENT_REDUCTION``, none otherwise. A
+        kind that reduces over tokens for only some of its tensors overrides this."""
+        if not self.SEQUENCE_GRADIENT_REDUCTION:
+            return ()
+        return tuple(name for name, _ in self.named_parameters())
+
+    def sequence_parallel_outputs(self) -> tuple[int, ...] | None:
+        """Under SP, the positions of this component's tuple outputs that hold this rank's token chunk (along
+        ``NATIVE_LAYOUT.token_axis``); its other outputs are complete on every rank (e.g. cross-row state). None
+        (default): the single-stream form, one chunk in (the first argument) and one out. A component that declares
+        positions takes chunks at any of its arguments and knows which ones they are
+        (``compiler/realization/sp.prepare_sequence_parallel_graph``)."""
+        return None
+
+    def set_mlp_chunks(self, chunks: int) -> bool:
+        """Megatron's ``mlp_chunks_for_training`` (> 1): run this component's MLP / experts over exactly ``chunks``
+        token chunks per call in training mode, the same count on every rank (an EP exchange per chunk), each token's
+        output unchanged. Returns True when this component runs an MLP that it chunks; the default (none) False. The
+        trainer refuses the setting for a stage with an MLP or MoE that does not chunk
+        (``runtimes/megatron/_binding.set_mlp_chunks``)."""
+        del chunks
+        return False
 
     def validate_tensor_plan(self) -> None:
         """Validate owner-specific global structure before PP cutting or EP pruning."""

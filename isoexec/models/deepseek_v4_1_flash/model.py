@@ -210,7 +210,7 @@ class DeepseekV41ForCausalLM(nn.Module):
                                         ep=first.placement.ep.size, rows=int(max_tokens))
             if first.placement.tp.size > 1:
                 prebuilt_sweep.warm_trainer_tp(first.placement.tp.group, width=first.cfg.hidden_size,
-                                               rows=int(max_tokens))
+                                               rows=int(max_tokens), sp=first.tp.sp)
 
     @staticmethod
     def derive_trainer_parameters(module: nn.Module) -> list[str]:

@@ -83,6 +83,12 @@ def validate_model_options(mc):
         elif name == "deterministic_mode":
             if type(value) is not bool:
                 raise ValueError("megatron_config.transformer_config_kwargs.deterministic_mode must be a bool")
+        elif name == "mlp_chunks_for_training":
+            # the model's components run exactly this many chunks on every rank (MegatronModel refuses a stage whose
+            # MLP does not chunk); megatron-core's own split is not used, so no sequence alignment is needed
+            if type(value) is not int or value < 1:
+                raise ValueError("megatron_config.transformer_config_kwargs.mlp_chunks_for_training must be a "
+                                 "positive int")
         elif name not in DEFAULT_TRANSFORMER_CONFIG_KWARGS or value != DEFAULT_TRANSFORMER_CONFIG_KWARGS[name]:
             raise ValueError(
                 f"IsoExec does not support megatron_config.transformer_config_kwargs.{name}={value!r}"
@@ -124,6 +130,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
             "expert_tensor_parallel_size": mc.expert_tensor_parallel_size,
             "sequence_parallel": mc.transformer_config_kwargs.get("sequence_parallel", False),
             "deterministic_mode": deterministic,
+            "mlp_chunks_for_training": mc.transformer_config_kwargs.get("mlp_chunks_for_training", 1),
             "recompute_granularity": "full" if recompute else None,
             "recompute_method": "uniform" if recompute else None,
             "recompute_num_layers": mc.transformer_config_kwargs.get("recompute_num_layers", 1) if recompute else None,
