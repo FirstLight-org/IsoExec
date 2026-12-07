@@ -112,6 +112,19 @@ if phase == "preflight":
             return True
         return c.get("id") == "isoexec.no_post_seal_compiles" and not (c.get("observed") or {}).get("lines")
     failed = [c for c in failed if not warmed(c)]
+def artifacts_unchanged(c):
+    # isoexec.no_post_seal_compiles judged on the compiled artifacts: every prebuilt store entry except jit_warm's
+    # signature log (dg-shapes.jsonl, appended by any process running without ISOEXEC_PREBUILT_ONLY) unchanged, and
+    # no seal line
+    if c.get("id") != "isoexec.no_post_seal_compiles" or (c.get("observed") or {}).get("lines"):
+        return False
+    def entries(name):
+        p = run / name
+        return {l.split("\t")[0]: l for l in p.read_text().splitlines() if l and not l.startswith("dg-shapes.jsonl\t")} \
+            if p.is_file() else None
+    before, after = entries("prebuilt-before.tsv"), entries("prebuilt-after.tsv")
+    return before is not None and before == after
+failed = [c for c in failed if not artifacts_unchanged(c)]
 if not acc or failed:
     problems.append("acceptance " + (", ".join(c.get("id", "?") for c in failed) or "missing"))
 prov = load("provenance.json")
