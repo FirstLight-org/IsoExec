@@ -8,8 +8,9 @@ layout; only M varies. Hence:
 
 - ``note(kind, ...)``: every IsoExec entry point to a DeepGEMM GEMM records its static signature (weight shape,
   segment / leaf count, grad or inference mode) ONCE per process into ``$ISOEXEC_PREBUILT_DIR/dg-shapes.jsonl``
-  while a prebuilt cache is being recorded (``ISOEXEC_PREBUILT_DIR`` set, ``ISOEXEC_PREBUILT_ONLY`` not). Otherwise
-  it is one boolean test.
+  while a prebuilt cache is being recorded (``ISOEXEC_PREBUILT_DIR`` set, neither ``ISOEXEC_PREBUILT_ONLY`` nor the
+  JIT seal ``ISOEXEC_DG_JIT_SEAL``: a sealed process only loads the swept store, so a signature it notes would be
+  appended to the store it checks). Otherwise it is one boolean test.
 - ``sweep(root, max_m)``: on a GPU, calls the same entry point for every recorded signature at every M in
   ``1..max_m`` on zero operands, so every configuration the heuristics can pick is compiled into the cache.
 
@@ -27,7 +28,8 @@ _STATE = {"on": None, "seen": set()}
 
 def _recording() -> bool:
     if _STATE["on"] is None:
-        _STATE["on"] = bool(os.environ.get("ISOEXEC_PREBUILT_DIR")) and os.environ.get("ISOEXEC_PREBUILT_ONLY") != "1"
+        _STATE["on"] = (bool(os.environ.get("ISOEXEC_PREBUILT_DIR")) and os.environ.get("ISOEXEC_PREBUILT_ONLY") != "1"
+                        and not os.environ.get("ISOEXEC_DG_JIT_SEAL"))
     return _STATE["on"]
 
 
