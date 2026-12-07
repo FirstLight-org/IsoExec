@@ -137,14 +137,6 @@ PENDING = {
     "isoexec-recompute": (("isoexec",), "L1", "IsoExec's V4.1 trainer runs only with full per-layer recompute",
                           ["trainer.gradient_checkpointing=true"],
                           ("trainer.no_recompute_config", "runtime.no_recompute_calls")),
-    "isoexec-gaf-kwarg": (("isoexec",), "new", "IsoExec refuses transformer_config_kwargs.gradient_accumulation_fusion="
-                          "true (it fuses through ISOEXEC_WGRAD_FUSION instead)",
-                          [f"{_TC}.gradient_accumulation_fusion=false"], ("trainer.gradient_accumulation_fusion",)),
-    "isoexec-router-bias-kwarg": (("isoexec",), "new", "IsoExec refuses transformer_config_kwargs."
-                                  "moe_router_bias_update_rate (its router bias is a frozen checkpoint tensor)",
-                                  [f"~{_TC}.moe_router_bias_update_rate"], ("trainer.router_bias_frozen",)),
-    "isoexec-freeze-indexer-kwarg": (("isoexec",), "new", "IsoExec requires freeze_dsa_indexer=false (it freezes the "
-                                     "indexer by name itself)", [f"{_MC}.freeze_dsa_indexer=false"], ()),
     "native-thd": (NATIVE_ARMS, "L2", "native V4.1 attention refuses packed THD microbatches",
                    ["trainer.remove_microbatch_padding=false"], ("trainer.remove_microbatch_padding", "runtime.thd")),
     "native-fq-gaf": (("native-fq",), "L3", "native fake quant does not work with gradient-accumulation fusion",
@@ -153,6 +145,48 @@ PENDING = {
                    "fusion without APEX's fused_weight_gradient_mlp_cuda, which the venv lacks",
                    [f"{_TC}.gradient_accumulation_fusion=false"], ("trainer.gradient_accumulation_fusion",)),
 }
+
+
+# The isoexec arm's own settings: the SPEC's behaviour through IsoExec's own mechanism, whose admission refuses
+# megatron-core's or SkyRL's switch for it. Every launch of the arm (final ones too) carries them; the diff lists them
+# as class a with these reasons, and the gate asserts the behaviour itself in every arm.
+#   key: (arm, overrides, reason, gate checks asserting the behaviour)
+OWN = {
+    "isoexec-wgrad-fusion": (
+        "isoexec", [f"{_TC}.gradient_accumulation_fusion=false"],
+        "IsoExec's own mechanism, same behaviour: its linears accumulate weight gradients into the FP32 main_grad "
+        "themselves (ISOEXEC_WGRAD_FUSION, asserted resolved on in the trainer); megatron-core's kwarg is off because "
+        "IsoExec builds no megatron-core linear that reads it and its admission refuses it on",
+        ("trainer.gradient_accumulation_fusion",)),
+    "isoexec-router-bias": (
+        "isoexec", [f"~{_TC}.moe_router_bias_update_rate"],
+        "IsoExec's own mechanism, same behaviour: its router bias is a frozen checkpoint tensor that no router "
+        "updates (rate 0 in the native arms); its admission refuses the megatron-core kwarg at any value",
+        ("trainer.router_bias_frozen", "trainer.router_bias_not_trained")),
+    "isoexec-indexer-freeze": (
+        "isoexec", [f"{_MC}.freeze_dsa_indexer=false"],
+        "IsoExec's own mechanism, same behaviour: IsoExec freezes the indexer by name (its recipe's frozen parts) "
+        "and its admission requires SkyRL's hook, which freezes megatron-core's indexer, off",
+        ("trainer.indexer_frozen",)),
+}
+
+
+def own_overrides(arm: str) -> list[str]:
+    """The overrides an arm carries in place of the SPEC's (OWN), at every launch."""
+    return [o for owner, overrides, _, _ in OWN.values() if owner == arm for o in overrides]
+
+
+def own_patterns() -> list[tuple[str, str]]:
+    """(flattened-key pattern, reason) of every OWN override: its config, launch and built TransformerConfig keys."""
+    import re
+
+    out = []
+    for _, overrides, reason, _ in OWN.values():
+        for item in overrides:
+            path = item.lstrip("~+").partition("=")[0]
+            leaf = path.rsplit(".", 1)[-1]
+            out.append((rf"(cfg|launch\.overrides)\.{re.escape(path)}|tc\.{re.escape(leaf)}", reason))
+    return out
 
 
 # Cross-arm differences of resolved values that are allowed, each with its class and written reason. A key is the
@@ -193,8 +227,7 @@ SPECIFIC = [
      "b", "inert: gradient_checkpointing=false sets the built recompute fields to None in every arm (the gate asserts "
      "the built config and counts recompute calls); native's transpose-cache option applies to megatron-core's TE "
      "layers, which IsoExec does not build", None),
-    (rf"{_MCK}\.freeze_dsa_indexer", "b", "IsoExec requires SkyRL's indexer hook off and freezes the indexer by name "
-     "itself; the gate asserts 0 trainable indexer parameters in every arm", None),
+    *((pattern, "a", reason, None) for pattern, reason in own_patterns()),
     (r"(cfg\.trainer\.extra_runtime_env_vars|env\.[a-z_]+|engine\.parallel_config\.ray_runtime_env\.env_vars)\.SKYRL_DSV41_FAKE_QUANT", "fq",
      "the fake-quant switch (native-fq only)", ("native-bf16", "native-fq")),
     (r"switches\.skyrl_dsv41_(fake_quant|attention_switches)\..*", "fq",
@@ -242,6 +275,38 @@ VOLATILE = (r".*\.(RAY_.*|.*_PID|.*_PORT|PORT|HOSTNAME|PWD|OLDPWD|SHLVL|_|TERM.*
             r"|.*\.(ISOEXEC_LOAD_TIMERS_DIR|ISOEXEC_RUN_RECEIPTS)|.*\.(pid|ppid|t|cmdline|cwd)")
 
 
+# Relaxations a lane has landed: (repository, commit). A checkout containing the commit satisfies the setting, and a
+# launch from it may no longer relax it.
+LANDED = {
+    "native-thd": ("skyrl", "09340ef9", "Run DeepSeek-V4.1 attention on packed (THD) microbatches"),
+    "native-gaf": ("skyrl", "51beca54", "Run gradient-accumulation fusion without apex"),
+    "native-fq-gaf": ("skyrl", "51beca54", "Run gradient-accumulation fusion without apex (fake quant trains through it)"),
+    "isoexec-sp": ("isoexec", "fb545c7b", "V4.1 trainer: sequence parallelism at TP > 1 with EP > 1"),
+    "isoexec-mlp-chunks": ("isoexec", "8ef3e883", "V4.1 trainer: mlp_chunks_for_training"),
+}
+
+
+def landed(name: str, isoexec_root: str, skyrl_src: str) -> str | None:
+    """The landing commit of a pending setting if the checkout contains it, else None."""
+    import subprocess
+
+    if name not in LANDED:
+        return None
+    repo, commit, _ = LANDED[name]
+    path = isoexec_root if repo == "isoexec" else skyrl_src
+    ok = subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", commit, "HEAD"],
+                        capture_output=True).returncode == 0
+    return commit if ok else None
+
+
+def compose(base: list[str], extra: list[str]) -> tuple[list[str], set[str]]:
+    """``base`` with ``extra`` applied: "~KEY" drops base's KEY (SkyRL's CLI cannot delete a key, and IsoExec refuses
+    some transformer_config_kwargs keys at any value); any other item is appended and wins over the base value.
+    Returns the overrides and the dropped keys."""
+    dropped = {o[1:].partition("=")[0] for o in extra if o.startswith("~")}
+    return [o for o in base if o.partition("=")[0] not in dropped] + [o for o in extra if not o.startswith("~")], dropped
+
+
 def arm_overrides(arm: str, pending: list[str]) -> list[str]:
     """The relaxations of the pending settings this arm is launched with (non-final launches only)."""
     out = []
@@ -285,6 +350,14 @@ def main(argv=None) -> int:
     if a.final and pending:
         print(f"a final launch relaxes nothing (asked to relax {pending})", file=sys.stderr)
         return 2
+    done = {k: landed(k, a.isoexec_root, a.skyrl_src) for k in PENDING}
+    if any(done[k] for k in pending):
+        print(f"landed, no longer relaxable: {', '.join(f'{k} ({done[k]})' for k in pending if done[k])}",
+              file=sys.stderr)
+        return 2
+    print("pending settings of " + a.arm + ": " + ", ".join(
+        f"{k} {'satisfied (' + done[k] + ')' if done[k] else 'RELAXED' if k in pending else 'enforced'}"
+        for k, v in PENDING.items() if a.arm in v[0]), file=sys.stderr)
     if a.final and a.verify_sync:
         print("a final launch does not run the full-distribution weight-sync verification", file=sys.stderr)
         return 2
@@ -296,17 +369,15 @@ def main(argv=None) -> int:
     if a.final and a.steps != STEPS:
         print(f"a final launch runs {STEPS} updates", file=sys.stderr)
         return 2
-    # A relaxation "~KEY" drops the arm's KEY override (SkyRL's CLI cannot delete a key, and IsoExec refuses some
-    # transformer_config_kwargs keys at any value); any other relaxation is appended and wins over the base value.
-    relax = arm_overrides(a.arm, pending)
-    dropped = {o[1:].partition("=")[0] for o in relax if o.startswith("~")}
-    overrides = [o for o in launch_overrides(a.steps, a.adam, a.adam_dir, a.run) if o.partition("=")[0] not in dropped]
-    overrides += [o for o in relax if not o.startswith("~")]
+    overrides, dropped = compose(launch_overrides(a.steps, a.adam, a.adam_dir, a.run),
+                                 own_overrides(a.arm) + arm_overrides(a.arm, pending))
     launch = dict(arm=a.arm, steps=a.steps, adam=a.adam, adam_dir=a.adam_dir, final=a.final, pending=pending,
                   relaxed={k: PENDING[k][2] for k in pending if a.arm in PENDING[k][0]},
+                  own={k: v[2] for k, v in OWN.items() if v[0] == a.arm},
                   overrides=overrides, dropped=sorted(dropped), engines=ENGINE["engines"], engine_tp=ENGINE["tp"], verify_sync=a.verify_sync,
                   gpu_memory_utilization=ENGINE["gpu_memory_utilization"], cards=list(CARDS),
                   checkpoint=os.path.realpath(ckpt) if ckpt else None, checkpoint_manifest=manifest or None,
+                  landed={k: v for k, v in done.items() if v and a.arm in PENDING[k][0]},
                   isoexec_root=os.path.realpath(a.isoexec_root), skyrl_src=os.path.realpath(a.skyrl_src),
                   python=os.path.realpath(a.python), venv_site=os.path.realpath(a.venv_site),
                   run_id=f"{time.strftime('%Y%m%dT%H%M%S')}-{a.arm}-{secrets.token_hex(4)}")

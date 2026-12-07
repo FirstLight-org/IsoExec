@@ -445,6 +445,12 @@ def main() -> int:
         ck = data[arm]["checkpoint"]
         L.append(f"| {arm} | `{ck['path']}` | `{(ck['manifest'] or '?')[:16]}` | "
                  f"{'yes' if ck['manifest'] == spec.CHECKPOINT_MANIFEST else '**NO**'} |")
+    L += ["", "## Settings an arm realizes with its own mechanism (same behaviour; diff class a)", "",
+          "| arm | override | why | asserted by |", "|---|---|---|---|"]
+    for name, (owner, overrides, reason, checks) in spec.OWN.items():
+        if owner in arms:
+            L.append(f"| {owner} | {'<br>'.join(f'`{o}`' for o in overrides)} | {reason} | "
+                     f"{', '.join(f'`{c}`' for c in checks)} |")
     flagged = {arm: [r["step"] for r in data[arm]["steps"] if r.get("contaminated")] for arm in arms}
     L += ["", "## Contamination", "",
           f"A step is flagged when, during it, more than {CHURN_FLAG_PER_MIN:g} foreign CUDA process per minute appeared "
