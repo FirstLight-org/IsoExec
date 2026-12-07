@@ -3,12 +3,14 @@ form: each side's placement, the program both sides run, and the run switches. T
 (``examples/skyrl/run_v41_flash.sh``), the trainer EP preflight and the capacity estimate read them.
 
     {"name", "nodes", "gpus_per_node",
-     "engine": {"count", "per_node", "tp", "ep", "dp"}, "trainer": {"tp", "ep", "dp", "etp"},
+     "engine": {"count", "per_node", "tp", "ep", "dp"}, "trainer": {"tp", "ep", "dp", "etp", "sequence_parallel"},
      "shared": {"recipe", "ced_prefill"}, switches}
 
 * ``engine`` / ``trainer``: the placement of each side. Engines fill every GPU (colocated with the trainer), each at
   TP = EP over its own ranks. The trainer runs ETP1 with EP over every GPU and TP in ``TRAINER_TP`` inside one node
   (DP = GPUs / TP; Megatron's grid: the EP group is whole TP groups), the GLM-5.3 pair's layout; both arms run it.
+  ``trainer.sequence_parallel`` (TP > 1 only) is Megatron's sequence parallelism, in every arm (native megatron-core's
+  MoE layer needs it at TP > 1; the IsoExec trainer's rows are bitwise those of its TP program without it).
 * ``shared``: the program (``config.program_identity`` of the recipe and the CED prefill program). Every declaration
   of the comparison holds the same one; ``program_digest`` hashes it.
 * switches: the engine's scheduler bounds and graphs, and the trainer's rows per launch (``trainer_max_tokens``),
@@ -65,6 +67,7 @@ class TrainerPlacement:
     ep: int
     dp: int
     etp: int = 1
+    sequence_parallel: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,11 +128,12 @@ def load(path) -> Deployment:
     return parse(json.loads(Path(path).read_text()))
 
 
-def _placement(side: str, tp: int, ep: int):
+def _placement(side: str, tp: int, ep: int, sp: bool = False):
     from isoexec.schema import Axis, Placement
 
     one = Axis(1, 0, None)
-    return Placement(tp=Axis(tp, 0, None), ep=Axis(ep, 0, None), dp=one, pp=one, etp=one, cp=one, side=side, leaves=8)
+    return Placement(tp=Axis(tp, 0, None), ep=Axis(ep, 0, None), dp=one, pp=one, etp=one, cp=one, side=side, leaves=8,
+                     sp=sp)
 
 
 def admit(dep: Deployment, config: dict | None = None) -> None:
@@ -148,6 +152,9 @@ def admit(dep: Deployment, config: dict | None = None) -> None:
             or t.dp * t.tp != dep.ranks):
         raise DeploymentError("DEPLOYMENT_TRAINER", f"the trainer runs TP in {TRAINER_TP} inside a node, ETP1, EP = "
                                                     f"every GPU and DP = GPUs / TP: {t} on {dep.ranks} GPUs")
+    if type(t.sequence_parallel) is not bool or (t.sequence_parallel and t.tp == 1):
+        raise DeploymentError("DEPLOYMENT_TRAINER", f"trainer sequence_parallel is a bool, and true only at TP > 1: "
+                                                    f"{t.sequence_parallel!r} at TP {t.tp}")
     if dep.cudagraph_mode != "FULL_AND_PIECEWISE" or dep.max_cudagraph_capture_size > dep.max_num_seqs:
         raise DeploymentError("DEPLOYMENT_GRAPHS", f"{dep.cudagraph_mode}, capture to {dep.max_cudagraph_capture_size} "
                                                    f"of {dep.max_num_seqs} seats")
@@ -163,8 +170,8 @@ def admit(dep: Deployment, config: dict | None = None) -> None:
         raise DeploymentError("DEPLOYMENT_RECIPE", f"the checkpoint declares {declared} (isoexec_recipe), the "
                                                    f"deployment {dep.recipe}")
     cfg = text_geometry(config)
-    for side, tp, ep in (("engine", e.tp, e.ep), ("trainer", t.tp, t.ep)):
-        admission.admit(cfg, _placement(side, tp, ep), f"{dep.name}.{side}", program=dep.ced_prefill)
+    for side, tp, ep, sp in (("engine", e.tp, e.ep, False), ("trainer", t.tp, t.ep, t.sequence_parallel)):
+        admission.admit(cfg, _placement(side, tp, ep, sp), f"{dep.name}.{side}", program=dep.ced_prefill)
         if dep.recipe == LOWBIT_RECIPE:
             lowbit_supported(cfg, tp)
 
@@ -192,6 +199,7 @@ def skyrl_overrides(dep: Deployment) -> list[str]:
             f"trainer.placement.policy_num_gpus_per_node={dep.gpus_per_node}",
             f"{mc}.tensor_model_parallel_size={t.tp}", f"{mc}.expert_model_parallel_size={t.ep}",
             f"{mc}.expert_tensor_parallel_size={t.etp}", f"{mc}.pipeline_model_parallel_size=1",
+            f"{mc}.transformer_config_kwargs.sequence_parallel={flag(t.sequence_parallel)}",
             f"{ie}.num_engines={e.count}", f"{ie}.tensor_parallel_size={e.tp}", f"{ie}.pipeline_parallel_size=1",
             f"{ie}.expert_parallel_size=1", f"{ie}.max_num_batched_tokens={dep.max_num_batched_tokens}",
             f"{ie}.enable_prefix_caching={flag(dep.prefix_caching)}",

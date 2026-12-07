@@ -3,7 +3,7 @@
   "nodes": 3,
   "gpus_per_node": 8,
   "engine": {"count": 3, "per_node": 1, "tp": 8, "ep": 8, "dp": 1},
-  "trainer": {"tp": 4, "dp": 6, "ep": 24, "etp": 1},
+  "trainer": {"tp": 4, "dp": 6, "ep": 24, "etp": 1, "sequence_parallel": true},
   "shared": {"recipe": "sm100_lowbit_native", "ced_prefill": "bounded_replay"},
   "prefix_caching": true,
   "chunked_prefill": true,

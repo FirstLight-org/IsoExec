@@ -33,6 +33,7 @@ def test_declarations_admit_one_program(name):
     D.admit(dep, release())
     assert (dep.nodes, dep.engine.count, dep.engine.tp, dep.engine.ep) == (nodes, nodes, 8, 8)
     assert (dep.trainer.tp, dep.trainer.ep, dep.trainer.dp, dep.trainer.etp) == (4, ep, dp, 1)
+    assert dep.trainer.sequence_parallel is True        # SP in every arm at trainer TP4
     assert dep.trainer_max_tokens == rows
     assert C.text_geometry(release()).n_routed_experts % ep == 0
     # the shared part, and so the program both sides run, is the same in every declaration
@@ -51,7 +52,7 @@ def test_declarations_differ_only_in_placement():
 @pytest.mark.parametrize("tp", [1, 2, 4])
 def test_trainer_tp_inside_a_node_admits(tp):
     raw = raw_of()
-    raw["trainer"].update(tp=tp, dp=24 // tp)
+    raw["trainer"].update(tp=tp, dp=24 // tp, sequence_parallel=tp > 1)
     D.admit(D.parse(raw), release())
 
 
@@ -61,6 +62,9 @@ def test_trainer_tp_inside_a_node_admits(tp):
     (lambda r: r["trainer"].update(tp=3, dp=8), "DEPLOYMENT_TRAINER"),
     (lambda r: r["trainer"].update(ep=12), "DEPLOYMENT_TRAINER"),            # EP over every GPU
     (lambda r: r["trainer"].update(etp=2), "DEPLOYMENT_TRAINER"),
+    (lambda r: r["trainer"].update(tp=1, dp=24), "DEPLOYMENT_TRAINER"),     # SP needs TP > 1
+    (lambda r: r["trainer"].update(sequence_parallel="yes"), "DEPLOYMENT_TRAINER"),
+    (lambda r: r["engine"].update(sequence_parallel=True), "DEPLOYMENT_FORMAT"),    # the engine has no SP
     (lambda r: r["engine"].update(tp=4, ep=4), "DEPLOYMENT_ENGINE"),
     (lambda r: r["engine"].update(ep=1), "DEPLOYMENT_ENGINE"),
     (lambda r: r.update(cudagraph_mode="FULL_DECODE_ONLY"), "DEPLOYMENT_GRAPHS"),
@@ -96,6 +100,7 @@ def test_skyrl_overrides_and_sweep_args():
     assert got["trainer.policy.megatron_config.tensor_model_parallel_size"] == "4"
     assert got["trainer.policy.megatron_config.expert_model_parallel_size"] == "24"
     assert got["trainer.policy.megatron_config.expert_tensor_parallel_size"] == "1"
+    assert got["trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel"] == "true"
     assert got["generator.inference_engine.num_engines"] == "3"
     assert got["generator.inference_engine.tensor_parallel_size"] == "8"
     assert got["generator.inference_engine.engine_init_kwargs.enable_expert_parallel"] == "true"
