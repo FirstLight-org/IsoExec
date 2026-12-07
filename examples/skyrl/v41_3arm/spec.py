@@ -102,7 +102,8 @@ def launch_overrides(steps: int, adam: str, adam_dir: str, run: str) -> list[str
 
 
 # Settings a dev lane has not landed yet. A non-final launch may relax one (``--pending``), with the override it uses
-# and the lane that removes the need; the gate reports the matching checks as PENDING. A final launch refuses all.
+# ("~KEY": the arm does not pass KEY) and the lane that removes the need; the gate reports the matching checks as
+# PENDING. A final launch refuses all.
 #   key: (arms it applies to, lane, what is relaxed, overrides appended for those arms, gate checks it excuses)
 PENDING = {
     "isoexec-sp": (("isoexec",), "L1", "IsoExec's V4.1 trainer refuses sequence parallelism",
@@ -114,7 +115,7 @@ PENDING = {
                           ("trainer.no_recompute_config", "runtime.no_recompute_calls")),
     "isoexec-gaf-kwarg": (("isoexec",), "new", "IsoExec refuses transformer_config_kwargs.gradient_accumulation_fusion="
                           "true (it fuses through ISOEXEC_WGRAD_FUSION instead)",
-                          [f"~{_TC}.gradient_accumulation_fusion"], ("trainer.gradient_accumulation_fusion",)),
+                          [f"{_TC}.gradient_accumulation_fusion=false"], ("trainer.gradient_accumulation_fusion",)),
     "isoexec-router-bias-kwarg": (("isoexec",), "new", "IsoExec refuses transformer_config_kwargs."
                                   "moe_router_bias_update_rate (its router bias is a frozen checkpoint tensor)",
                                   [f"~{_TC}.moe_router_bias_update_rate"], ("trainer.router_bias_frozen",)),
@@ -235,10 +236,15 @@ def main(argv=None) -> int:
     if a.final and a.steps != STEPS:
         print(f"a final launch runs {STEPS} updates", file=sys.stderr)
         return 2
-    overrides = launch_overrides(a.steps, a.adam, a.adam_dir, a.run) + arm_overrides(a.arm, pending)
+    # A relaxation "~KEY" drops the arm's KEY override (SkyRL's CLI cannot delete a key, and IsoExec refuses some
+    # transformer_config_kwargs keys at any value); any other relaxation is appended and wins over the base value.
+    relax = arm_overrides(a.arm, pending)
+    dropped = {o[1:].partition("=")[0] for o in relax if o.startswith("~")}
+    overrides = [o for o in launch_overrides(a.steps, a.adam, a.adam_dir, a.run) if o.partition("=")[0] not in dropped]
+    overrides += [o for o in relax if not o.startswith("~")]
     launch = dict(arm=a.arm, steps=a.steps, adam=a.adam, adam_dir=a.adam_dir, final=a.final, pending=pending,
                   relaxed={k: PENDING[k][2] for k in pending if a.arm in PENDING[k][0]},
-                  overrides=overrides, gpu_memory_utilization=ENGINE["gpu_memory_utilization"], cards=list(CARDS),
+                  overrides=overrides, dropped=sorted(dropped), gpu_memory_utilization=ENGINE["gpu_memory_utilization"], cards=list(CARDS),
                   isoexec_root=os.path.realpath(a.isoexec_root), skyrl_src=os.path.realpath(a.skyrl_src),
                   python=os.path.realpath(a.python), venv_site=os.path.realpath(a.venv_site),
                   run_id=f"{time.strftime('%Y%m%dT%H%M%S')}-{a.arm}-{secrets.token_hex(4)}")
