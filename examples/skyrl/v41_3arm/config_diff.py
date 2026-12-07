@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Cross-arm diff of the values the three arms resolved, every difference classified.
+
+    config_diff.py RUN_ROOT [--arms native-bf16,isoexec,native-fq] [--output-dir DIR] [--final]
+        RUN_ROOT/<arm>/ for each arm: resolved-config.json, probe/*.json, launch.json, provenance.json
+        -> DIR/config-diff.json and DIR/config-diff.md (DIR defaults to RUN_ROOT); exit 1 if any difference is
+           class c (a setting the SPEC fixes, accidentally different) or d (unexplained), or with --final any pending
+
+Flattened per arm (rank 0 where a value is per rank): cfg.* (the driver's validated SkyRL config), wcfg.* (the trainer
+worker's own config), tc.* (the provider's built TransformerConfig), ddp.*, opt.* (built DDP and optimizer configs),
+params.*, switches.*, worker.* (worker class and resolved flags), engine.* (the engine core's VllmConfig),
+engine_worker.* (rank 0 engine worker), env.<trainer|engine_core|engine_worker>.* (process environments),
+modules.<...>.* (where packages came from), launch.overrides (the overrides the launcher passed), prov.* (the provenance
+fields every arm must share).
+
+Every key whose value differs between two arms gets a class per pair, in this order: volatile (run names, paths,
+pids: listed, not counted), pending (a relaxation of a setting a dev lane has not landed; only in non-final launches),
+spec.SPECIFIC (a or b with its reason, or fq for native-bf16 vs native-fq), c (a setting the SPEC fixes), spec.BROAD
+(a, pairs involving isoexec only), else d. native-bf16 vs native-fq may differ only by fq and volatile keys.
+"""
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import spec  # noqa: E402
+from gate import FLAG_FIELD, Evidence, provider_tc  # noqa: E402
+
+ENGINE_SPEC = {"parallel_config.tensor_parallel_size", "parallel_config.pipeline_parallel_size",
+               "parallel_config.data_parallel_size", "parallel_config.enable_expert_parallel",
+               "model_config.max_model_len", "model_config.seed", "model_config.dtype", "scheduler_config.max_num_seqs",
+               "scheduler_config.max_num_batched_tokens", "scheduler_config.enable_chunked_prefill",
+               "scheduler_config.chunked_prefill_enabled", "cache_config.enable_prefix_caching",
+               "cache_config.kv_cache_memory_bytes", "cache_config.gpu_memory_utilization",
+               "cache_config.enable_sleep_mode", "compilation_config.cudagraph_mode",
+               "compilation_config.max_cudagraph_capture_size", "compilation_config.cudagraph_capture_sizes",
+               "model_config.max_logprobs_count"}
+TRAINER_SPEC = re.compile(r"(tc\.(tensor_model_parallel_size|pipeline_model_parallel_size|context_parallel_size"
+                          r"|expert_model_parallel_size|expert_tensor_parallel_size|bf16|params_dtype|num_layers"
+                          r"|num_moe_experts|moe_router_topk))|opt\.(?!cls$|inner$|where$).*|worker\.resolved\..*"
+                          r"|launch\.overrides\..*|prov\..*")
+
+
+def flatten(value, prefix, out, depth=0):
+    if isinstance(value, dict) and depth < 12:
+        if not value:
+            out[prefix] = {}
+        for k, v in value.items():
+            if k == "__class__":
+                out[f"{prefix}.__class__"] = v
+                continue
+            flatten(v, f"{prefix}.{k}" if prefix else str(k), out, depth + 1)
+    elif isinstance(value, list) and value and all(isinstance(v, dict) for v in value) and depth < 12:
+        for i, v in enumerate(value[:64]):
+            flatten(v, f"{prefix}[{i}]", out, depth + 1)
+    else:
+        out[prefix] = value
+
+
+def arm_values(run: Path) -> tuple[dict, dict]:
+    launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
+    ev = Evidence(run, launch)
+    ev.refresh()
+    out = {}
+    cfg = ev.config()
+    if cfg is not None:
+        flatten(cfg, "cfg", out)
+    pol = ev.policy()
+    if pol:
+        e = pol[0]
+        flatten(e.get("skyrl_cfg"), "wcfg", out)
+        tc = provider_tc(e)
+        if tc:
+            flatten(tc, "tc", out)
+        if e.get("ddp"):
+            flatten(e["ddp"][0].get("ddp_config"), "ddp", out)
+        opts = [o for o in e.get("optimizers", []) if o.get("config")]
+        if opts:
+            flatten(opts[0]["config"], "opt", out)
+            out["opt.cls"], out["opt.inner"] = opts[0].get("cls"), opts[0].get("inner")
+        flatten({k: dict(total=v["total"], trainable=v["trainable"]) for k, v in
+                 e.get("params", {}).get("by_category", {}).items()}, "params", out)
+        out["params.trainable"], out["params.total"] = e.get("params", {}).get("trainable"), e.get("params", {}).get("total")
+        flatten(e.get("switches"), "switches", out)
+        out["worker.worker_cls"] = e.get("worker_cls")
+        flatten(e.get("worker_resolved"), "worker.resolved", out)
+        flatten(e.get("environment"), "env.trainer", out)
+        flatten(e.get("modules", {}).get("key"), "modules.trainer.key", out)
+        out["modules.trainer.isoexec_count"] = e.get("modules", {}).get("isoexec_count")
+    cores = ev.kind("engine_kv_ready")
+    if cores:
+        flatten(cores[-1].get("vllm_config"), "engine", out)
+        flatten(cores[-1].get("kv_cache"), "engine.kv_cache_built", out)
+        flatten(cores[-1].get("environment"), "env.engine_core", out)
+        flatten(cores[-1].get("modules", {}).get("key"), "modules.engine_core.key", out)
+        out["modules.engine_core.isoexec_count"] = cores[-1].get("modules", {}).get("isoexec_count")
+    workers = ev.workers()
+    if workers:
+        w = workers[0]
+        for k in ("runner_cls", "model_cls", "model_file", "inner_model_cls"):
+            out[f"engine_worker.{k}"] = w.get(k)
+        flatten(w.get("environment"), "env.engine_worker", out)
+        flatten(w.get("modules", {}).get("key"), "modules.engine_worker.key", out)
+        out["modules.engine_worker.isoexec_count"] = w.get("modules", {}).get("isoexec_count")
+    for item in launch.get("overrides", []):
+        key, _, value = item.lstrip("~+").partition("=")
+        out[f"launch.overrides.{key}"] = "<deleted>" if item.startswith("~") else value
+    prov = run / "provenance.json"
+    if prov.is_file():
+        p = json.loads(prov.read_text())
+        from provenance import SHARED, dig
+        for field in SHARED:
+            out[f"prov.{field}"] = dig(p, field)
+    return out, launch
+
+
+def pending_keys(launch: dict) -> dict[str, str]:
+    """Flattened keys a pending relaxation of this arm moves, with the relaxation's name and lane."""
+    out = {}
+    tc_of = {"sequence_parallel": "sequence_parallel", "mlp_chunks_for_training": "mlp_chunks_for_training",
+             "gradient_accumulation_fusion": "gradient_accumulation_fusion",
+             "moe_router_bias_update_rate": "moe_router_bias_update_rate"}
+    for key in launch.get("pending", []):
+        arms, lane, what, overrides, _checks = spec.PENDING[key]
+        if launch.get("arm") not in arms:
+            continue
+        label = f"{key} (lane {lane}): {what}"
+        for item in overrides:
+            path = item.lstrip("~+").partition("=")[0]
+            out[re.escape(f"cfg.{path}")] = label
+            out[re.escape(f"launch.overrides.{path}")] = label
+            if path.startswith("trainer."):
+                out[re.escape("wcfg." + path[len("trainer."):])] = label
+            leaf = path.rsplit(".", 1)[-1]
+            if leaf in tc_of:
+                out[re.escape(f"tc.{tc_of[leaf]}")] = label
+            if path == "trainer.gradient_checkpointing":
+                out[r"tc\.recompute_.*|tc\.mhc_recompute_layer_num|tc\.moe_layer_recompute|wcfg\.gradient_checkpointing"
+                    r"|cfg\.trainer\.policy\.megatron_config\.transformer_config_kwargs\.recompute_.*"] = label
+            if path == "trainer.remove_microbatch_padding":
+                out[r"(wcfg|cfg\.trainer)\.remove_microbatch_padding"] = label
+            if leaf == "gradient_accumulation_fusion":
+                out[r"switches\.mcore_grad_accum_fusion_available"] = label
+    return out
+
+
+def is_spec_key(key: str, spec_cfg_keys: set) -> bool:
+    if key.startswith("cfg.") and key[4:] in spec_cfg_keys:
+        return True
+    if key.startswith("wcfg.") and ("trainer." + key[5:]) in spec_cfg_keys:
+        return True
+    if key.startswith("tc.") and FLAG_FIELD.search(key[3:]):
+        return True
+    if key.startswith("engine.") and key[7:] in ENGINE_SPEC:
+        return True
+    return bool(TRAINER_SPEC.fullmatch(key))
+
+
+def classify(key, pair, pend, spec_cfg_keys):
+    if re.fullmatch(spec.VOLATILE, key):
+        return "volatile", "differs between any two launches"
+    for arm in pair:
+        for pattern, label in pend.get(arm, {}).items():
+            if re.fullmatch(pattern, key):
+                return "pending", f"{arm}: {label}"
+    match_key = "cfg.trainer." + key[5:] if key.startswith("wcfg.") else key
+    for pattern, cls, reason, arms in spec.SPECIFIC:
+        if re.fullmatch(pattern, match_key) or re.fullmatch(pattern, key):
+            if arms is None and "isoexec" in pair or arms is not None and set(arms) == set(pair):
+                return cls, reason
+    if is_spec_key(key, spec_cfg_keys):
+        return "c", "a setting the SPEC fixes differs"
+    if "isoexec" in pair:
+        for pattern, cls, reason, arms in spec.BROAD:
+            if re.fullmatch(pattern, match_key) or re.fullmatch(pattern, key):
+                if arms is None or set(arms) == set(pair):
+                    return cls, reason
+    return "d", "unexplained"
+
+
+def short(v, n=120):
+    text = json.dumps(v, default=str)
+    return text if len(text) <= n else text[:n] + "..."
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("run_root")
+    ap.add_argument("--arms", default=",".join(spec.ARMS))
+    ap.add_argument("--output-dir")
+    ap.add_argument("--final", action="store_true")
+    a = ap.parse_args()
+    root = Path(a.run_root)
+    arms = [x for x in a.arms.split(",") if (root / x).is_dir()]
+    if len(arms) < 2:
+        print(f"need at least two arm directories under {root}", file=sys.stderr)
+        return 2
+    values, launches = {}, {}
+    for arm in arms:
+        values[arm], launches[arm] = arm_values(root / arm)
+    spec_cfg_keys = {item.lstrip("~+").partition("=")[0]
+                     for item in spec.launch_overrides(spec.STEPS, "cpu", "", "")} | {
+        f"trainer.policy.megatron_config.{k}" for k in ("transformer_config_kwargs.sequence_parallel",)}
+    pend = {arm: pending_keys(launches[arm]) for arm in arms}
+    keys = sorted(set().union(*[set(v) for v in values.values()]))
+    rows, counts = [], {}
+    for key in keys:
+        vals = {arm: values[arm].get(key, "<absent>") for arm in arms}
+        if len({json.dumps(v, sort_keys=True, default=str) for v in vals.values()}) == 1:
+            continue
+        classes = {}
+        for x, y in itertools.combinations(arms, 2):
+            if json.dumps(vals[x], sort_keys=True, default=str) != json.dumps(vals[y], sort_keys=True, default=str):
+                cls, reason = classify(key, (x, y), pend, spec_cfg_keys)
+                classes[f"{x} vs {y}"] = dict(cls=cls, reason=reason)
+                counts[cls] = counts.get(cls, 0) + 1
+        rows.append(dict(key=key, values=vals, classes=classes))
+    bad = [r for r in rows if any(c["cls"] in ("c", "d") for c in r["classes"].values())]
+    pend_rows = [r for r in rows if any(c["cls"] == "pending" for c in r["classes"].values())]
+    verdict = "FAIL" if bad or (a.final and pend_rows) else "PASS"
+    out_dir = Path(a.output_dir) if a.output_dir else root
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result = dict(run_root=str(root), arms=arms, verdict=verdict, counts=counts, keys_compared=len(keys),
+                  differences=rows)
+    (out_dir / "config-diff.json").write_text(json.dumps(result, indent=1, default=str) + "\n")
+    lines = [f"# Resolved-config diff of {root.name} ({', '.join(arms)}): {verdict}", "",
+             f"{len(keys)} keys compared; differences per pair by class: {counts}", ""]
+    order = {"d": 0, "c": 1, "pending": 2, "b": 3, "fq": 4, "a": 5, "volatile": 6}
+    rows.sort(key=lambda r: (min(order[c["cls"]] for c in r["classes"].values()), r["key"]))
+    lines += ["| key | " + " | ".join(arms) + " | class per pair | reason |", "|---|" + "---|" * len(arms) + "---|---|"]
+    for r in rows:
+        if all(c["cls"] == "volatile" for c in r["classes"].values()):
+            continue
+        cls = "; ".join(f"{p}: {c['cls']}" for p, c in r["classes"].items())
+        reasons = sorted({c["reason"] for c in r["classes"].values()})
+        lines.append(f"| `{r['key']}` | " + " | ".join(short(r["values"][x], 60).replace("|", "\\|") for x in arms)
+                     + f" | {cls} | {' / '.join(reasons)[:300]} |")
+    vol = sum(1 for r in rows if all(c["cls"] == "volatile" for c in r["classes"].values()))
+    lines += ["", f"{vol} volatile keys (run names, paths, pids, ports) omitted; see config-diff.json."]
+    (out_dir / "config-diff.md").write_text("\n".join(lines) + "\n")
+    print(f"CONFIG DIFF {verdict}: {counts} over {len(keys)} keys; {len(bad)} keys with class c/d"
+          + (f", {len(pend_rows)} pending" if pend_rows else "") + f" ({out_dir / 'config-diff.md'})")
+    for r in bad[:40]:
+        print(f"  {r['key']}: " + ", ".join(f"{x}={short(r['values'][x], 80)}" for x in arms)
+              + " [" + "; ".join(f"{p}: {c['cls']}" for p, c in r["classes"].items()) + "]")
+    return 1 if verdict == "FAIL" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

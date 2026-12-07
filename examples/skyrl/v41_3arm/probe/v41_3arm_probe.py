@@ -1,0 +1,549 @@
+"""Resolved-value probe of the three-arm DeepSeek-V4.1-Flash comparison: what each live process actually built.
+
+Installed by this directory's sitecustomize in every Python process of a run when V41_3ARM_PROBE_DIR is set (the
+launcher sets it, identically in every arm). It hooks module imports and, after the hooked call returns, writes one
+JSON record per event into V41_3ARM_PROBE_DIR (``<host>-<pid>-<seq>-<kind>.json``, written whole then renamed):
+
+    trainer_built     SkyRL's Megatron policy/ref worker after init_model: every TransformerConfig the built model
+                      holds (and the worker's provider), the DistributedDataParallelConfig of each DDP chunk, the
+                      OptimizerConfig of each (chained) optimizer, the Megatron grid, the worker's resolved
+                      empty-cache flags, the trained-parameter census by category, wgrad-fusion availability,
+                      the fake-quant switch as the trainer module resolved it, the worker's SkyRL config
+    train_runtime     the first two policy forward_backward calls: activation-recompute calls (megatron-core
+                      checkpoint / CheckpointWithoutOutput and TE's checkpoint; IsoExec's
+                      recompute calls megatron-core's) and PackedSeqParams formats
+                      constructed so far in the process
+    engine_kv_ready   vLLM's EngineCore after KV-cache initialization: the whole VllmConfig and the KV cache
+    engine_worker     each vLLM GPU worker after compile/warm-up: rank, model class and file, resolved compilation
+    engine_sleep      each vLLM GPU worker sleep (level) and wake-up
+
+Every record carries the process's identity (pid, ppid, argv), its environment as the process sees it at that
+moment (os.environ; names that look like credentials are redacted) and where the key packages were imported from.
+The probe never changes a value it observes, and a failure inside it is recorded (``probe_error``), never raised.
+"""
+from __future__ import annotations
+
+import dataclasses
+import enum
+import importlib.abc
+import importlib.util
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+
+DIR = os.environ.get("V41_3ARM_PROBE_DIR", "")
+SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|NETRC|AUTH", re.IGNORECASE)
+KEY_MODULES = ("skyrl", "skyrl_gym", "isoexec", "vllm", "megatron.core", "megatron.bridge", "transformer_engine",
+               "flashinfer", "deep_gemm", "torch", "triton", "ray", "transformers", "flash_attn",
+               "fused_weight_gradient_mlp_cuda", "v41_3arm_probe")
+_lock = threading.Lock()
+_seq = [0]
+_counters: dict = {"recompute": {}, "packed_seq_params": {}}
+_sleeps: list = []
+_fb_calls = [0]
+
+
+# ---------------------------------------------------------------------------------------------------- records
+def _plain(value, depth=0):
+    """A JSON-able rendering of a config value: primitives as they are, enums by name, dtypes and callables by name,
+    containers recursively (bounded), anything else by type and a short repr."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if value == value and abs(value) != float("inf") else repr(value)
+    if isinstance(value, enum.Enum):
+        return f"{type(value).__name__}.{value.name}"
+    if depth > 4:
+        return f"<{type(value).__name__}>"
+    if isinstance(value, dict):
+        return {str(k): _plain(v, depth + 1) for k, v in list(value.items())[:400]}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+        out = [_plain(v, depth + 1) for v in items[:400]]
+        return out + [f"<... {len(items) - 400} more>"] if len(items) > 400 else out
+    module = type(value).__module__
+    if module == "torch" and type(value).__name__ == "dtype":
+        return str(value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {"__class__": f"{type(value).__module__}.{type(value).__qualname__}",
+                **{f.name: _plain(getattr(value, f.name, None), depth + 1) for f in dataclasses.fields(value)}}
+    if callable(value):
+        name = getattr(value, "__qualname__", None) or getattr(value, "__name__", None) or type(value).__name__
+        return f"<callable {getattr(value, '__module__', '?')}.{name}>"
+    if hasattr(value, "__dict__") and type(value).__name__.endswith("Config") and depth < 3:
+        return {"__class__": f"{module}.{type(value).__qualname__}",
+                **{k: _plain(v, depth + 1) for k, v in vars(value).items() if not k.startswith("_")}}
+    text = repr(value)
+    return f"<{type(value).__name__}> {text[:200]}"
+
+
+def _environment() -> dict:
+    return {k: ("<redacted>" if SECRET.search(k) else v) for k, v in sorted(os.environ.items())}
+
+
+def _module_path(name):
+    module = sys.modules.get(name)
+    if module is None:
+        return None
+    path = getattr(module, "__file__", None)
+    if path is None:
+        paths = list(getattr(module, "__path__", []) or [])
+        path = paths[0] if paths else None
+    return os.path.realpath(path) if path else "<no file>"
+
+
+def _modules() -> dict:
+    """Where the key packages came from, every isoexec module loaded, and loaded module files per sys.path entry."""
+    entries = sorted({os.path.realpath(p) for p in sys.path if p and os.path.isdir(p)}, key=len, reverse=True)
+    per_entry, unplaced = {}, []
+    for name, module in list(sys.modules.items()):
+        path = getattr(module, "__file__", None)
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        root = next((e for e in entries if real.startswith(e + os.sep)), None)
+        if root is None:
+            if len(unplaced) < 50:
+                unplaced.append(real)
+        else:
+            per_entry[root] = per_entry.get(root, 0) + 1
+    isoexec = sorted(n for n in sys.modules if n == "isoexec" or n.startswith("isoexec."))
+    return dict(key={name: _module_path(name) for name in KEY_MODULES}, isoexec_count=len(isoexec),
+                isoexec_examples=isoexec[:20], files_per_sys_path_entry=per_entry, files_outside_sys_path=unplaced,
+                sys_path=list(sys.path))
+
+
+def _identity() -> dict:
+    try:
+        with open(f"/proc/{os.getpid()}/cmdline", "rb") as f:
+            cmdline = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        cmdline = " ".join(sys.argv)
+    return dict(pid=os.getpid(), ppid=os.getppid(), host=socket.gethostname(), cmdline=cmdline[:2000],
+                executable=sys.executable, cwd=os.getcwd())
+
+
+def write(kind: str, payload: dict) -> None:
+    if not DIR:
+        return
+    with _lock:
+        _seq[0] += 1
+        seq = _seq[0]
+    record = dict(kind=kind, t=time.time(), **_identity(), **payload)
+    try:
+        record["environment"] = _environment()
+        record["modules"] = _modules()
+    except Exception as exc:  # noqa: BLE001
+        record["probe_error_context"] = repr(exc)
+    os.makedirs(DIR, exist_ok=True)
+    name = f"{socket.gethostname()}-{os.getpid()}-{seq:03d}-{kind}.json"
+    tmp = os.path.join(DIR, f".{name}.tmp")
+    with open(tmp, "w") as f:
+        json.dump(record, f, default=str)
+    os.replace(tmp, os.path.join(DIR, name))
+
+
+def _guarded(kind, fn):
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001 - never break the observed process
+        import traceback
+
+        try:
+            write("probe_error", dict(event=kind, error=f"{type(exc).__name__}: {exc}",
+                                      traceback=traceback.format_exc()[-4000:]))
+        except Exception:  # noqa: BLE001
+            print(f"V41_3ARM_PROBE_ERROR {kind} {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------------------------------- trainer
+PARAM_CATEGORIES = (
+    ("indexer", re.compile(r"\.indexer\.")),
+    ("router_bias", re.compile(r"(expert_bias|gate\.bias|gate\.bias_vl)$")),
+    ("router", re.compile(r"(\.router\.|\.gate\.(weight|wg)|\.gate$)")),
+    ("routed_experts", re.compile(r"\.experts\.")),
+    ("shared_experts", re.compile(r"shared_expert")),
+    ("engram", re.compile(r"engram")),
+    ("embedding", re.compile(r"(embedding|embed_tokens|\.embed\.)")),
+    ("head", re.compile(r"(output_layer|lm_head|\.head\.)")),
+    ("mhc", re.compile(r"(\.hc_|hyper|\.mhc)")),
+    ("norm", re.compile(r"norm")),
+    ("attention", re.compile(r"(self_attention|\.attn\.|attention)")),
+)
+
+
+def _category(name: str) -> str:
+    qualified = "." + name
+    return next((label for label, pattern in PARAM_CATEGORIES if pattern.search(qualified)), "other")
+
+
+def _census(chunks) -> dict:
+    out = dict(total=0, trainable=0, by_category={}, dtypes={}, buffers={})
+    for chunk in chunks:
+        for name, p in chunk.named_parameters():
+            n = p.numel()
+            cat = out["by_category"].setdefault(_category(name), dict(total=0, trainable=0, tensors=0,
+                                                                       trainable_tensors=0, example=name))
+            cat["total"] += n
+            cat["tensors"] += 1
+            out["total"] += n
+            key = str(p.dtype)
+            out["dtypes"][key] = out["dtypes"].get(key, 0) + n
+            if p.requires_grad:
+                cat["trainable"] += n
+                cat["trainable_tensors"] += 1
+                out["trainable"] += n
+        for name, b in chunk.named_buffers():
+            cat = out["buffers"].setdefault(_category(name), dict(numel=0, tensors=0, example=name))
+            cat["numel"] += b.numel()
+            cat["tensors"] += 1
+    return out
+
+
+def _transformer_configs(worker, chunks) -> list:
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    found = {}
+    provider = getattr(worker, "provider", None)
+    if isinstance(provider, TransformerConfig):
+        found[id(provider)] = (provider, "worker.provider")
+    for i, chunk in enumerate(chunks):
+        for mod_name, module in chunk.named_modules():
+            config = getattr(module, "config", None)
+            if isinstance(config, TransformerConfig) and id(config) not in found:
+                found[id(config)] = (config, f"chunk{i}:{mod_name or '<root>'}:{type(module).__name__}")
+    out, by_content = [], {}
+    for config, where in found.values():
+        dump = _plain(config)
+        key = json.dumps(dump, sort_keys=True, default=str)
+        if key in by_content:
+            by_content[key]["where"].append(where)
+            continue
+        entry = dict(where=[where], cls=f"{type(config).__module__}.{type(config).__qualname__}", fields=dump)
+        by_content[key] = entry
+        out.append(entry)
+    return out
+
+
+def _optimizer_configs(optimizer) -> list:
+    if optimizer is None:
+        return []
+    out, stack, seen = [], [("optimizer", optimizer)], set()
+    while stack:
+        where, opt = stack.pop()
+        if id(opt) in seen:
+            continue
+        seen.add(id(opt))
+        config = getattr(opt, "config", None)
+        out.append(dict(where=where, cls=f"{type(opt).__module__}.{type(opt).__qualname__}",
+                        config=_plain(config) if config is not None else None,
+                        inner=f"{type(getattr(opt, 'optimizer', None)).__module__}."
+                              f"{type(getattr(opt, 'optimizer', None)).__qualname__}"))
+        for i, child in enumerate(getattr(opt, "chained_optimizers", None) or []):
+            stack.append((f"{where}.chained_optimizers[{i}]", child))
+    return out
+
+
+def _grid() -> dict:
+    import torch
+
+    out = {}
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        out.update(rank=torch.distributed.get_rank(), world=torch.distributed.get_world_size())
+    try:
+        from megatron.core import parallel_state as mpu
+
+        for name in ("tensor_model_parallel", "pipeline_model_parallel", "context_parallel", "expert_model_parallel",
+                     "expert_tensor_parallel", "data_parallel", "expert_data_parallel"):
+            size = getattr(mpu, f"get_{name}_world_size", None)
+            rank = getattr(mpu, f"get_{name}_rank", None)
+            try:
+                out[name] = dict(size=size() if size else None, rank=rank() if rank else None)
+            except Exception as exc:  # noqa: BLE001
+                out[name] = dict(error=repr(exc)[:200])
+    except ImportError:
+        pass
+    try:
+        device = torch.cuda.current_device()
+        out["cuda_device"] = device
+        out["cuda_uuid"] = str(torch.cuda.get_device_properties(device).uuid)
+    except Exception as exc:  # noqa: BLE001
+        out["cuda_device_error"] = repr(exc)[:200]
+    return out
+
+
+def _switches() -> dict:
+    """Process-wide switches as the loaded modules resolved them."""
+    out = {}
+    layers = sys.modules.get("megatron.core.tensor_parallel.layers")
+    if layers is not None:
+        out["mcore_grad_accum_fusion_available"] = getattr(layers, "_grad_accum_fusion_available", None)
+    wgrad = sys.modules.get("isoexec.ops.mm.wgrad")
+    if wgrad is not None:
+        out["isoexec_wgrad_fusion_enabled"] = bool(wgrad.enabled())
+        out["isoexec_wgrad_counts"] = dict(getattr(wgrad, "COUNTS", {}))
+    fq = sys.modules.get("skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.fake_quant")
+    if fq is not None:
+        out["skyrl_dsv41_fake_quant"] = {k: _plain(getattr(fq, k)) for k in ("ENABLED", "RECIPE") if hasattr(fq, k)}
+    attn = sys.modules.get("skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.attention")
+    if attn is not None:
+        out["skyrl_dsv41_attention_switches"] = {k: _plain(v) for k, v in vars(attn).items()
+                                                 if k.isupper() and isinstance(v, (bool, int, str, float))}
+    try:
+        import torch
+
+        out["torch_deterministic_algorithms"] = torch.are_deterministic_algorithms_enabled()
+        out["cuda_allocator_settings"] = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+        out["tf32_matmul"] = torch.backends.cuda.matmul.allow_tf32
+        out["cudnn_allow_tf32"] = torch.backends.cudnn.allow_tf32
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _dump_trainer(worker, role) -> None:
+    chunks = list(getattr(worker, "actor_module", None) or [])
+    ddp = []
+    for i, chunk in enumerate(chunks):
+        config = getattr(chunk, "ddp_config", None)
+        ddp.append(dict(chunk=i, cls=f"{type(chunk).__module__}.{type(chunk).__qualname__}",
+                        ddp_config=_plain(config) if config is not None else None))
+    cfg = getattr(worker, "cfg", None)
+    try:
+        skyrl_cfg = _plain(dataclasses.asdict(cfg)) if dataclasses.is_dataclass(cfg) else _plain(cfg)
+    except Exception as exc:  # noqa: BLE001
+        skyrl_cfg = f"<unserializable {exc!r}>"
+    resolved = {k: _plain(getattr(worker, k, "<absent>")) for k in
+                ("empty_cuda_cache", "empty_cuda_cache_after_backward", "enable_router_replay", "is_vlm")}
+    write("trainer_built", dict(
+        role=role, worker_cls=f"{type(worker).__module__}.{type(worker).__qualname__}", grid=_grid(),
+        transformer_configs=_transformer_configs(worker, chunks), ddp=ddp,
+        optimizers=_optimizer_configs(getattr(worker, "optimizer", None)), worker_resolved=resolved,
+        params=_census(chunks), switches=_switches(), counters=_snapshot_counters(), skyrl_cfg=skyrl_cfg))
+
+
+def _dump_runtime(worker, call) -> None:
+    write("train_runtime", dict(call=call, grid=_grid(), counters=_snapshot_counters(), switches=_switches()))
+
+
+def _snapshot_counters() -> dict:
+    with _lock:
+        return json.loads(json.dumps(_counters))
+
+
+def _bump(group, key):
+    with _lock:
+        bucket = _counters.setdefault(group, {})
+        bucket[key] = bucket.get(key, 0) + 1
+
+
+def _patch_megatron_worker(mod) -> None:
+    for cls_name, role in (("MegatronPolicyWorkerBase", "policy"), ("MegatronRefWorkerBase", "ref")):
+        cls = getattr(mod, cls_name, None)
+        if cls is None or getattr(cls.init_model, "_v41_probe", False):
+            continue
+        original = cls.init_model
+
+        def init_model(self, *args, _original=original, _role=role, **kwargs):
+            result = _original(self, *args, **kwargs)
+            _guarded("trainer_built", lambda: _dump_trainer(self, _role))
+            return result
+
+        init_model._v41_probe = True
+        cls.init_model = init_model
+    cls = getattr(mod, "MegatronPolicyWorkerBase", None)
+    if cls is not None and not getattr(cls.forward_backward, "_v41_probe", False):
+        original_fb = cls.forward_backward
+
+        def forward_backward(self, *args, _original=original_fb, **kwargs):
+            result = _original(self, *args, **kwargs)
+            _fb_calls[0] += 1
+            if _fb_calls[0] <= 2:
+                call = _fb_calls[0]
+                _guarded("train_runtime", lambda: _dump_runtime(self, call))
+            return result
+
+        forward_backward._v41_probe = True
+        cls.forward_backward = forward_backward
+
+
+def _count_calls(owner, attr, label):
+    original = getattr(owner, attr, None)
+    if original is None or getattr(original, "_v41_probe", False):
+        return
+
+    def wrapper(*args, **kwargs):
+        _bump("recompute", label)
+        return original(*args, **kwargs)
+
+    wrapper._v41_probe = True
+    wrapper.__wrapped__ = original
+    for name in ("__name__", "__qualname__", "__doc__", "__module__"):
+        try:
+            setattr(wrapper, name, getattr(original, name))
+        except (AttributeError, TypeError):
+            pass
+    setattr(owner, attr, wrapper)
+
+
+def _patch_mcore_random(mod) -> None:
+    _count_calls(mod, "checkpoint", "megatron.core.tensor_parallel.checkpoint")
+    cls = getattr(mod, "CheckpointWithoutOutput", None)
+    if cls is not None:
+        _count_calls(cls, "checkpoint", "megatron.core.CheckpointWithoutOutput.checkpoint")
+
+
+def _patch_te_checkpoint(mod) -> None:
+    _count_calls(mod, "checkpoint", "transformer_engine.pytorch.distributed.checkpoint")
+
+
+def _patch_packed_seq_params(mod) -> None:
+    cls = getattr(mod, "PackedSeqParams", None)
+    if cls is None or getattr(cls.__init__, "_v41_probe", False):
+        return
+    original = cls.__init__
+
+    def __init__(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        _bump("packed_seq_params", str(getattr(self, "qkv_format", None)))
+
+    __init__._v41_probe = True
+    cls.__init__ = __init__
+
+
+# ---------------------------------------------------------------------------------------------------- engine
+def _kv_summary(kv) -> dict:
+    if kv is None:
+        return {}
+    out = {"num_blocks": getattr(kv, "num_blocks", None)}
+    groups = getattr(kv, "kv_cache_groups", None) or []
+    out["groups"] = [dict(layers=len(getattr(g, "layer_names", []) or []),
+                          spec=_plain(getattr(g, "kv_cache_spec", None))) for g in groups[:16]]
+    tensors = getattr(kv, "kv_cache_tensors", None) or []
+    out["tensor_bytes"] = sum(int(getattr(t, "size", 0) or 0) for t in tensors)
+    return out
+
+
+def _patch_engine_core(mod) -> None:
+    cls = getattr(mod, "EngineCore", None)
+    if cls is None or getattr(cls._initialize_kv_caches, "_v41_probe", False):
+        return
+    original = cls._initialize_kv_caches
+
+    def _initialize_kv_caches(self, vllm_config, *args, **kwargs):
+        result = original(self, vllm_config, *args, **kwargs)
+        _guarded("engine_kv_ready", lambda: write("engine_kv_ready", dict(
+            engine_cls=f"{type(self).__module__}.{type(self).__qualname__}",
+            vllm_config=_plain(vllm_config), kv_cache=_kv_summary(result))))
+        return result
+
+    _initialize_kv_caches._v41_probe = True
+    cls._initialize_kv_caches = _initialize_kv_caches
+
+
+def _engine_worker_record(worker) -> dict:
+    runner = getattr(worker, "model_runner", None)
+    model = getattr(runner, "model", None)
+    inner = getattr(model, "model", model)
+    import inspect
+
+    def where(obj):
+        try:
+            return inspect.getsourcefile(type(obj))
+        except (TypeError, OSError):
+            return None
+
+    config = getattr(worker, "vllm_config", None)
+    return dict(rank=getattr(worker, "rank", None), local_rank=getattr(worker, "local_rank", None),
+                runner_cls=f"{type(runner).__module__}.{type(runner).__qualname__}",
+                model_cls=f"{type(model).__module__}.{type(model).__qualname__}", model_file=where(model),
+                inner_model_cls=f"{type(inner).__module__}.{type(inner).__qualname__}",
+                compilation_config=_plain(getattr(config, "compilation_config", None)),
+                cache_config=_plain(getattr(config, "cache_config", None)), grid=_grid(), switches=_switches())
+
+
+def _patch_gpu_worker(mod) -> None:
+    cls = getattr(mod, "Worker", None)
+    if cls is None:
+        return
+    if not getattr(cls.compile_or_warm_up_model, "_v41_probe", False):
+        original = cls.compile_or_warm_up_model
+
+        def compile_or_warm_up_model(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            _guarded("engine_worker", lambda: write("engine_worker", _engine_worker_record(self)))
+            return result
+
+        compile_or_warm_up_model._v41_probe = True
+        cls.compile_or_warm_up_model = compile_or_warm_up_model
+    for name in ("sleep", "wake_up"):
+        original = getattr(cls, name, None)
+        if original is None or getattr(original, "_v41_probe", False):
+            continue
+
+        def method(self, *args, _original=original, _name=name, **kwargs):
+            result = _original(self, *args, **kwargs)
+            level = kwargs.get("level", args[0] if args else None) if _name == "sleep" else None
+            tags = kwargs.get("tags", args[0] if args else None) if _name == "wake_up" else None
+            _guarded("engine_sleep", lambda: write("engine_sleep", dict(
+                call=_name, level=_plain(level), tags=_plain(tags), rank=getattr(self, "rank", None))))
+            return result
+
+        method._v41_probe = True
+        setattr(cls, name, method)
+
+
+# ---------------------------------------------------------------------------------------------------- install
+TARGETS = {
+    "skyrl.backends.skyrl_train.workers.megatron.megatron_worker": _patch_megatron_worker,
+    "megatron.core.tensor_parallel.random": _patch_mcore_random,
+    "megatron.core.packed_seq_params": _patch_packed_seq_params,
+    "transformer_engine.pytorch.distributed": _patch_te_checkpoint,
+    "vllm.v1.engine.core": _patch_engine_core,
+    "vllm.v1.worker.gpu_worker": _patch_gpu_worker,
+}
+
+
+class _PostImport(importlib.abc.MetaPathFinder):
+    """Finds nothing itself: for a hooked module it asks the finders behind it, then runs the patch after the
+    module's own code."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname not in TARGETS:
+            return None
+        for finder in sys.meta_path:
+            if finder is self or not hasattr(finder, "find_spec"):
+                continue
+            spec = finder.find_spec(fullname, path, target)
+            if spec is not None:
+                break
+        else:
+            return None
+        loader = spec.loader
+        if loader is None or not hasattr(loader, "exec_module"):
+            return spec
+        original = loader.exec_module
+
+        def exec_module(module, _original=original, _name=fullname):
+            _original(module)
+            _guarded(f"patch {_name}", lambda: TARGETS[_name](module))
+
+        loader.exec_module = exec_module
+        return spec
+
+
+_installed = [False]
+
+
+def install() -> None:
+    if _installed[0] or not DIR:
+        return
+    _installed[0] = True
+    sys.meta_path.insert(0, _PostImport())
+    for name, patch in TARGETS.items():   # anything imported before the hook (sitecustomize runs first: nothing)
+        if name in sys.modules:
+            _guarded(f"patch {name}", lambda: patch(sys.modules[name]))
