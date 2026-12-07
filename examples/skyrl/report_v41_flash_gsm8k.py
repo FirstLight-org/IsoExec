@@ -70,9 +70,12 @@ CONFIG_DIFFERENCES = (
      "IsoExec's engines run vLLM's Model Runner V2; native runs stock vLLM's runner and compile defaults "
      "(run_v41_lowbit.sh's native arm)"),
     (r"trainer\.gradient_checkpointing|trainer\.policy\.megatron_config\.transformer_config_kwargs\."
-     r"(recompute_(granularity|method|modules|num_layers)|mlp_chunks_for_training|disable_parameter_transpose_cache)",
-     "each arm's recompute and memory options (run_v41_gsm8k.py): native runs without recomputation and with 64 "
-     "MLP chunks, IsoExec checkpoints each of its own layers (its HBM left for activations at 3x8 TP4)"),
+     r"recompute_(granularity|method|modules|num_layers)",
+     "recomputation until the static-memory work (lane L7) lands: IsoExec checkpoints each of its own layers (full, "
+     "uniform, one layer; its HBM left for activations at 3x8 TP4), native runs none; the target is none in both. "
+     "Both arms run one MLP chunk (the declaration's mlp_chunks_for_training), not a justified difference"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.disable_parameter_transpose_cache",
+     "native's transpose-cache option applies to megatron-core's TE layers, which IsoExec does not build"),
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.gradient_accumulation_fusion",
      "V41_NATIVE_PRECISION=bf16: native runs Megatron's fused wgrad accumulation (APEX), which only the fake "
      "quantization's straight-through weights forbid; IsoExec fuses its own (ISOEXEC_WGRAD_FUSION)"),

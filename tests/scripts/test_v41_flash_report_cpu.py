@@ -90,7 +90,7 @@ def step_record(step, iso):
 
 
 def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-quant-recipe", settings=None,
-              gate="PASS", sp=True):
+              gate="PASS", sp=True, chunks=1):
     iso = arm == "isoexec"
     path = root / arm
     (path / "logs").mkdir(parents=True)
@@ -121,7 +121,8 @@ def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-qu
         env["ISOEXEC_RUN_RECEIPTS"] = f"/runs/{arm}/receipts"
     elif fake_quant is not None:
         env["SKYRL_DSV41_FAKE_QUANT"] = fake_quant
-    sp = {"policy": {"megatron_config": {"transformer_config_kwargs": {"sequence_parallel": sp}}}}
+    sp = {"policy": {"megatron_config": {"transformer_config_kwargs": {"sequence_parallel": sp,
+                                                                       "mlp_chunks_for_training": chunks}}}}
     config = {"trainer": {"run_name": f"group-{arm}", "ckpt_path": f"/runs/{arm}/checkpoints",
                           "gradient_checkpointing": iso, "remove_microbatch_padding": iso,
                           "max_tokens_per_microbatch": 1536, "extra_runtime_env_vars": env, **sp},
@@ -229,6 +230,19 @@ def test_sequence_parallelism_in_one_arm_only_is_unexplained(tmp_path):
     write_arm(tmp_path, "native")
     write_arm(tmp_path, "isoexec", sp=False)
     result = rep.compare(tmp_path)
+    assert not result["input_checks"]["configuration"] and not result["accepted"]
+
+
+def test_mlp_chunks_differing_is_unexplained_and_recomputation_carries_its_reason(tmp_path):
+    """One MLP chunk in both arms (the declaration): another count in one arm is not justified. Recomputation differs
+    (IsoExec full, native none) with its written reason until the static-memory work lands."""
+    write_arm(tmp_path, "native", chunks=64)
+    write_arm(tmp_path, "isoexec")
+    result = rep.compare(tmp_path)
+    found = {d["key"]: d for d in result["config_differences"]}
+    chunks = "trainer.policy.megatron_config.transformer_config_kwargs.mlp_chunks_for_training"
+    assert found[chunks]["native"] == 64 and not found[chunks]["justification"]
+    assert "the target is none in both" in found["trainer.gradient_checkpointing"]["justification"]
     assert not result["input_checks"]["configuration"] and not result["accepted"]
 
 

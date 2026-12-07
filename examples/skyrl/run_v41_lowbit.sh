@@ -81,11 +81,13 @@ export SKYRL_VLLM_STEPS_DIR="$run/vllm-steps"
 # Frozen parameters (the IsoExec codes, the native indexer) leave the GPU for unlinked files here between phases.
 export SKYRL_FROZEN_OFFLOAD_DIR="${FROZEN_ROOT:-$ADAM_ROOT}/$(basename "$RUN_ROOT")/$mode/frozen"
 adam="$ADAM_ROOT/$(basename "$RUN_ROOT")/$mode/optimizer"
-extra=()
+extra=() arm_overrides=()
 if [[ $mode == native ]]; then
   # Stock vLLM's runner and compile defaults.
   unset VLLM_USE_V2_MODEL_RUNNER VLLM_USE_BREAKABLE_CUDAGRAPH VLLM_USE_AOT_COMPILE
   extra+=(--native)
+  # native SkyRL's V4.1 MLP chunk count, which this four-card lane ran with (docs/v41-lowbit-e2e.md)
+  arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.mlp_chunks_for_training=64)
 fi
 if ((${#validate[@]})); then mkdir -p "$RUN_ROOT"; config="$RUN_ROOT/validated-config-$mode.json"
 else mkdir -p "$RUN_ROOT"; mkdir "$run"; mkdir -p "$adam" "$SKYRL_FROZEN_OFFLOAD_DIR"; config="$run/resolved-config.json"; fi
@@ -94,7 +96,7 @@ if [[ $mode == isoexec && -z ${validate[*]} ]]; then
   (cd "$ISOEXEC_PREBUILT_DIR" && find . -type f ! -name '*.lock' -printf '%P\t%s\n' | LC_ALL=C sort) > "$run/prebuilt-before.tsv"
 fi
 cmd=("$py" -u "$root/examples/run_v41_gsm8k.py" --checkpoint "$CKPT" --data "$DATA_DIR" "${extra[@]}" "${validate[@]}"
-  --record-config "$config"
+  --record-config "$config" "${arm_overrides[@]}"
   trainer.seed=42 "trainer.max_training_steps=$steps" trainer.eval_interval=-1 trainer.ckpt_interval=-1
   "trainer.placement.policy_num_nodes=$nodes" "trainer.placement.policy_num_gpus_per_node=$per_node"
   "trainer.policy.megatron_config.tensor_model_parallel_size=$ttp"

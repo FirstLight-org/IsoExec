@@ -134,7 +134,6 @@ def main():
             "transformer_config_kwargs.recompute_granularity": None,
             "transformer_config_kwargs.recompute_modules": None,
             "transformer_config_kwargs.recompute_method": None, "transformer_config_kwargs.recompute_num_layers": None,
-            "transformer_config_kwargs.mlp_chunks_for_training": 64,
             "transformer_config_kwargs.moe_router_bias_update_rate": 0.0,
             "transformer_config_kwargs.gradient_accumulation_fusion": False,
             "transformer_config_kwargs.disable_parameter_transpose_cache": True,

@@ -3,7 +3,8 @@ form: each side's placement, the program both sides run, and the run switches. T
 (``examples/skyrl/run_v41_flash.sh``), the trainer EP preflight and the capacity estimate read them.
 
     {"name", "nodes", "gpus_per_node",
-     "engine": {"count", "per_node", "tp", "ep", "dp"}, "trainer": {"tp", "ep", "dp", "etp", "sequence_parallel"},
+     "engine": {"count", "per_node", "tp", "ep", "dp"},
+     "trainer": {"tp", "ep", "dp", "etp", "sequence_parallel", "mlp_chunks_for_training"},
      "shared": {"recipe", "ced_prefill"}, switches}
 
 * ``engine`` / ``trainer``: the placement of each side. Engines fill every GPU (colocated with the trainer), each at
@@ -11,6 +12,8 @@ form: each side's placement, the program both sides run, and the run switches. T
   (DP = GPUs / TP; Megatron's grid: the EP group is whole TP groups), the GLM-5.3 pair's layout; both arms run it.
   ``trainer.sequence_parallel`` (TP > 1 only) is Megatron's sequence parallelism, in every arm (native megatron-core's
   MoE layer needs it at TP > 1; the IsoExec trainer's rows are bitwise those of its TP program without it).
+  ``trainer.mlp_chunks_for_training`` (optional; when declared, every arm runs it) is megatron-core's MLP chunk count;
+  IsoExec's components run their MLP and experts over exactly that many row pieces (``runtimes/megatron/_binding``).
 * ``shared``: the program (``config.program_identity`` of the recipe and the CED prefill program). Every declaration
   of the comparison holds the same one; ``program_digest`` hashes it.
 * switches: the engine's scheduler bounds and graphs, and the trainer's rows per launch (``trainer_max_tokens``),
@@ -68,6 +71,7 @@ class TrainerPlacement:
     dp: int
     etp: int = 1
     sequence_parallel: bool = False
+    mlp_chunks_for_training: int | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,9 @@ def admit(dep: Deployment, config: dict | None = None) -> None:
     if type(t.sequence_parallel) is not bool or (t.sequence_parallel and t.tp == 1):
         raise DeploymentError("DEPLOYMENT_TRAINER", f"trainer sequence_parallel is a bool, and true only at TP > 1: "
                                                     f"{t.sequence_parallel!r} at TP {t.tp}")
+    chunks = t.mlp_chunks_for_training
+    if chunks is not None and (type(chunks) is not int or chunks < 1):
+        raise DeploymentError("DEPLOYMENT_TRAINER", f"trainer mlp_chunks_for_training is a positive int: {chunks!r}")
     if dep.cudagraph_mode != "FULL_AND_PIECEWISE" or dep.max_cudagraph_capture_size > dep.max_num_seqs:
         raise DeploymentError("DEPLOYMENT_GRAPHS", f"{dep.cudagraph_mode}, capture to {dep.max_cudagraph_capture_size} "
                                                    f"of {dep.max_num_seqs} seats")
@@ -200,6 +207,8 @@ def skyrl_overrides(dep: Deployment) -> list[str]:
             f"{mc}.tensor_model_parallel_size={t.tp}", f"{mc}.expert_model_parallel_size={t.ep}",
             f"{mc}.expert_tensor_parallel_size={t.etp}", f"{mc}.pipeline_model_parallel_size=1",
             f"{mc}.transformer_config_kwargs.sequence_parallel={flag(t.sequence_parallel)}",
+            *([f"{mc}.transformer_config_kwargs.mlp_chunks_for_training={t.mlp_chunks_for_training}"]
+              if t.mlp_chunks_for_training is not None else []),
             f"{ie}.num_engines={e.count}", f"{ie}.tensor_parallel_size={e.tp}", f"{ie}.pipeline_parallel_size=1",
             f"{ie}.expert_parallel_size=1", f"{ie}.max_num_batched_tokens={dep.max_num_batched_tokens}",
             f"{ie}.enable_prefix_caching={flag(dep.prefix_caching)}",

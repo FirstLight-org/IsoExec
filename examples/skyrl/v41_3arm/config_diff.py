@@ -266,6 +266,8 @@ def classify(key, pair, pend, spec_cfg_keys, justified=()):
                 return "pending", f"{arm}: {label}"
     match_key = "cfg.trainer." + key[5:] if key.startswith("wcfg.") else key
     for pattern, cls, reason, arms in spec.SPECIFIC:
+        if justified and cls == "b":
+            continue        # the four-card SPEC's forced reasons; the multi-node comparison has its own (justified)
         if re.fullmatch(pattern, match_key) or re.fullmatch(pattern, key):
             if arms is None and "isoexec" in pair or arms is not None and set(arms) == set(pair):
                 return cls, reason

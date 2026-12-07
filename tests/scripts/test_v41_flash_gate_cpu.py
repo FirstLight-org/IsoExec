@@ -166,27 +166,36 @@ def test_checkpoint_hashes_against_the_manifest_with_a_cache(tmp_path):
         "checkpoint file a.safetensors differs from the manifest (sha256)"]
 
 
-def write_arm(root, name, arm, precision, cfg):
-    run, _ = launch(root, arm, precision, name=name, overrides=(f"{TK}.sequence_parallel=true",))
-    (run / "resolved-config.json").write_text(json.dumps(cfg))
-    (run / "inputs.json").write_text(json.dumps({"checkpoint": {"manifest_sha256": json.loads(
-        (run / "launch.json").read_text())["checkpoint_manifest"]}, "code": {}, "runtime": {}}))
+def tk(**kwargs):
+    return {"policy": {"megatron_config": {"transformer_config_kwargs": dict(sequence_parallel=True, **kwargs)}}}
 
 
-@pytest.mark.parametrize("extra, verdict", [({}, "PASS"), ({"trainer": {"fused_lm_head_logprob": True}}, "FAIL")])
-def test_config_diff_classes_the_multinode_pair(tmp_path, monkeypatch, extra, verdict):
-    """Each arm is named by its launch.json; a difference the comparison's report justifies (the recompute and MLP
-    chunk options) is class b, an unexplained one is d."""
-    sp = {"policy": {"megatron_config": {"transformer_config_kwargs": {"sequence_parallel": True}}}}
-    native = {"trainer": {"gradient_checkpointing": False, **sp}}
-    iso = {"trainer": {"gradient_checkpointing": True, **sp, **extra.get("trainer", {})}}
-    write_arm(tmp_path, "native", "native", "bf16", native)
-    write_arm(tmp_path, "isoexec", "isoexec", "bf16", iso)
+@pytest.mark.parametrize("native_tk, iso_extra, verdict, cls", [
+    ({}, {}, "PASS", {}),
+    ({}, {"fused_lm_head_logprob": True}, "FAIL", {"cfg.trainer.fused_lm_head_logprob": "d"}),
+    # one MLP chunk in both arms (the declaration's override): any other count is class c
+    ({"mlp_chunks_for_training": 64}, {}, "FAIL",
+     {"cfg.trainer.policy.megatron_config.transformer_config_kwargs.mlp_chunks_for_training": "c"}),
+])
+def test_config_diff_classes_the_multinode_pair(tmp_path, monkeypatch, native_tk, iso_extra, verdict, cls):
+    """Each arm is named by its launch.json. Recomputation (IsoExec full, native none until the static-memory work
+    lands) is class b with the comparison's written reason; a declared setting that differs is c; anything else
+    unexplained is d."""
+    chunk = f"{TK}.mlp_chunks_for_training"
+    native = {"trainer": {"gradient_checkpointing": False, **tk(**{"mlp_chunks_for_training": 1, **native_tk})}}
+    iso = {"trainer": {"gradient_checkpointing": True, **tk(mlp_chunks_for_training=1), **iso_extra}}
+    for name, arm, cfg in (("native", "native", native), ("isoexec", "isoexec", iso)):
+        run, _ = launch(tmp_path, arm, "bf16", name=name, overrides=(f"{TK}.sequence_parallel=true", f"{chunk}=1"))
+        (run / "resolved-config.json").write_text(json.dumps(cfg))
+        manifest = json.loads((run / "launch.json").read_text())["checkpoint_manifest"]
+        (run / "inputs.json").write_text(json.dumps({"checkpoint": {"manifest_sha256": manifest}, "code": {},
+                                                     "runtime": {}}))
     monkeypatch.setattr(sys, "argv", ["config_diff.py", str(tmp_path), "--arms", "native,isoexec"])
     assert config_diff.main() == (0 if verdict == "PASS" else 1)
     result = json.loads((tmp_path / "config-diff.json").read_text())
     assert result["arms"] == ["native-bf16", "isoexec"] and result["verdict"] == verdict
-    rows = {r["key"]: r for r in result["differences"]}
-    assert rows["cfg.trainer.gradient_checkpointing"]["classes"]["native-bf16 vs isoexec"]["cls"] == "b"
-    if extra:
-        assert rows["cfg.trainer.fused_lm_head_logprob"]["classes"]["native-bf16 vs isoexec"]["cls"] == "d"
+    rows = {r["key"]: r["classes"]["native-bf16 vs isoexec"] for r in result["differences"]}
+    recompute = rows["cfg.trainer.gradient_checkpointing"]
+    assert recompute["cls"] == "b" and "the target is none in both" in recompute["reason"]
+    for key, want in cls.items():
+        assert rows[key]["cls"] == want, (key, rows[key])
