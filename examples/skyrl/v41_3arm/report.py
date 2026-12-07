@@ -351,9 +351,9 @@ def phase_contamination(spans, side: list[dict], arm: list[dict], cards: list[st
         if out["sm"][c] is not None and out["sm"][c] >= FOREIGN_SM_FLAG:
             why.append(f"card {c} foreign SM {out['sm'][c]:.0f}%")
         elif out["sm"][c] is None and out["n"][c]:
-            why.append(f"card {c} {out['n'][c]} foreign proc (SM share unknown)")
+            why.append(f"card {c} {out['n'][c]} foreign process{'es' if out['n'][c] > 1 else ''} (SM share unknown)")
     if out["churn"]:
-        why.append(f"{out['churn']} new foreign proc")
+        why.append(f"{out['churn']} new foreign process{'es' if out['churn'] > 1 else ''}")
     if out["load_max"] is not None and out["load_max"] > LOAD_FLAG * NCPU:
         why.append(f"load {out['load_max']:.0f}")
     if out["anon_growth"] is not None and out["anon_growth"] >= ANON_FLAG_GIB:
@@ -714,23 +714,23 @@ def main() -> int:
           "anonymous memory growth; the phase's flags. step_s covers the whole step.", ""]
     for arm in arms:
         cs = data[arm]["cards"]
-        L += [f"### {arm}", "", "| step | timing | s | " + " | ".join(f"card {c} fSM% / n" for c in cs)
-              + " | load mean / max | foreign CPU | foreign anon GiB | flags |", "|---|---|---|" + "---|" * len(cs)
-              + "---|---|---|---|"]
+        head = ["step", "timing", "s"] + [f"card {c} fSM% / n" for c in cs] + ["load mean / max", "foreign CPU",
+                                                                              "foreign anon GiB", "flags"]
+        L += [f"### {arm}", "", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
         for r in data[arm]["steps"]:
             for col, _ in TIMED_PHASES:
                 pc = r["phase_contam"].get(col)
                 label = f"{r['step']} (incomplete)" if r.get("incomplete") else r["step"]
                 if not pc or not pc["source"]:
-                    L.append(f"| {label} | {col} | {fmt(r.get(col))} | " + " | ".join("-" for _ in cs)
-                             + f" | - | - | - | {'no samples' if pc else 'not run'} |")
+                    L.append("| " + " | ".join([str(label), col, fmt(r.get(col))] + ["-"] * (len(cs) + 3)
+                                               + ["no samples" if pc else "not run"]) + " |")
                     continue
                 sm = {c: "?" if pc["sm"][c] is None else f"{pc['sm'][c]:.0f}" for c in cs}
                 anon = "-" if pc["anon_growth"] is None else f"{pc['anon_growth']:+.1f}"
-                L.append(f"| {label} | {col} | {fmt(r.get(col))} | "
-                         + " | ".join(f"{sm[c]} / {pc['n'][c]}" for c in cs)
-                         + f" | {fmt(pc['load_mean'])} / {fmt(pc['load_max'])} | {fmt(pc['cpu'])} | {anon} | "
-                         f"{'; '.join(pc['why']) or 'clean'} |")
+                L.append("| " + " | ".join([str(label), col, fmt(r.get(col))]
+                                           + [f"{sm[c]} / {pc['n'][c]}" for c in cs]
+                                           + [f"{fmt(pc['load_mean'])} / {fmt(pc['load_max'])}", fmt(pc["cpu"]), anon,
+                                              "; ".join(pc["why"]) or "clean"]) + " |")
         L.append("")
     timing_cols = [col for col, _ in TIMED_PHASES] + ["sync_transfer_s"]
     L += [f"## Medians over steps {a.first_step}..: clean steps vs all steps", "",
