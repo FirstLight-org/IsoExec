@@ -5,7 +5,7 @@
 # isoexec (IsoExec engine + trainer), native-fq (native-bf16 with SKYRL_DSV41_FAKE_QUANT=vllm_sm100).
 #
 #   run_v41_3arm.sh ARM [--name NAME] [--steps N] [--final] [--pending KEY,...] [--dry] [--wandb]
-#                       [--wait-locks SECONDS] [--hard-timeout SECONDS] [--gate-deadlines JSON]
+#                       [--wait-locks SECONDS] [--reserve SECONDS] [--hard-timeout SECONDS] [--gate-deadlines JSON]
 #
 #   --final       the timed arm: 10 updates, nothing relaxed, IsoExec and SkyRL at the pinned commits (ISOEXEC_PIN,
 #                 SKYRL_PIN: full SHAs) with clean trees; refused otherwise
@@ -25,7 +25,7 @@ root=$(cd "$here/../../.." && pwd)
 arm=${1:?expected native-bf16, isoexec or native-fq}
 shift
 case "$arm" in native-bf16|isoexec|native-fq) ;; *) echo "expected native-bf16, isoexec or native-fq" >&2; exit 2;; esac
-name="" steps=10 final=0 pending="" dry=0 wandb=0 wait_locks=0 hard=14400 deadlines=""
+name="" steps=10 final=0 pending="" dry=0 wandb=0 wait_locks=0 reserve=1800 hard=14400 deadlines=""
 while (($#)); do
   case "$1" in
     --name) name=$2; shift 2;;
@@ -35,6 +35,7 @@ while (($#)); do
     --dry) dry=1; shift;;
     --wandb) wandb=1; shift;;
     --wait-locks) wait_locks=$2; shift 2;;
+    --reserve) reserve=$2; shift 2;;
     --hard-timeout) hard=$2; shift 2;;
     --gate-deadlines) deadlines=$2; shift 2;;
     *) echo "unexpected argument $1" >&2; exit 2;;
@@ -142,22 +143,34 @@ CUDA_VISIBLE_DEVICES= "$PY" "$here/provenance.py" record --run "$run" --arm "$ar
 tail -n 1 "$run/provenance.log"
 
 # ---------------------------------------------------------------------------------------------- the four cards
-# All four or none: a lane waiting for one card must not hold the others meanwhile.
+# Cards are taken as they free up; a card already taken is held for at most RESERVE seconds (--reserve, default 1800:
+# longer than the other lanes' single-card jobs) while the rest free up, then everything is released for a minute so
+# a lane waiting on one of ours can run.
 deadline=$(( $(date +%s) + wait_locks ))
+declare -A held=()
+reserve_since=0
 while :; do
-  locks=() busy=""
   for n in 1 2 4 5; do
+    [[ -n ${held[$n]:-} ]] && continue
     exec {fd}>"$LOCK_DIR/.gpu$n.lock"
-    if flock -n "$fd"; then locks+=("$fd"); else exec {fd}>&-; busy="$busy $n"; fi
+    if flock -n "$fd"; then held[$n]=$fd; ((reserve_since)) || reserve_since=$(date +%s); else exec {fd}>&-; fi
   done
-  [[ -z $busy ]] && break
-  for fd in "${locks[@]}"; do flock -u "$fd"; exec {fd}>&-; done
-  if (( $(date +%s) >= deadline )); then
-    echo "cards$busy are locked by another lane (waited ${wait_locks}s)" | tee "$run/rc.txt" >&2
+  ((${#held[@]} == 4)) && break
+  now=$(date +%s)
+  if ((reserve_since && now - reserve_since > reserve)); then
+    for n in "${!held[@]}"; do fd=${held[$n]}; flock -u "$fd"; exec {fd}>&-; done
+    held=() reserve_since=0
+    echo "$(date +%FT%T) released cards after ${reserve}s without all four" >> "$run/locks.txt"
+    sleep 60
+  fi
+  if ((now >= deadline)); then
+    for n in "${!held[@]}"; do fd=${held[$n]}; flock -u "$fd"; exec {fd}>&-; done
+    echo "cards $(for n in 1 2 4 5; do [[ -n ${held[$n]:-} ]] || printf '%s ' "$n"; done)are locked by another lane (waited ${wait_locks}s)" | tee "$run/rc.txt" >&2
     exit 75
   fi
-  sleep 15
+  sleep 10
 done
+locks=("${held[@]}")
 echo "$(date +%FT%T) took the locks of cards 1 2 4 5" | tee "$run/locks.txt"
 # The previous holder's trainer (DeepGEMM's MPS daemon) can hold a card for minutes after it exits.
 "$PY" "$here/cards.py" wait-leftovers --cards 1,2,4,5 --timeout 600 >> "$run/locks.txt" 2>&1 || true
