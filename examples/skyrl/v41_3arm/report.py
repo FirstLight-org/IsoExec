@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -129,6 +130,29 @@ def rollouts(run: Path) -> dict:
             tokens += int(m.sum())
     except ImportError:
         pass
+    workload = {}
+    try:
+        import hashlib
+
+        import numpy as np
+
+        for s in steps:
+            z = np.load(d / f"step_{s:03d}.npz")
+            with gzip.open(d / f"step_{s:03d}.jsonl.gz", "rt") as f:
+                rows = sorted((json.loads(x) for x in f), key=lambda r: r.get("i", 0))
+            # the prompts in batch order: their uids and token ids (the digest every arm must share at a step)
+            h = hashlib.sha256(json.dumps([r.get("uid") for r in rows]).encode())
+            h.update(z["prompt_offsets"].astype(np.int64).tobytes())
+            h.update(z["prompt_ids"].astype(np.int32).tobytes())
+            lens = np.diff(z["response_offsets"])
+            if rows and all("response_tokens" in r for r in rows):
+                lens = np.array([r["response_tokens"] for r in rows])
+            workload[s] = dict(digest=h.hexdigest()[:16], prompts=len({r.get("uid") for r in rows}),
+                               responses=int(lens.size), resp_min=int(lens.min()), resp_avg=float(lens.mean()),
+                               resp_max=int(lens.max()), prompt_tokens=int(z["prompt_ids"].size),
+                               packed=int(z["prompt_ids"].size + lens.sum()))
+    except ImportError:
+        pass
     timing = []
     if (d / "timing.jsonl").is_file():
         timing = [json.loads(x) for x in (d / "timing.jsonl").read_text().splitlines() if x.strip()]
@@ -144,7 +168,7 @@ def rollouts(run: Path) -> dict:
             if len(pick) == 2:
                 break
         samples[s] = pick
-    return dict(steps=steps, hist=hist, tokens=tokens, timing=timing, samples=samples,
+    return dict(steps=steps, hist=hist, tokens=tokens, timing=timing, samples=samples, workload=workload,
                 errors=[t["error"] for t in timing if "error" in t])
 
 
@@ -252,7 +276,10 @@ def contamination(samples, windows):
 
 
 def read_sampler(run: Path) -> list[dict]:
-    path = run / "sampler.jsonl"
+    return read_jsonl(run / "sampler.jsonl")
+
+
+def read_jsonl(path: Path) -> list[dict]:
     if not path.is_file():
         return []
     out = []
@@ -262,6 +289,246 @@ def read_sampler(run: Path) -> list[dict]:
         except ValueError:
             pass
     return out
+
+
+TIMED_PHASES = [  # (per-step timing column, the SkyRL timer whose windows it measures)
+    ("generate_s", "generate"),
+    ("score_s", "fwd_logprobs_values_reward"),
+    ("train_fwd_bwd_s", "policy_forward_backward"),
+    ("optimizer_s", "policy_optim_step"),
+    ("sync_s", "sync_weights"),
+    ("step_s", "step"),
+]
+FOREIGN_SM_FLAG = 5.0      # mean SM% of foreign processes on one of the arm's cards over a phase
+LOAD_FLAG = 0.75           # host 1-minute load average above this fraction of the CPUs
+ANON_FLAG_GIB = 32.0       # foreign anonymous memory grown within a phase
+NCPU = os.cpu_count() or 1
+
+
+def timer_spans(run: Path) -> dict[tuple[int, str], list[tuple[float, float]]]:
+    """(step, timer) -> its [start, end] windows (epoch seconds) from SkyRL's timer lines; step 0 is before step 1."""
+    path = run / "skyrl.log"
+    out, opened, step = {}, {}, 0
+    if not path.is_file():
+        return out
+    for line in path.read_text(errors="replace").splitlines():
+        m = TIMER.search(ANSI.sub("", line))
+        if not m:
+            continue
+        t = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f").timestamp()
+        name = m.group(3)
+        if m.group(2) == "Started":
+            step += name == "step"
+            opened[name] = (step, t)
+        elif name in opened:
+            s, a = opened.pop(name)
+            out.setdefault((s, name), []).append((a, t))
+    return out
+
+
+def phase_contamination(spans, side: list[dict], arm: list[dict], cards: list[str]) -> dict:
+    """Contamination over a phase's windows. NVML's per-process SM% and the CPU time are rates since the previous
+    sample, so the samples covering [a, b] are those in (a, b] and the first after b. From the node-wide sidecar
+    (contam_sampler.py): per card the mean SM% of foreign processes and their most at once, the host load average,
+    foreign CPU cores and the growth of foreign anonymous memory (largest covering value minus the last value before
+    a). A run older than the sidecar has only its own sampler: foreign processes per card, but neither their SM share
+    nor foreign memory or CPU (its host AnonPages mixes in the arm's own offloads)."""
+    def cover(samples):
+        got = []
+        for a, b in spans:
+            inside = [s for s in samples if a < s["t"] <= b]
+            after = next((s for s in samples if s["t"] > b), None)
+            got += inside + ([after] if after else [])
+        return got
+
+    def before(samples):
+        return next((s for s in reversed(samples) if s["t"] <= spans[0][0]), None)
+
+    out = dict(source=None, sm={}, n={}, churn=0, load_mean=None, load_max=None, cpu=None, anon_growth=None)
+    cs = cover(side)
+    if cs and side[0]["t"] <= spans[0][0]:
+        out["source"] = "sidecar"
+        for c in cards:
+            vals = [s["cards"][c] for s in cs if c in s.get("cards", {})]
+            out["sm"][c] = mean([v["foreign_sm"] for v in vals])
+            out["n"][c] = max((v["foreign_n"] for v in vals), default=0)
+            out["churn"] += sum(v["foreign_new"] for v in vals)
+        loads = [s["host"].get("loadavg") for s in cs if s["host"].get("loadavg") is not None]
+        out["cpu"] = mean([s.get("foreign_cpu") for s in cs])
+        pre = before(side)
+        if pre:
+            out["anon_growth"] = max(s["foreign_anon_gib"] for s in cs) - pre["foreign_anon_gib"]
+    else:
+        cs = cover(arm)
+        if not cs:
+            return out
+        out["source"] = "arm sampler"
+        for c in cards:
+            out["sm"][c] = None
+            out["n"][c] = max(sum(1 for p in s.get("procs", []) if p["kind"] == "foreign" and str(p["card"]) == c)
+                              for s in cs)
+            out["churn"] += sum((s.get("foreign_new") or {}).get(c, 0) for s in cs)
+        loads = [s["loadavg"] for s in cs if s.get("loadavg") is not None]
+    out["load_mean"], out["load_max"] = mean(loads), max(loads, default=None)
+    why = []
+    for c in cards:
+        if out["sm"][c] is not None and out["sm"][c] >= FOREIGN_SM_FLAG:
+            why.append(f"card {c} foreign SM {out['sm'][c]:.0f}%")
+        elif out["sm"][c] is None and out["n"][c]:
+            why.append(f"card {c} {out['n'][c]} foreign process{'es' if out['n'][c] > 1 else ''} (SM share unknown)")
+    if out["churn"]:
+        why.append(f"{out['churn']} new foreign process{'es' if out['churn'] > 1 else ''}")
+    if out["load_max"] is not None and out["load_max"] > LOAD_FLAG * NCPU:
+        why.append(f"load {out['load_max']:.0f}")
+    if out["anon_growth"] is not None and out["anon_growth"] >= ANON_FLAG_GIB:
+        why.append(f"foreign anon +{out['anon_growth']:.0f} GiB")
+    out["why"] = why
+    return out
+
+
+def incomplete_steps(spans, logged: set[int]) -> list[dict]:
+    """Rows for steps the timers show but steps.jsonl lacks (a step that failed before its metrics were logged): the
+    timings of the phases that finished, every other column empty, marked ``incomplete``. They are shown with their
+    contamination and left out of means, medians, curves and the learning-signal statement."""
+    rows = []
+    for step in sorted({s for s, _ in spans if s >= 1} - logged):
+        row = {"step": step, **{col: None for col, _ in COLUMNS}, "incomplete": True}
+        for col, timer in TIMED_PHASES:
+            if (step, timer) in spans:
+                row[col] = sum(b - a for a, b in spans[(step, timer)])
+        rows.append(row)
+    return rows
+
+
+def complete(rows: list[dict]) -> list[dict]:
+    return [r for r in rows if not r.get("incomplete")]
+
+
+def flagged_steps(run: Path, side: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
+    """The run's steps (incomplete ones labelled), each with its phases' contamination and, in ``contaminated``, why
+    the step is flagged (empty: a clean step); with the arm's sampler records and its cards."""
+    steps = read_steps(run)
+    samples = read_sampler(run)
+    dirty = contamination(samples, step_windows(run))
+    spans = timer_spans(run)
+    steps += incomplete_steps(spans, {r["step"] for r in steps})
+    cards = sorted((samples[0].get("gpu_used_mib") or {}) if samples else (side[0]["cards"] if side else {}))
+    for row in steps:
+        c = dirty.get(row["step"], {})
+        row["foreign_churn_per_min"], row["nvml_s_max"] = c.get("churn_per_min"), c.get("nvml_s_max")
+        row["phase_contam"] = {col: phase_contamination(spans[(row["step"], timer)], side, samples, cards)
+                               for col, timer in TIMED_PHASES if (row["step"], timer) in spans}
+        why = list((row["phase_contam"].get("step_s") or {}).get("why") or [])
+        if c.get("flag"):
+            why.append(f"churn {c['churn_per_min']}/min")
+        row["contaminated"] = "; ".join(why)
+    return steps, samples, cards
+
+
+def quantile(vals, q):
+    vals = sorted(v for v in vals if isinstance(v, (int, float)))
+    if not vals:
+        return None
+    x = q * (len(vals) - 1)
+    lo = int(x)
+    return vals[lo] + (vals[min(lo + 1, len(vals) - 1)] - vals[lo]) * (x - lo)
+
+
+def run_verdict(run: Path) -> list[str]:
+    """Why a timed run does not pass (empty: it passed), by the chain driver's rule: rc 0, gate PASS, acceptance PASS
+    (isoexec.no_post_seal_compiles judged on the compiled artifacts: every prebuilt store entry but jit_warm's
+    signature log unchanged, no seal line), provenance without problems."""
+    def load(name):
+        return read_json(run / name)
+    problems = []
+    rc = (run / "rc.txt").read_text().strip() if (run / "rc.txt").is_file() else "missing"
+    if rc != "0":
+        problems.append(f"rc {rc}")
+    if load("gate.json").get("verdict") != "PASS":
+        problems.append(f"gate {load('gate.json').get('verdict')}")
+
+    def entries(name):
+        f = run / name
+        return {l.split("\t")[0]: l for l in f.read_text().splitlines() if l and not l.startswith("dg-shapes.jsonl\t")} \
+            if f.is_file() else None
+
+    def artifacts_unchanged(c):
+        return c.get("id") == "isoexec.no_post_seal_compiles" and not (c.get("observed") or {}).get("lines") \
+            and entries("prebuilt-before.tsv") is not None \
+            and entries("prebuilt-before.tsv") == entries("prebuilt-after.tsv")
+    acc = load("acceptance.json")
+    failed = [c.get("id", "?") for c in acc.get("checks", []) if c.get("status") == "FAIL" and not artifacts_unchanged(c)]
+    if not acc or failed:
+        problems.append("acceptance " + (", ".join(failed) or "missing"))
+    if load("provenance.json").get("problems"):
+        problems.append("provenance " + "; ".join(load("provenance.json")["problems"]))
+    return problems
+
+
+CLEAN_COLS = [col for col, _ in TIMED_PHASES] + ["sync_transfer_s", "rollout_tok_s"]
+
+
+def clean_steps(root: Path, arms: list[str], side: list[dict], first_step: int) -> dict:
+    """Per arm, the clean counted steps (step >= first_step, complete, no phase flagged) of its curve run (ROOT/ARM)
+    and of every timing-campaign run of it (ROOT's siblings timing-rNN/ARM) that passed: [(run label, row)], and the
+    runs considered: [(label, steps, clean, problems)]."""
+    out = {}
+    for arm in arms:
+        runs = [root / arm] + sorted(d / arm for d in root.parent.glob("timing-r*") if (d / arm).is_dir())
+        rows, seen = [], []
+        for run in runs:
+            if not run.is_dir():
+                continue
+            label = f"{run.parent.name}/{arm}"
+            problems = run_verdict(run)
+            steps = [] if problems else [r for r in complete(flagged_steps(run, side)[0]) if r["step"] >= first_step]
+            clean = [r for r in steps if not r["contaminated"]]
+            rows += [(label, r) for r in clean]
+            seen.append((label, len(steps), [r["step"] for r in clean], problems))
+        out[arm] = dict(rows=rows, runs=seen)
+    return out
+
+
+def clean_timing_section(root: Path, arms: list[str], side: list[dict], first_step: int, out: Path) -> list[str]:
+    if root.name.endswith("-preflight"):
+        return []
+    clean = clean_steps(root, arms, side, first_step)
+    with open(out / "clean-timing.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["arm", "run", "step"] + CLEAN_COLS)
+        for arm in arms:
+            for label, r in clean[arm]["rows"]:
+                w.writerow([arm, label, r["step"]] + [r.get(c) for c in CLEAN_COLS])
+    med = {arm: {c: median([r.get(c) for _, r in clean[arm]["rows"]]) for c in CLEAN_COLS} for arm in arms}
+    base = med.get(spec.BASELINE, {})
+    L = ["", f"## Clean timing: steps {first_step}.. with no phase flagged, curve and timing-campaign runs", "",
+         "Every passed run of an arm counts: its curve run and its timing-campaign runs (timing-rNN, the same launch "
+         "at the same pins, --final). A step counts when it is complete, not the warm-up, and none of its phases is "
+         "flagged (the flags of the per-step contamination table). Clean counted steps: "
+         + ", ".join(f"{arm} {len(clean[arm]['rows'])}" for arm in arms) + ".", "",
+         f"| arm | timing | n | median | IQR (q1 - q3) | median / {spec.BASELINE} |", "|---|---|---|---|---|---|"]
+    for arm in arms:
+        for c in CLEAN_COLS:
+            vals = [r.get(c) for _, r in clean[arm]["rows"]]
+            n = sum(isinstance(v, (int, float)) for v in vals)
+            q1, q3 = quantile(vals, 0.25), quantile(vals, 0.75)
+            ratio = f"{med[arm][c] / base[c]:.2f}" if med[arm][c] is not None and base.get(c) else "-"
+            L.append(f"| {arm} | {c} | {n} | {fmt(med[arm][c])} | "
+                     f"{fmt(q1)} - {fmt(q3)} | {ratio} |" if n else f"| {arm} | {c} | 0 | - | - | - |")
+    L += ["", "Runs considered (a run that did not pass contributes nothing):", "",
+          "| arm | run | counted steps | clean steps used | not passed |", "|---|---|---|---|---|"]
+    for arm in arms:
+        for label, n, used, problems in clean[arm]["runs"]:
+            L.append(f"| {arm} | `{label}` | {n} | {', '.join(map(str, used)) or '-'} | {'; '.join(problems) or '-'} |")
+    return L
+
+
+def median(vals):
+    vals = sorted(v for v in vals if isinstance(v, (int, float)))
+    if not vals:
+        return None
+    k = len(vals) // 2
+    return vals[k] if len(vals) % 2 else (vals[k - 1] + vals[k]) / 2
 
 
 def per_phase(samples, windows):
@@ -407,6 +674,100 @@ def mean(vals):
     return sum(vals) / len(vals) if vals else None
 
 
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def code_between_stages(root: Path, arms: list[str]) -> list[str]:
+    """The timed arms' IsoExec and SkyRL commits against the preflights' (the validation stage), from each arm's
+    provenance, and the diff between them when they moved (from the checkout provenance recorded)."""
+    if root.name.endswith("-preflight"):
+        return []
+
+    def commits(where: Path) -> dict:
+        out = {}
+        for arm in arms:
+            code = read_json(where / arm / "provenance.json").get("code") or {}
+            for key in ("isoexec", "skyrl"):
+                if (code.get(key) or {}).get("commit"):
+                    out.setdefault(key, set()).add((code[key]["commit"], code[key].get("path", "")))
+        return out
+
+    valid, timed = commits(root.with_name(root.name + "-preflight")), commits(root)
+    if not valid or not timed:
+        return []
+    L = ["", "## Code: the validation stage (preflights) against the timed arms", ""]
+    for key, name in (("isoexec", "IsoExec"), ("skyrl", "SkyRL")):
+        a, b = sorted(valid.get(key, ())), sorted(timed.get(key, ()))
+        if len(a) != 1 or len(b) != 1:
+            L.append(f"- {name}: preflights at {', '.join(c[:12] for c, _ in a) or '-'}, timed arms at "
+                     f"{', '.join(c[:12] for c, _ in b) or '-'} (not one commit per stage)")
+            continue
+        (old, _), (new, path) = a[0], b[0]
+        if old == new:
+            L.append(f"- {name}: {new[:12]} in both stages")
+            continue
+
+        def git(*args):
+            r = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+            return r.stdout.rstrip() if r.returncode == 0 else None
+
+        diff = git("diff", old, new)
+        stat = git("diff", "--shortstat", old, new)
+        line = f"- {name}: preflights at {old[:12]}, timed arms at {new[:12]} ({stat.strip() if stat else 'no diff'})"
+        if key == "isoexec":
+            same = git("rev-parse", f"{old}:isoexec") == git("rev-parse", f"{new}:isoexec")
+            line += "; the isoexec/ tree (the prebuilt store's key) is " + ("unchanged" if same else "CHANGED")
+        L.append(line)
+        if diff is None:
+            L.append(f"  (no diff: {path} does not hold both commits)")
+        else:
+            lines = diff.splitlines()
+            L += ["", "```diff"] + lines[:400] + ([f"... {len(lines) - 400} more lines"] if len(lines) > 400 else []) \
+                + ["```", ""]
+    return L
+
+
+def workload_table(arms: list[str], data: dict, out: Path) -> list[str]:
+    """Per arm and step, from the rollout dumps: the prompts' digest (uids in batch order and their token ids), the
+    response lengths and the packed tokens. Equal digests and lengths at a step mean every arm processed the same
+    workload shape there."""
+    work = {arm: data[arm]["rollouts"].get("workload") or {} for arm in arms}
+    steps = sorted(set().union(*work.values())) if work else []
+    if not steps:
+        return []
+    with open(out / "workload.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["arm", "step", "prompts", "responses", "prompt_digest", "resp_min", "resp_avg", "resp_max",
+                    "prompt_tokens", "packed_tokens"])
+        for arm in arms:
+            for s in sorted(work[arm]):
+                x = work[arm][s]
+                w.writerow([arm, s, x["prompts"], x["responses"], x["digest"], x["resp_min"], x["resp_avg"],
+                            x["resp_max"], x["prompt_tokens"], x["packed"]])
+    full = [s for s in steps if all(s in work[arm] for arm in arms)]       # steps every arm dumped
+    agree = {s: len({work[arm][s]["digest"] for arm in arms}) == 1 for s in full}
+    shapes = {s: len({(work[arm][s]["responses"], work[arm][s]["packed"]) for arm in arms}) == 1 for s in full}
+    L = ["", "## Workload per step: the same prompts in every arm (RUN/rollouts)", "",
+         f"Prompt digest (sha256 of the uids in batch order and the prompt token ids) equal in every arm at "
+         f"{sum(agree.values())} of the {len(full)} steps every arm dumped; responses and packed tokens equal at "
+         f"{sum(shapes.values())} of {len(full)}. Sampling carries no per-request seed (vLLM's engine seed only), so the response tokens, and "
+         "with them the MoE routing balance, differ from run to run in every arm alike: sampling noise, not a bias of "
+         "one arm. The comparison reads only the trainer-vs-rollout log-prob mismatch and time.", "",
+         "| step | arm | prompts / responses | prompt digest | same in every arm | response tokens min / avg / max | "
+         "prompt tokens | packed tokens |", "|---|---|---|---|---|---|---|---|"]
+    for s in steps:
+        for arm in arms:
+            x = work[arm].get(s)
+            if x is None:
+                L.append(f"| {s} | {arm} | - | - | - | - | - | - |")
+                continue
+            L.append(f"| {s} | {arm} | {x['prompts']} / {x['responses']} | `{x['digest']}` | "
+                     f"{('yes' if agree[s] else 'NO') if s in agree else 'not in every arm'} | {x['resp_min']} / {x['resp_avg']:.0f} / {x['resp_max']} | "
+                     f"{x['prompt_tokens']} | {x['packed']} |")
+    return L
+
+
 def fmt(v, digits=3):
     if v is None:
         return "-"
@@ -421,42 +782,38 @@ def main() -> int:
     ap.add_argument("--arms", default=",".join(spec.ARMS))
     ap.add_argument("--output-dir")
     ap.add_argument("--first-step", type=int, default=2, help="first step of the means (default 2: step 1 is warm-up)")
+    ap.add_argument("--contam", help="the chain's contam_sampler.py output (default RUN_ROOT.contam.jsonl, without a "
+                                     "-preflight suffix)")
     ap.add_argument("--wandb", action="store_true")
     a = ap.parse_args()
     root = Path(a.run_root)
+    side = read_jsonl(Path(a.contam) if a.contam else root.with_name(root.name.removesuffix("-preflight") + ".contam.jsonl"))
     out = Path(a.output_dir) if a.output_dir else root
     out.mkdir(parents=True, exist_ok=True)
     arms = [x for x in a.arms.split(",") if (root / x).is_dir()]
     data = {}
     for arm in arms:
         run = root / arm
-        steps = read_steps(run)
-        windows = phase_windows(run)
-        samples = read_sampler(run)
-        mem, foreign = per_phase(samples, windows)
-        dirty = contamination(samples, step_windows(run))
-        for row in steps:
-            c = dirty.get(row["step"], {})
-            row["foreign_churn_per_min"], row["nvml_s_max"] = c.get("churn_per_min"), c.get("nvml_s_max")
-            row["contaminated"] = "yes" if c.get("flag") else ""
+        steps, samples, cards = flagged_steps(run, side)
+        mem, foreign = per_phase(samples, phase_windows(run))
         gate = json.loads((run / "gate.json").read_text()) if (run / "gate.json").is_file() else {}
         acc = json.loads((run / "acceptance.json").read_text()) if (run / "acceptance.json").is_file() else {}
         launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
         data[arm] = dict(steps=steps, mem=mem, foreign=foreign, gate=gate.get("verdict"), accept=acc.get("verdict"),
                          final=launch.get("final"), pending=launch.get("pending", []), host=host_tables(run, samples),
                          engines=launch.get("engines"), checkpoint=checkpoint_of(run), rollouts=rollouts(run),
-                         params=params_of(run))
+                         params=params_of(run), cards=cards)
         data[arm]["breakdown"] = host_breakdown(run, samples, data[arm]["host"])
     cols = [c for c, _ in COLUMNS]
     with open(out / "steps.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["arm", "step"] + cols)
+        w.writerow(["arm", "step"] + cols + ["incomplete"])
         for arm in arms:
             for r in data[arm]["steps"]:
-                w.writerow([arm, r["step"]] + [r[c] for c in cols])
+                w.writerow([arm, r["step"]] + [r[c] for c in cols] + [bool(r.get("incomplete"))])
     summary = {}
     for arm in arms:
-        rows = [r for r in data[arm]["steps"] if r["step"] >= a.first_step]
+        rows = [r for r in complete(data[arm]["steps"]) if r["step"] >= a.first_step]
         summary[arm] = {c: mean([r[c] for r in rows]) for c in cols}
         summary[arm]["steps_in_mean"] = len(rows)
     base = summary.get(spec.BASELINE, {})
@@ -467,6 +824,18 @@ def main() -> int:
             s = summary[arm]
             ratios = [(s[c] / base[c]) if s[c] is not None and base.get(c) not in (None, 0) else None for c in cols]
             w.writerow([arm, s["steps_in_mean"]] + [s[c] for c in cols] + ratios)
+    with open(out / "contamination.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["arm", "step", "timing", "seconds", "source", "card", "foreign_sm_pct_mean", "foreign_procs_max",
+                    "load_mean", "load_max", "foreign_cpu_cores_mean", "foreign_anon_growth_gib", "phase_flag",
+                    "step_contaminated"])
+        for arm in arms:
+            for r in data[arm]["steps"]:
+                for col, pc in r["phase_contam"].items():
+                    for card in data[arm]["cards"]:
+                        w.writerow([arm, r["step"], col, r.get(col), pc["source"], card, pc["sm"].get(card),
+                                    pc["n"].get(card), pc["load_mean"], pc["load_max"], pc["cpu"], pc["anon_growth"],
+                                    "; ".join(pc["why"]), r["contaminated"]])
     with open(out / "memory.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["arm", "phase", "samples", "ours_card_mib_max", "card_used_mib_max", "ours_host_pss_gib_max",
@@ -486,7 +855,7 @@ def main() -> int:
         w = csv.writer(f)
         w.writerow(["arm", "step"] + [c for c, _ in CURVES])
         for arm in arms:
-            for r in data[arm]["steps"]:
+            for r in complete(data[arm]["steps"]):
                 w.writerow([arm, r["step"]] + [r[c] for c, _ in CURVES])
     try:
         import matplotlib
@@ -498,8 +867,8 @@ def main() -> int:
         fig, axes = plt.subplots(2, 3, figsize=(15, 8), sharex=True)
         for ax, (col, title) in zip(axes.flat, CURVES):
             for arm in arms:
-                xs = [r["step"] for r in data[arm]["steps"] if r[col] is not None]
-                ys = [r[col] for r in data[arm]["steps"] if r[col] is not None]
+                xs = [r["step"] for r in complete(data[arm]["steps"]) if r[col] is not None]
+                ys = [r[col] for r in complete(data[arm]["steps"]) if r[col] is not None]
                 ax.plot(xs, ys, marker="o", ms=3, label=arm, color=colors.get(arm))
             ax.set_title(title)
             ax.set_xlabel("update")
@@ -516,12 +885,23 @@ def main() -> int:
     for arm in arms:
         d = data[arm]
         L.append(f"| {arm} | {d['gate']} | {d['accept']} | {d['final']} | {', '.join(d['pending']) or '-'} |")
+    L += code_between_stages(root, arms)
     aside = sorted(d for d in root.iterdir() if d.is_dir() and d.name.split(".", 1)[0] in spec.ARMS and "." in d.name)
     if aside:
-        L += ["", "## Runs set aside", "", "| run | cause |", "|---|---|"]
+        L += ["", "## Runs set aside", "", "Step 1 of each (its first update: warm-up, not in any mean); mismatch is "
+              "tokens differing of audited, mean |d|.", "",
+              "| run | IsoExec / SkyRL | updates | step 1 s | fwd-bwd s | sync s | mismatch | cause |",
+              "|---|---|---|---|---|---|---|---|"]
         for d in aside:
             cause = (d / "CAUSE.txt").read_text().strip() if (d / "CAUSE.txt").is_file() else "no CAUSE.txt"
-            L.append(f"| `{d.name}` | {' '.join(cause.split())} |")
+            code = (read_json(d / "provenance.json").get("code") or {})
+            pins = " / ".join((code.get(k) or {}).get("commit", "?")[:8] for k in ("isoexec", "skyrl"))
+            steps = read_steps(d)
+            s1 = next((r for r in steps if r["step"] == 1), {})
+            mm = (f"{s1['tokens_differing']}/{s1['tokens_audited']}, {fmt(s1.get('mismatch_mean'))}"
+                  if s1.get("tokens_audited") is not None else "-")
+            L.append(f"| `{d.name}` | {pins} | {len(steps)} | {fmt(s1.get('step_s'))} | "
+                     f"{fmt(s1.get('train_fwd_bwd_s'))} | {fmt(s1.get('sync_s'))} | {mm} | {' '.join(cause.split())} |")
     L += ["", "## Model slice", "", spec.SLICE_NOTE, "",
           f"Pinned: `{spec.CHECKPOINT}`, manifest `{spec.CHECKPOINT_MANIFEST}`.", "",
           "| arm | checkpoint | manifest | pinned |", "|---|---|---|---|"]
@@ -537,17 +917,65 @@ def main() -> int:
                      f"{', '.join(f'`{c}`' for c in checks)} |")
     flagged = {arm: [r["step"] for r in data[arm]["steps"] if r.get("contaminated")] for arm in arms}
     L += ["", "## Contamination", "",
-          f"A step is flagged when, during it, more than {CHURN_FLAG_PER_MIN:g} foreign CUDA process per minute appeared "
-          "on one of the arm's cards (context churn slows every rank's driver calls: native-bf16 smoke2 step 2 spent "
-          "644 s in weight sync instead of 30 s under such churn). Flagged steps: "
-          + "; ".join(f"{arm} {flagged[arm] or 'none'}" for arm in arms) + "."]
-    signals = [x for x in (learning_signal(arm, data[arm]["steps"]) for arm in arms) if x]
+          "Other users' work shares the arms' cards and the host (the user's rule: run on the cards available and record "
+          "it, rather than wait for clean ones). Every timing below carries its phase's contamination, from the "
+          "node-wide sidecar (contam_sampler.py, 5 s: NVML's per-process SM utilization, so the foreign share of each "
+          "card; foreign CPU time and anonymous memory from /proc) or, for runs older than the sidecar, the arm's own "
+          "sampler (foreign processes per card, but neither their SM share nor foreign CPU or memory). A phase "
+          f"is flagged when a foreign process averaged >= {FOREIGN_SM_FLAG:g}% SM on one of the arm's cards (without the "
+          "sidecar: any foreign compute process on one), a foreign CUDA process appeared on one of the cards (context "
+          "churn slows every rank's driver calls: native-bf16 smoke2 step 2 spent 644 s in weight sync instead of 30 s "
+          f"under such churn), the host's 1-minute load average exceeded {LOAD_FLAG:g} x {NCPU} CPUs, or foreign "
+          f"anonymous memory grew >= {ANON_FLAG_GIB:g} GiB within the phase; a step is contaminated when its whole "
+          "window (step_s) is, or under the per-step churn rule (> "
+          f"{CHURN_FLAG_PER_MIN:g} new foreign CUDA process per minute). Contaminated steps: "
+          + "; ".join(f"{arm} {flagged[arm] or 'none'}" for arm in arms) + ".", "",
+          "Contamination changes timings only. It does not change what any kernel computes, so the curves (loss, grad "
+          "norm, reward, entropy, response length) and the trainer-vs-rollout log-prob mismatch are unaffected by it; "
+          "the native arms' run-to-run nondeterminism is there with or without foreign load."]
+    signals = [x for x in (learning_signal(arm, complete(data[arm]["steps"])) for arm in arms) if x]
     L += ["", "## Learning signal", ""] + ([f"- {x}" for x in signals] or
                                           ["Every arm had a non-zero reward (and advantage) in some update."])
     L += ["", "## Per step", "", "| arm | step | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
     for arm in arms:
         for r in data[arm]["steps"]:
-            L.append(f"| {arm} | {r['step']} | " + " | ".join(fmt(r[c]) for c in cols) + " |")
+            step = f"{r['step']} (incomplete)" if r.get("incomplete") else r["step"]
+            L.append(f"| {arm} | {step} | " + " | ".join(fmt(r[c]) for c in cols) + " |")
+    L += ["", "## Per-step timings and their contamination", "",
+          "Per timing: seconds; per card the foreign processes' mean SM% / most foreign processes at once over the "
+          "phase (SM '?' without the sidecar); the host load average mean / max; foreign CPU cores (mean); foreign "
+          "anonymous memory growth; the phase's flags. step_s covers the whole step.", ""]
+    for arm in arms:
+        cs = data[arm]["cards"]
+        head = ["step", "timing", "s"] + [f"card {c} fSM% / n" for c in cs] + ["load mean / max", "foreign CPU",
+                                                                              "foreign anon GiB", "flags"]
+        L += [f"### {arm}", "", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+        for r in data[arm]["steps"]:
+            for col, _ in TIMED_PHASES:
+                pc = r["phase_contam"].get(col)
+                label = f"{r['step']} (incomplete)" if r.get("incomplete") else r["step"]
+                if not pc or not pc["source"]:
+                    L.append("| " + " | ".join([str(label), col, fmt(r.get(col))] + ["-"] * (len(cs) + 3)
+                                               + ["no samples" if pc else "not run"]) + " |")
+                    continue
+                sm = {c: "?" if pc["sm"][c] is None else f"{pc['sm'][c]:.0f}" for c in cs}
+                anon = "-" if pc["anon_growth"] is None else f"{pc['anon_growth']:+.1f}"
+                L.append("| " + " | ".join([str(label), col, fmt(r.get(col))]
+                                           + [f"{sm[c]} / {pc['n'][c]}" for c in cs]
+                                           + [f"{fmt(pc['load_mean'])} / {fmt(pc['load_max'])}", fmt(pc["cpu"]), anon,
+                                              "; ".join(pc["why"]) or "clean"]) + " |")
+        L.append("")
+    timing_cols = [col for col, _ in TIMED_PHASES] + ["sync_transfer_s"]
+    L += [f"## Medians over steps {a.first_step}..: clean steps vs all steps", "",
+          "| arm | timing | median clean (steps) | median all (steps) | clean / all |", "|---|---|---|---|---|"]
+    for arm in arms:
+        rows = [r for r in complete(data[arm]["steps"]) if r["step"] >= a.first_step]
+        clean = [r for r in rows if not r["contaminated"]]
+        for col in timing_cols:
+            mc, ma = median([r[col] for r in clean]), median([r[col] for r in rows])
+            ratio = f"{mc / ma:.2f}" if mc is not None and ma else "-"
+            L.append(f"| {arm} | {col} | {fmt(mc)} ({len(clean)}) | {fmt(ma)} ({len(rows)}) | {ratio} |")
+    L += clean_timing_section(root, arms, side, a.first_step, out)
     L += ["", f"## Means over steps {a.first_step}.. and ratio to {spec.BASELINE}", "",
           "| arm | steps | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
     for arm in arms:
@@ -606,8 +1034,9 @@ def main() -> int:
     base = (data.get("native-bf16") or {}).get("params") or {}
     for arm in arms:
         pr = data[arm].get("params") or {}
-        opt = [r["optimizer_s"] for r in data[arm]["steps"] if r["step"] >= a.first_step and r["optimizer_s"] is not None] \
-            or [r["optimizer_s"] for r in data[arm]["steps"] if r["optimizer_s"] is not None]
+        opt = [r["optimizer_s"] for r in complete(data[arm]["steps"]) if r["step"] >= a.first_step
+               and r["optimizer_s"] is not None] \
+            or [r["optimizer_s"] for r in complete(data[arm]["steps"]) if r["optimizer_s"] is not None]
         ratio = f"{pr['trainable'] / base['trainable']:.2f}x" if pr.get("trainable") and base.get("trainable") else "-"
         L.append(f"| {arm} | {pr.get('trainable', 0):,} | {ratio} | {pr.get('embedding', 0):,} | "
                  f"{pr.get('shared_experts', 0):,} | {pr.get('total', 0):,} | "
@@ -619,6 +1048,7 @@ def main() -> int:
     for arm in arms:
         for (phase, user, card, cmd), v in sorted(data[arm]["foreign"].items(), key=str):
             L.append(f"| {arm} | {phase} | {user} | {card} | `{cmd[:60]}` | {v['samples']} | {v['mib_max']} |")
+    L += workload_table(arms, data, out)
     L += ["", "## Per-token log-prob mismatch, trainer vs rollout (RUN/rollouts, loss-mask tokens, all steps)", "",
           "| arm | steps dumped | tokens | " + " | ".join(label for label, _ in MISMATCH_BINS) + " |",
           "|---|---|---|" + "---|" * len(MISMATCH_BINS)]

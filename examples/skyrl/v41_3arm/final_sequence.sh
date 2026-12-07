@@ -18,10 +18,11 @@
 #                 trees, harness, venv, checkpoint, runtime, cards) must equal the phase's first arm's
 #                 (provenance.py compare). Then config_diff --final and the report over the three.
 #
-# Host RAM: before every arm the driver waits, without a timeout, until for ADMIT_WINDOW_S (900) seconds in a row
-# MemAvailable has stayed >= the arm's host-memory peak + HOSTMEM_MARGIN_GIB (150) and no other user's process has had
-# FOREIGN_RSS_GIB (200) GiB RSS or more (a status line every 10 min; every check, with the largest foreign processes,
-# in NAME.hostmem.log). A foreign job that runs in bursts with short gaps does not pass that window. Peaks (GiB): HOSTMEM_PEAK_<ARM> (isoexec 900, native-fq 811, native-bf16
+# Host RAM: before every arm the driver waits, without a timeout, until MemAvailable has stayed >= the arm's host-
+# memory peak + HOSTMEM_MARGIN_GIB (150) for ADMIT_WINDOW_S (120) seconds in a row and, at the moment of admission, no
+# other user's process has FOREIGN_RSS_GIB (600) GiB RSS or more: short foreign runs of a few hundred GiB stay under
+# Ray's threshold next to an arm, only the long TB-sized ones do not (a status line every 10 min; every check, with
+# the largest foreign processes, in NAME.hostmem.log). Peaks (GiB): HOSTMEM_PEAK_<ARM> (isoexec 900, native-fq 811, native-bf16
 # 806: the MemAvailable drop of each smoke; isoexec's is an estimate, its smoke was killed at Ray's threshold by a
 # foreign 1 TB process). Ray's memory threshold is left alone.
 #
@@ -111,6 +112,19 @@ if phase == "preflight":
             return True
         return c.get("id") == "isoexec.no_post_seal_compiles" and not (c.get("observed") or {}).get("lines")
     failed = [c for c in failed if not warmed(c)]
+def artifacts_unchanged(c):
+    # isoexec.no_post_seal_compiles judged on the compiled artifacts: every prebuilt store entry except jit_warm's
+    # signature log (dg-shapes.jsonl, appended by any process running without ISOEXEC_PREBUILT_ONLY) unchanged, and
+    # no seal line
+    if c.get("id") != "isoexec.no_post_seal_compiles" or (c.get("observed") or {}).get("lines"):
+        return False
+    def entries(name):
+        p = run / name
+        return {l.split("\t")[0]: l for l in p.read_text().splitlines() if l and not l.startswith("dg-shapes.jsonl\t")} \
+            if p.is_file() else None
+    before, after = entries("prebuilt-before.tsv"), entries("prebuilt-after.tsv")
+    return before is not None and before == after
+failed = [c for c in failed if not artifacts_unchanged(c)]
 if not acc or failed:
     problems.append("acceptance " + (", ".join(c.get("id", "?") for c in failed) or "missing"))
 prov = load("provenance.json")
@@ -124,8 +138,8 @@ EOF
 declare -A PEAK=([isoexec]=${HOSTMEM_PEAK_ISOEXEC:-900} [native-fq]=${HOSTMEM_PEAK_NATIVE_FQ:-811}
                  [native-bf16]=${HOSTMEM_PEAK_NATIVE_BF16:-806})
 MARGIN=${HOSTMEM_MARGIN_GIB:-150}
-ADMIT_WINDOW_S=${ADMIT_WINDOW_S:-900}
-FOREIGN_RSS_GIB=${FOREIGN_RSS_GIB:-200}
+ADMIT_WINDOW_S=${ADMIT_WINDOW_S:-120}
+FOREIGN_RSS_GIB=${FOREIGN_RSS_GIB:-600}
 
 avail_gib() { awk '/^MemAvailable:/ {printf "%d", $2 / 1048576}' /proc/meminfo; }
 
@@ -139,16 +153,16 @@ foreign_top() {   # the largest processes of other users: user pid rss_gib etime
     '$1 != me {printf "%s %s %.0fGiB %s %s; ", $1, $2, $3 / 1048576, $4, substr($5, 1, 60); if (++n == 3) exit}'
 }
 
-admit() {   # admit PHASE ARM: MemAvailable >= the arm's peak + margin and no big foreign process, for the window
+admit() {   # admit PHASE ARM: MemAvailable >= the arm's peak + margin for the window, no huge foreign process now
   local phase=$1 arm=$2 need=$(( ${PEAK[$2]} + MARGIN )) since="" start=$SECONDS last=$SECONDS avail big
   while :; do
     avail=$(avail_gib)
     big=$(foreign_big)
     echo "$(date +%FT%T) $phase $arm need $need avail $avail big [$big] | $(foreign_top)" >> "$runs/$name.hostmem.log"
-    if (( avail >= need )) && [[ -z $big ]]; then
+    if (( avail >= need )); then
       since=${since:-$SECONDS}
-      if (( SECONDS - since >= ADMIT_WINDOW_S )); then
-        note "$phase" "$arm" ADMITTED "host RAM: MemAvailable ${avail} GiB >= ${need} and no foreign process >= ${FOREIGN_RSS_GIB} GiB RSS for ${ADMIT_WINDOW_S} s (waited $((SECONDS - start)) s)"
+      if (( SECONDS - since >= ADMIT_WINDOW_S )) && [[ -z $big ]]; then
+        note "$phase" "$arm" ADMITTED "host RAM: MemAvailable ${avail} GiB >= ${need} for ${ADMIT_WINDOW_S} s, no foreign process >= ${FOREIGN_RSS_GIB} GiB RSS now (waited $((SECONDS - start)) s); top foreign: $(foreign_top)"
         return 0
       fi
     else

@@ -845,10 +845,17 @@ def accept(a) -> int:
     arm = launch["arm"]
     results = []
 
+    findings = []
+
     def rec(cid, ok, observed, expected):
         status = "PASS" if ok else "FAIL"
         results.append(dict(id=cid, status=status, observed=observed, expected=expected))
         print(f"ACCEPT {status:4s} {cid}: observed {short(observed)}; expected {short(expected)}")
+
+    def finding(cid, observed, why):
+        """A fact worth fixing that does not decide the verdict."""
+        findings.append(dict(id=cid, observed=observed, why=why))
+        print(f"ACCEPT NOTE {cid}: observed {short(observed)}; {why}")
 
     # SkyRL's own output plus its infra logs (logs/infra-*.log), where the Ray workers' output (the engines') lands
     log = "\n".join(ANSI.sub("", p.read_text(errors="replace")) for p in
@@ -927,11 +934,34 @@ def accept(a) -> int:
         modes = sorted({str(json.loads(p.read_text()).get("ep_grad_sum")) for p in receipts})
         rec("isoexec.ep_sum_receipts", len(receipts) >= 4 and modes == ["per_step"],
             dict(receipts=len(receipts), modes=modes), "4 ranks, per_step")
-        before, after = run / "prebuilt-before.tsv", run / "prebuilt-after.tsv"
-        same_store = before.is_file() and after.is_file() and before.read_text() == after.read_text()
+        # Judged on the compiled artifacts: every store entry but jit_warm's signature log (dg-shapes.jsonl, which a
+        # process running without ISOEXEC_PREBUILT_ONLY appends its DeepGEMM call signatures to) unchanged, no seal line.
+        def entries(p):
+            return dict(l.split("\t", 1) for l in p.read_text().splitlines() if "\t" in l) if p.is_file() else None
+        before, after = entries(run / "prebuilt-before.tsv"), entries(run / "prebuilt-after.tsv")
+        log_name = "dg-shapes.jsonl"
+        shapes = (before or {}).get(log_name), (after or {}).get(log_name)
+        compiled_same = before is not None and after is not None and \
+            {k: v for k, v in before.items() if k != log_name} == {k: v for k, v in after.items() if k != log_name}
         compiles = [l.strip()[:200] for l in log.splitlines() if re.search(r"post-seal|sealed.*compil|JIT seal", l)]
-        rec("isoexec.no_post_seal_compiles", same_store and not compiles,
-            dict(store_unchanged=same_store, lines=compiles[:3]), "store unchanged, no seal line")
+        rec("isoexec.no_post_seal_compiles", compiled_same and not compiles,
+            dict(compiled_artifacts_unchanged=compiled_same, lines=compiles[:3]),
+            f"every prebuilt store entry but {log_name} unchanged, no seal line")
+        if shapes[0] != shapes[1]:
+            envs = {}
+            for p in sorted((run / "probe").glob("*.json")) if (run / "probe").is_dir() else []:
+                e = json.loads(p.read_text())
+                env = e.get("environment") or {}
+                side = "trainer" if e.get("kind", "").startswith("train") else "engine"
+                key = (side, env.get("ISOEXEC_PREBUILT_ONLY", "absent"), env.get("ISOEXEC_DG_JIT_SEAL", "absent"))
+                envs.setdefault(key, set()).add(e.get("pid"))
+            if any(seal != "absent" for _, _, seal in envs):     # an unsealed run records by design
+                finding("isoexec.signature_log_appended",
+                        dict(dg_shapes_bytes=dict(before=shapes[0], after=shapes[1]),
+                             processes={f"{side} PREBUILT_ONLY={only} DG_JIT_SEAL={seal}": len(pids)
+                                        for (side, only, seal), pids in sorted(envs.items())}),
+                        "a sealed run should not record: jit_warm records whenever ISOEXEC_PREBUILT_ONLY is not 1, "
+                        "and the --final launcher sets only ISOEXEC_DG_JIT_SEAL")
     else:
         reload_patch = "Installed DeepSeek-V4/V4.1 weight-sync reload patch" in log
         rec("native.reload_patch_active", reload_patch, reload_patch, True)
@@ -946,8 +976,10 @@ def accept(a) -> int:
             "cache used, no autotune run")
         if audit:
             rec("native.audited", True, f"{len(audit)} audited steps", "audit lines present")
-    out = dict(arm=arm, verdict="PASS" if all(r["status"] == "PASS" for r in results) else "FAIL", checks=results)
-    (run / "acceptance.json").write_text(json.dumps(out, indent=1, default=str) + "\n")
+    out = dict(arm=arm, verdict="PASS" if all(r["status"] == "PASS" for r in results) else "FAIL", checks=results,
+               findings=findings)
+    (Path(a.output) if getattr(a, "output", None) else run / "acceptance.json").write_text(
+        json.dumps(out, indent=1, default=str) + "\n")
     print(f"ACCEPT VERDICT {out['verdict']}")
     return 0 if out["verdict"] == "PASS" else 1
 
@@ -980,6 +1012,7 @@ def main() -> int:
     rp.add_argument("--output")
     ac = sub.add_parser("accept")
     ac.add_argument("--run", required=True)
+    ac.add_argument("--output", help="where to write the verdict (default RUN/acceptance.json)")
     kl = sub.add_parser("kill", help="the launcher's watchdog: end the arm's process tree (TERM, 45 s, KILL)")
     kl.add_argument("--pid", type=int)
     kl.add_argument("--run-id", default="")
