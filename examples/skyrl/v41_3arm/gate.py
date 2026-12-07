@@ -195,9 +195,23 @@ def kill_tree(root: int | None, run_id: str, log) -> list[int]:
                 except (OSError, ValueError, IndexError):
                     pass
         found = descendants(root, par) if root else set()
-        found |= {p for p in par if run_id and run_id_of(p) == run_id}
+        found |= {p for p in par if run_id and run_id_of(p) == run_id and not helper(p, par)}
         found.discard(os.getpid())
         return found
+
+    launcher = int(os.environ.get("V41_3ARM_LAUNCHER_PID") or 0)
+
+    def helper(pid, par):
+        """The launcher itself and its own helpers (sleep, flock, the sampler, this gate): reached from the launcher
+        without passing the arm's root. Killing them would end the launcher before it cleans up."""
+        seen = 0
+        while pid and seen < 64:
+            if pid == root:
+                return False
+            if pid == launcher:
+                return True
+            pid, seen = par.get(pid, 0), seen + 1
+        return False
     victims = sorted(members())
     log(f"GATE killing {len(victims)} processes of the arm: {victims[:40]}")
     for sig, wait in ((signal.SIGTERM, 45), (signal.SIGKILL, 15)):

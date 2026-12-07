@@ -231,6 +231,13 @@ def _transformer_configs(worker, chunks) -> list:
     return out
 
 
+def _safe_attr(obj, name):
+    try:
+        return getattr(obj, name, None)
+    except Exception:  # noqa: BLE001 - properties that assert on some states
+        return None
+
+
 def _optimizer_configs(optimizer) -> list:
     if optimizer is None:
         return []
@@ -240,12 +247,13 @@ def _optimizer_configs(optimizer) -> list:
         if id(opt) in seen:
             continue
         seen.add(id(opt))
-        config = getattr(opt, "config", None)
+        chained = _safe_attr(opt, "chained_optimizers")
+        config = _safe_attr(opt, "config")
+        inner = None if chained else _safe_attr(opt, "optimizer")     # a ChainedOptimizer of several asserts here
         out.append(dict(where=where, cls=f"{type(opt).__module__}.{type(opt).__qualname__}",
                         config=_plain(config) if config is not None else None,
-                        inner=f"{type(getattr(opt, 'optimizer', None)).__module__}."
-                              f"{type(getattr(opt, 'optimizer', None)).__qualname__}"))
-        for i, child in enumerate(getattr(opt, "chained_optimizers", None) or []):
+                        inner=f"{type(inner).__module__}.{type(inner).__qualname__}"))
+        for i, child in enumerate(chained or []):
             stack.append((f"{where}.chained_optimizers[{i}]", child))
     return out
 

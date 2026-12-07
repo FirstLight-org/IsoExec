@@ -66,7 +66,7 @@ echo "arm $arm -> $run (run id $run_id)"
 # ---------------------------------------------------------------------------------------------- the arm's environment
 # Identical in every arm unless named below under the arm switch.
 export PYTHONPATH="$here/probe:$root:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym"
-export V41_3ARM_PROBE_DIR="$run/probe" V41_3ARM_RUN_ID="$run_id"
+export V41_3ARM_PROBE_DIR="$run/probe" V41_3ARM_RUN_ID="$run_id" V41_3ARM_LAUNCHER_PID=$$
 export CUDA_VISIBLE_DEVICES=1,2,4,5 RAY_ADDRESS=local RAY_DEDUP_LOGS=0
 export SKYRL_PYTHONPATH_EXPORT=1 SKYRL_LD_LIBRARY_PATH_EXPORT=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
@@ -216,7 +216,7 @@ while kill -0 "$pid" 2>/dev/null; do
   fi
   if ((marker_at && now - marker_at > 60)); then reason="60 s after the last update"; break; fi
   if ((now - start > hard)); then reason="hard timeout ${hard}s"; break; fi
-  sleep 5
+  sleep 5 || true
 done
 if [[ -n $reason ]]; then
   echo "$(date +%FT%T) watchdog: $reason" >> "$run/watchdog.log"
