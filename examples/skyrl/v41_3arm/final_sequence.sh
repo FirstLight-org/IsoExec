@@ -5,6 +5,8 @@
 #   ISOEXEC_PIN=<40 hex> SKYRL_PIN=<40 hex> SKYRL_SRC=<checkout at SKYRL_PIN> \
 #     final_sequence.sh --name NAME [--from preflight|timed] [--wandb]
 #
+# Rerunning with the same NAME resumes: an arm whose run directory passed is kept, a failed one must be set aside.
+#
 #   1. preflight  run_v41_3arm.sh ARM --name NAME-preflight --steps 1 for isoexec, native-fq, native-bf16 (this order:
 #                 isoexec is the engine's first load of the slice; native-fq warms the FlashInfer autotune cache if the
 #                 pins moved it). Each needs rc 0, gate PASS, acceptance PASS (for the preflight a native arm may
@@ -199,7 +201,15 @@ run_phase() {   # run_phase PHASE
   [[ $phase == preflight ]] && where=$name-preflight
   for arm in "${ARMS[@]}"; do
     run="$runs/$where/$arm"
-    if [[ -e $run ]]; then fail "$phase" "$arm" "$run exists (one directory per arm run: pick another --name)"; fi
+    if [[ -e $run ]]; then
+      # a rerun of the driver resumes: an arm that already passed is kept, a failed one must be set aside first
+      if why=$(check_arm "$phase" "$arm" "$run") && { [[ -z $first ]] || same_as_first "$run" "$first"; }; then
+        first=${first:-$run}
+        note "$phase" "$arm" PASSED "kept from an earlier pass of this driver ($run)"
+        continue
+      fi
+      fail "$phase" "$arm" "$run exists and did not pass ($why): set it aside (rename it ARM.<cause>, CAUSE.txt) to rerun it"
+    fi
     admit "$phase" "$arm"
     holds_down
     args=(--name "$where" --wait-locks 3600 "${wandb[@]}")
