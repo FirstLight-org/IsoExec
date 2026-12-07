@@ -190,7 +190,8 @@ BROAD = [
 # Values that legitimately differ between any two launches (run names, paths, pids, ports, clocks).
 VOLATILE = (r".*\.(RAY_.*|.*_PID|.*_PORT|PORT|HOSTNAME|PWD|OLDPWD|SHLVL|_|TERM.*|SSH_.*|WANDB_RUN_ID|WANDB_NAME"
             r"|CUDA_VISIBLE_DEVICES|RANK|LOCAL_RANK|WORLD_SIZE|MASTER_ADDR|MASTER_PORT|LOCAL_WORLD_SIZE"
-            r"|GROUP_RANK|ROLE_RANK|NODE_RANK|VLLM_DP_.*|INVOCATION_ID|JOURNAL_STREAM|DISPLAY)"
+            r"|GROUP_RANK|ROLE_RANK|NODE_RANK|VLLM_DP_.*|INVOCATION_ID|JOURNAL_STREAM|DISPLAY"
+            r"|VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME|VLLM_RAY_BUNDLE_INDICES)"
             r"|(cfg\.trainer|launch\.overrides\.trainer)\.(run_name|ckpt_path|log_path|export_path|project_name|logger)|wcfg\.(run_name|ckpt_path|log_path"
             r"|export_path|project_name|logger)|.*\.wandb.*|.*WANDB_.*|.*session.*|.*V41_3ARM_.*|.*SKYRL_(STEP_METRICS_JSONL"
             r"|ROLLOUT_AUDIT_LOG|VLLM_STEPS_DIR)|cfg\.trainer\.policy\.megatron_config\.optimizer_offload_to_disk\.dir"
