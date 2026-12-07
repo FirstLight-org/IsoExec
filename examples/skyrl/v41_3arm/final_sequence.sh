@@ -18,9 +18,10 @@
 #                 trees, harness, venv, checkpoint, runtime, cards) must equal the phase's first arm's
 #                 (provenance.py compare). Then config_diff --final and the report over the three.
 #
-# Host RAM: before every arm the driver waits, without a timeout, until MemAvailable has stayed >= the arm's host-
-# memory peak + HOSTMEM_MARGIN_GIB (150) for 2 minutes (a status line every 10 min; every check, with the largest
-# foreign processes, in NAME.hostmem.log). Peaks (GiB): HOSTMEM_PEAK_<ARM> (isoexec 900, native-fq 811, native-bf16
+# Host RAM: before every arm the driver waits, without a timeout, until for ADMIT_WINDOW_S (900) seconds in a row
+# MemAvailable has stayed >= the arm's host-memory peak + HOSTMEM_MARGIN_GIB (150) and no other user's process has had
+# FOREIGN_RSS_GIB (200) GiB RSS or more (a status line every 10 min; every check, with the largest foreign processes,
+# in NAME.hostmem.log). A foreign job that runs in bursts with short gaps does not pass that window. Peaks (GiB): HOSTMEM_PEAK_<ARM> (isoexec 900, native-fq 811, native-bf16
 # 806: the MemAvailable drop of each smoke; isoexec's is an estimate, its smoke was killed at Ray's threshold by a
 # foreign 1 TB process). Ray's memory threshold is left alone.
 #
@@ -123,23 +124,31 @@ EOF
 declare -A PEAK=([isoexec]=${HOSTMEM_PEAK_ISOEXEC:-900} [native-fq]=${HOSTMEM_PEAK_NATIVE_FQ:-811}
                  [native-bf16]=${HOSTMEM_PEAK_NATIVE_BF16:-806})
 MARGIN=${HOSTMEM_MARGIN_GIB:-150}
+ADMIT_WINDOW_S=${ADMIT_WINDOW_S:-900}
+FOREIGN_RSS_GIB=${FOREIGN_RSS_GIB:-200}
 
 avail_gib() { awk '/^MemAvailable:/ {printf "%d", $2 / 1048576}' /proc/meminfo; }
+
+foreign_big() {   # other users' processes at or above FOREIGN_RSS_GIB of RSS: user:pid:GiB
+  ps -eo user:20,pid,rss --no-headers --sort=-rss | head -n 20 | awk -v me="$(id -un)" -v t="$FOREIGN_RSS_GIB" \
+    '$1 != me && $3 / 1048576 >= t {printf "%s:%s:%.0fGiB ", $1, $2, $3 / 1048576}'
+}
 
 foreign_top() {   # the largest processes of other users: user pid rss_gib etime command
   ps -eo user:20,pid,rss,etime,args --sort=-rss --no-headers | awk -v me="$(id -un)" \
     '$1 != me {printf "%s %s %.0fGiB %s %s; ", $1, $2, $3 / 1048576, $4, substr($5, 1, 60); if (++n == 3) exit}'
 }
 
-admit() {   # admit PHASE ARM: wait until MemAvailable >= the arm's peak + margin, continuously for 2 minutes
-  local phase=$1 arm=$2 need=$(( ${PEAK[$2]} + MARGIN )) since="" start=$SECONDS last=$SECONDS avail
+admit() {   # admit PHASE ARM: MemAvailable >= the arm's peak + margin and no big foreign process, for the window
+  local phase=$1 arm=$2 need=$(( ${PEAK[$2]} + MARGIN )) since="" start=$SECONDS last=$SECONDS avail big
   while :; do
     avail=$(avail_gib)
-    echo "$(date +%FT%T) $phase $arm need $need avail $avail | $(foreign_top)" >> "$runs/$name.hostmem.log"
-    if (( avail >= need )); then
+    big=$(foreign_big)
+    echo "$(date +%FT%T) $phase $arm need $need avail $avail big [$big] | $(foreign_top)" >> "$runs/$name.hostmem.log"
+    if (( avail >= need )) && [[ -z $big ]]; then
       since=${since:-$SECONDS}
-      if (( SECONDS - since >= 120 )); then
-        note "$phase" "$arm" ADMITTED "host RAM: MemAvailable ${avail} GiB >= ${need} for 2 min (waited $((SECONDS - start)) s)"
+      if (( SECONDS - since >= ADMIT_WINDOW_S )); then
+        note "$phase" "$arm" ADMITTED "host RAM: MemAvailable ${avail} GiB >= ${need} and no foreign process >= ${FOREIGN_RSS_GIB} GiB RSS for ${ADMIT_WINDOW_S} s (waited $((SECONDS - start)) s)"
         return 0
       fi
     else
@@ -147,7 +156,7 @@ admit() {   # admit PHASE ARM: wait until MemAvailable >= the arm's peak + margi
     fi
     if (( SECONDS - last >= 600 )); then
       last=$SECONDS
-      note "$phase" "$arm" WAITING "host RAM: MemAvailable ${avail} GiB < ${need} (peak ${PEAK[$arm]} + ${MARGIN}); top foreign: $(foreign_top)"
+      note "$phase" "$arm" WAITING "host RAM: MemAvailable ${avail} GiB (need ${need} = peak ${PEAK[$arm]} + ${MARGIN}), foreign >= ${FOREIGN_RSS_GIB} GiB: [${big}]; window $((since ? SECONDS - since : 0))/${ADMIT_WINDOW_S} s; top foreign: $(foreign_top)"
     fi
     sleep 10
   done
