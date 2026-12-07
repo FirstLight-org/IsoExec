@@ -28,6 +28,9 @@ set -uo pipefail
 # HARNESS: the pinned checkout's harness directory, when this driver runs from a copy outside it (so a driver change
 # does not move the pin); default this script's directory.
 here=$(cd "${HARNESS:-$(dirname "$0")}" && pwd)
+# ANALYSIS: where config_diff.py and report.py come from (default the harness); they only read the run directories, so
+# a newer committed copy may classify and report the pinned runs.
+analysis=$(cd "${ANALYSIS:-$here}" && pwd)
 root=$(cd "$here/../../.." && pwd)
 source "$here/env.sh"
 name="" from=preflight wandb=()
@@ -171,12 +174,12 @@ run_phase() {   # run_phase PHASE
   done
   local diff_args=()
   [[ $phase == timed ]] && diff_args=(--final)
-  if ! "$PY" "$here/config_diff.py" "$runs/$where" --arms "$(IFS=,; echo "${ARMS[*]}")" "${diff_args[@]}" \
+  if ! "$PY" "$analysis/config_diff.py" "$runs/$where" --arms "$(IFS=,; echo "${ARMS[*]}")" "${diff_args[@]}" \
       > "$runs/$where.config-diff.log" 2>&1; then
     fail "$phase" config-diff "$(tail -n 1 "$runs/$where.config-diff.log")"
   fi
   note "$phase" config-diff PASSED "$(tail -n 1 "$runs/$where.config-diff.log")"
-  "$PY" "$here/report.py" "$runs/$where" --arms "$(IFS=,; echo "${ARMS[*]}")" "${wandb[@]}" \
+  "$PY" "$analysis/report.py" "$runs/$where" --arms "$(IFS=,; echo "${ARMS[*]}")" "${wandb[@]}" \
     > "$runs/$where.report.log" 2>&1 || true
   note "$phase" report DONE "$runs/$where/report.md"
 }
@@ -194,7 +197,7 @@ wait_sweep() {   # the sealed timed arms read the store: no sweep may still be w
   fi
 }
 
-note start - RUNNING "IsoExec $ISOEXEC_PIN, SkyRL $SKYRL_PIN, from $from"
+note start - RUNNING "IsoExec $ISOEXEC_PIN, SkyRL $SKYRL_PIN, from $from; harness $here; analysis $analysis"
 [[ $from == preflight ]] && run_phase preflight
 wait_sweep
 run_phase timed
