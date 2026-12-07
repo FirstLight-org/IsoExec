@@ -566,7 +566,8 @@ class V41Layer(_StageMember, Component):
         if not verdict.symmetric:
             return fixed_order(verdict.reason, f"{verdict.reason}: {verdict.detail}")
         try:
-            ws = prepare_expert_workspace(group, p.l1[0].device, self.cfg, lowbit=True)
+            ws = prepare_expert_workspace(group, p.l1[0].device, self.cfg, lowbit=True,
+                                          rows_per_rank=self.engine_rows_per_rank())
         except (NodeLocalityError, SymmetricSetupSkew) as exc:
             # raised on every rank alike (the workspace's own peer refusal, or symm_setup's count agreement)
             return fixed_order(type(exc).__name__, str(exc))
@@ -580,6 +581,24 @@ class V41Layer(_StageMember, Component):
         if record_transport("ep_exchange", group, "mega_lowbit"):
             note_transport_choice("EP exchange", group, f"low-bit MegaMoE symmetric memory ({verdict.reason})")
         return True
+
+    def engine_rows_per_rank(self) -> int | None:
+        """The rows per EP rank of the engine's widest MegaMoE call, the dispatch workspace's capacity: a step's rows
+        (``engine_token_capacity``), or under replicated rows the widest canonical home slice of them
+        (``providers.home_rows``: ``ceil(rows / ep)``). None off the engine or before ``bind_engine_state``."""
+        rows = getattr(self, "engine_token_capacity", None)
+        if not rows or self.placement is None or self.placement.side != "engine":
+            return None
+        return -(-rows // self.ep.size) if self.ep.replicated_rows else rows
+
+    def home_rows_per_rank(self) -> int | None:
+        """The most rows one MoE call of this rank holds at home: on the engine ``engine_rows_per_rank``; on the
+        trainer its TP rank's slice of a launch's rows, ``ceil(padded_rows / tp)`` (the SP chunk, or the canonical
+        home slice of replicated rows). None when unbound."""
+        if self.placement is not None and self.placement.side == "trainer":
+            rows = getattr(self, "padded_rows", None)
+            return -(-int(rows) // self.placement.tp.size) if rows else None
+        return self.engine_rows_per_rank()
 
     def prepare_trainer_execution(self) -> None:
         """Trainer, low-bit recipe, after the load (``bind_trainer_state``, before the ``train`` seal): every MegaMoE

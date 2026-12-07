@@ -62,11 +62,14 @@ class RoutedWorkspace(ml.Workspace):
     num_shared = 0
 
 
-def workspaces(device, n_local: int, hidden: int, intermediate: int, rows_per_rank=None):
+def workspaces(device, n_local: int, hidden: int, intermediate: int, rows_per_rank=None, shared_rows=None):
     """``(routed, shared)``: the two EP = 1 workspaces of an owner of ``n_local`` routed experts (pooled per device
-    and geometry, shared by every layer; local memory, no rendezvous; created outside CUDA graph capture)."""
+    and geometry, shared by every layer; local memory, no rendezvous; created outside CUDA graph capture).
+    ``shared_rows``: the shared workspace's capacity (it runs on home rows only: the widest home slice), else
+    ``rows_per_rank``; a wider call runs in chunks."""
     routed = RoutedWorkspace.prepare(None, device, n_local, 1, hidden, intermediate, rows_per_rank)
-    shared = ml.Workspace.prepare(None, device, n_local, 1, hidden, intermediate, rows_per_rank)
+    shared = ml.Workspace.prepare(None, device, n_local, 1, hidden, intermediate,
+                                  rows_per_rank if shared_rows is None else shared_rows)
     return routed, shared
 
 
@@ -84,10 +87,11 @@ class FixedOrder:
     routed_act: str = "native"
 
     @classmethod
-    def prepare(cls, comm, emap, top_k, device, hidden, intermediate, *, routed_act="native", rows_per_rank=None):
+    def prepare(cls, comm, emap, top_k, device, hidden, intermediate, *, routed_act="native", rows_per_rank=None,
+                shared_rows=None):
         n_local = sum(1 for e in emap.local_experts(comm.rank) if e < emap.E)
-        return cls(comm, emap, int(top_k), *workspaces(device, n_local, hidden, intermediate, rows_per_rank),
-                   routed_act=routed_act)
+        return cls(comm, emap, int(top_k), *workspaces(device, n_local, hidden, intermediate, rows_per_rank,
+                                                       shared_rows), routed_act=routed_act)
 
     @property
     def world(self) -> int:

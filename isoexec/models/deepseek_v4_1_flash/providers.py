@@ -372,14 +372,15 @@ def _actor_moe(side: str, ep: int) -> Callable:
     return _local_moe if ep == 1 else _ep_moe
 
 
-def prepare_expert_workspace(group, device, cfg, *, lowbit=False):
+def prepare_expert_workspace(group, device, cfg, *, lowbit=False, rows_per_rank=None):
     """The MegaMoE workspace of an EP group (pooled per group, device and geometry): BF16 (``mega``) or, for the
     low-bit recipe, FP8 x FP4 (``mega_lowbit``). Collective at EP > 1: every EP rank calls it outside capture, in the
-    same order."""
+    same order. ``rows_per_rank``: the rows one call carries per rank (``V41Layer.engine_rows_per_rank``), else
+    ``mega.max_rows_per_rank()``; a wider call runs as equal chunks (``mega_ep.chunks``)."""
     from isoexec.ops.moe.deepseek_v41_sm100 import mega, mega_lowbit
     cls = mega_lowbit.Workspace if lowbit else mega.Workspace
     return cls.prepare(group, device, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.hidden_size,
-                       cfg.moe_intermediate_size)
+                       cfg.moe_intermediate_size, rows_per_rank)
 
 
 def prepare_replicated_workspace(group, device, cfg, packed):
@@ -475,11 +476,12 @@ def _lowbit_ep_moe(block, rows, seq=None):
 def lowbit_fixed_order(block):
     """The row's fixed-order low-bit transport (``moe/deepseek_v41_sm100/ep_lowbit.FixedOrder``): the block's EP
     exchange (``ep_comm``) and expert map, and this rank's EP = 1 MegaMoE workspaces (pooled per device and geometry,
-    shared by every row)."""
+    shared by every row; the shared expert's sized to the widest home slice, ``V41Layer.home_rows_per_rank``)."""
     from isoexec.ops.moe.deepseek_v41_sm100.ep_lowbit import FixedOrder
     cfg, ep = block.cfg, block.ep
     return FixedOrder.prepare(ep.comm(), ep.expert_map, cfg.num_experts_per_tok,
-                              block.ffn.shared_experts.w1.weight.device, cfg.hidden_size, cfg.moe_intermediate_size)
+                              block.ffn.shared_experts.w1.weight.device, cfg.hidden_size, cfg.moe_intermediate_size,
+                              shared_rows=block.home_rows_per_rank())
 
 
 def prepare_lowbit_fixed_order(block):
