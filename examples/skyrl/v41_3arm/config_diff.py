@@ -11,7 +11,8 @@ worker's own config), tc.* (the provider's built TransformerConfig), ddp.*, opt.
 params.*, switches.*, worker.* (worker class and resolved flags), engine.* (the first engine core's VllmConfig;
 engine.count and engine.cores_differ, the keys on which the arm's engines differ from each other, "none" expected),
 engine_worker.* (the first engine worker; engine_worker.differ likewise over all of them), env.<trainer|engine_core|engine_worker>.* (process environments),
-modules.<...>.* (where packages came from), launch.overrides (the overrides the launcher passed), prov.* (the provenance
+modules.<...>.* (where packages came from), behavior.* (spec.BEHAVIOR: how the arm realizes a shared
+setting whose resolved values are equal), launch.overrides (the overrides the launcher passed), prov.* (the provenance
 fields every arm must share).
 
 Every key whose value differs between two arms gets a class per pair, in this order: volatile (run names, paths,
@@ -123,6 +124,10 @@ def arm_values(run: Path) -> tuple[dict, dict]:
         from provenance import SHARED, dig
         for field in SHARED:
             out[f"prov.{field}"] = dig(p, field)
+    kind = "isoexec" if launch.get("arm") == "isoexec" else "native"
+    for name, holds, text in spec.BEHAVIOR:
+        if holds(out):
+            out[f"behavior.{name}"] = text[kind]
     return out, launch
 
 
