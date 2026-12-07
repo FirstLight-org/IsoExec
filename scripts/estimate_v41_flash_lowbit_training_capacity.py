@@ -133,7 +133,9 @@ def role_of(name: str) -> str:
 
 def isoexec_rank(raw: dict, ep: int, rank: int = 0, tp: int = 1, dp: int | None = None) -> list:
     """``(name, role, dtype, numel, trainable, expert)`` of every tensor one IsoExec trainer rank holds at TP ``tp`` /
-    EP ``ep`` / DP ``dp`` (default EP / TP: EP over every GPU, Megatron's grid)."""
+    EP ``ep`` / DP ``dp`` (default EP / TP: EP over every GPU, Megatron's grid), in the measured layout
+    (``MEASURED_3X8``): the token embedding whole on every rank, as it was then; its vocabulary shard (the current
+    trainer) is the ``vocab_embed`` lever."""
     from unittest import mock
 
     import torch
@@ -159,7 +161,8 @@ def isoexec_rank(raw: dict, ep: int, rank: int = 0, tp: int = 1, dp: int | None 
     for name, p in model.named_parameters():
         if not p.is_meta:
             raise ValueError(f"{name} escaped meta placement")
-        out.append((name, role_of(name), p.dtype, p.numel(), p.requires_grad, not getattr(p, "allreduce", True)))
+        n = model.cfg.vocab_size * model.cfg.hidden_size if name == "embed.weight" else p.numel()
+        out.append((name, role_of(name), p.dtype, n, p.requires_grad, not getattr(p, "allreduce", True)))
     for name, b in model.named_buffers():
         if b.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu) and b.dim() == 2 and b.shape[0] > 10**8:
             out.append((name, "engram_table", b.dtype, b.numel(), False, False))
@@ -252,6 +255,22 @@ def trainer_workspaces(cfg: dict, tp: int, ep: int, gpus_per_node: int, *, home_
     local = E // ep
     return {"fixed_order_routed": megamoe_workspace_bytes(1, local, rows, 1, H, I, num_shared=0),
             "fixed_order_shared": megamoe_workspace_bytes(1, local, home_rows or rows, 1, H, I, num_shared=1)}
+
+
+def engine_dispatch_workspace(cfg: dict, dep, *, capped: bool) -> int:
+    """Bytes of an engine's low-bit MegaMoE dispatch workspace on this GPU (one-host EP > 1: symmetric memory, which
+    level-2 sleep keeps): ``mega.MAX_ROWS_PER_RANK`` rows per rank, or (``capped``: R1,
+    ``V41Layer.engine_rows_per_rank``) the widest call's, ``ceil(max(max_num_batched_tokens, max_num_seqs) / ep)``
+    under replicated rows (TP = EP)."""
+    e = dep.engine
+    if e.ep <= 1 or e.ep > dep.gpus_per_node:
+        return 0
+    rows = 8192
+    if capped:
+        cap = max(dep.max_num_batched_tokens, dep.max_num_seqs)
+        rows = -(-cap // e.ep) if e.tp == e.ep else cap
+    return megamoe_workspace_bytes(e.ep, cfg["n_routed_experts"], rows, cfg["num_experts_per_tok"],
+                                   cfg["hidden_size"], cfg["moe_intermediate_size"], num_shared=1)
 
 
 class CachingAllocator:
@@ -377,8 +396,14 @@ def apply_levers(tensors: list, levers: tuple, tp: int) -> list:
     * ``shared_tp``: the shared expert's master and codes held 1/TP per TP rank (gathered on use), its FP32
       gradient a 1/TP shard;
     * ``derived_codes``: no resident FP8 / FP4 codes for a projection with a master: the codes are derived on use
-      from the master and the resident scale (scales stay; the frozen indexer keeps its codes)."""
+      from the master and the resident scale (scales stay; the frozen indexer keeps its codes);
+    * ``derived_fp4``: the same for the routed experts' FP4 codes only (``training.DERIVED_STORAGES``, the first
+      piece)."""
+    import torch
+
     codes = _master_codes(tensors) if "derived_codes" in levers else set()
+    if "derived_fp4" in levers:
+        codes |= {n for n, _, dtype, *_ in tensors if dtype == torch.int8} & _master_codes(tensors)
     out = []
     for name, role, dtype, n, trainable, expert in tensors:
         if name in codes:
@@ -391,12 +416,17 @@ def apply_levers(tensors: list, levers: tuple, tp: int) -> list:
     return out
 
 
-#: The tensor levers, in the order the table applies them, and the workspace lever (``trim_shared_workspace``: the
-#: shared expert's fixed-order buffer sized for the trainer's home slice).
-LEVERS = ("vocab_embed", "shared_tp", "derived_codes")
-COMBOS = ((), ("vocab_embed",), ("shared_tp",), ("derived_codes",), ("trim_shared_workspace",),
-          ("vocab_embed", "shared_tp"), ("vocab_embed", "derived_codes"), ("vocab_embed", "shared_tp", "derived_codes"),
-          ("vocab_embed", "shared_tp", "derived_codes", "trim_shared_workspace"))
+#: The tensor levers, in the order the table applies them, and the workspace levers (``trim_shared_workspace``: the
+#: shared expert's fixed-order buffer sized for the trainer's home slice; ``engine_cap``: the colocated engine's
+#: dispatch workspace sized for its widest call, ``engine_dispatch_workspace``, memory the trainer's GPU gets back).
+LEVERS = ("vocab_embed", "shared_tp", "derived_codes", "derived_fp4")
+#: The first pin: the routed experts' derived codes, the vocabulary-parallel embedding and both workspace caps.
+FIRST_PIN = ("vocab_embed", "derived_fp4", "trim_shared_workspace", "engine_cap")
+COMBOS = ((), ("vocab_embed",), ("shared_tp",), ("derived_fp4",), ("derived_codes",), ("trim_shared_workspace",),
+          ("engine_cap",), ("vocab_embed", "shared_tp"), ("vocab_embed", "derived_fp4", "trim_shared_workspace"),
+          FIRST_PIN, ("vocab_embed", "derived_codes"), ("vocab_embed", "shared_tp", "derived_codes"),
+          ("vocab_embed", "shared_tp", "derived_codes", "trim_shared_workspace"),
+          ("vocab_embed", "derived_codes", "trim_shared_workspace", "engine_cap"))
 
 
 def lever_table(raw: dict, dep, tensors: list, measured: dict | None = None) -> dict:
@@ -415,8 +445,10 @@ def lever_table(raw: dict, dep, tensors: list, measured: dict | None = None) -> 
                                 home_rows=home if "trim_shared_workspace" in combo else None)
         held = apply_levers(tensors, combo, tp)
         storage = isoexec_storage(held, dp)
+        engine = engine_dispatch_workspace(cfg, dep, capped="engine_cap" in combo)
         rows.append(dict(levers=list(combo), gpu=storage["gpu"], static=sum(storage["gpu"].values()),
-                         workspaces=ws, init=init_point(held, ws)))
+                         workspaces=ws, init=init_point(held, ws), engine_workspace=engine,
+                         engine_freed=engine_dispatch_workspace(cfg, dep, capped=False) - engine))
     out = dict(rows=rows)
     if measured:
         G = GIB
@@ -425,7 +457,8 @@ def lever_table(raw: dict, dep, tensors: list, measured: dict | None = None) -> 
         unexplained = measured["trainer_reserved_free"] * G - rows[0]["init"]["reserved_free"]
         for r in rows:
             i = r["init"]
-            r["activation_room"] = budget - i["allocated"] - i["grad_request"] - i["reserved_free"] - unexplained
+            r["activation_room"] = (budget + r["engine_freed"] - i["allocated"] - i["grad_request"] - i["reserved_free"]
+                                    - unexplained)
         out.update(budget=budget, outside_allocator=outside * G, unexplained_reserve=unexplained, measured=measured)
     return out
 
@@ -488,9 +521,10 @@ def main():
                   f"Adam {a['adam_per_node_gib']:7.1f} GiB per node")
         for r in shape["levers"]["rows"]:
             room = f", room after init {r['activation_room'] / GIB:6.2f}" if "activation_room" in r else ""
-            print(f"  isoexec {'+'.join(r['levers']) or 'as is':58s} static {r['static'] / GIB:7.2f} GiB; init: "
+            freed = f", engine frees {r['engine_freed'] / GIB:4.2f}" if r["engine_freed"] else ""
+            print(f"  isoexec {'+'.join(r['levers']) or 'as is':69s} static {r['static'] / GIB:7.2f} GiB; init: "
                   f"allocated {r['init']['allocated'] / GIB:6.2f}, reserved free {r['init']['reserved_free'] / GIB:5.2f},"
-                  f" grad buffer {r['init']['grad_request'] / GIB:6.2f}{room}")
+                  f" grad buffer {r['init']['grad_request'] / GIB:6.2f}{freed}{room}")
 
 
 if __name__ == "__main__":

@@ -127,6 +127,11 @@ def test_levers_bring_isoexec_to_natives_static(three_by_eight, tensors):
     base = rows[()]["static"]
     assert abs((base - rows[("vocab_embed",)]["static"]) / G - 2.77) < 0.01
     assert abs((base - rows[("derived_codes",)]["static"]) / G - 13.59) < 0.01
+    assert abs((base - rows[("derived_fp4",)]["static"]) / G - 10.54) < 0.01        # the routed experts' codes
+    first = rows[cap.FIRST_PIN]
+    # the engine's dispatch workspace at ceil(4096 / 8) rows instead of 8192 (R1): 1,351 -> 339 MiB kept asleep
+    assert abs(first["engine_freed"] / 2**20 - 1011.3) < 0.5 and rows[()]["engine_freed"] == 0
+    assert 16 < first["activation_room"] / G < 16.5                                     # the first pin
     full = rows[("vocab_embed", "shared_tp", "derived_codes")]
     native = sum(cap.native_storage(cap.native_rank(tensors, dep.trainer.ep, tp=dep.trainer.tp), dep.trainer.dp)
                  ["gpu"].values())
