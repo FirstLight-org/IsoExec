@@ -209,6 +209,8 @@ def prepare_sequence_parallel_graph(
                                      f"dims of size 1 (contiguous), got shape {shape}")
                 with graph.inserting_before(node):
                     strides[dim] = graph.call_function(operator.mul, (local, strides[axis]))
+                if "isoexec_logical_layer" in node.meta:      # inside its layer's region (full recompute)
+                    strides[dim].meta["isoexec_logical_layer"] = node.meta["isoexec_logical_layer"]
             node.args = (*node.args[:3], shape, strides, *node.args[5:])
             chunked[node] = axis
         elif node.op == "output":
