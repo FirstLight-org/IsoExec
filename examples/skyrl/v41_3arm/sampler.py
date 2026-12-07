@@ -5,7 +5,7 @@ and the arm's own processes' resident memory, as JSON lines, until the job's roo
     sampler.py --root PID --cards 1,2,4,5 [--period 5] > RUN/sampler.jsonl
 
 Per sample: ``t``; ``gpu_used_mib`` per card (NVML, nvidia-smi indices); ``procs``: every compute process on those cards
-classed ``ours`` (a descendant of --root), ``hold`` (the coordinator's hold.py) or ``foreign`` (anything else, with its
+classed ``ours`` (a descendant of --root, or carrying the arm's V41_3ARM_RUN_ID), ``hold`` (the coordinator's hold.py) or ``foreign`` (anything else, with its
 user and command); ``host`` (MemTotal, MemAvailable, Shmem, Cached, Dirty in GiB); ``ours_rss_gib`` and
 ``ours_pss_gib`` (the arm's process tree; PSS counts each shared page once over the tree, from smaps_rollup). Every
 minute also ``shared`` (the arm's shared /dev/shm, memfd and deleted-file mappings over 64 MiB: size and how many of
@@ -80,6 +80,17 @@ def rss(pids):
         except OSError:
             pass
     return round(total_rss / (1 << 20), 3), round(total_pss / (1 << 20), 3)
+
+
+RUN_ID = os.environ.get("V41_3ARM_RUN_ID", "")
+
+
+def carries_run_id(pid) -> bool:
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return f"V41_3ARM_RUN_ID={RUN_ID}".encode() in f.read().split(b"\0")
+    except OSError:
+        return False
 
 
 def shared_segments(pids):
@@ -157,7 +168,8 @@ def main():
                 running = []
             for r in running:
                 user, cmd = describe(r.pid)
-                kind = "ours" if r.pid in ours else "hold" if "hold.py" in cmd else "foreign"
+                mine = r.pid in ours or (RUN_ID and carries_run_id(r.pid))     # Ray workers may leave the tree
+                kind = "ours" if mine else "hold" if "hold.py" in cmd else "foreign"
                 entry = {"card": c, "pid": r.pid, "mib": (r.usedGpuMemory or 0) >> 20, "kind": kind}
                 if kind != "ours":
                     entry.update(user=user, cmd=cmd)
