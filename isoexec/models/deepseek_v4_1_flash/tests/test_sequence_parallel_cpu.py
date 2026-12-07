@@ -132,3 +132,18 @@ def test_mlp_chunks_are_refused_for_a_stage_whose_mlp_does_not_chunk():
         set_mlp_chunks(module, 64)
     with pytest.raises(ValueError, match="positive int"):
         set_mlp_chunks(module, 0)
+
+
+def test_sp_graph_admits_full_recompute_regions():
+    """Full uniform recompute over the SP graph: the strides the SP pass derives for a layer's chunked outputs (rows
+    x the token axis's stride) belong to that layer, so every layer's region still takes its inputs from before it
+    (``_recompute.checkpoint_layers``)."""
+    from isoexec.compiler.realization.sp import prepare_sequence_parallel_graph
+    from isoexec.runtimes.megatron._recompute import checkpoint_layers
+
+    module = _trainer_graph()
+    prepare_sequence_parallel_graph(module, tp_size=TP, scatter=lambda x: x)
+    regions = checkpoint_layers(module, span=1)
+    assert len(regions) == len({n.meta["isoexec_logical_layer"] for n in _trainer_graph().graph.nodes
+                                if "isoexec_logical_layer" in n.meta
+                                and n.op not in ("placeholder", "get_attr", "output")})
