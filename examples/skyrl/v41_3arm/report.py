@@ -130,6 +130,29 @@ def rollouts(run: Path) -> dict:
             tokens += int(m.sum())
     except ImportError:
         pass
+    workload = {}
+    try:
+        import hashlib
+
+        import numpy as np
+
+        for s in steps:
+            z = np.load(d / f"step_{s:03d}.npz")
+            with gzip.open(d / f"step_{s:03d}.jsonl.gz", "rt") as f:
+                rows = sorted((json.loads(x) for x in f), key=lambda r: r.get("i", 0))
+            # the prompts in batch order: their uids and token ids (the digest every arm must share at a step)
+            h = hashlib.sha256(json.dumps([r.get("uid") for r in rows]).encode())
+            h.update(z["prompt_offsets"].astype(np.int64).tobytes())
+            h.update(z["prompt_ids"].astype(np.int32).tobytes())
+            lens = np.diff(z["response_offsets"])
+            if rows and all("response_tokens" in r for r in rows):
+                lens = np.array([r["response_tokens"] for r in rows])
+            workload[s] = dict(digest=h.hexdigest()[:16], prompts=len({r.get("uid") for r in rows}),
+                               responses=int(lens.size), resp_min=int(lens.min()), resp_avg=float(lens.mean()),
+                               resp_max=int(lens.max()), prompt_tokens=int(z["prompt_ids"].size),
+                               packed=int(z["prompt_ids"].size + lens.sum()))
+    except ImportError:
+        pass
     timing = []
     if (d / "timing.jsonl").is_file():
         timing = [json.loads(x) for x in (d / "timing.jsonl").read_text().splitlines() if x.strip()]
@@ -145,7 +168,7 @@ def rollouts(run: Path) -> dict:
             if len(pick) == 2:
                 break
         samples[s] = pick
-    return dict(steps=steps, hist=hist, tokens=tokens, timing=timing, samples=samples,
+    return dict(steps=steps, hist=hist, tokens=tokens, timing=timing, samples=samples, workload=workload,
                 errors=[t["error"] for t in timing if "error" in t])
 
 
@@ -586,6 +609,46 @@ def code_between_stages(root: Path, arms: list[str]) -> list[str]:
     return L
 
 
+def workload_table(arms: list[str], data: dict, out: Path) -> list[str]:
+    """Per arm and step, from the rollout dumps: the prompts' digest (uids in batch order and their token ids), the
+    response lengths and the packed tokens. Equal digests and lengths at a step mean every arm processed the same
+    workload shape there."""
+    work = {arm: data[arm]["rollouts"].get("workload") or {} for arm in arms}
+    steps = sorted(set().union(*work.values())) if work else []
+    if not steps:
+        return []
+    with open(out / "workload.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["arm", "step", "prompts", "responses", "prompt_digest", "resp_min", "resp_avg", "resp_max",
+                    "prompt_tokens", "packed_tokens"])
+        for arm in arms:
+            for s in sorted(work[arm]):
+                x = work[arm][s]
+                w.writerow([arm, s, x["prompts"], x["responses"], x["digest"], x["resp_min"], x["resp_avg"],
+                            x["resp_max"], x["prompt_tokens"], x["packed"]])
+    full = [s for s in steps if all(s in work[arm] for arm in arms)]       # steps every arm dumped
+    agree = {s: len({work[arm][s]["digest"] for arm in arms}) == 1 for s in full}
+    shapes = {s: len({(work[arm][s]["responses"], work[arm][s]["packed"]) for arm in arms}) == 1 for s in full}
+    L = ["", "## Workload per step: the same prompts in every arm (RUN/rollouts)", "",
+         f"Prompt digest (sha256 of the uids in batch order and the prompt token ids) equal in every arm at "
+         f"{sum(agree.values())} of the {len(full)} steps every arm dumped; responses and packed tokens equal at "
+         f"{sum(shapes.values())} of {len(full)}. Sampling carries no per-request seed (vLLM's engine seed only), so the response tokens, and "
+         "with them the MoE routing balance, differ from run to run in every arm alike: sampling noise, not a bias of "
+         "one arm. The comparison reads only the trainer-vs-rollout log-prob mismatch and time.", "",
+         "| step | arm | prompts / responses | prompt digest | same in every arm | response tokens min / avg / max | "
+         "prompt tokens | packed tokens |", "|---|---|---|---|---|---|---|---|"]
+    for s in steps:
+        for arm in arms:
+            x = work[arm].get(s)
+            if x is None:
+                L.append(f"| {s} | {arm} | - | - | - | - | - | - |")
+                continue
+            L.append(f"| {s} | {arm} | {x['prompts']} / {x['responses']} | `{x['digest']}` | "
+                     f"{('yes' if agree[s] else 'NO') if s in agree else 'not in every arm'} | {x['resp_min']} / {x['resp_avg']:.0f} / {x['resp_max']} | "
+                     f"{x['prompt_tokens']} | {x['packed']} |")
+    return L
+
+
 def fmt(v, digits=3):
     if v is None:
         return "-"
@@ -880,6 +943,7 @@ def main() -> int:
     for arm in arms:
         for (phase, user, card, cmd), v in sorted(data[arm]["foreign"].items(), key=str):
             L.append(f"| {arm} | {phase} | {user} | {card} | `{cmd[:60]}` | {v['samples']} | {v['mib_max']} |")
+    L += workload_table(arms, data, out)
     L += ["", "## Per-token log-prob mismatch, trainer vs rollout (RUN/rollouts, loss-mask tokens, all steps)", "",
           "| arm | steps dumped | tokens | " + " | ".join(label for label, _ in MISMATCH_BINS) + " |",
           "|---|---|---|" + "---|" * len(MISMATCH_BINS)]
