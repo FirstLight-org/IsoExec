@@ -92,7 +92,7 @@ def step_record(step, iso):
             "policy/peak_mem_allocated_gb_max": 150.0}
 
 
-def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-quant-recipe"):
+def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-quant-recipe", settings=None):
     iso = arm == "isoexec"
     path = root / arm
     (path / "logs").mkdir(parents=True)
@@ -111,7 +111,7 @@ def write_arm(root, arm, *, log_extra="", capture=1680, fake_quant="test-fake-qu
         (path / "logs" / "infra-1.log").write_text("".join(
             f"(RayWorkerProc pid={100 + w % 8}, ip=10.0.0.{w // 8}) INFO {patch}" for w in range(32)))
     deployment = declared()
-    inputs = dict(profile="lowbit", settings=SETTINGS, deployment=deployment, data_sha256={"train.parquet": "d"},
+    inputs = dict(profile="lowbit", settings=settings or SETTINGS, deployment=deployment, data_sha256={"train.parquet": "d"},
                   launcher_sha256="l", entry_sha256="e", deployment_sha256="ds", model_index_sha256="i",
                   model_config_sha256="c", program_sha256="p", checkpoint={"manifest_sha256": "m"},
                   code={"isoexec": {"commit": "a" * 40}, "skyrl": {"commit": "b" * 40}},
@@ -204,6 +204,17 @@ def test_report_refuses_a_native_arm_without_its_fake_quant_recipe(tmp_path, fak
     write_arm(tmp_path, "isoexec")
     result = rep.compare(tmp_path)
     assert not result["native"]["complete_steps"] and not result["accepted"]
+
+
+@pytest.mark.parametrize("fake_quant, accepted", [(None, True), ("test-fake-quant-recipe", False)])
+def test_a_bf16_native_variant_runs_without_fake_quant_and_is_labelled(tmp_path, fake_quant, accepted):
+    """V41_NATIVE_PRECISION=bf16, recorded in both arms' settings: native must not carry the fake-quant recipe."""
+    settings = {**SETTINGS, "native_precision": "bf16"}
+    write_arm(tmp_path, "native", fake_quant=fake_quant, settings=settings)
+    write_arm(tmp_path, "isoexec", settings=settings)
+    result = rep.compare(tmp_path)
+    assert result["native"]["native_precision"] == "bf16"
+    assert result["native"]["complete_steps"] is accepted
 
 
 def test_sequence_parallel_and_fake_quant_differences_are_justified(comparison):

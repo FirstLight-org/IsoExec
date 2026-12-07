@@ -71,8 +71,13 @@ CONFIG_DIFFERENCES = (
      "(run_v41_lowbit.sh's native arm)"),
     (r"trainer\.gradient_checkpointing|trainer\.policy\.megatron_config\.transformer_config_kwargs\."
      r"(recompute_(granularity|method|modules|num_layers)|mlp_chunks_for_training|disable_parameter_transpose_cache)",
-     "each arm's recompute and memory options (run_v41_gsm8k.py): native SkyRL's V4.1 selective recompute "
-     "(moe, mhc, layernorm; 64 MLP chunks), IsoExec's per-layer checkpointing of its own modules"),
+     "each arm's recompute and memory options (run_v41_gsm8k.py): native runs without recomputation and with 64 "
+     "MLP chunks, IsoExec checkpoints each of its own layers (its HBM left for activations at 3x8 TP4)"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.gradient_accumulation_fusion",
+     "V41_NATIVE_PRECISION=bf16: native runs Megatron's fused wgrad accumulation (APEX), which only the fake "
+     "quantization's straight-through weights forbid; IsoExec fuses its own (ISOEXEC_WGRAD_FUSION)"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.moe_router_bias_update_rate",
+     "native freezes the router's selection biases (no aux-loss-free update), as IsoExec's trained set does"),
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.deterministic_mode",
      "stock Megatron runs native SkyRL's V4.1 default (off); IsoExec builds its own modules"),
     (r"trainer\.remove_microbatch_padding",
@@ -375,9 +380,14 @@ def read_arm(path, iso):
         approved = approved and ((config.get("isoexec") or {}).get("trainer_capture_max_tokens")
                                  == inputs["deployment"]["trainer_max_tokens"])
     # Native's precision recipe (fake quant at the engine's quantization points) reaches its workers; IsoExec has none.
+    # V41_NATIVE_PRECISION=bf16 (recorded in both arms' settings) runs native without it, a labelled variant.
     fake_quant = (config["trainer"].get("extra_runtime_env_vars") or {}).get(FAKE_QUANT_ENV)
-    approved = approved and (fake_quant is None if iso else bool(fake_quant)
-                             and not str(fake_quant).startswith("PLACEHOLDER"))
+    native_precision = inputs["settings"].get("native_precision", "fake_quant")
+    if iso or native_precision == "bf16":
+        approved = approved and fake_quant is None and native_precision in ("fake_quant", "bf16")
+    else:
+        approved = approved and native_precision == "fake_quant" and bool(fake_quant) and not str(
+            fake_quant).startswith("PLACEHOLDER")
     ep_sum = ep_gradient_sum(path, iso)
     world = inputs["deployment"]["nodes"] * inputs["deployment"]["gpus_per_node"]
     approved = approved and (ep_sum["mode"] == "per_step" and ep_sum["ranks"] == world if iso else ep_sum["ranks"] == 0)
@@ -408,7 +418,8 @@ def read_arm(path, iso):
         found = re.search(r"Using ([A-Za-z0-9_]+) MoE backend", line)
         if found:
             backend.add(found[1])
-    return dict(exit_code=rc, profile=profile, complete_steps=approved, steps=rows, step_seconds=times,
+    return dict(exit_code=rc, profile=profile, native_precision=inputs["settings"].get("native_precision", "fake_quant"),
+                complete_steps=approved, steps=rows, step_seconds=times,
                 grad_norm=gradients, paper_table=table, missing_paper_columns=missing, log_evidence=evidence,
                 ep_gradient_sum=ep_sum, prebuilt_compiles=prebuilt_compiles(path),
                 cold_start_compiles=cold_start_compiles(path / "load-timers"), memory=memory_summary(path),
