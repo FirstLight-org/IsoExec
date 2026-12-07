@@ -179,3 +179,47 @@ def test_a_signature_runs_and_frees_its_operands_inside_the_scratch_scope(monkey
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: log.append("empty_cache"))
     ps._run({"inference": True}, [1, 8], torch.device("cpu"), None)
     assert log == ["enter", ("launch", 1), ("launch", 8), ("exit", [True, True]), "empty_cache"]
+
+
+
+@pytest.mark.parametrize("chunks", [1, 64])
+def test_3x8_sp4_trainer_rows_reach_only_listed_or_warmed_kernels(monkeypatch, chunks):
+    """The 3x8 declaration's trainer (TP4 / EP24 with SP, ``trainer_max_tokens`` 1,728) at ``mlp_chunks_for_training``
+    1 (the recipe) and 64: the trainer list is a function of the declaration's rows alone, and every row count a
+    microbatch reaches is in it. Attention and the projections run on the TP group's gathered rows (<= 1,728), the
+    router and the MoE backward on the rank's SP rows (<= 432): the list at the declaration's bound holds every
+    signature, at its largest row count, that a launch at the SP rows needs; a piece (0..432 rows at 1 chunk, 0..7 at 64) reaches only the low-bit MegaMoE,
+    whose JIT kernel is keyed by ``block_m`` of a call's rows and is compiled at every row count 1..capacity before
+    the train seal, and an owner's received rows (at most EP x rows x k) run as calls of at most that capacity on
+    both of the fixed-order transport's workspaces."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from isoexec.models.deepseek_v4_1_flash import deployment
+    from isoexec.ops.moe.deepseek_v41_sm100 import ep_lowbit
+    from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega
+    decl = deployment.load(Path(ps.__file__).parent / "deploy" / "node3x8_gsm8k_lowbit.json")
+    tr = decl.trainer
+    cfg = C.text_geometry(release())
+    k, E = cfg.num_experts_per_tok, cfg.n_routed_experts
+    assert (tr.tp, tr.ep, decl.trainer_max_tokens, E // tr.ep) == (4, 24, 1728, 16)
+    need = ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=tr.tp, ep=tr.ep, rows=decl.trainer_max_tokens)
+    per_rank = decl.trainer_max_tokens // tr.tp                      # SP: a rank's MoE rows
+    for rows in (1, per_rank, decl.trainer_max_tokens):              # what a launch at these rows needs is listed
+        for key, m in ps.signatures(cfg, C.LOWBIT_RECIPE, side="trainer", tp=tr.tp, ep=tr.ep, rows=rows).items():
+            assert key in need and need[key] >= m, key
+    sizes = {hi - lo for rows in range(per_rank + 1) for lo, hi in LT.pieces(rows, chunks)}
+    assert max(sizes) == -(-per_rank // chunks)
+    cap = mega.MAX_ROWS_PER_RANK
+    calls = []
+    monkeypatch.setattr(ep_lowbit.ml, "experts", lambda ws, x, *a, **kw: calls.append(x.shape[0]))
+    monkeypatch.setattr(ep_lowbit.ml, "expert_outputs", lambda ws, n: torch.zeros(2, n, 1, dtype=torch.bfloat16))
+    ws = SimpleNamespace(cap=cap)
+    received = max(sizes) * tr.ep * k                                # every rank's piece routed to one owner
+    for n in sorted({1, max(sizes), cap, cap + 1, received}):
+        x = torch.zeros(n, 1, dtype=torch.bfloat16)
+        ep_lowbit.routed_outputs(ws, x, torch.zeros(n, dtype=torch.int32), None, limit=1.0)
+        ep_lowbit.shared_outputs(ws, x, None, limit=1.0)
+    assert calls and max(calls) <= cap and min(calls) >= 1

@@ -125,3 +125,38 @@ def test_decode_has_decodes_bits_for_every_code_and_scale_byte():
         assert torch.equal(gu[e, :I].view(torch.int16), LT.decode(w1, s1).view(torch.int16))
         assert torch.equal(gu[e, I:].view(torch.int16), LT.decode(w3, s3).view(torch.int16))
         assert torch.equal(dn[e].view(torch.int16), LT.decode(w2, s2).view(torch.int16))
+
+
+@pytest.mark.parametrize("parts", [1, 2, 7, 64])
+@pytest.mark.parametrize("T", [0, 3, 10, 313])
+def test_fixed_order_forward_runs_exactly_parts_exchanges(monkeypatch, T, parts):
+    """``mlp_chunks_for_training`` over the fixed-order exchange (the 3x8 trainer's transport): the forward makes one
+    exchange per piece, exactly ``parts`` on every rank whatever its rows (``tensor_split``'s sizes, an empty piece
+    included), so the EP group's ranks pair their collectives; ``parts = 1`` is one exchange that keeps the owner's
+    rows for the backward, more pieces keep none (the backward exchanges the call's rows once). Each row's output
+    is the piece's, in order."""
+    calls = []
+
+    def experts_with_outputs(x, ids, w, packed, *, limit, keep=False):
+        calls.append((x.shape[0], keep))
+        y = x * 2
+        ye = x.unsqueeze(0).expand(6, -1, -1).contiguous()
+        return (y, ye, "kept") if keep else (y, ye)
+
+    fo = _fixed_order()
+    monkeypatch.setattr(fo, "experts_with_outputs", experts_with_outputs)
+    ids = torch.zeros(T, 7, dtype=torch.int32)
+    monkeypatch.setattr(LT, "route", lambda x, *a, **k: (ids, torch.zeros(T, 7), torch.zeros(T, E)))
+    monkeypatch.setattr(epf, "deferral", lambda *a: None)
+    x = torch.arange(T * H, dtype=torch.float32).view(T, H).to(torch.bfloat16)
+    gu, dn = _operands()[1:]
+    ctx = NS(save_for_backward=lambda *t: None)
+    cfg = (None, fo, 6, 1.5, 10.0, LT.RENORM, epf.ExpertMap.contiguous(E, W), NS(rank=1, size=W), (), parts, None,
+           None)
+    y = LT._LowbitEPTrain.forward(ctx, x, None, None, gu, dn, cfg)
+    assert torch.equal(y, x * 2)
+    if parts == 1:
+        assert calls == [(T, True)] and ctx.kept == "kept"
+    else:
+        assert calls == [(t.shape[0], False) for t in torch.arange(T).tensor_split(parts)] and ctx.kept is None
+    assert ctx.state[3].shape == (6, T, H)
