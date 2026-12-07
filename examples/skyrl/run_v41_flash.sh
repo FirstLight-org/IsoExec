@@ -53,9 +53,16 @@ done
 # The GLM-5.3-Flash multi-node recipe; token_budget is SkyRL's max_tokens_per_microbatch in both arms (real tokens).
 prompts=${V41_TRAIN_PROMPTS:-96}
 samples=4
-response=1024
+# Site override V41_MAX_RESPONSE (default 1024): the generated-length limit in both arms (the reduced validation scale
+# of PR #16 runs 512 with V41_TOKEN_BUDGET=1024).
+response=${V41_MAX_RESPONSE:-1024}
+[[ $response =~ ^[1-9][0-9]*$ ]] || { echo "V41_MAX_RESPONSE must be a positive integer" >&2; exit 2; }
 steps=10
-token_budget=1536
+# Site override V41_TOKEN_BUDGET (default 1536): SkyRL's max_tokens_per_microbatch in both arms, for a reduced
+# validation workload (PR #16). It must still hold the longest sequence (512 + 1,024), and IsoExec's capture bound
+# (the declaration's trainer_max_tokens) must cover it plus TP - 1 rows per packed sequence (the inputs check).
+token_budget=${V41_TOKEN_BUDGET:-1536}
+[[ $token_budget =~ ^[1-9][0-9]*$ ]] || { echo "V41_TOKEN_BUDGET must be a positive integer" >&2; exit 2; }
 util=${V41_ENGINE_UTIL:-0.8}
 # Native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16
 # straight-through backward (SKYRL_DSV41_FAKE_QUANT=vllm_sm100: vLLM 0.33's SM100 formats, blocks and scale rules at
@@ -65,6 +72,11 @@ native_fake_quant=vllm_sm100
 # the release without fake quantization, a plain stock baseline: its trainer log probabilities then do not follow the
 # engine's low-bit formats, and Megatron's fused wgrad accumulation, which the fake quantization's straight-through
 # weights forbid, is on as in the GLM pair). Both arms record it in their settings; the report labels the comparison.
+# Site override V41_NATIVE_COMPILE (mode0 default, or mode3): mode3 asks native's vLLM for its stock torch.compile
+# (compilation_config.mode=3) with VLLM_USE_BREAKABLE_CUDAGRAPH=0, so vLLM 0.33 does not auto-enable breakable graphs
+# for V4.1 (which would force mode 0). IsoExec's engines always run mode 0 on breakable graphs (its own program).
+native_compile=${V41_NATIVE_COMPILE:-mode0}
+case $native_compile in mode0|mode3) ;; *) echo "V41_NATIVE_COMPILE must be mode0 or mode3" >&2; exit 2;; esac
 native_precision=${V41_NATIVE_PRECISION:-fake_quant}
 case $native_precision in fake_quant|bf16) ;; *) echo "V41_NATIVE_PRECISION must be fake_quant or bf16" >&2; exit 2;; esac
 py="$RUNTIME/venv/bin/python"
@@ -99,6 +111,10 @@ if [[ $mode == native ]]; then
   unset VLLM_USE_V2_MODEL_RUNNER VLLM_USE_BREAKABLE_CUDAGRAPH VLLM_USE_AOT_COMPILE
   extra=(--native)
   arm_overrides=()
+  if [[ $native_compile == mode3 ]]; then
+    export VLLM_USE_BREAKABLE_CUDAGRAPH=0
+    arm_overrides+=(generator.inference_engine.engine_init_kwargs.compilation_config.mode=3)
+  fi
   if [[ $native_precision == bf16 ]]; then
     unset SKYRL_DSV41_FAKE_QUANT
     arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion=true)
@@ -188,8 +204,8 @@ else
     exit 1
   }
   config="$run/resolved-config.json"
-  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d,"engine_gpu_memory_utilization":%s,"native_precision":"%s"}' \
-    "$steps" "$prompts" "$samples" "$response" "$token_budget" "$util" "$native_precision")
+  settings=$(printf '{"seed":42,"steps":%d,"max_prompt_length":512,"train_batch_size":%d,"samples_per_prompt":%d,"max_generate_length":%d,"max_tokens_per_microbatch":%d,"engine_gpu_memory_utilization":%s,"native_precision":"%s","native_compile":"%s"}' \
+    "$steps" "$prompts" "$samples" "$response" "$token_budget" "$util" "$native_precision" "$native_compile")
   pinned=(--expect-isoexec-commit "${PINNED_ISOEXEC_COMMIT:-}" --expect-skyrl-commit "${PINNED_SKYRL_COMMIT:-}")
   if [[ -n ${CHECKPOINT_MANIFEST:-} ]]; then pinned+=(--checkpoint-manifest "$CHECKPOINT_MANIFEST"); fi
   "${record[@]}" inputs --run "$run" --arm "$mode" --profile "$profile" --root "$root" --checkpoint "$CKPT" \

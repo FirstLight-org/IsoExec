@@ -66,6 +66,9 @@ CONFIG_DIFFERENCES = (
      "caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"),
     (r"trainer\.extra_runtime_env_vars\.VLLM_PLUGINS",
      "IsoExec loads its own vLLM plugins; native loads every installed plugin except IsoExec's"),
+    (r"generator\.inference_engine\.engine_init_kwargs\.compilation_config\.mode",
+     "V41_NATIVE_COMPILE=mode3: native's vLLM runs its stock torch.compile; IsoExec's registration runs its own "
+     "program (mode 0 on breakable graphs)"),
     (r"trainer\.extra_runtime_env_vars\.VLLM_USE_(V2_MODEL_RUNNER|BREAKABLE_CUDAGRAPH|AOT_COMPILE)",
      "IsoExec's engines run vLLM's Model Runner V2; native runs stock vLLM's runner and compile defaults "
      "(run_v41_lowbit.sh's native arm)"),
