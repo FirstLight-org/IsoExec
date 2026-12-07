@@ -1644,8 +1644,9 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "CUDA_DEVICE_MAX_CONNECTIONS": "hardware work-queue count; pik/lane.py reads it only to decide whether "
                                    "comm/compute overlap can run (schedule only, agreed within the TP group); "
                                    "trainer and engine may differ",
-    "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES": "torch's ordinal check, relaxed by pik only after a group "
-                                                "probe proved distinct physical GPUs; transport only",
+    "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES": "torch's ordinal check, relaxed by pik's probe or the "
+                                                "node_local symmetric-memory admission only after the group's "
+                                                "device UUIDs proved distinct physical GPUs; transport only",
     "ISOEXEC_GQA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_GQA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",

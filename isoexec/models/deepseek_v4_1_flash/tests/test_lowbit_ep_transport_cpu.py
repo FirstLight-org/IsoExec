@@ -44,13 +44,14 @@ def _body(rank, world, out, init_method):
     scenarios = {
         "multi_host": (lambda r: (f"node-{r}/b", f"GPU-{r}", 0, False), None),
         "shared_device": (lambda r: ("node-a/b", "GPU-7", 7, False), None),
-        "overlapping_ordinals": (lambda r: ("node-a/b", f"GPU-{r}", 0, False), None),
+        "colliding_ordinals": (lambda r: ("node-a/b", f"GPU-{r}", 0, False), None),      # Ray actors: admitted
         "distinct": (lambda r: ("node-a/b", f"GPU-{r}", r, False), None),
         "switch_on_rank_1": (lambda r: ("node-a/b", f"GPU-{r}", r, False), 1),
     }
     res = {}
     for name, (row_of, switch_rank) in scenarios.items():
         nl._ADMISSION.clear()
+        os.environ.pop(nl._OVERLAP_ALLOW, None)
         nl.peer_row = lambda device=None, row_of=row_of: row_of(rank)
         if switch_rank == rank:
             os.environ[pv.EP_EXCHANGE_ENV] = "fixed_order"
@@ -76,10 +77,12 @@ def test_two_ranks_choose_the_transport_by_the_agreed_admission():
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
         res = run_world(_body, world=2, rendezvous=os.path.join(d, "rdv"))
     assert res[0] == res[1]                                      # every rank: the same transport and receipt
-    for reason in ("multi_host", "shared_device", "overlapping_ordinals"):
+    for reason in ("multi_host", "shared_device"):
         assert res[0][reason] == (False, False, 0, 1, [f"fixed_order:{reason}"], 0), reason
-    # admitted, replicated rows: the dispatch workspace and the replicated-input one for decode-size steps
+    # admitted, replicated rows: the dispatch workspace and the replicated-input one for decode-size steps; distinct
+    # GPUs behind colliding ordinals (Ray actors) are admitted alike
     assert res[0]["distinct"] == (True, True, 1, 0, ["mega_lowbit"], 1)
+    assert res[0]["colliding_ordinals"] == (True, True, 1, 0, ["mega_lowbit"], 1)
     # the switch on one rank keeps the whole group on the fixed-order exchange, before any admission or workspace
     assert res[0]["switch_on_rank_1"] == (False, False, 0, 1,
                                           [f"fixed_order:{providers.EP_EXCHANGE_ENV}|host_masters"], 0)
