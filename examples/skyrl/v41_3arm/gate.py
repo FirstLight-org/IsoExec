@@ -85,10 +85,11 @@ class Evidence:
         return [by_rank[r] for r in sorted(by_rank, key=lambda r: (r is None, r))]
 
     def workers(self) -> list[dict]:
-        by_rank = {}
+        """One record per engine worker process (each engine has its own ranks 0..TP-1)."""
+        by_pid = {}
         for e in self.kind("engine_worker"):
-            by_rank[e.get("rank")] = e
-        return [by_rank[r] for r in sorted(by_rank, key=lambda r: (r is None, r))]
+            by_pid[e.get("pid")] = e
+        return sorted(by_pid.values(), key=lambda e: (str(dig(e, "grid.cuda_uuid")), e.get("rank") or 0))
 
     def runtime(self) -> list[dict]:
         by_rank = {}
@@ -390,13 +391,40 @@ class Gate:
     # ------------------------------------------------------------------ engine
     def stage_engine(self):
         cores, workers = self.ev.kind("engine_kv_ready"), self.ev.workers()
-        self.record("engine.count", len(cores) == 1, len(cores), 1)
+        n_eng, tp = int(self.launch.get("engines", spec.ENGINE["engines"])), int(self.launch.get("engine_tp", spec.ENGINE["tp"]))
+        pids = sorted({c.get("pid") for c in cores})
+        self.record("engine.count", len(pids) == n_eng, f"{len(pids)} engine cores (pids {pids})", n_eng)
         if not cores:
             return
-        vc = cores[-1]["vllm_config"]
+        for i, core in enumerate(sorted(cores, key=lambda c: c.get("pid"))):
+            self.engine_settings(f"engine{i}", core, tp)
+        self.check_env("engine.core_env", cores[-1].get("environment"), trainer=False)
+        self.check_modules("engine.core_modules", cores, engine=True)
+        uuids = [dig(w, "grid.cuda_uuid") for w in workers]
+        ranks = sorted(w.get("rank") for w in workers)
+        want_ranks = sorted(list(range(tp)) * n_eng)
+        self.record("engine.workers", ranks == want_ranks and len(set(uuids)) == n_eng * tp and None not in uuids,
+                    dict(ranks=ranks, distinct_cards=len(set(uuids))), dict(ranks=want_ranks, distinct_cards=n_eng * tp))
+        if workers:
+            root = self.launch["isoexec_root"]
+            files = {w.get("pid"): w.get("model_file") for w in workers}
+            classes = sorted({w.get("model_cls") for w in workers})
+            if self.native:
+                ok = all(f and not under(f, root) and "/vllm/" in f for f in files.values())
+                self.record("engine.model", ok, dict(classes=classes, files=sorted(set(files.values()))),
+                            "vLLM's own V4.1 model from the venv")
+            else:
+                ok = all(under(f, root) for f in files.values())
+                self.record("engine.model", ok, dict(classes=classes, files=sorted(set(files.values()))),
+                            f"IsoExec's engine model from {root}")
+            self.check_env("engine.worker_env", workers[0].get("environment"), trainer=False)
+            self.check_modules("engine.worker_modules", workers, engine=True)
+
+    def engine_settings(self, name, core, tp):
+        vc = core["vllm_config"]
         e = spec.ENGINE
         want = {
-            "parallel_config.tensor_parallel_size": e["tp"], "parallel_config.pipeline_parallel_size": 1,
+            "parallel_config.tensor_parallel_size": tp, "parallel_config.pipeline_parallel_size": 1,
             "parallel_config.data_parallel_size": 1, "parallel_config.enable_expert_parallel": True,
             "model_config.max_model_len": e["max_model_len"], "scheduler_config.max_num_seqs": e["max_num_seqs"],
             "scheduler_config.max_num_batched_tokens": e["max_num_batched_tokens"],
@@ -410,32 +438,18 @@ class Gate:
         chunked = first(vc, "scheduler_config.enable_chunked_prefill", "scheduler_config.chunked_prefill_enabled")
         got["scheduler_config.enable_chunked_prefill"], want["scheduler_config.enable_chunked_prefill"] = chunked, True
         bad = {k: got[k] for k in want if not same(got[k], want[k])}
-        self.record("engine.settings", not bad, bad or f"{len(want)} settings as specified",
+        self.record(f"{name}.settings", not bad, bad or f"{len(want)} settings as specified (pid {core.get('pid')})",
                     {k: want[k] for k in bad} or "SPEC engine row")
-        self.check_env("engine.core_env", cores[-1].get("environment"), trainer=False)
-        self.check_modules("engine.core_modules", [cores[-1]], engine=True)
-        ranks = sorted(w.get("rank") for w in workers)
-        self.record("engine.workers", ranks == [0, 1, 2, 3], ranks, [0, 1, 2, 3])
-        if workers:
-            root = self.launch["isoexec_root"]
-            files = {w.get("rank"): w.get("model_file") for w in workers}
-            classes = sorted({w.get("model_cls") for w in workers})
-            if self.native:
-                ok = all(f and not under(f, root) and "/vllm/" in f for f in files.values())
-                self.record("engine.model", ok, dict(classes=classes, files=sorted(set(files.values()))),
-                            "vLLM's own V4.1 model from the venv")
-            else:
-                ok = all(under(f, root) for f in files.values())
-                self.record("engine.model", ok, dict(classes=classes, files=sorted(set(files.values()))),
-                            f"IsoExec's engine model from {root}")
-            self.check_env("engine.worker_env", workers[0].get("environment"), trainer=False)
-            self.check_modules("engine.worker_modules", workers, engine=True)
 
     def stage_sleep(self):
         sleeps = self.ev.sleeps()
-        levels = sorted({(s.get("rank"), s.get("level")) for s in sleeps}, key=str)
-        ok = sorted({r for r, lv in levels if lv == 2}, key=str) == [0, 1, 2, 3] if sleeps else None
-        self.record("engine.sleep_level2", ok, levels, "level 2 on ranks 0-3")
+        n = int(self.launch.get("engines", spec.ENGINE["engines"])) * int(self.launch.get("engine_tp", spec.ENGINE["tp"]))
+        levels = {}
+        for s in sleeps:
+            levels.setdefault(s.get("pid"), set()).add(s.get("level"))
+        slept = sorted(p for p, lv in levels.items() if 2 in lv)
+        self.record("engine.sleep_level2", len(slept) == n if sleeps else None,
+                    {str(p): sorted(lv, key=str) for p, lv in levels.items()}, f"level 2 in all {n} engine workers")
 
     # ------------------------------------------------------------------ trainer
     def check_modules(self, cid, events, *, engine=False):
@@ -648,8 +662,9 @@ def short(v, n=400):
 
 STAGE_READY = {
     "config": lambda ev: ev.config() is not None,
-    "engine": lambda ev: bool(ev.kind("engine_kv_ready")) and len(ev.workers()) >= 4,
-    "sleep": lambda ev: len({s.get("rank") for s in ev.sleeps()}) >= 4,
+    "engine": lambda ev: len({c.get("pid") for c in ev.kind("engine_kv_ready")}) >= int(ev.launch.get("engines", 2))
+    and len(ev.workers()) >= 4,
+    "sleep": lambda ev: len({s.get("pid") for s in ev.sleeps()}) >= 4,
     "trainer": lambda ev: len(ev.policy()) >= 4,
     "runtime": lambda ev: len(ev.runtime()) >= 4,
 }
@@ -800,6 +815,39 @@ def accept(a) -> int:
     rec("run.gate", gate.get("verdict") == "PASS", gate.get("verdict"), "PASS")
     audit = [m.groups() for m in AUDIT.finditer((run / "coordinator.log").read_text(errors="replace"))] \
         if (run / "coordinator.log").is_file() else []
+    # Both engines: every engine worker finished the same number of weight updates (at least one per update step), and
+    # every engine served rollouts (its vLLM step records hold output tokens).
+    n_workers = int(launch.get("engines", spec.ENGINE["engines"])) * int(launch.get("engine_tp", spec.ENGINE["tp"]))
+    ev = Evidence(run, launch)
+    ev.refresh()
+    syncs = {}
+    for e in ev.kind("engine_weight_sync"):
+        key = f"pid {e.get('pid')} rank {e.get('rank')} {str(e.get('cuda_uuid'))[-8:]}"
+        syncs[key] = max(syncs.get(key, 0), int(dig(e, "counts.finish_weight_update", 0) or 0))
+    steps_run = len(steps)
+    rec("engines.weight_sync_every_worker", len(syncs) == n_workers and len(set(syncs.values())) == 1
+        and min(syncs.values() or [0]) >= steps_run, syncs or "no weight-sync record",
+        f"{n_workers} engine workers, the same count each, >= {steps_run}")
+    served = {}
+    for path in sorted((run / "vllm-steps").glob("engine*.jsonl")) if (run / "vllm-steps").is_dir() else []:
+        out = 0
+        for line in path.read_text().splitlines():
+            try:
+                out += int(json.loads(line).get("out_tokens", 0) or 0)
+            except ValueError:
+                pass
+        served[path.name] = out
+    n_eng = int(launch.get("engines", spec.ENGINE["engines"]))
+    rec("engines.every_engine_served", len([v for v in served.values() if v > 0]) >= n_eng, served or "no step records",
+        f"{n_eng} engines with output tokens")
+    if arm == "isoexec" and launch.get("verify_sync"):
+        passes = {}
+        for m in re.finditer(r"pid=(\d+)[^\n]*?\[ISOEXEC-WEIGHT-SYNC\] PASS (\{[^\n]*\})", log):
+            passes[m.group(1)] = passes.get(m.group(1), 0) + 1
+        fails = [l.strip()[:200] for l in log.splitlines() if "[ISOEXEC-WEIGHT-SYNC]" in l and " PASS " not in l]
+        rec("isoexec.weight_sync_pass_every_rank", len(passes) == n_workers and len(set(passes.values())) == 1
+            and not fails, dict(pass_lines_per_pid=passes, other_lines=fails[:3]),
+            f"[ISOEXEC-WEIGHT-SYNC] PASS from all {n_workers} engine ranks, every sync")
     if arm == "isoexec":
         differing = sum(int(g[1]) for g in audit)
         rec("isoexec.zero_differing_tokens", audit and differing == 0, f"{differing} of "
@@ -819,7 +867,7 @@ def accept(a) -> int:
         rec("isoexec.no_post_seal_compiles", same_store and not compiles,
             dict(store_unchanged=same_store, lines=compiles[:3]), "store unchanged, no seal line")
     else:
-        reload_patch = "Installed eager layerwise-reload patch" in log
+        reload_patch = "Installed DeepSeek-V4/V4.1 weight-sync reload patch" in log
         rec("native.reload_patch_active", reload_patch, reload_patch, True)
         iso = [l.strip()[:200] for l in log.splitlines() if "isoexec" in l.lower()
                and "VLLM_ISOEXEC_REGISTERED" not in l and "/isoexec-runtime" not in l.lower()

@@ -19,7 +19,7 @@ LOCK_DIR=/raid/user_data/akj2/glm53-attn/runs
 prep="$V41_3ARM_ROOT/prep"
 mkdir -p "$prep"
 export PYTHONPATH="$root:$SKYRL_SRC:$SKYRL_SRC/skyrl-gym"
-dep="$root/isoexec/models/deepseek_v4_1_flash/deploy/node1x4_gsm8k_lowbit.json"
+dep=${V41_DEPLOYMENT:-$root/isoexec/models/deepseek_v4_1_flash/deploy/node1x4_gsm8k_lowbit.json}
 
 data() {
   mkdir -p "$DATA_DIR"

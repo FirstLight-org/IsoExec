@@ -29,10 +29,15 @@ WORKLOAD = dict(seed=42, train_batch_size=16, policy_mini_batch_size=16, n_sampl
                 max_prompt_length=512, max_generate_length=1024, policy_loss_type="dppo", use_entropy_loss=True,
                 lr=1e-6, max_grad_norm=1.0, max_tokens_per_microbatch=1536, temperature=1.0, top_p=1.0, top_k=-1,
                 min_p=0.0)
-ENGINE = dict(tp=4, pp=1, dp=1, enable_expert_parallel=True, max_num_seqs=128, max_num_batched_tokens=4096,
+# Two engines, each TP2 + EP2, colocated on the four cards (SPEC.md, 2026-12-07): the recipe's several engines with
+# per-engine sleep/wake and weight sync, and an engine TP that differs from the trainer's, as on 3x8 (engine TP8,
+# trainer TP4). Fallback, recorded if two engines on one host hit a blocker: one TP4/EP4 engine (V41_ENGINES=1).
+ENGINE = dict(engines=2, tp=2, pp=1, dp=1, enable_expert_parallel=True, max_num_seqs=128, max_num_batched_tokens=4096,
               max_model_len=2048, enable_prefix_caching=True, enable_chunked_prefill=True,
               cudagraph_mode="FULL_AND_PIECEWISE", max_cudagraph_capture_size=128, seed=42, sleep_level=2,
               gpu_memory_utilization=0.5, kv_cache_memory_bytes=8 << 30)
+if __import__("os").environ.get("V41_ENGINES", "2") == "1":      # the recorded fallback layout
+    ENGINE.update(engines=1, tp=4)
 TRAINER = dict(tp=4, pp=1, dp=1, ep=4, etp=1, cp=1, sequence_parallel=True, mlp_chunks_for_training=64,
                gradient_accumulation_fusion=True, moe_router_bias_update_rate=0.0, remove_microbatch_padding=True,
                capture_max_tokens=1728)
@@ -55,7 +60,7 @@ def launch_overrides(steps: int, adam: str, adam_dir: str, run: str) -> list[str
         f"{_MC}.tensor_model_parallel_size={t['tp']}", f"{_MC}.pipeline_model_parallel_size={t['pp']}",
         f"{_MC}.context_parallel_size={t['cp']}", f"{_MC}.expert_model_parallel_size={t['ep']}",
         f"{_MC}.expert_tensor_parallel_size={t['etp']}",
-        f"{_IE}.num_engines=1", f"{_IE}.tensor_parallel_size={e['tp']}", f"{_IE}.pipeline_parallel_size=1",
+        f"{_IE}.num_engines={e['engines']}", f"{_IE}.tensor_parallel_size={e['tp']}", f"{_IE}.pipeline_parallel_size=1",
         f"{_IE}.expert_parallel_size=1", f"{_IE}.max_num_batched_tokens={e['max_num_batched_tokens']}",
         f"{_IE}.enable_prefix_caching=true", f"{_IE}.gpu_memory_utilization={e['gpu_memory_utilization']}",
         f"{_KW}.enable_expert_parallel=true", f"{_KW}.enable_chunked_prefill=true",
@@ -224,6 +229,7 @@ def main(argv=None) -> int:
     ap.add_argument("--skyrl-src", required=True)
     ap.add_argument("--python", required=True)
     ap.add_argument("--venv-site", required=True)
+    ap.add_argument("--verify-sync", action="store_true")
     a = ap.parse_args(argv)
     pending = [k for k in a.pending.split(",") if k]
     unknown = [k for k in pending if k not in PENDING]
@@ -232,6 +238,9 @@ def main(argv=None) -> int:
         return 2
     if a.final and pending:
         print(f"a final launch relaxes nothing (asked to relax {pending})", file=sys.stderr)
+        return 2
+    if a.final and a.verify_sync:
+        print("a final launch does not run the full-distribution weight-sync verification", file=sys.stderr)
         return 2
     if a.final and a.steps != STEPS:
         print(f"a final launch runs {STEPS} updates", file=sys.stderr)
@@ -244,7 +253,8 @@ def main(argv=None) -> int:
     overrides += [o for o in relax if not o.startswith("~")]
     launch = dict(arm=a.arm, steps=a.steps, adam=a.adam, adam_dir=a.adam_dir, final=a.final, pending=pending,
                   relaxed={k: PENDING[k][2] for k in pending if a.arm in PENDING[k][0]},
-                  overrides=overrides, dropped=sorted(dropped), gpu_memory_utilization=ENGINE["gpu_memory_utilization"], cards=list(CARDS),
+                  overrides=overrides, dropped=sorted(dropped), engines=ENGINE["engines"], engine_tp=ENGINE["tp"], verify_sync=a.verify_sync,
+                  gpu_memory_utilization=ENGINE["gpu_memory_utilization"], cards=list(CARDS),
                   isoexec_root=os.path.realpath(a.isoexec_root), skyrl_src=os.path.realpath(a.skyrl_src),
                   python=os.path.realpath(a.python), venv_site=os.path.realpath(a.venv_site),
                   run_id=f"{time.strftime('%Y%m%dT%H%M%S')}-{a.arm}-{secrets.token_hex(4)}")

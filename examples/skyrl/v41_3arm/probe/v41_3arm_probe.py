@@ -16,6 +16,8 @@ JSON record per event into V41_3ARM_PROBE_DIR (``<host>-<pid>-<seq>-<kind>.json`
     engine_kv_ready   vLLM's EngineCore after KV-cache initialization: the whole VllmConfig and the KV cache
     engine_worker     each vLLM GPU worker after compile/warm-up: rank, model class and file, resolved compilation
     engine_sleep      each vLLM GPU worker sleep (level) and wake-up
+    engine_weight_sync  each vLLM GPU worker's completed weight update (finish_weight_update), with the running
+                      counts of update_weights and finish_weight_update calls in that worker
 
 Every record carries the process's identity (pid, ppid, argv), its environment as the process sees it at that
 moment (os.environ; names that look like credentials are redacted) and where the key packages were imported from.
@@ -480,6 +482,22 @@ def _patch_gpu_worker(mod) -> None:
 
         compile_or_warm_up_model._v41_probe = True
         cls.compile_or_warm_up_model = compile_or_warm_up_model
+    for name in ("update_weights", "finish_weight_update"):
+        original = getattr(cls, name, None)
+        if original is None or getattr(original, "_v41_probe", False):
+            continue
+
+        def sync(self, *args, _original=original, _name=name, **kwargs):
+            result = _original(self, *args, **kwargs)
+            _bump("weight_sync", _name)
+            if _name == "finish_weight_update":
+                _guarded("engine_weight_sync", lambda: write("engine_weight_sync", dict(
+                    rank=getattr(self, "rank", None), counts=_snapshot_counters().get("weight_sync", {}),
+                    cuda_uuid=_grid().get("cuda_uuid"))))
+            return result
+
+        sync._v41_probe = True
+        setattr(cls, name, sync)
     for name in ("sleep", "wake_up"):
         original = getattr(cls, name, None)
         if original is None or getattr(original, "_v41_probe", False):

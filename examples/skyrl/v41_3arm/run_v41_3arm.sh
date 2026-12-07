@@ -12,6 +12,8 @@
 #   --pending K   (non-final only) relax a setting a dev lane has not landed yet (spec.PENDING); the gate reports the
 #                 checks it excuses as PENDING. Unknown or final: refused.
 #   --dry         validate the arm's SkyRL configuration on the CPU (IsoExec's admission included) and stop
+#   --verify-sync (non-final, isoexec) the IsoExec engines compare every synced Parameter with the trainer's copy and
+#                 print [ISOEXEC-WEIGHT-SYNC] PASS per engine rank (isoexec.full_logprob_comparison=true: slower)
 #
 # Order of a run: launch record (RUN/launch.json) -> provenance (RUN/provenance.json) -> the four card locks -> wait
 # for leftovers of the previous holder on the cards -> SkyRL under setsid with the resolved-value probe in every process
@@ -25,7 +27,7 @@ root=$(cd "$here/../../.." && pwd)
 arm=${1:?expected native-bf16, isoexec or native-fq}
 shift
 case "$arm" in native-bf16|isoexec|native-fq) ;; *) echo "expected native-bf16, isoexec or native-fq" >&2; exit 2;; esac
-name="" steps=10 final=0 pending="" dry=0 wandb=0 wait_locks=0 reserve=1800 hard=14400 deadlines=""
+name="" steps=10 final=0 pending="" dry=0 wandb=0 wait_locks=0 reserve=1800 hard=14400 deadlines="" verify_sync=0
 while (($#)); do
   case "$1" in
     --name) name=$2; shift 2;;
@@ -34,6 +36,7 @@ while (($#)); do
     --pending) pending=$2; shift 2;;
     --dry) dry=1; shift;;
     --wandb) wandb=1; shift;;
+    --verify-sync) verify_sync=1; shift;;
     --wait-locks) wait_locks=$2; shift 2;;
     --reserve) reserve=$2; shift 2;;
     --hard-timeout) hard=$2; shift 2;;
@@ -51,9 +54,11 @@ adam_dir="$V41_3ARM_ROOT/adam/$name/$arm"
 venv_site=$("$PY" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 flags=()
 ((final)) && flags+=(--final)
+spec_flags=()
+((verify_sync)) && spec_flags+=(--verify-sync)
 mapfile -t overrides < <("$PY" "$here/spec.py" launch --arm "$arm" --run "$run" --steps "$steps" --adam "$adam" \
   --adam-dir "$adam_dir" --pending "$pending" --isoexec-root "$root" --skyrl-src "$SKYRL_SRC" --python "$PY" \
-  --venv-site "$venv_site" "${flags[@]}")
+  --venv-site "$venv_site" "${flags[@]}" "${spec_flags[@]}")
 ((${#overrides[@]} > 10)) || { echo "no launch overrides (spec.py refused)" >&2; rm -rf "$run"; exit 2; }
 run_id=$("$PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_id"])' "$run/launch.json")
 echo "arm $arm -> $run (run id $run_id)"
@@ -93,7 +98,8 @@ case "$arm" in
     if ((final)); then export ISOEXEC_DG_JIT_SEAL=serve,train; fi
     capture=$("$PY" -c 'import sys; from isoexec.models.deepseek_v4_1_flash import deployment as D
 print(D.load(sys.argv[1]).trainer_max_tokens)' "$root/isoexec/models/deepseek_v4_1_flash/deploy/node1x4_gsm8k_lowbit.json")
-    arm_overrides+=("isoexec.trainer_capture_max_tokens=$capture");;
+    arm_overrides+=("isoexec.trainer_capture_max_tokens=$capture")
+    ((verify_sync)) && arm_overrides+=(isoexec.full_logprob_comparison=true);;
 esac
 tracking=(trainer.logger=console trainer.project_name=v41-3arm-4xb200 "trainer.run_name=$name-$arm")
 if ((wandb)); then
@@ -185,6 +191,15 @@ fi
 start=$(date +%s)
 setsid "${cmd[@]}" > "$run/skyrl.log" 2>&1 < /dev/null &
 pid=$!
+# The arm runs in its own session: if this launcher is stopped, it ends the arm (and the cards' holders) with it.
+on_signal() {
+  echo "$(date +%FT%T) launcher stopped by a signal: ending the arm" >> "$run/watchdog.log"
+  "$PY" "$here/gate.py" kill --pid "$pid" --run-id "$run_id" --reason "launcher stopped" >> "$run/watchdog.log" 2>&1
+  kill "${sampler:-}" "${gate:-}" 2>/dev/null
+  echo 143 > "$run/rc.txt"
+  exit 143
+}
+trap on_signal TERM INT HUP
 echo "$pid" > "$run/pid.txt"
 "$PY" "$here/sampler.py" --root "$pid" --cards 1,2,4,5 --period 5 > "$run/sampler.jsonl" 2> "$run/sampler.err" &
 sampler=$!
