@@ -121,30 +121,21 @@ the sha256 of every weight file):
 
 ```bash
 export HT_RUN=/scratch/hetero-trace-run HT_VENV=/path/to/venv HT_MODEL=/path/to/Qwen3.8-27B
-source examples/hetero_trace/env.sh                 # ISOEXEC_PIK_LEAVES=4, ISOEXEC_OP_CLASS_INCOMPLETE=0
+source examples/hetero_trace/env.sh
 E=$HT_TREE/examples/hetero_trace; T=$E/runs/h100-2026-12-07/trace
-python -m pytest -q -p no:cacheprovider $E/tests    # CPU
 
-# 0. Per-op twins first (each compares this device with the committed H100 hashes; a failure names the op).
-CUDA_VISIBLE_DEVICES=0 ISOEXEC_OP_CLASS=sm100_90 python -m pytest -q -p no:cacheprovider \
-    $(git ls-files 'isoexec/ops/*_sm100_90/tests/test_h100_twin*_gpu.py')
-
-# 1. CPU preflight: sha256s, model identity, function flags, twin op-class record.
-CUDA_VISIBLE_DEVICES= ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode enabled --model $HT_MODEL \
-    --bundle $T --tp 4 --sp --out $HT_RUN/score-sm100-tp4sp --check-only
-
-# 2. The cross-device score on 4 B200s (exit 0 = pass, 1 = mismatch, 2 = refused).
+# IsoExec trainer on 4 B200s: scores the H100 rollout bit for bit, with timing (exit 0 = pass).
 CUDA_VISIBLE_DEVICES=0,1,2,3 ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode enabled --model $HT_MODEL \
     --bundle $T --tp 4 --sp --out $HT_RUN/score-sm100-tp4sp
 
-# 3. Stock Megatron on the same packs, for the trainer overhead on Blackwell.
+# Stock Megatron on the same packs: the native throughput.
 CUDA_VISIBLE_DEVICES=0,1,2,3 python $E/score.py --mode native --model $HT_MODEL \
     --bundle $T --tp 4 --sp --out $HT_RUN/native-trainer-sm100-tp4sp
 ```
 
 Commit `score-sm100-tp4sp/{report,timing}.json` and `native-trainer-sm100-tp4sp/timing.json` under
-`runs/b200-<date>/` (keep `trainer_logprobs.npy` only on a mismatch), with the terminal output of any
-refused or failed command.
+`runs/b200-<date>/`. If the first command refuses or fails, send its terminal output; then
+`python -m pytest -q $(git ls-files 'isoexec/ops/*_sm100_90/tests/test_h100_twin*_gpu.py')` names the op.
 
 ## Blackwell host (trainer)
 
