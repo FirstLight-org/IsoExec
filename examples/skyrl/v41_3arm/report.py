@@ -4,14 +4,15 @@ processes per phase, curves on shared axes.
 
     report.py RUN_ROOT [--arms native-bf16,isoexec,native-fq] [--output-dir DIR] [--wandb]
         RUN_ROOT/<arm>/{steps.jsonl, coordinator.log, skyrl.log, sampler.jsonl, gate.json, acceptance.json}
-        -> DIR/report.md, steps.csv, summary.csv, memory.csv, foreign.csv, curves.png, curves.csv
+        -> DIR/report.md, steps.csv, summary.csv, memory.csv, foreign.csv, curves.png, curves.csv, host-memory.json
 
 Per step: generate / score (fwd_logprobs_values_reward) / train forward-backward / optimizer / weight-sync / step
 seconds, rollout tok/s, trainer-vs-rollout logprob mismatch (mean |d|, max, tokens differing of audited), loss, grad
 norm, reward, entropy, response length. Phases (from SkyRL's Started/Finished timer lines): init (before the first
 step), generate, score, train, sync; per phase the peak card memory (the arm's own processes and the card total) and
 the peak host memory (the arm's PSS, the host's lowest MemAvailable), and every process on the cards that is neither
-the arm's nor the coordinator's hold (5 s samples). --wandb logs the tables and the figure to one W&B run (the key
+the arm's nor the coordinator's hold (5 s samples). Host memory: the engines' Engram copies (native vLLM's per-rank pinned
+offload from its log lines, IsoExec's shared /dev/shm or memfd segments from the sampler) over one copy's size. --wandb logs the tables and the figure to one W&B run (the key
 comes from ~/.config/isoexec/wandb.env or WANDB_API_KEY; it is never printed).
 """
 from __future__ import annotations
@@ -146,6 +147,38 @@ def per_phase(samples, windows):
     return mem, foreign
 
 
+NATIVE_ENGRAM = re.compile(r"pid=(\d+)\)[^\n]*Engram table offloaded to pinned host memory: (\d+) rows x (\d+), "
+                           r"([\d.]+) GiB per rank")
+
+
+def host_tables(run: Path, samples: list[dict]) -> dict:
+    """Engine Engram host copies: native vLLM's per-rank pinned offload (its log lines, one per engine rank) and the
+    arm's shared segments (/dev/shm, memfd: IsoExec's node-shared tables), the largest total over the run, with how
+    many processes map each; the arm's PSS and the host's MemAvailable at their extremes."""
+    native = {}
+    for path in [run / "skyrl.log", *sorted((run / "logs").glob("*.log"))] if (run / "logs").is_dir() else [run / "skyrl.log"]:
+        if path.is_file():
+            for m in NATIVE_ENGRAM.finditer(path.read_text(errors="replace")):
+                native[m.group(1)] = float(m.group(4))
+    seg_total, segs = 0.0, {}
+    for smp in samples:
+        shared = smp.get("shared")
+        if shared:
+            total = sum(v["gib"] for v in shared.values())
+            if total > seg_total:
+                seg_total, segs = total, shared
+    host = [smp.get("host", {}) for smp in samples]
+    engine_gib = sum(native.values()) if native else seg_total
+    return dict(native_ranks=len(native), native_gib_per_rank=sorted(set(native.values())), native_gib=sum(native.values()),
+                segments_gib=round(seg_total, 2), segments={k: v for k, v in sorted(segs.items(), key=lambda kv: -kv[1]["gib"])[:6]},
+                engine_gib=round(engine_gib, 2), copies=round(engine_gib / spec.ENGRAM_COPY_GIB, 2),
+                ours_pss_gib_max=round(max([smp.get("ours_pss_gib") or 0 for smp in samples] or [0]), 1),
+                ours_rss_gib_max=round(max([smp.get("ours_rss_gib") or 0 for smp in samples] or [0]), 1),
+                host_available_gib_min=round(min([h.get("MemAvailable", math.inf) for h in host] or [math.inf]), 1),
+                host_total_gib=round(max([h.get("MemTotal", 0) for h in host] or [0]), 1),
+                dev_shm_used_gib_max=round(max([smp.get("dev_shm_used_gib") or 0 for smp in samples] or [0]), 1))
+
+
 def mean(vals):
     vals = [v for v in vals if isinstance(v, (int, float)) and not (isinstance(v, float) and math.isnan(v))]
     return sum(vals) / len(vals) if vals else None
@@ -176,12 +209,14 @@ def main() -> int:
         run = root / arm
         steps = read_steps(run)
         windows = phase_windows(run)
-        mem, foreign = per_phase(read_sampler(run), windows)
+        samples = read_sampler(run)
+        mem, foreign = per_phase(samples, windows)
         gate = json.loads((run / "gate.json").read_text()) if (run / "gate.json").is_file() else {}
         acc = json.loads((run / "acceptance.json").read_text()) if (run / "acceptance.json").is_file() else {}
         launch = json.loads((run / "launch.json").read_text()) if (run / "launch.json").is_file() else {}
         data[arm] = dict(steps=steps, mem=mem, foreign=foreign, gate=gate.get("verdict"), accept=acc.get("verdict"),
-                         final=launch.get("final"), pending=launch.get("pending", []))
+                         final=launch.get("final"), pending=launch.get("pending", []), host=host_tables(run, samples),
+                         engines=launch.get("engines"))
     cols = [c for c, _ in COLUMNS]
     with open(out / "steps.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -270,6 +305,19 @@ def main() -> int:
         for phase, m in sorted(data[arm]["mem"].items()):
             L.append(f"| {arm} | {phase} | {m['samples']} | {m['ours_mib_max']} | {m['card_used_mib_max']} | "
                      f"{m['ours_pss_gib_max']:.1f} | {m['host_available_gib_min']:.0f} |")
+    L += ["", f"## Host memory: Engram copies (one copy = {spec.ENGRAM_COPY_GIB} GiB)", "",
+          "| arm | engines | engine Engram GiB | copies | source | arm's PSS GiB max | arm's RSS GiB max | /dev/shm used "
+          "GiB max | host MemAvailable GiB min (of total) |", "|---|---|---|---|---|---|---|---|---|"]
+    for arm in arms:
+        h = data[arm]["host"]
+        segs = "; ".join(f"`{k[-48:]}` {v['gib']} GiB x {v['processes']} processes" for k, v in h["segments"].items())
+        src = (f"vLLM pinned offload, {h['native_ranks']} ranks x {h['native_gib_per_rank']} GiB" if h["native_ranks"]
+               else f"shared segments: {segs}" if segs else "none seen")
+        L.append(f"| {arm} | {data[arm]['engines']} | {h['engine_gib']} | {h['copies']} | {src} | {h['ours_pss_gib_max']} "
+                 f"| {h['ours_rss_gib_max']} | {h['dev_shm_used_gib_max']} | {h['host_available_gib_min']} "
+                 f"({h['host_total_gib']}) |")
+    with open(out / "host-memory.json", "w") as f:
+        json.dump({arm: data[arm]["host"] for arm in arms}, f, indent=1)
     L += ["", "## Foreign processes on the cards per phase (5 s samples)", "",
           "| arm | phase | user | card | command | samples | MiB max |", "|---|---|---|---|---|---|---|"]
     for arm in arms:

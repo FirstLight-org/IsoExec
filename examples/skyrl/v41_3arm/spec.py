@@ -38,6 +38,7 @@ ENGINE = dict(engines=2, tp=2, pp=1, dp=1, enable_expert_parallel=True, max_num_
               gpu_memory_utilization=0.5, kv_cache_memory_bytes=8 << 30)
 if __import__("os").environ.get("V41_ENGINES", "2") == "1":      # the recorded fallback layout
     ENGINE.update(engines=1, tp=4)
+ENGRAM_COPY_GIB = 188.83          # one host copy of the V4.1 Engram tables (the coordinator's figure)
 TRAINER = dict(tp=4, pp=1, dp=1, ep=4, etp=1, cp=1, sequence_parallel=True, mlp_chunks_for_training=64,
                gradient_accumulation_fusion=True, moe_router_bias_update_rate=0.0, remove_microbatch_padding=True,
                capture_max_tokens=1728)

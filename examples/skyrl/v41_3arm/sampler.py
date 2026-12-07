@@ -100,6 +100,8 @@ def shared_segments(pids):
             name = parts[5].strip()
             if not (name.startswith("/dev/shm/") or name.startswith("/memfd:") or name.endswith("(deleted)")):
                 continue
+            if name.startswith("/dev/zero"):       # anonymous shared memory (e.g. pinned host buffers): per process
+                name = f"/dev/zero pid {pid}"
             lo, hi = (int(x, 16) for x in parts[0].split("-"))
             sizes[name] = sizes.get(name, 0) + hi - lo
         for name, size in sizes.items():

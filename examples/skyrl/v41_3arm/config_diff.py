@@ -8,8 +8,9 @@
 
 Flattened per arm (rank 0 where a value is per rank): cfg.* (the driver's validated SkyRL config), wcfg.* (the trainer
 worker's own config), tc.* (the provider's built TransformerConfig), ddp.*, opt.* (built DDP and optimizer configs),
-params.*, switches.*, worker.* (worker class and resolved flags), engine.* (the engine core's VllmConfig),
-engine_worker.* (rank 0 engine worker), env.<trainer|engine_core|engine_worker>.* (process environments),
+params.*, switches.*, worker.* (worker class and resolved flags), engine.* (the first engine core's VllmConfig;
+engine.count and engine.cores_differ, the keys on which the arm's engines differ from each other, "none" expected),
+engine_worker.* (the first engine worker; engine_worker.differ likewise over all of them), env.<trainer|engine_core|engine_worker>.* (process environments),
 modules.<...>.* (where packages came from), launch.overrides (the overrides the launcher passed), prov.* (the provenance
 fields every arm must share).
 
@@ -93,7 +94,12 @@ def arm_values(run: Path) -> tuple[dict, dict]:
         flatten(e.get("environment"), "env.trainer", out)
         flatten(e.get("modules", {}).get("key"), "modules.trainer.key", out)
         out["modules.trainer.isoexec_count"] = e.get("modules", {}).get("isoexec_count")
-    cores = ev.kind("engine_kv_ready")
+    cores = sorted({c.get("pid"): c for c in ev.kind("engine_kv_ready")}.values(), key=lambda c: c.get("pid"))
+    out["engine.count"] = len(cores)
+    out["engine.cores_differ"] = asymmetry([c.get("vllm_config") for c in cores], "engine")
+    out["engine_worker.count"] = len(ev.workers())
+    out["engine_worker.differ"] = asymmetry([dict(environment=w.get("environment"), **{k: w.get(k) for k in (
+        "runner_cls", "model_cls", "model_file", "inner_model_cls")}) for w in ev.workers()], "engine_worker")
     if cores:
         flatten(cores[-1].get("vllm_config"), "engine", out)
         flatten(cores[-1].get("kv_cache"), "engine.kv_cache_built", out)
@@ -118,6 +124,18 @@ def arm_values(run: Path) -> tuple[dict, dict]:
         for field in SHARED:
             out[f"prov.{field}"] = dig(p, field)
     return out, launch
+
+
+def asymmetry(records: list, prefix: str) -> str:
+    """The non-volatile keys on which an arm's engines (or engine workers) differ from each other: none expected."""
+    flat = []
+    for r in records:
+        f = {}
+        flatten(r, prefix, f)
+        flat.append(f)
+    keys = sorted({k for f in flat for k in f if not re.fullmatch(spec.VOLATILE, k)
+                   and len({json.dumps(g.get(k), sort_keys=True, default=str) for g in flat}) > 1})
+    return ",".join(keys) or "none"
 
 
 def pending_keys(launch: dict) -> dict[str, str]:
@@ -230,6 +248,14 @@ def main() -> int:
                 classes[f"{x} vs {y}"] = dict(cls=cls, reason=reason)
                 counts[cls] = counts.get(cls, 0) + 1
         rows.append(dict(key=key, values=vals, classes=classes))
+    # Within an arm, its engines (and engine workers) must agree with each other: an asymmetry is class d.
+    for key in ("engine.cores_differ", "engine_worker.differ"):
+        odd = {arm: values[arm].get(key) for arm in arms if values[arm].get(key) not in ("none", None)}
+        if odd:
+            rows.append(dict(key=key, values={arm: values[arm].get(key) for arm in arms},
+                             classes={f"{arm} engines": dict(cls="d", reason="the arm's engines differ from each other")
+                                      for arm in odd}))
+            counts["d"] = counts.get("d", 0) + len(odd)
     bad = [r for r in rows if any(c["cls"] in ("c", "d") for c in r["classes"].values())]
     pend_rows = [r for r in rows if any(c["cls"] == "pending" for c in r["classes"].values())]
     verdict = "FAIL" if bad or (a.final and pend_rows) else "PASS"
