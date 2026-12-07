@@ -301,10 +301,12 @@ def landed(name: str, isoexec_root: str, skyrl_src: str) -> str | None:
 
 def compose(base: list[str], extra: list[str]) -> tuple[list[str], set[str]]:
     """``base`` with ``extra`` applied: "~KEY" drops base's KEY (SkyRL's CLI cannot delete a key, and IsoExec refuses
-    some transformer_config_kwargs keys at any value); any other item is appended and wins over the base value.
-    Returns the overrides and the dropped keys."""
+    some transformer_config_kwargs keys at any value); any other item replaces base's value of its key. Returns the
+    overrides (each key once) and the dropped keys."""
     dropped = {o[1:].partition("=")[0] for o in extra if o.startswith("~")}
-    return [o for o in base if o.partition("=")[0] not in dropped] + [o for o in extra if not o.startswith("~")], dropped
+    added = [o for o in extra if not o.startswith("~")]
+    replaced = {o.lstrip("+").partition("=")[0] for o in added}
+    return [o for o in base if o.lstrip("+").partition("=")[0] not in dropped | replaced] + added, dropped
 
 
 def arm_overrides(arm: str, pending: list[str]) -> list[str]:
