@@ -131,6 +131,9 @@ PENDING = {
                    ["trainer.remove_microbatch_padding=false"], ("trainer.remove_microbatch_padding", "runtime.thd")),
     "native-fq-gaf": (("native-fq",), "L3", "native fake quant does not work with gradient-accumulation fusion",
                       [f"{_TC}.gradient_accumulation_fusion=false"], ("trainer.gradient_accumulation_fusion",)),
+    "native-gaf": (NATIVE_ARMS, "L3", "stock native Megatron's ColumnParallelLinear refuses gradient-accumulation "
+                   "fusion without APEX's fused_weight_gradient_mlp_cuda, which the venv lacks",
+                   [f"{_TC}.gradient_accumulation_fusion=false"], ("trainer.gradient_accumulation_fusion",)),
 }
 
 
