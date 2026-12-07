@@ -250,8 +250,9 @@ Engram residual, FP32 head root).
   the engine's registered names, every global expert) into `VllmModel.start_weight_update` /
   `load_weights` / `finish_weight_update`.
 
-The six-layer run used token-disjoint EP4 at TP1. Placement admission rejects sequence and context
-parallelism for this model.
+The six-layer run used token-disjoint EP4 at TP1. Placement admission admits Megatron's sequence parallelism on the
+trainer at TP > 1, EP > 1 and PP = 1 (fb545c7b: every row bitwise the TP program's without it) and refuses context
+parallelism for this model (`admission.CONTEXT_PARALLEL`).
 
 ## Not yet in this package
 

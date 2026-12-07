@@ -58,7 +58,7 @@ The low-bit trainer keeps no derived copy of its codes on the device (IsoExec `c
 
 Deriving them per call costs time instead. Per rank and step at 4×8 (6 training microbatches, 40 layers, 12 experts), the trainer makes about 720 packs, 240 layer decodes and 720 `wo_a` operands. Timed one by one at the full model's sizes, they take about 0.55 s of device time when the host runs ahead of the device, and at most about 1.0 s when it does not. The trainer lane puts this at about 1 to 1.5 percent of the step. Logprobs, gradients, post-step parameters and the weight stream are bitwise those of the trainer that kept the copies. The measurements are in `docs/v41-lowbit-e2e.md` ("Trainer memory") and in the trainer lane's `analysis/transient_cost_new.json`.
 
-Activations are excluded. On the native three-layer slice (release layers 0, 1, 20 at EP4, ≤768 tokens per microbatch), the trainer's peak allocation was 84.03 GiB against 68.0 GiB of static buffers, about 16 GiB of dynamic memory. IsoExec recomputes each layer (full, uniform, one layer) and native recomputes selectively (MoE, mHC, layer norm), so IsoExec keeps fewer activations, with 22.9 GiB less room for them at 3×8 TP4. At TP4 IsoExec's attention, mHC and norms run on the TP group's replicated rows (no sequence parallelism), so its per-layer checkpoints are whole-microbatch tensors on every rank, while native's sequence parallelism splits them four ways. The full model's peak at 1,728 rows per microbatch is the first GPU measurement to take on the cluster: the trainer reports `policy/peak_mem_allocated_gb_max` every step, and the report includes it in the paper table.
+Activations are excluded. On the native three-layer slice (release layers 0, 1, 20 at EP4, ≤768 tokens per microbatch), the trainer's peak allocation was 84.03 GiB against 68.0 GiB of static buffers, about 16 GiB of dynamic memory. IsoExec recomputes each layer (full, uniform, one layer) and native recomputes nothing (`gradient_checkpointing=false`) until the static-memory work (lane L7) lands, so IsoExec keeps fewer activations, with 22.9 GiB less room for them at 3×8 TP4. Both arms run one MLP chunk (the declaration's `trainer.mlp_chunks_for_training`). At TP4 both arms run sequence parallelism (the declaration's `trainer.sequence_parallel`), so each rank's per-layer checkpoints hold its quarter of the microbatch's rows in either arm. The full model's peak at 1,728 rows per microbatch is the first GPU measurement to take on the cluster: the trainer reports `policy/peak_mem_allocated_gb_max` every step, and the report includes it in the paper table.
 
 ## Rollout on the same GPUs
 
@@ -100,7 +100,7 @@ It reads the release's header census (`isoexec/models/deepseek_v4_1_flash/tests/
 
 ## Open GPU measurements
 
-- The trainer's per-microbatch activation peak at 1,728 rows with each arm's recomputation on the full model, IsoExec's first (14.46 GiB of room); native's at TP4 with sequence parallelism needs the native TP port.
+- The trainer's per-microbatch activation peak at 1,728 rows with each arm's recomputation on the full model, IsoExec's first (14.46 GiB of room); native's at TP4 needs the native TP port; both arms run sequence parallelism.
 - What the asleep engine and the offloaded trainer leave on each GPU during rollout.
 - Peak HBM and host memory of the first full step on the allocation, from `policy/peak_mem_allocated_gb_max` and `memory/<host>.jsonl`.
 - The sustained read-plus-write rate of `ADAM_ROOT` on each node.
