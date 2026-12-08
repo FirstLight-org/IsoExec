@@ -444,7 +444,8 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
                        filesystem=run(["df", "-T", str(adam)]).splitlines()[-1:])
     except OSError as exc:
         storage.update(writable=False, error=str(exc))
-    marker = Path(run_dir) / "nodes" / socket.gethostname()
+    # nodes/<host>/ is also the watcher's directory (procs.json, contamination.jsonl): the marker is a file inside it.
+    marker = Path(run_dir) / "nodes" / socket.gethostname() / "marker"
     if os.environ.get(NODE_LOCAL_ENV) == "1":
         # Site without shared storage: every node's processes write the arm's per-process records under the node's
         # own copy of the run directory (gathered into the head's after the arm), so create them here first.
@@ -721,7 +722,7 @@ def cluster(args) -> int:
             if not busy or len(busy) != len(problems) or attempt * 15 >= args.wait_idle:
                 break
             time.sleep(15)         # the previous arm's processes may still be exiting
-        missing = [n["host"] for n in nodes if not (args.run / "nodes" / n["host"]).is_file()]
+        missing = [n["host"] for n in nodes if not (args.run / "nodes" / n["host"] / "marker").is_file()]
         if missing and os.environ.get(NODE_LOCAL_ENV) == "1":
             print(f"cluster warning: node-local RUN_ROOT ({NODE_LOCAL_ENV}=1); gather {missing}'s arm directories "
                   f"after the run", file=sys.stderr)
