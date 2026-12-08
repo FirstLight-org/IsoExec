@@ -11,6 +11,8 @@ block sizes, warps, stages, and grid order do not perturb the K-order.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -384,6 +386,25 @@ def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
     return (m_leaves in (1, 2, 4, 8) and leaf_k % seg.EXECUTION_ALIGN == 0 and sm90.available())
 
 
+def _sm90seg_planned(M: int, N: int, k_local: int, m_leaves: int, out: torch.Tensor, leaf_dtype) -> bool:
+    """Whether ``mm_sm90`` has a measured plan for this call that the Triton schedules do not beat: the bf16 root
+    of FP32 leaves at TP1 (``ops.choose_root_config``), or an FP32 node at M >= ``ops.LARGE_M``."""
+    if leaf_dtype != torch.float32 or M == 0 or out.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    return _sm90_plan_covers(M, N, k_local, m_leaves, out.dtype == torch.bfloat16)
+
+
+@functools.lru_cache(maxsize=4096)
+def _sm90_plan_covers(M: int, N: int, k_local: int, m_leaves: int, bf16_root: bool) -> bool:
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    if bf16_root:
+        return getattr(sm90, "choose_root_config", lambda *a: None)(M, N, m_leaves, k_local) is not None
+    if M >= getattr(sm90, "LARGE_M", 1 << 62):
+        return sm90._large_node_plan(M, N, m_leaves, k_local // m_leaves) is not None
+    return False
+
+
 def _on_sm100() -> bool:
     """Whether the leaf tree is produced on Blackwell, where the segment-tree GEMM is its one producer."""
     try:
@@ -671,6 +692,11 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
         out.dtype,
         leaf_dtype,
     )
+    if _sm90seg_planned(x.shape[0], w.shape[0], x.shape[1], m_leaves, out, leaf_dtype) and _sm90seg_ok(m_leaves, leaf_k):
+        # A measured sm90 plan covers this exact call (the TP1 bf16 root, or an FP32 node at M >= LARGE_M): nothing
+        # to time, and the choice reads M, N, K only, so every process picks the same schedule. Not cached: the
+        # cache is keyed by an M bucket that also holds sizes this rule does not cover.
+        return "sm90seg"
     hit = _SCHED_CACHE.get(key)
     if hit is not None:
         return hit

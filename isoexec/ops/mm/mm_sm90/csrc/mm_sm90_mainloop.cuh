@@ -71,6 +71,12 @@ struct SegTreeMainloop : Base {
     return p;
   }
 
+  // The stash bypasses L1 (.cg): it is reread once, by its writer, a few segments later.
+  CUTLASS_DEVICE static void stash_store(float* p, float a, float b, float c, float d) {
+    __stcg(reinterpret_cast<float4*>(p), make_float4(a, b, c, d));
+  }
+  CUTLASS_DEVICE static float4 stash_load(float const* p) { return __ldcg(reinterpret_cast<float4 const*>(p)); }
+
   template <class Frg>
   CUTLASS_DEVICE static void round_bf16(Frg& f) {
     CUTLASS_PRAGMA_UNROLL
@@ -172,7 +178,7 @@ struct SegTreeMainloop : Base {
                   float const* src = level_ptr(l);
                   CUTLASS_PRAGMA_UNROLL
                   for (int i = 0; i < kFrag; i += 4) {
-                    float4 v = __ldcg(reinterpret_cast<float4 const*>(src + ((i / 4) * kThreads + thread_idx) * 4));
+                    float4 v = stash_load(src + ((i / 4) * kThreads + thread_idx) * 4);
                     accum(i) = __fadd_rn(v.x, accum(i));
                     accum(i + 1) = __fadd_rn(v.y, accum(i + 1));
                     accum(i + 2) = __fadd_rn(v.z, accum(i + 2));
@@ -193,8 +199,8 @@ struct SegTreeMainloop : Base {
                     float* dst = level_ptr(l);
                     CUTLASS_PRAGMA_UNROLL
                     for (int i = 0; i < kFrag; i += 4) {
-                      __stcg(reinterpret_cast<float4*>(dst + ((i / 4) * kThreads + thread_idx) * 4),
-                             make_float4(accum(i), accum(i + 1), accum(i + 2), accum(i + 3)));
+                      stash_store(dst + ((i / 4) * kThreads + thread_idx) * 4, accum(i), accum(i + 1), accum(i + 2),
+                                  accum(i + 3));
                     }
                   }
                   filled |= (1u << l);

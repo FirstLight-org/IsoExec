@@ -349,9 +349,10 @@ def _large_node_plan(M: int, N: int, m: int, leaf_k: int) -> str | None:
     if leaf_k % seg.SEGMENT_ALIGN:
         return None
     if m == 1:
-        return "co_128x128_f32@s4r0"
+        # long leaves amortise the 2-CTA cluster's 128x256 tiles; short ones are store-bound on 128x128
+        return "co_128x256_f32" if leaf_k >= 768 else "co_128x128_f32@s2r0"
     if m == 2:
-        return "co_128x128_t1_f32"
+        return "co_128x128_t1_f32@s4r0" if leaf_k >= 2048 else "co_128x128_t1_f32"
     if m == 4:
         return "co_128x128_t2s1_f32@s4r0"
     return None
@@ -360,13 +361,14 @@ def _large_node_plan(M: int, N: int, m: int, leaf_k: int) -> str | None:
 def choose_node_config(M: int, N: int, m: int, K: int = 0, leaf_dtype: torch.dtype = torch.bfloat16) -> str:
     """The NODE plan. Speed only: tuned table first, then a rule from the Qwen3.8 sweeps."""
     leaf_k = K // m if K else 0
-    hit = seg.tuned_config("node", (K, N, leaf_k), M) if K else None
-    if hit is not None and _node_plan_ok(hit, m, leaf_dtype, leaf_k):
-        return hit
     if leaf_dtype is torch.float32 and M >= LARGE_M and K:
+        # measured past the tuned table's grid (which stops at M = 2048 and extrapolates its last row)
         big = _large_node_plan(M, N, m, leaf_k)
         if big is not None:
             return big
+    hit = seg.tuned_config("node", (K, N, leaf_k), M) if K else None
+    if hit is not None and _node_plan_ok(hit, m, leaf_dtype, leaf_k):
+        return hit
     if m > 1 and K and leaf_k % seg.SEGMENT_ALIGN:
         # partial K blocks: each leaf runs as its own batch
         return SPLIT_PREFIX + (("co_128x128_f32" if M > 64 else "ws_64x64_f32") if leaf_dtype is torch.float32
