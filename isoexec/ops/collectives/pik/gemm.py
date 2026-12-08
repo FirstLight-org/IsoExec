@@ -368,14 +368,23 @@ def sm90_node_dtype(m_leaves: int, leaf_dtype) -> torch.dtype:
     return torch.bfloat16 if (m_leaves == 1 and leaf_dtype == torch.bfloat16) else torch.float32
 
 
+#: Where the sm90 producer's static decode-node plan is served without a race (measured on H100 at the RL
+#: row-parallel sites: there it is at least as fast as every admitted Triton schedule). Outside it -- larger M,
+#: or leaves narrower than this (the 35B shared-expert fc2 at TP 2/4, leaf_k = 64) -- the admitted schedules
+#: are still raced as before; they all produce the same bits.
+_SM90_STATIC_NODE_M_MAX = 256
+_SM90_STATIC_NODE_MIN_LEAF_K = 256
+
+
 def _sm90_decode_node(M: int, m_leaves: int, leaf_k: int, leaf_dtype, out_dtype) -> bool:
-    """FP32 leaves, an FP32 node (a rank's wire plane), m in (2, 4), whole-K-block leaves, M in the decode range
-    of ``mm_sm90.ops.DECODE_NODE_M_MAX``: the shapes whose sm90 plan is the static decode-node table."""
-    from isoexec.ops.mm.mm_sm90 import ops as sm90
+    """FP32 leaves, an FP32 node (a rank's wire plane), m in (2, 4), leaves of whole K blocks at least
+    ``_SM90_STATIC_NODE_MIN_LEAF_K`` wide, M <= ``_SM90_STATIC_NODE_M_MAX``: shapes whose schedule is the sm90
+    producer with its static decode-node plan (``mm_sm90.ops.choose_node_config``)."""
     from isoexec.ops.mm.mm_sm90 import segments as seg
 
     return (leaf_dtype == torch.float32 and out_dtype == torch.float32 and m_leaves in (2, 4)
-            and leaf_k % seg.SEGMENT_ALIGN == 0 and M <= sm90.DECODE_NODE_M_MAX)
+            and leaf_k % seg.SEGMENT_ALIGN == 0 and leaf_k >= _SM90_STATIC_NODE_MIN_LEAF_K
+            and M <= _SM90_STATIC_NODE_M_MAX)
 
 
 def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:

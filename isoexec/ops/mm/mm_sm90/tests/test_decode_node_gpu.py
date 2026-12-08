@@ -7,7 +7,7 @@ FP32 partials, the adjacent FP32 tree, one BF16 rounding at the root. Checked he
   bits of the oracle (``reference.segtree`` with the Triton chain leaf) -- so engine TP == trainer TP;
 * independent(m): a row's bits do not depend on M or on the other rows (row alone, and inside batches of
   several sizes, odd ones included);
-* repeat-run bitwise, and a static schedule: the decode plan is chosen without timing anything;
+* repeat-run bitwise, and a static schedule where the sm90 decode-node plan serves (no run-time race);
 * bound schedule == ``schedule_policy`` (via ``segments.schedule``): 8 leaves of K / 8, G = 1, tree merge.
 """
 
@@ -74,15 +74,22 @@ def _tp_result(pik, x, w, K, tp):
 
 @pytest.fixture
 def no_timing(monkeypatch):
-    """The decode schedule is static: any wall-clock race or admission run during these calls fails the test."""
+    """Records every shape whose schedule was raced (admitted + timed) at run time. Inside the static region
+    (pik.gemm._sm90_decode_node) none may be: the schedule there is a function of the shape."""
     from isoexec.ops.collectives.pik import gemm as pg
 
-    def _refuse(*a, **k):
-        raise AssertionError("a schedule was timed/admitted at run time")
+    raced = []
+    admit = pg._admit_schedules
 
-    monkeypatch.setattr(pg, "_bench_schedules", _refuse)
-    monkeypatch.setattr(pg, "_admit_schedules", _refuse)
+    def _record(x, w, out, leaf_k, m_leaves, cands, leaf_dtype):
+        raced.append((x.shape[0], leaf_k, m_leaves))
+        if pg._sm90_decode_node(x.shape[0], m_leaves, leaf_k, leaf_dtype, out.dtype):
+            raise AssertionError(f"a static-region shape was raced: M={x.shape[0]} leaf_k={leaf_k} m={m_leaves}")
+        return admit(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
+
+    monkeypatch.setattr(pg, "_admit_schedules", _record)
     monkeypatch.setattr(pg, "_SCHED_CACHE", {})
+    pg._raced = raced
     return pg
 
 
@@ -97,8 +104,10 @@ def test_every_tp_equals_the_oracle_at_every_decode_M(pik, no_timing, N, K):
         for M in MS:
             got, rank0 = _tp_result(pik, x[:M], w, K, tp)
             assert torch.equal(_bits(got), _bits(oracle[:M])), (N, K, tp, M)
-            # the schedule is the sm90 producer's static plan, not a raced one
-            assert set(no_timing._SCHED_CACHE.values()) <= {"sm90seg"}, no_timing._SCHED_CACHE
+            # inside the static region the schedule is the sm90 producer's plan, not a raced one
+            if no_timing._sm90_decode_node(M, D_MAX // tp, K // D_MAX, torch.float32, torch.float32):
+                assert all(v == "sm90seg" for k, v in no_timing._SCHED_CACHE.items()
+                           if k[0] == 1 << max(0, (M - 1).bit_length()) and k[2] == K // D_MAX), M
             # repeat-run bitwise
             again, rank0b = _tp_result(pik, x[:M], w, K, tp)
             assert torch.equal(_bits(again), _bits(got)) and torch.equal(_bits(rank0b), _bits(rank0)), (tp, M)
