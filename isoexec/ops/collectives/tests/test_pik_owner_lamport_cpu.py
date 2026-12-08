@@ -3,7 +3,7 @@
 
 Decidable without a GPU:
   * the kernel's tree is the same recursion as the barrier owner kernel (pik.plan.combine_order);
-  * the epilogue is norms_sm90 ``add_rms_fwd``'s program, statement for statement (lane chain, butterfly,
+  * the epilogue is norms_sm90 ``rms_fwd<RES=true>``'s program, statement for statement (lane chain, butterfly,
     rstd, (1 + w) weight, output product, RNE packing) -- and nothing else in the kernel does float arithmetic;
   * nothing touches memory before ``griddepcontrol.wait`` (PDL is schedule-only);
   * the sentinel is the all-ones pattern and a wire element equal to it is sent as the canonical NaN;
@@ -74,10 +74,12 @@ def test_float_arithmetic_is_confined_to_the_tree_join_and_norm():
             assert re.search(r"__f(add|mul)_rn|tree<", stmt) or "=" in stmt and "+" not in stmt.split("=", 1)[1], stmt
 
 
-def test_epilogue_is_add_rms_fwd_program():
-    ref = _fn_body(NORM_FWD, "add_rms_fwd(")
-    # residual join: one fp32 add of the widened bf16 operands, one RNE pack
-    assert "a[j] = __fadd_rn(a[j], b[j]);" in ref
+def test_epilogue_is_rms_fwd_program():
+    ref = _fn_body(NORM_FWD, "\nrms_fwd(")
+    # residual join: one fp32 add of the widened bf16 operands, one RNE pack. norms_sm90 issues it as
+    # add.rn.bf16x2, which is that single rounding on every operand pair (exhaustive check;
+    # norms_sm90/tests/test_gated_all_gates_gpu.py re-checks every special class)
+    assert "hp[k] = join8(hp[k], ra[k]);" in ref and 'asm("add.rn.bf16x2 %0, %1, %2;"' in NORM_FWD
     assert "x[l] = __fadd_rn(x[l], r8[l]);" in CODE
     # lane chain over k ascending, j ascending, on the widened bf16 h
     assert "acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));" in ref
@@ -88,7 +90,9 @@ def test_epilogue_is_add_rms_fwd_program():
     assert "for (int s = kLanes >> 1; s > 0; s >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, s));" \
         in CODE
     # rstd
+    # (norms_sm90 multiplies by 1/N for a power-of-two N: an exact scaling, the same rounding as div.rn)
     assert "__frsqrt_rn(__fadd_rn(__fdiv_rn(ssq, float(n)), eps))" in NORM_COMMON
+    assert "return __frsqrt_rn(__fadd_rn(__fmul_rn(ssq, 1.f / float(N)), eps));" in NORM_COMMON
     assert "__frsqrt_rn(__fadd_rn(__fdiv_rn(acc, float(a.N)), a.eps))" in CODE
     # weight: (1 + w) in mode 2, plain w otherwise; output (v * rs) * g
     assert "g[j] = __fadd_rn(1.f, g[j]);" in NORM_FWD and "g[j] = __fadd_rn(1.f, g[j]);" in CODE

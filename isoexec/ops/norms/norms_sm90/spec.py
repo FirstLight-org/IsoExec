@@ -20,6 +20,16 @@ GATED_IMPL = "sm90_gated_v1"
 ADD_RMS_IMPL = "sm90_add_rms_v1"
 _SM90 = frozenset({"sm90"})
 
+#: The forward sum-of-squares reducer's hardware specification under ``isoexec.ops.schedule_policy``
+#: (rule 3), shared by the RMS, fused add + RMS and gated out-norm forwards. ``block`` is the exact block (one
+#: 16-byte bf16 leaf); no ``min_segment``, ``max_segments`` or ``occupancy`` is declared, so the policy gives
+#: one segment per row (G = 1, S = width); ``accumulators`` = 32 (one per lane of a warp) gives
+#: ``policy.lanes(32)`` = 32 lanes, of which a segment runs the largest power of two dividing S / block.
+#: ``schedule.py`` states the DAG from this and ``tests/test_schedule_policy_cpu.py`` checks the kernels' plan
+#: against it. The execution plans (narrow / wide / staged, rows per lane group) do not enter it.
+RMS_REDUCER = {"block": 8, "min_segment": None, "max_segments": None, "occupancy": None, "accumulators": 32}
+GATED_REDUCER = RMS_REDUCER
+
 # Hazards the battery EXERCISES (tests/README.md maps each to its test and witness).
 HAZARDS = (
     "null_lane",

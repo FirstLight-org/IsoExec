@@ -1,6 +1,6 @@
 // Owner tree all-reduce, Lamport protocol, with an optional fused residual-add + RMSNorm epilogue.
 //
-// ARITHMETIC (identical to owner_allreduce.cu's `reduce_vec` and to norms_sm90's `add_rms_fwd`; nothing here
+// ARITHMETIC (identical to owner_allreduce.cu's `reduce_vec` and to norms_sm90's `rms_fwd<RES=true>`; nothing here
 // chooses a rounding):
 //   root[e] = round_root( tree(op[0], ..., op[W*C-1]) )      op[r*C + j] = float(plane j of rank r at e)
 //     the balanced binary tree over W*C operands in ascending index order, LEFT operand = lower indices, every
@@ -11,7 +11,7 @@
 //     lane l chain: acc = +0; for k in [0,K), j in [0,8): acc = add.rn(acc, mul.rn(v, v)), v = float(h[k*256 + 8l + j])
 //     butterfly s = 16..1: acc = add.rn(acc, shfl_xor(acc, s));  rs = frsqrt_rn(add.rn(div.rn(acc, N), eps))
 //     y[c]   = rn_bf16( mul.rn(mul.rn(v, rs), g) ),  g = w (MODE 1) | add.rn(1, w) (MODE 2)
-//   which is exactly what `aten.add` of the bf16 root and the residual followed by `add_rms_fwd` computes.
+//   which is exactly what `aten.add` of the bf16 root and the residual followed by `rms_fwd<RES=true>` computes.
 //
 // PROTOCOL (Lamport: the data is the flag). Every receive buffer is pre-filled with an all-ones byte pattern,
 // the SENTINEL: bf16 0xFFFF / fp32 0xFFFFFFFF, both NaNs with a payload. A consumer spins on each 16-byte
@@ -273,7 +273,7 @@ struct Kern {
       root[l] = tree<0, NOP, NOP>(t);
     }
     if constexpr (EPI == EPI_ADD_RMS) {
-      // root rounded once to bf16 (the row-parallel output), then the residual join of add_rms_fwd.
+      // root rounded once to bf16 (the row-parallel output), then the residual join of rms_fwd<RES=true>.
       uint4 rp[1];
       pack8<__nv_bfloat16>(rp, root);
       float x[8], r8[8];
@@ -288,7 +288,7 @@ struct Kern {
     }
   }
 
-  // add_rms_fwd's per-row program for one row, by one warp, on the row's finished h at `src` (shared memory
+  // rms_fwd<RES=true>'s per-row program for one row, by one warp, on the row's finished h at `src` (shared memory
   // or `out`). Chunks are loaded kB at a time ahead of the chain; the chain order is unchanged (k ascending,
   // j ascending), as are the fold, rstd and output product.
   static constexpr int kB = 8;

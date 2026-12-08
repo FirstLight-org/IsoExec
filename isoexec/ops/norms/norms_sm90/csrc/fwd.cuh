@@ -51,7 +51,7 @@ constexpr int KW_REG = 8;
 
 // h = rn_bf16(add.rn.f32(x, r)) for eight packed bf16 pairs, as add.rn.bf16x2: one rounding of the
 // exact sum, which equals the fp32 add followed by the bf16 round for every one of the 2^32 operand
-// pairs (checked exhaustively; tests/test_join_bitwise_gpu.py re-checks a sample and every special).
+// pairs (checked exhaustively; tests/test_gated_all_gates_gpu.py re-checks every special class).
 __device__ __forceinline__ uint32_t join2(uint32_t a, uint32_t b) {
   uint32_t h;
   asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(h) : "r"(a), "r"(b));

@@ -664,7 +664,7 @@ def tree_all_reduce_routed(partial: torch.Tensor, group, out, root_dtype):
 # learns its operands have landed: the data is the flag (receive buffers pre-filled with an all-ones NaN
 # sentinel, three rotating generations advanced in-kernel), so a site is ONE launch with no barrier round trips,
 # launched with programmatic dependent launch. Optionally the kernel also runs the residual join + RMSNorm of
-# the norm that consumes the row-parallel output (norms recipe v1, exactly ``norms_sm90.add_rms_fwd``'s per-row
+# the norm that consumes the row-parallel output (norms recipe v1, exactly ``norms_sm90.rms_fwd<RES=true>``'s per-row
 # program), so the decode site "o_proj/fc2 reduction -> h += root -> norm(h)" is one kernel instead of two.
 # Every (protocol, world, planes, dtypes, branch, epilogue) class is admitted by a group-agreed bit compare
 # against the legacy path (+ the bound unfused add+norm) on live operands before use, like the classes above.
