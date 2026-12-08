@@ -155,9 +155,11 @@ bind_schedule()
 def num_leaves(p, seg: int, L: int, C: int = 1):
     """Leaves of a row at logical position p >= 0 (csrc/fwd/params.h num_leaves): segments of seg keys, each
     split into L interleaved lanes of C-pair lane blocks; a lane with no block is no leaf. Works on numpy arrays."""
+    nseg = p // seg + 1
+    if L == 1:
+        return nseg  # one lane: a leaf is a segment
     import numpy as np
 
-    nseg = p // seg + 1
     rest = (p + PAIR) // PAIR - (nseg - 1) * (seg // PAIR)
     n = (nseg - 1) * L + np.minimum(L, (rest + C - 1) // C)
     return int(n) if isinstance(p, int) else n
