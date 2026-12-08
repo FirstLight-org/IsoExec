@@ -23,6 +23,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda/warp>
+#include <cstdlib>
 #include <optional>
 #include <vector>
 
@@ -138,6 +139,149 @@ __global__ void qknorm_fwd(const T *q, const T *k, T *qo, T *ko, const W *wq,
       wr2(dst + 2 * u, n0, n1);
     }
   }
+}
+
+// The same forward, one warp per (token, head) row (bf16 operands): lane l owns the E = d/32
+// contiguous elements [E*l, E*l + E), a complete subtree of the balanced tree, so the tree is the
+// in-lane adjacent levels and then warp_tree's ascending offsets -- every add of qknorm_fwd, in its
+// place. All operands of the row (x, the rotation partner's x, both gains, cos/sin) are loaded
+// before the reduction, with 16-byte loads; outputs are written with one store per lane. Rows,
+// warps per CTA and load widths are execution choices only.
+template <int E>
+__device__ __forceinline__ void ld_bf16(const __nv_bfloat16 *p, float *v) {
+  if constexpr (E == 8) {
+    uint4 q = *reinterpret_cast<const uint4 *>(p);
+    const uint32_t u[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[2 * i] = __uint_as_float(u[i] << 16);
+      v[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+    }
+  } else if constexpr (E == 4) {
+    uint2 q = *reinterpret_cast<const uint2 *>(p);
+    v[0] = __uint_as_float(q.x << 16); v[1] = __uint_as_float(q.x & 0xffff0000u);
+    v[2] = __uint_as_float(q.y << 16); v[3] = __uint_as_float(q.y & 0xffff0000u);
+  } else {
+    uint32_t q = *reinterpret_cast<const uint32_t *>(p);
+    v[0] = __uint_as_float(q << 16); v[1] = __uint_as_float(q & 0xffff0000u);
+  }
+}
+
+template <int E>
+__device__ __forceinline__ void st_bf16(__nv_bfloat16 *p, const float *v) {
+  uint32_t u[E / 2];
+#pragma unroll
+  for (int i = 0; i < E / 2; ++i) {
+    __nv_bfloat162 t = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+    u[i] = *reinterpret_cast<uint32_t *>(&t);
+  }
+  if constexpr (E == 8)
+    *reinterpret_cast<uint4 *>(p) = make_uint4(u[0], u[1], u[2], u[3]);
+  else if constexpr (E == 4)
+    *reinterpret_cast<uint2 *>(p) = make_uint2(u[0], u[1]);
+  else
+    *reinterpret_cast<uint32_t *>(p) = u[0];
+}
+
+template <class W, int E, bool ZC>
+__device__ __forceinline__ void gains(const W *w, float *g) {
+  if constexpr (std::is_same_v<W, float>) {
+#pragma unroll
+    for (int i = 0; i < E; i += 2) {
+      float2 v = *reinterpret_cast<const float2 *>(w + i);
+      g[i] = v.x;
+      g[i + 1] = v.y;
+    }
+  } else {
+    ld_bf16<E>(w, g);
+  }
+  if constexpr (ZC) {
+#pragma unroll
+    for (int i = 0; i < E; ++i)
+      g[i] = __fadd_rn(1.f, g[i]);
+  }
+}
+
+template <class W, bool ZC, int E, bool MROPE>
+__global__ void __launch_bounds__(128)
+qknorm_fwd_warp(const __nv_bfloat16 *q, const __nv_bfloat16 *k, __nv_bfloat16 *qo, __nv_bfloat16 *ko,
+                const W *wq, const W *wk, float *inv_out, const __grid_constant__ Rows rq,
+                const __grid_constant__ Rows rk, const __grid_constant__ Positions P, int rot,
+                int64_t nrows, float eps) {
+  constexpr int D = 32 * E;
+  const int heads = rq.heads + rk.heads;
+  const int lane = threadIdx.x & 31;
+  int64_t row = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (row >= nrows)
+    return; // whole warps only: the row is warp-uniform
+  const int64_t t = row / heads;
+  const int h = int(row - t * heads);
+  const bool isq = h < rq.heads;
+  const int hh = isq ? h : h - rq.heads;
+  const __nv_bfloat16 *src = isq ? q + t * rq.s0 + hh * rq.s1 : k + t * rk.s0 + hh * rk.s1;
+  const W *wt = isq ? wq : wk;
+  const int p0 = E * lane, half = rot / 2;
+  const bool rot_lo = p0 < half, rot_hi = p0 >= half && p0 < rot;
+  const int pp = rot_lo ? p0 + half : p0 - half; // the rotation partner's first element
+  float x[E], g[E], xp[E], gp[E], c[E], sn[E];
+  const bool rotates = rot_lo || rot_hi;
+  const int j0 = rot_lo ? p0 : pp; // the pair index: cos_j, sin_j of the lower element
+  ld_bf16<E>(src + p0, x);
+  gains<W, E, ZC>(wt + p0, g);
+  if (rotates) {
+    ld_bf16<E>(src + pp, xp);
+    gains<W, E, ZC>(wt + pp, gp);
+  }
+  if (rotates) {
+    if constexpr (MROPE) {
+#pragma unroll
+      for (int e = 0; e < E; ++e) {
+        const float *r = table_row<MROPE>(P, t, j0 + e, rot);
+        c[e] = r[j0 + e];
+        sn[e] = r[half + j0 + e];
+      }
+    } else { // one row for every column: E contiguous cos and sin values (j0 is a multiple of E)
+      const float *r = table_row<MROPE>(P, t, j0, rot);
+#pragma unroll
+      for (int e = 0; e < E; e += 2) {
+        const float2 cc = *reinterpret_cast<const float2 *>(r + j0 + e);
+        const float2 ss2 = *reinterpret_cast<const float2 *>(r + half + j0 + e);
+        c[e] = cc.x; c[e + 1] = cc.y; sn[e] = ss2.x; sn[e + 1] = ss2.y;
+      }
+    }
+  }
+  // the balanced tree: in-lane levels over the E leaves, then ascending offsets across lanes
+  float a[E];
+#pragma unroll
+  for (int e = 0; e < E; ++e)
+    a[e] = __fmul_rn(x[e], x[e]);
+#pragma unroll
+  for (int span = 1; span < E; span *= 2)
+#pragma unroll
+    for (int e = 0; e + span < E; e += 2 * span)
+      a[e] = __fadd_rn(a[e], a[e + span]);
+  float ss = __shfl_sync(0xffffffffu, warp_tree(a[0], lane), 0);
+  // ss / D by a power of two is exact scaling: mul.rn by 1/D rounds the same real value as div.rn
+  const float inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fmul_rn(ss, 1.f / float(D)), eps)));
+  if (inv_out && lane == 0)
+    inv_out[t * heads + h] = inv;
+  float y[E];
+#pragma unroll
+  for (int e = 0; e < E; ++e)
+    y[e] = __fmul_rn(__fmul_rn(x[e], inv), g[e]);
+  if (rotates) {
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      const float m = __fmul_rn(__fmul_rn(xp[e], inv), gp[e]);
+      float lo, hi;
+      if (rot_lo)
+        rotate(y[e], m, c[e], sn[e], lo, hi), y[e] = lo;
+      else
+        rotate(m, y[e], c[e], sn[e], lo, hi), y[e] = hi;
+    }
+  }
+  __nv_bfloat16 *dst = isq ? qo + t * rq.o0 + hh * rq.o1 : ko + t * rk.o0 + hh * rk.o1;
+  st_bf16<E>(dst + p0, y);
 }
 
 // dn = R(-theta) dy on rotated lanes, dy elsewhere; xh = x*inv; dxh = dn*g;
@@ -349,6 +493,27 @@ bool qk_ok(const at::Tensor &q, const at::Tensor &k, const at::Tensor &wq,
                   positions_ok(*positions, q) && rot > 0 && rot % 4 == 0 &&
                   rot <= d && mrope_mask_extent_ok(rot, m1, m2, positions->dim())));
 }
+// The one-warp-per-row forward applies to bf16 operands whose rows are 16-byte aligned and whose
+// rotation partner sits a whole number of lanes away. An execution choice: both plans are the same
+// arithmetic. ``ISOEXEC_ROPE_SM90_QK_WARP=0`` keeps the per-row CTA plan (tests compare the two).
+bool warp_plan(const at::Tensor &q, const at::Tensor &k, const at::Tensor &wq, const at::Tensor &wk,
+               int64_t rot) {
+  static const bool off = [] {
+    const char *e = std::getenv("ISOEXEC_ROPE_SM90_QK_WARP");
+    return e && e[0] == '0';
+  }();
+  if (off || q.scalar_type() != at::kBFloat16)
+    return false;
+  const int64_t d = q.size(2), E = d / 32;
+  auto al = [](const at::Tensor &t) {
+    return uintptr_t(t.data_ptr()) % 16 == 0 && (t.stride(0) * 2) % 16 == 0 && (t.stride(1) * 2) % 16 == 0 &&
+           t.stride(2) == 1;
+  };
+  const int64_t wbytes = wq.element_size() * E;
+  return al(q) && al(k) && uintptr_t(wq.data_ptr()) % 16 == 0 && uintptr_t(wk.data_ptr()) % 16 == 0 &&
+         wbytes % 4 == 0 &&
+         (rot == 0 || (rot / 2) % E == 0);
+}
 } // namespace
 
 // {qo, ko, inv} or {} when not scheduled. inv [T, Hq+Hk] fp32 when requested.
@@ -384,6 +549,28 @@ qknorm_rope_forward(const at::Tensor &q_in, const at::Tensor &k_in,
   auto stream = at::cuda::getCurrentCUDAStream();
   const bool w32 = wq.scalar_type() == at::kFloat;
   float eps32 = float(eps);
+  if (warp_plan(q, k, wq, wk, rot)) {
+    const int64_t nrows = T * int64_t(hq + hk);
+    const int E = int(q.size(2) / 32);
+    const int rpc = 4; // rows (warps) per CTA
+    const dim3 g2(unsigned((nrows + rpc - 1) / rpc));
+#define WARP(WW, ZC, EE, MR)                                                   \
+  qknorm_fwd_warp<WW, ZC, EE, MR><<<g2, 32 * rpc, 0, stream>>>(                     \
+      ptr<const __nv_bfloat16>(q), ptr<const __nv_bfloat16>(k),                \
+      ptr<__nv_bfloat16>(qo), ptr<__nv_bfloat16>(ko), ptr<const WW>(wq),       \
+      ptr<const WW>(wk), ptr<float>(inv), rq, rk, P, int(rot), nrows, eps32)
+#define WARP_MR(WW, ZC, EE)                                                    \
+  do { if (mrope) WARP(WW, ZC, EE, true); else WARP(WW, ZC, EE, false); } while (0)
+#define WARP_E(WW, ZC)                                                         \
+  do { if (E == 8) WARP_MR(WW, ZC, 8); else if (E == 4) WARP_MR(WW, ZC, 4); else WARP_MR(WW, ZC, 2); } while (0)
+    if (w32) { if (zero_centered) WARP_E(float, true); else WARP_E(float, false); }
+    else { if (zero_centered) WARP_E(__nv_bfloat16, true); else WARP_E(__nv_bfloat16, false); }
+#undef WARP_E
+#undef WARP_MR
+#undef WARP
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {qo, ko, inv};
+  }
 #define FWD(TT, WW, ZC, L)                                                     \
   qknorm_fwd<TT, WW, ZC, L, MR><<<grid, 128, 0, stream>>>(                     \
       ptr<const TT>(q), ptr<const TT>(k), ptr<TT>(qo), ptr<TT>(ko),            \

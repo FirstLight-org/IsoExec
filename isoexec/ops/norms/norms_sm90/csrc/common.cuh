@@ -93,6 +93,38 @@ __device__ __forceinline__ float warp_fold(float acc, int L) {
   return acc;
 }
 
+// silu(z) = div.rn(z, add.rn(1, expf(-z))) for C bf16 gates of one lane, without the branches of the
+// general div.rn on the common path: for d = add.rn(1, expf(-z)) < 2^126 and z not +-0 or +inf, the
+// quotient from the refined ftz reciprocal (two fma) and one correction (two fma) is the correctly
+// rounded quotient; every other gate (z <= -87.5, -inf, +-0, +inf, NaN) is divided by div.rn itself on
+// a warp-uniform rare path. Equal to __fdiv_rn bit for bit on all 65536 bf16 gate values (checked
+// exhaustively; tests/test_gated_all_gates_gpu.py runs the kernel on every one of them).
+template <int C>
+__device__ __forceinline__ void silu_bf16_gates(float *s) {
+  float d[C];
+  bool any = false;
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+    const float z = s[c];
+    d[c] = __fadd_rn(1.f, expf(-z));
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d[c]));
+    const float t = __fmaf_rn(-d[c], r, 1.f), rr = __fmaf_rn(t, r, r);
+    const float q = __fmul_rn(z, rr);
+    s[c] = __fmaf_rn(__fmaf_rn(-d[c], q, z), rr, q);
+    any |= !(d[c] < 0x1p126f) || z == 0.f || z == __int_as_float(0x7f800000);
+    d[c] = z; // keep z for the rare path (d is recomputed there)
+  }
+  if (__any_sync(0xffffffffu, any)) {
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const float z = d[c], dd = __fadd_rn(1.f, expf(-z));
+      if (!(dd < 0x1p126f) || z == 0.f || z == __int_as_float(0x7f800000))
+        s[c] = __fdiv_rn(z, dd);
+    }
+  }
+}
+
 // rstd = rsqrt(ssq / N + eps): correctly rounded divide, add and reciprocal square root.
 __device__ __forceinline__ float inv_rms(float ssq, int n, float eps) {
   return __frsqrt_rn(__fadd_rn(__fdiv_rn(ssq, float(n)), eps));

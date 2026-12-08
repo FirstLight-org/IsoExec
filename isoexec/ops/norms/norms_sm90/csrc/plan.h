@@ -37,6 +37,39 @@ inline Lanes bwd_lanes(int64_t n) {
 // arithmetic. Narrow rows pack 8 rows into a 128-thread CTA once there are enough of them.
 inline int fwd_threads(Lanes l, int64_t rows) { return l.L >= 32 || rows < 256 ? 32 : 128; }
 
+// EXECUTION PLAN (forward, L = 32, K >= 4): which kernel runs a row. Never enters the arithmetic --
+// all three run the same lane chains on the same values in the same order (fwd.cuh).
+//   Narrow  one row per warp (rms_fwd), many rows of a moderate width;
+//   Wide    one row per 4-warp CTA, one warp folds the whole row as it arrives while the others join,
+//           store and normalize their chunks (rms_fwd_wide): the latency plan for few rows;
+//   Staged  one row per 4-warp CTA, each operand read once, squares staged in shared memory
+//           (rms_fwd_staged): the bandwidth plan for many wide rows.
+// The thresholds are measured on H100 (section51 norms bench). ``fwd_plan_override`` forces one plan
+// (tests and benchmarks: 1 narrow, 2 wide, 3 staged).
+enum class Plan { Narrow, Wide, Staged };
+inline int &fwd_plan_override() { static int v = 0; return v; }
+inline Plan fwd_plan(int64_t rows, int K) {
+  switch (fwd_plan_override()) {
+  case 1: return Plan::Narrow;
+  case 2: return Plan::Wide;
+  case 3: return Plan::Staged;
+  default: break;
+  }
+  if (K < 4)
+    return Plan::Narrow;
+  if (K <= 8)
+    return rows <= 128 ? Plan::Wide : Plan::Narrow;
+  return rows <= 1024 ? Plan::Wide : Plan::Staged;
+}
+
+// EXECUTION PLAN (gated forward): rows per lane group (1, 2 or 4). Never enters the arithmetic.
+inline int &gated_rows_override() { static int v = 0; return v; }
+inline int gated_rows_per_group(int64_t rows, int K) {
+  if (gated_rows_override())
+    return gated_rows_override();
+  return rows >= 16384 ? 2 : 1;
+}
+
 // A 16-byte-aligned gate row (base and both strides) may use 128-bit loads; otherwise the kernel
 // reads it with 32-bit loads (the host has already ensured 4-byte alignment).
 inline bool aligned16(const at::Tensor &z) {
