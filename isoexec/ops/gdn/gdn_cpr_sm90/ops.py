@@ -382,19 +382,16 @@ def _prefill_mode(mode):
 def choose_prefill_mode(n, T, hv, cu_seqlens_cpu=None):
     """Choose an execution plan without inspecting device data: 0 two-pass, 1 fully fused, 2 prepared.
 
-    On the measured H100 grid, parallel WY followed by the prepared state/output walk wins for
-    balanced, multi-chunk packs with at least 64 sequence-head items (128 when the sequences are long). Single-chunk packs and few long
-    sequences keep the two-pass path. Without host lengths, or outside the measured length range,
-    keep that general path as well. Fully fused remains available to the private test/tuning hook;
-    it has no broad crossover advantage over prepared on the measured grid.
+    On the measured H100 grid (engine chunks of ragged prompts, 2-64 sequences, 4-48 value heads), parallel
+    WY followed by the prepared state/output walk wins when the pack has multi-chunk sequences and enough
+    (sequence, head) items: at least 160 of them with no long outlier (any count of sequences), or at least
+    64 for balanced packs of 16+ sequences (128 when those are long). Few items, single-chunk packs and
+    skewed packs keep the two-pass path, as does a call without host lengths. Fully fused remains available
+    to the private test/tuning hook; it has no broad crossover advantage over prepared on the measured grid.
     """
     if _MODE is not None:
         return {"two_pass": 0, "fused": 1, "prepared": 2}[_MODE]
-    if n < 16 or n * hv < 64 or T <= n * C:
-        return 0
-    # Long sequences: the prepared walk holds one (sequence, head) per CTA; with at least 128 of them it beats
-    # the two passes' workspace round trips at every length measured (16-64 sequences of 2048-8192 tokens).
-    if T > n * 1280 and n * hv < 128:
+    if n * hv < 64 or T <= n * C:
         return 0
     if not (isinstance(cu_seqlens_cpu, torch.Tensor) and cu_seqlens_cpu.device.type == "cpu"
             and cu_seqlens_cpu.ndim == 1 and cu_seqlens_cpu.numel() == n + 1):
@@ -406,6 +403,14 @@ def choose_prefill_mode(n, T, hv, cu_seqlens_cpu=None):
     else:
         lengths = cu[1:] - cu[:-1]
         lmin, lmax = int(lengths.min()), int(lengths.max())
+    # Wide packs: enough walk items to fill the machine; a sequence up to 4x the mean is absorbed.
+    if n * hv >= 160 and T > 2 * n * C and lmax * n <= 4 * T:
+        return 2
+    if n < 16:
+        return 0
+    # Long sequences: with fewer than 128 items the two passes' chunk parallelism wins.
+    if T > n * 1280 and n * hv < 128:
+        return 0
     # A long outlier leaves a sequence-owned CTA running after its peers finish. Do not infer a
     # balanced pack from its average, and avoid charging two launches to mostly single-chunk items.
     if lmin <= C or lmax * n > 2 * T:
