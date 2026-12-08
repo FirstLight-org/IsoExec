@@ -414,7 +414,7 @@ void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <class T, int R, int CH, class I>
+template <class T, int R, int CH, class I, int SUB = 1>
 void launch_gathered(const at::Tensor &x, const at::Tensor &w,
                      const at::Tensor &tiles, const at::Tensor &total,
                      const at::Tensor &sorted, const at::Tensor &ids,
@@ -430,11 +430,11 @@ void launch_gathered(const at::Tensor &x, const at::Tensor &w,
                   CU_TENSOR_MAP_SWIZZLE_128B,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS);
-  auto kernel = gathered_fc1<T, R, CH, I>;
+  auto kernel = gathered_fc1<T, R, CH, I, SUB>;
   constexpr int BYTES = 3 * CH * (R + 128) * 64 * 2;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
-  kernel<<<tiles.size(0), 128, BYTES, at::cuda::getCurrentCUDAStream()>>>(
+  kernel<<<tiles.size(0) * SUB, 128, BYTES, at::cuda::getCurrentCUDAStream()>>>(
       static_cast<const uint16_t *>(x.data_ptr()), x.stride(0),
       sorted.data_ptr<int64_t>(), ids.data_ptr<I>(), ids.size(1),
       static_cast<T *>(out.data_ptr()),
@@ -565,9 +565,12 @@ void gathered_fc1_cuda(const at::Tensor &x, const at::Tensor &w,
       else                                                                     \
         launch_gathered<T, 16, 1, I>(x, w, tiles, total, sorted, ids, probs,   \
                                      out, rows);                               \
-    } else {                                                                   \
+    } else if (out.size(0) <= w.size(0) * 64) {                                \
       launch_gathered<T, 64, 1, I>(x, w, tiles, total, sorted, ids, probs,     \
                                    out, rows);                                 \
+    } else {                                                                   \
+      launch_gathered<T, 64, 1, I, 2>(x, w, tiles, total, sorted, ids, probs,  \
+                                      out, rows);                              \
     }                                                                          \
   } while (0)
   if (x.scalar_type() == at::kBFloat16) {

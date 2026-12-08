@@ -97,3 +97,30 @@ def test_repeat_run_bitwise():
     first = ops.fc2(h, w, plan, leaves=8, probs=p)
     for _ in range(3):
         bits(ops.fc2(h, w, plan, leaves=8, probs=p), first)
+
+
+@pytest.mark.parametrize("T", [1, 33, 512, 2048, 2049, 4096, 10240])
+@pytest.mark.parametrize("skew", [False, True])
+def test_gathered_fc1_equals_permuted_path(T, skew, monkeypatch):
+    """The engine's gathered FC1 (16/64-row plans, and 128-row plans served as two 64-row CTAs) has the bits
+    of the permuted path (route_to_permuted_rows + fc1_glu) per route, and a token alone == in the batch."""
+    torch.manual_seed(T + skew)
+    E, H, k, inter = 256, 2048, 8, 64
+    x = (torch.randn(T, H, device="cuda") * 0.5).bfloat16()
+    gate_up = (torch.randn(E, 2 * inter, H, device="cuda") * 0.02).bfloat16()
+    down = (torch.randn(E, H, inter, device="cuda") * 0.02).bfloat16()
+    scores = torch.randn(T, E, device="cuda")
+    if skew:  # a few hot experts: many 128-row tiles for some, empty experts for others
+        scores[:, :8] += 4.0
+    probs, ids = scores.softmax(-1).topk(k, dim=1)
+    probs = (probs / probs.sum(1, keepdim=True)).float()
+    routing = RoutingResult(ids.to(torch.int32), probs, None)
+    out = {}
+    with torch.no_grad():
+        for gather in (True, False):
+            monkeypatch.setattr(integration, "_AFTER_FC2_GATHER", gather)
+            out[gather] = integration.expert_mlp(x, routing, gate_up, down, n_leaves=1, weight_after_fc2=True)
+        alone = integration.expert_mlp(x[:1], RoutingResult(routing.indices[:1], probs[:1], None), gate_up, down,
+                                       n_leaves=1, weight_after_fc2=True)
+    bits(_by_route(out[True]), _by_route(out[False]))
+    bits(_by_route(alone), _by_route(out[True])[:k])

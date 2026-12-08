@@ -307,7 +307,7 @@ def _can_gather_fc1(x, weight, indices, probs):
         and x.size(0) == indices.size(0)
         and indices.shape == probs.shape
         and 1 <= indices.size(1) <= 32
-        and 0 < indices.numel() <= weight.size(0) * 64
+        and 0 < indices.numel()  # above E * 64 routes: 128-row plan tiles, two 64-row CTAs each
         and indices.numel() < 2**31 - 256
         and weight.size(0) > 0
         and x.stride(1) == weight.stride(2) == 1
