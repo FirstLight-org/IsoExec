@@ -1,0 +1,4388 @@
+{
+  "model": "DeepSeek-V4.1-Flash",
+  "recipe": "sm100_lowbit_native",
+  "deployment": "node3x8-gsm8k-lowbit-reduced-fallback",
+  "workload_deviation": {
+    "label": "reduced-fallback",
+    "reason": "384-token responses and 768-token microbatches instead of the recipe's 1,024 and 1,536 (the fallback if 512 and 1,024 do not fit), so that both arms train without activation recomputation at 3x8 TP4 (SP, one MLP chunk, packed microbatches); pending the operator's measured trainer peaks (PR #16)",
+    "recipe_vs_declared": {
+      "max_generate_length": [
+        1024,
+        384
+      ],
+      "max_tokens_per_microbatch": [
+        1536,
+        768
+      ]
+    }
+  },
+  "nodes": 3,
+  "gpus_per_node": 8,
+  "same_comparison_inputs": true,
+  "valid_measurement": true,
+  "iso_over_native_time_steps_2_on": 0.7167259189448157,
+  "iso_over_native_median_steps_2_on": 0.7358950681021131,
+  "iso_over_native_generate_time_steps_2_on": 0.4837728573627963,
+  "iso_over_native_policy_train_time_steps_2_on": 0.7752653061610951,
+  "paired_steps_2_on": [
+    {
+      "step": 2,
+      "iso_over_native_time": {
+        "step": 0.6220747862864051,
+        "generate": 0.30099409828054124,
+        "policy_train": 0.658195407628872
+      },
+      "iso_generated_response_tokens": 82046,
+      "native_generated_response_tokens": 80954
+    },
+    {
+      "step": 3,
+      "iso_over_native_time": {
+        "step": 0.6402351097261355,
+        "generate": 0.3394581645828676,
+        "policy_train": 0.685338089885757
+      },
+      "iso_generated_response_tokens": 81516,
+      "native_generated_response_tokens": 80957
+    },
+    {
+      "step": 4,
+      "iso_over_native_time": {
+        "step": 0.6966302232230226,
+        "generate": 0.46924522537272767,
+        "policy_train": 0.7604632776162589
+      },
+      "iso_generated_response_tokens": 83206,
+      "native_generated_response_tokens": 81423
+    },
+    {
+      "step": 5,
+      "iso_over_native_time": {
+        "step": 0.6902392686132418,
+        "generate": 0.35858443967141895,
+        "policy_train": 0.7466721889282253
+      },
+      "iso_generated_response_tokens": 87084,
+      "native_generated_response_tokens": 86446
+    },
+    {
+      "step": 6,
+      "iso_over_native_time": {
+        "step": 0.7597152759541517,
+        "generate": 0.660414008783293,
+        "policy_train": 0.8278696400230476
+      },
+      "iso_generated_response_tokens": 86945,
+      "native_generated_response_tokens": 87155
+    },
+    {
+      "step": 7,
+      "iso_over_native_time": {
+        "step": 0.7626036169836462,
+        "generate": 0.42920902171405356,
+        "policy_train": 0.838540098490518
+      },
+      "iso_generated_response_tokens": 84336,
+      "native_generated_response_tokens": 84807
+    },
+    {
+      "step": 8,
+      "iso_over_native_time": {
+        "step": 0.7739929012820553,
+        "generate": 0.6308106050635247,
+        "policy_train": 0.8428636546499955
+      },
+      "iso_generated_response_tokens": 82425,
+      "native_generated_response_tokens": 83437
+    },
+    {
+      "step": 9,
+      "iso_over_native_time": {
+        "step": 0.7668168543005933,
+        "generate": 0.5994187121171966,
+        "policy_train": 0.8373759976999252
+      },
+      "iso_generated_response_tokens": 83272,
+      "native_generated_response_tokens": 81641
+    },
+    {
+      "step": 10,
+      "iso_over_native_time": {
+        "step": 0.7871286696660513,
+        "generate": 0.9433956591948924,
+        "policy_train": 0.8448697288651502
+      },
+      "iso_generated_response_tokens": 73276,
+      "native_generated_response_tokens": 73007
+    }
+  ],
+  "paper_means_steps_2_on": {
+    "step_s": {
+      "native_mean_2_on": 785.5903096993765,
+      "isoexec_mean_2_on": 563.052936633428,
+      "iso_over_native": 0.7167259189448157
+    },
+    "step_without_logprob_forward_s": {
+      "native_mean_2_on": 757.4634627766079,
+      "isoexec_mean_2_on": 542.3104561169943,
+      "iso_over_native": 0.7159559276021914
+    },
+    "generate_s": {
+      "native_mean_2_on": 15.811730146408081,
+      "isoexec_mean_2_on": 7.649285872777303,
+      "iso_over_native": 0.4837728573627963
+    },
+    "fwd_logprobs_values_reward_s": {
+      "native_mean_2_on": 28.25956826739841,
+      "isoexec_mean_2_on": 20.809438731935288,
+      "iso_over_native": 0.7363678926384042
+    },
+    "logprob_forward_s": {
+      "native_mean_2_on": 28.126846922768486,
+      "isoexec_mean_2_on": 20.742480516433716,
+      "iso_over_native": 0.7374619904388509
+    },
+    "forward_backward_s": {
+      "native_mean_2_on": 136.18610419167413,
+      "isoexec_mean_2_on": 69.08828963173761,
+      "iso_over_native": 0.5073079228002573
+    },
+    "optimizer_s": {
+      "native_mean_2_on": 510.9461616939968,
+      "isoexec_mean_2_on": 432.6080192459954,
+      "iso_over_native": 0.8466802408530123
+    },
+    "policy_train_s": {
+      "native_mean_2_on": 647.1444925996992,
+      "isoexec_mean_2_on": 501.70867318577234,
+      "iso_over_native": 0.7752653061610951
+    },
+    "weight_sync_s": {
+      "native_mean_2_on": 91.85454532835219,
+      "isoexec_mean_2_on": 30.720278448528713,
+      "iso_over_native": 0.3344448370923074
+    },
+    "weight_transfer_s": {
+      "native_mean_2_on": 82.8036727488248,
+      "isoexec_mean_2_on": 20.852899191487168,
+      "iso_over_native": 0.25183543796109126
+    },
+    "generated_tokens": {
+      "native_mean_2_on": 82203,
+      "isoexec_mean_2_on": 82678.44444444444,
+      "iso_over_native": 1.0057837845874777
+    },
+    "responses": {
+      "native_mean_2_on": 384,
+      "isoexec_mean_2_on": 384,
+      "iso_over_native": 1.0
+    },
+    "response_length_max": {
+      "native_mean_2_on": 384,
+      "isoexec_mean_2_on": 384,
+      "iso_over_native": 1.0
+    },
+    "response_length_p50": {
+      "native_mean_2_on": 188.16666666666666,
+      "isoexec_mean_2_on": 187.88888888888889,
+      "iso_over_native": 0.9985237673457337
+    },
+    "response_length_p90": {
+      "native_mean_2_on": 382.2,
+      "isoexec_mean_2_on": 379.9,
+      "iso_over_native": 0.9939822082679225
+    },
+    "responses_at_length_cap": {
+      "native_mean_2_on": 56.333333333333336,
+      "isoexec_mean_2_on": 59,
+      "iso_over_native": 1.047337278106509
+    },
+    "responses_stopped_by_length": {
+      "native_mean_2_on": 55.888888888888886,
+      "isoexec_mean_2_on": 58.77777777777778,
+      "iso_over_native": 1.05168986083499
+    },
+    "generate_tokens_per_s": {
+      "native_mean_2_on": 5526.0463954349925,
+      "isoexec_mean_2_on": 11081.306839081002,
+      "iso_over_native": 2.005286609289989
+    },
+    "train_tokens": {
+      "native_mean_2_on": 121747.44444444444,
+      "isoexec_mean_2_on": 122222.88888888889,
+      "iso_over_native": 1.0039051698096333
+    },
+    "train_tokens_per_s": {
+      "native_mean_2_on": 190.10149302293271,
+      "isoexec_mean_2_on": 243.67886875928446,
+      "iso_over_native": 1.2818356388704875
+    },
+    "reward": {
+      "native_mean_2_on": 0.5587384259259259,
+      "isoexec_mean_2_on": 0.5616319444444444,
+      "iso_over_native": 1.0051786639047124
+    },
+    "logprob_max_abs_diff": {
+      "native_mean_2_on": 5.3430403338538275,
+      "isoexec_mean_2_on": 0.0,
+      "iso_over_native": 0.0
+    },
+    "logprob_mean_abs_diff": {
+      "native_mean_2_on": 0.046738596012194954,
+      "isoexec_mean_2_on": 0.0,
+      "iso_over_native": 0.0
+    },
+    "differing_tokens": {
+      "native_mean_2_on": 56621.77777777778,
+      "isoexec_mean_2_on": 0,
+      "iso_over_native": 0.0
+    },
+    "audited_tokens": {
+      "native_mean_2_on": 82203,
+      "isoexec_mean_2_on": 82678.44444444444,
+      "iso_over_native": 1.0057837845874777
+    },
+    "grad_norm": {
+      "native_mean_2_on": 0.12066836489571466,
+      "isoexec_mean_2_on": 0.12530398865540823,
+      "iso_over_native": 1.0384162308298437
+    },
+    "trainer_peak_allocated_gb": {
+      "native_mean_2_on": 149.9051988389757,
+      "isoexec_mean_2_on": 160.81649271647134,
+      "iso_over_native": 1.0727879617385137
+    }
+  },
+  "input_checks": {
+    "entry": true,
+    "deployment_file": true,
+    "program": true,
+    "checkpoint_manifest": true,
+    "isoexec_commit": true,
+    "skyrl_commit": true,
+    "runtime": true,
+    "hosts": true,
+    "gate_native": true,
+    "gate_isoexec": true,
+    "cross_arm_diff": true,
+    "workload": true,
+    "configuration": true
+  },
+  "config_differences": [
+    {
+      "key": "isoexec",
+      "native": null,
+      "isoexec": "95 keys",
+      "justification": "the IsoExec plugin's own configuration (None in stock SkyRL)"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.CUBLASLT_WORKSPACE_SIZE",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.CUBLAS_WORKSPACE_CONFIG",
+      "native": "<absent>",
+      "isoexec": ":16:8",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.CUDA_HOME",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/glm53/cuda-13.0",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_DG_JIT_CACHE_DIR",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/dg-jit",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_DS_FREEZE_ROUTED_EXPERTS",
+      "native": "<absent>",
+      "isoexec": "0",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_ANALYTIC_CONV_BWD",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_CHUNKED_PREFILL",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_CPR_MIN_PAGES",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_CPR_SLEEP",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_FLA_BACKWARD",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_KERNEL",
+      "native": "<absent>",
+      "isoexec": "cpr",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_NATIVE_KERNELS",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_HOST_BUFFERS",
+      "native": "<absent>",
+      "isoexec": "memfd",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_LOAD_TIMERS_DIR",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/load-timers",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_MM_FWD_ONLY",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_MM_FWD_ONLY_BMM",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_MODEL_PATH",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-<arm>",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_COMBINE_SORT",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_PIK_OWNER_COMBINE",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_ROUTER_O2",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_SHARED_OWNER_FUSION",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_NATIVE_NORM_MEMO",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_PIK",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_PIK_FASTLAUNCH",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_PREBUILT_DIR",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.ISOEXEC_RUN_RECEIPTS",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/receipts",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.LD_LIBRARY_PATH",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/cv2/../../lib64:/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib64:/usr/local/gib/lib64",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.TORCHINDUCTOR_CACHE_DIR",
+      "native": "<absent>",
+      "isoexec": "/tmp/torchinductor_root",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.TRITON_CACHE_DIR",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/triton",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.V41_3ARM_RUN_ID",
+      "native": "20261208T023624-native-bf16-5e91167b",
+      "isoexec": "20261208T060821-isoexec-139765c0",
+      "justification": "the three-arm harness's per-arm run identifier (time, arm, random suffix); selects nothing"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.VLLM_BATCH_INVARIANT",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.VLLM_ISOEXEC_REGISTERED",
+      "native": "0",
+      "isoexec": "1",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.VLLM_PLUGINS",
+      "native": "lora_filesystem_resolver,lora_hf_hub_resolver,skyrl_beam_lora,skyrl_deepseek_v41,skyrl_kimi_k25_lora,skyrl_r3_pp_relay",
+      "isoexec": "isoexec,isoexec_skyrl",
+      "justification": "IsoExec loads its own vLLM plugins; native loads every installed plugin except IsoExec's"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.VLLM_USE_AOT_COMPILE",
+      "native": "<absent>",
+      "isoexec": "0",
+      "justification": "IsoExec's engines run vLLM's Model Runner V2; native runs stock vLLM's runner and compile defaults (run_v41_lowbit.sh's native arm)"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.VLLM_USE_BREAKABLE_CUDAGRAPH",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's engines run vLLM's Model Runner V2; native runs stock vLLM's runner and compile defaults (run_v41_lowbit.sh's native arm)"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.VLLM_USE_V2_MODEL_RUNNER",
+      "native": "<absent>",
+      "isoexec": "1",
+      "justification": "IsoExec's engines run vLLM's Model Runner V2; native runs stock vLLM's runner and compile defaults (run_v41_lowbit.sh's native arm)"
+    },
+    {
+      "key": "trainer.extra_runtime_env_vars.XDG_CACHE_HOME",
+      "native": "<absent>",
+      "isoexec": "/mnt/local_storage/v41/xdg-cache",
+      "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+    },
+    {
+      "key": "trainer.policy.megatron_config.freeze_dsa_indexer",
+      "native": true,
+      "isoexec": false,
+      "justification": "native states its frozen V4.1 indexer explicitly (it trains no indexer loss, so the indexer never gets a gradient); IsoExec's trained set freezes it as well"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.deterministic_mode",
+      "native": false,
+      "isoexec": true,
+      "justification": "stock Megatron runs native SkyRL's V4.1 default (off); IsoExec builds its own modules"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.disable_parameter_transpose_cache",
+      "native": true,
+      "isoexec": "<absent>",
+      "justification": "native's transpose-cache option applies to megatron-core's TE layers, which IsoExec does not build"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion",
+      "native": true,
+      "isoexec": false,
+      "justification": "native runs Megatron's fused wgrad accumulation in both precisions (SkyRL 51beca54); IsoExec fuses its own (ISOEXEC_WGRAD_FUSION)"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.moe_router_bias_update_rate",
+      "native": 0.0,
+      "isoexec": "<absent>",
+      "justification": "native freezes the router's selection biases (no aux-loss-free update), as IsoExec's trained set does"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.recompute_granularity",
+      "native": null,
+      "isoexec": "full",
+      "justification": "each arm's recompute fields, which apply only under trainer.gradient_checkpointing=true (SkyRL clears them otherwise; IsoExec derives its own from it): native sets them None, IsoExec keeps SkyRL's full / uniform / 1"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.recompute_method",
+      "native": null,
+      "isoexec": "uniform",
+      "justification": "each arm's recompute fields, which apply only under trainer.gradient_checkpointing=true (SkyRL clears them otherwise; IsoExec derives its own from it): native sets them None, IsoExec keeps SkyRL's full / uniform / 1"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.recompute_modules",
+      "native": null,
+      "isoexec": [
+        "core_attn"
+      ],
+      "justification": "each arm's recompute fields, which apply only under trainer.gradient_checkpointing=true (SkyRL clears them otherwise; IsoExec derives its own from it): native sets them None, IsoExec keeps SkyRL's full / uniform / 1"
+    },
+    {
+      "key": "trainer.policy.megatron_config.transformer_config_kwargs.recompute_num_layers",
+      "native": null,
+      "isoexec": 1,
+      "justification": "each arm's recompute fields, which apply only under trainer.gradient_checkpointing=true (SkyRL clears them otherwise; IsoExec derives its own from it): native sets them None, IsoExec keeps SkyRL's full / uniform / 1"
+    }
+  ],
+  "performance_target_checks": {
+    "step": true,
+    "generate": true,
+    "policy_train": true
+  },
+  "performance_target_met": true,
+  "accepted": true,
+  "native": {
+    "exit_code": 0,
+    "profile": "lowbit",
+    "native_precision": "bf16",
+    "complete_steps": true,
+    "steps": [
+      {
+        "step": 1,
+        "different_tokens": 57184,
+        "audited_tokens": 83734,
+        "mean_abs_diff_nats": 0.041412532329559326,
+        "max_abs_diff_nats": 2.2289657592773438,
+        "generated_response_tokens": 83734,
+        "returned_responses": 384,
+        "mean_response_tokens": 218.05729166666666,
+        "min_response_tokens": 69,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 1033.905844449997,
+          "generate": 14.39870309829712,
+          "policy_train": 854.0080323219299,
+          "sync_weights": 90.6825361251831
+        }
+      },
+      {
+        "step": 2,
+        "different_tokens": 55428,
+        "audited_tokens": 80954,
+        "mean_abs_diff_nats": 0.04140332341194153,
+        "max_abs_diff_nats": 3.0572009086608887,
+        "generated_response_tokens": 80954,
+        "returned_responses": 384,
+        "mean_response_tokens": 210.81770833333334,
+        "min_response_tokens": 54,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 945.2768104076385,
+          "generate": 19.577026844024658,
+          "policy_train": 801.7533628940582,
+          "sync_weights": 89.92215943336487
+        }
+      },
+      {
+        "step": 3,
+        "different_tokens": 55261,
+        "audited_tokens": 80957,
+        "mean_abs_diff_nats": 0.04241129383444786,
+        "max_abs_diff_nats": 3.848726272583008,
+        "generated_response_tokens": 80957,
+        "returned_responses": 384,
+        "mean_response_tokens": 210.82552083333334,
+        "min_response_tokens": 76,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 860.2025392055511,
+          "generate": 21.760138750076294,
+          "policy_train": 714.8244714736938,
+          "sync_weights": 88.53211808204651
+        }
+      },
+      {
+        "step": 4,
+        "different_tokens": 54770,
+        "audited_tokens": 81423,
+        "mean_abs_diff_nats": 0.041893523186445236,
+        "max_abs_diff_nats": 3.1538708209991455,
+        "generated_response_tokens": 81423,
+        "returned_responses": 384,
+        "mean_response_tokens": 212.0390625,
+        "min_response_tokens": 75,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 796.418137550354,
+          "generate": 15.746067523956299,
+          "policy_train": 653.1473321914673,
+          "sync_weights": 94.85728931427002
+        }
+      },
+      {
+        "step": 5,
+        "different_tokens": 60151,
+        "audited_tokens": 86446,
+        "mean_abs_diff_nats": 0.04486694559454918,
+        "max_abs_diff_nats": 4.938461780548096,
+        "generated_response_tokens": 86446,
+        "returned_responses": 384,
+        "mean_response_tokens": 225.11979166666666,
+        "min_response_tokens": 80,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 830.143328666687,
+          "generate": 19.202813625335693,
+          "policy_train": 679.207766532898,
+          "sync_weights": 95.40821361541748
+        }
+      },
+      {
+        "step": 6,
+        "different_tokens": 60613,
+        "audited_tokens": 87155,
+        "mean_abs_diff_nats": 0.04669962450861931,
+        "max_abs_diff_nats": 4.90049409866333,
+        "generated_response_tokens": 87155,
+        "returned_responses": 384,
+        "mean_response_tokens": 226.96614583333334,
+        "min_response_tokens": 72,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 759.480400800705,
+          "generate": 16.26061987876892,
+          "policy_train": 618.0165693759918,
+          "sync_weights": 92.1653299331665
+        }
+      },
+      {
+        "step": 7,
+        "different_tokens": 57547,
+        "audited_tokens": 84807,
+        "mean_abs_diff_nats": 0.04735952988266945,
+        "max_abs_diff_nats": 6.124920845031738,
+        "generated_response_tokens": 84807,
+        "returned_responses": 384,
+        "mean_response_tokens": 220.8515625,
+        "min_response_tokens": 83,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 732.8812358379364,
+          "generate": 15.979857683181763,
+          "policy_train": 597.21320104599,
+          "sync_weights": 92.38908648490906
+        }
+      },
+      {
+        "step": 8,
+        "different_tokens": 58897,
+        "audited_tokens": 83437,
+        "mean_abs_diff_nats": 0.050596341490745544,
+        "max_abs_diff_nats": 6.738964557647705,
+        "generated_response_tokens": 83437,
+        "returned_responses": 384,
+        "mean_response_tokens": 217.28385416666666,
+        "min_response_tokens": 75,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 726.8054811954498,
+          "generate": 11.441361427307129,
+          "policy_train": 596.9462213516235,
+          "sync_weights": 90.9040641784668
+        }
+      },
+      {
+        "step": 9,
+        "different_tokens": 55876,
+        "audited_tokens": 81641,
+        "mean_abs_diff_nats": 0.05038388818502426,
+        "max_abs_diff_nats": 7.9284234046936035,
+        "generated_response_tokens": 81641,
+        "returned_responses": 384,
+        "mean_response_tokens": 212.60677083333334,
+        "min_response_tokens": 76,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 715.9339551925659,
+          "generate": 13.368042945861816,
+          "policy_train": 584.8636457920074,
+          "sync_weights": 92.07625532150269
+        }
+      },
+      {
+        "step": 10,
+        "different_tokens": 51053,
+        "audited_tokens": 73007,
+        "mean_abs_diff_nats": 0.055032894015312195,
+        "max_abs_diff_nats": 7.396300315856934,
+        "generated_response_tokens": 73007,
+        "returned_responses": 384,
+        "mean_response_tokens": 190.12239583333334,
+        "min_response_tokens": 71,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 703.1708984375,
+          "generate": 8.969642639160156,
+          "policy_train": 578.327862739563,
+          "sync_weights": 90.43639159202576
+        }
+      }
+    ],
+    "step_seconds": [
+      1033.905844449997,
+      945.2768104076385,
+      860.2025392055511,
+      796.418137550354,
+      830.143328666687,
+      759.480400800705,
+      732.8812358379364,
+      726.8054811954498,
+      715.9339551925659,
+      703.1708984375
+    ],
+    "grad_norm": [
+      0.12006927281618118,
+      0.11196888983249664,
+      0.1150607019662857,
+      0.15784424543380737,
+      0.11951242387294769,
+      0.10530620813369751,
+      0.12384458631277084,
+      0.12660008668899536,
+      0.10158291459083557,
+      0.12429522722959518
+    ],
+    "paper_table": [
+      {
+        "step": 1,
+        "step_s": 1033.905844449997,
+        "step_without_logprob_forward_s": 961.1899082660675,
+        "generate_s": 14.39870309829712,
+        "fwd_logprobs_values_reward_s": 72.7696225643158,
+        "logprob_forward_s": 72.71593618392944,
+        "forward_backward_s": 206.48298573493958,
+        "optimizer_s": 647.5101442337036,
+        "policy_train_s": 854.0080323219299,
+        "weight_sync_s": 90.6825361251831,
+        "weight_transfer_s": 82.20539347385056,
+        "generated_tokens": 83734,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 186.5,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 64,
+        "responses_stopped_by_length": 64,
+        "generate_tokens_per_s": 5815.384859897757,
+        "train_tokens": 123366,
+        "train_tokens_per_s": 144.45531579437827,
+        "reward": 0.5338541666666666,
+        "logprob_max_abs_diff": 2.2289657592773438,
+        "logprob_mean_abs_diff": 0.041412532329559326,
+        "differing_tokens": 57184,
+        "audited_tokens": 83734,
+        "grad_norm": 0.12006927281618118,
+        "trainer_peak_allocated_gb": 149.94712829589844
+      },
+      {
+        "step": 2,
+        "step_s": 945.2768104076385,
+        "step_without_logprob_forward_s": 914.0024955272675,
+        "generate_s": 19.577026844024658,
+        "fwd_logprobs_values_reward_s": 31.355550527572632,
+        "logprob_forward_s": 31.274314880371094,
+        "forward_backward_s": 185.9966127872467,
+        "optimizer_s": 615.7462248802185,
+        "policy_train_s": 801.7533628940582,
+        "weight_sync_s": 89.92215943336487,
+        "weight_transfer_s": 80.9136421510484,
+        "generated_tokens": 80954,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 184.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 56,
+        "responses_stopped_by_length": 56,
+        "generate_tokens_per_s": 4135.152934354225,
+        "train_tokens": 119142,
+        "train_tokens_per_s": 148.60180887790443,
+        "reward": 0.5598958333333334,
+        "logprob_max_abs_diff": 3.0572009086608887,
+        "logprob_mean_abs_diff": 0.04140332341194153,
+        "differing_tokens": 55428,
+        "audited_tokens": 80954,
+        "grad_norm": 0.11196888983249664,
+        "trainer_peak_allocated_gb": 149.94911193847656
+      },
+      {
+        "step": 3,
+        "step_s": 860.2025392055511,
+        "step_without_logprob_forward_s": 827.8252818584442,
+        "generate_s": 21.760138750076294,
+        "fwd_logprobs_values_reward_s": 32.52957272529602,
+        "logprob_forward_s": 32.377257347106934,
+        "forward_backward_s": 185.59713101387024,
+        "optimizer_s": 529.2132120132446,
+        "policy_train_s": 714.8244714736938,
+        "weight_sync_s": 88.53211808204651,
+        "weight_transfer_s": 79.86831629485823,
+        "generated_tokens": 80957,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 190.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 44,
+        "responses_stopped_by_length": 44,
+        "generate_tokens_per_s": 3720.426644784889,
+        "train_tokens": 120665,
+        "train_tokens_per_s": 168.80367812707232,
+        "reward": 0.5390625,
+        "logprob_max_abs_diff": 3.848726272583008,
+        "logprob_mean_abs_diff": 0.04241129383444786,
+        "differing_tokens": 55261,
+        "audited_tokens": 80957,
+        "grad_norm": 0.1150607019662857,
+        "trainer_peak_allocated_gb": 149.86192321777344
+      },
+      {
+        "step": 4,
+        "step_s": 796.418137550354,
+        "step_without_logprob_forward_s": 766.4418451786041,
+        "generate_s": 15.746067523956299,
+        "fwd_logprobs_values_reward_s": 30.155845880508423,
+        "logprob_forward_s": 29.976292371749878,
+        "forward_backward_s": 165.3803551197052,
+        "optimizer_s": 487.7539973258972,
+        "policy_train_s": 653.1473321914673,
+        "weight_sync_s": 94.85728931427002,
+        "weight_transfer_s": 85.55870931805111,
+        "generated_tokens": 81423,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 192.5,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 44,
+        "responses_stopped_by_length": 43,
+        "generate_tokens_per_s": 5171.005387606896,
+        "train_tokens": 121211,
+        "train_tokens_per_s": 185.57987459476834,
+        "reward": 0.546875,
+        "logprob_max_abs_diff": 3.1538708209991455,
+        "logprob_mean_abs_diff": 0.041893523186445236,
+        "differing_tokens": 54770,
+        "audited_tokens": 81423,
+        "grad_norm": 0.15784424543380737,
+        "trainer_peak_allocated_gb": 149.92169189453125
+      },
+      {
+        "step": 5,
+        "step_s": 830.143328666687,
+        "step_without_logprob_forward_s": 796.315840959549,
+        "generate_s": 19.202813625335693,
+        "fwd_logprobs_values_reward_s": 33.96921181678772,
+        "logprob_forward_s": 33.82748770713806,
+        "forward_backward_s": 185.92654967308044,
+        "optimizer_s": 493.2705192565918,
+        "policy_train_s": 679.207766532898,
+        "weight_sync_s": 95.40821361541748,
+        "weight_transfer_s": 86.16969920508564,
+        "generated_tokens": 86446,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 191.5,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 76,
+        "responses_stopped_by_length": 75,
+        "generate_tokens_per_s": 4501.736135476803,
+        "train_tokens": 126714,
+        "train_tokens_per_s": 186.5614709425772,
+        "reward": 0.5390625,
+        "logprob_max_abs_diff": 4.938461780548096,
+        "logprob_mean_abs_diff": 0.04486694559454918,
+        "differing_tokens": 60151,
+        "audited_tokens": 86446,
+        "grad_norm": 0.11951242387294769,
+        "trainer_peak_allocated_gb": 149.87872314453125
+      },
+      {
+        "step": 6,
+        "step_s": 759.480400800705,
+        "step_without_logprob_forward_s": 728.8441941738129,
+        "generate_s": 16.26061987876892,
+        "fwd_logprobs_values_reward_s": 30.71517252922058,
+        "logprob_forward_s": 30.63620662689209,
+        "forward_backward_s": 126.01122736930847,
+        "optimizer_s": 491.9923405647278,
+        "policy_train_s": 618.0165693759918,
+        "weight_sync_s": 92.1653299331665,
+        "weight_transfer_s": 82.9552796559874,
+        "generated_tokens": 87155,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 201.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 65,
+        "responses_stopped_by_length": 65,
+        "generate_tokens_per_s": 5359.88176648764,
+        "train_tokens": 127183,
+        "train_tokens_per_s": 205.792217073429,
+        "reward": 0.5182291666666666,
+        "logprob_max_abs_diff": 4.90049409866333,
+        "logprob_mean_abs_diff": 0.04669962450861931,
+        "differing_tokens": 60613,
+        "audited_tokens": 87155,
+        "grad_norm": 0.10530620813369751,
+        "trainer_peak_allocated_gb": 149.92364501953125
+      },
+      {
+        "step": 7,
+        "step_s": 732.8812358379364,
+        "step_without_logprob_forward_s": 708.2162923812866,
+        "generate_s": 15.979857683181763,
+        "fwd_logprobs_values_reward_s": 24.874515295028687,
+        "logprob_forward_s": 24.66494345664978,
+        "forward_backward_s": 104.62971830368042,
+        "optimizer_s": 492.5695388317108,
+        "policy_train_s": 597.21320104599,
+        "weight_sync_s": 92.38908648490906,
+        "weight_transfer_s": 83.27635799301788,
+        "generated_tokens": 84807,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 193.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 63,
+        "responses_stopped_by_length": 63,
+        "generate_tokens_per_s": 5307.118604019633,
+        "train_tokens": 124527,
+        "train_tokens_per_s": 208.5134752244207,
+        "reward": 0.5520833333333334,
+        "logprob_max_abs_diff": 6.124920845031738,
+        "logprob_mean_abs_diff": 0.04735952988266945,
+        "differing_tokens": 57547,
+        "audited_tokens": 84807,
+        "grad_norm": 0.12384458631277084,
+        "trainer_peak_allocated_gb": 149.86656188964844
+      },
+      {
+        "step": 8,
+        "step_s": 726.8054811954498,
+        "step_without_logprob_forward_s": 701.7304737567902,
+        "generate_s": 11.441361427307129,
+        "fwd_logprobs_values_reward_s": 25.154898166656494,
+        "logprob_forward_s": 25.075007438659668,
+        "forward_backward_s": 102.70677018165588,
+        "optimizer_s": 494.2290198802948,
+        "policy_train_s": 596.9462213516235,
+        "weight_sync_s": 90.9040641784668,
+        "weight_transfer_s": 82.21528731216677,
+        "generated_tokens": 83437,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 193.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 66,
+        "responses_stopped_by_length": 65,
+        "generate_tokens_per_s": 7292.5761964708745,
+        "train_tokens": 123117,
+        "train_tokens_per_s": 206.24470948360272,
+        "reward": 0.6015625,
+        "logprob_max_abs_diff": 6.738964557647705,
+        "logprob_mean_abs_diff": 0.050596341490745544,
+        "differing_tokens": 58897,
+        "audited_tokens": 83437,
+        "grad_norm": 0.12660008668899536,
+        "trainer_peak_allocated_gb": 149.93360900878906
+      },
+      {
+        "step": 9,
+        "step_s": 715.9339551925659,
+        "step_without_logprob_forward_s": 693.2092959880829,
+        "generate_s": 13.368042945861816,
+        "fwd_logprobs_values_reward_s": 22.80427098274231,
+        "logprob_forward_s": 22.724659204483032,
+        "forward_backward_s": 85.64035654067993,
+        "optimizer_s": 499.20897364616394,
+        "policy_train_s": 584.8636457920074,
+        "weight_sync_s": 92.07625532150269,
+        "weight_transfer_s": 83.05875815614127,
+        "generated_tokens": 81641,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 182.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 58,
+        "responses_stopped_by_length": 58,
+        "generate_tokens_per_s": 6107.17666981109,
+        "train_tokens": 122133,
+        "train_tokens_per_s": 208.82303230629185,
+        "reward": 0.5286458333333334,
+        "logprob_max_abs_diff": 7.9284234046936035,
+        "logprob_mean_abs_diff": 0.05038388818502426,
+        "differing_tokens": 55876,
+        "audited_tokens": 81641,
+        "grad_norm": 0.10158291459083557,
+        "trainer_peak_allocated_gb": 149.8986358642578
+      },
+      {
+        "step": 10,
+        "step_s": 703.1708984375,
+        "step_without_logprob_forward_s": 680.5854451656342,
+        "generate_s": 8.969642639160156,
+        "fwd_logprobs_values_reward_s": 22.777076482772827,
+        "logprob_forward_s": 22.585453271865845,
+        "forward_backward_s": 83.78621673583984,
+        "optimizer_s": 494.5316288471222,
+        "policy_train_s": 578.327862739563,
+        "weight_sync_s": 90.43639159202576,
+        "weight_transfer_s": 81.2170046530664,
+        "generated_tokens": 73007,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 166.5,
+        "response_length_p90": 367.79999999999995,
+        "responses_at_length_cap": 35,
+        "responses_stopped_by_length": 34,
+        "generate_tokens_per_s": 8139.343219902881,
+        "train_tokens": 111035,
+        "train_tokens_per_s": 191.9931705763278,
+        "reward": 0.6432291666666666,
+        "logprob_max_abs_diff": 7.396300315856934,
+        "logprob_mean_abs_diff": 0.055032894015312195,
+        "differing_tokens": 51053,
+        "audited_tokens": 73007,
+        "grad_norm": 0.12429522722959518,
+        "trainer_peak_allocated_gb": 149.9128875732422
+      }
+    ],
+    "missing_paper_columns": [],
+    "log_evidence": {
+      "counts": {
+        "refusals": 0,
+        "isoexec_tagged": 0,
+        "native_reload_patch": 27,
+        "flashinfer_autotune_runs": 0,
+        "pik_fallbacks": 0,
+        "pik_unavailable": 0,
+        "ep_forward_rows": 0,
+        "sampler_kernels": 0
+      },
+      "examples": {
+        "native_reload_patch": "2026-12-08 02:36:41.176 | INFO     | skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v4_reload:apply_deepseek_v4_reload_patch:69 - Installed DeepSeek-V4/V4.1 weight-sync reload patch (vllm#64357 finalize)"
+      },
+      "flashinfer_autotune_cache_files": [
+        "/mnt/local_storage/v41/xdg-cache/vllm/flashinfer_autotune_cache/0.7.2.post1/100a/acc085b4ee076ef194db50da0b443a99c9df130e3b74f5ba866296ffc057dc64/autotune_configs_dp0_rank0.json"
+      ],
+      "reload_patched_engine_workers": 24
+    },
+    "ep_gradient_sum": {
+      "mode": "megatron_ddp",
+      "ranks": 0
+    },
+    "prebuilt_compiles": null,
+    "cold_start_compiles": {},
+    "memory": {
+      "ray-worker-0": {
+        "total_gib": 3905.8272285461426,
+        "whole_arm": {
+          "samples": 1782,
+          "host_used_gib": 1626.2207260131836,
+          "min_available_gib": 2279.606502532959,
+          "shmem_gib": 1112.9970321655273,
+          "cached_gib": 3290.708019256592,
+          "gpu_used_mib": [
+            177606,
+            177934,
+            178460,
+            178098,
+            177588,
+            177718,
+            177776,
+            177000
+          ]
+        },
+        "phases": {
+          "generate": {
+            "samples": 31,
+            "host_used_gib": 1625.928554534912,
+            "min_available_gib": 2279.8986740112305,
+            "shmem_gib": 1112.9964065551758,
+            "cached_gib": 3290.708019256592,
+            "gpu_used_mib": [
+              172120,
+              172366,
+              172332,
+              172166,
+              172240,
+              172352,
+              172430,
+              171116
+            ]
+          },
+          "policy_train": {
+            "samples": 1337,
+            "host_used_gib": 1624.0342750549316,
+            "min_available_gib": 2281.792953491211,
+            "shmem_gib": 1112.9964408874512,
+            "cached_gib": 3290.6290321350098,
+            "gpu_used_mib": [
+              177606,
+              177934,
+              178460,
+              178098,
+              177588,
+              177718,
+              177776,
+              177000
+            ]
+          },
+          "sync_weights": {
+            "samples": 201,
+            "host_used_gib": 1622.7301864624023,
+            "min_available_gib": 2283.0970420837402,
+            "shmem_gib": 1112.9970321655273,
+            "cached_gib": 3290.633415222168,
+            "gpu_used_mib": [
+              168362,
+              168692,
+              168580,
+              168480,
+              168552,
+              168650,
+              168644,
+              167464
+            ]
+          }
+        }
+      },
+      "ray-worker-1": {
+        "total_gib": 3905.827205657959,
+        "whole_arm": {
+          "samples": 1782,
+          "host_used_gib": 1614.0453910827637,
+          "min_available_gib": 2291.7818145751953,
+          "shmem_gib": 1112.8987159729004,
+          "cached_gib": 3278.465919494629,
+          "gpu_used_mib": [
+            177494,
+            177562,
+            177678,
+            177528,
+            177358,
+            177634,
+            177584,
+            176682
+          ]
+        },
+        "phases": {
+          "generate": {
+            "samples": 31,
+            "host_used_gib": 1614.0453910827637,
+            "min_available_gib": 2291.7818145751953,
+            "shmem_gib": 1112.898105621338,
+            "cached_gib": 3278.4650917053223,
+            "gpu_used_mib": [
+              171986,
+              172358,
+              172294,
+              172126,
+              172234,
+              172186,
+              172244,
+              171112
+            ]
+          },
+          "policy_train": {
+            "samples": 1337,
+            "host_used_gib": 1611.2844848632812,
+            "min_available_gib": 2294.5427207946777,
+            "shmem_gib": 1112.898105621338,
+            "cached_gib": 3278.465919494629,
+            "gpu_used_mib": [
+              177494,
+              177562,
+              177678,
+              177528,
+              177358,
+              177634,
+              177584,
+              176682
+            ]
+          },
+          "sync_weights": {
+            "samples": 202,
+            "host_used_gib": 1611.2041282653809,
+            "min_available_gib": 2294.623077392578,
+            "shmem_gib": 1112.8987159729004,
+            "cached_gib": 3278.437271118164,
+            "gpu_used_mib": [
+              169958,
+              170010,
+              170220,
+              170080,
+              170004,
+              170082,
+              169946,
+              168518
+            ]
+          }
+        }
+      },
+      "ray-worker-3": {
+        "total_gib": 3905.8272018432617,
+        "whole_arm": {
+          "samples": 1782,
+          "host_used_gib": 1590.8462944030762,
+          "min_available_gib": 2314.9809074401855,
+          "shmem_gib": 1112.5559768676758,
+          "cached_gib": 3315.240676879883,
+          "gpu_used_mib": [
+            175838,
+            175850,
+            176024,
+            175826,
+            175944,
+            176382,
+            176258,
+            174832
+          ]
+        },
+        "phases": {
+          "generate": {
+            "samples": 31,
+            "host_used_gib": 1589.264461517334,
+            "min_available_gib": 2316.5627403259277,
+            "shmem_gib": 1112.5553665161133,
+            "cached_gib": 3313.1265830993652,
+            "gpu_used_mib": [
+              170336,
+              170672,
+              170650,
+              170344,
+              170470,
+              170538,
+              170626,
+              169450
+            ]
+          },
+          "policy_train": {
+            "samples": 1337,
+            "host_used_gib": 1589.7841987609863,
+            "min_available_gib": 2316.0430030822754,
+            "shmem_gib": 1112.5553665161133,
+            "cached_gib": 3315.240676879883,
+            "gpu_used_mib": [
+              175838,
+              175850,
+              176024,
+              175826,
+              175944,
+              176382,
+              176258,
+              174832
+            ]
+          },
+          "sync_weights": {
+            "samples": 201,
+            "host_used_gib": 1588.2446174621582,
+            "min_available_gib": 2317.5825843811035,
+            "shmem_gib": 1112.5559768676758,
+            "cached_gib": 3313.070812225342,
+            "gpu_used_mib": [
+              166664,
+              166942,
+              166962,
+              166708,
+              166760,
+              166924,
+              166934,
+              165816
+            ]
+          }
+        }
+      }
+    },
+    "resolved_config": {
+      "data": {
+        "dataloader": {
+          "num_workers": 8,
+          "persistent_workers": false
+        },
+        "train_data": [
+          "/mnt/local_storage/v41/data/gsm8k/train.parquet"
+        ],
+        "val_data": [
+          "/mnt/local_storage/v41/data/gsm8k/validation.parquet"
+        ]
+      },
+      "environment": {
+        "env_class": "gsm8k",
+        "skyrl_gym": {
+          "llm_as_a_judge": {
+            "base_url": null,
+            "model": "gpt-4o-mini"
+          },
+          "max_env_workers": 32,
+          "search": {
+            "log_requests": false,
+            "search_url": "http://127.0.0.1:8000/retrieve",
+            "timeout": 30,
+            "topk": 3
+          },
+          "text2sql": {
+            "db_path": "/home/ray/default/sql_data"
+          }
+        }
+      },
+      "generator": {
+        "append_eos_token_after_stop_str_in_multi_turn": true,
+        "apply_overlong_filtering": false,
+        "batched": true,
+        "chat_template": {
+          "name_or_path": null,
+          "source": "name"
+        },
+        "chat_template_kwargs": {},
+        "eval_n_samples_per_prompt": 1,
+        "eval_sampling_params": {
+          "additional_kwargs": null,
+          "logprobs": 1,
+          "max_generate_length": 384,
+          "min_p": 0.0,
+          "repetition_penalty": 1.0,
+          "stop": null,
+          "temperature": 0.0,
+          "top_k": -1,
+          "top_p": 1.0
+        },
+        "inference_engine": {
+          "backend": "vllm",
+          "data_parallel_size": 1,
+          "decode_init_kwargs": {},
+          "delta_weight_sync": null,
+          "distributed_executor_backend": "ray",
+          "enable_chunked_prefill": true,
+          "enable_pd": false,
+          "enable_prefix_caching": true,
+          "enable_ray_prometheus_stats": true,
+          "enable_return_routed_experts": false,
+          "enable_return_sample_support_set": false,
+          "enforce_eager": false,
+          "engine_init_kwargs": {
+            "compilation_config": {
+              "cudagraph_mode": "FULL_AND_PIECEWISE",
+              "max_cudagraph_capture_size": 128,
+              "mode": 0
+            },
+            "cudagraph_metrics": true,
+            "enable_chunked_prefill": true,
+            "enable_expert_parallel": true,
+            "enable_logging_iteration_details": true,
+            "max_model_len": 2048,
+            "max_num_seqs": 128
+          },
+          "expert_parallel_size": 1,
+          "external_proxy_url": null,
+          "external_server_urls": null,
+          "fp8_weight_sync_exclude_modules": null,
+          "fp8_weight_sync_mode": null,
+          "fully_sharded_loras": false,
+          "gpu_memory_utilization": 0.8,
+          "language_model_only": false,
+          "max_num_batched_tokens": 4096,
+          "max_num_seqs": 1024,
+          "model_dtype": "bfloat16",
+          "num_engines": 3,
+          "num_prefill": 0,
+          "offload_kv_for_weight_sync": false,
+          "pipeline_parallel_size": 1,
+          "prefill_init_kwargs": {},
+          "router_init_kwargs": {},
+          "run_engines_locally": true,
+          "scale_moe_lora_rank": false,
+          "served_model_name": null,
+          "speculative_config": null,
+          "tensor_parallel_size": 8,
+          "use_expandable_segments": false,
+          "vllm_v1_disable_multiproc": true,
+          "weight_sync_backend": "nccl",
+          "weight_transfer_threshold_cuda_ipc_GB": 1.0
+        },
+        "max_input_length": 512,
+        "max_turns": 1,
+        "merge_stepwise_output": false,
+        "n_samples_per_prompt": 4,
+        "sampling_params": {
+          "additional_kwargs": null,
+          "logprobs": 1,
+          "max_generate_length": 384,
+          "min_p": 0.0,
+          "repetition_penalty": 1.0,
+          "stop": null,
+          "temperature": 1.0,
+          "top_k": -1,
+          "top_p": 1.0
+        },
+        "step_wise_trajectories": false,
+        "use_cache_salt": true,
+        "use_conversation_multi_turn": true,
+        "vision_language_generator": false,
+        "zero_reward_on_non_stop": false
+      },
+      "isoexec": null,
+      "trainer": {
+        "algorithm": {
+          "advantage_batch_normalize": false,
+          "advantage_estimator": "grpo",
+          "cispo": {
+            "cispo_anchor": "old",
+            "cispo_eps_clip_high": 4.0,
+            "cispo_eps_clip_low": 1.0
+          },
+          "clip_cov": {
+            "clip_cov_lb": 1.0,
+            "clip_cov_ub": 5.0,
+            "clip_ratio": 0.0002
+          },
+          "clip_ratio_c": 3.0,
+          "dppo": {
+            "delta_high": 0.2,
+            "delta_low": 0.2,
+            "dppo_type": "binary_tv"
+          },
+          "dynamic_sampling": {
+            "max_sample_batches": 30,
+            "min_replace_ratio": 0.3,
+            "type": null
+          },
+          "enable_sample_support_replay": false,
+          "enable_score_centering": false,
+          "entropy_loss_coef": 0.01,
+          "eps_clip_high": 0.2,
+          "eps_clip_low": 0.2,
+          "gamma": 1.0,
+          "grpo_norm_by_std": false,
+          "kl_cov": {
+            "kl_cov_frac": 0.2,
+            "ppo_kl_coef": 1.0
+          },
+          "kl_ctrl": {
+            "horizon": 10000,
+            "kl_target": 0.1,
+            "type": "fixed"
+          },
+          "kl_estimator_type": "k3",
+          "kl_loss_coef": 0.001,
+          "lambd": 1.0,
+          "loss_reduction": "sequence_mean",
+          "max_seq_len": null,
+          "off_policy_correction": {
+            "geo_mask_high": 1.01,
+            "geo_mask_low": 0.99,
+            "outlier_token_is_threshold_high": null,
+            "outlier_token_is_threshold_low": null,
+            "product_mask_high": 2.0,
+            "product_mask_low": 0.5,
+            "sequence_mask_metric": null,
+            "sequence_tis_ratio_clip_high": 5.0,
+            "tis_ratio_type": null,
+            "token_mask_is_threshold_high": null,
+            "token_mask_is_threshold_low": null,
+            "token_tis_ratio_clip_high": 2.0
+          },
+          "policy_loss_type": "dppo",
+          "sapo": {
+            "tau_neg": 1.05,
+            "tau_pos": 1.0
+          },
+          "temperature": 1.0,
+          "tis_imp_ratio_cap": -1.0,
+          "use_entropy_loss": true,
+          "use_kl_in_reward": false,
+          "use_kl_loss": false,
+          "use_tis": false,
+          "value_clip": 0.2,
+          "value_head_prefix": "value_head",
+          "zero_variance_filter": false,
+          "zero_variance_filter_tol": 1e-06
+        },
+        "balance_dp_tokens": false,
+        "bf16": true,
+        "ckpt_interval": -1,
+        "ckpt_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/checkpoints",
+        "critic": {
+          "fsdp_config": {
+            "cpu_offload": false,
+            "fsdp_size": -1,
+            "mixed_precision": null,
+            "reshard_after_forward": true,
+            "wrap_policy": {}
+          },
+          "model": {
+            "fake_int4_qat": {
+              "bf16_base_path": null,
+              "enabled": false,
+              "group_size": 32,
+              "q_min": -8.0,
+              "scale_divisor": 7.5,
+              "symmetric": true
+            },
+            "lora": {
+              "alpha": 16,
+              "dropout": 0.0,
+              "exclude_modules": null,
+              "init_adapter_path": null,
+              "init_method": "kaiming",
+              "lora_sync_path": "/tmp/skyrl_lora_sync",
+              "max_cpu_loras": null,
+              "max_lora_rank": null,
+              "max_loras": 1,
+              "rank": 0,
+              "share_expert_adapters": true,
+              "sync_mode": "disk",
+              "target_modules": "all-linear",
+              "train_attn": true,
+              "train_mlp": true
+            },
+            "path": null
+          },
+          "model_config_kwargs": {},
+          "optimizer_config": {
+            "adam_betas": [
+              0.9,
+              0.999
+            ],
+            "lr": 5e-06,
+            "max_grad_norm": 1.0,
+            "num_warmup_steps": 0,
+            "offload_after_step": true,
+            "scheduler": "constant_with_warmup",
+            "weight_decay": 0.01
+          },
+          "sequence_parallel_size": 1
+        },
+        "critic_mini_batch_size": 256,
+        "disable_fast_tokenizer": false,
+        "dump_data_batch": false,
+        "dump_eval_results": true,
+        "enable_ray_gpu_monitor": true,
+        "epochs": 1,
+        "eval_batch_size": 1024,
+        "eval_before_train": false,
+        "eval_interval": -1,
+        "export_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/exports",
+        "extra_runtime_env_vars": {
+          "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+          "MKL_NUM_THREADS": "8",
+          "NVTE_TENSOR_HANDLE_POOL_SIZE_MB": "512",
+          "OMP_NUM_THREADS": "8",
+          "OPENBLAS_NUM_THREADS": "1",
+          "SKYRL_DSV41_ENGRAM_TABLE_DEVICE": "cpu",
+          "SKYRL_FROZEN_OFFLOAD_DIR": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/native/frozen",
+          "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL": "16000000",
+          "SKYRL_ROLLOUT_AUDIT_LOG": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/coordinator.log",
+          "SKYRL_STEP_METRICS_JSONL": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/steps.jsonl",
+          "SKYRL_VLLM_STEPS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/vllm-steps",
+          "SKYRL_WORKER_NCCL_TIMEOUT_IN_S": "5400",
+          "V41_3ARM_PROBE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/probe",
+          "V41_3ARM_RUN_ID": "20261208T023624-native-bf16-5e91167b",
+          "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+          "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1800",
+          "VLLM_ISOEXEC_REGISTERED": "0",
+          "VLLM_PLUGINS": "lora_filesystem_resolver,lora_hf_hub_resolver,skyrl_beam_lora,skyrl_deepseek_v41,skyrl_kimi_k25_lora,skyrl_r3_pp_relay",
+          "WANDB_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native",
+          "WANDB_ENTITY": "zander-jiang",
+          "WANDB_RUN_GROUP": "v41-lowbit-3x8-reduced-run06"
+        },
+        "flash_attn": true,
+        "fully_async": {
+          "clear_kv_cache_on_weight_sync": false,
+          "enabled": false,
+          "max_staleness_steps": 4,
+          "num_parallel_generation_workers": 768,
+          "sample_full_batch": false,
+          "simulate_training": false,
+          "simulate_training_step_seconds": 30.0,
+          "simulate_weight_sync_seconds": 0.0
+        },
+        "fused_lm_head_logprob": false,
+        "fused_lm_head_logprob_backend": "torch",
+        "gradient_checkpointing": false,
+        "gradient_checkpointing_use_reentrant": false,
+        "grafana_annotations": {
+          "enabled": false,
+          "organization_id": null,
+          "tags": [],
+          "token_env_var": "GRAFANA_API_TOKEN"
+        },
+        "hf_save_interval": -1,
+        "log_example_interval": -1,
+        "log_mfu": true,
+        "log_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/logs",
+        "logger": "wandb",
+        "logprobs_chunk_size": 1024,
+        "max_ckpts_to_keep": -1,
+        "max_prompt_length": 512,
+        "max_tokens_per_microbatch": 768,
+        "max_training_steps": 10,
+        "micro_forward_batch_size_per_gpu": 1,
+        "micro_train_batch_size_per_gpu": 1,
+        "mtp": {
+          "enabled": false,
+          "loss_weight": 0.1,
+          "num_speculative_tokens": 1
+        },
+        "num_logger_eval_samples": -1,
+        "num_logger_train_samples": -1,
+        "placement": {
+          "colocate_all": true,
+          "colocate_policy_ref": true,
+          "critic_num_gpus_per_node": 1,
+          "critic_num_nodes": 1,
+          "policy_num_gpus_per_node": 8,
+          "policy_num_nodes": 3,
+          "ref_num_gpus_per_node": 1,
+          "ref_num_nodes": 1
+        },
+        "policy": {
+          "fsdp_config": {
+            "cpu_offload": false,
+            "fsdp_size": -1,
+            "mixed_precision": null,
+            "reshard_after_forward": true,
+            "wrap_policy": {}
+          },
+          "inference_only_init": false,
+          "language_model_only": false,
+          "megatron_config": {
+            "async_dist_ckpt_save": false,
+            "async_save_prestage_to_cpu": false,
+            "context_parallel_size": 1,
+            "ddp_config": {
+              "average_in_collective": true,
+              "fp8_param_gather": false,
+              "grad_reduce_in_fp32": true,
+              "overlap_grad_reduce": false,
+              "overlap_param_gather": false
+            },
+            "dist_ckpt_optim_fully_reshardable": false,
+            "empty_cuda_cache": true,
+            "expert_model_parallel_size": 24,
+            "expert_nvfp4": false,
+            "expert_nvfp4_activation_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_nvfp4_block_scale": "four_over_six",
+            "expert_nvfp4_mode": "w4a16",
+            "expert_nvfp4_stacked_sync": true,
+            "expert_nvfp4_weight_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_tensor_parallel_size": 1,
+            "fp8": null,
+            "fp8_amax_compute_algo": null,
+            "fp8_exclude_modules": null,
+            "fp8_param": null,
+            "fp8_recipe": null,
+            "freeze_dsa_indexer": true,
+            "freeze_moe_router": false,
+            "hf_export_config": {
+              "distributed_save": false,
+              "save_every_n_ranks": 1
+            },
+            "kv_cache_qat": false,
+            "kv_cache_qat_format": null,
+            "kv_cache_qat_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "lora_config": {
+              "experts_shared_outer_loras": false,
+              "lora_type": "lora",
+              "merge_lora": true,
+              "normalize_moe_lora": false,
+              "sequence_parallel_input_regather": true
+            },
+            "model_config_kwargs": {},
+            "moe_aux_loss_coeff": 0.0,
+            "moe_enable_routing_replay": false,
+            "moe_grouped_gemm": true,
+            "moe_per_layer_logging": false,
+            "moe_router_dtype": "fp32",
+            "moe_router_enable_expert_bias": null,
+            "moe_router_load_balancing_type": "none",
+            "moe_router_score_function": null,
+            "moe_token_dispatcher_type": "alltoall",
+            "mtp_loss_chunk_size": 1024,
+            "mtp_loss_topk": null,
+            "mtp_loss_weight": 0.1,
+            "mtp_num_layers": 0,
+            "num_layers_at_end_in_bf16": 0,
+            "num_layers_at_start_in_bf16": 0,
+            "optimizer_config_kwargs": {
+              "optimizer_cpu_offload": false,
+              "optimizer_offload_fraction": 0.0,
+              "overlap_cpu_optimizer_d2h_h2d": false,
+              "use_precision_aware_optimizer": false
+            },
+            "optimizer_offload_to_disk": {
+              "dir": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/native/optimizer",
+              "moment_storage_dtype": "fp32",
+              "staging_buffer_mb": 64
+            },
+            "pipeline_model_parallel_size": 1,
+            "te_precision_config_file": null,
+            "tensor_model_parallel_size": 4,
+            "transformer_config_kwargs": {
+              "deterministic_mode": false,
+              "disable_parameter_transpose_cache": true,
+              "gradient_accumulation_fusion": true,
+              "mlp_chunks_for_training": 1,
+              "moe_router_bias_update_rate": 0.0,
+              "recompute_granularity": null,
+              "recompute_method": null,
+              "recompute_modules": null,
+              "recompute_num_layers": null,
+              "sequence_parallel": true
+            }
+          },
+          "model": {
+            "fake_int4_qat": {
+              "bf16_base_path": null,
+              "enabled": false,
+              "group_size": 32,
+              "q_min": -8.0,
+              "scale_divisor": 7.5,
+              "symmetric": true
+            },
+            "lora": {
+              "alpha": 16,
+              "dropout": 0.0,
+              "exclude_modules": null,
+              "init_adapter_path": null,
+              "init_method": "kaiming",
+              "lora_sync_path": "/tmp/skyrl_lora_sync",
+              "max_cpu_loras": null,
+              "max_lora_rank": null,
+              "max_loras": 1,
+              "rank": 0,
+              "share_expert_adapters": true,
+              "sync_mode": "disk",
+              "target_modules": "all-linear",
+              "train_attn": true,
+              "train_mlp": true
+            },
+            "path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"
+          },
+          "model_config_kwargs": {},
+          "optimizer_config": {
+            "adam_betas": [
+              0.9,
+              0.999
+            ],
+            "lr": 1e-06,
+            "max_grad_norm": 1.0,
+            "num_warmup_steps": 0,
+            "offload_after_step": true,
+            "scheduler": "constant_with_warmup",
+            "weight_decay": 0.01
+          },
+          "record_memory": false,
+          "sequence_parallel_size": 1,
+          "torch_profiler_config": {
+            "active": 1,
+            "activities": [
+              "cpu",
+              "cuda"
+            ],
+            "enable": false,
+            "export_type": "chrome_trace",
+            "profile_memory": false,
+            "ranks": [
+              0
+            ],
+            "record_shapes": true,
+            "repeat": 1,
+            "save_path": null,
+            "skip_first": 10,
+            "use_gzip": false,
+            "wait": 0,
+            "warmup": 1,
+            "with_flops": false,
+            "with_modules": false,
+            "with_stack": true
+          },
+          "use_torch_compile": false
+        },
+        "policy_mini_batch_size": 96,
+        "print_example_interval": 1,
+        "project_name": "osdi-isoexec-v41-flash-lowbit-3x8-reduced",
+        "recompute_old_logprobs_per_minibatch": true,
+        "ref": {
+          "fsdp_config": {
+            "cpu_offload": false,
+            "fsdp_size": -1,
+            "mixed_precision": null,
+            "reshard_after_forward": true,
+            "wrap_policy": {}
+          },
+          "language_model_only": false,
+          "megatron_config": {
+            "async_dist_ckpt_save": false,
+            "async_save_prestage_to_cpu": false,
+            "context_parallel_size": 1,
+            "ddp_config": {
+              "average_in_collective": true,
+              "fp8_param_gather": false,
+              "grad_reduce_in_fp32": true,
+              "overlap_grad_reduce": false,
+              "overlap_param_gather": false
+            },
+            "dist_ckpt_optim_fully_reshardable": false,
+            "empty_cuda_cache": null,
+            "expert_model_parallel_size": 1,
+            "expert_nvfp4": false,
+            "expert_nvfp4_activation_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_nvfp4_block_scale": "four_over_six",
+            "expert_nvfp4_mode": "w4a16",
+            "expert_nvfp4_stacked_sync": true,
+            "expert_nvfp4_weight_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_tensor_parallel_size": null,
+            "fp8": null,
+            "fp8_amax_compute_algo": null,
+            "fp8_exclude_modules": null,
+            "fp8_param": null,
+            "fp8_recipe": null,
+            "freeze_dsa_indexer": false,
+            "freeze_moe_router": false,
+            "hf_export_config": {
+              "distributed_save": false,
+              "save_every_n_ranks": 1
+            },
+            "kv_cache_qat": false,
+            "kv_cache_qat_format": null,
+            "kv_cache_qat_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "lora_config": {
+              "experts_shared_outer_loras": false,
+              "lora_type": "lora",
+              "merge_lora": true,
+              "normalize_moe_lora": false,
+              "sequence_parallel_input_regather": true
+            },
+            "model_config_kwargs": {},
+            "moe_aux_loss_coeff": 0.0,
+            "moe_enable_routing_replay": false,
+            "moe_grouped_gemm": true,
+            "moe_per_layer_logging": false,
+            "moe_router_dtype": "fp32",
+            "moe_router_enable_expert_bias": null,
+            "moe_router_load_balancing_type": "none",
+            "moe_router_score_function": null,
+            "moe_token_dispatcher_type": "alltoall",
+            "mtp_loss_chunk_size": 1024,
+            "mtp_loss_topk": null,
+            "mtp_loss_weight": 0.1,
+            "mtp_num_layers": null,
+            "num_layers_at_end_in_bf16": 0,
+            "num_layers_at_start_in_bf16": 0,
+            "optimizer_config_kwargs": {
+              "optimizer_cpu_offload": false,
+              "optimizer_offload_fraction": 0.0,
+              "overlap_cpu_optimizer_d2h_h2d": false,
+              "use_precision_aware_optimizer": false
+            },
+            "optimizer_offload_to_disk": {
+              "dir": null,
+              "moment_storage_dtype": "fp32",
+              "staging_buffer_mb": 256
+            },
+            "pipeline_model_parallel_size": 1,
+            "te_precision_config_file": null,
+            "tensor_model_parallel_size": 1,
+            "transformer_config_kwargs": {
+              "gradient_accumulation_fusion": false,
+              "recompute_granularity": "full",
+              "recompute_method": "uniform",
+              "recompute_modules": [
+                "core_attn"
+              ],
+              "recompute_num_layers": 1
+            }
+          },
+          "model": {
+            "fake_int4_qat": {
+              "bf16_base_path": null,
+              "enabled": false,
+              "group_size": 32,
+              "q_min": -8.0,
+              "scale_divisor": 7.5,
+              "symmetric": true
+            },
+            "lora": {
+              "alpha": 16,
+              "dropout": 0.0,
+              "exclude_modules": null,
+              "init_adapter_path": null,
+              "init_method": "kaiming",
+              "lora_sync_path": "/tmp/skyrl_lora_sync",
+              "max_cpu_loras": null,
+              "max_lora_rank": null,
+              "max_loras": 1,
+              "rank": 0,
+              "share_expert_adapters": true,
+              "sync_mode": "disk",
+              "target_modules": "all-linear",
+              "train_attn": true,
+              "train_mlp": true
+            },
+            "path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"
+          },
+          "model_config_kwargs": {},
+          "sequence_parallel_size": 1
+        },
+        "remove_microbatch_padding": true,
+        "resume_mode": null,
+        "resume_path": null,
+        "run_name": "v41-lowbit-3x8-reduced-run06-native",
+        "seed": 42,
+        "sequence_parallel_backend": "ulysses",
+        "step_timeout_s": null,
+        "strategy": "megatron",
+        "tags": null,
+        "train_batch_size": 96,
+        "update_epochs_per_batch": 1,
+        "update_ref_every_epoch": false,
+        "use_expandable_segments": true,
+        "vocab_entropy_chunk_memory_mb": 512,
+        "vocab_entropy_chunk_size": 0,
+        "weight_sync_timeout_s": null
+      }
+    },
+    "hosts": [
+      "ray-worker-0",
+      "ray-worker-1",
+      "ray-worker-3"
+    ],
+    "gate": "PASS",
+    "config_diff": "PASS",
+    "generated_workload_steps_2_on": {
+      "generated_response_tokens": 739827,
+      "returned_responses": 3456,
+      "mean_generated_tokens_per_step": 82203.0,
+      "mean_tokens_per_response": 214.0703125,
+      "generated_response_tokens_per_generate_second": 5198.8618094822405
+    },
+    "mean_seconds_steps_2_on": {
+      "step": 785.5903096993765,
+      "generate": 15.811730146408081,
+      "policy_train": 647.1444925996992,
+      "sync_weights": 91.85454532835219
+    },
+    "inputs": {
+      "arm": "native",
+      "checkpoint": {
+        "files": 56,
+        "manifest_sha256": "1a5faa8b9245c4713aaea37af995fc4f94cd88b732e50f6e321afd33807e8e47",
+        "rehashed": false,
+        "total_bytes": 510312389361
+      },
+      "code": {
+        "isoexec": {
+          "commit": "a3aa88ec2b9bcb0affd576517284279d4e73b725",
+          "dirty": [],
+          "module": "isoexec",
+          "path": "/mnt/local_storage/v41/code/IsoExec/isoexec",
+          "root": "/mnt/local_storage/v41/code/IsoExec"
+        },
+        "launcher_root": "/mnt/local_storage/v41/code/IsoExec",
+        "skyrl": {
+          "commit": "235d5702aa7b9ada5c0cc3927f36b4de0f7114a5",
+          "dirty": [],
+          "module": "skyrl",
+          "path": "/mnt/local_storage/v41/code/SkyRL/skyrl",
+          "root": "/mnt/local_storage/v41/code/SkyRL",
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        },
+        "skyrl_gym": {
+          "commit": "235d5702aa7b9ada5c0cc3927f36b4de0f7114a5",
+          "dirty": [],
+          "module": "skyrl_gym",
+          "path": "/mnt/local_storage/v41/code/SkyRL/skyrl-gym/skyrl_gym",
+          "root": "/mnt/local_storage/v41/code/SkyRL",
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      },
+      "data_sha256": {
+        "train.parquet": "5d9cf2a5d7af534851296c6a480fd2e2bb48c5fbe2481a147f656baf34132c80",
+        "validation.parquet": "4cf0d63db0c4a424f9e0b6dc2776cd06563537cf8ce0c8a02a0e8caf1122f0ca"
+      },
+      "deployment": {
+        "chunked_prefill": true,
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "engine": {
+          "count": 3,
+          "dp": 1,
+          "ep": 8,
+          "per_node": 1,
+          "tp": 8
+        },
+        "gpus_per_node": 8,
+        "max_cudagraph_capture_size": 128,
+        "max_model_len": 2048,
+        "max_num_batched_tokens": 4096,
+        "max_num_seqs": 128,
+        "name": "node3x8-gsm8k-lowbit-reduced-fallback",
+        "nodes": 3,
+        "prefix_caching": true,
+        "shared": {
+          "ced_prefill": "bounded_replay",
+          "recipe": "sm100_lowbit_native"
+        },
+        "trainer": {
+          "dp": 6,
+          "ep": 24,
+          "etp": 1,
+          "mlp_chunks_for_training": 1,
+          "recompute": false,
+          "remove_microbatch_padding": true,
+          "sequence_parallel": true,
+          "tp": 4
+        },
+        "trainer_max_tokens": 960,
+        "workload": {
+          "label": "reduced-fallback",
+          "max_generate_length": 384,
+          "max_tokens_per_microbatch": 768,
+          "reason": "384-token responses and 768-token microbatches instead of the recipe's 1,024 and 1,536 (the fallback if 512 and 1,024 do not fit), so that both arms train without activation recomputation at 3x8 TP4 (SP, one MLP chunk, packed microbatches); pending the operator's measured trainer peaks (PR #16)"
+        }
+      },
+      "deployment_sha256": "90fef043283043cca06661563fe42ffc61d053a44e5c1bf06264160de1a583ad",
+      "entry_sha256": "3452de29bd2fd4d6e543e2401248b5ae4e8addff5bf346c81893e0de7230cc7e",
+      "environment": {
+        "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+        "CUDA_DRIVER_VERSION": "575.51.02",
+        "CUDA_HOME": "/mnt/local_storage/glm53/cuda-13.0",
+        "CUDA_MODULE_LOADING": "LAZY",
+        "CUDA_VERSION": "12.9.0.036",
+        "CXX": "g++",
+        "HOME": "/root",
+        "LD_LIBRARY_PATH": "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib64:/usr/local/gib/lib64",
+        "MKL_NUM_THREADS": "8",
+        "NCCL_CONF_FILE": "/usr/local/gib/scripts/nccl.conf",
+        "NCCL_VERSION": "2.26.3",
+        "NVTE_TENSOR_HANDLE_POOL_SIZE_MB": "512",
+        "OMP_NUM_THREADS": "8",
+        "PATH": "/mnt/local_storage/glm53/cuda-13.0/bin:/mnt/local_storage/v41/runtime/venv/bin:/mnt/local_storage/glm53/cuda-13.0/bin:/usr/local/nvidia/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PYTHONPATH": "/mnt/local_storage/v41/code/IsoExec:/mnt/local_storage/v41/code/SkyRL:/mnt/local_storage/v41/code/SkyRL/skyrl-gym:/mnt/local_storage/v41/code/IsoExec:/mnt/local_storage/v41/code/SkyRL:/mnt/local_storage/v41/code/SkyRL/skyrl-gym",
+        "PYTORCH_BUILD_NUMBER": "0",
+        "PYTORCH_BUILD_VERSION": "2.7.0a0+79aa174",
+        "PYTORCH_HOME": "/opt/pytorch/pytorch",
+        "PYTORCH_NVML_BASED_CUDA_CHECK": "1",
+        "PYTORCH_VERSION": "2.7.0a0+79aa174",
+        "RAY_ADDRESS": "10.60.3.7:6400",
+        "RAY_DEDUP_LOGS": "0",
+        "RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES": "2147483648",
+        "RAY_ENABLE_UV_RUN_RUNTIME_ENV": "0",
+        "RAY_HEAD_MOSH_PORT": "udp://34.118.231.51:60000",
+        "RAY_HEAD_MOSH_PORT_60000_UDP": "udp://34.118.231.51:60000",
+        "RAY_HEAD_MOSH_PORT_60000_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60000_UDP_PORT": "60000",
+        "RAY_HEAD_MOSH_PORT_60000_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60001_UDP": "udp://34.118.231.51:60001",
+        "RAY_HEAD_MOSH_PORT_60001_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60001_UDP_PORT": "60001",
+        "RAY_HEAD_MOSH_PORT_60001_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60002_UDP": "udp://34.118.231.51:60002",
+        "RAY_HEAD_MOSH_PORT_60002_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60002_UDP_PORT": "60002",
+        "RAY_HEAD_MOSH_PORT_60002_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60003_UDP": "udp://34.118.231.51:60003",
+        "RAY_HEAD_MOSH_PORT_60003_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60003_UDP_PORT": "60003",
+        "RAY_HEAD_MOSH_PORT_60003_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60004_UDP": "udp://34.118.231.51:60004",
+        "RAY_HEAD_MOSH_PORT_60004_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60004_UDP_PORT": "60004",
+        "RAY_HEAD_MOSH_PORT_60004_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60005_UDP": "udp://34.118.231.51:60005",
+        "RAY_HEAD_MOSH_PORT_60005_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60005_UDP_PORT": "60005",
+        "RAY_HEAD_MOSH_PORT_60005_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60006_UDP": "udp://34.118.231.51:60006",
+        "RAY_HEAD_MOSH_PORT_60006_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60006_UDP_PORT": "60006",
+        "RAY_HEAD_MOSH_PORT_60006_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60007_UDP": "udp://34.118.231.51:60007",
+        "RAY_HEAD_MOSH_PORT_60007_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60007_UDP_PORT": "60007",
+        "RAY_HEAD_MOSH_PORT_60007_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60008_UDP": "udp://34.118.231.51:60008",
+        "RAY_HEAD_MOSH_PORT_60008_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60008_UDP_PORT": "60008",
+        "RAY_HEAD_MOSH_PORT_60008_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60009_UDP": "udp://34.118.231.51:60009",
+        "RAY_HEAD_MOSH_PORT_60009_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60009_UDP_PORT": "60009",
+        "RAY_HEAD_MOSH_PORT_60009_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_SERVICE_HOST": "34.118.231.51",
+        "RAY_HEAD_MOSH_SERVICE_PORT": "60000",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60000": "60000",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60001": "60001",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60002": "60002",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60003": "60003",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60004": "60004",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60005": "60005",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60006": "60006",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60007": "60007",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60008": "60008",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60009": "60009",
+        "RAY_HEAD_SSH_443_PORT": "tcp://34.118.225.117:443",
+        "RAY_HEAD_SSH_443_PORT_443_TCP": "tcp://34.118.225.117:443",
+        "RAY_HEAD_SSH_443_PORT_443_TCP_ADDR": "34.118.225.117",
+        "RAY_HEAD_SSH_443_PORT_443_TCP_PORT": "443",
+        "RAY_HEAD_SSH_443_PORT_443_TCP_PROTO": "tcp",
+        "RAY_HEAD_SSH_443_SERVICE_HOST": "34.118.225.117",
+        "RAY_HEAD_SSH_443_SERVICE_PORT": "443",
+        "RAY_HEAD_SSH_443_SERVICE_PORT_SSH_443": "443",
+        "RAY_HEAD_SSH_PORT": "tcp://34.118.226.100:22",
+        "RAY_HEAD_SSH_PORT_22_TCP": "tcp://34.118.226.100:22",
+        "RAY_HEAD_SSH_PORT_22_TCP_ADDR": "34.118.226.100",
+        "RAY_HEAD_SSH_PORT_22_TCP_PORT": "22",
+        "RAY_HEAD_SSH_PORT_22_TCP_PROTO": "tcp",
+        "RAY_HEAD_SSH_SERVICE_HOST": "34.118.226.100",
+        "RAY_HEAD_SSH_SERVICE_PORT": "22",
+        "RAY_HEAD_SSH_SERVICE_PORT_SSH": "22",
+        "RAY_V41_PORTS": "--port=6400 --node-manager-port=6401 --object-manager-port=6402 --dashboard-port=8276 --ray-client-server-port=10111 --metrics-export-port=6405 --runtime-env-agent-port=6406 --dashboard-agent-grpc-port=6407 --dashboard-agent-listen-port=6408 --min-worker-port=40000 --max-worker-port=49999 --temp-dir=/tmp/ray_v41",
+        "RAY_worker_register_timeout_seconds": "1000",
+        "SKYRL_DSV41_ENGRAM_TABLE_DEVICE": "cpu",
+        "SKYRL_FROZEN_OFFLOAD_DIR": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/native/frozen",
+        "SKYRL_LD_LIBRARY_PATH_EXPORT": "1",
+        "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL": "16000000",
+        "SKYRL_PYTHONPATH_EXPORT": "1",
+        "SKYRL_ROLLOUT_AUDIT_LOG": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/coordinator.log",
+        "SKYRL_SRC": "/mnt/local_storage/v41/code/SkyRL",
+        "SKYRL_STEP_METRICS_JSONL": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/steps.jsonl",
+        "SKYRL_VLLM_STEPS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native/vllm-steps",
+        "SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S": "7200",
+        "SKYRL_WORKER_NCCL_TIMEOUT_IN_S": "5400",
+        "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor_root",
+        "TORCHINDUCTOR_COMPILE_THREADS": "1",
+        "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "1",
+        "TORCH_CUDA_ARCH_LIST": "10.0a",
+        "TORCH_NCCL_USE_COMM_NONBLOCKING": "0",
+        "TPU_VISIBLE_CHIPS": "",
+        "TRITON_CACHE_AUTOTUNING": "1",
+        "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+        "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1800",
+        "VLLM_WORKER_0_LB_PORT": "tcp://34.118.235.52:80",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP": "tcp://34.118.235.52:54943",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP_ADDR": "34.118.235.52",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP_PORT": "54943",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP_PROTO": "tcp",
+        "VLLM_WORKER_0_LB_PORT_80_TCP": "tcp://34.118.235.52:80",
+        "VLLM_WORKER_0_LB_PORT_80_TCP_ADDR": "34.118.235.52",
+        "VLLM_WORKER_0_LB_PORT_80_TCP_PORT": "80",
+        "VLLM_WORKER_0_LB_PORT_80_TCP_PROTO": "tcp",
+        "VLLM_WORKER_0_LB_SERVICE_HOST": "34.118.235.52",
+        "VLLM_WORKER_0_LB_SERVICE_PORT": "80",
+        "VLLM_WORKER_0_LB_SERVICE_PORT_DIRECT": "54943",
+        "VLLM_WORKER_0_LB_SERVICE_PORT_HTTP": "80",
+        "WANDB_BASE_URL": "https://api.forge.coreweave.com",
+        "WANDB_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/native",
+        "WANDB_ENTITY": "zander-jiang",
+        "WANDB_PROJECT": "osdi-isoexec-v41-flash-lowbit-3x8-reduced",
+        "WANDB_RUN_GROUP": "v41-lowbit-3x8-reduced-run06",
+        "XDG_CACHE_HOME": "/mnt/local_storage/v41/xdg-cache"
+      },
+      "ep_grad_sum": {
+        "ISOEXEC_RUN_RECEIPTS": null
+      },
+      "host": "ray-worker-0",
+      "launcher_sha256": "514b6d97a03df62a2bcf7ea9644e7437653fed02037de93b01e39da46c136bff",
+      "model": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec",
+      "model_config_sha256": "e08505255ab165446458512915a9b74927cf8b5e3b8a06cb467445fb093abd79",
+      "model_index_sha256": "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8",
+      "problems": [],
+      "profile": "lowbit",
+      "program_sha256": "6e39a960b4d7699e56a39772194ef4ebe93798b0d1d13e2c86bf1b9fd5a38f01",
+      "recorded_at": "2026-12-08T02:34:59+0000",
+      "runtime": {
+        "cudnn": 92400,
+        "driver": [
+          "580.126.09"
+        ],
+        "executable": "/mnt/local_storage/v41/runtime/venv/bin/python",
+        "kernel": "6.12.68+",
+        "nccl": "2.30.7",
+        "nvcc": [
+          "Build cuda_13.0.r13.0/compiler.36424714_0"
+        ],
+        "packages": {
+          "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+          "flashinfer-cubin": "0.7.2.post1",
+          "flashinfer-python": "0.7.2.post1",
+          "huggingface-hub": "1.32.0",
+          "isoexec": "0.1.0",
+          "megatron-bridge": "0.8.0+7171584b",
+          "megatron-core": "0.21.0+ed9c2c8c1",
+          "numpy": "2.3.5",
+          "nvidia-cudnn-cu13": "9.24.0.43",
+          "nvidia-cutlass-dsl": "4.8.0",
+          "nvidia-nccl-cu13": "2.30.7",
+          "ray": "2.57.0",
+          "safetensors": "0.8.0",
+          "skyrl": "0.6.0.dev0",
+          "skyrl-gym": "0.4.0",
+          "torch": "2.14.0+cu130",
+          "transformer-engine": "2.19.0",
+          "transformer-engine-cu13": "2.19.0+cu.13.0",
+          "transformer_engine": "2.19.0",
+          "transformers": "5.22.0",
+          "triton": "3.8.0",
+          "vllm": "0.33.0",
+          "wandb": "0.30.0"
+        },
+        "python": "3.12.13",
+        "torch": "2.14.0+cu130",
+        "torch_cuda": "13.0",
+        "torch_git": "08187d9e0fba026dc8217405802ab5381dc88d90",
+        "vllm_cumem_allocator": {
+          "path": "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/vllm/cumem_allocator.abi3.so",
+          "sha256": "92ad21a86537952bd9229c2ecd88ac66a5787f37ec60ddf8b26be3ff04205c32"
+        }
+      },
+      "settings": {
+        "engine_gpu_memory_utilization": 0.8,
+        "max_generate_length": 384,
+        "max_prompt_length": 512,
+        "max_tokens_per_microbatch": 768,
+        "native_precision": "bf16",
+        "samples_per_prompt": 4,
+        "seed": 42,
+        "steps": 10,
+        "train_batch_size": 96,
+        "workload": "reduced-fallback"
+      }
+    },
+    "step_components_seconds": {
+      "generate": [
+        14.39870309829712,
+        19.577026844024658,
+        21.760138750076294,
+        15.746067523956299,
+        19.202813625335693,
+        16.26061987876892,
+        15.979857683181763,
+        11.441361427307129,
+        13.368042945861816,
+        8.969642639160156
+      ],
+      "policy_train": [
+        854.0080323219299,
+        801.7533628940582,
+        714.8244714736938,
+        653.1473321914673,
+        679.207766532898,
+        618.0165693759918,
+        597.21320104599,
+        596.9462213516235,
+        584.8636457920074,
+        578.327862739563
+      ],
+      "sync_weights": [
+        90.6825361251831,
+        89.92215943336487,
+        88.53211808204651,
+        94.85728931427002,
+        95.40821361541748,
+        92.1653299331665,
+        92.38908648490906,
+        90.9040641784668,
+        92.07625532150269,
+        90.43639159202576
+      ]
+    },
+    "rollout_moe_backends": [],
+    "median_step_seconds_2_on": 759.480400800705,
+    "mean_step_seconds_2_on": 785.5903096993765
+  },
+  "isoexec": {
+    "exit_code": 0,
+    "profile": "lowbit",
+    "native_precision": "bf16",
+    "complete_steps": true,
+    "steps": [
+      {
+        "step": 1,
+        "different_tokens": 0,
+        "audited_tokens": 84583,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 84583,
+        "returned_responses": 384,
+        "mean_response_tokens": 220.26822916666666,
+        "min_response_tokens": 75,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 636.5044038295746,
+          "generate": 6.916842699050903,
+          "policy_train": 579.3822016716003,
+          "sync_weights": 29.247870922088623
+        }
+      },
+      {
+        "step": 2,
+        "different_tokens": 0,
+        "audited_tokens": 82046,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 82046,
+        "returned_responses": 384,
+        "mean_response_tokens": 213.66145833333334,
+        "min_response_tokens": 54,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 588.0328698158264,
+          "generate": 5.892569541931152,
+          "policy_train": 527.7103815078735,
+          "sync_weights": 31.237651109695435
+        }
+      },
+      {
+        "step": 3,
+        "different_tokens": 0,
+        "audited_tokens": 81516,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 81516,
+        "returned_responses": 384,
+        "mean_response_tokens": 212.28125,
+        "min_response_tokens": 77,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 550.7318670749664,
+          "generate": 7.386656761169434,
+          "policy_train": 489.8964378833771,
+          "sync_weights": 30.538406372070312
+        }
+      },
+      {
+        "step": 4,
+        "different_tokens": 0,
+        "audited_tokens": 83206,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 83206,
+        "returned_responses": 384,
+        "mean_response_tokens": 216.68229166666666,
+        "min_response_tokens": 78,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 554.808944940567,
+          "generate": 7.3887670040130615,
+          "policy_train": 496.6945610046387,
+          "sync_weights": 28.85732889175415
+        }
+      },
+      {
+        "step": 5,
+        "different_tokens": 0,
+        "audited_tokens": 87084,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 87084,
+        "returned_responses": 384,
+        "mean_response_tokens": 226.78125,
+        "min_response_tokens": 87,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 572.997524023056,
+          "generate": 6.8858301639556885,
+          "policy_train": 507.1455497741699,
+          "sync_weights": 33.845892667770386
+        }
+      },
+      {
+        "step": 6,
+        "different_tokens": 0,
+        "audited_tokens": 86945,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 86945,
+        "returned_responses": 384,
+        "mean_response_tokens": 226.41927083333334,
+        "min_response_tokens": 81,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 576.9888622760773,
+          "generate": 10.738741159439087,
+          "policy_train": 511.6371548175812,
+          "sync_weights": 30.183302402496338
+        }
+      },
+      {
+        "step": 7,
+        "different_tokens": 0,
+        "audited_tokens": 84336,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 84336,
+        "returned_responses": 384,
+        "mean_response_tokens": 219.625,
+        "min_response_tokens": 72,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 558.897881269455,
+          "generate": 6.858699083328247,
+          "policy_train": 500.787216424942,
+          "sync_weights": 29.002978324890137
+        }
+      },
+      {
+        "step": 8,
+        "different_tokens": 0,
+        "audited_tokens": 82425,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 82425,
+        "returned_responses": 384,
+        "mean_response_tokens": 214.6484375,
+        "min_response_tokens": 77,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 562.5422830581665,
+          "generate": 7.217332124710083,
+          "policy_train": 503.14427375793457,
+          "sync_weights": 29.29478621482849
+        }
+      },
+      {
+        "step": 9,
+        "different_tokens": 0,
+        "audited_tokens": 83272,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 83272,
+        "returned_responses": 384,
+        "mean_response_tokens": 216.85416666666666,
+        "min_response_tokens": 74,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 548.9902234077454,
+          "generate": 8.013055086135864,
+          "policy_train": 489.7507789134979,
+          "sync_weights": 30.13621711730957
+        }
+      },
+      {
+        "step": 10,
+        "different_tokens": 0,
+        "audited_tokens": 73276,
+        "mean_abs_diff_nats": 0.0,
+        "max_abs_diff_nats": 0.0,
+        "generated_response_tokens": 73276,
+        "returned_responses": 384,
+        "mean_response_tokens": 190.82291666666666,
+        "min_response_tokens": 68,
+        "max_response_tokens": 384,
+        "timing_seconds": {
+          "step": 553.4859738349915,
+          "generate": 8.46192193031311,
+          "policy_train": 488.6117045879364,
+          "sync_weights": 33.3859429359436
+        }
+      }
+    ],
+    "step_seconds": [
+      636.5044038295746,
+      588.0328698158264,
+      550.7318670749664,
+      554.808944940567,
+      572.997524023056,
+      576.9888622760773,
+      558.897881269455,
+      562.5422830581665,
+      548.9902234077454,
+      553.4859738349915
+    ],
+    "grad_norm": [
+      0.11127475649118423,
+      0.10887286067008972,
+      0.120555080473423,
+      0.21185345947742462,
+      0.11624851822853088,
+      0.10631845146417618,
+      0.1178608387708664,
+      0.11863943189382553,
+      0.10039723664522171,
+      0.12699002027511597
+    ],
+    "paper_table": [
+      {
+        "step": 1,
+        "step_s": 636.5044038295746,
+        "step_without_logprob_forward_s": 617.5937147140503,
+        "generate_s": 6.916842699050903,
+        "fwd_logprobs_values_reward_s": 18.949002265930176,
+        "logprob_forward_s": 18.910689115524292,
+        "forward_backward_s": 60.060670614242554,
+        "optimizer_s": 519.3118872642517,
+        "policy_train_s": 579.3822016716003,
+        "weight_sync_s": 29.247870922088623,
+        "weight_transfer_s": 19.83998218202032,
+        "generated_tokens": 84583,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 195.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 62,
+        "responses_stopped_by_length": 61,
+        "generate_tokens_per_s": 12228.556247434408,
+        "train_tokens": 124215,
+        "train_tokens_per_s": 214.39215709702853,
+        "reward": 0.5390625,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 84583,
+        "grad_norm": 0.11127475649118423,
+        "trainer_peak_allocated_gb": 156.8975830078125
+      },
+      {
+        "step": 2,
+        "step_s": 588.0328698158264,
+        "step_without_logprob_forward_s": 567.4122161865234,
+        "generate_s": 5.892569541931152,
+        "fwd_logprobs_values_reward_s": 20.71408772468567,
+        "logprob_forward_s": 20.62065362930298,
+        "forward_backward_s": 66.44773769378662,
+        "optimizer_s": 461.2518768310547,
+        "policy_train_s": 527.7103815078735,
+        "weight_sync_s": 31.237651109695435,
+        "weight_transfer_s": 21.364223190117627,
+        "generated_tokens": 82046,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 192.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 62,
+        "responses_stopped_by_length": 62,
+        "generate_tokens_per_s": 13923.637118945453,
+        "train_tokens": 120234,
+        "train_tokens_per_s": 227.84088434350062,
+        "reward": 0.5442708333333334,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 82046,
+        "grad_norm": 0.10887286067008972,
+        "trainer_peak_allocated_gb": 160.84774780273438
+      },
+      {
+        "step": 3,
+        "step_s": 550.7318670749664,
+        "step_without_logprob_forward_s": 529.9247100353241,
+        "generate_s": 7.386656761169434,
+        "fwd_logprobs_values_reward_s": 20.848259449005127,
+        "logprob_forward_s": 20.807157039642334,
+        "forward_backward_s": 59.040244817733765,
+        "optimizer_s": 430.8440034389496,
+        "policy_train_s": 489.8964378833771,
+        "weight_sync_s": 30.538406372070312,
+        "weight_transfer_s": 20.783582146046683,
+        "generated_tokens": 81516,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 183.5,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 51,
+        "responses_stopped_by_length": 51,
+        "generate_tokens_per_s": 11035.574365458215,
+        "train_tokens": 121224,
+        "train_tokens_per_s": 247.4482168593725,
+        "reward": 0.546875,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 81516,
+        "grad_norm": 0.120555080473423,
+        "trainer_peak_allocated_gb": 160.84414672851562
+      },
+      {
+        "step": 4,
+        "step_s": 554.808944940567,
+        "step_without_logprob_forward_s": 535.1618773937225,
+        "generate_s": 7.3887670040130615,
+        "fwd_logprobs_values_reward_s": 19.68796467781067,
+        "logprob_forward_s": 19.647067546844482,
+        "forward_backward_s": 65.29320478439331,
+        "optimizer_s": 431.38966941833496,
+        "policy_train_s": 496.6945610046387,
+        "weight_sync_s": 28.85732889175415,
+        "weight_transfer_s": 18.700898410053924,
+        "generated_tokens": 83206,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 193.5,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 54,
+        "responses_stopped_by_length": 54,
+        "generate_tokens_per_s": 11261.148166508474,
+        "train_tokens": 122994,
+        "train_tokens_per_s": 247.62501878664895,
+        "reward": 0.5390625,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 83206,
+        "grad_norm": 0.21185345947742462,
+        "trainer_peak_allocated_gb": 160.79486083984375
+      },
+      {
+        "step": 5,
+        "step_s": 572.997524023056,
+        "step_without_logprob_forward_s": 549.9961926937103,
+        "generate_s": 6.8858301639556885,
+        "fwd_logprobs_values_reward_s": 23.11265802383423,
+        "logprob_forward_s": 23.001331329345703,
+        "forward_backward_s": 78.18121600151062,
+        "optimizer_s": 428.9539396762848,
+        "policy_train_s": 507.1455497741699,
+        "weight_sync_s": 33.845892667770386,
+        "weight_transfer_s": 23.52744209812954,
+        "generated_tokens": 87084,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 192.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 85,
+        "responses_stopped_by_length": 85,
+        "generate_tokens_per_s": 12646.841110872394,
+        "train_tokens": 127352,
+        "train_tokens_per_s": 251.11528644332853,
+        "reward": 0.515625,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 87084,
+        "grad_norm": 0.11624851822853088,
+        "trainer_peak_allocated_gb": 160.8165283203125
+      },
+      {
+        "step": 6,
+        "step_s": 576.9888622760773,
+        "step_without_logprob_forward_s": 554.970801115036,
+        "generate_s": 10.738741159439087,
+        "fwd_logprobs_values_reward_s": 22.10565686225891,
+        "logprob_forward_s": 22.01806116104126,
+        "forward_backward_s": 86.53092384338379,
+        "optimizer_s": 425.09277606010437,
+        "policy_train_s": 511.6371548175812,
+        "weight_sync_s": 30.183302402496338,
+        "weight_transfer_s": 20.455221896991134,
+        "generated_tokens": 86945,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 198.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 66,
+        "responses_stopped_by_length": 65,
+        "generate_tokens_per_s": 8096.386597751032,
+        "train_tokens": 126973,
+        "train_tokens_per_s": 248.17001424626966,
+        "reward": 0.53125,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 86945,
+        "grad_norm": 0.10631845146417618,
+        "trainer_peak_allocated_gb": 160.80422973632812
+      },
+      {
+        "step": 7,
+        "step_s": 558.897881269455,
+        "step_without_logprob_forward_s": 538.8205482959747,
+        "generate_s": 6.858699083328247,
+        "fwd_logprobs_values_reward_s": 20.14318037033081,
+        "logprob_forward_s": 20.077332973480225,
+        "forward_backward_s": 72.31626892089844,
+        "optimizer_s": 428.4569218158722,
+        "policy_train_s": 500.787216424942,
+        "weight_sync_s": 29.002978324890137,
+        "weight_transfer_s": 19.762280070921406,
+        "generated_tokens": 84336,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 193.0,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 61,
+        "responses_stopped_by_length": 61,
+        "generate_tokens_per_s": 12296.209379559947,
+        "train_tokens": 124056,
+        "train_tokens_per_s": 247.7219783796009,
+        "reward": 0.5598958333333334,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 84336,
+        "grad_norm": 0.1178608387708664,
+        "trainer_peak_allocated_gb": 160.81260681152344
+      },
+      {
+        "step": 8,
+        "step_s": 562.5422830581665,
+        "step_without_logprob_forward_s": 541.8553426265717,
+        "generate_s": 7.217332124710083,
+        "fwd_logprobs_values_reward_s": 20.728869915008545,
+        "logprob_forward_s": 20.68694043159485,
+        "forward_backward_s": 74.61713647842407,
+        "optimizer_s": 428.51311111450195,
+        "policy_train_s": 503.14427375793457,
+        "weight_sync_s": 29.29478621482849,
+        "weight_transfer_s": 19.590024553006515,
+        "generated_tokens": 82425,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 190.5,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 57,
+        "responses_stopped_by_length": 57,
+        "generate_tokens_per_s": 11420.424968084862,
+        "train_tokens": 122105,
+        "train_tokens_per_s": 242.68387094621966,
+        "reward": 0.6223958333333334,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 82425,
+        "grad_norm": 0.11863943189382553,
+        "trainer_peak_allocated_gb": 160.7369842529297
+      },
+      {
+        "step": 9,
+        "step_s": 548.9902234077454,
+        "step_without_logprob_forward_s": 529.9756317138672,
+        "generate_s": 8.013055086135864,
+        "fwd_logprobs_values_reward_s": 19.058201789855957,
+        "logprob_forward_s": 19.014591693878174,
+        "forward_backward_s": 60.2218062877655,
+        "optimizer_s": 429.5182569026947,
+        "policy_train_s": 489.7507789134979,
+        "weight_sync_s": 30.13621711730957,
+        "weight_transfer_s": 20.476370230084285,
+        "generated_tokens": 83272,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 183.5,
+        "response_length_p90": 384.0,
+        "responses_at_length_cap": 64,
+        "responses_stopped_by_length": 64,
+        "generate_tokens_per_s": 10392.041375589277,
+        "train_tokens": 123764,
+        "train_tokens_per_s": 252.70812284274035,
+        "reward": 0.5572916666666666,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 83272,
+        "grad_norm": 0.10039723664522171,
+        "trainer_peak_allocated_gb": 160.8414764404297
+      },
+      {
+        "step": 10,
+        "step_s": 553.4859738349915,
+        "step_without_logprob_forward_s": 532.676784992218,
+        "generate_s": 8.46192193031311,
+        "fwd_logprobs_values_reward_s": 20.886069774627686,
+        "logprob_forward_s": 20.809188842773438,
+        "forward_backward_s": 59.14606785774231,
+        "optimizer_s": 429.4516179561615,
+        "policy_train_s": 488.6117045879364,
+        "weight_sync_s": 33.3859429359436,
+        "weight_transfer_s": 23.016050128033385,
+        "generated_tokens": 73276,
+        "responses": 384,
+        "response_length_max": 384,
+        "response_length_p50": 165.0,
+        "response_length_p90": 347.09999999999997,
+        "responses_at_length_cap": 31,
+        "responses_stopped_by_length": 30,
+        "generate_tokens_per_s": 8659.498468959358,
+        "train_tokens": 111304,
+        "train_tokens_per_s": 227.79642598587895,
+        "reward": 0.6380208333333334,
+        "logprob_max_abs_diff": 0.0,
+        "logprob_mean_abs_diff": 0.0,
+        "differing_tokens": 0,
+        "audited_tokens": 73276,
+        "grad_norm": 0.12699002027511597,
+        "trainer_peak_allocated_gb": 160.849853515625
+      }
+    ],
+    "missing_paper_columns": [],
+    "log_evidence": {
+      "counts": {
+        "refusals": 0,
+        "isoexec_tagged": 4897,
+        "native_reload_patch": 27,
+        "flashinfer_autotune_runs": 24,
+        "pik_fallbacks": 0,
+        "pik_unavailable": 0,
+        "ep_forward_rows": 0,
+        "sampler_kernels": 0
+      },
+      "examples": {
+        "native_reload_patch": "2026-12-08 06:08:39.203 | INFO     | skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v4_reload:apply_deepseek_v4_reload_patch:69 - Installed DeepSeek-V4/V4.1 weight-sync reload patch (vllm#64357 finalize)",
+        "isoexec_tagged": "(skyrl_entrypoint pid=3915368) [ISOEXEC-ROWINV-LOGPROB] vLLM Model Runner V2 compute_token_logprobs HOOKED (complete 1+vocab gathers use the full-row leaf-tree producer). Judge engagement by served>0.",
+        "flashinfer_autotune_runs": "(RayWorkerProc pid=3918937) (Worker_TP0_EP0 pid=3918937) INFO 12-08 06:14:45 [kernel_warmup.py:371] Running FlashInfer autotune with 4096 tokens and token buckets (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096)."
+      }
+    },
+    "ep_gradient_sum": {
+      "mode": "per_step",
+      "ranks": 24,
+      "modes": [
+        "per_step"
+      ],
+      "reasons": [
+        "FP32 main_grad, no overlapped DP reduction: one ordered EP sum per optimizer step"
+      ],
+      "sums_per_step": [
+        24
+      ]
+    },
+    "prebuilt_compiles": {
+      "files_added": 0,
+      "by_top_directory": {},
+      "examples": []
+    },
+    "cold_start_compiles": {
+      "engine": {
+        "processes": 24,
+        "compiles": {
+          "dg_jit.compile": {
+            "count": 0,
+            "seconds": 0.0
+          }
+        }
+      },
+      "trainer": {
+        "processes": 24,
+        "compiles": {
+          "dg_jit.compile": {
+            "count": 0,
+            "seconds": 0.0
+          }
+        }
+      }
+    },
+    "memory": {
+      "ray-worker-0": {
+        "total_gib": 3905.8272285461426,
+        "whole_arm": {
+          "samples": 1356,
+          "host_used_gib": 1623.5338401794434,
+          "min_available_gib": 2282.293388366699,
+          "shmem_gib": 992.3216400146484,
+          "cached_gib": 3551.539478302002,
+          "gpu_used_mib": [
+            178258,
+            178270,
+            178356,
+            178118,
+            178410,
+            178540,
+            178400,
+            177584
+          ]
+        },
+        "phases": {
+          "generate": {
+            "samples": 14,
+            "host_used_gib": 1273.5362434387207,
+            "min_available_gib": 2632.290985107422,
+            "shmem_gib": 992.3210144042969,
+            "cached_gib": 3548.096668243408,
+            "gpu_used_mib": [
+              156936,
+              157416,
+              157214,
+              157070,
+              156854,
+              157188,
+              156870,
+              156300
+            ]
+          },
+          "policy_train": {
+            "samples": 1019,
+            "host_used_gib": 1273.5305137634277,
+            "min_available_gib": 2632.296714782715,
+            "shmem_gib": 992.3210601806641,
+            "cached_gib": 3551.539478302002,
+            "gpu_used_mib": [
+              178258,
+              178270,
+              178356,
+              178118,
+              178410,
+              178540,
+              178400,
+              177584
+            ]
+          },
+          "sync_weights": {
+            "samples": 68,
+            "host_used_gib": 1273.5252227783203,
+            "min_available_gib": 2632.3020057678223,
+            "shmem_gib": 992.3216400146484,
+            "cached_gib": 3548.114719390869,
+            "gpu_used_mib": [
+              159750,
+              157968,
+              159986,
+              159704,
+              158994,
+              159522,
+              158762,
+              158870
+            ]
+          }
+        }
+      },
+      "ray-worker-1": {
+        "total_gib": 3905.827205657959,
+        "whole_arm": {
+          "samples": 1356,
+          "host_used_gib": 1554.0688400268555,
+          "min_available_gib": 2351.7583656311035,
+          "shmem_gib": 992.2779006958008,
+          "cached_gib": 3608.9519424438477,
+          "gpu_used_mib": [
+            178430,
+            178592,
+            178524,
+            178264,
+            178572,
+            178662,
+            178566,
+            177896
+          ]
+        },
+        "phases": {
+          "generate": {
+            "samples": 14,
+            "host_used_gib": 1197.7083549499512,
+            "min_available_gib": 2708.118850708008,
+            "shmem_gib": 992.2772903442383,
+            "cached_gib": 3608.8169441223145,
+            "gpu_used_mib": [
+              157630,
+              157218,
+              157738,
+              157630,
+              157546,
+              157748,
+              157722,
+              156936
+            ]
+          },
+          "policy_train": {
+            "samples": 1019,
+            "host_used_gib": 1197.633960723877,
+            "min_available_gib": 2708.193244934082,
+            "shmem_gib": 992.2772903442383,
+            "cached_gib": 3608.9519424438477,
+            "gpu_used_mib": [
+              178430,
+              178592,
+              178524,
+              178264,
+              178572,
+              178662,
+              178566,
+              177896
+            ]
+          },
+          "sync_weights": {
+            "samples": 68,
+            "host_used_gib": 1197.8558769226074,
+            "min_available_gib": 2707.9713287353516,
+            "shmem_gib": 992.2779006958008,
+            "cached_gib": 3608.818084716797,
+            "gpu_used_mib": [
+              160198,
+              160214,
+              160054,
+              159850,
+              160968,
+              160518,
+              160938,
+              159892
+            ]
+          }
+        }
+      },
+      "ray-worker-3": {
+        "total_gib": 3905.8272018432617,
+        "whole_arm": {
+          "samples": 1356,
+          "host_used_gib": 1572.643238067627,
+          "min_available_gib": 2333.1839637756348,
+          "shmem_gib": 992.3504638671875,
+          "cached_gib": 3565.9581336975098,
+          "gpu_used_mib": [
+            178496,
+            178596,
+            178756,
+            178516,
+            178570,
+            178512,
+            178330,
+            177852
+          ]
+        },
+        "phases": {
+          "generate": {
+            "samples": 14,
+            "host_used_gib": 1218.2049026489258,
+            "min_available_gib": 2687.622299194336,
+            "shmem_gib": 992.349853515625,
+            "cached_gib": 3563.495708465576,
+            "gpu_used_mib": [
+              157024,
+              157334,
+              157062,
+              156990,
+              157210,
+              157140,
+              157184,
+              156458
+            ]
+          },
+          "policy_train": {
+            "samples": 1019,
+            "host_used_gib": 1217.9929542541504,
+            "min_available_gib": 2687.8342475891113,
+            "shmem_gib": 992.349853515625,
+            "cached_gib": 3565.9581336975098,
+            "gpu_used_mib": [
+              178496,
+              178596,
+              178756,
+              178516,
+              178570,
+              178512,
+              178330,
+              177852
+            ]
+          },
+          "sync_weights": {
+            "samples": 68,
+            "host_used_gib": 1218.4098739624023,
+            "min_available_gib": 2687.4173278808594,
+            "shmem_gib": 992.3504638671875,
+            "cached_gib": 3563.5285987854004,
+            "gpu_used_mib": [
+              160162,
+              160370,
+              160266,
+              159942,
+              159968,
+              159842,
+              160046,
+              158926
+            ]
+          }
+        }
+      }
+    },
+    "resolved_config": {
+      "data": {
+        "dataloader": {
+          "num_workers": 8,
+          "persistent_workers": false
+        },
+        "train_data": [
+          "/mnt/local_storage/v41/data/gsm8k/train.parquet"
+        ],
+        "val_data": [
+          "/mnt/local_storage/v41/data/gsm8k/validation.parquet"
+        ]
+      },
+      "environment": {
+        "env_class": "gsm8k",
+        "skyrl_gym": {
+          "llm_as_a_judge": {
+            "base_url": null,
+            "model": "gpt-4o-mini"
+          },
+          "max_env_workers": 32,
+          "search": {
+            "log_requests": false,
+            "search_url": "http://127.0.0.1:8000/retrieve",
+            "timeout": 30,
+            "topk": 3
+          },
+          "text2sql": {
+            "db_path": "/home/ray/default/sql_data"
+          }
+        }
+      },
+      "generator": {
+        "append_eos_token_after_stop_str_in_multi_turn": true,
+        "apply_overlong_filtering": false,
+        "batched": true,
+        "chat_template": {
+          "name_or_path": null,
+          "source": "name"
+        },
+        "chat_template_kwargs": {},
+        "eval_n_samples_per_prompt": 1,
+        "eval_sampling_params": {
+          "additional_kwargs": null,
+          "logprobs": 1,
+          "max_generate_length": 384,
+          "min_p": 0.0,
+          "repetition_penalty": 1.0,
+          "stop": null,
+          "temperature": 0.0,
+          "top_k": -1,
+          "top_p": 1.0
+        },
+        "inference_engine": {
+          "backend": "vllm",
+          "data_parallel_size": 1,
+          "decode_init_kwargs": {},
+          "delta_weight_sync": null,
+          "distributed_executor_backend": "ray",
+          "enable_chunked_prefill": true,
+          "enable_pd": false,
+          "enable_prefix_caching": true,
+          "enable_ray_prometheus_stats": true,
+          "enable_return_routed_experts": false,
+          "enable_return_sample_support_set": false,
+          "enforce_eager": false,
+          "engine_init_kwargs": {
+            "compilation_config": {
+              "cudagraph_mode": "FULL_AND_PIECEWISE",
+              "max_cudagraph_capture_size": 128,
+              "mode": 0
+            },
+            "cudagraph_metrics": true,
+            "enable_chunked_prefill": true,
+            "enable_expert_parallel": true,
+            "enable_logging_iteration_details": true,
+            "max_model_len": 2048,
+            "max_num_seqs": 128
+          },
+          "expert_parallel_size": 1,
+          "external_proxy_url": null,
+          "external_server_urls": null,
+          "fp8_weight_sync_exclude_modules": null,
+          "fp8_weight_sync_mode": null,
+          "fully_sharded_loras": false,
+          "gpu_memory_utilization": 0.8,
+          "language_model_only": false,
+          "max_num_batched_tokens": 4096,
+          "max_num_seqs": 1024,
+          "model_dtype": "bfloat16",
+          "num_engines": 3,
+          "num_prefill": 0,
+          "offload_kv_for_weight_sync": false,
+          "pipeline_parallel_size": 1,
+          "prefill_init_kwargs": {},
+          "router_init_kwargs": {},
+          "run_engines_locally": true,
+          "scale_moe_lora_rank": false,
+          "served_model_name": null,
+          "speculative_config": null,
+          "tensor_parallel_size": 8,
+          "use_expandable_segments": false,
+          "vllm_v1_disable_multiproc": true,
+          "weight_sync_backend": "nccl",
+          "weight_transfer_threshold_cuda_ipc_GB": 1.0
+        },
+        "max_input_length": 512,
+        "max_turns": 1,
+        "merge_stepwise_output": false,
+        "n_samples_per_prompt": 4,
+        "sampling_params": {
+          "additional_kwargs": null,
+          "logprobs": 1,
+          "max_generate_length": 384,
+          "min_p": 0.0,
+          "repetition_penalty": 1.0,
+          "stop": null,
+          "temperature": 1.0,
+          "top_k": -1,
+          "top_p": 1.0
+        },
+        "step_wise_trajectories": false,
+        "use_cache_salt": true,
+        "use_conversation_multi_turn": true,
+        "vision_language_generator": false,
+        "zero_reward_on_non_stop": false
+      },
+      "isoexec": {
+        "_resolved_source_config": {
+          "active_roles": [
+            "policy"
+          ],
+          "artifacts": {},
+          "base_sha256": {
+            "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec": "d6761c082218a1e302279defe09fc8f9bf4012d0e26237049fa50e54e5836b7d"
+          },
+          "configs": {
+            "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec": {
+              "architectures": [
+                "DeepseekV41ForCausalLM"
+              ],
+              "bos_token_id": 0,
+              "dtype": "bfloat16",
+              "eos_token_id": 1,
+              "image_token_id": 129264,
+              "isoexec_recipe": "sm100_lowbit_native",
+              "model_type": "deepseek_v41",
+              "pad_token_id": 2,
+              "quantization_config": {
+                "activation_scheme": "dynamic",
+                "expert_dtype": "fp4",
+                "quant_method": "fp8",
+                "scale_fmt": "ue8m0",
+                "weight_block_size": [
+                  32,
+                  32
+                ]
+              },
+              "text_config": {
+                "attention_bias": false,
+                "attention_dropout": 0.0,
+                "candidate_block_size": 8,
+                "candidate_source_layer_id": 20,
+                "candidate_topk_blocks": 2048,
+                "compress_ratios": [
+                  0,
+                  0,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  0,
+                  0,
+                  0
+                ],
+                "compress_rope_theta": 160000,
+                "dspark_block_size": 5,
+                "dspark_markov_rank": 256,
+                "dspark_n_routed_experts": 128,
+                "dspark_noise_token_id": 128799,
+                "dspark_num_experts_per_tok": 3,
+                "dspark_target_layer_ids": [
+                  37,
+                  38,
+                  39
+                ],
+                "engram_compressed_vocab_size": 99092,
+                "engram_head_dim": 256,
+                "engram_layer_ids": [
+                  1,
+                  14
+                ],
+                "engram_max_ngram_size": 4,
+                "engram_n_heads": 8,
+                "engram_num_embeddings": [
+                  384006168,
+                  384016682
+                ],
+                "engram_pad_token_id": 2,
+                "engram_vocab_size": 16000000,
+                "hc_eps": 1e-06,
+                "hc_mult": 4,
+                "hc_sinkhorn_iters": 20,
+                "head_dim": 512,
+                "hidden_act": "silu",
+                "hidden_size": 5120,
+                "index_head_dim": 128,
+                "index_n_heads": 32,
+                "index_source_layer_ids": [
+                  2,
+                  8,
+                  14,
+                  20,
+                  24,
+                  28,
+                  32,
+                  36
+                ],
+                "index_topk": 512,
+                "initializer_range": 0.02,
+                "kv_source_layer_ids": [
+                  2,
+                  8,
+                  14,
+                  20
+                ],
+                "max_position_embeddings": 1048576,
+                "model_type": "deepseek_v41_text",
+                "moe_intermediate_size": 2304,
+                "n_routed_experts": 384,
+                "n_shared_experts": 1,
+                "norm_topk_prob": true,
+                "num_attention_heads": 64,
+                "num_experts_per_tok": 6,
+                "num_hidden_layers": 40,
+                "num_key_value_heads": 1,
+                "num_nextn_predict_layers": 3,
+                "o_groups": 8,
+                "o_lora_rank": 1024,
+                "q_lora_rank": 1280,
+                "qk_rope_head_dim": 64,
+                "rms_norm_eps": 1e-20,
+                "rope_scaling": {
+                  "beta_fast": 32,
+                  "beta_slow": 1,
+                  "factor": 16,
+                  "original_max_position_embeddings": 65536,
+                  "rope_type": "yarn"
+                },
+                "rope_theta": 10000,
+                "routed_scaling_factor": 1.5,
+                "scoring_func": "sqrtsoftplus",
+                "sliding_window": 128,
+                "swiglu_limit": 10.0,
+                "tie_word_embeddings": false,
+                "topk_method": "noaux_tc",
+                "use_cache": true,
+                "vocab_size": 129280
+              },
+              "transformers_version": "5.6.0",
+              "vision_config": {
+                "downsample_ratio": 3,
+                "hidden_size": 1024,
+                "intermediate_size": 2816,
+                "max_image_tokens": 1024,
+                "max_wh_ratio": null,
+                "min_pixels": 295936,
+                "model_type": "deepseek_v41_vision",
+                "num_attention_heads": 16,
+                "num_hidden_layers": 32,
+                "patch_size": 14,
+                "rope_theta": 10000
+              }
+            }
+          },
+          "request": "d0f0e75d84e8cf0526ddbace9a7f2e831efcd13b24bab4f787f0b8d22981ca85"
+        },
+        "model_package": "isoexec.models.deepseek_v4_1_flash",
+        "trainer_capture_max_tokens": 960
+      },
+      "trainer": {
+        "algorithm": {
+          "advantage_batch_normalize": false,
+          "advantage_estimator": "grpo",
+          "cispo": {
+            "cispo_anchor": "old",
+            "cispo_eps_clip_high": 4.0,
+            "cispo_eps_clip_low": 1.0
+          },
+          "clip_cov": {
+            "clip_cov_lb": 1.0,
+            "clip_cov_ub": 5.0,
+            "clip_ratio": 0.0002
+          },
+          "clip_ratio_c": 3.0,
+          "dppo": {
+            "delta_high": 0.2,
+            "delta_low": 0.2,
+            "dppo_type": "binary_tv"
+          },
+          "dynamic_sampling": {
+            "max_sample_batches": 30,
+            "min_replace_ratio": 0.3,
+            "type": null
+          },
+          "enable_sample_support_replay": false,
+          "enable_score_centering": false,
+          "entropy_loss_coef": 0.01,
+          "eps_clip_high": 0.2,
+          "eps_clip_low": 0.2,
+          "gamma": 1.0,
+          "grpo_norm_by_std": false,
+          "kl_cov": {
+            "kl_cov_frac": 0.2,
+            "ppo_kl_coef": 1.0
+          },
+          "kl_ctrl": {
+            "horizon": 10000,
+            "kl_target": 0.1,
+            "type": "fixed"
+          },
+          "kl_estimator_type": "k3",
+          "kl_loss_coef": 0.001,
+          "lambd": 1.0,
+          "loss_reduction": "sequence_mean",
+          "max_seq_len": null,
+          "off_policy_correction": {
+            "geo_mask_high": 1.01,
+            "geo_mask_low": 0.99,
+            "outlier_token_is_threshold_high": null,
+            "outlier_token_is_threshold_low": null,
+            "product_mask_high": 2.0,
+            "product_mask_low": 0.5,
+            "sequence_mask_metric": null,
+            "sequence_tis_ratio_clip_high": 5.0,
+            "tis_ratio_type": null,
+            "token_mask_is_threshold_high": null,
+            "token_mask_is_threshold_low": null,
+            "token_tis_ratio_clip_high": 2.0
+          },
+          "policy_loss_type": "dppo",
+          "sapo": {
+            "tau_neg": 1.05,
+            "tau_pos": 1.0
+          },
+          "temperature": 1.0,
+          "tis_imp_ratio_cap": -1.0,
+          "use_entropy_loss": true,
+          "use_kl_in_reward": false,
+          "use_kl_loss": false,
+          "use_tis": false,
+          "value_clip": 0.2,
+          "value_head_prefix": "value_head",
+          "zero_variance_filter": false,
+          "zero_variance_filter_tol": 1e-06
+        },
+        "balance_dp_tokens": false,
+        "bf16": true,
+        "ckpt_interval": -1,
+        "ckpt_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/checkpoints",
+        "critic": {
+          "fsdp_config": {
+            "cpu_offload": false,
+            "fsdp_size": -1,
+            "mixed_precision": null,
+            "reshard_after_forward": true,
+            "wrap_policy": {}
+          },
+          "model": {
+            "fake_int4_qat": {
+              "bf16_base_path": null,
+              "enabled": false,
+              "group_size": 32,
+              "q_min": -8.0,
+              "scale_divisor": 7.5,
+              "symmetric": true
+            },
+            "lora": {
+              "alpha": 16,
+              "dropout": 0.0,
+              "exclude_modules": null,
+              "init_adapter_path": null,
+              "init_method": "kaiming",
+              "lora_sync_path": "/tmp/skyrl_lora_sync",
+              "max_cpu_loras": null,
+              "max_lora_rank": null,
+              "max_loras": 1,
+              "rank": 0,
+              "share_expert_adapters": true,
+              "sync_mode": "disk",
+              "target_modules": "all-linear",
+              "train_attn": true,
+              "train_mlp": true
+            },
+            "path": null
+          },
+          "model_config_kwargs": {},
+          "optimizer_config": {
+            "adam_betas": [
+              0.9,
+              0.999
+            ],
+            "lr": 5e-06,
+            "max_grad_norm": 1.0,
+            "num_warmup_steps": 0,
+            "offload_after_step": true,
+            "scheduler": "constant_with_warmup",
+            "weight_decay": 0.01
+          },
+          "sequence_parallel_size": 1
+        },
+        "critic_mini_batch_size": 256,
+        "disable_fast_tokenizer": false,
+        "dump_data_batch": false,
+        "dump_eval_results": true,
+        "enable_ray_gpu_monitor": true,
+        "epochs": 1,
+        "eval_batch_size": 1024,
+        "eval_before_train": false,
+        "eval_interval": -1,
+        "export_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/exports",
+        "extra_runtime_env_vars": {
+          "CUBLASLT_WORKSPACE_SIZE": "1",
+          "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+          "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+          "CUDA_HOME": "/mnt/local_storage/glm53/cuda-13.0",
+          "ISOEXEC": "1",
+          "ISOEXEC_DG_JIT_CACHE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/dg-jit",
+          "ISOEXEC_DS_FREEZE_ROUTED_EXPERTS": "0",
+          "ISOEXEC_GDN": "1",
+          "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
+          "ISOEXEC_GDN_CHUNKED_PREFILL": "1",
+          "ISOEXEC_GDN_CPR_MIN_PAGES": "1",
+          "ISOEXEC_GDN_CPR_SLEEP": "1",
+          "ISOEXEC_GDN_FLA_BACKWARD": "1",
+          "ISOEXEC_GDN_KERNEL": "cpr",
+          "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+          "ISOEXEC_HOST_BUFFERS": "memfd",
+          "ISOEXEC_LOAD_TIMERS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/load-timers",
+          "ISOEXEC_MM_FWD_ONLY": "1",
+          "ISOEXEC_MM_FWD_ONLY_BMM": "1",
+          "ISOEXEC_MODEL_PATH": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec",
+          "ISOEXEC_MOE_COMBINE_SORT": "1",
+          "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
+          "ISOEXEC_MOE_ROUTER_O2": "1",
+          "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
+          "ISOEXEC_NATIVE_NORM_MEMO": "1",
+          "ISOEXEC_PIK": "1",
+          "ISOEXEC_PIK_FASTLAUNCH": "1",
+          "ISOEXEC_PREBUILT_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt",
+          "ISOEXEC_RUN_RECEIPTS": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/receipts",
+          "LD_LIBRARY_PATH": "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/cv2/../../lib64:/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib64:/usr/local/gib/lib64",
+          "MKL_NUM_THREADS": "8",
+          "NVTE_TENSOR_HANDLE_POOL_SIZE_MB": "512",
+          "OMP_NUM_THREADS": "8",
+          "OPENBLAS_NUM_THREADS": "1",
+          "SKYRL_DSV41_ENGRAM_TABLE_DEVICE": "cpu",
+          "SKYRL_FROZEN_OFFLOAD_DIR": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/isoexec/frozen",
+          "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL": "16000000",
+          "SKYRL_ROLLOUT_AUDIT_LOG": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/coordinator.log",
+          "SKYRL_STEP_METRICS_JSONL": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/steps.jsonl",
+          "SKYRL_VLLM_STEPS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/vllm-steps",
+          "SKYRL_WORKER_NCCL_TIMEOUT_IN_S": "5400",
+          "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor_root",
+          "TRITON_CACHE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/triton",
+          "V41_3ARM_PROBE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/probe",
+          "V41_3ARM_RUN_ID": "20261208T060821-isoexec-139765c0",
+          "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+          "VLLM_BATCH_INVARIANT": "1",
+          "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1800",
+          "VLLM_ISOEXEC_REGISTERED": "1",
+          "VLLM_PLUGINS": "isoexec,isoexec_skyrl",
+          "VLLM_USE_AOT_COMPILE": "0",
+          "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
+          "VLLM_USE_V2_MODEL_RUNNER": "1",
+          "WANDB_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec",
+          "WANDB_ENTITY": "zander-jiang",
+          "WANDB_RUN_GROUP": "v41-lowbit-3x8-reduced-run06",
+          "XDG_CACHE_HOME": "/mnt/local_storage/v41/xdg-cache"
+        },
+        "flash_attn": true,
+        "fully_async": {
+          "clear_kv_cache_on_weight_sync": false,
+          "enabled": false,
+          "max_staleness_steps": 4,
+          "num_parallel_generation_workers": 768,
+          "sample_full_batch": false,
+          "simulate_training": false,
+          "simulate_training_step_seconds": 30.0,
+          "simulate_weight_sync_seconds": 0.0
+        },
+        "fused_lm_head_logprob": false,
+        "fused_lm_head_logprob_backend": "torch",
+        "gradient_checkpointing": false,
+        "gradient_checkpointing_use_reentrant": false,
+        "grafana_annotations": {
+          "enabled": false,
+          "organization_id": null,
+          "tags": [],
+          "token_env_var": "GRAFANA_API_TOKEN"
+        },
+        "hf_save_interval": -1,
+        "log_example_interval": -1,
+        "log_mfu": true,
+        "log_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/logs",
+        "logger": "wandb",
+        "logprobs_chunk_size": 1024,
+        "max_ckpts_to_keep": -1,
+        "max_prompt_length": 512,
+        "max_tokens_per_microbatch": 768,
+        "max_training_steps": 10,
+        "micro_forward_batch_size_per_gpu": 1,
+        "micro_train_batch_size_per_gpu": 1,
+        "mtp": {
+          "enabled": false,
+          "loss_weight": 0.1,
+          "num_speculative_tokens": 1
+        },
+        "num_logger_eval_samples": -1,
+        "num_logger_train_samples": -1,
+        "placement": {
+          "colocate_all": true,
+          "colocate_policy_ref": true,
+          "critic_num_gpus_per_node": 1,
+          "critic_num_nodes": 1,
+          "policy_num_gpus_per_node": 8,
+          "policy_num_nodes": 3,
+          "ref_num_gpus_per_node": 1,
+          "ref_num_nodes": 1
+        },
+        "policy": {
+          "fsdp_config": {
+            "cpu_offload": false,
+            "fsdp_size": -1,
+            "mixed_precision": null,
+            "reshard_after_forward": true,
+            "wrap_policy": {}
+          },
+          "inference_only_init": false,
+          "language_model_only": false,
+          "megatron_config": {
+            "async_dist_ckpt_save": false,
+            "async_save_prestage_to_cpu": false,
+            "context_parallel_size": 1,
+            "ddp_config": {
+              "average_in_collective": true,
+              "fp8_param_gather": false,
+              "grad_reduce_in_fp32": true,
+              "overlap_grad_reduce": false,
+              "overlap_param_gather": false
+            },
+            "dist_ckpt_optim_fully_reshardable": false,
+            "empty_cuda_cache": true,
+            "expert_model_parallel_size": 24,
+            "expert_nvfp4": false,
+            "expert_nvfp4_activation_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_nvfp4_block_scale": "four_over_six",
+            "expert_nvfp4_mode": "w4a16",
+            "expert_nvfp4_stacked_sync": true,
+            "expert_nvfp4_weight_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_tensor_parallel_size": 1,
+            "fp8": null,
+            "fp8_amax_compute_algo": null,
+            "fp8_exclude_modules": null,
+            "fp8_param": null,
+            "fp8_recipe": null,
+            "freeze_dsa_indexer": false,
+            "freeze_moe_router": false,
+            "hf_export_config": {
+              "distributed_save": false,
+              "save_every_n_ranks": 1
+            },
+            "kv_cache_qat": false,
+            "kv_cache_qat_format": null,
+            "kv_cache_qat_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "lora_config": {
+              "experts_shared_outer_loras": false,
+              "lora_type": "lora",
+              "merge_lora": true,
+              "normalize_moe_lora": false,
+              "sequence_parallel_input_regather": true
+            },
+            "model_config_kwargs": {},
+            "moe_aux_loss_coeff": 0.0,
+            "moe_enable_routing_replay": false,
+            "moe_grouped_gemm": true,
+            "moe_per_layer_logging": false,
+            "moe_router_dtype": "fp32",
+            "moe_router_enable_expert_bias": null,
+            "moe_router_load_balancing_type": "none",
+            "moe_router_score_function": null,
+            "moe_token_dispatcher_type": "alltoall",
+            "mtp_loss_chunk_size": 1024,
+            "mtp_loss_topk": null,
+            "mtp_loss_weight": 0.1,
+            "mtp_num_layers": 0,
+            "num_layers_at_end_in_bf16": 0,
+            "num_layers_at_start_in_bf16": 0,
+            "optimizer_config_kwargs": {
+              "optimizer_cpu_offload": false,
+              "optimizer_offload_fraction": 0.0,
+              "overlap_cpu_optimizer_d2h_h2d": false,
+              "use_precision_aware_optimizer": false
+            },
+            "optimizer_offload_to_disk": {
+              "dir": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/isoexec/optimizer",
+              "moment_storage_dtype": "fp32",
+              "staging_buffer_mb": 64
+            },
+            "pipeline_model_parallel_size": 1,
+            "te_precision_config_file": null,
+            "tensor_model_parallel_size": 4,
+            "transformer_config_kwargs": {
+              "deterministic_mode": true,
+              "gradient_accumulation_fusion": false,
+              "mlp_chunks_for_training": 1,
+              "recompute_granularity": "full",
+              "recompute_method": "uniform",
+              "recompute_modules": [
+                "core_attn"
+              ],
+              "recompute_num_layers": 1,
+              "sequence_parallel": true
+            }
+          },
+          "model": {
+            "fake_int4_qat": {
+              "bf16_base_path": null,
+              "enabled": false,
+              "group_size": 32,
+              "q_min": -8.0,
+              "scale_divisor": 7.5,
+              "symmetric": true
+            },
+            "lora": {
+              "alpha": 16,
+              "dropout": 0.0,
+              "exclude_modules": null,
+              "init_adapter_path": null,
+              "init_method": "kaiming",
+              "lora_sync_path": "/tmp/skyrl_lora_sync",
+              "max_cpu_loras": null,
+              "max_lora_rank": null,
+              "max_loras": 1,
+              "rank": 0,
+              "share_expert_adapters": true,
+              "sync_mode": "disk",
+              "target_modules": "all-linear",
+              "train_attn": true,
+              "train_mlp": true
+            },
+            "path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"
+          },
+          "model_config_kwargs": {},
+          "optimizer_config": {
+            "adam_betas": [
+              0.9,
+              0.999
+            ],
+            "lr": 1e-06,
+            "max_grad_norm": 1.0,
+            "num_warmup_steps": 0,
+            "offload_after_step": true,
+            "scheduler": "constant_with_warmup",
+            "weight_decay": 0.01
+          },
+          "record_memory": false,
+          "sequence_parallel_size": 1,
+          "torch_profiler_config": {
+            "active": 1,
+            "activities": [
+              "cpu",
+              "cuda"
+            ],
+            "enable": false,
+            "export_type": "chrome_trace",
+            "profile_memory": false,
+            "ranks": [
+              0
+            ],
+            "record_shapes": true,
+            "repeat": 1,
+            "save_path": null,
+            "skip_first": 10,
+            "use_gzip": false,
+            "wait": 0,
+            "warmup": 1,
+            "with_flops": false,
+            "with_modules": false,
+            "with_stack": true
+          },
+          "use_torch_compile": false
+        },
+        "policy_mini_batch_size": 96,
+        "print_example_interval": 1,
+        "project_name": "osdi-isoexec-v41-flash-lowbit-3x8-reduced",
+        "recompute_old_logprobs_per_minibatch": true,
+        "ref": {
+          "fsdp_config": {
+            "cpu_offload": false,
+            "fsdp_size": -1,
+            "mixed_precision": null,
+            "reshard_after_forward": true,
+            "wrap_policy": {}
+          },
+          "language_model_only": false,
+          "megatron_config": {
+            "async_dist_ckpt_save": false,
+            "async_save_prestage_to_cpu": false,
+            "context_parallel_size": 1,
+            "ddp_config": {
+              "average_in_collective": true,
+              "fp8_param_gather": false,
+              "grad_reduce_in_fp32": true,
+              "overlap_grad_reduce": false,
+              "overlap_param_gather": false
+            },
+            "dist_ckpt_optim_fully_reshardable": false,
+            "empty_cuda_cache": null,
+            "expert_model_parallel_size": 1,
+            "expert_nvfp4": false,
+            "expert_nvfp4_activation_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_nvfp4_block_scale": "four_over_six",
+            "expert_nvfp4_mode": "w4a16",
+            "expert_nvfp4_stacked_sync": true,
+            "expert_nvfp4_weight_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "expert_tensor_parallel_size": null,
+            "fp8": null,
+            "fp8_amax_compute_algo": null,
+            "fp8_exclude_modules": null,
+            "fp8_param": null,
+            "fp8_recipe": null,
+            "freeze_dsa_indexer": false,
+            "freeze_moe_router": false,
+            "hf_export_config": {
+              "distributed_save": false,
+              "save_every_n_ranks": 1
+            },
+            "kv_cache_qat": false,
+            "kv_cache_qat_format": null,
+            "kv_cache_qat_rounding": {
+              "four_over_six": null,
+              "stochastic_rounding": false
+            },
+            "lora_config": {
+              "experts_shared_outer_loras": false,
+              "lora_type": "lora",
+              "merge_lora": true,
+              "normalize_moe_lora": false,
+              "sequence_parallel_input_regather": true
+            },
+            "model_config_kwargs": {},
+            "moe_aux_loss_coeff": 0.0,
+            "moe_enable_routing_replay": false,
+            "moe_grouped_gemm": true,
+            "moe_per_layer_logging": false,
+            "moe_router_dtype": "fp32",
+            "moe_router_enable_expert_bias": null,
+            "moe_router_load_balancing_type": "none",
+            "moe_router_score_function": null,
+            "moe_token_dispatcher_type": "alltoall",
+            "mtp_loss_chunk_size": 1024,
+            "mtp_loss_topk": null,
+            "mtp_loss_weight": 0.1,
+            "mtp_num_layers": null,
+            "num_layers_at_end_in_bf16": 0,
+            "num_layers_at_start_in_bf16": 0,
+            "optimizer_config_kwargs": {
+              "optimizer_cpu_offload": false,
+              "optimizer_offload_fraction": 0.0,
+              "overlap_cpu_optimizer_d2h_h2d": false,
+              "use_precision_aware_optimizer": false
+            },
+            "optimizer_offload_to_disk": {
+              "dir": null,
+              "moment_storage_dtype": "fp32",
+              "staging_buffer_mb": 256
+            },
+            "pipeline_model_parallel_size": 1,
+            "te_precision_config_file": null,
+            "tensor_model_parallel_size": 1,
+            "transformer_config_kwargs": {
+              "gradient_accumulation_fusion": false,
+              "recompute_granularity": "full",
+              "recompute_method": "uniform",
+              "recompute_modules": [
+                "core_attn"
+              ],
+              "recompute_num_layers": 1
+            }
+          },
+          "model": {
+            "fake_int4_qat": {
+              "bf16_base_path": null,
+              "enabled": false,
+              "group_size": 32,
+              "q_min": -8.0,
+              "scale_divisor": 7.5,
+              "symmetric": true
+            },
+            "lora": {
+              "alpha": 16,
+              "dropout": 0.0,
+              "exclude_modules": null,
+              "init_adapter_path": null,
+              "init_method": "kaiming",
+              "lora_sync_path": "/tmp/skyrl_lora_sync",
+              "max_cpu_loras": null,
+              "max_lora_rank": null,
+              "max_loras": 1,
+              "rank": 0,
+              "share_expert_adapters": true,
+              "sync_mode": "disk",
+              "target_modules": "all-linear",
+              "train_attn": true,
+              "train_mlp": true
+            },
+            "path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"
+          },
+          "model_config_kwargs": {},
+          "sequence_parallel_size": 1
+        },
+        "remove_microbatch_padding": true,
+        "resume_mode": null,
+        "resume_path": null,
+        "run_name": "v41-lowbit-3x8-reduced-run06-isoexec",
+        "seed": 42,
+        "sequence_parallel_backend": "ulysses",
+        "step_timeout_s": null,
+        "strategy": "megatron",
+        "tags": null,
+        "train_batch_size": 96,
+        "update_epochs_per_batch": 1,
+        "update_ref_every_epoch": false,
+        "use_expandable_segments": true,
+        "vocab_entropy_chunk_memory_mb": 512,
+        "vocab_entropy_chunk_size": 0,
+        "weight_sync_timeout_s": null
+      }
+    },
+    "hosts": [
+      "ray-worker-0",
+      "ray-worker-1",
+      "ray-worker-3"
+    ],
+    "gate": "PASS",
+    "config_diff": "PASS",
+    "generated_workload_steps_2_on": {
+      "generated_response_tokens": 744106,
+      "returned_responses": 3456,
+      "mean_generated_tokens_per_step": 82678.44444444444,
+      "mean_tokens_per_response": 215.30844907407408,
+      "generated_response_tokens_per_generate_second": 10808.648783631555
+    },
+    "mean_seconds_steps_2_on": {
+      "step": 563.052936633428,
+      "generate": 7.649285872777303,
+      "policy_train": 501.70867318577234,
+      "sync_weights": 30.720278448528713
+    },
+    "inputs": {
+      "arm": "isoexec",
+      "checkpoint": {
+        "files": 56,
+        "manifest_sha256": "1a5faa8b9245c4713aaea37af995fc4f94cd88b732e50f6e321afd33807e8e47",
+        "rehashed": false,
+        "total_bytes": 510312389361
+      },
+      "code": {
+        "isoexec": {
+          "commit": "a3aa88ec2b9bcb0affd576517284279d4e73b725",
+          "dirty": [],
+          "module": "isoexec",
+          "path": "/mnt/local_storage/v41/code/IsoExec/isoexec",
+          "root": "/mnt/local_storage/v41/code/IsoExec"
+        },
+        "launcher_root": "/mnt/local_storage/v41/code/IsoExec",
+        "skyrl": {
+          "commit": "235d5702aa7b9ada5c0cc3927f36b4de0f7114a5",
+          "dirty": [],
+          "module": "skyrl",
+          "path": "/mnt/local_storage/v41/code/SkyRL/skyrl",
+          "root": "/mnt/local_storage/v41/code/SkyRL",
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        },
+        "skyrl_gym": {
+          "commit": "235d5702aa7b9ada5c0cc3927f36b4de0f7114a5",
+          "dirty": [],
+          "module": "skyrl_gym",
+          "path": "/mnt/local_storage/v41/code/SkyRL/skyrl-gym/skyrl_gym",
+          "root": "/mnt/local_storage/v41/code/SkyRL",
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      },
+      "data_sha256": {
+        "train.parquet": "5d9cf2a5d7af534851296c6a480fd2e2bb48c5fbe2481a147f656baf34132c80",
+        "validation.parquet": "4cf0d63db0c4a424f9e0b6dc2776cd06563537cf8ce0c8a02a0e8caf1122f0ca"
+      },
+      "deployment": {
+        "chunked_prefill": true,
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "engine": {
+          "count": 3,
+          "dp": 1,
+          "ep": 8,
+          "per_node": 1,
+          "tp": 8
+        },
+        "gpus_per_node": 8,
+        "max_cudagraph_capture_size": 128,
+        "max_model_len": 2048,
+        "max_num_batched_tokens": 4096,
+        "max_num_seqs": 128,
+        "name": "node3x8-gsm8k-lowbit-reduced-fallback",
+        "nodes": 3,
+        "prefix_caching": true,
+        "shared": {
+          "ced_prefill": "bounded_replay",
+          "recipe": "sm100_lowbit_native"
+        },
+        "trainer": {
+          "dp": 6,
+          "ep": 24,
+          "etp": 1,
+          "mlp_chunks_for_training": 1,
+          "recompute": false,
+          "remove_microbatch_padding": true,
+          "sequence_parallel": true,
+          "tp": 4
+        },
+        "trainer_max_tokens": 960,
+        "workload": {
+          "label": "reduced-fallback",
+          "max_generate_length": 384,
+          "max_tokens_per_microbatch": 768,
+          "reason": "384-token responses and 768-token microbatches instead of the recipe's 1,024 and 1,536 (the fallback if 512 and 1,024 do not fit), so that both arms train without activation recomputation at 3x8 TP4 (SP, one MLP chunk, packed microbatches); pending the operator's measured trainer peaks (PR #16)"
+        }
+      },
+      "deployment_sha256": "90fef043283043cca06661563fe42ffc61d053a44e5c1bf06264160de1a583ad",
+      "entry_sha256": "3452de29bd2fd4d6e543e2401248b5ae4e8addff5bf346c81893e0de7230cc7e",
+      "environment": {
+        "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+        "CUDA_DRIVER_VERSION": "575.51.02",
+        "CUDA_HOME": "/mnt/local_storage/glm53/cuda-13.0",
+        "CUDA_MODULE_LOADING": "LAZY",
+        "CUDA_VERSION": "12.9.0.036",
+        "CXX": "g++",
+        "HOME": "/root",
+        "ISOEXEC_DG_JIT_CACHE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/dg-jit",
+        "ISOEXEC_DS_FREEZE_ROUTED_EXPERTS": "0",
+        "ISOEXEC_HOST_BUFFERS": "memfd",
+        "ISOEXEC_LOAD_TIMERS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/load-timers",
+        "ISOEXEC_PREBUILT_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt",
+        "ISOEXEC_RUN_RECEIPTS": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/receipts",
+        "LD_LIBRARY_PATH": "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib64:/usr/local/gib/lib64",
+        "MKL_NUM_THREADS": "8",
+        "NCCL_CONF_FILE": "/usr/local/gib/scripts/nccl.conf",
+        "NCCL_VERSION": "2.26.3",
+        "NVTE_TENSOR_HANDLE_POOL_SIZE_MB": "512",
+        "OMP_NUM_THREADS": "8",
+        "PATH": "/mnt/local_storage/glm53/cuda-13.0/bin:/mnt/local_storage/v41/runtime/venv/bin:/mnt/local_storage/glm53/cuda-13.0/bin:/usr/local/nvidia/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PYTHONPATH": "/mnt/local_storage/v41/code/IsoExec:/mnt/local_storage/v41/code/SkyRL:/mnt/local_storage/v41/code/SkyRL/skyrl-gym:/mnt/local_storage/v41/code/IsoExec:/mnt/local_storage/v41/code/SkyRL:/mnt/local_storage/v41/code/SkyRL/skyrl-gym",
+        "PYTORCH_BUILD_NUMBER": "0",
+        "PYTORCH_BUILD_VERSION": "2.7.0a0+79aa174",
+        "PYTORCH_HOME": "/opt/pytorch/pytorch",
+        "PYTORCH_NVML_BASED_CUDA_CHECK": "1",
+        "PYTORCH_VERSION": "2.7.0a0+79aa174",
+        "RAY_ADDRESS": "10.60.3.7:6400",
+        "RAY_DEDUP_LOGS": "0",
+        "RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES": "2147483648",
+        "RAY_ENABLE_UV_RUN_RUNTIME_ENV": "0",
+        "RAY_HEAD_MOSH_PORT": "udp://34.118.231.51:60000",
+        "RAY_HEAD_MOSH_PORT_60000_UDP": "udp://34.118.231.51:60000",
+        "RAY_HEAD_MOSH_PORT_60000_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60000_UDP_PORT": "60000",
+        "RAY_HEAD_MOSH_PORT_60000_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60001_UDP": "udp://34.118.231.51:60001",
+        "RAY_HEAD_MOSH_PORT_60001_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60001_UDP_PORT": "60001",
+        "RAY_HEAD_MOSH_PORT_60001_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60002_UDP": "udp://34.118.231.51:60002",
+        "RAY_HEAD_MOSH_PORT_60002_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60002_UDP_PORT": "60002",
+        "RAY_HEAD_MOSH_PORT_60002_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60003_UDP": "udp://34.118.231.51:60003",
+        "RAY_HEAD_MOSH_PORT_60003_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60003_UDP_PORT": "60003",
+        "RAY_HEAD_MOSH_PORT_60003_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60004_UDP": "udp://34.118.231.51:60004",
+        "RAY_HEAD_MOSH_PORT_60004_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60004_UDP_PORT": "60004",
+        "RAY_HEAD_MOSH_PORT_60004_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60005_UDP": "udp://34.118.231.51:60005",
+        "RAY_HEAD_MOSH_PORT_60005_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60005_UDP_PORT": "60005",
+        "RAY_HEAD_MOSH_PORT_60005_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60006_UDP": "udp://34.118.231.51:60006",
+        "RAY_HEAD_MOSH_PORT_60006_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60006_UDP_PORT": "60006",
+        "RAY_HEAD_MOSH_PORT_60006_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60007_UDP": "udp://34.118.231.51:60007",
+        "RAY_HEAD_MOSH_PORT_60007_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60007_UDP_PORT": "60007",
+        "RAY_HEAD_MOSH_PORT_60007_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60008_UDP": "udp://34.118.231.51:60008",
+        "RAY_HEAD_MOSH_PORT_60008_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60008_UDP_PORT": "60008",
+        "RAY_HEAD_MOSH_PORT_60008_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_PORT_60009_UDP": "udp://34.118.231.51:60009",
+        "RAY_HEAD_MOSH_PORT_60009_UDP_ADDR": "34.118.231.51",
+        "RAY_HEAD_MOSH_PORT_60009_UDP_PORT": "60009",
+        "RAY_HEAD_MOSH_PORT_60009_UDP_PROTO": "udp",
+        "RAY_HEAD_MOSH_SERVICE_HOST": "34.118.231.51",
+        "RAY_HEAD_MOSH_SERVICE_PORT": "60000",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60000": "60000",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60001": "60001",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60002": "60002",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60003": "60003",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60004": "60004",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60005": "60005",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60006": "60006",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60007": "60007",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60008": "60008",
+        "RAY_HEAD_MOSH_SERVICE_PORT_MOSH_60009": "60009",
+        "RAY_HEAD_SSH_443_PORT": "tcp://34.118.225.117:443",
+        "RAY_HEAD_SSH_443_PORT_443_TCP": "tcp://34.118.225.117:443",
+        "RAY_HEAD_SSH_443_PORT_443_TCP_ADDR": "34.118.225.117",
+        "RAY_HEAD_SSH_443_PORT_443_TCP_PORT": "443",
+        "RAY_HEAD_SSH_443_PORT_443_TCP_PROTO": "tcp",
+        "RAY_HEAD_SSH_443_SERVICE_HOST": "34.118.225.117",
+        "RAY_HEAD_SSH_443_SERVICE_PORT": "443",
+        "RAY_HEAD_SSH_443_SERVICE_PORT_SSH_443": "443",
+        "RAY_HEAD_SSH_PORT": "tcp://34.118.226.100:22",
+        "RAY_HEAD_SSH_PORT_22_TCP": "tcp://34.118.226.100:22",
+        "RAY_HEAD_SSH_PORT_22_TCP_ADDR": "34.118.226.100",
+        "RAY_HEAD_SSH_PORT_22_TCP_PORT": "22",
+        "RAY_HEAD_SSH_PORT_22_TCP_PROTO": "tcp",
+        "RAY_HEAD_SSH_SERVICE_HOST": "34.118.226.100",
+        "RAY_HEAD_SSH_SERVICE_PORT": "22",
+        "RAY_HEAD_SSH_SERVICE_PORT_SSH": "22",
+        "RAY_V41_PORTS": "--port=6400 --node-manager-port=6401 --object-manager-port=6402 --dashboard-port=8276 --ray-client-server-port=10111 --metrics-export-port=6405 --runtime-env-agent-port=6406 --dashboard-agent-grpc-port=6407 --dashboard-agent-listen-port=6408 --min-worker-port=40000 --max-worker-port=49999 --temp-dir=/tmp/ray_v41",
+        "RAY_worker_register_timeout_seconds": "1000",
+        "SKYRL_DSV41_ENGRAM_TABLE_DEVICE": "cpu",
+        "SKYRL_FROZEN_OFFLOAD_DIR": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/isoexec/frozen",
+        "SKYRL_LD_LIBRARY_PATH_EXPORT": "1",
+        "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL": "16000000",
+        "SKYRL_PYTHONPATH_EXPORT": "1",
+        "SKYRL_ROLLOUT_AUDIT_LOG": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/coordinator.log",
+        "SKYRL_SRC": "/mnt/local_storage/v41/code/SkyRL",
+        "SKYRL_STEP_METRICS_JSONL": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/steps.jsonl",
+        "SKYRL_VLLM_STEPS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/vllm-steps",
+        "SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S": "7200",
+        "SKYRL_WORKER_NCCL_TIMEOUT_IN_S": "5400",
+        "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor_root",
+        "TORCHINDUCTOR_COMPILE_THREADS": "1",
+        "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "1",
+        "TORCH_CUDA_ARCH_LIST": "10.0a",
+        "TORCH_NCCL_USE_COMM_NONBLOCKING": "0",
+        "TPU_VISIBLE_CHIPS": "",
+        "TRITON_CACHE_AUTOTUNING": "1",
+        "TRITON_CACHE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/triton",
+        "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+        "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1800",
+        "VLLM_USE_AOT_COMPILE": "0",
+        "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
+        "VLLM_USE_V2_MODEL_RUNNER": "1",
+        "VLLM_WORKER_0_LB_PORT": "tcp://34.118.235.52:80",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP": "tcp://34.118.235.52:54943",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP_ADDR": "34.118.235.52",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP_PORT": "54943",
+        "VLLM_WORKER_0_LB_PORT_54943_TCP_PROTO": "tcp",
+        "VLLM_WORKER_0_LB_PORT_80_TCP": "tcp://34.118.235.52:80",
+        "VLLM_WORKER_0_LB_PORT_80_TCP_ADDR": "34.118.235.52",
+        "VLLM_WORKER_0_LB_PORT_80_TCP_PORT": "80",
+        "VLLM_WORKER_0_LB_PORT_80_TCP_PROTO": "tcp",
+        "VLLM_WORKER_0_LB_SERVICE_HOST": "34.118.235.52",
+        "VLLM_WORKER_0_LB_SERVICE_PORT": "80",
+        "VLLM_WORKER_0_LB_SERVICE_PORT_DIRECT": "54943",
+        "VLLM_WORKER_0_LB_SERVICE_PORT_HTTP": "80",
+        "WANDB_BASE_URL": "https://api.forge.coreweave.com",
+        "WANDB_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec",
+        "WANDB_ENTITY": "zander-jiang",
+        "WANDB_PROJECT": "osdi-isoexec-v41-flash-lowbit-3x8-reduced",
+        "WANDB_RUN_GROUP": "v41-lowbit-3x8-reduced-run06",
+        "XDG_CACHE_HOME": "/mnt/local_storage/v41/xdg-cache"
+      },
+      "ep_grad_sum": {
+        "ISOEXEC_RUN_RECEIPTS": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/receipts"
+      },
+      "host": "ray-worker-0",
+      "launcher_sha256": "514b6d97a03df62a2bcf7ea9644e7437653fed02037de93b01e39da46c136bff",
+      "model": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec",
+      "model_config_sha256": "e08505255ab165446458512915a9b74927cf8b5e3b8a06cb467445fb093abd79",
+      "model_index_sha256": "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8",
+      "problems": [],
+      "profile": "lowbit",
+      "program_sha256": "6e39a960b4d7699e56a39772194ef4ebe93798b0d1d13e2c86bf1b9fd5a38f01",
+      "recorded_at": "2026-12-08T06:06:37+0000",
+      "runtime": {
+        "cudnn": 92400,
+        "driver": [
+          "580.126.09"
+        ],
+        "executable": "/mnt/local_storage/v41/runtime/venv/bin/python",
+        "kernel": "6.12.68+",
+        "nccl": "2.30.7",
+        "nvcc": [
+          "Build cuda_13.0.r13.0/compiler.36424714_0"
+        ],
+        "packages": {
+          "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+          "flashinfer-cubin": "0.7.2.post1",
+          "flashinfer-python": "0.7.2.post1",
+          "huggingface-hub": "1.32.0",
+          "isoexec": "0.1.0",
+          "megatron-bridge": "0.8.0+7171584b",
+          "megatron-core": "0.21.0+ed9c2c8c1",
+          "numpy": "2.3.5",
+          "nvidia-cudnn-cu13": "9.24.0.43",
+          "nvidia-cutlass-dsl": "4.8.0",
+          "nvidia-nccl-cu13": "2.30.7",
+          "ray": "2.57.0",
+          "safetensors": "0.8.0",
+          "skyrl": "0.6.0.dev0",
+          "skyrl-gym": "0.4.0",
+          "torch": "2.14.0+cu130",
+          "transformer-engine": "2.19.0",
+          "transformer-engine-cu13": "2.19.0+cu.13.0",
+          "transformer_engine": "2.19.0",
+          "transformers": "5.22.0",
+          "triton": "3.8.0",
+          "vllm": "0.33.0",
+          "wandb": "0.30.0"
+        },
+        "python": "3.12.13",
+        "torch": "2.14.0+cu130",
+        "torch_cuda": "13.0",
+        "torch_git": "08187d9e0fba026dc8217405802ab5381dc88d90",
+        "vllm_cumem_allocator": {
+          "path": "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/vllm/cumem_allocator.abi3.so",
+          "sha256": "92ad21a86537952bd9229c2ecd88ac66a5787f37ec60ddf8b26be3ff04205c32"
+        }
+      },
+      "settings": {
+        "engine_gpu_memory_utilization": 0.8,
+        "max_generate_length": 384,
+        "max_prompt_length": 512,
+        "max_tokens_per_microbatch": 768,
+        "native_precision": "bf16",
+        "samples_per_prompt": 4,
+        "seed": 42,
+        "steps": 10,
+        "train_batch_size": 96,
+        "workload": "reduced-fallback"
+      }
+    },
+    "step_components_seconds": {
+      "generate": [
+        6.916842699050903,
+        5.892569541931152,
+        7.386656761169434,
+        7.3887670040130615,
+        6.8858301639556885,
+        10.738741159439087,
+        6.858699083328247,
+        7.217332124710083,
+        8.013055086135864,
+        8.46192193031311
+      ],
+      "policy_train": [
+        579.3822016716003,
+        527.7103815078735,
+        489.8964378833771,
+        496.6945610046387,
+        507.1455497741699,
+        511.6371548175812,
+        500.787216424942,
+        503.14427375793457,
+        489.7507789134979,
+        488.6117045879364
+      ],
+      "sync_weights": [
+        29.247870922088623,
+        31.237651109695435,
+        30.538406372070312,
+        28.85732889175415,
+        33.845892667770386,
+        30.183302402496338,
+        29.002978324890137,
+        29.29478621482849,
+        30.13621711730957,
+        33.3859429359436
+      ]
+    },
+    "rollout_moe_backends": [],
+    "median_step_seconds_2_on": 558.897881269455,
+    "mean_step_seconds_2_on": 563.052936633428
+  }
+}

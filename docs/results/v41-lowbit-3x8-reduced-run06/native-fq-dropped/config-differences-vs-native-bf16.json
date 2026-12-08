@@ -1,0 +1,86 @@
+[
+  {
+    "key": "trainer.ckpt_path",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/checkpoints",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/checkpoints",
+    "justification": null
+  },
+  {
+    "key": "trainer.export_path",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/exports",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/exports",
+    "justification": null
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.SKYRL_DSV41_FAKE_QUANT",
+    "native": "<absent>",
+    "isoexec": "vllm_sm100",
+    "justification": "native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16 straight-through backward; IsoExec's trainer reads the release's codes with the engine's program"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.SKYRL_FROZEN_OFFLOAD_DIR",
+    "native": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/<arm>/frozen",
+    "isoexec": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/frozen",
+    "justification": null
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.SKYRL_ROLLOUT_AUDIT_LOG",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/coordinator.log",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/coordinator.log",
+    "justification": null
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.SKYRL_STEP_METRICS_JSONL",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/steps.jsonl",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/steps.jsonl",
+    "justification": null
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.SKYRL_VLLM_STEPS_DIR",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/vllm-steps",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/vllm-steps",
+    "justification": null
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.V41_3ARM_PROBE_DIR",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/probe",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/probe",
+    "justification": null
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.V41_3ARM_RUN_ID",
+    "native": "20261208T023624-native-bf16-5e91167b",
+    "isoexec": "20261208T081906-native-fq-27ef28ef",
+    "justification": "the three-arm harness's per-arm run identifier (time, arm, random suffix); selects nothing"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.WANDB_DIR",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.WANDB_RUN_GROUP",
+    "native": "v41-lowbit-3x8-reduced-run06",
+    "isoexec": "v41-lowbit-3x8-reduced-run06-nativefq",
+    "justification": null
+  },
+  {
+    "key": "trainer.log_path",
+    "native": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/<arm>/logs",
+    "isoexec": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/logs",
+    "justification": null
+  },
+  {
+    "key": "trainer.policy.megatron_config.optimizer_offload_to_disk.dir",
+    "native": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/<arm>/optimizer",
+    "isoexec": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06-nativefq/<arm>/optimizer",
+    "justification": null
+  },
+  {
+    "key": "trainer.run_name",
+    "native": "v41-lowbit-3x8-reduced-run06-<arm>",
+    "isoexec": "v41-lowbit-3x8-reduced-run06-nativefq-<arm>",
+    "justification": null
+  }
+]

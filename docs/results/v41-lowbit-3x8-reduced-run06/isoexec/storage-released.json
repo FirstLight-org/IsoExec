@@ -1,0 +1,17 @@
+[
+  {
+    "freed_gib": 0.0,
+    "host": "ray-worker-1",
+    "removed": true
+  },
+  {
+    "freed_gib": 0.0,
+    "host": "ray-worker-0",
+    "removed": true
+  },
+  {
+    "freed_gib": 0.0,
+    "host": "ray-worker-3",
+    "removed": true
+  }
+]

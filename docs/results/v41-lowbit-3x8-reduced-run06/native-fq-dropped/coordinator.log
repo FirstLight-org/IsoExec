@@ -1,0 +1,1024 @@
+Total dataset size: 7473
+Filtered dataset size: 7473
+dist_checkpointing: fully-parallel load waits on its async exchange broadcasts
+DistributedOptimizer.load_state_dict: TE FusedAdam state is not copied during checkpoint load
+megatron.core.fusions.fused_mhc_kernels: int64 row offsets in _triton_h_agg_fwd_kernel, _triton_hpb_fwd_kernel, _triton_hpb_bwd_g_x_orig_kernel, _triton_hpb_bwd_g_hp_hr_kernel
+megatron.core.fusions.fused_mla_yarn_rope_apply: int64 row offsets in _mla_rope_fwd_inplace_kernel, _mla_rope_bwd_inplace_kernel, _mla_rope_fwd_kv_split_kernel, _mla_rope_bwd_kv_split_kernel
+HTTP Inference: proxy_url=http://10.60.3.7:53859, server_urls=['http://10.60.3.7:8000', 'http://10.60.4.7:8100', 'http://10.60.5.7:8200'], colocated=True
+Total steps: 77
+Initializing process group for RayActorGroup
+Initialized process group for RayActorGroup
+Mesh Ranks: [MeshRank(dp=0, sp=0, tp=0, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=0, sp=0, tp=1, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=0, sp=0, tp=2, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=0, sp=0, tp=3, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=1, sp=0, tp=0, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=1, sp=0, tp=1, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=1, sp=0, tp=2, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=1, sp=0, tp=3, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=2, sp=0, tp=0, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=2, sp=0, tp=1, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=2, sp=0, tp=2, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=2, sp=0, tp=3, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=3, sp=0, tp=0, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=3, sp=0, tp=1, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=3, sp=0, tp=2, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=3, sp=0, tp=3, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=4, sp=0, tp=0, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=4, sp=0, tp=1, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=4, sp=0, tp=2, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=4, sp=0, tp=3, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=5, sp=0, tp=0, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=5, sp=0, tp=1, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=5, sp=0, tp=2, pp=0, world_size=24, dp_size=6, pp_size=1), MeshRank(dp=5, sp=0, tp=3, pp=0, world_size=24, dp_size=6, pp_size=1)]
+init policy/ref/critic models done
+RayGpuMonitor started: 3 node(s), collection_interval=5.0s
+Started: 'init_weight_sync_state'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Initialized weight sync state for policy model and inference engines.
+Finished: 'init_weight_sync_state', time cost: 2.73s
+Started: 'sync_weights'
+Unclosed client session
+client_session: <aiohttp.client.ClientSession object at 0x7f73b2aa6ff0>
+Unclosed connector
+connections: ['deque([(<aiohttp.client_proto.ResponseHandler object at 0x7f73b2aa3950>, 1404196.388146846)])', 'deque([(<aiohttp.client_proto.ResponseHandler object at 0x7f73b2aa37d0>, 1404196.404430682)])', 'deque([(<aiohttp.client_proto.ResponseHandler object at 0x7f73b2aa0150>, 1404196.432162697)])']
+connector: <aiohttp.connector.TCPConnector object at 0x7f73b2a78320>
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'sync_weights', time cost: 95.55s
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+VLLMMetricsScraper: failed to scrape http://10.60.3.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.5.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.4.7:6405/metrics: All connection attempts failed
+Started: 'step'
+Started: 'generate'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'generate', time cost: 16.51s
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+VLLMMetricsScraper: failed to scrape http://10.60.3.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.5.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.4.7:6405/metrics: All connection attempts failed
+Started: 'postprocess_generator_output'
+reward/avg_pass_at_4: 0.7395833333333334, reward/avg_raw_reward: 0.5651041666666666, reward/mean_positive_reward: 0.5651041666666666
+Finished: 'postprocess_generator_output', time cost: 0.00s
+Example:
+  Input: [{'role': 'user', 'content': 'The selling price of a bicycle that had sold for $220 last year was increased by 15%. What is the new price? Let\'s think step by step and output the final answer after "####".'}]
+  Output (Total Reward: 0.0000):
+We need answer simple. Need comply step by step maybe. Need final after ####. We can calculate 220*1.15=253. Need maybe mention. Ensure final answer after ####. Could include steps concise. 
+</think>The original price was $220.  
+A 15% increase is \(0.15 \times 220 = 33\).  
+New price: \(220 + 33 = 253\).
+
+#### $253<｜end▁of▁sentence｜>
+Started: 'log_train_results'
+Finished: 'log_train_results', time cost: 0.00s
+Started: 'convert_to_training_input'
+batch_num_seq: 384, batch_padded_seq_len: 546
+Number of sequences before padding: 384
+Number of sequences after padding: 384
+Finished: 'convert_to_training_input', time cost: 0.02s
+Started: 'fwd_logprobs_values_reward'
+Started: 'policy_logprob_forward'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'policy_logprob_forward', time cost: 197.73s
+Rollout audit step 1: 58022 of 84149 differ; mean=0.046419549733400345 max=3.0735645294189453
+Finished: 'fwd_logprobs_values_reward', time cost: 197.88s
+Started: 'compute_advantages_and_returns'
+avg_final_rewards: 0.5651041865348816, avg_response_length: 219.13802083333334
+Finished: 'compute_advantages_and_returns', time cost: 0.02s
+Started: 'train_critic_and_policy'
+Started: 'policy_train'
+Started: 'policy_forward_backward'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'policy_forward_backward', time cost: 266.12s
+Started: 'policy_optim_step'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'policy_optim_step', time cost: 505.26s
+Finished: 'policy_train', time cost: 771.40s
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'train_critic_and_policy', time cost: 772.28s
+Started: 'sync_weights'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'sync_weights', time cost: 95.62s
+Finished: 'step', time cost: 1084.20s
+{'policy_entropy': 0.2993520498275757, 'policy_kl': 0.0, 'loss_metrics/clip_ratio': 0.0009706588461995125, 'minibatch_rollout_logprobs_abs_diff_mean': 0.04599393904209137, 'policy_lr': 9.999999974752427e-07, 'num_microbatches': 32.0, 'num_padding_microbatches': 3.1666667461395264, 'minibatch_rollout_logprobs_abs_diff_min': 0.0, 'minibatch_rollout_logprobs_abs_diff_max': 2.8046815395355225, 'peak_mem_allocated_gb_max': 158.2298126220703, 'peak_mem_reserved_gb_max': 158.701171875, 'final_loss': -0.003065747208893299, 'policy_loss': -7.222637213999406e-05, 'grad_norm': 0.12309108674526215, 'minibatch_rollout_logprobs_abs_diff_std': 0.12145197468534834}
+[mfu] GPU 'NVIDIA B200', peak 2250 dense BF16 TFLOP/s per GPU
+Rollout step metrics 1: {"policy/grad_norm": 0.12309108674526215, "timing/step": 1084.1967735290527, "timing/generate": 16.514643669128418, "timing/fwd_logprobs_values_reward": 197.88416504859924, "timing/policy_logprob_forward": 197.73374247550964, "timing/policy_train": 771.3979487419128, "timing/policy_forward_backward": 266.1228713989258, "timing/policy_optim_step": 505.2642364501953, "timing/sync_weights": 95.6182062625885, "timing/sync_weights_only_transfer": 87.35980026703328, "generate/returned_response_tokens": 84149, "generate/returned_response_count": 384, "generate/min_num_tokens": 73, "generate/max_num_tokens": 384, "generate/response_length_max": 384, "generate/response_length_p50": 191.0, "generate/response_length_p90": 384.0, "generate/responses_at_length_cap": 75, "generate/responses_stopped_by_length": 75, "generate/tokens_per_second": 5095.41723611655, "trainer/policy_train_tokens": 123781, "trainer/policy_train_tokens_per_second": 160.46322161197955, "reward/avg_raw_reward": 0.5651041666666666, "policy/rollout_train_mismatched_tokens": 58022, "policy/rollout_train_audited_tokens": 84149, "policy/rollout_train_logprobs_abs_diff_max": 3.0735645294189453, "policy/rollout_train_logprobs_abs_diff_mean": 0.046419549733400345}
+VLLMMetricsScraper: failed to scrape http://10.60.3.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.5.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.4.7:6405/metrics: All connection attempts failed
+Started: 'step'
+Started: 'generate'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'generate', time cost: 14.05s
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+VLLMMetricsScraper: failed to scrape http://10.60.3.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.5.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.4.7:6405/metrics: All connection attempts failed
+Started: 'postprocess_generator_output'
+reward/avg_pass_at_4: 0.6770833333333334, reward/avg_raw_reward: 0.5286458333333334, reward/mean_positive_reward: 0.5286458333333334
+Finished: 'postprocess_generator_output', time cost: 0.00s
+Example:
+  Input: [{'role': 'user', 'content': 'It\'s Mother\'s day, so mothers get a 10% discount on the department store. Mothers who have 3 children or more can get an additional 4% off the discounted price. If Mrs. Brown has 4 children and wants to buy a pair of shoes that costs $125, how much will she pay? Let\'s think step by step and output the final answer after "####".'}]
+  Output (Total Reward: 0.0000):
+We need answer. Need comply. Problem: Mother's day 10% discount, mothers with 3+ children additional 4% off discounted price. Mrs Brown has 4 children. Shoes costs $125. Need pay.
+
+Compute: first 10% discount: price = 125*(1-0.10)=125*0.9=112.5. Additional 4% off discounted price: pay 96% of 112.5 = 112.5*0.96 = 108.0? 112.5*0.96 = 108 exactly? 112.5*96/100 = 10800/100 =108. Yes. She pays $108.
+
+Need final answer after "####". We can include step by step concise. final answer after ####. 
+</think>The first discount is 10% off $125:
+
+$125 × 0.90 = $112.50
+
+Then, the additional 4% off the discounted price:
+
+$112.50 × 0.96 = $108.00
+
+#### $108<｜end▁of▁sentence｜>
+Started: 'log_train_results'
+Finished: 'log_train_results', time cost: 0.00s
+Started: 'convert_to_training_input'
+batch_num_seq: 384, batch_padded_seq_len: 546
+Number of sequences before padding: 384
+Number of sequences after padding: 384
+Finished: 'convert_to_training_input', time cost: 0.02s
+Started: 'fwd_logprobs_values_reward'
+Started: 'policy_logprob_forward'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'policy_logprob_forward', time cost: 57.16s
+Rollout audit step 2: 57181 of 82180 differ; mean=0.04642406105995178 max=2.6641407012939453
+Finished: 'fwd_logprobs_values_reward', time cost: 57.32s
+Started: 'compute_advantages_and_returns'
+avg_final_rewards: 0.5286458134651184, avg_response_length: 214.01041666666666
+Finished: 'compute_advantages_and_returns', time cost: 0.01s
+Started: 'train_critic_and_policy'
+Started: 'policy_train'
+Started: 'policy_forward_backward'
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.3.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.5.7:6405/metrics: [Errno 111] Connection refused
+RayGpuMonitor: failed to scrape http://10.60.4.7:6405/metrics: [Errno 111] Connection refused
+Finished: 'policy_forward_backward', time cost: 6.25s
+Finished: 'policy_train', time cost: 6.27s
+Finished: 'train_critic_and_policy', time cost: 6.27s
+Finished: 'step', time cost: 79.81s
+VLLMMetricsScraper: failed to scrape http://10.60.3.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.5.7:6405/metrics: All connection attempts failed
+VLLMMetricsScraper: failed to scrape http://10.60.4.7:6405/metrics: All connection attempts failed
+Training failed at step 2 with RayTaskError(OutOfMemoryError):
+env/lib/python3.12/site-packages/megatron/core/models/hybrid/hybrid_model.py", line 531, in __call__
+    return super().__call__(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/transformer/module.py", line 416, in __call__
+    return super().__call__(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/model.py", line 88, in forward
+    return fake_quant.run_forward(self, lambda: model_forward(self, input_ids, *args, **kwargs))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1232, in run_forward
+    return forward()
+           ^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/model.py", line 88, in <lambda>
+    return fake_quant.run_forward(self, lambda: model_forward(self, input_ids, *args, **kwargs))
+                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/models/hybrid/hybrid_model.py", line 727, in forward
+    decoder_output = self.decoder(
+                     ^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/models/hybrid/hybrid_block.py", line 785, in forward
+    hidden_states, _ = layer(**layer_kwargs)
+                       ^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/model.py", line 171, in forward_layer
+    return layer_forward(self, hidden_states, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/models/hybrid/layers/hybrid_hyper_connection.py", line 177, in forward
+    fast_path_result = self._call_inner_transformer_layer_without_local_bda(
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/models/hybrid/layers/hybrid_hyper_connection.py", line 141, in _call_inner_transformer_layer_without_local_bda
+    output_with_bias, residual = layer._forward_mlp_output_with_bias(
+                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/transformer/transformer_layer.py", line 1329, in _forward_mlp_output_with_bias
+    mlp_output_with_bias = self._run_mlp(
+                           ^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/transformer/transformer_layer.py", line 1535, in _run_mlp
+    mlp_output_with_bias = apply_module(self.mlp)(
+                           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/transformer/moe/moe_layer.py", line 802, in forward
+    outputs = custom_forward(hidden_states, intermediate_tensors, padding_mask)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/transformer/moe/moe_layer.py", line 772, in custom_forward
+    output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/megatron/core/transformer/moe/moe_layer.py", line 652, in routed_experts_compute
+    expert_output, mlp_bias = apply_module(self.experts)(
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1097, in wrapped
+    experts.linear_fc2._dsv41_fq_input = _routed_fc2_input(experts, hidden.detach(), tokens_per_expert)
+                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1069, in _routed_fc2_input
+    w13 = _decoded_group(experts.linear_fc1)  # [E, 2I, H]
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 546, in _decoded_group
+    return _CACHE.decode_group(module, module._dsv41_fq_weights(), module._dsv41_fq_hf_param)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 414, in decode_group
+    hit = _ExpertDecode(module, key, owner, weights, hf_param)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 350, in __init__
+    self.value = _decode_experts(weights, hf_param)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 496, in _decode_experts
+    return decoder(*weights)
+           ^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py", line 1261, in compile_wrapper
+    result = fn(*args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 513, in decode
+    def decode(*ws):
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py", line 1548, in _fn
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/_functorch/aot_autograd.py", line 1289, in forward
+    return compiled_fn(full_args)
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py", line 1189, in runtime_wrapper
+    result = _codegen_runtime_wrapper(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/codegen.py:codegen(runtime_wrapper_orchestration)", line 8, in _runtime_wrapper
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py", line 2594, in __call__
+    return self.compiled_fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/torch/_inductor/output_code.py", line 828, in __call__
+    return self.current_callable(inputs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/torchinductor_root/5u/c5uyvjmvni3zxg536dtmj2nfc4mbyqqcpecjw6fzv6vvhfe6io3n.py", line 6533, in call
+    buf81 = empty_strided_cuda((3125, 160, 32), (5120, 32, 1), torch.int64)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 124.00 MiB. GPU 0 has a total capacity of 178.35 GiB of which 3.88 MiB is free. Process 3537942 has 6.41 GiB memory in use. Including non-PyTorch memory, this process has 171.64 GiB memory in use. Of the allocated memory 154.51 GiB is allocated by PyTorch, and 270.23 MiB is reserved by PyTorch but unallocated.
+

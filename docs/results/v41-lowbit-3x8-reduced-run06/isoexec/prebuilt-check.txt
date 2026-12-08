@@ -1,0 +1,3 @@
+[v41-sweep] engine: tp 8 / ep 8, rows per launch 4096: 14 signatures
+[v41-sweep] trainer: tp 4 / ep 24, rows per launch 960: 15 signatures
+[v41-sweep] union: 24 signatures {'v41_fp8_proj': 7, 'v41_fp8_codes': 2, 'v41_woa_fp8': 2, 'v41_bf16_mm': 8, 'v41_router': 2, 'seg_partials': 2, 'v41_fp8_quant': 1}; grid launches 7774; the record of /mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt lacks 0

@@ -1,0 +1,222 @@
+02:36:45 GATE stage config: evidence complete after 20 s
+02:36:45 GATE PASS    config.overrides: observed 51 overrides as launched; expected every launch override
+02:36:45 GATE PASS    config.worker_env: observed clean; expected the native-bf16 environment
+02:36:45 GATE PASS    checkpoint.manifest: observed 1a5faa8b9245c4713aaea37af995fc4f94cd88b732e50f6e321afd33807e8e47; expected 1a5faa8b9245c4713aaea37af995fc4f94cd88b732e50f6e321afd33807e8e47 (as launched)
+02:36:45 GATE PASS    checkpoint.path: observed {"trainer.policy.model.path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec", "trainer.ref.model.path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"}; expected every model path = /mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec (hashed by provenance)
+02:41:18 GATE stage engine: evidence complete after 273 s
+02:41:18 GATE PASS    engine.count: observed 3 engine cores (pids [('ray-worker-0', 3398008), ('ray-worker-1', 567407), ('ray-worker-3', 2993405)]); expected 3
+02:41:18 GATE PASS    engine0.settings: observed 13 settings as specified (pid 3398008); expected SPEC engine row
+02:41:18 GATE PASS    engine1.settings: observed 13 settings as specified (pid 567407); expected SPEC engine row
+02:41:18 GATE PASS    engine2.settings: observed 13 settings as specified (pid 2993405); expected SPEC engine row
+02:41:18 GATE PASS    engine.core_env: observed clean; expected the native-bf16 environment
+02:41:18 GATE PASS    engine.core_modules: observed 3 processes; expected pinned checkouts and the venv
+02:41:18 GATE PASS    engine.workers: observed {"ranks": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7], "distinct_cards": 24}; expected {"ranks": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7], "distinct_cards": 24}
+02:41:18 GATE PASS    engine.model: observed {"classes": ["vllm.models.deepseek_v41.nvidia.model.DeepseekV41LLMForCausalLM"], "files": ["/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/vllm/models/deepseek_v41/nvidia/model.py"]}; expected vLLM's own V4.1 model from the venv
+02:41:18 GATE PASS    engine.worker_env: observed clean; expected the native-bf16 environment
+02:41:18 GATE PASS    engine.worker_modules: observed 24 processes; expected pinned checkouts and the venv
+02:41:23 GATE stage sleep: evidence complete after 5 s
+02:41:23 GATE PASS    engine.sleep_level2: observed {"ray-worker-0:3398417": [2], "ray-worker-0:3398418": [2], "ray-worker-0:3398419": [2], "ray-worker-0:3398422": [2], "ray-worker-0:3398423": [2], "ray-worker-0:3398424": [2], "ray-worker-0:3398425": [2], "ray-worker-0:3398426": [2], "ray-worker-1:579587": [2], "ray-worker-1:579588": [2], "ray-worker-1:579589": [2], "ray-worker-1:579590": [2], "ray-worker-1:579591": [2], "ray-worker-1:579592": [2],...; expected level 2 in all 24 engine workers
+02:46:11 GATE stage trainer: evidence complete after 288 s
+02:46:11 GATE PASS    trainer.ranks: observed [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]; expected [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+02:46:11 GATE PASS    trainer.grid: observed {'tensor_model_parallel': 4, 'pipeline_model_parallel': 1, 'context_parallel': 1, 'expert_model_parallel': 24, 'expert_tensor_parallel': 1, 'data_parallel': 6} on every rank; expected {"tensor_model_parallel": 4, "pipeline_model_parallel": 1, "context_parallel": 1, "expert_model_parallel": 24, "expert_tensor_parallel": 1, "data_parallel": 6}
+02:46:11 GATE PASS    trainer.sequence_parallel: observed [true]; expected true
+02:46:11 GATE PASS    trainer.no_recompute_config: observed {"built": [{"recompute_granularity": null, "recompute_method": null, "recompute_num_layers": null}], "gradient_checkpointing": [false]}; expected {"built": {"recompute_granularity": null, "recompute_method": null, "recompute_num_layers": null}, "gradient_checkpointing": [false]}
+02:46:11 GATE PASS    trainer.no_recompute_built: observed {"ranks": 24, "modules_scanned": {"0": 1621, "1": 1621, "2": 1621, "3": 1621, "4": 1621, "5": 1621, "6": 1621, "7": 1621, "8": 1621, "9": 1621, "10": 1621, "11": 1621, "12": 1621, "13": 1621, "14": 1621, "15": 1621, "16": 1621, "17": 1621, "18": 1621, "19": 1621, "20": 1621, "21": 1621, "22": 1621, "23": 1621}, "active": {}}; expected no module of the built model on 24 ranks turns activation recompute on
+02:46:11 GATE PASS    trainer.mlp_chunks_for_training: observed [1]; expected 1
+02:46:11 GATE PASS    trainer.gradient_accumulation_fusion: observed {"built": [true], "mcore_kernel": [true]}; expected native: megatron-core's fusion built as resolved (True); isoexec: IsoExec's own resolved on (megatron-core's kwarg off)
+02:46:11 GATE PASS    trainer.router_bias_frozen: observed {"enable_expert_bias_and_update_rate": [[true, 0.0]]}; expected no TransformerConfig updates the expert bias (rate 0 where it is enabled)
+02:46:11 GATE PASS    trainer.router_bias_not_trained: observed 0 trainable router-bias elements; expected 0
+02:46:11 GATE PASS    trainer.indexer_frozen: observed {"trainable": 0, "frozen_params": 1044393984, "buffers": 0}; expected 0 trainable indexer elements (and an indexer present)
+02:46:11 GATE PASS    trainer.remove_microbatch_padding: observed [true]; expected [true]
+02:46:11 GATE PASS    trainer.empty_cuda_cache_default: observed {"config": [true], "resolved": [{"empty_cuda_cache": true, "empty_cuda_cache_after_backward": true, "enable_router_replay": false, "is_vlm": false}]}; expected {"config": [true]}
+02:46:11 GATE PASS    trainer.optimizer: observed Adam lr 1e-06 FP32 states, disk offload, FP32 grad reduce; expected SPEC optimizer row (disk Adam)
+02:46:11 GATE PASS    trainer.fake_quant: observed [false]; expected [false]
+02:46:11 GATE PASS    trainer.worker_class: observed ["skyrl.backends.skyrl_train.workers.megatron.megatron_worker.MegatronPolicyWorkerBase"]; expected SkyRL's worker
+02:46:11 GATE PASS    trainer.env: observed clean; expected the native-bf16 environment
+02:46:11 GATE PASS    trainer.modules: observed 24 processes; expected pinned checkouts and the venv
+02:46:11 GATE FLAGS worker.provider (36 fields)
+02:46:11     apply_rope_fusion = True
+02:46:11     bias_activation_fusion = False
+02:46:11     bias_dropout_fusion = True
+02:46:11     cross_entropy_fusion_impl = te
+02:46:11     cross_entropy_loss_fusion = True
+02:46:11     deterministic_mode = False
+02:46:11     fused_residual_rmsnorm = False
+02:46:11     fused_single_qkv_rope = False
+02:46:11     gdn_gated_output_norm_fusion = False
+02:46:11     gdn_pre_gated_delta_rule_fusion = False
+02:46:11     gdp_num_chunk_states_to_recompute = 2
+02:46:11     gradient_accumulation_fusion = True
+02:46:11     inference_moe_disable_fused_quant_kernels = False
+02:46:11     masked_softmax_fusion = True
+02:46:11     mhc_fused_backend = auto
+02:46:11     mhc_recompute_layer_num = None
+02:46:11     mla_down_proj_fusion = False
+02:46:11     mlp_chunks_for_prefill = 1
+02:46:11     mlp_chunks_for_training = 1
+02:46:11     moe_layer_recompute = False
+02:46:11     moe_permute_fusion = True
+02:46:11     moe_permute_fusion_into_hybridep = False
+02:46:11     moe_router_aux_loss_fusion = False
+02:46:11     moe_router_bias_update_rate = 0.0
+02:46:11     moe_router_enable_expert_bias = True
+02:46:11     moe_router_fusion = False
+02:46:11     recompute_granularity = None
+02:46:11     recompute_method = None
+02:46:11     recompute_modules = ['core_attn']
+02:46:11     recompute_num_layers = None
+02:46:11     residual_stream_recompute_num_layers = None
+02:46:11     sequence_parallel = True
+02:46:11     use_fused_mhc = True
+02:46:11     use_fused_mla_kv_rope_quant = False
+02:46:11     use_fused_mla_q_uproj = False
+02:46:11     use_fused_weighted_squared_relu = False
+02:46:11 GATE FLAGS chunk0:module.module.decoder.layers.0:HyperConnectionHybridLayer (36 fields)
+02:46:11     apply_rope_fusion = True
+02:46:11     bias_activation_fusion = False
+02:46:11     bias_dropout_fusion = True
+02:46:11     cross_entropy_fusion_impl = te
+02:46:11     cross_entropy_loss_fusion = True
+02:46:11     deterministic_mode = False
+02:46:11     fused_residual_rmsnorm = False
+02:46:11     fused_single_qkv_rope = False
+02:46:11     gdn_gated_output_norm_fusion = False
+02:46:11     gdn_pre_gated_delta_rule_fusion = False
+02:46:11     gdp_num_chunk_states_to_recompute = 2
+02:46:11     gradient_accumulation_fusion = True
+02:46:11     inference_moe_disable_fused_quant_kernels = False
+02:46:11     masked_softmax_fusion = True
+02:46:11     mhc_fused_backend = auto
+02:46:11     mhc_recompute_layer_num = None
+02:46:11     mla_down_proj_fusion = False
+02:46:11     mlp_chunks_for_prefill = 1
+02:46:11     mlp_chunks_for_training = 1
+02:46:11     moe_layer_recompute = False
+02:46:11     moe_permute_fusion = True
+02:46:11     moe_permute_fusion_into_hybridep = False
+02:46:11     moe_router_aux_loss_fusion = False
+02:46:11     moe_router_bias_update_rate = 0.0
+02:46:11     moe_router_enable_expert_bias = True
+02:46:11     moe_router_fusion = False
+02:46:11     recompute_granularity = None
+02:46:11     recompute_method = None
+02:46:11     recompute_modules = ['core_attn']
+02:46:11     recompute_num_layers = None
+02:46:11     residual_stream_recompute_num_layers = None
+02:46:11     sequence_parallel = True
+02:46:11     use_fused_mhc = True
+02:46:11     use_fused_mla_kv_rope_quant = False
+02:46:11     use_fused_mla_q_uproj = False
+02:46:11     use_fused_weighted_squared_relu = False
+02:46:11 GATE FLAGS chunk0:module.module.decoder.layers.1:HyperConnectionHybridLayer (33 fields)
+02:46:11     apply_rope_fusion = True
+02:46:11     bias_activation_fusion = False
+02:46:11     bias_dropout_fusion = True
+02:46:11     cross_entropy_fusion_impl = te
+02:46:11     cross_entropy_loss_fusion = True
+02:46:11     deterministic_mode = False
+02:46:11     fused_residual_rmsnorm = False
+02:46:11     fused_single_qkv_rope = False
+02:46:11     gdn_gated_output_norm_fusion = False
+02:46:11     gdn_pre_gated_delta_rule_fusion = False
+02:46:11     gdp_num_chunk_states_to_recompute = 2
+02:46:11     gradient_accumulation_fusion = True
+02:46:11     inference_moe_disable_fused_quant_kernels = False
+02:46:11     masked_softmax_fusion = True
+02:46:11     mhc_fused_backend = auto
+02:46:11     mhc_recompute_layer_num = None
+02:46:11     mlp_chunks_for_prefill = 1
+02:46:11     mlp_chunks_for_training = 1
+02:46:11     moe_layer_recompute = False
+02:46:11     moe_permute_fusion = True
+02:46:11     moe_permute_fusion_into_hybridep = False
+02:46:11     moe_router_aux_loss_fusion = False
+02:46:11     moe_router_bias_update_rate = 0.0
+02:46:11     moe_router_enable_expert_bias = True
+02:46:11     moe_router_fusion = False
+02:46:11     recompute_granularity = None
+02:46:11     recompute_method = None
+02:46:11     recompute_modules = ['core_attn']
+02:46:11     recompute_num_layers = None
+02:46:11     residual_stream_recompute_num_layers = None
+02:46:11     sequence_parallel = True
+02:46:11     use_fused_mhc = True
+02:46:11     use_fused_weighted_squared_relu = False
+02:46:11 GATE FLAGS chunk0:module.module.decoder.layers.1.inner_layer.mlp.shared_experts:SharedExpertMLP (33 fields)
+02:46:11     apply_rope_fusion = True
+02:46:11     bias_activation_fusion = False
+02:46:11     bias_dropout_fusion = True
+02:46:11     cross_entropy_fusion_impl = te
+02:46:11     cross_entropy_loss_fusion = True
+02:46:11     deterministic_mode = False
+02:46:11     fused_residual_rmsnorm = False
+02:46:11     fused_single_qkv_rope = False
+02:46:11     gdn_gated_output_norm_fusion = False
+02:46:11     gdn_pre_gated_delta_rule_fusion = False
+02:46:11     gdp_num_chunk_states_to_recompute = 2
+02:46:11     gradient_accumulation_fusion = True
+02:46:11     inference_moe_disable_fused_quant_kernels = False
+02:46:11     masked_softmax_fusion = True
+02:46:11     mhc_fused_backend = auto
+02:46:11     mhc_recompute_layer_num = None
+02:46:11     mlp_chunks_for_prefill = 1
+02:46:11     mlp_chunks_for_training = 1
+02:46:11     moe_layer_recompute = False
+02:46:11     moe_permute_fusion = True
+02:46:11     moe_permute_fusion_into_hybridep = False
+02:46:11     moe_router_aux_loss_fusion = False
+02:46:11     moe_router_bias_update_rate = 0.0
+02:46:11     moe_router_enable_expert_bias = True
+02:46:11     moe_router_fusion = False
+02:46:11     recompute_granularity = None
+02:46:11     recompute_method = None
+02:46:11     recompute_modules = ['core_attn']
+02:46:11     recompute_num_layers = None
+02:46:11     residual_stream_recompute_num_layers = None
+02:46:11     sequence_parallel = True
+02:46:11     use_fused_mhc = True
+02:46:11     use_fused_weighted_squared_relu = False
+02:46:11 GATE FLAGS chunk0:module.module.decoder.layers.4:HyperConnectionHybridLayer (36 fields)
+02:46:11     apply_rope_fusion = True
+02:46:11     bias_activation_fusion = False
+02:46:11     bias_dropout_fusion = True
+02:46:11     cross_entropy_fusion_impl = te
+02:46:11     cross_entropy_loss_fusion = True
+02:46:11     deterministic_mode = False
+02:46:11     fused_residual_rmsnorm = False
+02:46:11     fused_single_qkv_rope = False
+02:46:11     gdn_gated_output_norm_fusion = False
+02:46:11     gdn_pre_gated_delta_rule_fusion = False
+02:46:11     gdp_num_chunk_states_to_recompute = 2
+02:46:11     gradient_accumulation_fusion = True
+02:46:11     inference_moe_disable_fused_quant_kernels = False
+02:46:11     masked_softmax_fusion = True
+02:46:11     mhc_fused_backend = auto
+02:46:11     mhc_recompute_layer_num = None
+02:46:11     mla_down_proj_fusion = False
+02:46:11     mlp_chunks_for_prefill = 1
+02:46:11     mlp_chunks_for_training = 1
+02:46:11     moe_layer_recompute = False
+02:46:11     moe_permute_fusion = True
+02:46:11     moe_permute_fusion_into_hybridep = False
+02:46:11     moe_router_aux_loss_fusion = False
+02:46:11     moe_router_bias_update_rate = 0.0
+02:46:11     moe_router_enable_expert_bias = True
+02:46:11     moe_router_fusion = False
+02:46:11     recompute_granularity = None
+02:46:11     recompute_method = None
+02:46:11     recompute_modules = ['core_attn']
+02:46:11     recompute_num_layers = None
+02:46:11     residual_stream_recompute_num_layers = None
+02:46:11     sequence_parallel = True
+02:46:11     use_fused_mhc = True
+02:46:11     use_fused_mla_kv_rope_quant = False
+02:46:11     use_fused_mla_q_uproj = False
+02:46:11     use_fused_weighted_squared_relu = False
+02:54:22 GATE stage runtime: evidence complete after 491 s
+02:54:22 GATE PASS    runtime.no_recompute_calls: observed {"16": {}, "17": {}, "18": {}, "21": {}, "19": {}, "20": {}, "23": {}, "22": {}, "0": {}, "3": {}, "4": {}, "7": {}, "5": {}, "2": {}, "6": {}, "1": {}, "10": {}, "8": {}, "9": {}, "11": {}, "13": {}, "15": {}, "12": {}, "14": {}}; expected no recompute call on any of 24 ranks
+02:54:22 GATE PASS    runtime.thd: observed {"16": {"thd": 64}, "17": {"thd": 64}, "18": {"thd": 64}, "21": {"thd": 64}, "19": {"thd": 64}, "20": {"thd": 64}, "23": {"thd": 64}, "22": {"thd": 64}, "0": {"thd": 64}, "3": {"thd": 64}, "4": {"thd": 64}, "7": {"thd": 64}, "5": {"thd": 64}, "2": {"thd": 64}, "6": {"thd": 64}, "1": {"thd": 64}, "10": {"thd": 64}, "8": {"thd": 64}, "9": {"thd": 64}, "11": {"thd": 64}, "13": {"thd": 64}, "15": {"th...; expected packed THD microbatches only
+02:54:23 GATE PASS    procs.nodes: observed ["ray-worker-0", "ray-worker-1", "ray-worker-3"]; expected the arm's processes read on all 3 nodes
+02:54:23 GATE PASS    procs.python: observed 1732 python processes on /root/.local/share/uv/python/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12; expected /root/.local/share/uv/python/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12
+02:54:27 GATE PASS    procs.environment_and_maps: observed 1892 processes clean; expected no IsoExec library or variable or fake quant in any native-bf16 process
+02:54:27 GATE VERDICT PASS {'PASS': 37}

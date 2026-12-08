@@ -1,0 +1,78 @@
+06:08:42 GATE stage config: evidence complete after 20 s
+06:08:42 GATE PASS    config.overrides: observed 51 overrides as launched; expected every launch override
+06:08:42 GATE PASS    config.worker_env: observed clean; expected the isoexec environment
+06:08:42 GATE PASS    checkpoint.manifest: observed 1a5faa8b9245c4713aaea37af995fc4f94cd88b732e50f6e321afd33807e8e47; expected 1a5faa8b9245c4713aaea37af995fc4f94cd88b732e50f6e321afd33807e8e47 (as launched)
+06:08:42 GATE PASS    checkpoint.path: observed {"trainer.policy.model.path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec", "trainer.ref.model.path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"}; expected every model path = /mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec (hashed by provenance)
+06:17:22 GATE stage engine: evidence complete after 520 s
+06:17:22 GATE PASS    engine.count: observed 3 engine cores (pids [('ray-worker-0', 3918455), ('ray-worker-1', 891458), ('ray-worker-3', 3328989)]); expected 3
+06:17:22 GATE PASS    engine0.settings: observed 13 settings as specified (pid 3918455); expected SPEC engine row
+06:17:22 GATE PASS    engine1.settings: observed 13 settings as specified (pid 891458); expected SPEC engine row
+06:17:22 GATE PASS    engine2.settings: observed 13 settings as specified (pid 3328989); expected SPEC engine row
+06:17:22 GATE PASS    engine.core_env: observed clean; expected the isoexec environment
+06:17:22 GATE PASS    engine.core_modules: observed 3 processes; expected pinned checkouts and the venv
+06:17:22 GATE PASS    engine.workers: observed {"ranks": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7], "distinct_cards": 24}; expected {"ranks": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7], "distinct_cards": 24}
+06:17:22 GATE PASS    engine.model: observed {"classes": ["isoexec.runtimes.vllm.factory.DenseVllmModel"], "files": ["/mnt/local_storage/v41/code/IsoExec/isoexec/runtimes/vllm/factory.py"]}; expected IsoExec's engine model from /mnt/local_storage/v41/code/IsoExec
+06:17:22 GATE PASS    engine.worker_env: observed clean; expected the isoexec environment
+06:17:22 GATE PASS    engine.worker_modules: observed 24 processes; expected pinned checkouts and the venv
+06:17:32 GATE stage sleep: evidence complete after 10 s
+06:17:32 GATE PASS    engine.sleep_level2: observed {"ray-worker-0:3918937": [2], "ray-worker-0:3918938": [2], "ray-worker-0:3918939": [2], "ray-worker-0:3918940": [2], "ray-worker-0:3918941": [2], "ray-worker-0:3918942": [2], "ray-worker-0:3918943": [2], "ray-worker-0:3918944": [2], "ray-worker-1:903639": [2], "ray-worker-1:903640": [2], "ray-worker-1:903641": [2], "ray-worker-1:903642": [2], "ray-worker-1:903643": [2], "ray-worker-1:903644": [2],...; expected level 2 in all 24 engine workers
+06:23:22 GATE stage trainer: evidence complete after 349 s
+06:23:22 GATE PASS    trainer.ranks: observed [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]; expected [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+06:23:22 GATE PASS    trainer.grid: observed {'tensor_model_parallel': 4, 'pipeline_model_parallel': 1, 'context_parallel': 1, 'expert_model_parallel': 24, 'expert_tensor_parallel': 1, 'data_parallel': 6} on every rank; expected {"tensor_model_parallel": 4, "pipeline_model_parallel": 1, "context_parallel": 1, "expert_model_parallel": 24, "expert_tensor_parallel": 1, "data_parallel": 6}
+06:23:22 GATE PASS    trainer.sequence_parallel: observed [true]; expected true
+06:23:22 GATE PASS    trainer.no_recompute_config: observed {"built": [{"recompute_granularity": null, "recompute_method": null, "recompute_num_layers": null}], "gradient_checkpointing": [false]}; expected {"built": {"recompute_granularity": null, "recompute_method": null, "recompute_num_layers": null}, "gradient_checkpointing": [false]}
+06:23:22 GATE PASS    trainer.no_recompute_built: observed {"ranks": 24, "modules_scanned": {"0": 3349, "1": 3349, "2": 3349, "3": 3349, "4": 3349, "5": 3349, "6": 3349, "7": 3349, "8": 3349, "9": 3349, "10": 3349, "11": 3349, "12": 3349, "13": 3349, "14": 3349, "15": 3349, "16": 3349, "17": 3349, "18": 3349, "19": 3349, "20": 3349, "21": 3349, "22": 3349, "23": 3349}, "active": {}}; expected no module of the built model on 24 ranks turns activation recompute on
+06:23:22 GATE PASS    trainer.mlp_chunks_for_training: observed [1]; expected 1
+06:23:22 GATE PASS    trainer.gradient_accumulation_fusion: observed {"megatron_kwarg": [false], "isoexec_wgrad_fusion": [true], "built_megatron_flag": [false]}; expected native: megatron-core's fusion built as resolved (False); isoexec: IsoExec's own resolved on (megatron-core's kwarg off)
+06:23:22 GATE PASS    trainer.router_bias_frozen: observed {"enable_expert_bias_and_update_rate": [[false, 0.001]]}; expected no TransformerConfig updates the expert bias (rate 0 where it is enabled)
+06:23:22 GATE PASS    trainer.router_bias_not_trained: observed 0 trainable router-bias elements; expected 0
+06:23:22 GATE PASS    trainer.indexer_frozen: observed {"trainable": 0, "frozen_params": 1045377024, "buffers": 0}; expected 0 trainable indexer elements (and an indexer present)
+06:23:22 GATE PASS    trainer.remove_microbatch_padding: observed [true]; expected [true]
+06:23:22 GATE PASS    trainer.empty_cuda_cache_default: observed {"config": [true], "resolved": [{"empty_cuda_cache": true, "empty_cuda_cache_after_backward": true, "enable_router_replay": false, "is_vlm": false}]}; expected {"config": [true]}
+06:23:22 GATE PASS    trainer.optimizer: observed Adam lr 1e-06 FP32 states, disk offload, FP32 grad reduce; expected SPEC optimizer row (disk Adam)
+06:23:22 GATE PASS    trainer.fake_quant: observed [false]; expected not True
+06:23:22 GATE PASS    trainer.worker_class: observed ["isoexec.integrations.skyrl.workers.IsoExecPolicyWorker"]; expected IsoExec's worker
+06:23:22 GATE PASS    trainer.env: observed clean; expected the isoexec environment
+06:23:22 GATE PASS    trainer.modules: observed 24 processes; expected pinned checkouts and the venv
+06:23:22 GATE FLAGS chunk0:<root>:DistributedDataParallel (33 fields)
+06:23:22     apply_rope_fusion = False
+06:23:22     bias_activation_fusion = False
+06:23:22     bias_dropout_fusion = False
+06:23:22     cross_entropy_fusion_impl = native
+06:23:22     cross_entropy_loss_fusion = False
+06:23:22     deterministic_mode = True
+06:23:22     fused_residual_rmsnorm = False
+06:23:22     fused_single_qkv_rope = False
+06:23:22     gdn_gated_output_norm_fusion = False
+06:23:22     gdn_pre_gated_delta_rule_fusion = False
+06:23:22     gdp_num_chunk_states_to_recompute = 2
+06:23:22     gradient_accumulation_fusion = False
+06:23:22     inference_moe_disable_fused_quant_kernels = False
+06:23:22     masked_softmax_fusion = False
+06:23:22     mhc_fused_backend = auto
+06:23:22     mhc_recompute_layer_num = None
+06:23:22     mlp_chunks_for_prefill = 1
+06:23:22     mlp_chunks_for_training = 1
+06:23:22     moe_layer_recompute = False
+06:23:22     moe_permute_fusion = False
+06:23:22     moe_permute_fusion_into_hybridep = False
+06:23:22     moe_router_aux_loss_fusion = False
+06:23:22     moe_router_bias_update_rate = 0.001
+06:23:22     moe_router_enable_expert_bias = False
+06:23:22     moe_router_fusion = False
+06:23:22     recompute_granularity = None
+06:23:22     recompute_method = None
+06:23:22     recompute_modules = ['core_attn']
+06:23:22     recompute_num_layers = None
+06:23:22     residual_stream_recompute_num_layers = None
+06:23:22     sequence_parallel = True
+06:23:22     use_fused_mhc = False
+06:23:22     use_fused_weighted_squared_relu = False
+06:27:04 GATE stage runtime: evidence complete after 223 s
+06:27:04 GATE PASS    runtime.no_recompute_calls: observed {"8": {}, "10": {}, "9": {}, "11": {}, "14": {}, "15": {}, "13": {}, "12": {}, "0": {}, "2": {}, "3": {}, "4": {}, "1": {}, "5": {}, "7": {}, "6": {}, "16": {}, "19": {}, "17": {}, "20": {}, "23": {}, "18": {}, "22": {}, "21": {}}; expected no recompute call on any of 24 ranks
+06:27:04 GATE PASS    runtime.thd: observed {"8": {"thd": 64}, "10": {"thd": 64}, "9": {"thd": 64}, "11": {"thd": 64}, "14": {"thd": 64}, "15": {"thd": 64}, "13": {"thd": 64}, "12": {"thd": 64}, "0": {"thd": 64}, "2": {"thd": 64}, "3": {"thd": 64}, "4": {"thd": 64}, "1": {"thd": 64}, "5": {"thd": 64}, "7": {"thd": 64}, "6": {"thd": 64}, "16": {"thd": 64}, "19": {"thd": 64}, "17": {"thd": 64}, "20": {"thd": 64}, "23": {"thd": 64}, "18": {"th...; expected packed THD microbatches only
+06:27:04 GATE PASS    runtime.tp_reducer_tree: observed {"8": {"(8, 9, 10, 11)": "tree"}, "10": {"(8, 9, 10, 11)": "tree"}, "9": {"(8, 9, 10, 11)": "tree"}, "11": {"(8, 9, 10, 11)": "tree"}, "14": {"(12, 13, 14, 15)": "tree"}, "15": {"(12, 13, 14, 15)": "tree"}, "13": {"(12, 13, 14, 15)": "tree"}, "12": {"(12, 13, 14, 15)": "tree"}, "0": {"(0, 1, 2, 3)": "tree"}, "2": {"(0, 1, 2, 3)": "tree"}, "3": {"(0, 1, 2, 3)": "tree"}, "4": {"(4, 5, 6, 7)": "tree"...; expected the trainer's V4.1 TP reducer receipt is "tree" for every group on all 24 ranks
+06:27:05 GATE PASS    procs.nodes: observed ["ray-worker-0", "ray-worker-1", "ray-worker-3"]; expected the arm's processes read on all 3 nodes
+06:27:05 GATE PASS    procs.python: observed 1771 python processes on /root/.local/share/uv/python/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12; expected /root/.local/share/uv/python/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12
+06:27:05 GATE PASS    procs.environment_and_maps: observed 2004 processes clean; expected no fake quant in any IsoExec process
+06:27:05 GATE VERDICT PASS {'PASS': 38}

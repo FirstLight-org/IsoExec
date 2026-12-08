@@ -1,0 +1,1 @@
+{"elements": 1494220800, "ep_grad_sum": "per_step", "parameters": 160, "rank": 15, "reason": "FP32 main_grad, no overlapped DP reduction: one ordered EP sum per optimizer step", "sums_per_step": 24}

@@ -1,0 +1,14 @@
+(skyrl_entrypoint pid=4182373) 2026-12-08 08:52:34.911 | ERROR    | skyrl.train.utils.tracking:log_exception:148 - Training failed at step 2 with RayTaskError(OutOfMemoryError):
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1232, in run_forward
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1097, in wrapped
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1069, in _routed_fc2_input
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 546, in _decoded_group
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 414, in decode_group
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 350, in __init__
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 496, in _decode_experts
+(skyrl_entrypoint pid=4182373)   File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 513, in decode
+(skyrl_entrypoint pid=4182373) torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 124.00 MiB. GPU 0 has a total capacity of 178.35 GiB of which 3.88 MiB is free. Process 3537942 has 6.41 GiB memory in use. Including non-PyTorch memory, this process has 171.64 GiB memory in use. Of the allocated memory 154.51 GiB is allocated by PyTorch, and 270.23 MiB is reserved by PyTorch but unallocated.
+ray.exceptions.RayTaskError(OutOfMemoryError): ray::skyrl_entrypoint() (pid=4182373, ip=10.60.3.7)
+ray.exceptions.RayTaskError(OutOfMemoryError): ray::MegatronPolicyWorkerBase.forward_backward() (pid=3546807, ip=10.60.5.7, actor_id=ff0c925967fb288ea1cc285c04000000, repr=<skyrl.backends.skyrl_train.workers.megatron.megatron_worker.MegatronPolicyWorkerBase object at 0x7d75d5f9ab40>)
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1232, in run_forward
+  File "/mnt/local_storage/v41/code/SkyRL/skyrl/backends/skyrl_train/patches/megatron/deepseek_v41/fake_quant.py", line 1097, in wrapped

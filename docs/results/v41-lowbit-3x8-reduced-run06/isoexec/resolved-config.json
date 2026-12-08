@@ -1,0 +1,889 @@
+{
+ "data": {
+  "dataloader": {
+   "num_workers": 8,
+   "persistent_workers": false
+  },
+  "train_data": [
+   "/mnt/local_storage/v41/data/gsm8k/train.parquet"
+  ],
+  "val_data": [
+   "/mnt/local_storage/v41/data/gsm8k/validation.parquet"
+  ]
+ },
+ "environment": {
+  "env_class": "gsm8k",
+  "skyrl_gym": {
+   "llm_as_a_judge": {
+    "base_url": null,
+    "model": "gpt-4o-mini"
+   },
+   "max_env_workers": 32,
+   "search": {
+    "log_requests": false,
+    "search_url": "http://127.0.0.1:8000/retrieve",
+    "timeout": 30,
+    "topk": 3
+   },
+   "text2sql": {
+    "db_path": "/home/ray/default/sql_data"
+   }
+  }
+ },
+ "generator": {
+  "append_eos_token_after_stop_str_in_multi_turn": true,
+  "apply_overlong_filtering": false,
+  "batched": true,
+  "chat_template": {
+   "name_or_path": null,
+   "source": "name"
+  },
+  "chat_template_kwargs": {},
+  "eval_n_samples_per_prompt": 1,
+  "eval_sampling_params": {
+   "additional_kwargs": null,
+   "logprobs": 1,
+   "max_generate_length": 384,
+   "min_p": 0.0,
+   "repetition_penalty": 1.0,
+   "stop": null,
+   "temperature": 0.0,
+   "top_k": -1,
+   "top_p": 1.0
+  },
+  "inference_engine": {
+   "backend": "vllm",
+   "data_parallel_size": 1,
+   "decode_init_kwargs": {},
+   "delta_weight_sync": null,
+   "distributed_executor_backend": "ray",
+   "enable_chunked_prefill": true,
+   "enable_pd": false,
+   "enable_prefix_caching": true,
+   "enable_ray_prometheus_stats": true,
+   "enable_return_routed_experts": false,
+   "enable_return_sample_support_set": false,
+   "enforce_eager": false,
+   "engine_init_kwargs": {
+    "compilation_config": {
+     "cudagraph_mode": "FULL_AND_PIECEWISE",
+     "max_cudagraph_capture_size": 128,
+     "mode": 0
+    },
+    "cudagraph_metrics": true,
+    "enable_chunked_prefill": true,
+    "enable_expert_parallel": true,
+    "enable_logging_iteration_details": true,
+    "max_model_len": 2048,
+    "max_num_seqs": 128
+   },
+   "expert_parallel_size": 1,
+   "external_proxy_url": null,
+   "external_server_urls": null,
+   "fp8_weight_sync_exclude_modules": null,
+   "fp8_weight_sync_mode": null,
+   "fully_sharded_loras": false,
+   "gpu_memory_utilization": 0.8,
+   "language_model_only": false,
+   "max_num_batched_tokens": 4096,
+   "max_num_seqs": 1024,
+   "model_dtype": "bfloat16",
+   "num_engines": 3,
+   "num_prefill": 0,
+   "offload_kv_for_weight_sync": false,
+   "pipeline_parallel_size": 1,
+   "prefill_init_kwargs": {},
+   "router_init_kwargs": {},
+   "run_engines_locally": true,
+   "scale_moe_lora_rank": false,
+   "served_model_name": null,
+   "speculative_config": null,
+   "tensor_parallel_size": 8,
+   "use_expandable_segments": false,
+   "vllm_v1_disable_multiproc": true,
+   "weight_sync_backend": "nccl",
+   "weight_transfer_threshold_cuda_ipc_GB": 1.0
+  },
+  "max_input_length": 512,
+  "max_turns": 1,
+  "merge_stepwise_output": false,
+  "n_samples_per_prompt": 4,
+  "sampling_params": {
+   "additional_kwargs": null,
+   "logprobs": 1,
+   "max_generate_length": 384,
+   "min_p": 0.0,
+   "repetition_penalty": 1.0,
+   "stop": null,
+   "temperature": 1.0,
+   "top_k": -1,
+   "top_p": 1.0
+  },
+  "step_wise_trajectories": false,
+  "use_cache_salt": true,
+  "use_conversation_multi_turn": true,
+  "vision_language_generator": false,
+  "zero_reward_on_non_stop": false
+ },
+ "isoexec": {
+  "_resolved_source_config": {
+   "active_roles": [
+    "policy"
+   ],
+   "artifacts": {},
+   "base_sha256": {
+    "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec": "d6761c082218a1e302279defe09fc8f9bf4012d0e26237049fa50e54e5836b7d"
+   },
+   "configs": {
+    "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec": {
+     "architectures": [
+      "DeepseekV41ForCausalLM"
+     ],
+     "bos_token_id": 0,
+     "dtype": "bfloat16",
+     "eos_token_id": 1,
+     "image_token_id": 129264,
+     "isoexec_recipe": "sm100_lowbit_native",
+     "model_type": "deepseek_v41",
+     "pad_token_id": 2,
+     "quantization_config": {
+      "activation_scheme": "dynamic",
+      "expert_dtype": "fp4",
+      "quant_method": "fp8",
+      "scale_fmt": "ue8m0",
+      "weight_block_size": [
+       32,
+       32
+      ]
+     },
+     "text_config": {
+      "attention_bias": false,
+      "attention_dropout": 0.0,
+      "candidate_block_size": 8,
+      "candidate_source_layer_id": 20,
+      "candidate_topk_blocks": 2048,
+      "compress_ratios": [
+       0,
+       0,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       2,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       1,
+       0,
+       0,
+       0
+      ],
+      "compress_rope_theta": 160000,
+      "dspark_block_size": 5,
+      "dspark_markov_rank": 256,
+      "dspark_n_routed_experts": 128,
+      "dspark_noise_token_id": 128799,
+      "dspark_num_experts_per_tok": 3,
+      "dspark_target_layer_ids": [
+       37,
+       38,
+       39
+      ],
+      "engram_compressed_vocab_size": 99092,
+      "engram_head_dim": 256,
+      "engram_layer_ids": [
+       1,
+       14
+      ],
+      "engram_max_ngram_size": 4,
+      "engram_n_heads": 8,
+      "engram_num_embeddings": [
+       384006168,
+       384016682
+      ],
+      "engram_pad_token_id": 2,
+      "engram_vocab_size": 16000000,
+      "hc_eps": 1e-06,
+      "hc_mult": 4,
+      "hc_sinkhorn_iters": 20,
+      "head_dim": 512,
+      "hidden_act": "silu",
+      "hidden_size": 5120,
+      "index_head_dim": 128,
+      "index_n_heads": 32,
+      "index_source_layer_ids": [
+       2,
+       8,
+       14,
+       20,
+       24,
+       28,
+       32,
+       36
+      ],
+      "index_topk": 512,
+      "initializer_range": 0.02,
+      "kv_source_layer_ids": [
+       2,
+       8,
+       14,
+       20
+      ],
+      "max_position_embeddings": 1048576,
+      "model_type": "deepseek_v41_text",
+      "moe_intermediate_size": 2304,
+      "n_routed_experts": 384,
+      "n_shared_experts": 1,
+      "norm_topk_prob": true,
+      "num_attention_heads": 64,
+      "num_experts_per_tok": 6,
+      "num_hidden_layers": 40,
+      "num_key_value_heads": 1,
+      "num_nextn_predict_layers": 3,
+      "o_groups": 8,
+      "o_lora_rank": 1024,
+      "q_lora_rank": 1280,
+      "qk_rope_head_dim": 64,
+      "rms_norm_eps": 1e-20,
+      "rope_scaling": {
+       "beta_fast": 32,
+       "beta_slow": 1,
+       "factor": 16,
+       "original_max_position_embeddings": 65536,
+       "rope_type": "yarn"
+      },
+      "rope_theta": 10000,
+      "routed_scaling_factor": 1.5,
+      "scoring_func": "sqrtsoftplus",
+      "sliding_window": 128,
+      "swiglu_limit": 10.0,
+      "tie_word_embeddings": false,
+      "topk_method": "noaux_tc",
+      "use_cache": true,
+      "vocab_size": 129280
+     },
+     "transformers_version": "5.6.0",
+     "vision_config": {
+      "downsample_ratio": 3,
+      "hidden_size": 1024,
+      "intermediate_size": 2816,
+      "max_image_tokens": 1024,
+      "max_wh_ratio": null,
+      "min_pixels": 295936,
+      "model_type": "deepseek_v41_vision",
+      "num_attention_heads": 16,
+      "num_hidden_layers": 32,
+      "patch_size": 14,
+      "rope_theta": 10000
+     }
+    }
+   },
+   "request": "d0f0e75d84e8cf0526ddbace9a7f2e831efcd13b24bab4f787f0b8d22981ca85"
+  },
+  "model_package": "isoexec.models.deepseek_v4_1_flash",
+  "trainer_capture_max_tokens": 960
+ },
+ "trainer": {
+  "algorithm": {
+   "advantage_batch_normalize": false,
+   "advantage_estimator": "grpo",
+   "cispo": {
+    "cispo_anchor": "old",
+    "cispo_eps_clip_high": 4.0,
+    "cispo_eps_clip_low": 1.0
+   },
+   "clip_cov": {
+    "clip_cov_lb": 1.0,
+    "clip_cov_ub": 5.0,
+    "clip_ratio": 0.0002
+   },
+   "clip_ratio_c": 3.0,
+   "dppo": {
+    "delta_high": 0.2,
+    "delta_low": 0.2,
+    "dppo_type": "binary_tv"
+   },
+   "dynamic_sampling": {
+    "max_sample_batches": 30,
+    "min_replace_ratio": 0.3,
+    "type": null
+   },
+   "enable_sample_support_replay": false,
+   "enable_score_centering": false,
+   "entropy_loss_coef": 0.01,
+   "eps_clip_high": 0.2,
+   "eps_clip_low": 0.2,
+   "gamma": 1.0,
+   "grpo_norm_by_std": false,
+   "kl_cov": {
+    "kl_cov_frac": 0.2,
+    "ppo_kl_coef": 1.0
+   },
+   "kl_ctrl": {
+    "horizon": 10000,
+    "kl_target": 0.1,
+    "type": "fixed"
+   },
+   "kl_estimator_type": "k3",
+   "kl_loss_coef": 0.001,
+   "lambd": 1.0,
+   "loss_reduction": "sequence_mean",
+   "max_seq_len": null,
+   "off_policy_correction": {
+    "geo_mask_high": 1.01,
+    "geo_mask_low": 0.99,
+    "outlier_token_is_threshold_high": null,
+    "outlier_token_is_threshold_low": null,
+    "product_mask_high": 2.0,
+    "product_mask_low": 0.5,
+    "sequence_mask_metric": null,
+    "sequence_tis_ratio_clip_high": 5.0,
+    "tis_ratio_type": null,
+    "token_mask_is_threshold_high": null,
+    "token_mask_is_threshold_low": null,
+    "token_tis_ratio_clip_high": 2.0
+   },
+   "policy_loss_type": "dppo",
+   "sapo": {
+    "tau_neg": 1.05,
+    "tau_pos": 1.0
+   },
+   "temperature": 1.0,
+   "tis_imp_ratio_cap": -1.0,
+   "use_entropy_loss": true,
+   "use_kl_in_reward": false,
+   "use_kl_loss": false,
+   "use_tis": false,
+   "value_clip": 0.2,
+   "value_head_prefix": "value_head",
+   "zero_variance_filter": false,
+   "zero_variance_filter_tol": 1e-06
+  },
+  "balance_dp_tokens": false,
+  "bf16": true,
+  "ckpt_interval": -1,
+  "ckpt_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/checkpoints",
+  "critic": {
+   "fsdp_config": {
+    "cpu_offload": false,
+    "fsdp_size": -1,
+    "mixed_precision": null,
+    "reshard_after_forward": true,
+    "wrap_policy": {}
+   },
+   "model": {
+    "fake_int4_qat": {
+     "bf16_base_path": null,
+     "enabled": false,
+     "group_size": 32,
+     "q_min": -8.0,
+     "scale_divisor": 7.5,
+     "symmetric": true
+    },
+    "lora": {
+     "alpha": 16,
+     "dropout": 0.0,
+     "exclude_modules": null,
+     "init_adapter_path": null,
+     "init_method": "kaiming",
+     "lora_sync_path": "/tmp/skyrl_lora_sync",
+     "max_cpu_loras": null,
+     "max_lora_rank": null,
+     "max_loras": 1,
+     "rank": 0,
+     "share_expert_adapters": true,
+     "sync_mode": "disk",
+     "target_modules": "all-linear",
+     "train_attn": true,
+     "train_mlp": true
+    },
+    "path": null
+   },
+   "model_config_kwargs": {},
+   "optimizer_config": {
+    "adam_betas": [
+     0.9,
+     0.999
+    ],
+    "lr": 5e-06,
+    "max_grad_norm": 1.0,
+    "num_warmup_steps": 0,
+    "offload_after_step": true,
+    "scheduler": "constant_with_warmup",
+    "weight_decay": 0.01
+   },
+   "sequence_parallel_size": 1
+  },
+  "critic_mini_batch_size": 256,
+  "disable_fast_tokenizer": false,
+  "dump_data_batch": false,
+  "dump_eval_results": true,
+  "enable_ray_gpu_monitor": true,
+  "epochs": 1,
+  "eval_batch_size": 1024,
+  "eval_before_train": false,
+  "eval_interval": -1,
+  "export_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/exports",
+  "extra_runtime_env_vars": {
+   "CUBLASLT_WORKSPACE_SIZE": "1",
+   "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+   "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+   "CUDA_HOME": "/mnt/local_storage/glm53/cuda-13.0",
+   "ISOEXEC": "1",
+   "ISOEXEC_DG_JIT_CACHE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/dg-jit",
+   "ISOEXEC_DS_FREEZE_ROUTED_EXPERTS": "0",
+   "ISOEXEC_GDN": "1",
+   "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
+   "ISOEXEC_GDN_CHUNKED_PREFILL": "1",
+   "ISOEXEC_GDN_CPR_MIN_PAGES": "1",
+   "ISOEXEC_GDN_CPR_SLEEP": "1",
+   "ISOEXEC_GDN_FLA_BACKWARD": "1",
+   "ISOEXEC_GDN_KERNEL": "cpr",
+   "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+   "ISOEXEC_HOST_BUFFERS": "memfd",
+   "ISOEXEC_LOAD_TIMERS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/load-timers",
+   "ISOEXEC_MM_FWD_ONLY": "1",
+   "ISOEXEC_MM_FWD_ONLY_BMM": "1",
+   "ISOEXEC_MODEL_PATH": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec",
+   "ISOEXEC_MOE_COMBINE_SORT": "1",
+   "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
+   "ISOEXEC_MOE_ROUTER_O2": "1",
+   "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
+   "ISOEXEC_NATIVE_NORM_MEMO": "1",
+   "ISOEXEC_PIK": "1",
+   "ISOEXEC_PIK_FASTLAUNCH": "1",
+   "ISOEXEC_PREBUILT_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt",
+   "ISOEXEC_RUN_RECEIPTS": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/receipts",
+   "LD_LIBRARY_PATH": "/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/cv2/../../lib64:/mnt/local_storage/v41/runtime/venv/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib64:/usr/local/gib/lib64",
+   "MKL_NUM_THREADS": "8",
+   "NVTE_TENSOR_HANDLE_POOL_SIZE_MB": "512",
+   "OMP_NUM_THREADS": "8",
+   "OPENBLAS_NUM_THREADS": "1",
+   "SKYRL_DSV41_ENGRAM_TABLE_DEVICE": "cpu",
+   "SKYRL_FROZEN_OFFLOAD_DIR": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/isoexec/frozen",
+   "SKYRL_OPTIMIZER_OFFLOAD_TO_DISK_CHUNK_NUMEL": "16000000",
+   "SKYRL_ROLLOUT_AUDIT_LOG": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/coordinator.log",
+   "SKYRL_STEP_METRICS_JSONL": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/steps.jsonl",
+   "SKYRL_VLLM_STEPS_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/vllm-steps",
+   "SKYRL_WORKER_NCCL_TIMEOUT_IN_S": "5400",
+   "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor_root",
+   "TRITON_CACHE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/prebuilt/triton",
+   "V41_3ARM_PROBE_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/probe",
+   "V41_3ARM_RUN_ID": "20261208T060821-isoexec-139765c0",
+   "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+   "VLLM_BATCH_INVARIANT": "1",
+   "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1800",
+   "VLLM_ISOEXEC_REGISTERED": "1",
+   "VLLM_PLUGINS": "isoexec,isoexec_skyrl",
+   "VLLM_USE_AOT_COMPILE": "0",
+   "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
+   "VLLM_USE_V2_MODEL_RUNNER": "1",
+   "WANDB_DIR": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec",
+   "WANDB_ENTITY": "zander-jiang",
+   "WANDB_RUN_GROUP": "v41-lowbit-3x8-reduced-run06",
+   "XDG_CACHE_HOME": "/mnt/local_storage/v41/xdg-cache"
+  },
+  "flash_attn": true,
+  "fully_async": {
+   "clear_kv_cache_on_weight_sync": false,
+   "enabled": false,
+   "max_staleness_steps": 4,
+   "num_parallel_generation_workers": 768,
+   "sample_full_batch": false,
+   "simulate_training": false,
+   "simulate_training_step_seconds": 30.0,
+   "simulate_weight_sync_seconds": 0.0
+  },
+  "fused_lm_head_logprob": false,
+  "fused_lm_head_logprob_backend": "torch",
+  "gradient_checkpointing": false,
+  "gradient_checkpointing_use_reentrant": false,
+  "grafana_annotations": {
+   "enabled": false,
+   "organization_id": null,
+   "tags": [],
+   "token_env_var": "GRAFANA_API_TOKEN"
+  },
+  "hf_save_interval": -1,
+  "log_example_interval": -1,
+  "log_mfu": true,
+  "log_path": "/mnt/local_storage/v41/results/v41-lowbit-3x8-reduced-run06/isoexec/logs",
+  "logger": "wandb",
+  "logprobs_chunk_size": 1024,
+  "max_ckpts_to_keep": -1,
+  "max_prompt_length": 512,
+  "max_tokens_per_microbatch": 768,
+  "max_training_steps": 10,
+  "micro_forward_batch_size_per_gpu": 1,
+  "micro_train_batch_size_per_gpu": 1,
+  "mtp": {
+   "enabled": false,
+   "loss_weight": 0.1,
+   "num_speculative_tokens": 1
+  },
+  "num_logger_eval_samples": -1,
+  "num_logger_train_samples": -1,
+  "placement": {
+   "colocate_all": true,
+   "colocate_policy_ref": true,
+   "critic_num_gpus_per_node": 1,
+   "critic_num_nodes": 1,
+   "policy_num_gpus_per_node": 8,
+   "policy_num_nodes": 3,
+   "ref_num_gpus_per_node": 1,
+   "ref_num_nodes": 1
+  },
+  "policy": {
+   "fsdp_config": {
+    "cpu_offload": false,
+    "fsdp_size": -1,
+    "mixed_precision": null,
+    "reshard_after_forward": true,
+    "wrap_policy": {}
+   },
+   "inference_only_init": false,
+   "language_model_only": false,
+   "megatron_config": {
+    "async_dist_ckpt_save": false,
+    "async_save_prestage_to_cpu": false,
+    "context_parallel_size": 1,
+    "ddp_config": {
+     "average_in_collective": true,
+     "fp8_param_gather": false,
+     "grad_reduce_in_fp32": true,
+     "overlap_grad_reduce": false,
+     "overlap_param_gather": false
+    },
+    "dist_ckpt_optim_fully_reshardable": false,
+    "empty_cuda_cache": true,
+    "expert_model_parallel_size": 24,
+    "expert_nvfp4": false,
+    "expert_nvfp4_activation_rounding": {
+     "four_over_six": null,
+     "stochastic_rounding": false
+    },
+    "expert_nvfp4_block_scale": "four_over_six",
+    "expert_nvfp4_mode": "w4a16",
+    "expert_nvfp4_stacked_sync": true,
+    "expert_nvfp4_weight_rounding": {
+     "four_over_six": null,
+     "stochastic_rounding": false
+    },
+    "expert_tensor_parallel_size": 1,
+    "fp8": null,
+    "fp8_amax_compute_algo": null,
+    "fp8_exclude_modules": null,
+    "fp8_param": null,
+    "fp8_recipe": null,
+    "freeze_dsa_indexer": false,
+    "freeze_moe_router": false,
+    "hf_export_config": {
+     "distributed_save": false,
+     "save_every_n_ranks": 1
+    },
+    "kv_cache_qat": false,
+    "kv_cache_qat_format": null,
+    "kv_cache_qat_rounding": {
+     "four_over_six": null,
+     "stochastic_rounding": false
+    },
+    "lora_config": {
+     "experts_shared_outer_loras": false,
+     "lora_type": "lora",
+     "merge_lora": true,
+     "normalize_moe_lora": false,
+     "sequence_parallel_input_regather": true
+    },
+    "model_config_kwargs": {},
+    "moe_aux_loss_coeff": 0.0,
+    "moe_enable_routing_replay": false,
+    "moe_grouped_gemm": true,
+    "moe_per_layer_logging": false,
+    "moe_router_dtype": "fp32",
+    "moe_router_enable_expert_bias": null,
+    "moe_router_load_balancing_type": "none",
+    "moe_router_score_function": null,
+    "moe_token_dispatcher_type": "alltoall",
+    "mtp_loss_chunk_size": 1024,
+    "mtp_loss_topk": null,
+    "mtp_loss_weight": 0.1,
+    "mtp_num_layers": 0,
+    "num_layers_at_end_in_bf16": 0,
+    "num_layers_at_start_in_bf16": 0,
+    "optimizer_config_kwargs": {
+     "optimizer_cpu_offload": false,
+     "optimizer_offload_fraction": 0.0,
+     "overlap_cpu_optimizer_d2h_h2d": false,
+     "use_precision_aware_optimizer": false
+    },
+    "optimizer_offload_to_disk": {
+     "dir": "/mnt/local_storage/v41/adam/v41-lowbit-3x8-reduced-run06/isoexec/optimizer",
+     "moment_storage_dtype": "fp32",
+     "staging_buffer_mb": 64
+    },
+    "pipeline_model_parallel_size": 1,
+    "te_precision_config_file": null,
+    "tensor_model_parallel_size": 4,
+    "transformer_config_kwargs": {
+     "deterministic_mode": true,
+     "gradient_accumulation_fusion": false,
+     "mlp_chunks_for_training": 1,
+     "recompute_granularity": "full",
+     "recompute_method": "uniform",
+     "recompute_modules": [
+      "core_attn"
+     ],
+     "recompute_num_layers": 1,
+     "sequence_parallel": true
+    }
+   },
+   "model": {
+    "fake_int4_qat": {
+     "bf16_base_path": null,
+     "enabled": false,
+     "group_size": 32,
+     "q_min": -8.0,
+     "scale_divisor": 7.5,
+     "symmetric": true
+    },
+    "lora": {
+     "alpha": 16,
+     "dropout": 0.0,
+     "exclude_modules": null,
+     "init_adapter_path": null,
+     "init_method": "kaiming",
+     "lora_sync_path": "/tmp/skyrl_lora_sync",
+     "max_cpu_loras": null,
+     "max_lora_rank": null,
+     "max_loras": 1,
+     "rank": 0,
+     "share_expert_adapters": true,
+     "sync_mode": "disk",
+     "target_modules": "all-linear",
+     "train_attn": true,
+     "train_mlp": true
+    },
+    "path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"
+   },
+   "model_config_kwargs": {},
+   "optimizer_config": {
+    "adam_betas": [
+     0.9,
+     0.999
+    ],
+    "lr": 1e-06,
+    "max_grad_norm": 1.0,
+    "num_warmup_steps": 0,
+    "offload_after_step": true,
+    "scheduler": "constant_with_warmup",
+    "weight_decay": 0.01
+   },
+   "record_memory": false,
+   "sequence_parallel_size": 1,
+   "torch_profiler_config": {
+    "active": 1,
+    "activities": [
+     "cpu",
+     "cuda"
+    ],
+    "enable": false,
+    "export_type": "chrome_trace",
+    "profile_memory": false,
+    "ranks": [
+     0
+    ],
+    "record_shapes": true,
+    "repeat": 1,
+    "save_path": null,
+    "skip_first": 10,
+    "use_gzip": false,
+    "wait": 0,
+    "warmup": 1,
+    "with_flops": false,
+    "with_modules": false,
+    "with_stack": true
+   },
+   "use_torch_compile": false
+  },
+  "policy_mini_batch_size": 96,
+  "print_example_interval": 1,
+  "project_name": "osdi-isoexec-v41-flash-lowbit-3x8-reduced",
+  "recompute_old_logprobs_per_minibatch": true,
+  "ref": {
+   "fsdp_config": {
+    "cpu_offload": false,
+    "fsdp_size": -1,
+    "mixed_precision": null,
+    "reshard_after_forward": true,
+    "wrap_policy": {}
+   },
+   "language_model_only": false,
+   "megatron_config": {
+    "async_dist_ckpt_save": false,
+    "async_save_prestage_to_cpu": false,
+    "context_parallel_size": 1,
+    "ddp_config": {
+     "average_in_collective": true,
+     "fp8_param_gather": false,
+     "grad_reduce_in_fp32": true,
+     "overlap_grad_reduce": false,
+     "overlap_param_gather": false
+    },
+    "dist_ckpt_optim_fully_reshardable": false,
+    "empty_cuda_cache": null,
+    "expert_model_parallel_size": 1,
+    "expert_nvfp4": false,
+    "expert_nvfp4_activation_rounding": {
+     "four_over_six": null,
+     "stochastic_rounding": false
+    },
+    "expert_nvfp4_block_scale": "four_over_six",
+    "expert_nvfp4_mode": "w4a16",
+    "expert_nvfp4_stacked_sync": true,
+    "expert_nvfp4_weight_rounding": {
+     "four_over_six": null,
+     "stochastic_rounding": false
+    },
+    "expert_tensor_parallel_size": null,
+    "fp8": null,
+    "fp8_amax_compute_algo": null,
+    "fp8_exclude_modules": null,
+    "fp8_param": null,
+    "fp8_recipe": null,
+    "freeze_dsa_indexer": false,
+    "freeze_moe_router": false,
+    "hf_export_config": {
+     "distributed_save": false,
+     "save_every_n_ranks": 1
+    },
+    "kv_cache_qat": false,
+    "kv_cache_qat_format": null,
+    "kv_cache_qat_rounding": {
+     "four_over_six": null,
+     "stochastic_rounding": false
+    },
+    "lora_config": {
+     "experts_shared_outer_loras": false,
+     "lora_type": "lora",
+     "merge_lora": true,
+     "normalize_moe_lora": false,
+     "sequence_parallel_input_regather": true
+    },
+    "model_config_kwargs": {},
+    "moe_aux_loss_coeff": 0.0,
+    "moe_enable_routing_replay": false,
+    "moe_grouped_gemm": true,
+    "moe_per_layer_logging": false,
+    "moe_router_dtype": "fp32",
+    "moe_router_enable_expert_bias": null,
+    "moe_router_load_balancing_type": "none",
+    "moe_router_score_function": null,
+    "moe_token_dispatcher_type": "alltoall",
+    "mtp_loss_chunk_size": 1024,
+    "mtp_loss_topk": null,
+    "mtp_loss_weight": 0.1,
+    "mtp_num_layers": null,
+    "num_layers_at_end_in_bf16": 0,
+    "num_layers_at_start_in_bf16": 0,
+    "optimizer_config_kwargs": {
+     "optimizer_cpu_offload": false,
+     "optimizer_offload_fraction": 0.0,
+     "overlap_cpu_optimizer_d2h_h2d": false,
+     "use_precision_aware_optimizer": false
+    },
+    "optimizer_offload_to_disk": {
+     "dir": null,
+     "moment_storage_dtype": "fp32",
+     "staging_buffer_mb": 256
+    },
+    "pipeline_model_parallel_size": 1,
+    "te_precision_config_file": null,
+    "tensor_model_parallel_size": 1,
+    "transformer_config_kwargs": {
+     "gradient_accumulation_fusion": false,
+     "recompute_granularity": "full",
+     "recompute_method": "uniform",
+     "recompute_modules": [
+      "core_attn"
+     ],
+     "recompute_num_layers": 1
+    }
+   },
+   "model": {
+    "fake_int4_qat": {
+     "bf16_base_path": null,
+     "enabled": false,
+     "group_size": 32,
+     "q_min": -8.0,
+     "scale_divisor": 7.5,
+     "symmetric": true
+    },
+    "lora": {
+     "alpha": 16,
+     "dropout": 0.0,
+     "exclude_modules": null,
+     "init_adapter_path": null,
+     "init_method": "kaiming",
+     "lora_sync_path": "/tmp/skyrl_lora_sync",
+     "max_cpu_loras": null,
+     "max_lora_rank": null,
+     "max_loras": 1,
+     "rank": 0,
+     "share_expert_adapters": true,
+     "sync_mode": "disk",
+     "target_modules": "all-linear",
+     "train_attn": true,
+     "train_mlp": true
+    },
+    "path": "/mnt/local_storage/v41/models/DeepSeek-V4.1-Flash-isoexec"
+   },
+   "model_config_kwargs": {},
+   "sequence_parallel_size": 1
+  },
+  "remove_microbatch_padding": true,
+  "resume_mode": null,
+  "resume_path": null,
+  "run_name": "v41-lowbit-3x8-reduced-run06-isoexec",
+  "seed": 42,
+  "sequence_parallel_backend": "ulysses",
+  "step_timeout_s": null,
+  "strategy": "megatron",
+  "tags": null,
+  "train_batch_size": 96,
+  "update_epochs_per_batch": 1,
+  "update_ref_every_epoch": false,
+  "use_expandable_segments": true,
+  "vocab_entropy_chunk_memory_mb": 512,
+  "vocab_entropy_chunk_size": 0,
+  "weight_sync_timeout_s": null
+ }
+}
