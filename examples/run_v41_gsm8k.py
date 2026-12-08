@@ -74,6 +74,11 @@ def main():
         # the trainer refuses EP > 1 without them.
         "trainer.policy.megatron_config.ddp_config.grad_reduce_in_fp32": True,
         "trainer.policy.megatron_config.ddp_config.overlap_grad_reduce": False,
+        # Both arms: release the allocator's cached blocks after each pass. At 3x8 TP4 the trainer peaks near the
+        # card's capacity, and NCCL's own buffers (cudaMalloc, outside the caching allocator) failed with "unhandled
+        # cuda error" while PyTorch held cached-but-free blocks (native BF16, reduced scale, step 1). SkyRL's default
+        # skips the empties under expandable segments.
+        "trainer.policy.megatron_config.empty_cuda_cache": True,
         "trainer.policy.optimizer_config.lr": 1e-6,
         "trainer.policy.optimizer_config.max_grad_norm": 1.0,
         "trainer.gradient_checkpointing": True,
