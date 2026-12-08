@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import megatron.core.parallel_state as mpu
 
-from isoexec.integrations.skyrl import model_folder
+from isoexec.integrations.skyrl import model_folder, nccl
 
 
 def validate_mesh(worker, mc, lora_config):
@@ -118,10 +118,19 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
                             deterministic_attention_backward=deterministic)
     if wrap_with_ddp:
         warm_entropy((selected[1].get("text_config") or selected[1])["vocab_size"], mc.tensor_model_parallel_size)
+    ddp_options: dict[str, Any] = {"use_distributed_optimizer": True}
+    if ddp_config is not None:
+        ddp_options.update(get_config_as_dict(ddp_config))
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    # one communicator for the world's rank set (nccl.share_world): synchronous, colocated (the weight sync runs
+    # between the step's phases), no overlapped DDP collectives
+    fully_async = bool(getattr(getattr(self.cfg, "fully_async", None), "enabled", False))
+    nccl.share_world(groups, synchronous=bool(self.cfg.placement.colocate_all) and not fully_async,
+                     overlap=bool(ddp_options.get("overlap_grad_reduce") or ddp_options.get("overlap_param_gather")))
     model = build_model(
         *selected, checkpoint_path=section.model.path, training=wrap_with_ddp,
         max_tokens=self.cfg._isoexec_config.trainer_capture_max_tokens,
-        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        pg_collection=groups,
         transformer_config_kwargs={
             "tensor_model_parallel_size": mc.tensor_model_parallel_size,
             "pipeline_model_parallel_size": mc.pipeline_model_parallel_size,
@@ -140,11 +149,10 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         cp_layout="zigzag" if mc.context_parallel_size > 1 else None,
     )
     self._isoexec_optimizer = None
+    # every communicator the step uses, created and connected now: before the grad buffer, so a shortfall shows here
+    nccl.warm_communicators(groups, nccl.GROUP_USES if wrap_with_ddp else nccl.GROUP_USES[:3])
     if not wrap_with_ddp:
         return [model]
-    ddp_options: dict[str, Any] = {"use_distributed_optimizer": True}
-    if ddp_config is not None:
-        ddp_options.update(get_config_as_dict(ddp_config))
     optim_config = init_megatron_optim_config(section.optimizer_config, mc.optimizer_config_kwargs)
     optimizer_builder = None
     disk_config = getattr(mc, "optimizer_offload_to_disk", None)

@@ -22,6 +22,7 @@ from .aux_batch import worker_microbatches
 from .aux_loss import build_wrapper
 from .device_ordinal import VisibleDeviceOrdinal
 from .megatron import build_module, finish_optimizer_step, init_configs
+from .nccl import trainer_process_env
 from .online_prescore import install_worker as install_online_prescore
 from .rollout import admit_generator
 from .scoring import _find_isoexec_stage
@@ -41,6 +42,11 @@ class _IsoExecWorker:
     """The parts the policy and reference workers share: IsoExec's configs, its module and the offload."""
 
     _isoexec_section_name: str
+
+    def __init__(self, *args, **kwargs):
+        # A trainer process, before SkyRL's init_process_group: NVLS off (nccl.trainer_process_env)
+        trainer_process_env()
+        super().__init__(*args, **kwargs)
 
     def init_configs(
         self,
