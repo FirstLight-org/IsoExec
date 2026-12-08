@@ -22,7 +22,9 @@ class _Component(nn.Module):
         self.codes = nn.Parameter(torch.zeros(4, 8, dtype=torch.uint8), requires_grad=False)
         self.scale = nn.Parameter(torch.zeros(4, 1, dtype=torch.uint8), requires_grad=False)
         self.table = nn.Parameter(torch.zeros(4, 8, dtype=torch.uint8), requires_grad=False)
-        self.__dict__["_operands"] = SimpleNamespace(operands=[SimpleNamespace(codes=self.codes, scale=self.scale)])
+        op = SimpleNamespace(codes=self.codes, scale=self.scale)
+        op.stored = lambda: [op.codes, op.scale]          # requant.Operand.stored: the codes held and the scale
+        self.__dict__["_operands"] = SimpleNamespace(operands=[op])
 
     def weight_operands(self):
         return self._operands
