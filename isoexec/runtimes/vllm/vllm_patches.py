@@ -100,7 +100,7 @@ def neutralize_vllm_nccl_channel_pin() -> bool:
 
 
 #: Model Runner V2 sampler routing counters, kept apart from the numerical-kernel engagement counters.
-_V2_STATE = {"calls": 0, "full_rows": 0, "rowinv_owned": 0, "incumbent": 0, "partial": 0, "reported": 0}
+_V2_STATE = {"calls": 0, "full_rows": 0, "token_rows": 0, "rowinv_owned": 0, "incumbent": 0, "partial": 0, "reported": 0}
 
 
 def _v2_report() -> None:
@@ -110,19 +110,22 @@ def _v2_report() -> None:
     _V2_STATE["reported"] = n
     print(
         f"[ISOEXEC-SAMPLER-LOGPROBS-V2] pid={os.getpid()} vLLM Model Runner V2 compute_token_logprobs hook: "
-        f"calls={n} full_rows={_V2_STATE['full_rows']} rowinv_owned={_V2_STATE['rowinv_owned']} "
+        f"calls={n} full_rows={_V2_STATE['full_rows']} token_rows={_V2_STATE['token_rows']} rowinv_owned={_V2_STATE['rowinv_owned']} "
         f"incumbent={_V2_STATE['incumbent']} partial={_V2_STATE['partial']}",
         flush=True,
     )
 
 
-def _make_vllm_v2_token_logprobs(original, rowinv_full_logprobs, prepare_logits, temperature_tensor):
+def _make_vllm_v2_token_logprobs(original, rowinv_full_logprobs, prepare_logits, temperature_tensor,
+                                 rowinv_token_logprobs=None):
     """Build the Model Runner V2 ``compute_token_logprobs`` wrapper from injected, vLLM-free callables.
 
     V2 gathers every requested column (``logprobs=0``: the sampled token alone; ``logprobs=-1``:
-    ``1 + vocab``) from one log-softmax per row. Every gather is routed through IsoExec's full-row
-    producer, which the trainer's scorer also uses, so the sampled-token logprob vLLM returns is
-    the trainer's value bit for bit; vLLM's own kernel reduces the row in a different order.
+    ``1 + vocab``) from one log-softmax per row. Every gather is routed through IsoExec's recipe,
+    which the trainer's scorer also uses, so the sampled-token logprob vLLM returns is the trainer's
+    value bit for bit; vLLM's own kernel reduces the row in a different order. ``rowinv_token_logprobs``
+    (when the arch provides it) returns exactly ``rowinv_full_logprobs(...).gather(-1, token_ids)``
+    without materializing the ``[N, V]`` row; without it, the full row is written and gathered.
     """
 
     from functools import wraps
@@ -134,6 +137,21 @@ def _make_vllm_v2_token_logprobs(original, rowinv_full_logprobs, prepare_logits,
             _V2_STATE["partial"] += 1
             _v2_report()
             return original(logits, token_ids)
+        if rowinv_token_logprobs is not None:
+            picked = rowinv_token_logprobs(
+                logits, token_ids, src_dtype=logits.dtype, reference=lambda: None,
+                temperature=temperature_tensor(),
+            )
+            if picked is not None:
+                if str(picked.dtype) != "torch.float32" or tuple(picked.shape) != tuple(token_ids.shape):
+                    raise RuntimeError(
+                        f"[isoexec] V2 token producer returned {tuple(picked.shape)} {picked.dtype} "
+                        f"for token_ids {tuple(token_ids.shape)}"
+                    )
+                _V2_STATE["rowinv_owned"] += 1
+                _V2_STATE["token_rows"] += int(logits.shape[0])
+                _v2_report()
+                return picked
         rows = rowinv_full_logprobs(
             logits,
             src_dtype=logits.dtype,
@@ -159,7 +177,8 @@ def _make_vllm_v2_token_logprobs(original, rowinv_full_logprobs, prepare_logits,
     return wrapped
 
 
-def _install_vllm_v2_token_logprobs(logprob_module, rowinv_full_logprobs, prepare_logits, temperature_tensor) -> bool:
+def _install_vllm_v2_token_logprobs(logprob_module, rowinv_full_logprobs, prepare_logits, temperature_tensor,
+                                    rowinv_token_logprobs=None) -> bool:
     """Replace the module global that ``compute_topk_scores`` resolves at call time, once."""
     raw = getattr(logprob_module, "compute_token_logprobs", None)
     if raw is None:
@@ -167,7 +186,7 @@ def _install_vllm_v2_token_logprobs(logprob_module, rowinv_full_logprobs, prepar
     if getattr(raw, "_isoexec_v2_full_row_hook", False):
         return True
     logprob_module.compute_token_logprobs = _make_vllm_v2_token_logprobs(
-        raw, rowinv_full_logprobs, prepare_logits, temperature_tensor,
+        raw, rowinv_full_logprobs, prepare_logits, temperature_tensor, rowinv_token_logprobs,
     )
     return True
 
@@ -189,12 +208,20 @@ def patch_vllm_v2_sampler_logprobs_rowinv() -> bool:
     def _rowinv_full_logprobs(*args, **kwargs):
         return _rowinv_module.full_logprobs(*args, **kwargs)
 
-    if not _install_vllm_v2_token_logprobs(v2_logprob, _rowinv_full_logprobs, prepare_logits, temperature_tensor):
+    # The arch's token producer (full row's bits at the requested columns, no [N, V] write), if it has one.
+    _rowinv_token_logprobs = None
+    if callable(getattr(_rowinv_module, "token_logprobs", None)):
+        def _rowinv_token_logprobs(*args, **kwargs):
+            return _rowinv_module.token_logprobs(*args, **kwargs)
+
+    if not _install_vllm_v2_token_logprobs(v2_logprob, _rowinv_full_logprobs, prepare_logits, temperature_tensor,
+                                           _rowinv_token_logprobs):
         logger.warning("[isoexec] vLLM Model Runner V2 has no compute_token_logprobs; hook not installed")
         return False
     print(
-        "[ISOEXEC-ROWINV-LOGPROB] vLLM Model Runner V2 compute_token_logprobs HOOKED (complete "
-        "1+vocab gathers use the full-row leaf-tree producer). Judge engagement by served>0.",
+        "[ISOEXEC-ROWINV-LOGPROB] vLLM Model Runner V2 compute_token_logprobs HOOKED (gathers use the leaf-tree "
+        f"recipe; token producer={'on' if _rowinv_token_logprobs is not None else 'off (full rows)'}). "
+        "Judge engagement by served>0.",
         flush=True,
     )
     return True

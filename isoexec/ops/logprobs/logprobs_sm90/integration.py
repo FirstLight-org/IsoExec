@@ -11,7 +11,7 @@ from isoexec.ops.logprobs.logprobs_sm90 import ops
 #: digest.
 TEMPERATURE_FUSION_POLICY = "rowinv_temperature_v1:full_rows>=128|vocab<=2048;otherwise=div_then_rowinv"
 
-_S = {"full_calls": 0, "full_rows": 0, "sampled_calls": 0, "tokens": 0, "declined": 0, "decline_reason": ""}
+_S = {"full_calls": 0, "full_rows": 0, "token_calls": 0, "token_rows": 0, "sampled_calls": 0, "tokens": 0, "declined": 0, "decline_reason": ""}
 
 
 def stats() -> dict:
@@ -34,6 +34,19 @@ def full_logprobs(logits, *, src_dtype=None, reference=None, temperature=None):
     _S["full_rows"] += logits.shape[0]
     with torch.no_grad():
         return ops.full_logprobs(logits, temperature=temperature)
+
+
+def token_logprobs(logits, token_ids, *, src_dtype=None, reference=None, temperature=None):
+    """``[N, K]`` fp32 logprobs of ``token_ids [N, K]``: ``full_logprobs(...).gather(-1, token_ids)`` bit for
+    bit, without the full row; or ``None`` to decline."""
+    if logits.ndim != 2 or not logits.is_cuda or token_ids.ndim != 2 or token_ids.shape[0] != logits.shape[0]:
+        return _decline("layout/device")
+    if logits.dtype not in (torch.float32, torch.bfloat16) or not ops.supports(logits.shape[-1]):
+        return _decline(f"dtype {logits.dtype} / vocab {logits.shape[-1]}")
+    _S["token_calls"] += 1
+    _S["token_rows"] += logits.shape[0]
+    with torch.no_grad():
+        return ops.token_logprobs(logits, token_ids, temperature=temperature)
 
 
 def sampled_logprobs(logits, target, *, vocab_start_index, vocab_end_index, group, src_dtype=None, reference=None):

@@ -313,6 +313,38 @@ __global__ __launch_bounds__(256) void merge_write_rows(float *__restrict__ out,
   }
 }
 
+// Engine token logprobs, merge fused into the gather: the (M, L32) of merge_write_rows (thread 0 evaluates
+// merge_leaves on the packed leaf states) and out[row, k] = (v - M) - L32 at column ids[row, k], the
+// expression the full-row write evaluates at that column, so the result is full_rows(x)[row, ids[row, k]]
+// bit for bit without writing the [rows, V] row. An id outside [0, V) gives NaN.
+template <class T, bool TEMP, class I>
+__global__ __launch_bounds__(128) void merge_gather_rows(float *__restrict__ out, const T *__restrict__ x,
+                                                         int64_t stride, int64_t vocab,
+                                                         const I *__restrict__ ids, int64_t is0, int64_t is1,
+                                                         int K, const float *__restrict__ leaves,
+                                                         const float *__restrict__ temp) {
+  int row = blockIdx.x;
+  __shared__ float ml[2];
+  if (threadIdx.x == 0) {
+    float M;
+    double ls;
+    merge_leaves(leaves + int64_t(row) * 2 * G, leaves + int64_t(row) * 2 * G + G, M, ls);
+    ml[0] = M;
+    ml[1] = float(ls);
+  }
+  __syncthreads();
+  float M = ml[0], L32 = ml[1];
+  float t = 1.f;
+  if constexpr (TEMP)
+    t = *temp;
+  const T *xr = x + int64_t(row) * stride;
+  for (int k = threadIdx.x; k < K; k += blockDim.x) {
+    int64_t c = int64_t(ids[int64_t(row) * is0 + int64_t(k) * is1]);
+    out[int64_t(row) * K + k] =
+        (c >= 0 && c < vocab) ? __fsub_rn(__fsub_rn(value<T, TEMP>(xr[c], t), M), L32) : __builtin_nanf("");
+  }
+}
+
 // VJP of the sampled logprob: dx = g * (onehot(target) - exp(x - lse)); one read and one write per
 // column. No bitwise contract (backward).
 template <class T, class TO>
@@ -497,6 +529,48 @@ at::Tensor full_rows_cuda(const at::Tensor &x, const c10::optional<at::Tensor> &
   if (!xbf && tp) FULL(float, true)
   FULL(float, false)
 #undef FULL
+}
+
+// Engine token logprobs in one call: two launches (leaf states; fused merge + gather of ids [rows, K]),
+// [rows, K] fp32 out. Bitwise full_rows_cuda(x, temperature).gather(1, ids) for ids in [0, V).
+at::Tensor token_rows_cuda(const at::Tensor &x, const at::Tensor &ids, const c10::optional<at::Tensor> &temperature) {
+  check_rows(x);
+  const at::cuda::CUDAGuard guard(x.device());
+  TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.size(0) == x.size(0) &&
+                  (ids.scalar_type() == at::kLong || ids.scalar_type() == at::kInt),
+              "logprobs_sm90: ids must be CUDA int64/int32 [rows, K]");
+  int rows = x.size(0), V = x.size(1), K = ids.size(1);
+  auto fopt = x.options().dtype(at::kFloat);
+  auto out = at::empty({rows, K}, fopt);
+  if (rows == 0 || K == 0)
+    return out;
+  TORCH_CHECK(V % (G * STRIP) == 0, "logprobs_sm90: vocab must be a multiple of 64");
+  int L = V / G;
+  auto leaves = at::empty({rows, 2 * G}, fopt);
+  const float *tp = temp_ptr(temperature);
+  bool xbf = x.dtype() == at::kBFloat16, i64 = ids.scalar_type() == at::kLong;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  float *lp = leaves.data_ptr<float>();
+  int threads = K >= 128 ? 128 : (K > 32 ? 64 : 32);
+#define TOK(T, TEMP)                                                                                 \
+  {                                                                                                  \
+    leaf_state_split<T, TEMP><<<dim3(rows, G), LANES, 0, stream>>>(                                  \
+        reinterpret_cast<const T *>(x.data_ptr()), x.stride(0), L, lp, tp);                          \
+    if (i64)                                                                                         \
+      merge_gather_rows<T, TEMP, int64_t><<<rows, threads, 0, stream>>>(                             \
+          out.data_ptr<float>(), reinterpret_cast<const T *>(x.data_ptr()), x.stride(0), V,          \
+          ids.data_ptr<int64_t>(), ids.stride(0), ids.stride(1), K, lp, tp);                         \
+    else                                                                                             \
+      merge_gather_rows<T, TEMP, int32_t><<<rows, threads, 0, stream>>>(                             \
+          out.data_ptr<float>(), reinterpret_cast<const T *>(x.data_ptr()), x.stride(0), V,          \
+          ids.data_ptr<int32_t>(), ids.stride(0), ids.stride(1), K, lp, tp);                         \
+    return out;                                                                                      \
+  }
+  if (xbf && tp) TOK(bf16, true)
+  if (xbf && !tp) TOK(bf16, false)
+  if (!xbf && tp) TOK(float, true)
+  TOK(float, false)
+#undef TOK
 }
 
 // dx [rows, V_local] (fp32 or bf16); local_target = target - vocab_start, anything outside

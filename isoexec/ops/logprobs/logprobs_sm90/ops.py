@@ -71,6 +71,22 @@ def full_logprobs(logits: torch.Tensor, *, temperature=None, out: torch.Tensor |
     return out
 
 
+def token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor, *, temperature=None) -> torch.Tensor:
+    """Engine: ``full_logprobs(logits, temperature=t).gather(-1, token_ids)`` bit for bit, without the
+    ``[N, V]`` row: one leaf-state pass, then the row merge fused into the gather of ``token_ids [N, K]``
+    (int64/int32; an id outside ``[0, V)`` gives NaN). fp32 ``[N, K]``. No autograd."""
+    _check(logits)
+    if logits.ndim != 2 or token_ids.ndim != 2 or token_ids.shape[0] != logits.shape[0]:
+        raise ValueError("logprobs_sm90.token_logprobs: expected logits [N, V] and token_ids [N, K]")
+    if not supports(logits.shape[-1]):
+        raise ValueError(f"logprobs_sm90: vocab {logits.shape[-1]} is not a multiple of {LEAVES * STRIP}")
+    if not token_ids.is_cuda or token_ids.device != logits.device:
+        raise ValueError("logprobs_sm90.token_logprobs: token_ids must be on the logits' device")
+    if token_ids.dtype is not torch.int64 and token_ids.dtype is not torch.int32:
+        token_ids = token_ids.to(torch.int64)
+    return extension().token_rows(_rows(logits), token_ids, _temperature(temperature, logits.device))
+
+
 def leaf_states(logits: torch.Tensor, leaves_local: int = LEAVES, *, temperature=None, entropy: bool = False):
     """``(M_g, S_g)`` fp32 ``[rows, leaves_local]`` for a row block holding ``leaves_local`` whole leaves;
     with ``entropy`` also ``A_g`` (the leaf's sum of exp(v - M_g) * (v - M_g)), from the same pass."""

@@ -12,6 +12,7 @@ void merge_rows_cuda(const at::Tensor &mleaf, const at::Tensor &sleaf, at::Tenso
 void write_rows_cuda(at::Tensor out, const at::Tensor &x, const at::Tensor &rM, const at::Tensor &rL,
                      const c10::optional<at::Tensor> &temperature);
 at::Tensor full_rows_cuda(const at::Tensor &x, const c10::optional<at::Tensor> &temperature);
+at::Tensor token_rows_cuda(const at::Tensor &x, const at::Tensor &ids, const c10::optional<at::Tensor> &temperature);
 void grad_rows_cuda(at::Tensor dx, const at::Tensor &x, const at::Tensor &lse, const at::Tensor &gout,
                     const at::Tensor &local_target, int64_t leaves_local);
 
@@ -22,5 +23,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("merge_rows", &merge_rows_cuda);
   m.def("write_rows", &write_rows_cuda);
   m.def("full_rows", &full_rows_cuda);
+  m.def("token_rows", &token_rows_cuda);
   m.def("grad_rows", &grad_rows_cuda);
 }

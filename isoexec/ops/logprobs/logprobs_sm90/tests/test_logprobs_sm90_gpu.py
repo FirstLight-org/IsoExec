@@ -112,6 +112,56 @@ def test_row_batch_and_view_invariance():
     print("  row invariance: N in (1..513), sampled == gathered full row, strided/3D views, bf16 == widened fp32")
 
 
+def test_token_logprobs_engine_path():
+    """The V2 engine producer: full row's bits at the requested columns, without the row; == trainer; TP-shard
+    invariant; batch invariant; repeat-run bitwise; graph-capturable."""
+    if _skip():
+        return
+    lp = _lp()
+    g = torch.Generator(device=DEV).manual_seed(5)
+    for V in (248320, 151936):
+        row = torch.randn(1, V, device=DEV, generator=g) * 4
+        solo_ids = torch.randint(0, V, (1, 3), device=DEV, generator=g)
+        solo = lp.token_logprobs(row, solo_ids)
+        for N in (1, 2, 8, 24, 129, 512, 1024):
+            x = torch.randn(N, V, device=DEV, generator=g) * 3
+            pos = (N * 5) // 7
+            x[pos] = row[0]
+            if N > 3:
+                x[1, : V // 8] = float("-inf")
+            for temp in (None, torch.tensor([0.7], device=DEV)):
+                for K in (1, 21):
+                    ids = torch.randint(0, V, (N, K), device=DEV, generator=g)
+                    full = lp.full_logprobs(x, temperature=temp).gather(1, ids)
+                    got = lp.token_logprobs(x, ids, temperature=temp)
+                    assert bitwise_equal(got, full), (V, N, K, temp is None)
+                    assert bitwise_equal(lp.token_logprobs(x, ids, temperature=temp), got)
+                    assert bitwise_equal(lp.token_logprobs(x, ids.to(torch.int32), temperature=temp), got)
+            ids = torch.randint(0, V, (N, 3), device=DEV, generator=g)
+            ids[pos] = solo_ids[0]
+            assert bitwise_equal(lp.token_logprobs(x, ids)[pos], solo[0]), (V, N)
+            t = ids[:, 0].contiguous()
+            assert bitwise_equal(lp.token_logprobs(x, t[:, None])[:, 0], lp.sampled_logprobs(x, t)), (V, N)
+            for tp in (2, 4, 8):
+                assert bitwise_equal(_shard_sampled(x, t, tp), lp.token_logprobs(x, t.unsqueeze(-1))[:, 0]), (V, tp)
+        xb = (row * 1).to(BF)
+        assert bitwise_equal(lp.token_logprobs(xb, solo_ids), lp.token_logprobs(xb.float(), solo_ids))
+    x = torch.randn(64, 248320, device=DEV, generator=g)
+    ids = torch.randint(0, 248320, (64, 1), device=DEV, generator=g)
+    want = lp.token_logprobs(x, ids)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = lp.token_logprobs(x, ids)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert bitwise_equal(out, want)
+    bad = lp.token_logprobs(x[:1], torch.tensor([[-1, 248320]], device=DEV))
+    assert torch.isnan(bad).all()
+    print("  token path: == full.gather (K 1/21, temp, int32), == trainer sampled, TP 2/4/8 shards, batch N 1..1024,"
+          " bf16 == widened, repeat, CUDA graph; 2 vocabularies")
+
+
 def test_tp_shard_invariance():
     if _skip():
         return
