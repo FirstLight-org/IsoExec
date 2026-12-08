@@ -21,6 +21,14 @@ ARCH = "sm90"
 #: evidence, not a twin claim. It replaces ``cublaslt_pinned`` and ``mm_tiles`` as the sm90 provider.
 RECIPE_VERSION = "sm90_wgmma_segtree_v1"
 
+#: The reducer of one segment, declared for the schedule policy (``isoexec/ops/schedule_policy.py``, rule 3):
+#: one ``wgmma.mma_async`` k16 step per 16 K terms, ascending k, fp32 accumulator, one accumulator per output
+#: (L = 1). Its hardware specifications on H100 are not registered (no min_segment, no max_segments, no
+#: occupancy), so the policy gives every K reduction G = 1: one segment, no split-K, whatever M or N is.
+REDUCER_BLOCK = 16
+REDUCER_SHORTEST: int | None = None
+REDUCER_SEGMENT_CAP: int | None = None
+
 IMPL_VERSION = 1
 
 IMPL_ID = "sm90_wgmma_segtree"

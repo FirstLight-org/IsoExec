@@ -45,14 +45,16 @@ def test_identity_and_served_shapes(installed):
     y = mm_trainer(x, w)
     assert installed.stats()["served"] == before["served"] + 1
     assert torch.equal(_bits(y), _bits(ops.mm_sm90(x, w.t())))
-    # bias, fp32 and K % 8 fall through to the vendored kernel, counted, never refused
+    # bias and K % 8 fall through to the vendored kernel, counted, never refused; fp32 runs the vendored kernel's
+    # program at its own launch tile (fp32_tiles), bit-equal to the stock launch
     stock = V._isoexec_stock_matmul_persistent
     b = torch.randn(4120, device="cuda").bfloat16()
     yb = V.matmul_persistent(x, w.t(), bias=b)
     assert torch.equal(_bits(yb), _bits(stock(x, w.t(), bias=b)))
     xf, wf = x.float(), w.float()
     assert torch.equal(V.matmul_persistent(xf, wf.t()), stock(xf, wf.t()))
-    assert installed.stats()["declined"] == before["declined"] + 2
+    assert installed.stats()["declined"] == before["declined"] + 1
+    assert installed.stats()["served_fp32"] == before["served_fp32"] + 1
 
 
 def test_autograd_forward_is_the_kernel_and_backward_is_unchanged(installed):
