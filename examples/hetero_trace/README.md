@@ -121,6 +121,7 @@ the sha256 of every weight file):
 
 ```bash
 export HT_RUN=/scratch/hetero-trace-run HT_VENV=/path/to/venv HT_MODEL=/path/to/Qwen3.8-27B
+export CUDA_HOME=/usr/local/cuda-13.0   # build the kernels with CUDA 13.0, as the H100 side did
 source examples/hetero_trace/env.sh
 E=$HT_TREE/examples/hetero_trace; T=$E/runs/h100-2026-12-07/trace
 
@@ -131,15 +132,21 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode
 # Stock Megatron on the same packs: the native throughput.
 CUDA_VISIBLE_DEVICES=0,1,2,3 python $E/score.py --mode native --model $HT_MODEL \
     --bundle $T --tp 4 --sp --out $HT_RUN/native-trainer-sm100-tp4sp
+
+# Stock Megatron with its opt-in fusions on (GDN pre-gated-delta-rule and gated output norm, SwiGLU, RoPE).
+HT_NATIVE_TC_OVERRIDES='{"gdn_pre_gated_delta_rule_fusion": true, "gdn_gated_output_norm_fusion": true,
+  "bias_activation_fusion": true, "apply_rope_fusion": true}' CUDA_VISIBLE_DEVICES=0,1,2,3 python $E/score.py \
+    --mode native --model $HT_MODEL --bundle $T --tp 4 --sp --out $HT_RUN/native-fused-trainer-sm100-tp4sp
 ```
 
 Commit `score-sm100-tp4sp/{report,timing}.json` and `native-trainer-sm100-tp4sp/timing.json` under
 `runs/b200-<date>/`. If the first command refuses or fails, send its terminal output; then
 `python -m pytest -q $(git ls-files 'isoexec/ops/*_sm100_90/tests/test_h100_twin*_gpu.py')` names the op.
 
-Result (`runs/b200-2026-12-07`, 4 x B200, trainer TP4 + SP): the B200 trainer reproduces the H100 rollout with
-0 mismatches of 106,008, and its `trainer_logprobs.npy` is byte-identical to the bundle's `logprobs.npy`. Warm
-forward: 32,486 tok/s with IsoExec against 15,048 tok/s for stock Megatron on the same packs (2.16x).
+Result (`runs/b200-2026-12-07`, 4 x B200, trainer TP4 + SP, three rounds by `runs/b200-2026-12-07/run.sh`): the B200
+trainer reproduces the H100 rollout with 0 mismatches of 106,008 in every round, and its `trainer_logprobs.npy` is
+byte-identical to the bundle's `logprobs.npy`. Warm forward (medians): 47,995 tok/s with IsoExec against 24,930 tok/s
+for stock Megatron with its opt-in fusions on (1.93x) and 20,248 tok/s with its defaults (2.37x), on the same packs.
 
 ## Blackwell host (trainer)
 

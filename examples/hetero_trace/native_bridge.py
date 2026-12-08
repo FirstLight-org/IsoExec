@@ -102,7 +102,18 @@ def provider(model_path: str, *, tp: int, sp: bool, load_weights: bool):
 
     p.pipeline_dtype = torch.bfloat16
     p.recompute_granularity = p.recompute_method = p.recompute_num_layers = None
+    # Optional TransformerConfig overrides, e.g. Megatron's opt-in fusions (HT_NATIVE_TC_OVERRIDES, a JSON object);
+    # recorded in the build info.
+    import json
+    import os
+
+    overrides = json.loads(os.environ.get("HT_NATIVE_TC_OVERRIDES") or "{}")
+    for key, value in overrides.items():
+        if not hasattr(p, key):
+            raise AttributeError(f"HT_NATIVE_TC_OVERRIDES: the provider has no field {key!r}")
+        setattr(p, key, value)
     p.finalize()
+    info["tc_overrides"] = overrides
     info.update({k: _plain(getattr(p, k, None)) for k in (
         "position_embedding_type", "num_layers", "num_moe_experts", "vocab_size", "attention_backend",
         "sequence_parallel", "num_query_groups", "share_embeddings_and_output_weights", "mtp_num_layers")})
