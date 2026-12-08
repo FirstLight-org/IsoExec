@@ -128,6 +128,15 @@ __device__ __forceinline__ void s_load8(const StateRef &st, int slot, int h, int
     x[2 * r + 1] = s_decode(hi16(bw[r]), hi16(lw[r]), t >> (2 * r + 1));
   }
 }
+// s_load8 on fragments already in registers: sh and lo words and the tie byte (bits 0..7 of t).
+__device__ __forceinline__ void s_decode8(const uint4 &b, const uint4 &l, unsigned t, float (&x)[8]) {
+  const uint32_t bw[4] = {b.x, b.y, b.z, b.w}, lw[4] = {l.x, l.y, l.z, l.w};
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    x[2 * r] = s_decode(lo16(bw[r]), lo16(lw[r]), t >> (2 * r));
+    x[2 * r + 1] = s_decode(hi16(bw[r]), hi16(lw[r]), t >> (2 * r + 1));
+  }
+}
 __device__ __forceinline__ void s_store8(const StateRef &st, int slot, int h, int base, const float (&x)[8]) {
   uint32_t bw[4], lw[4];
   unsigned t = 0;
@@ -141,6 +150,54 @@ __device__ __forceinline__ void s_store8(const StateRef &st, int slot, int h, in
   *reinterpret_cast<uint4 *>(st.sh(slot, h) + base) = make_uint4(bw[0], bw[1], bw[2], bw[3]);
   *reinterpret_cast<uint4 *>(st.lo(slot, h) + base) = make_uint4(lw[0], lw[1], lw[2], lw[3]);
   st.tie(slot, h)[base >> 3] = uint8_t(t);
+}
+
+// The fp32 state held as a warpgroup's transposed accumulators (sweep.cu, fused.cu): ST[db][e] is S^T[d][v],
+// d = 64 db + 16 warp + gq + 8 ((e >> 1) & 1), v = v0 + 8 (e >> 2) + 2 tq + (e & 1), NA = 4 n8 tiles of v.
+// The 8 elements of one fragment-image group (16-row tile v0 / 16 + t, k16 step 4 db + warp, image lane
+// 4 (2 tq + b) + gq / 2) sit in this lane (d even or odd) and lane ^ 4 (the other parity): the pair swaps
+// halves with one shuffle per element, and the lane whose gq parity is b moves the group whole (s_load8 /
+// s_store8: 16-byte sections and the tie byte, no atomics). Same elements, same code as s_load / s_store.
+template <int NA>
+__device__ __forceinline__ void s_store_acc(const StateRef &st, int slot, int h, int v0, const float (&ST)[2][NA],
+                                            int warp, int lane) {
+  const int gq = lane >> 2, tq = lane & 3, b = gq & 1;
+  #pragma unroll
+  for (int db = 0; db < 2; ++db)
+    #pragma unroll
+    for (int t = 0; t < NA / 8; ++t) {
+      float x[8];
+      #pragma unroll
+      for (int r = 0; r < 4; ++r) {   // image register r: n8 tile 2t + (r & 1), d offset 8 (r >> 1)
+        const int e = 4 * (2 * t + (r & 1)) + 2 * (r >> 1);
+        const float own = b ? ST[db][e + 1] : ST[db][e], send = b ? ST[db][e] : ST[db][e + 1];
+        const float recv = __shfl_xor_sync(0xffffffffu, send, 4);
+        x[2 * r] = b ? recv : own;       // element d even
+        x[2 * r + 1] = b ? own : recv;   // element d odd
+      }
+      const int base = ((((v0 >> 4) + t) * 8 + 4 * db + warp) * 32 + 4 * (2 * tq + b) + (gq >> 1)) * 8;
+      s_store8(st, slot, h, base, x);
+    }
+}
+template <int NA>
+__device__ __forceinline__ void s_load_acc(const StateRef &st, int slot, int h, int v0, float (&ST)[2][NA], int warp,
+                                           int lane) {
+  const int gq = lane >> 2, tq = lane & 3, b = gq & 1;
+  #pragma unroll
+  for (int db = 0; db < 2; ++db)
+    #pragma unroll
+    for (int t = 0; t < NA / 8; ++t) {
+      float x[8];
+      s_load8(st, slot, h, ((((v0 >> 4) + t) * 8 + 4 * db + warp) * 32 + 4 * (2 * tq + b) + (gq >> 1)) * 8, x);
+      #pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int e = 4 * (2 * t + (r & 1)) + 2 * (r >> 1);
+        const float own = x[2 * r + b], send = x[2 * r + 1 - b];   // mine: parity gq & 1; the partner's: the other
+        const float recv = __shfl_xor_sync(0xffffffffu, send, 4);
+        ST[db][e + b] = own;
+        ST[db][e + 1 - b] = recv;
+      }
+    }
 }
 
 // Copy (or zero, when src is null) the S sections of the value rows [v0, v0 + rows) -- whole 16-row tiles, so
