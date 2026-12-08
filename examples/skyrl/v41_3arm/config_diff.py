@@ -108,10 +108,15 @@ def arm_values(run: Path) -> tuple[dict, dict]:
         out["modules.trainer.isoexec_count"] = e.get("modules", {}).get("isoexec_count")
     cores = sorted({c.get("pid"): c for c in ev.kind("engine_kv_ready")}.values(), key=lambda c: c.get("pid"))
     out["engine.count"] = len(cores)
-    out["engine.cores_differ"] = asymmetry([c.get("vllm_config") for c in cores], "engine")
+    core_records = [c.get("vllm_config") for c in cores]
+    worker_records = [dict(environment=w.get("environment"), **{k: w.get(k) for k in (
+        "runner_cls", "model_cls", "model_file", "inner_model_cls")}) for w in ev.workers()]
+    out["engine.cores_differ"] = asymmetry(core_records, "engine")
     out["engine_worker.count"] = len(ev.workers())
-    out["engine_worker.differ"] = asymmetry([dict(environment=w.get("environment"), **{k: w.get(k) for k in (
-        "runner_cls", "model_cls", "model_file", "inner_model_cls")}) for w in ev.workers()], "engine_worker")
+    out["engine_worker.differ"] = asymmetry(worker_records, "engine_worker")
+    if (run / "inputs.json").is_file():     # a multi-node arm: the comparison's decided engine asymmetries
+        out["engine.cores_differ"], out["engine_worker.differ"], ENGINE_JUSTIFIED[str(run)] = engine_asymmetries(
+            core_records, worker_records)
     if cores:
         flatten(cores[-1].get("vllm_config"), "engine", out)
         flatten(cores[-1].get("kv_cache"), "engine.kv_cache_built", out)
@@ -172,6 +177,39 @@ def flash_provenance(run: Path) -> dict:
     return out
 
 
+ENGINE_JUSTIFIED: dict = {}     # arm directory -> [(per-engine key, reason)] of the decided asymmetries it shows
+
+
+def engine_asymmetries(cores: list, workers: list) -> tuple[str, str, list]:
+    """A multi-node arm's engine asymmetries less those report_v41_flash_gsm8k.py ENGINE_ASYMMETRIES decides, each
+    only under its condition: LD_LIBRARY_PATH may differ only by INERT_LIBRARY_ENTRIES, and the KV keys only while
+    the engines' num_gpu_blocks spread is at most KV_BLOCKS_SPREAD of the largest. Returns the remaining
+    (engine.cores_differ, engine_worker.differ) and the [(key, reason)] it removed."""
+    import copy
+
+    report = report_module()
+    reasons = dict(report.ENGINE_ASYMMETRIES)
+    before = set(asymmetry(cores, "engine").split(",")) | set(asymmetry(workers, "engine_worker").split(","))
+    cores, workers = copy.deepcopy(cores), copy.deepcopy(workers)
+    blocks = [((c or {}).get("cache_config") or {}).get("num_gpu_blocks") for c in cores]
+    if blocks and all(isinstance(b, int) and b > 0 for b in blocks) and (
+            max(blocks) - min(blocks)) <= report.KV_BLOCKS_SPREAD * max(blocks):
+        for c in cores:
+            for k in ("num_gpu_blocks", "kv_cache_size_tokens", "kv_cache_max_concurrency"):
+                c["cache_config"].pop(k, None)
+    for w in workers:
+        env = w.get("environment") or {}
+        env.pop("NODE_IP", None)
+        env.pop("_CUDA_COMPAT_STATUS", None)
+        if isinstance(env.get("LD_LIBRARY_PATH"), str):
+            env["LD_LIBRARY_PATH"] = ":".join(e for e in env["LD_LIBRARY_PATH"].split(":")
+                                              if e not in report.INERT_LIBRARY_ENTRIES)
+    left_cores, left_workers = asymmetry(cores, "engine"), asymmetry(workers, "engine_worker")
+    removed = sorted(before - set(left_cores.split(",")) - set(left_workers.split(",")) - {"none"})
+    assert all(k in reasons for k in removed), removed     # normalization touches only the table's keys
+    return left_cores, left_workers, [(k, reasons[k]) for k in removed]
+
+
 def asymmetry(records: list, prefix: str) -> str:
     """The non-volatile keys on which an arm's engines (or engine workers) differ from each other: none expected."""
     flat = []
@@ -221,15 +259,25 @@ ISOEXEC_TC = re.compile(r"tc\.(sequence_parallel|recompute_(granularity|method|n
                         r"|pipeline_model_parallel_size|context_parallel_size)")
 
 
-def report_justifications() -> tuple:
-    """The multi-node comparison's justified configuration differences: (pattern on the resolved key, reason)."""
-    import importlib.util
+def report_module():
+    """report_v41_flash_gsm8k.py, loaded once: the multi-node comparison's written decisions."""
+    global _REPORT
+    if _REPORT is None:
+        import importlib.util
 
-    path = HERE.parent / "report_v41_flash_gsm8k.py"
-    loader = importlib.util.spec_from_file_location("report_v41_flash_gsm8k", path)
-    module = importlib.util.module_from_spec(loader)
-    loader.loader.exec_module(module)
-    return module.CONFIG_DIFFERENCES
+        path = HERE.parent / "report_v41_flash_gsm8k.py"
+        loader = importlib.util.spec_from_file_location("report_v41_flash_gsm8k", path)
+        _REPORT = importlib.util.module_from_spec(loader)
+        loader.loader.exec_module(_REPORT)
+    return _REPORT
+
+
+_REPORT = None
+
+
+def report_justifications():
+    """The multi-node comparison's justified configuration differences: (pattern on the resolved key, reason)."""
+    return report_module().CONFIG_DIFFERENCES
 
 
 def resolved_key(key: str) -> str | None:
@@ -384,6 +432,14 @@ def main() -> int:
                              classes={f"{arm} engines": dict(cls="d", reason="the arm's engines differ from each other")
                                       for arm in odd}))
             counts["d"] = counts.get("d", 0) + len(odd)
+    # The decided engine asymmetries each multi-node arm showed: class b, with the report's reason.
+    for arm, d in zip(arms, dirs):
+        for k, reason in ENGINE_JUSTIFIED.get(str(root / d), []):
+            rows.append(dict(key=f"{k} (across {arm}'s engines)", values={x: ("differs" if x == arm else "-")
+                                                                           for x in arms},
+                             classes={f"{arm} engines": dict(cls="b", reason="the multi-node comparison's decided "
+                                                             f"engine asymmetry (report_v41_flash_gsm8k.py): {reason}")}))
+            counts["b"] = counts.get("b", 0) + 1
     # Every arm trains the pinned slice: a manifest other than spec.CHECKPOINT_MANIFEST is class d even when the arms
     # agree with each other.
     key = "prov.checkpoint.manifest_sha256"

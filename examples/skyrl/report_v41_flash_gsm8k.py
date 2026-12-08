@@ -98,6 +98,27 @@ CONFIG_DIFFERENCES = (
      "native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16 "
      "straight-through backward; IsoExec's trainer reads the release's codes with the engine's program"),
 )
+
+# Asymmetries among one arm's own engines that the comparison's owners decided (config_diff.py applies them to a
+# multi-node arm only, each under its condition; any other per-engine difference stays class d). Per-engine key and
+# reason; the conditions are INERT_LIBRARY_ENTRIES and KV_BLOCKS_SPREAD below.
+ENGINE_ASYMMETRIES = (
+    ("engine_worker.environment.NODE_IP", "each engine worker's own node address (an identity, like HOSTNAME)"),
+    ("engine_worker.environment._CUDA_COMPAT_STATUS",
+     "the pod's CUDA-compat check ran in one node's daemon environment ('CUDA Driver OK': the host driver is used)"),
+    ("engine_worker.environment.LD_LIBRARY_PATH",
+     "that check prepends INERT_LIBRARY_ENTRIES; the values must differ by nothing else. On the 3x8 site the entry is "
+     "on ray-worker-1, which has no /usr/local/cuda/compat directory, so libcuda is the host's 580.126.09 driver on "
+     "every node"),
+    ("engine.cache_config.num_gpu_blocks",
+     "vLLM's KV profile per engine; the engines' block counts may differ by at most KV_BLOCKS_SPREAD of the largest. "
+     "On the 3x8 run06 IsoExec arm 753,826-754,211 blocks (about 4.5 M tokens each) against at most 128 sequences of "
+     "512 + 384 tokens per engine: nothing is preempted, so the capacity reaches neither timing nor bits"),
+    ("engine.cache_config.kv_cache_size_tokens", "follows num_gpu_blocks (same condition)"),
+    ("engine.cache_config.kv_cache_max_concurrency", "follows num_gpu_blocks (same condition)"),
+)
+INERT_LIBRARY_ENTRIES = ("/usr/local/cuda/compat/lib.real",)
+KV_BLOCKS_SPREAD = 0.001
 FAKE_QUANT_ENV = "SKYRL_DSV41_FAKE_QUANT"
 REFUSALS = ("WEIGHTS_DISCARDED", "ISOEXEC_DG_JIT_SEALED", "JitSealed", "ISOEXEC_PREBUILT_MISSING",
             "ISOEXEC_EP_GRAD_SUM_REFUSED")
