@@ -16,9 +16,33 @@ from isoexec.ops.collectives.trainer import _identity, row_parallel_trainer
 from isoexec.ops.mm.trainer import mm_trainer
 
 
+#: Rows up to which the no-grad router takes the narrow launch geometry of the same kernel.
+ROUTER_NARROW_ROWS = 1024
+
+
 def route_score_fp32(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
-    """Compute router scores with the trainer's deterministic FP32 GEMM, preserving autograd."""
-    return torch.mm(x.to(torch.float32).contiguous(), router_w.to(torch.float32).t())
+    """Compute router scores with the trainer's deterministic FP32 GEMM, preserving autograd.
+
+    Without grad on SM90, where aten::mm is the batch-invariant persistent kernel, small batches launch that same
+    kernel with a narrower tile (``FP32_NARROW_CONFIG``): same K chain per element, same bits, more SMs.
+    """
+    a = x.to(torch.float32).contiguous()
+    w = router_w.to(torch.float32)
+    if (not torch.is_grad_enabled() and a.is_cuda and a.size(0) <= ROUTER_NARROW_ROWS
+            and torch.cuda.get_device_capability(a.device) == (9, 0) and _persistent_mm_installed()):
+        from isoexec.ops.mm import mm_batch_invariant as V
+
+        # The persistent kernel itself: install_mm_sm90 wraps V.matmul_persistent (bf16 only; fp32 falls through).
+        stock = getattr(V, "_isoexec_stock_matmul_persistent", V.matmul_persistent)
+        return stock(a, w.t(), config=V.FP32_NARROW_CONFIG)
+    return torch.mm(a, w.t())
+
+
+def _persistent_mm_installed() -> bool:
+    """Whether aten::mm is served by the vendored persistent kernel (the MoE invariance install)."""
+    from isoexec.ops.moe.moe_sm90 import moe_batch_invariant
+
+    return moe_batch_invariant._matmul_invariance_lib is not None
 
 
 def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_full: bool = True) -> RoutingResult:

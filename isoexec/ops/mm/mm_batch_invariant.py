@@ -347,8 +347,16 @@ def matmul_kernel_persistent(
         tl.store(c_ptrs, c, mask=c_mask)
 
 
+#: Launch geometry for narrow fp32 products (the MoE router, M <= 1024): 64 x 32 tiles keep more SMs busy than
+#: 128 x 128 when M * N is small. The K reduction is unchanged (BLOCK_SIZE_K 32, one tl.dot chain per
+#: element, no split-K), so every element has the bits of the default geometry
+#: (``moe/moe_sm90/tests/test_router_geometry.py`` checks this across M, N and both geometries).
+FP32_NARROW_CONFIG = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8,
+                      "num_stages": 3, "num_warps": 4}
+
+
 def matmul_persistent(
-    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None, *, config: dict | None = None
 ):
     # Check constraints.
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
@@ -418,7 +426,7 @@ def matmul_persistent(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
-        **configs[dtype],
+        **(config if config is not None else configs[dtype]),
     )
     return c
 
