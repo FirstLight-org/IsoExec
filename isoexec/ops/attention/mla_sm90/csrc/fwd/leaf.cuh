@@ -1096,6 +1096,10 @@ __forceinline__ __device__ int fold_pending(
     __syncthreads();    // every thread sees the segment's final running max (last written by warpgroup 1's bunch)
     rM[0] = sM(get_AorC_row_idx(0, idx_in_warpgroup));
     rM[1] = sM(get_AorC_row_idx(1, idx_in_warpgroup));
+    // Every thread has read the running max before warpgroup 0 resets it (push_node) or overwrites it with the folded
+    // M (the run's end): without this barrier a slow warpgroup-1 thread reads the new value (a race that made
+    // repeated calls of one input differ).
+    __syncthreads();
     // pending nodes before the c-th segment: one per set bit of c - 1
     unsigned v = (unsigned)(c - 1);
     v = v - ((v >> 1) & 0x55555555u);
