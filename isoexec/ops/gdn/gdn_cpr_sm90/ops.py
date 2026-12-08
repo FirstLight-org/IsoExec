@@ -301,6 +301,16 @@ def _check_cu(cu_seqlens, T):
     return n
 
 
+_SMALL_PACK = 256   # host copies up to this many sequences are read as Python ints (cheaper than numpy calls)
+
+
+def _host_cu(cu_seqlens_cpu):
+    """The host copy of cu_seqlens as Python ints (small packs) or an int64 array."""
+    if cu_seqlens_cpu.numel() <= _SMALL_PACK + 1:
+        return cu_seqlens_cpu.tolist()
+    return cu_seqlens_cpu.numpy().astype(np.int64)
+
+
 def _max_chunks(cu_seqlens_cpu, n, T, stateful):
     """The workspace bound (chunks). From the host copy of cu_seqlens, if given, the pack's own count
     (stateful: each sequence may start anywhere in its open chunk); else -1, the bound for any lengths
@@ -310,11 +320,22 @@ def _max_chunks(cu_seqlens_cpu, n, T, stateful):
     if not (isinstance(cu_seqlens_cpu, torch.Tensor) and cu_seqlens_cpu.device.type == "cpu"
             and cu_seqlens_cpu.numel() == n + 1):
         raise ValueError(f"gdn_cpr_sm90: cu_seqlens_cpu must be a CPU tensor [{n + 1}]")
-    cu = cu_seqlens_cpu.numpy().astype(np.int64)   # host arithmetic: a few numpy ops, not torch dispatches
+    cu = _host_cu(cu_seqlens_cpu)
+    extra = C - 1 if stateful else 0   # the open chunk's rows before the call, at most C - 1
+    if isinstance(cu, list):
+        total, ok = 0, cu[0] == 0 and cu[-1] == T
+        for i in range(n):
+            ln = cu[i + 1] - cu[i]
+            ok = ok and ln >= 0
+            if ln > 0:
+                total += (ln + extra + C - 1) // C
+        if not ok:
+            raise ValueError(f"gdn_cpr_sm90: cu_seqlens_cpu must rise from 0 to T = {T}")
+        return total
     lens = cu[1:] - cu[:-1]
     if cu[0] != 0 or cu[-1] != T or (lens < 0).any():
         raise ValueError(f"gdn_cpr_sm90: cu_seqlens_cpu must rise from 0 to T = {T}")
-    reach = lens + (C - 1 if stateful else 0)   # the open chunk's rows before the call, at most C - 1
+    reach = lens + extra
     return int(np.where(lens > 0, (reach + C - 1) // C, 0).sum())
 
 
@@ -362,22 +383,32 @@ def choose_prefill_mode(n, T, hv, cu_seqlens_cpu=None):
     """Choose an execution plan without inspecting device data: 0 two-pass, 1 fully fused, 2 prepared.
 
     On the measured H100 grid, parallel WY followed by the prepared state/output walk wins for
-    balanced, multi-chunk packs with at least 64 sequence-head items. Single-chunk packs and few long
+    balanced, multi-chunk packs with at least 64 sequence-head items (128 when the sequences are long). Single-chunk packs and few long
     sequences keep the two-pass path. Without host lengths, or outside the measured length range,
     keep that general path as well. Fully fused remains available to the private test/tuning hook;
     it has no broad crossover advantage over prepared on the measured grid.
     """
     if _MODE is not None:
         return {"two_pass": 0, "fused": 1, "prepared": 2}[_MODE]
-    if n < 16 or n * hv < 64 or T <= n * C or T > n * 1280:
+    if n < 16 or n * hv < 64 or T <= n * C:
+        return 0
+    # Long sequences: the prepared walk holds one (sequence, head) per CTA; with at least 128 of them it beats
+    # the two passes' workspace round trips at every length measured (16-64 sequences of 2048-8192 tokens).
+    if T > n * 1280 and n * hv < 128:
         return 0
     if not (isinstance(cu_seqlens_cpu, torch.Tensor) and cu_seqlens_cpu.device.type == "cpu"
             and cu_seqlens_cpu.ndim == 1 and cu_seqlens_cpu.numel() == n + 1):
         return 0
-    lengths = np.diff(cu_seqlens_cpu.numpy().astype(np.int64))
+    cu = _host_cu(cu_seqlens_cpu)
+    if isinstance(cu, list):
+        lengths = [cu[i + 1] - cu[i] for i in range(n)]
+        lmin, lmax = min(lengths), max(lengths)
+    else:
+        lengths = cu[1:] - cu[:-1]
+        lmin, lmax = int(lengths.min()), int(lengths.max())
     # A long outlier leaves a sequence-owned CTA running after its peers finish. Do not infer a
     # balanced pack from its average, and avoid charging two launches to mostly single-chunk items.
-    if lengths.min() <= C or lengths.max() * n > 2 * T:
+    if lmin <= C or lmax * n > 2 * T:
         return 0
     return 2
 
@@ -492,11 +523,14 @@ def choose_decode_split(num_seqs: int, hv: int, hk: int | None = None) -> int:
     return _heuristic_split(num_seqs, hv)
 
 
-def tune_decode_split(hv: int, hk: int, device=None, *, reps: int = 8) -> list:
-    """Measure every decode split at a grid of sequence counts on synthetic records whose open chunks sit at
-    every row (a boundary resync included), and keep the fastest per count. Execution only: every split gives
-    the same bits, so the choice may differ between devices or ranks. Runs once per (device, hv, hk), outside
-    graph capture (pools call it when they bind). ``ISOEXEC_GDN_CPR_DECODE_TUNE=0`` keeps the heuristic."""
+def tune_decode_split(hv: int, hk: int, device=None, *, trials: int = 3) -> list:
+    """Measure every decode split at a grid of sequence counts and keep the fastest per count. Each trial times
+    a whole 64-token cycle on synthetic records whose open chunks start at spread phases, so every count sees
+    its share of chunk-closing steps (the boundary resync) as a ragged batch does; the best of ``trials`` cycles
+    is kept. The cycle is a CUDA graph (as the engine replays decode), so host launch cost does not mask the
+    kernels. Execution only: every split gives the same bits, so the choice may differ between devices or ranks.
+    Runs once per (device, hv, hk), outside graph capture (pools call it when they bind).
+    ``ISOEXEC_GDN_CPR_DECODE_TUNE=0`` keeps the heuristic."""
     import os
 
     if os.environ.get("ISOEXEC_GDN_CPR_DECODE_TUNE", "1").lower() in ("0", "false", "no"):
@@ -515,25 +549,33 @@ def tune_decode_split(hv: int, hk: int, device=None, *, reps: int = 8) -> list:
     A_log = torch.zeros(hv, device=dev, dtype=torch.float32)
     dt_bias = torch.zeros(hv, device=dev, dtype=torch.float32)
     state = CprState.allocate(n_top + 1, hv, dev)
-    state.pos[1:] = (torch.arange(n_top, device=dev, dtype=torch.int32) % C).view(n_top, 1, 1)
+    # spread phases: sequence i starts at row (37 i + 11) mod 64, so any n has closings spread over the cycle
+    state.pos[1:] = ((torch.arange(n_top, device=dev, dtype=torch.int32) * 37 + 11) % C).view(n_top, 1, 1)
     out = torch.empty(n_top, hv, D, device=dev, dtype=torch.bfloat16)
     table = []
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     for n in _TUNE_NS:
         slots = torch.arange(1, n + 1, device=dev, dtype=torch.int32)
-        best = None
-        for split in _DECODE_SPLITS:
-            args = (q[:n], k[:n], v[:n], a[:n], b[:n], A_log, dt_bias, state, slots)
-            decode(*args, out=out[:n], split=split)   # warm (and every slot advances: open rows vary)
-            start.record()
-            for _ in range(reps):
-                decode(*args, out=out[:n], split=split)
-            end.record()
-            end.synchronize()
-            ms = start.elapsed_time(end)
-            if best is None or ms < best[0]:
-                best = (ms, split)
-        table.append((n, best[1]))
+        args = (q[:n], k[:n], v[:n], a[:n], b[:n], A_log, dt_bias, state, slots)
+        graphs = {}
+        for split in _DECODE_SPLITS:   # one whole cycle per replay: every phase, every closing step
+            decode(*args, out=out[:n], split=split)   # warm (outside capture)
+            torch.cuda.synchronize(dev)
+            graphs[split] = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graphs[split]):
+                for _ in range(C):
+                    decode(*args, out=out[:n], split=split)
+        best = {}
+        for t in range(trials):
+            for split in _DECODE_SPLITS:
+                start.record()
+                graphs[split].replay()
+                end.record()
+                end.synchronize()
+                ms = start.elapsed_time(end)
+                best[split] = min(best.get(split, ms), ms)
+        del graphs
+        table.append((n, min(_DECODE_SPLITS, key=lambda sp: (best[sp], sp))))
     del q, k, v, a, b, state, out
     _SPLIT_TABLE[key] = table
     return table
