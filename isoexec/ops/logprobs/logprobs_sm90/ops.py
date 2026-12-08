@@ -9,6 +9,7 @@ import torch.distributed as dist
 # this direction because spec.py must stay import-light -- reading op metadata may not load a
 # kernel -- so it cannot import this module, while this module already depends on the package.
 from isoexec.ops.logprobs.logprobs_sm90._extension import extension
+from isoexec.ops.logprobs.logprobs_sm90._rows_extension import extension as rows_extension
 from isoexec.ops.logprobs.logprobs_sm90.spec import LEAVES, RECIPE_VERSION, STRIP  # noqa: F401  (RECIPE_VERSION is re-exported here)
 
 _FLOATS = (torch.float32, torch.bfloat16)
@@ -84,7 +85,7 @@ def token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor, *, temperature
         raise ValueError("logprobs_sm90.token_logprobs: token_ids must be on the logits' device")
     if token_ids.dtype is not torch.int64 and token_ids.dtype is not torch.int32:
         token_ids = token_ids.to(torch.int64)
-    return extension().token_rows(_rows(logits), token_ids, _temperature(temperature, logits.device))
+    return rows_extension().token_rows(_rows(logits), token_ids, _temperature(temperature, logits.device))
 
 
 def leaf_states(logits: torch.Tensor, leaves_local: int = LEAVES, *, temperature=None, entropy: bool = False):
@@ -139,6 +140,8 @@ def _sampled_forward(logits, target, vocab_start, world, group, entropy: bool):
     """
     x = _rows(logits)
     t = target.reshape(-1).to(torch.int64).contiguous()
+    if not entropy:
+        return _sampled_forward_fused(x, t, vocab_start, world, group)
     rows, V_local = x.shape
     vocab = V_local * world
     leaves_local = LEAVES // world
@@ -180,6 +183,23 @@ def _sampled_forward(logits, target, vocab_start, world, group, entropy: bool):
         if entropy:
             ext.entropy_rows(mg.contiguous(), sg.contiguous(), ag.contiguous(), ent)
     return x, out, lse, local_t, valid, ent
+
+
+def _sampled_forward_fused(x, t, vocab_start, world, group):
+    """``_sampled_forward`` without entropy in two extension calls around the collectives: this rank's leaf
+    states and target routing (``sampled_local``), then the merge straight from the rank-ordered gathered
+    ``[world, 2, rows, ll]`` leaf states (``sampled_merge``: the same ``merge_leaves``, leaf ``w * ll + j``).
+    Bitwise the unfused statements (the entropy path keeps them)."""
+    ext = rows_extension()
+    st, local_t, valid, raw = ext.sampled_local(x, t, LEAVES // world, int(vocab_start))
+    if world > 1:
+        gathered = torch.empty((world,) + tuple(st.shape), device=st.device, dtype=torch.float32)
+        dist.all_gather(list(gathered.unbind(0)), st, group=group)
+        dist.all_reduce(raw, op=dist.ReduceOp.SUM, group=group)
+    else:
+        gathered = st
+    out, lse = ext.sampled_merge(gathered, world, valid, raw)
+    return x, out, lse, local_t, valid, None
 
 
 class _SampledFn(torch.autograd.Function):

@@ -11,7 +11,9 @@ from pathlib import Path
 from isoexec.ops import schedule_policy as policy
 from isoexec.ops.logprobs.logprobs_sm90 import spec
 
-SRC = (Path(__file__).resolve().parents[1] / "csrc" / "logprobs.cu").read_text()
+CSRC = Path(__file__).resolve().parents[1] / "csrc"
+SRC = (CSRC / "logprobs.cu").read_text()
+ROWS = re.sub(r"//[^\n]*", "", (CSRC / "rows.cu").read_text())  # code only
 
 
 def _const(name: str) -> int:
@@ -27,12 +29,19 @@ def test_bound_schedule_is_the_policy():
 
 
 def test_every_entry_point_uses_the_one_reducer_and_merge():
-    # The token gather and the full-row write share the leaf kernel and merge_leaves; no second reduction exists.
+    # The token gather and the trainer's fused sampled path include logprobs.cu and reuse its leaf kernels and
+    # merge_leaves; rows.cu defines no reduction of its own.
     assert SRC.count("__device__ __forceinline__ void merge_leaves(") == 1
     assert SRC.count("void leaf_state_body(") == 1
-    tok = SRC[SRC.index("at::Tensor token_rows_cuda("):]
+    assert '#include "logprobs.cu"' in (CSRC / "rows.cu").read_text()
+    assert "leaf_state_body" not in ROWS and "expf" not in ROWS and "__fadd_rn" not in ROWS
+    tok = ROWS[ROWS.index("at::Tensor token_rows_cuda("):]
     tok = tok[: tok.index("\n}\n")]
     assert "leaf_state_split<" in tok and "merge_gather_rows<" in tok
-    body = SRC[SRC.index("void merge_gather_rows("):]
-    body = body[: body.index("\n}\n")]
-    assert "merge_leaves(" in body and "__fsub_rn(__fsub_rn(value<T, TEMP>(" in body
+    loc = ROWS[ROWS.index("std::vector<at::Tensor> sampled_local_cuda("):]
+    loc = loc[: loc.index("\n}\n")]
+    assert "leaf_state<T, false><<<" in loc
+    for name in ("void merge_gather_rows(", "void merge_gathered("):
+        body = ROWS[ROWS.index(name):]
+        body = body[: body.index("\n}\n")]
+        assert "merge_leaves(" in body and "__fsub_rn(__fsub_rn(" in body, name
