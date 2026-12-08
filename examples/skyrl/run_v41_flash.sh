@@ -23,6 +23,7 @@
 # workload, both arms without recomputation and packed), V41_TRAIN_PROMPTS (default 96: 384 sequences split over DP6 and DP8), V41_ENGINE_UTIL
 # (default 0.8, both arms), V41_HOST_BUFFERS (shm or memfd, IsoExec's Engram segments), V41_NODE_LOCAL_RUN_ROOT=1
 # (no shared storage: each node writes RUN_ROOT on its own disk; gather the other nodes' arm directories afterwards).
+# V41_STEPS (default 10, both arms): fewer updates for a profile run, whose report is not a timed comparison.
 # Every process of an arm runs the three-arm harness's probe (examples/skyrl/v41_3arm/probe: what each process built,
 # into RUN/probe), one watcher per node hands the head its processes' environments and libraries, its probe records
 # and its contamination, and the live gate (v41_3arm/gate.py) checks them beside the arm and ends an arm that runs
@@ -59,7 +60,7 @@ done
 # in both arms, real tokens) are the declaration's workload: the recipe's 1,024 and 1,536, or its labelled deviation.
 prompts=${V41_TRAIN_PROMPTS:-96}
 samples=4
-steps=10
+steps=${V41_STEPS:-10}
 util=${V41_ENGINE_UTIL:-0.8}
 # Native's precision recipe: native SkyRL's fake quantization at the engine's quantization points with a BF16
 # straight-through backward (SKYRL_DSV41_FAKE_QUANT=vllm_sm100: vLLM 0.33's SM100 formats, blocks and scale rules at
