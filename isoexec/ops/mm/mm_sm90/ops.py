@@ -457,12 +457,10 @@ def choose_root_config(M: int, N: int, m: int, K: int) -> str | None:
     leaf_k = K // m
     if m != 8 or leaf_k % seg.SEGMENT_ALIGN:
         return None
-    tiles = _tiles2(M, N, 128, 128)
-    if tiles >= seg.H100_SM_COUNT * 2:
-        return "co_128x128_t3s2@s4r0"
-    if tiles >= seg.H100_SM_COUNT // 2:
-        return "co_128x128_t3s2"
-    return SPLIT_PREFIX + ("co_128x128_f32" if M > 64 else "ws_64x64_f32")
+    if M < 384:
+        # a few 128-row tiles: eight independent leaf launches keep the machine busy; their planes are small
+        return SPLIT_PREFIX + ("co_128x128_f32" if M > 64 else "ws_64x64_f32")
+    return "co_128x128_t3s2@s4r0" if _tiles2(M, N, 128, 128) >= seg.H100_SM_COUNT * 2 else "co_128x128_t3s2"
 
 
 def leaf_root(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, *,

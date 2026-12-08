@@ -387,8 +387,8 @@ def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
 
 
 def _sm90seg_planned(M: int, N: int, k_local: int, m_leaves: int, out: torch.Tensor, leaf_dtype) -> bool:
-    """Whether ``mm_sm90`` has a measured plan for this call that the Triton schedules do not beat: the bf16 root
-    of FP32 leaves at TP1 (``ops.choose_root_config``), or an FP32 node at M >= ``ops.LARGE_M``."""
+    """Whether ``mm_sm90`` has a measured plan for this call that the Triton schedules do not beat, at M >=
+    ``ops.LARGE_M``: the bf16 root of FP32 leaves at TP1 (``ops.choose_root_config``) or an FP32 node."""
     if leaf_dtype != torch.float32 or M == 0 or out.dtype not in (torch.bfloat16, torch.float32):
         return False
     return _sm90_plan_covers(M, N, k_local, m_leaves, out.dtype == torch.bfloat16)
@@ -398,11 +398,11 @@ def _sm90seg_planned(M: int, N: int, k_local: int, m_leaves: int, out: torch.Ten
 def _sm90_plan_covers(M: int, N: int, k_local: int, m_leaves: int, bf16_root: bool) -> bool:
     from isoexec.ops.mm.mm_sm90 import ops as sm90
 
+    if M < getattr(sm90, "LARGE_M", 1 << 62):
+        return False  # below it the measured race stands (sm90seg runs its own faster plans inside it)
     if bf16_root:
         return getattr(sm90, "choose_root_config", lambda *a: None)(M, N, m_leaves, k_local) is not None
-    if M >= getattr(sm90, "LARGE_M", 1 << 62):
-        return sm90._large_node_plan(M, N, m_leaves, k_local // m_leaves) is not None
-    return False
+    return sm90._large_node_plan(M, N, m_leaves, k_local // m_leaves) is not None
 
 
 def _on_sm100() -> bool:
