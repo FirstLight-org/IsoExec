@@ -368,6 +368,16 @@ def sm90_node_dtype(m_leaves: int, leaf_dtype) -> torch.dtype:
     return torch.bfloat16 if (m_leaves == 1 and leaf_dtype == torch.bfloat16) else torch.float32
 
 
+def _sm90_decode_node(M: int, m_leaves: int, leaf_k: int, leaf_dtype, out_dtype) -> bool:
+    """FP32 leaves, an FP32 node (a rank's wire plane), m in (2, 4), whole-K-block leaves, M in the decode range
+    of ``mm_sm90.ops.DECODE_NODE_M_MAX``: the shapes whose sm90 plan is the static decode-node table."""
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+    from isoexec.ops.mm.mm_sm90 import segments as seg
+
+    return (leaf_dtype == torch.float32 and out_dtype == torch.float32 and m_leaves in (2, 4)
+            and leaf_k % seg.SEGMENT_ALIGN == 0 and M <= sm90.DECODE_NODE_M_MAX)
+
+
 def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
     """The sm90 segment-tree GEMM can produce this leaf tree (Hopper, built, leaf in whole K blocks)."""
     try:
@@ -672,6 +682,11 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     cands = _sched_candidates(m_leaves, leaf_k)
     if m_leaves == 1 and "sm90seg" in cands:
         # Degenerates to one plain GEMM; nothing to measure, and the sm90 producer IS the reference.
+        best = "sm90seg"
+    elif "sm90seg" in cands and _sm90_decode_node(x.shape[0], m_leaves, leaf_k, leaf_dtype, out.dtype):
+        # Decode/small M on Hopper with an FP32 node: the sm90 producer serves it from a static per-shape plan
+        # (mm_sm90.ops.choose_node_config), so the schedule is fixed -- no wall-clock race at bind time, and
+        # the same backend in every process.
         best = "sm90seg"
     else:
         # Correctness first, speed second: a candidate that does not compute the reference's answer is
