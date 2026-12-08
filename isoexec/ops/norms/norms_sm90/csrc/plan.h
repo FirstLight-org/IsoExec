@@ -4,6 +4,7 @@
 #include <ATen/ATen.h>
 #include <c10/util/Exception.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace norms_sm90 {
 
@@ -74,6 +75,16 @@ inline int gated_rows_per_group(int64_t rows, int K) {
 // reads it with 32-bit loads (the host has already ensured 4-byte alignment).
 inline bool aligned16(const at::Tensor &z) {
   return uintptr_t(z.data_ptr()) % 16 == 0 && (z.stride(0) * 2) % 16 == 0 && (z.stride(1) * 2) % 16 == 0;
+}
+
+// ISOEXEC_NORMS_SM90_PDL (default on, like ISOEXEC_MM_SM90_PDL): forward kernels are launched with
+// programmatic stream serialization. Schedule only (see common.cuh::pdl_wait).
+inline bool fwd_pdl() {
+  static const bool on = [] {
+    const char *e = std::getenv("ISOEXEC_NORMS_SM90_PDL");
+    return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'n'));
+  }();
+  return on;
 }
 
 struct Bands {

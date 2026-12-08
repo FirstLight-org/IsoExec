@@ -1,7 +1,7 @@
 """The gated out-norm's silu on every bf16 gate value, and the fused join on every bf16 operand pair class.
 
 The forward evaluates ``silu(z) = div.rn(z, add.rn(1, expf(-z)))`` with a branch-free quotient
-(``csrc/common.cuh::silu_bf16_gates``) and ``h = rn_bf16(x + r)`` with ``add.rn.bf16x2``
+(``csrc/common.cuh::silu_fast`` / ``silu_fixup``) and ``h = rn_bf16(x + r)`` with ``add.rn.bf16x2``
 (``csrc/fwd.cuh::join8``). Both are claimed equal to the recipe on their whole input domain; these tests run
 the kernels on all 65536 gate values (NaN and infinity patterns included) and on every special join class.
 """

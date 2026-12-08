@@ -82,6 +82,7 @@ __global__ void __launch_bounds__(128)
 rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
         int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
         __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, int64_t M, int rpb, float eps) {
+  pdl_wait();
   constexpr int N = 8 * L * K;
   constexpr bool WREG = MODE != 0 && !WF && K <= KW_REG;
   int64_t row = int64_t(blockIdx.x) * rpb + threadIdx.x / L;
@@ -133,7 +134,7 @@ rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__
       st16(hrow + k * 8 * L, hp[k]);
   }
   acc = warp_fold(acc, L);
-  float rs = inv_rms(acc, N, eps);
+  float rs = inv_rms<N>(acc, eps);
   if constexpr (SAVE)
     store_if(rstd + row, rs, lane == 0);
   __nv_bfloat16 *orow = out + row * N;
@@ -170,6 +171,7 @@ __global__ void __launch_bounds__(32 * W)
 rms_fwd_staged(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
                int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
                __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, int64_t M, float eps) {
+  pdl_wait();
   constexpr int L = 32, N = 8 * L * K, KW = (K + W - 1) / W;
   __shared__ __align__(16) float sq[K * L * 8];
   __shared__ float rs_s;
@@ -233,7 +235,7 @@ rms_fwd_staged(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloa
       acc = __fadd_rn(acc, b.x); acc = __fadd_rn(acc, b.y); acc = __fadd_rn(acc, b.z); acc = __fadd_rn(acc, b.w);
     }
     acc = warp_fold(acc, L);
-    float rs = inv_rms(acc, N, eps);
+    float rs = inv_rms<N>(acc, eps);
     if (lane == 0) {
       rs_s = rs;
       if constexpr (SAVE)
@@ -276,6 +278,7 @@ __global__ void __launch_bounds__(32 * W)
 rms_fwd_wide(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
              int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
              __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, int64_t M, float eps) {
+  pdl_wait();
   constexpr int L = 32, N = 8 * L * K, KW = (K + W - 1) / W;
   __shared__ float rs_s;
   const int64_t row = blockIdx.x;
@@ -315,7 +318,7 @@ rms_fwd_wide(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
       if (i * W < K)
         hp[i] = xa[i * W];
     acc = warp_fold(acc, L);
-    float rs = inv_rms(acc, N, eps);
+    float rs = inv_rms<N>(acc, eps);
     if (lane == 0) {
       rs_s = rs;
       if constexpr (SAVE)
@@ -393,6 +396,7 @@ __global__ void __launch_bounds__(128)
 gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ z,
           int64_t szt, int64_t szh, const void *__restrict__ w, __nv_bfloat16 *__restrict__ out,
           float *__restrict__ rstd, int64_t M, int hv, uint64_t hv_mul, int hv_shift, int rpb, float eps) {
+  pdl_wait();
   // R rows per lane group (rows blockIdx.x * rpb * R + i * rpb + threadIdx.x / L, i < R): every
   // operand of the R rows is loaded before the first chain. An execution choice only.
   constexpr int C = 8 * K, N = 8 * L * K;
@@ -441,9 +445,11 @@ gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *
 #pragma unroll
     for (int c = 0; c < C; ++c)
       acc = __fadd_rn(acc, __fmul_rn(v[c], v[c]));
-    silu_bf16_gates<C>(s[i]);
+    float zk[C];
+    const bool rare = silu_fast<C>(s[i], zk); // independent of the row's sum: overlaps the fold
     acc = warp_fold(acc, L);
-    float rs = inv_rms(acc, N, eps);
+    float rs = inv_rms<N>(acc, eps);
+    silu_fixup<C>(s[i], zk, rare);
     if constexpr (SAVE)
       store_if(rstd + rows[i], rs, lane == 0);
     __nv_bfloat16 *orow = out + rows[i] * N;

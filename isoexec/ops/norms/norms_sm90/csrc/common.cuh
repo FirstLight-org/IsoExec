@@ -15,6 +15,12 @@
 
 namespace norms_sm90 {
 
+// Programmatic dependent launch: a kernel launched with programmatic stream serialization (plan.h
+// fwd_pdl) waits here for its predecessor grid before its first global access, so no operand -- the
+// weight included -- is read, and nothing is written, before the predecessor has completed. Without
+// the launch attribute this is a no-op. Schedule only.
+__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+
 // Split one 128-bit load (eight bf16 values) into eight exact fp32 values.
 __device__ __forceinline__ void split8(float *v, uint4 q) {
   asm volatile("{ .reg .b16 a; .reg .b16 b; .reg .b16 c; .reg .b16 d; "
@@ -99,28 +105,34 @@ __device__ __forceinline__ float warp_fold(float acc, int L) {
 // rounded quotient; every other gate (z <= -87.5, -inf, +-0, +inf, NaN) is divided by div.rn itself on
 // a warp-uniform rare path. Equal to __fdiv_rn bit for bit on all 65536 bf16 gate values (checked
 // exhaustively; tests/test_gated_all_gates_gpu.py runs the kernel on every one of them).
+// Split in two so the branch-free part can be scheduled with the row's fold: silu_fast writes the
+// quotient of every gate and returns whether any gate of this lane needs the exact path, which
+// silu_fixup (called by the whole warp) then takes.
 template <int C>
-__device__ __forceinline__ void silu_bf16_gates(float *s) {
-  float d[C];
+__device__ __forceinline__ bool silu_fast(float *s, float *z) {
   bool any = false;
 #pragma unroll
   for (int c = 0; c < C; ++c) {
-    const float z = s[c];
-    d[c] = __fadd_rn(1.f, expf(-z));
+    const float zc = s[c];
+    z[c] = zc;
+    const float d = __fadd_rn(1.f, expf(-zc));
     float r;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d[c]));
-    const float t = __fmaf_rn(-d[c], r, 1.f), rr = __fmaf_rn(t, r, r);
-    const float q = __fmul_rn(z, rr);
-    s[c] = __fmaf_rn(__fmaf_rn(-d[c], q, z), rr, q);
-    any |= !(d[c] < 0x1p126f) || z == 0.f || z == __int_as_float(0x7f800000);
-    d[c] = z; // keep z for the rare path (d is recomputed there)
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    const float t = __fmaf_rn(-d, r, 1.f), rr = __fmaf_rn(t, r, r);
+    const float q = __fmul_rn(zc, rr);
+    s[c] = __fmaf_rn(__fmaf_rn(-d, q, zc), rr, q);
+    any |= !(d < 0x1p126f) || zc == 0.f || zc == __int_as_float(0x7f800000);
   }
+  return any;
+}
+template <int C>
+__device__ __forceinline__ void silu_fixup(float *s, const float *z, bool any) {
   if (__any_sync(0xffffffffu, any)) {
 #pragma unroll
     for (int c = 0; c < C; ++c) {
-      const float z = d[c], dd = __fadd_rn(1.f, expf(-z));
-      if (!(dd < 0x1p126f) || z == 0.f || z == __int_as_float(0x7f800000))
-        s[c] = __fdiv_rn(z, dd);
+      const float dd = __fadd_rn(1.f, expf(-z[c]));
+      if (!(dd < 0x1p126f) || z[c] == 0.f || z[c] == __int_as_float(0x7f800000))
+        s[c] = __fdiv_rn(z[c], dd);
     }
   }
 }
@@ -128,6 +140,15 @@ __device__ __forceinline__ void silu_bf16_gates(float *s) {
 // rstd = rsqrt(ssq / N + eps): correctly rounded divide, add and reciprocal square root.
 __device__ __forceinline__ float inv_rms(float ssq, int n, float eps) {
   return __frsqrt_rn(__fadd_rn(__fdiv_rn(ssq, float(n)), eps));
+}
+// The same with N known at compile time. For N a power of two, ssq / N is an exact scaling, so
+// mul.rn by 1/N rounds the same real value div.rn does (subnormal results included).
+template <int N>
+__device__ __forceinline__ float inv_rms(float ssq, float eps) {
+  if constexpr ((N & (N - 1)) == 0)
+    return __frsqrt_rn(__fadd_rn(__fmul_rn(ssq, 1.f / float(N)), eps));
+  else
+    return inv_rms(ssq, N, eps);
 }
 
 } // namespace norms_sm90

@@ -9,6 +9,23 @@
 namespace norms_sm90 {
 namespace {
 
+// Launch with programmatic stream serialization when fwd_pdl() (plan.h): the kernels wait for the
+// predecessor grid before their first global access (pdl_wait), so only the launch overlaps.
+template <typename... KArgs, typename... Args>
+void launch(void (*kernel)(KArgs...), dim3 grid, int threads, cudaStream_t stream, Args... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = dim3(threads);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = fwd_pdl() ? 1 : 0;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...));
+}
+
 struct FwdArgs {
   const __nv_bfloat16 *x, *r;
   int64_t sx, sr;
@@ -26,19 +43,15 @@ void run_rms(const FwdArgs &a) {
     switch (fwd_plan(a.M, K)) {
     case Plan::Wide:
       if (a.rstd)
-        rms_fwd_wide<K, 4, MODE, WF, RES, true><<<dim3(a.M), 128, 0, stream0>>>(
-            a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+        launch(rms_fwd_wide<K, 4, MODE, WF, RES, true>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
       else
-        rms_fwd_wide<K, 4, MODE, WF, RES, false><<<dim3(a.M), 128, 0, stream0>>>(
-            a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+        launch(rms_fwd_wide<K, 4, MODE, WF, RES, false>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
       return;
     case Plan::Staged:
       if (a.rstd)
-        rms_fwd_staged<K, 4, MODE, WF, RES, true><<<dim3(a.M), 128, 0, stream0>>>(
-            a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+        launch(rms_fwd_staged<K, 4, MODE, WF, RES, true>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
       else
-        rms_fwd_staged<K, 4, MODE, WF, RES, false><<<dim3(a.M), 128, 0, stream0>>>(
-            a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+        launch(rms_fwd_staged<K, 4, MODE, WF, RES, false>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
       return;
     case Plan::Narrow:
       break;
@@ -48,11 +61,9 @@ void run_rms(const FwdArgs &a) {
   int64_t blocks = (a.M + rpb - 1) / rpb;
   auto stream = at::cuda::getCurrentCUDAStream();
   if (a.rstd)
-    rms_fwd<K, L, MODE, WF, RES, true><<<dim3(blocks), th, 0, stream>>>(
-        a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
+    launch(rms_fwd<K, L, MODE, WF, RES, true>, dim3(blocks), th, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
   else
-    rms_fwd<K, L, MODE, WF, RES, false><<<dim3(blocks), th, 0, stream>>>(
-        a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
+    launch(rms_fwd<K, L, MODE, WF, RES, false>, dim3(blocks), th, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
 }
 
 struct GatedArgs {
@@ -75,7 +86,7 @@ void run_gated_r(const GatedArgs &a) {
   int64_t blocks = (a.M + int64_t(rpb) * R - 1) / (int64_t(rpb) * R);
   auto stream = at::cuda::getCurrentCUDAStream();
 #define G(SV, ZA)                                                                                    \
-  gated_fwd<K, L, MODE, WF, SV, ZA, R><<<dim3(blocks), th, 0, stream>>>(                              \
+  launch(gated_fwd<K, L, MODE, WF, SV, ZA, R>, dim3(blocks), th, stream, \
       a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, a.hv_mul, a.hv_shift, rpb, a.eps)
   if (a.rstd) { if (a.zaligned) G(true, true); else G(true, false); }
   else { if (a.zaligned) G(false, true); else G(false, false); }

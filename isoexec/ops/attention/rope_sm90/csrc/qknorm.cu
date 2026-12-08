@@ -202,19 +202,45 @@ __device__ __forceinline__ void gains(const W *w, float *g) {
   }
 }
 
+// ISOEXEC_ROPE_SM90_PDL (default on): the warp-plan forward is launched with programmatic stream
+// serialization. Schedule only: the kernel waits for its predecessor before any global access.
+bool qk_pdl() {
+  static const bool on = [] {
+    const char *e = std::getenv("ISOEXEC_ROPE_SM90_PDL");
+    return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'n'));
+  }();
+  return on;
+}
+template <typename... KArgs, typename... Args>
+void launch_pdl(void (*kernel)(KArgs...), dim3 grid, int threads, cudaStream_t stream, Args... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = dim3(threads);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = qk_pdl() ? 1 : 0;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...));
+}
+
 template <class W, bool ZC, int E, bool MROPE>
 __global__ void __launch_bounds__(128)
 qknorm_fwd_warp(const __nv_bfloat16 *q, const __nv_bfloat16 *k, __nv_bfloat16 *qo, __nv_bfloat16 *ko,
                 const W *wq, const W *wk, float *inv_out, const __grid_constant__ Rows rq,
                 const __grid_constant__ Rows rk, const __grid_constant__ Positions P, int rot,
                 int64_t nrows, float eps) {
+  // launched with programmatic stream serialization (qk_pdl): wait for the predecessor grid before
+  // the first global access, so only the launch overlaps it. A no-op without the attribute.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
   constexpr int D = 32 * E;
   const int heads = rq.heads + rk.heads;
   const int lane = threadIdx.x & 31;
   int64_t row = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (row >= nrows)
     return; // whole warps only: the row is warp-uniform
-  const int64_t t = row / heads;
+  const int64_t t = int64_t(uint32_t(row) / uint32_t(heads)); // rows < 2^31 (host check)
   const int h = int(row - t * heads);
   const bool isq = h < rq.heads;
   const int hh = isq ? h : h - rq.heads;
@@ -261,8 +287,20 @@ qknorm_fwd_warp(const __nv_bfloat16 *q, const __nv_bfloat16 *k, __nv_bfloat16 *q
     for (int e = 0; e + span < E; e += 2 * span)
       a[e] = __fadd_rn(a[e], a[e + span]);
   float ss = __shfl_sync(0xffffffffu, warp_tree(a[0], lane), 0);
-  // ss / D by a power of two is exact scaling: mul.rn by 1/D rounds the same real value as div.rn
-  const float inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fmul_rn(ss, 1.f / float(D)), eps)));
+  // ss / D by a power of two is exact scaling: mul.rn by 1/D rounds the same real value as div.rn.
+  // 1 / s: for a normal s <= 2^126 the refined ftz reciprocal plus one correction is div.rn(1, s)
+  // (checked on every such fp32 s); other s (0, inf, NaN, subnormal, > 2^126) take div.rn. s is the
+  // same in every lane, so the branch is warp-uniform.
+  const float sq = __fsqrt_rn(__fadd_rn(__fmul_rn(ss, 1.f / float(D)), eps));
+  float inv;
+  if (sq >= 0x1p-126f && sq <= 0x1p126f) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(sq));
+    const float rr = __fmaf_rn(__fmaf_rn(-sq, r, 1.f), r, r);
+    inv = __fmaf_rn(__fmaf_rn(-sq, rr, 1.f), rr, rr);
+  } else {
+    inv = __fdiv_rn(1.f, sq);
+  }
   if (inv_out && lane == 0)
     inv_out[t * heads + h] = inv;
   float y[E];
@@ -549,13 +587,13 @@ qknorm_rope_forward(const at::Tensor &q_in, const at::Tensor &k_in,
   auto stream = at::cuda::getCurrentCUDAStream();
   const bool w32 = wq.scalar_type() == at::kFloat;
   float eps32 = float(eps);
-  if (warp_plan(q, k, wq, wk, rot)) {
+  if (warp_plan(q, k, wq, wk, rot) && T * int64_t(hq + hk) < (int64_t(1) << 31)) {
     const int64_t nrows = T * int64_t(hq + hk);
     const int E = int(q.size(2) / 32);
     const int rpc = 4; // rows (warps) per CTA
     const dim3 g2(unsigned((nrows + rpc - 1) / rpc));
 #define WARP(WW, ZC, EE, MR)                                                   \
-  qknorm_fwd_warp<WW, ZC, EE, MR><<<g2, 32 * rpc, 0, stream>>>(                     \
+  launch_pdl(qknorm_fwd_warp<WW, ZC, EE, MR>, g2, 32 * rpc, stream,          \
       ptr<const __nv_bfloat16>(q), ptr<const __nv_bfloat16>(k),                \
       ptr<__nv_bfloat16>(qo), ptr<__nv_bfloat16>(ko), ptr<const WW>(wq),       \
       ptr<const WW>(wk), ptr<float>(inv), rq, rk, P, int(rot), nrows, eps32)
