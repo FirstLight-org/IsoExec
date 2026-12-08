@@ -463,6 +463,91 @@ def lever_table(raw: dict, dep, tensors: list, measured: dict | None = None) -> 
     return out
 
 
+# ---------------------------------------------------------------------------------------------------- step 1
+
+#: Usable device memory per GPU at 3x8 as the operator measured it (``MEASURED_3X8``: the trainer process, the
+#: asleep engine and the free memory): 177.55 GiB. The room after init is this less the asleep engine (R1: less its
+#: capped dispatch workspace), the trainer's 2.2 GiB outside torch at init and its allocator at init.
+USABLE_3X8_GIB = MEASURED_3X8["trainer_process"] + MEASURED_3X8["engine_asleep"] + MEASURED_3X8["free"]
+#: The trainer's fwd-bwd peak above its static at the reduced declaration (L6's projection: 1,040 rows with 1.5x
+#: routing imbalance, one MLP chunk, SP4, no recompute) and the disk optimizer's chunk on the device (2.24 GiB).
+DYNAMIC_3X8_GIB, DISK_CHUNK_GIB = 11.9, 2.24
+#: One NCCL communicator's device memory with its algorithms connected (B200, NCCL 2.30.7, SkyRL's
+#: ``NCCL_CUMEM_ENABLE=0``): 0.50 GiB, measured by the slice's warm-up (``integrations/skyrl/nccl.warm_communicators``,
+#: TP4 / EP4, 2026-12-07: every 1-rank communicator 0.500-0.502; a 4-rank one connected later added nothing).
+NCCL_COMM_GIB = 0.50
+#: NVLS buffers of a communicator with more than two of its GPUs on a node, NVLS on: 0.64 GiB measured at 4 GPUs per
+#: node (the slice's 4-rank world and intra_dist_opt took 1.11-1.14 GiB each with the floor; NCCL logged a 192 MiB
+#: unicast and a 512 MiB multicast mapping per communicator); 1.0 at 8 per node is an estimate (twice the heads).
+NCCL_NVLS_GIB = {4: 0.64, 8: 1.0}
+#: The trainer process's device memory outside torch's allocator after the slice's second step, less its CUDA context
+#: at start (TP4 / EP4, NCCL_CUMEM_ENABLE=0, GiB): the pin (8 communicators, NVLS on) 10.36; the FP8 piece with the
+#: world communicator shared and NVLS off (5 communicators) 6.65. Beside NCCL it holds the TP reducers' symmetric
+#: memory, cuBLAS / TE workspaces and loaded kernels, which the operator's init point (2.2 GiB outside torch,
+#: context 0.63 included) may not have had yet.
+SLICE_OUTSIDE_TORCH_GIB = {"pin": 10.36, "n1_n2": 6.65}
+CUDA_CONTEXT_GIB = 0.63
+
+
+def nvls_gib(per_node: int) -> float:
+    return NCCL_NVLS_GIB[4] if per_node <= 4 else NCCL_NVLS_GIB[8]
+
+
+def nccl_groups(dep) -> list[dict]:
+    """The NCCL communicators the IsoExec trainer's step uses at ``dep`` (``integrations/skyrl/nccl.GROUP_USES``):
+    ranks, GPUs of this rank's group on one node (NVLS needs more than two), and whether its ranks are the world's
+    in the world's order (``nccl.share_world``: ep, tp_dp_cp and intra_dist_opt then take the world group)."""
+    tp, dp, ep, gpus = dep.trainer.tp, dep.trainer.dp, dep.trainer.ep, dep.gpus_per_node
+    world = tp * dp
+    on_node = lambda ranks, stride=1: max(1, min(ranks, gpus // stride))  # noqa: E731
+    rows = [("world", world, on_node(world)), ("tp", tp, on_node(tp)), ("ep", ep, on_node(ep)),
+            ("tp_dp_cp", world, on_node(world)), ("dp_cp", dp, on_node(dp, tp)), ("dp", dp, on_node(dp, tp)),
+            ("expt_dp", world // ep, 1), ("intra_dist_opt", world, on_node(world))]
+    return [dict(name=n, ranks=r, per_node=g, nvls=g > 2, world=r == world) for n, r, g in rows]
+
+
+def nccl_after_init(dep, *, nvls: bool, share_world: bool) -> dict:
+    """NCCL device memory the trainer adds after the operator's init point: every communicator of ``nccl_groups``
+    but the world's floor (SkyRL's init barrier created it, inside the measured 2.2 GiB outside torch), each
+    ``NCCL_COMM_GIB`` plus ``nvls_gib`` where NVLS is on and eligible; under ``share_world`` the groups of the
+    world's ranks are the world's communicator."""
+    rows = []
+    for g in nccl_groups(dep):
+        merged = share_world and g["world"] and g["name"] in ("ep", "tp_dp_cp", "intra_dist_opt")
+        gib = 0.0 if merged else NCCL_COMM_GIB + (nvls_gib(g["per_node"]) if nvls and g["nvls"] else 0.0)
+        live = g["name"] == "world"          # its floor is in the init point; NVLS connects at the first large call
+        rows.append(dict(g, merged=merged, gib=gib, after_init=gib - NCCL_COMM_GIB if live else gib))
+    return dict(groups=rows, after_init_gib=sum(r["after_init"] for r in rows),
+                communicators=sum(not r["merged"] for r in rows))
+
+
+def step_one(levers: dict, dep) -> dict:
+    """The 3x8 trainer's step-1 margin per lever row (GiB): room after init less the fwd-bwd dynamic and the NCCL
+    memory added after init; ``with_chunk``: the disk chunk on the device at the same time."""
+    out = {}
+    arms = {"pin": (tuple(FIRST_PIN), dict(nvls=True, share_world=False)),
+            "pin_n1_n2": (tuple(FIRST_PIN), dict(nvls=False, share_world=True)),
+            "fp8": (("vocab_embed", "derived_codes", "trim_shared_workspace", "engine_cap"),
+                    dict(nvls=True, share_world=False)),
+            "fp8_n1_n2": (("vocab_embed", "derived_codes", "trim_shared_workspace", "engine_cap"),
+                          dict(nvls=False, share_world=True))}
+    for name, (combo, nccl) in arms.items():
+        row = next(r for r in levers["rows"] if tuple(r["levers"]) == combo)
+        n = nccl_after_init(dep, **nccl)
+        room = row["activation_room"] / GIB
+        margin = room - DYNAMIC_3X8_GIB - n["after_init_gib"]
+        # calibrated on the slice: all of its outside-torch growth past the operator's init point
+        outside = (SLICE_OUTSIDE_TORCH_GIB["n1_n2" if nccl["share_world"] else "pin"] + CUDA_CONTEXT_GIB
+                   - (MEASURED_3X8["trainer_process"] - MEASURED_3X8["trainer_allocated"]
+                      - MEASURED_3X8["trainer_reserved_free"]))
+        calibrated = room - DYNAMIC_3X8_GIB - max(outside, n["after_init_gib"])
+        out[name] = dict(levers=list(combo), **nccl, usable=USABLE_3X8_GIB, room_after_init=room,
+                         nccl_after_init=n["after_init_gib"], outside_after_init_slice=outside,
+                         communicators=n["communicators"], margin=margin, margin_with_chunk=margin - DISK_CHUNK_GIB,
+                         margin_slice=calibrated, margin_slice_with_chunk=calibrated - DISK_CHUNK_GIB)
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------- report
 
 
@@ -506,8 +591,11 @@ def main():
             arm["host_left_gib"] = args.host_gib - arm["host_static_gib"]
             arm["adam_per_node_gib"] = gpus * arm["adam_per_rank"] / GIB
         measured = MEASURED_3X8 if (dep.nodes, tp, ep) == (3, 4, 24) else None
-        result["shapes"][dep.name] = dict(trainer=vars(dep.trainer), engine=vars(dep.engine), **arms,
-                                          levers=lever_table(raw, dep, held, measured))
+        levers = lever_table(raw, dep, held, measured)
+        result["shapes"][dep.name] = dict(trainer=vars(dep.trainer), engine=vars(dep.engine), **arms, levers=levers)
+        if measured:
+            result["shapes"][dep.name]["nccl_groups"] = nccl_groups(dep)
+            result["shapes"][dep.name]["step_one"] = step_one(levers, dep)
     text = json.dumps(result, indent=1, sort_keys=True)
     if args.output:
         args.output.write_text(text + "\n")
@@ -525,6 +613,17 @@ def main():
             print(f"  isoexec {'+'.join(r['levers']) or 'as is':69s} static {r['static'] / GIB:7.2f} GiB; init: "
                   f"allocated {r['init']['allocated'] / GIB:6.2f}, reserved free {r['init']['reserved_free'] / GIB:5.2f},"
                   f" grad buffer {r['init']['grad_request'] / GIB:6.2f}{freed}{room}")
+        if "step_one" in shape:
+            print(f"  step 1 at {USABLE_3X8_GIB:.2f} GiB usable per GPU (trainer process + asleep engine + free, "
+                  "measured); NCCL communicators (IsoExec trainer): " + ", ".join(
+                f"{g['name']}[{g['ranks']}, {g['per_node']}/node{', NVLS' if g['nvls'] else ''}]"
+                for g in shape["nccl_groups"]))
+            for name, st in shape["step_one"].items():
+                print(f"  step 1 {name:10s} room after init {st['room_after_init']:6.2f} - dynamic {DYNAMIC_3X8_GIB:.2f}"
+                      f" - NCCL after init {st['nccl_after_init']:5.2f} ({st['communicators']} communicators) = "
+                      f"margin {st['margin']:6.2f} GiB ({st['margin_with_chunk']:6.2f} with the disk chunk); slice-"
+                      f"calibrated outside torch {st['outside_after_init_slice']:5.2f}: {st['margin_slice']:6.2f} "
+                      f"({st['margin_slice_with_chunk']:6.2f})")
 
 
 if __name__ == "__main__":

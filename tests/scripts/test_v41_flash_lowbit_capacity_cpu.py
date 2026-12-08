@@ -141,3 +141,21 @@ def test_levers_bring_isoexec_to_natives_static(three_by_eight, tensors):
     frozen = {n for n, _, _, _, t, _ in derived if not t}
     assert not any(n.endswith(".weight") and n[: -len("weight")] + "master" in frozen for n in frozen)
     assert all(n.endswith((".scale", "gate.bias")) or ".indexer." in n or ".engram.embed." in n for n in frozen)
+
+
+def test_the_isoexec_trainers_nccl_communicators_and_step_one_at_3x8(three_by_eight):
+    """The communicators of ``integrations/skyrl/nccl.GROUP_USES`` at TP4 / DP6 / EP24 on 8-GPU nodes: TP 4 on a
+    node (NVLS-eligible), DP 6 at 2 per node (never NVLS), expert DP 1, and the world's rank set four times; under
+    ``share_world`` five communicators remain. Usable memory is the operator's 177.55 GiB."""
+    _, dep, _, table = three_by_eight
+    g = {r["name"]: r for r in cap.nccl_groups(dep)}
+    assert (g["tp"]["ranks"], g["tp"]["per_node"], g["tp"]["nvls"]) == (4, 4, True)
+    assert (g["dp_cp"]["ranks"], g["dp_cp"]["per_node"], g["dp_cp"]["nvls"]) == (6, 2, False)
+    assert g["expt_dp"]["ranks"] == 1 and not g["expt_dp"]["nvls"]
+    assert [n for n, r in g.items() if r["world"]] == ["world", "ep", "tp_dp_cp", "intra_dist_opt"]
+    assert cap.nccl_after_init(dep, nvls=False, share_world=True)["communicators"] == 5
+    assert cap.nccl_after_init(dep, nvls=True, share_world=False)["communicators"] == 8
+    assert abs(cap.USABLE_3X8_GIB - 177.55) < 1e-9
+    st = cap.step_one(table, dep)
+    assert st["fp8_n1_n2"]["margin"] > st["pin_n1_n2"]["margin"] > st["pin"]["margin"]
+    assert abs(st["fp8"]["room_after_init"] - st["pin"]["room_after_init"] - 3.70) < 0.01   # the FP8 codes
