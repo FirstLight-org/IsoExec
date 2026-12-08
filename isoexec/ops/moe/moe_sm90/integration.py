@@ -64,9 +64,9 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
         if compact_root and n_leaves == 1 and x.dtype == torch.bfloat16:
             rows = _compact_root(h, down, plan)
         else:
-            rows = ops.fc2(h, down, plan, leaves=n_leaves)
-        if weight_after_fc2 and not defer_weight_after_fc2:
-            rows = (rows.to(x.dtype) * probs[:, None].to(x.dtype)).float()
+            # The after-FC2 weight rides the FC2 epilogue (bitwise the eager round/multiply/round).
+            rows = ops.fc2(h, down, plan, leaves=n_leaves,
+                           probs=probs if weight_after_fc2 and not defer_weight_after_fc2 else None)
     else:
         permuted, probs, counts, indices, combine_rows = route_to_permuted_rows(x, routing, gate_up.shape[0])
         plan = ops.make_plan_from_counts(counts, permuted.shape[0])
@@ -79,9 +79,8 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
                 if compact_root and n_leaves == 1 and h.size(1) == 64 and h.dtype == torch.bfloat16:
                     rows = _compact_root(h, down, plan)
                 else:
-                    rows = ops.fc2(h, down, plan, leaves=n_leaves)
-                if weight_after_fc2 and not defer_weight_after_fc2:
-                    rows = (rows.to(x.dtype) * probs[:, None].to(x.dtype)).float()
+                    rows = ops.fc2(h, down, plan, leaves=n_leaves,
+                                   probs=probs if weight_after_fc2 and not defer_weight_after_fc2 else None)
     _COUNTS["forward"] += 1
     if weight_after_fc2:
         _COUNTS["after_fc2_forward"] += 1

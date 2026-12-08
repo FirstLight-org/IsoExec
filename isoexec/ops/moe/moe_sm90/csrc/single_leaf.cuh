@@ -6,7 +6,7 @@
 
 template <class T, int R, int GROUPS, bool COALESCE, bool NARROW = false>
 __global__ __launch_bounds__(128) void single_leaf(
-    void *out, const int *tiles, const int *total, int n,
+    void *out, const int *tiles, const int *total, const float *probs, int n,
     const __grid_constant__ CUtensorMap xm,
     const __grid_constant__ CUtensorMap wm) {
   auto *output = static_cast<float *>(out);
@@ -71,13 +71,16 @@ __global__ __launch_bounds__(128) void single_leaf(
         row = first + warp * 16 + lane / 4 + (j % 4 / 2) * 8;
         nc = col + g * 64 + (j / 4) * 8 + (lane % 4) * 2 + j % 2;
       }
+      float v = rounded<T>(d[g][j]);
+      if (row < end)
+        v = after_fc2<T>(v, probs, row);
       if constexpr (COALESCE)
-        scratch[(row - first) * N + nc - col] = rounded<T>(d[g][j]);
+        scratch[(row - first) * N + nc - col] = v;
       else if (row < end && nc < n) {
         if constexpr (NARROW)
-          compact[int64_t(row) * n + nc] = cast<T>(d[g][j]);
+          compact[int64_t(row) * n + nc] = cast<T>(v);
         else
-          output[int64_t(row) * n + nc] = rounded<T>(d[g][j]);
+          output[int64_t(row) * n + nc] = v;
       }
     }
   }

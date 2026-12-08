@@ -148,9 +148,14 @@ def fc1_glu(x, gate_up, plan: GroupedPlan, probs=None, *, out=None):
     return _gemm(x, gate_up, plan, 1, True, probs=probs, out=out)
 
 
-def fc2(x, down, plan: GroupedPlan, *, leaves=8, out=None):
-    """Grouped FC2 with rounded balanced tree inside the GEMM -> FP32 [R,H]."""
-    return _gemm(x, down, plan, leaves, False, out=out)
+def fc2(x, down, plan: GroupedPlan, *, leaves=8, out=None, probs=None):
+    """Grouped FC2 with rounded balanced tree inside the GEMM -> FP32 [R,H].
+
+    ``probs`` (FP32 [R], one per grouped row) applies the after-FC2 routing weight in the epilogue,
+    after the complete leaf tree: ``round(round(root) * round(p))`` in the operand dtype, stored
+    widened. Bitwise equal to ``(fc2(...).to(dtype) * probs[:, None].to(dtype)).float()``.
+    """
+    return _gemm(x, down, plan, leaves, False, probs=probs, out=out)
 
 
 def route(indices: torch.Tensor, num_experts: int) -> RoutePlan:

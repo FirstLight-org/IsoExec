@@ -176,10 +176,11 @@ __global__ __launch_bounds__(128) void grouped(
           h = rounded<T>(__fmul_rn(h, probs[row]));
         static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(h);
       } else {
+        float v = after_fc2<T>(d[j], probs, row);
         if (narrow)
-          static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(d[j]);
+          static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(v);
         else
-          static_cast<float *>(output)[int64_t(row) * n + nc] = d[j];
+          static_cast<float *>(output)[int64_t(row) * n + nc] = v;
       }
     }
   }
@@ -259,8 +260,9 @@ void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));          \
     kernel<<<dim3(tiles.size(0) * ((out.size(1) + N - 1) / N)), R * 2, BYTES,  \
              stream>>>(out.data_ptr(), tiles.data_ptr<int>(),                  \
-                       total.data_ptr<int>(), nullptr, out.size(1), x.size(1), \
-                       false, xm, wm);                                         \
+                       total.data_ptr<int>(),                                  \
+                       p.numel() ? p.data_ptr<float>() : nullptr, out.size(1), \
+                       x.size(1), false, xm, wm);                              \
   } while (0)
 #define STRIPED_L(L)                                                           \
   do {                                                                         \
@@ -346,8 +348,9 @@ void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
     C10_CUDA_CHECK(cudaFuncSetAttribute(                                       \
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));          \
     kernel<<<wide_grid, 256, BYTES, stream>>>(                                 \
-        out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(), nullptr, \
-        out.size(1), x.size(1), false, xm, wm);                                \
+        out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(),          \
+        p.numel() ? p.data_ptr<float>() : nullptr, out.size(1), x.size(1),     \
+        false, xm, wm);                                                        \
   } while (0)
       switch (leaves) {
       case 1:
@@ -443,7 +446,7 @@ void launch_gathered(const at::Tensor &x, const at::Tensor &w,
 template <class T, int R, int G, bool COALESCE, bool NARROW = false>
 void launch_single(const at::Tensor &x, const at::Tensor &w,
                    const at::Tensor &tiles, const at::Tensor &total,
-                   at::Tensor &out) {
+                   const at::Tensor &p, at::Tensor &out) {
   CUtensorMap xm, wm;
   uint64_t xd[2] = {64, uint64_t(x.size(0))},
            xs[1] = {uint64_t(x.stride(0) * 2)};
@@ -472,8 +475,8 @@ void launch_single(const at::Tensor &x, const at::Tensor &w,
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
   kernel<<<tiles.size(0) * ((out.size(1) + 64 * G - 1) / (64 * G)), 128, BYTES,
            at::cuda::getCurrentCUDAStream()>>>(
-      out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(), out.size(1),
-      xm, wm);
+      out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(),
+      p.numel() ? p.data_ptr<float>() : nullptr, out.size(1), xm, wm);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -486,14 +489,14 @@ void launch_fc2(const at::Tensor &x, const at::Tensor &w,
   if (leaves == 1 && x.size(1) == 64 && x.size(0) <= w.size(0) * 64) {
     if (out.scalar_type() == at::kFloat) {
       if (x.size(0) <= w.size(0) * 16)
-        launch_single<T, 16, 2, false, false>(x, w, tiles, total, out);
+        launch_single<T, 16, 2, false, false>(x, w, tiles, total, p, out);
       else
-        launch_single<T, 64, 2, true, false>(x, w, tiles, total, out);
+        launch_single<T, 64, 2, true, false>(x, w, tiles, total, p, out);
     } else {
       if (x.size(0) <= w.size(0) * 16)
-        launch_single<T, 16, 2, false, true>(x, w, tiles, total, out);
+        launch_single<T, 16, 2, false, true>(x, w, tiles, total, p, out);
       else
-        launch_single<T, 64, 2, true, true>(x, w, tiles, total, out);
+        launch_single<T, 64, 2, true, true>(x, w, tiles, total, p, out);
     }
     return;
   }
