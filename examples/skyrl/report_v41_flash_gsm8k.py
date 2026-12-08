@@ -65,6 +65,8 @@ CONFIG_DIFFERENCES = (
      + "|".join(map(re.escape, ISOEXEC_WORKER_ENV)) + ")",
      "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the "
      "caches, toolkit and library path it forwards from the node environment); no numerics of the native arm"),
+    (r"trainer\.extra_runtime_env_vars\.V41_3ARM_RUN_ID",
+     "the three-arm harness's per-arm run identifier (time, arm, random suffix); selects nothing"),
     (r"trainer\.extra_runtime_env_vars\.VLLM_PLUGINS",
      "IsoExec loads its own vLLM plugins; native loads every installed plugin except IsoExec's"),
     (r"trainer\.extra_runtime_env_vars\.VLLM_USE_(V2_MODEL_RUNNER|BREAKABLE_CUDAGRAPH|AOT_COMPILE)",
