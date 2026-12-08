@@ -1784,6 +1784,12 @@ def _e4m3_blocks_32x32(w):
     return codes.view(N, K), (e + 127).to(torch.uint8)
 
 
+def _held_codes(holder):
+    """The holder's codes: ``weight``, or on the trainer those derived now from its master and resident scale
+    (``holders.Proj.codes``; a projection whose codes are derived on use holds none)."""
+    return holder.codes() if getattr(holder, "derives_codes", False) else holder.weight
+
+
 def woa_fp8_weight(module, dequant_fn, cfg, groups):
     """wo_a as ``fp8_einsum``'s B operand: (E4M3 [groups, o_lora_rank, 4096], UE8M0 words int32 [groups, o_lora_rank,
     32] MN-major), derived once per weight version (``_cache``). A trainer's holder (its BF16 ``master`` beside the codes)
@@ -1800,7 +1806,7 @@ def woa_fp8_weight(module, dequant_fn, cfg, groups):
     hg = cfg.num_attention_heads // cfg.o_groups
 
     def make():
-        w, scale = wa.weight, getattr(wa, "scale", None)
+        w, scale = _held_codes(wa), getattr(wa, "scale", None)
         if w.dtype == torch.float8_e4m3fn and scale is not None:
             codes, sf = w.detach(), scale.detach().contiguous().view(torch.uint8)
         else:
@@ -1928,7 +1934,7 @@ def woa_weight_deq(module, dequant_fn, cfg, groups):
     weight the straight-through dgrad of ``wo_a`` multiplies with (``W_deq``; the BF16 master itself when the master is
     an FP8 32 x 32 block weight)."""
     wa = module.wo_a
-    w, scale = wa.weight, getattr(wa, "scale", None)
+    w, scale = _held_codes(wa), getattr(wa, "scale", None)
     if w.dtype == torch.float8_e4m3fn and scale is not None:
         codes, sf = w.detach(), scale.detach().contiguous().view(torch.uint8)
     else:

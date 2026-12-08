@@ -10,7 +10,9 @@ native's ``q_dg`` bytes from the ``fp8_einsum`` epilogue) or, given BF16 rows, o
 Weights: a holder that holds the release's encoding (E4M3 ``weight`` and UE8M0 32 x 32 ``scale``, the low-bit
 recipe's loader) is read as stored (``Fp8Weight.from_release``: the codes in place, the scales broadcast to rows); a
 BF16 master that IS an FP8 block weight (the BF16 recipe's exact decode) is encoded once per parameter version by
-``Fp8Weight.from_master``. The GEMM reads values only, so both are the release bytes' projection bit for bit.
+``Fp8Weight.from_master``. The GEMM reads values only, so both are the release bytes' projection bit for bit. A
+trainer holder whose codes are derived on use (``holders.Proj.release_codes``: master and resident scale, no codes)
+is read through ``Proj.codes`` at each call and nothing is cached: the codes live for that call only.
 
 Backward (``_Fp8LinearFn``, the trainer's straight-through estimator): the activation quantizer (``q_fi`` / ``q_dg``) is
 the identity and the weight is ``dequant_fn``'s decoded BF16 value ``W_deq`` (the values the forward multiplied), so
@@ -34,6 +36,16 @@ def holds_release(holder) -> bool:
     return holder.weight.dtype == torch.float8_e4m3fn and getattr(holder, "scale", None) is not None
 
 
+def _derives(holder) -> bool:
+    """The trainer derives the holder's codes on use (``holders.Proj.release_codes``): none are held."""
+    return bool(getattr(holder, "derives_codes", False))
+
+
+def _shape(holder) -> tuple[int, ...]:
+    """The codes' ``[N, K]`` (held, or derived on use: ``holders.Proj.code_shape``)."""
+    return tuple(holder.code_shape) if _derives(holder) else tuple(holder.weight.shape)
+
+
 def _sources(holders):
     return tuple(t for h in holders for t in ((h.weight, h.scale) if holds_release(h) else (h.weight,)))
 
@@ -42,6 +54,13 @@ def _cached_weight(owner, name, holders):
     """The FP8 weight of ``holders`` (row-stacked): the release's codes and scales as held, or the encoding of BF16
     masters; derived once per (id, data_ptr, version) of each source tensor."""
     from isoexec.ops.attention.deepseek_v41_cache_sm100.ops import _cache
+
+    if any(_derives(h) for h in holders):
+        # codes derived on use (the trainer's master and resident scale): this call's, kept by no one
+        with torch.no_grad():
+            parts = [ops.Fp8Weight.from_release(h.codes(), h.scale) if holds_release(h)
+                     else ops.Fp8Weight.from_master(h.weight) for h in holders]
+        return parts[0] if len(parts) == 1 else ops.Fp8Weight.cat_rows(parts)
 
     def make():
         parts = [ops.Fp8Weight.from_release(h.weight, h.scale) if holds_release(h)
@@ -155,6 +174,8 @@ class Fp8Linear:
         layer's backward (one layer's at a time under the trainer's layer recompute), and none outlives a step."""
         if not holds_release(holder):
             return holder.weight
+        if _derives(holder):
+            return holder.values()            # the master itself while it holds the release's values
         with torch.no_grad():
             return ops.decode_release(holder.weight, holder.scale)
 
@@ -163,8 +184,8 @@ class Fp8Linear:
         padded ``weights_proj`` rows is not one: native keeps it BF16), each a whole number of 32-row blocks but the
         last, of one K."""
         return (all(isinstance(h, torch.nn.Module) for h in holders)
-                and all(h.weight.shape[0] % 32 == 0 for h in holders[:-1])
-                and len({h.weight.shape[1] for h in holders}) == 1
+                and all(_shape(h)[0] % 32 == 0 for h in holders[:-1])
+                and len({_shape(h)[1] for h in holders}) == 1
                 and len({holds_release(h) for h in holders}) == 1)
 
     def packed(self, holders, x):
@@ -174,7 +195,7 @@ class Fp8Linear:
             # training: one autograd node per member (the same bits: every output column is its own chain over K)
             return tuple(self(h, x) for h in holders)
         w = _cached_weight(holders[0], "mxfp8_packed", list(holders))
-        return ops.project(x, w, 1, rule="fi").split([h.weight.shape[0] for h in holders], dim=-1)
+        return ops.project(x, w, 1, rule="fi").split([_shape(h)[0] for h in holders], dim=-1)
 
 
 __all__ = ["Fp8Linear", "holds_release", "master"]

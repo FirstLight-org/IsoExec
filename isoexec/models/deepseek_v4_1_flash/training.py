@@ -106,8 +106,9 @@ def _masters(module: torch.nn.Module):
 
 
 #: Projection storages whose codes the trainer does not hold after the load (``Proj.release_codes``): derived on use
-#: from the master and the resident scale. The routed experts' packed E2M1 (FP4); the FP8 projections keep theirs.
-DERIVED_STORAGES = ("fp4",)
+#: from the master and the resident scale. The routed experts' packed E2M1 (FP4) and every trained E4M3 projection
+#: (attention, the shared expert, Engram's); the frozen indexer has no master and keeps its codes.
+DERIVED_STORAGES = ("fp4", "fp8")
 
 
 @torch.no_grad()
