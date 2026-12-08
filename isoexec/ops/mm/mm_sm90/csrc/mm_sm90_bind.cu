@@ -21,8 +21,8 @@ struct Entry {
   int (*stages)();
 };
 
-#define ISOEXEC_MM_SM90_ENTRY(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST) \
-  Entry{ConfigInfo{#name, BM, BN, 64, CM, CN, ISOEXEC_MM_SM90_SN_##S, F32, LV, 0, SW}, &run_##name, &stages_##name},
+#define ISOEXEC_MM_SM90_ENTRY(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST, SX) \
+  Entry{ConfigInfo{#name, BM, BN, 64, CM, CN, ISOEXEC_MM_SM90_SN_##S, F32, LV, 0, SW, SX}, &run_##name, &stages_##name},
 
 static const Entry kTable[] = {ISOEXEC_MM_SM90_ALL(ISOEXEC_MM_SM90_ENTRY)};
 static constexpr int kNumConfigs = sizeof(kTable) / sizeof(kTable[0]);
@@ -111,6 +111,7 @@ static py::dict config_info(int64_t i) {
   d["out_fp32"] = e.info.out_fp32;
   d["levels"] = e.info.levels;
   d["swap"] = e.info.swap;
+  d["stash"] = e.info.stash;
   d["stages"] = e.stages();
   return d;
 }
@@ -119,7 +120,8 @@ static py::dict config_info(int64_t i) {
 // batch l reads columns [l*kseg_off, ...) where kseg_off = a_batch / b_batch elements.
 static void run(int64_t cid, torch::Tensor const& a, torch::Tensor const& w, torch::Tensor& d, int64_t M,
                 int64_t N, int64_t kseg, int64_t L, int64_t ldd, int64_t a_batch, int64_t b_batch, int64_t d_batch,
-                int64_t seg_k_tiles, bool round_leaf, int64_t sm_count, int64_t swizzle, int64_t raster) {
+                int64_t seg_k_tiles, bool round_leaf, int64_t sm_count, int64_t swizzle, int64_t raster,
+                c10::optional<torch::Tensor> const& stash) {
   TORCH_CHECK(cid >= 0 && cid < kNumConfigs, "config index out of range");
   auto const& e = kTable[cid];
   TORCH_CHECK(a.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16, "bf16 operands only");
@@ -127,11 +129,24 @@ static void run(int64_t cid, torch::Tensor const& a, torch::Tensor const& w, tor
               e.info.name);
   TORCH_CHECK(a.stride(1) == 1 && w.stride(1) == 1, "unit inner stride required");
   const at::cuda::CUDAGuard guard(a.device());
+  const int ctas = static_cast<int>(sm_count > 0 ? sm_count : device_sm_count());
+  float* stash_ptr = nullptr;
+  int stash_ctas = 0;
+  if (e.info.stash > 0) {
+    // One slot of `stash` tree levels per CTA, each a block_m x block_n fp32 tile (the CTA's accumulator).
+    const int64_t per_cta = static_cast<int64_t>(e.info.stash) * e.info.block_m * e.info.block_n;
+    TORCH_CHECK(stash.has_value() && stash->scalar_type() == at::kFloat && stash->is_contiguous() &&
+                    stash->device() == a.device(), e.info.name, " needs an fp32 stash on the operands' device");
+    TORCH_CHECK(stash->numel() >= per_cta * ctas, e.info.name, " needs a stash of ", per_cta * ctas, " floats");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(stash->data_ptr()) % 16 == 0, "stash must be 16-byte aligned");
+    stash_ptr = stash->data_ptr<float>();
+    stash_ctas = static_cast<int>(stash->numel() / per_cta);
+  }
   LaunchArgs la{a.data_ptr(), w.data_ptr(), d.data_ptr(), static_cast<int>(M), static_cast<int>(N),
                 static_cast<int>(kseg), static_cast<int>(L), a.stride(0), w.stride(0), ldd, a_batch, b_batch,
                 d_batch, static_cast<int>(seg_k_tiles), round_leaf ? 1 : 0,
-                static_cast<int>(sm_count > 0 ? sm_count : device_sm_count()), static_cast<int>(swizzle),
-                static_cast<int>(raster), at::cuda::getCurrentCUDAStream().stream(), pdl_enabled() ? 1 : 0};
+                ctas, static_cast<int>(swizzle), static_cast<int>(raster), at::cuda::getCurrentCUDAStream().stream(),
+                stash_ptr, stash_ctas, pdl_enabled() ? 1 : 0};
   int rc = e.run(la);
   TORCH_CHECK(rc == 0, "mm_sm90 config ", e.info.name, " refused the launch (code ", rc, ") for M=", M, " N=", N,
               " kseg=", kseg, " L=", L);
@@ -159,7 +174,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("run", &run, py::arg("cid"), py::arg("a"), py::arg("w"), py::arg("d"), py::arg("M"), py::arg("N"),
         py::arg("kseg"), py::arg("L"), py::arg("ldd"), py::arg("a_batch"), py::arg("b_batch"), py::arg("d_batch"),
         py::arg("seg_k_tiles"), py::arg("round_leaf"), py::arg("sm_count"), py::arg("swizzle") = 1,
-        py::arg("raster") = 0);
+        py::arg("raster") = 0,
+        py::arg("stash") = py::none());
   m.def("combine", &combine);
   m.def("sm_count", &device_sm_count);
 }

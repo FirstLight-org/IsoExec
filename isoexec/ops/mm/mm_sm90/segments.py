@@ -170,6 +170,7 @@ class ConfigSpec:
     out_fp32: int
     levels: int
     swap: int = 0     #: 1: tokens on the wgmma N side (block_m tiles weight rows, block_n tokens)
+    stash: int = 0    #: of ``levels``, how many wait in a per-CTA global slot (cooperative tiles only)
 
 
 #: Mirrors csrc/mm_sm90_table.cuh; ops.config_ids() checks every field in both directions.
@@ -225,6 +226,10 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "swpp_64x32_t3_f32": ConfigSpec(64, 32, 1, 1, "pingpong", 1, 3, 1),
     "swpp_64x64_t3_f32": ConfigSpec(64, 64, 1, 1, "pingpong", 1, 3, 1),
     "swco_128x32_t3_f32": ConfigSpec(128, 32, 1, 1, "cooperative", 1, 3, 1),
+    # large-M onchip folds (4/8 segments per CTA): the lowest tree level in registers, the levels above it in a
+    # per-CTA global slot (``stash``)
+    "co_128x128_t2s1_f32": ConfigSpec(128, 128, 1, 1, "cooperative", 1, 2, 0, 1),
+    "co_128x128_t3s2": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3, 0, 2),
 }
 
 

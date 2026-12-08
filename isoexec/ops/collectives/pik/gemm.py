@@ -222,6 +222,12 @@ def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torc
         node_dtype = sm90_node_dtype(m_leaves, leaf_dtype)
         if out.dtype == node_dtype:
             return sm90.leaf_node(x, w, leaf_k, out, leaf_dtype=leaf_dtype)
+        if (out.dtype == torch.bfloat16 and leaf_dtype == torch.float32 and out.is_contiguous()
+                and sm90.choose_root_config(M, N, m_leaves, x.shape[1]) is not None):
+            # TP1 with the whole tree local: the producer stores the bf16 root itself -- the onchip fold rounds
+            # it in its epilogue, or the combine kernel does after a split -- one fp32 -> bf16 RNE of the same
+            # fp32 root the node + copy below rounds, without the fp32 node or the copy.
+            return sm90.leaf_root(x, w, leaf_k, out)
         # The caller holds the ROOT in another dtype (TP1: the whole tree is local and pik/linear.py hands a
         # bf16 root). The producer writes its node where it must, in its own dtype, and the root is rounded
         # once into the caller's buffer: one fp32 -> bf16 RNE, the rounding every other schedule applies

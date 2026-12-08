@@ -24,6 +24,7 @@ __all__ = [
     "UnsupportedShape",
     "config_ids",
     "leaf_node",
+    "leaf_root",
     "leaves",
     "mm",
     "mm_sm90",
@@ -50,7 +51,7 @@ def config_ids() -> dict[str, int]:
         if spec is None:
             raise RuntimeError(f"compiled configuration {name!r} is not planned by segments._CONFIGS; drift")
         got = seg.ConfigSpec(info["block_m"], info["block_n"], info["cluster_m"], info["cluster_n"],
-                             info["schedule"], info["out_fp32"], info["levels"], info["swap"])
+                             info["schedule"], info["out_fp32"], info["levels"], info["swap"], info["stash"])
         if got != spec or info["block_k"] != seg.SEGMENT_ALIGN:
             raise RuntimeError(f"configuration {name!r} is compiled as {got} (block_k {info['block_k']}) "
                                f"but segments.py plans {spec}")
@@ -58,6 +59,11 @@ def config_ids() -> dict[str, int]:
     if missing:
         raise RuntimeError(f"segments._CONFIGS plans {missing}, which the compiled module lacks; drift")
     return ids
+
+
+@lru_cache(None)
+def config_names() -> dict[int, str]:
+    return {i: n for n, i in config_ids().items()}
 
 
 def require_sm90() -> None:
@@ -105,9 +111,40 @@ def device_sm_count() -> int:
     return int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
 
 
+_STASH: dict = {}
+_STASH_RETIRED: list = []
+
+
+def stash_for(name: str, device: torch.device) -> torch.Tensor | None:
+    """The per-CTA global slot of a configuration whose upper tree levels leave the register file: ``stash``
+    levels of one block_m x block_n fp32 tile per CTA, for every CTA of a full-device persistent launch. Its size
+    reads the machine and the tile only -- never M -- so it is allocated on the first eager call and a CUDA graph
+    replays against the same buffer. Scratch only: the bits stored there are reloaded by the thread that stored
+    them, unchanged."""
+    spec = seg._CONFIGS[name]
+    if not spec.stash:
+        return None
+    sm = torch.cuda.get_device_properties(device).multi_processor_count
+    need = spec.stash * spec.block_m * spec.block_n * sm
+    # One buffer per device, like the split workspace above: launches that share it must be stream-ordered
+    # (every pik producer GEMM runs on the caller's stream; see pik/pipeline.py).
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _STASH.get(key)
+    if buf is None or buf.numel() < need:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("mm_sm90 tree stash growth during CUDA capture: warm this configuration eagerly first")
+        if buf is not None:
+            _STASH_RETIRED.append(buf)  # a captured graph may still hold its pointer
+        buf = torch.empty(need, dtype=torch.float32, device=device)
+        _STASH[key] = buf
+    return buf
+
+
 def _launch(cid: int, x: torch.Tensor, w: torch.Tensor, d: torch.Tensor, M: int, N: int, kseg: int, L: int,
-            d_batch: int, seg_k_tiles: int, round_leaf: bool) -> None:
-    extension().run(cid, x, w, d, M, N, kseg, L, N, kseg, kseg, d_batch, seg_k_tiles, round_leaf, _SM_LIMIT)
+            d_batch: int, seg_k_tiles: int, round_leaf: bool, swizzle: int = 1, raster: int = 0) -> None:
+    stash = stash_for(config_names()[cid], x.device)
+    extension().run(cid, x, w, d, M, N, kseg, L, N, kseg, kseg, d_batch, seg_k_tiles, round_leaf, _SM_LIMIT,
+                    swizzle, raster, stash)
 
 
 _WORKSPACE: dict = {}
@@ -286,6 +323,7 @@ SPLIT_PREFIX = "split:"
 
 
 def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -> bool:
+    name = seg.parse_choice(name)[0]
     if name.startswith(SPLIT_PREFIX):
         c = seg._CONFIGS.get(name[len(SPLIT_PREFIX):])
         return c is not None and c.levels == 0 and bool(c.out_fp32) == (leaf_dtype is torch.float32)
@@ -295,12 +333,40 @@ def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -
     return c is not None and bool(c.out_fp32) and (m == 1 or (1 << c.levels) >= m) and whole
 
 
+#: From this many rows on, a rank's FP32 node is produced by one launch over large tiles (``_large_node_plan``):
+#: the chunked-prefill and trainer-scoring sizes. Below it the decode-size rules apply unchanged.
+LARGE_M = 2048
+
+
+def _large_node_plan(M: int, N: int, m: int, leaf_k: int) -> str | None:
+    """The FP32 node of fp32 leaves at M >= LARGE_M (H100 sweeps of the Qwen3.5-35B-A3B / Qwen3.8-27B row-parallel
+    sites, 2026-12-08). Speed only.
+
+    m == 1: the leaf is the node -- one single-chain launch straight into the wire buffer (no workspace, no copy).
+    m == 2: the depth-1 onchip fold, both segments in registers. m == 4: the depth-2 fold on the same tile, its
+    upper level in the per-CTA global stash. Each replaces a batched leaf launch whose m FP32 planes made a round
+    trip through HBM before the combine kernel."""
+    if leaf_k % seg.SEGMENT_ALIGN:
+        return None
+    if m == 1:
+        return "co_128x128_f32@s4r0"
+    if m == 2:
+        return "co_128x128_t1_f32"
+    if m == 4:
+        return "co_128x128_t2s1_f32@s4r0"
+    return None
+
+
 def choose_node_config(M: int, N: int, m: int, K: int = 0, leaf_dtype: torch.dtype = torch.bfloat16) -> str:
     """The NODE plan. Speed only: tuned table first, then a rule from the Qwen3.8 sweeps."""
     leaf_k = K // m if K else 0
     hit = seg.tuned_config("node", (K, N, leaf_k), M) if K else None
     if hit is not None and _node_plan_ok(hit, m, leaf_dtype, leaf_k):
         return hit
+    if leaf_dtype is torch.float32 and M >= LARGE_M and K:
+        big = _large_node_plan(M, N, m, leaf_k)
+        if big is not None:
+            return big
     if m > 1 and K and leaf_k % seg.SEGMENT_ALIGN:
         # partial K blocks: each leaf runs as its own batch
         return SPLIT_PREFIX + (("co_128x128_f32" if M > 64 else "ws_64x64_f32") if leaf_dtype is torch.float32
@@ -353,14 +419,67 @@ def leaf_node(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, 
     if want is torch.bfloat16:
         leaves(x, w, leaf_k, out.view(1, M, N))
         return out
-    name = config or choose_node_config(M, N, m, K, leaf_dtype)
-    if not _node_plan_ok(name, m, leaf_dtype, leaf_k):
-        raise ValueError(f"{name} cannot produce an fp32 node over {m} {leaf_dtype} leaves")
+    choice = config or choose_node_config(M, N, m, K, leaf_dtype)
+    if not _node_plan_ok(choice, m, leaf_dtype, leaf_k):
+        raise ValueError(f"{choice} cannot produce an fp32 node over {m} {leaf_dtype} leaves")
+    name, swz, ras = seg.parse_choice(choice)
     if name.startswith(SPLIT_PREFIX):
         ws = _typed_workspace(m * M * N, leaf_dtype, x.device)
-        _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, ws, M, N, leaf_k, m, M * N, 0, False)
+        _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, ws, M, N, leaf_k, m, M * N, 0, False, swz, ras)
         extension().combine(ws, out, m, M * N, M * N)
         return out
     _launch(config_ids()[name], x, w, out, M, N, K, 1, M * N, leaf_k // seg.SEGMENT_ALIGN if m > 1 else 0,
-            leaf_dtype is torch.bfloat16 and m > 1)
+            leaf_dtype is torch.bfloat16 and m > 1, swz, ras)
+    return out
+
+
+# ------------------------------------------------------------------------------------- pik ROOT (TP1)
+def _root_plan_ok(name: str, m: int, leaf_k: int) -> bool:
+    name = seg.parse_choice(name)[0]
+    if name.startswith(SPLIT_PREFIX):
+        c = seg._CONFIGS.get(name[len(SPLIT_PREFIX):])
+        return c is not None and c.levels == 0 and bool(c.out_fp32)
+    c = seg._CONFIGS.get(name)
+    return (c is not None and not c.out_fp32 and c.swap == 0 and (1 << c.levels) >= m and m > 1
+            and leaf_k % seg.SEGMENT_ALIGN == 0)
+
+
+def choose_root_config(M: int, N: int, m: int, K: int) -> str | None:
+    """The bf16 ROOT plan of fp32 leaves (pik at TP1: the whole tree on one device), or None to leave the call to
+    the FP32 node + rounding copy. Speed only, from the H100 sweeps (2026-12-08) of the Qwen3.5-35B-A3B,
+    Qwen3.8-27B and legacy row-parallel sites at TP1 (m = 8).
+
+    Either one launch -- the onchip fold, its root rounded where the epilogue stores it -- or
+    ``split:<fp32 config>``: the batched leaf launch into a workspace and the combine kernel storing the rounded
+    root, where the fold's one-CTA-per-tile K walk leaves the machine idle (few tiles)."""
+    leaf_k = K // m
+    if m != 8 or leaf_k % seg.SEGMENT_ALIGN:
+        return None
+    tiles = _tiles2(M, N, 128, 128)
+    if tiles >= seg.H100_SM_COUNT * 2:
+        return "co_128x128_t3s2@s4r0"
+    if tiles >= seg.H100_SM_COUNT // 2:
+        return "co_128x128_t3s2"
+    return SPLIT_PREFIX + ("co_128x128_f32" if M > 64 else "ws_64x64_f32")
+
+
+def leaf_root(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, *,
+              config: str | None = None) -> torch.Tensor:
+    """pik ROOT at TP1: ``out = round_bf16(tree over the m fp32 leaves)``, written straight into ``out`` (bf16) --
+    the bits of the fp32 node rounded by a copy (one fp32 -> bf16 RNE of the same root), without the node."""
+    M, K, N, m = _check_leaf_operands(x, w, leaf_k)
+    if out.dtype is not torch.bfloat16 or tuple(out.shape) != (M, N) or not out.is_contiguous():
+        raise ValueError(f"leaf_root writes a contiguous [{M}, {N}] bf16 buffer")
+    if M == 0:
+        return out
+    choice = config or choose_root_config(M, N, m, K)
+    if choice is None or not _root_plan_ok(choice, m, leaf_k):
+        raise UnsupportedShape(f"no bf16 root plan for m={m} leaves of {leaf_k} ({choice})")
+    name, swz, ras = seg.parse_choice(choice)
+    if name.startswith(SPLIT_PREFIX):
+        ws = _typed_workspace(m * M * N, torch.float32, x.device)
+        _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, ws, M, N, leaf_k, m, M * N, 0, False, swz, ras)
+        extension().combine(ws, out, m, M * N, M * N)
+        return out
+    _launch(config_ids()[name], x, w, out, M, N, K, 1, M * N, leaf_k // seg.SEGMENT_ALIGN, False, swz, ras)
     return out

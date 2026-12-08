@@ -37,6 +37,8 @@ struct LaunchArgs {
   int swizzle;       // persistent schedulers: tile swizzle (1, 2, 4, 8) -- tile ORDER only
   int raster;        // persistent schedulers: 0 heuristic, 1 along M, 2 along N -- tile ORDER only
   cudaStream_t stream;
+  float* stash;      // tree levels held in global memory (configs with stash > 0): one slot per CTA
+  int stash_ctas;    // CTAs the stash has room for
   int pdl;           // programmatic dependent launch: the kernel (built with CUTLASS_ENABLE_GDC_FOR_SM90)
                      // waits on its predecessor before touching global memory -- launch SCHEDULE only
 };
@@ -49,6 +51,7 @@ struct ConfigInfo {
   int levels;             // tree depth the onchip fold supports: max segments per CTA = 2^levels
   int stages;
   int swap;               // 1: tokens on the wgmma N side; block_m tiles the weight rows, block_n the tokens
+  int stash;              // of the `levels`, how many wait in a per-CTA global slot instead of registers
 };
 
 using RunFn = int (*)(LaunchArgs const&);
@@ -61,8 +64,11 @@ using RunFn = int (*)(LaunchArgs const&);
 // kStages: pipeline depth; 0 takes every byte of shared memory (one CTA per SM). Fewer stages let
 // several CTAs share an SM, which is what a one-tile-per-CTA decode launch needs.
 template <int BM, int BN, int CM, int CN, class KernelSchedule, class EpilogueSchedule, class ElementD,
-          int kLevels, bool kSwap = false, int kStages = 0>
+          int kLevels, bool kSwap = false, int kStages = 0, int kStash = 0>
 struct Gemm {
+  // A stash slot belongs to one CTA's single in-flight tile: pingpong runs two tiles per CTA at once.
+  static_assert(kStash == 0 || !cute::is_same_v<KernelSchedule, cutlass::gemm::KernelTmaWarpSpecializedPingpong>,
+                "a global tree stash needs one tile in flight per CTA");
   using ElementA = cutlass::bfloat16_t;
   using ElementB = cutlass::bfloat16_t;
   using ElementAcc = float;
@@ -94,7 +100,8 @@ struct Gemm {
                               sizeof(typename CollectiveEpilogue::SharedStorage))>>,
       KernelSchedule>::CollectiveOp;
 
-  using Mainloop = SegTreeMainloop<StockMainloop, kLevels>;
+  using Mainloop = SegTreeMainloop<StockMainloop, kLevels, kStash>;
+  static constexpr int StashFloatsPerCta = kStash * BM * BN;
 
   // Never StreamK: a K split would be a different program. The persistent scheduler only orders tiles.
   using Kernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, Mainloop, CollectiveEpilogue,
@@ -128,6 +135,11 @@ struct Gemm {
     }
     ml.seg_k_tiles = a.seg_k_tiles;
     ml.round_leaf = a.round_leaf;
+    ml.stash = a.stash;
+    ml.stash_ctas = a.stash_ctas;
+    if constexpr (kStash > 0) {
+      if (a.stash == nullptr || a.stash_ctas < a.sm_count) return 6;
+    }
 
     typename Device::Arguments args{cutlass::gemm::GemmUniversalMode::kGemm,
                                     {pm, pn, a.kseg, a.L},
