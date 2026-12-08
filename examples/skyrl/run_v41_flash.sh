@@ -105,10 +105,11 @@ if [[ $mode == native ]]; then
   unset VLLM_ISOEXEC_REGISTERED VLLM_BATCH_INVARIANT VLLM_PLUGINS
   unset VLLM_USE_V2_MODEL_RUNNER VLLM_USE_BREAKABLE_CUDAGRAPH VLLM_USE_AOT_COMPILE
   extra=(--native)
-  arm_overrides=()
+  # Megatron's fused wgrad accumulation in both native precisions (SkyRL 51beca54 runs it without apex and under the
+  # fake quantization's straight-through weights), as IsoExec fuses its own (ISOEXEC_WGRAD_FUSION).
+  arm_overrides=(trainer.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion=true)
   if [[ $native_precision == bf16 ]]; then
     unset SKYRL_DSV41_FAKE_QUANT
-    arm_overrides+=(trainer.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion=true)
   else
     if [[ $native_fake_quant == PLACEHOLDER* && ${#validate[@]} -eq 0 ]]; then
       echo "native_fake_quant is still the placeholder: fill in native SkyRL's SKYRL_DSV41_FAKE_QUANT recipe value" >&2

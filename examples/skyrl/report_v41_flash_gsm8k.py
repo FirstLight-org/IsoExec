@@ -81,8 +81,8 @@ CONFIG_DIFFERENCES = (
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.disable_parameter_transpose_cache",
      "native's transpose-cache option applies to megatron-core's TE layers, which IsoExec does not build"),
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.gradient_accumulation_fusion",
-     "V41_NATIVE_PRECISION=bf16: native runs Megatron's fused wgrad accumulation (APEX), which only the fake "
-     "quantization's straight-through weights forbid; IsoExec fuses its own (ISOEXEC_WGRAD_FUSION)"),
+     "native runs Megatron's fused wgrad accumulation in both precisions (SkyRL 51beca54); IsoExec fuses its own "
+     "(ISOEXEC_WGRAD_FUSION)"),
     (r"trainer\.policy\.megatron_config\.freeze_dsa_indexer",
      "native states its frozen V4.1 indexer explicitly (it trains no indexer loss, so the indexer never gets a "
      "gradient); IsoExec's trained set freezes it as well"),

@@ -131,9 +131,8 @@ def main():
         # - no recomputation: trainer.gradient_checkpointing=false clears the recompute fields in SkyRL's worker,
         #   so the selective list (moe, mhc, layernorm) never applied; the fields say so now;
         # - the router's selection biases frozen (no aux-loss-free bias update), as IsoExec's trained set keeps them;
-        # - gradient accumulation fusion off under fake quantization (its straight-through weights need it off); the
-        #   launcher turns it on for V41_NATIVE_PRECISION=bf16 (APEX fused_weight_gradient_mlp_cuda), as IsoExec fuses
-        #   its own wgrad accumulation (ISOEXEC_WGRAD_FUSION).
+        # - gradient accumulation fusion: the launcher turns it on in both native precisions (SkyRL 51beca54 runs it
+        #   without apex and under fake quantization), as IsoExec fuses its own wgrad accumulation (ISOEXEC_WGRAD_FUSION).
         native = {
             "mtp_num_layers": 0, "moe_grouped_gemm": True, "moe_token_dispatcher_type": "alltoall",
             "transformer_config_kwargs.recompute_granularity": None,
