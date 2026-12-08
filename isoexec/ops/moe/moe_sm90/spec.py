@@ -70,3 +70,36 @@ IMPLS: tuple[ImplSpec, ...] = (
     ),
     ImplSpec(op="moe.shared_expert", impl_id="eager", version=1, supported_archs=_SM90),
 )
+
+
+# ---- Reducer declarations (isoexec/ops/schedule_policy.py). The kernels' cuts must equal these.
+#: FC2's contraction over the intermediate width I: rule 3. ``d_max`` is the placement's leaf count
+#: (``ISOEXEC_PIK_LEAVES``, the largest TP of either side); the WGMMA reducer's exact block is a k16 atom; it
+#: declares no ``min_segment`` (one FP32 accumulator chain per leaf), so G = 1: one segment of I / d_max per
+#: shard, rounded to the operand dtype, adjacent tree over the d_max shards (lower index on the left).
+FC2_REDUCER = {"rule": 3, "block": 16, "min_segment": None, "max_segments": None, "leaf_dtype": "operand"}
+#: The routed k-sum: rule 2 (sum over data-selected coordinates), one segment per selected expert, an FP32
+#: chain in ascending global expert ID (then route slot), the shared expert added after the chain, one final
+#: narrowing (``SM90_COMBINE_ORDER``).
+KSUM_REDUCER = {"rule": 2, "order": SM90_COMBINE_ORDER, "accumulator": "fp32", "shared": "after_chain"}
+
+
+def fc2_policy(intermediate: int, d_max: int):
+    """``schedule_policy`` segments for FC2's K at leaf count ``d_max``."""
+    from isoexec.ops import schedule_policy
+
+    if intermediate % d_max:
+        raise ValueError(f"I={intermediate} does not split into {d_max} leaves")
+    return schedule_policy.reduce(intermediate // d_max, b=FC2_REDUCER["block"],
+                                  min_segment=FC2_REDUCER["min_segment"], max_segments=FC2_REDUCER["max_segments"])
+
+
+def fc2_bound(intermediate_local: int, n_leaves_local: int) -> dict:
+    """What ``ops.fc2`` binds on one rank: ``n_leaves_local`` leaves of ``K_local / n_leaves_local`` columns."""
+    return {"S": intermediate_local // n_leaves_local, "G": 1, "leaves": n_leaves_local}
+
+
+def ksum_policy():
+    from isoexec.ops import schedule_policy
+
+    return schedule_policy.selected()
