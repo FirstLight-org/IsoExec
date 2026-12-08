@@ -14,12 +14,15 @@ from unittest.mock import patch
 
 import torch
 
+from isoexec.ops import schedule_policy
 from isoexec.ops.build_cache import cutlass_revision, require_pinned_cutlass, sm90_build_dir
 
-from isoexec.ops.attention.mla_sm90.spec import PAGE
+from isoexec.ops.attention.mla_sm90 import spec
+from isoexec.ops.attention.mla_sm90.spec import PAGE, PAIR
 
-__all__ = ["MlaSm90Plan", "mla_sm90_fwd", "mla_sm90_plan", "PROFILES", "SEG_TABLE",
-           "EXEC_OVERRIDE_VARIANTS", "profile_digest", "seg_table_digest", "seg_tokens_for"]
+__all__ = ["MlaSm90Plan", "mla_sm90_fwd", "mla_sm90_plan", "PROFILES", "EXEC_OVERRIDE_VARIANTS", "profile_digest",
+           "DECLARED", "occupancy", "schedule_for", "seg_tokens_for", "bind_schedule", "segment_span", "lanes",
+           "num_leaves"]
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "fwd"
 _SOURCES = ("bindings.cpp", "leaf_bf16.cu", "plan.cu", "combine.cu")
@@ -64,26 +67,100 @@ _NO_TARGET = 2**31 - 1
 MAX_TREE_LEAVES = 1024
 EMPTY_LSE = float(torch.tensor(-1e30, dtype=torch.float32) / torch.tensor(1.4426950408889634, dtype=torch.float32))
 
-# Choose a fixed segment size from the joint prefill/decode benchmark grid.
-SEG_TABLE = {
-    (5, 8192): 2048, (5, 10240): 2560, (5, 32768): 2048, (5, 131072): 2048,
-    (10, 8192): 2048, (10, 10240): 2560, (10, 32768): 2048, (10, 131072): 2048,
-    (20, 8192): 2048, (20, 10240): 2560, (20, 32768): 2048, (20, 131072): 2048,
-}
+# --- the schedule: isoexec.ops.schedule_policy at the reducer specification of spec.py ----------------------------
+# Every segment count, segment length and lane count is the policy's, evaluated at spec.py's declarations; no table.
 
 
-def seg_tokens_for(h_q: int, max_seqlen_k: int) -> int:
-    """SEG for a deployment: the smallest max-context class that covers max_seqlen_k (beyond the table: largest)."""
-    classes = sorted({c for (h, c) in SEG_TABLE if h == int(h_q)})
-    if not classes:
-        raise KeyError(f"no SEG table entry for h_q={h_q}")
-    cls = next((c for c in classes if c >= int(max_seqlen_k)), classes[-1])
-    return SEG_TABLE[(int(h_q), cls)]
+def occupancy(model_heads: int, batch: int) -> int:
+    """SMs that one segment of every output of a single-position call occupies: each request has its own
+    ``ceil(heads / 64)`` row blocks, one CTA each. ``model_heads`` is the MODEL's head count, never a rank's."""
+    if batch < 1 or model_heads < 1:
+        raise ValueError(f"occupancy needs batch >= 1 and heads >= 1 (got {batch}, {model_heads})")
+    return batch * -(-model_heads // M_BLOCK)
 
 
-def seg_table_digest() -> str:
-    """Digest of the SEG table, compared at bind time."""
-    return hashlib.sha256(repr(sorted(SEG_TABLE.items())).encode()).hexdigest()[:16]
+#: ``target_batch=DECLARED``: take the deployment's declaration (``spec.TARGET_BATCH``, which may be ``None``).
+DECLARED = "declared"
+
+
+def lanes() -> int:
+    """L: the interleaved lanes of every segment, ``schedule_policy.lanes(spec.LANE_ACCUMULATORS)``."""
+    return schedule_policy.lanes(spec.LANE_ACCUMULATORS)
+
+
+def lane_pairs() -> int:
+    """C: pairs per lane block, ``spec.LANE_BLOCK // spec.PAIR``."""
+    if spec.LANE_BLOCK % PAIR or spec.LANE_BLOCK < PAIR:
+        raise ValueError(f"LANE_BLOCK {spec.LANE_BLOCK} is not whole pairs")
+    return spec.LANE_BLOCK // PAIR
+
+
+def schedule_for(max_context: int, *, target_batch: int | None | str = DECLARED,
+                 model_heads: int | None = None) -> schedule_policy.Segments:
+    """Rule 3 on the key axis: ``G = pow2floor(min(p, max_segments, n // min_segment))`` segments of
+    ``S = 128 * ceil(n / (128 * G))`` keys, adjacent tree, n = ``max_context``, b = ``spec.PAIR``.
+    ``target_batch`` None: p = 1 (throughput). Left out: the deployment's declaration (``spec.TARGET_BATCH``)."""
+    if isinstance(target_batch, str):
+        if target_batch != DECLARED:
+            raise ValueError(f"target_batch must be a batch, None or DECLARED (got {target_batch!r})")
+        target_batch = spec.TARGET_BATCH
+    model_heads = spec.MODEL_HEADS if model_heads is None else model_heads
+    occupied = None if target_batch is None else occupancy(model_heads, target_batch)
+    p = schedule_policy.workers(spec.DEVICE_SMS, occupied)
+    return schedule_policy.reduce(int(max_context), b=spec.LANE_BLOCK, min_segment=spec.SOFTMAX_SHORTEST_SEGMENT, p=p,
+                                  max_segments=spec.MAX_SEGMENTS)
+
+
+def seg_tokens_for(h_q: int, max_seqlen_k: int, *, target_batch: int | None | str = DECLARED,
+                   model_heads: int | None = None) -> int:
+    """SEG for a deployment whose longest context is ``max_seqlen_k``: ``schedule_for(...).S``. ``h_q`` (a rank's
+    heads) is not read: a tensor-parallel degree must not reach the span."""
+    if int(h_q) < 1:
+        raise ValueError(f"h_q must be positive (got {h_q})")
+    return schedule_for(max_seqlen_k, target_batch=target_batch, model_heads=model_heads).S
+
+
+#: The recipe's (span, lanes), evaluated ONCE when the schedule is bound (import, or bind_schedule after a
+#: declaration changed). Per-call paths read it and never call the policy.
+_BOUND: list[int] = []
+
+
+def bind_schedule() -> int:
+    """Evaluate the policy at spec.py's declarations and bind (S, L); returns S."""
+    S, L, C = seg_tokens_for(spec.MODEL_HEADS, spec.LONGEST_CONTEXT), lanes(), lane_pairs()
+    if S % (PAIR * C) or S < PAIR * C * L:
+        raise ValueError(f"segment span {S} is not whole lane blocks of {PAIR * C} keys, at least {L}")
+    _BOUND[:] = [S, L, C]
+    return S
+
+
+def segment_span() -> int:
+    """The recipe's segment span: the policy's S at spec.py's declarations, as bound."""
+    return _BOUND[0]
+
+
+def bound_lanes() -> int:
+    """The recipe's lane count L, as bound."""
+    return _BOUND[1]
+
+
+def bound_lane_pairs() -> int:
+    """The recipe's lane block C (pairs), as bound."""
+    return _BOUND[2]
+
+
+bind_schedule()
+
+
+def num_leaves(p, seg: int, L: int, C: int = 1):
+    """Leaves of a row at logical position p >= 0 (csrc/fwd/params.h num_leaves): segments of seg keys, each
+    split into L interleaved lanes of C-pair lane blocks; a lane with no block is no leaf. Works on numpy arrays."""
+    import numpy as np
+
+    nseg = p // seg + 1
+    rest = (p + PAIR) // PAIR - (nseg - 1) * (seg // PAIR)
+    n = (nseg - 1) * L + np.minimum(L, (rest + C - 1) // C)
+    return int(n) if isinstance(p, int) else n
 
 
 _COMMON_CUDA_FLAGS = (
@@ -180,6 +257,8 @@ class MlaSm90Plan:
     scratch: torch.Tensor  # int32 [9*mb_cap + 3*workers]: the plan kernel's records, cost order and worker heap
     h_q: int
     seg_tokens: int
+    lanes: int
+    lane_pairs: int
     num_seqs: int
     max_seqlen_q: int
     slot_cap: int
@@ -206,16 +285,24 @@ class MlaSm90Plan:
                                f"slot_cap={self.slot_cap}, combine_cap={self.combine_cap}")
 
 
-def _exact_sizes(cu_seqlens_q, seqused_k, seg, h_q):
-    """Worst-case (one item per segment) item, slot and combine-row counts from host copies of the lengths."""
+def _exact_sizes(cu_seqlens_q, seqused_k, seg, h_q, L, host_lens=None, C=1):
+    """Worst-case (one item per leaf) item, slot and combine-row counts from host copies of the lengths.
+
+    ``host_lens = (q_lens, k_lens)``: the caller's host integers (no device-to-host copy, no synchronization)."""
     import numpy as np
 
-    # One device-to-host copy for both length arrays (numpy from here: the arrays are small and torch's per-op
-    # overhead would dominate the plan)
-    both = torch.cat((cu_seqlens_q.reshape(-1).to(torch.int64), seqused_k.reshape(-1).to(torch.int64))).cpu().numpy()
     b = int(seqused_k.shape[0])
-    cu, s = both[:b + 1], both[b + 1:]
-    q_len = cu[1:] - cu[:-1]
+    if host_lens is not None:
+        q_len = np.asarray(host_lens[0], dtype=np.int64)
+        s = np.asarray(host_lens[1], dtype=np.int64)
+        if q_len.shape != (b,) or s.shape != (b,):
+            raise ValueError("host_lens must hold one query length and one key length per request")
+    else:
+        # One device-to-host copy for both length arrays (numpy from here: the arrays are small and torch's per-op
+        # overhead would dominate the plan)
+        both = torch.cat((cu_seqlens_q.reshape(-1).to(torch.int64), seqused_k.reshape(-1).to(torch.int64))).cpu().numpy()
+        cu, s = both[:b + 1], both[b + 1:]
+        q_len = cu[1:] - cu[:-1]
     rows = q_len * h_q
     may_empty = bool((np.minimum(np.maximum(q_len - s, 0), q_len) > 0).any())
     nmb = (rows + M_BLOCK - 1) // M_BLOCK
@@ -230,14 +317,15 @@ def _exact_sizes(cu_seqlens_q, seqused_k, seg, h_q):
     p0 = base + fr // h_q
     p1 = base + (fr + nrows - 1) // h_q
     live = p1 >= 0
-    nmax = np.where(live, p1 // seg + 1, 0)
+    nmax = np.where(live, num_leaves(np.maximum(p1, 0), seg, L, C), 0)
     split = live & (nmax > 1)
     items = int(nmax[live].sum())
     slots = int((nrows * nmax)[split].sum())
-    lo = np.maximum(np.maximum((seg - base) * h_q, 0), fr)
+    multi = 2 * PAGE * C if L > 1 else seg  # a row has more than one leaf iff p >= multi
+    lo = np.maximum(np.maximum((multi - base) * h_q, 0), fr)
     rows_split = np.maximum(fr + nrows - lo, 0)
     combine = int(rows_split[split].sum())
-    mandatory = split & ~((p0 >= 0) & (p0 // seg == p1 // seg))
+    mandatory = split & ~((p0 >= 0) & (num_leaves(np.maximum(p0, 0), seg, L, C) == nmax))
     max_n = int(nmax[live].max()) if bool(live.any()) else 1
     return (total_mb, items, slots, combine, int((nrows * nmax)[mandatory].sum()),
             int(rows_split[mandatory].sum()), max_n, may_empty)
@@ -248,12 +336,28 @@ def _slot_budget() -> int:
     return int(os.environ.get("ISOEXEC_MLA_SM90_PARTIAL_BYTES", 1 << 30)) // (PARTIAL_WIDTH * 4)
 
 
+def _check_lanes(seg: int, lanes: int | None) -> int:
+    L = bound_lanes() if lanes is None else int(lanes)
+    C = bound_lane_pairs()
+    if L < 1 or L & (L - 1) or seg % (PAIR * C) or seg < PAIR * C * L:
+        raise ValueError(f"lanes must be a power of two and seg_tokens whole lane blocks of {PAIR * C} keys, "
+                         f"at least one per lane (seg {seg}, lanes {L})")
+    if (L, C) != (1, 1):
+        raise ValueError(f"the SM90 leaf program runs one lane of pairs (spec.LANE_ACCUMULATORS = None, LANE_BLOCK = "
+                         f"PAIR); lanes {L} x {C} pairs is not built")
+    return L
+
+
 def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capacity=None,
-                  exec_override=None) -> MlaSm90Plan:
-    """Build deterministic MLA work and combine plans from packed sequence lengths."""
+                  exec_override=None, lanes=None, host_lens=None) -> MlaSm90Plan:
+    """Build deterministic MLA work and combine plans from packed sequence lengths.
+
+    ``lanes`` is numerical (default: the bound recipe's, ``bound_lanes()``); only tests pass another."""
     seg = int(seg_tokens)
     if seg <= 0 or seg % 128:
         raise ValueError("seg_tokens must be a positive multiple of 128")
+    L = _check_lanes(seg, lanes)
+    C = bound_lane_pairs()
     h_q = int(h_q)
     max_seqlen_q = int(max_seqlen_q)
     ov = dict(exec_override or {})
@@ -279,7 +383,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
     budget = _slot_budget()
     if capacity is None:
         mblocks, items, slots, combine, mand_slots, mand_comb, max_n, may_empty = _exact_sizes(
-            cu_seqlens_q, seqused_k, seg, h_q)
+            cu_seqlens_q, seqused_k, seg, h_q, L, host_lens, C)
         exact = True
         workers = workers if workers_override is not None else max(1, min(workers, items))
         if granularity == GRANULARITY["auto"] and mblocks >= _SNAKE_ITEMS_PER_WORKER * workers:
@@ -294,7 +398,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
         tokens = int(cap.get("num_tokens", b * max_seqlen_q))
         rows = tokens * h_q
         mblocks = min(b * math.ceil(max_seqlen_q * h_q / M_BLOCK), math.ceil(rows / M_BLOCK) + b)
-        n_bound = max(1, math.ceil(max_k / seg))
+        n_bound = max(1, num_leaves(max(max_k - 1, 0), seg, L, C))
         items = int(cap.get("items", mblocks * n_bound))
         # A decode step's row block is one token (no m_block padding); longer queries pad up to 64 rows per block
         slots = int(cap.get("slots", (rows + (M_BLOCK * b if max_seqlen_q > 1 else 0)) * n_bound if n_bound > 1 else 0))
@@ -317,7 +421,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
         combine_rows=torch.zeros(combine, 4, dtype=torch.int32, device=dev),
         counts=torch.zeros(8, dtype=torch.int32, device=dev),
         scratch=torch.zeros(9 * max(mblocks, 1) + 3 * workers, dtype=torch.int32, device=dev),
-        h_q=h_q, seg_tokens=seg, num_seqs=b, max_seqlen_q=max_seqlen_q, slot_cap=slots, max_n=max_n,
+        h_q=h_q, seg_tokens=seg, lanes=L, lane_pairs=C, num_seqs=b, max_seqlen_q=max_seqlen_q, slot_cap=slots, max_n=max_n,
         workers=workers, exact=exact,
         combine_config=combine_config, debug_flags=debug_flags, may_empty=may_empty,
     )
@@ -326,7 +430,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
         if 2 * b + 1 > _PLAN_SMEM_INTS:
             raise ValueError(f"{b} requests exceed the plan kernel's shared-memory staging ({_PLAN_SMEM_INTS} ints)")
         smem_ints = min(2 * b + 1 + 9 * max(mblocks, 1) + 3 * workers, _PLAN_SMEM_INTS)
-        cost_cap = (max_n * seg + PAGE - 1) // PAGE + item_overhead + max_n * fold_overhead
+        cost_cap = (-(-max_n // L) * seg + PAGE - 1) // PAGE + item_overhead + max_n * fold_overhead
         extension().plan(_i32(cu_seqlens_q), _i32(seqused_k), plan.items, plan.heads, plan.combine_rows, plan.counts,
                          plan.scratch, h_q, seg, workers, granularity, 0, item_overhead, fold_overhead, slots,
                          max(mblocks, 1), cost_cap, reverse, smem_ints)
@@ -357,7 +461,7 @@ def _aligned(t: torch.Tensor) -> torch.Tensor:
 
 
 def mla_sm90_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale, seg_tokens, max_seqlen_q,
-                 plan=None, out=None, exec_override=None):
+                 plan=None, out=None, exec_override=None, lanes=None):
     """Deterministic absorbed-MLA forward."""
     if q.dim() != 3 or q.shape[-1] != HEAD_DIM_K or q.dtype != torch.bfloat16:
         raise ValueError(f"q must be bf16 [T, h_q, {HEAD_DIM_K}], got {tuple(q.shape)} {q.dtype}")
@@ -376,8 +480,11 @@ def mla_sm90_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scal
             raise ValueError("out[1] must be contiguous float32 [T, h_q]")
     if t == 0 or int(seqused_k.shape[0]) == 0:
         return o, lse
+    L = _check_lanes(seg, lanes)
     if exec_override is not None or plan is None:
-        plan = mla_sm90_plan(cu_seqlens_q, seqused_k, seg, h_q, max_seqlen_q, exec_override=exec_override)
+        plan = mla_sm90_plan(cu_seqlens_q, seqused_k, seg, h_q, max_seqlen_q, exec_override=exec_override, lanes=L)
+    if plan.lanes != L or plan.lane_pairs != bound_lane_pairs():
+        raise ValueError(f"plan lanes {plan.lanes} != call lanes {L}")
     if plan.h_q != h_q or plan.seg_tokens != seg or plan.num_seqs != int(seqused_k.shape[0]):
         raise ValueError(f"plan (h_q={plan.h_q}, seg={plan.seg_tokens}, B={plan.num_seqs}) does not match the call "
                          f"(h_q={h_q}, seg={seg}, B={int(seqused_k.shape[0])})")

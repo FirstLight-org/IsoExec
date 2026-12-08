@@ -51,13 +51,16 @@ def test_op_forward_is_the_documented_composition(lens):
     from isoexec.ops.attention.mla_sm90.ops import mla_sm90_attention
 
     ts = _inputs(lens)
-    y = mla_sm90_attention(*ts, seq_lens=lens, scale=SCALE, seg_tokens=512)
+    from isoexec.ops.attention.mla_sm90.fwd import segment_span
+
+    seg = segment_span()
+    y = mla_sm90_attention(*ts, seq_lens=lens, scale=SCALE, seg_tokens=seg)
     qn, qp, c, kp, wk, wv = ts
     cache, table = pack_latent(c, kp, lens, 64)
     L = torch.tensor(lens, device="cuda", dtype=torch.int32)
     cu = torch.cat((L.new_zeros(1), L.cumsum(0, dtype=torch.int32)))
     out, _ = kernel_fwd(torch.cat((absorb_query(qn, wk), qp), -1).contiguous(), cache.unsqueeze(2), table, cu, L,
-                        SCALE, 512, max(lens))
+                        SCALE, seg, max(lens))
     assert bitwise_equal(y, unabsorb_output(out, wv))
 
 
@@ -75,7 +78,9 @@ def test_op_gradients_exist_and_are_finite():
 
     lens = [600, 5]
     leaves = [t.requires_grad_(True) for t in _inputs(lens, seed=3)]
-    y = mla_sm90_attention(*leaves, seq_lens=lens, scale=SCALE, seg_tokens=256)
+    from isoexec.ops.attention.mla_sm90.fwd import segment_span
+
+    y = mla_sm90_attention(*leaves, seq_lens=lens, scale=SCALE, seg_tokens=segment_span())
     y.float().square().mean().backward()
     for t in leaves:
         assert t.grad is not None and t.grad.dtype == t.dtype

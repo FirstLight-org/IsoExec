@@ -70,6 +70,8 @@ def schedule_record() -> dict[str, Any]:
     from isoexec.ops.attention.gqa_sm100 import spec as gqa_spec
     from isoexec.ops.attention.mla_sm100 import fwd as mla
     from isoexec.ops.attention.mla_sm100 import spec as mla_spec
+    from isoexec.ops.attention.mla_sm90 import fwd as mla90
+    from isoexec.ops.attention.mla_sm90 import spec as mla90_spec
     from isoexec.ops.mm.mm_sm100 import segments as mm_segments
 
     return {
@@ -90,6 +92,15 @@ def schedule_record() -> dict[str, Any]:
             "longest_context": mla_spec.LONGEST_CONTEXT,
             "model_heads": mla_spec.MODEL_HEADS,
             "seg_tokens": mla.segment_span(),
+        },
+        # SM90 absorbed MLA: the span and the lanes every segment is cut into (mla_sm90/spec.py, fwd.bind_schedule)
+        "mla_sm90": {
+            "target_batch": mla90_spec.TARGET_BATCH,
+            "longest_context": mla90_spec.LONGEST_CONTEXT,
+            "model_heads": mla90_spec.MODEL_HEADS,
+            "seg_tokens": mla90.segment_span(),
+            "lanes": mla90.bound_lanes(),
+            "lane_block": mla90_spec.LANE_BLOCK,
         },
     }
 
