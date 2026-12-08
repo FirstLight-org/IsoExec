@@ -1,0 +1,68 @@
+[
+ {
+  "pass": "pass:seqs:2:isoexec",
+  "forwards": 32,
+  "wall_ms_per_fwd": 107.9662468125,
+  "busy_ms_per_fwd": 50.64938003125,
+  "idle_share": 0.5308776443881535,
+  "kernels_per_fwd": 957.0,
+  "cupti_syncs_per_fwd": 2.0625,
+  "sync_api_calls_per_fwd": 2.0625,
+  "d2h_copies_per_fwd": 1.0
+ },
+ {
+  "pass": "pass:seqs:2:isoexec",
+  "forwards": 32,
+  "wall_ms_per_fwd": 52.03679746875,
+  "busy_ms_per_fwd": 50.58303978125,
+  "idle_share": 0.027937109088487566,
+  "kernels_per_fwd": 957.0,
+  "cupti_syncs_per_fwd": 2.0,
+  "sync_api_calls_per_fwd": 2.0,
+  "d2h_copies_per_fwd": 1.0
+ },
+ {
+  "pass": "pass:seqs:2:isoexec",
+  "forwards": 32,
+  "wall_ms_per_fwd": 51.94938734375,
+  "busy_ms_per_fwd": 50.65038365625,
+  "idle_share": 0.02500517819208281,
+  "kernels_per_fwd": 957.0,
+  "cupti_syncs_per_fwd": 2.0,
+  "sync_api_calls_per_fwd": 2.0,
+  "d2h_copies_per_fwd": 1.0
+ },
+ {
+  "pass": "pass:seqs:8:isoexec",
+  "forwards": 8,
+  "wall_ms_per_fwd": 174.427794125,
+  "busy_ms_per_fwd": 173.20574925,
+  "idle_share": 0.007006021495199577,
+  "kernels_per_fwd": 946.25,
+  "cupti_syncs_per_fwd": 2.0,
+  "sync_api_calls_per_fwd": 2.0,
+  "d2h_copies_per_fwd": 1.0
+ },
+ {
+  "pass": "pass:seqs:8:isoexec",
+  "forwards": 8,
+  "wall_ms_per_fwd": 174.88363925,
+  "busy_ms_per_fwd": 174.081350875,
+  "idle_share": 0.004587555350750172,
+  "kernels_per_fwd": 946.25,
+  "cupti_syncs_per_fwd": 2.0,
+  "sync_api_calls_per_fwd": 2.0,
+  "d2h_copies_per_fwd": 1.0
+ },
+ {
+  "pass": "pass:seqs:8:isoexec",
+  "forwards": 8,
+  "wall_ms_per_fwd": 174.360894125,
+  "busy_ms_per_fwd": 173.487433625,
+  "idle_share": 0.005009497710959265,
+  "kernels_per_fwd": 946.25,
+  "cupti_syncs_per_fwd": 2.0,
+  "sync_api_calls_per_fwd": 2.0,
+  "d2h_copies_per_fwd": 1.0
+ }
+]

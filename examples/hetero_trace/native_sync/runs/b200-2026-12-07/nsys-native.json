@@ -1,0 +1,134 @@
+[
+ {
+  "pass": "pass:seqs:2:stock",
+  "forwards": 32,
+  "wall_ms_per_fwd": 297.4167621875,
+  "busy_ms_per_fwd": 50.62813734375,
+  "idle_share": 0.8297737593154464,
+  "kernels_per_fwd": 2964.875,
+  "cupti_syncs_per_fwd": 195.8125,
+  "sync_api_calls_per_fwd": 195.8125,
+  "d2h_copies_per_fwd": 194.0
+ },
+ {
+  "pass": "pass:seqs:2:nosync",
+  "forwards": 32,
+  "wall_ms_per_fwd": 150.59460846875,
+  "busy_ms_per_fwd": 49.6066885625,
+  "idle_share": 0.6705945248179723,
+  "kernels_per_fwd": 2577.0,
+  "cupti_syncs_per_fwd": 3.0,
+  "sync_api_calls_per_fwd": 3.0,
+  "d2h_copies_per_fwd": 2.0
+ },
+ {
+  "pass": "pass:seqs:2:stock",
+  "forwards": 32,
+  "wall_ms_per_fwd": 170.69932128125,
+  "busy_ms_per_fwd": 50.55368153125,
+  "idle_share": 0.7038436875331446,
+  "kernels_per_fwd": 2961.0,
+  "cupti_syncs_per_fwd": 195.0,
+  "sync_api_calls_per_fwd": 195.0,
+  "d2h_copies_per_fwd": 194.0
+ },
+ {
+  "pass": "pass:seqs:2:nosync",
+  "forwards": 32,
+  "wall_ms_per_fwd": 151.04342328125,
+  "busy_ms_per_fwd": 49.59758740625,
+  "idle_share": 0.671633585039337,
+  "kernels_per_fwd": 2577.0,
+  "cupti_syncs_per_fwd": 3.0,
+  "sync_api_calls_per_fwd": 3.0,
+  "d2h_copies_per_fwd": 2.0
+ },
+ {
+  "pass": "pass:seqs:2:nosync",
+  "forwards": 32,
+  "wall_ms_per_fwd": 150.397166375,
+  "busy_ms_per_fwd": 49.59844275,
+  "idle_share": 0.6702169067046693,
+  "kernels_per_fwd": 2577.0,
+  "cupti_syncs_per_fwd": 3.0,
+  "sync_api_calls_per_fwd": 3.0,
+  "d2h_copies_per_fwd": 2.0
+ },
+ {
+  "pass": "pass:seqs:2:stock",
+  "forwards": 32,
+  "wall_ms_per_fwd": 170.8504669375,
+  "busy_ms_per_fwd": 50.51116021875,
+  "idle_share": 0.7043545673350262,
+  "kernels_per_fwd": 2961.0,
+  "cupti_syncs_per_fwd": 195.0,
+  "sync_api_calls_per_fwd": 195.0,
+  "d2h_copies_per_fwd": 194.0
+ },
+ {
+  "pass": "pass:seqs:8:stock",
+  "forwards": 8,
+  "wall_ms_per_fwd": 258.3767925,
+  "busy_ms_per_fwd": 175.772837875,
+  "idle_share": 0.31970346030594055,
+  "kernels_per_fwd": 2962.25,
+  "cupti_syncs_per_fwd": 195.0,
+  "sync_api_calls_per_fwd": 195.0,
+  "d2h_copies_per_fwd": 194.0
+ },
+ {
+  "pass": "pass:seqs:8:nosync",
+  "forwards": 8,
+  "wall_ms_per_fwd": 200.38304175,
+  "busy_ms_per_fwd": 183.54491625,
+  "idle_share": 0.08402969309652175,
+  "kernels_per_fwd": 2578.25,
+  "cupti_syncs_per_fwd": 3.0,
+  "sync_api_calls_per_fwd": 3.0,
+  "d2h_copies_per_fwd": 2.0
+ },
+ {
+  "pass": "pass:seqs:8:stock",
+  "forwards": 8,
+  "wall_ms_per_fwd": 237.950743,
+  "busy_ms_per_fwd": 176.35302325,
+  "idle_share": 0.25886752431783755,
+  "kernels_per_fwd": 2962.25,
+  "cupti_syncs_per_fwd": 195.0,
+  "sync_api_calls_per_fwd": 195.0,
+  "d2h_copies_per_fwd": 194.0
+ },
+ {
+  "pass": "pass:seqs:8:nosync",
+  "forwards": 8,
+  "wall_ms_per_fwd": 196.210343625,
+  "busy_ms_per_fwd": 185.423657125,
+  "idle_share": 0.054975116503621635,
+  "kernels_per_fwd": 2578.25,
+  "cupti_syncs_per_fwd": 3.0,
+  "sync_api_calls_per_fwd": 3.0,
+  "d2h_copies_per_fwd": 2.0
+ },
+ {
+  "pass": "pass:seqs:8:nosync",
+  "forwards": 8,
+  "wall_ms_per_fwd": 194.720955625,
+  "busy_ms_per_fwd": 186.179263125,
+  "idle_share": 0.043866323850884736,
+  "kernels_per_fwd": 2578.25,
+  "cupti_syncs_per_fwd": 3.0,
+  "sync_api_calls_per_fwd": 3.0,
+  "d2h_copies_per_fwd": 2.0
+ },
+ {
+  "pass": "pass:seqs:8:stock",
+  "forwards": 8,
+  "wall_ms_per_fwd": 238.2699715,
+  "busy_ms_per_fwd": 178.21282225,
+  "idle_share": 0.2520550486153057,
+  "kernels_per_fwd": 2962.25,
+  "cupti_syncs_per_fwd": 195.0,
+  "sync_api_calls_per_fwd": 195.0,
+  "d2h_copies_per_fwd": 194.0
+ }
+]
