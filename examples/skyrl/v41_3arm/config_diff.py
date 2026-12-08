@@ -167,7 +167,7 @@ def flash_provenance(run: Path) -> dict:
             src = dig(n, f"sources.{module}") or {}
             out[f"prov.nodes.{host}.{module}"] = [src.get("commit"), src.get("dirty")]
         out[f"prov.nodes.{host}.venv_record"] = dig(n, "venv_record.summary")
-        out[f"prov.nodes.{host}.checkpoint_problems"] = len(dig(n, "checkpoint_verified.problems", None) or []) \
+        out[f"prov.nodes.{host}.checkpoint_problems"] = len(dig(n, "checkpoint_verified.problems") or []) \
             if n.get("checkpoint_verified") is not None else None
     return out
 
