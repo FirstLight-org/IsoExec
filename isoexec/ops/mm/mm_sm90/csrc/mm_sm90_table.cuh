@@ -90,13 +90,28 @@
   X(pp_64x128_t1_f32, 64, 128, 1, 1, PP, float, 1, 1, 0, 0)                   \
   X(co_128x128_t1_f32, 128, 128, 1, 1, CO, float, 1, 1, 0, 0)
 
-#define ISOEXEC_MM_SM90_NTU 13
+// decode-M fp32 node tiles: narrow weight-row tiles with a bounded pipeline, so that a small-M rank fills every
+// SM with whole-K tiles (no cross-CTA reduction; same chains, same fold): t3 serves 1, 2, 4 and 8 leaves
+#define ISOEXEC_MM_SM90_TU13(X)                                               \
+  X(ws_64x16_s8_t3_f32, 64, 16, 1, 1, WS, float, 1, 3, 0, 8)                  \
+  X(ws_64x32_s8_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 0, 8)
+
+#define ISOEXEC_MM_SM90_TU14(X)                                               \
+  X(sw_64x64_s6_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 1, 6)                  \
+  X(sw_64x48_s6_t3_f32, 64, 48, 1, 1, WS, float, 1, 3, 1, 6)
+
+#define ISOEXEC_MM_SM90_TU15(X)                                               \
+  X(sw_64x16_s16_t3_f32, 64, 16, 1, 1, WS, float, 1, 3, 1, 16)                \
+  X(sw_64x32_s12_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 1, 12)                \
+  X(sw_64x64_s8_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 1, 8)
+
+#define ISOEXEC_MM_SM90_NTU 16
 
 #define ISOEXEC_MM_SM90_ALL(X)                                   \
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \
   ISOEXEC_MM_SM90_TU8(X) ISOEXEC_MM_SM90_TU9(X) ISOEXEC_MM_SM90_TU10(X) ISOEXEC_MM_SM90_TU11(X) \
-  ISOEXEC_MM_SM90_TU12(X)
+  ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X)
 
 #define ISOEXEC_MM_SM90_KS_WS cutlass::gemm::KernelTmaWarpSpecialized
 #define ISOEXEC_MM_SM90_ES_WS cutlass::epilogue::TmaWarpSpecialized

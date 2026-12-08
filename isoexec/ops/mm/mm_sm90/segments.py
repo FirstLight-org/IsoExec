@@ -225,6 +225,14 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "swpp_64x32_t3_f32": ConfigSpec(64, 32, 1, 1, "pingpong", 1, 3, 1),
     "swpp_64x64_t3_f32": ConfigSpec(64, 64, 1, 1, "pingpong", 1, 3, 1),
     "swco_128x32_t3_f32": ConfigSpec(128, 32, 1, 1, "cooperative", 1, 3, 1),
+    # decode-M fp32 node tiles (narrow weight-row tiles, bounded pipeline)
+    "ws_64x16_s8_t3_f32": ConfigSpec(64, 16, 1, 1, "ws", 1, 3),
+    "ws_64x32_s8_t3_f32": ConfigSpec(64, 32, 1, 1, "ws", 1, 3),
+    "sw_64x64_s6_t3_f32": ConfigSpec(64, 64, 1, 1, "ws", 1, 3, 1),
+    "sw_64x48_s6_t3_f32": ConfigSpec(64, 48, 1, 1, "ws", 1, 3, 1),
+    "sw_64x16_s16_t3_f32": ConfigSpec(64, 16, 1, 1, "ws", 1, 3, 1),
+    "sw_64x32_s12_t3_f32": ConfigSpec(64, 32, 1, 1, "ws", 1, 3, 1),
+    "sw_64x64_s8_t3_f32": ConfigSpec(64, 64, 1, 1, "ws", 1, 3, 1),
 }
 
 
@@ -264,7 +272,7 @@ def tuned_table() -> dict:
         return {}
     t = json.loads(TUNED_PATH.read_text())
     out = {}
-    for kind in ("mm", "leaves", "node"):
+    for kind in ("mm", "leaves", "node", "node_f32"):
         for key, rows in t.get(kind, {}).items():
             rows = [(int(m), name) for m, name, *_ in rows
                     if parse_choice(name)[0].split(":")[-1] in _CONFIGS]  # "split:<config>": a node plan
@@ -283,15 +291,16 @@ def parse_choice(choice: str) -> tuple[str, int, int]:
     return name, int(s), int(r)
 
 
-def tuned_config(kind: str, key: tuple, M: int) -> str | None:
-    """The tuned configuration at the smallest measured M >= M (the largest measured M above the grid)."""
+def tuned_config(kind: str, key: tuple, M: int, *, beyond: bool = True) -> str | None:
+    """The tuned configuration at the smallest measured M >= M (the largest measured M above the grid, unless
+    ``beyond`` is False: then an M above the grid has no tuned answer)."""
     rows = tuned_table().get((kind, *key))
     if not rows:
         return None
     for m, name in rows:
         if M <= m:
             return name
-    return rows[-1][1]
+    return rows[-1][1] if beyond else None
 
 
 def choose_s1_config(M: int, N: int, K: int) -> str:
