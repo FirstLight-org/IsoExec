@@ -36,6 +36,10 @@ CACHE = Path(os.environ.get("V41_3ARM_ROOT", HERE)) / "cache" / "provenance"
 # any other modified or missing file is a problem (a final arm refuses it).
 ACCEPTED_MODIFIED = {
     "flashinfer_python-0.7.2.post1.dist-info": ({"build_backend.py"}, "the wheel's PEP 517 build hook, never imported"),
+    # FlashInfer's and torch-c-dlpack-ext's wheels both install a top-level build_backend.py; whichever installs last
+    # owns the file, so exactly one of the two RECORDs matches it (here FlashInfer's, sha256 VKaUKNp5…).
+    "torch_c_dlpack_ext-0.1.5.dist-info": ({"build_backend.py"}, "the wheel's PEP 517 build hook, never imported; "
+                                           "FlashInfer's wheel installs the same top-level file name"),
     "pynvvideocodec-2.0.4.dist-info": ({"PyNvVideoCodec/PyNvVideoCodec_121.cpython-312-x86_64-linux-gnu.so",
                                         "PyNvVideoCodec/PyNvVideoCodec_130.cpython-312-x86_64-linux-gnu.so"},
                                        "NVIDIA's video codec bindings, not imported by SkyRL, vLLM or IsoExec"),
