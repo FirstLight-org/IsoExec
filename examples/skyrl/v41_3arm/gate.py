@@ -668,9 +668,11 @@ class Gate:
         self.record("trainer.remove_microbatch_padding", rmp == {want_rmp}, sorted(rmp, key=str), [want_rmp])
         ecc = {dig(e, "skyrl_cfg.policy.megatron_config.empty_cuda_cache") for e in ev}
         resolved = sorted({json.dumps(e.get("worker_resolved", {}), sort_keys=True) for e in ev})
-        self.record("trainer.empty_cuda_cache_default", ecc == {None},
+        # Both arms empty the allocator's cache after each pass (run_v41_gsm8k.py, PR #16: NCCL's own allocations failed
+        # at 3x8 while PyTorch held cached-but-free blocks under SkyRL's default); the gate requires that one value.
+        self.record("trainer.empty_cuda_cache_default", ecc == {True},
                     dict(config=sorted(ecc, key=str), resolved=[json.loads(r) for r in resolved]),
-                    dict(config=[None]))
+                    dict(config=[True]))
         # optimizer and DDP
         adam = self.launch.get("adam", "cpu")
         problems = []
