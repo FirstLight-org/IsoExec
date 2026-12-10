@@ -233,6 +233,10 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "sw_64x16_s16_t3_f32": ConfigSpec(64, 16, 1, 1, "ws", 1, 3, 1),
     "sw_64x32_s12_t3_f32": ConfigSpec(64, 32, 1, 1, "ws", 1, 3, 1),
     "sw_64x64_s8_t3_f32": ConfigSpec(64, 64, 1, 1, "ws", 1, 3, 1),
+    # swapped fold, token tiles for M in (64, 128] and (one leaf) M in (256, 512]
+    "sw_64x96_s6_t3_f32": ConfigSpec(64, 96, 1, 1, "ws", 1, 3, 1),
+    "sw_64x128_s4_t3_f32": ConfigSpec(64, 128, 1, 1, "ws", 1, 3, 1),
+    "sw_64x128_s6_t3_f32": ConfigSpec(64, 128, 1, 1, "ws", 1, 3, 1),
 }
 
 

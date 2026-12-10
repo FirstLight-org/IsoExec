@@ -305,7 +305,7 @@ def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -
 
 #: Decode/small-M scope of the FP32-leaf node rule below (pik's row-parallel producer, one rank). Above it the
 #: plan choice is the original one, unchanged.
-DECODE_NODE_M_MAX = 1024
+DECODE_NODE_M_MAX = 1280
 
 
 def _decode_f32_node_rule(M: int, m: int) -> str:

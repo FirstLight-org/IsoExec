@@ -105,13 +105,20 @@
   X(sw_64x32_s12_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 1, 12)                \
   X(sw_64x64_s8_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 1, 8)
 
-#define ISOEXEC_MM_SM90_NTU 16
+// swapped fp32 fold, token tiles for M in (64, 128] and, at one leaf, M in (256, 512] (<= 4 token tiles)
+#define ISOEXEC_MM_SM90_TU16(X)                                               \
+  X(sw_64x96_s6_t3_f32, 64, 96, 1, 1, WS, float, 1, 3, 1, 6)                  \
+  X(sw_64x128_s4_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 1, 4)                \
+  X(sw_64x128_s6_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 1, 6)
+
+#define ISOEXEC_MM_SM90_NTU 17
 
 #define ISOEXEC_MM_SM90_ALL(X)                                   \
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \
   ISOEXEC_MM_SM90_TU8(X) ISOEXEC_MM_SM90_TU9(X) ISOEXEC_MM_SM90_TU10(X) ISOEXEC_MM_SM90_TU11(X) \
-  ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X)
+  ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X) \
+  ISOEXEC_MM_SM90_TU16(X)
 
 #define ISOEXEC_MM_SM90_KS_WS cutlass::gemm::KernelTmaWarpSpecialized
 #define ISOEXEC_MM_SM90_ES_WS cutlass::epilogue::TmaWarpSpecialized

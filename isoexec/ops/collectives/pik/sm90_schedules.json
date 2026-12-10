@@ -1,0 +1,1326 @@
+{
+ "device": "NVIDIA H100 80GB HBM3",
+ "rows": {
+  "1,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.28,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.8,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 11.55,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 2.69,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.22,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 7.28,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 18.86,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 36.79,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 75.98,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.58,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 10.07,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 35.38,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 10.36,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 25.53,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 71.84,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.31,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 15.25,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 54.6,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 83.4,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 166.05,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 371.39,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 32.59,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 79.97,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "1024,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 204.09,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.52,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 8.0,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 12.2,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.04,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.33,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 10.07,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 21.88,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 44.2,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 92.01,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 7.88,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 18.36,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "128,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 43.79,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.25,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 6.06,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 11.52,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 2.56,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.23,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 7.66,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 18.99,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 36.42,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 76.89,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.31,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 9.2,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "16,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 34.19,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.23,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.87,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 11.74,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 2.56,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.23,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 7.24,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 18.76,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 36.51,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 76.12,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.62,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 9.86,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "2,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 34.43,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.58,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 9.03,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 20.08,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.53,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.96,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 13.49,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 28.79,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 60.55,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 109.37,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 12.0,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 28.27,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "256,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 59.96,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.26,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 6.21,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 11.31,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 2.69,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.42,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 7.71,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 20.25,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 36.79,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 76.78,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 6.28,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 9.81,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "32,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 34.76,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.24,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.93,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 11.85,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 2.56,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.33,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 7.38,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 18.85,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 36.07,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 76.85,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.67,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 9.75,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "4,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 34.59,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 6.69,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 14.55,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 35.89,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.03,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 10.06,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 24.01,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 51.93,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 90.51,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 182.7,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 19.46,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 44.04,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "512,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 107.71,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.75,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 6.1,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 10.61,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 2.73,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.69,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 8.29,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 21.28,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 39.19,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 79.48,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 6.79,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 11.82,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "64,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 37.5,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,2048,512,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 4.23,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,2048,512,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.93,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,2048,512,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 11.58,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,2048,64,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 2.54,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,2048,64,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 3.2,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,2048,64,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 7.45,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,5120,2176,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 18.87,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,5120,2176,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 36.55,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,5120,2176,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 75.59,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,5120,768,2,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 5.44,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,5120,768,4,f32,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 9.32,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError"
+   }
+  ],
+  "8,5120,768,8,bf16,f32": [
+   "sm90seg",
+   {
+    "fused": "raised ModuleNotFoundError",
+    "sm90seg": 34.34,
+    "split1": "raised ModuleNotFoundError",
+    "split2": "raised ModuleNotFoundError",
+    "split4": "raised ModuleNotFoundError",
+    "split8": "raised ModuleNotFoundError"
+   }
+  ]
+ },
+ "schema": "isoexec_pik_sm90_schedules_v1"
+}

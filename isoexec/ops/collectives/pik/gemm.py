@@ -647,6 +647,50 @@ def _bench_schedules(x, w, out, leaf_k: int, m_leaves: int, cands: list[str], le
     return best or cands[0]
 
 
+#: Decode / mixed-batch M range whose Hopper schedule is the static table (this file's scope); above it the
+#: prefill / trainer buckets keep the admitted race until they are tabulated as well.
+_SM90_STATIC_M_MAX = 1024
+
+_SM90_TABLE_PATH = __import__("pathlib").Path(__file__).resolve().parent / "sm90_schedules.json"
+
+
+def _dtype_tag(dt) -> str:
+    return {torch.float32: "f32", torch.bfloat16: "bf16"}.get(dt, str(dt))
+
+
+def sm90_schedule_key(mb: int, N: int, leaf_k: int, m_leaves: int, out_dtype, leaf_dtype) -> str:
+    """Key of ``sm90_schedules.json``: (power-of-two M bucket, N, leaf_k, local leaves, out dtype, leaf dtype)."""
+    return f"{mb},{N},{leaf_k},{m_leaves},{_dtype_tag(out_dtype)},{_dtype_tag(leaf_dtype)}"
+
+
+_SM90_TABLE: list = []
+
+
+def _sm90_table() -> dict:
+    if not _SM90_TABLE:
+        import json
+
+        rows = {}
+        if _SM90_TABLE_PATH.is_file():
+            rows = {k: v[0] for k, v in json.loads(_SM90_TABLE_PATH.read_text()).get("rows", {}).items()}
+        _SM90_TABLE.append(rows)
+    return _SM90_TABLE[0]
+
+
+def _static_sm90_schedule(mb, N, leaf_k, m_leaves, out_dtype, leaf_dtype, admitted: list[str]) -> str:
+    """The Hopper schedule for a shape bucket: the offline-measured table entry when it is admitted, else the sm90
+    segment-tree producer, else the first admitted candidate in ``_sched_candidates`` order. Deterministic."""
+    hit = _sm90_table().get(sm90_schedule_key(mb, N, leaf_k, m_leaves, out_dtype, leaf_dtype))
+    if hit in admitted:
+        return hit
+    return "sm90seg" if "sm90seg" in admitted else admitted[0]
+
+
+def _is_sm90(device) -> bool:
+    return (device.type == "cuda" and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device)[0] == 9)
+
+
 def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> str:
     """Pick a schedule for this shape bucket by timing the candidates once, then cache the winner.
 
@@ -701,9 +745,15 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
         # Correctness first, speed second: a candidate that does not compute the reference's answer is
         # not a slower candidate, it is not a candidate. See `_admit_schedules`.
         cands = _admit_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
-        # The sm90 segment-tree producer competes like any other admitted schedule: admission has made
-        # every survivor bit-equal, so the race decides speed only.
-        best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
+        if x.shape[0] <= _SM90_STATIC_M_MAX and _is_sm90(x.device):
+            # Hopper: the schedule is a fixed function of the shape (``sm90_schedules.json``, measured offline),
+            # never a wall-clock race at bind time -- the region contract forbids bind-time autotuning even
+            # among bit-identical candidates.
+            best = _static_sm90_schedule(key[0], w.shape[0], leaf_k, m_leaves, out.dtype, leaf_dtype, cands)
+        else:
+            # The sm90 segment-tree producer competes like any other admitted schedule: admission has made
+            # every survivor bit-equal, so the race decides speed only.
+            best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
 
     _SCHED_CACHE[key] = best
     return best
