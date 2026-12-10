@@ -27,7 +27,9 @@ IMPLS: tuple[ImplSpec, ...] = (
     ImplSpec(
         op="moe.route_score",
         impl_id="deterministic_fp32_gemm",
-        version=1,
+        # v2: FP32 operands, one ascending fma.rn.f32 chain per output (mm_sm90.fp32_tiles); v1 ran the vendored
+        # Triton tl.dot, which truncated the operands to TF32 (a violation of ROUTER_DTYPE = "fp32").
+        version=2,
         supported_archs=_SM90,
     ),
     ImplSpec(
