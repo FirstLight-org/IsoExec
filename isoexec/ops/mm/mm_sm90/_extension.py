@@ -10,7 +10,7 @@ from isoexec.ops.build_cache import NUMERICS_FLAGS, build_sm90_extension
 
 SOURCES = (
     "mm_sm90_bind.cu",
-    *(f"mm_sm90_tu{i}.cu" for i in range(15)),
+    *(f"mm_sm90_tu{i}.cu" for i in range(16)),
 )
 
 #: Everything beyond the shared sm90 profile (which already pins ``NUMERICS_FLAGS``: no FTZ, no FMA

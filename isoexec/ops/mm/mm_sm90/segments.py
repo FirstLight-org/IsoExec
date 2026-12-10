@@ -230,6 +230,10 @@ _CONFIGS: dict[str, ConfigSpec] = {
     # per-CTA global slot (``stash``)
     "co_128x128_t2s1_f32": ConfigSpec(128, 128, 1, 1, "cooperative", 1, 2, 0, 1),
     "co_128x128_t3s2": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3, 0, 2),
+    # pingpong fp32 roots: the epilogue of one consumer under the other's mainloop
+    "pp_128x128_f32": ConfigSpec(128, 128, 1, 1, "pingpong", 1, 0),
+    "pp_64x256_f32": ConfigSpec(64, 256, 1, 1, "pingpong", 1, 0),
+    "pp_128x128_c2_f32": ConfigSpec(128, 128, 2, 1, "pingpong", 1, 0),
 }
 
 

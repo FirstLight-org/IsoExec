@@ -100,13 +100,20 @@
 #define ISOEXEC_MM_SM90_TU14(X)                                                 \
   X(co_128x128_t3s2, 128, 128, 1, 1, CO, cutlass::bfloat16_t, 0, 3, 0, 0, 2)
 
-#define ISOEXEC_MM_SM90_NTU 15
+// large-M single chains whose epilogue overlaps the next tile: pingpong fp32 roots (one leaf per rank, a short K
+// extent: the fp32 store of one consumer's tile runs under the other consumer's mainloop)
+#define ISOEXEC_MM_SM90_TU15(X)                                                 \
+  X(pp_128x128_f32, 128, 128, 1, 1, PP, float, 1, 0, 0, 0, 0)                   \
+  X(pp_64x256_f32, 64, 256, 1, 1, PP, float, 1, 0, 0, 0, 0)                     \
+  X(pp_128x128_c2_f32, 128, 128, 2, 1, PP, float, 1, 0, 0, 0, 0)
+
+#define ISOEXEC_MM_SM90_NTU 16
 
 #define ISOEXEC_MM_SM90_ALL(X)                                   \
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \
   ISOEXEC_MM_SM90_TU8(X) ISOEXEC_MM_SM90_TU9(X) ISOEXEC_MM_SM90_TU10(X) ISOEXEC_MM_SM90_TU11(X) \
-  ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X)
+  ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X)
 
 #define ISOEXEC_MM_SM90_KS_WS cutlass::gemm::KernelTmaWarpSpecialized
 #define ISOEXEC_MM_SM90_ES_WS cutlass::epilogue::TmaWarpSpecialized

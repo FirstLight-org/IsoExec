@@ -349,8 +349,11 @@ def _large_node_plan(M: int, N: int, m: int, leaf_k: int) -> str | None:
     if leaf_k % seg.SEGMENT_ALIGN:
         return None
     if m == 1:
-        # long leaves amortise the 2-CTA cluster's 128x256 tiles; short ones are store-bound on 128x128
-        return "co_128x256_f32" if leaf_k >= 768 else "co_128x128_f32@s2r0"
+        # The node is the leaf: one fp32 chain per tile. Long leaves amortise the 2-CTA cluster's 128x256 tiles;
+        # at 256-767 K a pingpong 128x128 tile stores one consumer's fp32 tile under the other's mainloop (TP8
+        # out_proj, K 512: 0.80 -> 0.91-0.95 of cuBLAS bf16, H100 2026-12-10); a 64-wide leaf is store-bound,
+        # where the cluster's 128x256 tile stores fastest (TP8 shared fc2: 0.67 -> 0.70).
+        return "pp_128x128_f32@s2r0" if 256 <= leaf_k < 768 else "co_128x256_f32"
     if m == 2:
         return "co_128x128_t1_f32@s4r0" if leaf_k >= 2048 else "co_128x128_t1_f32"
     if m == 4:
