@@ -235,11 +235,12 @@ def test_cuda_graph_capture():
     lp = torch.empty(16, device=DEV)
     c = torch.empty(16, device=DEV, dtype=torch.int64)
     graph = torch.cuda.CUDAGraph()
+    nan_col = _nan_col(V)  # the engine probes it once at init (host copies), never inside a captured step
     ext.shard_pass(x, ll, 0, req, rtemp, seeds, pos, p, None)
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
         ext.shard_pass(x, ll, 0, req, rtemp, seeds, pos, p, None)
-        ext.shard_finish(p, 1, ll, x, s, lp, c, None, _nan_col(V))
+        ext.shard_finish(p, 1, ll, x, s, lp, c, None, nan_col)
     graph.replay()
     ref = _reference(x, req, rtemp, seeds, pos)
     assert bitwise_equal(s, ref[0]) and bitwise_equal(lp, ref[1]) and bitwise_equal(c, ref[2])
