@@ -32,3 +32,13 @@ def extension():
         include_cutlass=True,
         extra_cuda_flags=EXTRA_CUDA_FLAGS,
     )
+
+
+#: The FP32 router mm (``fp32_tiles``): its own small module, so the CUTLASS table is not rebuilt for it.
+FP32_SOURCES = ("mm_sm90_fp32.cu",)
+
+
+@lru_cache(None)
+def extension_fp32():
+    """The loaded ``isoexec_mm_fp32_sm90_cuda`` module (one ascending fma.rn.f32 chain per output)."""
+    return build_sm90_extension("mm_fp32", __file__, FP32_SOURCES, extra_cuda_flags=("-DNDEBUG", "-lineinfo"))

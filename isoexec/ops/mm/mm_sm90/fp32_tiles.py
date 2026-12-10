@@ -1,60 +1,82 @@
-"""FP32 ``mm`` on sm90 (the MoE router's ``route_score_fp32``): the vendored Triton kernel at a decode-sized tile.
+"""FP32 ``mm`` on sm90 (the MoE router's ``route_score_fp32``): FP32 operands, one FFMA chain per output.
 
-The program is the vendored ``mm_batch_invariant.matmul_kernel_persistent`` -- the same jitted function, the same
-source, called with other launch constants. Every output element is still one ``tl.dot`` chain over K in
-ascending order from a zero accumulator (fp32 operands on the tf32 wgmma path, fp32 accumulation), written once;
-BLOCK_SIZE_M / N only decide which program owns which output tile, and BLOCK_SIZE_K only how many k8 steps one
-``tl.dot`` issues (the chain of k8 steps is the same). No K split, nothing read from M except the tile owner.
-Measured bit-equal to the stock launch over the census and sweep shapes (``tests/test_fp32_tiles_gpu.py``).
+The router's declared operand dtype is FP32, "never quantized" (``ops/moe/spec.ROUTER_DTYPE``), both runtimes pin
+the IEEE FP32 matmul policy (``runtimes/precision.pin_fp32_ieee``), and the reference oracle is an IEEE FP32
+matmul (``ops/moe/reference.ref_route_score``). The vendored Triton kernel this module used to launch runs an fp32
+``tl.dot`` on the TF32 tensor-core path (Triton's default ``input_precision``): its operands reach the tensor
+cores truncated to TF32, so the router weight lost 13 of its 24 significand bits. That violated the contract.
 
-Why: the stock launch tiles 128 x 128, so a router at decode M (N = 128..512 experts) runs on 2..4 programs and
-its time is one K chain per program regardless of M; 64 x 16 tiles run the same chains on 16..32 programs.
+The program now (``csrc/mm_sm90_fp32.cu``), for every output: ``acc = +0; for k ascending: acc = fma.rn.f32(a[m,
+k], w[n, k], acc)``; written once. No K split, nothing exchanged across threads. It is ``alloy.primitives.fma32_f32``
+over the whole K axis (schedule_policy rule 3 with no registered reducer cost: G = 1). The tile configuration
+(:func:`tile`, a function of M only) decides ownership and staging, never an element's arithmetic, so every
+configuration gives the same bits (``tests/test_fp32_tiles_gpu.py`` checks them against an independent chain).
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 
-from isoexec.ops.mm import mm_batch_invariant as V
-
-#: (max M, BLOCK_M, BLOCK_N, BLOCK_K, stages, warps); speed only. BLOCK_M stays 64 so the dot stays on wgmma
-#: (one warpgroup per 64 rows), the instruction the stock launch uses.
+#: (max M, (BM, BN, BK, TM, TN, stages, lookahead)) -> the compiled configuration of csrc/mm_sm90_fp32.cu with
+#: those constants. Speed only: chosen on H100 at K 2048, N 256 (Qwen3.5-35B-A3B's router) by the sweep in
+#: project-x kernels/section51_h100 (every configuration bit-equal to the independent chain at every M).
 TILES = (
-    (512, 64, 16, 128, 4, 4),
-    (1024, 64, 32, 128, 4, 4),
-    (1 << 62, 64, 128, 64, 4, 4),
+    (64, (8, 16, 128, 1, 1, 4, 4)),
+    (128, (16, 16, 128, 1, 1, 4, 4)),
+    (256, (16, 32, 128, 2, 2, 4, 3)),
+    (512, (32, 32, 64, 2, 4, 4, 2)),
+    (2048, (32, 64, 32, 4, 4, 4, 2)),
+    (6144, (128, 64, 32, 8, 4, 3, 1)),
+    (12288, (64, 64, 32, 4, 4, 4, 2)),
+    (18432, (128, 128, 32, 8, 8, 3, 1)),
+    (1 << 62, (128, 64, 32, 8, 4, 3, 1)),
 )
 
 
-def tile(M: int) -> tuple[int, int, int, int, int]:
-    for m, *t in TILES:
+@lru_cache(None)
+def _index(cfg: tuple) -> int:
+    from ._extension import extension_fp32
+
+    return [tuple(c) for c in extension_fp32().configs()].index(tuple(cfg))
+
+
+@lru_cache(4096)
+def tile(M: int) -> int:
+    """The configuration index for a launch of M rows (a function of M only)."""
+    for m, cfg in TILES:
         if M <= m:
-            return tuple(t)
+            return _index(cfg)
     raise AssertionError
+
+
+def describe(cfg: int) -> str:
+    from ._extension import extension_fp32
+
+    bm, bn, bk, tm, tn, st, lk = extension_fp32().configs()[cfg]
+    return f"ffma chain, tile {bm}x{bn}, BK {bk}, {tm}x{tn} per thread, {st} cp.async stages, {lk} chunks ahead"
 
 
 def supported(a: torch.Tensor, b: torch.Tensor) -> bool:
     return (a.dtype is torch.float32 and b.dtype is torch.float32 and a.dim() == 2 and b.dim() == 2
-            and a.is_cuda and b.is_cuda and a.shape[1] == b.shape[0] and a.shape[0] > 0 and b.shape[1] > 0)
+            and a.is_cuda and b.is_cuda and a.shape[1] == b.shape[0] and a.shape[0] > 0 and b.shape[1] > 0
+            and a.shape[1] > 0)
 
 
-def mm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``a[M, K] @ b[K, N]`` in fp32 (``b = W.t()``): the vendored kernel's program at :func:`tile`'s launch."""
-    import triton
+def mm_fp32(a: torch.Tensor, b: torch.Tensor, *, cfg: int | None = None) -> torch.Tensor:
+    """``a[M, K] @ b[K, N]`` in FP32 (``b = W.t()``): one ascending fma.rn.f32 chain per output from +0."""
+    from ._extension import extension_fp32
 
-    M, K = a.shape
-    N = b.shape[1]
-    c = torch.empty((M, N), device=a.device, dtype=torch.float32)
-    BM, BN, BK, stages, warps = tile(M)
-    nsms = V.num_compute_units(a.device.index)
-    grid = (min(nsms, triton.cdiv(M, BM) * triton.cdiv(N, BN)),)
-    V.matmul_kernel_persistent[grid](
-        a, b, c, None, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
-        BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=BK, GROUP_SIZE_M=8, NUM_SMS=nsms,
-        A_LARGE=a.numel() > 2**31, B_LARGE=b.numel() > 2**31, C_LARGE=c.numel() > 2**31, HAS_BIAS=False,
-        num_stages=stages, num_warps=warps,
-    )
+    M = a.shape[0]
+    w = b.t()
+    if a.stride(1) != 1:
+        a = a.contiguous()
+    if w.stride(1) != 1:
+        w = w.contiguous()
+    c = torch.empty((M, w.shape[0]), device=a.device, dtype=torch.float32)
+    extension_fp32().run(a, w, c, tile(M) if cfg is None else cfg)
     return c
 
 
-__all__ = ["TILES", "mm_fp32", "supported", "tile"]
+__all__ = ["TILES", "describe", "mm_fp32", "supported", "tile"]

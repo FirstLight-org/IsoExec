@@ -3,8 +3,8 @@
 The wrapper sits outermost on ``mm_batch_invariant.matmul_persistent`` -- the callable the trainer's
 ``mm`` binding (``ops/mm/trainer.mm_trainer``), the ``aten::mm`` forward scope and the engine's rebound
 batch-invariant entry points all resolve at call time -- so trainer and engine run the same kernel.
-An fp32 GEMM (the MoE router) runs the vendored Triton kernel's own program at another launch tile
-(``fp32_tiles``: same jitted function, same K chain, bit-equal). Any other shape the kernel cannot express
+An fp32 GEMM (the MoE router) runs ``fp32_tiles``: FP32 operands, one ascending fma.rn.f32 chain per output
+(the router's declared operand dtype is FP32; the vendored Triton kernel would truncate it to TF32). Any other shape the kernel cannot express
 (bias, other dtypes, K % 8, strides) falls through to the chain beneath, decided by the shape alone and therefore identically on both sides; ``stats()`` counts it.
 """
 
@@ -74,7 +74,7 @@ def install_mm_sm90(*, force: bool = False) -> bool:
             _STATS["served"] += 1
             return mm_ops.mm_sm90(a, b)
         if bias is None and fp32_tiles.supported(a, b):
-            # fp32 (the MoE router): the vendored Triton program below, launched at a decode-sized tile
+            # fp32 (the MoE router): FP32 operands, one ascending FFMA chain per output (never TF32)
             _STATS["served_fp32"] += 1
             return fp32_tiles.mm_fp32(a, b)
         _STATS["declined"] += 1

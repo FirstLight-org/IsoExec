@@ -45,14 +45,18 @@ def test_identity_and_served_shapes(installed):
     y = mm_trainer(x, w)
     assert installed.stats()["served"] == before["served"] + 1
     assert torch.equal(_bits(y), _bits(ops.mm_sm90(x, w.t())))
-    # bias and K % 8 fall through to the vendored kernel, counted, never refused; fp32 runs the vendored kernel's
-    # program at its own launch tile (fp32_tiles), bit-equal to the stock launch
+    # bias and K % 8 fall through to the vendored kernel, counted, never refused; fp32 runs fp32_tiles' FFMA chain
+    # (FP32 operands), not the stock launch's TF32 tl.dot
     stock = V._isoexec_stock_matmul_persistent
     b = torch.randn(4120, device="cuda").bfloat16()
     yb = V.matmul_persistent(x, w.t(), bias=b)
     assert torch.equal(_bits(yb), _bits(stock(x, w.t(), bias=b)))
     xf, wf = x.float(), w.float()
-    assert torch.equal(V.matmul_persistent(xf, wf.t()), stock(xf, wf.t()))
+    from isoexec.ops.mm.mm_sm90 import fp32_tiles
+
+    yf = V.matmul_persistent(xf, wf.t())
+    assert torch.equal(_bits(yf), _bits(fp32_tiles.mm_fp32(xf, wf.t())))
+    assert not torch.equal(_bits(yf), _bits(stock(xf, wf.t())))  # the stock fp32 launch truncates to TF32
     assert installed.stats()["declined"] == before["declined"] + 1
     assert installed.stats()["served_fp32"] == before["served_fp32"] + 1
 
