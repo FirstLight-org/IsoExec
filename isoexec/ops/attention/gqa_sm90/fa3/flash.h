@@ -162,6 +162,11 @@ struct Flash_fwd_params : public Qkv_params {
     // split iff one of its tiles' KV work exceeds the per-SM share of the launch, else its tiles fold.
     int seg_split_policy;
     int * __restrict__ seg_split_flags;  // [b]: each sequence's split count, written by the prepare kernel
+    // Split kernel, decode-like launches only (speed, no numerics): [0] = tile count (-1: unused), then
+    // (virtual batch, packed bidh) int pairs, the work tiles in descending KV length (LPT), written by the
+    // prepare kernel and walked by the varlen scheduler in that order. seg_tile_cap bounds the pairs.
+    int * __restrict__ seg_tile_list;
+    int seg_tile_cap;
     bool pack_gqa;
 
     int * __restrict__ tile_count_semaphore;

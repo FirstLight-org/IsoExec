@@ -11,6 +11,8 @@
 #include "tile_size.h"
 #include "heuristics.h"
 #include "cuda_check.h"
+#include <cfloat>
+#include <cmath>
 
 #include <torch/csrc/stable/tensor.h>
 #include <torch/csrc/stable/library.h>
@@ -742,6 +744,20 @@ mha_fwd_get_scheduler_metadata(
 // h: num_heads
 // h_k: num_heads_k
 // d: head_size
+// IsoExec: the scale domain. The kernels use fl32(scale) and scale_log2 = fl32(double(fl32(scale)) * log2(e))
+// (mainloop_fwd_sm90_tma_gmma_ws.hpp) under --use_fast_math (FTZ). A binary64 scale that is positive but
+// rounds to an FP32 zero or subnormal (e.g. 2^-150) makes scale_log2 +0, and a masked score of -inf times +0
+// is NaN in the probabilities; an overflowing scale makes scale_log2 +inf. Both leave the region's
+// domain, so they are refused here, where every forward and backward call passes.
+static void isoexec_check_scale(double softmax_scale) {
+    float const s32 = float(softmax_scale);
+    float const log2_s32 = float(double(s32) * M_LOG2E);
+    STD_TORCH_CHECK(std::isfinite(softmax_scale) && std::isfinite(s32) && s32 >= FLT_MIN
+                    && std::isfinite(log2_s32) && log2_s32 >= FLT_MIN,
+                    "isoexec_gqa_sm90: softmax_scale must be positive with a finite, normal FP32 value and FP32 "
+                    "scale*log2(e) (got " + std::to_string(softmax_scale) + ")");
+}
+
 std::tuple<Tensor, Tensor, Tensor, Tensor>
 mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
         Tensor k,  // (b_k, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k or (num_pages, page_size, h_k, d) if there is page_table.
@@ -846,6 +862,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     if (softmax_scale_.has_value()) {
         softmax_scale = softmax_scale_.value();
     }
+    isoexec_check_scale(softmax_scale);
     if (!kv_batch_idx_.has_value()) {
         STD_TORCH_CHECK(batch_size == batch_size_k, "batch_size must be equal to batch_size_k");
     }
@@ -1101,7 +1118,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     params.seg_split_policy = 0;
     params.seg_split_flags = nullptr;
     int seg_path = 0;
-    Tensor seg_fold_scratch, seg_split_flags;
+    Tensor seg_fold_scratch, seg_split_flags, seg_tile_list;
     int* seg_ws_meta = nullptr;
     int64_t seg_ws_meta_size = 0;
     float* seg_ws_partials = nullptr;
@@ -1132,7 +1149,9 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
             // splitting -> FOLD (no prepare/combine work); otherwise HYBRID, which decides per sequence
             // on the device. Either way the same bits; this is speed only.
             bool const all_decode_like = long(seqlen_q) * qhead_per_khead <= kBlockM;
-            bool const saturated = long(params.b) * params.h_k >= long(0.8f * params.num_sm);
+            // Measured crossover (H100, 132 SMs, Qwen3.5-35B TP8 decode, 1000..10000 keys, LPT tile order): the
+            // split/hybrid path wins up to b * h_k = 192, the fold from 224 on -> 1.6 work tiles per SM.
+            bool const saturated = long(params.b) * params.h_k >= long(1.6f * params.num_sm);
             seg_path = all_decode_like && saturated ? 2 : 3;
         }
         int64_t const n_fold_scratch = int64_t(params.num_sm) * kBlockM * (head_size_v + 8);
@@ -1163,6 +1182,20 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
                 params.seg_split_flags = static_cast<int*>(seg_split_flags.data_ptr());
             } else {
                 seg_ws_partials = seg_ws_take(n_partials);
+            }
+            // The LPT tile list (flash.h seg_tile_list; speed only): a one-CTA prepare (<= 992 sequences) over
+            // decode-like sequences. Its pairs are bounded by b * h * n_seg (h query heads >= scheduler heads).
+            int64_t const tile_cap = int64_t(params.b) * num_heads * n_seg;
+            int64_t const n_list = 2 + 2 * tile_cap;
+            if (params.b <= 992 && seqlen_q * qhead_per_khead <= kBlockM && tile_cap < (1 << 30)) {
+                if (seg_ws_base == nullptr) {
+                    seg_tile_list = torch::stable::new_empty(q, {n_list}, std::make_optional(torch::headeronly::ScalarType::Int));
+                    params.seg_tile_list = static_cast<int*>(seg_tile_list.data_ptr());
+                    params.seg_tile_cap = int(tile_cap);
+                } else if (seg_ws_left() >= n_list) {
+                    params.seg_tile_list = reinterpret_cast<int*>(seg_ws_take(n_list));
+                    params.seg_tile_cap = int(tile_cap);
+                }
             }
         }
         // Any work tile spanning more than one segment walks and folds them (one segment: upstream's
@@ -1568,6 +1601,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     if (softmax_scale_.has_value()) {
         softmax_scale = softmax_scale_.value();
     }
+    isoexec_check_scale(softmax_scale);
 
     // This needs to go before kBlockM & kBlockN since we rely on the correct window_size and is_causal to set kBlockM
     if (window_size_left >= seqlen_k - 1) { window_size_left = -1; }

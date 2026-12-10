@@ -160,7 +160,8 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.num_splits_dynamic_ptr,
         params.num_m_blocks_ptr,
         params.varlen_batch_idx_ptr,
-        params.num_nheads_in_l2_ptr
+        params.num_nheads_in_l2_ptr,
+        Split ? params.seg_tile_list : nullptr
     };
 
     if (Varlen && !params.skip_scheduler_metadata_computation) {

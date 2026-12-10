@@ -68,12 +68,12 @@
     {
       "file": "flash.h",
       "upstream_sha256": "767746743ba9b360fa070bd3d003614f6767ca2976c1e4fa2bbe8c7ddc52c92b",
-      "vendored_sha256": "8573994e8301b289495761f80c385b60760957e2430d32df58e69f99e7a46591"
+      "vendored_sha256": "51ac6208162e924081bcb6b01fc8691d878a7bae2d60649f8094497b337a17fc"
     },
     {
       "file": "flash_api_stable.cpp",
       "upstream_sha256": "f4a452ccfb5237abd4288304d6daeab56b818729f7366a8ff037e8227fe41358",
-      "vendored_sha256": "5258bcb8bc4b57633bad678d684da0dd1384a514d8bca659135c3fed46d20012"
+      "vendored_sha256": "14d21253a1a3b2bf7fb6c1e45cf295142146b93a1153f870378a570b9da23076"
     },
     {
       "file": "flash_bwd_kernel_sm80.h",
@@ -113,12 +113,12 @@
     {
       "file": "flash_fwd_launch_template.h",
       "upstream_sha256": "c435e8a039cbc4e3eede523cda203773ca6681d1ace4731ae6f063574ebaad8f",
-      "vendored_sha256": "dd0d101ad6bb559f99f33861b920a106b8417b724bc881811adfc18dfbd3d84a"
+      "vendored_sha256": "2c8ec1368d6eed93e71f27f322d9644937fad279dabf1faf9d9cd16758b9d1bf"
     },
     {
       "file": "flash_prepare_scheduler.cu",
       "upstream_sha256": "bc45f3f7b43fd92978d5bb05aac4263d4c9666a63f34cf20dbd7b52d14b0e67e",
-      "vendored_sha256": "5efc90a5e73c7b3fe482ed36e3afd941d5ea1d8470c4e636ea5b3220a8e1b9df"
+      "vendored_sha256": "24be6534e0d757c1c259493274bb6e5c536e4da8b93acc62dc77493c2629b92e"
     },
     {
       "file": "heuristics.h",
@@ -323,7 +323,7 @@
     {
       "file": "tile_scheduler.hpp",
       "upstream_sha256": "2c76165f4f41bc861674bcccec6289e6e1593bba0a74c2efa51ebce426bb42d8",
-      "vendored_sha256": "2c76165f4f41bc861674bcccec6289e6e1593bba0a74c2efa51ebce426bb42d8"
+      "vendored_sha256": "923f25e8f81a0f3fb9b48ad9be9c155685cfb9022a575773b399b88a6a23e2fb"
     },
     {
       "file": "tile_size.h",
@@ -343,11 +343,11 @@
     },
     {
       "file": "flash_fwd_launch_template.h",
-      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch"
+      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch; round 2: passes seg_tile_list to the tile scheduler"
     },
     {
       "file": "flash_prepare_scheduler.cu",
-      "what": "a batch's split count is its number of segments (seg_n_blocks > 0), never the occupancy heuristic"
+      "what": "a batch's split count is its number of segments (seg_n_blocks > 0), never the occupancy heuristic; round 2: one-CTA prepare also writes the LPT tile list: (sequence, head, segment) tiles ordered by key blocks, descending (speed only; whole tiles, no numeric change)"
     },
     {
       "file": "mainloop_fwd_sm90_tma_gmma_ws.hpp",
@@ -355,11 +355,15 @@
     },
     {
       "file": "flash_api_stable.cpp",
-      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64"
+      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover)"
     },
     {
       "file": "flash.h",
-      "what": "Flash_fwd_params.seg_n_blocks / seg_tokens / seg_fold_n_blocks / seg_fold_scratch; declares run_isoexec_seg_combine"
+      "what": "Flash_fwd_params.seg_n_blocks / seg_tokens / seg_fold_n_blocks / seg_fold_scratch; declares run_isoexec_seg_combine; round 2: seg_tile_list / seg_tile_cap: the LPT work list of the split kernel (speed only)"
+    },
+    {
+      "file": "tile_scheduler.hpp",
+      "what": "VarlenDynamicPersistentTileScheduler reads the LPT tile list when the prepare kernel wrote one (Split && Prepared); otherwise upstream's batch-major order"
     }
   ],
   "isoexec_files": [

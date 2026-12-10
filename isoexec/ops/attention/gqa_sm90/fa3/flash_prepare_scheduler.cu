@@ -58,7 +58,9 @@ __global__ void prepare_varlen_num_blocks_kernel(
         int max_kvblocks_in_l2,
         int seg_n_blocks,
         int seg_split_policy,
-        int* const seg_split_flags) {
+        int* const seg_split_flags,
+        int* const seg_tile_list,
+        int seg_tile_cap) {
 
     static constexpr int kNumBatchPerWarp = cutlass::NumThreadsPerWarp - 1;
     static constexpr int kSmemSize = 1;
@@ -242,6 +244,61 @@ __global__ void prepare_varlen_num_blocks_kernel(
             // printf("idx = %d, num_m_blocks = %d, num_n_blocks = %d, num_split_static = %d, num_splits_dynamic = %d\n", bidb_start + lane, num_m_blocks_ptr[bidb_start + lane], num_n_blocks, num_splits_static, num_splits_dynamic);
         }
     }
+
+    // IsoExec (speed only, no numerics): for a one-CTA prepare over decode-like sequences (one m-block each),
+    // list the split kernel's work tiles longest KV work first (LPT), so a sequence's short last segment does
+    // not take an SM before another sequence's full segment. Tiles of the same length are placed in arrival
+    // order; which SM runs which tile never changes a value (every tile writes only its own rows/partials).
+    if (seg_tile_list != nullptr) {
+        constexpr int kBuckets = 64;
+        __shared__ int hist[kBuckets];
+        __shared__ int ok;
+        if (gridDim.x != 1) {
+            if (blockIdx.x == 0 && threadIdx.x == 0) { seg_tile_list[0] = -1; }
+            return;
+        }
+        for (int i = threadIdx.x; i < kBuckets; i += blockDim.x) { hist[i] = 0; }
+        if (threadIdx.x == 0) { ok = 1; }
+        __syncthreads();  // also makes this block's metadata writes above visible to all its threads
+        auto seqlen_k_of = [&](int b) {
+            return seqused_k ? seqused_k[b] : cu_seqlens_k ? cu_seqlens_k[b + 1] - cu_seqlens_k[b] : seqlen_k_static;
+        };
+        auto bucket = [&](int nb) { return nb < kBuckets - 1 ? nb : kBuckets - 1; };
+        // pass 0: histogram of tile lengths (n-blocks, capped); pass 1: placement
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int vb = threadIdx.x; vb < num_batch; vb += blockDim.x) {
+                int const m = num_m_blocks_ptr[vb];
+                int const ns = num_splits_dynamic_ptr[vb];
+                int const b = Sort ? varlen_batch_idx_ptr[vb] : vb;
+                if (m != 1) { ok = 0; continue; }
+                int const nb = blockn_divmod.div(seqlen_k_of(b) + blockn_divmod.divisor - 1);
+                for (int s = 0; s < ns; ++s) {
+                    int const tile_nb = ns == 1 ? nb : min(seg_n_blocks, nb - s * seg_n_blocks);
+                    int const k = bucket(max(tile_nb, 0));
+                    if (pass == 0) {
+                        atomicAdd(&hist[k], num_head);
+                    } else {
+                        int const pos = atomicAdd(&hist[k], num_head);
+                        for (int h = 0; h < num_head; ++h) {
+                            uint32_t const packed = uint32_t(h) + (uint32_t(ns == 1 ? 0 : s) << 16) + (uint32_t(ns) << 24);
+                            reinterpret_cast<int2*>(seg_tile_list + 2)[pos + h] = make_int2(vb, int(packed));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (pass == 0) {
+                if (threadIdx.x == 0) {
+                    int total = 0;
+                    for (int k = kBuckets - 1; k >= 0; --k) { int const c = hist[k]; hist[k] = total; total += c; }
+                    if (total > seg_tile_cap) { ok = 0; }
+                    seg_tile_list[0] = ok ? total : -1;
+                }
+                __syncthreads();
+                if (!ok) { return; }
+            }
+        }
+    }
     
 }
 
@@ -278,7 +335,9 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, cudaStream_t stream, bo
                 max_kvblocks_in_l2,
                 params.num_splits > 1 ? params.seg_n_blocks : 0,
                 params.seg_split_policy,
-                params.seg_split_flags);
+                params.seg_split_flags,
+                params.num_splits > 1 ? params.seg_tile_list : nullptr,
+                params.seg_tile_cap);
         });
     });
 }

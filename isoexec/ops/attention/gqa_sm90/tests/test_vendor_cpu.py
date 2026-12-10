@@ -49,11 +49,11 @@ def test_every_vendored_file_matches_its_recorded_hash_and_nothing_else_is_there
 
 
 def test_isoexec_edits_are_the_segment_split_and_declared():
-    """Only the segment split touches upstream files, and each edit is stated."""
+    """Only the segment split (and its LPT tile order) touches upstream files, and each edit is stated."""
     prov = _provenance()
     assert {e["file"] for e in prov["isoexec_edits"]} == {
         "block.h", "flash.h", "flash_fwd_launch_template.h", "flash_prepare_scheduler.cu", "flash_api_stable.cpp",
-        "mainloop_fwd_sm90_tma_gmma_ws.hpp"}
+        "mainloop_fwd_sm90_tma_gmma_ws.hpp", "tile_scheduler.hpp"}
     assert all(e["what"] for e in prov["isoexec_edits"] + prov["isoexec_files"])
 
 
