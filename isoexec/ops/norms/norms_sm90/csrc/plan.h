@@ -61,7 +61,7 @@ inline Plan fwd_plan(int64_t rows, int K, bool res = false) {
   if (K < 4)
     return Plan::Narrow;
   if (K <= 8) // hidden 2048 (K = 8): Wide wins through 1024 rows with the residual join, 2048 without
-    return rows <= (res ? 1024 : 2048) ? Plan::Wide : Plan::Narrow;
+    return rows <= (res ? 1024 : 4096) ? Plan::Wide : Plan::Narrow;
   return rows <= 1024 ? Plan::Wide : Plan::Staged;
 }
 
@@ -71,6 +71,19 @@ inline int gated_rows_per_group(int64_t rows, int K) {
   if (gated_rows_override())
     return gated_rows_override();
   return rows >= 16384 ? 2 : 1;
+}
+
+// EXECUTION PLAN (gated forward): load x and the gate with an L2 evict_first policy (a cache hint; never
+// enters the arithmetic). Measured on H100 (section51 norms bench, 128-wide value heads, 2026-12-10): the
+// hint wins at 16k rows (-3%) and 64k-96k rows (35B 16k-token prefill 18.7 -> 16.0 us, 27B 4k-token
+// 27.4 -> 25.3 us) and loses at 36k-41k rows (35B 10240-token chunk, 27B veRL 3072 x 12: +6-7%) and from
+// 160k rows (27B 8192-token chunk, 35B trainer 20480 x 8: +3%). ``gated_once_override`` forces it
+// (-1 measured choice, 0 off, 1 on; tests and benchmarks).
+inline int &gated_once_override() { static int v = -1; return v; }
+inline bool gated_stream_once(int64_t rows) {
+  if (gated_once_override() >= 0)
+    return gated_once_override() != 0;
+  return rows < 32768 || (rows >= 49152 && rows <= 131072);
 }
 
 // A 16-byte-aligned gate row (base and both strides) may use 128-bit loads; otherwise the kernel

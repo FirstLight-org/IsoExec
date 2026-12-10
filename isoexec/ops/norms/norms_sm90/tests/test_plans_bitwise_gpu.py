@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 )
 EPS = 1e-6
 WIDTHS = (2048, 4096, 5120)
-ROWS = (1, 64, 129, 1100, 2400)  # wide (<= 128 / <= 1024), narrow / staged above
+ROWS = (1, 64, 129, 1100, 2400, 4097)  # wide (<= 1024 / <= 4096), narrow / staged above
 PLANS = (0, 1, 2, 3)  # measured choice, narrow, wide, staged
 
 
@@ -32,6 +32,7 @@ def plan():
     yield e
     e.set_fwd_plan(0)
     e.set_gated_rows(0)
+    e.set_gated_once(-1)
 
 
 def _data(m, n, seed):
@@ -87,8 +88,11 @@ def test_gated_every_rows_per_group(plan, t, hv):
     want = R.gated_rms_norm(o, z, w, EPS, True)
     for rows in (0, 1, 2, 4):
         plan.set_gated_rows(rows)
-        with torch.no_grad():
-            assert bitwise_equal(O.gated_rms_norm(o, z, w, EPS, True), want), rows
+        for once in (-1, 0, 1):  # L2 evict_first hint: measured choice, off, on
+            plan.set_gated_once(once)
+            with torch.no_grad():
+                assert bitwise_equal(O.gated_rms_norm(o, z, w, EPS, True), want), (rows, once)
+        plan.set_gated_once(-1)
         trainer = O.gated_rms_norm(o.clone().requires_grad_(), z.clone().requires_grad_(),
                                    w.clone().requires_grad_(), EPS, True)
         assert bitwise_equal(trainer.detach(), want), rows

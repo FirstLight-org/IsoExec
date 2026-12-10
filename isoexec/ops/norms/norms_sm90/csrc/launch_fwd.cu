@@ -87,7 +87,7 @@ void run_gated_r(const GatedArgs &a) {
   auto stream = at::cuda::getCurrentCUDAStream();
 #define G(SV, ZA)                                                                                    \
   launch(gated_fwd<K, L, MODE, WF, SV, ZA, R>, dim3(blocks), th, stream, \
-      a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, a.hv_mul, a.hv_shift, rpb, a.eps)
+      a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, a.hv_mul, a.hv_shift, rpb, a.eps, int(gated_stream_once(a.M)))
   if (a.rstd) { if (a.zaligned) G(true, true); else G(true, false); }
   else { if (a.zaligned) G(false, true); else G(false, false); }
 #undef G

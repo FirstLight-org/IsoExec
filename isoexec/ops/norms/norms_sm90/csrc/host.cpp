@@ -345,5 +345,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fwd_supported", &fwd_supported);
   // Execution plan only (tests/benchmarks): 0 measured plan, 1 narrow, 2 wide, 3 staged. Returns the old value.
   m.def("set_gated_rows", [](int v) { int old = gated_rows_override(); gated_rows_override() = v; return old; });
+  m.def("set_gated_once", [](int v) { int old = gated_once_override(); gated_once_override() = v; return old; });
   m.def("set_fwd_plan", [](int v) { int old = fwd_plan_override(); fwd_plan_override() = v; return old; });
 }

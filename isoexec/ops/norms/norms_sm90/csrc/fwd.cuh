@@ -402,7 +402,7 @@ template <int K, int L, int MODE, bool WF, bool SAVE, bool ZAL, int R>
 __global__ void __launch_bounds__(128)
 gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ z,
           int64_t szt, int64_t szh, const void *__restrict__ w, __nv_bfloat16 *__restrict__ out,
-          float *__restrict__ rstd, int64_t M, int hv, uint64_t hv_mul, int hv_shift, int rpb, float eps) {
+          float *__restrict__ rstd, int64_t M, int hv, uint64_t hv_mul, int hv_shift, int rpb, float eps, int once) {
   pdl_wait();
   // R rows per lane group (rows blockIdx.x * rpb * R + i * rpb + threadIdx.x / L, i < R): every
   // operand of the R rows is loaded before the first chain. An execution choice only.
@@ -410,7 +410,7 @@ gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *
   const int lane = threadIdx.x % L;
   // A surplus row slot (M not a multiple of rpb * R) reads row M-1 so that its lanes take part in the
   // warp's shuffles, and writes nothing: every output word has exactly one writer.
-  const uint64_t pol = l2_evict_first(); // x and the gate are read once
+  const uint64_t pol = l2_evict_first(); // x and the gate are read once (used when once: plan.h)
   int64_t rows[R];
   bool owner[R];
   uint4 xp[R][K];
@@ -424,7 +424,7 @@ gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *
     const __nv_bfloat16 *xr = x + row * sx + 8 * lane;
 #pragma unroll
     for (int k = 0; k < K; ++k)
-      xp[i][k] = ld16_once(xr + k * 8 * L, pol);
+      xp[i][k] = once ? ld16_once(xr + k * 8 * L, pol) : ld16(xr + k * 8 * L);
     // token = row / hv by multiply-shift (host: hv_mul = ceil(2^(31+s) / hv), exact for row < 2^31)
     const uint32_t tok = uint32_t((uint64_t(row) * hv_mul) >> hv_shift);
     const uint32_t head = uint32_t(row) - tok * uint32_t(hv);
@@ -432,7 +432,7 @@ gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       if constexpr (ZAL)
-        widen8(s[i] + 8 * k, ld16_once(zr + k * 8 * L + 8 * lane, pol));
+        widen8(s[i] + 8 * k, once ? ld16_once(zr + k * 8 * L + 8 * lane, pol) : ld16(zr + k * 8 * L + 8 * lane));
       else
         load8u(s[i] + 8 * k, zr, k, lane, L);
     }
