@@ -1,0 +1,113 @@
+"""Device memory of the engine state (the accounting behind the CPR-vs-native memory table): a pool holds exactly
+``(capacity + 1) x hv`` records of ``RECORD_BYTES`` plus the conv windows; binding it (the decode-split
+measurement included) never holds more than a pool's worth of transient records; decode allocates nothing but its
+output; a prefill's workspace is bounded by the pack's chunks.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from isoexec.ops.gdn.gdn_cpr_sm90 import build_state_pool, ops
+from isoexec.ops.gdn.gdn_cpr_sm90.tests._fixtures import DEV, SM90
+
+pytestmark = SM90
+D = 128
+
+
+@pytest.fixture(autouse=True)
+def _engine_env(monkeypatch):
+    monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
+    monkeypatch.setenv("ISOEXEC_GDN_NATIVE_KERNELS", "1")
+    monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
+    for name in ("ISOEXEC_GDN_NATIVE_STATE", "ISOEXEC_GDN_CPR_APC", "ISOEXEC_GDN_CPR_SLEEP"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _pool(capacity, hk, hv):
+    w = torch.zeros((2 * hk + hv) * D, 4, device=DEV, dtype=torch.bfloat16)
+    return build_state_pool(max_num_seqs=capacity, chunk_size=64, conv_weight=w, conv_bias=None,
+                            A_log=torch.zeros(hv, device=DEV), dt_bias=torch.zeros(hv, device=DEV),
+                            num_k_heads=hk, head_k_dim=D, num_v_heads=hv, head_v_dim=D, activation="silu",
+                            dtype=torch.bfloat16, device=DEV)
+
+
+def _pool_bytes(capacity, hk, hv):
+    return (capacity + 1) * (hv * ops.RECORD_BYTES + (2 * hk + hv) * D * 3 * 2)
+
+
+@pytest.mark.parametrize("hk,hv,capacity", [(2, 4, 512), (8, 24, 40)])   # 35B TP8 at 512; 27B TP2 (small capacity)
+def test_pool_holds_exactly_its_records_and_binding_is_bounded_by_capacity(monkeypatch, hk, hv, capacity):
+    monkeypatch.setenv("ISOEXEC_GDN_CPR_DECODE_TUNE", "1")
+    ops._SPLIT_TABLE.pop((torch.cuda.current_device(), hv, hk), None)
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    pool = _pool(capacity, hk, hv)
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated() - base
+    peak = torch.cuda.max_memory_allocated() - base
+    want = _pool_bytes(capacity, hk, hv)
+    # the pool plus its few small index tensors (slot map, LRU stamps, null scalar)
+    assert want <= held <= want + (8 << 20), (held, want)
+    # the decode-split measurement's transient records stay within the pool's own row count (was 513 rows always)
+    tune_rows = min(capacity, 512) + 1
+    assert peak <= held + tune_rows * hv * ops.RECORD_BYTES + (64 << 20), (peak, held)
+    table = ops._SPLIT_TABLE[(torch.cuda.current_device(), hv, hk)]
+    assert table[-1][0] <= capacity
+    del pool
+
+
+def test_decode_allocates_only_its_output():
+    hk, hv, n = 2, 4, 256
+    st = ops.CprState.allocate(n + 1, hv, DEV)
+    g = torch.Generator(device=DEV).manual_seed(0)
+    r = lambda *s: torch.randn(*s, generator=g, device=DEV).to(torch.bfloat16)
+    q, k, v, a, b = r(n, hk, D), r(n, hk, D), r(n, hv, D), r(n, hv), r(n, hv)
+    A, dt = torch.zeros(hv, device=DEV), torch.zeros(hv, device=DEV)
+    slots = torch.arange(1, n + 1, device=DEV, dtype=torch.int32)
+    out = torch.empty(n, hv, D, device=DEV, dtype=torch.bfloat16)
+    for split in ops._DECODE_SPLITS:
+        ops.decode(q, k, v, a, b, A, dt, st, slots, out=out, split=split)   # warm
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    for split in ops._DECODE_SPLITS:
+        ops.decode(q, k, v, a, b, A, dt, st, slots, out=out, split=split)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() == base
+
+
+@pytest.mark.parametrize("mode", ["two_pass", "prepared", "fused"])
+def test_prefill_workspace_is_bounded_by_the_packs_chunks(mode):
+    """The workspace accounting the memory table uses (prefill.cu's carve): per chunk and head, w/u/M/gates (+ the
+    two-pass S^/delta hand-off), plus per-sequence X/P rows when stateful; nothing for the fused mode."""
+    hk, hv, lens = 2, 4, [1000, 2048, 777, 3000, 1, 3414]
+    T, n, C = sum(lens), len(lens), 64
+    g = torch.Generator(device=DEV).manual_seed(1)
+    r = lambda *s: torch.randn(*s, generator=g, device=DEV).to(torch.bfloat16)
+    q, k, v, a, b = r(T, hk, D), r(T, hk, D), r(T, hv, D), r(T, hv), r(T, hv)
+    A, dt = torch.zeros(hv, device=DEV), torch.zeros(hv, device=DEV)
+    cu = [0]
+    for L in lens:
+        cu.append(cu[-1] + L)
+    cut, host = torch.tensor(cu, device=DEV, dtype=torch.int32), torch.tensor(cu)
+    st = ops.CprState.allocate(n + 1, hv, DEV)
+    slots = torch.arange(1, n + 1, device=DEV, dtype=torch.int32)
+    out = torch.empty(T, hv, D, device=DEV, dtype=torch.bfloat16)
+    chunks = sum((L + C - 1 + C - 1) // C for L in lens)
+    tiles = 0 if mode == "fused" else chunks
+    bound = tiles * (hv * (2 * C * D * 2 + C * C * 2 + 4 * C * 4) + hk * 2 * C * D * 2)
+    bound += 0 if mode == "fused" else n * hv * (C * C * 4 + 16 * C * 4)
+    bound += chunks * hv * (D * D * 2 + D * C * 2) if mode == "two_pass" else 0
+    bound += (4 * n + 4 * (n + 1) + 8 * chunks) + 64 * D * 2 + 4096   # plan arrays, zero operand, alignment
+    with ops._prefill_mode(mode):
+        ops.prefill(q, k, v, a, b, A, dt, cut, state=st, slot_in=slots, out=out, cu_seqlens_cpu=host)
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        ops.prefill(q, k, v, a, b, A, dt, cut, state=st, slot_in=slots, out=out, cu_seqlens_cpu=host)
+        torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - base <= bound, (mode, torch.cuda.max_memory_allocated() - base, bound)

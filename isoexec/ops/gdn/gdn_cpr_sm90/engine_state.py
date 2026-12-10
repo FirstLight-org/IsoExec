@@ -127,7 +127,7 @@ class CprSm90GDN(RecurrentGDN):
         self._row_pos: dict[int, int] = {}
         extension()   # compile at bind, never under CUDA-graph capture
         # measure the decode split per batch size once per process, before any graph captures a decode
-        ops.tune_decode_split(HV, self.num_k_heads, dev)
+        ops.tune_decode_split(HV, self.num_k_heads, dev, max_seqs=capacity)
         CPR_LAYERS.append(self)
 
     # -- shared-driver surface ------------------------------------------
