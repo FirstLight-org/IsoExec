@@ -25,7 +25,9 @@
 // equal to the sentinel is sent as the canonical NaN (exact: every operand passes through an __fadd_rn, W*C >= 2,
 // and an fp32 add with a NaN operand returns the canonical NaN whatever the payload). Roots are results of
 // __fadd_rn / RNE conversion, never the sentinel. Three rotating generations; call k receives into k%3. A consumer
-// re-arms every receive vector with the sentinel right after reading it (the line is still in L2): a peer writes that
+// re-arms every receive vector with the sentinel right after reading it, with st.volatile (= st.relaxed.sys: morally
+// strong with the peer's push, so read-write coherence orders it after the value consumed; a weak store there would
+// be a data race, PTX ISA 8.7.1; the line is still in L2): a peer writes that
 // generation again only in call k+3, after this rank's call k+2 pushes, which follow this kernel's completion. The
 // generation counter lives in device memory, advanced by the kernel's last block (graph-replay safe, rank-uniform).
 // A host loop may cut one large reduction into several calls (row tiles); each is a call.
@@ -245,12 +247,16 @@ __global__ void __launch_bounds__(512) flat_kernel(const __grid_constant__ Args 
     const int64_t rel = MODE == 1 ? i : int64_t(a.rank) * a.cu + i;
     if (MODE != 4 && rel >= a.units) continue;
     const int64_t u = MODE == 4 ? a.base + int64_t(a.rank) * a.ostride + i : a.base + rel;
+    // A one-shot multimem.st lands in EVERY rank's wire area, the sender's own slot included: there the own operand
+    // is read from that slot like a peer's (waited for, then re-armed below), so no slot is left holding bytes that
+    // a later call of another layout on this generation would take for a peer's arrival.
+    constexpr bool OWN_SLOT = MODE == 1 && MC;
     uint4 v[NOP][UIN];
 #pragma unroll
     for (int r = 0; r < W; ++r) {
 #pragma unroll
       for (int j = 0; j < C; ++j) {
-        if (r == a.rank) {
+        if (!OWN_SLOT && r == a.rank) {
           const uint4* src = reinterpret_cast<const uint4*>(in + j * a.plane_stride + u * 8);
 #pragma unroll
           for (int q = 0; q < UIN; ++q) v[r * C + j][q] = src[q];
@@ -262,7 +268,7 @@ __global__ void __launch_bounds__(512) flat_kernel(const __grid_constant__ Args 
     }
 #pragma unroll
     for (int r = 0; r < W; ++r) {
-      if (r == a.rank) continue;
+      if (!OWN_SLOT && r == a.rank) continue;
 #pragma unroll
       for (int j = 0; j < C; ++j) {
 #pragma unroll
@@ -277,12 +283,12 @@ __global__ void __launch_bounds__(512) flat_kernel(const __grid_constant__ Args 
     // call k+3, after this rank's call k+2 pushes, which follow this kernel's completion).
 #pragma unroll
     for (int r = 0; r < W; ++r) {
-      if (r == a.rank) continue;
+      if (!OWN_SLOT && r == a.rank) continue;
 #pragma unroll
       for (int j = 0; j < C; ++j) {
 #pragma unroll
         for (int q = 0; q < UIN; ++q)
-          *reinterpret_cast<uint4*>(rx + r * slot + ((j * UIN + q) * span + i) * 16) = make_uint4(~0u, ~0u, ~0u, ~0u);
+          st_volatile16(rx + r * slot + ((j * UIN + q) * span + i) * 16, make_uint4(~0u, ~0u, ~0u, ~0u));
       }
     }
     float f[NOP][8];
@@ -336,7 +342,7 @@ __global__ void __launch_bounds__(512) flat_kernel(const __grid_constant__ Args 
           g[q] = ld_volatile16(r2 + (q * a.units + rel) * 16);
         }
         if (pp != 0) reinterpret_cast<uint4*>(a.out)[(a.base + rel) * UOUT + q] = g[q];
-        *reinterpret_cast<uint4*>(r2 + (q * a.units + rel) * 16) = make_uint4(~0u, ~0u, ~0u, ~0u);
+        st_volatile16(r2 + (q * a.units + rel) * 16, make_uint4(~0u, ~0u, ~0u, ~0u));
       }
     }
   }
@@ -345,7 +351,10 @@ __global__ void __launch_bounds__(512) flat_kernel(const __grid_constant__ Args 
   __syncthreads();
   if (threadIdx.x == 0) {
     // Every thread of this block read ctl[0] (above, before the __syncthreads); the last block to arrive advances it.
-    const unsigned long long done = atomicAdd(&a.ctl[1], 1ull);
+    // acq_rel: each block's arrival releases its reads of ctl[0] (ordered before it by the __syncthreads), the last
+    // block's arrival acquires them all, so its stores below happen after every read (PTX ISA 8.8 release sequence).
+    unsigned long long done;
+    asm volatile("atom.add.acq_rel.gpu.global.u64 %0, [%1], 1;" : "=l"(done) : "l"(a.ctl + 1) : "memory");
     if (done == gridDim.x - 1) {
       a.ctl[1] = 0ull;
       a.ctl[0] = call + 1ull;
