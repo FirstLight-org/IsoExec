@@ -40,7 +40,7 @@ template <int K, int L, int MODE, bool WF, bool RES>
 void run_rms(const FwdArgs &a) {
   auto stream0 = at::cuda::getCurrentCUDAStream();
   if constexpr (L == 32 && K >= 4) {
-    switch (fwd_plan(a.M, K)) {
+    switch (fwd_plan(a.M, K, RES)) {
     case Plan::Wide:
       if (a.rstd)
         launch(rms_fwd_wide<K, 4, MODE, WF, RES, true>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);

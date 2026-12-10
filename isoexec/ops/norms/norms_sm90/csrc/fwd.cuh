@@ -86,7 +86,10 @@ rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__
   constexpr int N = 8 * L * K;
   constexpr bool WREG = MODE != 0 && !WF && K <= KW_REG;
   int64_t row = int64_t(blockIdx.x) * rpb + threadIdx.x / L;
-  row = row < M ? row : M - 1; // tail rows of the last block recompute row M-1 (same bits)
+  // A surplus row slot of the last block (M not a multiple of rpb) reads row M-1 so that its lanes take
+  // part in the warp's shuffles, and writes nothing: every output word has exactly one writer.
+  const bool owner = row < M;
+  row = owner ? row : M - 1;
   int lane = threadIdx.x % L;
   const int col = 8 * lane;
   const __nv_bfloat16 *xr = x + row * sx + col;
@@ -129,14 +132,18 @@ rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__
   }
   if constexpr (RES) {
     __nv_bfloat16 *hrow = hout + row * N + col;
+    if (owner) {
 #pragma unroll
-    for (int k = 0; k < K; ++k)
-      st16(hrow + k * 8 * L, hp[k]);
+      for (int k = 0; k < K; ++k)
+        st16(hrow + k * 8 * L, hp[k]);
+    }
   }
   acc = warp_fold(acc, L);
   float rs = inv_rms<N>(acc, eps);
   if constexpr (SAVE)
-    store_if(rstd + row, rs, lane == 0);
+    store_if(rstd + row, rs, owner && lane == 0);
+  if (!owner)
+    return; // after the fold: no shuffle follows
   __nv_bfloat16 *orow = out + row * N;
 #pragma unroll
   for (int k = 0; k < K; ++k) {
@@ -401,18 +408,23 @@ gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *
   // operand of the R rows is loaded before the first chain. An execution choice only.
   constexpr int C = 8 * K, N = 8 * L * K;
   const int lane = threadIdx.x % L;
+  // A surplus row slot (M not a multiple of rpb * R) reads row M-1 so that its lanes take part in the
+  // warp's shuffles, and writes nothing: every output word has exactly one writer.
+  const uint64_t pol = l2_evict_first(); // x and the gate are read once
   int64_t rows[R];
+  bool owner[R];
   uint4 xp[R][K];
   float s[R][C];
 #pragma unroll
   for (int i = 0; i < R; ++i) {
     int64_t row = (int64_t(blockIdx.x) * R + i) * rpb + threadIdx.x / L;
-    row = row < M ? row : M - 1; // tail rows recompute row M-1 (same bits)
+    owner[i] = row < M;
+    row = owner[i] ? row : M - 1;
     rows[i] = row;
     const __nv_bfloat16 *xr = x + row * sx + 8 * lane;
 #pragma unroll
     for (int k = 0; k < K; ++k)
-      xp[i][k] = ld16(xr + k * 8 * L);
+      xp[i][k] = ld16_once(xr + k * 8 * L, pol);
     // token = row / hv by multiply-shift (host: hv_mul = ceil(2^(31+s) / hv), exact for row < 2^31)
     const uint32_t tok = uint32_t((uint64_t(row) * hv_mul) >> hv_shift);
     const uint32_t head = uint32_t(row) - tok * uint32_t(hv);
@@ -420,7 +432,7 @@ gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       if constexpr (ZAL)
-        widen8(s[i] + 8 * k, ld16(zr + k * 8 * L + 8 * lane));
+        widen8(s[i] + 8 * k, ld16_once(zr + k * 8 * L + 8 * lane, pol));
       else
         load8u(s[i] + 8 * k, zr, k, lane, L);
     }
@@ -451,7 +463,9 @@ gated_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *
     float rs = inv_rms<N>(acc, eps);
     silu_fixup<C>(s[i], zk, rare);
     if constexpr (SAVE)
-      store_if(rstd + rows[i], rs, lane == 0);
+      store_if(rstd + rows[i], rs, owner[i] && lane == 0);
+    if (!owner[i])
+      continue; // later rows still run every shuffle with the whole warp
     __nv_bfloat16 *orow = out + rows[i] * N;
 #pragma unroll
     for (int k = 0; k < K; ++k) {

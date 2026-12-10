@@ -21,6 +21,22 @@ namespace norms_sm90 {
 // the launch attribute this is a no-op. Schedule only.
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 
+// L2 eviction priority for operands read exactly once (a cache hint: no effect on any value). The
+// gated out-norm streams x and the gate through L2 marked evict_first, as Inductor's codegen of the
+// native statement does, so they do not push the output (read next by out_proj) out of L2.
+__device__ __forceinline__ uint64_t l2_evict_first() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ uint4 ld16_once(const void *ptr, uint64_t pol) {
+  uint4 r;
+  asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(ptr), "l"(pol));
+  return r;
+}
+
 // Split one 128-bit load (eight bf16 values) into eight exact fp32 values.
 __device__ __forceinline__ void split8(float *v, uint4 q) {
   asm volatile("{ .reg .b16 a; .reg .b16 b; .reg .b16 c; .reg .b16 d; "
@@ -101,10 +117,11 @@ __device__ __forceinline__ float warp_fold(float acc, int L) {
 
 // silu(z) = div.rn(z, add.rn(1, expf(-z))) for C bf16 gates of one lane, without the branches of the
 // general div.rn on the common path: for d = add.rn(1, expf(-z)) < 2^126 and z not +-0 or +inf, the
-// quotient from the refined ftz reciprocal (two fma) and one correction (two fma) is the correctly
-// rounded quotient; every other gate (z <= -87.5, -inf, +-0, +inf, NaN) is divided by div.rn itself on
-// a warp-uniform rare path. Equal to __fdiv_rn bit for bit on all 65536 bf16 gate values (checked
-// exhaustively; tests/test_gated_all_gates_gpu.py runs the kernel on every one of them).
+// quotient q = mul.rn(z, r) from the ftz reciprocal estimate r plus one correction
+// fma(fma(-d, q, z), r, q) is the correctly rounded quotient; every other gate (z <= -87.5, -inf, +-0,
+// +inf, NaN) is divided by div.rn itself on a warp-uniform rare path. Equal to __fdiv_rn bit for bit on
+// all 65536 bf16 gate values: tests/test_silu_quotient_gpu.py compares the fp32 quotient on every gate,
+// tests/test_gated_all_gates_gpu.py runs the kernel on every one of them.
 // Split in two so the branch-free part can be scheduled with the row's fold: silu_fast writes the
 // quotient of every gate and returns whether any gate of this lane needs the exact path, which
 // silu_fixup (called by the whole warp) then takes.
@@ -118,9 +135,8 @@ __device__ __forceinline__ bool silu_fast(float *s, float *z) {
     const float d = __fadd_rn(1.f, expf(-zc));
     float r;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
-    const float t = __fmaf_rn(-d, r, 1.f), rr = __fmaf_rn(t, r, r);
-    const float q = __fmul_rn(zc, rr);
-    s[c] = __fmaf_rn(__fmaf_rn(-d, q, zc), rr, q);
+    const float q = __fmul_rn(zc, r);
+    s[c] = __fmaf_rn(__fmaf_rn(-d, q, zc), r, q);
     any |= !(d < 0x1p126f) || zc == 0.f || zc == __int_as_float(0x7f800000);
   }
   return any;

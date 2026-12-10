@@ -45,11 +45,13 @@ inline int fwd_threads(Lanes l, int64_t rows) { return l.L >= 32 || rows < 256 ?
 //           store and normalize their chunks (rms_fwd_wide): the latency plan for few rows;
 //   Staged  one row per 4-warp CTA, each operand read once, squares staged in shared memory
 //           (rms_fwd_staged): the bandwidth plan for many wide rows.
-// The thresholds are measured on H100 (section51 norms bench). ``fwd_plan_override`` forces one plan
-// (tests and benchmarks: 1 narrow, 2 wide, 3 staged).
+// The thresholds are measured on H100 (section51 norms bench, 2026-12-10): at K = 8 (hidden 2048) Wide
+// beats Narrow through 1024 rows with the residual join and 2048 without; at K >= 16 (hidden 4096/5120)
+// Wide through 1024 rows, Staged above. ``fwd_plan_override`` forces one plan (tests and benchmarks:
+// 1 narrow, 2 wide, 3 staged).
 enum class Plan { Narrow, Wide, Staged };
 inline int &fwd_plan_override() { static int v = 0; return v; }
-inline Plan fwd_plan(int64_t rows, int K) {
+inline Plan fwd_plan(int64_t rows, int K, bool res = false) {
   switch (fwd_plan_override()) {
   case 1: return Plan::Narrow;
   case 2: return Plan::Wide;
@@ -58,8 +60,8 @@ inline Plan fwd_plan(int64_t rows, int K) {
   }
   if (K < 4)
     return Plan::Narrow;
-  if (K <= 8)
-    return rows <= 128 ? Plan::Wide : Plan::Narrow;
+  if (K <= 8) // hidden 2048 (K = 8): Wide wins through 1024 rows with the residual join, 2048 without
+    return rows <= (res ? 1024 : 2048) ? Plan::Wide : Plan::Narrow;
   return rows <= 1024 ? Plan::Wide : Plan::Staged;
 }
 
