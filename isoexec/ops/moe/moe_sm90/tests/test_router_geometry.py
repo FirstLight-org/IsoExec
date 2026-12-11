@@ -63,4 +63,4 @@ def test_no_grad_router_equals_grad_router(experts, hidden, monkeypatch):
         assert torch.equal(engine.view(torch.int32), trainer.detach().view(torch.int32)), m
         assert torch.equal(alone.view(torch.int32), engine[:1].view(torch.int32)), m
         assert torch.equal(again.view(torch.int32), engine.view(torch.int32)), m
-    assert sum(narrow) >= 3 * 19  # router_config served every no-grad call
+    assert sum(narrow) >= 3 * 19  # either kernel, both counted  # router_config served every no-grad call

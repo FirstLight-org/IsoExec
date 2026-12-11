@@ -28,7 +28,7 @@ def route_score_fp32(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
     """
     w = router_w.to(torch.float32)
     if (not torch.is_grad_enabled() and x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2
-            and x.stride(1) == 1 and torch.cuda.get_device_capability(x.device) == (9, 0)
+            and x.size(0) > ROUTER_BF16A_ROWS and x.stride(1) == 1 and torch.cuda.get_device_capability(x.device) == (9, 0)
             and _persistent_mm_installed()):
         # The exact BF16->FP32 widening in registers instead of a materialised [T, H] FP32 copy: same
         # operand values into the same TF32 chain (isoexec/ops/moe/router_score.py).
@@ -44,6 +44,11 @@ def route_score_fp32(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
         stock = getattr(V, "_isoexec_stock_matmul_persistent", V.matmul_persistent)
         return stock(a, w.t(), config=router_config(a.size(0), w.size(0)))
     return torch.mm(a, w.t())
+
+
+# Above this many rows the in-register widening beats the cast + persistent kernel (H100: 4096 rows 23 vs
+# 48 us of kernels; at 512 rows 17 vs 14 us, where the non-persistent tile loop costs more than the copy).
+ROUTER_BF16A_ROWS = 1024
 
 
 def router_config(m: int, n: int) -> dict:
