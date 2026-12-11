@@ -262,8 +262,13 @@ class VllmModel(nn.Module):
         device = torch.device("cuda", torch.cuda.current_device())
         lap("model_init.placement")
         overlaps = getattr(vllm_config.parallel_config, "use_ubatching", False)
-        banks = (bank for _, component in placement_bound(self.body)
-                 for bank in component.engine_parameter_banks(overlapping_microbatches=overlaps))
+        banks = [bank for _, component in placement_bound(self.body)
+                 for bank in component.engine_parameter_banks(overlapping_microbatches=overlaps)]
+        # Packed projection sites are allocated as their packed buffers from the start (adopted by the pack),
+        # so packing frees no member storage inside the weights pool.
+        from isoexec.ops.mm.packed_proj import engine_proj_banks
+
+        banks += engine_proj_banks(self.body, claimed=[p for bank in banks for p in bank])
         allocate_tensors(self, device=device, parameter_banks=banks)
         lap("model_init.allocate")
         # One host copy per node: the host's lowest TP rank loads it, the others map it (collective).

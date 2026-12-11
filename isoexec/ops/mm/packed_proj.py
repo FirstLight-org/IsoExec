@@ -136,6 +136,8 @@ _ATTACHED: "weakref.WeakSet" = weakref.WeakSet()
 VIOLATION_COUNT = 0
 ALLOC_COUNT = 0
 REUSE_COUNT = 0
+#: Sites whose members were allocated as one exact bank (``engine_proj_banks``) and adopted as the buffer.
+ADOPT_COUNT = 0
 REPACK_COUNT = 0
 REPACK_SKIPPED = 0
 REFUSED_FOREIGN_STORAGE = 0
@@ -268,6 +270,43 @@ def _private_storage(p: torch.nn.Parameter) -> bool:
         return False
 
 
+def _exact_bank(params) -> torch.Tensor | None:
+    """The ``[sum(N_i), H]`` view when ``params`` are, in order, adjacent rows that together are a WHOLE storage
+    (nothing else can have a claim on it: a DDP / FSDP bucket holds other parameters too); else ``None``."""
+    view = adjacent_rows([p.data for p in params])
+    if view is None or type(params[0].data) is not torch.Tensor or params[0].data.storage_offset() != 0:
+        return None
+    if view.untyped_storage().nbytes() != view.numel() * view.element_size():
+        return None
+    return view
+
+
+def engine_proj_banks(model, claimed=()) -> list[list[torch.nn.Parameter]]:
+    """Each packable site's member parameters, in concat order, for ``allocate_tensors(parameter_banks=)``: a
+    site allocated as one bank is packed by adoption, with no copy and no freed member storage. Sites that
+    cannot be banked (fewer than two 2-D members, ragged width or dtype, a member already claimed by another
+    bank) are left to the ordinary pack."""
+    claimed = {id(p) for p in claimed}
+    banks = []
+    for mod in model.modules():
+        if not (hasattr(mod, "packed_proj") and hasattr(mod, "packed_proj_roles")):
+            continue
+        roles = _roles(mod)
+        if len(roles) < 2:
+            continue
+        params = [mod._parameters.get(a) for a in roles]
+        if any(p is None or p.dim() != 2 or id(p) in claimed for p in params):
+            continue
+        if len({id(p) for p in params}) != len(params):
+            continue
+        if any(p.shape[1] != params[0].shape[1] or p.dtype != params[0].dtype or not p.is_contiguous()
+               for p in params):
+            continue
+        claimed.update(id(p) for p in params)
+        banks.append(params)
+    return banks
+
+
 def _capturing(device: torch.device) -> bool:
     """Is a CUDA graph being captured on this device's stream right now?
 
@@ -364,7 +403,7 @@ def pack_site(mod, *, force: bool = False) -> torch.Tensor | None:
     intact and the right shape/dtype/device, so a site allocates its buffer exactly once for the life
     of the process -- a CUDA-graph replay bakes the buffer address at capture time.
     """
-    global ALLOC_COUNT, REUSE_COUNT, REFUSED_FOREIGN_STORAGE
+    global ALLOC_COUNT, REUSE_COUNT, ADOPT_COUNT, REFUSED_FOREIGN_STORAGE
     attrs = _roles(mod)
     if len(attrs) < 2:
         return None
@@ -393,10 +432,14 @@ def pack_site(mod, *, force: bool = False) -> torch.Tensor | None:
     if any(p.data.is_meta or p.data.device.type == "meta" for p in params):
         return None
 
+    # Members allocated as one exact bank (engine_proj_banks): the packed buffer already exists -- adopt it
+    # instead of copying into a new one and freeing the members (which, inside vLLM's sleep-mode pool, left
+    # every packed site's member bytes as holes no later allocation could reuse: 15.5 GiB at 27B TP2).
+    bank = _exact_bank(params) if old is None else None
     # A41: refuse if anything but us owns these bytes. On the re-pack path a parameter already
     # sitting inside OUR buffer is ours, not foreign.
     for p in params:
-        if _private_storage(p):
+        if bank is not None or _private_storage(p):
             continue
         if old is not None and _in_buffer(p, old.buf):
             continue
@@ -436,6 +479,9 @@ def pack_site(mod, *, force: bool = False) -> torch.Tensor | None:
     ):
         buf = prev
         REUSE_COUNT += 1
+    if buf is None and bank is not None and bank.shape == shape:
+        buf = bank
+        ADOPT_COUNT += 1
     if buf is None:
         # Through ``param_storage``'s allocator, so a vLLM worker gets it from the sleepable CuMem
         # pool (level-1 sleep must be able to offload these bytes) and the post-pack allocator
