@@ -493,7 +493,25 @@ class WorkerApc:
             install_boundaries(layers, rows, [p for _i, p, _k in adopt], checkpoints)
             WORKER_STATS["adopted"] += len(adopt)
             WORKER_STATS["adopted_tokens"] += sum(p for _i, p, _k in adopt)
-        if capture:
+        if capture and self.store.slots:
+            # Slab mode: each checkpoint is captured straight into the slot the store reserved for it.
+            todo, dst = [], []
+            for item in capture:
+                if self.index.full():
+                    WORKER_STATS["skipped_full"] += 1
+                    continue
+                got = self.store.reserve()
+                if got is None:
+                    break
+                todo.append((item, got[0]))
+                dst.append((got[1], got[2]))
+            if todo:
+                rows = [l0._slot2row[int(slots[i])] for (i, _p, _k), _s in todo]
+                capture_boundaries(layers, rows, [p for (_i, p, _k), _s in todo], out=dst)
+                for ((_i, p, key), slot), (rec, conv) in zip(todo, dst):
+                    if self.store.put(key, p, rec, conv, slot=slot):
+                        WORKER_STATS["captured"] += 1
+        elif capture:
             rows = [l0._slot2row[int(slots[i])] for i, _p, _k in capture]
             taken = capture_boundaries(layers, rows, [p for _i, p, _k in capture])
             for (i, p, key), (rec, conv) in zip(capture, taken):

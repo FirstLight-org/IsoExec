@@ -13,7 +13,7 @@ the same flags, so they always run the same mode.
 | Core package on sm100 | `ops/gdn/gdn_cpr_sm100` (`sm100_cpr_v1`) | `ops/gdn/gdn_recurrent_sm100` (`fla_native_recurrent_v1`) |
 | Trainer forward | chunk-parallel CUDA kernel | vLLM's fused recurrent Triton kernel, one token after another |
 | Trainer backward | FLA's chunked backward | FLA's chunked backward (through an eager rebuild of l2norm and gating) |
-| Engine state | IsoExec's private pool, sized by `max_num_seqs` and kept outside vLLM's KV cache; `ISOEXEC_GDN_CPR_MIN_PAGES=1` shrinks vLLM's mamba pages to slot ids | vLLM's own mamba cache pages (fp32), allocated, evicted and slept by vLLM |
+| Engine state | IsoExec's private pool, sized by `max_num_seqs` and kept outside vLLM's KV cache; `ISOEXEC_GDN_CPR_MIN_PAGES` (default 1) shrinks vLLM's mamba pages to slot ids | vLLM's own mamba cache pages (fp32), allocated, evicted and slept by vLLM |
 | Around training | the pool is discarded with the engine's KV cache by CPR sleep (`ISOEXEC_GDN_CPR_SLEEP=1`) | nothing beyond vLLM's own sleep |
 | Chunked prefill | with `ISOEXEC_GDN_CHUNKED_PREFILL=1` | always available |
 | vLLM runner and CUDA graphs | Model Runner V2: `FULL_AND_PIECEWISE` (default), `FULL_DECODE_ONLY` or `NONE` | Model Runner V2: `FULL_AND_PIECEWISE` (default), `FULL_DECODE_ONLY` or `NONE` |
@@ -115,7 +115,7 @@ and the bf16 conv window. Per GPU the pool is about
 For Qwen3.6-27B on B200 (48 GDN layers, 48 value heads, 10240 conv channels) that is 0.37 GiB per
 sequence at TP1 and 0.18 GiB per sequence at TP2, so `max_num_seqs=256` at TP2 takes 47 GiB per GPU. It
 fits beside the 25 GiB of TP2 weights and a 48 GiB KV cache on a B200 (about 120 GiB of its 179 GiB).
-With `ISOEXEC_GDN_CPR_MIN_PAGES=1` the KV budget goes almost entirely to attention, since the mamba pages
+With `ISOEXEC_GDN_CPR_MIN_PAGES=1` (the default under cpr) the KV budget goes almost entirely to attention, since the mamba pages
 shrink to slot ids. For Qwen3.8-27B on H100 at TP4 (48 GDN layers, 12 local value heads, 2560 local conv
 channels) the sm90 pool is 76.5 MiB per sequence, so `max_num_seqs=256` takes about 19.2 GiB per GPU; the pool
 is allocated before vLLM profiles memory, so it comes out of the `gpu_memory_utilization` budget.
@@ -157,6 +157,55 @@ all-to-all gives every CP rank the whole packed sequence for `1/cp` of this TP r
 core runs unchanged, and a second all-to-all returns the rank's own tokens. See
 [Trainer context parallelism](context-parallelism.md), which also covers attention, MoE and context
 parallelism together with expert parallelism.
+
+## Speculative decoding (design, not implemented)
+
+Speculative and MTP decoding are refused today (`gdn_engine_patch.resumable_engine_args_for`; a batch with
+`spec_sequence_masks` raises). A verify step feeds each request `1 + k` tokens (the last accepted token and `k`
+drafts) and learns only at the next step how many of them were accepted (`GDNAttentionMetadata.num_accepted_tokens`).
+vLLM's own GDN handles this by giving each request `1 + k` state slots (`spec_state_indices_tensor`), writing the
+state after every draft position and reading the accepted one next step. Done that way, CPR would hold `(1 + k)`
+records per request: `(1 + k) x` the pool. At 27B TP2 that is 153 MiB per request per extra slot.
+
+**What makes rollback exact without extra records.** A record is the chunk-boundary state `S_c` at the last
+multiple of 64 plus the open chunk's rows `[0, pos mod 64)` (`csrc/state.cuh`). Under the resumable contract
+(one call == chunked == decode), the state after any prefix is a function of those tokens alone. So the state
+after the accepted tokens can always be re-derived from the last committed record by replaying them.
+
+Rolling back in place by truncating `pos` is **not** exact in general, so it is not the design:
+
+- A verify step that crosses a 64-token boundary has already replaced `S_c`.
+- A step that crosses a 16-row block has overwritten `pb` (the P rows of the open 16-row block).
+
+**The design: keep the committed record, verify read-only.** For each spec request at step `t`, with `a` tokens
+accepted at step `t - 1` (known from `num_accepted_tokens`):
+
+1. **Commit:** prefill the `a` accepted tokens from the committed slot into the same slot (`ops.prefill`
+   `slot_in = slot_out = row`). Do the same for the conv window (in-place conv over the accepted tokens).
+2. **Verify:** prefill the `1 + k` verify tokens from that slot with `slot_out = NULL` (the kernels discard the
+   state, `ops.prefill`). The conv runs over the window plus the verify tokens without writing it back. The
+   outputs for every verify position equal what a non-speculative engine would compute at those positions
+   (prefill == decode bitwise), so acceptance sees the same bits it would see without speculation.
+
+Both are packs of the existing chunked-prefill path: no new kernel arithmetic and no extra state memory. Cost per
+step is `a + 1 + k` tokens instead of `1 + k`, at most about 2x for the GDN layers. It must be two launches,
+because a slot written by one sequence of a pack must not be read by another sequence of the same pack. The
+prefill path is not FULL-graph captured, so spec batches run under PIECEWISE breaks like mixed batches.
+
+**What the integration needs (`runtimes/vllm/gdn_engine_patch.gdn_layer_core`):**
+
+- Split spec requests out of the batch using `spec_sequence_masks`, `spec_query_start_loc` and
+  `num_accepted_tokens`.
+- Keep the accepted tokens of step `t - 1` per request on the host, because the CPR driver already mirrors
+  prompt tokens for APC. vLLM passes only counts, not the token ids, to the GDN layer, so the layer must cache
+  the previous step's verify inputs (`x`, `a`, `b` rows) per request until the accept count arrives. That is
+  `(1 + k)` token rows per request, not states.
+- Run the two packs, then lift the refusal in `resumable_engine_args_for` and `assert_engine_args_compatible`.
+- The draft model: Qwen3.5/3.6 MTP layers are full attention, so the drafter keeps no GDN state. An EAGLE
+  drafter with GDN layers would need the same treatment.
+
+Acceptance needs a bitwise e2e cell: spec on vs off, same seeds, equal tokens and logprob bits. Draft
+acceptance then cannot change any emitted bit.
 
 ## Refused combinations
 

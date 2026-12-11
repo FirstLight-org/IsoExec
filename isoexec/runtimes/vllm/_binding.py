@@ -104,9 +104,7 @@ def refuse_uncapturable_expert_parallel(body: fx.GraphModule, mode: str) -> None
     such bindings run with ``cudagraph_mode`` NONE. A binding marks itself ``graph_capturable``
     when its exchange is sized on the device.
     """
-    from isoexec.ops._dispatch import current_arch
-
-    if mode == "NONE" or current_arch() == "sm90":    # SM90 keeps main's engine construction: no such refusal
+    if mode == "NONE":
         return
     for site, module in executed_modules(body, prefix="body"):
         fn = None
@@ -378,6 +376,10 @@ def bind_gdn_cores(body: fx.GraphModule, *, vllm_config: VllmConfig, prefix: str
     for site, module in executed_modules(body, prefix="body"):
         if isinstance(module, GDN):
             _bind_gdn_core(module, site, table, vllm_config=vllm_config, prefix=prefix)
+    from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, cpr_apc_allocate_slab
+
+    if vllm_config.cache_config.enable_prefix_caching:
+        cpr_apc_allocate_slab([pool for pool in CPR_LAYERS if not getattr(pool, "_native", False)])
 
 
 def _bind_gdn_core(module: GDN, site: str, table: OpTable, *, vllm_config: VllmConfig, prefix: str) -> None:

@@ -146,12 +146,66 @@ class CprBoundaryStore:
         self.full_refusals = 0
         self.retired_hits = 0
         self._said_oversize = False
+        # Slab mode (attach_slab): every checkpoint lives in one fixed slot of a buffer allocated before vLLM
+        # sizes its KV cache, so the store is inside the gpu_memory_utilization budget and a capture writes
+        # straight into its slot. key -> slot for live and retiring checkpoints.
+        self._slab: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._free_slots: list[int] = []
+        self._slot: dict[bytes, int] = {}
+        self._retired_slot: dict[bytes, int] = {}
 
     def __contains__(self, key: bytes) -> bool:
         return key in self._d
 
     def __len__(self) -> int:
         return len(self._d)
+
+    def attach_slab(self, rec: torch.Tensor, conv: torch.Tensor) -> None:
+        """Serve every checkpoint from slot ``i`` of ``rec[i]`` / ``conv[i]``; the budget becomes the slab."""
+        if self._d or self._retired:
+            raise RuntimeError("[isoexec-gdn] a boundary store takes its slab before its first checkpoint")
+        if rec.shape[0] != conv.shape[0] or rec.shape[0] <= 0:
+            raise ValueError("[isoexec-gdn] a boundary slab needs the same positive slot count for both tensors")
+        self._slab = (rec, conv)
+        self._free_slots = list(range(rec.shape[0] - 1, -1, -1))
+        self.budget = rec.shape[0] * self._size(rec[0], conv[0])
+
+    @property
+    def slots(self) -> int:
+        return 0 if self._slab is None else int(self._slab[0].shape[0])
+
+    @property
+    def live_slots(self) -> int:
+        """Slots live checkpoints may hold. The rest is headroom for evicted ones serving their retirement grace
+        (an evicted checkpoint keeps its slot ``retire_steps`` ticks), as the dynamic store lets retiring bytes
+        ride on top of its budget."""
+        if self.retire_steps <= 0 or not self.evict:
+            return self.slots
+        return max(1, self.slots - max(1, self.slots // 8))
+
+    def reserve(self) -> tuple[int, torch.Tensor, torch.Tensor] | None:
+        """A free slab slot ``(slot, rec, conv)`` to capture into, evicting LRU checkpoints beyond
+        :attr:`live_slots`; None when no slot is free (a lost cache fill, never a wrong resume). Hand the slot
+        to :meth:`put` or :meth:`unreserve`."""
+        if self._slab is None:
+            raise RuntimeError("[isoexec-gdn] reserve() needs a slab (attach_slab)")
+        while len(self._d) >= self.live_slots and self.evict and self._d:
+            k, v = self._d.popitem(last=False)
+            self._retire(k, v)
+            self.evictions += 1
+        if not self._free_slots:
+            self.full_refusals += 1
+            return None
+        slot = self._free_slots.pop()
+        return slot, self._slab[0][slot], self._slab[1][slot]
+
+    def unreserve(self, slot: int) -> None:
+        self._free_slots.append(int(slot))
+
+    def _release_slot(self, table: dict, key: bytes) -> None:
+        slot = table.pop(key, None)
+        if slot is not None:
+            self._free_slots.append(slot)
 
     @property
     def nbytes(self) -> int:
@@ -183,18 +237,44 @@ class CprBoundaryStore:
         for hook in list(CPR_APC_ON_RETRACT):
             hook(key)
         self._bytes -= n
+        slot = self._slot.pop(key, None)
         if self.retire_steps > 0:
             old = self._retired.pop(key, None)
             if old is not None:
                 self._retired_bytes -= old[4]
+                self._release_slot(self._retired_slot, key)
             self._retired[key] = (self._step + self.retire_steps, pos, e, c, n)
             self._retired_bytes += n
+            if slot is not None:
+                self._retired_slot[key] = slot
+        elif slot is not None:
+            self._free_slots.append(slot)
 
-    def put(self, key: bytes, pos: int, entry: torch.Tensor, conv: torch.Tensor) -> bool:
-        """Store one checkpoint. Returns True iff a NEW entry was stored (the publisher's cue)."""
+    def put(self, key: bytes, pos: int, entry: torch.Tensor, conv: torch.Tensor, slot: int | None = None) -> bool:
+        """Store one checkpoint. Returns True iff a NEW entry was stored (the publisher's cue).
+
+        In slab mode ``entry``/``conv`` are the views :meth:`reserve` returned for ``slot``; a False return hands
+        the slot back."""
+        if (slot is None) != (self._slab is None):
+            raise RuntimeError("[isoexec-gdn] a slab store takes reserved slots, a dynamic store takes none")
         if key in self._d:
             self._d.move_to_end(key)
+            if slot is not None:
+                self.unreserve(slot)
             return False
+        if slot is not None:  # reserve() already made room
+            old = self._retired.pop(key, None)
+            if old is not None:
+                self._retired_bytes -= old[4]
+                self._release_slot(self._retired_slot, key)
+            n = self._size(entry, conv)
+            self._d[key] = (int(pos), entry, conv)
+            self._slot[key] = int(slot)
+            self._bytes += n
+            self.stores += 1
+            for hook in list(CPR_APC_ON_STORE):
+                hook(key)
+            return True
         n = self._size(entry, conv)
         if n > self.budget:  # a single checkpoint bigger than the whole budget: refuse, do not thrash
             if not self._said_oversize:
@@ -238,6 +318,7 @@ class CprBoundaryStore:
         done = [k for k, r in self._retired.items() if r[0] <= self._step]
         for k in done:
             self._retired_bytes -= self._retired.pop(k)[4]
+            self._release_slot(self._retired_slot, k)
         return len(done)
 
     def retire_all(self) -> None:
@@ -250,6 +331,10 @@ class CprBoundaryStore:
         self._d.clear()
         self._retired.clear()
         self._bytes = self._retired_bytes = 0
+        if self._slab is not None:
+            self._slot.clear()
+            self._retired_slot.clear()
+            self._free_slots = list(range(self.slots - 1, -1, -1))
         for hook in list(CPR_APC_ON_CLEAR):  # retract the published index BEFORE anyone can admit
             hook()
 
@@ -263,6 +348,7 @@ class CprBoundaryStore:
             "stores": self.stores,
             "evictions": self.evictions,
             "full_refusals": self.full_refusals,
+            "slots": self.slots,
         }
 
 
@@ -285,6 +371,45 @@ def cpr_apc_store() -> CprBoundaryStore:
     if CPR_APC_STORE is None:
         CPR_APC_STORE = CprBoundaryStore(cpr_apc_budget_bytes(), evict=True, retire_steps=APC_RETIRE_STEPS)
     return CPR_APC_STORE
+
+
+def cpr_apc_allocate_slab(layers) -> int:
+    """Preallocate the boundary store as one slab of fixed checkpoint slots for ``layers`` (this worker's GDN
+    pools), so it is allocated while the model is built -- inside vLLM's ``gpu_memory_utilization`` budget,
+    like the pools -- instead of growing after the KV cache was sized. Under vLLM sleep mode it is a tagged
+    arena, discarded at sleep with the pools (the store is dropped at every sleep anyway). Returns the slot
+    count; 0 leaves the store dynamic (prefix caching off, a family without slab capture, or a budget smaller
+    than one checkpoint)."""
+    if not cpr_apc_enabled() or not layers:
+        return 0
+    cls = type(layers[0])
+    if not getattr(cls, "capture_writes_out", False) or any(type(ly) is not cls for ly in layers):
+        return 0
+    store = cpr_apc_store()
+    if store.slots:
+        return store.slots
+    first = layers[0]
+    rec_shape = (len(layers), first.num_v_heads, int(cls.boundary_bytes()))
+    conv_shape = (len(layers), *first.conv_state.shape[1:])
+    per = (int(np.prod(rec_shape)) + int(np.prod(conv_shape)) * first.conv_state.element_size())
+    n = store.budget // per
+    if n <= 0:
+        return 0
+    from .gdn_cpr_sleep import alloc_cpr_arena
+
+    dev = first.ssm_state.device
+    arena = alloc_cpr_arena([("rec", (n, *rec_shape), torch.uint8),
+                             ("conv", (n, *conv_shape), first.conv_state.dtype)], dev)
+    if arena is None:
+        rec = torch.empty((n, *rec_shape), dtype=torch.uint8, device=dev)
+        conv = torch.empty((n, *conv_shape), dtype=first.conv_state.dtype, device=dev)
+    else:
+        rec, conv = arena["rec"], arena["conv"]
+        store._slab_flat = arena["_flat"]
+    store.attach_slab(rec, conv)
+    print(f"[ISOEXEC-CPR-APC] boundary store slab: {n} checkpoints x {per / 2**20:.1f} MiB = "
+          f"{n * per / 2**20:.0f} MiB allocated with the model (inside gpu_memory_utilization)", flush=True)
+    return n
 
 
 def cpr_apc_reset() -> None:

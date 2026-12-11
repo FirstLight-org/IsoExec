@@ -95,6 +95,10 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
   const int v0 = r * VR;
   const Wide<C> kt{sm.k};
   const Cols<VR> vt{sm.v}, dt{sm.d};
+  // Programmatic dependent launch (small grids, launch()): nothing global is read or written before the
+  // predecessor grid has completed and flushed; dependents may launch at once (they wait the same way).
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" :::);
   const int si = p.slot_in[seq], so = p.slot_out[seq];   // first: the slot -> position chase gates the rows
   // the token's own inputs do not depend on the slot: start them before the slot -> position chase
   uint2 raw_qk = make_uint2(0, 0);
@@ -409,6 +413,27 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     }
 
   const bool boundary = j == C - 1;
+  // The boundary's S_c fragments (sh, lo and the tie bytes of one item: tile it / 2, columns 64 (it % 2) ..),
+  // fetched into registers ahead of the barrier; a NULL input slot is the zero state.
+  constexpr int BITEMS = 2 * VT, BIPW = (BITEMS + 3) / 4, BPF = BIPW < 2 ? BIPW : 2;
+  uint4 bsh[BPF][4], blo[BPF][4];
+  uint32_t btie[BPF];
+  auto bfetch = [&](int slot_, int it) {
+    const int base0 = ((((v0 >> 4) + (it >> 1)) * 8 + 4 * (it & 1)) * 32 + lane) * 8;
+    const bool on = si >= 0 && it < BITEMS;
+    uint32_t t = 0;
+    #pragma unroll
+    for (int k2 = 0; k2 < 4; ++k2) {
+      const int base = base0 + k2 * 256;
+      bsh[slot_][k2] = on ? *reinterpret_cast<const uint4 *>(p.st.sh(si, h) + base) : make_uint4(0, 0, 0, 0);
+      blo[slot_][k2] = on ? *reinterpret_cast<const uint4 *>(p.st.lo(si, h) + base) : make_uint4(0, 0, 0, 0);
+      t |= on ? uint32_t(p.st.tie(si, h)[base >> 3]) << (8 * k2) : 0u;
+    }
+    btie[slot_] = t;
+  };
+  if (so >= 0 && boundary)
+    #pragma unroll
+    for (int i = 0; i < BPF; ++i) bfetch(i, warp + 4 * i);
   if (so >= 0 && !(inplace && !boundary)) {
     __syncthreads();   // the append and the boundary read every warp's row j of v and d
     // ---------------------------------------------------------------- 7. append row j (and move rows [0, j) with the slot)
@@ -437,58 +462,61 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
         p.st.db_tile(so, h).at(v0 + vr, i) = dt.at(vr, i);
       }
     // ---------------------------------------------------------------- 8. boundary: S_{c+1} = CHAIN64(d~, k^; S_c * e(G_63))
+    // Work items (16-row value tile, 64-column half) are spread over all four warps; each item's S_c fragments
+    // were fetched before the barrier above (bfetch) and the next ones are fetched before an item's stores.
     if (boundary) {
       const float gam = decay0(G_j);
-      if (wact)
-        #pragma unroll
-        for (int u = 0; u < WT; ++u) {
-          const int t0 = 16 * (warp + 4 * u), row = v0 + t0 + gq;
+      #pragma unroll
+      for (int i = 0; i < BIPW; ++i) {
+        const int it = warp + 4 * i;
+        if (it < BITEMS) {
+          const int slot_ = i % BPF;
+          uint4 xsh[4], xlo[4];
+          uint32_t xtie;
+          #pragma unroll
+          for (int k2 = 0; k2 < 4; ++k2) xsh[k2] = bsh[slot_][k2], xlo[k2] = blo[slot_][k2];
+          xtie = btie[slot_];
+          if (i + BPF < BIPW) bfetch(slot_, warp + 4 * (i + BPF));   // the next item's loads, before this item's stores
+          const int t0 = 16 * (it >> 1), half = it & 1, row = v0 + t0 + gq;
           uint32_t ta[4][4];   // d~^T fragments: column (chunk row) 16ks + 2tq (+1), +8
           #pragma unroll
           for (int ks = 0; ks < 4; ++ks) {
             frag_a(ta[ks], dt, t0, 16 * ks, lane);
             #pragma unroll
             for (int q4 = 0; q4 < 4; ++q4) {
-              const int i = 16 * ks + 2 * tq + (q4 >> 1) * 8;
-              ta[ks][q4] = pack(dtilde_entry(lo16(ta[ks][q4]), sm.dec[i]), dtilde_entry(hi16(ta[ks][q4]), sm.dec[i + 1]));
+              const int ii = 16 * ks + 2 * tq + (q4 >> 1) * 8;
+              ta[ks][q4] = pack(dtilde_entry(lo16(ta[ks][q4]), sm.dec[ii]), dtilde_entry(hi16(ta[ks][q4]), sm.dec[ii + 1]));
+            }
+          }
+          float acc[8][4];
+          #pragma unroll
+          for (int k2 = 0; k2 < 4; ++k2) {   // the decoded S_c fragment of k16 step 4 half + k2 = n8 tiles 2 k2, 2 k2 + 1
+            float x[8];
+            s_decode8(xsh[k2], xlo[k2], xtie >> (8 * k2), x);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              acc[2 * k2][e] = state_seed(x[e], gam);
+              acc[2 * k2 + 1][e] = state_seed(x[4 + e], gam);
             }
           }
           #pragma unroll
-          for (int half = 0; half < 2; ++half) {   // 64 state columns at a time
-            float acc[8][4];
+          for (int ks = 0; ks < 4; ++ks)
             #pragma unroll
-            for (int k2 = 0; k2 < 4; ++k2) {   // the decoded S_c fragment of k16 step 4 half + k2 = n8 tiles 2 k2, 2 k2 + 1
-              float x[8];
-              if (si >= 0) {
-                s_load8(p.st, si, h, (((row >> 4) * 8 + 4 * half + k2) * 32 + lane) * 8, x);
-              } else {
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) x[e] = 0.f;
-              }
-              #pragma unroll
-              for (int e = 0; e < 4; ++e) {
-                acc[2 * k2][e] = state_seed(x[e], gam);
-                acc[2 * k2 + 1][e] = state_seed(x[4 + e], gam);
-              }
+            for (int np = 0; np < 4; ++np) {
+              uint32_t bb[4];
+              frag_b2_t(bb, kt, 64 * half + 16 * np, 16 * ks, lane);
+              const uint32_t b0[2] = {bb[0], bb[1]}, b1[2] = {bb[2], bb[3]};
+              mma(acc[2 * np], ta[ks], b0);
+              mma(acc[2 * np + 1], ta[ks], b1);
             }
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks)
-              #pragma unroll
-              for (int np = 0; np < 4; ++np) {
-                uint32_t bb[4];
-                frag_b2_t(bb, kt, 64 * half + 16 * np, 16 * ks, lane);
-                const uint32_t b0[2] = {bb[0], bb[1]}, b1[2] = {bb[2], bb[3]};
-                mma(acc[2 * np], ta[ks], b0);
-                mma(acc[2 * np + 1], ta[ks], b1);
-              }
-            #pragma unroll
-            for (int k2 = 0; k2 < 4; ++k2) {   // S_{c+1}, encoded: this lane owns the fragment's 8 elements and tie byte
-              const float x[8] = {acc[2 * k2][0], acc[2 * k2][1], acc[2 * k2][2], acc[2 * k2][3],
-                                  acc[2 * k2 + 1][0], acc[2 * k2 + 1][1], acc[2 * k2 + 1][2], acc[2 * k2 + 1][3]};
-              s_store8(p.st, so, h, (((row >> 4) * 8 + 4 * half + k2) * 32 + lane) * 8, x);
-            }
+          #pragma unroll
+          for (int k2 = 0; k2 < 4; ++k2) {   // S_{c+1}, encoded: this lane owns the fragment's 8 elements and tie byte
+            const float x[8] = {acc[2 * k2][0], acc[2 * k2][1], acc[2 * k2][2], acc[2 * k2][3],
+                                acc[2 * k2 + 1][0], acc[2 * k2 + 1][1], acc[2 * k2 + 1][2], acc[2 * k2 + 1][3]};
+            s_store8(p.st, so, h, (((row >> 4) * 8 + 4 * half + k2) * 32 + lane) * 8, x);
           }
         }
+      }
     } else if (so != si) {   // the boundary state moves with the slot (a NULL input slot is the zero state)
       s_move_rows(p.st, si, so, h, v0, VR, tid, DEC_THREADS);
     }
@@ -496,8 +524,12 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
   if (so >= 0 && tid < VP) p.st.pos(so, h)[r * VP + tid] = pos + 1;   // this CTA's copies
 }
 
-template <int R>
-void launch(const DecodeParams &p, cudaStream_t stream) {
+// Grids of at most this many (sequence, head) items launch with programmatic stream serialization: a
+// latency-bound step then overlaps its launch and CTA rasterization with the predecessor's tail.
+constexpr int PDL_MAX_HEADS = 256;
+
+template <int R, bool PDL>
+void launch_as(const DecodeParams &p, cudaStream_t stream) {
   const int bytes = int(sizeof(DecSmem<D / R>));
   auto kernel = decode_kernel<R>;
   C10_CUDA_CHECK(allow_smem<decode_kernel<R>>(bytes));
@@ -506,7 +538,20 @@ void launch(const DecodeParams &p, cudaStream_t stream) {
   cfg.blockDim = dim3(DEC_THREADS);
   cfg.dynamicSmemBytes = bytes;
   cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  if (PDL) {
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+  }
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, p));
+}
+
+template <int R>
+void launch(const DecodeParams &p, cudaStream_t stream) {
+  if (p.n * p.hv <= PDL_MAX_HEADS) launch_as<R, true>(p, stream);
+  else launch_as<R, false>(p, stream);
 }
 
 }  // namespace
