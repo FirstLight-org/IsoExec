@@ -30,11 +30,11 @@ def _slot_map_size() -> int:
     v = os.environ.get(_SLOT_MAP_ENV)
     if v:
         return int(v)
-    # CPR_MIN_PAGES shrinks the page size, multiplying vLLM's block-id space; every id the mamba
-    # group hands a live request must still fit this map (out-of-range live ids raise in _assign).
-    from isoexec.ops.gdn.shared.gdn_ops import gdn_cpr_min_pages
-
-    return (1 << 20) if gdn_cpr_min_pages() else 65536
+    # CPR_MIN_PAGES shrinks the page size, multiplying vLLM's block-id space; every id the mamba group hands a
+    # live request must fit this map (out-of-range live ids raise in _assign). The engine grows it to vLLM's
+    # resolved block count before capture (runtimes/vllm/gdn_slot_map.py -> finalize_slot_map), so the initial
+    # reservation need not guess that space: a 1 << 20 guess held 8 MiB per GDN layer inside the KV budget.
+    return 65536
 
 
 # Chunked-prefill resume, default off. The signal is a slot already present in ``self._slot2row``

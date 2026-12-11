@@ -49,9 +49,9 @@ def test_pool_holds_exactly_its_records_and_binding_is_bounded_by_capacity(monke
     torch.cuda.synchronize()
     held = torch.cuda.memory_allocated() - base
     peak = torch.cuda.max_memory_allocated() - base
-    want = _pool_bytes(capacity, hk, hv)
-    # the pool plus its few small index tensors (slot map, LRU stamps, null scalar)
-    assert want <= held <= want + (8 << 20), (held, want)
+    want = _pool_bytes(capacity, hk, hv) + pool.slot2row.numel() * pool.slot2row.element_size()
+    # the pool, its slot map, plus a few small index tensors (LRU stamps, null scalar)
+    assert want <= held <= want + (4 << 20), (held, want)
     # the decode-split measurement's transient records stay within the pool's own row count (was 513 rows always)
     tune_rows = min(capacity, 512) + 1
     assert peak <= held + tune_rows * hv * ops.RECORD_BYTES + (64 << 20), (peak, held)
@@ -130,3 +130,38 @@ def test_prefill_workspace_is_bounded_by_the_packs_chunks(mode):
         ops.prefill(q, k, v, a, b, A, dt, cut, state=st, slot_in=slots, out=out, cu_seqlens_cpu=host)
         torch.cuda.synchronize()
     assert torch.cuda.max_memory_allocated() - base <= bound, (mode, torch.cuda.max_memory_allocated() - base, bound)
+
+
+def test_multi_row_capture_writes_each_checkpoint_once_and_into_slab_slots(monkeypatch):
+    """Several rows' boundary checkpoints over a stack of layers: written straight into their destinations (no
+    stacked copy cloned apart), so the transient is one layer's gathered rows; slab slots receive the same bytes
+    as a fresh capture."""
+    from isoexec.ops.gdn.gdn_cpr_sm90.engine_state import boundary_bytes, capture_boundaries
+
+    monkeypatch.setenv("ISOEXEC_GDN_CPR_DECODE_TUNE", "0")
+    hk, hv, L, n = 2, 4, 6, 5
+    layers = [_pool(8, hk, hv) for _ in range(L)]
+    for ly in layers:
+        ly.ssm_state.random_(0, 255)
+        ly.conv_state.normal_()
+    rows, pos = [1, 3, 4, 6, 8], [64, 128, 64, 192, 64]
+    want = capture_boundaries(layers, rows, pos)
+    kb = boundary_bytes()
+    per = L * hv * kb + L * layers[0].conv_state[0].numel() * 2
+    slab_rec = torch.zeros(n + 2, L, hv, kb, dtype=torch.uint8, device=DEV)
+    slab_conv = torch.zeros(n + 2, L, *layers[0].conv_state.shape[1:], dtype=torch.bfloat16, device=DEV)
+    slots = [5, 0, 2, 6, 1]
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    got = capture_boundaries(layers, rows, pos, out=[(slab_rec[s], slab_conv[s]) for s in slots])
+    torch.cuda.synchronize()
+    one_layer = n * (hv * kb + layers[0].conv_state[0].numel() * 2)
+    # at most two layers' gathers alive at once (the next is made before the last is dropped); the old capture
+    # held all n checkpoints stacked plus their n clones
+    assert torch.cuda.max_memory_allocated() - base <= 2 * one_layer + (1 << 20) < n * per
+    for (wr, wc), (gr, gc), s in zip(want, got, slots):
+        assert gr.data_ptr() == slab_rec[s].data_ptr()
+        assert torch.equal(wr, gr) and torch.equal(wc, gc)
+        for j, ly in enumerate(layers):
+            assert torch.equal(gr[j], ly.ssm_state[rows[slots.index(s)], :, :kb])

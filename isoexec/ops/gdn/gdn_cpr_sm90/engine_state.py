@@ -262,8 +262,8 @@ def boundary_bytes() -> int:
     return int(layout["kb"])
 
 
-def capture_boundaries(layers, rows, positions):
-    return record_boundary.capture(layers, rows, positions, boundary_bytes=boundary_bytes, chunk_size=ops.C)
+def capture_boundaries(layers, rows, positions, out=None):
+    return record_boundary.capture(layers, rows, positions, boundary_bytes=boundary_bytes, chunk_size=ops.C, out=out)
 
 
 def install_boundaries(layers, rows, positions, checkpoints):
@@ -272,3 +272,6 @@ def install_boundaries(layers, rows, positions, checkpoints):
 
 CprSm90GDN.capture_boundaries = staticmethod(capture_boundaries)
 CprSm90GDN.install_boundaries = staticmethod(install_boundaries)
+#: The prefix-cache store may preallocate one slab of checkpoints for this family and capture straight into it.
+CprSm90GDN.boundary_bytes = staticmethod(boundary_bytes)
+CprSm90GDN.capture_writes_out = True

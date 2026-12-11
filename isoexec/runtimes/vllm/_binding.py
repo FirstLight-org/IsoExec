@@ -376,6 +376,10 @@ def bind_gdn_cores(body: fx.GraphModule, *, vllm_config: VllmConfig, prefix: str
     for site, module in executed_modules(body, prefix="body"):
         if isinstance(module, GDN):
             _bind_gdn_core(module, site, table, vllm_config=vllm_config, prefix=prefix)
+    from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, cpr_apc_allocate_slab
+
+    if vllm_config.cache_config.enable_prefix_caching:
+        cpr_apc_allocate_slab([pool for pool in CPR_LAYERS if not getattr(pool, "_native", False)])
 
 
 def _bind_gdn_core(module: GDN, site: str, table: OpTable, *, vllm_config: VllmConfig, prefix: str) -> None:
