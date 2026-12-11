@@ -113,8 +113,11 @@ def num_splits_arg(seg_tokens: int | None, seg_path: str = "auto") -> int:
         raise ValueError(f"gqa_sm90: seg_path must be one of {sorted(SEG_PATHS)} (got {seg_path!r})")
     if seg_tokens is None:
         return spec.NUM_SPLITS
-    if type(seg_tokens) is not int or seg_tokens <= 0 or seg_tokens % 640:
-        raise ValueError(f"gqa_sm90: seg_tokens must be a positive multiple of 640 (got {seg_tokens!r})")
+    # The kernel refuses a span that is not whole KV tiles of the call's head dim (80 keys at 256, 128 at 64/128);
+    # both are multiples of 16, which is all this host-side check can know without the head dim.
+    if type(seg_tokens) is not int or seg_tokens <= 0 or seg_tokens % 16:
+        raise ValueError(f"gqa_sm90: seg_tokens must be a positive multiple of 16 keys and of the head dim's KV "
+                         f"tile (got {seg_tokens!r})")
     return -(seg_tokens + SEG_PATHS[seg_path])
 
 

@@ -73,7 +73,7 @@
     {
       "file": "flash_api_stable.cpp",
       "upstream_sha256": "f4a452ccfb5237abd4288304d6daeab56b818729f7366a8ff037e8227fe41358",
-      "vendored_sha256": "fd613a1bd61421cd633bac392fda2ec7eb2beb86acbb63ac8eec030fce0f9710"
+      "vendored_sha256": "ee065d1ad16d58bfa71b2f0970f563e21129cbe65b0f0c7d4559ee62c89572ae"
     },
     {
       "file": "flash_bwd_kernel_sm80.h",
@@ -113,7 +113,7 @@
     {
       "file": "flash_fwd_launch_template.h",
       "upstream_sha256": "c435e8a039cbc4e3eede523cda203773ca6681d1ace4731ae6f063574ebaad8f",
-      "vendored_sha256": "20c070fcee1daeb554c0f9dbd799fa0913999d12a5995e4c234a5b8b68c6e0ee"
+      "vendored_sha256": "162326e14fa3abbbc28d4bd3c952678691a127163f2499676790ad76a8719e64"
     },
     {
       "file": "flash_prepare_scheduler.cu",
@@ -343,7 +343,7 @@
     },
     {
       "file": "flash_fwd_launch_template.h",
-      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch; round 2: passes seg_tile_list to the tile scheduler; recipe v3: passes seg_fold_slots"
+      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch; round 2: passes seg_tile_list to the tile scheduler; recipe v3: passes seg_fold_slots; recipe v4: Decode64, the one-pass paged hdim-256 decode launch (packed query rows <= 64 per sequence) with one consumer warpgroup (kBlockM 64), the same per-row arithmetic and bits"
     },
     {
       "file": "flash_prepare_scheduler.cu",
@@ -355,7 +355,7 @@
     },
     {
       "file": "flash_api_stable.cpp",
-      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover); recipe v3: fold scratch sized by tree_slots(n_seg); recipe v3: tree_slots fold scratch; every multi-segment call runs the Split instantiation (FOLD = policy 2: no partials, no combine); auto: decode-like FOLD from b*h_k >= 2.9 SMs, else SPLIT; others HYBRID"
+      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover); recipe v3: fold scratch sized by tree_slots(n_seg); recipe v3: tree_slots fold scratch; every multi-segment call runs the Split instantiation (FOLD = policy 2: no partials, no combine); auto: decode-like FOLD from b*h_k >= 2.9 SMs, else SPLIT; others HYBRID; recipe v4: SEG is whole KV tiles (multiple of 16), path code mod 16; unworkspaced auto folds past 1 GiB of partials"
     },
     {
       "file": "flash.h",

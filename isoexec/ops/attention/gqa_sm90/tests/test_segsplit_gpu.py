@@ -354,8 +354,10 @@ def test_refusals():
     lens = [100]
     q, k, v = _qkv(lens, 6, 1, 256, seed=0)
     cu = _cu(lens)
-    with pytest.raises(ValueError, match="multiple of 640"):
+    with pytest.raises(ValueError, match="multiple of 16"):
         ops.varlen_fwd(q, k, v, cu, cu, 100, 100, 0.0625, seg_tokens=1000)
+    with pytest.raises(RuntimeError, match="KV tile"):  # whole 16s, not whole 80-key tiles of head dim 256
+        ops.varlen_fwd(q, k, v, cu, cu, 100, 100, 0.0625, seg_tokens=1040 + 16)
     with pytest.raises(ValueError, match="seg_path"):
         ops.varlen_fwd(q, k, v, cu, cu, 100, 100, 0.0625, seg_tokens=640, seg_path="tree")
     with pytest.raises(RuntimeError, match="path 0"):
@@ -374,12 +376,13 @@ def test_refusals():
 
 
 def test_the_cores_run_the_segment_split_when_switched_on(monkeypatch):
-    """trainer_core / paged_core with CORE_USES_SEGMENT_SPLIT: trainer rows == engine rows, and the trainer's
-    autograd backward runs on the segment split's forward."""
+    """trainer_core / paged_core under a declared target batch (here 16: the policy's G = 4 segments of 2560
+    keys at head dim 256): trainer rows == engine rows == the explicit segment split at that S, and the
+    trainer's autograd backward runs on the segment split's forward."""
     from isoexec.ops.attention.gqa_sm90 import integration, spec
 
-    monkeypatch.setattr(spec, "CORE_USES_SEGMENT_SPLIT", True)
-    assert integration.core_seg_tokens() == spec.SEG_TOKENS
+    monkeypatch.setattr(spec, "TARGET_BATCH", 16)
+    assert integration.core_seg_tokens(256) == spec.SEG_TOKENS == 2560
     lens = [3 * spec.SEG_TOKENS + 7, 300, 1]
     q, k, v = _qkv(lens, 6, 1, 256, seed=23)
     leaves = [t.detach().requires_grad_() for t in (q, k, v)]
@@ -467,7 +470,7 @@ def test_engine_core_captures_without_allocating_and_replays_the_eager_bits(batc
 
 
 def spec_seg():
-    """The segment length the cores run: None under the release recipe (schedule_policy G = 1, one pass)."""
+    """The segment length the cores run at head dim 256: the policy's S (no target batch: 10240, one pass)."""
     from isoexec.ops.attention.gqa_sm90 import integration
 
     return integration.core_seg_tokens()

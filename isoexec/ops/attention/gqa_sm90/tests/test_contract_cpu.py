@@ -20,7 +20,7 @@ def test_the_package_declares_both_cores_in_one_twin_class():
     impls = reg.ops["attention.core.gqa"].impls
     assert set(impls) == {spec.TRAINER_IMPL, spec.PAGED_IMPL}
     for impl in impls.values():
-        assert impl.version == spec.RECIPE_VERSION == 3
+        assert impl.version == spec.RECIPE_VERSION == 4
         assert impl.supported_archs == frozenset({"sm90"})
         assert impl.twin_class == spec.TWIN_CLASS
         assert not impl.inputs  # num_splits, window and dtype are the kernel's, not a caller's
@@ -187,16 +187,30 @@ def test_the_trainer_install_selects_attention_through_the_dispatch_table(monkey
         trainer_installs.install_attention(False)
 
 
-def test_the_cores_run_the_schedule_policys_segmentation():
-    """schedule_policy rule 3 for the softmax reducer: no sm90 hardware specifications are declared, so G = 1 at
-    every deployment (one segment of the declared longest context): the cores run one pass (no seg_tokens)."""
+def test_the_cores_run_the_schedule_policys_segmentation(monkeypatch):
+    """schedule_policy rule 3 for the softmax reducer with H100's specifications (schedule.py): without a target
+    batch G = 1 (one segment of the declared longest context); a declared target batch T gives
+    G = pow2floor(min(132 // (2 T), 16, 10240 // 640)) and S = tile * ceil(10240 / (tile * G)). The cores hand
+    the kernel exactly that S, per head dim, and every number comes from the policy, no table."""
     from isoexec.ops import schedule_policy
-    from isoexec.ops.attention.gqa_sm90 import integration
+    from isoexec.ops.attention import target_batch
+    from isoexec.ops.attention.gqa_sm90 import integration, schedule
 
-    for n in (1536, 6321, 10240, 32768):  # 27B and 35B declared longest contexts, a trainer pack, a long one
-        pol = schedule_policy.reduce(n, b=80, min_segment=None, p=schedule_policy.workers(132, None))
-        assert pol.G == 1 and pol.S >= n and pol.merge == "tree"
-    assert not spec.CORE_USES_SEGMENT_SPLIT and integration.core_seg_tokens() is None
+    assert target_batch.DEVICE_SMS_SM90 == 132 and schedule.SOFTMAX_SHORTEST_SEGMENT % 640 == 0
+    assert spec.LONGEST_CONTEXT == 10240 and spec.MODEL_KV_HEADS == 2
+    want = {None: (1, 10240), 512: (1, 10240), 256: (1, 10240), 64: (1, 10240), 33: (2, 5120), 32: (2, 5120),
+            16: (4, 2560), 8: (8, 1280), 4: (16, 640), 1: (16, 640)}
+    for T, (G, S) in want.items():
+        monkeypatch.setattr(spec, "TARGET_BATCH", T)
+        for d in spec.SEG_HEAD_DIMS:
+            b = schedule.KEY_TILE[d]
+            pol = schedule_policy.reduce(10240, b=b, min_segment=640, p=schedule_policy.workers(
+                132, None if T is None else T * 2), max_segments=16)
+            assert schedule.schedule_for(d) == pol and (pol.G, pol.S) == (G, S) and pol.merge == "tree"
+            assert integration.core_seg_tokens(d) == S and S % b == 0
+    monkeypatch.setattr(spec, "TARGET_BATCH", None)
+    assert schedule.schedule_for(256, 32768).S == 32800  # a longer declared context: still one segment
+    assert spec.RECIPE_VERSION == 4
     assert (spec.TRAINER_IMPL, spec.PAGED_IMPL, spec.TWIN_CLASS) == (
         "sm90_fa3_policy_v3_varlen", "sm90_fa3_policy_v3_paged", "attention.gqa_sm90_policy_v3")
     assert spec.CORE_RECIPE in spec.TRAINER_IMPL and spec.CORE_RECIPE in spec.PAGED_IMPL

@@ -2,26 +2,30 @@
 
 The trainer core (packed THD varlen, forward + FA3's own backward) and the engine core (paged KV) run the
 same FA3 kernels, built from ``fa3/`` with the profile below, under recipe ``sm90_fa3_policy_v3``
-(``RECIPE_VERSION`` 3): the KV reduction is cut as ``schedule_policy.reduce`` (rule 3) states for the
-softmax reducer. gqa_sm90 declares no hardware specifications for that reducer on sm90 (no measured
-min_segment / max_segments / occupancy), so the policy gives G = 1 at every deployment: ONE segment of the
-declared longest context (S = 80 * ceil(n / 80) >= every legal row), i.e. one FA3 online-softmax pass over
-each row's keys, no merge. (Even sm100-style specifications would give p = 1, hence G = 1, at the production
-target batches 512 / 256: the batch fills the device.) The segment split (``SEG_*`` below, adjacent-tree merge)
-stays built for G > 1 and is exercised by explicit ``seg_tokens`` calls; it gives the one-pass bits for rows
-of at most SEG keys. The two cores form one twin class: ``tests/test_seam_gpu.py`` and
+(``RECIPE_VERSION`` 4): the KV reduction is cut as ``schedule_policy.reduce`` (rule 3) states for the
+softmax reducer, from H100's measured specifications (``schedule.py``: 132 SMs, min_segment 640 keys,
+max_segments 16, one SM per work item) and the declarations below (``LONGEST_CONTEXT``, ``MODEL_KV_HEADS``
+and the deployment's optional ``TARGET_BATCH``). Without a target batch (the default) the policy gives
+p = 1, G = 1: one segment of the declared longest context, i.e. one FA3 online-softmax pass over every row
+of at most ``LONGEST_CONTEXT`` keys. A declared target batch T gives G = pow2floor(min(132 // (2 T), 16,
+10240 // 640)): G > 1 only for T <= 33 (T = 1..4: G = 16 segments of 640 keys; T = 16: 4 of 2560). Every
+batch size runs the same segments under one declaration. Segments merge by the policy's adjacent tree
+(``fa3/seg_merge.h``). The two cores form one twin class: ``tests/test_seam_gpu.py`` and
 ``tests/test_segsplit_gpu.py`` prove trainer rows == paged prefill == chunked prefill == decode rows bitwise.
-Version 2 (``sm90_fa3_segsplit_v1``) cut every row at a fixed 2560 keys and right-folded the segments: rows of
-more than 2560 keys change bits in version 3.
+Version 2 (``sm90_fa3_segsplit_v1``) cut every row at a fixed 2560 keys and right-folded the segments; version
+3 ran one pass per row whatever its length; version 4 binds the policy's S (rows longer than the declared
+longest context are now segmented; a declared target batch now segments every row).
 
 The numerical identity is FA3 at the pinned commit + ``BUILD_DEFINES`` + ``NVCC_FLAGS`` + the pinned
-CUTLASS headers (+ ``SEG_TOKENS`` and ``fa3/seg_merge.h`` under the segment split). A change to any of
-them is a recipe version bump.
+CUTLASS headers + ``fa3/seg_merge.h`` + the policy's S (``schedule.py`` of the declarations below). A change to
+any of them is a recipe version bump; a different ``TARGET_BATCH`` is a different program (the trainer and the
+engine compare it before they start: ``target_batch.require_same_schedule``).
 """
 
 from __future__ import annotations
 
 from isoexec.core.registry import ImplSpec
+from isoexec.ops.attention import target_batch as _target_batch
 
 #: One KV-reduction split (FA3 ``num_splits=1``): the ns1 recipe, and absorbed MLA's pin. The C++ refuses FA3's
 #: proportional split (``num_splits > 1`` or its heuristic ``0``); a negative value selects the segment split.
@@ -38,15 +42,21 @@ NUM_SPLITS = 1
 #: per segment, partials in HBM, ``fa3/seg_combine.cu``). ``n == 1`` is the ns1 kernel's bits exactly (same
 #: mainloop, same rounding of the same fp32 value). SEG is a constant of the recipe:
 #: it never depends on batch, packing, chunk boundary, page layout, grid or SM count. It must be a multiple of
-#: every KV tile it serves (80 keys at head dim 256, 128 at 64/128) -> a multiple of 640.
+#: KV tile of the call's head dim (80 keys at head dim 256, 128 at 64/128; the kernel refuses anything else).
 SEG_TOKENS = 2560
 SEG_RECIPE = "sm90_fa3_segtree_v3"
 #: Head dims the segment split is built for (Q/K == V); the HDIMDIFF64 MLA kernels stay one-split.
 SEG_HEAD_DIMS = (64, 128, 256)
-#: The engine/trainer cores run the schedule policy's segmentation: G = 1 (False: one pass over each row's keys;
-#: the release recipe ``sm90_fa3_policy_v3``) -- no sm90 hardware specifications are declared for the softmax
-#: reducer. True runs the segment split at SEG_TOKENS (G > 1 by a fixed segment; tests and A/B only).
-CORE_USES_SEGMENT_SPLIT = False
+# --- declarations the schedule policy reads (schedule.py) --------------------------------------------------------
+#: The declared longest context, in keys: the production ``max_model_len`` the seam batteries name, and the same
+#: declaration as ``gqa_sm100.spec.LONGEST_CONTEXT``. Longer rows are served exactly, with more segments.
+LONGEST_CONTEXT = 10240
+#: The optional target batch (``ISOEXEC_TARGET_BATCH``, attention/target_batch.py), bound at import. ``None``: no
+#: target batch, p = 1, one segment per row of up to ``LONGEST_CONTEXT`` keys.
+TARGET_BATCH: int | None = _target_batch.declared()
+#: KV heads of the MODEL (never a rank's): the smallest of the release models' attention layers (Qwen3.5-35B-A3B:
+#: 2; Qwen3.8-27B: 4). Read only when a target batch is declared (the occupancy).
+MODEL_KV_HEADS = 2
 CORE_RECIPE = "sm90_fa3_policy_v3"
 #: fp32 elements of the engine workspace kept for split partials beyond the per-call regions: covers
 #: n_seg * Hq * B * (Dv + 1) for decode up to e.g. B=256, Hq=6, Dv=256 at 40 segments (~100k keys). A call
@@ -102,9 +112,10 @@ TRAINER_IMPL = "sm90_fa3_policy_v3_varlen"
 PAGED_IMPL = "sm90_fa3_policy_v3_paged"
 TWIN_CLASS = "attention.gqa_sm90_policy_v3"
 #: 1 was the ns1 recipe (``sm90_fa3_varlen_ns1`` / ``sm90_fa3_paged_ns1``, twin class ``attention.gqa_sm90_ns1``);
-#: 2 the fixed 2560-key segment split with a right fold (``sm90_fa3_segsplit_v1``). 3 follows schedule_policy:
-#: G = 1 (the one-pass bits of version 1 for every legal row), adjacent tree when segmented.
-RECIPE_VERSION = 3
+#: 2 the fixed 2560-key segment split with a right fold (``sm90_fa3_segsplit_v1``); 3 one pass per row (policy
+#: G = 1 without hardware specifications). 4 binds the policy's S from H100's specifications and the declared
+#: target batch (no declaration: version 3's bits for every row of at most LONGEST_CONTEXT keys).
+RECIPE_VERSION = 4
 _SM90 = frozenset({"sm90"})
 
 IMPLS: tuple[ImplSpec, ...] = (

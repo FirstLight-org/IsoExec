@@ -5,7 +5,8 @@ forward and backward). ``paged_core`` is the engine's call over its paged KV cac
 adapter (runtimes/vllm/bindings.py) supplies the cache views and metadata. ``install`` builds and
 loads the library once per process and returns the receipt the trainer records.
 
-Both cores run the schedule policy's segmentation (spec.CORE_RECIPE: G = 1, one pass over each row's keys). The engine core never allocates inside a call: it
+Both cores run the schedule policy's segmentation (schedule.py: the S of rule 3 for their head dim, from H100's
+specifications and the declared target batch; G = 1 without one). The engine core never allocates inside a call: it
 passes a per-device fp32 workspace (``reserve_paged_workspace``, sized from the engine's limits when the
 CUSTOM backend's metadata builder is created), so CUDA-graph capture (FULL_DECODE_ONLY, FULL, piecewise)
 records fixed addresses. A workspace is never freed once handed out, because a captured graph may still
@@ -19,7 +20,7 @@ from typing import Any
 
 import torch
 
-from isoexec.ops.attention.gqa_sm90 import spec
+from isoexec.ops.attention.gqa_sm90 import schedule, spec
 from isoexec.ops.attention.gqa_sm90.spec import PAGED_IMPL, TRAINER_IMPL
 
 __all__ = ["PAGED_IMPL", "TRAINER_IMPL", "core_seg_tokens", "install", "paged_core", "paged_workspace",
@@ -61,10 +62,10 @@ def reserve_paged_workspace(*, device, max_tokens: int, max_seqs: int, num_heads
 def paged_workspace_floats(total_q: int, num_heads: int, num_seqs: int, head_dim_v: int, num_sm: int) -> int:
     from isoexec.ops.attention.gqa_sm90.ops import workspace_floats
 
-    # The fold scratch holds tree_slots(n) states per CTA (seg_merge.h); a reservation made before the longest
-    # context is known covers the kernel's cap of 255 segments when the cores run the segment split.
+    # The fold scratch holds tree_slots(n) states per CTA (seg_merge.h): sized for the policy's G segments (rows of
+    # up to the declared longest context). A longer row grows the workspace eagerly (refused inside a capture).
     return workspace_floats(total_q, num_heads, num_seqs, head_dim_v, num_sm, partial_floats=spec.PAGED_PARTIAL_FLOATS,
-                            segments=255 if spec.CORE_USES_SEGMENT_SPLIT else 1)
+                            segments=max(schedule.schedule_for(d).G for d in spec.SEG_HEAD_DIMS))
 
 
 def paged_workspace(device) -> torch.Tensor | None:
@@ -73,10 +74,10 @@ def paged_workspace(device) -> torch.Tensor | None:
     return _WORKSPACE.get(device.index if device.index is not None else torch.cuda.current_device())
 
 
-def core_seg_tokens() -> int | None:
-    """The KV reduction both cores run: None (schedule_policy G = 1: one pass over each row's keys, the release
-    recipe) or ``spec.SEG_TOKENS`` (the segment split, when ``spec.CORE_USES_SEGMENT_SPLIT`` is switched on)."""
-    return spec.SEG_TOKENS if spec.CORE_USES_SEGMENT_SPLIT else None
+def core_seg_tokens(head_dim: int = 256) -> int:
+    """The KV segment span both cores hand the kernel: the schedule policy's S for this head dim (schedule.py).
+    Without a target batch it is one segment of the declared longest context (every legal row is one FA3 pass)."""
+    return schedule.seg_for(int(head_dim))
 
 
 def trainer_core(q, k, v, cu_seqlens, max_seqlen: int, scale: float) -> torch.Tensor:
@@ -85,7 +86,7 @@ def trainer_core(q, k, v, cu_seqlens, max_seqlen: int, scale: float) -> torch.Te
 
     cu = cu_seqlens.to(device=q.device, dtype=torch.int32)
     return varlen_attention(q.contiguous(), k.contiguous(), v.contiguous(), cu, cu, max_seqlen, max_seqlen, scale,
-                            seg_tokens=core_seg_tokens())
+                            seg_tokens=core_seg_tokens(q.shape[-1]))
 
 
 def trainer_core_qk(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_seqlen_k: int,
@@ -98,7 +99,7 @@ def trainer_core_qk(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_
     return varlen_attention(q.contiguous(), k.contiguous(), v.contiguous(),
                             cu_seqlens_q.to(device=q.device, dtype=torch.int32),
                             cu_seqlens_k.to(device=q.device, dtype=torch.int32), max_seqlen_q, max_seqlen_k, scale,
-                            seg_tokens=core_seg_tokens())
+                            seg_tokens=core_seg_tokens(q.shape[-1]))
 
 
 def paged_core(q, k_cache, v_cache, *, cu_seqlens_q, seqused_k, block_table, max_seqlen_q: int, max_seqlen_k: int,
@@ -108,8 +109,8 @@ def paged_core(q, k_cache, v_cache, *, cu_seqlens_q, seqused_k, block_table, max
 
     num_seqs, num_sm = cu_seqlens_q.shape[0] - 1, _num_sm(q.device)
     ws = paged_workspace(q.device)
-    seg = core_seg_tokens()
-    segments = 1 if seg is None else -(-int(max_seqlen_k) // seg)
+    seg = core_seg_tokens(q.shape[-1])
+    segments = -(-int(max_seqlen_k) // seg)
     if ws is None or ws.numel() < workspace_floats(q.shape[0], q.shape[1], num_seqs, v_cache.shape[-1], num_sm,
                                                    segments=segments):
         # Grow to this call plus the partial budget (refused inside a capture: reserve first).
@@ -129,7 +130,7 @@ def install(*, deterministic_backward: bool = False) -> dict[str, Any]:
     return {
         "package": "attention.gqa_sm90",
         "impl": TRAINER_IMPL,
-        "recipe": spec.SEG_RECIPE if spec.CORE_USES_SEGMENT_SPLIT else spec.CORE_RECIPE,
+        "recipe": spec.CORE_RECIPE,
         "version": spec.RECIPE_VERSION,
         "forward": "FA3",
         "backward": {h: ("FA3-deterministic" if h <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM
@@ -137,6 +138,6 @@ def install(*, deterministic_backward: bool = False) -> dict[str, Any]:
                      for h in spec.HEAD_DIMS},
         "fa3_commit": spec.FA3_COMMIT,
         "num_splits": spec.NUM_SPLITS,
-        "seg_tokens": core_seg_tokens(),
+        "schedule": schedule.record(),
         "deterministic_backward_required": deterministic_backward,
     }

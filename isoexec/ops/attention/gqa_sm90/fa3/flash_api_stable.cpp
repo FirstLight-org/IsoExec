@@ -1115,7 +1115,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     // slot); SPLIT (one work tile per segment, partials, seg_combine.cu); HYBRID (the split kernel; the
     // prepare kernel splits a sequence iff a folded tile of it would exceed the per-SM share of the
     // launch, else its tiles fold; flash_prepare_scheduler.cu). The low bits of -num_splits pick one
-    // (SEG is a multiple of 640, so they are free): 0 auto, 1 split, 2 fold, 3 hybrid.
+    // (SEG is whole KV tiles, a multiple of 16 keys, so they are free): 0 auto, 1 split, 2 fold, 3 hybrid.
     params.seg_split_policy = 0;
     params.seg_split_flags = nullptr;
     int seg_path = 0;
@@ -1124,10 +1124,10 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     int64_t seg_ws_meta_size = 0;
     float* seg_ws_partials = nullptr;
     if (isoexec_seg_mode) {
-        seg_path = int(-num_splits) % 640;
+        seg_path = int(-num_splits) % 16;
         STD_TORCH_CHECK(seg_path <= 3, "isoexec_gqa_sm90: num_splits = -(SEG + path), path 0 (auto), 1 (split), 2 (fold) or 3 (hybrid)");
         int const seg_tokens = int(-num_splits) - seg_path;
-        STD_TORCH_CHECK(seg_tokens > 0 && seg_tokens % 640 == 0, "isoexec_gqa_sm90: SEG must be a positive multiple of 640");
+        STD_TORCH_CHECK(seg_tokens > 0 && seg_tokens % 16 == 0, "isoexec_gqa_sm90: SEG must be a positive multiple of 16");
         STD_TORCH_CHECK(is_varlen_q, "isoexec_gqa_sm90: the segment split needs cu_seqlens_q (varlen)");
         STD_TORCH_CHECK(!params.is_local && !leftpad_k_.has_value() && !k_new_.has_value() && params.softcap == 0.f
                         && q_type == torch::headeronly::ScalarType::BFloat16,
@@ -1176,6 +1176,12 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
                 STD_TORCH_CHECK(seg_path_auto, "isoexec_gqa_sm90: seg_workspace too small for the split partials");
                 seg_path = 2;
             }
+        }
+        if (n_seg > 1 && seg_ws_base == nullptr && seg_path_auto && seg_path != 2 && n_partials > (int64_t(1) << 28)) {
+            // Without a workspace the split partials would be allocated for every row (FA3's accumulator layout):
+            // past 1 GiB (e.g. a long packed trainer batch cut into many segments) auto folds instead -- the same
+            // bits, no partials.
+            seg_path = 2;
         }
         if (n_seg > 1) {
             // Every multi-segment call runs the Split instantiation (only it walks and folds segments):

@@ -38,7 +38,7 @@ UNTABLED: tuple[tuple[str, dict, str], ...] = (
 
 
 #: Ops whose resolved recipe is past its first version (gqa_sm90: 1 was ns1, 2 the fixed segment split).
-RECIPE_VERSIONS = {"attention.core.gqa": 3}
+RECIPE_VERSIONS = {"attention.core.gqa": 4}
 
 
 @pytest.fixture
