@@ -103,7 +103,9 @@ struct Gemm {
 
   static constexpr int Stages = StockMainloop::DispatchPolicy::Stages;
 
-  static int run(LaunchArgs const& a) {
+  // The launch's Arguments (also the host model the PTX checker builds the Params from: project-x
+  // nccs_isoexec/isoexec_schedule/gemm_sm90/sm90_host/dump_params.cu calls this, not a transcription).
+  static void arguments(LaunchArgs const& a, typename Device::Arguments& args) {
     using StrideA = typename Kernel::StrideA;
     using StrideB = typename Kernel::StrideB;
     using StrideD = typename Kernel::StrideD;
@@ -129,10 +131,10 @@ struct Gemm {
     ml.seg_k_tiles = a.seg_k_tiles;
     ml.round_leaf = a.round_leaf;
 
-    typename Device::Arguments args{cutlass::gemm::GemmUniversalMode::kGemm,
-                                    {pm, pn, a.kseg, a.L},
-                                    ml,
-                                    {{}, nullptr, sd, static_cast<ElementD*>(a.d), sd}};
+    args = typename Device::Arguments{cutlass::gemm::GemmUniversalMode::kGemm,
+                                      {pm, pn, a.kseg, a.L},
+                                      ml,
+                                      {{}, nullptr, sd, static_cast<ElementD*>(a.d), sd}};
     cudaGetDevice(&args.hw_info.device_id);
     args.hw_info.sm_count = a.sm_count;
     // Raster order and swizzle only order the tiles (which CTA owns which output tile, when): no
@@ -142,7 +144,21 @@ struct Gemm {
       args.scheduler.max_swizzle_size = a.swizzle > 0 ? a.swizzle : 1;
       args.scheduler.raster_order = a.raster == 1 ? Raster::AlongM : a.raster == 2 ? Raster::AlongN : Raster::Heuristic;
     }
+  }
 
+  // The problem CUTLASS's host check is asked about (see run).
+  static void check_problem(typename Device::Arguments& check) {
+    constexpr int kAl = AlignD;
+    if constexpr (kSwap) {
+      get<0>(check.problem_shape) = (get<0>(check.problem_shape) + kAl - 1) / kAl * kAl;
+    } else {
+      get<1>(check.problem_shape) = (get<1>(check.problem_shape) + kAl - 1) / kAl * kAl;
+    }
+  }
+
+  static int run(LaunchArgs const& a) {
+    typename Device::Arguments args;
+    arguments(a, args);
     Device op;
     // The output's TMA store clips at the true extent; only its row pitch must be 16 bytes (ldd is
     // checked below). CUTLASS's host check also asks the contiguous EXTENT to be aligned, so it is
@@ -150,12 +166,7 @@ struct Gemm {
     if (a.ldd % AlignD != 0 || a.d_batch % AlignD != 0) return 5;
     {
       auto check = args;
-      constexpr int kAl = AlignD;
-      if constexpr (kSwap) {
-        get<0>(check.problem_shape) = (pm + kAl - 1) / kAl * kAl;
-      } else {
-        get<1>(check.problem_shape) = (pn + kAl - 1) / kAl * kAl;
-      }
+      check_problem(check);
       if (op.can_implement(check) != cutlass::Status::kSuccess) return 1;
     }
     // Every configuration needs zero workspace (no StreamK, no split-K reduction): nothing to

@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from .spec import REDUCER_BLOCK, REDUCER_SEGMENT_CAP, REDUCER_SHORTEST
+
 #: Bumped when the policy changes what S any weight gets. Part of the recipe identity.
 #: v1: S = 1 for every K -- the whole K axis is one ascending wgmma chain per output element.
 POLICY_VERSION = 1
@@ -65,19 +67,22 @@ def segment_count_by_policy(K: int, dtype_name: str = "bf16") -> int:
     sum is pik's fixed leaf tree over the FULL K, which this package serves as an execution split.)"""
     if dtype_name != "bf16":
         raise ValueError(f"the sm90 mm recipe is bf16 only, not {dtype_name}")
-    return LEGAL_SPLITS[0]
+    from isoexec.ops import schedule_policy
+
+    G = schedule_policy.reduce(K, b=REDUCER_BLOCK, min_segment=REDUCER_SHORTEST, p=None,
+                               max_segments=REDUCER_SEGMENT_CAP).G
+    if G not in LEGAL_SPLITS:
+        raise NotImplementedError(f"schedule policy {schedule_policy.VERSION} gives G = {G} for K = {K}; "
+                                  f"policy v{POLICY_VERSION} serves {LEGAL_SPLITS}")
+    return G
 
 
-#: The reducer's exact block: one ``wgmma`` k16 step consumes 16 K terms, ascending k, fp32 accumulator.
-REDUCER_BLOCK = 16
-
-# --- the hardware specifications of the K-major wgmma reducer (rule 3 of the schedule policy) ---------------
-# None are registered for H100, and the policy gives a reducer without specifications G = 1 (one segment per
-# shard), so every schedule below is one segment per shard. The unregistered specifications are min_segment (the
-# shortest segment worth a partial result of its own), max_segments (partial results the kernel holds for one
-# output; the tree kernels compile 1, 2, 4 and 8) and the occupancy behind p.
-REDUCER_SHORTEST: int | None = None
-REDUCER_SEGMENT_CAP: int | None = None
+# --- the reducer of the K-major wgmma chain, declared in ``spec.py`` (rule 3 of the schedule policy) --------------
+# No hardware specifications are registered for H100, and the policy gives a reducer without specifications
+# G = 1 (one segment per shard), so every schedule below is one segment per shard. The unregistered
+# specifications are min_segment (the shortest segment worth a partial result of its own), max_segments
+# (partial results the kernel holds for one output; the tree kernels compile 1, 2, 4 and 8) and the occupancy
+# behind p.
 
 
 def schedule(K: int, d_max: int = 1, out_features: int | None = None):
@@ -225,6 +230,52 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "swpp_64x32_t3_f32": ConfigSpec(64, 32, 1, 1, "pingpong", 1, 3, 1),
     "swpp_64x64_t3_f32": ConfigSpec(64, 64, 1, 1, "pingpong", 1, 3, 1),
     "swco_128x32_t3_f32": ConfigSpec(128, 32, 1, 1, "cooperative", 1, 3, 1),
+    # column-parallel occupancy / wave-quantization tiles (csrc TU13..TU16)
+    "ws_64x64_s4": ConfigSpec(64, 64, 1, 1, "ws", 0, 0),
+    "ws_64x96_s4": ConfigSpec(64, 96, 1, 1, "ws", 0, 0),
+    "ws_64x128_s4": ConfigSpec(64, 128, 1, 1, "ws", 0, 0),
+    "ws_64x192_s3": ConfigSpec(64, 192, 1, 1, "ws", 0, 0),
+    "ws_128x128_s3": ConfigSpec(128, 128, 1, 1, "ws", 0, 0),
+    "swco_128x96": ConfigSpec(128, 96, 1, 1, "cooperative", 0, 0, 1),
+    "swco_128x128": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 0, 1),
+    "swco_128x160": ConfigSpec(128, 160, 1, 1, "cooperative", 0, 0, 1),
+    "swco_128x192": ConfigSpec(128, 192, 1, 1, "cooperative", 0, 0, 1),
+    "swpp_64x96": ConfigSpec(64, 96, 1, 1, "pingpong", 0, 0, 1),
+    "swpp_64x128": ConfigSpec(64, 128, 1, 1, "pingpong", 0, 0, 1),
+    "swpp_64x192": ConfigSpec(64, 192, 1, 1, "pingpong", 0, 0, 1),
+    "sw_64x96_s4": ConfigSpec(64, 96, 1, 1, "ws", 0, 0, 1),
+    "sw_64x128_s3": ConfigSpec(64, 128, 1, 1, "ws", 0, 0, 1),
+    "co_128x160": ConfigSpec(128, 160, 1, 1, "cooperative", 0, 0),
+    "co_128x224": ConfigSpec(128, 224, 1, 1, "cooperative", 0, 0),
+    "pp_64x192": ConfigSpec(64, 192, 1, 1, "pingpong", 0, 0),
+    "co_128x256_c12": ConfigSpec(128, 256, 1, 2, "cooperative", 0, 0),
+    "co_256x128_c21": ConfigSpec(256, 128, 2, 1, "cooperative", 0, 0),
+    # round 2 (csrc TU17..TU20)
+    "swco_128x144_c12": ConfigSpec(128, 144, 1, 2, "cooperative", 0, 0, 1),
+    "swco_128x128_c12": ConfigSpec(128, 128, 1, 2, "cooperative", 0, 0, 1),
+    "swco_128x192_c12": ConfigSpec(128, 192, 1, 2, "cooperative", 0, 0, 1),
+    "swco_128x256_c12": ConfigSpec(128, 256, 1, 2, "cooperative", 0, 0, 1),
+    "swco_128x208_c14": ConfigSpec(128, 208, 1, 4, "cooperative", 0, 0, 1),
+    "swco_128x176_c14": ConfigSpec(128, 176, 1, 4, "cooperative", 0, 0, 1),
+    "swco_128x256_c14": ConfigSpec(128, 256, 1, 4, "cooperative", 0, 0, 1),
+    "swco_128x96_c14": ConfigSpec(128, 96, 1, 4, "cooperative", 0, 0, 1),
+    "sw_64x48_s8": ConfigSpec(64, 48, 1, 1, "ws", 0, 0, 1),
+    "sw_64x112_s6": ConfigSpec(64, 112, 1, 1, "ws", 0, 0, 1),
+    "sw_64x80_s8": ConfigSpec(64, 80, 1, 1, "ws", 0, 0, 1),
+    "sw_64x144_s5": ConfigSpec(64, 144, 1, 1, "ws", 0, 0, 1),
+    "ws_64x80_s8": ConfigSpec(64, 80, 1, 1, "ws", 0, 0),
+    "ws_64x112_s6": ConfigSpec(64, 112, 1, 1, "ws", 0, 0),
+    "ws_64x144_s6": ConfigSpec(64, 144, 1, 1, "ws", 0, 0),
+    "ws_64x176_s5": ConfigSpec(64, 176, 1, 1, "ws", 0, 0),
+    # round 3 (csrc TU21, TU22)
+    "swco_128x144_c42": ConfigSpec(128, 144, 4, 2, "cooperative", 0, 0, 1),
+    "swco_128x128_c42": ConfigSpec(128, 128, 4, 2, "cooperative", 0, 0, 1),
+    "swco_128x192_c42": ConfigSpec(128, 192, 4, 2, "cooperative", 0, 0, 1),
+    "swco_128x96_c42": ConfigSpec(128, 96, 4, 2, "cooperative", 0, 0, 1),
+    "ws_64x80_c41": ConfigSpec(64, 80, 4, 1, "ws", 0, 0),
+    "ws_64x96_c41": ConfigSpec(64, 96, 4, 1, "ws", 0, 0),
+    "ws_64x128_c41": ConfigSpec(64, 128, 4, 1, "ws", 0, 0),
+    "ws_64x144_c41": ConfigSpec(64, 144, 4, 1, "ws", 0, 0),
 }
 
 
