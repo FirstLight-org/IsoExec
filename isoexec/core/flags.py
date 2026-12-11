@@ -1041,7 +1041,7 @@ FLAGS: List[Flag] = [
         "fuse the residual join + RMSNorm consuming a row-parallel output into the owner Lamport kernel",
         DEPLOYMENT,
         (TRAIN, ENGINE),
-        notes="Launch structure only: the epilogue is norms recipe v1 (add_rms_fwd's per-row program, same "
+        notes="Launch structure only: the epilogue is norms recipe v1 (rms_fwd<RES=true>'s per-row program, same "
         "lane chain, fold, rstd and roundings) on the bf16 root. Wired by the residual+norm fusion pass on "
         "proven single-consumer pairs; no-grad forwards only; admitted per class by a group-agreed bit compare "
         "against the legacy reduction followed by the bound unfused add+norm. Requires ISOEXEC_PIK_OWNER_AR=1.",

@@ -9,6 +9,23 @@
 namespace norms_sm90 {
 namespace {
 
+// Launch with programmatic stream serialization when fwd_pdl() (plan.h): the kernels wait for the
+// predecessor grid before their first global access (pdl_wait), so only the launch overlaps.
+template <typename... KArgs, typename... Args>
+void launch(void (*kernel)(KArgs...), dim3 grid, int threads, cudaStream_t stream, Args... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = dim3(threads);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = fwd_pdl() ? 1 : 0;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...));
+}
+
 struct FwdArgs {
   const __nv_bfloat16 *x, *r;
   int64_t sx, sr;
@@ -21,14 +38,32 @@ struct FwdArgs {
 
 template <int K, int L, int MODE, bool WF, bool RES>
 void run_rms(const FwdArgs &a) {
+  auto stream0 = at::cuda::getCurrentCUDAStream();
+  if constexpr (L == 32 && K >= 4) {
+    switch (fwd_plan(a.M, K, RES)) {
+    case Plan::Wide:
+      if (a.rstd)
+        launch(rms_fwd_wide<K, 4, MODE, WF, RES, true>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+      else
+        launch(rms_fwd_wide<K, 4, MODE, WF, RES, false>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+      return;
+    case Plan::Staged:
+      if (a.rstd)
+        launch(rms_fwd_staged<K, 4, MODE, WF, RES, true>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+      else
+        launch(rms_fwd_staged<K, 4, MODE, WF, RES, false>, dim3(a.M), 128, stream0, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, a.eps);
+      return;
+    case Plan::Narrow:
+      break;
+    }
+  }
   int th = fwd_threads({L, K}, a.M), rpb = th / L;
   int64_t blocks = (a.M + rpb - 1) / rpb;
-  if constexpr (RES)
-    add_rms_fwd<K, L, MODE, WF, true><<<dim3(blocks), th, 0, at::cuda::getCurrentCUDAStream()>>>(
-        a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (a.rstd)
+    launch(rms_fwd<K, L, MODE, WF, RES, true>, dim3(blocks), th, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
   else
-    rms_fwd<K, L, MODE, WF, RES, true><<<dim3(blocks), th, 0, at::cuda::getCurrentCUDAStream()>>>(
-        a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
+    launch(rms_fwd<K, L, MODE, WF, RES, false>, dim3(blocks), th, stream, a.x, a.sx, a.r, a.sr, a.w, a.hout, a.out, a.rstd, a.M, rpb, a.eps);
 }
 
 struct GatedArgs {
@@ -41,19 +76,30 @@ struct GatedArgs {
   int hv;
   float eps;
   bool zaligned;
+  uint64_t hv_mul;
+  int hv_shift;
 };
+
+template <int K, int L, int MODE, bool WF, int R>
+void run_gated_r(const GatedArgs &a) {
+  int th = fwd_threads({L, K}, a.M), rpb = th / L;
+  int64_t blocks = (a.M + int64_t(rpb) * R - 1) / (int64_t(rpb) * R);
+  auto stream = at::cuda::getCurrentCUDAStream();
+#define G(SV, ZA)                                                                                    \
+  launch(gated_fwd<K, L, MODE, WF, SV, ZA, R>, dim3(blocks), th, stream, \
+      a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, a.hv_mul, a.hv_shift, rpb, a.eps, int(gated_stream_once(a.M)))
+  if (a.rstd) { if (a.zaligned) G(true, true); else G(true, false); }
+  else { if (a.zaligned) G(false, true); else G(false, false); }
+#undef G
+}
 
 template <int K, int L, int MODE, bool WF>
 void run_gated(const GatedArgs &a) {
-  int th = fwd_threads({L, K}, a.M), rpb = th / L;
-  int64_t blocks = (a.M + rpb - 1) / rpb;
-  auto stream = at::cuda::getCurrentCUDAStream();
-  if (a.zaligned)
-    gated_fwd<K, L, MODE, WF, true, true><<<dim3(blocks), th, 0, stream>>>(
-        a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, rpb, a.eps);
-  else
-    gated_fwd<K, L, MODE, WF, true, false><<<dim3(blocks), th, 0, stream>>>(
-        a.x, a.sx, a.z, a.szt, a.szh, a.w, a.out, a.rstd, a.M, a.hv, rpb, a.eps);
+  switch (gated_rows_per_group(a.M, K)) {
+  case 2: run_gated_r<K, L, MODE, WF, 2>(a); break;
+  case 4: run_gated_r<K, L, MODE, WF, 4>(a); break;
+  default: run_gated_r<K, L, MODE, WF, 1>(a); break;
+  }
 }
 
 // Instantiated widths: L=32 for N in {256,512,768,1024,2048,4096,5120,6144,8192}; L=16 for {128,384}.
@@ -76,7 +122,7 @@ void launch_rms_fwd(const at::Tensor &x, const at::Tensor &r, const at::Tensor &
             w.defined() ? w.data_ptr() : nullptr,
             hout.defined() ? bf16_mut(hout) : nullptr,
             bf16_mut(out),
-            rstd.data_ptr<float>(),
+            rstd.defined() ? rstd.data_ptr<float>() : nullptr,
             x.size(0),
             float(eps)};
   bool wf = w.defined() && w.scalar_type() == at::kFloat, res = r.defined();
@@ -103,9 +149,17 @@ void launch_gated_fwd(const at::Tensor &x, const at::Tensor &z, const at::Tensor
   // x [M, N] (row stride free), z [T, hv, N] (token and head strides free).
   Lanes l = fwd_lanes(x.size(1));
   GatedArgs a{bf16_ptr(x), bf16_ptr(z),          x.stride(0), z.stride(0), z.stride(1),
-              w.defined() ? w.data_ptr() : nullptr, bf16_mut(out), rstd.data_ptr<float>(),
+              w.defined() ? w.data_ptr() : nullptr, bf16_mut(out), rstd.defined() ? rstd.data_ptr<float>() : nullptr,
               x.size(0),   int(z.size(1)),       float(eps),
               aligned16(z)};
+  TORCH_CHECK(x.size(0) < (int64_t(1) << 31), "norms_sm90: gated norm takes fewer than 2^31 rows");
+  {
+    int s = 0;
+    while ((int64_t(1) << s) < a.hv)
+      ++s;
+    a.hv_shift = 31 + s;
+    a.hv_mul = ((uint64_t(1) << (31 + s)) + uint64_t(a.hv) - 1) / uint64_t(a.hv);
+  }
   bool wf = w.defined() && w.scalar_type() == at::kFloat;
 #define X(KK, LL)                                                                                    \
   if (l.K == KK && l.L == LL) {                                                                      \

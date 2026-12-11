@@ -664,7 +664,7 @@ def tree_all_reduce_routed(partial: torch.Tensor, group, out, root_dtype):
 # learns its operands have landed: the data is the flag (receive buffers pre-filled with an all-ones NaN
 # sentinel, three rotating generations advanced in-kernel), so a site is ONE launch with no barrier round trips,
 # launched with programmatic dependent launch. Optionally the kernel also runs the residual join + RMSNorm of
-# the norm that consumes the row-parallel output (norms recipe v1, exactly ``norms_sm90.add_rms_fwd``'s per-row
+# the norm that consumes the row-parallel output (norms recipe v1, exactly ``norms_sm90.rms_fwd<RES=true>``'s per-row
 # program), so the decode site "o_proj/fc2 reduction -> h += root -> norm(h)" is one kernel instead of two.
 # Every (protocol, world, planes, dtypes, branch, epilogue) class is admitted by a group-agreed bit compare
 # against the legacy path (+ the bound unfused add+norm) on live operands before use, like the classes above.
@@ -699,20 +699,14 @@ def _lext():
 
     here = os.path.dirname(os.path.abspath(__file__))
     arch = _owner_arch()
-    if arch == "90a":
-        # SM90 keeps main's image: sm_90 SASS plus compute_90 PTX, in main's build directory.
-        name, gencode = "pik_owner_lamport", "-gencode=arch=compute_90,code=[sm_90,compute_90]"
-        build = pik_cache_dir() / "ext_owner_lamport"
-    else:
-        name, gencode = f"pik_owner_lamport_sm{arch}", f"-gencode=arch=compute_{arch},code=sm_{arch}"
-        build = pik_cache_dir() / f"ext_owner_lamport_sm{arch}"
+    build = pik_cache_dir() / f"ext_owner_lamport_sm{arch}"
     build.mkdir(parents=True, exist_ok=True)
     # A native image avoids a driver PTX JIT on Blackwell and keeps the Hopper and Blackwell caches distinct.
     return load(
-        name=name,
+        name=f"pik_owner_lamport_sm{arch}",
         sources=[os.path.join(here, "csrc", "owner_lamport.cu")],
         extra_cflags=["-O3"],
-        extra_cuda_cflags=["-O3", gencode, "--fmad=false",
+        extra_cuda_cflags=["-O3", f"-gencode=arch=compute_{arch},code=sm_{arch}", "--fmad=false",
                            "--ftz=false", "--prec-div=true", "--prec-sqrt=true"],
         build_directory=str(build),
         verbose=bool(os.environ.get("PIK_VERBOSE")),
