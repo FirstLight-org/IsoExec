@@ -634,10 +634,7 @@ def row_parallel(x2, w, bias, *, plan, tp_size, tp_rank, k_full, group, out_dtyp
         staged = stage(st, planes, M, N, wdt, x2.device)
         _produce(x2, w, staged, plan=plan, planes=planes, m_leaves=m_leaves, tp_size=tp_size, tp_rank=tp_rank,
                  k_full=k_full)
-        st_sized = _pipe.pick_state(st, staged.numel() * staged.element_size())  # P2P small, NCCL owner large
-        full = lamport_all_reduce(staged, group, root, st=st_sized)  # p2p only; None outside its domain
-        if full is None:
-            full = all_reduce(staged, group, root, st=st_sized)
+        full = reduce_staged(staged, group, root, st)
     if bias is not None:
         full = full + bias.to(full.dtype)  # after the reduction, exactly once (same as the legacy site)
     return full.to(out_dtype)
@@ -1104,3 +1101,352 @@ def add_norm_deferred(x, residual, weight, eps, *, norm_mode: int, impl: str, un
 
 def lamport_counts() -> dict:
     return dict(LAMPORT_COUNTS)
+
+
+# =============================================================================================================
+# Flat Lamport kernel (csrc/owner_flat.cu): the same tree and root round, flat element ownership.
+#
+# One thread owns one 8-element unit in every phase (push, reduce, gather), the two-shot owner ranges are contiguous
+# element ranges (not interleaved rows), the root broadcast may be one NVLS multimem.st, and a reduction larger than
+# one generation is cut into several calls (unit tiles) on the host -- so every size runs the protocol with no
+# barrier round trips, and the reduce-scatter (SP) form is the same kernel without the root broadcast. The kernel
+# reads this rank's wire planes LOCALLY: the producer GEMM may write them anywhere (no symmetric staging needed).
+# Every (world, planes, dtypes, mode, multicast) class is admitted by a group-agreed bit compare against the legacy
+# path on live operands before use.
+# =============================================================================================================
+
+ENV_FLAT = "ISOEXEC_PIK_OWNER_FLAT"
+ENV_FLAT_GEN_MB = "ISOEXEC_PIK_OWNER_FLAT_GEN_MB"
+ENV_FLAT_MC = "ISOEXEC_PIK_OWNER_FLAT_MC"
+ENV_FLAT_ONESHOT_KB = "ISOEXEC_PIK_OWNER_FLAT_ONESHOT_KB"
+ENV_FLAT_BLOCKS = "ISOEXEC_PIK_OWNER_FLAT_BLOCKS"
+ENV_FLAT_THREADS = "ISOEXEC_PIK_OWNER_FLAT_THREADS"
+
+_FLAT_GEN_MB = 16
+_FLAT_EARLY = _env_on("ISOEXEC_PIK_OWNER_FLAT_EARLY", "0")  # PDL trigger after the push phase (speed only)
+_FLAT_BACKOFF = _env_int("ISOEXEC_PIK_OWNER_FLAT_BACKOFF_NS", 0)  # poll backoff (speed only)
+_FLAT_UNIFIED = _env_on("ISOEXEC_PIK_OWNER_FLAT_UNIFIED", "1")  # unified roles above the block cap (speed only)
+# One rank's wire bytes at or below which the one-shot branch runs (speed only; both branches, same bits).
+_FLAT_ONESHOT_BYTES = {2: 256 << 10, 4: 64 << 10, 8: 32 << 10, 16: 16 << 10}
+# One rank's wire bytes at or above which flat_reduce_scatter declines and the caller's tree_reduce_scatter runs
+# (speed only; same tree, same bits). H100 crossover, flat vs tree_reduce_scatter in one process (CUDA graphs,
+# 2026-12-10): TP2 flat 1.19x at 5.5 MB, 0.85x at 20 MB; TP4 0.96x at 4 MB, 0.84x at 8 MB, 0.50x at 160 MB.
+ENV_FLAT_RS_MAX_KB = "ISOEXEC_PIK_OWNER_FLAT_RS_MAX_KB"
+_FLAT_RS_MAX_BYTES = {2: 8 << 20, 4: 4 << 20, 8: 1 << 20, 16: 1 << 20}  # TP8: flat 0.75x at 1 MB
+# One rank's wire bytes in [lo, hi) for which flat_all_reduce declines and the Lamport / NCCL owner path runs
+# (speed only; same bits). TP8 crossover (same bench): flat 1.06x at 1 MB, 0.83-0.86x at 4-16 MB, 1.15x at 32 MB;
+# harness TP8 T=256 (2 MB): 31.9 us flat vs 27.1 us. TP2 / TP4: flat >= 0.96x everywhere: no window.
+ENV_FLAT_AR_SKIP_KB = "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB"  # "lo:hi" in KB; "0:0" disables
+# Since unified roles (d4eef1e1) flat AR is 1.05-1.55x of the fallback at every TP8 size (1-32 MB, same bench):
+# no default window. The mechanism stays for other GPUs / fabrics.
+_FLAT_AR_SKIP_BYTES: dict = {}
+FLAT_COUNTS = {"calls": 0, "tiles": 0, "rs_calls": 0, "admitted": 0, "rejected": 0, "capture_skips": 0,
+               "oneshot": 0, "twoshot": 0, "rs_declined": 0, "ar_declined": 0}
+
+
+def flat_enabled() -> bool:
+    return enabled() and _env_on(ENV_FLAT, "1")
+
+
+@functools.lru_cache(maxsize=1)
+def _fext():
+    from torch.utils.cpp_extension import load
+
+    from isoexec.core.paths import pik_cache_dir
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    arch = _owner_arch()
+    build = pik_cache_dir() / f"ext_owner_flat_sm{arch}"
+    build.mkdir(parents=True, exist_ok=True)
+    return load(
+        name=f"pik_owner_flat_sm{arch}",
+        sources=[os.path.join(here, "csrc", "owner_flat.cu")],
+        extra_cflags=["-O3"],
+        extra_cuda_cflags=["-O3", f"-gencode=arch=compute_{arch},code=sm_{arch}", "--fmad=false", "--ftz=false"],
+        build_directory=str(build),
+        verbose=bool(os.environ.get("PIK_VERBOSE")),
+    )
+
+
+class _FlatBuffers(_LamportBuffers):
+    """Three generations of the wire area (recv1) and of the root area (recv2), symmetric, sentinel-filled, plus
+    the local control words; ``mc2`` is the NVLS multicast address of recv2 (0 when the group has none)."""
+
+    def connect(self) -> None:
+        super().connect()
+        mcs = []
+        for _, h in self._keep:
+            try:
+                mcs.append(int(getattr(h, "multicast_ptr", 0) or 0))
+            except Exception:  # noqa: BLE001 -- no multicast object: unicast pushes
+                mcs.append(0)
+        self.mc1, self.mc2 = mcs
+
+
+class _FlatCfg:
+    def __init__(self, on, gen, oneshot_bytes, blocks, threads, mc, pdl, bufs, rs_max=1 << 62, ar_skip=(0, 0)):
+        self.on, self.gen, self.oneshot_bytes, self.blocks, self.threads = on, gen, oneshot_bytes, blocks, threads
+        self.mc, self.pdl, self.bufs, self.rs_max, self.ar_skip = mc, pdl, bufs, rs_max, ar_skip
+
+
+def flat_state(st, group, device):
+    """The group-agreed flat-kernel configuration hung off an owner state ``st`` (p2p transport only), or None.
+    First call per group is a collective (eager); inside a capture nothing is decided."""
+    if st is None or st.transport != "p2p" or st.p2p is None:
+        return None
+    cfg = getattr(st, "flat", None)
+    if cfg is not None:
+        return cfg if cfg.on else None
+    if _capturing():
+        FLAT_COUNTS["capture_skips"] += 1
+        return None
+    world = dist.get_world_size(group)
+    gen = max(1, _env_int(ENV_FLAT_GEN_MB, _FLAT_GEN_MB)) << 20
+    ob = _env_int(ENV_FLAT_ONESHOT_KB, -1)
+    oneshot_bytes = ob << 10 if ob >= 0 else _FLAT_ONESHOT_BYTES.get(world, 16 << 10)
+    blocks = max(1, min(_sm_count(device), _env_int(ENV_FLAT_BLOCKS, _sm_count(device))))
+    threads = _env_int(ENV_FLAT_THREADS, 512)
+    threads = threads if threads in (128, 256, 512) else 512
+    want_mc = _env_int(ENV_FLAT_MC, 3 if world >= 4 else 0)  # bit 0 two-shot roots, bit 1 one-shot wire
+    pdl = _env_on(ENV_PDL, "1")
+    rsm = _env_int(ENV_FLAT_RS_MAX_KB, -1)
+    rs_max = rsm << 10 if rsm >= 0 else _FLAT_RS_MAX_BYTES.get(world, 4 << 20)
+    skip = os.environ.get(ENV_FLAT_AR_SKIP_KB, "").strip()
+    try:
+        skip_lo, skip_hi = ((int(v) << 10 for v in skip.split(":")) if skip else _FLAT_AR_SKIP_BYTES.get(world, (0, 0)))
+    except ValueError:
+        skip_lo, skip_hi = _FLAT_AR_SKIP_BYTES.get(world, (0, 0))
+    mine = torch.tensor([int(flat_enabled()), gen, oneshot_bytes, threads, want_mc, int(pdl), blocks, rs_max,
+                         skip_lo, skip_hi],
+                        dtype=torch.int64, device=device)
+    allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
+    dist.all_gather_into_tensor(allv, mine, group=group)
+    rows = allv.cpu().tolist()
+    same = all(r[:6] == rows[0][:6] and r[7:] == rows[0][7:] for r in rows)
+    on = same and bool(rows[0][0]) and world <= _MAX_WORLD and (world & (world - 1)) == 0
+    if not same:
+        _say(f"[ISOEXEC-PIK] owner flat all-reduce DISABLED for group {_group_key(group)}: ranks disagree on "
+             f"({ENV_FLAT}, {ENV_FLAT_GEN_MB}, {ENV_FLAT_ONESHOT_KB}, {ENV_FLAT_THREADS}, {ENV_FLAT_MC}, {ENV_PDL}, "
+             f"{ENV_FLAT_RS_MAX_KB}, {ENV_FLAT_AR_SKIP_KB}) = {[r[:6] + r[7:] for r in rows]}; set them identically on every rank of a TP group.", warn=True)
+    bufs = None
+    mc = False
+    if on:
+        from . import allreduce as _ar
+
+        def _step(what, fn):
+            try:
+                return fn(), True
+            except Exception as e:  # noqa: BLE001
+                _say(f"[ISOEXEC-PIK] owner flat all-reduce unavailable ({what}: {e!r}); other owner paths kept", True)
+                return None, False
+
+        _, ok = _step("extension build", _fext)
+        on = _ar._agree(ok, group, device)
+        if on:
+            bufs, ok = _step("buffer allocation", lambda: _FlatBuffers(group, device, gen))
+            on = _ar._agree(ok, group, device)
+        if on:
+            _, ok = _step("rendezvous", bufs.connect)
+            on = _ar._agree(ok, group, device)
+        if on:
+            mc = int(rows[0][4])  # bit 0: two-shot root broadcast, bit 1: one-shot wire broadcast
+            ok1 = _ar._agree(bool(mc & 1) and bufs.mc2 != 0, group, device)
+            ok2 = _ar._agree(bool(mc & 2) and bufs.mc1 != 0, group, device)
+            mc = int(ok1) | (2 * int(ok2))
+        if not on:
+            bufs = None
+    cfg = _FlatCfg(on, gen, oneshot_bytes, min(r[6] for r in rows), int(rows[0][3]), mc, bool(rows[0][5]), bufs,
+                   int(rows[0][7]), (int(rows[0][8]), int(rows[0][9])))
+    st.flat = cfg
+    if on:
+        _say(f"[ISOEXEC-PIK] owner flat all-reduce ENABLED for group {_group_key(group)} (world={world}, generation="
+             f"{gen} B, oneshot<={oneshot_bytes} B/rank, blocks<={cfg.blocks}x{cfg.threads}, multicast={mc}, "
+             f"pdl={cfg.pdl}); each class is bit-compared against the legacy path before use.")
+    return cfg if on else None
+
+
+def _flat_plan(cfg, world: int, n: int, planes: int, elt: int, root_elt: int, rs: bool):
+    """Rank-uniform launch plan: (mode, [(base, units_this_call, cu)], ostride). Pure in (n, world, planes, dtypes,
+    the agreed config). AR tiles are contiguous unit ranges of the flat [n] root; RS tiles cut every owner's range
+    at the same offsets (rank r keeps its own whole range)."""
+    units = n // 8
+    gen = cfg.bufs.gen1
+    if rs:
+        own = units // world
+        per = max(1, gen // (world * planes * 8 * elt))  # units per owner per call
+        tiles = [(b, min(per, own - b) * world, min(per, own - b)) for b in range(0, own, per)]
+        return 4, tiles, own
+    if n * planes * elt <= cfg.oneshot_bytes and world * n * planes * elt <= gen:
+        return 1, [(0, units, 0)], 0
+    per_owner = max(1, min(gen // (world * planes * 8 * elt), gen // (world * 8 * root_elt)))
+    tile = per_owner * world
+    tiles = []
+    for b in range(0, units, tile):
+        u = min(tile, units - b)
+        tiles.append((b, u, -(-u // world)))
+    return 2, tiles, 0
+
+
+def _flat_geometry(cfg, mode: int, span: int, world: int) -> tuple[int, int, int]:
+    """(blocks, threads, pusher blocks). Pushers take one item per (peer, unit) [one per unit with a multicast
+    one-shot] and then gather; reducers take one unit each. Small blocks while the work fits the block cap, so a
+    small reduction still spreads over many SMs; the grid stays co-resident (at most one block per SM). Pushers get
+    their share of the cap by item count. Rank-uniform: a pure function of the call's shape."""
+    push = span if (mode == 1 and cfg.mc & 2) else span * (world - 1)
+    if mode == 2:
+        push = max(push, span * (world - (0 if cfg.mc & 1 else 1)))  # the pushers also gather
+    cap = max(2, cfg.blocks)
+    threads = 128 if push + span <= 128 * cap else cfg.threads
+    pb, rb = -(-push // threads), -(-span // threads)
+    if pb + rb > cap:
+        # The work exceeds the cap: a split would starve one role (H100 TP4 two-shot 2-4 MB: 106 pusher vs 26
+        # reducer blocks). Unified roles: every block pushes its share, then reduces its share (pblocks == grid).
+        # TP4 T=256/512 x 2048: 18.6 -> 14.6 us, 28.0 -> 21.0 us; TP2 neutral (same bits).
+        if _FLAT_UNIFIED:
+            return cap, threads, cap
+        pb = max(1, min(cap - 1, round(cap * push / (push + span))))
+        rb = cap - pb
+    return pb + rb, threads, pb
+
+
+def _run_flat(cfg, in_ptr: int, n: int, plane_stride: int, planes: int, in_dtype, out, mode, tiles, ostride):
+    from .lane import fence
+
+    fence(out.device)  # collectives on a comm lane retire first: one collective at a time per group
+    b = cfg.bufs
+    ext = _fext()
+    mc1 = b.mc1 if (cfg.mc & 2 and mode == 1) else 0
+    mc2 = b.mc2 if (cfg.mc & 1 and mode == 2) else 0
+    for base, units, cu in tiles:
+        span = units if mode == 1 else cu
+        blocks, threads, pblocks = _flat_geometry(cfg, mode, span, b.world)
+        ext.flat_allreduce(in_ptr, b.recv1, b.recv2, mc1, mc2, b.ctl, out, units * 8, cu, base, ostride, plane_stride,
+                           b.gen1, b.gen2, b.rank, mode, planes, in_dtype == torch.bfloat16, blocks, threads, cfg.pdl,
+                           _FLAT_EARLY, pblocks, _FLAT_BACKOFF)
+    FLAT_COUNTS["tiles"] += len(tiles)
+    FLAT_COUNTS["oneshot" if mode == 1 else "twoshot"] += 1
+
+
+def _flat_key(cfg, world, planes, dt, root_dtype, mode, rs):
+    mc = bool(cfg.mc & 1) if mode == 2 else (bool(cfg.mc & 2) if mode == 1 else False)
+    return ("flat", world, planes, str(dt), str(root_dtype), mode, mc, rs, cfg.pdl)
+
+
+def _flat_verdict(key, run, ref, group, device) -> bool:
+    from . import allreduce as _ar
+
+    verdict = _ADMIT.get(key)
+    if verdict is not None:
+        return verdict
+    if _capturing():
+        FLAT_COUNTS["capture_skips"] += 1
+        return False
+    why = ""
+    try:
+        want = ref()
+        got = run().clone()
+        ok = torch.equal(_bits(want), _bits(got))
+        if not ok:
+            why = f"{int((_bits(want) != _bits(got)).sum())}/{want.numel()} elements differ"
+    except Exception as e:  # noqa: BLE001
+        ok, why = False, f"raised {e!r}"
+    agreed = _ar._agree(ok, group, device)
+    _ADMIT[key] = agreed
+    FLAT_COUNTS["admitted" if agreed else "rejected"] += 1
+    if not agreed:
+        _say(f"[ISOEXEC-PIK] WARNING: owner flat class REFUSED {key}: {why or 'a peer refused'}. The result is "
+             "unaffected (the other owner paths serve this class).", warn=True)
+    else:
+        _say(f"[ISOEXEC-PIK] owner flat all-reduce ADMITTED class {key}: bit patterns equal the legacy path on live "
+             "operands, agreed across the group.")
+    return agreed
+
+
+def flat_all_reduce(staged: torch.Tensor, group, root_dtype: torch.dtype, st=None, out=None):
+    """``all_reduce`` of ``staged`` ([C, ...] wire planes, this rank's) by the flat kernel; returns the root shaped
+    like one plane, or None when it does not apply (not p2p, off, refused, or unadmitted inside a capture)."""
+    planes = staged.shape[0]
+    flat = staged.reshape(planes, -1)
+    n = flat.shape[1]
+    if n == 0 or n % 8 or not flat.is_contiguous() or flat.data_ptr() % 16 or not flat.is_cuda:
+        return None
+    st = st if st is not None else state(group, staged.device)
+    cfg = flat_state(st, group, staged.device)
+    if cfg is None:
+        return None
+    world = cfg.bufs.world
+    if cfg.ar_skip[0] <= n * planes * flat.element_size() < cfg.ar_skip[1]:  # rank-uniform: shape, agreed window
+        FLAT_COUNTS["ar_declined"] += 1
+        return None
+    mode, tiles, ostride = _flat_plan(cfg, world, n, planes, flat.element_size(), _ELT[root_dtype], False)
+    key = _flat_key(cfg, world, planes, flat.dtype, root_dtype, mode, False)
+
+    def run(o=None):
+        o = torch.empty(n, dtype=root_dtype, device=flat.device) if o is None else o
+        _run_flat(cfg, flat.data_ptr(), n, n, planes, flat.dtype, o, mode, tiles, ostride)
+        return o
+
+    if not _flat_verdict(key, run, lambda: legacy(flat, group, root_dtype).clone(), group, flat.device):
+        return None
+    if out is not None and (out.dtype != root_dtype or not out.is_contiguous() or out.data_ptr() % 16
+                            or out.numel() != n):
+        out = None
+    res = run(None if out is None else out.view(-1))
+    FLAT_COUNTS["calls"] += 1
+    return res.view(staged.shape[1:])
+
+
+def flat_reduce_scatter(partial: torch.Tensor, group, root_dtype: torch.dtype, st=None):
+    """This rank's equal dim-0 slice of the fixed-tree reduction of ``partial`` (one wire plane [M, ...], M % W == 0)
+    by the flat kernel in reduce-scatter mode, or None when it does not apply. Same bits as slicing the all-reduce."""
+    world = dist.get_world_size(group)
+    if partial.dim() < 1 or partial.shape[0] % world or not partial.is_cuda or not partial.is_contiguous():
+        return None
+    n = partial.numel()
+    if n == 0 or (n // world) % 8 or partial.data_ptr() % 16:
+        return None
+    st = st if st is not None else state(group, partial.device)
+    cfg = flat_state(st, group, partial.device)
+    if cfg is None:
+        return None
+    if n * partial.element_size() >= cfg.rs_max:  # rank-uniform: shape and the group-agreed ceiling
+        FLAT_COUNTS["rs_declined"] += 1
+        return None
+    rank = cfg.bufs.rank
+    mode, tiles, ostride = _flat_plan(cfg, world, n, 1, partial.element_size(), _ELT[root_dtype], True)
+    key = _flat_key(cfg, world, 1, partial.dtype, root_dtype, mode, True)
+    out_shape = (partial.shape[0] // world, *partial.shape[1:])
+
+    def run():
+        o = torch.empty(out_shape, dtype=root_dtype, device=partial.device)
+        _run_flat(cfg, partial.data_ptr(), n, n, 1, partial.dtype, o, mode, tiles, ostride)
+        return o
+
+    def ref():
+        full = legacy(partial.reshape(1, -1), group, root_dtype)
+        return full.view(world, -1)[rank].clone().view(out_shape)
+
+    if not _flat_verdict(key, run, ref, group, partial.device):
+        return None
+    FLAT_COUNTS["rs_calls"] += 1
+    return run()
+
+
+def flat_counts() -> dict:
+    return dict(FLAT_COUNTS)
+
+
+def reduce_staged(staged: torch.Tensor, group, root_dtype: torch.dtype, st, out=None) -> torch.Tensor:
+    """The serial row-parallel site's reduction of its staged wire planes ([C, M, N]): the flat Lamport kernel when
+    the group admits it, else the Lamport / barrier / NCCL-by-size owner paths. Same tree and root round on every
+    path; transport and schedule only."""
+    full = flat_all_reduce(staged, group, root_dtype, st=st, out=out)
+    if full is not None:
+        return full
+    from . import pipeline as _pipe
+
+    st_sized = _pipe.pick_state(st, staged.numel() * staged.element_size())  # P2P small, NCCL owner large
+    full = lamport_all_reduce(staged, group, root_dtype, st=st_sized, out=out)  # p2p only; None outside its domain
+    if full is None:
+        full = all_reduce(staged, group, root_dtype, st=st_sized, out=out)
+    return full
