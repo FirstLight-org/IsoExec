@@ -1137,7 +1137,9 @@ _FLAT_RS_MAX_BYTES = {2: 8 << 20, 4: 4 << 20, 8: 1 << 20, 16: 1 << 20}  # TP8: f
 # (speed only; same bits). TP8 crossover (same bench): flat 1.06x at 1 MB, 0.83-0.86x at 4-16 MB, 1.15x at 32 MB;
 # harness TP8 T=256 (2 MB): 31.9 us flat vs 27.1 us. TP2 / TP4: flat >= 0.96x everywhere: no window.
 ENV_FLAT_AR_SKIP_KB = "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB"  # "lo:hi" in KB; "0:0" disables
-_FLAT_AR_SKIP_BYTES = {8: (2 << 20, 24 << 20)}
+# Since unified roles (d4eef1e1) flat AR is 1.05-1.55x of the fallback at every TP8 size (1-32 MB, same bench):
+# no default window. The mechanism stays for other GPUs / fabrics.
+_FLAT_AR_SKIP_BYTES: dict = {}
 FLAT_COUNTS = {"calls": 0, "tiles": 0, "rs_calls": 0, "admitted": 0, "rejected": 0, "capture_skips": 0,
                "oneshot": 0, "twoshot": 0, "rs_declined": 0, "ar_declined": 0}
 
