@@ -29,6 +29,18 @@ template <class T> __device__ __forceinline__ float rounded(float x) {
     return __half2float(__float2half_rn(x));
 }
 
+// weight_after_fc2 epilogue: the complete FC2 root rounded to the operand dtype, times the
+// routing probability rounded to the operand dtype, rounded once more. Bitwise the same as the
+// eager ``(rows.to(T) * probs[:, None].to(T)).float()`` (opmath fp32 multiply, RNE narrowing).
+// ``probs == nullptr`` returns the root unchanged.
+template <class T>
+__device__ __forceinline__ float after_fc2(float root, const float *probs,
+                                           int row) {
+  if (!probs)
+    return root;
+  return rounded<T>(__fmul_rn(rounded<T>(root), rounded<T>(probs[row])));
+}
+
 template <class T>
 __device__ __forceinline__ uint32_t pack_leaf(float a, float b) {
   if constexpr (std::is_same_v<T, __nv_bfloat16>)

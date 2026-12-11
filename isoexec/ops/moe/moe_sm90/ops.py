@@ -92,6 +92,42 @@ def make_plan_from_counts(counts, rows):
     return GroupedPlan(offsets, tiles, total, rows)
 
 
+WINDOW_TOKENS = 512  # csrc/window_routes.cuh WT
+WINDOW_MAX_EXPERTS = 512
+
+
+def window_route_plan(indices, probs, experts, *, route_expert=False):
+    """``(sorted_tokens int64 [R], permuted_probs fp32 [R], GroupedPlan)`` from the router's [T,K] output.
+
+    The permutation of ``moe_fused_permute.compact_route_positions_topk`` (ascending expert, then token) and
+    the tiles of ``make_plan_from_counts``, in one launch for T <= 512 and two otherwise.
+    """
+    _check(indices, dtype=(torch.int32, torch.int64), ndim=2)
+    _check(probs, dtype=torch.float32, device=indices.device, ndim=2)
+    T, k = indices.shape
+    rows = T * k
+    if probs.shape != indices.shape or not 0 < experts <= WINDOW_MAX_EXPERTS or not 1 <= k <= 32 or rows == 0:
+        raise ValueError("window route plan requires matching [T,K] ids/probs, 1..512 experts, K <= 32")
+    if rows >= 2**31 - 256:
+        raise ValueError("too many routes")
+    bm = 16 if rows <= experts * 16 else 64 if rows <= experts * 64 else 128
+    bound = min(rows, (rows + bm - 1) // bm + experts - 1)
+    dev = indices.device
+    windows = (T + WINDOW_TOKENS - 1) // WINDOW_TOKENS
+    wcount = torch.empty(windows * experts if windows > 1 else 0, device=dev, dtype=torch.int32)
+    offsets = torch.empty(experts + 1, device=dev, dtype=torch.int32)
+    tiles = torch.empty((bound, 3), device=dev, dtype=torch.int32)
+    total = torch.empty((), device=dev, dtype=torch.int32)
+    sorted_tokens = torch.empty(rows, device=dev, dtype=torch.int64)
+    permuted = torch.empty(rows, device=dev, dtype=torch.float32)
+    re = torch.empty(rows if route_expert else 0, device=dev, dtype=torch.int64)
+    counts = torch.empty(experts if route_expert else 0, device=dev, dtype=torch.int64)
+    extension().window_routes(indices, probs, wcount, sorted_tokens, permuted, offsets, tiles, total, re, counts)
+    if route_expert:
+        return sorted_tokens, permuted, GroupedPlan(offsets, tiles, total, rows), re, counts
+    return sorted_tokens, permuted, GroupedPlan(offsets, tiles, total, rows)
+
+
 def _gemm(x, w, plan, leaves, glu, probs=None, out=None, narrow=False):
     _check(x, dtype=(torch.bfloat16, torch.float16), ndim=2, contiguous=False)
     _check(w, dtype=x.dtype, device=x.device, ndim=3, contiguous=False)
@@ -148,9 +184,14 @@ def fc1_glu(x, gate_up, plan: GroupedPlan, probs=None, *, out=None):
     return _gemm(x, gate_up, plan, 1, True, probs=probs, out=out)
 
 
-def fc2(x, down, plan: GroupedPlan, *, leaves=8, out=None):
-    """Grouped FC2 with rounded balanced tree inside the GEMM -> FP32 [R,H]."""
-    return _gemm(x, down, plan, leaves, False, out=out)
+def fc2(x, down, plan: GroupedPlan, *, leaves=8, out=None, probs=None):
+    """Grouped FC2 with rounded balanced tree inside the GEMM -> FP32 [R,H].
+
+    ``probs`` (FP32 [R], one per grouped row) applies the after-FC2 routing weight in the epilogue,
+    after the complete leaf tree: ``round(round(root) * round(p))`` in the operand dtype, stored
+    widened. Bitwise equal to ``(fc2(...).to(dtype) * probs[:, None].to(dtype)).float()``.
+    """
+    return _gemm(x, down, plan, leaves, False, probs=probs, out=out)
 
 
 def route(indices: torch.Tensor, num_experts: int) -> RoutePlan:
@@ -302,7 +343,7 @@ def _can_gather_fc1(x, weight, indices, probs):
         and x.size(0) == indices.size(0)
         and indices.shape == probs.shape
         and 1 <= indices.size(1) <= 32
-        and 0 < indices.numel() <= weight.size(0) * 64
+        and 0 < indices.numel()  # above E * 64 routes: 128-row plan tiles, two 64-row CTAs each
         and indices.numel() < 2**31 - 256
         and weight.size(0) > 0
         and x.stride(1) == weight.stride(2) == 1

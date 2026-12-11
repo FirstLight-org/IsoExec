@@ -1185,6 +1185,16 @@ FLAGS: List[Flag] = [
         "it without a measurement re-arms a known regression.",
     ),
     Flag(
+        "ISOEXEC_MOE_SHARED_STREAM",
+        "1",
+        ("engine",),
+        "engine no-grad MoE: shared expert on a side stream, concurrent with routing and the routed experts",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Scheduling only: the same kernels on the same operands, joined before the combine reads either "
+        "branch (graph-capturable stream fork/join). Set 0 to run the shared expert after the routed experts.",
+    ),
+    Flag(
         "ISOEXEC_MOE_OC_ROWS32",
         "1",
         ("engine",),
@@ -1666,6 +1676,8 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_MOE_SHARED_STREAM": "engine-only scheduling (shared expert on a side stream, joined before the "
+                                 "combine); the same kernels on the same operands, so ranks may differ",
     "ISOEXEC_GDN_CPR_DECODE_TUNE": "engine-only execution choice (decode CTAs per head, measured per process); "
                                    "every split gives the same bits, so processes and ranks may differ",
     "ISOEXEC_VLLM_EXACT_SLEEP": "engine sleep level / host-backup policy; the bytes a forward reads after the "

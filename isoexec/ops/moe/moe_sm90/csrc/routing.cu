@@ -374,3 +374,46 @@ void route_metadata_cuda(const at::Tensor &ids, const at::Tensor &probs,
       ids.numel(), ids.size(1));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+#include "window_routes.cuh"
+
+// [T,K] router output -> (sorted token per route, its probability, offsets, tiles, total). The host sizes
+// tiles with make_plan's bound and supplies wcount ([windows, E] int32) when T > WT.
+void window_routes_cuda(const at::Tensor &ids, const at::Tensor &probs,
+                        at::Tensor wcount, at::Tensor sorted,
+                        at::Tensor permuted, at::Tensor offsets,
+                        at::Tensor tiles, at::Tensor total,
+                        at::Tensor route_expert, at::Tensor counts) {
+  using namespace window_routes;
+  const c10::cuda::CUDAGuard guard(ids.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  int T = ids.size(0), K = ids.size(1), E = offsets.numel() - 1;
+  TORCH_CHECK(E >= 1 && E <= MAXE && K >= 1 && K <= 32);
+  int windows = (T + WT - 1) / WT;
+  if (!T)
+    return;
+#define WR(I)                                                                  \
+  do {                                                                         \
+    const I *ip = ids.data_ptr<I>();                                           \
+    if (windows > 1) {                                                         \
+      TORCH_CHECK(wcount.numel() >= int64_t(windows) * E);                     \
+      count_windows<I><<<windows, WT, 0, stream>>>(ip, wcount.data_ptr<int>(), \
+                                                   T, K, E);                   \
+      C10_CUDA_KERNEL_LAUNCH_CHECK();                                          \
+    }                                                                          \
+    place_windows<I><<<windows, WT, 0, stream>>>(                              \
+        ip, probs.data_ptr<float>(),                                           \
+        windows > 1 ? wcount.data_ptr<int>() : nullptr,                        \
+        sorted.data_ptr<int64_t>(), permuted.data_ptr<float>(),                \
+        offsets.data_ptr<int>(), tiles.data_ptr<int>(), total.data_ptr<int>(), \
+        T, K, E, windows,                                                      \
+        route_expert.numel() ? route_expert.data_ptr<int64_t>() : nullptr,     \
+        counts.numel() ? counts.data_ptr<int64_t>() : nullptr);                \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                                            \
+  } while (0)
+  if (ids.scalar_type() == at::kLong)
+    WR(int64_t);
+  else
+    WR(int);
+#undef WR
+}
