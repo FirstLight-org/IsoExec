@@ -103,11 +103,16 @@ def resolve(
                 raise refuse(op, site=site, asked={"seg_tokens": seg_tokens}, on_offer=segment_span(),
                              why="on SM100 seg_tokens is isoexec.ops.schedule_policy's span at "
                                  "mla_sm100/spec.py's declarations (mla_sm100.segment_span()), not a caller's choice.")
-        elif type(seg_tokens) is not int or seg_tokens <= 0 or seg_tokens % 128:
-            # Reject invalid spans before recording them in the execution digest.
-            raise refuse(op, site=site, asked={"seg_tokens": seg_tokens},
-                         on_offer="a positive multiple of 128",
-                         why="seg_tokens is the span the SEG-tree merges over, not a capacity knob.")
+        else:
+            # SM90: the same rule. The span (and the lanes every segment is cut into) is the schedule policy's output
+            # at mla_sm90/spec.py's declarations, bound at import; a model config written under another declaration
+            # is refused here.
+            from isoexec.ops.attention.mla_sm90.fwd import segment_span
+
+            if type(seg_tokens) is not int or seg_tokens != segment_span():
+                raise refuse(op, site=site, asked={"seg_tokens": seg_tokens}, on_offer=segment_span(),
+                             why="on SM90 seg_tokens is isoexec.ops.schedule_policy's span at mla_sm90/spec.py's "
+                                 "declarations (mla_sm90.fwd.segment_span()), not a caller's choice.")
 
         return resolution(op, impl, mla_core_segtree(seg_tokens, arch=current_arch()), provider="ops.attention", site=site,
                           inputs={"seg_tokens": int(seg_tokens)})

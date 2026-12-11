@@ -25,7 +25,10 @@ def test_suite_detects_incumbent_nondeterminism(name, relation):
 
 
 def test_role_split_program_is_detected_breaking_multi_turn():
-    o = run_relation("role_split_detected", _backend("mla_sm90"), Config())
+    from isoexec.ops.attention.mla_sm90.fwd import segment_span
+
+    seg = segment_span()  # the session's bound span (conftest.py)
+    o = run_relation("role_split_detected", load_backend("mla_sm90", seg)[0] or _backend("mla_sm90"), Config(seg=seg))
     assert o.status == "pass", o.summary()
 
 
