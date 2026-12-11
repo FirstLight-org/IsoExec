@@ -38,6 +38,7 @@ struct DecodeParams {
   int param_bf16;
   StateRef st;
   const int *slot_in, *slot_out;
+  const int *pos_hint;   // optional [n]: each sequence's position, from the step's rows launch (rows.cu)
   uint16_t *out;
   int64_t os0, os1;
   int n, hk, hv;
@@ -100,6 +101,10 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" :::);
   const int si = p.slot_in[seq], so = p.slot_out[seq];   // first: the slot -> position chase gates the rows
+  // The step's rows launch hands every sequence its position (read from the same record before this launch);
+  // loaded beside the slot, it removes the slot -> record position chase from the critical path. The record's
+  // own copy is still read and must agree before anything is written (a mismatch traps: no wrong state).
+  const int hint = p.pos_hint != nullptr ? p.pos_hint[seq] : 0;
   // the token's own inputs do not depend on the slot: start them before the slot -> position chase
   uint2 raw_qk = make_uint2(0, 0);
   if (warp < 2)
@@ -135,7 +140,8 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     cp_wait<0>();
     return;
   }
-  const int pos = si >= 0 ? p.st.pos(si, h)[r * VP] : 0;   // issued first: the position gates the rest
+  const int rpos = si >= 0 ? p.st.pos(si, h)[r * VP] : 0;   // the record's position (this CTA's copy)
+  const int pos = p.pos_hint != nullptr ? (si >= 0 ? hint : 0) : rpos;   // the position that gates the rest
   // S^ of this warp's value tiles as A fragments (tile t = warp + 4u: rows 16t..16t+15 of the CTA),
   // issued before the position is known so that they land under the position load
   constexpr int WT = VT >= 4 ? VT / 4 : 1;   // value tiles per warp
@@ -158,6 +164,10 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     }
   }
   const int j = pos & (C - 1), B = j >> 4;
+  if (tid == 96 && j == C - 1 && si >= 0 && so >= 0) {   // closing step: S_c's low halves and tie bits into L2
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p.st.lo(si, h) + v0 * D), "r"(VR * D * 2) : "memory");
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p.st.tie(si, h) + v0 * D / 8), "r"(VR * D / 8) : "memory");
+  }
 
   // ---------------------------------------------------------------- 0. loads (the rows present only)
   // One thread per side issues the bulk copies: the key side (rows [0, j) of k^ and X, the P rows of the
@@ -342,6 +352,7 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
   // (split R >= 4) store them while the others run the S^ chain -- otherwise every thread stores its share
   // first; the deltas follow in step 5, so no barrier is left at the end of an interior step.
   const bool inplace = so >= 0 && so == si;
+  if (rpos != pos) __trap();   // a stale position hint: never write a record from the wrong row
   constexpr int APPENDERS = VT < 4 ? 4 - VT : 0;   // warps without value tiles
   auto append_row = [&](int t, int nthreads) {   // key-side row j (leader CTA) and this CTA's v_j
     if (r == 0) {
@@ -413,29 +424,35 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     }
 
   const bool boundary = j == C - 1;
-  // The boundary's S_c fragments (sh, lo and the tie bytes of one item: tile it / 2, columns 64 (it % 2) ..),
-  // fetched into registers ahead of the barrier; a NULL input slot is the zero state.
-  constexpr int BITEMS = 2 * VT, BIPW = (BITEMS + 3) / 4, BPF = BIPW < 2 ? BIPW : 2;
-  uint4 bsh[BPF][4], blo[BPF][4];
-  uint32_t btie[BPF];
-  auto bfetch = [&](int slot_, int it) {
+  // The boundary's S_c fragments (lo and the tie bytes of one item: tile it / 2, columns 64 (it % 2) ..; S^ too
+  // unless the warp holds it), fetched into registers ahead of the barrier; a NULL input slot is the zero state.
+  // When every warp owns value tiles (split 1, 2), a warp's items are the two halves of its own tiles, whose S^
+  // fragments it already holds (sa: the same image words); otherwise the items are dealt round-robin over the
+  // four warps and S^ is fetched too. Execution only: each item's arithmetic is the same.
+  constexpr bool OWN = VT >= 4;
+  constexpr int BITEMS = 2 * VT, BIPW = OWN ? 2 * WT : (BITEMS + 3) / 4;
+  auto item = [&](int i) { return OWN ? 2 * (warp + 4 * (i >> 1)) + (i & 1) : warp + 4 * i; };
+  uint4 bsh[4], blo[4];   // the next item's words (one item in flight)
+  uint32_t btie = 0;
+  auto bfetch = [&](int it) {
     const int base0 = ((((v0 >> 4) + (it >> 1)) * 8 + 4 * (it & 1)) * 32 + lane) * 8;
     const bool on = si >= 0 && it < BITEMS;
     uint32_t t = 0;
     #pragma unroll
     for (int k2 = 0; k2 < 4; ++k2) {
       const int base = base0 + k2 * 256;
-      bsh[slot_][k2] = on ? *reinterpret_cast<const uint4 *>(p.st.sh(si, h) + base) : make_uint4(0, 0, 0, 0);
-      blo[slot_][k2] = on ? *reinterpret_cast<const uint4 *>(p.st.lo(si, h) + base) : make_uint4(0, 0, 0, 0);
+      if (!OWN) bsh[k2] = on ? *reinterpret_cast<const uint4 *>(p.st.sh(si, h) + base) : make_uint4(0, 0, 0, 0);
+      blo[k2] = on ? *reinterpret_cast<const uint4 *>(p.st.lo(si, h) + base) : make_uint4(0, 0, 0, 0);
       t |= on ? uint32_t(p.st.tie(si, h)[base >> 3]) << (8 * k2) : 0u;
     }
-    btie[slot_] = t;
+    btie = t;
   };
-  if (so >= 0 && boundary)
-    #pragma unroll
-    for (int i = 0; i < BPF; ++i) bfetch(i, warp + 4 * i);
+  if (!OWN && so >= 0 && boundary) bfetch(item(0));
   if (so >= 0 && !(inplace && !boundary)) {
-    __syncthreads();   // the append and the boundary read every warp's row j of v and d
+    // The move (step 7) and a boundary dealt across warps read every warp's row j of v and d; a boundary whose
+    // items are each warp's own tiles (OWN, in place) reads only rows this warp wrote (step 5, __syncwarp above)
+    // and rows published by earlier barriers, so its warps start without waiting for each other.
+    if (!(OWN && inplace)) __syncthreads();
     // ---------------------------------------------------------------- 7. append row j (and move rows [0, j) with the slot)
     if (inplace) {
       // row j was appended in steps 4-5
@@ -462,21 +479,89 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
         p.st.db_tile(so, h).at(v0 + vr, i) = dt.at(vr, i);
       }
     // ---------------------------------------------------------------- 8. boundary: S_{c+1} = CHAIN64(d~, k^; S_c * e(G_63))
-    // Work items (16-row value tile, 64-column half) are spread over all four warps; each item's S_c fragments
+    // Work items (16-row value tile, 64-column half) are spread over the warps (item()); each item's S_c fragments
     // were fetched before the barrier above (bfetch) and the next ones are fetched before an item's stores.
-    if (boundary) {
+    if (OWN && boundary) {
+      // Each warp closes its own value tiles whole: both 64-column halves in one pass, so the two halves' 16
+      // independent accumulator chains interleave (a single warp per tile is latency-bound otherwise). Every
+      // element's chain is the one below: seed S_c (*) e(G_63), then k16 steps 0..3 of (d~, k^).
       const float gam = decay0(G_j);
       #pragma unroll
-      for (int i = 0; i < BIPW; ++i) {
-        const int it = warp + 4 * i;
-        if (it < BITEMS) {
-          const int slot_ = i % BPF;
-          uint4 xsh[4], xlo[4];
-          uint32_t xtie;
+      for (int u = 0; u < WT; ++u) {
+        const int t0 = 16 * (warp + 4 * u), row = v0 + t0 + gq;
+        const int base0 = (((row >> 4) * 8) * 32 + lane) * 8;   // image index of k16 step 0 (+ 256 per step)
+        uint4 xlo[8];
+        uint32_t xtie[2] = {0u, 0u};
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {   // S_c's low halves and tie bytes (in L2: prefetched at the start)
+          xlo[kk] = si >= 0 ? *reinterpret_cast<const uint4 *>(p.st.lo(si, h) + base0 + kk * 256) : make_uint4(0, 0, 0, 0);
+          xtie[kk >> 2] |= si >= 0 ? uint32_t(p.st.tie(si, h)[(base0 + kk * 256) >> 3]) << (8 * (kk & 3)) : 0u;
+        }
+        uint32_t ta[4][4];   // d~^T fragments: column (chunk row) 16ks + 2tq (+1), +8
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          frag_a(ta[ks], dt, t0, 16 * ks, lane);
           #pragma unroll
-          for (int k2 = 0; k2 < 4; ++k2) xsh[k2] = bsh[slot_][k2], xlo[k2] = blo[slot_][k2];
-          xtie = btie[slot_];
-          if (i + BPF < BIPW) bfetch(slot_, warp + 4 * (i + BPF));   // the next item's loads, before this item's stores
+          for (int q4 = 0; q4 < 4; ++q4) {
+            const int ii = 16 * ks + 2 * tq + (q4 >> 1) * 8;
+            ta[ks][q4] = pack(dtilde_entry(lo16(ta[ks][q4]), sm.dec[ii]), dtilde_entry(hi16(ta[ks][q4]), sm.dec[ii + 1]));
+          }
+        }
+        float acc[16][4];
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {   // the decoded S_c fragment of k16 step kk = n8 tiles 2 kk, 2 kk + 1
+          float x[8];
+          const uint4 sh4 = make_uint4(sa[u][kk][0], sa[u][kk][1], sa[u][kk][2], sa[u][kk][3]);
+          s_decode8(sh4, xlo[kk], xtie[kk >> 2] >> (8 * (kk & 3)), x);
+          #pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            acc[2 * kk][e] = state_seed(x[e], gam);
+            acc[2 * kk + 1][e] = state_seed(x[4 + e], gam);
+          }
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+          #pragma unroll
+          for (int np = 0; np < 8; ++np) {
+            uint32_t bb[4];
+            frag_b2_t(bb, kt, 16 * np, 16 * ks, lane);
+            const uint32_t b0[2] = {bb[0], bb[1]}, b1[2] = {bb[2], bb[3]};
+            mma(acc[2 * np], ta[ks], b0);
+            mma(acc[2 * np + 1], ta[ks], b1);
+          }
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {   // S_{c+1}, encoded: this lane owns the fragment's 8 elements and tie byte
+          const float x[8] = {acc[2 * kk][0], acc[2 * kk][1], acc[2 * kk][2], acc[2 * kk][3],
+                              acc[2 * kk + 1][0], acc[2 * kk + 1][1], acc[2 * kk + 1][2], acc[2 * kk + 1][3]};
+          s_store8(p.st, so, h, base0 + kk * 256, x);
+        }
+      }
+    } else if (boundary) {
+      const float gam = decay0(G_j);
+      // Not unrolled: the closing path runs in one sequence's CTAs while the rest of the grid runs the interior
+      // code, so its instructions are fetched cold; one copy of the item body keeps that fetch to one pass.
+      #pragma unroll 1
+      for (int i = 0; i < BIPW; ++i) {
+        const int it = item(i);
+        if (it < BITEMS) {
+          uint4 xsh[4], xlo[4];
+          uint32_t xtie = btie;
+          #pragma unroll
+          for (int k2 = 0; k2 < 4; ++k2) {
+            if constexpr (OWN) {   // S^ of tile warp + 4 (i / 2), k16 step 4 (i % 2) + k2: this warp's own A fragment
+              const int u = WT > 1 ? (i >> 1) : 0, hf = i & 1;
+              uint32_t f[4];
+              #pragma unroll
+              for (int e = 0; e < 4; ++e)
+                f[e] = u == 0 ? (hf ? sa[0][4 + k2][e] : sa[0][k2][e])
+                              : (hf ? sa[WT - 1][4 + k2][e] : sa[WT - 1][k2][e]);
+              xsh[k2] = make_uint4(f[0], f[1], f[2], f[3]);
+            } else {
+              xsh[k2] = bsh[k2];
+            }
+            xlo[k2] = blo[k2];
+          }
+          if (i + 1 < BIPW) bfetch(item(i + 1));   // the next item's loads, before this item's stores
           const int t0 = 16 * (it >> 1), half = it & 1, row = v0 + t0 + gq;
           uint32_t ta[4][4];   // d~^T fragments: column (chunk row) 16ks + 2tq (+1), +8
           #pragma unroll
@@ -559,7 +644,8 @@ void launch(const DecodeParams &p, cudaStream_t stream) {
 
 void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,
                     const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, at::Tensor state,
-                    const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split) {
+                    const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split,
+                    const c10::optional<at::Tensor> &pos_hint) {
   using namespace gdn_cpr;
   const c10::cuda::CUDAGuard guard(q.device());
   const int n = int(q.size(0));
@@ -573,6 +659,7 @@ void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &
                  A_log.data_ptr(), dt_bias.data_ptr(), int(A_log.scalar_type() == at::kBFloat16),
                  StateRef{static_cast<char *>(state.data_ptr()), hv},
                  slot_in.data_ptr<int>(), slot_out.data_ptr<int>(),
+                 pos_hint.has_value() ? pos_hint->data_ptr<int>() : nullptr,
                  static_cast<uint16_t *>(out.data_ptr()), out.stride(0), out.stride(1),
                  n, hk, hv, float(scale)};
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();

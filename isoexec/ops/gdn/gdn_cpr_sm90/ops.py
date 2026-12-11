@@ -586,8 +586,21 @@ def tune_decode_split(hv: int, hk: int, device=None, *, trials: int = 3) -> list
     return table
 
 
-def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=None, split=None):
+def decode_positions(lanes, states):
+    """Each lane's position in each of ``states`` (int32 [N] per pool; 0 for NULL lanes), in one launch for all
+    pools -- the hint :func:`decode` takes as ``positions`` (the engine gets it from its ``decode_rows`` launch)."""
+    lanes = lanes.to(torch.int32).contiguous() if lanes.dtype != torch.int32 or not lanes.is_contiguous() else lanes
+    pos = [torch.empty(lanes.numel(), dtype=torch.int32, device=lanes.device) for _ in states]
+    extension().decode_positions(lanes, [s.data for s in states], pos)
+    return pos
+
+
+def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=None, split=None, positions=None):
     """One token per sequence: q/k [N, hk, 128], v [N, hv, 128], a/b [N, hv]. Returns out [N, hv, 128] bf16.
+
+    ``positions`` (optional int32 [N]): each sequence's current position as read from its input record before
+    this launch (:func:`decode_positions`, or the engine's per-step rows launch). It only shortens the kernel's
+    critical path; the kernel re-reads the record's position and traps on a mismatch, so bits never depend on it.
 
     A single launch with no workspace and no host interaction (capturable in a CUDA graph, NULL lanes
     included). When a sequence's token completes its chunk, the same launch replaces its boundary state.
@@ -606,6 +619,8 @@ def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=
     split = choose_decode_split(N, hv, q.size(1)) if split is None else split
     if split not in _DECODE_SPLITS:
         raise ValueError(f"gdn_cpr_sm90: unsupported decode split {split}")
-    extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split)
+    if positions is not None:
+        _check_slots("positions", positions, N, dev)
+    extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split, positions)
     _CALLS["decode"] += 1
     return out

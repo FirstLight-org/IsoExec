@@ -189,7 +189,7 @@ class CprSm90GDN(RecurrentGDN):
         Rows, NULL lanes and the LRU stamp come from the decode group's one ``decode_rows`` launch per step
         (or this pool's own); q/k/v are column views of the conv output and alpha/beta strided columns of the
         in_proj output, which the core reads in place."""
-        rows32, lane32 = self._group_rows(slots) or _decode_rows(slots, [self])[0]
+        rows32, lane32, pos32 = self._group_rows(slots) or _decode_rows(slots, [self])[0]
         y = conv.causal_conv1d_update(x, self.conv_state, self.conv_weight, self.conv_bias, self.activation,
                                       conv_state_indices=rows32)
         T = y.shape[0]
@@ -197,7 +197,7 @@ class CprSm90GDN(RecurrentGDN):
         q = y[:, :kd].view(T, self.num_k_heads, self.head_k_dim)
         k = y[:, kd:2 * kd].view(T, self.num_k_heads, self.head_k_dim)
         v = y[:, 2 * kd:].view(T, self.num_v_heads, self.head_v_dim)
-        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, lane32)
+        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, lane32, positions=pos32)
 
     def _group_rows(self, slots):
         """This pool's ``(rows32, lane32)`` from its group's one-launch bookkeeping, or ``None``.
@@ -228,15 +228,17 @@ class CprSm90GDN(RecurrentGDN):
 
 
 def _decode_rows(slots, pools):
-    """``[(rows32, lane32)]`` for ``pools`` on one step's ``slots``, stamping each pool once, in one launch
+    """``[(rows32, lane32, pos32)]`` for ``pools`` on one step's ``slots``, stamping each pool once, in one launch
     (csrc/rows.cu): rows = slot2row[clamp(slots)], lane32 = rows or NULL (-1) for the null row, clock += 1,
-    last_used[rows] = clock -- the per-layer chain it replaces, as index arithmetic."""
+    last_used[rows] = clock -- the per-layer chain it replaces, as index arithmetic -- and pos32, each row's record
+    position (the decode kernel's position hint, checked there against the record)."""
     n = slots.numel()
     rows = [torch.empty(n, dtype=torch.int32, device=slots.device) for _ in pools]
     lanes = [torch.empty(n, dtype=torch.int32, device=slots.device) for _ in pools]
+    pos = [torch.empty(n, dtype=torch.int32, device=slots.device) for _ in pools]
     extension().decode_rows(slots, [p.slot2row for p in pools], rows, lanes, [p._clock for p in pools],
-                            [p.last_used for p in pools])
-    return list(zip(rows, lanes))
+                            [p.last_used for p in pools], [p.records.data for p in pools], pos)
+    return list(zip(rows, lanes, pos))
 
 
 # -- prefix-cache boundary records ------------------------------------------------------------------------
