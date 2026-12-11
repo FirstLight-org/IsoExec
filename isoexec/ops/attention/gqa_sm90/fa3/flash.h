@@ -154,10 +154,11 @@ struct Flash_fwd_params : public Qkv_params {
     int seg_n_blocks;
     int seg_tokens;  // the same width in keys (seg_n_blocks * kBlockN), for the combine
     // IsoExec segment fold (the saturated path, num_splits == 1): the unsplit kernel walks each work
-    // tile's KV range as segments of seg_fold_n_blocks n-blocks and right-folds them through
+    // tile's KV range as segments of seg_fold_n_blocks n-blocks and merges them by the adjacent tree through
     // seg_fold_scratch (one slot per persistent CTA). 0 = upstream's single pass.
     int seg_fold_n_blocks;
     void * __restrict__ seg_fold_scratch;
+    int seg_fold_slots;  // slots per CTA (seg_merge.h tree_slots of the call's segment count)
     // Split kernel only: 0 = every multi-segment sequence is split per segment; 1 = HYBRID, a sequence is
     // split iff one of its tiles' KV work exceeds the per-SM share of the launch, else its tiles fold.
     int seg_split_policy;

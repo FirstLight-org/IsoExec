@@ -1,7 +1,7 @@
 """The segment split (spec.SEG_RECIPE): raw-bit relations between its execution paths, and its accuracy.
 
 A row's KV axis is cut into fixed logical segments of SEG keys anchored at key 0. Each segment is one FA3
-online-softmax pass, and a row's segment results are right-folded with ``fa3/seg_merge.h``. Two execution
+online-softmax pass, and a row's segment results are merged by the policy's adjacent tree (``fa3/seg_merge.h``). Two execution
 paths run that program: FOLD (the unsplit kernel walks a work tile's segments and folds them in an
 L2-resident per-CTA slot; the saturated path) and SPLIT (one work tile per segment, ``fa3/seg_combine.cu``).
 What may change between calls -- the path, whether the split kernel runs at all (``max_seqlen_k`` vs SEG),
@@ -467,9 +467,10 @@ def test_engine_core_captures_without_allocating_and_replays_the_eager_bits(batc
 
 
 def spec_seg():
-    from isoexec.ops.attention.gqa_sm90 import spec
+    """The segment length the cores run: None under the release recipe (schedule_policy G = 1, one pass)."""
+    from isoexec.ops.attention.gqa_sm90 import integration
 
-    return spec.SEG_TOKENS
+    return integration.core_seg_tokens()
 
 
 def test_a_capture_larger_than_the_reservation_is_refused_not_allocated(monkeypatch):
@@ -502,7 +503,8 @@ def test_a_workspace_too_small_for_partials_folds_with_the_same_bits(monkeypatch
     # Exactly the per-call regions (lse, metadata, flags, fold scratch at the d256 tile height of 128 rows) plus
     # 64 floats: nothing left for the partials.
     sm = torch.cuda.get_device_properties(0).multi_processor_count
-    small = torch.empty(64 + 64 + 64 + sm * 128 * (256 + 8) + 64, dtype=torch.float32, device="cuda")
+    slots = ops.fold_slots(-(-max(lens) // 2560))  # the adjacent tree's states per CTA (8 segments: 4)
+    small = torch.empty(64 + 64 + 64 + sm * 128 * (256 + 8) * slots + 64, dtype=torch.float32, device="cuda")
     a = ops.paged_fwd(*args, seg_tokens=2560, workspace=small)[0]
     b = ops.paged_fwd(*args, seg_tokens=2560, seg_path="split")[0]
     assert bitwise_equal(a, b)

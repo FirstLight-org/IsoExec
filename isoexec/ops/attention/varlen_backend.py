@@ -8,7 +8,7 @@ package's paged kernel.
 The native model calls the kernel through ``runtimes/vllm/bindings.PagedAttentionBinding``; this
 backend supplies the KV cache layout, the cache-update op and the metadata builder, and its own
 ``forward`` runs the same paged core (gqa_sm90: FA3 under the fixed segment split
-``sm90_fa3_segsplit_v1``; gqa_sm100: the segment-tree forward) for any caller of vLLM's
+``sm90_fa3_policy_v3``, the schedule policy's segmentation; gqa_sm100: the segment-tree forward) for any caller of vLLM's
 ``Attention.forward``.
 
 A package whose paged core needs a persistent workspace (gqa_sm90: the lse, scheduler metadata and

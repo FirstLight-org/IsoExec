@@ -148,7 +148,7 @@ __global__ void prepare_varlen_num_blocks_kernel(
         // each; the attention kernel publishes partials for run_isoexec_seg_combine) or is one work tile per
         // m-block that walks and folds its segments (num_splits_dynamic = 1; written directly). Both give
         // the same bits, so this choice is free and is made here, where every sequence's lengths are known:
-        // policy 0 splits every sequence; policy 1 (hybrid) splits a sequence iff the KV work of one of its
+        // policy 0 splits every sequence; policy 2 (fold) none; policy 1 (hybrid) splits a sequence iff the KV work of one of its
         // tiles exceeds the per-SM share of the whole launch (FA3's occupancy rule): then a folded tile
         // would be the launch's critical path, and splitting it costs only its rows' partials.
         int const n_seg = max(1, min((num_n_blocks + seg_n_blocks - 1) / seg_n_blocks, num_splits_static));
@@ -168,6 +168,8 @@ __global__ void prepare_varlen_num_blocks_kernel(
                 split = num_n_blocks > blocks_per_sm;
             }
             if (!split) { num_splits_dynamic = 1; }
+        } else if (seg_split_policy == 2) {  // FOLD: every sequence one work tile per m-block, written directly
+            num_splits_dynamic = 1;
         }
         if (batch_idx < num_batch && lane < kNumBatchPerWarp) { seg_split_flags[batch_idx] = num_splits_dynamic; }
         num_n_blocks = cutlass::ceil_div(num_n_blocks, num_splits_dynamic);

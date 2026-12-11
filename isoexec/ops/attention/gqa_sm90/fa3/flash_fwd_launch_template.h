@@ -132,7 +132,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
         params.seqused_q, params.seqused_k,
         params.leftpad_k, params.seqlens_rotary,
-        params.seg_fold_n_blocks, static_cast<float*>(params.seg_fold_scratch)
+        params.seg_fold_n_blocks, params.seg_fold_slots, static_cast<float*>(params.seg_fold_scratch)
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.o_ptr),

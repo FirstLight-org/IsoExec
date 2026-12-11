@@ -89,7 +89,7 @@ def test_lpt_order_changes_no_bit_at_the_35b_decode_capture_sizes(B):
                              seg_tokens=2560, seg_path="split")
         assert bitwise_equal(o, outs["split"][0][i:i + 1]) and bitwise_equal(l, outs["split"][1][:, i:i + 1]), i
     # the graph-safe workspace call: the list is carved from the workspace
-    n = ops.workspace_floats(B, 2, B, 256, torch.cuda.get_device_properties(0).multi_processor_count,
+    n = ops.workspace_floats(B, 2, B, 256, torch.cuda.get_device_properties(0).multi_processor_count, segments=4,
                              partial_floats=4 * 2 * B * 257 + 2 + 2 * B * 2 * 4)
     ws = torch.empty(n, dtype=torch.float32, device="cuda")
     o, l = ops.paged_fwd(q, kc, vc, cu, sk, table, 1, 10240, 256 ** -0.5, seg_tokens=2560, seg_path="split",

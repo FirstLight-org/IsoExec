@@ -3,7 +3,7 @@
 Every entry runs causal attention with an unlimited left window, no softcap, no PackGQA override (FA3's
 own per-launch choice, which does not change a row's arithmetic), and ``sm_margin=0``. The KV reduction
 is either one pass (``seg_tokens=None``: ``num_splits=1``, the ns1 recipe) or the segment split
-(``seg_tokens=SEG``: fixed logical KV segments of SEG keys, right-folded by ``fa3/seg_merge.h``; spec.py).
+(``seg_tokens=SEG``: fixed logical KV segments of SEG keys, merged by the adjacent tree of ``fa3/seg_merge.h``; spec.py).
 The segment split has two execution paths with one numerical program, chosen per call (``seg_path``):
 ``fold`` (the unsplit kernel walks each work tile's segments and folds them in an L2-resident per-CTA slot)
 and ``split`` (one work tile per segment; ``fa3/seg_combine.cu`` folds the partials). Callers pass explicit cumulative offsets and host maximum
@@ -102,7 +102,8 @@ def _ops():
 #: The segment split's execution paths (one numerical program): ``fold`` walks every segment of a work tile in
 #: one CTA and folds them in an L2-resident slot (the saturated path); ``split`` runs one work tile per segment
 #: and folds the partials in ``seg_combine.cu``; ``hybrid`` splits the decode-like sequences (queries fit one
-#: m-block) and folds the others, in one launch; ``auto`` picks fold or hybrid per call.
+#: m-block) and folds the others, in one launch; ``auto`` picks per call: decode-like launches fold once
+#: saturated (b * h_k >= 2.9 SMs) and split below; others run hybrid. All three run the Split instantiation.
 SEG_PATHS = {"auto": 0, "split": 1, "fold": 2, "hybrid": 3}
 
 
@@ -117,15 +118,21 @@ def num_splits_arg(seg_tokens: int | None, seg_path: str = "auto") -> int:
     return -(seg_tokens + SEG_PATHS[seg_path])
 
 
+def fold_slots(segments: int) -> int:
+    """States per CTA of the fold path for ``segments`` segments (fa3/seg_merge.h tree_slots)."""
+    return 1 if segments <= 2 else int(segments).bit_length()
+
+
 def workspace_floats(total_q: int, num_heads: int, num_seqs: int, head_dim_v: int, num_sm: int, *,
-                     partial_floats: int = 0) -> int:
+                     partial_floats: int = 0, segments: int = 2) -> int:
     """fp32 elements a ``seg_workspace`` needs for a call of this size (fa3/flash_api_stable.cpp carves it):
     the lse, the scheduler metadata, the split flags and the fold scratch (an upper bound over the kernels'
-    tile heights), plus ``partial_floats`` for the split path's partials. A call whose partials do not fit
+    tile heights, ``fold_slots(segments)`` states per CTA for calls of up to ``segments`` segments), plus
+    ``partial_floats`` for the split path's partials. A call whose partials do not fit
     what is left runs the fold path instead: the same bits, no partials."""
     r = lambda n: -(-int(n) // 64) * 64  # noqa: E731  (256-byte regions)
     b4 = -(-int(num_seqs) // 4) * 4
-    return (r(num_heads * total_q) + r(4 * b4 + 4) + r(num_seqs) + r(num_sm * 192 * (head_dim_v + 8))
+    return (r(num_heads * total_q) + r(4 * b4 + 4) + r(num_seqs) + r(num_sm * 192 * (head_dim_v + 8) * fold_slots(segments))
             + int(partial_floats) + 128)
 
 

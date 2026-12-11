@@ -348,7 +348,7 @@ def test_fused_qk_rope_preserves_ownership_without_a_separate_rotation(vllm_conf
 
     attention = model.body.get_submodule("layers.12.attn")
     assert not attention.slots.unfilled()["qk_norm"].required
-    assert attention.slots.resolved()["core"].impl == "sm90_fa3_segsplit_v1_paged"
+    assert attention.slots.resolved()["core"].impl == "sm90_fa3_policy_v3_paged"
     assert set(attention.slots.resolved()["qk_rope"].ops) == {"norms.qk", "rope.apply"}
     assert not source.get_submodule("layers.12.attn").slots.resolved()
 

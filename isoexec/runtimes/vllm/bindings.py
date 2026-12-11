@@ -20,7 +20,7 @@ class PagedAttentionBinding:
     """The engine's ``attention.core.gqa`` implementation over a native vLLM ``Attention`` layer.
 
     The kernel is the arch-selected GQA package's paged core (``ops/attention/gqa_sm90``: FA3 under the
-    fixed segment split ``sm90_fa3_segsplit_v1``; ``ops/attention/gqa_sm100``: the segment-tree forward),
+    schedule-policy segmentation ``sm90_fa3_policy_v3``; ``ops/attention/gqa_sm100``: the segment-tree forward),
     the same numerical program the trainer's packed core runs.
     """
 

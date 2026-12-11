@@ -68,12 +68,12 @@
     {
       "file": "flash.h",
       "upstream_sha256": "767746743ba9b360fa070bd3d003614f6767ca2976c1e4fa2bbe8c7ddc52c92b",
-      "vendored_sha256": "51ac6208162e924081bcb6b01fc8691d878a7bae2d60649f8094497b337a17fc"
+      "vendored_sha256": "901e56a0dafd913f751ff8ac90066c462a7a10282f913e360628cc1642ba2c71"
     },
     {
       "file": "flash_api_stable.cpp",
       "upstream_sha256": "f4a452ccfb5237abd4288304d6daeab56b818729f7366a8ff037e8227fe41358",
-      "vendored_sha256": "14d21253a1a3b2bf7fb6c1e45cf295142146b93a1153f870378a570b9da23076"
+      "vendored_sha256": "fd613a1bd61421cd633bac392fda2ec7eb2beb86acbb63ac8eec030fce0f9710"
     },
     {
       "file": "flash_bwd_kernel_sm80.h",
@@ -113,12 +113,12 @@
     {
       "file": "flash_fwd_launch_template.h",
       "upstream_sha256": "c435e8a039cbc4e3eede523cda203773ca6681d1ace4731ae6f063574ebaad8f",
-      "vendored_sha256": "2c8ec1368d6eed93e71f27f322d9644937fad279dabf1faf9d9cd16758b9d1bf"
+      "vendored_sha256": "20c070fcee1daeb554c0f9dbd799fa0913999d12a5995e4c234a5b8b68c6e0ee"
     },
     {
       "file": "flash_prepare_scheduler.cu",
       "upstream_sha256": "bc45f3f7b43fd92978d5bb05aac4263d4c9666a63f34cf20dbd7b52d14b0e67e",
-      "vendored_sha256": "24be6534e0d757c1c259493274bb6e5c536e4da8b93acc62dc77493c2629b92e"
+      "vendored_sha256": "af808844276b76be0fb301a8a14e72a75f9c2bf32652d63b1897d64cab363867"
     },
     {
       "file": "heuristics.h",
@@ -263,7 +263,7 @@
     {
       "file": "mainloop_fwd_sm90_tma_gmma_ws.hpp",
       "upstream_sha256": "4c39acafad4acc8931a873037c223dfc6ecfd1ede3af38c75ef3608acac8afdb",
-      "vendored_sha256": "b5b162b8e461d32dc2769719c4c99b5fa2353842aacc6c4b1a12d33956a01d5b"
+      "vendored_sha256": "cd2964af206ed9495aed29a4c2531cc19e6b44bccc2cf7a61b6ea3ee1485f796"
     },
     {
       "file": "mask.h",
@@ -293,12 +293,12 @@
     {
       "file": "seg_combine.cu",
       "upstream_sha256": null,
-      "vendored_sha256": "82dd30680160317fc78a4b17ae0a28f843e95bc3bbf65e5867a6eb6f79301d77"
+      "vendored_sha256": "c12d1aed88e7e97d2d5eb28f3b4b010d82b995dfe8e10884138f939944d73306"
     },
     {
       "file": "seg_merge.h",
       "upstream_sha256": null,
-      "vendored_sha256": "5aacc48576c5eb940cb449e75dfa480ef283a106384a46a76e158380a7831903"
+      "vendored_sha256": "1600f9b16d134ba56f5550d5c949cc279d356e1c3374f6d5f35e1ac592be4828"
     },
     {
       "file": "seqlen.h",
@@ -343,23 +343,23 @@
     },
     {
       "file": "flash_fwd_launch_template.h",
-      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch; round 2: passes seg_tile_list to the tile scheduler"
+      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch; round 2: passes seg_tile_list to the tile scheduler; recipe v3: passes seg_fold_slots"
     },
     {
       "file": "flash_prepare_scheduler.cu",
-      "what": "a batch's split count is its number of segments (seg_n_blocks > 0), never the occupancy heuristic; round 2: one-CTA prepare also writes the LPT tile list: (sequence, head, segment) tiles ordered by key blocks, descending (speed only; whole tiles, no numeric change)"
+      "what": "a batch's split count is its number of segments (seg_n_blocks > 0), never the occupancy heuristic; round 2: one-CTA prepare also writes the LPT tile list: (sequence, head, segment) tiles ordered by key blocks, descending (speed only; whole tiles, no numeric change); recipe v3: segment policy 2 (FOLD) gives every sequence one work tile"
     },
     {
       "file": "mainloop_fwd_sm90_tma_gmma_ws.hpp",
-      "what": "segment fold (the saturated path): with seg_n_blocks_fold > 0 the consumer walks a work tile's KV range as fixed logical segments, one FA3 pass each, right-folded per thread through an L2-resident per-CTA slot with seg_merge.h; with 0 it is upstream's single pass"
+      "what": "segment fold: with seg_n_blocks_fold > 0 the consumer of a Split instantiation walks a work tile's KV range as fixed logical segments, one FA3 pass each, merged per thread by seg_merge.h's adjacent tree (recipe v3; v2: right fold) through tree_slots L2-resident per-CTA slots; the tree runs over the tile's own segments (a split leaf: one segment, no slot). Unsplit instantiations compile S = 0: upstream's single pass, no fold code"
     },
     {
       "file": "flash_api_stable.cpp",
-      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover)"
+      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover); recipe v3: fold scratch sized by tree_slots(n_seg); recipe v3: tree_slots fold scratch; every multi-segment call runs the Split instantiation (FOLD = policy 2: no partials, no combine); auto: decode-like FOLD from b*h_k >= 2.9 SMs, else SPLIT; others HYBRID"
     },
     {
       "file": "flash.h",
-      "what": "Flash_fwd_params.seg_n_blocks / seg_tokens / seg_fold_n_blocks / seg_fold_scratch; declares run_isoexec_seg_combine; round 2: seg_tile_list / seg_tile_cap: the LPT work list of the split kernel (speed only)"
+      "what": "Flash_fwd_params.seg_n_blocks / seg_tokens / seg_fold_n_blocks / seg_fold_scratch; declares run_isoexec_seg_combine; round 2: seg_tile_list / seg_tile_cap: the LPT work list of the split kernel (speed only); recipe v3: seg_fold_slots"
     },
     {
       "file": "tile_scheduler.hpp",
@@ -369,11 +369,11 @@
   "isoexec_files": [
     {
       "file": "seg_combine.cu",
-      "what": "IsoExec's segment-split combine, the split path's right fold (not upstream)"
+      "what": "IsoExec's segment-split combine, the split path's right fold (not upstream); recipe v3: adjacent-tree combine"
     },
     {
       "file": "seg_merge.h",
-      "what": "IsoExec's segment merge, shared by the in-CTA fold and the combine (not upstream)"
+      "what": "IsoExec's segment merge, shared by the in-CTA fold and the combine (not upstream); recipe v3: segments merge by schedule_policy's adjacent tree (tree_step / tree_slots), not a right fold"
     },
     {
       "file": "instantiations/flash_fwd_hdim64_bf16_split_sm90.cu",

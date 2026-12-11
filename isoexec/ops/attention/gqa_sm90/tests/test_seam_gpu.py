@@ -1,8 +1,8 @@
 """THE SEAM: trainer rows == engine paged prefill rows == chunked prefill rows == decode rows, raw bits.
 
-The trainer's ``sm90_fa3_segsplit_v1_varlen`` core attends packed THD rows; the engine's
-``sm90_fa3_segsplit_v1_paged`` core attends the same tokens through a paged KV cache with right-aligned
-queries (vLLM's layout). Under the fixed segment split (spec.SEG_RECIPE) a row's KV reduction is a
+The trainer's ``sm90_fa3_policy_v3_varlen`` core attends packed THD rows; the engine's
+``sm90_fa3_policy_v3_paged`` core attends the same tokens through a paged KV cache with right-aligned
+queries (vLLM's layout). Under the schedule policy's segmentation (spec.CORE_RECIPE, G = 1) a row's KV reduction is a
 function of its logical position only, so the same token must give the same bits however many queries
 share the launch, whatever the page size or page order, and whoever else is in the batch. Shapes are
 Qwen3.5-35B-A3B's attention layers per rank (head dim 256: engine TP=8 2q/1kv, trainer TP=4 4q/1kv, TP=1

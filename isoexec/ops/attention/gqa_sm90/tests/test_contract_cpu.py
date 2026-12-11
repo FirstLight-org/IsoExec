@@ -20,7 +20,7 @@ def test_the_package_declares_both_cores_in_one_twin_class():
     impls = reg.ops["attention.core.gqa"].impls
     assert set(impls) == {spec.TRAINER_IMPL, spec.PAGED_IMPL}
     for impl in impls.values():
-        assert impl.version == spec.RECIPE_VERSION == 2
+        assert impl.version == spec.RECIPE_VERSION == 3
         assert impl.supported_archs == frozenset({"sm90"})
         assert impl.twin_class == spec.TWIN_CLASS
         assert not impl.inputs  # num_splits, window and dtype are the kernel's, not a caller's
@@ -50,7 +50,7 @@ def test_resolution_binds_the_trainer_core_on_sm90_and_refuses_elsewhere(monkeyp
 
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
     bound = resolve("attention.core.gqa", site="t")
-    assert (bound.impl, bound.version, bound.provider) == (spec.TRAINER_IMPL, 2, "ops.attention.gqa_sm90")
+    assert (bound.impl, bound.version, bound.provider) == (spec.TRAINER_IMPL, spec.RECIPE_VERSION, "ops.attention.gqa_sm90")
     assert bound.fn is integration.trainer_core
     monkeypatch.setattr(_dispatch, "ARCH", "cpu")
     with pytest.raises(ResolutionError, match="selects no kernel package"):
@@ -70,7 +70,7 @@ def test_the_build_keeps_split_kv_for_the_segment_split_and_targets_sm90a():
 def test_seg_is_a_constant_every_kv_tile_divides():
     """SEG must be a multiple of the KV tile of every kernel it serves: 80 (head dim 256), 128 (64, 128)."""
     assert spec.SEG_TOKENS % 640 == 0 and spec.SEG_TOKENS > 0
-    assert spec.SEG_RECIPE == "sm90_fa3_segsplit_v1"
+    assert spec.SEG_RECIPE == "sm90_fa3_segtree_v3"
     tiles = (FA3_DIR / "tile_size.h").read_text()
     assert "return {128, is_local ? 64 : 80, true, true};" in tiles  # bf16 head dim 256
     assert "return {128, use_blockN_128 ? 128 : 176, true, true};" in tiles  # bf16 head dim 128 (causal: 128)
@@ -187,13 +187,83 @@ def test_the_trainer_install_selects_attention_through_the_dispatch_table(monkey
         trainer_installs.install_attention(False)
 
 
-def test_the_cores_run_the_segment_split_recipe():
+def test_the_cores_run_the_schedule_policys_segmentation():
+    """schedule_policy rule 3 for the softmax reducer: no sm90 hardware specifications are declared, so G = 1 at
+    every deployment (one segment of the declared longest context): the cores run one pass (no seg_tokens)."""
+    from isoexec.ops import schedule_policy
     from isoexec.ops.attention.gqa_sm90 import integration
 
-    assert spec.CORE_USES_SEGMENT_SPLIT and integration.core_seg_tokens() == spec.SEG_TOKENS == 2560
+    for n in (1536, 6321, 10240, 32768):  # 27B and 35B declared longest contexts, a trainer pack, a long one
+        pol = schedule_policy.reduce(n, b=80, min_segment=None, p=schedule_policy.workers(132, None))
+        assert pol.G == 1 and pol.S >= n and pol.merge == "tree"
+    assert not spec.CORE_USES_SEGMENT_SPLIT and integration.core_seg_tokens() is None
     assert (spec.TRAINER_IMPL, spec.PAGED_IMPL, spec.TWIN_CLASS) == (
-        "sm90_fa3_segsplit_v1_varlen", "sm90_fa3_segsplit_v1_paged", "attention.gqa_sm90_segsplit_v1")
-    assert spec.SEG_RECIPE in spec.TRAINER_IMPL and spec.SEG_RECIPE in spec.PAGED_IMPL
+        "sm90_fa3_policy_v3_varlen", "sm90_fa3_policy_v3_paged", "attention.gqa_sm90_policy_v3")
+    assert spec.CORE_RECIPE in spec.TRAINER_IMPL and spec.CORE_RECIPE in spec.PAGED_IMPL
+
+
+def test_the_segment_merge_is_the_policys_adjacent_tree():
+    """fa3/seg_merge.h tree_step, transcribed: for every segment count, the merges it schedules (segments met
+    newest first, one slot per level and a suffix slot) build exactly alloy's Tree -- pairs (0,1), (2,3), ...,
+    an unpaired last element carried -- and trailing empty segments (merge identity) leave it unchanged."""
+    src = (FA3_DIR / "seg_merge.h").read_text()
+    assert "ADJACENT TREE" in src and "tree_step" in src and "RIGHT fold" not in src
+    E = "E"
+
+    def m(a, b):
+        return a if b == E else b if a == E else (a, b)
+
+    def tree(xs):
+        xs = list(xs)
+        while len(xs) > 1:
+            xs = [m(xs[k], xs[k + 1]) for k in range(0, len(xs) - 1, 2)] + xs[len(xs) - len(xs) % 2:]
+        return xs[0]
+
+    def slots(n):
+        return 1 if n <= 2 else n.bit_length()
+
+    def step(s, n):  # seg_merge.h tree_step (closed form)
+        d = (s ^ n).bit_length() - 1
+        low = (1 << d) - 1
+        i = s & low
+        merges = d if i == 0 else (i & -i).bit_length() - 1
+        done = i == 0
+        return merges, done, (n & low) != 0, ((-1 if s == 0 else slots(n) - 1) if done else merges)
+
+    def step_by_blocks(s, n):  # the definition: n's set bits, largest first, are the blocks
+        start, bs = 0, 1
+        for bit in range(30, -1, -1):
+            if n >> bit & 1:
+                if s < start + (1 << bit):
+                    bs = 1 << bit
+                    break
+                start += 1 << bit
+        i, merges, size = s - start, 0, 1
+        while size < bs and i % (2 * size) == 0:
+            merges, size = merges + 1, size * 2
+        done = size == bs
+        return merges, done, start + bs < n, ((-1 if s == 0 else slots(n) - 1) if done else merges)
+
+    assert all(step(s, n) == step_by_blocks(s, n) for n in range(1, 1024) for s in range(n))
+
+    def run(xs):
+        n, sl = len(xs), {}
+        for s in range(n - 1, -1, -1):
+            merges, done, has_suffix, store = step(s, n)
+            cur = xs[s]
+            for level in range(merges):
+                cur = m(cur, sl.pop(level))
+            if done and has_suffix:
+                cur = m(cur, sl[slots(n) - 1])
+            if store < 0:
+                return cur
+            sl[store] = cur
+
+    for n in range(1, 256):
+        assert run(list(range(n))) == tree(range(n)), n
+    for n in range(1, 40):
+        for k in range(1, n + 1):
+            assert run(list(range(k)) + [E] * (n - k)) == tree(range(k)), (k, n)
 
 
 def test_workspace_floats_is_monotone_and_covers_the_lse():

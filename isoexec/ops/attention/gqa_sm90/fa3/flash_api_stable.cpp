@@ -1109,6 +1109,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     params.seg_tokens = 0;
     params.seg_fold_n_blocks = 0;
     params.seg_fold_scratch = nullptr;
+    params.seg_fold_slots = 1;
     // The segment split's execution paths, one numerical program (seg_merge.h): FOLD, the saturated path
     // (the unsplit kernel; each work tile walks its segments and folds them in an L2-resident per-CTA
     // slot); SPLIT (one work tile per segment, partials, seg_combine.cu); HYBRID (the split kernel; the
@@ -1145,16 +1146,18 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         int const qhead_per_khead = params.h / params.h_k;
         bool const seg_path_auto = seg_path == 0;
         if (seg_path == 0) {
-            // Every sequence decode-like (its queries fit one m-block) and one work tile per SM without
-            // splitting -> FOLD (no prepare/combine work); otherwise HYBRID, which decides per sequence
-            // on the device. Either way the same bits; this is speed only.
+            // Decode-like launches (every sequence's queries fit one m-block): FOLD once saturated, else SPLIT;
+            // otherwise HYBRID, which decides per sequence on the device. Either way the same bits; this is
+            // speed only. Measured (H100, 132 SMs, Qwen3.5-35B TP8 decode, 1000..10000 keys, recipe v3: the
+            // fold runs in the Split instantiation): split wins or ties up to b * h_k = 320 (fold/hybrid lose
+            // up to 10% at 256..320), the fold wins by ~1% from 384 on -> 2.9 work tiles per SM.
             bool const all_decode_like = long(seqlen_q) * qhead_per_khead <= kBlockM;
-            // Measured crossover (H100, 132 SMs, Qwen3.5-35B TP8 decode, 1000..10000 keys, LPT tile order): the
-            // split/hybrid path wins up to b * h_k = 192, the fold from 224 on -> 1.6 work tiles per SM.
-            bool const saturated = long(params.b) * params.h_k >= long(1.6f * params.num_sm);
-            seg_path = all_decode_like && saturated ? 2 : 3;
+            bool const saturated = long(params.b) * params.h_k >= long(2.9f * params.num_sm);
+            seg_path = all_decode_like ? (saturated ? 2 : 1) : 3;
         }
-        int64_t const n_fold_scratch = int64_t(params.num_sm) * kBlockM * (head_size_v + 8);
+        // The fold path keeps tree_slots(n_seg) states per CTA (seg_merge.h adjacent tree: 1 for n_seg <= 2).
+        int const fold_slots = n_seg <= 2 ? 1 : 32 - __builtin_clz(unsigned(n_seg));
+        int64_t const n_fold_scratch = int64_t(params.num_sm) * kBlockM * (head_size_v + 8) * fold_slots;
         int64_t const n_partials = int64_t(n_seg) * num_heads * total_q * (head_size_v + 1);
         if (seg_ws_base != nullptr) {
             // The scheduler metadata (<= 4 vectors of round4(b) ints + the semaphore), the per-sequence
@@ -1174,13 +1177,15 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
                 seg_path = 2;
             }
         }
-        if (n_seg > 1 && seg_path != 2) {
+        if (n_seg > 1) {
+            // Every multi-segment call runs the Split instantiation (only it walks and folds segments):
+            // policy 0 SPLIT, 1 HYBRID, 2 FOLD (no sequence split: no partials, no combine).
             params.num_splits = n_seg;
-            params.seg_split_policy = seg_path == 3 ? 1 : 0;
+            params.seg_split_policy = seg_path == 3 ? 1 : seg_path == 2 ? 2 : 0;
             if (seg_ws_base == nullptr) {
                 seg_split_flags = torch::stable::new_empty(q, {int64_t(params.b)}, std::make_optional(torch::headeronly::ScalarType::Int));
                 params.seg_split_flags = static_cast<int*>(seg_split_flags.data_ptr());
-            } else {
+            } else if (seg_path != 2) {
                 seg_ws_partials = seg_ws_take(n_partials);
             }
             // The LPT tile list (flash.h seg_tile_list; speed only): a one-CTA prepare (<= 992 sequences) over
@@ -1201,6 +1206,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         // Any work tile spanning more than one segment walks and folds them (one segment: upstream's
         // program exactly): every tile of the FOLD path, the folded sequences of HYBRID.
         params.seg_fold_n_blocks = params.seg_n_blocks;
+        params.seg_fold_slots = fold_slots;
         if (n_seg > 1 && seg_path != 1 && seg_ws_base == nullptr) {
             seg_fold_scratch = torch::stable::new_empty(q, {n_fold_scratch}, std::make_optional(torch::headeronly::ScalarType::Float));
             params.seg_fold_scratch = seg_fold_scratch.data_ptr();
@@ -1320,7 +1326,13 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
 
     Tensor out_accum, softmax_lse_accum;
     auto outaccum_type = torch::headeronly::ScalarType::Float;
-    if (params.num_splits > 1) {
+    // FOLD (segment policy 2) writes every row directly: no partials.
+    bool const seg_fold_all = params.seg_n_blocks > 0 && params.seg_split_policy == 2;
+    if (params.num_splits > 1 && seg_fold_all) {
+        params.is_fp32 = false;
+        params.oaccum_ptr = nullptr;
+        params.softmax_lseaccum_ptr = nullptr;
+    } else if (params.num_splits > 1) {
         STD_TORCH_CHECK(params.num_splits <= 256, "num_splits > 256 not supported");
         if (!is_varlen_q) {
             out_accum = torch::stable::new_empty(q, {params.num_splits, batch_size, num_heads, seqlen_q, head_size_v}, std::make_optional(outaccum_type));
@@ -1427,7 +1439,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
             // }
             // IsoExec: fold the segment partials (seg_combine.cu). The varlen prepare kernel zeroes the
             // scheduler semaphore on every call, so nothing else needs resetting here.
-            run_isoexec_seg_combine(params, stream);
+            if (!seg_fold_all) { run_isoexec_seg_combine(params, stream); }
         } else if (scheduler_needs_semaphore && params.skip_scheduler_metadata_computation) {
             // need to zero out the semaphore in this case
             auto slice = torch::stable::narrow(tile_count_semaphore, 0, params.tile_count_semaphore_offset, 1);

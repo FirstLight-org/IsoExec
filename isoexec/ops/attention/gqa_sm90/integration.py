@@ -5,7 +5,7 @@ forward and backward). ``paged_core`` is the engine's call over its paged KV cac
 adapter (runtimes/vllm/bindings.py) supplies the cache views and metadata. ``install`` builds and
 loads the library once per process and returns the receipt the trainer records.
 
-Both cores run the segment split (spec.SEG_RECIPE). The engine core never allocates inside a call: it
+Both cores run the schedule policy's segmentation (spec.CORE_RECIPE: G = 1, one pass over each row's keys). The engine core never allocates inside a call: it
 passes a per-device fp32 workspace (``reserve_paged_workspace``, sized from the engine's limits when the
 CUSTOM backend's metadata builder is created), so CUDA-graph capture (FULL_DECODE_ONLY, FULL, piecewise)
 records fixed addresses. A workspace is never freed once handed out, because a captured graph may still
@@ -61,7 +61,10 @@ def reserve_paged_workspace(*, device, max_tokens: int, max_seqs: int, num_heads
 def paged_workspace_floats(total_q: int, num_heads: int, num_seqs: int, head_dim_v: int, num_sm: int) -> int:
     from isoexec.ops.attention.gqa_sm90.ops import workspace_floats
 
-    return workspace_floats(total_q, num_heads, num_seqs, head_dim_v, num_sm, partial_floats=spec.PAGED_PARTIAL_FLOATS)
+    # The fold scratch holds tree_slots(n) states per CTA (seg_merge.h); a reservation made before the longest
+    # context is known covers the kernel's cap of 255 segments when the cores run the segment split.
+    return workspace_floats(total_q, num_heads, num_seqs, head_dim_v, num_sm, partial_floats=spec.PAGED_PARTIAL_FLOATS,
+                            segments=255 if spec.CORE_USES_SEGMENT_SPLIT else 1)
 
 
 def paged_workspace(device) -> torch.Tensor | None:
@@ -71,7 +74,8 @@ def paged_workspace(device) -> torch.Tensor | None:
 
 
 def core_seg_tokens() -> int | None:
-    """The KV reduction both cores run: ``spec.SEG_TOKENS`` (segment split) or None (one pass, ns1)."""
+    """The KV reduction both cores run: None (schedule_policy G = 1: one pass over each row's keys, the release
+    recipe) or ``spec.SEG_TOKENS`` (the segment split, when ``spec.CORE_USES_SEGMENT_SPLIT`` is switched on)."""
     return spec.SEG_TOKENS if spec.CORE_USES_SEGMENT_SPLIT else None
 
 
@@ -104,11 +108,14 @@ def paged_core(q, k_cache, v_cache, *, cu_seqlens_q, seqused_k, block_table, max
 
     num_seqs, num_sm = cu_seqlens_q.shape[0] - 1, _num_sm(q.device)
     ws = paged_workspace(q.device)
-    if ws is None or ws.numel() < workspace_floats(q.shape[0], q.shape[1], num_seqs, v_cache.shape[-1], num_sm):
+    seg = core_seg_tokens()
+    segments = 1 if seg is None else -(-int(max_seqlen_k) // seg)
+    if ws is None or ws.numel() < workspace_floats(q.shape[0], q.shape[1], num_seqs, v_cache.shape[-1], num_sm,
+                                                   segments=segments):
         # Grow to this call plus the partial budget (refused inside a capture: reserve first).
         ws = _workspace(q.device, paged_workspace_floats(q.shape[0], q.shape[1], num_seqs, v_cache.shape[-1], num_sm))
     paged_fwd(q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_table, max_seqlen_q, max_seqlen_k, scale, out=out,
-              seg_tokens=core_seg_tokens(), workspace=ws)
+              seg_tokens=seg, workspace=ws)
 
 
 def install(*, deterministic_backward: bool = False) -> dict[str, Any]:
@@ -122,7 +129,7 @@ def install(*, deterministic_backward: bool = False) -> dict[str, Any]:
     return {
         "package": "attention.gqa_sm90",
         "impl": TRAINER_IMPL,
-        "recipe": spec.SEG_RECIPE if spec.CORE_USES_SEGMENT_SPLIT else "sm90_fa3_ns1",
+        "recipe": spec.SEG_RECIPE if spec.CORE_USES_SEGMENT_SPLIT else spec.CORE_RECIPE,
         "version": spec.RECIPE_VERSION,
         "forward": "FA3",
         "backward": {h: ("FA3-deterministic" if h <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM

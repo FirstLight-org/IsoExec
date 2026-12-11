@@ -28,7 +28,7 @@ DISPATCHED: tuple[tuple[str, dict, str], ...] = (
 )
 UNTABLED: tuple[tuple[str, dict, str], ...] = (
     ("mm", {}, "triton_batch_invariant"),
-    ("attention.core.gqa", {}, "sm90_fa3_segsplit_v1_varlen"),
+    ("attention.core.gqa", {}, "sm90_fa3_policy_v3_varlen"),
     ("attention.gate", {"facts": {"gate": "sigmoid"}}, "compiled_sigmoid_gate_fp32"),
     ("residual.add.attn", {}, "eager"),
     ("embed.lookup", {}, "eager"),
@@ -38,7 +38,7 @@ UNTABLED: tuple[tuple[str, dict, str], ...] = (
 
 
 #: Ops whose resolved recipe is past its first version (gqa_sm90: 1 was ns1, 2 the fixed segment split).
-RECIPE_VERSIONS = {"attention.core.gqa": 2}
+RECIPE_VERSIONS = {"attention.core.gqa": 3}
 
 
 @pytest.fixture
