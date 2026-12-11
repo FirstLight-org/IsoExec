@@ -283,9 +283,17 @@ def leaves(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, *,
 #: ``"split:<config>"``: a batched leaf launch of that single-chain configuration into a workspace, then the
 #: combine kernel (two launches; the same bits -- the tree, the adds and the leaf rounding are the same).
 SPLIT_PREFIX = "split:"
+#: ``"pair:<config>"``: the m leaves as TWO batches of m/2 consecutive leaves, each batch folded on chip into its
+#: fp32 subtree root (the left and right halves of the tree), then the combine kernel adds the two roots -- the
+#: tree's top add. Twice the CTAs of the one-launch fold at half the chain; the same bits.
+PAIR_PREFIX = "pair:"
 
 
 def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -> bool:
+    if name.startswith(PAIR_PREFIX):
+        c = seg._CONFIGS.get(name[len(PAIR_PREFIX):])
+        return (c is not None and bool(c.out_fp32) and leaf_dtype is torch.float32 and m in (4, 8)
+                and (1 << c.levels) >= m // 2 and leaf_k % seg.SEGMENT_ALIGN == 0)
     if name.startswith(SPLIT_PREFIX):
         c = seg._CONFIGS.get(name[len(SPLIT_PREFIX):])
         return c is not None and c.levels == 0 and bool(c.out_fp32) == (leaf_dtype is torch.float32)
@@ -295,9 +303,42 @@ def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -
     return c is not None and bool(c.out_fp32) and (m == 1 or (1 << c.levels) >= m) and whole
 
 
+#: Decode/small-M scope of the FP32-leaf node rule below (pik's row-parallel producer, one rank). Above it the
+#: plan choice is the original one, unchanged.
+DECODE_NODE_M_MAX = 1280
+
+
+def _decode_f32_node_rule(M: int, m: int) -> str:
+    """FP32-leaf node plan for M <= DECODE_NODE_M_MAX and m in (1, 2, 4), from the RL-shape sweeps (H100).
+
+    Always ONE launch writing the node straight into the caller's buffer: the split (+ combine) plan costs a
+    second launch and an M x N x m fp32 workspace round trip, which at decode M is most of the time -- at m == 1
+    it was a launch plus a copy of a single leaf. Speed only: every configuration runs the same ascending k16
+    chains per leaf and the same adjacent fp32 fold (the battery and the sm90 decode-node test gate the bits)."""
+    if M <= 16:
+        return "sw_64x16_s10_t1_f32" if m <= 2 else "sw_64x16_s6_t3_f32"
+    if M <= 32:
+        return "sw_64x16_s10_t1_f32" if m == 1 else "sw_64x32_s6_t3_f32"
+    if M <= 64:
+        return "ws_64x64_f32" if m == 1 else "ws_64x64_t3_f32"
+    if M <= 256:
+        return "ws_64x64_f32" if m == 1 else "ws_64x128_t3_f32"
+    return "ws_64x128_t1_f32" if m == 1 else "ws_64x128_t3_f32"
+
+
 def choose_node_config(M: int, N: int, m: int, K: int = 0, leaf_dtype: torch.dtype = torch.bfloat16) -> str:
-    """The NODE plan. Speed only: tuned table first, then a rule from the Qwen3.8 sweeps."""
+    """The NODE plan. Speed only: tuned table first, then a rule from the Qwen3.8 sweeps.
+
+    FP32 leaves (the row-parallel recipe's partial sums) at decode/small M (``DECODE_NODE_M_MAX``) and m <= 4
+    local leaves: the FP32-node table measured at the RL shapes (``tuned.json`` kind ``node_f32``), else
+    ``_decode_f32_node_rule``. A static table and rule, never a timing at bind or run time."""
     leaf_k = K // m if K else 0
+    if leaf_dtype is torch.float32 and m in (1, 2, 4) and M <= DECODE_NODE_M_MAX:
+        hit = seg.tuned_config("node_f32", (K, N, leaf_k), M, beyond=False) if K else None
+        if hit is not None and _node_plan_ok(hit, m, leaf_dtype, leaf_k):
+            return hit
+        if m == 1 or leaf_k % seg.SEGMENT_ALIGN == 0:
+            return _decode_f32_node_rule(M, m)
     hit = seg.tuned_config("node", (K, N, leaf_k), M) if K else None
     if hit is not None and _node_plan_ok(hit, m, leaf_dtype, leaf_k):
         return hit
@@ -356,6 +397,12 @@ def leaf_node(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, 
     name = config or choose_node_config(M, N, m, K, leaf_dtype)
     if not _node_plan_ok(name, m, leaf_dtype, leaf_k):
         raise ValueError(f"{name} cannot produce an fp32 node over {m} {leaf_dtype} leaves")
+    if name.startswith(PAIR_PREFIX):
+        ws = _typed_workspace(2 * M * N, torch.float32, x.device)
+        _launch(config_ids()[name[len(PAIR_PREFIX):]], x, w, ws, M, N, K // 2, 2, M * N, leaf_k // seg.SEGMENT_ALIGN,
+                False)
+        extension().combine(ws, out, 2, M * N, M * N)
+        return out
     if name.startswith(SPLIT_PREFIX):
         ws = _typed_workspace(m * M * N, leaf_dtype, x.device)
         _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, ws, M, N, leaf_k, m, M * N, 0, False)

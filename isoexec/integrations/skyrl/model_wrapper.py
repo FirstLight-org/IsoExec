@@ -50,10 +50,8 @@ class IsoExecModelWrapper(MegatronModelWrapper):
     def _agree_forward_count(self, micro_batches, site):
         # A rank with a different number of forwards would issue a different EP collective sequence: refuse by
         # name, agreed over the EP group, before the schedule's first collective.
-        from isoexec.ops._dispatch import current_arch
-
         placement = getattr(self._stage()[1], "placement", None)
-        if placement is not None and placement.ep.size > 1 and current_arch() != "sm90":    # SM90: main's schedule
+        if placement is not None and placement.ep.size > 1:
             require_equal_forward_count(len(micro_batches), placement.ep.group, site=site)
 
     def forward(self, micro_batches, *args, **kwargs):

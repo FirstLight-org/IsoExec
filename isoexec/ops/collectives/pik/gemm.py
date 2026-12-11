@@ -368,6 +368,25 @@ def sm90_node_dtype(m_leaves: int, leaf_dtype) -> torch.dtype:
     return torch.bfloat16 if (m_leaves == 1 and leaf_dtype == torch.bfloat16) else torch.float32
 
 
+#: Where the sm90 producer's static decode-node plan is served without a race (measured on H100 at the RL
+#: row-parallel sites: there it is at least as fast as every admitted Triton schedule). Outside it -- larger M,
+#: or leaves narrower than this (the 35B shared-expert fc2 at TP 2/4, leaf_k = 64) -- the admitted schedules
+#: are still raced as before; they all produce the same bits.
+_SM90_STATIC_NODE_M_MAX = 256
+_SM90_STATIC_NODE_MIN_LEAF_K = 256
+
+
+def _sm90_decode_node(M: int, m_leaves: int, leaf_k: int, leaf_dtype, out_dtype) -> bool:
+    """FP32 leaves, an FP32 node (a rank's wire plane), m in (2, 4), leaves of whole K blocks at least
+    ``_SM90_STATIC_NODE_MIN_LEAF_K`` wide, M <= ``_SM90_STATIC_NODE_M_MAX``: shapes whose schedule is the sm90
+    producer with its static decode-node plan (``mm_sm90.ops.choose_node_config``)."""
+    from isoexec.ops.mm.mm_sm90 import segments as seg
+
+    return (leaf_dtype == torch.float32 and out_dtype == torch.float32 and m_leaves in (2, 4)
+            and leaf_k % seg.SEGMENT_ALIGN == 0 and leaf_k >= _SM90_STATIC_NODE_MIN_LEAF_K
+            and M <= _SM90_STATIC_NODE_M_MAX)
+
+
 def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
     """The sm90 segment-tree GEMM can produce this leaf tree (Hopper, built, leaf in whole K blocks)."""
     try:
@@ -628,6 +647,50 @@ def _bench_schedules(x, w, out, leaf_k: int, m_leaves: int, cands: list[str], le
     return best or cands[0]
 
 
+#: Decode / mixed-batch M range whose Hopper schedule is the static table (this file's scope); above it the
+#: prefill / trainer buckets keep the admitted race until they are tabulated as well.
+_SM90_STATIC_M_MAX = 1024
+
+_SM90_TABLE_PATH = __import__("pathlib").Path(__file__).resolve().parent / "sm90_schedules.json"
+
+
+def _dtype_tag(dt) -> str:
+    return {torch.float32: "f32", torch.bfloat16: "bf16"}.get(dt, str(dt))
+
+
+def sm90_schedule_key(mb: int, N: int, leaf_k: int, m_leaves: int, out_dtype, leaf_dtype) -> str:
+    """Key of ``sm90_schedules.json``: (power-of-two M bucket, N, leaf_k, local leaves, out dtype, leaf dtype)."""
+    return f"{mb},{N},{leaf_k},{m_leaves},{_dtype_tag(out_dtype)},{_dtype_tag(leaf_dtype)}"
+
+
+_SM90_TABLE: list = []
+
+
+def _sm90_table() -> dict:
+    if not _SM90_TABLE:
+        import json
+
+        rows = {}
+        if _SM90_TABLE_PATH.is_file():
+            rows = {k: v[0] for k, v in json.loads(_SM90_TABLE_PATH.read_text()).get("rows", {}).items()}
+        _SM90_TABLE.append(rows)
+    return _SM90_TABLE[0]
+
+
+def _static_sm90_schedule(mb, N, leaf_k, m_leaves, out_dtype, leaf_dtype, admitted: list[str]) -> str:
+    """The Hopper schedule for a shape bucket: the offline-measured table entry when it is admitted, else the sm90
+    segment-tree producer, else the first admitted candidate in ``_sched_candidates`` order. Deterministic."""
+    hit = _sm90_table().get(sm90_schedule_key(mb, N, leaf_k, m_leaves, out_dtype, leaf_dtype))
+    if hit in admitted:
+        return hit
+    return "sm90seg" if "sm90seg" in admitted else admitted[0]
+
+
+def _is_sm90(device) -> bool:
+    return (device.type == "cuda" and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device)[0] == 9)
+
+
 def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> str:
     """Pick a schedule for this shape bucket by timing the candidates once, then cache the winner.
 
@@ -673,13 +736,24 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     if m_leaves == 1 and "sm90seg" in cands:
         # Degenerates to one plain GEMM; nothing to measure, and the sm90 producer IS the reference.
         best = "sm90seg"
+    elif "sm90seg" in cands and _sm90_decode_node(x.shape[0], m_leaves, leaf_k, leaf_dtype, out.dtype):
+        # Decode/small M on Hopper with an FP32 node: the sm90 producer serves it from a static per-shape plan
+        # (mm_sm90.ops.choose_node_config), so the schedule is fixed -- no wall-clock race at bind time, and
+        # the same backend in every process.
+        best = "sm90seg"
     else:
         # Correctness first, speed second: a candidate that does not compute the reference's answer is
         # not a slower candidate, it is not a candidate. See `_admit_schedules`.
         cands = _admit_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
-        # The sm90 segment-tree producer competes like any other admitted schedule: admission has made
-        # every survivor bit-equal, so the race decides speed only.
-        best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
+        if x.shape[0] <= _SM90_STATIC_M_MAX and _is_sm90(x.device):
+            # Hopper: the schedule is a fixed function of the shape (``sm90_schedules.json``, measured offline),
+            # never a wall-clock race at bind time -- the region contract forbids bind-time autotuning even
+            # among bit-identical candidates.
+            best = _static_sm90_schedule(key[0], w.shape[0], leaf_k, m_leaves, out.dtype, leaf_dtype, cands)
+        else:
+            # The sm90 segment-tree producer competes like any other admitted schedule: admission has made
+            # every survivor bit-equal, so the race decides speed only.
+            best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
 
     _SCHED_CACHE[key] = best
     return best
