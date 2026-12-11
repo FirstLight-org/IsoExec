@@ -52,6 +52,7 @@ def _worker(rank, world, port, q, rounds):
         os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world))
         # the kernel is checked at every size: lift the RS speed ceiling (the decline path is checked separately)
         os.environ["ISOEXEC_PIK_OWNER_FLAT_RS_MAX_KB"] = str(1 << 30)
+        os.environ["ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB"] = "0:0"
         torch.cuda.set_device(rank)
         dev = torch.device("cuda", rank)
         dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)

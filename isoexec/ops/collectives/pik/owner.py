@@ -1131,9 +1131,14 @@ _FLAT_ONESHOT_BYTES = {2: 256 << 10, 4: 64 << 10, 8: 32 << 10, 16: 16 << 10}
 # (speed only; same tree, same bits). H100 crossover, flat vs tree_reduce_scatter in one process (CUDA graphs,
 # 2026-12-10): TP2 flat 1.19x at 5.5 MB, 0.85x at 20 MB; TP4 0.96x at 4 MB, 0.84x at 8 MB, 0.50x at 160 MB.
 ENV_FLAT_RS_MAX_KB = "ISOEXEC_PIK_OWNER_FLAT_RS_MAX_KB"
-_FLAT_RS_MAX_BYTES = {2: 8 << 20, 4: 4 << 20, 8: 4 << 20, 16: 4 << 20}
+_FLAT_RS_MAX_BYTES = {2: 8 << 20, 4: 4 << 20, 8: 1 << 20, 16: 1 << 20}  # TP8: flat 0.75x at 1 MB
+# One rank's wire bytes in [lo, hi) for which flat_all_reduce declines and the Lamport / NCCL owner path runs
+# (speed only; same bits). TP8 crossover (same bench): flat 1.06x at 1 MB, 0.83-0.86x at 4-16 MB, 1.15x at 32 MB;
+# harness TP8 T=256 (2 MB): 31.9 us flat vs 27.1 us. TP2 / TP4: flat >= 0.96x everywhere: no window.
+ENV_FLAT_AR_SKIP_KB = "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB"  # "lo:hi" in KB; "0:0" disables
+_FLAT_AR_SKIP_BYTES = {8: (2 << 20, 24 << 20)}
 FLAT_COUNTS = {"calls": 0, "tiles": 0, "rs_calls": 0, "admitted": 0, "rejected": 0, "capture_skips": 0,
-               "oneshot": 0, "twoshot": 0, "rs_declined": 0}
+               "oneshot": 0, "twoshot": 0, "rs_declined": 0, "ar_declined": 0}
 
 
 def flat_enabled() -> bool:
@@ -1176,9 +1181,9 @@ class _FlatBuffers(_LamportBuffers):
 
 
 class _FlatCfg:
-    def __init__(self, on, gen, oneshot_bytes, blocks, threads, mc, pdl, bufs, rs_max=1 << 62):
+    def __init__(self, on, gen, oneshot_bytes, blocks, threads, mc, pdl, bufs, rs_max=1 << 62, ar_skip=(0, 0)):
         self.on, self.gen, self.oneshot_bytes, self.blocks, self.threads = on, gen, oneshot_bytes, blocks, threads
-        self.mc, self.pdl, self.bufs, self.rs_max = mc, pdl, bufs, rs_max
+        self.mc, self.pdl, self.bufs, self.rs_max, self.ar_skip = mc, pdl, bufs, rs_max, ar_skip
 
 
 def flat_state(st, group, device):
@@ -1203,17 +1208,23 @@ def flat_state(st, group, device):
     pdl = _env_on(ENV_PDL, "1")
     rsm = _env_int(ENV_FLAT_RS_MAX_KB, -1)
     rs_max = rsm << 10 if rsm >= 0 else _FLAT_RS_MAX_BYTES.get(world, 4 << 20)
-    mine = torch.tensor([int(flat_enabled()), gen, oneshot_bytes, threads, want_mc, int(pdl), blocks, rs_max],
+    skip = os.environ.get(ENV_FLAT_AR_SKIP_KB, "").strip()
+    try:
+        skip_lo, skip_hi = ((int(v) << 10 for v in skip.split(":")) if skip else _FLAT_AR_SKIP_BYTES.get(world, (0, 0)))
+    except ValueError:
+        skip_lo, skip_hi = _FLAT_AR_SKIP_BYTES.get(world, (0, 0))
+    mine = torch.tensor([int(flat_enabled()), gen, oneshot_bytes, threads, want_mc, int(pdl), blocks, rs_max,
+                         skip_lo, skip_hi],
                         dtype=torch.int64, device=device)
     allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
     dist.all_gather_into_tensor(allv, mine, group=group)
     rows = allv.cpu().tolist()
-    same = all(r[:6] == rows[0][:6] and r[7] == rows[0][7] for r in rows)
+    same = all(r[:6] == rows[0][:6] and r[7:] == rows[0][7:] for r in rows)
     on = same and bool(rows[0][0]) and world <= _MAX_WORLD and (world & (world - 1)) == 0
     if not same:
         _say(f"[ISOEXEC-PIK] owner flat all-reduce DISABLED for group {_group_key(group)}: ranks disagree on "
              f"({ENV_FLAT}, {ENV_FLAT_GEN_MB}, {ENV_FLAT_ONESHOT_KB}, {ENV_FLAT_THREADS}, {ENV_FLAT_MC}, {ENV_PDL}, "
-             f"{ENV_FLAT_RS_MAX_KB}) = {[r[:6] + r[7:] for r in rows]}; set them identically on every rank of a TP group.", warn=True)
+             f"{ENV_FLAT_RS_MAX_KB}, {ENV_FLAT_AR_SKIP_KB}) = {[r[:6] + r[7:] for r in rows]}; set them identically on every rank of a TP group.", warn=True)
     bufs = None
     mc = False
     if on:
@@ -1242,7 +1253,7 @@ def flat_state(st, group, device):
         if not on:
             bufs = None
     cfg = _FlatCfg(on, gen, oneshot_bytes, min(r[6] for r in rows), int(rows[0][3]), mc, bool(rows[0][5]), bufs,
-                   int(rows[0][7]))
+                   int(rows[0][7]), (int(rows[0][8]), int(rows[0][9])))
     st.flat = cfg
     if on:
         _say(f"[ISOEXEC-PIK] owner flat all-reduce ENABLED for group {_group_key(group)} (world={world}, generation="
@@ -1356,6 +1367,9 @@ def flat_all_reduce(staged: torch.Tensor, group, root_dtype: torch.dtype, st=Non
     if cfg is None:
         return None
     world = cfg.bufs.world
+    if cfg.ar_skip[0] <= n * planes * flat.element_size() < cfg.ar_skip[1]:  # rank-uniform: shape, agreed window
+        FLAT_COUNTS["ar_declined"] += 1
+        return None
     mode, tiles, ostride = _flat_plan(cfg, world, n, planes, flat.element_size(), _ELT[root_dtype], False)
     key = _flat_key(cfg, world, planes, flat.dtype, root_dtype, mode, False)
 

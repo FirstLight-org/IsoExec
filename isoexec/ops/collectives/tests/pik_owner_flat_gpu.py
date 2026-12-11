@@ -70,6 +70,7 @@ def _worker(rank, world, port, q):
         os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world))
         # the kernel is checked at every size: lift the RS speed ceiling (the decline path is checked separately)
         os.environ["ISOEXEC_PIK_OWNER_FLAT_RS_MAX_KB"] = str(1 << 30)
+        os.environ["ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB"] = "0:0"
         torch.cuda.set_device(rank)
         dev = torch.device("cuda", rank)
         dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)
@@ -138,6 +139,11 @@ def _worker(rank, world, port, q):
         cfg.rs_max = keep
         if check_none is not None:
             raise AssertionError("flat RS at the ceiling did not decline")
+        keep, cfg.ar_skip = cfg.ar_skip, (0, 1 << 40)   # AR speed window: inside it the flat AR declines
+        check_none = owner.flat_all_reduce(p16.view(1, 16, 2048), group, torch.bfloat16, st=st)
+        cfg.ar_skip = keep
+        if check_none is not None:
+            raise AssertionError("flat AR inside the skip window did not decline")
         # CUDA graphs interleaved with eager calls of other sizes
         L = _leaves(512, 2048, dev, 7)
         part = _tree(L[rank * m:(rank + 1) * m]).contiguous().view(1, 512, 2048)
