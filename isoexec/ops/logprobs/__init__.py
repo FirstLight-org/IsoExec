@@ -20,6 +20,7 @@ _EXPORTS = {
     "shard_sample_build": ("shard", "build"),
     "stats": ("integration", "stats"),
     "supports": ("ops", "supports"),
+    "token_logprobs": ("integration", "token_logprobs"),
 }
 
 __all__ = list(_EXPORTS)

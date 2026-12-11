@@ -177,10 +177,7 @@ class VllmModel(nn.Module):
             from .weights_sleep import install_cache_wake_hook, install_exact_sleep_hooks
 
             install_exact_sleep_hooks()
-            from isoexec.ops._dispatch import current_arch
-
-            if current_arch() != "sm90":    # SM90 keeps main's wake
-                install_cache_wake_hook()
+            install_cache_wake_hook()
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("VllmModel construction requires meta parameters")
 
@@ -342,9 +339,7 @@ class VllmModel(nn.Module):
         from .vllm_patches import prepare_v2_shard_head, register_v2_sampler_warmups
 
         prepare_v2_shard_head(self)
-        from isoexec.ops._dispatch import current_arch
-
-        if self.head is not None and current_arch() != "sm90":    # SM90 keeps main's warm-up
+        if self.head is not None:
             # Constructed inside the runner's JIT-warmup registry: the sampler kernels only served steps reach.
             register_v2_sampler_warmups(vllm_config, self.head)
         lap("model_init.bind")
