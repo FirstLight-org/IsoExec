@@ -130,13 +130,14 @@ __device__ void slab_step(const PrefillParams &p, Sm &sm, Slab &sl, const ChunkG
   const GateTile &gt = sm.gt();
   // The fp32 boundary state stays in registers while this CTA walks its chunks.
   if (g.k == 0) {
-    #pragma unroll
-    for (int db = 0; db < 2; ++db)
+    if (si >= 0) {
+      s_load_acc<FNA>(p.st, si, h, v0, ST, warp, lane);
+    } else {
       #pragma unroll
-      for (int e = 0; e < FNA; ++e) {
-        const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
-        ST[db][e] = si >= 0 ? s_load(p.st, si, h, s_index(v, d)) : 0.f;
-      }
+      for (int db = 0; db < 2; ++db)
+        #pragma unroll
+        for (int e = 0; e < FNA; ++e) ST[db][e] = 0.f;
+    }
   }
 
   // 2. S^ = rn(S_c) -> [v][d]
@@ -208,13 +209,7 @@ __device__ void slab_step(const PrefillParams &p, Sm &sm, Slab &sl, const ChunkG
 
   // 6. the state onward: to the next chunk, or (last chunk) to the output slot
   if (!more && so >= 0) {
-    #pragma unroll
-    for (int db = 0; db < 2; ++db)
-      #pragma unroll
-      for (int e = 0; e < FNA; ++e) {
-        const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
-        s_store(p.st, so, h, s_index(v, d), ST[db][e]);
-      }
+    s_store_acc<FNA>(p.st, so, h, v0, ST, warp, lane);
     // the open chunk's value-major rows [r_first, jf) of these value rows, whole 16-byte chunks (rows past
     // jf are free, rows before r_first equal the slot's own)
     const OpenRows open = open_rows(g, si, so);
