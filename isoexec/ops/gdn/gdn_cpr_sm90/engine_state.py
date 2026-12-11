@@ -86,6 +86,12 @@ class CprSm90GDN(RecurrentGDN):
     #: Set by :meth:`DecodeGroup.add` (runtimes/vllm/_gdn.py groups one model's pools).
     decode_group: DecodeGroup | None = None
 
+    def _initial_ssm_state(self, rows, num_v_heads, head_v_dim, head_k_dim, device):
+        # The record pool below replaces the parent's fp32 state; allocating that state first (rows x Hv x 64 KiB,
+        # 404 MiB per layer at 27B TP2 x 256 seqs) and freeing it left one pool-sized hole per layer that the
+        # next layer's larger arena could not reuse.
+        return torch.empty(0, dtype=torch.float32, device=device)
+
     def __init__(self, *, capacity: int, chunk_size: int, ssm_state=None, conv_state=None, **kw):
         if chunk_size != ops.C:
             raise ValueError(f"[isoexec-gdn] gdn_cpr_sm90 requires chunk_size={ops.C}, got {chunk_size}")

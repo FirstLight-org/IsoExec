@@ -60,6 +60,25 @@ def test_pool_holds_exactly_its_records_and_binding_is_bounded_by_capacity(monke
     del pool
 
 
+@pytest.mark.parametrize("hk,hv,capacity", [(2, 4, 512), (8, 24, 40)])
+def test_building_a_pool_never_allocates_the_replaced_fp32_state(monkeypatch, hk, hv, capacity):
+    # The parent pool's fp32 [rows, Hv, V, K] state (rows x Hv x 64 KiB) used to be allocated and then replaced by
+    # the record pool: a pool-sized transient per layer, which under vLLM's sleep-mode allocator was never reused
+    # by the next layer's larger arena (27B TP2 x 256 seqs: ~15 GiB of holes, an OOM while building the model).
+    monkeypatch.setenv("ISOEXEC_GDN_CPR_DECODE_TUNE", "0")
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    pools = [_pool(capacity, hk, hv) for _ in range(2)]
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated() - base
+    peak = torch.cuda.max_memory_allocated() - base
+    fp32_state = (capacity + 1) * hv * D * D * 4
+    assert peak - held < min(fp32_state, 32 << 20), (peak, held, fp32_state)
+    del pools
+
+
 def test_decode_allocates_only_its_output():
     hk, hv, n = 2, 4, 256
     st = ops.CprState.allocate(n + 1, hv, DEV)
