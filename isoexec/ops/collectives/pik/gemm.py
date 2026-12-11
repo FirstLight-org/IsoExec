@@ -11,6 +11,8 @@ block sizes, warps, stages, and grid order do not perturb the K-order.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -222,6 +224,12 @@ def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torc
         node_dtype = sm90_node_dtype(m_leaves, leaf_dtype)
         if out.dtype == node_dtype:
             return sm90.leaf_node(x, w, leaf_k, out, leaf_dtype=leaf_dtype)
+        if (out.dtype == torch.bfloat16 and leaf_dtype == torch.float32 and out.is_contiguous()
+                and sm90.choose_root_config(M, N, m_leaves, x.shape[1]) is not None):
+            # TP1 with the whole tree local: the producer stores the bf16 root itself -- the onchip fold rounds
+            # it in its epilogue, or the combine kernel does after a split -- one fp32 -> bf16 RNE of the same
+            # fp32 root the node + copy below rounds, without the fp32 node or the copy.
+            return sm90.leaf_root(x, w, leaf_k, out)
         # The caller holds the ROOT in another dtype (TP1: the whole tree is local and pik/linear.py hands a
         # bf16 root). The producer writes its node where it must, in its own dtype, and the root is rounded
         # once into the caller's buffer: one fp32 -> bf16 RNE, the rounding every other schedule applies
@@ -376,6 +384,25 @@ def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
     except Exception:  # noqa: BLE001
         return False
     return (m_leaves in (1, 2, 4, 8) and leaf_k % seg.EXECUTION_ALIGN == 0 and sm90.available())
+
+
+def _sm90seg_planned(M: int, N: int, k_local: int, m_leaves: int, out: torch.Tensor, leaf_dtype) -> bool:
+    """Whether ``mm_sm90`` has a measured plan for this call that the Triton schedules do not beat, at M >=
+    ``ops.LARGE_M``: the bf16 root of FP32 leaves at TP1 (``ops.choose_root_config``) or an FP32 node."""
+    if leaf_dtype != torch.float32 or M == 0 or out.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    return _sm90_plan_covers(M, N, k_local, m_leaves, out.dtype == torch.bfloat16)
+
+
+@functools.lru_cache(maxsize=4096)
+def _sm90_plan_covers(M: int, N: int, k_local: int, m_leaves: int, bf16_root: bool) -> bool:
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    if M < getattr(sm90, "LARGE_M", 1 << 62):
+        return False  # below it the measured race stands (sm90seg runs its own faster plans inside it)
+    if bf16_root:
+        return getattr(sm90, "choose_root_config", lambda *a: None)(M, N, m_leaves, k_local) is not None
+    return sm90._large_node_plan(M, N, m_leaves, k_local // m_leaves) is not None
 
 
 def _on_sm100() -> bool:
@@ -665,6 +692,11 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
         out.dtype,
         leaf_dtype,
     )
+    if _sm90seg_planned(x.shape[0], w.shape[0], x.shape[1], m_leaves, out, leaf_dtype) and _sm90seg_ok(m_leaves, leaf_k):
+        # A measured sm90 plan covers this exact call (the TP1 bf16 root, or an FP32 node at M >= LARGE_M): nothing
+        # to time, and the choice reads M, N, K only, so every process picks the same schedule. Not cached: the
+        # cache is keyed by an M bucket that also holds sizes this rule does not cover.
+        return "sm90seg"
     hit = _SCHED_CACHE.get(key)
     if hit is not None:
         return hit

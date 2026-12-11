@@ -79,20 +79,22 @@ def _compiled_table() -> dict[str, tuple]:
     """Parse csrc/mm_sm90_table.cuh without a compiler."""
     text = (PKG / "csrc" / "mm_sm90_table.cuh").read_text()
     rows = {}
-    for m in re.finditer(r"^\s*X\((\w+), (\d+), (\d+), (\d+), (\d+), (\w+), ([\w:]+), (\d), (\d), (\d), (\d+)\)",
+    for m in re.finditer(r"^\s*X\((\w+), (\d+), (\d+), (\d+), (\d+), (\w+), ([\w:]+), (\d), (\d), (\d), (\d+), (\d)\)",
                          text, re.M):
-        name, bm, bn, cm, cn, sched, ed, f32, lv, sw, _st = m.groups()
+        name, bm, bn, cm, cn, sched, ed, f32, lv, sw, _st, sx = m.groups()
         rows[name] = (int(bm), int(bn), int(cm), int(cn), {"WS": "ws", "PP": "pingpong", "CO": "cooperative"}[sched],
-                      int(f32), int(lv), int(sw), ed)
+                      int(f32), int(lv), int(sw), ed, int(sx))
     return rows
 
 
 def test_planner_mirrors_the_compiled_table_both_ways():
     rows = _compiled_table()
     assert set(rows) == set(seg._CONFIGS)
-    for name, (bm, bn, cm, cn, sched, f32, lv, sw, ed) in rows.items():
-        assert seg._CONFIGS[name] == seg.ConfigSpec(bm, bn, cm, cn, sched, f32, lv, sw), name
+    for name, (bm, bn, cm, cn, sched, f32, lv, sw, ed, sx) in rows.items():
+        assert seg._CONFIGS[name] == seg.ConfigSpec(bm, bn, cm, cn, sched, f32, lv, sw, sx), name
         assert (ed == "float") == bool(f32), name
+        # a global tree stash holds whole levels of one in-flight tile per CTA: cooperative, below the fold depth
+        assert sx == 0 or (sched == "cooperative" and sx <= lv), name
     tus = len(re.findall(r"#define ISOEXEC_MM_SM90_TU\d+\(X\)", (PKG / "csrc" / "mm_sm90_table.cuh").read_text()))
     from isoexec.ops.mm.mm_sm90._extension import SOURCES
 
