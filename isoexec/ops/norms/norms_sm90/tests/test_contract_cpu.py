@@ -7,7 +7,8 @@ import torch
 
 from isoexec.core.registry import Registry
 from isoexec.ops.norms.norms_sm90 import ops as O
-from isoexec.ops.norms.norms_sm90.spec import ADD_RMS_IMPL, GATED_IMPL, IMPLS, RECIPE_VERSION, RMS_IMPL
+from isoexec.ops.norms.norms_sm90.spec import (ADD_RMS_IMPL, GATED_IMPL, GATED_RECIPE_VERSION, IMPLS, RECIPE_VERSION,
+                                              RMS_IMPL)
 
 
 def test_declarations():
@@ -24,8 +25,8 @@ def test_declarations():
         for impl in op.impls.values():
             assert impl.supported_archs == frozenset({"sm90"})
             assert impl.impl_id in SM90
-            assert impl.version == RECIPE_VERSION
-            # Recipe v1 reproduces no other implementation's bits.
+            assert impl.version == (GATED_RECIPE_VERSION if impl.impl_id == GATED_IMPL else RECIPE_VERSION)
+            # The recipes reproduce no other implementation's bits.
             assert not impl.twin_class
 
 
@@ -33,7 +34,9 @@ def test_the_recipe_version_has_one_definition():
     """``spec.py`` declares it and ``ops.py`` imports it. Two copies of the version is the one
     drift a reader cannot see: the number is the only declared signal that the rounding schedule
     changed, so a stale second copy reads as agreement."""
-    assert O.RECIPE_VERSION is RECIPE_VERSION
+    assert O.RECIPE_VERSION is RECIPE_VERSION and O.GATED_RECIPE_VERSION is GATED_RECIPE_VERSION
+    assert (RMS_IMPL, ADD_RMS_IMPL, GATED_IMPL) == ("sm90_rms_v2", "sm90_add_rms_v2", "sm90_gated_v1")
+    assert (RECIPE_VERSION, GATED_RECIPE_VERSION) == (2, 1)
 
 
 def test_the_mla_norm_is_declared_here():

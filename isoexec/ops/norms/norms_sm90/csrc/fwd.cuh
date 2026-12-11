@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// Forward kernels. Numerical recipe version 1 (see README.md, "Numerical contract").
+// Forward kernels. RMSNorm / fused add + RMSNorm: numerical recipe version 2; gated out-norm: recipe 1
+// (see README.md, "Numerical contract"; the schedule is isoexec/ops/schedule_policy.py::NORMS_SM90).
 //
-// A row of width N = L*8*K is folded as L lane chains plus a butterfly:
-//   lane l chain: acc = +0; for k in [0,K), j in [0,8): acc = add.rn(acc, mul.rn(v, v)),
-//                 v = fp32(x[k*8L + 8l + j])
-//   butterfly:    for s = L/2 .. 1: acc_l = add.rn(acc_l, acc_{l^s})
+// A row of width N is folded as Lv = L * A interleaved lanes plus a butterfly (A chains per thread):
+//   lane l chain: acc = +0; for k in [0,K'), j in [0,8): acc = add.rn(acc, mul.rn(v, v)),
+//                 v = fp32(x[k*8Lv + 8l + j]),  K' = N / (8 Lv)
+//   butterfly:    for s = Lv/2 .. 1: acc_l = add.rn(acc_l, acc_{l^s})
 //   rstd        = frsqrt_rn(add.rn(div.rn(root, N), eps))
 //   y           = rnd_T(mul.rn(mul.rn(v, rstd), g)),  g = w | add.rn(1, w) | (none: y = rnd_T(mul.rn(v, rstd)))
-// L and K depend on N only (the host picks them from a fixed table). Rows, blocks, threads per CTA
-// and graph shape are execution choices and never enter the arithmetic above.
+// Lane l = 32q + t (Lv >= 32) is chain q of thread t: in the 32-thread chunk addressing used below (chunk k
+// at columns k*256 + 8t + j, K = N / 256 chunks), chunk k feeds chain k % A at chain position k / A, and the
+// butterfly's strides >= 32 are chains_fold. Lv, L, K and A depend on N only (plan.h::fwd_lanes). Rows,
+// blocks, threads per CTA and graph shape are execution choices and never enter the arithmetic above.
 #pragma once
 #include "common.cuh"
 
@@ -61,6 +64,18 @@ __device__ __forceinline__ uint4 join8(uint4 a, uint4 b) {
   return make_uint4(join2(a.x, b.x), join2(a.y, b.y), join2(a.z, b.z), join2(a.w, b.w));
 }
 
+// The chains of one thread (A independent accumulators: chunk k feeds chain k % A) merged as the
+// butterfly's strides >= 32 at lane 0: for s = A/2 .. 1, acc[q] = add.rn(acc[q], acc[q + s]).
+template <int A>
+__device__ __forceinline__ float chains_fold(float (&acc)[A]) {
+#pragma unroll
+  for (int s = A >> 1; s > 0; s >>= 1)
+#pragma unroll
+    for (int q = 0; q < s; ++q)
+      acc[q] = __fadd_rn(acc[q], acc[q + s]);
+  return acc[0];
+}
+
 template <int MODE>
 __device__ __forceinline__ void gamma8(float *g, uint4 q) {
   widen8(g, q);
@@ -71,13 +86,13 @@ __device__ __forceinline__ void gamma8(float *g, uint4 q) {
   }
 }
 
-// RMSNorm and fused residual join + RMSNorm, recipe v1 (header comment). MODE: 0 no weight, 1 plain
+// RMSNorm and fused residual join + RMSNorm, recipe v2 (header comment; A chains per thread). MODE: 0 no weight, 1 plain
 // weight, 2 zero-centred (1 + w). RES: h = rnd_bf16(add.rn(x, r)) is stored to hout and normalized.
 // SAVE: store rstd (autograd forward only). Schedule (never the arithmetic): every operand load of the
 // row is issued before the first add, the weight is prefetched before the chain (registers for
 // K <= KW_REG, L1 otherwise), and h is held packed; the lane chain, fold and output read the same fp32
 // values in the same order as the unfused statement.
-template <int K, int L, int MODE, bool WF, bool RES, bool SAVE>
+template <int K, int L, int MODE, bool WF, bool RES, bool SAVE, int A = 1>
 __global__ void __launch_bounds__(128)
 rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
         int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
@@ -121,15 +136,19 @@ rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__
     for (int k = 0; k < K; ++k)
       hp[k] = ld16(xr + k * 8 * L);
   }
-  float acc = 0.f;
+  float ch[A];
+#pragma unroll
+  for (int q = 0; q < A; ++q)
+    ch[q] = 0.f;
 #pragma unroll
   for (int k = 0; k < K; ++k) {
     float v[8];
     widen8(v, hp[k]);
 #pragma unroll
     for (int j = 0; j < 8; ++j)
-      acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));
+      ch[k % A] = __fadd_rn(ch[k % A], __fmul_rn(v[j], v[j]));
   }
+  float acc = chains_fold<A>(ch);
   if constexpr (RES) {
     __nv_bfloat16 *hrow = hout + row * N + col;
     if (owner) {
@@ -173,7 +192,7 @@ rms_fwd(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__
 // joins and stores h for the chunks k = w, w + W, ... and writes their squares s = mul.rn(v, v) to
 // shared memory in chain order; warp 0 then runs the 32 lane chains acc = add.rn(acc, s) (k ascending,
 // j ascending) and the butterfly. Same squares, same order as rms_fwd: only who computes them changes.
-template <int K, int W, int MODE, bool WF, bool RES, bool SAVE>
+template <int K, int W, int MODE, bool WF, bool RES, int A, bool SAVE>
 __global__ void __launch_bounds__(32 * W)
 rms_fwd_staged(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
                int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
@@ -233,15 +252,19 @@ rms_fwd_staged(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloa
   }
   __syncthreads();
   if (wid == 0) {
-    float acc = 0.f;
+    float ch[A];
+#pragma unroll
+    for (int q = 0; q < A; ++q)
+      ch[q] = 0.f;
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       const float4 *d = reinterpret_cast<const float4 *>(sq + (k * L + lane) * 8);
       float4 a = d[0], b = d[1];
-      acc = __fadd_rn(acc, a.x); acc = __fadd_rn(acc, a.y); acc = __fadd_rn(acc, a.z); acc = __fadd_rn(acc, a.w);
-      acc = __fadd_rn(acc, b.x); acc = __fadd_rn(acc, b.y); acc = __fadd_rn(acc, b.z); acc = __fadd_rn(acc, b.w);
+      float &c = ch[k % A];
+      c = __fadd_rn(c, a.x); c = __fadd_rn(c, a.y); c = __fadd_rn(c, a.z); c = __fadd_rn(c, a.w);
+      c = __fadd_rn(c, b.x); c = __fadd_rn(c, b.y); c = __fadd_rn(c, b.z); c = __fadd_rn(c, b.w);
     }
-    acc = warp_fold(acc, L);
+    float acc = warp_fold(chains_fold<A>(ch), L);
     float rs = inv_rms<N>(acc, eps);
     if (lane == 0) {
       rs_s = rs;
@@ -280,7 +303,7 @@ rms_fwd_staged(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloa
 // rms_fwd: the latency plan for few rows, W warps per row, with the chain started as the row arrives: warp 0 loads (and joins) every chunk of the
 // row itself, in chain order, and folds each square as soon as its chunk lands; warps 1..W-1 load,
 // join and store h for their own chunks and wait for rstd. Same lane chains, same values, same order.
-template <int K, int W, int MODE, bool WF, bool RES, bool SAVE>
+template <int K, int W, int MODE, bool WF, bool RES, int A, bool SAVE>
 __global__ void __launch_bounds__(32 * W)
 rms_fwd_wide(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
              int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
@@ -309,7 +332,10 @@ rms_fwd_wide(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
     for (int i = 0; i < KW; ++i)
       if (MODE != 0 && !WF && i * W < K)
         wp[i] = ldw16(wb + i * W * 8 * L);
-    float acc = 0.f;
+    float ch[A];
+#pragma unroll
+    for (int q = 0; q < A; ++q)
+      ch[q] = 0.f;
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       float a[8];
@@ -318,8 +344,9 @@ rms_fwd_wide(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
       widen8(a, xa[k]);
 #pragma unroll
       for (int j = 0; j < 8; ++j)
-        acc = __fadd_rn(acc, __fmul_rn(a[j], a[j]));
+        ch[k % A] = __fadd_rn(ch[k % A], __fmul_rn(a[j], a[j]));
     }
+    float acc = chains_fold<A>(ch);
 #pragma unroll
     for (int i = 0; i < KW; ++i)
       if (i * W < K)
@@ -390,6 +417,87 @@ rms_fwd_wide(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat1
       }
       store8(orow, k, L, lane, y);
     }
+  }
+}
+
+// rms_fwd for the 128-lane fold (A = 4 chains, K % 4 == 0): one row per 4-warp CTA, warp q IS chain q --
+// lane l = 32q + t of the 128 lanes, owning chunks k = 4i + q (columns i*1024 + 256q + 8t + j). Each warp
+// loads, joins, stores and squares only its own chunks, runs its chain (i ascending, j ascending), and
+// publishes it; every warp then folds the four chains as (c0 + c2) + (c1 + c3) (the butterfly's strides 64
+// and 32) and runs strides 16..1 itself, so rstd needs no second barrier. Same DAG as rms_fwd<A = 4>.
+template <int K, int MODE, bool WF, bool RES, bool SAVE>
+__global__ void __launch_bounds__(128)
+rms_fwd_quad(const __nv_bfloat16 *__restrict__ x, int64_t sx, const __nv_bfloat16 *__restrict__ r,
+             int64_t sr, const void *__restrict__ w, __nv_bfloat16 *__restrict__ hout,
+             __nv_bfloat16 *__restrict__ out, float *__restrict__ rstd, int64_t M, float eps) {
+  static_assert(K % 4 == 0, "rms_fwd_quad: four chains of K / 4 chunks");
+  pdl_wait();
+  constexpr int L = 32, N = 8 * L * K, KQ = K / 4;
+  __shared__ float part[128];
+  const int64_t row = blockIdx.x;
+  const int lane = threadIdx.x % L, q = threadIdx.x / L;
+  const int col = 8 * lane + 8 * L * q; // chunk k = 4i + q starts at column 1024 i + 256 q
+  const __nv_bfloat16 *xr = x + row * sx + col;
+  const __nv_bfloat16 *wb = static_cast<const __nv_bfloat16 *>(w) + col;
+  uint4 wp[MODE != 0 && !WF ? KQ : 1], hp[KQ];
+  if constexpr (MODE != 0 && !WF) {
+#pragma unroll
+    for (int i = 0; i < KQ; ++i)
+      wp[i] = ldw16(wb + i * 32 * L);
+  }
+#pragma unroll
+  for (int i = 0; i < KQ; ++i)
+    hp[i] = ld16(xr + i * 32 * L);
+  if constexpr (RES) {
+    const __nv_bfloat16 *rr = r + row * sr + col;
+    uint4 ra[KQ];
+#pragma unroll
+    for (int i = 0; i < KQ; ++i)
+      ra[i] = ld16(rr + i * 32 * L);
+#pragma unroll
+    for (int i = 0; i < KQ; ++i)
+      hp[i] = join8(hp[i], ra[i]);
+  }
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < KQ; ++i) {
+    float v[8];
+    widen8(v, hp[i]);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));
+  }
+  part[threadIdx.x] = acc;
+  if constexpr (RES) {
+    __nv_bfloat16 *hrow = hout + row * N + col;
+#pragma unroll
+    for (int i = 0; i < KQ; ++i)
+      st16(hrow + i * 32 * L, hp[i]);
+  }
+  __syncthreads();
+  float c4[4] = {part[lane], part[32 + lane], part[64 + lane], part[96 + lane]};
+  const float rs = inv_rms<N>(warp_fold(chains_fold<4>(c4), L), eps);
+  if constexpr (SAVE)
+    store_if(rstd + row, rs, threadIdx.x == 0);
+#pragma unroll
+  for (int i = 0; i < KQ; ++i) {
+    float v[8], y[8];
+    widen8(v, hp[i]);
+    if constexpr (MODE == 0) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        y[j] = __fmul_rn(v[j], rs);
+    } else {
+      float g[8];
+      if constexpr (WF)
+        weight8<MODE, WF>(g, w, 4 * i + q, L, lane);
+      else
+        gamma8<MODE>(g, wp[i]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        y[j] = __fmul_rn(__fmul_rn(v[j], rs), g[j]);
+    }
+    store8(out + row * N, 4 * i + q, L, lane, y);
   }
 }
 

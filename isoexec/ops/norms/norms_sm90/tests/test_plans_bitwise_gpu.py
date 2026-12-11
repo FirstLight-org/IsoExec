@@ -15,15 +15,16 @@ import torch
 from isoexec.ops._testing import bitwise_equal
 from isoexec.ops.norms.norms_sm90 import ops as O
 from isoexec.ops.norms.norms_sm90 import reference as R
+from isoexec.ops.norms.norms_sm90 import reference_v2 as R2
 from isoexec.ops.norms.norms_sm90._extension import extension
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires H100/SM90"
 )
 EPS = 1e-6
-WIDTHS = (2048, 4096, 5120)
-ROWS = (1, 64, 129, 1100, 2400, 4097)  # wide (<= 1024 / <= 4096), narrow / staged above
-PLANS = (0, 1, 2, 3)  # measured choice, narrow, wide, staged
+WIDTHS = (512, 1024, 2048, 4096, 5120)
+ROWS = (1, 64, 129, 1100, 2400, 4097)  # quad at A = 4; v1 thresholds of wide / narrow / staged otherwise
+PLANS = (0, 1, 2, 3, 4)  # measured choice, narrow, wide, staged, quad (where A = 4)
 
 
 @pytest.fixture
@@ -49,8 +50,8 @@ def _data(m, n, seed):
 @pytest.mark.parametrize("zc", (True, False))
 def test_rms_and_add_rms_every_plan(plan, n, m, zc):
     x, r, w = _data(m, n, n + m)
-    want_y = R.rms_norm(x, w, EPS, zc)
-    want_ay, want_h = R.add_rms_norm(x, r, w, EPS, zc)
+    want_y = R2.rms_norm(x, w, EPS, zc)
+    want_ay, want_h = R2.add_rms_norm(x, r, w, EPS, zc)
     for p in PLANS:
         plan.set_fwd_plan(p)
         with torch.no_grad():

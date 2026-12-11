@@ -18,7 +18,7 @@ ACCELERATOR = "sm90"
 
 # Cover both architecture-dispatched families and process-wide implementations.
 DISPATCHED: tuple[tuple[str, dict, str], ...] = (
-    ("norms.rms.pre_attn", {"convention": "rms_zero_centered", "facts": {"width": 256}}, "sm90_rms_v1"),
+    ("norms.rms.pre_attn", {"convention": "rms_zero_centered", "facts": {"width": 256}}, "sm90_rms_v2"),
     ("norms.gated_out", {"convention": "gated_rms_zero_centered", "facts": {"width": 128}}, "sm90_gated_v1"),
     ("moe.combine", {}, "pik_leaf_tree"),
     ("conv.short", {}, "sm90_cuda_v1"),
@@ -38,7 +38,7 @@ UNTABLED: tuple[tuple[str, dict, str], ...] = (
 
 
 #: Ops whose resolved recipe is past its first version (gqa_sm90: 1 was ns1, 2 the fixed segment split).
-RECIPE_VERSIONS = {"attention.core.gqa": 2}
+RECIPE_VERSIONS = {"attention.core.gqa": 2, "norms.rms.pre_attn": 2}  # norms_sm90 RMS recipe v2
 
 
 @pytest.fixture
@@ -127,7 +127,7 @@ def test_an_rms_norm_takes_the_kernel_on_the_accelerator_and_the_reference_off_i
         return norm.slots.resolved()["norm"]
 
     kernel = place_fresh(ACCELERATOR)
-    assert (kernel.impl, kernel.version) == ("sm90_rms_v1", 1)
+    assert (kernel.impl, kernel.version) == ("sm90_rms_v2", 2)
     assert kernel.provider == "ops.norms.norms_sm90"
     assert dict(kernel.inputs) == {"eps": 1e-6, "convention": convention}
 

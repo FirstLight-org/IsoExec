@@ -4,7 +4,7 @@ The authored decoder writes ``h = h + sublayer(norm(h))``; capture records the j
 ``aten.add.Tensor`` whose result feeds the NEXT pre-norm (the pre-MLP norm of the same layer, the
 pre-attention norm of the next layer, or the final norm). This pass rewrites each such
 ``add -> RMSNorm`` pair into one call of the RMSNorm with the residual passed in, bound to the fused
-kernel (``norms.rms.*:sm90_add_rms_v1``; on sm100 ``sm100_add_rms_v1/v2``, one per RMS recipe) that returns ``(norm(h), h)``. The fused kernel is the same
+kernel (``norms.rms.*:sm90_add_rms_v2``; on sm100 ``sm100_add_rms_v1/v2``, one per RMS recipe) that returns ``(norm(h), h)``. The fused kernel is the same
 numerical program as the pair (one fp32 add + RNE round, then the unchanged RMS recipe on the
 rounded sum), and its autograd backward is the pair's backward, so the rewrite changes launches, not
 bits. The binding records the absorbed join in ``owns``, so a peer comparison sees it.

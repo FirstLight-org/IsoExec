@@ -21,7 +21,7 @@ RESIDUAL_JOINS: tuple[str, ...] = ("residual.add.attn", "residual.add.mlp")
 
 
 def _supported_width(package: str, width: int, *, op: str, site: str, recipe: str) -> None:
-    """Refuse a width recipe v1 has no forward for, naming the op, the width and the recipe."""
+    """Refuse a width the norm recipe has no forward for, naming the op, the width and the recipe."""
     ops = package_module(package, "ops")
     if not ops.supported_width(int(width)):
         raise refuse(
@@ -108,8 +108,8 @@ def resolve(op: str, *, site: str, convention: str | None = None, width: int | N
             raise refuse(op, site=site, asked={"convention": convention}, on_offer=admitted)
         if width is None:
             raise refuse(op, site=site, asked={"width": None}, on_offer="an integer width",
-                         why="recipe v1 admits a closed set of widths, so it cannot be selected without one.")
-        _supported_width(package, width, op=op, site=site, recipe=f"ops/{package} RMS recipe v1")
+                         why="the RMS recipe admits a closed set of widths, so it cannot be selected without one.")
+        _supported_width(package, width, op=op, site=site, recipe=f"ops/{package} RMS recipe")
         if residual is not None:
             # The fused residual join + RMSNorm: the same RMS recipe on the bf16-rounded sum, which the
             # kernel also stores. It owns the residual join it absorbs, by name.

@@ -1,25 +1,27 @@
 """The numerical schedule of the norms_sm90 FORWARD sum of squares, stated through the policy.
 
-This module states the schedule from the reducer specification declared in ``spec.py`` (``RMS_REDUCER``,
-``GATED_REDUCER``) and :mod:`isoexec.ops.schedule_policy`; ``tests/test_schedule_policy_cpu.py`` checks the
-kernels' plan (``csrc/plan.h::fwd_lanes``, ``csrc/launch_fwd.cu``) and the oracle (``reference.py``) against it.
-The kernels do not read it.
+This module states the schedule from the reducer specifications that :mod:`isoexec.ops.schedule_policy` states
+(``NORMS_SM90``, re-exported as ``spec.RMS_REDUCER`` / ``spec.GATED_REDUCER``); ``tests/test_schedule_policy_cpu.py``
+checks the kernels' plan (``csrc/plan.h::fwd_lanes`` / ``gated_lanes``, ``csrc/launch_fwd.cu``) and the oracle
+(``reference.py``) against it. The kernels do not read it.
 
 The reduction: one row's ``sum_h x[h] * x[h]`` over the hidden axis (RMSNorm, the fused add + RMSNorm on
 ``h = rn_bf16(x + r)``, and the gated out-norm over one value head). The hidden axis of a norm is not sharded
-(``HIDDEN_SHARDS = 1``), the reducer declares no ``min_segment`` / ``max_segments`` / ``occupancy``, so rule 3
-gives one segment per row: ``G = 1``, ``S = width``. The lanes are ``policy.lanes(accumulators)`` = 32, and a
-segment runs the largest power of two up to that dividing ``S / 8``. Below the segment, the reducer's fixed DAG:
+(``HIDDEN_SHARDS = 1``), the reducers declare no ``min_segment`` / ``max_segments`` / ``occupancy``, so rule 3
+gives one segment per row: ``G = 1``, ``S = width``. The lanes are ``policy.segment_lanes(S, 8, accumulators)``:
+the largest power of two up to ``policy.lanes(accumulators)`` dividing ``S / 8`` -- 128 accumulators for RMS and
+add + RMS (recipe v2), 32 for the gated out-norm (recipe v1). Below the segment, the reducer's fixed DAG:
 
     leaf        8 consecutive columns (one 16-byte bf16 load)
     membership  lane l owns columns  k * 8L + 8l + j,  k = 0..K-1, j = 0..7
     lane chain  fp32, from +0, k ascending then j ascending:  acc = add_rn(acc, mul_rn(v, v))  (no fma)
     combine     butterfly, strides L/2, ..., 1:  acc[l] = add_rn(acc[l], acc[l ^ s]); the sum is lane 0's
 
-This is recipe v1, the same reducer ``norms_sm100/schedule.py::V1`` states and the pik owner's fused
-add + RMS epilogue (``sm90_add_rms_v1``) reproduces. The execution plans of ``csrc/plan.h`` (one warp per row,
-the wide latency plan, the staged bandwidth plan, rows per lane group of the gated kernel) run this DAG
-unchanged; they never enter it.
+Recipe v1 (32 lanes) is the reducer ``norms_sm100/schedule.py::V1`` states; recipe v2 here is the same DAG as
+``norms_sm100/schedule.py::V2`` at a cap of 128 (sm100 binds it at widths 1536/4096/5120/7168 only). The pik
+owner's fused all-reduce + add + RMS epilogue (``sm90_add_rms_v2``) reproduces the RMS reducer. The execution
+plans of ``csrc/plan.h`` (quad, one warp per row, wide, staged, rows per lane group of the gated kernel) run
+this DAG unchanged; they never enter it.
 """
 
 from __future__ import annotations
@@ -57,8 +59,16 @@ def lanes(width: int, reducer: dict = spec.RMS_REDUCER) -> tuple[int, int]:
     if not supported(width):
         raise ValueError(f"norms_sm90 has no forward fold for width {width}")
     s, b = segment(width, reducer).S, reducer["block"]
-    ell = pow2_dividing(s // b, policy.lanes(reducer["accumulators"]))
+    ell = policy.segment_lanes(s, b, reducer["accumulators"])
     return ell, s // (b * ell)
+
+
+def threads(width: int, reducer: dict = spec.RMS_REDUCER) -> tuple[int, int, int]:
+    """``(L, K, A)`` of the kernels' chunk addressing (``csrc/plan.h::Lanes``): L threads of A chains each,
+    K chunks of 8 columns per thread; lane ``32q + t`` is chain q of thread t."""
+    ell, k = lanes(width, reducer)
+    t = min(ell, 32)
+    return t, ell * k // t, ell // t
 
 
 def members(width: int, lane: int, reducer: dict = spec.RMS_REDUCER) -> tuple[int, ...]:
@@ -90,4 +100,4 @@ def evaluate(x, reducer: dict = spec.RMS_REDUCER):
     return acc[:, 0]
 
 
-__all__ = ["HIDDEN_SHARDS", "evaluate", "lanes", "members", "pow2_dividing", "segment", "strides", "supported"]
+__all__ = ["HIDDEN_SHARDS", "evaluate", "lanes", "threads", "members", "pow2_dividing", "segment", "strides", "supported"]

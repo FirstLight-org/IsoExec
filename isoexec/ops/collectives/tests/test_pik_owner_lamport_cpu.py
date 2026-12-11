@@ -31,6 +31,8 @@ NORM_FWD = (pathlib.Path(importlib.import_module("isoexec.ops.norms.norms_sm90")
             / "fwd.cuh").read_text()
 NORM_COMMON = (pathlib.Path(importlib.import_module("isoexec.ops.norms.norms_sm90").__file__).parent / "csrc"
                / "common.cuh").read_text()
+NORM_PLAN = (pathlib.Path(importlib.import_module("isoexec.ops.norms.norms_sm90").__file__).parent / "csrc"
+             / "plan.h").read_text()
 
 
 def _fn_body(src: str, signature: str) -> str:
@@ -58,8 +60,8 @@ def test_tree_is_the_barrier_kernels_tree():
 
 def test_float_arithmetic_is_confined_to_the_tree_join_and_norm():
     assert "fma" not in CODE and "__fsub" not in CODE and "__hadd" not in CODE
-    # adds: tree (1), residual join (1), lane chain (1), butterfly (1), rstd eps (1), 1 + w (1)
-    assert CODE.count("__fadd_rn") == 6
+    # adds: tree (1), residual join (1), lane chain (1), chain fold (1), butterfly (1), rstd eps (1), 1 + w (1)
+    assert CODE.count("__fadd_rn") == 7
     # products: v*v in the chain, (v*rs)*g in the output
     assert CODE.count("__fmul_rn") == 3
     assert CODE.count("__fdiv_rn") == 1 and CODE.count("__frsqrt_rn") == 1
@@ -67,10 +69,10 @@ def test_float_arithmetic_is_confined_to_the_tree_join_and_norm():
     assert CODE.count("cvt.rn.bf16x2.f32") == 1 and "__float2bfloat16" not in CODE
     # the only floating '+' / '*' tokens on float values are the intrinsics above: no operator arithmetic on
     # floats in the reduction, join or norm code (integer index arithmetic is not checked here)
-    for fn in ("reduce8", "norm_row"):
+    for fn in ("reduce8", "norm_row", "norm_row_chains"):
         body = CODE[CODE.index(f"static void {fn}("):]
         body = body[: body.index("\n  }\n")]
-        for stmt in re.findall(r"(?:acc|x\[l\]|o\[j\]|g\[j\]|root\[l\])\s*[+*]?=[^;]*;", body):
+        for stmt in re.findall(r"(?:acc|ch\[[^]]*\]|x\[l\]|o\[j\]|g\[j\]|root\[l\])\s*[+*]?=[^;]*;", body):
             assert re.search(r"__f(add|mul)_rn|tree<", stmt) or "=" in stmt and "+" not in stmt.split("=", 1)[1], stmt
 
 
@@ -81,9 +83,21 @@ def test_epilogue_is_rms_fwd_program():
     # norms_sm90/tests/test_gated_all_gates_gpu.py re-checks every special class)
     assert "hp[k] = join8(hp[k], ra[k]);" in ref and 'asm("add.rn.bf16x2 %0, %1, %2;"' in NORM_FWD
     assert "x[l] = __fadd_rn(x[l], r8[l]);" in CODE
-    # lane chain over k ascending, j ascending, on the widened bf16 h
-    assert "acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));" in ref
-    assert "acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));" in CODE
+    # lane chains over k ascending, j ascending, on the widened bf16 h: chunk k feeds chain k % A (recipe v2;
+    # norm_row's chunk k0 + i with k0 a multiple of kB, itself a multiple of A, feeds chain i % A)
+    assert "ch[k % A] = __fadd_rn(ch[k % A], __fmul_rn(v[j], v[j]));" in ref
+    assert "ch[i % A] = __fadd_rn(ch[i % A], __fmul_rn(v[j], v[j]));" in CODE
+    assert "static constexpr int kB = 8;" in CODE and 'static_assert(kB % A == 0' in CODE
+    # chains per thread: the largest power of two <= 4 dividing K, as norms_sm90's plan.h::fwd_chains (cap 128)
+    assert "if (K % 4 == 0) norm_row_chains<4>(a, src, row, lane, K);" in CODE
+    assert "else if (K % 2 == 0) norm_row_chains<2>(a, src, row, lane, K);" in CODE
+    assert "cap >= 128 && K % 4 == 0 ? 4 : cap >= 64 && K % 2 == 0 ? 2 : 1" in NORM_PLAN
+    assert "constexpr int kRmsAccumulators = 128;" in NORM_PLAN
+    # the chains merged as the butterfly's strides >= 32: acc[q] = add.rn(acc[q], acc[q + s]), s = A/2 .. 1
+    chains = _fn_body(NORM_FWD, "__device__ __forceinline__ float chains_fold(")
+    assert "acc[q] = __fadd_rn(acc[q], acc[q + s]);" in chains and "for (int s = A >> 1; s > 0; s >>= 1)" in chains
+    assert "for (int q = 0; q < s; ++q) ch[q] = __fadd_rn(ch[q], ch[q + s]);" in CODE
+    assert "for (int s = A >> 1; s > 0; s >>= 1)" in CODE
     # butterfly over 32 lanes, stage offsets L/2 .. 1
     fold = _fn_body(NORM_COMMON, "__device__ __forceinline__ float warp_fold(")
     assert "acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, s));" in fold

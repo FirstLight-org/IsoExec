@@ -7,9 +7,7 @@ configurations cannot fall back to a different norm implementation.
 
 from __future__ import annotations
 
-RMS_IMPL = "sm90_rms_v1"
-GATED_IMPL = "sm90_gated_v1"
-ADD_RMS_IMPL = "sm90_add_rms_v1"
+from isoexec.ops.norms.norms_sm90.spec import ADD_RMS_IMPL, GATED_IMPL, RMS_IMPL
 RMS_STAGES = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
 
 
@@ -27,7 +25,7 @@ def add_rms(zero_centered: bool):
     """Fused residual join + ``norms.rms.*``: ``fn(x, residual, w, eps) -> (y, h)``.
 
     ``h = residual + x`` is the bf16 residual stream (one fp32 add, one RNE round -- what ``aten.add`` on
-    two bf16 tensors computes) and ``y`` is recipe v1 on ``h``: bit-identical to the unfused
+    two bf16 tensors computes) and ``y`` is recipe v2 on ``h``: bit-identical to the unfused
     ``h = residual + x; y = rms(h)``. Backward is the unfused program's backward, op for op: the
     norm's own backward kernel on ``h`` (same rstd, same bands), then the gradient reaching ``h`` from
     its other users added in bf16 exactly as autograd accumulates it, passed through to both addends.

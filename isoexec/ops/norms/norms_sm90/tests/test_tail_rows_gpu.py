@@ -19,6 +19,7 @@ import torch
 from isoexec.ops._testing import bitwise_equal
 from isoexec.ops.norms.norms_sm90 import ops as O
 from isoexec.ops.norms.norms_sm90 import reference as R
+from isoexec.ops.norms.norms_sm90 import reference_v2 as R2
 from isoexec.ops.norms.norms_sm90._extension import extension
 
 pytestmark = pytest.mark.skipif(
@@ -37,8 +38,8 @@ def test_rms_tail_rows(n, m):
     with torch.no_grad():
         y = O.rms_norm(x[:m], w, EPS, True)
         ay, h = O.add_rms_norm(x[:m], r[:m], w, EPS, True)
-    assert bitwise_equal(y, R.rms_norm(x[:m], w, EPS, True))
-    want_y, want_h = R.add_rms_norm(x[:m], r[:m], w, EPS, True)
+    assert bitwise_equal(y, R2.rms_norm(x[:m], w, EPS, True))
+    want_y, want_h = R2.add_rms_norm(x[:m], r[:m], w, EPS, True)
     assert bitwise_equal(ay, want_y) and bitwise_equal(h, want_h)
     # a row does not depend on whether it is the last (clamped-onto) row of a launch
     with torch.no_grad():

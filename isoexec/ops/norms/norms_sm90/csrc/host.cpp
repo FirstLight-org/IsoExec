@@ -323,14 +323,15 @@ std::tuple<Tensor, Tensor, Tensor> raw_gated_bwd(const Tensor &dy, const Tensor 
 
 std::tuple<int, int, int, int> recipe(int64_t n) {
   Lanes f = fwd_lanes(n), b = bwd_lanes(n);
-  return {f.L, f.K, b.L, b.K};
+  return {f.L * f.A, f.K / f.A, b.L, b.K}; // the fold's lanes L * A and leaves per lane K / A
 }
 
 } // namespace norms_sm90
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using namespace norms_sm90;
-  m.attr("RECIPE_VERSION") = 1;
+  m.attr("RECIPE_VERSION") = 2;
+  m.attr("GATED_RECIPE_VERSION") = 1;
   m.def("rms_norm", &rms_norm, py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("zero_centered"));
   m.def("add_rms_norm", &add_rms_norm, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("eps"),
         py::arg("zero_centered"));
@@ -343,7 +344,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("raw_gated_bwd", &raw_gated_bwd);
   m.def("recipe", &recipe);
   m.def("fwd_supported", &fwd_supported);
-  // Execution plan only (tests/benchmarks): 0 measured plan, 1 narrow, 2 wide, 3 staged. Returns the old value.
+  // Execution plan only (tests/benchmarks): 0 measured plan, 1 narrow, 2 wide, 3 staged, 4 quad. Returns the old value.
   m.def("set_gated_rows", [](int v) { int old = gated_rows_override(); gated_rows_override() = v; return old; });
   m.def("set_gated_once", [](int v) { int old = gated_once_override(); gated_once_override() = v; return old; });
   m.def("set_fwd_plan", [](int v) { int old = fwd_plan_override(); fwd_plan_override() = v; return old; });

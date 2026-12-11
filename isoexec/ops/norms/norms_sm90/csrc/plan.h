@@ -8,59 +8,79 @@
 
 namespace norms_sm90 {
 
-// RECIPE v1 (forward): lanes per row L and chunks per lane K are a function of N only.
-// Changing this table changes the arithmetic and requires a recipe version bump.
+// RECIPE (forward): the numerical schedule of isoexec/ops/schedule_policy.py::NORMS_SM90. Lv interleaved
+// lanes = the largest power of two <= policy.lanes(accumulators) dividing N / 8 (one segment per row), run as
+// L threads of A chains (Lv = L * A) over K chunks of 8 columns per thread. RMSNorm and add + RMSNorm
+// (recipe v2): 128 accumulators, so Lv = 128 at N % 1024 == 0, 64 at N % 1024 == 512, 32 at
+// N % 512 == 256;
+// the gated out-norm (recipe v1): 32 accumulators. N = 128 and 384 give 16 lanes under both. Changing this
+// changes the arithmetic and requires a recipe version bump.
 struct Lanes {
-  int L, K;
+  int L, K, A;
 };
 
 inline bool fwd_supported(int64_t n) { return n > 0 && (n % 256 == 0 || n == 128 || n == 384); }
 
-inline Lanes fwd_lanes(int64_t n) {
+// Chains per thread for K chunks of a 32-thread row: Lv / 32 = the largest power of two <= cap / 32 dividing K.
+constexpr int fwd_chains(int K, int cap) { return cap >= 128 && K % 4 == 0 ? 4 : cap >= 64 && K % 2 == 0 ? 2 : 1; }
+
+inline Lanes fold_lanes(int64_t n, int cap) {
   if (n % 256 == 0)
-    return {32, int(n / 256)};
+    return {32, int(n / 256), fwd_chains(int(n / 256), cap)};
   TORCH_CHECK(n == 128 || n == 384, "norms_sm90: unsupported width ", n,
-              " (forward recipe v1 covers N % 256 == 0, 128 and 384)");
-  return {16, int(n / 128)};
+              " (the forward recipes cover N % 256 == 0, 128 and 384)");
+  return {16, int(n / 128), 1};
 }
+
+// RMSNorm and fused add + RMSNorm (recipe v2): policy.lanes(128).
+constexpr int kRmsAccumulators = 128;
+inline Lanes fwd_lanes(int64_t n) { return fold_lanes(n, kRmsAccumulators); }
+// Gated out-norm (recipe v1): policy.lanes(32).
+constexpr int kGatedAccumulators = 32;
+inline Lanes gated_lanes(int64_t n) { return fold_lanes(n, kGatedAccumulators); }
 
 // Backward lanes: a shape-dependent execution choice; fixed for identical inputs.
 inline Lanes bwd_lanes(int64_t n) {
   if (n % 1024 == 0)
-    return {128, int(n / 1024)};
+    return {128, int(n / 1024), 1};
   if (n % 256 == 0)
-    return {32, int(n / 256)};
+    return {32, int(n / 256), 1};
   TORCH_CHECK(n == 128 || n == 384, "norms_sm90: unsupported width ", n);
-  return {16, int(n / 128)};
+  return {16, int(n / 128), 1};
 }
 
 // EXECUTION PLAN (forward): threads per CTA (rows per block = threads / L). Never enters the
 // arithmetic. Narrow rows pack 8 rows into a 128-thread CTA once there are enough of them.
 inline int fwd_threads(Lanes l, int64_t rows) { return l.L >= 32 || rows < 256 ? 32 : 128; }
 
-// EXECUTION PLAN (forward, L = 32, K >= 4): which kernel runs a row. Never enters the arithmetic --
-// all three run the same lane chains on the same values in the same order (fwd.cuh).
-//   Narrow  one row per warp (rms_fwd), many rows of a moderate width;
+// EXECUTION PLAN (forward): which kernel runs a row. Never enters the arithmetic -- all of them run the same
+// lane chains on the same values in the same order (fwd.cuh).
+//   Quad    A = 4 (Lv = 128): one row per 4-warp CTA, warp q runs chain q on its own chunks, one barrier
+//           (rms_fwd_quad). Measured on H100 (section51 norms bench, 2026-12-11) the fastest at hidden 2048
+//           and 5120 from 64 rows to 16k rows (decode 5120 x 80: 2.34 us vs 2.72 for v1's best plan).
+//   Narrow  one row per warp, its threads running all A chains (rms_fwd), many rows of a moderate width;
 //   Wide    one row per 4-warp CTA, one warp folds the whole row as it arrives while the others join,
-//           store and normalize their chunks (rms_fwd_wide): the latency plan for few rows;
+//           store and normalize their chunks (rms_fwd_wide): the latency plan for few rows at A < 4;
 //   Staged  one row per 4-warp CTA, each operand read once, squares staged in shared memory
-//           (rms_fwd_staged): the bandwidth plan for many wide rows.
-// The thresholds are measured on H100 (section51 norms bench, 2026-12-10): at K = 8 (hidden 2048) Wide
-// beats Narrow through 1024 rows with the residual join and 2048 without; at K >= 16 (hidden 4096/5120)
-// Wide through 1024 rows, Staged above. ``fwd_plan_override`` forces one plan (tests and benchmarks:
-// 1 narrow, 2 wide, 3 staged).
-enum class Plan { Narrow, Wide, Staged };
+//           (rms_fwd_staged): the bandwidth plan for many wide rows at A < 4.
+// At A < 4 the thresholds are v1's (measured 2026-12-10): K = 8 Wide through 1024 rows with the residual
+// join and 4096 without; K >= 16 Wide through 1024 rows, Staged above. ``fwd_plan_override`` forces one plan
+// (tests and benchmarks: 1 narrow, 2 wide, 3 staged, 4 quad where A = 4).
+enum class Plan { Narrow, Wide, Staged, Quad };
 inline int &fwd_plan_override() { static int v = 0; return v; }
-inline Plan fwd_plan(int64_t rows, int K, bool res = false) {
+inline Plan fwd_plan(int64_t rows, int K, int A, bool res = false) {
   switch (fwd_plan_override()) {
   case 1: return Plan::Narrow;
-  case 2: return Plan::Wide;
-  case 3: return Plan::Staged;
+  case 2: if (K >= 4) return Plan::Wide; break;
+  case 3: if (K >= 4) return Plan::Staged; break;
+  case 4: if (A == 4) return Plan::Quad; break;
   default: break;
   }
+  if (A == 4)
+    return Plan::Quad;
   if (K < 4)
     return Plan::Narrow;
-  if (K <= 8) // hidden 2048 (K = 8): Wide wins through 1024 rows with the residual join, 2048 without
+  if (K <= 8)
     return rows <= (res ? 1024 : 4096) ? Plan::Wide : Plan::Narrow;
   return rows <= 1024 ? Plan::Wide : Plan::Staged;
 }
