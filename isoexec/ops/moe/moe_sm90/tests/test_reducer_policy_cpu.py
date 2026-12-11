@@ -26,5 +26,30 @@ def test_ksum_is_rule2_chain_in_ascending_expert_order():
     assert spec.KSUM_REDUCER["order"] == spec.SM90_COMBINE_ORDER == "ascending_expert_then_slot"
 
 
+def test_router_normaliser_is_rule2_chain_in_ascending_expert_id():
+    """Both sides' normaliser is renorm_selected's id-ordered chain; the old selection-order tree is not."""
+    import torch
+
+    from isoexec.ops.moe.eager import renorm_selected
+
+    s = spec.ksum_policy()
+    assert (s.S, s.G, s.merge) == (1, None, "chain")
+    assert spec.ROUTER_NORM_REDUCER == {"rule": 2, "order": "ascending_expert", "accumulator": "fp32"}
+    g = torch.Generator().manual_seed(5)
+    logits = torch.randn(2048, 256, generator=g) * 3
+    vals, idx = torch.topk(logits, 8, dim=1, sorted=True)
+    ex = torch.exp(vals - vals.amax(-1, keepdim=True))
+    want = []
+    for r in range(vals.size(0)):
+        acc = None
+        for j in sorted(range(8), key=lambda j: int(idx[r, j])):
+            acc = ex[r, j] if acc is None else acc + ex[r, j]
+        want.append(ex[r] / acc)
+    got = renorm_selected(vals, idx)
+    assert torch.equal(got, torch.stack(want))
+    tree = ex / ex.sum(-1, keepdim=True)  # the previous normaliser: a mutant this test must see
+    assert not torch.equal(got, tree)
+
+
 def test_policy_version_pinned():
     assert schedule_policy.VERSION == "7.4"

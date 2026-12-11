@@ -76,12 +76,52 @@ def _persistent_mm_installed() -> bool:
     return moe_batch_invariant._matmul_invariance_lib is not None
 
 
+def chain_sum_by_id_torch(ex: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """``((ex[id0] + ex[id1]) + ...) + ex[id_{k-1}]`` per row, ids ascending (plain torch; any device)."""
+    by_id = torch.gather(ex, -1, torch.argsort(idx, dim=-1))
+    s = by_id[..., 0]
+    for j in range(1, by_id.size(-1)):
+        s = s + by_id[..., j]
+    return s
+
+
+class _ChainSumById(torch.autograd.Function):
+    """The id-ordered chain sum. Forward: one fused kernel on SM90 CUDA (``moe_router_o2_kernel.chain_sum_by_id``),
+    else the torch chain; both are the same IEEE additions in the same order. Backward: d s / d ex_j = 1, the
+    incoming gradient broadcast over the k terms (what ``torch.sum``'s backward gives)."""
+
+    @staticmethod
+    def forward(ctx, ex, idx):
+        ctx.k = ex.size(-1)
+        fused = None
+        if ex.is_cuda and ex.dim() == 2 and ex.dtype == torch.float32:
+            from isoexec.ops.moe.moe_sm90.moe_router_o2_kernel import chain_sum_by_id
+
+            fused = chain_sum_by_id(ex, idx)
+        return fused if fused is not None else chain_sum_by_id_torch(ex, idx)
+
+    @staticmethod
+    def backward(ctx, g):
+        return g.unsqueeze(-1).expand(*g.shape, ctx.k), None
+
+
+def renorm_selected(vals: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """Softmax over the selected top-k scores with the policy's normaliser (schedule_policy rule 2: a sum over
+    data-selected coordinates is one FP32 chain from the first selected term in ascending expert ID):
+    ``ex = exp(vals - amax(vals))``, ``s = ((ex[id0] + ex[id1]) + ...) + ex[id_{k-1}]``, ``p = ex / s``.
+    The column order of ``vals``/``idx`` (selection order) is kept; only the sum's order is the id order.
+    Differentiable. The engine's fused O2 router computes the same bits."""
+    m = torch.amax(vals, dim=-1, keepdim=True)
+    ex = torch.exp(vals - m)
+    return ex / _ChainSumById.apply(ex, idx).unsqueeze(-1)
+
+
 def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_full: bool = True) -> RoutingResult:
-    """Select sorted top-k experts and normalize their scores using the trainer's softmax."""
+    """Select sorted top-k experts and normalize their scores with :func:`renorm_selected` (the policy chain)."""
     from isoexec.ops.mm.mm_batch_invariant import softmax_batch_invariant
 
     vals, idx = torch.topk(logits, k=spec.top_k, dim=1, sorted=True)
-    probs = softmax_batch_invariant(vals, -1, torch.float32)
+    probs = renorm_selected(vals, idx)
     full = softmax_batch_invariant(logits, -1, torch.float32) if want_scores_full else None
     return RoutingResult(indices=idx.to(torch.int32), probs=probs.contiguous(), scores_full=full)
 
@@ -159,6 +199,8 @@ def combine_fixed_order(routed: ExpertOutputs, shared: torch.Tensor | None) -> t
 
 __all__ = [
     "combine_fixed_order",
+    "chain_sum_by_id_torch",
+    "renorm_selected",
     "route_mechanics_megatron",
     "route_score_fp32",
     "shared_expert_gate_score",

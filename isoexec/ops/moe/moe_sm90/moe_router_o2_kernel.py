@@ -1,5 +1,6 @@
 """Fused engine routing and integer permute sort with pinned launch geometry and no FMA contraction.
-The softmax uses libdevice exp, non-FTZ RN division and a power-of-two reduction matching the eager recipe.
+The softmax uses libdevice exp, non-FTZ RN division and the policy's ascending-expert-ID FP32 chain for the
+normaliser (eager.renorm_selected, shared with the trainer).
 Expert membership and index/probability pairing match the eager router; tied-column order is deterministic
 but may differ, so consumers must be invariant to paired column permutations."""
 
@@ -37,9 +38,16 @@ def _next_pow2(n: int) -> int:
     return p
 
 
-# One warp and pinned power-of-two tiles preserve the validated softmax reduction tree.
-# Do not autotune: changing num_warps can change association; only the grid depends on T.
+# One warp per token. No bit depends on the launch geometry or on PACKED: max/min selection is order-free and
+# the normaliser is the policy's id-ordered chain. PACKED (one int64 max per round) has the shorter dependency
+# chain and wins while T fills less than a wave; the float max + min form issues fewer instructions and wins
+# once the kernel is throughput bound. The low key word holds 0xFFFF - column, so PACKED needs E <= 65536.
 _ROUTER_WARPS = 1
+_PACKED_MAX_T = int(os.environ.get("ISOEXEC_MOE_ROUTER_PACKED_MAX_T", "512"))
+
+
+def _router_packed(T: int, E: int) -> bool:
+    return T <= _PACKED_MAX_T and E <= 0x10000
 _SORT_WARPS = 4
 _SORT_BLOCK_T = 512
 
@@ -63,6 +71,7 @@ if HAVE_TRITON:
         K: tl.constexpr,
         BLOCK_E: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        PACKED: tl.constexpr,
         HAS_SCALE: tl.constexpr,
         EMIT_DENSE: tl.constexpr,
         EMIT_TOPK: tl.constexpr,
@@ -76,23 +85,47 @@ if HAVE_TRITON:
         # Map NaN to -inf so max/equality selection cannot return the out-of-range E sentinel.
         s = tl.where(s != s, float("-inf"), s)
 
-        live = cmask
         kar = tl.arange(0, BLOCK_K)
         vals = tl.full([BLOCK_K], float("-inf"), tl.float32)
         idxs = tl.zeros([BLOCK_K], tl.int32)
 
-        # Select descending score, then lowest expert index. Membership matches eager; tied-column positions may differ.
-        for j in tl.static_range(K):
-            cur = tl.where(live, s, float("-inf"))
-            best = tl.max(cur, axis=0)
-            eq = live & (cur == best)
-            bidx = tl.min(tl.where(eq, cols, E), axis=0)
-            # Belt and braces: unreachable after the NaN canonicalisation, kept so "the stored index
-            # is in [0, E)" is true by construction rather than by argument.
-            bidx = tl.minimum(bidx, E - 1)
-            vals = tl.where(kar == j, best, vals)
-            idxs = tl.where(kar == j, bidx, idxs)
-            live = live & (cols != bidx)
+        # Select descending score, then lowest expert index. Membership matches eager; tied-column positions may
+        # differ. Two spellings of the same selection; PACKED is a launch-geometry choice, not an arithmetic one.
+        if PACKED:
+            # Latency form (small T): ONE max per round over a packed int64 key. High word = the score's bits
+            # mapped to a signed int with the float order (b ^ ((b >> 31) & 0x7FFFFFFF)) after -0 -> +0 (x + 0.0,
+            # so -0 and +0 tie as under ==); low word = 0xFFFF - column (ties: the lowest column wins). Columns
+            # past E and already-selected ones hold INT64_MIN, below every score (-inf included). The selected
+            # score is decoded from the key: +0 where the row had -0, which no output can see (a score is used
+            # only as `vals - vmax`, and exp(+-0 - v), exp(v - +-0) are the same words for every v).
+            sk = s + 0.0
+            b = sk.to(tl.int32, bitcast=True)
+            okey = b ^ ((b >> 31) & 0x7FFFFFFF)
+            key = (okey.to(tl.int64) << 32) | (0xFFFF - cols).to(tl.int64)
+            key = tl.where(cmask, key, -9223372036854775807 - 1)
+            for j in tl.static_range(K):
+                top = tl.max(key, axis=0)
+                hi = (top >> 32).to(tl.int32)
+                best = (hi ^ ((hi >> 31) & 0x7FFFFFFF)).to(tl.float32, bitcast=True)
+                # in [0, E): a column past E never wins (INT64_MIN) while K <= E live columns remain
+                bidx = 0xFFFF - (top & 0xFFFF).to(tl.int32)
+                vals = tl.where(kar == j, best, vals)
+                idxs = tl.where(kar == j, bidx, idxs)
+                key = tl.where(cols == bidx, -9223372036854775807 - 1, key)
+        else:
+            # Throughput form (large T): float max, then the lowest live column equal to it.
+            live = cmask
+            for j in tl.static_range(K):
+                cur = tl.where(live, s, float("-inf"))
+                best = tl.max(cur, axis=0)
+                eq = live & (cur == best)
+                bidx = tl.min(tl.where(eq, cols, E), axis=0)
+                # Belt and braces: unreachable after the NaN canonicalisation, kept so "the stored index
+                # is in [0, E)" is true by construction rather than by argument.
+                bidx = tl.minimum(bidx, E - 1)
+                vals = tl.where(kar == j, best, vals)
+                idxs = tl.where(kar == j, bidx, idxs)
+                live = live & (cols != bidx)
 
         # ---- vllm softmax_batch_invariant over the K selected scores
         kmask = kar < K
@@ -101,10 +134,15 @@ if HAVE_TRITON:
         # libdevice.exp, NOT tl.exp: tl.exp lowers to ex2.approx and diverges from ATen.
         ex = libdevice.exp(vals - vmax)
         ex = tl.where(kmask, ex, 0.0)
-        # tl.sum over a power-of-two BLOCK_K in a single-warp program is the same butterfly (half-fold)
-        # tree torch.sum uses over a length-K contiguous last dim. _router_can_handle refuses
-        # non-power-of-two K, where the zero padding would re-associate.
-        ssum = tl.sum(ex, axis=0)
+        # Policy rule 2 (isoexec/ops/schedule_policy.py): a sum over data-selected coordinates is ONE FP32 chain
+        # from the first selected term in ASCENDING EXPERT ID: ssum = ((ex[id0] + ex[id1]) + ...) + ex[id_{K-1}].
+        # rank = the selected column's position in ascending id (ids are distinct), so step r adds the term of
+        # rank r. Each step's masked tl.sum has exactly one live term (x + 0 == x for every x, the others are
+        # +0), so it is a select, not a re-association. No multiply reaches the adds (no FMA contraction).
+        rank = tl.sum(((idxs[None, :] < idxs[:, None]) & kmask[None, :]).to(tl.int32), axis=1)
+        ssum = tl.sum(tl.where(kmask & (rank == 0), ex, 0.0), axis=0)
+        for r in tl.static_range(1, K):
+            ssum = ssum + tl.sum(tl.where(kmask & (rank == r), ex, 0.0), axis=0)
         # Neither `libdevice.div_rn` nor `/` is correct here -- see _div_rn_nonftz. `/` is an approximate
         # reciprocal; `div_rn` is correctly rounded but FLUSHES SUBNORMALS TO ZERO, which a
         # massive-activation router row produces routinely.
@@ -134,6 +172,26 @@ if HAVE_TRITON:
 
             tl.store(RPROBS + t * E + cols, dprob, mask=cmask)
             tl.store(RMAP + t * E + cols, dmap, mask=cmask)
+
+    @triton.jit
+    def _chain_by_id_kernel(EX, IDX, OUT, T, K: tl.constexpr, BLOCK_T: tl.constexpr):
+        """OUT[t] = ((EX[t, id0] + EX[t, id1]) + ...) + EX[t, id_{K-1}], ids ascending (the trainer's
+        normaliser; the router kernel's chain, standalone). Rank r's term is selected by a masked sum with
+        one non-+0 term (x + 0 == x)."""
+        rows = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+        rmask = rows < T
+        kar = tl.arange(0, K)
+        offs = rows.to(tl.int64)[:, None] * K + kar[None, :]
+        ex = tl.load(EX + offs, mask=rmask[:, None], other=0.0)
+        ids = tl.load(IDX + offs, mask=rmask[:, None], other=0).to(tl.int32)
+        rank = tl.zeros([BLOCK_T, K], tl.int32)
+        for i in tl.static_range(K):
+            idi = tl.sum(tl.where(kar[None, :] == i, ids, 0), axis=1)
+            rank += (idi[:, None] < ids).to(tl.int32)
+        acc = tl.sum(tl.where(rank == 0, ex, 0.0), axis=1)
+        for r in tl.static_range(1, K):
+            acc = acc + tl.sum(tl.where(rank == r, ex, 0.0), axis=1)
+        tl.store(OUT + rows, acc, mask=rmask)
 
     @triton.jit
     def _counts_kernel(RMAP, COUNTS, T, E, BLOCK_T: tl.constexpr):
@@ -259,6 +317,7 @@ def fused_router_dense(
         K=k,
         BLOCK_E=_next_pow2(E),
         BLOCK_K=k,
+        PACKED=_router_packed(T, E),
         HAS_SCALE=bool(scaling_factor),
         EMIT_DENSE=True,
         EMIT_TOPK=False,
@@ -297,6 +356,7 @@ def fused_router_topk(
         K=k,
         BLOCK_E=_next_pow2(E),
         BLOCK_K=k,
+        PACKED=_router_packed(T, E),
         HAS_SCALE=bool(scaling_factor),
         EMIT_DENSE=False,
         EMIT_TOPK=True,
@@ -304,6 +364,23 @@ def fused_router_topk(
         enable_fp_fusion=False,
     )
     return probs, idx
+
+
+@torch.no_grad()
+def chain_sum_by_id(ex: torch.Tensor, idx: torch.Tensor) -> Optional[torch.Tensor]:
+    """The id-ordered chain sum of each row of ``ex`` [T, k] fp32 (ids ``idx`` [T, k], distinct per row), or
+    None when the kernel does not apply (the caller runs the torch chain, the same additions)."""
+    if not HAVE_TRITON or ex.dim() != 2 or idx.shape != ex.shape or ex.dtype != torch.float32:
+        return None
+    T, k = ex.shape
+    if T == 0 or k > _MAX_K or k & (k - 1) or ex.device.type != "cuda":
+        return None
+    ex, idx = ex.contiguous(), idx.contiguous()
+    out = torch.empty(T, dtype=torch.float32, device=ex.device)
+    block = 128
+    _chain_by_id_kernel[(triton.cdiv(T, block),)](ex, idx, out, T, K=k, BLOCK_T=block, num_warps=4,
+                                                  enable_fp_fusion=False)
+    return out
 
 
 @torch.no_grad()
@@ -366,11 +443,10 @@ def permute_can_handle(routing_map: torch.Tensor, topk: int) -> bool:
 def ref_router_dense(logits, k, *, scaling_factor=None):
     """megatron's eager path, transcribed. Used by the gate and as the documented fallback."""
     T = logits.shape[0]
+    from isoexec.ops.moe.eager import renorm_selected
+
     scores, top_indices = torch.topk(logits, k=k, dim=1, sorted=True)
-    # vllm's softmax_batch_invariant, spelled out (the aten override is a python composition).
-    m = torch.amax(scores, dim=-1, keepdim=True)
-    ex = torch.exp(scores - m)
-    probs = ex / torch.sum(ex, dim=-1, keepdim=True)
+    probs = renorm_selected(scores, top_indices)
     if scaling_factor:
         probs = probs * scaling_factor
     probs = probs.type_as(logits)
@@ -389,10 +465,10 @@ def ref_router_topk(logits, k, *, scaling_factor=None):
     ``ops/moe/eager.route_mechanics_megatron`` computes, spelled out with vllm's
     ``softmax_batch_invariant`` decomposition (the aten override both runtimes install).
     """
+    from isoexec.ops.moe.eager import renorm_selected
+
     scores, top_indices = torch.topk(logits, k=k, dim=1, sorted=True)
-    m = torch.amax(scores, dim=-1, keepdim=True)
-    ex = torch.exp(scores - m)
-    probs = ex / torch.sum(ex, dim=-1, keepdim=True)
+    probs = renorm_selected(scores, top_indices)
     if scaling_factor:
         probs = probs * scaling_factor
     return probs.type_as(logits).contiguous(), top_indices.to(torch.int32)

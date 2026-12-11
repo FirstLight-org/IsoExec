@@ -82,6 +82,11 @@ FC2_REDUCER = {"rule": 3, "block": 16, "min_segment": None, "max_segments": None
 #: chain in ascending global expert ID (then route slot), the shared expert added after the chain, one final
 #: narrowing (``SM90_COMBINE_ORDER``).
 KSUM_REDUCER = {"rule": 2, "order": SM90_COMBINE_ORDER, "accumulator": "fp32", "shared": "after_chain"}
+#: The router's top-k softmax normaliser (sum of exp over the k selected experts): rule 2, one segment per
+#: selected expert, an FP32 chain from the first selected term in ascending expert ID. One definition for both
+#: sides: ``eager.renorm_selected`` (trainer, and the engine's fallback) and ``moe_router_o2_kernel`` (engine).
+ROUTER_NORM_ORDER = "ascending_expert"
+ROUTER_NORM_REDUCER = {"rule": 2, "order": ROUTER_NORM_ORDER, "accumulator": "fp32"}
 
 
 def fc2_policy(intermediate: int, d_max: int):
