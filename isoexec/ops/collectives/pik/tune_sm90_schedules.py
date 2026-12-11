@@ -68,6 +68,9 @@ def tune_shape(N, K, tp, leaves=8, ms=M_BUCKETS):
                 raise AssertionError(f"{s} differs from sm90seg at N={N} K_local={kl} m={m} M={M}")
             times[s] = round(_graph_us(lambda s=s, out=out: pg._dispatch(x, w, out, leaf_k, m, s, torch.float32)), 2)
         ok = {s: t for s, t in times.items() if isinstance(t, float)}
+        broken = {s: t for s, t in times.items() if isinstance(t, str) and "ModuleNotFoundError" in t}
+        if broken:
+            raise RuntimeError(f"candidates failed to import, the table would be meaningless: {broken}")
         best = min(ok, key=ok.get)
         key = pg.sm90_schedule_key(M, N, leaf_k, m, out_dtype, torch.float32)
         rows[key] = [best, times]
@@ -76,6 +79,11 @@ def tune_shape(N, K, tp, leaves=8, ms=M_BUCKETS):
 
 
 def main() -> None:
+    # The Triton schedules (fused / split*) import the vendored pik package as top-level ``pik``: bootstrap it as the
+    # engine does, or every candidate but sm90seg raises ModuleNotFoundError and the table degenerates to sm90seg.
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+
+    ensure_pik()
     ap = argparse.ArgumentParser()
     ap.add_argument("--sites", required=True, help="comma-separated NxK_full")
     ap.add_argument("--tps", default="1,2,4")
