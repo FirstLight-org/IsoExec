@@ -68,6 +68,8 @@ def _raw(M, N, dev, seed, rank):
 def _worker(rank, world, port, q):
     try:
         os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world))
+        # the kernel is checked at every size: lift the RS speed ceiling (the decline path is checked separately)
+        os.environ["ISOEXEC_PIK_OWNER_FLAT_RS_MAX_KB"] = str(1 << 30)
         torch.cuda.set_device(rank)
         dev = torch.device("cuda", rank)
         dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)
@@ -128,6 +130,14 @@ def _worker(rank, world, port, q):
                         sub = part[:k].contiguous().view(1, k, N)
                         check(f"{kind} {M}x{N} sub-batch {k}", owner.flat_all_reduce(sub, group, torch.bfloat16,
                                                                                       st=st), legacy[:k])
+        # RS speed ceiling: at or above cfg.rs_max the flat RS declines (None) and the caller's tree RS runs
+        cfg = owner.flat_state(st, group, dev)
+        keep, cfg.rs_max = cfg.rs_max, 16 * 2048 * 4
+        p16 = torch.zeros(16, 2048, device=dev)
+        check_none = owner.flat_reduce_scatter(p16, group, torch.bfloat16, st=st)
+        cfg.rs_max = keep
+        if check_none is not None:
+            raise AssertionError("flat RS at the ceiling did not decline")
         # CUDA graphs interleaved with eager calls of other sizes
         L = _leaves(512, 2048, dev, 7)
         part = _tree(L[rank * m:(rank + 1) * m]).contiguous().view(1, 512, 2048)

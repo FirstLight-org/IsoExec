@@ -1127,8 +1127,13 @@ _FLAT_EARLY = _env_on("ISOEXEC_PIK_OWNER_FLAT_EARLY", "0")  # PDL trigger after 
 _FLAT_BACKOFF = _env_int("ISOEXEC_PIK_OWNER_FLAT_BACKOFF_NS", 0)  # poll backoff (speed only)
 # One rank's wire bytes at or below which the one-shot branch runs (speed only; both branches, same bits).
 _FLAT_ONESHOT_BYTES = {2: 256 << 10, 4: 64 << 10, 8: 32 << 10, 16: 16 << 10}
+# One rank's wire bytes at or above which flat_reduce_scatter declines and the caller's tree_reduce_scatter runs
+# (speed only; same tree, same bits). H100 crossover, flat vs tree_reduce_scatter in one process (CUDA graphs,
+# 2026-12-10): TP2 flat 1.19x at 5.5 MB, 0.85x at 20 MB; TP4 0.96x at 4 MB, 0.84x at 8 MB, 0.50x at 160 MB.
+ENV_FLAT_RS_MAX_KB = "ISOEXEC_PIK_OWNER_FLAT_RS_MAX_KB"
+_FLAT_RS_MAX_BYTES = {2: 8 << 20, 4: 4 << 20, 8: 4 << 20, 16: 4 << 20}
 FLAT_COUNTS = {"calls": 0, "tiles": 0, "rs_calls": 0, "admitted": 0, "rejected": 0, "capture_skips": 0,
-               "oneshot": 0, "twoshot": 0}
+               "oneshot": 0, "twoshot": 0, "rs_declined": 0}
 
 
 def flat_enabled() -> bool:
@@ -1171,9 +1176,9 @@ class _FlatBuffers(_LamportBuffers):
 
 
 class _FlatCfg:
-    def __init__(self, on, gen, oneshot_bytes, blocks, threads, mc, pdl, bufs):
+    def __init__(self, on, gen, oneshot_bytes, blocks, threads, mc, pdl, bufs, rs_max=1 << 62):
         self.on, self.gen, self.oneshot_bytes, self.blocks, self.threads = on, gen, oneshot_bytes, blocks, threads
-        self.mc, self.pdl, self.bufs = mc, pdl, bufs
+        self.mc, self.pdl, self.bufs, self.rs_max = mc, pdl, bufs, rs_max
 
 
 def flat_state(st, group, device):
@@ -1196,17 +1201,19 @@ def flat_state(st, group, device):
     threads = threads if threads in (128, 256, 512) else 512
     want_mc = _env_int(ENV_FLAT_MC, 3 if world >= 4 else 0)  # bit 0 two-shot roots, bit 1 one-shot wire
     pdl = _env_on(ENV_PDL, "1")
-    mine = torch.tensor([int(flat_enabled()), gen, oneshot_bytes, threads, want_mc, int(pdl), blocks],
+    rsm = _env_int(ENV_FLAT_RS_MAX_KB, -1)
+    rs_max = rsm << 10 if rsm >= 0 else _FLAT_RS_MAX_BYTES.get(world, 4 << 20)
+    mine = torch.tensor([int(flat_enabled()), gen, oneshot_bytes, threads, want_mc, int(pdl), blocks, rs_max],
                         dtype=torch.int64, device=device)
     allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
     dist.all_gather_into_tensor(allv, mine, group=group)
     rows = allv.cpu().tolist()
-    same = all(r[:6] == rows[0][:6] for r in rows)
+    same = all(r[:6] == rows[0][:6] and r[7] == rows[0][7] for r in rows)
     on = same and bool(rows[0][0]) and world <= _MAX_WORLD and (world & (world - 1)) == 0
     if not same:
         _say(f"[ISOEXEC-PIK] owner flat all-reduce DISABLED for group {_group_key(group)}: ranks disagree on "
-             f"({ENV_FLAT}, {ENV_FLAT_GEN_MB}, {ENV_FLAT_ONESHOT_KB}, {ENV_FLAT_THREADS}, {ENV_FLAT_MC}, {ENV_PDL}) = "
-             f"{[r[:6] for r in rows]}; set them identically on every rank of a TP group.", warn=True)
+             f"({ENV_FLAT}, {ENV_FLAT_GEN_MB}, {ENV_FLAT_ONESHOT_KB}, {ENV_FLAT_THREADS}, {ENV_FLAT_MC}, {ENV_PDL}, "
+             f"{ENV_FLAT_RS_MAX_KB}) = {[r[:6] + r[7:] for r in rows]}; set them identically on every rank of a TP group.", warn=True)
     bufs = None
     mc = False
     if on:
@@ -1234,7 +1241,8 @@ def flat_state(st, group, device):
             mc = int(ok1) | (2 * int(ok2))
         if not on:
             bufs = None
-    cfg = _FlatCfg(on, gen, oneshot_bytes, min(r[6] for r in rows), int(rows[0][3]), mc, bool(rows[0][5]), bufs)
+    cfg = _FlatCfg(on, gen, oneshot_bytes, min(r[6] for r in rows), int(rows[0][3]), mc, bool(rows[0][5]), bufs,
+                   int(rows[0][7]))
     st.flat = cfg
     if on:
         _say(f"[ISOEXEC-PIK] owner flat all-reduce ENABLED for group {_group_key(group)} (world={world}, generation="
@@ -1378,6 +1386,9 @@ def flat_reduce_scatter(partial: torch.Tensor, group, root_dtype: torch.dtype, s
     st = st if st is not None else state(group, partial.device)
     cfg = flat_state(st, group, partial.device)
     if cfg is None:
+        return None
+    if n * partial.element_size() >= cfg.rs_max:  # rank-uniform: shape and the group-agreed ceiling
+        FLAT_COUNTS["rs_declined"] += 1
         return None
     rank = cfg.bufs.rank
     mode, tiles, ostride = _flat_plan(cfg, world, n, 1, partial.element_size(), _ELT[root_dtype], True)
