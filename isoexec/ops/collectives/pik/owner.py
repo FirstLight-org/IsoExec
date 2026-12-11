@@ -1125,6 +1125,7 @@ ENV_FLAT_THREADS = "ISOEXEC_PIK_OWNER_FLAT_THREADS"
 _FLAT_GEN_MB = 16
 _FLAT_EARLY = _env_on("ISOEXEC_PIK_OWNER_FLAT_EARLY", "0")  # PDL trigger after the push phase (speed only)
 _FLAT_BACKOFF = _env_int("ISOEXEC_PIK_OWNER_FLAT_BACKOFF_NS", 0)  # poll backoff (speed only)
+_FLAT_UNIFIED = _env_on("ISOEXEC_PIK_OWNER_FLAT_UNIFIED", "1")  # unified roles above the block cap (speed only)
 # One rank's wire bytes at or below which the one-shot branch runs (speed only; both branches, same bits).
 _FLAT_ONESHOT_BYTES = {2: 256 << 10, 4: 64 << 10, 8: 32 << 10, 16: 16 << 10}
 # One rank's wire bytes at or above which flat_reduce_scatter declines and the caller's tree_reduce_scatter runs
@@ -1296,6 +1297,11 @@ def _flat_geometry(cfg, mode: int, span: int, world: int) -> tuple[int, int, int
     threads = 128 if push + span <= 128 * cap else cfg.threads
     pb, rb = -(-push // threads), -(-span // threads)
     if pb + rb > cap:
+        # The work exceeds the cap: a split would starve one role (H100 TP4 two-shot 2-4 MB: 106 pusher vs 26
+        # reducer blocks). Unified roles: every block pushes its share, then reduces its share (pblocks == grid).
+        # TP4 T=256/512 x 2048: 18.6 -> 14.6 us, 28.0 -> 21.0 us; TP2 neutral (same bits).
+        if _FLAT_UNIFIED:
+            return cap, threads, cap
         pb = max(1, min(cap - 1, round(cap * push / (push + span))))
         rb = cap - pb
     return pb + rb, threads, pb

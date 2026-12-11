@@ -192,13 +192,18 @@ __global__ void __launch_bounds__(512) flat_kernel(const __grid_constant__ Args 
   pdl_wait();
   const unsigned long long call = __ldcg(a.ctl);
   const int gen = int(call % kGens);
-  // Two roles run concurrently (the whole grid is co-resident): blocks [0, pblocks) PUSH this rank's wire units and
-  // then gather the owners' roots; the other blocks REDUCE as the peers' units land. Pushers never wait, so the
-  // NVLink stream and the reduction overlap.
-  const bool pusher = int(blockIdx.x) < a.pblocks;
-  const int64_t tid = pusher ? int64_t(blockIdx.x) * blockDim.x + threadIdx.x
-                             : int64_t(blockIdx.x - a.pblocks) * blockDim.x + threadIdx.x;
-  const int64_t nth = int64_t(pusher ? a.pblocks : gridDim.x - a.pblocks) * blockDim.x;
+  // Two roles (the whole grid is co-resident): PUSH this rank's wire units (then gather the owners' roots) and
+  // REDUCE as the peers' units land. Split (pblocks < grid): blocks [0, pblocks) push, the others reduce,
+  // concurrently. Unified (pblocks == grid, chosen when the work exceeds the block cap, where a split starves one
+  // role): every block pushes its share, then reduces its share, then gathers. Pushes never wait, so no thread
+  // waits on a push that a waiting thread still owes: no deadlock in either layout.
+  const bool unified = a.pblocks >= int(gridDim.x);
+  const bool pusher = unified || int(blockIdx.x) < a.pblocks;
+  const bool reducer = unified || !pusher;
+  const int64_t tid = (unified || pusher) ? int64_t(blockIdx.x) * blockDim.x + threadIdx.x
+                                          : int64_t(blockIdx.x - a.pblocks) * blockDim.x + threadIdx.x;
+  const int64_t nth = unified ? int64_t(gridDim.x) * blockDim.x
+                              : int64_t(pusher ? a.pblocks : gridDim.x - a.pblocks) * blockDim.x;
   const int64_t span = MODE == 1 ? a.units : a.cu;            // units per sender slot
   const int64_t slot = span * C * UB;                          // bytes per sender slot
   char* rx = a.recv1[a.rank] + gen * a.gen1;
@@ -242,7 +247,7 @@ __global__ void __launch_bounds__(512) flat_kernel(const __grid_constant__ Args 
 
   // 3. Reduce: one-shot every unit, two-shot / RS the own range; two-shot pushes the root unit to every rank.
   char* r2 = a.recv2[a.rank] + gen * a.gen2;
-  if (!pusher)
+  if (reducer)
   for (int64_t i = tid; i < span; i += nth) {
     const int64_t rel = MODE == 1 ? i : int64_t(a.rank) * a.cu + i;
     if (MODE != 4 && rel >= a.units) continue;
@@ -454,7 +459,7 @@ void flat_allreduce(int64_t in_ptr, std::vector<int64_t> recv1, std::vector<int6
   a.rank = int(rank);
   a.mode = int(mode);
   a.early = early ? 1 : 0;
-  TORCH_CHECK(pblocks >= 1 && pblocks < blocks, "pik flat: pusher blocks must leave at least one reducer block");
+  TORCH_CHECK(pblocks >= 1 && pblocks <= blocks, "pik flat: pusher blocks (== blocks: unified roles)");
   a.pblocks = int(pblocks);
   a.backoff = unsigned(backoff);
   const at::cuda::OptionalCUDAGuard guard(out.device());
