@@ -443,7 +443,7 @@ void launch_gathered(const at::Tensor &x, const at::Tensor &w,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <class T, int R, int G, bool COALESCE, bool NARROW = false>
+template <class T, int R, int G, bool COALESCE, bool NARROW = false, int SUB = 1>
 void launch_single(const at::Tensor &x, const at::Tensor &w,
                    const at::Tensor &tiles, const at::Tensor &total,
                    const at::Tensor &p, at::Tensor &out) {
@@ -467,13 +467,13 @@ void launch_single(const at::Tensor &x, const at::Tensor &w,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS);
   constexpr int INPUT_BYTES = (R + 64 * G) * 64 * 2;
-  constexpr int OUTPUT_BYTES = R * 64 * G * 4;
+  constexpr int OUTPUT_BYTES = R * (64 * G + 8) * 4;
   constexpr int BYTES =
       COALESCE && OUTPUT_BYTES > INPUT_BYTES ? OUTPUT_BYTES : INPUT_BYTES;
-  auto kernel = single_leaf<T, R, G, COALESCE, NARROW>;
+  auto kernel = single_leaf<T, R, G, COALESCE, NARROW, SUB>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
-  kernel<<<tiles.size(0) * ((out.size(1) + 64 * G - 1) / (64 * G)), 128, BYTES,
+  kernel<<<tiles.size(0) * SUB * ((out.size(1) + 64 * G - 1) / (64 * G)), 128, BYTES,
            at::cuda::getCurrentCUDAStream()>>>(
       out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(),
       p.numel() ? p.data_ptr<float>() : nullptr, out.size(1), xm, wm);
@@ -486,6 +486,12 @@ void launch_fc2(const at::Tensor &x, const at::Tensor &w,
                 const at::Tensor &p, at::Tensor &out, int leaves) {
   // Single K64 root: no leaf pipeline is needed. Wider output tiles amortize
   // CTA setup; cooperative stores matter when a tile has many token rows.
+  if (leaves == 1 && x.size(1) == 64 && x.size(0) > w.size(0) * 64 &&
+      out.scalar_type() != at::kFloat) {
+    // 128-row plan tiles as two 64-row CTAs; the compact (operand-dtype) root of the ETP owner wire.
+    launch_single<T, 64, 2, true, true, 2>(x, w, tiles, total, p, out);
+    return;
+  }
   if (leaves == 1 && x.size(1) == 64 && x.size(0) <= w.size(0) * 64) {
     if (out.scalar_type() == at::kFloat) {
       if (x.size(0) <= w.size(0) * 16)

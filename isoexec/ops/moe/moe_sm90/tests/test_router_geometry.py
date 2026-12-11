@@ -1,7 +1,7 @@
 """The no-grad router's narrow launch geometry gives the trainer's router bits (engine == trainer).
 
 The trainer scores under grad through aten::mm (the batch-invariant persistent kernel, default geometry); the
-engine scores without grad and, for M <= ROUTER_NARROW_ROWS, launches the same kernel with 64 x 32 tiles. Same K
+engine scores without grad and launches the same kernel with ``eager.router_config``'s tiles. Same K
 chain per element, so the bits must agree for every M, and a row alone must equal itself inside any batch.
 """
 
@@ -35,14 +35,24 @@ def test_no_grad_router_equals_grad_router(experts, hidden, monkeypatch):
     real = bi.matmul_persistent
 
     def counted(a, b, bias=None, *, config=None):
-        narrow.append(config is bi.FP32_NARROW_CONFIG)
+        narrow.append(config is not None)
         return real(a, b, bias, config=config)
 
     monkeypatch.setattr(bi, "matmul_persistent", counted)
+    from isoexec.ops.moe import router_score
+
+    real_bf16a = router_score.router_score_bf16a
+
+    def counted_bf16a(x, w, config):
+        narrow.append(config is not None)
+        return real_bf16a(x, w, config)
+
+    monkeypatch.setattr(router_score, "router_score_bf16a", counted_bf16a)
 
     g = torch.Generator(device="cuda").manual_seed(experts + hidden)
     w = torch.randn(experts, hidden, device="cuda", generator=g) * 0.05
-    for m in (1, 2, 3, 17, 64, 100, 129, 512, 812, 1000, ROUTER_NARROW_ROWS, ROUTER_NARROW_ROWS + 1, 3000):
+    for m in (1, 2, 3, 17, 64, 100, 129, 256, 257, 512, 513, 812, 1000, ROUTER_NARROW_ROWS, ROUTER_NARROW_ROWS + 1,
+              3000, 10240, 12289, 16384):
         x = torch.randn(m, hidden, device="cuda", generator=g).bfloat16()
         with torch.no_grad():
             engine = route_score_fp32(x, w)
@@ -53,4 +63,4 @@ def test_no_grad_router_equals_grad_router(experts, hidden, monkeypatch):
         assert torch.equal(engine.view(torch.int32), trainer.detach().view(torch.int32)), m
         assert torch.equal(alone.view(torch.int32), engine[:1].view(torch.int32)), m
         assert torch.equal(again.view(torch.int32), engine.view(torch.int32)), m
-    assert sum(narrow) >= 3 * 11  # the narrow geometry served every no-grad call up to ROUTER_NARROW_ROWS
+    assert sum(narrow) >= 3 * 19  # router_config served every no-grad call
