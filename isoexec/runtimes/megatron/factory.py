@@ -141,9 +141,7 @@ def wrap_ddp_and_optimizer(
         from .grad_kernels import install_mixed_dtype_grad_kernels
 
         install_mixed_dtype_grad_kernels()
-    from isoexec.ops._dispatch import current_arch
-
-    if optimizer_config.optimizer_cpu_offload and current_arch() != "sm90":    # SM90 keeps main's optimizer build
+    if optimizer_config.optimizer_cpu_offload:
         require_uniform_cpu_capability()
     with leaf_fp32_optimizer_shards(optimizer_config.optimizer_cpu_offload):
         build_optimizer = optimizer_builder or get_megatron_optimizer
