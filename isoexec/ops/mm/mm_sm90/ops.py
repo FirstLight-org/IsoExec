@@ -357,7 +357,9 @@ def _large_node_plan(M: int, N: int, m: int, leaf_k: int) -> str | None:
     if m == 2:
         return "co_128x128_t1_f32@s4r0" if leaf_k >= 2048 else "co_128x128_t1_f32"
     if m == 4:
-        return "co_128x128_t2s1_f32@s4r0"
+        # both tree levels in registers (no stash round trip; the carry loop unrolls, see the mainloop): TP2
+        # 27b o/down 0.76-0.89 -> 0.87-0.95 of cuBLAS bf16 (H100 2026-12-11)
+        return "co_128x128_t2_f32@s8r0" if leaf_k >= 2048 else "co_128x128_t2_f32@s4r0"
     return None
 
 
@@ -463,7 +465,16 @@ def choose_root_config(M: int, N: int, m: int, K: int) -> str | None:
     if M < 384:
         # a few 128-row tiles: eight independent leaf launches keep the machine busy; their planes are small
         return SPLIT_PREFIX + ("co_128x128_f32" if M > 64 else "ws_64x64_f32")
-    return "co_128x128_t3s2@s4r0" if _tiles2(M, N, 128, 128) >= seg.H100_SM_COUNT * 2 else "co_128x128_t3s2"
+    if M < LARGE_M:
+        return "co_128x128_t3s2@s4r0" if _tiles2(M, N, 128, 128) >= seg.H100_SM_COUNT * 2 else "co_128x128_t3s2"
+    if leaf_k <= 64:
+        # one K block per leaf: eight segment ends per tile; a 128x64 tile keeps all three levels in registers
+        # (TP1 shared fc2, K 512: 0.32 -> 0.43-0.46 of cuBLAS bf16, H100 2026-12-11)
+        return "co_128x64_t3"
+    if leaf_k >= 2048:
+        return "co_128x128_t3s2@s4r0"
+    # two register levels, the top one stashed (TP1 out_proj, K 4096: 0.68-0.70 -> 0.76)
+    return "co_128x128_t3s1@s2r0"
 
 
 def leaf_root(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, *,

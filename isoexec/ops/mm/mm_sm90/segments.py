@@ -234,6 +234,9 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "pp_128x128_f32": ConfigSpec(128, 128, 1, 1, "pingpong", 1, 0),
     "pp_64x256_f32": ConfigSpec(64, 256, 1, 1, "pingpong", 1, 0),
     "pp_128x128_c2_f32": ConfigSpec(128, 128, 2, 1, "pingpong", 1, 0),
+    "co_128x128_t3s1": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3, 0, 1),
+    "co_128x128_t3": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3),
+    "co_128x128_t2_f32": ConfigSpec(128, 128, 1, 1, "cooperative", 1, 2),
 }
 
 

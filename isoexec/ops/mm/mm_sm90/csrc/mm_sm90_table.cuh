@@ -105,7 +105,10 @@
 #define ISOEXEC_MM_SM90_TU15(X)                                                 \
   X(pp_128x128_f32, 128, 128, 1, 1, PP, float, 1, 0, 0, 0, 0)                   \
   X(pp_64x256_f32, 64, 256, 1, 1, PP, float, 1, 0, 0, 0, 0)                     \
-  X(pp_128x128_c2_f32, 128, 128, 2, 1, PP, float, 1, 0, 0, 0, 0)
+  X(pp_128x128_c2_f32, 128, 128, 2, 1, PP, float, 1, 0, 0, 0, 0)                \
+  X(co_128x128_t3s1, 128, 128, 1, 1, CO, cutlass::bfloat16_t, 0, 3, 0, 0, 1)    \
+  X(co_128x128_t3, 128, 128, 1, 1, CO, cutlass::bfloat16_t, 0, 3, 0, 0, 0)      \
+  X(co_128x128_t2_f32, 128, 128, 1, 1, CO, float, 1, 2, 0, 0, 0)
 
 #define ISOEXEC_MM_SM90_NTU 16
 

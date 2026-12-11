@@ -164,10 +164,14 @@ struct SegTreeMainloop : Base {
             if (mainloop_params.round_leaf) {
               round_bf16(accum);
             }
-            // carry: while level l is occupied, accum = stack[l] + accum (lower indices on the left)
+            // carry: while level l is occupied, accum = stack[l] + accum (lower indices on the left).
+            // No early exit: a `break` keeps nvcc from unrolling, which puts the register levels in local
+            // memory (dynamic index); `carrying` turns the rest of the unrolled levels off instead.
+            bool carrying = true;
             CUTLASS_PRAGMA_UNROLL
             for (int l = 0; l < kLevels; ++l) {
-              if (filled & (1u << l)) {
+              if (!carrying) {
+              } else if (filled & (1u << l)) {
                 if (l < RegLevels) {
                   Tensor slot = stack(l, _);
                   CUTLASS_PRAGMA_UNROLL
@@ -205,7 +209,7 @@ struct SegTreeMainloop : Base {
                   }
                   filled |= (1u << l);
                 }
-                break;
+                carrying = false;
               }
             }
           }
