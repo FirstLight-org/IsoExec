@@ -165,6 +165,11 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         if sequence_parallel and cfg.tensor_model_parallel_size < 2:
             raise ValueError("sequence_parallel=true needs tensor_model_parallel_size >= 2")
         install_trainer_process(path, source=source, raw_config=raw, deterministic_attention_backward=deterministic)
+        if deterministic:
+            # use_deterministic_algorithms(True) (set by the install above) also fills every torch.empty with
+            # NaN/max values, 55-177 us per call at 16k rows. The fill does not make correct code more
+            # deterministic; an uninitialized read would still show up as a bitwise difference between runs.
+            torch.utils.deterministic.fill_uninitialized_memory = False
         training = not cfg.forward_only
         model = build_model(
             source, raw, checkpoint_path=path, training=training,
