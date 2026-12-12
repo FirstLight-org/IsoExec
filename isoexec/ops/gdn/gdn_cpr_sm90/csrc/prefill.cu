@@ -56,6 +56,9 @@ __global__ __launch_bounds__(PLAN_THREADS) void plan_kernel(const __grid_constan
       if (len < 0) __trap();
       const int si = p.slot_in_of(n);
       const int pos = si >= 0 ? *p.st.pos(si, 0) : 0;
+      // trainer mode (the backward's tensors) continues a state only at a chunk boundary: the saves are
+      // laid out in FLA's chunks, anchored at the call's first token (context-parallel hand-off, cp.py)
+      if (p.sv.kn && (pos & (gdn_cpr::C - 1))) __trap();
       p.pos[n] = pos;
       nch = gdn_cpr::chunks_of(len, pos & (gdn_cpr::C - 1));
     }
@@ -196,7 +199,9 @@ void gdn_cpr_prefill(const at::Tensor &q, const at::Tensor &k, const at::Tensor 
   p.zeros = sequential ? nullptr : reinterpret_cast<uint16_t *>(w + o_zero);
   p.order = reinterpret_cast<int *>(w + o_order);
   if (!save.empty()) {   // trainer mode (ops.trainer_forward): qn, kn, q_rstd, k_rstd, v, A, w, h, v_new
-    TORCH_CHECK(save.size() == 9 && !stateful, "gdn_cpr_sm90: the backward's tensors need a stateless call");
+    // A stateful trainer call (the context-parallel hand-off) must start every sequence at a chunk boundary
+    // (input position = 0 mod 64); the plan traps otherwise.
+    TORCH_CHECK(save.size() == 9, "gdn_cpr_sm90: the backward's tensors are nine tensors");
     for (const auto &t : save) TORCH_CHECK(t.is_cuda() && t.is_contiguous(), "gdn_cpr_sm90: save tensors: contiguous CUDA");
     // an empty tensor: not saved (w, h, v_new are optional together: the backward then recomputes them)
     auto b16 = [&](int i) { return save[i].numel() ? static_cast<uint16_t *>(save[i].data_ptr()) : nullptr; };

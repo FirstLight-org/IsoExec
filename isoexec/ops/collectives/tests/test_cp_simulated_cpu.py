@@ -210,3 +210,179 @@ def test_missing_plan_refuses():
     q = torch.zeros(4, HQ, D)
     with pytest.raises(CpPlanError, match="no contiguous CP plan"):
         core(q, q[:, :HK], q[:, :HK], torch.tensor([0, 4], dtype=torch.int32), 4, 1.0)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A chunked core's hand-off contract (the sm90 CPR core's shape: a two-part state, chunk-aligned cuts, host
+# boundaries), on the reference recurrence. The production CPR core is ops/gdn/gdn_cpr_sm90/tests/test_cp_handoff_gpu.py.
+# ---------------------------------------------------------------------------------------------------------------
+CHUNK = 4
+
+
+def chunked_ref_stateful(q, k, v, alpha, beta, A_log, dt_bias, *, cu_seqlens, lengths, h0=None, want_last=False,
+                         cu_seqlens_cpu=None):
+    """``ref_gdn_core_stateful`` behind CPR's contract: state ``[2, hv, dv, dk]`` (two copies of one state: the
+    forward reads half 0, half 1 is what a backward chain would read), cuts at multiples of CHUNK, and the plan's
+    host boundaries handed in."""
+    assert cu_seqlens_cpu is not None and cu_seqlens_cpu.device.type == "cpu"
+    assert [b - a for a, b in zip(cu_seqlens_cpu.tolist(), cu_seqlens_cpu.tolist()[1:])] == list(lengths)
+    o, last = ref_gdn_core_stateful(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens=cu_seqlens, lengths=lengths,
+                                    h0=None if h0 is None else h0[0], want_last=want_last)
+    return o, (torch.stack((last, last)) if want_last else None)
+
+
+chunked_ref_stateful.state_shape = lambda q, v: (2, v.shape[-2], v.shape[-1], q.shape[-1])
+chunked_ref_stateful.cut_alignment = CHUNK
+chunked_ref_stateful.takes_host_boundaries = True
+
+
+def _chunked_gdn(world: World, q, k, v, a, b, A_log, dt_bias, dout):
+    cores = [make_cp_gdn_core(chunked_ref_stateful, transport_factory=world.transport(r), cp=world.cp, rank=r,
+                              site="layer.gdn.core") for r in range(world.cp)]
+    leaves = [[t[world.rows(r)].detach().clone().requires_grad_(True) for t in (q, k, v, a, b)]
+              for r in range(world.cp)]
+    params = [A_log.detach().clone().requires_grad_(True), dt_bias.detach().clone().requires_grad_(True)]
+    outs = [cores[r](*leaves[r], *params, world.cus[r]) for r in range(world.cp)]
+    for r in reversed(range(world.cp)):
+        torch.autograd.backward(outs[r], dout[world.rows(r)])
+    return torch.cat([o.detach() for o in outs]), [torch.cat([lv[i].grad for lv in leaves]) for i in range(5)]
+
+
+def _chunked_cu(cp, seed, tp=1):
+    from isoexec.integrations.verl.thd import padded_lengths
+
+    rng = random.Random(seed)
+    lengths = [rng.randint(1, 23) for _ in range(rng.randint(2, 5))]
+    lengths[rng.randrange(len(lengths))] = rng.randint(30, 70)  # spans several ranks
+    cu = [0]
+    for n in padded_lengths(lengths, tp=tp, cp=cp, cut_align=CHUNK):
+        cu.append(cu[-1] + n)
+    return cu
+
+
+def _qkv_inputs(total, seed):
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randn(total, GK, DK, generator=g), torch.randn(total, GK, DK, generator=g),
+            torch.randn(total, GV, DV, generator=g), torch.randn(total, GV, generator=g),
+            torch.randn(total, GV, generator=g), torch.randn(GV, generator=g) * 0.3,
+            torch.randn(GV, generator=g) * 0.3, torch.randn(total, GV, DV, generator=g))
+
+
+@pytest.mark.parametrize("cp", [2, 3, 4, 8])
+def test_chunked_core_hand_off_at_aligned_cuts(cp):
+    cu = _chunked_cu(cp, seed=200 + cp)
+    inputs = _qkv_inputs(cu[-1], seed=cp)
+    ref_out, ref_grads = _chunked_gdn(World(cu, 1), *inputs)
+    out, grads = _chunked_gdn(World(cu, cp), *inputs)
+    assert torch.equal(out, ref_out)
+    _close(grads, ref_grads)
+
+
+def test_chunked_core_refuses_a_mid_chunk_cut():
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+
+    cu = [0, 10]  # cp=2 cuts at offset 5, not a multiple of CHUNK
+    with pytest.raises(CpPlanError, match=f"multiple of {CHUNK} tokens"):
+        _chunked_gdn(World(cu, 2), *_qkv_inputs(cu[-1], seed=0))
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+@pytest.mark.parametrize("cp", [2, 3, 4, 8])
+@pytest.mark.parametrize("align", [1, 4, 64])
+def test_padding_puts_every_cut_on_the_alignment(tp, cp, align):
+    """verl's packing with ``cut_align``: every sequence a multiple of lcm(tp*cp, align), the stream of cp*align
+    and tp*cp, so every rank boundary is a sequence start or an aligned in-sequence offset; no real row moves."""
+    import math
+
+    from isoexec.integrations.verl.thd import padded_lengths
+    from isoexec.ops.collectives.cp_contiguous import ContiguousPlan
+    from isoexec.ops.gdn.cp import require_aligned_cuts
+
+    rng = random.Random(tp * 100 + cp * 10 + align)
+    for _ in range(20):
+        lengths = [rng.randint(1, 300) for _ in range(rng.randint(1, 6))]
+        padded = padded_lengths(lengths, tp=tp, cp=cp, cut_align=align)
+        assert all(p >= n for p, n in zip(padded, lengths))
+        assert all(p % math.lcm(tp * cp, align) == 0 for p in padded[:-1])
+        assert sum(padded) % (tp * cp) == 0 and sum(padded) % (cp * align) == 0
+        if align == 1:
+            assert padded == [n + (-n) % (tp * cp) for n in lengths]  # unchanged for the recurrent core
+        cu = [0]
+        for n in padded:
+            cu.append(cu[-1] + n)
+        for rank in range(cp):
+            require_aligned_cuts(ContiguousPlan.build(cu, cp, rank), align, site="test")
+
+
+# --------------------------------------------------------------------------- conv input gradient, exact -----
+
+def _conv_only(world: World, x, w, dout, *, mode=None):
+    """The conv-tail hand-off alone: returns (y, dx, dw)."""
+    from isoexec.ops.gdn.cp import make_cp_conv as mk
+
+    convs = [mk(tap_conv, transport_factory=world.transport(r), cp=world.cp, rank=r, site="layer.gdn.conv")
+             for r in range(world.cp)]
+    leaves = [x[world.rows(r)].detach().clone().requires_grad_(True) for r in range(world.cp)]
+    wp = w.detach().clone().requires_grad_(True)
+    if mode == "recompute":
+        with torch.no_grad(), cp_region("record"):
+            first = [convs[r](leaves[r], wp, world.cus[r]) for r in range(world.cp)]
+        with cp_region("replay"):
+            outs = [convs[r](leaves[r], wp, world.cus[r]) for r in reversed(range(world.cp))][::-1]
+        assert all(torch.equal(a_, b_) for a_, b_ in zip(first, outs))
+    else:
+        outs = [convs[r](leaves[r], wp, world.cus[r]) for r in range(world.cp)]
+    for r in reversed(range(world.cp)):
+        torch.autograd.backward(outs[r], dout[world.rows(r)])
+    return torch.cat([o.detach() for o in outs]), torch.cat([leaf.grad for leaf in leaves]), wp.grad
+
+
+def _exact_cu(cp: int, seed: int) -> list[int]:
+    """Packs whose every cut has >= w-1 rows of the cut sequence on both sides (some cuts land 1-2 rows into a
+    sequence, so the tail is shorter than w-1 and carries the true sequence start)."""
+    from isoexec.ops.gdn.cp import exact_links
+
+    rng = random.Random(seed)
+    for _ in range(1000):
+        local = 8 * rng.randint(2, 5)
+        total = local * cp
+        cuts = sorted(rng.sample(range(1, total), rng.randint(1, 6)))
+        cu = [0, *cuts, total]
+        if all(exact_links(ContiguousPlan.build(cu, cp, r), WIDTH) for r in range(cp)) and any(
+                ContiguousPlan.build(cu, cp, r).recv_prev for r in range(cp)):
+            return cu
+    raise AssertionError("no exact pack found")
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("cp", [2, 4, 8])
+def test_conv_input_gradient_is_bitwise_across_cuts(cp, dtype):
+    """Every row's conv input gradient equals CP=1's bitwise, including the w-1 rows before each cut; the forward
+    is unchanged; the weight gradient (a token sum) stays close; recompute gives the same bits."""
+    for seed in range(4):
+        cu = _exact_cu(cp, seed=100 * cp + seed)
+        x, _, _, w, _, _, _ = _gdn_inputs(cu[-1], seed=seed)
+        x = x.to(dtype)
+        dout = torch.randn(x.shape, generator=torch.Generator().manual_seed(seed + 9)).to(dtype)
+        ref_y, ref_dx, ref_dw = _conv_only(World(cu, 1), x, w, dout)
+        y, dx, dw = _conv_only(World(cu, cp), x, w, dout)
+        assert torch.equal(y, ref_y)
+        assert torch.equal(dx, ref_dx), (cu, (dx != ref_dx).nonzero()[:5].tolist())
+        torch.testing.assert_close(dw, ref_dw, rtol=1e-4, atol=1e-4)
+        y_r, dx_r, dw_r = _conv_only(World(cu, cp), x, w, dout, mode="recompute")
+        assert torch.equal(y_r, y) and torch.equal(dx_r, dx) and torch.equal(dw_r, dw)
+
+
+def test_conv_short_pieces_fall_back_to_the_cotangent_hand_off():
+    """A tail that passes through a rank (pieces shorter than w-1) is outside the exact form: it keeps the
+    cotangent hand-off, correct to rounding."""
+    from isoexec.ops.gdn.cp import exact_links
+
+    cu, cp = [0, 16], 8
+    assert not exact_links(ContiguousPlan.build(cu, cp, 0), WIDTH)
+    x, _, _, w, _, _, _ = _gdn_inputs(cu[-1], seed=3)
+    dout = torch.randn(x.shape, generator=torch.Generator().manual_seed(4))
+    ref_y, ref_dx, ref_dw = _conv_only(World(cu, 1), x, w, dout)
+    y, dx, dw = _conv_only(World(cu, cp), x, w, dout)
+    assert torch.equal(y, ref_y)
+    _close([dx, dw], [ref_dx, ref_dw])
