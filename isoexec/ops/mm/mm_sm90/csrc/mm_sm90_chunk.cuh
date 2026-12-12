@@ -237,8 +237,13 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
   auto owner_of = [&](int c) -> int { return a.gather ? c % W : c / nb; };
   auto q_of = [&](int c) -> int { return a.gather ? c / W : c % nb; };
   auto piece_at = [&](int q, int o) -> int { return a.gather ? q * W + o : o * nb + q; };
-  auto row0_of = [&](int c) -> int64_t {           // first row in the node plane
-    return a.gather ? int64_t(c) * a.CR : int64_t(owner_of(c)) * Mr + int64_t(q_of(c)) * a.CR;
+  // first row in the node plane. Reduce-scatter: K1 ran over x with its rows permuted into piece order (q major:
+  // piece (q, o) at rows q W CR + o rows_q, rows_q = the pieces' height at q), so K1 finishes the pieces in the
+  // order they are pushed and a full piece is exactly K1's global chunk q W + o
+  auto row0_of = [&](int c) -> int64_t {
+    if (a.gather) return int64_t(c) * a.CR;
+    const int64_t q = q_of(c), rq = (Mr - q * a.CR < a.CR) ? (Mr - q * a.CR) : a.CR;
+    return q * W * a.CR + int64_t(owner_of(c)) * rq;
   };
   auto rows_of = [&](int c) -> int64_t {
     const int64_t r0 = a.gather ? row0_of(c) : int64_t(q_of(c)) * a.CR;   // within the M (or Mr) extent

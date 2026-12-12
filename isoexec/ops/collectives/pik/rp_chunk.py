@@ -220,6 +220,17 @@ def _prepare(st, M, N, kl, m, xdt, wdt, rs=False):
     return dict(cid=cid, seg=seg_tiles, swz=swz, ras=ras, n_chunks=n_chunks, gemm_ctas=sms - k["R"], **k)
 
 
+def _piece_order(M: int, W: int, CR: int, dev) -> torch.Tensor:
+    """Row permutation of the reduce-scatter form: q major over the pieces of the W owner blocks of M / W rows."""
+    Mr = M // W
+    parts = []
+    for q0 in range(0, Mr, CR):
+        rq = min(CR, Mr - q0)
+        for o in range(W):
+            parts.append(torch.arange(o * Mr + q0, o * Mr + q0 + rq, dtype=torch.int64))
+    return torch.cat(parts).to(dev)
+
+
 def row_parallel_rs(x2, w, *, plan, tp_size, group, out_dtype, mode: int = 0):
     """The reduce-scatter form (sequence parallel): this rank's rows [rank M / W, (rank + 1) M / W) of the bf16
     root, [M / W, N]; push + owner fold only (no gather). None when it does not apply (same bits elsewhere)."""
@@ -258,6 +269,17 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
         COUNTS["declined"] += 1
         return None
     capturing = torch.cuda.is_current_stream_capturing()
+    xk = x2
+    if rs:
+        # K1 runs over x's rows in piece order (q major: piece (q, o) = rank o's rows [q CR, q CR + rows_q) of its
+        # block), so it finishes the pieces in the order K2 pushes them (rows are independent: same bits)
+        perm = prep.get("perm")
+        if perm is None:
+            if capturing:
+                COUNTS["declined"] += 1
+                return None
+            perm = prep["perm"] = _piece_order(M, st.W, prep["CR"], dev)
+        xk = x2.index_select(0, perm)
     need = _State.sizes(st.W, M, N, prep["n_chunks"], prep["R"], prep["CR"], rs)
     if not st.fits(need):
         if capturing:
@@ -268,7 +290,7 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
     try:
         if _FAULT[0] is not None:
             _FAULT[0](mode)                     # test hook: an injected host failure between / around the launches
-        st.ext.rp_chunk(prep["cid"], x2, w, st.node, out, prep["seg"], prep["swz"], prep["ras"], prep["gemm_ctas"],
+        st.ext.rp_chunk(prep["cid"], xk, w, st.node, out, prep["seg"], prep["swz"], prep["ras"], prep["gemm_ctas"],
                         prep["R"], prep["threads"], prep["CR"], st.W, st.rank, st.recv_p, st.T_p, st.pf_p, st.gf_p,
                         st.cnt, st.ctl, prep["lag_fold"], prep["lag_gather"], 0 if rs else 1, mode, prep["role_ctas"])
     except BaseException as e:
