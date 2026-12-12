@@ -91,3 +91,21 @@ def test_cudagraph_mode_is_the_callers_or_full_and_piecewise():
     assert cudagraph_mode({"compilation_config": {"cudagraph_capture_sizes": [1, 2]}}) == CUDAGRAPH_MODE
     assert cudagraph_mode({"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}}) == "FULL_DECODE_ONLY"
     assert cudagraph_mode({"compilation_config": json.dumps({"cudagraph_mode": "NONE"})}) == "NONE"
+
+
+def test_request_carries_verls_sample_key_as_the_engines_request_key(monkeypatch):
+    from isoexec.integrations.verl import full_distribution, rollout
+
+    cls = rollout.IsoExecvLLMHttpServer
+    monkeypatch.setattr(full_distribution, "full_rows_enabled", lambda: False)
+    params = {"logprobs": 0, "extra_args": {"verl_sample_key": "train:3:p0000000000000007:2"}}
+    cls._preprocess_sampling_params(None, params)
+    assert params["extra_args"] == {"verl_sample_key": "train:3:p0000000000000007:2",
+                                    "isoexec_request_key": "train:3:p0000000000000007:2"}
+    # an explicit engine key is the caller's; no key, no change
+    params = {"logprobs": 0, "extra_args": {"verl_sample_key": "a", "isoexec_request_key": "b"}}
+    cls._preprocess_sampling_params(None, params)
+    assert params["extra_args"]["isoexec_request_key"] == "b"
+    params = {"logprobs": 0}
+    cls._preprocess_sampling_params(None, params)
+    assert "extra_args" not in params

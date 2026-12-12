@@ -209,6 +209,12 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
         # The sampled token's raw logprob only (compared bitwise by the trainer). The full-vocabulary debug
         # mode asks for every row, except during validation, which publishes none and may decode greedily.
         sampling_params["logprobs"] = -1 if full_rows_enabled() and not rows_suspended(run_root()) else 0
+        # verl names each sample stably (extra_args["verl_sample_key"], sent under deterministic batch order,
+        # which isoexec.enable implies); the engine keys the request's Gumbel stream on it
+        # (ISOEXEC_REQUEST_SEED), so a sample's tokens do not depend on arrival order or the serving replica.
+        extra_args = sampling_params.get("extra_args") or {}
+        if "verl_sample_key" in extra_args and "isoexec_request_key" not in extra_args:
+            sampling_params["extra_args"] = {**extra_args, "isoexec_request_key": str(extra_args["verl_sample_key"])}
 
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
         await self._isoexec_require_acks()
