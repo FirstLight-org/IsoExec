@@ -109,12 +109,21 @@ _VENDORED_FROM = {
         "_matmul_launch_metadata": "3fca2cf65c17782f2323877c6d2c4e7298d4646f66a5ccddaa041d5721cb848e",
         "_compute_pid": "acc2e58a3fcc4cdcfa97b6b0b2053b56c6064ea2ae480090ea0da3f5244e7c3b",
         "matmul_kernel_persistent": "a59df4aac92de654ffb0a07e2a3714c7fcc9a684d96dfdfbdc993eb4909828f5",
-        "matmul_persistent": "4ea941a86dc63bf650c3f1d741c39f6765428729b3762f6d2d430743688ba320",
+        "matmul_persistent": "c81cbaad8bb03468e832c2559b55dcd89bc96cd957b61eda11ec9df4bf717567",
         "bmm_kernel": "61f3d3a1f9f8d0955777211e408c17d5eb69ad475086cafe5e8dd7d89a1cad3e",
         "bmm_batch_invariant": "acccb02b00a3ae3b5124253cce758df8e3f42f4c36ebb2894b49494f1539ae46",
         "mm_batch_invariant": "9486abaa90312dd94208755fefe18d45762aa9a76bf747f83a349031377782bb",
         "addmm_batch_invariant": "7c512163d38c63e2a24c4a60c69a9ac485d95fafadf988011111be159a64dc55",
         "softmax_batch_invariant": "480fe74cf2eb6abda52e722108026a4741178bf46c565b5960f08e929d0ea6b6",
+    },
+    # Symbols intentionally edited after vendoring (no longer verbatim): their "symbols" digest above is of THIS
+    # copy; the upstream digest, the reason and the requalifying GPU tests are recorded here.
+    "local_edits": {
+        "matmul_persistent": {
+            "upstream_sha256": "4ea941a86dc63bf650c3f1d741c39f6765428729b3762f6d2d430743688ba320",
+            "reason": "optional config= launch geometry (FP32_NARROW_CONFIG); same BLOCK_K chain, no split-K",
+            "requalified_by": ["mm_sm90/tests/test_mm_sm90_gpu.py", "moe/tests/shared_expert_biteq_gpu.py"],
+        },
     },
     # The three deliberate module-level departures, as (what upstream does, what we do, why).
     "substitutions": [
