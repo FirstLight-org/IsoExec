@@ -172,6 +172,10 @@ NOT_RUN_HERE: dict[str, str] = {
         "a torchrun script (one NCCL rank per GPU, 2 or 4 GPUs): contiguous CP attention + GDN hand-off over real "
         "point-to-point, bitwise vs CP=1; run with torchrun --nproc-per-node N"
     ),
+    "isoexec/ops/collectives/tests/cp_conv_exact_dx_nccl_gpu.py": (
+        "a torchrun script (one NCCL rank per GPU, 2, 4 or 8 GPUs): the contiguous-CP conv tail on the sm90 trainer "
+        "conv, forward and every row's input gradient bitwise vs CP=1; run with torchrun --nproc-per-node N"
+    ),
     "isoexec/runtimes/tests/cp_cpr_nccl_gpu.py": (
         "a torchrun script (one NCCL rank per GPU, 2, 4 or 8 GPUs): contiguous CP of the sm90 CPR GDN core, rows "
         "and input gradients bitwise vs CP=1; run with torchrun --nproc-per-node N"
