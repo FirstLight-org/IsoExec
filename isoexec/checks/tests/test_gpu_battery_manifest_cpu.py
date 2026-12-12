@@ -220,6 +220,9 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/pik_overlap_gpu.py": (
         "spawns --world NCCL ranks itself (optionally one visible GPU per rank, --ray-sim) or --sim on one GPU"
     ),
+    "isoexec/ops/collectives/tests/pik_ce_overlap_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank) and needs that many visible GPUs"
+    ),
     "isoexec/ops/collectives/tests/symm_setup_groups_gpu.py": (
         "spawns --world NCCL ranks itself (2 or 4, one GPU each) and needs that many visible GPUs"
     ),
