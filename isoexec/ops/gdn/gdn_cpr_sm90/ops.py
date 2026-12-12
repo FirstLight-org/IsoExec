@@ -462,8 +462,15 @@ def prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, state=None, slot_in=No
     return out
 
 
-def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=False, cu_seqlens_cpu=None):
-    """Stateless prefill with backward intermediates in FLA's layouts; output bits match ``prefill``.
+def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=False, cu_seqlens_cpu=None,
+                    state=None, slot_in=None, slot_out=None):
+    """Prefill with backward intermediates in FLA's layouts; output bits match ``prefill``.
+
+    Stateless by default. With ``state``/``slot_in``/``slot_out`` (as for :func:`prefill`) sequence ``n``
+    continues from ``state[slot_in[n]]`` and leaves its state in ``state[slot_out[n]]``; every input record
+    must sit at a chunk boundary (position = 0 mod 64, e.g. :meth:`CprState.load_initial`), because the saves
+    are laid out in chunks anchored at each sequence's first token of the call. The kernel traps on a record
+    in the middle of a chunk. This is the context-parallel state hand-off (``integration.gdn_core_stateful``).
 
     Returns ``(out, saved)``; ``saved`` holds ``qn``, ``kn`` [T, hk, 128] bf16 (l2-normalized, ``qn``
     without the attention scale), ``q_rstd``, ``k_rstd`` [T, hk] fp32 (inverse norms), ``v`` [T, hv, 128]
@@ -487,8 +494,16 @@ def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=Fa
                  **{name: torch.empty(*(shape if save_states else (0,)), device=dev, dtype=torch.bfloat16) for name, shape in (
                      ("w", (T, hv, 128)), ("h", (T // 64 + max(n, 0), hv, 128, 128)),
                      ("v_new", (T, hv, 128)))})
+    if state is not None:
+        _check_state(state, hv, dev)
+        slot_in = _check_slots("slot_in", slot_in, n, dev)
+        slot_out = slot_in if slot_out is None else _check_slots("slot_out", slot_out, n, dev)
+    elif slot_in is not None or slot_out is not None:
+        raise ValueError("gdn_cpr_sm90: slots given without a state pool")
     if n > 0 and T > 0:
-        extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(), None, None, None, out, SCALE, 0,
+        # The input records sit at chunk boundaries, so the stateless chunk bound holds for a stateful call too.
+        extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(),
+                            None if state is None else state.data, slot_in, slot_out, out, SCALE, 0,
                             _max_chunks(cu_seqlens_cpu, n, T, False), list(saved.values()), _SCHEDULE,
                             choose_prefill_mode(n, T, hv, cu_seqlens_cpu))
         _CALLS["trainer_forward"] += 1

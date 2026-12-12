@@ -7,7 +7,11 @@ construction (``model.cp_layout``). So this adapter packs the rows itself, with 
 contiguous semantics, and hands Megatron a plain ``PackedSeqParams`` with the GLOBAL padded
 boundaries:
 
-* every sequence is padded to a multiple of ``tp * cp``; the padded packed stream has ``T`` rows;
+* every sequence is padded to a multiple of ``tp * cp``; the padded packed stream has ``T`` rows. A model
+  whose GDN core continues a sequence only at chunk boundaries (``model.cp_cut_align``, CPR: 64) also needs
+  every shard cut at a multiple of it inside its sequence: ``cut_align`` pads every sequence to a multiple of
+  ``lcm(tp * cp, cut_align)`` and the last one further, so ``T`` is a multiple of ``cp * cut_align`` (padding
+  rows trail their sequence, so no real row's output changes);
 * rank ``r`` holds rows ``[r*T/cp, (r+1)*T/cp)`` of it; padding rows are zero ids at position 0;
 * positions are in-sequence positions; ``need_roll`` shifts each sequence left by one (labels).
 
@@ -20,7 +24,22 @@ from __future__ import annotations
 import torch
 
 
-def contiguous_thd(values: torch.Tensor, *, tp: int, cp: int, cp_rank: int, need_roll: bool = False):
+def padded_lengths(lengths, *, tp: int, cp: int, cut_align: int = 1) -> list[int]:
+    """Each sequence's padded length: a multiple of ``lcm(tp * cp, cut_align)``; with ``cut_align > 1`` the last
+    sequence is padded further so the stream is a multiple of ``cp * cut_align`` (every shard cut then falls at
+    a multiple of ``cut_align`` inside its sequence)."""
+    import math
+
+    align = math.lcm(tp * cp, cut_align)
+    padded = [n + (-n) % align for n in lengths]
+    if cut_align > 1 and padded:
+        stream = math.lcm(cp * cut_align, tp * cp)
+        padded[-1] += -sum(padded) % stream
+    return padded
+
+
+def contiguous_thd(values: torch.Tensor, *, tp: int, cp: int, cp_rank: int, need_roll: bool = False,
+                   cut_align: int = 1):
     """``(rows [1, T/cp, ...], PackedSeqParams, positions [1, T/cp])`` for a nested ``[B, j, ...]`` tensor."""
     from megatron.core.packed_seq_params import PackedSeqParams
 
@@ -28,8 +47,7 @@ def contiguous_thd(values: torch.Tensor, *, tp: int, cp: int, cp_rank: int, need
         raise ValueError("contiguous_thd packs a nested (jagged) tensor")
     device = values.device
     lengths = values.offsets().diff().tolist()
-    align = tp * cp
-    padded = [n + (-n) % align for n in lengths]
+    padded = padded_lengths(lengths, tp=tp, cp=cp, cut_align=cut_align)
     starts = [0]
     for n in padded:
         starts.append(starts[-1] + n)
@@ -66,12 +84,13 @@ def forward_contiguous(model, input_ids, *, logits_processor, logits_processor_a
     tp, cp = mpu.get_tensor_model_parallel_world_size(), mpu.get_context_parallel_world_size()
     rank = mpu.get_context_parallel_rank()
     post_process = unwrap_model(model).post_process
-    rows, params, positions = contiguous_thd(input_ids, tp=tp, cp=cp, cp_rank=rank)
+    align = int(getattr(unwrap_model(model), "cp_cut_align", 1) or 1)
+    rows, params, positions = contiguous_thd(input_ids, tp=tp, cp=cp, cp_rank=rank, cut_align=align)
     output = model(input_ids=rows.contiguous(), attention_mask=None, position_ids=positions,
                    packed_seq_params=params)
     batch = input_ids.shape[0]
     if post_process and logits_processor is not None:
-        args = {key: contiguous_thd(value, tp=tp, cp=cp, cp_rank=rank, need_roll=(key == "label"))[0]
+        args = {key: contiguous_thd(value, tp=tp, cp=cp, cp_rank=rank, need_roll=(key == "label"), cut_align=align)[0]
                 for key, value in logits_processor_args.items()}
         processed = logits_processor(output, **args)
         return {key: postprocess_thd_engine(value, params, input_ids, batch, post_process=True,
@@ -81,4 +100,4 @@ def forward_contiguous(model, input_ids, *, logits_processor, logits_processor_a
                                   cp_layout="contiguous")
 
 
-__all__ = ["contiguous_thd", "forward_contiguous"]
+__all__ = ["contiguous_thd", "forward_contiguous", "padded_lengths"]
