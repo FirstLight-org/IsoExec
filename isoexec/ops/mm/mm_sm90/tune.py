@@ -50,10 +50,10 @@ def gtime(fn, reps: int = 20, iters: int = 5) -> float:
     return ts[len(ts) // 2]
 
 
-def _candidates(kind: str, M: int) -> list[str]:
+def _candidates(kind: str, M: int, N: int = 0) -> list[str]:
     if kind == "node":
         names = seg.configs(out_fp32=1, min_levels=1)
-        names += [ops.SPLIT_PREFIX + n for n in _candidates("leaves", M)]
+        names += [ops.SPLIT_PREFIX + n for n in _candidates("leaves", M, N)]
         return names
     else:
         names = seg.configs(out_fp32=0, exact_levels=0)
@@ -62,7 +62,10 @@ def _candidates(kind: str, M: int) -> list[str]:
         c = seg._CONFIGS[n]
         if c.swap and M > 256:
             continue
-        if M >= 1024 and (c.block_m * c.block_n) < 128 * 128:
+        # small tiles only lose at large M when 128x128 tiles already fill the GPU: a narrow N (35B shexp
+        # gate_up TP8, N 128, M 4096: 32 tiles of 128x128 for 132 SMs, 12.3 us vs 7.4 us for pp_64x128) needs them
+        if M >= 1024 and (c.block_m * c.block_n) < 128 * 128 and \
+                (not N or -(-M // 128) * -(-N // 128) >= seg.H100_SM_COUNT):
             continue
         if M <= 64 and not c.swap and c.block_m * c.block_n > 64 * 128:
             continue
@@ -85,7 +88,7 @@ def tune_shape(kind: str, K: int, N: int, leaf_k: int = 0, ms=M_GRID, max_bytes:
         t_torch = gtime(lambda: torch.mm(x, w.t()), reps=reps)
         best = None
         times: dict = {}
-        for name in _candidates(kind, M):
+        for name in _candidates(kind, M, N):
             try:
                 if kind == "mm":
                     out = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
