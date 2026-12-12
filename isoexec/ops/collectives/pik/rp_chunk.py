@@ -10,7 +10,8 @@ Bits: K1's mainloop is the node launch leaf_node makes (any node config computes
 the fp32 rank node; the owner folds the W nodes with the policy's cross-rank tree (adjacent pairs in rank order,
 fp32 RN adds) and rounds ONCE to bf16 -- the serial owner site's arithmetic. Chunking, R and the config are speed.
 
-Engages: TP in ``ISOEXEC_PIK_CHUNK_TP`` (default 4,8), M >= ``ISOEXEC_PIK_CHUNK_MIN_M`` (2048), no bias, bf16 root,
+Engages: shapes in ``WINS`` (or every shape with ISOEXEC_PIK_CHUNK=1; =0 is the off switch), TP in
+``ISOEXEC_PIK_CHUNK_TP`` (default 4,8), M >= ``ISOEXEC_PIK_CHUNK_MIN_M`` (2048), no bias, bf16 root,
 fp32 node wire, a P2P group, N % 8 == 0, a single-launch node plan with a chunk build. Agreed once per group.
 Under capture it runs only when the buffers already fit (no symmetric allocation inside a capture).
 """
@@ -49,8 +50,37 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+#: Shapes where the fused site beats the path it replaces (region, H100 trainer TP4, CUDA_DEVICE_MAX_CONNECTIONS=1):
+#: (W, N, K_full) -> smallest M measured to win. Speed only (every path computes the same bits); rank-uniform (a
+#: function of the shape). ISOEXEC_PIK_CHUNK=0 turns the site off, =1 forces it wherever it applies.
+WINS: dict = {
+    # 2026-12-12, region harness grid M 4096 / 8192 / 16384, today's path -> fused (x of native NCCL):
+    (4, 2048, 4096): 4096,    # Qwen3.5-35B o_proj / GDN out_proj: 0.61/0.58/0.54 -> 0.82/0.75/0.67
+    (4, 2048, 512): 4096,     # Qwen3.5-35B shared-expert fc2:     0.61/0.60/0.54 -> 0.87/0.82/0.70
+    (4, 5120, 6144): 8192,    # Qwen3.8-27B o_proj: 0.54 = 0.59 at M 4096 (tie); 0.55/0.54 -> 0.67/0.73
+    (4, 5120, 17408): 8192,   # Qwen3.8-27B down_proj: M 4096 0.59 -> 0.60 (1.5% slower); 0.63/0.64 -> 0.83/0.92
+}
+
+
+def _mode() -> str:
+    v = os.environ.get(ENV_ON, "auto").strip().lower()
+    if v in ("0", "false", "off", "no"):
+        return "off"
+    if v in ("1", "true", "on", "yes", "force"):
+        return "force"
+    return "auto"
+
+
 def enabled() -> bool:
-    return os.environ.get(ENV_ON, "0").strip().lower() not in ("0", "false", "off", "no")
+    return _mode() != "off"
+
+
+def wins(W: int, M: int, N: int, K: int) -> bool:
+    """Whether the fused site is selected for this shape (auto mode: the WINS table; force: always)."""
+    if _mode() == "force":
+        return True
+    m0 = WINS.get((W, N, K))
+    return m0 is not None and M >= m0
 
 
 def _tps() -> tuple:
@@ -188,6 +218,8 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0)
     M = x2.shape[0]
     if (not enabled() or M < _env_int(ENV_MIN_M, 2048) or bias is not None or out_dtype is not torch.bfloat16
             or tp_size not in _tps() or plan.bf16_leaves or not x2.is_cuda):
+        return None
+    if not wins(tp_size, M, w.shape[0], x2.shape[1] * tp_size):
         return None
     dev = x2.device
     st = _STATES.get((id(group), dev.index))
