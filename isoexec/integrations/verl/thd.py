@@ -60,8 +60,10 @@ def contiguous_thd(values: torch.Tensor, *, tp: int, cp: int, cp_rank: int, need
 def forward_contiguous(model, input_ids, *, logits_processor, logits_processor_args: dict):
     """The thd branch of verl's ``gptmodel_forward_model_engine`` under contiguous CP (text only, no MTP)."""
     from megatron.core import parallel_state as mpu
-    from verl.models.mcore.util import postprocess_thd_engine
-    from verl.utils.megatron_utils import unwrap_model
+    from ._compat import verl_module
+
+    postprocess_thd_engine = verl_module("mcore_util").postprocess_thd_engine
+    unwrap_model = verl_module("megatron_utils").unwrap_model
 
     tp, cp = mpu.get_tensor_model_parallel_world_size(), mpu.get_context_parallel_world_size()
     rank = mpu.get_context_parallel_rank()

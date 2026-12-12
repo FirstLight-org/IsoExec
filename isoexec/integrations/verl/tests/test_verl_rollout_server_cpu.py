@@ -10,7 +10,9 @@ import pytest
 
 def test_server_configures_environment_after_verl_converts_configs(monkeypatch):
     from omegaconf import OmegaConf
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+    from isoexec.integrations.verl._compat import verl_module
+
+    vLLMHttpServer = verl_module("vllm_async_server").vLLMHttpServer
 
     from isoexec.integrations.verl import rollout
 

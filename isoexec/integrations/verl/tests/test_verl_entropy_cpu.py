@@ -69,7 +69,9 @@ def _worker(rank, world, port, vocab, padded, temperature, chunking, results):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=world)
     _megatron_tp_is_world(world, rank)
-    from verl.utils.megatron.tensor_parallel import vocab_parallel_entropy
+    from isoexec.integrations.verl._compat import verl_module
+
+    vocab_parallel_entropy = verl_module("megatron_tensor_parallel").vocab_parallel_entropy
 
     width = padded // world
     weights = torch.linspace(0.5, 1.5, ROWS)
