@@ -734,6 +734,45 @@ FLAGS: List[Flag] = [
         default_dynamic=True,
     ),
     Flag(
+        "ISOEXEC_PIK_CE_OVERLAP",
+        "1",
+        ("both",),
+        "pik large-M row-parallel site: reduction overlapped behind the producer GEMM on copy engines",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Schedule only (pik/ce_overlap.py): token chunks; the fp32 rank node, the policy's cross-rank tree "
+        "and the one bf16 RNE are unchanged, so the bits equal the serial site. Engages at M >= "
+        "ISOEXEC_PIK_CE_MIN_M on a P2P TP group of 2/4/8 with more than one hardware queue, eager only. "
+        "Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_MIN_M",
+        "2048",
+        ("both",),
+        "pik copy-engine overlap: rows from which a row-parallel site is overlapped",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_ROWS",
+        "0",
+        ("both",),
+        "pik copy-engine overlap: rows per token chunk (0 = 2048)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only; any chunking gives the same bits. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_TAIL",
+        "-1",
+        ("both",),
+        "pik copy-engine overlap: rows of the last chunk (-1 = half a chunk, 0 = uniform chunks)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only; any chunking gives the same bits. Agreed across the TP group.",
+    ),
+    Flag(
         "ISOEXEC_PIK_OVERLAP_CHUNKS",
         "0",
         ("trainer",),
@@ -1687,6 +1726,11 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
                                       "same bits; the group uses the minimum over its ranks (probe)",
     "ISOEXEC_PIK_OVERLAP": "schedule only (which stream runs a reduce, how many token chunks a site has); "
                            "per-element leaves/tree/root are unchanged; agreed across the TP group",
+    "ISOEXEC_PIK_CE_OVERLAP": "schedule only (token chunks of a large-M row-parallel site, copy-engine transport); "
+                              "fp32 node, cross-rank tree and root round unchanged; agreed across the TP group",
+    "ISOEXEC_PIK_CE_MIN_M": "schedule only (rows from which the copy-engine overlap engages); agreed across the TP group",
+    "ISOEXEC_PIK_CE_ROWS": "schedule only (rows per chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CE_TAIL": "schedule only (rows of the last chunk); agreed across the TP group",
     "ISOEXEC_PIK_OVERLAP_CHUNKS": "schedule only (token chunks of a pipelined row-parallel site); agreed across "
                                   "the TP group",
     "ISOEXEC_PIK_OVERLAP_MIN_M": "schedule only (rows from which a site is pipelined); agreed across the TP group",

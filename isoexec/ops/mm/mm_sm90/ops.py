@@ -440,6 +440,37 @@ def leaf_node(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, 
     return out
 
 
+def node_launch(M: int, N: int, m: int, K: int, leaf_dtype: torch.dtype = torch.float32):
+    """The single-launch form of ``leaf_node``'s fp32 NODE plan at M rows: (config id, seg_k_tiles, round_leaf,
+    swizzle, raster), or None when the plan is the split form (batched leaves + combine) or m == 1 bf16."""
+    if leaf_dtype is not torch.float32 and m == 1:
+        return None
+    leaf_k = K // m
+    choice = choose_node_config(M, N, m, K, leaf_dtype)
+    if not _node_plan_ok(choice, m, leaf_dtype, leaf_k):
+        return None
+    name, swz, ras = seg.parse_choice(choice)
+    if name.startswith(SPLIT_PREFIX):
+        return None
+    return (config_ids()[name], leaf_k // seg.SEGMENT_ALIGN if m > 1 else 0,
+            leaf_dtype is torch.bfloat16 and m > 1, swz, ras)
+
+
+def rp_overlap(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, launch, *, S: torch.Tensor, bounds: list, rows_c: int,
+               W: int, rank: int, slots: int, R_own: int, R_peer: list, T_own: int, T_peer: list, flags: list,
+               ctr: torch.Tensor, comm: int, rs: int, ag: int) -> torch.Tensor:
+    """Row-parallel region at large M (csrc/mm_sm90_rp_overlap.cuh): per token chunk of ``rows_c`` rows the
+    producer GEMM writes this rank's fp32 node (the launch ``leaf_node`` makes, ``launch`` from ``node_launch``),
+    and the copy-engine reduce-scatter, owner fold (policy tree + one RNE) and all-gather of that chunk overlap
+    the next chunk's GEMM. ``bounds``: chunk start rows ending with M, chunks of at most ``rows_c`` rows.
+    ``out`` [M, N] bf16 receives the root on every rank."""
+    cid, seg_tiles, round_leaf, swz, ras = launch
+    stash = stash_for(config_names()[cid], x.device)
+    extension().rp_overlap(cid, x, w, S, out, x.shape[1], seg_tiles, round_leaf, _SM_LIMIT, swz, ras, stash,
+                           bounds, rows_c, rows_c // W, W, rank, slots, R_own, R_peer, T_own, T_peer, flags, ctr, comm, rs, ag)
+    return out
+
+
 # ------------------------------------------------------------------------------------- pik ROOT (TP1)
 def _root_plan_ok(name: str, m: int, leaf_k: int) -> bool:
     name = seg.parse_choice(name)[0]

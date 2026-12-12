@@ -10,6 +10,7 @@
 
 #include "mm_sm90_config.cuh"
 #include "mm_sm90_table.cuh"
+#include "mm_sm90_rp_overlap.cuh"
 
 ISOEXEC_MM_SM90_ALL(ISOEXEC_MM_SM90_DECLARE)
 
@@ -168,7 +169,73 @@ static void combine(torch::Tensor const& p, torch::Tensor& out, int64_t S, int64
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Row-parallel region at large M (mm_sm90_rp_overlap.cuh): GEMM of chunk i+1 overlapped with the copy-engine
+// reduce-scatter / owner fold / all-gather of chunk i. Pointers to the symmetric areas come from the caller
+// (torch symm_mem); the GEMM per chunk is the same launch leaf_node makes for those rows (same config, same bits).
+static void rp_overlap(int64_t cid, torch::Tensor const& x, torch::Tensor const& w, torch::Tensor& S, torch::Tensor& out,
+                       int64_t K, int64_t seg_k_tiles, bool round_leaf, int64_t sm_count, int64_t swizzle,
+                       int64_t raster, c10::optional<torch::Tensor> const& stash, std::vector<int64_t> bounds,
+                       int64_t rows_c, int64_t blk,
+                       int64_t W, int64_t me, int64_t NS, int64_t R_own, std::vector<int64_t> R_peer, int64_t T_own,
+                       std::vector<int64_t> T_peer, std::vector<int64_t> flags, torch::Tensor& ctr, int64_t comm,
+                       int64_t rs, int64_t ag) {
+  TORCH_CHECK(cid >= 0 && cid < kNumConfigs, "config index out of range");
+  auto const& e = kTable[cid];
+  TORCH_CHECK(e.info.out_fp32, "rp_overlap: the producer writes the fp32 rank node");
+  TORCH_CHECK(W == 2 || W == 4 || W == 8, "rp_overlap: W in {2, 4, 8}");
+  TORCH_CHECK((int64_t)R_peer.size() == W && (int64_t)T_peer.size() == W && (int64_t)flags.size() == W, "rp_overlap: W peers");
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16 && x.stride(1) == 1 && w.stride(1) == 1,
+              "bf16 operands with unit inner stride");
+  TORCH_CHECK(S.scalar_type() == at::kFloat && S.is_contiguous() && S.numel() >= NS * rows_c * w.size(0), "rp_overlap: S");
+  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == x.size(0) && out.size(1) == w.size(0),
+              "rp_overlap: out");
+  TORCH_CHECK(ctr.scalar_type() == at::kInt && ctr.numel() >= 2, "rp_overlap: ctr");
+  TORCH_CHECK(rows_c % W == 0 && blk * W == rows_c, "rp_overlap: rows_c = W * blk");
+  TORCH_CHECK(w.size(0) % 4 == 0, "rp_overlap: N % 4");
+  TORCH_CHECK(bounds.size() >= 2 && bounds.front() == 0 && bounds.back() == x.size(0), "rp_overlap: bounds cover M");
+  for (size_t c = 0; c + 1 < bounds.size(); ++c)
+    TORCH_CHECK(bounds[c + 1] > bounds[c] && bounds[c + 1] - bounds[c] <= rows_c, "rp_overlap: chunk of 1..rows_c rows");
+  const at::cuda::CUDAGuard guard(x.device());
+  const int64_t N = w.size(0);
+  const int ctas = static_cast<int>(sm_count > 0 ? sm_count : device_sm_count());
+  float* stash_ptr = nullptr;
+  int stash_ctas = 0;
+  if (e.info.stash > 0) {
+    const int64_t per_cta = static_cast<int64_t>(e.info.stash) * e.info.block_m * e.info.block_n;
+    TORCH_CHECK(stash.has_value() && stash->numel() >= per_cta * ctas, "rp_overlap: stash");
+    stash_ptr = stash->data_ptr<float>();
+    stash_ctas = static_cast<int>(stash->numel() / per_cta);
+  }
+  RpOverlap o;
+  o.W = W; o.me = me; o.NS = NS; o.rows_c = rows_c; o.blk = blk; o.N = N;
+  o.S = S.data_ptr<float>();
+  o.R_own = reinterpret_cast<float*>(R_own);
+  o.T_own = reinterpret_cast<__nv_bfloat16*>(T_own);
+  for (int p = 0; p < W; ++p) {
+    o.R_peer.push_back(reinterpret_cast<float*>(R_peer[p]));
+    o.T_peer.push_back(reinterpret_cast<__nv_bfloat16*>(T_peer[p]));
+    o.flags.push_back(reinterpret_cast<unsigned*>(flags[p]));
+  }
+  o.ctr = reinterpret_cast<unsigned*>(ctr.data_ptr());
+  o.main = at::cuda::getCurrentCUDAStream().stream();
+  o.comm = reinterpret_cast<cudaStream_t>(comm);
+  o.rs = reinterpret_cast<cudaStream_t>(rs);
+  o.ag = reinterpret_cast<cudaStream_t>(ag);
+  const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  int rc_all = 0;
+  rp_overlap_run(o, bounds, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), [&](int, int64_t r0, int64_t rows, float* dst) {
+    LaunchArgs la{xp + r0 * x.stride(0), w.data_ptr(), dst, static_cast<int>(rows), static_cast<int>(N),
+                  static_cast<int>(K), 1, x.stride(0), w.stride(0), N, K, K, rows * N,
+                  static_cast<int>(seg_k_tiles), round_leaf ? 1 : 0, ctas, static_cast<int>(swizzle),
+                  static_cast<int>(raster), o.main, stash_ptr, stash_ctas, pdl_enabled() ? 1 : 0};
+    rc_all |= e.run(la);
+  });
+  TORCH_CHECK(rc_all == 0, "mm_sm90 config ", e.info.name, " refused a chunk launch");
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("rp_overlap", &rp_overlap);
   m.def("num_configs", &num_configs);
   m.def("config_info", &config_info);
   m.def("run", &run, py::arg("cid"), py::arg("a"), py::arg("w"), py::arg("d"), py::arg("M"), py::arg("N"),
