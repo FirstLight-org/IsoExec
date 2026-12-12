@@ -292,8 +292,9 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
 
 
 // ---- IsoExec deterministic backward (gqa_sm90 head dim 256): no atomics, every reduction one continued chain ----
-// Pass 1 (IsoMode 1): dK, dV per (key tile, KV head) over (query head of the group, query tile) ascending.
-// Pass 2 (IsoMode 2): dQ per (query tile, query head) over key tiles ascending (the kernel with Q/K and dO/V swapped).
+// dK / dV: a CTA per (key tile, KV head) over (query head of the group, query tile) ascending; one grid computing
+//   both (IsoMode 1) or one grid each (IsoMode 4: dK, IsoMode 3: dV), chosen by size in run_iso_bwd.
+// dQ (IsoMode 2): per (query tile, query head) over key tiles ascending (the kernel with Q/K and dO/V swapped).
 // LSE_log2 and dPsum come from FA3's preprocess kernel (one row per thread group, a fixed per-row reduction).
 template <int IsoMode, int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element, bool Is_causal, bool Varlen,
           int Stages_dO, int Stages_dS_or_QSm80, bool SdP_swapAB, bool dKV_swapAB, bool dQ_swapAB,
@@ -319,7 +320,7 @@ void run_iso_bwd_pass(Flash_bwd_params &params, cudaStream_t stream) {
         Is_causal, false /*Is_local*/, false /*Has_softcap*/, Varlen, false /*Deterministic*/,
         SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, IsoMode>;
     using CollectiveEpilogue = flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB,
-        NumMmaWarpGroups / AtomLayoutNdKV, IsoMode != 2 /*StoreDV*/>;
+        NumMmaWarpGroups / AtomLayoutNdKV, IsoMode == 1 /*StoreDV*/>;
     using Scheduler = flash::SingleTileBwdLPTScheduler<Varlen, kBlockN, false /*SPT*/>;
     using AttnKernel = flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
 
@@ -373,11 +374,12 @@ void run_iso_bwd_pass(Flash_bwd_params &params, cudaStream_t stream) {
         nullptr /*dq_semaphore*/,
         cu_m, cu_n, used_m, used_n
     };
-    // dK / dV (IsoMode 1, KV heads) or dQ (IsoMode 2, query heads; written through the "dK" slot)
-    Element* out_ptr = static_cast<Element*>(IsoMode == 1 ? params.dk_ptr : params.dq_ptr);
-    int64_t const out_row = IsoMode == 1 ? params.dk_row_stride : params.dq_row_stride;
-    int64_t const out_head = IsoMode == 1 ? params.dk_head_stride : params.dq_head_stride;
-    int64_t const out_bat = IsoMode == 1 ? (!is_varlen_k ? params.dk_batch_stride : 0) : (!is_varlen_q ? params.dq_batch_stride : 0);
+    // The "dK" slot: dK (IsoMode 1 / 4), dV (IsoMode 3), dQ (IsoMode 2, query heads). The "dV" slot: IsoMode 1 only.
+    Element* out_ptr = static_cast<Element*>(IsoMode == 2 ? params.dq_ptr : IsoMode == 3 ? params.dv_ptr : params.dk_ptr);
+    int64_t const out_row = IsoMode == 2 ? params.dq_row_stride : IsoMode == 3 ? params.dv_row_stride : params.dk_row_stride;
+    int64_t const out_head = IsoMode == 2 ? params.dq_head_stride : IsoMode == 3 ? params.dv_head_stride : params.dk_head_stride;
+    int64_t const out_bat = IsoMode == 2 ? (!is_varlen_q ? params.dq_batch_stride : 0)
+                          : (!is_varlen_k ? (IsoMode == 3 ? params.dv_batch_stride : params.dk_batch_stride) : 0);
     Element* dv_ptr = static_cast<Element*>(IsoMode == 1 ? params.dv_ptr : params.dq_ptr);
     int64_t const dv_row = IsoMode == 1 ? params.dv_row_stride : params.dq_row_stride;
     int64_t const dv_head = IsoMode == 1 ? params.dv_head_stride : params.dq_head_stride;
@@ -410,18 +412,23 @@ void run_iso_bwd_pass(Flash_bwd_params &params, cudaStream_t stream) {
     CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
 }
 
-// One non-blocking side stream (and its fork / join events) per device and host thread, created once.
-struct IsoSideStream { cudaStream_t stream = nullptr; cudaEvent_t fork = nullptr, join = nullptr; };
+// Two non-blocking side streams (a fork event, a join event each) per device and host thread, created once.
+struct IsoSideStream { cudaStream_t stream[3] = {}; cudaEvent_t fork = nullptr, join[3] = {}; };
 inline IsoSideStream& iso_side_stream() {
     constexpr int kMaxDevices = 64;
     thread_local IsoSideStream per_device[kMaxDevices];
     int device;
     CHECK_CUDA(cudaGetDevice(&device));
     IsoSideStream& s = per_device[device];
-    if (s.stream == nullptr) {
-        CHECK_CUDA(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking));
+    if (s.fork == nullptr) {
         CHECK_CUDA(cudaEventCreateWithFlags(&s.fork, cudaEventDisableTiming));
-        CHECK_CUDA(cudaEventCreateWithFlags(&s.join, cudaEventDisableTiming));
+        int least, greatest;
+        CHECK_CUDA(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        for (int i = 0; i < 3; ++i) {
+            // stream 0 (the grid with the longest chains) at the highest priority: its CTAs are placed first
+            CHECK_CUDA(cudaStreamCreateWithPriority(&s.stream[i], cudaStreamNonBlocking, i == 0 ? greatest : least));
+            CHECK_CUDA(cudaEventCreateWithFlags(&s.join[i], cudaEventDisableTiming));
+        }
     }
     return s;
 }
@@ -464,16 +471,35 @@ void run_iso_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
         dim3 grid_m(cute::ceil_div(params.seqlen_q, kBlockM), params.h, params.b);
         CHECK_CUTLASS(cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/));
-        // The two passes are independent (pass 1 writes dK / dV, pass 2 dQ; both read the preprocess's rows): pass 2
-        // runs on a side stream joined back before return, so its CTAs fill the SMs pass 1's long chains leave idle.
-        // Which pass a CTA belongs to, and when it runs, changes no bit (each output is one CTA's chain).
+        // dK / dV grid layout, by how many SMs IsoMode 1's grid at key tile 80 would fill (H100 measurements,
+        // gqa_sm90 spec.ISO_BWD): at most half -> separate dK and dV grids at key tile 48 (IsoMode 4 / 3: shorter steps
+        // and more CTAs on the dK chain, the longest one), at most all -> IsoMode 1 at key tile 64, else IsoMode 1 at
+        // key tile 80. The key tile and the grid only choose which CTA owns which keys' outputs: every output is still
+        // one CTA's chain over the same (query head, query tile) list in the same order, so no choice changes a bit.
+        // dK / dV (stream 0, highest priority: the longest chains are placed first), dV in the split layout (stream 1)
+        // and dQ (stream 2) run concurrently on side streams joined back into the caller's stream before return.
         IsoSideStream& side = iso_side_stream();
         CHECK_CUDA(cudaEventRecord(side.fork, stream));
-        CHECK_CUDA(cudaStreamWaitEvent(side.stream, side.fork, 0));
-        run_iso_bwd_pass<1, Arch, kHeadDim, kBlockM, kBlockN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
-        run_iso_bwd_pass<2, Arch, kHeadDim, kBlockM, kBlockN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, side.stream);
-        CHECK_CUDA(cudaEventRecord(side.join, side.stream));
-        CHECK_CUDA(cudaStreamWaitEvent(stream, side.join, 0));
+        for (int i = 0; i < 3; ++i) { CHECK_CUDA(cudaStreamWaitEvent(side.stream[i], side.fork, 0)); }
+        auto pass = [&](auto mode, auto bn, cudaStream_t st) {
+            constexpr int BN = decltype(bn)::value;
+            run_iso_bwd_pass<decltype(mode)::value, Arch, kHeadDim, kBlockM, BN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, st);
+        };
+        int const total_k = !params.cu_seqlens_k ? params.b * params.seqlen_k : params.total_k;
+        int64_t const kv_ctas_80 = int64_t(cute::ceil_div(total_k, 80)) * params.h_k;
+        if (2 * kv_ctas_80 <= params.num_sm) {
+            pass(Int<4>{}, Int<48>{}, side.stream[0]);
+            pass(Int<3>{}, Int<48>{}, side.stream[1]);
+        } else if (kv_ctas_80 <= params.num_sm) {
+            pass(Int<1>{}, Int<64>{}, side.stream[0]);
+        } else {
+            pass(Int<1>{}, Int<80>{}, side.stream[0]);
+        }
+        pass(Int<2>{}, Int<80>{}, side.stream[2]);
+        for (int i = 0; i < 3; ++i) {
+            CHECK_CUDA(cudaEventRecord(side.join[i], side.stream[i]));
+            CHECK_CUDA(cudaStreamWaitEvent(stream, side.join[i], 0));
+        }
     });
 }
 

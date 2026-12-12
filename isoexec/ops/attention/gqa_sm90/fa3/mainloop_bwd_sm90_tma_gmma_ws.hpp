@@ -42,7 +42,14 @@ struct CollectiveMainloopBwdSm90 {
     //   one CTA per (query tile, query head) walks its key tiles in ascending order and keeps dQ in the "dK"
     //   accumulator (dK' = dS'^T Q' = dS K). LSE / dPsum are the CTA's own (n-side) rows; the causal mask is
     //   transposed (key <= query). No dV, no atomics.
-    static_assert(IsoMode == 0 || IsoMode == 1 || IsoMode == 2);
+    // IsoMode 3 (dV) / IsoMode 4 (dK): IsoMode 1 with its two outputs owned by different CTAs (one grid each, the
+    //   host runs them concurrently). Each output's chain is IsoMode 1's, term for term; a CTA only skips the GEMMs
+    //   of the output it does not own (IsoMode 3: no dP, dS, dK; IsoMode 4: no P store, dV). IsoMode 3 keeps dV in
+    //   the "dK" accumulator, unscaled, and the host points the "dK" slot at dV.
+    static_assert(IsoMode >= 0 && IsoMode <= 4);
+    static constexpr bool IsoKV = IsoMode == 1 || IsoMode == 3 || IsoMode == 4;  // a (key tile, KV head) CTA
+    static constexpr bool IsoDV = IsoMode == 1 || IsoMode == 3;                  // accumulates dV
+    static constexpr bool IsoDK = IsoMode == 1 || IsoMode == 2 || IsoMode == 4;  // accumulates (d)K
 
     static constexpr int kStages = Stages;
     static constexpr int kStages_dO = Stages_dO;
@@ -432,7 +439,7 @@ struct CollectiveMainloopBwdSm90 {
         cute::prefetch_tma_descriptor(params.tma_load_V.get_tma_descriptor());
     }
 
-    // The query tiles (IsoMode 0/1) or key tiles (IsoMode 2) a CTA walks.
+    // The query tiles (IsoMode 0/1/3/4) or key tiles (IsoMode 2) a CTA walks.
     CUTLASS_DEVICE static cute::tuple<int, int>
     iso_m_block_min_max(Params const& params, SeqlenInfo_t const& seqlen_info, int n_block, int bidb) {
         if constexpr (IsoMode == 2) {
@@ -459,7 +466,7 @@ struct CollectiveMainloopBwdSm90 {
          cute::tuple<int32_t, int32_t, int32_t> block_coord
          ) {
 
-        if constexpr (IsoMode == 1) {
+        if constexpr (IsoKV) {
             load_iso_dkv(params, pipeline_q, pipeline_do, smem_pipe_write, smem_pipe_write_do, shared_storage,
                          scheduler_prefetch, block_coord);
             return;
@@ -594,7 +601,7 @@ struct CollectiveMainloopBwdSm90 {
         if constexpr (Q_dO_same_stages) { smem_pipe_write_do = smem_pipe_write; }
     }
 
-    // IsoMode 1: the CTA (key tile n_block, KV head bidh) loads K, V once and streams Q / dO / LSE / dPsum of every
+    // IsoMode 1/3/4: the CTA (key tile n_block, KV head bidh) loads K, V once and streams Q / dO / LSE / dPsum of every
     // (query head of the group, query tile) pair, heads outer, tiles ascending: the order mma_iso accumulates in.
     template <typename SchedulerPrefetch, typename SharedStorage>
     CUTLASS_DEVICE void
@@ -926,6 +933,8 @@ struct CollectiveMainloopBwdSm90 {
 
         clear(tdKrdK);
         clear(tdVrdV);
+        // IsoMode 3 accumulates dV in the "dK" fragment (the epilogue writes it through the "dK" slot)
+        FrgTensordKV& acc_dV = IsoMode == 3 ? tdKrdK : tdVrdV;
 
         cutlass::ConsumerToken barrier_token = static_cast<cutlass::BarrierStatus>(shared_storage.pipelines.barrier_KV.try_wait(work_idx % 2));
         if (barrier_token == cutlass::BarrierStatus::WaitAgain) { shared_storage.pipelines.barrier_KV.wait(work_idx % 2); }
@@ -935,14 +944,18 @@ struct CollectiveMainloopBwdSm90 {
             consumer_wait(pipeline_q, smem_pipe_read);
             flash::gemm</*zero_init=*/true, /*wg_wait=*/-1, /*SwapAB=*/SdP_swapAB>(tiled_mma_SdP, tSrQ(_, _, _, smem_pipe_read.index()), tSrK, tSrS);
             Tensor tLSErLSE = make_fragment_like(tLSEsLSE(_, _0{}));
-            if constexpr (IsoMode == 1) { cute::copy(tLSEsLSE(_, smem_pipe_read.index()), tLSErLSE); }
+            if constexpr (IsoKV) { cute::copy(tLSEsLSE(_, smem_pipe_read.index()), tLSErLSE); }
             Tensor tdPrdP = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
             PipelineState_dO smem_pipe_read_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_read, smem_pipe_read_do);
             consumer_wait(pipeline_do, smem_pipe_read_do_cur);
-            flash::gemm</*zero_init=*/true, /*wg_wait=*/-1, /*SwapAB=*/SdP_swapAB>(tiled_mma_SdP, tdPrdO(_, _, _, smem_pipe_read_do_cur.index()), tdPrV, tdPrdP);
-            warpgroup_wait<1>();
+            if constexpr (IsoDK) {
+                flash::gemm</*zero_init=*/true, /*wg_wait=*/-1, /*SwapAB=*/SdP_swapAB>(tiled_mma_SdP, tdPrdO(_, _, _, smem_pipe_read_do_cur.index()), tdPrV, tdPrdP);
+                warpgroup_wait<1>();
+            } else {
+                warpgroup_wait<0>();  // only S is in flight
+            }
             Tensor scores = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SdP_swapAB>(tSrS.layout()));
-            if constexpr (IsoMode == 1) {
+            if constexpr (IsoKV) {
                 mask.template apply<true /*Seqlenk_mask*/, Is_causal, false /*Local_mask*/>(tSrS, m_block, n_block);
                 #pragma unroll
                 for (int mi = 0; mi < size<0>(scores); ++mi) {
@@ -963,10 +976,12 @@ struct CollectiveMainloopBwdSm90 {
                 }
             }
             Tensor tLSErdPsum = make_fragment_like(tLSEsdPsum(_, _0{}));
-            if constexpr (IsoMode == 1) { cute::copy(tLSEsdPsum(_, smem_pipe_read_do_cur.index()), tLSErdPsum); }
+            if constexpr (IsoKV && IsoDK) { cute::copy(tLSEsdPsum(_, smem_pipe_read_do_cur.index()), tLSErdPsum); }
             warpgroup_wait<0>();
             Tensor dS = make_tensor(tdPrdP.data(), scores.layout());
-            if constexpr (IsoMode == 1) {
+            if constexpr (!IsoDK) {
+                // IsoMode 3: no dS
+            } else if constexpr (IsoKV) {
                 #pragma unroll
                 for (int mi = 0; mi < size<0>(dS); ++mi) {
                     float const dP_sum_cur = tLSErdPsum(mi);
@@ -982,26 +997,30 @@ struct CollectiveMainloopBwdSm90 {
             if constexpr (kStages_dS == 1) {
                 cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
             }
-            if constexpr (IsoMode == 1) {
+            if constexpr (IsoDV) {
                 Tensor rP = make_tensor_like<Element>(tSrS);
                 flash::convert_type_out(tSrS, rP);
                 Tensor tPaP = smem_thr_copy_PdS.retile_S(rP);
                 cute::copy(smem_tiled_copy_PdS, tPaP, tPsP(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index())));
             }
-            Tensor rdS = make_tensor_like<Element>(tdPrdP);
-            flash::convert_type_out(tdPrdP, rdS);
-            Tensor tdSadS = smem_thr_copy_PdS.retile_S(rdS);
-            cute::copy(smem_tiled_copy_PdS, tdSadS, tdSsdS(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index())));
+            if constexpr (IsoDK) {
+                Tensor rdS = make_tensor_like<Element>(tdPrdP);
+                flash::convert_type_out(tdPrdP, rdS);
+                Tensor tdSadS = smem_thr_copy_PdS.retile_S(rdS);
+                cute::copy(smem_tiled_copy_PdS, tdSadS, tdSsdS(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index())));
+            }
             cutlass::arch::fence_view_async_shared();
             cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
-            if constexpr (IsoMode == 1) {
+            if constexpr (IsoDV) {
                 Tensor tdVrP = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sPt);
                 Tensor tdVrP_cur = tdVrP(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index()));
-                flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdVrP_cur, tdVrdO(_, _, _, smem_pipe_read_do_cur.index()), tdVrdV);
+                flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdVrP_cur, tdVrdO(_, _, _, smem_pipe_read_do_cur.index()), acc_dV);
             }
-            Tensor tdKrdS = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sdSt);
-            Tensor tdKrdS_cur = tdKrdS(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index()));
-            flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdKrdS_cur, tdKrQ(_, _, _, smem_pipe_read.index()), tdKrdK);
+            if constexpr (IsoDK) {
+                Tensor tdKrdS = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sdSt);
+                Tensor tdKrdS_cur = tdKrdS(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index()));
+                flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdKrdS_cur, tdKrQ(_, _, _, smem_pipe_read.index()), tdKrdK);
+            }
             warpgroup_wait<0>();
             pipeline_do.consumer_release(smem_pipe_read_do_cur);  // release dO
             pipeline_q.consumer_release(smem_pipe_read);   // release Q
@@ -1009,15 +1028,17 @@ struct CollectiveMainloopBwdSm90 {
             if constexpr (!Q_dO_same_stages) { ++smem_pipe_read_do; }
         };
 
-        int const n_heads = IsoMode == 1 ? params.qhead_per_khead_divmod.divisor : 1;
+        int const n_heads = IsoKV ? params.qhead_per_khead_divmod.divisor : 1;
         CUTLASS_PRAGMA_NO_UNROLL
         for (int hi = 0; hi < n_heads; ++hi) {
             CUTLASS_PRAGMA_NO_UNROLL
             for (int m_block = m_block_min; m_block < m_block_max; ++m_block) { bwd_step(m_block); }
         }
 
-        #pragma unroll
-        for (int i = 0; i < size(tdKrdK); ++i) { tdKrdK(i) *= params.softmax_scale; }
+        if constexpr (IsoDK) {
+            #pragma unroll
+            for (int i = 0; i < size(tdKrdK); ++i) { tdKrdK(i) *= params.softmax_scale; }
+        }
 
         if constexpr (Q_dO_same_stages) { smem_pipe_read_do = smem_pipe_read; }
         ++work_idx;

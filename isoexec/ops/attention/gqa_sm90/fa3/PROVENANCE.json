@@ -88,7 +88,7 @@
     {
       "file": "flash_bwd_launch_template.h",
       "upstream_sha256": "4a512cca378eed5d54733bfb177b2c50debed0f7ad79922356640d0feb941ac8",
-      "vendored_sha256": "7a0992791c2f46f4db3a31e88bd5d419d2a80d6da74463285c364181113bc6cd"
+      "vendored_sha256": "89161611f5672dc1e49532195c2cd716a67963d333fb13aeaa3dda11186c50c4"
     },
     {
       "file": "flash_bwd_postprocess_kernel.h",
@@ -253,7 +253,7 @@
     {
       "file": "mainloop_bwd_sm90_tma_gmma_ws.hpp",
       "upstream_sha256": "f936425b973dad87adaa7a24e88410a99d6a089774470c9dcdaa5d8b9859f4c5",
-      "vendored_sha256": "4831048d151ee6fd7e8026e5adfb5f6f7a32438940ac1b02437dd32b6b7c8050"
+      "vendored_sha256": "500d0da6a9b9ea5e78a5dd4a55e17e18b225a50f94b3ee3c3f06cd0381bd2d99"
     },
     {
       "file": "mainloop_fwd_sm80.hpp",
@@ -367,7 +367,7 @@
     },
     {
       "file": "mainloop_bwd_sm90_tma_gmma_ws.hpp",
-      "what": "IsoMode 1/2 (deterministic hdim-256 backward, spec.ISO_BWD): mode 1 loads K/V once per (key tile, KV head) and streams (query head of the group, query tile) pairs heads outer, tiles ascending, accumulating dK/dV in registers (no dQ); mode 2 runs the swapped roles (Q<-K, K<-Q, dO<-V, V<-dO) per (query tile, query head) over key tiles ascending, with the CTA's own query rows' LSE/dPsum and the transposed causal mask, accumulating dQ in the dK registers (no dV). No atomics. IsoMode 0 is upstream's kernel"
+      "what": "IsoMode 1-4 (deterministic hdim-256 backward, spec.ISO_BWD): mode 1 loads K/V once per (key tile, KV head) and streams (query head of the group, query tile) pairs heads outer, tiles ascending, accumulating dK/dV in registers (no dQ); mode 2 runs the swapped roles (Q<-K, K<-Q, dO<-V, V<-dO) per (query tile, query head) over key tiles ascending, with the CTA's own query rows' LSE/dPsum and the transposed causal mask, accumulating dQ in the dK registers (no dV). No atomics. IsoMode 0 is upstream's kernel; modes 3 (dV) / 4 (dK) are mode 1 with its two outputs in different CTAs (each skips the other output's GEMMs; mode 3 keeps dV in the dK fragment, unscaled)"
     },
     {
       "file": "epilogue_bwd.hpp",
@@ -375,7 +375,7 @@
     },
     {
       "file": "flash_bwd_launch_template.h",
-      "what": "run_iso_bwd: preprocess (no dQaccum clear), then the IsoMode 1 (dK/dV) pass and, concurrently on a per-device side stream joined before return, the IsoMode 2 (dQ, swapped operands) pass; run_mha_bwd_hdim256 takes it when params.deterministic (causal, no softcap, 16-bit)"
+      "what": "run_iso_bwd: preprocess (no dQaccum clear), then concurrently on per-device side streams joined before return: the dK / dV grid(s) (by size: IsoMode 4 + IsoMode 3 at key tile 48, or IsoMode 1 at key tile 64 or 80; highest-priority stream) and the IsoMode 2 (dQ, swapped operands) grid; run_mha_bwd_hdim256 takes it when params.deterministic (causal, no softcap, 16-bit)"
     },
     {
       "file": "flash_bwd_preprocess_kernel.h",

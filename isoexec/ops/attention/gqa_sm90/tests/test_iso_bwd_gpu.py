@@ -163,6 +163,28 @@ def test_autograd_uses_it_and_needs_no_torch_determinism_flag(ops):
         torch.use_deterministic_algorithms(previous)
 
 
+@pytest.mark.parametrize("hq,lens", [(4, (4096,)), (6, (2000, 2048, 48)), (3, (1, 79, 80, 81, 160))])
+def test_every_grid_layout_gives_the_same_bits(ops, hq, lens):
+    """run_iso_bwd picks the dK / dV grid layout (separate dK and dV grids at key tile 48, one grid at 64 or 80) from
+    the SM count; sm_margin shrinks that count, so the same inputs run every layout. Only the CTA that owns each
+    output changes, never its chain: the bits must not."""
+    q, k, v, do = _inputs(hq, 1, lens, seed=11)
+    cu, m = _cu(lens), max(lens)
+    o, lse = ops.varlen_fwd(q, k, v, cu, cu, m, m, SCALE)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    n80 = -(-sum(lens) // 80)
+    margins = sorted({0, sms - n80, sms - n80 + 1, sms - 2 * n80 + 1} & set(range(0, sms)))
+    outs = []
+    for margin in margins:
+        g = (torch.empty_like(q), torch.empty_like(k), torch.empty_like(v))
+        ops._ops().bwd(do, q, k, v, o, lse, *g, cu, cu, None, None, m, m, SCALE, True, -1, 0, 0.0, True, margin)
+        outs.append(g)
+    assert len(margins) >= 2
+    for g in outs[1:]:
+        for a, b in zip(outs[0], g):
+            assert torch.equal(_bits(a), _bits(b))
+
+
 def test_library_refuses_what_it_does_not_serve(ops):
     lens = (300,)
     q, k, v, do = _inputs(4, 1, lens, seed=9)

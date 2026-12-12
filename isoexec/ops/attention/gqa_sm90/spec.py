@@ -116,8 +116,12 @@ DETERMINISTIC_BWD_MAX_HEAD_DIM = 128
 #: Serves causal bf16 self-attention at Q/K and V head dim 256 (one offsets tensor for queries and keys).
 ISO_BWD = {
     "head_dim": 256,
-    "tiles": (64, 80),  # (kBlockM, kBlockN): FA3's sm90 hd256 backward tiles
+    "tiles": (64, 80),  # (kBlockM, kBlockN): FA3's sm90 hd256 backward tiles (the dQ grid's; the query tile is 64)
     "passes": ("dKdV", "dQ"),
+    # The dK / dV grid layout, chosen per call by how many SMs one grid at key tile 80 would fill (n80 =
+    # ceil(total_k / 80) * h_k): (fill limit, dK key tile, dV key tile, one CTA owns both). A layout only chooses
+    # which CTA owns which keys' outputs, never a chain: every layout gives the same bits.
+    "kv_layouts": (("n80 <= num_sm / 2", 48, 48, False), ("n80 <= num_sm", 64, 64, True), ("else", 80, 80, True)),
     "chains": {
         "dKdV": "per (key tile, KV head): (query head in group, query tile) heads outer, tiles ascending",
         "dQ": "per (query tile, query head): key tiles ascending",

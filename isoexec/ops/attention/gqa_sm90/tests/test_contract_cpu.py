@@ -142,7 +142,7 @@ def test_the_iso_backward_is_the_head_dim_256_deterministic_kernel():
     assert "needs self-attention" in api
     iso = main[main.index("mma_iso(Params const& params,"):main.index("    CUTLASS_DEVICE bool\n    mma(Params")]
     assert "atomic" not in iso.replace("no atomics", "")
-    assert spec.ISO_BWD["head_dim"] == 256 and spec.ISO_BWD["G"] == 1 and spec.ISO_BWD["tiles"] == (64, 80)
+    assert spec.ISO_BWD["head_dim"] == 256 and spec.ISO_BWD["G"] == 1 and spec.ISO_BWD["tiles"] == (64, 80) and {l[1] for l in spec.ISO_BWD["kv_layouts"]} == {48, 64, 80}
 
 
 def test_every_entry_pins_the_split_recipe_and_the_causal_window():
