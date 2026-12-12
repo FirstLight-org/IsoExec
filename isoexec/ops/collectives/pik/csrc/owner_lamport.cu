@@ -448,7 +448,62 @@ struct Kern {
   }
   static constexpr int kSmemBytes = 48 * 1024;      // the launch's minimum (cap >= 1 row at N <= 8192)
   static constexpr int kSmemMaxBytes = 160 * 1024;  // requested when the device allows it
-  __device__ static void norm_all(const Args& a, const char* r2) {
+  // The norm weight, loaded into registers ahead of the owned phase and staged into shared memory by norm_all.
+  // Staging it there with a scalar loop (N / blockDim dependent L2 round trips) sat between the owned phase and
+  // the first h group: H100 TP2 27B o M64, owned -> weights staged 2.8 us, staged -> first h vector 0.8 us.
+  // The staged values are the same (g, or 1 + g with __fadd_rn), so the norm's bits are unchanged.
+  static constexpr int kWVecs = 4;  // 16-byte vectors per thread: N <= 4 * blockDim * (8 bf16 | 4 fp32)
+  struct WPre {
+    uint4 v[kWVecs];
+    bool ok;
+  };
+  __device__ static WPre w_load(const Args& a) {
+    WPre p;
+    const int per = a.w_fp32 ? 4 : 8;
+    const int64_t nv = a.N / per;
+    p.ok = reinterpret_cast<uintptr_t>(a.w) % 16 == 0 && a.N % per == 0 && nv <= int64_t(kWVecs) * blockDim.x;
+    if (p.ok) {
+#pragma unroll
+      for (int q = 0; q < kWVecs; ++q) {
+        const int64_t j = threadIdx.x + int64_t(q) * blockDim.x;
+        if (j < nv) p.v[q] = reinterpret_cast<const uint4*>(a.w)[j];
+      }
+    }
+    return p;
+  }
+  // the staged gamma: g, or 1 + g (norm_mode 2), as norm_row applies it
+  __device__ static float w_gamma(const Args& a, float g) { return a.norm_mode == 2 ? __fadd_rn(1.f, g) : g; }
+  __device__ static void w_stage(const Args& a, const WPre& p, float* gs) {
+    if (!p.ok) {
+      for (int64_t j = threadIdx.x; j < a.N; j += blockDim.x) {
+        float g = a.w_fp32 ? static_cast<const float*>(a.w)[j] : __bfloat162float(static_cast<const __nv_bfloat16*>(a.w)[j]);
+        gs[j] = w_gamma(a, g);
+      }
+      return;
+    }
+    const int per = a.w_fp32 ? 4 : 8;
+    const int64_t nv = a.N / per;
+#pragma unroll
+    for (int q = 0; q < kWVecs; ++q) {
+      const int64_t j = threadIdx.x + int64_t(q) * blockDim.x;
+      if (j >= nv) continue;
+      float g[8];
+      if (a.w_fp32) {
+        const float* f = reinterpret_cast<const float*>(&p.v[q]);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) g[e] = f[e];
+      } else {
+        const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&p.v[q]);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) g[e] = __bfloat162float(h[e]);
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (e < per) gs[j * per + e] = w_gamma(a, g[e]);
+    }
+  }
+
+  __device__ static void norm_all(const Args& a, const char* r2, const WPre& wp) {
     extern __shared__ uint4 sm[];
     unsigned dyn;
     asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(dyn));
@@ -463,10 +518,7 @@ struct Kern {
     int64_t rpg = (a.M + gridDim.x - 1) / gridDim.x;
     rpg = rpg < 1 ? 1 : (rpg > cap ? cap : rpg);
     if (int64_t(blockIdx.x) * rpg >= a.M) return;
-    for (int64_t j = threadIdx.x; j < a.N; j += blockDim.x) {
-      float g = a.w_fp32 ? static_cast<const float*>(a.w)[j] : __bfloat162float(static_cast<const __nv_bfloat16*>(a.w)[j]);
-      gs[j] = a.norm_mode == 2 ? __fadd_rn(1.f, g) : g;
-    }
+    w_stage(a, wp, gs);
     const int K = int(a.N / (8 * kLanes));
     for (int64_t g0 = int64_t(blockIdx.x) * rpg; g0 < a.M; g0 += int64_t(gridDim.x) * rpg) {
       const int64_t gn = a.M - g0 < rpg ? a.M - g0 : rpg;
@@ -638,10 +690,16 @@ __global__ void __launch_bounds__(512) lamport_kernel(const __grid_constant__ Ar
   // 3. Owned rows: reduce (+ epilogue), store locally, two-shot: push the finished rows to every peer.
   if constexpr (EPI == EPI_ADD_RMS) {
     // 3. Owned rows reduced and joined, pushed as h.  4. Every row's norm from the receive area.
+    // the weight loads are in flight during the owned phase (after the wait: gamma is an input of the call)
+    typename K::WPre wp;
+    if (!early) wp = K::w_load(a);
     K::owned_h(a, rx, slot, gen);
     rearm();
-    if (early) pdl_wait();
-    K::norm_all(a, r2);
+    if (early) {
+      pdl_wait();
+      wp = K::w_load(a);
+    }
+    K::norm_all(a, r2, wp);
   } else {
     // 3. Owned rows: reduce, store locally, two-shot: push the finished rows to every peer.
     K::rows(a, rx, slot, r2, gen, true);

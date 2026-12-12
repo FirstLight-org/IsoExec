@@ -129,7 +129,9 @@ def test_nothing_touches_memory_before_griddepcontrol_wait():
     # its first write of an output tensor
     assert code[1] == "const bool early = EPI == EPI_ADD_RMS && a.prepushed == 2 && a.mode != 0;"
     assert code[2] == "if (!early) pdl_wait();"
-    assert "    if (early) pdl_wait();\n    K::norm_all(a, r2);" in body
+    # its first write of an output tensor. gamma (an input of the call) is loaded after the wait in either case.
+    assert "    if (early) {\n      pdl_wait();\n      wp = K::w_load(a);\n    }\n    K::norm_all(a, r2, wp);" in body
+    assert "    if (!early) wp = K::w_load(a);\n    K::owned_h(a, rx, slot, gen);" in body
     assert body.count("pdl_wait();") == 2
     assert "griddepcontrol.wait;" in CODE and "griddepcontrol.launch_dependents;" in CODE
 
