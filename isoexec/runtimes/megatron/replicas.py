@@ -123,7 +123,11 @@ def model_entries(module: Any, *, scope: str = "replicas") -> list[tuple[str, st
                 group = getattr(groups, "expt_dp", None) if expert else (getattr(groups, "dp_cp", None)
                                                                            or getattr(groups, "dp", None))
                 coordinate = 0 if group is None else group.rank()
-            entries.append((replica_key(logical, parameter.shape, full, tp_rank=tp.rank(), tp_size=tp.size(),
+            # An expert shard's coordinate is its expert-tensor rank (the TP rank only when ETP equals TP).
+            shard_rank, shard_size = tp.rank(), tp.size()
+            if not getattr(parameter, "allreduce", True) and etp not in (1, tp.size()):
+                shard_rank, shard_size = getattr(model, "_etp_rank"), etp
+            entries.append((replica_key(logical, parameter.shape, full, tp_rank=shard_rank, tp_size=shard_size,
                                         dp_coordinate=coordinate), logical, parameter))
     return entries
 

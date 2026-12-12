@@ -384,3 +384,34 @@ def fc2_compact_root(x, down, plan, *, out=None):
     return FP32; this explicit storage option cannot represent multi-leaf roots.
     """
     return _gemm(x, down, plan, 1, False, out=out, narrow=True)
+
+
+def fc1_dgrad_leaves(di, gate_up, plan: GroupedPlan, *, leaves=8):
+    """FC1's input gradient ``di @ gate_up[e]`` as an FP32 leaf-tree root, K-cut like FC2 (``spec.DGRAD_REDUCER``).
+
+    ``di`` is ``[R, 2I]`` as ``[d_gate | d_up]`` and ``gate_up`` is ``[E, 2I, H]`` as ``[gate; up]``. Leaf ``l`` of
+    ``leaves`` is gate rows ``l*I/leaves..`` followed by the same up rows: one K16 chain in that order, rounded to the
+    operand dtype, then the adjacent FP32 tree (lower leaf on the left). An ETP rank holding gate and up rows
+    ``r*I..(r+1)*I`` of the unsharded expert therefore computes the complete subtree of global leaves
+    ``r*leaves..(r+1)*leaves-1``, and the cross-rank tree over those roots is the unsharded tree. The caller rounds
+    the root once. The operands are reordered leaf-major in one copy each so FC2's kernel runs them unchanged.
+    """
+    _check(di, dtype=(torch.bfloat16, torch.float16), ndim=2)
+    _check(gate_up, dtype=di.dtype, device=di.device, ndim=3, contiguous=False)
+    rows, k2 = di.shape
+    experts, k2w, hidden = gate_up.shape
+    if k2 != k2w or k2 % (2 * leaves):
+        raise ValueError(f"dgrad: d_gate_up width {k2} does not match gate_up {k2w} in {leaves} leaves")
+    return _gemm(*leaf_major_operands(di, gate_up, leaves), plan, leaves, False)
+
+
+def leaf_major_operands(di, gate_up, leaves):
+    """``(di', w')`` with K reordered leaf-major (gate rows of leaf 0, up rows of leaf 0, gate rows of leaf 1, ...)
+    and the weight transposed to ``[E, H, 2I]`` (K contiguous), so ``di' @ w'[e].T == di @ gate_up[e]``."""
+    rows, k2 = di.shape
+    experts, _, hidden = gate_up.shape
+    width = k2 // (2 * leaves)
+    di_leaf = di.reshape(rows, 2, leaves, width).transpose(1, 2).reshape(rows, k2).contiguous()
+    # contiguous(): at one leaf the permutation is a plain transpose, which reshape returns as a strided view
+    w_leaf = gate_up.reshape(experts, 2, leaves, width, hidden).permute(0, 4, 2, 1, 3).reshape(experts, hidden, k2)
+    return di_leaf, w_leaf.contiguous()

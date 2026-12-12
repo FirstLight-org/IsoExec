@@ -11,10 +11,10 @@ from typing import Any
 import torch
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 
-from isoexec.compiler.realization.tp import gather_weight, global_shape
+from isoexec.compiler.realization.tp import gather_weight, global_shape, local_spec
 from isoexec.sync.pp_gather import broadcast_stage_stream, stage_schedule
 from isoexec.sync import identity
-from isoexec.sync.weights import gather_expert_stack, trainer_only
+from isoexec.sync.weights import gather_expert_split, gather_expert_stack, trainer_only
 from isoexec.nn import LMHead
 
 
@@ -23,7 +23,9 @@ class IsoExecWeightSource(WeightSource):
 
     ``metadata`` and ``iter_full()`` (vLLM 0.33's WeightSource contract) use the same logical names, order, dtypes and shapes.
     Tied parameters are emitted once. Every model-parallel rank must iterate in
-    the same order. A model that states a program identity streams it first (``isoexec.sync.identity``). Each EP-held expert role is streamed as every global expert, in order.
+    the same order. A model that states a program identity streams it first (``isoexec.sync.identity``). Each EP-held expert role is streamed as every global expert, in order,
+    at its full shape: with expert tensor parallelism (ETP>1 at EP>1) the stack gathered over EP is also gathered over
+    Megatron's expert-tensor group along the role's ETP axis.
     The caller must finish optimizer writes before transfer begins.
     """
 
@@ -41,6 +43,8 @@ class IsoExecWeightSource(WeightSource):
         self._groups = models[0].pg_collection
         self._tp_group = self._groups.tp
         self._pp_group = self._groups.pp
+        self._etp_size = getattr(models[0], "_etp_size", None)
+        self._etp_rank = getattr(models[0], "_etp_rank", None)
         self._head_name = next((str(node.target) for node in self._module.graph.nodes
                                 if node.op == "call_module"
                                 and isinstance(self._module.get_submodule(str(node.target)), LMHead)), None)
@@ -89,11 +93,38 @@ class IsoExecWeightSource(WeightSource):
                 continue
             roles.add((moe_path, role))
             prefix = name[: len(name) - len(logical_name)]
-            # EP>1 holds whole experts (ETP=1), so each global expert has the local shape.
-            entries += [(f"{prefix}{moe_path}.experts.{index}.{role}", parameter.dtype, tuple(parameter.shape),
+            # Whole experts (ETP=1) have the local shape; ETP>1 streams the shape before the ETP split.
+            shape = tuple(parameter.shape)
+            if self._expert_tensor_group() is not None:
+                shape = global_shape(self._module, logical_name, parameter, tp_size=tp_size, side="trainer",
+                                     etp_size=self._etp_size)
+            entries += [(f"{prefix}{moe_path}.experts.{index}.{role}", parameter.dtype, shape,
                          (moe_path, role, index))
                         for index in range(self._module.get_submodule(moe_path).num_experts)]
         return entries
+
+    def _expert_tensor_group(self):
+        """Megatron's expert-tensor group when it splits the held experts (ETP>1 at EP>1), else None."""
+        ep, etp = getattr(self._groups, "ep", None), getattr(self._groups, "expt_tp", None)
+        if ep is None or ep.size() == 1 or etp is None or etp.size() == 1:
+            return None
+        if self._etp_size != etp.size():
+            raise ValueError(f"weight sync: the model splits experts over ETP={self._etp_size}, its expert-tensor "
+                             f"group has {etp.size()} ranks")
+        return etp
+
+    def _gather_expert_tensor(self, moe_path: str, held, role: str, stack: torch.Tensor) -> torch.Tensor:
+        """The full ``[E, ...]`` stack of one expert role from every expert-tensor rank's split of it."""
+        if not held:
+            raise ValueError(f"{moe_path}: an EP rank with ETP>1 holds no expert of role {role}")
+        group = self._expert_tensor_group()
+        logical = next(name for name, p in self._module.named_parameters() if p is held[0].get_parameter(role))
+        local = held[0].get_parameter(role)
+        full = global_shape(self._module, logical, local, tp_size=self._tp_group.size(), side="trainer",
+                            etp_size=self._etp_size)
+        return gather_expert_split(stack, local_spec(self._module, logical, full, tp_size=self._tp_group.size(),
+                                                     tp_rank=self._tp_group.rank(), side="trainer",
+                                                     etp_size=self._etp_size, etp_rank=group.rank()), group)
 
     def _stage_metadata(self, entries) -> list[list[tuple[str, torch.dtype, tuple[int, ...]]]]:
         local = [(name, dtype, shape) for name, dtype, shape, _ in entries]
@@ -139,6 +170,8 @@ class IsoExecWeightSource(WeightSource):
                     held = _held_experts(moe)
                     stack = gather_expert_stack([expert.get_parameter(role).detach() for expert in held],
                                                 self._groups.ep, ids=_held_ids(moe), num_experts=moe.num_experts)
+                    if self._expert_tensor_group() is not None:
+                        stack = self._gather_expert_tensor(moe_path, held, role, stack)
                     stack_role = (moe_path, role)
                 yield name, stack[index]
 

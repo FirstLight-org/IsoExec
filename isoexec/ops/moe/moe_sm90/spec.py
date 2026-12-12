@@ -78,6 +78,13 @@ IMPLS: tuple[ImplSpec, ...] = (
 #: declares no ``min_segment`` (one FP32 accumulator chain per leaf), so G = 1: one segment of I / d_max per
 #: shard, rounded to the operand dtype, adjacent tree over the d_max shards (lower index on the left).
 FC2_REDUCER = {"rule": 3, "block": 16, "min_segment": None, "max_segments": None, "leaf_dtype": "operand"}
+#: FC1's input gradient, the contraction over the 2I gate/up width (``ops.fc1_dgrad_leaves``): rule 3 with FC2's
+#: reducer. The 2I axis is ETP-sharded as matching gate and up row ranges, so shard ``l`` of ``d_max`` is gate rows
+#: ``l*I/d_max..`` then the same up rows (``2I / d_max`` positions): one K16 chain per shard, rounded to the operand
+#: dtype, adjacent tree over the ``d_max`` shards. An ETP rank folds its ``d_max / ETP`` shards and the cross-rank tree
+#: (``pik`` tree all-reduce, lower rank on the left) finishes it; at EP>1 the FC2 tree finishes the same way
+#: (``expert_parallel._ETPReduceRows``).
+DGRAD_REDUCER = {**FC2_REDUCER, "shard": "gate_l_then_up_l"}
 #: The routed k-sum: rule 2 (sum over data-selected coordinates), one segment per selected expert, an FP32
 #: chain in ascending global expert ID (then route slot), the shared expert added after the chain, one final
 #: narrowing (``SM90_COMBINE_ORDER``).
@@ -102,6 +109,21 @@ def fc2_policy(intermediate: int, d_max: int):
 def fc2_bound(intermediate_local: int, n_leaves_local: int) -> dict:
     """What ``ops.fc2`` binds on one rank: ``n_leaves_local`` leaves of ``K_local / n_leaves_local`` columns."""
     return {"S": intermediate_local // n_leaves_local, "G": 1, "leaves": n_leaves_local}
+
+
+def dgrad_policy(intermediate: int, d_max: int):
+    """``schedule_policy`` segments for FC1's input-gradient K (2I) at leaf count ``d_max``."""
+    from isoexec.ops import schedule_policy
+
+    if intermediate % d_max:
+        raise ValueError(f"I={intermediate} does not split into {d_max} leaves")
+    return schedule_policy.reduce(2 * intermediate // d_max, b=DGRAD_REDUCER["block"],
+                                  min_segment=DGRAD_REDUCER["min_segment"], max_segments=DGRAD_REDUCER["max_segments"])
+
+
+def dgrad_bound(intermediate_local: int, n_leaves_local: int) -> dict:
+    """What ``ops.fc1_dgrad_leaves`` binds on one rank: ``n_leaves_local`` leaves of ``2 * I_local / n_leaves_local``."""
+    return {"S": 2 * intermediate_local // n_leaves_local, "G": 1, "leaves": n_leaves_local}
 
 
 def ksum_policy():

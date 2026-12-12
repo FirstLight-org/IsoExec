@@ -24,22 +24,37 @@ def _kind(owner: nn.Module) -> str:
     return "attn" if isinstance(owner, Attention) else "gdn" if isinstance(owner, GDN) else "other"
 
 
-def _degree(owner: nn.Module, role: str, *, tp_size: int, tp_rank: int, etp_size: int | None) -> tuple[int, int]:
+def _degree(owner: nn.Module, role: str, *, tp_size: int, tp_rank: int, etp_size: int | None,
+            etp_rank: int | None = None) -> tuple[int, int]:
     """Return the ranks a tensor splits over and this rank among them: ETP for expert tensors and
-    TP otherwise. ``etp_size=None`` means ETP equals TP."""
-    if etp_size is None or etp_size == tp_size or owner.tensor_axes()[role].kind != "expert":
+    TP otherwise. ``etp_size=None`` means ETP equals TP. An ETP other than 1 and TP (EP>1 with
+    expert tensor parallelism) states this rank's ETP coordinate in ``etp_rank``; at ETP=TP the TP
+    rank is the ETP rank unless ``etp_rank`` says otherwise."""
+    if etp_size is None or owner.tensor_axes()[role].kind != "expert":
         return tp_size, tp_rank
-    if etp_size != 1:
-        raise ValueError(f"Native expert tensors split over ETP=TP or ETP=1, got ETP={etp_size} at TP={tp_size}")
-    return 1, 0
+    if etp_size == 1:
+        return 1, 0
+    if etp_rank is None:
+        if etp_size != tp_size:
+            raise ValueError(f"Expert tensors split over ETP={etp_size} at TP={tp_size} need this rank's ETP rank")
+        etp_rank = tp_rank
+    if not 0 <= etp_rank < etp_size:
+        raise ValueError(f"ETP rank {etp_rank} out of range for ETP={etp_size}")
+    return etp_size, etp_rank
+
+
+def _sharded(tp_size: int, etp_size: int | None) -> bool:
+    """Whether any tensor splits: TP or, independently of it, the expert tensors' ETP."""
+    return tp_size > 1 or (etp_size or 1) > 1
 
 
 def local_spec(module: nn.Module, logical_name: str, full_shape: tuple[int, ...], *,
-               tp_size: int, tp_rank: int, side: str, etp_size: int | None = None) -> LocalSpec:
+               tp_size: int, tp_rank: int, side: str, etp_size: int | None = None,
+               etp_rank: int | None = None) -> LocalSpec:
     """Plan this rank's shard of one registered tensor at its global shape."""
     path, _, role = logical_name.rpartition(".")
     owner = module.get_submodule(path)
-    size, rank = _degree(owner, role, tp_size=tp_size, tp_rank=tp_rank, etp_size=etp_size)
+    size, rank = _degree(owner, role, tp_size=tp_size, tp_rank=tp_rank, etp_size=etp_size, etp_rank=etp_rank)
     dtype = str(module.get_parameter(logical_name).dtype)
     return axis_local_spec(logical_name, tuple(full_shape), tensor_axis(module, logical_name), dtype,
                            tp=size, rank=rank, side=side, kind=_kind(owner))
@@ -50,11 +65,11 @@ def shard_parameter_shapes(module: nn.Module, *, tp_size: int, side: str, etp_si
 
     TP1 leaves the module unchanged. Parameter owners supply ``tensor_axes()``.
     Expert tensors split along their declared ETP axis over ``etp_size`` ranks,
-    which is TP at EP=1; ETP=1 keeps whole experts. Names, dtypes, trainability,
-    ties, buffers, and FX code are preserved. This does not bind operations or
-    select weight data for a rank.
+    which is TP at EP=1; ETP=1 keeps whole experts, and at EP>1 any ETP splits them
+    whatever the TP. Names, dtypes, trainability, ties, buffers, and FX code are
+    preserved. This does not bind operations or select weight data for a rank.
     """
-    if tp_size == 1:
+    if not _sharded(tp_size, etp_size):
         return
     shapes: dict[nn.Parameter, tuple[tuple[int, ...], ShardAxis]] = {}
     for path, child in module.named_modules():
@@ -71,7 +86,7 @@ def shard_parameter_shapes(module: nn.Module, *, tp_size: int, side: str, etp_si
             if name not in axes:
                 raise ValueError(f"{logical_name}: tensor_axes() has no TP declaration")
             # Every rank holds the same local extent, so rank 0 plans the shape.
-            size, _ = _degree(child, name, tp_size=tp_size, tp_rank=0, etp_size=etp_size)
+            size, _ = _degree(child, name, tp_size=tp_size, tp_rank=0, etp_size=etp_size, etp_rank=0)
             spec = axis_local_spec(logical_name, tuple(parameter.shape), axes[name], str(parameter.dtype),
                                    tp=size, rank=0, side=side, kind=_kind(child))
             declaration = (spec.local_shape, axes[name])
@@ -137,11 +152,11 @@ def global_shape(module: nn.Module, logical_name: str, tensor: torch.Tensor, *,
                  tp_size: int, side: str, etp_size: int | None = None) -> tuple[int, ...]:
     """Return the global shape of a TP-local registered tensor."""
     shape = list(tensor.shape)
-    if tp_size == 1:
+    if not _sharded(tp_size, etp_size):
         return tuple(shape)
     path, _, role = logical_name.rpartition(".")
     owner = module.get_submodule(path)
-    size, _ = _degree(owner, role, tp_size=tp_size, tp_rank=0, etp_size=etp_size)
+    size, _ = _degree(owner, role, tp_size=tp_size, tp_rank=0, etp_size=etp_size, etp_rank=0)
     axis = tensor_axis(module, logical_name)
     if axis.kind == "replicated" or size == 1:
         return tuple(shape)
@@ -157,12 +172,13 @@ def global_shape(module: nn.Module, logical_name: str, tensor: torch.Tensor, *,
 
 
 def slice_weight(module: nn.Module, logical_name: str, tensor: torch.Tensor, *,
-                 tp_size: int, tp_rank: int, side: str, etp_size: int | None = None) -> torch.Tensor:
+                 tp_size: int, tp_rank: int, side: str, etp_size: int | None = None,
+                 etp_rank: int | None = None) -> torch.Tensor:
     """Select one rank's shard of a full tensor."""
-    if tp_size == 1:
+    if not _sharded(tp_size, etp_size):
         return tensor
     spec = local_spec(module, logical_name, tuple(tensor.shape), tp_size=tp_size, tp_rank=tp_rank, side=side,
-                      etp_size=etp_size)
+                      etp_size=etp_size, etp_rank=etp_rank)
     return spec.slice(tensor)
 
 

@@ -190,6 +190,10 @@ NOT_RUN_HERE: dict[str, str] = {
         "a torchrun script (one NCCL rank per GPU, 2 or 4 GPUs): contiguous CP attention + GDN hand-off over real "
         "point-to-point, bitwise vs CP=1; run with torchrun --nproc-per-node N"
     ),
+    "isoexec/ops/moe/tests/ep_etp_matrix_gpu.py": (
+        "multi-mode EP x ETP battery: one torchrun per Megatron NCCL layout (4/8 ranks) plus a 1-GPU reference and a "
+        "compare pass; driven by its suite mode (see its docstring), not by one pytest process"
+    ),
     "isoexec/ops/moe/tests/ep_matrix_gpu.py": (
         "multi-mode EP battery: one torchrun per NCCL layout (2/4 ranks), 8/16-rank simulations on one GPU, then "
         "a compare pass; driven by a session script (see its docstring), not by one pytest process"

@@ -17,6 +17,20 @@ def bits(a, b):
     assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
+def _leaf_dgrad(di, gate_up, leaves):
+    """sum over the 2I rows of gate_up as `leaves` BF16 leaves (gate rows l, then up rows l), adjacent FP32 tree"""
+    inter = di.size(1) // 2
+    width = inter // leaves
+    parts = []
+    for leaf in range(leaves):
+        rows = torch.cat([torch.arange(leaf * width, (leaf + 1) * width),
+                          torch.arange(inter + leaf * width, inter + (leaf + 1) * width)]).to(di.device)
+        parts.append((di[:, rows].float() @ gate_up[rows].float()).to(di.dtype).float())
+    while len(parts) > 1:
+        parts = [parts[i] + parts[i + 1] for i in range(0, len(parts), 2)]
+    return parts[0]
+
+
 @pytest.mark.parametrize("rows", [1, 33, 257])
 @pytest.mark.parametrize("weight_after_fc2", [False, True])
 @pytest.mark.parametrize("hidden,intermediate", [(128, 128), (2048, 1408)], ids=["small", "qwen15"])
@@ -60,7 +74,10 @@ def test_training_forward_and_backward(rows, weight_after_fc2, hidden, intermedi
         if weight_after_fc2:
             y = root[lo:hi].to(x.dtype) + (y - y.detach())
             y = y * pp[:, None].to(x.dtype)
-        gx, gp, ga, gb = torch.autograd.grad(y, (xx, pp, a, b), dy[lo:hi].to(x.dtype))
+        gx, gp, ga, gb, graw = torch.autograd.grad(y, (xx, pp, a, b, raw), dy[lo:hi].to(x.dtype))
+        # dx is the leafed FC1 dgrad (ops.fc1_dgrad_leaves: 8 BF16 leaves of gate_l + up_l, adjacent FP32
+        # tree, schedule policy 7.4), not one cuBLAS GEMM: model the leaves, keep cuBLAS inside each leaf.
+        gx = _leaf_dgrad(graw.to(x.dtype), a, 8).to(x.dtype)
         refs[0][lo:hi], refs[1][lo:hi], refs[2][e], refs[3][e] = gx, gp, ga, gb
     for got, ref in zip(grads, refs):
         assert torch.isfinite(got).all() and got.abs().sum() > 0

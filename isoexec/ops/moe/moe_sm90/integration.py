@@ -33,12 +33,14 @@ def _compact_root(h, down, plan):
 
 
 def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, weight_after_fc2=False,
-               defer_weight_after_fc2=False):
+               defer_weight_after_fc2=False, dgrad_group=None):
     """Unified expert seam, with explicit lossless storage for one local leaf.
 
     Default callers receive FP32 roots. The ETP owner may opt into compact BF16
     roots because it widens before the cross-rank tree. Training retains FP32
     output and the existing VJP even when that storage option is requested.
+    ``dgrad_group`` is the expert-tensor group over which the backward finishes FC1's input-gradient leaf tree
+    (``autograd._fc1_dgrad``); ``None`` when this rank holds all of the expert's leaves.
     """
     from isoexec.ops.moe.carriers import ExpertOutputs
     from isoexec.ops.moe.moe_sm90.moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
@@ -80,7 +82,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
         plan = ops.make_plan_from_counts(counts, permuted.shape[0])
         if torch.is_grad_enabled() and any(t.requires_grad for t in (permuted, probs, gate_up, down)):
             rows = _Experts.apply(permuted, probs, gate_up, down, plan, n_leaves,
-                                  weight_after_fc2, defer_weight_after_fc2)
+                                  weight_after_fc2, defer_weight_after_fc2, dgrad_group)
         else:
             with torch.no_grad():
                 h = ops.fc1_glu(permuted, gate_up, plan, None if weight_after_fc2 else probs)

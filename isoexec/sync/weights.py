@@ -133,4 +133,20 @@ def gather_expert_stack(held: Sequence[torch.Tensor], group, *, ids: Sequence[in
     return out
 
 
-__all__ = ["gather_expert_stack", "gather_full"]
+def gather_expert_split(stack: torch.Tensor, spec: LocalSpec, group) -> torch.Tensor:
+    """Rebuild a ``[E, ...]`` stack of full experts from every expert-tensor rank's split of the same experts.
+
+    ``spec`` plans one expert tensor's split (its ``tp`` is the ETP degree); every row of ``stack`` is split the same
+    way, so one gather over ``group`` rebuilds the whole stack along ``spec.dim + 1``. Bytes only."""
+    import torch.distributed as dist
+
+    if not spec.sharded:
+        return stack
+    if group is None or dist.get_world_size(group) != spec.tp:
+        raise ShardError(f"{spec.name}: an ETP={spec.tp} expert split needs its expert-tensor group")
+    if spec.segments is not None or spec.dim is None or units_replicate(spec.tp, spec.units, spec.policy or "replicate"):
+        raise ShardError(f"{spec.name}: an expert split must be one contiguous axis (got {spec.axis})")
+    return _gather_tp_to_full(stack.contiguous(), spec.dim + 1, spec.stride, group)
+
+
+__all__ = ["gather_expert_split", "gather_expert_stack", "gather_full"]

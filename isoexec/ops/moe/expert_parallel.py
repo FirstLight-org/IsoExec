@@ -1,5 +1,7 @@
 """Expert-parallel movement and expert-tensor-parallel fixed-tree reduction for MoE bindings.
-EP places terms by ascending global expert ID; ETP folds fixed K leaves, and placements forbid combining EP>1 with ETP>1.
+EP places terms by ascending global expert ID; ETP folds fixed K leaves. At EP>1 with ETP>1 (trainer) the owner's
+expert-tensor group gathers the routes its members received, each member folds its leaves of every route, the
+fixed tree finishes over the group and each member keeps the rows it received (``_etp_owner_rows``).
 Deferred owner combination must also receive an owner-aware shared expert to avoid reducing its fc2 result twice."""
 
 from __future__ import annotations
@@ -127,6 +129,118 @@ class _TPShardTokens(torch.autograd.Function):
         full.narrow(0, t0, t1 - t0).copy_(g)
         dist.all_reduce(full, op=dist.ReduceOp.SUM, group=ctx.group)
         return full, None, None, None, None
+
+
+class _ETPGatherRows(torch.autograd.Function):
+    """All-gather the expert-tensor group's received rows into the group's route order; backward selects this
+    rank's rows.
+
+    The order is the same on every member. The gradient arriving here is the same on every member too: the expert
+    backward finishes its input-gradient tree over the group (``autograd._fc1_dgrad``), so selecting this rank's
+    rows is the exact adjoint and moves no addition."""
+
+    @staticmethod
+    def forward(ctx, rows, nmax, order, mine, group):  # type: ignore[override]
+        ctx.save_for_backward(mine)
+        return _gather_padded(rows, nmax, group).index_select(0, order)
+
+    @staticmethod
+    def backward(ctx, g):  # type: ignore[override]
+        (mine,) = ctx.saved_tensors
+        return g.index_select(0, mine), None, None, None, None
+
+
+class _ETPReduceRows(torch.autograd.Function):
+    """Finish FC2's fixed leaf tree over the expert-tensor group (pik's FP32 tree, lower rank on the left) and keep
+    the rows this rank received; backward reassembles every member's row gradients in route order (each route has one
+    receiver), so each member's partial receives the gradient of the complete sum. Bytes only besides the tree."""
+
+    @staticmethod
+    def forward(ctx, partial, mine, positions, slots, nmax, group):  # type: ignore[override]
+        from isoexec.ops.collectives.pik.allreduce import tree_all_reduce
+
+        ctx.save_for_backward(positions, slots)
+        ctx.nmax, ctx.group, ctx.n = nmax, group, int(partial.shape[0])
+        # index_select copies out of the (possibly borrowed symmetric) reduction buffer.
+        return tree_all_reduce(partial.contiguous(), group=group).index_select(0, mine)
+
+    @staticmethod
+    def backward(ctx, g):  # type: ignore[override]
+        positions, slots = ctx.saved_tensors
+        gathered = _gather_padded(g, ctx.nmax, ctx.group)
+        full = g.new_empty(ctx.n, g.shape[1]).index_copy_(0, positions, gathered.index_select(0, slots))
+        return full, None, None, None, None, None
+
+
+def _gather_padded(rows: torch.Tensor, nmax: int, group) -> torch.Tensor:
+    """Every member's rows in member order, each padded to ``nmax`` (padding is never read)."""
+    import torch.distributed as dist
+
+    n = int(rows.shape[0])
+    pad = rows.new_empty((nmax,) + tuple(rows.shape[1:]))
+    if n:
+        pad[:n].copy_(rows)
+    out = rows.new_empty((dist.get_world_size(group) * nmax,) + tuple(rows.shape[1:]))
+    dist.all_gather_into_tensor(out, pad.contiguous(), group=group)
+    return out
+
+
+def etp_route_order(recv: list[list[int]], sources: list[list[int]]) -> tuple[list[int], list[int], int, int]:
+    """Where each member's received rows sit in the expert-tensor group's route order.
+
+    ``recv[q][j]`` rows reached member ``q`` from its EP peer ``j``, whose global rank is ``sources[q][j]``; a member
+    lays them out by ``j``. The group orders the blocks by source global rank (Megatron's dense ``tp-cp-ep-dp``
+    order: data shard, then the token slice of each TP rank), so an expert's routes reach its grouped GEMM in the
+    token order of the concatenated shards whatever the ETP degree. Returns ``(positions, slots, total, nmax)``:
+    member ``q``'s ``i``-th row is route ``positions[k]`` and gathered slot ``slots[k] = q * nmax + i``, listed by
+    ``(q, i)``."""
+    blocks = sorted((sources[q][j], q, j) for q in range(len(recv)) for j in range(len(recv[q])))
+    if len({b[0] for b in blocks}) != len(blocks):
+        raise ShardError(f"ETP route order: a source rank serves two members of one expert-tensor group: {sources}")
+    start: dict[tuple[int, int], int] = {}
+    at = 0
+    for _, q, j in blocks:
+        start[q, j] = at
+        at += recv[q][j]
+    nmax = max(sum(row) for row in recv)
+    positions: list[int] = []
+    slots: list[int] = []
+    for q, row in enumerate(recv):
+        i = 0
+        for j, c in enumerate(row):
+            positions += range(start[q, j], start[q, j] + c)
+            slots += range(q * nmax + i, q * nmax + i + c)
+            i += c
+    return positions, slots, at, nmax
+
+
+def _etp_owner_rows(inner, r_rows, r_exp, r_prb, gate_up, down, *, recv, sources, etp_rank, etp_group, kw):
+    """FP32 expert rows, weighted after the complete FC2 tree, for the routes this rank received, in receive order.
+
+    Every member of the owner's expert-tensor group computes its leaves of every route the group received (the
+    gathered batch), the FC2 tree finishes over the group (``_ETPReduceRows``), and the routing weight is applied to
+    the complete root as the single-rank FC2 epilogue does: ``round(round(root) * round(p))`` widened."""
+    positions, slots, total, nmax = etp_route_order(recv, sources)
+    dev, H = r_rows.device, int(r_rows.shape[1])
+    if not total:
+        # An idle group still enters the return and both dispatch backward collectives.
+        return r_rows.to(torch.float32) + r_prb.to(torch.float32)
+    pos = torch.tensor(positions, dtype=torch.int64, device=dev)
+    slot = torch.tensor(slots, dtype=torch.int64, device=dev)
+    order = torch.empty_like(pos).index_copy_(0, pos, slot)
+    lo = sum(sum(row) for row in recv[:etp_rank])
+    mine = pos[lo:lo + sum(recv[etp_rank])]
+    x_all = _ETPGatherRows.apply(r_rows, nmax, order, mine, etp_group)
+    e_all = _gather_padded(r_exp.to(torch.int32), nmax, etp_group).index_select(0, order)
+    ones = torch.ones(total, 1, dtype=torch.float32, device=dev)  # read by neither FC1 nor the deferred FC2
+    got: ExpertOutputs = inner(x_all, RoutingResult(e_all.view(total, 1), ones, None), gate_up, down,
+                               **{**kw, "weight_after_fc2": True, "defer_weight_after_fc2": True})
+    if got.layout != "permuted" or not isinstance(got.extra, torch.Tensor):
+        raise ShardError("moe.expert_mlp at EP>1, ETP>1 needs the permuted-rows layout with its row permutation")
+    rows = got.rows if got.rows.dtype == torch.float32 else got.rows.to(torch.float32)
+    partial = rows.new_empty(total, H).index_copy_(0, got.extra.long(), rows)
+    root = _ETPReduceRows.apply(partial, mine, pos, slot, nmax, etp_group)
+    return (root.to(r_rows.dtype) * r_prb.to(r_rows.dtype)).float()
 
 
 def token_shard(n_tokens: int, ds: int, ds_rank: int) -> tuple[int, int]:
@@ -293,9 +407,15 @@ def expert_dispatch(
 
     The token slices are cut over the TP group only, whose ranks hold the same stream. Peers in the
     EP group may hold different tokens (DP replicas, or the zigzag rows of a CP cut): each sends its own
-    routes and folds its own tokens, and nothing here reads a token's sequence position."""
+    routes and folds its own tokens, and nothing here reads a token's sequence position.
+
+    At ``placement.etp.size > 1`` an owner is an expert-tensor group: ``inner`` must already carry its ``n_leaves``
+    and ``dgrad_group`` seams, and :func:`_etp_owner_rows` computes the rows (after-FC2 routing weights only)."""
     ds, ds_rank = placement.tp.size, placement.tp.rank
     ds_group = cast("torch.distributed.ProcessGroup | None", placement.tp.group)
+    etp, etp_rank = placement.etp.size, placement.etp.rank
+    etp_group = placement.etp.group
+    sources: list[list[int]] = []  # each expert-tensor member's EP peers by global rank, gathered once
 
     def f(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor, **kw) -> ExpertOutputs:
         import torch.distributed as dist
@@ -327,8 +447,22 @@ def expert_dispatch(
         send = torch.bincount(owner, minlength=ep)
         recv = torch.empty(ep, dtype=torch.int64, device=dev)
         dist.all_to_all_single(recv, send, group=ep_group)
-        both = torch.stack([send, recv]).tolist()  # ONE device->host sync for both split vectors
-        send_c, recv_c = both[0], both[1]
+        if etp > 1:
+            if not kw.get("weight_after_fc2", False):
+                raise ShardError("EP>1 with ETP>1 applies routing weights after the complete FC2 tree")
+            if dist.get_rank(etp_group) != etp_rank:
+                raise ShardError("EP x ETP: the Placement's ETP rank disagrees with its group handle")
+            if not sources:
+                mine_src = torch.tensor(dist.get_process_group_ranks(ep_group), dtype=torch.int64, device=dev)
+                peers = torch.empty(etp * ep, dtype=torch.int64, device=dev)
+                dist.all_gather_into_tensor(peers, mine_src, group=etp_group)
+                sources.extend(peers.view(etp, ep).tolist())
+            peer_recv = torch.empty(etp * ep, dtype=torch.int64, device=dev)
+            dist.all_gather_into_tensor(peer_recv, recv, group=etp_group)
+            both = torch.cat([send, recv, peer_recv]).tolist()  # still ONE device->host sync
+        else:
+            both = torch.stack([send, recv]).reshape(-1).tolist()  # ONE device->host sync for both split vectors
+        send_c, recv_c = both[:ep], both[ep:2 * ep]
         n_recv = int(sum(recv_c))
         # Evidence only (printed when the campaign evidence sink is on): which owners this rank's
         # routes went to and whose routes it serves. Both vectors are already on the host.
@@ -344,7 +478,11 @@ def expert_dispatch(
         r_exp = _a2a(torch.remainder(flat, e_local).index_select(0, order), recv_c, send_c, ep_group)
         r_prb = _EPAllToAll.apply(ps.reshape(-1, 1).index_select(0, order), recv_c, send_c, ep_group)
         # (3) compute -- the unchanged single-rank binding, as a k == 1 pseudo-batch
-        if n_recv:
+        if etp > 1:
+            recv_etp = [both[2 * ep + q * ep: 2 * ep + (q + 1) * ep] for q in range(etp)]
+            local = _etp_owner_rows(inner, r_rows, r_exp, r_prb.view(n_recv, 1), gate_up, down, recv=recv_etp,
+                                    sources=sources, etp_rank=etp_rank, etp_group=etp_group, kw=kw)
+        elif n_recv:
             got: ExpertOutputs = inner(
                 r_rows,
                 RoutingResult(r_exp.to(torch.int32).view(n_recv, 1), r_prb.view(n_recv, 1), None),
@@ -397,7 +535,7 @@ def expert_dispatch(
             full = _EPRowExchange.apply(folded, torch.arange(t0, t1, device=dev), counts, max(counts), T, ds_group)
         return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
 
-    f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_a2a"
+    f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_a2a" + (f"_etp{etp}" if etp > 1 else "")
     return f
 
 
@@ -458,6 +596,9 @@ def engine_expert_dispatch(
     ds_group = cast("torch.distributed.ProcessGroup | None", placement.tp.group)
     if placement.sp:
         raise ShardError("engine EP dispatch keeps the replicated residual stream (Placement.sp=False)")
+    if placement.etp.size > 1:
+        raise ShardError("engine EP dispatch holds whole experts (ETP=1); expert tensor parallelism at EP>1 is "
+                         "a trainer placement")
 
     def f(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor, **kw) -> ExpertOutputs:
         import torch.distributed as dist
@@ -556,6 +697,7 @@ __all__ = [
     "ep_routing_census_state",
     "expert_dispatch",
     "expert_reduce",
+    "etp_route_order",
     "set_engine_token_bound",
     "token_shard",
 ]
