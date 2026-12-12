@@ -128,10 +128,11 @@ __global__ __launch_bounds__(128) void small_gemm(
           h = rounded<T>(__fmul_rn(h, probs[row]));
         static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(h);
       } else {
+        float v = after_fc2<T>(d[j], probs, row);
         if (narrow)
-          static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(d[j]);
+          static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(v);
         else
-          static_cast<float *>(output)[int64_t(row) * n + nc] = d[j];
+          static_cast<float *>(output)[int64_t(row) * n + nc] = v;
       }
     }
   }

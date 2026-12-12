@@ -4,18 +4,25 @@
 #include "tma.cuh"
 #include "wgmma.cuh"
 
-template <class T, int R, int GROUPS, bool COALESCE, bool NARROW = false>
+// SUB > 1: a plan tile of SUB * R rows is served by SUB CTAs of R rows (scheduling only: every element is
+// the same four-atom chain).
+template <class T, int R, int GROUPS, bool COALESCE, bool NARROW = false, int SUB = 1>
 __global__ __launch_bounds__(128) void single_leaf(
-    void *out, const int *tiles, const int *total, int n,
+    void *out, const int *tiles, const int *total, const float *probs, int n,
     const __grid_constant__ CUtensorMap xm,
     const __grid_constant__ CUtensorMap wm) {
   auto *output = static_cast<float *>(out);
   auto *compact = static_cast<T *>(out);
   constexpr int N = 64 * GROUPS, A = R * 64, D = R == 16 ? 8 : 32;
-  int cols = (n + N - 1) / N, tile = blockIdx.x / cols;
+  // Padded staging rows: eight lanes of a column pair land in distinct banks.
+  constexpr int PITCH = N + 8;
+  int cols = (n + N - 1) / N, tile = blockIdx.x / cols / SUB;
   if (tile >= *total)
     return;
-  int first = tiles[3 * tile + 1], end = min(tiles[3 * tile + 2], first + R);
+  int first = tiles[3 * tile + 1] + blockIdx.x / cols % SUB * R,
+      end = min(tiles[3 * tile + 2], first + R);
+  if (first >= end)
+    return;
   int expert = tiles[3 * tile], col = blockIdx.x % cols * N;
   extern __shared__ __align__(1024) unsigned char storage[];
   auto *sm = reinterpret_cast<uint16_t *>(storage);
@@ -71,13 +78,16 @@ __global__ __launch_bounds__(128) void single_leaf(
         row = first + warp * 16 + lane / 4 + (j % 4 / 2) * 8;
         nc = col + g * 64 + (j / 4) * 8 + (lane % 4) * 2 + j % 2;
       }
+      float v = rounded<T>(d[g][j]);
+      if (row < end)
+        v = after_fc2<T>(v, probs, row);
       if constexpr (COALESCE)
-        scratch[(row - first) * N + nc - col] = rounded<T>(d[g][j]);
+        scratch[(row - first) * PITCH + nc - col] = v;
       else if (row < end && nc < n) {
         if constexpr (NARROW)
-          compact[int64_t(row) * n + nc] = cast<T>(d[g][j]);
+          compact[int64_t(row) * n + nc] = cast<T>(v);
         else
-          output[int64_t(row) * n + nc] = rounded<T>(d[g][j]);
+          output[int64_t(row) * n + nc] = v;
       }
     }
   }
@@ -88,7 +98,7 @@ __global__ __launch_bounds__(128) void single_leaf(
       if (row < end && nc + 3 < n &&
           (NARROW ? (uintptr_t(compact + int64_t(row) * n + nc) & 7) == 0
                   : (uintptr_t(output + int64_t(row) * n + nc) & 15) == 0)) {
-        float4 value = reinterpret_cast<float4 *>(scratch)[v];
+        float4 value = *reinterpret_cast<float4 *>(scratch + (v * 4 / N) * PITCH + v * 4 % N);
         if constexpr (NARROW)
           *reinterpret_cast<uint2 *>(compact + int64_t(row) * n + nc) =
               make_uint2(pack_leaf<T>(value.x, value.y),
@@ -100,9 +110,11 @@ __global__ __launch_bounds__(128) void single_leaf(
         for (int j = 0; j < 4; ++j)
           if (nc + j < n) {
             if constexpr (NARROW)
-              compact[int64_t(row) * n + nc + j] = cast<T>(scratch[v * 4 + j]);
+              compact[int64_t(row) * n + nc + j] =
+                  cast<T>(scratch[(v * 4 / N) * PITCH + v * 4 % N + j]);
             else
-              output[int64_t(row) * n + nc + j] = scratch[v * 4 + j];
+              output[int64_t(row) * n + nc + j] =
+                  scratch[(v * 4 / N) * PITCH + v * 4 % N + j];
           }
       }
     }

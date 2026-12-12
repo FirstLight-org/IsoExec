@@ -89,7 +89,7 @@ def test_binding_uses_declared_facts_without_placement_materialization_or_execut
         module = target.get_submodule(site.removesuffix(".row_parallel"))
         assert group is tp_group
         assert module.slots.resolved()["row_parallel"] is bound
-        assert bound.impl == "pik_tree" and bound.fn is _must_not_execute
+        assert bound.impl == "policy_segtree" and bound.fn is _must_not_execute
     assert str(source.graph) == str(target.graph) == graph_before
     assert target.get_parameter("lexicon.weight") is target.get_parameter("readout.weight")
     for name, parameter in parameters.items():
@@ -377,3 +377,72 @@ def test_ep_replicas_contribute_once_to_megatron_optimizer_norm():
         assert not getattr(layer.expert, "shared", False)
     assert old_squared == 320.
     assert corrected_squared == canonical_squared == 41.
+
+
+@pytest.mark.parametrize(("tp", "cp", "dp", "ep", "etp"), [
+    (2, 1, 2, 2, 2), (4, 1, 1, 2, 2), (4, 1, 2, 2, 4), (1, 1, 4, 2, 2), (2, 1, 4, 2, 4), (8, 1, 2, 2, 8),
+    (2, 2, 2, 2, 4), (8, 1, 1, 4, 2),
+])
+def test_placement_admits_expert_tensor_parallelism_at_ep(tp, cp, dp, ep, etp):
+    """At EP>1 the expert-tensor group is Megatron's own, at every ETP Megatron admits (ETP*EP | TP*CP*DP)."""
+    group = lambda n: dist.ProcessGroup(0, n)  # noqa: E731
+    groups = SimpleNamespace(tp=group(tp), ep=group(ep), dp=group(dp), pp=group(1), cp=group(cp), expt_tp=group(etp))
+    placement = _binding.placement_from_groups(groups)
+    assert (placement.tp.size, placement.ep.size, placement.etp.size) == (tp, ep, etp)
+    assert placement.etp.group is groups.expt_tp
+
+
+@pytest.mark.parametrize(("tp", "dp", "ep", "etp", "match"), [
+    (2, 1, 2, 2, "must divide"),            # ETP*EP = 4 does not divide TP*CP*DP = 2
+    (4, 1, 2, 3, "admits expert_tensor"),   # not a power of two
+    (2, 2, 1, 1, "expert_tensor_parallel_size=2 at TP=2, EP=1"),
+])
+def test_placement_refuses_layouts_megatron_refuses(tp, dp, ep, etp, match):
+    group = lambda n: dist.ProcessGroup(0, n)  # noqa: E731
+    groups = SimpleNamespace(tp=group(tp), ep=group(ep), dp=group(dp), pp=group(1), cp=group(1), expt_tp=group(etp))
+    with pytest.raises(ValueError, match=match):
+        _binding.placement_from_groups(groups)
+
+
+@pytest.mark.parametrize("etp_rank", [0, 1])
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_ep2_etp2_moe_binding_splits_owned_experts(monkeypatch, tp, etp_rank):
+    """EP2 x ETP2: whole-expert ownership by EP rank, each owned expert split over the expert-tensor group; the
+    expert binding carries the local leaves and the input-gradient group, the dispatch the ETP owner tree."""
+    from isoexec.nn.moe import ETP_OWNER_TREE
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    one = dist.ProcessGroup(0, 1)
+    tp_group, ep_group, etp_group = dist.ProcessGroup(0, tp), dist.ProcessGroup(1, 2), dist.ProcessGroup(etp_rank, 2)
+    groups = SimpleNamespace(tp=tp_group, ep=ep_group, dp=dist.ProcessGroup(0, 4 // tp), pp=one, cp=one,
+                             expt_tp=etp_group)
+    placement = _binding.placement_from_groups(groups, sp=tp > 1)
+    target = _graph_module(inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=16, shared_intermediate=4,
+                                   weight_after_fc2=True), "x")
+    _binding.bind_trainer_ops(target, tp_group=tp_group, sp=tp > 1, placement=placement)
+
+    held = sorted({int(name.split(".")[2]) for name, _ in target.named_parameters() if ".experts." in name})
+    assert held == [2, 3]  # EP rank 1
+    experts = target.layer.slots.resolved()["expert_mlp"]
+    assert (experts.inputs["etp"], experts.inputs["fc2_leaves_local"], experts.inputs["etp_movement"]) == (
+        2, placement.leaves // 2, ETP_OWNER_TREE)
+    assert experts.inputs["seams"] == ("n_leaves", "dgrad_group") and experts.inputs["ep"] == 2
+    assert target.layer.slots.expert_mlp.__name__ == "expert_mlp_ep2_a2a_etp2"
+    assert target.layer.slots.resolved()["combine"].inputs["ep_movement"] == "owner_fold"
+
+
+def test_ep_etp_refuses_weights_before_fc2_and_engines(monkeypatch):
+    from dataclasses import replace
+
+    from isoexec.nn.component import PlacementError
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    one, pair = dist.ProcessGroup(0, 1), dist.ProcessGroup(0, 2)
+    groups = SimpleNamespace(tp=one, ep=pair, dp=dist.ProcessGroup(0, 4), pp=one, cp=one, expt_tp=pair)
+    placement = _binding.placement_from_groups(groups)
+    before = _graph_module(inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=16), "x")
+    with pytest.raises(PlacementError, match="after the complete FC2 tree"):
+        _binding.bind_trainer_ops(before, tp_group=one, placement=placement)
+    engine = inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=16, weight_after_fc2=True)
+    with pytest.raises(PlacementError, match="trainer placement"):
+        inn.place(engine, replace(placement, side="engine"), prefix="layer")

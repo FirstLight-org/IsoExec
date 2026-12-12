@@ -42,13 +42,18 @@ if TYPE_CHECKING:
     from megatron.core.process_groups_config import ProcessGroupCollection
 
 
+#: ETP degrees the trainer admits at EP > 1 besides 1 (each must divide the placement's fc2 leaves).
+EP_ETP_DEGREES = (2, 4, 8)
+
+
 def placement_from_groups(pg_collection: ProcessGroupCollection, *, sp: bool = False,
                           has_moe: bool = True) -> Placement:
     """Return the trainer Placement that MoE and context-parallel bindings use.
 
-    Leaves and leaf dtype match ``bind_row_parallel``. EP greater
-    than one holds whole experts (ETP=1); otherwise ETP equals TP and uses the
-    TP group.
+    Leaves and leaf dtype match ``bind_row_parallel``. At EP=1, ETP equals TP and uses the TP group. At EP>1 the
+    expert-tensor group is Megatron's own (``pg_collection.expt_tp``): ETP=1 holds whole experts, and ETP in
+    {2, 4, 8} splits each owned expert's fc1 columns and fc2 rows over that group, wherever Megatron admits the
+    layout (ETP*EP divides TP*CP*DP).
     """
     from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
 
@@ -56,9 +61,23 @@ def placement_from_groups(pg_collection: ProcessGroupCollection, *, sp: bool = F
         return Axis(group.size(), group.rank(), group)
 
     tp, ep = axis(pg_collection.tp), axis(pg_collection.ep)
-    etp = tp if ep.size == 1 else Axis(1, 0, None)
-    if has_moe and pg_collection.expt_tp.size() != etp.size:
-        raise ValueError(f"Native MoE requires expert_tensor_parallel_size={etp.size} at TP={tp.size}, EP={ep.size}")
+    expt_tp = getattr(pg_collection, "expt_tp", None)
+    etp_size = 1 if expt_tp is None else expt_tp.size()
+    if ep.size == 1:
+        etp = tp
+        if has_moe and etp_size != tp.size:
+            raise ValueError(f"Native MoE requires expert_tensor_parallel_size={tp.size} at TP={tp.size}, EP=1")
+    elif etp_size == 1:
+        etp = Axis(1, 0, None)
+    else:
+        if has_moe and etp_size not in EP_ETP_DEGREES:
+            raise ValueError(f"Native MoE at EP={ep.size} admits expert_tensor_parallel_size in "
+                             f"{(1, *EP_ETP_DEGREES)}, got {etp_size}")
+        dense = tp.size * pg_collection.cp.size() * pg_collection.dp.size()
+        if has_moe and dense % (etp_size * ep.size):
+            raise ValueError(f"expert_tensor_parallel_size={etp_size} x expert_model_parallel_size={ep.size} must "
+                             f"divide TP*CP*DP={dense}")
+        etp = axis(expt_tp)
     return Placement(tp=tp, ep=ep, dp=axis(pg_collection.dp), pp=axis(pg_collection.pp), etp=etp,
                      cp=axis(pg_collection.cp), side="trainer", leaves=_num_leaves(),
                      leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32", sp=sp)

@@ -116,6 +116,24 @@ BATTERIES: tuple[Battery, ...] = (
         timeout_s=3600,
     ),
     Battery(
+        "isoexec/ops/moe/moe_sm90/tests/operand_roles_gpu.py",
+        "SM90 MoE: engine decode FC1 (weight as the wgmma A operand) equals trainer FC1 (activations as A) bit for "
+        "bit on the production kernels with a wide exponent spread (one H100).",
+        mode="pytest",
+    ),
+    Battery(
+        "isoexec/ops/moe/moe_sm90/tests/window_routes_gpu.py",
+        "SM90 MoE: the windowed route plan, the SUB=2 compact-root FC2 and the in-place single-leaf node each equal "
+        "the path they replaced, bitwise (one H100).",
+        mode="pytest",
+    ),
+    Battery(
+        "isoexec/ops/moe/tests/router_score_bf16_gpu.py",
+        "SM90 router: the BF16-A router product has the bits of the FP32 cast + persistent kernel across M and "
+        "normal / wide / special operands (one H100).",
+        mode="pytest",
+    ),
+    Battery(
         "isoexec/ops/moe/router_sm100/tests/router_relations_gpu.py",
         "SM100 fused routers: select-only and fused tables equal the torch program bit for bit, invariant "
         "to batch, ownership point and graph replay; the backward equals its reference op for op.",
@@ -171,6 +189,10 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/cp_contiguous_nccl_gpu.py": (
         "a torchrun script (one NCCL rank per GPU, 2 or 4 GPUs): contiguous CP attention + GDN hand-off over real "
         "point-to-point, bitwise vs CP=1; run with torchrun --nproc-per-node N"
+    ),
+    "isoexec/ops/moe/tests/ep_etp_matrix_gpu.py": (
+        "multi-mode EP x ETP battery: one torchrun per Megatron NCCL layout (4/8 ranks) plus a 1-GPU reference and a "
+        "compare pass; driven by its suite mode (see its docstring), not by one pytest process"
     ),
     "isoexec/ops/moe/tests/ep_matrix_gpu.py": (
         "multi-mode EP battery: one torchrun per NCCL layout (2/4 ranks), 8/16-rank simulations on one GPU, then "

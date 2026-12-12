@@ -183,11 +183,12 @@ def test_placement_validation_and_expert_parallel_derivation():
         P._validate_leaf_plan(pl(16, leaves=8))
     # production trainer: tp=4, dp=2, ep=8 -> etp=1; engine: tp=8, ep=1 -> etp=8.
     # ``expert_parallel`` is a read now, not a derivation from tp*dp/ep: the Placement states the
-    # degree and its ``__post_init__`` refuses the one grid that has no handle.
+    # degree and its ``__post_init__`` refuses the EP x ETP grid without its expert-tensor group (with Megatron's
+    # expt_tp it is admitted: the trainer's ETP owner path).
     assert P.expert_parallel(pl(4, ep=8, dp=2)).etp == 1
     assert P.expert_parallel(pl(8)).etp == 8
     assert P.expert_parallel(pl(8)).etp_rank == 0 and P.expert_parallel(pl(8)).group is None
-    with pytest.raises(ValueError, match="2-D grid"):
+    with pytest.raises(ValueError, match="expert-tensor group"):
         Placement(
             tp=Axis(4, 0, None),
             ep=Axis(2, 0, None),

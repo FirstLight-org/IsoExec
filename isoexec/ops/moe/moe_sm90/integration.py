@@ -33,20 +33,24 @@ def _compact_root(h, down, plan):
 
 
 def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, weight_after_fc2=False,
-               defer_weight_after_fc2=False):
+               defer_weight_after_fc2=False, dgrad_group=None):
     """Unified expert seam, with explicit lossless storage for one local leaf.
 
     Default callers receive FP32 roots. The ETP owner may opt into compact BF16
     roots because it widens before the cross-rank tree. Training retains FP32
     output and the existing VJP even when that storage option is requested.
+    ``dgrad_group`` is the expert-tensor group over which the backward finishes FC1's input-gradient leaf tree
+    (``autograd._fc1_dgrad``); ``None`` when this rank holds all of the expert's leaves.
     """
     from isoexec.ops.moe.carriers import ExpertOutputs
     from isoexec.ops.moe.moe_sm90.moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
 
     if defer_weight_after_fc2 and not weight_after_fc2:
         raise ValueError("Deferred routing weights require weight_after_fc2=True")
-    # The owner's compact wire must never contain an unweighted FC2 result.
-    compact_root = compact_root and not weight_after_fc2
+    # A compact (BF16) wire carries either a weighted root (weights before FC2) or, when the routing weight is
+    # deferred, the unweighted single-leaf root; the consumer learns which from ExpertOutputs.weight_after_fc2,
+    # never from the dtype. A non-deferred after-FC2 weight is applied in the FP32-stored FC2 epilogue.
+    compact_root = compact_root and (not weight_after_fc2 or defer_weight_after_fc2)
     if (not weight_after_fc2 or _AFTER_FC2_GATHER) and not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
         if routing.indices.numel() <= 256 and gate_up.size(0) <= 256:
             plan, indices, probs, combine_rows = ops.small_route_plan(
@@ -54,8 +58,14 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
             )
             emit_rows = None
         else:
-            indices, _, counts, probs = compact_route_positions_topk(routing.indices, routing.probs, gate_up.size(0))
-            plan = ops.make_plan_from_counts(counts, indices.numel())
+            if gate_up.size(0) <= ops.WINDOW_MAX_EXPERTS:
+                # One launch (two above 512 tokens): the same permutation and tiles as the pair below.
+                indices, probs, plan = ops.window_route_plan(
+                    routing.indices.contiguous(), routing.probs.contiguous(), gate_up.size(0))
+            else:
+                indices, _, counts, probs = compact_route_positions_topk(routing.indices, routing.probs,
+                                                                         gate_up.size(0))
+                plan = ops.make_plan_from_counts(counts, indices.numel())
             combine_rows = torch.empty_like(routing.indices, dtype=torch.int32)
             emit_rows = combine_rows
         if weight_after_fc2:
@@ -64,28 +74,29 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
         if compact_root and n_leaves == 1 and x.dtype == torch.bfloat16:
             rows = _compact_root(h, down, plan)
         else:
-            rows = ops.fc2(h, down, plan, leaves=n_leaves)
-        if weight_after_fc2 and not defer_weight_after_fc2:
-            rows = (rows.to(x.dtype) * probs[:, None].to(x.dtype)).float()
+            # The after-FC2 weight rides the FC2 epilogue (bitwise the eager round/multiply/round).
+            rows = ops.fc2(h, down, plan, leaves=n_leaves,
+                           probs=probs if weight_after_fc2 and not defer_weight_after_fc2 else None)
     else:
         permuted, probs, counts, indices, combine_rows = route_to_permuted_rows(x, routing, gate_up.shape[0])
         plan = ops.make_plan_from_counts(counts, permuted.shape[0])
         if torch.is_grad_enabled() and any(t.requires_grad for t in (permuted, probs, gate_up, down)):
             rows = _Experts.apply(permuted, probs, gate_up, down, plan, n_leaves,
-                                  weight_after_fc2, defer_weight_after_fc2)
+                                  weight_after_fc2, defer_weight_after_fc2, dgrad_group)
         else:
             with torch.no_grad():
                 h = ops.fc1_glu(permuted, gate_up, plan, None if weight_after_fc2 else probs)
                 if compact_root and n_leaves == 1 and h.size(1) == 64 and h.dtype == torch.bfloat16:
                     rows = _compact_root(h, down, plan)
                 else:
-                    rows = ops.fc2(h, down, plan, leaves=n_leaves)
-                if weight_after_fc2 and not defer_weight_after_fc2:
-                    rows = (rows.to(x.dtype) * probs[:, None].to(x.dtype)).float()
+                    rows = ops.fc2(h, down, plan, leaves=n_leaves,
+                                   probs=probs if weight_after_fc2 and not defer_weight_after_fc2 else None)
     _COUNTS["forward"] += 1
     if weight_after_fc2:
         _COUNTS["after_fc2_forward"] += 1
-    return ExpertOutputs(rows, "permuted", routing, extra=indices, combine_rows=combine_rows)
+    return ExpertOutputs(rows, "permuted", routing, extra=indices, combine_rows=combine_rows,
+                         permuted_probs=probs if probs.dtype == torch.float32 and probs.numel() == rows.shape[0]
+                         else None)
 
 
 # A consumer must opt in; this is never inferred from a tensor's dtype.

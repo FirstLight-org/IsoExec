@@ -134,6 +134,18 @@
       "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Megatron's RankGenerator builds the dense and expert groups, so the EP mesh under test is Megatron's own."
     },
     {
+      "path": "ops/moe/tests/ep_etp_matrix_gpu.py",
+      "prefix": "megatron.core.parallel_state",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Megatron's RankGenerator builds the dense, expert and expert-tensor groups, so the EP x ETP mesh under test is Megatron's own."
+    },
+    {
+      "path": "ops/moe/tests/test_etp_route_order_cpu.py",
+      "prefix": "megatron.core.parallel_state",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Megatron's RankGenerator names each expert-tensor group's EP peers, whose global ranks order the group's routes."
+    },
+    {
       "path": "ops/moe/tests/test_ep_mesh_dispatch_cpu.py",
       "prefix": "megatron.core.parallel_state",
       "category": "gate",

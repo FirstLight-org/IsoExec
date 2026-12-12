@@ -212,6 +212,7 @@ def load_weights(
     remote: Collection[str] = (),
     aliases: Mapping[str, str] | None = None,
     etp_size: int | None = None,
+    etp_rank: int | None = None,
 ) -> set[str]:
     """Load HF weights using ``source``'s weight.py and return the loaded logical names.
 
@@ -222,7 +223,8 @@ def load_weights(
     With TP, conversion sees global tensors and global target shapes; each
     registered Parameter then receives this rank's slice of its declared axis.
     ``side`` ("trainer" or "engine") selects how heads below TP are held.
-    Expert tensors split over ``etp_size`` ranks, which defaults to TP.
+    Expert tensors split over ``etp_size`` ranks, which defaults to TP; ``etp_rank`` is this rank among them
+    (the TP rank when omitted at ETP=TP).
     With PP or EP, ``remote`` names belong to other stages or EP ranks and are
     skipped, and ``aliases`` resolve tied names to this stage's registered
     names.
@@ -233,7 +235,8 @@ def load_weights(
     (the same sources converted once into several registered tensors).
     Copies completed before an error are not rolled back.
     """
-    if tp_size > 1 and side not in ("trainer", "engine"):
+    sharded = tp_size > 1 or (etp_size or 1) > 1
+    if sharded and side not in ("trainer", "engine"):
         raise ValueError(f"TP={tp_size} loading requires side='trainer' or side='engine', got {side!r}")
     # TODO(jiangjiawei1103): Add tests.
     renamings, converters = _conversion_mapping(source, hf_config)
@@ -242,7 +245,7 @@ def load_weights(
     registered = _named_tensors(module)
     aliases = aliases or {}
     # HF operations such as Split size targets from registered shapes, which are TP-local.
-    shapes = module if tp_size == 1 else _global_shapes(module, tp_size, side, etp_size)
+    shapes = module if not sharded else _global_shapes(module, tp_size, side, etp_size)
     loaded: defaultdict[torch.Tensor, set[str]] = defaultdict(set)
     # Many-to-one converters: the sources received so far, per converter and target.
     pending: dict[tuple[int, tuple[str, ...]], dict[str, torch.Tensor]] = {}
@@ -290,12 +293,12 @@ def load_weights(
                 continue
             logical_name = aliases.get(name, name)
             dst = registered[logical_name]
-            if tp_size > 1 and isinstance(dst, nn.Parameter):
+            if sharded and isinstance(dst, nn.Parameter):
                 expected = global_shape(module, logical_name, dst, tp_size=tp_size, side=side, etp_size=etp_size)
                 if tuple(src.shape) != expected:
                     raise ValueError(f"{logical_name}: loaded shape {tuple(src.shape)} != global shape {expected}")
                 src = slice_weight(module, logical_name, src, tp_size=tp_size, tp_rank=tp_rank, side=side,
-                                   etp_size=etp_size)
+                                   etp_size=etp_size, etp_rank=etp_rank)
             written = time.monotonic()
             _write(dst, src, logical_name, loaded)
             spent["host_copy" if dst.device.type == "cpu" else "device_copy"] += time.monotonic() - written

@@ -31,6 +31,7 @@ class ExpertOutputs:
     reduce: Callable[[torch.Tensor], torch.Tensor] | None = None  # the deferred tree, iff layout == "permuted_partial"
     combine_rows: torch.Tensor | None = None  # explicit inverse permutation, [T,k] int32
     weight_after_fc2: bool = False  # deferred reduction also applies the final routing weight
+    permuted_probs: torch.Tensor | None = None  # FP32 [rows] routing weight per permuted row (a select of routing.probs)
 
 
 @dataclass(eq=False)

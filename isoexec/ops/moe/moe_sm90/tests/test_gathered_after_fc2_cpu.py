@@ -9,6 +9,13 @@ from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.ops.moe.moe_sm90 import integration as m
 
 
+def _fake_fc2(root):
+    """ops.fc2's contract: ``probs`` applies the after-FC2 weight to the complete root."""
+    def fc2(*a, probs=None, **k):
+        return root if probs is None else (root.to(torch.bfloat16) * probs[:, None].to(torch.bfloat16)).float()
+    return fc2
+
+
 @pytest.mark.parametrize("after,defer", [(False, False), (True, False), (True, True)])
 def test_gather_probability_placement(monkeypatch, after, defer):
     monkeypatch.setattr(m, "_AFTER_FC2_GATHER", True)
@@ -31,7 +38,7 @@ def test_gather_probability_placement(monkeypatch, after, defer):
 
     monkeypatch.setattr(m.ops, "_fc1_from_routes", fc1)
     root = torch.full((2, 2048), 3.125, dtype=torch.float32)
-    monkeypatch.setattr(m.ops, "fc2", lambda *a, **k: root)
+    monkeypatch.setattr(m.ops, "fc2", _fake_fc2(root))
     monkeypatch.setattr(m, "_compact_root", lambda *a: root)
     with torch.no_grad():
         out = m.expert_mlp(
@@ -90,7 +97,7 @@ def test_opt_in_disabled_keeps_after_fc2_fallback(monkeypatch):
         return torch.ones(2, 64, dtype=x.dtype)
 
     monkeypatch.setattr(m.ops, "fc1_glu", fc1)
-    monkeypatch.setattr(m.ops, "fc2", lambda *a, **k: torch.full((2, 2048), 2.0))
+    monkeypatch.setattr(m.ops, "fc2", _fake_fc2(torch.full((2, 2048), 2.0)))
     with torch.no_grad():
         out = m.expert_mlp(x, RoutingResult(idx, p, None), w, d, weight_after_fc2=True)
     assert torch.equal(out.rows, 2 * p.expand(2, 2048))

@@ -357,6 +357,10 @@ def leaf_node(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, 
     if not _node_plan_ok(name, m, leaf_dtype, leaf_k):
         raise ValueError(f"{name} cannot produce an fp32 node over {m} {leaf_dtype} leaves")
     if name.startswith(SPLIT_PREFIX):
+        if m == 1 and leaf_dtype is torch.float32:
+            # One FP32 leaf IS the node and combine<1> is a plain load/store: write it in place.
+            _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, out, M, N, leaf_k, 1, M * N, 0, False)
+            return out
         ws = _typed_workspace(m * M * N, leaf_dtype, x.device)
         _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, ws, M, N, leaf_k, m, M * N, 0, False)
         extension().combine(ws, out, m, M * N, M * N)

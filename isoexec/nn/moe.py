@@ -41,10 +41,13 @@ SEAM_ROW_PARALLEL = "row_parallel"  # moe.shared_expert: the fc2 K-reduction cal
 SEAM_TP_COPY = "tp_copy"  # moe.shared_expert: the fc1 input wire (identity fwd, TP sum bwd)
 SEAM_N_LEAVES = "n_leaves"  # moe.expert_mlp: the leaves this rank folds (G // ETP)
 SEAM_OWNER_GROUP = "owner_group"  # moe.combine: the expert-tensor group whose two fc2 trees it owns
+SEAM_DGRAD_GROUP = "dgrad_group"  # moe.expert_mlp: the expert-tensor group finishing FC1's input-gradient tree
 
 # Record EP transport while retaining each stage's numerical identity.
 EP_DISPATCH = "owner_a2a"  # moe.expert_mlp: tokens to their expert's owner and the rows back
 EP_FOLD = "owner_fold"  # moe.combine: the owner already folded the k terms; this adds the shared one
+#: moe.expert_mlp at EP>1, ETP>1: the owner group gathers its routes, finishes the FC2 tree, keeps its own rows
+ETP_OWNER_TREE = "etp_gather_tree"
 
 
 def expert_range(num_experts: int, ep: int, ep_rank: int, *, site: str) -> tuple[int, int]:
@@ -392,6 +395,9 @@ class MoE(Component):
         When ``owner`` defers the tree root to the combine, require a shared binding that can
         return the partial; otherwise the tree would execute twice.
         """
+        # The shared branch issues no collective iff its fc2 tree is local (TP 1) or deferred to the owner
+        # combine; only then may it run on a side stream next to the routed branch's own collectives.
+        self._shared_collective_free = placement.tp.size == 1 or bool(owner)
         if self.shared is None:
             self.slots.declare_unbound(
                 "shared_row_parallel", "nothing does: this row has no shared expert", required=False
@@ -426,12 +432,20 @@ class MoE(Component):
         self, placement: Placement, *, ep: int, ep_rank: int, etp: int, tp_copy, owner: bool
     ) -> None:
         """Wrap expert execution and combine with EP or ETP movement, preserving their resolved
-        implementation IDs. EP and ETP greater than one are mutually exclusive.
+        implementation IDs.
 
         Owner mode passes partials and the reduction group to combine together. The kernel
         checks this deferred layout bitwise against the in-place trees and falls back across the
         group on disagreement. Expert terms retain ascending global order across layouts.
+
+        EP and ETP both greater than one (trainer): an expert's owner is its expert-tensor group. The expert binding
+        folds this rank's ``leaves // etp`` FC2 leaves and finishes its backward's FC1 input-gradient tree over the
+        group (``dgrad_group``); the dispatch gathers the group's routes, finishes the FC2 tree and applies the
+        after-FC2 routing weight (``expert_parallel._etp_owner_rows``).
         """
+        if etp > 1 and ep > 1:
+            self._install_expert_tensor_owner(placement, ep=ep, ep_rank=ep_rank, etp=etp)
+            return
         if etp > 1:
             from isoexec.ops.moe.expert_parallel import expert_reduce
 
@@ -516,6 +530,40 @@ class MoE(Component):
             )
 
 
+    def _install_expert_tensor_owner(self, placement: Placement, *, ep: int, ep_rank: int, etp: int) -> None:
+        """Bind EP dispatch whose expert owners are expert-tensor groups (EP > 1, ETP > 1)."""
+        from isoexec.ops.moe.expert_parallel import ep_combine, expert_dispatch
+
+        if placement.side != "trainer":
+            raise PlacementError(f"{self.site}: EP={ep} with ETP={etp} is a trainer placement; engines hold whole "
+                                 f"experts at EP>1")
+        if not self.weight_after_fc2:
+            raise PlacementError(f"{self.site}: EP={ep} with ETP={etp} applies the routing weight after the complete "
+                                 f"FC2 tree (weight_after_fc2); this row weights before FC2")
+        base, combine = self.slots.resolved()["expert_mlp"], self.slots.resolved()["combine"]
+        fc2_leaves = int(base.inputs["leaves"])
+        if etp > fc2_leaves or fc2_leaves % etp:
+            raise PlacementError(
+                f"{self.site}: expert fc2 leaves {fc2_leaves} not divisible by etp={etp} (every rank owns whole "
+                f"leaves of the fixed tree)"
+            )
+        n_leaves = fc2_leaves // etp
+        inner = _seams.bind_seam(base, site=f"{self.site}.experts",
+                                 **{SEAM_N_LEAVES: n_leaves, SEAM_DGRAD_GROUP: placement.etp.group})
+        fn = expert_dispatch(inner.fn, ep=ep, ep_rank=ep_rank, ep_group=placement.ep.group, combine=combine.fn,
+                             placement=placement)
+        self.slots.expert_mlp = BoundOp(
+            base.op, base.impl, base.version, base.provider,
+            {**inner.inputs, "ep": ep, "ep_movement": EP_DISPATCH, "dispatch_shard": placement.tp.size,
+             "etp": etp, "fc2_leaves_local": n_leaves, "etp_movement": ETP_OWNER_TREE},
+            fn, owns=base.owns,
+        )
+        self.slots.combine = BoundOp(
+            combine.op, combine.impl, combine.version, combine.provider,
+            {**combine.inputs, "ep": ep, "ep_movement": EP_FOLD},
+            ep_combine(combine.fn, ep=ep), owns=combine.owns,
+        )
+
     def held_experts(self) -> list[_Expert]:
         """This rank's experts in ascending global expert order -- the combine's fold order."""
         return [cast(_Expert, expert) for expert in self.experts]
@@ -550,24 +598,41 @@ class MoE(Component):
         input_dtype = x.dtype
         # Gather the replicated router/shared inputs; scatter outputs with matching gradient ownership.
         x = self.slots.sp_gather(x)
-        scores = self.slots.route_score(x, self.router.weight)
         want = aux is not None or return_aux
-        if self.routing == BIAS_ROUTING:
-            routing = self.slots.route_select(scores, self._spec, want, expert_bias=self.router.expert_bias)
+
+        def routed_branch():
+            scores = self.slots.route_score(x, self.router.weight)
+            if self.routing == BIAS_ROUTING:
+                routing = self.slots.route_select(scores, self._spec, want, expert_bias=self.router.expert_bias)
+            else:
+                routing = self.slots.route_select(scores, self._spec, want)
+            gate_up, down = self.expert_weight_views()
+            routed = (self.slots.expert_mlp(x, routing, gate_up, down, weight_after_fc2=True)
+                      if self.weight_after_fc2 else self.slots.expert_mlp(x, routing, gate_up, down))
+            return routing, routed
+
+        def shared_branch():
+            if self.shared is None:
+                return None
+            s = self.shared
+            return self.slots.shared_expert(x, s.gate, s.up, s.down, s.expert_gate)
+
+        placement = self.placement
+        if (self.shared is not None and placement is not None and placement.side == "engine"
+                and getattr(self, "_shared_collective_free", False)):
+            # Engine no-grad: the shared expert overlaps routing and the routed experts (scheduling only).
+            # Never with a collective in the shared branch: two streams would order collectives per rank.
+            from isoexec.ops.moe.shared_stream import overlapped
+
+            (routing, routed), shared = overlapped(x, shared_branch, routed_branch)
         else:
-            routing = self.slots.route_select(scores, self._spec, want)
+            routing, routed = routed_branch()
+            shared = shared_branch()
         if aux is not None and routing.scores_full is not None:
             name = f"{self.require_placed('forward')}.router.scores_full"
             if name in aux:
                 raise KeyError(f"aux entry {name!r} added twice in one forward")
             aux[name] = routing.scores_full
-        gate_up, down = self.expert_weight_views()
-        routed = (self.slots.expert_mlp(x, routing, gate_up, down, weight_after_fc2=True)
-                  if self.weight_after_fc2 else self.slots.expert_mlp(x, routing, gate_up, down))
-        shared = None
-        if self.shared is not None:
-            s = self.shared
-            shared = self.slots.shared_expert(x, s.gate, s.up, s.down, s.expert_gate)
         if routed.layout == "combined_local":
             if shared is not None and not isinstance(shared, torch.Tensor):
                 raise TypeError(f"{self.site}: the combined_local layout needs a full shared Tensor or None")

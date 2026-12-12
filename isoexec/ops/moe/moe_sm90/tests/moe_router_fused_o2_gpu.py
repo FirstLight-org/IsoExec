@@ -97,6 +97,44 @@ def test_ref():
     )
 
 
+def test_policy_chain():
+    """The normaliser is schedule_policy rule 2's chain in ascending expert ID (eager.renorm_selected), in the
+    kernel and in the shared reference; the previous selection-order tl.sum tree is a rejected mutant."""
+    print("[POLICY] normaliser = FP32 chain over the selected experts in ascending id")
+    from isoexec.ops.moe.eager import renorm_selected
+
+    T = 4096
+    lg = gating_logits(T, seed=33)
+    scores, idx = torch.topk(lg, K, dim=1, sorted=True)
+    # 1. renorm_selected against an explicit per-row Python chain (first term, then +, ascending id)
+    ex = torch.exp(scores - torch.amax(scores, -1, keepdim=True))
+    rows = range(0, T, 97)
+    chain = []
+    for t in rows:
+        order = sorted(range(K), key=lambda j: int(idx[t, j]))
+        acc = ex[t, order[0]].clone()
+        for j in order[1:]:
+            acc = acc + ex[t, j]
+        chain.append(ex[t] / acc)
+    eq("renorm_selected == explicit ascending-id chain", renorm_selected(scores, idx)[list(rows)], torch.stack(chain))
+    # 2. column order does not matter: reverse the columns, the sum is still by id
+    rev = renorm_selected(scores.flip(-1), idx.flip(-1)).flip(-1)
+    eq("renorm_selected is invariant to the column order", rev, renorm_selected(scores, idx))
+    # 3. the kernel computes the chain ...
+    p, i = fused_router_topk(lg, K)
+    rp, ri = ref_router_topk(lg, K)
+    gp, _ = _densify(p, i, E)
+    wp, _ = _densify(rp, ri, E)
+    eq("fused normaliser == policy chain (densified)", gp, wp)
+    # ... and not the old selection-order tree (a mutant the test must be able to see)
+    tree = ex / torch.sum(ex, dim=-1, keepdim=True)
+    tp, _ = _densify(tree, idx.to(torch.int32), E)
+    d = int((tp.view(torch.int32) != gp.view(torch.int32)).any(-1).sum())
+    print(f"  old tl.sum tree differs from the policy chain on {d}/{T} rows")
+    if d == 0:
+        _fail.append("policy chain: the old tree is indistinguishable on this corpus -- the check is vacuous")
+
+
 def test_hazard():
     """Measures the three Triton-vs-ATen hazards this kernel touches, printing diff counts."""
     print("[HAZARD] exp / division / fp32 reduction order -- measured element diffs vs ATen")
@@ -787,6 +825,7 @@ def test_sync():
 
 TESTS = {
     "ref": test_ref,
+    "policy": test_policy_chain,
     "hazard": test_hazard,
     "ffma": test_ffma,
     "router": test_router,
