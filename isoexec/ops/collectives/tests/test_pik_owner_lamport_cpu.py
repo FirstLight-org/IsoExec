@@ -58,16 +58,18 @@ def test_tree_is_the_barrier_kernels_tree():
 
 def test_float_arithmetic_is_confined_to_the_tree_join_and_norm():
     assert "fma" not in CODE and "__fsub" not in CODE and "__hadd" not in CODE
-    # adds: tree (1), residual join (1), lane chain (1), butterfly (1), rstd eps (1), 1 + w (1)
-    assert CODE.count("__fadd_rn") == 6
-    # products: v*v in the chain, (v*rs)*g in the output
-    assert CODE.count("__fmul_rn") == 3
-    assert CODE.count("__fdiv_rn") == 1 and CODE.count("__frsqrt_rn") == 1
+    # adds: tree (1), residual join (1), lane chain (1), butterfly (1), rstd eps (1), 1 + w (1) in norm_row, and
+    # the same four norm adds (1 + w staged once, lane chain, butterfly, rstd eps) in norm_all, the block-wide
+    # Phase B of the fused (prepushed) path, which runs norm_row's per-element program split over two passes
+    assert CODE.count("__fadd_rn") == 6 + 4
+    # products: v*v in the chain, (v*rs)*g in the output; once in norm_row, once in norm_all
+    assert CODE.count("__fmul_rn") == 3 + 3
+    assert CODE.count("__fdiv_rn") == 2 and CODE.count("__frsqrt_rn") == 2
     # narrowing only through cvt.rn.bf16x2.f32 (the norms kernels' instruction)
     assert CODE.count("cvt.rn.bf16x2.f32") == 1 and "__float2bfloat16" not in CODE
     # the only floating '+' / '*' tokens on float values are the intrinsics above: no operator arithmetic on
     # floats in the reduction, join or norm code (integer index arithmetic is not checked here)
-    for fn in ("reduce8", "norm_row"):
+    for fn in ("reduce8", "norm_row", "norm_all"):
         body = CODE[CODE.index(f"static void {fn}("):]
         body = body[: body.index("\n  }\n")]
         for stmt in re.findall(r"(?:acc|x\[l\]|o\[j\]|g\[j\]|root\[l\])\s*[+*]?=[^;]*;", body):
