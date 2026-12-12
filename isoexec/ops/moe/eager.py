@@ -55,7 +55,7 @@ def router_config(m: int, n: int) -> dict:
     """Launch geometry of the no-grad FP32 router product on SM90 (measured on H100 for N = 256 experts).
 
     Geometry only: every element is the same chain of TF32 k8 WGMMA atoms in ascending K from a zero
-    accumulator, whatever BLOCK_M/N/K and stages (``tests/test_router_geometry.py``), so all of these have the
+    accumulator, whatever BLOCK_M/N/K and stages (``tests/test_router_geometry_gpu.py``), so all of these have the
     bits of the trainer's default geometry."""
     base = {"GROUP_SIZE_M": 8, "num_stages": 4, "num_warps": 4, "BLOCK_SIZE_M": 64, "BLOCK_SIZE_K": 64}
     if m <= 256:

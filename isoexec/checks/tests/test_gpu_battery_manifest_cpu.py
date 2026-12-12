@@ -116,6 +116,24 @@ BATTERIES: tuple[Battery, ...] = (
         timeout_s=3600,
     ),
     Battery(
+        "isoexec/ops/moe/moe_sm90/tests/operand_roles_gpu.py",
+        "SM90 MoE: engine decode FC1 (weight as the wgmma A operand) equals trainer FC1 (activations as A) bit for "
+        "bit on the production kernels with a wide exponent spread (one H100).",
+        mode="pytest",
+    ),
+    Battery(
+        "isoexec/ops/moe/moe_sm90/tests/window_routes_gpu.py",
+        "SM90 MoE: the windowed route plan, the SUB=2 compact-root FC2 and the in-place single-leaf node each equal "
+        "the path they replaced, bitwise (one H100).",
+        mode="pytest",
+    ),
+    Battery(
+        "isoexec/ops/moe/tests/router_score_bf16_gpu.py",
+        "SM90 router: the BF16-A router product has the bits of the FP32 cast + persistent kernel across M and "
+        "normal / wide / special operands (one H100).",
+        mode="pytest",
+    ),
+    Battery(
         "isoexec/ops/moe/router_sm100/tests/router_relations_gpu.py",
         "SM100 fused routers: select-only and fused tables equal the torch program bit for bit, invariant "
         "to batch, ownership point and graph replay; the backward equals its reference op for op.",

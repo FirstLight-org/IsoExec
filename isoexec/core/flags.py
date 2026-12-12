@@ -1678,6 +1678,9 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_MOE_SHARED_STREAM": "engine-only scheduling (shared expert on a side stream, joined before the "
                                  "combine); the same kernels on the same operands, so ranks may differ",
+    "ISOEXEC_MOE_ROUTER_PACKED_MAX_T": "launch-form choice of the SM90 o2 router (packed int64 max vs float "
+                                       "max + min, by token count); selection is order-free and the normaliser "
+                                       "is the policy's id-ordered chain, so no bit depends on it",
     "ISOEXEC_GDN_CPR_DECODE_TUNE": "engine-only execution choice (decode CTAs per head, measured per process); "
                                    "every split gives the same bits, so processes and ranks may differ",
     "ISOEXEC_VLLM_EXACT_SLEEP": "engine sleep level / host-backup policy; the bytes a forward reads after the "

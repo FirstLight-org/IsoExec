@@ -350,7 +350,7 @@ def matmul_kernel_persistent(
 #: Launch geometry for narrow fp32 products (the MoE router, M <= 1024): 64 x 32 tiles keep more SMs busy than
 #: 128 x 128 when M * N is small. The K reduction is unchanged (BLOCK_SIZE_K 32, one tl.dot chain per
 #: element, no split-K), so every element has the bits of the default geometry
-#: (``moe/moe_sm90/tests/test_router_geometry.py`` checks this across M, N and both geometries).
+#: (``moe/moe_sm90/tests/test_router_geometry_gpu.py`` checks this across M, N and both geometries).
 FP32_NARROW_CONFIG = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8,
                       "num_stages": 3, "num_warps": 4}
 
