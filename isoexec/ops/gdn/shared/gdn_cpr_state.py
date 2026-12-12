@@ -514,7 +514,7 @@ class CprGDN(RecurrentGDN):
             gdt=_gdt,
             conv_shape=self.conv_state.shape,
         )
-        from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_layer
+        from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_fallback_layer, register_layer
 
         _arena = alloc_cpr_arena(_specs, dev)
         # Replacements re-fire on_alloc so the owner registers the new arena views.
@@ -536,6 +536,8 @@ class CprGDN(RecurrentGDN):
         self._publish("pos", torch.zeros(rows, dtype=torch.int64, device=dev))
         if self._flat_arena is not None:
             register_layer(self, self._flat_arena, capacity)
+        else:
+            register_fallback_layer(self)
 
         # Lazy-resync (the CUDA-graph path): off, decode() host-syncs and is uncapturable; on, a
         # pre-forward driver resyncs. Bits are identical -- a resync may run any time before the next token.
