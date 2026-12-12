@@ -86,20 +86,40 @@ WINS_RS: dict = {
 }
 
 
+#: Reduce-scatter shapes where the SERIAL form wins below the WINS_RS threshold: (W, N, K_full) -> smallest M.
+#: K1 on every SM, then K2 (push + fold, ISOEXEC_PIK_CHUNK_SERIAL_R CTAs) after it: at small M the GEMM cannot
+#: spare comm SMs. Same kernels and bits as the fused form; only the launch order changes (bind mode 3, no PDL).
+# Empty on purpose: 2026-12-12, region harness SP grid, 27B o/down at M3072 (R 128, CR 512). Forced serial measured
+# 413-439 / 549-584 us against today's 441-446 / 587-619. In paired runs the gain is 1-7%, within run-to-run noise
+# (GEMM alone moves 150 -> 172 between runs). CR 128/256/768/1024 and R 64/96 are the same or worse. M4096 is at parity.
+SERIAL_RS: dict = {}
+ENV_SERIAL = "ISOEXEC_PIK_CHUNK_SERIAL"      # 1: force the serial form wherever the site runs (tests, sweeps)
+ENV_SERIAL_R = "ISOEXEC_PIK_CHUNK_SERIAL_R"
+
+
+def _serial(W: int, M: int, N: int, K: int, rs: bool) -> bool:
+    if os.environ.get(ENV_SERIAL, "").strip() == "1":
+        return True
+    if not rs or _mode() == "force":
+        return False
+    m0 = SERIAL_RS.get((W, N, K))
+    return m0 is not None and M >= m0 and not ((W, N, K) in WINS_RS and M >= WINS_RS[(W, N, K)])
+
+
 def wins(W: int, M: int, N: int, K: int, rs: bool = False) -> bool:
     """Whether the fused site is selected for this shape (auto mode: the WINS tables; force: always)."""
     if _mode() == "force":
         return True
     m0 = (WINS_RS if rs else WINS).get((W, N, K))
-    return m0 is not None and M >= m0
+    return (m0 is not None and M >= m0) or _serial(W, M, N, K, rs)
 
 
 def _tps() -> tuple:
     return tuple(int(t) for t in os.environ.get(ENV_TP, "4,8").split(",") if t.strip())
 
 
-def _knobs(W: int, N: int, BM: int, rs: bool = False) -> dict:
-    R = _env_int(ENV_R, 0) or (48 if W == 4 else 40)
+def _knobs(W: int, N: int, BM: int, rs: bool = False, serial: bool = False) -> dict:
+    R = (_env_int(ENV_SERIAL_R, 0) or 128) if serial else (_env_int(ENV_R, 0) or (48 if W == 4 else 40))
     cr = _env_int(ENV_CR, 0) or 512
     cr = max(BM, -(-cr // BM) * BM)
     lag = os.environ.get(ENV_LAG, "1,2").split(",")
@@ -126,7 +146,8 @@ def _agreed(group, device) -> bool:
 
     mine = torch.tensor([int(enabled()), _env_int(ENV_MIN_M, 2048), _env_int(ENV_R, 0), _env_int(ENV_CR, 0),
                          _env_int(ENV_THREADS, 0) * 7 + _env_int("ISOEXEC_PIK_CHUNK_ROLES", 1),
-                         sum(map(ord, os.environ.get(ENV_LAG, ""))),
+                         sum(map(ord, os.environ.get(ENV_LAG, "") + "|" + os.environ.get(ENV_SERIAL, "") + "|"
+                                 + os.environ.get(ENV_SERIAL_R, ""))),
                          int(bool(_ar.p2p_available(group)))], dtype=torch.int64, device=device)
     world = dist.get_world_size(group)
     allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
@@ -197,7 +218,7 @@ class _State:
 _CHUNK_FALLBACK = {1: "co_128x128_f32", 2: "co_128x128_t1_f32", 4: "co_128x128_t2_f32"}
 
 
-def _prepare(st, M, N, kl, m, xdt, wdt, rs=False):
+def _prepare(st, M, N, kl, m, xdt, wdt, rs=False, serial=False):
     if xdt is not torch.bfloat16 or wdt is not torch.bfloat16 or N % 8 or m < 1 or kl % m or (kl // m) % 64:
         return False
     from isoexec.ops.mm.mm_sm90 import ops as sm90
@@ -221,10 +242,11 @@ def _prepare(st, M, N, kl, m, xdt, wdt, rs=False):
     spec = seg._CONFIGS[names[cid]]
     if names[cid] not in chunk or (1 << spec.levels) < m or (m == 1) != (seg_tiles == 0):
         return False
-    k = _knobs(st.W, N, spec.block_m, rs)
+    k = _knobs(st.W, N, spec.block_m, rs, serial)
     n_chunks = -(-M // k["CR"])
     sms = sm90.device_sm_count()
-    return dict(cid=cid, seg=seg_tiles, swz=swz, ras=ras, n_chunks=n_chunks, gemm_ctas=sms - k["R"], **k)
+    return dict(cid=cid, seg=seg_tiles, swz=swz, ras=ras, n_chunks=n_chunks, gemm_ctas=sms if serial else sms - k["R"],
+                serial=serial, **k)
 
 
 def _piece_order(M: int, W: int, CR: int, dev) -> torch.Tensor:
@@ -268,10 +290,11 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
         st = _STATES[(id(group), dev.index)] = _State(group, dev)
     N, kl = w.shape[0], x2.shape[1]
     m = plan.leaves_per_rank(tp_size)
-    key = (M, N, kl, m, x2.dtype, w.dtype, rs)
+    serial = _serial(tp_size, M, N, kl * tp_size, rs)
+    key = (M, N, kl, m, x2.dtype, w.dtype, rs, serial)
     prep = st.prep.get(key)
     if prep is None:
-        prep = st.prep[key] = _prepare(st, M, N, kl, m, x2.dtype, w.dtype, rs)
+        prep = st.prep[key] = _prepare(st, M, N, kl, m, x2.dtype, w.dtype, rs, serial)
     if prep is False or not x2.is_contiguous() or w.stride(1) != 1:
         COUNTS["declined"] += 1
         return None
@@ -299,7 +322,8 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
             _FAULT[0](mode)                     # test hook: an injected host failure between / around the launches
         st.ext.rp_chunk(prep["cid"], xk, w, st.node, out, prep["seg"], prep["swz"], prep["ras"], prep["gemm_ctas"],
                         prep["R"], prep["threads"], prep["CR"], st.W, st.rank, st.recv_p, st.T_p, st.pf_p, st.gf_p,
-                        st.cnt, st.ctl, prep["lag_fold"], prep["lag_gather"], 0 if rs else 1, mode, prep["role_ctas"])
+                        st.cnt, st.ctl, prep["lag_fold"], prep["lag_gather"], 0 if rs else 1,
+                        3 if (prep["serial"] and mode == 0) else mode, prep["role_ctas"])
     except BaseException as e:
         # From here on K1 may have counted tiles and K2 may have pushed into peers / published roots, and peers may
         # be waiting on this rank: FATAL for the group, never a fallback.

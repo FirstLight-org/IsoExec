@@ -290,6 +290,7 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
                 static_cast<int>(raster), stream, nullptr, 0, /*pdl=*/0};
   la.chunk = &ca;
   la.early_trigger = 1;
+  TORCH_CHECK(mode >= 0 && mode <= 3, "rp_chunk: mode 0 fused, 1 GEMM only, 2 comm only, 3 serial");
   if (mode != 2) {
     int rc = run_chunk(la);
     TORCH_CHECK(rc == 0, "rp_chunk: ", e.info.name, " refused the launch (code ", rc, ")");
@@ -328,7 +329,9 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
   cfg.stream = stream;
   cudaLaunchAttribute attr[1];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr[0].val.programmaticStreamSerializationAllowed = mode == 2 ? 0 : 1;
+  // mode 0: K2 is K1's programmatic dependent (overlapped); 3: K2 after K1 completes (serial, each on the SMs it
+  // asks for: the small-M form, where the GEMM cannot spare comm SMs); 2: K2 alone (timing)
+  attr[0].val.programmaticStreamSerializationAllowed = mode == 0 ? 1 : 0;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
   cudaError_t err = cudaSuccess;
