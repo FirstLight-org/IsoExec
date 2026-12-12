@@ -45,7 +45,6 @@ from isoexec.schema import Placement, ShardAxis, TensorPlanMetadata, col, replic
 from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 from . import config as gcfg
-from . import profile
 from .config import LAYER_KDA, GlmConfigError
 
 MODEL_TYPE = "glm5_next"
@@ -452,10 +451,7 @@ class GlmEmbed(_Member, Component):
         from .layers import embed
 
         ids = input_ids.reshape(-1).to(self.weight.device)
-        if not profile.ON:
-            return embed(self.weight, ids, self.geom.hc_mult)
-        with profile.scope(self.placement, None, "embedding"):
-            return embed(self.weight, ids, self.geom.hc_mult)
+        return embed(self.weight, ids, self.geom.hc_mult)
 
     def abstract_output(self, input_ids, seq=None):
         g = self.geom
@@ -772,11 +768,7 @@ class GlmLayer(_Member, Component):
         if experts is not None:
             # Resolve the live named Parameters at the transaction boundary, including replacement objects.
             experts.refresh(self.mlp.weights(f"{self.checkpoint_prefix()}.mlp"))
-        if profile.ON:
-            with profile.scope(self.placement, self.index, "requantize"):
-                count = self._body[0].refresh(derive=derive)
-        else:
-            count = self._body[0].refresh(derive=derive)
+        count = self._body[0].refresh(derive=derive)
         self._refreshes = getattr(self, "_refreshes", 0) + 1
         self.report_operands("refresh")
         return count
@@ -849,15 +841,6 @@ class GlmLayer(_Member, Component):
         return glm_engine.run(self, self._forward_impl, (x,), {"seq": seq})
 
     def _forward_impl(self, x, seq=None):
-        if not profile.ON:
-            return self._forward_body(x, seq)
-        with profile.scope(self.placement, self.index, "other"):
-            out = self._forward_body(x, seq)
-        if torch.is_grad_enabled():
-            profile.backward_marks(self.index, x, out)
-        return out
-
-    def _forward_body(self, x, seq=None):
         if self.placement is not None and self.placement.side == "engine":
             from . import engine as glm_engine
 
@@ -895,10 +878,7 @@ class GlmFinal(_Member, Component):
     def forward(self, x):
         from .layers import hyperhead, rms
 
-        if not profile.ON:
-            return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
-        with profile.scope(self.placement, None, "final"):
-            return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
+        return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
 
     def abstract_output(self, x):
         return torch.empty((x.shape[0], x.shape[-1]), dtype=torch.bfloat16, device=x.device)

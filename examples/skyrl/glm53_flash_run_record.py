@@ -354,6 +354,12 @@ def host_record(adam_root: str, run_dir: str, model: str, data: str, wandb: bool
     except OSError as exc:
         storage.update(writable=False, error=str(exc))
     marker = Path(run_dir) / "nodes" / socket.gethostname()
+    if os.environ.get("GLM53_NODE_LOCAL_RUN_ROOT") == "1":
+        for sub in ("events", "receipts", "load-timers", "logs"):
+            try:
+                (Path(run_dir) / sub).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(socket.gethostname() + "\n")
@@ -561,7 +567,11 @@ def cluster(args) -> int:
                 break
             time.sleep(15)         # the previous arm's processes may still be exiting
         missing = [n["host"] for n in nodes if not (args.run / "nodes" / n["host"]).is_file()]
-        if missing:
+        if missing and os.environ.get("GLM53_NODE_LOCAL_RUN_ROOT") == "1":
+            # no shared storage: each node writes its own RUN_ROOT, gathered into the head's after the arm
+            print(f"cluster warning: node-local RUN_ROOT; gather {missing}'s arm directories after the run",
+                  file=sys.stderr)
+        elif missing:
             problems.append(f"{missing} wrote the run directory, but the head does not see it (not shared storage)")
     finally:
         ray.shutdown()
