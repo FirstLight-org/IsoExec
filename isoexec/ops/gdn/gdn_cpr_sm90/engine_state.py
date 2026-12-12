@@ -18,7 +18,7 @@ import os
 import torch
 
 from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as conv
-from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_layer
+from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_fallback_layer, register_layer
 from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, _dev_idx, cpr_apc_enabled
 from isoexec.ops.gdn.shared.gdn_decode_group import DecodeGroup
 from isoexec.ops.gdn.shared.gdn_ops import gdn_kernel_mode, gdn_native_kernels_enabled
@@ -114,6 +114,7 @@ class CprSm90GDN(RecurrentGDN):
         if arena is None:
             self._flat_arena = None
             self._publish("ssm_state", torch.zeros(rows, HV, nbytes, dtype=torch.uint8, device=dev))
+            register_fallback_layer(self)
         else:
             self._publish("_flat_arena", arena.pop("_flat"))
             for name, t in arena.items():

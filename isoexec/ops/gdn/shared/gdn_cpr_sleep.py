@@ -21,6 +21,11 @@ _MIN_LARGE_ALLOC = 10 << 20  # kMinLargeAlloc: below this a 20 MiB kLargeBuffer 
 
 # Layers whose state lives in a tagged arena: [(layer, flat_uint8_tensor, nbytes)].
 _ARENAS: list = []
+# Layers built while the flag was on whose arena was declined (ordinary, backed-up allocation). Their pools
+# still belong to the same stack as the arena layers, so sleep/wake must reset their row bookkeeping too:
+# otherwise the arena layers start the next step with empty maps and these keep pre-sleep ones, and the
+# stack's lockstepped prefill claim (gdn_recurrent_state.assign_prefill_rows) diverges across layers.
+_FALLBACK: list = []
 _installed = False
 _asleep = False
 _accounted = False
@@ -136,6 +141,25 @@ def register_layer(layer, flat, capacity: int) -> None:
     install_worker_sleep_hooks()
 
 
+def register_fallback_layer(layer) -> None:
+    """Record a layer whose arena was declined, so sleep/wake reset it with the arena layers.
+
+    A no-op unless the flag is on; the caller has already allocated the state the ordinary way.
+    """
+    if not cpr_sleep_enabled():
+        return
+    _FALLBACK.append(layer)
+    if len(_FALLBACK) == 1:
+        _say("FALLBACK: a CPR layer's arena was declined; its state is backed up at sleep and its maps reset "
+             "with the arena layers")
+    install_worker_sleep_hooks()
+
+
+def _all_layers():
+    """Every CPR layer of the stack: (layer, has_arena)."""
+    return [(ly, True) for ly, _f, _n in _ARENAS] + [(ly, False) for ly in _FALLBACK]
+
+
 def arena_bytes() -> int:
     return sum(n for _l, _f, n in _ARENAS)
 
@@ -174,7 +198,14 @@ def _reset_layer(layer, zero_arena: bool) -> None:
     ``zero_arena`` may only be true at wake; at/after sleep the arena's pages are unmapped.
     """
     if zero_arena:
-        layer._flat_arena.zero_()  # the state tensors are views of it
+        flat = getattr(layer, "_flat_arena", None)
+        if flat is not None:
+            flat.zero_()  # the state tensors are views of it
+        else:  # declined arena: same freshly-built contents as the arena layers
+            for attr in ("ssm_state", "conv_state", "entry_state", "k_buf", "v_buf", "g_buf", "b_buf"):
+                t = getattr(layer, attr, None)
+                if t is not None:
+                    t.zero_()
     # ``pos`` is cpr's open-chunk phase counter; the sm90 state machine has no chunk phase and so no
     # such tensor. Row COUNT therefore comes off the state pool itself, which every layer has.
     pos = getattr(layer, "pos", None)
@@ -275,11 +306,11 @@ def install_worker_sleep_hooks() -> None:
         t0 = time.perf_counter()
         gib = arena_bytes() / 2**30
         # Drop host bookkeeping before the pages go away: no map may claim a row whose bytes are unmapped.
-        for layer, _f, _n in _ARENAS:
+        for layer, _arena in _all_layers():
             _reset_layer(layer, zero_arena=False)
         _asleep = True
         _say(
-            f"RELEASE: {len(_ARENAS)} layers, {gib:.3f} GiB arena discarded at level-{level} sleep "
+            f"RELEASE: {len(_ARENAS)} layers (+{len(_FALLBACK)} declined, maps reset), {gib:.3f} GiB arena discarded at level-{level} sleep "
             f"(tag={CPR_SLEEP_TAG!r}, NO D2H backup), {apc_gib:.3f} GiB boundary store cleared, "
             f"maps reset in {time.perf_counter() - t0:.3f}s"
         )
@@ -301,16 +332,16 @@ def install_worker_sleep_hooks() -> None:
             from vllm.device_allocator.cumem import CuMemAllocator
 
             alloc = CuMemAllocator.instance
-            if alloc is not None and not woken_by_vllm:
+            if alloc is not None and not woken_by_vllm and _ARENAS:
                 alloc.wake_up([CPR_SLEEP_TAG])
         except Exception as e:
             _say(f"FATAL: arena re-map failed ({e!r})")
             raise
         _asleep = False
-        for layer, _f, _n in _ARENAS:
+        for layer, _arena in _all_layers():
             _reset_layer(layer, zero_arena=True)  # remapped pages carry undefined contents
         _say(
-            f"RESTORE: {len(_ARENAS)} layers, {arena_bytes() / 2**30:.3f} GiB "
+            f"RESTORE: {len(_ARENAS)} layers (+{len(_FALLBACK)} declined), {arena_bytes() / 2**30:.3f} GiB "
             f"{'re-mapped by vLLM (tags=None)' if woken_by_vllm else 're-mapped'} and zeroed "
             f"in {time.perf_counter() - t0:.3f}s (tags={tags})"
         )
