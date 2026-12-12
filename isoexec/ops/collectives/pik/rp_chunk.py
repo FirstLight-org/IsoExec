@@ -358,6 +358,12 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
         return None
     if not wins(tp_size, M, w.shape[0], x2.shape[1] * tp_size, rs):
         return None
+    if rs and tp_size == 2 and not _serial(tp_size, M, w.shape[0], x2.shape[1] * tp_size, rs):
+        # GUARD: the overlapped (piece-order) reduce-scatter form differs from the TP1 root at W = 2 in the GPU
+        # battery (M 2056 N 2048 K 4096, first call, 23-144 elements on one rank; W 4 / 8 and the serial natural form
+        # pass). Refused until the root cause is fixed: today's path runs instead (same bits).
+        COUNTS["declined"] += 1
+        return None
     dev = x2.device
     st = _STATES.get((id(group), dev.index))
     if st is not None and st.poisoned:
