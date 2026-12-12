@@ -206,7 +206,10 @@ class _State:
     def sizes(W: int, M: int, N: int, n_chunks: int, R: int, CR: int, rs: bool = False) -> dict:
         # pieces per owner: all-reduce, chunk c -> owner c % W; reduce-scatter, each owner's M / W rows in pieces
         nq = -(-(M // W) // CR) if rs else -(-n_chunks // W)
-        return dict(node=M * N, cnt=n_chunks, recv=nq * W * CR * N, T=nq * CR * N, pf=nq * W * R, gf=nq * R)
+        # reduce-scatter: recv is two halves (call epoch e on half e & 1: a slow owner may still fold call e while a
+        # fast rank pushes call e + 1, see mm_sm90_chunk.cuh "Ordering / reuse"); each half fits this call
+        return dict(node=M * N, cnt=n_chunks, recv=(2 if rs else 1) * nq * W * CR * N, T=nq * CR * N, pf=nq * W * R,
+                    gf=nq * R)
 
     def fits(self, need: dict) -> bool:
         return all(need[k] <= self.cap.get(k, 0) for k in need)
@@ -237,6 +240,9 @@ class _State:
         self.pf_p = [hP.get_buffer(p, (c["pf"],), torch.int32).data_ptr() for p in range(W)]
         self.gf_p = [hG.get_buffer(p, (c["gf"],), torch.int32).data_ptr() for p in range(W)]
         self.cap = c
+        # the reduce-scatter's half: from the capacity (the same on every rank), not from the call, so the halves of
+        # calls of different shapes never overlap; a re-allocation is collective and synchronized (above)
+        self.recv_half = c["recv"] // 2
         torch.cuda.synchronize(self.device)
         hR.barrier()
 
@@ -322,7 +328,8 @@ def _launch(st, prep, x2, w, rs: bool, mode: int):
         st.ext.rp_chunk(prep["cid"], xk, w, st.node, out, prep["seg"], prep["swz"], prep["ras"], prep["gemm_ctas"],
                         prep["R"], prep["threads"], prep["CR"], st.W, st.rank, st.recv_p, st.T_p, st.pf_p, st.gf_p,
                         st.cnt, st.ctl, prep["lag_fold"], prep["lag_gather"], 0 if rs else 1,
-                        3 if (prep["serial"] and mode == 0) else mode, prep["role_ctas"], prep["natural"])
+                        3 if (prep["serial"] and mode == 0) else mode, prep["role_ctas"], prep["natural"],
+                        st.recv_half if rs else 0)
     except BaseException as e:
         # From here on K1 may have counted tiles and K2 may have pushed into peers / published roots, and peers may
         # be waiting on this rank: FATAL for the group, never a fallback.

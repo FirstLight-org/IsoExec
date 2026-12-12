@@ -255,7 +255,7 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
                      int64_t CR, int64_t W, int64_t me, std::vector<int64_t> recv, std::vector<int64_t> T,
                      std::vector<int64_t> pflag, std::vector<int64_t> gflag, torch::Tensor& cnt, torch::Tensor& ctl,
                      int64_t lag_fold, int64_t lag_gather, int64_t gather, int64_t mode, int64_t role_ctas,
-                     int64_t natural) {
+                     int64_t natural, int64_t recv_half) {
   TORCH_CHECK(cid >= 0 && cid < kNumConfigs, "config index out of range");
   auto const& e = kTable[cid];
   RunFn run_chunk = nullptr;
@@ -322,6 +322,11 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
   // [o M / W + q CR, ...); 0: x was permuted into piece order (rp_chunk.py's _piece_order)
   TORCH_CHECK(natural == 0 || (natural == 1 && gather == 0), "rp_chunk: natural is a reduce-scatter layout");
   a.natural = static_cast<int>(natural);
+  // recv_half (reduce-scatter): recv holds two halves of recv_half floats, call epoch e uses half e & 1 (the
+  // cross-call reuse order, mm_sm90_chunk.cuh); 16-byte aligned, the same on every rank
+  TORCH_CHECK(gather == 1 ? recv_half == 0 : (recv_half > 0 && recv_half % 4 == 0),
+              "rp_chunk: recv_half > 0 (a multiple of 4) for the reduce-scatter, 0 for the all-reduce");
+  a.recv_half = recv_half;
   // role_ctas > 0: the grid is the roles (push, fold, and gather for an all-reduce) of role_ctas CTAs each; 0: every
   // CTA runs all phases
   TORCH_CHECK(role_ctas == 0 || (gather ? 3 : 2) * role_ctas == R, "rp_chunk: R = (2 + gather) * role_ctas");

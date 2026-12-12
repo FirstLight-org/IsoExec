@@ -24,9 +24,19 @@
 //     deadlock once its CTAs are resident (at the latest when K1 ends);
 //   * the epoch (ctl[0] + 1) is read by every CTA at its start; the last CTA to finish resets the tile counters and
 //     advances ctl[0]. Every rank makes the same sequence of calls, so epochs agree;
-//   * the next call's K1 is launched without PDL: it starts after this K2 completed, i.e. after this rank pulled every
-//     slice of every chunk from every owner, so every owner finished folding (reading recv) and its T[q] of this
-//     call is no longer needed: the next call's pushes into recv and folds into T are safe on every rank.
+//   * the next call's K1 is launched without PDL: it starts after this K2 completed.
+//     All-reduce: this rank then pulled every slice of every chunk from every owner, so every owner finished folding
+//     (reading recv) and its T[q] of this call is no longer needed: the next call's pushes into recv and folds into
+//     T are safe on every rank.
+//     Reduce-scatter (no gather): finishing call e says nothing about an owner having finished ITS folds of call e,
+//     so a fast rank's call e + 1 pushes could land in recv while a slow owner still reads call e there (the bug
+//     before recv_half). recv is therefore two halves, call e on half e & 1. A push of call e + 2 into owner o's half
+//     is preceded by this rank finishing call e + 1, which needed o's call e + 1 pushes (every rank owns rows, every
+//     peer pushes to every owner), which o issues from its K2(e + 1), which starts after o's K2(e) completed, i.e.
+//     after o's last read of half e & 1: the WAR is ordered through flags and stream order, no extra handshake.
+//     The flag words stay shared by both halves: a fold of call e that sees a peer's flag at e + 1 sees that peer's
+//     call e pushes too (stream order before its K2(e + 1) release), and those sit in the other half, untouched.
+//     Every rank allocates the same capacity, so recv_half agrees; it changes only at a collective re-allocation.
 //   * `out` and the node plane are written by K2 / K1 only; the caller allocates `out` before K1 and keeps it alive.
 #pragma once
 
@@ -52,6 +62,20 @@ struct ChunkArgs {
 
 __device__ __forceinline__ void chunk_red_release_gpu(unsigned* p, unsigned v) {
   asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+// K1: one tile of the chunk is stored. Called by ONE thread after a barrier over every thread that stored the tile:
+// the fence makes the barrier-ordered stores cumulative, the release add publishes them to K2's ld.acquire.gpu.
+__device__ __forceinline__ void chunk_tile_done(unsigned* cnt_of_chunk) {
+  __threadfence();
+  chunk_red_release_gpu(cnt_of_chunk, 1u);
+}
+// K1: count the tile at (row0, col0) of the PM x PN problem into its row chunk -- only if it is a tile of the problem.
+// The persistent scheduler rounds the tile grid up to a multiple of swizzle x cluster in both modes and runs the
+// padded tiles' mainloop and epilogue too (stores predicated off): counting those let K2's wait (ceil(rows / BM) x
+// tiles_n per chunk) complete on padded counts before a real tile's stores, and padded M tiles past the last chunk
+// counted into counters no call resets (the W = 2 / M 2056 first-call bug). One thread, after the tile's barrier.
+__device__ __forceinline__ void chunk_count_tile(unsigned* cnt, int row0, int col0, int PM, int PN, int chunk_rows) {
+  if (row0 < PM && col0 < PN) chunk_tile_done(cnt + row0 / chunk_rows);
 }
 
 // Register-direct fp32 store of the accumulator tile + per-chunk tile count. Cooperative kernels only (the two
@@ -152,12 +176,12 @@ class ChunkEpilogue {
         }
       }
     }
-    // Every consumer thread's stores of this tile precede the count (barrier + fence, then a gpu-scope release).
+    // Every consumer thread's stores of this tile precede the count (barrier + fence, then a gpu-scope release);
+    // a padded tile of the persistent grid (outside PM x PN) is not counted (chunk_count_tile).
     cutlass::arch::NamedBarrier::sync(size(tiled_mma), cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
     if (thread_idx == 0) {
-      __threadfence();
-      const int row0 = int(m_coord) * int(size<0>(blk_shape_MNK));
-      chunk_red_release_gpu(params.chunk.cnt + row0 / params.chunk.chunk_rows, 1u);
+      chunk_count_tile(params.chunk.cnt, int(m_coord) * int(size<0>(blk_shape_MNK)),
+                       int(n_coord) * int(size<1>(blk_shape_MNK)), PM, PN, params.chunk.chunk_rows);
     }
   }
 
@@ -185,6 +209,9 @@ struct ChunkComm {
                                            // fold, the rest gather; 0 = every CTA runs all three phases in turn
   int natural;                             // reduce-scatter only: 1 = the node plane is in x's row order (owner
                                            // blocks contiguous; the serial form, K2 after K1), 0 = piece order
+  int64_t recv_half;                       // reduce-scatter: recv is two halves of recv_half floats, call epoch e
+                                           // pushes into / folds from half e & 1 (see "Ordering / reuse"); 0 for
+                                           // the all-reduce (its gather phase orders the reuse)
 };
 
 __device__ __forceinline__ unsigned chunk_ld_acquire_gpu(const unsigned* p) {
@@ -205,23 +232,26 @@ __device__ __forceinline__ void chunk_st16(void* p, uint4 v) {
                : "memory");
 }
 
+// One CTA of K2: CTA `bid` of `nblk`, output `out` (the kernel passes blockIdx.x / gridDim.x / a.out; the checker's
+// protocol model runs the same body for several ranks and calls in one launch).
 template <int W>
-__global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
+__device__ __forceinline__ void rp_chunk_comm_cta(const ChunkComm& a, __nv_bfloat16* const out, const int bid,
+                                                  const int nblk) {
   __shared__ unsigned s_epoch;
   // roles: with a split, each role's CTAs walk the chunks on their own (push ahead of fold ahead of gather) and CTA j
   // of a role handles slice j of every chunk; slice j of a push, of a fold and of a gather are the same elements, so
   // fold CTA j waits only for push CTA j of every peer, and gather CTA j for fold CTA j of the owner.
   const bool split = a.n_push > 0;
-  const int n_gather = split ? int(gridDim.x) - a.n_push - a.n_fold : 0;
-  const int role = !split ? -1 : (int(blockIdx.x) < a.n_push ? 0 : int(blockIdx.x) < a.n_push + a.n_fold ? 1 : 2);
-  const int R = !split ? int(gridDim.x) : role == 0 ? a.n_push : role == 1 ? a.n_fold : n_gather;
-  const int b = !split ? int(blockIdx.x) : role == 0 ? int(blockIdx.x) : role == 1 ? int(blockIdx.x) - a.n_push
-                                                                        : int(blockIdx.x) - a.n_push - a.n_fold;
+  const int n_gather = split ? nblk - a.n_push - a.n_fold : 0;
+  const int role = !split ? -1 : (bid < a.n_push ? 0 : bid < a.n_push + a.n_fold ? 1 : 2);
+  const int R = !split ? nblk : role == 0 ? a.n_push : role == 1 ? a.n_fold : n_gather;
+  const int b = !split ? bid : role == 0 ? bid : role == 1 ? bid - a.n_push : bid - a.n_push - a.n_fold;
   if (threadIdx.x == 0) s_epoch = a.ctl[0] + 1u;
   __syncthreads();
   const unsigned epoch = s_epoch;
   const int64_t N = a.N;
   const int64_t chunk_elems = int64_t(a.CR) * N;
+  const int64_t rbase = (epoch & 1u) ? a.recv_half : 0;   // this call's half of every rank's recv
   // K1's tile counters are per global chunk g (rows [g CR, (g + 1) CR)), whatever the ownership
   auto grows_of = [&](int g) -> int64_t {
     const int64_t r0 = int64_t(g) * a.CR;
@@ -282,7 +312,7 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
     int64_t u0, u1;
     slice(c, u0, u1);
     const uint4* src = reinterpret_cast<const uint4*>(a.node + row0_of(c) * N);
-    uint4* dst = reinterpret_cast<uint4*>(a.recv[o] + (int64_t(q) * W + a.me) * chunk_elems);
+    uint4* dst = reinterpret_cast<uint4*>(a.recv[o] + rbase + (int64_t(q) * W + a.me) * chunk_elems);
     // 16-byte units [2*u0, 2*u1): four per thread per iteration, every load issued before the stores
     const int64_t e0 = 2 * u0, e1 = 2 * u1, step = 4 * int64_t(blockDim.x);
     int64_t e = e0 + threadIdx.x;
@@ -316,8 +346,8 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
 #pragma unroll
     for (int p = 0; p < W; ++p)
       P[p] = reinterpret_cast<const float4*>(p == a.me ? a.node + row0_of(c) * N
-                                                        : a.recv[a.me] + (int64_t(q) * W + p) * chunk_elems);
-    uint4* o1 = reinterpret_cast<uint4*>(a.out + orow0_of(c) * N);
+                                                        : a.recv[a.me] + rbase + (int64_t(q) * W + p) * chunk_elems);
+    uint4* o1 = reinterpret_cast<uint4*>(out + orow0_of(c) * N);
     uint4* o2 = reinterpret_cast<uint4*>(a.T[a.me] + int64_t(q) * chunk_elems);
     for (int64_t u = u0 + threadIdx.x; u < u1; u += blockDim.x) {
       float4 v[W], h[W];
@@ -365,7 +395,7 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
     int64_t u0, u1;
     slice(c, u0, u1);
     const uint4* src = reinterpret_cast<const uint4*>(a.T[o] + int64_t(q) * chunk_elems);
-    uint4* dst = reinterpret_cast<uint4*>(a.out + orow0_of(c) * N);
+    uint4* dst = reinterpret_cast<uint4*>(out + orow0_of(c) * N);
     const int64_t step = 4 * int64_t(blockDim.x);
     int64_t u = u0 + threadIdx.x;
     for (; u + 3 * int64_t(blockDim.x) < u1; u += step) {
@@ -410,7 +440,7 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
   if (threadIdx.x == 0) {
     __threadfence();
     const unsigned done = atomicAdd(a.ctl + 1, 1u);
-    if (done == gridDim.x - 1u) {
+    if (done == unsigned(nblk) - 1u) {
       __threadfence();
       for (int c = 0; c < nC; ++c) a.cnt[c] = 0u;
       atomicExch(a.ctl + 1, 0u);  // the word the other CTAs added to atomically: reset atomically
@@ -418,6 +448,11 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
       a.ctl[0] = epoch;
     }
   }
+}
+
+template <int W>
+__global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
+  rp_chunk_comm_cta<W>(a, a.out, int(blockIdx.x), int(gridDim.x));
 }
 
 }  // namespace isoexec_mm_sm90
