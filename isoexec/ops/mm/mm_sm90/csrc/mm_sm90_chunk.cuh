@@ -179,7 +179,8 @@ struct ChunkComm {
   unsigned* ctl;                           // my control words: [0] epoch, [1] finished CTAs
   int64_t M, N;
   int CR, me, n_chunks, tiles_n, BM, lag_fold, lag_gather;
-  int gather;                              // 0: reduce-scatter semantics (my chunks only)
+  int gather;                              // 1: all-reduce (chunk c owned by c % W, roots gathered); 0: reduce-scatter
+                                           // (rank o owns the rows [o M / W, (o + 1) M / W), out is [M / W, N])
   int n_push, n_fold;                      // role split of the grid: [0, n_push) push, [n_push, n_push + n_fold)
                                            // fold, the rest gather; 0 = every CTA runs all three phases in turn
 };
@@ -219,33 +220,59 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
   const unsigned epoch = s_epoch;
   const int64_t N = a.N;
   const int64_t chunk_elems = int64_t(a.CR) * N;
-  auto rows_of = [&](int c) -> int64_t {
-    const int64_t r0 = int64_t(c) * a.CR;
+  // K1's tile counters are per global chunk g (rows [g CR, (g + 1) CR)), whatever the ownership
+  auto grows_of = [&](int g) -> int64_t {
+    const int64_t r0 = int64_t(g) * a.CR;
     return (a.M - r0 < a.CR) ? (a.M - r0) : a.CR;
   };
-  auto tiles_of = [&](int c) -> unsigned {
-    return unsigned((rows_of(c) + a.BM - 1) / a.BM) * unsigned(a.tiles_n);
+  auto gtiles_of = [&](int g) -> unsigned {
+    return unsigned((grows_of(g) + a.BM - 1) / a.BM) * unsigned(a.tiles_n);
   };
-  // slice b of a chunk of `rows` rows, in units of 8 elements (N % 8 == 0)
+  // pieces (the unit pushed, folded, gathered): all-reduce, piece c = global chunk c, owner c % W, q = c / W;
+  // reduce-scatter, rank o's block of Mr = M / W rows in nb pieces of <= CR rows: piece c = o nb + q
+  const int64_t Mr = a.gather ? a.M : a.M / W;
+  const int nb = a.gather ? 0 : int((Mr + a.CR - 1) / a.CR);
+  const int n_pieces = a.gather ? a.n_chunks : W * nb;
+  const int nq = a.gather ? (a.n_chunks + W - 1) / W : nb;
+  auto owner_of = [&](int c) -> int { return a.gather ? c % W : c / nb; };
+  auto q_of = [&](int c) -> int { return a.gather ? c / W : c % nb; };
+  auto piece_at = [&](int q, int o) -> int { return a.gather ? q * W + o : o * nb + q; };
+  auto row0_of = [&](int c) -> int64_t {           // first row in the node plane
+    return a.gather ? int64_t(c) * a.CR : int64_t(owner_of(c)) * Mr + int64_t(q_of(c)) * a.CR;
+  };
+  auto rows_of = [&](int c) -> int64_t {
+    const int64_t r0 = a.gather ? row0_of(c) : int64_t(q_of(c)) * a.CR;   // within the M (or Mr) extent
+    const int64_t lim = a.gather ? a.M : Mr;
+    return (lim - r0 < a.CR) ? (lim - r0) : a.CR;
+  };
+  auto orow0_of = [&](int c) -> int64_t {          // first row in out ([M, N] or [Mr, N])
+    return a.gather ? row0_of(c) : int64_t(q_of(c)) * a.CR;
+  };
+  // slice b of a piece, in units of 8 elements (N % 8 == 0)
   auto slice = [&](int c, int64_t& u0, int64_t& u1) {
     const int64_t n8 = rows_of(c) * N / 8;
     u0 = n8 * b / R;
     u1 = n8 * (b + 1) / R;
   };
-  auto wait_tiles = [&](int c) {
-    if (threadIdx.x == 0) {
-      const unsigned need = tiles_of(c);
-      while (chunk_ld_acquire_gpu(a.cnt + c) < need) {
+  // the rows of piece c are complete in my node plane: every global chunk they touch has all its tiles counted
+  auto wait_tiles_t0 = [&](int c) {
+    const int64_t r0 = row0_of(c), r1 = r0 + rows_of(c);
+    for (int g = int(r0 / a.CR); int64_t(g) * a.CR < r1; ++g) {
+      const unsigned need = gtiles_of(g);
+      while (chunk_ld_acquire_gpu(a.cnt + g) < need) {
       }
     }
   };
+  auto wait_tiles = [&](int c) {
+    if (threadIdx.x == 0) wait_tiles_t0(c);
+  };
   auto push = [&](int c) {
-    const int o = c % W, q = c / W;
+    const int o = owner_of(c), q = q_of(c);
     wait_tiles(c);
     __syncthreads();
     int64_t u0, u1;
     slice(c, u0, u1);
-    const uint4* src = reinterpret_cast<const uint4*>(a.node + int64_t(c) * chunk_elems);
+    const uint4* src = reinterpret_cast<const uint4*>(a.node + row0_of(c) * N);
     uint4* dst = reinterpret_cast<uint4*>(a.recv[o] + (int64_t(q) * W + a.me) * chunk_elems);
     // 16-byte units [2*u0, 2*u1): four per thread per iteration, every load issued before the stores
     const int64_t e0 = 2 * u0, e1 = 2 * u1, step = 4 * int64_t(blockDim.x);
@@ -263,11 +290,9 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
     if (threadIdx.x == 0) chunk_st_release_sys(a.pflag[o] + (int64_t(q) * W + a.me) * R + b, epoch);
   };
   auto fold = [&](int c) {
-    const int q = c / W;
+    const int q = q_of(c);
     if (threadIdx.x == 0) {
-      const unsigned need = tiles_of(c);
-      while (chunk_ld_acquire_gpu(a.cnt + c) < need) {
-      }
+      wait_tiles_t0(c);
       for (int p = 0; p < W; ++p) {
         if (p == a.me) continue;
         const unsigned* f = a.pflag[a.me] + (int64_t(q) * W + p) * R + b;
@@ -281,9 +306,9 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
     const float4* P[W];
 #pragma unroll
     for (int p = 0; p < W; ++p)
-      P[p] = reinterpret_cast<const float4*>(p == a.me ? a.node + int64_t(c) * chunk_elems
+      P[p] = reinterpret_cast<const float4*>(p == a.me ? a.node + row0_of(c) * N
                                                         : a.recv[a.me] + (int64_t(q) * W + p) * chunk_elems);
-    uint4* o1 = reinterpret_cast<uint4*>(a.out + int64_t(c) * chunk_elems);
+    uint4* o1 = reinterpret_cast<uint4*>(a.out + orow0_of(c) * N);
     uint4* o2 = reinterpret_cast<uint4*>(a.T[a.me] + int64_t(q) * chunk_elems);
     for (int64_t u = u0 + threadIdx.x; u < u1; u += blockDim.x) {
       float4 v[W], h[W];
@@ -321,7 +346,7 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
     if (threadIdx.x == 0 && a.gather) chunk_st_release_sys(a.gflag[a.me] + int64_t(q) * R + b, epoch);
   };
   auto gather = [&](int c) {
-    const int o = c % W, q = c / W;
+    const int o = owner_of(c), q = q_of(c);
     if (threadIdx.x == 0) {
       const unsigned* f = a.gflag[o] + int64_t(q) * R + b;
       while (static_cast<int>(chunk_ld_acquire_sys(f) - epoch) < 0) {
@@ -331,7 +356,7 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
     int64_t u0, u1;
     slice(c, u0, u1);
     const uint4* src = reinterpret_cast<const uint4*>(a.T[o] + int64_t(q) * chunk_elems);
-    uint4* dst = reinterpret_cast<uint4*>(a.out + int64_t(c) * chunk_elems);
+    uint4* dst = reinterpret_cast<uint4*>(a.out + orow0_of(c) * N);
     const int64_t step = 4 * int64_t(blockDim.x);
     int64_t u = u0 + threadIdx.x;
     for (; u + 3 * int64_t(blockDim.x) < u1; u += step) {
@@ -349,23 +374,24 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
     // Within each group of W consecutive chunks (one per owner) a push / gather CTA starts at position b % W: at any
     // moment CTAs with different b move bytes to / from different peers, so every NVLink is busy instead of all
     // CTAs of a rank streaming to one owner. Order only: the slices, flags and waits are those of the plain walk.
-    for (int g = 0; g * W < nC; ++g) {
+    for (int q = 0; q < nq; ++q) {
       for (int k = 0; k < W; ++k) {
-        const int c = g * W + (role == 1 ? k : (k + b) % W);
-        if (c >= nC) continue;
-        if (role == 0 && c % W != a.me) push(c);
-        if (role == 1 && c % W == a.me) fold(c);
-        if (role == 2 && a.gather && c % W != a.me) gather(c);
+        const int o = role == 1 ? k : (k + b) % W;
+        const int c = piece_at(q, o);
+        if (c >= n_pieces) continue;
+        if (role == 0 && o != a.me) push(c);
+        if (role == 1 && o == a.me) fold(c);
+        if (role == 2 && a.gather && o != a.me) gather(c);
       }
     }
   } else {
-    const int last = nC - 1 + (a.gather ? a.lag_gather : a.lag_fold);
+    const int last = n_pieces - 1 + (a.gather ? a.lag_gather : a.lag_fold);
     for (int s = 0; s <= last; ++s) {
-      if (s < nC && s % W != a.me) push(s);
+      if (s < n_pieces && owner_of(s) != a.me) push(s);
       const int f = s - a.lag_fold;
-      if (f >= 0 && f < nC && f % W == a.me) fold(f);
+      if (f >= 0 && f < n_pieces && owner_of(f) == a.me) fold(f);
       const int g = s - a.lag_gather;
-      if (a.gather && g >= 0 && g < nC && g % W != a.me) gather(g);
+      if (a.gather && g >= 0 && g < n_pieces && owner_of(g) != a.me) gather(g);
     }
   }
   // retire: the last CTA resets the tile counters and advances the epoch. Fence-fence synchronization through the

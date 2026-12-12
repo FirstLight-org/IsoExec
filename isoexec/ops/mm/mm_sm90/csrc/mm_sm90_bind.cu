@@ -268,8 +268,10 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
                   w.stride(1) == 1 && x.is_contiguous(), "rp_chunk: bf16 operands, contiguous x");
   const int64_t M = x.size(0), K = x.size(1), N = w.size(0);
   TORCH_CHECK(node.scalar_type() == at::kFloat && node.is_contiguous() && node.numel() >= M * N, "rp_chunk: node");
-  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == M && out.size(1) == N,
-              "rp_chunk: out");
+  TORCH_CHECK(gather == 0 || gather == 1, "rp_chunk: gather is 1 (all-reduce) or 0 (reduce-scatter)");
+  TORCH_CHECK(gather == 1 || M % W == 0, "rp_chunk: reduce-scatter needs M % W == 0");
+  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == (gather ? M : M / W) &&
+                  out.size(1) == N, "rp_chunk: out [M, N] (all-reduce) or [M / W, N] (reduce-scatter)");
   TORCH_CHECK(N % 8 == 0 && CR % e.info.block_m == 0 && CR > 0, "rp_chunk: N % 8, CR % BM");
   const int64_t n_chunks = (M + CR - 1) / CR;
   TORCH_CHECK(cnt.scalar_type() == at::kInt && cnt.numel() >= n_chunks, "rp_chunk: cnt");
@@ -314,8 +316,9 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
   a.lag_fold = static_cast<int>(lag_fold);
   a.lag_gather = static_cast<int>(lag_gather);
   a.gather = static_cast<int>(gather);
-  // role_ctas > 0: the grid is 3 roles (push, fold, gather) of role_ctas CTAs each; 0: every CTA runs all phases
-  TORCH_CHECK(role_ctas == 0 || 3 * role_ctas == R, "rp_chunk: R = 3 * role_ctas");
+  // role_ctas > 0: the grid is the roles (push, fold, and gather for an all-reduce) of role_ctas CTAs each; 0: every
+  // CTA runs all phases
+  TORCH_CHECK(role_ctas == 0 || (gather ? 3 : 2) * role_ctas == R, "rp_chunk: R = (2 + gather) * role_ctas");
   a.n_push = static_cast<int>(role_ctas);
   a.n_fold = static_cast<int>(role_ctas);
   cudaLaunchConfig_t cfg{};
