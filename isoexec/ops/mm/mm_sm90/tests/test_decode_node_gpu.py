@@ -189,3 +189,27 @@ def test_pair_plan_is_the_tree(pik):
                 out = torch.full((M, N), float("nan"), dtype=torch.float32, device="cuda")
                 ops.leaf_node(x[:M], w, lk, out, leaf_dtype=torch.float32, config=plan)
                 assert torch.equal(_bits(out), _bits(node[:M])), (tp, plan, M)
+
+
+@pytest.mark.parametrize("plan", ["co_128x128_t2_f32", "ws_64x128_t2_f32", "pair:co_128x128_t1_f32",
+                                  "co_128x192_t1_f32", "co_128x96_t2_f32", "sw_64x96_s6_t3_f32",
+                                  "split:co_128x128_f32"])
+def test_padded_token_plans_are_bitwise(plan):
+    """``pad:<plan>`` (token rows rounded up to the tile in a scratch copy; the TMA extent covers them) gives
+    <plan>'s bits row for row, and leaves rows of x untouched."""
+    from isoexec.ops.mm.mm_sm90 import ops, segments as seg
+
+    torch.manual_seed(SEED)
+    N, K = 5120, 3072
+    c = seg._CONFIGS[ops._base_config(plan)]
+    m = 2 if c.levels == 1 and not plan.startswith("pair:") else 4
+    w = (torch.randn(N, K, device="cuda") * 0.02).to(torch.bfloat16)
+    for M in (1, 70, 200, 280, 300):
+        x = torch.randn(M, K, device="cuda").to(torch.bfloat16)
+        x0 = x.clone()
+        ref = torch.empty(M, N, device="cuda")
+        ops.leaf_node(x, w, K // m, ref, leaf_dtype=torch.float32, config=plan)
+        got = torch.full((M, N), float("nan"), device="cuda")
+        ops.leaf_node(x, w, K // m, got, leaf_dtype=torch.float32, config="pad:" + plan)
+        assert torch.equal(_bits(got), _bits(ref)), (plan, M)
+        assert torch.equal(_bits(x), _bits(x0))

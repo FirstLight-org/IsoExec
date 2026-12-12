@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 
 
-def candidates(sm90, seg, m, leaf_k):
+def candidates(sm90, seg, m, leaf_k, M=0):
     out = []
     for name in sm90.push_ids():
         if sm90._node_plan_ok(name, m, torch.float32, leaf_k):
@@ -32,7 +32,15 @@ def candidates(sm90, seg, m, leaf_k):
             out.append(sm90.SPLIT_PREFIX + name)
         if not c.swap and sm90._node_plan_ok(sm90.ROUTE_PREFIX + name, m, torch.float32, leaf_k):
             out.append(sm90.ROUTE_PREFIX + name)
-    return out
+    # token-padded variants where the last token tile is partial (route / pair / split launch the GEMM with the
+    # padded TMA extent; the direct push epilogue gains nothing)
+    pads = []
+    for name in out:
+        if name.startswith((sm90.ROUTE_PREFIX, sm90.PAIR_PREFIX, sm90.SPLIT_PREFIX)):
+            c = seg._CONFIGS[sm90._base_config(name)]
+            if M and M % (c.block_n if c.swap else c.block_m):
+                pads.append(sm90.PAD_PREFIX + name)
+    return out + pads
 
 
 def main():
@@ -85,7 +93,7 @@ def main():
                                                handoff=h)
 
             res = []
-            for cand in candidates(sm90, seg, m, kl // m):
+            for cand in candidates(sm90, seg, m, kl // m, M):
                 forced.clear()
                 forced[key] = cand
                 ok = 1

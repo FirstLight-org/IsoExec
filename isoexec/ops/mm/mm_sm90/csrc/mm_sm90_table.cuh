@@ -120,7 +120,17 @@
   X(co_128x64_t2_f32, 128, 64, 1, 1, CO, float, 1, 2, 0, 0)                   \
   X(pp_64x64_t2_f32, 64, 64, 1, 1, PP, float, 1, 2, 0, 0)
 
-#define ISOEXEC_MM_SM90_NTU 18
+// fold tiles sized to the register file: a 64 x BN fp32 fragment per warpgroup is BN/2 registers, and the fold
+// keeps levels + 1 of them live (accumulator + parked roots). 128 x 160 / 128 x 192 at depth 1 (m = 2, TP4) and
+// 128 x 96 at depth 2 (m = 4, TP2) fit where 128 x 256 cannot; 160 divides N = 5120 (no partial weight tile).
+#define ISOEXEC_MM_SM90_TU18(X)                                               \
+  X(co_128x160_t1_f32, 128, 160, 1, 1, CO, float, 1, 1, 0, 0)                 \
+  X(co_128x192_t1_f32, 128, 192, 1, 1, CO, float, 1, 1, 0, 0)                 \
+  X(co_128x160_f32, 128, 160, 1, 1, CO, float, 1, 0, 0, 0)                    \
+  X(co_128x96_t2_f32, 128, 96, 1, 1, CO, float, 1, 2, 0, 0)                   \
+  X(pp_64x160_t1_f32, 64, 160, 1, 1, PP, float, 1, 1, 0, 0)
+
+#define ISOEXEC_MM_SM90_NTU 19
 
 // Push variants (Gemm kPush: the row-parallel reduction's wire routed from the epilogue, mm_sm90_push.cuh) of
 // the fp32 node configurations the decode node plans pick (ops.choose_node_config at the RL sites, TP 2/4/8,
@@ -173,7 +183,7 @@
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \
   ISOEXEC_MM_SM90_TU8(X) ISOEXEC_MM_SM90_TU9(X) ISOEXEC_MM_SM90_TU10(X) ISOEXEC_MM_SM90_TU11(X) \
   ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X) \
-  ISOEXEC_MM_SM90_TU16(X) ISOEXEC_MM_SM90_TU17(X)
+  ISOEXEC_MM_SM90_TU16(X) ISOEXEC_MM_SM90_TU17(X) ISOEXEC_MM_SM90_TU18(X)
 
 #define ISOEXEC_MM_SM90_KS_WS cutlass::gemm::KernelTmaWarpSpecialized
 #define ISOEXEC_MM_SM90_ES_WS cutlass::epilogue::TmaWarpSpecialized

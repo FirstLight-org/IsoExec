@@ -107,7 +107,9 @@ def device_sm_count() -> int:
 
 def _launch(cid: int, x: torch.Tensor, w: torch.Tensor, d: torch.Tensor, M: int, N: int, kseg: int, L: int,
             d_batch: int, seg_k_tiles: int, round_leaf: bool) -> None:
-    extension().run(cid, x, w, d, M, N, kseg, L, N, kseg, kseg, d_batch, seg_k_tiles, round_leaf, _SM_LIMIT)
+    rows = x.shape[0] if x.shape[0] > M else 0  # a padded token buffer (``pad:`` plans): its TMA extent
+    extension().run(cid, x, w, d, M, N, kseg, L, N, kseg, kseg, d_batch, seg_k_tiles, round_leaf, _SM_LIMIT, 1, 0,
+                    rows)
 
 
 _WORKSPACE: dict = {}
@@ -291,9 +293,46 @@ PAIR_PREFIX = "pair:"
 #: then the routing kernel (combine_push at S = 1: no add) pushes from every SM -- the same node bits; the wire
 #: leaves at full-GPU store rate instead of from the GEMM's CTAs only
 ROUTE_PREFIX = "route:"
+#: token-padded plan: ``pad:<plan>`` runs <plan> on a copy of x whose row count is rounded up to the token tile, so
+#: the last tile's loads are real (ignored) rows instead of TMA out-of-bounds fill, which measured to slow the whole
+#: launch (27B down TP2: co_128x128_t2_f32 at M=280 76 us vs 54 us on 384 rows). Same bits: an output row reads only
+#: its own token row, and rows past M are never stored.
+PAD_PREFIX = "pad:"
+_PAD_WS: dict = {}
+
+
+def _base_config(name: str) -> str:
+    for p in (PAD_PREFIX, ROUTE_PREFIX, PAIR_PREFIX, SPLIT_PREFIX):
+        if name.startswith(p):
+            name = name[len(p):]
+    return name
+
+
+def _padded_tokens(x: torch.Tensor, name: str) -> torch.Tensor:
+    """x copied into a per-device scratch of round_up(M, token tile) rows (rows past M left as they are)."""
+    c = seg._CONFIGS[_base_config(name)]
+    tile = c.block_n if c.swap else c.block_m
+    M, K = x.shape
+    rows = -(-M // tile) * tile
+    if rows == M:
+        return x
+    key = (x.device.index, K)
+    buf = _PAD_WS.get(key)
+    if buf is None or buf.shape[0] < rows:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("mm_sm90 token pad growth during CUDA capture: warm this shape eagerly first")
+        if buf is not None:
+            _WORKSPACE_RETIRED.append(buf)
+        buf = torch.empty(max(rows, 1024), K, dtype=x.dtype, device=x.device)
+        _PAD_WS[key] = buf
+    buf[:M].copy_(x)
+    return buf[:rows]
 
 
 def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -> bool:
+    if name.startswith(PAD_PREFIX):
+        return not name[len(PAD_PREFIX):].startswith(PAD_PREFIX) and _node_plan_ok(name[len(PAD_PREFIX):], m,
+                                                                                    leaf_dtype, leaf_k)
     if name.startswith(ROUTE_PREFIX):
         return leaf_dtype is torch.float32 and _node_plan_ok(name[len(ROUTE_PREFIX):], m, leaf_dtype, leaf_k) and \
             not name[len(ROUTE_PREFIX):].startswith((PAIR_PREFIX, SPLIT_PREFIX, ROUTE_PREFIX))
@@ -404,6 +443,9 @@ def leaf_node(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, 
     name = config or choose_node_config(M, N, m, K, leaf_dtype)
     if not _node_plan_ok(name, m, leaf_dtype, leaf_k):
         raise ValueError(f"{name} cannot produce an fp32 node over {m} {leaf_dtype} leaves")
+    if name.startswith(PAD_PREFIX):
+        name = name[len(PAD_PREFIX):]
+        x = _padded_tokens(x, name)
     if name.startswith(PAIR_PREFIX):
         ws = _typed_workspace(2 * M * N, torch.float32, x.device)
         _launch(config_ids()[name[len(PAIR_PREFIX):]], x, w, ws, M, N, K // 2, 2, M * N, leaf_k // seg.SEGMENT_ALIGN,
@@ -459,7 +501,7 @@ def node_push_plan(M: int, N: int, m: int, K: int, world: int = 0) -> str | None
     configuration compiled with kPush, or a pair / split plan (whose combine kernel pushes). None otherwise."""
     hit = _fused_table().get(fused_plan_key(M, N, m, K, world)) if world else None
     if hit is not None and _node_plan_ok(hit, m, torch.float32, K // m) and (
-            hit.startswith((PAIR_PREFIX, SPLIT_PREFIX, ROUTE_PREFIX)) or hit in push_ids()):
+            hit.startswith((PAIR_PREFIX, SPLIT_PREFIX, ROUTE_PREFIX, PAD_PREFIX)) or hit in push_ids()):
         return hit
     name = choose_node_config(M, N, m, K, torch.float32)
     if name.startswith(PAIR_PREFIX) or name.startswith(SPLIT_PREFIX):
@@ -485,6 +527,10 @@ def leaf_node_push(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Ten
     if name is None or not _node_plan_ok(name, m, torch.float32, leaf_k):
         return None
     ext = extension()
+    plan = name
+    if name.startswith(PAD_PREFIX):
+        name = name[len(PAD_PREFIX):]
+        x = _padded_tokens(x, name)
     flags = int(push.get("oneshot", 0)) | (2 if push.get("own_slot", 0) else 0)
     pa = (push["recv"], push["ctl"], push["gen1"], push["slot"], push["rank"], flags)
     if name.startswith(ROUTE_PREFIX):
@@ -492,20 +538,20 @@ def leaf_node_push(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Ten
         ws = _typed_workspace(M * N, torch.float32, x.device)
         _launch(config_ids()[base], x, w, ws, M, N, K, 1, M * N, leaf_k // seg.SEGMENT_ALIGN if m > 1 else 0, False)
         ext.combine_push(ws, out, 1, M, N, *pa)
-        return name
+        return plan
     if name.startswith(PAIR_PREFIX):
         ws = _typed_workspace(2 * M * N, torch.float32, x.device)
         _launch(config_ids()[name[len(PAIR_PREFIX):]], x, w, ws, M, N, K // 2, 2, M * N, leaf_k // seg.SEGMENT_ALIGN,
                 False)
         ext.combine_push(ws, out, 2, M, N, *pa)
-        return name
+        return plan
     if name.startswith(SPLIT_PREFIX):
         ws = _typed_workspace(m * M * N, torch.float32, x.device)
         _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, ws, M, N, leaf_k, m, M * N, 0, False)
         ext.combine_push(ws, out, m, M, N, *pa)
-        return name
+        return plan
     pid = push_ids().get(name)
     if pid is None:
         return None
     ext.run_push(pid, x, w, out, M, N, K, leaf_k // seg.SEGMENT_ALIGN if m > 1 else 0, _SM_LIMIT, *pa)
-    return name
+    return plan

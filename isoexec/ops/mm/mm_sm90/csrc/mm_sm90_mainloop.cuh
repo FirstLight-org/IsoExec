@@ -38,6 +38,12 @@ struct SegTreeMainloop : Base {
   struct Arguments : Base::Arguments {
     int seg_k_tiles = 0;   // K blocks per segment; 0 = the whole K extent is one segment
     int round_leaf = 0;    // round each segment root to bf16 before the tree (pik bf16 leaves)
+    // TMA extents of the token operand when its allocation holds more rows than the problem (0: the problem's):
+    // a_rows for A's M extent, b_rows for B's N extent (swapped configurations). A partial last token tile then
+    // loads real (ignored) rows instead of the TMA's out-of-bounds fill, which measured to slow the whole launch.
+    // Rows past the problem only ever meet output rows the epilogue does not store.
+    int a_rows = 0;
+    int b_rows = 0;
   };
 
   struct Params : Base::Params {
@@ -49,8 +55,11 @@ struct SegTreeMainloop : Base {
   static constexpr Params to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args,
                                                   void* workspace) {
     Params p;
+    auto tma_shape = problem_shape;
+    if (args.a_rows > int(get<0>(tma_shape))) get<0>(tma_shape) = args.a_rows;
+    if (args.b_rows > int(get<1>(tma_shape))) get<1>(tma_shape) = args.b_rows;
     static_cast<typename Base::Params&>(p) = Base::to_underlying_arguments(
-        problem_shape, static_cast<typename Base::Arguments const&>(args), workspace);
+        tma_shape, static_cast<typename Base::Arguments const&>(args), workspace);
     p.seg_k_tiles = args.seg_k_tiles;
     p.round_leaf = args.round_leaf;
     return p;
@@ -131,26 +140,30 @@ struct SegTreeMainloop : Base {
             if (mainloop_params.round_leaf) {
               round_bf16(accum);
             }
-            // carry: while level l is occupied, accum = stack[l] + accum (lower indices on the left)
+            // carry: while level l is occupied, accum = stack[l] + accum (lower indices on the left); the
+            // first free level parks the subtree unless it is the final root. Written without a loop exit and
+            // with compile-time level indices so the stack stays in registers (a `break` kept the loop rolled
+            // and put the stack in local memory); the adds and their order are unchanged.
+            const bool last = t + 1 >= k_tile_count;
+            bool active = true;
             CUTLASS_PRAGMA_UNROLL
             for (int l = 0; l < kLevels; ++l) {
-              Tensor slot = stack(l, _);
-              if (filled & (1u << l)) {
+              const bool occ = (filled >> l) & 1u;
+              if (active && occ) {
                 CUTLASS_PRAGMA_UNROLL
                 for (int i = 0; i < size(accum); ++i) {
-                  accum(i) = __fadd_rn(slot(i), accum(i));
+                  accum(i) = __fadd_rn(stack(l, i), accum(i));
                 }
                 filled &= ~(1u << l);
-              } else {
-                // first free level: park the subtree here unless it is the final root
-                if (t + 1 < k_tile_count) {
+              } else if (active) {
+                if (!last) {
                   CUTLASS_PRAGMA_UNROLL
                   for (int i = 0; i < size(accum); ++i) {
-                    slot(i) = accum(i);
+                    stack(l, i) = accum(i);
                   }
                   filled |= (1u << l);
                 }
-                break;
+                active = false;
               }
             }
           }

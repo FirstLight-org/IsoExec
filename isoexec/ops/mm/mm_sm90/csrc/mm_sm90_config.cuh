@@ -40,7 +40,8 @@ struct LaunchArgs {
   cudaStream_t stream;
   int pdl;           // programmatic dependent launch: the kernel (built with CUTLASS_ENABLE_GDC_FOR_SM90)
                      // waits on its predecessor before touching global memory -- launch SCHEDULE only
-  const PushArgs* push = nullptr;  // push configurations (Gemm<..., kPush>): the wire routing (mm_sm90_push.cuh)
+  const PushArgs* push = nullptr;
+  int a_rows = 0;    // token rows the allocation of `a` provides (>= M; 0: M) -- see SegTreeMainloop::Arguments  // push configurations (Gemm<..., kPush>): the wire routing (mm_sm90_push.cuh)
 };
 
 struct ConfigInfo {
@@ -159,6 +160,11 @@ struct Gemm {
     }
     ml.seg_k_tiles = a.seg_k_tiles;
     ml.round_leaf = a.round_leaf;
+    if constexpr (kSwap) {
+      ml.b_rows = a.a_rows;
+    } else {
+      ml.a_rows = a.a_rows;
+    }
 
     typename CollectiveEpilogue::Arguments epi{};
     if constexpr (kPush) {

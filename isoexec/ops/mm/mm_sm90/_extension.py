@@ -10,7 +10,7 @@ from isoexec.ops.build_cache import NUMERICS_FLAGS, build_sm90_extension
 
 SOURCES = (
     "mm_sm90_bind.cu",
-    *(f"mm_sm90_tu{i}.cu" for i in range(18)),
+    *(f"mm_sm90_tu{i}.cu" for i in range(19)),
     *(f"mm_sm90_push{i}.cu" for i in range(6)),
 )
 
