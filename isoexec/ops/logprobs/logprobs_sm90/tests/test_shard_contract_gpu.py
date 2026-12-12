@@ -14,6 +14,13 @@ host code of the entry (shard geometry, column offset, payload layout, collectiv
 * seeded Gumbel determinism: (seed, position) fixes the noise - repeat calls, other rows, other request slots and
   other TP degrees give the same token; the noise moves with the seed and with the position; temperature-0 rows
   ignore the seed.
+* request-keyed streams (vllm_patches.patch_vllm_v2_request_seeds): through vLLM's own SamplingStates and the
+  wrapped ``Sampler.add_request``, a request's tokens depend on its identity and positions only. Two engine runs
+  that differ in arrival order, request slots, batch order, vLLM's random request-id suffix and numpy's global RNG
+  give every request the same tokens, on the shard head at TP 1/2/8 and on vLLM's gathered ``gumbel_sample``
+  (the declined-step path) alike; vLLM's own seeds (control) do not. Requests sharing one explicit seed (verl's
+  full_determinism injection) get distinct streams. The token distribution matches vLLM's ``gumbel_sample``
+  (chi-square vs the softmax and vs vLLM's draws).
 
 Run: ``CUDA_VISIBLE_DEVICES=<gpu> PYTHONPATH=. $PY -m pytest -q isoexec/ops/logprobs/logprobs_sm90/tests/test_shard_contract_gpu.py``
 """
@@ -158,3 +165,149 @@ def test_seeded_gumbel_determinism():
     greedy = torch.zeros(64, device=DEV)
     for s in (seeds, one_seed):
         assert bool((entry(flat, 8, req, greedy, s, pos)[0] == 0).all())
+
+
+# ------------------------------------------------------------------------------- request-keyed Gumbel streams
+class _Engine:
+    """One engine's per-request sampling state, as Model Runner V2 keeps it: vLLM's own SamplingStates, slots
+    handed out in arrival order, vLLM's internal request id (client id + '-' + 8 random hex characters), and
+    ``Sampler.add_request`` wrapped by patch_vllm_v2_request_seeds (keyed=True) or vLLM's own (keyed=False)."""
+
+    def __init__(self, keyed, *, run, engine_seed=1234, slots=1031):   # prime: slot i*7+offset never repeats
+        import numpy as np
+        from vllm.v1.worker.gpu.sample.states import SamplingStates
+
+        from isoexec.runtimes.vllm import vllm_patches as vp
+
+        np.random.seed(1000 + run)                # vLLM draws unseeded requests' seeds from numpy's global RNG
+        self.states = SamplingStates(slots, V)
+        self.sampling_states = self.states
+        self.req_states = type("R", (), {"index_to_req_id": {}})()
+        self._isoexec_engine_seed = engine_seed
+        add = lambda self, i, sp: self.sampling_states.add_request(i, sp)  # noqa: E731
+        self._add = vp._make_vllm_v2_request_seed_add_request(add, True) if keyed else add
+        self.slot, self.rng, self.slots = {}, torch.Generator().manual_seed(77 + run), slots
+        self.offset = 13 * run
+
+    def arrive(self, keys, seed=None):
+        from vllm import SamplingParams
+
+        for key in keys:
+            slot = (len(self.slot) * 7 + self.offset) % self.slots
+            suffix = "".join("0123456789abcdef"[int(i)] for i in torch.randint(0, 16, (8,), generator=self.rng))
+            self.req_states.index_to_req_id[slot] = f"{key}-{suffix}"
+            self.slot[key] = slot
+            self._add(self, slot, SamplingParams(temperature=1.0, seed=seed))
+        self.states.apply_staged_writes()
+
+    def step(self, order, logits, pos, world):
+        """(shard head tokens, gathered gumbel_sample tokens) per request key for one step in batch `order`."""
+        x = torch.stack([logits[k] for k in order])
+        req = torch.tensor([self.slot[k] for k in order], device=DEV, dtype=torch.int32)
+        p = torch.tensor([pos[k] for k in order], device=DEV, dtype=torch.int64)
+        temp, seeds = self.states.temperature.gpu.to(DEV), self.states.seeds.gpu.to(DEV)
+        shard = entry(x, world, req, temp, seeds, p)[0]
+        gathered = _SS._vllm_gumbel().gumbel_sample(x.float(), req, temp, seeds, p, apply_temperature=False,
+                                                    is_drafting=False)
+        assert bitwise_equal(shard, gathered), "shard head and gathered path disagree"
+        return {k: int(t) for k, t in zip(order, shard.tolist())}
+
+
+def _requests(n, seed):
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    keys = [f"req-{seed}-{i}" for i in range(n)]
+    logits = {k: (torch.randn(V, device=DEV, generator=g) * 2.0).to(torch.bfloat16) for k in keys}
+    prompt = {k: int(17 + 31 * i) for i, k in enumerate(keys)}
+    return keys, logits, prompt
+
+
+def _two_runs(keyed, world, keys, logits, prompt, steps=3):
+    """Run A: arrival and batch in key order. Run B: arrival reversed, every step's batch shuffled, other slots,
+    suffixes and numpy RNG. Returns per-run {(key, step): token}."""
+    out = []
+    for run in (0, 1):
+        eng = _Engine(keyed, run=run)
+        eng.arrive(keys if run == 0 else keys[::-1])
+        got = {}
+        for s in range(steps):
+            order = list(keys)
+            if run == 1:
+                order = [keys[i] for i in torch.randperm(len(keys), generator=torch.Generator().manual_seed(s))]
+            tok = eng.step(order, logits, {k: prompt[k] + s for k in keys}, world)
+            got.update({(k, s): t for k, t in tok.items()})
+        out.append(got)
+    return out
+
+
+@pytest.mark.parametrize("world", [1, 2, 8])
+def test_permuted_batch_same_tokens_per_request(world):
+    keys, logits, prompt = _requests(48, seed=world)
+    a, b = _two_runs(True, world, keys, logits, prompt)
+    diff = [k for k in a if a[k] != b[k]]
+    assert not diff, f"request-keyed streams moved with the batch at {diff[:6]}"
+    # control: vLLM's own seeds follow arrival order and numpy's RNG, so most requests draw other tokens
+    a0, b0 = _two_runs(False, world, keys, logits, prompt, steps=1)
+    assert sum(a0[k] != b0[k] for k in a0) >= len(a0) // 2
+
+
+def test_shared_explicit_seed_gets_distinct_streams():
+    keys = [f"det-{i}" for i in range(32)]
+    flat = {k: torch.zeros(V, device=DEV, dtype=torch.bfloat16) for k in keys}   # the noise picks the token
+    pos = {k: 500 for k in keys}
+    eng = _Engine(True, run=0)
+    eng.arrive(keys, seed=7)
+    tok = eng.step(keys, flat, pos, 2)
+    assert len(set(tok.values())) >= 28
+    again = _Engine(True, run=1)                       # other arrival / slots / suffixes: same streams
+    again.arrive(keys[::-1], seed=7)
+    assert again.step(keys[::-1], flat, pos, 2) == tok
+    other = _Engine(True, run=0)                       # the explicit seed still selects the stream
+    other.arrive(keys, seed=8)
+    assert sum(other.step(keys, flat, pos, 2)[k] != tok[k] for k in keys) >= 28
+    vllm = _Engine(False, run=0)                       # vLLM: one seed, one position -> one token for all 32
+    vllm.arrive(keys, seed=7)
+    assert len(set(vllm.step(keys, flat, pos, 2).values())) == 1
+
+
+def test_request_seed_distribution_matches_vllm():
+    """16384 draws of an 8-outcome row (outcomes in every shard), one request each: the request-keyed streams vs the
+    softmax and vs vLLM's own seeds through vLLM's gumbel_sample; chi-square, 7 dof, critical 24.32 (p = 1e-3)."""
+    import math
+
+    probs = torch.tensor([0.3, 0.2, 0.15, 0.1, 0.1, 0.07, 0.05, 0.03], dtype=torch.float64)
+    cols = [j * (V // 8) + 977 * j + 5 for j in range(8)]
+    row = torch.full((V,), -1.0e4, device=DEV)
+    row[cols] = torch.log(probs).float().to(DEV)
+    row = row.to(torch.bfloat16)
+    eff = torch.softmax(row.double()[cols], 0).cpu()   # the bf16-rounded row's own distribution
+    n, chunk = 16384, 1024
+    counts = {"keyed": torch.zeros(8, dtype=torch.float64), "vllm": torch.zeros(8, dtype=torch.float64)}
+    lut = torch.full((V,), -1, dtype=torch.long)
+    lut[cols] = torch.arange(8)
+    for keyed in (True, False):
+        eng = _Engine(keyed, run=5)
+        for c in range(n // chunk):
+            keys = [f"stat-{c}-{i}" for i in range(chunk)]
+            eng.slot.clear()
+            eng.arrive(keys)
+            x = row.expand(chunk, V).contiguous()
+            req = torch.tensor([eng.slot[k] for k in keys], device=DEV, dtype=torch.int32)
+            pos = torch.full((chunk,), 4242, device=DEV, dtype=torch.int64)
+            temp, seeds = eng.states.temperature.gpu.to(DEV), eng.states.seeds.gpu.to(DEV)
+            if keyed:
+                tok = entry(x, 1, req, temp, seeds, pos)[0]
+            else:
+                tok = _SS._vllm_gumbel().gumbel_sample(x.float(), req, temp, seeds, pos, apply_temperature=False,
+                                                       is_drafting=False)
+            j = lut[tok.cpu()]
+            assert bool((j >= 0).all())
+            counts["keyed" if keyed else "vllm"] += torch.bincount(j, minlength=8).double()
+
+    def gof(obs):
+        exp = eff * n
+        return float(((obs - exp) ** 2 / exp).sum())
+    k, v = counts["keyed"], counts["vllm"]
+    tot = k + v
+    homo = float((((k - tot / 2) ** 2 + (v - tot / 2) ** 2) / (tot / 2)).sum())   # equal sample sizes
+    assert gof(k) < 24.32 and gof(v) < 24.32 and homo < 24.32, (gof(k), gof(v), homo, k.tolist(), v.tolist())
+    assert math.isclose(float(k.sum()), n)

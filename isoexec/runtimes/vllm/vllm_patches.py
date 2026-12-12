@@ -1330,6 +1330,108 @@ def _v2_shard_sample(runner, hidden_states, input_batch, grammar_output, *, samp
     return out, out.num_sampled, out.num_rejected
 
 
+#: Per-request Gumbel streams keyed by a stable request identity (ISOEXEC_REQUEST_SEED).
+_REQUEST_SEED_ENV = "ISOEXEC_REQUEST_SEED"
+#: ``SamplingParams.extra_args`` entry a client may set to name the request's stream explicitly.
+REQUEST_KEY_ARG = "isoexec_request_key"
+_REQUEST_SEED_PERSON = b"isoexec-gumbel"
+
+
+def request_seed_enabled() -> bool:
+    """Default on; ``0`` keeps vLLM's per-request seeds (explicit, else ``np.random`` at arrival)."""
+    return os.environ.get(_REQUEST_SEED_ENV, "1").strip().lower() not in ("", "0", "false", "no")
+
+
+def stable_request_key(req_id: str, sampling_params, randomized: bool = True) -> str:
+    """The request's stable identity: ``extra_args[REQUEST_KEY_ARG]`` if the client set it, else the client's
+    request id. vLLM's input processor appends ``-`` + 8 random hex characters to every client id (unless
+    VLLM_DISABLE_REQUEST_ID_RANDOMIZATION); a parallel-sampling child is ``{index}_{parent id}``, so the suffix
+    is the last 9 characters in both cases and is dropped here."""
+    extra = getattr(sampling_params, "extra_args", None) or {}
+    key = extra.get(REQUEST_KEY_ARG)
+    if key is not None:
+        return str(key)
+    if randomized and len(req_id) > 9 and req_id[-9] == "-" and all(c in "0123456789abcdef" for c in req_id[-8:]):
+        return req_id[:-9]
+    return req_id
+
+
+def request_stream_seed(base: int, key: str) -> int:
+    """int64 seed of the request's Gumbel stream: keyed BLAKE2b-64 of ``key`` under ``base`` (the request's
+    explicit seed, else the engine seed). A function of (base, key) only: not of arrival order, batch row,
+    engine step, process or Python's hash seed."""
+    import hashlib
+
+    h = hashlib.blake2b(key.encode("utf-8"), digest_size=8, key=(int(base) & (2 ** 64 - 1)).to_bytes(8, "little"),
+                        person=_REQUEST_SEED_PERSON)
+    return int.from_bytes(h.digest(), "little", signed=True)
+
+
+def _vllm_randomizes_request_ids() -> bool:
+    try:
+        from vllm import envs
+
+        return not bool(envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION)
+    except Exception:
+        return True
+
+
+def _make_vllm_v2_request_seed_add_request(original, randomized):
+    """Wrap V2 ``Sampler.add_request``: after vLLM's own bookkeeping, the slot's seed becomes
+    ``request_stream_seed(explicit seed or engine seed, stable_request_key(req_id))``.
+
+    The seed array is the one both draws read: the shard head (``_v2_shard_sample`` passes
+    ``sampling_states.seeds``) and vLLM's ``gumbel_sample`` on declined steps. Each draw stays keyed by
+    (seed, token position, column), so a request's tokens depend on its identity and positions only: not on
+    its batch row, the other requests or their arrival order. Slots without a request (warm-up) keep vLLM's
+    seed. ``seeds_set`` (an explicit seed was given) is vLLM's and unchanged."""
+    from functools import wraps
+
+    @wraps(original)
+    def add_request(self, req_idx, sampling_params):
+        out = original(self, req_idx, sampling_params)
+        req_states = getattr(self, "req_states", None)
+        req_id = None if req_states is None else req_states.index_to_req_id.get(req_idx)
+        if req_id is not None:
+            seed = sampling_params.seed
+            base = getattr(self, "_isoexec_engine_seed", 0) if seed is None else seed
+            self.sampling_states.seeds.np[req_idx] = request_stream_seed(
+                base, stable_request_key(req_id, sampling_params, randomized))
+        return out
+
+    add_request._isoexec_request_seed = True
+    return add_request
+
+
+def patch_vllm_v2_request_seeds() -> bool:
+    """Key every Model Runner V2 request's Gumbel stream by its stable identity (ISOEXEC_REQUEST_SEED)."""
+    if not request_seed_enabled():
+        print("[ISOEXEC-REQUEST-SEED] OFF (ISOEXEC_REQUEST_SEED): vLLM's per-request seeds", flush=True)
+        return False
+    try:
+        from vllm.v1.worker.gpu import model_runner as v2_runner
+        from vllm.v1.worker.gpu.sample.sampler import Sampler
+    except Exception as e:
+        logger.warning("[isoexec] cannot key V2 request seeds: %s", e)
+        return False
+    if getattr(Sampler.add_request, "_isoexec_request_seed", False):
+        return True
+    Sampler.add_request = _make_vllm_v2_request_seed_add_request(Sampler.add_request, _vllm_randomizes_request_ids())
+    runner_cls = v2_runner.GPUModelRunner
+    original = runner_cls.add_requests
+
+    def add_requests(self, scheduler_output):
+        sampler = getattr(self, "sampler", None)
+        if sampler is not None and not hasattr(sampler, "_isoexec_engine_seed"):
+            seed = getattr(getattr(self, "model_config", None), "seed", None)
+            sampler._isoexec_engine_seed = 0 if seed is None else int(seed)
+        return original(self, scheduler_output)
+
+    runner_cls.add_requests = add_requests
+    print("[ISOEXEC-REQUEST-SEED] Model Runner V2 Gumbel streams keyed by (request key, position)", flush=True)
+    return True
+
+
 def patch_vllm_v2_shard_sampler() -> bool:
     """Route eligible Model Runner V2 sampling steps through the vocab-parallel head (ISOEXEC_SHARD_SAMPLER)."""
     if os.environ.get("ISOEXEC_SHARD_SAMPLER", "1").lower() in ("", "0", "false", "no"):

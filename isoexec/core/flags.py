@@ -382,6 +382,21 @@ FLAGS: List[Flag] = [
         "[ISOEXEC-SHARD-SAMPLER] census). OFF restores the gathered path for every step.",
     ),
     Flag(
+        "ISOEXEC_REQUEST_SEED",
+        "1",
+        ("engine",),
+        "Model Runner V2 per-request Gumbel stream keyed by the request's stable identity, not its arrival order",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Each request's seed slot becomes BLAKE2b-64(key = the request's explicit seed, else the engine seed; "
+        "message = SamplingParams.extra_args['isoexec_request_key'], else the client request id without vLLM's "
+        "random 8-hex suffix). Both draws read that slot (the shard head and vLLM's gumbel_sample on declined "
+        "steps) and stay keyed by (seed, token position, column), so a request's tokens no longer depend on its "
+        "batch row, the other requests, their arrival order or numpy's global RNG; requests sharing one explicit "
+        "seed get distinct streams. Stable across runs iff the client's request ids are. The noise function and "
+        "so the distribution are vLLM's. OFF restores vLLM's seeds (explicit, else np.random at arrival).",
+    ),
+    Flag(
         "ISOEXEC_FUSED_SAMPLER",
         "1",
         ("engine",),
@@ -1656,6 +1671,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_OWNER_PUSH",
     "ISOEXEC_PIK_OWNER_ROUTE",
     "ISOEXEC_PIK_P2P",
+    "ISOEXEC_REQUEST_SEED",
     "ISOEXEC_SHARD_SAMPLER",
     "ISOEXEC_TARGET_BATCH",
     "ISOEXEC_TRAINER_BUCKET_PACK",
