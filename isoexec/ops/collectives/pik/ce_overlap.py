@@ -25,6 +25,8 @@ ENV_ON = "ISOEXEC_PIK_CE_OVERLAP"
 ENV_MIN_M = "ISOEXEC_PIK_CE_MIN_M"
 ENV_ROWS = "ISOEXEC_PIK_CE_ROWS"
 ENV_TAIL = "ISOEXEC_PIK_CE_TAIL"
+ENV_RESERVE = "ISOEXEC_PIK_CE_RESERVE_SMS"
+_DEFAULT_RESERVE = 0
 _DEFAULT_MIN_M = 2048
 _SLOTS = 3
 #: TP sizes where the overlap is used. TP8 measured 0.38x of native (35B o_proj, M 10240): at W=8 each chunk is
@@ -182,10 +184,10 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype):
     from isoexec.ops.mm.mm_sm90 import ops as sm90
 
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
-    cid, seg, rl, swz, ras, stash, bounds, rows_c = prep
-    st.ext.rp_overlap(cid, x2, w, st.S, out, kl, seg, rl, sm90._SM_LIMIT, swz, ras, stash, bounds, rows_c,
+    cid, seg, rl, swz, ras, stash, bounds, rows_c, ctas, fold_blocks = prep
+    st.ext.rp_overlap(cid, x2, w, st.S, out, kl, seg, rl, sm90._SM_LIMIT or ctas, swz, ras, stash, bounds, rows_c,
                       rows_c // tp_size, tp_size, st.rank, _SLOTS, st.R_ptr, st.Rp, st.T_ptr, st.Tp, st.flags, st.ctr,
-                      st.comm_s, st.rs_s, st.ag_s)
+                      st.comm_s, st.rs_s, st.ag_s, fold_blocks)
     # The fold and the all-gather write `out` on side streams, but the driver ends with the caller's stream
     # waiting for both, so every later use or free of `out` on that stream is ordered after them: no
     # record_stream (it made each allocation of the next call wait on allocator event queries, ~0.3 ms host).
@@ -206,4 +208,11 @@ def _prepare(st, M, N, kl, m, xdt, wdt, W):
     bounds, rows_c = chunk_bounds(M, W)
     st.ensure(rows_c, N)
     stash = sm90.stash_for(sm90.config_names()[cid], st.device)
-    return (cid, seg, rl, swz, ras, stash, bounds, rows_c)
+    # SMs withheld from the persistent GEMM so the owner fold (and the barriers) run beside the next chunk's GEMM
+    # instead of between two GEMM launches. Schedule only: the GEMM's tile arithmetic does not depend on its CTA
+    # count, the fold's on its grid (grid-stride loop, one element per thread per iteration).
+    reserve = max(0, _env_int(ENV_RESERVE, _DEFAULT_RESERVE))
+    sms = sm90.device_sm_count()
+    ctas = sms - reserve if 0 < reserve < sms else 0
+    fold_blocks = 8 * reserve if ctas else 0
+    return (cid, seg, rl, swz, ras, stash, bounds, rows_c, ctas, fold_blocks)

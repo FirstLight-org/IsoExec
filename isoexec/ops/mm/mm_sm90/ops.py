@@ -458,7 +458,7 @@ def node_launch(M: int, N: int, m: int, K: int, leaf_dtype: torch.dtype = torch.
 
 def rp_overlap(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, launch, *, S: torch.Tensor, bounds: list, rows_c: int,
                W: int, rank: int, slots: int, R_own: int, R_peer: list, T_own: int, T_peer: list, flags: list,
-               ctr: torch.Tensor, comm: int, rs: int, ag: int) -> torch.Tensor:
+               ctr: torch.Tensor, comm: int, rs: int, ag: int, fold_blocks: int = 0) -> torch.Tensor:
     """Row-parallel region at large M (csrc/mm_sm90_rp_overlap.cuh): per token chunk of ``rows_c`` rows the
     producer GEMM writes this rank's fp32 node (the launch ``leaf_node`` makes, ``launch`` from ``node_launch``),
     and the copy-engine reduce-scatter, owner fold (policy tree + one RNE) and all-gather of that chunk overlap
@@ -467,7 +467,8 @@ def rp_overlap(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, launch, *, S
     cid, seg_tiles, round_leaf, swz, ras = launch
     stash = stash_for(config_names()[cid], x.device)
     extension().rp_overlap(cid, x, w, S, out, x.shape[1], seg_tiles, round_leaf, _SM_LIMIT, swz, ras, stash,
-                           bounds, rows_c, rows_c // W, W, rank, slots, R_own, R_peer, T_own, T_peer, flags, ctr, comm, rs, ag)
+                           bounds, rows_c, rows_c // W, W, rank, slots, R_own, R_peer, T_own, T_peer, flags, ctr, comm, rs, ag,
+                           fold_blocks)
     return out
 
 

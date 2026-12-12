@@ -178,7 +178,7 @@ static void rp_overlap(int64_t cid, torch::Tensor const& x, torch::Tensor const&
                        int64_t rows_c, int64_t blk,
                        int64_t W, int64_t me, int64_t NS, int64_t R_own, std::vector<int64_t> R_peer, int64_t T_own,
                        std::vector<int64_t> T_peer, std::vector<int64_t> flags, torch::Tensor& ctr, int64_t comm,
-                       int64_t rs, int64_t ag) {
+                       int64_t rs, int64_t ag, int64_t fold_blocks) {
   TORCH_CHECK(cid >= 0 && cid < kNumConfigs, "config index out of range");
   auto const& e = kTable[cid];
   TORCH_CHECK(e.info.out_fp32, "rp_overlap: the producer writes the fp32 rank node");
@@ -207,7 +207,7 @@ static void rp_overlap(int64_t cid, torch::Tensor const& x, torch::Tensor const&
     stash_ctas = static_cast<int>(stash->numel() / per_cta);
   }
   RpOverlap o;
-  o.W = W; o.me = me; o.NS = NS; o.rows_c = rows_c; o.blk = blk; o.N = N;
+  o.W = W; o.me = me; o.NS = NS; o.fold_blocks = static_cast<int>(fold_blocks); o.rows_c = rows_c; o.blk = blk; o.N = N;
   o.S = S.data_ptr<float>();
   o.R_own = reinterpret_cast<float*>(R_own);
   o.T_own = reinterpret_cast<__nv_bfloat16*>(T_own);

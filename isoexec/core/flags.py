@@ -773,6 +773,16 @@ FLAGS: List[Flag] = [
         notes="Speed only; any chunking gives the same bits. Agreed across the TP group.",
     ),
     Flag(
+        "ISOEXEC_PIK_CE_RESERVE_SMS",
+        "0",
+        ("both",),
+        "pik copy-engine overlap: SMs withheld from the producer GEMM for the owner fold (0 = none)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: the persistent GEMM's tile arithmetic does not depend on its CTA count, the fold's on "
+        "its grid. TP2 8xH100: 4 SMs gave -4%/-8% on 27B down_proj M 8192/16384 but +23% on o_proj M 8192; off.",
+    ),
+    Flag(
         "ISOEXEC_PIK_OVERLAP_CHUNKS",
         "0",
         ("trainer",),
@@ -1731,6 +1741,7 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_PIK_CE_MIN_M": "schedule only (rows from which the copy-engine overlap engages); agreed across the TP group",
     "ISOEXEC_PIK_CE_ROWS": "schedule only (rows per chunk); agreed across the TP group",
     "ISOEXEC_PIK_CE_TAIL": "schedule only (rows of the last chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CE_RESERVE_SMS": "schedule only (GEMM CTA count and fold grid); arithmetic independent of both",
     "ISOEXEC_PIK_OVERLAP_CHUNKS": "schedule only (token chunks of a pipelined row-parallel site); agreed across "
                                   "the TP group",
     "ISOEXEC_PIK_OVERLAP_MIN_M": "schedule only (rows from which a site is pipelined); agreed across the TP group",

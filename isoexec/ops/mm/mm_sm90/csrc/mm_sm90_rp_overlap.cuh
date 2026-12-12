@@ -108,6 +108,8 @@ struct RpOverlap {
   __nv_bfloat16* T_own;             // my broadcast area [NS][rows_c][N] (symmetric)
   std::vector<__nv_bfloat16*> T_peer;
   std::vector<unsigned*> flags;     // every rank's flag array [2][8]
+  int fold_blocks;                  // grid of the owner fold (0: enough for the block); with SMs withheld from
+                                    // the GEMM it runs on those, concurrently with the next chunk's GEMM
   unsigned* ctr;                    // my epoch counters [2]
   cudaStream_t main, comm, rs, ag;
 };
@@ -153,7 +155,7 @@ void rp_overlap_run(RpOverlap const& o, std::vector<int64_t> const& bounds, __nv
         P.p[p] = p == o.me ? Ss + o.me * b * o.N : o.R_own + s * slotR + p * o.blk * o.N;
       const int64_t n4 = n * o.N / 4;
       const int th = 256;
-      const int64_t bl = std::min<int64_t>((n4 + th - 1) / th, 132 * 8);
+      const int64_t bl = std::min<int64_t>((n4 + th - 1) / th, o.fold_blocks > 0 ? o.fold_blocks : 132 * 8);
       __nv_bfloat16* o1 = out + (r0 + o.me * b) * o.N;
       __nv_bfloat16* o2 = o.T_own + s * slotS + o.me * b * o.N;
       switch (o.W) {
