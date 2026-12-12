@@ -110,6 +110,24 @@ struct Gemm {
 
   static constexpr int Stages = StockMainloop::DispatchPolicy::Stages;
 
+  // The persistent scheduler rounds the CTA grid up to a multiple of swizzle x cluster along both modes
+  // (tile_scheduler_params.h) and then runs every padded tile's mainloop in full (TMA zero fill, the store
+  // predicated off). So a swizzle that does not divide the grid adds work: 27B down_proj TP2, 11 M tiles at
+  // swizzle 8 -> 16 (640 tiles for 440), 406-447 us vs 166-296 us (H100, M 1152-1920, 2026-12-11). The
+  // requested swizzle is halved until it pads at most 1/16 of the grid (a large odd grid keeps its swizzle: 79
+  // tiles -> 80). Tile order only: no element's arithmetic changes.
+  static int fit_swizzle(int pm, int pn, int swizzle) {
+    const int64_t bm = ((pm + BM - 1) / BM + CM - 1) / CM * CM;
+    const int64_t bn = ((pn + BN - 1) / BN + CN - 1) / CN * CN;
+    int s = swizzle;
+    while (s > 1) {
+      const int64_t gm = s * CM, gn = s * CN;
+      if (((bm + gm - 1) / gm * gm) * ((bn + gn - 1) / gn * gn) * 16 <= bm * bn * 17) break;
+      s >>= 1;
+    }
+    return s;
+  }
+
   static int run(LaunchArgs const& a) {
     using StrideA = typename Kernel::StrideA;
     using StrideB = typename Kernel::StrideB;
@@ -151,7 +169,7 @@ struct Gemm {
     // element's arithmetic reads them.
     if constexpr (!cute::is_same_v<KernelSchedule, cutlass::gemm::KernelTmaWarpSpecialized>) {
       using Raster = cutlass::gemm::kernel::detail::RasterOrderOptions;
-      args.scheduler.max_swizzle_size = a.swizzle > 0 ? a.swizzle : 1;
+      args.scheduler.max_swizzle_size = fit_swizzle(pm, pn, a.swizzle > 0 ? a.swizzle : 1);
       args.scheduler.raster_order = a.raster == 1 ? Raster::AlongM : a.raster == 2 ? Raster::AlongN : Raster::Heuristic;
     }
 
