@@ -12,6 +12,8 @@ void gather_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &, at:
                  at::Tensor, int64_t);
 void activation_cuda(const at::Tensor &, const at::Tensor &, at::Tensor);
 void combine_cuda(const at::Tensor &, const at::Tensor &, at::Tensor);
+void combine_lowbit_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
+                         const at::Tensor &, const at::Tensor &, at::Tensor);
 void fc1_glu_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                   const at::Tensor &, const at::Tensor &, at::Tensor);
 at::Tensor projection_maps_cuda(const std::vector<at::Tensor> &, int64_t);
@@ -31,6 +33,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gather", &moe100::gather_cuda);
   m.def("activation", &moe100::activation_cuda);
   m.def("combine", &moe100::combine_cuda);
+  m.def("combine_lowbit", &moe100::combine_lowbit_cuda);
   m.def("fc1_glu", &moe100::fc1_glu_cuda);
   namespace py = pybind11;
   m.def("projection_maps", &moe100::projection_maps_cuda, py::arg("weights"), py::arg("tile_width") = 64);

@@ -608,6 +608,7 @@ EXTENSIONS: tuple[tuple[str, str, str, tuple], ...] = (
     ("router_sm100", "isoexec.ops.moe.router_sm100._extension", "extension", ()),
     ("norms_sm100", "isoexec.ops.norms.norms_sm100._extension", "extension", ()),
     ("mhc_sm100", "isoexec.ops.residual.mhc_sm100._extension", "extension", ()),
+    ("v41_quant_sm100", "isoexec.ops.quant.deepseek_v41_native._extension", "extension", ()),
 )
 
 

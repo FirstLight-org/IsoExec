@@ -138,13 +138,14 @@ def dgrad(rows_bf16, w, offsets, out=None):
 
 def wgrad(dy_bf16, x_bf16, offsets, groups):
     """``dW[e] = dy[o_e:o_{e+1}]^T @ x[o_e:o_{e+1}]`` fp32, the token axis padded to 64 with zero rows."""
-    out = torch.zeros((groups, dy_bf16.size(1), x_bf16.size(1)), dtype=torch.float32, device=dy_bf16.device)
+    out = torch.empty((groups, dy_bf16.size(1), x_bf16.size(1)), dtype=torch.float32, device=dy_bf16.device)
     b = _bounds(offsets)
     gen = _general()
-    for e in range(min(groups, len(b) - 1)):
-        lo, hi = b[e], b[e + 1]
+    for e in range(groups):
+        lo, hi = (b[e], b[e + 1]) if e + 1 < len(b) else (0, 0)
         n = hi - lo
         if n == 0:
+            out[e].zero_()
             continue
         pad = (-n) % 64
         dy, x = dy_bf16[lo:hi], x_bf16[lo:hi]

@@ -28,6 +28,8 @@ HIDDEN = 5120
 #: an fp32 ``fn`` consumed as three exact bf16 pieces (hi, mid, lo) per step.
 NUM_SLICES = _mhc.NUM_SLICES
 FN_PIECES = 3
+#: N1: the fp32 fn read as RN-even TF32 (as native's kind::tf32 MMA reads it), fed as two exact bf16 pieces.
+FN_PIECES_TF32 = 2
 SEG_ROWS = _mhc.SEG_ROWS
 #: Boundaries:
 #:   params : mix = (x . fn) * rstd ; pre = sigmoid(mix*s0 + b) + eps ; post = 2 sigmoid(...) ; comb = Sinkhorn(softmax+eps)

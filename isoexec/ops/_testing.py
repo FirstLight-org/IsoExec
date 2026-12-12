@@ -106,12 +106,21 @@ def assert_grad_set_equality(module, expected_names: Iterable[str]) -> None:
         )
 
 
-def _gloo_entry(target, rank: int, world: int, port: int, results, args) -> None:
+def _gloo_entry(target, rank: int, world: int, rendezvous, results, args) -> None:
+    import time
     import traceback
 
     import torch.distributed as dist
 
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    # rank 0 binds port 0 and publishes the port, so no process can take it between choosing and listening
+    if rank == 0:
+        store = dist.TCPStore("127.0.0.1", 0, world, True, wait_for_workers=False)
+        rendezvous["port"] = store.port
+    else:
+        while "port" not in rendezvous:  # the parent's join deadline bounds this wait
+            time.sleep(0.05)
+        store = dist.TCPStore("127.0.0.1", rendezvous["port"], world, False)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=world)
     # NCCL accepts any output of world x input elements for all_gather_into_tensor; gloo wants it split into
     # chunks of the input's shape. Flatten both so the code under test runs unchanged.
     agit = dist.all_gather_into_tensor
@@ -135,19 +144,15 @@ def run_gloo(target, world: int, *args, timeout: float = 180.0) -> dict:
     AssertionError on a rank's exception, a non-zero exit or a timeout (a hang in a split configuration is a
     failure, not a stuck test).
     """
-    import socket
     import time
 
     import torch.multiprocessing as mp
 
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
     ctx = mp.get_context("spawn")
     with ctx.Manager() as mgr:
-        results = mgr.dict()
-        procs = [ctx.Process(target=_gloo_entry, args=(target, r, world, port, results, args)) for r in range(world)]
+        results, rendezvous = mgr.dict(), mgr.dict()
+        procs = [ctx.Process(target=_gloo_entry, args=(target, r, world, rendezvous, results, args))
+                 for r in range(world)]
         try:
             for p in procs:
                 p.start()

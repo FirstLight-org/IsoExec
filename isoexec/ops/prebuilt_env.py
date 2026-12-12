@@ -67,8 +67,8 @@ def _nvcc_refusal_shim(where: str) -> str:
 #: Debug assertion that a process compiles no DeepGEMM kernel after a point of its life (unset: off). ``load``: from the
 #: end of the engine worker's ``load_model`` (weights loaded and every component prepared, the engine's derived kernels
 #: launched once), so vLLM's memory profile, warm-up and graph capture are covered too; ``serve``: from the end of the
-#: worker's warm-up (graph capture done), the serving steps only; ``train``: from the trainer's warm at the placement of
-#: its first GLM layer (``prebuilt_sweep.warm_trainer``), so every training step is covered. Several points: a comma
+#: worker's warm-up (graph capture done), the serving steps only; ``train``: from the end of the trainer's preparation
+#: (GLM ``prebuilt_sweep.warm_trainer``, V4.1 ``bind_trainer_state``): every training step. Several points: a comma
 #: list (``load,train`` for a run whose engine and trainer share one environment). :func:`seal` marks the point
 #: (``SEALED`` in the process environment); after it a DeepGEMM compile fails with ``SEALED`` naming the kernel,
 #: through a gate in front of nvcc that the JIT runs for every compile (``--version`` passes through, so every cache
@@ -121,7 +121,8 @@ _TRITON_POINT: str | None = None
 def seal(point: str) -> bool:
     """Mark the process at ``point`` of its life. When ``ISOEXEC_DG_JIT_SEAL`` names ``point``, DeepGEMM JIT compiles and
     torch extension builds are forbidden from here on; Triton JIT compiles from ``serve`` or ``train`` when the seal
-    names that point, and from ``serve`` also when it names ``load``. Returns whether this call armed either half."""
+    names that point, and from ``serve`` also when it names ``load`` (inductor then compiles in-process: pool workers
+    would miss the seal). Returns whether this call armed either half."""
     global _TRITON_POINT
     points = seal_points()
     armed = False
@@ -130,6 +131,9 @@ def seal(point: str) -> bool:
         armed = True
     if _TRITON_POINT is None and point != "load" and (point in points or (point == "serve" and "load" in points)):
         _TRITON_POINT = point
+        from torch._inductor import config as inductor_config
+
+        inductor_config.compile_threads = 1
         armed = True
     return armed
 
@@ -148,8 +152,10 @@ def activate() -> None:
     if any(p not in SEAL_POINTS for p in points):
         raise ValueError(f"{ENV_SEAL}={os.environ.get(ENV_SEAL)!r}: a comma list of {SEAL_POINTS} (or unset)")
     compiler = os.environ.get("ISOEXEC_DG_JIT_NVCC_COMPILER", "")
-    if points and not prebuilt_only() and "nvcc-seal-" not in compiler:    # prebuilt-only already refuses all
-        os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"] = _nvcc_gate(compiler or _real_nvcc() or "nvcc")
+    # a gate inherited from another host (forwarded driver environment) names a file in that host's TMPDIR: replace it
+    inherited = "nvcc-seal-" in compiler and not os.access(compiler, os.X_OK)
+    if points and not prebuilt_only() and ("nvcc-seal-" not in compiler or inherited):   # prebuilt-only refuses all
+        os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"] = _nvcc_gate(("" if inherited else compiler) or _real_nvcc() or "nvcc")
     if points and not prebuilt_only() and not os.environ.get("TRITON_CACHE_MANAGER"):
         os.environ["TRITON_CACHE_MANAGER"] = "isoexec.ops.prebuilt:TritonSealed"
 

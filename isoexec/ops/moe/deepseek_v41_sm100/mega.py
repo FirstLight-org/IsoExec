@@ -108,6 +108,20 @@ def _dg():
     return mm._dg()
 
 
+def _resolve_sm_locality(dg, device) -> None:
+    """Probe DeepGEMM's SM locality map (placement only, never values) with torch's deterministic mode lifted, since
+    torch refuses the probe's median under it."""
+    if not torch.are_deterministic_algorithms_enabled():
+        return
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(False)
+    try:
+        with torch.cuda.device(device):
+            dg.locality_domain.get_balanced_sm_locality_domains()
+    finally:
+        torch.use_deterministic_algorithms(True, warn_only=warn_only)
+
+
 class _LocalGroup:
     """Single-rank SymmBuffer protocol (EP = 1): no process-global distributed group."""
 
@@ -143,12 +157,18 @@ class Workspace:
     peers; its call counter then orders their calls, which every rank issues in the same order on one stream)."""
 
     _POOLS: dict = {}
+    mma_type = MMA_TYPE
+    #: whether EP > 1 allocates the fused gather's output region
+    out_region = True
+    #: shared experts the kernel fuses
+    num_shared = 1
 
     def __init__(self, group, device, num_experts, rows_per_rank, top_k, hidden, intermediate, *, fp32_returns=False,
                  replicated=False):
         dg = _dg()
         check_geometry(num_experts, hidden, intermediate)
         self.group, self.device = group, torch.device(device)
+        _resolve_sm_locality(dg, self.device)
         if isinstance(group, _LocalGroup):
             self.world, self.rank = 1, 0
         else:
@@ -169,8 +189,8 @@ class Workspace:
             # release its private MPS client once this mapping has been discovered.
             dg.locality_domain.destroy_localizer()
             self.buffer = dg.SymmBuffer(group, num_experts, rows_per_rank, top_k, hidden, intermediate,
-                                        num_shared_experts=1, mma_type=MMA_TYPE, fp32_returns=fp32_returns,
-                                        replicated=replicated)
+                                        num_shared_experts=self.num_shared, mma_type=self.mma_type,
+                                        fp32_returns=fp32_returns, replicated=replicated)
         self.replicated = replicated
         self.cap = int(self.buffer.num_max_tokens_per_rank)
         self.compiled: set[tuple[int, ExpertSchedule, float]] = set()
@@ -179,7 +199,7 @@ class Workspace:
         self._block: dict[int, int] = {}
         for n in range(1, self.cap + 1):      # every per-rank row count a call can use: no host state in capture
             self.block_m(n)
-        if self.world > 1 and not replicated:
+        if self.world > 1 and self.out_region and not replicated:
             # second symmetric buffer: gather flags, call counter (advanced by prep), output rows
             from isoexec.ops.moe.deepgemm_sm100.mega_ep import OutRegion
             self.out = OutRegion(group, self.world, self.device, self.cap, hidden)
@@ -226,7 +246,7 @@ class Workspace:
         hit = self._block.get(n)
         if hit is None:
             hit = self._block[n] = int(_dg().get_block_m_for_mega_moe(self.world, self.E, self.cap, n, self.top_k,
-                                                                      MMA_TYPE))
+                                                                      self.mma_type))
         return hit
 
     def geometries(self) -> list[int]:
@@ -301,14 +321,14 @@ def _io():
     return extension()
 
 
-def route_select(x, router_w, bias, *, top_k, routed_scale):
+def route_select(x, router_w, bias, *, top_k, routed_scale, renorm="eps"):
     """``(ids int32 [T, k + 1], weights fp32 [T, k + 1])``: ``ops.route``'s router kernel alone (the shared expert as
     slot k, id E, weight 1.0); MegaMoE consumes the first k columns. No grouped plan (MegaMoE does not use it)."""
     from isoexec.ops.moe.router_sm100 import ops as router
     from .spec import ROUTING
     with torch.no_grad():
         return router.route(x, router_w, routing=ROUTING, top_k=top_k, expert_bias=bias,
-                            routed_scale=routed_scale, num_shared=1)
+                            routed_scale=routed_scale, num_shared=1, renorm=renorm)
 
 
 def skip_rows(ids, weights, skip, top_k):
