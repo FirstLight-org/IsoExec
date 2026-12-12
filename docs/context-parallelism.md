@@ -3,8 +3,14 @@
 IsoExec's Megatron trainer runs `context_parallel_size` > 1 on the native model, alone or together
 with tensor, pipeline and expert parallelism. The forward is bitwise invariant to the cut: every row a
 CP rank computes equals the CP=1 row, so rollout and trainer logprobs agree at any CP degree the trainer
-admits. Input gradients of every row are CP=1's as well. Weight gradients are sums over tokens, and a
-different token split sums them in a different order, so they are not bitwise across layouts.
+admits. Input gradients are CP=1's only for rows of sequences that no cut crosses. In the contiguous
+layout, a sequence that crosses a cut sends its prefix keys/values to the next rank, and their dk/dv
+cotangents come back as partials that the owner adds in fp32, in ascending contributor rank, rounding once
+(`ops/collectives/cp_attention.py`). CP=1 accumulates the same key's dk/dv over all query blocks inside one
+attention-backward kernel. So the input gradients of every row of such a sequence (the difference
+reaches all of its rows through the lower layers) are deterministic and run-to-run bitwise, but not bitwise against CP=1. Weight
+gradients are sums over tokens, and a different token split sums them in a different order, so they are
+not bitwise across layouts.
 
 Tensor parallelism differs on input gradients too. The forward is TP-invariant (row-parallel reductions run
 the fixed pik leaf tree), but a column-parallel projection's input gradient (attention QKV, the GDN in_proj,
@@ -13,7 +19,8 @@ the MLP and shared-expert gate/up, MLA's up-projections) is computed per rank ov
 fixed tree. TP=1 computes the same contraction in one fp32-accumulated GEMM, so at TP>1 input gradients
 are deterministic and run-to-run bitwise, but not bitwise against TP=1. The routed experts are the
 exception: their FC1 input gradient runs the policy's leaf tree (`fc1_dgrad_leaves`) and is bitwise at every
-ETP degree. So the per-row input gradient is layout-invariant across CP, PP, EP, ETP and DP at a fixed TP.
+ETP degree. So the per-row input gradient is bitwise across PP, EP, ETP and DP at TP=1, and across CP only
+where no attention sequence crosses a cut.
 
 The rollout engine does not run context parallelism for IsoExec models: vLLM PCP/DCP is refused before
 any worker starts (`runtimes/vllm/validation.py`, `register_native`, verl's rollout validator). Trainer
