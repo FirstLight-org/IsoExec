@@ -1050,12 +1050,22 @@ def row_parallel_deferred(x2, w, bias, *, plan, tp_size, tp_rank, k_full, group,
 
     m_leaves = plan.leaves_per_rank(tp_size)
     staged = stage(st, planes, M, N, wdt, x2.device)
-    if plan.bf16_leaves and planes == m_leaves:
-        ti_gemm_leaves(x2, w, plan=plan, tp_size=tp_size, k_full=k_full, out=staged)
-    else:
-        ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=staged[0])
+    fz = _fused_class(cfg, plan, planes, wdt, M, N, m_leaves, x2, k_full, tp_size)
+    fused = admit = None
+    if fz is not None:
+        verdict = _ADMIT.get(fz["key"])
+        if verdict:
+            fused = _fused_produce(cfg, fz, x2, w, staged[0])
+        elif verdict is None and not _capturing():
+            admit = fz  # this call runs the unfused path; the add+norm half then admits the fused class
+    if fused is None:
+        if plan.bf16_leaves and planes == m_leaves:
+            ti_gemm_leaves(x2, w, plan=plan, tp_size=tp_size, k_full=k_full, out=staged)
+        else:
+            ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=staged[0])
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
-    handoff.pending = {"out": out, "staged": staged, "st": st, "cfg": cfg, "group": group, "mode": mode}
+    handoff.pending = {"out": out, "staged": staged, "st": st, "cfg": cfg, "group": group, "mode": mode,
+                       "fused": fused, "fz": fz, "admit": None if admit is None else (admit, x2, w)}
     LAMPORT_COUNTS["deferred"] += 1
     return out
 
@@ -1068,6 +1078,11 @@ def add_norm_deferred(x, residual, weight, eps, *, norm_mode: int, impl: str, un
         return unfused(x, residual, weight, eps)
     staged, st, cfg, group, mode = p["staged"], p["st"], p["cfg"], p["group"], p["mode"]
     N = x.shape[-1]
+    if p.get("fused") is not None:
+        return _fused_consume(p, x, residual, weight, eps, norm_mode=norm_mode, impl=impl, unfused=unfused)
+    if p.get("admit") is not None:
+        return _fused_admit(p, x, residual, weight, eps, norm_mode=norm_mode, impl=impl, unfused=unfused,
+                            handoff=handoff)
     # Only shapes, dtypes, the bound program and grad mode decide (the same on every rank): fusing is a
     # collective decision (admission, and the fused kernel's protocol differs from the plain one), so a
     # rank-local fact such as an operand's alignment must not. Misaligned operands are copied instead.
@@ -1097,6 +1112,181 @@ def add_norm_deferred(x, residual, weight, eps, *, norm_mode: int, impl: str, un
     if lamport_all_reduce(staged, group, torch.bfloat16, st=st, out=x) is None:
         all_reduce(staged, group, torch.bfloat16, st=st, out=x)
     return unfused(x, residual, weight, eps)
+
+
+# ------------------------------------------------------------------ fused: reduction push in the GEMM epilogue
+#
+# K1 = the producer GEMM with the push epilogue (ops/mm/mm_sm90/csrc/mm_sm90_push.cuh): this rank's fp32 node,
+# own rows into the local staged plane, every other row element-wise into its owner's Lamport wire slot (after
+# griddepcontrol.wait; generation from the Lamport control words). K2 = the Lamport two-shot kernel with its push
+# phase removed (``prepushed``), PDL-launched behind K1: the same owned reduction (reduce8: the policy tree over
+# the W fp32 nodes, one RNE to bf16), residual join, h broadcast and RMSNorm. The tree, the rounding and every
+# operand are the unfused path's; only who stores which node element where, and when, changes. Each class is
+# bit-compared against the unfused path on live operands (group-agreed) before use.
+
+ENV_RP_FUSED = "ISOEXEC_PIK_RP_FUSED"
+FUSED_COUNTS = {"calls": 0, "norm": 0, "root": 0, "admitted": 0, "rejected": 0}
+
+
+def rp_fused_enabled() -> bool:
+    return _env_on(ENV_RP_FUSED, "1")
+
+
+def _fused_class(cfg, plan, planes, wdt, M, N, m_leaves, x2, k_full, tp_size):
+    """The fused class of this call (rank-uniform: shapes, plan, the agreed Lamport config), or None."""
+    if not rp_fused_enabled() or planes != 1 or wdt != torch.float32 or plan.bf16_leaves or M == 0:
+        return None
+    if not (x2.is_cuda and torch.cuda.get_device_capability(x2.device) == (9, 0)):
+        return None
+    world = cfg.bufs.world
+    mode = _fused_mode(world, M, N, cfg)
+    if mode == 0:
+        return None
+    rows = M if mode == 1 else -(-M // world)
+    slot = -(-(rows * N * 4) // 16) * 16  # owner_lamport.cu slot_bytes<float, 1>(M, N, W, mode)
+    try:
+        from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+        if not sm90.available():
+            return None
+        name = sm90.node_push_plan(M, N, m_leaves, k_full // tp_size, world)
+    except Exception:  # noqa: BLE001
+        return None
+    if name is None:
+        return None
+    return {"key": ("rpfused", world, name, mode, cfg.pdl), "plan": name, "slot": slot, "mode": mode,
+            "leaf_k": plan.leaf_k(k_full)}
+
+
+ENV_RP_FUSED_MODE = "ISOEXEC_PIK_RP_FUSED_MODE"  # "1" / "2" force one- / two-shot (tuning); default: the rule
+# One-shot (every rank receives every rank's whole fp32 node and reduces every row: one NVLink hop, (W - 1) x the
+# node bytes out) vs two-shot (the owner reduces its rows and broadcasts h: two hops, 7/8 of the node + h out).
+# Measured on H100 (whole fused region, TP2 27B o/down M64-280): one-shot 4-16 us SLOWER everywhere (the doubled
+# push in the GEMM tail and the doubled reduction outweigh the saved hop), so the default is two-shot; the
+# one-shot layout stays selectable for tuning via ISOEXEC_PIK_RP_FUSED_MODE=1.
+_FUSED_ONESHOT_MAX_BYTES: dict = {}
+
+
+def _fused_mode(world, M, N, cfg) -> int:
+    """1 (one-shot) / 2 (two-shot) / 0 (does not fit one Lamport generation). Pure in (W, M, N, agreed config)."""
+    fits = lambda rows: world * (-(-(rows * N * 4) // 16) * 16) <= cfg.bufs.gen1 and M * N * 2 <= cfg.bufs.gen2  # noqa
+    force = os.environ.get(ENV_RP_FUSED_MODE, "").strip()
+    if force in ("1", "2"):
+        mode = int(force)
+        return mode if fits(M if mode == 1 else -(-M // world)) else 0
+    if M * N * 4 <= _FUSED_ONESHOT_MAX_BYTES.get(world, 0) and fits(M):
+        return 1
+    return 2 if fits(-(-M // world)) else 0
+
+
+def _fused_produce(cfg, fz, x2, w, out0):
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+    from .lane import fence
+
+    fence(x2.device)  # collectives on a comm lane retire first: one collective at a time per group
+    b = cfg.bufs
+    push = {"recv": b.recv1, "ctl": b.ctl, "gen1": b.gen1, "slot": fz["slot"], "rank": b.rank,
+            "oneshot": int(fz["mode"] == 1)}
+    return sm90.leaf_node_push(x2, w, fz["leaf_k"], out0, push, config=fz["plan"])
+
+
+def _fused_k2(p, x, residual, weight, eps, norm_mode, fusable):
+    """K2 (prepushed two-shot Lamport): (y, h) with the norm fused, or (None, root-in-x) without."""
+    cfg, staged = p["cfg"], p["staged"]
+    fmode = p["fz"]["mode"]
+    b = cfg.bufs
+    planes, M, N = staged.shape
+    grid = _lamport_grid(cfg, fmode, M, N, planes, b.world)
+    if fusable:
+        h = torch.empty_like(x)
+        y = torch.empty_like(x)
+        _lext().lamport_allreduce(
+            [staged.data_ptr()], b.recv1, b.recv2, b.ctl, residual, weight, h, y, M, N, M * N, b.gen1, b.gen2,
+            b.rank, b.world, fmode, 1, False, int(norm_mode), float(eps), grid, _LAMPORT_THREADS, cfg.pdl, True)
+        FUSED_COUNTS["norm"] += 1
+        return y, h
+    _lext().lamport_allreduce(
+        [staged.data_ptr()], b.recv1, b.recv2, b.ctl, None, None, x, None, M, N, M * N, b.gen1, b.gen2, b.rank,
+        b.world, fmode, 1, False, 0, 0.0, grid, _LAMPORT_THREADS, cfg.pdl, True)
+    FUSED_COUNTS["root"] += 1
+    return None, x
+
+
+def _norm_operands(x, residual, weight, impl):
+    """add_norm_deferred's fusability rule and operand fix-up (shared by the fused path)."""
+    N = x.shape[-1]
+    fusable = (
+        fuses_norm_impl(impl) and residual.dtype == torch.bfloat16 and residual.shape == x.shape
+        and residual.dim() == 2 and weight is not None
+        and weight.dtype in (torch.bfloat16, torch.float32) and weight.numel() == N
+        and not (torch.is_grad_enabled() and (residual.requires_grad or weight.requires_grad))
+    )
+    if fusable:
+        if residual.stride(-1) != 1 or residual.stride(0) % 8 or residual.data_ptr() % 16:
+            residual = residual.clone(memory_format=torch.contiguous_format)
+        if not weight.is_contiguous() or weight.data_ptr() % 16:
+            weight = weight.clone(memory_format=torch.contiguous_format)
+    return fusable, residual, weight
+
+
+def _fused_consume(p, x, residual, weight, eps, *, norm_mode, impl, unfused):
+    """The add+norm half of a fused pair: K2 must run (K1 already pushed into this call's generation)."""
+    fusable, residual, weight = _norm_operands(x, residual, weight, impl)
+    FUSED_COUNTS["calls"] += 1
+    y, h = _fused_k2(p, x, residual, weight, eps, norm_mode, fusable)
+    if fusable:
+        return y, h
+    return unfused(x, residual, weight, eps)
+
+
+def _fused_admit(p, x, residual, weight, eps, *, norm_mode, impl, unfused, handoff):
+    """This call ran the unfused producer: finish it unfused, then run the fused pair on the same live operands
+    and admit its class iff every bit equals (group-agreed). Eager only; rank-uniform (same class everywhere)."""
+    from . import allreduce as _ar
+
+    fz, x2, w = p["admit"]
+    fusable, r_fix, w_fix = _norm_operands(x, residual, weight, impl)
+    r0 = residual.clone()
+    q = dict(p, admit=None)
+    handoff.pending = q
+    y, h = add_norm_deferred(x, residual, weight, eps, norm_mode=norm_mode, impl=impl, unfused=unfused,
+                             handoff=handoff)
+    ref = [h.clone(), y.clone()] if fusable else [x.clone()]
+    why = ""
+    try:
+        staged = torch.empty_like(p["staged"])
+        if _fused_produce(p["cfg"], fz, x2, w, staged[0]) is None:
+            raise RuntimeError("no push plan ran")
+        q2 = dict(p, staged=staged)
+        x_f = torch.empty_like(x)
+        if fusable:
+            r_in = r0 if (r0.stride(-1) == 1 and r0.stride(0) % 8 == 0 and r0.data_ptr() % 16 == 0) else r0.clone(
+                memory_format=torch.contiguous_format)
+            yy, hh = _fused_k2(q2, x_f, r_in, w_fix, eps, norm_mode, True)
+            got = [hh, yy]
+        else:
+            _, xr = _fused_k2(q2, x_f, None, None, eps, norm_mode, False)
+            got = [xr]
+        bad = [int((_bits(a) != _bits(b)).sum()) for a, b in zip(ref, got)]
+        ok = not any(bad)
+        if not ok:
+            why = f"{bad} elements differ"
+    except Exception as e:  # noqa: BLE001
+        ok, why = False, f"raised {e!r}"
+    agreed = _ar._agree(ok, p["group"], x.device)
+    _ADMIT[fz["key"]] = agreed
+    FUSED_COUNTS["admitted" if agreed else "rejected"] += 1
+    if agreed:
+        _say(f"[ISOEXEC-PIK] fused row-parallel reduction ADMITTED class {fz['key']} (live M={x.shape[0]}): GEMM "
+             "push epilogue + prepushed Lamport add+norm equal the unfused path bit for bit, agreed across the group.")
+    else:
+        _say(f"[ISOEXEC-PIK] WARNING: fused row-parallel reduction class REFUSED {fz['key']}: "
+             f"{why or 'a peer refused'}. The result is unaffected (the unfused path serves it).", warn=True)
+    return y, h
+
+
+def fused_counts() -> dict:
+    return dict(FUSED_COUNTS)
 
 
 def lamport_counts() -> dict:

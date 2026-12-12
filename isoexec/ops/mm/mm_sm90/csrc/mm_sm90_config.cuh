@@ -18,6 +18,7 @@
 #include "cutlass/gemm/kernel/tile_scheduler.hpp"
 
 #include "mm_sm90_mainloop.cuh"
+#include "mm_sm90_push.cuh"
 
 namespace isoexec_mm_sm90 {
 
@@ -39,6 +40,7 @@ struct LaunchArgs {
   cudaStream_t stream;
   int pdl;           // programmatic dependent launch: the kernel (built with CUTLASS_ENABLE_GDC_FOR_SM90)
                      // waits on its predecessor before touching global memory -- launch SCHEDULE only
+  const PushArgs* push = nullptr;  // push configurations (Gemm<..., kPush>): the wire routing (mm_sm90_push.cuh)
 };
 
 struct ConfigInfo {
@@ -61,7 +63,7 @@ using RunFn = int (*)(LaunchArgs const&);
 // kStages: pipeline depth; 0 takes every byte of shared memory (one CTA per SM). Fewer stages let
 // several CTAs share an SM, which is what a one-tile-per-CTA decode launch needs.
 template <int BM, int BN, int CM, int CN, class KernelSchedule, class EpilogueSchedule, class ElementD,
-          int kLevels, bool kSwap = false, int kStages = 0>
+          int kLevels, bool kSwap = false, int kStages = 0, bool kPush = false>
 struct Gemm {
   using ElementA = cutlass::bfloat16_t;
   using ElementB = cutlass::bfloat16_t;
@@ -81,10 +83,18 @@ struct Gemm {
                                              cutlass::FloatRoundStyle::round_to_nearest>,
       cutlass::epilogue::fusion::Sm90AccFetch>;
 
-  using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+  using StockEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, TileShape, ClusterShape,
       cutlass::epilogue::collective::EpilogueTileAuto, ElementAcc, float, void, LayoutD, AlignD, ElementD,
       LayoutD, AlignD, EpilogueSchedule, Fusion>::CollectiveOp;
+  // kPush: the push epilogue (fp32 nodes only) -- the same accumulator registers, routed to the owners' wire
+  // receive slots instead of stored to D (mm_sm90_push.cuh). The mainloop is unchanged.
+  static_assert(!kPush || cute::is_same_v<ElementD, float>, "the push epilogue routes fp32 nodes");
+  using CollectiveEpilogue = cute::conditional_t<
+      kPush,
+      cutlass::epilogue::collective::detail::Sm90TmaWarpSpecializedAdapter<
+          PushEpilogue<cutlass::detail::TagToStrideC_t<LayoutD>, kSwap>>,
+      StockEpilogue>;
 
   using StockMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, ElementA, LayoutA, AlignAB, ElementB, LayoutB, AlignAB,
@@ -133,10 +143,17 @@ struct Gemm {
     ml.round_leaf = a.round_leaf;
 
     typename CollectiveEpilogue::Arguments epi{};
-    epi.ptr_C = nullptr;
-    epi.dC = sd;
-    epi.ptr_D = static_cast<ElementD*>(a.d);
-    epi.dD = sd;
+    if constexpr (kPush) {
+      if (a.push == nullptr || a.L != 1) return false;
+      epi.ptr_D = static_cast<float*>(a.d);
+      epi.ldd = a.ldd;
+      epi.push = *a.push;
+    } else {
+      epi.ptr_C = nullptr;
+      epi.dC = sd;
+      epi.ptr_D = static_cast<ElementD*>(a.d);
+      epi.dD = sd;
+    }
     args = typename Device::Arguments{cutlass::gemm::GemmUniversalMode::kGemm, {pm, pn, a.kseg, a.L}, ml, epi};
     args.hw_info.sm_count = a.sm_count;
     // Raster order and swizzle only order the tiles (which CTA owns which output tile, when): no

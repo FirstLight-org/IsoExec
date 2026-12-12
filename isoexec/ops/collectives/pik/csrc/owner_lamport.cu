@@ -37,6 +37,11 @@
 //                    norm epilogue every rank then normalizes every row from its own area (the norm is per row,
 //                    so it is the same program wherever it runs), staging each row in shared memory.
 //
+// PREPUSHED (one- or two-shot, fp32 node wire): the producer GEMM's push epilogue (ops/mm/mm_sm90/csrc/mm_sm90_push.cuh)
+// already stored every row a peer reduces (two-shot: the rows it owns; one-shot: every row) into that peer's slot of this call's generation, after its own
+// griddepcontrol.wait, and this rank's own rows into its local plane; step 2 (push) is skipped, everything else --
+// re-arm, owned reduction (the same reduce8 tree and rounding), h broadcast, norm, retire -- is unchanged.
+//
 // PDL: launched with programmatic stream serialization; nothing is read or written before griddepcontrol.wait,
 // and the kernel triggers its dependents once its data movement is done (their prologue overlaps its tail).
 
@@ -72,6 +77,7 @@ struct Args {
   int64_t sr;
   int64_t gen1, gen2;  // bytes per generation
   int rank, mode, norm_mode, w_fp32;
+  int prepushed;  // modes 1/2, fp32 node wire: the wire was pushed by the producer GEMM's epilogue (mm_sm90_push.cuh)
   float eps;
 };
 
@@ -384,29 +390,73 @@ struct Kern {
     }
   }
 
-  // Phase B: every row's norm on this rank, from its own root/h receive area. A block takes `rpg` rows at a
-  // time: all its threads poll the rows' h vectors (one round trip per vector, all in flight together) into
-  // shared memory and `out`, then one warp per row runs the chain from shared memory.
-  static constexpr int kSmemBytes = 48 * 1024;
+  // Phase B: every row's norm on this rank, from its own root/h receive area. The block first stages the norm
+  // weight as fp32 (1 + w for zero-centred norms: the same __fadd_rn the per-row chain applies) in shared memory,
+  // once. Then it takes `rpg` rows at a time: all its threads poll the rows' h vectors (one round trip per vector,
+  // all in flight together) into shared memory and `out`; one warp per row runs the sum-of-squares chain (norms
+  // recipe v1: lane l sums elements 8l + 256k + j in k-then-j order, then the xor tree over the 32 lanes) and
+  // publishes rs; then EVERY thread of the block writes y = (h * rs) * g for the group's elements. Per element
+  // the operations and their order are norm_row's; only which thread runs the (independent) second pass changes.
+  // Shared memory: [g: N fp32][rs: 32 fp32][rows: cap * N bf16], cap = rows that fit the dynamic size.
+  static constexpr int kSmemBytes = 48 * 1024;      // the launch's minimum (cap >= 1 row at N <= 8192)
+  static constexpr int kSmemMaxBytes = 160 * 1024;  // requested when the device allows it
   __device__ static void norm_all(const Args& a, const char* r2) {
     extern __shared__ uint4 sm[];
+    unsigned dyn;
+    asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(dyn));
     const int warps = blockDim.x / 32, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int64_t vecs = a.N / 8;
-    int64_t cap = kSmemBytes / (a.N * 2);
+    float* gs = reinterpret_cast<float*>(sm);
+    float* rss = gs + a.N;
+    uint4* rows = reinterpret_cast<uint4*>(rss + 32);
+    int64_t cap = (int64_t(dyn) - a.N * 4 - 128) / (a.N * 2);
     cap = cap < warps ? cap : warps;
+    cap = cap < 32 ? cap : 32;
     int64_t rpg = (a.M + gridDim.x - 1) / gridDim.x;
     rpg = rpg < 1 ? 1 : (rpg > cap ? cap : rpg);
+    if (int64_t(blockIdx.x) * rpg >= a.M) return;
+    for (int64_t j = threadIdx.x; j < a.N; j += blockDim.x) {
+      float g = a.w_fp32 ? static_cast<const float*>(a.w)[j] : __bfloat162float(static_cast<const __nv_bfloat16*>(a.w)[j]);
+      gs[j] = a.norm_mode == 2 ? __fadd_rn(1.f, g) : g;
+    }
+    const int K = int(a.N / (8 * kLanes));
     for (int64_t g0 = int64_t(blockIdx.x) * rpg; g0 < a.M; g0 += int64_t(gridDim.x) * rpg) {
       const int64_t gn = a.M - g0 < rpg ? a.M - g0 : rpg;
       for (int64_t t = threadIdx.x; t < gn * vecs; t += blockDim.x) {
         const int64_t off = (g0 * vecs + t) * 16;  // byte offset of this vector in the [M, N] bf16 layout
         uint4 v = ld_volatile16(r2 + off);
         while (pending<__nv_bfloat16>(v)) v = ld_volatile16(r2 + off);
-        sm[t] = v;
+        rows[t] = v;
         reinterpret_cast<uint4*>(a.out + off)[0] = v;
       }
       __syncthreads();
-      if (warp < gn) norm_row(a, reinterpret_cast<const __nv_bfloat16*>(sm + warp * vecs), g0 + warp, lane);
+      if (warp < gn) {
+        const uint4* src = rows + warp * vecs;
+        float acc = 0.f;
+        for (int k = 0; k < K; ++k) {
+          const uint4 u[1] = {src[k * kLanes + lane]};
+          float v[8];
+          widen8<__nv_bfloat16>(v, u);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));
+        }
+#pragma unroll
+        for (int sft = kLanes >> 1; sft > 0; sft >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, sft));
+        if (lane == 0) rss[warp] = __frsqrt_rn(__fadd_rn(__fdiv_rn(acc, float(a.N)), a.eps));
+      }
+      __syncthreads();
+      for (int64_t t = threadIdx.x; t < gn * vecs; t += blockDim.x) {
+        const int64_t r = t / vecs, c = (t % vecs) * 8;
+        const float rs = rss[r];
+        const uint4 u[1] = {rows[t]};
+        float v[8], o[8];
+        widen8<__nv_bfloat16>(v, u);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = __fmul_rn(__fmul_rn(v[j], rs), gs[c + j]);
+        uint4 ou[1];
+        pack8<__nv_bfloat16>(ou, o);
+        *reinterpret_cast<uint4*>(a.y + (g0 + r) * a.N + c) = ou[0];
+      }
       __syncthreads();
     }
   }
@@ -488,24 +538,30 @@ __global__ void __launch_bounds__(512) lamport_kernel(const __grid_constant__ Ar
   char* r2 = a.recv2[a.rank] + gen * a.gen2;
   const int64_t tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x, nth = int64_t(gridDim.x) * blockDim.x;
 
-  // 1. Re-fill the generation call k-1 consumed (this rank's own areas) with the sentinel.
-  {
+  // 1. The generation call k-1 consumed (this rank's own areas) is re-filled with the sentinel -- its extents are
+  //    read here, the stores are issued after this rank's owned reduction (step 3), so they overlap the wait for
+  //    the peers' rows and h instead of delaying it. Safe anywhere in this call: a peer writes generation k-1
+  //    again only in call k+2, which it reaches only after this kernel retired (see the header).
+  const int64_t n1 = int64_t(__ldcg(a.ctl + 2 + prev)) / 16;
+  const int64_t n2 = int64_t(__ldcg(a.ctl + 5 + prev)) / 16;
+  auto rearm = [&]() {
     const uint4 ones = make_uint4(~0u, ~0u, ~0u, ~0u);
     uint4* p1 = reinterpret_cast<uint4*>(a.recv1[a.rank] + prev * a.gen1);
-    const int64_t n1 = int64_t(__ldcg(a.ctl + 2 + prev)) / 16;
-    for (int64_t i = tid; i < n1; i += nth) p1[i] = ones;
+    for (int64_t i = tid; i < n1; i += nth) st_volatile16(p1 + i, ones);
     uint4* p2 = reinterpret_cast<uint4*>(a.recv2[a.rank] + prev * a.gen2);
-    const int64_t n2 = int64_t(__ldcg(a.ctl + 5 + prev)) / 16;
-    for (int64_t i = tid; i < n2; i += nth) p2[i] = ones;
-  }
+    for (int64_t i = tid; i < n2; i += nth) st_volatile16(p2 + i, ones);
+  };
   if (tid == 0) {
     a.ctl[2 + gen] = (unsigned long long)(W * slot);
     a.ctl[5 + gen] = (a.mode == 2 || EPI == EPI_ADD_RMS) ? (unsigned long long)(a.M * a.N * int64_t(sizeof(Tout)))
                                                          : 0ull;
   }
 
-  // 2. Push this rank's wire planes: one-shot to every peer, two-shot to each row's owner.
-  {
+  // 2. Push this rank's wire planes: one-shot to every peer, two-shot to each row's owner. Skipped when the
+  //    producer GEMM routed them from its epilogue (`prepushed`, two-shot, fp32 node wire): the peers' rows
+  //    are then already in flight to their owners and this rank's own rows are in a.in[0], where step 3
+  //    reads them either way.
+  if (!a.prepushed) {
     const int64_t vecs = a.N / 8, per_row = C * vecs;
     const Tin* in = reinterpret_cast<const Tin*>(a.in[0]);
     for (int64_t t = tid; t < a.M * per_row; t += nth) {
@@ -536,10 +592,12 @@ __global__ void __launch_bounds__(512) lamport_kernel(const __grid_constant__ Ar
   if constexpr (EPI == EPI_ADD_RMS) {
     // 3. Owned rows reduced and joined, pushed as h.  4. Every row's norm from the receive area.
     K::owned_h(a, rx, slot, gen);
+    rearm();
     K::norm_all(a, r2);
   } else {
     // 3. Owned rows: reduce, store locally, two-shot: push the finished rows to every peer.
     K::rows(a, rx, slot, r2, gen, true);
+    rearm();
     // 4. Two-shot: the peers' finished rows.
     if (a.mode == 2) K::rows(a, rx, slot, r2, gen, false);
   }
@@ -551,7 +609,11 @@ __global__ void __launch_bounds__(512) lamport_kernel(const __grid_constant__ Ar
   __syncthreads();
   if (threadIdx.x == 0) {
     __threadfence();
-    const unsigned long long done = atomicAdd(&a.ctl[1], 1ull);
+    // acq_rel: the last block's plain ctl stores below are ordered after every block's arrival (the relaxed
+    // atomicAdd left them racing with the other blocks' ctl reads; PTX memory model, flagged by the multi-rank
+    // fused-program check, project-x allreduce_sm90/ptx_fused.py).
+    unsigned long long done;
+    asm volatile("atom.add.acq_rel.gpu.global.u64 %0, [%1], 1;" : "=l"(done) : "l"(a.ctl + 1) : "memory");
     if (done == gridDim.x - 1) {
       a.ctl[1] = 0ull;
       a.ctl[0] = call + 1ull;
@@ -567,7 +629,25 @@ void launch(const Args& a, int blocks, int threads, bool pdl, cudaStream_t s) {
   std::memset(&cfg, 0, sizeof(cfg));
   cfg.gridDim = dim3(blocks);
   cfg.blockDim = dim3(threads);
-  cfg.dynamicSmemBytes = EPI == EPI_ADD_RMS ? Kern<W, C, Tin, Tout, EPI>::kSmemBytes : 0;
+  int smem = 0;
+  if constexpr (EPI == EPI_ADD_RMS) {
+    // As much as the device allows up to kSmemMaxBytes (more rows per block group); speed only -- norm_all
+    // reads the size it got. The attribute is set once per instantiation.
+    static const int got = [] {
+      int dev = 0, optin = 0;
+      cudaGetDevice(&dev);
+      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+      int want = Kern<W, C, Tin, Tout, EPI>::kSmemMaxBytes < optin ? Kern<W, C, Tin, Tout, EPI>::kSmemMaxBytes : optin;
+      if (want > Kern<W, C, Tin, Tout, EPI>::kSmemBytes &&
+          cudaFuncSetAttribute(lamport_kernel<W, C, Tin, Tout, EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               want) == cudaSuccess)
+        return want;
+      cudaGetLastError();
+      return Kern<W, C, Tin, Tout, EPI>::kSmemBytes;
+    }();
+    smem = got;
+  }
+  cfg.dynamicSmemBytes = smem;
   cfg.stream = s;
   cudaLaunchAttribute attr[1];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -613,8 +693,10 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
                        c10::optional<torch::Tensor> weight, torch::Tensor out, c10::optional<torch::Tensor> y,
                        int64_t M, int64_t N, int64_t plane_stride, int64_t gen1, int64_t gen2, int64_t rank,
                        int64_t world, int64_t mode, int64_t planes, bool in_bf16, int64_t norm_mode, double eps,
-                       int64_t blocks, int64_t threads, bool pdl) {
+                       int64_t blocks, int64_t threads, bool pdl, bool prepushed) {
   const int W = int(world);
+  TORCH_CHECK(!prepushed || ((mode == 1 || mode == 2) && !in_bf16 && planes == 1),
+              "pik lamport: a prepushed wire is the one- or two-shot fp32 node wire");
   TORCH_CHECK(W >= 2 && W <= kMaxWorld && (W & (W - 1)) == 0, "pik lamport: world must be a power of two in [2, 16]");
   TORCH_CHECK(mode >= 0 && mode <= 2, "pik lamport: mode must be 0..2");
   TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.numel() == M * N, "out must be a contiguous [M, N]");
@@ -672,6 +754,7 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
   a.gen2 = gen2;
   a.rank = int(rank);
   a.mode = int(mode);
+  a.prepushed = prepushed ? 1 : 0;
   if (M == 0 && mode == 0) return;
   const at::cuda::OptionalCUDAGuard guard(out.device());
   cudaStream_t s = at::cuda::getCurrentCUDAStream();
@@ -693,6 +776,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("in_ptrs"), py::arg("recv1"), py::arg("recv2"), py::arg("ctl"), py::arg("resid"), py::arg("weight"),
         py::arg("out"), py::arg("y"), py::arg("M"), py::arg("N"), py::arg("plane_stride"), py::arg("gen1"),
         py::arg("gen2"), py::arg("rank"), py::arg("world"), py::arg("mode"), py::arg("planes"), py::arg("in_bf16"),
-        py::arg("norm_mode"), py::arg("eps"), py::arg("blocks"), py::arg("threads"), py::arg("pdl"));
+        py::arg("norm_mode"), py::arg("eps"), py::arg("blocks"), py::arg("threads"), py::arg("pdl"),
+        py::arg("prepushed") = false);
   m.def("wire_slot_bytes", &pik_lamport::wire_slot_bytes);
 }

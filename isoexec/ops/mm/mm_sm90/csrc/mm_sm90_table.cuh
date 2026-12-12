@@ -113,6 +113,50 @@
 
 #define ISOEXEC_MM_SM90_NTU 17
 
+// Push variants (Gemm kPush: the row-parallel reduction's wire routed from the epilogue, mm_sm90_push.cuh) of
+// the fp32 node configurations the decode node plans pick (ops.choose_node_config at the RL sites, TP 2/4/8,
+// M <= 1024). Same mainloop, same accumulator; only where each element is stored differs.
+#define ISOEXEC_MM_SM90_PUSH0(X)                                              \
+  X(ws_64x64_f32, 64, 64, 1, 1, WS, float, 1, 0, 0, 0)                        \
+  X(ws_64x128_t1_f32, 64, 128, 1, 1, WS, float, 1, 1, 0, 0)                   \
+  X(ws_64x128_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 0, 0)                   \
+  X(ws_64x16_s8_t3_f32, 64, 16, 1, 1, WS, float, 1, 3, 0, 8)                  \
+  X(ws_64x64_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 0, 0)                     \
+  X(ws_64x32_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 0, 0)                     \
+  X(ws_64x32_s8_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 0, 8)
+
+#define ISOEXEC_MM_SM90_PUSH1(X)                                              \
+  X(pp_64x128_t1_f32, 64, 128, 1, 1, PP, float, 1, 1, 0, 0)                   \
+  X(co_128x128_t1_f32, 128, 128, 1, 1, CO, float, 1, 1, 0, 0)                 \
+  X(co_128x128_f32, 128, 128, 1, 1, CO, float, 1, 0, 0, 0)                    \
+  X(co_128x64_t3_f32, 128, 64, 1, 1, CO, float, 1, 3, 0, 0)
+
+#define ISOEXEC_MM_SM90_PUSH2(X)                                              \
+  X(sw_64x16_s10_t1_f32, 64, 16, 1, 1, WS, float, 1, 1, 1, 10)                \
+  X(sw_64x16_s6_t3_f32, 64, 16, 1, 1, WS, float, 1, 3, 1, 6)                  \
+  X(sw_64x16_s16_t3_f32, 64, 16, 1, 1, WS, float, 1, 3, 1, 16)                \
+  X(sw_64x32_s6_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 1, 6)                  \
+  X(sw_64x32_s12_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 1, 12)
+
+#define ISOEXEC_MM_SM90_PUSH3(X)                                              \
+  X(sw_64x48_s6_t3_f32, 64, 48, 1, 1, WS, float, 1, 3, 1, 6)                  \
+  X(sw_64x64_s6_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 1, 6)                  \
+  X(sw_64x64_s8_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 1, 8)                  \
+  X(sw_64x96_s6_t3_f32, 64, 96, 1, 1, WS, float, 1, 3, 1, 6)                  \
+  X(sw_64x128_s6_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 1, 6)
+
+#define ISOEXEC_MM_SM90_PUSH4(X)                                              \
+  X(swpp_64x32_t1_f32, 64, 32, 1, 1, PP, float, 1, 1, 1, 0)                   \
+  X(swpp_64x64_t3_f32, 64, 64, 1, 1, PP, float, 1, 3, 1, 0)                   \
+  X(swpp_64x32_t3_f32, 64, 32, 1, 1, PP, float, 1, 3, 1, 0)                   \
+  X(swco_128x32_t3_f32, 128, 32, 1, 1, CO, float, 1, 3, 1, 0)
+
+#define ISOEXEC_MM_SM90_NPUSH 5
+
+#define ISOEXEC_MM_SM90_PUSH_ALL(X)                                                                 \
+  ISOEXEC_MM_SM90_PUSH0(X) ISOEXEC_MM_SM90_PUSH1(X) ISOEXEC_MM_SM90_PUSH2(X) ISOEXEC_MM_SM90_PUSH3(X) \
+  ISOEXEC_MM_SM90_PUSH4(X)
+
 #define ISOEXEC_MM_SM90_ALL(X)                                   \
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \
@@ -143,4 +187,19 @@
   namespace isoexec_mm_sm90 {                                                                          \
   int run_##name(LaunchArgs const& a);                                                                 \
   int stages_##name();                                                                                 \
+  }
+
+#define ISOEXEC_MM_SM90_PUSH_TYPE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST)                                \
+  ::isoexec_mm_sm90::Gemm<BM, BN, CM, CN, ISOEXEC_MM_SM90_KS_##S, ISOEXEC_MM_SM90_ES_##S, ED, LV, SW, ST, true>
+
+#define ISOEXEC_MM_SM90_PUSH_DEFINE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST)                              \
+  namespace isoexec_mm_sm90 {                                                                          \
+  int run_push_##name(LaunchArgs const& a) {                                                           \
+    return ISOEXEC_MM_SM90_PUSH_TYPE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST)::run(a);             \
+  }                                                                                                    \
+  }
+
+#define ISOEXEC_MM_SM90_PUSH_DECLARE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST)                             \
+  namespace isoexec_mm_sm90 {                                                                          \
+  int run_push_##name(LaunchArgs const& a);                                                            \
   }

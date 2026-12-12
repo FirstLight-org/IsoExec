@@ -411,3 +411,86 @@ def leaf_node(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, 
     _launch(config_ids()[name], x, w, out, M, N, K, 1, M * N, leaf_k // seg.SEGMENT_ALIGN if m > 1 else 0,
             leaf_dtype is torch.bfloat16 and m > 1)
     return out
+
+
+# ------------------------------------------------------------------------------------------------ push epilogue
+
+
+@lru_cache(None)
+def push_ids() -> dict[str, int]:
+    """Configuration name -> index in the compiled push table (Gemm kPush, csrc/mm_sm90_push.cuh)."""
+    ext = extension()
+    ids = {ext.push_name(i): i for i in range(ext.num_push())}
+    for name in ids:
+        spec = seg._CONFIGS.get(name)
+        if spec is None or not spec.out_fp32:
+            raise RuntimeError(f"push configuration {name!r} is not a planned fp32 configuration; drift")
+    return ids
+
+
+@lru_cache(None)
+def _fused_table() -> dict:
+    import json
+    import os
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rp_fused_plans.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f).get("table", {})
+
+
+def fused_plan_key(M: int, N: int, m: int, K: int, world: int) -> str:
+    mb = 1 << max(0, (M - 1).bit_length())
+    return f"{mb},{N},{K},{m},{world}"
+
+
+def node_push_plan(M: int, N: int, m: int, K: int, world: int = 0) -> str | None:
+    """The FP32-leaf NODE plan of the fused row-parallel site: the static per-shape table ``rp_fused_plans.json``
+    (measured offline on the whole fused region, ``tune_rp_fused.py``; speed only -- every plan computes the same
+    node bits), else what ``choose_node_config`` picks, when it can run with the push epilogue: an onchip
+    configuration compiled with kPush, or a pair / split plan (whose combine kernel pushes). None otherwise."""
+    hit = _fused_table().get(fused_plan_key(M, N, m, K, world)) if world else None
+    if hit is not None and _node_plan_ok(hit, m, torch.float32, K // m) and (
+            hit.startswith((PAIR_PREFIX, SPLIT_PREFIX)) or hit in push_ids()):
+        return hit
+    name = choose_node_config(M, N, m, K, torch.float32)
+    if name.startswith(PAIR_PREFIX) or name.startswith(SPLIT_PREFIX):
+        return name
+    return name if name in push_ids() else None
+
+
+def leaf_node_push(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Tensor, push: dict, *,
+                   config: str | None = None) -> str | None:
+    """``leaf_node`` over FP32 leaves with the wire routed from the producer (the fused row-parallel
+    reduction): the same node bits, but only this rank's OWN rows (row % W == rank) are stored into ``out``;
+    every other row goes, element by element, to its owner's Lamport wire slot of the current generation.
+
+    ``push``: ``recv`` (every rank's wire receive area), ``ctl`` (the consumer's control words), ``gen1``,
+    ``slot`` (sender-slot bytes), ``rank``, ``oneshot`` (1: every row to every peer at local row index = row, the
+    Lamport one-shot layout; 0: two-shot, row r to rank r % W only). Returns the plan run, or None (nothing launched) when no push
+    variant serves this shape."""
+    M, K, N, m = _check_leaf_operands(x, w, leaf_k)
+    if out.dtype is not torch.float32 or tuple(out.shape) != (M, N) or not out.is_contiguous() or M == 0:
+        return None
+    name = config or node_push_plan(M, N, m, K)
+    if name is None or not _node_plan_ok(name, m, torch.float32, leaf_k):
+        return None
+    ext = extension()
+    pa = (push["recv"], push["ctl"], push["gen1"], push["slot"], push["rank"], int(push.get("oneshot", 0)))
+    if name.startswith(PAIR_PREFIX):
+        ws = _typed_workspace(2 * M * N, torch.float32, x.device)
+        _launch(config_ids()[name[len(PAIR_PREFIX):]], x, w, ws, M, N, K // 2, 2, M * N, leaf_k // seg.SEGMENT_ALIGN,
+                False)
+        ext.combine_push(ws, out, 2, M, N, *pa)
+        return name
+    if name.startswith(SPLIT_PREFIX):
+        ws = _typed_workspace(m * M * N, torch.float32, x.device)
+        _launch(config_ids()[name[len(SPLIT_PREFIX):]], x, w, ws, M, N, leaf_k, m, M * N, 0, False)
+        ext.combine_push(ws, out, m, M, N, *pa)
+        return name
+    pid = push_ids().get(name)
+    if pid is None:
+        return None
+    ext.run_push(pid, x, w, out, M, N, K, leaf_k // seg.SEGMENT_ALIGN if m > 1 else 0, _SM_LIMIT, *pa)
+    return name

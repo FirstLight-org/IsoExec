@@ -6,12 +6,15 @@
 #include <torch/extension.h>
 
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 #include <string>
 
 #include "mm_sm90_config.cuh"
 #include "mm_sm90_table.cuh"
 
 ISOEXEC_MM_SM90_ALL(ISOEXEC_MM_SM90_DECLARE)
+ISOEXEC_MM_SM90_PUSH_ALL(ISOEXEC_MM_SM90_PUSH_DECLARE)
 
 namespace isoexec_mm_sm90 {
 
@@ -26,6 +29,14 @@ struct Entry {
 
 static const Entry kTable[] = {ISOEXEC_MM_SM90_ALL(ISOEXEC_MM_SM90_ENTRY)};
 static constexpr int kNumConfigs = sizeof(kTable) / sizeof(kTable[0]);
+
+struct PushEntry {
+  const char* name;
+  RunFn run;
+};
+#define ISOEXEC_MM_SM90_PUSH_ENTRY(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST) PushEntry{#name, &run_push_##name},
+static const PushEntry kPushTable[] = {ISOEXEC_MM_SM90_PUSH_ALL(ISOEXEC_MM_SM90_PUSH_ENTRY)};
+static constexpr int kNumPush = sizeof(kPushTable) / sizeof(kPushTable[0]);
 
 // ISOEXEC_MM_SM90_PDL (default on): launch with programmatic stream serialization, so the GEMM's prologue
 // overlaps its predecessor's tail and a PDL-aware successor (the pik owner reduction) can be scheduled before
@@ -91,6 +102,51 @@ static void launch_combine(const void* p, void* out, int S, int64_t n, int64_t p
   }
 }
 
+// Combine with the push epilogue: the rank-local top tree levels of a pair / split plan (the same adds as
+// combine_kernel), then the node element routed exactly as the GEMM push epilogue routes it (mm_sm90_push.cuh):
+// own rows to `out`, other rows to the owner's wire slot, after griddepcontrol.wait.
+template <int S>
+__global__ void combine_push_kernel(const float* __restrict__ p, float* __restrict__ out, int64_t M, int64_t N,
+                                    int64_t plane, const __grid_constant__ PushArgs pa) {
+  push_pdl_wait();
+  // No early griddepcontrol.launch_dependents: an early trigger let the dependent (K2, or the next persistent
+  // GEMM) occupy SMs while this grid still had blocks to place -- measured +8-18 us at TP2 M280. The dependent
+  // launches when this grid exits.
+  const unsigned long long call = __ldcg(pa.ctl);
+  const int64_t base = int64_t(call % 3ull) * pa.gen1 + int64_t(pa.rank) * pa.slot;
+  const int W = 1 << pa.log2_world;
+  const int64_t n = M * N;
+  for (int64_t e2 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 2; e2 < n;
+       e2 += int64_t(gridDim.x) * blockDim.x * 2) {
+    float r[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float v[S];
+#pragma unroll
+      for (int s = 0; s < S; ++s) v[s] = p[s * plane + e2 + h];
+#pragma unroll
+      for (int stride = 1; stride < S; stride *= 2) {
+#pragma unroll
+        for (int i = 0; i < S; i += 2 * stride) v[i] = __fadd_rn(v[i], v[i + stride]);
+      }
+      r[h] = v[0];
+    }
+    const int64_t row = e2 / N, col = e2 % N;  // N % 2 == 0: a pair never straddles a row
+    const int owner = int(row & (W - 1));
+    if (pa.oneshot || owner == pa.rank) {
+      out[e2] = r[0];
+      out[e2 + 1] = r[1];
+    }
+    const uint32_t u0 = push_desentinel(__float_as_uint(r[0])), u1 = push_desentinel(__float_as_uint(r[1]));
+    if (pa.oneshot) {
+      for (int p = 0; p < W; ++p)
+        if (p != pa.rank) push_st2(pa.recv[p] + base + ((row * N + col) << 2), u0, u1);
+    } else if (owner != pa.rank) {
+      push_st2(pa.recv[owner] + base + (((row >> pa.log2_world) * N + col) << 2), u0, u1);
+    }
+  }
+}
+
 }  // namespace isoexec_mm_sm90
 
 using namespace isoexec_mm_sm90;
@@ -153,7 +209,96 @@ static void combine(torch::Tensor const& p, torch::Tensor& out, int64_t S, int64
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+static PushArgs make_push(std::vector<int64_t> const& recv, torch::Tensor const& ctl, int64_t gen1, int64_t slot,
+                          int64_t rank, int64_t oneshot) {
+  const int64_t W = int64_t(recv.size());
+  TORCH_CHECK(W >= 2 && W <= kPushMaxWorld && (W & (W - 1)) == 0, "push: world must be a power of two in [2, 16]");
+  TORCH_CHECK(rank >= 0 && rank < W, "push: rank");
+  TORCH_CHECK(ctl.is_cuda() && ctl.element_size() == 8 && ctl.numel() >= 1, "push: ctl");
+  PushArgs pa;
+  std::memset(&pa, 0, sizeof(pa));
+  for (int64_t r = 0; r < W; ++r) {
+    TORCH_CHECK(recv[r] % 16 == 0, "push: receive areas must be 16-byte aligned");
+    pa.recv[r] = reinterpret_cast<char*>(recv[r]);
+  }
+  pa.ctl = reinterpret_cast<const unsigned long long*>(ctl.data_ptr());
+  pa.gen1 = gen1;
+  pa.slot = slot;
+  pa.rank = int(rank);
+  int lw = 0;
+  while ((1 << lw) < W) ++lw;
+  pa.log2_world = lw;
+  pa.oneshot = oneshot ? 1 : 0;
+  return pa;
+}
+
+static int64_t num_push() { return kNumPush; }
+static std::string push_name(int64_t i) {
+  TORCH_CHECK(i >= 0 && i < kNumPush, "push index out of range");
+  return kPushTable[i].name;
+}
+
+// The onchip node plan of config `cid` (an index into the push table) with the push epilogue: own rows of the
+// [M, N] fp32 node into d, other rows to their owners' wire slots (generation from ctl).
+static void run_push(int64_t pid, torch::Tensor const& a, torch::Tensor const& w, torch::Tensor& d, int64_t M,
+                     int64_t N, int64_t kseg, int64_t seg_k_tiles, int64_t sm_count, std::vector<int64_t> recv,
+                     torch::Tensor const& ctl, int64_t gen1, int64_t slot, int64_t rank, int64_t oneshot) {
+  TORCH_CHECK(pid >= 0 && pid < kNumPush, "push index out of range");
+  TORCH_CHECK(a.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16, "bf16 operands only");
+  TORCH_CHECK(d.scalar_type() == at::kFloat && d.is_contiguous() && d.numel() == M * N, "push: d is fp32 [M, N]");
+  TORCH_CHECK(a.stride(1) == 1 && w.stride(1) == 1, "unit inner stride required");
+  const at::cuda::CUDAGuard guard(a.device());
+  const PushArgs pa = make_push(recv, ctl, gen1, slot, rank, oneshot);
+  LaunchArgs la{a.data_ptr(), w.data_ptr(), d.data_ptr(), static_cast<int>(M), static_cast<int>(N),
+                static_cast<int>(kseg), 1, a.stride(0), w.stride(0), N, kseg, kseg, M * N,
+                static_cast<int>(seg_k_tiles), 0, static_cast<int>(sm_count > 0 ? sm_count : device_sm_count()), 1, 0,
+                at::cuda::getCurrentCUDAStream().stream(), pdl_enabled() ? 1 : 0, &pa};
+  const int rc = kPushTable[pid].run(la);
+  TORCH_CHECK(rc == 0, "mm_sm90 push config ", kPushTable[pid].name, " refused the launch (code ", rc, ") for M=", M,
+              " N=", N, " kseg=", kseg);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+static void combine_push(torch::Tensor const& p, torch::Tensor& out, int64_t S, int64_t M, int64_t N,
+                         std::vector<int64_t> recv, torch::Tensor const& ctl, int64_t gen1, int64_t slot,
+                         int64_t rank, int64_t oneshot) {
+  TORCH_CHECK(p.scalar_type() == at::kFloat && out.scalar_type() == at::kFloat, "combine_push: fp32 in and out");
+  TORCH_CHECK(out.is_contiguous() && out.numel() == M * N && N % 2 == 0, "combine_push: out fp32 [M, N], N even");
+  const at::cuda::CUDAGuard guard(p.device());
+  const PushArgs pa = make_push(recv, ctl, gen1, slot, rank, oneshot);
+  auto st = at::cuda::getCurrentCUDAStream().stream();
+  if (M * N == 0) return;
+  const int threads = 256;
+  const int64_t blocks = (M * N / 2 + threads - 1) / threads;
+  auto P = static_cast<const float*>(p.data_ptr());
+  auto O = static_cast<float*>(out.data_ptr());
+  // PDL launch (as the GEMMs): its prologue overlaps the producing GEMM's tail; griddepcontrol.wait in the kernel
+  // orders every access after that GEMM's completion.
+  cudaLaunchConfig_t lc = {};
+  lc.gridDim = dim3(static_cast<unsigned>(blocks));
+  lc.blockDim = dim3(static_cast<unsigned>(threads));
+  lc.dynamicSmemBytes = 0;
+  lc.stream = st;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = pdl_enabled() ? 1 : 0;
+  lc.attrs = attr;
+  lc.numAttrs = 1;
+  cudaError_t e;
+  switch (S) {
+    case 2: e = cudaLaunchKernelEx(&lc, combine_push_kernel<2>, P, O, M, N, M * N, pa); break;
+    case 4: e = cudaLaunchKernelEx(&lc, combine_push_kernel<4>, P, O, M, N, M * N, pa); break;
+    case 8: e = cudaLaunchKernelEx(&lc, combine_push_kernel<8>, P, O, M, N, M * N, pa); break;
+    default: TORCH_CHECK(false, "combine_push: S must be 2, 4 or 8, not ", S);
+  }
+  TORCH_CHECK(e == cudaSuccess, "combine_push launch: ", cudaGetErrorString(e));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("num_push", &num_push);
+  m.def("push_name", &push_name);
+  m.def("run_push", &run_push);
+  m.def("combine_push", &combine_push);
   m.def("num_configs", &num_configs);
   m.def("config_info", &config_info);
   m.def("run", &run, py::arg("cid"), py::arg("a"), py::arg("w"), py::arg("d"), py::arg("M"), py::arg("N"),
