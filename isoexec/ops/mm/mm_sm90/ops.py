@@ -287,9 +287,16 @@ SPLIT_PREFIX = "split:"
 #: fp32 subtree root (the left and right halves of the tree), then the combine kernel adds the two roots -- the
 #: tree's top add. Twice the CTAs of the one-launch fold at half the chain; the same bits.
 PAIR_PREFIX = "pair:"
+#: push-only plan (the fused row-parallel producer): the onchip node GEMM with its STOCK epilogue into a workspace,
+#: then the routing kernel (combine_push at S = 1: no add) pushes from every SM -- the same node bits; the wire
+#: leaves at full-GPU store rate instead of from the GEMM's CTAs only
+ROUTE_PREFIX = "route:"
 
 
 def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -> bool:
+    if name.startswith(ROUTE_PREFIX):
+        return leaf_dtype is torch.float32 and _node_plan_ok(name[len(ROUTE_PREFIX):], m, leaf_dtype, leaf_k) and \
+            not name[len(ROUTE_PREFIX):].startswith((PAIR_PREFIX, SPLIT_PREFIX, ROUTE_PREFIX))
     if name.startswith(PAIR_PREFIX):
         c = seg._CONFIGS.get(name[len(PAIR_PREFIX):])
         return (c is not None and bool(c.out_fp32) and leaf_dtype is torch.float32 and m in (4, 8)
@@ -452,7 +459,7 @@ def node_push_plan(M: int, N: int, m: int, K: int, world: int = 0) -> str | None
     configuration compiled with kPush, or a pair / split plan (whose combine kernel pushes). None otherwise."""
     hit = _fused_table().get(fused_plan_key(M, N, m, K, world)) if world else None
     if hit is not None and _node_plan_ok(hit, m, torch.float32, K // m) and (
-            hit.startswith((PAIR_PREFIX, SPLIT_PREFIX)) or hit in push_ids()):
+            hit.startswith((PAIR_PREFIX, SPLIT_PREFIX, ROUTE_PREFIX)) or hit in push_ids()):
         return hit
     name = choose_node_config(M, N, m, K, torch.float32)
     if name.startswith(PAIR_PREFIX) or name.startswith(SPLIT_PREFIX):
@@ -468,7 +475,8 @@ def leaf_node_push(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Ten
 
     ``push``: ``recv`` (every rank's wire receive area), ``ctl`` (the consumer's control words), ``gen1``,
     ``slot`` (sender-slot bytes), ``rank``, ``oneshot`` (1: every row to every peer at local row index = row, the
-    Lamport one-shot layout; 0: two-shot, row r to rank r % W only). Returns the plan run, or None (nothing launched) when no push
+    Lamport one-shot layout; 0: two-shot, row r to rank r % W only), ``own_slot`` (1: this rank's own rows go to
+    its own wire slot with strong stores instead of ``out`` -- the early consumer reads them from there). Returns the plan run, or None (nothing launched) when no push
     variant serves this shape."""
     M, K, N, m = _check_leaf_operands(x, w, leaf_k)
     if out.dtype is not torch.float32 or tuple(out.shape) != (M, N) or not out.is_contiguous() or M == 0:
@@ -477,7 +485,14 @@ def leaf_node_push(x: torch.Tensor, w: torch.Tensor, leaf_k: int, out: torch.Ten
     if name is None or not _node_plan_ok(name, m, torch.float32, leaf_k):
         return None
     ext = extension()
-    pa = (push["recv"], push["ctl"], push["gen1"], push["slot"], push["rank"], int(push.get("oneshot", 0)))
+    flags = int(push.get("oneshot", 0)) | (2 if push.get("own_slot", 0) else 0)
+    pa = (push["recv"], push["ctl"], push["gen1"], push["slot"], push["rank"], flags)
+    if name.startswith(ROUTE_PREFIX):
+        base = name[len(ROUTE_PREFIX):]
+        ws = _typed_workspace(M * N, torch.float32, x.device)
+        _launch(config_ids()[base], x, w, ws, M, N, K, 1, M * N, leaf_k // seg.SEGMENT_ALIGN if m > 1 else 0, False)
+        ext.combine_push(ws, out, 1, M, N, *pa)
+        return name
     if name.startswith(PAIR_PREFIX):
         ws = _typed_workspace(2 * M * N, torch.float32, x.device)
         _launch(config_ids()[name[len(PAIR_PREFIX):]], x, w, ws, M, N, K // 2, 2, M * N, leaf_k // seg.SEGMENT_ALIGN,

@@ -30,6 +30,8 @@ def candidates(sm90, seg, m, leaf_k):
             out.append(sm90.PAIR_PREFIX + name)
         if m > 1 and c.levels == 0:
             out.append(sm90.SPLIT_PREFIX + name)
+        if not c.swap and sm90._node_plan_ok(sm90.ROUTE_PREFIX + name, m, torch.float32, leaf_k):
+            out.append(sm90.ROUTE_PREFIX + name)
     return out
 
 
@@ -78,7 +80,7 @@ def main():
                 h = owner.RootHandoff("tune")
                 x = owner.row_parallel_deferred(xs, ws, None, plan=plan, tp_size=world, tp_rank=rank, k_full=K,
                                                 group=group, out_dtype=torch.bfloat16, handoff=h)
-                return owner.add_norm_deferred(x, r, g, 1e-6, norm_mode=2, impl="sm90_add_rms_v1",
+                return owner.add_norm_deferred(x, r, g, 1e-6, norm_mode=2, impl="sm90_add_rms_v2",
                                                unfused=lambda a_, b_, c_, d_: add_rms_norm_fused(a_, b_, c_, d_, True),
                                                handoff=h)
 

@@ -74,13 +74,15 @@ struct Args {
   const __nv_bfloat16* resid; // EPI_ADD_RMS: residual [M, N], row stride sr
   const void* w;              // EPI_ADD_RMS: gamma [N], bf16 or fp32
   char* out;                  // root [M, N] (EPI_ROOT) or h [M, N] (EPI_ADD_RMS), contiguous
+  char* mc2;                  // NVLS multicast address of recv2 (0: none): two-shot add+RMSNorm h broadcast as ONE
+                              // multimem.st per vector (a store to every rank's recv2; nothing reduced in the switch)
   __nv_bfloat16* y;           // EPI_ADD_RMS: normed [M, N], contiguous
   int64_t M, N;
   int64_t plane_stride;  // elements between one rank's planes (mode 0) / this rank's planes (modes 1, 2)
   int64_t sr;
   int64_t gen1, gen2;  // bytes per generation
   int rank, mode, norm_mode, w_fp32;
-  int prepushed;  // modes 1/2, fp32 node wire: the wire was pushed by the producer GEMM's epilogue (mm_sm90_push.cuh)
+  int prepushed;  // 0: no; 1: prepushed; 2: prepushed, own rows in the own slot (EARLY: add+RMSNorm defers the wait to its outputs) -- modes 1/2, fp32 node wire: the wire was pushed by the producer GEMM's epilogue (mm_sm90_push.cuh)
   float eps;
 };
 
@@ -93,6 +95,12 @@ __device__ __forceinline__ uint4 ld_volatile16(const void* p) {
                : "l"(p)
                : "memory");
   return v;
+}
+
+__device__ __forceinline__ void mc_st16(void* p, uint4 v) {
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z),
+               "r"(v.w)
+               : "memory");
 }
 
 __device__ __forceinline__ void st_volatile16(void* p, uint4 v) {
@@ -244,7 +252,7 @@ struct Kern {
     for (int r = 0; r < W; ++r) {
 #pragma unroll
       for (int j = 0; j < C; ++j) {
-        if (a.mode == 0 || r == a.rank) {
+        if (a.mode == 0 || (r == a.rank && a.prepushed != 2)) {
           const Tin* p = reinterpret_cast<const Tin*>(a.mode == 0 ? a.in[r] : a.in[0]) + j * a.plane_stride +
                          row * a.N + c;
 #pragma unroll
@@ -259,7 +267,7 @@ struct Kern {
     if (a.mode != 0) {
 #pragma unroll
       for (int r = 0; r < W; ++r) {
-        if (r == a.rank) continue;
+        if (r == a.rank && a.prepushed != 2) continue;
 #pragma unroll
         for (int j = 0; j < C; ++j) {
           const char* p = rx + r * slot + ((li * C + j) * a.N + c) * int64_t(sizeof(Tin));
@@ -398,7 +406,9 @@ struct Kern {
       uint4 res[UOUT];
       reduce8(a, rx, slot, idx, row, c, res);
       const int64_t off = gen * a.gen2 + (row * a.N + c) * 2;
-      if (a.mode == 2) {
+      if (a.mode == 2 && a.mc2 != nullptr) {
+        mc_st16(a.mc2 + off, res[0]);  // the same 16 bytes into every rank's recv2 at `off` (this rank's included)
+      } else if (a.mode == 2) {
 #pragma unroll
         for (int p = 0; p < W; ++p) st_volatile16(a.recv2[p] + off, res[0]);
       } else {
@@ -558,7 +568,12 @@ struct Kern {
 template <int W, int C, typename Tin, typename Tout, int EPI>
 __global__ void __launch_bounds__(512) lamport_kernel(const __grid_constant__ Args a) {
   using K = Kern<W, C, Tin, Tout, EPI>;
-  pdl_wait();
+  // EARLY (prepushed == 2, add+RMSNorm only): the producer stored this rank's own rows into its own slot with
+  // strong stores too, so nothing here reads what the producer grid writes with weak stores; the protocol phase
+  // (owned reduction, h broadcast, re-arm) runs while the producer drains, and griddepcontrol.wait comes before
+  // the first write of an output tensor (y / h may reuse memory the producer still reads). See the header.
+  const bool early = EPI == EPI_ADD_RMS && a.prepushed == 2 && a.mode != 0;
+  if (!early) pdl_wait();
   if (a.mode == 0) {
     K::rows(a, nullptr, 0, nullptr, 0, true);
     return;
@@ -625,6 +640,7 @@ __global__ void __launch_bounds__(512) lamport_kernel(const __grid_constant__ Ar
     // 3. Owned rows reduced and joined, pushed as h.  4. Every row's norm from the receive area.
     K::owned_h(a, rx, slot, gen);
     rearm();
+    if (early) pdl_wait();
     K::norm_all(a, r2);
   } else {
     // 3. Owned rows: reduce, store locally, two-shot: push the finished rows to every peer.
@@ -725,10 +741,11 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
                        c10::optional<torch::Tensor> weight, torch::Tensor out, c10::optional<torch::Tensor> y,
                        int64_t M, int64_t N, int64_t plane_stride, int64_t gen1, int64_t gen2, int64_t rank,
                        int64_t world, int64_t mode, int64_t planes, bool in_bf16, int64_t norm_mode, double eps,
-                       int64_t blocks, int64_t threads, bool pdl, bool prepushed) {
+                       int64_t blocks, int64_t threads, bool pdl, int64_t prepushed, int64_t mc2) {
   const int W = int(world);
   TORCH_CHECK(!prepushed || ((mode == 1 || mode == 2) && !in_bf16 && planes == 1),
               "pik lamport: a prepushed wire is the one- or two-shot fp32 node wire");
+  TORCH_CHECK(prepushed >= 0 && prepushed <= 2, "pik lamport: prepushed is 0, 1 or 2");
   TORCH_CHECK(W >= 2 && W <= kMaxWorld && (W & (W - 1)) == 0, "pik lamport: world must be a power of two in [2, 16]");
   TORCH_CHECK(mode >= 0 && mode <= 2, "pik lamport: mode must be 0..2");
   TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.numel() == M * N, "out must be a contiguous [M, N]");
@@ -779,6 +796,9 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
     a.eps = float(eps);
   }
   a.out = reinterpret_cast<char*>(out.data_ptr());
+  TORCH_CHECK(mc2 == 0 || (epi == EPI_ADD_RMS && mode == 2 && mc2 % 16 == 0),
+              "pik lamport: the multicast h broadcast is the two-shot add+RMSNorm path");
+  a.mc2 = reinterpret_cast<char*>(mc2);
   a.M = M;
   a.N = N;
   a.plane_stride = plane_stride;
@@ -786,7 +806,7 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
   a.gen2 = gen2;
   a.rank = int(rank);
   a.mode = int(mode);
-  a.prepushed = prepushed ? 1 : 0;
+  a.prepushed = int(prepushed);
   if (M == 0 && mode == 0) return;
   const at::cuda::OptionalCUDAGuard guard(out.device());
   cudaStream_t s = at::cuda::getCurrentCUDAStream();
@@ -809,6 +829,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("out"), py::arg("y"), py::arg("M"), py::arg("N"), py::arg("plane_stride"), py::arg("gen1"),
         py::arg("gen2"), py::arg("rank"), py::arg("world"), py::arg("mode"), py::arg("planes"), py::arg("in_bf16"),
         py::arg("norm_mode"), py::arg("eps"), py::arg("blocks"), py::arg("threads"), py::arg("pdl"),
-        py::arg("prepushed") = false);
+        py::arg("prepushed") = 0, py::arg("mc2") = 0);
   m.def("wire_slot_bytes", &pik_lamport::wire_slot_bytes);
 }

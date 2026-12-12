@@ -111,7 +111,16 @@
   X(sw_64x128_s4_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 1, 4)                \
   X(sw_64x128_s6_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 1, 6)
 
-#define ISOEXEC_MM_SM90_NTU 17
+// depth-2 fold (four segments per CTA: pik's m = 4 at TP2), fp32 node: the 4-leaf node in one pass without the
+// depth-3 configurations' third parked fragment (registers) and without the pair plan's workspace round trip
+#define ISOEXEC_MM_SM90_TU17(X)                                               \
+  X(ws_64x128_t2_f32, 64, 128, 1, 1, WS, float, 1, 2, 0, 0)                   \
+  X(pp_64x128_t2_f32, 64, 128, 1, 1, PP, float, 1, 2, 0, 0)                   \
+  X(co_128x128_t2_f32, 128, 128, 1, 1, CO, float, 1, 2, 0, 0)                 \
+  X(co_128x64_t2_f32, 128, 64, 1, 1, CO, float, 1, 2, 0, 0)                   \
+  X(pp_64x64_t2_f32, 64, 64, 1, 1, PP, float, 1, 2, 0, 0)
+
+#define ISOEXEC_MM_SM90_NTU 18
 
 // Push variants (Gemm kPush: the row-parallel reduction's wire routed from the epilogue, mm_sm90_push.cuh) of
 // the fp32 node configurations the decode node plans pick (ops.choose_node_config at the RL sites, TP 2/4/8,
@@ -151,18 +160,20 @@
   X(swpp_64x32_t3_f32, 64, 32, 1, 1, PP, float, 1, 3, 1, 0)                   \
   X(swco_128x32_t3_f32, 128, 32, 1, 1, CO, float, 1, 3, 1, 0)
 
-#define ISOEXEC_MM_SM90_NPUSH 5
+#define ISOEXEC_MM_SM90_PUSH5(X) ISOEXEC_MM_SM90_TU17(X)
+
+#define ISOEXEC_MM_SM90_NPUSH 6
 
 #define ISOEXEC_MM_SM90_PUSH_ALL(X)                                                                 \
   ISOEXEC_MM_SM90_PUSH0(X) ISOEXEC_MM_SM90_PUSH1(X) ISOEXEC_MM_SM90_PUSH2(X) ISOEXEC_MM_SM90_PUSH3(X) \
-  ISOEXEC_MM_SM90_PUSH4(X)
+  ISOEXEC_MM_SM90_PUSH4(X) ISOEXEC_MM_SM90_PUSH5(X)
 
 #define ISOEXEC_MM_SM90_ALL(X)                                   \
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \
   ISOEXEC_MM_SM90_TU8(X) ISOEXEC_MM_SM90_TU9(X) ISOEXEC_MM_SM90_TU10(X) ISOEXEC_MM_SM90_TU11(X) \
   ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X) \
-  ISOEXEC_MM_SM90_TU16(X)
+  ISOEXEC_MM_SM90_TU16(X) ISOEXEC_MM_SM90_TU17(X)
 
 #define ISOEXEC_MM_SM90_KS_WS cutlass::gemm::KernelTmaWarpSpecialized
 #define ISOEXEC_MM_SM90_ES_WS cutlass::epilogue::TmaWarpSpecialized

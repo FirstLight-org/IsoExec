@@ -122,8 +122,15 @@ def test_epilogue_is_rms_fwd_program():
 
 def test_nothing_touches_memory_before_griddepcontrol_wait():
     body = CODE[CODE.index("lamport_kernel(const __grid_constant__ Args a) {"):]
-    first = [ln.strip() for ln in body.splitlines()[1:4] if ln.strip()]
-    assert first[0].startswith("using K =") and first[1] == "pdl_wait();"
+    code = [ln.strip() for ln in body.splitlines()[1:12] if ln.strip() and not ln.strip().startswith("//")]
+    assert code[0].startswith("using K =")
+    # the wait is the first statement, except for the EARLY prepushed add+RMSNorm consumer (prepushed == 2), whose
+    # protocol phase reads only strong-stored wire slots and the control words, and which waits before norm_all,
+    # its first write of an output tensor
+    assert code[1] == "const bool early = EPI == EPI_ADD_RMS && a.prepushed == 2 && a.mode != 0;"
+    assert code[2] == "if (!early) pdl_wait();"
+    assert "    if (early) pdl_wait();\n    K::norm_all(a, r2);" in body
+    assert body.count("pdl_wait();") == 2
     assert "griddepcontrol.wait;" in CODE and "griddepcontrol.launch_dependents;" in CODE
 
 

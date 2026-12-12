@@ -133,11 +133,14 @@ __global__ void combine_push_kernel(const float* __restrict__ p, float* __restri
     }
     const int64_t row = e2 / N, col = e2 % N;  // N % 2 == 0: a pair never straddles a row
     const int owner = int(row & (W - 1));
-    if (pa.oneshot || owner == pa.rank) {
+    const uint32_t u0 = push_desentinel(__float_as_uint(r[0])), u1 = push_desentinel(__float_as_uint(r[1]));
+    if (pa.own_slot) {
+      if (pa.oneshot || owner == pa.rank)
+        push_st2(pa.recv[pa.rank] + base + (((pa.oneshot ? row : row >> pa.log2_world) * N + col) << 2), u0, u1);
+    } else if (pa.oneshot || owner == pa.rank) {
       out[e2] = r[0];
       out[e2 + 1] = r[1];
     }
-    const uint32_t u0 = push_desentinel(__float_as_uint(r[0])), u1 = push_desentinel(__float_as_uint(r[1]));
     if (pa.oneshot) {
       for (int p = 0; p < W; ++p)
         if (p != pa.rank) push_st2(pa.recv[p] + base + ((row * N + col) << 2), u0, u1);
@@ -228,7 +231,8 @@ static PushArgs make_push(std::vector<int64_t> const& recv, torch::Tensor const&
   int lw = 0;
   while ((1 << lw) < W) ++lw;
   pa.log2_world = lw;
-  pa.oneshot = oneshot ? 1 : 0;
+  pa.oneshot = (oneshot & 1) ? 1 : 0;  // `oneshot` carries flags: bit 0 one-shot, bit 1 own rows to the own slot
+  pa.own_slot = (oneshot & 2) ? 1 : 0;
   return pa;
 }
 
@@ -286,10 +290,11 @@ static void combine_push(torch::Tensor const& p, torch::Tensor& out, int64_t S, 
   lc.numAttrs = 1;
   cudaError_t e;
   switch (S) {
+    case 1: e = cudaLaunchKernelEx(&lc, combine_push_kernel<1>, P, O, M, N, M * N, pa); break;
     case 2: e = cudaLaunchKernelEx(&lc, combine_push_kernel<2>, P, O, M, N, M * N, pa); break;
     case 4: e = cudaLaunchKernelEx(&lc, combine_push_kernel<4>, P, O, M, N, M * N, pa); break;
     case 8: e = cudaLaunchKernelEx(&lc, combine_push_kernel<8>, P, O, M, N, M * N, pa); break;
-    default: TORCH_CHECK(false, "combine_push: S must be 2, 4 or 8, not ", S);
+    default: TORCH_CHECK(false, "combine_push: S must be 1, 2, 4 or 8, not ", S);
   }
   TORCH_CHECK(e == cudaSuccess, "combine_push launch: ", cudaGetErrorString(e));
 }

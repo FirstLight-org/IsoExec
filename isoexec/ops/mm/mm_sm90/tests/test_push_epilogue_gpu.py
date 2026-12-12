@@ -29,7 +29,7 @@ def _slot(M, N, W, oneshot=0):
     return -(-(rows * N * 4) // 16) * 16
 
 
-def _run(ops, x, w, leaf_k, W, rank, gen, config=None, oneshot=0):
+def _run(ops, x, w, leaf_k, W, rank, gen, config=None, oneshot=0, own_slot=0):
     M, N = x.shape[0], w.shape[0]
     slot = _slot(M, N, W, oneshot)
     gen1 = W * slot + 64
@@ -38,25 +38,28 @@ def _run(ops, x, w, leaf_k, W, rank, gen, config=None, oneshot=0):
     ctl[0] = 3 * 5 + gen
     out = torch.full((M, N), float("nan"), dtype=torch.float32, device=x.device)
     push = {"recv": [a.data_ptr() for a in areas], "ctl": ctl, "gen1": gen1, "slot": slot, "rank": rank,
-            "oneshot": oneshot}
+            "oneshot": oneshot, "own_slot": own_slot}
     name = ops.leaf_node_push(x, w, leaf_k, out, push, config=config)
     torch.cuda.synchronize()
     return name, out, areas, slot, gen1
 
 
-def _check(ref, out, areas, W, rank, gen, slot, gen1, oneshot=0):
+def _check(ref, out, areas, W, rank, gen, slot, gen1, oneshot=0, own_slot=0):
     M, N = ref.shape
     rb = ref.view(torch.int32)
     rows = torch.arange(M, device=ref.device)
     own = rows % W == rank
     if oneshot:
         own = rows >= 0
-    assert torch.equal(out.view(torch.int32)[own], rb[own]), "own rows differ from the unfused node"
+    if own_slot:
+        assert bool(torch.isnan(out).all()), "own_slot: the local plane must stay untouched"
+    else:
+        assert torch.equal(out.view(torch.int32)[own], rb[own]), "own rows differ from the unfused node"
     wire = torch.where(rb == SENT, torch.full_like(rb, 0x7FFFFFFF), rb)  # the wire's desentinel rule
     for owner in range(W):
         a = areas[owner].view(3, gen1 // 4)
         expect = torch.full_like(a, SENT)
-        if owner != rank:
+        if owner != rank or own_slot:
             mine = wire if oneshot else wire[rows % W == owner]  # rows owner, owner + W, ... in ascending order = li order
             base = (rank * slot) // 4
             expect[gen, base:base + mine.numel()] = mine.reshape(-1)
@@ -90,11 +93,12 @@ def test_push_equals_node(ops, N, K, m, M):
     ops.leaf_node(x, w, leaf_k, ref, leaf_dtype=torch.float32, config=plan)
     for W in (2, 4, 8):
         for rank in sorted({0, W - 1, W // 2}):
-            for oneshot in (0, 1):
+            for oneshot, own_slot in ((0, 0), (1, 0), (0, 1), (1, 1)):
                 gen = (M + rank) % 3
-                name, out, areas, slot, gen1 = _run(ops, x, w, leaf_k, W, rank, gen, config=plan, oneshot=oneshot)
+                name, out, areas, slot, gen1 = _run(ops, x, w, leaf_k, W, rank, gen, config=plan, oneshot=oneshot,
+                                                    own_slot=own_slot)
                 assert name == plan
-                _check(ref, out, areas, W, rank, gen, slot, gen1, oneshot)
+                _check(ref, out, areas, W, rank, gen, slot, gen1, oneshot, own_slot)
 
 
 @pytest.mark.parametrize("name", ["ALL"])
@@ -112,10 +116,10 @@ def test_every_push_config(ops, name):
         w = (torch.randn(N, K, device="cuda") / 8).to(torch.bfloat16)
         ref = torch.empty(M, N, dtype=torch.float32, device="cuda")
         ops.leaf_node(x, w, K // m, ref, leaf_dtype=torch.float32, config=cfg)
-        for W, rank, oneshot in ((8, 3, 0), (2, 1, 0), (2, 0, 1), (4, 2, 1)):
-            got, out, areas, slot, gen1 = _run(ops, x, w, K // m, W, rank, 1, config=cfg, oneshot=oneshot)
+        for W, rank, oneshot, own in ((8, 3, 0, 0), (2, 1, 0, 0), (2, 0, 1, 0), (4, 2, 1, 0), (8, 5, 0, 1), (2, 1, 1, 1)):
+            got, out, areas, slot, gen1 = _run(ops, x, w, K // m, W, rank, 1, config=cfg, oneshot=oneshot, own_slot=own)
             assert got == cfg
-            _check(ref, out, areas, W, rank, 1, slot, gen1, oneshot)
+            _check(ref, out, areas, W, rank, 1, slot, gen1, oneshot, own)
 
 
 def test_sentinel_element_is_canonical_nan(ops):
@@ -131,3 +135,19 @@ def test_sentinel_element_is_canonical_nan(ops):
     ops.leaf_node(x, w, K // 2, ref, leaf_dtype=torch.float32, config=plan)
     _, out, areas, slot, gen1 = _run(ops, x, w, K // 2, 2, 0, 2, config=plan)
     _check(ref, out, areas, 2, 0, 2, slot, gen1)
+
+
+@pytest.mark.parametrize("plan,m,K", [("route:ws_64x64_f32", 1, 512), ("route:co_128x128_t1_f32", 2, 1024),
+                                      ("route:ws_64x128_t2_f32", 4, 3072)])
+def test_route_plan(ops, plan, m, K):
+    """route: the stock-epilogue node GEMM into a workspace, then the S = 1 routing kernel: same layout as push."""
+    M, N = 100, 2048
+    torch.manual_seed(K + m)
+    x = torch.randn(M, K, device="cuda").to(torch.bfloat16)
+    w = (torch.randn(N, K, device="cuda") / 8).to(torch.bfloat16)
+    ref = torch.empty(M, N, dtype=torch.float32, device="cuda")
+    ops.leaf_node(x, w, K // m, ref, leaf_dtype=torch.float32, config=plan[len("route:"):])
+    for W, rank, oneshot, own in ((8, 3, 0, 0), (2, 1, 1, 0), (4, 0, 0, 1)):
+        got, out, areas, slot, gen1 = _run(ops, x, w, K // m, W, rank, 2, config=plan, oneshot=oneshot, own_slot=own)
+        assert got == plan
+        _check(ref, out, areas, W, rank, 2, slot, gen1, oneshot, own)

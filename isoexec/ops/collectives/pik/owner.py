@@ -752,6 +752,13 @@ class _LamportBuffers:
             self._keep.append((t, h))
             ptrs.append(p)
         self.recv1, self.recv2 = ptrs
+        mcs = []
+        for _, h in self._keep:
+            try:
+                mcs.append(int(getattr(h, "multicast_ptr", 0) or 0))
+            except Exception:  # noqa: BLE001 -- no multicast object: unicast pushes
+                mcs.append(0)
+        self.mc1, self.mc2 = mcs  # NVLS multicast addresses of recv1 / recv2 (0: none); group-agreed before use
         self._keep[0][1].barrier()  # every rank's sentinel fill landed before any first push
         if not all(x % 16 == 0 for p in ptrs for x in p):
             raise RuntimeError("symmetric buffers must be 16-byte aligned")
@@ -831,6 +838,8 @@ def lamport_state(st, group, device):
             bufs = None
     cfg = _LamportCfg(on, on and bool(rows[0][1]), gen_bytes, min(r[5] for r in rows), oneshot_bytes,
                       bool(rows[0][4]), bufs)
+    # NVLS multicast of recv2 (the fused path's two-shot h broadcast): usable only if every rank has one.
+    cfg.mc2 = bool(on and _ar._agree(getattr(bufs, "mc2", 0) != 0, group, device))
     st.lamport = cfg
     if on:
         _say(f"[ISOEXEC-PIK] owner Lamport all-reduce ENABLED for group {_group_key(group)} (world={world}, "
@@ -1154,8 +1163,21 @@ def _fused_class(cfg, plan, planes, wdt, M, N, m_leaves, x2, k_full, tp_size):
         return None
     if name is None:
         return None
-    return {"key": ("rpfused", world, name, mode, cfg.pdl), "plan": name, "slot": slot, "mode": mode,
-            "leaf_k": plan.leaf_k(k_full)}
+    early = int(cfg.pdl and _env_on(ENV_RP_FUSED_EARLY, "0"))
+    mc = int(mode == 2 and getattr(cfg, "mc2", False) and _env_on(ENV_RP_FUSED_MC, "1"))
+    return {"key": ("rpfused", world, name, mode, cfg.pdl, early, mc), "plan": name, "slot": slot, "mode": mode,
+            "early": early, "mc": mc, "leaf_k": plan.leaf_k(k_full)}
+
+
+# Two-shot h broadcast through the NVLS multicast address of recv2: one multimem.st per h vector instead of W
+# unicast stores (a pure store to every rank's copy; no reduction in the switch, same bits).
+ENV_RP_FUSED_MC = "ISOEXEC_PIK_RP_FUSED_MC"
+
+
+# EARLY consumer: K1 also routes this rank's own rows into its own wire slot (strong stores), so K2 reads nothing
+# K1 writes weakly and runs its protocol phase (owned reduction, h broadcast, re-arm) while K1 drains; its
+# griddepcontrol.wait moves to just before the first output-tensor write (owner_lamport.cu prepushed == 2).
+ENV_RP_FUSED_EARLY = "ISOEXEC_PIK_RP_FUSED_EARLY"
 
 
 ENV_RP_FUSED_MODE = "ISOEXEC_PIK_RP_FUSED_MODE"  # "1" / "2" force one- / two-shot (tuning); default: the rule
@@ -1186,7 +1208,7 @@ def _fused_produce(cfg, fz, x2, w, out0):
     fence(x2.device)  # collectives on a comm lane retire first: one collective at a time per group
     b = cfg.bufs
     push = {"recv": b.recv1, "ctl": b.ctl, "gen1": b.gen1, "slot": fz["slot"], "rank": b.rank,
-            "oneshot": int(fz["mode"] == 1)}
+            "oneshot": int(fz["mode"] == 1), "own_slot": fz["early"]}
     return sm90.leaf_node_push(x2, w, fz["leaf_k"], out0, push, config=fz["plan"])
 
 
@@ -1194,22 +1216,37 @@ def _fused_k2(p, x, residual, weight, eps, norm_mode, fusable):
     """K2 (prepushed two-shot Lamport): (y, h) with the norm fused, or (None, root-in-x) without."""
     cfg, staged = p["cfg"], p["staged"]
     fmode = p["fz"]["mode"]
+    pre = 2 if p["fz"]["early"] else 1
     b = cfg.bufs
+    mc2 = b.mc2 if p["fz"]["mc"] else 0
     planes, M, N = staged.shape
-    grid = _lamport_grid(cfg, fmode, M, N, planes, b.world)
+    grid = _fused_grid(cfg, fmode, M, N, planes, b.world, staged.device)
     if fusable:
         h = torch.empty_like(x)
         y = torch.empty_like(x)
         _lext().lamport_allreduce(
             [staged.data_ptr()], b.recv1, b.recv2, b.ctl, residual, weight, h, y, M, N, M * N, b.gen1, b.gen2,
-            b.rank, b.world, fmode, 1, False, int(norm_mode), float(eps), grid, _LAMPORT_THREADS, cfg.pdl, True)
+            b.rank, b.world, fmode, 1, False, int(norm_mode), float(eps), grid, _LAMPORT_THREADS, cfg.pdl, pre, mc2)
         FUSED_COUNTS["norm"] += 1
         return y, h
     _lext().lamport_allreduce(
         [staged.data_ptr()], b.recv1, b.recv2, b.ctl, None, None, x, None, M, N, M * N, b.gen1, b.gen2, b.rank,
-        b.world, fmode, 1, False, 0, 0.0, grid, _LAMPORT_THREADS, cfg.pdl, True)
+        b.world, fmode, 1, False, 0, 0.0, grid, _LAMPORT_THREADS, cfg.pdl, pre)
     FUSED_COUNTS["root"] += 1
     return None, x
+
+
+def _fused_grid(cfg, mode, M, N, planes, world, device) -> int:
+    """K2's grid: the Lamport rule, but up to every SM (the fused pair runs alone on the stream; the half-SM cap
+    of the plain path leaves room for concurrent communication kernels that this position never has).
+    Rank-uniform: shapes, the agreed config and the SM count (one device model per group)."""
+    cap = _env_int("ISOEXEC_PIK_RP_FUSED_BLOCKS_EXP", 0)
+    if not cap:
+        return _lamport_grid(cfg, mode, M, N, planes, world)
+    own = M if mode == 1 else -(-M // world)
+    rows = max(own, M - own if mode == 2 else 0)
+    push = -(-(M * planes * (N // 8)) // _LAMPORT_THREADS)
+    return max(1, min(cap, _sm_count(device), max(rows, push, 8)))
 
 
 def _norm_operands(x, residual, weight, impl):

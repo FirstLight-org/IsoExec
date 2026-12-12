@@ -107,7 +107,7 @@ def worker(rank, world, port, args):
         kl = K // world
         return x[:, rank * kl:(rank + 1) * kl].contiguous(), w[:, rank * kl:(rank + 1) * kl].contiguous()
 
-    def pair(xs, ws, K, r, g, *, impl="sm90_add_rms_v1", pre_us=0.0, mid_us=0.0, handoff=None):
+    def pair(xs, ws, K, r, g, *, impl="sm90_add_rms_v2", pre_us=0.0, mid_us=0.0, handoff=None):
         handoff = handoff or owner.RootHandoff("fused-battery")
         _sleep_us(pre_us)
         x = owner.row_parallel_deferred(xs, ws, None, plan=plan, tp_size=world, tp_rank=rank, k_full=K,

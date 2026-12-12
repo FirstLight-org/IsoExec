@@ -1046,6 +1046,30 @@ FLAGS: List[Flag] = [
         "of a TP group must take the same class, so it is compared across processes.",
     ),
     Flag(
+        "ISOEXEC_PIK_RP_FUSED_EARLY",
+        "0",
+        ("both",),
+        "fused row-parallel reduction: early-polling consumer (the producer also routes its own rows into its own "
+        "wire slot; the Lamport add+RMSNorm runs its protocol phase before the producer completes); 0 = off",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: the same owned reduction, tree and rounding (the own operand is read from the own wire "
+        "slot instead of the local plane: identical bits, see owner_lamport.cu). Every rank of a TP group must take "
+        "the same class, so it is compared across processes.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_RP_FUSED_MC",
+        "1",
+        ("both",),
+        "fused row-parallel reduction: two-shot h broadcast through the NVLS multicast address of the Lamport root "
+        "area (one multimem.st per vector) when every rank of the group has one; 0 = unicast stores",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: a multicast STORE of the owner's finished h vector (nothing is reduced in the switch), the "
+        "same bytes the unicast stores write. Every rank of a TP group must take the same class, so it is compared "
+        "across processes.",
+    ),
+    Flag(
         "ISOEXEC_PIK_RP_FUSED_MODE",
         "",
         ("both",),
@@ -1693,6 +1717,8 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_P2P",
     "ISOEXEC_PIK_RP_FUSED",
     "ISOEXEC_PIK_RP_FUSED_MODE",
+    "ISOEXEC_PIK_RP_FUSED_EARLY",
+    "ISOEXEC_PIK_RP_FUSED_MC",
     "ISOEXEC_SHARD_SAMPLER",
     "ISOEXEC_TARGET_BATCH",
     "ISOEXEC_TRAINER_BUCKET_PACK",

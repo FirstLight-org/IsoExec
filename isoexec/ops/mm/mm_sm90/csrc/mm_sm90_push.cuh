@@ -42,6 +42,8 @@ struct PushArgs {
   int rank;
   int log2_world;
   int oneshot;  // 0: two-shot (row r to its owner r % W only); 1: one-shot (every row to every peer, li = row)
+  int own_slot;  // 1: this rank's own rows go to its OWN wire slot (strong stores) instead of the local plane --
+                 // the early consumer (owner_lamport.cu prepushed == 2) polls them before this grid completes
 };
 
 __device__ __forceinline__ void push_pdl_wait() {
@@ -149,7 +151,13 @@ class PushEpilogue {
     // local row index row.
     auto one = [&](int row, int col, float v) {
       const int owner = row & (W - 1);
-      if (pa.oneshot || owner == pa.rank) params.ptr_D[int64_t(row) * params.ldd + col] = v;
+      if (pa.own_slot) {
+        if (pa.oneshot || owner == pa.rank)
+          push_st1(pa.recv[pa.rank] + base + ((int64_t(pa.oneshot ? row : row >> pa.log2_world) * cols + col) << 2),
+                   push_desentinel(__float_as_uint(v)));
+      } else if (pa.oneshot || owner == pa.rank) {
+        params.ptr_D[int64_t(row) * params.ldd + col] = v;
+      }
       if (pa.oneshot) {
         const int64_t off = base + ((int64_t(row) * cols + col) << 2);
         for (int p = 0; p < W; ++p)
@@ -161,10 +169,15 @@ class PushEpilogue {
     };
     auto four = [&](int row, int col, float v0, float v1, float v2, float v3) {
       const int owner = row & (W - 1);
-      if (pa.oneshot || owner == pa.rank)
-        *reinterpret_cast<float4*>(params.ptr_D + int64_t(row) * params.ldd + col) = make_float4(v0, v1, v2, v3);
       const uint32_t u0 = push_desentinel(__float_as_uint(v0)), u1 = push_desentinel(__float_as_uint(v1));
       const uint32_t u2 = push_desentinel(__float_as_uint(v2)), u3 = push_desentinel(__float_as_uint(v3));
+      if (pa.own_slot) {
+        if (pa.oneshot || owner == pa.rank)
+          push_st4(pa.recv[pa.rank] + base + ((int64_t(pa.oneshot ? row : row >> pa.log2_world) * cols + col) << 2),
+                   u0, u1, u2, u3);
+      } else if (pa.oneshot || owner == pa.rank) {
+        *reinterpret_cast<float4*>(params.ptr_D + int64_t(row) * params.ldd + col) = make_float4(v0, v1, v2, v3);
+      }
       if (pa.oneshot) {
         const int64_t off = base + ((int64_t(row) * cols + col) << 2);
         for (int p = 0; p < W; ++p)
