@@ -130,7 +130,7 @@ def _worker(rank, world, port, out_q):
             torch.cuda.synchronize()
             if not inf:
                 rs_got[i] = got.clone()      # by step: a shape can repeat with other operands
-            want_rs = int(M >= 2048 and world != 2)   # the overlapped RS form is refused at W = 2 (rp_chunk GUARD)
+            want_rs = int(M >= 2048)
             if tuple(got.shape) != tuple(mine.shape) or not torch.equal(_bits(got), _bits(mine)) or used != want_rs:
                 bad = int((_bits(got) != _bits(mine)).sum()) if got.shape == mine.shape else -1
                 fails.append(f"RS M={M} N={N} K={K} inf={inf}: {bad} differing, shape {tuple(got.shape)}, used {used}")
