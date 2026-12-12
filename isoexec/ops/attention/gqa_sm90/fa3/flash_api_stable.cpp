@@ -11,6 +11,8 @@
 #include "tile_size.h"
 #include "heuristics.h"
 #include "cuda_check.h"
+#include <cfloat>
+#include <cmath>
 
 #include <torch/csrc/stable/tensor.h>
 #include <torch/csrc/stable/library.h>
@@ -742,6 +744,20 @@ mha_fwd_get_scheduler_metadata(
 // h: num_heads
 // h_k: num_heads_k
 // d: head_size
+// IsoExec: the scale domain. The kernels use fl32(scale) and scale_log2 = fl32(double(fl32(scale)) * log2(e))
+// (mainloop_fwd_sm90_tma_gmma_ws.hpp) under --use_fast_math (FTZ). A binary64 scale that is positive but
+// rounds to an FP32 zero or subnormal (e.g. 2^-150) makes scale_log2 +0, and a masked score of -inf times +0
+// is NaN in the probabilities; an overflowing scale makes scale_log2 +inf. Both leave the region's
+// domain, so they are refused here, where every forward and backward call passes.
+static void isoexec_check_scale(double softmax_scale) {
+    float const s32 = float(softmax_scale);
+    float const log2_s32 = float(double(s32) * M_LOG2E);
+    STD_TORCH_CHECK(std::isfinite(softmax_scale) && std::isfinite(s32) && s32 >= FLT_MIN
+                    && std::isfinite(log2_s32) && log2_s32 >= FLT_MIN,
+                    "isoexec_gqa_sm90: softmax_scale must be positive with a finite, normal FP32 value and FP32 "
+                    "scale*log2(e) (got " + std::to_string(softmax_scale) + ")");
+}
+
 std::tuple<Tensor, Tensor, Tensor, Tensor>
 mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
         Tensor k,  // (b_k, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k or (num_pages, page_size, h_k, d) if there is page_table.
@@ -846,6 +862,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     if (softmax_scale_.has_value()) {
         softmax_scale = softmax_scale_.value();
     }
+    isoexec_check_scale(softmax_scale);
     if (!kv_batch_idx_.has_value()) {
         STD_TORCH_CHECK(batch_size == batch_size_k, "batch_size must be equal to batch_size_k");
     }
@@ -1092,24 +1109,25 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     params.seg_tokens = 0;
     params.seg_fold_n_blocks = 0;
     params.seg_fold_scratch = nullptr;
+    params.seg_fold_slots = 1;
     // The segment split's execution paths, one numerical program (seg_merge.h): FOLD, the saturated path
     // (the unsplit kernel; each work tile walks its segments and folds them in an L2-resident per-CTA
     // slot); SPLIT (one work tile per segment, partials, seg_combine.cu); HYBRID (the split kernel; the
     // prepare kernel splits a sequence iff a folded tile of it would exceed the per-SM share of the
     // launch, else its tiles fold; flash_prepare_scheduler.cu). The low bits of -num_splits pick one
-    // (SEG is a multiple of 640, so they are free): 0 auto, 1 split, 2 fold, 3 hybrid.
+    // (SEG is whole KV tiles, a multiple of 16 keys, so they are free): 0 auto, 1 split, 2 fold, 3 hybrid.
     params.seg_split_policy = 0;
     params.seg_split_flags = nullptr;
     int seg_path = 0;
-    Tensor seg_fold_scratch, seg_split_flags;
+    Tensor seg_fold_scratch, seg_split_flags, seg_tile_list;
     int* seg_ws_meta = nullptr;
     int64_t seg_ws_meta_size = 0;
     float* seg_ws_partials = nullptr;
     if (isoexec_seg_mode) {
-        seg_path = int(-num_splits) % 640;
+        seg_path = int(-num_splits) % 16;
         STD_TORCH_CHECK(seg_path <= 3, "isoexec_gqa_sm90: num_splits = -(SEG + path), path 0 (auto), 1 (split), 2 (fold) or 3 (hybrid)");
         int const seg_tokens = int(-num_splits) - seg_path;
-        STD_TORCH_CHECK(seg_tokens > 0 && seg_tokens % 640 == 0, "isoexec_gqa_sm90: SEG must be a positive multiple of 640");
+        STD_TORCH_CHECK(seg_tokens > 0 && seg_tokens % 16 == 0, "isoexec_gqa_sm90: SEG must be a positive multiple of 16");
         STD_TORCH_CHECK(is_varlen_q, "isoexec_gqa_sm90: the segment split needs cu_seqlens_q (varlen)");
         STD_TORCH_CHECK(!params.is_local && !leftpad_k_.has_value() && !k_new_.has_value() && params.softcap == 0.f
                         && q_type == torch::headeronly::ScalarType::BFloat16,
@@ -1128,14 +1146,18 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         int const qhead_per_khead = params.h / params.h_k;
         bool const seg_path_auto = seg_path == 0;
         if (seg_path == 0) {
-            // Every sequence decode-like (its queries fit one m-block) and one work tile per SM without
-            // splitting -> FOLD (no prepare/combine work); otherwise HYBRID, which decides per sequence
-            // on the device. Either way the same bits; this is speed only.
+            // Decode-like launches (every sequence's queries fit one m-block): FOLD once saturated, else SPLIT;
+            // otherwise HYBRID, which decides per sequence on the device. Either way the same bits; this is
+            // speed only. Measured (H100, 132 SMs, Qwen3.5-35B TP8 decode, 1000..10000 keys, recipe v3: the
+            // fold runs in the Split instantiation): split wins or ties up to b * h_k = 320 (fold/hybrid lose
+            // up to 10% at 256..320), the fold wins by ~1% from 384 on -> 2.9 work tiles per SM.
             bool const all_decode_like = long(seqlen_q) * qhead_per_khead <= kBlockM;
-            bool const saturated = long(params.b) * params.h_k >= long(0.8f * params.num_sm);
-            seg_path = all_decode_like && saturated ? 2 : 3;
+            bool const saturated = long(params.b) * params.h_k >= long(2.9f * params.num_sm);
+            seg_path = all_decode_like ? (saturated ? 2 : 1) : 3;
         }
-        int64_t const n_fold_scratch = int64_t(params.num_sm) * kBlockM * (head_size_v + 8);
+        // The fold path keeps tree_slots(n_seg) states per CTA (seg_merge.h adjacent tree: 1 for n_seg <= 2).
+        int const fold_slots = n_seg <= 2 ? 1 : 32 - __builtin_clz(unsigned(n_seg));
+        int64_t const n_fold_scratch = int64_t(params.num_sm) * kBlockM * (head_size_v + 8) * fold_slots;
         int64_t const n_partials = int64_t(n_seg) * num_heads * total_q * (head_size_v + 1);
         if (seg_ws_base != nullptr) {
             // The scheduler metadata (<= 4 vectors of round4(b) ints + the semaphore), the per-sequence
@@ -1155,19 +1177,42 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
                 seg_path = 2;
             }
         }
-        if (n_seg > 1 && seg_path != 2) {
+        if (n_seg > 1 && seg_ws_base == nullptr && seg_path_auto && seg_path != 2 && n_partials > (int64_t(1) << 28)) {
+            // Without a workspace the split partials would be allocated for every row (FA3's accumulator layout):
+            // past 1 GiB (e.g. a long packed trainer batch cut into many segments) auto folds instead -- the same
+            // bits, no partials.
+            seg_path = 2;
+        }
+        if (n_seg > 1) {
+            // Every multi-segment call runs the Split instantiation (only it walks and folds segments):
+            // policy 0 SPLIT, 1 HYBRID, 2 FOLD (no sequence split: no partials, no combine).
             params.num_splits = n_seg;
-            params.seg_split_policy = seg_path == 3 ? 1 : 0;
+            params.seg_split_policy = seg_path == 3 ? 1 : seg_path == 2 ? 2 : 0;
             if (seg_ws_base == nullptr) {
                 seg_split_flags = torch::stable::new_empty(q, {int64_t(params.b)}, std::make_optional(torch::headeronly::ScalarType::Int));
                 params.seg_split_flags = static_cast<int*>(seg_split_flags.data_ptr());
-            } else {
+            } else if (seg_path != 2) {
                 seg_ws_partials = seg_ws_take(n_partials);
+            }
+            // The LPT tile list (flash.h seg_tile_list; speed only): a one-CTA prepare (<= 992 sequences) over
+            // decode-like sequences. Its pairs are bounded by b * h * n_seg (h query heads >= scheduler heads).
+            int64_t const tile_cap = int64_t(params.b) * num_heads * n_seg;
+            int64_t const n_list = 2 + 2 * tile_cap;
+            if (params.b <= 992 && seqlen_q * qhead_per_khead <= kBlockM && tile_cap < (1 << 30)) {
+                if (seg_ws_base == nullptr) {
+                    seg_tile_list = torch::stable::new_empty(q, {n_list}, std::make_optional(torch::headeronly::ScalarType::Int));
+                    params.seg_tile_list = static_cast<int*>(seg_tile_list.data_ptr());
+                    params.seg_tile_cap = int(tile_cap);
+                } else if (seg_ws_left() >= n_list) {
+                    params.seg_tile_list = reinterpret_cast<int*>(seg_ws_take(n_list));
+                    params.seg_tile_cap = int(tile_cap);
+                }
             }
         }
         // Any work tile spanning more than one segment walks and folds them (one segment: upstream's
         // program exactly): every tile of the FOLD path, the folded sequences of HYBRID.
         params.seg_fold_n_blocks = params.seg_n_blocks;
+        params.seg_fold_slots = fold_slots;
         if (n_seg > 1 && seg_path != 1 && seg_ws_base == nullptr) {
             seg_fold_scratch = torch::stable::new_empty(q, {n_fold_scratch}, std::make_optional(torch::headeronly::ScalarType::Float));
             params.seg_fold_scratch = seg_fold_scratch.data_ptr();
@@ -1287,7 +1332,13 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
 
     Tensor out_accum, softmax_lse_accum;
     auto outaccum_type = torch::headeronly::ScalarType::Float;
-    if (params.num_splits > 1) {
+    // FOLD (segment policy 2) writes every row directly: no partials.
+    bool const seg_fold_all = params.seg_n_blocks > 0 && params.seg_split_policy == 2;
+    if (params.num_splits > 1 && seg_fold_all) {
+        params.is_fp32 = false;
+        params.oaccum_ptr = nullptr;
+        params.softmax_lseaccum_ptr = nullptr;
+    } else if (params.num_splits > 1) {
         STD_TORCH_CHECK(params.num_splits <= 256, "num_splits > 256 not supported");
         if (!is_varlen_q) {
             out_accum = torch::stable::new_empty(q, {params.num_splits, batch_size, num_heads, seqlen_q, head_size_v}, std::make_optional(outaccum_type));
@@ -1394,7 +1445,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
             // }
             // IsoExec: fold the segment partials (seg_combine.cu). The varlen prepare kernel zeroes the
             // scheduler semaphore on every call, so nothing else needs resetting here.
-            run_isoexec_seg_combine(params, stream);
+            if (!seg_fold_all) { run_isoexec_seg_combine(params, stream); }
         } else if (scheduler_needs_semaphore && params.skip_scheduler_metadata_computation) {
             // need to zero out the semaphore in this case
             auto slice = torch::stable::narrow(tile_count_semaphore, 0, params.tile_count_semaphore_offset, 1);
@@ -1568,6 +1619,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     if (softmax_scale_.has_value()) {
         softmax_scale = softmax_scale_.value();
     }
+    isoexec_check_scale(softmax_scale);
 
     // This needs to go before kBlockM & kBlockN since we rely on the correct window_size and is_causal to set kBlockM
     if (window_size_left >= seqlen_k - 1) { window_size_left = -1; }
@@ -1580,7 +1632,19 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     int const arch = dprops->major * 10 + dprops->minor;
     int const head_size_rounded = round_up_headdim(std::max(head_size, head_size_v));
     int const head_size_v_rounded = head_size_rounded;
-    STD_TORCH_CHECK(!deterministic || head_size_rounded < 256, "Deterministic backward not supported for hdim 256.");
+    // IsoExec: a deterministic backward at head dim 256 is IsoExec's atomic-free two-pass kernel
+    // (flash_bwd_launch_template.h run_iso_bwd): causal self-attention, no softcap, equal query / key sequences.
+    bool const iso_det = deterministic && head_size_rounded == 256;
+    if (iso_det) {
+        STD_TORCH_CHECK(is_causal && softcap == 0.0, "isoexec_gqa_sm90: the deterministic head-dim-256 backward serves causal attention without softcap");
+        STD_TORCH_CHECK(head_size == 256 && head_size_v == 256, "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs Q/K and V head dim 256");
+        STD_TORCH_CHECK(q.scalar_type() == torch::headeronly::ScalarType::BFloat16, "isoexec_gqa_sm90: the deterministic head-dim-256 backward serves bf16");
+        bool const vq = cu_seqlens_q_.has_value(), vk = cu_seqlens_k_.has_value();
+        STD_TORCH_CHECK(vq == vk && (!vq || cu_seqlens_q_.value().data_ptr() == cu_seqlens_k_.value().data_ptr()),
+                        "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs self-attention (one cu_seqlens tensor for queries and keys)");
+        STD_TORCH_CHECK(!seqused_q_.has_value() && !seqused_k_.has_value(), "isoexec_gqa_sm90: the deterministic head-dim-256 backward does not take seqused");
+        STD_TORCH_CHECK(vq || q.size(1) == k.size(1), "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs equal query and key lengths");
+    }
     // Very important that these match the kernel configs
     bool const is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
     int const kBlockM_sm90 = head_size_rounded <= 64 ? (is_causal && softcap > 0.0 ? 96 : 128)
@@ -1696,12 +1760,15 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
         softmax_lse_log2 = torch::stable::new_empty(q, {num_heads, total_q_padded_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
     }
     Tensor dq_accum, dk_accum, dv_accum;
-    if (!is_varlen) {
+    if (iso_det) {
+        // the IsoExec kernel accumulates in registers: no fp32 dQ / dK / dV buffers (placeholders for the return)
+        dq_accum = torch::stable::new_empty(q, {1}, std::make_optional(torch::headeronly::ScalarType::Float));
+    } else if (!is_varlen) {
         dq_accum = torch::stable::new_empty(q, {batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
     } else {
         dq_accum = torch::stable::new_empty(q, {num_heads, total_q_padded_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
     }
-    if (num_heads_k != num_heads) {  // MQA / GQA
+    if (num_heads_k != num_heads && !iso_det) {  // MQA / GQA
         if (!is_varlen) {
             dk_accum = torch::stable::new_empty(q, {batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
             dk_accum = torch::stable::fill_(dk_accum, 0.0);
@@ -1729,8 +1796,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
                      seqused_q_.has_value() ? seqused_q_.value().data_ptr() : nullptr,
                      seqused_k_.has_value() ? seqused_k_.value().data_ptr() : nullptr,
                      dq_accum.data_ptr(),
-                     num_heads_k != num_heads ? dk_accum.data_ptr() : nullptr,
-                     num_heads_k != num_heads ? dv_accum.data_ptr() : nullptr,
+                     num_heads_k != num_heads && !iso_det ? dk_accum.data_ptr() : nullptr,
+                     num_heads_k != num_heads && !iso_det ? dv_accum.data_ptr() : nullptr,
                      softmax_lse.data_ptr(),
                      softmax_d.data_ptr(),
                      /*p_dropout=*/0.f,
@@ -1753,7 +1820,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     Tensor dq_semaphore = torch::stable::new_empty(q, {(seqlen_q + kBlockM - 1) / kBlockM, batch_size, num_heads}, std::make_optional(torch::headeronly::ScalarType::Int));
     params.dq_semaphore = static_cast<int*>(dq_semaphore.data_ptr());
     Tensor dk_semaphore, dv_semaphore;
-    if (num_heads_k != num_heads && params.deterministic) {
+    if (num_heads_k != num_heads && params.deterministic && !iso_det) {
         // TODO: maybe also zero'ed out dk_semaphore and dv_semaphore in the backward preprocess kernel
         dk_semaphore = torch::stable::new_zeros(q, {(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, std::make_optional(torch::headeronly::ScalarType::Int));
         dv_semaphore = torch::stable::new_zeros(q, {(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, std::make_optional(torch::headeronly::ScalarType::Int));

@@ -61,8 +61,9 @@ def test_backward_is_run_to_run_deterministic_where_fa3_has_a_deterministic_kern
 
 
 def test_head_dim_256_backward_under_required_determinism(policy):
-    """FA3 has no deterministic backward at 256: a process that requires determinism gets torch's FA2
-    deterministic backward (bit-repeatable), FA3's atomic kernel otherwise; d != dv is refused."""
+    """FA3 has no deterministic backward at 256: a process that requires determinism gets IsoExec's atomic-free
+    backward (spec.ISO_BWD; bit-repeatable, test_iso_bwd_gpu), FA3's atomic kernel otherwise; a d != dv pair
+    (no IsoExec kernel, no FA2 kernel) is refused."""
     q, k, v, do, cu, m = _inputs(4, 1, 256, seed=6)
     o, lse = policy.varlen_fwd(q, k, v, cu, cu, m, m, 0.0625)
     previous = torch.are_deterministic_algorithms_enabled()

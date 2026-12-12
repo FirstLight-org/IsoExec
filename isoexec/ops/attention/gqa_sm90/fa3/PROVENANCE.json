@@ -4,7 +4,7 @@
     "The file list is the include closure of the translation units in gqa_sm90/_extension.py (SOURCES) under its build profile.",
     "upstream_sha256 records the upstream files the copy was taken from, as citation; it is not compared with an installed or checked-out upstream. vendored_sha256 detects local edits (tests/test_vendor_cpu.py). To update, copy the listed files from upstream at upstream.commit, apply rewrite_rules, and requalify (gqa_sm90/tests/test_ops_gpu.py, test_seam_gpu.py).",
     "LICENSE and AUTHORS are the repository-root files, stored with a .txt suffix so the wheel carries them.",
-    "isoexec_edits lists upstream files IsoExec modified for the segment split (spec.SEG_RECIPE); isoexec_files lists files IsoExec added (upstream_sha256 null). Every other file is byte-identical to upstream except the rewrite rules."
+    "isoexec_edits lists upstream files IsoExec modified for the segment split (spec.SEG_RECIPE) and the deterministic hdim-256 backward (spec.ISO_BWD); isoexec_files lists files IsoExec added (upstream_sha256 null). Every other file is byte-identical to upstream except the rewrite rules."
   ],
   "upstream": {
     "repo": "https://github.com/Dao-AILab/flash-attention",
@@ -58,7 +58,7 @@
     {
       "file": "epilogue_bwd.hpp",
       "upstream_sha256": "d739a90afb7c96bdfba6d8caa3fb3e4a45ac18cca72ab814e3472a89920261db",
-      "vendored_sha256": "d739a90afb7c96bdfba6d8caa3fb3e4a45ac18cca72ab814e3472a89920261db"
+      "vendored_sha256": "6e9c5a64025bf40513cae47de970869fade3b72fca3733c8d6cbfdaf88ce20c2"
     },
     {
       "file": "epilogue_fwd.hpp",
@@ -68,12 +68,12 @@
     {
       "file": "flash.h",
       "upstream_sha256": "767746743ba9b360fa070bd3d003614f6767ca2976c1e4fa2bbe8c7ddc52c92b",
-      "vendored_sha256": "8573994e8301b289495761f80c385b60760957e2430d32df58e69f99e7a46591"
+      "vendored_sha256": "901e56a0dafd913f751ff8ac90066c462a7a10282f913e360628cc1642ba2c71"
     },
     {
       "file": "flash_api_stable.cpp",
       "upstream_sha256": "f4a452ccfb5237abd4288304d6daeab56b818729f7366a8ff037e8227fe41358",
-      "vendored_sha256": "5258bcb8bc4b57633bad678d684da0dd1384a514d8bca659135c3fed46d20012"
+      "vendored_sha256": "68afeade6195f6633543379c72d23cb8307b103409a1c5d8e8e1bcdf5ce5660e"
     },
     {
       "file": "flash_bwd_kernel_sm80.h",
@@ -88,7 +88,7 @@
     {
       "file": "flash_bwd_launch_template.h",
       "upstream_sha256": "4a512cca378eed5d54733bfb177b2c50debed0f7ad79922356640d0feb941ac8",
-      "vendored_sha256": "4a512cca378eed5d54733bfb177b2c50debed0f7ad79922356640d0feb941ac8"
+      "vendored_sha256": "89161611f5672dc1e49532195c2cd716a67963d333fb13aeaa3dda11186c50c4"
     },
     {
       "file": "flash_bwd_postprocess_kernel.h",
@@ -98,7 +98,7 @@
     {
       "file": "flash_bwd_preprocess_kernel.h",
       "upstream_sha256": "b5f3f319f5f080123fbd65afcec6a2c2866bf5aeac25d2e962ea8db08438bbf5",
-      "vendored_sha256": "b5f3f319f5f080123fbd65afcec6a2c2866bf5aeac25d2e962ea8db08438bbf5"
+      "vendored_sha256": "68cc369585e16f67379b86342493be35cf19175e4a3b4fc8c44be68502c62d63"
     },
     {
       "file": "flash_fwd_kernel_sm80.h",
@@ -113,12 +113,12 @@
     {
       "file": "flash_fwd_launch_template.h",
       "upstream_sha256": "c435e8a039cbc4e3eede523cda203773ca6681d1ace4731ae6f063574ebaad8f",
-      "vendored_sha256": "dd0d101ad6bb559f99f33861b920a106b8417b724bc881811adfc18dfbd3d84a"
+      "vendored_sha256": "162326e14fa3abbbc28d4bd3c952678691a127163f2499676790ad76a8719e64"
     },
     {
       "file": "flash_prepare_scheduler.cu",
       "upstream_sha256": "bc45f3f7b43fd92978d5bb05aac4263d4c9666a63f34cf20dbd7b52d14b0e67e",
-      "vendored_sha256": "5efc90a5e73c7b3fe482ed36e3afd941d5ea1d8470c4e636ea5b3220a8e1b9df"
+      "vendored_sha256": "af808844276b76be0fb301a8a14e72a75f9c2bf32652d63b1897d64cab363867"
     },
     {
       "file": "heuristics.h",
@@ -253,7 +253,7 @@
     {
       "file": "mainloop_bwd_sm90_tma_gmma_ws.hpp",
       "upstream_sha256": "f936425b973dad87adaa7a24e88410a99d6a089774470c9dcdaa5d8b9859f4c5",
-      "vendored_sha256": "f936425b973dad87adaa7a24e88410a99d6a089774470c9dcdaa5d8b9859f4c5"
+      "vendored_sha256": "500d0da6a9b9ea5e78a5dd4a55e17e18b225a50f94b3ee3c3f06cd0381bd2d99"
     },
     {
       "file": "mainloop_fwd_sm80.hpp",
@@ -263,7 +263,7 @@
     {
       "file": "mainloop_fwd_sm90_tma_gmma_ws.hpp",
       "upstream_sha256": "4c39acafad4acc8931a873037c223dfc6ecfd1ede3af38c75ef3608acac8afdb",
-      "vendored_sha256": "b5b162b8e461d32dc2769719c4c99b5fa2353842aacc6c4b1a12d33956a01d5b"
+      "vendored_sha256": "cd2964af206ed9495aed29a4c2531cc19e6b44bccc2cf7a61b6ea3ee1485f796"
     },
     {
       "file": "mask.h",
@@ -293,12 +293,12 @@
     {
       "file": "seg_combine.cu",
       "upstream_sha256": null,
-      "vendored_sha256": "82dd30680160317fc78a4b17ae0a28f843e95bc3bbf65e5867a6eb6f79301d77"
+      "vendored_sha256": "c12d1aed88e7e97d2d5eb28f3b4b010d82b995dfe8e10884138f939944d73306"
     },
     {
       "file": "seg_merge.h",
       "upstream_sha256": null,
-      "vendored_sha256": "5aacc48576c5eb940cb449e75dfa480ef283a106384a46a76e158380a7831903"
+      "vendored_sha256": "1600f9b16d134ba56f5550d5c949cc279d356e1c3374f6d5f35e1ac592be4828"
     },
     {
       "file": "seqlen.h",
@@ -323,7 +323,7 @@
     {
       "file": "tile_scheduler.hpp",
       "upstream_sha256": "2c76165f4f41bc861674bcccec6289e6e1593bba0a74c2efa51ebce426bb42d8",
-      "vendored_sha256": "2c76165f4f41bc861674bcccec6289e6e1593bba0a74c2efa51ebce426bb42d8"
+      "vendored_sha256": "923f25e8f81a0f3fb9b48ad9be9c155685cfb9022a575773b399b88a6a23e2fb"
     },
     {
       "file": "tile_size.h",
@@ -343,33 +343,53 @@
     },
     {
       "file": "flash_fwd_launch_template.h",
-      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch"
+      "what": "the mainloop's num_splits slot carries seg_n_blocks when Split; passes the fold width and scratch; round 2: passes seg_tile_list to the tile scheduler; recipe v3: passes seg_fold_slots; recipe v4: Decode64, the one-pass paged hdim-256 decode launch (packed query rows <= 64 per sequence) with one consumer warpgroup (kBlockM 64), the same per-row arithmetic and bits"
     },
     {
       "file": "flash_prepare_scheduler.cu",
-      "what": "a batch's split count is its number of segments (seg_n_blocks > 0), never the occupancy heuristic"
+      "what": "a batch's split count is its number of segments (seg_n_blocks > 0), never the occupancy heuristic; round 2: one-CTA prepare also writes the LPT tile list: (sequence, head, segment) tiles ordered by key blocks, descending (speed only; whole tiles, no numeric change); recipe v3: segment policy 2 (FOLD) gives every sequence one work tile"
     },
     {
       "file": "mainloop_fwd_sm90_tma_gmma_ws.hpp",
-      "what": "segment fold (the saturated path): with seg_n_blocks_fold > 0 the consumer walks a work tile's KV range as fixed logical segments, one FA3 pass each, right-folded per thread through an L2-resident per-CTA slot with seg_merge.h; with 0 it is upstream's single pass"
+      "what": "segment fold: with seg_n_blocks_fold > 0 the consumer of a Split instantiation walks a work tile's KV range as fixed logical segments, one FA3 pass each, merged per thread by seg_merge.h's adjacent tree (recipe v3; v2: right fold) through tree_slots L2-resident per-CTA slots; the tree runs over the tile's own segments (a split leaf: one segment, no slot). Unsplit instantiations compile S = 0: upstream's single pass, no fold code"
     },
     {
       "file": "flash_api_stable.cpp",
-      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64"
+      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover); recipe v3: fold scratch sized by tree_slots(n_seg); recipe v3: tree_slots fold scratch; every multi-segment call runs the Split instantiation (FOLD = policy 2: no partials, no combine); auto: decode-like FOLD from b*h_k >= 2.9 SMs, else SPLIT; others HYBRID; recipe v4: SEG is whole KV tiles (multiple of 16), path code mod 16; unworkspaced auto folds past 1 GiB of partials; deterministic backward at head dim 256: IsoExec's two-pass kernel for causal bf16 self-attention (one cu_seqlens tensor; refused otherwise), no fp32 dQ/dK/dV accumulators or semaphores"
     },
     {
       "file": "flash.h",
-      "what": "Flash_fwd_params.seg_n_blocks / seg_tokens / seg_fold_n_blocks / seg_fold_scratch; declares run_isoexec_seg_combine"
+      "what": "Flash_fwd_params.seg_n_blocks / seg_tokens / seg_fold_n_blocks / seg_fold_scratch; declares run_isoexec_seg_combine; round 2: seg_tile_list / seg_tile_cap: the LPT work list of the split kernel (speed only); recipe v3: seg_fold_slots"
+    },
+    {
+      "file": "tile_scheduler.hpp",
+      "what": "VarlenDynamicPersistentTileScheduler reads the LPT tile list when the prepare kernel wrote one (Split && Prepared); otherwise upstream's batch-major order"
+    },
+    {
+      "file": "mainloop_bwd_sm90_tma_gmma_ws.hpp",
+      "what": "IsoMode 1-4 (deterministic hdim-256 backward, spec.ISO_BWD): mode 1 loads K/V once per (key tile, KV head) and streams (query head of the group, query tile) pairs heads outer, tiles ascending, accumulating dK/dV in registers (no dQ); mode 2 runs the swapped roles (Q<-K, K<-Q, dO<-V, V<-dO) per (query tile, query head) over key tiles ascending, with the CTA's own query rows' LSE/dPsum and the transposed causal mask, accumulating dQ in the dK registers (no dV). No atomics. IsoMode 0 is upstream's kernel; modes 3 (dV) / 4 (dK) are mode 1 with its two outputs in different CTAs (each skips the other output's GEMMs; mode 3 keeps dV in the dK fragment, unscaled)"
+    },
+    {
+      "file": "epilogue_bwd.hpp",
+      "what": "StoreDV template switch (default true, upstream's): the dQ pass of the deterministic hdim-256 backward writes only its dK slot (dQ)"
+    },
+    {
+      "file": "flash_bwd_launch_template.h",
+      "what": "run_iso_bwd: preprocess (no dQaccum clear), then concurrently on per-device side streams joined before return: the dK / dV grid(s) (by size: IsoMode 4 + IsoMode 3 at key tile 48, or IsoMode 1 at key tile 64 or 80; highest-priority stream) and the IsoMode 2 (dQ, swapped operands) grid; run_mha_bwd_hdim256 takes it when params.deterministic (causal, no softcap, 16-bit)"
+    },
+    {
+      "file": "flash_bwd_preprocess_kernel.h",
+      "what": "Dsum (dPsum) and LSE*log2e with explicit .rn forms (__fmul_rn, __fmaf_rn, __fadd_rn butterfly): fixed bit functions ptxas may not contract, in the order the schedule policy admits (project-x ptx_preprocess.py); upstream's bits where ptxas fused nothing"
     }
   ],
   "isoexec_files": [
     {
       "file": "seg_combine.cu",
-      "what": "IsoExec's segment-split combine, the split path's right fold (not upstream)"
+      "what": "IsoExec's segment-split combine, the split path's right fold (not upstream); recipe v3: adjacent-tree combine"
     },
     {
       "file": "seg_merge.h",
-      "what": "IsoExec's segment merge, shared by the in-CTA fold and the combine (not upstream)"
+      "what": "IsoExec's segment merge, shared by the in-CTA fold and the combine (not upstream); recipe v3: segments merge by schedule_policy's adjacent tree (tree_step / tree_slots), not a right fold"
     },
     {
       "file": "instantiations/flash_fwd_hdim64_bf16_split_sm90.cu",

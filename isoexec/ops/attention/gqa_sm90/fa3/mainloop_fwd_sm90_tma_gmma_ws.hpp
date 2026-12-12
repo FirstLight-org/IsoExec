@@ -398,9 +398,10 @@ struct CollectiveMainloopFwdSm90 {
         int const* const leftpad_k = nullptr;
         int const* const seqlens_rotary = nullptr;
         // IsoExec segment fold (the saturated path of the segment split; 0 = off): a work tile walks its
-        // KV range as fixed logical segments of this many n-blocks and right-folds them (seg_merge.h)
-        // through a per-CTA, per-thread slot of seg_fold_scratch.
+        // KV range as fixed logical segments of this many n-blocks and merges them by the adjacent tree
+        // (seg_merge.h) through seg_fold_slots per-CTA, per-thread slots of seg_fold_scratch.
         int const seg_n_blocks_fold = 0;
+        int const seg_fold_slots = 1;  // here, in the padding before the pointer: Params keeps its size
         float* const seg_fold_scratch = nullptr;
     };
 
@@ -460,6 +461,7 @@ struct CollectiveMainloopFwdSm90 {
         int const* const leftpad_k = nullptr;
         int const *const seqlens_rotary = nullptr;
         int const seg_n_blocks_fold = 0;
+        int const seg_fold_slots = 1;  // here, in the padding before the pointer: Params keeps its size
         float* const seg_fold_scratch = nullptr;
     };
 
@@ -573,7 +575,7 @@ struct CollectiveMainloopFwdSm90 {
                 args.kv_batch_idx,
                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
                 args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary,
-                args.seg_n_blocks_fold, args.seg_fold_scratch};
+                args.seg_n_blocks_fold, args.seg_fold_slots, args.seg_fold_scratch};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -1149,9 +1151,11 @@ struct CollectiveMainloopFwdSm90 {
             // walked as the fixed logical segments [k*S, (k+1)*S), newest first. Each segment is FA3's own
             // online-softmax pass (first-tile prologue, masked and unmasked steps, last PV, finalize), so a
             // segment here is bit-for-bit the split kernel's leaf for that segment (block.h); its finalized
-            // (O, lse) is then right-folded into this thread's slot of the scratch (seg_fold below). With
-            // S == 0 the loop runs once over [n_block_min, n_block_max): upstream's program.
-            int const seg_nb = params.seg_n_blocks_fold;
+            // (O, lse) is then merged by the adjacent tree through this thread's slots of the scratch (seg_fold below). With
+            // S == 0 the loop runs once over [n_block_min, n_block_max): upstream's program. Only the Split
+            // instantiations walk segments (the FOLD and HYBRID paths launch them); in the unsplit kernels S is
+            // the constant 0, so the one-pass cores carry no fold code (measured: it cost them ~3%).
+            int const seg_nb = Split ? params.seg_n_blocks_fold : 0;
             Tensor tSrS_layout_proto = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
             Tensor tOrP = make_tensor_like<Element>(make_tensor(tSrS_layout_proto.data(), flash::convert_layout_acc_Aregs<TiledMmaPV>(tSrS_layout_proto.layout())));
             typename Softmax::TensorT scores_scale;
@@ -1196,29 +1200,39 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
             };
 
-            // Right fold of this segment's finalized (tOrO, softmax.row_sum = lse) into the thread's slot:
-            // state = merge(this segment, state) (seg_merge.h). Element e of the thread lives at
-            // slot[e * NumMmaThreads]; only this thread reads it back, so program order is the only ordering.
-            // Only rows that exist touch the slot (a decode tile packs a few real rows into 128), and an
-            // empty state stores only its lse: the reader looks at the lse first and never reads its O.
-            // Neither skip changes a value that reaches the output.
+            // Adjacent tree (seg_merge.h tree_step) of this segment's finalized (tOrO, softmax.row_sum = lse)
+            // with the thread's slots in the scratch: segment s of the tile's n merges with the upper siblings
+            // waiting in slots 0..merges-1, then (block complete) with the suffix slot, then waits in its own
+            // slot unless it is the result (s == 0, left in registers for the epilogue). Element e of the
+            // thread's slot l lives at slot_l[e * NumMmaThreads]; only this thread reads it back, so program
+            // order is the only ordering. Only rows that exist touch the slots (a decode tile packs a few real
+            // rows into 128), and an empty state stores only its lse: the reader looks at the lse first and
+            // never reads its O. Neither skip changes a value that reaches the output. Rows whose border lies
+            // below the tile's last segment see empty upper segments, the identity of merge.
             int const seg_fold_rows = !PackGQA ? seqlen_info.seqlen_q : seqlen_info.seqlen_q * params.qhead_per_khead_divmod.divisor;
-            auto seg_fold = [&](bool const seg_first, bool const seg_last) {
+            auto seg_fold = [&](int const seg_s, int const seg_n) {
                 Tensor o = make_tensor(tOrO.data(), flash::convert_layout_acc_rowcol(tOrO.layout()));
                 static constexpr int kR = decltype(size<0>(o))::value;
                 static constexpr int kC = decltype(size<1>(o))::value;
                 static constexpr int kFoldElems = kR * kC + kR;
                 static_assert(CUTE_STATIC_V(size(taccOcO_row)) == kR);
-                float* slot = params.seg_fold_scratch + int64_t(blockIdx.x) * (kFoldElems * NumMmaThreads) + thread_idx;
-                #pragma unroll
-                for (int mi = 0; mi < kR; ++mi) {
-                    if (m_block * kBlockM + get<0>(taccOcO_row(mi)) >= seg_fold_rows) { continue; }
-                    if (!seg_first) {
+                int64_t const slot_stride = int64_t(kFoldElems) * NumMmaThreads;
+                float* const slots = params.seg_fold_scratch + int64_t(blockIdx.x) * slot_stride * params.seg_fold_slots + thread_idx;
+                isoexec_seg::TreeStep const st = isoexec_seg::tree_step(seg_s, seg_n);
+                // Merges in tree order: the waiting upper siblings (slots 0..merges-1), then the suffix slot.
+                int const n_merge = st.merges + (st.block_done && st.has_suffix ? 1 : 0);
+                int const suffix = isoexec_seg::tree_slots(seg_n) - 1;
+                #pragma unroll 1
+                for (int k = 0; k < n_merge; ++k) {
+                    float const* slot = slots + (k < st.merges ? k : suffix) * slot_stride;
+                    #pragma unroll
+                    for (int mi = 0; mi < kR; ++mi) {
+                        if (m_block * kBlockM + get<0>(taccOcO_row(mi)) >= seg_fold_rows) { continue; }
                         float const lse_b = slot[(kR * kC + mi) * NumMmaThreads];
                         float const lse_a = softmax.row_sum(mi);
                         if (lse_b == -INFINITY) {
-                            // upper state empty: this segment, verbatim
-                        } else if (lse_a == -INFINITY) {  // this segment empty: the upper state, verbatim
+                            // upper state empty: this state, verbatim
+                        } else if (lse_a == -INFINITY) {  // this state empty: the upper state, verbatim
                             #pragma unroll
                             for (int ni = 0; ni < kC; ++ni) { o(mi, ni) = slot[(mi * kC + ni) * NumMmaThreads]; }
                             softmax.row_sum(mi) = lse_b;
@@ -1231,7 +1245,12 @@ struct CollectiveMainloopFwdSm90 {
                             softmax.row_sum(mi) = c.lse;
                         }
                     }
-                    if (!seg_last) {
+                }
+                if (st.store_slot >= 0) {
+                    float* slot = slots + st.store_slot * slot_stride;
+                    #pragma unroll
+                    for (int mi = 0; mi < kR; ++mi) {
+                        if (m_block * kBlockM + get<0>(taccOcO_row(mi)) >= seg_fold_rows) { continue; }
                         if (softmax.row_sum(mi) != -INFINITY) {
                             #pragma unroll
                             for (int ni = 0; ni < kC; ++ni) { slot[(mi * kC + ni) * NumMmaThreads] = o(mi, ni); }
@@ -1325,8 +1344,14 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (Is_FP8 && !V_colmajor) { flash::permute_output_fp8(tOrO); }
                 ++smem_pipe_read;
 
-                if constexpr (!Is_FP8 && !LargeHeadDimV && !HasQv) {
-                    if (seg_nb > 0) { seg_fold(seg_first, seg_last); }
+                if constexpr (Split && !Is_FP8 && !LargeHeadDimV && !HasQv) {
+                    if (seg_nb > 0) {
+                        // The tree runs over THIS tile's segments: a split leaf (one segment) has n == 1 and
+                        // touches no slot; a fold tile starts at key 0 (n_block_min == 0), so its indices are
+                        // the row's absolute segment indices, the combine kernel's tree.
+                        int const seg_base = n_block_min / seg_nb;
+                        seg_fold((seg_hi - 1) / seg_nb - seg_base, (n_block_max - 1) / seg_nb - seg_base + 1);
+                    }
                 }
                 if (seg_last) { break; }
                 seg_hi = seg_lo;

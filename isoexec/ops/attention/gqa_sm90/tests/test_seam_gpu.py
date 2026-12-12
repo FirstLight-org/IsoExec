@@ -1,8 +1,8 @@
 """THE SEAM: trainer rows == engine paged prefill rows == chunked prefill rows == decode rows, raw bits.
 
-The trainer's ``sm90_fa3_segsplit_v1_varlen`` core attends packed THD rows; the engine's
-``sm90_fa3_segsplit_v1_paged`` core attends the same tokens through a paged KV cache with right-aligned
-queries (vLLM's layout). Under the fixed segment split (spec.SEG_RECIPE) a row's KV reduction is a
+The trainer's ``sm90_fa3_policy_v3_varlen`` core attends packed THD rows; the engine's
+``sm90_fa3_policy_v3_paged`` core attends the same tokens through a paged KV cache with right-aligned
+queries (vLLM's layout). Under the schedule policy's segmentation (spec.CORE_RECIPE, G = 1) a row's KV reduction is a
 function of its logical position only, so the same token must give the same bits however many queries
 share the launch, whatever the page size or page order, and whoever else is in the batch. Shapes are
 Qwen3.5-35B-A3B's attention layers per rank (head dim 256: engine TP=8 2q/1kv, trainer TP=4 4q/1kv, TP=1
@@ -145,3 +145,26 @@ def test_long_context_decode_matches_the_trainer_row():
     for p in (8191, 10239):
         dec = _paged_call(q[p:p + 1], kc, vc, table, [1], [p + 1], scale)
         assert torch.equal(_bits(dec), _bits(t[p:p + 1]))
+
+
+@pytest.mark.parametrize(("hq", "hk", "page"), [(12, 2, 784), (2, 1, 1056), (6, 1, 16)], ids=["27b-tp2", "35b-tp8", "trainer-tp4"])
+def test_decode64_rows_equal_the_two_warpgroup_kernels(hq, hk, page):
+    """A pure decode launch (packed rows <= 64 per sequence) runs the one-consumer-warpgroup kernel (kBlockM 64,
+    fa3/flash_fwd_launch_template.h Decode64); a mixed launch with a prompt (rows > 64) runs kBlockM 128. The decode
+    rows are the same bits in both."""
+    d = 256
+    lens = [1352, 445, 930, 2049, 82, 5000]
+    prompt = 300
+    q, k, v = _qkv(lens, hq, hk, d, seed=hq * 3 + page)
+    kc, vc, table = _paged(k, v, lens, page, seed=page)
+    scale = d ** -0.5
+    starts = [0, *torch.tensor(lens).cumsum(0).tolist()[:-1]]
+    rows = torch.stack([q[s + n - 1] for s, n in zip(starts, lens)])
+    dec = _paged_call(rows, kc, vc, table, [1] * len(lens), lens, scale)
+    # the same rows, the last sequence served as a prompt of `prompt` rows (its last row the decode row)
+    s, n = starts[-1], lens[-1]
+    mixed_rows = torch.cat([rows[:-1], q[s + n - prompt:s + n]])
+    mixed = _paged_call(mixed_rows, kc, vc, table, [1] * (len(lens) - 1) + [prompt], lens, scale)
+    assert prompt * (hq // hk) > 64
+    assert torch.equal(_bits(dec[:-1]), _bits(mixed[:len(lens) - 1]))
+    assert torch.equal(_bits(dec[-1:]), _bits(mixed[-1:]))

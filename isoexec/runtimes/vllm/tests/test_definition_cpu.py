@@ -279,7 +279,7 @@ def test_body_binding_uses_component_facts_and_preserves_registered_state(monkey
         module = body.get_submodule(site.removeprefix("body.").removesuffix(".row_parallel"))
         assert group is tp_group
         assert module.slots.resolved()["row_parallel"] is bound
-        assert bound.impl == "pik_tree" and bound.fn is must_not_execute
+        assert bound.impl == "policy_segtree" and bound.fn is must_not_execute
         tp_copy = module.slots.resolved()["tp_copy"]
         assert tp_copy.fn is no_movement
         assert tp_copy.inputs == {"tp": 1, "side": "engine", "sp": False}
@@ -348,7 +348,7 @@ def test_fused_qk_rope_preserves_ownership_without_a_separate_rotation(vllm_conf
 
     attention = model.body.get_submodule("layers.12.attn")
     assert not attention.slots.unfilled()["qk_norm"].required
-    assert attention.slots.resolved()["core"].impl == "sm90_fa3_segsplit_v1_paged"
+    assert attention.slots.resolved()["core"].impl == "sm90_fa3_policy_v3_paged"
     assert set(attention.slots.resolved()["qk_rope"].ops) == {"norms.qk", "rope.apply"}
     assert not source.get_submodule("layers.12.attn").slots.resolved()
 
@@ -557,8 +557,7 @@ def test_engine_expert_parallel_holds_whole_experts_and_follows_the_tp_ranks(mon
         _binding.engine_expert_group(tp_group)
 
 
-def test_decode_graphs_refuse_a_host_sized_expert_exchange(monkeypatch):
-    monkeypatch.setattr(_dispatch, "ARCH", "sm100")    # SM90 keeps main's engine, which refuses none
+def test_decode_graphs_refuse_a_host_sized_expert_exchange():
     moe = inn.MoE(hidden=8, num_experts=2, top_k=1, intermediate=4, routing="softmax_renorm", device="meta")
     host_sized = BoundOp("moe.expert_mlp", "impl", 1, "test", {}, lambda *a, **k: None)
     moe.slots.expert_mlp = host_sized

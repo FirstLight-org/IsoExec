@@ -28,7 +28,7 @@ DISPATCHED: tuple[tuple[str, dict, str], ...] = (
 )
 UNTABLED: tuple[tuple[str, dict, str], ...] = (
     ("mm", {}, "triton_batch_invariant"),
-    ("attention.core.gqa", {}, "sm90_fa3_segsplit_v1_varlen"),
+    ("attention.core.gqa", {}, "sm90_fa3_policy_v3_varlen"),
     ("attention.gate", {"facts": {"gate": "sigmoid"}}, "compiled_sigmoid_gate_fp32"),
     ("residual.add.attn", {}, "eager"),
     ("embed.lookup", {}, "eager"),
@@ -38,7 +38,7 @@ UNTABLED: tuple[tuple[str, dict, str], ...] = (
 
 
 #: Ops whose resolved recipe is past its first version (gqa_sm90: 1 was ns1, 2 the fixed segment split).
-RECIPE_VERSIONS = {"attention.core.gqa": 2}
+RECIPE_VERSIONS = {"attention.core.gqa": 4}
 
 
 @pytest.fixture
@@ -174,7 +174,7 @@ def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(o
 
     placement = F.placement()
     live = Seams(placement, F.SITE).row_parallel()
-    assert (live.impl, live.provider) == ("pik_tree", _seams.PROVIDER)
+    assert (live.impl, live.provider) == ("policy_segtree", _seams.PROVIDER)
     assert live.version == 1
 
     monkey = _dispatch.ARCH
@@ -196,7 +196,7 @@ def test_the_sequence_parallel_form_of_the_tree_is_the_kernel_here_and_a_refusal
 
     placement = MF.placement(tp=2, sp=True)  # the SP degree lives on the mixture fixture's placement
     live = Seams(placement, F.SITE).row_parallel()
-    assert (live.impl, live.provider, live.version) == ("pik_tree_rs", _seams.PROVIDER, 1)
+    assert (live.impl, live.provider, live.version) == ("policy_segtree_rs", _seams.PROVIDER, 1)
 
     monkey = _dispatch.ARCH
     _dispatch.ARCH = NON_ACCELERATOR_ARCH

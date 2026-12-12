@@ -3,7 +3,7 @@
 Every entry runs causal attention with an unlimited left window, no softcap, no PackGQA override (FA3's
 own per-launch choice, which does not change a row's arithmetic), and ``sm_margin=0``. The KV reduction
 is either one pass (``seg_tokens=None``: ``num_splits=1``, the ns1 recipe) or the segment split
-(``seg_tokens=SEG``: fixed logical KV segments of SEG keys, right-folded by ``fa3/seg_merge.h``; spec.py).
+(``seg_tokens=SEG``: fixed logical KV segments of SEG keys, merged by the adjacent tree of ``fa3/seg_merge.h``; spec.py).
 The segment split has two execution paths with one numerical program, chosen per call (``seg_path``):
 ``fold`` (the unsplit kernel walks each work tile's segments and folds them in an L2-resident per-CTA slot)
 and ``split`` (one work tile per segment; ``fa3/seg_combine.cu`` folds the partials). Callers pass explicit cumulative offsets and host maximum
@@ -12,14 +12,18 @@ changes no bit; understating it yields NaN rows for the sequences it cuts).
 
 Backward runs FA3's own kernels, deterministic below head dim 256 (spec.DETERMINISTIC_BWD_MAX_HEAD_DIM).
 At 256 FA3 has only its atomic backward. When the process requires determinism
-(``require_deterministic_backward(True)``, from Megatron's ``deterministic_mode``), that head dim
-instead runs torch's FlashAttention-2 backward in deterministic mode on FA3's saved output and LSE.
-``allow_nondeterministic=True`` always selects FA3's kernel.
+(``require_deterministic_backward(True)``, from Megatron's ``deterministic_mode``), head dim 256 runs
+IsoExec's atomic-free backward (``fa3/flash_bwd_launch_template.h`` ``run_iso_bwd``: dK/dV per KV head over
+(query head, query tile) ascending, dQ per query head over key tiles ascending, each one continued chain;
+spec.ISO_BWD) for causal bf16 self-attention (one offsets tensor for queries and keys), which is every trainer
+call. Other geometries under that requirement fall back to torch's FlashAttention-2 deterministic backward
+on FA3's saved output and LSE. ``allow_nondeterministic=True`` always selects FA3's kernel.
 """
 
 from __future__ import annotations
 
 import math
+import struct
 from functools import lru_cache
 
 import torch
@@ -69,6 +73,13 @@ def deterministic_backward(d: int, dv: int) -> bool:
     return round_up_headdim(max(d, dv)) <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM
 
 
+def iso_backward(q, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_seqlen_k: int) -> bool:
+    """Whether IsoExec's deterministic head-dim-256 backward serves this call (spec.ISO_BWD)."""
+    return (q.shape[-1] == spec.ISO_BWD["head_dim"] and v.shape[-1] == spec.ISO_BWD["head_dim"]
+            and q.dtype == torch.bfloat16 and int(max_seqlen_q) == int(max_seqlen_k)
+            and (cu_seqlens_q is cu_seqlens_k or cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()))
+
+
 @lru_cache(None)
 def _is_sm90(index: int) -> bool:
     return torch.cuda.get_device_capability(index) == (9, 0)
@@ -101,7 +112,8 @@ def _ops():
 #: The segment split's execution paths (one numerical program): ``fold`` walks every segment of a work tile in
 #: one CTA and folds them in an L2-resident slot (the saturated path); ``split`` runs one work tile per segment
 #: and folds the partials in ``seg_combine.cu``; ``hybrid`` splits the decode-like sequences (queries fit one
-#: m-block) and folds the others, in one launch; ``auto`` picks fold or hybrid per call.
+#: m-block) and folds the others, in one launch; ``auto`` picks per call: decode-like launches fold once
+#: saturated (b * h_k >= 2.9 SMs) and split below; others run hybrid. All three run the Split instantiation.
 SEG_PATHS = {"auto": 0, "split": 1, "fold": 2, "hybrid": 3}
 
 
@@ -111,25 +123,62 @@ def num_splits_arg(seg_tokens: int | None, seg_path: str = "auto") -> int:
         raise ValueError(f"gqa_sm90: seg_path must be one of {sorted(SEG_PATHS)} (got {seg_path!r})")
     if seg_tokens is None:
         return spec.NUM_SPLITS
-    if type(seg_tokens) is not int or seg_tokens <= 0 or seg_tokens % 640:
-        raise ValueError(f"gqa_sm90: seg_tokens must be a positive multiple of 640 (got {seg_tokens!r})")
+    # The kernel refuses a span that is not whole KV tiles of the call's head dim (80 keys at 256, 128 at 64/128);
+    # both are multiples of 16, which is all this host-side check can know without the head dim.
+    if type(seg_tokens) is not int or seg_tokens <= 0 or seg_tokens % 16:
+        raise ValueError(f"gqa_sm90: seg_tokens must be a positive multiple of 16 keys and of the head dim's KV "
+                         f"tile (got {seg_tokens!r})")
     return -(seg_tokens + SEG_PATHS[seg_path])
 
 
+def fold_slots(segments: int) -> int:
+    """States per CTA of the fold path for ``segments`` segments (fa3/seg_merge.h tree_slots)."""
+    return 1 if segments <= 2 else int(segments).bit_length()
+
+
 def workspace_floats(total_q: int, num_heads: int, num_seqs: int, head_dim_v: int, num_sm: int, *,
-                     partial_floats: int = 0) -> int:
+                     partial_floats: int = 0, segments: int = 2) -> int:
     """fp32 elements a ``seg_workspace`` needs for a call of this size (fa3/flash_api_stable.cpp carves it):
     the lse, the scheduler metadata, the split flags and the fold scratch (an upper bound over the kernels'
-    tile heights), plus ``partial_floats`` for the split path's partials. A call whose partials do not fit
+    tile heights, ``fold_slots(segments)`` states per CTA for calls of up to ``segments`` segments), plus
+    ``partial_floats`` for the split path's partials. A call whose partials do not fit
     what is left runs the fold path instead: the same bits, no partials."""
     r = lambda n: -(-int(n) // 64) * 64  # noqa: E731  (256-byte regions)
     b4 = -(-int(num_seqs) // 4) * 4
-    return (r(num_heads * total_q) + r(4 * b4 + 4) + r(num_seqs) + r(num_sm * 192 * (head_dim_v + 8))
+    return (r(num_heads * total_q) + r(4 * b4 + 4) + r(num_seqs) + r(num_sm * 192 * (head_dim_v + 8) * fold_slots(segments))
             + int(partial_floats) + 128)
+
+
+_FLT_MIN = 2.0 ** -126
+_LOG2E = 1.4426950408889634  # M_LOG2E
+
+
+def _f32(x: float) -> float:
+    """x rounded to binary32 (round to nearest even; overflow -> +-inf), as a float."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+    except OverflowError:
+        return math.copysign(math.inf, x)
+
+
+def check_scale(scale, where: str = "gqa_sm90") -> float:
+    """The kernels use FP32 ``scale`` and FP32 ``scale * log2(e)`` under flush-to-zero arithmetic: both must be
+    finite and normal (>= FLT_MIN). A smaller positive binary64 scale (e.g. 2**-150) becomes FP32 zero and a masked
+    ``-inf`` score times zero is NaN. The C++ entries (fa3/flash_api_stable.cpp isoexec_check_scale) refuse the same
+    set; this also covers the FA2 backward fallback."""
+    s = float(scale)
+    s32, l32 = _f32(s), math.nan
+    if math.isfinite(s32):
+        l32 = _f32(s32 * _LOG2E)  # binary64 product, then FP32 (the host's float(double(s32) * M_LOG2E))
+    if not (math.isfinite(s) and math.isfinite(s32) and s32 >= _FLT_MIN and math.isfinite(l32) and l32 >= _FLT_MIN):
+        raise ValueError(f"{where}: softmax scale must be positive with a finite, normal FP32 value and FP32 "
+                         f"scale*log2(e) (got {scale!r})")
+    return s
 
 
 def _fwd(q, k, v, *, out, q_v, cu_seqlens_q, cu_seqlens_k, seqused_k, max_seqlen_q, max_seqlen_k, block_table,
          scale, seg_tokens=None, seg_path="auto", workspace=None, rotary_interleaved=True):
+    check_scale(scale)
     num_splits = num_splits_arg(seg_tokens, seg_path)
     if num_splits != spec.NUM_SPLITS:
         if max_seqlen_k is None:
@@ -178,10 +227,15 @@ def paged_fwd(q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_table, max_seq
 def varlen_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_seqlen_k: int,
                scale: float, *, dq=None, dk=None, dv=None, allow_nondeterministic: bool = False):
     """FA3's varlen backward -> ``(dq, dk, dv)``; deterministic wherever FA3 provides it (module docstring)."""
+    check_scale(scale, "gqa_sm90.varlen_bwd")
     deterministic = deterministic_backward(q.shape[-1], v.shape[-1])
     if not deterministic and _REQUIRE_DETERMINISTIC_BWD and not allow_nondeterministic:
-        return _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-                                      scale)
+        if iso_backward(q, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k):
+            deterministic = True  # the library runs IsoExec's two-pass kernel (spec.ISO_BWD)
+            cu_seqlens_k = cu_seqlens_q
+        else:
+            return _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+                                          max_seqlen_k, scale)
     q, k, v, out, dout = map(_contig, (q, k, v, out, dout))
     dq = torch.empty_like(q) if dq is None else dq
     dk = torch.empty_like(k) if dk is None else dk
@@ -230,8 +284,7 @@ def varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max
 
     The backward reads the forward's saved output and LSE; under the segment split that LSE is the combine's
     (``fa3/seg_combine.cu``), so the backward stays FA3's own and is correct, not a bitwise twin of anything."""
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("gqa_sm90: softmax scale must be finite and positive")
+    check_scale(scale)
     if cu_seqlens_q.dtype != torch.int32 or cu_seqlens_k.dtype != torch.int32:
         raise TypeError("gqa_sm90: cumulative offsets must be int32")
     num_splits_arg(seg_tokens)  # validate before autograd records anything
@@ -255,6 +308,6 @@ def flash_attn_paged(*, q, k, v, q_v, max_seqlen_q, cu_seqlens_q, max_seqlen_k, 
     return out
 
 
-__all__ = ["deterministic_backward", "flash_attn_paged", "forward_kernel", "num_splits_arg", "paged_fwd",
+__all__ = ["deterministic_backward", "iso_backward", "flash_attn_paged", "forward_kernel", "num_splits_arg", "paged_fwd",
            "require_deterministic_backward", "round_up_headdim", "varlen_attention", "varlen_bwd", "varlen_fwd",
            "workspace_floats"]

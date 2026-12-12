@@ -13,10 +13,10 @@
 //   n == 1 :  out = cvt.rn.bf16(O_0), lse = lse_0
 //             -- exactly the conversion FA3's unsplit epilogue applies to the same fp32 value, so the row's
 //                bits equal the unsplit kernel's.
-//   n >= 2 :  the right fold of seg_merge.h, state = seg[n-1]; state = merge(seg[s], state) for s = n-2..0,
-//             then out = cvt.rn.bf16(state.O), lse = state.lse. The attention kernel's in-CTA fold (the
-//             saturated path) runs the same merge on the same leaves in the same order, so the two paths
-//             give identical bits.
+//   n >= 2 :  the adjacent tree of seg_merge.h (schedule_policy rule 3) over seg[0..n-1], met newest first
+//             (tree_step), then out = cvt.rn.bf16(state.O), lse = state.lse. The attention kernel's in-CTA
+//             fold (the saturated path) runs the same merges on the same leaves in the same order, so the
+//             two paths give identical bits.
 //
 // The function reads only the row's own n partials and n is a function of the row's logical position
 // and SEG: the result cannot depend on the batch, the packing, the page layout, the grid or the SM count.
@@ -105,36 +105,48 @@ seg_combine_kernel(CombineParams const p) {
         }
         lse_out = lp[0];
     } else {
-        // state = seg[n-1]
-        float const* os = op + int64_t(n - 1) * p.op_split_stride;
-        #pragma unroll
-        for (int j = 0; j < kVec; j += 2) {
-            float2 v = *reinterpret_cast<float2 const*>(os + j);
-            acc[j] = v.x; acc[j + 1] = v.y;
-        }
-        lse_out = lp[int64_t(n - 1) * p.lp_split_stride];
-        for (int s = n - 2; s >= 0; --s) {  // state = merge(seg[s], state)
-            float const lse_a = lp[int64_t(s) * p.lp_split_stride];
-            os = op + int64_t(s) * p.op_split_stride;
-            if (lse_out == -INFINITY) {  // upper state empty: seg[s], verbatim
-                #pragma unroll
-                for (int j = 0; j < kVec; j += 2) {
-                    float2 v = *reinterpret_cast<float2 const*>(os + j);
-                    acc[j] = v.x; acc[j + 1] = v.y;
-                }
-                lse_out = lse_a;
-                continue;
-            }
-            if (lse_a == -INFINITY) { continue; }  // seg[s] empty: the state, verbatim
-            MergeCoef const c = merge_coef(lse_a, lse_out);
+        // The adjacent tree of seg_merge.h, segments met newest first (s = n-1 .. 0), as in the in-CTA fold.
+        // Slot states live in local arrays (at most kMaxSlots levels: n <= 255).
+        constexpr int kMaxSlots = 8;
+        float slot_o[kMaxSlots][kVec];
+        float slot_lse[kMaxSlots];
+        float lse_cur = 0.f;
+        for (int s = n - 1; s >= 0; --s) {
+            float const* os = op + int64_t(s) * p.op_split_stride;
+            lse_cur = lp[int64_t(s) * p.lp_split_stride];
             #pragma unroll
             for (int j = 0; j < kVec; j += 2) {
                 float2 v = *reinterpret_cast<float2 const*>(os + j);
-                acc[j] = merge_elem(c, v.x, acc[j]);
-                acc[j + 1] = merge_elem(c, v.y, acc[j + 1]);
+                acc[j] = v.x; acc[j + 1] = v.y;
             }
-            lse_out = c.lse;
+            isoexec_seg::TreeStep const st = isoexec_seg::tree_step(s, n);
+            int const suffix = isoexec_seg::tree_slots(n) - 1;
+            for (int k = 0; k <= st.merges; ++k) {
+                int l;
+                if (k < st.merges) { l = k; }                       // the upper sibling of level k
+                else if (st.block_done && st.has_suffix) { l = suffix; }  // the reduced upper blocks
+                else { break; }
+                // state = merge(state = lower, slot l = upper)
+                float const lse_b = slot_lse[l];
+                if (lse_b == -INFINITY) { continue; }  // upper empty: the state, verbatim
+                if (lse_cur == -INFINITY) {            // state empty: the upper, verbatim
+                    #pragma unroll
+                    for (int j = 0; j < kVec; ++j) { acc[j] = slot_o[l][j]; }
+                    lse_cur = lse_b;
+                    continue;
+                }
+                MergeCoef const c = merge_coef(lse_cur, lse_b);
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) { acc[j] = merge_elem(c, acc[j], slot_o[l][j]); }
+                lse_cur = c.lse;
+            }
+            if (st.store_slot >= 0) {
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) { slot_o[st.store_slot][j] = acc[j]; }
+                slot_lse[st.store_slot] = lse_cur;
+            }
         }
+        lse_out = lse_cur;
     }
     #pragma unroll
     for (int j = 0; j < kVec; j += 2) {
