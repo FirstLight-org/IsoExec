@@ -1022,6 +1022,28 @@ FLAGS: List[Flag] = [
         notes="Speed only: both branches evaluate the same per-element expression. Agreed at first use.",
     ),
     Flag(
+        "ISOEXEC_PIK_RP_FUSED",
+        "1",
+        ("both",),
+        "fused row-parallel reduction (mm_sm90 push epilogue + prepushed Lamport add+RMSNorm); 0 = the unfused "
+        "deferred pair",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: the fused class runs the unfused path's tree, rounding and operands (pik_rp_fused_gpu.py "
+        "checks 0 and 1 give the same bits), and each class is bit-compared on live operands before use. Every rank "
+        "of a TP group must take the same class, so it is compared across processes.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_RP_FUSED_MODE",
+        "",
+        ("both",),
+        "fused row-parallel reduction layout: 1 = one-shot, 2 = two-shot (tuning; empty = the size rule)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: both layouts evaluate the same owned reduction (the policy tree over the W fp32 nodes, "
+        "one RNE). Every rank of a TP group must use the same layout, so it is compared across processes.",
+    ),
+    Flag(
         "ISOEXEC_PIK_OWNER_LAMPORT_BLOCKS",
         "",
         ("both",),
@@ -1656,6 +1678,8 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_OWNER_PUSH",
     "ISOEXEC_PIK_OWNER_ROUTE",
     "ISOEXEC_PIK_P2P",
+    "ISOEXEC_PIK_RP_FUSED",
+    "ISOEXEC_PIK_RP_FUSED_MODE",
     "ISOEXEC_SHARD_SAMPLER",
     "ISOEXEC_TARGET_BATCH",
     "ISOEXEC_TRAINER_BUCKET_PACK",
@@ -1704,6 +1728,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
     "ISOEXEC_MLA_SM100_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
     "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
+    "LOCAL_RANK": "device ordinal of a torchrun worker (read by the offline tuner pik/tune_rp_fused.py to pick "
+                  "its GPU); selects no numerical recipe",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "VLLM_USE_V2_MODEL_RUNNER": "engine-only runner selection; the IsoExec engine runs only on Model Runner V2, while trainers use their own execution owner",
     "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR": (

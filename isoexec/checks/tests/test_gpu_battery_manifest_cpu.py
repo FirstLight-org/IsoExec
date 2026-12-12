@@ -220,6 +220,9 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/pik_p2p_groups_gpu.py": (
         "spawns --world NCCL ranks itself (one GPU each) and needs that many visible GPUs"
     ),
+    "isoexec/ops/collectives/tests/pik_rp_fused_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank, 2 to 8) and needs that many visible GPUs"
+    ),
     "isoexec/ops/collectives/tests/pik_workspace_lifetime_gpu.py": (
         "requires --out for its workspace ownership, stream-lifetime and graph-replay receipt"
     ),
