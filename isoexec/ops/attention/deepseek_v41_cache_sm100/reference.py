@@ -115,3 +115,60 @@ def index_k_emul(k, w, eps, cos, sin, positions):
 
 def index_q_emul(q, cos, sin, positions):
     return index_codes(rope_emul(q, cos, sin, positions))
+
+
+# ---- NVFP4 compressed-KV record (numerics.cuh Q_NVFP4_B16_E4M3; vLLM 0.33 _rope_quant_insert_nvfp4_kernel) ----------
+_INV6 = float(torch.tensor(1.0 / 6.0, dtype=torch.float32))        # fl(1/6) = 0x3E2AAAAB
+_E2M1_CODE = torch.zeros(13, dtype=torch.int64, device="cpu")       # 2 * |value| -> magnitude code
+for _code, _twice in enumerate((0, 1, 2, 3, 4, 6, 8, 12)):
+    _E2M1_CODE[_twice] = _code
+
+
+def _fma32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """Correctly rounded binary32 fma (exact binary64 product, round-to-odd sum, then RN to binary32)."""
+    p = a.double() * b.double()
+    q = c.double()
+    s = p + q
+    bb = s - p
+    err = (p - (s - bb)) + (q - bb)
+    fix = (err != 0) & ((s.view(torch.int64) & 1) == 0)
+    toward = torch.where(err > 0, torch.full_like(s, math.inf), torch.full_like(s, -math.inf))
+    return torch.where(fix, torch.nextafter(s, toward), s).to(torch.float32)
+
+
+def _rn_grid(x: torch.Tensor, emin: int, mbits: int, maxval: float) -> torch.Tensor:
+    """binary64 -> nearest-even value with ``mbits`` fraction bits and least normal exponent ``emin``, satfinite."""
+    a = x.abs()
+    _, E = torch.frexp(a)                                           # a = m 2^E, m in [0.5, 1)
+    e = torch.clamp(E.to(torch.int64) - 1, min=emin)
+    ulp = ((e - mbits + 1023) << 52).view(torch.float64)            # 2^(e - mbits), exact
+    q = torch.clamp(torch.round(a / ulp) * ulp, max=maxval)         # a / ulp exact; torch.round: half to even
+    return torch.copysign(q, x)
+
+
+def compressed_kv_nvfp4_emul(latent: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, positions: torch.Tensor):
+    """bf16 [R, 512] latents -> (NVFP4 288 B records, their BF16 Q/DQ values), bit for bit vLLM 0.33's writer.
+    Every pair is rotated in FMA form, NoPE pairs by (1, +0), so zero signs follow the fma."""
+    v = latent.cpu().float()
+    R = v.shape[0]
+    pos = positions.cpu().long()
+    even, odd = v[:, 0::2], v[:, 1::2]                              # [R, 256]
+    c = torch.ones((R, 256), dtype=torch.float32, device="cpu")
+    s = torch.zeros((R, 256), dtype=torch.float32, device="cpu")
+    c[:, 224:] = cos.cpu().float()[pos]
+    s[:, 224:] = sin.cpu().float()[pos]
+    odd_s = _rn32(odd.double() * s.double())
+    even_s = _rn32(even.double() * s.double())
+    x = torch.stack((_fma32(even, c, -odd_s), _fma32(odd, c, even_s)), dim=-1).reshape(R, 32, 16)
+    amax = x.abs().amax(dim=-1)
+    sf = _rn32(amax.double() * _INV6).clamp(min=2.0 ** -9, max=448.0)
+    scale = _rn_grid(sf.double(), -6, 3, 448.0)                     # e4m3, exact in binary64
+    q = _rn32(x.double() / scale[..., None])                        # div.rn: binary64 (53 >= 2 * 24 + 2) then binary32
+    e2 = _rn_grid(q.double(), 0, 1, 6.0)
+    code = _E2M1_CODE[(e2.abs() * 2).long()] | (torch.signbit(e2).long() << 3)
+    code = code.reshape(R, 256, 2)
+    records = torch.empty((R, 288), dtype=torch.uint8, device="cpu")
+    records[:, :256] = (code[..., 0] | (code[..., 1] << 4)).to(torch.uint8)
+    records[:, 256:] = scale.to(torch.float32).to(torch.float8_e4m3fn).view(torch.uint8)
+    qdq = (e2 * scale[..., None]).reshape(R, 512).to(torch.bfloat16)
+    return records, qdq

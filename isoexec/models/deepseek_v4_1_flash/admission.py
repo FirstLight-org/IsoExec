@@ -5,11 +5,11 @@
 ``Refusal`` whose ``code`` names it; lifting a restriction edits this function only.
 
 Admitted: TP in {1, 2, 4, 8} (aligned subtrees of the fixed 8-leaf trees); EP dividing the routed experts,
-over the TP ranks (EP = TP) or token-disjoint at TP = 1 on the engine and on the trainer (the recipe's trainer
-layout, TP1 with EP over all GPUs; ``moe/deepseek_v41_sm100`` ``ep_moe_train`` sums the router's and the shared
-expert's gradients over the EP group, so Megatron reduces them as expert tensors); PP at the admissible stage
-starts of the geometry (``CedGeometry.admissible_pipeline_cuts``: the encoder's SWA layers and group starts, and the CED
-boundary, where only the residual carry crosses); both CED prefill programs. Refused, by name: below.
+over the TP ranks (EP = TP), token-disjoint at TP = 1, over the engine's TP groups (EP = TP x DP), or on the trainer
+over whole TP groups in Megatron's order (router and shared-expert gradients summed once per step, ``ep_step_sum``);
+PP at the admissible stage starts of the geometry (``CedGeometry.admissible_pipeline_cuts``: the encoder's SWA layers
+and group starts, and the CED boundary, where only the residual carry crosses); both CED prefill programs. Refused,
+by name: below.
 """
 from __future__ import annotations
 
@@ -135,6 +135,28 @@ def admissible_partitions(cfg: CedGeometry, pp: int) -> list[str]:
     return out
 
 
+def _group_ranks(group):
+    """Global ranks of a ``torch.distributed`` group in group-rank order, or None (no live group: a meta placement)."""
+    import torch.distributed as dist
+
+    if group is None or not dist.is_available() or not dist.is_initialized() or not isinstance(group,
+                                                                                                dist.ProcessGroup):
+        return None
+    return list(dist.get_process_group_ranks(group))
+
+
+def _admit_ep_of_tp_groups(placement, site: str) -> None:
+    """The trainer's EP group is whole TP groups in Megatron's order, so TP homes cover each row once (live groups)."""
+    tp, ep = placement.tp, placement.ep
+    tp_ranks, ep_ranks = _group_ranks(tp.group), _group_ranks(ep.group)
+    if tp_ranks is None or ep_ranks is None:
+        return
+    at = ep_ranks.index(tp_ranks[0]) if tp_ranks[0] in ep_ranks else -1
+    if at < 0 or at % tp.size or ep_ranks[at:at + tp.size] != tp_ranks or at + tp.rank != ep.rank:
+        raise Refusal(EP_GROUP, site, f"the EP group {ep_ranks[:8]}... is not whole TP groups in Megatron's order "
+                                      f"(this rank's TP group {tp_ranks}, EP rank {ep.rank})")
+
+
 def admit(cfg: CedGeometry, placement, site: str, *, program: str | None = None,
           stage_starts: Sequence[int] | None = None) -> None:
     """Refuse, by name, a layout this definition does not execute."""
@@ -161,11 +183,19 @@ def admit(cfg: CedGeometry, placement, site: str, *, program: str | None = None,
     if ep > 1 and placement.etp.size != 1:
         raise Refusal(EP_ETP, site, f"EP > 1 holds whole experts (ETP = 1), got ETP = {placement.etp.size}")
     across_replicas = placement.side == "engine" and ep == tp * placement.dp.size
-    if ep > 1 and tp not in (1, ep) and not across_replicas:
-        raise Refusal(EP_GROUP, site, f"EP over the TP ranks (EP = TP) or over token-disjoint ranks (TP = 1) only, "
-                                      f"got TP = {tp}, EP = {ep}")
-    if getattr(placement, "sp", False):
-        raise Refusal(SEQUENCE_PARALLEL, site, "sequence parallelism is not part of the V4.1 recipe (TP1 trainer)")
+    if ep > 1 and tp not in (1, ep) and not across_replicas and (placement.side != "trainer" or ep % tp):
+        raise Refusal(EP_GROUP, site, f"EP over the TP ranks (EP = TP) or over token-disjoint ranks (TP = 1), on the "
+                                      f"engine over every replica's TP group (EP = TP x DP), and on the trainer over "
+                                      f"whole TP groups (EP a multiple of TP), got TP = {tp}, EP = {ep} on the "
+                                      f"{placement.side}")
+    if ep > 1 and tp > 1 and placement.side == "trainer":
+        _admit_ep_of_tp_groups(placement, site)
+    if getattr(placement, "sp", False) and (placement.side != "trainer" or tp == 1 or ep == 1
+                                            or placement.pp.size > 1):
+        # each rank's chunk is its MoE home rows; one stage (scatter at the embedding, gather at the head)
+        raise Refusal(SEQUENCE_PARALLEL, site, f"sequence parallelism runs on the trainer at TP > 1, EP > 1 and PP = 1 "
+                                               f"(block/sequence_parallel), got TP = {tp}, EP = {ep}, "
+                                               f"PP = {placement.pp.size} on the {placement.side}")
     if placement.cp.size > 1:
         raise Refusal(CONTEXT_PARALLEL, site, "the encoder windows, compressed KV and indexer have no "
                                               "context-parallel schedule")

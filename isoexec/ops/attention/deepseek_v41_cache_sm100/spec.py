@@ -30,11 +30,14 @@ ROW_INDEX_K = 6          # RMSNorm(128) -> RoPE tail -> FP8 E4M3 codes, one UE8M
 ROW_INDEX_Q = 7          # RoPE tail -> FP8 E4M3 codes, one UE8M0 exponent per head (index_q_heads wide)
 ROW_NORM_ROPE = 8        # qualification only
 ROW_K_NORM = 9           # qualification only
+ROW_COMPRESSED_KV_NVFP4 = 10  # every pair rotated (NoPE by (1, +0)) -> NVFP4 Q/DQ; ``codes`` gets the 288 B record
 
 #: Bytes of one cache record: window and compressed KV share the FP8 528 B record (512 E4M3 + 16 UE8M0), an index key
 #: is 128 E4M3 + one exponent carried as four equal UE8M0 bytes (vLLM 0.33 FLASHMLA_SPARSE_DSV41 on SM100).
 KV_RECORD_BYTES = 528
 INDEX_RECORD_BYTES = 132
+#: The NVFP4 compressed-KV record (vLLM 0.33): 256 e2m1 pair bytes, then 32 E4M3 scales of 16 dims; selected by width.
+KV_RECORD_BYTES_NVFP4 = 288
 
 #: Index-query format. "fp8_b128" = vLLM's query quantizer (E4M3, one power-of-two scale per head, carried as four
 #: equal UE8M0 bytes in the query's scale word). The alternative "bf16" (no query

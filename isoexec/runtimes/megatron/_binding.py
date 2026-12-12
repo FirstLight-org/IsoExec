@@ -297,6 +297,27 @@ def set_sequence_parallel_attributes(graph_module: fx.GraphModule) -> list[str]:
     return marked
 
 
+def set_mlp_chunks(graph_module: fx.GraphModule, chunks: int) -> int:
+    """Bind ``mlp_chunks_for_training`` to every MLP / expert component; a count above 1 is refused if one does not
+    chunk (megatron-core's own split can give EP ranks different call counts and deadlock). Returns the count."""
+    if isinstance(chunks, bool) or not isinstance(chunks, int) or chunks < 1:
+        raise ValueError(f"mlp_chunks_for_training must be a positive int, got {chunks!r}")
+    if chunks == 1:
+        return 1
+    takers, refused = 0, []
+    for site, module in executed_modules(graph_module):
+        if not isinstance(module, Component):
+            continue
+        if module.set_mlp_chunks(chunks):
+            takers += 1
+        elif isinstance(module, (MLP, MoE)):
+            refused.append(site)
+    if refused or not takers:
+        raise ValueError(f"mlp_chunks_for_training={chunks}: "
+                         + (f"{refused[:4]} run their MLP unchunked" if refused else "the stage has no chunked MLP"))
+    return chunks
+
+
 def set_expert_parallel_attributes(graph_module: fx.GraphModule, *, ep_rank: int) -> None:
     """Mark held experts so Megatron DDP reduces them over the expert DP group.
 

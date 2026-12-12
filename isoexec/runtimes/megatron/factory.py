@@ -73,11 +73,21 @@ def build_model(
     lap("model_init.capture")
     model = MegatronModel(definition, source=source, hf_config=source.build_config(raw_config), config=config,
                           pg_collection=pg_collection, cp_layout=cp_layout, checkpoint_path=checkpoint_path)
+    # packages compile their shape-specialised JIT kernels here, at placement, before the load and the first step
+    warm = getattr(author, "warm_trainer_kernels", None)
+    if warm is not None:
+        warm(model.graph_module, max_tokens)
+        lap("trainer.warm_kernels")
     lap = load_timers.Lap()
     with closing(CheckpointStore(checkpoint_path)) as store:
         keys = store.keys()
         loaded = model.load_weights((name, store.reader(name)[:]) for name in keys)
     lap("trainer.load_weights")
+    # trainer parameters derived from loaded ones (V4.1 low-bit BF16 masters) are filled here and count as loaded
+    derive = getattr(author, "derive_trainer_parameters", None)
+    if derive is not None:
+        loaded = set(loaded) | {f"graph_module.{name}" for name in derive(model.graph_module)}
+        lap("trainer.derive_parameters")
     # Checkpoint buffers (e.g. frozen tables loaded byte for byte) are loaded names too; coverage is of Parameters.
     parameters = dict(model.named_parameters(remove_duplicate=False))
     loaded_parameters = {parameters[name] for name in loaded if name in parameters}
@@ -153,9 +163,8 @@ def wrap_ddp_and_optimizer(
             use_gloo_process_groups=False, pg_collection=groups,
         )
     config.no_sync_func = ddp.no_sync
-    # EP-replicated parameters (``ep_step_sum.register``: GLM's router and shared expert) accumulate each rank's
-    # partial over the step's microbatches and are summed over their EP group once, before Megatron's own
-    # finalization. A configuration that cannot (overlapped DP reduction, no FP32 main_grad) is refused.
+    # EP-replicated parameters (``ep_step_sum``) accumulate partials over the step's microbatches and are summed over
+    # EP once, before Megatron's finalization; overlapped DP reduction or no FP32 main_grad is refused.
     from isoexec.ops.collectives import ep_step_sum
 
     # The resolved mode is logged and receipted on every build.

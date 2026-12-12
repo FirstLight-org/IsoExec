@@ -43,5 +43,8 @@ def test_declaration_is_admitted_and_planned(name):
     gcfg.admit(geom, dep)
     for side in ("engine", "trainer"):
         runtime.admit_placement(geom, dep, _placement(side, dep.side(side)), f"{name}:{side}")
-    assert gcfg.program_identity(geom, dep)["digest"]
+    identity = gcfg.program_identity(geom, dep)
+    assert identity["digest"]
+    first = next(other for other in CONFIGS if gcfg.Deployment.load(DEPLOY / other).projection == dep.projection)
+    assert identity == gcfg.program_identity(geom, gcfg.Deployment.load(DEPLOY / first))  # one program per projection
     assert ps.signatures(geom, dep)

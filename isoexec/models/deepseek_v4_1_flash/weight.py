@@ -1,10 +1,10 @@
-"""Released DeepSeek V4.1 Flash checkpoint names and the exact FP8/FP4 -> BF16 master decode.
+"""Released DeepSeek V4.1 Flash checkpoint names, and the exact FP8/FP4 -> BF16 master decode of the BF16 recipe.
 
 Component parameters keep the checkpoint's names (``layers.{i}.attn.wq_a.weight``,
-``layers.{i}.ffn.experts.{e}.w1.weight``...). Each FP8 (E4M3, 32 x 32 UE8M0 blocks) or FP4 (packed E2M1,
-1 x 32 UE8M0 blocks) projection is one many-to-one converter: its ``.weight`` codes and ``.scale`` decode to
-the BF16 master (``isoexec.core.checkpoint_quant.decode_checkpoint_weight``: exact, every decoded value is
-representable in BF16). Engram tables load their FP8 rows and UE8M0 scales byte for byte. Rules see whole
+``layers.{i}.ffn.experts.{e}.w1.weight``...). The low-bit recipe loads every FP8 (E4M3, 32 x 32 UE8M0 blocks) and
+FP4 (packed E2M1, 1 x 32 UE8M0 blocks) projection byte for byte as stored; under the BF16-actor recipe its codes and
+scale decode exactly to the BF16 master (``core.checkpoint_quant.decode_checkpoint_weight``). Engram tables load
+their FP8 rows and UE8M0 scales byte for byte. Rules see whole
 tensors; the loader takes this rank's TP slice afterwards, and experts other EP ranks own are remote names.
 
 A reduced-depth checkpoint (``isoexec_subset``) renames its rows' checkpoint layers (``layout: "renamed"``; a
@@ -22,7 +22,7 @@ from __future__ import annotations
 import torch
 from transformers.core_model_loading import ConversionOps, WeightConverter, WeightRenaming
 
-from .config import text_geometry
+from .config import LOWBIT_RECIPE, recipe_of, text_geometry
 
 #: FP8 projections of the decoder rows, matched on the checkpoint key suffix (order matters: the indexer
 #: and Engram projections first, so ``attn.wq_b`` and ``attn.wkv`` never claim them).
@@ -104,7 +104,7 @@ class DecodeBlocks(ConversionOps):
 
 
 class LeadingRows(ConversionOps):
-    """A reduced checkpoint's router keeps the rows of its leading experts."""
+    """A reduced checkpoint's router keeps its leading experts' rows (low-bit: also their leading code / scale rows)."""
 
     @torch.no_grad()
     def convert(self, input_dict, source_patterns, target_patterns, full_layer_name=None, model=None, **kwargs):
@@ -136,7 +136,13 @@ def checkpoint_conversion_mapping(config) -> list[WeightConverter | WeightRenami
     mapping += [WeightRenaming(rf"^layers\.{i}\.", f"encoder.blocks.{i}.") for i in range(b)]
     mapping += [WeightRenaming(rf"^layers\.{i}\.", f"decoder.blocks.{i - b}.")
                 for i in range(b, cfg.num_hidden_layers)]
-    if cfg.storage == "fp8_fp4":
+    if cfg.storage == "fp8_fp4" and recipe_of(config) == LOWBIT_RECIPE:
+        # The release's codes and scales as stored (names map 1:1); a reduced checkpoint keeps the leading
+        # rows / channels of its experts' codes and of their 32-aligned scale blocks, sliced as stored.
+        if cfg.subset:
+            mapping += [WeightConverter(source_patterns=rf"\.{w}\.{leaf}$", target_patterns=f".{w}.{leaf}",
+                                        operations=[LeadingRows()]) for w in _FP4 for leaf in ("weight", "scale")]
+    elif cfg.storage == "fp8_fp4":
         # Only experts are reduced; the routed ones follow the shared expert so it is never claimed as routed.
         mapping += [_decode(name, cfg.subset and name.startswith("shared_experts.")) for name in _FP8]
         mapping += [_decode(name, cfg.subset) for name in _FP4]

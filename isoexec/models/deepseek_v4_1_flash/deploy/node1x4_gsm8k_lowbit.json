@@ -1,0 +1,30 @@
+{
+ "name": "node1x4-gsm8k-lowbit",
+ "nodes": 1,
+ "gpus_per_node": 4,
+ "engine": {
+  "count": 2,
+  "per_node": 2,
+  "tp": 2,
+  "ep": 2,
+  "dp": 1
+ },
+ "trainer": {
+  "tp": 4,
+  "dp": 1,
+  "ep": 4,
+  "etp": 1
+ },
+ "shared": {
+  "recipe": "sm100_lowbit_native",
+  "ced_prefill": "bounded_replay"
+ },
+ "prefix_caching": true,
+ "chunked_prefill": true,
+ "cudagraph_mode": "FULL_AND_PIECEWISE",
+ "max_cudagraph_capture_size": 128,
+ "max_model_len": 2048,
+ "max_num_batched_tokens": 4096,
+ "max_num_seqs": 128,
+ "trainer_max_tokens": 1728
+}

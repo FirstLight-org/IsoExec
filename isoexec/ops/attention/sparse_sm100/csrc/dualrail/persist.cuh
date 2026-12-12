@@ -50,9 +50,12 @@ struct RingBufferState {
     }
 };
 
-template<bool KV_BF16, bool EXTRA>
+// LOWBIT_: NVFP4 extra cache (gathered into the 576 B raw rows), the mega kernel's non-FTZ softmax, FMA Q RoPE and FP8
+// output (lowbit.cuh).
+template<bool KV_BF16, bool EXTRA, bool LOWBIT_ = false>
 struct Persist {
     static_assert(!(KV_BF16 && EXTRA));
+    static constexpr bool LOWBIT = LOWBIT_;
     static constexpr int MMA_M = 64;
     static constexpr int D_Q = 512, D_V = 512;
     static constexpr int B_TOPK = 64;
@@ -124,6 +127,7 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
     constexpr int MMA_M = L::MMA_M, B_TOPK = L::B_TOPK, NUM_BUFS = L::NUM_BUFS;
     constexpr int D_V = L::D_V, B_EPI = L::B_EPI, B_EPI_SB = L::B_EPI_SB;
     using tmem_cols = typename L::tmem_cols;
+    using A = Ar<L::LOWBIT>;
 
     const int warp_idx = cutlass::canonical_warp_idx_sync();
     const int lane_idx = threadIdx.x % 32;
@@ -237,7 +241,7 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
         static constexpr int NUM_ELEMS_PER_THREAD = B_TOPK / (128/MMA_M);
         // padding rows (head >= h_q) read no sink; their output is never stored
         const float attn_sink = (params.sink == nullptr || idx_in_warpgroup % MMA_M >= params.h_q)
-            ? -CUDART_INF_F : __ldg(params.sink + (idx_in_warpgroup % MMA_M)) * CUDART_L2E_F;
+            ? -CUDART_INF_F : A::mul(__ldg(params.sink + (idx_in_warpgroup % MMA_M)), CUDART_L2E_F);
 
         run_outer_loop([&](const OuterloopArgs &args) {
             float mi = L::MAX_INIT_VAL;
@@ -261,27 +265,42 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
                     plan.p_exchange_buf, p);
                 plan.bar_k_valid_free[buf_idx].arrive();
 
-                float cur_pi_max = get_max<NUM_ELEMS_PER_THREAD>(p);
-                cur_pi_max *= params.scale_log2;
+                float cur_pi_max = L::LOWBIT ? get_max_nf<NUM_ELEMS_PER_THREAD>(p) : get_max<NUM_ELEMS_PER_THREAD>(p);
+                cur_pi_max = A::mul(cur_pi_max, params.scale_log2);
                 plan.rowwise_max_buf[idx_in_warpgroup] = cur_pi_max;
                 NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
-                cur_pi_max = max(cur_pi_max, plan.rowwise_max_buf[idx_in_warpgroup^64]);
-                real_mi = max(real_mi, cur_pi_max);
+                cur_pi_max = A::max(cur_pi_max, plan.rowwise_max_buf[idx_in_warpgroup^64]);
+                real_mi = A::max(real_mi, cur_pi_max);
                 // P1: the lazy-rescale decision is the ROW's (identical in the row's two threads)
-                const bool row_scale = cur_pi_max - mi > L::RESCALE_THRESHOLD;
+                const bool row_scale = A::sub(cur_pi_max, mi) > L::RESCALE_THRESHOLD;
                 float new_max, scale_for_old;
                 if (!row_scale) {
                     scale_for_old = 1.0f;
                     new_max = mi;
                 } else {
-                    new_max = max(cur_pi_max, mi);
-                    scale_for_old = exp2f(mi - new_max);
+                    new_max = A::max(cur_pi_max, mi);
+                    scale_for_old = A::ex2(A::sub(mi, new_max));
                 }
                 mi = new_max;
 
                 nv_bfloat162 s[NUM_ELEMS_PER_THREAD/2];
-                const float cur_sum = get_s_from_p<NUM_ELEMS_PER_THREAD>(s, p, params.scale_log2, new_max);
-                li = fma(li, scale_for_old, cur_sum);
+                float cur_sum;
+                if constexpr (L::LOWBIT) {      // get_s_from_p with the non-FTZ exp2 (leaf.cuh's loop)
+                    const float2 scale2 = float2{params.scale_log2, params.scale_log2}, neg_new_max = float2{-new_max, -new_max};
+                    float2 sum2 = float2{0.0f, 0.0f};
+                    CUTE_UNROLL
+                    for (int i = 0; i < NUM_ELEMS_PER_THREAD/2; i += 1) {
+                        float2 d = ku::float2_fma(float2{p[i*2], p[i*2+1]}, scale2, neg_new_max);
+                        d.x = A::ex2(d.x);
+                        d.y = A::ex2(d.y);
+                        sum2 = ku::float2_add(sum2, d);
+                        s[i] = __float22bfloat162_rn(d);
+                    }
+                    cur_sum = A::add(sum2.x, sum2.y);
+                } else {
+                    cur_sum = get_s_from_p<NUM_ELEMS_PER_THREAD>(s, p, params.scale_log2, new_max);
+                }
+                li = A::fma(li, scale_for_old, cur_sum);
 
                 if (k > 0) {
                     auto [last_sv_buf_idx, last_sv_bar_phase] = rs.offset_by(-1).get<NUM_BUFS>();
@@ -311,18 +330,44 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
             }
             plan.rowwise_li_buf[idx_in_warpgroup] = li;
             NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
-            li += plan.rowwise_li_buf[idx_in_warpgroup^64];
+            li = A::add(li, plan.rowwise_li_buf[idx_in_warpgroup^64]);
 
             // P4: the leaf's epilogue (sparse_sm100 README.md: sink-inclusive lse, an empty row has out 0, lse = sink)
-            const float denom = li + exp2f(attn_sink - mi);
+            const float denom = A::add(li, A::ex2(A::sub(attn_sink, mi)));
             if (idx_in_warpgroup < params.h_q) {
                 float cur_lse;
                 if (li == 0.0f) cur_lse = params.sink ? __ldg(params.sink + idx_in_warpgroup) : +CUDART_INF_F;
                 else cur_lse = fma(mi, CUDART_LN2_F, logf(denom));
                 params.lse[(int64_t)args.row * params.lse_row_stride + idx_in_warpgroup] = cur_lse;
             }
-            const float o_scale = li == 0.0f ? 0.0f : __fdividef(1.0f, denom);
+            const float o_scale = li == 0.0f ? 0.0f : A::rcp(denom);
             const float2 o_scale_float2 = make_float2(o_scale, o_scale);
+            if constexpr (L::LOWBIT) {
+                // the leaf's low-bit epilogue (lowbit.cuh): no staging slot, direct stores of whole 32-dim tiles
+                {
+                    auto [last_sv_buf_idx, last_sv_bar_phase] = rs.offset_by(-1).get<NUM_BUFS>();
+                    plan.bar_sv_done[last_sv_buf_idx].wait(last_sv_bar_phase);
+                    ku::tcgen05_after_thread_sync();
+                }
+                const int h = idx_in_warpgroup % MMA_M;
+                float ob[B_EPI];
+                CUTE_UNROLL
+                for (int c = 0; c < D_V/B_EPI_SB; ++c) {
+                    CUTE_UNROLL
+                    for (int kk = 0; kk < B_EPI_SB/B_EPI/(128/MMA_M); ++kk) {
+                        ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + c*(B_EPI_SB/(128/MMA_M)) + kk*B_EPI, ob);
+                        cutlass::arch::fence_view_async_tmem_load();
+                        const int col0 = c*B_EPI_SB + (idx_in_warpgroup/MMA_M)*(B_EPI_SB/(128/MMA_M)) + kk*B_EPI;
+                        if (h < params.h_q) {
+                            CUTE_UNROLL
+                            for (int b = 0; b < B_EPI / 32; ++b)
+                                lowbit_tile32(ob + 32 * b, col0 + 32 * b, o_scale, params.lowbit, params.rope, args.row, h);
+                        }
+                    }
+                }
+                ku::tcgen05_before_thread_sync();
+                return;
+            }
 
             auto [o_slot_idx, __] = rs.offset_by(+2).get<NUM_BUFS>();
             Tensor sO = make_tensor(make_smem_ptr(plan.qko_slots[o_slot_idx].data()), typename L::SmemLayoutO{});
@@ -374,6 +419,7 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
             cute::tma_store_arrive();
         });
         cute::tma_store_wait<0>();              // P4: the last row's store drained before the CTA exits
+        if constexpr (L::LOWBIT) NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);  // every TMEM load done
         // free at the allocated base (R3: read from the slot, as every allocation site does; a 512-column
         // allocation can only start at column 0, asserted at allocation, so the instruction's operand is unchanged)
         if (warp_idx == 3) cute::TMEM::Allocator1Sm().free(plan.tmem_start_addr.data()[0], 512);
@@ -435,6 +481,46 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
                     auto [buf_idx, bar_phase] = rs.get<NUM_BUFS>();
                     plan.bar_raw_ready[buf_idx].wait(bar_phase);
                     const uint8_t *raw = reinterpret_cast<const uint8_t *>(plan.qko_slots[buf_idx].data()) + L::RAW_OFFSET;
+                    if constexpr (L::LOWBIT && EXTRA) {
+                        if (k >= args.num_orig_blocks) {
+                            // NVFP4 extra record: codes at 32 s + 4 ii, the e4m3 scale at 256 + 4 s + ii / 2;
+                            // KVBlockDequantizer's exact fp4 conversion
+                            uint32_t words[4][8], scw[4][8];
+                            CUTE_UNROLL
+                            for (int lr = 0; lr < 4; ++lr) {
+                                const uint8_t *rec = raw + (g + 16 * lr) * L::RAW_STRIDE;
+                                CUTE_UNROLL
+                                for (int s = 0; s < 8; ++s) words[lr][s] = *(const uint32_t *)(rec + s * 32 + ii * 4);
+                                const uint4 s0 = *(const uint4 *)(rec + 256), s1 = *(const uint4 *)(rec + 272);
+                                scw[lr][0] = s0.x; scw[lr][1] = s0.y; scw[lr][2] = s0.z; scw[lr][3] = s0.w;
+                                scw[lr][4] = s1.x; scw[lr][5] = s1.y; scw[lr][6] = s1.z; scw[lr][7] = s1.w;
+                            }
+                            NamedBarrier::arrive_and_wait(128, 4);       // every raw row read before the slot is overwritten
+                            const uint32_t dst = cute::cast_smem_ptr_to_uint(plan.qko_slots[buf_idx].data()) + dst_off;
+                            CUTE_UNROLL
+                            for (int part_idx = 0; part_idx < 2; ++part_idx) {
+                                CUTE_UNROLL
+                                for (int lr = 0; lr < 4; ++lr) {
+                                    CUTE_UNROLL
+                                    for (int s = part_idx * 4; s < part_idx * 4 + 4; ++s) {
+                                        // scale byte 4 s + ii / 2 = byte (ii / 2) of word s
+                                        const uint32_t sb = __byte_perm(scw[lr][s], 0, (uint32_t)(ii / 2) * 0x11);
+                                        const ku::nvbf16x2 scale = e4m3x2_to_bf16x2((uint16_t)sb);   // (s, s)
+                                        ku::nvbf16x2 data_bf16[4];
+                                        fp4x8_to_bf16x2x4(words[lr][s], data_bf16);
+                                        CUTE_UNROLL
+                                        for (int i = 0; i < 4; ++i) data_bf16[i] = __hmul2(data_bf16[i], scale);
+                                        asm volatile("st.weak.shared::cta.b128 [%0], %1;\n"
+                                                     :: "r"(dst + lr * 16 * 128 + s * B_TOPK * 128), "q"(*(__int128_t *)data_bf16));
+                                    }
+                                }
+                                cutlass::arch::fence_view_async_shared();
+                                plan.bar_kv_ready[buf_idx][part_idx].arrive();
+                            }
+                            rs.update();
+                            continue;
+                        }
+                    }
                     uint2 words[4][8];
                     uint32_t scales[4][4];
                     CUTE_UNROLL
@@ -564,9 +650,10 @@ dualrail_persist_kernel(__grid_constant__ const Params params, __grid_constant__
             run_outer_loop([&](const OuterloopArgs &args) {
                 if (params.rope.q) {
                     const int q_slot_idx = rs.offset_by(+1).get<NUM_BUFS>().first;
+                    const RopeQPair cs = rope_q_load(params.rope, args.row, lane_idx);
                     plan.bar_prologue_q.wait(args.outer_loop_phase);
                     Tensor sQ = make_tensor(make_smem_ptr(plan.qko_slots[q_slot_idx].data()), typename L::SmemLayoutQ{});
-                    rope_q_tile(sQ, params.h_q, params.rope, args.row, lane_idx);
+                    rope_q_tile(sQ, params.h_q, params.rope, cs, lane_idx);
                     fence_view_async_shared();      // generic-proxy writes -> the tcgen05.cp reads
                     plan.bar_q_roped.arrive();
                 }

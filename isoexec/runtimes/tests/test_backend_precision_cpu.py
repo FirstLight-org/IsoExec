@@ -75,3 +75,36 @@ def test_native_tf32_setup_requires_coherent_ieee_policy_before_export(monkeypat
         cudnn.fp32_precision = previous[3]
         cudnn.conv.fp32_precision = previous[4]
         cudnn.rnn.fp32_precision = previous[5]
+
+
+def test_deterministic_mode_keeps_allocations_unfilled(monkeypatch):
+    """Deterministic algorithms on, ``fill_uninitialized_memory`` off, on the first install and on the re-install."""
+    from isoexec.runtimes import trainer_installs
+
+    class Gqa:
+        @staticmethod
+        def install(deterministic_backward):
+            return {"recipe": "stub", "deterministic_backward": deterministic_backward}
+
+    monkeypatch.setattr("isoexec.ops._dispatch.backend_module", lambda family, part: Gqa)
+    previous = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
+                torch.utils.deterministic.fill_uninitialized_memory)
+    try:
+        torch.use_deterministic_algorithms(False)
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        receipt = trainer_installs.install_attention(deterministic_backward=True)
+        assert receipt["deterministic_algorithms"] and not receipt["deterministic_warn_only"]
+        assert torch.utils.deterministic.fill_uninitialized_memory is False
+        torch.use_deterministic_algorithms(False)
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        monkeypatch.setattr(trainer_installs, "_INSTALLED", {"deterministic_attention_backward": True,
+                                                             "attention_recipe": dict(receipt)})
+        trainer_installs.install_trainer_kernels(deterministic_attention_backward=True)
+        assert torch.are_deterministic_algorithms_enabled()
+        assert torch.utils.deterministic.fill_uninitialized_memory is False
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        trainer_installs.install_attention(deterministic_backward=False)
+        assert torch.utils.deterministic.fill_uninitialized_memory is True     # untouched without deterministic mode
+    finally:
+        torch.use_deterministic_algorithms(previous[0], warn_only=previous[1])
+        torch.utils.deterministic.fill_uninitialized_memory = previous[2]

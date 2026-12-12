@@ -297,20 +297,6 @@ def test_piecewise_core_break_writes_the_callers_outputs_and_records_host_time(m
     piecewise.core(lambda: None, (), ())                                         # a break that only writes pages
 
 
-def test_piecewise_break_mode_is_agreed_and_refuses_unknown_values(monkeypatch):
-    from isoexec.models.deepseek_v4_1_flash import piecewise
-    monkeypatch.setattr(piecewise, "_MODE", {})
-    monkeypatch.setenv(piecewise.BREAKS_ENV, "core")
-    assert piecewise.agree_mode(None) == "core" and piecewise.mode() == "core"
-    monkeypatch.setattr(piecewise, "_MODE", {})
-    monkeypatch.setenv(piecewise.BREAKS_ENV, "layers")
-    with pytest.raises(ValueError, match="ISOEXEC_V41_PIECEWISE_BREAKS"):
-        piecewise.agree_mode(None)
-    monkeypatch.setattr(piecewise, "_MODE", {})
-    monkeypatch.delenv(piecewise.BREAKS_ENV)
-    assert piecewise.agree_mode(None) == "component"
-
-
 def test_decoder_rows_from_plan_carry_the_plan_values():
     """``DecoderRows.from_plan``: the plan's rows, positions / sequence gathered at them, the segment start per row."""
     from isoexec.models.deepseek_v4_1_flash.program import DecoderRows

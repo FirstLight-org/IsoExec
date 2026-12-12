@@ -20,7 +20,10 @@ from isoexec.sync.weights import gather_full
 
 
 def _kind(owner: nn.Module) -> str:
-    """The tensor-owner kind that selects a below-units policy."""
+    """The tensor-owner kind that selects a below-units policy (an owner may declare it: ``BELOW_UNITS_KIND``)."""
+    declared = getattr(owner, "BELOW_UNITS_KIND", None)
+    if declared is not None:
+        return declared
     return "attn" if isinstance(owner, Attention) else "gdn" if isinstance(owner, GDN) else "other"
 
 

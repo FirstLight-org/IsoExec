@@ -20,6 +20,9 @@ are executed through ``linear_fn``; everything else is native:
 
 Torch glue is limited to allocation, views, contiguous copies of operands, ``arange`` index prep and
 one exact power-of-two scaling.
+
+The low-bit recipe (``LOWBIT_RECIPE``) swaps in the NVFP4 compressed-KV record, the low-bit leaf and the FP8 wo_a; its
+backward is straight-through on the BF16 recipe's kernels.
 """
 from __future__ import annotations
 
@@ -33,7 +36,9 @@ from ._extension import extension
 
 __all__ = ["attention_full", "rope_table", "row_op", "compressor_full", "attention_full_gen", "drive",
            "sink_attention", "supported_config", "DerivedWeightGuard", "WeightCache", "window_kv_qdq",
-           "compressed_kv_qdq"]
+           "compressed_kv_qdq", "LOWBIT_RECIPE", "lowbit_supported", "output_projection_lowbit", "woa_fp8",
+           "woa_fp8_weight", "mxfp8_to_bf16", "attention_lowbit", "grouped_out_grads", "q_rope_fma",
+           "lowbit_out_bf16", "woa_weight_deq", "LOWBIT_BWD_PROGRAM", "LOWBIT_BACKWARD_RECIPE"]
 
 _HUGE = 1 << 40
 
@@ -53,7 +58,8 @@ def _rope_key(cfg, ratio):
 
 
 def rope_table(cfg, ratio, length, device):
-    """(cos, sin) fp32 ``[P >= length, rd/2]``: the official ``precompute_freqs_cis`` on the CPU.
+    """(cos, sin) fp32 ``[P >= length, rd/2]``: the official ``precompute_freqs_cis`` evaluated on the CUDA ``device``,
+    as native builds it (CUDA's ``powf`` / ``cosf`` / ``sinf`` differ from a CPU evaluation in the last bits).
 
     Compressed layers use ``compress_rope_theta`` with YaRN, window-only layers ``rope_theta`` without.
     Row p is independent of the table length (``outer(arange, freqs)`` per row), so the table grows by
@@ -61,19 +67,23 @@ def rope_table(cfg, ratio, length, device):
     """
     from .reference import rope_frequencies
 
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("the RoPE table is native's CUDA evaluation of precompute_freqs_cis: pass a CUDA device")
     key = (_rope_key(cfg, ratio), str(device))
     hit = _TABLES.get(key)
     if hit is not None and hit[2] >= length:
         return hit[0], hit[1]
     cap = max(1024, 1 << max(0, int(length - 1).bit_length()))
     rd, base, scaling = key[0]
-    if scaling is None:
-        f = rope_frequencies(rd, cap, 0, base, 1.0, 1.0, 1.0)
-    else:
-        f = rope_frequencies(rd, cap, scaling[3], base, scaling[0], scaling[1], scaling[2])
+    with torch.device(device):
+        if scaling is None:
+            f = rope_frequencies(rd, cap, 0, base, 1.0, 1.0, 1.0)
+        else:
+            f = rope_frequencies(rd, cap, scaling[3], base, scaling[0], scaling[1], scaling[2])
     real = torch.view_as_real(f)
-    cos = real[..., 0].contiguous().to(device)
-    sin = real[..., 1].contiguous().to(device)
+    cos = real[..., 0].contiguous()
+    sin = real[..., 1].contiguous()
     _TABLES[key] = (cos, sin, cap)
     return cos, sin
 
@@ -439,6 +449,25 @@ def derived_weight_entries(module):
     return caches, f32
 
 
+def derived_weight_tensors(module):
+    """The derived and FP32 weight copies ``refresh_derived_weights(module)`` rewrites in full (aliases excluded)."""
+    def leaves(value):
+        return [t for v in value for t in leaves(v)] if isinstance(value, (tuple, list)) else [value]
+
+    caches, f32 = derived_weight_entries(module)
+    out = []
+    for c in caches:
+        for _, value, sources, _ in c._store.values():
+            shared = {s.untyped_storage().data_ptr() for s in sources}
+            out += [t for t in leaves(value) if t.untyped_storage().data_ptr() not in shared]
+    for k in f32:
+        ref, _, v = _F32[k]
+        p = ref()
+        if p is not None and v.untyped_storage().data_ptr() != p.untyped_storage().data_ptr():
+            out.append(v)
+    return out
+
+
 @torch.no_grad()
 def refresh_derived_weights(module):
     """Re-derive every cached FP32/BF16/concatenated copy of ``module``'s weights IN PLACE (same storage), so
@@ -590,12 +619,14 @@ def _bf16_weight(module, name, p, grad):
 # ---------------------------------------------------------------------------------------------
 # compressor
 class _PoolNormFn(torch.autograd.Function):
+    """``pool_norm`` with its owned backward; ``fp32_pool``: the low-bit recipe's norm of the FP32 pooled value."""
+
     @staticmethod
-    def forward(ctx, proj, w, ratio, eps, B, T):
+    def forward(ctx, proj, w, ratio, eps, B, T, fp32_pool=False):
         C = T // ratio
         out = torch.empty((B * C, 512), dtype=torch.bfloat16, device=proj.device)
         wf = f32_param(w)
-        extension().pool_norm(proj, ratio, wf, float(eps), out, C, T, None, None, None)
+        extension().pool_norm(proj, ratio, wf, float(eps), out, C, T, None, None, None, bool(fp32_pool))
         ctx.save_for_backward(proj, wf)
         ctx.meta = (ratio, eps, B, T, w.requires_grad, w.dtype)
         return out
@@ -610,12 +641,64 @@ class _PoolNormFn(torch.autograd.Function):
         extension().pool_norm_bwd(proj, ratio, wf, float(eps), dy.contiguous().to(torch.bfloat16), C, T,
                                   dproj, dw_rows)
         dw = segment_sum(dw_rows).to(wdtype) if need_dw else None
-        return dproj, dw, None, None, None, None
+        return dproj, dw, None, None, None, None, None
 
 
-def compressor_full(comp, x2d, B, T, ratio, eps):
-    """Pre-RoPE latent ``[B*C, 512]`` bf16 and the FP32 projection (ratio > 1) for decode state."""
+class _LatentNormF32Fn(torch.autograd.Function):
+    """``latent_norm_fp32``, straight-through over its BF16 rounding; ``dw`` by the fixed segment sum."""
+
+    @staticmethod
+    def forward(ctx, proj, w, eps):
+        wf = f32_param(w)
+        out = torch.empty((proj.shape[0], 512), dtype=torch.bfloat16, device=proj.device)
+        if proj.shape[0]:
+            extension().latent_norm_f32(proj, wf, float(eps), out)
+        ctx.save_for_backward(proj, wf)
+        ctx.meta = (eps, w.requires_grad, w.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        proj, wf = ctx.saved_tensors
+        eps, need_dw, wdtype = ctx.meta
+        # fixed 512-column sums: the batch-invariant ``mean.dim`` is a Triton JIT kernel the train seal refuses
+        r = torch.rsqrt(proj.square().sum(-1, keepdim=True) / 512 + eps)
+        n = proj * r
+        g = dy.float() * wf
+        dproj = r * (g - n * (g * n).sum(-1, keepdim=True) / 512)
+        dw = None
+        if need_dw:
+            dw = (segment_sum(dy.float() * n) if proj.shape[0] else torch.zeros_like(wf)).to(wdtype)
+        return dproj, dw, None
+
+
+def latent_norm_fp32(proj, w, eps):
+    """N4: RMSNorm of the FP32 GEMM row ``proj [rows, 512]``, rounded to BF16 once."""
+    out = torch.empty((proj.shape[0], 512), dtype=torch.bfloat16, device=proj.device)
+    if proj.shape[0]:
+        extension().latent_norm_f32(proj, f32_param(w), float(eps), out)
+    return out
+
+
+def ratio1_latent(comp, x2d, eps, *, lowbit=False, proj=None):
+    """The ratio-1 compressor's pre-RoPE BF16 latent; the low-bit recipe (N4) norms the GEMM's FP32 root.
+    ``proj``: the GEMM output already computed in the recipe's dtype."""
+    if proj is None:
+        proj = mm(x2d, _bf16_weight(comp, "wkv", comp.wkv.weight, False), root_fp32=lowbit)
+    if lowbit:
+        return latent_norm_fp32(proj, comp.norm.weight, eps)
+    return _row(proj, comp.norm.weight, spec.ROW_LATENT_NORM, 512, eps=eps)
+
+
+def compressor_full(comp, x2d, B, T, ratio, eps, *, lowbit=False):
+    """Pre-RoPE latent ``[B*C, 512]`` bf16 and the FP32 projection (ratio > 1) for decode state. ``lowbit``: norm the
+    FP32 GEMM root / pooled value (native's ``_store_latent``) instead of its BF16 rounding."""
     grad = torch.is_grad_enabled()
+    if ratio == 1 and lowbit:
+        if grad and (x2d.requires_grad or comp.wkv.weight.requires_grad or comp.norm.weight.requires_grad):
+            proj = linear(x2d, _bf16_weight(comp, "wkv", comp.wkv.weight, True), root_fp32=True)
+            return _LatentNormF32Fn.apply(proj, comp.norm.weight, eps), None
+        return ratio1_latent(comp, x2d, eps, lowbit=True), None
     if ratio == 1:
         lat = linear(x2d, _bf16_weight(comp, "wkv", comp.wkv.weight, grad))
         return _row(lat, comp.norm.weight, spec.ROW_LATENT_NORM, 512, eps=eps), None
@@ -629,10 +712,10 @@ def compressor_full(comp, x2d, B, T, ratio, eps):
     if B * (T // ratio) == 0:
         return torch.empty((0, 512), dtype=torch.bfloat16, device=x2d.device), proj
     if grad and (proj.requires_grad or comp.norm.weight.requires_grad):
-        return _PoolNormFn.apply(proj, comp.norm.weight, ratio, eps, B, T), proj
+        return _PoolNormFn.apply(proj, comp.norm.weight, ratio, eps, B, T, lowbit), proj
     out = torch.empty((B * (T // ratio), 512), dtype=torch.bfloat16, device=x2d.device)
     extension().pool_norm(proj, ratio, f32_param(comp.norm.weight), float(eps), out,
-                          T // ratio, T, None, None, None)
+                          T // ratio, T, None, None, None, lowbit)
     return out, proj
 
 
@@ -995,7 +1078,7 @@ def sink_forward(q3, kv2, lists, sink, scale, recipe):
 #: Selected by ``ISOEXEC_SPARSE_BWD`` or ``BWD_PROVIDER``; every backward records its program tag in
 #: ``BACKWARD_PROGRAMS_USED`` (``backward_programs_used()``).
 BWD_PROVIDER = None
-#: TP degree of the trainer's attention, set by the caller when known (else read from Megatron's parallel state)
+#: TP degree of the trainer's attention, set by the caller when known (else Megatron's parallel state)
 BWD_TP_DEGREE = None
 BWD_PROGRAM_TAGS = {"cudnn_det": "cudnn_dsa_bwd_det", "isoexec": "sm100_sparse_bwd_v1",
                     "cudnn": "cudnn_dsa_bwd_nondet_DIAGNOSTIC"}
@@ -1024,9 +1107,10 @@ def _tp_degree():
     if BWD_TP_DEGREE is not None:
         return int(BWD_TP_DEGREE)
     try:
-        from megatron.core import parallel_state as ps
-        if ps.model_parallel_is_initialized():
-            return int(ps.get_tensor_model_parallel_world_size())
+        from isoexec.runtimes.megatron.parallel import tensor_parallel_degree
+        tp = tensor_parallel_degree()
+        if tp is not None:
+            return tp
     except Exception:  # noqa: BLE001
         pass
     if torch.distributed.is_available() and torch.distributed.is_initialized() and \
@@ -1241,28 +1325,34 @@ class _GroupedOutFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        """dO_g = dY_g Wa_g, dWa_g = dY_g^T O_g by mm_sm100/general ``bmm`` reading the token-major dY as
-        [G, M, R] (row pitch G*R), Wa as [G, R, Dg] and O as [G, M, Dg] in place (ksegtree recipe)."""
-        from isoexec.ops.mm.mm_sm100.general import ops as gen
         og, wa = ctx.saved_tensors
         G, R = ctx.meta
-        M, Dg = og.shape[1], og.shape[2]
-        dyb = dy.to(torch.bfloat16)
-        if dyb.stride(-1) != 1 or dyb.stride(0) != G * R:
-            dyb = dyb.contiguous()
-        dyg = dyb.view(M, G, R).transpose(0, 1)                                         # [G, M, R] view
-        wg = wa.reshape(G, R, Dg)
-        dog = dwa = None
-        if ctx.needs_input_grad[0]:
-            dog = gen.bmm(dyg, wg)
-        if ctx.needs_input_grad[1]:
-            a, o = dyg, og
-            if M % 64:
-                pad = (-M) % 64
-                a = torch.nn.functional.pad(dyg, (0, 0, 0, pad))
-                o = torch.nn.functional.pad(og, (0, 0, 0, pad))
-            dwa = gen.bmm(a.transpose(1, 2), o).reshape(G * R, Dg).to(wa.dtype)
-        return dog, dwa, None, None, None
+        dog, dwa = grouped_out_grads(dy, og, wa, G, R, need_og=ctx.needs_input_grad[0],
+                                     need_wa=ctx.needs_input_grad[1])
+        return dog, (None if dwa is None else dwa.to(wa.dtype)), None, None, None
+
+
+def grouped_out_grads(dy, og, wa, G, R, *, need_og=True, need_wa=True):
+    """dO_g = dY_g Wa_g and dWa_g = dY_g^T O_g (FP32) by mm_sm100/general ``bmm`` on in-place [G, M, R] / [G, R, Dg] /
+    [G, M, Dg] views (ksegtree recipe; dWa's token axis zero-padded to a multiple of 64)."""
+    from isoexec.ops.mm.mm_sm100.general import ops as gen
+    M, Dg = og.shape[1], og.shape[2]
+    dyb = dy.to(torch.bfloat16)
+    if dyb.stride(-1) != 1 or dyb.stride(0) != G * R:
+        dyb = dyb.contiguous()
+    dyg = dyb.view(M, G, R).transpose(0, 1)                                         # [G, M, R] view
+    wg = wa.reshape(G, R, Dg)
+    dog = dwa = None
+    if need_og:
+        dog = gen.bmm(dyg, wg)
+    if need_wa:
+        a, o = dyg, og
+        if M % 64:
+            pad = (-M) % 64
+            a = torch.nn.functional.pad(dyg, (0, 0, 0, pad))
+            o = torch.nn.functional.pad(og, (0, 0, 0, pad))
+        dwa = gen.bmm(a.transpose(1, 2), o).reshape(G * R, Dg)
+    return dog, dwa
 
 
 #: wo_a with one output group per rank (TP8) on mm_sm100's dense GEMM instead of the grouped einsum.
@@ -1312,29 +1402,40 @@ def supported_config(cfg):
     return True
 
 
-def attention_full(module, x, cfg, index, state, *, linear_fn, dequant_fn, recipe=None, cache=None, cache_rows=None):
+def attention_full(module, x, cfg, index, state, *, linear_fn, dequant_fn, recipe=None, cache=None, cache_rows=None,
+                   lowbit=False):
     """Full-sequence (prefill / training) forward of one layer; ``state`` is shared across layers.
 
     With ``cache`` (a ``cache.DecodeCache``) the layer's decode state is published for the batch
-    slots ``cache_rows`` (default ``range(B)``), which must be empty (position 0).
+    slots ``cache_rows`` (default ``range(B)``), which must be empty (position 0); ``lowbit`` as ``attention_full_gen``.
     """
     return drive(attention_full_gen(module, x, cfg, index, state, linear_fn=linear_fn, dequant_fn=dequant_fn,
-                                    recipe=recipe, cache=cache, cache_rows=cache_rows))
+                                    recipe=recipe, cache=cache, cache_rows=cache_rows, lowbit=lowbit))
 
 
 def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, recipe=None, cache=None,
-                       cache_rows=None, tp=1):
+                       cache_rows=None, tp=1, lowbit=False):
     """The composition as a generator over its cross-rank reductions (``tp.py``).
 
     ``module`` holds this rank's shard (``tp`` ranks: heads and output groups split evenly; the
     indexer and everything else replicated). The index scores are computed locally on every rank
     (``index_scores``), so it yields nothing; it returns this rank's ``wo_b`` output (an FP32 subtree
     root when tp > 1), which the host reduces.
+
+    ``lowbit``: the low-bit recipe, bit for bit ``paged.PagedPools(lowbit=True)``; under autograd it records the
+    straight-through backward (``_LowbitOutFn``).
     """
     yield from ()          # host protocol (tp.py, TreeReducer.run, drive): no intermediate reduction
     supported_config(cfg)
     if x.ndim != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
         raise ValueError("native attention expects CUDA BF16 [batch, sequence, hidden]")
+    if lowbit:
+        lowbit_supported(cfg, tp)
+        if recipe not in (None, 3):
+            raise ValueError(f"the low-bit recipe is the dual-rail leaf's (recipe 3), not recipe {recipe}")
+        if cache is not None:
+            raise NotImplementedError("the contiguous decode cache holds the BF16 recipe's records; the low-bit recipe's "
+                                      "engine form is paged.PagedPools(lowbit=True)")
     B, T, hid = x.shape
     H, D = cfg.num_attention_heads // tp, cfg.head_dim
     ratio, W, eps = cfg.compress_ratios[index], cfg.sliding_window, cfg.rms_norm_eps
@@ -1343,7 +1444,8 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
     qa = linear_fn(module.wq_a, x).reshape(B * T, -1)
     qr = _row(qa, module.q_norm.weight, spec.ROW_Q_NORM, cfg.q_lora_rank, eps=eps)
     q = linear_fn(module.wq_b, qr.view(B, T, -1)).reshape(B * T * H, D)
-    q = q_rope(q, D, table, Pos(div=H, mod=T))
+    if not lowbit:                         # the low-bit leaf rotates the query itself
+        q = q_rope(q, D, table, Pos(div=H, mod=T))
     kvr = linear_fn(module.wkv, x).reshape(B * T, D)
     C = T // ratio if ratio else 0
     comp = None
@@ -1351,7 +1453,7 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
     if ratio:
         latent = None
         if index in cfg.kv_source_layer_ids:
-            latent, proj = compressor_full(module.compressor, x2d, B, T, ratio, eps)
+            latent, proj = compressor_full(module.compressor, x2d, B, T, ratio, eps, lowbit=lowbit)
             state["compressor_proj"] = proj
         if index in cfg.index_source_layer_ids:
             if C == 0:
@@ -1373,8 +1475,9 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
                     topk = select_full(scores, ke, cfg, index, state, B, T, C)
             state["topk_native"] = topk
         if latent is not None:
-            state["compress_kv_native"] = _row(latent, None, spec.ROW_COMPRESSED_KV, 512, table=table,
-                                               pos=Pos(mod=max(C, 1), mul=ratio))
+            state["compress_kv_native"] = _row(latent, None,
+                                               spec.ROW_COMPRESSED_KV_NVFP4 if lowbit else spec.ROW_COMPRESSED_KV, 512,
+                                               table=table, pos=Pos(mod=max(C, 1), mul=ratio))
         if "compress_kv_native" not in state or "topk_native" not in state:
             raise ValueError("compressed KV and index sources must precede their consumers")
         comp = state["compress_kv_native"]
@@ -1383,7 +1486,11 @@ def attention_full_gen(module, x, cfg, index, state, *, linear_fn, dequant_fn, r
     kvbuf = _kv_buffer(kvr.contiguous(), module.kv_norm.weight, comp, B, T, C, eps, table)
     K = W + (cfg.index_topk if ratio else 0)
     lists = torch.empty((B * T, K), dtype=torch.int32, device=x.device)
-    extension().build_lists(topk, None, B * T, T, S, 0, T, W, list_mode(recipe), lists)
+    extension().build_lists(topk, None, B * T, T, S, 0, T, W, list_mode(3 if lowbit else recipe), lists)
+    if lowbit:
+        pos = torch.arange(B * T, dtype=torch.int32, device=x.device) % T
+        return attention_lowbit(module, q.view(B * T, H, D), kvbuf, lists, cfg, table, pos, linear_fn, dequant_fn,
+                                tp=tp).view(B, T, -1)
     o = sink_attention(q.view(B * T, H, D), kvbuf, lists, module.attn_sink, D ** -0.5, recipe)
     if cache is not None:
         cache.write_prefill(module, index, kvbuf, state, B, T, C, cache_rows)
@@ -1411,15 +1518,18 @@ def output_projection(module, o, cfg, table, pos, B, T, linear_fn, dequant_fn, t
         wa = _cache(module).get("wo_a", tuple(module.wo_a.parameters()),
                                 lambda: dequant_fn(module.wo_a).to(torch.bfloat16).contiguous())
     y = _grouped_out(og, wa, G, cfg.o_lora_rank, deepgemm=bool(getattr(linear_fn, "grouped_deepgemm", False)))
+    return _wo_b(module, y, linear_fn, tp).view(B, T, -1)
+
+
+def _wo_b(module, y, linear_fn, tp):
+    """wo_b on the token-major BF16 ``y``: this rank's root of the fixed leaf tree."""
     if getattr(linear_fn, "supports_leaf_tree", False):
         # a caller-supplied provider of the fixed TP_LEAVES-leaf FP32 tree (per-leaf FP32 roots):
         # BF16 root at tp = 1, FP32 subtree root at tp > 1
-        out = linear_fn(module.wo_b, y, leaves=spec.TP_LEAVES // tp, fp32_root=tp > 1)
-    else:
-        # an arbitrary linear_fn chooses its own K reduction order, which would make the output depend
-        # on the TP degree; the built-in leaf tree (mm_sm100, BF16 weights) is used instead
-        out = wo_b_tree(module.wo_b, y, tp)
-    return out.view(B, T, -1)
+        return linear_fn(module.wo_b, y, leaves=spec.TP_LEAVES // tp, fp32_root=tp > 1)
+    # an arbitrary linear_fn chooses its own K reduction order, which would make the output depend
+    # on the TP degree; the built-in leaf tree (mm_sm100, BF16 weights) is used instead
+    return wo_b_tree(module.wo_b, y, tp)
 
 
 class _LeafTreeFn(torch.autograd.Function):
@@ -1600,3 +1710,235 @@ def wo_b_tree(mod, y, tp=1):
     if torch.is_grad_enabled() and (w.requires_grad or y.requires_grad):
         return _WoBFn.apply(y, w, tp)
     return _wo_b_forward(_cache(mod).get("wob_bf16", (w,), lambda: w.to(torch.bfloat16).contiguous()), y, tp)
+
+
+# ---------------------------------------------------------------------------------------------
+#: The low-bit recipe (docs/v41-flash-lowbit.md), the same program in ``paged.PagedPools(lowbit=True)`` (engine) and
+#: ``attention_full(lowbit=True)`` (trainer).
+LOWBIT_RECIPE = "deepseek_v41_attn_lowbit_sm100_v1"
+LOWBIT_SUB_RECIPES = {
+    "compressed_kv": "nvfp4_e2m1_b16_e4m3_v1",
+    "sparse": "sm100_sparse_dualrail_lowbit_v1",
+    "wo_a": "deepgemm_fp8_einsum_1x1x32_128x4_v1",        # woa_fp8_reference states it
+    "wo_b": "sm100_tcgen05_segtree_v1",
+}
+
+
+def lowbit_supported(cfg, tp=1):
+    """Raise ValueError unless every output group at TP ``tp`` holds 8 heads (the leaf's wo_a layout)."""
+    H, G = cfg.num_attention_heads // tp, cfg.o_groups // tp
+    if G < 1 or H != 8 * G or cfg.head_dim != 512:
+        raise ValueError("the low-bit recipe serves output groups of 8 heads of dim 512 (the leaf's wo_a layout)")
+    if cfg.o_lora_rank % 128:
+        raise ValueError("the low-bit wo_a writes 128x4 scale tiles: o_lora_rank must be a multiple of 128")
+    return True
+
+
+def refuse_lowbit_grad(module, x):
+    """Refuse autograd on the paged (engine) low-bit path, which is forward only."""
+    if torch.is_grad_enabled() and (x.requires_grad or any(p.requires_grad for p in module.parameters())):
+        raise NotImplementedError("the low-bit attention recipe is forward only; run it under torch.no_grad()")
+
+
+def _e4m3_blocks_32x32(w):
+    """A master as 32x32-block FP8 bytes at the least fitting UE8M0 scale: (E4M3 codes, UE8M0 bytes)."""
+    N, K = w.shape
+    v = w.detach().float().view(N // 32, 32, K // 32, 32)
+    mant, ex = torch.frexp(v.abs().amax(dim=(1, 3)))                     # amax = mant 2^ex, mant in [0.5, 1)
+    e = (ex.to(torch.int32) - 9 + (mant > 0.875).to(torch.int32)).clamp(-127, 127)
+    codes = (v * torch.exp2(-e.float())[:, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return codes.view(N, K), (e + 127).to(torch.uint8)
+
+
+def _held_codes(holder):
+    """The holder's codes: ``weight``, or on the trainer those derived now from its master and scale."""
+    return holder.codes() if getattr(holder, "derives_codes", False) else holder.weight
+
+
+def woa_fp8_weight(module, dequant_fn, cfg, groups):
+    """wo_a as ``fp8_einsum``'s B operand with K permuted to the leaf's output order (as native does at load), cached
+    per weight version; a trainer holder derives it per call."""
+    from .woa_fp8_reference import pack_mn_major, weight_row_sf
+    wa = module.wo_a
+    R, D = cfg.o_lora_rank, cfg.head_dim
+    hg = cfg.num_attention_heads // cfg.o_groups
+
+    def make():
+        w, scale = _held_codes(wa), getattr(wa, "scale", None)
+        if w.dtype == torch.float8_e4m3fn and scale is not None:
+            codes, sf = w.detach(), scale.detach().contiguous().view(torch.uint8)
+        else:
+            codes, sf = _e4m3_blocks_32x32(dequant_fn(wa))
+        if codes.shape != (groups * R, hg * D) or sf.shape != (groups * R // 32, hg * D // 32):
+            raise ValueError(f"wo_a: {tuple(codes.shape)} is not {groups} output groups of {R} x {hg * D}")
+        codes = codes.reshape(groups * R, hg, D // 32, 32).transpose(1, 2).reshape(groups, R, hg * D).contiguous()
+        sf = sf.reshape(groups * R // 32, hg, D // 32).transpose(1, 2).reshape(groups * R // 32, hg * D // 32)
+        return codes, pack_mn_major(weight_row_sf(sf, groups, R))
+    if getattr(wa, "master", None) is not None:
+        with torch.no_grad():
+            return make()
+    return _cache(module).get("wo_a_fp8", (*wa.parameters(), *wa.buffers()), make)
+
+
+def _dg():
+    from isoexec.ops.mm.deepgemm_sm100.ops import _dg as load
+    return load()
+
+
+def woa_fp8(module, out, cfg, rows, dequant_fn, tp=1, *, gemm_scales=False):
+    """FP8 wo_a (``fp8_einsum``, recipe (1, 1, 32)) on the leaf's output pair -> wo_b's MXFP8 input; ``gemm_scales``
+    writes the scales in the FP8 GEMM's A layout instead of 128x4 tiles (same bytes)."""
+    data, scale = out
+    G, R = cfg.o_groups // tp, cfg.o_lora_rank
+    w, wsf = woa_fp8_weight(module, dequant_fn, cfg, G)
+    z = torch.empty((rows, G, R), dtype=torch.float8_e4m3fn, device=data.device)
+    if gemm_scales:
+        from isoexec.ops.mm.deepseek_fp8_sm100.ops import packed_scales
+        zs = packed_scales(rows, G * R, data.device)
+    else:
+        zs = torch.empty(((rows + 127) // 128, G * R // 128, 128), dtype=torch.int32, device=data.device)
+    if rows:
+        with torch.cuda.device(data.device):
+            _dg().fp8_einsum("bhr,hdr->bhd", (data, scale), (w, wsf), (z, zs), recipe=(1, 1, 32),
+                             use_128x4_sfd_layout=not gemm_scales)
+    return z, zs
+
+
+def mxfp8_to_bf16(z, zs):
+    """wo_b's MXFP8 input (``z``, 128x4 UE8M0 words ``zs``) decoded exactly to BF16 ``[rows, C]``."""
+    rows = z.shape[0]
+    C = math.prod(z.shape[1:])
+    tiles = zs.shape[0]
+    e = zs.view(torch.uint8).view(tiles, C // 128, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(tiles * 128, C // 32)[:rows]
+    scale = (e.to(torch.int16) << 7).view(torch.bfloat16)               # 2^(e - 127): exponent field e, mantissa 0
+    return (z.reshape(rows, C // 32, 32).to(torch.bfloat16) * scale.unsqueeze(-1)).view(rows, C)
+
+
+def output_projection_lowbit(module, out, cfg, rows, linear_fn, dequant_fn, tp=1):
+    """FP8 wo_a, then wo_b on its MXFP8 output as produced (a provider with ``codes``) or its exact BF16 decode.
+    Returns this rank's wo_b root (FP32 at tp > 1)."""
+    codes = getattr(linear_fn, "codes", None)
+    if codes is None:
+        z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp)
+        return _wo_b(module, mxfp8_to_bf16(z, zs), linear_fn, tp)
+    z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp, gemm_scales=True)
+    return codes(module.wo_b, z.view(rows, -1), zs, leaves=spec.TP_LEAVES // tp, fp32_root=tp > 1)
+
+
+# ---------------------------------------------------------------------------------------------
+#: The low-bit leaf's backward recomputes Delta from the scores: rowsum(O * dO) on the FP8 output would carry its error.
+LOWBIT_BWD_PROGRAM = BWD_PROGRAM_TAGS["isoexec"]
+LOWBIT_BACKWARD_RECIPE = "deepseek_v41_attn_lowbit_ste_bwd_v1"
+
+
+def _fma32(a, b, c):
+    """Correctly rounded fp32 ``fma`` on the device (exact binary64 product, round-to-odd TwoSum, then RN); finite."""
+    a, b, c = a.double(), b.double(), c.double()
+    p = a * b
+    s = p + c
+    bb = s - p
+    e = (p - (s - bb)) + (c - bb)
+    odd = (s.view(torch.int64) & 1).bool()
+    fix = torch.isfinite(s) & (e != 0) & ~odd
+    s = torch.where(fix, torch.nextafter(s, torch.where(e > 0, torch.full_like(s, math.inf),
+                                                        torch.full_like(s, -math.inf))), s)
+    return s.float()
+
+
+def q_rope_fma(q, table, pos):
+    """The low-bit leaf's FMA-form Q RoPE on the host, bit for bit its shared-memory QK operand."""
+    cos, sin = table
+    c = cos.index_select(0, pos.long())[:, None, :]
+    s_ = sin.index_select(0, pos.long())[:, None, :]
+    a, b = q[..., 448::2].float(), q[..., 449::2].float()
+    re = _fma32(a, c.expand_as(a), -(b * s_))
+    im = _fma32(a, s_.expand_as(a), b * c)
+    out = q.clone()
+    out[..., 448::2] = re.to(torch.bfloat16)
+    out[..., 449::2] = im.to(torch.bfloat16)
+    return out
+
+
+def lowbit_out_bf16(codes, scale):
+    """The leaf's output pair decoded exactly to head-major BF16 ``[G, R, 8 * 512]``, as ``wo_a`` reads it."""
+    R, G = codes.shape[0], codes.shape[1]
+    e = scale.contiguous().view(torch.uint8).view(R, G, 16, 8).permute(1, 0, 3, 2)       # byte h + 8c -> [G, R, h, c]
+    s = (e.to(torch.int16) << 7).view(torch.bfloat16)                                    # 2^(e - 127), exact
+    v = codes.view(R, G, 16, 8, 32).permute(1, 0, 3, 2, 4).to(torch.bfloat16)           # [G, R, h, c, j]
+    return (v * s.unsqueeze(-1)).reshape(G, R, 8 * 512)
+
+
+def woa_weight_deq(module, dequant_fn, cfg, groups):
+    """``W_deq`` of ``woa_fp8_weight``: its exact values, head-major BF16 ``[groups * o_lora_rank, 8 * 512]``."""
+    wa = module.wo_a
+    w, scale = _held_codes(wa), getattr(wa, "scale", None)
+    if w.dtype == torch.float8_e4m3fn and scale is not None:
+        codes, sf = w.detach(), scale.detach().contiguous().view(torch.uint8)
+    else:
+        codes, sf = _e4m3_blocks_32x32(dequant_fn(wa).detach())
+    N, K = codes.shape
+    e = (sf.to(torch.int16) << 7).view(torch.bfloat16)                                  # 2^(e - 127) per block
+    v = codes.to(torch.bfloat16).view(N // 32, 32, K // 32, 32) * e[:, None, :, None]
+    return v.view(N, K)
+
+
+class _LowbitOutFn(torch.autograd.Function):
+    """The low-bit leaf and FP8 ``wo_a`` with a straight-through backward at every cast, rotations transposed, and the
+    sink gradient by fixed 256-row segments (TP-invariant)."""
+
+    @staticmethod
+    def forward(ctx, q, kv, sink, wa, lists, meta):
+        from isoexec.ops.attention.sparse_sm100.dualrail import dualrail_attn_lowbit
+        module, cfg, table, pos, dequant_fn, tp, rows = meta
+        out, lse = dualrail_attn_lowbit(q, kv, lists, cfg.head_dim ** -0.5, rope=(table[0], table[1], pos), sink=sink)
+        z, zs = woa_fp8(module, out, cfg, rows, dequant_fn, tp)
+        ctx.save_for_backward(q, kv, lists, lse, out[0], out[1], sink, pos)
+        ctx.meta = (module, cfg, table, dequant_fn, tp, wa.dtype, sink.dtype)
+        return mxfp8_to_bf16(z, zs)
+
+    @staticmethod
+    def backward(ctx, dy):
+        from isoexec.ops.attention.sparse_sm100.bwd import sparse_attn_bwd
+        q, kv, lists, lse, codes, scale, sink, pos = ctx.saved_tensors
+        module, cfg, table, dequant_fn, tp, wa_dtype, sink_dtype = ctx.meta
+        need_q, need_kv, need_sink, need_wa = ctx.needs_input_grad[:4]
+        R, H, D = q.shape
+        G, Ro = cfg.o_groups // tp, cfg.o_lora_rank
+        a = lowbit_out_bf16(codes, scale)                                        # [G, R, 8 * 512] head-major
+        w_deq = woa_weight_deq(module, dequant_fn, cfg, G)
+        need_attn = need_q or need_kv or need_sink
+        da, dwa = grouped_out_grads(dy, a, w_deq, G, Ro, need_og=need_attn, need_wa=need_wa)
+        del a
+        dq = dkv = dsink = None
+        if need_attn:
+            rpos = Pos(pos=pos, div=H)
+            do = row_bwd(spec.ROW_OUT_INV_ROPE, q.view(R * H, D), da.reshape(R * H, D), D, table=table, pos=rpos,
+                         group_major=(R, H, H // G)).view(R, H, D)
+            del da
+            with torch.cuda.device(q.device):
+                dq_r, dkv, delta = sparse_attn_bwd(q_rope_fma(q, table, pos), kv, extension().compact_lists(lists),
+                                                       None, lse, do, cfg.head_dim ** -0.5, recompute_delta=True,
+                                                       return_delta=True)
+            BACKWARD_PROGRAMS_USED.add(LOWBIT_BWD_PROGRAM)
+            if need_sink:
+                p_sink = torch.exp(torch.sub(sink.detach().float()[None, :], lse))
+                dsink = torch.neg(segment_sum(torch.mul(p_sink, delta))).to(sink_dtype)
+            if need_q:
+                dq = row_bwd(spec.ROW_Q_ROPE, q.view(R * H, D), dq_r.view(R * H, D), D, table=table,
+                             pos=rpos).view(R, H, D)
+        return (dq, dkv if need_kv else None, dsink, None if dwa is None else dwa.to(wa_dtype), None, None)
+
+
+def attention_lowbit(module, q, kv, lists, cfg, table, pos, linear_fn, dequant_fn, tp=1):
+    """The low-bit leaf on unroped ``q`` over BF16 KV rows, FP8 wo_a, then wo_b; ``_LowbitOutFn`` under autograd."""
+    R = q.shape[0]
+    sink = module.attn_sink
+    pos = pos if (pos.dtype == torch.int32 and pos.is_contiguous()) else pos.to(torch.int32).contiguous()
+    if torch.is_grad_enabled():
+        wa = dequant_fn(module.wo_a)
+        if q.requires_grad or kv.requires_grad or sink.requires_grad or wa.requires_grad:
+            y = _LowbitOutFn.apply(q, kv, sink, wa, lists, (module, cfg, table, pos, dequant_fn, tp, R))
+            return _wo_b(module, y, linear_fn, tp)
+    from isoexec.ops.attention.sparse_sm100.dualrail import dualrail_attn_lowbit
+    o, _ = dualrail_attn_lowbit(q, kv, lists, cfg.head_dim ** -0.5, rope=(table[0], table[1], pos), sink=sink)
+    return output_projection_lowbit(module, o, cfg, R, linear_fn, dequant_fn, tp=tp)

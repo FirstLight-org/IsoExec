@@ -46,6 +46,13 @@ template <int MODE> __device__ __forceinline__ float score(float x) {
 
 __device__ __forceinline__ float canon(float r) { return r != r ? -INFINITY : r; }
 
+//: Triton's fp32 `/` (div.full.f32, not round-to-nearest), the divide of V4.1's native weight rule.
+__device__ __forceinline__ float div_full(float a, float d) {
+  float r;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(d));
+  return r;
+}
+
 //: the ORDERED-INTEGER image of a canonical (non-NaN) key: u(a) > u(b) iff a > b, with -0.0 folded
 //: into +0.0 first (the float compare treats them as equal, so must the image). Every real key maps
 //: to >= u(-inf) = 0x007fffff, so 0 is free to mean EMPTY -- a masked or already-selected expert.
@@ -88,6 +95,7 @@ struct SelectArgs {
   float scale;
   int *out_idx;   //: [T, K+S] int32
   float *out_w;   //: [T, K+S] fp32
+  int renorm;     //: 0: (s / (sum + 1e-20)) * scale; 1: s * (scale / (sum > 0 ? sum : 1)) (V4.1 native)
 };
 
 //: load this lane's EPL consecutive entries of a row (global or shared), vectorised when aligned.
@@ -274,7 +282,9 @@ __device__ __forceinline__ void select_warp_n(const float (&v)[TPW][EPL], const 
   for (int t = 0; t < TPW; ++t) {
     if (!valid[t])
       continue;
-    const float denom = __fadd_rn(selected_sum<K>(sw[t], win[t]), 1e-20f);
+    const float sum = selected_sum<K>(sw[t], win[t]);
+    const float denom = __fadd_rn(sum, 1e-20f);
+    const float factor = div_full(a.scale, sum > 0.f ? sum : 1.f);
     const bool active = a.mask ? (a.mask[tok[t]] != 0) : true;
     if (lane < K) {
       uint32_t mine = 0u;
@@ -288,7 +298,7 @@ __device__ __forceinline__ void select_warp_n(const float (&v)[TPW][EPL], const 
 #pragma unroll
       for (int l = 0; l < K; ++l)
         slot += win[t][l] < mine;
-      const float w = __fmul_rn(smine / denom, a.scale);
+      const float w = a.renorm ? __fmul_rn(smine, factor) : __fmul_rn(smine / denom, a.scale);
       a.out_idx[tok[t] * KS + slot] = active ? int(mine) : -1;
       a.out_w[tok[t] * KS + slot] = active ? w : 0.f;
     } else if (lane < KS) {

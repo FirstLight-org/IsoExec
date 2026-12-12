@@ -22,10 +22,10 @@ namespace deep_gemm {
 
 namespace mega_gate_layout = layout::mega_gate;
 
-// IsoExec router program (`router_sm100.route()` bit for bit): the logits are the 4-segment tree of ascending tcgen05
+// IsoExec router program (`router_sm100.route()` bit for bit): the logits are the segment tree of ascending tcgen05
 // chains (`layout::mega_gate::kNumSegments`), each segment in its own TMEM accumulator, and the gate is the router's
-// selection (`kSelectMode`: 0 = sigmoid grouped, 1 = sqrt-softplus; `kNumExpertsPerLane` = the router's EPL), writing
-// int32 ids and FP32 weights `[T, K + S]` in ascending expert id with the shared slots last.
+// selection (`kSelectMode`: 0 = sigmoid grouped, 1 = sqrt-softplus, + 16 = V4.1 native weights; `kNumExpertsPerLane` =
+// the router's EPL), writing int32 ids and FP32 weights `[T, K + S]` in ascending expert id with the shared slots last.
 template <uint32_t SHAPE_K, uint32_t kNumRoutedExperts,
           uint32_t kNumGateThreads,
           uint32_t kNumMmaCtas, uint32_t kNumSplitK, uint32_t kNumExpertGroups,
@@ -265,7 +265,8 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
         const rt100::SelectArgs select_args{bias, mask,
                                             static_cast<int>(num_routed_experts), static_cast<int>(num_groups),
                                             static_cast<int>(num_topk_groups), static_cast<int>(num_shared_experts),
-                                            routed_scaling_factor, out_idx, out_w};
+                                            routed_scaling_factor, out_idx, out_w,
+                                            static_cast<int>(kSelectMode >> 4)};
         for (auto token_block_idx = worker_group_idx, iter_idx = 0u; token_block_idx < num_token_blocks;
              token_block_idx += num_worker_groups, ++ iter_idx) {
             const auto token_base_idx = token_block_idx * block_tokens;
@@ -311,18 +312,19 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
             // IsoExec: each token is the router's `select_tree` program over the split partials (one warp per token);
             // a decode block (at most one token per logical CTA) ranks its token on several warps of the CTA instead
             // (the same ids and weights: `select_token_split`), for the selections that have no group limit, shared
-            // slots or token mask
+            // slots, token mask or V4.1 native weight rule
             constexpr uint32_t kSplitWarps = kNumTopk * 4 <= 32 and kNumGateWarps >= 4 and kNumRoutedExperts % (32 * 4) == 0 ? 4u :
                                              (kNumTopk * 2 <= 32 and kNumGateWarps >= 2 and kNumRoutedExperts % (32 * 2) == 0 ? 2u : 1u);
             const bool split_select = kSplitWarps > 1 and token_end_idx - token_base_idx <= kNumLogicalCtas and
-                                      select_args.topk_group >= select_args.n_group and select_args.S == 0 and select_args.mask == nullptr;
+                                      select_args.topk_group >= select_args.n_group and select_args.S == 0 and select_args.mask == nullptr and
+                                      select_args.renorm == 0;
             if (split_select) {
                 if constexpr (kSplitWarps > 1) {
                     __shared__ uint32_t split_keys[32], split_ids[32];
                     __shared__ float split_scores[32];
                     const uint32_t token_idx = token_base_idx + logical_cta_rank;
                     if (token_idx < token_end_idx and gate_warp_idx < kSplitWarps) {
-                        epilogue::mega_gate::select_token_split<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk), kSplitWarps,
+                        epilogue::mega_gate::select_token_split<static_cast<int>(kSelectMode & 15u), static_cast<int>(kNumTopk), kSplitWarps,
                                                                 kNumRoutedExperts, kNumSplitK, kNumRoutedExperts>(
                             workspace.get_score_ptr(token_idx), static_cast<int64_t>(token_idx), select_args, gate_warp_idx,
                             split_keys, split_ids, split_scores, 1);
@@ -332,7 +334,7 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
                 for (uint32_t global_token_idx = token_base_idx + gate_warp_idx * kNumLogicalCtas + logical_cta_rank;
                      global_token_idx < token_end_idx;
                      global_token_idx += kNumGateWarps * kNumLogicalCtas) {
-                    epilogue::mega_gate::select_token<static_cast<int>(kSelectMode), static_cast<int>(kNumTopk),
+                    epilogue::mega_gate::select_token<static_cast<int>(kSelectMode & 15u), static_cast<int>(kNumTopk),
                                                       static_cast<int>(kNumExpertsPerLane), kNumSplitK, kNumRoutedExperts>(
                         workspace.get_score_ptr(global_token_idx), static_cast<int64_t>(global_token_idx), select_args);
                 }

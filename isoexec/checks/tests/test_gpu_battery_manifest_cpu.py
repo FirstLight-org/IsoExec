@@ -180,6 +180,10 @@ NOT_RUN_HERE: dict[str, str] = {
         "builds vLLM engines (TP1 and TP2) per case from a GDN checkpoint named by ISOEXEC_TEST_GDN_MODEL_PATH, "
         "which no CPU-lane run provides"
     ),
+    "isoexec/models/deepseek_v4_1_flash/tests/prefix_cache_engine_gpu.py": (
+        "builds nine vLLM engines, each in its own child process (about half an hour on one B200), from a DeepSeek "
+        "V4.1 checkpoint named by ISOEXEC_TEST_V41_MODEL_PATH, which no CPU-lane run provides"
+    ),
     "isoexec/runtimes/vllm/tests/cpr_v2_engine_gpu.py": (
         "builds a vLLM engine per case from a GDN checkpoint named by ISOEXEC_TEST_GDN_MODEL_PATH, which "
         "no CPU-lane run provides"

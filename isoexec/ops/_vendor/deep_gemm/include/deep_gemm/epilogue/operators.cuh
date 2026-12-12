@@ -219,4 +219,75 @@ public:
     }
 };
 
+// IsoExec: DeepGEMM 2.8.1's `QuantizeToFP8` (native V4.1 `wo_a` output) in this revision's operator interface; 2.8.1's
+// arithmetic (no clamp, `__nv_fp8x4_e4m3` of BF16 pairs), not `CastToFP8WithClamp`'s.
+// Quantize D into FP8 with dynamic per-row, per-32-column UE8M0 SFs, packed into `uint32_t`
+// words in a TMA-aligned MN-major layout (the same layout accepted for SFA), or in the
+// 128x4 tiled layout of block-scaled MMA operands (as consumed by cuBLASLt and FlashInfer)
+// NOTES: the accumulator is rounded into BF16 before the amax/scale/cast steps, so the
+//        output bitwise matches a BF16 D followed by the standalone per-token cast kernel
+struct QuantizeToFP8: Identity {
+    static constexpr bool kIsFP8CastWithClamp = true;
+    static constexpr uint32_t kSFGranN = 32;
+
+    using Identity::Identity;
+
+    // BF16 pairs first, then the group amax and SF (the SF exponent floor covers the amax clamp). With swap-AB a pair
+    // is this lane's row pair at one of 4 columns; the 8 lanes sharing `lane_idx % 4` cover its two SF groups.
+    template <bool kSwapAB, uint32_t kNumValues>
+    CUTLASS_DEVICE void prepare_fp8(const uint32_t (&values)[kNumValues],
+                                    nv_bfloat162 (&values_bf16x2)[kNumValues / 2], uint2& sf_exp,
+                                    const uint32_t&, const uint32_t&) const {
+        #pragma unroll
+        for (uint32_t pair_idx = 0; pair_idx < kNumValues / 2; ++ pair_idx)
+            values_bf16x2[pair_idx] = math::cast_into_bf16x2(values[pair_idx * 2], values[pair_idx * 2 + 1]);
+        if constexpr (kSwapAB) {
+            DG_STATIC_ASSERT(kNumValues == 8, "Swap-AB FP8 output loads 8 rows per lane");
+            const auto amax_pair = math::warp_reduce_max<4, true>(
+                __hmax2(__hmax2(__habs2(values_bf16x2[0]), __habs2(values_bf16x2[1])),
+                        __hmax2(__habs2(values_bf16x2[2]), __habs2(values_bf16x2[3]))));
+            sf_exp.x = math::get_ue8m0_sf_exp<cutlass::float_e4m3_t>(amax_pair.x);
+            sf_exp.y = math::get_ue8m0_sf_exp<cutlass::float_e4m3_t>(amax_pair.y);
+        } else {
+            sf_exp.x = sf_exp.y = math::get_ue8m0_sf_exp<cutlass::float_e4m3_t>(math::get_packed_bf16_amax(values_bf16x2));
+        }
+    }
+
+    // Scale two BF16 pairs by power-of-two BF16 sf_invs (exact) and pack into four FP8 bytes
+    template <uint32_t kNumPairs>
+    CUTLASS_DEVICE void cast_fp8(const nv_bfloat162 (&values_bf16x2)[kNumPairs],
+                                 uint32_t (&packed)[kNumPairs / 2], const uint2& sf_exp) const {
+        const auto sf_inv = nv_bfloat162(math::get_ue8m0_sf_inv<nv_bfloat16>(sf_exp.x),
+                                         math::get_ue8m0_sf_inv<nv_bfloat16>(sf_exp.y));
+        #pragma unroll
+        for (uint32_t packed_idx = 0; packed_idx < kNumPairs / 2; ++ packed_idx)
+            packed[packed_idx] = __nv_fp8x4_e4m3(__hmul2(values_bf16x2[packed_idx * 2], sf_inv),
+                                                 __hmul2(values_bf16x2[packed_idx * 2 + 1], sf_inv)).__x;
+    }
+
+    // Store one SF byte (`uint8_t`), or all four SF bytes of one packed word at once
+    // (`uint32_t`, fully coalesced; only valid when `shape_n % 128 == 0`, so that a word
+    // never crosses a batch or shape boundary)
+    // NOTES: batched GEMMs flatten the SF columns of all batches along `(batch_idx, n)`,
+    //        matching a D viewed by the consumer as a `(shape_m, num_batches * shape_n)` 2D tensor
+    template <typename sf_t>
+    CUTLASS_DEVICE void store_sf(const uint32_t& row_idx, const uint32_t& group_n_idx,
+                                 const uint32_t& batch_idx, const sf_t& sf) const {
+        DG_STATIC_ASSERT(cute::is_same_v<sf_t, uint8_t> or cute::is_same_v<sf_t, uint32_t>,
+                         "The SF must be a single byte or a whole packed word");
+        if (row_idx >= args.shape_m or group_n_idx >= args.shape_n)
+            return;
+        const auto sf_idx = (batch_idx * args.shape_n + group_n_idx) / kSFGranN;
+        // The 128x4 layout stores `(m / 128, num_words, 32, 4)` words, `sfd_stride` words per 128 rows
+        const auto sf_word_ptr = args.is_sfd_128x4 ?
+            args.sfd + (row_idx / 128) * args.sfd_stride + (sf_idx / 4) * 128 + (row_idx % 32) * 4 + (row_idx % 128) / 32 :
+            args.sfd + (sf_idx / 4) * args.sfd_stride + row_idx;
+        if constexpr (cute::is_same_v<sf_t, uint32_t>) {
+            *sf_word_ptr = sf;
+        } else {
+            reinterpret_cast<uint8_t*>(sf_word_ptr)[sf_idx % 4] = sf;
+        }
+    }
+};
+
 } // namespace deep_gemm::epilogue::operators

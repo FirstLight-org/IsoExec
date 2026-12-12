@@ -90,6 +90,62 @@ def test_parameter_ranges_count_only_contiguous_cuda_parameters():
     assert ws.parameter_ranges(ps) == [(0, 32)]
 
 
+class _FakeTensor:
+    def __init__(self, ptr, shape, stride, esize=1, cuda=True):
+        self._ptr, self.shape, self._stride, self._e, self.is_cuda = ptr, tuple(shape), tuple(stride), esize, cuda
+
+    def data_ptr(self):
+        return self._ptr
+
+    def stride(self):
+        return self._stride
+
+    def numel(self):
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
+
+    def element_size(self):
+        return self._e
+
+
+def test_dense_ranges_take_tensors_that_fill_their_span():
+    ts = [_FakeTensor(0, (4, 8), (8, 1)),                      # contiguous
+          _FakeTensor(100, (8, 4), (1, 8), esize=4),           # a transpose of a contiguous [4, 8]: dense
+          _FakeTensor(1000, (4, 8), (16, 1)),                  # every other row: holes
+          _FakeTensor(2000, (4, 1, 8), (8, 99, 1)),            # a size-1 dim's stride is irrelevant
+          _FakeTensor(3000, (4,), (1,), cuda=False), _FakeTensor(4000, (0, 8), (8, 1))]
+    assert ws.dense_ranges(ts) == [(0, 32), (100, 228), (2000, 2032)]
+
+
+def test_subtract_ranges():
+    assert ws.subtract_ranges([(0, 100), (200, 300)], [(10, 20), (90, 210), (250, 260)]) == [
+        (0, 10), (20, 90), (210, 250), (260, 300)]
+    assert ws.subtract_ranges([(0, 10)], []) == [(0, 10)]
+    assert ws.subtract_ranges([(0, 10)], [(0, 10)]) == []
+
+
+def test_rewritten_ranges_add_declared_tensors_less_named_buffers():
+    class Model:
+        def named_parameters(self):
+            return [("w", _FakeParam(0, 16))]                              # [0, 32)
+
+        def named_buffers(self):
+            return [("rope", _FakeTensor(150, (10,), (1,)))]                 # [150, 160): no update writes it
+
+        def update_rewritten_tensors(self):
+            return [_FakeTensor(16, (8,), (1,)),                            # overlaps the Parameter
+                    _FakeTensor(100, (100,), (1,)),                         # [100, 200) around the buffer
+                    _FakeTensor(400, (4, 8), (16, 1))]                      # holes: never discarded
+
+    params, derived = ws.rewritten_ranges(Model())
+    assert params == [(0, 32)] and derived == [(100, 150), (160, 200)]
+    model = Model()
+    model.update_rewritten_tensors = None                                  # a model that declares nothing
+    assert ws.rewritten_ranges(model) == ([(0, 32)], [])
+
+
 # --------------------------------------------------------------------------------- buffer narrowing
 def test_narrowed_named_buffers_hides_and_restores():
     m = torch.nn.Module()
@@ -111,7 +167,7 @@ def test_guard_refuses_until_restored():
     ws.mark_discarded(model)
     try:
         assert ws.weights_discarded(model)
-        with pytest.raises(ws.WeightsDiscardedError):
+        with pytest.raises(ws.WeightsDiscardedError, match="WEIGHTS_DISCARDED"):
             ws.check_weights_live(model)
     finally:
         ws.mark_restored(model)
@@ -274,3 +330,53 @@ def test_execute_refuses_scheduled_tokens_after_a_failed_update(fake_vllm, monke
     model._weight_update_failed = False
     ws.mark_update_failed(model, False)
     assert w.execute_model(types.SimpleNamespace(total_num_scheduled_tokens=5)) == "ran"
+
+
+class _FakeCuMem:
+    """vLLM's CuMemAllocator surface ``weights_subpool`` uses: nested ``use_memory_pool`` appends a pool to
+    ``allocator_and_pools[tag]`` and trims it at exit; ``_trim`` drops a pool's free segments."""
+
+    def __init__(self, tag="weights"):
+        self.current_tag = tag
+        self.allocator_and_pools = {"weights": [("outer", None)]}
+        self.pointer_to_data = {}
+        self.trimmed = []
+
+    def use_memory_pool(self, tag):
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            pool = f"pool{len(self.allocator_and_pools[tag])}"
+            self.allocator_and_pools[tag].append((pool, None))
+            yield
+            self._trim(pool)
+        return ctx()
+
+    def _trim(self, pool):
+        self.trimmed.append(pool)
+        for ptr in [p for p, owner in self.pointer_to_data.items() if owner == pool]:
+            del self.pointer_to_data[ptr]
+
+
+def test_weights_subpool_routes_to_a_fresh_pool_and_trims_it_after_the_block(monkeypatch):
+    import torch
+
+    alloc = _FakeCuMem()
+    monkeypatch.setattr(ws, "_weights_context_allocator", lambda: alloc)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    with ws.weights_subpool() as sub:
+        assert sub.pool == "pool1" and alloc.trimmed == []
+        with pytest.raises(RuntimeError, match="inside its own block"):
+            sub.trim()
+    assert alloc.trimmed == ["pool1"]                   # vLLM trims a nested pool at exit
+    alloc.pointer_to_data = {1: "pool1", 2: "outer"}    # freed later (released holders): trimmed on request
+    assert sub.trim() == 1 and alloc.pointer_to_data == {2: "outer"}
+    assert "outer" not in alloc.trimmed                 # the pool vLLM's load still allocates from is never trimmed
+
+
+def test_weights_subpool_is_inert_outside_a_weights_context(monkeypatch):
+    monkeypatch.setattr(ws, "_weights_context_allocator", lambda: None)
+    with ws.weights_subpool() as sub:
+        assert sub.pool is None
+    assert sub.trim() == 0

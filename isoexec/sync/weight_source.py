@@ -11,7 +11,7 @@ from typing import Any
 import torch
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 
-from isoexec.compiler.realization.tp import gather_weight, global_shape
+from isoexec.compiler.realization.tp import gather_weight, global_shape, slice_weight
 from isoexec.sync.pp_gather import broadcast_stage_stream, stage_schedule
 from isoexec.sync import identity
 from isoexec.sync.weights import gather_expert_stack, trainer_only
@@ -24,10 +24,14 @@ class IsoExecWeightSource(WeightSource):
     ``metadata`` and ``iter_full()`` (vLLM 0.33's WeightSource contract) use the same logical names, order, dtypes and shapes.
     Tied parameters are emitted once. Every model-parallel rank must iterate in
     the same order. A model that states a program identity streams it first (``isoexec.sync.identity``). Each EP-held expert role is streamed as every global expert, in order.
-    The caller must finish optimizer writes before transfer begins.
+    The caller must finish optimizer writes before transfer begins. Tensors a holder names in ``trainer_only_roles``
+    (the BF16 masters of low-bit operands) stay on the trainer.
+
+    Low-bit operands (``weight_operands()``) must hold the export of their current masters before the first tensor
+    leaves (``verify``: also re-quantized and compared byte for byte); values derived on use stream as derived.
     """
 
-    def __init__(self, module: Any, dtype: torch.dtype) -> None:
+    def __init__(self, module: Any, dtype: torch.dtype, *, verify: bool = False) -> None:
         from megatron.core.utils import unwrap_model
 
         from isoexec.runtimes.megatron.model import MegatronModel
@@ -38,6 +42,7 @@ class IsoExecWeightSource(WeightSource):
         if len(models) != 1 or not isinstance(models[0], MegatronModel):
             raise ValueError("IsoExec weight sync requires one native MegatronModel")
         self._module = models[0].graph_module
+        self._verify = bool(verify)
         self._groups = models[0].pg_collection
         self._tp_group = self._groups.tp
         self._pp_group = self._groups.pp
@@ -79,9 +84,10 @@ class IsoExecWeightSource(WeightSource):
         for name, logical_name, parameter in self._parameters():
             # Megatron marks EP-held experts with allreduce=False; EP-summed replicas (the V4.1 router and shared
             # expert under token-disjoint EP) carry it too but are whole on every rank (``ep_replicated``).
+            local = _local_meta(parameter)
             if getattr(parameter, "allreduce", True) or getattr(parameter, "ep_replicated", False):
-                entries.append((name, parameter.dtype,
-                                global_shape(self._module, logical_name, parameter, tp_size=tp_size, side="trainer"),
+                entries.append((name, local.dtype,
+                                global_shape(self._module, logical_name, local, tp_size=tp_size, side="trainer"),
                                 logical_name))
                 continue
             moe_path, role = _expert_role(logical_name)
@@ -90,7 +96,7 @@ class IsoExecWeightSource(WeightSource):
             roles.add((moe_path, role))
             prefix = name[: len(name) - len(logical_name)]
             # EP>1 holds whole experts (ETP=1), so each global expert has the local shape.
-            entries += [(f"{prefix}{moe_path}.experts.{index}.{role}", parameter.dtype, tuple(parameter.shape),
+            entries += [(f"{prefix}{moe_path}.experts.{index}.{role}", local.dtype, tuple(local.shape),
                          (moe_path, role, index))
                         for index in range(self._module.get_submodule(moe_path).num_experts)]
         return entries
@@ -119,6 +125,8 @@ class IsoExecWeightSource(WeightSource):
         order on every rank."""
         entries = self._local_entries()
         device = next(self._module.parameters()).device
+        self._check_operands()
+        verify = self._verify
 
         def local_stream() -> Iterator[tuple[str, torch.Tensor]]:
             stack, stack_role = None, None
@@ -127,8 +135,13 @@ class IsoExecWeightSource(WeightSource):
                     yield name, source.to(device)
                     continue
                 if isinstance(source, str):
-                    parameter = self._module.get_parameter(source).detach()
-                    yield name, gather_weight(self._module, source, parameter, tp_group=self._tp_group, side="trainer")
+                    parameter = _local(self._module.get_parameter(source))
+                    full = gather_weight(self._module, source, parameter, tp_group=self._tp_group, side="trainer")
+                    if verify:
+                        own = slice_weight(self._module, source, full, tp_size=self._tp_group.size(),
+                                           tp_rank=self._tp_group.rank(), side="trainer")
+                        _same_bytes(name, own, parameter)
+                    yield name, full
                     continue
                 moe_path, role, index = source
                 if stack_role != (moe_path, role):
@@ -136,10 +149,15 @@ class IsoExecWeightSource(WeightSource):
                     # A package whose holders are keyed by GLOBAL expert id states the ids: the stack is then
                     # placed by id, and the ranks may hold different numbers of experts (uneven ownership).
                     moe = self._module.get_submodule(moe_path)
-                    held = _held_experts(moe)
-                    stack = gather_expert_stack([expert.get_parameter(role).detach() for expert in held],
-                                                self._groups.ep, ids=_held_ids(moe), num_experts=moe.num_experts)
+                    ids = _held_ids(moe)
+                    held = [_local(expert.get_parameter(role)) for expert in _held_experts(moe)]
+                    stack = gather_expert_stack(held, self._groups.ep, ids=ids, num_experts=moe.num_experts)
                     stack_role = (moe_path, role)
+                    if verify:
+                        start = self._groups.ep.rank() * len(held)
+                        rows = ids if ids is not None else range(start, start + len(held))
+                        for row, local in zip(rows, held):
+                            _same_bytes(f"{moe_path}.experts.{row}.{role}", stack[row], local)
                 yield name, stack[index]
 
         if self._pp_group.size() == 1:
@@ -148,6 +166,50 @@ class IsoExecWeightSource(WeightSource):
         schedule = stage_schedule(self._stage_metadata(entries))
         for _, name, tensor in broadcast_stage_stream(schedule, local_stream(), group=self._pp_group, device=device):
             yield name, tensor
+
+
+    def _operands(self) -> list:
+        """``(path, registry)`` of the components' low-bit operand registries, in module order."""
+        out = []
+        for path, module in self._module.named_modules():
+            state = getattr(module, "weight_operands", None)
+            registry = state() if callable(state) else None
+            if registry is not None:
+                out.append((path, registry))
+        return out
+
+    def _check_operands(self) -> None:
+        """Every rank, before the first tensor leaves: its shipped operands are the export of its current masters."""
+        found = self._operands()
+        if not found:
+            return
+        from isoexec.ops.quant.deepseek_v41_native.requant import check_current
+
+        paths, registries = zip(*found)
+        check_current(registries, paths)
+        if self._verify:
+            for path, registry in found:
+                registry.verify(path)
+
+
+def _local(parameter: torch.nn.Parameter) -> torch.Tensor:
+    """The tensor a stream entry ships for ``parameter``: the Parameter, or the value the trainer derives on use."""
+    derived = getattr(parameter, "_isoexec_derived", None)
+    return parameter.detach() if derived is None else derived().detach()
+
+
+def _local_meta(parameter: torch.nn.Parameter) -> torch.Tensor:
+    """``_local``'s shape and dtype without deriving it (a meta tensor for a derived value)."""
+    derived = getattr(parameter, "_isoexec_derived", None)
+    return parameter if derived is None else torch.empty(derived.shape, dtype=derived.dtype, device="meta")
+
+
+def _same_bytes(name: str, shipped: torch.Tensor, local: torch.Tensor) -> None:
+    a = shipped.contiguous().reshape(-1).view(torch.uint8)
+    b = local.contiguous().reshape(-1).view(torch.uint8)
+    if a.numel() != b.numel() or not torch.equal(a, b):
+        raise ValueError(f"WEIGHT_STREAM_MISMATCH: {name}: the gathered tensor's own rows differ from the Parameter "
+                         "this rank's forward reads")
 
 
 def _expert_role(logical_name: str) -> tuple[str, str]:
