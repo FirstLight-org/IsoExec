@@ -67,6 +67,21 @@ way and is the next-lower rank's `dht`. Rows and input gradients (dq, dk, dv, da
 dA_log and ddt_bias are weight gradients and follow the rule above. With CPR, CP=k is admitted at any degree
 (the battery covers 2, 4 and 8).
 
+## The conv tail's input gradient
+
+The short convolution before the GDN core reads `w - 1` earlier rows of its sequence, so the last
+`h = min(w - 1, rows before the cut)` rows on rank `r - 1` are read by outputs on both sides of a cut. At CP=1 their
+input gradient is one pass of the conv VJP over every output that reads them. Two per-rank partials, each already
+rounded to bf16 and then added, would not give those bits. Instead rank `r` sends back the output cotangents and the
+input rows of its first `min(w - 1, rows of the sequence it holds)` outputs, and rank `r - 1` recomputes the input
+gradient of its `h` tail rows with the same conv VJP over a window that spans the cut (`ops/gdn/cp._CpConvExact`).
+Every other row is read only by local outputs, so the rank's own VJP already gives it CP=1's bits. The window's
+weight gradient is dropped, so every output counts once.
+
+This needs each cut's tail rows on the rank below and their readers on the rank above (`ops/gdn/cp.exact_links`,
+the same answer on every rank). The CPR alignment always gives that. A pack with a piece shorter than `w - 1` rows,
+where a tail passes through a rank, keeps the cotangent hand-off, which is correct to rounding.
+
 ## Context and expert parallelism together
 
 A mixture needs no CP movement of its own. Routing scores one row, the expert kernels compute each row
@@ -95,6 +110,10 @@ of the global one. Every row's router gradient is CP=1's.
 - `ops/gdn/gdn_cpr_sm90/tests/test_cp_handoff_gpu.py` (CP=2/4/8 simulated on one GPU) and
   `runtimes/tests/cp_cpr_nccl_gpu.py` (torchrun, real NCCL, 2/4/8 GPUs): the CPR core under contiguous CP, rows and
   input gradients bitwise vs CP=1 at the Qwen3.5-35B-A3B and Qwen3.8-27B per-rank GDN head shapes.
+- `ops/collectives/tests/test_cp_conv_exact_dx_gpu.py`: the conv tail on the trainer's sm90 conv at CP=2/4/8, every
+  row's input gradient bitwise vs CP=1 (CPR-aligned packs and cuts 1-2 rows into a sequence; both models' conv
+  widths). `test_cp_simulated_cpu.py` checks the same claim on the reference conv in fp32 and bf16, plus the
+  short-piece fallback.
 - `ops/collectives/tests/test_cp_contiguous_battery_gpu.py`, `cp_contiguous_nccl_gpu.py`: contiguous CP
   at CP=2/4/8 on the sm90 kernels (simulated and real NCCL p2p), forward bitwise vs CP=1.
 - `ops/collectives/tests/context_parallel_seams_gpu.py`: the zigzag attention and GDN seams at CP=2 equal

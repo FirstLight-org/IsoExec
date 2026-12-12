@@ -312,3 +312,77 @@ def test_padding_puts_every_cut_on_the_alignment(tp, cp, align):
             cu.append(cu[-1] + n)
         for rank in range(cp):
             require_aligned_cuts(ContiguousPlan.build(cu, cp, rank), align, site="test")
+
+
+# --------------------------------------------------------------------------- conv input gradient, exact -----
+
+def _conv_only(world: World, x, w, dout, *, mode=None):
+    """The conv-tail hand-off alone: returns (y, dx, dw)."""
+    from isoexec.ops.gdn.cp import make_cp_conv as mk
+
+    convs = [mk(tap_conv, transport_factory=world.transport(r), cp=world.cp, rank=r, site="layer.gdn.conv")
+             for r in range(world.cp)]
+    leaves = [x[world.rows(r)].detach().clone().requires_grad_(True) for r in range(world.cp)]
+    wp = w.detach().clone().requires_grad_(True)
+    if mode == "recompute":
+        with torch.no_grad(), cp_region("record"):
+            first = [convs[r](leaves[r], wp, world.cus[r]) for r in range(world.cp)]
+        with cp_region("replay"):
+            outs = [convs[r](leaves[r], wp, world.cus[r]) for r in reversed(range(world.cp))][::-1]
+        assert all(torch.equal(a_, b_) for a_, b_ in zip(first, outs))
+    else:
+        outs = [convs[r](leaves[r], wp, world.cus[r]) for r in range(world.cp)]
+    for r in reversed(range(world.cp)):
+        torch.autograd.backward(outs[r], dout[world.rows(r)])
+    return torch.cat([o.detach() for o in outs]), torch.cat([leaf.grad for leaf in leaves]), wp.grad
+
+
+def _exact_cu(cp: int, seed: int) -> list[int]:
+    """Packs whose every cut has >= w-1 rows of the cut sequence on both sides (some cuts land 1-2 rows into a
+    sequence, so the tail is shorter than w-1 and carries the true sequence start)."""
+    from isoexec.ops.gdn.cp import exact_links
+
+    rng = random.Random(seed)
+    for _ in range(1000):
+        local = 8 * rng.randint(2, 5)
+        total = local * cp
+        cuts = sorted(rng.sample(range(1, total), rng.randint(1, 6)))
+        cu = [0, *cuts, total]
+        if all(exact_links(ContiguousPlan.build(cu, cp, r), WIDTH) for r in range(cp)) and any(
+                ContiguousPlan.build(cu, cp, r).recv_prev for r in range(cp)):
+            return cu
+    raise AssertionError("no exact pack found")
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("cp", [2, 4, 8])
+def test_conv_input_gradient_is_bitwise_across_cuts(cp, dtype):
+    """Every row's conv input gradient equals CP=1's bitwise, including the w-1 rows before each cut; the forward
+    is unchanged; the weight gradient (a token sum) stays close; recompute gives the same bits."""
+    for seed in range(4):
+        cu = _exact_cu(cp, seed=100 * cp + seed)
+        x, _, _, w, _, _, _ = _gdn_inputs(cu[-1], seed=seed)
+        x = x.to(dtype)
+        dout = torch.randn(x.shape, generator=torch.Generator().manual_seed(seed + 9)).to(dtype)
+        ref_y, ref_dx, ref_dw = _conv_only(World(cu, 1), x, w, dout)
+        y, dx, dw = _conv_only(World(cu, cp), x, w, dout)
+        assert torch.equal(y, ref_y)
+        assert torch.equal(dx, ref_dx), (cu, (dx != ref_dx).nonzero()[:5].tolist())
+        torch.testing.assert_close(dw, ref_dw, rtol=1e-4, atol=1e-4)
+        y_r, dx_r, dw_r = _conv_only(World(cu, cp), x, w, dout, mode="recompute")
+        assert torch.equal(y_r, y) and torch.equal(dx_r, dx) and torch.equal(dw_r, dw)
+
+
+def test_conv_short_pieces_fall_back_to_the_cotangent_hand_off():
+    """A tail that passes through a rank (pieces shorter than w-1) is outside the exact form: it keeps the
+    cotangent hand-off, correct to rounding."""
+    from isoexec.ops.gdn.cp import exact_links
+
+    cu, cp = [0, 16], 8
+    assert not exact_links(ContiguousPlan.build(cu, cp, 0), WIDTH)
+    x, _, _, w, _, _, _ = _gdn_inputs(cu[-1], seed=3)
+    dout = torch.randn(x.shape, generator=torch.Generator().manual_seed(4))
+    ref_y, ref_dx, ref_dw = _conv_only(World(cu, 1), x, w, dout)
+    y, dx, dw = _conv_only(World(cu, cp), x, w, dout)
+    assert torch.equal(y, ref_y)
+    _close([dx, dw], [ref_dx, ref_dw])
