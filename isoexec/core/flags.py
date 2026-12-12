@@ -941,6 +941,18 @@ FLAGS: List[Flag] = [
         "TP group (checked at first use).",
     ),
     Flag(
+        "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB",
+        "",
+        ("both",),
+        "flat owner all-reduce skip window, \"lo:hi\" KiB of one rank's wire bytes in which flat_all_reduce declines "
+        "(empty = per-world table, no window by default; \"0:0\" disables)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: inside the window the Lamport / NCCL owner path runs, which evaluates the same per-element "
+        "tree (pik_owner_flat_gpu.py compares both). Every rank of a TP group must take the same path, so it is "
+        "compared across processes.",
+    ),
+    Flag(
         "ISOEXEC_PIK_OWNER_LEAF_MIN_M",
         "1",
         ("both",),
@@ -1666,6 +1678,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_ONESHOT_MB",
     "ISOEXEC_PIK_OWNER_AR",
     "ISOEXEC_PIK_OWNER_ARNORM",
+    "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB",
     "ISOEXEC_PIK_OWNER_LAMPORT",
     "ISOEXEC_PIK_OWNER_LAMPORT_BLOCKS",
     "ISOEXEC_PIK_OWNER_LAMPORT_KB",
