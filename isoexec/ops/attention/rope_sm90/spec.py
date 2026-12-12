@@ -16,6 +16,14 @@ ROPE_IMPL = "sm90_table_v1"
 QK_IMPL = "sm90_qk_norm_rope_v2"
 _SM90 = frozenset({"sm90"})
 
+#: The fused q/k norm's sum-of-squares reducer under ``isoexec.ops.schedule_policy`` (rule 3): no
+#: ``min_segment`` / ``max_segments`` / ``occupancy``, so one segment per head row (G = 1, S = head_dim); the
+#: reducer below the segment is a balanced binary tree over adjacent pairs, lower index on the left
+#: (``reference.tree_sum``) -- a fixed DAG with no accumulator chains, so the policy's lane count does not apply.
+#: Both forward plans (per-row CTA and one warp per row) evaluate this tree: ``tests/test_qk_schedule_cpu.py``.
+QK_REDUCER = {"block": 1, "min_segment": None, "max_segments": None, "occupancy": None,
+              "dag": "balanced_adjacent_tree"}
+
 HAZARDS = (
     "null_lane",
     "signed_zero",

@@ -15,6 +15,28 @@
 
 namespace norms_sm90 {
 
+// Programmatic dependent launch: a kernel launched with programmatic stream serialization (plan.h
+// fwd_pdl) waits here for its predecessor grid before its first global access, so no operand -- the
+// weight included -- is read, and nothing is written, before the predecessor has completed. Without
+// the launch attribute this is a no-op. Schedule only.
+__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+
+// L2 eviction priority for operands read exactly once (a cache hint: no effect on any value). The
+// gated out-norm streams x and the gate through L2 marked evict_first, as Inductor's codegen of the
+// native statement does, so they do not push the output (read next by out_proj) out of L2.
+__device__ __forceinline__ uint64_t l2_evict_first() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ uint4 ld16_once(const void *ptr, uint64_t pol) {
+  uint4 r;
+  asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(ptr), "l"(pol));
+  return r;
+}
+
 // Split one 128-bit load (eight bf16 values) into eight exact fp32 values.
 __device__ __forceinline__ void split8(float *v, uint4 q) {
   asm volatile("{ .reg .b16 a; .reg .b16 b; .reg .b16 c; .reg .b16 d; "
@@ -93,9 +115,56 @@ __device__ __forceinline__ float warp_fold(float acc, int L) {
   return acc;
 }
 
+// silu(z) = div.rn(z, add.rn(1, expf(-z))) for C bf16 gates of one lane, without the branches of the
+// general div.rn on the common path: for d = add.rn(1, expf(-z)) < 2^126 and z not +-0 or +inf, the
+// quotient q = mul.rn(z, r) from the ftz reciprocal estimate r plus one correction
+// fma(fma(-d, q, z), r, q) is the correctly rounded quotient; every other gate (z <= -87.5, -inf, +-0,
+// +inf, NaN) is divided by div.rn itself on a warp-uniform rare path. Equal to __fdiv_rn bit for bit on
+// all 65536 bf16 gate values: tests/test_silu_quotient_gpu.py compares the fp32 quotient on every gate,
+// tests/test_gated_all_gates_gpu.py runs the kernel on every one of them.
+// Split in two so the branch-free part can be scheduled with the row's fold: silu_fast writes the
+// quotient of every gate and returns whether any gate of this lane needs the exact path, which
+// silu_fixup (called by the whole warp) then takes.
+template <int C>
+__device__ __forceinline__ bool silu_fast(float *s, float *z) {
+  bool any = false;
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+    const float zc = s[c];
+    z[c] = zc;
+    const float d = __fadd_rn(1.f, expf(-zc));
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    const float q = __fmul_rn(zc, r);
+    s[c] = __fmaf_rn(__fmaf_rn(-d, q, zc), r, q);
+    any |= !(d < 0x1p126f) || zc == 0.f || zc == __int_as_float(0x7f800000);
+  }
+  return any;
+}
+template <int C>
+__device__ __forceinline__ void silu_fixup(float *s, const float *z, bool any) {
+  if (__any_sync(0xffffffffu, any)) {
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const float dd = __fadd_rn(1.f, expf(-z[c]));
+      if (!(dd < 0x1p126f) || z[c] == 0.f || z[c] == __int_as_float(0x7f800000))
+        s[c] = __fdiv_rn(z[c], dd);
+    }
+  }
+}
+
 // rstd = rsqrt(ssq / N + eps): correctly rounded divide, add and reciprocal square root.
 __device__ __forceinline__ float inv_rms(float ssq, int n, float eps) {
   return __frsqrt_rn(__fadd_rn(__fdiv_rn(ssq, float(n)), eps));
+}
+// The same with N known at compile time. For N a power of two, ssq / N is an exact scaling, so
+// mul.rn by 1/N rounds the same real value div.rn does (subnormal results included).
+template <int N>
+__device__ __forceinline__ float inv_rms(float ssq, float eps) {
+  if constexpr ((N & (N - 1)) == 0)
+    return __frsqrt_rn(__fadd_rn(__fmul_rn(ssq, 1.f / float(N)), eps));
+  else
+    return inv_rms(ssq, N, eps);
 }
 
 } // namespace norms_sm90

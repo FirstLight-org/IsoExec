@@ -3,7 +3,7 @@
 
 Decidable without a GPU:
   * the kernel's tree is the same recursion as the barrier owner kernel (pik.plan.combine_order);
-  * the epilogue is norms_sm90 ``add_rms_fwd``'s program, statement for statement (lane chain, butterfly,
+  * the epilogue is norms_sm90 ``rms_fwd<RES=true>``'s program, statement for statement (lane chain, butterfly,
     rstd, (1 + w) weight, output product, RNE packing) -- and nothing else in the kernel does float arithmetic;
   * nothing touches memory before ``griddepcontrol.wait`` (PDL is schedule-only);
   * the sentinel is the all-ones pattern and a wire element equal to it is sent as the canonical NaN;
@@ -31,6 +31,8 @@ NORM_FWD = (pathlib.Path(importlib.import_module("isoexec.ops.norms.norms_sm90")
             / "fwd.cuh").read_text()
 NORM_COMMON = (pathlib.Path(importlib.import_module("isoexec.ops.norms.norms_sm90").__file__).parent / "csrc"
                / "common.cuh").read_text()
+NORM_PLAN = (pathlib.Path(importlib.import_module("isoexec.ops.norms.norms_sm90").__file__).parent / "csrc"
+             / "plan.h").read_text()
 
 
 def _fn_body(src: str, signature: str) -> str:
@@ -58,39 +60,55 @@ def test_tree_is_the_barrier_kernels_tree():
 
 def test_float_arithmetic_is_confined_to_the_tree_join_and_norm():
     assert "fma" not in CODE and "__fsub" not in CODE and "__hadd" not in CODE
-    # adds: tree (1), residual join (1), lane chain (1), butterfly (1), rstd eps (1), 1 + w (1) in norm_row, and
-    # the same four norm adds (1 + w staged once, lane chain, butterfly, rstd eps) in norm_all, the block-wide
-    # Phase B of the fused (prepushed) path, which runs norm_row's per-element program split over two passes
-    assert CODE.count("__fadd_rn") == 6 + 4
-    # products: v*v in the chain, (v*rs)*g in the output; once in norm_row, once in norm_all
+    # adds: tree (1), residual join (1), lane chain (1), chain fold (1), butterfly (1), rstd eps (1), 1 + w (1) in
+    # norm_row, and the same five norm adds in the fused path's block-wide Phase B (norm_all: 1 + w staged once,
+    # sumsq_chains' chain and fold, butterfly, rstd eps), which runs norm_row's per-element program in two passes
+    assert CODE.count("__fadd_rn") == 7 + 5
+    # products: v*v in the chain, (v*rs)*g in the output; once in norm_row, once in sumsq_chains / norm_all
     assert CODE.count("__fmul_rn") == 3 + 3
     assert CODE.count("__fdiv_rn") == 2 and CODE.count("__frsqrt_rn") == 2
     # narrowing only through cvt.rn.bf16x2.f32 (the norms kernels' instruction)
     assert CODE.count("cvt.rn.bf16x2.f32") == 1 and "__float2bfloat16" not in CODE
     # the only floating '+' / '*' tokens on float values are the intrinsics above: no operator arithmetic on
     # floats in the reduction, join or norm code (integer index arithmetic is not checked here)
-    for fn in ("reduce8", "norm_row", "norm_all"):
+    for fn in ("reduce8", "norm_row", "norm_row_chains"):
         body = CODE[CODE.index(f"static void {fn}("):]
         body = body[: body.index("\n  }\n")]
-        for stmt in re.findall(r"(?:acc|x\[l\]|o\[j\]|g\[j\]|root\[l\])\s*[+*]?=[^;]*;", body):
+        for stmt in re.findall(r"(?:acc|ch\[[^]]*\]|x\[l\]|o\[j\]|g\[j\]|root\[l\])\s*[+*]?=[^;]*;", body):
             assert re.search(r"__f(add|mul)_rn|tree<", stmt) or "=" in stmt and "+" not in stmt.split("=", 1)[1], stmt
 
 
-def test_epilogue_is_add_rms_fwd_program():
-    ref = _fn_body(NORM_FWD, "add_rms_fwd(")
-    # residual join: one fp32 add of the widened bf16 operands, one RNE pack
-    assert "a[j] = __fadd_rn(a[j], b[j]);" in ref
+def test_epilogue_is_rms_fwd_program():
+    ref = _fn_body(NORM_FWD, "\nrms_fwd(")
+    # residual join: one fp32 add of the widened bf16 operands, one RNE pack. norms_sm90 issues it as
+    # add.rn.bf16x2, which is that single rounding on every operand pair (exhaustive check;
+    # norms_sm90/tests/test_gated_all_gates_gpu.py re-checks every special class)
+    assert "hp[k] = join8(hp[k], ra[k]);" in ref and 'asm("add.rn.bf16x2 %0, %1, %2;"' in NORM_FWD
     assert "x[l] = __fadd_rn(x[l], r8[l]);" in CODE
-    # lane chain over k ascending, j ascending, on the widened bf16 h
-    assert "acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));" in ref
-    assert "acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));" in CODE
+    # lane chains over k ascending, j ascending, on the widened bf16 h: chunk k feeds chain k % A (recipe v2;
+    # norm_row's chunk k0 + i with k0 a multiple of kB, itself a multiple of A, feeds chain i % A)
+    assert "ch[k % A] = __fadd_rn(ch[k % A], __fmul_rn(v[j], v[j]));" in ref
+    assert "ch[i % A] = __fadd_rn(ch[i % A], __fmul_rn(v[j], v[j]));" in CODE
+    assert "static constexpr int kB = 8;" in CODE and 'static_assert(kB % A == 0' in CODE
+    # chains per thread: the largest power of two <= 4 dividing K, as norms_sm90's plan.h::fwd_chains (cap 128)
+    assert "if (K % 4 == 0) norm_row_chains<4>(a, src, row, lane, K);" in CODE
+    assert "else if (K % 2 == 0) norm_row_chains<2>(a, src, row, lane, K);" in CODE
+    assert "cap >= 128 && K % 4 == 0 ? 4 : cap >= 64 && K % 2 == 0 ? 2 : 1" in NORM_PLAN
+    assert "constexpr int kRmsAccumulators = 128;" in NORM_PLAN
+    # the chains merged as the butterfly's strides >= 32: acc[q] = add.rn(acc[q], acc[q + s]), s = A/2 .. 1
+    chains = _fn_body(NORM_FWD, "__device__ __forceinline__ float chains_fold(")
+    assert "acc[q] = __fadd_rn(acc[q], acc[q + s]);" in chains and "for (int s = A >> 1; s > 0; s >>= 1)" in chains
+    assert "for (int q = 0; q < s; ++q) ch[q] = __fadd_rn(ch[q], ch[q + s]);" in CODE
+    assert "for (int s = A >> 1; s > 0; s >>= 1)" in CODE
     # butterfly over 32 lanes, stage offsets L/2 .. 1
     fold = _fn_body(NORM_COMMON, "__device__ __forceinline__ float warp_fold(")
     assert "acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, s));" in fold
     assert "for (int s = kLanes >> 1; s > 0; s >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, s));" \
         in CODE
     # rstd
+    # (norms_sm90 multiplies by 1/N for a power-of-two N: an exact scaling, the same rounding as div.rn)
     assert "__frsqrt_rn(__fadd_rn(__fdiv_rn(ssq, float(n)), eps))" in NORM_COMMON
+    assert "return __frsqrt_rn(__fadd_rn(__fmul_rn(ssq, 1.f / float(N)), eps));" in NORM_COMMON
     assert "__frsqrt_rn(__fadd_rn(__fdiv_rn(acc, float(a.N)), a.eps))" in CODE
     # weight: (1 + w) in mode 2, plain w otherwise; output (v * rs) * g
     assert "g[j] = __fadd_rn(1.f, g[j]);" in NORM_FWD and "g[j] = __fadd_rn(1.f, g[j]);" in CODE

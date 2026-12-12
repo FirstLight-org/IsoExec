@@ -8,11 +8,11 @@ from __future__ import annotations
 # this direction because spec.py must stay import-light -- reading op metadata may not load a
 # kernel -- so it cannot import this module, while this module already depends on the package.
 from isoexec.ops.norms.norms_sm90._extension import extension
-from isoexec.ops.norms.norms_sm90.spec import RECIPE_VERSION
+from isoexec.ops.norms.norms_sm90.spec import GATED_RECIPE_VERSION, RECIPE_VERSION
 
 
 def supported_width(n: int) -> bool:
-    """Forward recipe v1 widths (mirrors ``csrc/plan.h::fwd_supported`` without building anything)."""
+    """Forward recipe widths (mirrors ``csrc/plan.h::fwd_supported`` without building anything)."""
     return n > 0 and (n % 256 == 0 or n in (128, 384))
 
 
@@ -101,8 +101,9 @@ def gated_rms_norm(x, z, weight, eps: float, zero_centered: bool = True):
 
 
 def recipe(n: int):
-    """``(fwd_lanes, fwd_chunks, bwd_lanes, bwd_chunks)`` for width ``n``; the first two are the recipe."""
+    """``(fwd_lanes, fwd_leaves_per_lane, bwd_lanes, bwd_chunks)`` for width ``n``; the first two are the RMS
+    recipe's (``reference_v2.lanes``)."""
     return extension().recipe(n)
 
 
-__all__ = ["RECIPE_VERSION", "add_rms_norm", "add_rms_norm_fused", "gated_rms_norm", "recipe", "rms_norm", "supported_width"]
+__all__ = ["GATED_RECIPE_VERSION", "RECIPE_VERSION", "add_rms_norm", "add_rms_norm_fused", "gated_rms_norm", "recipe", "rms_norm", "supported_width"]

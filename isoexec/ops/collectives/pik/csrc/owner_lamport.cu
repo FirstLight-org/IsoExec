@@ -1,17 +1,20 @@
 // Owner tree all-reduce, Lamport protocol, with an optional fused residual-add + RMSNorm epilogue.
 //
-// ARITHMETIC (identical to owner_allreduce.cu's `reduce_vec` and to norms_sm90's `add_rms_fwd`; nothing here
+// ARITHMETIC (identical to owner_allreduce.cu's `reduce_vec` and to norms_sm90's `rms_fwd<RES=true>`; nothing here
 // chooses a rounding):
 //   root[e] = round_root( tree(op[0], ..., op[W*C-1]) )      op[r*C + j] = float(plane j of rank r at e)
 //     the balanced binary tree over W*C operands in ascending index order, LEFT operand = lower indices, every
 //     add an fp32 __fadd_rn (pik.plan.combine_order / codegen.tree_source), round_root = identity (fp32 root)
 //     or one RNE fp32->bf16 conversion (bf16 root).
-//   EPI_ADD_RMS (bf16 root only), per row of width N = 256*K (norms recipe v1, L = 32 lanes):
+//   EPI_ADD_RMS (bf16 root only), per row of width N = 256*K (norms_sm90 RMS recipe v2: Lv = 32*A lanes, A = the
+//   largest power of two <= 4 dividing K -- schedule_policy.NORMS_SM90["rms"], 128 accumulators):
 //     h[c]   = rn_bf16( add.rn(float(root[c]), float(residual[c])) )
-//     lane l chain: acc = +0; for k in [0,K), j in [0,8): acc = add.rn(acc, mul.rn(v, v)), v = float(h[k*256 + 8l + j])
-//     butterfly s = 16..1: acc = add.rn(acc, shfl_xor(acc, s));  rs = frsqrt_rn(add.rn(div.rn(acc, N), eps))
+//     lane l = 32q + t chain: acc = +0; for chunks k = q, q + A, ... < K (ascending), j in [0,8):
+//                              acc = add.rn(acc, mul.rn(v, v)), v = float(h[k*256 + 8t + j])
+//     butterfly s = Lv/2..1: strides >= 32 inside the thread (acc[q] = add.rn(acc[q], acc[q + s/32])), then
+//                            acc = add.rn(acc, shfl_xor(acc, s));  rs = frsqrt_rn(add.rn(div.rn(acc, N), eps))
 //     y[c]   = rn_bf16( mul.rn(mul.rn(v, rs), g) ),  g = w (MODE 1) | add.rn(1, w) (MODE 2)
-//   which is exactly what `aten.add` of the bf16 root and the residual followed by `add_rms_fwd` computes.
+//   which is exactly what `aten.add` of the bf16 root and the residual followed by `rms_fwd<RES=true>` computes.
 //
 // PROTOCOL (Lamport: the data is the flag). Every receive buffer is pre-filled with an all-ones byte pattern,
 // the SENTINEL: bf16 0xFFFF / fp32 0xFFFFFFFF, both NaNs with a payload. A consumer spins on each 16-byte
@@ -59,7 +62,7 @@ namespace pik_lamport {
 
 constexpr int kMaxWorld = 16;
 constexpr int kGens = 3;
-constexpr int kLanes = 32;  // norms recipe v1 lanes per row for N % 256 == 0
+constexpr int kLanes = 32;  // threads per row of the norm (each running A chains: recipe v2)
 
 enum Epi : int { EPI_ROOT = 0, EPI_ADD_RMS = 1 };
 
@@ -279,7 +282,7 @@ struct Kern {
       root[l] = tree<0, NOP, NOP>(t);
     }
     if constexpr (EPI == EPI_ADD_RMS) {
-      // root rounded once to bf16 (the row-parallel output), then the residual join of add_rms_fwd.
+      // root rounded once to bf16 (the row-parallel output), then the residual join of rms_fwd<RES=true>.
       uint4 rp[1];
       pack8<__nv_bfloat16>(rp, root);
       float x[8], r8[8];
@@ -294,13 +297,22 @@ struct Kern {
     }
   }
 
-  // add_rms_fwd's per-row program for one row, by one warp, on the row's finished h at `src` (shared memory
+  // rms_fwd<RES=true>'s per-row program for one row, by one warp, on the row's finished h at `src` (shared memory
   // or `out`). Chunks are loaded kB at a time ahead of the chain; the chain order is unchanged (k ascending,
   // j ascending), as are the fold, rstd and output product.
-  static constexpr int kB = 8;
+  static constexpr int kB = 8;  // a multiple of every A: chunk k0 + i feeds chain i % A
   __device__ static void norm_row(const Args& a, const __nv_bfloat16* src, int64_t row, int lane) {
     const int K = int(a.N / (8 * kLanes));
-    float acc = 0.f;
+    if (K % 4 == 0) norm_row_chains<4>(a, src, row, lane, K);
+    else if (K % 2 == 0) norm_row_chains<2>(a, src, row, lane, K);
+    else norm_row_chains<1>(a, src, row, lane, K);
+  }
+  template <int A>
+  __device__ static void norm_row_chains(const Args& a, const __nv_bfloat16* src, int64_t row, int lane, const int K) {
+    static_assert(kB % A == 0, "chunk k0 + i must feed chain i % A");
+    float ch[A];
+#pragma unroll
+    for (int q = 0; q < A; ++q) ch[q] = 0.f;
     for (int k0 = 0; k0 < K; k0 += kB) {
       uint4 hb[kB];
 #pragma unroll
@@ -316,10 +328,15 @@ struct Kern {
           float v[8];
           widen8<__nv_bfloat16>(v, u);
 #pragma unroll
-          for (int j = 0; j < 8; ++j) acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));
+          for (int j = 0; j < 8; ++j) ch[i % A] = __fadd_rn(ch[i % A], __fmul_rn(v[j], v[j]));
         }
       }
     }
+#pragma unroll
+    for (int s = A >> 1; s > 0; s >>= 1)
+#pragma unroll
+      for (int q = 0; q < s; ++q) ch[q] = __fadd_rn(ch[q], ch[q + s]);
+    float acc = ch[0];
 #pragma unroll
     for (int s = kLanes >> 1; s > 0; s >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, s));
     const float rs = __frsqrt_rn(__fadd_rn(__fdiv_rn(acc, float(a.N)), a.eps));
@@ -393,11 +410,32 @@ struct Kern {
   // Phase B: every row's norm on this rank, from its own root/h receive area. The block first stages the norm
   // weight as fp32 (1 + w for zero-centred norms: the same __fadd_rn the per-row chain applies) in shared memory,
   // once. Then it takes `rpg` rows at a time: all its threads poll the rows' h vectors (one round trip per vector,
-  // all in flight together) into shared memory and `out`; one warp per row runs the sum-of-squares chain (norms
-  // recipe v1: lane l sums elements 8l + 256k + j in k-then-j order, then the xor tree over the 32 lanes) and
+  // all in flight together) into shared memory and `out`; one warp per row runs the sum-of-squares chains (norms
+  // recipe v2, as norm_row_chains: lane t's A chains, chunk k feeding chain k % A, the in-thread fold, then the xor
+  // tree over the 32 lanes; sumsq_chains) and
   // publishes rs; then EVERY thread of the block writes y = (h * rs) * g for the group's elements. Per element
   // the operations and their order are norm_row's; only which thread runs the (independent) second pass changes.
   // Shared memory: [g: N fp32][rs: 32 fp32][rows: cap * N bf16], cap = rows that fit the dynamic size.
+  // norm_row_chains' sum of squares for one lane: chunk k feeds chain k % A (k ascending, j ascending), then the
+  // in-thread fold s = A/2..1 (ch[q] = add.rn(ch[q], ch[q + s])). The caller runs the 32-lane butterfly.
+  template <int A>
+  __device__ static float sumsq_chains(const uint4* src, int lane, const int K) {
+    float ch[A];
+#pragma unroll
+    for (int q = 0; q < A; ++q) ch[q] = 0.f;
+    for (int k = 0; k < K; ++k) {
+      const uint4 u[1] = {src[k * kLanes + lane]};
+      float v[8];
+      widen8<__nv_bfloat16>(v, u);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) ch[k % A] = __fadd_rn(ch[k % A], __fmul_rn(v[j], v[j]));
+    }
+#pragma unroll
+    for (int s = A >> 1; s > 0; s >>= 1)
+#pragma unroll
+      for (int q = 0; q < s; ++q) ch[q] = __fadd_rn(ch[q], ch[q + s]);
+    return ch[0];
+  }
   static constexpr int kSmemBytes = 48 * 1024;      // the launch's minimum (cap >= 1 row at N <= 8192)
   static constexpr int kSmemMaxBytes = 160 * 1024;  // requested when the device allows it
   __device__ static void norm_all(const Args& a, const char* r2) {
@@ -432,14 +470,8 @@ struct Kern {
       __syncthreads();
       if (warp < gn) {
         const uint4* src = rows + warp * vecs;
-        float acc = 0.f;
-        for (int k = 0; k < K; ++k) {
-          const uint4 u[1] = {src[k * kLanes + lane]};
-          float v[8];
-          widen8<__nv_bfloat16>(v, u);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) acc = __fadd_rn(acc, __fmul_rn(v[j], v[j]));
-        }
+        float acc = K % 4 == 0 ? sumsq_chains<4>(src, lane, K)
+                    : (K % 2 == 0 ? sumsq_chains<2>(src, lane, K) : sumsq_chains<1>(src, lane, K));
 #pragma unroll
         for (int sft = kLanes >> 1; sft > 0; sft >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, sft));
         if (lane == 0) rss[warp] = __frsqrt_rn(__fadd_rn(__fdiv_rn(acc, float(a.N)), a.eps));
@@ -726,7 +758,7 @@ void lamport_allreduce(std::vector<int64_t> in_ptrs, std::vector<int64_t> recv1,
                 "pik lamport: roots exceed generation");
   }
   if (epi == EPI_ADD_RMS) {
-    TORCH_CHECK(N % (8 * kLanes) == 0, "pik lamport: the fused norm needs N % 256 == 0 (recipe v1, L = 32)");
+    TORCH_CHECK(N % (8 * kLanes) == 0, "pik lamport: the fused norm needs N % 256 == 0 (norms_sm90 RMS recipe v2)");
     TORCH_CHECK(N * 2 <= 48 * 1024, "pik lamport: the fused norm stages a row in 48 KiB of shared memory");
     TORCH_CHECK(resid.has_value() && resid->scalar_type() == torch::kBFloat16 && resid->stride(-1) == 1 &&
                     resid->size(0) == M && resid->size(1) == N && (resid->stride(0) % 8) == 0 &&

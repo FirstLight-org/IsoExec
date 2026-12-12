@@ -84,8 +84,9 @@ struct FwdOut {
   Tensor out, h, rstd;
 };
 
+// save: also return rstd (the autograd forward); the inference forward neither allocates nor stores it.
 FwdOut rms_forward(const Tensor &x, const std::optional<Tensor> &r, const std::optional<Tensor> &w,
-                   double eps, int mode) {
+                   double eps, int mode, bool save = true) {
   int64_t n = x.size(-1);
   const c10::cuda::CUDAGuard guard(x.device());
   Tensor x2 = rows(x, n, "x"), r2, w2 = weight(w, n);
@@ -96,7 +97,7 @@ FwdOut rms_forward(const Tensor &x, const std::optional<Tensor> &r, const std::o
   auto opts = x2.options();
   int64_t m = x2.size(0);
   FwdOut o{at::empty({m, n}, opts), r ? at::empty({m, n}, opts) : Tensor(),
-           at::empty({m}, opts.dtype(at::kFloat))};
+           save ? at::empty({m}, opts.dtype(at::kFloat)) : Tensor()};
   if (m)
     launch_rms_fwd(x2, r2, w2, o.h, o.out, o.rstd, eps, mode);
   o.out = o.out.view(x.sizes());
@@ -135,7 +136,8 @@ std::pair<Tensor, Tensor> rms_backward(const Tensor &dy, const Tensor &x, const 
 }
 
 std::pair<Tensor, Tensor> gated_forward(const Tensor &x, const Tensor &z,
-                                        const std::optional<Tensor> &w, double eps, int mode) {
+                                        const std::optional<Tensor> &w, double eps, int mode,
+                                        bool save = true) {
   TORCH_CHECK(x.dim() == 3 && z.sizes() == x.sizes(),
               "norms_sm90: gated norm takes x and z of shape [T, hv, N]");
   int64_t n = x.size(2);
@@ -143,7 +145,7 @@ std::pair<Tensor, Tensor> gated_forward(const Tensor &x, const Tensor &z,
   Tensor x2 = rows(x, n, "x"), z3 = gate(z, n), w2 = weight(w, n);
   int64_t m = x2.size(0);
   Tensor out = at::empty({m, n}, x2.options());
-  Tensor rstd = at::empty({m}, x2.options().dtype(at::kFloat));
+  Tensor rstd = save ? at::empty({m}, x2.options().dtype(at::kFloat)) : Tensor();
   if (m)
     launch_gated_fwd(x2, z3, w2, out, rstd, eps, mode);
   return {out.view({x.size(0), x.size(1) * n}), rstd};
@@ -260,7 +262,7 @@ Tensor rms_norm(const Tensor &x, const std::optional<Tensor> &w, double eps, boo
   std::optional<Tensor> xo = x;
   if (wants_grad({&xo, &w}))
     return RMSNormFn::apply(x, *w, eps, mode)[0];
-  return rms_forward(x, std::nullopt, w, eps, int(mode)).out;
+  return rms_forward(x, std::nullopt, w, eps, int(mode), false).out;
 }
 
 std::tuple<Tensor, Tensor> add_rms_norm(const Tensor &x, const Tensor &residual,
@@ -273,7 +275,7 @@ std::tuple<Tensor, Tensor> add_rms_norm(const Tensor &x, const Tensor &residual,
     auto o = AddRMSNormFn::apply(x, residual, *w, eps, mode);
     return {o[0], o[1]};
   }
-  FwdOut o = rms_forward(x, residual, w, eps, int(mode));
+  FwdOut o = rms_forward(x, residual, w, eps, int(mode), false);
   return {o.out, o.h};
 }
 
@@ -283,7 +285,7 @@ Tensor gated_rms_norm(const Tensor &x, const Tensor &z, const std::optional<Tens
   std::optional<Tensor> xo = x, zo = z;
   if (wants_grad({&xo, &zo, &w}))
     return GatedNormFn::apply(x, z, opt(w), eps, mode)[0];
-  return gated_forward(x, z, w, eps, int(mode)).first;
+  return gated_forward(x, z, w, eps, int(mode), false).first;
 }
 
 // ---- raw kernels (tests, benchmarks) ------------------------------------------------------------
@@ -321,14 +323,15 @@ std::tuple<Tensor, Tensor, Tensor> raw_gated_bwd(const Tensor &dy, const Tensor 
 
 std::tuple<int, int, int, int> recipe(int64_t n) {
   Lanes f = fwd_lanes(n), b = bwd_lanes(n);
-  return {f.L, f.K, b.L, b.K};
+  return {f.L * f.A, f.K / f.A, b.L, b.K}; // the fold's lanes L * A and leaves per lane K / A
 }
 
 } // namespace norms_sm90
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using namespace norms_sm90;
-  m.attr("RECIPE_VERSION") = 1;
+  m.attr("RECIPE_VERSION") = 2;
+  m.attr("GATED_RECIPE_VERSION") = 1;
   m.def("rms_norm", &rms_norm, py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("zero_centered"));
   m.def("add_rms_norm", &add_rms_norm, py::arg("x"), py::arg("residual"), py::arg("weight"), py::arg("eps"),
         py::arg("zero_centered"));
@@ -341,4 +344,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("raw_gated_bwd", &raw_gated_bwd);
   m.def("recipe", &recipe);
   m.def("fwd_supported", &fwd_supported);
+  // Execution plan only (tests/benchmarks): 0 measured plan, 1 narrow, 2 wide, 3 staged, 4 quad. Returns the old value.
+  m.def("set_gated_rows", [](int v) { int old = gated_rows_override(); gated_rows_override() = v; return old; });
+  m.def("set_gated_once", [](int v) { int old = gated_once_override(); gated_once_override() = v; return old; });
+  m.def("set_fwd_plan", [](int v) { int old = fwd_plan_override(); fwd_plan_override() = v; return old; });
 }

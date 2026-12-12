@@ -661,7 +661,7 @@ def tree_all_reduce_routed(partial: torch.Tensor, group, out, root_dtype):
 # learns its operands have landed: the data is the flag (receive buffers pre-filled with an all-ones NaN
 # sentinel, three rotating generations advanced in-kernel), so a site is ONE launch with no barrier round trips,
 # launched with programmatic dependent launch. Optionally the kernel also runs the residual join + RMSNorm of
-# the norm that consumes the row-parallel output (norms recipe v1, exactly ``norms_sm90.add_rms_fwd``'s per-row
+# the norm that consumes the row-parallel output (norms_sm90 RMS recipe v2, exactly ``norms_sm90.rms_fwd<RES=true>``'s per-row
 # program), so the decode site "o_proj/fc2 reduction -> h += root -> norm(h)" is one kernel instead of two.
 # Every (protocol, world, planes, dtypes, branch, epilogue) class is admitted by a group-agreed bit compare
 # against the legacy path (+ the bound unfused add+norm) on live operands before use, like the classes above.
@@ -677,7 +677,7 @@ ENV_PDL = "ISOEXEC_PIK_OWNER_PDL"
 _LAMPORT_THREADS = 512
 _DEFAULT_LAMPORT_KB = 16 << 10  # one generation of the wire receive area: covers M <= 409 at N=5120, 2 bf16 planes
 _DEFAULT_LAMPORT_ONESHOT_BYTES = {2: 512 << 10, 4: 128 << 10, 8: 64 << 10, 16: 32 << 10}
-_NORM_IMPLS = frozenset({"sm90_add_rms_v1"})  # unfused programs the fused epilogue reproduces (recipe v1, L=32)
+_NORM_IMPLS = frozenset({"sm90_add_rms_v2"})  # unfused programs the fused epilogue reproduces (recipe v2)
 
 
 def fuses_norm_impl(impl) -> bool:

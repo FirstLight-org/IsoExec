@@ -108,7 +108,8 @@ __global__ void rms_bwd(const __nv_bfloat16 *__restrict__ dy, int64_t sdy,
           o[j] = __fadd_rn(o[j], e[j]);
         }
       }
-      store8(dxr, k, L, lane, o);
+      if (live) // a surplus slot (row M-1 again) only joins the fold: one writer per word
+        store8(dxr, k, L, lane, o);
     }
   };
   for (int it = 0; it < iters; ++it)
@@ -211,7 +212,8 @@ __global__ void gated_bwd(const __nv_bfloat16 *__restrict__ dy, int64_t sdy,
         if constexpr (MODE != 0)
           dwa[8 * k + j] = __fadd_rn(dwa[8 * k + j], select0(live, __fmul_rn(dya, h)));
       }
-      store8(dzr, k, L, lane, o);
+      if (live) // a surplus slot (row M-1 again) only joins the fold: one writer per word
+        store8(dzr, k, L, lane, o);
     }
     float dn = __fdiv_rn(row_fold<L>(acc), float(N));
     __nv_bfloat16 *dxr = dx + row * N;
@@ -221,7 +223,8 @@ __global__ void gated_bwd(const __nv_bfloat16 *__restrict__ dy, int64_t sdy,
 #pragma unroll
       for (int j = 0; j < 8; ++j)
         o[j] = __fmul_rn(rs, __fsub_rn(gy[8 * k + j], __fmul_rn(xh[8 * k + j], dn)));
-      store8(dxr, k, L, lane, o);
+      if (live) // a surplus slot (row M-1 again) only joins the fold: one writer per word
+        store8(dxr, k, L, lane, o);
     }
   };
   for (int it = 0; it < iters; ++it)

@@ -1,4 +1,4 @@
-"""norms_sm90 recipe v1: bitwise invariance gates, recipe conformance and backward correctness.
+"""norms_sm90 recipes (RMS v2, gated v1): bitwise invariance gates, recipe conformance and backward correctness.
 
 Every equality claim compares INTEGER VIEWS (``ops/_testing.bitwise_equal``), never ``torch.equal``,
 which reports ``+0.0 == -0.0``. Hazards are asserted to have fired.
@@ -12,6 +12,7 @@ import torch
 from isoexec.ops._testing import assert_hazard_exercised, bitwise_equal
 from isoexec.ops.norms.norms_sm90 import ops as O
 from isoexec.ops.norms.norms_sm90 import reference as R
+from isoexec.ops.norms.norms_sm90 import reference_v2 as R2
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires H100/SM90"
@@ -53,7 +54,7 @@ def hazards(x):
     }
 
 
-# 1. the recipe: the kernels reproduce the executable statement of recipe v1, bit for bit
+# 1. the recipe: the kernels reproduce the executable statement of the recipes (RMS v2, gated v1), bit for bit
 @pytest.mark.parametrize("n", WIDTHS)
 @pytest.mark.parametrize("zero_centered", [False, True])
 def test_matches_the_declared_recipe(n, zero_centered):
@@ -61,7 +62,7 @@ def test_matches_the_declared_recipe(n, zero_centered):
     h = hazards(x)
     assert_hazard_exercised("signed_zero", h["signed_zero"] > 0)
     assert_hazard_exercised("subnormal", h["subnormal"] > 0)
-    assert bitwise_equal(O.rms_norm(x, w, EPS, zero_centered), R.rms_norm(x, w, EPS, zero_centered))
+    assert bitwise_equal(O.rms_norm(x, w, EPS, zero_centered), R2.rms_norm(x, w, EPS, zero_centered))
 
 
 def test_matches_the_declared_recipe_gated():
@@ -74,7 +75,7 @@ def test_matches_the_declared_recipe_add():
     x, r = rows(129, 2048), rows(129, 2048, seed=3, scale=4.0)
     w = weight(2048, zero_centered=True)
     y, h = O.add_rms_norm(x, r, w, EPS, True)
-    ry, rh = R.add_rms_norm(x, r, w, EPS, True)
+    ry, rh = R2.add_rms_norm(x, r, w, EPS, True)
     assert bitwise_equal(h, rh) and bitwise_equal(y, ry)
     # the stored residual stream is torch's own bf16 add, so a host may keep either
     assert bitwise_equal(h, x + r)
@@ -114,7 +115,7 @@ def test_zero_row_is_defined_and_invariant():
     x[7] = 0.0
     x[8] = -0.0
     y = O.rms_norm(x, w, EPS, True)
-    assert bitwise_equal(y, R.rms_norm(x, w, EPS, True))
+    assert bitwise_equal(y, R2.rms_norm(x, w, EPS, True))
     alone = O.rms_norm(x[7:9].clone(), w, EPS, True)
     assert bitwise_equal(alone, y[7:9])
 
