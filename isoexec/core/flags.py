@@ -433,7 +433,7 @@ FLAGS: List[Flag] = [
     ),
     Flag(
         "ISOEXEC_GDN_CPR_MIN_PAGES",
-        "0",
+        "1",
         ("engine",),
         "minimal vLLM mamba pages under cpr (private pools carry the state)",
         DEPLOYMENT,

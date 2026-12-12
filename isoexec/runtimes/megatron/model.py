@@ -211,11 +211,16 @@ class MegatronModel(MegatronModule):
         self._cp = cp
         #: The CP row layout this model binds and verl must shard with (``None`` at CP=1).
         self.cp_layout = None
+        #: The multiple every contiguous shard cut must fall at inside a sequence (``cp_cut_alignment``; CPR GDN:
+        #: 64). verl pads with it (``integrations/verl/thd.contiguous_thd``).
+        self.cp_cut_align = 1
         if cp > 1:
-            from isoexec.runtimes.context_parallel import select_cp_layout
+            from isoexec.runtimes.context_parallel import cp_cut_alignment, select_cp_layout
 
             # A host that shards its own rows (SkyRL: zigzag) states the layout; otherwise the model picks.
             self.cp_layout = select_cp_layout(self.graph_module, cp=cp, required=cp_layout)
+            if self.cp_layout == "contiguous":
+                self.cp_cut_align = cp_cut_alignment(self.graph_module)
         cp_bind_group = pg_collection.cp if self.cp_layout == "contiguous" else None
         # TODO(jiangjiawei1103): Review binding details.
         bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement,
@@ -405,13 +410,11 @@ class MegatronModel(MegatronModule):
         with context:
             if self.__dict__.get("_first_forward_timed"):
                 return self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
-            from isoexec.core import load_timers
-
-            if load_timers.sm90_untimed():    # SM90 keeps main's forward: no timed first forward
-                return self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
             # The process's first forward (lazy kernel loads and JIT included) is a cold-start component; one
             # device synchronisation closes it.
             self.__dict__["_first_forward_timed"] = True
+            from isoexec.core import load_timers
+
             with load_timers.phase("trainer.first_forward"):
                 out = self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
                 if torch.cuda.is_initialized():
@@ -463,6 +466,10 @@ class MegatronModel(MegatronModule):
         if rows != plan.local:
             raise ValueError(f"context parallelism: this rank holds {rows} rows, the contiguous layout of "
                              f"{plan.total} packed rows over cp={plan.cp} gives {plan.local}")
+        if self.cp_cut_align > 1:
+            from isoexec.ops.gdn.cp import require_aligned_cuts
+
+            require_aligned_cuts(plan, self.cp_cut_align, site="MegatronModel.forward")
         device = input_ids.device if input_ids is not None else incoming.device
         local = plan.device_tensors(device)["local_cu"]
         register_plan(local, plan)

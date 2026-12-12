@@ -50,7 +50,9 @@ def gdn_cpr_min_pages() -> bool:
 
     Only in cpr-with-private-pools mode; recurrent/native-state store REAL state in those pages.
     """
-    if os.environ.get(_CPR_MIN_PAGES_ENV, "0").lower() in ("", "0", "false", "no"):
+    # Default on: under cpr the pages are only a slot-id source, so full pages would charge the KV budget a second
+    # copy of the state the private pool already holds (73 MiB per request at 27B TP2). Set 0 to keep full pages.
+    if os.environ.get(_CPR_MIN_PAGES_ENV, "1").lower() in ("0", "false", "no"):
         return False
     if not cpr_mode():
         return False

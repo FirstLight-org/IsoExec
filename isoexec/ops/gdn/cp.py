@@ -13,7 +13,9 @@ that link, and each makes rank ``r`` compute exactly what a CP=1 forward compute
 The tail is sent as soon as the in-projection exists and the state as soon as the core finishes, so
 rank ``r`` runs layer ``L`` while rank ``r - 1`` runs ``L + 1``. In the backward the cotangents of both
 travel the reverse chain. The core is any *stateful* core ``(…, cu_seqlens, lengths, h0, want_last)
--> (o, h_last)``; a chunk-aligned (CPR) state hand-off fits the same interface.
+-> (o, h_last)``. A core may declare ``state_shape(q, v)`` (its wire state; default ``[HV, V, K]``),
+``cut_alignment`` (cuts must fall at multiples of it inside a sequence; CPR: 64, its chunk) and
+``takes_host_boundaries`` (it is handed the plan's host ``cu_seqlens_cpu``).
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from typing import Callable
 
 import torch
 
-from isoexec.ops.collectives.cp_contiguous import require_plan
+from isoexec.ops.collectives.cp_contiguous import CpPlanError, require_plan
 from isoexec.ops.collectives.cp_transport import recv_from_prev, send_to_next
 
 #: The movement these wrappers perform (``collectives.cp_state``).
@@ -73,22 +75,51 @@ def make_cp_gdn_core(stateful: Callable[..., tuple], *, transport_factory: Calla
     transport = _lazy(transport_factory)
     key = (site, "state")
 
+    state_shape = getattr(stateful, "state_shape", None) or (lambda q, v: (v.shape[-2], v.shape[-1], q.shape[-1]))
+    align = int(getattr(stateful, "cut_alignment", 1))
+    host = bool(getattr(stateful, "takes_host_boundaries", False))
+
     def cp_core(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, cu_seqlens_cpu=None, **unused):
         del cu_seqlens_cpu, unused  # the plan holds the host boundaries
         plan = require_plan(cu_seqlens, cp=cp, rank=rank, site=site)
+        if align > 1:
+            require_aligned_cuts(plan, align, site=site)
         t = transport()
         h0 = None
         if plan.recv_prev:
-            shape = (v.shape[-2], v.shape[-1], q.shape[-1])
-            h0 = recv_from_prev(v, shape, torch.float32, plan, t, key)
+            h0 = recv_from_prev(v, state_shape(q, v), torch.float32, plan, t, key)
         lengths = [b_ - a_ for a_, b_ in zip(plan.local_cu, plan.local_cu[1:])]
+        extra = {"cu_seqlens_cpu": plan.device_tensors(v.device)["local_cu_cpu"]} if host else {}
         o, h_last = stateful(q, k, v, a, b, A_log, dt_bias, cu_seqlens=cu_seqlens, lengths=lengths, h0=h0,
-                             want_last=plan.send_next)
+                             want_last=plan.send_next, **extra)
         if plan.send_next:
             o = send_to_next(o, h_last, plan, t)
         return o
 
     return cp_core
+
+
+def require_aligned_cuts(plan, align: int, *, site: str) -> None:
+    """Refuse a plan whose shard cuts do not fall at in-sequence offsets that are multiples of ``align``.
+
+    A chunked core (CPR: chunks of 64 tokens anchored at each sequence's first token) continues a sequence
+    exactly only from a chunk boundary: a mid-chunk cut would make this rank's chunks differ from the CP=1
+    call's. The host guarantees aligned cuts by padding (``cp_cut_alignment``; verl's ``contiguous_thd``)."""
+    bad = []
+    if plan.recv_prev and plan.pieces[0].offset % align:
+        bad.append(f"rank {plan.rank} starts at in-sequence offset {plan.pieces[0].offset}")
+    if plan.send_next:
+        last = plan.pieces[-1]
+        if (last.offset + last.length) % align:
+            bad.append(f"rank {plan.rank} hands off at in-sequence offset {last.offset + last.length}")
+    if bad:
+        raise CpPlanError(
+            f"{site}: the GDN core continues a sequence across context-parallel ranks only at a multiple of {align} "
+            f"tokens (its chunk), but {'; '.join(bad)}. Pad every packed sequence to a multiple of "
+            f"lcm(tp*cp, {align}) and the stream to a multiple of cp*{align} (cp_cut_alignment, "
+            "integrations/verl/thd.contiguous_thd(cut_align=...)), or use ISOEXEC_GDN_KERNEL=recurrent, whose "
+            "token-level hand-off takes any cut"
+        )
 
 
 def native_stateful_core() -> Callable[..., tuple]:
@@ -98,4 +129,4 @@ def native_stateful_core() -> Callable[..., tuple]:
     return gdn_native_stateful
 
 
-__all__ = ["CP_STATE_IMPL", "make_cp_conv", "make_cp_gdn_core", "native_stateful_core"]
+__all__ = ["CP_STATE_IMPL", "make_cp_conv", "make_cp_gdn_core", "native_stateful_core", "require_aligned_cuts"]

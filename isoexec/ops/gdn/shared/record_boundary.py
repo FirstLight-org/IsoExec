@@ -15,23 +15,30 @@ def _check_boundaries(rows, positions, chunk_size):
 
 
 @torch.no_grad()
-def capture(layers, rows, positions, *, boundary_bytes, chunk_size):
-    """Snapshot each row's boundary bytes and convolution window across the whole stack on the current stream."""
+def capture(layers, rows, positions, *, boundary_bytes, chunk_size, out=None):
+    """Snapshot each row's boundary bytes and convolution window across the whole stack on the current stream.
+
+    Each checkpoint is written once into storage of its own: ``out[i] = (rec, win)`` when given (a store's slab
+    slots, shaped ``(layers, Hv, boundary_bytes)`` / ``(layers, *conv_row)``), else a fresh pair per row. The
+    only transient is one layer's gathered rows."""
     _check_boundaries(rows, positions, chunk_size)
     if not rows:
         return []
     first = layers[0]
     boundary_size = boundary_bytes()
     rows_t = _dev_idx(rows, torch.long, first.ssm_state.device)
-    rec = first.ssm_state.new_empty((len(rows), len(layers), first.num_v_heads, boundary_size))
-    win = first.conv_state.new_empty((len(rows), len(layers), *first.conv_state.shape[1:]))
+    if out is None:
+        out = [(first.ssm_state.new_empty((len(layers), first.num_v_heads, boundary_size)),
+                first.conv_state.new_empty((len(layers), *first.conv_state.shape[1:]))) for _ in rows]
+    elif len(out) != len(rows):
+        raise ValueError("[isoexec-gdn] one capture destination per row")
     for j, layer in enumerate(layers):
-        rec[:, j] = layer.ssm_state[:, :, :boundary_size].index_select(0, rows_t)
-        win[:, j] = layer.conv_state.index_select(0, rows_t)
-    if len(rows) == 1:
-        return [(rec[0], win[0])]
-    # The store evicts rows independently. Each entry must own only its own storage.
-    return [(rec[i].clone(), win[i].clone()) for i in range(len(rows))]
+        rec = layer.ssm_state[:, :, :boundary_size].index_select(0, rows_t)
+        win = layer.conv_state.index_select(0, rows_t)
+        for i, (dst_rec, dst_win) in enumerate(out):
+            dst_rec[j].copy_(rec[i])
+            dst_win[j].copy_(win[i])
+    return list(out)
 
 
 @torch.no_grad()

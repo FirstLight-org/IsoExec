@@ -157,13 +157,7 @@ __device__ void commit(const PrefillParams &p, SwSmem<VR> &sm, const SeqGeo &sg,
   constexpr int NVH = D / VR, NA = VR / 2;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gq = lane >> 2, tq = lane & 3;
   const int v0 = VR * vh, si = sg.si, so = sg.so;
-  #pragma unroll
-  for (int db = 0; db < 2; ++db)   // S [v][d] fp32, from S^T[d][v] (element-wise)
-    #pragma unroll
-    for (int e = 0; e < NA; ++e) {
-      const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
-      s_store(p.st, so, h, s_index(v, d), ST[db][e]);
-    }
+  s_store_acc<NA>(p.st, so, h, v0, ST, warp, lane);   // S [v][d] fp32, from S^T[d][v]
   if (sg.len > 0) {
     if (units_commit(p, si, so, sg.len, sg.nch)) return;
     consumer_sync();   // every warp's deltas of the last chunk are in their staging tile
@@ -279,13 +273,14 @@ __device__ void sweep_cta(const PrefillParams &p, char *smem_raw, int g, int h, 
     const int si = sg.si, so = sg.so, len = sg.len, j0 = sg.j0, nch = sg.nch;
     // ST[db][4 nt + e]: S^T[d][v], d = 64 db + 16 warp + gq (+8 for e >= 2), v = v0 + 8 nt + 2 tq (+1 for odd e)
     float ST[2][NA];
-    #pragma unroll
-    for (int db = 0; db < 2; ++db)
+    if (si >= 0) {
+      s_load_acc<NA>(p.st, si, h, v0, ST, warp, lane);
+    } else {
       #pragma unroll
-      for (int e = 0; e < NA; ++e) {
-        const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
-        ST[db][e] = si >= 0 ? s_load(p.st, si, h, s_index(v, d)) : 0.f;
-      }
+      for (int db = 0; db < 2; ++db)
+        #pragma unroll
+        for (int e = 0; e < NA; ++e) ST[db][e] = 0.f;
+    }
     consumer_sync();   // the previous sequence's steps have read dold
     if (j0 > 0 && si >= 0 && len > 0)   // the input slot's deltas of the open chunk, this CTA's value rows
       for (int x = tid; x < VR * 8; x += CONSUMERS) {
