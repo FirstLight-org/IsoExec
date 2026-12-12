@@ -277,7 +277,9 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
     def _isoexec_expected_workers(self) -> int:
         from .rollout import expected_workers
         from verl.workers.config import RolloutConfig  # noqa: F401  (validated config type)
-        from verl.utils.config import omega_conf_to_dataclass
+        from ._compat import verl_module
+
+        omega_conf_to_dataclass = verl_module("config").omega_conf_to_dataclass
 
         rollout = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout)
         per_replica = expected_workers(rollout)

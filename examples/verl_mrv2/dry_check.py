@@ -17,7 +17,9 @@ from pathlib import Path
 def main(overrides: list[str]) -> None:
     import hydra
     import verl
-    from verl.utils.config import omega_conf_to_dataclass
+    from isoexec.integrations.verl._compat import verl_module
+
+    omega_conf_to_dataclass = verl_module("config").omega_conf_to_dataclass
 
     from isoexec.integrations.verl import config as isoexec_config
     from isoexec.integrations.verl.engine import capture_bound, validate_engine_config

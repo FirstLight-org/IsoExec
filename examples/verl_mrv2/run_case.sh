@@ -12,7 +12,8 @@
 #   FIXTURE_DIR     output of make_fixture.py (gsm8k-4.parquet, fixture.json)
 #   RUN_DIR         node-local directory for this attempt (rows, receipts, Ray temp, logs)
 #   ATTEMPT_ID      unique attempt name (also the W&B experiment name)
-#   VERL_ROOT       verl checkout with the companion diff (branch experiment/isoexec-mrv2)
+#   VERL_ROOT       verl checkout with the companion hooks (zanderjiang/verl branch isoexec-integration; the
+#                   older experiment/isoexec-mrv2 layout also works, see integrations/verl/_compat.py)
 #   WANDB_ENTITY, WANDB_PROJECT, and a W&B credential in the environment (never printed)
 # vLLM shares each GPU with the resident Megatron trainer (actor + ref): the MoE cases leave ~27 GiB
 # free on an 80 GiB H100, so their engines take 0.25 (inference weights are ~8 GB per GPU for case 2
@@ -35,7 +36,7 @@ set -euo pipefail
 : "${CASE:?}" "${MODEL_PATH:?}" "${FIXTURE_DIR:?}" "${RUN_DIR:?}" "${ATTEMPT_ID:?}" "${WANDB_ENTITY:?}" "${WANDB_PROJECT:?}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ISOEXEC_ROOT="$(cd "$HERE/../.." && pwd)"
-: "${VERL_ROOT:?set VERL_ROOT to the verl checkout (branch experiment/isoexec-mrv2)}"
+: "${VERL_ROOT:?set VERL_ROOT to the verl checkout (branch isoexec-integration)}"
 mkdir -p "$RUN_DIR/evidence" "$RUN_DIR/ray" "$RUN_DIR/logs"
 
 case "$CASE" in

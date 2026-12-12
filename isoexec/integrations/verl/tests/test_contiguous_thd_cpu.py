@@ -15,7 +15,7 @@ from isoexec.integrations.verl.thd import contiguous_thd
 
 
 def _verl_thd_util():
-    """verl's ``models/mcore/util.py`` loaded on its own: the package ``__init__`` applies a Megatron patch
+    """verl's Megatron ``models/util.py`` loaded on its own: the package ``__init__`` applies a Megatron patch
     that needs a Megatron module this CPU lane does not import; ``util.py`` itself needs only mpu."""
     import importlib.util
     import sys
@@ -25,7 +25,10 @@ def _verl_thd_util():
 
     name = "_isoexec_test_verl_mcore_util"
     if name not in sys.modules:
-        path = Path(verl.__file__).parent / "models" / "mcore" / "util.py"
+        root = Path(verl.__file__).parent
+        # verl #8978 moved models/mcore/util.py under workers/engine/megatron/models/.
+        path = next(p for p in (root / "workers" / "engine" / "megatron" / "models" / "util.py",
+                                root / "models" / "mcore" / "util.py") if p.exists())
         spec = importlib.util.spec_from_file_location(name, path)
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module

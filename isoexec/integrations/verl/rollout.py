@@ -22,9 +22,12 @@ import os
 from typing import Any
 
 import numpy as np
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
 
 from isoexec.integrations.full_distribution import FullVocabularyRow
+
+from ._compat import verl_module
+
+vLLMHttpServer = verl_module("vllm_async_server").vLLMHttpServer
 
 #: FULL graphs for uniform decode; mixed (prefill-bearing) batches replay vLLM's breakable PIECEWISE
 #: graphs with attention and GDN cores as eager breaks (runtimes/vllm/graph_breaks.py). Bitwise
