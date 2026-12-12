@@ -346,10 +346,17 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
   };
   const int nC = a.n_chunks;
   if (split) {
-    for (int c = 0; c < nC; ++c) {
-      if (role == 0 && c % W != a.me) push(c);
-      if (role == 1 && c % W == a.me) fold(c);
-      if (role == 2 && a.gather && c % W != a.me) gather(c);
+    // Within each group of W consecutive chunks (one per owner) a push / gather CTA starts at position b % W: at any
+    // moment CTAs with different b move bytes to / from different peers, so every NVLink is busy instead of all
+    // CTAs of a rank streaming to one owner. Order only: the slices, flags and waits are those of the plain walk.
+    for (int g = 0; g * W < nC; ++g) {
+      for (int k = 0; k < W; ++k) {
+        const int c = g * W + (role == 1 ? k : (k + b) % W);
+        if (c >= nC) continue;
+        if (role == 0 && c % W != a.me) push(c);
+        if (role == 1 && c % W == a.me) fold(c);
+        if (role == 2 && a.gather && c % W != a.me) gather(c);
+      }
     }
   } else {
     const int last = nC - 1 + (a.gather ? a.lag_gather : a.lag_fold);
@@ -361,14 +368,17 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
       if (a.gather && g >= 0 && g < nC && g % W != a.me) gather(g);
     }
   }
-  // retire: the last CTA resets the tile counters and advances the epoch
+  // retire: the last CTA resets the tile counters and advances the epoch. Fence-fence synchronization through the
+  // ctl[1] counter: each CTA's release fence before its add, the last CTA's acquire fence after reading the final
+  // count, so every CTA's reads of cnt / ctl[0] happen before the reset (PTX check, roles > 0).
   __syncthreads();
   if (threadIdx.x == 0) {
     __threadfence();
     const unsigned done = atomicAdd(a.ctl + 1, 1u);
     if (done == gridDim.x - 1u) {
+      __threadfence();
       for (int c = 0; c < nC; ++c) a.cnt[c] = 0u;
-      a.ctl[1] = 0u;
+      atomicExch(a.ctl + 1, 0u);  // the word the other CTAs added to atomically: reset atomically
       __threadfence();
       a.ctl[0] = epoch;
     }
