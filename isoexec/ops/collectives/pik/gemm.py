@@ -398,7 +398,10 @@ def _sm90seg_planned(M: int, N: int, k_local: int, m_leaves: int, out: torch.Ten
 def _sm90_plan_covers(M: int, N: int, k_local: int, m_leaves: int, bf16_root: bool) -> bool:
     from isoexec.ops.mm.mm_sm90 import ops as sm90
 
-    if M < getattr(sm90, "LARGE_M", 1 << 62):
+    first = getattr(sm90, "LARGE_M", 1 << 62)
+    if not bf16_root and hasattr(sm90, "large_node_from"):
+        first = sm90.large_node_from(m_leaves)
+    if M < first:
         return False  # below it the measured race stands (sm90seg runs its own faster plans inside it)
     if bf16_root:
         return getattr(sm90, "choose_root_config", lambda *a: None)(M, N, m_leaves, k_local) is not None

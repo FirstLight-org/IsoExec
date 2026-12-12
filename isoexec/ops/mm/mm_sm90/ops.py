@@ -336,6 +336,15 @@ def _node_plan_ok(name: str, m: int, leaf_dtype: torch.dtype, leaf_k: int = 0) -
 #: From this many rows on, a rank's FP32 node is produced by one launch over large tiles (``_large_node_plan``):
 #: the chunked-prefill and trainer-scoring sizes. Below it the decode-size rules apply unchanged.
 LARGE_M = 2048
+#: m == 4 (TP2 of the 8-leaf tree) from fewer rows: with the scheduler's swizzle fitted to the grid
+#: (Gemm::fit_swizzle) the depth-2 fold beats the split plan from 1152 rows (27B down TP2, M 1152-1920:
+#: 167-296 us vs 216-373; 27B o TP2 likewise, H100 2026-12-11). m == 1, 2 are unmeasured below LARGE_M.
+LARGE_M_NODE4 = 1152
+
+
+def large_node_from(m: int) -> int:
+    """The row count from which ``_large_node_plan`` produces this many leaves' FP32 node."""
+    return LARGE_M_NODE4 if m == 4 else LARGE_M
 
 
 def _large_node_plan(M: int, N: int, m: int, leaf_k: int) -> str | None:
@@ -366,7 +375,7 @@ def _large_node_plan(M: int, N: int, m: int, leaf_k: int) -> str | None:
 def choose_node_config(M: int, N: int, m: int, K: int = 0, leaf_dtype: torch.dtype = torch.bfloat16) -> str:
     """The NODE plan. Speed only: tuned table first, then a rule from the Qwen3.8 sweeps."""
     leaf_k = K // m if K else 0
-    if leaf_dtype is torch.float32 and M >= LARGE_M and K:
+    if leaf_dtype is torch.float32 and M >= large_node_from(m) and K:
         # measured past the tuned table's grid (which stops at M = 2048 and extrapolates its last row)
         big = _large_node_plan(M, N, m, leaf_k)
         if big is not None:
