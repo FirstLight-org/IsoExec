@@ -203,6 +203,12 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/pik_owner_allreduce_gpu.py": (
         "spawns --world NCCL ranks itself (or --sim on one GPU) and needs that many visible GPUs"
     ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank, 2 to 8) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_seq_gpu.py": (
+        "spawns --world NCCL ranks itself (4 by default, one GPU per rank) and needs that many visible GPUs"
+    ),
     "isoexec/ops/collectives/tests/pik_gather_vocab_gpu.py": (
         "spawns --world NCCL ranks itself (the engine's symmetric-memory logits gather vs NCCL all-gather) "
         "and needs that many visible GPUs"
