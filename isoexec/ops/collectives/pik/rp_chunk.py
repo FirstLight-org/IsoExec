@@ -30,7 +30,31 @@ ENV_R = "ISOEXEC_PIK_CHUNK_R"          # comm CTAs (SMs withheld from the GEMM)
 ENV_CR = "ISOEXEC_PIK_CHUNK_ROWS"      # rows per chunk
 ENV_THREADS = "ISOEXEC_PIK_CHUNK_THREADS"
 ENV_LAG = "ISOEXEC_PIK_CHUNK_LAG"      # "fold,gather" lags in chunk steps
-COUNTS = {"sites": 0, "declined": 0}
+COUNTS = {"sites": 0, "declined": 0, "natural": 0}
+#: (M, "rs" | "ar", "serial" | "fused") -> launches; printed once at exit when any launch happened (census).
+BY_M: dict = {}
+_SEEN_BUCKETS: set = set()
+
+
+def by_m_buckets() -> dict:
+    """Launches per M bucket (< 2048, 2048-4096, 4097-8191, >= 8192) and form."""
+    out: dict = {}
+    for (M, kind, form), n in BY_M.items():
+        b = "<2048" if M < 2048 else "2048-4096" if M <= 4096 else "4097-8191" if M < 8192 else ">=8192"
+        out[(b, kind, form)] = out.get((b, kind, form), 0) + n
+    return out
+
+
+def _report_at_exit() -> None:
+    if BY_M:
+        print(f"[ISOEXEC-PIK] rp_chunk launches by M bucket (pid {os.getpid()}): "
+              + ", ".join(f"{b} {k} {f}: {n}" for (b, k, f), n in sorted(by_m_buckets().items()))
+              + f"; max M {max(m for m, _, _ in BY_M)}", flush=True)
+
+
+import atexit  # noqa: E402
+
+atexit.register(_report_at_exit)
 
 
 class ProtocolPoisoned(RuntimeError):
@@ -86,7 +110,8 @@ WINS_RS: dict = {
 }
 
 
-#: Reduce-scatter shapes where the SERIAL form wins below the WINS_RS threshold: (W, N, K_full) -> smallest M.
+#: Reduce-scatter shapes where the SERIAL form wins below the WINS_RS threshold: (W, N, K_full) -> smallest M, or
+#: (smallest M, largest M).
 #: K1 on every SM, then K2 (push + fold, ISOEXEC_PIK_CHUNK_SERIAL_R CTAs) after it: at small M the GEMM cannot
 #: spare comm SMs. Same kernels and bits as the fused form; only the launch order changes (bind mode 3, no PDL).
 # Empty on purpose: 2026-12-12, region harness SP grid, 27B o/down at M3072 (R 128, CR 512). Forced serial measured
@@ -102,8 +127,11 @@ def _serial(W: int, M: int, N: int, K: int, rs: bool) -> bool:
         return True
     if not rs or _mode() == "force":
         return False
-    m0 = SERIAL_RS.get((W, N, K))
-    return m0 is not None and M >= m0 and not ((W, N, K) in WINS_RS and M >= WINS_RS[(W, N, K)])
+    m = SERIAL_RS.get((W, N, K))
+    if m is None:
+        return False
+    lo, hi = m if isinstance(m, tuple) else (m, None)      # (smallest M, largest M) or smallest M
+    return M >= lo and (hi is None or M <= hi) and not ((W, N, K) in WINS_RS and M >= WINS_RS[(W, N, K)])
 
 
 def wins(W: int, M: int, N: int, K: int, rs: bool = False) -> bool:
@@ -245,8 +273,10 @@ def _prepare(st, M, N, kl, m, xdt, wdt, rs=False, serial=False):
     k = _knobs(st.W, N, spec.block_m, rs, serial)
     n_chunks = -(-M // k["CR"])
     sms = sm90.device_sm_count()
+    # the serial form's K2 starts after K1 has finished: nothing to overlap, so K1 runs over x in its own row order
+    # (natural layout, no permutation copy); the overlapped form permutes x into piece order. Same rows, same bits.
     return dict(cid=cid, seg=seg_tiles, swz=swz, ras=ras, n_chunks=n_chunks, gemm_ctas=sms if serial else sms - k["R"],
-                serial=serial, **k)
+                serial=serial, natural=int(bool(rs and serial)), **k)
 
 
 def _piece_order(M: int, W: int, CR: int, dev) -> torch.Tensor:
@@ -269,9 +299,60 @@ def row_parallel_rs(x2, w, *, plan, tp_size, group, out_dtype, mode: int = 0):
                         rs=True)
 
 
+#: Steady-state calls: (group, device, M, N, K_local, W, rs, m, bf16 leaves, dtypes) -> (state, prep) of an admitted shape,
+#: filled by the first call that launched it. A hit skips the env reads, the WINS / serial decisions, the prep
+#: lookup and the buffer fit check (buffers only grow, so a shape that fit once still fits). The knobs
+#: (ISOEXEC_PIK_CHUNK*) are read once per shape: they are process constants, agreed across the group on first use.
+_FAST: dict = {}
+
+
+def _launch(st, prep, x2, w, rs: bool, mode: int):
+    """K1 (+ K2) of an admitted shape. Raises ProtocolPoisoned on any host failure once a launch may have begun."""
+    dev = x2.device
+    M, N = x2.shape[0], w.shape[0]
+    xk = x2
+    if rs and not prep["natural"]:
+        # K1 runs over x's rows in piece order (q major: piece (q, o) = rank o's rows [q CR, q CR + rows_q) of its
+        # block), so it finishes the pieces in the order K2 pushes them (rows are independent: same bits)
+        xk = x2.index_select(0, prep["perm"])
+    out = torch.empty((M // st.W if rs else M, N), dtype=torch.bfloat16, device=dev)   # before K1, alive past K2
+    try:
+        if _FAULT[0] is not None:
+            _FAULT[0](mode)                     # test hook: an injected host failure between / around the launches
+        st.ext.rp_chunk(prep["cid"], xk, w, st.node, out, prep["seg"], prep["swz"], prep["ras"], prep["gemm_ctas"],
+                        prep["R"], prep["threads"], prep["CR"], st.W, st.rank, st.recv_p, st.T_p, st.pf_p, st.gf_p,
+                        st.cnt, st.ctl, prep["lag_fold"], prep["lag_gather"], 0 if rs else 1,
+                        3 if (prep["serial"] and mode == 0) else mode, prep["role_ctas"], prep["natural"])
+    except BaseException as e:
+        # From here on K1 may have counted tiles and K2 may have pushed into peers / published roots, and peers may
+        # be waiting on this rank: FATAL for the group, never a fallback.
+        st.poisoned = f"{type(e).__name__}: {e}"
+        raise ProtocolPoisoned(f"pik.rp_chunk: launch failed, group protocol poisoned ({st.poisoned})") from e
+    COUNTS["sites"] += 1
+    COUNTS["natural"] += prep["natural"]
+    k = (M, "rs" if rs else "ar", "serial" if prep["serial"] else "fused")
+    n = BY_M.get(k)
+    BY_M[k] = 1 if n is None else n + 1
+    if n is None:
+        b = "<2048" if M < 2048 else "2048-4096" if M <= 4096 else "4097-8191" if M < 8192 else ">=8192"
+        if (b, k[1], k[2]) not in _SEEN_BUCKETS:   # first launch in this bucket: one line (census, eager)
+            _SEEN_BUCKETS.add((b, k[1], k[2]))
+            print(f"[ISOEXEC-PIK] rp_chunk first launch in M bucket {b} ({k[1]}, {k[2]}): M={M} N={N} W={st.W}",
+                  flush=True)
+    return out
+
+
 def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0, rs: bool = False):
     """The fused site, or None when it does not apply (the caller runs the next site; same bits)."""
     M = x2.shape[0]
+    if bias is None and out_dtype is torch.bfloat16:
+        fast = _FAST.get((id(group), x2.device.index, M, w.shape[0], x2.shape[1], tp_size, rs,
+                          plan.leaves_per_rank(tp_size), plan.bf16_leaves, x2.dtype, w.dtype))
+        if fast is not None and x2.is_contiguous() and w.stride(1) == 1:
+            st, prep = fast
+            if st.poisoned:
+                raise ProtocolPoisoned(f"pik.rp_chunk: group protocol poisoned earlier ({st.poisoned}); refusing every call")
+            return _launch(st, prep, x2, w, rs, mode)
     if (not enabled() or M < _env_int(ENV_MIN_M, 2048) or bias is not None or out_dtype is not torch.bfloat16
             or tp_size not in _tps() or plan.bf16_leaves or not x2.is_cuda):
         return None
@@ -299,35 +380,17 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
         COUNTS["declined"] += 1
         return None
     capturing = torch.cuda.is_current_stream_capturing()
-    xk = x2
-    if rs:
-        # K1 runs over x's rows in piece order (q major: piece (q, o) = rank o's rows [q CR, q CR + rows_q) of its
-        # block), so it finishes the pieces in the order K2 pushes them (rows are independent: same bits)
-        perm = prep.get("perm")
-        if perm is None:
-            if capturing:
-                COUNTS["declined"] += 1
-                return None
-            perm = prep["perm"] = _piece_order(M, st.W, prep["CR"], dev)
-        xk = x2.index_select(0, perm)
+    if rs and not prep["natural"] and prep.get("perm") is None:
+        if capturing:
+            COUNTS["declined"] += 1
+            return None
+        prep["perm"] = _piece_order(M, st.W, prep["CR"], dev)
     need = _State.sizes(st.W, M, N, prep["n_chunks"], prep["R"], prep["CR"], rs)
     if not st.fits(need):
         if capturing:
             COUNTS["declined"] += 1
             return None
         st.ensure(need)
-    out = torch.empty((M // st.W if rs else M, N), dtype=torch.bfloat16, device=dev)   # before K1, alive past K2
-    try:
-        if _FAULT[0] is not None:
-            _FAULT[0](mode)                     # test hook: an injected host failure between / around the launches
-        st.ext.rp_chunk(prep["cid"], xk, w, st.node, out, prep["seg"], prep["swz"], prep["ras"], prep["gemm_ctas"],
-                        prep["R"], prep["threads"], prep["CR"], st.W, st.rank, st.recv_p, st.T_p, st.pf_p, st.gf_p,
-                        st.cnt, st.ctl, prep["lag_fold"], prep["lag_gather"], 0 if rs else 1,
-                        3 if (prep["serial"] and mode == 0) else mode, prep["role_ctas"])
-    except BaseException as e:
-        # From here on K1 may have counted tiles and K2 may have pushed into peers / published roots, and peers may
-        # be waiting on this rank: FATAL for the group, never a fallback.
-        st.poisoned = f"{type(e).__name__}: {e}"
-        raise ProtocolPoisoned(f"pik.rp_chunk: launch failed, group protocol poisoned ({st.poisoned})") from e
-    COUNTS["sites"] += 1
+    out = _launch(st, prep, x2, w, rs, mode)
+    _FAST[(id(group), dev.index, M, N, kl, tp_size, rs, m, plan.bf16_leaves, x2.dtype, w.dtype)] = (st, prep)
     return out

@@ -112,6 +112,7 @@ def _worker(rank, world, port, out_q):
     # M / W not a multiple of BM (5000 / 4 = 1250, 2056 / 8 = 257) puts tiles across owner blocks.
     site_rs = tp_tree.bind_row_parallel(tp_group=group, site="rp_chunk.test_rs", sp=True)
     rs_shapes = [(M, N, K) for (M, N, K) in SHAPES if M % world == 0] + [(2056, 2048, 4096), (5000, 5120, 17408)]
+    rs_got = {}
     for i, (M, N, K) in enumerate(rs_shapes):
         for inf in ((False, True) if i == 0 else (False,)):
             x, w = _operands(M, N, K, dev, 2000 + i, inf)
@@ -127,6 +128,8 @@ def _worker(rank, world, port, out_q):
             got = site_rs.fn(xs, ws)
             used = ce.COUNTS["sites"] - n0
             torch.cuda.synchronize()
+            if not inf:
+                rs_got[(M, N, K)] = got.clone()
             if tuple(got.shape) != tuple(mine.shape) or not torch.equal(_bits(got), _bits(mine)) or used != int(M >= 2048):
                 bad = int((_bits(got) != _bits(mine)).sum()) if got.shape == mine.shape else -1
                 fails.append(f"RS M={M} N={N} K={K} inf={inf}: {bad} differing, shape {tuple(got.shape)}, used {used}")
@@ -161,6 +164,74 @@ def _worker(rank, world, port, out_q):
                     fails.append("AR call between RS calls differs")
         if rank == 0:
             print(f"  RS step {i} M={M} N={N} K={K}: {len(fails)} fails so far", flush=True)
+    # the serial form's natural layout (K1 over x in its own row order, no piece-order permutation): the same bits
+    # as the TP1 root AND as the overlapped (piece-order) form above, eager, repeat, skew, inf and graph replay
+    os.environ["ISOEXEC_PIK_CHUNK_SERIAL"] = "1"
+    ce._FAST.clear()                           # the knobs are process constants; this test flips one
+    for i, (M, N, K) in enumerate(rs_shapes):
+        for inf in ((False, True) if i == 0 else (False,)):
+            x, w = _operands(M, N, K, dev, 2000 + i, inf)
+            kl = K // world
+            xs = x[:, rank * kl:(rank + 1) * kl].contiguous()
+            ws = w[:, rank * kl:(rank + 1) * kl].contiguous()
+            plan = tp_tree.site_plan(pik.ReductionPlan(num_leaves=8, leaf_dtype=FP32), K, N)
+            ref = row_parallel_linear(x, w, plan=plan, tp_size=1, tp_rank=0, k_full=K, out_dtype=BF16)
+            mine = ref[rank * (M // world):(rank + 1) * (M // world)]
+            n0, k0 = ce.COUNTS["sites"], ce.COUNTS["natural"]
+            if rank == 0 and i % 2:
+                torch.cuda._sleep(20_000_000)
+            got = site_rs.fn(xs, ws)
+            used, nat = ce.COUNTS["sites"] - n0, ce.COUNTS["natural"] - k0
+            torch.cuda.synchronize()
+            want = int(M >= 2048)
+            if tuple(got.shape) != tuple(mine.shape) or not torch.equal(_bits(got), _bits(mine)) or used != want \
+                    or nat != want:
+                bad = int((_bits(got) != _bits(mine)).sum()) if got.shape == mine.shape else -1
+                fails.append(f"RS natural M={M} N={N} K={K} inf={inf}: {bad} differing, used {used}, natural {nat}")
+            if not inf and not torch.equal(_bits(got), _bits(rs_got[(M, N, K)])):
+                fails.append(f"RS natural M={M} N={N} K={K}: differs from the overlapped (piece-order) form")
+            again = site_rs.fn(xs, ws)
+            torch.cuda.synchronize()
+            if not torch.equal(_bits(again), _bits(mine)):
+                fails.append(f"RS natural M={M} N={N} K={K} inf={inf}: repeat differs")
+            if i == 1:
+                gs = torch.cuda.Stream()
+                gs.wait_stream(torch.cuda.current_stream())
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.stream(gs):
+                    with torch.cuda.graph(g, stream=gs):
+                        gout = site_rs.fn(xs, ws)
+                torch.cuda.current_stream().wait_stream(gs)
+                for _ in range(3):
+                    g.replay()
+                    torch.cuda.synchronize()
+                    if not torch.equal(_bits(gout), _bits(mine)):
+                        fails.append(f"RS natural M={M} N={N} K={K}: graph replay differs")
+                        break
+                del g
+        if rank == 0:
+            print(f"  RS natural step {i} M={M} N={N} K={K}: {len(fails)} fails so far", flush=True)
+    # poison on the serial / natural path: an injected failure raises ProtocolPoisoned on every later call too
+    M, N, K = rs_shapes[0]
+    x, w = _operands(M, N, K, dev, 8)
+    kl = K // world
+    xs, ws = x[:, rank * kl:(rank + 1) * kl].contiguous(), w[:, rank * kl:(rank + 1) * kl].contiguous()
+
+    def boom_rs(mode):
+        raise RuntimeError("injected failure (serial RS)")
+
+    ce._FAULT[0] = boom_rs
+    for k in range(2):
+        try:
+            site_rs.fn(xs, ws)
+            fails.append(f"poison (serial RS): call {k} returned data")
+        except ce.ProtocolPoisoned:
+            pass
+        except Exception as e:  # noqa: BLE001
+            fails.append(f"poison (serial RS): call {k} raised {type(e).__name__}, not ProtocolPoisoned")
+        ce._FAULT[0] = None
+    del os.environ["ISOEXEC_PIK_CHUNK_SERIAL"]
+    ce._FAST.clear()
     # poison: a failure inside the site (injected on every rank, so no peer is left waiting on flags) must raise
     # ProtocolPoisoned, and every later call on the group must raise too (never fall back, never return data)
     M, N, K = SHAPES[0]

@@ -183,6 +183,8 @@ struct ChunkComm {
                                            // (rank o owns the rows [o M / W, (o + 1) M / W), out is [M / W, N])
   int n_push, n_fold;                      // role split of the grid: [0, n_push) push, [n_push, n_push + n_fold)
                                            // fold, the rest gather; 0 = every CTA runs all three phases in turn
+  int natural;                             // reduce-scatter only: 1 = the node plane is in x's row order (owner
+                                           // blocks contiguous; the serial form, K2 after K1), 0 = piece order
 };
 
 __device__ __forceinline__ unsigned chunk_ld_acquire_gpu(const unsigned* p) {
@@ -239,9 +241,11 @@ __global__ void __launch_bounds__(512) rp_chunk_comm(ChunkComm a) {
   auto piece_at = [&](int q, int o) -> int { return a.gather ? q * W + o : o * nb + q; };
   // first row in the node plane. Reduce-scatter: K1 ran over x with its rows permuted into piece order (q major:
   // piece (q, o) at rows q W CR + o rows_q, rows_q = the pieces' height at q), so K1 finishes the pieces in the
-  // order they are pushed and a full piece is exactly K1's global chunk q W + o
+  // order they are pushed and a full piece is exactly K1's global chunk q W + o. natural (the serial form, K2 after
+  // K1): K1 ran over x in its own order, piece (q, o) at rows o Mr + q CR. wait_tiles follows row0_of either way.
   auto row0_of = [&](int c) -> int64_t {
     if (a.gather) return int64_t(c) * a.CR;
+    if (a.natural) return int64_t(owner_of(c)) * Mr + int64_t(q_of(c)) * a.CR;  // owner o's block, piece q
     const int64_t q = q_of(c), rq = (Mr - q * a.CR < a.CR) ? (Mr - q * a.CR) : a.CR;
     return q * W * a.CR + int64_t(owner_of(c)) * rq;
   };

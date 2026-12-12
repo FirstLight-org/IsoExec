@@ -254,7 +254,8 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
                      int64_t seg_k_tiles, int64_t swizzle, int64_t raster, int64_t gemm_ctas, int64_t R, int64_t threads,
                      int64_t CR, int64_t W, int64_t me, std::vector<int64_t> recv, std::vector<int64_t> T,
                      std::vector<int64_t> pflag, std::vector<int64_t> gflag, torch::Tensor& cnt, torch::Tensor& ctl,
-                     int64_t lag_fold, int64_t lag_gather, int64_t gather, int64_t mode, int64_t role_ctas) {
+                     int64_t lag_fold, int64_t lag_gather, int64_t gather, int64_t mode, int64_t role_ctas,
+                     int64_t natural) {
   TORCH_CHECK(cid >= 0 && cid < kNumConfigs, "config index out of range");
   auto const& e = kTable[cid];
   RunFn run_chunk = nullptr;
@@ -317,6 +318,10 @@ static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w
   a.lag_fold = static_cast<int>(lag_fold);
   a.lag_gather = static_cast<int>(lag_gather);
   a.gather = static_cast<int>(gather);
+  // natural = 1 (reduce-scatter only): K1 ran over x in its own row order, so owner o's pieces are node rows
+  // [o M / W + q CR, ...); 0: x was permuted into piece order (rp_chunk.py's _piece_order)
+  TORCH_CHECK(natural == 0 || (natural == 1 && gather == 0), "rp_chunk: natural is a reduce-scatter layout");
+  a.natural = static_cast<int>(natural);
   // role_ctas > 0: the grid is the roles (push, fold, and gather for an all-reduce) of role_ctas CTAs each; 0: every
   // CTA runs all phases
   TORCH_CHECK(role_ctas == 0 || (gather ? 3 : 2) * role_ctas == R, "rp_chunk: R = (2 + gather) * role_ctas");
