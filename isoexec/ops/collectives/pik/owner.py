@@ -779,13 +779,31 @@ def _default_lamport_blocks(device) -> int:
     return max(1, _sm_count(device) // 2)
 
 
+class ProtocolPoisoned(RuntimeError):
+    """The group's Lamport buffers hold a half-finished protocol step (a peer's wire slot was written and the
+    consumer that commits the generation never ran): no later call on the group may return data."""
+
+
+def _poison(cfg, why: str):
+    """Mark the group's Lamport buffers poisoned and raise. Used wherever a peer's slot has been written before
+    the consumer commits: a refusal or fallback there would let the stale wire feed the next call's tree."""
+    if cfg is not None and cfg.bufs is not None and not getattr(cfg.bufs, "poisoned", None):
+        cfg.bufs.poisoned = why
+    raise ProtocolPoisoned(f"[ISOEXEC-PIK] owner Lamport protocol POISONED: {why}. Every later call on this group "
+                           "raises; restart the process group.")
+
+
 def lamport_state(st, group, device):
     """The group-agreed Lamport configuration hung off an owner state ``st`` (p2p transport only), or None.
-    First call per group is a collective (eager); inside a capture nothing is decided."""
+    First call per group is a collective (eager); inside a capture nothing is decided. Raises ProtocolPoisoned
+    when the group's buffers are poisoned (``_poison``)."""
     if st is None or st.transport != "p2p":
         return None
     cfg = getattr(st, "lamport", None)
     if cfg is not None:
+        why = getattr(cfg.bufs, "poisoned", None) if cfg.bufs is not None else None
+        if why:
+            raise ProtocolPoisoned(f"[ISOEXEC-PIK] owner Lamport protocol POISONED: {why}")
         return cfg if cfg.on else None
     if _capturing():
         LAMPORT_COUNTS["capture_skips"] += 1
@@ -1040,7 +1058,11 @@ def row_parallel_deferred(x2, w, bias, *, plan, tp_size, tp_rank, k_full, group,
     # A pending root still held here belongs to a forward that was abandoned between this site and its norm
     # (an exception); it is dropped whether or not this call defers (its placeholder never reached anything
     # but that norm). The caller (tp_tree.row_parallel_handoff) also clears it when this returns None.
-    handoff.pending = None
+    stale, handoff.pending = handoff.pending, None
+    if stale is not None and stale.get("fused") is not None:
+        # K1 of that pair already pushed into the peers' wire slots and its K2 never ran
+        _poison(stale["cfg"], f"{handoff.site}: a fused row-parallel pair was abandoned between its push (K1) and "
+                "its consumer (K2)")
     if tp_size < 2 or x2.shape[0] == 0 or bias is not None or out_dtype != torch.bfloat16 or not arnorm_enabled():
         return None
     st = state(group, x2.device)
@@ -1270,7 +1292,10 @@ def _fused_consume(p, x, residual, weight, eps, *, norm_mode, impl, unfused):
     """The add+norm half of a fused pair: K2 must run (K1 already pushed into this call's generation)."""
     fusable, residual, weight = _norm_operands(x, residual, weight, impl)
     FUSED_COUNTS["calls"] += 1
-    y, h = _fused_k2(p, x, residual, weight, eps, norm_mode, fusable)
+    try:
+        y, h = _fused_k2(p, x, residual, weight, eps, norm_mode, fusable)
+    except Exception as e:  # noqa: BLE001 -- K1 already pushed: never fall back
+        _poison(p["cfg"], f"fused K2 failed after K1 pushed ({e!r})")
     if fusable:
         return y, h
     return unfused(x, residual, weight, eps)
@@ -1290,12 +1315,15 @@ def _fused_admit(p, x, residual, weight, eps, *, norm_mode, impl, unfused, hando
                              handoff=handoff)
     ref = [h.clone(), y.clone()] if fusable else [x.clone()]
     why = ""
+    pushed = False
     try:
         staged = torch.empty_like(p["staged"])
+        x_f = torch.empty_like(x)
+        pushed = True  # from here on a peer's slot may hold this call's wire
         if _fused_produce(p["cfg"], fz, x2, w, staged[0]) is None:
+            pushed = False  # nothing launched
             raise RuntimeError("no push plan ran")
         q2 = dict(p, staged=staged)
-        x_f = torch.empty_like(x)
         if fusable:
             r_in = r0 if (r0.stride(-1) == 1 and r0.stride(0) % 8 == 0 and r0.data_ptr() % 16 == 0) else r0.clone(
                 memory_format=torch.contiguous_format)
@@ -1309,6 +1337,8 @@ def _fused_admit(p, x, residual, weight, eps, *, norm_mode, impl, unfused, hando
         if not ok:
             why = f"{bad} elements differ"
     except Exception as e:  # noqa: BLE001
+        if pushed:  # K1 ran (or may have): a refusal would leave its wire in the peers' slots
+            _poison(p["cfg"], f"fused admission of {fz['key']} failed after K1 pushed ({e!r})")
         ok, why = False, f"raised {e!r}"
     agreed = _ar._agree(ok, p["group"], x.device)
     _ADMIT[fz["key"]] = agreed
