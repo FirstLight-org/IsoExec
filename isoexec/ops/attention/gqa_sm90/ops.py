@@ -12,9 +12,12 @@ changes no bit; understating it yields NaN rows for the sequences it cuts).
 
 Backward runs FA3's own kernels, deterministic below head dim 256 (spec.DETERMINISTIC_BWD_MAX_HEAD_DIM).
 At 256 FA3 has only its atomic backward. When the process requires determinism
-(``require_deterministic_backward(True)``, from Megatron's ``deterministic_mode``), that head dim
-instead runs torch's FlashAttention-2 backward in deterministic mode on FA3's saved output and LSE.
-``allow_nondeterministic=True`` always selects FA3's kernel.
+(``require_deterministic_backward(True)``, from Megatron's ``deterministic_mode``), head dim 256 runs
+IsoExec's atomic-free backward (``fa3/flash_bwd_launch_template.h`` ``run_iso_bwd``: dK/dV per KV head over
+(query head, query tile) ascending, dQ per query head over key tiles ascending, each one continued chain;
+spec.ISO_BWD) for causal bf16 self-attention (one offsets tensor for queries and keys), which is every trainer
+call. Other geometries under that requirement fall back to torch's FlashAttention-2 deterministic backward
+on FA3's saved output and LSE. ``allow_nondeterministic=True`` always selects FA3's kernel.
 """
 
 from __future__ import annotations
@@ -68,6 +71,13 @@ def forward_kernel(d: int, dv: int, *, where: str = "gqa_sm90") -> tuple[int, in
 def deterministic_backward(d: int, dv: int) -> bool:
     """Whether FA3's deterministic backward exists for this geometry (it is then always used)."""
     return round_up_headdim(max(d, dv)) <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM
+
+
+def iso_backward(q, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_seqlen_k: int) -> bool:
+    """Whether IsoExec's deterministic head-dim-256 backward serves this call (spec.ISO_BWD)."""
+    return (q.shape[-1] == spec.ISO_BWD["head_dim"] and v.shape[-1] == spec.ISO_BWD["head_dim"]
+            and q.dtype == torch.bfloat16 and int(max_seqlen_q) == int(max_seqlen_k)
+            and (cu_seqlens_q is cu_seqlens_k or cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()))
 
 
 @lru_cache(None)
@@ -220,8 +230,12 @@ def varlen_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q
     check_scale(scale, "gqa_sm90.varlen_bwd")
     deterministic = deterministic_backward(q.shape[-1], v.shape[-1])
     if not deterministic and _REQUIRE_DETERMINISTIC_BWD and not allow_nondeterministic:
-        return _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-                                      scale)
+        if iso_backward(q, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k):
+            deterministic = True  # the library runs IsoExec's two-pass kernel (spec.ISO_BWD)
+            cu_seqlens_k = cu_seqlens_q
+        else:
+            return _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+                                          max_seqlen_k, scale)
     q, k, v, out, dout = map(_contig, (q, k, v, out, dout))
     dq = torch.empty_like(q) if dq is None else dq
     dk = torch.empty_like(k) if dk is None else dk
@@ -294,6 +308,6 @@ def flash_attn_paged(*, q, k, v, q_v, max_seqlen_q, cu_seqlens_q, max_seqlen_k, 
     return out
 
 
-__all__ = ["deterministic_backward", "flash_attn_paged", "forward_kernel", "num_splits_arg", "paged_fwd",
+__all__ = ["deterministic_backward", "iso_backward", "flash_attn_paged", "forward_kernel", "num_splits_arg", "paged_fwd",
            "require_deterministic_backward", "round_up_headdim", "varlen_attention", "varlen_bwd", "varlen_fwd",
            "workspace_floats"]

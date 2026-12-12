@@ -131,6 +131,20 @@ def test_deterministic_backward_where_fa3_has_one():
     assert spec.DETERMINISTIC_BWD_MAX_HEAD_DIM == 128
 
 
+def test_the_iso_backward_is_the_head_dim_256_deterministic_kernel():
+    """At 256 the deterministic backward is IsoExec's two-pass kernel: no atomics, no fp32 accumulators,
+    G = 1 continued chains (spec.ISO_BWD); the library refuses what it does not serve."""
+    launch = (FA3_DIR / "flash_bwd_launch_template.h").read_text()
+    api = (FA3_DIR / "flash_api_stable.cpp").read_text()
+    main = (FA3_DIR / "mainloop_bwd_sm90_tma_gmma_ws.hpp").read_text()
+    assert "run_iso_bwd<Arch, 256, 64, 80," in launch and "if (params.deterministic)" in launch
+    assert "bool const iso_det = deterministic && head_size_rounded == 256;" in api
+    assert "needs self-attention" in api
+    iso = main[main.index("mma_iso(Params const& params,"):main.index("    CUTLASS_DEVICE bool\n    mma(Params")]
+    assert "atomic" not in iso.replace("no atomics", "")
+    assert spec.ISO_BWD["head_dim"] == 256 and spec.ISO_BWD["G"] == 1 and spec.ISO_BWD["tiles"] == (64, 80)
+
+
 def test_every_entry_pins_the_split_recipe_and_the_causal_window():
     """The one call site passes 1 or -SEG (num_splits_arg), and the causal window (-1, 0)."""
     src = (Path(__file__).resolve().parents[1] / "ops.py").read_text()

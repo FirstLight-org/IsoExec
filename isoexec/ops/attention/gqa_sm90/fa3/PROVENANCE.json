@@ -4,7 +4,7 @@
     "The file list is the include closure of the translation units in gqa_sm90/_extension.py (SOURCES) under its build profile.",
     "upstream_sha256 records the upstream files the copy was taken from, as citation; it is not compared with an installed or checked-out upstream. vendored_sha256 detects local edits (tests/test_vendor_cpu.py). To update, copy the listed files from upstream at upstream.commit, apply rewrite_rules, and requalify (gqa_sm90/tests/test_ops_gpu.py, test_seam_gpu.py).",
     "LICENSE and AUTHORS are the repository-root files, stored with a .txt suffix so the wheel carries them.",
-    "isoexec_edits lists upstream files IsoExec modified for the segment split (spec.SEG_RECIPE); isoexec_files lists files IsoExec added (upstream_sha256 null). Every other file is byte-identical to upstream except the rewrite rules."
+    "isoexec_edits lists upstream files IsoExec modified for the segment split (spec.SEG_RECIPE) and the deterministic hdim-256 backward (spec.ISO_BWD); isoexec_files lists files IsoExec added (upstream_sha256 null). Every other file is byte-identical to upstream except the rewrite rules."
   ],
   "upstream": {
     "repo": "https://github.com/Dao-AILab/flash-attention",
@@ -58,7 +58,7 @@
     {
       "file": "epilogue_bwd.hpp",
       "upstream_sha256": "d739a90afb7c96bdfba6d8caa3fb3e4a45ac18cca72ab814e3472a89920261db",
-      "vendored_sha256": "d739a90afb7c96bdfba6d8caa3fb3e4a45ac18cca72ab814e3472a89920261db"
+      "vendored_sha256": "6e9c5a64025bf40513cae47de970869fade3b72fca3733c8d6cbfdaf88ce20c2"
     },
     {
       "file": "epilogue_fwd.hpp",
@@ -73,7 +73,7 @@
     {
       "file": "flash_api_stable.cpp",
       "upstream_sha256": "f4a452ccfb5237abd4288304d6daeab56b818729f7366a8ff037e8227fe41358",
-      "vendored_sha256": "ee065d1ad16d58bfa71b2f0970f563e21129cbe65b0f0c7d4559ee62c89572ae"
+      "vendored_sha256": "68afeade6195f6633543379c72d23cb8307b103409a1c5d8e8e1bcdf5ce5660e"
     },
     {
       "file": "flash_bwd_kernel_sm80.h",
@@ -88,7 +88,7 @@
     {
       "file": "flash_bwd_launch_template.h",
       "upstream_sha256": "4a512cca378eed5d54733bfb177b2c50debed0f7ad79922356640d0feb941ac8",
-      "vendored_sha256": "4a512cca378eed5d54733bfb177b2c50debed0f7ad79922356640d0feb941ac8"
+      "vendored_sha256": "18af0ab9677b55c28ccf7180330d36d19d73ddf6f026220de31a30e82b879b42"
     },
     {
       "file": "flash_bwd_postprocess_kernel.h",
@@ -98,7 +98,7 @@
     {
       "file": "flash_bwd_preprocess_kernel.h",
       "upstream_sha256": "b5f3f319f5f080123fbd65afcec6a2c2866bf5aeac25d2e962ea8db08438bbf5",
-      "vendored_sha256": "b5f3f319f5f080123fbd65afcec6a2c2866bf5aeac25d2e962ea8db08438bbf5"
+      "vendored_sha256": "68cc369585e16f67379b86342493be35cf19175e4a3b4fc8c44be68502c62d63"
     },
     {
       "file": "flash_fwd_kernel_sm80.h",
@@ -253,7 +253,7 @@
     {
       "file": "mainloop_bwd_sm90_tma_gmma_ws.hpp",
       "upstream_sha256": "f936425b973dad87adaa7a24e88410a99d6a089774470c9dcdaa5d8b9859f4c5",
-      "vendored_sha256": "f936425b973dad87adaa7a24e88410a99d6a089774470c9dcdaa5d8b9859f4c5"
+      "vendored_sha256": "4831048d151ee6fd7e8026e5adfb5f6f7a32438940ac1b02437dd32b6b7c8050"
     },
     {
       "file": "mainloop_fwd_sm80.hpp",
@@ -355,7 +355,7 @@
     },
     {
       "file": "flash_api_stable.cpp",
-      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover); recipe v3: fold scratch sized by tree_slots(n_seg); recipe v3: tree_slots fold scratch; every multi-segment call runs the Split instantiation (FOLD = policy 2: no partials, no combine); auto: decode-like FOLD from b*h_k >= 2.9 SMs, else SPLIT; others HYBRID; recipe v4: SEG is whole KV tiles (multiple of 16), path code mod 16; unworkspaced auto folds past 1 GiB of partials"
+      "what": "num_splits is 1 or -(SEG + path) (segment split, path auto/split/fold; proportional split refused); seg mode keeps causal at seqlen_q == 1 for head dim <= 128; allocates the fold scratch; combine is run_isoexec_seg_combine; no split kernels for HDIMDIFF64; round 2: carves the LPT list (workspace or allocation); refuses softmax scales whose FP32 value or FP32 scale*log2(e) is not finite and normal; auto fold threshold 1.6 work tiles per SM (measured crossover); recipe v3: fold scratch sized by tree_slots(n_seg); recipe v3: tree_slots fold scratch; every multi-segment call runs the Split instantiation (FOLD = policy 2: no partials, no combine); auto: decode-like FOLD from b*h_k >= 2.9 SMs, else SPLIT; others HYBRID; recipe v4: SEG is whole KV tiles (multiple of 16), path code mod 16; unworkspaced auto folds past 1 GiB of partials; deterministic backward at head dim 256: IsoExec's two-pass kernel for causal bf16 self-attention (one cu_seqlens tensor; refused otherwise), no fp32 dQ/dK/dV accumulators or semaphores"
     },
     {
       "file": "flash.h",
@@ -364,6 +364,22 @@
     {
       "file": "tile_scheduler.hpp",
       "what": "VarlenDynamicPersistentTileScheduler reads the LPT tile list when the prepare kernel wrote one (Split && Prepared); otherwise upstream's batch-major order"
+    },
+    {
+      "file": "mainloop_bwd_sm90_tma_gmma_ws.hpp",
+      "what": "IsoMode 1/2 (deterministic hdim-256 backward, spec.ISO_BWD): mode 1 loads K/V once per (key tile, KV head) and streams (query head of the group, query tile) pairs heads outer, tiles ascending, accumulating dK/dV in registers (no dQ); mode 2 runs the swapped roles (Q<-K, K<-Q, dO<-V, V<-dO) per (query tile, query head) over key tiles ascending, with the CTA's own query rows' LSE/dPsum and the transposed causal mask, accumulating dQ in the dK registers (no dV). No atomics. IsoMode 0 is upstream's kernel"
+    },
+    {
+      "file": "epilogue_bwd.hpp",
+      "what": "StoreDV template switch (default true, upstream's): the dQ pass of the deterministic hdim-256 backward writes only its dK slot (dQ)"
+    },
+    {
+      "file": "flash_bwd_launch_template.h",
+      "what": "run_iso_bwd: preprocess (no dQaccum clear), then the IsoMode 1 (dK/dV) and IsoMode 2 (dQ, swapped operands) passes; run_mha_bwd_hdim256 takes it when params.deterministic (causal, no softcap, 16-bit)"
+    },
+    {
+      "file": "flash_bwd_preprocess_kernel.h",
+      "what": "Dsum (dPsum) and LSE*log2e with explicit .rn forms (__fmul_rn, __fmaf_rn, __fadd_rn butterfly): fixed bit functions ptxas may not contract, in the order the schedule policy admits (project-x ptx_preprocess.py); upstream's bits where ptxas fused nothing"
     }
   ],
   "isoexec_files": [

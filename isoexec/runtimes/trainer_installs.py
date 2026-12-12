@@ -94,9 +94,13 @@ def install_attention(deterministic_backward: bool) -> dict[str, Any]:
     backward policy.
 
     ``deterministic_backward`` (Megatron ``deterministic_mode``) also turns on torch's deterministic
-    algorithms. On SM90 it makes a backward FA3 cannot run deterministically (head dim 256) take
-    torch's deterministic FA2 backward instead of FA3's atomic kernel; SM100's FA4 backward is
+    algorithms. On SM90 it makes the head-dim-256 backward, where FA3 has only its atomic kernel, run
+    IsoExec's atomic-free two-pass backward (gqa_sm90 spec.ISO_BWD; FA2's deterministic backward only for a
+    geometry that kernel does not serve, e.g. cross-attention offsets); SM100's FA4 backward is
     deterministic at every head dim it serves, so there it is recorded and changes nothing.
+    The attention backward no longer needs torch's flag (the IsoExec kernel is deterministic by construction);
+    it stays on for the trainer's other torch ops (embedding / index_put / scatter backward), whose CUDA
+    defaults accumulate with atomics.
     """
     from isoexec.ops._dispatch import backend_module
 

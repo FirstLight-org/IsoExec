@@ -1632,7 +1632,19 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     int const arch = dprops->major * 10 + dprops->minor;
     int const head_size_rounded = round_up_headdim(std::max(head_size, head_size_v));
     int const head_size_v_rounded = head_size_rounded;
-    STD_TORCH_CHECK(!deterministic || head_size_rounded < 256, "Deterministic backward not supported for hdim 256.");
+    // IsoExec: a deterministic backward at head dim 256 is IsoExec's atomic-free two-pass kernel
+    // (flash_bwd_launch_template.h run_iso_bwd): causal self-attention, no softcap, equal query / key sequences.
+    bool const iso_det = deterministic && head_size_rounded == 256;
+    if (iso_det) {
+        STD_TORCH_CHECK(is_causal && softcap == 0.0, "isoexec_gqa_sm90: the deterministic head-dim-256 backward serves causal attention without softcap");
+        STD_TORCH_CHECK(head_size == 256 && head_size_v == 256, "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs Q/K and V head dim 256");
+        STD_TORCH_CHECK(q.scalar_type() == torch::headeronly::ScalarType::BFloat16, "isoexec_gqa_sm90: the deterministic head-dim-256 backward serves bf16");
+        bool const vq = cu_seqlens_q_.has_value(), vk = cu_seqlens_k_.has_value();
+        STD_TORCH_CHECK(vq == vk && (!vq || cu_seqlens_q_.value().data_ptr() == cu_seqlens_k_.value().data_ptr()),
+                        "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs self-attention (one cu_seqlens tensor for queries and keys)");
+        STD_TORCH_CHECK(!seqused_q_.has_value() && !seqused_k_.has_value(), "isoexec_gqa_sm90: the deterministic head-dim-256 backward does not take seqused");
+        STD_TORCH_CHECK(vq || q.size(1) == k.size(1), "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs equal query and key lengths");
+    }
     // Very important that these match the kernel configs
     bool const is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
     int const kBlockM_sm90 = head_size_rounded <= 64 ? (is_causal && softcap > 0.0 ? 96 : 128)
@@ -1748,12 +1760,15 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
         softmax_lse_log2 = torch::stable::new_empty(q, {num_heads, total_q_padded_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
     }
     Tensor dq_accum, dk_accum, dv_accum;
-    if (!is_varlen) {
+    if (iso_det) {
+        // the IsoExec kernel accumulates in registers: no fp32 dQ / dK / dV buffers (placeholders for the return)
+        dq_accum = torch::stable::new_empty(q, {1}, std::make_optional(torch::headeronly::ScalarType::Float));
+    } else if (!is_varlen) {
         dq_accum = torch::stable::new_empty(q, {batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
     } else {
         dq_accum = torch::stable::new_empty(q, {num_heads, total_q_padded_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
     }
-    if (num_heads_k != num_heads) {  // MQA / GQA
+    if (num_heads_k != num_heads && !iso_det) {  // MQA / GQA
         if (!is_varlen) {
             dk_accum = torch::stable::new_empty(q, {batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, std::make_optional(torch::headeronly::ScalarType::Float));
             dk_accum = torch::stable::fill_(dk_accum, 0.0);
@@ -1781,8 +1796,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
                      seqused_q_.has_value() ? seqused_q_.value().data_ptr() : nullptr,
                      seqused_k_.has_value() ? seqused_k_.value().data_ptr() : nullptr,
                      dq_accum.data_ptr(),
-                     num_heads_k != num_heads ? dk_accum.data_ptr() : nullptr,
-                     num_heads_k != num_heads ? dv_accum.data_ptr() : nullptr,
+                     num_heads_k != num_heads && !iso_det ? dk_accum.data_ptr() : nullptr,
+                     num_heads_k != num_heads && !iso_det ? dv_accum.data_ptr() : nullptr,
                      softmax_lse.data_ptr(),
                      softmax_d.data_ptr(),
                      /*p_dropout=*/0.f,
@@ -1805,7 +1820,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     Tensor dq_semaphore = torch::stable::new_empty(q, {(seqlen_q + kBlockM - 1) / kBlockM, batch_size, num_heads}, std::make_optional(torch::headeronly::ScalarType::Int));
     params.dq_semaphore = static_cast<int*>(dq_semaphore.data_ptr());
     Tensor dk_semaphore, dv_semaphore;
-    if (num_heads_k != num_heads && params.deterministic) {
+    if (num_heads_k != num_heads && params.deterministic && !iso_det) {
         // TODO: maybe also zero'ed out dk_semaphore and dv_semaphore in the backward preprocess kernel
         dk_semaphore = torch::stable::new_zeros(q, {(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, std::make_optional(torch::headeronly::ScalarType::Int));
         dv_semaphore = torch::stable::new_zeros(q, {(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, std::make_optional(torch::headeronly::ScalarType::Int));

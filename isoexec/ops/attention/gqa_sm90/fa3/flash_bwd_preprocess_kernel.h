@@ -198,16 +198,21 @@ public:
         Tensor tOrdO_l = make_tensor(tOrdO.data(), l);
         Tensor do_fp32 = make_tensor_like<float>(tOrdO_l);
         flash::convert_type_out(tOrdO_l, do_fp32);
-        // Sum across the last dimension
+        // Sum across the last dimension. IsoExec: every operation is a fixed bit function (__fmul_rn / __fmaf_rn /
+        // __fadd_rn: PTX .rn forms, which ptxas may not contract or reassociate), the order IsoExec's schedule
+        // policy admits for Dsum (project-x isoexec_schedule/gqa/sm90/ptx_preprocess.py): per thread one chain over
+        // its columns, then the shuffle-xor butterfly. The same bits as upstream's `*` / `+=` where ptxas fuses
+        // nothing else.
         Tensor dP_sum = make_tensor<float>(make_shape(size<0>(o_fp32)));
         #pragma unroll
         for (int mi = 0; mi < size<0>(o_fp32); ++mi) {
-            float dP_sum_cur = do_fp32(mi, 0) * o_fp32(mi, 0);
+            float dP_sum_cur = __fmul_rn(do_fp32(mi, 0), o_fp32(mi, 0));
             #pragma unroll
             for (int ni = 1; ni < size<1>(o_fp32); ni++) {
-                dP_sum_cur += do_fp32(mi, ni) * o_fp32(mi, ni);
+                dP_sum_cur = __fmaf_rn(do_fp32(mi, ni), o_fp32(mi, ni), dP_sum_cur);
             }
-            flash::SumOp<float> sum_op;
+            struct SumRn { __device__ __forceinline__ float operator()(float a, float b) const { return __fadd_rn(a, b); } };
+            SumRn sum_op;
             dP_sum(mi) = flash::Allreduce<kGmemThreadsPerRow>::run(dP_sum_cur, sum_op);
         }
 
@@ -225,7 +230,7 @@ public:
         Tensor mLSElog2 = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_dPsum, params.stride_LSE_log2)(_, bidh, !is_varlen ? bidb : 0);
         Tensor gLSElog2 = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded), mLSElog2), Shape<Int<kBlockM>>{}, make_coord(m_block));
         if (thread_idx < seqlen_rounded - m_block * kBlockM && thread_idx < kBlockM) {
-            gLSElog2(thread_idx) = lse == -INFINITY ? 0.f : lse * float(M_LOG2E);
+            gLSElog2(thread_idx) = lse == -INFINITY ? 0.f : __fmul_rn(lse, float(M_LOG2E));
         }
 
         if constexpr (Clear_dQaccum) {

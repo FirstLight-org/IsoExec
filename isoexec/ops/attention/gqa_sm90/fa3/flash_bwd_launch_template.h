@@ -290,6 +290,169 @@ void run_flash_bwd(Flash_bwd_params &params, cudaStream_t stream) {
 
 }
 
+
+// ---- IsoExec deterministic backward (gqa_sm90 head dim 256): no atomics, every reduction one continued chain ----
+// Pass 1 (IsoMode 1): dK, dV per (key tile, KV head) over (query head of the group, query tile) ascending.
+// Pass 2 (IsoMode 2): dQ per (query tile, query head) over key tiles ascending (the kernel with Q/K and dO/V swapped).
+// LSE_log2 and dPsum come from FA3's preprocess kernel (one row per thread group, a fixed per-row reduction).
+template <int IsoMode, int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element, bool Is_causal, bool Varlen,
+          int Stages_dO, int Stages_dS_or_QSm80, bool SdP_swapAB, bool dKV_swapAB, bool dQ_swapAB,
+          int NumMmaWarpGroups, int AtomLayoutMSdP, int AtomLayoutNdKV, int AtomLayoutMdQ, bool V_in_regs>
+void run_iso_bwd_pass(Flash_bwd_params &params, cudaStream_t stream) {
+    static_assert(Arch >= 90 && Is_causal);
+    using ElementAccum = float;
+    using ArchTag = cutlass::arch::Sm90;
+    int const total_q_padded_rounded = cute::round_up(params.total_q + params.b * kBlockM, kBlockM);
+    bool const is_varlen_q = params.cu_seqlens_q;
+    bool const is_varlen_k = params.cu_seqlens_k;
+    int const seqlen_q = !is_varlen_q ? params.seqlen_q : params.total_q;
+    int const seqlen_k = !is_varlen_k ? params.seqlen_k : params.total_k;
+    int const seqlen_q_rounded = !is_varlen_q ? params.seqlen_q_rounded : total_q_padded_rounded;
+    int const batch_q = !is_varlen_q ? params.b : 1;
+    int const batch_k = !is_varlen_k ? params.b : 1;
+
+    using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
+    using ClusterShape = cute::Shape<_1, Int<1>, _1>;
+    static constexpr int Stages = 2;
+    static constexpr int Stages_dS = Stages_dS_or_QSm80;
+    using CollectiveMainloop = flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, ArchTag,
+        Is_causal, false /*Is_local*/, false /*Has_softcap*/, Varlen, false /*Deterministic*/,
+        SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, IsoMode>;
+    using CollectiveEpilogue = flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB,
+        NumMmaWarpGroups / AtomLayoutNdKV, IsoMode != 2 /*StoreDV*/>;
+    using Scheduler = flash::SingleTileBwdLPTScheduler<Varlen, kBlockN, false /*SPT*/>;
+    using AttnKernel = flash::enable_sm90<flash::FlashAttnBwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
+
+    // IsoMode 2 swaps the operand roles: the streamed (M) side is the keys, the CTA's (N) side the queries.
+    bool const swap = IsoMode == 2;
+    void const* m_ptr = swap ? params.k_ptr : params.q_ptr;
+    void const* n_ptr = swap ? params.q_ptr : params.k_ptr;
+    void const* mdo_ptr = swap ? params.v_ptr : params.do_ptr;   // the "dO" slot (M side)
+    void const* nv_ptr = swap ? params.do_ptr : params.v_ptr;    // the "V" slot (N side)
+    int const m_len = swap ? seqlen_k : seqlen_q, n_len = swap ? seqlen_q : seqlen_k;
+    int const m_heads = swap ? params.h_k : params.h, n_heads = swap ? params.h : params.h_k;
+    int const m_batch = swap ? batch_k : batch_q, n_batch = swap ? batch_q : batch_k;
+    int64_t const m_row = swap ? params.k_row_stride : params.q_row_stride, m_head = swap ? params.k_head_stride : params.q_head_stride;
+    int64_t const m_bat = swap ? (!is_varlen_k ? params.k_batch_stride : 0) : (!is_varlen_q ? params.q_batch_stride : 0);
+    int64_t const n_row = swap ? params.q_row_stride : params.k_row_stride, n_head = swap ? params.q_head_stride : params.k_head_stride;
+    int64_t const n_bat = swap ? (!is_varlen_q ? params.q_batch_stride : 0) : (!is_varlen_k ? params.k_batch_stride : 0);
+    int64_t const mdo_row = swap ? params.v_row_stride : params.do_row_stride, mdo_head = swap ? params.v_head_stride : params.do_head_stride;
+    int64_t const mdo_bat = swap ? (!is_varlen_k ? params.v_batch_stride : 0) : (!is_varlen_q ? params.do_batch_stride : 0);
+    int64_t const nv_row = swap ? params.do_row_stride : params.v_row_stride, nv_head = swap ? params.do_head_stride : params.v_head_stride;
+    int64_t const nv_bat = swap ? (!is_varlen_q ? params.do_batch_stride : 0) : (!is_varlen_k ? params.v_batch_stride : 0);
+    int const* cu_m = swap ? params.cu_seqlens_k : params.cu_seqlens_q;
+    int const* cu_n = swap ? params.cu_seqlens_q : params.cu_seqlens_k;
+    int const* used_m = swap ? params.seqused_k : params.seqused_q;
+    int const* used_n = swap ? params.seqused_q : params.seqused_k;
+
+    typename CollectiveMainloop::Arguments mainloop_args {
+        static_cast<Element const*>(m_ptr),
+        {m_len, params.d, m_heads, m_batch},  // shape_Q
+        {m_row, _1{}, m_head, m_bat},  // stride_Q
+        static_cast<Element const*>(n_ptr),
+        {n_len, params.d, n_heads, n_batch},  // shape_K
+        {n_row, _1{}, n_head, n_bat},  // stride_K
+        static_cast<Element const*>(nv_ptr),
+        {n_len, params.dv, n_heads, n_batch},  // shape_V
+        {nv_row, _1{}, nv_head, nv_bat},  // stride_V
+        static_cast<Element const*>(mdo_ptr),
+        {m_len, params.dv, m_heads, m_batch},  // shape_dO
+        {mdo_row, _1{}, mdo_head, mdo_bat},  // stride_dO
+        nullptr,  // ptr_dQaccum (no dQ accumulator)
+        {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
+        {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0},
+        static_cast<float*>(params.softmax_lse_log2_ptr),
+        {seqlen_q_rounded, params.h, batch_q},  // shape_LSE (query rows, query heads)
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_LSE_log2
+        static_cast<float*>(params.dsoftmax_sum),
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_dPsum
+        params.scale_softmax,
+        -1 /*window_size_left*/, 0 /*window_size_right*/, 0 /*attention_chunk*/,
+        0.f /*softcap*/,
+        params.b,
+        nullptr /*dq_semaphore*/,
+        cu_m, cu_n, used_m, used_n
+    };
+    // dK / dV (IsoMode 1, KV heads) or dQ (IsoMode 2, query heads; written through the "dK" slot)
+    Element* out_ptr = static_cast<Element*>(IsoMode == 1 ? params.dk_ptr : params.dq_ptr);
+    int64_t const out_row = IsoMode == 1 ? params.dk_row_stride : params.dq_row_stride;
+    int64_t const out_head = IsoMode == 1 ? params.dk_head_stride : params.dq_head_stride;
+    int64_t const out_bat = IsoMode == 1 ? (!is_varlen_k ? params.dk_batch_stride : 0) : (!is_varlen_q ? params.dq_batch_stride : 0);
+    Element* dv_ptr = static_cast<Element*>(IsoMode == 1 ? params.dv_ptr : params.dq_ptr);
+    int64_t const dv_row = IsoMode == 1 ? params.dv_row_stride : params.dq_row_stride;
+    int64_t const dv_head = IsoMode == 1 ? params.dv_head_stride : params.dq_head_stride;
+    int64_t const dv_bat = IsoMode == 1 ? (!is_varlen_k ? params.dv_batch_stride : 0) : (!is_varlen_q ? params.dq_batch_stride : 0);
+    typename CollectiveEpilogue::Arguments epilogue_args {
+        out_ptr, {n_len, params.d, n_heads, n_batch}, {out_row, _1{}, out_head, out_bat},
+        dv_ptr, {n_len, params.dv, n_heads, n_batch}, {dv_row, _1{}, dv_head, dv_bat},
+        params.b, n_heads, nullptr, nullptr, cu_n, used_n,
+    };
+    int const n_max = swap ? params.seqlen_q : params.seqlen_k;  // the longest sequence on the N side
+    int const m_max = swap ? params.seqlen_k : params.seqlen_q;
+    typename flash::TileSchedulerArguments scheduler_args {
+        cutlass::ceil_div(n_max, kBlockN), n_heads, params.b, 1 /*num_splits*/,
+        1 /*qhead_per_khead: the scheduler's heads are the N side's*/,
+        n_max,
+        m_max, params.d, params.dv, sizeof(Element),
+        nullptr /*tile_count_semaphore*/, cu_n, used_n
+    };
+    int device;
+    cudaGetDevice(&device);
+    typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
+        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
+    });
+    dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
+    dim3 block_dims = AttnKernel::get_block_shape();
+    int smem_size = AttnKernel::SharedStorageSize;
+    if (smem_size >= 48 * 1024) {
+        CHECK_CUDA(cudaFuncSetAttribute(cutlass::device_kernel<AttnKernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    }
+    CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
+}
+
+template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element, bool Is_causal,
+          int Stages_dO, int Stages_dS_or_QSm80, bool SdP_swapAB, bool dKV_swapAB, bool dQ_swapAB,
+          int NumMmaWarpGroups, int AtomLayoutMSdP, int AtomLayoutNdKV, int AtomLayoutMdQ, bool V_in_regs>
+void run_iso_bwd(Flash_bwd_params &params, cudaStream_t stream) {
+    VARLEN_SWITCH(params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr, Varlen, [&] {
+        using ElementAccum = float;
+        using ArchTag = cutlass::arch::Sm90;
+        int const total_q_padded_rounded = cute::round_up(params.total_q + params.b * kBlockM, kBlockM);
+        bool const is_varlen_q = params.cu_seqlens_q;
+        int const seqlen_q = !is_varlen_q ? params.seqlen_q : params.total_q;
+        int const seqlen_q_rounded = !is_varlen_q ? params.seqlen_q_rounded : total_q_padded_rounded;
+        int const batch_q = !is_varlen_q ? params.b : 1;
+        using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
+        using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/false, Varlen>;
+        typename PreprocessKernel::Arguments preprocess_args {
+            static_cast<Element const*>(params.o_ptr),
+            {seqlen_q, params.dv, params.h, batch_q},  // shape_O
+            {params.o_row_stride, _1{}, params.o_head_stride, !is_varlen_q ? params.o_batch_stride : 0},  // stride_O
+            static_cast<Element const*>(params.do_ptr),
+            {params.do_row_stride, _1{}, params.do_head_stride, !is_varlen_q ? params.do_batch_stride : 0},  // stride_dO
+            static_cast<float*>(params.dsoftmax_sum),
+            {seqlen_q_rounded, params.h, batch_q},  // shape_dPsum
+            {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_dPsum
+            static_cast<float*>(params.softmax_lse_ptr),
+            {_1{}, seqlen_q, !is_varlen_q ? params.h * params.seqlen_q : 0},  // stride_LSE
+            static_cast<float*>(params.softmax_lse_log2_ptr),
+            {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_LSE_log2
+            nullptr,  // dQaccum (not used)
+            {seqlen_q_rounded * params.d_rounded, params.h, batch_q},
+            {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * seqlen_q_rounded * params.h : 0},
+            params.b,
+            nullptr,
+            params.cu_seqlens_q,
+            params.seqused_q
+        };
+        typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
+        dim3 grid_m(cute::ceil_div(params.seqlen_q, kBlockM), params.h, params.b);
+        CHECK_CUTLASS(cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/));
+        run_iso_bwd_pass<1, Arch, kHeadDim, kBlockM, kBlockN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
+        run_iso_bwd_pass<2, Arch, kHeadDim, kBlockM, kBlockN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
+    });
+}
+
 template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_causal, bool Is_local, bool Has_softcap,
          int Stages_dO=2, int Stages_dS_or_QSm80=2,
          bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
@@ -377,6 +540,13 @@ template<int Arch, typename T, bool Has_softcap>
 void run_mha_bwd_hdim256(Flash_bwd_params &params, cudaStream_t stream) {
     CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
         if constexpr (Arch >= 90) {
+            // IsoExec: a deterministic backward at head dim 256 is the atomic-free two-pass kernel (run_iso_bwd)
+            if constexpr (Is_causal && !Is_local && !Has_softcap && sizeof(T) == 2) {
+                if (params.deterministic) {
+                    run_iso_bwd<Arch, 256, 64, 80, T, Is_causal, 1, 1, false, true, true, 2, 1, 1, 1, false>(params, stream);
+                    return;
+                }
+            }
             run_mha_bwd_dispatch<Arch, T, 64, 80, 256, Is_causal, Is_local, Has_softcap, 1, 1, false, true, true, 2, 1, 1, 1, false>(params, stream);
         } else if constexpr (Arch == 86 || Arch == 89) {
             run_mha_bwd_dispatch<Arch, T, 32, 64, 256, Is_causal, Is_local, Has_softcap, 1, 1, false, false, false, 2, 2, 2, 1, true>(params, stream);

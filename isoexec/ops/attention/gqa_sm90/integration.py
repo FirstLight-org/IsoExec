@@ -134,8 +134,10 @@ def install(*, deterministic_backward: bool = False) -> dict[str, Any]:
         "version": spec.RECIPE_VERSION,
         "forward": "FA3",
         "backward": {h: ("FA3-deterministic" if h <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM
+                         else "IsoExec-deterministic" if deterministic_backward and h == spec.ISO_BWD["head_dim"]
                          else "FA2-deterministic" if deterministic_backward else "FA3-atomic")
                      for h in spec.HEAD_DIMS},
+        "iso_backward": spec.ISO_BWD if deterministic_backward else None,
         "fa3_commit": spec.FA3_COMMIT,
         "num_splits": spec.NUM_SPLITS,
         "schedule": schedule.record(),

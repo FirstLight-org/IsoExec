@@ -107,6 +107,23 @@ HDIMDIFF64 = ((64, 256), (64, 512))
 #: ``Deterministic_ && kHeadDim < 256``; flash_api refuses ``deterministic`` at 256). Above it the
 #: backward is FA3's atomic kernel, or torch's FA2 deterministic one when determinism is required (ops.py).
 DETERMINISTIC_BWD_MAX_HEAD_DIM = 128
+#: IsoExec's deterministic head-dim-256 backward (fa3/flash_bwd_launch_template.h ``run_iso_bwd``; mainloop
+#: ``IsoMode``), run when determinism is required (ops.varlen_bwd). No atomics and no partial buffers: the
+#: schedule policy at G = 1 (each reduction one continued chain in one CTA, in a fixed order):
+#:   dV[n], dK[n] (per key tile n, KV head): sum over (query head of the group, query tile m), heads outer, m ascending;
+#:   dQ[m] (per query tile m, query head): sum over key tiles ascending;
+#:   dPsum[row] (FA3's preprocess): rowsum(dO * O) per row, one fixed per-thread-then-shuffle order.
+#: Serves causal bf16 self-attention at Q/K and V head dim 256 (one offsets tensor for queries and keys).
+ISO_BWD = {
+    "head_dim": 256,
+    "tiles": (64, 80),  # (kBlockM, kBlockN): FA3's sm90 hd256 backward tiles
+    "passes": ("dKdV", "dQ"),
+    "chains": {
+        "dKdV": "per (key tile, KV head): (query head in group, query tile) heads outer, tiles ascending",
+        "dQ": "per (query tile, query head): key tiles ascending",
+    },
+    "G": 1,
+}
 
 TRAINER_IMPL = "sm90_fa3_policy_v3_varlen"
 PAGED_IMPL = "sm90_fa3_policy_v3_paged"
@@ -130,6 +147,6 @@ HAZARDS = (
     "split_kv_query_length_dependence",  # FA3's proportional split (refused by the C++; only 1 or -SEG pass)
     "segment_boundary_anchor",  # a segment anchored on anything but logical key 0 (block.h, seg_combine.cu)
     "pack_gqa_heuristic",  # FA3 chooses PackGQA per launch; per-row arithmetic must not depend on it
-    "hdim256_backward_nondeterminism",  # FA3 has no deterministic backward at 256 (atomic dQ/dK/dV)
+    "hdim256_backward_nondeterminism",  # FA3 has no deterministic backward at 256 (atomic dQ/dK/dV); ISO_BWD
     "paged_vs_packed_kv",  # TMA vs non-TMA paged loads vs contiguous varlen
 )

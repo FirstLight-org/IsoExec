@@ -31,8 +31,18 @@ template <int Stages, int Stages_dO, int Stages_dS, class ClusterShape_, class T
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-        bool Mma_dP_is_RS=false>
+        bool Mma_dP_is_RS=false, int IsoMode=0>
 struct CollectiveMainloopBwdSm90 {
+
+    // IsoExec deterministic backward (gqa_sm90, head dim 256; isoexec/ops/attention/gqa_sm90/spec.py). FA3's
+    // kernel adds every key tile's dQ (and every query head's dK/dV under GQA) into fp32 buffers with atomics.
+    // IsoMode 1 (dK/dV): one CTA per (key tile, KV head) walks the (query head of its group, query tile) pairs in
+    //   ascending order and keeps dK, dV in its accumulators: one continued chain, no dQ, no atomics.
+    // IsoMode 2 (dQ): the same machinery with the roles swapped by the host (Q <- K, K <- Q, dO <- V, V <- dO):
+    //   one CTA per (query tile, query head) walks its key tiles in ascending order and keeps dQ in the "dK"
+    //   accumulator (dK' = dS'^T Q' = dS K). LSE / dPsum are the CTA's own (n-side) rows; the causal mask is
+    //   transposed (key <= query). No dV, no atomics.
+    static_assert(IsoMode == 0 || IsoMode == 1 || IsoMode == 2);
 
     static constexpr int kStages = Stages;
     static constexpr int kStages_dO = Stages_dO;
@@ -277,7 +287,10 @@ struct CollectiveMainloopBwdSm90 {
     // TODO: do we have to worry that smem_dk and smem_dv in the epilogue don't line up w smem_k and smem_v due to alignment?
     using SmemdQacc_t = std::conditional_t<!dQacc_use_TMA, cute::array<ElementAccum, 0>, cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>>>;
     using SmemP_t = std::conditional_t<Mma_dKV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>, SmemAlignmentP>>;
+    using SmemLSEn_t = std::conditional_t<IsoMode == 2, cute::array_aligned<ElementAccum, kBlockN, 128>, cute::array<ElementAccum, 0>>;
     struct TensorStorage : cute::aligned_struct<cute::max(SmemAlignmentP, SmemAlignmentdS, SmemAlignmentQKVdO)> {
+        SmemLSEn_t smem_lse_n;
+        SmemLSEn_t smem_dpsum_n;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentQKVdO> smem_k;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutV>, SmemAlignmentV> smem_v;
         SmemdQacc_t smem_dqacc;
@@ -398,7 +411,8 @@ struct CollectiveMainloopBwdSm90 {
         return {args.shape_Q, args.shape_K, 
                 args.shape_V, args.shape_dO,
                 args.ptr_dQaccum, args.shape_dQaccum, args.stride_dQaccum,
-                cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
+                cutlass::FastDivmod(IsoMode == 2 ? cute::ceil_div(get<2>(args.shape_K), get<2>(args.shape_Q))
+                                                 : cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
                 tma_load_Q, tma_load_dO, tma_load_K, tma_load_V,
                 args.ptr_LSE_log2, args.shape_LSE, args.stride_LSE_log2, args.ptr_dPsum, args.stride_dPsum,
                 args.softmax_scale,
@@ -418,6 +432,21 @@ struct CollectiveMainloopBwdSm90 {
         cute::prefetch_tma_descriptor(params.tma_load_V.get_tma_descriptor());
     }
 
+    // The query tiles (IsoMode 0/1) or key tiles (IsoMode 2) a CTA walks.
+    CUTLASS_DEVICE static cute::tuple<int, int>
+    iso_m_block_min_max(Params const& params, SeqlenInfo_t const& seqlen_info, int n_block, int bidb) {
+        if constexpr (IsoMode == 2) {
+            // keys 0 .. the tile's last query (key <= query), clipped to the sequence
+            int const bn = kBlockN, bm = kBlockM;
+            int const hi = std::min((n_block + 1) * bn, int(seqlen_info.seqlen_q));
+            return {0, (hi + bm - 1) / bm};
+        } else {
+            auto [lo, hi] = BlockMN_t::get_m_block_min_max(seqlen_info, n_block, bidb, params.window_size_left,
+                                                           params.window_size_right, 0 /*sink_token_length*/);
+            return {lo, hi};
+        }
+    }
+
     template <typename SchedulerPrefetch, typename SharedStorage>
     CUTLASS_DEVICE void
     load(Params const& params,
@@ -430,14 +459,17 @@ struct CollectiveMainloopBwdSm90 {
          cute::tuple<int32_t, int32_t, int32_t> block_coord
          ) {
 
+        if constexpr (IsoMode == 1) {
+            load_iso_dkv(params, pipeline_q, pipeline_do, smem_pipe_write, smem_pipe_write_do, shared_storage,
+                         scheduler_prefetch, block_coord);
+            return;
+        }
         auto [n_block, bidh, bidb] = block_coord;
         SeqlenInfo_t seqlen_info{
             bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
-        auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
-            seqlen_info, n_block, bidb,
-            params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
+        auto [m_block_min, m_block_max] = iso_m_block_min_max(params, seqlen_info, n_block, bidb);
         // It's possible to have m_block_max <= m_block_min. Loading Q, K can cause illegal memory access.
         if constexpr (Is_causal || Is_local || Varlen) {
             if (m_block_max <= m_block_min) {
@@ -454,6 +486,9 @@ struct CollectiveMainloopBwdSm90 {
         Tensor sdPsum = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_dpsum.data()), SmemLayoutLSE{});
 
         int bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
+        // IsoMode 2: the streamed (M) side is the keys (KV head bidh_kv), the CTA's own (N) side the queries (bidh)
+        int const hQ = IsoMode == 2 ? bidh_kv : bidh;
+        int const hK = IsoMode == 2 ? bidh : bidh_kv;
 
         // Prepare the TMA loads
         uint32_t block_rank_in_cluster = cute::block_rank_in_cluster();
@@ -461,10 +496,12 @@ struct CollectiveMainloopBwdSm90 {
         uint2 cluster_local_block_id = {block_rank_in_cluster % cluster_shape_x, block_rank_in_cluster / cluster_shape_x};
         bool const is_varlen_q = Varlen && params.cu_seqlens_q;
         bool const is_varlen_k = Varlen && params.cu_seqlens_k;
-        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdO = params.tma_load_dO.get_tma_tensor(params.shape_dO)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mK = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
-        Tensor mV = params.tma_load_V.get_tma_tensor(params.shape_V)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
+        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, hQ, !is_varlen_q ? bidb : 0);
+        Tensor mdO = params.tma_load_dO.get_tma_tensor(params.shape_dO)(_, _, hQ, !is_varlen_q ? bidb : 0);
+        Tensor mK = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, hK, !is_varlen_k ? bidb : 0);
+        Tensor mV = params.tma_load_V.get_tma_tensor(params.shape_V)(_, _, hK, !is_varlen_k ? bidb : 0);
+        // IsoMode 2 still streams an LSE / dPsum tile with every key tile (the pipeline's transaction bytes count it);
+        // those values are not read (the CTA's own query rows' LSE / dPsum are, mma_iso)
         Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, bidh, !is_varlen_q ? bidb : 0);
         Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, !is_varlen_q ? bidb : 0);
 
@@ -554,6 +591,100 @@ struct CollectiveMainloopBwdSm90 {
             if constexpr (!Q_dO_same_stages) { ++smem_pipe_write_do; }
             ++smem_pipe_write;
         }
+        if constexpr (Q_dO_same_stages) { smem_pipe_write_do = smem_pipe_write; }
+    }
+
+    // IsoMode 1: the CTA (key tile n_block, KV head bidh) loads K, V once and streams Q / dO / LSE / dPsum of every
+    // (query head of the group, query tile) pair, heads outer, tiles ascending: the order mma_iso accumulates in.
+    template <typename SchedulerPrefetch, typename SharedStorage>
+    CUTLASS_DEVICE void
+    load_iso_dkv(Params const& params,
+                 MainloopPipeline pipeline_q,
+                 MainloopPipeline_dO pipeline_do,
+                 PipelineState& smem_pipe_write,
+                 PipelineState_dO& smem_pipe_write_do,
+                 SharedStorage &shared_storage,
+                 SchedulerPrefetch const& scheduler_prefetch,
+                 cute::tuple<int32_t, int32_t, int32_t> block_coord
+                 ) {
+        auto [n_block, bidh, bidb] = block_coord;  // bidh: the KV head
+        SeqlenInfo_t seqlen_info{
+            bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
+            params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
+        };
+        auto [m_block_min, m_block_max] = iso_m_block_min_max(params, seqlen_info, n_block, bidb);
+        if (m_block_max <= m_block_min) {
+            scheduler_prefetch();
+            return;
+        }
+
+        Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
+        Tensor sdO = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_do.data()), SmemLayoutdO{});
+        Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        Tensor sV = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutV{});
+        Tensor sLSE = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_lse.data()), SmemLayoutLSE{});
+        Tensor sdPsum = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_dpsum.data()), SmemLayoutLSE{});
+
+        bool const is_varlen_q = Varlen && params.cu_seqlens_q;
+        bool const is_varlen_k = Varlen && params.cu_seqlens_k;
+        Tensor mK = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh, !is_varlen_k ? bidb : 0);
+        Tensor mV = params.tma_load_V.get_tma_tensor(params.shape_V)(_, _, bidh, !is_varlen_k ? bidb : 0);
+        Tensor gK = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mK), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
+        Tensor gV = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mV), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
+        Tensor sK_x = make_tensor(sK.data(), make_layout(sK.layout(), Layout<_1>{}));
+        Tensor gK_x = make_tensor(gK.data(), make_layout(gK.layout(), Layout<_1>{}));
+        Tensor sV_x = make_tensor(sV.data(), make_layout(sV.layout(), Layout<_1>{}));
+        Tensor gV_x = make_tensor(gV.data(), make_layout(gV.layout(), Layout<_1>{}));
+        auto [tKgK, tKsK] = tma_partition(params.tma_load_K, _0{}, Layout<_1>{},
+                                          group_modes<0, 2>(sK_x), group_modes<0, 2>(gK_x));  // (TMA), (TMA)
+        auto [tVgV, tVsV] = tma_partition(params.tma_load_V, _0{}, Layout<_1>{},
+                                          group_modes<0, 2>(sV_x), group_modes<0, 2>(gV_x));  // (TMA), (TMA)
+        auto block_tma_Q = params.tma_load_Q.get_slice(_0{});
+        auto block_tma_dO = params.tma_load_dO.get_slice(_0{});
+        Tensor tQsQ = group_modes<0, 3>(block_tma_Q.partition_D(sQ));
+        Tensor tdOsdO = group_modes<0, 3>(block_tma_dO.partition_D(sdO));
+        auto bulk_copy = Copy_Traits<SM90_BULK_COPY_AUTO>{};
+
+        int const lane_predicate = cute::elect_one_sync();
+        int const ratio = params.qhead_per_khead_divmod.divisor;
+        bool kv_issued = false;
+        for (int hi = 0; hi < ratio; ++hi) {
+            int const h = bidh * ratio + hi;
+            Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, h, !is_varlen_q ? bidb : 0);
+            Tensor mdO = params.tma_load_dO.get_tma_tensor(params.shape_dO)(_, _, h, !is_varlen_q ? bidb : 0);
+            Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, h, !is_varlen_q ? bidb : 0);
+            Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, h, !is_varlen_q ? bidb : 0);
+            Tensor gQ = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
+            Tensor gdO = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mdO), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
+            Tensor gLSE = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
+            Tensor gdPsum = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
+            Tensor tQgQ = group_modes<0, 3>(block_tma_Q.partition_S(gQ));
+            Tensor tdOgdO = group_modes<0, 3>(block_tma_dO.partition_S(gdO));
+            for (int m_block = m_block_min; m_block < m_block_max; ++m_block) {
+                if (lane_predicate) {
+                    pipeline_q.producer_acquire(smem_pipe_write);
+                    copy(params.tma_load_Q.with(*pipeline_q.producer_get_barrier(smem_pipe_write), 0 /*mcast_mask*/, TMA::CacheHintSm90::EVICT_LAST),
+                         tQgQ(_, m_block), tQsQ(_, smem_pipe_write.index()));
+                    copy(bulk_copy.with(*pipeline_q.producer_get_barrier(smem_pipe_write)),
+                         gLSE(_, m_block), sLSE(_, smem_pipe_write.index()));
+                    if (!kv_issued) {
+                        shared_storage.pipelines.barrier_KV.arrive_and_expect_tx(TmaTransactionBytesK + TmaTransactionBytesV);
+                        copy(params.tma_load_K.with(reinterpret_cast<cutlass::arch::ClusterTransactionBarrier::ValueType&>(shared_storage.pipelines.barrier_KV), 0 /*mcast_mask*/), tKgK, tKsK);
+                        copy(params.tma_load_V.with(reinterpret_cast<cutlass::arch::ClusterTransactionBarrier::ValueType&>(shared_storage.pipelines.barrier_KV), 0 /*mcast_mask*/), tVgV, tVsV);
+                    }
+                    PipelineState_dO smem_pipe_write_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_write, smem_pipe_write_do);
+                    pipeline_do.producer_acquire(smem_pipe_write_do_cur);
+                    copy(params.tma_load_dO.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur), 0 /*mcast_mask*/, TMA::CacheHintSm90::EVICT_LAST),
+                         tdOgdO(_, m_block), tdOsdO(_, smem_pipe_write_do_cur.index()));
+                    copy(bulk_copy.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur)),
+                         gdPsum(_, m_block), sdPsum(_, smem_pipe_write_do_cur.index()));
+                    if constexpr (!Q_dO_same_stages) { ++smem_pipe_write_do; }
+                    ++smem_pipe_write;
+                }
+                kv_issued = true;
+            }
+        }
+        scheduler_prefetch();
         if constexpr (Q_dO_same_stages) { smem_pipe_write_do = smem_pipe_write; }
     }
 
@@ -680,6 +811,220 @@ struct CollectiveMainloopBwdSm90 {
     }
 
     template <typename SharedStorage, typename FrgTensordKV>
+    // IsoMode 1 / 2 consumer (see the struct comment). One continued chain per CTA, no atomics:
+    //   S = Q K^T, dP = dO V^T (zero-initialised per tile), P = exp2(S * scale_log2 - LSE), dS = P (dP - dPsum),
+    //   IsoMode 1: dV += P^T dO, dK += dS^T Q over (query head, query tile) ascending;
+    //   IsoMode 2: dK' += dS'^T Q' (= dS K) over key tiles ascending, LSE / dPsum of the CTA's own query rows.
+    CUTLASS_DEVICE bool
+    mma_iso(Params const& params,
+            MainloopPipeline pipeline_q,
+            MainloopPipeline_dO pipeline_do,
+            PipelineState& smem_pipe_read,
+            PipelineState_dO& smem_pipe_read_do,
+            FrgTensordKV& tdKrdK,
+            FrgTensordKV& tdVrdV,
+            int thread_idx,
+            int &work_idx,
+            cute::tuple<int32_t, int32_t, int32_t> block_coord,
+            SharedStorage& shared_storage
+            ) {
+        static_assert(!Has_softcap && !Is_local && Is_causal, "the IsoExec backward serves causal attention without softcap");
+        static_assert(!Mma_dP_is_RS && !ShuffleLSE && !ShuffledPsum);
+        int n_block = get<0>(block_coord);
+        int bidh = get<1>(block_coord);
+        int bidb = get<2>(block_coord);
+        SeqlenInfo_t seqlen_info{
+            bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
+            params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
+        };
+        auto [m_block_min, m_block_max] = iso_m_block_min_max(params, seqlen_info, n_block, bidb);
+        if (m_block_max <= m_block_min) { return false; }
+
+        Tensor sQt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQt{});
+        Tensor sdOt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_do.data()), SmemLayoutdOt{});
+        Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
+        Tensor sdO = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_do.data()), SmemLayoutdO{});
+        Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        Tensor sV = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutV{});
+        Tensor sP = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutPdS{});
+        Tensor sP_pi = cute::as_position_independent_swizzle_tensor(sP);
+        Tensor sPt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutPdSt{});
+        Tensor sPt_pi = cute::as_position_independent_swizzle_tensor(sPt);
+        Tensor sdS = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdS{});
+        Tensor sdS_pi = cute::as_position_independent_swizzle_tensor(sdS);
+        Tensor sdSt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdSt{});
+        Tensor sdSt_pi = cute::as_position_independent_swizzle_tensor(sdSt);
+        Tensor sLSEMma = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_lse.data()), SmemLayoutLSEMma{});
+        Tensor sdPsumMma = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_dpsum.data()), SmemLayoutLSEMma{});
+
+        constexpr int MmaWarpGroups = NumMmaThreads / cutlass::NumThreadsPerWarpGroup;
+        Layout warp_group_thread_layout = make_layout(make_shape(Int<MmaWarpGroups>{}),
+                                                      make_stride(Int<cutlass::NumThreadsPerWarpGroup>{}));
+        int warp_group_idx = __shfl_sync(0xFFFFFFFF, thread_idx / cutlass::NumThreadsPerWarpGroup, 0);
+        TiledMmaSdP tiled_mma_SdP;
+        TiledMmadKV tiled_mma_dKV;
+        auto wg_mma_SdP = tiled_mma_SdP.get_slice(warp_group_thread_layout(warp_group_idx));
+        auto thread_mma_SdP = tiled_mma_SdP.get_thread_slice(thread_idx);
+        auto wg_mma_dKV = tiled_mma_dKV.get_slice(warp_group_thread_layout(warp_group_idx));
+        auto smem_tiled_copy_PdS = make_tiled_copy_C(SmemCopyAtomPdS{}, tiled_mma_SdP);
+        auto smem_thr_copy_PdS = smem_tiled_copy_PdS.get_thread_slice(thread_idx);
+
+        Tensor tSrQ = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(wg_mma_SdP, sQ);
+        Tensor tSrK = mma_partition_fragment_AB</*A=*/SdP_swapAB>(wg_mma_SdP, sK);
+        Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(wg_mma_SdP, sdO);
+        Tensor tdPrV = mma_partition_fragment_AB</*A=*/SdP_swapAB>(wg_mma_SdP, sV);
+        Tensor tdVrdO = mma_partition_fragment_AB</*A=*/dKV_swapAB>(wg_mma_dKV, sdOt);
+        Tensor tdKrQ = mma_partition_fragment_AB</*A=*/dKV_swapAB>(wg_mma_dKV, sQt);
+        Tensor tPsP = smem_thr_copy_PdS.partition_D(cute::conditional_return<!SdP_swapAB>(sP_pi, sPt_pi));
+        Tensor tdSsdS = smem_thr_copy_PdS.partition_D(cute::conditional_return<!SdP_swapAB>(sdS_pi, sdSt_pi));
+        Tensor tLSEsLSE = cute::conditional_return<!SdP_swapAB>(
+            group_modes<0, 2>(thread_mma_SdP.partition_C(sLSEMma)(make_coord(_0{}, _, _0{}), _, _0{}, _)),  // (2, MMA_M, PIPE)
+            group_modes<0, 3>(thread_mma_SdP.partition_C(sLSEMma)(make_coord(_, _0{}, _), _0{}, _, _)));  // (2, V, MMA_N, PIPE)
+        Tensor tLSEsdPsum = cute::conditional_return<!SdP_swapAB>(
+            group_modes<0, 2>(thread_mma_SdP.partition_C(sdPsumMma)(make_coord(_0{}, _, _0{}), _, _0{}, _)),
+            group_modes<0, 3>(thread_mma_SdP.partition_C(sdPsumMma)(make_coord(_, _0{}, _), _0{}, _, _)));
+
+        auto consumer_wait = [](auto& pipeline, auto& smem_pipe_read) {
+            auto barrier_token = pipeline.consumer_try_wait(smem_pipe_read);
+            pipeline.consumer_wait(smem_pipe_read, barrier_token);
+        };
+
+        int const seqlen_q = seqlen_info.seqlen_q;
+        int const seqlen_k = seqlen_info.seqlen_k;
+        flash::Mask<kBlockM, kBlockN, false /*PackGQA*/, TiledMmaSdP, SdP_swapAB> mask(
+            thread_idx, seqlen_q, seqlen_k, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/,
+            params.attention_chunk_divmod, params.qhead_per_khead_divmod
+        );
+
+        // (row, col) of every accumulator element of S / dP: rows on the M side, columns on the N side
+        Tensor cS = cute::make_identity_tensor(select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
+        Tensor tScS = thread_mma_SdP.partition_C(cS);
+        // IsoMode 2: LSE_log2 / dPsum of the CTA's query rows (the N side), per accumulator element
+        Tensor tLSEn = make_tensor<ElementAccum>(shape(tScS));
+        Tensor tdPsumn = make_tensor<ElementAccum>(shape(tScS));
+        if constexpr (IsoMode == 2) {
+            static_assert(!SdP_swapAB);
+            float* sLSEn = shared_storage.tensors.mainloop.smem_lse_n.data();
+            float* sdPsumn = shared_storage.tensors.mainloop.smem_dpsum_n.data();
+            bool const is_varlen_k = Varlen && params.cu_seqlens_k;
+            // the preprocess pads each sequence's rows to kBlockM (SeqlenInfoQK::offset_q_padded), on the query side
+            int const offset_n_padded = !is_varlen_k ? 0 : (params.cu_seqlens_k[bidb] + bidb * kBlockM) / kBlockM * kBlockM;
+            int64_t const base = int64_t(bidh) * get<1>(params.stride_LSE_log2) + (!is_varlen_k ? int64_t(bidb) * get<2>(params.stride_LSE_log2) : 0) + offset_n_padded;
+            int64_t const base_dp = int64_t(bidh) * get<1>(params.stride_dPsum) + (!is_varlen_k ? int64_t(bidb) * get<2>(params.stride_dPsum) : 0) + offset_n_padded;
+            for (int i = thread_idx; i < kBlockN; i += NumMmaThreads) {
+                int const row = n_block * kBlockN + i;
+                sLSEn[i] = row < seqlen_k ? params.ptr_LSE_log2[base + row] : 0.f;
+                sdPsumn[i] = row < seqlen_k ? params.ptr_dPsum[base_dp + row] : 0.f;
+            }
+            cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
+            #pragma unroll
+            for (int i = 0; i < size(tScS); ++i) {
+                tLSEn(i) = sLSEn[get<1>(tScS(i))];
+                tdPsumn(i) = sdPsumn[get<1>(tScS(i))];
+            }
+        }
+
+        clear(tdKrdK);
+        clear(tdVrdV);
+
+        cutlass::ConsumerToken barrier_token = static_cast<cutlass::BarrierStatus>(shared_storage.pipelines.barrier_KV.try_wait(work_idx % 2));
+        if (barrier_token == cutlass::BarrierStatus::WaitAgain) { shared_storage.pipelines.barrier_KV.wait(work_idx % 2); }
+
+        auto bwd_step = [&](int m_block) {
+            Tensor tSrS = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
+            consumer_wait(pipeline_q, smem_pipe_read);
+            flash::gemm</*zero_init=*/true, /*wg_wait=*/-1, /*SwapAB=*/SdP_swapAB>(tiled_mma_SdP, tSrQ(_, _, _, smem_pipe_read.index()), tSrK, tSrS);
+            Tensor tLSErLSE = make_fragment_like(tLSEsLSE(_, _0{}));
+            if constexpr (IsoMode == 1) { cute::copy(tLSEsLSE(_, smem_pipe_read.index()), tLSErLSE); }
+            Tensor tdPrdP = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
+            PipelineState_dO smem_pipe_read_do_cur = cute::conditional_return<Q_dO_same_stages>(smem_pipe_read, smem_pipe_read_do);
+            consumer_wait(pipeline_do, smem_pipe_read_do_cur);
+            flash::gemm</*zero_init=*/true, /*wg_wait=*/-1, /*SwapAB=*/SdP_swapAB>(tiled_mma_SdP, tdPrdO(_, _, _, smem_pipe_read_do_cur.index()), tdPrV, tdPrdP);
+            warpgroup_wait<1>();
+            Tensor scores = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SdP_swapAB>(tSrS.layout()));
+            if constexpr (IsoMode == 1) {
+                mask.template apply<true /*Seqlenk_mask*/, Is_causal, false /*Local_mask*/>(tSrS, m_block, n_block);
+                #pragma unroll
+                for (int mi = 0; mi < size<0>(scores); ++mi) {
+                    float const lse_scaled = tLSErLSE(mi);
+                    #pragma unroll
+                    for (int ni = 0; ni < size<1>(scores); ++ni) {
+                        scores(mi, ni) = exp2f(scores(mi, ni) * params.softmax_scale_log2 - lse_scaled);
+                    }
+                }
+            } else {
+                // transposed causal mask: rows are keys (M side), columns queries (N side); key <= query
+                #pragma unroll
+                for (int i = 0; i < size(tSrS); ++i) {
+                    int const key = m_block * kBlockM + get<0>(tScS(i));
+                    int const query = n_block * kBlockN + get<1>(tScS(i));
+                    bool const masked = key > query || key >= seqlen_q || query >= seqlen_k;
+                    tSrS(i) = masked ? 0.f : exp2f(tSrS(i) * params.softmax_scale_log2 - tLSEn(i));
+                }
+            }
+            Tensor tLSErdPsum = make_fragment_like(tLSEsdPsum(_, _0{}));
+            if constexpr (IsoMode == 1) { cute::copy(tLSEsdPsum(_, smem_pipe_read_do_cur.index()), tLSErdPsum); }
+            warpgroup_wait<0>();
+            Tensor dS = make_tensor(tdPrdP.data(), scores.layout());
+            if constexpr (IsoMode == 1) {
+                #pragma unroll
+                for (int mi = 0; mi < size<0>(dS); ++mi) {
+                    float const dP_sum_cur = tLSErdPsum(mi);
+                    #pragma unroll
+                    for (int ni = 0; ni < size<1>(dS); ++ni) { dS(mi, ni) = scores(mi, ni) * (dS(mi, ni) - dP_sum_cur); }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < size(tdPrdP); ++i) { tdPrdP(i) = tSrS(i) * (tdPrdP(i) - tdPsumn(i)); }
+            }
+            // P (IsoMode 1) and dS to smem: the dK / dV GEMMs read their transposes. One stage: wait until both
+            // warpgroups' GEMMs of the previous tile are done reading.
+            if constexpr (kStages_dS == 1) {
+                cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
+            }
+            if constexpr (IsoMode == 1) {
+                Tensor rP = make_tensor_like<Element>(tSrS);
+                flash::convert_type_out(tSrS, rP);
+                Tensor tPaP = smem_thr_copy_PdS.retile_S(rP);
+                cute::copy(smem_tiled_copy_PdS, tPaP, tPsP(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index())));
+            }
+            Tensor rdS = make_tensor_like<Element>(tdPrdP);
+            flash::convert_type_out(tdPrdP, rdS);
+            Tensor tdSadS = smem_thr_copy_PdS.retile_S(rdS);
+            cute::copy(smem_tiled_copy_PdS, tdSadS, tdSsdS(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index())));
+            cutlass::arch::fence_view_async_shared();
+            cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
+            if constexpr (IsoMode == 1) {
+                Tensor tdVrP = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sPt);
+                Tensor tdVrP_cur = tdVrP(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index()));
+                flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdVrP_cur, tdVrdO(_, _, _, smem_pipe_read_do_cur.index()), tdVrdV);
+            }
+            Tensor tdKrdS = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sdSt);
+            Tensor tdKrdS_cur = tdKrdS(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index()));
+            flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdKrdS_cur, tdKrQ(_, _, _, smem_pipe_read.index()), tdKrdK);
+            warpgroup_wait<0>();
+            pipeline_do.consumer_release(smem_pipe_read_do_cur);  // release dO
+            pipeline_q.consumer_release(smem_pipe_read);   // release Q
+            ++smem_pipe_read;
+            if constexpr (!Q_dO_same_stages) { ++smem_pipe_read_do; }
+        };
+
+        int const n_heads = IsoMode == 1 ? params.qhead_per_khead_divmod.divisor : 1;
+        CUTLASS_PRAGMA_NO_UNROLL
+        for (int hi = 0; hi < n_heads; ++hi) {
+            CUTLASS_PRAGMA_NO_UNROLL
+            for (int m_block = m_block_min; m_block < m_block_max; ++m_block) { bwd_step(m_block); }
+        }
+
+        #pragma unroll
+        for (int i = 0; i < size(tdKrdK); ++i) { tdKrdK(i) *= params.softmax_scale; }
+
+        if constexpr (Q_dO_same_stages) { smem_pipe_read_do = smem_pipe_read; }
+        ++work_idx;
+        return true;
+    }
+
+    template <typename SharedStorage, typename FrgTensordKV>
     CUTLASS_DEVICE bool
     mma(Params const& params,
         MainloopPipeline pipeline_q,
@@ -694,6 +1039,10 @@ struct CollectiveMainloopBwdSm90 {
         SharedStorage& shared_storage
         ) {
         static_assert(is_rmem<FrgTensordKV>::value, "dK and dV tensor must be rmem resident.");
+        if constexpr (IsoMode != 0) {
+            return mma_iso(params, pipeline_q, pipeline_do, smem_pipe_read, smem_pipe_read_do, tdKrdK, tdVrdV,
+                           thread_idx, work_idx, block_coord, shared_storage);
+        }
 
         int n_block = get<0>(block_coord);
         int bidb = get<2>(block_coord);
