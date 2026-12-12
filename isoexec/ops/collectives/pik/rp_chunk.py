@@ -76,7 +76,14 @@ def enabled() -> bool:
 
 
 #: The same for the reduce-scatter form (Megatron sequence parallel: rank r keeps rows [r M / W, (r + 1) M / W)).
-WINS_RS: dict = {}
+WINS_RS: dict = {
+    # 2026-12-12, region harness SP grid (piece-order K1, R 48, CR 512), absolute us, today's path -> fused:
+    (4, 2048, 4096): 4096,    # 35B o_proj: M4096 392 -> 279, M8192 449 -> 408, M16384 675 -> 677, M20480 799 -> 727
+    (4, 2048, 512): 4096,     # 35B shared fc2: 382 -> 298, 455 -> 402, 659 -> 609, 751 -> 715
+    (4, 5120, 6144): 8192,    # 27B o_proj: M8192 889 -> 766, M16384 1603 -> 1200 (M3072 / 4096: 455 -> 451 at best
+                              # (R 36, CR 256), 515 -> 559: left off)
+    (4, 5120, 17408): 8192,   # 27B down_proj: 1202 -> 1093, 2204 -> 1973 (M3072 590 -> 582 at best, M4096 slower)
+}
 
 
 def wins(W: int, M: int, N: int, K: int, rs: bool = False) -> bool:
