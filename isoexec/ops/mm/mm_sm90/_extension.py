@@ -10,12 +10,17 @@ from isoexec.ops.build_cache import NUMERICS_FLAGS, build_sm90_extension
 
 SOURCES = (
     "mm_sm90_bind.cu",
-    *(f"mm_sm90_tu{i}.cu" for i in range(23)),
+    *(f"mm_sm90_tu{i}.cu" for i in range(24)),
 )
 
 #: Everything beyond the shared sm90 profile (which already pins ``NUMERICS_FLAGS``: no FTZ, no FMA
 #: contraction -- the tree adds are separate fp32 adds).
-EXTRA_CUDA_FLAGS = ("-DNDEBUG", "-Xptxas=-warn-spills", "-lineinfo", "-DCUTLASS_ENABLE_GDC_FOR_SM90")
+#: CUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED: CuTe's GMMA selector offers every N multiple of 8 (n80, n144, n160, n176, ...)
+#: only with it; without it a tile N outside {8,16,32,64,96,128,192,256} was issued as several n16 / n32 wgmmas,
+#: each re-reading A from shared memory (co_128x160: 5 x n32 per K16 step, 1.7x slower than co_128x192). Same
+#: products in the same per-element K16 order (the wgmma N extent never mixes columns): bits unchanged.
+EXTRA_CUDA_FLAGS = ("-DNDEBUG", "-Xptxas=-warn-spills", "-lineinfo", "-DCUTLASS_ENABLE_GDC_FOR_SM90",
+                    "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED")
 
 assert "--fmad=false" in NUMERICS_FLAGS and "--ftz=false" in NUMERICS_FLAGS
 

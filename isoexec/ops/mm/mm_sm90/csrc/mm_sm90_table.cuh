@@ -165,7 +165,15 @@
   X(ws_64x128_c41, 64, 128, 4, 1, WS, cutlass::bfloat16_t, 0, 0, 0, 0) \
   X(ws_64x144_c41, 64, 144, 4, 1, WS, cutlass::bfloat16_t, 0, 0, 0, 0)
 
-#define ISOEXEC_MM_SM90_NTU 23
+// Round 4: 176-wide weight tiles. N 3584 = 20.4 x 176, so M 1500 (12 x 21 tiles) and M 3072 (24 x 21) run 1.91 /
+// 3.82 waves of 132 SMs (co_128x192: 1.73 / 2.55 with 256x128). Needs the extended GMMA shapes
+// (CUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED, _extension.py): without them a 176-wide tile is 11 n16 wgmmas.
+// (168, cuBLAS's width here, fails CuTe's epilogue tile divisibility in this CUTLASS.)
+#define ISOEXEC_MM_SM90_TU23(X)                                        \
+  X(co_128x176, 128, 176, 1, 1, CO, cutlass::bfloat16_t, 0, 0, 0, 0) \
+  X(co_128x176_c21, 128, 176, 2, 1, CO, cutlass::bfloat16_t, 0, 0, 0, 0)
+
+#define ISOEXEC_MM_SM90_NTU 24
 
 #define ISOEXEC_MM_SM90_ALL(X)                                   \
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
@@ -173,7 +181,7 @@
   ISOEXEC_MM_SM90_TU8(X) ISOEXEC_MM_SM90_TU9(X) ISOEXEC_MM_SM90_TU10(X) ISOEXEC_MM_SM90_TU11(X) \
   ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X) \
   ISOEXEC_MM_SM90_TU16(X) ISOEXEC_MM_SM90_TU17(X) ISOEXEC_MM_SM90_TU18(X) ISOEXEC_MM_SM90_TU19(X) \
-  ISOEXEC_MM_SM90_TU20(X) ISOEXEC_MM_SM90_TU21(X) ISOEXEC_MM_SM90_TU22(X)
+  ISOEXEC_MM_SM90_TU20(X) ISOEXEC_MM_SM90_TU21(X) ISOEXEC_MM_SM90_TU22(X) ISOEXEC_MM_SM90_TU23(X)
 
 #define ISOEXEC_MM_SM90_KS_WS cutlass::gemm::KernelTmaWarpSpecialized
 #define ISOEXEC_MM_SM90_ES_WS cutlass::epilogue::TmaWarpSpecialized

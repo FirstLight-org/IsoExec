@@ -276,6 +276,8 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "ws_64x96_c41": ConfigSpec(64, 96, 4, 1, "ws", 0, 0),
     "ws_64x128_c41": ConfigSpec(64, 128, 4, 1, "ws", 0, 0),
     "ws_64x144_c41": ConfigSpec(64, 144, 4, 1, "ws", 0, 0),
+    "co_128x176": ConfigSpec(128, 176, 1, 1, "cooperative", 0, 0),
+    "co_128x176_c21": ConfigSpec(128, 176, 2, 1, "cooperative", 0, 0),
 }
 
 
