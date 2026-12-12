@@ -88,7 +88,7 @@
     {
       "file": "flash_bwd_launch_template.h",
       "upstream_sha256": "4a512cca378eed5d54733bfb177b2c50debed0f7ad79922356640d0feb941ac8",
-      "vendored_sha256": "18af0ab9677b55c28ccf7180330d36d19d73ddf6f026220de31a30e82b879b42"
+      "vendored_sha256": "7a0992791c2f46f4db3a31e88bd5d419d2a80d6da74463285c364181113bc6cd"
     },
     {
       "file": "flash_bwd_postprocess_kernel.h",
@@ -375,7 +375,7 @@
     },
     {
       "file": "flash_bwd_launch_template.h",
-      "what": "run_iso_bwd: preprocess (no dQaccum clear), then the IsoMode 1 (dK/dV) and IsoMode 2 (dQ, swapped operands) passes; run_mha_bwd_hdim256 takes it when params.deterministic (causal, no softcap, 16-bit)"
+      "what": "run_iso_bwd: preprocess (no dQaccum clear), then the IsoMode 1 (dK/dV) pass and, concurrently on a per-device side stream joined before return, the IsoMode 2 (dQ, swapped operands) pass; run_mha_bwd_hdim256 takes it when params.deterministic (causal, no softcap, 16-bit)"
     },
     {
       "file": "flash_bwd_preprocess_kernel.h",

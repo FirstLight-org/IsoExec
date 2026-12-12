@@ -410,6 +410,22 @@ void run_iso_bwd_pass(Flash_bwd_params &params, cudaStream_t stream) {
     CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
 }
 
+// One non-blocking side stream (and its fork / join events) per device and host thread, created once.
+struct IsoSideStream { cudaStream_t stream = nullptr; cudaEvent_t fork = nullptr, join = nullptr; };
+inline IsoSideStream& iso_side_stream() {
+    constexpr int kMaxDevices = 64;
+    thread_local IsoSideStream per_device[kMaxDevices];
+    int device;
+    CHECK_CUDA(cudaGetDevice(&device));
+    IsoSideStream& s = per_device[device];
+    if (s.stream == nullptr) {
+        CHECK_CUDA(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaEventCreateWithFlags(&s.fork, cudaEventDisableTiming));
+        CHECK_CUDA(cudaEventCreateWithFlags(&s.join, cudaEventDisableTiming));
+    }
+    return s;
+}
+
 template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element, bool Is_causal,
           int Stages_dO, int Stages_dS_or_QSm80, bool SdP_swapAB, bool dKV_swapAB, bool dQ_swapAB,
           int NumMmaWarpGroups, int AtomLayoutMSdP, int AtomLayoutNdKV, int AtomLayoutMdQ, bool V_in_regs>
@@ -448,8 +464,16 @@ void run_iso_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
         dim3 grid_m(cute::ceil_div(params.seqlen_q, kBlockM), params.h, params.b);
         CHECK_CUTLASS(cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/));
+        // The two passes are independent (pass 1 writes dK / dV, pass 2 dQ; both read the preprocess's rows): pass 2
+        // runs on a side stream joined back before return, so its CTAs fill the SMs pass 1's long chains leave idle.
+        // Which pass a CTA belongs to, and when it runs, changes no bit (each output is one CTA's chain).
+        IsoSideStream& side = iso_side_stream();
+        CHECK_CUDA(cudaEventRecord(side.fork, stream));
+        CHECK_CUDA(cudaStreamWaitEvent(side.stream, side.fork, 0));
         run_iso_bwd_pass<1, Arch, kHeadDim, kBlockM, kBlockN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
-        run_iso_bwd_pass<2, Arch, kHeadDim, kBlockM, kBlockN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
+        run_iso_bwd_pass<2, Arch, kHeadDim, kBlockM, kBlockN, Element, Is_causal, Varlen, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, side.stream);
+        CHECK_CUDA(cudaEventRecord(side.join, side.stream));
+        CHECK_CUDA(cudaStreamWaitEvent(stream, side.join, 0));
     });
 }
 
