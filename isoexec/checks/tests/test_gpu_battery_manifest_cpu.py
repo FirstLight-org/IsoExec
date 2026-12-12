@@ -283,6 +283,10 @@ NOT_RUN_HERE: dict[str, str] = {
         "takes a GLM-5.3 checkpoint directory as its argument (layer 3's router weight and bias), which no CPU-lane "
         "run provides"
     ),
+    "isoexec/models/glm5_3_flash/tests/trainer_sp_check_gpu.py": (
+        "torchrun on 4 GPUs (its docstring), --arm tp then --arm sp over the BF16 slice named by ISOEXEC_GLM53_SLICE: "
+        "SP's log-probs and gradients equal TP's bit for bit"
+    ),
 }
 
 

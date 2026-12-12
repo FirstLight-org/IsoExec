@@ -5,7 +5,7 @@ import os
 
 import torch
 
-from isoexec.ops.collectives.tp_tree import make_row_parallel
+from isoexec.ops.collectives.tp_tree import make_row_parallel, make_row_parallel_rs
 from isoexec.ops.mm.mm_sm100 import segments
 from isoexec.ops.moe import ep_fixed_order
 from isoexec.schema import Axis, Placement
@@ -65,8 +65,11 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         requested = os.environ.get("ISOEXEC_GLM53_GROUPED_BF16")
         self.auto_training = placement.side == "trainer" and requested is None
         self.grouped = placement.side in ("engine", "trainer") if requested is None else requested == "1"
-        self.row_linear = make_row_parallel(replace(placement, leaves=d_max, leaf_dtype="fp32"),
-                                            region_for_width=self.region)
+        tree = replace(placement, leaves=d_max, leaf_dtype="fp32")
+        self.row_linear = make_row_parallel(tree, region_for_width=self.region)
+        #: SP (trainer): the same tree, keeping this rank's rows
+        self.sp = placement.sp and placement.tp.size > 1
+        self.row_linear_rs = make_row_parallel_rs(tree, region_for_width=self.region) if self.sp else None
 
     def prepare_engine_experts(self, w, tp, ep, max_tokens):
         from .bf16_mega import prepare
@@ -84,9 +87,17 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
     def _split(k, region):
         return segments.schedule(k, 1, region).G
 
-    def linear(self, x, weight, tp=None):
+    def linear(self, x, weight, tp=None, scatter=False):
+        """``scatter`` (SP, a row-parallel weight): this rank's rows of the merged output."""
         if weight.name.endswith(ROW_PARALLEL):
+            if scatter:
+                if self.row_linear_rs is None:
+                    raise ValueError(f"{weight.name}: a scattered row-parallel output needs a sequence-parallel "
+                                     "placement")
+                return self.row_linear_rs(x, weight.master)
             return self.row_linear(x, weight.master)
+        if scatter:
+            raise ValueError(f"{weight.name}: only a row-parallel projection keeps this rank's rows")
         n, k = weight.shape
         # gate/up and q_b are column-parallel. Every rank schedules the logical region's width.
         width = n * self.tp if weight.name.endswith(COLUMN_PARALLEL) else n
@@ -135,9 +146,15 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             return swiglu_parts(gate, up)
         return super()._swiglu(gate, up)
 
-    def mlp(self, x, w, tp=None):
-        # A routed or shared expert holds its entire K axis. Dense gate/up hold this TP rank's features.
-        x = parallel.copy(x, tp)
+    def mlp(self, x, w, tp=None, sp=False):
+        """A routed or shared expert holds its entire K axis. Dense gate/up hold this TP rank's features. ``sp``:
+        ``x`` and the output are this rank's chunk of the rows."""
+        if sp:
+            if tp is None or not w.down.name.endswith(ROW_PARALLEL):
+                raise ValueError("sequence parallelism runs the TP-sharded dense MLP only")
+            x = parallel.sp_gather(x, tp)
+        else:
+            x = parallel.copy(x, tp)
         gate, up = self.linear(x, w.gate), self.linear(x, w.up)
         if (torch.is_grad_enabled() and (gate.requires_grad or up.requires_grad)
                 and gate.ndim == 2 and gate.stride(-1) == up.stride(-1) == 1
@@ -148,7 +165,7 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             h = swiglu_parts_training(gate, up)
         else:
             h = self._swiglu(gate, up)
-        return self.linear(h, w.down, tp)
+        return self.linear(h, w.down, tp, scatter=sp)
 
     def refresh(self, weights, derive=True):
         # Weight synchronization and trainer offload may replace a parameter's storage.
@@ -231,12 +248,17 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
             acc = acc + slots[:, i] * scores[:, i:i + 1]
         return (acc + self.mlp(home, w.experts[-1]).float()).to(home.dtype)
 
-    def _routed(self, x, w, ep, tp):
+    def _routed(self, x, w, ep, tp, sp=False):
         if torch.is_grad_enabled() and (x.requires_grad or w.router.requires_grad
                                         or any(p.trained for e in w.experts for p in (e.gate, e.up, e.down))):
             from .bf16_training import train_moe
 
-            return train_moe(self, x, w, ep, tp)
+            return train_moe(self, x, w, ep, tp, sp=sp)
+        if sp:
+            # the chunk is this rank's home rows
+            if ep is None:
+                raise ValueError("GLM sequence parallelism needs EP > 1")
+            return self._exchange(x, w, ep)
         if ep is None:
             return self._moe(x, w) if x.shape[0] else x
         if ep.rollout_token_limit is not None:
@@ -248,7 +270,10 @@ class Bf16CheckpointProjections(seams.Bf16MasterProjections):
         home, restore = parallel.engine_home(x, tp)
         return restore(self._exchange(home, w, ep))
 
-    def moe(self, x, w, ep=None, tp=None, decode=False):
+    def moe(self, x, w, ep=None, tp=None, decode=False, sp=False):
+        """``sp`` (trainer): ``x`` is this rank's chunk, which is its home rows; the output is the same chunk."""
+        if sp:
+            return self._routed(x, w, ep, tp, sp=True)
         if self.persistent is not None and not torch.is_grad_enabled() and w is self.persistent.weights:
             return self.persistent(x)
         mode = os.getenv("ISOEXEC_GLM53_EP_OVERLAP")
