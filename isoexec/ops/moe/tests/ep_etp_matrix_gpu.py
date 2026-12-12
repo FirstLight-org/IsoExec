@@ -298,7 +298,8 @@ def run_layout(name: str, out: Path) -> None:
         rec["held"] = [int(k) for k in module.experts._modules]
         rec["resolved"] = {k: v.impl for k, v in __import__("isoexec").nn.resolved_ops(module)[SITE].items()
                            if hasattr(v, "impl")}
-        rec["expert_mlp"] = getattr(module.slots.expert_mlp.fn, "__name__", "?")
+        slot = module.slots.expert_mlp
+        rec["expert_mlp"] = getattr(getattr(slot, "fn", slot), "__name__", "?")
         if shared:
             rec["stream"] = weight_stream(module, groups, placement, dev)
         record[tag] = rec
