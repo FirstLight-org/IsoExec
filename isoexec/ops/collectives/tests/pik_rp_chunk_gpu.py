@@ -129,7 +129,7 @@ def _worker(rank, world, port, out_q):
             used = ce.COUNTS["sites"] - n0
             torch.cuda.synchronize()
             if not inf:
-                rs_got[(M, N, K)] = got.clone()
+                rs_got[i] = got.clone()      # by step: a shape can repeat with other operands
             if tuple(got.shape) != tuple(mine.shape) or not torch.equal(_bits(got), _bits(mine)) or used != int(M >= 2048):
                 bad = int((_bits(got) != _bits(mine)).sum()) if got.shape == mine.shape else -1
                 fails.append(f"RS M={M} N={N} K={K} inf={inf}: {bad} differing, shape {tuple(got.shape)}, used {used}")
@@ -188,7 +188,7 @@ def _worker(rank, world, port, out_q):
                     or nat != want:
                 bad = int((_bits(got) != _bits(mine)).sum()) if got.shape == mine.shape else -1
                 fails.append(f"RS natural M={M} N={N} K={K} inf={inf}: {bad} differing, used {used}, natural {nat}")
-            if not inf and not torch.equal(_bits(got), _bits(rs_got[(M, N, K)])):
+            if not inf and not torch.equal(_bits(got), _bits(rs_got[i])):
                 fails.append(f"RS natural M={M} N={N} K={K}: differs from the overlapped (piece-order) form")
             again = site_rs.fn(xs, ws)
             torch.cuda.synchronize()
