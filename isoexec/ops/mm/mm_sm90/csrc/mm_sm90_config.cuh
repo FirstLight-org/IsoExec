@@ -158,6 +158,13 @@ struct Gemm {
       ml.dB = StrideB(a.ldb, Int<1>{}, a.b_batch);
       sd = StrideD(a.ldd, Int<1>{}, a.d_batch);
     }
+    // The fold has no final drain: it is the policy's tree only for S = 2^j <= 2^kLevels whole segments per
+    // K extent (segments.execution_supported). Refuse anything else instead of silently dropping parked roots.
+    if (a.seg_k_tiles > 0) {
+      const int kt = (a.kseg + 63) / 64;
+      const int S = kt / a.seg_k_tiles;
+      if (kt % a.seg_k_tiles != 0 || (S & (S - 1)) != 0 || (S > 1 && S > (1 << kLevels))) return false;
+    }
     ml.seg_k_tiles = a.seg_k_tiles;
     ml.round_leaf = a.round_leaf;
     if constexpr (kSwap) {
