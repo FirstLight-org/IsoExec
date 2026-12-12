@@ -29,7 +29,10 @@ IMPLS: tuple[ImplSpec, ...] = (
         impl_id="deterministic_fp32_gemm",
         # v2: FP32 operands, one ascending fma.rn.f32 chain per output (mm_sm90.fp32_tiles); v1 ran the vendored
         # Triton tl.dot, which truncated the operands to TF32 (a violation of ROUTER_DTYPE = "fp32").
-        version=2,
+        # v3: the router shapes (K % 1024, N % 64) run mm_sm90.fp32_tiles' x3 program: FP32 operands split exactly
+        # into three bf16 parts, 9 wgmma K16 steps a block on FP32 accumulators, 8 lanes of 64-term units, add tree
+        # (other bits than v2, same FP32 contract); other FP32 shapes keep the v2 chain.
+        version=3,
         supported_archs=_SM90,
     ),
     ImplSpec(

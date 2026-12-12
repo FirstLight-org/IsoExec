@@ -273,7 +273,121 @@ pybind11::list configs() {
 
 }  // namespace isoexec_mm_sm90_fp32
 
+// ============================================================================ the tensor-core router (x3)
+#include "mm_sm90_fp32x3.cuh"
+
+namespace isoexec_mm_sm90_fp32x3 {
+
+static PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
+  static PFN_cuTensorMapEncodeTiled_v12000 fn = [] {
+    void* p = nullptr;
+    cudaDriverEntryPointQueryResult q;
+    TORCH_CHECK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &q) == cudaSuccess && p,
+                "cuTensorMapEncodeTiled is unavailable");
+    return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(p);
+  }();
+  return fn;
+}
+
+static CUtensorMap map2(const float* p, int rows, int K, int64_t ld, int box_k, int box_rows, CUtensorMapSwizzle sw) {
+  CUtensorMap m;
+  cuuint64_t dims[2] = {cuuint64_t(K), cuuint64_t(rows)}, str[1] = {cuuint64_t(ld) * 4};
+  cuuint32_t box[2] = {cuuint32_t(box_k), cuuint32_t(box_rows)}, es[2] = {1, 1};
+  const CUresult r = encode_fn()(&m, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, const_cast<float*>(p), dims, str, box, es,
+                                 CU_TENSOR_MAP_INTERLEAVE_NONE, sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", int(r));
+  return m;
+}
+
+template <int RW, int LW, int LC, int BN, int ST>
+static void launch(const float* a, int64_t lda, const float* w, int64_t ldw, float* c, int64_t ldc, float* ws, int* tk,
+                   int M, int N, int K, cudaStream_t s) {
+  using G = Cfg<RW, LW, LC, BN, ST>;
+  const CUtensorMap ta = map2(a, M, K, lda, 32, G::BM, CU_TENSOR_MAP_SWIZZLE_128B);
+  const CUtensorMap tw = map2(w, N, K, ldw, 64, BN, CU_TENSOR_MAP_SWIZZLE_NONE);
+  static const bool attr = [] {
+    cudaFuncSetAttribute(router_x3_kernel<RW, LW, LC, BN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, G::SMEM);
+    return true;
+  }();
+  (void)attr;
+  dim3 grid(N / BN, (M + G::BM - 1) / G::BM, LC);
+  router_x3_kernel<RW, LW, LC, BN, ST><<<grid, G::NT, G::SMEM, s>>>(ta, tw, c, ldc, ws, tk, M, N, K);
+}
+
+// (RW, LW, LC, BN, STAGES): row warpgroups, lane warpgroups, lane CTAs, tile columns, pipeline stages.
+#define ISOEXEC_MM_SM90_X3_CONFIGS(X) \
+  X(1, 1, 8, 8, 4)                    \
+  X(1, 1, 8, 16, 4)                   \
+  X(1, 1, 8, 32, 4)                   \
+  X(1, 2, 4, 8, 4)                    \
+  X(1, 2, 4, 16, 4)                   \
+  X(1, 1, 4, 16, 4)                   \
+  X(1, 1, 4, 32, 4)                   \
+  X(1, 2, 4, 32, 4)                   \
+  X(1, 4, 2, 16, 4)                   \
+  X(1, 2, 2, 32, 4)                   \
+  X(1, 4, 1, 64, 4)                   \
+  X(1, 2, 1, 64, 4)                   \
+  X(1, 4, 2, 32, 4)                   \
+  X(1, 2, 2, 64, 4)                   \
+  X(1, 4, 1, 32, 4)                   \
+  X(1, 1, 2, 64, 3)                   \
+  X(1, 1, 8, 64, 3)                   \
+  X(1, 4, 2, 64, 4)                   \
+  X(1, 2, 2, 128, 2)                  \
+  X(1, 1, 4, 128, 2)                  \
+  X(2, 1, 2, 64, 3)                   \
+  X(2, 1, 4, 64, 3)                   \
+  X(2, 2, 2, 64, 2)
+
+#define ISOEXEC_X3_INFO(RW, LW, LC, BN, ST) {RW, LW, LC, BN, ST},
+static const int kInfo[][5] = {ISOEXEC_MM_SM90_X3_CONFIGS(ISOEXEC_X3_INFO)};
+static constexpr int kNum = sizeof(kInfo) / sizeof(kInfo[0]);
+using LaunchFn = void (*)(const float*, int64_t, const float*, int64_t, float*, int64_t, float*, int*, int, int, int,
+                          cudaStream_t);
+#define ISOEXEC_X3_FN(RW, LW, LC, BN, ST) &launch<RW, LW, LC, BN, ST>,
+static const LaunchFn kFn[] = {ISOEXEC_MM_SM90_X3_CONFIGS(ISOEXEC_X3_FN)};
+
+// out[M, N] = a[M, K] @ w[N, K]^T by the x3 program. ws: >= LC * M * N fp32 (unused at LC = 1); tickets: >= the
+// launch's output tiles of int32, zero on entry and left zero.
+void run(torch::Tensor a, torch::Tensor w, torch::Tensor out, torch::Tensor ws, torch::Tensor tickets, int64_t cfg) {
+  TORCH_CHECK(cfg >= 0 && cfg < kNum, "x3 router config out of range");
+  TORCH_CHECK(a.scalar_type() == torch::kFloat32 && w.scalar_type() == torch::kFloat32 &&
+                  out.scalar_type() == torch::kFloat32 && ws.scalar_type() == torch::kFloat32 &&
+                  tickets.scalar_type() == torch::kInt32,
+              "fp32 operands, output and workspace; int32 tickets");
+  TORCH_CHECK(a.dim() == 2 && w.dim() == 2 && out.dim() == 2 && a.size(1) == w.size(1) &&
+                  out.size(0) == a.size(0) && out.size(1) == w.size(0),
+              "a[M, K], w[N, K], out[M, N]");
+  const int M = a.size(0), N = w.size(0), K = a.size(1);
+  const int lc = kInfo[cfg][2], bn = kInfo[cfg][3], bm = 64 * kInfo[cfg][0];
+  TORCH_CHECK(K % 1024 == 0 && K > 0 && N % bn == 0, "x3 router: K % 1024 == 0 and N % BN == 0");
+  TORCH_CHECK(a.stride(1) == 1 && w.stride(1) == 1 && out.stride(1) == 1 && a.stride(0) % 4 == 0 &&
+                  w.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(a.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
+              "x3 router: unit inner strides, 16-byte aligned rows");
+  if (M == 0) return;
+  const int64_t tiles = int64_t(N / bn) * ((M + bm - 1) / bm);
+  TORCH_CHECK(lc == 1 || (ws.numel() >= int64_t(lc) * M * N && tickets.numel() >= tiles), "x3 router workspace");
+  const at::cuda::CUDAGuard guard(a.device());
+  kFn[cfg](a.data_ptr<float>(), a.stride(0), w.data_ptr<float>(), w.stride(0), out.data_ptr<float>(), out.stride(0),
+           ws.data_ptr<float>(), tickets.data_ptr<int>(), M, N, K, at::cuda::getCurrentCUDAStream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+pybind11::list configs() {
+  pybind11::list l;
+  for (int i = 0; i < kNum; ++i)
+    l.append(pybind11::make_tuple(kInfo[i][0], kInfo[i][1], kInfo[i][2], kInfo[i][3], kInfo[i][4]));
+  return l;
+}
+
+}  // namespace isoexec_mm_sm90_fp32x3
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("run", &isoexec_mm_sm90_fp32::run, "fp32 mm, one ascending fma.rn.f32 chain per output");
   m.def("configs", &isoexec_mm_sm90_fp32::configs, "(BM, BN, BK, TM, TN) per config index");
+  m.def("run_x3", &isoexec_mm_sm90_fp32x3::run, "fp32 mm on tensor cores: exact 3-way bf16 split, 8 lanes, tree");
+  m.def("configs_x3", &isoexec_mm_sm90_fp32x3::configs, "(RW, LW, LC, BN, STAGES) per x3 config index");
 }

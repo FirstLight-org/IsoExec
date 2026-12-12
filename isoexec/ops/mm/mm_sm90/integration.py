@@ -3,8 +3,9 @@
 The wrapper sits outermost on ``mm_batch_invariant.matmul_persistent`` -- the callable the trainer's
 ``mm`` binding (``ops/mm/trainer.mm_trainer``), the ``aten::mm`` forward scope and the engine's rebound
 batch-invariant entry points all resolve at call time -- so trainer and engine run the same kernel.
-An fp32 GEMM (the MoE router) runs ``fp32_tiles``: FP32 operands, one ascending fma.rn.f32 chain per output
-(the router's declared operand dtype is FP32; the vendored Triton kernel would truncate it to TF32). Any other shape the kernel cannot express
+An fp32 GEMM (the MoE router) runs ``fp32_tiles``: FP32 operands and accumulation (the router's declared operand
+dtype is FP32; the vendored Triton kernel would truncate it to TF32): the x3 tensor-core program (exact 3-way bf16
+split) at the router's shapes, else one ascending fma.rn.f32 chain per output; chosen by (K, N) only. Any other shape the kernel cannot express
 (bias, other dtypes, K % 8, strides) falls through to the chain beneath, decided by the shape alone and therefore identically on both sides; ``stats()`` counts it.
 """
 

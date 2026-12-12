@@ -45,7 +45,7 @@ def test_identity_and_served_shapes(installed):
     y = mm_trainer(x, w)
     assert installed.stats()["served"] == before["served"] + 1
     assert torch.equal(_bits(y), _bits(ops.mm_sm90(x, w.t())))
-    # bias and K % 8 fall through to the vendored kernel, counted, never refused; fp32 runs fp32_tiles' FFMA chain
+    # bias and K % 8 fall through to the vendored kernel, counted, never refused; fp32 runs fp32_tiles (x3 at router shapes)
     # (FP32 operands), not the stock launch's TF32 tl.dot
     stock = V._isoexec_stock_matmul_persistent
     b = torch.randn(4120, device="cuda").bfloat16()
