@@ -6,6 +6,15 @@ CP rank computes equals the CP=1 row, so rollout and trainer logprobs agree at a
 admits. Input gradients of every row are CP=1's as well. Weight gradients are sums over tokens, and a
 different token split sums them in a different order, so they are not bitwise across layouts.
 
+Tensor parallelism differs on input gradients too. The forward is TP-invariant (row-parallel reductions run
+the fixed pik leaf tree), but a column-parallel projection's input gradient (attention QKV, the GDN in_proj,
+the MLP and shared-expert gate/up, MLA's up-projections) is computed per rank over that rank's output slice
+(`mm_trainer`'s backward, one bf16 rounding) and the bf16 partials are then summed over TP by `tp_copy`'s
+fixed tree. TP=1 computes the same contraction in one fp32-accumulated GEMM, so at TP>1 input gradients
+are deterministic and run-to-run bitwise, but not bitwise against TP=1. The routed experts are the
+exception: their FC1 input gradient runs the policy's leaf tree (`fc1_dgrad_leaves`) and is bitwise at every
+ETP degree. So the per-row input gradient is layout-invariant across CP, PP, EP, ETP and DP at a fixed TP.
+
 The rollout engine does not run context parallelism for IsoExec models: vLLM PCP/DCP is refused before
 any worker starts (`runtimes/vllm/validation.py`, `register_native`, verl's rollout validator). Trainer
 CP=k against an engine without CP gives the same bits as CP=1.
