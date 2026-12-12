@@ -36,10 +36,18 @@ def _gather_tp_to_full(shard: torch.Tensor, dim: int, stride: int, tp_group) -> 
     return torch.cat(pieces, dim=dim)
 
 
+def _byte_view(t: torch.Tensor) -> torch.Tensor | None:
+    """A 1-byte float tensor (FP8 codes, E8M0 scales) as uint8, for collectives (NCCL has no E8M0); else None."""
+    return t.view(torch.uint8) if t.element_size() == 1 and t.is_floating_point() else None
+
+
 def gather_full(local: torch.Tensor, spec: LocalSpec, group) -> torch.Tensor:
     """The FULL logical tensor from this rank's shard, identical on every rank of ``group``."""
     if not spec.sharded:
         return local
+    raw = _byte_view(local)
+    if raw is not None:
+        return gather_full(raw, spec, group).view(local.dtype)
     if group is None:
         raise ShardError(f"{spec.name}: gathering a tp={spec.tp} shard needs the Placement's group handle")
     import torch.distributed as dist
@@ -67,7 +75,7 @@ def trainer_only(module: torch.nn.Module, logical_name: str) -> bool:
 
 def gather_expert_stack(held: Sequence[torch.Tensor], group, *, ids: Sequence[int] | None = None,
                         num_experts: int | None = None) -> torch.Tensor:
-    """All-gather each EP rank's held experts into one stack in global expert order.
+    """All-gather each EP rank's held experts into one stack in global expert order (1-byte floats as bytes).
 
     Without ``ids``: every rank holds the same number of experts, a contiguous ascending range in rank order (one
     gather orders them globally).
@@ -80,12 +88,14 @@ def gather_expert_stack(held: Sequence[torch.Tensor], group, *, ids: Sequence[in
     """
     import torch.distributed as dist
 
-    local = torch.stack(held)
+    dtype = held[0].dtype
+    raw = _byte_view(held[0]) is not None
+    local = torch.stack([t.view(torch.uint8) for t in held] if raw else list(held))
     world = dist.get_world_size(group)
     if ids is None:
         out = torch.empty((world * local.shape[0], *local.shape[1:]), dtype=local.dtype, device=local.device)
         dist.all_gather_into_tensor(out, local.contiguous(), group=group)
-        return out
+        return out.view(dtype) if raw else out
     if num_experts is None:
         raise ShardError("gather_expert_stack: global ids need the number of experts")
     mine = torch.tensor([int(i) for i in ids], dtype=torch.int64, device=local.device)
@@ -127,10 +137,11 @@ def gather_expert_stack(held: Sequence[torch.Tensor], group, *, ids: Sequence[in
             if at != rank * width and count:
                 slots[at:at + count] = slots[rank * width:rank * width + count].clone()
             at += count
-        return slots[:num_experts]
-    out = torch.empty((num_experts, *slots.shape[1:]), dtype=slots.dtype, device=slots.device)
-    out.index_copy_(0, stated, slots.index_select(0, valid))
-    return out
+        out = slots[:num_experts]
+    else:
+        out = torch.empty((num_experts, *slots.shape[1:]), dtype=slots.dtype, device=slots.device)
+        out.index_copy_(0, stated, slots.index_select(0, valid))
+    return out.view(dtype) if raw else out
 
 
-__all__ = ["gather_expert_stack", "gather_full"]
+__all__ = ["gather_expert_stack", "gather_full", "trainer_only"]

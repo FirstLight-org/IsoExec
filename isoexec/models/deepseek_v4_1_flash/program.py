@@ -220,15 +220,9 @@ class DecoderSegments:
         """``[R, window]`` decoder-row index of each truncated window slot (slot ``j`` of a row at position ``p``
         holds position ``p - window + 1 + j``), ``-1`` where the position precedes the segment start."""
         R = len(self)
-        out = torch.full((R, window), -1, dtype=torch.int64)
-        for g in range(len(self.segments)):
-            a, z = int(self.cu_rows[g]), int(self.cu_rows[g + 1])
-            for r in range(a, z):
-                for j in range(window):
-                    q = r - window + 1 + j
-                    if q >= a:
-                        out[r, j] = q
-        return out
+        first = torch.repeat_interleave(self.cu_rows[:-1], self.cu_rows.diff())    # [R] its segment's first row
+        q = torch.arange(R, dtype=torch.int64)[:, None] + torch.arange(1 - window, 1, dtype=torch.int64)[None, :]
+        return torch.where(q >= first[:, None], q, torch.full_like(q, -1))
 
 
 @dataclass(frozen=True)

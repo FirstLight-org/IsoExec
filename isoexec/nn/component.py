@@ -102,6 +102,17 @@ class Component(nn.Module):
             return ()
         return tuple(name for name, _ in self.named_parameters())
 
+    def sequence_parallel_outputs(self) -> tuple[int, ...] | None:
+        """Under SP, the tuple-output positions that hold this rank's token chunk; a declaring component may take
+        chunks at any argument. None: one chunk in (the first argument), one out."""
+        return None
+
+    def set_mlp_chunks(self, chunks: int) -> bool:
+        """Run the MLP or experts over exactly ``chunks`` token chunks per training call, the same count on every
+        rank (Megatron's ``mlp_chunks_for_training``). Returns whether this component chunks."""
+        del chunks
+        return False
+
     def validate_tensor_plan(self) -> None:
         """Validate owner-specific global structure before PP cutting or EP pruning."""
 

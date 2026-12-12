@@ -1,4 +1,4 @@
-"""Operation providers of the ``sm100_bf16_actor`` recipe, selected once at placement.
+"""Operation providers of the recipes (``sm100_bf16_actor``, ``sm100_lowbit_native``), selected once at placement.
 
 A block resolves its seams from ``PROVIDERS[recipe]``:
 
@@ -14,7 +14,7 @@ A block resolves its seams from ``PROVIDERS[recipe]``:
   the incumbent plans. Projections that read the same input (``SHARED_INPUT``: ``wq_a | wkv``, native's
   ``fused_wqa_wkv``) run as one GEMM over their packed weight (``BF16Linear.packed``) once the engine has packed
   them (``pack_rows``); the same bits per output column.
-* ``moe``: one expert-execution provider per side, ``moe_forward(block, rows) -> rows``. The trainer runs
+* ``moe``: one expert-execution provider per side, ``moe_forward(block, rows, seq=None) -> rows``. The trainer runs
   the grouped BF16 experts (custom backward) and, under EP, the fixed-order exchange with backward. The
   engine runs canonical BF16 MegaMoE (``moe/deepseek_v41_sm100/mega.py``; at EP > 1 once the block's MegaMoE
   workspace is prepared, ``prepare_expert_workspace``), else the trainer's forward with the static-capacity
@@ -25,6 +25,9 @@ A block resolves its seams from ``PROVIDERS[recipe]``:
 * ``tp_reducer``: the FP32 subtree roots of ``wo_b`` on the symmetric-memory tree reducer
   (``collectives/detreduce_sm100``) whenever autograd does not track them, the rank-ordered all-gather
   otherwise; both are ``leaf_tree(stack(all_gather(root)))`` bit for bit.
+
+The low-bit recipe: ``linear`` is the MXFP8 ``Fp8Linear``, ``moe`` the FP8 x FP4 ``mega_lowbit`` (or its fixed-order
+NCCL exchange across hosts, same bits); the trainer adds the straight-through backward into each BF16 master.
 
 Another recipe plugs in by adding its entry; components read nothing recipe-specific beyond this table.
 """
@@ -37,7 +40,7 @@ from typing import Any, Callable
 
 import torch
 
-from .config import FORWARD_PROGRAM, RECIPE
+from .config import FORWARD_PROGRAM, LOWBIT_FORWARD_PROGRAM, LOWBIT_RECIPE, RECIPE
 
 _GEMM_LIB = None
 
@@ -215,7 +218,7 @@ def _kw(cfg):
     return dict(top_k=cfg.num_experts_per_tok, routed_scale=cfg.routed_scaling_factor, limit=cfg.swiglu_limit)
 
 
-def _local_moe(block, rows):
+def _local_moe(block, rows, seq=None):
     """EP = 1: grouped BF16 experts; the custom backward whenever autograd records."""
     gate, (gate_up, down) = block.ffn.gate, block.packed_experts()
     if torch.is_grad_enabled() and (rows.requires_grad or gate_up.requires_grad):
@@ -230,17 +233,19 @@ def home_rows(tokens: int, world: int) -> list[tuple[int, int]]:
     return [(tokens * r // world, tokens * (r + 1) // world) for r in range(world)]
 
 
-def _ep_moe(block, rows):
+def _ep_moe(block, rows, seq=None):
     """EP > 1: each replicated row has one home rank; the fixed-order exchange runs the routed experts and
-    completed BF16 rows travel back without arithmetic. Static routes (graph buckets, no autograd) use the
-    prepared capacity, else host-counted routes."""
+    completed BF16 rows travel back without arithmetic. Rows are replicated over ``ep.home``, else the EP group.
+    Static routes (graph buckets, no autograd) use the prepared capacity, else host-counted routes."""
     from isoexec.ops.collectives.parallel_autograd import gather_home_rows, scatter_home_rows
     from isoexec.ops.moe.deepseek_v41_sm100.ep import ep_moe_forward, ep_moe_train
     ep = block.ep
     comm = ep.comm()
     gate, (gate_up, down) = block.ffn.gate, block.packed_experts()
-    spans = home_rows(rows.shape[0], ep.size)
-    home = rows if ep.partitioned else scatter_home_rows(rows, spans, ep.group)
+    homes = getattr(ep, "home", None)
+    home_size, home_group = (ep.size, ep.group) if homes is None else (homes.size, homes.group)
+    spans = home_rows(rows.shape[0], home_size)
+    home = rows if ep.partitioned else scatter_home_rows(rows, spans, home_group)
     kw = dict(_kw(block.cfg), emap=ep.expert_map, comm=comm)
     if not getattr(comm, "static_routes", False) and rows.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("a captured EP step must run the static-capacity routes (host-counted routes sync)")
@@ -253,7 +258,7 @@ def _ep_moe(block, rows):
         if not ep.partitioned:
             # every EP peer derives the same bucket capacity from the agreed padded token count
             # (ceil(T / ep) bounds every canonical home), bounded by the prepared one
-            capacity = min(capacity, -(-rows.shape[0] // ep.size))
+            capacity = min(capacity, -(-rows.shape[0] // home_size))
         count = home.shape[0]
         if count > capacity:
             raise ValueError("BF16 EP home rows exceed prepared graph capacity")
@@ -261,7 +266,7 @@ def _ep_moe(block, rows):
         result = ep_moe_forward(home, gate.weight, gate.bias, gate_up, down, **kw)[:count]
     else:
         result = ep_moe_train(home, gate.weight, gate.bias, gate_up, down, **kw)
-    return result if ep.partitioned else gather_home_rows(result, spans, ep.group)
+    return result if ep.partitioned else gather_home_rows(result, spans, home_group)
 
 
 @dataclass(frozen=True)
@@ -288,7 +293,7 @@ def padding_rows(tokens: int):
     return flags[:tokens]
 
 
-def _engine_local_moe(block, rows):
+def _engine_local_moe(block, rows, seq=None):
     """EP = 1: canonical BF16 MegaMoE (one fused kernel; its workspace is created and warmed on the first eager
     call); host tensors and grad-enabled passes run the grouped experts."""
     gate, (gate_up, down) = block.ffn.gate, block.packed_experts()
@@ -317,7 +322,7 @@ def _mega_width(block, home):
     return int(agreed.item())
 
 
-def _engine_ep_moe(block, rows):
+def _engine_ep_moe(block, rows, seq=None):
     """EP > 1 on canonical BF16 MegaMoE once the block's workspace is prepared: replicated rows feed this rank's
     canonical home slice and get every slice back through the fused NVLink gather (no host sync; the width is
     ceil(M / ep) on every rank); partitioned rows feed themselves. Otherwise (no workspace, grad-enabled) the
@@ -376,15 +381,248 @@ def _actor_moe(side: str, ep: int) -> Callable:
     return _local_moe if ep == 1 else _ep_moe
 
 
-def prepare_expert_workspace(group, device, cfg):
-    """The BF16 MegaMoE workspace of an EP group (pooled per group, device and geometry). Collective at EP > 1:
-    every EP rank calls it outside capture, in the same order."""
+def prepare_expert_workspace(group, device, cfg, *, lowbit=False, rows_per_rank=None):
+    """The MegaMoE workspace of an EP group (BF16, or FP8 x FP4 when ``lowbit``), pooled. Collective at EP > 1:
+    every EP rank calls it outside capture, in the same order; a call wider than ``rows_per_rank`` runs in chunks."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega, mega_lowbit
+    cls = mega_lowbit.Workspace if lowbit else mega.Workspace
+    return cls.prepare(group, device, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.hidden_size,
+                       cfg.moe_intermediate_size, rows_per_rank)
+
+
+def prepare_replicated_workspace(group, device, cfg, packed):
+    """The low-bit replicated-input MegaMoE workspace of an EP group whose ranks all hold every row. Collective."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit
+    ws = mega_lowbit.ReplicatedWorkspace.prepare(group, device, cfg.n_routed_experts, cfg.num_experts_per_tok,
+                                                 cfg.hidden_size, cfg.moe_intermediate_size,
+                                                 rows_per_rank=mega_lowbit.REPLICATED_ROWS)
+    if not ws.warmed:
+        mega_lowbit.warm_replicated(ws, packed, cfg.swiglu_limit)
+    return ws
+
+
+# ----------------------------------------------------------------------------------- low-bit MoE
+def _lowbit_forward_only(rows):
+    if torch.is_grad_enabled() and rows.requires_grad:
+        raise NotImplementedError("the low-bit recipe's MoE is forward only; run it under torch.no_grad()")
+
+
+def _lowbit_route(block, x):
+    """``(ids, weights)`` of rows ``x``: the engine's router kernel with native's weight rule (``ROUTER_RENORM``)."""
     from isoexec.ops.moe.deepseek_v41_sm100 import mega
-    return mega.Workspace.prepare(group, device, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.hidden_size,
-                                  cfg.moe_intermediate_size)
+    from isoexec.ops.quant.deepseek_v41_native.spec import ROUTER_RENORM
+    gate, cfg = block.ffn.gate, block.cfg
+    return mega.route_select(x, gate.weight, gate.bias, top_k=cfg.num_experts_per_tok,
+                             routed_scale=cfg.routed_scaling_factor, renorm=ROUTER_RENORM)
 
 
-PROVIDERS = {RECIPE: Providers(program=FORWARD_PROGRAM, linear=BF16Linear, moe=_actor_moe)}
+def _lowbit_skip(block, tokens):
+    return padding_rows(tokens) if block.placement is not None and block.placement.side == "engine" else None
+
+
+def _lowbit_local_moe(block, rows, seq=None):
+    """EP = 1: the low-bit MegaMoE on the release's bytes; its workspace is warmed on the first eager call."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    _lowbit_forward_only(rows)
+    block.expert_path = "mega_lowbit"
+    if rows.shape[0] == 0:
+        return torch.empty_like(rows)
+    cfg, p = block.cfg, block.lowbit_experts()
+    with torch.no_grad():
+        ws = prepare_expert_workspace(None, rows.device, cfg, lowbit=True)
+        if not ws.warmed and not torch.cuda.is_current_stream_capturing():
+            ml.warm(ws, p, cfg.swiglu_limit)          # every tile geometry, so any later capture size is ready
+        x = rows.contiguous()
+        ids, weights = _lowbit_route(block, x)
+        ml.skip_rows(ids, weights, _lowbit_skip(block, x.shape[0]), cfg.num_experts_per_tok)
+        return ml.experts(ws, x, ids, weights, p, limit=cfg.swiglu_limit)
+
+
+def _lowbit_ep_moe(block, rows, seq=None):
+    """EP > 1: the low-bit MegaMoE over NVLink once the workspace is prepared (decode-size replicated rows run the
+    replicated-input protocol); without one, the fixed-order exchange of the same program (same bits). Forward only."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    ep = block.ep
+    _lowbit_forward_only(rows)
+    if ep.mega is None:
+        return _lowbit_fixed_order_moe(block, rows)
+    block.expert_path = "mega_lowbit"
+    cfg, p, k = block.cfg, block.lowbit_experts(), block.cfg.num_experts_per_tok
+    with torch.no_grad():
+        if ep.partitioned:
+            x = rows.contiguous()
+            ids, weights = _lowbit_route(block, x) if x.shape[0] else (None, None)
+            return ml.experts(ep.mega, x, ids, weights, p, limit=cfg.swiglu_limit, width=_mega_width(block, x))
+        if rows.shape[0] == 0:
+            return rows.new_empty((0, rows.shape[-1]))      # every EP rank holds the same (empty) rows
+        skip = _lowbit_skip(block, rows.shape[0])
+        if ep.mega_replicated is not None and rows.shape[0] <= ml.REPLICATED_ROWS:
+            # decode-size steps: every rank routes every row and runs its own experts on its own copy
+            x = rows.contiguous()
+            ids, weights = _lowbit_route(block, x)
+            ml.skip_rows(ids, weights, skip, k)
+            return ml.experts_replicated(ep.mega_replicated, x, ids, weights, p, limit=cfg.swiglu_limit)
+        spans = home_rows(rows.shape[0], ep.size)
+        lo, hi = spans[ep.rank]
+        x = rows[lo:hi].contiguous()
+        ids, weights = _lowbit_route(block, x) if hi > lo else (None, None)
+        ml.skip_rows(ids, weights, None if skip is None else skip[lo:hi], k)
+        return ml.experts(ep.mega, x, ids, weights, p, limit=cfg.swiglu_limit, width=max(b - a for a, b in spans),
+                          out_rows=rows.shape[0])
+
+
+def lowbit_fixed_order(block):
+    """The row's fixed-order low-bit transport: the block's EP exchange and expert map, and pooled EP = 1 workspaces."""
+    from isoexec.ops.moe.deepseek_v41_sm100.ep_lowbit import FixedOrder
+    cfg, ep = block.cfg, block.ep
+    return FixedOrder.prepare(ep.comm(), ep.expert_map, cfg.num_experts_per_tok,
+                              block.ffn.shared_experts.w1.weight.device, cfg.hidden_size, cfg.moe_intermediate_size,
+                              shared_rows=block.home_rows_per_rank())
+
+
+def prepare_lowbit_fixed_order(block):
+    """An engine row on the fixed-order path: create its EP = 1 workspaces and compile every tile geometry now."""
+    p = block.lowbit_experts()
+    if not p.l1[0].is_cuda:
+        return None
+    fo = lowbit_fixed_order(block)
+    fo.warm(p, block.cfg.swiglu_limit)
+    return fo
+
+
+def _lowbit_fixed_order_moe(block, rows, seq=None):
+    """EP > 1 without a workspace: the low-bit MegaMoE over the fixed-order NCCL exchange, on any hosts, with the same
+    bits as ``_lowbit_ep_moe``. Padding rows get no routed expert exactly where MegaMoE drops them."""
+    from isoexec.ops.collectives.parallel_autograd import gather_home_rows
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    ep, cfg, k = block.ep, block.cfg, block.cfg.num_experts_per_tok
+    static = bool(getattr(ep.comm(), "static_routes", False))
+    if not static and rows.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("a captured EP step must run the static-capacity routes (host-counted routes sync)")
+    block.expert_path = "fixed_order_lowbit"
+    if not ep.partitioned and rows.shape[0] == 0:
+        return rows.new_empty((0, rows.shape[-1]))          # every EP rank holds the same (empty) rows
+    p = block.lowbit_experts()
+    with torch.no_grad():
+        fo = lowbit_fixed_order(block)
+        if not (fo.routed.warmed and fo.shared.warmed) and not torch.cuda.is_current_stream_capturing():
+            fo.warm(p, cfg.swiglu_limit)                    # every tile geometry, so any later capture size is ready
+        spans = home_rows(rows.shape[0], ep.size)
+        lo, hi = (0, rows.shape[0]) if ep.partitioned else spans[ep.rank]
+        x, count = rows[lo:hi].contiguous(), hi - lo
+        skip = None if ep.partitioned else _lowbit_skip(block, rows.shape[0])
+        skip = None if skip is None else skip[lo:hi]
+        if static:
+            capacity = ep.static_home_rows
+            if capacity is None:
+                raise RuntimeError("static EP routes need prepare_static_ep(max_home_rows=...)")
+            if not ep.partitioned:
+                capacity = min(capacity, -(-rows.shape[0] // ep.size))
+            if count > capacity:
+                raise ValueError("low-bit EP home rows exceed prepared graph capacity")
+            x = torch.cat((x, x.new_zeros((capacity - count, x.shape[1]))), 0)
+            flags = torch.ones(capacity, dtype=torch.bool, device=x.device)      # the bucket's padded rows
+            flags[:count] = False if skip is None else skip
+            skip = flags
+        ids, weights = _lowbit_route(block, x) if x.shape[0] else (None, None)
+        ml.skip_rows(ids, weights, skip, k)
+        y = fo.experts(x, ids, weights, p, limit=cfg.swiglu_limit)[:count]
+        return y if ep.partitioned else gather_home_rows(y, spans, ep.group)
+
+
+# MegaMoE agrees its width on the device (as ``_engine_ep_moe``); the fixed-order path runs the static-capacity routes
+_lowbit_ep_moe.graph_capturable = True
+
+
+def _replicated_row_count(n: int, group, device) -> int:
+    """Row count of a trainer call whose rows every EP rank holds, agreed over EP: the transport choice reads it, so a
+    rank-local count could split the ranks across workspaces and hang. Differing counts are refused on every rank."""
+    import torch.distributed as dist
+    t = torch.tensor([n, -n], dtype=torch.int64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
+    hi, lo = int(t[0]), -int(t[1])
+    if hi != lo:
+        raise RuntimeError(f"ISOEXEC_EP_TRANSPORT_SPLIT: the EP ranks hold {lo} to {hi} rows of a call whose rows "
+                           f"every rank holds whole (replicated rows, TP = EP); the transport choice would split")
+    return n
+
+
+def _per_forward(seq, key, n: int, agree):
+    """``agree(n)`` once per trainer forward, cached on ``seq`` (every row of a forward holds the same rows); a later
+    row with other rows is refused."""
+    if seq is None:
+        return agree(n)
+    cache = getattr(seq, "__dict__", {}).get("_v41_agreed")
+    if cache is None:
+        cache = {}
+        try:
+            object.__setattr__(seq, "_v41_agreed", cache)
+        except (AttributeError, TypeError):
+            return agree(n)
+    if key in cache:
+        held, value = cache[key]
+        if held != n:
+            raise RuntimeError(f"ISOEXEC_EP_FORWARD_ROWS: a row of this forward holds {n} rows where its first held "
+                               f"{held} ({key[0]})")
+        return value
+    value = agree(n)
+    cache[key] = (n, value)
+    return value
+
+
+def _lowbit_train_moe(block, rows, seq=None):
+    """Trainer: the low-bit MegaMoE with the straight-through backward into the BF16 masters, on the group-agreed
+    transport prepared after the load (same bits on each). ``block.mlp_chunks`` > 1 runs exactly that many pieces."""
+    from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_training as LT
+    from isoexec.ops.moe.deepseek_v41_sm100 import mega_lowbit as ml
+    ep, gate = block.ep, block.ffn.gate
+    gate_up, down = block.lowbit_masters()
+    kw = dict(_kw(block.cfg), codes=block.lowbit_codes())
+    p = block.lowbit_experts()
+    n = getattr(block, "mlp_chunks", 1) if getattr(block, "training", False) else 1
+    if ep.size == 1:
+        block.expert_path = "mega_lowbit"
+        ws = prepare_expert_workspace(None, rows.device, block.cfg, lowbit=True)
+        return LT.moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ws, parts=n, **kw)
+    import torch.distributed as dist
+
+    from isoexec.ops.collectives.parallel_autograd import gather_home_rows, scatter_home_rows
+    kw.update(emap=ep.expert_map, comm=ep.comm())
+    homes = ep.home
+    home_size, home_group = (ep.size, ep.group) if homes is None else (homes.size, homes.group)
+    spans = home_rows(rows.shape[0], home_size)
+    if (ep.mega_replicated is not None and n == 1
+            and 1 <= _per_forward(seq, ("replicated rows", id(ep.group)), rows.shape[0],
+                                  lambda m: _replicated_row_count(m, ep.group, rows.device)) <= ml.REPLICATED_ROWS):
+        block.expert_path = "mega_lowbit_replicated"
+        return LT.ep_moe_train_lowbit(rows, gate.weight, gate.bias, gate_up, down, p, ep.mega_replicated,
+                                      homes=(spans, dist.get_rank(home_group), home_group), **kw)
+    if ep.mega is not None:
+        block.expert_path, ws = "mega_lowbit", ep.mega
+    else:
+        block.expert_path, ws = "fixed_order_lowbit", lowbit_fixed_order(block)
+    home = rows if ep.partitioned else scatter_home_rows(rows, spans, home_group)
+    if ep.mega is not None:
+        kw["width"] = _per_forward(seq, ("width", id(ep.group)), home.shape[0],
+                                   lambda m: LT._agreed_width(m, ep.group, home.device))
+    y = LT.ep_moe_train_lowbit(home, gate.weight, gate.bias, gate_up, down, p, ws, parts=n, **kw)
+    return y if ep.partitioned else gather_home_rows(y, spans, home_group)
+
+
+def _lowbit_moe(side: str, ep: int) -> Callable:
+    # one program on both sides: the trainer's forward runs the engine's experts and has the straight-through backward
+    if side == "trainer":
+        return _lowbit_train_moe
+    return _lowbit_local_moe if ep == 1 else _lowbit_ep_moe
+
+
+def _fp8_linear():
+    from isoexec.ops.mm.deepseek_fp8_sm100.linear import Fp8Linear
+    return Fp8Linear()
+
+
+PROVIDERS = {RECIPE: Providers(program=FORWARD_PROGRAM, linear=BF16Linear, moe=_actor_moe),
+             LOWBIT_RECIPE: Providers(program=LOWBIT_FORWARD_PROGRAM, linear=_fp8_linear, moe=_lowbit_moe)}
 
 
 def vocab_shard_is_bit_neutral(cfg, tp: int) -> bool:
@@ -423,8 +661,8 @@ EP_EXCHANGE_ENV = "ISOEXEC_DS_EP_EXCHANGE"      # "mega" (default: MegaMoE EP ov
 #: What each group's symmetric-memory fast path resolved to in this process (receipts for gates and logs):
 #: ``{"tp_reducer": {ranks: "tree" | "all_gather:<why>"}, "ep_exchange": {ranks: "mega" | "fixed_order:<why>"}}``;
 #: ``<why>`` is the group-agreed reason: the switch's env name, ``host_masters``, a peer-admission reason of
-#: ``collectives/node_local.symmetric_admission`` (``multi_host``, ``shared_device``, ``overlapping_ordinals``,
-#: ``no_cuda_device``) or ``SymmetricSetupSkew``. Every rank of a group records the same receipt.
+#: ``collectives/node_local.symmetric_admission`` (``multi_host``, ``shared_device``, ``no_cuda_device``) or
+#: ``SymmetricSetupSkew``. Every rank of a group records the same receipt.
 TRANSPORT_RECEIPTS: dict = {"tp_reducer": {}, "ep_exchange": {}}
 
 
@@ -491,8 +729,8 @@ class ActorTPReducer:
         The tree's workspace when the switch allows it on every rank and the peer admission admits the group;
         otherwise the all-gather form, by a named reason recorded in the receipt (``all_gather:<reason>``):
         ``ISOEXEC_DS_TP_REDUCER`` (the switch on some rank), ``multi_host`` / ``shared_device`` /
-        ``overlapping_ordinals`` / ``no_cuda_device`` (``node_local.symmetric_admission``: every rank decides from
-        the same gathered (host, device UUID, ordinal) rows, never from a local exception), or
+        ``no_cuda_device`` (``node_local.symmetric_admission``: every rank decides from the same gathered
+        (host, device UUID, ordinal) rows, never from a local exception), or
         ``SymmetricSetupSkew`` (raised on every rank alike by ``symm_setup``'s count agreement)."""
         from isoexec.ops.collectives.node_local import NodeLocalityError, symmetric_admission
         from isoexec.ops.collectives.symm_setup import SymmetricSetupSkew
@@ -632,5 +870,5 @@ def engram_hash_constants(cfg):
 
 
 __all__ = ["ActorTPReducer", "TreeScopeNotHeld", "BF16Linear", "PROVIDERS", "Providers", "SHARED_INPUT", "adjacent_rows",
-           "engram_hash_constants", "ep_comm", "home_rows", "install_projection_gemm", "pack_rows",
-           "prepare_expert_workspace", "tp_reducer", "vocab_shard_is_bit_neutral"]
+           "engram_hash_constants", "ep_comm", "home_rows", "install_projection_gemm", "lowbit_fixed_order", "pack_rows",
+           "prepare_expert_workspace", "prepare_lowbit_fixed_order", "tp_reducer", "vocab_shard_is_bit_neutral"]
