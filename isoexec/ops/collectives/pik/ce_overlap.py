@@ -130,7 +130,9 @@ class _State:
         self.FL = symm_mem.empty((16,), dtype=torch.int32, device=device)
         self.FL.zero_()
         self.ctr = torch.zeros(4, dtype=torch.int32, device=device)
-        h = symm_mem.rendezvous(self.FL, group.group_name)
+        from isoexec.ops.collectives.symm_setup import rendezvous
+
+        h = rendezvous(self.FL, group, site="pik.ce_overlap.flags")
         self.flags = [h.get_buffer(p, (16,), torch.int32).data_ptr() for p in range(self.W)]
         torch.cuda.synchronize(device)
         h.barrier()
@@ -146,8 +148,10 @@ class _State:
         self.S = torch.empty((_SLOTS * need,), dtype=torch.float32, device=self.device)
         self.R = symm_mem.empty((_SLOTS * need,), dtype=torch.float32, device=self.device)
         self.T = symm_mem.empty((_SLOTS * need,), dtype=torch.bfloat16, device=self.device)
-        hR = symm_mem.rendezvous(self.R, self.group.group_name)
-        hT = symm_mem.rendezvous(self.T, self.group.group_name)
+        from isoexec.ops.collectives.symm_setup import rendezvous
+
+        hR = rendezvous(self.R, self.group, site="pik.ce_overlap.recv")
+        hT = rendezvous(self.T, self.group, site="pik.ce_overlap.tail")
         self.Rp = [hR.get_buffer(p, (_SLOTS * need,), torch.float32).data_ptr() for p in range(W)]
         self.Tp = [hT.get_buffer(p, (_SLOTS * need,), torch.bfloat16).data_ptr() for p in range(W)]
         self.cap = need
