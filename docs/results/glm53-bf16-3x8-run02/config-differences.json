@@ -1,0 +1,302 @@
+[
+  {
+    "key": "isoexec",
+    "native": null,
+    "isoexec": "97 keys",
+    "justification": "the IsoExec plugin's own configuration (None in stock SkyRL)"
+  },
+  {
+    "key": "generator.inference_engine.engine_init_kwargs.compilation_config.mode",
+    "native": "<absent>",
+    "isoexec": 0,
+    "justification": "stock vLLM compiles with its default torch.compile; IsoExec's registration runs its own program (mode 0)"
+  },
+  {
+    "key": "generator.inference_engine.engine_init_kwargs.kv_cache_dtype",
+    "native": "bfloat16",
+    "isoexec": "<absent>",
+    "justification": "stock vLLM is told the BF16 cache and 64-token prefix unit; IsoExec's registration sets both from its declaration"
+  },
+  {
+    "key": "generator.inference_engine.engine_init_kwargs.prefix_match_unit",
+    "native": 64,
+    "isoexec": "<absent>",
+    "justification": "stock vLLM is told the BF16 cache and 64-token prefix unit; IsoExec's registration sets both from its declaration"
+  },
+  {
+    "key": "generator.inference_engine.language_model_only",
+    "native": true,
+    "isoexec": false,
+    "justification": "stock vLLM and Megatron-Bridge skip the vision tower by flag; IsoExec builds only the language tower"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.CUBLASLT_WORKSPACE_SIZE",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.CUBLAS_WORKSPACE_CONFIG",
+    "native": "<absent>",
+    "isoexec": ":16:8",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.CUDA_HOME",
+    "native": "<absent>",
+    "isoexec": "/mnt/local_storage/glm53/cuda-13.0",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_ANALYTIC_CONV_BWD",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_CHUNKED_PREFILL",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_CPR_MIN_PAGES",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_CPR_SLEEP",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_FLA_BACKWARD",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_KERNEL",
+    "native": "<absent>",
+    "isoexec": "cpr",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GDN_NATIVE_KERNELS",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GLM53_DEPLOYMENT",
+    "native": "<absent>",
+    "isoexec": "/mnt/local_storage/glm53/code/IsoExec/<arm>/models/glm5_3_flash/deploy/node3x8_gsm8k_bf16_sp.json",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GLM53_EP_OVERLAP",
+    "native": "<absent>",
+    "isoexec": "replicated_direct",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GLM53_FREEZE_ROUTED_EXPERTS",
+    "native": "<absent>",
+    "isoexec": "0",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_GLM53_OPERAND_DIGEST",
+    "native": "<absent>",
+    "isoexec": "0",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_LOAD_TIMERS_DIR",
+    "native": "<absent>",
+    "isoexec": "/mnt/local_storage/glm53/results/glm53-bf16-3x8-run02-sp-validate/<arm>/load-timers",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_MM_FWD_ONLY",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_MM_FWD_ONLY_BMM",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_MODEL_PATH",
+    "native": "<absent>",
+    "isoexec": "/mnt/local_storage/glm53/models/GLM-5.3-Flash-BF16",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_COMBINE_SORT",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_PIK_OWNER_COMBINE",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_ROUTER_O2",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_MOE_SHARED_OWNER_FUSION",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_NATIVE_NORM_MEMO",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_PIK",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_PIK_FASTLAUNCH",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.ISOEXEC_RUN_RECEIPTS",
+    "native": "<absent>",
+    "isoexec": "/mnt/local_storage/glm53/results/glm53-bf16-3x8-run02-sp-validate/<arm>/receipts",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.LD_LIBRARY_PATH",
+    "native": "<absent>",
+    "isoexec": "/mnt/local_storage/glm53/runtime/venv/lib/python3.12/site-packages/cv2/../../lib64:/usr/local/nvidia/lib64:/usr/local/gib/lib64",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.TORCHINDUCTOR_CACHE_DIR",
+    "native": "<absent>",
+    "isoexec": "/tmp/torchinductor_root",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.VLLM_BATCH_INVARIANT",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.VLLM_ISOEXEC_REGISTERED",
+    "native": "0",
+    "isoexec": "1",
+    "justification": "IsoExec's resolved worker environment (its kernels, deterministic cuBLAS workspace, prebuilt store, and the caches and library path the driver resolved); stock SkyRL forwards LD_LIBRARY_PATH through its own export"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.VLLM_PLUGINS",
+    "native": "lora_filesystem_resolver,lora_hf_hub_resolver,skyrl_beam_lora,skyrl_deepseek_v41,skyrl_kimi_k25_lora,skyrl_r3_pp_relay",
+    "isoexec": "isoexec,isoexec_skyrl",
+    "justification": "IsoExec loads its own vLLM plugins; native loads every installed plugin except IsoExec's"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.VLLM_USE_AOT_COMPILE",
+    "native": "<absent>",
+    "isoexec": "0",
+    "justification": "IsoExec's engines need Model Runner V2's breakable piecewise graphs; stock vLLM runs its defaults"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.VLLM_USE_BREAKABLE_CUDAGRAPH",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's engines need Model Runner V2's breakable piecewise graphs; stock vLLM runs its defaults"
+  },
+  {
+    "key": "trainer.extra_runtime_env_vars.VLLM_USE_V2_MODEL_RUNNER",
+    "native": "<absent>",
+    "isoexec": "1",
+    "justification": "IsoExec's engines need Model Runner V2's breakable piecewise graphs; stock vLLM runs its defaults"
+  },
+  {
+    "key": "trainer.policy.language_model_only",
+    "native": true,
+    "isoexec": false,
+    "justification": "stock vLLM and Megatron-Bridge skip the vision tower by flag; IsoExec builds only the language tower"
+  },
+  {
+    "key": "trainer.policy.megatron_config.freeze_dsa_indexer",
+    "native": true,
+    "isoexec": false,
+    "justification": "stock Megatron-Bridge freezes the DSA indexer by flag; IsoExec's sparse layer never trains it"
+  },
+  {
+    "key": "trainer.policy.megatron_config.moe_router_score_function",
+    "native": "sigmoid",
+    "isoexec": null,
+    "justification": "stock Megatron's GLM router setting; IsoExec runs its own router"
+  },
+  {
+    "key": "trainer.policy.megatron_config.transformer_config_kwargs.deterministic_mode",
+    "native": false,
+    "isoexec": true,
+    "justification": "IsoExec's bitwise contract needs deterministic kernels; the stock baseline runs without that cost"
+  },
+  {
+    "key": "trainer.policy.megatron_config.transformer_config_kwargs.gradient_accumulation_fusion",
+    "native": true,
+    "isoexec": false,
+    "justification": "stock Megatron's fused wgrad accumulation and MoE permutation; IsoExec fuses wgrad accumulation itself (ISOEXEC_WGRAD_FUSION) and runs its own expert exchange"
+  },
+  {
+    "key": "trainer.policy.megatron_config.transformer_config_kwargs.moe_permute_fusion",
+    "native": true,
+    "isoexec": "<absent>",
+    "justification": "stock Megatron's fused wgrad accumulation and MoE permutation; IsoExec fuses wgrad accumulation itself (ISOEXEC_WGRAD_FUSION) and runs its own expert exchange"
+  },
+  {
+    "key": "trainer.policy.megatron_config.transformer_config_kwargs.recompute_granularity",
+    "native": null,
+    "isoexec": "full",
+    "justification": "no recomputation in either arm: trainer.gradient_checkpointing=false clears these in stock SkyRL and IsoExec builds without recomputation from the same flag"
+  },
+  {
+    "key": "trainer.policy.megatron_config.transformer_config_kwargs.recompute_method",
+    "native": null,
+    "isoexec": "uniform",
+    "justification": "no recomputation in either arm: trainer.gradient_checkpointing=false clears these in stock SkyRL and IsoExec builds without recomputation from the same flag"
+  },
+  {
+    "key": "trainer.policy.megatron_config.transformer_config_kwargs.recompute_num_layers",
+    "native": null,
+    "isoexec": 1,
+    "justification": "no recomputation in either arm: trainer.gradient_checkpointing=false clears these in stock SkyRL and IsoExec builds without recomputation from the same flag"
+  }
+]
