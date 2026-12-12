@@ -96,7 +96,9 @@ def test_planner_mirrors_the_compiled_table_both_ways():
     tus = len(re.findall(r"#define ISOEXEC_MM_SM90_TU\d+\(X\)", (PKG / "csrc" / "mm_sm90_table.cuh").read_text()))
     from isoexec.ops.mm.mm_sm90._extension import SOURCES
 
-    assert sorted(SOURCES) == sorted(["mm_sm90_bind.cu", *(f"mm_sm90_tu{i}.cu" for i in range(tus))])
+    pushes = len(re.findall(r"#define ISOEXEC_MM_SM90_PUSH\d+\(X\)", (PKG / "csrc" / "mm_sm90_table.cuh").read_text()))
+    assert sorted(SOURCES) == sorted(["mm_sm90_bind.cu", *(f"mm_sm90_tu{i}.cu" for i in range(tus)),
+                                      *(f"mm_sm90_push{i}.cu" for i in range(pushes))])
 
 
 def test_every_plan_at_a_split_shares_the_segmentation():
