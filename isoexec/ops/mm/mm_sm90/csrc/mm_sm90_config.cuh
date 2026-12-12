@@ -3,6 +3,7 @@
 // ownership and scheduling only.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -105,11 +106,31 @@ struct Gemm {
                               sizeof(typename CollectiveEpilogue::SharedStorage))>>,
       KernelSchedule>::CollectiveOp;
 
-  using Mainloop = SegTreeMainloop<StockMainloop, kLevels>;
-
   // Never StreamK: a K split would be a different program. The persistent scheduler only orders tiles.
-  using Kernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, Mainloop, CollectiveEpilogue,
-                                                      cutlass::gemm::PersistentScheduler>;
+  template <class ML>
+  using KernelOf = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, ML, CollectiveEpilogue,
+                                                        cutlass::gemm::PersistentScheduler>;
+  // Shared-memory offsets of the A / B operand stages in a kernel's SharedStorage. The 128B-swizzled TMA
+  // destinations (and the wgmma descriptors, base offset 0) need them on the 1024-byte swizzle repeat.
+  template <class K, class ML>
+  static constexpr size_t smem_offset_a() {
+    using SS = typename K::SharedStorage;
+    return offsetof(SS, tensors) + offsetof(typename SS::TensorStorage, mainloop) +
+           offsetof(typename ML::TensorStorage, smem_A);
+  }
+  template <class K, class ML>
+  static constexpr size_t smem_offset_b() {
+    using SS = typename K::SharedStorage;
+    return offsetof(SS, tensors) + offsetof(typename SS::TensorStorage, mainloop) +
+           offsetof(typename ML::TensorStorage, smem_B);
+  }
+  using StockLayoutMainloop = SegTreeMainloop<StockMainloop, kLevels>;
+  static constexpr bool kAlignSmem = smem_offset_a<KernelOf<StockLayoutMainloop>, StockLayoutMainloop>() % 1024 != 0 ||
+                                     smem_offset_b<KernelOf<StockLayoutMainloop>, StockLayoutMainloop>() % 1024 != 0;
+  using Mainloop = SegTreeMainloop<StockMainloop, kLevels, kAlignSmem>;
+  using Kernel = KernelOf<Mainloop>;
+  static_assert(smem_offset_a<Kernel, Mainloop>() % 1024 == 0 && smem_offset_b<Kernel, Mainloop>() % 1024 == 0,
+                "operand stages off the 1024-byte 128B-swizzle repeat");
   using Device = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 
   static constexpr int Stages = StockMainloop::DispatchPolicy::Stages;

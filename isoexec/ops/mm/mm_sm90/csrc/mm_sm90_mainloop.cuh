@@ -22,7 +22,12 @@ namespace isoexec_mm_sm90 {
 
 using namespace cute;
 
-template <class Base, int kLevels>
+// kAlignSmem: place the operand stages on a 1024-byte boundary. The stock TensorStorage is only 128-byte aligned
+// and the kernel puts it right after the epilogue's storage, so a tile whose epilogue storage is not a 1024-byte
+// multiple (co_128x176: 8448 B) put the TMA destinations at 0x2200 / 0x16200, off the 128B-swizzle repeat the
+// CUDA programming guide requires (1024 B; Alloy, ptx_wgmma.py, stopped there). Gemm (mm_sm90_config.cuh) sets it
+// only for the configurations whose stock layout is misaligned, so every other layout is unchanged.
+template <class Base, int kLevels, bool kAlignSmem = false>
 struct SegTreeMainloop : Base {
   using typename Base::DispatchPolicy;
   using typename Base::TiledMma;
@@ -30,7 +35,8 @@ struct SegTreeMainloop : Base {
   using typename Base::SmemLayoutB;
   using typename Base::MainloopPipeline;
   using typename Base::PipelineState;
-  using typename Base::TensorStorage;
+  struct alignas(1024) AlignedTensorStorage : Base::TensorStorage {};
+  using TensorStorage = cute::conditional_t<kAlignSmem, AlignedTensorStorage, typename Base::TensorStorage>;
   using Base::K_PIPE_MMAS;
 
   static constexpr int Levels = kLevels;
