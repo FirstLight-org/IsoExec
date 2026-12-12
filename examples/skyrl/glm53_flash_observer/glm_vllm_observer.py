@@ -18,7 +18,9 @@ _part = ContextVar("glm_vllm_piecewise", default=False)
 
 def emit(event, **values):
     record = {"time_ns": time.monotonic_ns(), "event": event, **values}
-    with (Path(os.environ["GLM_VLLM_EVENTS"]) / f"{socket.gethostname()}-{os.getpid()}.jsonl").open("a") as f:
+    events = Path(os.environ["GLM_VLLM_EVENTS"])
+    events.mkdir(parents=True, exist_ok=True)   # node-local RUN_ROOT
+    with (events / f"{socket.gethostname()}-{os.getpid()}.jsonl").open("a") as f:
         f.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 

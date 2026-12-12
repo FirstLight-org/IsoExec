@@ -81,6 +81,6 @@ disable Ray log deduplication and include every trainer and engine rank. The dia
 TP slices and expert IDs, so differing engine and trainer shard boundaries are comparable.
 
 Gradient rounding can depend on batch or parallel placement. The engine retains separate buffers for model
-state indexed by vLLM block IDs. The Flash prefix/piecewise deployments publish immutable recurrent state at cache boundaries. The hosted trainer supports TP and EP. Sequence, context and pipeline parallelism and native selective recomputation fall outside this configuration.
+state indexed by vLLM block IDs. The Flash prefix/piecewise deployments publish immutable recurrent state at cache boundaries. The hosted trainer supports TP and EP, and sequence parallelism on the BF16 checkpoint at EP > 1 (`trainer.sequence_parallel`). Under it each TP rank holds a contiguous chunk of the packed rows with the bits of the replicated program, and Megatron's finalize sums the mHC and norm weight gradients over TP. Context and pipeline parallelism and native selective recomputation fall outside this configuration.
 
 [Full-model four-node instructions](../../../docs/glm53-flash-bf16-four-node.md)

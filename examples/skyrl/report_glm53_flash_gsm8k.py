@@ -1,4 +1,4 @@
-"""Summarize a four-node, five-update GLM-5.3-Flash GSM8K comparison.
+"""Summarize a GLM-5.3-Flash GSM8K comparison of the native and IsoExec arms (GLM53_STEPS updates, default 5).
 
     report_glm53_flash_gsm8k.py RUN_ROOT [--require-profile bf16] [--csv steps.csv] [--markdown steps.md]
     report_glm53_flash_gsm8k.py --diff-configs NATIVE_CONFIG.json ISOEXEC_CONFIG.json
@@ -12,6 +12,7 @@ from decimal import Decimal
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import statistics
@@ -58,6 +59,8 @@ PAPER_COLUMNS = (
     ("audited_tokens", "policy/rollout_train_audited_tokens"),
     ("grad_norm", "policy/grad_norm"),
 )
+# Updates per arm (the launcher's GLM53_STEPS). Means and ratios cover steps 2 to STEPS; step 1 warms up.
+STEPS = int(os.environ.get("GLM53_STEPS", "5"))
 # Resolved SkyRL configuration keys that may differ between the arms, and why. Everything else must be equal.
 CONFIG_DIFFERENCES = (
     (r"isoexec(\..*)?", "the IsoExec plugin's own configuration (None in stock SkyRL)"),
@@ -77,13 +80,22 @@ CONFIG_DIFFERENCES = (
      "stock vLLM and Megatron-Bridge skip the vision tower by flag; IsoExec builds only the language tower"),
     (r"trainer\.policy\.megatron_config\.moe_router_score_function",
      "stock Megatron's GLM router setting; IsoExec runs its own router"),
-    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.disable_parameter_transpose_cache",
-     "a stock Megatron/TE memory option; IsoExec builds its own modules"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.(gradient_accumulation_fusion|moe_permute_fusion)",
+     "stock Megatron's fused wgrad accumulation and MoE permutation; IsoExec fuses wgrad accumulation itself "
+     "(ISOEXEC_WGRAD_FUSION) and runs its own expert exchange"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.deterministic_mode",
+     "IsoExec's bitwise contract needs deterministic kernels; the stock baseline runs without that cost"),
+    (r"trainer\.policy\.megatron_config\.freeze_dsa_indexer",
+     "stock Megatron-Bridge freezes the DSA indexer by flag; IsoExec's sparse layer never trains it"),
+    (r"generator\.inference_engine\.engine_init_kwargs\.compilation_config\.mode",
+     "stock vLLM compiles with its default torch.compile; IsoExec's registration runs its own program (mode 0)"),
+    (r"trainer\.extra_runtime_env_vars\.(VLLM_USE_V2_MODEL_RUNNER|VLLM_USE_BREAKABLE_CUDAGRAPH|VLLM_USE_AOT_COMPILE)",
+     "IsoExec's engines need Model Runner V2's breakable piecewise graphs; stock vLLM runs its defaults"),
+    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.sequence_parallel",
+     "stock MoELayer requires sequence parallelism at TP > 1; an IsoExec declaration without it keeps replicated rows"),
     (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.recompute_(granularity|method|num_layers)",
      "no recomputation in either arm: trainer.gradient_checkpointing=false clears these in stock SkyRL and IsoExec "
      "builds without recomputation from the same flag"),
-    (r"trainer\.policy\.megatron_config\.transformer_config_kwargs\.sequence_parallel",
-     "stock MoELayer requires sequence parallelism at TP4; IsoExec keeps its declared replicated token rows"),
 )
 NUMBER = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
 
@@ -105,8 +117,8 @@ def step_measurements(log, production):
     # combined with rounded legacy timings from different update indices.
     records = re.findall(r"Rollout step metrics (\d+): ([^\r\n]*)", log, flags=re.MULTILINE)
     if "Rollout step metrics" in log:
-        if [int(step) for step, _ in records] != list(range(1, 6)):
-            raise ValueError("Expected one coordinator metrics record for each update 1 through 5")
+        if [int(step) for step, _ in records] != list(range(1, STEPS + 1)):
+            raise ValueError(f"Expected one coordinator metrics record for each update 1 through {STEPS}")
         return from_records([json.loads(payload) for _, payload in records], production) + ("coordinator_json",)
     return legacy_measurements(log, production)
 
@@ -141,7 +153,7 @@ def legacy_measurements(log, production):
         means = re.findall(r"avg_response_length: (" + NUMBER + r")", log)
         extrema = [[int(v) for v in re.findall(r"'generate/" + key + r"_num_tokens': (\d+)", log)]
                    for key in ("min", "max")]
-        if len(counts) != 5 or len(means) != 5 or any(v and len(v) != 5 for v in extrema):
+        if len(counts) != STEPS or len(means) != STEPS or any(v and len(v) != STEPS for v in extrema):
             raise ValueError("Missing or ambiguous actual returned response lengths in the BF16 coordinator log")
         for i, (n, avg) in enumerate(zip(counts, means, strict=True)):
             total = Decimal(avg) * int(n)
@@ -166,10 +178,10 @@ def response_length(tokens, responses, low, high):
 
 
 def read_steps(path):
-    """SkyRL's per-step JSONL (SKYRL_STEP_METRICS_JSONL): the tracker payload of updates 1 through 5."""
+    """SkyRL's per-step JSONL (SKYRL_STEP_METRICS_JSONL): the tracker payload of every update."""
     data = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    if [r.get("step") for r in data] != list(range(1, 6)):
-        raise ValueError(f"Expected one record for each update 1 through 5 in {path}")
+    if [r.get("step") for r in data] != list(range(1, STEPS + 1)):
+        raise ValueError(f"Expected one record for each update 1 through {STEPS} in {path}")
     return data
 
 
@@ -326,16 +338,16 @@ def read_arm(path, iso):
         source = "steps_jsonl"
         logged = re.findall(r"Rollout step metrics (\d+): ([^\r\n]*)", log, flags=re.MULTILINE)
         for step, payload in logged:
-            row = records[int(step) - 1] if 0 < int(step) <= 5 else {}
+            row = records[int(step) - 1] if 0 < int(step) <= STEPS else {}
             if any(row.get(k) != v for k, v in json.loads(payload).items()):
                 raise ValueError(f"Coordinator metrics for update {step} disagree with the step records")
     else:
         times, gradients, components, lengths, source = step_measurements(log, profile == "bf16")
     rows = audit_rows(log, records)
-    # Five step records exist only if the loop finished its fifth update; an older run's log must say so.
+    # All step records exist only if the loop finished its last update; an older run's log must say so.
     finished = records is not None or "Training done!" in log
-    approved = (rc == 0 and finished and len(times) == len(gradients) == len(rows) == 5
-                and [r["step"] for r in rows] == list(range(1, 6))
+    approved = (rc == 0 and finished and len(times) == len(gradients) == len(rows) == STEPS
+                and [r["step"] for r in rows] == list(range(1, STEPS + 1))
                 and all(t > 0 for t in times)
                 and all(0 <= r["different_tokens"] <= r["audited_tokens"] and r["audited_tokens"] > 0
                         and 0 <= r["mean_abs_diff_nats"] <= r["max_abs_diff_nats"] for r in rows))
@@ -369,7 +381,7 @@ def read_arm(path, iso):
             placement = dict(verified=True, **actual_placement(path / "events", inputs["deployment"]))
         except (OSError, ValueError, KeyError) as exc:
             placement = dict(verified=False, error=str(exc))
-        approved = approved and all(len(v) == 5 and all(t > 0 for t in v) for v in components.values())
+        approved = approved and all(len(v) == STEPS and all(t > 0 for t in v) for v in components.values())
     workload = None
     if lengths and len(lengths) == len(rows) and all(r is not None for r in lengths):
         for row, measured in zip(rows, lengths, strict=True):
@@ -385,14 +397,15 @@ def read_arm(path, iso):
                 r["returned_responses"] == expected and r["generated_response_tokens"] <= expected * limit
                 and (r["max_response_tokens"] is None or r["max_response_tokens"] <= limit)
                 and r["audited_tokens"] <= r["generated_response_tokens"] for r in rows))
-        if approved and len(components["generate"]) == 5 and sum(components["generate"][1:]) > 0:
+        if approved and len(components["generate"]) == STEPS and sum(components["generate"][1:]) > 0:
             workload = dict(generated_response_tokens=tokens, returned_responses=samples,
-                            mean_generated_tokens_per_step=tokens / 4, mean_tokens_per_response=tokens / samples,
+                            mean_generated_tokens_per_step=tokens / (STEPS - 1),
+                            mean_tokens_per_response=tokens / samples,
                             generated_response_tokens_per_generate_second=tokens / sum(components["generate"][1:]))
     series = {"step": times, **components}
     for i, row in enumerate(rows):
-        row["timing_seconds"] = {key: values[i] for key, values in series.items() if len(values) == 5}
-    mean_seconds = {key: statistics.mean(values[1:]) for key, values in series.items() if len(values) == 5}
+        row["timing_seconds"] = {key: values[i] for key, values in series.items() if len(values) == STEPS}
+    mean_seconds = {key: statistics.mean(values[1:]) for key, values in series.items() if len(values) == STEPS}
     backend = set()
     for f in (path / "logs").glob("infra-*.log"):
         with f.open(errors="replace") as stream:
@@ -400,20 +413,20 @@ def read_arm(path, iso):
                 found = re.search(r"Using ([A-Za-z0-9_]+) MoE backend", line)
                 if found:
                     backend.add(found[1])
-    return dict(exit_code=rc, complete_five_steps=approved, observed_fast_paths=observed,
+    return dict(exit_code=rc, complete_steps=approved, observed_fast_paths=observed,
                 steps=rows, step_seconds=times, grad_norm=gradients, runtime_events=events, runtime_placement=placement,
                 paper_table=table, missing_paper_columns=missing, native_isoexec_imports=imports,
                 loaded_models=models, ep_gradient_sum=ep_sum,
                 prebuilt_compiles=prebuilt_compiles(path), cold_start_compiles=cold_start_compiles(path / "load-timers"),
                 resolved_config=config,
                 hosts=sorted(n["host"] for n in cluster["nodes"]) if cluster else None,
-                metrics_source=source, generated_workload_steps_2_to_5=workload,
-                mean_seconds_steps_2_to_5=mean_seconds,
+                metrics_source=source, generated_workload=workload,
+                mean_seconds=mean_seconds,
                 inputs=inputs, step_components_seconds=components, rollout_moe_backends=sorted(backend),
-                audited_response_tokens_per_step_second_2_to_5=(
+                audited_response_tokens_per_step_second=(
                     sum(r["audited_tokens"] for r in rows[1:]) / sum(times[1:]) if approved else None),
-                median_step_seconds_2_to_5=statistics.median(times[1:]) if approved else None,
-                mean_step_seconds_2_to_5=statistics.mean(times[1:]) if approved else None)
+                median_step_seconds=statistics.median(times[1:]) if approved else None,
+                mean_step_seconds=statistics.mean(times[1:]) if approved else None)
 
 
 def flatten(value, prefix=""):
@@ -470,7 +483,7 @@ def environment_checks(a, b, native, iso):
 
 def means(rows, column):
     values = [r[column] for r in rows[1:] if isinstance(r.get(column), (int, float))]
-    return statistics.mean(values) if len(values) == 4 else None
+    return statistics.mean(values) if len(values) == STEPS - 1 else None
 
 
 def paper_summary(native, iso):
@@ -479,7 +492,7 @@ def paper_summary(native, iso):
     summary = {}
     for column, _ in PAPER_COLUMNS:
         a, b = means(native["paper_table"], column), means(iso["paper_table"], column)
-        summary[column] = dict(native_mean_2_to_5=a, isoexec_mean_2_to_5=b,
+        summary[column] = dict(native_mean=a, isoexec_mean=b,
                                iso_over_native=b / a if a and b is not None else None)
     return summary
 
@@ -490,8 +503,8 @@ def compare(root, required_profile=None):
         try:
             arms[arm] = read_arm(root / arm, arm == "isoexec")
         except (OSError, ValueError, TypeError, KeyError, AssertionError) as exc:
-            arms[arm] = dict(complete_five_steps=False, observed_fast_paths=False, error=str(exc))
-    valid = all(r["complete_five_steps"] and r["observed_fast_paths"] for r in arms.values())
+            arms[arm] = dict(complete_steps=False, observed_fast_paths=False, error=str(exc))
+    valid = all(r["complete_steps"] and r["observed_fast_paths"] for r in arms.values())
     valid = valid and all(r.get("runtime_placement") is None or r["runtime_placement"]["verified"] for r in arms.values())
     native, iso = arms["native"], arms["isoexec"]
     manifests = [arm.get("inputs") for arm in (native, iso)]
@@ -521,7 +534,7 @@ def compare(root, required_profile=None):
     paired_steps = []
     if valid:
         def compare_time(name, a, b):
-            if len(a) != 5 or len(b) != 5 or not all(t > 0 for t in (*a, *b)):
+            if len(a) != STEPS or len(b) != STEPS or not all(t > 0 for t in (*a, *b)):
                 return
             # Strict decimal comparison distinguishes exactly 10 percent from a pass
             # even when the binary float quotient rounds to a neighboring value.
@@ -532,7 +545,7 @@ def compare(root, required_profile=None):
         compare_time("step", iso["step_seconds"], native["step_seconds"])
         for k in ("generate", "policy_train"):
             compare_time(k, iso["step_components_seconds"][k], native["step_components_seconds"][k])
-        for i in range(1, 5):
+        for i in range(1, STEPS):
             iso_step, native_step = iso["steps"][i], native["steps"][i]
             by_phase = {name: iso_step["timing_seconds"][name] / native_step["timing_seconds"][name]
                         for name in ratios}
@@ -542,16 +555,15 @@ def compare(root, required_profile=None):
                 paired.update(iso_generated_response_tokens=a, native_generated_response_tokens=b,
                               generated_response_token_difference=a-b)
             paired_steps.append(paired)
-    median_ratio = iso["median_step_seconds_2_to_5"] / native["median_step_seconds_2_to_5"] if valid else None
+    median_ratio = iso["median_step_seconds"] / native["median_step_seconds"] if valid else None
     target = len(targets) == 3 and all(targets.values()) if valid and profile == "bf16" else None
     declared = (manifests[0] or manifests[1] or {}).get("deployment") or {}
     return dict(model="GLM-5.3-Flash", nodes=declared.get("nodes", 4), gpus_per_node=declared.get("gpus_per_node", 8), profile=profile, required_profile=required_profile,
-                same_comparison_inputs=same_inputs, valid_measurement=bool(valid),
-                iso_over_native_time_steps_2_to_5=ratios.get("step"), iso_over_native_median_steps_2_to_5=median_ratio,
-                iso_over_native_generate_time_steps_2_to_5=ratios.get("generate"),
-                iso_over_native_policy_train_time_steps_2_to_5=ratios.get("policy_train"),
-                paired_steps_2_to_5=paired_steps,
-                paper_means_steps_2_to_5=paper_summary(native, iso) if valid else None,
+                same_comparison_inputs=same_inputs, valid_measurement=bool(valid), measured_steps=[2, STEPS],
+                iso_over_native_time=ratios.get("step"), iso_over_native_median=median_ratio,
+                iso_over_native_generate_time=ratios.get("generate"),
+                iso_over_native_policy_train_time=ratios.get("policy_train"),
+                paired_steps=paired_steps, paper_means=paper_summary(native, iso),
                 input_checks=input_checks, config_differences=config_diff,
                 performance_target_checks=targets if valid and profile == "bf16" else None,
                 performance_target_met=target, accepted=bool(valid and target is not False), **arms)
@@ -585,8 +597,8 @@ def write_tables(result, csv_path=None, markdown_path=None):
         lines = ["| Arm | " + " | ".join(title for title, _ in TABLE) + " |",
                  "| --- |" + " ---: |" * len(TABLE)]
         lines += ["| " + r["arm"] + " | " + " | ".join(cell(r.get(key)) for _, key in TABLE) + " |" for r in rows]
-        summary = result.get("paper_means_steps_2_to_5") or {}
-        for label, field in (("native mean 2-5", "native_mean_2_to_5"), ("isoexec mean 2-5", "isoexec_mean_2_to_5"),
+        summary = result.get("paper_means") or {}
+        for label, field in ((f"native mean 2-{STEPS}", "native_mean"), (f"isoexec mean 2-{STEPS}", "isoexec_mean"),
                              ("IsoExec / native", "iso_over_native")):
             lines.append(f"| {label} | | " + " | ".join(cell((summary.get(key) or {}).get(field)) for _, key in TABLE[1:])
                          + " |")
