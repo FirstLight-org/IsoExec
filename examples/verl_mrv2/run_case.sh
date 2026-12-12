@@ -30,7 +30,7 @@
 # least one mixed group is 0.19 (T=1.0, n=5), 0.47 (T=0.8, n=5) and 0.87 (T=0.8, n=16).
 # An all-equal batch has zero GRPO advantage, so the update would not change any weight.
 # DRY_RUN=1 composes the config, expands isoexec.enable and runs IsoExec's validators (no Ray, no GPU).
-# Optional: RAY_PORT (default 6379 + 10*CASE), WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
+# Optional: RAY_OBJECT_STORE_BYTES, WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
 set -euo pipefail
 
 : "${CASE:?}" "${MODEL_PATH:?}" "${FIXTURE_DIR:?}" "${RUN_DIR:?}" "${ATTEMPT_ID:?}" "${WANDB_ENTITY:?}" "${WANDB_PROJECT:?}"
@@ -61,13 +61,18 @@ export WANDB_RUN_GROUP="${WANDB_RUN_GROUP:-verl-mrv2-paper}"
 if [ "${DRY_RUN:-0}" != 1 ]; then
 eval "$(python "$HERE/env.py" --model "$MODEL_PATH")"   # IsoExec engine/trainer flags, V2 runner
 
-RAY_PORT="${RAY_PORT:-$((6379 + 10 * CASE))}"
-ray stop --force >/dev/null 2>&1 || true
-ray start --head --port "$RAY_PORT" --num-gpus "$NGPU" --temp-dir "$RUN_DIR/ray" \
-  --include-dashboard=false --object-store-memory="${RAY_OBJECT_STORE_BYTES:-34359738368}" \
-  --min-worker-port $((20000 + 1000 * CASE)) --max-worker-port $((20999 + 1000 * CASE)) >"$RUN_DIR/logs/ray-start.log"
-export RAY_ADDRESS="127.0.0.1:$RAY_PORT"
-trap 'ray stop --force >/dev/null 2>&1 || true' EXIT
+
+# A private Ray instance owned by this job: main_ppo's ray.init starts it and it ends with the job. Never
+# stop or join a cluster already on the node (it may be managed, e.g. Anyscale); drop the variables that
+# would attach to it or override this instance's resources.
+unset RAY_ADDRESS RAY_OVERRIDE_RESOURCES
+RAY_INIT=(
+  ++ray_kwargs.ray_init.address=local
+  ++ray_kwargs.ray_init.num_gpus=$NGPU
+  ++ray_kwargs.ray_init._temp_dir="$RUN_DIR/ray"
+  ++ray_kwargs.ray_init.include_dashboard=False
+  ++ray_kwargs.ray_init.object_store_memory="${RAY_OBJECT_STORE_BYTES:-34359738368}"
+)
 fi
 
 ENGINE_KWARGS=()
@@ -117,6 +122,7 @@ python "${ENTRY[@]}" \
   actor_rollout_ref.actor.kl_loss_type=low_var_kl actor_rollout_ref.actor.entropy_coeff=0 \
   actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=4096 \
   "${MEGATRON[@]}" \
+  ${RAY_INIT[@]+"${RAY_INIT[@]}"} \
   ${OPTIM[@]+"${OPTIM[@]}"} \
   actor_rollout_ref.rollout.mode=async actor_rollout_ref.rollout.n=$ROLLOUT_N \
   actor_rollout_ref.rollout.temperature=$TEMPERATURE actor_rollout_ref.rollout.top_p=1.0 actor_rollout_ref.rollout.top_k=-1 \
