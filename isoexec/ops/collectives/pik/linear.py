@@ -12,6 +12,7 @@ from .allreduce import (
     tree_reduce_scatter,
 )
 from . import ce_overlap as _ce
+from . import rp_chunk as _rc
 from .gemm import ti_gemm
 from .plan import DEFAULT_PLAN, ReductionPlan
 
@@ -32,6 +33,13 @@ def row_parallel_linear(
     lead, k_local = x.shape[:-1], x.shape[-1]
     x2 = x.reshape(-1, k_local)
     m_leaves = plan.leaves_per_rank(tp_size)
+
+    if tp_size > 1:
+        # Large M, one stream: node GEMM + fused push / owner fold / gather as its programmatic dependent
+        # (pik/rp_chunk.py); None = not applicable here (agreed per group) -> the sites below, same bits.
+        y = _rc.row_parallel(x2, w, plan=plan, tp_size=tp_size, group=group, bias=bias, out_dtype=out_dtype)
+        if y is not None:
+            return y.reshape(*lead, -1)
 
     if tp_size > 1 and x2.shape[0] >= _ce._MIN_M[0] and not torch.cuda.is_current_stream_capturing():
         # Large M: the reduction overlapped behind the producer GEMM on copy engines (pik/ce_overlap.py);

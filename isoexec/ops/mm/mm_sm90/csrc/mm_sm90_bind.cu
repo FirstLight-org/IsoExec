@@ -13,6 +13,7 @@
 #include "mm_sm90_rp_overlap.cuh"
 
 ISOEXEC_MM_SM90_ALL(ISOEXEC_MM_SM90_DECLARE)
+ISOEXEC_MM_SM90_CHUNK(ISOEXEC_MM_SM90_CHUNK_DECLARE)
 
 namespace isoexec_mm_sm90 {
 
@@ -234,7 +235,113 @@ static void rp_overlap(int64_t cid, torch::Tensor const& x, torch::Tensor const&
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Fused large-M row-parallel site (mm_sm90_chunk.cuh): K1 = the node GEMM with the chunk epilogue on gemm_ctas SMs,
+// K2 = rp_chunk_comm on R CTAs, launched as K1's programmatic dependent on the same stream.
+struct ChunkEntry {
+  const char* name;
+  RunFn run;
+};
+#define ISOEXEC_MM_SM90_CHUNK_ENTRY(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST, SX) ChunkEntry{#name, &run_chunk_##name},
+static const ChunkEntry kChunkTable[] = {ISOEXEC_MM_SM90_CHUNK(ISOEXEC_MM_SM90_CHUNK_ENTRY)};
+
+static std::vector<std::string> chunk_configs() {
+  std::vector<std::string> v;
+  for (auto const& e : kChunkTable) v.push_back(e.name);
+  return v;
+}
+
+static void rp_chunk(int64_t cid, torch::Tensor const& x, torch::Tensor const& w, torch::Tensor& node, torch::Tensor& out,
+                     int64_t seg_k_tiles, int64_t swizzle, int64_t raster, int64_t gemm_ctas, int64_t R, int64_t threads,
+                     int64_t CR, int64_t W, int64_t me, std::vector<int64_t> recv, std::vector<int64_t> T,
+                     std::vector<int64_t> pflag, std::vector<int64_t> gflag, torch::Tensor& cnt, torch::Tensor& ctl,
+                     int64_t lag_fold, int64_t lag_gather, int64_t gather, int64_t mode, int64_t role_ctas) {
+  TORCH_CHECK(cid >= 0 && cid < kNumConfigs, "config index out of range");
+  auto const& e = kTable[cid];
+  RunFn run_chunk = nullptr;
+  for (auto const& c : kChunkTable)
+    if (std::string(c.name) == e.info.name) run_chunk = c.run;
+  TORCH_CHECK(run_chunk != nullptr, "rp_chunk: ", e.info.name, " has no chunk-epilogue build");
+  TORCH_CHECK(W == 2 || W == 4 || W == 8, "rp_chunk: W in {2, 4, 8}");
+  TORCH_CHECK((int64_t)recv.size() == W && (int64_t)T.size() == W && (int64_t)pflag.size() == W &&
+                  (int64_t)gflag.size() == W, "rp_chunk: W peers");
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16 && x.stride(1) == 1 &&
+                  w.stride(1) == 1 && x.is_contiguous(), "rp_chunk: bf16 operands, contiguous x");
+  const int64_t M = x.size(0), K = x.size(1), N = w.size(0);
+  TORCH_CHECK(node.scalar_type() == at::kFloat && node.is_contiguous() && node.numel() >= M * N, "rp_chunk: node");
+  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == M && out.size(1) == N,
+              "rp_chunk: out");
+  TORCH_CHECK(N % 8 == 0 && CR % e.info.block_m == 0 && CR > 0, "rp_chunk: N % 8, CR % BM");
+  const int64_t n_chunks = (M + CR - 1) / CR;
+  TORCH_CHECK(cnt.scalar_type() == at::kInt && cnt.numel() >= n_chunks, "rp_chunk: cnt");
+  TORCH_CHECK(ctl.scalar_type() == at::kInt && ctl.numel() >= 2, "rp_chunk: ctl");
+  TORCH_CHECK(R >= 1 && gemm_ctas >= 1, "rp_chunk: CTAs");
+  const at::cuda::CUDAGuard guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  ChunkArgs ca;
+  ca.node = node.data_ptr<float>();
+  ca.ldd = N;
+  ca.cnt = reinterpret_cast<unsigned*>(cnt.data_ptr());
+  ca.chunk_rows = static_cast<int>(CR);
+  LaunchArgs la{x.data_ptr(), w.data_ptr(), node.data_ptr(), static_cast<int>(M), static_cast<int>(N),
+                static_cast<int>(K), 1, x.stride(0), w.stride(0), N, K, K, M * N,
+                static_cast<int>(seg_k_tiles), 0, static_cast<int>(gemm_ctas), static_cast<int>(swizzle),
+                static_cast<int>(raster), stream, nullptr, 0, /*pdl=*/0};
+  la.chunk = &ca;
+  la.early_trigger = 1;
+  if (mode != 2) {
+    int rc = run_chunk(la);
+    TORCH_CHECK(rc == 0, "rp_chunk: ", e.info.name, " refused the launch (code ", rc, ")");
+  }
+  if (mode == 1) return;  // GEMM only (phase timing)
+  ChunkComm a{};
+  a.node = node.data_ptr<float>();
+  a.cnt = ca.cnt;
+  for (int p = 0; p < W; ++p) {
+    a.recv[p] = reinterpret_cast<float*>(recv[p]);
+    a.T[p] = reinterpret_cast<__nv_bfloat16*>(T[p]);
+    a.pflag[p] = reinterpret_cast<unsigned*>(pflag[p]);
+    a.gflag[p] = reinterpret_cast<unsigned*>(gflag[p]);
+  }
+  a.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  a.ctl = reinterpret_cast<unsigned*>(ctl.data_ptr());
+  a.M = M;
+  a.N = N;
+  a.CR = static_cast<int>(CR);
+  a.me = static_cast<int>(me);
+  a.n_chunks = static_cast<int>(n_chunks);
+  a.tiles_n = static_cast<int>((N + e.info.block_n - 1) / e.info.block_n);
+  a.BM = e.info.block_m;
+  a.lag_fold = static_cast<int>(lag_fold);
+  a.lag_gather = static_cast<int>(lag_gather);
+  a.gather = static_cast<int>(gather);
+  // role_ctas > 0: the grid is 3 roles (push, fold, gather) of role_ctas CTAs each; 0: every CTA runs all phases
+  TORCH_CHECK(role_ctas == 0 || 3 * role_ctas == R, "rp_chunk: R = 3 * role_ctas");
+  a.n_push = static_cast<int>(role_ctas);
+  a.n_fold = static_cast<int>(role_ctas);
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(static_cast<unsigned>(R));
+  cfg.blockDim = dim3(static_cast<unsigned>(threads));
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = mode == 2 ? 0 : 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  cudaError_t err = cudaSuccess;
+  switch (W) {
+    case 2: err = cudaLaunchKernelEx(&cfg, rp_chunk_comm<2>, a); break;
+    case 4: err = cudaLaunchKernelEx(&cfg, rp_chunk_comm<4>, a); break;
+    case 8: err = cudaLaunchKernelEx(&cfg, rp_chunk_comm<8>, a); break;
+    default: break;
+  }
+  TORCH_CHECK(err == cudaSuccess, "rp_chunk: comm launch failed: ", cudaGetErrorString(err));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("rp_chunk", &rp_chunk);
+  m.def("chunk_configs", &chunk_configs);
   m.def("rp_overlap", &rp_overlap);
   m.def("num_configs", &num_configs);
   m.def("config_info", &config_info);

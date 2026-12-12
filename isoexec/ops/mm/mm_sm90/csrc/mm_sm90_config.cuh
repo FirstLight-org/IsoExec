@@ -18,6 +18,7 @@
 #include "cutlass/gemm/kernel/tile_scheduler.hpp"
 
 #include "mm_sm90_mainloop.cuh"
+#include "mm_sm90_chunk.cuh"
 
 namespace isoexec_mm_sm90 {
 
@@ -41,6 +42,8 @@ struct LaunchArgs {
   int stash_ctas;    // CTAs the stash has room for
   int pdl;           // programmatic dependent launch: the kernel (built with CUTLASS_ENABLE_GDC_FOR_SM90)
                      // waits on its predecessor before touching global memory -- launch SCHEDULE only
+  const ChunkArgs* chunk = nullptr;  // chunk configurations (Gemm<..., kEpi = 2>): node plane + tile counters
+  int early_trigger = 0;             // griddepcontrol.launch_dependents at the mainloop's start (K2 overlaps K1)
 };
 
 struct ConfigInfo {
@@ -64,8 +67,14 @@ using RunFn = int (*)(LaunchArgs const&);
 // kStages: pipeline depth; 0 takes every byte of shared memory (one CTA per SM). Fewer stages let
 // several CTAs share an SM, which is what a one-tile-per-CTA decode launch needs.
 template <int BM, int BN, int CM, int CN, class KernelSchedule, class EpilogueSchedule, class ElementD,
-          int kLevels, bool kSwap = false, int kStages = 0, int kStash = 0>
+          int kLevels, bool kSwap = false, int kStages = 0, int kStash = 0, int kEpi = 0>
 struct Gemm {
+  // kEpi: 0 the stock TMA epilogue; 1 reserved (rp-fused's push epilogue); 2 the chunk epilogue
+  // (mm_sm90_chunk.cuh: register-direct fp32 node store + per-chunk tile count, cooperative fp32 nodes only).
+  static_assert(kEpi == 0 || kEpi == 2, "epilogue selector");
+  static_assert(kEpi != 2 || (cute::is_same_v<ElementD, float> && !kSwap &&
+                              cute::is_same_v<KernelSchedule, cutlass::gemm::KernelTmaWarpSpecializedCooperative>),
+                "the chunk epilogue stores fp32 nodes of cooperative, unswapped tiles");
   // A stash slot belongs to one CTA's single in-flight tile: pingpong runs two tiles per CTA at once.
   static_assert(kStash == 0 || !cute::is_same_v<KernelSchedule, cutlass::gemm::KernelTmaWarpSpecializedPingpong>,
                 "a global tree stash needs one tile in flight per CTA");
@@ -87,10 +96,15 @@ struct Gemm {
                                              cutlass::FloatRoundStyle::round_to_nearest>,
       cutlass::epilogue::fusion::Sm90AccFetch>;
 
-  using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+  using StockEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, TileShape, ClusterShape,
       cutlass::epilogue::collective::EpilogueTileAuto, ElementAcc, float, void, LayoutD, AlignD, ElementD,
       LayoutD, AlignD, EpilogueSchedule, Fusion>::CollectiveOp;
+  using CollectiveEpilogue = cute::conditional_t<
+      kEpi == 2,
+      cutlass::epilogue::collective::detail::Sm90TmaWarpSpecializedAdapter<
+          ChunkEpilogue<cutlass::detail::TagToStrideC_t<LayoutD>>>,
+      StockEpilogue>;
 
   using StockMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, ElementA, LayoutA, AlignAB, ElementB, LayoutB, AlignAB,
@@ -155,14 +169,19 @@ struct Gemm {
     ml.round_leaf = a.round_leaf;
     ml.stash = a.stash;
     ml.stash_ctas = a.stash_ctas;
+    ml.early_trigger = a.early_trigger;
     if constexpr (kStash > 0) {
       if (a.stash == nullptr || a.stash_ctas < a.sm_count) return 6;
     }
 
-    typename Device::Arguments args{cutlass::gemm::GemmUniversalMode::kGemm,
-                                    {pm, pn, a.kseg, a.L},
-                                    ml,
-                                    {{}, nullptr, sd, static_cast<ElementD*>(a.d), sd}};
+    typename CollectiveEpilogue::Arguments epi{};
+    if constexpr (kEpi == 2) {
+      if (a.chunk == nullptr || a.L != 1) return 7;
+      epi.chunk = *a.chunk;
+    } else {
+      epi = {{}, nullptr, sd, static_cast<ElementD*>(a.d), sd};
+    }
+    typename Device::Arguments args{cutlass::gemm::GemmUniversalMode::kGemm, {pm, pn, a.kseg, a.L}, ml, epi};
     cudaGetDevice(&args.hw_info.device_id);
     args.hw_info.sm_count = a.sm_count;
     // Raster order and swizzle only order the tiles (which CTA owns which output tile, when): no

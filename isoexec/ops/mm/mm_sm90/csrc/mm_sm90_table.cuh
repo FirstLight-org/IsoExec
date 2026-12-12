@@ -112,6 +112,29 @@
 
 #define ISOEXEC_MM_SM90_NTU 16
 
+// The same configurations (same mainloop, same bits) with the chunk epilogue (kEpi = 2, mm_sm90_chunk.cuh): the
+// producer K1 of the fused large-M row-parallel site. Cooperative fp32 node configs only. Own translation unit.
+#define ISOEXEC_MM_SM90_CHUNK(X)                                                \
+  X(co_128x128_f32, 128, 128, 1, 1, CO, float, 1, 0, 0, 0, 0)                \
+  X(co_128x256_f32, 128, 256, 2, 1, CO, float, 1, 0, 0, 0, 0)                \
+  X(co_128x128_t1_f32, 128, 128, 1, 1, CO, float, 1, 1, 0, 0, 0)             \
+  X(co_128x128_t2_f32, 128, 128, 1, 1, CO, float, 1, 2, 0, 0, 0)
+
+#define ISOEXEC_MM_SM90_CHUNK_TYPE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST, SX)                             \
+  ::isoexec_mm_sm90::Gemm<BM, BN, CM, CN, ISOEXEC_MM_SM90_KS_##S, ISOEXEC_MM_SM90_ES_##S, ED, LV, SW, ST, SX, 2>
+
+#define ISOEXEC_MM_SM90_CHUNK_DEFINE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST, SX)                           \
+  namespace isoexec_mm_sm90 {                                                                                    \
+  int run_chunk_##name(LaunchArgs const& a) {                                                                    \
+    return ISOEXEC_MM_SM90_CHUNK_TYPE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST, SX)::run(a);             \
+  }                                                                                                              \
+  }
+
+#define ISOEXEC_MM_SM90_CHUNK_DECLARE(name, BM, BN, CM, CN, S, ED, F32, LV, SW, ST, SX)                          \
+  namespace isoexec_mm_sm90 {                                                                                    \
+  int run_chunk_##name(LaunchArgs const& a);                                                                     \
+  }
+
 #define ISOEXEC_MM_SM90_ALL(X)                                   \
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \

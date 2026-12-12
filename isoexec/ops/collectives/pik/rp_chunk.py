@@ -1,0 +1,232 @@
+"""Large-M row-parallel site as ONE stream of two launches: the node GEMM with the chunk epilogue, and the fused
+push / owner fold / gather kernel as its programmatic dependent (csrc/mm_sm90_chunk.cuh).
+
+Why: the trainer runs with CUDA_DEVICE_MAX_CONNECTIONS=1 (one hardware queue: kernels of different streams never
+overlap) and under graphs, so the copy-engine overlap (ce_overlap.py) cannot serve it. Here K2 is resident on the
+SMs K1 leaves free (K1 runs on sm_count - R SMs and triggers its dependents at start), and pushes / folds / gathers
+each row chunk as soon as its tiles exist -- SM-driven 16-byte NVLink stores and loads, no side stream.
+
+Bits: K1's mainloop is the node launch leaf_node makes (any node config computes the same program); the wire is
+the fp32 rank node; the owner folds the W nodes with the policy's cross-rank tree (adjacent pairs in rank order,
+fp32 RN adds) and rounds ONCE to bf16 -- the serial owner site's arithmetic. Chunking, R and the config are speed.
+
+Engages: TP in ``ISOEXEC_PIK_CHUNK_TP`` (default 4,8), M >= ``ISOEXEC_PIK_CHUNK_MIN_M`` (2048), no bias, bf16 root,
+fp32 node wire, a P2P group, N % 8 == 0, a single-launch node plan with a chunk build. Agreed once per group.
+Under capture it runs only when the buffers already fit (no symmetric allocation inside a capture).
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import torch.distributed as dist
+
+ENV_ON = "ISOEXEC_PIK_CHUNK"
+ENV_TP = "ISOEXEC_PIK_CHUNK_TP"
+ENV_MIN_M = "ISOEXEC_PIK_CHUNK_MIN_M"
+ENV_R = "ISOEXEC_PIK_CHUNK_R"          # comm CTAs (SMs withheld from the GEMM)
+ENV_CR = "ISOEXEC_PIK_CHUNK_ROWS"      # rows per chunk
+ENV_THREADS = "ISOEXEC_PIK_CHUNK_THREADS"
+ENV_LAG = "ISOEXEC_PIK_CHUNK_LAG"      # "fold,gather" lags in chunk steps
+COUNTS = {"sites": 0, "declined": 0}
+
+
+class ProtocolPoisoned(RuntimeError):
+    """The fused site's protocol state (tile counters, epoch, receive area, roots) is out of step on this rank: a
+    launch failed after K1 may have stored and counted tiles, or after K2 may have pushed into peers or published a
+    root. Every later call on the group raises; nothing falls back (the stale wire / roots would feed the next call,
+    and peers may be waiting on this rank's flags)."""
+_AGREED: dict = {}
+_FAULT: list = [None]       # test hook (tests/pik_rp_chunk_gpu.py --poison): callable(mode) raising inside the site
+_STATES: dict = {}
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def enabled() -> bool:
+    return os.environ.get(ENV_ON, "0").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _tps() -> tuple:
+    return tuple(int(t) for t in os.environ.get(ENV_TP, "4,8").split(",") if t.strip())
+
+
+def _knobs(W: int, N: int, BM: int) -> dict:
+    R = _env_int(ENV_R, 0) or (48 if W == 4 else 40)
+    cr = _env_int(ENV_CR, 0) or 512
+    cr = max(BM, -(-cr // BM) * BM)
+    lag = os.environ.get(ENV_LAG, "1,2").split(",")
+    # role split (push / fold / gather CTAs, R / 3 each) unless ISOEXEC_PIK_CHUNK_ROLES=0
+    roles = _env_int("ISOEXEC_PIK_CHUNK_ROLES", 1)
+    if roles:
+        R = max(3, R // 3 * 3)
+    return dict(R=R, CR=cr, threads=_env_int(ENV_THREADS, 512), lag_fold=int(lag[0]), lag_gather=int(lag[1]),
+                role_ctas=R // 3 if roles else 0)
+
+
+def _agreed(group, device) -> bool:
+    from . import lane as _lane
+
+    key = _lane._group_key(group)
+    got = _AGREED.get(key)
+    if got is not None:
+        return got
+    if _lane._capturing():
+        return False
+    from . import allreduce as _ar
+
+    mine = torch.tensor([int(enabled()), _env_int(ENV_MIN_M, 2048), _env_int(ENV_R, 0), _env_int(ENV_CR, 0),
+                         _env_int(ENV_THREADS, 0) * 7 + _env_int("ISOEXEC_PIK_CHUNK_ROLES", 1),
+                         sum(map(ord, os.environ.get(ENV_LAG, ""))),
+                         int(bool(_ar.p2p_available(group)))], dtype=torch.int64, device=device)
+    world = dist.get_world_size(group)
+    allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
+    dist.all_gather_into_tensor(allv, mine, group=group)
+    rows = allv.cpu().tolist()
+    got = all(r[:6] == rows[0][:6] for r in rows) and bool(rows[0][0]) and all(r[6] for r in rows)
+    _AGREED[key] = got
+    return got
+
+
+class _State:
+    """Per (group, device): symmetric receive area recv [M*N] fp32, roots T [M*N/W rounded up] bf16, push flags and
+    root flags (u32), and local node plane / tile counters / control words. Grown collectively."""
+
+    def __init__(self, group, device):
+        self.group, self.device = group, device
+        self.W = dist.get_world_size(group)
+        self.rank = dist.get_rank(group)
+        self.cap: dict = {}
+        self.poisoned: str | None = None
+        self.prep = {}
+        from isoexec.ops.mm.mm_sm90._extension import extension
+
+        self.ext = extension()
+        self.ctl = torch.zeros(2, dtype=torch.int32, device=device)
+
+    @staticmethod
+    def sizes(W: int, M: int, N: int, n_chunks: int, R: int, CR: int) -> dict:
+        nq = -(-n_chunks // W)
+        return dict(node=M * N, cnt=n_chunks, recv=nq * W * CR * N, T=nq * CR * N, pf=nq * W * R, gf=nq * R)
+
+    def fits(self, need: dict) -> bool:
+        return all(need[k] <= self.cap.get(k, 0) for k in need)
+
+    def ensure(self, need: dict):
+        if self.fits(need):
+            return
+        from torch.distributed import _symmetric_memory as symm_mem
+        from isoexec.ops.collectives.symm_setup import rendezvous
+
+        torch.cuda.synchronize(self.device)
+        W = self.W
+        c = {k: max(v, self.cap.get(k, 0)) for k, v in need.items()}
+        self.node = torch.empty((c["node"],), dtype=torch.float32, device=self.device)
+        self.cnt = torch.zeros((c["cnt"],), dtype=torch.int32, device=self.device)
+        self.recv = symm_mem.empty((c["recv"],), dtype=torch.float32, device=self.device)
+        self.T = symm_mem.empty((c["T"],), dtype=torch.bfloat16, device=self.device)
+        self.pf = symm_mem.empty((c["pf"],), dtype=torch.int32, device=self.device)
+        self.gf = symm_mem.empty((c["gf"],), dtype=torch.int32, device=self.device)
+        self.pf.zero_()
+        self.gf.zero_()
+        hR = rendezvous(self.recv, self.group, site="pik.rp_chunk.recv")
+        hT = rendezvous(self.T, self.group, site="pik.rp_chunk.roots")
+        hP = rendezvous(self.pf, self.group, site="pik.rp_chunk.pflag")
+        hG = rendezvous(self.gf, self.group, site="pik.rp_chunk.gflag")
+        self.recv_p = [hR.get_buffer(p, (c["recv"],), torch.float32).data_ptr() for p in range(W)]
+        self.T_p = [hT.get_buffer(p, (c["T"],), torch.bfloat16).data_ptr() for p in range(W)]
+        self.pf_p = [hP.get_buffer(p, (c["pf"],), torch.int32).data_ptr() for p in range(W)]
+        self.gf_p = [hG.get_buffer(p, (c["gf"],), torch.int32).data_ptr() for p in range(W)]
+        self.cap = c
+        torch.cuda.synchronize(self.device)
+        hR.barrier()
+
+
+#: node configs with a chunk-epilogue build, by leaves per rank (speed only: every node config computes the same
+#: program; the chunk epilogue needs a cooperative tile)
+_CHUNK_FALLBACK = {1: "co_128x128_f32", 2: "co_128x128_t1_f32", 4: "co_128x128_t2_f32"}
+
+
+def _prepare(st, M, N, kl, m, xdt, wdt):
+    if xdt is not torch.bfloat16 or wdt is not torch.bfloat16 or N % 8 or m < 1 or kl % m or (kl // m) % 64:
+        return False
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+    from isoexec.ops.mm.mm_sm90 import segments as seg
+
+    names = sm90.config_names()
+    chunk = set(st.ext.chunk_configs())
+    launch = sm90.node_launch(M, N, m, kl, torch.float32)
+    forced = os.environ.get("ISOEXEC_PIK_CHUNK_CONFIG", "").strip()
+    if forced:
+        name, swz, ras = seg.parse_choice(forced)
+        seg_tiles = (kl // m) // seg.SEGMENT_ALIGN if m > 1 else 0
+        cid = sm90.config_ids()[name]
+    elif launch is not None and names[launch[0]] in chunk:
+        cid, seg_tiles, _rl, swz, ras = launch
+    else:
+        name = _CHUNK_FALLBACK.get(m)
+        if name is None:
+            return False
+        cid, seg_tiles, swz, ras = sm90.config_ids()[name], ((kl // m) // seg.SEGMENT_ALIGN if m > 1 else 0), 4, 0
+    spec = seg._CONFIGS[names[cid]]
+    if names[cid] not in chunk or (1 << spec.levels) < m or (m == 1) != (seg_tiles == 0):
+        return False
+    k = _knobs(st.W, N, spec.block_m)
+    n_chunks = -(-M // k["CR"])
+    sms = sm90.device_sm_count()
+    return dict(cid=cid, seg=seg_tiles, swz=swz, ras=ras, n_chunks=n_chunks, gemm_ctas=sms - k["R"], **k)
+
+
+def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0):
+    """The fused site, or None when it does not apply (the caller runs the next site; same bits)."""
+    M = x2.shape[0]
+    if (not enabled() or M < _env_int(ENV_MIN_M, 2048) or bias is not None or out_dtype is not torch.bfloat16
+            or tp_size not in _tps() or plan.bf16_leaves or not x2.is_cuda):
+        return None
+    dev = x2.device
+    st = _STATES.get((id(group), dev.index))
+    if st is not None and st.poisoned:
+        raise ProtocolPoisoned(f"pik.rp_chunk: group protocol poisoned earlier ({st.poisoned}); refusing every call")
+    if st is None:
+        if _STATES.get(("off", id(group), dev.index)):
+            return None
+        if torch.cuda.get_device_capability(dev) != (9, 0) or not _agreed(group, dev):
+            _STATES[("off", id(group), dev.index)] = True
+            return None
+        st = _STATES[(id(group), dev.index)] = _State(group, dev)
+    N, kl = w.shape[0], x2.shape[1]
+    m = plan.leaves_per_rank(tp_size)
+    key = (M, N, kl, m, x2.dtype, w.dtype)
+    prep = st.prep.get(key)
+    if prep is None:
+        prep = st.prep[key] = _prepare(st, M, N, kl, m, x2.dtype, w.dtype)
+    if prep is False or not x2.is_contiguous() or w.stride(1) != 1:
+        COUNTS["declined"] += 1
+        return None
+    capturing = torch.cuda.is_current_stream_capturing()
+    need = _State.sizes(st.W, M, N, prep["n_chunks"], prep["R"], prep["CR"])
+    if not st.fits(need):
+        if capturing:
+            COUNTS["declined"] += 1
+            return None
+        st.ensure(need)
+    out = torch.empty((M, N), dtype=torch.bfloat16, device=dev)   # allocated before K1, alive past K2
+    try:
+        if _FAULT[0] is not None:
+            _FAULT[0](mode)                     # test hook: an injected host failure between / around the launches
+        st.ext.rp_chunk(prep["cid"], x2, w, st.node, out, prep["seg"], prep["swz"], prep["ras"], prep["gemm_ctas"],
+                        prep["R"], prep["threads"], prep["CR"], st.W, st.rank, st.recv_p, st.T_p, st.pf_p, st.gf_p,
+                        st.cnt, st.ctl, prep["lag_fold"], prep["lag_gather"], 1, mode, prep["role_ctas"])
+    except BaseException as e:
+        # From here on K1 may have counted tiles and K2 may have pushed into peers / published roots, and peers may
+        # be waiting on this rank: FATAL for the group, never a fallback.
+        st.poisoned = f"{type(e).__name__}: {e}"
+        raise ProtocolPoisoned(f"pik.rp_chunk: launch failed, group protocol poisoned ({st.poisoned})") from e
+    COUNTS["sites"] += 1
+    return out

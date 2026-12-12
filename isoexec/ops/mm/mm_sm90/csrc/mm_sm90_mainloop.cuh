@@ -49,6 +49,7 @@ struct SegTreeMainloop : Base {
     int round_leaf = 0;    // round each segment root to bf16 before the tree (pik bf16 leaves)
     float* stash = nullptr;  // kStashLevels > 0: [stash_ctas][kStashLevels][fragment] fp32 per CTA
     int stash_ctas = 0;
+    int early_trigger = 0;  // griddepcontrol.launch_dependents when the consumer starts (schedule only)
   };
 
   struct Params : Base::Params {
@@ -56,6 +57,7 @@ struct SegTreeMainloop : Base {
     int round_leaf;
     float* stash;
     int stash_ctas;
+    int early_trigger;
   };
 
   template <class ProblemShape>
@@ -68,6 +70,7 @@ struct SegTreeMainloop : Base {
     p.round_leaf = args.round_leaf;
     p.stash = args.stash;
     p.stash_ctas = args.stash_ctas;
+    p.early_trigger = args.early_trigger;
     return p;
   }
 
@@ -99,6 +102,11 @@ struct SegTreeMainloop : Base {
                           int k_tile_count, int thread_idx, TensorStorage& shared_tensors,
                           Params const& mainloop_params) {
     static_assert(is_rmem<FrgTensorC>::value, "C tensor must be rmem resident.");
+    if (mainloop_params.early_trigger) {
+      // the dependent grid (rp_chunk_comm) may become resident on the SMs this grid leaves free; it never reads
+      // this grid's outputs except through the chunk counters' release/acquire
+      cutlass::arch::launch_dependent_grids();
+    }
 
     Tensor sA = make_tensor(make_smem_ptr(shared_tensors.smem_A.data()), SmemLayoutA{});
     Tensor sB = make_tensor(make_smem_ptr(shared_tensors.smem_B.data()), SmemLayoutB{});
