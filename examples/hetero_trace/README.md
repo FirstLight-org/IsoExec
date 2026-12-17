@@ -14,6 +14,7 @@ against the stock runtime (stock vLLM, stock Megatron-Core).
 | `compare.py` | bitwise comparison and the report's `comparison` block |
 | `make_prompts.py` | prompt file (GSM8K rows as token ids) |
 | `isoenv.py`, `isolation.py`, `native_block/`, `native_bridge.py` | process environment of the two modes (copied from the parallelism-matrix harness) |
+| `torchrun.py` | `torch.distributed.run` that exits 2 when a rank refused (`score.py` starts its ranks with it) |
 | `env.sh` | shell environment of a run |
 | `tests/` | CPU tests |
 
@@ -50,7 +51,8 @@ generation and writes no bundle if any step was scored by vLLM's own kernel inst
 Both hosts need this commit of the repository, the same checkpoint files and the Python environment the
 IsoExec trainers run in (vLLM is needed on the engine host only). The branch is on GitHub
 (`FirstLight-org/IsoExec`, `hetero-trace-b200`); check out the same commit on both hosts. The scorer refuses
-when the two trees bind different recipes, and reports `isoexec_tree_same_as_engine`.
+when the two trees bind different recipes, and reports `isoexec_tree_same_as_engine` (false for any difference
+under `isoexec/`, tests and oracle files included; the refusal goes by the recipes alone).
 
 ```bash
 # Other hosts: export HT_RUN (scratch), HT_VENV (the venv) and HT_MODEL (the checkpoint) first.
@@ -115,9 +117,10 @@ engine TP4 under `ISOEXEC_OP_CLASS=sm90_100` and `ISOEXEC_PIK_LEAVES=4`: 320 seq
 tokens, 1.1 MB. Scored on the same host at the B200's layout (`score-sm90-tp4sp`, trainer TP4 + SP):
 0 mismatches of 106,008. Same workload, same host, stock runtimes (`native-engine`, `native-trainer-sm90-tp4sp`):
 engine 3,557 tok/s against stock vLLM's 4,029 (decode step median 16.2 ms against 13.1 ms); trainer warm
-forward 25,659 tok/s against stock Megatron's 14,204. On the B200 host, with this branch checked out and `HT_MODEL` pointing at the same checkpoint
-(the directory must be named `Qwen3.8-27B`: the scorer checks the directory name, `config.json` and
-the sha256 of every weight file):
+forward 25,659 tok/s against 14,204 for stock Megatron with its defaults (1.81x; its opt-in fusions were not
+timed on the H100). On the B200 host, with this branch checked out and `HT_MODEL` pointing at the same checkpoint
+(the scorer checks the sha256 of `config.json` and the name, size and sha256 of every weight file; the directory
+may have any name, which is only reported):
 
 ```bash
 export HT_RUN=/scratch/hetero-trace-run HT_VENV=/path/to/venv HT_MODEL=/path/to/Qwen3.8-27B
@@ -129,7 +132,7 @@ E=$HT_TREE/examples/hetero_trace; T=$E/runs/h100-2026-12-07/trace
 CUDA_VISIBLE_DEVICES=0,1,2,3 ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode enabled --model $HT_MODEL \
     --bundle $T --tp 4 --sp --out $HT_RUN/score-sm100-tp4sp
 
-# Stock Megatron on the same packs: the native throughput.
+# Stock Megatron on the same packs, with its defaults (the opt-in fusions off).
 CUDA_VISIBLE_DEVICES=0,1,2,3 python $E/score.py --mode native --model $HT_MODEL \
     --bundle $T --tp 4 --sp --out $HT_RUN/native-trainer-sm100-tp4sp
 
@@ -139,20 +142,30 @@ HT_NATIVE_TC_OVERRIDES='{"gdn_pre_gated_delta_rule_fusion": true, "gdn_gated_out
     --mode native --model $HT_MODEL --bundle $T --tp 4 --sp --out $HT_RUN/native-fused-trainer-sm100-tp4sp
 ```
 
-Commit `score-sm100-tp4sp/{report,timing}.json` and `native-trainer-sm100-tp4sp/timing.json` under
-`runs/b200-<date>/`. If the first command refuses or fails, send its terminal output; then
+Commit `score-sm100-tp4sp/{report,timing}.json`, `native-trainer-sm100-tp4sp/timing.json` and
+`native-fused-trainer-sm100-tp4sp/timing.json` under `runs/b200-<date>/`. If the first command refuses or fails, send its terminal output; then
 `python -m pytest -q $(git ls-files 'isoexec/ops/*_sm100_90/tests/test_h100_twin*_gpu.py')` names the op.
 
 Result (`runs/b200-2026-12-07`, 4 x B200, trainer TP4 + SP, three rounds by `runs/b200-2026-12-07/run.sh`): the B200
 trainer reproduces the H100 rollout with 0 mismatches of 106,008 in every round, and its `trainer_logprobs.npy` is
-byte-identical to the bundle's `logprobs.npy`. Warm forward (medians): 47,995 tok/s with IsoExec against 24,930 tok/s
-for stock Megatron with its opt-in fusions on (1.93x) and 20,248 tok/s with its defaults (2.37x), on the same packs.
+byte-identical to the bundle's `logprobs.npy`. Warm forward on the same packs (medians of the three rounds):
+
+| trainer, 4 x B200 | tok/s | IsoExec speedup |
+|---|---|---|
+| IsoExec | 47,995 | |
+| stock Megatron, opt-in fusions off (its defaults) | 20,248 | 2.37x |
+| stock Megatron, opt-in fusions on | 24,930 | 1.93x |
+
+Quote both speedups: the fused trainer is the stronger baseline. Both native runs stay bound by the host
+(`runs/b200-2026-12-07/NOTES.md`).
 
 ## Blackwell host (trainer)
 
 ```bash
-# 1. CPU preflight: every sha256, the model identity, the function flags and the twin op-class record.
-CUDA_VISIBLE_DEVICES= ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode enabled --model $HT_MODEL \
+# 1. CPU preflight: every sha256, the model identity, the function flags, the twin op-class record, and that the
+#    GPU of this host is the named side's (no CUDA context is created). With CUDA_VISIBLE_DEVICES empty it still
+#    runs, but cannot see the GPU and prints "device": "not checked".
+ISOEXEC_OP_CLASS=sm100_90 python $E/score.py --mode enabled --model $HT_MODEL \
     --bundle bundle --out $HT_RUN/score-sm100 --check-only
 
 # 2. Score: teacher-forced trainer forward under this host's side, compared bit for bit.
@@ -167,9 +180,11 @@ CUDA_VISIBLE_DEVICES=0 python $E/score.py --mode native --model $HT_MODEL \
 Send back `score-sm100/` (`report.json`, `timing.json`, `trainer_logprobs.npy`) and
 `native-trainer-sm100/timing.json`, and the terminal output if a command refused or failed.
 
-`score.py` exits 0 on a pass, 1 on a mismatch and 2 when it refuses. It refuses (`REFUSED: ...`, nothing
-started) when a bundle file fails its sha256, when the checkpoint's config or weights differ from the
-engine's, when this shell sets a function flag differently from the engine, and when this host's op-class
+`score.py` exits 0 on a pass, 1 on a mismatch and 2 when it refuses, whether the launcher refuses or a rank does
+(plain torchrun would turn a rank's 2 into 1; `torchrun.py` keeps it). A crash also exits 1: it leaves a traceback
+and no `report.json`, a mismatch leaves a `report.json`. It refuses (`REFUSED: ...`, nothing scored) when a bundle file fails its sha256, when the checkpoint's config or weights differ from the
+engine's, when this shell sets a function flag differently from the engine, when `ISOEXEC_OP_CLASS` names the
+other GPU generation's side, when `--out` already holds a result, and when this host's op-class
 record is not the twin of the engine's (`isoexec.ops._op_class.require_same_record`: no class, another
 recipe set, or an incomplete class). The engine's function flags are taken from the bundle; do not set
 them by hand on the trainer host.
