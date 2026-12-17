@@ -198,6 +198,23 @@ def packed_row_problems(declared: dict, name: str, settings: dict) -> list[str]:
     return []
 
 
+def native_thd_problems(sky: dict, commits: dict[str, str]) -> list[str]:
+    """Packed native microbatches need one of ``commits`` (SHA: where it is found) in the SkyRL checkout's history."""
+    root, head = sky["root"], sky["commit"]
+    need = "the declaration packs native's microbatches, which needs native V4.1 attention on packed microbatches"
+    if not FULL_SHA.fullmatch(head):
+        return [f"{need}; git cannot read the HEAD of the SkyRL checkout {root} ({head})"]
+    # merge-base exits with 0 for an ancestor, 1 for another commit and 128 for one the clone does not hold.
+    if any(subprocess.run(["git", "-C", root, "merge-base", "--is-ancestor", commit, head],
+                          capture_output=True).returncode == 0 for commit in commits):
+        return []
+    named = [f"{commit[:8]} ({where})" for commit, where in commits.items()]
+    if run(["git", "-C", root, "rev-parse", "--is-shallow-repository"]) == "true":
+        return [f"{need}; the SkyRL checkout {root} at {head} is a shallow clone whose history does not reach "
+                f"{' or '.join(named)}; run git -C {root} fetch --unshallow and try again"]
+    return [f"{need}; SkyRL {head} has neither {' nor '.join(named)}"]
+
+
 def inputs(args) -> int:
     model, data, run_dir, root = args.checkpoint, args.data, args.run, args.root
     problems = []
@@ -257,11 +274,8 @@ def inputs(args) -> int:
         off = {k: settings.get(k) for k in D.RECIPE_WORKLOAD if settings.get(k) != work[k]}
         if off or settings.get("workload") != (work["label"] or "recipe"):
             problems.append(f"settings {off or settings.get('workload')} are not the declaration's workload {work}")
-        if args.arm == "native" and dep.trainer.remove_microbatch_padding and sky.get("root") and subprocess.run(
-                ["git", "-C", sky["root"], "merge-base", "--is-ancestor", D.NATIVE_THD_SKYRL, "HEAD"],
-                capture_output=True).returncode != 0:
-            problems.append(f"the declaration packs native's microbatches; SkyRL {sky.get('commit')} lacks "
-                            f"{D.NATIVE_THD_SKYRL} (native V4.1 attention on packed microbatches)")
+        if args.arm == "native" and dep.trainer.remove_microbatch_padding and sky.get("root"):
+            problems += native_thd_problems(sky, D.NATIVE_THD_SKYRL)
     ep_grad_sum = {name: os.environ.get(name) for name in EP_GRAD_SUM_ENV}
     if args.arm == "isoexec" and not ep_grad_sum["ISOEXEC_RUN_RECEIPTS"]:
         problems.append(f"the IsoExec arm records its per-step EP gradient-sum receipts: {ep_grad_sum}")
