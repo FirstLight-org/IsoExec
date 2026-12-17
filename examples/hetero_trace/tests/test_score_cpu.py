@@ -277,6 +277,7 @@ def test_launcher_admits_the_twin_side_and_refuses_everything_else(tmp_path, mon
     ok = check_only(tmp_path, model, ISOEXEC_OP_CLASS="sm100_90")
     assert ok.returncode == 0 and "check-only: the bundle and the model admit this host" in ok.stdout
     assert '"twin_record": "ok"' in ok.stdout
+    assert '"device": "not checked: no GPU is visible' in ok.stdout  # the test hides every GPU from the launcher
     assert not (tmp_path / "out").exists()
 
     flag = check_only(tmp_path, model, ISOEXEC_OP_CLASS="sm100_90", ISOEXEC_PIK_LEAVES="8")
@@ -303,3 +304,38 @@ def test_launcher_refuses_a_bundle_recorded_from_other_recipes(tmp_path, monkeyp
     refused = check_only(tmp_path, model, ISOEXEC_OP_CLASS="sm100_90")
     assert refused.returncode == 2 and "REFUSED: op_class.recipes.mm" in refused.stderr
     assert "Run both hosts from the same IsoExec revision" in refused.stderr
+
+
+def test_launcher_refuses_the_side_of_another_generations_gpu(tmp_path, monkeypatch, capsys):
+    """The preflight compares the side the shell names with the GPU it can see (here a stand-in for one)."""
+    model = checkpoint(tmp_path / "Model")
+    engine_bundle(tmp_path, model, engine_setup(model, monkeypatch))
+    argv = ["--mode", "enabled", "--model", str(model), "--bundle", str(tmp_path / "bundle"), "--out", str(tmp_path / "out")]
+    for side, arch, wrong in (("sm100_90", "sm100", "sm90"), ("sm90_100", "sm90", "sm100"), ("hetero", "sm90", "sm80")):
+        monkeypatch.setenv("ISOEXEC_OP_CLASS", side)
+        monkeypatch.setattr(score, "visible_arch", lambda: arch)
+        assert score.main([*argv, "--check-only"]) == 0
+        assert f'"device": "{arch}"' in capsys.readouterr().out
+        monkeypatch.setattr(score, "visible_arch", lambda: wrong)
+        assert score.main([*argv, "--check-only"]) == 2
+        assert "REFUSED: op_class.device: ISOEXEC_OP_CLASS=" + side in capsys.readouterr().err
+
+    # What stops the launcher after the checks is a refusal too, not a mismatch's exit status.
+    monkeypatch.setattr(score, "visible_arch", lambda: None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert score.main(argv) == 2 and "REFUSED: this run needs 1 GPU(s)" in capsys.readouterr().err
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "timing.json").write_text("{}")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert score.main(argv) == 2 and "already holds a result" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("rank1,status", [(0, 0), (1, 1), (2, 2)])
+def test_a_ranks_refusal_survives_torchrun(tmp_path, rank1, status):
+    """Plain torchrun exits 1 for any failed rank; ``torchrun.py`` exits 2 when one refused."""
+    worker = tmp_path / "worker.py"
+    worker.write_text(f"import os, sys\nsys.exit({rank1} if os.environ['RANK'] == '1' else 0)\n")
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
+    done = subprocess.run([sys.executable, str(HERE / "torchrun.py"), "--standalone", "--nnodes", "1", "--nproc-per-node",
+                           "2", str(worker)], env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == status, done.stderr[-2000:]

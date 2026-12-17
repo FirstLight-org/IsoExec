@@ -13,8 +13,9 @@ code, so they ride the environment, never an in-process setting.
 
 ``python isoenv.py --model PATH`` prints ``{"env", "function_flags", "record"}`` (run with
 ``CUDA_VISIBLE_DEVICES=""``). ``record`` is ``isoexec.ops._op_class.record()`` with the arch pinned to the
-requested side's device, so a CPU process can refuse a bundle before a GPU is taken; the GPU process
-checks again against its live device.
+requested side's device, so a CPU process can refuse a bundle before a GPU is taken. It is the record of the
+side the shell names, whatever GPU is present: ``score.py``'s launcher compares that side with the visible GPU,
+and the GPU process checks again against its live device.
 """
 
 from __future__ import annotations

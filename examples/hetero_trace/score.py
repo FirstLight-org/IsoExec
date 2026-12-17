@@ -4,10 +4,10 @@ logprobs with the engine's, bit for bit.
 
 Starts as a CPU launcher that reads the bundle (every sha256 verified), refuses a different model
 (``bundle.require_same_model``), sets the engine's function flags for this run and refuses a non-twin
-op-class record (``isoexec.ops._op_class.require_same_record``); ``--check-only`` stops there. It then
-becomes ``torchrun --standalone --nproc-per-node <tp>`` of this file (one process per GPU, no RL framework,
-no Ray), as the parallelism-matrix harness's ``score_megatron.py`` runs. No backward and no optimizer step
-run; the model is built in eval mode.
+op-class record (``isoexec.ops._op_class.require_same_record``) and a side that is not the visible GPU's;
+``--check-only`` stops there. It then becomes ``torchrun.py --standalone --nproc-per-node <tp>`` of this file
+(one process per GPU, no RL framework, no Ray), as the parallelism-matrix harness's ``score_megatron.py``
+runs. No backward and no optimizer step run; the model is built in eval mode.
 
 - **Enabled** (``ISOEXEC_OP_CLASS`` set in the shell to this host's side): IsoExec's trainer process
   installs and ``isoexec.runtimes.megatron.factory.build_model`` (``MegatronModel``). Each rank checks the
@@ -31,7 +31,8 @@ token ``j`` of a sequence is predicted by its row ``prompt_len - 1 + j``. Every 
     score.py --mode native  --model CKPT --bundle BUNDLE --out DIR   (same layout arguments)
     score.py ... --check-only      CPU: verify the bundle, the model and the twin record; start nothing
 
-Exit status: 0 pass, 1 mismatch (or ranks / passes disagreeing), 2 refused.
+Exit status: 0 pass, 1 mismatch (or ranks / passes disagreeing), 2 refused, by the launcher or by a rank
+(``torchrun.py``). A crash also exits 1, with a traceback and no ``report.json``.
 """
 
 from __future__ import annotations
@@ -146,6 +147,25 @@ def require_twin(mine: dict | None, theirs: dict | None) -> None:
         _op_class.require_same_record(mine, theirs, who="the bundle's engine", here="this trainer")
     except _op_class.OpClassRefusal as error:
         raise bundle.BundleRefusal(str(error)) from error
+
+
+def visible_arch() -> str | None:
+    """The arch of the GPU this shell's ``CUDA_VISIBLE_DEVICES`` shows, read without creating a CUDA context;
+    None when no GPU is visible."""
+    from isoexec.core import arch
+
+    found = arch.detect_arch()
+    return found if arch.is_accelerator_arch(found) else None
+
+
+def require_side_of(arch: str) -> None:
+    """Refuse an ``ISOEXEC_OP_CLASS`` that names the other generation's side for a device of ``arch``."""
+    from isoexec.core import op_class_env
+
+    try:
+        op_class_env.class_for_arch(arch)
+    except op_class_env.OpClassError as error:
+        raise bundle.BundleRefusal(f"op_class.device: {error}") from error
 
 
 # ------------------------------------------------------------------------------------ distributed -----
@@ -291,9 +311,10 @@ def run(args) -> int:
         import isoenv
 
         import isoexec
-        from isoexec.ops import _op_class
+        from isoexec.ops import _dispatch, _op_class
 
         isolation.assert_tree(isoexec.__file__, f"trainer rank {rank}")
+        require_side_of(_dispatch.current_arch())
         # The authoritative check: this rank's live device decides its side.
         local = {"side_record": _op_class.side_record(), "record": _op_class.record(),
                  "function_flags": isoenv.function_flags(os.environ)}
@@ -418,7 +439,7 @@ def launch(args, argv: list[str]) -> int:
     bundle.require_same_model(manifest["model"], mine)
     check = {k: mine[k] for k in ("name", "config_sha256", "weights_sha256")}
     check["tokenizer_same_as_engine"] = bundle.tokenizer_identity(args.model)["sha256"] == manifest["tokenizer"]["sha256"]
-    iso_env, twin = None, "not compared (native)"
+    iso_env, twin, device = None, "not compared (native)", "not compared (native)"
     if args.mode == "enabled":
         engine = manifest["engine"]
         pinned = engine["function_flags"]
@@ -429,28 +450,36 @@ def launch(args, argv: list[str]) -> int:
                     f"{value!r}; the two sides must set it identically (unset it to take the engine's value)")
         setup = isolation.enabled_setup(args.model, pinned)
         bundle.require_same_flags(pinned, setup["function_flags"])
+        # setup["record"] is the record of the side the shell names; a visible GPU must be of that side.
+        sys.path.insert(0, str(isolation.ISOEXEC_ROOT))
+        arch = visible_arch()
+        if arch is not None:
+            require_side_of(arch)
+        device = arch or "not checked: no GPU is visible (CUDA_VISIBLE_DEVICES); each rank checks its own"
         # With an explicit side the record is known here; ISOEXEC_OP_CLASS=hetero resolves on the device, so
         # that case is decided by the rank's own check (run()).
         twin = "decided on the GPU (ISOEXEC_OP_CLASS=hetero takes the side from the device)"
         if setup["record"] is not None or not os.environ.get("ISOEXEC_OP_CLASS"):
-            sys.path.insert(0, str(isolation.ISOEXEC_ROOT))
             require_twin(setup["record"], engine["op_class_record"])
             twin = "ok"
         iso_env = setup["env"]
     print(json.dumps({"bundle": str(args.bundle), "sha256": "verified", "counts": manifest["counts"],
                       "model": check, "engine_side": manifest["engine"]["side"],
-                      "twin_record": twin}, indent=1), flush=True)
+                      "twin_record": twin, "device": device}, indent=1), flush=True)
     if args.check_only:
-        print("check-only: the bundle and the model admit this host (twin record: see above); nothing was started",
+        print("check-only: the bundle and the model admit this host (twin record and device: see above); nothing was started",
               flush=True)
         return 0
-    isolation.require_gpus(args.tp)
+    try:
+        isolation.require_gpus(args.tp)
+    except SystemExit as error:  # its exit status is 1, a mismatch's
+        raise bundle.BundleRefusal(str(error)) from None
     if Path(args.out, "timing.json").exists():
-        sys.exit(f"{args.out} already holds a result; every run writes a fresh directory")
+        raise bundle.BundleRefusal(f"{args.out} already holds a result; every run writes a fresh directory")
     env = isolation.launch_env(args.mode, iso_env)
     env.update(HT_MODEL_CHECK=json.dumps(check), CUDA_DEVICE_MAX_CONNECTIONS="1",  # Megatron's TP/SP communication ordering
                OMP_NUM_THREADS=env.get("OMP_NUM_THREADS", "8"))
-    os.execve(sys.executable, [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes", "1",
+    os.execve(sys.executable, [sys.executable, str(HERE / "torchrun.py"), "--standalone", "--nnodes", "1",
                                "--nproc-per-node", str(args.tp), str(Path(__file__).resolve()), *argv], env)
 
 
