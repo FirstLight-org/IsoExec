@@ -30,7 +30,8 @@
 # least one mixed group is 0.19 (T=1.0, n=5), 0.47 (T=0.8, n=5) and 0.87 (T=0.8, n=16).
 # An all-equal batch has zero GRPO advantage, so the update would not change any weight.
 # DRY_RUN=1 composes the config, expands isoexec.enable and runs IsoExec's validators (no Ray, no GPU).
-# Optional: RAY_OBJECT_STORE_BYTES, WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
+# Optional: RAY_OBJECT_STORE_BYTES, RAY_ENABLE_UV_RUN_RUNTIME_ENV, WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
+# (every other inherited RAY_* variable is dropped, see the private Ray instance below)
 set -euo pipefail
 
 : "${CASE:?}" "${MODEL_PATH:?}" "${FIXTURE_DIR:?}" "${RUN_DIR:?}" "${ATTEMPT_ID:?}" "${WANDB_ENTITY:?}" "${WANDB_PROJECT:?}"
@@ -52,7 +53,7 @@ case "$CASE" in
   *) echo "CASE must be 1, 2 or 3" >&2; exit 2 ;;
 esac
 
-# Native environment: workers inherit it from the Ray head started below.
+# Native environment: the private Ray instance main_ppo starts, and so every worker, inherits it.
 export CUDA_DEVICE_MAX_CONNECTIONS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$ISOEXEC_ROOT:$VERL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR="$RUN_DIR/evidence"
@@ -63,9 +64,16 @@ eval "$(python "$HERE/env.py" --model "$MODEL_PATH")"   # IsoExec engine/trainer
 
 
 # A private Ray instance owned by this job: main_ppo's ray.init starts it and it ends with the job. Never
-# stop or join a cluster already on the node (it may be managed, e.g. Anyscale); drop the variables that
-# would attach to it or override this instance's resources.
-unset RAY_ADDRESS RAY_OVERRIDE_RESOURCES
+# stop or join a cluster already on the node (it may be managed, e.g. Anyscale). That node's RAY_* settings
+# describe its own cluster: its address and resources, and event export to a dashboard agent this instance
+# does not have (RAY_enable_core_worker_ray_event_to_aggregator=1 segfaults the driver). Drop all but the
+# variables the header lists.
+for name in $(compgen -e RAY_); do
+  case "$name" in
+    RAY_OBJECT_STORE_BYTES|RAY_ENABLE_UV_RUN_RUNTIME_ENV) ;;
+    *) unset "$name" ;;
+  esac
+done
 RAY_INIT=(
   ++ray_kwargs.ray_init.address=local
   ++ray_kwargs.ray_init.num_gpus=$NGPU
