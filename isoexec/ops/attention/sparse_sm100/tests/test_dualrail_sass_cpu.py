@@ -30,7 +30,7 @@ def _sass():
 def test_dualrail_atomics_only_tmem_allocation():
     funcs = _sass()
     leaves = [k for k in funcs if "dualrail_kernel" in k]
-    assert len(leaves) == 3, list(funcs)                     # bf16, fp8, fp8 + fp8 extra
+    assert len(leaves) == 6, list(funcs)    # bf16, fp8, fp8 + fp8 extra; low-bit: bf16, fp8, fp8 + nvfp4 extra
     for k in leaves:
         ops = set(funcs[k])
         assert ops <= {"UTCATOMSWS.FIND_AND_SET.ALIGN", "ATOMS.OR", "ATOMS.AND", "UTCATOMSWS.AND"}, (k, ops)
@@ -39,11 +39,12 @@ def test_dualrail_atomics_only_tmem_allocation():
 
 def test_split_plan_atomics_only_tmem_allocation():
     """The split execution plan (split.cuh): qk_kernel (fp8, fp8 + fp8 extra) and pv_kernel (NC 2 / 4 / 8, both cache forms) -- the published S
-    and V are copied, never accumulated: no floating-point or global atomics or reductions either."""
+    and V are copied, never accumulated: no floating-point or global atomics or reductions either. Each once more for
+    the low-bit recipe (fp8 + nvfp4 extra)."""
     funcs = _sass()
     qk = [k for k in funcs if "qk_kernel" in k]
     pv = [k for k in funcs if "pv_kernel" in k]
-    assert len(qk) == 2 and len(pv) == 6, list(funcs)   # pv: NC 2 / 4 / 8 x the fp8 and fp8 + fp8-extra tensor-map types
+    assert len(qk) == 4 and len(pv) == 12, list(funcs)  # pv: NC 2 / 4 / 8 x the two tensor-map types x the two recipes
     for k in qk + pv:
         ops = set(funcs[k])
         assert ops <= {"UTCATOMSWS.FIND_AND_SET.ALIGN", "ATOMS.OR", "ATOMS.AND", "UTCATOMSWS.AND"}, (k, ops)

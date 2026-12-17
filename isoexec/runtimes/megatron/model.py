@@ -34,6 +34,7 @@ from ._binding import (
     bind_trainer_ops,
     placement_from_groups,
     set_expert_parallel_attributes,
+    set_mlp_chunks,
     set_partial_gradient_sums,
     set_sequence_parallel_attributes,
     set_tensor_parallel_attributes,
@@ -220,6 +221,8 @@ class MegatronModel(MegatronModule):
         # TODO(jiangjiawei1103): Review binding details.
         bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement,
                          cp_layout=self.cp_layout or "contiguous")
+        # Megatron's mlp_chunks_for_training, run by the components themselves (exactly that many chunks per call)
+        self.mlp_chunks = set_mlp_chunks(self.graph_module, getattr(config, "mlp_chunks_for_training", 1) or 1)
         if cp_bind_group is not None:
             from isoexec.runtimes.context_parallel import dist_transport_factory
 

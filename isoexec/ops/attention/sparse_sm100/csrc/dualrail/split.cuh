@@ -50,9 +50,9 @@ CUTE_DEVICE void bulk_g2s(void *sdst, const void *gsrc, uint32_t bytes, transac_
 }
 
 // ===================================================== qk_kernel =====================================================
-template<bool EXTRA>
+template<bool EXTRA, bool LOWBIT = false>
 struct QK {
-    using L = Leaf<false, EXTRA>;
+    using L = Leaf<false, EXTRA, LOWBIT>;      // LOWBIT: the NVFP4 extra cache, the FMA Q RoPE (lowbit.cuh)
     static constexpr int NUM_RAW = 2, NUM_INDEX_BUFS = 4;
     struct SharedMemoryPlan {
         struct { alignas(1024) bf16 data[cosize_v<typename L::SmemLayoutQ_SW128>]; } q;
@@ -227,9 +227,10 @@ qk_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
         } else if (warp_idx == 6) {
             // the fused Q RoPE first (leaf.cuh warp 6), then the tile copies
             if (params.rope.q) {
+                const RopeQPair cs = rope_q_load(params.rope, row, lane_idx);
                 plan.bar_q_tma.wait(0);
                 Tensor sQ = make_tensor(make_smem_ptr(plan.q.data), typename L::SmemLayoutQ_SW128{});
-                rope_q_tile(sQ, params.h_q, params.rope, row, lane_idx);
+                rope_q_tile(sQ, params.h_q, params.rope, cs, lane_idx);
                 fence_view_async_shared();
                 plan.bar_q_roped.arrive();
             }
@@ -306,9 +307,9 @@ qk_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
 }
 
 // ===================================================== pv_kernel =====================================================
-template<int NC>
+template<int NC, bool LOWBIT = false>
 struct PV {
-    using L = Leaf<false, false>;
+    using L = Leaf<false, false, LOWBIT>;      // LOWBIT: the non-FTZ softmax forms and the FP8 epilogue (lowbit.cuh)
     static constexpr int MMA_M = 64, B_TOPK = 64, D_V = 512;
     static constexpr int PVN = D_V / NC, HALF = PVN / 2, B_EPI = HALF < 64 ? HALF : 64, STAGES = 3;
     static constexpr int V_BYTES = V_TILE_BYTES / NC;
@@ -335,6 +336,7 @@ template<typename P, typename TmaParam>
 __global__ void __launch_bounds__(256, 1, 1)
 pv_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitParams sp, __grid_constant__ const TmaParam tma_params) {
     using L = typename P::L;
+    using A = Ar<L::LOWBIT>;
     constexpr int MMA_M = P::MMA_M, B_TOPK = P::B_TOPK, PVN = P::PVN, HALF = P::HALF, B_EPI = P::B_EPI, STAGES = P::STAGES;
     const int row = blockIdx.x, col_cta = blockIdx.y;
     const int warpgroup_idx = cutlass::canonical_warp_group_idx();
@@ -377,7 +379,7 @@ pv_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
         Tensor sO = make_tensor(make_smem_ptr(plan.o.data), typename P::SmemLayoutOBuf{});
         const float2 scale = float2{params.scale_log2, params.scale_log2};
         const float attn_sink = (params.sink == nullptr || idx_in_warpgroup % MMA_M >= params.h_q)
-            ? -CUDART_INF_F : __ldg(params.sink + (idx_in_warpgroup % MMA_M)) * CUDART_L2E_F;
+            ? -CUDART_INF_F : A::mul(__ldg(params.sink + (idx_in_warpgroup % MMA_M)), CUDART_L2E_F);
         constexpr int NUM_ELEMS_PER_THREAD = B_TOPK / (128 / MMA_M);
         const int s_off = lane_idx*8 + (warp_idx&1)*(MMA_M/2)*8 + (warp_idx/2)*MMA_M*(B_TOPK/2);
 
@@ -397,20 +399,20 @@ pv_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
             plan.bar_stage_free[st].arrive();
 
             // ---- from here to the S store: leaf.cuh verbatim ----
-            float cur_pi_max = get_max<NUM_ELEMS_PER_THREAD>(p);
-            cur_pi_max *= params.scale_log2;
+            float cur_pi_max = L::LOWBIT ? get_max_nf<NUM_ELEMS_PER_THREAD>(p) : get_max<NUM_ELEMS_PER_THREAD>(p);
+            cur_pi_max = A::mul(cur_pi_max, params.scale_log2);
             plan.rowwise_max_buf[idx_in_warpgroup] = cur_pi_max;
             NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
-            cur_pi_max = max(cur_pi_max, plan.rowwise_max_buf[idx_in_warpgroup ^ 64]);
-            real_mi = max(real_mi, cur_pi_max);
-            const bool row_scale = cur_pi_max - mi > L::RESCALE_THRESHOLD;
+            cur_pi_max = A::max(cur_pi_max, plan.rowwise_max_buf[idx_in_warpgroup ^ 64]);
+            real_mi = A::max(real_mi, cur_pi_max);
+            const bool row_scale = A::sub(cur_pi_max, mi) > L::RESCALE_THRESHOLD;
             float new_max, scale_for_old;
             if (!row_scale) {
                 scale_for_old = 1.0f;
                 new_max = mi;
             } else {
-                new_max = max(cur_pi_max, mi);
-                scale_for_old = exp2f(mi - new_max);
+                new_max = A::max(cur_pi_max, mi);
+                scale_for_old = A::ex2(A::sub(mi, new_max));
             }
             mi = new_max;
 
@@ -420,12 +422,12 @@ pv_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
             CUTE_UNROLL
             for (int i = 0; i < NUM_ELEMS_PER_THREAD/2; i += 1) {
                 float2 d = ku::float2_fma(float2{p[i*2], p[i*2+1]}, scale, neg_new_max);
-                d.x = exp2f(d.x);
-                d.y = exp2f(d.y);
+                d.x = A::ex2(d.x);
+                d.y = A::ex2(d.y);
                 cur_sum = ku::float2_add(cur_sum, d);
                 s[i] = __float22bfloat162_rn(d);
             }
-            li = fma(li, scale_for_old, (cur_sum.x + cur_sum.y));
+            li = A::fma(li, scale_for_old, A::add(cur_sum.x, cur_sum.y));
             // ---- the S buffer sb was last read by PV(block_idx - 2) ----
             if (block_idx >= 2) plan.bar_sv_done[sb].wait(((block_idx - 2) / 2) & 1);
             bf16 *sS_base = plan.s[sb].data + s_off;
@@ -453,9 +455,9 @@ pv_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
         NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
         plan.rowwise_max_buf[idx_in_warpgroup] = li;
         NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
-        li += plan.rowwise_max_buf[idx_in_warpgroup ^ 64];
+        li = A::add(li, plan.rowwise_max_buf[idx_in_warpgroup ^ 64]);
 
-        const float denom = li + exp2f(attn_sink - mi);
+        const float denom = A::add(li, A::ex2(A::sub(attn_sink, mi)));
         if (col_cta == 0 && idx_in_warpgroup < params.h_q) {
             float cur_lse;
             if (li == 0.0f) cur_lse = params.sink ? __ldg(params.sink + idx_in_warpgroup) : +CUDART_INF_F;
@@ -467,9 +469,29 @@ pv_kernel(__grid_constant__ const Params params, __grid_constant__ const SplitPa
         plan.bar_sv_done[last & 1].wait((last / 2) & 1);
         ku::tcgen05_after_thread_sync();
 
-        const float o_scale = li == 0.0f ? 0.0f : __fdividef(1.0f, denom);
+        const float o_scale = li == 0.0f ? 0.0f : A::rcp(denom);
         const float2 o_scale_float2 = {o_scale, o_scale};
         const int o_row = idx_in_warpgroup % MMA_M, o_col0 = (idx_in_warpgroup / MMA_M) * HALF;
+        if constexpr (L::LOWBIT) {
+            // the leaf's low-bit epilogue (lowbit.cuh) on this CTA's columns
+            static_assert(HALF % 32 == 0 && B_EPI % 32 == 0);
+            float ob[B_EPI];
+            CUTE_UNROLL
+            for (int i = 0; i < HALF / B_EPI; ++i) {
+                ku::tmem_ld_32dp32bNx<B_EPI>(i*B_EPI, ob);
+                cutlass::arch::fence_view_async_tmem_load();
+                if (o_row < params.h_q) {
+                    CUTE_UNROLL
+                    for (int b = 0; b < B_EPI / 32; ++b)
+                        lowbit_tile32(ob + 32 * b, col_cta * PVN + o_col0 + i*B_EPI + 32 * b, o_scale, params.lowbit,
+                                      params.rope, row, o_row);
+                }
+            }
+            ku::tcgen05_before_thread_sync();
+            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);     // every TMEM load done before the free
+            if (warp_idx == 0) cute::TMEM::Allocator1Sm().free(0, 512);
+            return;
+        }
         float2 o[B_EPI/2];
         __nv_bfloat162 o_bf16[B_EPI/2];
         CUTE_UNROLL

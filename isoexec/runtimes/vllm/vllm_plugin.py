@@ -152,6 +152,11 @@ def register() -> None:
     from ...ops.moe import set_buffer_allocator
 
     cast(Callable[[Any], None], set_buffer_allocator)(alloc_sleepable)
+    # load-time temporaries go back to the driver when their block exits, also in sleep mode
+    from ...core.scratch import set_scratch_scope
+    from .weights_sleep import weights_subpool
+
+    set_scratch_scope(weights_subpool)
 
     # vLLM re-pins NCCL_MIN/MAX_NCHANNELS=1 inside each worker before its communicator exists.
     # Default ON where Placement owns the row-parallel reduce (ISOEXEC_PIK=1);

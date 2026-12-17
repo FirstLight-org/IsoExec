@@ -55,21 +55,21 @@ def test_joint_gate_uses_raw_wall_time_and_counts_actual_responses(comparison):
     report, root = comparison
     got = report.compare(root, "bf16")
     assert got["accepted"] and got["performance_target_met"]
-    assert got["iso_over_native_time_steps_2_to_5"] == 1.09
-    assert got["iso_over_native_generate_time_steps_2_to_5"] == pytest.approx(2 / 3)
-    assert got["iso_over_native_policy_train_time_steps_2_to_5"] == 1.075
+    assert got["iso_over_native_time"] == 1.09
+    assert got["iso_over_native_generate_time"] == pytest.approx(2 / 3)
+    assert got["iso_over_native_policy_train_time"] == 1.075
     assert got["isoexec"]["steps"][2]["mean_response_tokens"] == 53 / 4
     assert got["isoexec"]["steps"][2]["audited_tokens"] == 48
-    assert got["isoexec"]["mean_seconds_steps_2_to_5"] == {
+    assert got["isoexec"]["mean_seconds"] == {
         "step": 10.9, "generate": 2, "policy_train": 4.3, "sync_weights": 1}
-    assert got["paired_steps_2_to_5"][1] == dict(
+    assert got["paired_steps"][1] == dict(
         step=3, iso_over_native_time=dict(step=1.09, generate=2 / 3, policy_train=1.075),
         iso_generated_response_tokens=53, native_generated_response_tokens=63,
         generated_response_token_difference=-10)
-    assert got["isoexec"]["generated_workload_steps_2_to_5"] == {
+    assert got["isoexec"]["generated_workload"] == {
         "generated_response_tokens": 214, "returned_responses": 16, "mean_generated_tokens_per_step": 53.5,
         "mean_tokens_per_response": 214/16, "generated_response_tokens_per_generate_second": 214/8}
-    assert got["native"]["generated_workload_steps_2_to_5"]["generated_response_tokens"] == 254
+    assert got["native"]["generated_workload"]["generated_response_tokens"] == 254
     assert not report.compare(root, "bf16-smoke")["accepted"]
 
 
@@ -228,14 +228,39 @@ def test_recorded_launch_reports_the_normalized_paper_table(recorded, tmp_path):
     assert row["step_without_logprob_forward_s"] == pytest.approx(10.9 - 1.25)
     assert (row["response_length_p90"], row["generate_tokens_per_s"], row["train_tokens_per_s"]) == (18.5, 25.0, 100.0)
     assert got["native"]["native_isoexec_imports"] == dict(records=32, importing=[])
-    assert got["paper_means_steps_2_to_5"]["generate_s"]["iso_over_native"] == pytest.approx(2 / 3)
+    assert got["measured_steps"] == [2, 5]
+    assert got["paper_means"]["generate_s"]["iso_over_native"] == pytest.approx(2 / 3)
     report.write_tables(got, tmp_path / "t.csv", tmp_path / "t.md")
     assert (tmp_path / "t.csv").read_text().splitlines()[0].startswith("arm,step,step_s,step_without_logprob_forward_s")
     table = (tmp_path / "t.md").read_text().splitlines()
     # header, ten step rows, three summary rows, a blank line and the EP gradient-sum line
     assert len(table) == 2 + 10 + 3 + 2 and "| IsoExec / native |" in table[-3]
+    assert table[-5].startswith("| native mean 2-5 | | 10 |") and table[-4].startswith("| isoexec mean 2-5 | | 10.9 |")
     assert table[-1].startswith("EP gradient sum of the router and shared experts: native megatron_ddp")
 
+
+
+def test_means_cover_steps_two_to_the_last_whether_or_not_accepted(recorded, monkeypatch, tmp_path):
+    report, root = recorded
+    monkeypatch.setattr(report, "STEPS", 7)
+    for arm in ("native", "isoexec"):
+        records = [_record(arm == "isoexec", i) for i in range(1, 8)]
+        if arm == "isoexec":
+            for r in records[1:]:
+                r["timing/generate"] = 3.3  # exactly 10 percent above native: the generation gate fails
+        (root / arm / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+        (root / arm / "coordinator.log").write_text("Training done!")
+    got = report.compare(root, "bf16")
+    assert got["valid_measurement"] and not got["accepted"] and got["measured_steps"] == [2, 7]
+    assert got["performance_target_checks"] == dict(step=True, generate=False, policy_train=True)
+    assert [p["step"] for p in got["paired_steps"]] == [2, 3, 4, 5, 6, 7]
+    assert got["paper_means"]["generate_s"] == dict(native_mean=3, isoexec_mean=pytest.approx(3.3),
+                                                    iso_over_native=pytest.approx(1.1))
+    assert got["isoexec"]["generated_workload"]["mean_generated_tokens_per_step"] == sum(range(52, 58)) / 6
+    report.write_tables(got, markdown_path=tmp_path / "t.md")
+    table = (tmp_path / "t.md").read_text().splitlines()
+    assert table[-5].startswith("| native mean 2-7 | | 10 |") and table[-4].startswith("| isoexec mean 2-7 | | 10.9 |")
+    assert table[-3].startswith("| IsoExec / native | | 1.09 |")
 
 def _events(root, arm):
     path = root / arm / "events/engines.jsonl"
@@ -255,7 +280,7 @@ def test_native_engine_that_imported_isoexec_fails(recorded, where):
         del rows[0]["isoexec_modules"]
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     got = report.compare(root, "bf16")
-    assert not got["native"]["complete_five_steps"] and not got["accepted"]
+    assert not got["native"]["complete_steps"] and not got["accepted"]
 
 
 @pytest.mark.parametrize("arm,key", [("native", "generate/response_length_p90"),
@@ -336,7 +361,7 @@ def test_report_reads_the_step_records_skyrl_writes(skyrl_produced):
     assert [r["responses_at_length_cap"] for r in rows] == [0, 0, 1, 0, 0]
     assert [r["response_length_max"] for r in rows] == [6, 6, 8, 6, 7]
     assert all(r["step_s"] > r["step_without_logprob_forward_s"] > 0 for r in rows)
-    assert got["iso_over_native_time_steps_2_to_5"] is not None
+    assert got["iso_over_native_time"] is not None
 
 
 def test_step_records_stand_without_the_coordinator_lines(skyrl_produced):
@@ -396,7 +421,7 @@ def test_a_trainer_without_the_per_step_ep_sum_fails(recorded, arm, modes):
     if modes:
         write_receipts(root / arm, modes)
     got = report.compare(root, "bf16")
-    assert not got["valid_measurement"] and not got[arm]["complete_five_steps"]
+    assert not got["valid_measurement"] and not got[arm]["complete_steps"]
 
 
 def test_a_node_environment_name_only_isoexec_forwards_is_justified(recorded):
