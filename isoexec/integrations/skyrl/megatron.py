@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import megatron.core.parallel_state as mpu
 
-from isoexec.integrations.skyrl import model_folder
+from isoexec.integrations.skyrl import model_folder, nccl
 
 
 def validate_mesh(worker, mc, lora_config):
@@ -83,6 +83,11 @@ def validate_model_options(mc):
         elif name == "deterministic_mode":
             if type(value) is not bool:
                 raise ValueError("megatron_config.transformer_config_kwargs.deterministic_mode must be a bool")
+        elif name == "mlp_chunks_for_training":
+            # components run exactly this many chunks; megatron-core's own split is unused (no sequence alignment)
+            if type(value) is not int or value < 1:
+                raise ValueError("megatron_config.transformer_config_kwargs.mlp_chunks_for_training must be a "
+                                 "positive int")
         elif name not in DEFAULT_TRANSFORMER_CONFIG_KWARGS or value != DEFAULT_TRANSFORMER_CONFIG_KWARGS[name]:
             raise ValueError(
                 f"IsoExec does not support megatron_config.transformer_config_kwargs.{name}={value!r}"
@@ -110,10 +115,24 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
 
     install_trainer_process(section.model.path, source=selected[0], raw_config=selected[1],
                             deterministic_attention_backward=deterministic)
+    from isoexec.ops._dispatch import current_arch
+
+    sm90 = current_arch() == "sm90"     # SM90: no entropy warm-up, its own communicators
+    if wrap_with_ddp and not sm90:
+        warm_entropy((selected[1].get("text_config") or selected[1])["vocab_size"], mc.tensor_model_parallel_size)
+    ddp_options: dict[str, Any] = {"use_distributed_optimizer": True}
+    if ddp_config is not None:
+        ddp_options.update(get_config_as_dict(ddp_config))
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    # one communicator for the world's rank set (nccl.share_world): needs synchronous steps, no overlapped DDP
+    fully_async = bool(getattr(getattr(self.cfg, "fully_async", None), "enabled", False))
+    if not sm90:
+        nccl.share_world(groups, synchronous=bool(self.cfg.placement.colocate_all) and not fully_async,
+                         overlap=bool(ddp_options.get("overlap_grad_reduce") or ddp_options.get("overlap_param_gather")))
     model = build_model(
         *selected, checkpoint_path=section.model.path, training=wrap_with_ddp,
         max_tokens=self.cfg._isoexec_config.trainer_capture_max_tokens,
-        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        pg_collection=groups,
         transformer_config_kwargs={
             "tensor_model_parallel_size": mc.tensor_model_parallel_size,
             "pipeline_model_parallel_size": mc.pipeline_model_parallel_size,
@@ -122,6 +141,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
             "expert_tensor_parallel_size": mc.expert_tensor_parallel_size,
             "sequence_parallel": mc.transformer_config_kwargs.get("sequence_parallel", False),
             "deterministic_mode": deterministic,
+            "mlp_chunks_for_training": mc.transformer_config_kwargs.get("mlp_chunks_for_training", 1),
             "recompute_granularity": "full" if recompute else None,
             "recompute_method": "uniform" if recompute else None,
             "recompute_num_layers": mc.transformer_config_kwargs.get("recompute_num_layers", 1) if recompute else None,
@@ -131,11 +151,11 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         cp_layout="zigzag" if mc.context_parallel_size > 1 else None,
     )
     self._isoexec_optimizer = None
+    # create and connect every communicator now, before the grad buffer, so a shortfall shows here
+    if not sm90:
+        nccl.warm_communicators(groups, nccl.GROUP_USES if wrap_with_ddp else nccl.GROUP_USES[:3])
     if not wrap_with_ddp:
         return [model]
-    ddp_options: dict[str, Any] = {"use_distributed_optimizer": True}
-    if ddp_config is not None:
-        ddp_options.update(get_config_as_dict(ddp_config))
     optim_config = init_megatron_optim_config(section.optimizer_config, mc.optimizer_config_kwargs)
     optimizer_builder = None
     disk_config = getattr(mc, "optimizer_offload_to_disk", None)
@@ -152,6 +172,18 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     )
     self._isoexec_optimizer = optimizer
     return [ddp]
+
+
+def warm_entropy(vocab_size: int, tp_size: int, rows: int = 256) -> None:
+    """Compile SkyRL's entropy before the model build (the ``train`` seal), on whole logits and on views at zero and
+    nonzero offsets with distinct sizes, so no training call recompiles it. Collective over TP."""
+    from skyrl.backends.skyrl_train.distributed.megatron.model_utils import _VocabParallelEntropy
+
+    logits = torch.zeros((1, rows + 5, -(-vocab_size // tp_size)), dtype=torch.float32,
+                         device=torch.cuda.current_device(), requires_grad=True)
+    for operand in (logits[:, :rows, :], logits[:, 3:-2, :], logits):
+        _VocabParallelEntropy.apply(operand)
+    del logits
 
 
 def init_configs(worker, model_path, megatron_config):
@@ -187,4 +219,21 @@ def finish_optimizer_step(model):
     # Every rank, after every step and so before any weight sync: replicated copies must still be equal.
     if current_arch() != "sm90":    # SM90 keeps main's optimizer step: no replica check
         check_after_optimizer_step(model.actor_module)
+        drop_rewritten_host_copies(model.actor_module)
     return result
+
+
+def drop_rewritten_host_copies(modules) -> int:
+    """Drop SkyRL's host copy of each low-bit operand the step re-encoded, so a backload cannot restore stale codes.
+    SkyRL's offload treats every ``requires_grad=False`` Parameter as frozen. Returns the number dropped."""
+    dropped = 0
+    for module in modules:
+        for component in module.modules():
+            get = getattr(component, "weight_operands", None)
+            registry = get() if callable(get) else None
+            for operand in getattr(registry, "operands", ()):
+                for parameter in operand.stored():             # codes (when held) and scale
+                    if "_offload_cpu_data" in vars(parameter):
+                        del parameter._offload_cpu_data
+                        dropped += 1
+    return dropped

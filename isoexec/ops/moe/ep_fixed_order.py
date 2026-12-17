@@ -5,8 +5,8 @@ global expert id, the shared expert id ``E`` included -- owned by one rank, or `
 every rank on its own tokens). One rank's forward:
 
 1. route at home (the recipe's router: ids ``[T, k+1]`` in ascending global expert id, shared last);
-2. ship every route's bf16 token row, its owner-local expert id and its route weight to the owner
-   (``all_to_all_single``; integer splits exchanged first);
+2. ship every route's bf16 token row to the owner (``all_to_all_single``), and its owner-local
+   expert id and route weight packed into one more (integer splits exchanged first);
 3. the owner runs the recipe's single-rank expert program on what it received as a k = 1 batch over
    its local experts, rows of an expert in receive order = (source rank, source token) = the global
    token order of the concatenated batch, and returns fp32 (or exact bf16) roots;
@@ -20,16 +20,18 @@ same values in the same order. Hence outputs are bitwise those of EP = 1 on the 
 Backward mirrors it: the home rank forms each slot's dY (and the weight gradient where the weight
 sits in the combine), ships it along the forward's routes, the owner runs the recipe's expert
 backward (dgrad, activation backward, wgrad over its experts' rows in global token order -- the
-same rows, order and SEG_T segments as EP = 1) and returns fp32 dX rows (+ the weight gradient where
-the weight sits before the down projection); the home rank places and folds them with the router's
-dx exactly as the single-rank backward does. No atomics, nothing reduced in transit.
+same rows, order and SEG_T segments as EP = 1) and returns the dX rows in the recipe's precision (+ the
+weight gradient where the weight sits before the down projection); the home rank places and folds them
+with the router's dx exactly as the single-rank backward does. No atomics, nothing reduced in transit.
 
 Replicated router and shared-at-home expert gradients are summed over the EP group in fixed rank
-order before returning to autograd. Do not reduce these gradients over that same EP group again.
-These sums are deterministic for a fixed layout; they need not be bitwise EP-invariant.
+order, in each backward or, when deferred (:func:`deferral`, ``collectives/ep_step_sum``), once per step
+over the FP32 ``main_grad``. Do not reduce these gradients over that same EP group again. These sums
+are deterministic for a fixed layout; they need not be bitwise EP-invariant.
 """
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass, field
 
@@ -128,16 +130,74 @@ class SimComm:
         return sum_partials(self._exchange([x.clone() for _ in range(self.size)]))
 
 
-def reduce_replicated_grads(comm, emap, router, gate_up, down):
-    """Complete replicated gradients, including zero-token ranks; owned experts stay local."""
+@dataclass(frozen=True)
+class Deferral:
+    """Which replicated gradients of one MoE call the per-step sum completes; ``router_sink``: the router's unrounded
+    FP32 partial goes into its ``main_grad``."""
+
+    router: bool = False
+    shared: bool = False
+    router_sink: object = None
+    router_param: object = None
+
+
+#: Sum every replicated gradient in this backward (EP 1, inference, tests without a trainer).
+SUM_HERE = Deferral()
+
+
+def _stacked_shared(t):
+    """The shared expert's parameters of a stacked expert operand (the last expert), or ()."""
+    from isoexec.ops.mm.wgrad import EXPERT_PARAMS_ATTR
+
+    experts = getattr(t, EXPERT_PARAMS_ATTR, None)
+    return tuple(experts[-1]) if experts else ()
+
+
+def deferral(comm, emap, router_w, gate_up, down) -> Deferral:
+    """Whether the trainer sums this call's replicated router and shared expert gradients once per step (forward,
+    collective-free); a partial decision is refused rather than summed twice or never."""
+    if comm.size == 1:
+        return SUM_HERE
+    from isoexec.ops.collectives import ep_step_sum
+
+    router = ep_step_sum.deferred(router_w)
+    shared_params = _stacked_shared(gate_up) + _stacked_shared(down)
+    flags = {ep_step_sum.deferred(p) for p in shared_params if p.requires_grad}
+    if emap.shared_home and (len(flags) > 1 or (router and not shared_params)):
+        raise RuntimeError("ISOEXEC_EP_GRAD_SUM_SPLIT: the per-step EP sum defers the router and the shared expert "
+                           "together; this MoE call " + ("sees the shared expert's Parameters only partly deferred"
+                                                         if len(flags) > 1 else "cannot see the shared expert's "
+                                                         "Parameters (expert operands without wgrad.EXPERT_PARAMS_ATTR)"))
+    shared = bool(emap.shared_home and flags == {True})
+    sink = None
+    if router and router_w.requires_grad:
+        from isoexec.ops.mm import wgrad
+
+        sink = wgrad.direct_sink(router_w)
+    return Deferral(router, shared, sink, router_w if sink is not None else None)
+
+
+def reduce_replicated_grads(comm, emap, router, gate_up, down, *, deferral):
+    """Complete replicated gradients, including zero-token ranks; owned experts stay local. Deferred ones
+    (``deferral``) leave as this rank's partial; the rest are summed here in rank order."""
     if comm.size == 1:
         return router, gate_up, down
-    router = comm.sum(router)
-    if emap.shared_home:
+    if deferral.router_sink is not None:
+        router = accumulate_router(deferral, router)
+    elif not deferral.router:
+        router = comm.sum(router)
+    if emap.shared_home and not deferral.shared:
         # local_experts puts the replicated shared expert last on every rank.
         gate_up[-1].copy_(comm.sum(gate_up[-1]))
         down[-1].copy_(comm.sum(down[-1]))
     return router, gate_up, down
+
+
+def accumulate_router(deferral: Deferral, router: torch.Tensor) -> torch.Tensor:
+    """The router's FP32 partial added to its ``main_grad`` (summed at the step's end); autograd's placeholder."""
+    from isoexec.ops.mm import wgrad
+
+    return wgrad.accumulate_into(deferral.router_sink, router, deferral.router_param)
 
 
 def run_sim(size: int, fn):
@@ -284,8 +344,10 @@ def _plan_routes(ids_ext: torch.Tensor, owner_tab: torch.Tensor, comm) -> _Route
         valid = (peers[:, None] == owner[None, :]).reshape(-1)
         pos = owner * n + flat_rows
         return _Routes(T, S, order, [n] * comm.size, [n] * comm.size, pos, valid)
-    order = torch.argsort(owner, stable=True)
-    send_t = torch.bincount(owner, minlength=comm.size)
+    ranked, order = torch.sort(owner, stable=True)
+    # per-peer counts from sorted boundaries: no host sync (CUDA bincount reads min and max first)
+    edges = torch.searchsorted(ranked, torch.arange(comm.size + 1, dtype=ranked.dtype, device=ranked.device))
+    send_t = edges[1:] - edges[:-1]
     if hasattr(comm, "counts_device"):
         counts_dev = torch.stack((send_t, comm.counts_device(send_t)))
         send = recv = None                       # resolved (one host sync) at the first exchange
@@ -312,12 +374,36 @@ def dispatch(rt: _Routes, comm, *payloads):
     return [comm.a2a(_mask_send(rt, p.index_select(0, rt.order)), rt.send, rt.recv) for p in payloads]
 
 
+def _wire(parts) -> torch.Tensor:
+    """Pack per-route parts (each ``[n, ...]``) row-wise into one ``[n, B]`` uint8 buffer; a single part as is."""
+    if len(parts) == 1:
+        return parts[0]
+    return torch.cat([p.reshape(p.size(0), math.prod(p.shape[1:])).contiguous().view(torch.uint8) for p in parts], 1)
+
+
+def _unwire(buf: torch.Tensor, like) -> list[torch.Tensor]:
+    """Inverse of ``_wire`` (``like``: the sent parts)."""
+    if len(like) == 1:
+        return [buf]
+    out, at = [], 0
+    for p in like:
+        width = math.prod(p.shape[1:]) * p.element_size()
+        seg = buf[:, at:at + width].clone(memory_format=torch.contiguous_format)      # own storage, aligned
+        out.append(seg.view(p.dtype).view((buf.size(0),) + tuple(p.shape[1:])))
+        at += width
+    return out
+
+
 def dispatch_all(rt: _Routes, comm, x: torch.Tensor, *payloads):
-    """``dispatch_rows(x)`` and ``dispatch(*payloads)`` with every send-buffer gather queued BEFORE the route plan's
-    host count sync, so the gathers overlap the count exchange; same bytes as the separate calls."""
+    """``dispatch_rows(x)`` and ``dispatch(*payloads)`` in two all-to-alls (rows; payloads packed by ``_wire``),
+    gathered before the host count sync; the same bytes as the separate calls."""
     tok = torch.div(rt.order, rt.S, rounding_mode="floor")
-    bufs = [_mask_send(rt, x.index_select(0, tok))] + [_mask_send(rt, p.index_select(0, rt.order)) for p in payloads]
-    return [comm.a2a(b, rt.send, rt.recv) for b in bufs]
+    rows = _mask_send(rt, x.index_select(0, tok))
+    if not payloads:
+        return [comm.a2a(rows, rt.send, rt.recv)]
+    parts = [p.index_select(0, rt.order) for p in payloads]
+    meta = _mask_send(rt, _wire(parts))
+    return [comm.a2a(rows, rt.send, rt.recv), *_unwire(comm.a2a(meta, rt.send, rt.recv), parts)]
 
 
 def dispatch_rows(rt: _Routes, comm, x: torch.Tensor) -> torch.Tensor:
@@ -364,8 +450,9 @@ def to_grouped(recv_rows: torch.Tensor, plan) -> torch.Tensor:
     return recv_rows.index_select(0, plan.inverse.long())
 
 
-__all__ = ["DistComm", "ExpertMap", "SimComm", "SimWorld", "collect", "dispatch", "dispatch_all", "dispatch_rows", "owner_plan", "ret",
-           "run_sim", "send_ordered", "to_grouped", "to_receive_order"]
+__all__ = ["SUM_HERE", "Deferral", "DistComm", "ExpertMap", "SimComm", "SimWorld", "collect", "deferral", "dispatch",
+           "dispatch_all", "dispatch_rows", "owner_plan", "reduce_replicated_grads", "ret", "run_sim", "send_ordered",
+           "to_grouped", "to_receive_order"]
 
 
 def static_route_budget(tokens, slots, world, hidden, storage):

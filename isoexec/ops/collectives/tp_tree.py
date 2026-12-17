@@ -259,8 +259,11 @@ def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str, sp
     )
 
 
-def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """Reduce projection partials with the fixed tree and retain this SP rank's token slice."""
+def make_row_parallel_rs(
+    placement: Placement, *, region_for_width=None,
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Reduce projection partials with the fixed tree and retain this SP rank's token slice. ``region_for_width``:
+    as ``make_row_parallel``'s, so the kept rows have its bits."""
     _tree_domain(placement, "make_row_parallel_rs")
     tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
     if tp < 2 or group is None:
@@ -272,11 +275,11 @@ def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.
             plan_box.append(_reduction_plan(placement))
         return plan_box[0]
 
-    return _make_row_parallel_rs(tp=tp, rank=rank, group=group, get_plan=_plan)
+    return _make_row_parallel_rs(tp=tp, rank=rank, group=group, get_plan=_plan, region_for_width=region_for_width)
 
 
 def _make_row_parallel_rs(
-    *, tp: int, rank: int, group: object, get_plan: Callable[[], ReductionPlan],
+    *, tp: int, rank: int, group: object, get_plan: Callable[[], ReductionPlan], region_for_width=None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Build the existing scattered projection and autograd callable for a resolved TP group."""
     def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -284,7 +287,8 @@ def _make_row_parallel_rs(
         from pik.linear import row_parallel_linear_rs  # type: ignore
 
         k_full = int(w.shape[1]) * tp
-        plan = site_plan(plan, k_full, int(w.shape[0]))
+        width = int(w.shape[0])
+        plan = site_plan(plan, k_full, region_for_width(width) if region_for_width else width)
         with torch.no_grad():
             return row_parallel_linear_rs(
                 x, w, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype

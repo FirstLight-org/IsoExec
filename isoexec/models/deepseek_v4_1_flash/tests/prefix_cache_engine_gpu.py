@@ -145,7 +145,6 @@ def run_waves(llm, all_waves: list, *, prefix: bool) -> list[dict]:
 
 def _build(case: dict):
     os.environ.update(VLLM_USE_V2_MODEL_RUNNER="1", VLLM_WORKER_MULTIPROC_METHOD="spawn")
-    os.environ.setdefault("ISOEXEC_V41_PIECEWISE_BREAKS", "core")
     if case.get("nokey"):
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"       # the engine core in this process (see _generate)
     from isoexec.compiler.source import ModelSource
