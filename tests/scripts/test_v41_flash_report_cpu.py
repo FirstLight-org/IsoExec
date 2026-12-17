@@ -150,6 +150,31 @@ def test_packed_native_refuses_a_checkout_without_a_head(skyrl, tmp_path):
     assert len(found) == 1 and "cannot read the HEAD" in found[0]
 
 
+def test_validate_only_checks_natives_skyrl_commit(skyrl, tmp_path, monkeypatch, capsys):
+    """run_v41_flash.sh native --validate-only runs this on the SkyRL its PYTHONPATH imports."""
+    from isoexec.models.deepseek_v4_1_flash import deployment as D
+
+    origin, at, _ = skyrl
+    monkeypatch.setattr(D, "NATIVE_THD_SKYRL", {at["rewrite"]: "the branch", at["original"]: "the tag"})
+    (origin / "skyrl").mkdir()
+    (origin / "skyrl" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(origin))
+
+    def validate(name):
+        return rec.main(["skyrl", "--root", str(ROOT), "--deployment", str(DEPLOY / name)])
+
+    packed, padded = "node3x8_gsm8k_lowbit_reduced_fallback.json", "node3x8_gsm8k_lowbit.json"
+    git(origin, "checkout", "-q", "--detach", at["rewrite-later"])
+    assert validate(packed) == 0
+    git(origin, "checkout", "-q", "--detach", at["base"])
+    assert validate(packed) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("INPUT CHECK FAILED\n") and named(at, [err])
+    assert validate(padded) == 0                            # native pads this declaration's microbatches
+    (origin / ".git").rename(tmp_path / "moved")
+    assert validate(packed) == 1 and "not imported from a git checkout" in capsys.readouterr().err
+
+
 def test_run06s_records_still_read():
     """A record names SkyRL by its checkout's commit, never by the commits the launcher asks for."""
     for arm in ("native", "isoexec"):

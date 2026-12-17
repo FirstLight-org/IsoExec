@@ -140,6 +140,8 @@ arm_disk="$ADAM_ROOT/$group/$(basename "$run")"
 export SKYRL_FROZEN_OFFLOAD_DIR="$arm_disk/frozen"
 record=("$py" "$root/examples/skyrl/v41_flash_run_record.py")
 if ((validating)); then
+  # Of the checks before a real arm, the one on native's SkyRL commit also runs here: it needs no pin, node or GPU.
+  if [[ $mode == native ]]; then "${record[@]}" skyrl --root "$root" --deployment "$dep"; fi
   mkdir -p "$RUN_ROOT"
   config="$RUN_ROOT/validated-config-$label.json"
 else

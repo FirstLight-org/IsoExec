@@ -93,7 +93,9 @@ anything but its launch.
    `prebuilt_sweep --config $CKPT/config.json <args> --sweep` with the arguments
    `python -m isoexec.models.deepseek_v4_1_flash.deployment sweep-args $DEP` prints. Copy the store to every node and
    there run `prebuilt verify` and the sweep's `--replay` with `ISOEXEC_PREBUILT_ONLY=1`.
-3. Validate both arms on the CPU with `--validate-only`.
+3. Validate both arms on the CPU with `--validate-only`. With packed microbatches (the reduced declarations) the native
+   arm also checks here that the SkyRL checkout runs V4.1 attention on them, as it does before a real launch: its
+   history must reach the change on `fl-integration` or in the run06 tag, so use a full clone, not a shallow one.
 4. Rehearse both arms with `--rehearsal`. The IsoExec rehearsal runs with `ISOEXEC_DG_JIT_SEAL=serve,train`, so a
    kernel missing from the store fails by name; the native rehearsal fills FlashInfer's autotune cache under
    `XDG_CACHE_HOME` for the timed native arm.
