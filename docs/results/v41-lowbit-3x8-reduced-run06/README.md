@@ -27,8 +27,8 @@ Project `zander-jiang/osdi-isoexec-v41-flash-lowbit-3x8-reduced` on `https://app
   torch 2.14.0+cu130, vLLM 0.33.0, Megatron-Core 0.21.0+ed9c2c8c1, Megatron-Bridge 0.8.0+7171584b, TransformerEngine 2.19.0,
   FlashInfer 0.7.2.post1, Triton 3.8.0, NCCL 2.30.7, transformers 5.22.0, Ray 2.57.0 and CPython 3.12.13.
 - **Pins.** IsoExec `a3aa88ec2b9bcb0affd576517284279d4e73b725` and SkyRL `235d5702aa7b9ada5c0cc3927f36b4de0f7114a5`
-  for both arms. Since then the router sum and the head matmul follow Policy 7.4, so the current V4.1 program
-  differs from the pinned one at those two ops.
+  (`zanderjiang/SkyRL` tag `results/v41-lowbit-3x8-reduced-run06`) for both arms. Since then the router sum and the
+  head matmul follow Policy 7.4, so the current V4.1 program differs from the pinned one at those two ops.
 - **Checkpoint and data.** The IsoExec release of DeepSeek-V4.1-Flash (FP8 32x32 and FP4 1x32 with UE8M0 scales),
   manifest `1a5faa8b…`, 56 files, 475 GiB, verified on every node. SkyRL's GSM8K parquet, hashed in `inputs.json`.
 - **Workload.** The declaration `node3x8_gsm8k_lowbit_reduced_fallback.json`, the 3x8 placement with a labelled

@@ -31,7 +31,7 @@ export CUDA_HOME=/usr/local/cuda-13.2 CXX=g++-13 TORCH_CUDA_ARCH_LIST=10.0a   # 
 export PY="$RUNTIME/venv/bin/python" PATH="$RUNTIME/venv/bin:$CUDA_HOME/bin:$PATH"
 export PYTHONPATH="$CODE/IsoExec:$CODE/SkyRL:$CODE/SkyRL/skyrl-gym" RAY_DEDUP_LOGS=0
 export PINNED_ISOEXEC_COMMIT=FILL_IN_FULL_SHA_OF_IsoExec_main       # placeholder: the full commit SHA to run
-export PINNED_SKYRL_COMMIT=b3f1dcfa1166a1a067dbd94a6b5ae967d053915a   # SkyRL fl-integration; or a later head of that branch
+export PINNED_SKYRL_COMMIT=2be71ad1586984b595a4128996f44f6e93e5cbaf   # SkyRL fl-integration; or a later head of that branch
 export HEAD_IP=10.0.0.10 NODE_IP=10.0.0.10 NODE_RANK=0     # node 0's address; this node's address and rank (0-3)
 # The site's NCCL and InfiniBand settings, identical on every node (for example NCCL_IB_HCA, NCCL_SOCKET_IFNAME).
 ```

@@ -103,8 +103,10 @@ anything but its launch.
    report accepts the comparison only if both gates and the diff pass, IsoExec has zero differing log-probability
    tokens at every step, and the step, generation and policy-training ratios meet their targets.
 
-Native is stock SkyRL with megatron-bridge and vLLM's own V4.1 model on the same release, from the SkyRL branch with
-the V4.1 level-2 sleep fixes, trainer TP over the V4.1 attention heads, and packed microbatches.
+Both arms run IsoExec `main` and SkyRL's `fl-integration` branch (zanderjiang/SkyRL), fetched, pinned and installed as
+in steps 2 and 3 of the [GLM-5.3-Flash runbook](glm53-flash-bf16-four-node.md). Native is SkyRL with megatron-bridge
+and vLLM's own V4.1 model; `fl-integration` adds the V4.1 level-2 sleep fixes, trainer TP over the V4.1 attention
+heads, and packed microbatches.
 `V41_NATIVE_PRECISION` selects its trainer precision: `bf16` or `fake_quant` at the engine's quantization points.
 
 Results of the reported run: `docs/results/v41-lowbit-3x8-reduced-run06/`.

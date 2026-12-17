@@ -7,7 +7,7 @@ Run group `glm53-bf16-3x8-run02`, recorded December 6, 2026. Both arms ran ten G
 | | |
 | --- | --- |
 | IsoExec | `0a16e6202f98946d75807b408b38c934aa0734c6`, both arms |
-| SkyRL | `b3f1dcfa1166a1a067dbd94a6b5ae967d053915a` (`zanderjiang/SkyRL` `fl-integration`) |
+| SkyRL | `b3f1dcfa1166a1a067dbd94a6b5ae967d053915a` (`zanderjiang/SkyRL` tag `results/glm53-bf16-3x8-run02`) |
 | Checkpoint | `zai-org/GLM-5.3-Flash-BF16@f9fed3bb`, 130 files, 598.54 GiB, manifest verified |
 | Runtime | CUDA 13.0.2 (nvcc 13.0.88), torch 2.14.0+cu130, vLLM 0.33.0, Megatron-Core 0.21.0+ed9c2c8c1, Megatron-Bridge 0.8.0, TransformerEngine 2.19.0, FlashInfer 0.7.2.post1, Triton 3.8.0, NCCL 2.30.7, transformers 5.22.0, Ray 2.57.0, CPython 3.12.13 |
 | Hardware | 3 GKE A4 nodes with 8 B200 each, RoCE through the gIB NCCL plugin, driver 580.126.09, Adam state offloaded to local NVMe |
