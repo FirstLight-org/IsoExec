@@ -85,6 +85,16 @@ mismatched pins, checkpoints, nodes or settings (`examples/skyrl/v41_flash_run_r
 probe in `examples/skyrl/v41_flash_gate/probe`, and the live gate (`v41_flash_gate/gate.py`) ends an arm that runs
 anything but its launch.
 
+Set the node environment, fetch and pin both sources and install the runtime as in steps 1 to 3 of the
+[GLM-5.3-Flash runbook](glm53-flash-bf16-four-node.md), with this comparison's paths. The V4.1 launcher takes two more
+variables, both absolute paths: the checkpoint, and the SkyRL checkout, which it puts on `PYTHONPATH` itself and
+without which it does not start, `--validate-only` included.
+
+```bash
+export CKPT=/shared/models/DeepSeek-V4.1-Flash-lowbit   # the checkpoint directory of step 1 below
+export SKYRL_SRC="$CODE/SkyRL"                          # the checkout at PINNED_SKYRL_COMMIT
+```
+
 1. Stage a checkpoint directory that links every release file and carries a `config.json` with
    `"isoexec_recipe": "sm100_lowbit_native"`, then hash it with
    `v41_flash_run_record.py checkpoint-manifest $CKPT --output $CHECKPOINT_MANIFEST`.
@@ -105,10 +115,9 @@ anything but its launch.
    report accepts the comparison only if both gates and the diff pass, IsoExec has zero differing log-probability
    tokens at every step, and the step, generation and policy-training ratios meet their targets.
 
-Both arms run IsoExec `main` and SkyRL's `fl-integration` branch (zanderjiang/SkyRL), fetched, pinned and installed as
-in steps 2 and 3 of the [GLM-5.3-Flash runbook](glm53-flash-bf16-four-node.md). Native is SkyRL with megatron-bridge
-and vLLM's own V4.1 model; `fl-integration` adds the V4.1 level-2 sleep fixes, trainer TP over the V4.1 attention
-heads, and packed microbatches.
+Both arms run IsoExec `main` and SkyRL's `fl-integration` branch (zanderjiang/SkyRL). Native is SkyRL with
+megatron-bridge and vLLM's own V4.1 model; `fl-integration` adds the V4.1 level-2 sleep fixes, trainer TP over the V4.1
+attention heads, and packed microbatches.
 `V41_NATIVE_PRECISION` selects its trainer precision: `bf16` or `fake_quant` at the engine's quantization points.
 
 Results of the reported run: `docs/results/v41-lowbit-3x8-reduced-run06/`.
