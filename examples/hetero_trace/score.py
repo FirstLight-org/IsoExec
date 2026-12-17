@@ -358,6 +358,8 @@ def run(args) -> int:
             del logits
         if enabled:
             digests.append(hashlib.sha256(values.tobytes()).hexdigest())
+    if enabled:
+        local["side_record"]["fell_back"] = _op_class.fell_back()  # filled as the build and the forwards resolve ops
 
     inner = unwrap(model)
     report = {

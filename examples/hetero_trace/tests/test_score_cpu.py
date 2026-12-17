@@ -196,6 +196,72 @@ def test_selected_rows_of_a_toy_model_reproduce_the_engine_bits(tmp_path, monkey
         assert result["status"] == "pass" and result["tokens_compared"] == arrays["logprobs.npy"].size
 
 
+def test_the_report_names_what_fell_back_during_the_build_and_the_forwards(tmp_path, monkeypatch):
+    """``score.run`` on one CPU rank around a toy model: ops resolve while the model is built and forwarded, so
+    ``trainer.fell_back`` holds what the class let through by the end of the run, not what it had at the start."""
+    import json
+
+    import torch
+    import torch.distributed as dist
+
+    from isoexec.ops import _dispatch, _op_class
+
+    table = torch.from_numpy(np.random.default_rng(9).standard_normal((1000, 1000)).astype("<f4"))
+    data = synthetic(seed=9, sequences=3)
+    data["logprobs"] = [np.asarray([float(table[prev, token]) for prev, token in zip([prompt[-1], *generated], generated)],
+                                   dtype="<f4") for prompt, generated in zip(data["prompts"], data["generated"])]
+    engine = record_of("sm90_100", monkeypatch)
+    flags = isoenv.function_flags(os.environ)
+    bundle.write(tmp_path / "bundle", **data, manifest={
+        "model": {"vocab": 1000}, "sampling": {}, "engine": {
+            "side": "sm90_100", "op_class_record": engine, "function_flags": flags, "devices": [], "isoexec": {},
+            "parallelism": {}}})
+
+    class Toy(torch.nn.Module):
+        def forward(self, ids, *_, packed_seq_params):
+            _op_class._fall_back("toy.forward", "ops/toy_sm90", site="test")
+            return table[ids]
+
+    def build(*_):
+        _op_class._fall_back("toy.build", "ops/toy_sm90", site="test")
+        return Toy().eval(), {}
+
+    class TP1:
+        get_tensor_model_parallel_world_size = staticmethod(lambda: 1)
+        get_tensor_model_parallel_rank = staticmethod(lambda: 0)
+        get_tensor_model_parallel_group = staticmethod(lambda: None)
+
+    def init(tp):
+        dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
+        return TP1
+
+    cpu = torch.device("cpu")
+    for name, value in (("is_available", lambda: True), ("set_device", lambda _: None), ("current_device", lambda: 0),
+                        ("synchronize", lambda: None), ("get_device_name", lambda: "toy"),
+                        ("get_device_capability", lambda: (9, 0)), ("max_memory_allocated", lambda: 0)):
+        monkeypatch.setattr(torch.cuda, name, value)
+    monkeypatch.setattr(torch, "device", lambda *_: cpu)
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90", raising=False)
+    monkeypatch.setattr(score, "init_distributed", init)
+    monkeypatch.setattr(score, "build_enabled", build)
+    monkeypatch.setattr(score, "head_log_probs", lambda model: lambda x, t, _: x.gather(1, t.unsqueeze(1)).squeeze(1))
+    monkeypatch.setattr(score, "packed_inputs", lambda pack, p, device: (torch.from_numpy(p["ids"]).unsqueeze(0), None))
+    for name in ("RANK", "WORLD_SIZE", "LOCAL_RANK", "HT_MODE", "HT_MODEL_CHECK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(isolation.STAGE_ENV, "run")
+    _op_class._reset_for_tests()
+    try:
+        status = score.main(["--mode", "enabled", "--model", str(tmp_path / "Model"), "--bundle", str(tmp_path / "bundle"),
+                             "--out", str(tmp_path / "out")])
+    finally:
+        _op_class._reset_for_tests()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    report = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert status == 0 and report["status"] == "pass"
+    assert report["trainer"]["fell_back"] == {"toy.build": "ops/toy_sm90", "toy.forward": "ops/toy_sm90"}
+
+
 def test_unscored_positions_are_mismatches_not_garbage(tmp_path):
     arrays = arrays_of(synthetic(seed=7, sequences=3), tmp_path)
     offsets, engine = arrays["generated_offsets.npy"], arrays["logprobs.npy"]
