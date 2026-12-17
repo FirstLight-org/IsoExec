@@ -14,7 +14,7 @@ the same flags, so they always run the same mode.
 | Trainer forward | chunk-parallel CUDA kernel | vLLM's fused recurrent Triton kernel, one token after another |
 | Trainer backward | FLA's chunked backward | FLA's chunked backward (through an eager rebuild of l2norm and gating) |
 | Engine state | IsoExec's private pool, sized by `max_num_seqs` and kept outside vLLM's KV cache; `ISOEXEC_GDN_CPR_MIN_PAGES=1` shrinks vLLM's mamba pages to slot ids | vLLM's own mamba cache pages (fp32), allocated, evicted and slept by vLLM |
-| Around training | the pool is discarded with the engine's KV cache by CPR sleep (`ISOEXEC_GDN_CPR_SLEEP=1`) | nothing beyond vLLM's own sleep |
+| Around training | the pool is discarded with the engine's KV cache by CPR sleep (`ISOEXEC_GDN_CPR_SLEEP=1`) and comes back with it: released through the weight broadcast, mapped and zeroed at the `kv_cache` wake | nothing beyond vLLM's own sleep |
 | Chunked prefill | with `ISOEXEC_GDN_CHUNKED_PREFILL=1` | always available |
 | vLLM runner and CUDA graphs | Model Runner V2: `FULL_AND_PIECEWISE` (default), `FULL_DECODE_ONLY` or `NONE` | Model Runner V2: `FULL_AND_PIECEWISE` (default), `FULL_DECODE_ONLY` or `NONE` |
 
