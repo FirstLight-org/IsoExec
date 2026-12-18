@@ -3,6 +3,7 @@
 // ownership and scheduling only.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -114,12 +115,33 @@ struct Gemm {
                               sizeof(typename CollectiveEpilogue::SharedStorage))>>,
       KernelSchedule>::CollectiveOp;
 
-  using Mainloop = SegTreeMainloop<StockMainloop, kLevels, kStash>;
   static constexpr int StashFloatsPerCta = kStash * BM * BN;
 
   // Never StreamK: a K split would be a different program. The persistent scheduler only orders tiles.
-  using Kernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, Mainloop, CollectiveEpilogue,
-                                                      cutlass::gemm::PersistentScheduler>;
+  template <class ML>
+  using KernelOf = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, ML, CollectiveEpilogue,
+                                                        cutlass::gemm::PersistentScheduler>;
+  // Shared-memory offsets of the A / B operand stages in a kernel's SharedStorage. The 128B-swizzled TMA
+  // destinations (and the wgmma descriptors, base offset 0) need them on the 1024-byte swizzle repeat.
+  template <class K, class ML>
+  static constexpr size_t smem_offset_a() {
+    using SS = typename K::SharedStorage;
+    return offsetof(SS, tensors) + offsetof(typename SS::TensorStorage, mainloop) +
+           offsetof(typename ML::TensorStorage, smem_A);
+  }
+  template <class K, class ML>
+  static constexpr size_t smem_offset_b() {
+    using SS = typename K::SharedStorage;
+    return offsetof(SS, tensors) + offsetof(typename SS::TensorStorage, mainloop) +
+           offsetof(typename ML::TensorStorage, smem_B);
+  }
+  using StockLayoutMainloop = SegTreeMainloop<StockMainloop, kLevels, kStash>;
+  static constexpr bool kAlignSmem = smem_offset_a<KernelOf<StockLayoutMainloop>, StockLayoutMainloop>() % 1024 != 0 ||
+                                     smem_offset_b<KernelOf<StockLayoutMainloop>, StockLayoutMainloop>() % 1024 != 0;
+  using Mainloop = SegTreeMainloop<StockMainloop, kLevels, kStash, kAlignSmem>;
+  using Kernel = KernelOf<Mainloop>;
+  static_assert(smem_offset_a<Kernel, Mainloop>() % 1024 == 0 && smem_offset_b<Kernel, Mainloop>() % 1024 == 0,
+                "operand stages off the 1024-byte 128B-swizzle repeat");
   using Device = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 
   static constexpr int Stages = StockMainloop::DispatchPolicy::Stages;
@@ -189,6 +211,7 @@ struct Gemm {
       epi.dD = sd;
     }
     args = typename Device::Arguments{cutlass::gemm::GemmUniversalMode::kGemm, {pm, pn, a.kseg, a.L}, ml, epi};
+    cudaGetDevice(&args.hw_info.device_id);
     args.hw_info.sm_count = a.sm_count;
     // Raster order and swizzle only order the tiles (which CTA owns which output tile, when): no
     // element's arithmetic reads them.
@@ -200,10 +223,19 @@ struct Gemm {
     return true;
   }
 
+  // The problem CUTLASS's host check is asked about (see run).
+  static void check_problem(typename Device::Arguments& check) {
+    constexpr int kAl = AlignD;
+    if constexpr (kSwap) {
+      get<0>(check.problem_shape) = (get<0>(check.problem_shape) + kAl - 1) / kAl * kAl;
+    } else {
+      get<1>(check.problem_shape) = (get<1>(check.problem_shape) + kAl - 1) / kAl * kAl;
+    }
+  }
+
   static int run(LaunchArgs const& a) {
     typename Device::Arguments args;
     if (!arguments(a, args)) return 6;
-    cudaGetDevice(&args.hw_info.device_id);
     Device op;
     // The output's TMA store clips at the true extent; only its row pitch must be 16 bytes (ldd is
     // checked below). CUTLASS's host check also asks the contiguous EXTENT to be aligned, so it is
@@ -211,12 +243,7 @@ struct Gemm {
     if (a.ldd % AlignD != 0 || a.d_batch % AlignD != 0) return 5;
     {
       auto check = args;
-      constexpr int kAl = AlignD;
-      if constexpr (kSwap) {
-        get<0>(check.problem_shape) = (get<0>(args.problem_shape) + kAl - 1) / kAl * kAl;
-      } else {
-        get<1>(check.problem_shape) = (get<1>(args.problem_shape) + kAl - 1) / kAl * kAl;
-      }
+      check_problem(check);
       if (op.can_implement(check) != cutlass::Status::kSuccess) return 1;
     }
     // Every configuration needs zero workspace (no StreamK, no split-K reduction): nothing to

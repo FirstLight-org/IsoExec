@@ -44,7 +44,8 @@ def test_registered_in_the_mm_family_and_twin_proofs():
         assert (PKG.parents[3] / p).is_file(), p
 
 
-_POLICY_INPUTS = {"K", "dtype_name", "ValueError", "LEGAL_SPLITS"}
+_POLICY_INPUTS = {"K", "dtype_name", "ValueError", "LEGAL_SPLITS", "isoexec", "ops", "schedule_policy", "reduce",
+                  "G", "VERSION", "POLICY_VERSION", "REDUCER_BLOCK", "REDUCER_SHORTEST", "REDUCER_SEGMENT_CAP"}
 
 
 def test_segment_count_reads_only_K_and_dtype():
@@ -56,6 +57,22 @@ def test_segment_count_reads_only_K_and_dtype():
     for fn in (seg.segment_count_by_policy, seg.segment_count, seg.segment_k):
         params = list(inspect.signature(fn).parameters)
         assert params[0] == "K" and "N" not in params and "M" not in params, fn.__name__
+
+
+def test_bound_segments_are_the_schedule_policy():
+    """The column-parallel mm's K schedule is rule 3 of schedule_policy on the declared reducer (spec.py):
+    G segments of S terms, read off K alone -- no split-K, nothing read from M or N."""
+    from isoexec.ops import schedule_policy
+    from isoexec.ops.mm.mm_sm90 import spec
+
+    for K in (8, 72, 2048, 4096, 5120, 6144, 17408, 2056):
+        pol = schedule_policy.reduce(K, b=spec.REDUCER_BLOCK, min_segment=spec.REDUCER_SHORTEST, p=None,
+                                     max_segments=spec.REDUCER_SEGMENT_CAP)
+        assert seg.segment_count(K, "bf16") == pol.G == 1
+        assert seg.segment_k(K, "bf16") == K and pol.merge == "tree"
+        for M in (1, 64, 512, 20480):
+            for N in (128, 1536, 62080):
+                assert seg.plan_for(M, K, N, "bf16").split == pol.G
 
 
 def test_segments_are_aligned_and_divide_K():
