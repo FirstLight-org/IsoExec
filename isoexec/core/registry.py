@@ -15,7 +15,7 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/mm/mm_sm90/tests/test_integration_gpu.py",
     ),
     "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
-    "attention.gqa_sm90_segsplit_v1": (
+    "attention.gqa_sm90_policy_v3": (
         "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",
         "isoexec/ops/attention/gqa_sm90/tests/test_segsplit_gpu.py",
         "isoexec/ops/attention/gqa_sm90/tests/test_ops_gpu.py",

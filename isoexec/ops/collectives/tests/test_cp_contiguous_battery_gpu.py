@@ -122,6 +122,42 @@ def _attention_cp1(cu, q, k, v, dout, scale):
     return o.detach(), [x.grad for x in leaves]
 
 
+@pytest.mark.parametrize("geometry", [(6, 1, 256), (12, 2, 256)], ids=["27b-tp4", "27b-tp2"])
+@pytest.mark.parametrize("cp", CPS)
+@pytest.mark.parametrize("pack", ["mixed", "many_short"])
+def test_attention_cp_sequences_no_cut_crosses_keep_cp1_gradients_bitwise(geometry, cp, pack, monkeypatch):
+    """Layout invariance per sequence: in a pack where some sequences cross a cut, every sequence that lies inside
+    one rank has CP=1's dQ/dK/dV bits (IsoExec's backward, chosen per sequence), and only the crossing sequences
+    take the logged FA2 fallback. The choice reads the plan's host boundaries, never the device."""
+    from isoexec.ops.attention.gqa_sm90 import ops
+
+    def no_device_read(*_):
+        raise AssertionError("the CP attention path read its boundaries back from the device")
+
+    monkeypatch.setattr(ops, "_read_boundaries", no_device_read)
+
+    hq, hk, d = geometry
+    cu = _padded(PACKS[pack], cp)
+    T = cu[-1]
+    shard = T // cp
+    whole = [(a, b) for a, b in zip(cu, cu[1:]) if a // shard == (b - 1) // shard]
+    assert whole and len(whole) < len(cu) - 1, "the pack needs both crossing and non-crossing sequences"
+    g = torch.Generator(device=DEV).manual_seed(77 + cp)
+    mk = lambda h, s=1.0: (s * torch.randn(T, h, d, device=DEV, generator=g)).to(torch.bfloat16)  # noqa: E731
+    q, k, v, dout = mk(hq, 2.0), mk(hk), mk(hk), mk(hq)
+    with deterministic_attention():
+        ref_o, ref_g = _attention_cp1(cu, q, k, v, dout, d ** -0.5)
+        ops.BACKWARD_PATHS.clear()
+        o, grads = _attention_cp(cu, cp, q, k, v, dout, d ** -0.5)
+    assert bitwise_equal(o, ref_o)
+    assert {path for path, _ in ops.BACKWARD_PATHS} == {"iso", "fa2"}, dict(ops.BACKWARD_PATHS)
+    for a, b in whole:
+        for name, x, y in zip("qkv", grads, ref_g):
+            assert bitwise_equal(x[a:b], y[a:b]), (
+                f"cp={cp} sequence [{a}, {b}) crosses no cut but its d{name} differs from CP=1 in "
+                f"{torch.count_nonzero(x[a:b] != y[a:b]).item()} of {x[a:b].numel()} elements")
+
+
 @pytest.mark.parametrize("geometry", [(6, 1, 256), (12, 2, 256), (8, 2, 128)], ids=["27b-tp4", "27b-tp2", "d128"])
 @pytest.mark.parametrize("pack", sorted(PACKS))
 def test_attention_cp_equals_cp1_bitwise(geometry, pack):
@@ -145,6 +181,71 @@ def _attention_case(geometry, pack):
             assert err < 2e-2, f"cp={cp}: d{name} relative error {err}"
         o2, grads2 = _attention_cp(cu, cp, q, k, v, dout, d ** -0.5)
         assert bitwise_equal(o2, o) and all(bitwise_equal(x, y) for x, y in zip(grads2, grads))
+
+
+@pytest.mark.parametrize("mode", ["no_grad", "inference_mode"])
+@pytest.mark.parametrize("cp", CPS)
+def test_attention_cp_forward_without_grad_equals_cp1_bitwise(cp, mode, monkeypatch):
+    """A forward-only pass builds the plan and its boundary tensors inside the mode: the same rows as CP=1, and no
+    boundary read from the device (only a backward chooses a kernel from the boundary values)."""
+    from isoexec.ops.attention.gqa_sm90 import ops
+    from isoexec.ops.attention.gqa_sm90.integration import trainer_core, trainer_core_qk
+
+    def no_device_read(*_):
+        raise AssertionError("the CP attention path read its boundaries back from the device")
+
+    monkeypatch.setattr(ops, "_read_boundaries", no_device_read)
+    hq, hk, d = 6, 1, 256
+    cu = _padded(PACKS["mixed"], cp * 8)
+    g = torch.Generator(device=DEV).manual_seed(cp)
+    mk = lambda h, s=1.0: (s * torch.randn(cu[-1], h, d, device=DEV, generator=g)).to(torch.bfloat16)  # noqa: E731
+    q, k, v = mk(hq, 2.0), mk(hk), mk(hk)
+    ref = trainer_core(q, k, v, torch.tensor(cu, dtype=torch.int32, device=DEV),
+                       max(b - a for a, b in zip(cu, cu[1:])), d ** -0.5)
+    with getattr(torch, mode)():
+        w = World(cu, cp)
+        assert any(plan.prefix for plan in w.plans)
+        outs = []
+        for r in range(cp):
+            core = make_cp_attention_core(trainer_core_qk, transport_factory=w.factory(r), cp=cp, rank=r, site="attn")
+            outs.append(core(q[w.rows(r)], k[w.rows(r)], v[w.rows(r)], w.cus[r], w.plans[r].max_q, d ** -0.5))
+        assert bitwise_equal(torch.cat(outs), ref)
+
+
+#: Packs whose every shard boundary falls between sequences (no sequence crosses a cut), per degree: the rows,
+#: the forward AND the input gradients must equal CP=1's bit for bit (docs/context-parallelism.md). Each rank's
+#: query and key boundaries are then equal in value, so it must run the same backward kernel as CP=1.
+NO_SPLIT = {
+    2: [[128, 128], [1104, 344, 2552, 16, 3984]],
+    4: [[1104, 896, 16, 1984, 2000, 600, 400, 1000]],
+}
+
+
+@pytest.mark.parametrize("geometry", [(6, 1, 256), (4, 1, 256), (12, 2, 256), (8, 2, 128)],
+                         ids=["27b-tp4", "hq4", "27b-tp2", "d128"])
+@pytest.mark.parametrize("cp", sorted(NO_SPLIT))
+def test_attention_cp_without_a_crossing_sequence_equals_cp1_gradients_bitwise(geometry, cp):
+    from isoexec.ops.attention.gqa_sm90 import ops
+
+    hq, hk, d = geometry
+    with deterministic_attention():
+        for lens in NO_SPLIT[cp]:
+            cu = [0]
+            for n in lens:
+                cu.append(cu[-1] + n)
+            T = cu[-1]
+            assert all(r * T // cp in cu for r in range(cp)), "a pack in NO_SPLIT crosses a cut"
+            g = torch.Generator(device=DEV).manual_seed(321 + cp)
+            mk = lambda h, s=1.0: (s * torch.randn(T, h, d, device=DEV, generator=g)).to(torch.bfloat16)  # noqa: E731
+            q, k, v, dout = mk(hq, 2.0), mk(hk), mk(hk), mk(hq)
+            ref_o, ref_g = _attention_cp1(cu, q, k, v, dout, d ** -0.5)
+            ops.BACKWARD_PATHS.clear()
+            o, grads = _attention_cp(cu, cp, q, k, v, dout, d ** -0.5)
+            assert bitwise_equal(o, ref_o), f"cp={cp} {lens}: forward rows differ from CP=1"
+            for name, x, y in zip("qkv", grads, ref_g):
+                assert bitwise_equal(x, y), (f"cp={cp} {lens}: d{name} differs from CP=1 in "
+                                             f"{torch.count_nonzero(x != y).item()} of {x.numel()} elements")
+            assert not any(path == "fa2" for path, _ in ops.BACKWARD_PATHS), dict(ops.BACKWARD_PATHS)
 
 
 HK, HV, DK, W = 4, 12, 128, 4  # one TP4 rank of Qwen3.8-27B's GDN

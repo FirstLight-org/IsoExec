@@ -5,7 +5,7 @@ each rank one GPU). Every rank runs the CP attention core (FA3 segment split) an
 core (conv_sm90, native recurrent) on its own rows, with :class:`DistTransport` on the world group,
 and compares with the CP=1 production cores it computes itself on the whole pack:
 
-* forward rows bit-identical to CP=1;
+* forward rows bit-identical to CP=1 (attention also under ``no_grad`` and ``inference_mode``);
 * gradients within bf16 rounding of CP=1, bitwise identical over two runs;
 * a record/replay recompute reproduces the plain-mode gradients bit for bit.
 
@@ -89,6 +89,13 @@ def main() -> int:
         finally:
             torch.use_deterministic_algorithms(False)
         claims[f"{name}.attn.fwd_bitwise"] = bitwise_equal(o, ref_o[rows])
+        for mode in (torch.no_grad, torch.inference_mode):  # forward only, the plan's tensors built inside the mode
+            with mode():
+                fresh = ContiguousPlan.build(cu, world, rank)
+                fresh_cu = torch.tensor(fresh.local_cu, dtype=torch.int32, device="cuda")
+                register_plan(fresh_cu, fresh)
+                o4 = core(q[rows], k[rows], v[rows], fresh_cu, fresh.max_q, d ** -0.5)
+                claims[f"{name}.attn.{mode.__name__}_fwd_bitwise"] = bitwise_equal(o4, ref_o[rows])
         claims[f"{name}.attn.bwd_close"] = all(
             (x.float() - y[rows].float()).abs().max().item() <= 2e-2 * max(y.float().abs().max().item(), 1e-6)
             for x, y in zip(grads, ref_g))
