@@ -1,0 +1,36 @@
+[sweep] start vllm-enabled-tp8 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp8 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp8.b01.log
+[run_case] vllm-enabled-tp8 attempt=b01 exit=0
+[sweep] done 2026-12-06T09:49:15+00:00	vllm-enabled-tp8	b01	0	1090s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-tp8-ep8 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp8-ep8 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp8-ep8.b01.log
+[run_case] vllm-enabled-tp8-ep8 attempt=b01 exit=0
+[sweep] done 2026-12-06T09:53:36+00:00	vllm-enabled-tp8-ep8	b01	0	260s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-ep8-dp8 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-ep8-dp8 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-ep8-dp8.b01.log
+[run_case] vllm-enabled-ep8-dp8 attempt=b01 exit=0
+[sweep] done 2026-12-06T09:58:46+00:00	vllm-enabled-ep8-dp8	b01	0	310s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-tp2-ep8-dp4 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp2-ep8-dp4 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp2-ep8-dp4.b01.log
+[run_case] vllm-enabled-tp2-ep8-dp4 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:03:26+00:00	vllm-enabled-tp2-ep8-dp4	b01	0	280s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-tp4-ep8-dp2 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp4-ep8-dp2 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp4-ep8-dp2.b01.log
+[run_case] vllm-enabled-tp4-ep8-dp2 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:07:57+00:00	vllm-enabled-tp4-ep8-dp2	b01	0	270s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-pp8 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-pp8 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-pp8.b01.log
+[run_case] vllm-enabled-pp8 attempt=b01 exit=143
+[sweep] done 2026-12-06T10:23:27+00:00	vllm-enabled-pp8	b01	143	930s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-tp2-pp4 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp2-pp4 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp2-pp4.b01.log
+[run_case] vllm-enabled-tp2-pp4 attempt=b01 exit=143
+[sweep] done 2026-12-06T10:27:12+00:00	vllm-enabled-tp2-pp4	b01	143	210s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-tp4-pp2 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp4-pp2 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp4-pp2.b01.log
+[run_case] vllm-enabled-tp4-pp2 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:31:18+00:00	vllm-enabled-tp4-pp2	b01	0	230s	0,1,2,3,4,5,6,7
+[sweep] start vllm-enabled-tp4-ep4-pp2 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] vllm-enabled-tp4-ep4-pp2 attempt=b01 phase=inference gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/vllm-enabled-tp4-ep4-pp2.b01.log
+[run_case] vllm-enabled-tp4-ep4-pp2 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:35:08+00:00	vllm-enabled-tp4-ep4-pp2	b01	0	230s	0,1,2,3,4,5,6,7

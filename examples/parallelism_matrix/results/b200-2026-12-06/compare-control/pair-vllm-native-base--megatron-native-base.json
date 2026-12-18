@@ -1,0 +1,40 @@
+{
+  "case_a": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-native-base.b01",
+  "case_b": "/mnt/local_storage/psweep/results/b200-fl-r02/scoring/megatron-native-base.b01/vllm-native-base.b01",
+  "status": "compared",
+  "reason": null,
+  "positions_expected": 558,
+  "positions_compared": 558,
+  "vocab": 248320,
+  "elements_compared": 138562560,
+  "bit_mismatch_elements": 136657754,
+  "bit_mismatch_rows": 558,
+  "first_mismatch": {
+    "position": 0,
+    "token_id": 0,
+    "output_token": 90700,
+    "a": -19.110933303833008,
+    "b": -18.965818405151367,
+    "a_bits": "0xc198e331",
+    "b_bits": "0xc197b9ff"
+  },
+  "nonfinite_a": 0,
+  "nonfinite_b": 0,
+  "nonfinite_pairs_unequal": 0,
+  "finite_pairs": 138562560,
+  "abs_diff": {
+    "mean": 0.24923570333413078,
+    "max": 11.503904342651367,
+    "min": 0.0,
+    "std": 0.2874745086978363
+  },
+  "signed_diff": {
+    "mean": 0.09871607337667211,
+    "max": 10.249990463256836,
+    "min": -11.503904342651367,
+    "std": 0.36744409891113056
+  },
+  "bit_equal": false,
+  "valid_measurement": true,
+  "enabled_pass": false
+}

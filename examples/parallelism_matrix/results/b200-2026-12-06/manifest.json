@@ -1,0 +1,3561 @@
+{
+  "run": "/mnt/local_storage/psweep/results/b200-fl-r02",
+  "vocab": 248320,
+  "dtype": "float32",
+  "layout": "rows/shard-NNNNN.npy = float32 [positions, vocab]; row p predicts output_ids[p]",
+  "cases": [
+    {
+      "case_id": "vllm-enabled-base",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 1,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-base.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-base.b01",
+          "tokens": "inference/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2.b01",
+          "tokens": "inference/vllm-enabled-tp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-ep2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 2,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp2-ep2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-ep2.b01",
+          "tokens": "inference/vllm-enabled-tp2-ep2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-ep2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-ep2-dp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 2,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 2
+      },
+      "attempt": "inference/vllm-enabled-ep2-dp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-ep2-dp2.b01",
+          "tokens": "inference/vllm-enabled-ep2-dp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-ep2-dp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-ep2-dp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-ep2-dp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-pp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 2,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-pp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-pp2.b01",
+          "tokens": "inference/vllm-enabled-pp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-pp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-pp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-pp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-dp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 2
+      },
+      "attempt": "inference/vllm-enabled-dp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-dp2.b01",
+          "tokens": "inference/vllm-enabled-dp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-dp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-dp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-dp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 4,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp4.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp4.b01",
+          "tokens": "inference/vllm-enabled-tp4.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp4.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp4-ep4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 4,
+        "sp": false,
+        "ep": 4,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp4-ep4.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp4-ep4.b01",
+          "tokens": "inference/vllm-enabled-tp4-ep4.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp4-ep4.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-ep4.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-ep4.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-ep4-dp4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 4,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 4
+      },
+      "attempt": "inference/vllm-enabled-ep4-dp4.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-ep4-dp4.b01",
+          "tokens": "inference/vllm-enabled-ep4-dp4.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-ep4-dp4.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-ep4-dp4.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-ep4-dp4.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-ep4-dp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 4,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 2
+      },
+      "attempt": "inference/vllm-enabled-tp2-ep4-dp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-ep4-dp2.b01",
+          "tokens": "inference/vllm-enabled-tp2-ep4-dp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-ep4-dp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep4-dp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep4-dp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-pp4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 4,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-pp4.b02",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-pp4.b02",
+          "tokens": "inference/vllm-enabled-pp4.b02/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-pp4.b02/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-pp4.b02/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-pp4.b02/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-pp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 2,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp2-pp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-pp2.b01",
+          "tokens": "inference/vllm-enabled-tp2-pp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-pp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-pp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-pp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-ep2-pp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 2,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 2,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp2-ep2-pp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-ep2-pp2.b01",
+          "tokens": "inference/vllm-enabled-tp2-ep2-pp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-ep2-pp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep2-pp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep2-pp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-ep2-dp2-pp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 2,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 2,
+        "dp": 2
+      },
+      "attempt": "inference/vllm-enabled-ep2-dp2-pp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-ep2-dp2-pp2.b01",
+          "tokens": "inference/vllm-enabled-ep2-dp2-pp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-ep2-dp2-pp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-ep2-dp2-pp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-ep2-dp2-pp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-dp4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 4
+      },
+      "attempt": "inference/vllm-enabled-dp4.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-dp4.b01",
+          "tokens": "inference/vllm-enabled-dp4.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-dp4.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-dp4.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-dp4.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp8",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 8,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp8.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp8.b01",
+          "tokens": "inference/vllm-enabled-tp8.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp8.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp8.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp8.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp8-ep8",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 8,
+        "sp": false,
+        "ep": 8,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp8-ep8.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp8-ep8.b01",
+          "tokens": "inference/vllm-enabled-tp8-ep8.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp8-ep8.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp8-ep8.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp8-ep8.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-ep8-dp8",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 8,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 8
+      },
+      "attempt": "inference/vllm-enabled-ep8-dp8.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-ep8-dp8.b01",
+          "tokens": "inference/vllm-enabled-ep8-dp8.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-ep8-dp8.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-ep8-dp8.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-ep8-dp8.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-ep8-dp4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 8,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 4
+      },
+      "attempt": "inference/vllm-enabled-tp2-ep8-dp4.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-ep8-dp4.b01",
+          "tokens": "inference/vllm-enabled-tp2-ep8-dp4.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-ep8-dp4.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep8-dp4.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep8-dp4.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp4-ep8-dp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 4,
+        "sp": false,
+        "ep": 8,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 2
+      },
+      "attempt": "inference/vllm-enabled-tp4-ep8-dp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp4-ep8-dp2.b01",
+          "tokens": "inference/vllm-enabled-tp4-ep8-dp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp4-ep8-dp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-ep8-dp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-ep8-dp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-pp8",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 8,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-pp8.b02",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-pp8.b02",
+          "tokens": "inference/vllm-enabled-pp8.b02/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-pp8.b02/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-pp8.b02/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-pp8.b02/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-pp4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 4,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp2-pp4.b02",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-pp4.b02",
+          "tokens": "inference/vllm-enabled-tp2-pp4.b02/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-pp4.b02/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-pp4.b02/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-pp4.b02/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp4-pp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 4,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 2,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp4-pp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp4-pp2.b01",
+          "tokens": "inference/vllm-enabled-tp4-pp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp4-pp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-pp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-pp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp4-ep4-pp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 4,
+        "sp": false,
+        "ep": 4,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 2,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp4-ep4-pp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp4-ep4-pp2.b01",
+          "tokens": "inference/vllm-enabled-tp4-ep4-pp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp4-ep4-pp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-ep4-pp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp4-ep4-pp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-ep2-pp4",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 2,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 4,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-enabled-tp2-ep2-pp4.b02",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-ep2-pp4.b02",
+          "tokens": "inference/vllm-enabled-tp2-ep2-pp4.b02/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-ep2-pp4.b02/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep2-pp4.b02/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep2-pp4.b02/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-tp2-ep4-dp2-pp2",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 2,
+        "sp": false,
+        "ep": 4,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 2,
+        "dp": 2
+      },
+      "attempt": "inference/vllm-enabled-tp2-ep4-dp2-pp2.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-tp2-ep4-dp2-pp2.b01",
+          "tokens": "inference/vllm-enabled-tp2-ep4-dp2-pp2.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-tp2-ep4-dp2-pp2.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep4-dp2-pp2.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-tp2-ep4-dp2-pp2.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-enabled-dp8",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 8
+      },
+      "attempt": "inference/vllm-enabled-dp8.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-enabled-dp8.b01",
+          "tokens": "inference/vllm-enabled-dp8.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "inference/vllm-enabled-dp8.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "inference/vllm-enabled-dp8.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "inference/vllm-enabled-dp8.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-base",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 1,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-base.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-base.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-base.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-base.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-base.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-base.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp2-sp",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 2,
+        "sp": true,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp2-sp.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp2-sp.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp2-sp.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp2-sp.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-ep2",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 2,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-ep2.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-ep2.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-ep2.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-ep2.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep2.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep2.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-cp2",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 2,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-cp2.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-cp2.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-cp2.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-cp2.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-cp2.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-cp2.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-ep2-cp2",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 2,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 2,
+        "cp": 2,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-ep2-cp2.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-ep2-cp2.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-ep2-cp2.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-ep2-cp2.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep2-cp2.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep2-cp2.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp4-sp",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 4,
+        "sp": true,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp4-sp.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp4-sp.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp4-sp.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp4-sp.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp4-sp.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp4-sp.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-ep4",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 4,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-ep4.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-ep4.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-ep4.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-ep4.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep4.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep4.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp2-sp-cp2",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 2,
+        "sp": true,
+        "ep": 1,
+        "cp": 2,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp2-sp-cp2.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp2-sp-cp2.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp2-sp-cp2.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-cp2.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-cp2.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-cp2.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp2-sp-ep2-cp2",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 2,
+        "sp": true,
+        "ep": 2,
+        "cp": 2,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp2-sp-ep2-cp2.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp2-sp-ep2-cp2.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp2-sp-ep2-cp2.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep2-cp2.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep2-cp2.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep2-cp2.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-ep4-cp2",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 4,
+        "cp": 2,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-ep4-cp2.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-ep4-cp2.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-ep4-cp2.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-ep4-cp2.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep4-cp2.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep4-cp2.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp2-sp-ep4",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 2,
+        "sp": true,
+        "ep": 4,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp2-sp-ep4.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp2-sp-ep4.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp2-sp-ep4.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep4.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep4.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep4.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-cp4",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 4,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-cp4.b02",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-cp4.b02/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-cp4.b02/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-cp4.b02/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-cp4.b02/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-cp4.b02/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-ep2-cp4",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 2,
+        "cp": 4,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-ep2-cp4.b02",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-ep2-cp4.b02/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-ep2-cp4.b02/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-ep2-cp4.b02/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep2-cp4.b02/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep2-cp4.b02/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-ep4-cp4",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 4,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 4,
+        "cp": 4,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-ep4-cp4.b02",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-ep4-cp4.b02/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-ep4-cp4.b02/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-ep4-cp4.b02/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep4-cp4.b02/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep4-cp4.b02/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp8-sp",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 8,
+        "sp": true,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp8-sp.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp8-sp.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp8-sp.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp8-sp.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp8-sp.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp8-sp.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-ep8",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 8,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-ep8.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-ep8.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-ep8.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-ep8.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep8.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-ep8.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp2-sp-ep8",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 2,
+        "sp": true,
+        "ep": 8,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp2-sp-ep8.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp2-sp-ep8.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp2-sp-ep8.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep8.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep8.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp2-sp-ep8.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp4-sp-ep8",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 4,
+        "sp": true,
+        "ep": 8,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp4-sp-ep8.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp4-sp-ep8.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp4-sp-ep8.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp4-sp-ep8.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp4-sp-ep8.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp4-sp-ep8.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-enabled-tp4-sp-cp2",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "enabled",
+      "gpus": 8,
+      "parallel": {
+        "tp": 4,
+        "sp": true,
+        "ep": 1,
+        "cp": 2,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-enabled-tp4-sp-cp2.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-enabled-tp4-sp-cp2.b01/vllm-enabled-base.b01",
+          "tokens": "scoring/megatron-enabled-tp4-sp-cp2.b01/vllm-enabled-base.b01/tokens.json",
+          "positions": 575,
+          "vocab": 248320,
+          "output_len": 575,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+          "bytes": 571136384,
+          "shards": [
+            {
+              "file": "scoring/megatron-enabled-tp4-sp-cp2.b01/vllm-enabled-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "69e1a0a8f4e232c46a330b3a3581afcf90f53478dd93fee9f03a481df33e5692"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp4-sp-cp2.b01/vllm-enabled-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "afb80289fca7ba91be8dbca3ea293df8ac6935ba88bd22a080dd6106e228a366"
+            },
+            {
+              "file": "scoring/megatron-enabled-tp4-sp-cp2.b01/vllm-enabled-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                575
+              ],
+              "shape": [
+                63,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 62576768,
+              "sha256": "2f833e6599ce13e311ed4979738898c7ad0e4c796a8e3ab5c0a152398fca1e4b"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "vllm-native-base",
+      "phase": "inference",
+      "runtime": "vllm",
+      "mode": "native",
+      "gpus": 1,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "inference/vllm-native-base.b01",
+      "rowsets": [
+        {
+          "dir": "inference/vllm-native-base.b01",
+          "tokens": "inference/vllm-native-base.b01/tokens.json",
+          "positions": 558,
+          "vocab": 248320,
+          "output_len": 558,
+          "stop_reason": "eos",
+          "scored_from": null,
+          "bytes": 554250624,
+          "shards": [
+            {
+              "file": "inference/vllm-native-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "db004c35af7df7ea72a98171af90e91dae1d2600e54ba779126fad7069947e90"
+            },
+            {
+              "file": "inference/vllm-native-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "ee10f19fef4b1e9d07f785c3fddfc778f117c3cb8b8feb75d4ff0c9fcbf6d826"
+            },
+            {
+              "file": "inference/vllm-native-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                558
+              ],
+              "shape": [
+                46,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 45691008,
+              "sha256": "8cc76aa03cee380a63d0bf41d386745d000ab6f7ec0f138d6c5a4166309298e8"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "megatron-native-base",
+      "phase": "scoring",
+      "runtime": "megatron",
+      "mode": "native",
+      "gpus": 1,
+      "parallel": {
+        "tp": 1,
+        "sp": false,
+        "ep": 1,
+        "cp": 1,
+        "pcp": 1,
+        "dcp": 1,
+        "pp": 1,
+        "dp": 1
+      },
+      "attempt": "scoring/megatron-native-base.b01",
+      "rowsets": [
+        {
+          "dir": "scoring/megatron-native-base.b01/vllm-native-base.b01",
+          "tokens": "scoring/megatron-native-base.b01/vllm-native-base.b01/tokens.json",
+          "positions": 558,
+          "vocab": 248320,
+          "output_len": 558,
+          "stop_reason": "eos",
+          "scored_from": "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-native-base.b01",
+          "bytes": 554250624,
+          "shards": [
+            {
+              "file": "scoring/megatron-native-base.b01/vllm-native-base.b01/rows/shard-00000.npy",
+              "positions": [
+                0,
+                256
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "2580503aa84006b16e6b29f88c1c67758d10670b67dec9abb6fb98a0cd718c91"
+            },
+            {
+              "file": "scoring/megatron-native-base.b01/vllm-native-base.b01/rows/shard-00001.npy",
+              "positions": [
+                256,
+                512
+              ],
+              "shape": [
+                256,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 254279808,
+              "sha256": "886d28f4f8625e9e74cb4c5c2aa8de730e7296ea8100bdf3ff0db81dbe511eb7"
+            },
+            {
+              "file": "scoring/megatron-native-base.b01/vllm-native-base.b01/rows/shard-00002.npy",
+              "positions": [
+                512,
+                558
+              ],
+              "shape": [
+                46,
+                248320
+              ],
+              "dtype": "float32",
+              "bytes": 45691008,
+              "sha256": "696d2e0f5614bfc2b33394696436a23e43c4dc4806def681d0166ed7487d3728"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "total_tensor_bytes": 27380774912
+}

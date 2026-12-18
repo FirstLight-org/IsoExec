@@ -1,0 +1,20 @@
+[sweep] start megatron-enabled-tp8-sp on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] megatron-enabled-tp8-sp attempt=b01 phase=scoring gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-tp8-sp.b01.log
+[run_case] megatron-enabled-tp8-sp attempt=b01 exit=0
+[sweep] done 2026-12-06T10:19:10+00:00	megatron-enabled-tp8-sp	b01	0	200s	0,1,2,3,4,5,6,7
+[sweep] start megatron-enabled-ep8 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] megatron-enabled-ep8 attempt=b01 phase=scoring gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-ep8.b01.log
+[run_case] megatron-enabled-ep8 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:22:32+00:00	megatron-enabled-ep8	b01	0	200s	0,1,2,3,4,5,6,7
+[sweep] start megatron-enabled-tp2-sp-ep8 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] megatron-enabled-tp2-sp-ep8 attempt=b01 phase=scoring gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-tp2-sp-ep8.b01.log
+[run_case] megatron-enabled-tp2-sp-ep8 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:25:52+00:00	megatron-enabled-tp2-sp-ep8	b01	0	200s	0,1,2,3,4,5,6,7
+[sweep] start megatron-enabled-tp4-sp-ep8 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] megatron-enabled-tp4-sp-ep8 attempt=b01 phase=scoring gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-tp4-sp-ep8.b01.log
+[run_case] megatron-enabled-tp4-sp-ep8 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:29:12+00:00	megatron-enabled-tp4-sp-ep8	b01	0	200s	0,1,2,3,4,5,6,7
+[sweep] start megatron-enabled-tp4-sp-cp2 on GPUs [0, 1, 2, 3, 4, 5, 6, 7]
+[run_case] megatron-enabled-tp4-sp-cp2 attempt=b01 phase=scoring gpus=8 devices=0,1,2,3,4,5,6,7 log=/mnt/local_storage/psweep/results/b200-fl-r02/logs/megatron-enabled-tp4-sp-cp2.b01.log
+[run_case] megatron-enabled-tp4-sp-cp2 attempt=b01 exit=0
+[sweep] done 2026-12-06T10:32:43+00:00	megatron-enabled-tp4-sp-cp2	b01	0	210s	0,1,2,3,4,5,6,7

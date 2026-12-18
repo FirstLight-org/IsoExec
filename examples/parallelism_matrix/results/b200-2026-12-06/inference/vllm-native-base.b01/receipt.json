@@ -1,0 +1,229 @@
+{
+  "status": "ok",
+  "started_at": 1796550021.6976373,
+  "host": "ray-worker-1",
+  "platform": "Linux-6.12.68+-x86_64-with-glibc2.39",
+  "python": "3.12.13 (main, Aug  7 2026, 02:25:39) [Clang 22.1.3 ]",
+  "argv": [
+    "/mnt/local_storage/psweep/stage-7c01ff5cd0c3/harness/infer_vllm.py",
+    "--case",
+    "vllm-native-base",
+    "--fixture",
+    "/mnt/local_storage/psweep/fixture.json",
+    "--model-path",
+    "/mnt/local_storage/psweep/models/Qwen3.5-35B-A3B-59d61f3ce65a6d9863b86d2e96597125219dc754",
+    "--out",
+    "/mnt/local_storage/psweep/results/b200-fl-r02/inference/vllm-native-base.b01"
+  ],
+  "slurm": {},
+  "source": {
+    "isoexec_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5",
+    "harness_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5"
+  },
+  "versions": {
+    "torch": "2.14.0+cu130",
+    "vllm": "0.33.0",
+    "megatron-core": "0.21.0+ed9c2c8c1",
+    "megatron-bridge": "0.8.0+7171584b",
+    "transformer-engine": "2.19.0",
+    "transformers": "5.22.0",
+    "flash-attn-3": null,
+    "isoexec": "0.1.0",
+    "numpy": "2.3.5",
+    "ray": "2.57.0"
+  },
+  "gpus": [
+    {
+      "index": "0",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-4a462bbe-8f2e-0237-af92-917ef4241aed",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    },
+    {
+      "index": "1",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-f486839f-e0ae-595e-024f-f2bdcc74f219",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    },
+    {
+      "index": "2",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-bcd55ad0-a27b-63f9-11e2-b93f04e60e55",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    },
+    {
+      "index": "3",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-8b105d0c-1301-bc60-b528-44c04e0b15fb",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    },
+    {
+      "index": "4",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-d373cc64-4f02-c4a7-ff5a-40e82f9eff09",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    },
+    {
+      "index": "5",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-8721e341-5ab5-0b91-8728-a852491d0665",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    },
+    {
+      "index": "6",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-3a6ede52-2b85-3c1b-bf97-7eb144148924",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    },
+    {
+      "index": "7",
+      "name": "NVIDIA B200",
+      "uuid": "GPU-3b37ca26-451c-0cc3-2fe4-8e17c1178fc3",
+      "memory_total_mib": "183359",
+      "driver": "580.126.09"
+    }
+  ],
+  "stages": {
+    "engine_init": {
+      "started_at": 1796550021.8253145,
+      "status": "ok",
+      "seconds": 132.47965931892395
+    },
+    "generate": {
+      "started_at": 1796550154.3053684,
+      "status": "ok",
+      "seconds": 3.3887007236480713
+    },
+    "save": {
+      "started_at": 1796550157.7006679,
+      "status": "ok",
+      "seconds": 1.8045940399169922
+    }
+  },
+  "case": "vllm-native-base",
+  "mode": "native",
+  "dp_rank": 0,
+  "case_definition": {
+    "parallel": {
+      "tp": 1,
+      "sp": false,
+      "ep": 1,
+      "cp": 1,
+      "pcp": 1,
+      "dcp": 1,
+      "pp": 1,
+      "dp": 1
+    },
+    "gpus": 1,
+    "nodes": 1
+  },
+  "fixture_sha256": "7724a215e141a18ba5dae560d4ad7021495279005ae1c0767609de3c8f7911d9",
+  "engine_kwargs": {
+    "model": "/mnt/local_storage/psweep/models/Qwen3.5-35B-A3B-59d61f3ce65a6d9863b86d2e96597125219dc754",
+    "tokenizer": "/mnt/local_storage/psweep/models/Qwen3.5-35B-A3B-59d61f3ce65a6d9863b86d2e96597125219dc754",
+    "dtype": "bfloat16",
+    "seed": 0,
+    "max_model_len": 262144,
+    "max_num_seqs": 1,
+    "max_logprobs": -1,
+    "logprobs_mode": "raw_logprobs",
+    "enable_prefix_caching": false,
+    "enable_chunked_prefill": true,
+    "max_num_batched_tokens": 8192,
+    "mamba_ssm_cache_dtype": "float32",
+    "enforce_eager": false,
+    "compilation_config": {
+      "mode": 0,
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "cudagraph_capture_sizes": [
+        1
+      ]
+    },
+    "limit_mm_per_prompt": {
+      "image": 0,
+      "video": 0
+    },
+    "skip_tokenizer_init": false,
+    "tensor_parallel_size": 1,
+    "pipeline_parallel_size": 1,
+    "gpu_memory_utilization": 0.85,
+    "language_model_only": true
+  },
+  "pik_p2p": "default",
+  "allreduce_symm_mem": "default",
+  "resolved": {
+    "parallel": {
+      "tensor_parallel_size": 1,
+      "pipeline_parallel_size": 1,
+      "data_parallel_size": 1,
+      "data_parallel_rank": 0,
+      "enable_expert_parallel": false,
+      "prefill_context_parallel_size": 1,
+      "decode_context_parallel_size": 1,
+      "distributed_executor_backend": "uni",
+      "world_size": 1
+    },
+    "use_v2_model_runner": true,
+    "compilation": {
+      "mode": "0",
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "cudagraph_capture_sizes": [
+        1
+      ]
+    },
+    "model": {
+      "architectures": [
+        "Qwen3_5MoeForConditionalGeneration"
+      ],
+      "max_model_len": 262144,
+      "logprobs_mode": "raw_logprobs"
+    }
+  },
+  "workers": [
+    {
+      "host": "ray-worker-1",
+      "pid": 1886585,
+      "model_type": "vllm.model_executor.models.qwen3_5.Qwen3_5MoeForConditionalGeneration",
+      "cuda_graph_replays": 558,
+      "isoexec_modules": [],
+      "rank_env": {
+        "RANK": null,
+        "LOCAL_RANK": null,
+        "VLLM_DP_RANK": null,
+        "CUDA_VISIBLE_DEVICES": "7",
+        "VLLM_ALLREDUCE_USE_SYMM_MEM": null
+      }
+    }
+  ],
+  "cuda_graph": {
+    "mode": "FULL_DECODE_ONLY",
+    "replays_per_worker": [
+      558
+    ],
+    "replayed_on_every_worker": true
+  },
+  "rows_index": {
+    "positions": 558,
+    "shards": 3
+  },
+  "output_len": 558,
+  "stop_reason": "eos",
+  "finished_at": 1796550159.5060477,
+  "peak_gpu_memory_mib": {
+    "0": 129845,
+    "1": 4,
+    "2": 4,
+    "3": 4,
+    "4": 4,
+    "5": 4,
+    "6": 4,
+    "7": 157757
+  }
+}
