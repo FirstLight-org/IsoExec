@@ -4,11 +4,12 @@ import pytest
 import torch
 from torch import nn
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops, spec, tp
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import woa_fp8_reference as WR
 from isoexec.ops.attention.deepseek_v41_cache_sm100.tests import _harness as h
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 class Fp8(nn.Module):

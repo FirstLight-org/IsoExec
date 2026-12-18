@@ -56,8 +56,9 @@ def _reducer_segments():
         if not _sm90_notice_emitted:
             _sm90_notice_emitted = True
             print(
-                "[ISOEXEC] SM90_ROW_PARALLEL_UNVERIFIED: policy_segtree uses one segment per shard "
-                "on SM90. H100 bitwise and performance checks are pending.",
+                "[ISOEXEC] SM90_ROW_PARALLEL_TP8_UNVERIFIED: policy_segtree uses one segment per shard on SM90. "
+                "Its bits are verified and its speed is measured on H100 at TP1, TP2 and TP4; TP8 has not been "
+                "verified on 8 GPUs.",
                 file=sys.stderr, flush=True,
             )
     else:

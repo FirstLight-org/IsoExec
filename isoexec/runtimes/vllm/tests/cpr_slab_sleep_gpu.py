@@ -8,7 +8,8 @@ bytes. Required: the slab is the tagged allocation; the hooks are installed by i
 host copy; it is still released after ``wake_up(["weights"])`` (the weight-broadcast window: cumem's table says
 asleep and the device holds at least the slab's bytes less than after the next wake); after the staged wake it
 is mapped again and a capture into it followed by a restore from it gives the pool's bytes. Reported: the
-resident slab, the bytes the sleep released, the bytes mapped after each wake.
+resident slab, the bytes the sleep released, the bytes mapped after each wake. Last, a level-1 sleep woken in the
+other order (``kv_cache``, then ``weights``): no illegal access, and the slab is mapped at the weights wake.
 
 vLLM 0.33's selective wake maps back every tag outside ``cumem.DEFERRABLE_TAGS`` at any wake, so the hooks list
 the private tag there (``gdn_cpr_sleep._defer_private_tag``); earlier allocators map only the tags a wake names.
@@ -128,6 +129,16 @@ def main() -> int:
               f"{used_kv / 2**20:.0f} MiB); capture+restore through the slab exact: {same}")
         for ly in layers:
             ly.ssm_state.random_(0, 255)
+    # kv_cache woken first: the pools' row maps are still unmapped, so nothing may be reset before the weights wake.
+    worker.sleep(1)
+    worker.wake_up(["kv_cache"])
+    used()   # synchronizes: a write to a sleeping page surfaces here as an illegal memory access
+    check(tagged() == 0, "the slab was mapped while the weights pool is asleep")
+    worker.wake_up(["weights"])
+    used()
+    check(tagged() == slab, "the weights wake after a kv_cache wake did not map the slab")
+    check(all(not ly.ssm_state.any() and not ly.slot2row.any() for ly in layers), "the pools were not reset")
+    print(f"kv_cache first: slab mapped after wake(weights) {tagged() / 2**20:.0f} MiB, pools reset")
     from vllm.device_allocator import cumem
 
     print("the private tag was mapped back by", "vLLM's own wake(weights) (non-deferrable tag)" if at_weights

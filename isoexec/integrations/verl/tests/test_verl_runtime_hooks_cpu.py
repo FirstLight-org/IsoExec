@@ -125,6 +125,7 @@ def test_engine_environment_selects_model_runner_v2():
     assert resolved_environment("model")["VLLM_USE_V2_MODEL_RUNNER"] == "1"
 
 
+@pytest.mark.usefixtures("verl")
 def test_verl_replica_world_size_counts_prefill_context_parallel_ranks():
     from verl.workers.config.rollout import rollout_context_parallel_size, rollout_replica_world_size
 

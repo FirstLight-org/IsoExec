@@ -4,10 +4,11 @@ from __future__ import annotations
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.quant.deepseek_v41_native import derive as D
 from isoexec.ops.quant.deepseek_v41_native import requant
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 def same(a, b) -> bool:

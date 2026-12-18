@@ -293,6 +293,7 @@ def _seq_chunk(total: int, tp: int, what: str) -> int:
 
 def _gather_dim0_p2p(x: torch.Tensor, tp: int, group) -> torch.Tensor:
     """Rank-ordered byte concatenation from the existing double-buffered P2P input pool."""
+    _pik()
     from isoexec.ops.collectives.pik import allreduce as ar
     from pik.lane import fence  # type: ignore
 

@@ -15,12 +15,12 @@ from isoexec.runtimes.vllm.gdn_slot_map import wrap_cache_initialization
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--out", type=Path, help="also write the printed report here (outside the source tree)")
     args = parser.parse_args()
-    out = Path(args.out).resolve()
+    out = None if args.out is None else args.out.resolve()
     # The directory holding the ``isoexec`` package: the checkout root, or site-packages when installed.
     source_root = Path(__file__).resolve().parents[4]
-    if out.is_relative_to(source_root):
+    if out is not None and out.is_relative_to(source_root):
         raise ValueError(f"--out must be outside the source tree {source_root}")
     os.environ["ISOEXEC_GDN_SLOT_MAP_SIZE"] = "4"
     device = torch.device("cuda", 0)
@@ -83,8 +83,9 @@ def main():
     report = {"GATE": "PASS", **runner._isoexec_slot_map_receipt,
               "allocator_tag": tags[0], "level1_sleep_replay_exact": True, "address_preserved": True,
               "last_valid_and_padding_rows": expected}
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2) + "\n")
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report), flush=True)
 
 

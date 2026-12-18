@@ -101,6 +101,9 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
 
 # A consumer must opt in; this is never inferred from a tensor's dtype.
 cast(Any, expert_mlp).supports_compact_root = True
+# Every size is a function of the input shapes: tiles are allocated at a host-known bound and the live count stays in
+# ``plan.total`` on the device. The prologue's bitwise validation, which syncs, is skipped during capture.
+cast(Any, expert_mlp).graph_capturable = True
 
 
 #: The registered impl id (``ops/moe/moe_sm90/spec.py``) and the pins it declares.

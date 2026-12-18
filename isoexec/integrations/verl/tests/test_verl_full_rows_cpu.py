@@ -86,6 +86,7 @@ def test_compare_slices_reports_the_first_differing_bit():
     assert result.mismatched_rows == 2 and result.max_abs_diff == pytest.approx(0.5)
 
 
+@pytest.mark.usefixtures("verl")
 def test_select_response_slots_maps_packed_predictors_to_response_columns():
     from isoexec.integrations.verl.engine import SAMPLE_STRIDE, select_response_slots
 
@@ -114,6 +115,7 @@ def _compare_event(root, rank, key, version, columns, vocab_slice, engine_vocab=
     })
 
 
+@pytest.mark.usefixtures("verl")
 def test_coverage_requires_every_row_once_per_tiling_vocabulary_slice(root):
     from isoexec.integrations.verl.trainer import verify_coverage
 
@@ -128,6 +130,7 @@ def test_coverage_requires_every_row_once_per_tiling_vocabulary_slice(root):
     assert verify_coverage(root, 0) == {"samples": 1, "rows": 3, "vocab": [16]}
 
 
+@pytest.mark.usefixtures("verl")
 def test_coverage_refuses_unscored_samples_and_mismatches(root):
     from isoexec.integrations.verl.trainer import verify_coverage
 
@@ -141,6 +144,7 @@ def test_coverage_refuses_unscored_samples_and_mismatches(root):
         verify_coverage(root, 1)
 
 
+@pytest.mark.usefixtures("verl")
 def test_acks_and_optimizer_gates(root):
     from isoexec.integrations.verl.trainer import verify_acks, verify_optimizer
     from isoexec.integrations.verl.worker_extension import ack_directory
@@ -191,6 +195,7 @@ def test_acks_and_optimizer_gates(root):
         verify_optimizer(root, 2)
 
 
+@pytest.mark.usefixtures("verl")
 def test_coverage_counts_identical_samples_once_each(root):
     from isoexec.integrations.verl.trainer import verify_coverage
 
@@ -229,6 +234,7 @@ def test_receipt_requires_census_from_every_acknowledged_worker(tmp_path):
     assert receipt["items"]["cuda_graph_capture_replay"]["detail"]["missing_pids"] == ["101", "102", "103"]
 
 
+@pytest.mark.usefixtures("verl")
 def test_learning_signal_reports_groups_without_reward_spread():
     from isoexec.integrations.verl.trainer import learning_signal
 
@@ -247,6 +253,7 @@ def test_learning_signal_reports_groups_without_reward_spread():
         learning_signal(scores, advantages.masked_fill(mask.bool(), float("nan")), mask, ["a", "a", "b", "b"])
 
 
+@pytest.mark.usefixtures("verl")
 def test_batch_learning_signal_reads_uid_from_a_padded_tensordict():
     from tensordict import NonTensorData, NonTensorStack, TensorDict
 
@@ -266,6 +273,7 @@ def test_batch_learning_signal_reads_uid_from_a_padded_tensordict():
     assert signal["groups_with_reward_spread"] == 1 and signal["advantage_abs_max"] == pytest.approx(0.7)
 
 
+@pytest.mark.usefixtures("verl")
 def test_trainer_rows_use_the_rollout_temperature(monkeypatch):
     """The engine scores logits / T, so the trainer's comparison rows must use the same T, not 1.0."""
     from isoexec.integrations.verl import engine

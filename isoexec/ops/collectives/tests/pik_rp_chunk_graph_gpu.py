@@ -25,6 +25,10 @@
     plans     allreduce.tree_reduce_scatter's plan memo over many growing shapes: bounded, no plan keeps a staging
               pool that growth replaced alive, release_group drops the group's plans; bits equal the NCCL path's.
 
+    skew      The last rank has made one symmetric setup its peers were not in. The growth of a live state and the
+              other form's first setup are then refused on every rank: every rank declines those calls together, the
+              row-parallel site still gives the TP1 bits, and the shapes that fit the old buffers stay fused.
+
     python isoexec/ops/collectives/tests/pik_rp_chunk_graph_gpu.py --world 2 --leg lifetime
 """
 from __future__ import annotations
@@ -44,7 +48,7 @@ import torch.distributed as dist  # noqa: E402
 import torch.multiprocessing as mp  # noqa: E402
 
 BF16, FP32 = torch.bfloat16, torch.float32
-LEGS = ("lifetime", "forms", "layout", "config", "mode", "diverge", "caches", "plans")
+LEGS = ("lifetime", "forms", "layout", "config", "mode", "diverge", "caches", "plans", "skew")
 
 
 def _bits(t):
@@ -431,6 +435,35 @@ def _leg_plans(ce, mk, world, group, dev, fails):
             fails.append("plans: first call after release_group differs from the NCCL path")
     else:
         fails.append("plans: no release_group")
+
+
+def _leg_skew(ce, mk, world, group, dev, fails):
+    from pik import allreduce as ar
+    from pik.linear import row_parallel_linear, row_parallel_linear_rs
+
+    rank = dist.get_rank(group)
+    small, big, other = mk(4096, 2048, 4096, 600, True), mk(8192, 2048, 4096, 601, True), mk(4096, 2048, 4096, 602, False)
+
+    def site(c):
+        fn = row_parallel_linear_rs if c.rs else row_parallel_linear
+        n0 = ce.COUNTS["sites"]
+        got = fn(c.xs, c.ws, plan=c.plan, tp_size=world, tp_rank=rank, k_full=c.K, group=group, out_dtype=BF16)
+        torch.cuda.synchronize()
+        return got, ce.COUNTS["sites"] - n0
+
+    def expect(what, c, fused):
+        got, used = site(c)
+        _check(fails, f"skew: {what}", got, c)
+        if used != fused:
+            fails.append(f"skew: {what}: {used} fused launches, expected {fused}")
+
+    expect("before the skew", small, 1)
+    if rank == world - 1:
+        ar._RENDEZVOUS[0] += 1              # as after a setup with a subgroup the other ranks are not in
+    for again in (0, 1):
+        expect(f"growth refused (call {again})", big, 0)
+        expect(f"a shape that fits the old buffers (call {again})", small, 1)
+        expect(f"the other form's first setup refused (call {again})", other, 0)
 
 
 def _worker(rank, world, port, leg, out_q):

@@ -362,6 +362,7 @@ class _State:
         self.retired: list = []     # earlier buffer sets a graph captured: alive as long as the state
         self.graph_owned: list = [] # host-built per-shape tensors (piece-order permutations) a graph captured
         self.grows = 0
+        self.refused = False        # a setup of this state was refused for a setup skew, on every rank of the group
         from isoexec.ops.mm.mm_sm90._extension import extension
 
         self.ext = extension()
@@ -392,7 +393,10 @@ class _State:
                 self.gf_p, self._handles)
 
     def ensure(self, need: dict):
-        """Collective (every rank of the group, same ``need``: the shape is rank-uniform), never under capture."""
+        """Collective (every rank of the group, same ``need``: the shape is rank-uniform), never under capture.
+
+        ``SymmetricSetupSkew`` (raised on every rank alike) leaves the state as it was: the new areas replace the old
+        ones only after the last rendezvous, so the shapes that already fit keep matching buffers on every rank."""
         if self.fits(need):
             return
         from torch.distributed import _symmetric_memory as symm_mem
@@ -400,6 +404,7 @@ class _State:
 
         torch.cuda.synchronize(self.device)
         W = self.W
+        retire = False
         if self.cap:
             # One collective BEFORE anything is released. It completes only after every rank passed the synchronize
             # above, i.e. after every rank's K2 of the previous call: until then a slower peer may still gather from
@@ -408,26 +413,28 @@ class _State:
             # rank's graph holds these buffers -> every rank keeps its own (a replay pushes into the peers').
             f = torch.tensor([int(self.captured)], dtype=torch.int32, device=self.device)
             dist.all_reduce(f, op=dist.ReduceOp.MAX, group=self.group)
-            if int(f.item()):
-                self.retired.append(self._buffers())
-                mib = sum(t.numel() * t.element_size() for t in self._buffers()[:6]) / 2**20
-                print(f"[ISOEXEC-PIK] rp_chunk ({'rs' if self.rs else 'ar'}) grows after a CUDA graph captured its "
-                      f"buffers: {mib:.1f} MiB retired for the graph's lifetime (total retired sets "
-                      f"{len(self.retired)}); size the site before capture to avoid this", flush=True)
+            retire = bool(int(f.item()))
         c = {k: max(v, self.cap.get(k, 0)) for k, v in need.items()}
+        recv = symm_mem.empty((c["recv"],), dtype=torch.float32, device=self.device)
+        T = symm_mem.empty((c["T"],), dtype=torch.bfloat16, device=self.device)
+        pf = symm_mem.empty((c["pf"],), dtype=torch.int32, device=self.device)
+        gf = symm_mem.empty((c["gf"],), dtype=torch.int32, device=self.device)
+        pf.zero_()
+        gf.zero_()
+        hR = rendezvous(recv, self.group, site="pik.rp_chunk.recv")
+        hT = rendezvous(T, self.group, site="pik.rp_chunk.roots")
+        hP = rendezvous(pf, self.group, site="pik.rp_chunk.pflag")
+        hG = rendezvous(gf, self.group, site="pik.rp_chunk.gflag")
+        if retire:
+            self.retired.append(self._buffers())
+            mib = sum(t.numel() * t.element_size() for t in self._buffers()[:6]) / 2**20
+            print(f"[ISOEXEC-PIK] rp_chunk ({'rs' if self.rs else 'ar'}) grows after a CUDA graph captured its "
+                  f"buffers: {mib:.1f} MiB retired for the graph's lifetime (total retired sets "
+                  f"{len(self.retired)}); size the site before capture to avoid this", flush=True)
+        self.recv, self.T, self.pf, self.gf = recv, T, pf, gf
+        self._handles = (hR, hT, hP, hG)
         self.node = torch.empty((c["node"],), dtype=torch.float32, device=self.device)
         self.cnt = torch.zeros((c["cnt"],), dtype=torch.int32, device=self.device)
-        self.recv = symm_mem.empty((c["recv"],), dtype=torch.float32, device=self.device)
-        self.T = symm_mem.empty((c["T"],), dtype=torch.bfloat16, device=self.device)
-        self.pf = symm_mem.empty((c["pf"],), dtype=torch.int32, device=self.device)
-        self.gf = symm_mem.empty((c["gf"],), dtype=torch.int32, device=self.device)
-        self.pf.zero_()
-        self.gf.zero_()
-        hR = rendezvous(self.recv, self.group, site="pik.rp_chunk.recv")
-        hT = rendezvous(self.T, self.group, site="pik.rp_chunk.roots")
-        hP = rendezvous(self.pf, self.group, site="pik.rp_chunk.pflag")
-        hG = rendezvous(self.gf, self.group, site="pik.rp_chunk.gflag")
-        self._handles = (hR, hT, hP, hG)
         self.recv_p = [hR.get_buffer(p, (c["recv"],), torch.float32).data_ptr() for p in range(W)]
         self.T_p = [hT.get_buffer(p, (c["T"],), torch.bfloat16).data_ptr() for p in range(W)]
         self.pf_p = [hP.get_buffer(p, (c["pf"],), torch.int32).data_ptr() for p in range(W)]
@@ -465,13 +472,18 @@ _FAST_CAP = 256
 
 def release_group(group) -> None:
     """Drop every state and cache of the site for ``group``: its buffers (retired sets included), per-shape caches
-    and strong references to the group, and the reduce-scatter plan memo's entries (allreduce.release_group). Call
-    on every rank before the group is destroyed; a graph that captured one of its launches must be gone first. The
-    group's agreement (keyed by its ranks) stays: a group rebuilt with the same ranks needs no new collective."""
+    and strong references to the group, the copy-engine overlap's (ce_overlap.release_group) and the reduce-scatter
+    plan memo's entries (allreduce.release_group). Call on every rank before the group is destroyed; a graph that
+    captured one of its launches must be gone first. The group's agreement (keyed by its ranks) stays: a group rebuilt
+    with the same ranks needs no new collective."""
     from . import allreduce as _ar
+    from . import ce_overlap as _ce
+    from . import lane as _lane
 
     _ar.release_group(group)
+    _ce.release_group(group)
     gid = id(group)
+    _lane._KEYS.pop(gid, None)
     for k in [k for k in _STATES if k[0] == gid]:
         del _STATES[k]
     for k in [k for k in _FAST if k[0] == gid]:
@@ -540,9 +552,10 @@ def row_parallel_rs(x2, w, *, plan, tp_size, group, out_dtype, mode: int = 0):
 
 
 #: Steady-state calls: (group, device, M, N, K_local, W, rs, m, bf16 leaves, dtypes) -> (state, prep) of an admitted shape,
-#: filled by the first call that launched it. A hit skips the env reads, the WINS / serial decisions, the prep
-#: lookup and the buffer fit check (buffers only grow, so a shape that fit once still fits). The knobs
-#: (ISOEXEC_PIK_CHUNK*) are read once per shape: they are process constants, agreed across the group on first use.
+#: filled by the first call that launched it, or False for a shape the agreed knobs leave to the next site. A hit
+#: skips the env reads, the WINS / serial decisions, the prep lookup and the buffer fit check (buffers only grow, so
+#: a shape that fit once still fits). The knobs (ISOEXEC_PIK_CHUNK*) are read once per shape: they are process
+#: constants, agreed across the group on first use.
 _FAST = _LRU(_FAST_CAP)
 
 
@@ -619,15 +632,19 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
          auto / force / off, TP list, M floor, every knob including ISOEXEC_PIK_CHUNK_CONFIG, the WINS tables, SM90,
          SM count, P2P) and raises ``ConfigDiverged`` on every rank when a knob or table differs. Only after it are
          the knobs read locally (M floor, TP list, wins, serial form, node plan);
-      3. the shape and dtypes (rank-uniform), the buffer capacity (grown collectively: the same on every rank) and
-         whether the stream is capturing (every rank captures the same graph).
+      3. the shape and dtypes (rank-uniform), the buffer capacity (grown collectively: the same on every rank; a
+         growth refused for a setup skew is refused on every rank) and whether the stream is capturing (every rank
+         captures the same graph).
     Memory layout never decides: a strided operand is copied (``_launch``), the same bits."""
     M = x2.shape[0]
     dev = x2.device
     if bias is not None or out_dtype is not torch.bfloat16:
         return None
-    fast = _FAST.get((id(group), dev.index, M, w.shape[0], x2.shape[1], tp_size, rs,
-                      plan.leaves_per_rank(tp_size), plan.bf16_leaves, x2.dtype, w.dtype))
+    fkey = (id(group), dev.index, M, w.shape[0], x2.shape[1], tp_size, rs, plan.leaves_per_rank(tp_size),
+            plan.bf16_leaves, x2.dtype, w.dtype)
+    fast = _FAST.get(fkey)
+    if fast is False:
+        return None
     if fast is not None:
         st, prep = fast
         if st.poisoned:
@@ -645,9 +662,9 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
         return None
     if not ok:
         return None
-    if M < _env_int(ENV_MIN_M, 2048) or tp_size not in _tps():
-        return None
-    if not wins(tp_size, M, w.shape[0], x2.shape[1] * tp_size, rs):
+    if (M < _env_int(ENV_MIN_M, 2048) or tp_size not in _tps()
+            or not wins(tp_size, M, w.shape[0], x2.shape[1] * tp_size, rs)):
+        _FAST.put(fkey, False)  # the agreed knobs and tables leave this shape to the next site, every call
         return None
     poison = _POISON.get((id(group), dev.index))
     if poison is not None and poison[0]:
@@ -676,7 +693,16 @@ def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype, mode: int = 0,
         if capturing:
             _declined("buffers too small inside a capture (run the shape eagerly first)", M, N, rs)
             return None
-        st.ensure(need)
+        if not st.refused:
+            from isoexec.ops.collectives.symm_setup import SymmetricSetupSkew
+
+            try:
+                st.ensure(need)
+            except SymmetricSetupSkew:      # raised on every rank of the group: all decline together, now and later
+                st.refused = True
+        if st.refused:
+            _declined("symmetric setup refused for a setup skew, on every rank of the group", M, N, rs)
+            return None
     out = _launch(st, prep, x2, w, rs, mode)
-    _FAST.put((id(group), dev.index, M, N, kl, tp_size, rs, m, plan.bf16_leaves, x2.dtype, w.dtype), (st, prep))
+    _FAST.put(fkey, (st, prep))
     return out

@@ -106,5 +106,8 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves: int = 8, compact_root: bo
 
 #: A consumer must opt in to anything; nothing here is inferred from a tensor's dtype.
 expert_mlp.supports_compact_root = False
+#: Every size is a function of the input shapes: ``ops.route`` allocates tiles at a host-known bound and leaves the
+#: live count in ``plan.total`` on the device.
+expert_mlp.graph_capturable = True
 
 __all__ = ["ACT", "EAGER_SHARED_IMPL", "FC1_GLU_ACT", "IMPL", "SHARED_IMPL", "expert_mlp", "stats"]

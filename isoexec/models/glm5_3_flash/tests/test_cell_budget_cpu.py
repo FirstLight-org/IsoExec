@@ -39,7 +39,7 @@ def test_the_cell_that_exhausted_the_card_is_refused_and_the_two_that_passed_are
     fault = budget.engine_cell(4, 1, "fp8")
     assert fault.id == "engine-fp8-4-1"
     v = budget.verdict(fault, X6)
-    assert not v["fits"] and v["reason"].startswith("GLM_CELL_OVER_BUDGET: cell engine-fp8-4-1 on glm53_x6_fp8")
+    assert not v["fits"] and v["reason"].startswith(f"GLM_CELL_OVER_BUDGET: cell engine-fp8-4-1 on {X6.name} ")
     # the estimate is the fault's own arithmetic: 63 GiB of masters and registered operands, the oracle's and
     # four ranks' operand copies of 21 GiB each
     parts = v["parts"]

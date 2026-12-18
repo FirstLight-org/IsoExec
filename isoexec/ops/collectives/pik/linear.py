@@ -41,8 +41,9 @@ def row_parallel_linear(
         if y is not None:
             return y.reshape(*lead, -1)
 
-    if tp_size > 1 and x2.shape[0] >= _ce._MIN_M[0] and not torch.cuda.is_current_stream_capturing():
-        # Large M: the reduction overlapped behind the producer GEMM on copy engines (pik/ce_overlap.py);
+    if tp_size > 1:
+        # Large M, eager: the reduction overlapped behind the producer GEMM on copy engines (pik/ce_overlap.py; it reads
+        # its M floor, a per-rank setting, only after the group agreed on it);
         # None = not applicable here (agreed per group) -> the owner site below, same bits.
         y = _ce.row_parallel(x2, w, plan=plan, tp_size=tp_size, group=group, bias=bias, out_dtype=out_dtype)
         if y is not None:

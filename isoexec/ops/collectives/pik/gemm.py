@@ -1012,6 +1012,29 @@ def ti_gemm(
     return _dispatch(x, w, out, leaf_k, m_leaves, sched, plan.leaf_dtype)
 
 
+def node_launch_for(x, w, out, *, plan: ReductionPlan, tp_size: int):
+    """What ``ti_gemm`` settled on for this call's FP32 node: the one sm90 launch, for ``run_node_launch``, or the
+    schedule's name (``ti_gemm(schedule=...)``) when another schedule or a two-launch plan serves the shape. Pure in
+    the shapes, dtypes and strides once the schedule of the shape is decided (call it after ``ti_gemm``, outside a
+    capture). None: not an FP32 node on Hopper."""
+    if plan.leaf_dtype != torch.float32 or out.dtype != torch.float32 or x.shape[0] == 0 or not _is_sm90(x.device):
+        return None
+    k_local, m = x.shape[1], plan.leaves_per_rank(tp_size)
+    sched = _pick_schedule(x, w, out, k_local // m, m, plan.leaf_dtype)
+    if sched != "sm90seg":
+        return sched
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    launch = sm90.node_launch(x.shape[0], w.shape[0], m, k_local, plan.leaf_dtype)
+    return sched if launch is None else (*launch, sm90.stash_for(sm90.config_names()[launch[0]], x.device))
+
+
+def run_node_launch(launch, x, w, out) -> None:
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    sm90.run_node(launch, x, w, out)
+
+
 # bf16-leaf wire for the owner all-reduce: the m leaves themselves, not their fold. On Hopper one launch of the
 # sm90 segment-tree GEMM in leaf mode writes all m planes (each one ascending chain over its leaf_k slice,
 # rounded once to bf16 -- the leaves every schedule's fold consumes). Elsewhere, the per-leaf Triton loop.

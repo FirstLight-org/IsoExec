@@ -164,6 +164,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
         print(f"GATHER VOCAB RESULT world={world}: {int(t[1] - t[0])}/{int(t[1])} checks "
               f"({'PASS' if ok else 'FAIL'})", flush=True)
     dist.barrier()
+    del graph, graph2  # NCCL waits for graphs that captured its collectives before it frees a communicator
     dist.destroy_process_group()
     if int(t[0]):
         sys.exit(1)

@@ -22,11 +22,13 @@ class Battery:
     argv: tuple[str, ...] = ()
     timeout_s: int = 900
     extra_env: dict = field(default_factory=dict)
+    #: The one device arch (``core.arch`` tag) whose kernels the claim is about; "" when any GPU can witness it.
+    arch: str = ""
 
     def command(self) -> list[str]:
         target = str(_REPO_ROOT / self.path)
         if self.mode == "pytest":
-            return [sys.executable, "-m", "pytest", target, "-q"] + list(self.argv)
+            return [sys.executable, "-m", "pytest", target, "-q", "-rs"] + list(self.argv)
         return [sys.executable, target] + list(self.argv)
 
 
@@ -36,6 +38,7 @@ BATTERIES: tuple[Battery, ...] = (
         "CP=2 trainer seams on one SM100 GPU (two Gloo ranks): the gqa_sm100 core's CP form and GDN's "
         "head-wise region give every local row and gradient the CP=1 bits.",
         mode="pytest",
+        arch="sm100",
     ),
     Battery(
         "isoexec/runtimes/vllm/tests/weights_sleep_gpu.py",
@@ -49,12 +52,20 @@ BATTERIES: tuple[Battery, ...] = (
         "staged wake (weights, then kv_cache) it is mapped again and captures and restores exactly (1 GPU).",
     ),
     Battery(
+        "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py",
+        "GDN slot-map growth at vLLM's cache initialization on its real CuMem pool: the grown map keeps its rows and "
+        "the weights tag, CUDA graphs captured over it replay exactly after a level-1 sleep at an unchanged address, "
+        "and growth after finalization is refused (1 GPU).",
+    ),
+    Battery(
         "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         "SM100 router selection, canonical combine order, expert segment-tree invariance, and float64 accuracy.",
+        arch="sm100",
     ),
     Battery(
         "isoexec/ops/mm/mm_sm100/tests/mm_sm100_battery_gpu.py",
         "SM100 fixed-segment GEMM accuracy and bitwise invariance across execution plans and batch composition.",
+        arch="sm100",
     ),
     Battery(
         "isoexec/ops/attention/tests/eager_no_runtime_gpu.py",
@@ -126,12 +137,14 @@ BATTERIES: tuple[Battery, ...] = (
         "SM90 MoE: engine decode FC1 (weight as the wgmma A operand) equals trainer FC1 (activations as A) bit for "
         "bit on the production kernels with a wide exponent spread (one H100).",
         mode="pytest",
+        arch="sm90",
     ),
     Battery(
         "isoexec/ops/moe/moe_sm90/tests/window_routes_gpu.py",
         "SM90 MoE: the windowed route plan, the SUB=2 compact-root FC2 and the in-place single-leaf node each equal "
         "the path they replaced, bitwise (one H100).",
         mode="pytest",
+        arch="sm90",
     ),
     Battery(
         "isoexec/ops/moe/tests/router_modes_gpu.py",
@@ -140,12 +153,14 @@ BATTERIES: tuple[Battery, ...] = (
         "and Megatron's checkpoint forward and re-forward, at M = 64, 1024, 1025, 4096 (one H100).",
         mode="pytest",
         timeout_s=1800,
+        arch="sm90",
     ),
     Battery(
         "isoexec/ops/moe/router_sm100/tests/router_relations_gpu.py",
         "SM100 fused routers: select-only and fused tables equal the torch program bit for bit, invariant "
         "to batch, ownership point and graph replay; the backward equals its reference op for op.",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_post_down_mega_gpu.py",
@@ -153,6 +168,7 @@ BATTERIES: tuple[Battery, ...] = (
         "(per-expert BF16 MLP roots, FP32 slot fold weighted after the down projection, shared expert last, one BF16 "
         "rounding) bit for bit at 1/8/32/128 rows, eager and in CUDA-graph replays with changed rows and routes.",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_direct_slots_gpu.py",
@@ -160,6 +176,7 @@ BATTERIES: tuple[Battery, ...] = (
         "for bit at 1-15 tokens under declarations 37 and 211, eager and in CUDA-graph replays that change rows, "
         "routes, scores and weight rows in place (one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_direct_slot_fold_stress_gpu.py",
@@ -167,6 +184,7 @@ BATTERIES: tuple[Battery, ...] = (
         "64 rounds of two CUDA graphs (1 and 7 rows) replayed on independent streams with changing inputs and expert "
         "ids (one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_direct_slot_refresh_gpu.py",
@@ -175,6 +193,7 @@ BATTERIES: tuple[Battery, ...] = (
         "and named expert weights are replaced and re-prepared, and then replays the new weights' bits; pooled eager "
         "calls match too (declarations 37 and 211, one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_mega_serving_gpu.py",
@@ -182,6 +201,7 @@ BATTERIES: tuple[Battery, ...] = (
         "ungrouped oracle bit for bit, and graphs captured before an in-place and a fresh-storage weight update "
         "(persistent.refresh) replay the updated weights' bits without moving the persistent buffers (one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/prefix_cache_engine_gpu.py",
@@ -301,9 +321,6 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/runtimes/megatron/tests/grad_kernels_gpu.py": (
         "needs a live megatron.core plus a built model; belongs to the trainer gate, not a unit run"
     ),
-    "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py": (
-        "needs a built vLLM engine and its cumem allocator; belongs to the engine gate"
-    ),
     "isoexec/models/deepseek_v4_1_flash/tests/prefix_cache_engine_gpu.py": (
         "builds vLLM engines (nine starts, each in a child process) from a DeepSeek V4.1 checkpoint named by "
         "ISOEXEC_TEST_V41_MODEL_PATH, which no CPU-lane run provides; without it its pytest cases skip and exit 0, "
@@ -397,3 +414,4 @@ def test_manifest_entries_are_distinct_and_present():
     for battery in BATTERIES:
         assert (_REPO_ROOT / battery.path).is_file(), battery.path
         assert battery.claim.strip(), f"{battery.path} names no claim"
+        assert battery.arch in ("", "sm90", "sm100"), f"{battery.path} names an unknown arch {battery.arch!r}"

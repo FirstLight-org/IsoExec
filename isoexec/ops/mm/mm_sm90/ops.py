@@ -516,6 +516,15 @@ def node_launch(M: int, N: int, m: int, K: int, leaf_dtype: torch.dtype = torch.
             leaf_dtype is torch.bfloat16 and m > 1, swz, ras)
 
 
+def run_node(launch, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    """``leaf_node`` of a resolved launch: ``(*node_launch(...), stash_for(...))`` of these operands' shape."""
+    cid, seg_tiles, round_leaf, swizzle, raster, stash = launch
+    M, K = x.shape
+    N = w.shape[0]
+    extension().run(cid, x, w, out, M, N, K, 1, N, K, K, M * N, seg_tiles, round_leaf, _SM_LIMIT, swizzle, raster,
+                    stash)
+
+
 def rp_overlap(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, launch, *, S: torch.Tensor, bounds: list, rows_c: int,
                W: int, rank: int, slots: int, R_own: int, R_peer: list, T_own: int, T_peer: list, flags: list,
                ctr: torch.Tensor, comm: int, rs: int, ag: int, fold_blocks: int = 0) -> torch.Tensor:

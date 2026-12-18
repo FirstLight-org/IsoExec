@@ -7,7 +7,6 @@ from omegaconf import OmegaConf
 
 from isoexec.checks import Refusal
 from isoexec.integrations.verl import config as iso_config
-from isoexec.integrations.verl.trainer import validate_multistep_trainer_config, verify_optimizer_steps
 
 
 def _write(root, rank, steps):
@@ -19,7 +18,10 @@ def _write(root, rank, steps):
                                      "changed": True}) + "\n")
 
 
+@pytest.mark.usefixtures("verl")
 def test_two_updates_per_step_are_counted_per_window(tmp_path):
+    from isoexec.integrations.verl.trainer import verify_optimizer_steps
+
     for rank in range(4):
         _write(tmp_path, rank, [1, 2, 3, 4])
     assert verify_optimizer_steps(tmp_path, 4, 1, 2)["updates"] == 2
@@ -28,7 +30,10 @@ def test_two_updates_per_step_are_counted_per_window(tmp_path):
         verify_optimizer_steps(tmp_path, 4, 5, 6)
 
 
+@pytest.mark.usefixtures("verl")
 def test_a_missing_rank_update_is_refused(tmp_path):
+    from isoexec.integrations.verl.trainer import verify_optimizer_steps
+
     for rank in range(3):
         _write(tmp_path, rank, [1, 2])
     _write(tmp_path, 3, [1])
@@ -70,7 +75,10 @@ def _trainer_config(**overrides):
     return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
 
 
+@pytest.mark.usefixtures("verl")
 def test_validator_admits_several_updates_per_step_and_refuses_checkpointing():
+    from isoexec.integrations.verl.trainer import validate_multistep_trainer_config
+
     validate_multistep_trainer_config(_trainer_config())
     with pytest.raises(ValueError):
         validate_multistep_trainer_config(_trainer_config(trainer={"save_freq": 10}))
@@ -78,8 +86,9 @@ def test_validator_admits_several_updates_per_step_and_refuses_checkpointing():
         validate_multistep_trainer_config(_trainer_config(actor_rollout_ref={"actor": {"ppo_mini_batch_size": 48}}))
 
 
+@pytest.mark.usefixtures("verl")
 def test_mismatch_policy_defaults_to_refuse_and_admits_record():
-    from isoexec.integrations.verl.trainer import mismatch_policy
+    from isoexec.integrations.verl.trainer import mismatch_policy, validate_multistep_trainer_config
 
     assert mismatch_policy(_trainer_config()) == "refuse"
     recording = _trainer_config(isoexec={"on_mismatch": "record"})
@@ -89,6 +98,7 @@ def test_mismatch_policy_defaults_to_refuse_and_admits_record():
         validate_multistep_trainer_config(_trainer_config(isoexec={"on_mismatch": "ignore"}))
 
 
+@pytest.mark.usefixtures("verl")
 def test_sampled_agreement_counts_bit_patterns():
     import torch
 

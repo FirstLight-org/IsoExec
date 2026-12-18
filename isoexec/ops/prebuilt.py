@@ -307,6 +307,19 @@ def _csrc_root(source: Path) -> Path:
     return source.resolve().parent
 
 
+def _env_include_trees() -> list[tuple[Path, str]]:
+    """The include directories ``INCLUDE_PATH_ENV`` adds, with their path-free labels: one outside every known root
+    is named by its variable, as its bytes join the key and its location must not."""
+    out = []
+    for var in INCLUDE_PATH_ENV:
+        items = [Path(item) for item in os.environ.get(var, "").split(os.pathsep) if item]
+        dirs = [item / "include" if var.startswith("CUDNN") else item for item in items]
+        for i, tree in enumerate(d.resolve() for d in dirs if d.is_dir()):
+            label = _label(tree)
+            out.append((tree, f"<env>/{var}[{i}]" if label.startswith("<abs>") else label))
+    return out
+
+
 def extension_inputs(name: str, sources: Sequence[str], *, extra_include_paths: Sequence[str] = (),
                      extra_cflags: Sequence[str] = (), extra_ldflags: Sequence[str] = (),
                      extra_cuda_cflags: Sequence[str] = (), with_cuda: bool | None = None,
@@ -322,16 +335,9 @@ def extension_inputs(name: str, sources: Sequence[str], *, extra_include_paths: 
     for extra in extra_trees:
         if Path(extra).is_dir():
             trees.append(Path(extra).resolve())
-    for var in INCLUDE_PATH_ENV:                   # include directories the environment adds, by content
-        for item in filter(None, os.environ.get(var, "").split(os.pathsep)):
-            base = Path(item) / "include" if var.startswith("CUDNN") else Path(item)
-            if base.is_dir():
-                trees.append(base.resolve())
-    seen, ordered = set(), []
-    for tree in trees:
-        if str(tree) not in seen:
-            seen.add(str(tree))
-            ordered.append(tree)
+    labelled: dict[Path, str] = {}                 # in include order; the first label of a tree wins
+    for tree, label in [(t, _label(t)) for t in trees] + _env_include_trees():
+        labelled.setdefault(tree, label)
     return {
         "schema": SCHEMA,
         "name": name,
@@ -343,7 +349,7 @@ def extension_inputs(name: str, sources: Sequence[str], *, extra_include_paths: 
         "ldflags": [_normalize(f) for f in extra_ldflags],
         "include_paths": [_label(Path(p)) for p in extra_include_paths],
         "sources": [[_label(Path(s)), _file_digest(str(Path(s).resolve()))] for s in sources],
-        "trees": [[_label(t), *_tree_digest(str(t))] for t in ordered],
+        "trees": [[label, *_tree_digest(str(t))] for t, label in labelled.items()],
     }
 
 
@@ -448,6 +454,7 @@ def _classify_dependencies(build_directory: str, inputs: dict, sources: Sequence
 
     covered = [str(PACKAGE_ROOT / t[0][len("<isoexec>/"):]) for t in inputs["trees"] if t[0].startswith("<isoexec>/")]
     covered += [str(Path(p).resolve()) for p in sources]
+    covered += [str(tree) for tree, _ in _env_include_trees()]
     toolchain_dirs = [os.path.realpath(os.path.dirname(torch.__file__)),
                       os.path.realpath(sysconfig.get_paths()["include"]), *_system_include_dirs()]
     tree_labels = [t[0] for t in inputs["trees"]]
@@ -522,6 +529,15 @@ def _publish(name: str, key: str, inputs: dict, module, build_directory: str | N
         print(f"[isoexec-prebuilt] {name}: not published to {folder} ({exc})", file=sys.stderr, flush=True)
 
 
+def _refuse_compiler_without_format(name: str, exc: RuntimeError) -> None:
+    """Say which compiler to use when a build failed because the host one has no C++20 ``<format>``."""
+    if re.search(r"\bformat\b.*(No such file|file not found)", str(exc)):
+        cxx = os.environ.get("CXX", "c++")
+        raise RuntimeError(
+            f"error: {name} needs a host compiler with the C++20 <format> header (GCC 13 or newer), and {cxx} "
+            f"[{_compiler_version(cxx)}] has none; set CXX to one that has it, e.g. CXX=g++-13") from exc
+
+
 def load_extension(*, name: str, sources: Sequence[str], build_directory: str | None = None,
                    extra_include_paths: Sequence[str] = (), extra_cflags: Sequence[str] = (),
                    extra_ldflags: Sequence[str] = (), extra_cuda_cflags: Sequence[str] = (),
@@ -577,7 +593,11 @@ def load_extension(*, name: str, sources: Sequence[str], build_directory: str | 
         kwargs["with_cuda"] = with_cuda
     if not is_python_module:
         kwargs["is_python_module"] = False
-    module = cpp_extension.load(**kwargs)
+    try:
+        module = cpp_extension.load(**kwargs)
+    except RuntimeError as exc:
+        _refuse_compiler_without_format(name, exc)
+        raise
     seconds = time.monotonic() - start
     load_timers.add("ext.build", seconds)
     built = module if isinstance(module, str) else getattr(module, "__file__", "") or ""

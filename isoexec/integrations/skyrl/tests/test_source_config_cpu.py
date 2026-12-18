@@ -592,22 +592,17 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
         assert (args.tensor_parallel_size, args.pipeline_parallel_size, args.data_parallel_size) == (2, 4, 1)
         assert cfg.trainer.policy.megatron_config.pipeline_model_parallel_size == 2
         assert engine.num_engines == 2 and args.worker_extension_cls == framework_extension
-        # A single-file source keeps exact weight selection while native config
-        # and tokenizer APIs receive its containing directory.
+        # A single weight file is not a checkpoint for SkyRL, which loads configs and tokenizers from model.path
+        # itself: the driver refuses it (config.resolve; test_config_cpu.test_a_weight_file_is_not_a_checkpoint), in
+        # its absolute and its home-relative spelling, before anything more is fetched or configured.
         weight_file = snapshot / "selected.safetensors"
         blob_folder = tmp_path / "shared-bytes"
         blob_folder.mkdir()
         blob = _artifact_weights(blob_folder, "extensionless-blob")
         weight_file.symlink_to(blob)
         cfg.trainer.policy.model.path = str(weight_file)
-        resolve(cfg)
-        args.model, args.tokenizer = str(weight_file), None
-        configure_isoexec_vllm_engine(cfg, args)
-        assert args.model == args.tokenizer == str(snapshot)
-        assert args.served_model_name == [str(weight_file)]
-        assert args.additional_config["isoexec"]["checkpoint_path"] == str(weight_file)
-        assert "checkpoint_artifact" not in args.additional_config["isoexec"]
-        assert args.worker_extension_cls == framework_extension
+        with pytest.raises(ValueError, match="not a weight file"):
+            resolve(cfg)
         assert len(hub_calls) == 2
         with monkeypatch.context() as home_lookup:
             # Exercise tilde expansion without changing the process HOME.
@@ -615,13 +610,10 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
             home_lookup.setattr("os.path.expanduser", lambda path:
                                 str(tmp_path) if path == "~" else
                                 str(tmp_path) + path[1:] if path.startswith("~/") else original_expand(path))
-            relative = "~/" + weight_file.relative_to(tmp_path).as_posix()
-            cfg.trainer.policy.model.path = relative
-            resolve(cfg)
-            args.model = cfg.trainer.policy.model.path
-            configure_isoexec_vllm_engine(cfg, args)
-            assert cfg.trainer.policy.model.path == args.additional_config["isoexec"]["checkpoint_path"] == str(weight_file)
-            assert args.model == str(snapshot)
+            cfg.trainer.policy.model.path = "~/" + weight_file.relative_to(tmp_path).as_posix()
+            with pytest.raises(ValueError, match="not a weight file"):
+                resolve(cfg)
+        assert len(hub_calls) == 2
     finally:
         for name in tuple(sys.modules):
             if name == package.name or name.startswith(package.name + "."):

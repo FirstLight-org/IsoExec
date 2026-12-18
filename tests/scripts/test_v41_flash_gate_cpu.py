@@ -147,19 +147,41 @@ def test_cluster_checks_every_nodes_venv_checkpoint_tpu_and_host_ram():
         assert text in found, text
 
 
-def test_checkpoint_hashes_against_the_manifest_with_a_cache(tmp_path):
-    model, adam = tmp_path / "model", tmp_path / "adam"
+def checkpoint(tmp_path):
+    model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text("{}")
     (model / "a.safetensors").write_bytes(b"x" * 100)
     manifest = {p.name: [p.stat().st_size, rec.sha256_file(p)] for p in model.iterdir()}
-    first = rec.checkpoint_hashes(str(model), manifest, str(adam))
-    assert first["problems"] == [] and first["hashed"] == 2
-    again = rec.checkpoint_hashes(str(model), manifest, str(adam))
+    return model, lambda: rec.checkpoint_hashes(str(model), manifest, str(tmp_path / "adam"))
+
+
+DIFFERS = ["checkpoint file a.safetensors differs from the manifest (sha256)"]
+
+
+def test_checkpoint_hashes_against_the_manifest_with_a_cache(tmp_path):
+    import provenance
+
+    model, hashes = checkpoint(tmp_path)
+    time.sleep(provenance.SETTLED_NS / 1e9 + 0.1)                  # only files this old are cached
+    first = hashes()
+    assert first["problems"] == [] and (first["hashed"], first["cached"]) == (2, 0)
+    again = hashes()
     assert again["problems"] == [] and (again["hashed"], again["cached"]) == (0, 2)
-    (model / "a.safetensors").write_bytes(b"y" * 100)              # same size, new bytes: read again
-    assert rec.checkpoint_hashes(str(model), manifest, str(adam))["problems"] == [
-        "checkpoint file a.safetensors differs from the manifest (sha256)"]
+    old = (model / "a.safetensors").stat()
+    (model / "a.safetensors").write_bytes(b"y" * 100)              # same size and mtime, new bytes: read again
+    os.utime(model / "a.safetensors", ns=(old.st_atime_ns, old.st_mtime_ns))
+    changed = hashes()
+    assert changed["problems"] == DIFFERS and (changed["hashed"], changed["cached"]) == (1, 1)
+
+
+def test_checkpoint_hashes_see_a_rewrite_within_one_timestamp_tick(tmp_path):
+    model, hashes = checkpoint(tmp_path)
+    for _ in range(20):
+        (model / "a.safetensors").write_bytes(b"x" * 100)
+        assert hashes()["problems"] == []
+        (model / "a.safetensors").write_bytes(b"y" * 100)          # same size and, mostly, the same mtime and ctime
+        assert hashes()["problems"] == DIFFERS
 
 
 def tk(**kwargs):
