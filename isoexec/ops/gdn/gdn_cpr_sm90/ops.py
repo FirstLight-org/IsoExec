@@ -528,14 +528,16 @@ def choose_decode_split(num_seqs: int, hv: int, hk: int | None = None) -> int:
     return _heuristic_split(num_seqs, hv)
 
 
-def tune_decode_split(hv: int, hk: int, device=None, *, trials: int = 3) -> list:
+def tune_decode_split(hv: int, hk: int, device=None, *, trials: int = 3, max_seqs: int | None = None) -> list:
     """Measure every decode split at a grid of sequence counts and keep the fastest per count. Each trial times
     a whole 64-token cycle on synthetic records whose open chunks start at spread phases, so every count sees
     its share of chunk-closing steps (the boundary resync) as a ragged batch does; the best of ``trials`` cycles
     is kept. The cycle is a CUDA graph (as the engine replays decode), so host launch cost does not mask the
     kernels. Execution only: every split gives the same bits, so the choice may differ between devices or ranks.
     Runs once per (device, hv, hk), outside graph capture (pools call it when they bind).
-    ``ISOEXEC_GDN_CPR_DECODE_TUNE=0`` keeps the heuristic."""
+    ``max_seqs`` (the pool's capacity) caps the measured sequence counts, and with them the transient record pool
+    the measurement allocates (512 rows otherwise: 1.6 GiB at 24 value heads); a larger count takes the largest
+    measured count's split. ``ISOEXEC_GDN_CPR_DECODE_TUNE=0`` keeps the heuristic."""
     import os
 
     if os.environ.get("ISOEXEC_GDN_CPR_DECODE_TUNE", "1").lower() in ("0", "false", "no"):
@@ -546,8 +548,9 @@ def tune_decode_split(hv: int, hk: int, device=None, *, trials: int = 3) -> list
         return _SPLIT_TABLE[key]
     if torch.cuda.is_current_stream_capturing():
         return []
+    grid = _TUNE_NS if max_seqs is None else (tuple(n for n in _TUNE_NS if n <= max_seqs) or _TUNE_NS[:1])
     g = torch.Generator(device=dev).manual_seed(0)
-    n_top = _TUNE_NS[-1]
+    n_top = grid[-1]
     r = lambda *shape: (torch.randn(*shape, device=dev, generator=g, dtype=torch.float32) * 0.1).to(torch.bfloat16)
     q, k, v = r(n_top, hk, D), r(n_top, hk, D), r(n_top, hv, D)
     a, b = r(n_top, hv), r(n_top, hv)
@@ -559,7 +562,7 @@ def tune_decode_split(hv: int, hk: int, device=None, *, trials: int = 3) -> list
     out = torch.empty(n_top, hv, D, device=dev, dtype=torch.bfloat16)
     table = []
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    for n in _TUNE_NS:
+    for n in grid:
         slots = torch.arange(1, n + 1, device=dev, dtype=torch.int32)
         args = (q[:n], k[:n], v[:n], a[:n], b[:n], A_log, dt_bias, state, slots)
         graphs = {}

@@ -43,6 +43,12 @@ BATTERIES: tuple[Battery, ...] = (
         "sleep(2) + wake_up, and the pool is bitwise identical once Parameters are rewritten (1 GPU).",
     ),
     Battery(
+        "isoexec/runtimes/vllm/tests/cpr_slab_sleep_gpu.py",
+        "the CPR boundary store's slab on vLLM's real CuMem pool with every layer's arena declined: the slab is the "
+        "tagged allocation and installs the sleep hooks, sleep(2) releases it without a host copy, and after a "
+        "staged wake (weights, then kv_cache) it is mapped again and captures and restores exactly (1 GPU).",
+    ),
+    Battery(
         "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         "SM100 router selection, canonical combine order, expert segment-tree invariance, and float64 accuracy.",
     ),

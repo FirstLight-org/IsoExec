@@ -86,6 +86,12 @@ class CprSm90GDN(RecurrentGDN):
     #: Set by :meth:`DecodeGroup.add` (runtimes/vllm/_gdn.py groups one model's pools).
     decode_group: DecodeGroup | None = None
 
+    def _initial_ssm_state(self, rows, num_v_heads, head_v_dim, head_k_dim, device):
+        # The record pool below replaces the parent's fp32 state; allocating that state first (rows x Hv x 64 KiB,
+        # 404 MiB per layer at 27B TP2 x 256 seqs) and freeing it leaves one pool-sized hole per layer that the
+        # next layer's larger arena cannot reuse.
+        return torch.empty(0, dtype=torch.float32, device=device)
+
     def __init__(self, *, capacity: int, chunk_size: int, ssm_state=None, conv_state=None, **kw):
         if chunk_size != ops.C:
             raise ValueError(f"[isoexec-gdn] gdn_cpr_sm90 requires chunk_size={ops.C}, got {chunk_size}")
@@ -128,7 +134,7 @@ class CprSm90GDN(RecurrentGDN):
         self._row_pos: dict[int, int] = {}
         extension()   # compile at bind, never under CUDA-graph capture
         # measure the decode split per batch size once per process, before any graph captures a decode
-        ops.tune_decode_split(HV, self.num_k_heads, dev)
+        ops.tune_decode_split(HV, self.num_k_heads, dev, max_seqs=capacity)
         CPR_LAYERS.append(self)
 
     # -- shared-driver surface ------------------------------------------
@@ -259,8 +265,8 @@ def boundary_bytes() -> int:
     return int(layout["kb"])
 
 
-def capture_boundaries(layers, rows, positions):
-    return record_boundary.capture(layers, rows, positions, boundary_bytes=boundary_bytes, chunk_size=ops.C)
+def capture_boundaries(layers, rows, positions, out=None):
+    return record_boundary.capture(layers, rows, positions, boundary_bytes=boundary_bytes, chunk_size=ops.C, out=out)
 
 
 def install_boundaries(layers, rows, positions, checkpoints):
@@ -269,3 +275,6 @@ def install_boundaries(layers, rows, positions, checkpoints):
 
 CprSm90GDN.capture_boundaries = staticmethod(capture_boundaries)
 CprSm90GDN.install_boundaries = staticmethod(install_boundaries)
+#: The prefix-cache store may preallocate one slab of checkpoints for this family and capture straight into it.
+CprSm90GDN.boundary_bytes = staticmethod(boundary_bytes)
+CprSm90GDN.capture_writes_out = True
