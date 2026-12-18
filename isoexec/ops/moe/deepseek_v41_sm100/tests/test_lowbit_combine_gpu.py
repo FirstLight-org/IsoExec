@@ -3,10 +3,12 @@ slots, every slot order, strided tables and k in {1, 2, 4, 6, 8}."""
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.moe.deepseek_v41_sm100 import ep_lowbit
 from isoexec.ops.moe.deepseek_v41_sm100 import lowbit_reference as ref
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+sm100 = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 H = 512
 
@@ -42,6 +44,7 @@ def _case(T, k, seed):
     return ids, w, y, shared
 
 
+@sm100
 @pytest.mark.parametrize("k", [1, 2, 4, 6, 8])
 @pytest.mark.parametrize("T", [1, 9, 300])
 def test_kernel_is_the_combine_statement(T, k):

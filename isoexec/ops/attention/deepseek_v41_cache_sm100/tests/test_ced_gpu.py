@@ -19,11 +19,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ced, ops, paged
 from isoexec.ops.attention.deepseek_v41_cache_sm100._extension import extension
 from isoexec.ops.attention.deepseek_v41_cache_sm100.tests import _harness as h
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 MAXLEN = 512
 W = 128
 DEC = (4, 5, 6)

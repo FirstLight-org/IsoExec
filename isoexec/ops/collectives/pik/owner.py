@@ -32,6 +32,8 @@ from typing import Sequence
 import torch
 import torch.distributed as dist
 
+from .rp_chunk import _FAST_CAP, _LRU
+
 logger = logging.getLogger(__name__)
 
 ENV_ON = "ISOEXEC_PIK_OWNER_AR"
@@ -202,10 +204,18 @@ def grid_for(work_vecs: int, max_blocks: int) -> int:
 
 
 def _group_key(group):
+    from .lane import _KEYS
+
+    hit = _KEYS.get(id(group))
+    if hit is not None and hit[0] is group:
+        return hit[1]
     try:
-        return tuple(dist.get_process_group_ranks(group))
+        key = tuple(dist.get_process_group_ranks(group))
     except Exception:  # noqa: BLE001 -- default group, or an older torch
         return ("world", dist.get_world_size(group))
+    if group is not None:  # the default group may be re-created behind the same None
+        _KEYS[id(group)] = (group, key)
+    return key
 
 
 def _capturing() -> bool:
@@ -296,6 +306,7 @@ class _State:
         self.max_blocks = max_blocks
         self.p2p = p2p
         self.scope = None  # (group ranks, device), set by state()
+        self.nodes = _LRU(_FAST_CAP)  # producer launches of the shapes served so far (_produce)
 
 
 _STATES: dict = {}
@@ -639,13 +650,25 @@ def stage(st, planes: int, rows: int, cols: int, dtype: torch.dtype, device, slo
     return torch.empty((planes, rows, cols), dtype=dtype, device=device)
 
 
-def _produce(x2, w, staged, *, plan, planes, m_leaves, tp_size, tp_rank, k_full):
-    from .gemm import ti_gemm, ti_gemm_leaves
+def _produce(st, x2, w, staged, *, plan, planes, m_leaves, tp_size, tp_rank, k_full):
+    """This rank's wire planes. The node launch ``ti_gemm`` resolved for a shape is kept on the group's state: the
+    schedule and tile choices are pure in the key, and re-deriving them per call cost more host time than the launch."""
+    from .gemm import node_launch_for, run_node_launch, ti_gemm, ti_gemm_leaves
 
     if plan.bf16_leaves and planes == m_leaves:
         ti_gemm_leaves(x2, w, plan=plan, tp_size=tp_size, k_full=k_full, out=staged)
-    else:
-        ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=staged[0])
+        return
+    key = (x2.shape, w.shape, x2.stride(), w.stride(), x2.dtype, w.dtype, staged.dtype, plan.num_leaves,
+           plan.leaf_dtype, tp_size, k_full)
+    launch = st.nodes.get(key)
+    if type(launch) is tuple:
+        run_node_launch(launch, x2, w, staged[0])
+        return
+    ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=staged[0], schedule=launch)
+    if launch is None and not _capturing():  # inside a capture the schedule may be a stand-in for one not admitted yet
+        launch = node_launch_for(x2, w, staged[0], plan=plan, tp_size=tp_size)
+        if launch is not None:
+            st.nodes.put(key, launch)
 
 
 def row_parallel(x2, w, bias, *, plan, tp_size, tp_rank, k_full, group, out_dtype):
@@ -677,7 +700,7 @@ def row_parallel(x2, w, bias, *, plan, tp_size, tp_rank, k_full, group, out_dtyp
     else:
         _pipe.PIPE_COUNTS["serial_sites"] += 1
         staged = stage(st, planes, M, N, wdt, x2.device)
-        _produce(x2, w, staged, plan=plan, planes=planes, m_leaves=m_leaves, tp_size=tp_size, tp_rank=tp_rank,
+        _produce(st, x2, w, staged, plan=plan, planes=planes, m_leaves=m_leaves, tp_size=tp_size, tp_rank=tp_rank,
                  k_full=k_full)
         full = reduce_staged(staged, group, root, st)
     if bias is not None:
@@ -1044,10 +1067,11 @@ class RootHandoff:
     reduction with the norm fused (or, outside the fused domain, the plain reduction into the placeholder and
     then the bound unfused add+norm -- the same program). Anything else is a wiring error and raises."""
 
-    __slots__ = ("pending", "site")
+    __slots__ = ("pending", "site", "warm")
 
     def __init__(self, site: str = ""):
         self.pending = None
+        self.warm = False  # an eager call admitted this site's Lamport (and flat) classes: a capture may follow
         self.site = site
 
     def take(self, x):
@@ -1079,17 +1103,16 @@ def row_parallel_deferred(x2, w, bias, *, plan, tp_size, tp_rank, k_full, group,
     M, N = x2.shape[0], w.shape[0]
     if root != torch.bfloat16 or N % 256 or N * 2 > 48 * 1024:  # recipe-v1 lanes; one row in 48 KiB of smem
         return None
-    # mode 0 (larger than one generation) still defers: the add+norm half then runs the barrier reduction and
-    # the unfused add+norm (the same program), and an eager call of any size admits the Lamport branches.
+    # mode 0 (larger than one generation): the fused kernel cannot run. The ordinary site serves it (rp_chunk / flat,
+    # both faster than the barrier reduction this path would fall back to) and the norm runs unfused: the same
+    # program. Until the site is warm it still defers, so that an eager call of any size admits the branches.
     mode = _lamport_mode(cfg, cfg.bufs.world, M, N, planes, _ELT[wdt], 2)
-    from .gemm import ti_gemm, ti_gemm_leaves
-
-    m_leaves = plan.leaves_per_rank(tp_size)
+    if handoff.warm and (mode == 0 or (_capturing() and tp_size in _GRAPH_FLAT_TP
+                                       and flat_ready(st, M * N, planes, wdt, root))):
+        return None
     staged = stage(st, planes, M, N, wdt, x2.device)
-    if plan.bf16_leaves and planes == m_leaves:
-        ti_gemm_leaves(x2, w, plan=plan, tp_size=tp_size, k_full=k_full, out=staged)
-    else:
-        ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=staged[0])
+    _produce(st, x2, w, staged, plan=plan, planes=planes, m_leaves=plan.leaves_per_rank(tp_size), tp_size=tp_size,
+             tp_rank=tp_rank, k_full=k_full)
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
     handoff.pending = {"out": out, "staged": staged, "st": st, "cfg": cfg, "group": group, "mode": mode}
     LAMPORT_COUNTS["deferred"] += 1
@@ -1119,8 +1142,11 @@ def add_norm_deferred(x, residual, weight, eps, *, norm_mode: int, impl: str, un
         if not weight.is_contiguous() or weight.data_ptr() % 16:
             weight = weight.clone(memory_format=torch.contiguous_format)
     norm_args = (residual, weight, float(eps), norm_mode)
-    if fusable:
+    if fusable and not handoff.warm and not _capturing():
         _lamport_preadmit(cfg, st, staged, group, torch.bfloat16, ref_norm=unfused, norm_args=norm_args, impl=impl)
+        if cfg.bufs.world in _GRAPH_FLAT_TP:
+            _flat_preadmit(st, staged, group, torch.bfloat16)
+        handoff.warm = True
     if fusable and mode and _lamport_verdict(cfg, st, staged, group, torch.bfloat16, mode, ref_norm=unfused,
                                     norm_args=norm_args, impl=impl):
         h = torch.empty_like(x)
@@ -1175,6 +1201,10 @@ ENV_FLAT_AR_SKIP_KB = "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB"  # "lo:hi" in KB; "0:0
 # With unified roles flat AR is 1.05-1.55x of the fallback at every TP8 size (1-32 MB, same bench):
 # no default window. The mechanism stays for other GPUs / fabrics.
 _FLAT_AR_SKIP_BYTES: dict = {}
+# TP sizes at which a CAPTURED site runs the flat reduction and the unfused add+norm instead of the fused Lamport
+# kernel (speed only; same bits). A replayed graph pays no host time for the extra launch, and the flat kernel's
+# element ownership and multicast beat the row-owner protocol there.
+_GRAPH_FLAT_TP = frozenset({2, 4})
 FLAT_COUNTS = {"calls": 0, "tiles": 0, "rs_calls": 0, "admitted": 0, "rejected": 0, "capture_skips": 0,
                "oneshot": 0, "twoshot": 0, "rs_declined": 0, "ar_declined": 0, "buffers": 0, "copied": 0}
 
@@ -1225,6 +1255,7 @@ class _FlatCfg:
         self.want_mc = mc       # requested multicast bits; ``mc`` is what the group agreed once buffers exist
         self.world = self.rank = 0
         self.gen1 = -(-int(gen) // 16) * 16   # == _FlatBuffers.gen1: the plan needs no buffers
+        self.served = _LRU(_FAST_CAP)  # (staged shape, dtype, root dtype) -> launch plan of an admitted all-reduce
 
 
 def flat_state(st, group, device):
@@ -1454,6 +1485,17 @@ def flat_all_reduce(staged: torch.Tensor, group, root_dtype: torch.dtype, st=Non
     """``all_reduce`` of ``staged`` ([C, ...] wire planes, this rank's) by the flat kernel; returns the root shaped
     like one plane, or None when it does not apply (not p2p, off, refused, or unadmitted inside a capture)."""
     planes = staged.shape[0]
+    cfg = getattr(st, "flat", None)
+    plan = None
+    if cfg is not None and cfg.on and cfg.served:
+        plan = cfg.served.get((staged.shape, staged.dtype, root_dtype))
+    if plan is not None:  # served before: shape, agreed config, buffers and verdict are all settled
+        n, mode, tiles, ostride = plan
+        if out is None or out.dtype != root_dtype or not out.is_contiguous() or out.data_ptr() % 16 or out.numel() != n:
+            out = torch.empty(staged.shape[1:], dtype=root_dtype, device=staged.device)
+        _run_flat(cfg, _flat_operand(staged).data_ptr(), n, n, planes, staged.dtype, out, mode, tiles, ostride)
+        FLAT_COUNTS["calls"] += 1
+        return out.view(staged.shape[1:])
     flat = staged.reshape(planes, -1)
     n = flat.shape[1]
     if n == 0 or n % 8 or not flat.is_cuda:  # shape and device type: the same on every rank
@@ -1479,6 +1521,7 @@ def flat_all_reduce(staged: torch.Tensor, group, root_dtype: torch.dtype, st=Non
 
     if not _flat_verdict(key, run, lambda: legacy(flat, group, root_dtype).clone(), group, flat.device):
         return None
+    cfg.served.put((staged.shape, flat.dtype, root_dtype), (n, mode, tiles, ostride))
     if out is not None and (out.dtype != root_dtype or not out.is_contiguous() or out.data_ptr() % 16
                             or out.numel() != n):
         out = None
@@ -1524,6 +1567,28 @@ def flat_reduce_scatter(partial: torch.Tensor, group, root_dtype: torch.dtype, s
         return None
     FLAT_COUNTS["rs_calls"] += 1
     return run()
+
+
+def _flat_preadmit(st, staged, group, root_dtype) -> None:
+    """``_lamport_preadmit`` for the flat kernel's two all-reduce branches (eager only; rank-uniform likewise)."""
+    cfg = flat_state(st, group, staged.device)
+    if cfg is None:
+        return
+    planes, M, N = staged.shape
+    one = max(1, cfg.oneshot_bytes // (planes * N * staged.element_size()))
+    for m in (one, one + 1):
+        idx = torch.arange(m, device=staged.device) % M
+        flat_all_reduce(staged.index_select(1, idx).contiguous(), group, root_dtype, st=st)
+
+
+def flat_ready(st, n: int, planes: int, dtype, root_dtype) -> bool:
+    """Whether ``flat_all_reduce`` serves this call without a collective decision left to take: the group agreed on
+    the kernel, its buffers exist and the class is admitted. Rank-uniform: all three are group outcomes."""
+    cfg = getattr(st, "flat", None)
+    if cfg is None or not cfg.on or cfg.bufs is None or n % 8:
+        return False
+    mode = _flat_plan(cfg, cfg.world, n, planes, _ELT[dtype], _ELT[root_dtype], False)[0]
+    return bool(_ADMIT.get(_flat_key(cfg, cfg.world, planes, dtype, root_dtype, mode, False)))
 
 
 def flat_counts() -> dict:

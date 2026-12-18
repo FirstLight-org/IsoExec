@@ -6,32 +6,26 @@ from __future__ import annotations
 import importlib
 import json
 import pathlib
-import sys
 import types
 
 import pytest
 
-triton = pytest.importorskip("triton")
+from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
-_PIK = pathlib.Path(__file__).resolve().parents[1] / "pik"
+triton = pytest.importorskip("triton")
 
 
 def _mod(name: str):
-    """Import a pik submodule without running ``pik/__init__.py``, which asks for a CUDA device.
-
-    A namespace-package stub whose ``__path__`` is the vendored pik directory is registered as ``pik``
-    first, so the submodules' relative imports resolve normally and nothing touches the GPU.
-    """
-    if "pik" not in sys.modules or not hasattr(sys.modules["pik"], "__path__"):
-        stub = types.ModuleType("pik")
-        stub.__path__ = [str(_PIK)]  # type: ignore[attr-defined]
-        sys.modules.setdefault("pik", stub)
+    """Import a pik submodule of THE pik package (``ensure_pik``). Never register a stub as ``pik``: it would stay in
+    ``sys.modules`` for the files after this one, and the next ``ensure_pik`` then finds two different ``pik``."""
+    ensure_pik()
     # gemm.py builds its autotune space AT IMPORT (`@triton.autotune(configs=_configs())`), and
-    # `_configs` asks `arch.current()` which device this is. Pin it to Hopper for the CPU run; every
+    # `_configs` asks `arch.current()` which device this is. Pin it to Hopper for that import; every
     # assertion below feeds the arch's config LIST in explicitly, so the pin decides nothing.
     a = importlib.import_module("pik.arch")
-    a.current = lambda device=None: a.HOPPER  # type: ignore[assignment]
-    return importlib.import_module(f"pik.{name}")
+    with pytest.MonkeyPatch.context() as pin:
+        pin.setattr(a, "current", lambda device=None: a.HOPPER)
+        return importlib.import_module(f"pik.{name}")
 
 
 def _inject_exact(monkeypatch, gemm, available: bool):
@@ -744,7 +738,7 @@ def test_the_yield_memo_follows_the_table_in_use_and_the_tuner_times_where_the_p
     assert gemm._sm90_plan_yields(3072, N, K, 8, True) and (3072, N, K, 8, True) in gemm._PLAN_YIELDS[1]
     monkeypatch.setattr(gemm, "_sm90_table", lambda: {})      # another table object: the memo is not reused
     assert not gemm._sm90_plan_yields(3072, N, K, 8, True)
-    src = (_PIK / "tune_sm90_schedules.py").read_text()
+    src = pathlib.Path(gemm.__file__).with_name("tune_sm90_schedules.py").read_text()
     assert "return pg.sm90_table_timed_rows(mb)" in src and "M = bucket_rows(mb)" in src
 
 

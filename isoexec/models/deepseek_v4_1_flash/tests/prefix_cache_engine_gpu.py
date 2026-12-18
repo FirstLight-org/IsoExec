@@ -49,12 +49,14 @@ from pathlib import Path
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
+
 MODEL = os.environ.get("ISOEXEC_TEST_V41_MODEL_PATH", "")
 PACKAGE = "isoexec.models.deepseek_v4_1_flash"
 BLOCK, HASH_BLOCK, WINDOW = 128, 32, 128
 
 pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU"),
+    pytest.mark.skipif(live_device_arch() != "sm100", reason="requires an SM100 GPU"),
     pytest.mark.skipif(not (Path(MODEL) / "config.json").is_file(),
                        reason="set ISOEXEC_TEST_V41_MODEL_PATH to a DeepSeek V4.1 checkpoint"),
 ]

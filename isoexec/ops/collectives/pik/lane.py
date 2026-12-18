@@ -47,11 +47,20 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+_KEYS: dict = {}  # id(group) -> (group, ranks); the entry holds the handle, so its id is not reused while it stands
+
+
 def _group_key(group):
+    hit = _KEYS.get(id(group))
+    if hit is not None and hit[0] is group:
+        return hit[1]
     try:
-        return tuple(dist.get_process_group_ranks(group))
+        key = tuple(dist.get_process_group_ranks(group))
     except Exception:  # noqa: BLE001 -- default group, or an older torch
         return ("world", dist.get_world_size(group))
+    if group is not None:  # the default group may be re-created behind the same None
+        _KEYS[id(group)] = (group, key)
+    return key
 
 
 def _capturing() -> bool:

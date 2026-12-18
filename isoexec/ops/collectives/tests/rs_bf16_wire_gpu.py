@@ -49,7 +49,11 @@ def main():
                 want = reference(x, dtype)
                 for p2p in (True, False) if refusal is None else (False,):
                     ar.p2p_available = available if p2p else lambda group=None: False
+                    ar._lane.PLAN_EPOCH[0] += 1         # the memoized plan of this shape holds the other transport
+                    calls = "p2p_calls" if p2p else "nccl_calls"
+                    before = ar.transport_counts()[calls]
                     got = ar.tree_reduce_scatter(x, root_dtype=dtype)
+                    assert ar.transport_counts()[calls] == before + 1, (rows, wire, dtype, p2p)
                     bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
                     ok = torch.tensor(int(torch.equal(got.view(bits), want.view(bits))), device="cuda")
                     dist.all_reduce(ok, op=dist.ReduceOp.MIN)

@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("verl")
+
 
 def test_server_configures_environment_after_verl_converts_configs(monkeypatch):
     from omegaconf import OmegaConf

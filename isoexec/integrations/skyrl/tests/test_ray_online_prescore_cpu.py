@@ -5,6 +5,7 @@ CPU-only local cluster and temporary directory to avoid joining an ambient train
 from __future__ import annotations
 
 import dataclasses
+import os
 import shutil
 import tempfile
 import time
@@ -62,6 +63,9 @@ def private_ray():
     """A fresh, private, CPU-only Ray instance -- never the ambient cluster (see the module docstring)."""
     if ray.is_initialized():
         pytest.skip("UNWITNESSED: Ray was already initialized in this process; refusing to reuse it")
+    # A managed node exports its own cluster's settings (Anyscale: RAY_OVERRIDE_RESOURCES replaces num_gpus=0 with the
+    # node's GPUs, and RAY_enable_core_worker_ray_event_to_aggregator crashes workers that have no dashboard agent).
+    ambient = {name: os.environ.pop(name) for name in tuple(os.environ) if name.startswith("RAY_")}
     # Short path on purpose: Ray's worker sockets are AF_UNIX, whose sun_path caps at ~107 bytes.
     temp_dir = tempfile.mkdtemp(prefix="rayix-")
     try:
@@ -76,12 +80,14 @@ def private_ray():
             _temp_dir=temp_dir,
         )
     except Exception as e:  # noqa: BLE001 -- a box that cannot host a private instance is not a failure
+        os.environ.update(ambient)
         shutil.rmtree(temp_dir, ignore_errors=True)
         pytest.skip(f"UNWITNESSED: cannot start a private Ray instance here ({type(e).__name__}: {e})")
     try:
         yield
     finally:
         ray.shutdown()
+        os.environ.update(ambient)
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 

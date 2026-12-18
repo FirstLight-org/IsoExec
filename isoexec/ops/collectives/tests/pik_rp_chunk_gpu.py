@@ -50,6 +50,19 @@ def _operands(M, N, K, dev, seed, inf=False):
     return x, w
 
 
+def _flip_form(ce, group, serial):
+    """Switch ISOEXEC_PIK_CHUNK_SERIAL, a process constant, on a fresh state. The two forms index the push flags
+    differently (the SERIAL_RS comment in pik/rp_chunk.py), so no launch of one may overlap a launch of the other on one
+    state: every rank drains its stream, then meets the others, and only then are the buffers and flags dropped."""
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+    ce.release_group(group)
+    if serial:
+        os.environ["ISOEXEC_PIK_CHUNK_SERIAL"] = "1"
+    else:
+        os.environ.pop("ISOEXEC_PIK_CHUNK_SERIAL", None)
+
+
 def _worker(rank, world, port, out_q):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world))
     torch.cuda.set_device(rank)
@@ -167,8 +180,7 @@ def _worker(rank, world, port, out_q):
             print(f"  RS step {i} M={M} N={N} K={K}: {len(fails)} fails so far", flush=True)
     # the serial form's natural layout (K1 over x in its own row order, no piece-order permutation): the same bits
     # as the TP1 root AND as the overlapped (piece-order) form above, eager, repeat, skew, inf and graph replay
-    os.environ["ISOEXEC_PIK_CHUNK_SERIAL"] = "1"
-    ce._FAST.clear()                           # the knobs are process constants; this test flips one
+    _flip_form(ce, group, serial=True)
     for i, (M, N, K) in enumerate(rs_shapes):
         for inf in ((False, True) if i == 0 else (False,)):
             x, w = _operands(M, N, K, dev, 2000 + i, inf)
@@ -231,8 +243,7 @@ def _worker(rank, world, port, out_q):
         except Exception as e:  # noqa: BLE001
             fails.append(f"poison (serial RS): call {k} raised {type(e).__name__}, not ProtocolPoisoned")
         ce._FAULT[0] = None
-    del os.environ["ISOEXEC_PIK_CHUNK_SERIAL"]
-    ce._FAST.clear()
+    _flip_form(ce, group, serial=False)        # also drops the poison record: the next leg poisons the group itself
     # poison: a failure inside the site (injected on every rank, so no peer is left waiting on flags) must raise
     # ProtocolPoisoned, and every later call on the group must raise too (never fall back, never return data)
     M, N, K = SHAPES[0]

@@ -91,7 +91,7 @@ def row_parallel_pipelined(x2, w, bounds, st, group, root, *, plan, planes, wdt,
             _lane.fence(dev)  # anything else on a lane (an early dgrad sum) retires before slot reuse
         staged = stage(st, planes, r1 - r0, N, wdt, dev, slot=s, fenced=False)
         with _sm_budget(sms if i > 0 else 0):  # chunk 0 overlaps nothing on this site
-            _produce(x2[r0:r1], w, staged, plan=plan, planes=planes, m_leaves=m_leaves, tp_size=tp_size,
+            _produce(st, x2[r0:r1], w, staged, plan=plan, planes=planes, m_leaves=m_leaves, tp_size=tp_size,
                      tp_rank=tp_rank, k_full=k_full)
         flat = staged.view(planes, -1)
         cst = pick_state(st, flat.numel() * flat.element_size())

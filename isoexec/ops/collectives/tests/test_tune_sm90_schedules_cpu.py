@@ -5,25 +5,24 @@ script's CUDA allocations are redirected to the CPU and the kernels are stubs.""
 from __future__ import annotations
 
 import importlib
-import pathlib
 import sys
 import types
 
 import pytest
+
+from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 
 
 def _mod(name: str):
-    """A pik submodule without ``pik/__init__.py`` (which asks for a CUDA device): see test_pik_narrow_leaf_cpu."""
-    if "pik" not in sys.modules or not hasattr(sys.modules["pik"], "__path__"):
-        stub = types.ModuleType("pik")
-        stub.__path__ = [str(pathlib.Path(__file__).resolve().parents[1] / "pik")]  # type: ignore[attr-defined]
-        sys.modules.setdefault("pik", stub)
+    """A submodule of THE pik package, imported with the arch pinned to Hopper: see test_pik_narrow_leaf_cpu."""
+    ensure_pik()
     a = importlib.import_module("pik.arch")
-    a.current = lambda device=None: a.HOPPER  # type: ignore[assignment]
-    return importlib.import_module(f"pik.{name}")
+    with pytest.MonkeyPatch.context() as pin:
+        pin.setattr(a, "current", lambda device=None: a.HOPPER)
+        return importlib.import_module(f"pik.{name}")
 
 
 tune = _mod("tune_sm90_schedules")

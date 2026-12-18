@@ -1,17 +1,18 @@
 #!/usr/bin/env python
-"""The detreduce tree reducer over several process groups, through ``collectives/symm_setup`` (GPU, one process per
-rank, NCCL). Every result is compared bitwise with the all-gather form (``DistributedReducer``: rank-ordered
-all-gather + the same leaf tree), and every phase runs under a watchdog that names the phase and exits non-zero
-instead of hanging.
+"""A symmetric-memory tree reduction over several process groups, through ``collectives/symm_setup`` (GPU, one
+process per rank, NCCL). The site is the device arch's own: on SM100 the detreduce tree reducer (``ActorTPReducer``),
+compared bitwise with the all-gather form (``DistributedReducer``: rank-ordered all-gather + the same leaf tree); on
+SM90 pik's fused row-parallel site (``pik/rp_chunk.py``), compared bitwise with the TP1 site on the gathered operands.
+Every phase runs under a watchdog that names the phase and exits non-zero instead of hanging.
 
-  1. the world group: TreeReducer == all-gather form, eager and through CUDA-graph capture / replay;
+  1. the world group: the site == its reference, eager and through CUDA-graph capture / replay;
   2. two families of same-size groups in one process ({0,1},{2,3} and {0,2},{1,3} at world 4; at world 2 the world
      group twice, as two group objects of the same ranks): one tree reducer per group, used alternately, then one
      group alone; bitwise, no hang (the workspaces are per group object, never shared by size);
   3. a lone-subgroup setup: a symmetric setup only ranks {0, W-1} take part in (``symm_setup.rendezvous`` on that
-     group), then a tree reducer on a group containing rank 0 and a rank that did not take part: every member raises
-     ``SymmetricSetupSkew`` at prepare, the reducer (``ActorTPReducer``) keeps the all-gather form, results bitwise
-     equal, no hang; a re-created group object of the same ranks stays refused;
+     group), then the site on a group containing rank 0 and a rank that did not take part: every member is refused
+     (``SymmetricSetupSkew``) at prepare and takes the non-symmetric form, results bitwise equal, no hang; a
+     re-created group object of the same ranks stays refused;
   4. the setup log (``ISOEXEC_SYMM_SETUP_LOG``): each group's members logged the same counts in the same order; the
      refused group's members all logged a refusal and no setup.
 
@@ -21,9 +22,11 @@ instead of hanging.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 
@@ -36,7 +39,7 @@ import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 import torch.multiprocessing as mp  # noqa: E402
 
-SIZES = (1024, 64 * 5120, 999 * 1024 + 3)
+SIZES = {"sm100": (1024, 64 * 5120, 999 * 1024 + 3), "sm90": (2048 * 2048, 4096 * 2048, 3001 * 2048)}
 
 
 class _Watchdog:
@@ -60,6 +63,78 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.dtype == b.dtype and a.shape == b.shape and torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
+class _RowSite:
+    """pik's fused row-parallel site behind the interface of ``ActorTPReducer`` the phases use. ``gather_sum(x)``: this
+    rank's K slice of the activation, x [M * KL], through a fixed weight slice -> the bf16 root of the group."""
+
+    N, KL = 2048, 2048
+
+    def __init__(self, group):
+        from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+        self.pik = ensure_pik()
+        self.group, self.world, self.rank = group, dist.get_world_size(group), dist.get_rank(group)
+        self.tree, self.tree_local, self.prepared, self._fused = self, True, False, False
+
+    def scope(self):
+        return contextlib.nullcontext()
+
+    def execution_scope(self, *, capture=False):
+        return contextlib.nullcontext()
+
+    def transport(self) -> str:
+        return "tree" if self._fused else "all_gather"
+
+    def prepare(self, dev):
+        """Collective: the buffers for the largest size; a setup refused by the group leaves the non-fused sites."""
+        gen = torch.Generator(device=dev).manual_seed(5 + self.rank)
+        self.w = torch.randn(self.N, self.KL, device=dev, generator=gen).to(torch.bfloat16)
+        self.tree_local = None
+        self.gather_sum(torch.ones(max(SIZES["sm90"]), device=dev))
+        self.tree_local, self.prepared = self._fused, True
+        return self
+
+    def _linear(self, x, w, world, rank, group):
+        from isoexec.ops.collectives import tp_tree
+        from pik.linear import row_parallel_linear
+        K = self.KL * self.world
+        plan = tp_tree.site_plan(self.pik.ReductionPlan(num_leaves=8, leaf_dtype=torch.float32), K, self.N)
+        return row_parallel_linear(x, w, plan=plan, tp_size=world, tp_rank=rank, k_full=K, group=group,
+                                   out_dtype=torch.bfloat16)
+
+    def gather_sum(self, x):
+        from isoexec.ops.collectives.pik import rp_chunk
+        n0 = rp_chunk.COUNTS["sites"]
+        out = self._linear(x.view(-1, self.KL).to(torch.bfloat16), self.w, self.world, self.rank, self.group)
+        self._fused = rp_chunk.COUNTS["sites"] > n0
+        if self.tree_local is not None and self._fused != self.tree_local:
+            raise RuntimeError(f"the site took the {self.transport()} form, the group agreed on the other at prepare")
+        return out
+
+    def reference(self, x):
+        def cat(t):
+            parts = [torch.empty_like(t) for _ in range(self.world)]
+            dist.all_gather(parts, t, group=self.group)
+            return torch.cat(parts, dim=1)
+        return self._linear(cat(x.view(-1, self.KL).to(torch.bfloat16)), cat(self.w), 1, 0, None)
+
+
+def _arch() -> str:
+    from isoexec.core.arch import live_device_arch
+    return live_device_arch()
+
+
+def _site(group):
+    return _RowSite(group) if _arch() == "sm90" else _actor(group)
+
+
+def _reference(reducer, group):
+    """x -> the bits the site must give, through no symmetric memory."""
+    if isinstance(reducer, _RowSite):
+        return reducer.reference
+    from isoexec.ops.attention.deepseek_v41_cache_sm100.tp import DistributedReducer
+    return DistributedReducer(group).gather_sum
+
+
 def _actor(group):
     from isoexec.models.deepseek_v4_1_flash.providers import ActorTPReducer
     from isoexec.ops.attention.deepseek_v41_cache_sm100.tp import DistributedReducer
@@ -68,22 +143,22 @@ def _actor(group):
 
 
 def _check(reducer, group, rank, dev, tag, checks, seed):
-    """Eager reductions through the reducer (tree inside its scope, or the all-gather form) == all-gather form."""
-    from isoexec.ops.attention.deepseek_v41_cache_sm100.tp import DistributedReducer
-    ref = DistributedReducer(group)
-    for n in SIZES:
+    """Eager reductions through the reducer (tree inside its scope, or the all-gather form) == its reference."""
+    ref = _reference(reducer, group)
+    for n in SIZES[_arch()]:
         g = torch.Generator(device=dev).manual_seed(seed * 7919 + n * 31 + rank)
         root = torch.randn(n, generator=g, device=dev, dtype=torch.float32) * (1 + rank)
         with reducer.scope():
             got = reducer.gather_sum(root)
-        want = ref.gather_sum(root)
+        want = ref(root)
         torch.cuda.synchronize(dev)
         checks.append((f"{tag} n={n} transport={reducer.transport() if hasattr(reducer, 'transport') else '?'}",
                        _same(got, want)))
 
 
 def _worker(rank: int, world: int, port: int, out_dir: str, timeout: float) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), ISOEXEC_SYMM_SETUP_LOG=out_dir)
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), ISOEXEC_SYMM_SETUP_LOG=out_dir,
+                      ISOEXEC_PIK_CHUNK="1", ISOEXEC_PIK_CHUNK_TP="2,4", ISOEXEC_PIK_CE_OVERLAP="0")   # SM90's site
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
     dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)
@@ -93,12 +168,12 @@ def _worker(rank: int, world: int, port: int, out_dir: str, timeout: float) -> N
 
     # 1. world group: eager, then CUDA-graph capture / replay inside the reducer's execution scope
     wd.enter("1 world eager")
-    world_red = _actor(dist.group.WORLD).prepare(dev)
+    world_red = _site(dist.group.WORLD).prepare(dev)
     checks.append(("1 world prepared (tree)", world_red.tree_local and world_red.prepared))
     _check(world_red, dist.group.WORLD, rank, dev, "1 world eager", checks, 1)
     wd.enter("1 world graph")
-    from isoexec.ops.attention.deepseek_v41_cache_sm100.tp import DistributedReducer
-    root = torch.randn(64 * 5120, device=dev, generator=torch.Generator(device=dev).manual_seed(11 + rank))
+    ref, n = _reference(world_red, dist.group.WORLD), SIZES[_arch()][1]
+    root = torch.randn(n, device=dev, generator=torch.Generator(device=dev).manual_seed(11 + rank))
     graph, side = torch.cuda.CUDAGraph(), torch.cuda.Stream(dev)
     with world_red.tree.execution_scope(capture=True):
         with torch.cuda.stream(side):
@@ -110,7 +185,7 @@ def _worker(rank: int, world: int, port: int, out_dir: str, timeout: float) -> N
         with world_red.tree.execution_scope():
             graph.replay()
         torch.cuda.synchronize(dev)
-        checks.append((f"1 world replay {k}", _same(captured, DistributedReducer(dist.group.WORLD).gather_sum(root))))
+        checks.append((f"1 world replay {k}", _same(captured, ref(root))))
 
     # 2. two same-size families, alternating, then one group alone
     wd.enter("2 families")
@@ -121,7 +196,7 @@ def _worker(rank: int, world: int, port: int, out_dir: str, timeout: float) -> N
         mine_b = fam_b[0] if rank in (0, 2) else fam_b[1]
     else:
         mine_a, mine_b = dist.new_group(list(range(world))), dist.new_group(list(range(world)))
-    red_a, red_b = _actor(mine_a).prepare(dev), _actor(mine_b).prepare(dev)    # same order on every rank
+    red_a, red_b = _site(mine_a).prepare(dev), _site(mine_b).prepare(dev)    # same order on every rank
     checks.append(("2 both prepared (tree)", red_a.tree_local and red_b.tree_local))
     for k in range(3):
         _check(red_a, mine_a, rank, dev, f"2 alternate a{k}", checks, 20 + k)
@@ -151,14 +226,14 @@ def _worker(rank: int, world: int, port: int, out_dir: str, timeout: float) -> N
         # here would deadlock against the non-members' barrier at world 4 (ranks 0-1 in ncclCommSplit, 2-3 in barrier)
         again = dist.new_group(after_ranks)
         if rank in after_ranks:
-            red = _actor(after).prepare(dev)
+            red = _site(after).prepare(dev)
             checks.append(("3 skew refused -> all-gather form", not red.tree_local and red.transport() == "all_gather"))
             _check(red, after, rank, dev, "3 skewed group bits", checks, 50)
             checks.append(("3 same ranks stay refused", symm_setup.skewed(again)))
     else:
         # world 2: {0,1} is the lone group itself (both took part): a following tree on a NEW world group object
         wd.enter("3 world-2 follow-up")
-        red = _actor(dist.new_group([0, 1])).prepare(dev)
+        red = _site(dist.new_group([0, 1])).prepare(dev)
         checks.append(("3 equal counts -> tree", red.tree_local and red.prepared))
         _check(red, None, rank, dev, "3 follow-up bits", checks, 50)
     dist.barrier()
@@ -181,7 +256,11 @@ def main() -> int:
     if torch.cuda.device_count() < a.world:
         print(f"needs {a.world} GPUs, sees {torch.cuda.device_count()}")
         return 2
+    if _arch() not in SIZES:
+        print(f"no symmetric-memory tree site for device arch {_arch()!r} (have {sorted(SIZES)})")
+        return 2
     os.makedirs(a.out, exist_ok=True)
+    a.out = tempfile.mkdtemp(dir=a.out)        # phase 4 reads every log in it: this run's only
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

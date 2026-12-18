@@ -27,6 +27,8 @@ PIK = importlib.import_module("isoexec.ops.collectives.pik_bootstrap").ensure_pi
 RC = importlib.import_module("pik.rp_chunk")
 AR = importlib.import_module("pik.allreduce")
 LANE = importlib.import_module("pik.lane")
+CE = importlib.import_module("pik.ce_overlap")
+OWNER = importlib.import_module("pik.owner")
 
 BF16 = torch.bfloat16
 KNOBS = ("ISOEXEC_PIK_CHUNK", "ISOEXEC_PIK_CHUNK_TP", "ISOEXEC_PIK_CHUNK_MIN_M", "ISOEXEC_PIK_CHUNK_R",
@@ -61,6 +63,8 @@ def _reset():
         d = getattr(RC, name, None)
         if d is not None:
             d.clear()
+    for d in (CE._AGREED_ID, CE._STATES, LANE._KEYS):
+        d.clear()
     RC.COUNTS["declined"] = 0
 
 
@@ -340,6 +344,91 @@ def test_one_state_never_changes_its_push_flag_layout(monkeypatch, env):
             assert len(by) == 1, f"W {W} rs {rs}: " + "; ".join(f"(R, role CTAs) {r}: {c[:3]}" for r, c in by.items())
 
 
+# ------------------------------------------------------------------------------------------------------ setup skew
+def _symm_stubs(monkeypatch, skew_at):
+    """Symmetric memory on the CPU; the ``skew_at``-th rendezvous from now on (None: never) is refused as a skew."""
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    from isoexec.ops.collectives import symm_setup
+
+    calls = []
+
+    def rendezvous(t, group, *, site):
+        calls.append(site)
+        if len(calls) - 1 == skew_at[0]:
+            raise symm_setup.SymmetricSetupSkew(site)
+        return types.SimpleNamespace(get_buffer=lambda p, shape, dtype: t, barrier=lambda: None)
+
+    monkeypatch.setattr(symm_setup, "rendezvous", rendezvous)
+    monkeypatch.setattr(symm_mem, "empty", lambda *s, dtype, device: torch.empty(*s, dtype=dtype))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(RC.dist, "all_reduce", lambda *a, **k: None)
+    return calls
+
+
+def _cpu_state(group):
+    st = RC._State.__new__(RC._State)
+    st.group, st.device, st.rs, st.W, st.rank = group, "cpu", True, 2, 0
+    st.cap, st.retired, st.captured, st.grows, st.refused = {}, [], False, 0, False
+    st.prep, st._poison = RC._LRU(8), [None]
+    return st
+
+
+def test_a_setup_skew_declines_instead_of_raising(monkeypatch):
+    """``SymmetricSetupSkew`` is raised on every rank of the group alike, so every rank declines the call (the next site
+    runs) and keeps declining without another setup, which only its rank-uniform inputs decide."""
+    monkeypatch.setattr(RC, "_agreed", lambda group, device: True)
+    monkeypatch.setattr(RC, "wins", lambda *a: True)
+    monkeypatch.setattr(RC, "_prepare", lambda *a, **k: dict(natural=1, n_chunks=16, R=2, CR=512))
+    monkeypatch.setattr(RC, "_launch", lambda *a: pytest.fail("launched on a group with no buffers"))
+    calls = _symm_stubs(monkeypatch, [0])
+    g = object()
+    st = RC._STATES[(id(g), 0, True)] = _cpu_state(g)
+    assert _call(g) is None and _call(g) is None
+    assert calls == ["pik.rp_chunk.recv"] and st.refused and RC.COUNTS["declined"] == 2
+    assert not RC._FAST         # the refusal lives on the group's state, not in the per-shape cache
+
+
+def test_only_the_agreed_knobs_and_tables_settle_a_shape_as_declined(monkeypatch):
+    """``_FAST`` holds False only for a decline every rank derives from the agreed configuration and the shape. One that
+    depends on the group (no agreement yet, the site off) or on the capture is decided again at the next call."""
+    g, answer = object(), [None]
+    monkeypatch.setattr(RC, "_agreed", lambda group, device: answer[0])
+    for answer[0] in (None, False):
+        assert _call(g) is None and not RC._FAST
+    answer[0] = True
+    monkeypatch.setattr(RC, "wins", lambda *a: False)
+    assert _call(g) is None and list(RC._FAST.values()) == [False]
+    monkeypatch.setattr(RC, "_agreed", lambda group, device: pytest.fail("a settled shape asks nothing again"))
+    assert _call(g) is None
+    RC.release_group(g)
+    assert not RC._FAST
+
+
+@pytest.mark.parametrize("skew_at", [0, 2])
+@pytest.mark.parametrize("captured", [False, True])
+def test_a_growth_refused_for_a_skew_keeps_the_old_buffers(monkeypatch, skew_at, captured):
+    """A refused growth must not leave new local areas beside the peers' old ones: shapes that fit keep the old set."""
+    from isoexec.ops.collectives.symm_setup import SymmetricSetupSkew
+
+    at = [None]
+    calls = _symm_stubs(monkeypatch, at)
+    st = _cpu_state(object())
+    small = dict(node=8, cnt=2, recv=8, T=4, pf=4, gf=2)
+    st.ensure(small)
+    st.captured = captured
+    before, cap = st._buffers(), dict(st.cap)
+    at[0] = len(calls) + skew_at
+    with pytest.raises(SymmetricSetupSkew):
+        st.ensure({k: 4 * v for k, v in small.items()})
+    assert all(a is b for a, b in zip(st._buffers(), before))
+    assert st.cap == cap and st.fits(small) and st.retired == [] and st.captured is captured
+    at[0] = None
+    st.ensure({k: 4 * v for k, v in small.items()})                 # and a growth that succeeds replaces all of them
+    assert not any(a is b for a, b in zip(st._buffers(), before)) and len(st.retired) == int(captured)
+
+
 # ------------------------------------------------------------------------------------------------------- caches
 def test_per_shape_caches_are_bounded():
     c = RC._LRU(4)
@@ -358,11 +447,27 @@ def test_release_group_drops_states_caches_and_references():
         RC._STATES[(id(grp), 0, True)] = "state"
         RC._FAST.put((id(grp), 0, 4096), ("state", "prep"))
         RC._POISON[(id(grp), 0)] = [None]
-        RC._AGREED_ID[id(grp)] = (grp, True)
+        for d in (RC._AGREED_ID, CE._AGREED_ID, LANE._KEYS):
+            d[id(grp)] = (grp, True)
+        CE._STATES[(id(grp), 0)] = "state"
     RC.release_group(g)
-    for d in (RC._STATES, RC._FAST, RC._POISON):
+    for d in (RC._STATES, RC._FAST, RC._POISON, CE._STATES):
         assert [k for k in d if k[0] == id(g)] == [] and len(d) == 1
-    assert id(g) not in RC._AGREED_ID and id(other) in RC._AGREED_ID
+    for d in (RC._AGREED_ID, CE._AGREED_ID, LANE._KEYS):
+        assert id(g) not in d and id(other) in d
+
+
+def test_a_rebuilt_group_reads_nothing_kept_for_the_old_handle(monkeypatch):
+    """A new group may get the id of one that is gone: every table keyed by the id compares the handle too."""
+    old, new = object(), object()
+    monkeypatch.setattr(LANE.dist, "get_process_group_ranks", lambda group: [2, 3] if group is new else [0, 1])
+    LANE._KEYS[id(new)] = (old, (0, 1))
+    assert LANE._group_key(new) == (2, 3) == OWNER._group_key(new)
+    for mod in (RC, CE):
+        mod._AGREED_ID[id(new)] = (old, False)
+        monkeypatch.setitem(mod._AGREED, (0, 1), False)
+        monkeypatch.setitem(mod._AGREED, (2, 3), True)
+        assert mod._agreed(new, "cuda") is True and mod._AGREED_ID[id(new)] == (new, True)
 
 
 class _FakePlan:

@@ -10,10 +10,11 @@ import types
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops
 from isoexec.ops.attention.deepseek_v41_cache_sm100.tests import test_sink_bwd_invariance_gpu as inv
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 PROVIDERS = ["cudnn_det", "isoexec"]
 
 

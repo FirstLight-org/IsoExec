@@ -7,10 +7,14 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CACHE: Path | None = None       # set by v41_flash_run_record.py (node-local storage)
+# A digest is cached only for a file whose ctime is at least this old: two writes within one timestamp tick (10 ms at
+# HZ=100, up to 2 s on some filesystems) leave the same key.
+SETTLED_NS = 2_000_000_000
 # Installed files allowed to differ from their RECORD (never imported by either arm).
 ACCEPTED_MODIFIED = {
     "flashinfer_python-0.7.2.post1.dist-info": ({"build_backend.py"}, "the wheel's PEP 517 build hook, never imported"),
@@ -38,7 +42,8 @@ def sha256_file(path: Path, chunk: int = 16 << 20) -> str:
 
 
 class HashCache:
-    """sha256 cache keyed by (dev, inode, size, mtime, ctime); a user cannot set ctime, so a hit is the same bytes."""
+    """sha256 cache keyed by (dev, inode, size, mtime, ctime). A user cannot set ctime, and a file changed less than
+    SETTLED_NS ago is hashed but not cached, so a later write always changes the key: a hit is the same bytes."""
 
     def __init__(self, name: str):
         self.path = CACHE / f"{name}.json"
@@ -49,18 +54,19 @@ class HashCache:
         self.hits = self.misses = 0
 
     @staticmethod
-    def key(path: Path) -> str:
-        st = os.stat(path)
+    def key(st: os.stat_result) -> str:
         return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
     def digest(self, path: Path) -> str:
-        key = self.key(path)
+        now, st = time.time_ns(), os.stat(path)        # both before the read
+        key = self.key(st)
         if key in self.data:
             self.hits += 1
             return self.data[key]
         self.misses += 1
         value = sha256_file(path)
-        self.data[key] = value
+        if now - st.st_ctime_ns >= SETTLED_NS:
+            self.data[key] = value
         return value
 
     def save(self):

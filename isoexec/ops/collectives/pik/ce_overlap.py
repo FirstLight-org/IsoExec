@@ -33,10 +33,11 @@ _SLOTS = 3
 #: 7 small serialized peer copies per stream and the fp32 wire moves 1.5x NCCL's bytes, so the copy engines lose
 #: to the flat owner kernel there; TP4 engine rows do not exist and the trainer runs one hardware queue.
 _TP = (2,)
-_MIN_M = [_DEFAULT_MIN_M]   # refreshed from ISOEXEC_PIK_CE_MIN_M when a group state is made (agreed there)
+_MIN_M = [_DEFAULT_MIN_M]   # refreshed from ISOEXEC_PIK_CE_MIN_M when a group agrees on it; read only after that
 COUNTS = {"sites": 0, "declined": 0}
-_AGREED: dict = {}
-_STATES: dict = {}
+_AGREED: dict = {}          # group rank tuple -> agreed
+_AGREED_ID: dict = {}       # id(group) -> (group, agreed): the per-call lookup (the reference keeps the id unique)
+_STATES: dict = {}          # (id(group), device index) -> _State
 
 
 def _env_int(name: str, default: int) -> int:
@@ -84,26 +85,57 @@ def _gcd(a: int, b: int) -> int:
 
 
 def _agreed(group, device) -> bool:
+    """Whether the site may run on ``group``: the SAME answer on every rank. Every rank calls this before any
+    rank-local fact (the switch, the M floor, the architecture) decides, so no rank skips the one all-gather its peers
+    enter. Ranks whose settings differ turn the site off for the whole group (the owner site serves it, same bits).
+    Eager only (a collective, once per group)."""
+    hit = _AGREED_ID.get(id(group))
+    if hit is not None and hit[0] is group:
+        return hit[1]
     from . import lane as _lane
 
     key = _lane._group_key(group)
     got = _AGREED.get(key)
-    if got is not None:
-        return got
-    if _lane._capturing():
-        return False
-    from . import allreduce as _ar
+    if got is None:
+        from . import allreduce as _ar
 
-    mine = torch.tensor([int(enabled()), _env_int(ENV_MIN_M, _DEFAULT_MIN_M), _env_int(ENV_ROWS, 0) * 100003 + _env_int(ENV_TAIL, -1),
-                         _lane.hw_queues(), int(bool(_ar.p2p_available(group)))], dtype=torch.int64, device=device)
-    world = dist.get_world_size(group)
-    allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
-    dist.all_gather_into_tensor(allv, mine, group=group)
-    rows = allv.cpu().tolist()
-    _MIN_M[0] = _env_int(ENV_MIN_M, _DEFAULT_MIN_M)
-    got = all(r[:4] == rows[0][:4] for r in rows) and bool(rows[0][0]) and rows[0][3] > 1 and all(r[4] for r in rows)
-    _AGREED[key] = got
+        mine = torch.tensor([int(enabled()), _env_int(ENV_MIN_M, _DEFAULT_MIN_M), _env_int(ENV_ROWS, 0),
+                             _env_int(ENV_TAIL, -1), _lane.hw_queues(),
+                             int(tuple(torch.cuda.get_device_capability(device)) == (9, 0)),
+                             int(bool(_ar.p2p_available(group)))], dtype=torch.int64, device=device)
+        world = dist.get_world_size(group)
+        allv = torch.empty((world, mine.numel()), dtype=torch.int64, device=device)
+        dist.all_gather_into_tensor(allv, mine, group=group)
+        rows = allv.cpu().tolist()
+        same = all(r[:5] == rows[0][:5] for r in rows)
+        got = same and bool(rows[0][0]) and rows[0][4] > 1 and all(r[5] and r[6] for r in rows)
+        if not same and any(r[0] for r in rows):
+            print(f"[ISOEXEC-PIK] ce_overlap off for group {key}: its ranks hold different settings ({ENV_ON}, "
+                  f"{ENV_MIN_M}, {ENV_ROWS}, {ENV_TAIL}, hardware queues) = {[r[:5] for r in rows]}", flush=True)
+        _AGREED[key] = got
+    if got:
+        _MIN_M[0] = _env_int(ENV_MIN_M, _DEFAULT_MIN_M)     # the group's value
+    _AGREED_ID[id(group)] = (group, got)
     return got
+
+
+def _refuse(group) -> None:
+    """A setup skew refused the group's first symmetric setup, on every rank alike: the site is off for good."""
+    from . import lane as _lane
+
+    key = _lane._group_key(group)
+    _AGREED[key] = False
+    _AGREED_ID[id(group)] = (group, False)
+    print(f"[ISOEXEC-PIK] ce_overlap off for group {key}: symmetric setup refused for a setup skew (every rank of the "
+          "group; the owner site runs, same bits)", flush=True)
+
+
+def release_group(group) -> None:
+    """Drop the group's state and the references to it (``rp_chunk.release_group`` calls this)."""
+    gid = id(group)
+    for k in [k for k in _STATES if k[0] == gid]:
+        del _STATES[k]
+    _AGREED_ID.pop(gid, None)
 
 
 class _State:
@@ -116,6 +148,7 @@ class _State:
         self.W = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
         self.cap = 0
+        self.refused = False        # a growth was refused for a setup skew, on every rank of the group
         self.prep = {}
         from isoexec.ops.mm.mm_sm90._extension import extension
 
@@ -137,54 +170,72 @@ class _State:
         torch.cuda.synchronize(device)
         h.barrier()
 
-    def ensure(self, rows_c: int, N: int):
+    def ensure(self, rows_c: int, N: int) -> bool:
+        """Room for chunks of ``rows_c`` rows, or False, on every rank alike, when a setup skew refuses the growth (the
+        buffers then stay as they are, for the shapes that fit)."""
         need = rows_c * N
         if need <= self.cap:
-            return
+            return True
+        if self.refused:
+            return False
         from torch.distributed import _symmetric_memory as symm_mem
+
+        from isoexec.ops.collectives.symm_setup import SymmetricSetupSkew, rendezvous
 
         torch.cuda.synchronize(self.device)
         W = self.W
+        R = symm_mem.empty((_SLOTS * need,), dtype=torch.float32, device=self.device)
+        T = symm_mem.empty((_SLOTS * need,), dtype=torch.bfloat16, device=self.device)
+        try:
+            hR = rendezvous(R, self.group, site="pik.ce_overlap.recv")
+            hT = rendezvous(T, self.group, site="pik.ce_overlap.tail")
+        except SymmetricSetupSkew:
+            self.refused = True
+            return False
+        self.R, self.T = R, T
         self.S = torch.empty((_SLOTS * need,), dtype=torch.float32, device=self.device)
-        self.R = symm_mem.empty((_SLOTS * need,), dtype=torch.float32, device=self.device)
-        self.T = symm_mem.empty((_SLOTS * need,), dtype=torch.bfloat16, device=self.device)
-        from isoexec.ops.collectives.symm_setup import rendezvous
-
-        hR = rendezvous(self.R, self.group, site="pik.ce_overlap.recv")
-        hT = rendezvous(self.T, self.group, site="pik.ce_overlap.tail")
         self.Rp = [hR.get_buffer(p, (_SLOTS * need,), torch.float32).data_ptr() for p in range(W)]
         self.Tp = [hT.get_buffer(p, (_SLOTS * need,), torch.bfloat16).data_ptr() for p in range(W)]
         self.cap = need
         self.R_ptr, self.T_ptr = self.R.data_ptr(), self.T.data_ptr()
         torch.cuda.synchronize(self.device)
         hR.barrier()
+        return True
 
 
 def row_parallel(x2, w, *, plan, tp_size, group, bias, out_dtype):
     """The overlapped site, or None when it does not apply (the caller runs the serial site; same bits).
     Hot path: everything shape-dependent is prepared once per (M, N, K) and kept on the group state."""
+    if (bias is not None or out_dtype is not torch.bfloat16 or tp_size not in _TP or plan.bf16_leaves
+            or not x2.is_cuda):
+        return None
+    if torch.cuda.is_current_stream_capturing() or not _agreed(group, x2.device):
+        return None
     M = x2.shape[0]
-    if (M < _MIN_M[0] or bias is not None or out_dtype is not torch.bfloat16 or tp_size not in _TP
-            or plan.bf16_leaves or not x2.is_cuda):
+    if M < _MIN_M[0]:
         return None
     st = _STATES.get((id(group), x2.device.index))
     if st is None:
-        if _STATES.get(("off", id(group), x2.device.index)):
-            return None
-        if torch.cuda.get_device_capability(x2.device) != (9, 0) or not _agreed(group, x2.device):
-            _STATES[("off", id(group), x2.device.index)] = True
-            return None
-        st = _STATES[(id(group), x2.device.index)] = _State(group, x2.device)
-        if M < _MIN_M[0]:
+        from isoexec.ops.collectives.symm_setup import SymmetricSetupSkew
+
+        try:
+            st = _STATES[(id(group), x2.device.index)] = _State(group, x2.device)
+        except SymmetricSetupSkew:
+            _refuse(group)
             return None
     N, kl = w.shape[0], x2.shape[1]
     key = (M, N, kl, plan.leaves_per_rank(tp_size), x2.dtype, w.dtype)
     prep = st.prep.get(key)
     if prep is None:
         prep = st.prep[key] = _prepare(st, M, N, kl, key[3], x2.dtype, w.dtype, tp_size)
-    if prep is False or x2.stride(1) != 1 or w.stride(1) != 1:
+    if prep is False:
         COUNTS["declined"] += 1
         return None
+    # Memory layout never declines (a rank-local fact: a rank declining alone leaves its peers at the flag barriers).
+    if x2.stride(1) != 1:
+        x2 = x2.contiguous()
+    if w.stride(1) != 1:
+        w = w.contiguous()
     from isoexec.ops.mm.mm_sm90 import ops as sm90
 
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
@@ -210,7 +261,8 @@ def _prepare(st, M, N, kl, m, xdt, wdt, W):
         return False
     cid, seg, rl, swz, ras = launch
     bounds, rows_c = chunk_bounds(M, W)
-    st.ensure(rows_c, N)
+    if not st.ensure(rows_c, N):
+        return False
     stash = sm90.stash_for(sm90.config_names()[cid], st.device)
     # SMs withheld from the persistent GEMM so the owner fold (and the barriers) run beside the next chunk's GEMM
     # instead of between two GEMM launches. Schedule only: the GEMM's tile arithmetic does not depend on its CTA

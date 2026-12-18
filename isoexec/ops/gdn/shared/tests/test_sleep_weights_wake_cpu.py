@@ -214,6 +214,38 @@ def test_a_second_sleep_inside_the_weight_window_keeps_the_tag_released(world):
     assert world.mapped(TAG) == BIG and not layer.ssm_state.any() and not sleep._asleep
 
 
+@pytest.mark.parametrize("resleep", [False, True])
+def test_a_kv_cache_wake_before_the_weights_leaves_the_restore_to_the_weights_wake(world, monkeypatch, resleep):
+    """The row maps the restore resets are weights-pool tensors: while ``weights`` is asleep a write to them is an
+    illegal memory access on the device, so the pool may be reset only once both tags are mapped."""
+    layer = world.arena_layer()
+    reset = sleep._reset_layer
+
+    def checked(ly, zero_arena):
+        if zero_arena:
+            assert world.mapped("weights") == WEIGHTS, "the row maps were written while their pages are unmapped"
+            assert world.mapped(TAG) == BIG
+        reset(ly, zero_arena)
+
+    monkeypatch.setattr(sleep, "_reset_layer", checked)
+    worker = world.gw.Worker()
+    worker.sleep(2)
+    worker.wake_up(["kv_cache"])
+    assert world.mapped("kv_cache") == KV and world.mapped("weights") == 0
+    assert world.mapped(TAG) == 0 and sleep._asleep
+    if resleep:   # the earlier kv_cache wake no longer counts
+        worker.sleep(2)
+        worker.wake_up(["weights"])
+        assert world.mapped(TAG) == 0 and sleep._asleep
+        worker.wake_up(["kv_cache"])
+    else:
+        maps = len(world.device.maps)
+        worker.wake_up(["weights"])
+        assert len(world.device.maps) == maps + 2
+    assert world.mapped(TAG) == BIG and not sleep._asleep
+    assert not layer.ssm_state.any() and layer._free == [1, 2] and not layer.slot2row.any()
+
+
 @pytest.mark.skipif(not SELECTIVE_WAKE_MAPS_UNNAMED_TAGS, reason="this vLLM's selective wake maps only named tags")
 def test_the_tag_is_deferred_only_when_the_hooks_that_map_it_back_are_installed(monkeypatch, capfd):
     """A deferred tag that no hook maps back would still be unmapped at the first step: with a worker surface

@@ -21,9 +21,9 @@ _MIN_LARGE_ALLOC = 10 << 20  # kMinLargeAlloc: below this a 20 MiB kLargeBuffer 
 
 # Byte size of every allocation this module tagged CPR_SLEEP_TAG: the layer arenas and any other caller's (the
 # prefix-cache boundary store's slab). vLLM discards them all at sleep. The hooks keep them released through a
-# wake that leaves ``kv_cache`` asleep (the weight-broadcast window) and map them back at the wake that maps
-# ``kv_cache`` (``_defer_private_tag``), so the hooks must be installed, and must re-map, whenever one exists
-# -- also when no layer holds an arena (every layer declined, only the slab is tagged).
+# wake that leaves ``kv_cache`` asleep (the weight-broadcast window) and map them back at the wake that leaves
+# both ``kv_cache`` and ``weights`` mapped (``_defer_private_tag``), so the hooks must be installed, and must
+# re-map, whenever one exists -- also when no layer holds an arena (every layer declined, only the slab is tagged).
 _TAGGED: list = []
 # Layers whose state lives in a tagged arena: [(layer, flat_uint8_tensor, nbytes)].
 _ARENAS: list = []
@@ -34,6 +34,8 @@ _ARENAS: list = []
 _FALLBACK: list = []
 _installed = False
 _asleep = False
+# While ``_asleep``: a wake has already mapped ``kv_cache`` back (the arena still waits for ``weights``).
+_kv_awake = False
 _accounted = False
 
 
@@ -307,9 +309,18 @@ def _tagged_state(alloc):
     return asleep, mapped
 
 
+def _weights_asleep() -> bool:
+    """Whether any ``weights`` allocation is asleep in cumem's table (False when the table does not say)."""
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    alloc = CuMemAllocator.instance
+    return alloc is not None and any(
+        d.tag == "weights" and getattr(d, "is_asleep", False) for d in alloc.pointer_to_data.values())
+
+
 def _hold_through_partial_wake(tags) -> None:
-    """After a wake that left ``kv_cache`` asleep: the tag must still be released, and is released again if
-    this vLLM mapped it back anyway. Never raises: a resident arena costs memory, not correctness."""
+    """After a wake that left ``kv_cache`` or ``weights`` asleep: the tag must still be released, and is released
+    again if this vLLM mapped it back anyway. Never raises: a resident arena costs memory, not correctness."""
     try:
         from vllm.device_allocator.cumem import CuMemAllocator
 
@@ -372,13 +383,14 @@ def install_worker_sleep_hooks() -> None:
     _orig_wake = _gw.Worker.wake_up
 
     def cpr_sleep(self, level: int = 1):
-        global _asleep
+        global _asleep, _kv_awake
         # Must run first and unconditionally: it retracts the boundary index advertised to the scheduler.
         # Exceptions propagate -- an index naming checkpoints no worker holds must never pass silently.
         from .gdn_cpr_state import CPR_APC_STORE, cpr_apc_store_invalidate
 
         apc_gib = CPR_APC_STORE.nbytes / 2**30 if CPR_APC_STORE is not None else 0.0
         cpr_apc_store_invalidate()
+        _kv_awake = False
         if _asleep:
             # Already released: the pages are unmapped, so the reset below would fault.
             _say("WARNING: sleep called while already asleep; arena release skipped (already released)")
@@ -402,14 +414,17 @@ def install_worker_sleep_hooks() -> None:
         return out
 
     def cpr_wake_up(self, tags=None):
-        global _asleep
+        global _asleep, _kv_awake
         # tags=None already re-maps our tag inside vLLM; a second wake_up([tag]) would map a mapped handle.
         woken_by_vllm = tags is None
         out = _orig_wake(self, tags)
         if not _asleep:
             return out
-        # The arena's lifetime tracks kv_cache, so it stays released through the weight-broadcast window.
-        if not (tags is None or "kv_cache" in tags):
+        # The arena's lifetime tracks kv_cache, so it stays released through the weight-broadcast window. The row
+        # maps the reset below writes (slot2row, last_used, pos) live in the weights pool, so a kv_cache wake that
+        # comes first leaves the restore to the weights wake: those pages are still unmapped.
+        _kv_awake = _kv_awake or tags is None or "kv_cache" in tags
+        if not _kv_awake or _weights_asleep():
             _hold_through_partial_wake(tags)
             return out
         t0 = time.perf_counter()

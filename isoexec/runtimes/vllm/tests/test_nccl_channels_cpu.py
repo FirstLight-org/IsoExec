@@ -206,6 +206,9 @@ def test_override_inventory_covers_every_pinned_runtime_nccl_write():
               for target in node.targets if isinstance(target, ast.Subscript)
               and ast.unparse(target.value) == "os.environ" and isinstance(target.slice, ast.Constant)
               and str(target.slice.value).startswith("NCCL_")}
+    # vLLM 0.33 hands the communicator settings to pin_nccl_env({...}) instead of writing os.environ itself.
+    writes |= {key.value for node in ast.walk(override) if isinstance(node, ast.Call)
+               and ast.unparse(node.func) == "pin_nccl_env" for key in node.args[0].keys}
     assert writes == set(_VLLM_NCCL_TRANSPORT_OVERRIDES) | set(channels._PROCESS_PINS)
 
 

@@ -3,9 +3,10 @@ float64 autograd, the backward deterministic, and recipe 3 close to recipe 1 (di
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 def test_dualrail_sink_forward_backward_vs_float64():

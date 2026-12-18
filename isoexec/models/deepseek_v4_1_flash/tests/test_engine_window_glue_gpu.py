@@ -7,8 +7,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
+
 pytest.importorskip("vllm")
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 from isoexec.models.deepseek_v4_1_flash import engine  # noqa: E402
 from isoexec.models.deepseek_v4_1_flash.tests.test_engine_cache_cpu import (  # noqa: E402,F401

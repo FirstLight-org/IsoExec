@@ -704,6 +704,11 @@ def engine_expert_dispatch(
         return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
 
     f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_engine_static"
+    # The movement is capturable on every arch: ``capacity`` and the TP restore counts follow from the token count and
+    # the engine's token bound, both fixed for a captured graph (vLLM pads every DP peer to the graph's size), and the
+    # census reads counts on the host only outside capture. The whole is capturable when the expert callable it wraps
+    # says so (runtimes/vllm/_binding.refuse_uncapturable_expert_parallel).
+    cast(Any, f).graph_capturable = getattr(inner, "graph_capturable", False)
     return f
 
 
