@@ -215,3 +215,44 @@ if __name__ == "__main__":  # pragma: no cover
     ):
         fn()
         print("PASS ", fn.__name__)
+
+
+def test_a_site_allocated_as_one_exact_bank_is_adopted_without_a_copy():
+    """The engine allocates each packable site's members as one bank (``engine_proj_banks`` +
+    ``allocate_tensors(parameter_banks=)``); the pack then adopts that storage -- no new buffer, no freed member
+    storage -- with the same alias and the same operand. A bank that is only part of a larger storage (a DDP
+    bucket) is still refused."""
+    from isoexec.compiler.realization.storage import allocate_tensors
+
+    site = _Site()
+    want = site.cat().clone()
+    model = _Model(site)
+    meta = _Model(_Site())
+    meta.to("meta")
+    banks = PP.engine_proj_banks(meta)
+    assert [[n for n, p in meta.site.named_parameters() if any(p is q for q in bank)] for bank in banks] == [list(ROLES)]
+    allocate_tensors(meta, device=torch.device("cpu"), parameter_banks=banks)
+    with torch.no_grad():
+        for r in ROLES:
+            getattr(meta.site, r).copy_(getattr(site, r))
+    flat = meta.site.q.untyped_storage().data_ptr()
+    allocs, adopts = PP.ALLOC_COUNT, PP.ADOPT_COUNT
+    assert PP.attach(meta) == 1
+    w = meta.site.packed_proj()
+    assert torch.equal(w, want)
+    assert PP.ALLOC_COUNT == allocs and PP.ADOPT_COUNT == adopts + 1
+    assert meta.site.in_proj_packed.untyped_storage().data_ptr() == flat
+    assert all(getattr(meta.site, r).untyped_storage().data_ptr() == flat for r in ROLES)
+    ok, why = PP.check_module(meta.site)
+    assert ok, why
+    del model
+
+    # Adjacent rows of a storage that holds more than the site: not ours to adopt (A41 still refuses).
+    bucket = torch.zeros(sum(WIDTHS) * H + 16)
+    shared = _Site()
+    off = 0
+    for r, n in zip(ROLES, WIDTHS):
+        getattr(shared, r).data = bucket[off:off + n * H].view(n, H)
+        off += n * H
+    PP.attach(_Model(shared))
+    assert shared.packed_proj() is None

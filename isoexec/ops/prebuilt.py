@@ -488,7 +488,8 @@ def _external_digest(paths: Sequence[str]) -> str:
 
 def _publish(name: str, key: str, inputs: dict, module, build_directory: str | None, sources: Sequence[str],
              build_seconds: float) -> None:
-    so = Path(getattr(module, "__file__", "") or "")
+    """``module``: the loaded python module, or the built library's path (``is_python_module=False``)."""
+    so = Path(module if isinstance(module, str) else getattr(module, "__file__", "") or "")
     if not so.is_file():
         return
     folder = ext_root() / name
@@ -525,10 +526,12 @@ def load_extension(*, name: str, sources: Sequence[str], build_directory: str | 
                    extra_include_paths: Sequence[str] = (), extra_cflags: Sequence[str] = (),
                    extra_ldflags: Sequence[str] = (), extra_cuda_cflags: Sequence[str] = (),
                    with_cuda: bool | None = None, verbose: bool = False,
-                   extra_trees: Sequence[str | Path] = ()):
+                   extra_trees: Sequence[str | Path] = (), is_python_module: bool = True):
     """``torch.utils.cpp_extension.load`` through the content-keyed store (same arguments, same build).
 
     ``extra_trees``: source trees the build reaches by a relative include outside its ``csrc``; they join the key.
+    ``is_python_module=False``: a library that registers ``torch.ops`` (loaded with ``torch.ops.load_library``);
+    returns the stored library's path, as torch's loader returns the built one's.
     """
     from isoexec.core import load_timers
 
@@ -537,12 +540,20 @@ def load_extension(*, name: str, sources: Sequence[str], build_directory: str | 
     inputs = extension_inputs(name, sources, extra_include_paths=extra_include_paths, extra_cflags=extra_cflags,
                               extra_ldflags=extra_ldflags, extra_cuda_cflags=extra_cuda_cflags,
                               with_cuda=with_cuda, extra_trees=extra_trees)
+    if not is_python_module:
+        inputs["is_python_module"] = False      # absent (not False) for python modules: their keys are unchanged
     key = key_of(inputs)
     if _PROBING[0]:
         raise _Probe(name, key, inputs)
     so = _stored(name, key)
     if so is not None:
-        module = _import(name, so)
+        if is_python_module:
+            module = _import(name, so)
+        else:
+            import torch
+
+            torch.ops.load_library(str(so))
+            module = str(so)
         load_timers.add("ext.store_hit", time.monotonic() - start)
         return module
     if prebuilt_only():
@@ -564,17 +575,20 @@ def load_extension(*, name: str, sources: Sequence[str], build_directory: str | 
         kwargs["build_directory"] = build_directory
     if with_cuda is not None:
         kwargs["with_cuda"] = with_cuda
+    if not is_python_module:
+        kwargs["is_python_module"] = False
     module = cpp_extension.load(**kwargs)
     seconds = time.monotonic() - start
     load_timers.add("ext.build", seconds)
-    so_dir = os.path.dirname(getattr(module, "__file__", "") or "") or build_directory
-    _publish(name, key, inputs, module, so_dir, sources, seconds)
+    built = module if isinstance(module, str) else getattr(module, "__file__", "") or ""
+    so_dir = os.path.dirname(built) or build_directory
+    _publish(name, key, inputs, built, so_dir, sources, seconds)
     return module
 
 
 # ----------------------------------------------------------------------------------------------- the registry
 
-#: Every IsoExec SM100 torch extension: (label, module, entry point, args). ``build`` makes them all (CPU only);
+#: Every IsoExec SM100 torch extension and the per-arch pik owner images: (label, module, entry point, args). ``build`` makes them all (CPU only);
 #: ``verify`` recomputes each key from the checkout and the toolchain at hand.
 EXTENSIONS: tuple[tuple[str, str, str, tuple], ...] = (
     ("deep_gemm_C", "isoexec.ops._vendor.deep_gemm._extension", "extension", ()),
@@ -608,6 +622,10 @@ EXTENSIONS: tuple[tuple[str, str, str, tuple], ...] = (
     ("router_sm100", "isoexec.ops.moe.router_sm100._extension", "extension", ()),
     ("norms_sm100", "isoexec.ops.norms.norms_sm100._extension", "extension", ()),
     ("mhc_sm100", "isoexec.ops.residual.mhc_sm100._extension", "extension", ()),
+    ("v41_quant_sm100", "isoexec.ops.quant.deepseek_v41_native._extension", "extension", ()),
+    # pik owner collectives: one image per arch (explicit -gencode), loaded for the live device at run time
+    *((f"pik_owner_{kind}_sm{arch}", "isoexec.ops.collectives.pik.owner", fn, (arch,))
+      for kind, fn in (("allreduce", "_ext"), ("lamport", "_lext"), ("flat", "_fext")) for arch in ("90a", "100a")),
 )
 
 

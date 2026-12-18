@@ -205,6 +205,8 @@ void row_bwd(int64_t kind, const torch::Tensor &x, const torch::Tensor &dy, int6
         case 4: row_bwd_kernel<512, true, 0><<<blocks, 256, 0, stream>>>(p); break;
         case 5: row_bwd_kernel<512, false, 1><<<blocks, 256, 0, stream>>>(p); break;
         case 8: row_bwd_kernel<512, true, 1><<<blocks, 256, 0, stream>>>(p); break;
+        // ROW_COMPRESSED_KV_NVFP4: straight-through quantizer, NoPE pairs rotated by the identity, so kind 5's backward
+        case 10: row_bwd_kernel<512, false, 1><<<blocks, 256, 0, stream>>>(p); break;
         default: TORCH_CHECK(false, "row kind has no backward");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();

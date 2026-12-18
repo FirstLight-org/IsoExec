@@ -752,14 +752,16 @@ sparse_leaf_kernel(const __grid_constant__ LeafParams p, const __grid_constant__
             uint32_t rP[kValsS / 2];
             float prs[kValsS / 2];                                   // the lane's pair sums p0 + p1, in order
 if constexpr (kDiet) {
-            // Packed f32x2 (FMUL2.FTZ / FADD2.FTZ: the same per-element RN roundings as the scalar
-            // FMUL.FTZ / FADD.FTZ, so the same bits): x = s * scale_log2 then + (-new_max) (a - b == a + (-b)
-            // exactly); the pair sums of rows a and b (elements i, i+2 of a 4-group) in one FADD2
+            // x = s * scale_log2 then + (-new_max) (a - b == a + (-b) exactly), the scalar FMUL.FTZ and FADD.FTZ of the
+            // other branch: __fmul_rn / __fadd_rn, not a packed f32x2 pair, which CUDA 13.0's ptxas contracts into one
+            // FFMA2 (a single rounding).  The pair sums of rows a and b (elements i, i+2 of a 4-group) in one FADD2
+            // (packed: the same per-element RN rounding as the scalar FADD.FTZ, so the same bits)
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < kValsS; i += 4) {
-                const float2 sl2 = make_float2(scale_log2, scale_log2);
-                const float2 xa = __fadd2_rn(__fmul2_rn(make_float2(rS(i), rS(i + 1)), sl2), make_float2(-new_max[0], -new_max[0]));
-                const float2 xb = __fadd2_rn(__fmul2_rn(make_float2(rS(i + 2), rS(i + 3)), sl2), make_float2(-new_max[1], -new_max[1]));
+                const float2 xa = make_float2(__fadd_rn(__fmul_rn(rS(i), scale_log2), -new_max[0]),
+                                              __fadd_rn(__fmul_rn(rS(i + 1), scale_log2), -new_max[0]));
+                const float2 xb = make_float2(__fadd_rn(__fmul_rn(rS(i + 2), scale_log2), -new_max[1]),
+                                              __fadd_rn(__fmul_rn(rS(i + 3), scale_log2), -new_max[1]));
                 const float p0 = exp2f(xa.x), p1 = exp2f(xa.y), p2 = exp2f(xb.x), p3 = exp2f(xb.y);
                 const float2 ps = __fadd2_rn(make_float2(p0, p2), make_float2(p1, p3));
                 prs[i / 2] = ps.x;
