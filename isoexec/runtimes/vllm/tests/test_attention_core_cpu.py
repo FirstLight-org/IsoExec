@@ -61,7 +61,7 @@ def test_native_attention_registration_preserves_graph_weights_and_layer_identit
         backend = sys.modules["isoexec.ops.attention.varlen_backend"].PyTorchVarlenAttentionBackend
         assert layer.attn_backend is backend
         bound = module.slots.resolved()["core"]
-        assert bound.op == "attention.core.gqa" and bound.impl == "sm90_fa3_segsplit_v1_paged"
+        assert bound.op == "attention.core.gqa" and bound.impl == "sm90_fa3_policy_v3_paged"
         assert bound.provider == "runtimes.vllm" and bound.version is not None
         assert bound.inputs == {} and not module.slots.unfilled()
         assert body.get_buffer(f"layers.{index}.mixer.core._k_scale") is layer._k_scale

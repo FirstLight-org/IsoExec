@@ -44,6 +44,9 @@ def _fn_body(src: str, signature: str) -> str:
 def test_lamport_build_contains_a_native_device_image(monkeypatch, tmp_path, cap, arch):
     from torch.utils import cpp_extension
     monkeypatch.setenv("PIK_CACHE", str(tmp_path))
+    # a cold content-keyed store: the build is reached (a stored image of a real build would be imported instead)
+    monkeypatch.setenv("ISOEXEC_PREBUILT_DIR", str(tmp_path / "store"))
+    monkeypatch.delenv("ISOEXEC_PREBUILT_ONLY", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: cap)
     monkeypatch.setattr(cpp_extension, "load", lambda **kw: kw)
     kwargs = OWNER._lext.__wrapped__()

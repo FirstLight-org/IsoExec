@@ -42,6 +42,34 @@ def score(logits: torch.Tensor, routing: str) -> torch.Tensor:
     raise ValueError(routing)
 
 
+_DIV_FULL = None
+
+
+def div_full(a: float, d: torch.Tensor) -> torch.Tensor:
+    """``a / d`` as native ``dsv4_topk``'s Triton ``div.full.f32`` on CUDA fp32; elsewhere the exact quotient rounded
+    once (MUFU.RCP has no host equivalent)."""
+    if d.dtype != torch.float32 or not d.is_cuda:
+        return a / d
+    global _DIV_FULL
+    if _DIV_FULL is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _div(d_ptr, o_ptr, a, n, BLOCK: tl.constexpr):
+            i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            tl.store(o_ptr + i, a / tl.load(d_ptr + i, mask=i < n, other=1.0), mask=i < n)
+
+        def _launch(a_, d_):
+            d_ = d_.contiguous()
+            out = torch.empty_like(d_)
+            if d_.numel():
+                _div[(triton.cdiv(d_.numel(), 1024),)](d_, out, float(a_), d_.numel(), BLOCK=1024)
+            return out
+        _DIV_FULL = _launch
+    return _DIV_FULL(a, d)
+
+
 def _canon(r: torch.Tensor) -> torch.Tensor:
     return torch.where(torch.isnan(r), torch.full_like(r, float("-inf")), r)
 
@@ -102,8 +130,8 @@ def route_reference(logits: torch.Tensor, *, routing: str, top_k: int, n_group: 
                     topk_group: int = 1, expert_bias: torch.Tensor | None = None,
                     routed_scale: float = 1.0, num_shared: int = 0,
                     mask: torch.Tensor | None = None, dtype: torch.dtype = torch.float32,
-                    return_rank_order: bool = False):
-    """The declared program. ``dtype=torch.float64`` is the float64 twin (report-only)."""
+                    return_rank_order: bool = False, renorm: str = "eps"):
+    """The declared program (``dtype=torch.float64``: the float64 twin, report-only; ``renorm``: ``ops.RENORM``)."""
     x = logits.to(dtype)
     T, E = x.shape
     s = score(x, routing)
@@ -115,8 +143,13 @@ def route_reference(logits: torch.Tensor, *, routing: str, top_k: int, n_group: 
         allowed = torch.ones(T, E, dtype=torch.bool, device=x.device)
     ranked = _selection(r, allowed, top_k)                            # rank order
     sc = score(torch.gather(x, 1, ranked), routing)
-    denom = selected_sum(sc, ranked) + 1e-20
-    w = (sc / denom.unsqueeze(-1)) * routed_scale
+    total = selected_sum(sc, ranked)
+    if renorm == "native":
+        factor = div_full(routed_scale, torch.where(total > 0, total, torch.ones_like(total)))
+        w = sc * factor.unsqueeze(-1)
+    else:
+        denom = total + 1e-20
+        w = (sc / denom.unsqueeze(-1)) * routed_scale
     if return_rank_order:
         return ranked.to(torch.int32), w
     order = torch.argsort(ranked, dim=-1)                             # ascending expert id
@@ -198,7 +231,7 @@ __all__ = ["GROUPED", "SQRTSOFTPLUS", "deepgemm_mega_gate", "group_scores",
 
 def route_backward_reference(dp, x, router_w, logits, *, routing, top_k, n_group=1, topk_group=1,
                              expert_bias=None, routed_scale=1.0, num_shared=0, mask=None,
-                             seg_t=None):
+                             seg_t=None, renorm="eps"):
     """The declared backward, op for op (``csrc/backward.cu``); bit-equal to ops.route_backward on
     CUDA. Returns (dx bf16, dw fp32, dl fp32 [T, k], idx int32 [T, k+S])."""
     T, E = logits.shape
@@ -209,7 +242,8 @@ def route_backward_reference(dp, x, router_w, logits, *, routing, top_k, n_group
     ranked, _ = route_reference(logits, return_rank_order=True, **kw)
     ranked = ranked.long()
     s_rank = score(torch.gather(logits, 1, ranked), routing)
-    D = selected_sum(s_rank, ranked) + 1e-20
+    total = selected_sum(s_rank, ranked)
+    D = torch.where(total > 0, total, torch.ones_like(total)) if renorm == "native" else total + 1e-20
     order = torch.argsort(ranked, dim=-1)
     ids = torch.gather(ranked, 1, order)
     s = torch.gather(s_rank, 1, order)

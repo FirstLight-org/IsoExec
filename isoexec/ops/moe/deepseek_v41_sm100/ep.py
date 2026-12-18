@@ -6,8 +6,8 @@
   no host sync).
 
 Outputs, dx and owned experts' gradients are bitwise the single-rank recipe on the concatenated batch.
-Replicated router and shared-at-home gradients are summed in fixed EP-rank order here; callers
-must not reduce them over the same EP group again.
+Replicated router and shared-at-home gradients are summed in fixed EP-rank order, here or once per step
+(``collectives/ep_step_sum``); callers must not reduce them over the same EP group again.
 Local operands are this rank's experts in ``ExpertMap.local_experts(rank)`` order.
 """
 from __future__ import annotations
@@ -54,7 +54,7 @@ def _exchange_forward(x, router_w, bias, gu, dn, *, top_k, routed_scale, limit, 
     owner_tab, local_tab = emap.tables(comm.rank, x.device)
     ids_ext, probs_ext, logits = _route(x, router_w, bias, top_k, routed_scale, emap.E, return_logits)
     rt = epf._plan_routes(ids_ext, owner_tab, comm)
-    rows, lids, probs = epf.dispatch_all(rt, comm, x, local_tab.index_select(0, ids_ext.reshape(-1).long()),
+    rows, lids, probs = epf.dispatch_all(rt, comm, x, local_tab.index_select(0, ids_ext.reshape(-1).long()).int(),
                                          probs_ext.reshape(-1))
     roots, state = _owner_forward(rows, lids, probs, gu, dn, limit)
     buf = epf.ret(rt, comm, roots)                    # send-buffer order, read through rt.home_rows()
@@ -82,6 +82,7 @@ class _EPTrain(torch.autograd.Function):
                                                        limit=limit, emap=emap, comm=comm, return_logits=True)
             y = _fold_f32(buf, rt.home_rows()) if T else x.new_empty((0, H))
         ctx.cfg, ctx.rt, ctx.state, ctx.logits = cfg, rt, state, logits
+        ctx.deferral = epf.deferral(comm, emap, router_w, gu, dn)
         # a trainer's stacked expert copies are saved as their parameters and re-stacked in backward
         save_operands(ctx, x, router_w, bias, gu, dn)
         return y
@@ -100,7 +101,7 @@ class _EPTrain(torch.autograd.Function):
         with torch.no_grad():
             r_dY = epf.dispatch_rows(rt, comm, dy.to(torch.bfloat16).contiguous())   # dO of every route (bytes)
             n, G = r_dY.size(0), gu.size(0)
-            l_dx = torch.empty((n, H), dtype=torch.float32, device=dev)
+            l_dx = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
             l_dp = torch.empty(n, dtype=torch.float32, device=dev)
             d_gu, d_dn = torch.zeros_like(gu), torch.zeros_like(dn)
             if n:
@@ -110,7 +111,8 @@ class _EPTrain(torch.autograd.Function):
                 dgu, hb, dw = cs.act_backward_weighted(cs_training.dgrad(dYg, dn, off), proj, gp, limit)
                 d_dn = cs_training.wgrad_into(dYg, hb, off, G, dn.dtype)
                 d_gu = cs_training.wgrad_into(dgu, x_rows, off, G, gu.dtype)
-                l_dx = epf.to_receive_order(cs_training.dgrad(dgu, gu, off), plan)
+                # each route row's dX rounded to BF16, as training._Train does
+                l_dx = epf.to_receive_order(cs_training.dgrad(dgu, gu, off).to(torch.bfloat16), plan)
                 l_dp = epf.to_receive_order(dw, plan)
             dX = epf.ret(rt, comm, l_dx)
             dp_rows = epf.ret(rt, comm, l_dp)
@@ -119,12 +121,12 @@ class _EPTrain(torch.autograd.Function):
                 dp = dp_rows.index_select(0, hr[:, :top_k].reshape(-1).long()).view(T, top_k)
                 dxr, dwr, _, _ = router.route_backward(dp, x, router_w, ctx.logits, routing=ROUTING, top_k=top_k,
                                                        expert_bias=bias, routed_scale=routed_scale, num_shared=1)
-                rows = torch.cat((dX, dxr.float()), 0)
+                rows = torch.cat((dX.float(), dxr.float()), 0)                # exact BF16 -> FP32 widenings
                 tail = torch.arange(T * S, T * S + T, dtype=torch.int32, device=dev)[:, None]
                 dx = cs_training.fold_rows(rows, torch.cat((hr, tail), 1).contiguous())
             else:
                 dx, dwr = torch.empty_like(x), torch.zeros_like(router_w, dtype=torch.float32)
-            dwr, d_gu, d_dn = epf.reduce_replicated_grads(comm, emap, dwr, d_gu, d_dn)
+            dwr, d_gu, d_dn = epf.reduce_replicated_grads(comm, emap, dwr, d_gu, d_dn, deferral=ctx.deferral)
             dwr = dwr.to(router_w.dtype)
         return dx, dwr, None, d_gu, d_dn, None
 

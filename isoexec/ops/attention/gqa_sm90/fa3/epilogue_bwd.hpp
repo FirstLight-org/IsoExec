@@ -19,8 +19,9 @@ namespace flash {
 using namespace cute;
 
 template <class TileShape_MNK_, class Element_, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1>
+          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1, bool StoreDV=true>
 struct CollectiveEpilogueBwd {
+    // StoreDV = false: IsoExec's dQ pass (mainloop IsoMode 2) has no dV; only the "dK" tile (dQ) is written.
 
     using TileShape_MNK = TileShape_MNK_;
     using Element = Element_;
@@ -192,7 +193,7 @@ struct CollectiveEpilogueBwd {
 
         // Make sure all WGs have finished reading K and V
         flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
-        cute::copy(smem_tiled_copy_dKV, taccdVrdV, taccdVsdV);
+        if constexpr (StoreDV) { cute::copy(smem_tiled_copy_dKV, taccdVrdV, taccdVsdV); }
         cute::copy(smem_tiled_copy_dKV, taccdKrdK, taccdKsdK);
         if constexpr (Use_TMA) {
             cutlass::arch::fence_view_async_shared(); // ensure smem writes are visible to TMA
@@ -214,7 +215,7 @@ struct CollectiveEpilogueBwd {
                 cutlass::arch::NamedBarrier::sync(NumEpilogueThreads + cutlass::NumThreadsPerWarp,
                                                 cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
                 if (cute::elect_one_sync()) {
-                    cute::copy(params.tma_store_dV, tdVsdV, tdVgdV);
+                    if constexpr (StoreDV) { cute::copy(params.tma_store_dV, tdVsdV, tdVgdV); }
                     cute::copy(params.tma_store_dK, tdKsdK, tdKgdK);
                     tma_store_arrive();
                 }
@@ -252,8 +253,10 @@ struct CollectiveEpilogueBwd {
             for (int k = 0; k < size(tdKVpdK); ++k) { tdKVpdK(k) = get<1>(tdKVcdKV(_0{}, _0{}, k)) < get<1>(params.shape_dK); }
             // Need to check OOB when reading from smem if kBlockN isn't evenly tiled
             static constexpr bool EvenN = kBlockN % CUTE_STATIC_V(size<0>(GmemLayoutAtom{})) == 0;
+            if constexpr (StoreDV) {
             flash::copy</*Is_even_MN=*/EvenN, /*Is_even_K=*/true, /*Clear_OOB_MN=*/false>(
                 gmem_tiled_copy_dKV, tdKVsdV, tdKVrdV, tdKVcdKV, tdKVpdV, kBlockN);
+            }
             flash::copy</*Is_even_MN=*/EvenN, /*Is_even_K=*/true, /*Clear_OOB_MN=*/false>(
                 gmem_tiled_copy_dKV, tdKVsdK, tdKVrdK, tdKVcdKV, tdKVpdK, kBlockN);
             // // Tell warp 0 that smem_k and smem_v are ready
@@ -261,9 +264,11 @@ struct CollectiveEpilogueBwd {
             // flash::named_barrier_arrive(NumEpilogueThreads + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::KVEmpty) /*id*/);
             // Construct identity layout for gdKV
             // Clear_OOB_K must be false since we don't want to write zeros to gmem
+            if constexpr (StoreDV) {
             flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
                 gmem_tiled_copy_dKV, tdKVrdV, tdKVgdV, tdKVcdKV, tdKVpdV, std::min(seqlen_info.seqlen - n_block * kBlockN, kBlockN)
             );
+            }
             flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
                 gmem_tiled_copy_dKV, tdKVrdK, tdKVgdK, tdKVcdKV, tdKVpdK, std::min(seqlen_info.seqlen - n_block * kBlockN, kBlockN)
             );
@@ -311,9 +316,11 @@ struct CollectiveEpilogueBwd {
         flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
             gmem_tiled_copy_dKV, tdKVrdKV, tdKVgdK, tdKVcdKV, tdKVpdK, seqlen_info.seqlen - n_block * kBlockN
         );
+        if constexpr (StoreDV) {
         flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
             gmem_tiled_copy_dKV, tdKVrdKV, tdKVgdV, tdKVcdKV, tdKVpdV, seqlen_info.seqlen - n_block * kBlockN
         );
+        }
     }
 
 };

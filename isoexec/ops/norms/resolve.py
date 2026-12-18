@@ -20,15 +20,20 @@ QK_CONVENTIONS: tuple[str, ...] = ("rms_zero_centered", "rms")
 RESIDUAL_JOINS: tuple[str, ...] = ("residual.add.attn", "residual.add.mlp")
 
 
-def _supported_width(package: str, width: int, *, op: str, site: str, recipe: str) -> None:
-    """Refuse a width the norm recipe has no forward for, naming the op, the width and the recipe."""
+def _supported_width(package: str, width: int, *, op: str, site: str, recipe: str, gated: bool = False) -> None:
+    """Refuse a width the package has no kernel for, naming the op, the width and the recipe.
+
+    A package may state its gated out-norm widths apart from its RMS widths (``gated_supported_width`` /
+    ``GATED_WIDTHS``); otherwise ``supported_width`` / ``RMS_WIDTHS`` serve both."""
     ops = package_module(package, "ops")
-    if not ops.supported_width(int(width)):
+    check = getattr(ops, "gated_supported_width", ops.supported_width) if gated else ops.supported_width
+    offered = getattr(ops, "GATED_WIDTHS" if gated else "RMS_WIDTHS", None)
+    if not check(int(width)):
         raise refuse(
             op,
             site=site,
             asked={"width": int(width)},
-            on_offer="N % 256 == 0, N == 128, N == 384",
+            on_offer=tuple(sorted(offered)) if offered is not None else "N % 256 == 0, N == 128, N == 384",
             why=(
                 f"{recipe} has no forward for width {int(width)}; this model has no SM90 norm at this "
                 f"site, and the eager torch statement is a different rounding schedule rather than a "
@@ -144,7 +149,7 @@ def resolve(op: str, *, site: str, convention: str | None = None, width: int | N
         if width is None:
             raise refuse(op, site=site, asked={"width": None}, on_offer="an integer width",
                          why="recipe v1 admits a closed set of widths, so it cannot be selected without one.")
-        _supported_width(package, width, op=op, site=site, recipe=f"ops/{package} gated recipe v1")
+        _supported_width(package, width, op=op, site=site, recipe=f"ops/{package} gated recipe v1", gated=True)
         return resolution(
             op, integ.GATED_IMPL, integ.gated(True), provider=provider_of(package), site=site,
             inputs={"activation": activation},

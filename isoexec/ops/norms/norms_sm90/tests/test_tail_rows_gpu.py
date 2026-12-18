@@ -6,7 +6,7 @@ bytes by different threads, a data race under the PTX memory model even though t
 norms_sm100 finding; the same clamp was in norms_sm90 rms_fwd at the 16-lane widths 128/384 and in gated_fwd,
 e.g. the 27B SkyRL trainer's 1591 tokens x 12 value heads = 19092 rows with 16-row groups). The surplus slots
 now load row M-1 only to take part in the warp's shuffles and store nothing. The duplicate store itself is not
-observable from the bytes; the PTX checker (project-x nccs_isoexec/isoexec_schedule/rmsnorm/ptx_sm90.py) proves
+observable from the bytes; the PTX checker proves
 the single owner. This test pins what is observable: every tail shape gives the oracle's bits, rows outside the
 view are untouched, and the result does not depend on where the tail falls.
 """

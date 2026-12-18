@@ -11,9 +11,10 @@ The check is a collective (every rank of the group, outside CUDA graph capture, 
 cached per group.
 
 ``symmetric_admission(group)`` extends the host check to everything torch's symmetric memory needs from the peers
-(one host, pairwise distinct physical GPUs by device UUID, distinct ordinals unless overlap is allowed) and returns
-a NAMED verdict that every rank derives from the same gathered rows: the transport decision of every
-symmetric-memory fast path is taken from it once, at prepare time, never from a local exception on one rank.
+(one host, pairwise distinct physical GPUs by device UUID) and returns a NAMED verdict that every rank derives from
+the same gathered rows: the transport decision of every symmetric-memory fast path is taken from it once, at
+prepare time, never from a local exception on one rank. Distinct GPUs behind colliding ordinals (one visible GPU per
+rank, as under Ray) are admitted with torch's ordinal check relaxed in-process.
 """
 from __future__ import annotations
 
@@ -87,27 +88,29 @@ def require_one_host(group, mechanism: str) -> None:
 # ------------------------------------------------------------------------------ symmetric-memory peer admission
 # mature reference: ``pik/lane.py`` ``classify`` / ``_probe`` (the trainer's physical peer policy): one gather of
 # every rank's (host, device UUID, ordinal), a pure decision from the gathered rows, so every rank takes the same
-# branch before any rendezvous. Deviation: the verdict names its reason (receipts) and the tried transport is not
-# probed with a test rendezvous (each caller's own setup goes through ``symm_setup``'s counted agreement).
+# branch before any rendezvous, and colliding ordinals of distinct GPUs relax torch's ordinal check. Deviation: the
+# verdict names its reason (receipts) and the tried transport is not probed with a test rendezvous (each caller's own
+# setup goes through ``symm_setup``'s counted agreement).
 
 _OVERLAP_ALLOW = "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES"
 
 
 class SymmetricPeersError(NodeLocalityError):
     """A symmetric-memory mechanism was asked to run over a group whose ranks cannot map each other's device
-    memory as distinct peers (two ranks on one GPU, ranks on several hosts, or colliding device ordinals torch
-    refuses). Subclass of :class:`NodeLocalityError`, so every caller that keeps its NCCL realization for a group
+    memory as distinct peers (two ranks on one GPU, ranks on several hosts, or a rank without a CUDA device
+    identity). Subclass of :class:`NodeLocalityError`, so every caller that keeps its NCCL realization for a group
     across hosts keeps it here too."""
 
 
 class PeerAdmission(NamedTuple):
     """Whether a group may use symmetric memory, a short reason tag for transport receipts
-    (``one_host_distinct_gpus`` | ``single_rank`` | ``multi_host`` | ``shared_device`` | ``overlapping_ordinals`` |
-    ``no_cuda_device``), and a sentence naming the ranks and devices."""
+    (``one_host_distinct_gpus`` | ``single_rank`` | ``multi_host`` | ``shared_device`` | ``no_cuda_device``), a
+    sentence naming the ranks and devices, and whether torch's ordinal check must be relaxed."""
 
     symmetric: bool
     reason: str
     detail: str = ""
+    relax_ordinals: bool = False
 
 
 _ADMISSION: dict = {}
@@ -135,9 +138,8 @@ def peer_row(device=None) -> tuple[str, str, int, bool]:
 
 
 def classify_peers(rows) -> PeerAdmission:
-    """Pure, rank-uniform decision from every rank's :func:`peer_row` (group-rank order). Symmetric memory needs
-    one host, pairwise distinct physical GPUs, and (torch's allocator check) distinct ordinals unless every rank
-    allows overlapping ordinals."""
+    """Pure, rank-uniform decision from every rank's :func:`peer_row` (group-rank order): one host and pairwise
+    distinct GPUs by UUID; distinct GPUs colliding on an ordinal are admitted with ``relax_ordinals``."""
     rows = [tuple(r) for r in rows]
     if len(rows) < 2:
         return PeerAdmission(True, "single_rank", "a group of one rank needs no peer mapping")
@@ -159,10 +161,11 @@ def classify_peers(rows) -> PeerAdmission:
                              "; ".join(f"ranks {r} share one GPU ({u})" for u, r in shared.items())
                              + " (torch's symmetric memory refuses peers on one device)")
     ordinals = [row[2] for row in rows]
-    if len(set(ordinals)) != len(ordinals) and not all(row[3] for row in rows):
-        return PeerAdmission(False, "overlapping_ordinals",
-                             f"distinct GPUs behind colliding device ordinals {ordinals} (one visible GPU per rank); "
-                             f"torch refuses them unless {_OVERLAP_ALLOW}=1 on every rank")
+    if len(set(ordinals)) != len(ordinals):
+        return PeerAdmission(True, "one_host_distinct_gpus",
+                             f"{len(rows)} ranks on one host, distinct GPUs by device UUID behind colliding device "
+                             f"ordinals {ordinals} (one visible GPU per rank); torch's ordinal check relaxed "
+                             f"({_OVERLAP_ALLOW}=1)", relax_ordinals=True)
     return PeerAdmission(True, "one_host_distinct_gpus", f"{len(rows)} ranks on one host, distinct GPUs")
 
 
@@ -170,7 +173,8 @@ def symmetric_admission(group) -> PeerAdmission:
     """The group-agreed verdict whether ``group`` may use symmetric memory (collective at the first call per group:
     every rank of the group, outside CUDA graph capture, in the same order; cached per group object afterwards).
     Every rank derives the verdict from the same gathered rows, so every rank takes the same transport; nothing is
-    decided from a local exception."""
+    decided from a local exception. A ``relax_ordinals`` verdict sets ``TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES=1``
+    in-process and leaves it set."""
     import torch.distributed as dist
 
     if group is None and not dist.is_initialized():
@@ -187,6 +191,8 @@ def symmetric_admission(group) -> PeerAdmission:
     rows = [None] * dist.get_world_size(g)
     dist.all_gather_object(rows, peer_row(), group=g)
     verdict = classify_peers(rows)
+    if verdict.symmetric and verdict.relax_ordinals:
+        os.environ[_OVERLAP_ALLOW] = "1"
     _ADMISSION[key] = (g, verdict)
     return verdict
 

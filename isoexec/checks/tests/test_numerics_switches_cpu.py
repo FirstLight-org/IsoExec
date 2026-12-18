@@ -124,3 +124,46 @@ def test_every_compared_switch_has_a_declared_default():
         flag = flags.get(name)
         assert not flag.default_dynamic, name
         assert isinstance(flag.default, str), name
+
+
+_NATIVE_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp")
+
+
+def _native_env_reads() -> dict[str, list[str]]:
+    """``{env key: [files]}`` for ``getenv("...")`` in the C++/CUDA sources under ``ops/`` and ``runtimes/``.
+
+    The extensions read their switches themselves (once per process or per launch), so the Python scan above
+    never sees them; a deployment record must still name every switch that picked an execution path."""
+    import re
+
+    pattern = re.compile(r'getenv\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)')
+    found: dict[str, list[str]] = {}
+    for root in NUMERICS_ROOTS:
+        base = os.path.join(ISOEXEC_DIR, root)
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "tests"))
+            for filename in sorted(filenames):
+                if not filename.endswith(_NATIVE_SUFFIXES):
+                    continue
+                path = os.path.join(dirpath, filename)
+                with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                    for key in pattern.findall(handle.read()):
+                        found.setdefault(key, []).append(os.path.relpath(path, ISOEXEC_DIR))
+    return found
+
+
+def test_every_native_env_read_is_declared_and_classified():
+    reads = _native_env_reads()
+    assert "ISOEXEC_MM_SM90_PDL" in reads, "the native env scan missed a known read; the scan is broken"
+    declared = {f.name for f in flags.FLAGS}
+    table = set(flags.NUMERICS_SWITCHES) | set(flags.SIDE_LOCAL_SWITCHES)
+    missing = {key: sites for key, sites in sorted(reads.items()) if key.startswith("ISOEXEC") and key not in declared}
+    assert not missing, f"read by an extension but not declared in core/flags.FLAGS: {missing}"
+    # Classification is required of the SM90 extensions; two SM100 reads (ISOEXEC_SMALL_PDL,
+    # ISOEXEC_QKV_POST_SPLIT_ROWS) are declared but predate the two-table classification.
+    unclassified = {key: sites for key, sites in sorted(reads.items())
+                    if key.startswith("ISOEXEC") and key not in table and any("_sm90" in site for site in sites)}
+    assert not unclassified, (
+        "read by an SM90 extension but in neither core/flags.NUMERICS_SWITCHES nor core/flags.SIDE_LOCAL_SWITCHES: "
+        f"{unclassified}"
+    )

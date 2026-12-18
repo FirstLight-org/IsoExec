@@ -56,7 +56,7 @@ inline int fwd_threads(Lanes l, int64_t rows) { return l.L >= 32 || rows < 256 ?
 // EXECUTION PLAN (forward): which kernel runs a row. Never enters the arithmetic -- all of them run the same
 // lane chains on the same values in the same order (fwd.cuh).
 //   Quad    A = 4 (Lv = 128): one row per 4-warp CTA, warp q runs chain q on its own chunks, one barrier
-//           (rms_fwd_quad). Measured on H100 (section51 norms bench, 2026-12-11) the fastest at hidden 2048
+//           (rms_fwd_quad). Measured on H100 (norms bench, 2026-12-11) the fastest at hidden 2048
 //           and 5120 from 64 rows to 16k rows (decode 5120 x 80: 2.34 us vs 2.72 for v1's best plan).
 //   Narrow  one row per warp, its threads running all A chains (rms_fwd), many rows of a moderate width;
 //   Wide    one row per 4-warp CTA, one warp folds the whole row as it arrives while the others join,
@@ -94,7 +94,7 @@ inline int gated_rows_per_group(int64_t rows, int K) {
 }
 
 // EXECUTION PLAN (gated forward): load x and the gate with an L2 evict_first policy (a cache hint; never
-// enters the arithmetic). Measured on H100 (section51 norms bench, 128-wide value heads, 2026-12-10): the
+// enters the arithmetic). Measured on H100 (norms bench, 128-wide value heads, 2026-12-10): the
 // hint wins at 16k rows (-3%) and 64k-96k rows (35B 16k-token prefill 18.7 -> 16.0 us, 27B 4k-token
 // 27.4 -> 25.3 us) and loses at 36k-41k rows (35B 10240-token chunk, 27B veRL 3072 x 12: +6-7%) and from
 // 160k rows (27B 8192-token chunk, 35B trainer 20480 x 8: +3%). ``gated_once_override`` forces it

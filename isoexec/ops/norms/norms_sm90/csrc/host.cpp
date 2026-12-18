@@ -66,8 +66,10 @@ Tensor gate(const Tensor &z, int64_t n) {
               "norms_sm90: gate must be CUDA bfloat16 [T, hv, N]");
   // 128-bit loads need 16-byte alignment; 32-bit loads need 4. Below that (an odd element offset)
   // the gate is copied.
+  // The copy is a fresh allocation: contiguous() would return a contiguous view on an odd element offset
+  // unchanged (e.g. buf[1:].view(T, hv, N)), and the kernel's 32-bit loads would fault on it.
   if (z.stride(2) != 1 || uintptr_t(z.data_ptr()) % 4 || (z.stride(0) * 2) % 4 || (z.stride(1) * 2) % 4)
-    return z.contiguous();
+    return z.clone(at::MemoryFormat::Contiguous);
   return z;
 }
 
@@ -79,6 +81,11 @@ Bands override_bands(Lanes l, int64_t rows, int64_t max_bands) {
   int64_t iters = (units + bands - 1) / bands;
   return {(units + iters - 1) / iters, int(iters)};
 }
+
+// The weight a backward kernel reads: the forward's normalized weight (weight() above), so a strided or
+// misaligned w gives the same dx/dw as its contiguous copy. dw comes back in w's own shape.
+Tensor bwd_weight(const Tensor &w) { return w.defined() ? weight(w, w.numel()) : Tensor(); }
+Tensor as_weight_grad(const Tensor &dw, const Tensor &w) { return dw.defined() ? dw.view(w.sizes()) : dw; }
 
 struct FwdOut {
   Tensor out, h, rstd;
@@ -197,9 +204,9 @@ struct RMSNormFn : public torch::autograd::Function<RMSNormFn> {
     auto s = ctx->get_saved_variables();
     if (!grads[0].defined())
       return {Tensor(), Tensor(), Tensor(), Tensor()};
-    auto [dx, dw] =
-        rms_backward(grads[0], s[0], s[2], s[1], Tensor(), int(ctx->saved_data["mode"].toInt()), kMaxBands);
-    return {dx, dw, Tensor(), Tensor()};
+    auto [dx, dw] = rms_backward(grads[0], s[0], s[2], bwd_weight(s[1]), Tensor(),
+                                 int(ctx->saved_data["mode"].toInt()), kMaxBands);
+    return {dx, as_weight_grad(dw, s[1]), Tensor(), Tensor()};
   }
 };
 
@@ -215,12 +222,12 @@ struct AddRMSNormFn : public torch::autograd::Function<AddRMSNormFn> {
     auto s = ctx->get_saved_variables();
     Tensor dy = grads[0], dh = grads[1], dtot, dw;
     if (dy.defined()) {
-      std::tie(dtot, dw) =
-          rms_backward(dy, s[0], s[2], s[1], dh, int(ctx->saved_data["mode"].toInt()), kMaxBands);
+      std::tie(dtot, dw) = rms_backward(dy, s[0], s[2], bwd_weight(s[1]), dh,
+                                        int(ctx->saved_data["mode"].toInt()), kMaxBands);
     } else {
       dtot = dh;
     }
-    return {dtot, dtot, dw, Tensor(), Tensor()};
+    return {dtot, dtot, as_weight_grad(dw, s[1]), Tensor(), Tensor()};
   }
 };
 
@@ -236,8 +243,9 @@ struct GatedNormFn : public torch::autograd::Function<GatedNormFn> {
     auto s = ctx->get_saved_variables();
     if (!grads[0].defined())
       return {Tensor(), Tensor(), Tensor(), Tensor(), Tensor()};
-    GatedGrads g = gated_backward(grads[0], s[0], s[1], s[3], s[2], int(ctx->saved_data["mode"].toInt()), kMaxBands);
-    return {g.dx, g.dz, g.dw, Tensor(), Tensor()};
+    GatedGrads g = gated_backward(grads[0], s[0], s[1], s[3], bwd_weight(s[2]),
+                                  int(ctx->saved_data["mode"].toInt()), kMaxBands);
+    return {g.dx, g.dz, as_weight_grad(g.dw, s[2]), Tensor(), Tensor()};
   }
 };
 
@@ -343,6 +351,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("raw_gated_fwd", &raw_gated_fwd);
   m.def("raw_gated_bwd", &raw_gated_bwd);
   m.def("recipe", &recipe);
+  // The recipe's domain (a fold exists). What is BUILT is narrower: ops.RMS_WIDTHS / ops.GATED_WIDTHS, checked
+  // against the instantiation tables (tests/test_widths_built_cpu.py) and against this extension's launches
+  // (tests/test_widths_built_gpu.py).
   m.def("fwd_supported", &fwd_supported);
   // Execution plan only (tests/benchmarks): 0 measured plan, 1 narrow, 2 wide, 3 staged, 4 quad. Returns the old value.
   m.def("set_gated_rows", [](int v) { int old = gated_rows_override(); gated_rows_override() = v; return old; });

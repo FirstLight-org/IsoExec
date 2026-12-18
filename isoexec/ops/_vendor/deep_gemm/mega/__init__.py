@@ -1,6 +1,6 @@
 import torch
 import types
-from typing import Optional
+from typing import Optional, Tuple, Union
 from ..utils.math import align
 
 # noinspection PyBroadException
@@ -88,8 +88,99 @@ class SymmBuffer:
         self.x_sf = None
 
 
-# IsoExec (pruned to BF16): `get_symm_buffer_for_mega_moe`, `transform_weights_for_mega_moe` (FP8/FP4 SF
-# transforms and the BF16 interleave the canonical path does not use) and `fp8_fp4_mega_moe` are not part of this copy.
+# IsoExec (pruned to BF16): `get_symm_buffer_for_mega_moe` is not part of this copy (construct `SymmBuffer` directly).
+
+
+def _interleave_weights(t: torch.Tensor, gran: int = 8) -> torch.Tensor:
+    # [gate: 0..7, up: 0..7, gate: 8..15, up: 8..15, ...] instead of [gate | up]
+    # Unsqueeze for 2D
+    assert t.dim() in (2, 3)
+    squeeze_group_dim = t.dim() == 2
+    if squeeze_group_dim:
+        t = t.unsqueeze(0)
+
+    # Transpose
+    g, n, *rest = t.shape
+    half = n // 2
+    gate = t[:, :half].reshape(g, half // gran, gran, *rest)
+    up = t[:, half:].reshape(g, half // gran, gran, *rest)
+    result = torch.empty_like(t).copy_(torch.stack([gate, up], dim=2).reshape(g, n, *rest))
+    return result.squeeze(0) if squeeze_group_dim else result
+
+
+def _transpose_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
+    # Unsqueeze for 2D
+    assert sf.dtype == torch.int and sf.dim() in (2, 3)
+    squeeze_group_dim = sf.dim() == 2
+    if squeeze_group_dim:
+        sf = sf.unsqueeze(0)
+
+    # Transpose
+    num_groups, mn, packed_sf_k = sf.shape
+    assert mn % 128 == 0
+    result = (sf.reshape(num_groups, -1, 4, 32, packed_sf_k)
+                .transpose(2, 3)
+                .reshape(num_groups, mn, packed_sf_k))
+    result = torch.empty_like(sf).copy_(result)
+    return result.squeeze(0) if squeeze_group_dim else result
+
+
+def transform_weights_for_mega_moe(
+    l1_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    l2_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    activation: str = 'swiglu'
+) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+           Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
+    assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    if isinstance(l1_weights, tuple):
+        # FP8/FP4: interleave gate/up for weight and SF, then transpose L1 SF for UTCCP
+        l1_w = _interleave_weights(l1_weights[0])
+        l1_sf = _transpose_sf_for_utccp(_interleave_weights(l1_weights[1]))
+        l1_transformed = (l1_w, l1_sf)
+        # L2: only transpose SF for UTCCP
+        l2_transformed = (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1]))
+    else:
+        # BF16: L1 interleave gate/up, L2 unchanged
+        l1_transformed = _interleave_weights(l1_weights)
+        l2_transformed = l2_weights
+    return l1_transformed, l2_transformed
+
+
+def fp8_fp4_mega_moe(y: torch.Tensor,
+                     l1_weights: Tuple[torch.Tensor, torch.Tensor],
+                     l2_weights: Tuple[torch.Tensor, torch.Tensor],
+                     sym_buffer: SymmBuffer,
+                     shared_l1_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+                     shared_l2_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+                     cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+                     recipe: Tuple[int, int, int] = (1, 1, 32),
+                     activation: str = 'swiglu',
+                     activation_clamp: Optional[float] = None,
+                     fast_math: bool = True,
+                     isoexec_canonical: bool = False,
+                     isoexec_routed_act: int = 0,
+                     isoexec_replicated: bool = False):
+    """Upstream FP8xFP4 MegaMoE, or IsoExec's canonical V4.1 low-bit forward (``isoexec_routed_act``: 1 native).
+    ``isoexec_replicated``: every rank's buffer holds all rows (dispatch's bits); never use it for dispatch launches."""
+    args = (
+        y,
+        l1_weights, l2_weights,
+        shared_l1_weights, shared_l2_weights,
+        cumulative_local_expert_recv_stats,
+        sym_buffer.buffer,
+        sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank,
+        sym_buffer.num_experts, sym_buffer.num_topk,
+        recipe,
+        activation, activation_clamp,
+        fast_math
+    )
+    if isoexec_canonical:
+        _C.fp8_fp4_mega_moe_isoexec(*args, isoexec_routed_act, isoexec_replicated)
+    else:
+        assert not isoexec_replicated, 'The replicated-input protocol is canonical only'
+        _C.fp8_fp4_mega_moe(*args)
+
 
 
 def bf16_mega_moe(y: torch.Tensor,

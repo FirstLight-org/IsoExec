@@ -531,26 +531,40 @@ bool qk_ok(const at::Tensor &q, const at::Tensor &k, const at::Tensor &wq,
                   positions_ok(*positions, q) && rot > 0 && rot % 4 == 0 &&
                   rot <= d && mrope_mask_extent_ok(rot, m1, m2, positions->dim())));
 }
-// The one-warp-per-row forward applies to bf16 operands whose rows are 16-byte aligned and whose
-// rotation partner sits a whole number of lanes away. An execution choice: both plans are the same
-// arithmetic. ``ISOEXEC_ROPE_SM90_QK_WARP=0`` keeps the per-row CTA plan (tests compare the two).
-bool warp_plan(const at::Tensor &q, const at::Tensor &k, const at::Tensor &wq, const at::Tensor &wk,
-               int64_t rot) {
+// The one-warp-per-row forward: bf16 operands whose rotation partner sits a whole number of lanes away.
+// An execution choice (both plans are the same arithmetic, tests/test_qk_warp_plan_gpu.py), decided by the
+// switch, the dtype and the shapes ONLY -- never by an operand's address or strides, so every rank and every
+// view of the same values runs the same plan. ``ISOEXEC_ROPE_SM90_QK_WARP=0`` keeps the per-row CTA plan.
+bool warp_plan(const at::Tensor &q, int64_t rot) {
   static const bool off = [] {
     const char *e = std::getenv("ISOEXEC_ROPE_SM90_QK_WARP");
     return e && e[0] == '0';
   }();
   if (off || q.scalar_type() != at::kBFloat16)
     return false;
-  const int64_t d = q.size(2), E = d / 32;
-  auto al = [](const at::Tensor &t) {
-    return uintptr_t(t.data_ptr()) % 16 == 0 && (t.stride(0) * 2) % 16 == 0 && (t.stride(1) * 2) % 16 == 0 &&
-           t.stride(2) == 1;
-  };
-  const int64_t wbytes = wq.element_size() * E;
-  return al(q) && al(k) && uintptr_t(wq.data_ptr()) % 16 == 0 && uintptr_t(wk.data_ptr()) % 16 == 0 &&
-         wbytes % 4 == 0 &&
-         (rot == 0 || (rot / 2) % E == 0);
+  const int64_t E = q.size(2) / 32;
+  return rot == 0 || (rot / 2) % E == 0;
+}
+
+// What the warp plan's loads need, repaired by a real copy (a fresh allocation; contiguous() would hand a
+// contiguous view on an odd offset back unchanged):
+//  - q / k rows and the weights are read 16 bytes at a time: 16-byte base and row strides, unit lane stride;
+//  - the 1-D-position RoPE path reads cos/sin as float2 at even columns of a table row (p * rot floats,
+//    rot % 4 == 0): an 8-byte table base. ``buf[1:].view(P, rot)`` is a legal contiguous fp32 table on a
+//    4-byte offset. The interleaved M-RoPE path reads one float at a time and takes any table.
+bool warp_rows_aligned(const at::Tensor &t) {
+  const int64_t bytes = t.element_size();
+  return uintptr_t(t.data_ptr()) % 16 == 0 && t.stride(-1) == 1 &&
+         (t.dim() < 2 || (t.stride(-2) * bytes) % 16 == 0) && (t.dim() < 3 || (t.stride(-3) * bytes) % 16 == 0);
+}
+at::Tensor warp_operand(const at::Tensor &t) {
+  return warp_rows_aligned(t) ? t : t.clone(at::MemoryFormat::Contiguous);
+}
+bool warp_table_aligned(const at::Tensor &t) {
+  return uintptr_t(t.data_ptr()) % 8 == 0 && t.is_contiguous();
+}
+at::Tensor warp_table(const at::Tensor &t) {
+  return warp_table_aligned(t) ? t : t.clone(at::MemoryFormat::Contiguous);
 }
 } // namespace
 
@@ -587,7 +601,19 @@ qknorm_rope_forward(const at::Tensor &q_in, const at::Tensor &k_in,
   auto stream = at::cuda::getCurrentCUDAStream();
   const bool w32 = wq.scalar_type() == at::kFloat;
   float eps32 = float(eps);
-  if (warp_plan(q, k, wq, wk, rot) && T * int64_t(hq + hk) < (int64_t(1) << 31)) {
+  if (warp_plan(q, rot) && T * int64_t(hq + hk) < (int64_t(1) << 31)) {
+    // Operands the 16-byte / float2 loads cannot address are copied, never sent to the other plan.
+    q = warp_operand(q);
+    k = warp_operand(k);
+    wq = warp_operand(wq);
+    wk = warp_operand(wk);
+    rq.s0 = q.stride(0), rq.s1 = q.stride(1);
+    rk.s0 = k.stride(0), rk.s1 = k.stride(1);
+    at::Tensor tab; // keeps a copied table alive through the launch
+    if (rot && !mrope) {
+      tab = warp_table(*table);
+      P = positions_of(*positions, tab, m1, m2);
+    }
     const int64_t nrows = T * int64_t(hq + hk);
     const int E = int(q.size(2) / 32);
     const int rpc = 4; // rows (warps) per CTA

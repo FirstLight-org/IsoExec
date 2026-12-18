@@ -166,6 +166,29 @@ def test_activate_places_the_jit_caches_under_the_root(tmp_path, monkeypatch):
     assert os.access(os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"], os.X_OK)
 
 
+def test_a_seal_gate_inherited_from_another_host_is_rewritten_here(tmp_path, monkeypatch):
+    """A seal gate inherited from another host (missing here) is replaced by this host's own gate."""
+    fake = tmp_path / "cuda" / "bin" / "nvcc"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("#!/bin/sh\necho 'Cuda compilation tools, release 13.0, V13.0.88'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path / "cuda"))
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ.get('PATH', '')}")
+    monkeypatch.delenv(prebuilt.ENV_DIR, raising=False)
+    monkeypatch.delenv(prebuilt.ENV_ONLY, raising=False)
+    monkeypatch.delenv("TRITON_CACHE_MANAGER", raising=False)
+    monkeypatch.setenv("ISOEXEC_DG_JIT_SEAL", "serve,train")
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "here"))
+    monkeypatch.setenv("ISOEXEC_DG_JIT_NVCC_COMPILER", str(tmp_path / "elsewhere" / "nvcc-seal-0123456789ab"))
+    prebuilt.activate()
+    gate = os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"]
+    assert gate.startswith(str(tmp_path / "here")) and "nvcc-seal-" in gate and os.access(gate, os.X_OK)
+    out = subprocess.run([gate, "--version"], capture_output=True, text=True)
+    assert out.returncode == 0 and "release 13.0" in out.stdout
+    prebuilt.activate()                                 # an existing local gate is kept
+    assert os.environ["ISOEXEC_DG_JIT_NVCC_COMPILER"] == gate
+
+
 def test_triton_manager_refuses_a_missing_kernel(tmp_path, monkeypatch):
     pytest.importorskip("triton")
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
@@ -186,7 +209,11 @@ def unsealed(monkeypatch):
     monkeypatch.setenv(prebuilt_env.SEALED, "")              # recorded, so the teardown removes what seal() sets
     monkeypatch.delenv(prebuilt_env.SEALED)
     monkeypatch.setattr(prebuilt_env, "_TRITON_POINT", None)
-    return prebuilt_env
+    from torch._inductor import config as inductor_config
+
+    threads = inductor_config.compile_threads     # seal() sets it; monkeypatch's undo would delete the config entry
+    yield prebuilt_env
+    inductor_config.compile_threads = threads
 
 
 def test_an_engine_sealed_at_load_refuses_triton_from_the_end_of_its_warm_up(tmp_path, monkeypatch, unsealed):
@@ -226,7 +253,6 @@ def test_a_seal_without_load_arms_both_halves_at_one_point_as_before(monkeypatch
                 assert unsealed.seal(point) is expected, calls
                 assert os.environ.get(unsealed.SEALED) == before, calls
                 assert unsealed.triton_seal_point() == before, calls
-
 
 
 def test_a_seal_refusal_passes_through_a_transport_fallback(monkeypatch):
@@ -417,6 +443,19 @@ def test_verify_on_load_catches_a_changed_object_and_toolchain_header(fake_build
     header.write_text("v2")                                        # a toolchain header edited in place
     with pytest.raises(prebuilt.PrebuiltMissing, match="fails the load check"):
         prebuilt.load_extension(**_args(pkg))
+
+
+def test_the_seal_moves_inductor_compiles_into_the_sealed_process(monkeypatch, unsealed):
+    """The seal makes inductor compile in the sealed process (pool workers keep their start state)."""
+    from torch._inductor import config as inductor_config
+
+    monkeypatch.setenv(unsealed.ENV_SEAL, "train")
+    inductor_config.compile_threads = 32
+    assert not unsealed.seal("serve")
+    assert inductor_config.compile_threads == 32
+    assert unsealed.seal("train")
+    assert os.environ[unsealed.SEALED] == "train" and unsealed.triton_seal_point() == "train"
+    assert inductor_config.compile_threads == 1
 
 
 def test_a_failed_build_reports_the_compiler_error_not_the_log_tail():
