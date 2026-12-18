@@ -734,6 +734,55 @@ FLAGS: List[Flag] = [
         default_dynamic=True,
     ),
     Flag(
+        "ISOEXEC_PIK_CE_OVERLAP",
+        "1",
+        ("both",),
+        "pik large-M row-parallel site: reduction overlapped behind the producer GEMM on copy engines",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Schedule only (pik/ce_overlap.py): token chunks; the fp32 rank node, the policy's cross-rank tree "
+        "and the one bf16 RNE are unchanged, so the bits equal the serial site. Engages at M >= "
+        "ISOEXEC_PIK_CE_MIN_M on a P2P TP group of 2/4/8 with more than one hardware queue, eager only. "
+        "Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_MIN_M",
+        "2048",
+        ("both",),
+        "pik copy-engine overlap: rows from which a row-parallel site is overlapped",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_ROWS",
+        "0",
+        ("both",),
+        "pik copy-engine overlap: rows per token chunk (0 = 2048)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only; any chunking gives the same bits. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_TAIL",
+        "-1",
+        ("both",),
+        "pik copy-engine overlap: rows of the last chunk (-1 = half a chunk, 0 = uniform chunks)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only; any chunking gives the same bits. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_RESERVE_SMS",
+        "0",
+        ("both",),
+        "pik copy-engine overlap: SMs withheld from the producer GEMM for the owner fold (0 = none)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: the persistent GEMM's tile arithmetic does not depend on its CTA count, the fold's on "
+        "its grid. TP2 8xH100: 4 SMs gave -4%/-8% on 27B down_proj M 8192/16384 but +23% on o_proj M 8192; off.",
+    ),
+    Flag(
         "ISOEXEC_PIK_OVERLAP_CHUNKS",
         "0",
         ("trainer",),
@@ -1703,9 +1752,34 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
                                       "same bits; the group uses the minimum over its ranks (probe)",
     "ISOEXEC_PIK_OVERLAP": "schedule only (which stream runs a reduce, how many token chunks a site has); "
                            "per-element leaves/tree/root are unchanged; agreed across the TP group",
+    "ISOEXEC_PIK_CE_OVERLAP": "schedule only (token chunks of a large-M row-parallel site, copy-engine transport); "
+                              "fp32 node, cross-rank tree and root round unchanged; agreed across the TP group",
+    "ISOEXEC_PIK_CE_MIN_M": "schedule only (rows from which the copy-engine overlap engages); agreed across the TP group",
+    "ISOEXEC_PIK_CE_ROWS": "schedule only (rows per chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CE_TAIL": "schedule only (rows of the last chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CE_RESERVE_SMS": "schedule only (GEMM CTA count and fold grid); arithmetic independent of both",
     "ISOEXEC_PIK_OVERLAP_CHUNKS": "schedule only (token chunks of a pipelined row-parallel site); agreed across "
                                   "the TP group",
     "ISOEXEC_PIK_OVERLAP_MIN_M": "schedule only (rows from which a site is pipelined); agreed across the TP group",
+    # pik.rp_chunk (the fused large-M row-parallel site). Whether the site runs, and with which launch plan, never
+    # changes a bit: its fp32 node, cross-rank tree and root round are the next site's. Every rank of a TP group
+    # all-gathers ALL of these, resolved, once before the site's first communication (rp_chunk._agreed, an exact
+    # per-key record); a rank that differs is rp_chunk.ConfigDiverged on every rank, naming the key and the ranks.
+    # Trainer and engine may differ.
+    "ISOEXEC_PIK_CHUNK": "site selection only (auto / force / off); same bits as the next site; agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_TP": "site selection only (TP sizes the site serves); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_MIN_M": "site selection only (rows from which the site engages); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_R": "schedule only (comm CTAs withheld from the GEMM); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_ROWS": "schedule only (rows per chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_THREADS": "schedule only (threads per comm CTA); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_LAG": "schedule only (fold / gather lag in chunk steps); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_SERIAL": "schedule only (serial instead of overlapped form); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_SERIAL_R": "schedule only (comm CTAs of the serial form); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_ROLES": "schedule only (comm CTA role split); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_CONFIG": "schedule only (node GEMM tile config id); tile arithmetic is the config table's, "
+                                "bit-equal across ids by the mm_sm90 contract; agreed across the TP group",
+    "ISOEXEC_PIK_PLAN_MEMO": "memoization only (reduce-scatter plan reuse): the same kernels on the same buffers "
+                             "with the same arguments; processes and ranks may differ",
     "ISOEXEC_PIK_OVERLAP_COMM_SMS": "schedule only (persistent GEMM CTA cap during overlap); tile arithmetic is "
                                     "independent of the CTA count",
     "CUDA_DEVICE_MAX_CONNECTIONS": "hardware work-queue count; pik/lane.py reads it only to decide whether "

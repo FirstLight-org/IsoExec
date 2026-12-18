@@ -57,6 +57,7 @@ def fake_sm90(monkeypatch, gemm):
     ops = types.ModuleType("isoexec.ops.mm.mm_sm90.ops")
     ops.leaf_node = leaf_node
     ops.available = lambda: True
+    ops.choose_root_config = lambda M, N, m, K: None  # no direct bf16-root plan: the node + one rounding copy
     pkg = types.ModuleType("isoexec.ops.mm.mm_sm90")
     pkg.ops = ops
     monkeypatch.setitem(sys.modules, "isoexec.ops.mm.mm_sm90", pkg)

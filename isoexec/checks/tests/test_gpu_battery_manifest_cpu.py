@@ -237,6 +237,22 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/pik_overlap_gpu.py": (
         "spawns --world NCCL ranks itself (optionally one visible GPU per rank, --ray-sim) or --sim on one GPU"
     ),
+    "isoexec/ops/collectives/tests/pik_ce_overlap_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank, 2 to 8) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_reuse_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_graph_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank, 2 or 4) and needs that many visible GPUs; its "
+        "layout / config / mode / diverge legs pass only when no rank hangs (--timeout)"
+    ),
+    "isoexec/ops/collectives/tests/pik_plan_memo_gpu.py": (
+        "launched under torchrun (its docstring), one GPU per rank; a single-process pytest worker cannot launch it"
+    ),
     "isoexec/ops/collectives/tests/symm_setup_groups_gpu.py": (
         "spawns --world NCCL ranks itself (2 or 4, one GPU each) and needs that many visible GPUs"
     ),

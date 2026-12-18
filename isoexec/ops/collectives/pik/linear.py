@@ -11,6 +11,8 @@ from .allreduce import (
     tree_all_reduce_rounded,
     tree_reduce_scatter,
 )
+from . import ce_overlap as _ce
+from . import rp_chunk as _rc
 from .gemm import ti_gemm
 from .plan import DEFAULT_PLAN, ReductionPlan
 
@@ -31,6 +33,20 @@ def row_parallel_linear(
     lead, k_local = x.shape[:-1], x.shape[-1]
     x2 = x.reshape(-1, k_local)
     m_leaves = plan.leaves_per_rank(tp_size)
+
+    if tp_size > 1:
+        # Large M, one stream: node GEMM + fused push / owner fold / gather as its programmatic dependent
+        # (pik/rp_chunk.py); None = not applicable here (agreed per group) -> the sites below, same bits.
+        y = _rc.row_parallel(x2, w, plan=plan, tp_size=tp_size, group=group, bias=bias, out_dtype=out_dtype)
+        if y is not None:
+            return y.reshape(*lead, -1)
+
+    if tp_size > 1 and x2.shape[0] >= _ce._MIN_M[0] and not torch.cuda.is_current_stream_capturing():
+        # Large M: the reduction overlapped behind the producer GEMM on copy engines (pik/ce_overlap.py);
+        # None = not applicable here (agreed per group) -> the owner site below, same bits.
+        y = _ce.row_parallel(x2, w, plan=plan, tp_size=tp_size, group=group, bias=bias, out_dtype=out_dtype)
+        if y is not None:
+            return y.reshape(*lead, -1)
 
     if tp_size > 1:
         # Owner all-reduce (pik/owner.py): wire planes straight into the transport, ONE reduce launch, the
@@ -95,6 +111,13 @@ def row_parallel_linear_rs(
         f"{tp_size} (x shape {tuple(x.shape)})"
     )
     x2 = x.reshape(-1, k_local)
+    out_lead = (lead[0] // tp_size, *lead[1:])
+    if tp_size > 1:
+        # Large M, one stream: node GEMM + fused push / owner fold (this rank's rows = its contiguous dim-0 block) as
+        # its programmatic dependent (pik/rp_chunk.py); None = not applicable -> the sites below, same bits.
+        y = _rc.row_parallel_rs(x2, w, plan=plan, tp_size=tp_size, group=group, out_dtype=out_dtype)
+        if y is not None:
+            return y.reshape(*out_lead, -1)
     wire_dtype = torch.bfloat16 if plan.bf16_leaves and plan.leaves_per_rank(tp_size) == 1 else torch.float32
 
     # The flat owner kernel reads this rank's partial locally: the GEMM writes a plain tensor. Otherwise match the
@@ -114,7 +137,6 @@ def row_parallel_linear_rs(
         if plan.bf16_leaves:
             sliced = sliced.to(torch.bfloat16)
 
-    out_lead = (lead[0] // tp_size, *lead[1:])
     return sliced.to(out_dtype).reshape(*out_lead, -1)
 
 
