@@ -9,6 +9,7 @@ import torch.distributed as dist
 # this direction because spec.py must stay import-light -- reading op metadata may not load a
 # kernel -- so it cannot import this module, while this module already depends on the package.
 from isoexec.ops.logprobs.logprobs_sm90._extension import extension
+from isoexec.ops.logprobs.logprobs_sm90._rows_extension import extension as rows_extension
 from isoexec.ops.logprobs.logprobs_sm90.spec import LEAVES, RECIPE_VERSION, STRIP  # noqa: F401  (RECIPE_VERSION is re-exported here)
 
 _FLOATS = (torch.float32, torch.bfloat16)
@@ -22,9 +23,12 @@ def _check(x: torch.Tensor) -> None:
 
 
 def _rows(x: torch.Tensor) -> torch.Tensor:
-    """[rows, V] with stride(1) == 1 on a 16-byte aligned base (copies only if necessary)."""
+    """[rows, V] with stride(1) == 1 on a 16-byte aligned base (copies only if necessary).
+
+    The column stride is checked for a single row too: the kernels address a row as ``x + row * stride(0) + c``,
+    so a one-row view with stride(1) != 1 (``logits[:, ::2]``) would be read as if it were contiguous."""
     x = x.reshape(-1, x.shape[-1])
-    if (x.shape[0] > 1 and x.stride(1) != 1) or x.data_ptr() % 16 or (x.shape[0] > 1 and (x.stride(0) * x.element_size()) % 16):
+    if (x.shape[1] > 1 and x.stride(1) != 1) or x.data_ptr() % 16 or (x.shape[0] > 1 and (x.stride(0) * x.element_size()) % 16):
         x = x.clone(memory_format=torch.contiguous_format)
     return x
 
@@ -52,8 +56,9 @@ def full_logprobs(logits: torch.Tensor, *, temperature=None, out: torch.Tensor |
         and x.ndim == 2
         and x.is_cuda
         and (x.dtype is torch.float32 or x.dtype is torch.bfloat16)
-        and (x.shape[0] <= 1 or x.stride(1) == 1)
+        and (x.shape[1] <= 1 or x.stride(1) == 1)
         and x.data_ptr() % 16 == 0
+        and (x.shape[0] <= 1 or (x.stride(0) * x.element_size()) % 16 == 0)
         and x.shape[1] % (LEAVES * STRIP) == 0
         and (temperature is None or (isinstance(temperature, torch.Tensor) and temperature.dtype is torch.float32
                                      and temperature.is_cuda and temperature.numel() == 1))
@@ -69,6 +74,22 @@ def full_logprobs(logits: torch.Tensor, *, temperature=None, out: torch.Tensor |
         return y
     out.copy_(y)
     return out
+
+
+def token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor, *, temperature=None) -> torch.Tensor:
+    """Engine: ``full_logprobs(logits, temperature=t).gather(-1, token_ids)`` bit for bit, without the
+    ``[N, V]`` row: one leaf-state pass, then the row merge fused into the gather of ``token_ids [N, K]``
+    (int64/int32; an id outside ``[0, V)`` gives NaN). fp32 ``[N, K]``. No autograd."""
+    _check(logits)
+    if logits.ndim != 2 or token_ids.ndim != 2 or token_ids.shape[0] != logits.shape[0]:
+        raise ValueError("logprobs_sm90.token_logprobs: expected logits [N, V] and token_ids [N, K]")
+    if not supports(logits.shape[-1]):
+        raise ValueError(f"logprobs_sm90: vocab {logits.shape[-1]} is not a multiple of {LEAVES * STRIP}")
+    if not token_ids.is_cuda or token_ids.device != logits.device:
+        raise ValueError("logprobs_sm90.token_logprobs: token_ids must be on the logits' device")
+    if token_ids.dtype is not torch.int64 and token_ids.dtype is not torch.int32:
+        token_ids = token_ids.to(torch.int64)
+    return rows_extension().token_rows(_rows(logits), token_ids, _temperature(temperature, logits.device))
 
 
 def leaf_states(logits: torch.Tensor, leaves_local: int = LEAVES, *, temperature=None, entropy: bool = False):
@@ -123,6 +144,8 @@ def _sampled_forward(logits, target, vocab_start, world, group, entropy: bool):
     """
     x = _rows(logits)
     t = target.reshape(-1).to(torch.int64).contiguous()
+    if not entropy:
+        return _sampled_forward_fused(x, t, vocab_start, world, group)
     rows, V_local = x.shape
     vocab = V_local * world
     leaves_local = LEAVES // world
@@ -164,6 +187,23 @@ def _sampled_forward(logits, target, vocab_start, world, group, entropy: bool):
         if entropy:
             ext.entropy_rows(mg.contiguous(), sg.contiguous(), ag.contiguous(), ent)
     return x, out, lse, local_t, valid, ent
+
+
+def _sampled_forward_fused(x, t, vocab_start, world, group):
+    """``_sampled_forward`` without entropy in two extension calls around the collectives: this rank's leaf
+    states and target routing (``sampled_local``), then the merge straight from the rank-ordered gathered
+    ``[world, 2, rows, ll]`` leaf states (``sampled_merge``: the same ``merge_leaves``, leaf ``w * ll + j``).
+    Bitwise the unfused statements (the entropy path keeps them)."""
+    ext = rows_extension()
+    st, local_t, valid, raw = ext.sampled_local(x, t, LEAVES // world, int(vocab_start))
+    if world > 1:
+        gathered = torch.empty((world,) + tuple(st.shape), device=st.device, dtype=torch.float32)
+        dist.all_gather(list(gathered.unbind(0)), st, group=group)
+        dist.all_reduce(raw, op=dist.ReduceOp.SUM, group=group)
+    else:
+        gathered = st
+    out, lse = ext.sampled_merge(gathered, world, valid, raw)
+    return x, out, lse, local_t, valid, None
 
 
 class _SampledFn(torch.autograd.Function):

@@ -2,9 +2,11 @@
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
+
 from .test_training_boundaries_cpu import check_embedding, check_hyperhead
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 def test_packed_order_duplicate_weight_grad():

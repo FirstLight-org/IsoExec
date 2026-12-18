@@ -13,21 +13,19 @@ from __future__ import annotations
 import importlib
 import sys
 import types
-from pathlib import Path
 
 import pytest
 import torch
+
+from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
 pytest.importorskip("triton")
 
 
 @pytest.fixture
 def gemm(monkeypatch):
-    """``pik.gemm`` loaded as in test_pik_workspace_cpu.py (the package's __init__ initialises CUDA)."""
-    if "pik" not in sys.modules:
-        package = types.ModuleType("pik")
-        package.__path__ = [str(Path(__file__).resolve().parents[1] / "pik")]
-        monkeypatch.setitem(sys.modules, "pik", package)
+    """``pik.gemm`` loaded as in test_pik_workspace_cpu.py (its import asks for the arch: pinned)."""
+    ensure_pik()
     arch = importlib.import_module("pik.arch")
     monkeypatch.setattr(arch, "current", lambda device=None: arch.HOPPER)
     module = importlib.import_module("pik.gemm")
@@ -57,6 +55,7 @@ def fake_sm90(monkeypatch, gemm):
     ops = types.ModuleType("isoexec.ops.mm.mm_sm90.ops")
     ops.leaf_node = leaf_node
     ops.available = lambda: True
+    ops.choose_root_config = lambda M, N, m, K: None  # no direct bf16-root plan: the node + one rounding copy
     pkg = types.ModuleType("isoexec.ops.mm.mm_sm90")
     pkg.ops = ops
     monkeypatch.setitem(sys.modules, "isoexec.ops.mm.mm_sm90", pkg)

@@ -47,11 +47,20 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+_KEYS: dict = {}  # id(group) -> (group, ranks); the entry holds the handle, so its id is not reused while it stands
+
+
 def _group_key(group):
+    hit = _KEYS.get(id(group))
+    if hit is not None and hit[0] is group:
+        return hit[1]
     try:
-        return tuple(dist.get_process_group_ranks(group))
+        key = tuple(dist.get_process_group_ranks(group))
     except Exception:  # noqa: BLE001 -- default group, or an older torch
         return ("world", dist.get_world_size(group))
+    if group is not None:  # the default group may be re-created behind the same None
+        _KEYS[id(group)] = (group, key)
+    return key
 
 
 def _capturing() -> bool:
@@ -72,6 +81,10 @@ _WANTED = True
 _VERDICTS: dict = {}
 _CAPS: dict = {}  # group key -> agreed per-rank P2P byte cap (MIN over ranks; 0 = none)
 _COUNTS = {"probes": 0, "admitted": 0, "refused": 0, "ordinal_overlap_relaxed": 0}
+#: Bumped by every change to an input of a transport decision (peer policy, a group's verdict or byte cap, a
+#: group's setup skew): memoized per-shape plans (allreduce.tree_reduce_scatter) carry the epoch they were built
+#: at and are rebuilt when it moved. Transport only: no plan decides a bit.
+PLAN_EPOCH = [0]
 
 
 def set_peer_policy(policy: str | None, wanted: bool = True) -> None:
@@ -80,6 +93,7 @@ def set_peer_policy(policy: str | None, wanted: bool = True) -> None:
         raise ValueError(f"peer policy must be None or 'physical', got {policy!r}")
     _POLICY = policy
     _WANTED = bool(wanted)
+    PLAN_EPOCH[0] += 1
 
 
 def peer_policy() -> str | None:
@@ -191,6 +205,7 @@ def _probe(group, device) -> bool:
                                  mig=[bool(r[18] & 2) for r in gathered])
     bounded = [int(r[19]) for r in gathered if int(r[19]) > 0]  # 0 = no limit on that rank
     _CAPS[_group_key(group)] = min(bounded) if bounded else 0
+    PLAN_EPOCH[0] += 1
     ok = admit
     err = ""
     if ok:
@@ -233,6 +248,7 @@ def physical_p2p(group) -> bool:
         logger.warning("[ISOEXEC-PIK] P2P peer probe raised %r; NCCL transport", e)
         got = False
     _VERDICTS[key] = got
+    PLAN_EPOCH[0] += 1
     _COUNTS["admitted" if got else "refused"] += 1
     return got
 

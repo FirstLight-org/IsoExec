@@ -5,10 +5,16 @@
 //
 // A segment result is FA3's finalized pair for one row: O (fp32, already multiplied by FA3's 1/L) and
 // lse = M * scale * ln2 + log(L) (natural log, -inf when the segment holds no key of the row).
-// The fold over a row's segments 0..n-1 is a RIGHT fold in descending segment order, the order in which
-// FA3 walks KV tiles:
-//
-//     state = seg[n-1];  for s = n-2 .. 0:  state = merge(seg[s], state)
+// The merge over a row's segments 0..n-1 is the schedule policy's ADJACENT TREE (schedule_policy.py rule 3;
+// alloy Tree): pair (0,1), (2,3), ..., an unpaired last element carried up, repeated until one remains.
+// Equivalently: left-aligned blocks of 2^j segments (the set bits of n, high to low), each a perfect pairwise
+// tree, and the blocks merged right-nested, merge(B0, merge(B1, ...)). Both call sites meet the segments
+// newest first (FA3 walks KV tiles in descending order), so they run tree_step below: the finished segment
+// s merges with the already-reduced upper sibling of every level whose pair it completes, then either
+// waits in the slot of its level or, when its block is complete, merges with the reduced upper blocks (the
+// suffix slot). Slots: tree_slots(n) per row (1 if n <= 2, else bit_length(n)); the suffix is the last.
+// An empty segment (lse == -inf) is the identity of merge, so trailing empty segments (rows of a tile whose
+// border lies below the tile's last segment) leave the tree of the row's own segments unchanged.
 //
 // merge(a = lower segment, b = upper segment), per row, then per element:
 //     b empty (lse_b == -inf): a, verbatim          a empty: b, verbatim
@@ -57,6 +63,47 @@ __device__ __forceinline__ MergeCoef merge_coef(float lse_a, float lse_b) {
 // The per-element part: a is the lower segment's element, b the upper's.
 __device__ __forceinline__ float merge_elem(MergeCoef const& c, float o_a, float o_b) {
     return __fmaf_rn(c.c_b, o_b, __fmul_rn(c.c_a, o_a));
+}
+
+// The adjacent tree, as the plan the two call sites execute for segment s of n (s = n-1 .. 0).
+__host__ __device__ __forceinline__ int ilog2(unsigned x) {  // floor(log2(x)), x > 0
+#ifdef __CUDA_ARCH__
+    return 31 - __clz(int(x));
+#else
+    return 31 - __builtin_clz(x);
+#endif
+}
+
+__host__ __device__ __forceinline__ int tree_slots(int n) {
+    return n <= 2 ? 1 : ilog2(unsigned(n)) + 1;  // bit_length(n): levels 0 .. b-2 plus the suffix slot b-1
+}
+
+struct TreeStep {
+    int merges;   // merge the state with the slots of levels 0 .. merges-1 (upper siblings), in that order
+    bool block_done;  // then: the state is a whole block -> merge with the suffix slot if has_suffix
+    bool has_suffix;
+    int store_slot;   // then store the state here (-1: s == 0, the state is the result)
+};
+
+// Segment s of n (0 <= s < n): the blocks of the tree are n's set bits, largest first, so s lies in the block
+// of the highest bit d where s and n differ (n has it, s does not): [n with bits <= d cleared, + 2^d). Within
+// the block, at offset i, s completes the pairs of levels 0 .. ctz(i)-1 (all d of them when i == 0, the
+// block's first segment, which completes the block).
+__host__ __device__ __forceinline__ TreeStep tree_step(int s, int n) {
+    unsigned const un = unsigned(n), us = unsigned(s);
+    int const d = ilog2(us ^ un);
+    unsigned const low = (1u << d) - 1u;
+    unsigned const i = us & low;
+    TreeStep t;
+#ifdef __CUDA_ARCH__
+    t.merges = i == 0 ? d : __ffs(int(i)) - 1;
+#else
+    t.merges = i == 0 ? d : __builtin_ctz(i);
+#endif
+    t.block_done = i == 0;
+    t.has_suffix = (un & low) != 0;
+    t.store_slot = t.block_done ? (s == 0 ? -1 : tree_slots(n) - 1) : t.merges;
+    return t;
 }
 
 }  // namespace isoexec_seg

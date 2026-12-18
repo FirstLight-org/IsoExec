@@ -179,10 +179,7 @@ class VllmModel(nn.Module):
             from .weights_sleep import install_cache_wake_hook, install_exact_sleep_hooks
 
             install_exact_sleep_hooks()
-            from isoexec.ops._dispatch import current_arch
-
-            if current_arch() != "sm90":    # SM90 keeps main's wake
-                install_cache_wake_hook()
+            install_cache_wake_hook()
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("VllmModel construction requires meta parameters")
 
@@ -202,6 +199,16 @@ class VllmModel(nn.Module):
         if pp_group.size() != vllm_config.parallel_config.pipeline_parallel_size:
             raise ValueError("VllmModel construction requires matching PP config and group size")
         has_moe = any(isinstance(module, MoE) for module in definition.module.modules())
+        if tp_group.size() > 1:
+            # Load the pik owner extensions now (startup), not at their first launch inside the first rollout's
+            # prefill, where a cold store meant every TP worker waited on one nvcc run.
+            from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+
+            ensure_pik()
+            from pik import owner as _pik_owner  # type: ignore
+
+            if _pik_owner.enabled():
+                _pik_owner.warm_extensions()
         # Placement-bound components (a package's own rows) bind themselves from the full placement.
         bound = has_placement_bound(definition.module)
         dp_group = None
@@ -267,8 +274,13 @@ class VllmModel(nn.Module):
         device = torch.device("cuda", torch.cuda.current_device())
         lap("model_init.placement")
         overlaps = getattr(vllm_config.parallel_config, "use_ubatching", False)
-        banks = (bank for _, component in placement_bound(self.body)
-                 for bank in component.engine_parameter_banks(overlapping_microbatches=overlaps))
+        banks = [bank for _, component in placement_bound(self.body)
+                 for bank in component.engine_parameter_banks(overlapping_microbatches=overlaps)]
+        # Packed projection sites are allocated as their packed buffers from the start (adopted by the pack),
+        # so packing frees no member storage inside the weights pool.
+        from isoexec.ops.mm.packed_proj import engine_proj_banks
+
+        banks += engine_proj_banks(self.body, claimed=[p for bank in banks for p in bank])
         # Sleep mode: the Parameters get their own cumem pool, so what an engine row releases at load is freed at once.
         with weights_subpool() as params_pool:
             allocate_tensors(self, device=device, parameter_banks=banks)
@@ -347,9 +359,7 @@ class VllmModel(nn.Module):
         from .vllm_patches import prepare_v2_shard_head, register_v2_sampler_warmups
 
         prepare_v2_shard_head(self)
-        from isoexec.ops._dispatch import current_arch
-
-        if self.head is not None and current_arch() != "sm90":    # SM90 keeps main's warm-up
+        if self.head is not None:
             # Constructed inside the runner's JIT-warmup registry: the sampler kernels only served steps reach.
             register_v2_sampler_warmups(vllm_config, self.head)
         lap("model_init.bind")

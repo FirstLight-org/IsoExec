@@ -18,7 +18,7 @@ class Pointer:
         return Pointer(self.tensor, self.offset + offset)
 
 
-def run_emitted(partials, rows, probabilities, shared=None, gate=None):
+def run_emitted(partials, rows, probabilities, shared=None, gate=None, routed_bf16=False, by_row=False):
     """Interpret the actual generated arithmetic with Torch loads/stores, not a duplicate formula."""
     world, _, hidden = partials.shape
     tokens, topk = rows.shape
@@ -41,7 +41,9 @@ def run_emitted(partials, rows, probabilities, shared=None, gate=None):
         static_range=range, minimum=min, load=load, store=store,
         float32=torch.float32, bfloat16=torch.bfloat16, constexpr=int,
     )
-    source = OC._unified_push_src(world, topk, False, shared is not None, False, gate is not None, True)
+    source = OC._unified_push_src(world, topk, routed_bf16, shared is not None, False, gate is not None, True, by_row)
+    if routed_bf16:
+        partials = partials.bfloat16()
     tree = ast.parse(source)
     fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef))
     fn.decorator_list = []
@@ -72,7 +74,8 @@ def tree_sum(values):
 
 @pytest.mark.parametrize("world,topk,tokens", [(2, 1, 3), (2, 3, 4), (8, 1, 5), (8, 8, 9)])
 @pytest.mark.parametrize("shared_kind", ["none", "ungated", "gated"])
-def test_emitted_owner_matches_complete_tree_then_weight_reference(world, topk, tokens, shared_kind):
+@pytest.mark.parametrize("wire,prob", [("fp32", "slot"), ("bf16", "slot"), ("bf16", "row"), ("fp32", "row")])
+def test_emitted_owner_matches_complete_tree_then_weight_reference(world, topk, tokens, shared_kind, wire, prob):
     torch.manual_seed(world * 100 + topk)
     hidden = 8
     indices = torch.stack([torch.randperm(16)[:topk] for _ in range(tokens)])
@@ -98,7 +101,9 @@ def test_emitted_owner_matches_complete_tree_then_weight_reference(world, topk, 
         if gate is not None:
             shared_result = shared_result * gate
         expected = expected + shared_result
-    actual = run_emitted(partials, rows, ordered, shared, gate)
+    # A single rounded leaf crosses as BF16 losslessly; the per-row operand is the expert path's permuted copy.
+    actual = run_emitted(partials, rows, probabilities if prob == "row" else ordered, shared, gate,
+                         routed_bf16=wire == "bf16", by_row=prob == "row")
     assert torch.equal(actual.view(torch.int16), expected.bfloat16().view(torch.int16))
     if topk > 1:
         assert not torch.equal(ordered, probs), "fixture must distinguish expert order from score order"
@@ -124,8 +129,22 @@ def test_after_fc2_is_opt_in_and_routes_to_owner_only_when_enabled(monkeypatch):
     assert combine(routed, None, owner_group=object()) == "reference"
     monkeypatch.setenv("ISOEXEC_MOE_AFTER_FC2_OWNER", "1")
     assert combine(routed, None, owner_group=object()) == "candidate"
-    with pytest.raises(ValueError, match="FP32 routed wire"):
-        OC._unified_push_src(8, 8, True, True, True, True, True)
+    # The BF16 after-FC2 wire only widens the leaves before the same tree: no other arithmetic changes.
+    fp32 = OC._unified_push_src(8, 8, False, True, True, True, True)
+    bf16 = OC._unified_push_src(8, 8, True, True, True, True, True)
+    assert bf16.replace(").to(tl.float32)\n", ")\n") != bf16 and fp32.count("*") == bf16.count("*")
+
+
+def test_wrong_probability_row_is_observable():
+    """Mutation: reading the per-row weights at the slot index instead of the row changes the bits."""
+    torch.manual_seed(3)
+    tokens, topk, world = 4, 3, 2
+    rows = torch.randperm(tokens * topk).reshape(tokens, topk).int()
+    partials = (torch.randn(world, tokens * topk, 8) * 7).bfloat16().float()
+    per_row = torch.rand(tokens * topk)
+    good = run_emitted(partials, rows, per_row, by_row=True)
+    bad = run_emitted(partials, rows, per_row.view(tokens, topk), by_row=False)
+    assert not torch.equal(good.view(torch.int16), bad.view(torch.int16))
 
 
 @pytest.mark.parametrize("world,topk", [(2, 1), (8, 8)])
@@ -195,7 +214,9 @@ def test_admission_group_gate_capture_and_semantic_cache(monkeypatch, case):
         def __init__(self, *args, route_probabilities):
             assert votes == ([] if case == "warm_capture" else [True]), "Candidate admission must be agreed"
             assert args[-1] is False
-            assert torch.equal(route_probabilities, OC._owner_route_probabilities(routed))
+            probabilities, by_row = route_probabilities
+            # No permuted copy from the expert path: the slot-ordered operand, indexed by slot.
+            assert by_row is False and torch.equal(probabilities, OC._owner_route_probabilities(routed))
             exchanges.append(True)
 
         def run(self):

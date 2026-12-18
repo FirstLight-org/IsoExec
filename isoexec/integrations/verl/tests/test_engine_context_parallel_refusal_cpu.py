@@ -9,6 +9,8 @@ from omegaconf import OmegaConf
 
 from isoexec.checks import Refusal
 
+pytestmark = pytest.mark.usefixtures("verl")
+
 _ROLLOUT = dict(calculate_log_probs=True, enable_chunked_prefill=False, enable_prefix_caching=False,
                 enforce_eager=False, logprobs_mode="raw_logprobs", dtype="bfloat16", topk_log_probs=0)
 

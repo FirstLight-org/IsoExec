@@ -129,6 +129,16 @@ def _libc():
     return ctypes.CDLL("libc.so.6", use_errno=True)
 
 
+def _memfd_create(name: str) -> int:
+    """``memfd_create(name, MFD_CLOEXEC)`` through glibc: a CPython built against a glibc older than 2.27 (conda's
+    is) has no ``os.memfd_create``, whatever glibc it runs on."""
+    fd = _libc().memfd_create(name.encode(), 1)         # MFD_CLOEXEC
+    if fd < 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, f"memfd_create failed: {os.strerror(errno)}")
+    return fd
+
+
 def _protect_read_only(address: int, nbytes: int) -> None:
     if _libc().mprotect(ctypes.c_void_p(address), ctypes.c_size_t(nbytes), mmap.PROT_READ) != 0:
         raise OSError(ctypes.get_errno(), "mprotect(PROT_READ) of the shared host buffers failed")
@@ -256,7 +266,7 @@ class NodeSharedHostBuffers:
 
     def _create_memfd(self) -> str:
         """The leader's segment as an anonymous shmem file; the other ranks open ``/proc/<pid>/fd/<fd>``."""
-        fd = os.memfd_create(f"{PREFIX}{self.digest}", os.MFD_CLOEXEC)
+        fd = _memfd_create(f"{PREFIX}{self.digest}")
         try:
             os.ftruncate(fd, self.total)
             self.mapping = mmap.mmap(fd, self.total, flags=mmap.MAP_SHARED)

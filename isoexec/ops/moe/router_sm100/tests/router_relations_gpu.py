@@ -345,7 +345,7 @@ def integration(B, gen):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--json", required=True)
+    p.add_argument("--json", default="", help="write the record here")
     p.add_argument("--quick", action="store_true")
     a = p.parse_args()
     gen = torch.Generator().manual_seed(20260930)
@@ -359,7 +359,8 @@ def main():
     integration(B, gen)
     rep = {"gpu_uuid": uuid, "digest": profile_digest(), "checks": B.checks, "failures": B.fails,
            "notes": B.notes, "seconds": round(time.time() - t0, 1)}
-    Path(a.json).write_text(json.dumps(rep, indent=1))
+    if a.json:
+        Path(a.json).write_text(json.dumps(rep, indent=1))
     print(f"{B.checks} checks, {len(B.fails)} failures; accuracy {B.notes.get('fused_logits_accuracy')}",
           flush=True)
     return 1 if B.fails else 0

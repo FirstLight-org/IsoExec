@@ -1,5 +1,5 @@
 """SM90 norm APIs backed by graph-capturable C++ forward/autograd entry points without device synchronization.
-Operands are bf16 with unit normalized stride, weights bf16/fp32, and supported widths are multiples of 256, 128 or 384.
+Operands are bf16 with unit normalized stride, weights bf16/fp32; the widths are the built kernels' (RMS_WIDTHS, GATED_WIDTHS).
 Residual-add norm first rounds x+residual to bf16; gated norm accepts [T,hv,N] and returns [T,hv*N]."""
 
 from __future__ import annotations
@@ -8,12 +8,27 @@ from __future__ import annotations
 # this direction because spec.py must stay import-light -- reading op metadata may not load a
 # kernel -- so it cannot import this module, while this module already depends on the package.
 from isoexec.ops.norms.norms_sm90._extension import extension
-from isoexec.ops.norms.norms_sm90.spec import RECIPE_VERSION
+from isoexec.ops.norms.norms_sm90.spec import GATED_RECIPE_VERSION, RECIPE_VERSION
+
+
+#: Widths with an instantiated forward AND backward kernel, per op (mirrors ``csrc/launch_fwd.cu``
+#: FWD_WIDTHS / GATED_WIDTHS and ``csrc/launch_bwd.cu`` BWD_WIDTHS / GATED_BWD_WIDTHS without building
+#: anything; ``tests/test_widths_built_cpu.py`` reads the tables, ``tests/test_widths_built_gpu.py`` launches
+#: every width of the recipe's domain). The recipe itself has a fold for every N % 256 == 0 and 128 / 384
+#: (``schedule.supported``); a width outside these sets is refused at resolve time rather than at the first
+#: launch.
+RMS_WIDTHS: frozenset[int] = frozenset((128, 256, 384, 512, 768, 1024, 2048, 4096, 5120, 6144, 8192))
+GATED_WIDTHS: frozenset[int] = frozenset((128, 384, 512))
 
 
 def supported_width(n: int) -> bool:
-    """Forward recipe v1 widths (mirrors ``csrc/plan.h::fwd_supported`` without building anything)."""
-    return n > 0 and (n % 256 == 0 or n in (128, 384))
+    """RMSNorm / add + RMSNorm widths this build serves (forward and backward)."""
+    return int(n) in RMS_WIDTHS
+
+
+def gated_supported_width(n: int) -> bool:
+    """Gated out-norm widths this build serves (forward and backward)."""
+    return int(n) in GATED_WIDTHS
 
 
 def rms_norm(x, weight, eps: float, zero_centered: bool):
@@ -68,6 +83,10 @@ class _AddRMSNorm:
                         dsum = dh
                     if dsum is None:
                         return None, None, None, None, None
+                    # raw_rms_bwd reads the weight as the forward did (its normalized [N] copy) and returns dw
+                    # as [N]; hand it back in the weight's own shape.
+                    if dw is not None and ctx.needs_input_grad[2]:
+                        dw = dw.view(weight.shape)
                     return dsum, dsum, (dw if ctx.needs_input_grad[2] else None), None, None
 
             cls._fn = Fn
@@ -101,8 +120,10 @@ def gated_rms_norm(x, z, weight, eps: float, zero_centered: bool = True):
 
 
 def recipe(n: int):
-    """``(fwd_lanes, fwd_chunks, bwd_lanes, bwd_chunks)`` for width ``n``; the first two are the recipe."""
+    """``(fwd_lanes, fwd_leaves_per_lane, bwd_lanes, bwd_chunks)`` for width ``n``; the first two are the RMS
+    recipe's (``reference_v2.lanes``)."""
     return extension().recipe(n)
 
 
-__all__ = ["RECIPE_VERSION", "add_rms_norm", "add_rms_norm_fused", "gated_rms_norm", "recipe", "rms_norm", "supported_width"]
+__all__ = ["GATED_RECIPE_VERSION", "GATED_WIDTHS", "RECIPE_VERSION", "RMS_WIDTHS", "add_rms_norm", "add_rms_norm_fused",
+           "gated_rms_norm", "gated_supported_width", "recipe", "rms_norm", "supported_width"]

@@ -7,7 +7,7 @@
     bits whatever the NaN's payload (every bf16 / fp32 NaN pattern, both tree positions);
   * the kernel's arithmetic in local mode for simulated worlds W in {2, 4, 8} (production GEMM leaves/nodes and
     raw bit patterns) equals the barrier owner kernel / legacy tree, and with the fused epilogue equals the root
-    followed by ``norms_sm90`` add_rms_norm (and the TP=1 projection followed by it), for every recipe-v1 width,
+    followed by ``norms_sm90`` add_rms_norm (and the TP=1 projection followed by it), for every norms_sm90 RMS (recipe v2) width,
     bf16/fp32 gamma, plain/zero-centred, raw-bit residuals.
 
 Multi-rank (``--world N``, one GPU per rank): row-parallel sites through the Lamport protocol (one-shot and
@@ -260,7 +260,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                                         group=group, out_dtype=torch.bfloat16, handoff=handoff)
         if x is None:
             x = site(xs, ws, plan, K)
-        return owner.add_norm_deferred(x, r, g, EPS, norm_mode=nm, impl="sm90_add_rms_v1",
+        return owner.add_norm_deferred(x, r, g, EPS, norm_mode=nm, impl="sm90_add_rms_v2",
                                        unfused=lambda a, b, c, d: _add_rms(a, b, c, zc), handoff=handoff)
 
     def shard(x, w, K):
@@ -405,6 +405,48 @@ def worker(rank: int, world: int, port: int, args) -> None:
     if rank == 0:
         print(f"graphs: {checks - fails}/{checks} bitwise so far", flush=True)
 
+    # 3b. one live handoff per site, as an engine holds it, under the published FP32-leaf recipe: once warm, calls
+    #     above one generation run the ordinary site, and captured calls run the flat reduction where it is picked
+    #     (owner._GRAPH_FLAT_TP). Either way the pair gives the TP1 root and the unfused add+norm.
+    fplan = ReductionPlan(num_leaves=8, leaf_dtype=torch.float32)
+    ho = owner.RootHandoff("battery-engine")
+    flat_before = owner.flat_counts()["calls"]
+    pairs = {}
+    for M in (8, 1, 4, 64, 256, 1024, 4096):  # eager, in an engine's order: the first call warms the site
+        x, w = _operands(K1, N1, M, 55 + M, dev)
+        r, g = _norm_operands(M, N1, 56 + M, dev)
+        pairs[M] = [*shard(x, w, K1), r, g, w]
+        y, h = fused_site(*pairs[M][:2], fplan, K1, r, g, True, handoff=ho)
+        ref = row_parallel_linear(x, w, None, plan=fplan, tp_size=1, k_full=K1, out_dtype=torch.bfloat16)
+        ry, rh = _add_rms(ref, r, g, True)
+        check(f"engine pair M={M} y", y, ry)
+        check(f"engine pair M={M} h", h, rh)
+    engine_graphs = {}
+    for M in (1, 4, 64, 256):
+        xs, ws, r, g, _ = pairs[M]
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr):
+            got = fused_site(xs, ws, fplan, K1, r, g, True, handoff=ho)
+        engine_graphs[M] = (gr, got)
+    checks += 1
+    if world in owner._GRAPH_FLAT_TP and owner.flat_counts()["calls"] < flat_before + 4:
+        fails += 1
+        print(f"[rank {rank}] FAIL engine pair: captures did not take the flat reduction", flush=True)
+    for trial in range(args.graph_trials):
+        for M, (gr, (y, h)) in engine_graphs.items():
+            xs, ws, r, g, w = pairs[M]
+            x = _operands(K1, N1, M, 5000 * trial + M, dev)[0]
+            xs.copy_(shard(x, w, K1)[0])
+            _skew(rank, world, 0.01 if trial % 2 else -0.01)
+            gr.replay()
+            big_xs, big_ws, big_r, big_g, _ = pairs[1024 if trial % 2 else 4096]
+            fused_site(big_xs, big_ws, fplan, K1, big_r, big_g, True, handoff=ho)  # eager between replays
+            torch.cuda.synchronize()
+            ref = row_parallel_linear(x, w, None, plan=fplan, tp_size=1, k_full=K1, out_dtype=torch.bfloat16)
+            ry, rh = _add_rms(ref, r, g, True)
+            check(f"engine pair graph M={M} t={trial} y", y, ry)
+            check(f"engine pair graph M={M} t={trial} h", h, rh)
+
     # 4. stress: random sizes (same sequence on every rank), random per-rank skew, fused and root interleaved
     K, N = SHAPES["o_proj"]
     refs = {}
@@ -445,7 +487,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                                 out_dtype=torch.bfloat16, handoff=ho)
     checks += 1
     try:
-        owner.add_norm_deferred(ref.clone(), r, g, EPS, norm_mode=2, impl="sm90_add_rms_v1",
+        owner.add_norm_deferred(ref.clone(), r, g, EPS, norm_mode=2, impl="sm90_add_rms_v2",
                                 unfused=lambda a, b, c, d: _add_rms(a, b, c, True), handoff=ho)
         fails += 1
         print(f"[rank {rank}] FAIL handoff misuse did not raise", flush=True)

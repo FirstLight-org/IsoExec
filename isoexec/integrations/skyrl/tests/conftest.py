@@ -1,13 +1,16 @@
-"""The SkyRL adapter's tests exercise the SkyRL that environments/default.toml pins.
+"""The SkyRL adapter's tests exercise a SkyRL checkout on the uv.lock that environments/default.toml pins.
 
-Without SkyRL, or with a SkyRL that predates the ``isoexec`` config field the adapter is called through,
-none of them can run; they are left uncollected (or skipped, when named explicitly) instead of failing.
+Without SkyRL, or with a SkyRL that lacks the ``isoexec`` config field the adapter is called through (the
+pinned SkyRL main commit itself included), none of them can run; they are left uncollected (or skipped, when
+named explicitly) instead of failing.
 """
 
 import importlib.util
 
+import pytest
 
-def _pinned_skyrl() -> bool:
+
+def _integrated_skyrl() -> bool:
     try:
         if importlib.util.find_spec("skyrl.train.config") is None:
             return False
@@ -17,24 +20,20 @@ def _pinned_skyrl() -> bool:
     return "isoexec" in SkyRLTrainConfig.__dataclass_fields__
 
 
-_PINNED = _pinned_skyrl()
+_INTEGRATED = _integrated_skyrl()
 
 
 def pytest_ignore_collect(collection_path, config):
-    if not _PINNED and collection_path.name.startswith("test_") and collection_path.suffix == ".py":
+    if not _INTEGRATED and collection_path.name.startswith("test_") and collection_path.suffix == ".py":
         return True
     return None
 
 
-def pytest_collection_modifyitems(config, items):
-    # Files named explicitly on the command line bypass pytest_ignore_collect; skip their tests instead.
-    if _PINNED:
-        return
-    import pytest
-    from pathlib import Path
+def pytest_pycollect_makemodule(module_path, parent):
+    # Files named explicitly on the command line bypass pytest_ignore_collect; skip them before they import SkyRL.
+    return None if _INTEGRATED else _WithoutSkyRL.from_parent(parent, path=module_path)
 
-    here = Path(__file__).parent
-    skip = pytest.mark.skip(reason="needs the SkyRL commit environments/default.toml pins")
-    for item in items:
-        if Path(str(item.fspath)).parent == here:
-            item.add_marker(skip)
+
+class _WithoutSkyRL(pytest.Module):
+    def collect(self):
+        pytest.skip("needs a SkyRL with the isoexec config field (environments/default.toml)", allow_module_level=True)

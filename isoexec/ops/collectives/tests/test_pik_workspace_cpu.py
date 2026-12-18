@@ -2,23 +2,19 @@
 
 import gc
 import importlib
-import sys
-import types
 import weakref
-from pathlib import Path
 
 import pytest
 import torch
+
+from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
 pytest.importorskip("triton")
 
 
 @pytest.fixture
 def gemm(monkeypatch):
-    if "pik" not in sys.modules:
-        package = types.ModuleType("pik")
-        package.__path__ = [str(Path(__file__).resolve().parents[1] / "pik")]
-        monkeypatch.setitem(sys.modules, "pik", package)
+    ensure_pik()
     arch = importlib.import_module("pik.arch")
     monkeypatch.setattr(arch, "current", lambda device=None: arch.HOPPER)
     module = importlib.import_module("pik.gemm")

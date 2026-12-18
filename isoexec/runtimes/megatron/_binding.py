@@ -42,13 +42,26 @@ if TYPE_CHECKING:
     from megatron.core.process_groups_config import ProcessGroupCollection
 
 
+#: (EP, ETP) grids the trainer admits at EP > 1 with ETP > 1. Admitted == validated: each grid has GPU layouts in
+#: ``ops/moe/tests/ep_etp_matrix_gpu.py`` that are bitwise against 1 GPU, and a CPU test
+#: (``test_ep_etp_matrix_compare_cpu.py``) holds this tuple equal to that table's grids.
+EP_ETP_VALIDATED = ((2, 2), (2, 4), (4, 2))
+#: The ETP degrees of those grids (each must divide the placement's fc2 leaves).
+EP_ETP_DEGREES = tuple(sorted({etp for _, etp in EP_ETP_VALIDATED}))
+#: Degrees refused at EP > 1 although the leaf plan and Alloy admit them: no GPU evidence (ETP8 x EP>=2 needs 16 GPUs).
+EP_ETP_UNVALIDATED = (8,)
+
+
 def placement_from_groups(pg_collection: ProcessGroupCollection, *, sp: bool = False,
                           has_moe: bool = True) -> Placement:
     """Return the trainer Placement that MoE and context-parallel bindings use.
 
-    Leaves and leaf dtype match ``bind_row_parallel``. EP greater
-    than one holds whole experts (ETP=1); otherwise ETP equals TP and uses the
-    TP group.
+    Leaves and leaf dtype match ``bind_row_parallel``. At EP=1, ETP equals TP and uses the TP group. At EP>1 the
+    expert-tensor group is Megatron's own (``pg_collection.expt_tp``): ETP=1 holds whole experts, and ETP in
+    ``EP_ETP_DEGREES`` splits each owned expert's fc1 columns and fc2 rows over that group, wherever Megatron admits
+    the layout (ETP*EP divides TP*CP*DP) and the (EP, ETP) grid is one of ``EP_ETP_VALIDATED``. Every other grid is
+    refused by name: ETP8 at EP>1 (``EP_ETP_UNVALIDATED``), and EP4 x ETP4, EP8 x ETP2 and larger (16 or more ranks,
+    no GPU evidence).
     """
     from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
 
@@ -56,9 +69,29 @@ def placement_from_groups(pg_collection: ProcessGroupCollection, *, sp: bool = F
         return Axis(group.size(), group.rank(), group)
 
     tp, ep = axis(pg_collection.tp), axis(pg_collection.ep)
-    etp = tp if ep.size == 1 else Axis(1, 0, None)
-    if has_moe and pg_collection.expt_tp.size() != etp.size:
-        raise ValueError(f"Native MoE requires expert_tensor_parallel_size={etp.size} at TP={tp.size}, EP={ep.size}")
+    expt_tp = getattr(pg_collection, "expt_tp", None)
+    etp_size = 1 if expt_tp is None else expt_tp.size()
+    if ep.size == 1:
+        etp = tp
+        if has_moe and etp_size != tp.size:
+            raise ValueError(f"Native MoE requires expert_tensor_parallel_size={tp.size} at TP={tp.size}, EP=1")
+    elif etp_size == 1:
+        etp = Axis(1, 0, None)
+    else:
+        if has_moe and etp_size in EP_ETP_UNVALIDATED:
+            raise ValueError(f"Native MoE at EP={ep.size} refuses expert_tensor_parallel_size={etp_size}: admitted by "
+                             f"the leaf plan but never validated on GPUs (validated: {(1, *EP_ETP_DEGREES)})")
+        if has_moe and etp_size not in EP_ETP_DEGREES:
+            raise ValueError(f"Native MoE at EP={ep.size} admits expert_tensor_parallel_size in "
+                             f"{(1, *EP_ETP_DEGREES)}, got {etp_size}")
+        dense = tp.size * pg_collection.cp.size() * pg_collection.dp.size()
+        if has_moe and dense % (etp_size * ep.size):
+            raise ValueError(f"expert_tensor_parallel_size={etp_size} x expert_model_parallel_size={ep.size} must "
+                             f"divide TP*CP*DP={dense}")
+        if has_moe and (ep.size, etp_size) not in EP_ETP_VALIDATED:
+            raise ValueError(f"Native MoE refuses EP={ep.size} x ETP={etp_size}: never validated on GPUs (validated "
+                             f"(EP, ETP) grids: {EP_ETP_VALIDATED})")
+        etp = axis(expt_tp)
     return Placement(tp=tp, ep=ep, dp=axis(pg_collection.dp), pp=axis(pg_collection.pp), etp=etp,
                      cp=axis(pg_collection.cp), side="trainer", leaves=_num_leaves(),
                      leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32", sp=sp)

@@ -13,11 +13,12 @@ import torch
 
 pytest.importorskip("vllm")
 
+from isoexec.core.arch import live_device_arch
 from isoexec.models.deepseek_v4_1_flash import engine  # noqa: E402
 from isoexec.models.deepseek_v4_1_flash.tests import test_engine_cache_cpu as cache_cpu  # noqa: E402
 from isoexec.models.deepseek_v4_1_flash.tests.test_engine_cache_cpu import sm100, vllm_config  # noqa: E402,F401
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 #: (request starts, sequence lengths): mixed prefill chunks + decode rows, and a graph-style decode batch
 CASES = {"mixed": ([0, 5, 6, 40, 41], [5, 260, 34, 131]), "decode": ([0, 1, 2, 3], [300, 1, 129])}

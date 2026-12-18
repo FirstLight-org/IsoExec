@@ -176,10 +176,11 @@ __global__ __launch_bounds__(128) void grouped(
           h = rounded<T>(__fmul_rn(h, probs[row]));
         static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(h);
       } else {
+        float v = after_fc2<T>(d[j], probs, row);
         if (narrow)
-          static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(d[j]);
+          static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(v);
         else
-          static_cast<float *>(output)[int64_t(row) * n + nc] = d[j];
+          static_cast<float *>(output)[int64_t(row) * n + nc] = v;
       }
     }
   }
@@ -259,8 +260,9 @@ void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));          \
     kernel<<<dim3(tiles.size(0) * ((out.size(1) + N - 1) / N)), R * 2, BYTES,  \
              stream>>>(out.data_ptr(), tiles.data_ptr<int>(),                  \
-                       total.data_ptr<int>(), nullptr, out.size(1), x.size(1), \
-                       false, xm, wm);                                         \
+                       total.data_ptr<int>(),                                  \
+                       p.numel() ? p.data_ptr<float>() : nullptr, out.size(1), \
+                       x.size(1), false, xm, wm);                              \
   } while (0)
 #define STRIPED_L(L)                                                           \
   do {                                                                         \
@@ -346,8 +348,9 @@ void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
     C10_CUDA_CHECK(cudaFuncSetAttribute(                                       \
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));          \
     kernel<<<wide_grid, 256, BYTES, stream>>>(                                 \
-        out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(), nullptr, \
-        out.size(1), x.size(1), false, xm, wm);                                \
+        out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(),          \
+        p.numel() ? p.data_ptr<float>() : nullptr, out.size(1), x.size(1),     \
+        false, xm, wm);                                                        \
   } while (0)
       switch (leaves) {
       case 1:
@@ -411,7 +414,7 @@ void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <class T, int R, int CH, class I>
+template <class T, int R, int CH, class I, int SUB = 1>
 void launch_gathered(const at::Tensor &x, const at::Tensor &w,
                      const at::Tensor &tiles, const at::Tensor &total,
                      const at::Tensor &sorted, const at::Tensor &ids,
@@ -427,11 +430,11 @@ void launch_gathered(const at::Tensor &x, const at::Tensor &w,
                   CU_TENSOR_MAP_SWIZZLE_128B,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS);
-  auto kernel = gathered_fc1<T, R, CH, I>;
+  auto kernel = gathered_fc1<T, R, CH, I, SUB>;
   constexpr int BYTES = 3 * CH * (R + 128) * 64 * 2;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
-  kernel<<<tiles.size(0), 128, BYTES, at::cuda::getCurrentCUDAStream()>>>(
+  kernel<<<tiles.size(0) * SUB, 128, BYTES, at::cuda::getCurrentCUDAStream()>>>(
       static_cast<const uint16_t *>(x.data_ptr()), x.stride(0),
       sorted.data_ptr<int64_t>(), ids.data_ptr<I>(), ids.size(1),
       static_cast<T *>(out.data_ptr()),
@@ -440,10 +443,10 @@ void launch_gathered(const at::Tensor &x, const at::Tensor &w,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <class T, int R, int G, bool COALESCE, bool NARROW = false>
+template <class T, int R, int G, bool COALESCE, bool NARROW = false, int SUB = 1>
 void launch_single(const at::Tensor &x, const at::Tensor &w,
                    const at::Tensor &tiles, const at::Tensor &total,
-                   at::Tensor &out) {
+                   const at::Tensor &p, at::Tensor &out) {
   CUtensorMap xm, wm;
   uint64_t xd[2] = {64, uint64_t(x.size(0))},
            xs[1] = {uint64_t(x.stride(0) * 2)};
@@ -464,16 +467,16 @@ void launch_single(const at::Tensor &x, const at::Tensor &w,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS);
   constexpr int INPUT_BYTES = (R + 64 * G) * 64 * 2;
-  constexpr int OUTPUT_BYTES = R * 64 * G * 4;
+  constexpr int OUTPUT_BYTES = R * (64 * G + 8) * 4;
   constexpr int BYTES =
       COALESCE && OUTPUT_BYTES > INPUT_BYTES ? OUTPUT_BYTES : INPUT_BYTES;
-  auto kernel = single_leaf<T, R, G, COALESCE, NARROW>;
+  auto kernel = single_leaf<T, R, G, COALESCE, NARROW, SUB>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
-  kernel<<<tiles.size(0) * ((out.size(1) + 64 * G - 1) / (64 * G)), 128, BYTES,
+  kernel<<<tiles.size(0) * SUB * ((out.size(1) + 64 * G - 1) / (64 * G)), 128, BYTES,
            at::cuda::getCurrentCUDAStream()>>>(
-      out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(), out.size(1),
-      xm, wm);
+      out.data_ptr(), tiles.data_ptr<int>(), total.data_ptr<int>(),
+      p.numel() ? p.data_ptr<float>() : nullptr, out.size(1), xm, wm);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -483,17 +486,23 @@ void launch_fc2(const at::Tensor &x, const at::Tensor &w,
                 const at::Tensor &p, at::Tensor &out, int leaves) {
   // Single K64 root: no leaf pipeline is needed. Wider output tiles amortize
   // CTA setup; cooperative stores matter when a tile has many token rows.
+  if (leaves == 1 && x.size(1) == 64 && x.size(0) > w.size(0) * 64 &&
+      out.scalar_type() != at::kFloat) {
+    // 128-row plan tiles as two 64-row CTAs; the compact (operand-dtype) root of the ETP owner wire.
+    launch_single<T, 64, 2, true, true, 2>(x, w, tiles, total, p, out);
+    return;
+  }
   if (leaves == 1 && x.size(1) == 64 && x.size(0) <= w.size(0) * 64) {
     if (out.scalar_type() == at::kFloat) {
       if (x.size(0) <= w.size(0) * 16)
-        launch_single<T, 16, 2, false, false>(x, w, tiles, total, out);
+        launch_single<T, 16, 2, false, false>(x, w, tiles, total, p, out);
       else
-        launch_single<T, 64, 2, true, false>(x, w, tiles, total, out);
+        launch_single<T, 64, 2, true, false>(x, w, tiles, total, p, out);
     } else {
       if (x.size(0) <= w.size(0) * 16)
-        launch_single<T, 16, 2, false, true>(x, w, tiles, total, out);
+        launch_single<T, 16, 2, false, true>(x, w, tiles, total, p, out);
       else
-        launch_single<T, 64, 2, true, true>(x, w, tiles, total, out);
+        launch_single<T, 64, 2, true, true>(x, w, tiles, total, p, out);
     }
     return;
   }
@@ -562,9 +571,12 @@ void gathered_fc1_cuda(const at::Tensor &x, const at::Tensor &w,
       else                                                                     \
         launch_gathered<T, 16, 1, I>(x, w, tiles, total, sorted, ids, probs,   \
                                      out, rows);                               \
-    } else {                                                                   \
+    } else if (out.size(0) <= w.size(0) * 64) {                                \
       launch_gathered<T, 64, 1, I>(x, w, tiles, total, sorted, ids, probs,     \
                                    out, rows);                                 \
+    } else {                                                                   \
+      launch_gathered<T, 64, 1, I, 2>(x, w, tiles, total, sorted, ids, probs,  \
+                                      out, rows);                              \
     }                                                                          \
   } while (0)
   if (x.scalar_type() == at::kBFloat16) {

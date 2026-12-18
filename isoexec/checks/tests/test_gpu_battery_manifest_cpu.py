@@ -22,11 +22,13 @@ class Battery:
     argv: tuple[str, ...] = ()
     timeout_s: int = 900
     extra_env: dict = field(default_factory=dict)
+    #: The one device arch (``core.arch`` tag) whose kernels the claim is about; "" when any GPU can witness it.
+    arch: str = ""
 
     def command(self) -> list[str]:
         target = str(_REPO_ROOT / self.path)
         if self.mode == "pytest":
-            return [sys.executable, "-m", "pytest", target, "-q"] + list(self.argv)
+            return [sys.executable, "-m", "pytest", target, "-q", "-rs"] + list(self.argv)
         return [sys.executable, target] + list(self.argv)
 
 
@@ -36,6 +38,7 @@ BATTERIES: tuple[Battery, ...] = (
         "CP=2 trainer seams on one SM100 GPU (two Gloo ranks): the gqa_sm100 core's CP form and GDN's "
         "head-wise region give every local row and gradient the CP=1 bits.",
         mode="pytest",
+        arch="sm100",
     ),
     Battery(
         "isoexec/runtimes/vllm/tests/weights_sleep_gpu.py",
@@ -43,12 +46,26 @@ BATTERIES: tuple[Battery, ...] = (
         "sleep(2) + wake_up, and the pool is bitwise identical once Parameters are rewritten (1 GPU).",
     ),
     Battery(
+        "isoexec/runtimes/vllm/tests/cpr_slab_sleep_gpu.py",
+        "the CPR boundary store's slab on vLLM's real CuMem pool with every layer's arena declined: the slab is the "
+        "tagged allocation and installs the sleep hooks, sleep(2) releases it without a host copy, and after a "
+        "staged wake (weights, then kv_cache) it is mapped again and captures and restores exactly (1 GPU).",
+    ),
+    Battery(
+        "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py",
+        "GDN slot-map growth at vLLM's cache initialization on its real CuMem pool: the grown map keeps its rows and "
+        "the weights tag, CUDA graphs captured over it replay exactly after a level-1 sleep at an unchanged address, "
+        "and growth after finalization is refused (1 GPU).",
+    ),
+    Battery(
         "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         "SM100 router selection, canonical combine order, expert segment-tree invariance, and float64 accuracy.",
+        arch="sm100",
     ),
     Battery(
         "isoexec/ops/mm/mm_sm100/tests/mm_sm100_battery_gpu.py",
         "SM100 fixed-segment GEMM accuracy and bitwise invariance across execution plans and batch composition.",
+        arch="sm100",
     ),
     Battery(
         "isoexec/ops/attention/tests/eager_no_runtime_gpu.py",
@@ -116,10 +133,34 @@ BATTERIES: tuple[Battery, ...] = (
         timeout_s=3600,
     ),
     Battery(
+        "isoexec/ops/moe/moe_sm90/tests/operand_roles_gpu.py",
+        "SM90 MoE: engine decode FC1 (weight as the wgmma A operand) equals trainer FC1 (activations as A) bit for "
+        "bit on the production kernels with a wide exponent spread (one H100).",
+        mode="pytest",
+        arch="sm90",
+    ),
+    Battery(
+        "isoexec/ops/moe/moe_sm90/tests/window_routes_gpu.py",
+        "SM90 MoE: the windowed route plan, the SUB=2 compact-root FC2 and the in-place single-leaf node each equal "
+        "the path they replaced, bitwise (one H100).",
+        mode="pytest",
+        arch="sm90",
+    ),
+    Battery(
+        "isoexec/ops/moe/tests/router_modes_gpu.py",
+        "SM90 rollout == trainer on the released MoE layer under the production installs: router scores, expert "
+        "ids, probabilities, output and logprobs are the same bits under inference_mode (engine), no_grad, grad "
+        "and Megatron's checkpoint forward and re-forward, at M = 64, 1024, 1025, 4096 (one H100).",
+        mode="pytest",
+        timeout_s=1800,
+        arch="sm90",
+    ),
+    Battery(
         "isoexec/ops/moe/router_sm100/tests/router_relations_gpu.py",
         "SM100 fused routers: select-only and fused tables equal the torch program bit for bit, invariant "
         "to batch, ownership point and graph replay; the backward equals its reference op for op.",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_post_down_mega_gpu.py",
@@ -127,6 +168,7 @@ BATTERIES: tuple[Battery, ...] = (
         "(per-expert BF16 MLP roots, FP32 slot fold weighted after the down projection, shared expert last, one BF16 "
         "rounding) bit for bit at 1/8/32/128 rows, eager and in CUDA-graph replays with changed rows and routes.",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_direct_slots_gpu.py",
@@ -134,6 +176,7 @@ BATTERIES: tuple[Battery, ...] = (
         "for bit at 1-15 tokens under declarations 37 and 211, eager and in CUDA-graph replays that change rows, "
         "routes, scores and weight rows in place (one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_direct_slot_fold_stress_gpu.py",
@@ -141,6 +184,7 @@ BATTERIES: tuple[Battery, ...] = (
         "64 rounds of two CUDA graphs (1 and 7 rows) replayed on independent streams with changing inputs and expert "
         "ids (one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_direct_slot_refresh_gpu.py",
@@ -149,6 +193,7 @@ BATTERIES: tuple[Battery, ...] = (
         "and named expert weights are replaced and re-prepared, and then replays the new weights' bits; pooled eager "
         "calls match too (declarations 37 and 211, one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/bf16_mega_serving_gpu.py",
@@ -156,6 +201,7 @@ BATTERIES: tuple[Battery, ...] = (
         "ungrouped oracle bit for bit, and graphs captured before an in-place and a fresh-storage weight update "
         "(persistent.refresh) replay the updated weights' bits without moving the persistent buffers (one SM100).",
         timeout_s=1800,
+        arch="sm100",
     ),
     Battery(
         "isoexec/models/glm5_3_flash/tests/prefix_cache_engine_gpu.py",
@@ -171,6 +217,22 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/cp_contiguous_nccl_gpu.py": (
         "a torchrun script (one NCCL rank per GPU, 2 or 4 GPUs): contiguous CP attention + GDN hand-off over real "
         "point-to-point, bitwise vs CP=1; run with torchrun --nproc-per-node N"
+    ),
+    "isoexec/ops/collectives/tests/cp_conv_exact_dx_nccl_gpu.py": (
+        "a torchrun script (one NCCL rank per GPU, 2, 4 or 8 GPUs): the contiguous-CP conv tail on the sm90 trainer "
+        "conv, forward and every row's input gradient bitwise vs CP=1; run with torchrun --nproc-per-node N"
+    ),
+    "isoexec/runtimes/tests/cp_cpr_nccl_gpu.py": (
+        "a torchrun script (one NCCL rank per GPU, 2, 4 or 8 GPUs): contiguous CP of the sm90 CPR GDN core, rows "
+        "and input gradients bitwise vs CP=1; run with torchrun --nproc-per-node N"
+    ),
+    "isoexec/ops/moe/tests/ep_etp_matrix_gpu.py": (
+        "multi-mode EP x ETP battery: one torchrun per Megatron NCCL layout (4/8 ranks) plus a 1-GPU reference and a "
+        "compare pass; driven by its suite mode (see its docstring), not by one pytest process"
+    ),
+    "isoexec/ops/moe/tests/etp_gather_members_gpu.py": (
+        "two NCCL ranks, one GPU each (torchrun --nproc-per-node 2): the unpadded expert-tensor gather with uneven, "
+        "empty and equal member sizes; not one pytest process"
     ),
     "isoexec/ops/moe/tests/ep_matrix_gpu.py": (
         "multi-mode EP battery: one torchrun per NCCL layout (2/4 ranks), 8/16-rank simulations on one GPU, then "
@@ -207,6 +269,19 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/pik_owner_allreduce_gpu.py": (
         "spawns --world NCCL ranks itself (or --sim on one GPU) and needs that many visible GPUs"
     ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank, 2 to 8) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_seq_gpu.py": (
+        "spawns --world NCCL ranks itself (4 by default, one GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_owner_admit_scope_gpu.py": (
+        "spawns 3 NCCL ranks itself (overlapping groups {0,1}, {1,2}, {0,2}; one GPU per rank) and needs 3 visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_lazy_gpu.py": (
+        "spawns 2 NCCL ranks itself (one GPU per rank; reads device memory from the driver, so the GPUs must be "
+        "otherwise idle) and needs 2 visible GPUs"
+    ),
     "isoexec/ops/collectives/tests/pik_gather_vocab_gpu.py": (
         "spawns --world NCCL ranks itself (the engine's symmetric-memory logits gather vs NCCL all-gather) "
         "and needs that many visible GPUs"
@@ -217,6 +292,22 @@ NOT_RUN_HERE: dict[str, str] = {
     ),
     "isoexec/ops/collectives/tests/pik_overlap_gpu.py": (
         "spawns --world NCCL ranks itself (optionally one visible GPU per rank, --ray-sim) or --sim on one GPU"
+    ),
+    "isoexec/ops/collectives/tests/pik_ce_overlap_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank, 2 to 8) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_reuse_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_graph_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank, 2 or 4) and needs that many visible GPUs; its "
+        "layout / config / mode / diverge legs pass only when no rank hangs (--timeout)"
+    ),
+    "isoexec/ops/collectives/tests/pik_plan_memo_gpu.py": (
+        "launched under torchrun (its docstring), one GPU per rank; a single-process pytest worker cannot launch it"
     ),
     "isoexec/ops/collectives/tests/symm_setup_groups_gpu.py": (
         "spawns --world NCCL ranks itself (2 or 4, one GPU each) and needs that many visible GPUs"
@@ -229,9 +320,6 @@ NOT_RUN_HERE: dict[str, str] = {
     ),
     "isoexec/runtimes/megatron/tests/grad_kernels_gpu.py": (
         "needs a live megatron.core plus a built model; belongs to the trainer gate, not a unit run"
-    ),
-    "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py": (
-        "needs a built vLLM engine and its cumem allocator; belongs to the engine gate"
     ),
     "isoexec/models/deepseek_v4_1_flash/tests/prefix_cache_engine_gpu.py": (
         "builds vLLM engines (nine starts, each in a child process) from a DeepSeek V4.1 checkpoint named by "
@@ -326,3 +414,4 @@ def test_manifest_entries_are_distinct_and_present():
     for battery in BATTERIES:
         assert (_REPO_ROOT / battery.path).is_file(), battery.path
         assert battery.claim.strip(), f"{battery.path} names no claim"
+        assert battery.arch in ("", "sm90", "sm100"), f"{battery.path} names an unknown arch {battery.arch!r}"

@@ -8,11 +8,12 @@ batch invariance at TP 8; decode at TP t == the full sequence (computed unsharde
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import cache as dc
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops, tp
 from isoexec.ops.attention.deepseek_v41_cache_sm100.tests import _harness as h
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 @pytest.fixture(autouse=True, params=[1, 3], ids=["sink_v1", "dualrail_sink_v1"])

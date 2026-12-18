@@ -5,11 +5,13 @@ import dataclasses
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops, paged, tp
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import woa_fp8_reference as WR
 from isoexec.ops.attention.deepseek_v41_cache_sm100.tests import _harness as h
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+sm100 = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 MAXLEN = 1024
 HEADS = 64              # the leaf writes wo_a's input in groups of 8 heads: 8 output groups of 8
 
@@ -102,6 +104,7 @@ SCHEDULE = [[(0, 0, 300), (1, 0, 100)],                       # two prefills
                                                        for k in range(12)]
 
 
+@sm100
 def test_paged_mixed_steps_equal_contiguous_full_sequence(monkeypatch):
     cfg, layers, xs = _setup(3)
     win, comp, P = _tables(3, 5)
@@ -132,6 +135,7 @@ def test_paged_mixed_steps_equal_contiguous_full_sequence(monkeypatch):
     print(f"\npaged == contiguous (low-bit): {tokens} token-layer outputs + leaf codes/scales, {mism} mismatches")
 
 
+@sm100
 @pytest.mark.parametrize("k", [2, 4])
 def test_prefix_cache_hit_equals_from_scratch(k):
     """B reuses A's first k pages by page id and continues with its own tokens: == B from scratch == contiguous."""
@@ -165,6 +169,7 @@ def test_prefix_cache_hit_equals_from_scratch(k):
     print(f"\nprefix hit k={k}: {tokens} token-layer outputs == from scratch == contiguous, 0 mismatches")
 
 
+@sm100
 def test_paged_tp_degree_invariance():
     cfg, layers, xs = _setup(3, seed=67)
     win, comp, P = _tables(3, 9)
@@ -186,6 +191,7 @@ def test_paged_tp_degree_invariance():
     print(f"\npaged TP 2/4/8 == TP 1 (low-bit): {tokens} token-layer outputs, 0 mismatches")
 
 
+@sm100
 def test_full_tp_degree_invariance():
     cfg, layers, xs = _setup(1, seed=79)
     ref = None
@@ -202,6 +208,7 @@ def test_full_tp_degree_invariance():
             assert _eq(a, b), world
 
 
+@sm100
 def test_paged_decode_step_cuda_graph_replay():
     cfg, layers, xs = _setup(4, seed=71)
     win, comp, P = _tables(4, 13)
@@ -245,6 +252,7 @@ def test_paged_decode_step_cuda_graph_replay():
             assert _eq(a, b), k
 
 
+@sm100
 def test_woa_reads_the_leaf_pair_and_the_module_weight(monkeypatch):
     """``ops.woa_fp8`` on the leaf's pair == the CPU bit model, its K permutation is right, and the output is sane."""
     cfg, layers, xs = _setup(1, seed=83)

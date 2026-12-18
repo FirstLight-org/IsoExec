@@ -53,6 +53,11 @@ def _capability_without_cuda_init(torch) -> tuple[int, int] | None:
         return _capability_over_nvml_ctypes(index)
 
 
+def _cuda_available(torch) -> bool:
+    """``torch.cuda.is_available()`` without its driver call, after which CUDA is unusable in forked children."""
+    return torch.cuda.device_count() > 0
+
+
 def _arch_tag(major: int, minor: int) -> str:
     if (major, minor) == (9, 0):
         return "sm90"
@@ -67,7 +72,7 @@ def detect_arch() -> str:
     except Exception:
         return NON_ACCELERATOR_ARCH
     try:
-        cuda_available = torch.cuda.is_available()
+        cuda_available = _cuda_available(torch)
     except Exception:
         return NON_ACCELERATOR_ARCH
     if not cuda_available:
@@ -84,8 +89,14 @@ def live_device_arch() -> str:
         import torch
     except Exception:
         return NON_ACCELERATOR_ARCH
-    if not torch.cuda.is_available():
+    if not _cuda_available(torch):
         return NON_ACCELERATOR_ARCH
+    if not torch.cuda.is_initialized():
+        # No device was chosen yet, so it is device 0; torch's own query would create a context, and vLLM forks after
+        # the plugin's registration has read the arch.
+        cc = _capability_without_cuda_init(torch)
+        if cc is not None:
+            return _arch_tag(*cc)
     return _arch_tag(*torch.cuda.get_device_capability())
 
 

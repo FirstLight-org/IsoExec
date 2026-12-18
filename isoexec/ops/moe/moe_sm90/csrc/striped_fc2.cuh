@@ -119,6 +119,8 @@ __global__ __launch_bounds__(ROWS * 2, BN == 128 ? 1 : 2) void striped_fc2(
       int row = first + wg * 64 + warp * 16 + lane / 4 + (j % 4 / 2) * 8;
       int nc = col + half * 64 + (j / 4) * 8 + (lane % 4) * 2;
       if (row < end && nc < n) {
+        d[half][j] = after_fc2<T>(d[half][j], probs, row);
+        d[half][j + 1] = after_fc2<T>(d[half][j + 1], probs, row);
         auto *dst = static_cast<float *>(output) + int64_t(row) * n + nc;
         if (!(n & 1) && nc + 1 < n)
           *reinterpret_cast<float2 *>(dst) =
