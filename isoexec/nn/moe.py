@@ -392,6 +392,9 @@ class MoE(Component):
         When ``owner`` defers the tree root to the combine, require a shared binding that can
         return the partial; otherwise the tree would execute twice.
         """
+        # The shared branch issues no collective iff its fc2 tree is local (TP 1) or deferred to the owner
+        # combine; only then may it run on a side stream next to the routed branch's own collectives.
+        self._shared_collective_free = placement.tp.size == 1 or bool(owner)
         if self.shared is None:
             self.slots.declare_unbound(
                 "shared_row_parallel", "nothing does: this row has no shared expert", required=False
@@ -550,24 +553,41 @@ class MoE(Component):
         input_dtype = x.dtype
         # Gather the replicated router/shared inputs; scatter outputs with matching gradient ownership.
         x = self.slots.sp_gather(x)
-        scores = self.slots.route_score(x, self.router.weight)
         want = aux is not None or return_aux
-        if self.routing == BIAS_ROUTING:
-            routing = self.slots.route_select(scores, self._spec, want, expert_bias=self.router.expert_bias)
+
+        def routed_branch():
+            scores = self.slots.route_score(x, self.router.weight)
+            if self.routing == BIAS_ROUTING:
+                routing = self.slots.route_select(scores, self._spec, want, expert_bias=self.router.expert_bias)
+            else:
+                routing = self.slots.route_select(scores, self._spec, want)
+            gate_up, down = self.expert_weight_views()
+            routed = (self.slots.expert_mlp(x, routing, gate_up, down, weight_after_fc2=True)
+                      if self.weight_after_fc2 else self.slots.expert_mlp(x, routing, gate_up, down))
+            return routing, routed
+
+        def shared_branch():
+            if self.shared is None:
+                return None
+            s = self.shared
+            return self.slots.shared_expert(x, s.gate, s.up, s.down, s.expert_gate)
+
+        placement = self.placement
+        if (self.shared is not None and placement is not None and placement.side == "engine"
+                and getattr(self, "_shared_collective_free", False)):
+            # Engine no-grad: the shared expert overlaps routing and the routed experts (scheduling only).
+            # Never with a collective in the shared branch: two streams would order collectives per rank.
+            from isoexec.ops.moe.shared_stream import overlapped
+
+            (routing, routed), shared = overlapped(x, shared_branch, routed_branch)
         else:
-            routing = self.slots.route_select(scores, self._spec, want)
+            routing, routed = routed_branch()
+            shared = shared_branch()
         if aux is not None and routing.scores_full is not None:
             name = f"{self.require_placed('forward')}.router.scores_full"
             if name in aux:
                 raise KeyError(f"aux entry {name!r} added twice in one forward")
             aux[name] = routing.scores_full
-        gate_up, down = self.expert_weight_views()
-        routed = (self.slots.expert_mlp(x, routing, gate_up, down, weight_after_fc2=True)
-                  if self.weight_after_fc2 else self.slots.expert_mlp(x, routing, gate_up, down))
-        shared = None
-        if self.shared is not None:
-            s = self.shared
-            shared = self.slots.shared_expert(x, s.gate, s.up, s.down, s.expert_gate)
         if routed.layout == "combined_local":
             if shared is not None and not isinstance(shared, torch.Tensor):
                 raise TypeError(f"{self.site}: the combined_local layout needs a full shared Tensor or None")

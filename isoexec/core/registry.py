@@ -38,8 +38,8 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
     ),
     "moe.expert_mlp.sm90_wgmma_v1": (
-        "isoexec/ops/moe/moe_sm90/tests/test_sm90.py",
-        "isoexec/ops/moe/moe_sm90/tests/test_integration.py",
+        "isoexec/ops/moe/moe_sm90/tests/test_sm90_gpu.py",
+        "isoexec/ops/moe/moe_sm90/tests/test_integration_gpu.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",
     ),
     "collectives.row_parallel.policy_segtree": (

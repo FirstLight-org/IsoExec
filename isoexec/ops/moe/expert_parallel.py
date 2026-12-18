@@ -264,6 +264,7 @@ def expert_reduce(
                 combine_rows=out.combine_rows,
                 reduce=finish if weight_after_fc2 else reduce,
                 weight_after_fc2=weight_after_fc2,
+                permuted_probs=out.permuted_probs,
             )
         # Clone borrowed symmetric reduction output before another collective can overwrite it.
         return ExpertOutputs(
