@@ -71,7 +71,9 @@ __global__ void decode_positions_kernel(const int *__restrict__ lanes, int n, co
   const int k = blockIdx.x;
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
     const int r = lanes[i];
-    B.pos32[k][i] = r > 0 ? *reinterpret_cast<const int *>(B.pos_base[k] + int64_t(r) * B.pos_stride[k]) : 0;
+    // The standalone convention (ops.py: negative = NULL, row 0 is a row like any other), the same one decode
+    // applies to slot_in. Only decode_rows maps the engine's null row 0 to the NULL lane -1 first.
+    B.pos32[k][i] = r >= 0 ? *reinterpret_cast<const int *>(B.pos_base[k] + int64_t(r) * B.pos_stride[k]) : 0;
   }
 }
 

@@ -112,3 +112,40 @@ def test_attention_projection_packing_requires_bound_no_movement_seam():
     for impl, expected in ((_seams.NO_MOVEMENT, ("q", "k", "v")), ("test.gather", ())):
         attention.slots.kv_gather = BoundOp("collectives.all_gather", impl, None, "test", fn=lambda x: x)
         assert attention.packed_proj_roles() == expected
+
+
+class _Target:
+    """A released Parameter's storage elsewhere (``_isoexec_update_target``)."""
+
+    def __init__(self, shape, dtype):
+        self.shape, self.store = tuple(shape), torch.zeros(shape, dtype=dtype)
+
+    def write(self, tensor):
+        self.store.copy_(tensor)
+
+    def read(self):
+        return self.store
+
+
+def test_released_parameter_updates_through_its_target(model):
+    _load_hf(model)
+    name, parameter = next((n, p) for n, p in model.named_parameters() if n.endswith("norm.weight"))
+    target = _Target(parameter.shape, parameter.dtype)
+    parameter._isoexec_update_target = target
+    parameter.data = torch.empty((0,), dtype=parameter.dtype)
+
+    def updates(value):
+        return [(n, torch.full(target.shape if p is parameter else p.shape, value, dtype=p.dtype))
+                for n, p in model.named_parameters()]
+    model.start_weight_update()
+    model.load_weights(updates(0.5))
+    model.finish_weight_update()
+    assert torch.equal(target.store, torch.full(target.shape, 0.5, dtype=parameter.dtype)) and parameter.numel() == 0
+    # verification compares the second copy with the target's bytes
+    model._verify_weight_updates = True
+    model.start_weight_update()
+    model.load_weights(updates(0.25) + updates(0.25))
+    model.finish_weight_update()
+    model.start_weight_update()
+    with pytest.raises(ValueError, match="conflicting values"):
+        model.load_weights(updates(0.75) + [(name, torch.full(target.shape, 0.5, dtype=parameter.dtype))])

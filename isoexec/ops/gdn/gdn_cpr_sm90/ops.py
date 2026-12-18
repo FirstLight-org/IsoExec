@@ -620,7 +620,7 @@ def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=
     if split not in _DECODE_SPLITS:
         raise ValueError(f"gdn_cpr_sm90: unsupported decode split {split}")
     if positions is not None:
-        _check_slots("positions", positions, N, dev)
+        positions = _check_slots("positions", positions, N, dev)   # the kernel indexes it densely
     extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split, positions)
     _CALLS["decode"] += 1
     return out

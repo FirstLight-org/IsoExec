@@ -651,6 +651,12 @@ void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &
   const int n = int(q.size(0));
   if (n <= 0) return;
   const int hk = int(q.size(1)), hv = int(v.size(1));
+  // The kernel reads the hint as a dense int32 [n] on q's device; a strided view would hand it other elements'
+  // positions (a trap at best). ops.decode passes the validated dense tensor; refuse anything else here too.
+  TORCH_CHECK(!pos_hint.has_value() ||
+                  (pos_hint->is_cuda() && pos_hint->device() == q.device() && pos_hint->scalar_type() == at::kInt &&
+                   pos_hint->numel() == n && pos_hint->is_contiguous()),
+              "gdn_cpr_sm90 decode: positions must be contiguous int32 [", n, "] on the inputs' device");
   DecodeParams p{static_cast<const uint16_t *>(q.data_ptr()), static_cast<const uint16_t *>(k.data_ptr()),
                  static_cast<const uint16_t *>(v.data_ptr()), static_cast<const uint16_t *>(a.data_ptr()),
                  static_cast<const uint16_t *>(b.data_ptr()),
