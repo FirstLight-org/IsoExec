@@ -1,7 +1,9 @@
 """CPU tests of the V4.1 multi-node comparison's record checks and report, on a synthetic two-arm RUN_ROOT."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -70,6 +72,116 @@ def test_cluster_checks_host_memory_shm_and_disk():
 
 def test_meminfo_reads_the_host():
     assert rec.meminfo()["MemTotal"] > 0
+
+
+# ---------------------------------------------------------------------------------------------------- SkyRL's commit
+
+
+def git(root, *args):
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_NOSYSTEM="1")
+    return subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", *args], env=env,
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def skyrl(tmp_path):
+    """A SkyRL stand-in: ``base``, then on one branch the original commit, on another its rewrite, each with a later
+    commit on top; ``check(root)`` is the launcher's check of the checkout at ``root``."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q")
+
+    def commit(name):
+        git(origin, "commit", "-q", "--allow-empty", "-m", name)
+        return git(origin, "rev-parse", "HEAD")
+
+    at = {"base": commit("base")}
+    for side in ("original", "rewrite"):
+        git(origin, "checkout", "-q", "-b", side, at["base"])
+        at[side], at[side + "-later"] = commit(side), commit(side + " later")
+    commits = {at["rewrite"]: "the branch", at["original"]: "the tag"}
+
+    def check(root):
+        head = rec.run(["git", "-C", str(root), "rev-parse", "HEAD"])
+        return rec.native_thd_problems(dict(root=str(root), commit=head), commits)
+
+    return origin, at, check
+
+
+def named(at, problems):
+    assert len(problems) == 1
+    return all(at[side][:8] in problems[0] for side in ("original", "rewrite"))
+
+
+@pytest.mark.parametrize("where", ["original", "original-later", "rewrite", "rewrite-later"])
+def test_packed_native_accepts_the_commit_and_its_rewrite(skyrl, where):
+    origin, at, check = skyrl
+    git(origin, "checkout", "-q", "--detach", at[where])
+    assert check(origin) == []
+
+
+def test_packed_native_refuses_a_checkout_with_neither_commit(skyrl, tmp_path):
+    origin, at, check = skyrl
+    git(origin, "checkout", "-q", "-b", "other", at["base"])
+    found = check(origin)                                   # the clone holds both commits, HEAD has neither
+    assert named(at, found) and f"{at['base']} has neither" in found[0] and "shallow" not in found[0]
+    git(tmp_path, "clone", "-q", "--single-branch", "--branch", "other", f"file://{origin}", "other")
+    found = check(tmp_path / "other")                       # the clone does not know either commit
+    assert named(at, found) and f"{at['base']} has neither" in found[0] and "shallow" not in found[0]
+
+
+@pytest.mark.parametrize("branch", ["original", "rewrite"])
+def test_packed_native_names_a_shallow_clone(skyrl, tmp_path, branch):
+    origin, at, check = skyrl
+    git(tmp_path, "clone", "-q", "--depth", "1", "--branch", branch, f"file://{origin}", "shallow")
+    found = check(tmp_path / "shallow")
+    assert named(at, found) and "shallow clone" in found[0] and "fetch --unshallow" in found[0]
+    git(tmp_path / "shallow", "fetch", "-q", "--unshallow")  # the remedy the refusal gives
+    assert check(tmp_path / "shallow") == []
+    git(tmp_path, "clone", "-q", "--depth", "2", "--branch", branch, f"file://{origin}", "deeper")
+    assert check(tmp_path / "deeper") == []                 # shallow, but its history reaches the commit
+
+
+def test_packed_native_refuses_a_checkout_without_a_head(skyrl, tmp_path):
+    _, _, check = skyrl
+    git(tmp_path, "init", "-q", "empty")
+    found = check(tmp_path / "empty")
+    assert len(found) == 1 and "cannot read the HEAD" in found[0]
+
+
+def test_validate_only_checks_natives_skyrl_commit(skyrl, tmp_path, monkeypatch, capsys):
+    """run_v41_flash.sh native --validate-only runs this on the SkyRL its PYTHONPATH imports."""
+    from isoexec.models.deepseek_v4_1_flash import deployment as D
+
+    origin, at, _ = skyrl
+    monkeypatch.setattr(D, "NATIVE_THD_SKYRL", {at["rewrite"]: "the branch", at["original"]: "the tag"})
+    (origin / "skyrl").mkdir()
+    (origin / "skyrl" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(origin))
+
+    def validate(name):
+        return rec.main(["skyrl", "--root", str(ROOT), "--deployment", str(DEPLOY / name)])
+
+    packed, padded = "node3x8_gsm8k_lowbit_reduced_fallback.json", "node3x8_gsm8k_lowbit.json"
+    git(origin, "checkout", "-q", "--detach", at["rewrite-later"])
+    assert validate(packed) == 0
+    git(origin, "checkout", "-q", "--detach", at["base"])
+    assert validate(packed) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("INPUT CHECK FAILED\n") and named(at, [err])
+    assert validate(padded) == 0                            # native pads this declaration's microbatches
+    (origin / ".git").rename(tmp_path / "moved")
+    assert validate(packed) == 1 and "not imported from a git checkout" in capsys.readouterr().err
+
+
+def test_run06s_records_still_read():
+    """A record names SkyRL by its checkout's commit, never by the commits the launcher asks for."""
+    for arm in ("native", "isoexec"):
+        path = ROOT / "docs/results/v41-lowbit-3x8-reduced-run06" / arm / "inputs.json"
+        record = json.loads(path.read_text())
+        assert record["problems"] == [] and len(record["code"]["skyrl"]["commit"]) == 40
+        assert rep.arm_workload(record) == {k: rep.workload_of(record)[k] for k in rep.arm_workload(record)}
 
 
 # ---------------------------------------------------------------------------------------------------- report

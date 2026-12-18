@@ -85,6 +85,16 @@ mismatched pins, checkpoints, nodes or settings (`examples/skyrl/v41_flash_run_r
 probe in `examples/skyrl/v41_flash_gate/probe`, and the live gate (`v41_flash_gate/gate.py`) ends an arm that runs
 anything but its launch.
 
+Set the node environment, fetch and pin both sources and install the runtime as in steps 1 to 3 of the
+[GLM-5.3-Flash runbook](glm53-flash-bf16-four-node.md), with this comparison's paths. The V4.1 launcher takes two more
+variables, both absolute paths: the checkpoint, and the SkyRL checkout, which it puts on `PYTHONPATH` itself and
+without which it does not start, `--validate-only` included.
+
+```bash
+export CKPT=/shared/models/DeepSeek-V4.1-Flash-lowbit   # the checkpoint directory of step 1 below
+export SKYRL_SRC="$CODE/SkyRL"                          # the checkout at PINNED_SKYRL_COMMIT
+```
+
 1. Stage a checkpoint directory that links every release file and carries a `config.json` with
    `"isoexec_recipe": "sm100_lowbit_native"`, then hash it with
    `v41_flash_run_record.py checkpoint-manifest $CKPT --output $CHECKPOINT_MANIFEST`.
@@ -93,7 +103,9 @@ anything but its launch.
    `prebuilt_sweep --config $CKPT/config.json <args> --sweep` with the arguments
    `python -m isoexec.models.deepseek_v4_1_flash.deployment sweep-args $DEP` prints. Copy the store to every node and
    there run `prebuilt verify` and the sweep's `--replay` with `ISOEXEC_PREBUILT_ONLY=1`.
-3. Validate both arms on the CPU with `--validate-only`.
+3. Validate both arms on the CPU with `--validate-only`. With packed microbatches (the reduced declarations) the native
+   arm also checks here that the SkyRL checkout runs V4.1 attention on them, as it does before a real launch: its
+   history must reach the change on `fl-integration` or in the run06 tag, so use a full clone, not a shallow one.
 4. Rehearse both arms with `--rehearsal`. The IsoExec rehearsal runs with `ISOEXEC_DG_JIT_SEAL=serve,train`, so a
    kernel missing from the store fails by name; the native rehearsal fills FlashInfer's autotune cache under
    `XDG_CACHE_HOME` for the timed native arm.
@@ -103,8 +115,9 @@ anything but its launch.
    report accepts the comparison only if both gates and the diff pass, IsoExec has zero differing log-probability
    tokens at every step, and the step, generation and policy-training ratios meet their targets.
 
-Native is stock SkyRL with megatron-bridge and vLLM's own V4.1 model on the same release, from the SkyRL branch with
-the V4.1 level-2 sleep fixes, trainer TP over the V4.1 attention heads, and packed microbatches.
+Both arms run IsoExec `main` and SkyRL's `fl-integration` branch (zanderjiang/SkyRL). Native is SkyRL with
+megatron-bridge and vLLM's own V4.1 model; `fl-integration` adds the V4.1 level-2 sleep fixes, trainer TP over the V4.1
+attention heads, and packed microbatches.
 `V41_NATIVE_PRECISION` selects its trainer precision: `bf16` or `fake_quant` at the engine's quantization points.
 
 Results of the reported run: `docs/results/v41-lowbit-3x8-reduced-run06/`.

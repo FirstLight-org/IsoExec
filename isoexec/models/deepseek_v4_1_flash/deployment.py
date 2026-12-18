@@ -51,8 +51,13 @@ class TrainerPlacement:
 
 
 RECIPE_WORKLOAD = {"max_generate_length": 1024, "max_tokens_per_microbatch": 1536}
-#: the SkyRL commit that runs native V4.1 attention on packed (THD) microbatches
-NATIVE_THD_SKYRL = "09340ef9"
+#: the SkyRL commits that run native V4.1 attention on packed (THD) microbatches, and where each is found; a checkout
+#: needs one of them. fl-integration was rewritten: its commit also holds 7c44bd4f (short streams padded to 128 rows per
+#: rank), which the run06 tag has as a later commit.
+NATIVE_THD_SKYRL = {
+    "6b313542a28982192c4b2aae1552a39b74582cfc": "fl-integration",
+    "09340ef9017d722c45d9ee0d80ba0083e80f830b": "tag results/v41-lowbit-3x8-reduced-run06",
+}
 
 
 @dataclass(frozen=True)

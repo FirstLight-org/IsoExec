@@ -2,6 +2,7 @@
 
     checkpoint-manifest MODEL --output MANIFEST.json   hash every checkpoint file into the manifest
     inputs --run RUN ...    on the head, before an arm: workload, code, runtime and checkpoint into RUN/inputs.json
+    skyrl --deployment D    for --validate-only: the native arm's SkyRL commit, as inputs checks it; writes nothing
     cluster --run RUN ...   on the head: every Ray node's host record into RUN/cluster.json; fails if nodes disagree
     launch --run RUN ...    on the head: RUN/launch.json, what the arm must build (for the gate); prints the run id
     watch --run RUN         on the head, beside the arm: per-node memory, the arm's processes and probe records
@@ -198,6 +199,23 @@ def packed_row_problems(declared: dict, name: str, settings: dict) -> list[str]:
     return []
 
 
+def native_thd_problems(sky: dict, commits: dict[str, str]) -> list[str]:
+    """Packed native microbatches need one of ``commits`` (SHA: where it is found) in the SkyRL checkout's history."""
+    root, head = sky["root"], sky["commit"]
+    need = "the declaration packs native's microbatches, which needs native V4.1 attention on packed microbatches"
+    if not FULL_SHA.fullmatch(head):
+        return [f"{need}; git cannot read the HEAD of the SkyRL checkout {root} ({head})"]
+    # merge-base exits with 0 for an ancestor, 1 for another commit and 128 for one the clone does not hold.
+    if any(subprocess.run(["git", "-C", root, "merge-base", "--is-ancestor", commit, head],
+                          capture_output=True).returncode == 0 for commit in commits):
+        return []
+    named = [f"{commit[:8]} ({where})" for commit, where in commits.items()]
+    if run(["git", "-C", root, "rev-parse", "--is-shallow-repository"]) == "true":
+        return [f"{need}; the SkyRL checkout {root} at {head} is a shallow clone whose history does not reach "
+                f"{' or '.join(named)}; run git -C {root} fetch --unshallow and try again"]
+    return [f"{need}; SkyRL {head} has neither {' nor '.join(named)}"]
+
+
 def inputs(args) -> int:
     model, data, run_dir, root = args.checkpoint, args.data, args.run, args.root
     problems = []
@@ -257,11 +275,8 @@ def inputs(args) -> int:
         off = {k: settings.get(k) for k in D.RECIPE_WORKLOAD if settings.get(k) != work[k]}
         if off or settings.get("workload") != (work["label"] or "recipe"):
             problems.append(f"settings {off or settings.get('workload')} are not the declaration's workload {work}")
-        if args.arm == "native" and dep.trainer.remove_microbatch_padding and sky.get("root") and subprocess.run(
-                ["git", "-C", sky["root"], "merge-base", "--is-ancestor", D.NATIVE_THD_SKYRL, "HEAD"],
-                capture_output=True).returncode != 0:
-            problems.append(f"the declaration packs native's microbatches; SkyRL {sky.get('commit')} lacks "
-                            f"{D.NATIVE_THD_SKYRL} (native V4.1 attention on packed microbatches)")
+        if args.arm == "native" and dep.trainer.remove_microbatch_padding and sky.get("root"):
+            problems += native_thd_problems(sky, D.NATIVE_THD_SKYRL)
     ep_grad_sum = {name: os.environ.get(name) for name in EP_GRAD_SUM_ENV}
     if args.arm == "isoexec" and not ep_grad_sum["ISOEXEC_RUN_RECEIPTS"]:
         problems.append(f"the IsoExec arm records its per-step EP gradient-sum receipts: {ep_grad_sum}")
@@ -282,6 +297,22 @@ def inputs(args) -> int:
     print(f"inputs recorded in {run_dir / 'inputs.json'}: IsoExec {iso.get('commit')}, SkyRL {sky.get('commit')}, "
           f"torch {manifest['runtime']['torch']}, vLLM {manifest['runtime']['packages'].get('vllm')}, "
           f"NCCL {manifest['runtime']['nccl']}, program {program}", flush=True)
+    return 0
+
+
+def skyrl(args) -> int:
+    sys.path.insert(0, str(args.root))
+    from isoexec.models.deepseek_v4_1_flash import deployment as D
+
+    if not D.load(args.deployment).trainer.remove_microbatch_padding:
+        return 0
+    sky = source_tree("skyrl")
+    problems = (native_thd_problems(sky, D.NATIVE_THD_SKYRL) if "commit" in sky
+                else [f"SkyRL is not imported from a git checkout ({sky['path']})"])
+    if problems:
+        print("\n".join(["INPUT CHECK FAILED", *problems]), file=sys.stderr)
+        return 1
+    print(f"SkyRL {sky['commit']} runs the declaration's packed microbatches")
     return 0
 
 
@@ -888,6 +919,9 @@ def main(argv=None) -> int:
     c.add_argument("--wandb", action="store_true")
     c.add_argument("--wait-idle", type=int, default=180, help="seconds to wait for busy GPUs to free")
     c.add_argument("--checkpoint-manifest", type=Path, help="check every node's checkpoint copy against it")
+    y = sub.add_parser("skyrl")
+    y.add_argument("--deployment", type=Path, required=True)
+    y.add_argument("--root", type=Path, required=True)
     s = sub.add_parser("watch")
     s.add_argument("--run", type=Path, required=True)
     s.add_argument("--period", type=float, default=5.0, help="seconds between samples")
@@ -909,8 +943,8 @@ def main(argv=None) -> int:
     r.add_argument("--adam-root", type=Path, required=True)
     r.add_argument("--dir", type=Path, required=True, help="the arm's directory inside --adam-root")
     args = parser.parse_args(argv)
-    return {"checkpoint-manifest": checkpoint_manifest, "inputs": inputs, "cluster": cluster, "watch": watch,
-            "launch": launch, "release": release}[args.command](args)
+    return {"checkpoint-manifest": checkpoint_manifest, "inputs": inputs, "skyrl": skyrl, "cluster": cluster,
+            "watch": watch, "launch": launch, "release": release}[args.command](args)
 
 
 if __name__ == "__main__":
