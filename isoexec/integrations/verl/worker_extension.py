@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
+
+from ._compat import verl_module
+
+vLLMColocateWorkerExtension = verl_module("vllm_utils").vLLMColocateWorkerExtension
 
 
 def ack_directory(root: Path, version: int) -> Path:
@@ -99,7 +102,7 @@ class IsoExecWorkerExtension(vLLMColocateWorkerExtension):
 
     def update_weights_from_ipc(self, peft_config: dict | None = None, base_sync_done=False, use_shm: bool = False):
         """Receive one complete update into the registered model, then acknowledge its version."""
-        from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
+        BucketedWeightReceiver = verl_module("bucketed_weight_transfer").BucketedWeightReceiver
 
         if peft_config:
             raise RuntimeError("IsoExec worker extension does not support LoRA updates")
