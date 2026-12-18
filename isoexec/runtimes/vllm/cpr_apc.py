@@ -149,8 +149,10 @@ class RankIndex:
         magic, e, version, _ = _HEADER.unpack_from(self._shm.mm, 0)
         _HEADER.pack_into(self._shm.mm, 0, magic, e if epoch is None else epoch, version + 1, self._hwm)
 
-    def full(self) -> bool:
-        return not self._free
+    def full(self, pending: int = 0) -> bool:
+        """Whether the index has no slot left once ``pending`` more keys are published (a batch reserves its
+        checkpoints before it publishes any of them)."""
+        return len(self._free) <= pending
 
     def add(self, key: bytes) -> bool:
         if key in self._where:
@@ -449,6 +451,9 @@ class WorkerApc:
         l0 = layers[0]
         adopt: list[tuple[int, int, bytes]] = []   # (batch index, position, key)
         capture: list[tuple[int, int, bytes]] = []
+        # Keys this step already captures: requests sharing a prefix reach a boundary in the same step, and each
+        # duplicate would otherwise reserve (and hand back) a slot of its own, evicting live checkpoints for it.
+        pending: set[bytes] = set()
         for i, rid in enumerate(req_ids):
             p = int(nct[i])
             if p <= 0:
@@ -467,7 +472,8 @@ class WorkerApc:
                 toks = self.tokens.get(str(rid))
                 if toks is not None and p <= toks.shape[0]:
                     key = cpr_apc_key(toks, p)
-                    if key not in self.store:
+                    if key not in self.store and key not in pending:
+                        pending.add(key)
                         capture.append((i, p, key))
         if adopt:
             checkpoints = []
@@ -497,7 +503,7 @@ class WorkerApc:
             # Slab mode: each checkpoint is captured straight into the slot the store reserved for it.
             todo, dst = [], []
             for item in capture:
-                if self.index.full():
+                if self.index.full(len(todo)):   # the keys reserved so far publish only at their put
                     WORKER_STATS["skipped_full"] += 1
                     continue
                 got = self.store.reserve()
@@ -506,8 +512,13 @@ class WorkerApc:
                 todo.append((item, got[0]))
                 dst.append((got[1], got[2]))
             if todo:
-                rows = [l0._slot2row[int(slots[i])] for (i, _p, _k), _s in todo]
-                capture_boundaries(layers, rows, [p for (_i, p, _k), _s in todo], out=dst)
+                try:
+                    rows = [l0._slot2row[int(slots[i])] for (i, _p, _k), _s in todo]
+                    capture_boundaries(layers, rows, [p for (_i, p, _k), _s in todo], out=dst)
+                except BaseException:   # hand the slots back: a reservation that never puts is a slot lost
+                    for _item, slot in todo:
+                        self.store.unreserve(slot)
+                    raise
                 for ((_i, p, key), slot), (rec, conv) in zip(todo, dst):
                     if self.store.put(key, p, rec, conv, slot=slot):
                         WORKER_STATS["captured"] += 1

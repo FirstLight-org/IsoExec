@@ -1380,14 +1380,6 @@ FLAGS: List[Flag] = [
         "only, the same rows and lists either way (tests/test_window_glue_gpu.py).",
     ),
     Flag(
-        "ISOEXEC_V41_PIECEWISE_BREAKS", "component", ("engine",),
-        "V4.1 breaks of vLLM's breakable PIECEWISE graphs: component = every V4.1 component one eager break, core = "
-        "breaks at the attention cores (mHC, norms, experts captured)",
-        DEPLOYMENT, (ENGINE,),
-        notes="models/deepseek_v4_1_flash/piecewise.py; agreed over the TP group at bind (core only when every rank "
-        "asks for it). Launch structure only: the same kernels on the same operands, rows independent.",
-    ),
-    Flag(
         "ISOEXEC_QKV_POST_SPLIT_ROWS", "256", ("both",),
         "row bound of the column-split qkv_post launch of the V4.1 paged step",
         DEPLOYMENT, (TRAIN, ENGINE),
@@ -1460,17 +1452,25 @@ FLAGS: List[Flag] = [
         notes="Selects no kernel: a hit loads the same bytes either way; only whether a miss may compile changes.",
     ),
     Flag(
+        "ISOEXEC_HOST_BUFFERS", "shm", ("both",),
+        "backing of the node-shared host-resident buffers (the V4.1 Engram tables): shm = a file in /dev/shm, "
+        "memfd = an anonymous shmem file the co-located ranks open through /proc/<pid>/fd",
+        DEPLOYMENT, (TRAIN, ENGINE),
+        notes="runtimes/vllm/host_tables.py. Selects no kernel: the same shmem pages, bytes and cudaHostRegister "
+        "either way; memfd is for hosts whose /dev/shm mount is smaller than the segments.",
+    ),
+    Flag(
         "ISOEXEC_PREBUILT_VERIFY", "0", ("both",),
         "re-hash each prebuilt extension and the toolchain headers its build read at every load (off: size check)",
         DIAGNOSTIC, (TRAIN, ENGINE),
         notes="Selects no kernel: a failing entry is a miss (rebuild) or, in prebuilt-only mode, a named refusal.",
     ),
     Flag(
-        "ISOEXEC_DG_JIT_SEAL", "", ("engine",),
-        "debug assertion: a DeepGEMM JIT compile after the engine worker's load_model ('load') or warm-up ('serve') "
-        "fails with ISOEXEC_DG_JIT_SEALED naming the kernel, a Triton compile after the warm-up the same way "
-        "(ops/prebuilt_env.seal)",
-        DIAGNOSTIC, (ENGINE,),
+        "ISOEXEC_DG_JIT_SEAL", "", ("both",),
+        "debug assertion: a DeepGEMM / Triton JIT compile or torch-extension build after the engine worker's load_model "
+        "('load') or warm-up ('serve'), or the trainer's preparation ('train'; a comma list names several), fails with "
+        "ISOEXEC_DG_JIT_SEALED naming the kernel (ops/prebuilt_env.seal)",
+        DIAGNOSTIC, (TRAIN, ENGINE),
         notes="Selects no kernel: a hit loads the same bytes; a miss after the seal point fails instead of compiling.",
     ),
     Flag(
@@ -1666,6 +1666,9 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_RUN_RECEIPTS": "a directory for per-rank JSON receipts (the trainer's resolved EP gradient-sum mode, "
+                            "ops/collectives/ep_step_sum.report); diagnostics output only, selects no numerical "
+                            "recipe, so processes may differ",
     "ISOEXEC_GDN_CPR_DECODE_TUNE": "engine-only execution choice (decode CTAs per head, measured per process); "
                                    "every split gives the same bits, so processes and ranks may differ",
     "ISOEXEC_VLLM_EXACT_SLEEP": "engine sleep level / host-backup policy; the bytes a forward reads after the "
@@ -1695,8 +1698,9 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "CUDA_DEVICE_MAX_CONNECTIONS": "hardware work-queue count; pik/lane.py reads it only to decide whether "
                                    "comm/compute overlap can run (schedule only, agreed within the TP group); "
                                    "trainer and engine may differ",
-    "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES": "torch's ordinal check, relaxed by pik only after a group "
-                                                "probe proved distinct physical GPUs; transport only",
+    "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES": "torch's ordinal check, relaxed by pik's probe or the "
+                                                "node_local symmetric-memory admission only after the group's "
+                                                "device UUIDs proved distinct physical GPUs; transport only",
     "ISOEXEC_GQA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_GQA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
@@ -1779,8 +1783,6 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_DS_MULTI_STREAM_TOKENS": "auxiliary-stream placement of the x-only projections; the same GEMMs",
     "ISOEXEC_DUALRAIL_PLAN": "dual-rail sparse-attention plan; plans are bitwise equal (ownership only)",
     "ISOEXEC_V41_WINDOW_GLUE": "launch structure of the V4.1 engine window rows / lists; the same integers",
-    "ISOEXEC_V41_PIECEWISE_BREAKS": "graph-break structure of the V4.1 engine's PIECEWISE graphs; the same kernels on "
-                                    "the same operands either way",
     "ISOEXEC_DETREDUCE_TREE_LAMPORT_CAP": "tree all-reduce workspace capacity; the reduction is elementwise",
     "ISOEXEC_DEEPGEMM_PDL": "launch attribute of the DeepGEMM projection launches; the same kernels and bits",
     "ISOEXEC_DEEPGEMM_EARLY": "early-launch mode of the DeepGEMM BF16 projection under PDL (trigger point, weight "
@@ -1840,12 +1842,14 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "CUDNN_HOME": "include directories folded into the prebuilt store's key by content",
     "CUDNN_PATH": "include directories folded into the prebuilt store's key by content",
     "ISOEXEC_LOAD_TIMERS_DIR": "diagnostics: where cold-start timer records are written",
+    "ISOEXEC_HOST_BUFFERS": "where the node-shared host buffers live (a /dev/shm file or a memfd); the same shmem "
+                            "pages and bytes, selects no kernel",
     "ISOEXEC_DG_JIT_NVCC_COMPILER": "the compiler the vendored DeepGEMM JIT runs; prebuilt-only mode points it at a "
                                     "refusal that answers --version with the real nvcc, so every key is unchanged",
-    "ISOEXEC_DG_JIT_SEAL": "diagnostics: refuse a DeepGEMM JIT compile after the engine's load or warm-up "
-                           "(ops/prebuilt_env.seal); a hit loads the same kernel, a miss fails instead of compiling",
-    "ISOEXEC_DG_JIT_SEALED": "set by the process at its seal point (ISOEXEC_DG_JIT_SEAL); read by the nvcc gate and "
-                             "the torch extension build",
+    "ISOEXEC_DG_JIT_SEAL": "diagnostics: refuse a JIT compile after the engine's load or warm-up or the trainer's "
+                           "preparation (ops/prebuilt_env.seal); a hit loads the same kernel, a miss fails instead "
+                           "of compiling",
+    "ISOEXEC_DG_JIT_SEALED": "set by the process at its seal point (ISOEXEC_DG_JIT_SEAL); read by the seal's gates only",
     "TRITON_CACHE_DIR": "a filesystem cache location",
     "TRITON_CACHE_MANAGER": "Triton's cache class; prebuilt-only mode refuses misses, a hit loads the same kernel",
     "TORCH_CUDA_ARCH_LIST": "folded into the prebuilt store's key; each build sets its own arch list",

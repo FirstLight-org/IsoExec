@@ -186,7 +186,7 @@ def test_fallback_switches_force_the_nccl_forms_on_every_rank(monkeypatch):
     monkeypatch.setenv(providers.EP_EXCHANGE_ENV, "fixed_order")
     seen = []
     monkeypatch.setattr(block_mod, "_group_agrees", lambda group, flag: seen.append(flag) or flag)
-    row = NS(ep=NS(size=2, group=object()), placement=NS(side="engine"),
+    row = NS(ep=NS(size=2, group=object()), placement=NS(side="engine"), lowbit=False,
              packed_experts=lambda: (NS(is_cuda=True), None))
     assert block_mod.V41Layer.prepare_expert_workspace(row) is False and seen == [False]
 
@@ -290,7 +290,7 @@ def test_tp_reducer_takes_the_all_gather_form_by_the_agreed_peer_reason(monkeypa
     from isoexec.ops.collectives import node_local
     from isoexec.models.deepseek_v4_1_flash import block as block_mod
     monkeypatch.setattr(block_mod, "_group_agrees", lambda group, flag: flag)
-    for reason in ("shared_device", "multi_host", "overlapping_ordinals"):
+    for reason in ("shared_device", "multi_host", "no_cuda_device"):
         monkeypatch.setattr(node_local, "symmetric_admission",
                             lambda group, reason=reason: node_local.PeerAdmission(False, reason, "stand-in"))
         tree, prepared = _R("tree"), []
@@ -312,9 +312,18 @@ def test_expert_workspace_keeps_the_fixed_order_exchange_by_the_agreed_peer_reas
     monkeypatch.setattr(providers, "prepare_expert_workspace",
                         lambda *a: (_ for _ in ()).throw(AssertionError("workspace prepared")))
     group = object()
-    row = NS(ep=NS(size=2, group=group), placement=NS(side="engine"),
+    row = NS(ep=NS(size=2, group=group), placement=NS(side="engine"), lowbit=False,
              packed_experts=lambda: (NS(is_cuda=True, device="cuda"), None))
     assert block_mod.V41Layer.prepare_expert_workspace(row) is False
+    assert providers.TRANSPORT_RECEIPTS["ep_exchange"][repr(group)] == "fixed_order:shared_device"
+    # the low-bit recipe takes the same shape: the fixed-order exchange of its program (ep_lowbit), same receipt
+    fixed = []
+    monkeypatch.setattr(providers, "prepare_lowbit_fixed_order", lambda block: fixed.append(block.index))
+    low = NS(ep=NS(size=2, group=group, mega=None), placement=NS(side="engine"), lowbit=True, index=3,
+             lowbit_experts=lambda: NS(l1=[NS(device="cuda", is_cuda=True)]))
+    low._prepare_lowbit_workspace = lambda: block_mod.V41Layer._prepare_lowbit_workspace(low)
+    providers.TRANSPORT_RECEIPTS["ep_exchange"].clear()
+    assert block_mod.V41Layer.prepare_expert_workspace(low) is False and low.ep.mega is None and fixed == [3]
     assert providers.TRANSPORT_RECEIPTS["ep_exchange"][repr(group)] == "fixed_order:shared_device"
 
 def test_padding_rows_get_no_routed_expert_and_real_rows_are_untouched(monkeypatch):

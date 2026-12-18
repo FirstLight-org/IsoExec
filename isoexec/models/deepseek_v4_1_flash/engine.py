@@ -6,8 +6,9 @@ same specs and metadata backends (FlashMLA sparse family), so vLLM sizes, groups
 pages exactly as for its own model:
 
 * ``{row}.attn.swa_cache``: ``DeepseekV4SWACache``, the sliding-window FP8 records (528 B, 32-token blocks);
-* ``{row}.attn``: the compressed-KV source's FP8 records (528 B), ``tokens_per_state = ratio``
-  (``CompressedKVSource``, native's ``MLAAttentionSpec``); consumers read their source's pages;
+* ``{row}.attn``: the compressed-KV source's FP8 records (528 B; the low-bit recipe's NVFP4 288 B records, native's
+  ``nvfp4_ds_mla``), ``tokens_per_state = ratio`` (``CompressedKVSource``, native's ``MLAAttentionSpec``); consumers
+  read their source's pages;
 * ``{row}.attn.indexer.k_cache``: ``DeepseekV4IndexerCache``, the source's MXFP8 index keys (132 B);
 * ``{row}.attn.compressor.state_cache``: ``CompressorStateCache``, the per-request FP32 ring of a ratio > 1
   source.
@@ -30,15 +31,19 @@ from typing import Any
 import torch
 from torch import nn
 
-from isoexec.ops.attention.deepseek_v41_cache_sm100.spec import INDEX_RECORD_BYTES, KV_RECORD_BYTES
+from isoexec.ops.attention.deepseek_v41_cache_sm100.spec import (INDEX_RECORD_BYTES, KV_RECORD_BYTES,
+                                                                   KV_RECORD_BYTES_NVFP4)
 
 #: The engine settings this binding implements (``DeepseekV41ForCausalLM.engine_settings``).
 KV_CACHE_DTYPE = "fp8_ds_mla"         # vLLM FLASHMLA_SPARSE_DSV41's record program
+#: The low-bit recipe's: native's ``nvfp4_ds_mla`` (the same window record; the compressed KV as NVFP4 288 B records).
+LOWBIT_KV_CACHE_DTYPE = "nvfp4_ds_mla"
 BLOCK_SIZE = 128
 SWA_BLOCK = 32
 #: Record widths: the cache package's declared constants, never literals here (window and compressed KV share
 #: the 528 B FP8 record).
 WINDOW_BYTES, COMP_BYTES, INDEX_BYTES = KV_RECORD_BYTES, KV_RECORD_BYTES, INDEX_RECORD_BYTES
+LOWBIT_COMP_BYTES = KV_RECORD_BYTES_NVFP4
 PAGE = 64
 #: ``ISOEXEC_V41_WINDOW_GLUE`` (default 1): the step's window rows / lists in one launch (``EngineStep._bind_windows``)
 #: and the decoder rows' in one more; 0 = the per-layer torch index glue. Launch structure only: the same integers.
@@ -94,6 +99,11 @@ def _metadata_backend_of(layer) -> None:
 _SOURCE_CLASS: list = []
 
 
+def cache_records(lowbit: bool) -> tuple[str, int]:
+    """``(kv_cache_dtype, compressed record bytes)`` of a recipe's pages (the window and index records are shared)."""
+    return (LOWBIT_KV_CACHE_DTYPE, LOWBIT_COMP_BYTES) if lowbit else (KV_CACHE_DTYPE, COMP_BYTES)
+
+
 def compressed_kv_source_class():
     """``CompressedKVSource``: the compressed-KV cache of a source row, with native's spec and backend."""
     if _SOURCE_CLASS:
@@ -104,10 +114,11 @@ def compressed_kv_source_class():
         """Registered at the row's attention prefix like native ``DeepseekV4Attention`` of a KV source;
         consumer rows read ``kv_cache`` of their source through the forward context."""
 
-        def __init__(self, prefix: str, ratio: int, cache_config, compilation_config) -> None:
+        def __init__(self, prefix: str, ratio: int, cache_config, compilation_config, lowbit: bool = False) -> None:
             super().__init__()
             self.prefix, self.layer_name, self.compress_ratio = prefix, prefix, ratio
             self.cache_config = cache_config
+            self.cache_dtype, self.record_bytes = cache_records(lowbit)
             self.kv_cache = torch.tensor([])
             context = compilation_config.static_forward_context
             if prefix in context:
@@ -118,9 +129,9 @@ def compressed_kv_source_class():
             from vllm.v1.kv_cache_interface import MLAAttentionSpec, get_kv_quant_mode
             return MLAAttentionSpec(block_size=self.cache_config.block_size, num_kv_heads=1, head_size=512,
                                     dtype=torch.uint8, tokens_per_state=self.compress_ratio,
-                                    cache_dtype_str=KV_CACHE_DTYPE, alignment=512, model_version="deepseek_v4",
-                                    kv_quant_mode=get_kv_quant_mode(KV_CACHE_DTYPE),
-                                    state_content_bytes=COMP_BYTES)
+                                    cache_dtype_str=self.cache_dtype, alignment=512, model_version="deepseek_v4",
+                                    kv_quant_mode=get_kv_quant_mode(self.cache_dtype),
+                                    state_content_bytes=self.record_bytes)
 
         def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
             self.kv_cache = kv_cache.squeeze(1)          # drop the single head axis; record_rows views the 528 B records
@@ -157,6 +168,7 @@ class RowCaches:
     score_budget: int | None = None
     graphs: bool = False
     max_capture: int = 0
+    lowbit: bool = False            # the low-bit recipe's pages (``cache_records``)
 
     def layer(self, prefix: str):
         return self.context[prefix]
@@ -168,8 +180,8 @@ def graphs_enabled(vllm_config) -> bool:
     return mode is not None and mode != CUDAGraphMode.NONE
 
 
-def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str) -> RowCaches:
-    """Register row ``index``'s native cache layers (``{layer_prefix}.attn...``) in vLLM's forward context."""
+def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str, *, lowbit: bool = False) -> RowCaches:
+    """Register row ``index``'s native cache layers in vLLM's forward context (``lowbit``: native ``nvfp4_ds_mla``)."""
     from vllm.config.compilation import CUDAGraphMode
     from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
     from vllm.models.deepseek_v41.compressor import CompressorStateCache
@@ -177,8 +189,9 @@ def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str) -> RowCache
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 
     cc = vllm_config.cache_config
-    if cc.cache_dtype != KV_CACHE_DTYPE or cc.block_size != BLOCK_SIZE:
-        raise ValueError(f"DeepSeek V4.1 engine caches need kv_cache_dtype={KV_CACHE_DTYPE!r} and block_size "
+    dtype, comp_bytes = cache_records(lowbit)
+    if cc.cache_dtype != dtype or cc.block_size != BLOCK_SIZE:
+        raise ValueError(f"DeepSeek V4.1 engine caches need kv_cache_dtype={dtype!r} and block_size "
                          f"{BLOCK_SIZE} (engine_settings), got {cc.cache_dtype!r} / {cc.block_size}")
     if cc.enable_prefix_caching and any(r and (BLOCK_SIZE % r or BLOCK_SIZE % SWA_BLOCK) for r in cfg.compress_ratios):
         # A prefix-cache hit ends on vLLM's scheduler block (the LCM of the cache block sizes, BLOCK_SIZE); it must
@@ -200,12 +213,12 @@ def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str) -> RowCache
                              prefix=f"{attn}.swa_cache", cache_config=cc,
                              backend_cls=metadata_only(native_attention().swa_backend_cls), block_size=SWA_BLOCK,
                              packed_bytes_per_token=WINDOW_BYTES, packed_page_alignment=512,
-                             packed_block_stride_alignment=math.lcm(WINDOW_BYTES, COMP_BYTES),
+                             packed_block_stride_alignment=math.lcm(WINDOW_BYTES, comp_bytes),
                              bounded_replay=False)
     source = None if not r else _layer_prefix(layer_prefix, cfg.source_layer(index, "kv")) + ".attn"
     caches = RowCaches(attn=attn, swa=swa, source=source,
                        context=vllm_config.compilation_config.static_forward_context,
-                       max_len=vllm_config.model_config.max_model_len)
+                       max_len=vllm_config.model_config.max_model_len, lowbit=lowbit)
     settings = (vllm_config.additional_config or {}).get("isoexec") or {}
     budget = settings.get(SCORE_BUDGET_KEY)
     if budget is not None and (type(budget) is not int or budget <= 0 or budget % BLOCK_SIZE):
@@ -221,7 +234,7 @@ def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str) -> RowCache
                                                                    "max_cudagraph_capture_size", 0) or 0)
     if r and index in cfg.kv_source_layer_ids:
         cls = compressed_kv_source_class()
-        caches.comp = cls(attn, r, cc, vllm_config.compilation_config)
+        caches.comp = cls(attn, r, cc, vllm_config.compilation_config, lowbit)
         caches.index = DeepseekV4IndexerCache(head_dim=cfg.index_head_dim + cfg.index_head_dim // 128 * 4,
                                               dtype=torch.uint8, prefix=f"{attn}.indexer.k_cache",
                                               cache_config=cc, compress_ratio=r)
@@ -238,7 +251,28 @@ def bind_row_caches(cfg, index: int, vllm_config, layer_prefix: str) -> RowCache
         from .admission import PP_CUT_SPLITS_GROUP, Refusal
         raise Refusal(PP_CUT_SPLITS_GROUP, attn, f"compressed-KV source {source} is not registered on this rank: "
                                                  f"the pipeline stage splits a KV-sharing group")
+    register_metadata_warmups(vllm_config, cfg.sliding_window, swa.block_size, compressed=r > 1,
+                              indexed=caches.index is not None)
     return caches
+
+
+def register_metadata_warmups(vllm_config, window: int, swa_block: int, *, compressed: bool, indexed: bool) -> None:
+    """Register the row's vLLM metadata-builder Triton kernels with vLLM's JIT warmup, as native
+    ``DeepseekV4Attention`` does, so none compiles in a served step. No-op outside a warmup registry."""
+    if not vllm_config.kernel_config.enable_jit_warmup:
+        return
+    from vllm.v1.attention.backends.mla.sparse_swa import (_COMPUTE_PREFILL_METADATA_KERNEL,
+                                                           _COMPUTE_SWA_INDICES_AND_LENS_KERNEL)
+    _COMPUTE_PREFILL_METADATA_KERNEL.register_warmup()
+    _COMPUTE_SWA_INDICES_AND_LENS_KERNEL.register_warmup(window_size=window, block_size=swa_block)
+    if compressed:
+        from vllm.v1.attention.backends.mla.compressor_utils import _COMPRESSED_SLOT_MAPPING_KERNEL
+        _COMPRESSED_SLOT_MAPPING_KERNEL.register_warmup()
+    if indexed:
+        from vllm.v1.attention.backends.mla.indexer import (_BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+                                                            _PREPARE_UNIFORM_DECODE_KERNEL)
+        _PREPARE_UNIFORM_DECODE_KERNEL.register_warmup()
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup()
 
 
 def cache_tensors(caches: RowCaches) -> list[torch.Tensor]:
@@ -428,8 +462,10 @@ class EngineStep:
                     # Stage both index arrays together so prefill can enqueue the copy on its CUDA stream.
                     indices = torch.tensor([gs, gk], dtype=torch.int32, device="cpu", pin_memory=dev.type == "cuda")
                     groups[r] = indices.to(dev, non_blocking=True).unbind(0)
+        # ``lowbit``: the pages' recipe (the kernels check it against the compressed record width)
         self.pools = SimpleNamespace(cfg=cfg, max_len=caches.max_len, device=dev, window={}, comp={}, index={},
-                                     state={})
+                                     state={}, lowbit=caches.lowbit)
+        comp_bytes = cache_records(caches.lowbit)[1]
         comp_bt, index_bt, index_read = {}, {}, {}
         state_slot = torch.zeros(R, dtype=torch.int32, device=dev)
         self.capacity = graph_context_capacity(N, caches.max_len, caches.score_budget) if capturing else None
@@ -446,11 +482,11 @@ class EngineStep:
             layer = caches.layer(prefixes[src])
             bt = metadata[prefixes[src]].block_table[:R]
             comp = layer.kv_cache
-            self.pools.comp[src], comp_offset = record_rows(comp, COMP_BYTES)
+            self.pools.comp[src], comp_offset = record_rows(comp, comp_bytes)
             index_layer = caches.layer(f"{prefixes[src]}.indexer.k_cache")
             self.pools.index[src] = index_pages(index_layer.kv_cache)
             entries = BLOCK_SIZE // r
-            tables.append((comp_bt, src, bt, entries // PAGE, comp.stride(0) // COMP_BYTES, PAGE, comp_offset))
+            tables.append((comp_bt, src, bt, entries // PAGE, comp.stride(0) // comp_bytes, PAGE, comp_offset))
             if r not in index_bt:
                 if entries // PAGE == 1:
                     index_bt[r] = split_pages(bt, 1)
@@ -691,7 +727,8 @@ def engine_step(cfg, index: int, caches: RowCaches, seq) -> EngineStep | None:
     return step
 
 
-__all__ = ["BLOCK_SIZE", "EngineStep", "KV_CACHE_DTYPE", "RECEIPTS", "RowCaches", "SCORE_BUDGET_KEY",
-           "bind_row_caches", "cache_tensors", "commit_weights", "compressed_kv_source_class", "engine_step",
+__all__ = ["BLOCK_SIZE", "EngineStep", "KV_CACHE_DTYPE", "LOWBIT_KV_CACHE_DTYPE", "RECEIPTS", "RowCaches",
+           "SCORE_BUDGET_KEY", "bind_row_caches", "cache_records", "cache_tensors", "commit_weights",
+           "compressed_kv_source_class", "engine_step", "register_metadata_warmups",
            "expand_pages", "graph_context_capacity", "index_pages", "native_attention", "program_id",
            "record_program", "record_replay", "record_rows", "slot_rows", "split_pages", "state_rows"]
