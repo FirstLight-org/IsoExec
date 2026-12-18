@@ -45,11 +45,6 @@ def test_lamport_build_contains_a_native_device_image(monkeypatch, tmp_path, cap
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: cap)
     monkeypatch.setattr(cpp_extension, "load", lambda **kw: kw)
     kwargs = OWNER._lext.__wrapped__()
-    if arch == "90a":   # SM90 keeps main's image (sm_90 SASS + compute_90 PTX) in main's directory
-        assert "-gencode=arch=compute_90,code=[sm_90,compute_90]" in kwargs["extra_cuda_cflags"]
-        assert kwargs["name"] == "pik_owner_lamport"
-        assert pathlib.Path(kwargs["build_directory"]).name == "ext_owner_lamport"
-        return
     assert f"-gencode=arch=compute_{arch},code=sm_{arch}" in kwargs["extra_cuda_cflags"]
     assert kwargs["name"].endswith("_sm" + arch)
     assert pathlib.Path(kwargs["build_directory"]).name.endswith("_sm" + arch)

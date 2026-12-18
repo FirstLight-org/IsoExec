@@ -104,9 +104,7 @@ def refuse_uncapturable_expert_parallel(body: fx.GraphModule, mode: str) -> None
     such bindings run with ``cudagraph_mode`` NONE. A binding marks itself ``graph_capturable``
     when its exchange is sized on the device.
     """
-    from isoexec.ops._dispatch import current_arch
-
-    if mode == "NONE" or current_arch() == "sm90":    # SM90 keeps main's engine construction: no such refusal
+    if mode == "NONE":
         return
     for site, module in executed_modules(body, prefix="body"):
         fn = None
