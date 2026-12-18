@@ -114,6 +114,13 @@ def test_native_conv_vjp_is_repeatable_and_does_not_cross_sequence_boundaries(mo
     assert torch.count_nonzero(first[0][:5]) == 0
 
 
+def _own_native_conv(x, weight, bias, cu):
+    """``gdn_ops``' own packed conv (the autograd function under test), not whatever ``gdn_ops.gdn_native_conv`` is
+    bound to: ``conv_sm90`` / ``conv_sm100`` ``integration.install()`` rebinds that name process-wide, GPU tests
+    install it, and this CPU test would then run the SM90 conv on CPU tensors when it shared their process."""
+    return G._GdnNativeConvAutograd.apply(x, weight, bias, cu, "silu")
+
+
 def test_native_conv_custom_function_backward_moves_served_census(monkeypatch):
     # Stub the vendored conv and disable runtime-built metadata to test CPU autograd wiring.
     monkeypatch.setenv("ISOEXEC_PACKED_META_CACHE", "0")
@@ -140,7 +147,7 @@ def test_native_conv_custom_function_backward_moves_served_census(monkeypatch):
     bias = torch.randn(6, requires_grad=True)
     before = _native_conv_backward_stats()
     monkeypatch.setattr(G, "_NATIVE_CONV_ANALYTIC_BWD_ENABLED", False)
-    out = G.gdn_native_conv(x, weight, bias, cu_seqlens=cu, activation="silu")
+    out = _own_native_conv(x, weight, bias, cu)
     out.sum().backward()
     after_fallback = _native_conv_backward_stats()
 
@@ -151,7 +158,7 @@ def test_native_conv_custom_function_backward_moves_served_census(monkeypatch):
     weight2 = weight.detach().clone().requires_grad_()
     bias2 = bias.detach().clone().requires_grad_()
     monkeypatch.setattr(G, "_NATIVE_CONV_ANALYTIC_BWD_ENABLED", True)
-    out2 = G.gdn_native_conv(x2, weight2, bias2, cu_seqlens=cu, activation="silu")
+    out2 = _own_native_conv(x2, weight2, bias2, cu)
     out2.sum().backward()
     after_analytic = _native_conv_backward_stats()
 

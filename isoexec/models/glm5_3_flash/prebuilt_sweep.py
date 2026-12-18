@@ -745,7 +745,13 @@ def tp_grad_sum_ladder(rows: int) -> list:
     return sorted({1 << i for i in range(rows.bit_length()) if 1 << i <= rows} | ({rows} if rows > 0 else set()))
 
 
-def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> dict | None:
+def sp_ladder(rows: int, size: int) -> list:
+    """``tp_grad_sum_ladder`` rungs rounded up to a multiple of the TP size (an SP microbatch's row counts)."""
+    size = int(size)
+    return sorted({max(size, -(-r // size) * size) for r in tp_grad_sum_ladder(rows)})
+
+
+def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print, sp: bool = False) -> dict | None:
     """TRAINER side, TP > 1, at the placement of the first layer and before the ``train`` seal, once per
     ``tp_grad_sum_ladder(rows)`` row count, through the entry points a training step calls:
 
@@ -762,9 +768,13 @@ def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> 
       column-parallel inputs) on the same roots. On a two-rank NCCL group it is pik's Lamport all-reduce with an FP32
       root, admitted the same way per mode.
 
+    With ``sp`` it also warms, per ``sp_ladder`` rung, the head's input-gradient reduce-scatter, the KDA output's
+    scattered merge (forward and backward) and ``DistTp.sum_scatter``.
+
     Collective over ``group``: every TP rank runs the same ladder in the same order; once per process. Returns
-    ``{"sums", "merges", "input_sums", "seconds"}`` (None: TP 1, a multiplexed stand-in transport, no process group,
-    no GPU, inside a capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or already warmed)."""
+    ``{"sums", "merges", "input_sums", "seconds"}`` and, with ``sp``, ``"sp_rungs"`` (None: TP 1, a multiplexed
+    stand-in transport, no process group, no GPU, inside a capture, the warm off (``ISOEXEC_GLM53_WARM=0``), or
+    already warmed)."""
     import torch
     import torch.distributed as dist
 
@@ -781,7 +791,7 @@ def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> 
         device = torch.device("cuda", torch.cuda.current_device())
     if not dist.is_initialized() or dist.get_world_size(group) == 1:
         return None
-    key = ("trainer_tp", str(device), dist.get_world_size(group), int(width), int(rows))
+    key = ("trainer_tp", str(device), dist.get_world_size(group), int(width), int(rows), bool(sp))
     if key in _WARMED:
         return None
     ladder = tp_grad_sum_ladder(rows)
@@ -803,11 +813,34 @@ def warm_trainer_tp(group, *, width: int, rows: int, device=None, log=print) -> 
     for r in ladder:
         tp.sum(roots[: r * width].view(r, width))
     del roots
+    scattered = sp_ladder(rows, tp.size) if sp else []
+    if scattered:
+        from isoexec.ops.collectives.tp_bytes import tree_grad_reduce_scatter
+
+        top = scattered[-1] * width
+        flat = (torch.arange(top, device=device, dtype=torch.float32).remainder(251).sub(125)
+                .mul(2.0 ** -7 * (rank + 1)).to(torch.bfloat16))
+        for r in scattered:
+            tree_grad_reduce_scatter(flat[: r * width].view(r, width), group)
+        del flat
+        roots = (torch.arange(top, device=device, dtype=torch.float32).remainder(251).sub(125)
+                 .mul(2.0 ** -9 * (rank + 1)))
+        for r in scattered:
+            root = roots[: r * width].view(r, width).clone().requires_grad_(True)
+            out = parallel.leaf_tree_scattered(root, tp)
+            out.backward(torch.ones_like(out))
+        for r in scattered:
+            tp.sum_scatter(roots[: r * width].view(r, width).bfloat16())
+        del roots
     _WARMED.add(key)
     done = {"sums": len(ladder), "merges": len(ladder), "input_sums": len(ladder),
             "seconds": round(time.time() - t0, 1)}
+    if sp:
+        done["sp_rungs"] = len(scattered)
     log(f"[glm53-warm] trainer tp {dist.get_world_size(group)} grad sum, attention merge and input-gradient sum, rows "
-        f"<= {rows}: {len(ladder)} rungs each in {done['seconds']} s", flush=True)
+        f"<= {rows}: {len(ladder)} rungs each" + (f"; sequence-parallel reduce-scatters and scattered merge: "
+                                                  f"{len(scattered)} rungs" if sp else "")
+        + f" in {done['seconds']} s", flush=True)
     return done
 
 

@@ -50,9 +50,14 @@ def overlapped(x: torch.Tensor, shared: Callable[[], S], routed: Callable[[], R]
     main = torch.cuda.current_stream(x.device)
     side = _side(x.device)
     side.wait_stream(main)
-    with torch.cuda.stream(side):
-        s = shared()
-    r = routed()
-    main.wait_stream(side)
+    try:
+        with torch.cuda.stream(side):
+            s = shared()
+        r = routed()
+    finally:
+        # Joined on every exit, an exception included: whatever the side stream enqueued (it reads ``x``) is
+        # ordered before anything the main stream does next -- a caller that catches the error and frees or
+        # reuses ``x`` -- and a graph capture never ends with an unjoined side stream.
+        main.wait_stream(side)
     _record(s, main)
     return r, s

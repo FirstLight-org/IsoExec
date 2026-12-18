@@ -266,6 +266,7 @@ def test_admitted_mode_needs_an_admitted_p2p_class(monkeypatch):
     monkeypatch.setattr(OWNER, "_ADMIT", {})
     st = _State(True, "p2p", 1 << 18, 32, p2p=object())
     st.twoshot = 2
+    st.scope = ((0, 1, 2, 3), "cuda:0")  # what owner.state() sets: class verdicts are per (group, device)
     flat = torch.zeros(1, 4096, dtype=torch.bfloat16)
     assert OWNER.admitted_mode(flat, "g", torch.bfloat16, st) is None  # never admitted: not lane-safe
     mode = OWNER.branch(4096, 4, 1, 2, st.oneshot_bytes)

@@ -348,7 +348,7 @@ __global__ void rank_finalize(const int *__restrict__ pcnt, const float *__restr
 void check_rows(const at::Tensor &x, int split) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2, "fused_sampler: expected CUDA [rows, V]");
   TORCH_CHECK(x.dtype() == at::kFloat || x.dtype() == at::kBFloat16, "fused_sampler: fp32/bf16 rows");
-  TORCH_CHECK(x.size(0) <= 1 || x.stride(1) == 1, "fused_sampler: row stride(1) must be 1");
+  TORCH_CHECK(x.size(1) <= 1 || x.stride(1) == 1, "fused_sampler: row stride(1) must be 1");
   TORCH_CHECK(uintptr_t(x.data_ptr()) % 16 == 0 && (x.size(0) <= 1 || (x.stride(0) * x.element_size()) % 16 == 0),
               "fused_sampler: rows must be 16-byte aligned");
   TORCH_CHECK(split > 0 && split <= 32 && x.size(1) % (int64_t(split) * STRIP) == 0, "fused_sampler: vocab / split geometry");

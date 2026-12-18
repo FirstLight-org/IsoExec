@@ -112,3 +112,66 @@ def test_empty_sequences_are_skipped():
     plan = ContiguousPlan.build([0, 4, 4, 8], 2, 1)
     assert [p.sequence for p in plan.pieces] == [2]
     assert not plan.recv_prev and plan.prefix == 0
+
+
+def test_device_tensors_declare_their_host_boundaries():
+    """A plan's boundary tensors carry the host values they were built from, for as long as nobody writes to them:
+    a core that chooses a kernel per sequence from the boundary values reads them here, not from the device."""
+    import torch
+
+    from isoexec.ops.collectives.cp_contiguous import declare_host_boundaries, host_boundaries
+
+    cu = [0, 6, 20, 32]
+    prefixed = ContiguousPlan.build(cu, 2, 1)  # rank 1 starts inside the middle sequence: a key prefix
+    t = prefixed.device_tensors("cpu")
+    assert prefixed.prefix > 0 and t["key_cu"] is not t["local_cu"]
+    assert host_boundaries(t["local_cu"]) == tuple(prefixed.local_cu) == tuple(t["local_cu"].tolist())
+    assert host_boundaries(t["key_cu"]) == tuple(prefixed.key_cu) == tuple(t["key_cu"].tolist())
+    whole = ContiguousPlan.build(cu, 2, 0).device_tensors("cpu")
+    assert whole["key_cu"] is whole["local_cu"]  # no prefix: one tensor, nothing to compare
+
+    other = torch.tensor(prefixed.key_cu, dtype=torch.int32)
+    assert host_boundaries(other) is None  # equal values, not declared: identity never vouches for values
+    declare_host_boundaries(other, prefixed.key_cu)
+    other[1] += 1
+    assert host_boundaries(other) is None  # written in place since the declaration
+
+
+@pytest.mark.parametrize("mode", ["no_grad", "inference_mode"])
+def test_device_tensors_build_without_grad_and_a_write_is_never_missed(mode):
+    """A plan first used under ``inference_mode`` builds inference tensors, which have no version counter: their
+    host values are not declared, so a core reads the tensor and sees an in-place write. Under ``no_grad`` the
+    tensors are ordinary: declared, and the declaration is void after the write."""
+    import torch
+
+    from isoexec.ops.attention.gqa_sm90.ops import boundary_values
+    from isoexec.ops.collectives.cp_contiguous import host_boundaries
+
+    plan = ContiguousPlan.build([0, 6, 20, 32], 2, 1)
+    with getattr(torch, mode)():
+        t = plan.device_tensors("cpu")
+        local, keys = t["local_cu"], t["key_cu"]
+        assert keys is not local and keys.is_inference() == (mode == "inference_mode")
+        assert host_boundaries(keys) == (None if mode == "inference_mode" else tuple(plan.key_cu))
+        assert boundary_values(local, keys) == (tuple(plan.local_cu), tuple(plan.key_cu))
+        keys[1] += 1
+        written = tuple(keys.tolist())
+        assert written != tuple(plan.key_cu)
+        assert host_boundaries(keys) is None and boundary_values(local, keys)[1] == written
+    # The same tensors used outside the mode they were built in.
+    assert host_boundaries(keys) is None and boundary_values(local, keys) == (tuple(plan.local_cu), written)
+
+
+def test_a_declaration_made_outside_inference_mode_holds_and_expires_inside_it():
+    """An ordinary tensor keeps its version counter under ``inference_mode``, and writes there advance it."""
+    import torch
+
+    from isoexec.ops.collectives.cp_contiguous import host_boundaries
+
+    plan = ContiguousPlan.build([0, 6, 20, 32], 2, 1)
+    keys = plan.device_tensors("cpu")["key_cu"]
+    with torch.inference_mode():
+        assert host_boundaries(keys) == tuple(plan.key_cu)
+        keys[1] += 1
+        assert host_boundaries(keys) is None
+    assert host_boundaries(keys) is None

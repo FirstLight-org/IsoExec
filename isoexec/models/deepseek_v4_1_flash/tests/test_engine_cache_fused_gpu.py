@@ -149,7 +149,7 @@ def test_comp_post_and_index_k_store_on_engine_tables(vllm_config, sm100, case):
                 idest = torch.empty(G, dtype=torch.int64, device="cuda")
                 extension().comp_post(proj, batch.cu_q, batch.p0, st, batch.state_slot, gseq, gk, r, w, 1e-6, lat,
                                       val, cid, gpos, cbt, batch.comp_per, dest, ibt, idest, cos, sin,
-                                      pools.comp[src])
+                                      pools.comp[src], False)
                 return lat, val, cid, gpos, dest, idest
 
             mem_ref, out_ref, mem, out = _both(flat, separate, fused)

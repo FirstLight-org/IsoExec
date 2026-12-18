@@ -207,18 +207,25 @@ class ContiguousPlan:
         return out
 
     def device_tensors(self, device) -> dict[str, Any]:
-        """``local_cu``/``key_cu`` int32 on ``device`` (and ``local_cu_cpu``), built once per device."""
+        """``local_cu``/``key_cu`` int32 on ``device`` (and ``local_cu_cpu``), built once per device.
+
+        Without a key prefix the key boundaries equal the local ones and ``key_cu`` is the ``local_cu`` tensor
+        itself, so a core sees equal boundaries as one tensor. With a prefix the two tensors differ, and their
+        host values are declared (``declare_host_boundaries``), so a core that chooses a kernel per sequence
+        from the boundary values reads them here, never from the device."""
         import torch
 
         device = torch.device(device)
         key = str(device)
         hit = self._device.get(key)
         if hit is None:
-            hit = {
-                "local_cu": torch.tensor(self.local_cu, dtype=torch.int32, device=device),
-                "key_cu": torch.tensor(self.key_cu, dtype=torch.int32, device=device),
-                "local_cu_cpu": torch.tensor(self.local_cu, dtype=torch.int32),
-            }
+            local = torch.tensor(self.local_cu, dtype=torch.int32, device=device)
+            keys = local if self.key_cu == self.local_cu else torch.tensor(self.key_cu, dtype=torch.int32,
+                                                                           device=device)
+            hit = {"local_cu": local, "key_cu": keys, "local_cu_cpu": torch.tensor(self.local_cu, dtype=torch.int32)}
+            declare_host_boundaries(local, self.local_cu)
+            if keys is not local:
+                declare_host_boundaries(keys, self.key_cu)
             self._device[key] = hit
         return hit
 
@@ -232,6 +239,35 @@ class ContiguousPlan:
             hit = torch.tensor(self.halo_cu(width), dtype=torch.int32, device=device)
             self._device[key] = hit
         return hit
+
+
+#: Host values of boundary tensors whose creator holds them, by tensor identity (checked: the same live object,
+#: not modified in place since). A lookup only ever returns the values this very tensor was built from.
+_HOST_BOUNDARIES: "dict[int, tuple[weakref.ref, int, tuple[int, ...]]]" = {}
+
+
+def declare_host_boundaries(cu_seqlens, values) -> None:
+    """Record the host values ``cu_seqlens`` (a device boundary tensor) was built from, for the tensor's life.
+
+    An inference tensor (built under ``torch.inference_mode``) has no version counter, so a later in-place write
+    could not be noticed: it is never declared, and a core that needs its values reads the tensor."""
+    if cu_seqlens.is_inference():
+        return
+    key = id(cu_seqlens)
+
+    def _drop(_ref, key=key):
+        _HOST_BOUNDARIES.pop(key, None)
+
+    _HOST_BOUNDARIES[key] = (weakref.ref(cu_seqlens, _drop), cu_seqlens._version, tuple(int(x) for x in values))
+
+
+def host_boundaries(cu_seqlens) -> "tuple[int, ...] | None":
+    """The declared host values of this boundary tensor, or ``None`` (not declared, as every inference tensor, or
+    written to since)."""
+    entry = _HOST_BOUNDARIES.get(id(cu_seqlens))
+    if entry is None or entry[0]() is not cu_seqlens or cu_seqlens._version != entry[1]:
+        return None
+    return entry[2]
 
 
 #: Plans by the identity of the local boundary tensor the forward hands every component.
@@ -277,6 +313,8 @@ __all__ = [
     "CpPlanError",
     "KvTransfer",
     "Piece",
+    "declare_host_boundaries",
+    "host_boundaries",
     "kv_transfers",
     "plan_for",
     "register_plan",
