@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <mutex>
+#include <stdexcept>
+#include <string>
+
 #include "cute/tensor.hpp"
 
 #include "cutlass/device_kernel.h"  // For device_kernel
@@ -412,23 +416,56 @@ void run_iso_bwd_pass(Flash_bwd_params &params, cudaStream_t stream) {
     CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
 }
 
-// Two non-blocking side streams (a fork event, a join event each) per device and host thread, created once.
-struct IsoSideStream { cudaStream_t stream[3] = {}; cudaEvent_t fork = nullptr, join[3] = {}; };
+// The iso backward's side streams: three non-blocking streams, a fork event and three join events per DEVICE,
+// owned by the process (not by a host thread). Lifetime: created on the device's first iso backward, all or
+// nothing (a failed creation destroys what it made, publishes nothing and throws, so a later call starts over),
+// and kept until the process exits -- a CUDA handle must not be destroyed from a static destructor, where the
+// context may already be gone -- so a process holds at most 3 streams + 4 events per device whatever the number
+// or churn of its host threads (``isoexec_iso_side_streams_created``, flash.h, counts them). Every host thread shares them, so
+// ``mu`` is held across one call's whole fork -> launches -> join enqueue sequence: two threads never interleave
+// records and waits on the shared events (a stream wait binds the event's latest record at enqueue time).
+// Kernels of different calls on one side stream run in enqueue order; each caller stream waits on its own joins.
+struct IsoSideStream {
+    cudaStream_t stream[3] = {};
+    cudaEvent_t fork = nullptr, join[3] = {};
+    bool ready = false;
+    std::mutex mu;
+};
 inline IsoSideStream& iso_side_stream() {
     constexpr int kMaxDevices = 64;
-    thread_local IsoSideStream per_device[kMaxDevices];
+    static IsoSideStream per_device[kMaxDevices];
     int device;
     CHECK_CUDA(cudaGetDevice(&device));
+    if (device < 0 || device >= kMaxDevices) {
+        throw std::runtime_error("gqa_sm90 iso backward: device ordinal " + std::to_string(device) + " out of range");
+    }
     IsoSideStream& s = per_device[device];
-    if (s.fork == nullptr) {
-        CHECK_CUDA(cudaEventCreateWithFlags(&s.fork, cudaEventDisableTiming));
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ready) {
+        cudaStream_t stream[3] = {};
+        cudaEvent_t fork = nullptr, join[3] = {};
+        auto check = [&](cudaError_t status) {
+            if (status == cudaSuccess) { return; }
+            for (int i = 0; i < 3; ++i) {
+                if (stream[i]) { cudaStreamDestroy(stream[i]); }
+                if (join[i]) { cudaEventDestroy(join[i]); }
+            }
+            if (fork) { cudaEventDestroy(fork); }
+            throw std::runtime_error(std::string("gqa_sm90 iso backward: creating the side streams/events failed: ")
+                                     + cudaGetErrorString(status));
+        };
         int least, greatest;
-        CHECK_CUDA(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        check(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        check(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
         for (int i = 0; i < 3; ++i) {
             // stream 0 (the grid with the longest chains) at the highest priority: its CTAs are placed first
-            CHECK_CUDA(cudaStreamCreateWithPriority(&s.stream[i], cudaStreamNonBlocking, i == 0 ? greatest : least));
-            CHECK_CUDA(cudaEventCreateWithFlags(&s.join[i], cudaEventDisableTiming));
+            check(cudaStreamCreateWithPriority(&stream[i], cudaStreamNonBlocking, i == 0 ? greatest : least));
+            check(cudaEventCreateWithFlags(&join[i], cudaEventDisableTiming));
         }
+        for (int i = 0; i < 3; ++i) { s.stream[i] = stream[i]; s.join[i] = join[i]; }
+        s.fork = fork;
+        s.ready = true;
+        isoexec_iso_side_streams_created() += 3;
     }
     return s;
 }
@@ -479,6 +516,7 @@ void run_iso_bwd(Flash_bwd_params &params, cudaStream_t stream) {
         // dK / dV (stream 0, highest priority: the longest chains are placed first), dV in the split layout (stream 1)
         // and dQ (stream 2) run concurrently on side streams joined back into the caller's stream before return.
         IsoSideStream& side = iso_side_stream();
+        std::lock_guard<std::mutex> side_lock(side.mu);  // this call's fork -> launches -> joins, uninterleaved
         CHECK_CUDA(cudaEventRecord(side.fork, stream));
         for (int i = 0; i < 3; ++i) { CHECK_CUDA(cudaStreamWaitEvent(side.stream[i], side.fork, 0)); }
         auto pass = [&](auto mode, auto bn, cudaStream_t st) {

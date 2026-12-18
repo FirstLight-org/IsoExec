@@ -1640,7 +1640,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
         STD_TORCH_CHECK(head_size == 256 && head_size_v == 256, "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs Q/K and V head dim 256");
         STD_TORCH_CHECK(q.scalar_type() == torch::headeronly::ScalarType::BFloat16, "isoexec_gqa_sm90: the deterministic head-dim-256 backward serves bf16");
         bool const vq = cu_seqlens_q_.has_value(), vk = cu_seqlens_k_.has_value();
-        STD_TORCH_CHECK(vq == vk && (!vq || cu_seqlens_q_.value().data_ptr() == cu_seqlens_k_.value().data_ptr()),
+        // One offsets tensor: the same contiguous int32 extent (address AND length; a shared address alone can be
+        // two different sets of boundaries). The caller establishes equal boundaries by value (gqa_sm90 ops.py).
+        STD_TORCH_CHECK(vq == vk && (!vq || (cu_seqlens_q_.value().data_ptr() == cu_seqlens_k_.value().data_ptr()
+                                              && cu_seqlens_q_.value().numel() == cu_seqlens_k_.value().numel())),
                         "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs self-attention (one cu_seqlens tensor for queries and keys)");
         STD_TORCH_CHECK(!seqused_q_.has_value() && !seqused_k_.has_value(), "isoexec_gqa_sm90: the deterministic head-dim-256 backward does not take seqused");
         STD_TORCH_CHECK(vq || q.size(1) == k.size(1), "isoexec_gqa_sm90: the deterministic head-dim-256 backward needs equal query and key lengths");
@@ -2048,6 +2051,16 @@ void boxed_mha_bwd(
     stack[4] = from(dv_accum);
 }
 
+// IsoExec: streams the deterministic head-dim-256 backward's side-stream pool has created in this process
+// (``like`` only selects the CUDA kernel). Bounded by 3 per device, whatever the host threads do.
+void boxed_iso_side_streams(
+    StableIValue* stack,
+    uint64_t num_args,
+    uint64_t num_outputs
+) {
+    stack[0] = from(int64_t(isoexec_iso_side_streams_created().load()));
+}
+
 void boxed_mha_combine(
     StableIValue* stack,
     uint64_t num_args,
@@ -2164,6 +2177,7 @@ STABLE_TORCH_LIBRARY(isoexec_gqa_sm90, m) {
         "Tensor lse_partial,"
         "Tensor(out!)? out = None,"
         "ScalarType? out_dtype = None) -> (Tensor(out!), Tensor)");
+    m.def("iso_side_streams(Tensor like) -> int");
     m.def("get_scheduler_metadata("
         "int batch_size,"
         "int max_seqlen_q,"
@@ -2195,5 +2209,6 @@ STABLE_TORCH_LIBRARY_IMPL(isoexec_gqa_sm90, CUDA, m) {
     m.impl("fwd", &boxed_mha_fwd);
     m.impl("bwd", &boxed_mha_bwd);
     m.impl("fwd_combine", &boxed_mha_combine);
+    m.impl("iso_side_streams", &boxed_iso_side_streams);
     m.impl("get_scheduler_metadata", &boxed_mha_fwd_get_scheduler_metadata);
 }

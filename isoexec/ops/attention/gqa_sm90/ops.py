@@ -15,15 +15,24 @@ At 256 FA3 has only its atomic backward. When the process requires determinism
 (``require_deterministic_backward(True)``, from Megatron's ``deterministic_mode``), head dim 256 runs
 IsoExec's atomic-free backward (``fa3/flash_bwd_launch_template.h`` ``run_iso_bwd``: dK/dV per KV head over
 (query head, query tile) ascending, dQ per query head over key tiles ascending, each one continued chain;
-spec.ISO_BWD) for causal bf16 self-attention (one offsets tensor for queries and keys), which is every trainer
-call. Other geometries under that requirement fall back to torch's FlashAttention-2 deterministic backward
-on FA3's saved output and LSE. ``allow_nondeterministic=True`` always selects FA3's kernel.
+spec.ISO_BWD) for causal bf16 self-attention: every SEQUENCE whose query and key lengths are equal. That is
+every sequence of a CP=1 trainer call, and under context parallelism every sequence of a rank but the one that
+arrives with a key prefix (a sequence a cut crosses). The choice follows the sequence semantics of the
+boundaries, per sequence, never tensor identity or addresses (``boundary_values`` / ``backward_runs``): the
+differentiable entry normalizes the boundaries once, the forward runs on those tensors, and the backward reads
+the same ones. A sequence with a key prefix runs torch's FlashAttention-2 deterministic backward on FA3's saved
+output and LSE, alone: the sequences next to it keep IsoExec's kernel and with it the bits they have at CP=1.
+A geometry the IsoExec kernel does not serve at all (another head dim or dtype) runs FA2 whole. Every call's
+paths are counted in ``BACKWARD_PATHS`` and each FA2 reason is logged once.
+``allow_nondeterministic=True`` always selects FA3's kernel.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import struct
+from collections import Counter
 from functools import lru_cache
 
 import torch
@@ -31,6 +40,10 @@ import torch
 from isoexec.ops.attention.gqa_sm90 import spec
 
 _REQUIRE_DETERMINISTIC_BWD = False
+_LOG = logging.getLogger(__name__)
+#: Backward kernels this process ran, by ``(path, reason)``; path is ``fa3-deterministic``, ``iso``, ``fa2`` or
+#: ``fa3-atomic``.
+BACKWARD_PATHS: Counter = Counter()
 
 
 def require_deterministic_backward(required: bool) -> None:
@@ -73,11 +86,93 @@ def deterministic_backward(d: int, dv: int) -> bool:
     return round_up_headdim(max(d, dv)) <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM
 
 
-def iso_backward(q, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_seqlen_k: int) -> bool:
-    """Whether IsoExec's deterministic head-dim-256 backward serves this call (spec.ISO_BWD)."""
+def normalize_boundaries(cu: torch.Tensor, where: str = "gqa_sm90") -> torch.Tensor:
+    """The boundary tensor the kernels read: 1-D int32 with at least two entries, densely laid out (a strided view
+    is copied). Every forward, backward and dispatch decision of one call uses this tensor."""
+    if not isinstance(cu, torch.Tensor) or cu.dtype != torch.int32:
+        raise TypeError(f"{where}: cumulative offsets must be an int32 tensor")
+    if cu.dim() != 1 or cu.numel() < 2:
+        raise ValueError(f"{where}: cumulative offsets must be 1-D with at least two entries (got {tuple(cu.shape)})")
+    return cu if cu.is_contiguous() else cu.contiguous()
+
+
+def same_boundaries(cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor) -> bool:
+    """Whether the query and key boundaries describe the same sequences (equal values), by sequence semantics.
+
+    One tensor object passed for both is equal to itself. Distinct tensors are compared by value (shape first,
+    then the entries: one device-to-host read). Never by address: two views sharing a data pointer can hold
+    different boundaries, and two equal boundary tensors are distinct objects."""
+    if cu_seqlens_q is cu_seqlens_k:
+        return True
+    if cu_seqlens_q.shape != cu_seqlens_k.shape or cu_seqlens_q.device != cu_seqlens_k.device:
+        return False
+    return bool(torch.equal(cu_seqlens_q, cu_seqlens_k))
+
+
+def boundary_values(cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """The host values of both boundary tensors. A tensor whose creator declared them (a context-parallel plan's
+    ``device_tensors``: ``cp_contiguous.declare_host_boundaries``) is not read; otherwise the values come from
+    the device, in one device-to-host read for both when they have the same length."""
+    from isoexec.ops.collectives.cp_contiguous import host_boundaries
+
+    q_bounds, k_bounds = host_boundaries(cu_seqlens_q), host_boundaries(cu_seqlens_k)
+    if q_bounds is not None and k_bounds is not None:
+        return q_bounds, k_bounds
+    return _read_boundaries(cu_seqlens_q, cu_seqlens_k)
+
+
+def _read_boundaries(cu_seqlens_q, cu_seqlens_k):
+    if cu_seqlens_q.shape == cu_seqlens_k.shape and cu_seqlens_q.device == cu_seqlens_k.device:
+        both = torch.stack((cu_seqlens_q, cu_seqlens_k)).tolist()
+        return tuple(both[0]), tuple(both[1])
+    return tuple(cu_seqlens_q.tolist()), tuple(cu_seqlens_k.tolist())
+
+
+def backward_runs(q_bounds, k_bounds) -> list[tuple[str, int, int]]:
+    """Cut a call's sequences into maximal runs ``(path, first, last + 1)`` for the head-dim-256 deterministic
+    backward: ``"iso"`` for sequences whose query and key lengths are equal (self-attention over the sequence's
+    own rows: IsoExec's kernel), ``"fa2"`` for the others (keys the queries do not own: a key prefix). The
+    decision is per sequence and a function of the boundary values alone, so a sequence takes the same kernel
+    whatever shares its call, on every rank."""
+    if len(q_bounds) != len(k_bounds):
+        raise ValueError(f"gqa_sm90.varlen_bwd: {len(q_bounds) - 1} query sequences but {len(k_bounds) - 1} key "
+                         f"sequences")
+    runs: list[tuple[str, int, int]] = []
+    for i in range(len(q_bounds) - 1):
+        path = "iso" if q_bounds[i + 1] - q_bounds[i] == k_bounds[i + 1] - k_bounds[i] else "fa2"
+        if runs and runs[-1][0] == path:
+            runs[-1] = (path, runs[-1][1], i + 1)
+        else:
+            runs.append((path, i, i + 1))
+    return runs
+
+
+def _iso_geometry(q, v) -> bool:
     return (q.shape[-1] == spec.ISO_BWD["head_dim"] and v.shape[-1] == spec.ISO_BWD["head_dim"]
-            and q.dtype == torch.bfloat16 and int(max_seqlen_q) == int(max_seqlen_k)
-            and (cu_seqlens_q is cu_seqlens_k or cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()))
+            and q.dtype == torch.bfloat16)
+
+
+def iso_backward(q, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int | None = None,
+                 max_seqlen_k: int | None = None) -> bool:
+    """Whether IsoExec's deterministic head-dim-256 backward serves this WHOLE call (spec.ISO_BWD): head dim 256,
+    bf16, and query/key boundaries with equal values (``same_boundaries``). A call it does not serve whole may
+    still run it for the sequences without a key prefix (``backward_runs``). The maxima are bounds, not part of
+    the decision."""
+    del max_seqlen_q, max_seqlen_k
+    return _iso_geometry(q, v) and same_boundaries(cu_seqlens_q, cu_seqlens_k)
+
+
+#: Reasons recorded in ``BACKWARD_PATHS`` for the two head-dim-256 deterministic paths.
+ISO_REASON = "head dim 256, sequences with equal query and key lengths"
+PREFIX_REASON = "sequences with a key prefix (unequal query and key lengths: a sequence crossing a CP cut)"
+
+
+def _record_path(path: str, reason: str) -> None:
+    key = (path, reason)
+    if key not in BACKWARD_PATHS and path == "fa2":
+        _LOG.warning("gqa_sm90.varlen_bwd: determinism required; %s run torch's FA2 deterministic backward "
+                     "instead of IsoExec's head-dim-256 backward (logged once per reason)", reason)
+    BACKWARD_PATHS[key] += 1
 
 
 @lru_cache(None)
@@ -225,23 +320,83 @@ def paged_fwd(q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_table, max_seq
 
 
 def varlen_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_seqlen_k: int,
-               scale: float, *, dq=None, dk=None, dv=None, allow_nondeterministic: bool = False):
-    """FA3's varlen backward -> ``(dq, dk, dv)``; deterministic wherever FA3 provides it (module docstring)."""
+               scale: float, *, dq=None, dk=None, dv=None, allow_nondeterministic: bool = False,
+               boundaries: tuple | None = None):
+    """FA3's varlen backward -> ``(dq, dk, dv)``; deterministic wherever FA3 provides it (module docstring).
+
+    ``boundaries``: the host values ``(query bounds, key bounds)`` of ``cu_seqlens_q`` / ``cu_seqlens_k`` when
+    the caller has already read them from these same tensors (the differentiable entry reads them once, in the
+    forward); ``None`` reads them here when the path depends on them (``boundary_values``)."""
     check_scale(scale, "gqa_sm90.varlen_bwd")
+    one = cu_seqlens_q is cu_seqlens_k
+    cu_seqlens_q = normalize_boundaries(cu_seqlens_q, "gqa_sm90.varlen_bwd")
+    cu_seqlens_k = cu_seqlens_q if one else normalize_boundaries(cu_seqlens_k, "gqa_sm90.varlen_bwd")
     deterministic = deterministic_backward(q.shape[-1], v.shape[-1])
-    if not deterministic and _REQUIRE_DETERMINISTIC_BWD and not allow_nondeterministic:
-        if iso_backward(q, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k):
-            deterministic = True  # the library runs IsoExec's two-pass kernel (spec.ISO_BWD)
-            cu_seqlens_k = cu_seqlens_q
-        else:
+    if deterministic:
+        _record_path("fa3-deterministic", f"head dim {q.shape[-1]}/{v.shape[-1]}")
+    elif not _REQUIRE_DETERMINISTIC_BWD or allow_nondeterministic:
+        _record_path("fa3-atomic", "determinism not required" if not _REQUIRE_DETERMINISTIC_BWD
+                     else "allow_nondeterministic")
+    else:
+        if not _iso_geometry(q, v):
+            _record_path("fa2", f"calls outside spec.ISO_BWD's geometry (head dims {q.shape[-1]}/{v.shape[-1]}, "
+                                f"{q.dtype})")
             return _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
                                           max_seqlen_k, scale)
+        if not one:
+            if boundaries is None:
+                boundaries = boundary_values(cu_seqlens_q, cu_seqlens_k)
+            q_bounds, k_bounds = boundaries
+            if tuple(q_bounds) != tuple(k_bounds):
+                return _mixed_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, q_bounds,
+                                                k_bounds, scale, dq, dk, dv)
+        _record_path("iso", ISO_REASON)
+        deterministic = True  # the library runs IsoExec's two-pass kernel (spec.ISO_BWD)
+        cu_seqlens_k = cu_seqlens_q  # equal values; the library's iso path reads one offsets tensor
+        max_seqlen_q = max_seqlen_k = max(int(max_seqlen_q), int(max_seqlen_k))  # bounds on the same lengths
     q, k, v, out, dout = map(_contig, (q, k, v, out, dout))
     dq = torch.empty_like(q) if dq is None else dq
     dk = torch.empty_like(k) if dk is None else dk
     dv = torch.empty_like(v) if dv is None else dv
     _ops().bwd(dout, q, k, v, out, _contig(lse), dq, dk, dv, cu_seqlens_q, cu_seqlens_k, None, None,
                int(max_seqlen_q), int(max_seqlen_k), float(scale), True, -1, 0, 0.0, deterministic, 0)
+    return dq, dk, dv
+
+
+def _mixed_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, q_bounds, k_bounds, scale, dq, dk,
+                             dv):
+    """The head-dim-256 deterministic backward of a call whose query and key boundaries differ, run by run
+    (``backward_runs``): IsoExec's kernel over each run of sequences with equal query and key lengths, torch's
+    FA2 deterministic backward over each run with a key prefix. Every run is a call of its own over its rows
+    (boundaries rebased to zero on the device, maxima the run's own), so a sequence's gradients do not depend on
+    which other sequences its call holds: a sequence no cut crosses has the bits it has at CP=1."""
+    q, k, v, out, dout = map(_contig, (q, k, v, out, dout))
+    lse = _contig(lse)
+    dq = torch.empty_like(q) if dq is None else dq
+    dk = torch.empty_like(k) if dk is None else dk
+    dv = torch.empty_like(v) if dv is None else dv
+    for path, first, last in backward_runs(q_bounds, k_bounds):
+        qs, ks = slice(q_bounds[first], q_bounds[last]), slice(k_bounds[first], k_bounds[last])
+        if qs.start == qs.stop:  # no query rows in this run: its keys receive no gradient
+            dk[ks].zero_()
+            dv[ks].zero_()
+            continue
+        max_q = max(b - a for a, b in zip(q_bounds[first:last], q_bounds[first + 1:last + 1]))
+        max_k = max(b - a for a, b in zip(k_bounds[first:last], k_bounds[first + 1:last + 1]))
+        cu_q = cu_seqlens_q[first:last + 1] - cu_seqlens_q[first]  # device arithmetic: no host round trip
+        run_lse = lse[:, qs].contiguous()
+        if path == "iso":
+            _record_path("iso", ISO_REASON)
+            _ops().bwd(dout[qs], q[qs], k[ks], v[ks], out[qs], run_lse, dq[qs], dk[ks], dv[ks], cu_q, cu_q, None,
+                       None, max_q, max_q, float(scale), True, -1, 0, 0.0, True, 0)
+        else:
+            _record_path("fa2", PREFIX_REASON)
+            cu_k = cu_seqlens_k[first:last + 1] - cu_seqlens_k[first]
+            gq, gk, gv = _fa2_deterministic_bwd(dout[qs], q[qs], k[ks], v[ks], out[qs], run_lse, cu_q, cu_k, max_q,
+                                                max_k, scale)
+            dq[qs].copy_(gq)
+            dk[ks].copy_(gk)
+            dv[ks].copy_(gv)
     return dq, dk, dv
 
 
@@ -263,19 +418,25 @@ def _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, 
 
 class _VarlenAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale, seg_tokens):
+    def forward(ctx, q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale, seg_tokens, boundaries):
+        # cu_seqlens_q / cu_seqlens_k arrive normalized (varlen_attention): the forward runs on exactly these
+        # tensors and the backward reads the same ones; ``boundaries`` are their host values when already read.
         out, lse = varlen_fwd(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale,
                               seg_tokens=seg_tokens)
         ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k)
         ctx.args = (max_seqlen_q, max_seqlen_k, scale)
+        ctx.one = cu_seqlens_q is cu_seqlens_k
+        ctx.boundaries = boundaries
         return out
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, dout):
         q, k, v, out, lse, cu_q, cu_k = ctx.saved_tensors
-        dq, dk, dv = varlen_bwd(dout, q, k, v, out, lse, cu_q, cu_k, *ctx.args)
-        return dq, dk, dv, None, None, None, None, None, None
+        if ctx.one:
+            cu_k = cu_q  # one boundary tensor in the forward: unpacking gives two handles of it
+        dq, dk, dv = varlen_bwd(dout, q, k, v, out, lse, cu_q, cu_k, *ctx.args, boundaries=ctx.boundaries)
+        return dq, dk, dv, None, None, None, None, None, None, None
 
 
 def varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max_seqlen_k: int, scale: float, *,
@@ -283,13 +444,27 @@ def varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q: int, max
     """Differentiable packed causal GQA attention (forward + FA3 backward) -> ``out [Tq, Hq, Dv]``.
 
     The backward reads the forward's saved output and LSE; under the segment split that LSE is the combine's
-    (``fa3/seg_combine.cu``), so the backward stays FA3's own and is correct, not a bitwise twin of anything."""
+    (``fa3/seg_combine.cu``), so the backward stays FA3's own and is correct, not a bitwise twin of anything.
+    The boundaries are normalized once (``normalize_boundaries``); the forward runs on, and the backward reads,
+    those tensors. When the backward's kernel depends on them (required determinism at head dim 256) and two
+    distinct tensors were passed, their values are read once here (``boundary_values``): equal values become one
+    boundary tensor, unequal ones are kept for the backward's per-sequence choice (``backward_runs``)."""
     check_scale(scale)
     if cu_seqlens_q.dtype != torch.int32 or cu_seqlens_k.dtype != torch.int32:
         raise TypeError("gqa_sm90: cumulative offsets must be int32")
     num_splits_arg(seg_tokens)  # validate before autograd records anything
-    return _VarlenAttention.apply(q, k, v, cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q), int(max_seqlen_k),
-                                  float(scale), seg_tokens)
+    one = cu_seqlens_q is cu_seqlens_k
+    cu_q = normalize_boundaries(cu_seqlens_q)
+    cu_k = cu_q if one else normalize_boundaries(cu_seqlens_k)
+    boundaries = None
+    if (not one and _REQUIRE_DETERMINISTIC_BWD and torch.is_grad_enabled()
+            and (q.requires_grad or k.requires_grad or v.requires_grad)
+            and not deterministic_backward(q.shape[-1], v.shape[-1]) and _iso_geometry(q, v)):
+        boundaries = boundary_values(cu_q, cu_k)
+        if boundaries[0] == boundaries[1]:
+            cu_k, boundaries = cu_q, None  # the same sequences: one boundary tensor from here on
+    return _VarlenAttention.apply(q, k, v, cu_q, cu_k, int(max_seqlen_q), int(max_seqlen_k), float(scale), seg_tokens,
+                                  boundaries)
 
 
 def flash_attn_paged(*, q, k, v, q_v, max_seqlen_q, cu_seqlens_q, max_seqlen_k, seqused_k, block_table,
@@ -308,6 +483,7 @@ def flash_attn_paged(*, q, k, v, q_v, max_seqlen_q, cu_seqlens_q, max_seqlen_k, 
     return out
 
 
-__all__ = ["deterministic_backward", "iso_backward", "flash_attn_paged", "forward_kernel", "num_splits_arg", "paged_fwd",
-           "require_deterministic_backward", "round_up_headdim", "varlen_attention", "varlen_bwd", "varlen_fwd",
-           "workspace_floats"]
+__all__ = ["BACKWARD_PATHS", "ISO_REASON", "PREFIX_REASON", "backward_runs", "boundary_values",
+           "deterministic_backward", "flash_attn_paged", "forward_kernel", "iso_backward", "normalize_boundaries",
+           "num_splits_arg", "paged_fwd", "require_deterministic_backward", "round_up_headdim", "same_boundaries",
+           "varlen_attention", "varlen_bwd", "varlen_fwd", "workspace_floats"]

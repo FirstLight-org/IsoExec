@@ -168,9 +168,8 @@ def mla_sm90_attention(q_nope, q_pe, c_kv, k_pe, w_uk, w_uv, *, seq_lens: Sequen
                        scale: float, seg_tokens: int):
     """Packed causal absorbed MLA: ``[T, H, nope]`` queries over their own sequences -> ``[T, H, v]``.
 
-    ``seq_lens`` are host integers, one per packed sequence. ``seg_tokens`` is the deployment-fixed segment
-    size (a positive multiple of 128); it is numerical for every row whose border exceeds it, and must equal
-    the engine's value (compared by digest) for trainer rows to match engine rows bitwise.
+    ``seq_lens`` are host integers, one per packed sequence. ``seg_tokens`` must be ``fwd.segment_span()``, the
+    schedule policy's span at spec.py's declarations (the engine binds the same); any other value is refused.
     """
     if q_nope.ndim != 3:
         raise ValueError("q_nope must have shape [tokens, heads, nope]")
@@ -191,6 +190,11 @@ def mla_sm90_attention(q_nope, q_pe, c_kv, k_pe, w_uk, w_uv, *, seq_lens: Sequen
     if type(seg_tokens) is not int or seg_tokens <= 0 or seg_tokens % 128:
         raise ValueError("seg_tokens must be a positive multiple of 128")
     lens = _lengths(seq_lens, tokens)
+    from isoexec.ops.attention.mla_sm90.fwd import segment_span
+
+    if seg_tokens != segment_span():
+        raise ValueError(f"seg_tokens must be the schedule policy's span, {segment_span()} (mla_sm90.fwd.segment_span(); "
+                         f"got {seg_tokens!r}): it is not a caller's choice")
     device = q_nope.device
     lengths = torch.tensor(lens, device=device, dtype=torch.int32)
     cu = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))

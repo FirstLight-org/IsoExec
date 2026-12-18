@@ -168,3 +168,86 @@ def test_decode64_rows_equal_the_two_warpgroup_kernels(hq, hk, page):
     assert prompt * (hq // hk) > 64
     assert torch.equal(_bits(dec[:-1]), _bits(mixed[:len(lens) - 1]))
     assert torch.equal(_bits(dec[-1:]), _bits(mixed[-1:]))
+
+
+@pytest.mark.parametrize(("hq", "hk", "page"), [(12, 2, 64), (2, 1, 16), (6, 1, 1056)],
+                         ids=["27b-tp2", "35b-tp8", "trainer-tp4"])
+def test_single_launch_decode_rows_equal_the_prepared_launch(hq, hk, page):
+    """A decode launch with no more work tiles (sequences x KV heads) than SMs runs the decode kernel alone, one CTA
+    per tile, with no prepare kernel (fa3/flash_fwd_launch_template.h Decode64 == 2); a larger batch runs the
+    prepared LPT scheduler. Only the assignment of tiles to CTAs differs: every row has the same bits in both, on
+    either side of the SM boundary and next to empty-key and one-key sequences."""
+    d = 256
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    fit = sms // hk  # the most sequences the single launch serves
+    g = torch.Generator().manual_seed(hq * 7 + page)
+    lens = torch.randint(1, 1500, (fit + 9,), generator=g).tolist()
+    lens[0], lens[1], lens[fit - 1], lens[fit] = 1, 81, 1499, 1280
+    q, k, v = _qkv(lens, hq, hk, d, seed=hq + page)
+    kc, vc, table = _paged(k, v, lens, page, seed=page)
+    scale = d ** -0.5
+    starts = [0, *torch.tensor(lens).cumsum(0).tolist()[:-1]]
+    rows = torch.stack([q[s + n - 1] for s, n in zip(starts, lens)])
+    prepared = _paged_call(rows, kc, vc, table, [1] * len(lens), lens, scale)  # > SMs: the prepared scheduler
+    for lo, hi in ((0, fit), (9, fit + 9), (0, 1), (fit - 1, fit + 1), (3, 3 + fit // 2)):
+        assert (hi - lo) * hk <= sms
+        single = _paged_call(rows[lo:hi], kc, vc, table[lo:hi], [1] * (hi - lo), lens[lo:hi], scale)
+        assert torch.equal(_bits(single), _bits(prepared[lo:hi])), f"rows [{lo}, {hi}) differ"
+    # the trainer's rows for the same tokens (the seam), through the single launch
+    from isoexec.ops.attention.gqa_sm90.integration import trainer_core
+
+    t = trainer_core(q, k, v, _cu(lens), max(lens), scale)
+    want = torch.stack([t[s + n - 1] for s, n in zip(starts, lens)])
+    assert torch.equal(_bits(prepared), _bits(want))
+
+
+def _kernels(fn):
+    """Names of the device kernels one call launches (torch.profiler / CUPTI)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
+            and not e.name.lower().startswith(("memcpy", "memset"))]
+
+
+def test_a_decode_batch_that_fits_the_sms_is_one_kernel_launch():
+    """At the 27B rollout geometry a decode step of up to SMs / KV heads sequences launches the attention kernel
+    alone; only a larger one pays the scheduler's prepare kernel (the prepare launch was a fixed cost
+    of every small decode step, in every attention layer).
+
+    This is the one-pass launch: a block table whose capacity is inside one segment of the policy's span (every
+    table when no target batch is declared). A table spanning several segments runs the segment split instead
+    (prepare, segments, combine), so the keys here stay inside one segment under any declared schedule."""
+    from isoexec.ops.attention.gqa_sm90.integration import core_seg_tokens
+
+    hq, hk, d, page = 12, 2, 256, 64
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    fit = sms // hk
+    longest = min(1500, core_seg_tokens(d) // page * page)  # the table's capacity is whole pages
+    if longest < 2:
+        pytest.skip(f"the policy's segment span ({core_seg_tokens(d)} keys) is shorter than one {page}-key page")
+    lens = torch.randint(1, longest, (fit + 1,), generator=torch.Generator().manual_seed(5)).tolist()
+    assert -(-max(lens) // page) * page <= core_seg_tokens(d)  # the table's capacity is one segment
+    q, k, v = _qkv(lens, hq, hk, d, seed=3)
+    kc, vc, table = _paged(k, v, lens, page, seed=3)
+    starts = [0, *torch.tensor(lens).cumsum(0).tolist()[:-1]]
+    rows = torch.stack([q[s + n - 1] for s, n in zip(starts, lens)])
+
+    from isoexec.ops.attention.gqa_sm90.integration import paged_core
+
+    def call(n):  # every tensor built beforehand: the call launches the attention kernels and nothing else
+        cu, used = _cu([1] * n), torch.tensor(lens[:n], dtype=torch.int32, device="cuda")
+        q_rows, tab, out = rows[:n].contiguous(), table[:n].contiguous(), torch.empty_like(rows[:n])
+        return lambda: paged_core(q_rows, kc, vc, cu_seqlens_q=cu, seqused_k=used, block_table=tab, max_seqlen_q=1,
+                                  max_seqlen_k=max(lens[:n]), scale=d ** -0.5, out=out)
+
+    over = _kernels(call(fit + 1))
+    if not any("prepare_varlen" in name for name in over):
+        pytest.skip(f"the profiler does not report kernel names here: {over[:3]}")
+    for n in (1, 8, fit):
+        names = _kernels(call(n))
+        assert len(names) == 1 and "prepare_varlen" not in names[0], f"{n} sequences launched {names}"

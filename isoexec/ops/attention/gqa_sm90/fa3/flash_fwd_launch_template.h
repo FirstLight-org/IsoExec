@@ -27,7 +27,7 @@ using namespace cute;
 
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
-          bool PackGQA, bool Split, bool V_colmajor, bool Decode64 = false>
+          bool PackGQA, bool Split, bool V_colmajor, int Decode64 = 0>
 void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Causal and Local cannot be enabled at the same time");
     static_assert(!(AppendKV && V_colmajor), "AppendKV and V_colmajor cannot be enabled at the same time");
@@ -42,6 +42,11 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     // IsoExec: Decode64 runs a decode launch (every sequence's packed query rows fit 64) with ONE consumer warpgroup
     // (kBlockM 64) instead of two. Each output row's arithmetic is the same (per-row softmax; per-row WGMMA over the
     // same 80-key tiles, anchored at key 0): the bits do not depend on the m-tiling, only the idle warpgroup goes.
+    // Decode64 == 2 is the same kernel body launched alone: when the launch has no more work tiles (sequence x KV
+    // head) than the device has SMs, one CTA per tile (SingleTileScheduler) needs no semaphore, no sorted tile
+    // order and so no prepare kernel in front of it. The scheduler only assigns tiles to CTAs; a tile's
+    // arithmetic is the mainloop's and the epilogue's, which are the same code, so the bits are Decode64's.
+    static constexpr bool DecodeSingleLaunch = Decode64 == 2;
     static constexpr int kBlockM = Decode64 ? 64 : (Arch >= 90 ? std::get<0>(kBlockMN_RS_IntraWGOverlap) : std::get<0>(kBlockMN_kNWarps_Stages_RS));
     static constexpr int kBlockN = Arch >= 90 ? std::get<1>(kBlockMN_RS_IntraWGOverlap) : std::get<1>(kBlockMN_kNWarps_Stages_RS);
     static constexpr bool MmaPV_is_RS = std::get<2>(kBlockMN_RS_IntraWGOverlap);
@@ -76,7 +81,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     // since we'll avoid launching a bunch of thread blocks that immediately exit.
     // On Sm80, noncausal persistent seems a bit slower.
     static constexpr bool UsePersistentScheduler = Arch >= 90 ? !(Split && !Varlen) : ((Is_causal && !Varlen) || (Varlen && Split));
-    using Scheduler = std::conditional_t<!UsePersistentScheduler, SchedulerSingleTile, SchedulerPersistent>;
+    using Scheduler = std::conditional_t<!UsePersistentScheduler || DecodeSingleLaunch, SchedulerSingleTile, SchedulerPersistent>;
     using AttnKernel = std::conditional_t<
         Arch >= 90,
         flash::enable_sm90<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
@@ -167,7 +172,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         Split ? params.seg_tile_list : nullptr
     };
 
-    if (Varlen && !params.skip_scheduler_metadata_computation) {
+    if (Varlen && !params.skip_scheduler_metadata_computation && !DecodeSingleLaunch) {
         prepare_varlen_num_blocks(params, stream, PackGQA, kBlockM, kBlockN, Arch >= 90 && params.prepare_varlen_pdl /*enable_pdl*/);
         CHECK_CUDA_KERNEL_LAUNCH();
     }
@@ -201,7 +206,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         }
         // kernel<<<grid_dims, block_dims, smem_size, stream>>>(kernel_params);
         CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params,
-                                           Arch >= 90 && Varlen && !params.skip_scheduler_metadata_computation && params.prepare_varlen_pdl /*launch_with_pdl*/));
+                                           Arch >= 90 && Varlen && !params.skip_scheduler_metadata_computation && params.prepare_varlen_pdl && !DecodeSingleLaunch /*launch_with_pdl*/));
     }
 }
 
@@ -227,7 +232,13 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
                                 && PagedKVNonTMA && PackGQA && Varlen && !Split && !AppendKV && !HasQv && !Has_softcap && !Is_local && ClusterM == 1;
                             if constexpr (Decode64_ok) {
                                 if (params.seqlen_q * (params.h / params.h_k) <= 64) {
-                                    run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, true>(params, stream);
+                                    // One m-block per (sequence, KV head): b * h_k work tiles. With an SM for each, launch
+                                    // the kernel alone (no prepare kernel); otherwise the prepared LPT-sorted scheduler.
+                                    if (!params.skip_scheduler_metadata_computation && int64_t(params.b) * params.h_k <= params.num_sm) {
+                                        run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, 2>(params, stream);
+                                        return;
+                                    }
+                                    run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, 1>(params, stream);
                                     return;
                                 }
                             }

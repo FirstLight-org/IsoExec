@@ -5,7 +5,16 @@
 #pragma once
 
 #include <cuda.h>
+#include <atomic>
+#include <cstdint>
 #include <vector>
+
+// IsoExec: CUDA streams the deterministic head-dim-256 backward has created in this process (its side-stream
+// pool, flash_bwd_launch_template.h iso_side_stream: 3 per device, once). One counter for the whole library.
+inline std::atomic<int64_t>& isoexec_iso_side_streams_created() {
+    static std::atomic<int64_t> n{0};
+    return n;
+}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 

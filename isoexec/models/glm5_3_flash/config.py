@@ -340,15 +340,31 @@ def admit_trainer(g: GlmGeometry, d: Deployment, declared: dict | None = None) -
     expert_ownership(g.n_routed_experts, t.ep)
     if t.etp != 1:
         raise GlmConfigError("GLM_TRAINER_ETP", f"trainer etp = {t.etp}: a rank holds whole experts (etp = 1)")
-    if t.sequence_parallel:
-        raise GlmConfigError("GLM_TRAINER_SP", "sequence parallelism is not served by the hosted layers (the trainer "
-                             "starts without it)")
     if t.dp < 1 or t.tp * t.dp != d.ranks:
         raise GlmConfigError("GLM_TRAINER_RANKS", f"trainer tp {t.tp} x dp {t.dp} != {d.ranks} ranks "
                              f"({d.nodes} x {d.gpus_per_node}; no pipeline or context parallelism)")
     if t.ep > 1 and (t.ep % t.tp or d.ranks % t.ep):
         raise GlmConfigError("GLM_TRAINER_EP_GROUP", f"trainer ep = {t.ep} at tp = {t.tp} on {d.ranks} ranks: the EP "
                              f"group is whole TP groups (ep a multiple of tp) and the ranks split into EP groups")
+    if t.sequence_parallel:
+        admit_trainer_sp(g, d)
+
+
+def admit_trainer_sp(g: GlmGeometry, d: Deployment) -> None:
+    """Trainer sequence parallelism needs TP > 1, the BF16 checkpoint lane (its scattered row-parallel tree) and
+    EP > 1 (the EP exchange sums every rank's rows into the experts, the router and the shared expert)."""
+    t = d.trainer
+    if t.tp < 2:
+        raise GlmConfigError("GLM_TRAINER_SP", f"trainer sequence_parallel at tp = {t.tp}: the token chunks are over "
+                             f"a TP group of at least two ranks")
+    if g.checkpoint_fp8 or d.projection != "bf16_master":
+        raise GlmConfigError("GLM_TRAINER_SP", f"trainer sequence_parallel with projection {d.projection!r} on "
+                             f"{'an FP8' if g.checkpoint_fp8 else 'a BF16'} checkpoint: only the BF16 checkpoint lane "
+                             f"(bf16_master) has the scattered row-parallel tree")
+    if t.ep < 2:
+        raise GlmConfigError("GLM_TRAINER_SP", f"trainer sequence_parallel at ep = {t.ep}: the MoE layers need EP > 1 "
+                             f"(the EP exchange sums every rank's rows into the experts, the router and the shared "
+                             f"expert)")
 
 
 KDA_STATE_CACHES = ("token_paged", "mamba_align")

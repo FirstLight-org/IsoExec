@@ -1061,9 +1061,17 @@ struct CollectiveMainloopFwdSm90 {
             }
         };
 
-        auto consumer_wait = [](auto& pipeline, auto& smem_pipe_read) {
+        // IsoExec: with paged K/V (cp.async) or a packed-GQA Q (cp.async) the tile reaches shared memory through the
+        // generic proxy and WGMMA reads it through the async proxy. The mbarrier wait orders the copy before this
+        // thread; the proxy fence after the wait is what makes it visible to the thread's WGMMA under the PTX
+        // memory model's strict reading (cp.async is not an async-proxy operation). Upstream FA3 and CUTLASS's
+        // cp.async + WGMMA mainloops have no fence here. No value changes: a fence orders, it computes nothing.
+        auto fence_cpasync_kv = [] { if constexpr (!Use_TMA_KV) { cutlass::arch::fence_view_async_shared(); } };
+        auto fence_cpasync_q = [] { if constexpr (!Use_TMA_Q) { cutlass::arch::fence_view_async_shared(); } };
+        auto consumer_wait = [&](auto& pipeline, auto& smem_pipe_read) {
             auto barrier_token = pipeline.consumer_try_wait(smem_pipe_read);
             pipeline.consumer_wait(smem_pipe_read, barrier_token);
+            fence_cpasync_kv();
         };
 
         int const seqlen_q = seqlen_info.seqlen_q;
@@ -1105,6 +1113,7 @@ struct CollectiveMainloopFwdSm90 {
         auto &barrier_Q = shared_storage.pipelines.barrier_Q;
         if constexpr (!AppendKV) {
             barrier_Q.wait(work_idx % 2);
+            fence_cpasync_q();
         } else {
             if (get<1>(params.shape_rotary) > 0) {  // Apply rotary to Q
                 using Rotary_t = Rotary<kBlockM, kHeadDim, NumMmaThreadsQK, Element, !(Is_causal || Is_local) /*FixedPosition*/>;
@@ -1134,6 +1143,7 @@ struct CollectiveMainloopFwdSm90 {
                 cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK, static_cast<uint32_t>(FwdNamedBarriers::QueryRotated) /*id*/);
             } else {
                 barrier_Q.wait(work_idx % 2);
+                fence_cpasync_q();
             }
         }
 
@@ -1168,10 +1178,14 @@ struct CollectiveMainloopFwdSm90 {
                 Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
                 if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_k, smem_pipe_read); }
                 warp_scheduler_barrier_sync();
+                // IsoExec: the warpgroups that do not wait on the K/V barriers themselves fence too (every thread
+                // that issues a WGMMA on a cp.async tile executes a proxy fence after the copy is ordered before it)
+                if (UseSchedulerBarrier && warp_group_idx != 0) { fence_cpasync_kv(); }
                 flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
                 if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
                 if constexpr(!HasQv) {
                     if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_v, smem_pipe_read_v); }
+                    else { fence_cpasync_kv(); }
                 }
                 flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
                 warp_scheduler_barrier_arrive();
@@ -1274,7 +1288,7 @@ struct CollectiveMainloopFwdSm90 {
                 warpgroup_wait<0>();
                 pipeline_k.consumer_release(smem_pipe_read);
                 if constexpr (HasQv) {
-                    if (seg_first) { shared_storage.pipelines.barrier_Qv.wait(work_idx % 2); }
+                    if (seg_first) { shared_storage.pipelines.barrier_Qv.wait(work_idx % 2); fence_cpasync_q(); }
                     consumer_wait(pipeline_v, smem_pipe_read);
                     flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
                 }
@@ -1377,6 +1391,7 @@ struct CollectiveMainloopFwdSm90 {
                 } else {
                     if constexpr (Is_first_iter) {
                         shared_storage.pipelines.barrier_Qv.wait(work_idx % 2);
+                        fence_cpasync_q();
                     }
                     consumer_wait(pipeline_v, smem_pipe_read);
                     flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
@@ -1520,6 +1535,7 @@ struct CollectiveMainloopFwdSm90 {
         int n_block = n_block_max - 1;
         // If HasQv, then by the time P is ready, V must have been ready as well
         if constexpr (!HasQv) { pipeline_v.consumer_wait(smem_pipe_read); }
+        if constexpr (!Use_TMA_KV) { cutlass::arch::fence_view_async_shared(); }  // IsoExec: see mma()'s consumer_wait
         cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(FwdNamedBarriers::PFull) /*id*/);
         flash::gemm</*zero_init=*/true, /*wg_wait=*/0>(tiled_mma_pv, tOsP, tOrV(_, _, _, smem_pipe_read.index()), tOrO);
         cutlass::arch::NamedBarrier::arrive(NumMmaThreads, static_cast<uint32_t>(FwdNamedBarriers::PEmpty) /*id*/);
@@ -1536,6 +1552,7 @@ struct CollectiveMainloopFwdSm90 {
                 auto barrier_token = pipeline_v.consumer_try_wait(smem_pipe_read);
                 pipeline_v.consumer_wait(smem_pipe_read, barrier_token);
             }
+            if constexpr (!Use_TMA_KV) { cutlass::arch::fence_view_async_shared(); }
             flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_pv, tOsP, tOrV(_, _, _, smem_pipe_read.index()), tOrO);
             cutlass::arch::NamedBarrier::arrive(NumMmaThreads, static_cast<uint32_t>(FwdNamedBarriers::PEmpty) /*id*/);
             pipeline_v.consumer_release(smem_pipe_read);  // release V

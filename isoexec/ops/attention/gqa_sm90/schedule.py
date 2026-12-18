@@ -24,7 +24,7 @@ from isoexec.ops.attention.target_batch import DEVICE_SMS_SM90
 #     B=1   210.6 114.8 64.9 41.5 32.8 34.4 46.1      B=16  218.8 124.7 79.2 80.3 90.2 103.8 132.6
 #     B=4   208.7 116.9 68.3 45.4 38.0 45.5 62.9      B=32  224.5 137.2 133.7 140.9 153.4 171.0 204.2
 #                                                     B=64  244.5 242.1 247.9 258.2 270.3 295.5 337.0
-# (logs: /mnt/local_storage/logs/opt-gqa/minseg.log, scripts/minseg.py). With the occupancy below, p predicts the
+# With the occupancy below, p predicts the
 # fastest G at every batch: B1 -> 16, B4 -> 16, B16 -> 4, B32 -> 2, B64 -> 1.
 
 #: min_segment, in keys: the shortest segment worth a partial result of its own. 640 keys (8 tiles of 80 at head

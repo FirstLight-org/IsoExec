@@ -42,7 +42,7 @@ NUM_SPLITS = 1
 #: per segment, partials in HBM, ``fa3/seg_combine.cu``). ``n == 1`` is the ns1 kernel's bits exactly (same
 #: mainloop, same rounding of the same fp32 value). SEG is a constant of the recipe:
 #: it never depends on batch, packing, chunk boundary, page layout, grid or SM count. It must be a multiple of
-#: KV tile of the call's head dim (80 keys at head dim 256, 128 at 64/128; the kernel refuses anything else).
+#: the KV tile of the call's head dim (80 keys at head dim 256, 128 at 64/128; the kernel refuses anything else).
 SEG_TOKENS = 2560
 SEG_RECIPE = "sm90_fa3_segtree_v3"
 #: Head dims the segment split is built for (Q/K == V); the HDIMDIFF64 MLA kernels stay one-split.
@@ -58,6 +58,10 @@ TARGET_BATCH: int | None = _target_batch.declared()
 #: 2; Qwen3.8-27B: 4). Read only when a target batch is declared (the occupancy).
 MODEL_KV_HEADS = 2
 CORE_RECIPE = "sm90_fa3_policy_v3"
+#: The most segments the kernel serves per row (fa3/flash_api_stable.cpp refuses more; the split count is a byte).
+#: The paged core plans by the block table's capacity, so an engine whose ``max_model_len`` exceeds
+#: ``MAX_ROW_SEGMENTS * S`` keys is refused when its workspace is reserved (integration.paged_segments).
+MAX_ROW_SEGMENTS = 255
 #: fp32 elements of the engine workspace kept for split partials beyond the per-call regions: covers
 #: n_seg * Hq * B * (Dv + 1) for decode up to e.g. B=256, Hq=6, Dv=256 at 40 segments (~100k keys). A call
 #: needing more runs the fold path (same bits).
@@ -113,7 +117,11 @@ DETERMINISTIC_BWD_MAX_HEAD_DIM = 128
 #:   dV[n], dK[n] (per key tile n, KV head): sum over (query head of the group, query tile m), heads outer, m ascending;
 #:   dQ[m] (per query tile m, query head): sum over key tiles ascending;
 #:   dPsum[row] (FA3's preprocess): rowsum(dO * O) per row, one fixed per-thread-then-shuffle order.
-#: Serves causal bf16 self-attention at Q/K and V head dim 256 (one offsets tensor for queries and keys).
+#: Serves causal bf16 self-attention at Q/K and V head dim 256: every SEQUENCE whose query and key lengths are equal,
+#: decided per sequence from the boundary VALUES (ops.backward_runs; never tensor identity or addresses). So a
+#: sequence no context-parallel cut crosses runs the kernel, and has the gradient bits, it has at CP=1, on every
+#: rank and whatever shares its call. A sequence with a key prefix (a cut crosses it) is the one fallback:
+#: FA2-deterministic for that sequence alone, logged and counted (ops.BACKWARD_PATHS).
 ISO_BWD = {
     "head_dim": 256,
     "tiles": (64, 80),  # (kBlockM, kBlockN): FA3's sm90 hd256 backward tiles (the dQ grid's; the query tile is 64)

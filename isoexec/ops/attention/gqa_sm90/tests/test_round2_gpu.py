@@ -1,4 +1,4 @@
-"""Round-2 changes: the softmax-scale domain guard and the LPT tile order of the split kernel.
+"""The softmax-scale domain guard and the LPT tile order of the split kernel.
 
 * Scale: the kernel computes FP32 ``scale * log2(e)`` (and the scale itself) with flush-to-zero arithmetic. A
   positive binary64 scale whose FP32 value, or FP32 ``scale * log2(e)``, is zero, subnormal, infinite or NaN
