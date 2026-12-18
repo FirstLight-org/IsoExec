@@ -1,21 +1,21 @@
 """One ordered expert-parallel sum per optimizer step for EP-replicated trainer parameters.
 
-A parameter that every rank of an EP group holds whole and differentiates on its own tokens (GLM's router and
-shared expert) needs the sum of the ranks' gradients. Summing it inside every microbatch's backward moves the whole
-parameter over the EP group once per microbatch. Instead, each rank accumulates its own partial into the parameter's
-FP32 ``main_grad`` over the step's microbatches (Megatron's DDP contract), and the trainer's gradient finalizer
-(``finalize_model_grads``, after the last microbatch, on every rank including ranks without a batch) runs ONE ordered
-sum of those ``main_grad`` buffers over the group (``ordered_sum``: rank-ascending FP32 additions at the column owners,
-then an all-gather of the completed columns). Every replica then holds the same bits; nothing is atomic, and the
-transport carries the FP32 partials as they are.
+A parameter that every rank of an EP group holds whole and differentiates on its own tokens (the router and the
+shared expert of GLM-5.3 and DeepSeek V4.1) needs the sum of the ranks' gradients. Summing it inside every
+microbatch's backward moves the whole parameter over the EP group once per microbatch. Instead, each rank
+accumulates its own partial into the parameter's FP32 ``main_grad`` over the step's microbatches (Megatron's DDP
+contract), and the trainer's gradient finalizer (``finalize_model_grads``, after the last microbatch, on every rank
+including ranks without a batch) runs ONE ordered sum of those ``main_grad`` buffers over the group
+(``ordered_sum``: rank-ascending FP32 additions at the column owners, then an all-gather of the completed columns).
+Every replica then holds the same bits; nothing is atomic, and the transport carries the FP32 partials as they are.
 
 Roles:
 
-* the placed component names its EP-replicated parameters and their group (:func:`register`; GLM marks them through
-  ``ep_marks.mark_replicated`` with this module's group attribute, so the trainer build checks it survived);
+* the placed component names its EP-replicated parameters and their group (:func:`register`; GLM and V4.1 mark them
+  through ``ep_marks.mark_replicated`` with this module's group attribute, so the trainer build checks it survived);
 * the trainer runtime, once its DDP has given them ``main_grad``, marks them deferred (:func:`defer`) and calls
   :func:`sum_main_grads` from its finalizer; a component's backward asks :func:`deferred` per parameter and, when
-  it is, hands autograd the rank's own partial instead of summing it.
+  it is, hands autograd the rank's own partial instead of summing it (V4.1: ``moe/ep_fixed_order.deferral``).
 
 Only a component whose backward asks :func:`deferred` may :func:`register` its parameters: a backward that sums them
 itself would be summed twice. :func:`plan` resolves ONE mode for all registered parameters:
@@ -44,7 +44,7 @@ DEFERRED_ATTR = "_isoexec_ep_sum_deferred"
 RECEIPTS_ENV = "ISOEXEC_RUN_RECEIPTS"
 PER_STEP, PER_MICROBATCH, NONE = "per_step", "per_microbatch", "none"
 MODES = (PER_STEP, PER_MICROBATCH, NONE)
-#: elements per ordered sum (FP32): one MoE layer's router and shared expert is ~26M at GLM-5.3 scale
+#: elements per ordered sum (FP32): one MoE layer's router and shared expert (~26M GLM-5.3, ~37M V4.1) fits one site
 BATCH_ELEMENTS = 1 << 26
 
 

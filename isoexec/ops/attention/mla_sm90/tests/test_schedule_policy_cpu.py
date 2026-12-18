@@ -22,7 +22,7 @@ from isoexec.ops.attention.mla_sm90 import fwd, spec
 
 PACKAGE = Path(fwd.__file__).parent
 
-# spec.py as declared, whatever the GPU tests of the session bind (conftest.py)
+# spec.py as declared, whatever this package's conftest.py binds
 pytestmark = pytest.mark.usefixtures("declared_spec")
 
 #: target batch (None: none declared) -> (G, S) at the declared longest context 10240, DeepSeek-V3's 128 heads,

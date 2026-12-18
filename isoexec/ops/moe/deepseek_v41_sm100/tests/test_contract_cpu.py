@@ -73,7 +73,8 @@ def test_the_kernel_sources_run_the_policys_schedule_cpu():
     for src in (select, gate, backward, route):
         assert "halffold" not in src
     for src in (select, gate):
-        assert "__fadd_rn(selected_sum<K>(sw[t], win[t]), 1e-20f)" in src
+        assert "const float sum = selected_sum<K>(sw[t], win[t]);" in src
+        assert "const float denom = __fadd_rn(sum, 1e-20f);" in src
     assert "selected_sum<K>(sw[0], win[0])" in backward
     # one segment: the only fused instantiations are (CS, SL) = (1, 1); the selection from segment roots and the
     # persistent kernel are instantiated at S = 1; the host takes the count as an argument

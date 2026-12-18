@@ -596,6 +596,29 @@ __forceinline__ __device__ void fill_oob_V(
     }
 }
 
+// fill_oob_V, published to the whole warpgroup before its PV WGMMA.
+// Every thread zeroes its own slice of the out-of-bound tokens, and wgmma.mma_async reads ALL of V on behalf of every
+// warp of the warpgroup, through the async proxy. So each thread's zeros need (1) a fence.proxy.async by their writer
+// and (2) an order before the issue of the OTHER three warps: the PTX ISA makes `.sync.aligned` wait for the threads
+// of one warp and only requires the four warps to execute the same instruction; it does not order one warp's issue
+// after another warp's earlier stores. A 128-thread named barrier after the fence gives both. FlashMLA has only the
+// fence and relies on the device converging the warpgroup at the MMA (measured on H100: it does); IsoExec does not.
+// `barrier` is the warpgroup's own id (NamedBarriers::sVFilledWG0 / sVFilledWG1).
+template<
+    typename T,
+    typename Engine0, typename Layout0
+>
+__forceinline__ __device__ void fill_oob_V_synced(
+    Tensor<Engine0, Layout0> &sV,
+    int valid_window_size,
+    int idx_in_warpgroup,
+    NamedBarriers barrier
+) {
+    fill_oob_V<T>(sV, valid_window_size, idx_in_warpgroup);
+    cutlass::arch::fence_view_async_shared();
+    NamedBarrier::sync(128, barrier);
+}
+
 template<
     typename T,
     bool IS_R,
@@ -667,8 +690,7 @@ __forceinline__ __device__ void wg0_subroutine(
 
     // Issue rO0 += rPb @ sV0L
     if constexpr (IS_BLK0_LAST) {
-        fill_oob_V<T>(sV0L, seqlen_k-start_token_idx, idx_in_warpgroup);
-        cutlass::arch::fence_view_async_shared();
+        fill_oob_V_synced<T>(sV0L, seqlen_k-start_token_idx, idx_in_warpgroup, NamedBarriers::sVFilledWG0);
     }
     warpgroup_cooperative_pv_gemm_localP<T>(rPb, sV0L, rO0, idx_in_warpgroup);
 
@@ -688,6 +710,8 @@ __forceinline__ __device__ void wg0_subroutine(
     // Wait for warpgroup 1, rescale O0, issue rO0 += rPb @ sV1L
     if constexpr (!IS_BLK0_LAST) {
         if constexpr (IS_BLK1_LAST) {
+            // No barrier of its own: every thread of this warpgroup fills and fences before it arrives at
+            // rO1sP0sV0RIssued below, and none issues the MMA on sV1L until all of them have arrived.
             fill_oob_V<T>(sV1L, seqlen_k-start_token_idx-T::PAGE_BLOCK_SIZE, idx_in_warpgroup);
             cutlass::arch::fence_view_async_shared();
         }
@@ -784,8 +808,7 @@ __forceinline__ __device__ void wg1_subroutine(
     }
     if constexpr (!IS_BLK0_LAST) {
         if constexpr (IS_BLK1_LAST) {
-            fill_oob_V<T>(sV1R, seqlen_k-start_token_idx-T::PAGE_BLOCK_SIZE, idx_in_warpgroup);
-            cutlass::arch::fence_view_async_shared();
+            fill_oob_V_synced<T>(sV1R, seqlen_k-start_token_idx-T::PAGE_BLOCK_SIZE, idx_in_warpgroup, NamedBarriers::sVFilledWG1);
         }
         warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, idx_in_warpgroup);
         if constexpr (!IS_BLK1_LAST) {
@@ -798,8 +821,7 @@ __forceinline__ __device__ void wg1_subroutine(
     // Wait for sP0, issue rO1 += sP0 @ sV0R, notify warpgroup 0
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sP0Ready);
     if constexpr (IS_BLK0_LAST) {
-        fill_oob_V<T>(sV0R, seqlen_k-start_token_idx, idx_in_warpgroup);
-        cutlass::arch::fence_view_async_shared();
+        fill_oob_V_synced<T>(sV0R, seqlen_k-start_token_idx, idx_in_warpgroup, NamedBarriers::sVFilledWG1);
     }
     warpgroup_cooperative_pv_gemm_remoteP<T>(sP0, sV0R, rO1, idx_in_warpgroup);
     if constexpr (!IS_BLK0_LAST) {

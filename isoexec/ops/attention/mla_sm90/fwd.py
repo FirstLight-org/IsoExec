@@ -98,7 +98,7 @@ def lane_pairs() -> int:
 def schedule_for(max_context: int, *, target_batch: int | None | str = DECLARED,
                  model_heads: int | None = None) -> schedule_policy.Segments:
     """Rule 3 on the key axis: ``G = pow2floor(min(p, max_segments, n // min_segment))`` segments of
-    ``S = 128 * ceil(n / (128 * G))`` keys, adjacent tree, n = ``max_context``, b = ``spec.PAIR``.
+    ``S = b * ceil(n / (b * G))`` keys, adjacent tree, n = ``max_context``, b = ``spec.LANE_BLOCK``.
     ``target_batch`` None: p = 1 (throughput). Left out: the deployment's declaration (``spec.TARGET_BATCH``)."""
     if isinstance(target_batch, str):
         if target_batch != DECLARED:
@@ -120,13 +120,13 @@ def seg_tokens_for(h_q: int, max_seqlen_k: int, *, target_batch: int | None | st
     return schedule_for(max_seqlen_k, target_batch=target_batch, model_heads=model_heads).S
 
 
-#: The recipe's (span, lanes), evaluated ONCE when the schedule is bound (import, or bind_schedule after a
+#: The recipe's (span, lanes, lane pairs), evaluated ONCE when the schedule is bound (import, or bind_schedule after a
 #: declaration changed). Per-call paths read it and never call the policy.
 _BOUND: list[int] = []
 
 
 def bind_schedule() -> int:
-    """Evaluate the policy at spec.py's declarations and bind (S, L); returns S."""
+    """Evaluate the policy at spec.py's declarations and bind (S, L, C); returns S."""
     S, L, C = seg_tokens_for(spec.MODEL_HEADS, spec.LONGEST_CONTEXT), lanes(), lane_pairs()
     if S % (PAIR * C) or S < PAIR * C * L:
         raise ValueError(f"segment span {S} is not whole lane blocks of {PAIR * C} keys, at least {L}")
@@ -270,6 +270,11 @@ class MlaSm90Plan:
     combine_config: int | None = None  # None: chosen from capacities
     debug_flags: int = 0  # execution-only debug switches (publish_rows, combine_single_group)
     may_empty: bool = False  # rows without keys may occur: outputs are pre-filled with the sentinel
+    #: The capacities were not derived from the device lengths the kernels read (``capacity`` or ``host_lens``):
+    #: the forward then poisons its whole output with NaN when ``counts[3]`` (overflow, or ``host_lens``
+    #: disagreeing with the device lengths) is set, on device and without a synchronization, instead of
+    #: returning the rows that fit. ``check()`` raises on the same flag (synchronizing).
+    guarded: bool = False
 
     @property
     def item_cap(self) -> int:
@@ -287,6 +292,37 @@ class MlaSm90Plan:
                                f"slot_cap={self.slot_cap}, combine_cap={self.combine_cap}")
 
 
+def _host_lens(host_lens, b):
+    import numpy as np
+
+    q_len = np.asarray(host_lens[0], dtype=np.int64)
+    s = np.asarray(host_lens[1], dtype=np.int64)
+    if q_len.shape != (b,) or s.shape != (b,):
+        raise ValueError("host_lens must hold one query length and one key length per request")
+    if (q_len < 0).any() or (s < 0).any():
+        raise ValueError("host_lens must be non-negative")
+    return q_len, s
+
+
+def _flag_host_lens_mismatch(counts, cu_seqlens_q, seqused_k, host_lens, b) -> None:
+    """OR ``counts[3]`` with "the device lengths are not ``host_lens``", on device (no synchronization).
+
+    The plan kernel reads the device lengths; the capacities and the empty-row decision came from ``host_lens``.
+    Any disagreement can leave rows unplanned or unwritten, so it is treated as an overflow."""
+    import numpy as np
+
+    q_len, s = _host_lens(host_lens, b)
+    host = torch.from_numpy(np.concatenate((q_len, s)))
+    if counts.device.type == "cuda":
+        host = host.pin_memory()
+    host = host.to(counts.device, non_blocking=True)
+    cu = cu_seqlens_q.reshape(-1).to(torch.int64)
+    dev = torch.cat((cu[1:] - cu[:-1], seqused_k.reshape(-1).to(torch.int64)))
+    if dev.numel() != host.numel():
+        raise ValueError("host_lens must hold one query length and one key length per request")
+    counts[3:4].bitwise_or_((dev != host).any().to(counts.dtype).reshape(1))
+
+
 def _exact_sizes(cu_seqlens_q, seqused_k, seg, h_q, L, host_lens=None, C=1):
     """Worst-case (one item per leaf) item, slot and combine-row counts from host copies of the lengths.
 
@@ -295,10 +331,7 @@ def _exact_sizes(cu_seqlens_q, seqused_k, seg, h_q, L, host_lens=None, C=1):
 
     b = int(seqused_k.shape[0])
     if host_lens is not None:
-        q_len = np.asarray(host_lens[0], dtype=np.int64)
-        s = np.asarray(host_lens[1], dtype=np.int64)
-        if q_len.shape != (b,) or s.shape != (b,):
-            raise ValueError("host_lens must hold one query length and one key length per request")
+        q_len, s = _host_lens(host_lens, b)
     else:
         # One device-to-host copy for both length arrays (numpy from here: the arrays are small and torch's per-op
         # overhead would dominate the plan)
@@ -387,6 +420,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
         mblocks, items, slots, combine, mand_slots, mand_comb, max_n, may_empty = _exact_sizes(
             cu_seqlens_q, seqused_k, seg, h_q, L, host_lens, C)
         exact = True
+        guarded = host_lens is not None
         workers = workers if workers_override is not None else max(1, min(workers, items))
         if granularity == GRANULARITY["auto"] and mblocks >= _SNAKE_ITEMS_PER_WORKER * workers:
             # The plan kernel splits no tree when whole trees already saturate the workers (csrc/fwd/plan.cu)
@@ -412,6 +446,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
         combine = int(cap.get("combine_rows", rows if n_bound > 1 else 0))
         max_n = n_bound
         exact = False
+        guarded = True
         workers = int(cap.get("workers", workers))
 
     if max_n > MAX_TREE_LEAVES and combine > 0:
@@ -425,7 +460,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
         scratch=torch.zeros(9 * max(mblocks, 1) + 3 * workers, dtype=torch.int32, device=dev),
         h_q=h_q, seg_tokens=seg, lanes=L, lane_pairs=C, num_seqs=b, max_seqlen_q=max_seqlen_q, slot_cap=slots, max_n=max_n,
         workers=workers, exact=exact,
-        combine_config=combine_config, debug_flags=debug_flags, may_empty=may_empty,
+        combine_config=combine_config, debug_flags=debug_flags, may_empty=may_empty, guarded=guarded,
     )
     if b > 0:
         # Shared memory for the plan kernel: the staged lengths and (if they fit) the row-block records
@@ -436,6 +471,8 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
         extension().plan(_i32(cu_seqlens_q), _i32(seqused_k), plan.items, plan.heads, plan.combine_rows, plan.counts,
                          plan.scratch, h_q, seg, workers, granularity, 0, item_overhead, fold_overhead, slots,
                          max(mblocks, 1), cost_cap, reverse, smem_ints)
+        if host_lens is not None and capacity is None:
+            _flag_host_lens_mismatch(plan.counts, cu_seqlens_q, seqused_k, host_lens, b)
     return plan
 
 
@@ -514,6 +551,11 @@ def _run(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale, seg, 
                     plan.items, plan.heads, plan.counts, plan.combine_rows, o, lse, partials, _aligned(stack),
                     float(softmax_scale), h_q, seg, plan.workers, combine_entries, plan.max_n,
                     combine_config, plan.debug_flags, int(q.shape[0]) == plan.num_seqs * plan.max_seqlen_q)
+    if plan.guarded:
+        # Capacities not derived from the lengths the kernels read: never hand back the rows that happened to fit.
+        bad = plan.counts[3] != 0
+        o.masked_fill_(bad, float("nan"))
+        lse.masked_fill_(bad, float("nan"))
     return o, lse
 
 

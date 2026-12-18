@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Data movement around the canonical DeepGEMM MegaMoE EP launch (``mega_ep.py``). No arithmetic other than the
-// 1x32 UE8M0 E4M3 activation encoding, which is ``clamped_swiglu_sm100/dense/csrc/swiglu_quant.cu``'s
+// 1x32 UE8M0 E4M3 activation encodings: ``prep``'s is ``clamped_swiglu_sm100/dense/csrc/swiglu_quant.cu``'s
 // ``quant_rows`` expression for expression (same amax, same 1e-4 floor, same scale exponent, same __fdiv_rn,
 // clamp and SATFINITE conversion; amax is a max, exact in any order).
 //
@@ -10,6 +10,8 @@
 //           ids and FP32 weights from the router's [T, k + S] output; padding rows (real <= r < n) get zero
 //           codes / scales / weights and id -1 (never dispatched). It also advances the per-rank call counter
 //           that tags the gather below.
+//   prep_mxfp8: ``prep`` with FlashInfer ``mxfp8_quantize``'s encoding byte for byte (the V4.1 low-bit MegaMoE input,
+//           as native vLLM quantizes it): no amax floor, e = 0 and zero codes when fl(amax * fl(1/448)) <= 0.
 //   prep_bf16: the BF16 MegaMoE's input (``moe/deepseek_v41_sm100/mega.py``): the rows copied as they are (no
 //           encoding; the BF16 kernel's shared expert reads the same buffer), int64 top-k ids and FP32 weights,
 //           padding rows (zeros, id -1), and the same call-counter advance. Byte copies only.
@@ -42,6 +44,7 @@ __device__ __forceinline__ void st_release_sys(uint64_t* p, uint64_t v) {
 }
 
 // One thread per (row, 32-column group). Row r < real: encode; real <= r < n: padding.
+template <bool kFlashInfer>
 __global__ __launch_bounds__(256) void prep_kernel(
     const __nv_bfloat16* __restrict__ x, int64_t x_stride, const int* __restrict__ ids, const float* __restrict__ w,
     int ks, int k, int real, int n, int H, int block_m, uint8_t* __restrict__ codes, uint8_t* __restrict__ x_sf,
@@ -71,14 +74,25 @@ __global__ __launch_bounds__(256) void prep_kernel(
         amax = fmaxf(amax, fabsf(v[c * 8 + j]));
       }
     }
-    amax = fmaxf(amax, 1.0e-4f);
-    float scale = __fmul_rn(amax, 1.0f / 448.0f);
-    const uint32_t b = __float_as_uint(scale);
-    exponent = ((b >> 23) & 255) + ((b & 0x7fffff) != 0);
-    scale = __uint_as_float(exponent << 23);
+    if constexpr (kFlashInfer) {
+      const float normalized = __fmul_rn(amax, 1.0f / 448.0f);
+      const uint32_t b = __float_as_uint(normalized), e = (b >> 23) & 255u, m = b & 0x7fffffu;
+      const uint32_t bump = (m != 0u && !(e == 0u && m <= 0x400000u)) ? 1u : 0u;
+      exponent = normalized <= 0.0f ? 0u : min(e + bump, 254u);
+      const float inv = exponent == 0u ? 0.0f : __uint_as_float((254u - exponent) << 23);
 #pragma unroll
-    for (int j = 0; j < 32; ++j)
-      q[j] = __nv_cvt_float_to_fp8(fminf(448.0f, fmaxf(-448.0f, __fdiv_rn(v[j], scale))), __NV_SATFINITE, __NV_E4M3);
+      for (int j = 0; j < 32; ++j)
+        q[j] = __nv_cvt_float_to_fp8(fmaxf(fminf(__fmul_rn(v[j], inv), 448.0f), -448.0f), __NV_SATFINITE, __NV_E4M3);
+    } else {
+      amax = fmaxf(amax, 1.0e-4f);
+      float scale = __fmul_rn(amax, 1.0f / 448.0f);
+      const uint32_t b = __float_as_uint(scale);
+      exponent = ((b >> 23) & 255) + ((b & 0x7fffff) != 0);
+      scale = __uint_as_float(exponent << 23);
+#pragma unroll
+      for (int j = 0; j < 32; ++j)
+        q[j] = __nv_cvt_float_to_fp8(fminf(448.0f, fmaxf(-448.0f, __fdiv_rn(v[j], scale))), __NV_SATFINITE, __NV_E4M3);
+    }
   } else {
 #pragma unroll
     for (int j = 0; j < 32; ++j) q[j] = 0;
@@ -88,11 +102,14 @@ __global__ __launch_bounds__(256) void prep_kernel(
   dst[1] = *reinterpret_cast<const uint4*>(q + 16);
   x_sf[static_cast<int64_t>(r) * groups + g] = static_cast<uint8_t>(exponent);
   // Shared expert's activation scales: int32 word (row map(r), g / 4) of an MN-major [S, H/128] tensor,
-  // byte g % 4 of the word (little endian, = x_sf's byte order). Row map: ``Workspace.sf_rows``.
-  const int within = r % block_m;
-  const int64_t srow = static_cast<int64_t>(r / block_m) * ((block_m + 127) / 128 * 128) + (within / 128) * 128 +
-                       (within % 32) * 4 + (within % 128) / 32;
-  shared_sf[(srow + static_cast<int64_t>(g / 4) * shared_ld) * 4 + (g % 4)] = static_cast<uint8_t>(exponent);
+  // byte g % 4 of the word (little endian, = x_sf's byte order). Row map: ``Workspace.sf_rows``. Null: no shared
+  // expert.
+  if (shared_sf != nullptr) {
+    const int within = r % block_m;
+    const int64_t srow = static_cast<int64_t>(r / block_m) * ((block_m + 127) / 128 * 128) + (within / 128) * 128 +
+                         (within % 32) * 4 + (within % 128) / 32;
+    shared_sf[(srow + static_cast<int64_t>(g / 4) * shared_ld) * 4 + (g % 4)] = static_cast<uint8_t>(exponent);
+  }
   if (g < k) {
     topk_idx[static_cast<int64_t>(r) * k + g] = live ? static_cast<int64_t>(ids[static_cast<int64_t>(r) * ks + g]) : -1;
     topk_w[static_cast<int64_t>(r) * k + g] = live ? w[static_cast<int64_t>(r) * ks + g] : 0.0f;
@@ -197,9 +214,10 @@ void launch(void (*kernel)(KArgs...), unsigned blocks, unsigned threads, bool pd
 
 }  // namespace
 
-void prep(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& w, int64_t k, int64_t n, int64_t block_m,
-          const at::Tensor& codes, const at::Tensor& x_sf, const at::Tensor& topk_idx, const at::Tensor& topk_w,
-          const at::Tensor& shared_sf, const at::Tensor& counter, bool pdl) {
+template <bool kFlashInfer>
+void prep_impl(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& w, int64_t k, int64_t n, int64_t block_m,
+               const at::Tensor& codes, const at::Tensor& x_sf, const at::Tensor& topk_idx, const at::Tensor& topk_w,
+               const at::Tensor& shared_sf, const at::Tensor& counter, bool pdl) {
   const int64_t real = x.size(0);
   const int H = static_cast<int>(codes.size(1));
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == at::kBFloat16 && x.stride(1) == 1 &&
@@ -225,16 +243,36 @@ void prep(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& w, int64
     ids_p = ids.data_ptr<int>();
     w_p = w.data_ptr<float>();
   }
-  // a block_m larger than the shared SF tensor's rows cannot occur (Workspace.sf_rows uses the same map)
+  // the shared SF row map's extent for n rows; an empty tensor means no shared expert
+  const bool with_shared = shared_sf.size(0) > 0;
+  if (with_shared && n > 0) {
+    const int64_t last = n - 1, page = (block_m + 127) / 128 * 128;
+    const int64_t rows = (last / block_m) * page + (last % block_m) / 128 * 128 + 128;
+    TORCH_CHECK(rows <= shared_sf.size(0), "shared_sf: ", shared_sf.size(0), " rows < ", rows, " for n = ", n,
+                " at block_m = ", block_m);
+  }
   const at::cuda::CUDAGuard guard(codes.device());
   const int64_t threads = std::max<int64_t>(n * (H / 32), 1);
-  launch(prep_kernel, static_cast<unsigned>((threads + 255) / 256), 256, pdl,
+  launch(prep_kernel<kFlashInfer>, static_cast<unsigned>((threads + 255) / 256), 256, pdl,
       real ? reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()) : nullptr, real ? x.stride(0) : 0, ids_p, w_p, ks,
       static_cast<int>(k), static_cast<int>(real), static_cast<int>(n), H, static_cast<int>(block_m),
       reinterpret_cast<uint8_t*>(codes.data_ptr()), reinterpret_cast<uint8_t*>(x_sf.data_ptr()),
-      topk_idx.data_ptr<int64_t>(), topk_w.data_ptr<float>(), reinterpret_cast<uint8_t*>(shared_sf.data_ptr()),
+      topk_idx.data_ptr<int64_t>(), topk_w.data_ptr<float>(),
+      with_shared ? reinterpret_cast<uint8_t*>(shared_sf.data_ptr()) : nullptr,
       shared_sf.stride(1), reinterpret_cast<uint64_t*>(counter.data_ptr<int64_t>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void prep(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& w, int64_t k, int64_t n, int64_t block_m,
+          const at::Tensor& codes, const at::Tensor& x_sf, const at::Tensor& topk_idx, const at::Tensor& topk_w,
+          const at::Tensor& shared_sf, const at::Tensor& counter, bool pdl) {
+  prep_impl<false>(x, ids, w, k, n, block_m, codes, x_sf, topk_idx, topk_w, shared_sf, counter, pdl);
+}
+
+void prep_mxfp8(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& w, int64_t k, int64_t n, int64_t block_m,
+                const at::Tensor& codes, const at::Tensor& x_sf, const at::Tensor& topk_idx, const at::Tensor& topk_w,
+                const at::Tensor& shared_sf, const at::Tensor& counter, bool pdl) {
+  prep_impl<true>(x, ids, w, k, n, block_m, codes, x_sf, topk_idx, topk_w, shared_sf, counter, pdl);
 }
 
 void prep_bf16(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& w, int64_t k, int64_t n,
@@ -295,6 +333,7 @@ void gather(const at::Tensor& ptrs, int64_t rank, int64_t flags_off, int64_t y_o
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prep", &isoexec_mega_ep::prep);
+  m.def("prep_mxfp8", &isoexec_mega_ep::prep_mxfp8);
   m.def("prep_bf16", &isoexec_mega_ep::prep_bf16);
   m.def("gather", &isoexec_mega_ep::gather);
 }

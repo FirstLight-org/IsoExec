@@ -1,7 +1,10 @@
-"""Bind the recipe's schedule for the test session: a declared longest context of ISOEXEC_MLA_SM90_SEG keys (default
+"""Bind the recipe's schedule for this package's tests: a declared longest context of ISOEXEC_MLA_SM90_SEG keys (default
 512, so long rows cross many segments) with no target batch, so the policy's span is that value (rule 3, G = 1).
 ISOEXEC_MLA_SM90_LANES / ISOEXEC_MLA_SM90_LANE_BLOCK rebind the lane declarations (refused while the leaf program
-runs one lane). Every path (kernel, trainer op, resolution) reads the bound values."""
+runs one lane). Every path (kernel, trainer op, resolution) reads the bound values.
+
+The binding is package-scoped: it is undone when the last test of this directory finishes, so tests collected
+after it in the same process (other packages, the engine/trainer suites) see spec.py's production declarations."""
 
 import os
 
@@ -14,7 +17,7 @@ _DECLARED = {}
 
 @pytest.fixture
 def declared_spec(monkeypatch):
-    """spec.py's own declarations for one test (the session's test bindings undone), rebound before and after."""
+    """spec.py's own declarations for one test (the package's test bindings undone), rebound before and after."""
     from isoexec.ops.attention.mla_sm90 import fwd, spec
 
     for name, value in _DECLARED.items():
@@ -25,7 +28,7 @@ def declared_spec(monkeypatch):
     fwd.bind_schedule()
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="package", autouse=True)
 def bound_schedule():
     from isoexec.ops.attention.mla_sm90 import fwd, spec
 

@@ -109,9 +109,9 @@ _VENDORED_FROM = {
         "_matmul_launch_metadata": "3fca2cf65c17782f2323877c6d2c4e7298d4646f66a5ccddaa041d5721cb848e",
         "_compute_pid": "acc2e58a3fcc4cdcfa97b6b0b2053b56c6064ea2ae480090ea0da3f5244e7c3b",
         "matmul_kernel_persistent": "a59df4aac92de654ffb0a07e2a3714c7fcc9a684d96dfdfbdc993eb4909828f5",
-        "matmul_persistent": "4ea941a86dc63bf650c3f1d741c39f6765428729b3762f6d2d430743688ba320",
+        "matmul_persistent": "3cb64ca6fe98fb6c7cf4e8abc5e86ee7dda488bb158dd4d06800daf603cbe9a3",
         "bmm_kernel": "9735be9531811fd9281570256cdd2709a09665154416cb479df4a5f894cdc909",
-        "bmm_batch_invariant": "acccb02b00a3ae3b5124253cce758df8e3f42f4c36ebb2894b49494f1539ae46",
+        "bmm_batch_invariant": "1ebb7274b6c4375e0316ed192e834f7881b9ce6e758a20c2b785459d631067f9",
         "mm_batch_invariant": "9486abaa90312dd94208755fefe18d45762aa9a76bf747f83a349031377782bb",
         "addmm_batch_invariant": "7c512163d38c63e2a24c4a60c69a9ac485d95fafadf988011111be159a64dc55",
         "softmax_batch_invariant": "480fe74cf2eb6abda52e722108026a4741178bf46c565b5960f08e929d0ea6b6",
@@ -123,6 +123,16 @@ _VENDORED_FROM = {
             "upstream_sha256": "61f3d3a1f9f8d0955777211e408c17d5eb69ad475086cafe5e8dd7d89a1cad3e",
             "reason": "int64 batch offset past 2**31 elements (int32 overflow fix); same K order",
             "requalified_by": ["mm_sm90/tests/test_mm_sm90_gpu.py"],
+        },
+        "bmm_batch_invariant": {
+            "upstream_sha256": "acccb02b00a3ae3b5124253cce758df8e3f42f4c36ebb2894b49494f1539ae46",
+            "reason": "*_LARGE flags from the view's address span (_int64_offsets), not numel; index width only",
+            "requalified_by": ["mm/tests/test_mm_int64_offsets_gpu.py", "mm_sm90/tests/test_mm_sm90_gpu.py"],
+        },
+        "matmul_persistent": {
+            "upstream_sha256": "4ea941a86dc63bf650c3f1d741c39f6765428729b3762f6d2d430743688ba320",
+            "reason": "*_LARGE flags from the view's address span (_int64_offsets), not numel; index width only",
+            "requalified_by": ["mm/tests/test_mm_int64_offsets_gpu.py", "mm_sm90/tests/test_mm_sm90_gpu.py"],
         },
     },
     # The three deliberate module-level departures, as (what upstream does, what we do, why).
@@ -186,6 +196,22 @@ def source_digests() -> dict:
 # ---------------------------------------------------------------------------------------------
 # Substituted helpers (NOT verbatim -- see _VENDORED_FROM["substitutions"]).
 # ---------------------------------------------------------------------------------------------
+
+
+def _int64_offsets(t: torch.Tensor) -> bool:
+    """Whether a kernel must form ``t``'s element offsets in int64 (the ``*_LARGE`` flags; local edit).
+
+    Upstream decides by ``t.numel() > 2**31``, which is the address span only of a compact tensor. The kernels
+    form every offset as a sum of ``index * stride`` products, so the bound that matters is the largest element
+    offset of the view, ``sum((size - 1) * stride)``: a strided view (a batch stride of 2**30, a ``[T, H, D]``
+    slice read through a transpose) can address past 2**31 with few elements and would wrap in int32. For a
+    compact tensor the two rules agree exactly (span = numel - 1), so every flag upstream sets is still set.
+    The flag changes index width only, never the K order or any arithmetic on values: the same bits.
+    """
+    n = t.numel()
+    if n == 0 or t.is_contiguous():
+        return n > 2**31
+    return sum((n - 1) * s for n, s in zip(t.shape, t.stride())) >= 2**31
 
 
 @functools.lru_cache(maxsize=8)
@@ -423,9 +449,9 @@ def matmul_persistent(
         c.stride(0),
         c.stride(1),  #
         NUM_SMS=NUM_SMS,  #
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=_int64_offsets(a),
+        B_LARGE=_int64_offsets(b),
+        C_LARGE=_int64_offsets(c),
         HAS_BIAS=bias is not None,
         **configs[dtype],
     )
@@ -647,9 +673,9 @@ def bmm_batch_invariant(a, b, *, out=None):
         c.stride(0),
         c.stride(1),
         c.stride(2),
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=_int64_offsets(a),
+        B_LARGE=_int64_offsets(b),
+        C_LARGE=_int64_offsets(c),
         **cfg,
     )
 
