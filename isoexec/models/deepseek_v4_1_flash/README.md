@@ -216,6 +216,11 @@ Engram residual, FP32 head root).
   each sequence; the attention runs on the right-padded `[sequences, longest]` view of the rows
   (`training.SequenceRows`, a gather each way) and the cross-row state stays in that view. The
   logits of a sequence are bit for bit those of the padded batch.
+- Padded rows: the attention's projections run at M = sequences x longest of the padded view, and the
+  trainer warms its JIT kernels for launches up to the capture bound (`isoexec.trainer_capture_max_tokens`).
+  A microbatch whose view exceeds it attends in contiguous runs of its sequences (`SequenceRows.runs`)
+  with the whole view's bits: a row's attention reads only its own sequence, and the projections' row
+  bits do not depend on M.
 - Trainable: every BF16/FP32 parameter except the indexer and the router's selection biases
   (`training.trainable`); the Engram FP8 tables are frozen checkpoint buffers held in host memory
   and read through a device mapping, as on the engine (`bind_trainer_state`, after loading; each
@@ -232,8 +237,9 @@ Engram residual, FP32 head root).
   the engine's registered names, every global expert) into `VllmModel.start_weight_update` /
   `load_weights` / `finish_weight_update`.
 
-The six-layer run used token-disjoint EP4 at TP1. Placement admission rejects sequence and context
-parallelism for this model.
+The six-layer run used token-disjoint EP4 at TP1. Placement admission admits Megatron's sequence parallelism on the
+trainer at TP > 1, EP > 1 and PP = 1 (every row bitwise the TP program's without it) and refuses context
+parallelism for this model (`admission.CONTEXT_PARALLEL`).
 
 ## Not yet in this package
 

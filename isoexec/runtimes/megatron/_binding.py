@@ -282,19 +282,40 @@ def set_tensor_parallel_attributes(graph_module: fx.GraphModule) -> None:
         set_tensor_model_parallel_attributes(parameter, parallel, axis.dim if parallel else -1, axis.stride)
 
 
-def set_sequence_parallel_attributes(graph_module: fx.GraphModule) -> None:
-    """Mark RMSNorm weights so Megatron sums their gradients over TP under SP.
+def set_sequence_parallel_attributes(graph_module: fx.GraphModule) -> list[str]:
+    """Mark ``Component.sequence_partial_parameters`` so Megatron's finalize sums them over TP under SP.
 
-    Under SP every RMSNorm reads this rank's sequence chunk of the residual
-    stream, so its weight gradient is partial. Megatron's
-    ``finalize_model_grads`` sums ``sequence_parallel`` Parameters over the TP
-    group when ``config.sequence_parallel`` is set. Set this before DDP and
-    optimizer construction.
+    Set this before DDP and optimizer construction. Returns the logical names marked.
     """
-    for _, module in executed_modules(graph_module):
-        if isinstance(module, RMSNorm):
-            for parameter in module.parameters():
-                parameter.sequence_parallel = True
+    marked = []
+    for site, module in executed_modules(graph_module):
+        if not isinstance(module, Component):
+            continue
+        for name in module.sequence_partial_parameters():
+            module.get_parameter(name).sequence_parallel = True
+            marked.append(f"{site}.{name}" if site else name)
+    return marked
+
+
+def set_mlp_chunks(graph_module: fx.GraphModule, chunks: int) -> int:
+    """Bind ``mlp_chunks_for_training`` to every MLP / expert component; a count above 1 is refused if one does not
+    chunk (megatron-core's own split can give EP ranks different call counts and deadlock). Returns the count."""
+    if isinstance(chunks, bool) or not isinstance(chunks, int) or chunks < 1:
+        raise ValueError(f"mlp_chunks_for_training must be a positive int, got {chunks!r}")
+    if chunks == 1:
+        return 1
+    takers, refused = 0, []
+    for site, module in executed_modules(graph_module):
+        if not isinstance(module, Component):
+            continue
+        if module.set_mlp_chunks(chunks):
+            takers += 1
+        elif isinstance(module, (MLP, MoE)):
+            refused.append(site)
+    if refused or not takers:
+        raise ValueError(f"mlp_chunks_for_training={chunks}: "
+                         + (f"{refused[:4]} run their MLP unchunked" if refused else "the stage has no chunked MLP"))
+    return chunks
 
 
 def set_expert_parallel_attributes(graph_module: fx.GraphModule, *, ep_rank: int) -> None:

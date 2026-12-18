@@ -23,9 +23,12 @@ def _check(x: torch.Tensor) -> None:
 
 
 def _rows(x: torch.Tensor) -> torch.Tensor:
-    """[rows, V] with stride(1) == 1 on a 16-byte aligned base (copies only if necessary)."""
+    """[rows, V] with stride(1) == 1 on a 16-byte aligned base (copies only if necessary).
+
+    The column stride is checked for a single row too: the kernels address a row as ``x + row * stride(0) + c``,
+    so a one-row view with stride(1) != 1 (``logits[:, ::2]``) would be read as if it were contiguous."""
     x = x.reshape(-1, x.shape[-1])
-    if (x.shape[0] > 1 and x.stride(1) != 1) or x.data_ptr() % 16 or (x.shape[0] > 1 and (x.stride(0) * x.element_size()) % 16):
+    if (x.shape[1] > 1 and x.stride(1) != 1) or x.data_ptr() % 16 or (x.shape[0] > 1 and (x.stride(0) * x.element_size()) % 16):
         x = x.clone(memory_format=torch.contiguous_format)
     return x
 
@@ -53,8 +56,9 @@ def full_logprobs(logits: torch.Tensor, *, temperature=None, out: torch.Tensor |
         and x.ndim == 2
         and x.is_cuda
         and (x.dtype is torch.float32 or x.dtype is torch.bfloat16)
-        and (x.shape[0] <= 1 or x.stride(1) == 1)
+        and (x.shape[1] <= 1 or x.stride(1) == 1)
         and x.data_ptr() % 16 == 0
+        and (x.shape[0] <= 1 or (x.stride(0) * x.element_size()) % 16 == 0)
         and x.shape[1] % (LEAVES * STRIP) == 0
         and (temperature is None or (isinstance(temperature, torch.Tensor) and temperature.dtype is torch.float32
                                      and temperature.is_cuda and temperature.numel() == 1))

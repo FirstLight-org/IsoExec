@@ -114,6 +114,9 @@ enum NamedBarriers : int {
     sP0Ready = 2,
     rO1sP0sV0RIssued = 3,
     sMInitialized = 4,
+    // fill_oob_V_synced: one barrier per MMA warpgroup (128 threads), so the two never complete each other's
+    sVFilledWG0 = 5,
+    sVFilledWG1 = 6,
 };
 
 }

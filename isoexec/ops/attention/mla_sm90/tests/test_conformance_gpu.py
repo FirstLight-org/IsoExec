@@ -1,5 +1,6 @@
 """Run every MLA conformance relation against mla_sm90.
-ISOEXEC_MLA_SM90_SEG selects the segment span and ISOEXEC_MLA_SM90_HEADS the head-count sweep."""
+ISOEXEC_MLA_SM90_SEG selects the segment span and ISOEXEC_MLA_SM90_HEADS the head-count sweep; the span is bound on
+every path (kernel, trainer op) alike (conftest.py)."""
 
 import os
 

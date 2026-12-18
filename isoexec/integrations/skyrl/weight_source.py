@@ -76,7 +76,8 @@ def build_weight_source(module: Any, dtype: torch.dtype, backend: str, *, verify
         raise ValueError(f"IsoExec supports nccl or ipc weight sync, got {backend!r}")
     if verify and backend != "ipc":
         raise ValueError("IsoExec verifies weight updates over ipc only")
-    source: WeightSource = LayoutCheckedWeightSource(IsoExecWeightSource(module, dtype))
+    checks = {"verify": True} if verify else {}
+    source: WeightSource = LayoutCheckedWeightSource(IsoExecWeightSource(module, dtype, **checks))
     return RepeatedWeightSource(source) if verify else source
 
 
