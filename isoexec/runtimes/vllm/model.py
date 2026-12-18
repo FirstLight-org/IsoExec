@@ -199,6 +199,16 @@ class VllmModel(nn.Module):
         if pp_group.size() != vllm_config.parallel_config.pipeline_parallel_size:
             raise ValueError("VllmModel construction requires matching PP config and group size")
         has_moe = any(isinstance(module, MoE) for module in definition.module.modules())
+        if tp_group.size() > 1:
+            # Load the pik owner extensions now (startup), not at their first launch inside the first rollout's
+            # prefill, where a cold store meant every TP worker waited on one nvcc run.
+            from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+
+            ensure_pik()
+            from pik import owner as _pik_owner  # type: ignore
+
+            if _pik_owner.enabled():
+                _pik_owner.warm_extensions()
         # Placement-bound components (a package's own rows) bind themselves from the full placement.
         bound = has_placement_bound(definition.module)
         dp_group = None

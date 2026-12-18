@@ -95,26 +95,51 @@ def row_parallel_linear_rs(
         f"{tp_size} (x shape {tuple(x.shape)})"
     )
     x2 = x.reshape(-1, k_local)
+    wire_dtype = torch.bfloat16 if plan.bf16_leaves and plan.leaves_per_rank(tp_size) == 1 else torch.float32
 
-    # Match the all-reduce path's direct staging: the P2P reduce-scatter can consume the GEMM
-    # destination without copying the full stream into its peer-visible input buffer.
+    # The flat owner kernel reads this rank's partial locally: the GEMM writes a plain tensor. Otherwise match the
+    # all-reduce path's direct staging: the P2P reduce-scatter consumes the GEMM destination without a copy-in.
+    flat = rs_flat_state(group, x2.device) if tp_size > 1 else None
     dst = None
-    if tp_size > 1 and p2p_available(group):
-        wire_dtype = torch.bfloat16 if plan.bf16_leaves and plan.leaves_per_rank(tp_size) == 1 else torch.float32
+    if tp_size > 1 and flat is None and p2p_available(group):
         dst = sym_partial((x2.shape[0], w.shape[0]), x2.device, group, dtype=wire_dtype)
     part = ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=dst)
 
     if tp_size > 1:
-        sliced = tree_reduce_scatter(part.view(lead[0], -1), group=group)
+        sliced = reduce_scatter_tail(part.view(lead[0], -1), group, plan, out_dtype, flat)
     else:
         sliced = part.view(lead[0], -1)
-
-    # Round the ROOT before the out_dtype cast, same rule as row_parallel_linear; elementwise, so
-    # slice-invariant.
-    if plan.bf16_leaves:
-        sliced = sliced.to(torch.bfloat16)
+        # Round the ROOT before the out_dtype cast, same rule as row_parallel_linear; elementwise, so
+        # slice-invariant.
+        if plan.bf16_leaves:
+            sliced = sliced.to(torch.bfloat16)
 
     out_lead = (lead[0] // tp_size, *lead[1:])
     return sliced.to(out_dtype).reshape(*out_lead, -1)
 
 
+
+
+def rs_flat_state(group, device):
+    """The owner state of ``group`` when the flat owner kernel serves it (group-agreed), else None."""
+    from . import owner as _owner
+
+    st = _owner.state(group, device)
+    return st if _owner.flat_state(st, group, device) is not None else None
+
+
+def reduce_scatter_tail(part: torch.Tensor, group, plan: ReductionPlan, out_dtype: torch.dtype, st=None):
+    """This rank's dim-0 slice of the fixed-tree reduction of ``part`` (this rank's wire plane), rounded ONCE at the
+    root: the flat owner kernel when ``st`` admits it (root stored in the output dtype when that is the root's
+    rounding), else the legacy tree reduce-scatter and the root cast. Same bits either way."""
+    if st is not None:
+        from . import owner as _owner
+
+        root = torch.bfloat16 if (plan.bf16_leaves or out_dtype == torch.bfloat16) else torch.float32
+        sliced = _owner.flat_reduce_scatter(part, group, root, st=st)
+        if sliced is not None:
+            return sliced.to(out_dtype)
+    sliced = tree_reduce_scatter(part, group=group)
+    if plan.bf16_leaves:
+        sliced = sliced.to(torch.bfloat16)
+    return sliced.to(out_dtype)
