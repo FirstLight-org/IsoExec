@@ -4,6 +4,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
+
 
 def oracle(q, kv, lists, sink, scale):
     """Independent FP64 softmax with an explicit extra key and zero value."""
@@ -44,7 +46,7 @@ def _relative(actual, expected):
     return float((actual.detach().double() - expected.detach()).abs().max() / expected.detach().abs().max().clamp(min=1e-30))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM100")
+@pytest.mark.skipif(live_device_arch() != "sm100", reason="requires SM100")
 def test_score_delta_matches_unrounded_fp64_expectation():
     from isoexec.ops.attention.sparse_sm100._extension import extension
 
@@ -64,7 +66,7 @@ def test_score_delta_matches_unrounded_fp64_expectation():
     assert torch.equal(actual[-1], torch.zeros_like(actual[-1]))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM100")
+@pytest.mark.skipif(live_device_arch() != "sm100", reason="requires SM100")
 @pytest.mark.parametrize("heads,width,k,recipe", [(64, 512, 640, 1), (64, 512, 640, 2),
                                                 (40, 512, 640, 1), (128, 576, 2048, 1)])
 def test_native_sink_accuracy(heads, width, k, recipe):

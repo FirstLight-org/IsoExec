@@ -1,4 +1,5 @@
-"""GDN metadata lookup under Model Runner V2 dummy runs, which omit Mamba-family layers."""
+"""GDN metadata under Model Runner V2: dummy runs, which omit Mamba-family layers, and the KV-cache group that
+supplies the slot ids when vLLM splits the mamba layers over several."""
 
 from __future__ import annotations
 
@@ -62,3 +63,85 @@ def test_v2_finished_and_preempted_requests_release_their_private_gdn_rows(monke
     assert seen == [out]
     assert [p.released for p in pools] == [[7, 8], [7, 8]]
     assert patch._DRIVER_SLOT_BY_REQ == {"live": 9}
+
+
+def _hybrid_runner(first: int, last: int, rows: int = 2):
+    """One pipeline stage ``[first, last)`` of a 24-layer hybrid model (three GDN layers, then one attention), with
+    vLLM's grouping of it: the attention layers in group 0 and the model's GDN layers dealt round-robin over groups
+    1-3, each stage keeping its own layers. Every group has its own block table, with its own slot ids."""
+    import numpy as np
+    import torch
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    def local(layers):
+        return [f"body.layers.{i}.mixer.core" for i in layers if first <= i < last]
+
+    gdn = [i for i in range(24) if i % 4 != 3]
+    mamba = MambaSpec(block_size=4096, shapes=((4, 8),), dtypes=(torch.float32,))
+    groups = [SimpleNamespace(kv_cache_spec=object(), layer_names=local(range(3, 24, 4)))]
+    groups += [SimpleNamespace(kv_cache_spec=mamba, layer_names=local(gdn[j::3])) for j in range(3)]
+    tables = [SimpleNamespace(block_table=SimpleNamespace(np=np.arange(rows)[:, None] + 100 * j))
+              for j in range(len(groups))]
+    return SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none")),
+        input_batch=SimpleNamespace(block_table=SimpleNamespace(block_tables=tables)))
+
+
+@pytest.fixture
+def slot_source(monkeypatch):
+    """The module's lazily resolved group state, empty as in a new worker process, with the alias on."""
+    from isoexec.runtimes.vllm import gdn_engine_patch as patch
+
+    monkeypatch.delenv("ISOEXEC_GDN_GROUP_ALIAS", raising=False)
+    monkeypatch.setattr(patch, "gdn_alias_active", lambda: True)
+    for name in ("_MAMBA_GROUP", "_ALIGN_BS", "_GDN_CANON_PREFIX"):
+        monkeypatch.setattr(patch, name, [])
+    monkeypatch.setattr(patch, "_gdn_groups_resolved", False)
+    return patch
+
+
+# PP4 of 24 layers: stages 1 and 3 start in group 3, which is not the first mamba group.
+@pytest.mark.parametrize("first,last,group", [(0, 24, 1), (0, 6, 1), (6, 12, 3), (12, 18, 1), (18, 24, 3)])
+@pytest.mark.parametrize("fetched", [True, False], ids=["after-the-first-fetch", "before-any-fetch"])
+def test_slot_ids_come_from_the_group_of_the_stages_first_gdn_layer(slot_source, first, last, group, fetched):
+    runner = _hybrid_runner(first, last)
+    canonical = f"body.layers.{first}.mixer.core"
+    assert canonical in runner.kv_cache_config.kv_cache_groups[group].layer_names
+    if fetched:
+        slot_source._GDN_CANON_PREFIX.append(canonical)  # what gdn_metadata records at the first GDN layer
+    slot_source.resolve_gdn_groups(runner)
+    assert slot_source._slot_ids(runner, None, 2, [0, 0]).tolist() == [100 * group, 100 * group + 1]
+
+
+def test_layers_order_by_number_not_by_name(slot_source):
+    runner = _hybrid_runner(6, 12)  # groups 1-3 hold layers [8], [9] and [6, 10]
+    groups = runner.kv_cache_config.kv_cache_groups
+    groups[3].layer_names = [name for name in groups[3].layer_names if ".6." not in name]
+    assert slot_source._mamba_group_index(runner) == 1, "8 comes before 10"
+
+
+def test_a_canonical_layer_in_no_group_is_refused_by_name_on_every_step(slot_source):
+    runner = _hybrid_runner(6, 12)
+    slot_source._GDN_CANON_PREFIX.append("model.layers.6.mixer.core")  # not a name vLLM grouped
+    for _step in range(2):
+        with pytest.raises(RuntimeError, match=r"canonical GDN layer 'model\.layers\.6\.mixer\.core' .* is NOT in "
+                                               r"the driver's slot-id source group 1 \(\['body\.layers\.8\."):
+            slot_source.resolve_gdn_groups(runner)
+
+
+def test_a_single_mamba_group_is_one_slot_id_space_whatever_the_layer_is_called(slot_source):
+    runner = _hybrid_runner(6, 12)
+    groups = runner.kv_cache_config.kv_cache_groups
+    groups[1].layer_names, groups[2].kv_cache_spec, groups[3].kv_cache_spec = ["a", "b"], object(), object()
+    slot_source._GDN_CANON_PREFIX.append("model.layers.6.mixer.core")
+    slot_source.resolve_gdn_groups(runner)
+    assert slot_source._slot_ids(runner, None, 2, [0, 0]).tolist() == [100, 101]
+
+
+def test_no_mamba_group_at_all_is_still_refused(slot_source):
+    runner = _hybrid_runner(6, 12)
+    for group in runner.kv_cache_config.kv_cache_groups:
+        group.kv_cache_spec = object()
+    with pytest.raises(RuntimeError, match="no MambaSpec kv-cache group found"):
+        slot_source._slot_ids(runner, None, 2, [0, 0])

@@ -25,9 +25,9 @@ import os
 import sys
 from dataclasses import asdict, dataclass, field
 
-# DeltaAI ghx4: four GH200 per node (default). One 8xB200 node: PM_GPUS_PER_NODE=8 (b200/env.sh),
-# so every case, 8-GPU ones included, runs on one node without Ray or a cross-node TP group.
-GPUS_PER_NODE = int(os.environ.get("PM_GPUS_PER_NODE", "4"))
+# One 8xB200 node holds all eight GPUs, so every case, 8-GPU ones included, runs on one node without
+# Ray or a cross-node TP group.
+GPUS_PER_NODE = int(os.environ.get("PM_GPUS_PER_NODE", "8"))
 MAX_GPUS = 8
 
 MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -39,7 +39,7 @@ DATASET_SPLIT = "train"
 DATASET_ROW = 0
 DATASET_REVISION = "740312add88f781978c0658806c59bc2815b9866"
 
-# Runtime pins. vLLM is the version in the DeltaAI runtime (SkyRL d8700468 lock).
+# Runtime pins (SkyRL d8700468 lock); every receipt records the versions that actually ran.
 VLLM_VERSION = "0.33.0"
 VLLM_COMMIT = "4ba787ec9959e566d3b587a796dff07673324da5"  # tag v0.33.0
 MEGATRON_CORE_COMMIT = "ed9c2c8c1cf4a5438922ae8d215181e7c8b9e0fe"  # megatron-core 0.21.0 in the lock
@@ -63,8 +63,8 @@ REQUIREMENTS = {
                            "token, and compares only the original response rows.",
     "megatron_cp": "IsoExec MegatronModel with context_parallel_size>1 (FirstLight: zigzag layout on SM100).",
     "megatron_cp_ep": "IsoExec MegatronModel with CP>1 and EP>1 together.",
-    "megatron_cp4_sm100": "Zigzag CP at cp=4 on SM100: FirstLight's select_cp_layout admitted cp=2 only; this "
-                          "branch admits cp=4 (isoexec/runtimes/context_parallel.py ZIGZAG_CP_DEGREES).",
+    "megatron_cp4_sm100": "Zigzag CP at cp=4 on SM100, admitted for evaluation only: a model built with "
+                          "training=False (isoexec/runtimes/context_parallel.py ZIGZAG_CP_DEGREES).",
     "vllm_ep": "IsoExec VllmModel with enable_expert_parallel=True and FULL_DECODE_ONLY decode graphs.",
     "vllm_dp": "IsoExec VllmModel with vLLM attention data parallelism (one engine process per DP rank).",
     "vllm_pp": "IsoExec VllmModel with pipeline_parallel_size>1.",

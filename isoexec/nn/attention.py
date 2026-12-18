@@ -85,7 +85,7 @@ class Attention(Component):
     # SequenceContext carries global cu_seqlens and per-sequence positions for local tokens.
     CONTEXT_PARALLEL = (
         "collectives.cp_gather in front of the core: it gathers every CP rank's tokens into the global "
-        "packed stream, keeps this rank's output rows, and the adjoint sums the two contributors"
+        "packed stream, keeps this rank's output rows, and the adjoint sums every rank's contribution in rank order"
     )
 
     #: The name the packed ``q|k|v|gate`` operand is registered under (non-persistent buffer).

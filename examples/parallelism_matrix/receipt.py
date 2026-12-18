@@ -78,7 +78,6 @@ class Receipt:
         self.data: dict = {
             "status": "running", "started_at": time.time(), "host": socket.gethostname(),
             "platform": platform.platform(), "python": sys.version, "argv": sys.argv,
-            "slurm": {k: v for k, v in os.environ.items() if k.startswith("SLURM_")},
             "source": {"isoexec_sha": os.environ.get("ISOEXEC_SOURCE_SHA"),
                        "harness_sha": os.environ.get("HARNESS_SOURCE_SHA")},
             "versions": versions(), "gpus": gpu_inventory(), "stages": {}, **fields,

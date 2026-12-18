@@ -14,17 +14,6 @@ _COLLECTED_GLOBS = ("test_*.py", "*_test.py")
 
 # Collected files without lane suffixes, with reasons for each exception.
 UNSUFFIXED: dict[str, str] = {
-    "isoexec/ops/moe/moe_sm90/tests/test_sm90.py": (
-        "GPU-only (skips without SM90). Cited by name in TWIN_PROOFS['moe.expert_mlp.sm90_wgmma_v1'] "
-        "in core/registry.py; renaming it means editing that table"
-    ),
-    "isoexec/ops/moe/moe_sm90/tests/test_integration.py": (
-        "GPU-only (skips without SM90). Also cited in TWIN_PROOFS['moe.expert_mlp.sm90_wgmma_v1']"
-    ),
-    "isoexec/ops/moe/moe_sm90/tests/test_tp8.py": (
-        "GPU-only (skips without SM90). Cited by name in moe_sm90/tests/README.md, which is not "
-        "a test file"
-    ),
     "isoexec/ops/norms/norms_sm90/tests/test_sm90.py": (
         "GPU-only (skips without SM90). Cited by name in norms_sm90/reference.py's docstring and in "
         "norms_sm90/README.md, neither of which is a test file"

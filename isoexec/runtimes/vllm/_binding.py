@@ -104,9 +104,7 @@ def refuse_uncapturable_expert_parallel(body: fx.GraphModule, mode: str) -> None
     such bindings run with ``cudagraph_mode`` NONE. A binding marks itself ``graph_capturable``
     when its exchange is sized on the device.
     """
-    from isoexec.ops._dispatch import current_arch
-
-    if mode == "NONE" or current_arch() == "sm90":    # SM90 keeps main's engine construction: no such refusal
+    if mode == "NONE":
         return
     for site, module in executed_modules(body, prefix="body"):
         fn = None
@@ -182,15 +180,21 @@ def placement_bound(body: fx.GraphModule):
             if isinstance(module, Component) and module.PLACEMENT_BOUND]
 
 
-def finish_engine_load(body: fx.GraphModule) -> list[str]:
+def finish_engine_load(body: fx.GraphModule, released=None) -> list[str]:
     """After the checkpoint load: every placement-bound component prepares what its engine execution needs
     from the loaded weights (``prepare_engine_execution``: e.g. expert workspaces, collective and outside
-    capture, every rank in the same order). Returns the sites prepared."""
+    capture, every rank in the same order). Returns the sites prepared. In sleep mode each preparation runs in a
+    pool of its own, so its freed temporaries go back to the driver."""
+    from .weights_sleep import weights_subpool
+
     sites = []
     for site, module in placement_bound(body):
         prepare = getattr(module, "prepare_engine_execution", None)
         if callable(prepare):
-            prepare()
+            with weights_subpool():
+                prepare()
+            if released is not None:
+                released.trim()
             sites.append(site)
     return sites
 
@@ -217,6 +221,16 @@ def refresh_derived_weights(body: fx.GraphModule) -> int:
         if callable(refresh):
             total += int(refresh())
     return total
+
+
+def update_rewritten_tensors(body: fx.GraphModule) -> list:
+    """Tensors besides Parameters that placement-bound components declare rewritten by a full weight update."""
+    out = []
+    for _, module in placement_bound(body):
+        declare = getattr(module, "update_rewritten_tensors", None)
+        if callable(declare):
+            out += list(declare())
+    return out
 
 
 def zero_engine_caches(body: fx.GraphModule) -> int:
@@ -378,6 +392,10 @@ def bind_gdn_cores(body: fx.GraphModule, *, vllm_config: VllmConfig, prefix: str
     for site, module in executed_modules(body, prefix="body"):
         if isinstance(module, GDN):
             _bind_gdn_core(module, site, table, vllm_config=vllm_config, prefix=prefix)
+    from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, cpr_apc_allocate_slab
+
+    if vllm_config.cache_config.enable_prefix_caching:
+        cpr_apc_allocate_slab([pool for pool in CPR_LAYERS if not getattr(pool, "_native", False)])
 
 
 def _bind_gdn_core(module: GDN, site: str, table: OpTable, *, vllm_config: VllmConfig, prefix: str) -> None:

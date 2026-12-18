@@ -32,18 +32,22 @@ gathered_stage(uint16_t *sm, const uint16_t *x, const int (&tokens)[R / 16],
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-template <class T, int R, int CH, class I>
+// SUB > 1: each plan tile (block_m = SUB * R rows) is served by SUB CTAs of R rows. Every output element is
+// the same K chain, so the split changes scheduling only.
+template <class T, int R, int CH, class I, int SUB = 1>
 __global__ __launch_bounds__(128) void gathered_fc1(
     const uint16_t *x, int stride, const int64_t *sorted, const I *ids,
     int topk, T *output, int *combine_rows, const int *tiles, const int *total,
     const float *probs, const __grid_constant__ CUtensorMap wm) {
   constexpr int A = R * 64, SS = (R + 128) * 64, ST = SS * CH,
                 BLOCKS = 2048 / (64 * CH), D = R == 16 ? 8 : 32;
-  int tile = blockIdx.x;
+  int tile = blockIdx.x / SUB;
   if (tile >= *total)
     return;
-  int first = tiles[3 * tile + 1], end = min(tiles[3 * tile + 2], first + R),
-      expert = tiles[3 * tile];
+  int first = tiles[3 * tile + 1] + (blockIdx.x % SUB) * R,
+      end = min(tiles[3 * tile + 2], first + R), expert = tiles[3 * tile];
+  if (first >= end)
+    return;
   int tokens[R / 16];
 #pragma unroll
   for (int j = 0; j < R / 16; ++j) {

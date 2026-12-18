@@ -20,11 +20,14 @@ from typing import Any, cast
 
 import torch
 from megatron.core import parallel_state as mpu
-from verl.utils import tensordict_utils as tu
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
 from isoexec.checks import Refusal
+
+from ._compat import verl_module
+
+tu = verl_module("tensordict_utils")
 
 VENDOR = "isoexec"
 #: Packed source codes: ``sample * SAMPLE_STRIDE + position + 1``; zero marks THD padding.
@@ -127,7 +130,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
     def _build_tf_config(self):
         # The model package, not mbridge, defines the model; the TransformerConfig comes from capture.
         # Keep the attributes verl's own builder sets that the rest of the engine reads.
-        from verl.utils.torch_dtypes import PrecisionType
+        PrecisionType = verl_module("torch_dtypes").PrecisionType
 
         self.is_value_model = self.model_config.model_type == "value_model"
         if self.is_value_model:
@@ -143,7 +146,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
     def _build_megatron_module(self):
         from megatron.core.distributed import DistributedDataParallelConfig
         from megatron.core.process_groups_config import ProcessGroupCollection
-        from verl.utils.megatron.optimizer import init_megatron_optim_config
+        init_megatron_optim_config = verl_module("megatron_optimizer").init_megatron_optim_config
 
         from isoexec.runtimes.megatron.factory import build_model, wrap_ddp_and_optimizer
         from isoexec.runtimes.trainer_installs import install_trainer_process
@@ -207,13 +210,11 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         self.module = self._build_megatron_module()
         # This process computes the trainer forward: record the attention schedule it bound, for the comparison
         # with the engine workers at every weight sync (schedule.py).
-        from isoexec.ops._dispatch import current_arch
-
         from .full_distribution import run_root
         from .schedule import record_trainer_schedule
 
-        if current_arch() != "sm90":    # SM90 keeps main's weight sync: no schedule records
-            record_trainer_schedule(run_root(), torch.distributed.get_rank())
+        record_trainer_schedule(run_root(), torch.distributed.get_rank())
+        self._warm_owner_extensions()
         from isoexec.core.local_memory import stack_limit
 
         # The per-thread stack limit at model build; offload lowers it back (runtimes/megatron/residency).
@@ -231,6 +232,17 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         # As verl's MegatronEngine.initialize: offload per the native config before the engine starts.
         self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
                 grad=self._is_offload_param)
+
+    def _warm_owner_extensions(self):
+        """Load the pik owner extensions at model build, not inside the first old_log_prob / update forward."""
+        from megatron.core import parallel_state
+
+        if not torch.cuda.is_available() or parallel_state.get_tensor_model_parallel_world_size() <= 1:
+            return
+        from isoexec.ops.collectives.pik import owner
+
+        if owner.enabled():
+            owner.warm_extensions()
 
     def save_checkpoint(self, *args, **kwargs):
         raise NotImplementedError("IsoExec verl engine does not support native checkpoint save")
@@ -296,7 +308,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         if self._is_offload_param:
             # As verl's MegatronEngine.get_per_tensor_param: an offloaded model streams from the device;
             # the worker offloads it again after the sync. NCCL gathers from host storage are illegal.
-            from verl.utils.megatron_utils import load_megatron_model_to_gpu
+            load_megatron_model_to_gpu = verl_module("megatron_utils").load_megatron_model_to_gpu
 
             load_megatron_model_to_gpu(self.module, load_grad=False)
         source = IsoExecWeightSource(self.module, torch.bfloat16)
@@ -316,8 +328,8 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         return self._isoexec_head
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
-        from verl.models.mcore.model_forward import gptmodel_forward_model_engine
-        from verl.utils.device import get_device_id
+        gptmodel_forward_model_engine = verl_module("mcore_model_forward").gptmodel_forward_model_engine
+        get_device_id = verl_module("device").get_device_id
         from verl.utils.dataset.dataset_utils import DatasetPadMode
 
         batch = next(batch_iter).to(get_device_id())
@@ -395,10 +407,9 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         so shard widths may differ; the padding gets zero gradient). The scaled copy is verl's own
         ``logits_bak`` split: its in-place backward never touches the logits the log-probs read.
         """
-        from verl.utils.megatron.tensor_parallel import (
-            vocab_parallel_entropy,
-            vocab_parallel_entropy_with_chunking,
-        )
+        tensor_parallel = verl_module("megatron_tensor_parallel")
+        vocab_parallel_entropy = tensor_parallel.vocab_parallel_entropy
+        vocab_parallel_entropy_with_chunking = tensor_parallel.vocab_parallel_entropy_with_chunking
 
         real = _real_vocab_columns(self._lm_head(), int(packed.shape[-1]))
         scaled = (packed[:, :real] / temperature).unsqueeze(0)

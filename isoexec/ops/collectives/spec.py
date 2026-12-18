@@ -16,8 +16,13 @@ ALL_GATHER_CONCAT = "rank_order_last_dim"
 #: ``cp_gather.make_cp_attention_core`` stamps this same name on the callable it returns.
 CP_LAYOUT = "gather_full_keep_owned"
 
-#: Its backward: a row's cotangent is the sum of exactly two contributors (own rank and peer).
-CP_BACKWARD_REDUCTION = "sum_two_contributors"
+#: Its backward: a row's cotangent is the sum of every CP rank's contribution in ascending rank order. At cp=2
+#: that is one commutative add, so a reduce-scatter computes it; above, the owner adds the parts itself.
+CP_BACKWARD_REDUCTION = "sum_ascending_rank"
+
+#: CP degrees the zigzag movements below are declared and admitted at (``runtimes/context_parallel.py``). The
+#: contiguous ones take any degree.
+ZIGZAG_CP_DEGREES = (2, 4)
 
 # Equal rank-ordered dim-0 chunks; non-divisible streams refuse instead of adding padding.
 SP_STREAM_SPLIT = "rank_order_dim0_chunks"
@@ -52,12 +57,6 @@ IMPLS: tuple[ImplSpec, ...] = (
     ImplSpec(op="collectives.row_parallel", impl_id="policy_segtree_rs", version=1, supported_archs=_ARCHS,
              inputs={"tp": ANY, "leaves": ANY, "leaf_dtype": OneOf("fp32"), "schedule_digest": ANY},
              twin_class="collectives.row_parallel.policy_segtree"),
-    # SM90 keeps main's recipe (``tp_tree.SM90_RECIPE``) until the policy recipe is checked on an H100: G leaves of
-    # the placement's leaf dtype, the balanced FP32 tree, one rounding at the root.
-    ImplSpec(op="collectives.row_parallel", impl_id="pik_tree", version=1, supported_archs=frozenset({"sm90"}),
-             inputs=dict(_TREE_INPUTS), twin_class="collectives.row_parallel.pik_tree"),
-    ImplSpec(op="collectives.row_parallel", impl_id="pik_tree_rs", version=1, supported_archs=frozenset({"sm90"}),
-             inputs=dict(_TREE_INPUTS), twin_class="collectives.row_parallel.pik_tree"),
     # Trainer tensor-parallel byte movements.
     ImplSpec(
         op="collectives.tp_copy",
@@ -101,14 +100,14 @@ IMPLS: tuple[ImplSpec, ...] = (
         supported_archs=_ARCHS,
         inputs={"tp": ANY},
     ),
-    # Trainer context-parallel movement for the qualified two-rank layout.
+    # Trainer context-parallel movement of the zigzag layout, around any attention core.
     ImplSpec(
         op="collectives.cp_gather",
         impl_id="all_gather_unzigzag_fwd_sum_rs_bwd",
         version=1,
         supported_archs=_ARCHS,
-        # Only the degree is the caller's; the layout and its two-contributor backward are the impl.
-        inputs={"cp": OneOf(2)},
+        # Only the degree is the caller's; the layout and its rank-ordered backward sum are the impl.
+        inputs={"cp": OneOf(*ZIGZAG_CP_DEGREES)},
     ),
     # The gqa_sm100 trainer core under CP: K|V gathered forward, Q|dO|statistics gathered backward, every
     # local row computed by the CP=1 tile that owns it (gqa_sm100/context_parallel.py). Bytes only.
@@ -117,7 +116,7 @@ IMPLS: tuple[ImplSpec, ...] = (
         impl_id="kv_all_gather_fwd_owner_tiles_bwd",
         version=1,
         supported_archs=frozenset({"sm100"}),
-        inputs={"cp": OneOf(2)},
+        inputs={"cp": OneOf(*ZIGZAG_CP_DEGREES)},
     ),
     # Head-wise CP of a recurrent mixer (cp_heads.py): all-to-all to (all tokens, 1/cp heads) and back.
     ImplSpec(
@@ -125,7 +124,7 @@ IMPLS: tuple[ImplSpec, ...] = (
         impl_id="head_all_to_all_both_directions",
         version=1,
         supported_archs=_ARCHS,
-        inputs={"cp": OneOf(2)},
+        inputs={"cp": OneOf(*ZIGZAG_CP_DEGREES)},
     ),
     # Contiguous context parallelism (any degree): each rank attends its own query rows; lower ranks
     # send the key/value prefix of the first local sequence point-to-point (bytes only). The backward

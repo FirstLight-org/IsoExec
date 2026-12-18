@@ -153,6 +153,7 @@ See [STATUS](https://github.com/FirstLight-org/IsoExec/blob/HEAD/STATUS.md) for 
 - NVIDIA driver 580.65.06 or newer (the CUDA 13.0 minimum)
 - CUDA 13 toolkit; setup uses `$CUDA_HOME`, else `$CUDA_PATH`, else the toolkit whose `nvcc` is on `PATH`
 - `gcc`, `g++`, `git`, `make`, `uv`, and `libnuma` (Debian/Ubuntu: `libnuma1`)
+- On SM100, a host compiler with C++20 `<format>` (GCC 13 or newer); set `CXX` if it is not the default `c++`
 
 ## Development
 

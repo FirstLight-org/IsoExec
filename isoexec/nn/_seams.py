@@ -168,11 +168,13 @@ class Seams:
         core at head dim 256 takes its own CP form (``gqa_sm100/context_parallel.py``): K/V gathered
         forward, every local row's dQ/dK/dV from the CP=1 tile that owns it, bitwise the CP=1 rows.
         Any other core is wrapped generically: gather and unzigzag the global packed stream, run the
-        core, keep local token rows; backward sums the two contributors before reduce-scattering.
+        core, keep local token rows; backward sums every rank's contribution to a local row in ascending
+        rank order (at CP=2 a reduce-scatter: one commutative add per element).
 
-        Preserve the core identity and record movement separately. Only degrees 1 and 2 are
-        supported because the backward sum is order-independent for two contributors. A deferred
-        engine core is allowed only at CP=1.
+        This is the zigzag layout's seam, declared at the degrees of ``spec.ZIGZAG_CP_DEGREES`` (2 and 4);
+        the contiguous layout (sm90, any degree) binds in ``runtimes/context_parallel.py`` instead.
+        Preserve the core identity and record movement separately. A deferred engine core is allowed
+        only at CP=1.
         """
         op, impl = "collectives.cp_gather", "all_gather_unzigzag_fwd_sum_rs_bwd"
         placement = self.placement
@@ -246,13 +248,8 @@ class Seams:
                 f"{site}.row_parallel: tp={tp} must divide leaves={g} (every rank owns whole leaves of the fixed tree)"
             )
         op = "collectives.row_parallel"
-        from isoexec.ops.collectives.tp_tree import _sm90_keeps_pik_tree
-
         # The recipe keeps FP32 partial sums and rounds once at the root, whatever leaf dtype the placement names.
-        # SM90 keeps main's pik_tree: leaves of the placement's leaf dtype.
-        pik_tree = _sm90_keeps_pik_tree()
-        leaf_dtype = placement.leaf_dtype if pik_tree else "fp32"
-        inputs = {"tp": tp, "leaves": g, "leaf_dtype": leaf_dtype}
+        inputs = {"tp": tp, "leaves": g, "leaf_dtype": "fp32"}
         # The same fixed tree, scattered: this rank keeps its own token slice of the root.
         scattered = bool(placement.sp) and tp > 1 and not inside_sp_gather
         from isoexec.ops.table import REFERENCE_PROVIDER, OpTable, reference_binding
@@ -278,7 +275,7 @@ class Seams:
             from isoexec.ops.collectives.reference import ref_row_parallel
 
             ref_impl = reference_binding(op, site=f"{site}.row_parallel").impl
-            fn = ref_row_parallel(leaves=g, leaf_dtype=leaf_dtype, tp=tp)
+            fn = ref_row_parallel(leaves=g, leaf_dtype="fp32", tp=tp)
             return BoundOp(op, ref_impl, None, REFERENCE_PROVIDER, inputs, fn)
         table.require_production(op, site=f"{site}.row_parallel")
         from isoexec.ops.collectives.tp_tree import make_row_parallel, make_row_parallel_partial, make_row_parallel_rs
@@ -286,9 +283,8 @@ class Seams:
         from isoexec.ops.collectives.tp_tree import recipe_record, row_parallel_impl
 
         impl = row_parallel_impl(scattered)
-        if not pik_tree:
-            # the recipe's identity carries the GEMM schedule it cuts by
-            inputs = {**inputs, "schedule_digest": recipe_record(g)["schedule_digest"]}
+        # the recipe's identity carries the GEMM schedule it cuts by
+        inputs = {**inputs, "schedule_digest": recipe_record(g)["schedule_digest"]}
         if deferred_root:
             fn = make_row_parallel_partial(placement)
         else:

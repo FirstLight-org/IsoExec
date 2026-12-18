@@ -528,7 +528,9 @@ def _mamba_group_index(runner) -> int:
     vLLM interleaves a hybrid model's mamba layers over several groups, so on a later pipeline stage the
     first MambaSpec group need not hold the stage's first GDN layer (Qwen3.5-35B-A3B at PP4: stage 1's
     layer 10 is outside group 1). Selecting by the canonical layer keeps the metadata alias and the slot
-    ids on one block table on every stage; ``resolve_gdn_groups`` still verifies it.
+    ids on one block table on every stage; ``resolve_gdn_groups`` still verifies it. When no group holds
+    the canonical layer the first group is returned, for ``resolve_gdn_groups`` to refuse by name (with a
+    single group there is one slot-id space whatever the layer is called).
     """
     if not _MAMBA_GROUP:
         gi = -1
@@ -540,7 +542,7 @@ def _mamba_group_index(runner) -> int:
             if mamba:
                 if _GDN_CANON_PREFIX:
                     owners = [j for j, names in mamba if _GDN_CANON_PREFIX[0] in names]
-                    gi = owners[0] if owners else -1
+                    gi = owners[0] if owners else mamba[0][0]
                 else:
                     gi = min(mamba, key=lambda item: min(map(_layer_index, item[1]), default=1 << 30))[0]
         except Exception:  # pragma: no cover - config shape drift fails loud below
@@ -645,6 +647,7 @@ def resolve_gdn_groups(runner) -> None:
         return
     canon = _GDN_CANON_PREFIX[0] if _GDN_CANON_PREFIX else gi_names[0]
     if _GDN_CANON_PREFIX and canon not in gi_names:
+        _gdn_groups_resolved = False  # refuse every step, not only the first
         raise RuntimeError(
             f"[isoexec-gdn] the canonical GDN layer {canon!r} (first metadata fetch of the "
             f"process) is NOT in the driver's slot-id source group {gi} ({gi_names[:3]}...). The "

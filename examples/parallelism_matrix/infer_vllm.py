@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate once from the frozen prompt with vLLM and save tokens, text and full logprob rows.
 
-One process per vLLM DP rank. The Slurm launcher starts the processes and, for DP>1, sets vLLM's
+One process per vLLM DP rank. ``b200/run_case.sh`` starts the processes and, for DP>1, sets vLLM's
 own ``VLLM_DP_RANK``, ``VLLM_DP_RANK_LOCAL``, ``VLLM_DP_SIZE``, ``VLLM_DP_MASTER_IP`` and
 ``VLLM_DP_MASTER_PORT`` (vLLM v0.33 examples/features/data_parallel/data_parallel_offline.py).
 Every DP rank receives the same prompt; rank 0 publishes the case output and the other ranks save
@@ -57,7 +57,7 @@ def engine_kwargs(case: cases.Case, fixture: dict, model_path: str) -> dict:
     if p.ep > 1:
         kwargs["enable_expert_parallel"] = True
     if case.nodes > 1 and p.dp == 1:
-        kwargs["distributed_executor_backend"] = "ray"  # the launcher starts a 2-node Ray cluster
+        kwargs["distributed_executor_backend"] = "ray"  # b200/run_case.sh refuses multi-node cases
     return kwargs
 
 

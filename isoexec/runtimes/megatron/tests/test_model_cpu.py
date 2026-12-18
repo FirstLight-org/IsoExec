@@ -5,6 +5,7 @@ import torch
 from torch import distributed as dist
 from transformers import PretrainedConfig
 
+import isoexec.nn as inn
 from isoexec.compiler.realization import weights as weight_loading
 from isoexec.compiler.realization.graph import clone_graph_module
 from isoexec.compiler.realization.storage import allocate_tensors
@@ -120,6 +121,39 @@ def test_native_constructor_and_loading_keep_registered_state(groups, monkeypatc
     assert target.load_weights(stream()) == {"graph_module.lexicon.weight", "graph_module.finish.weight"}
     assert target.graph_module.lexicon.weight is weight
     assert target.load_weights(()) == set()
+
+
+@pytest.mark.parametrize("arch", ["sm90", "sm100"])
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("host_layout", [None, "zigzag"])
+def test_the_captured_training_mode_decides_whether_sm100_admits_cp4(groups, monkeypatch, arch, training, host_layout):
+    """A model captured for training (``build_model(training=True)``) is refused at CP=4 on sm100 before any op is
+    bound; one captured for evaluation binds zigzag, and sm90 binds its layout either way."""
+    from isoexec.ops import _dispatch
+    from isoexec.runtimes.context_parallel import ContextParallelBindingError
+
+    class Bound(Exception):
+        pass
+
+    def bind(graph_module, *, cp_layout, **kwargs):
+        raise Bound(cp_layout)
+
+    monkeypatch.setattr(_dispatch, "ARCH", arch)
+    monkeypatch.setattr(native, "bind_trainer_ops", bind)
+    groups.cp, groups.ep, groups.dp = dist.ProcessGroup(0, 4), dist.group.WORLD, dist.group.WORLD
+    authored = Model()
+    authored.units[0].mix = inn.Attention(hidden=16, heads=4, kv_heads=2, head_dim=4, rope_theta=10000.0)
+    definition = define_stage(capture(authored.train(training), example_inputs()), ((0, 2),), pp_rank=0)
+    config = TransformerConfig(num_layers=2, hidden_size=16, num_attention_heads=4, context_parallel_size=4,
+                               bf16=True, params_dtype=torch.bfloat16)
+    refused = arch == "sm100" and training
+    with pytest.raises(ContextParallelBindingError if refused else Bound) as raised:
+        native.MegatronModel(definition, source=ModelSource("fixture_model"), hf_config=PretrainedConfig(),
+                             config=config, pg_collection=groups, cp_layout=host_layout)
+    if refused:
+        assert "cp=4: training with the zigzag layout has not been verified" in str(raised.value)
+    else:
+        assert raised.value.args == ("contiguous" if arch == "sm90" and host_layout is None else "zigzag",)
 
 
 def test_pp_stages_use_native_activation_shapes_and_keep_local_objects(groups, monkeypatch):

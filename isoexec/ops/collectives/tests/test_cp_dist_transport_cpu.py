@@ -10,7 +10,7 @@ import pytest
 
 from isoexec.ops.collectives.tests._gloo_harness import assert_claim, run_world
 
-CU = [0, 12, 40, 48, 64, 96]  # one sequence spans several ranks at cp=4
+CU = [0, 12, 40, 48, 64, 96]  # one sequence spans several ranks at cp=4; every cut is a multiple of 4 inside it
 
 
 def _body(rank: int, world: int, out: dict, init_method: str) -> None:
@@ -109,6 +109,21 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     res["gdn_bwd_close"] = all(torch.allclose(x, y[rows], rtol=2e-5, atol=2e-5) for x, y in zip(g, ref_g[:3]))
     o2, g2 = gdn(mode="recompute")
     res["gdn_replay_exact"] = torch.equal(o2, o) and all(torch.equal(x, y) for x, y in zip(g2, g))
+
+    # A chunked core's contract (two-part state, chunk-aligned cuts, host boundaries) over the real transport.
+    q, k, v, a, b, A_log, dt_bias, dout = sim._qkv_inputs(total, seed=5)
+    ref_o, ref_g = sim._chunked_gdn(sim.World(CU, 1), q, k, v, a, b, A_log, dt_bias, dout)
+    from isoexec.ops.gdn.cp import make_cp_gdn_core
+
+    w = OneRank()
+    core = make_cp_gdn_core(sim.chunked_ref_stateful, transport_factory=lambda: transport, cp=world, rank=rank,
+                            site="g.chunked")
+    leaves = [t[rows].clone().requires_grad_(True) for t in (q, k, v, a, b)]
+    o = core(*leaves, A_log.clone().requires_grad_(True), dt_bias.clone().requires_grad_(True), w.cus[rank])
+    o.backward(dout[rows])
+    res["chunked_fwd_bitwise"] = torch.equal(o.detach(), ref_o[rows])
+    res["chunked_bwd_close"] = all(torch.allclose(t.grad, y[rows], rtol=2e-5, atol=2e-5)
+                                   for t, y in zip(leaves, ref_g))
     transport.flush()
     dist.barrier()
     out[rank] = res
@@ -116,7 +131,7 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
 
 
 CLAIMS = ("attn_fwd_bitwise", "attn_bwd_close", "attn_replay_exact", "gdn_fwd_bitwise", "gdn_bwd_close",
-          "gdn_replay_exact")
+          "gdn_replay_exact", "chunked_fwd_bitwise", "chunked_bwd_close")
 
 
 @pytest.mark.parametrize("world", [2, 4])

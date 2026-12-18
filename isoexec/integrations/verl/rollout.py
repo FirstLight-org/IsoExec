@@ -22,9 +22,12 @@ import os
 from typing import Any
 
 import numpy as np
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
 
 from isoexec.integrations.full_distribution import FullVocabularyRow
+
+from ._compat import verl_module
+
+vLLMHttpServer = verl_module("vllm_async_server").vLLMHttpServer
 
 #: FULL graphs for uniform decode; mixed (prefill-bearing) batches replay vLLM's breakable PIECEWISE
 #: graphs with attention and GDN cores as eager breaks (runtimes/vllm/graph_breaks.py). Bitwise
@@ -206,6 +209,12 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
         # The sampled token's raw logprob only (compared bitwise by the trainer). The full-vocabulary debug
         # mode asks for every row, except during validation, which publishes none and may decode greedily.
         sampling_params["logprobs"] = -1 if full_rows_enabled() and not rows_suspended(run_root()) else 0
+        # verl names each sample stably (extra_args["verl_sample_key"], sent under deterministic batch order,
+        # which isoexec.enable implies). Forward it as extra_args["isoexec_request_key"], for a sampler that
+        # seeds each request by its key. No sampler here reads it yet, so it does not affect the sampled tokens.
+        extra_args = sampling_params.get("extra_args") or {}
+        if "verl_sample_key" in extra_args and "isoexec_request_key" not in extra_args:
+            sampling_params["extra_args"] = {**extra_args, "isoexec_request_key": str(extra_args["verl_sample_key"])}
 
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
         await self._isoexec_require_acks()

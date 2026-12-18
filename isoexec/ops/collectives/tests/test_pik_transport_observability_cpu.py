@@ -92,6 +92,7 @@ def ar(monkeypatch):
     monkeypatch.setattr(AR, "p2p_available", lambda group=None: True)
     monkeypatch.setattr(AR, "_tree_all_reduce_nccl", lambda partial, group, out, root_dtype: partial + 1)
     monkeypatch.setattr(AR, "_TRANSPORT_HOOKS", [])
+    monkeypatch.setattr(AR, "_tree_all_reduce_p2p", _stub_p2p)      # the tests assign their own: undone here
     _reset_transport_counters()
     yield AR
     _reset_transport_counters()

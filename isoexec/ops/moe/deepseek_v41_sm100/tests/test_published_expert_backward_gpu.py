@@ -7,7 +7,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-pytestmark=pytest.mark.skipif(not torch.cuda.is_available(),reason='dispatcher-admitted SM100 required')
+from isoexec.core.arch import live_device_arch
+
+pytestmark=pytest.mark.skipif(live_device_arch() != "sm100",reason='dispatcher-admitted SM100 required')
 
 
 def bits(a,b):

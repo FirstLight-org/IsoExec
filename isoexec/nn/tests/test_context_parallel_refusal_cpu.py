@@ -230,3 +230,30 @@ def test_the_record_comparison_is_sensitive_to_the_cut_now():
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+@pytest.mark.parametrize("cp", [2, 4])
+@pytest.mark.parametrize("arch,head_dim,gather", [
+    ("sm90", 256, CP_IMPL),   # a host that requires zigzag rows on sm90
+    ("sm100", 256, "kv_all_gather_fwd_owner_tiles_bwd"),
+    ("sm100", 128, CP_IMPL),
+])
+def test_the_zigzag_seams_bind_only_degrees_their_specs_declare(monkeypatch, arch, head_dim, gather, cp):
+    from isoexec.core.bindings import BoundOp
+    from isoexec.nn._seams import Seams
+    from isoexec.ops import _dispatch
+    from isoexec.ops.attention.gqa_sm100.spec import TRAINER_IMPL
+    from isoexec.ops.collectives import spec
+
+    monkeypatch.setattr(_dispatch, "ARCH", arch)
+    core = BoundOp("attention.core.gqa", TRAINER_IMPL if arch == "sm100" else "ref.attention", None, "test",
+                   {"head_dim": head_dim}, fn=lambda *a: None)
+    seams = Seams(placement(cp), F.SITE)
+    movement, _ = seams.cp_attention(core)
+    heads = seams.cp_heads(key_heads=8, value_heads=16, key_head_dim=8, value_head_dim=8)
+    assert movement.impl == gather
+    declared = {(i.op, i.impl_id): i.inputs["cp"] for i in spec.IMPLS if "cp" in i.inputs}
+    for bound in (movement, heads):
+        domain = declared[bound.op, bound.impl]
+        assert bound.inputs == {"cp": cp} and cp in domain
+        assert domain.values == spec.ZIGZAG_CP_DEGREES, "the declaration and the layout admission share the degrees"

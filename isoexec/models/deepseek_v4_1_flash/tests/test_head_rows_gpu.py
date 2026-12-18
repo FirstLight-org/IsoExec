@@ -3,7 +3,9 @@ bit (``DeepSeekV41HeadStage.forward``'s two forms)."""
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+from isoexec.core.arch import live_device_arch
+
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 @pytest.mark.parametrize("rows", [1, 7, 32, 64, 300, 2048])

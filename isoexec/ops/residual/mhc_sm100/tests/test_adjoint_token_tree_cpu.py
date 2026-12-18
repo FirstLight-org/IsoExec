@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.models.glm5_3_flash import layers
 from isoexec.ops.mm.mm_sm100 import segments
 
@@ -93,7 +94,7 @@ def check(positions, terms):
     assert torch.equal(got_x, expected_x)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM100")
+@pytest.mark.skipif(live_device_arch() != "sm100", reason="requires SM100")
 @pytest.mark.parametrize("positions,terms", [
     ([511], [3]),
     ([511, 512, 1327], [2.0**25, 1, -(2.0**25)]),

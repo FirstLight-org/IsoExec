@@ -6,9 +6,9 @@ plus the instruction below, as one user message, rendered with the model's own c
 the pinned model revision with ``add_generation_prompt=True``. The output records the text, token
 IDs, their SHA256 and every revision, so a case can refuse a prompt that differs from the frozen one.
 
-Run once on DeltaAI (needs ``datasets``/``huggingface_hub`` and ``transformers``)::
+Run once (needs ``datasets``/``huggingface_hub`` and ``transformers``)::
 
-    fixture.py --out /projects/.../fixture.json
+    fixture.py --out "$PM_FIXTURE"
 """
 
 from __future__ import annotations

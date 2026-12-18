@@ -3,9 +3,12 @@
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops, reference as ref, spec
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+SM100 = live_device_arch() == "sm100"
+sm100 = pytest.mark.skipif(not SM100, reason="needs an SM100 GPU")
 
 
 def _cfg():
@@ -29,6 +32,7 @@ def _bits_equal(a, b):
     assert diff == 0, f"{diff} mismatching elements"
 
 
+@sm100
 @pytest.mark.parametrize("ratio", [0, 2])
 @pytest.mark.parametrize("rows", [1, 7, 300])
 def test_window_kv_bitexact(ratio, rows):
@@ -43,6 +47,7 @@ def test_window_kv_bitexact(ratio, rows):
     _bits_equal(out, ref.window_kv_emul(x, w, cfg.rms_norm_eps, cos, sin, pos))
 
 
+@sm100
 @pytest.mark.parametrize("rows", [1, 33, 513])
 def test_q_norm_and_ropes_bitexact(rows):
     cfg = _cfg()
@@ -60,6 +65,7 @@ def test_q_norm_and_ropes_bitexact(rows):
         _bits_equal(out, ref.rope_emul(q, cos, sin, pos, inverse=inverse))
 
 
+@sm100
 def test_group_major_mapping():
     cfg = _cfg()
     cos, sin = ops.rope_table(cfg, 0, 64, "cuda")
@@ -73,6 +79,7 @@ def test_group_major_mapping():
     _bits_equal(out.view(G, tokens, H // G, 512), expect.contiguous())
 
 
+@sm100
 @pytest.mark.parametrize("rows", [1, 77])
 def test_index_codes_bitexact(rows):
     cfg = _cfg()
@@ -132,6 +139,8 @@ def test_pool_norm_matches_pool_statement(ratio, tokens):
     RMSNorm emulation (reference.rms_emul), byte for byte."""
     cfg = _cfg()
     B, C, proj, w = _pool_case(ratio, tokens)
+    if C and not SM100:
+        pytest.skip("needs an SM100 GPU")           # no complete group: nothing is launched, on any GPU
     out = torch.empty((B * C, 512), dtype=torch.bfloat16, device="cuda")
     ops.extension().pool_norm(proj, ratio, w, cfg.rms_norm_eps, out, C, tokens, None, None, None)
     if C == 0:
@@ -149,6 +158,8 @@ def test_pool_norm_equals_pool_varlen(ratio, tokens, wide):
     complete groups: the same declared pool + BF16 + RMSNorm program in two independent kernels."""
     cfg = _cfg()
     B, C, proj, w = _pool_case(ratio, tokens)
+    if C and not SM100:
+        pytest.skip("needs an SM100 GPU")           # no complete group: nothing is launched, on any GPU
     out = torch.empty((B * C, 512), dtype=torch.bfloat16, device="cuda")
     ops.extension().pool_norm(proj, ratio, w, cfg.rms_norm_eps, out, C, tokens, None, None, None)
     if C == 0:
@@ -166,6 +177,7 @@ def test_pool_norm_equals_pool_varlen(ratio, tokens, wide):
     _bits_equal(out, lat)
 
 
+@sm100
 def test_decode_pool_equals_prefill_pool():
     cfg = _cfg()
     ratio, B, T = 4, 2, 12
@@ -187,6 +199,7 @@ def test_decode_pool_equals_prefill_pool():
     _bits_equal(torch.stack(got, 1).reshape(-1, 512), full.view(B, T // ratio, 512).reshape(-1, 512))
 
 
+@sm100
 def test_row_backward_accuracy():
     cfg = _cfg()
     cos, sin = ops.rope_table(cfg, 2, 256, "cuda")
@@ -211,6 +224,7 @@ def test_row_backward_accuracy():
         assert err < 4e-3, err
 
 
+@sm100
 @pytest.mark.parametrize("rows", [1, 64 * 3 + 5])
 def test_inplace_tail_rope_equals_row_kernel(rows):
     cfg = _cfg()
@@ -226,6 +240,7 @@ def test_inplace_tail_rope_equals_row_kernel(rows):
     _bits_equal(back, want2)
 
 
+@sm100
 def test_permute_rows_round_trip():
     G, M, R = 8, 37, 1024
     x = _rand((G, M, R), 71)
@@ -237,6 +252,7 @@ def test_permute_rows_round_trip():
     _bits_equal(z, x)
 
 
+@sm100
 def test_decode_prep_indices():
     pos = torch.tensor([0, 1, 5, 127, 128, 999], dtype=torch.int32, device="cuda")
     B, A, off, W, comp_off, r, pages = 6, 3000, 256, 128, 1536, 2, 8
@@ -253,6 +269,7 @@ def test_decode_prep_indices():
     assert torch.equal(i32.cpu(), torch.stack(((p - (r - 1)).clamp_min(0), (p + 1) // r)).int())
 
 
+@sm100
 def test_rms_emulation_sqrt_regression_and_many_weights():
     """Rows=513, w seed 13: row 97 col 138 sits 1 ulp above a BF16 tie, where torch's CPU float32
     sqrt is 1 ulp low. The emulation rounds sqrt/div correctly, and the kernel (sqrt.rn) must match it
@@ -266,6 +283,7 @@ def test_rms_emulation_sqrt_regression_and_many_weights():
         _bits_equal(out, ref.rms_emul(x, w, cfg.rms_norm_eps))
 
 
+@sm100
 @pytest.mark.parametrize("kind,D", [(spec.ROW_Q_NORM, 1280), (spec.ROW_WINDOW_KV, 512), (spec.ROW_Q_ROPE, 512),
                                     (spec.ROW_COMPRESSED_KV, 512), (spec.ROW_INDEX_K, 128)])
 def test_row_kernels_repeat_bitwise_on_dirty_memory(kind, D):

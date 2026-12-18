@@ -12,6 +12,7 @@ import torch
 #: Everything a host reaches before it forks: the three tiers, and -- where vLLM is installed -- the
 #: plugin surface, whose registration call is the last thing to run in the parent.
 _SURFACE = """
+import os, sys
 import torch
 import isoexec.ops, isoexec.nn
 try:
@@ -21,6 +22,11 @@ except Exception as exc:  # vLLM is not installed in every validation environmen
     print("PLUGIN_SKIPPED:" + type(exc).__name__)
 %(extra)s
 print("CUDA_INIT:" + str(torch.cuda.is_initialized()))
+sys.stdout.flush()
+if (pid := os.fork()) == 0:
+    os.write(1, ("BAD_FORK:" + str(torch.cuda._is_in_bad_fork()) + "\\n").encode())
+    os._exit(0)
+os.waitpid(pid, 0)
 print("FLA_LOADED:" + str("isoexec.ops.gdn.shared.vendored_fla.utils" in __import__("sys").modules))
 """
 
@@ -53,9 +59,14 @@ def test_importing_the_public_surface_creates_no_cuda_context():
         "importing the public surface initialized CUDA; a context in the parent breaks vLLM's "
         "forked workers. Look for a new module-scope import that reaches a triton driver."
     )
+    assert clean["BAD_FORK"] == "False", (
+        "the public surface made CUDA unusable in forked children without creating a context; look for a "
+        "torch.cuda.is_available() on the import or registration path (torch.cuda.device_count() is safe)"
+    )
 
     hoisted = _run(_HOIST)
     assert hoisted["FLA_LOADED"] == "True"
+    assert hoisted["BAD_FORK"] == "True"
     assert hoisted["CUDA_INIT"] == "True", (
         "the positive control did not create a context, so the probe above cannot detect one and "
         "would report the property it guards whatever the import graph did"

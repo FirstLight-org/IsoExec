@@ -75,6 +75,8 @@ def vllm_config(monkeypatch, tp_group):
         allocate_tensors(module, device=torch.device("cpu"), parameter_banks=parameter_banks)
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    # Device 3 is made up: with a real GPU visible, production code would query its allocator.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr("isoexec.runtimes.vllm.model.allocate_tensors", allocate_on_cpu)
     config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16, enforce_eager=True, max_model_len=128),
@@ -279,7 +281,7 @@ def test_body_binding_uses_component_facts_and_preserves_registered_state(monkey
         module = body.get_submodule(site.removeprefix("body.").removesuffix(".row_parallel"))
         assert group is tp_group
         assert module.slots.resolved()["row_parallel"] is bound
-        assert bound.impl == "pik_tree" and bound.fn is must_not_execute
+        assert bound.impl == "policy_segtree" and bound.fn is must_not_execute
         tp_copy = module.slots.resolved()["tp_copy"]
         assert tp_copy.fn is no_movement
         assert tp_copy.inputs == {"tp": 1, "side": "engine", "sp": False}
@@ -348,7 +350,7 @@ def test_fused_qk_rope_preserves_ownership_without_a_separate_rotation(vllm_conf
 
     attention = model.body.get_submodule("layers.12.attn")
     assert not attention.slots.unfilled()["qk_norm"].required
-    assert attention.slots.resolved()["core"].impl == "sm90_fa3_segsplit_v1_paged"
+    assert attention.slots.resolved()["core"].impl == "sm90_fa3_policy_v3_paged"
     assert set(attention.slots.resolved()["qk_rope"].ops) == {"norms.qk", "rope.apply"}
     assert not source.get_submodule("layers.12.attn").slots.resolved()
 
@@ -557,8 +559,7 @@ def test_engine_expert_parallel_holds_whole_experts_and_follows_the_tp_ranks(mon
         _binding.engine_expert_group(tp_group)
 
 
-def test_decode_graphs_refuse_a_host_sized_expert_exchange(monkeypatch):
-    monkeypatch.setattr(_dispatch, "ARCH", "sm100")    # SM90 keeps main's engine, which refuses none
+def test_decode_graphs_refuse_a_host_sized_expert_exchange():
     moe = inn.MoE(hidden=8, num_experts=2, top_k=1, intermediate=4, routing="softmax_renorm", device="meta")
     host_sized = BoundOp("moe.expert_mlp", "impl", 1, "test", {}, lambda *a, **k: None)
     moe.slots.expert_mlp = host_sized
@@ -573,3 +574,31 @@ def test_decode_graphs_refuse_a_host_sized_expert_exchange(monkeypatch):
     device_sized.graph_capturable = True
     moe.slots.expert_mlp = BoundOp("moe.expert_mlp", "impl", 1, "test", {}, device_sized)
     _binding.refuse_uncapturable_expert_parallel(body, "FULL_DECODE_ONLY")
+
+
+@pytest.mark.parametrize("weight_after_fc2", [False, True])
+@pytest.mark.parametrize("arch", ["sm90", "sm100"])
+def test_decode_graphs_accept_the_bound_engine_expert_dispatch(monkeypatch, tp_group, arch, weight_after_fc2):
+    """The production engine binding at EP>1 is capturable on both archs; the same site over a host-sized
+    expert callable, or with the trainer's split-size exchange, is still refused."""
+    monkeypatch.setattr(_dispatch, "ARCH", arch)
+    placement = _binding.placement_from_groups(tp_group=tp_group, pp_group=dist.ProcessGroup(0, 1),
+                                               ep_group=dist.ProcessGroup(0, 2), dp_group=dist.ProcessGroup(0, 2))
+
+    def moe():
+        return inn.MoE(hidden=8, num_experts=2, top_k=1, intermediate=8, routing="softmax_renorm",
+                       weight_after_fc2=weight_after_fc2, device="meta")
+
+    body = _with(moe())
+    bind_body_ops(body, tp_group=tp_group, placement=placement)
+    bound = body.layer.slots.resolved()["expert_mlp"]
+    assert bound.fn.__name__ == "expert_mlp_ep2_engine_static" and bound.provider == f"ops.moe.moe_{arch}"
+    _binding.refuse_uncapturable_expert_parallel(body, "FULL_AND_PIECEWISE")
+    _binding.refuse_uncapturable_expert_parallel(body, "FULL_DECODE_ONLY")
+
+    # ``ref_expert_mlp`` finds each expert's rows with ``nonzero``.
+    for table, side in ((OpTable(mode="reference"), "engine"), (OpTable(), "trainer")):
+        module = moe()
+        module.apply_placement(replace(placement, side=side), site="body.layer", op_table=table)
+        with pytest.raises(ValueError, match="CUDA-graph capturable"):
+            _binding.refuse_uncapturable_expert_parallel(_with(module), "FULL_AND_PIECEWISE")

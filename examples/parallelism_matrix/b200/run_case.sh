@@ -1,10 +1,10 @@
 #!/bin/bash
-# Run one case attempt on one 8xB200 node (no Slurm). The caller picks the GPUs:
+# Run one case attempt on one 8xB200 node. The caller picks the GPUs:
 #
 #   CUDA_VISIBLE_DEVICES=0,1 run_case.sh STAGE RUN CASE_ID ATTEMPT_ID
 #
-# Same contract as deltaai/run_case.sh: a fresh RUN/<phase>/<case_id>.<attempt>/, Megatron inputs
-# from `plan.py inputs`, and launch.json written last from the step exit code and the receipts.
+# Writes a fresh RUN/<phase>/<case_id>.<attempt>/, takes Megatron inputs from `plan.py inputs`, and
+# writes launch.json last, from the step exit code and the receipts.
 set -euo pipefail
 stage=${1:?stage dir}; run=${2:?run dir}; case_id=${3:?case id}; attempt=${4:?attempt id}
 source "$(dirname "$0")/env.sh"

@@ -211,10 +211,10 @@ class _Pool:
     chunk_size = 64
 
     @staticmethod
-    def capture_boundaries(*args):
+    def capture_boundaries(*args, **kw):
         from isoexec.ops.gdn.gdn_cpr_sm90.engine_state import capture_boundaries
 
-        return capture_boundaries(*args)
+        return capture_boundaries(*args, **kw)
 
     @staticmethod
     def install_boundaries(*args):
@@ -404,3 +404,116 @@ def test_sm100_apc_requires_chunked_resume(monkeypatch):
         refuse_incompatible_flags()
     monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
     refuse_incompatible_flags()
+
+
+# -- one step's captures reserve their slab slots as a batch ----------------------------------------------------------
+
+
+def _slab_step(prefixes, slots=8, index_slots=64):
+    """One worker step in which request ``i`` (holding row ``i + 1``) ends a chunk at 64 tokens with the token
+    prefix ``prefixes[i]``. Returns the worker and its pools."""
+    n = len(prefixes)
+    w = _worker()
+    cs.CPR_APC_ON_STORE.clear()
+    cs.CPR_APC_ON_RETRACT.clear()
+    w.index = cpr_apc.RankIndex("w-dp0", 0, slots=index_slots)
+    cs.CPR_APC_ON_STORE.append(w.index.add)
+    cs.CPR_APC_ON_RETRACT.append(w.index.remove)
+    layers = [_Pool(rows=n + 1), _Pool(rows=n + 1)]
+    w.store = cs.CprBoundaryStore(1 << 30, evict=True, retire_steps=16)
+    w.store.attach_slab(torch.zeros(slots, 2, 2, LAYOUT["kb"], dtype=torch.uint8),
+                        torch.zeros(slots, 2, 3, 2, dtype=torch.bfloat16))
+    for i, tok in enumerate(prefixes):
+        cpr_apc.track_requests(SimpleNamespace(scheduled_new_reqs=[_new(str(i), [tok] * 64 + [1])],
+                                               finished_req_ids=(), preempted_req_ids=()))
+        for j, ly in enumerate(layers):
+            ly._slot2row[i] = i + 1
+            ly.ssm_state[i + 1].fill_(tok + j)
+    for key in cpr_apc.WORKER_STATS:
+        cpr_apc.WORKER_STATS[key] = 0
+    w.step([str(i) for i in range(n)], np.full(n, 64), np.arange(n), layers)
+    return w, layers
+
+
+def _holds(w, tok, layers=2):
+    got = w.store.get(cs.cpr_apc_key([tok] * 64, 64))
+    return got is not None and all(int(got[1][j, 0, 0]) == tok + j for j in range(layers))
+
+
+def test_a_step_of_unique_prefixes_fills_the_live_slots_and_keeps_the_retirement_headroom():
+    w, _ = _slab_step(list(range(10, 30)))                       # 20 new prefixes, 8 slots (7 live + 1 headroom)
+    assert w.store.live_slots == 7
+    assert len(w.store) == 7 and len(w.store._free_slots) == 1 and not w.store._pending
+    assert cpr_apc.WORKER_STATS["captured"] == 7 and all(_holds(w, t) for t in range(10, 17))
+
+
+def test_requests_sharing_a_prefix_capture_it_once():
+    """8 requests of one prompt reach the boundary in the same step, then 12 distinct ones. Reserving a slot per
+    duplicate would store 1 checkpoint and leave 7 slots empty."""
+    w, _ = _slab_step([10] * 8 + list(range(11, 23)))
+    assert len(w.store) == 7 and len(w.store._free_slots) == 1 and not w.store._pending
+    assert cpr_apc.WORKER_STATS["captured"] == 7 and all(_holds(w, t) for t in range(10, 17))
+    assert w.store.evictions == 0
+
+
+def test_a_step_reserves_no_more_checkpoints_than_the_index_can_publish():
+    """Keys publish at their put, after the whole batch reserved: with 3 index slots left, 6 new prefixes must
+    reserve 3 slab slots, not 6 (3 stored checkpoints no scheduler could ever admit a hit for)."""
+    w, _ = _slab_step(list(range(10, 16)), slots=16, index_slots=3)
+    reader = cpr_apc.IndexReader("w-dp0", 1)
+    assert len(w.store) == 3 and cpr_apc.WORKER_STATS["skipped_full"] == 3
+    assert all(reader.holds(cs.cpr_apc_key([t] * 64, 64), w.epoch_file.read()) for t in range(10, 13))
+    assert len(w.store._free_slots) == 13 and not w.store._pending
+
+
+def test_reserved_slots_return_when_the_capture_raises(monkeypatch):
+    w, layers = _slab_step([10, 11])
+    real = _Pool.capture_boundaries
+
+    def boom(*args, **kw):
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(_Pool, "capture_boundaries", staticmethod(boom))
+    for i, tok in enumerate((20, 21)):
+        cpr_apc.track_requests(SimpleNamespace(scheduled_new_reqs=[_new(f"n{i}", [tok] * 64 + [1])],
+                                               finished_req_ids=(), preempted_req_ids=()))
+    with pytest.raises(RuntimeError, match="capture failed"):
+        w.step(["n0", "n1"], np.full(2, 64), np.arange(2), layers)
+    assert not w.store._pending and len(w.store._free_slots) == 6 and len(w.store) == 2
+    monkeypatch.setattr(_Pool, "capture_boundaries", staticmethod(real))
+    w.step(["n0", "n1"], np.full(2, 64), np.arange(2), layers)
+    assert len(w.store) == 4 and len(w.store._free_slots) == 4
+
+
+# -- restoring many hits holds no second copy of their checkpoints ---------------------------------------------------
+
+
+@pytest.mark.parametrize("transient", [1, 1 << 30])
+def test_install_writes_shared_and_distinct_checkpoints_like_a_row_by_row_copy(monkeypatch, transient):
+    """Rows resuming the same checkpoint are written from it directly; the rest are gathered in pieces of at most
+    INSTALL_TRANSIENT_BYTES (1 B: one row per piece). Every row gets its own checkpoint's bytes, in any order."""
+    from isoexec.ops.gdn.gdn_cpr_sm90.engine_state import capture_boundaries, install_boundaries
+    from isoexec.ops.gdn.shared import record_boundary
+
+    monkeypatch.setattr(record_boundary, "INSTALL_TRANSIENT_BYTES", transient)
+    kb = LAYOUT["kb"]
+    layers = [_Pool(rows=16), _Pool(rows=16), _Pool(rows=16)]
+    g = torch.Generator().manual_seed(3)
+    for ly in layers:
+        ly.ssm_state[1:5] = torch.randint(0, 255, ly.ssm_state[1:5].shape, generator=g, dtype=torch.uint8)
+        ly.conv_state[1:5] = torch.randn(ly.conv_state[1:5].shape, generator=g).to(torch.bfloat16)
+        ly.ssm_state[5:] = 0xEE
+    a, b, c, d = capture_boundaries(layers, [1, 2, 3, 4], [64, 128, 64, 192])
+    # rows 5..12: a three times, b twice (shared), c and d once each (distinct), one a-twin by value only
+    twin = (a[0].clone(), a[1].clone())
+    plan = [(5, a, 1, 64), (9, b, 2, 128), (6, c, 3, 64), (12, a, 1, 64), (7, d, 4, 192), (8, a, 1, 64),
+            (10, b, 2, 128), (11, twin, 1, 64)]
+    untouched = [ly.ssm_state.clone() for ly in layers]
+    install_boundaries(layers, [p[0] for p in plan], [p[3] for p in plan], [p[1] for p in plan])
+    for ly, before in zip(layers, untouched):
+        for dst, _c, src, pos in plan:
+            assert torch.equal(ly.ssm_state[dst, :, :kb], before[src, :, :kb])
+            assert torch.equal(ly.conv_state[dst], ly.conv_state[src])
+            assert torch.equal(ly.ssm_state[dst, :, kb:LAYOUT["pos"]], before[dst, :, kb:LAYOUT["pos"]])
+            assert ly.records.pos[dst].eq(pos).all() and ly._row_pos[dst] == pos
+        assert torch.equal(ly.ssm_state[13:], before[13:]) and torch.equal(ly.ssm_state[:5], before[:5])

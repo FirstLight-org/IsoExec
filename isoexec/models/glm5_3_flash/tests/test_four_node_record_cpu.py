@@ -252,7 +252,10 @@ def test_observed_trainer_classes_export_and_their_actors_run_the_hook(tmp_path,
     observer = root / "examples" / "skyrl" / "glm53_flash_observer"
     events = tmp_path / "events"
     events.mkdir()
-    env = dict(os.environ, GLM_VLLM_EVENTS=str(events), CUDA_VISIBLE_DEVICES="",
+    # The private Ray instance must not take a managed node's settings (Anyscale: RAY_OVERRIDE_RESOURCES replaces
+    # num_gpus=0 with the node's GPUs).
+    ambient = {name: value for name, value in os.environ.items() if not name.startswith("RAY_")}
+    env = dict(ambient, GLM_VLLM_EVENTS=str(events), CUDA_VISIBLE_DEVICES="",
                PYTHONPATH=os.pathsep.join([str(observer), str(root), os.environ.get("PYTHONPATH", "")]))
     ray_tmp = tempfile.mkdtemp(prefix="rt", dir="/tmp")          # Ray's socket paths must stay short
     try:

@@ -6,32 +6,26 @@ from __future__ import annotations
 import importlib
 import json
 import pathlib
-import sys
 import types
 
 import pytest
 
-triton = pytest.importorskip("triton")
+from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
-_PIK = pathlib.Path(__file__).resolve().parents[1] / "pik"
+triton = pytest.importorskip("triton")
 
 
 def _mod(name: str):
-    """Import a pik submodule without running ``pik/__init__.py``, which asks for a CUDA device.
-
-    A namespace-package stub whose ``__path__`` is the vendored pik directory is registered as ``pik``
-    first, so the submodules' relative imports resolve normally and nothing touches the GPU.
-    """
-    if "pik" not in sys.modules or not hasattr(sys.modules["pik"], "__path__"):
-        stub = types.ModuleType("pik")
-        stub.__path__ = [str(_PIK)]  # type: ignore[attr-defined]
-        sys.modules.setdefault("pik", stub)
+    """Import a pik submodule of THE pik package (``ensure_pik``). Never register a stub as ``pik``: it would stay in
+    ``sys.modules`` for the files after this one, and the next ``ensure_pik`` then finds two different ``pik``."""
+    ensure_pik()
     # gemm.py builds its autotune space AT IMPORT (`@triton.autotune(configs=_configs())`), and
-    # `_configs` asks `arch.current()` which device this is. Pin it to Hopper for the CPU run; every
+    # `_configs` asks `arch.current()` which device this is. Pin it to Hopper for that import; every
     # assertion below feeds the arch's config LIST in explicitly, so the pin decides nothing.
     a = importlib.import_module("pik.arch")
-    a.current = lambda device=None: a.HOPPER  # type: ignore[assignment]
-    return importlib.import_module(f"pik.{name}")
+    with pytest.MonkeyPatch.context() as pin:
+        pin.setattr(a, "current", lambda device=None: a.HOPPER)
+        return importlib.import_module(f"pik.{name}")
 
 
 def _inject_exact(monkeypatch, gemm, available: bool):
@@ -233,8 +227,11 @@ def test_the_eager_reference_is_the_leaf_tree_with_the_plan_s_rounding_point(gem
 
 
 def test_pick_schedule_admits_before_it_benches(gemm, monkeypatch):
-    """Order matters: admission must gate the bench, not filter its winner afterwards."""
+    """Order matters: admission must gate the bench, not filter its winner afterwards (the race runs only where it
+    is declared, ISOEXEC_PIK_SCHED_RACE=1, and never on Hopper)."""
     _inject_exact(monkeypatch, gemm, True)
+    monkeypatch.setenv("ISOEXEC_PIK_SCHED_RACE", "1")
+    monkeypatch.setattr(gemm, "_is_sm90", lambda device: False)
     x, w, out = _operands()
     calls = []
     monkeypatch.setattr(gemm, "_SCHED_CACHE", {})
@@ -278,9 +275,10 @@ def test_benchmark_preserves_bf16_leaf_plan_with_fp32_output(gemm, monkeypatch):
 
 
 def test_schedule_reuse_isolated_by_device_and_leaf_plan(gemm, monkeypatch):
-    """Same shape on another device or rounding plan must pass its own admission and timing."""
+    """Same shape on another device or rounding plan must pass its own admission and (declared) timing."""
     import torch
 
+    monkeypatch.setenv("ISOEXEC_PIK_SCHED_RACE", "1")
     x, w, out = _operands()
     monkeypatch.setattr(gemm, "_SCHED_CACHE", {})
     monkeypatch.setattr(gemm, "_sched_candidates", lambda m, lk: ["fused"])
@@ -319,6 +317,9 @@ def _fresh_cache(tmp_path, monkeypatch, payload):
     monkeypatch.setattr(ac, "_LOADED", {})
     monkeypatch.setattr(ac, "_dropped_on_read", 0)
     monkeypatch.setattr(ac, "_REGISTRY", {})
+    # test_autotune_m_bucket_cpu reloads this module under other PIK_AUTOTUNE_M_BUCKET_FLOOR values and the last one
+    # stays in the module: pin the default, or the bucketed keys asserted here depend on the test order
+    monkeypatch.setattr(ac, "_BUCKET_FLOOR", 1)
     return ac, f
 
 
@@ -416,3 +417,348 @@ def test_resident_leaf_fold_uses_hardware_wave_and_declared_program(gemm):
     assert not select(641, 4096, 1, 1536, 148)
     assert not select(641, 4096, 16, 1536, 148)
     assert not select(641, 4096, 8, 1552, 148)
+
+
+def _hopper_picker(monkeypatch, gemm, table):
+    """A Hopper picker on CPU: sm90seg available, every Triton schedule a candidate, ``table`` as the offline table,
+    and every admission / bench call recorded."""
+    calls = []
+    _inject_exact(monkeypatch, gemm, True)
+    monkeypatch.setattr(gemm, "_SCHED_CACHE", {})
+    monkeypatch.setattr(gemm, "_is_sm90", lambda device: True)
+    monkeypatch.setattr(gemm, "_on_sm100", lambda: False)
+    monkeypatch.setattr(gemm, "_sm90seg_planned", lambda *a: False, raising=False)
+    monkeypatch.setattr(gemm, "_capturing", lambda device: False)
+    monkeypatch.setattr(gemm, "_sched_candidates", lambda m, lk: ["sm90seg", "fused", "split1", "split2", "split4"])
+    monkeypatch.setattr(gemm, "_sm90_table", lambda: table)
+    monkeypatch.setattr(gemm, "_admit_schedules",
+                        lambda x, w, o, lk, m, c, ld: (calls.append(("admit", tuple(c))), list(c))[1])
+    monkeypatch.setattr(gemm, "_bench_schedules",
+                        lambda x, w, o, lk, m, c, ld: (calls.append(("bench", tuple(c))), c[-1])[1])
+    return calls
+
+
+@pytest.mark.parametrize("M", [3, 700, 1024, 1025, 1536, 2047, 4096])
+def test_hopper_never_races_and_admits_only_the_tabled_pick(gemm, monkeypatch, M):
+    """Hopper picks are a fixed function of the shape: never a bind-time bench, at any M, and the only schedules ever
+    dispatched for admission are the sm90 producer (the reference) and the one the table names. Admitting the
+    other Triton candidates would run Triton's autotuner over each of them for nothing."""
+    x, w, out = _operands(m=M, leaf_k=64, m_leaves=4)
+    mb = 1 << max(0, (M - 1).bit_length())
+    key = gemm.sm90_schedule_key(mb, w.shape[0], 64, 4, out.dtype, torch.float32)
+    calls = _hopper_picker(monkeypatch, gemm, {key: "split2"})
+    got = gemm._pick_schedule(x, w, out, 64, 4, torch.float32)
+    assert not [c for c in calls if c[0] == "bench"]
+    if M <= gemm._SM90_STATIC_M_MAX:
+        assert got == "split2" and calls == [("admit", ("sm90seg", "split2"))]
+    else:  # past the table: the sm90 producer, nothing dispatched to decide it
+        assert got == "sm90seg" and calls == []
+
+
+def test_hopper_untabled_or_sm90seg_pick_dispatches_nothing_extra(gemm, monkeypatch):
+    x, w, out = _operands(m=300, leaf_k=64, m_leaves=4)
+    key = gemm.sm90_schedule_key(512, w.shape[0], 64, 4, out.dtype, torch.float32)
+    for table in ({}, {key: "sm90seg"}, {key: "split64"}):  # absent, the producer itself, not a candidate
+        calls = _hopper_picker(monkeypatch, gemm, table)
+        assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "sm90seg"
+        assert calls == []
+
+
+def test_hopper_rejected_table_pick_falls_back_to_the_reference(gemm, monkeypatch):
+    x, w, out = _operands(m=300, leaf_k=64, m_leaves=4)
+    key = gemm.sm90_schedule_key(512, w.shape[0], 64, 4, out.dtype, torch.float32)
+    _hopper_picker(monkeypatch, gemm, {key: "split2"})
+    monkeypatch.setattr(gemm, "_admit_schedules", lambda x, w, o, lk, m, c, ld: ["sm90seg"])
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "sm90seg"
+
+
+def _shell_autotuner():
+    class _Autotuner(triton.runtime.Autotuner):
+        def __init__(self):  # a bare shell; only `.cache` is exercised
+            self.cache = {}
+
+    return _Autotuner()
+
+
+def test_the_in_tree_seed_fills_what_the_node_ledger_lacks_and_never_overrides_it(tmp_path, monkeypatch):
+    """A fresh process with an empty node cache launches the tabled shapes' configs from the in-tree seed (no
+    autotune inside serving / scoring); a config already in the local ledger still wins."""
+    ac, _ = _fresh_cache(tmp_path, monkeypatch, {"k": {"[256, 256, 128, 8]": _LEGAL}})
+    seed = tmp_path / "seed.json"
+    other = dict(_LEGAL, num_warps=8)
+    seed.write_text(json.dumps({"k": {"[256, 256, 128, 8]": other, "[512, 256, 128, 8]": other,
+                                      "[512, 256, 16, 8]": _POISONED}}))
+    monkeypatch.setattr(ac, "SEED_PATH", seed)
+    saved = []
+    monkeypatch.setattr(ac, "save", lambda: saved.append(1))
+    kern = ac.register("k", _shell_autotuner())
+    assert kern.cache[(256, 256, 128, 8)].num_warps == _LEGAL["num_warps"]  # node ledger wins
+    assert kern.cache[(512, 256, 128, 8)].num_warps == 8  # seed fills the gap
+    assert (512, 256, 16, 8) not in kern.cache  # the seed passes the same admission as the node file
+    assert saved == []  # seeding is not a tune: nothing is written
+
+
+def test_a_new_tune_is_persisted_at_once_not_only_at_exit(tmp_path, monkeypatch):
+    """Ray actors and vLLM workers end by signal, so ``atexit`` never runs there: the winner Triton's autotuner stores
+    must reach the node ledger when it is recorded."""
+    ac, f = _fresh_cache(tmp_path, monkeypatch, {"_": {}})
+    monkeypatch.setattr(ac, "SEED_PATH", tmp_path / "absent.json")
+    kern = ac.register("k", _shell_autotuner())
+    kern.cache[(300, 256, 128, 8)] = ac._dict_to_cfg(_LEGAL)  # what Autotuner.run does after benchmarking
+    on_disk = json.loads(f.read_text())
+    assert on_disk["k"] == {"[512, 256, 128, 8]": _LEGAL}
+    # another rank wrote its own winner meanwhile: the next save merges, it does not drop it
+    on_disk["k"]["[1024, 256, 128, 8]"] = _LEGAL
+    f.write_text(json.dumps(on_disk))
+    kern.cache[(2000, 256, 128, 8)] = ac._dict_to_cfg(_LEGAL)
+    assert set(json.loads(f.read_text())["k"]) == {"[512, 256, 128, 8]", "[1024, 256, 128, 8]", "[2048, 256, 128, 8]"}
+
+
+def test_hopper_fallbacks_are_logged_and_counted(gemm, monkeypatch, capsys):
+    """An absent table entry and a bucket above the table both resolve to the sm90 producer -- and say so (once per
+    key), with a census count: no silent fallback."""
+    monkeypatch.setattr(gemm, "_SCHED_SAID", set())
+    monkeypatch.setattr(gemm, "SCHED_COUNTS", dict.fromkeys(gemm.SCHED_COUNTS, 0))
+    _hopper_picker(monkeypatch, gemm, {})
+    x, w, out = _operands(m=300, leaf_k=64, m_leaves=4)
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "sm90seg"
+    x2, w2, out2 = _operands(m=2 * gemm._SM90_STATIC_M_MAX, leaf_k=64, m_leaves=4)  # above the table, whatever its range
+    assert gemm._pick_schedule(x2, w2, out2, 64, 4, torch.float32) == "sm90seg"
+    said = capsys.readouterr().out
+    assert "no Hopper table entry" in said and "above the Hopper table" in said
+    # the bucket above the table is decided by the table's top row, absent here too: both said, both counted
+    assert gemm.SCHED_COUNTS["sm90seg_no_entry"] == 2 and gemm.SCHED_COUNTS["above_table"] == 1
+
+
+def test_missing_or_foreign_table_warns(gemm, monkeypatch, tmp_path, capsys):
+    for body in (None, json.dumps({"schema": "other", "rows": {"1,2,3,4,f32,f32": ["fused", {}]}}), "{not json"):
+        path = tmp_path / "t.json"
+        if body is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(body)
+        monkeypatch.setattr(gemm, "_SM90_TABLE_PATH", path)
+        monkeypatch.setattr(gemm, "_SM90_TABLE", [])
+        monkeypatch.setattr(gemm, "_SCHED_SAID", set())
+        assert gemm._sm90_table() == {}
+        assert "WARNING: Hopper schedule table" in capsys.readouterr().out
+
+
+def test_hopper_capture_takes_the_reference_without_admission_or_cache(gemm, monkeypatch):
+    x, w, out = _operands(m=300, leaf_k=64, m_leaves=4)
+    key = gemm.sm90_schedule_key(512, w.shape[0], 64, 4, out.dtype, torch.float32)
+    calls = _hopper_picker(monkeypatch, gemm, {key: "split2"})
+    monkeypatch.setattr(gemm, "_capturing", lambda device: True)
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "sm90seg" and calls == [] and not gemm._SCHED_CACHE
+    monkeypatch.setattr(gemm, "_capturing", lambda device: False)
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "split2"  # the first eager call admits it
+
+
+@pytest.mark.parametrize("sm90", [True, False])
+def test_no_static_rule_never_races_unless_declared(gemm, monkeypatch, sm90):
+    """Where no static rule decides (no sm90 producer for the shape, or not Hopper), the pick is the first admitted
+    candidate -- deterministic, logged -- and the wall-clock race runs only under ISOEXEC_PIK_SCHED_RACE=1."""
+    x, w, out = _operands(m=2048, leaf_k=64, m_leaves=4)
+    calls = _hopper_picker(monkeypatch, gemm, {})
+    monkeypatch.setattr(gemm, "_is_sm90", lambda device: sm90)
+    monkeypatch.setattr(gemm, "_sched_candidates", lambda m, lk: ["fused", "split1", "split2", "split4"])
+    monkeypatch.delenv("ISOEXEC_PIK_SCHED_RACE", raising=False)
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "fused"
+    assert not [c for c in calls if c[0] == "bench"]
+    monkeypatch.setattr(gemm, "_SCHED_CACHE", {})
+    monkeypatch.setenv("ISOEXEC_PIK_SCHED_RACE", "1")
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "split4"
+    assert [c for c in calls if c[0] == "bench"]
+    monkeypatch.setattr(gemm, "_SCHED_CACHE", {})
+    monkeypatch.setattr(gemm, "_capturing", lambda device: True)
+    with pytest.raises(RuntimeError, match="capture"):
+        gemm._pick_schedule(x, w, out, 64, 4, torch.float32)
+
+
+def test_a_candidate_that_raises_while_raced_is_reported_not_skipped_silently(gemm, monkeypatch, capsys):
+    """The declared race (ISOEXEC_PIK_SCHED_RACE=1) times admitted schedules only; one that raises there is named in
+    a WARNING and the pick comes from the rest."""
+    import triton.testing
+
+    x, w, out = _operands()
+
+    def bench(fn, **kwargs):
+        fn()
+        return 1.0
+
+    def dispatch(x, w, out, lk, m, s, leaf_dtype):
+        if s == "split2":
+            raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(triton.testing, "do_bench", bench)
+    monkeypatch.setattr(gemm, "_dispatch", dispatch)
+    assert gemm._bench_schedules(x, w, out, 16, 2, ["split2", "fused"], torch.float32) == "fused"
+    said = capsys.readouterr().out
+    assert "WARNING" in said and "split2" in said and "launch failed" in said
+
+
+def test_the_race_switch_is_a_declared_compared_flag():
+    """ISOEXEC_PIK_SCHED_RACE picks a schedule per process: declared in core/flags with a literal default (off) and
+    compared across the runtimes, like every other switch read on a numerics path."""
+    from isoexec.core import flags
+
+    flag = flags.get("ISOEXEC_PIK_SCHED_RACE")
+    assert flag.default == "0" and not flag.default_dynamic
+    assert "ISOEXEC_PIK_SCHED_RACE" in flags.NUMERICS_SWITCHES
+    assert set(flag.forwarded_by) == {flags.TRAIN, flags.ENGINE}
+
+
+def test_a_rejected_tabled_pick_is_its_own_logged_fallback(gemm, monkeypatch, capsys):
+    """The tabled schedule not being bit-equal here is not "no table entry": own count, own WARNING."""
+    monkeypatch.setattr(gemm, "_SCHED_SAID", set())
+    monkeypatch.setattr(gemm, "SCHED_COUNTS", dict.fromkeys(gemm.SCHED_COUNTS, 0))
+    x, w, out = _operands(m=300, leaf_k=64, m_leaves=4)
+    key = gemm.sm90_schedule_key(512, w.shape[0], 64, 4, out.dtype, torch.float32)
+    _hopper_picker(monkeypatch, gemm, {key: "split2"})
+    monkeypatch.setattr(gemm, "_admit_schedules", lambda x, w, o, lk, m, c, ld: ["sm90seg"])
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "sm90seg"
+    assert gemm.SCHED_COUNTS["sm90seg_unadmitted"] == 1 and gemm.SCHED_COUNTS["sm90seg_no_entry"] == 0
+    said = capsys.readouterr().out
+    assert "WARNING" in said and "not bit-equal" in said and "split2" in said
+
+
+def test_a_hopper_device_without_the_sm90_producer_warns(gemm, monkeypatch, capsys):
+    """A Hopper rank that cannot run the sm90 producer (extension lost, odd leaf) takes a Triton schedule its peers
+    may not: never with one quiet line. A WARNING with the reason and a census count; off Hopper there is none."""
+    x, w, out = _operands(m=300, leaf_k=64, m_leaves=4)
+    for sm90, n in ((True, 1), (False, 0)):
+        monkeypatch.setattr(gemm, "_SCHED_SAID", set())
+        monkeypatch.setattr(gemm, "SCHED_COUNTS", dict.fromkeys(gemm.SCHED_COUNTS, 0))
+        _hopper_picker(monkeypatch, gemm, {})
+        monkeypatch.setattr(gemm, "_is_sm90", lambda device, sm90=sm90: sm90)
+        monkeypatch.setattr(gemm, "_sched_candidates", lambda m, lk: ["fused", "split1"])
+        monkeypatch.setattr(gemm, "_sm90seg_why", lambda m, lk: "extension unavailable: ImportError: no .so")
+        monkeypatch.delenv("ISOEXEC_PIK_SCHED_RACE", raising=False)
+        assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "fused"
+        said = capsys.readouterr().out
+        assert gemm.SCHED_COUNTS["hopper_no_sm90seg"] == n
+        assert ("extension unavailable: ImportError" in said and "WARNING" in said) == bool(n)
+
+
+def test_above_the_table_its_top_row_decides_statically(gemm, monkeypatch, capsys):
+    """M above the tabled range: the top bucket's row stands (admitted at this bucket, never raced) -- not the sm90
+    producer, which is 2-3x slower than the tabled Triton pick at the 35B fc2 site."""
+    monkeypatch.setattr(gemm, "_SCHED_SAID", set())
+    monkeypatch.setattr(gemm, "SCHED_COUNTS", dict.fromkeys(gemm.SCHED_COUNTS, 0))
+    top = gemm._SM90_STATIC_M_MAX
+    x, w, out = _operands(m=2 * top + 1, leaf_k=64, m_leaves=4)
+    key = gemm.sm90_schedule_key(top, w.shape[0], 64, 4, out.dtype, torch.float32)
+    calls = _hopper_picker(monkeypatch, gemm, {key: "split2"})
+    assert gemm._pick_schedule(x, w, out, 64, 4, torch.float32) == "split2"
+    assert calls == [("admit", ("sm90seg", "split2"))]
+    assert gemm.SCHED_COUNTS["above_table"] == 1 and gemm.SCHED_COUNTS["table"] == 1
+    assert "above the Hopper table" in capsys.readouterr().out
+
+
+# --- the producer's measured plans (mm_sm90: the TP1 bf16 root, the large-M FP32 node) and the offline table ---
+
+
+def _planned_picker(monkeypatch, gemm, table):
+    """``_hopper_picker`` with the REAL plan rule (it stubs the rule off) and a clean memo."""
+    real = gemm._sm90seg_planned
+    calls = _hopper_picker(monkeypatch, gemm, table)
+    monkeypatch.setattr(gemm, "_sm90seg_planned", real)
+    monkeypatch.setattr(gemm, "_PLAN_YIELDS", [None, {}])
+    return calls
+
+
+def _shape(M, N, k_local, bf16_root):
+    x = torch.empty(M, k_local, dtype=torch.bfloat16)
+    w = torch.empty(N, k_local, dtype=torch.bfloat16)
+    return x, w, torch.empty(M, N, dtype=torch.bfloat16 if bf16_root else torch.float32)
+
+
+def test_the_table_outranks_the_plan_rule_where_its_row_measured_the_plan(gemm, monkeypatch):
+    """K-heavy TP1 site (N 5120, leaf_k 2176, 8 leaves, bf16 root), M 3072: the rule covers it (M >= 2048), and the
+    table's row for the bucket (2048, 4096] was timed at M = 3072 -- on the plan the rule runs -- and names split1,
+    2-4% faster (H100, four runs). The row decides, through the table path: admitted against the producer."""
+    N, K = 5120, 17408
+    key = gemm.sm90_schedule_key(4096, N, K // 8, 8, torch.bfloat16, torch.float32)
+    assert gemm.sm90_table_timed_rows(4096) == 3072 >= gemm._sm90_plan_first(8, True)
+    for M in (2049, 3072, 4096):
+        calls = _planned_picker(monkeypatch, gemm, {key: "split1"})
+        x, w, out = _shape(M, N, K, True)
+        assert gemm._sm90_plan_covers(M, N, K, 8, True)
+        assert gemm._pick_schedule(x, w, out, K // 8, 8, torch.float32) == "split1"
+        assert calls == [("admit", ("sm90seg", "split1"))]
+        assert gemm._pick_schedule(x, w, out, K // 8, 8, torch.float32) == "split1" and len(calls) == 1   # cached
+    # the row names the producer, or there is none: the rule answers, nothing is dispatched to decide it
+    for table in ({key: "sm90seg"}, {}):
+        calls = _planned_picker(monkeypatch, gemm, table)
+        x, w, out = _shape(3072, N, K, True)
+        assert gemm._pick_schedule(x, w, out, K // 8, 8, torch.float32) == "sm90seg" and calls == []
+
+
+def test_the_plan_rule_stands_where_the_table_never_measured_its_plan(gemm, monkeypatch):
+    N, K = 5120, 17408
+    # bucket (1024, 2048] is timed at 1536, below the rule's first M (2048): the row raced the producer's small-M plan
+    key = gemm.sm90_schedule_key(2048, N, K // 8, 8, torch.bfloat16, torch.float32)
+    assert gemm.sm90_table_timed_rows(2048) == 1536 < gemm._sm90_plan_first(8, True)
+    calls = _planned_picker(monkeypatch, gemm, {key: "split1"})
+    x, w, out = _shape(2048, N, K, True)
+    assert gemm._pick_schedule(x, w, out, K // 8, 8, torch.float32) == "sm90seg" and calls == []
+    x, w, out = _shape(1536, N, K, True)                      # not covered by the rule: the row, as always
+    assert gemm._pick_schedule(x, w, out, K // 8, 8, torch.float32) == "split1"
+    # above the table the top row is an extrapolation, not a measurement of this M: the rule stands
+    top = gemm._SM90_STATIC_M_MAX
+    key = gemm.sm90_schedule_key(top, N, K // 8, 8, torch.bfloat16, torch.float32)
+    calls = _planned_picker(monkeypatch, gemm, {key: "split1"})
+    x, w, out = _shape(top + 4096, N, K, True)
+    assert gemm._pick_schedule(x, w, out, K // 8, 8, torch.float32) == "sm90seg" and calls == []
+    x, w, out = _shape(top, N, K, True)                       # inside the table, timed at 6144: the row
+    assert gemm._pick_schedule(x, w, out, K // 8, 8, torch.float32) == "split1"
+
+
+def test_the_fp32_node_rule_yields_alike_from_its_own_first_m(gemm, monkeypatch):
+    """Four local leaves: the node rule starts at M 1152 (``ops.large_node_from``), so the (1024, 2048] row, timed at
+    1536, measured its plan; with two leaves it starts at 2048 and that row did not."""
+    N, K4, K2 = 5120, 4 * 768, 2 * 768
+    k4 = gemm.sm90_schedule_key(2048, N, 768, 4, torch.float32, torch.float32)
+    k2 = gemm.sm90_schedule_key(2048, N, 768, 2, torch.float32, torch.float32)
+    assert gemm._sm90_plan_first(4, False) <= 1536 < gemm._sm90_plan_first(2, False)
+    calls = _planned_picker(monkeypatch, gemm, {k4: "fused", k2: "fused"})
+    x, w, out = _shape(2048, N, K4, False)
+    assert gemm._sm90_plan_covers(2048, N, K4, 4, False)
+    assert gemm._pick_schedule(x, w, out, 768, 4, torch.float32) == "fused"
+    x, w, out = _shape(2048, N, K2, False)
+    assert gemm._sm90_plan_covers(2048, N, K2, 2, False)
+    assert gemm._pick_schedule(x, w, out, 768, 2, torch.float32) == "sm90seg"
+    assert calls == [("admit", ("sm90seg", "fused"))]
+
+
+def test_the_yield_memo_follows_the_table_in_use_and_the_tuner_times_where_the_picker_assumes(gemm, monkeypatch):
+    N, K = 5120, 17408
+    key = gemm.sm90_schedule_key(4096, N, K // 8, 8, torch.bfloat16, torch.float32)
+    _planned_picker(monkeypatch, gemm, {key: "split1"})
+    assert gemm._sm90_plan_yields(3072, N, K, 8, True) and (3072, N, K, 8, True) in gemm._PLAN_YIELDS[1]
+    monkeypatch.setattr(gemm, "_sm90_table", lambda: {})      # another table object: the memo is not reused
+    assert not gemm._sm90_plan_yields(3072, N, K, 8, True)
+    src = pathlib.Path(gemm.__file__).with_name("tune_sm90_schedules.py").read_text()
+    assert "return pg.sm90_table_timed_rows(mb)" in src and "M = bucket_rows(mb)" in src
+
+
+def test_the_in_tree_table_and_the_plan_rule_never_disagree_silently(gemm, monkeypatch):
+    """Every in-tree row whose bucket the rule covers: either it names the producer, or the picker hands the bucket
+    to the row. (Before: the rule answered first and such a row was dead -- the 27B down_proj TP1 M 3072 bucket ran
+    the producer 2-4% slower than the tabled split1.)"""
+    monkeypatch.setattr(gemm, "_SM90_TABLE", [])
+    monkeypatch.setattr(gemm, "_PLAN_YIELDS", [None, {}])
+    rows = gemm._sm90_table()
+    assert rows
+    dead = []
+    for key, pick in rows.items():
+        mb, N, leaf_k, m, od, ld = key.split(",")
+        mb, N, leaf_k, m, root = int(mb), int(N), int(leaf_k), int(m), od == "bf16"
+        if ld != "f32" or (root and m != 8):
+            continue
+        M = gemm.sm90_table_timed_rows(mb)
+        out = torch.empty(1, 1, dtype=torch.bfloat16 if root else torch.float32)
+        if gemm._sm90_plan_covers(M, N, leaf_k * m, m, root) and pick != "sm90seg":
+            if gemm._sm90seg_planned(M, N, leaf_k * m, m, out, torch.float32):
+                dead.append(key)
+    assert not dead, dead

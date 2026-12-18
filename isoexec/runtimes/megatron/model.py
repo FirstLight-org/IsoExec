@@ -34,6 +34,7 @@ from ._binding import (
     bind_trainer_ops,
     placement_from_groups,
     set_expert_parallel_attributes,
+    set_mlp_chunks,
     set_partial_gradient_sums,
     set_sequence_parallel_attributes,
     set_tensor_parallel_attributes,
@@ -95,7 +96,8 @@ class MegatronModel(MegatronModule):
             ``pg_collection``, BF16 parameters, and CUDA graphs disabled. CP
             greater than one shards each packed batch: contiguously at any degree
             when every component has a contiguous CP form (``cp_layout``), else
-            zigzag at CP=2 (#190's sm100 path). Either way every rank's forward
+            zigzag at CP=2 or 4 (#190's sm100 path, where a definition captured
+            for training is refused at CP=4). Either way every rank's forward
             rows equal CP=1 bit for bit. SP requires TP greater than one. EP greater than
             one requires MoE layers and holds whole experts (ETP=1).
             Full uniform recompute checkpoints complete authored decoder layers,
@@ -200,8 +202,9 @@ class MegatronModel(MegatronModule):
         placement = (placement_from_groups(pg_collection, sp=sp, has_moe=has_moe)
                      if has_moe or cp > 1 or bound else None)
         self.placement = placement
-        # Expert tensors split over ETP, which is TP at EP=1 and one at EP>1.
+        # Expert tensors split over ETP: TP at EP=1; Megatron's expert-tensor group (1 or more) at EP>1.
         self._etp_size = tp_size if placement is None else placement.etp.size
+        self._etp_rank = pg_collection.tp.rank() if placement is None else placement.etp.rank
         shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer", etp_size=self._etp_size)
         set_local_dims(self.graph_module, tp_size=tp_size)
         set_head_output_shape(self.graph_module)
@@ -211,15 +214,23 @@ class MegatronModel(MegatronModule):
         self._cp = cp
         #: The CP row layout this model binds and verl must shard with (``None`` at CP=1).
         self.cp_layout = None
+        #: The multiple every contiguous shard cut must fall at inside a sequence (``cp_cut_alignment``; CPR GDN:
+        #: 64). verl pads with it (``integrations/verl/thd.contiguous_thd``).
+        self.cp_cut_align = 1
         if cp > 1:
-            from isoexec.runtimes.context_parallel import select_cp_layout
+            from isoexec.runtimes.context_parallel import cp_cut_alignment, select_cp_layout
 
             # A host that shards its own rows (SkyRL: zigzag) states the layout; otherwise the model picks.
-            self.cp_layout = select_cp_layout(self.graph_module, cp=cp, required=cp_layout)
+            self.cp_layout = select_cp_layout(self.graph_module, cp=cp, required=cp_layout,
+                                              training=self.graph_module.training)
+            if self.cp_layout == "contiguous":
+                self.cp_cut_align = cp_cut_alignment(self.graph_module)
         cp_bind_group = pg_collection.cp if self.cp_layout == "contiguous" else None
         # TODO(jiangjiawei1103): Review binding details.
         bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement,
                          cp_layout=self.cp_layout or "contiguous")
+        # Megatron's mlp_chunks_for_training, run by the components themselves (exactly that many chunks per call)
+        self.mlp_chunks = set_mlp_chunks(self.graph_module, getattr(config, "mlp_chunks_for_training", 1) or 1)
         if cp_bind_group is not None:
             from isoexec.runtimes.context_parallel import dist_transport_factory
 
@@ -248,8 +259,10 @@ class MegatronModel(MegatronModule):
         self._host_buffers, self._host_buffer_names = node_shared_host_buffers(
             self.graph_module, host_resident, checkpoint=checkpoint_path, pg_collection=pg_collection)
         lap("model_init.host_segment")
-        if tp_size > 1:
+        if tp_size > 1 or self._etp_size > 1:
+            # At TP=1 with ETP>1 only the expert shards split; marking the dense tensors too is inert at TP=1.
             set_tensor_parallel_attributes(self.graph_module)
+        if tp_size > 1:
             self.partial_gradient_sums = tuple(set_partial_gradient_sums(self.graph_module, pg_collection.tp))
         else:
             self.partial_gradient_sums = ()
@@ -405,13 +418,11 @@ class MegatronModel(MegatronModule):
         with context:
             if self.__dict__.get("_first_forward_timed"):
                 return self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
-            from isoexec.core import load_timers
-
-            if load_timers.sm90_untimed():    # SM90 keeps main's forward: no timed first forward
-                return self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
             # The process's first forward (lazy kernel loads and JIT included) is a cold-start component; one
             # device synchronisation closes it.
             self.__dict__["_first_forward_timed"] = True
+            from isoexec.core import load_timers
+
             with load_timers.phase("trainer.first_forward"):
                 out = self._forward_graph(input_ids, seq, packed_seq_params, incoming, tokens, tp)
                 if torch.cuda.is_initialized():
@@ -463,6 +474,10 @@ class MegatronModel(MegatronModule):
         if rows != plan.local:
             raise ValueError(f"context parallelism: this rank holds {rows} rows, the contiguous layout of "
                              f"{plan.total} packed rows over cp={plan.cp} gives {plan.local}")
+        if self.cp_cut_align > 1:
+            from isoexec.ops.gdn.cp import require_aligned_cuts
+
+            require_aligned_cuts(plan, self.cp_cut_align, site="MegatronModel.forward")
         device = input_ids.device if input_ids is not None else incoming.device
         local = plan.device_tensors(device)["local_cu"]
         register_plan(local, plan)
@@ -493,7 +508,7 @@ class MegatronModel(MegatronModule):
         logical_names = load_weights(self.graph_module, weights, source=self.source, hf_config=self.hf_config,
                                      tp_size=tp.size(), tp_rank=tp.rank(), side="trainer",
                                      remote=self._remote_parameters | shared, aliases=self._parameter_aliases,
-                                     etp_size=self._etp_size)
+                                     etp_size=self._etp_size, etp_rank=self._etp_rank)
         # Collective: the leader publishes the copy, every rank verifies, registers it in pieces and maps it.
         if host is not None and not host.ready:
             from isoexec.core import load_timers

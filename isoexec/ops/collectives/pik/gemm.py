@@ -11,6 +11,9 @@ block sizes, warps, stages, and grid order do not perturb the K-order.
 
 from __future__ import annotations
 
+import functools
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -222,6 +225,12 @@ def _dispatch(x, w, out, leaf_k: int, m_leaves: int, sched: str, leaf_dtype=torc
         node_dtype = sm90_node_dtype(m_leaves, leaf_dtype)
         if out.dtype == node_dtype:
             return sm90.leaf_node(x, w, leaf_k, out, leaf_dtype=leaf_dtype)
+        if (out.dtype == torch.bfloat16 and leaf_dtype == torch.float32 and out.is_contiguous()
+                and sm90.choose_root_config(M, N, m_leaves, x.shape[1]) is not None):
+            # TP1 with the whole tree local: the producer stores the bf16 root itself -- the onchip fold rounds
+            # it in its epilogue, or the combine kernel does after a split -- one fp32 -> bf16 RNE of the same
+            # fp32 root the node + copy below rounds, without the fp32 node or the copy.
+            return sm90.leaf_root(x, w, leaf_k, out)
         # The caller holds the ROOT in another dtype (TP1: the whole tree is local and pik/linear.py hands a
         # bf16 root). The producer writes its node where it must, in its own dtype, and the root is rounded
         # once into the caller's buffer: one fp32 -> bf16 RNE, the rounding every other schedule applies
@@ -368,6 +377,25 @@ def sm90_node_dtype(m_leaves: int, leaf_dtype) -> torch.dtype:
     return torch.bfloat16 if (m_leaves == 1 and leaf_dtype == torch.bfloat16) else torch.float32
 
 
+#: Where the sm90 producer's static decode-node plan is served without a race (measured on H100 at the RL
+#: row-parallel sites: there it is at least as fast as every admitted Triton schedule). Outside it -- larger M,
+#: or leaves narrower than this (the 35B shared-expert fc2 at TP 2/4, leaf_k = 64) -- ``_pick_schedule``'s other
+#: rules decide; all admitted schedules produce the same bits.
+_SM90_STATIC_NODE_M_MAX = 256
+_SM90_STATIC_NODE_MIN_LEAF_K = 256
+
+
+def _sm90_decode_node(M: int, m_leaves: int, leaf_k: int, leaf_dtype, out_dtype) -> bool:
+    """FP32 leaves, an FP32 node (a rank's wire plane), m in (2, 4), leaves of whole K blocks at least
+    ``_SM90_STATIC_NODE_MIN_LEAF_K`` wide, M <= ``_SM90_STATIC_NODE_M_MAX``: shapes whose schedule is the sm90
+    producer with its static decode-node plan (``mm_sm90.ops.choose_node_config``)."""
+    from isoexec.ops.mm.mm_sm90 import segments as seg
+
+    return (leaf_dtype == torch.float32 and out_dtype == torch.float32 and m_leaves in (2, 4)
+            and leaf_k % seg.SEGMENT_ALIGN == 0 and leaf_k >= _SM90_STATIC_NODE_MIN_LEAF_K
+            and M <= _SM90_STATIC_NODE_M_MAX)
+
+
 def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
     """The sm90 segment-tree GEMM can produce this leaf tree (Hopper, built, leaf in whole K blocks)."""
     try:
@@ -376,6 +404,94 @@ def _sm90seg_ok(m_leaves: int, leaf_k: int) -> bool:
     except Exception:  # noqa: BLE001
         return False
     return (m_leaves in (1, 2, 4, 8) and leaf_k % seg.EXECUTION_ALIGN == 0 and sm90.available())
+
+
+def _sm90seg_planned(M: int, N: int, k_local: int, m_leaves: int, out: torch.Tensor, leaf_dtype) -> bool:
+    """Whether ``mm_sm90`` has a measured plan for this call that the Triton schedules do not beat, at M >=
+    ``ops.LARGE_M``: the bf16 root of FP32 leaves at TP1 (``ops.choose_root_config``) or an FP32 node -- unless the
+    offline table measured that very plan against the Triton schedules and names one of them
+    (``_sm90_plan_yields``): then the table's row decides, as it does for every M the rule does not cover."""
+    if leaf_dtype != torch.float32 or M == 0 or out.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    bf16_root = out.dtype == torch.bfloat16
+    return (_sm90_plan_covers(M, N, k_local, m_leaves, bf16_root)
+            and not _sm90_plan_yields(M, N, k_local, m_leaves, bf16_root))
+
+
+def _sm90_plan_first(m_leaves: int, bf16_root: bool) -> int:
+    """The first M the producer's measured plans cover (``_sm90_plan_covers``)."""
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    first = getattr(sm90, "LARGE_M", 1 << 62)
+    if not bf16_root and hasattr(sm90, "large_node_from"):
+        first = sm90.large_node_from(m_leaves)
+    return first
+
+
+@functools.lru_cache(maxsize=4096)
+def _sm90_plan_covers(M: int, N: int, k_local: int, m_leaves: int, bf16_root: bool) -> bool:
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    if M < _sm90_plan_first(m_leaves, bf16_root):
+        return False  # below it the measured race stands (sm90seg runs its own faster plans inside it)
+    if bf16_root:
+        return getattr(sm90, "choose_root_config", lambda *a: None)(M, N, m_leaves, k_local) is not None
+    return sm90._large_node_plan(M, N, m_leaves, k_local // m_leaves) is not None
+
+
+def sm90_table_timed_rows(mb: int) -> int:
+    """The M a table bucket is timed at (``tune_sm90_schedules`` measures every row there). Up to 1024 the bucket
+    bound itself (decode / mixed-batch sizes); above it the bucket ``(mb/2, mb]`` holds chunked-prefill and trainer
+    token counts spread over the whole range, so it is timed at 3/4 of its bound (1536 for the 1025..2048 bucket),
+    inside the range rather than at its edge -- at M >= ``mm_sm90.ops.LARGE_M`` the producer switches plan, and the
+    bound 2048 would time the plan 1025..2047 never runs."""
+    return mb if mb <= 1024 else (3 * mb) // 4
+
+
+#: [the table the memo below was computed from, {(M, N, k_local, m_leaves, bf16_root): the table outranks the rule}]
+_PLAN_YIELDS: list = [None, {}]
+
+
+def _sm90_plan_yields(M: int, N: int, k_local: int, m_leaves: int, bf16_root: bool) -> bool:
+    """Whether the offline table outranks the producer's rule for a call the rule covers: the call's bucket has a
+    row, the row was timed at an M inside the rule's range -- so it raced the plan the rule would run against every
+    Triton schedule, on this tree's kernels -- and it names a Triton schedule. The row then decides for the bucket
+    through the table path of ``_pick_schedule`` (admitted bit for bit against the producer, counted, the producer
+    inside a capture). Above the table (``_SM90_STATIC_M_MAX``) and wherever the row was timed below the rule's
+    range, the rule stands: there the table never measured the plan. A pure function of the shape and the in-tree
+    table, so every process decides alike. Memoized per shape for the table in use (one dict lookup per call)."""
+    table = _sm90_table()
+    if _PLAN_YIELDS[0] is not table:
+        _PLAN_YIELDS[0], _PLAN_YIELDS[1] = table, {}
+    memo = _PLAN_YIELDS[1]
+    k = (M, N, k_local, m_leaves, bf16_root)
+    hit = memo.get(k)
+    if hit is None:
+        mb = _sched_key(M, N, 0, m_leaves)[0]
+        hit = False
+        if mb <= _SM90_STATIC_M_MAX and sm90_table_timed_rows(mb) >= _sm90_plan_first(m_leaves, bf16_root):
+            row = table.get(sm90_schedule_key(mb, N, k_local // m_leaves, m_leaves,
+                                              torch.bfloat16 if bf16_root else torch.float32, torch.float32))
+            hit = row is not None and row != "sm90seg"
+        memo[k] = hit
+    return hit
+
+
+def _sm90seg_why(m_leaves: int, leaf_k: int) -> str:
+    """Why ``_sm90seg_ok`` is False, for the log (it answers silently by design)."""
+    try:
+        from isoexec.ops.mm.mm_sm90 import ops as sm90
+        from isoexec.ops.mm.mm_sm90 import segments as seg
+
+        if m_leaves not in (1, 2, 4, 8):
+            return f"m={m_leaves} local leaves, the producer takes 1, 2, 4 or 8"
+        if leaf_k % seg.EXECUTION_ALIGN:
+            return f"leaf_k={leaf_k} is not a multiple of {seg.EXECUTION_ALIGN}"
+        sm90.require_sm90()
+        sm90.config_ids()
+    except Exception as e:  # noqa: BLE001 -- the reason is the answer
+        return f"extension unavailable: {type(e).__name__}: {e}"[:300]
+    return "available"
 
 
 def _on_sm100() -> bool:
@@ -611,6 +727,7 @@ def _bench_schedules(x, w, out, leaf_k: int, m_leaves: int, cands: list[str], le
     """Wall-clock pick among candidate schedules. Every candidate here has already been admitted by
     `_admit_schedules`, so this decides speed only -- it never decides correctness."""
     best, best_t = None, float("inf")
+    failed = {}
     for s in cands:
         try:
             t = triton.testing.do_bench(
@@ -619,27 +736,115 @@ def _bench_schedules(x, w, out, leaf_k: int, m_leaves: int, cands: list[str], le
                 rep=20,
                 quantiles=(0.5,),
             )
-        except Exception:  # noqa: BLE001 -- a schedule may not support this shape
+        except Exception as e:  # noqa: BLE001 -- admitted a moment ago: a failure while timed is said, not skipped
+            failed[s] = f"{type(e).__name__}: {e}"[:200]
             continue
         if t < best_t:
             best, best_t = s, t
+    if failed:
+        print(f"[ISOEXEC-PIK] WARNING: admitted schedule(s) raised while raced at (M={x.shape[0]}, N={w.shape[0]}, "
+              f"leaf_k={leaf_k}, m={m_leaves}): {failed}; picked {best or cands[0]!r} from the rest.", flush=True)
     # Never fall back to a schedule that is not in `cands`: at a narrow leaf "splitk" is exactly the
     # zero-trip kernel `_sched_candidates` refused to offer, and it would win any wall-clock bench.
     return best or cands[0]
 
 
+#: M range whose Hopper schedule is the static table: decode / mixed batches, chunked prefill up to the engine's
+#: max_num_batched_tokens (8192 in the RL cells) and trainer micro-batch token counts. Above it the top bucket's
+#: row decides; wherever the table has no admitted entry the schedule is the sm90 producer (logged,
+#: ``SCHED_COUNTS``); on Hopper nothing is ever raced at bind time.
+_SM90_STATIC_M_MAX = 8192
+
+_SM90_TABLE_PATH = __import__("pathlib").Path(__file__).resolve().parent / "sm90_schedules.json"
+
+
+def _dtype_tag(dt) -> str:
+    return {torch.float32: "f32", torch.bfloat16: "bf16"}.get(dt, str(dt))
+
+
+def sm90_schedule_key(mb: int, N: int, leaf_k: int, m_leaves: int, out_dtype, leaf_dtype) -> str:
+    """Key of ``sm90_schedules.json``: (power-of-two M bucket, N, leaf_k, local leaves, out dtype, leaf dtype)."""
+    return f"{mb},{N},{leaf_k},{m_leaves},{_dtype_tag(out_dtype)},{_dtype_tag(leaf_dtype)}"
+
+
+_SM90_TABLE: list = []
+_SM90_TABLE_SCHEMA = "isoexec_pik_sm90_schedules_v1"
+#: Opt-in to the wall-clock race among admitted schedules where no static rule decides (non-Hopper devices,
+#: Hopper shapes the sm90 producer cannot serve). Off by default: the region contract forbids bind-time
+#: autotuning, so without it the pick is the first admitted candidate in ``_sched_candidates`` order.
+ENV_SCHED_RACE = "ISOEXEC_PIK_SCHED_RACE"
+#: How each pick was decided (process-local census; every decision below is a pure function of the shape, the
+#: device's arch and the in-tree table, so it is the same on every rank and in every process).
+SCHED_COUNTS = {"table": 0, "sm90seg_no_entry": 0, "above_table": 0, "sm90seg_capture": 0,
+                "sm90seg_unadmitted": 0, "first_admitted": 0, "hopper_no_sm90seg": 0, "raced": 0}
+_SCHED_SAID: set = set()
+
+
+def _say_once(tag, msg: str, warn: bool = False) -> None:
+    if tag in _SCHED_SAID:
+        return
+    _SCHED_SAID.add(tag)
+    import logging
+
+    print(msg, flush=True)
+    (logging.getLogger(__name__).warning if warn else logging.getLogger(__name__).info)(msg)
+
+
+def _sm90_table() -> dict:
+    """The offline Hopper table's picks, {key: schedule}. A missing, unreadable or foreign table is reported (once,
+    as a warning) and reads as empty: every Hopper pick is then the sm90 producer -- the admission reference, so
+    the same bits -- and the census counts each such pick as ``sm90seg_no_entry``."""
+    if not _SM90_TABLE:
+        import json
+
+        rows = {}
+        why = None
+        if not _SM90_TABLE_PATH.is_file():
+            why = "missing"
+        else:
+            try:
+                data = json.loads(_SM90_TABLE_PATH.read_text())
+                if data.get("schema") != _SM90_TABLE_SCHEMA:
+                    why = f"schema {data.get('schema')!r}, expected {_SM90_TABLE_SCHEMA!r}"
+                else:
+                    rows = {k: v[0] for k, v in data.get("rows", {}).items()}
+            except (OSError, ValueError, TypeError, KeyError, IndexError) as e:
+                why = f"unreadable ({type(e).__name__}: {e})"
+        if why is not None:
+            _say_once(("table",), f"[ISOEXEC-PIK] WARNING: Hopper schedule table {_SM90_TABLE_PATH} is {why}: every "
+                      "Hopper pik schedule is the sm90 producer (same bits; slower where the table would pick a "
+                      "Triton schedule).", warn=True)
+        _SM90_TABLE.append(rows)
+    return _SM90_TABLE[0]
+
+
+def _capturing(device) -> bool:
+    """Whether the current stream is capturing a CUDA graph (False off CUDA)."""
+    return device.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _is_sm90(device) -> bool:
+    return (device.type == "cuda" and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device)[0] == 9)
+
+
 def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> str:
-    """Pick a schedule for this shape bucket by timing the candidates once, then cache the winner.
+    """The schedule of this shape bucket, decided at its first call and cached.
+
+    On Hopper and Blackwell the pick is a fixed function of the shape (the sm100 producers; on Hopper the sm90
+    producer's static rules, then ``sm90_schedules.json`` -- its top bucket's row above ``_SM90_STATIC_M_MAX`` --
+    and the sm90 producer wherever the table has no admitted row):
+    nothing is timed at bind time, every fallback is logged and counted (``SCHED_COUNTS``), and every process
+    lands on the same schedule. Elsewhere the first admitted candidate runs; the wall-clock race among admitted
+    candidates (``_bench_schedules``) runs only when declared, ``ISOEXEC_PIK_SCHED_RACE=1``.
 
     All schedules realize the same combine tree by construction; whether they are also bitwise identical
     across backends (the sm90 segment-tree leaf vs Triton ``tl.dot`` chain) is a property of the (arch,
-    toolchain) pair -- and `_admit_schedules` measures it, bit for bit, before anything is timed.
-    Because the pick is per process, the trainer and the engine may land on different schedules, which is safe
-    only while that cross-backend equality holds.
+    toolchain) pair -- and `_admit_schedules` measures it, bit for bit, before a Triton schedule is used.
 
-    Which one wins is shape-dependent: m == 1 is a single GEMM; decode M favours the sm90 producer; small
-    leaf_k with big M favours the fused Triton kernel, which keeps the tree in TMEM and touches no workspace;
-    small M favours split-K, whose leaf parallelism fills the machine.
+    Which one is fastest is shape-dependent (the offline table records it): m == 1 is a single GEMM; decode M
+    favours the sm90 producer; small leaf_k with big M favours the fused Triton kernel, which keeps the tree in
+    TMEM and touches no workspace; small M favours split-K, whose leaf parallelism fills the machine.
     """
 
     if _on_sm100():
@@ -665,6 +870,12 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
         out.dtype,
         leaf_dtype,
     )
+    if _sm90seg_planned(x.shape[0], w.shape[0], x.shape[1], m_leaves, out, leaf_dtype) and _sm90seg_ok(m_leaves, leaf_k):
+        # A measured sm90 plan covers this exact call (the TP1 bf16 root, or an FP32 node at M >= LARGE_M) and the
+        # offline table does not name a Triton schedule that beat it (_sm90_plan_yields): nothing to time, and the
+        # choice reads M, N, K and the in-tree table only, so every process picks the same schedule. Not cached: the
+        # cache is keyed by an M bucket that also holds sizes this rule does not cover.
+        return "sm90seg"
     hit = _SCHED_CACHE.get(key)
     if hit is not None:
         return hit
@@ -673,13 +884,87 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     if m_leaves == 1 and "sm90seg" in cands:
         # Degenerates to one plain GEMM; nothing to measure, and the sm90 producer IS the reference.
         best = "sm90seg"
+    elif "sm90seg" in cands and _sm90_decode_node(x.shape[0], m_leaves, leaf_k, leaf_dtype, out.dtype):
+        # Decode/small M on Hopper with an FP32 node: the sm90 producer serves it from a static per-shape plan
+        # (mm_sm90.ops.choose_node_config), so the schedule is fixed -- no wall-clock race at bind time, and
+        # the same backend in every process.
+        best = "sm90seg"
+    elif "sm90seg" in cands and _is_sm90(x.device):
+        # Hopper: the schedule is a fixed function of the shape -- the offline table (``sm90_schedules.json``; above
+        # ``_SM90_STATIC_M_MAX`` its top row), the sm90 producer where it has no row -- never a wall-clock race at
+        # bind time (the region contract forbids bind-time autotuning even among bit-identical candidates). Only the
+        # schedule the table names is admitted, against the sm90 producer: admitting every Triton candidate would run
+        # each one once, i.e. run Triton's own autotuner over its whole config space (do_bench, 25 + 100 ms per
+        # config, an L2-flush fill per rep) for schedules the table does not pick -- ~5 s per new M bucket per
+        # site, in every process, inside serving and scoring. An unadmitted or absent table
+        # entry resolves to the sm90 producer, which is the admission reference itself.
+        # Above the table its top bucket's row stands for every larger M (trainer micro-batches reach 16K-20K rows):
+        # the ranking of the schedules is stable there, and the sm90 producer is 2-3x slower
+        # than the tabled Triton pick at the 35B fc2 / o_proj sites. Still a fixed function of the shape; the
+        # schedule is admitted bit for bit at this bucket like any tabled pick.
+        tkey = sm90_schedule_key(min(key[0], _SM90_STATIC_M_MAX), w.shape[0], leaf_k, m_leaves, out.dtype, leaf_dtype)
+        hit = _sm90_table().get(tkey)
+        if key[0] > _SM90_STATIC_M_MAX:
+            SCHED_COUNTS["above_table"] += 1
+            _say_once(("above", key[0], tkey), f"[ISOEXEC-PIK] pik schedule: M bucket {key[0]} is above the Hopper "
+                      f"table (M <= {_SM90_STATIC_M_MAX}): its top row {tkey} decides "
+                      f"({hit!r}; static rule, no timing).")
+        if hit is None or hit not in cands:
+            best = "sm90seg"
+            SCHED_COUNTS["sm90seg_no_entry"] += 1
+            _say_once(("noentry", tkey), f"[ISOEXEC-PIK] WARNING: pik schedule {tkey}: no Hopper table entry"
+                      + (f" (table names {hit!r}, not a candidate here)" if hit is not None else "")
+                      + ": the sm90 producer (same bits; tabulate it with tune_sm90_schedules).", warn=True)
+        elif hit == "sm90seg":
+            best = "sm90seg"
+            SCHED_COUNTS["table"] += 1
+        elif _capturing(x.device):
+            # Admitting the tabled Triton schedule compares bits on the host, which a capture forbids. The sm90
+            # producer IS the admission reference: same bits, and nothing is cached, so the first eager call of
+            # this bucket still admits and takes the table's pick.
+            SCHED_COUNTS["sm90seg_capture"] += 1
+            _say_once(("capture", tkey), f"[ISOEXEC-PIK] pik schedule {tkey}: first seen inside a CUDA graph "
+                      f"capture; the tabled {hit!r} needs an eager admission, so the capture runs the sm90 producer "
+                      "(same bits).")
+            return "sm90seg"
+        else:
+            admitted = _admit_schedules(x, w, out, leaf_k, m_leaves, ["sm90seg", hit], leaf_dtype)
+            best = hit if hit in admitted else "sm90seg"
+            SCHED_COUNTS["table" if best == hit else "sm90seg_unadmitted"] += 1
+            if best != hit:
+                _say_once(("unadmitted", tkey), f"[ISOEXEC-PIK] WARNING: pik schedule {tkey}: the tabled {hit!r} is "
+                          "not bit-equal to the sm90 producer on this shape (REJECTED above): the sm90 producer "
+                          "runs. The table row is stale for this build.", warn=True)
     else:
-        # Correctness first, speed second: a candidate that does not compute the reference's answer is
-        # not a slower candidate, it is not a candidate. See `_admit_schedules`.
+        # No static rule (a non-Hopper device, or a Hopper shape the sm90 producer cannot serve). Correctness
+        # first, speed second: a candidate that does not compute the reference's answer is not a slower
+        # candidate, it is not a candidate. See `_admit_schedules`.
+        if _capturing(x.device):
+            raise RuntimeError(
+                f"pik: schedule for (M={x.shape[0]}, N={w.shape[0]}, leaf_k={leaf_k}, m={m_leaves}) first requested "
+                "inside a CUDA graph capture, where its candidates cannot be admitted (a host-side bit compare). "
+                "Run one eager call of this shape before capturing.")
+        if _is_sm90(x.device):
+            # A Hopper device whose peers run the sm90 producer for this shape: a rank that lost the extension
+            # (``mm_sm90.ops.available`` never raises) would otherwise drift to a Triton schedule with one quiet
+            # line. Triton schedules are admitted against the eager leaf tree at rtol here, not bit for bit.
+            SCHED_COUNTS["hopper_no_sm90seg"] += 1
+            _say_once(("nosm90", key[1:4]), f"[ISOEXEC-PIK] WARNING: pik schedule {key[:4]} on Hopper {x.device}: the "
+                      f"sm90 producer cannot serve this leaf tree ({_sm90seg_why(m_leaves, leaf_k)}); a Triton "
+                      f"schedule runs, admitted against the eager leaf tree at rtol {_ADMIT_RTOL}, not bit for bit. "
+                      "Every rank and both runtimes must see the same build.", warn=True)
         cands = _admit_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
-        # The sm90 segment-tree producer competes like any other admitted schedule: admission has made
-        # every survivor bit-equal, so the race decides speed only.
-        best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
+        if os.environ.get(ENV_SCHED_RACE, "").strip() == "1":
+            # Declared: admission has made every survivor agree with the reference, so the race decides speed only.
+            best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
+            SCHED_COUNTS["raced"] += 1
+            _say_once(("race", key[:4]), f"[ISOEXEC-PIK] pik schedule {key[:4]}: wall-clock race "
+                      f"({ENV_SCHED_RACE}=1) picked {best!r} of {cands}.")
+        else:
+            best = cands[0]
+            SCHED_COUNTS["first_admitted"] += 1
+            _say_once(("first", key[:4]), f"[ISOEXEC-PIK] pik schedule {key[:4]} on {x.device}: no static rule; "
+                      f"the first admitted candidate {best!r} of {cands} (no timing; {ENV_SCHED_RACE}=1 races them).")
 
     _SCHED_CACHE[key] = best
     return best
@@ -725,6 +1010,29 @@ def ti_gemm(
     _BF16_LEAVES[0] = plan.bf16_leaves
     sched = schedule or _pick_schedule(x, w, out, leaf_k, m_leaves, plan.leaf_dtype)
     return _dispatch(x, w, out, leaf_k, m_leaves, sched, plan.leaf_dtype)
+
+
+def node_launch_for(x, w, out, *, plan: ReductionPlan, tp_size: int):
+    """What ``ti_gemm`` settled on for this call's FP32 node: the one sm90 launch, for ``run_node_launch``, or the
+    schedule's name (``ti_gemm(schedule=...)``) when another schedule or a two-launch plan serves the shape. Pure in
+    the shapes, dtypes and strides once the schedule of the shape is decided (call it after ``ti_gemm``, outside a
+    capture). None: not an FP32 node on Hopper."""
+    if plan.leaf_dtype != torch.float32 or out.dtype != torch.float32 or x.shape[0] == 0 or not _is_sm90(x.device):
+        return None
+    k_local, m = x.shape[1], plan.leaves_per_rank(tp_size)
+    sched = _pick_schedule(x, w, out, k_local // m, m, plan.leaf_dtype)
+    if sched != "sm90seg":
+        return sched
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    launch = sm90.node_launch(x.shape[0], w.shape[0], m, k_local, plan.leaf_dtype)
+    return sched if launch is None else (*launch, sm90.stash_for(sm90.config_names()[launch[0]], x.device))
+
+
+def run_node_launch(launch, x, w, out) -> None:
+    from isoexec.ops.mm.mm_sm90 import ops as sm90
+
+    sm90.run_node(launch, x, w, out)
 
 
 # bf16-leaf wire for the owner all-reduce: the m leaves themselves, not their fold. On Hopper one launch of the

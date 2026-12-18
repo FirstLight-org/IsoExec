@@ -6,13 +6,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from isoexec.core.arch import live_device_arch
 from isoexec.models.glm5_3_flash import layers
 from isoexec.ops.mm.mm_sm100 import segments
 from isoexec.ops.norms.norms_sm100 import schedule as norms
 from isoexec.ops.residual.mhc_sm100 import ops, policy_split, reference
 from isoexec.ops.residual.mhc_sm100.tests._data import HC_EPS, ITERS, RMS_EPS, make
 
-gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="SM100 GPU")
+gpu = pytest.mark.skipif(live_device_arch() != "sm100", reason="SM100 GPU")
 geom = SimpleNamespace(rms_norm_eps=RMS_EPS, hc_eps=HC_EPS, hc_sinkhorn_iters=ITERS)
 kw = dict(rms_eps=RMS_EPS, eps=HC_EPS, iters=ITERS, stats=True)
 
@@ -112,7 +113,7 @@ def test_true_gradients_and_current_weight():
         bitwise(-old, new)
 
 
-@gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU")
 def test_zero_rows():
     x, w = data(0)
     args = [p.requires_grad_() for p in (x, w.fn, w.base, w.scale)]

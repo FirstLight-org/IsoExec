@@ -37,7 +37,8 @@ import torch
 MODEL = os.environ.get("ISOEXEC_TEST_GDN_MODEL_PATH", "")
 
 pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU"),
+    # (``is_available`` would make CUDA unusable in the workers that vLLM forks from the child process below)
+    pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a GPU"),
     pytest.mark.skipif(not (Path(MODEL) / "config.json").is_file(),
                        reason="set ISOEXEC_TEST_GDN_MODEL_PATH to a Qwen3.5/3.6 GDN checkpoint"),
 ]
@@ -71,6 +72,20 @@ def _row(output) -> dict:
     return {"ids": list(c.token_ids), "lp": [_bits(d[t].logprob) for t, d in zip(c.token_ids, c.logprobs)]}
 
 
+def _checkpoint_bytes(raw: dict) -> int:
+    """Bytes of one boundary checkpoint at TP1 (docs/gdn-modes.md): every GDN layer's records and conv window."""
+    import importlib
+
+    from isoexec.core.arch import ARCH
+
+    c = raw.get("text_config", raw)
+    record = importlib.import_module(f"isoexec.ops.gdn.gdn_cpr_{ARCH}.engine_state").boundary_bytes()
+    heads = c["linear_num_value_heads"]
+    channels = 2 * c["linear_num_key_heads"] * c["linear_key_head_dim"] + heads * c["linear_value_head_dim"]
+    window = channels * (c["linear_conv_kernel_dim"] - 1) * 2
+    return c["layer_types"].count("linear_attention") * (heads * record + window)
+
+
 def _build(case: dict):
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     os.environ["ISOEXEC_GDN_KERNEL"] = "cpr"
@@ -85,6 +100,9 @@ def _build(case: dict):
     from isoexec.runtimes.vllm.registration import register_native
 
     raw = json.loads(Path(MODEL, "config.json").read_text())
+    if "budget_entries" in case:
+        # The store takes its budget when the model is built (a slab on sm90), so it is set as a user sets it.
+        os.environ["ISOEXEC_GDN_CPR_APC_MB"] = repr(case["budget_entries"] * _checkpoint_bytes(raw) / 2**20)
     kw = dict(max_model_len=4096, max_num_seqs=case.get("max_num_seqs", 64),
               kv_cache_memory_bytes=int(case.get("kv_gib", 4) * 2**30),
               max_num_batched_tokens=case.get("max_num_batched_tokens", 4096),
@@ -104,23 +122,10 @@ def _build(case: dict):
 def _generate(case: dict) -> dict:
     from vllm import SamplingParams
 
+    from isoexec.ops.gdn.shared import gdn_cpr_state
     from isoexec.runtimes.vllm import cpr_apc
 
     llm = _build(case)
-    store = None
-    if "budget_entries" in case:
-        from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_APC_ON_STORE, cpr_apc_store
-
-        store = cpr_apc_store()
-        assert len(store) == 0
-        store.budget = sys.maxsize
-
-        def size_budget(key):
-            # The record format, number of layers and local head count determine one checkpoint's bytes.
-            store.budget = case["budget_entries"] * store.nbytes
-            CPR_APC_ON_STORE.remove(size_budget)
-
-        CPR_APC_ON_STORE.append(size_budget)
     wave1, wave2 = _requests(llm.get_tokenizer().vocab_size)
     params = SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True, logprobs=1)
     rows = [_row(o) for o in llm.generate([{"prompt_token_ids": p} for p in wave1], params, use_tqdm=False)]
@@ -139,6 +144,7 @@ def _generate(case: dict) -> dict:
             llm.collective_rpc(drop)
     rows += [_row(o) for o in llm.generate([{"prompt_token_ids": p} for p in wave2], params, use_tqdm=False)]
     cfg = llm.llm_engine.vllm_config
+    store = gdn_cpr_state.CPR_APC_STORE   # in this process at TP1 only
     return {"rows": rows, "sched": dict(cpr_apc.SCHED_STATS), "sched_wave1": after_wave1,
             "store": store.stats() if store is not None else None,
             "worker": dict(cpr_apc.WORKER_STATS), "async": bool(cfg.scheduler_config.async_scheduling),
@@ -213,6 +219,8 @@ def test_evicted_checkpoints_are_recomputed_not_resumed():
 
 def test_store_eviction_under_a_small_budget_keeps_the_bits():
     got = _run({**V2, "prefix": True, "budget_entries": 4})
+    assert got["store"]["slots"] in (0, 4), f"the slab ignored ISOEXEC_GDN_CPR_APC_MB: {got['store']}"
+    assert got["store"]["entries"] <= 4, got["store"]
     assert got["store"]["evictions"] > 0, got["store"]
     assert got["sched"]["admitted"] > 0, got["sched"]
     _same(_reference(1), got["rows"], "LRU-evicting store vs cold")

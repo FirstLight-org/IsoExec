@@ -1,4 +1,4 @@
-"""Context-parallel forward/backward tests using two CPU Gloo ranks."""
+"""Context-parallel forward/backward tests using two and four CPU Gloo ranks."""
 
 from __future__ import annotations
 
@@ -132,6 +132,99 @@ CLAIMS = (
 @pytest.mark.parametrize("claim", CLAIMS)
 def test_context_parallel_wire(results, claim):
     assert_claim(results, claim, WORLD)
+
+
+WORLD4 = 4
+CU4 = [0, 16, 40, 48]  # padded lengths 16, 24, 8: multiples of 2*cp
+
+
+def _body_cp4(rank: int, world: int, out: dict, init_method: str) -> None:
+    """The cp>2 adjoint: an all-to-all, then the owner's sum in ascending source rank. No collective is shimmed."""
+    import time
+
+    import torch.distributed as dist
+
+    from isoexec.ops.collectives.cp_gather import layout_for, make_cp_attention_core, make_cp_gather
+    from isoexec.ops.collectives.cp_layout import local_to_global
+
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
+    pl = _placement(world, rank, dist.group.WORLD)
+    res: dict = {}
+    total = CU4[-1]
+    cu = torch.tensor(CU4, dtype=torch.int32)
+    mine = local_to_global(CU4, world, rank)
+    layout = layout_for(cu, world, rank)
+    gather = make_cp_gather(pl)
+
+    def fold(parts, order):
+        acc = parts[order[0]].clone()
+        for s in order[1:]:
+            acc = acc + parts[s]
+        return acc
+
+    # (1) the exact group sum of this rank's rows (integer-valued: any order gives it)
+    coeff = torch.arange(1, total * 2 + 1, dtype=torch.float32).reshape(total, 2)
+    local = coeff[mine].clone().requires_grad_(True)
+    (gather(local, layout) * (coeff * float(rank + 1))).sum().backward()
+    res["adjoint_is_the_group_sum_of_own_rows"] = bool(torch.equal(local.grad, (coeff * 10.0)[mine]))
+
+    # (2) the order: contributions of different size, so a sum in another order rounds differently
+    for dtype in (torch.float32, torch.bfloat16):
+        name = str(dtype).removeprefix("torch.")
+        parts = [(torch.randn((total, 5), generator=torch.Generator().manual_seed(r)) * scale).to(dtype)
+                 for r, scale in enumerate((1.0, 30.0, 0.25, 7.0))]
+        stream = torch.randn((total, 5), generator=torch.Generator().manual_seed(9)).to(dtype)
+
+        def step(delay: float, stream=stream, parts=parts):
+            leaf = stream[mine].clone().requires_grad_(True)
+            y = gather(leaf, layout)
+            time.sleep(delay)
+            y.backward(parts[rank])
+            return y.detach(), leaf.grad
+
+        y, grad = step(0.0)
+        ascending, descending = (fold(parts, order)[mine] for order in (range(world), range(world)[::-1]))
+        res[f"forward_is_the_global_stream_{name}"] = bool(torch.equal(y, stream))
+        res[f"adjoint_sums_in_ascending_rank_order_{name}"] = bool(torch.equal(grad, ascending))
+        res[f"the_order_is_visible_in_the_bits_{name}"] = not torch.equal(ascending, descending)
+        # arrival order must not show: the ranks enter the backward in both orders
+        late = [step(0.05 * rank)[1], step(0.05 * (world - 1 - rank))[1]]
+        res[f"adjoint_bits_are_repeatable_{name}"] = all(torch.equal(grad, g) for g in late)
+
+    # (3) the wrapped attention core against the CP=1 call
+    gen = torch.Generator().manual_seed(7)
+    full = [torch.randn((total, h, D), dtype=torch.float64, generator=gen) for h in (HQ, HK, HK)]
+    weight = torch.randn((total, HQ, D), dtype=torch.float64, generator=gen)
+    ref_in = [t.clone().requires_grad_(True) for t in full]
+    ref_out = _eager_core(*ref_in, cu, 24, D**-0.5)
+    (ref_out * weight).sum().backward()
+    leaves = [t[mine].clone().requires_grad_(True) for t in full]
+    o = make_cp_attention_core(_eager_core, pl)(*leaves, cu, 24, D**-0.5)
+    (o * weight[mine]).sum().backward()
+    res["kept_rows_are_the_cp1_rows_bitwise"] = bool(torch.equal(o.detach(), ref_out.detach()[mine]))
+    res["gradients_match_cp1"] = all(
+        torch.allclose(t.grad, r.grad[mine], rtol=0, atol=1e-12) for t, r in zip(leaves, ref_in))
+
+    out[rank] = res
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module")
+def results_cp4(tmp_path_factory):
+    return run_world(_body_cp4, world=WORLD4, rendezvous=tmp_path_factory.mktemp("cp-gather-cp4") / "store")
+
+
+@pytest.mark.parametrize("claim", (
+    "adjoint_is_the_group_sum_of_own_rows",
+    *(f"{claim}_{dtype}" for dtype in ("float32", "bfloat16") for claim in (
+        "forward_is_the_global_stream", "adjoint_sums_in_ascending_rank_order", "the_order_is_visible_in_the_bits",
+        "adjoint_bits_are_repeatable")),
+    "kept_rows_are_the_cp1_rows_bitwise",
+    "gradients_match_cp1",
+))
+def test_context_parallel_wire_at_cp4(results_cp4, claim):
+    assert_claim(results_cp4, claim, WORLD4)
 
 
 def test_cp1_and_a_missing_group_refuse_before_any_collective():

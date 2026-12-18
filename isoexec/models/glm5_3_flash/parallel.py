@@ -5,6 +5,7 @@
                          (rank order, adjacent-pair tree: the FP8 kernel's ``ue8m0.tp_merge``)
          ``sum(x)``      rank-ordered FP32 sum of per-rank partial gradients, one rounding (``collectives.ordered_sum``)
          (``leaf_tree(root, tp)``: KDA o_proj completes the adjacent-pair FP32 tree, then rounds once)
+         SP (trainer): ``gather_rows``, ``sum_scatter``, ``merge_bf16_root_scattered`` keep this rank's token chunk
     EP   the transport of ``ops/moe/ep_fixed_order`` (``counts``, ``counts_device``, ``a2a``, ``sum``)
 
 * NCCL: ``DistTp`` / ``ep_fixed_order.DistComm`` over a ``torch.distributed`` group (what the runtimes hand over in
@@ -89,6 +90,32 @@ class DistTp:
 
         return ordered_sum(x, self.group)
 
+    # ---- sequence parallelism: this rank keeps rows [rank T / size, (rank + 1) T / size)
+    def gather_rows(self, x):
+        """Every rank's chunk concatenated in rank order along rows (bytes)."""
+        from isoexec.ops.collectives.tp_bytes import _gather_dim0
+
+        return _gather_dim0(x, self.size, self.group)
+
+    def sum_scatter(self, x):
+        """This rank's rows of ``sum(x)``."""
+        from isoexec.ops.collectives.ordered_sum import ordered_sum_scatter
+
+        sp_rows(x.shape[0], self.size, "sum_scatter")
+        return ordered_sum_scatter(x, self.group)
+
+    def merge_bf16_root_scattered(self, root):
+        """This rank's rows of ``merge_bf16_root(root)``: the same adjacent-pair tree, one rounding."""
+        from isoexec.ops.collectives.pik.allreduce import tree_reduce_scatter
+
+        if self.size not in (1, 2, 4, 8):
+            raise ValueError("KDA subtrees require a power-of-two TP group of at most eight ranks")
+        rows = sp_rows(root.shape[0], self.size, "merge_bf16_root_scattered")
+        node = root.contiguous()
+        if not node.numel():
+            return node.new_empty((rows, *node.shape[1:]), dtype=torch.bfloat16)
+        return tree_reduce_scatter(node, group=self.group).to(torch.bfloat16)
+
 
 class SimTp:
     """A TP group multiplexed on one card: ``world`` is an ``ep_fixed_order.SimWorld`` of the group's size
@@ -115,6 +142,24 @@ class SimTp:
         from isoexec.ops.collectives.ordered_sum import sum_partials
 
         return sum_partials(self.gather(x))
+
+    def gather_rows(self, x):
+        return torch.cat(self.gather(x), 0)
+
+    def _exchange_rows(self, x, what):
+        rows = sp_rows(x.shape[0], self.size, what)
+        x = x.contiguous()
+        return [part.clone() for part in self._comm._exchange(list(x.split(rows, 0)))]
+
+    def sum_scatter(self, x):
+        from isoexec.ops.collectives.ordered_sum import sum_partials
+
+        return sum_partials(self._exchange_rows(x, "sum_scatter"))
+
+    def merge_bf16_root_scattered(self, root):
+        from isoexec.ops.kda.glm_sm100.engine import tree_combine
+
+        return tree_combine(self._exchange_rows(root, "merge_bf16_root_scattered"))
 
 
 class _Raw:
@@ -438,6 +483,84 @@ def _combine_bf16_root(root, tp):
     return tree_combine(tp.gather(root))
 
 
+# ------------------------------------------------------------------------- sequence parallelism (trainer)
+# Under ``Placement.sp`` the residual stream holds this rank's contiguous chunk of the packed tokens. Gathers move
+# bytes and every TP reduction is row-wise, so each rank's rows keep the replicated program's bits.
+
+def sp_rows(tokens: int, size: int, what: str = "sequence parallelism") -> int:
+    """Rows of each rank's chunk; refuses a token count the group does not divide."""
+    if tokens % size:
+        raise ValueError(f"{what}: {tokens} packed tokens do not split into {size} equal chunks; the host pads each "
+                         f"packed sequence to a multiple of TP")
+    return tokens // size
+
+
+def sp_span(tokens: int, tp) -> tuple[int, int]:
+    rows = sp_rows(tokens, tp.size)
+    return tp.rank * rows, (tp.rank + 1) * rows
+
+
+class _SpGather(torch.autograd.Function):
+    """Chunk -> every row for per-rank consumers (``copy``'s SP form); backward is this rank's rows of ``tp.sum``."""
+
+    @staticmethod
+    def forward(ctx, x, tp):
+        ctx.tp = tp
+        return tp.gather_rows(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return ctx.tp.sum_scatter(grad), None
+
+
+def sp_gather(x, tp):
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SpGather.apply(x, tp)
+    return tp.gather_rows(x)
+
+
+class _SpGatherReplicated(torch.autograd.Function):
+    """Chunk -> every row for a stage whose input gradient is already complete on every rank; backward slices."""
+
+    @staticmethod
+    def forward(ctx, x, tp):
+        ctx.tp = tp
+        return tp.gather_rows(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, b = sp_span(grad.shape[0], ctx.tp)
+        return grad[a:b].contiguous(), None
+
+
+def sp_gather_replicated(x, tp):
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SpGatherReplicated.apply(x, tp)
+    return tp.gather_rows(x)
+
+
+class _LeafTreeScattered(torch.autograd.Function):
+    """``_LeafTree`` keeping this rank's rows; backward gathers every row's gradient (bytes)."""
+
+    @staticmethod
+    def forward(ctx, root, tp):
+        ctx.tp = tp
+        return tp.merge_bf16_root_scattered(root)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return ctx.tp.gather_rows(grad.contiguous()).float(), None
+
+
+def leaf_tree_scattered(root, tp):
+    """``leaf_tree`` under SP: this rank's FP32 subtree root of every row -> the BF16 output of its own rows."""
+    if root.dtype != torch.float32:
+        raise ValueError("KDA o_proj subtree roots are FP32")
+    if torch.is_grad_enabled() and root.requires_grad:
+        return _LeafTreeScattered.apply(root, tp)
+    return tp.merge_bf16_root_scattered(root)
+
+
 # -------------------------------------------------------------------------------------------- EP token rows
 def train_spans(tokens: int, world: int) -> list[tuple[int, int]]:
     """Home rows of each TP rank under autograd: the canonical contiguous partition (ragged, possibly empty)."""
@@ -508,4 +631,5 @@ def engine_home(x, tp):
 
 
 __all__ = ["DistTp", "EpGroup", "Multiplex", "SimTp", "copy", "engine_home", "engine_spans", "ep_transport", "leaf_tree",
-           "merge", "owned_experts", "tp_transport", "train_home", "train_spans"]
+           "leaf_tree_scattered", "merge", "owned_experts", "sp_gather", "sp_gather_replicated", "sp_rows", "sp_span",
+           "tp_transport", "train_home", "train_spans"]

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("verl")
+
 
 def _engine_config(**overrides):
     values = dict(context_parallel_size=1, virtual_pipeline_model_parallel_size=None, dynamic_context_parallel=False,

@@ -86,9 +86,11 @@ __global__ __launch_bounds__(ROWS * 2, ROWS == 256 ? 1 : 2) void wide_fc1(
         }
       } else {
         if (nc < n)
-          static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(d[j]);
+          static_cast<T *>(output)[int64_t(row) * n + nc] =
+              cast<T>(after_fc2<T>(d[j], probs, row));
         if (nc + 64 < n)
-          static_cast<T *>(output)[int64_t(row) * n + nc + 64] = cast<T>(u[j]);
+          static_cast<T *>(output)[int64_t(row) * n + nc + 64] =
+              cast<T>(after_fc2<T>(u[j], probs, row));
       }
     }
   }

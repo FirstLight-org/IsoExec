@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Callable
 
 from isoexec.core.bindings import COLLECTIVES_PROVIDER, BoundOp
+from isoexec.ops.collectives.spec import ZIGZAG_CP_DEGREES
 
 #: One transport per CP process group, shared by every layer (one outstanding-send queue).
 _TRANSPORTS: dict[int, object] = {}
@@ -85,12 +86,38 @@ def gdn_stateful_core(core: BoundOp, *, site: str) -> Callable:
     stateful = getattr(integ, "gdn_core_stateful", None)
     if getattr(integ, "IMPL", None) != core.impl or stateful is None:
         raise ContextParallelBindingError(
-            f"{site}: GDN core {core.impl!r} ({package}) has no state hand-off. Contiguous context parallelism "
-            "runs the native recurrent composition (ISOEXEC_GDN_KERNEL=recurrent), whose rank r starts from the "
-            "fp32 state rank r-1 ended with; a chunk-aligned (CPR) hand-off would plug into the same "
-            "ops/gdn/cp.make_cp_gdn_core interface but is not implemented"
+            f"{site}: GDN core {core.impl!r} ({package}) has no state hand-off (gdn_core_stateful). Contiguous "
+            "context parallelism runs a core whose rank r starts from the state rank r-1 ended with: the native "
+            "recurrent composition (any cut) or the sm90 CPR core (chunk-aligned cuts)"
         )
     return stateful()
+
+
+def cp_cut_alignment(graph_module) -> int:
+    """The multiple every contiguous shard cut must fall at inside a sequence: the lcm of the GDN cores'
+    ``cut_alignment`` (CPR: 64, its chunk; the recurrent core: 1), 1 for a model without GDN.
+
+    The host pads to it (``integrations/verl/thd.contiguous_thd(cut_align=...)``): every sequence to a multiple
+    of ``lcm(tp*cp, align)`` and the stream to a multiple of ``cp * align``, so every rank starts at a multiple of
+    ``align`` and every sequence too. The GDN core refuses a plan that is not aligned (``ops/gdn/cp.py``)."""
+    import math
+
+    from isoexec.nn import GDN
+    from isoexec.nn.inspect import executed_modules
+    from isoexec.ops._resolve import integration, kernel_package
+
+    align = 1
+    for _site, module in executed_modules(graph_module):
+        if not isinstance(module, GDN):
+            continue
+        try:
+            stateful = getattr(integration(kernel_package("gdn", op="gdn.core", site="cp_cut_alignment")),
+                               "gdn_core_stateful", None)
+        except Exception:  # noqa: BLE001 - no package for this arch: no contiguous form, nothing to align
+            continue
+        if stateful is not None:
+            align = math.lcm(align, int(getattr(stateful(), "cut_alignment", 1)))
+    return align
 
 
 def _has(seam: str, op: str, attribute: str) -> bool:
@@ -102,28 +129,44 @@ def _has(seam: str, op: str, attribute: str) -> bool:
         return False
 
 
-#: CP degrees the zigzag layout is admitted at. cp=2 is FirstLight's qualification; cp=4 is admitted for
-#: evaluation by examples/parallelism_matrix on B200 (Qwen3.5-35B-A3B scoring vs the 1-GPU vLLM rows). The
-#: zigzag forms are written for any degree: gqa_sm100/context_parallel.py all-gathers K/V and runs the CP=1
-#: kernel on chunks r and 2*cp-1-r, and cp_heads re-cuts GDN by heads (refusing a cp that does not divide them).
-ZIGZAG_CP_DEGREES = (2, 4)
+#: Archs whose zigzag layout trains at fewer degrees than ``ZIGZAG_CP_DEGREES``. sm100's forward rows are verified
+#: at cp=4 (examples/parallelism_matrix on B200, Qwen3.5-35B-A3B scoring vs the 1-GPU vLLM rows); its backward has
+#: run at cp=2 only (ops/collectives/tests/context_parallel_seams_gpu.py).
+ZIGZAG_TRAINING_CP_DEGREES = {"sm100": (2,)}
 
 
-def select_cp_layout(graph_module, *, cp: int, required: str | None = None) -> str:
+def _admit_zigzag(cp: int, *, training: bool) -> str:
+    from isoexec.ops._dispatch import current_arch
+
+    arch = current_arch()
+    trains_at = ZIGZAG_TRAINING_CP_DEGREES.get(arch, ZIGZAG_CP_DEGREES)
+    if training and cp not in trains_at:
+        raise ContextParallelBindingError(
+            f"context parallelism cp={cp}: training with the zigzag layout has not been verified at this degree on "
+            f"{arch} (verified: cp in {trains_at}); a model built with training=False may evaluate at cp={cp}")
+    return "zigzag"
+
+
+def select_cp_layout(graph_module, *, cp: int, required: str | None = None, training: bool = True) -> str:
     """The one CP row layout a model binds and its host shards with.
 
     ``"contiguous"`` (any degree, ``runtimes/context_parallel.py``) when every attention core has a
     varlen form with separate query/key boundaries (``trainer_core_qk``) and every GDN core a state
-    hand-off (``gdn_core_stateful``): today sm90. Otherwise ``"zigzag"`` at CP=2, the gathered / owner-tile
-    attention core and GDN's head-wise all-to-all (#190; the gqa_sm100 path). Any other degree is refused.
+    hand-off (``gdn_core_stateful``: the recurrent core, or CPR with chunk-aligned cuts, ``cp_cut_alignment``):
+    today sm90. Otherwise (sm100) ``"zigzag"`` at the degrees of ``ZIGZAG_CP_DEGREES`` (2 and 4): the gathered /
+    owner-tile attention core and GDN's head-wise all-to-all (#190; the gqa_sm100 path). Any other degree is
+    refused.
 
     ``required`` is the layout the HOST shards its packed rows with, when the host cannot follow the
     model's choice: SkyRL packs Megatron's zigzag cut itself (``_get_tokens_on_this_cp_rank``), so it
     requires ``"zigzag"``. Both layouts hold the same number of rows per rank, so a host that shards one
     way while the model binds the other would run without a shape error on the wrong tokens; the
-    layout is therefore declared, never inferred. ``"zigzag"`` is admitted at CP=2 on every arch (its
+    layout is therefore declared, never inferred. ``"zigzag"`` is admitted at CP=2 and 4 on every arch (its
     attention core gathers K/V; GDN re-cuts by heads), ``"contiguous"`` only where every core has the
     contiguous form.
+
+    ``training`` says whether the model will run a backward. On sm100 zigzag CP=4 is verified for evaluation
+    only, so a training model is refused there (``ZIGZAG_TRAINING_CP_DEGREES``).
     """
     if required not in (None, "contiguous", "zigzag"):
         raise ContextParallelBindingError(f"cp_layout must be 'contiguous' or 'zigzag', got {required!r}")
@@ -132,7 +175,7 @@ def select_cp_layout(graph_module, *, cp: int, required: str | None = None) -> s
             raise ContextParallelBindingError(
                 f"context parallelism cp={cp}: the host shards zigzag rows, which are admitted at cp in "
                 f"{ZIGZAG_CP_DEGREES} only")
-        return "zigzag"
+        return _admit_zigzag(cp, training=training)
     from isoexec.nn import GDN, Attention, Component
     from isoexec.nn.inspect import executed_modules
 
@@ -151,7 +194,7 @@ def select_cp_layout(graph_module, *, cp: int, required: str | None = None) -> s
             f"context parallelism cp={cp}: the host shards contiguous rows, but this arch's attention/GDN kernels "
             "have no contiguous CP form (trainer_core_qk / gdn_core_stateful)")
     if cp in ZIGZAG_CP_DEGREES:
-        return "zigzag"
+        return _admit_zigzag(cp, training=training)
     raise ContextParallelBindingError(
         f"context parallelism cp={cp}: this arch's attention/GDN kernels have no contiguous CP form "
         f"(trainer_core_qk / gdn_core_stateful), and the zigzag form is admitted at cp in {ZIGZAG_CP_DEGREES} only"
@@ -197,10 +240,13 @@ def bind_cp_gdn(core: BoundOp, conv: BoundOp | None, *, group, site: str,
 
 
 __all__ = [
+    "ZIGZAG_CP_DEGREES",
+    "ZIGZAG_TRAINING_CP_DEGREES",
     "ContextParallelBindingError",
     "attention_core_qk",
     "bind_cp_attention",
     "bind_cp_gdn",
+    "cp_cut_alignment",
     "dist_transport_factory",
     "gdn_stateful_core",
     "select_cp_layout",

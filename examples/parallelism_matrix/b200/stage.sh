@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build an immutable stage of the committed HEAD of this checkout under $PM_ROOT (one B200 node):
 #   b200/stage.sh            -> prints the stage path
-# Same layout as deltaai/stage.sh: isoexec/ and harness/ (this example directory), STAGE.json.
+# The stage holds isoexec/, harness/ (this example directory), MANIFEST.sha256 and STAGE.json.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)

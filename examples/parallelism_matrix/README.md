@@ -1,20 +1,22 @@
-# Parallelism forward matrix (zero optimizer updates)
+# Parallelism sweep on B200 (zero optimizer updates)
 
-This experiment checks one claim: with IsoExec enabled, every selected vLLM inference and Megatron
-training parallelism layout produces bit-identical full logprobs for the same tokens. It also
-measures how far stock vLLM and stock Megatron differ for the same layout when IsoExec is disabled.
+This harness checks one claim on SM100: with IsoExec enabled, every vLLM inference layout and every
+Megatron trainer layout in `cases.py` produces bit-identical full logprobs for the same tokens. One
+control pair measures how far stock vLLM and stock Megatron differ on one GPU with IsoExec off.
 
-It runs on ordered context parallelism (zanderjiang/IsoExec#170): vLLM Model Runner V2, the
-ordered-softmax attention core at every CP size, and the `p2p` CP transport.
+`cases.py` is the single source of truth for the layouts; `python cases.py` prints the ordered plan.
+The harness was ported from zanderjiang/IsoExec#171. This repository refuses vLLM prefill/decode
+context parallelism for IsoExec models and has no vLLM engine sequence parallelism, so that harness's
+PCP, DCP and engine-SP rows are not declared here; attention-DP and PP layouts take their place.
 
 ## 1. Terms
 
-- **Enabled**: every worker executes the IsoExec model and numerical operations. Each case keeps
-  evidence that those operations ran. **Native**: stock vLLM / Megatron with IsoExec not imported.
-- **Full logprobs**: FP32 log probabilities of every vocabulary entry (248,320) at every valid
-  response position.
+- **Enabled**: every worker executes the IsoExec model and numerical operations, and each case keeps
+  evidence that they ran. **Native**: stock vLLM / Megatron with IsoExec not imported.
+- **Full logprobs**: FP32 log probabilities of every vocabulary entry (248,320) at every response
+  position.
 - **Inference phase**: vLLM generates from the fixed prompt and saves its full logprobs.
-- **Scoring phase**: Megatron recomputes full logprobs for tokens an inference case produced.
+- **Scoring phase**: Megatron recomputes full logprobs for the tokens an inference case produced.
 - **Bit mismatch**: two FP32 values whose raw 32-bit patterns differ.
 
 ## 2. Fixed scope
@@ -22,118 +24,159 @@ ordered-softmax attention core at every CP size, and the `p2p` CP transport.
 | Item | Value |
 |---|---|
 | Model | `Qwen/Qwen3.5-35B-A3B` @ `59d61f3ce65a6d9863b86d2e96597125219dc754` (MoE, 256 experts, top-8, 30 GDN + 10 full-attention layers, 16 query / 2 KV heads) |
-| Data | `openai/gsm8k` `main/train` row 0 @ `740312add88f781978c0658806c59bc2815b9866` |
-| Runtimes | vLLM 0.33.0 (inference, Model Runner V2) and Megatron (scoring) |
+| Data | `openai/gsm8k` `main/train` row 0 @ `740312add88f781978c0658806c59bc2815b9866`, frozen once by `fixture.py` |
+| Hardware | 8xB200 nodes (SM100); every case runs on one node, on 1, 2, 4 or 8 GPUs |
+| Runtimes | vLLM 0.33.0 (inference, Model Runner V2) and Megatron (scoring); every receipt records the versions that ran |
 | Updates | zero: no backward, no optimizer step |
 | Decoding | greedy; generation stops at EOS |
 | Lengths | `max_model_len = 262144`; the prompt is never truncated; `max_new_tokens = 262144 - prompt_len` |
-| CUDA Graph | vLLM `mode=0`, `FULL_DECODE_ONLY`; Megatron eager (`MegatronModel` refuses `cuda_graph_impl != "none"`) |
-| CP transport | `p2p` for every CP / PCP / DCP case (`cases.CP_COMM_TYPE`) |
-| Platform | DeltaAI `ghx4`, 4 GH200 per node; 8-GPU cases span 2 nodes |
-| Two-node collectives | Enabled: pik's fixed tree over NCCL (`ISOEXEC_PIK_P2P=0`). Native vLLM: stock `VLLM_ALLREDUCE_USE_SYMM_MEM=0` (upstream default 1), recorded in the receipt, because vLLM builds its torch symmetric-memory all-reduce for any TP group and with the default the two-node engine hung at startup (consistent with a cross-node rendezvous hang; inferred). The override is an environment variable, not a vLLM code change, and no bitwise equivalence to the default is claimed |
-| Single-GPU Native Megatron | `megatron-native-base` builds and loads on the CPU with the stock `use_cpu_initialization=True` option, then moves the model to the GPU (recorded as `use_cpu_initialization` in the receipt). The stock GPU-side build constructs the decoder twice and ran out of memory on one 95 GiB GH200. Multi-GPU Native cases keep the provider default. The option is a stock setting, not a Megatron code change, and no bitwise equivalence to the GPU-side build is claimed |
+| vLLM engine | chunked prefill, `max_num_batched_tokens = 8192`, `max_num_seqs = 1`; CUDA graphs `mode=0`, `FULL_DECODE_ONLY`, capture size 1 |
+| Megatron | eager (`MegatronModel` refuses `cuda_graph_impl != "none"`), built with `training=False`, `deterministic_mode=True` |
+| Trainer CP | the zigzag row layout, the one SM100 binds (`docs/context-parallelism.md`) |
 
-## 3. Configuration matrix
+## 3. Layouts
 
-`cases.py` is the single source of truth; `python cases.py` prints the ordered plan. Degrees only
-grow when a runtime rule requires it; they are never cut.
-
-**vLLM.** Enabled runs every row; Native runs the rows without PCP or SP. vLLM derives EP as
-`DP x PCP x TP`, so EP shapes carry TP or PCP. Stock DCP needs `TP % DCP == 0` without PCP, and
-for this GQA model `TP > 2` and `DCP <= TP / 2` (`vllm/config/model.py`), so cross-TP DCP shapes
-carry TP4 / TP8. Enabled PCP=DCP rows use IsoExec's ordered-CP admission instead, which shards
-decode KV along the PCP axis.
+**vLLM, Enabled (27).** vLLM builds EP from the flattened `DP x TP` ranks, so a case with EP has
+`EP = TP x DP`.
 
 | Group | Shapes |
 |---|---|
 | base | all 1 |
 | TP | TP2, TP4, TP8 |
 | EP | TP2+EP2, TP4+EP4, TP8+EP8 |
-| CP | PCP2, PCP4, TP4+DCP2, TP8+DCP4 |
-| combinations | TP2+EP4+PCP2, TP4+PCP2+DCP2, TP4+EP4+DCP2 |
-| all on | TP4+EP8+PCP2+DCP2 |
-| Enabled only | PCP2+EP2, PCP4+EP4, PCP2+DCP2+EP2, TP2+PCP2+DCP2+EP4, PCP4+DCP4, PCP4+DCP4+EP4 |
-| TP+SP | TP2+SP, TP4+SP, TP8+SP |
-| SP combinations | TP2+SP+PCP2, TP2+SP+EP4+PCP2, TP8+SP+EP8 |
+| DP + EP | DP2+EP2, DP4+EP4, DP8+EP8, TP2+DP2+EP4, TP2+DP4+EP8, TP4+DP2+EP8 |
+| PP | PP2, PP4, PP8, TP2+PP2, TP2+PP4, TP4+PP2 |
+| PP + EP | TP2+PP2+EP2, TP4+PP2+EP4, TP2+PP4+EP2 |
+| DP + PP + EP | DP2+PP2+EP2, TP2+DP2+PP2+EP4 |
+| DP | DP2, DP4, DP8 (every DP rank holds all experts) |
 
-vLLM SP is IsoExec engine SP (`additional_config.isoexec.engine_sp`,
-`isoexec/runtimes/vllm/sequence_parallel.py`): each TP rank keeps ceil(T/TP) rows of the zero-padded
-residual stream between components, and the Attention, GDN and MLP output projections reduce-scatter
-the same partials with the fixed tree their all-reduce uses. The MoE keeps its all-reduces over the
-gathered stream (its shared-expert fc2 and expert trees), and the vocab-parallel embedding and logits
-gathers are unchanged. Because consistency needs every runnable Enabled vLLM case, one failing Enabled
-vLLM case (an SP row or a first-time CP/EP row) blocks the Enabled Megatron pairs until it is rerun. Stock vLLM SP is an Inductor pass that compilation mode 0 never runs, so the Native
-rows of the SP shapes are not run.
+A DP case runs one engine process per DP rank, as vLLM's offline data-parallel example does. Every
+rank gets the same prompt; rank 0 publishes the case output and rank `k` writes `dp-rank-k/`, and the
+attempt counts only if all ranks produced the same tokens and row hashes.
 
-**Megatron, Enabled.** SP is on whenever TP>1; EP uses ETP=1 and an implied DP.
+**Megatron, Enabled (16 + 3).** SP is on whenever TP>1. EP uses ETP=1, and the world grows by an
+implied DP until EP divides `TP x CP x DP`.
 
 | Group | Shapes |
 |---|---|
 | base | all 1 |
 | TP+SP | TP2, TP4, TP8 |
 | EP | EP2, EP4, EP8 |
-| CP | CP2, CP4 |
-| combinations | CP2+EP4, CP4+EP2, CP4+EP4, TP2+SP+CP2, TP2+SP+EP8, TP4+SP+EP8 |
+| CP | CP2 |
+| combinations | TP2+SP+CP2, TP2+SP+EP8, TP4+SP+EP8, CP2+EP4, CP2+EP2, TP2+SP+EP4, TP4+SP+CP2 |
 | all on | TP2+SP+EP2+CP2 |
+| CP4 evaluation | CP4, CP4+EP2, CP4+EP4 |
 
-**Megatron, Native.** One case per layout stock vLLM accepts, with the same TP and EP (SP when
-TP>1; Megatron has no PCP/DCP): base, TP2+SP, TP2+SP+EP2, TP4+SP, TP4+SP+EP4, TP8+SP, TP8+SP+EP8.
-Stock Model Runner V2 PCP supports MLA models only (`vllm/v1/worker/gpu/pcp_manager.py`), so Native
-PCP shapes are not run.
+The three CP4 cases are reported separately. Zigzag CP=4 on SM100 is admitted for evaluation only:
+these cases score with a model built with `training=False`, and a training build at CP=4 is refused
+there (`isoexec/runtimes/context_parallel.py`). They say nothing about a CP=4 backward.
 
-Set `PM_MAX_GPUS=4` to restrict a run to the 1/2/4-GPU tier; `consistency`, `inputs` and `pairs`
-must use the same value.
+**Native (1 + 1).** `vllm-native-base` and `megatron-native-base`, both on one GPU. The Native
+Megatron case builds and loads on the CPU with the stock `use_cpu_initialization=True` option and then
+moves the model to the GPU, because the stock GPU-side build constructs the decoder twice; the receipt
+records it. No bitwise equivalence to the GPU-side build is claimed.
+
+Set `PM_MAX_GPUS=4` to restrict a run to the 1/2/4-GPU tier; `consistency`, `inputs` and `pairs` must
+use the same value.
 
 ## 4. Comparisons and acceptance
 
-- **Enabled inference.** Every vLLM case must be bit-identical to `vllm-enabled-base` in tokens,
-  stop reason and full logprobs (`plan.py consistency`).
-- **Enabled scoring.** Every Megatron case scores the common Enabled output and must be
-  bit-identical to it. `PM_EARLY_SCORING=1` lets the `inputs` command score the reference
-  (`vllm-enabled-base`) before every inference case has run; `pairs` always requires a settled,
-  current consistency table.
-- **Native.** Each Native Megatron case scores only the outputs of the Native vLLM shapes with its
-  layout (`cases.native_vllm_sources`). Differences are recorded without a bitwise threshold.
+- **Enabled inference.** Every vLLM case must be bit-identical to `vllm-enabled-base` in tokens, stop
+  reason and full logprobs (`plan.py consistency`).
+- **Enabled scoring.** Every Megatron case scores the common Enabled output and must be bit-identical
+  to it (`plan.py pairs`). `PM_EARLY_SCORING=1` lets a scoring case start from `vllm-enabled-base`
+  before every inference case has run; `pairs` still requires a settled, current consistency table and
+  refuses a scoring whose input is not the common output.
+- **Native.** `megatron-native-base` scores the output of `vllm-native-base`. The difference is
+  recorded without a threshold.
 - Every comparison covers every response position x all 248,320 vocabulary entries. It records the
-  bit-mismatch count, the first mismatch, and the mean, max, min and standard deviation of both the
-  signed (B - A) and absolute difference. Zero compared rows, incomplete coverage or a nonfinite
-  value is never a pass.
+  bit-mismatch count, the first mismatch, and the mean, max, min and standard deviation of the signed
+  (B - A) and absolute difference. Zero compared rows, incomplete coverage or a nonfinite value is
+  never a pass.
 - Runtime error, OOM, timeout, incomplete comparison and numerical mismatch are recorded separately.
-  No negative controls and no unattended retries; failed attempts stay on disk.
+  Nothing is retried; a rerun is a new attempt id, and failed attempts stay on disk. A case's result
+  is its newest attempt whose receipts and `launch.json` say `ok`.
 
 ## 5. Execution evidence
 
-| Runtime | Evidence a case must show |
+A case fails unless its own processes show the following.
+
+| Runtime | Evidence |
 |---|---|
-| vLLM Enabled | `VllmModel` on every worker, Model Runner V2, decode graph replay on every worker, the IsoExec full-row producer serving every row with no declined, incumbent or partial rows, PCP prefill through the selected transport, DCP `p2p` recorded into the captured decode graph (`probe_worker.py`), and for SP shapes every bound SP gather, scatter and reduce-scatter in each eager forward plus a padded decode graph captured through all of them (`sequence_parallel.STATS`); no SP seam in other cases |
-| Megatron Enabled | `MegatronModel`, resolved TP/CP/EP/DP groups, the selected trainer CP transport executing when CP>1, matching rows on every scoring rank, and on two-node cases no pik symmetric-memory P2P call or fallback on any rank (the fixed tree and the SP byte-gather run on NCCL) |
+| vLLM Enabled | `VllmModel` on every worker; Model Runner V2; decode graphs replayed on every worker; the IsoExec full-row producer served every row with no declined, incumbent or partial row; with EP, the dispatch sent routes to other EP ranks in the eager prefill and was captured into the decode graph; one distinct worker process per GPU of a DP rank |
+| Megatron Enabled | `MegatronModel`; the resolved TP/PP/DP/CP/EP group sizes; with CP, the attention K/V all-gather and GDN's head-wise all-to-all both executed (and neither at CP=1); with EP, routes sent to and received from other EP ranks; every `(DP, CP, TP)` rank of the last PP stage reports the same row hash |
 | Native | no `isoexec` module in any process; full rows from the stock forward |
 
 Megatron scoring builds the full FP32 logits of the packed input before chunking rows, so an output
 that reaches the length cap ends in a recorded OOM.
 
-## 6. How to run on DeltaAI
+## 6. How to run
 
-Run order: Enabled vLLM 1 -> 2 -> 4 -> 8 GPUs, Enabled Megatron in the same order, then the Native
-block in the same order (`cases.ordered`). Each case writes a fresh
-`RUN/<phase>/<case_id>.<attempt>/`.
+`b200/env.sh` holds the paths (`PM_ROOT`, default `/mnt/local_storage/psweep`) and `pm_exec`, which
+runs a command with the staged sources: Enabled puts the staged IsoExec first on `PYTHONPATH`, Native
+leaves it off. It expects:
+
+- `$PM_RUNTIME`: a runtime built from this checkout with `make setup-dev ISOEXEC_ROOT=$PM_RUNTIME`;
+- `$PM_MODEL`: a local snapshot of the pinned model revision;
+- `$PM_FIXTURE`: the frozen prompt, written once by `fixture.py --out "$PM_FIXTURE"` (it downloads
+  the dataset row, so run it outside `pm_exec`, which sets `HF_HUB_OFFLINE=1`);
+- `$PM_CUDA_HOME`: a CUDA 13.0 toolkit.
 
 ```bash
-# Mac, from the repository root, after `hpc-tools/hpc login -c deltaai`:
-STAGE=$(examples/parallelism_matrix/deltaai/stage.sh)          # immutable copy of HEAD
-
-# DeltaAI login node:
-H="$STAGE/harness/deltaai"
-source "$H/env.sh"
+source examples/parallelism_matrix/b200/env.sh
+STAGE=$(examples/parallelism_matrix/b200/stage.sh)   # immutable copy of the committed HEAD
+H="$STAGE/harness"
 RUN="$PM_RESULTS/<run-name>"
-mkdir -p "$PM_ROOT/logs" "$RUN/logs"
-sbatch --wait --time=01:00:00 --export=ALL,PM_STAGE="$STAGE" "$H/prepare_job.sh"   # model + fixture
-export PM_MAX_GPUS=4 PM_EARLY_SCORING=1
-"$H/run_case.sh" HOLD "$STAGE" "$RUN" vllm-enabled-base a01          # one case in a held allocation
-PM_MODE=enabled "$H/phase.sh" HOLD "$STAGE" "$RUN" inference 2 a01   # every ready case of one size
-pm_exec "$STAGE" native "$PM_PY" /stage/harness/plan.py consistency "$RUN"
-pm_exec "$STAGE" native "$PM_PY" /stage/harness/plan.py pairs "$RUN"   # RUN/compare/matrices.json
+export PM_EARLY_SCORING=1
+
+# One case on GPUs the caller picks:
+CUDA_VISIBLE_DEVICES=0 "$H/b200/run_case.sh" "$STAGE" "$RUN" vllm-enabled-base a01
+# Several cases on disjoint GPUs of this node, first fit, in the given order:
+"$H/b200/sweep.py" "$STAGE" "$RUN" a01 vllm-enabled-base megatron-enabled-base megatron-enabled-cp2
+
+pm_exec "$STAGE" native "$PM_PY" "$H/plan.py" consistency "$RUN"   # RUN/compare/consistency.json
+pm_exec "$STAGE" native "$PM_PY" "$H/plan.py" pairs "$RUN"         # RUN/compare/pair-*.json, matrices.json
+pm_exec "$STAGE" native "$PM_PY" "$H/b200/manifest.py" "$RUN" --out "$RUN/manifest.json"
+pm_exec "$STAGE" native "$PM_PY" "$H/b200/report.py" "$RUN" --manifest "$RUN/manifest.json" \
+  --control "$RUN/compare/pair-vllm-native-base--megatron-native-base.json" --out-dir "$RUN/report"
 ```
 
-Hold jobs come from `deltaai/hold.sh` with an explicit `--time`; release them with `scancel` when
-the run ends.
+Each attempt writes a fresh `RUN/<phase>/<case_id>.<attempt>/` and its log to `RUN/logs/`.
+`sweep.py` gives every case its own `CUDA_VISIBLE_DEVICES`, holds Enabled scoring cases until this
+attempt's `vllm-enabled-base` is done, and writes one line per case to `RUN/logs/sweep-<attempt>.tsv`.
+Before a case starts, its GPUs must hold no compute process: the sweep stops rather than touch a
+process it did not start. `manifest.py` re-hashes every row shard; `report.py` recomputes nothing and
+only formats the comparison files.
+
+## 7. The committed run
+
+`results/b200-2026-12-06/` is the run of 2026-12-06, without the row tensors (27.4 GB of FP32 rows
+stayed on the node; `manifest.json` lists every shard with its SHA256). `report/summary.md` is the
+result:
+
+| Runtime | Configs | Bitwise identical |
+|---|---:|---:|
+| vLLM inference | 27 | 27 |
+| Megatron trainer, scoring the reference tokens | 16 | 16 |
+| Megatron CP4 evaluation | 3 | 3 |
+
+Every comparison covers 575 response positions. The control, stock vLLM against stock Megatron on one
+GPU, differs at all 558 of its positions (136,657,754 of 138,562,560 values, max abs diff 11.5).
+
+The run used three stages of this branch, and each receipt names its commit (`source.isoexec_sha`):
+
+- `7c01ff5c`: 41 of the 48 selected attempts (`.b01`).
+- `21c30941`: `vllm-enabled-pp4`, `-pp8`, `-tp2-pp4` and `-tp2-ep2-pp4` (`.b02`). Their `.b01` attempts
+  hung: a later pipeline stage refused its GDN slot-id group and the other stages waited. They were
+  killed from outside the harness (`logs/reaper-*.log`), and `21c30941` fixed the group selection.
+- `55d49b8a`: the three CP4 cases (`.b02`). Their `.b01` attempts were refused at build by the
+  cp=2-only gather that `55d49b8a` replaced.
+
+The failed attempts are kept. The receipts name three hosts; each case ran on one of them. The
+directory holds 427 files, 5.4 MB (0.5 MB gzipped): `inference/` 3.1 MB, `scoring/` 1.3 MB and
+`compare/` 0.8 MB, of which `compare/matrices.json` is 0.28 MB.
+
+## 8. Tests
+
+`tests/` runs on a CPU: the case list (`test_cases_cpu.py`), and the row store, comparator and fixture
+checks (`test_compare_cpu.py`, `test_review_regressions.py`).

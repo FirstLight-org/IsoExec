@@ -131,6 +131,11 @@ at::Tensor pair_operand(const at::Tensor &t) {
   return pair_aligned(t) ? t : t.clone(at::MemoryFormat::Contiguous);
 }
 
+// What cp2 loads from: an 8-byte row base when the element is 4 bytes wide (strides are even elements already).
+at::Tensor word_operand(const at::Tensor &t) {
+  return t.element_size() != 4 || (uintptr_t(t.data_ptr()) & 7) == 0 ? t : t.clone(at::MemoryFormat::Contiguous);
+}
+
 bool positions_ok(const at::Tensor &p, const at::Tensor &x) {
   return p.is_cuda() && p.device() == x.device() &&
          p.scalar_type() == at::kLong &&
@@ -179,6 +184,15 @@ std::vector<at::Tensor> rope_apply(const at::Tensor &q_in,
   const bool partial = rot < q.size(2) && !inplace;
   const int64_t elems = q.numel() + (has_k ? k.numel() : 0);
   const bool bulk = partial && elems >= (int64_t(4) << 20);
+  // The in-kernel copy pass moves two elements as one word (cp2): a 64-bit load for 4-byte elements, from even
+  // element offsets of the source row. pair_aligned() asks for 4 bytes only, so a contiguous fp32 operand on
+  // an odd element offset (buf[1:].view(T, H, D)) is copied to a fresh allocation here. The plan (bulk or
+  // in-kernel copy) stays a function of the shapes; in place and bulk never run the copy pass.
+  if (partial && !bulk) {
+    q = word_operand(q);
+    if (has_k)
+      k = word_operand(k);
+  }
   auto fresh = [&](const at::Tensor &x) {
     return bulk ? x.clone(at::MemoryFormat::Contiguous) : at::empty(x.sizes(), x.options());
   };

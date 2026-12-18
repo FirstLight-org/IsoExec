@@ -236,7 +236,7 @@ local row is the CP=1 row by section 1.1. **Backward**: Q|dO and the preprocess 
 all-gathered as bytes, and FA4's head-dim-256 backward runs over the global packed problem with tile
 masks: only the dQ tiles (256 rows) holding a local query and the dK/dV tiles (128 keys) holding a local
 key are computed, each by the CTA pair that owns it at CP=1 (section 4: no cross-tile reduction). No
-value is summed across ranks; each rank computes about half the tiles. Evidence:
+value is summed across ranks; each rank computes about half the tiles at CP=2. Evidence:
 `ops/collectives/tests/context_parallel_seams_gpu.py` (CP=2 rows and gradients == CP=1, bitwise). The other
 components' CP forms, and CP with expert parallelism, are in
 [Trainer context parallelism](../../../../docs/context-parallelism.md).

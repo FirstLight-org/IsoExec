@@ -12,10 +12,12 @@ Relations (bitwise on the window ``[0, ke)`` of every row unless stated):
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.indexer_sm100 import index_logits as il
 from isoexec.ops.attention.sparse_sm100.tests._inputs import fp8_row_quantize
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+sm100 = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 def _q(g, rows, heads):
@@ -66,6 +68,7 @@ def _contiguous_rows(codes, sf, w, kc, ks, tok_seq, ke, width):
     return out
 
 
+@sm100
 @pytest.mark.parametrize("seqs,per,C,P,H", [(1, 1, 1000, 64, 32), (7, 1, 5000, 128, 32), (3, 37, 2304, 64, 32),
                                             (2, 5, 777, 64, 64), (5, 9, 4100, 128, 64), (130, 1, 640, 64, 32)])
 def test_paged_equals_contiguous(seqs, per, C, P, H):
@@ -88,6 +91,7 @@ def test_paged_equals_contiguous(seqs, per, C, P, H):
     assert torch.equal(_win(alt, ke), _win(got, ke))
 
 
+@sm100
 @pytest.mark.parametrize("H", [32, 64])
 def test_batch_composition_and_schedule_invariance(H):
     g = torch.Generator(device="cuda").manual_seed(7 + H)
@@ -116,6 +120,7 @@ def test_batch_composition_and_schedule_invariance(H):
     assert torch.equal(_win(a, ke[sub]), _win(full[sub], ke[sub]))
 
 
+@sm100
 @pytest.mark.parametrize("mode", ["paged", "contiguous"])
 def test_query_scale_in_scale_word_equals_scale_in_weight(mode):
     """IsoExec carries the per-(row, head) power of two 2^e in the MMA scale word; native folds it into the BF16
@@ -142,6 +147,7 @@ def test_query_scale_in_scale_word_equals_scale_in_weight(mode):
     assert torch.equal(_win(run(sf_e, w), ke), _win(run(sf_1, w_folded), ke))
 
 
+@sm100
 def test_run_ending_in_padding_rows_is_scored():
     """Rows of one sequence followed by padded rows of the same sequence index with context 0 (CUDA-graph padding):
     every real row is scored (the run's context is the maximum, not the last row's)."""
@@ -162,6 +168,7 @@ def test_run_ending_in_padding_rows_is_scored():
     assert torch.equal(_win(out, ke), _win(ref, ke))
 
 
+@sm100
 def test_graph_replay_and_repeat():
     g = torch.Generator(device="cuda").manual_seed(3)
     H, C, P, rows = 32, 4096, 64, 128
@@ -193,6 +200,7 @@ def _bf16(x64):
     return x64.to(torch.float32).to(torch.bfloat16).to(torch.float64)
 
 
+@sm100
 @pytest.mark.parametrize("H", [32, 64])
 def test_agrees_with_fp64_emulation_of_the_fold(H):
     """FP64 emulation: d = fl32(exact dot), r = bf16(relu d), chains c = bf16(r_h w_h + c) over h = 4i + c, then

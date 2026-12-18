@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
+
+from ._compat import verl_module
+
+vLLMColocateWorkerExtension = verl_module("vllm_utils").vLLMColocateWorkerExtension
 
 
 def ack_directory(root: Path, version: int) -> Path:
@@ -99,7 +102,7 @@ class IsoExecWorkerExtension(vLLMColocateWorkerExtension):
 
     def update_weights_from_ipc(self, peft_config: dict | None = None, base_sync_done=False, use_shm: bool = False):
         """Receive one complete update into the registered model, then acknowledge its version."""
-        from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
+        BucketedWeightReceiver = verl_module("bucketed_weight_transfer").BucketedWeightReceiver
 
         if peft_config:
             raise RuntimeError("IsoExec worker extension does not support LoRA updates")
@@ -121,18 +124,16 @@ class IsoExecWorkerExtension(vLLMColocateWorkerExtension):
             model.finish_weight_update()
         torch.cuda.synchronize(self.device)
         self._isoexec_version += 1
-        from isoexec.ops._dispatch import current_arch
         from isoexec.ops.attention.target_batch import schedule_record
 
         ack = {
             **self.isoexec_runtime_identity(),
             "event": "weight_ack", "version": self._isoexec_version, "tensors_received": received,
             "parameter_sha256": local_parameter_sha256(model), "wall_time": time.time(),
-        }
-        if current_arch() != "sm90":    # SM90 keeps main's ack, without a schedule record
             # the attention schedules this worker bound (policy version, optional target batch, spans); the
             # sync compares it with what the training workers bound before the first rollout (schedule.py)
-            ack["attention_schedule"] = schedule_record()
+            "attention_schedule": schedule_record(),
+        }
         from .full_distribution import run_root
 
         directory = ack_directory(run_root(), self._isoexec_version)

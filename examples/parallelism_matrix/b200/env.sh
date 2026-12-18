@@ -1,6 +1,6 @@
-# Paths and process environment for one 8xB200 node (GKE pod, no Slurm, no container). Source, do
-# not execute. Mirrors deltaai/env.sh: pm_exec STAGE MODE CMD... runs CMD with the staged harness,
-# and Enabled puts the staged IsoExec first on PYTHONPATH.
+# Paths and process environment for one 8xB200 node (GKE pod, no container). Source, do
+# not execute. pm_exec STAGE MODE CMD... runs CMD with the staged harness; Enabled puts the staged
+# IsoExec first on PYTHONPATH, Native leaves it off.
 PM_ROOT=${PM_ROOT:-/mnt/local_storage/psweep}
 PM_RUNTIME=${PM_RUNTIME:-$PM_ROOT/runtime-fl}       # make setup-dev ISOEXEC_ROOT=$PM_RUNTIME (FirstLight checkout)
 PM_MODEL=${PM_MODEL:-$PM_ROOT/models/Qwen3.5-35B-A3B-59d61f3ce65a6d9863b86d2e96597125219dc754}

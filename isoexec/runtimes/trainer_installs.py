@@ -80,15 +80,23 @@ def enable_trainer_batch_invariant() -> bool:
     """Install owned batch-invariant reductions and forward-scoped GEMMs, and compile the reductions' Triton kernels
     for every operand class (``batch_invariant_install.warm``) before the model build, whose trainer preparation is
     the ``train`` seal point."""
-    from isoexec.ops._dispatch import current_arch
     from isoexec.ops.mm.batch_invariant_install import install, warm
     from isoexec.ops.mm.mm_fwd_scope import install_bmm_scope
 
     install()
-    if current_arch() != "sm90":    # SM90 keeps main's install: its reductions compile on first use
-        warm()
+    warm()
     install_bmm_scope()
     return True
+
+
+def deterministic_algorithms() -> None:
+    """Megatron's ``deterministic_mode``: torch's deterministic algorithms without the NaN fill of every allocation
+    (the bitwise gates already catch reads of unwritten memory). SM90 keeps the fill."""
+    from isoexec.ops._dispatch import current_arch
+
+    torch.use_deterministic_algorithms(True, warn_only=False)
+    if current_arch() != "sm90":
+        torch.utils.deterministic.fill_uninitialized_memory = False
 
 
 def install_attention(deterministic_backward: bool) -> dict[str, Any]:
@@ -96,14 +104,18 @@ def install_attention(deterministic_backward: bool) -> dict[str, Any]:
     backward policy.
 
     ``deterministic_backward`` (Megatron ``deterministic_mode``) also turns on torch's deterministic
-    algorithms. On SM90 it makes a backward FA3 cannot run deterministically (head dim 256) take
-    torch's deterministic FA2 backward instead of FA3's atomic kernel; SM100's FA4 backward is
+    algorithms. On SM90 it makes the head-dim-256 backward, where FA3 has only its atomic kernel, run
+    IsoExec's atomic-free two-pass backward (gqa_sm90 spec.ISO_BWD; FA2's deterministic backward only for a
+    geometry that kernel does not serve, e.g. cross-attention offsets); SM100's FA4 backward is
     deterministic at every head dim it serves, so there it is recorded and changes nothing.
+    The attention backward no longer needs torch's flag (the IsoExec kernel is deterministic by construction);
+    it stays on for the trainer's other torch ops (embedding / index_put / scatter backward), whose CUDA
+    defaults accumulate with atomics.
     """
     from isoexec.ops._dispatch import backend_module
 
     if deterministic_backward:
-        torch.use_deterministic_algorithms(True, warn_only=False)
+        deterministic_algorithms()
     receipt = dict(backend_module("gqa", "integration").install(deterministic_backward=deterministic_backward))
     receipt["deterministic_algorithms"] = torch.are_deterministic_algorithms_enabled()
     receipt["deterministic_warn_only"] = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -193,7 +205,7 @@ def install_trainer_kernels(
     if _INSTALLED:
         # Another owner may have reset torch's algorithm policy; restore it and refresh the record.
         if deterministic_attention_backward:
-            torch.use_deterministic_algorithms(True, warn_only=False)
+            deterministic_algorithms()
         _INSTALLED["attention_recipe"] = {**_INSTALLED["attention_recipe"],
                                           "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
                                           "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}

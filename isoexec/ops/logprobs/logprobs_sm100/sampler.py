@@ -36,7 +36,7 @@ def supports(logits: torch.Tensor) -> bool:
         logits.ndim == 2
         and logits.is_cuda
         and logits.dtype in (torch.float32, torch.bfloat16)
-        and (logits.shape[0] <= 1 or logits.stride(1) == 1)
+        and (logits.shape[1] <= 1 or logits.stride(1) == 1)
         and logits.data_ptr() % 16 == 0
         and (logits.shape[0] <= 1 or (logits.stride(0) * logits.element_size()) % 16 == 0)
         and logits.shape[1] % (LEAVES * STRIP) == 0
